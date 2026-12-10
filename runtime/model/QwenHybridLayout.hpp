@@ -66,8 +66,12 @@ struct QwenTargetDimensions {
   uint32_t attentionHeadDimension = 0;
   // Whether the attention's q projection holds each query head's output gate
   // after its queries, by whose sigmoid the attention's output rows multiply
-  // (Qwen3.5's attn_output_gate); else it holds the queries alone.
+  // (Qwen3.5's attn_output_gate); else it holds the queries alone. Gated,
+  // gatesAfterQueries puts every head's gate after every head's queries
+  // instead (Muse Glimmer's gate, a projection of its own, whose weights may
+  // be of another format than the queries': a segment of their own).
   bool attentionGate = true;
+  bool gatesAfterQueries = false;
   // Whether each attention layer holds a learned sink per query head, which
   // its reduce adds (Flint's).
   bool attentionSinks = false;
@@ -124,8 +128,13 @@ struct QwenTargetDimensions {
   // logits leave the padding out, and the softcap applies to each
   // candidate's score after its selector's edge, where DFlash2 trains a
   // draft of a softcapped head to take it (dflash_config
-  // selector_softcap_mode after_correction).
+  // selector_softcap_mode after_correction). A finish of logitScale
+  // (1: none; Muse Glimmer's output_multiplier) multiplies its tokens'
+  // logits before the softcap; its drafts, trained on the scaled and capped
+  // logits, take that whole finish before their selector instead
+  // (DFlashDraft::addDecode).
   float logitSoftcap = 0.0F;
+  float logitScale = 1.0F;
   uint32_t vocabularyTokens = 0;
   // How its DFlash2 drafts read it, as their producer captured it. At each
   // target layer id they read (DFlashDraftLayout::targetLayers), the rows
@@ -196,10 +205,29 @@ struct QwenTargetDimensions {
   // rounded to int8 where an int8-activation path takes them (ops::Int8Activations), unless the family's default is
   // bf16 because those paths gain it little.
   ops::Int8Activations activations = ops::Int8Activations::On;
+  // Muse Glimmer's (model/MuseGlimmer.hpp), which the Qwen families and
+  // Flint leave as they are: the RMS norm without weight its token rows take
+  // before the first layer, of embeddingNormEpsilon (embeddingNorm); the
+  // epsilon of its layers' post norms, the norms of the mixer's and the FFN's
+  // outputs before they add to the residual (a layer's postMixerNorm and
+  // postFfnNorm, QwenTarget.cpp SandwichLayer). Its other norms, and its
+  // draft's, run at statedNormEpsilon, which its configs, GGUF headers and
+  // drafts state (zero: SPLASH_RMS_EPSILON itself), which the norm kernels
+  // take at runtime (ops::NormWeights::epsilon).
+  bool embeddingNorm = false;
+  float embeddingNormEpsilon = 0.0F;
+  float postNormEpsilon = 0.0F;
+  float statedNormEpsilon = 0.0F;
+  // The axes of a position its RoPE rotates by: M-RoPE's (t, h, w), over
+  // which an image's rows spread by its rows and columns, or one, Muse
+  // Glimmer's, whose image rows take sequential positions as text does.
+  uint32_t ropeAxes = 3;
   // The KV formats its starts take (--kv-format, kv::FormatFacts): INT8 and
-  // BF16, every family's, and a format its attention was trained with
-  // (Qwen4-35B-A3B's NVFP4). Any other start stops (kvFormatRefusal).
-  kv::Formats kvFormats = kv::kElementFormats;
+  // BF16, every family's, the rotated formats, every family's whose KV heads
+  // take the rotation (all of them, 128 or 256 dimensions wide), and a format
+  // its attention was trained with (Qwen4-35B-A3B's NVFP4). Any other start
+  // stops (kvFormatRefusal).
+  kv::Formats kvFormats = kv::kElementFormats | kv::kRotatedFormats;
 
   [[nodiscard]] constexpr bool
   isFullAttentionLayer(uint32_t layer) const noexcept {
@@ -215,10 +243,13 @@ struct QwenTargetDimensions {
   [[nodiscard]] constexpr uint32_t tokens() const noexcept {
     return vocabularyTokens ? vocabularyTokens : vocabularySize;
   }
-  [[nodiscard]] constexpr ops::LogitFinishValues logitFinish() const noexcept { return {logitSoftcap, tokens()}; }
-  // Whether its head's finish changes its logits (a softcap, or padding).
+  [[nodiscard]] constexpr ops::LogitFinishValues logitFinish() const noexcept {
+    return {logitSoftcap, tokens(), logitScale};
+  }
+  // Whether its head's finish changes its logits (a scale, a softcap, or
+  // padding).
   [[nodiscard]] constexpr bool finishesLogits() const noexcept {
-    return logitSoftcap != 0.0F || tokens() != vocabularySize;
+    return logitSoftcap != 0.0F || logitScale != 1.0F || tokens() != vocabularySize;
   }
   // The target layer ids its drafts may read: its layers, and its head's
   // with draftReadsLayerInputs; with draftReadsNextMix all but its last,

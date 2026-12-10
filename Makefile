@@ -287,6 +287,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/ops/Sampling.cpp \
 	runtime/ops/StateCodec.cpp \
 	runtime/ops/Vision.cpp \
+	runtime/ops/GlimmerVision.cpp \
 	runtime/metal/DeviceCapabilities.cpp \
 	runtime/engine/MemoryPlan.cpp \
 	runtime/engine/StreamedMemoryPlan.cpp \
@@ -344,9 +345,11 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/Inkling2LoopSteps.cpp \
 	runtime/model/Inkling2LoopTarget.cpp \
 	runtime/model/InklingVision.cpp \
+	runtime/model/MuseGlimmer.cpp \
 	runtime/model/QwenVision.cpp \
 	runtime/model/VisionPreparation.cpp \
 	runtime/model/VisionLoader.cpp \
+	runtime/model/MuseGlimmerVision.cpp \
 	runtime/model/QwenTarget.cpp \
 	runtime/model/QwenTargetLoader.cpp \
 	runtime/model/DFlashDraft.cpp \

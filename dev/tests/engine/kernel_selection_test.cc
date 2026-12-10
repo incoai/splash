@@ -200,12 +200,13 @@ public:
     });
   }
   // A layer's q/k norms and RoPE (PagedAttention::addProjection) for norms
-  // stored as F32 or as bf16.
+  // stored as F32 or as bf16, at the family's stated epsilon (zero: the
+  // compiled one).
   void queryKeyNorms(const std::string &where, uint32_t queryHeads, kv::Layout layout, AttentionVariant variant,
-                     bool float32) {
+                     bool float32, float epsilon) {
     encode(where, true, [&](metal::CommandGraph &graph) {
       const metal::MetalBuffer &b = buffer_;
-      const ops::NormWeights norms{b, float32};
+      const ops::NormWeights norms{b, float32, epsilon};
       const std::array sequences{PagedAttention::chunkParams(0, kv::kPageTokens, kv::kPageTokens, 1)};
       const std::array tables{b};
       PagedAttention::addProjection(graph, b, norms, norms, variant.rotated ? b : metal::MetalBuffer{},
@@ -926,7 +927,7 @@ void attentionPlans(Golden &golden, const std::string &name, const ExecutionPlan
         if (library)
           for (const bool float32 : test::normsOfFamilies(ofFamily))
             library->queryKeyNorms(name + " " + f + " " + variant + (float32 ? " f32" : " bf16") + " norms",
-                                   family.attentionQueryHeads, layout, v, float32);
+                                   family.attentionQueryHeads, layout, v, float32, family.statedNormEpsilon);
       }
       workspace.add(fmt + " prefill chunk: " + attempt([&] {
                       return describe(plans.sequenceAttentionWorkspace(family.attentionQueryHeads, layout));
@@ -1012,9 +1013,15 @@ bool bf16Twin(const LinearConfig &int8, const LinearConfig &plan) {
 }
 
 // An attention plan's line with bf16 queries: its INT8-query entries (q8q) as
-// the INT8 pages' bf16-query ones (q8).
+// the INT8 pages' bf16-query ones (q8), and a rotated format's alike (r8q as
+// r8).
 std::string bf16Queries(std::string line) {
   for (size_t at = line.find("q8q_"); at != std::string::npos; at = line.find("q8q_", at)) line.replace(at, 4, "q8_");
+  for (const kv::FormatFacts &facts : kv::kFormatFacts) {
+    if (!facts.rotated) continue;
+    const std::string int8 = "_" + std::string(facts.kernelPrefix) + "q_", bf16 = "_" + std::string(facts.kernelPrefix) + "_";
+    for (size_t at = line.find(int8); at != std::string::npos; at = line.find(int8, at)) line.replace(at, int8.size(), bf16);
+  }
   return line;
 }
 
@@ -1568,7 +1575,8 @@ void dumpLines(const Golden &golden, const std::string &directory) {
   for (const auto &[key, group] : golden.groups()) {
     std::istringstream parts(key);
     std::string device, section, name;
-    parts >> device >> section >> name;
+    parts >> device >> section >> std::ws;
+    std::getline(parts, name);  // a family name may hold a space: "Muse Glimmer"
     std::string file = device + "_" + section + ".txt";
     std::replace(file.begin(), file.end(), ',', '_');
     auto [it, inserted] = files.try_emplace(file);

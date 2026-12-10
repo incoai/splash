@@ -40,7 +40,7 @@ from dev.tests.server.test_partial_tool_output import (
 from install import assembly, paths
 from install.models import ModelError
 from server import chat_templates
-from server.chat_format import FLINT, INKLING2, QWEN, ChatFormat
+from server.chat_format import FLINT, GLIMMER, INKLING2, QWEN, ChatFormat
 from server.chat_templates import template_options
 from server.dialects import scoring
 from server.errors import APIError
@@ -76,6 +76,15 @@ FLINT_SPECIAL = (
     "<|observation|>",
     "<|developer|>",
     "<|reserved_150019|>",
+)
+# Muse Glimmer's: its messages' tags and stops, every one special.
+GLIMMER_SPECIAL = (
+    "<|begin_of_text|>",
+    "<|end_of_text|>",
+    "<|eom|>",
+    "<|eot|>",
+    "<|start|>",
+    "<|message|>",
 )
 FLINT_TAGS = (
     "<think>",
@@ -248,7 +257,11 @@ def laid_out(name, chat_format, special, tags, splits, *, nfc, vision):
             chat_format,
             think_end_id=ids(chat_format.think_close),
             think_start_ids=tuple(opening) if chat_format.think_start_ids else (),
-            call_open_id=ids(chat_format.call_syntax.call_tag),
+            call_open_id=(
+                None
+                if chat_format.call_open_id is None
+                else ids(chat_format.call_syntax.call_tag)
+            ),
         ),
         vision,
     )
@@ -305,6 +318,15 @@ def served():
             INKLING2_SPECIAL,
             (),
             INKLING2_SPLITS,
+            nfc=False,
+            vision=False,
+        ),
+        laid_out(
+            "muse_glimmer_gguf",
+            GLIMMER,
+            GLIMMER_SPECIAL,
+            (),
+            FLINT_SPLITS,
             nfc=False,
             vision=False,
         ),
@@ -463,8 +485,14 @@ class QuotedTokenTests(unittest.TestCase):
         for family in self.each():
             plain = quoting(WORD)
             written = family.controls(family.tokens(plain))
-            # The template wrote its own tags as their tokens.
-            self.assertGreater(written[family.chat_format.call_open_id], 0)
+            # The template wrote its own tags as their tokens: the first of
+            # a call's opening.
+            opening = family.tokenizer.encode(
+                family.chat_format.call_syntax.call_tag, add_special_tokens=False
+            )
+            self.assertGreater(
+                written[next(t for t in opening if t in family.added.values())], 0
+            )
             for quote in family.added:
                 with self.subTest(quote=quote):
                     self.assertEqual(
@@ -633,10 +661,12 @@ class QuotedTokenTests(unittest.TestCase):
                     # As the tokenizer itself renders and encodes it, in the
                     # template the server chose at startup, through the
                     # server's rendering (an effort a template rejects renders
-                    # as its alias, as Qwen4's renders "none" as off).
+                    # as its alias, as Qwen4's renders "none" as off), each
+                    # image part of the type the template writes its
+                    # placeholder for.
                     expected, _ = chat_templates.render_chat_template(
                         family.tokenizer,
-                        messages,
+                        family.app._template_messages(messages),
                         {
                             **template_options(
                                 reasoning_effort=effort,
@@ -644,6 +674,7 @@ class QuotedTokenTests(unittest.TestCase):
                                 tools=options.get("tools"),
                                 add_generation_prompt=True,
                             ),
+                            **family.app.chat_format.strength_options(effort),
                             "tokenize": False,
                             "chat_template": family.app.chat_templates.select(
                                 options.get("tools")
@@ -655,12 +686,18 @@ class QuotedTokenTests(unittest.TestCase):
                         "input_ids"
                     ]
                     if pad is not None and pad in expected:
-                        # Each image's pad, widened to its 64 tokens.
+                        # Each image's pad, widened to its 64 tokens between
+                        # the tokens the format frames an image with.
                         pad_id = family.added[pad]
+                        opening, closing = family.app._image_frame()
                         tokens = [
                             widened
                             for token in tokens
-                            for widened in [token] * (64 if token == pad_id else 1)
+                            for widened in (
+                                [*opening, *[token] * 64, *closing]
+                                if token == pad_id
+                                else [token]
+                            )
                         ]
                     self.assertEqual(list(family.tokens(body)), tokens)
 
@@ -1208,14 +1245,27 @@ class SpelledTagTests(fixtures.HarnessTestCase):
             at = match.end()
         return ids + encode(text[at:])
 
-    def answer(self, family, text):
+    def first(self, family, text, spell=False):
+        """`text` as the model's first message, which a format with an output
+        prefix (Muse Glimmer's <|start|>assistant, its generation prompt's
+        end) has the model write on after that prefix."""
+        prefix = family.chat_format.output_prefix
+        return self.written(family, text.removeprefix(prefix), spell)
+
+    def answer(self, family, text, first=False):
         """`text` as the model's answer, in the format's frame of its text
-        where it frames it, each tag spelled."""
+        where it frames it, each tag spelled; as its first message (`first`),
+        after the header that opens an answer where the format writes one
+        (Muse Glimmer's answer_opens)."""
         chat_format = family.chat_format
+        head = []
+        if first and chat_format.answer_opens:
+            head = self.first(family, chat_format.answer_opens[0])
         if not chat_format.text_frames:
-            return self.written(family, text, spell=True)
+            return head + self.written(family, text, spell=True)
         return (
-            self.written(family, chat_format.text_frames[0])
+            head
+            + self.written(family, chat_format.text_frames[0])
             + self.written(family, text, spell=True)
             + self.written(family, chat_format.text_close)
         )
@@ -1278,7 +1328,7 @@ class SpelledTagTests(fixtures.HarnessTestCase):
                 (False, {"reasoning": "", "text": "", "call": '{"city":"Paris"}'}),
                 (True, {"reasoning": "", "text": call, "call": ""}),
             ):
-                output = self.written(family, call, spell=spell)
+                output = self.first(family, call, spell=spell)
                 for path in OUTPUTS:
                     with self.subTest(family.name, path=path, spell=spell):
                         self.assertEqual(
@@ -1289,7 +1339,9 @@ class SpelledTagTests(fixtures.HarnessTestCase):
     def test_a_stop_sequence_matches_a_tag_the_model_spells(self):
         for family in served():
             close = family.chat_format.think_close
-            output = self.answer(family, f"It writes {close} after its reasoning.")
+            output = self.answer(
+                family, f"It writes {close} after its reasoning.", first=True
+            )
             with self.subTest(family.name):
                 self.assertEqual(
                     self.respond(

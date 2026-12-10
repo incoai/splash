@@ -408,6 +408,22 @@ void testCleanRuntimeStatus(const char *goldenPath) {
               nvfp4Status.find("\"format\":\"nvfp4\",\"quantization\":\"e2m1_block16\",\"scale_type\":\"float8_e4m3\","
                                "\"key_layout\":\"token_major\",\"value_layout\":\"token_major\"") != std::string::npos,
           "NVFP4 cache identity advertised another storage");
+  // Each rotated format names its own codes, a float scale per (head, token)
+  // and its own storage, so that neither its cache nor a client mistakes it
+  // for INT8's.
+  for (const auto &[format, quantization] :
+       {std::pair{kv::Format::Rotated8, "rotated_symmetric_int8"}, std::pair{kv::Format::Rotated4, "rotated_symmetric_4bit_group32"},
+        std::pair{kv::Format::RotatedK8V4, "rotated_symmetric_int8_keys_4bit_group32_values"}}) {
+    StatusInputs rotated = status;
+    rotated.identity.kvLayout = kv::Layout{16, 4, 256, format};
+    const std::string rotatedStatus = rotated.json();
+    require(rotatedStatus.find("\"format\":\"" + std::string(kv::formatName(format)) + "\"") != std::string::npos &&
+                rotatedStatus.find("\"quantization\":\"" + std::string(quantization) + "\"") != std::string::npos &&
+                rotatedStatus.find("\"scale_type\":\"float32\"") != std::string::npos &&
+                rotatedStatus.find("\"dtype\":\"" +
+                                   std::string(kv::storageFormatName(format, false)) + "\"") != std::string::npos,
+            "a rotated KV format's cache identity does not name its storage");
+  }
   // YaRN's factor, to the digits that read back as it, as a context of a
   // million tokens takes it, and its original window, which every key went
   // through; the rest of the document keeps its precision.

@@ -26,7 +26,8 @@ if __name__ == "__main__" and not __package__:
     __package__ = "install"
 
 from server import serve_options
-from server.chat_format import FLINT, INKLING2, QWEN, ChatFormat
+from server.chat_format import FLINT, GLIMMER, INKLING2, QWEN, ChatFormat
+from server.glimmer_images import GLIMMER_IMAGES
 from server.images import INKLING_IMAGES, QWEN_IMAGES, ImageFormat
 
 from . import models
@@ -54,13 +55,16 @@ FLINT_SAMPLING = SamplingDefaults(temperature=1.0, top_p=0.95, top_k=20)
 # What Inkling 2's GGUF release states (general.sampling.temp, top_p, top_k):
 # temperature 1.0 over every token.
 INKLING2_SAMPLING = SamplingDefaults(temperature=1.0, top_p=1.0, top_k=0)
+# What Muse Glimmer's release states (generation_config.json do_sample
+# false): greedy decoding.
+GLIMMER_SAMPLING = SamplingDefaults(temperature=0.0, top_p=1.0, top_k=0)
 
 
 @dataclass(frozen=True)
 class ModelFamily:
     # The family's name, as the engine names it (each target layout's family,
-    # runtime/model/Qwen3_8.hpp, Qwen3_6Moe.hpp, Qwen4Exp.hpp, Flint.hpp and
-    # Inkling2Loop.hpp).
+    # runtime/model/Qwen3_8.hpp, Qwen3_6Moe.hpp, Qwen4Exp.hpp, Flint.hpp,
+    # Inkling2Loop.hpp and MuseGlimmer.hpp).
     name: str
     # The repository of the DFlash2 draft released for the family, as its
     # release publishes it (config.json and BF16 safetensors). Installations
@@ -80,7 +84,8 @@ class ModelFamily:
     # the order it prefers them when a repository holds several
     # (upstream.select_vision). Qwen's tower loads only exact ones, which
     # preparation copies or converts without rounding; Inkling's also Q8_0,
-    # last, whose projections preparation keeps in Q8_0.
+    # last, whose projections preparation keeps in Q8_0; Muse Glimmer's also
+    # Q8_0 and then K-quant ones (read_projector).
     image_format: ImageFormat = QWEN_IMAGES
     projectors: tuple[str, ...] = ("BF16", "F32", "F16")
     # Whether a source whose tower the installer refuses serves text, with
@@ -88,6 +93,10 @@ class ModelFamily:
     # conversions hold no tower, and which 1.7.2 served as text only. Another
     # family's such source asks for --language-only.
     text_fallback: bool = False
+    # The name prefixes of the tensors its MLX checkpoint's tower adds to
+    # every family's (upstream.VISION_TOWER), which no text target reads:
+    # Muse Glimmer's adapter and projection after its tower.
+    tower_tensors: tuple[str, ...] = ()
     # Whether its models run a looped adapter's passes (--loop-adapter).
     loops: bool = False
     # The drafts the family named before draft_repo, newest first. Where its
@@ -144,6 +153,23 @@ FAMILIES = (
         image_format=INKLING_IMAGES,
         projectors=("BF16", "F32", "F16", "Q8_0"),
         text_fallback=True,
+    ),
+    # Its tower is its MLX checkpoints' own, in MLX's names and the
+    # original's, and a muse-glimmer projector beside its GGUFs: Unsloth
+    # publishes one of Q8_0 matrices and one of Q4_K and Q6_K matrices.
+    ModelFamily(
+        "Muse Glimmer",
+        "z-lab/Muse-Glimmer-30B-DFlash2",
+        GLIMMER,
+        GLIMMER_SAMPLING,
+        image_format=GLIMMER_IMAGES,
+        projectors=("BF16", "F32", "F16", "Q8_0", "K-quant"),
+        tower_tensors=(
+            "vision_adapter.",
+            "vision_projection.",
+            "model.vision_adapter.",
+            "model.vision_projection.",
+        ),
     ),
 )
 

@@ -23,19 +23,42 @@ inline device uchar *splash_kv_extent(SplashKvPage page, uint index) {
 }
 
 // One page's bytes of keys (or values) and of their scales in one layer, and
-// a (KV head, token)'s (kv_paging.h SplashKvFormat).
+// a (KV head, token)'s (kv_paging.h SplashKvFormat). A format that stores
+// values at a width of their own (kv_paging.h SplashKvPlanes) has values'
+// bytes of their own, TokenValueData and ValueData; any other's are Data's.
 template <uint KVHeads, uint HeadDim, typename CacheElement> struct SplashKvPageBytes {
   static constexpr constant uint TokenData = splash_kv_data_bytes<CacheElement, HeadDim>();
   static constexpr constant uint TokenScale = splash_kv_scale_bytes<CacheElement, HeadDim>();
   static constexpr constant uint Data = KVHeads * SplashKvPageTokens * TokenData;
   static constexpr constant uint Scale = KVHeads * SplashKvPageTokens * TokenScale;
+  static constexpr constant uint TokenValueData = splash_kv_data_bytes<CacheElement, HeadDim, true>();
+  static constexpr constant uint ValueData = KVHeads * SplashKvPageTokens * TokenValueData;
 };
 
+// Where the layer `layer` of a pool of extents of extent_pages pages sits
+// (abi/KvExtent.h splash_kv_layer), by a format's page bytes.
+template <class Bytes> inline SplashKvLayer splash_kv_layer_of(uint extent_pages, uint layer) {
+  if constexpr (Bytes::ValueData == Bytes::Data)
+    return splash_kv_layer(extent_pages, Bytes::Data, Bytes::Scale, layer);
+  else
+    return splash_kv_layer(extent_pages, Bytes::Data, Bytes::ValueData, Bytes::Scale, layer);
+}
+
+// Where tensor `tensor` of a layer's first page sits in its region, by a
+// format's page bytes.
+template <class Bytes> inline ulong splash_kv_tensor_offset(uint extent_pages, uint tensor) {
+  if constexpr (Bytes::ValueData == Bytes::Data)
+    return splash_kv_offset(extent_pages, Bytes::Data, Bytes::Scale, 0, tensor, 0);
+  else
+    return splash_kv_offset(extent_pages, Bytes::Data, Bytes::ValueData, Bytes::Scale, 0, tensor, 0);
+}
+
 // One KV head's slab of each tensor of a page, its format's stored elements
-// and scales; a format without scales has none.
+// (each plane's, kv_paging.h SplashKvPlanes) and scales; a format without
+// scales has none.
 template <typename CacheElement> struct SplashKvPageTensors {
-  device typename SplashKvFormat<CacheElement>::Stored *keys;
-  device typename SplashKvFormat<CacheElement>::Stored *values;
+  device typename SplashKvPlanes<CacheElement>::Key *keys;
+  device typename SplashKvPlanes<CacheElement>::Value *values;
   device typename SplashKvFormat<CacheElement>::Scale *key_scales;
   device typename SplashKvFormat<CacheElement>::Scale *value_scales;
 };
@@ -54,20 +77,19 @@ template <uint KVHeads, uint HeadDim, typename CacheElement> struct SplashKvAddr
 
   SplashKvAddressing(SplashKvLayer kv, uint kv_head)
       : layer_offset(kv.offset), head(kv_head),
-        key_scales_offset(splash_kv_offset(kv.extent_pages, Bytes::Data, Bytes::Scale,
-                                           0, SPLASH_KV_KEY_SCALES, 0)),
-        values_offset(splash_kv_offset(kv.extent_pages, Bytes::Data, Bytes::Scale,
-                                       0, SPLASH_KV_VALUES, 0)),
-        value_scales_offset(splash_kv_offset(kv.extent_pages, Bytes::Data,
-                                             Bytes::Scale, 0,
-                                             SPLASH_KV_VALUE_SCALES, 0)) {}
+        key_scales_offset(splash_kv_tensor_offset<Bytes>(kv.extent_pages, SPLASH_KV_KEY_SCALES)),
+        values_offset(splash_kv_tensor_offset<Bytes>(kv.extent_pages, SPLASH_KV_VALUES)),
+        value_scales_offset(splash_kv_tensor_offset<Bytes>(kv.extent_pages, SPLASH_KV_VALUE_SCALES)) {}
 
-  // A format of one element a dimension (INT8, BF16) places its slabs by
-  // the element index functions (kv_paging.h), whose elements are its bytes
-  // a (KV head, token) over its element's; any other by those bytes.
+  // A format of one element a dimension (INT8, BF16, rotated INT8) places
+  // its slabs by the element index functions (kv_paging.h), whose elements
+  // are its bytes a (KV head, token) over its element's; any other by those
+  // bytes, a plane's own (a rotated format's of 4-bit codes).
   SplashKvPageTensors<CacheElement> page(SplashKvPage entry) const {
     using Stored = typename Format::Stored;
     using Scale = typename Format::Scale;
+    using Key = typename SplashKvPlanes<CacheElement>::Key;
+    using Value = typename SplashKvPlanes<CacheElement>::Value;
     const uint index = splash_kv_page_index(entry);
     device uchar *region = splash_kv_extent(entry, index) + layer_offset;
     SplashKvPageTensors<CacheElement> tensors{};
@@ -86,8 +108,11 @@ template <uint KVHeads, uint HeadDim, typename CacheElement> struct SplashKvAddr
     } else {
       const ulong data = ulong(index) * Bytes::Data + ulong(head) * SplashKvPageTokens * Bytes::TokenData;
       const ulong scale = ulong(index) * Bytes::Scale + ulong(head) * SplashKvPageTokens * Bytes::TokenScale;
-      tensors.keys = reinterpret_cast<device Stored *>(region + data);
-      tensors.values = reinterpret_cast<device Stored *>(region + values_offset + data);
+      ulong value_data = data;
+      if constexpr (Bytes::ValueData != Bytes::Data)
+        value_data = ulong(index) * Bytes::ValueData + ulong(head) * SplashKvPageTokens * Bytes::TokenValueData;
+      tensors.keys = reinterpret_cast<device Key *>(region + data);
+      tensors.values = reinterpret_cast<device Value *>(region + values_offset + value_data);
       tensors.key_scales = reinterpret_cast<device Scale *>(region + key_scales_offset + scale);
       tensors.value_scales = reinterpret_cast<device Scale *>(region + value_scales_offset + scale);
     }

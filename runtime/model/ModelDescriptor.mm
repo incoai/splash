@@ -7,8 +7,10 @@
 #include "WeightStore.hpp"
 #include "metal/abi/DraftAttention.h"
 #include "metal/abi/ExecutionGeometry.h"
+#include "metal/abi/GlimmerVision.h"
 #include "metal/abi/PagedAttention.h"
 #include "metal/abi/Vision.h"
+#include "ops/GlimmerVision.hpp"
 #include "ops/MoE.hpp"
 
 #import <Foundation/Foundation.h>
@@ -24,6 +26,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <type_traits>
 #include <utility>
 
 namespace splash::model {
@@ -207,6 +210,21 @@ void requireStatedBooleans(NSDictionary *object, std::string_view where,
   for (const auto &[key, expected] : fields)
     if (stated(object, @(key)))
       requireBooleans(object, where, {{key, expected}});
+}
+
+// The numbers object states at keys, where it states them (stated): each
+// value's F32 rounding the one expected (a family's float values, as a
+// config writes their decimals).
+void requireStatedFloats(NSDictionary *object, std::string_view source, std::string_view where,
+                         std::initializer_list<std::pair<const char *, float>> fields) {
+  for (const auto &[key, expected] : fields) {
+    if (!stated(object, @(key))) continue;
+    const std::string label = std::string(where) + " " + key;
+    NSNumber *number = requireNumber(object[@(key)], label);
+    if (static_cast<float>(number.doubleValue) != expected)
+      throw std::invalid_argument(label + " mismatch: " + std::string(source) + " " + number.description.UTF8String +
+                                  ", runtime " + @(expected).description.UTF8String);
+  }
 }
 
 // Each of `layers` layers' type in a layer_types array, the one
@@ -553,6 +571,76 @@ void validateTextConfig(NSDictionary *text, const Inkling2LoopLayout &target, Ta
     if (text[@(key)]) requireBooleans(text, "text config", {{key, expected}});
 }
 
+// Muse Glimmer's text configuration, under text_config of config: the sizes
+// every family's holds (sizeDifference), its FFN width, its window, the
+// layers that slide (layer_types) and its stop tokens, which a config the
+// installer derives from a GGUF states as its header holds them; and where a
+// config states them, its RMS epsilons, q scale, logit scale and softcap,
+// RoPE base and type, the layers RoPE turns (layer_rope_theta: its base, or
+// 0 for a full layer's NoPE), activation, bias-free attention and untied
+// head, which a safetensors target's config.json (the release's) states,
+// and must. Its stop tokens are the text config's eos_token_id, as the
+// installer's config states them; a release's text config states one, its
+// text model's end of text, the first of them, and the config itself all.
+void validateTextConfig(NSDictionary *config, NSDictionary *text, const MuseGlimmerLayout &target,
+                        TargetSource source) {
+  const std::string_view name = sourceName(source);
+  if (const auto difference = sizeDifference(text, target, source)) throw unsupportedModel(difference->difference);
+  requireNumbers(text, name, "text config",
+                 {{"intermediate_size", target.intermediateSize}, {"sliding_window", target.slidingWindow}});
+  requireLayerTypes(requireArray(text, @"layer_types", "text config layer_types"), target, name,
+                    "text config layer_types");
+  const std::span<const uint32_t> stops = target.stopTokens.tokens();
+  if ([text[@"eos_token_id"] isKindOfClass:[NSArray class]] || !stated(text, @"eos_token_id")) {
+    requireWholes(requireArray(text, @"eos_token_id", "text config eos_token_id"), stops, name,
+                  "text config eos_token_id");
+  } else {
+    requireNumbers(text, name, "text config", {{"eos_token_id", stops.front()}});
+    requireWholes(requireArray(config, @"eos_token_id", "config eos_token_id"), stops, name, "config eos_token_id");
+  }
+  const bool release = source == TargetSource::Safetensors;
+  const std::initializer_list<std::pair<const char *, float>> floats{
+      {"rms_norm_eps", target.statedNormEpsilon},
+      {"post_norm_eps", target.postNormEpsilon},
+      {"qk_scale_factor", kMuseGlimmerQueryScale},
+      {"output_multiplier", target.logitScale},
+      {"final_logit_softcapping", target.logitSoftcap}};
+  if (release)
+    for (const auto &field : floats)
+      static_cast<void>(requireNumber(text[@(field.first)], "text config " + std::string(field.first)));
+  requireStatedFloats(text, name, "text config", floats);
+  if (NSDictionary *rope = release ? requireObject(text, @"rope_parameters", "text config rope_parameters")
+                                   : text[@"rope_parameters"]) {
+    requireStatedFloats(rope, name, "text config rope_parameters", {{"rope_theta", target.rotaryTheta}});
+    if (stated(rope, @"rope_type"))
+      requireEqual(requireString(rope, @"rope_type", "text config rope_parameters rope_type"), "default", name,
+                   "text config rope_parameters rope_type");
+  }
+  if (release || stated(text, @"layer_rope_theta")) {
+    NSArray *thetas = requireArray(text, @"layer_rope_theta", "text config layer_rope_theta");
+    if (thetas.count != target.layers)
+      throw std::invalid_argument("text config layer_rope_theta count mismatch: " + std::string(name) + " " +
+                                  std::to_string(thetas.count) + ", runtime " + std::to_string(target.layers));
+    for (uint32_t layer = 0; layer < target.layers; ++layer) {
+      const std::string label = "text config layer_rope_theta " + std::to_string(layer);
+      const float expected = target.unrotatedLayers >> layer & 1 ? 0.0F : target.rotaryTheta;
+      if (requireNumber(thetas[layer], label).floatValue != expected)
+        throw std::invalid_argument(label + " mismatch: " + std::string(name) + " " +
+                                    requireNumber(thetas[layer], label).description.UTF8String + ", runtime " +
+                                    @(expected).description.UTF8String);
+    }
+  }
+  bool activation = false;
+  for (NSString *key in @[ @"hidden_act", @"hidden_activation" ])
+    if (stated(text, key)) {
+      requireEqual(requireString(text, key, "text config activation"), "silu", name, "text config activation");
+      activation = true;
+    }
+  if (release && !activation) throw std::invalid_argument("text config hidden_activation must be a string");
+  for (const char *key : {"attention_bias", "tie_word_embeddings"})
+    if (release || stated(text, @(key))) requireBooleans(text, "text config", {{key, false}});
+}
+
 // The mask token a DFlash2 draft of a family whose drafts choose theirs
 // names (dflash_config.mask_token_id), which must be one of the target's
 // reserved tokens; readDraftLayout then holds the draft to it.
@@ -744,8 +832,13 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
                  {{"hidden_size", target.hiddenSize},
                   {"vocab_size", target.vocabularySize},
                   {"head_dim", SPLASH_DRAFT_HEAD_DIMENSION},
-                  {"sliding_window", ExecutionLimits::draftContextTokens},
-                  {"rms_norm_eps", SPLASH_RMS_EPSILON}});
+                  {"sliding_window", ExecutionLimits::draftContextTokens}});
+  // Its epsilon: the kernels' compiled one, or the one its family states and
+  // runs as it (QwenTargetDimensions::statedNormEpsilon).
+  if (target.statedNormEpsilon)
+    requireStatedFloats(draft, "checkpoint", "draft config", {{"rms_norm_eps", target.statedNormEpsilon}});
+  else
+    requireNumbers(draft, "checkpoint", "draft config", {{"rms_norm_eps", SPLASH_RMS_EPSILON}});
   // Its attention heads, a pair the kernels are built for (draftLayout
   // refuses another), and whether its block rows attend causally
   // (is_causal): Qwen4-35B-A3B's drafts' do, the other families' drafts'
@@ -816,9 +909,12 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
                   {"mask_token_id", target.maskToken}});
   // Scales the draft kernels do not take, 1 where a config states them: its
   // logits' multiplier before any softcap (output_multiplier) and its token
-  // rows' scale (input_embedding_scale).
+  // rows' scale (input_embedding_scale). A draft of a family whose head's
+  // finish scales its logits (QwenTargetDimensions::logitScale) states its
+  // target's multiplier, held below.
   for (const char *scale : {"output_multiplier", "input_embedding_scale"})
-    if (stated(flash, @(scale))) requireNumbers(flash, "checkpoint", "draft config dflash_config", {{scale, 1.0}});
+    if (stated(flash, @(scale)) && (std::string_view(scale) != "output_multiplier" || target.logitScale == 1.0F))
+      requireNumbers(flash, "checkpoint", "draft config dflash_config", {{scale, 1.0}});
   // The block it was trained to fill: the kernels' rows or more, of which a
   // cycle drafts the first (Ornith-1.5-122B's fills 16). Its weights have no
   // part of the block's length.
@@ -849,8 +945,19 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
   // vocabularyTokens): the softcap, which its selector's scores take after
   // their edges (selector_softcap_mode after_correction, the one placement
   // the selector runs), stated where its target has one; and its tokens
-  // (valid_vocab_size).
-  if (target.logitSoftcap != 0.0F || stated(flash, @"final_logit_softcapping")) {
+  // (valid_vocab_size). A finish that scales the logits (Muse Glimmer's)
+  // runs whole before the selector, as such a draft was trained: it states
+  // its target's multiplier and softcap, and no selector placement.
+  if (target.logitScale != 1.0F) {
+    const std::initializer_list<std::pair<const char *, float>> finish{
+        {"output_multiplier", target.logitScale}, {"final_logit_softcapping", target.logitSoftcap}};
+    for (const auto &field : finish)
+      static_cast<void>(requireNumber(flash[@(field.first)], "draft config dflash_config " + std::string(field.first)));
+    requireStatedFloats(flash, "checkpoint", "draft config dflash_config", finish);
+    if (stated(flash, @"selector_softcap_mode"))
+      throw std::invalid_argument("draft config dflash_config selector_softcap_mode is not taken by a draft whose "
+                                  "logits its target's finish scales");
+  } else if (target.logitSoftcap != 0.0F || stated(flash, @"final_logit_softcapping")) {
     requireNumbers(flash, "checkpoint", "draft config dflash_config",
                    {{"final_logit_softcapping", target.logitSoftcap}});
     requireEqual(requireString(flash, @"selector_softcap_mode", "draft config selector_softcap_mode"),
@@ -876,12 +983,13 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
   const bool finalNorm = !targetLayers.empty() && targetLayers.back() == target.layers;
   if (stated(flash, @"capture_final_norm"))
     requireBooleans(flash, "draft config dflash_config", {{"capture_final_norm", finalNorm}});
-  const DFlashDraftLayout layout =
+  DFlashDraftLayout layout =
       draftLayout(target.hiddenSize, target.vocabularySize,
                   requireWhole(draft[@"num_hidden_layers"], "draft config num_hidden_layers"),
                   requireWhole(draft[@"intermediate_size"], "draft config intermediate_size"),
                   requireNumber(rope[@"rope_theta"], "draft config rope_parameters rope_theta").floatValue,
                   targetLayers, heads);
+  layout.normEpsilon = target.statedNormEpsilon;
   // Every layer slides (layer_types), as the draft kernels attend each
   // layer's window (sliding_window) alone: a full layer read as sliding
   // drafts from keys it was not trained on, and decodes slower.
@@ -966,6 +1074,49 @@ void validateVisionConfig(NSDictionary *vision, const ops::VisionLayout &layout,
     throw std::invalid_argument("vision deepstack layers are unsupported");
 }
 
+// Muse Glimmer's vision tower's config (vision_config, muse_glimmer_vision,
+// and the projector's sizes beside it), which the installer derives from a
+// GGUF's mmproj too: the tower the layout describes, its window blocks every
+// one but every fourth and the last, as ops::GlimmerVision::fullAttention
+// runs them.
+void validateGlimmerVisionConfig(NSDictionary *config, NSDictionary *vision, const ops::VisionLayout &layout,
+                                 TargetSource source) {
+  const auto where = sourceName(source);
+  requireEqual(requireString(vision, @"model_type", "vision config model_type"), "muse_glimmer_vision", where,
+               "vision config model_type");
+  requireNumbers(vision, where, "vision config",
+                 {{"num_hidden_layers", layout.depth},
+                  {"hidden_size", layout.hiddenSize},
+                  {"num_attention_heads", layout.heads},
+                  {"intermediate_size", layout.intermediateSize},
+                  {"patch_size", layout.patchSize},
+                  {"patch_temporal", 2},
+                  {"merge_size", layout.spatialMerge},
+                  {"pos_emb_height", layout.positionGridSide},
+                  {"pos_emb_width", layout.positionGridSide}});
+  // A GGUF states its epsilon as a float32, which an MLX release's 1e-5 is.
+  requireNumber(vision[@"layer_norm_eps"], "vision config layer_norm_eps");
+  requireStatedFloats(vision, where, "vision config",
+                      {{"layer_norm_eps", static_cast<float>(SPLASH_GLIMMER_VISION_NORM_EPSILON)}});
+  requireEqual(requireString(vision, @"hidden_act", "vision config hidden_act"), "gelu", where,
+               "vision config hidden_act");
+  NSDictionary *rope = requireObject(vision, @"rope_parameters", "vision config rope_parameters");
+  requireNumber(rope[@"rope_theta"], 10000.0, where, "vision config rope_theta");
+  NSArray *types = requireArray(vision, @"layer_types", "vision config layer_types");
+  if (types.count != layout.depth) throw std::invalid_argument("vision config layer_types count mismatch");
+  for (uint32_t index = 0; index < layout.depth; ++index)
+    if (![types[index] isEqual:ops::GlimmerVision::fullAttention(index, layout.depth) ? @"full_attention"
+                                                                                      : @"window_attention"])
+      throw std::invalid_argument("vision config layer_types " + std::to_string(index) + " must be " +
+                                  (ops::GlimmerVision::fullAttention(index, layout.depth) ? "full_attention"
+                                                                                          : "window_attention"));
+  requireNumbers(config, where, "config",
+                 {{"out_hidden_size", layout.mergedHiddenSize},
+                  {"projector_hidden_size", layout.projectorHiddenSize}});
+  requireEqual(requireString(config, @"projector_hidden_act", "config projector_hidden_act"), "gelu", where,
+               "config projector_hidden_act");
+}
+
 // The descriptor, named name, of an upstream model of the family its text
 // config's model type names, from the source formats its record names, with
 // each config checked: the target's, as those formats require, its vision
@@ -1017,7 +1168,12 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
   // holds its draft's.
   DFlashDraftLayout dflashLayout;
   std::visit([&](auto &layout) {
-    validateTextConfig(text, layout, targetSource);
+    // Muse Glimmer's check reads the config's stop tokens beside its text
+    // config's.
+    if constexpr (std::is_same_v<std::decay_t<decltype(layout)>, MuseGlimmerLayout>)
+      validateTextConfig(config, text, layout, targetSource);
+    else
+      validateTextConfig(text, layout, targetSource);
     if (targetSource == TargetSource::Safetensors) requireQuantization(config);
     if (targetSource == TargetSource::Gguf && layout.ffnKind == QwenFfnKind::SparseMoe)
       layout.experts = ggufRoutedExperts(text, layout);
@@ -1029,9 +1185,13 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
       [](const auto &layout) { return ops::visionLayout(layout.visionTower, layout.hiddenSize); }, *target);
   ModelDescriptor result =
       makeModelDescriptor(std::move(name), *target, dflashLayout, vision, targetSource, visionSource);
-  if (result.hasVision())
-    validateVisionConfig(requireObject(config, @"vision_config", "vision config"), result.vision,
-                         result.targetSource);
+  if (result.hasVision()) {
+    NSDictionary *visionConfig = requireObject(config, @"vision_config", "vision config");
+    if (result.vision.tower == ops::VisionTower::MuseGlimmer)
+      validateGlimmerVisionConfig(config, visionConfig, result.vision, result.targetSource);
+    else
+      validateVisionConfig(visionConfig, result.vision, result.targetSource);
+  }
   return result;
 }
 
@@ -1188,7 +1348,8 @@ std::vector<FamilyFacts> familyFacts() {
                      .recurrentState = layout.gdnStateLayout().layers > 0,
                      .pleTable = layout.pleNgram > 0,
                      .sparseKv = sparseKvShape(layout).has_value(),
-                     .denseFfn = layout.ffnKind == QwenFfnKind::Dense,
+                     // A post-FFN norm (Muse Glimmer's) keeps the split off (aneFfnLayers).
+                     .denseFfn = layout.ffnKind == QwenFfnKind::Dense && !layout.postNormEpsilon,
                      .contextTokens = layout.nativeContextTokens,
                      .maximumContextTokens = layout.maximumContextTokens(),
                      .activations = layout.activations == ops::Int8Activations::On ? "auto" : "bf16",
@@ -1199,6 +1360,12 @@ std::vector<FamilyFacts> familyFacts() {
 
 std::optional<std::string> kvFormatRefusal(const ModelDescriptor &model, kv::Format format) {
   if (model.kvFormats() & kv::formatBit(format)) return std::nullopt;
+  // A rotated format turns each head by a Hadamard rotation of its width
+  // (SPLASH_KV_ROTATION_FITS), which a family takes where its heads fit it.
+  if (kv::rotated(format))
+    return "--kv-format " + std::string(kv::formatName(format)) +
+           " takes KV heads a power of two of at least 32 dimensions wide; " + std::string(model.family()) +
+           " takes " + kv::formatChoices(model.kvFormats());
   // The families trained with it, beside the formats every family takes.
   std::string trained;
   forEachFamily([&](const auto &family) {

@@ -276,9 +276,10 @@ Responses or Messages one: 1.0, 0.95 and 20 for the Qwen families and Flint
 (Qwen's, and the same numbers in Flint's GGUF release), but 0.6, 0.95 and 20
 for Qwen3.5-122B-A10B (its and Ornith-1.5-122B's), and for Inkling-2-Mini
 `temperature` 1.0, the only value its file sets, with `top_p` 1.0 and `top_k`
-0, so that it samples over every token. The publishers set no penalties: a
-model card's other sets, such as Qwen's for thinking off (`temperature` 0.7,
-`top_p` 0.8, `presence_penalty` 1.5) and the `presence_penalty` 1.5 that
+0, so that it samples over every token, and for Muse Glimmer 0, 1.0 and 0,
+whose release decodes greedily (`do_sample` false). The publishers set no
+penalties: a model card's other sets, such as Qwen's for thinking off
+(`temperature` 0.7, `top_p` 0.8, `presence_penalty` 1.5) and the `presence_penalty` 1.5 that
 Qwen3.6-35B-A3B's and Qwen3.5-122B-A10B's cards give for general tasks, are
 for a client to send or for `--sampling-default`. Each field that is out of
 range returns 400 naming it, on every route. A
@@ -522,7 +523,10 @@ name, and a strict tool's arguments to its schema; other tools' arguments stay
 free. A strict tool's parameters come in schema order, as OpenAI's strict mode
 writes them, which requires every field; an optional field written after a
 later one cannot be placed. A Responses tool that omits `strict` is not
-strict.
+strict. For Muse Glimmer the grammar holds the output to its messages: each
+call is a message to its function, a text answer or a response format's JSON
+is its message to the user, which under `auto` may come before the calls, and
+no message to the user follows a call ([chat formats](models.md#chat-formats)).
 
 The model writes each argument as text, which converts by the JSON types the
 tool declares for that parameter. A type name reads whatever its case and the
@@ -602,16 +606,23 @@ syntax ([chat formats](models.md#chat-formats)). In Qwen's XML a call opens at
 `\n</parameter>\n` where the next parameter, `</function>` or `</tool_call>`
 follows; in Flint's GLM tags a call opens at `<tool_call>`, the function's name
 follows it up to the first tag, and a value ends at `</arg_value>` where the
-next `<arg_key>` or `</tool_call>` follows. A value may hold the tags in any
-other order, as a file an agent writes may. Tags written otherwise are text.
+next `<arg_key>` or `</tool_call>` follows; in Muse Glimmer's ATEM markup a call
+is a message to its function, opening at `<|start|>assistant to=` (its first
+message's at ` to=`, after the generation prompt), the recipient up to
+`<|message|>` is its name, and a value ends at `</atem:parameter>\n` where the
+next `<atem:parameter name="`, `</atem:invoke>` or `</atem:function_calls>`
+follows. A value may hold the tags in any other order, as a file an agent
+writes may. Tags written otherwise are text.
 Besides:
 
 - names lose the space around them, and a call's name is one a tool could be
   declared under, by the rule for a tool's name below: an opening that names
   no function, or whose name is not one, such as a name too long or one
   holding a line break, opens no call and reads as the text the model wrote,
-  and a call after it still reads; a `</think>` token in text is dropped, and
-  a `</think>` the model spells in text is text;
+  and a call after it still reads; the format's framing in text is dropped: a
+  `</think>` token, and Muse Glimmer's `<|eom|>` between its messages and the
+  header of its message to the user; a `</think>` the model spells in text is
+  text;
 - where the model writes a call's arguments as JSON (Inkling), a call whose
   header names no function, `<|message_model|><|content_invoke_tool_json|>`,
   is named by its object's `name` as a header would name it, by the same rule,
@@ -625,11 +636,12 @@ Besides:
   as a `tool_use` block's `input` in a Messages history, five levels into the
   body;
 - a call's opening also ends the reasoning where a call may follow, but for a
-  model that opens its reasoning itself, as Flint does, which closes it before
-  a call.
+  model that opens its reasoning itself, as Flint and Muse Glimmer do, which
+  closes it before a call.
 
 `dev/tests/server/test_tool_call_reading.py` holds model outputs with the calls
-and content they read as, and `dev/tests/server/test_chat_formats.py` Flint's.
+and content they read as, `dev/tests/server/test_chat_formats.py` Flint's and
+`dev/tests/server/test_chat_format_glimmer.py` Muse Glimmer's.
 
 A strict tool's schema is checked against its JSON Schema dialect on arrival,
 and every tool's arguments are framed through schema composition and local
@@ -653,7 +665,9 @@ objects and arrays, in which an object's `properties` map is a level of its
 own, and reference no remote document, or the request returns 400, as it does
 for one whose local references chain deeper than the server can follow in
 framing its grammar, but under Inkling, whose grammar takes the schema as JSON,
-unframed. Any other tool is declared as sent, and its parameters take the types
+unframed. Any other tool is declared as sent (a Muse Glimmer tool without a
+`description` or `parameters`, which its template writes without checking for
+them, with `""` or an empty object schema), and its parameters take the types
 its schema declares, valid or not; the arguments of one whose schema nests
 deeper or allows no object, whose references form a cycle or chain deeper than
 the server can follow, or whose framing exceeds the budget stay text, as those
@@ -883,10 +897,12 @@ system prompt and A–P option order. It returns the exact rendered prompt's SHA
 answer token IDs, raw option logits, normalized probabilities and zero completion
 tokens. Every answer label must round-trip as one token, including at the actual
 assistant prompt boundary. Prompts render without thinking, as effort `none`
-renders them. A model that opens its reasoning itself (Flint), which no effort
-turns off, would open it where the generation prompt ends: its prompt ends with
-an empty think block, `<think></think>`, and the answer slots are read after it,
-where its answer starts. Besides the row it takes `model`, `timeout`,
+renders them. A model that opens its reasoning itself (Flint, Muse Glimmer),
+which no effort turns off, would open it where the generation prompt ends: its
+prompt ends with empty reasoning, `<think></think>`, or Muse Glimmer's
+` to=self<|message|><|eom|>` and the header of its message to the user, and the
+answer slots are read after it, where its answer starts. Besides the row it
+takes `model`, `timeout`,
 `priority` and `cache_salt` as the generation APIs do ([request
 fields](#request-fields)); other generation controls return errors rather than
 silently changing the scoring protocol. A row's text is text to the model, as a
@@ -908,8 +924,9 @@ share the scheduler. Disconnects and timeouts cancel the current question.
 
 Preparation renders each prompt once, then enforces the context limit and the
 batch token budget before the per-slot boundary checks. A label can change only
-the tokens after the prompt's last message boundary (`<|im_end|>`, or Flint's
-`<|assistant|>`), which the tokenizer encodes on its own, so each check encodes
+the tokens after the prompt's last message boundary (`<|im_end|>`, Flint's
+`<|assistant|>` or Muse Glimmer's `<|eot|>`), which the tokenizer encodes on its
+own, so each check encodes
 that end with the option appended rather than the whole prompt. The checks
 observe the request deadline and stop when the client disconnects.
 Prompts that exceed the context limit are rejected, not truncated.
@@ -982,7 +999,7 @@ fields; additional fields may be added:
 | `maximum_context_tokens` | Declared context limit; available memory may limit admission |
 | `thermal_state` | The Mac's thermal state as macOS reports it: `nominal`, `fair`, `serious` or `critical`. As the Mac heats, its CPU and GPU clocks drop and prefill and decode slow down, on some Macs already at `fair`; readiness ignores it. The engine samples it twice a second and logs each change (`Thermal state: fair → serious`) |
 | `vision`, `input_modalities` | Whether image and PDF input is accepted; `false` and `["text"]` for a model serving without vision |
-| `reasoning_switch` | Whether a request's reasoning effort or `enable_thinking` turns the model's reasoning on and off ([default reasoning effort](server.md#default-reasoning-effort)): `true` for the Qwen families; `false` for Flint, whose model decides each turn, for Inkling 2, whose model is told the effort but opens its reasoning itself and still reasons at `none`, and under `--reasoning-effort`, where the server sets every request's effort |
+| `reasoning_switch` | Whether a request's reasoning effort or `enable_thinking` turns the model's reasoning on and off ([default reasoning effort](server.md#default-reasoning-effort)): `true` for the Qwen families; `false` for Flint, whose model decides each turn, for Inkling 2, whose model is told the effort but opens its reasoning itself and still reasons at `none`, for Muse Glimmer, whose model is told how hard to reason (a strength) but decides each turn whether to, and under `--reasoning-effort`, where the server sets every request's effort |
 | `reasoning_effort` | The effort `--reasoning-effort` gives every request, whatever it asks; `null` without the option |
 | `reasoning_effort_aliases` | Each reasoning effort, a request's own or the server's, that the chat template rejected since the server started, with the alias requests with it were served as, which the log names once ([default reasoning effort](server.md#default-reasoning-effort)): `{"medium": "high"}` once a Qwen4 request asks for `medium`; empty until then |
 | `chat_template.later_system` | `native`, `patched` or `unsupported`: how system messages after the first render (per name for named templates) |

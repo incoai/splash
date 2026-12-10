@@ -2,6 +2,7 @@
 #include "metal/abi/Vision.h"
 #include "model/GgufFile.hpp"
 #include "model/InklingVision.hpp"
+#include "model/MuseGlimmerVision.hpp"
 #include "model/QwenVision.hpp"
 #include "model/SafetensorsCheckpoint.hpp"
 #include "model/VisionPreparation.hpp"
@@ -183,6 +184,7 @@ void bindMmproj(const GgufFile &gguf, const ops::VisionLayout &layout, Plan &pla
 
 // The sections of the layout's tower's image.
 Plan plan(const ops::VisionLayout &layout) {
+  if (layout.tower == ops::VisionTower::MuseGlimmer) return museGlimmerVisionPlan(layout);
   return layout.tower == ops::VisionTower::Inkling ? inklingVisionPlan(layout) : qwenPlan(layout);
 }
 
@@ -207,14 +209,17 @@ VisionLoader::VisionLoader(const std::filesystem::path &directory, VisionSource 
   planned->layout = layout;
   planned->plan = plan(layout);
   const bool inkling = layout.tower == ops::VisionTower::Inkling;
+  const bool glimmer = layout.tower == ops::VisionTower::MuseGlimmer;
   if (source == VisionSource::Safetensors) {
     planned->checkpoint = std::make_unique<SafetensorsCheckpoint>(directory);
     if (inkling) bindInklingCheckpoint(*planned->checkpoint, layout, planned->plan);
+    else if (glimmer) bindMuseGlimmerCheckpoint(*planned->checkpoint, layout, planned->plan);
     else bindCheckpoint(*planned->checkpoint, layout, planned->plan);
   } else if (source == VisionSource::Gguf) {
     planned->mmproj = std::make_unique<WeightSource>(directory / "mmproj.gguf");
     const GgufFile mmproj(*planned->mmproj);
     if (inkling) bindInklingMmproj(mmproj, layout, planned->plan);
+    else if (glimmer) bindMuseGlimmerMmproj(mmproj, layout, planned->plan);
     else bindMmproj(mmproj, layout, planned->plan);
   } else {
     throw WeightStoreError("only MLX and GGUF vision sources are written into images");
@@ -253,8 +258,9 @@ VisionTowerWeights loadVisionTowerWeights(metal::MetalBackend &backend, WeightIm
   const ops::VisionLayout &layout = source.layout();
   VisionTowerWeights result;
   WeightFile file = images.load(source.image());
-  result.tensors = layout.tower == ops::VisionTower::Inkling ? readInklingVision(file, layout, source.imagePlan())
-                                                             : readQwenVision(file, layout);
+  result.tensors = layout.tower == ops::VisionTower::Inkling       ? readInklingVision(file, layout, source.imagePlan())
+                   : layout.tower == ops::VisionTower::MuseGlimmer ? readMuseGlimmerVision(file, layout, source.imagePlan())
+                                                                   : readQwenVision(file, layout);
   file.finish();
   result.files.push_back(file.record());
   result.actualAllocatedBytes =
@@ -263,8 +269,9 @@ VisionTowerWeights loadVisionTowerWeights(metal::MetalBackend &backend, WeightIm
 }
 
 // The writer relies on the patch embedding's width, two frames of RGB
-// patches for a Qwen tower and one of Inkling's, whose stored width only
-// adds zero columns, and on padding that only adds rows or columns.
+// patches for a Qwen or Muse Glimmer tower and one of Inkling's, whose
+// stored width only adds zero columns, and on padding that only adds rows or
+// columns.
 void requireVisionLayout(const ops::VisionLayout &layout) {
   const uint32_t frames = layout.tower == ops::VisionTower::Inkling ? 1 : 2;
   if (!layout.depth || !layout.hiddenSize || !layout.patchDimension || !layout.intermediateSize ||

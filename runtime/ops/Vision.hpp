@@ -15,8 +15,11 @@ namespace splash::ops {
 // (ImageEncoder): Qwen3.5's (ops::Vision), a ViT over 16-pixel patches of two
 // frames whose merger has a LayerNorm of its own; and Inkling 2's
 // (ops::InklingVision), a ViT with a class token and LayerScale over
-// 20-pixel patches of one frame, merged into a projector without biases.
-enum class VisionTower : uint8_t { Qwen, Inkling };
+// 20-pixel patches of one frame, merged into a projector without biases;
+// and Muse Glimmer's (ops::GlimmerVision), a ViT of window and full blocks
+// over 14-pixel patches of two frames, merged into an adapter and a
+// projection without biases.
+enum class VisionTower : uint8_t { Qwen, Inkling, MuseGlimmer };
 
 // A vision tower's geometry. The defaults are Qwen3.5's 27 blocks;
 // outputHiddenSize, the width of the text model its merger projects into, is
@@ -39,6 +42,9 @@ struct VisionLayout final {
   uint32_t positionGridSide = 48;
   uint32_t patchSize = 16;
   uint32_t spatialMerge = 2;
+  // The width of the rows between the merger's projections where it is not
+  // the merged rows' (0): Muse Glimmer's adapter of 4096.
+  uint32_t projectorHiddenSize = 0;
 
   bool operator==(const VisionLayout &) const = default;
 };
@@ -61,10 +67,32 @@ inline constexpr VisionLayout kInklingVisionLayout{.tower = VisionTower::Inkling
                                                    .patchSize = 20,
                                                    .spatialMerge = 2};
 
+// Muse Glimmer's tower (vision_config muse_glimmer_vision): 50 blocks of
+// width 1536, 16 heads of 96, an MLP of 8960, 14-pixel RGB patches of two
+// frames (1176 values, stored padded to 1280), a learned 32x32 position
+// table, and a 2x2 merge into 6144, which its adapter of 4096
+// (ops::GlimmerVision) takes.
+inline constexpr VisionLayout kMuseGlimmerVisionLayout{.tower = VisionTower::MuseGlimmer,
+                                                       .depth = 50,
+                                                       .hiddenSize = 1536,
+                                                       .patchDimension = 1176,
+                                                       .paddedPatchDimension = 1280,
+                                                       .intermediateSize = 8960,
+                                                       .paddedIntermediateSize = 8960,
+                                                       .mergedHiddenSize = 6144,
+                                                       .heads = 16,
+                                                       .headDimension = 96,
+                                                       .positionGridSide = 32,
+                                                       .patchSize = 14,
+                                                       .spatialMerge = 2,
+                                                       .projectorHiddenSize = 4096};
+
 // The layout of `tower` whose merger projects into a text model of
 // `outputHiddenSize`.
 [[nodiscard]] constexpr VisionLayout visionLayout(VisionTower tower, uint32_t outputHiddenSize) noexcept {
-  VisionLayout layout = tower == VisionTower::Inkling ? kInklingVisionLayout : VisionLayout{};
+  VisionLayout layout = tower == VisionTower::Inkling       ? kInklingVisionLayout
+                        : tower == VisionTower::MuseGlimmer ? kMuseGlimmerVisionLayout
+                                                            : VisionLayout{};
   layout.outputHiddenSize = outputHiddenSize;
   return layout;
 }
@@ -87,7 +115,11 @@ struct VisionBlock final {
 // (mergerNorm). Inkling's prepends a class token, its embedding and its
 // position as two rows (classToken), and norms the embeddings before the
 // blocks (inputNorm); its merger projections have zero biases, as its patch
-// embedding has, and its image stores them so.
+// embedding has, and its image stores them so. Glimmer's norms the
+// embeddings before the blocks (inputNorm) and the blocks' output
+// (mergerNorm), and its merger is an adapter (mergerUpProjection,
+// mergerDownProjection) and a projection into the text width
+// (outputProjection), each with a zero bias.
 struct VisionWeights final {
   VisionLayout layout;
   DenseWeights patchEmbedding;
@@ -98,6 +130,7 @@ struct VisionWeights final {
   DenseWeights mergerDownProjection;
   metal::MetalBuffer classToken{};
   LayerNormWeights inputNorm{};
+  DenseWeights outputProjection{};
 };
 
 // Input geometry shared by the frontend and runtime: RGB pixels in square

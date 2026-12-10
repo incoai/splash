@@ -225,12 +225,20 @@ def _digest(grid_height, grid_width, pixels, content=None):
 
 
 def prepare(payload: bytes, max_pixels: int = MAX_PIXELS) -> PreparedImage:
-    """Decode, convert to RGB, resize into the grid, and digest the pixels."""
+    """Decode, convert to RGB, resize into Qwen's grid (smart_resize), and
+    digest the pixels."""
+    return prepare_resized(payload, max_pixels, smart_resize, "BICUBIC", PATCH)
+
+
+def prepare_resized(payload, max_pixels, resize, resample, patch):
+    """Decode, convert to RGB, resize to resize's size within max_pixels with
+    the PIL filter resample, and digest the pixels in a grid of patch-pixel
+    patches, which the size fills."""
     from PIL import Image
 
     try:
         with _open(payload) as decoded:
-            height, width = smart_resize(decoded.height, decoded.width, max_pixels)
+            height, width = resize(decoded.height, decoded.width, max_pixels)
             if _upright(decoded):
                 height, width = width, height
             if decoded.has_transparency_data:
@@ -242,15 +250,15 @@ def prepare(payload: bytes, max_pixels: int = MAX_PIXELS) -> PreparedImage:
             else:
                 image = decoded.convert("RGB")
             if (image.height, image.width) != (height, width):
-                image = image.resize((width, height), Image.Resampling.BICUBIC)
+                image = image.resize((width, height), Image.Resampling[resample])
             pixels = image.tobytes()
     except ImageError:
         raise
     except Exception as error:
         raise ImageError(UNPROCESSABLE) from error
-    grid_height, grid_width = height // PATCH, width // PATCH
+    grid_height, grid_width = height // patch, width // patch
     digest_lo, digest_hi = _digest(grid_height, grid_width, pixels)
-    return PreparedImage(grid_height, grid_width, pixels, digest_lo, digest_hi)
+    return PreparedImage(grid_height, grid_width, pixels, digest_lo, digest_hi, patch)
 
 
 def inkling_size(height: int, width: int, max_pixels: int) -> tuple[int, int]:

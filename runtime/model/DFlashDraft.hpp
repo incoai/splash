@@ -98,6 +98,10 @@ struct DFlashDraftLayout final {
   // row.
   std::array<uint32_t, ExecutionLimits::maximumDraftTargetLayers> targetLayers{};
   uint32_t targetLayerCount = 0;
+  // The epsilon of its RMS norms where its target's family states another
+  // than the compiled one (QwenTargetDimensions::statedNormEpsilon, which its
+  // config states too): zero, or Muse Glimmer's 1e-5 (ops::NormWeights::epsilon).
+  float normEpsilon = 0.0F;
 
   [[nodiscard]] constexpr DraftStateLayout stateLayout() const noexcept {
     return {layers, kvHeads, attentionHeadDimension, hiddenSize};
@@ -110,7 +114,7 @@ struct DFlashDraftLayout final {
   [[nodiscard]] constexpr ops::DraftAttentionShape attentionShape() const noexcept {
     return {hiddenSize, dynamicSize, qkvSize, attentionSize,
             attentionSize / attentionHeadDimension, kvHeads,
-            attentionHeadDimension, causalAttention};
+            attentionHeadDimension, causalAttention, normEpsilon};
   }
   // The key and value columns of the fused QKV projection, all the context
   // writers read.

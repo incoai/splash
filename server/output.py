@@ -159,14 +159,27 @@ class ReasoningSplitter:
     (Inkling 2's), the model may name a message between its call_tag and its
     kind, as the format's own parser reads it: a name, text without "<" as
     long as a tool's at most, is dropped with the frame or think_open its
-    kind completes, and a message of any other kind is a call. A text
-    completion, which has no chat format, reasons only where thinking says
-    so, and calls no tool."""
+    kind completes, and a message of any other kind is a call. A format with
+    an output prefix (Muse Glimmer's) has its output read as following that
+    prefix, so that its tags open alike in its first message and its later
+    ones, and the headers that open its answer (answer_opens) are dropped. A
+    text completion, which has no chat format, reasons only where thinking
+    says so, and calls no tool."""
 
     def __init__(self, thinking, tool_calls=False, chat_format=None):
         self.reasoning = thinking
-        self.think_open = THINK_START if chat_format is None else chat_format.think_open
+        # The prefix the output is read after, which its tags begin with
+        # (Muse Glimmer's), and the headers that open its answer, which are
+        # dropped.
+        self.prefix = chat_format.output_prefix if chat_format else ""
+        self.think_open = self.prefix + (
+            THINK_START if chat_format is None else chat_format.think_open
+        )
         self.think_close = THINK_END if chat_format is None else chat_format.think_close
+        self.answer_opens = chat_format.answer_opens if chat_format else ()
+        # Whether the answer's start, which may hold one, is still to come.
+        self.answer_head = not thinking and bool(self.answer_opens)
+        self.head = ""
         # Whether the output may yet open its reasoning: until it shows
         # whether it starts with think_open. A format whose reasoning returns
         # opens it wherever its answer holds think_open (content_tags).
@@ -214,6 +227,7 @@ class ReasoningSplitter:
                 self.content_tags += (self.call_tag,)
 
     def put(self, text):
+        text, self.prefix = self.prefix + text, ""
         if self.opening:
             self.pending += text
             if len(self.pending) < len(self.think_open) and self.think_open.startswith(
@@ -224,6 +238,7 @@ class ReasoningSplitter:
             text, self.pending = self.pending, ""
             if text.startswith(self.think_open):
                 self.reasoning = True
+                self.answer_head = False
                 text = text[len(self.think_open) :]
         if not self.reasoning:
             return self._content(text)
@@ -245,12 +260,29 @@ class ReasoningSplitter:
             self.pending = ""
             self.reasoning = False
             self.separator = marker == self.think_close
+            self.answer_head = bool(self.answer_opens)
             output = [("reasoning_content", reasoning)] if reasoning else []
             return output + self._content(content)
         ready, self.pending = hold_partial(self.pending, *self.ends)
         return [("reasoning_content", ready)] if ready else []
 
     def _content(self, text):
+        if self.answer_head:
+            # Held until it shows whether it starts with an answer header.
+            self.head += text
+            if any(
+                len(self.head) < len(opening) and opening.startswith(self.head)
+                for opening in self.answer_opens
+            ):
+                return []
+            text, self.head = self.head, ""
+            self.answer_head = False
+            for opening in self.answer_opens:
+                if text.startswith(opening):
+                    text = text[len(opening) :]
+                    break
+            if not text:
+                return []
         if self.separator:
             text = text.lstrip("\n")
             if not text:
@@ -322,6 +354,20 @@ class ReasoningSplitter:
                 self.in_call = True
 
     def finish(self):
+        if (
+            self.opening
+            and self.answer_opens
+            and self.think_open.startswith(self.pending)
+        ):
+            # A header of its reasoning the output was cut inside (Muse
+            # Glimmer's message to itself) is no answer text.
+            self.pending = ""
+        if self.head:
+            # A header the output was cut inside is no answer text.
+            text, self.head = self.head, ""
+            if any(opening.startswith(text) for opening in self.answer_opens):
+                return []
+            return [("content", text)]
         if not self.pending:
             return []
         kind = "reasoning_content" if self.reasoning else "content"
@@ -432,13 +478,15 @@ class StreamingToolCallProjector:
     dropped, and a repeated parameter keeps its first value. A value typed
     as string alone, or untyped, streams as written; any other converts at
     its end (convert_value). Text outside calls streams as it arrives, and the
-    reasoning's close there (think_close) is dropped: a model may write one
-    again after its reasoning has ended, or with thinking off.
+    format's framing there is dropped: the reasoning's close (think_close),
+    which a model may write again after its reasoning has ended, or with
+    thinking off, and Muse Glimmer's header of a message to the user
+    (framing). Where tags start at the same place the longest is read, once
+    the text shows which it is.
 
     Without a tool policy the output has no calls: a call's opening is text,
-    and the projector only drops the reasoning's closes, so that every
-    answer reads its text the same way. A structured answer's JSON is left as
-    it is.
+    and the projector only drops the framing, so that every answer reads
+    its text the same way. A structured answer's JSON is left as it is.
     """
 
     def __init__(
@@ -449,6 +497,7 @@ class StreamingToolCallProjector:
         syntax=None,
         think_close=THINK_END,
         streaming=False,
+        framing=(),
     ):
         # The types of the tools its calls name, read as they name them.
         self.tool_types = ParameterTypes(policy) if policy is not None else None
@@ -478,10 +527,13 @@ class StreamingToolCallProjector:
         self.request_id = request_id
         # The layout its calls are read in, which a tool policy needs.
         self.syntax = syntax
-        # The close of the chat format's reasoning, dropped where text holds it.
+        # The close of the chat format's reasoning, dropped where text holds
+        # it, and the format's other tags dropped from the text (Muse
+        # Glimmer's answer headers).
         self.think_close = think_close
+        self.framing = (think_close, *framing)
         self.text_tags = (
-            (syntax.call_open, think_close) if policy is not None else (think_close,)
+            (syntax.call_open, *self.framing) if policy is not None else self.framing
         )
         self.pending = ""
         self.state = "output" if structured else "content"
@@ -751,9 +803,12 @@ class StreamingToolCallProjector:
         self._emit_content(self.text[start : self._consumed()], events)
 
     def _next_tag(self, *tags):
-        """The tag of `tags` that the pending text spells first, and where."""
+        """The tag of `tags` that the pending text spells first, and where;
+        of tags at the same place, the longest."""
         found = [(index, tag) for tag in tags if (index := self.pending.find(tag)) >= 0]
-        return min(found) if found else (-1, None)
+        if not found:
+            return -1, None
+        return min(found, key=lambda item: (item[0], -len(item[1])))
 
     def _name(self, end, keep=False):
         """The name the pending text spells up to `end`, taken off the text
@@ -790,12 +845,21 @@ class StreamingToolCallProjector:
                 break
             if self.state == "content":
                 start, tag = self._next_tag(*self.text_tags)
+                if tag is not None and any(
+                    len(other) > len(rest) and other.startswith(rest)
+                    for rest in (self.pending[start:],)
+                    for other in self.text_tags
+                ):
+                    # A longer tag may yet be spelled where this one starts.
+                    self._emit_content(self.pending[:start], events)
+                    self.pending = self.pending[start:]
+                    break
                 if tag is None:
                     ready, self.pending = hold_partial(self.pending, *self.text_tags)
                     self._emit_content(ready, events)
                     break
                 self._emit_content(self.pending[:start], events)
-                if tag != self.think_close:
+                if tag not in self.framing:
                     # A call's opening, the other tag.
                     self.call_start = self._consumed() + start
                     self.state = "name"
@@ -806,6 +870,16 @@ class StreamingToolCallProjector:
                 # it, or read the tag it begins.
                 if (name := self._name(syntax.name_end, keep=True)) is None:
                     break
+                # A header whose close opens with a token (Muse Glimmer's
+                # <|message|>) is a call's only where the model wrote that
+                # token: one it spelled is text, as any spelled tag is.
+                token = syntax.header_token
+                if token and not self.pending.startswith(token):
+                    if token.startswith(self.pending):
+                        self.pending = name + self.pending
+                        break
+                    self._not_a_call(name, events)
+                    continue
                 self._begin_call(name, events)
                 continue
             if self.state == "body_open":

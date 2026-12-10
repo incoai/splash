@@ -174,6 +174,8 @@ TEST_ATTENTION_PLAN := $(ENGINE_TEST_BUILD)/paged-attention-plan
 TEST_ATTENTION_VARIANTS := $(ENGINE_TEST_BUILD)/attention-variants
 TEST_RELATIVE_ATTENTION := $(ENGINE_TEST_BUILD)/relative-attention
 TEST_ROPE_TABLES := $(ENGINE_TEST_BUILD)/rope-tables
+TEST_GLIMMER_NORMS := $(ENGINE_TEST_BUILD)/glimmer-norms
+TEST_GLIMMER_VISION := $(ENGINE_TEST_BUILD)/glimmer-vision
 TEST_LINEAR_PLAN := $(ENGINE_TEST_BUILD)/linear-plan
 TEST_DFLASH_BATCH_CONTROL_TEST := $(ENGINE_TEST_BUILD)/dflash-batch-control
 TEST_DRAFT_ATTENTION_TEST := $(ENGINE_TEST_BUILD)/draft-attention
@@ -318,6 +320,8 @@ TEST_METAL_TARGETS := $(TEST_DRAFT_PREPARATION) \
 	$(TEST_RELATIVE_ATTENTION) \
 	$(TEST_KERNEL_SELECTION) \
 	$(TEST_ROPE_TABLES) \
+	$(TEST_GLIMMER_NORMS) \
+	$(TEST_GLIMMER_VISION) \
 	$(TEST_LINEAR_PLAN) \
 	$(TEST_RESOURCES_TEST) \
 	$(TEST_KV_PAGE_TIER_TEST) \
@@ -543,6 +547,12 @@ $(TEST_RELATIVE_ATTENTION): dev/tests/engine/relative_attention_metal_test.mm \
 		$(ENGINE_LIBRARY) $(LIB)
 $(TEST_ROPE_TABLES): dev/tests/engine/rope_tables_metal_test.mm \
 		$(ENGINE_LIBRARY) $(LIB)
+$(TEST_GLIMMER_NORMS): dev/tests/engine/glimmer_norms_metal_test.mm \
+		$(ENGINE_LIBRARY) $(LIB)
+# Its CPU reference's GEMMs run on Accelerate.
+$(TEST_GLIMMER_VISION): dev/tests/engine/glimmer_vision_metal_test.mm \
+		$(ENGINE_LIBRARY) $(LIB)
+$(TEST_GLIMMER_VISION): ENGINE_TEST_CXXFLAGS += -DACCELERATE_NEW_LAPACK -framework Accelerate
 $(TEST_LINEAR_PLAN): dev/tests/engine/linear_plan_test.mm \
 		$(ENGINE_LIBRARY) $(LIB)
 $(TEST_DFLASH_BATCH_CONTROL_TEST): dev/tests/engine/dflash_batch_control_metal_test.mm \
@@ -622,7 +632,7 @@ $(TEST_MODEL_CONFIGURATION) $(TEST_DRAFT_PREPARATION) $(TEST_GGUF_PROJECTION) $(
 		$(TEST_GDN_DECODE_TEST) $(TEST_DRAFT_SELECTOR_TEST) \
 		$(TEST_TARGET_SAMPLING_TEST) $(TEST_TARGET_SAMPLING_WIDE_TEST) $(TEST_DENSE_ATTENTION_TEST) $(TEST_INKLING_VISION_METAL_TEST) \
 		$(TEST_DENSE_LINEAR_TEST) $(TEST_Q8_METAL_TEST) $(TEST_Q8_STORAGE_TEST) $(TEST_ATTENTION_VARIANTS) \
-		$(TEST_RELATIVE_ATTENTION) $(TEST_ROPE_TABLES) \
+		$(TEST_RELATIVE_ATTENTION) $(TEST_ROPE_TABLES) $(TEST_GLIMMER_NORMS) $(TEST_GLIMMER_VISION) \
 		$(TEST_METAL_BACKEND_TEST) $(TEST_HANDOFF_TEST) $(TEST_PRESSURE_SERVING) $(TEST_VISION_ENCODER_TEST) \
 		$(TEST_MODEL_RUNTIME_ORACLE) \
 		$(TEST_DECODE_PROFILE) $(TEST_TEACHER_LOGITS) $(TEST_ATTENTION_SWEEP) $(TEST_DRAFT_ATTENTION_SWEEP) \
@@ -816,6 +826,8 @@ test-engine-metal: $(TEST_METAL_TARGETS)
 	$(METAL_TEST_ENV) $(TEST_RELATIVE_ATTENTION) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_KERNEL_SELECTION) --library $(LIB) dev/tests/engine/kernel_selection_golden.txt
 	$(METAL_TEST_ENV) $(TEST_ROPE_TABLES) $(LIB)
+	$(METAL_TEST_ENV) $(TEST_GLIMMER_NORMS) $(LIB)
+	$(METAL_TEST_ENV) $(TEST_GLIMMER_VISION) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_LINEAR_PLAN) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_RESOURCES_TEST) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_KV_PAGE_TIER_TEST) $(TEST_METAL_BACKEND_LIB)
@@ -874,7 +886,7 @@ test-engine-metal: $(TEST_METAL_TARGETS)
 ORACLE_ARGS ?=
 VISION_FIXTURE_FAMILY := import json, pathlib, sys; \
 	model = json.loads((pathlib.Path(sys.argv[1]) / "model.json").read_text()); \
-	print("" if model["vision_format"] == "none" else model["family"].lower())
+	print("" if model["vision_format"] == "none" else model["family"].lower().replace(" ", "-"))
 test-real: preflight $(TARGET) $(TEST_MODEL_RUNTIME_ORACLE) \
 		$(TEST_VISION_ENCODER_TEST) $(LIB)
 	family=$$($(BUILD_ID_PYTHON) -c '$(VISION_FIXTURE_FAMILY)' "$(MODEL_ROOT)") && \

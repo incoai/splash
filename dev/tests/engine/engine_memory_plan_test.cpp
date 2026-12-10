@@ -2,6 +2,7 @@
 #include "TestJson.hpp"
 #include "engine/MemoryPlan.hpp"
 #include "engine/StreamedMemoryPlan.hpp"
+#include "model/MuseGlimmer.hpp"
 #include "TestModel.hpp"
 
 #include <array>

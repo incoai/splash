@@ -48,6 +48,8 @@ model::DFlashDraftLayout draftOf(std::string_view family) {
     return test::flintDraft();
   if (family == model::Inkling2LoopLayout{}.family)
     return test::inkling2Draft();
+  if (family == model::MuseGlimmerLayout{}.family)
+    return test::museGlimmerDraft();
   throw std::logic_error(std::string(family) + " has no draft to take its values with");
 }
 
@@ -95,7 +97,7 @@ std::string familyValues() {
         continue;
       }
       require(refusal == "--kv-format " + std::string(facts.name) + " is the KV format Qwen4-35B-A3B was trained with; " +
-                             std::string(family.family) + " takes int8 or bf16",
+                             std::string(family.family) + " takes " + kv::formatChoices(own.kvFormats),
               std::string(family.family) + "'s refusal of " + std::string(facts.name) + " is " + refusal.value_or("none"));
     }
     for (const kv::Format format : formats) {

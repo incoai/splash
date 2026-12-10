@@ -210,3 +210,17 @@ struct SplashKvStageParams {
 
 static_assert(sizeof(SplashKvStageParams) == 28,
               "KV stage parameters are 28 bytes on both sides");
+
+// The same for a format that stores keys and values at widths of their own
+// (paged_kv_stage_layer_planes): key_bytes and value_bytes for each.
+struct SplashKvPlanesStageParams {
+  SplashKvLayer pool;
+  SplashKvLayer staged;
+  uint32_t first_page;
+  uint32_t key_bytes;
+  uint32_t value_bytes;
+  uint32_t scale_bytes;
+};
+
+static_assert(sizeof(SplashKvPlanesStageParams) == 32,
+              "KV planes stage parameters are 32 bytes on both sides");
