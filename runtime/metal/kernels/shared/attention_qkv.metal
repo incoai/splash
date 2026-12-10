@@ -9,8 +9,8 @@
 
 // W: the q/k norm weights' stored type (float: a GGUF's F32 norms, _f32);
 // CacheElement and ValuesTokenMajor: the layer's pages' (int8_t for q8_,
-// SplashKvNvfp4 for nvfp4_, a rotated format's for r8_, rk8v4_, rk5v4_ and
-// r4_, kv_paging.h SPLASH_KV_ROTATED_FORMATS, and
+// SplashKvNvfp4 for nvfp4_, a rotated format's for r8_, rk8v4_ and r4_,
+// kv_paging.h SPLASH_KV_ROTATED_FORMATS, and
 // token-major values for the selected blocks' readers); HeadDim, RotaryPairs
 // and Gated: full_qkv_storage_phase's. A sequence's page table is its binding
 // among the eight (SPLASH_LANE_BINDING).

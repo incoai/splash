@@ -120,7 +120,7 @@ class OptionReportTests(unittest.TestCase):
         # The --kv-format values each family's models take, which the app's
         # menu offers: NVFP4 only for the family trained with it, and the
         # rotated formats for every family.
-        rotated = ["rot8", "rot-k8v4", "rot-k5v4", "rot4"]
+        rotated = ["rot8", "rot-k8v4", "rot4"]
         self.assertEqual(
             {name: family["kv_formats"] for name, family in report.items()},
             {

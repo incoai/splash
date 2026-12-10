@@ -226,7 +226,7 @@ public:
   [[nodiscard]] T *row(uint32_t layer, uint32_t tensor, uint32_t page, uint32_t head, uint32_t token) const {
     if (tensor == SPLASH_KV_VALUES && !layout_.valuesTokenMajor)
       throw std::logic_error("dimension-major values hold no token's row");
-    if (!(tensor % 2) && layout_.tokenParts(tensor == SPLASH_KV_VALUES)[2])
+    if (!(tensor % 2) && layout_.tokenParts(tensor == SPLASH_KV_VALUES)[1])
       throw std::logic_error("a grouped plane's token holds no one row");
     const uint64_t width = tensor % 2 ? layout_.scaleBytesPerTokenHead() : layout_.dataBytesPerTokenHead();
     return reinterpret_cast<T *>(slab<std::byte>(layer, tensor, page) +
@@ -241,11 +241,11 @@ public:
   [[nodiscard]] std::vector<std::byte *> tokenBytes(uint32_t layer, uint32_t tensor, uint32_t page, uint32_t head,
                                                     uint32_t token) const {
     std::vector<std::byte *> bytes;
-    if (const std::array<uint64_t, 3> parts = layout_.tokenParts(tensor == SPLASH_KV_VALUES);
-        !(tensor % 2) && parts[2]) {
+    if (const std::array<uint64_t, 2> parts = layout_.tokenParts(tensor == SPLASH_KV_VALUES);
+        !(tensor % 2) && parts[1]) {
       const bool tokenMajor = tensor == SPLASH_KV_KEYS || layout_.valuesTokenMajor;
       std::byte *first = slab<std::byte>(layer, tensor, page);
-      uint64_t offset = head * (parts[0] + parts[1] + parts[2]) * kv::kPageTokens;
+      uint64_t offset = head * (parts[0] + parts[1]) * kv::kPageTokens;
       for (const uint64_t part : parts) {
         for (uint64_t byte = 0; byte < part; ++byte)
           bytes.push_back(first + offset + (tokenMajor ? token * part + byte : byte * kv::kPageTokens + token));

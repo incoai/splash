@@ -19,8 +19,8 @@
 // an INT8 page's scales, or for NVFP4's token-major rows each of the first
 // HeadDim / 2 threads a byte of codes and of the first HeadDim / 16 a scale
 // byte, or for a rotated format's each thread an element of each plane (a
-// dimension, or a 4- or 5-bit plane's two), the first HeadDim / 32 such a
-// plane's group factors and 5-bit words, and thread 0 the scales. Rows move in order of depth: a row's target is a slot only an earlier
+// dimension, or a 4-bit plane's two), the first HeadDim / 32 such a
+// plane's group factors, and thread 0 the scales. Rows move in order of depth: a row's target is a slot only an earlier
 // row read (rows 0, 2, 3 move 2 to 1, then 3 to 2), as every later row sits
 // past it. A row at its depth stays: a chain's path moves nothing.
 template <uint KVHeads, uint HeadDim, typename CacheElement, bool ValuesTokenMajor>
@@ -52,7 +52,7 @@ inline void splash_path_commit_phase(device const SplashKvPage *page_table, uint
       }
     } else if constexpr (SplashKvPlanes<CacheElement>::Rotated) {
       using Planes = SplashKvPlanes<CacheElement>;
-      // A plane's elements a token, two dimensions a byte at 4 or 5 bits.
+      // A plane's elements a token, two dimensions a byte at 4 bits.
       constexpr uint KeyDim = Planes::KeyBits < 8 ? HeadDim / 2 : HeadDim;
       constexpr uint ValueDim = Planes::ValueBits < 8 ? HeadDim / 2 : HeadDim;
       if (dimension < KeyDim)
@@ -61,8 +61,8 @@ inline void splash_path_commit_phase(device const SplashKvPage *page_table, uint
       if (dimension < ValueDim)
         target.values[splash_kv_value_index<KVHeads, ValueDim, ValuesTokenMajor>(0, 0, target_place, dimension)] =
             source.values[splash_kv_value_index<KVHeads, ValueDim, ValuesTokenMajor>(0, 0, source_place, dimension)];
-      // A grouped plane's factors of the row's groups, and a 5-bit one's
-      // words of fifth bits (kv_packed.h): a thread a group.
+      // A grouped plane's factors of the row's groups (kv_packed.h): a
+      // thread a group.
       if (dimension < HeadDim / SplashKvCodeGroup) {
         const uint group = dimension * SplashKvCodeGroup;
         if constexpr (splash_kv_grouped<CacheElement, false>()) {
@@ -70,8 +70,6 @@ inline void splash_path_commit_phase(device const SplashKvPage *page_table, uint
           const uint from = splash_kv_packed_factor_index<HeadDim, true>(source_place, group);
           splash_kv_factors<HeadDim, Planes::KeyBits>(target.keys)[to] =
               splash_kv_factors<HeadDim, Planes::KeyBits>(source.keys)[from];
-          if constexpr (Planes::KeyBits == 5)
-            splash_kv_q5_highs<HeadDim>(target.keys)[to] = splash_kv_q5_highs<HeadDim>(source.keys)[from];
         }
         if constexpr (splash_kv_grouped<CacheElement, true>())
           splash_kv_factors<HeadDim, Planes::ValueBits>(target.values)[splash_kv_packed_factor_index<HeadDim,

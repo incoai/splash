@@ -67,13 +67,13 @@ const std::vector<Geometry> kGeometries = splash::test::familyAttentionGeometrie
 
 // The formats the attention runs a geometry in, of those its families take
 // (test::familyKvFormats): INT8, BF16 and NVFP4 where they take it through
-// every case, and the rotated formats' two code widths, rot8 and rot-k5v4
-// (its keys 5-bit, its values 4-bit, as rot4's and rot-k8v4's), on the first
-// geometry of each reader, through a sample of the cases (sampled): rot-k5v4
-// two chunks, lanes, mixed sequences and last tiles, rot8, whose codes are
-// INT8's, one chunk, lanes and last tiles. Every rotated format runs on every
-// geometry through every case with --all-formats, which takes about four
-// times as long. The rotated readers are INT8's page loop over expanded
+// every case, and the rotated formats' two code widths, rot8 and rot4
+// (rot-k8v4's keys are rot8's, its values rot4's), on the first geometry of
+// each reader, through a sample of the cases (sampled): rot4 two chunks,
+// lanes, mixed sequences and last tiles, rot8, whose codes are INT8's, one
+// chunk, lanes and last tiles. Every rotated format runs on every geometry
+// through every case with --all-formats, which takes about four times as
+// long. The rotated readers are INT8's page loop over expanded
 // codes, so the sample checks the codes and the turn back, and INT8's full
 // set the loop.
 bool allFormats = false;
@@ -89,7 +89,7 @@ std::vector<kv::Format> formatsOf(const Geometry &geometry) {
                                   [&](const Geometry &each) { return reads(each) == reads(geometry); });
   std::erase_if(formats, [&](kv::Format format) {
     return kv::rotated(format) &&
-           !(*first == geometry && (format == kv::Format::Rotated8 || format == kv::Format::RotatedK5V4));
+           !(*first == geometry && (format == kv::Format::Rotated8 || format == kv::Format::Rotated4));
   });
   return formats;
 }
@@ -445,7 +445,6 @@ struct Case final {
                                           pool.row<uint8_t>(kLayer, tensor + 1, id, head, place), dimension));
     case kv::Format::Rotated8:
     case kv::Format::RotatedK8V4:
-    case kv::Format::RotatedK5V4:
     case kv::Format::Rotated4:
       return float(test::storedValue(layout, tensor, pool.slab<std::byte>(kLayer, tensor, id),
                                      pool.slab<float>(kLayer, tensor + 1, id), head, place, dimension));
@@ -561,10 +560,6 @@ Case makeCase(metal::MetalBackend &backend, uint32_t queryHeads, kv::Layout layo
               }
               *bytes = uint8_t(dimension % 2 ? (*bytes & 0x0f) | (uint32_t(code) & 0xf) << 4
                                              : (*bytes & 0xf0) | (uint32_t(code) & 0xf));
-              if (test::tensorBits(layout.format, tensor) == 5) {
-                uint8_t &fifth = slab[test::fifthByte(layout, tensor, head, token % 32, dimension)];
-                fifth = uint8_t((fifth & ~(1u << dimension % 8)) | (uint32_t(code) >> 4 & 1u) << dimension % 8);
-              }
               if (dimension % test::kCodeGroup == 0)
                 slab[test::factorByte(layout, tensor, head, token % 32, dimension)] =
                     uint8_t(int8_t(int((token * 13 + head * 7 + dimension * 3 + seed + tensor) % 255) - 127));

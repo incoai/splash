@@ -288,8 +288,8 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
     plan.sequences_[plan.sequenceCount_++] = {chunk.chunk_tokens, chunk.committed_tokens, 0, splits};
   }
   const std::string suffix = splitSuffix(kernel, variant);
-  // A rotated format's keys reach the scores as INT8's codes (4- and 5-bit
-  // ones expanded to their levels), which INT8 query codes score against.
+  // A rotated format's keys reach the scores as INT8's codes (4-bit ones
+  // expanded to their levels), which INT8 query codes score against.
   const bool int8Queries = !sparse && int8Activations == Int8Activations::On &&
                            (layout.format == kv::Format::Int8 || kv::rotated(layout.format)) &&
                            splitReads >= calibration.int8QueriesFromPages;

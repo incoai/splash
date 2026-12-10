@@ -16,7 +16,7 @@ using namespace mpp::tensor_ops;
 // Paged attention over INT8, BF16 or a rotated format's KV. INT8 has one fp32
 // scale per (token, KV head); BF16 reads the stored values directly; a
 // rotated format (kv_paging.h SplashKvPlanes) has INT8's scales over INT8
-// codes or 4- or 5-bit ones, which each page expands to int8 levels in threadgroup
+// codes or 4-bit ones, which each page expands to int8 levels in threadgroup
 // memory (kv_packed.h), so that it runs INT8's arithmetic; its queries come
 // rotated as its keys are, so the scores are the unrotated heads'. The preceding
 // store writes each row's K/V to its row's slot: a prompt row's is final, a
@@ -186,7 +186,7 @@ inline SplashAttentionWholePages splash_attention_whole_pages(uint first_positio
 
 // The threadgroup tiles a page loop expands a page's packed keys and values
 // into (splash_paged_attention_tile): N x HeadDim int8 levels for each plane
-// of 4- or 5-bit codes, two values a byte (kv_paging.h splash_kv_grouped);
+// of 4-bit codes, two values a byte (kv_paging.h splash_kv_grouped);
 // none, a null tile, for one the matmuls read in place.
 template <typename CacheElement, uint HeadDim> struct SplashKvTiles {
   static constexpr constant uint Bytes = SPLASH_TARGET_KV_BLOCK_TOKENS * HeadDim;
@@ -224,13 +224,11 @@ inline auto splash_kv_read_plane(device T *plane, KvTiles... tiles) {
 #define SPLASH_KV_TILES_bfloat(HeadDim)
 #define SPLASH_KV_TILES_SplashKvR8(HeadDim)
 #define SPLASH_KV_TILES_SplashKvRK8V4(HeadDim) SPLASH_KV_TILES(SplashKvRK8V4, HeadDim)
-#define SPLASH_KV_TILES_SplashKvRK5V4(HeadDim) SPLASH_KV_TILES(SplashKvRK5V4, HeadDim)
 #define SPLASH_KV_TILES_SplashKvR4(HeadDim) SPLASH_KV_TILES(SplashKvR4, HeadDim)
 #define SPLASH_KV_TILE_ARGS_int8_t
 #define SPLASH_KV_TILE_ARGS_bfloat
 #define SPLASH_KV_TILE_ARGS_SplashKvR8
 #define SPLASH_KV_TILE_ARGS_SplashKvRK8V4 , key_tile, value_tile
-#define SPLASH_KV_TILE_ARGS_SplashKvRK5V4 , key_tile, value_tile
 #define SPLASH_KV_TILE_ARGS_SplashKvR4 , key_tile, value_tile
 
 // The lanes of one fused row in the page loop: the softmax's, eight of a
@@ -426,7 +424,7 @@ inline float splash_attention_query_codes(device const bfloat *queries, device i
 // A tree's tile (SplashAttentionTree) masks each row to its path's rows of
 // the block; its K/V, the store's, sit at the slots of their rows before
 // any tile runs, so a row of a later tile reads its ancestors' from them.
-// A plane of 4- or 5-bit codes (kv_paging.h splash_kv_grouped) is
+// A plane of 4-bit codes (kv_paging.h splash_kv_grouped) is
 // read from `key_tile` or `value_tile` (N x HeadDim int8 each), expanded
 // without a barrier of its own: the first page's keys before the loop, a
 // page's values beside its softmax and the next page's keys beside its PV,
@@ -444,7 +442,7 @@ inline void splash_paged_attention_tile(
     SplashAttentionTree tree, uint thread_index, KvTiles... tiles) {
   constexpr ushort M = RowsPerTile * QueryHeadsPerKVHead;
   using Planes = SplashKvPlanes<CacheElement>;
-  // A rotated format's 4- or 5-bit planes are expanded to int8 levels in
+  // A rotated format's 4-bit planes are expanded to int8 levels in
   // `key_tile` and `value_tile`; every other plane reads one element a
   // dimension in place.
   static_assert(splash_kv_element_per_dimension<CacheElement>() || Planes::Rotated,

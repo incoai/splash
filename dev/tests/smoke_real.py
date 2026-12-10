@@ -214,10 +214,6 @@ def validate_status(status: dict, kv_format: str | None = None) -> None:
         "nvfp4": ("e2m1_block16", "float8_e4m3"),
         "rot8": ("rotated_symmetric_int8", "float32"),
         "rot-k8v4": ("rotated_symmetric_int8_keys_4bit_group32_values", "float32"),
-        "rot-k5v4": (
-            "rotated_symmetric_5bit_group32_keys_4bit_group32_values",
-            "float32",
-        ),
         "rot4": ("rotated_symmetric_4bit_group32", "float32"),
     }
     require(actual in formats, "unknown KV format")
@@ -1841,7 +1837,7 @@ def add_server_arguments(parser):
     parser.add_argument("--max-image-pixels", type=int)
     parser.add_argument(
         "--kv-format",
-        choices=("int8", "bf16", "nvfp4", "rot8", "rot-k8v4", "rot-k5v4", "rot4"),
+        choices=("int8", "bf16", "nvfp4", "rot8", "rot-k8v4", "rot4"),
         default="int8",
     )
     parser.add_argument(

@@ -114,7 +114,7 @@ tokens when memory permits. To override a setting, pass it to `splash serve`.
 | `--idle-release off` | Keep the model loaded while idle (default timeout: 10m). |
 | `--max-context 100K` | Set the context limit. |
 | `--language-only` | Skip vision and serve text only. |
-| `--kv-format bf16` | Use BF16 KV cache (Qwen4: also `nvfp4`, the 4-bit format it was trained with). Default: INT8. `rot8` rotates each head at INT8's size; `rot-k8v4`, `rot-k5v4` and `rot4` store it in 77%, 60% or 54% of INT8's memory, at more loss. |
+| `--kv-format bf16` | Use BF16 KV cache (Qwen4: also `nvfp4`, the 4-bit format it was trained with). Default: INT8. `rot8` rotates each head at INT8's size; `rot-k8v4` and `rot4` store it in 77% or 54% of INT8's memory, at more loss. |
 | `--state-format bf16` | Use BF16 recurrent states, half the size. Default: FP32. |
 | `--cached-states exact` | Cache recurrent states unquantized. Default: INT8. |
 | `--activations bf16` | Use BF16 activations. |

@@ -1,7 +1,7 @@
 #pragma once
 
 // An independent host reference of the rotated KV formats (kv::Format
-// Rotated8, RotatedK8V4, RotatedK5V4, Rotated4; kernels/common/kv_rotation.h and kv_packed.h):
+// Rotated8, RotatedK8V4, Rotated4; kernels/common/kv_rotation.h and kv_packed.h):
 // the rotation of a head, its inverse, the 4-bit codebook, a stored
 // element's value, in fp64, and the check of a staged or stored row, for the
 // attention tests to check the kernels against.
@@ -24,7 +24,7 @@
 
 namespace splash::test {
 
-// The dimensions of a 4- or 5-bit plane's group, one int8 factor each
+// The dimensions of a 4-bit plane's group, one int8 factor each
 // (kv::FormatFacts::codeGroup).
 inline constexpr uint32_t kCodeGroup = 32;
 static_assert(kv::formatFacts(kv::Format::Rotated4)->codeGroup == kCodeGroup);
@@ -73,27 +73,25 @@ inline std::vector<double> unrotate(std::span<const double> head) {
   return result;
 }
 
-// A 4- or 5-bit tensor's group factor of a row's scale (its largest
-// magnitude `maximum` over 127; `extreme` the group's value of largest
-// magnitude), a code's int8 level at its group's factor, and the code of
-// `value`: its nearest of -8 .. 7 steps of factor x scale / 8, or 5-bit of
-// -16 .. 15 steps of factor x scale / 16.
+// A 4-bit tensor's group factor of a row's scale (its largest magnitude
+// `maximum` over 127; `extreme` the group's value of largest magnitude), a
+// code's int8 level at its group's factor, and the code of `value`: its
+// nearest of -8 .. 7 steps of factor x scale / 8.
 inline int q4Factor(double extreme, double maximum) {
   return maximum == 0 ? 0 : int(std::nearbyint(-127.0 * extreme / maximum));
 }
-inline int q4Level(uint32_t code, int factor, uint32_t bits = 4) {
-  const uint32_t mask = (1u << bits) - 1, sign = 1u << (bits - 1);
-  const int signed_code = int(code & mask) - (code & sign ? int(mask + 1) : 0);
-  return (signed_code * factor + int(sign / 2)) >> (bits - 1);
+inline int q4Level(uint32_t code, int factor) {
+  const int signed_code = int(code & 0xfu) - (code & 0x8u ? 16 : 0);
+  return (signed_code * factor + 4) >> 3;
 }
 // The shrinks of a 4-bit group's factor its store tries
 // (kernels/common/kv_packed.h splash_kv_packed_search), applied in fp32 as
 // the kernels do.
 inline constexpr std::array<float, 8> kSearchShrink{1.0f, 0.97f, 0.94f, 0.91f, 0.88f, 0.85f, 0.82f, 0.79f};
-inline double q4Step(int factor, double scale, uint32_t bits = 4) { return factor * scale / double(1u << (bits - 1)); }
-inline uint32_t q4Code(double value, int factor, double scale, uint32_t bits = 4) {
-  const double step = q4Step(factor, scale, bits), steps = double(1u << (bits - 1));
-  return step == 0 ? 0 : uint32_t(int(std::clamp(std::nearbyint(value / step), -steps, steps - 1))) & ((1u << bits) - 1);
+inline double q4Step(int factor, double scale) { return factor * scale / 8; }
+inline uint32_t q4Code(double value, int factor, double scale) {
+  const double step = q4Step(factor, scale);
+  return step == 0 ? 0 : uint32_t(int(std::clamp(std::nearbyint(value / step), -8.0, 7.0))) & 0xfu;
 }
 // The group's extreme of a row's values from dimension `first`: the value of
 // largest magnitude, the positive one of a tie.
@@ -110,9 +108,8 @@ inline uint32_t tensorBits(kv::Format format, uint32_t tensor) {
   return tensor == SPLASH_KV_KEYS ? keyBits(format) : valueBits(format);
 }
 
-// A head's bytes of one page and tensor: a 4- or 5-bit tensor's low bits, a
-// 5-bit one's words of fifth bits, then its group factors
-// (kernels/common/kv_packed.h).
+// A head's bytes of one page and tensor: a 4-bit tensor's codes, then its
+// group factors (kernels/common/kv_packed.h).
 inline uint64_t headBytes(kv::Layout layout, uint32_t tensor) {
   uint64_t bytes = 0;
   for (const uint64_t part : layout.tokenParts(tensor == SPLASH_KV_VALUES)) bytes += part * kv::kPageTokens;
@@ -124,42 +121,33 @@ inline uint64_t headBytes(kv::Layout layout, uint32_t tensor) {
 // byte), in a layout's order.
 inline uint64_t elementByte(kv::Layout layout, uint32_t tensor, uint32_t head, uint32_t token, uint32_t d) {
   const uint32_t bits = tensorBits(layout.format, tensor);
-  const uint32_t values = bits == 4 || bits == 5 ? 2 : 1, dimension = layout.headDimension / values;
+  const uint32_t values = bits == 4 ? 2 : 1, dimension = layout.headDimension / values;
   const uint64_t element = tensor == SPLASH_KV_KEYS || layout.valuesTokenMajor
                                ? uint64_t{token} * dimension + d / values
                                : uint64_t{d / values} * kv::kPageTokens + token;
   return head * headBytes(layout, tensor) + element * (bits == 16 ? 2 : 1);
 }
 
-// The byte of a 4- or 5-bit tensor's slab that holds the factor of
-// dimension d's group of `token` of a head, and of a 5-bit one's that holds
-// d's fifth bit (bit d % 8; the group's word, token-major).
+// The byte of a 4-bit tensor's slab that holds the factor of dimension d's
+// group of `token` of a head.
 inline uint64_t factorByte(kv::Layout layout, uint32_t tensor, uint32_t head, uint32_t token, uint32_t d) {
   const uint32_t groups = layout.headDimension / kCodeGroup, group = d / kCodeGroup;
-  const std::array<uint64_t, 3> parts = layout.tokenParts(tensor == SPLASH_KV_VALUES);
+  const std::array<uint64_t, 2> parts = layout.tokenParts(tensor == SPLASH_KV_VALUES);
   const uint64_t place = tensor == SPLASH_KV_KEYS || layout.valuesTokenMajor
                              ? uint64_t{token} * groups + group
                              : uint64_t{group} * kv::kPageTokens + token;
-  return head * headBytes(layout, tensor) + kv::kPageTokens * (parts[0] + parts[1]) + place;
-}
-inline uint64_t fifthByte(kv::Layout layout, uint32_t tensor, uint32_t head, uint32_t token, uint32_t d) {
-  const uint32_t groups = layout.headDimension / kCodeGroup;
-  return head * headBytes(layout, tensor) + uint64_t{kv::kPageTokens} * layout.headDimension / 2 +
-         (uint64_t{token} * groups + d / kCodeGroup) * 4 + d % kCodeGroup / 8;
+  return head * headBytes(layout, tensor) + kv::kPageTokens * parts[0] + place;
 }
 
 // The bytes of a slab that hold `token`'s row of a head of a tensor: its
-// elements and, 4- or 5-bit, its fifth bits and group factors.
+// elements and, 4-bit, its group factors.
 inline std::vector<uint64_t> rowBytes(kv::Layout layout, uint32_t tensor, uint32_t head, uint32_t token) {
   const uint32_t bits = tensorBits(layout.format, tensor);
   std::vector<uint64_t> bytes;
-  for (uint32_t d = 0; d < layout.headDimension; d += bits == 4 || bits == 5 ? 2 : 1)
+  for (uint32_t d = 0; d < layout.headDimension; d += bits == 4 ? 2 : 1)
     for (uint64_t byte = 0; byte < (bits == 16 ? 2u : 1u); ++byte)
       bytes.push_back(elementByte(layout, tensor, head, token, d) + byte);
-  if (bits == 5)
-    for (uint32_t d = 0; d < layout.headDimension; d += 8)
-      bytes.push_back(fifthByte(layout, tensor, head, token, d));
-  if (bits == 4 || bits == 5)
+  if (bits == 4)
     for (uint32_t d = 0; d < layout.headDimension; d += kCodeGroup)
       bytes.push_back(factorByte(layout, tensor, head, token, d));
   return bytes;
@@ -182,9 +170,8 @@ inline double storedValue(kv::Layout layout, uint32_t tensor, const std::byte *d
   }
   const double scale = scales[splash_kv_scale_element(head, token)];
   if (bits == 8) return double(int8_t(*at)) * scale;
-  uint32_t code = (uint32_t(*at) >> (d % 2 ? 4 : 0)) & 0xfu;
-  if (bits == 5) code |= (uint32_t(data[fifthByte(layout, tensor, head, token, d)]) >> (d % 8) & 1u) << 4;
-  return q4Level(code, int(int8_t(data[factorByte(layout, tensor, head, token, d)])), bits) * scale;
+  const uint32_t code = (uint32_t(*at) >> (d % 2 ? 4 : 0)) & 0xfu;
+  return q4Level(code, int(int8_t(data[factorByte(layout, tensor, head, token, d)]))) * scale;
 }
 
 // A 4-bit tensor's stored row (splash_kv_packed_search): each group's stored
@@ -265,14 +252,10 @@ inline void checkSearchedRow(kv::Layout layout, uint32_t tensor, uint32_t head, 
 // a key and a value (the row's bf16 `values`) stored as the codes of R k
 // and R v at their scales (rotate, RotatedKv.hpp): each tensor's scale its
 // largest magnitude over 127; an INT8 tensor's code its value's over it,
-// rounded; a 5-bit tensor's group factor its extreme's (q4Factor) and each
-// code its nearest step's at that factor; a 4-bit tensor's as
-// checkSearchedRow checks. A rotated value moves by at most
-// the bounds' sum over sqrt(D), which every comparison allows, so a factor
-// may differ by one where its quotient sits at a half, or follow another
-// value within the error of the extreme's magnitude, and a code may take
-// either step about a half; a value computed in the kernel (the row's `values`
-// within `value_bound` a dimension, none without) moves its rotation alike.
+// rounded; a 4-bit tensor's as checkSearchedRow checks. A rotated value
+// moves by at most the bounds' sum over sqrt(D), which every comparison
+// allows; a value computed in the kernel (the row's `values` within
+// `value_bound` a dimension, none without) moves its rotation alike.
 // `slab` gives a page tensor's slab.
 template <class Slab>
 void checkRotatedRow(kv::Layout layout, bool query, uint32_t head, uint32_t token, const std::vector<double> &reference,
@@ -299,7 +282,6 @@ void checkRotatedRow(kv::Layout layout, bool query, uint32_t head, uint32_t toke
     const double stored = scale[splash_kv_scale_element(head, token % 32)];
     double maximum = 0;
     for (const double each : expected) maximum = std::max(maximum, std::fabs(each));
-    const bool eight = tensorBits(layout.format, tensor) == 8;
     const double wanted = maximum / 127;
     if (tensorBits(layout.format, tensor) == 4) {
       checkSearchedRow(layout, tensor, head, token % 32, expected, maximum, error, slab(tensor), stored);
@@ -309,29 +291,8 @@ void checkRotatedRow(kv::Layout layout, bool query, uint32_t head, uint32_t toke
             "a rotated format's scale is not its row's largest magnitude over 127");
     for (uint32_t d = 0; d < kDim; ++d) {
       const double read = storedValue(layout, tensor, slab(tensor), scale, head, token % 32, d);
-      if (eight) {
-        require(std::fabs(read - expected[d]) <= 0.5 * stored * (1 + 1e-4) + error,
-                "a rotated format's INT8 code is not its value over its scale, rounded");
-        continue;
-      }
-      const int factor = int(int8_t(slab(tensor)[factorByte(layout, tensor, head, token % 32, d)]));
-      if (d % kCodeGroup == 0) {
-        // The extreme's quotient, or within the error that of a value as
-        // large.
-        const double extreme = q4Extreme(expected, d), slack = 127.0 * 2 * error / std::max(maximum, 1e-30) + 1e-4;
-        bool near = false;
-        for (uint32_t g = d; g < d + kCodeGroup; ++g)
-          near = near || (std::fabs(expected[g]) >= std::fabs(extreme) - 2 * error &&
-                          std::fabs(factor + 127.0 * expected[g] / std::max(maximum, 1e-30)) <= 0.5 + slack);
-        require(near, "a rotated format's 5-bit group factor is not its extreme's over the row's largest magnitude");
-      }
-      const uint32_t bits = tensorBits(layout.format, tensor);
-      const double step = q4Step(factor, stored, bits);
-      const double nearest = q4Level(q4Code(expected[d], factor, stored, bits), factor, bits) * stored;
-      const double units = step == 0 ? 0 : expected[d] / step;
-      require(std::fabs(read - nearest) <= 1e-9 ||
-                  std::fabs(std::fabs(units - std::floor(units)) - 0.5) <= error / std::max(std::fabs(step), 1e-30) + 1e-3,
-              "a rotated format's 5-bit code is not its value's nearest step at its group's factor");
+      require(std::fabs(read - expected[d]) <= 0.5 * stored * (1 + 1e-4) + error,
+              "a rotated format's INT8 code is not its value over its scale, rounded");
     }
   }
 }

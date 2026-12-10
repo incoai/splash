@@ -58,8 +58,8 @@ template <> struct SplashKvFormat<SplashKvNvfp4> {
 
 // The rotated formats (kv::FormatFacts::rotated), SplashKvRotated<KeyBits,
 // ValueBits>: each head turned by one fixed rotation (kv_rotation.h), whose
-// keys and values a plane each stores as INT8 codes (8 bits) or as 4- or
-// 5-bit codes with an int8 factor of the row's scale per SplashKvCodeGroup
+// keys and values a plane each stores as INT8 codes (8 bits) or as 4-bit
+// codes with an int8 factor of the row's scale per SplashKvCodeGroup
 // dimensions (kv_packed.h), each with INT8's fp32 scale per (KV head, token),
 // and staged as INT8's codes, so that an attention runs INT8's arithmetic.
 // Its trait's Stored and DataBits are its keys'; SplashKvPlanes states each
@@ -67,10 +67,9 @@ template <> struct SplashKvFormat<SplashKvNvfp4> {
 template <uint KeyBits, uint ValueBits> struct SplashKvRotated {};
 using SplashKvR8 = SplashKvRotated<8, 8>;
 using SplashKvRK8V4 = SplashKvRotated<8, 4>;
-using SplashKvRK5V4 = SplashKvRotated<5, 4>;
 using SplashKvR4 = SplashKvRotated<4, 4>;
 template <uint K, uint V> struct SplashKvFormat<SplashKvRotated<K, V>> {
-  static_assert((K == 8 || K == 5 || K == 4) && (V == 8 || V == 4), "INT8, 5-bit keys or 4-bit codes");
+  static_assert((K == 8 || K == 4) && (V == 8 || V == 4), "INT8 or 4-bit codes");
   using Stored = conditional_t<K == 8, int8_t, uchar>;
   using Staged = int8_t;
   using Scale = float;
@@ -79,15 +78,15 @@ template <uint K, uint V> struct SplashKvFormat<SplashKvRotated<K, V>> {
   static constexpr constant uint ScaleBlock = 0;
 };
 
-// The dimensions of a group whose factor a rotated plane of 4- or 5-bit
-// codes holds (kv::FormatFacts::codeGroup, kv_packed.h).
+// The dimensions of a group whose factor a rotated plane of 4-bit codes
+// holds (kv::FormatFacts::codeGroup, kv_packed.h).
 constant uint SplashKvCodeGroup = 32;
 
 // A format's two planes: the element each stores and the bits a dimension
 // takes there, the trait's Stored and DataBits for keys and values alike but
 // in a rotated format, which stores each at its own width (Rotated). A plane
 // of fewer than 8 bits of a rotated format (Grouped) holds two codes' low
-// four bits a byte, and its fifth bits and group factors past them.
+// four bits a byte, and its group factors past them.
 template <typename CacheElement> struct SplashKvPlanes {
   using Key = typename SplashKvFormat<CacheElement>::Stored;
   using Value = typename SplashKvFormat<CacheElement>::Stored;
@@ -139,7 +138,6 @@ template <typename CacheElement, uint HeadDim> constexpr uint splash_kv_scale_by
 #define SPLASH_KV_ROTATED_FORMATS(X, ...)                                                                   \
   X(r8, SplashKvR8, __VA_ARGS__)                                                                            \
   X(rk8v4, SplashKvRK8V4, __VA_ARGS__)                                                                      \
-  X(rk5v4, SplashKvRK5V4, __VA_ARGS__)                                                                      \
   X(r4, SplashKvR4, __VA_ARGS__)
 
 // An element's index in a layer's region of one tensor of a format of one

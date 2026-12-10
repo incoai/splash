@@ -25,8 +25,8 @@ using namespace metal;
 // codes and scale (kv_nvfp4.h), a block the 16 lanes of half a simdgroup,
 // whose early return is the threadgroup's, so every lane takes part; a
 // rotated format's pages the rotated key and value (kv_rotation.h), each as
-// INT8's codes or as 4- or 5-bit codes of INT8's scale and a factor per group
-// of 32 dimensions (kv_packed.h), two neighbouring dimensions' low bits a
+// INT8's codes or as 4-bit codes of INT8's scale and a factor per group
+// of 32 dimensions (kv_packed.h), two neighbouring dimensions' codes a
 // byte, a 4-bit tensor's scale refit to its codes' levels. Slots are addressed inside the head's slab of the page: the page
 // index functions at page zero and head zero, or a token's row of the
 // format's bytes.
@@ -46,7 +46,6 @@ using namespace metal;
 #define SPLASH_STORE_MAXIMA_REFITTED(HeadDim) threadgroup float maxima[6 * ((HeadDim) / 32) + (HeadDim)];
 #define SPLASH_STORE_MAXIMA_SplashKvR8(HeadDim) SPLASH_STORE_MAXIMA_ROTATED(HeadDim)
 #define SPLASH_STORE_MAXIMA_SplashKvRK8V4(HeadDim) SPLASH_STORE_MAXIMA_REFITTED(HeadDim)
-#define SPLASH_STORE_MAXIMA_SplashKvRK5V4(HeadDim) SPLASH_STORE_MAXIMA_REFITTED(HeadDim)
 #define SPLASH_STORE_MAXIMA_SplashKvR4(HeadDim) SPLASH_STORE_MAXIMA_REFITTED(HeadDim)
 
 // Where a rotated format's scratch holds the rotation's values.
@@ -81,12 +80,11 @@ inline char splash_store_code(float value, float maximum) {
 }
 
 // A rotated tensor's value at `index` of its head's slab `codes`, of a row
-// whose largest magnitude is `maximum`: an INT8 code, or a code of `Bits`
-// of its group's factor (kv_packed.h), whose low four bits the even thread of
-// each pair of dimensions writes as one byte with its neighbour's, and the
-// group's first thread the factor at `factor_index` of the slab's factors
-// and a 5-bit group's word of fifth bits at the same place of its words (a
-// simdgroup is one group, its lane a dimension's place in it). Returns the
+// whose largest magnitude is `maximum`: an INT8 code, or a 4-bit code of its
+// group's factor (kv_packed.h), which the even thread of each pair of
+// dimensions writes as one byte with its neighbour's, and the group's first
+// thread the factor at `factor_index` of the slab's factors (a simdgroup is
+// one group, its lane a dimension's place in it). Returns the
 // row's scale, INT8's. A 4-bit tensor searches its groups' factors
 // (splash_kv_packed_search) and refits its row's scale (splash_store_refits):
 // `fit` takes the thread's value x level and level squared, whose sums over
@@ -106,29 +104,15 @@ template <uint HeadDim, uint Bits>
 inline float splash_store_rotated(device uchar *codes, ulong index, uint factor_index, float value, float maximum,
                                   uint dimension, thread float2 &fit) {
   const float scale = maximum == 0.0f ? 0.0f : maximum / 127.0f;
-  fit = 0.0f;
-  int factor;
-  uint code;
-  if constexpr (splash_store_refits<Bits>()) {
-    const SplashKvSearchedCode searched = splash_kv_packed_search(value, maximum);
-    factor = searched.factor;
-    code = searched.code;
-    fit = float2(value * float(searched.level), float(searched.level * searched.level));
-  } else {
-    factor = splash_kv_packed_simd_factor(value, maximum);
-    code = splash_kv_packed_code<Bits>(value, factor, scale);
-  }
+  const SplashKvSearchedCode searched = splash_kv_packed_search(value, maximum);
+  const int factor = searched.factor;
+  const uint code = searched.code;
+  fit = float2(value * float(searched.level), float(searched.level * searched.level));
   const uint neighbour = simd_shuffle_xor(code, 1);
   if (!(dimension & 1))
     codes[index] = uchar((code & 0xfu) | (neighbour & 0xfu) << 4);
-  uint fifth = 0;
-  if constexpr (Bits == 5)
-    fifth = uint(static_cast<simd_vote::vote_t>(simd_ballot(bool(code & 0x10u))));
-  if (dimension % SplashKvCodeGroup == 0) {
+  if (dimension % SplashKvCodeGroup == 0)
     splash_kv_factors<HeadDim, Bits>(codes)[factor_index] = char(factor);
-    if constexpr (Bits == 5)
-      splash_kv_q5_highs<HeadDim>(codes)[factor_index] = fifth;
-  }
   return scale;
 }
 
@@ -165,7 +149,7 @@ __attribute__((always_inline)) inline void splash_store_kv_slot(
     return;
   } else if constexpr (SplashKvPlanes<CacheElement>::Rotated) {
     using Planes = SplashKvPlanes<CacheElement>;
-    // A plane of 4- or 5-bit codes holds two dimensions a byte.
+    // A plane of 4-bit codes holds two dimensions a byte.
     constexpr uint KeyValues = Planes::KeyBits < 8 ? 2 : 1, ValueValues = Planes::ValueBits < 8 ? 2 : 1;
     threadgroup float *rotation = splash_store_rotation<HeadDim>(maxima);
     const float rotated_key = splash_kv_rotate<HeadDim>(float(key), rotation, dimension);
