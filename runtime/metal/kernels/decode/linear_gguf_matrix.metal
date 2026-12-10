@@ -13,6 +13,7 @@
 // (kernels/common/split_reduce.h).
 #pragma clang fp reassociate(off)
 #include "metal/abi/Gguf.h"
+#include "metal/abi/Lora.h"
 #include "metal/kernels/common/gguf_matrix_tile.h"
 #include "metal/kernels/common/gguf_segments.h"
 #include "metal/kernels/common/gguf_tile.h"
@@ -25,22 +26,70 @@ struct Planes {
   device uchar *w0, *w1, *meta;
 };
 
-// A threadgroup's memory: the codebook formats' pair table, each simdgroup's sums of one fragment, and the split's
-// arrival. (Folding them in two rounds through half of it, the upper simdgroups' sums added into the lower ones'
-// first, took 6% more time over Inkling-2-Mini's k, o and k|v at 3 to 16 rows on a 12-core M6.)
+// A threadgroup's memory: the codebook formats' pair table, each simdgroup's sums of one fragment (reused by
+// matrix_lora_add's 3 KB bfloat4 stage once fused_formats() finishes, aligned to bfloat4 with no reinterpret_cast),
+// and the split's arrival. (Folding them in two rounds through half of it, the upper simdgroups' sums added into
+// the lower ones' first, took 6% more time over Inkling-2-Mini's k, o and k|v at 3 to 16 rows on a 12-core M6.)
 struct Shared {
   half2 table[kQuantPairTableEntries];
-  float parts[GGUF_COLUMN_SPLITS][kMatrixFragmentRows][GGUF_COLUMN_COLUMNS];
+  union {
+    float parts[GGUF_COLUMN_SPLITS][kMatrixFragmentRows][GGUF_COLUMN_COLUMNS];
+    struct {
+      bfloat4 b[GGUF_COLUMN_COLUMNS * (GGUF_STAGED_STEP / 4)];
+      bfloat4 t[kMatrixFragmentRows * (GGUF_STAGED_STEP / 4)];
+    } lora;
+  };
   uint arrival;
 };
 
 // The outputs a thread folds of a fi: elements t and t + 256 of its 16 x 32.
 constant constexpr uint kOutputs = kMatrixFragmentRows * GGUF_COLUMN_COLUMNS / GGUF_COLUMN_THREADS;
 
-template <GgufEpilogue Ep, ushort Fragments, class Out>
+// Adds one 16 x 32 LoRA correction B t directly to each thread's 2 reduced outputs `own`,
+// reusing `shared.lora` (aliased with `shared.parts`, dead after the cross-simdgroup reduction)
+// so fused LoRA adds zero threadgroup memory and zero matmul2d register pressure to the K-loop.
+inline void matrix_lora_add(device const bfloat *t, device const bfloat4 *lb, GgufLora l, uint term_index,
+                            uint row_first, uint rows, uint column0, uint tid, threadgroup Shared &shared,
+                            thread float (&own)[kOutputs]) {
+  const uint col = tid % GGUF_COLUMN_COLUMNS;
+  const uint b_row = tid >> 3, b_q = tid & 7;
+  const uint t_row = tid >> 3, t_q = tid & 7;
+  const uint rank4 = l.rank >> 2;
+  const ulong t_off = l.t_offset[term_index];
+  for (uint step = 0; step < l.rank; step += GGUF_STAGED_STEP) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    shared.lora.b[tid] = lb[ulong(column0 + b_row) * rank4 + (step >> 2) + b_q];
+    if (tid < kMatrixFragmentRows * (GGUF_STAGED_STEP / 4)) {
+      bfloat4 tv(0.0bf);
+      if (t_row < rows) {
+        device const bfloat *tp = t + ulong(row_first + t_row) * l.t_stride + t_off + step + t_q * 4;
+        tv = bfloat4(tp[0], tp[1], tp[2], tp[3]);
+      }
+      shared.lora.t[tid] = tv;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+    for (uint o = 0; o < kOutputs; ++o) {
+      const uint row = (tid + o * GGUF_COLUMN_THREADS) / GGUF_COLUMN_COLUMNS;
+      if (row >= rows) continue;
+      float delta = 0.0f;
+#pragma unroll
+      for (uint q = 0; q < GGUF_STAGED_STEP / 4; ++q) {
+        const float4 tv = float4(shared.lora.t[row * (GGUF_STAGED_STEP / 4) + q]);
+        const float4 bv = float4(shared.lora.b[col * (GGUF_STAGED_STEP / 4) + q]);
+        delta = fma(tv.x, bv.x, fma(tv.y, bv.y, fma(tv.z, bv.z, fma(tv.w, bv.w, delta))));
+      }
+      own[o] += delta;
+    }
+  }
+}
+
+template <GgufEpilogue Ep, ushort Fragments, class Out, bool HasLora = false>
 inline void project(device const bfloat *input, Planes planes, device const bfloat *aux, device Out *output,
                     device coherent(device) float *partials, device atomic_uint *counters, const GgufColumnParams p,
-                    uint tile, uint split, uint rows_group, uint sg, uint lane, threadgroup Shared &shared) {
+                    uint tile, uint split, uint rows_group, uint sg, uint lane, threadgroup Shared &shared,
+                    device const bfloat *lora_t = nullptr, device const bfloat4 *lora_b = nullptr,
+                    GgufLora lora = {}, uint lora_term = 0) {
   const uint tid = sg * 32 + lane, K = p.input_size, groups = K / 32;
   // The row group's rows: [row0, row0 + live) of the plan's, Fragments fragments' worth each.
   constexpr uint kGroupRows = Fragments * kMatrixFragmentRows;
@@ -76,11 +125,32 @@ inline void project(device const bfloat *input, Planes planes, device const bflo
             float total = 0.0f;
             for (uint s = 0; s < GGUF_COLUMN_SPLITS; ++s) total += shared.parts[s][row][column];
             own[fi][o] = total;
-            if (p.splits > 1) partials[partial(split, r, column)] = total;
-            else output[at(r, column)] = gguf_epilogue<Ep, Out>(total, aux, at(r, column));
+            if constexpr (!HasLora) {
+              if (p.splits > 1) partials[partial(split, r, column)] = total;
+              else output[at(r, column)] = gguf_epilogue<Ep, Out>(total, aux, at(r, column));
+            }
           }
         });
   });
+  if constexpr (HasLora) {
+    // Hoisted out of fused_formats() so LoRA + epilogue/partial stores are emitted once per kernel rather than
+    // duplicated across all 48 weight formats.
+#pragma unroll
+    for (ushort fi = 0; fi < Fragments; ++fi) {
+      const uint first = uint(fi) * kMatrixFragmentRows,
+                 rows = live > first ? min(live - first, uint(kMatrixFragmentRows)) : 0;
+      if (split == 0 && rows > 0 && ((lora.flags >> lora_term) & 1u))
+        matrix_lora_add(lora_t, lora_b, lora, lora_term, row0 + first, rows, column0, tid, shared, own[fi]);
+#pragma unroll
+      for (uint o = 0; o < kOutputs; ++o) {
+        const uint index = tid + o * GGUF_COLUMN_THREADS, row = index / GGUF_COLUMN_COLUMNS,
+                   column = index % GGUF_COLUMN_COLUMNS, r = row0 + first + row;
+        if (row >= rows) continue;
+        if (p.splits > 1) partials[partial(split, r, column)] = own[fi][o];
+        else output[at(r, column)] = gguf_epilogue<Ep, Out>(own[fi][o], aux, at(r, column));
+      }
+    }
+  }
   if (p.splits == 1) return;
   // One counter per 32 destination columns of each row group.
   device atomic_uint *counter =
@@ -202,18 +272,58 @@ kernel void gguf_matrix_u_m16(GGUF_MATRIX_ARGS, device bfloat *output [[buffer(4
   threadgroup gguf_matrix::Shared shared;
   gguf_matrix::project_hyper_mix(input, {w0, w1, meta}, normalized, output, p, group.x, group.z, sg, lane, shared);
 }
+#define GGUF_MATRIX_LORA_PLAIN(Name, F)                                                                        \
+  kernel void Name(GGUF_MATRIX_ARGS, device bfloat *output [[buffer(4)]], GGUF_MATRIX_SPLIT_ARGS(5),           \
+                   device const bfloat *t [[buffer(7)]], device const bfloat4 *lb [[buffer(8)]],               \
+                   constant GgufMatrixLoraParams &q [[buffer(9)]], GGUF_MATRIX_THREAD_ARGS) {                  \
+    threadgroup gguf_matrix::Shared shared;                                                                    \
+    gguf_matrix::project<EpNone, F, bfloat, true>(input, {w0, w1, meta}, input, output, partials, counters,    \
+                                                  q.base, group.x, group.y, group.z, sg, lane, shared, t, lb,  \
+                                                  q.lora, 0);                                                  \
+  }
+#define GGUF_MATRIX_LORA_AUX(Name, Ep, F)                                                                      \
+  kernel void Name(GGUF_MATRIX_ARGS, device bfloat *output [[buffer(4)]], device const bfloat *aux [[buffer(5)]], \
+                   GGUF_MATRIX_SPLIT_ARGS(6), device const bfloat *t [[buffer(8)]],                            \
+                   device const bfloat4 *lb [[buffer(9)]], constant GgufMatrixLoraParams &q [[buffer(10)]],    \
+                   GGUF_MATRIX_THREAD_ARGS) {                                                                  \
+    threadgroup gguf_matrix::Shared shared;                                                                    \
+    gguf_matrix::project<Ep, F, bfloat, true>(input, {w0, w1, meta}, aux, output, partials, counters, q.base,  \
+                                              group.x, group.y, group.z, sg, lane, shared, t, lb, q.lora, 0);  \
+  }
+#define GGUF_MATRIX_FUSED_LORA(Name, F)                                                                        \
+  kernel void Name(device const bfloat *input [[buffer(0)]], GGUF_SEGMENTS, device bfloat *output [[buffer(10)]], \
+                   GGUF_MATRIX_SPLIT_ARGS(11), device const bfloat *t [[buffer(13)]],                          \
+                   device const bfloat4 *lba [[buffer(14)]], device const bfloat4 *lbb [[buffer(15)]],         \
+                   device const bfloat4 *lbc [[buffer(16)]], constant GgufMatrixFusedLoraParams &q [[buffer(17)]], \
+                   GGUF_MATRIX_THREAD_ARGS) {                                                                  \
+    threadgroup gguf_matrix::Shared shared;                                                                    \
+    const GgufColumnFusedParams p = q.base;                                                                    \
+    GGUF_SEGMENT_OF(group.x, p.cols, GGUF_COLUMN_COLUMNS);                                                     \
+    device const bfloat4 *lb = s == 0 ? lba : s == 1 ? lbb : lbc;                                              \
+    const GgufColumnParams segment{p.rows, p.input_size, p.out_stride, p.offset[s], p.fmt[s], p.splits};      \
+    gguf_matrix::project<EpNone, F, bfloat, true>(input, {w0, w1, meta}, input, output, partials, counters,    \
+                                                  segment, local, group.y, group.z, sg, lane, shared, t, lb,   \
+                                                  q.lora, s);                                                  \
+  }
 #define GGUF_MATRIX_ROWS(F, R)                                                                                 \
   GGUF_MATRIX_PLAIN(gguf_matrix_a_m##R, EpNone, bfloat, F)                                                     \
   GGUF_MATRIX_PLAIN(gguf_matrix_a_f32_m##R, EpNone, float, F)                                                  \
   GGUF_MATRIX_PLAIN(gguf_matrix_l_m##R, EpHyperLow, bfloat, F)                                                 \
   GGUF_MATRIX_AUX(gguf_matrix_r_m##R, EpResidual, F)                                                           \
   GGUF_MATRIX_AUX(gguf_matrix_g_m##R, EpUpWithGate, F)                                                         \
-  GGUF_MATRIX_FUSED(gguf_matrix_fused_m##R, F)
+  GGUF_MATRIX_FUSED(gguf_matrix_fused_m##R, F)                                                                 \
+  GGUF_MATRIX_LORA_PLAIN(gguf_matrix_lora_a_m##R, F)                                                           \
+  GGUF_MATRIX_LORA_AUX(gguf_matrix_lora_r_m##R, EpResidual, F)                                                 \
+  GGUF_MATRIX_LORA_AUX(gguf_matrix_lora_g_m##R, EpUpWithGate, F)                                               \
+  GGUF_MATRIX_FUSED_LORA(gguf_matrix_fused_lora_m##R, F)
 GGUF_MATRIX_ROWS(1, 16)
 GGUF_MATRIX_ROWS(2, 32)
 GGUF_MATRIX_ROWS(3, 48)
 GGUF_MATRIX_ROWS(4, 64)
 #undef GGUF_MATRIX_ROWS
+#undef GGUF_MATRIX_FUSED_LORA
+#undef GGUF_MATRIX_LORA_AUX
+#undef GGUF_MATRIX_LORA_PLAIN
 #undef GGUF_MATRIX_FUSED
 #undef GGUF_MATRIX_AUX
 #undef GGUF_MATRIX_PLAIN
