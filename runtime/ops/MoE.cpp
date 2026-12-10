@@ -257,9 +257,9 @@ void addGather(metal::CommandGraph &graph, const MoeBuffers &buffers, const MoeP
 // codes the gate and up passes have read, and down into expertOutput, which
 // the combine reads; each pass times its experts' scales
 // (BlockMoeWeights::expertScales). The grouped codes and scales hold a row
-// per route, the scales' row stride. Each pass is named by its projection's
-// format, which its routed and shared experts share where the plan has the
-// passes (moeInt8Experts).
+// per route, the scales' row stride. Each pass specializes its pipeline on
+// its routed and shared formats through function constants (passFormats<2>),
+// as addExperts does.
 void addInt8Experts(metal::CommandGraph &graph, const MoeBuffers &buffers, const BlockMoeWeights &weights,
                     const MoePlan &plan) {
   const MoeShape shape = plan.shape();
@@ -275,13 +275,15 @@ void addInt8Experts(metal::CommandGraph &graph, const MoeBuffers &buffers, const
   const std::string slices(compiledRouting(shape).slicesSuffix);
   const auto pass = [&](const char *name, const BlockExpertProjection &p, uint32_t k, uint32_t n,
                         const metal::MetalBuffer &output) {
-    graph.add(std::string("moe_expert_int8_") + p.routed.name() + "_" + name + slices,
+    const uint32_t sharedFormat = shape.sharedSlices ? p.shared.formatId : p.routed.formatId;
+    graph.add(std::string("moe_expert_int8_") + name + slices,
               {scratch.groupedCodes, scratch.groupedScales, scratch.tileDescriptors, scratch.tileCount,
                p.shared.plane0, p.shared.plane1Slot(), p.shared.meta, output, weights.slotTable,
                weights.expertScales},
-              MoeInt8ExpertParams{k, n, shape.experts, p.routed.formatId, p.shared.formatId,
+              MoeInt8ExpertParams{k, n, shape.experts, p.routed.formatId, sharedFormat,
                                   weights.chunks.floorSlots(), weights.chunks.chunkSlots(), MOE_TILES_ALL, routes},
               {n / GGUF_TILE_COLUMNS, plan.maximumTiles(), 1}, {GGUF_PREFILL_INT8_THREADS, 1, 1});
+    graph.specialize(passFormats<2>({p.routed.formatId, sharedFormat}));
     graph.addresses(weights.chunks.planes());
   };
   pass("gate", weights.gate, hidden, intermediate, scratch.expertIntermediate);

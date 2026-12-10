@@ -1,7 +1,7 @@
 // Int8-activation prefill GEMMs for the formats the tile decodes (QUANT_PREFILL_INT8_FORMATS): MLX affine 4-, 5- and
-// 8-bit weights in groups of 64 (af4g64, af5g64, af8g64) and Q8_0 (ops::LinearTile::GgufPrefillInt8). Each 64-input
-// group g of a chunk row is quantized to int8 codes qa with its own scale sa_g, and with w = s * q + z per affine
-// weight group:
+// 8-bit weights in groups of 64 (af4g64, af5g64, af8g64), 8-bit in groups of 128 (af8g128), and Q8_0
+// (ops::LinearTile::GgufPrefillInt8). Each 64-input group g of a chunk row is quantized to int8 codes qa with its own
+// scale sa_g, and with w = s * q + z per affine weight group (meta unit g for 64-element groups, g >> 1 for 128):
 //
 //   y[m][n] = sum_g ( (sa_g[m] s_g[n]) sum_{k in g} qa[m][k] q[n][k]  +  z_g[n] (sa_g[m] sum_{k in g} qa[m][k]) )
 //
@@ -21,7 +21,8 @@
 // same codes in another schedule, so that a fused projection of both quantizes its rows once: steps 2h and 2h + 1
 // take 32-group h alone, lane column x the inputs at 32h + 8x + 4 (t & 1) .. +3, chunk x of the 32-group's plane
 // record (one uint2 of its bytes, chunk slots {0, 4, 1, 5} from it in the even step, {2, 6, 3, 7} in the odd one).
-// af8g64 keeps its codes in Q8_0's planes and takes Q8_0's schedule, its group's four steps summed before its fold.
+// af8g64 and af8g128 keep their codes in Q8_0's planes and take Q8_0's schedule, each 64-input group's four steps
+// summed before its fold.
 #include "metal/abi/Gguf.h"
 #include "metal/kernels/common/gguf_prefill_int8_tile.h"
 #include "metal/kernels/common/gguf_tile.h"

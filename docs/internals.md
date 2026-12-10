@@ -1477,7 +1477,7 @@ instead of the bf16 tile (`ProjectionCalibration::prefillInt8`; Apple9, whose in
 0.9x its bf16 rate, never), with int8 activations on. Those formats are one list,
 `QUANT_PREFILL_INT8_FORMATS`, which compiles the tile's kernels and is the planner's rule
 (`quant_prefill_int8_format`): MLX affine 4-, 5- and 8-bit in groups of 64 (`af4g64`, `af5g64`,
-`af8g64`) and Q8_0. With int8 activations off (`--activations bf16`) every chunk runs the bf16 tiles,
+`af8g64`), 8-bit in groups of 128 (`af8g128`) and Q8_0. With int8 activations off (`--activations bf16`) every chunk runs the bf16 tiles,
 bit for bit, and the prefill arena holds no codes. `gguf_prefill_int8_quantize` writes each 64-input
 group of each row as int8 codes with its own scale, by the int8-activation rule
 (`kernels/common/int8_activations.h`), which a SwiGLU's up takes from its gate's plan
@@ -1486,10 +1486,11 @@ group of each row as int8 codes with its own scale, by the int8-activation rule
 straight from the planes into int8 `matmul2d` fragments and folds each
 group's affine correction, `(sa s) sum(qa q) + z (sa sum(qa))`, once in fp32. Q8_0's codes are int8
 already: its tile runs a 64-input group as two pairs of fragment steps, each pair one 32-input group
-of the weights, and folds `(sa d) sum(qa q)` per 32-group with that group's `d`. `af8g64` keeps its
-codes in Q8_0's planes and runs Q8_0's steps, its unsigned codes entering the matmul as `q - 128`
-(the top bit flipped) and the group's four steps summed before one affine fold with `z + 128 s` in
-`z`'s place. It reads the codes
+of the weights, and folds `(sa d) sum(qa q)` per 32-group with that group's `d`. `af8g64` and `af8g128` keep their
+codes in Q8_0's planes and run Q8_0's steps, their unsigned codes entering the matmul as `q - 128`
+(the top bit flipped) and each 64-input group's four steps summed before one affine fold with `z + 128 s` in
+`z`'s place (`af8g128` indexes its 128-element meta unit at `g >> 1`, so two consecutive 64-input
+activation groups share one weight scale and bias). They read the codes
 the affine tiles read, in another schedule (a lane's two steps of a 32-group take one uint2 of each
 weight column's plane record), so a fused projection of affine and Q8_0 segments (a checkpoint's
 BF16 projections, loaded as Q8_0 under `--weights auto`, beside its MLX ones) and a SwiGLU of the two still quantize their
@@ -1514,7 +1515,10 @@ UD-Q4_K_M prefills 1.3% faster at 512 tokens, 0.4% at 4K and 1.5% at 32K, and Qw
 UD-Q4_K_M 3.8% at 512 and 4.1% at 4K (fused GPU time, 20-core M5 Pro, three alternating pairs).
 With its `af8g64` projections on the tile, Inkling-2-Mini's 8-bit MLX pack prefills 4.4% faster at 8K
 tokens and 5-8% at 2K: its projections take 25% less time, the quantization included, and the tile
-alone 1.42x less than the bf16 tile at 2,048 rows (16-core M5 Pro, ABBA rounds).
+alone 1.42x less than the bf16 tile at 2,048 rows (16-core M5 Pro, ABBA rounds). Over `af8g128`
+dense shapes (`8192x2048`, `4096x2048` and `2048x4096` residual at 65-2,048 rows on a 40-core M5 Max,
+`gguf-projection-benchmark`), the tile runs 1.42-1.85x faster than the bf16 tile, matching `af8g64`'s
+rate.
 The quantizer stores each 32-input group's codes in the GEMM's
 fragment order (`prefill_int8_position`): the four inputs a lane takes in a fragment step, in the
 planes' slot order, are one word. The codes and scales are the prefill arena's
@@ -1548,25 +1552,37 @@ quantizes once and runs a GEMM per segment, and an up on its gate's codes bitwis
 A MoE target's experts run on the same tile in such a chunk where every block's experts are
 resident, its routing is one the passes compile (one or two shared slices and SiLU's activation:
 not Inkling-2-Mini's softcapped one without a shared expert) and each projection's routed and
-shared experts share af4g64 or af5g64 (`ops::moeInt8Experts`, `quant_moe_int8_format`;
-Qwen3.6-35B-A3B MLX 4-bit, not Flint's af3g64 nor a set with Q8_0 shared experts beside routed
-experts of another format, as the unsloth GGUFs hold them). Q8_0 experts keep the staged passes,
-though the tile takes Q8_0 dense projections: no real model has run them on these passes, whose
-rule of six routes an expert below was measured on af4g64. `gguf_prefill_int8_quantize` rounds
+shared experts are in formats the int8 tile takes (`ops::moeInt8Experts`, `quant_moe_int8_format`,
+which matches `quant_prefill_int8_format`: `af4g64`, `af5g64`, `af8g64`, `af8g128` and `Q8_0`,
+routed and shared independently, so mixed checkpoints such as `af8g64` routed experts beside
+`af8g128` shared experts qualify while unsupported formats such as Flint's `af3g64` or `af8g32`
+keep the staged passes). `gguf_prefill_int8_quantize` rounds
 the chunk's MoE input rows once,
 `moe_gather_int8` copies each route's codes and scales into the grouping's tiles, and
-`moe_expert_int8_<format>_<gate|up|down>` (`kernels/shared/moe_int8.metal`) run the tile over them,
-each tile's expert reached as the staged passes reach it, with the SwiGLU intermediate rounded by the
-same rule before down. A chunk takes these passes once its routes average six or more an expert
-(`ops::selectMoe`, `kInt8PassRoutesPerExpert`): from 192 rows on Qwen3.6-35B-A3B and
+`moe_expert_int8_<gate|up|down>[_s2]` (`kernels/shared/moe_int8.metal`) run the tile over them,
+each pass specialized on its routed and shared formats through function constants `kMoeFormat0` and
+`kMoeFormat1` (`passFormats<2>`, as `moe_gguf.metal` does, with each format's tile out of line to
+keep mixed-format register footprints separate), each tile's expert reached as the staged passes
+reach it, with the SwiGLU intermediate rounded by the same rule before down. A chunk takes these
+passes once its routes average six or more an expert
+(`ops::selectMoe`, `kInt8PassRoutesPerExpert`): from 192 rows on Qwen3.6-35B-A3B, Qwen4-35B-A3B and
 Qwen3.5-122B-A10B (8 of 256 experts), 256 on Flint's shape (6 of 256) and 308 on
 Qwen3.8-Flash-Next's (10 of 512). Below that the int8 passes are not shorter in every run, since
 the int8 tile runs both 16-row fragments of an expert's tile whatever its live rows; from six on
-they are (`gguf-moe-benchmark int8` on a 32-core M5 Max and a 20-core M5 Pro, measured on Apple10
-alone). Decode steps, smaller chunks, streamed experts, GGUF experts and other formats keep the
-staged passes, and Apple9 runs none of the int8 tiles. On the 35B MLX the passes take a 2,048-row
-chunk 9% less time on a 32-core M5 Max and 11% on a 20-core M5 Pro, 32K tokens of context 5% and
-8%. With `--activations bf16` every chunk's experts run the staged passes, bit for bit. Against 1.7.0, whose dense
+`af4g64` is shorter in every run (`gguf-moe-benchmark int8` on a 32-core M5 Max and a 20-core M5
+Pro, measured on Apple10 alone). On 8-bit experts (40-core M5 Max, `gguf-moe-benchmark int8`),
+higher weight-bandwidth share shifts the break-even upward on small chunks (`6-12` routes/expert on
+`35b` and `flint` sit within 1-4% of staged; `flash-next` `af8g64` already wins from 6.25
+routes/expert), while full 2,048-row chunks run consistently faster: 7.7% less time on `35b`
+`af8g64`, 7.3% on mixed `af8g64`/`af8g128` (0.6% from uniform `af8g64`), 8.3% on `af8g128`, 4.2% on
+`Q8_0`, 8.5% on `flash-next` `af8g64` (3.5% on `Q8_0`), and 9.7% on `flint` `af8g64` (6.9% on mixed
+`af8g64`/`af8g128`). Decode steps, smaller chunks, streamed experts and other formats keep the
+staged passes, and Apple9 runs none of the int8 tiles. On the 35B MLX 4-bit the passes take a
+2,048-row chunk 9% less time on a 32-core M5 Max and 11% on a 20-core M5 Pro, 32K tokens of context
+5% and 8%. On a Qwen4-35B-A3B 8-bit MLX checkpoint (`af8g64` routed, `af8g128` shared and GDN
+projections, 40-core M5 Max, `--activations auto` against `bf16`), 2,048-row warmup prefill GPU time
+drops 9.9% (1.11x) and 128K cold prefill drops 9-13% (1.10-1.15x), with 98.96% top-1 agreement over
+96 prefixes (KL median 2.2e-6, mean 7.5e-3, next-token NLL change -8.2e-3). With `--activations bf16` every chunk's experts run the staged passes, bit for bit. Against 1.7.0, whose dense
 projections already round, the next-token KL over 96 prefixes of six greedy transcripts is 1.3e-3
 (the same prefixes scored four at a time: 6.9e-4), the most likely token unchanged at every prefix;
 at 2K and 32K tokens of real text it is about that of a cache hit against a cold prefill (1.7e-2
