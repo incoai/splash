@@ -146,6 +146,14 @@ OPTIONS = {
         {"original": "original", "auto": "auto"},
         ("", "q8", "published", "16bit", "bf16"),
     ),
+    "--lora": values(
+        "--lora",
+        {
+            "/srv/adapter.gguf": Path("/srv/adapter.gguf"),
+            "~/adapter.gguf": Path.home() / "adapter.gguf",
+        },
+        ("", " "),
+    ),
     "--kv-format": values(
         "--kv-format",
         {"int8": "int8", "bf16": "bf16", "nvfp4": "nvfp4"},

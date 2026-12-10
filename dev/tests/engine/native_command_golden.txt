@@ -43,6 +43,7 @@ cached_states_exact | --cached-states exact | auto auto --cached-states exact
 cached_states_default | --cached-states int8 | auto auto
 weights_auto | --weights auto | auto auto --weights auto
 weights_default | --weights original | auto auto
+lora | --lora /srv/adapter.gguf | auto auto --lora /srv/adapter.gguf
 relaunch |  | auto auto --relaunch-context 61433
 relaunch_limits | --max-context 100K --max-memory 32G | 102400 34359738368 --relaunch-context 61433
 yarn | --max-context 1M | 1000000 auto

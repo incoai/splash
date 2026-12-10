@@ -991,6 +991,29 @@ Qwen3.6-35B-A3B UD-Q4_K_M. Flint's vocabulary mixes its scripts through all
 its tokens (its first 98,304 hold 98.1% of English text's tokens and 88.5% of
 Russian text's), so its drafts propose from all of them.
 
+## LoRA adapters
+
+`--lora PATH` merges a llama.cpp-format LoRA adapter GGUF into a non-rotated
+GGUF target's weights at load time (safetensors/MLX and rotated Prism GGUFs are
+refused). Each matched 2-D pair adds `alpha / rank * B A` in FP32 and repacks
+quantized projections into BF16 planes (`GGUF_FMT_BF16` / `GGUF_FMT_BF1664`;
+float projections stay flat BF16 or F32 rows), with no per-token adapter math,
+~2 bytes per weight for adapted sections, and no changes to model files on disk.
+
+Every 2-D projection across all GGUF families merges: attention, GDN (fused or
+unfused `attn_qkv_gate` and `ssm_beta_alpha`), dense FFN (gate, up, or both,
+plus down), MoE routers and multi-slice shared experts (plus scalar gates),
+Qwen4 hyper-connections (fused or unfused `hc_*_down_inject`, plus `hc_*_up`),
+PLE projections, QSA indexers, Inkling-2 sections and loop message gates, and
+`output.weight`. Norms, embeddings/tables, 1-D/3-D tensors, and unclaimed pairs
+are skipped and reported once at startup. The adapter digest is included in the
+weight manifest to isolate persistent prefix caches, and idle-release restores
+re-merge from host memory with zero permanent GPU adapter buffers.
+
+```bash
+splash serve --model unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M --lora ~/adapter.gguf
+```
+
 ## Loop adapters
 
 `--loop-adapter FOLDER` runs a looped Qwen4-35B-A3B: an adapter folder of

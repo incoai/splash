@@ -1,6 +1,8 @@
 #include "ClaimScope.hpp"
 #include "ProtocolPeer.hpp"
 #include "SyntheticModels.hpp"
+#include "TestAdmission.hpp"
+#include "LoraGguf.hpp"
 #include "TestChecks.hpp"
 #include "TestFiles.hpp"
 #include "TestCheckpoint.hpp"
@@ -47,6 +49,7 @@ namespace {
 
 using namespace splash;
 using namespace splash::engine;
+namespace lora = splash::test::lora;
 
 using splash::test::flashNextConfig;
 using splash::test::kMoeExperts;
@@ -969,6 +972,74 @@ void testStartGrowsThroughHostPressure(const char *metallibPath) {
     require(!grown && grown.failure == metal::AllocationFailure::HostPressure,
             "growth that no request in service needs went on " + host + " once serving began");
   }
+}
+
+// LoRA end-to-end through RuntimeResources: tiny qwen4exp load, start report,
+// prefill/decode warmups, idle-release restore, per-adapter cache isolation,
+// and Configuration-stage refusals for safetensors and missing adapters.
+void testLoraMergesIntoATinyModel(const char *metallibPath) {
+  const test::TemporaryDirectory root("splash-lora-merge");
+  RuntimeResourcesConfig config =
+      flashNextConfig(metallibPath, root.path(), gguf_fixtures::kPleTableRows, 2048, 2, 8, true);
+  config.aneFfn.enabled = false;
+  const auto pathA = root.path() / "adapter-a.gguf", pathB = root.path() / "adapter-b.gguf";
+  const auto [matched, total] = lora::writeTinyAdapters(root.path(), pathA, pathB);
+  require(matched > 0, "the tiny target gave the adapter no pairs");
+  const auto idOf = [](RuntimeResources &r) {
+    return std::pair{r.modelContext().model.manifestFingerprintSha256,
+                     persistentCacheNamespace(r.cacheIdentity(), r.modelContext().stateStorage.layout())};
+  };
+  std::pair<std::string, std::string> baseId;
+  {
+    std::unique_ptr<RuntimeResources> base;
+    static_cast<void>(test::capturedStderr([&] { base = RuntimeResources::create(config, 0); }));
+    baseId = idOf(*base);
+  }
+  config.loraPath = pathA;
+  std::unique_ptr<RuntimeResources> res;
+  lora::requireTinyReport(test::capturedStderr([&] { res = RuntimeResources::create(config, 0); }), matched, total);
+  const auto idA = idOf(*res);
+  require(idA.first != baseId.first && idA.second != baseId.second, "LoRA must isolate manifest and cache namespace");
+
+  const EngineMemoryBreakdown &budget = res->memoryPlan().breakdown();
+  std::unique_ptr<model::RuntimeModel> runtime;
+  require(static_cast<bool>(res->memoryGovernor().allocationAdmission()(
+              budget.sharedPrefillBytes + budget.sharedDecodeBytes,
+              [&] { runtime = model::createRuntime(res->modelContext()); })),
+          "the merged model's arenas were refused");
+  const KvPool::RunwayHold runway(res->kvPool());
+  static_cast<void>(runtime->warmupPrefill(64));
+  static_cast<void>(runtime->warmupDecodeBatch(1));
+  res->beginServing();
+  res->releasableMemory().release();
+  test::restoreWeights(res->releasableMemory());
+  static_cast<void>(runtime->warmupPrefill(64));
+  static_cast<void>(runtime->warmupDecodeBatch(1));
+
+  config.loraPath = pathB;
+  std::unique_ptr<RuntimeResources> resB;
+  static_cast<void>(test::capturedStderr([&] { resB = RuntimeResources::create(config, 0); }));
+  const auto idB = idOf(*resB);
+  require(idB.first != idA.first && idB.first != baseId.first && idB.second != idA.second &&
+              idB.second != baseId.second,
+          "different LoRA adapters must produce distinct cache namespaces");
+
+  const auto refusesConfig = [](const RuntimeResourcesConfig &bad, std::string_view expected, const char *label) {
+    bool ok = false;
+    try {
+      static_cast<void>(RuntimeResources::create(bad, 0));
+    } catch (const RuntimeResourcesError &e) {
+      ok = e.stage() == RuntimeResourceStage::Configuration &&
+           (expected.empty() || std::string_view(e.what()).find(expected) != std::string_view::npos);
+    }
+    require(ok, label);
+  };
+  RuntimeResourcesConfig nonGguf = config;
+  nonGguf.model.targetSource = model::TargetSource::Safetensors;
+  refusesConfig(nonGguf, "GGUF target only", "non-GGUF target with --lora must fail at Configuration");
+  RuntimeResourcesConfig missing = config;
+  missing.loraPath = root.path() / "missing-adapter.gguf";
+  refusesConfig(missing, "", "missing --lora must fail at Configuration");
 }
 
 // A start checks the host's reserve one last time before Ready, with what
@@ -2592,6 +2663,7 @@ int main(int argc, char **argv) {
       testFailedStepIsNamed(argv[1]);
       testACommandOutOfMemoryInAssemblyIsCommandMemory(argv[1]);
       testStartGrowsThroughHostPressure(argv[1]);
+      testLoraMergesIntoATinyModel(argv[1]);
       testStartChecksTheReserveWithWhatItServes(argv[1]);
       testYarnRuntime(argv[1]);
       testARestoreAfterTheOtherWarmupsCreatesNothing(argv[1]);

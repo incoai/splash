@@ -100,6 +100,7 @@ struct NativeArguments final {
   // an int8-activation path takes them; none where it is not given
   // (RuntimeResourcesConfig::int8Activations).
   std::optional<ops::Int8Activations> int8Activations;
+  std::filesystem::path loraPath; // --lora: an adapter GGUF merged as weights load
   // --weights original|auto: whether the target's 16-bit projections load as
   // Q8_0 or as their files store them (RuntimeResourcesConfig::weights).
   model::gguf::Float16Weights weights = model::gguf::Float16Weights::Published;

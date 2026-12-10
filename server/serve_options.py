@@ -269,6 +269,12 @@ def parse_chat_template_file(value):
     return Path(value).expanduser().absolute()
 
 
+def parse_lora_file(value):
+    if not value.strip():
+        raise argparse.ArgumentTypeError("must name a LoRA adapter GGUF file")
+    return Path(value).expanduser().absolute()
+
+
 def parse_request_size(value):
     try:
         size = parse_max_memory(value)
@@ -723,6 +729,19 @@ SERVE_OPTIONS = (
             "MXFP8 holds exactly load as MXFP8 under either",
         ),
         engine=EngineArgument("--weights"),
+    ),
+    ServeOption(
+        "--lora",
+        "memory",
+        dict(
+            type=parse_lora_file,
+            default=None,
+            metavar="PATH",
+            help="a LoRA adapter GGUF merged into a GGUF target's projections "
+            "as they load: merged weights load as BF16 planes with no "
+            "per-token adapter math, and the model's files stay unchanged",
+        ),
+        engine=EngineArgument("--lora"),
     ),
     ServeOption(
         "--kv-format",

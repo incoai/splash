@@ -721,6 +721,17 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   // anything is planned of it.
   if (const std::optional<std::string> refusal = model::kvFormatRefusal(config.model, config.kvFormat))
     throw RuntimeResourcesError(RuntimeResourceStage::Configuration, *refusal);
+  std::shared_ptr<const model::LoraAdapter> lora;
+  if (!config.loraPath.empty()) {
+    if (config.model.targetSource != model::TargetSource::Gguf)
+      throw RuntimeResourcesError(RuntimeResourceStage::Configuration,
+                                  "a LoRA adapter merges into a GGUF target only");
+    try {
+      lora = std::make_shared<const model::LoraAdapter>(model::LoraAdapter::load(config.loraPath));
+    } catch (const std::exception &error) {
+      throw RuntimeResourcesError(RuntimeResourceStage::Configuration, error.what());
+    }
+  }
   std::unique_ptr<metal::MetalBackend> backend;
   try {
     backend = std::make_unique<metal::MetalBackend>(config.metallibPath.string(),
@@ -952,7 +963,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                                    .expertFloorBytes = plan.expertFloorBytes,
                                    .expertFloorShare = plan.expertFloorShare,
                                    .readers = readers,
-                                   .weights = config.weights};
+                                   .weights = config.weights, .lora = lora};
   };
   model::ModelLoadOptions loadOptions;
   // The room the stores' plan leaves cached states beside the K/V.
@@ -963,7 +974,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     streamable = model::streamableWeights(config.modelRoot, config.model,
                                           {.streamExperts = true,
                                            .streamTable = config.pleMemory.mode != StreamedSetting::Mode::Off,
-                                           .weights = config.weights});
+                                           .lora = lora.get(), .weights = config.weights});
     if (!streamable.tableRefusal.empty()) {
       if (config.pleMemory.mode == StreamedSetting::Mode::Size)
         throw RuntimeResourcesError(RuntimeResourceStage::Configuration,
@@ -978,7 +989,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     // the target's files give its geometry.
     plannedTarget = model::plannedTargetGeometry(*backend, config.modelRoot, config.model,
                                                  streamable.tableBytes ? streamable.tableMinimumBytes : 0, readers,
-                                                 config.weights);
+                                                 config.weights, lora);
     planArenas(plannedTarget);
     // Refuse a model that cannot fit before loading its weights: beside them
     // the plan needs at least their arenas, the runtime reserves, one lane's

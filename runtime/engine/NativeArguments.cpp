@@ -201,6 +201,9 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       if (value != "auto" && value != "bf16")
         throw UsageError("--activations requires auto or bf16");
       result.int8Activations = value == "auto" ? ops::Int8Activations::On : ops::Int8Activations::Off;
+    } else if (option == "--lora") {
+      if (value.empty()) throw UsageError("--lora requires a path");
+      result.loraPath = std::filesystem::absolute(std::filesystem::path(value));
     } else if (option == "--weights") {
       if (value != "auto" && value != "original")
         throw UsageError("--weights requires original or auto");

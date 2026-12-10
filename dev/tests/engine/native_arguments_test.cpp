@@ -172,6 +172,7 @@ void testServerCommandLines(const char *path) {
       {"weights_auto", [](NativeArguments &read) { read.weights = model::gguf::Float16Weights::Q8_0; }},
       {"weights_default",
        [](NativeArguments &read) { read.weights = model::gguf::Float16Weights::Published; }},
+      {"lora", [](NativeArguments &read) { read.loraPath = "/srv/adapter.gguf"; }},
       // A relaunch asks for the first engine's context beside that engine's
       // MAX_CONTEXT: it is planned as that engine was, and serves what its
       // plan holds of the context.
@@ -227,7 +228,7 @@ void testServerCommandLines(const char *path) {
            read.expertMemory == meant.expertMemory && read.sparseKvMemory == meant.sparseKvMemory &&
            read.kvSpillAlways == meant.kvSpillAlways &&
            read.verifyRows == meant.verifyRows && read.int8Activations == meant.int8Activations &&
-           read.weights == meant.weights && read.lanes == meant.lanes;
+           read.weights == meant.weights && read.loraPath == meant.loraPath && read.lanes == meant.lanes;
   };
   const auto golden = readGolden(path);
   require(golden.size() == changes.size(),
@@ -390,6 +391,8 @@ void testRefusals() {
                                      std::to_string(std::stoull(maximum) + 1), std::string()})
     refuses({"auto", "auto", "--relaunch-context", context},
             "--relaunch-context requires an integer in [1, " + maximum + "]");
+  refuses({"auto", "auto", "--lora", ""}, "--lora requires a path");
+  refuses({"auto", "auto", "--lora"}, "--lora requires a path");
   refuses({"auto", "auto", "--relaunch-context"},
           "--relaunch-context requires an integer in [1, " + maximum + "]");
   refuses({"102400", "auto", "--relaunch-context", "102401"},
