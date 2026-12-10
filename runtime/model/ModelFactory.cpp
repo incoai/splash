@@ -2,6 +2,8 @@
 #include "model/DraftCheckpoint.hpp"
 #include "model/ExpertStore.hpp"
 #include "model/GgufTarget.hpp"
+#include "model/LoopedQwen3_8Target.hpp"
+#include "model/LoopedQwen4ExpTarget.hpp"
 #include "model/QwenState.hpp"
 #include "model/QwenTargetLoader.hpp"
 #include "model/SafetensorsTarget.hpp"
@@ -132,7 +134,8 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
 
 QwenTargetGeometry plannedTargetGeometry(metal::MetalBackend &backend, const std::filesystem::path &root,
                                          const ModelDescriptor &descriptor, uint64_t streamedTableBytes,
-                                         std::shared_ptr<SsdReaders> readers, gguf::Float16Weights weights) {
+                                         std::shared_ptr<SsdReaders> readers, gguf::Float16Weights weights,
+                                         const std::optional<LoopedQwen3_8Config> &loopConfig) {
   if (!descriptor.valid()) throw std::invalid_argument("model descriptor is invalid");
   // Released before the first image, the images load reserved.
   WeightImages images(backend, descriptor.sourceIdentity);
@@ -141,7 +144,24 @@ QwenTargetGeometry plannedTargetGeometry(metal::MetalBackend &backend, const std
       loadTarget(backend, images, root, descriptor,
                  {.streamedTableBytes = streamedTableBytes, .readers = std::move(readers), .weights = weights});
   return std::visit(
-      [&](const auto &weights) { return qwenTargetGeometry(weights, descriptor.draft.targetLayerIds()); }, target);
+      [&](const auto &w) {
+        if constexpr (std::is_same_v<std::decay_t<decltype(w)>, Qwen3_8Weights>) {
+          if (loopConfig && loopConfig->numPasses > 1) {
+            return loopedQwen3_8Geometry(w, *loopConfig, descriptor.draft.targetLayerIds());
+          }
+        } else if constexpr (std::is_same_v<std::decay_t<decltype(w)>, Qwen4ExpWeights>) {
+          if (loopConfig && loopConfig->numPasses > 1) {
+            LoopedQwen4ExpConfig cfg4;
+            cfg4.numPasses = loopConfig->numPasses;
+            cfg4.loopCdOmega = loopConfig->loopCdOmega;
+            cfg4.loopCdRefPass = loopConfig->loopCdRefPass;
+            cfg4.loopCdRmsMatch = loopConfig->loopCdRmsMatch;
+            return loopedQwen4ExpGeometry(w, cfg4, descriptor.draft.targetLayerIds());
+          }
+        }
+        return qwenTargetGeometry(w, descriptor.draft.targetLayerIds());
+      },
+      target);
 }
 
 LoadedModel loadModel(metal::MetalBackend &backend,
@@ -159,6 +179,38 @@ LoadedModel loadModel(metal::MetalBackend &backend,
   const auto vision = planVisionLoader(root, result.descriptor);
   DraftCheckpointLoader draft(backend, images, root / "draft", result.descriptor.draft);
   result.target = loadTarget(backend, images, root, result.descriptor, options);
+  if (!options.loopAdapterPath.empty() && options.loopConfig.numPasses > 1) {
+    if (const auto *qwen38 = std::get_if<Qwen3_8Weights>(&result.target)) {
+      bool gdnTiledOutput = false;
+      for (const Qwen3_8LayerWeights &layer : qwen38->layers) {
+        if (const auto *gdn = std::get_if<QwenGdnWeights>(&layer.mixer)) {
+          gdnTiledOutput = (gdn->outputHeadOrder == ops::GdnHeadOrder::Tiled);
+          break;
+        }
+      }
+      result.loopAdapter = std::make_shared<LoopedQwen3_8AdapterWeights>(
+          loadLoopedQwen3_8Adapter(backend, options.loopAdapterPath, options.loopConfig, qwen38->layout.hiddenSize,
+                                   gdnTiledOutput));
+    } else if (const auto *qwen4 = std::get_if<Qwen4ExpWeights>(&result.target)) {
+      ops::GdnHeadOrder gdnOrder = ops::GdnHeadOrder::Grouped;
+      for (const Qwen4ExpLayerWeights &layer : qwen4->layers) {
+        if (const auto *gdn = std::get_if<QwenGdnWeights>(&layer.mixer)) {
+          gdnOrder = gdn->outputHeadOrder;
+          break;
+        }
+      }
+      LoopedQwen4ExpConfig cfg4;
+      cfg4.numPasses = options.loopConfig.numPasses;
+      cfg4.loopCdOmega = options.loopConfig.loopCdOmega;
+      cfg4.loopCdRefPass = options.loopConfig.loopCdRefPass;
+      cfg4.loopCdRmsMatch = options.loopConfig.loopCdRmsMatch;
+      result.loopAdapter4 = std::make_shared<LoopedQwen4ExpAdapterWeights>(
+          loadLoopedQwen4ExpAdapter(backend, options.loopAdapterPath, cfg4, qwen4->layout.hiddenSize,
+                                    qwen4->layout.hyperConnections, gdnOrder));
+    } else {
+      throw std::invalid_argument("--loop-adapter is only supported for Qwen3.8-27B and Qwen3.8-Flash-Next models");
+    }
+  }
   result.draft = loadDFlashDraftWeights(backend, draft, result.descriptor.draft);
   result.vision = loadVisionWeights(backend, images, vision.get());
 

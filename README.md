@@ -188,6 +188,7 @@ ship precompiled, with no Xcode or local tuning required.
 ## More
 
 - [Documentation](docs/README.md): configuration, API, internals, building, and testing.
+- [Looped Qwen3.8 Adapters](docs/LOOPED_ADAPTER.md): opt-in recurrent-depth inference (`--loop-adapter`) for `Qwen3.8-27B` and `Qwen3.8-Flash-Next` (`125B-A6B` MoE + PLE) with DFlash2.
 - [Issues and feedback](https://github.com/incoai/splash/issues)
 - [Apache-2.0](LICENSE). GGUF kernels include MIT-licensed material from
   llama.cpp; see [third-party notices](THIRD_PARTY_NOTICES). Model weights keep their own licenses.

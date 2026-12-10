@@ -1,4 +1,5 @@
 #include "engine/NativeArguments.hpp"
+#include "model/LoopedQwen4Exp.hpp"
 
 #include <charconv>
 #include <cmath>
@@ -216,7 +217,28 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     } else if (option == "--relaunch-context") {
       relaunchContext = value;
     } else if (option == "--loop-adapter") {
-      loopAdapter = std::filesystem::absolute(std::filesystem::path(value));
+      if (value.empty()) throw UsageError("--loop-adapter requires a folder or a file path");
+      // A folder is a looped Qwen4 adapter (model::withLoopAdapter); a file is
+      // a Looped Qwen3.8 adapter's safetensors (model::LoopedQwen3_8).
+      if (std::filesystem::is_directory(std::filesystem::path(value)))
+        loopAdapter = std::filesystem::absolute(std::filesystem::path(value));
+      else
+        result.loopAdapterPath = value;
+    } else if (option == "--loop-passes") {
+      uint32_t passes = 0;
+      if (!parsePositive(value, passes) || passes > 8)
+        throw UsageError("--loop-passes requires an integer in [1, 8]");
+      result.loopConfig.numPasses = passes;
+    } else if (option == "--loop-cd-omega") {
+      try {
+        size_t consumed = 0;
+        const std::string s(value);
+        const float omega = std::stof(s, &consumed);
+        if (consumed != s.size() || !std::isfinite(omega)) throw std::invalid_argument("bad float");
+        result.loopConfig.loopCdOmega = omega;
+      } catch (...) {
+        throw UsageError("--loop-cd-omega requires a finite number");
+      }
     } else {
       throw UsageError("unexpected argument " + std::string(option));
     }
@@ -237,6 +259,69 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     result.model = model::servedFor(std::move(inspected), result.maxContext);
   } catch (const std::invalid_argument &error) {
     throw UsageError(std::string("MAX_CONTEXT: ") + error.what());
+  }
+  if (result.loopAdapterPath.empty() && !loopAdapter &&
+      (std::holds_alternative<model::Qwen3_8Layout>(result.model.target) ||
+       std::holds_alternative<model::Qwen4ExpLayout>(result.model.target))) {
+    const auto probe = [](const std::filesystem::path &dir) -> std::filesystem::path {
+      std::error_code ec;
+      const auto p = dir / "loop_adapter.safetensors";
+      return std::filesystem::is_regular_file(p, ec) ? p : std::filesystem::path{};
+    };
+    std::filesystem::path found = probe(result.modelRoot);
+    if (found.empty()) found = probe(result.modelRoot / "target");
+    if (found.empty()) {
+      std::error_code ec;
+      for (const auto &entry : std::filesystem::directory_iterator(result.modelRoot / "target", ec)) {
+        if (ec) break;
+        const auto p = entry.path();
+        if (std::filesystem::is_symlink(p, ec)) {
+          const auto linkTarget = std::filesystem::read_symlink(p, ec);
+          if (!ec) {
+            const auto resolved = linkTarget.is_absolute() ? linkTarget : (p.parent_path() / linkTarget);
+            found = probe(resolved.parent_path());
+            if (!found.empty()) break;
+          }
+        }
+        const auto canon = std::filesystem::canonical(p, ec);
+        if (!ec) {
+          found = probe(canon.parent_path());
+          if (!found.empty()) break;
+        }
+      }
+    }
+    if (!found.empty()) {
+      result.loopAdapterPath = std::move(found);
+      result.loopConfig.numPasses = 2;
+      result.loopConfig.loopCdOmega =
+          std::holds_alternative<model::Qwen4ExpLayout>(result.model.target) ? 0.0F : 0.25F;
+    }
+  }
+  if (!result.loopAdapterPath.empty() && result.loopConfig.numPasses > 1) {
+    if (!std::filesystem::is_regular_file(result.loopAdapterPath))
+      throw UsageError("--loop-adapter file not found: " + result.loopAdapterPath.string());
+    if (std::holds_alternative<model::Qwen3_8Layout>(result.model.target)) {
+      const model::LoopedQwen3_8Schedule schedule(result.loopConfig);
+      if (!schedule.valid()) throw UsageError("invalid Looped-Qwen3.8 configuration");
+      const model::Qwen3_8Layout expanded = schedule.expandedLayout();
+      result.model.targetKvLayout = expanded.kvLayout();
+      result.model.stateLayout.target = expanded.gdnStateLayout();
+      result.neuralEngine = false;
+    } else if (const auto *qwen4 = std::get_if<model::Qwen4ExpLayout>(&result.model.target)) {
+      model::LoopedQwen4ExpConfig cfg4;
+      cfg4.numPasses = result.loopConfig.numPasses;
+      cfg4.loopCdOmega = result.loopConfig.loopCdOmega;
+      cfg4.loopCdRefPass = result.loopConfig.loopCdRefPass;
+      cfg4.loopCdRmsMatch = result.loopConfig.loopCdRmsMatch;
+      const model::LoopedQwen4ExpSchedule schedule(cfg4);
+      if (!schedule.valid()) throw UsageError("invalid Looped-Qwen3.8-Flash-Next configuration");
+      const model::Qwen4ExpLayout expanded = schedule.expandedLayout(*qwen4);
+      result.model.targetKvLayout = expanded.kvLayout();
+      result.model.stateLayout.target = expanded.gdnStateLayout();
+      result.neuralEngine = false;
+    } else {
+      throw UsageError("--loop-adapter is only supported for Qwen3.8-27B and Qwen3.8-Flash-Next models");
+    }
   }
   // A relaunch's context is one its first engine served: MAX_CONTEXT at
   // most, which a relaunch passes as that engine's, else one the model holds.

@@ -1104,8 +1104,15 @@ bool ModelDescriptor::valid() const noexcept {
                // A family whose drafts choose the mask token holds its draft's.
                (!layout.draftChoosesMaskToken() ||
                 (layout.maskToken >= layout.firstDraftMaskToken && layout.maskToken <= layout.lastDraftMaskToken)) &&
-               layout.kvLayout() == targetKvLayout &&
-               layout.gdnStateLayout() == stateLayout.target;
+               ((layout.kvLayout() == targetKvLayout &&
+                 layout.gdnStateLayout() == stateLayout.target) ||
+                ((std::is_same_v<std::decay_t<decltype(layout)>, Qwen3_8Layout> ||
+                  std::is_same_v<std::decay_t<decltype(layout)>, Qwen4ExpLayout>) &&
+                 targetKvLayout.kvHeads == layout.attentionKvHeads &&
+                 targetKvLayout.headDimension == layout.attentionHeadDimension &&
+                 targetKvLayout.attentionLayers >= layout.attentionLayerCount() &&
+                 stateLayout.target.layers ==
+                     targetKvLayout.attentionLayers * (layout.fullAttentionPeriod - 1)));
       },
       target);
 }
