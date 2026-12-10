@@ -30,7 +30,7 @@ from dev.tests.server_fixtures import (
 )
 from install import families
 from server import backend as backend_api
-from server import diagnostics
+from server import diagnostics, serve_options
 from server import protocol as native_wire
 from server import server as api
 from server.origins import ANY_ORIGIN
@@ -576,6 +576,34 @@ class ServerMainTests(unittest.TestCase):
             stack.enter_context(mock.patch.object(api, "print_status"))
             api.main()
             self.assertEqual(api.Frontend.call_args.kwargs["reasoning_effort"], "none")
+
+    def test_an_offline_start_records_a_loop_adapter_not_downloaded(self):
+        """A Hub loop adapter an offline start finds not downloaded stops the
+        start before its tokenizer loads, recorded as its own kind, which the
+        app answers with its installer's download of the adapter."""
+        record = Path(self.enterContext(tempfile.TemporaryDirectory())) / "s.json"
+        adapter = serve_options.HubLoopAdapter("owner/looped", "mlx/default_t2")
+        args = main_args(serve_record=record, loop_adapter=adapter)
+        message = "the loop adapter owner/looped:mlx/default_t2 is not downloaded"
+        with contextlib.ExitStack() as stack:
+            for patch in self.main_starting(args, mock.Mock()):
+                stack.enter_context(patch)
+            stack.enter_context(
+                mock.patch.object(
+                    serve_options,
+                    "loop_adapter_folder",
+                    side_effect=serve_options.LoopAdapterNotDownloaded(message),
+                )
+            )
+            status = stack.enter_context(mock.patch.object(api, "print_status"))
+            with self.assertRaises(SystemExit):
+                api.main()
+            transformers.AutoTokenizer.from_pretrained.assert_not_called()
+        status.assert_any_call(f"Error · {message}", error=True)
+        self.assertEqual(
+            json.loads(record.read_text())["failure"],
+            {"kind": "loop_adapter", "message": message},
+        )
 
     def test_a_port_the_server_cannot_bind_is_recorded_as_the_port(self):
         record = Path(self.enterContext(tempfile.TemporaryDirectory())) / "s.json"

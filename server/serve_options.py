@@ -235,7 +235,7 @@ LOOP_ADAPTER_FILES = ("loop_adapter_mlx.json", "loop_adapter_mlx.safetensors")
 class HubLoopAdapter:
     """A loop adapter's folder in a Hub repository, OWNER/REPO:FOLDER, which
     the launcher downloads into the Hub cache and starts the server with as
-    a local folder (launcher._loop_adapter_folder)."""
+    a local folder (loop_adapter_folder)."""
 
     repo: str
     folder: str
@@ -261,6 +261,35 @@ def parse_loop_adapter(value):
         "must name a folder holding loop_adapter_mlx.json, or one of a Hub "
         "repository as OWNER/REPO:FOLDER"
     )
+
+
+class LoopAdapterNotDownloaded(Exception):
+    """A Hub loop adapter the Hub cache lacks, under HF_HUB_OFFLINE: the
+    app's starts ask the Hub nothing, so its installer downloads the adapter
+    (install/models.py prepare --loop-adapter)."""
+
+
+def loop_adapter_folder(adapter):
+    """The local folder --loop-adapter names: a Hub repository's
+    (HubLoopAdapter) once its files are in the Hub cache, fetched unless
+    HF_HUB_OFFLINE is set, where one the cache lacks raises
+    LoopAdapterNotDownloaded; a local one as it is."""
+    if not isinstance(adapter, HubLoopAdapter):
+        return adapter
+    from huggingface_hub import constants
+
+    from install import hub
+    from install.models import ModelError
+
+    names = [f"{adapter.folder}/{name}" for name in LOOP_ADAPTER_FILES]
+    try:
+        return hub.Repository.resolve(adapter.repo).download(names)[names[0]].parent
+    except ModelError as error:
+        if not constants.HF_HUB_OFFLINE:
+            raise
+        raise LoopAdapterNotDownloaded(
+            f"the loop adapter {adapter} is not downloaded: {error}"
+        ) from error
 
 
 def parse_chat_template_file(value):

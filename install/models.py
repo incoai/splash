@@ -452,10 +452,18 @@ def parse_args(argv=None):
         help="skip vision preparation and loading",
     )
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("prepare").add_argument(
+    prepare = commands.add_parser("prepare")
+    prepare.add_argument(
         "--json-progress",
         action="store_true",
         help="also report download progress as JSON lines on stdout",
+    )
+    prepare.add_argument(
+        "--loop-adapter",
+        type=serve_options.parse_loop_adapter,
+        metavar="FOLDER",
+        help="also download a Hub loop adapter (OWNER/REPO:FOLDER) into the Hub "
+        "cache, for a start with --loop-adapter that asks the Hub nothing",
     )
     commands.add_parser("verify").add_argument("--full", action="store_true")
     commands.add_parser("link", help="print the selection link")
@@ -503,6 +511,7 @@ def main(argv=None):
             if args.json_progress:
                 hub.report_json_progress()
             outcome = upstream.prepare(selection)
+            serve_options.loop_adapter_folder(args.loop_adapter)
             if args.json_progress:
                 # What it did, last, which the app words.
                 print(json.dumps({"event": "prepared", "outcome": outcome}), flush=True)

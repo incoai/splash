@@ -362,7 +362,8 @@ final class AppState {
     }
 
     /// Starts `model` again with the launch options its failure asks for, or without the projector
-    /// or draft chosen for it, or takes it off the list (`Server.remedy`).
+    /// or draft chosen for it, or takes it off the list, or downloads the loop adapter its start
+    /// names, with a check for updates, for the next start (`Server.remedy`).
     func retry(_ model: String, with remedy: Server.Remedy) {
         switch remedy {
         case .memoryLimit(let limit): options["--max-memory"] = limit
@@ -373,6 +374,9 @@ final class AppState {
         case .removeFromList:
             server.dismissFailure()
             return removeLocal(model)
+        case .downloadLoopAdapter:
+            server.dismissFailure()
+            return checkForUpdates(model)
         }
         start(model)
     }
@@ -401,7 +405,8 @@ final class AppState {
 
     func download(_ model: String) {
         guard ready else { return }
-        installer.install(model, textOnly: settings(for: model).textOnly)
+        let settings = settings(for: model)
+        installer.install(model, textOnly: settings.textOnly, loopAdapter: settings.loopAdapter)
     }
 
     /// What quitting now would cut off: the requests the model answers, as its last status said
@@ -794,7 +799,8 @@ final class AppState {
     /// download did: the starts skip that question (`--offline`).
     func checkForUpdates(_ model: String) {
         guard ready, !serving(model) else { return }
-        installer.install(model, .check, textOnly: settings(for: model).textOnly)
+        let settings = settings(for: model)
+        installer.install(model, .check, textOnly: settings.textOnly, loopAdapter: settings.loopAdapter)
     }
 
     /// The models installed text only, Text only off, whose family serves images: installations

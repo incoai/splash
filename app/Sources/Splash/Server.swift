@@ -23,6 +23,9 @@ final class Server {
         case without(projector: Bool, draft: Bool)
         /// Model files on this Mac Splash can't prepare or serve, which no start would: off the list.
         case removeFromList
+        /// A start whose Loop adapter isn't in the Hub cache, which a start doesn't download
+        /// (`--offline`): a check for updates, which does (`Runtime.installCommand`).
+        case downloadLoopAdapter
 
         /// Its button: the start with it, or taking the files off the list.
         var title: String {
@@ -34,6 +37,7 @@ final class Server {
             case .without(projector: true, draft: false): "Start Without Projector"
             case .without(projector: false, _): "Start Without Draft"
             case .removeFromList: "Remove from List"
+            case .downloadLoopAdapter: "Download Loop Adapter"
             }
         }
     }
@@ -355,7 +359,8 @@ final class Server {
     /// options offer, or none where none does; the context length on Auto, which the server fits to
     /// the memory, where one was set that doesn't fit; for `local` model files Splash couldn't
     /// prepare or can't serve, the start without the projector or draft chosen for them, where it
-    /// passed either, else taking them off the list. Other failures it can't tell a change for.
+    /// passed either, else taking them off the list; for a Loop adapter not downloaded, its
+    /// download. Other failures it can't tell a change for.
     nonisolated static func remedy(for failure: ServeRecord.Failure, settings: ServeSettings, memory: Int,
                                    local: Bool = false) -> Remedy? {
         switch (failure.kind, failure.bound) {
@@ -368,6 +373,8 @@ final class Server {
             return .memoryLimit(limit.map { "\($0)G" })
         case ("context_budget", _) where settings["--max-context"] != nil:
             return .autoContext
+        case ("loop_adapter", _):
+            return .downloadLoopAdapter
         default:
             return nil
         }
@@ -414,6 +421,8 @@ final class Server {
             return "Splash couldn’t prepare its files: \(failure.message)"
         case ("model", _):
             return "Splash can’t serve this model: \(failure.message)"
+        case ("loop_adapter", _):
+            return "Its Loop adapter isn’t downloaded. Download it, then start again."
         case ("internal", _):
             return "It stopped: \(failure.message). The log has the details."
         case ("configuration", _):
