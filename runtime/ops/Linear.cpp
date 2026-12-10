@@ -282,11 +282,12 @@ LinearScratchSize Linear::scratchSize(ProjectionShape shape, uint32_t rows) cons
                                ? std::max({rows, stagedStorageRows(rows, true), matrixStorageRows(rows)})
                                : (rows + GGUF_PREFILL_ROWS - 1) / GGUF_PREFILL_ROWS * GGUF_PREFILL_ROWS;
   if (shape.rotated) bound.rotated = rotatedBytes(shape.inputSize, storage);
-  // A LoRA update's rows t, a gate/up pair's two, and the sums of the plan
-  // whose tile does not add it.
+  // A LoRA update's rows t, and, for a plan whose tile does not add it at a
+  // bf16 destination, the sums of the plan before it: an fp32 destination's
+  // update is added to its output rows in place instead (Linear::add).
   if (shape.loraValues) {
     bound.loraDown = lora::rowsBytes(storage, 2 * shape.loraValues);
-    bound.loraRows = uint64_t{storage} * shape.outputSize * sizeof(uint16_t);
+    if (!shape.float32Output) bound.loraRows = uint64_t{storage} * shape.outputSize * sizeof(uint16_t);
   }
   // The most rows' plan, whose codes and scales the int8 prefill tile holds
   // where it takes the shape's formats.
@@ -356,8 +357,8 @@ PreparedInput Linear::add(metal::CommandGraph &graph, LinearBuffers b, const Pro
   if (b.lora) throw std::invalid_argument("a plan's LoRA corrections are its projections' updates");
   if (!p.lora && !(gate && gate->lora)) return addPlan(graph, std::move(b), p, selected, gate);
   const LinearWorkload w = selected.workload();
-  if (selected.destination() != FloatOutput::BFloat16)
-    throw std::invalid_argument("a projection with a LoRA update writes bf16 rows");
+  if (selected.destination() == FloatOutput::Float32 && (gate || w.epilogue != LinearEpilogue::None))
+    throw std::invalid_argument("a projection with a LoRA update writes bf16 rows, or fp32 rows with no epilogue");
   const ProjectionLora *first = gate ? &gate->lora : &p.lora, *second = gate ? &p.lora : nullptr;
   const std::vector<QuantizedSegment> &segments = p.blocks().segments;
   const auto hasFloat = [](const Projection &proj) {
@@ -395,7 +396,7 @@ PreparedInput Linear::add(metal::CommandGraph &graph, LinearBuffers b, const Pro
   if (w.epilogue == LinearEpilogue::None) {
     const PreparedInput prepared = addPlan(graph, b, p, selected, nullptr);
     const LoraRows down = lora::addDown(graph, *this, b.input, w.rows, first, nullptr, b.scratch.loraDown, decodeDown);
-    lora::addTile(graph, p, down, b.output, {}, b.output, w.rows);
+    lora::addTile(graph, p, down, b.output, {}, b.output, w.rows, selected.destination());
     return prepared;
   }
   if (w.epilogue != LinearEpilogue::Residual)
@@ -416,7 +417,7 @@ PreparedInput Linear::add(metal::CommandGraph &graph, LinearBuffers b, const Pro
   plain.residual = {};
   const PreparedInput prepared = addPlan(graph, std::move(plain), p, sums, nullptr);
   const LoraRows down = lora::addDown(graph, *this, b.input, w.rows, first, nullptr, b.scratch.loraDown, decodeDown);
-  lora::addTile(graph, p, down, b.scratch.loraRows, b.residual, b.output, w.rows);
+  lora::addTile(graph, p, down, b.scratch.loraRows, b.residual, b.output, w.rows, selected.destination());
   return prepared;
 }
 
