@@ -322,7 +322,10 @@ GGUF_DECODE_FUSED(8) GGUF_DECODE_FUSED(16) GGUF_DECODE_FUSED(32) GGUF_DECODE_FUS
   quant_pair_table<F>(tl, simd_group * 32 + simd_lane, GGUF_PREFILL_THREADS);                                      \
   threadgroup half stage[kPrefillStages]
 // The plain kernel takes up to three segments of its format (GgufPrefillSegmentsParams), so the segments of a fused
-// projection that share a format run as one dispatch, grid.y over their column tiles in segment order.
+// projection that share a format run as one dispatch, grid.y over their column tiles in segment order. A row tile's
+// input and output rows are offset past the first tile alone, as gguf_decode's row groups are (#807, #844): with the
+// offsets computed in every tile, shader validation on a 40-core M4 Max read row 0 of a q6k|iq3s|iq3xxs prefill of 8
+// to 168 rows as zero (#981). Every tile reads and writes the addresses it did before.
 #define GGUF_PREFILL(F, f)                                                                                         \
   kernel void gguf_prefill_##f##_a(device bfloat *input [[buffer(0)]], GGUF_SEGMENTS,                            \
                                    device bfloat *output [[buffer(10)]],                                          \
@@ -330,8 +333,13 @@ GGUF_DECODE_FUSED(8) GGUF_DECODE_FUSED(16) GGUF_DECODE_FUSED(32) GGUF_DECODE_FUS
     GGUF_PREFILL_TABLES(F);                                                                                        \
     GGUF_SEGMENT_OF(group.y, p.cols, GGUF_TILE_COLUMNS);                                                           \
     const uint first = group.x * GGUF_PREFILL_ROWS, rows = p.rows > first ? p.rows - first : 0;                    \
-    gguf_prefill_tile<F, GGUF_PREFILL_SIMDGROUP_ROWS, GGUF_PREFILL_SIMDGROUPS, GGUF_TILE_COLUMNS, GGUF_PREFILL_STEP>(input + ulong(first) * p.input_size, w0, w1, meta,                        \
-                                         output + ulong(first) * p.out_stride, p.input_size,                       \
+    device bfloat *tile_input = input, *tile_output = output;                                                      \
+    if (group.x != 0) {                                                                                            \
+      tile_input += ulong(first) * p.input_size;                                                                   \
+      tile_output += ulong(first) * p.out_stride;                                                                  \
+    }                                                                                                              \
+    gguf_prefill_tile<F, GGUF_PREFILL_SIMDGROUP_ROWS, GGUF_PREFILL_SIMDGROUPS, GGUF_TILE_COLUMNS, GGUF_PREFILL_STEP>(tile_input, w0, w1, meta,                                                    \
+                                         tile_output, p.input_size,                                                \
                                          local * GGUF_TILE_COLUMNS, rows, stage, tl, simd_lane, simd_group,        \
                                          p.out_stride, p.offset[s]);                                               \
   }
