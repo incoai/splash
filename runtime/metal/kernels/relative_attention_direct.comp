@@ -1,0 +1,328 @@
+// relative_attention_bf16_direct_r16{,_w1023} (shared/relative_attention.metal):
+// one workgroup per (KV head, dispatch tile) of 256 threads, a direct tile of
+// SPLASH_RELATIVE_ATTENTION_DIRECT_ROWS_R16 = 16 rows x 3 query heads = 48
+// fused rows over the whole visible history (split_count == 1), with the
+// row's relative-state bias and its sink combine. This port computes the page
+// loop's matmuls serially in shared memory where the source uses sgmatrix
+// MMA; the online softmax keeps the source's order and rounding, so the
+// result matches within fp32 accumulation order.
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#ifndef WINDOW
+#define WINDOW 0u
+#endif
+#define KVHEADS 8u
+#define QHKV 3u
+#define ROWS 16u
+#define HEADDIM 128u
+#define M 48u
+#define FUSED (ROWS * QHKV)
+#define N 32u
+#define STATES 16u
+#define EXTENT 1024u
+#define PAGETOKENS 32u
+#define PAGE_INDEX_MASK 0x3fffu
+#define BUDGET 2048u
+#define MAXPHYS 1048591u
+#define MAXSPLITS 128u
+#define LANES 4u
+#define TOKENS_PER_LANE 8u
+#define QHEADS 24u
+// RelativeAttentionRow<24,128>.
+#define GATE_OFF 3072u
+#define STRIDE 6592u
+#define WIDTH 3072u
+#define SCORE_SCALE 0.08838834764831845
+#define LOG2E 1.44269504089
+// bf16 page slab bytes: 8 heads x 32 tokens x 128 dims x 2.
+#define DATA_BYTES 65536u
+
+layout(set = 0, binding = 0, std430) readonly buffer Q { uint16_t e[]; } queries;
+layout(set = 0, binding = 1, std430) buffer P { float e[]; } partials;
+layout(set = 0, binding = 2, std430) readonly buffer PT0 { uint64_t e[]; } pt0;
+layout(set = 0, binding = 3, std430) readonly buffer PT1 { uint64_t e[]; } pt1;
+layout(set = 0, binding = 4, std430) readonly buffer PT2 { uint64_t e[]; } pt2;
+layout(set = 0, binding = 5, std430) readonly buffer PT3 { uint64_t e[]; } pt3;
+layout(set = 0, binding = 6, std430) readonly buffer PT4 { uint64_t e[]; } pt4;
+layout(set = 0, binding = 7, std430) readonly buffer PT5 { uint64_t e[]; } pt5;
+layout(set = 0, binding = 8, std430) readonly buffer PT6 { uint64_t e[]; } pt6;
+layout(set = 0, binding = 9, std430) readonly buffer PT7 { uint64_t e[]; } pt7;
+layout(set = 0, binding = 10, std430) readonly buffer Tree { uvec2 e[]; } tree;
+layout(set = 0, binding = 11, std430) readonly buffer Layout { uvec2 e[]; } layoutBuf;
+layout(set = 0, binding = 12, std430) readonly buffer RST { float e[]; } rel_states;
+layout(set = 0, binding = 13, std430) readonly buffer Bias { float e[]; } rel_bias;
+layout(set = 0, binding = 14, std430) readonly buffer Proj { uint16_t e[]; } proj;
+layout(set = 0, binding = 15, std430) buffer Hid { uint16_t e[]; } hidden;
+layout(set = 0, binding = 16, std430) buffer Tbl { uint16_t e[]; } table;
+layout(set = 0, binding = 17, std430) buffer Sum { float e[]; } sums;
+layout(set = 0, binding = 18, std430) readonly buffer SNK { float e[]; } sinks;
+layout(set = 0, binding = 19, std140) uniform Params { uvec4 p[24]; } params;
+uint param(uint i) { return params.p[i >> 2u][i & 3u]; }
+uint seqField(uint s, uint f) { return param(8u + s * 11u + f); }
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer Extent16 {
+  uint16_t v[1];
+};
+
+shared float scores[FUSED * N];
+shared uint16_t probs[FUSED * N];
+shared float row_max[M];
+shared float row_sum[M];
+shared float prev_scale[M];
+shared float smax[LANES * M];
+shared float ssum[LANES * M];
+shared float srow_next[M];
+shared uint rescale_flag;
+
+float bf16w(uint16_t v) { return uintBitsToFloat(uint(v) << 16); }
+uint16_t bf16u(float v) {
+  uint u = floatBitsToUint(v);
+  return uint16_t((u + 0x7fffu + ((u >> 16u) & 1u)) >> 16u);
+}
+float sigmoid(float x) { return 1.0 / (1.0 + exp2(-LOG2E * x)); }
+uint window_start(uint position) {
+  return WINDOW != 0u && position > WINDOW ? position - WINDOW : 0u;
+}
+
+void main() {
+  uint tid = gl_LocalInvocationIndex;
+  uint kv_head = gl_WorkGroupID.x, tile = gl_WorkGroupID.y;
+  // splash_attention_sequence_of_tile.
+  uint s = 0u;
+  for (uint i = 1u; i < 8u; ++i)
+    s = i < param(0u) && tile >= seqField(i, 7u) ? i : s;
+  uint committed = seqField(s, 0u), row_bound = seqField(s, 1u);
+  uint layout_row = seqField(s, 2u), stage_row = seqField(s, 3u);
+  uint chunk_stride = seqField(s, 4u), page_entries = seqField(s, 5u);
+  uint split_count = seqField(s, 6u), first_tile = seqField(s, 7u);
+  uint extent_pages = param(6u);
+  uint64_t kv_offset = uint64_t(param(7u));
+  bool rows_valid =
+      row_bound > 0u && row_bound <= BUDGET && chunk_stride >= row_bound &&
+      chunk_stride <= BUDGET && chunk_stride % PAGETOKENS == 0u &&
+      uint64_t(committed) + row_bound <= uint64_t(MAXPHYS) &&
+      page_entries >= (committed + row_bound + PAGETOKENS - 1u) / PAGETOKENS &&
+      extent_pages > 0u;
+  bool contract = rows_valid && split_count > 0u && split_count <= MAXSPLITS;
+  uvec2 lay = layoutBuf.e[param(1u) + s];
+  uint rows_n = lay.y - min(lay.y, layout_row);
+  uint rows_first = lay.x + layout_row;
+  bool entry_ok = rows_n <= row_bound && uint64_t(lay.x) + lay.y <= uint64_t(param(2u));
+  uint rows = entry_ok ? rows_n : 0u;
+  uint start = (tile - first_tile) * ROWS;
+  if (!contract || split_count != 1u || kv_head >= KVHEADS || start >= rows)
+    return;
+  uint active_rows = min(ROWS, rows - start);
+  uint first_position = committed + start;
+  bool in_tree = param(4u) != 0u;
+  uint anchor = committed;
+  uint tree_base = uint(rows_first) + (first_position - committed);
+  uint64_t fused_base =
+      (uint64_t(stage_row) + uint64_t(kv_head) * chunk_stride + start) * QHKV;
+  uint64_t qbase = fused_base * HEADDIM;
+
+  uint visible_tokens = committed + active_rows;
+  uint pages = (first_position + active_rows + PAGETOKENS - 1u) / PAGETOKENS;
+  uint first_page = window_start(in_tree ? anchor : first_position) / PAGETOKENS;
+  uint biased_page =
+      (in_tree ? anchor : committed) > EXTENT - 1u
+          ? ((in_tree ? anchor : committed) - (EXTENT - 1u)) / PAGETOKENS
+          : 0u;
+  // whole pages: [ceil(last window start / 32), (anchor|first_position)/32)
+  uint last_start = window_start(first_position + active_rows - 1u);
+  uint whole_begin = (last_start + PAGETOKENS - 1u) / PAGETOKENS;
+  uint whole_end = (in_tree ? anchor : first_position) / PAGETOKENS;
+
+  // Per-lane relative state: 16 floats, position, block, ancestors, depth.
+  float lane_state[STATES];
+  uint lane_position = 0u, lane_block = 0xffffffffu, lane_ancestors = 0u, lane_depth = 0u;
+  if (tid < LANES * M) {
+    uint fused_row = tid / LANES;
+    uint row = min(fused_row / QHKV, active_rows - 1u);
+    uint64_t sbase = (fused_base + uint64_t(row) * QHKV + fused_row % QHKV) * STATES;
+    for (uint i = 0u; i < STATES; ++i)
+      lane_state[i] = rel_states.e[uint(sbase) + i];
+    if (in_tree) {
+      uvec2 tr = tree.e[tree_base + row];
+      lane_ancestors = tr.x;
+      lane_depth = tr.y >> 16u;
+      lane_position = anchor + lane_depth;
+      lane_block = anchor;
+    } else {
+      lane_position = committed + row;
+    }
+  }
+  if (tid < M) {
+    row_max[tid] = -1.0 / 0.0;
+    row_sum[tid] = 0.0;
+  }
+  barrier();
+
+  float running[24];
+  for (uint k = 0u; k < 24u; ++k) running[k] = 0.0;
+
+  for (uint page = first_page; page < pages; ++page) {
+    uint64_t entry = s == 0u ? pt0.e[page]
+                   : s == 1u ? pt1.e[page]
+                   : s == 2u ? pt2.e[page]
+                   : s == 3u ? pt3.e[page]
+                   : s == 4u ? pt4.e[page]
+                   : s == 5u ? pt5.e[page]
+                   : s == 6u ? pt6.e[page]
+                             : pt7.e[page];
+    uint page_index = uint(entry) & PAGE_INDEX_MASK;
+    uint64_t region = entry - page_index + kv_offset;
+    uint64_t keys_base = region +
+        (uint64_t(page_index) * KVHEADS + kv_head) * PAGETOKENS * HEADDIM * 2ul;
+    uint64_t vals_base = region + uint64_t(extent_pages) * DATA_BYTES +
+        (uint64_t(page_index) * KVHEADS + kv_head) * PAGETOKENS * HEADDIM * 2ul;
+    uint token_start = page * N;
+
+    // Scores: each thread computes some (fused_row, token) dots.
+    for (uint idx = tid; idx < FUSED * N; idx += 256u) {
+      uint m = idx / N, n = idx % N;
+      uint64_t kbase = keys_base + uint64_t(n) * HEADDIM * 2ul;
+      uint qbase = uint(qbase) + m * HEADDIM;
+      float acc = 0.0;
+      for (uint d = 0u; d < HEADDIM; ++d)
+        acc += bf16w(queries.e[qbase + d]) * bf16w(Extent16(kbase + uint64_t(d) * 2ul).v[0]);
+      scores[idx] = acc;
+    }
+    if (tid == 0u)
+      rescale_flag = 0u;
+    barrier();
+
+    bool masked = !(page >= whole_begin && page < whole_end);
+    if (tid < LANES * M) {
+      uint fused_row = tid / LANES, column = (tid % LANES) * TOKENS_PER_LANE;
+      float score[TOKENS_PER_LANE];
+      bool seen[TOKENS_PER_LANE];
+      if (masked) {
+        uint query_row = fused_row / QHKV;
+        uint causal_end = committed + min(query_row, active_rows - 1u) + 1u;
+        uint wstart = window_start(in_tree ? anchor + lane_depth : causal_end - 1u);
+        uint limit = min(visible_tokens, causal_end) - wstart;
+        uint token = token_start + column - wstart;
+        uint off_path = 0u;
+        if (in_tree && token_start + N > anchor) {
+          for (uint j = 0u; j < TOKENS_PER_LANE; ++j) {
+            uint slot = token_start + column + j;
+            off_path |= uint(slot >= anchor &&
+                             ((lane_ancestors >> min(slot - anchor, 31u)) & 1u) == 0u)
+                        << j;
+          }
+        }
+        for (uint j = 0u; j < TOKENS_PER_LANE; ++j)
+          seen[j] = token + j < limit && ((off_path >> j) & 1u) == 0u;
+      } else {
+        for (uint j = 0u; j < TOKENS_PER_LANE; ++j) seen[j] = true;
+      }
+      for (uint j = 0u; j < TOKENS_PER_LANE; ++j)
+        score[j] = scores[fused_row * N + column + j] * SCORE_SCALE;
+      if (page >= biased_page) {
+        for (uint j = 0u; j < TOKENS_PER_LANE; ++j) {
+          uint key = token_start + column + j;
+          uint distance =
+              key >= lane_block
+                  ? lane_depth - uint(bitCount(lane_ancestors & ((1u << min(key - lane_block, 31u)) - 1u)))
+                  : lane_position - key;
+          if (distance < EXTENT) {
+            uint64_t b = uint64_t(distance) * STATES;
+            for (uint i = 0u; i < STATES; ++i)
+              score[j] += lane_state[i] * rel_bias.e[uint(b) + i];
+          }
+        }
+      }
+      float lmax = -1.0 / 0.0;
+      for (uint j = 0u; j < TOKENS_PER_LANE; ++j) {
+        score[j] = seen[j] ? score[j] : -1.0 / 0.0;
+        lmax = max(lmax, score[j]);
+      }
+      smax[tid] = lmax;
+      // Keep the scores for the probability pass.
+      for (uint j = 0u; j < TOKENS_PER_LANE; ++j)
+        scores[fused_row * N + column + j] = score[j];
+    }
+    barrier();
+    if (tid < LANES * M) {
+      uint fused_row = tid / LANES, column = (tid % LANES) * TOKENS_PER_LANE;
+      float rmax = max(max(smax[fused_row * LANES], smax[fused_row * LANES + 1u]),
+                       max(smax[fused_row * LANES + 2u], smax[fused_row * LANES + 3u]));
+      float next_max = max(row_max[fused_row], rmax);
+      srow_next[fused_row] = next_max;
+      float lsum = 0.0;
+      for (uint j = 0u; j < TOKENS_PER_LANE; ++j) {
+        float p = scores[fused_row * N + column + j] == -1.0 / 0.0
+                      ? 0.0
+                      : exp(scores[fused_row * N + column + j] - next_max);
+        probs[fused_row * N + column + j] = bf16u(p);
+        lsum += p;
+      }
+      ssum[tid] = lsum;
+    }
+    barrier();
+    if (tid < M) {
+      float prev = row_max[tid], nm = srow_next[tid];
+      float scale = nm == -1.0 / 0.0 || nm == prev ? 1.0 : exp(prev - nm);
+      prev_scale[tid] = scale;
+      row_sum[tid] = row_sum[tid] * scale +
+                     ((ssum[tid * LANES] + ssum[tid * LANES + 1u]) +
+                      (ssum[tid * LANES + 2u] + ssum[tid * LANES + 3u]));
+      row_max[tid] = nm;
+      if (scale != 1.0)
+        rescale_flag = 1u;
+    }
+    barrier();
+    if (rescale_flag != 0u) {
+      for (uint k = 0u; k < 24u; ++k) {
+        uint e = tid + k * 256u;
+        running[k] *= prev_scale[e / HEADDIM];
+      }
+    }
+    for (uint k = 0u; k < 24u; ++k) {
+      uint e = tid + k * 256u;
+      uint f = e / HEADDIM, d = e % HEADDIM;
+      uint64_t vbase = vals_base + uint64_t(d) * PAGETOKENS * 2ul;
+      float acc = 0.0;
+      for (uint n = 0u; n < N; ++n)
+        acc += bf16w(probs[f * N + n]) * bf16w(Extent16(vbase + uint64_t(n) * 2ul).v[0]);
+      running[k] += acc;
+    }
+    barrier();
+  }
+
+  // The one split's combine: weight, denominator and gated output rows.
+  if (tid < M && tid / QHKV < active_rows) {
+    float sink = sinks.e[uint(fused_base) + tid];
+    float maximum = row_max[tid];
+    float rmaximum = max(maximum, sink);
+    float weight = exp(maximum - rmaximum);
+    float denominator = weight * row_sum[tid] + exp(sink - rmaximum);
+    prev_scale[tid] = weight;
+    row_sum[tid] = denominator;
+  }
+  barrier();
+  for (uint k = 0u; k < 24u; ++k) {
+    uint e = tid + k * 256u;
+    uint f = e / HEADDIM, d = e % HEADDIM;
+    uint row = f / QHKV;
+    if (row >= active_rows)
+      continue;
+    uint grow = start + row;
+    if (grow >= rows || (param(5u) != 0u && grow + 1u != rows))
+      continue;
+    uint64_t packed = uint64_t(rows_first) + grow;
+    uint64_t out_row = param(5u) != 0u ? uint64_t(param(1u)) + s : packed;
+    float numerator = prev_scale[f] * running[k];
+    float denominator = row_sum[f];
+    float value = bf16w(bf16u(denominator > 0.0 ? numerator / denominator : 0.0));
+    uint query_head = kv_head * QHKV + f % QHKV;
+    float gate = bf16w(proj.e[uint(packed * STRIDE) + GATE_OFF + query_head * HEADDIM + d]);
+    hidden.e[uint(out_row * WIDTH) + query_head * HEADDIM + d] = bf16u(value * sigmoid(gate));
+  }
+}

@@ -570,6 +570,8 @@ SPLASH_ENTRIES := gguf_repack copy_rows_bf16 \
 	block_residual_mix_norm_rows block_residual_mix_norm_rows_f32 \
 	short_convolution short_convolution_sum \
 	message_gate_rows_bf16 message_gate_rows_f32 \
+	relative_attention_bf16_prepare relative_attention_bf16_prepare_scaled \
+	relative_attention_bf16_direct_r16 relative_attention_bf16_direct_r16_w1023 \
 	ngram_embedding_gate ngram_embedding_conv ngram_embedding_history \
 	ngram_embedding_commit ngram_embedding_hash prefill_draft_context_kv_kv2 \
 	block_indexer_project block_indexer_pool block_indexer_pending \
@@ -1192,6 +1194,12 @@ block_residual_mix_norm_rows_f32_SRC := block_residual_mix_rows
 block_residual_mix_norm_rows_f32_DEFS := -DNORM -DCURRENT_F32
 short_convolution_sum_SRC := short_convolution
 short_convolution_sum_DEFS := -DSUM
+relative_attention_bf16_prepare_SRC := relative_attention_prepare
+relative_attention_bf16_prepare_scaled_SRC := relative_attention_prepare
+relative_attention_bf16_prepare_scaled_DEFS := -DSCALED
+relative_attention_bf16_direct_r16_SRC := relative_attention_direct
+relative_attention_bf16_direct_r16_w1023_SRC := relative_attention_direct
+relative_attention_bf16_direct_r16_w1023_DEFS := -DWINDOW=1023u
 message_gate_rows_bf16_SRC := message_gate_rows
 message_gate_rows_f32_SRC := message_gate_rows
 message_gate_rows_f32_DEFS := -DWEIGHT_F32

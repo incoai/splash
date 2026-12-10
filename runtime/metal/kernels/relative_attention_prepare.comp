@@ -1,0 +1,209 @@
+// relative_attention_bf16_prepare{,_scaled} (shared/relative_attention.metal):
+// a workgroup of HeadDim threads per (head, row, sequence), as
+// attention_q8_qkv. Query heads: scale, clip, (scaled: log scale) and round
+// the row's queries to bf16, staged fused [KV head][row][local head][dim];
+// its states and sink stage F32. K heads: clip key, inverse-RMS value, both
+// rounded bf16 and stored into the row's page slot (BDA through
+// SplashKvPage), values dimension-major.
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#define QHEADS 24u
+#define KHEADS 8u
+#define HEADDIM 128u
+#define STATES 16u
+#define PAGETOKENS 32u
+#define PAGE_INDEX_MASK 0x3fffu
+#define BUDGET 2048u
+#define MAXPHYS 1048591u
+// RelativeAttentionRow<24,128>: queries, gate, states, sink blocks, padded.
+#define GROUPS 3u
+#define STATE_OFF 6144u
+#define SINK_OFF 6528u
+#define STRIDE 6592u
+#define QK_CLIP 22.627416610717773
+#define STATE_CLIP 8.0
+#define CLIP_EPS 1e-6
+#define LOG_ALPHA 0.1
+#define LOG_FLOOR 8192.0
+#define RMS_EPS 1e-6
+// Page slab bytes for bf16: two bytes an element, no scales.
+#define DATA_BYTES (KHEADS * PAGETOKENS * HEADDIM * 2u)
+
+layout(set = 0, binding = 0, std430) readonly buffer Proj { uint16_t e[]; } proj;
+layout(set = 0, binding = 1, std430) readonly buffer Keys { uint16_t e[]; } keys;
+layout(set = 0, binding = 2, std430) readonly buffer Vals { uint16_t e[]; } vals;
+layout(set = 0, binding = 3, std430) readonly buffer QS { float e[]; } q_scale;
+layout(set = 0, binding = 4, std430) readonly buffer RS { float e[]; } r_scale;
+layout(set = 0, binding = 5, std430) writeonly buffer QO { uint16_t e[]; } queries;
+layout(set = 0, binding = 6, std430) writeonly buffer RST { float e[]; } rel_states;
+layout(set = 0, binding = 7, std430) writeonly buffer SNK { float e[]; } sinks;
+layout(set = 0, binding = 8, std430) readonly buffer PT0 { uint64_t e[]; } pt0;
+layout(set = 0, binding = 9, std430) readonly buffer PT1 { uint64_t e[]; } pt1;
+layout(set = 0, binding = 10, std430) readonly buffer PT2 { uint64_t e[]; } pt2;
+layout(set = 0, binding = 11, std430) readonly buffer PT3 { uint64_t e[]; } pt3;
+layout(set = 0, binding = 12, std430) readonly buffer PT4 { uint64_t e[]; } pt4;
+layout(set = 0, binding = 13, std430) readonly buffer PT5 { uint64_t e[]; } pt5;
+layout(set = 0, binding = 14, std430) readonly buffer PT6 { uint64_t e[]; } pt6;
+layout(set = 0, binding = 15, std430) readonly buffer PT7 { uint64_t e[]; } pt7;
+layout(set = 0, binding = 16, std430) readonly buffer Tree { uvec2 e[]; } tree;
+layout(set = 0, binding = 17, std430) readonly buffer Layout { uvec2 e[]; } layoutBuf;
+// SplashAttentionParams: sequences, first_sequence, rows, tiles, trees,
+// last_rows, kv{extent_pages,offset}, then 8x SplashAttentionSequence.
+layout(set = 0, binding = 18, std140) uniform Params { uvec4 p[24]; } params;
+uint param(uint i) { return params.p[i >> 2u][i & 3u]; }
+uint seqField(uint s, uint f) { return param(8u + s * 11u + f); }
+
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer Extent16 {
+  uint16_t v[1];
+};
+
+shared float vsq[HEADDIM];
+
+float bf16w(uint16_t v) { return uintBitsToFloat(uint(v) << 16); }
+uint16_t bf16u(float v) {
+  uint u = floatBitsToUint(v);
+  return uint16_t((u + 0x7fffu + ((u >> 16u) & 1u)) >> 16u);
+}
+// relative_attention_clip: min(1, clip / (|x| + epsilon)).
+float clip_of(float squares, float clip) {
+  return min(clip / (sqrt(squares) + CLIP_EPS), 1.0);
+}
+float log_scale_of(uint position) {
+  return 1.0 + LOG_ALPHA * log(max(float(position + 1u) / LOG_FLOOR, 1.0));
+}
+// Butterfly fold of `width` shared values in simdgroup order, computed
+// identically by every caller (replaces simd_sum + the simdgroups' fold).
+float fold(uint width) {
+  float total = 0.0;
+  for (uint g = 0u; g < width / 32u; ++g) {
+    float a[32];
+    for (uint l = 0u; l < 32u; ++l) a[l] = vsq[g * 32u + l];
+    for (uint st = 1u; st < 32u; st *= 2u)
+      for (uint l = 0u; l < 32u; ++l)
+        if (l % (2u * st) == 0u) a[l] += a[l + st];
+    total += a[0];
+  }
+  return total;
+}
+
+void main() {
+  uint tid = gl_LocalInvocationIndex;
+  uint s = gl_WorkGroupID.z, sequence_row = gl_WorkGroupID.y;
+  uint head_group = gl_WorkGroupID.x;
+  bool query = head_group < QHEADS;
+  // Sequence fields: 0 committed, 1 row_bound, 2 layout_row, 3 stage_row,
+  // 4 chunk_stride, 5 page_entries, 6 splits, 7 first_tile, 8 first_slot,
+  // 9 block_stride, 10 block_list.
+  uint committed = seqField(s, 0u), row_bound = seqField(s, 1u);
+  uint layout_row = seqField(s, 2u), stage_row = seqField(s, 3u);
+  uint chunk_stride = seqField(s, 4u), page_entries = seqField(s, 5u);
+  uint extent_pages = param(6u);
+  uint64_t kv_offset = uint64_t(param(7u));
+  bool rows_valid =
+      row_bound > 0u && row_bound <= BUDGET && chunk_stride >= row_bound &&
+      chunk_stride <= BUDGET && chunk_stride % PAGETOKENS == 0u &&
+      uint64_t(committed) + row_bound <= uint64_t(MAXPHYS) &&
+      page_entries >= (committed + row_bound + PAGETOKENS - 1u) / PAGETOKENS &&
+      extent_pages > 0u;
+  bool stores = !query && rows_valid && sequence_row < row_bound;
+  uvec2 lay = layoutBuf.e[param(1u) + s];
+  uint rows_n = lay.y - min(lay.y, layout_row);
+  uint rows_first = lay.x + layout_row;
+  bool entry_ok = rows_n <= row_bound && uint64_t(lay.x) + lay.y <= uint64_t(param(2u));
+  uint rows = entry_ok ? rows_n : 0u;
+  if (sequence_row >= rows || (!query && !stores))
+    return;
+  uint64_t packed = uint64_t(rows_first) + sequence_row;
+
+  if (!query) {
+    uint head = head_group - QHEADS;
+    uint64_t element = packed * (KHEADS * HEADDIM) + head * HEADDIM;
+    float key = tid < HEADDIM ? bf16w(keys.e[uint(element) + tid]) : 0.0;
+    float value = tid < HEADDIM ? bf16w(vals.e[uint(element) + tid]) : 0.0;
+    if (tid < HEADDIM)
+      vsq[tid] = key * key;
+    barrier();
+    float kclip = clip_of(fold(HEADDIM), QK_CLIP);
+    barrier();
+    if (tid < HEADDIM)
+      vsq[tid] = value * value;
+    barrier();
+    float inverse = inversesqrt(fold(HEADDIM) / float(HEADDIM) + RMS_EPS);
+    if (tid >= HEADDIM)
+      return;
+    uint16_t k = bf16u(key * kclip), v = bf16u(value * inverse);
+    uint64_t entry = s == 0u ? pt0.e[(committed + sequence_row) / PAGETOKENS]
+                   : s == 1u ? pt1.e[(committed + sequence_row) / PAGETOKENS]
+                   : s == 2u ? pt2.e[(committed + sequence_row) / PAGETOKENS]
+                   : s == 3u ? pt3.e[(committed + sequence_row) / PAGETOKENS]
+                   : s == 4u ? pt4.e[(committed + sequence_row) / PAGETOKENS]
+                   : s == 5u ? pt5.e[(committed + sequence_row) / PAGETOKENS]
+                   : s == 6u ? pt6.e[(committed + sequence_row) / PAGETOKENS]
+                             : pt7.e[(committed + sequence_row) / PAGETOKENS];
+    uint page = uint(entry) & PAGE_INDEX_MASK;
+    uint64_t region = entry - page + kv_offset;
+    uint token = (committed + sequence_row) % PAGETOKENS;
+    // Keys token-major: (head*tokens + token)*dim elements.
+    uint64_t kaddr = region + (uint64_t(page) * KHEADS * PAGETOKENS +
+                               uint64_t(head) * PAGETOKENS + token) * (HEADDIM * 2ul) +
+                     uint64_t(tid) * 2ul;
+    // Values dimension-major: (head*dim + dim)*tokens + token elements.
+    uint64_t vaddr = region + uint64_t(extent_pages) * DATA_BYTES +
+                     (uint64_t(page) * KHEADS * HEADDIM + uint64_t(head) * HEADDIM + tid) *
+                         (PAGETOKENS * 2ul) +
+                     uint64_t(token) * 2ul;
+    Extent16(kaddr).v[0] = k;
+    Extent16(vaddr).v[0] = v;
+    return;
+  }
+
+  uint head = head_group;
+  float log_scale = 1.0;
+#ifdef SCALED
+  uint position =
+      committed + (param(4u) != 0u ? uint(tree.e[uint(packed)].y >> 16u) : sequence_row);
+  log_scale = log_scale_of(position);
+#endif
+  uint64_t row = packed * STRIDE;
+  float element = tid < HEADDIM
+                      ? bf16w(proj.e[uint(row) + head * HEADDIM + tid]) *
+                            q_scale.e[head * HEADDIM + tid]
+                      : 0.0;
+  if (tid < HEADDIM)
+    vsq[tid] = element * element;
+  barrier();
+  float clip = clip_of(fold(HEADDIM), QK_CLIP);
+  uint kv_head = head / GROUPS, local_head = head % GROUPS;
+  uint64_t fused = (uint64_t(stage_row) + uint64_t(kv_head) * chunk_stride + sequence_row) *
+                       GROUPS + local_head;
+  if (tid < HEADDIM) {
+    float result = bf16w(bf16u(element * clip));
+#ifdef SCALED
+    result = bf16w(bf16u(result * log_scale));
+#endif
+    queries.e[uint(fused * HEADDIM) + tid] = bf16u(result);
+    if (tid == 0u)
+      sinks.e[uint(fused)] = bf16w(proj.e[uint(row) + SINK_OFF + head]);
+  }
+  // The states' clip sums the first simdgroup's 32 lanes' squares.
+  float state = tid < STATES
+                    ? bf16w(proj.e[uint(row) + STATE_OFF + head * STATES + tid]) *
+                          r_scale.e[head * STATES + tid]
+                    : 0.0;
+  barrier();
+  if (tid < 32u)
+    vsq[tid] = state * state;
+  barrier();
+  if (tid < STATES) {
+    float clipped = bf16w(bf16u(state * clip_of(fold(32u), STATE_CLIP)));
+#ifdef SCALED
+    clipped = bf16w(bf16u(clipped * log_scale));
+#endif
+    rel_states.e[uint(fused * STATES) + tid] = clipped;
+  }
+}
