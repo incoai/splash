@@ -33,15 +33,16 @@ public:
   State() = default;
   // A state a prefill command captured: once the cache lets go of it, its
   // buffers return to the model's pool, as QwenStateStorage's do.
-  explicit State(std::shared_ptr<uint64_t> pool) : pool_(std::move(pool)) {}
+  explicit State(std::shared_ptr<uint64_t> pool, uint64_t bytes = 64) : pool_(std::move(pool)), bytes_(bytes) {}
   ~State() override {
     if (pool_)
       *pool_ += bytes();
   }
-  uint64_t bytes() const noexcept override { return 64; }
+  uint64_t bytes() const noexcept override { return bytes_; }
 
 private:
   std::shared_ptr<uint64_t> pool_;
+  uint64_t bytes_ = 64;
 };
 
 class DiskState final : public CompositeState {
@@ -309,7 +310,7 @@ public:
   std::unique_ptr<StateRestore> beginRestore(
       uint64_t id, uint32_t length, std::shared_ptr<const CompositeState> state,
       bool restoreDraft, std::function<void()>) override {
-    if (state->residentBytes()) {
+    if (state->resident()) {
       applyRestore(id, length, std::move(state), restoreDraft);
       return {};
     }
@@ -890,6 +891,8 @@ public:
   // Its decode cycles capture states (Model::capturesInDecode), as every
   // target that folds its state does (QwenTarget::foldsState).
   bool decodeStateCaptures = true;
+  // Its states hold no bytes, their lengths alone, as a draftless Gemma 4's.
+  bool lengthStates = false;
   uint32_t deniedReservations = 0;
   std::optional<uint32_t> denyReservationAt;
   uint32_t beginAttempts = 0;
@@ -1180,7 +1183,7 @@ private:
       return std::make_shared<KeptState>(keptTier);
     if (offloadTier)
       return std::make_shared<OffloadState>(offloadTier, std::move(pool));
-    return std::make_shared<State>(std::move(pool));
+    return std::make_shared<State>(std::move(pool), lengthStates ? 0 : 64);
   }
   void applyRestore(uint64_t id, uint32_t length,
                     std::shared_ptr<const CompositeState> state,

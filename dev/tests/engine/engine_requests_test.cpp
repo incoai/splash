@@ -844,6 +844,33 @@ void testReplyStatesFollowSpeculativeCycles() {
   require(events.starts.at(1) == 192, "the next turn did not resume at the reply's last page");
 }
 
+// A reply whose states hold no bytes keeps each page's, so a next turn that
+// renders it back only in part (75 of 150 tokens, to 172) resumes at the last
+// page it shares (160). States with bytes roll as before: the reply keeps its
+// last, past where the next turn leaves it, which resumes at the prompt's
+// replay point (64).
+void testLengthReplyStatesResumeWhereTheReplyIsLeft() {
+  const auto nextStart = [](bool lengthStates) {
+    test::EngineHarness h({.pages = 64});
+    h.model.decodeFinishes = false;
+    h.model.lengthStates = lengthStates;
+    double now = 1;
+    std::vector<uint32_t> prompt(97);
+    std::iota(prompt.begin(), prompt.end(), 1);
+    h.engine.submit(conversationTurn(1, prompt, 150));
+    tickUntil(h, now, [&] { return idle(h.engine); }, "the turn did not complete");
+    const StateCacheSnapshot cached = h.cache.snapshot().stateCache;
+    require(cached.checkpointEntries == (lengthStates ? 4U : 1U),
+            "the reply did not keep each page's state of no bytes, and only those");
+    h.engine.submit(conversationTurn(2, nextTurn(prompt, 75), 1));
+    tickUntil(h, now, [&] { return idle(h.engine); }, "the next turn did not complete");
+    require(h.model.restored == h.events.starts.at(1), "the next turn's start and its model's restore disagree");
+    return h.events.starts.at(1);
+  };
+  require(nextStart(true) == 160, "the next turn did not resume at the last page it shares with the reply");
+  require(nextStart(false) == 64, "a reply's states with bytes did not roll");
+}
+
 // Three longer lanes fill the others, so a Foreground arrival takes the
 // fourth's.
 void fillOtherLanes(engine::Engine &engine) {
@@ -3466,6 +3493,7 @@ std::span<const test::TestCase> requestsTests() {
       {"testFollowUpResumesBeforeTheGenerationPrompt", testFollowUpResumesBeforeTheGenerationPrompt},
       {"testReplyStateResumesTheNextTurn", testReplyStateResumesTheNextTurn},
       {"testReplyStatesFollowSpeculativeCycles", testReplyStatesFollowSpeculativeCycles},
+      {"testLengthReplyStatesResumeWhereTheReplyIsLeft", testLengthReplyStatesResumeWhereTheReplyIsLeft},
       {"testPreemptedReplyKeepsItsDeepestState", testPreemptedReplyKeepsItsDeepestState},
       {"testPreemptedReplyCheckpointIsDropped", testPreemptedReplyCheckpointIsDropped},
       {"testALongPreemptedReplyKeepsItsNewestState", testALongPreemptedReplyKeepsItsNewestState},

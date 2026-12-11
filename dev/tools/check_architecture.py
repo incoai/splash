@@ -463,8 +463,10 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # MTP drafter's load options from the command line to its load
 # (RuntimeResourcesConfig::mtpDepth, mtpBfloat16). 35,643 adds 9 for
 # --mtp-keep-list, the file of the tokens the drafter's head holds alone
-# (RuntimeResourcesConfig::mtpKeepList).
-ENGINE_LINE_BUDGET = 35_643
+# (RuntimeResourcesConfig::mtpKeepList). 35,645 adds 2 for a reply's states of
+# no bytes, each page's kept, so a follow-up that renders the reply back in
+# part resumes where it leaves it.
+ENGINE_LINE_BUDGET = 35_645
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

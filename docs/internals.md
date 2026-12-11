@@ -3233,7 +3233,15 @@ what the commit writes where the lane retained exactly those rows, and leaves
 the indexer's blocks to the lane's commit; a page ends an indexer block, so a
 state's pending keys are zeros. Each such state is a rolling
 checkpoint of the reply that retires the one before it, which a preempted lane
-resumes from once its KV holds a token past it, and the last, once the request
+resumes from once its KV holds a token past it. A state of no bytes (Gemma 4's
+without a draft) retires none: it costs its tail's window units, which the
+reply's later states share but for a reply past the window, so each page's
+stays cached as opportunistic as the last (`Engine::publishStateBoundary`),
+and a next prompt that renders the reply back only to some token resumes at
+the last page it shares, not at its prompt's replay point. On the Gemma
+agent loops' log nearly every follow-up left its reply about 63 tokens before
+its end, past the last page, and prefilled a median 160 tokens of matched KV
+again. The last, once the request
 ends, is the reply's state: the point a next request whose prompt renders the
 reply back token for token resumes from, that of a reply cancelled or ended by a
 stop sequence too, as far as the prompt renders it back. The prompt's replay

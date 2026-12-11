@@ -1499,8 +1499,10 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
   // rebuilt replay point counts as a replay-state publication, not a
   // junction.
   const bool replay = !checkpoint && objective.tokens == promptReplayBoundary(active);
-  // It and the head's state keep the lane's checkpoint cached.
-  const bool keeps = keepsCheckpoint(active, objective);
+  // It, the head's state and a reply's state of no bytes, whose tail the
+  // reply's later states share, keep the lane's checkpoint cached.
+  const bool keeps = keepsCheckpoint(active, objective) ||
+                     (checkpoint && objective.tokens > active.promptTokens && state && !state->bytes());
   uint64_t &failures = checkpoint ? counters_.checkpointPublicationFailures
                        : replay   ? counters_.replayStatePublicationFailures
                                   : counters_.junctionMaterializationFailures;
