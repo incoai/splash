@@ -1504,11 +1504,19 @@ def publish(models_root, link, record, files, *, keep_tower=False):
             )
             files = files | derived
             records |= _file_records(previous, derived.values())
-        record["quantizable_weights"] = _weights_auto_changes(
-            record["target_format"], files
-        )
-        record["reasoning"] = _reasoning(record["family"], files)
         record["files"] = {name: records[path] for name, path in sorted(files.items())}
+        # The record it replaces, of the same files unchanged since, says what
+        # the engine and the tokenizer would: a local model's every start
+        # asks them only once a file changes.
+        if previous and OPTION_KEYS <= previous.keys():
+            kept = {key: previous[key] for key in OPTION_KEYS}
+            if previous == record | kept:
+                record |= kept
+        if not OPTION_KEYS <= record.keys():
+            record["quantizable_weights"] = _weights_auto_changes(
+                record["target_format"], files
+            )
+            record["reasoning"] = _reasoning(record["family"], files)
         # A new installation requires its pins before it is published; once
         # it is, whose they are is recorded (hub.record_owner), and its older
         # pins are retired, in the repositories the assembly it replaces
