@@ -1,0 +1,351 @@
+#include "model/Gemma4Mtp.hpp"
+
+#include "metal/abi/QuantFormat.h"
+#include "model/GgufImage.hpp"
+#include "model/GgufPreparation.hpp"
+#include "model/RopeScaling.hpp"
+#include "model/SafetensorsCheckpoint.hpp"
+#include "ops/Gemma4Ffn.hpp"
+#include "ops/LaneRows.hpp"
+#include "ops/Normalization.hpp"
+#include "ops/PagedAttention.hpp"
+#include "ops/RowCopy.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <utility>
+
+namespace splash::model {
+namespace {
+
+constexpr std::string_view kPrefix = "language_model.mtp.";
+
+// Plans one image of the drafter's BF16 tensors, its projections 4-bit
+// (af4g64, which Splash quantizes as MLX's affine quantization rounds) or as
+// stored.
+class Builder {
+public:
+  Builder(const SafetensorsCheckpoint &checkpoint, std::string name, uint32_t layer, bool bfloat16)
+      : checkpoint_(checkpoint), image_(std::move(name), layer, 0), bfloat16_(bfloat16) {}
+
+  void stored(const std::string &name, uint64_t elements, gguf::Conversion conversion = gguf::Conversion::None) {
+    const SourceTensor &tensor = require(name, {elements});
+    image_.copy({name, ggml::kBF16, tensor.offset, 1, tensor.bytes, {}, tensor.file}, conversion);
+  }
+
+  void projection(const std::string &module, uint64_t rows, uint64_t columns) {
+    const std::string name = module + ".weight";
+    const SourceTensor &tensor = require(name, {rows, columns});
+    if (bfloat16_) {
+      const gguf::TensorRows source =
+          gguf::float16Planes({name, ggml::kBF16, tensor.offset, rows, columns * 2, {}, tensor.file}, columns, false,
+                              {.weights = gguf::Float16Weights::Published});
+      gguf::Repack repack = image_.planes(gguf_format_of(source.type), rows, columns, name);
+      repack.sources.push_back(source);
+      return image_.repack(std::move(repack));
+    }
+    const QuantFormat &format = kQuantFormats[GGUF_FMT_AF4G64];
+    gguf::Repack repack = image_.planes(GGUF_FMT_AF4G64, rows, columns, name);
+    repack.sources.push_back({name, format.ggml_type, 0, rows, ggufRowBytes(format, columns), {}, tensor.file,
+                              {.bfloat16 = &tensor}});
+    image_.repack(std::move(repack));
+  }
+
+  [[nodiscard]] gguf::Image finish() { return image_.finish(); }
+
+private:
+  const SourceTensor &require(const std::string &name, const std::vector<uint64_t> &shape) const {
+    const SourceTensor *tensor = checkpoint_.find(name);
+    if (!tensor) throw WeightStoreError("the checkpoint's MTP drafter has no " + name);
+    if (tensor->dtype != "BF16" || tensor->shape != shape) {
+      const auto list = [](const std::vector<uint64_t> &sizes) {
+        std::string text;
+        for (const uint64_t size : sizes) text += (text.empty() ? "" : ", ") + std::to_string(size);
+        return "[" + text + "]";
+      };
+      throw WeightStoreError("the checkpoint's MTP drafter tensor " + name + " is " + tensor->dtype + " " +
+                             list(tensor->shape) + ", not BF16 " + list(shape));
+    }
+    return *tensor;
+  }
+
+  const SafetensorsCheckpoint &checkpoint_;
+  gguf::ImageBuilder image_;
+  bool bfloat16_;
+};
+
+// The drafter's width and its FFN's, as pre_projection [hidden, 2 * target
+// hidden] and the first layer's gate_proj [intermediate, hidden] give them.
+std::pair<uint32_t, uint32_t> drafterSizes(const SafetensorsCheckpoint &checkpoint) {
+  const auto rows = [&](const std::string &name) -> uint64_t {
+    const SourceTensor *tensor = checkpoint.find(name);
+    if (!tensor) throw WeightStoreError("the checkpoint's MTP drafter has no " + name);
+    if (tensor->shape.size() != 2) throw WeightStoreError("the checkpoint's MTP drafter tensor " + name + " is not 2-D");
+    return tensor->shape[0];
+  };
+  const uint64_t hidden = rows(std::string(kGemma4MtpMarker));
+  const uint64_t intermediate = rows(std::string(kPrefix) + "model.layers.0.mlp.gate_proj.weight");
+  if (!hidden || hidden > GEMMA4_FFN_MAXIMUM_WIDTH || hidden % 64 || !intermediate || intermediate % 64 ||
+      intermediate > (uint64_t{1} << 20))
+    throw WeightStoreError("the checkpoint's MTP drafter is " + std::to_string(hidden) + " wide with an FFN of " +
+                           std::to_string(intermediate) + ", which Splash does not run");
+  return {static_cast<uint32_t>(hidden), static_cast<uint32_t>(intermediate)};
+}
+
+std::vector<gguf::Image> planImages(const SafetensorsCheckpoint &checkpoint, const Gemma4Layout &target,
+                                    uint64_t hidden, uint64_t intermediate, bool bfloat16) {
+  std::vector<gguf::Image> images;
+  for (uint32_t index = 0; index < kGemma4MtpLayers; ++index) {
+    const auto attention = target.attentionGeometry(gemma4MtpFullLayer(index) ? target.layers - 1 : 0);
+    Builder b(checkpoint, "mtp-layer-" + std::to_string(index) + ".bin", index, bfloat16);
+    const std::string p = std::string(kPrefix) + "model.layers." + std::to_string(index) + ".";
+    b.stored(p + "input_layernorm.weight", hidden);
+    b.projection(p + "self_attn.q_proj", attention.queryWidth(), hidden);
+    b.stored(p + "self_attn.q_norm.weight", attention.headDimension, gguf::Conversion::WidenToFloat32);
+    b.projection(p + "self_attn.o_proj", hidden, attention.queryWidth());
+    b.stored(p + "post_attention_layernorm.weight", hidden);
+    b.stored(p + "pre_feedforward_layernorm.weight", hidden);
+    b.projection(p + "mlp.gate_proj", intermediate, hidden);
+    b.projection(p + "mlp.up_proj", intermediate, hidden);
+    b.projection(p + "mlp.down_proj", hidden, intermediate);
+    b.stored(p + "post_feedforward_layernorm.weight", hidden);
+    b.stored(p + "layer_scalar", 1);
+    images.push_back(b.finish());
+  }
+  Builder b(checkpoint, "mtp.bin", kGemma4MtpLayers, bfloat16);
+  b.projection(std::string(kPrefix) + "pre_projection", hidden, 2 * uint64_t{target.hiddenSize});
+  b.stored(std::string(kPrefix) + "model.norm.weight", hidden);
+  b.projection(std::string(kPrefix) + "model.embed_tokens", target.vocabularySize, hidden);
+  b.projection(std::string(kPrefix) + "post_projection", target.hiddenSize, hidden);
+  images.push_back(b.finish());
+  return images;
+}
+
+} // namespace
+
+std::optional<Gemma4MtpWeights> loadGemma4Mtp(metal::MetalBackend &backend, WeightImages &images,
+                                              const std::filesystem::path &directory, const Gemma4Layout &target,
+                                              Gemma4MtpOptions options, std::vector<WeightFileRecord> &records) {
+  if (!options.depth) return std::nullopt;
+  struct Planned {
+    explicit Planned(const std::filesystem::path &directory) : checkpoint(directory) {}
+    SafetensorsCheckpoint checkpoint;
+    std::vector<gguf::Image> images;
+  };
+  const auto planned = std::make_shared<Planned>(directory);
+  if (!planned->checkpoint.find(kGemma4MtpMarker)) return std::nullopt;
+  const auto [hidden, intermediate] = drafterSizes(planned->checkpoint);
+  planned->images = planImages(planned->checkpoint, target, hidden, intermediate, options.bfloat16);
+  const auto open = [&](size_t index) {
+    WeightFile file = loadImage(backend, images, "target/", {planned, &planned->images[index]},
+                                [planned] { planned->checkpoint.checkUnchanged(); });
+    return file;
+  };
+  Gemma4MtpWeights result;
+  result.depth = options.depth;
+  result.hiddenSize = hidden;
+  result.intermediateSize = intermediate;
+  for (uint32_t index = 0; index < kGemma4MtpLayers; ++index) {
+    const auto attention = target.attentionGeometry(gemma4MtpFullLayer(index) ? target.layers - 1 : 0);
+    WeightFile file = open(index);
+    Gemma4MtpLayerWeights &layer = result.layers.emplace_back();
+    layer.inputNorm = readNorm(file, hidden, false, "input-norm");
+    layer.query = readBlockProjection(file, attention.queryWidth(), hidden, "query");
+    layer.queryNorm = readNorm(file, attention.headDimension, true, "query-norm");
+    layer.output = readBlockProjection(file, hidden, attention.queryWidth(), "attention-output");
+    layer.postAttentionNorm = readNorm(file, hidden, false, "post-attention-norm");
+    layer.preFeedforwardNorm = readNorm(file, hidden, false, "pre-feedforward-norm");
+    layer.mlp = {readBlockProjection(file, intermediate, hidden, "mlp-gate"),
+                 readBlockProjection(file, intermediate, hidden, "mlp-up"),
+                 readBlockProjection(file, hidden, intermediate, "mlp-down")};
+    layer.postFeedforwardNorm = readNorm(file, hidden, false, "post-feedforward-norm");
+    layer.layerScalar = file.section(sizeof(uint16_t), "layer-scalar");
+    file.finish();
+    records.push_back(file.record());
+  }
+  WeightFile file = open(kGemma4MtpLayers);
+  result.preProjection = readBlockProjection(file, hidden, 2 * target.hiddenSize, "pre-projection");
+  result.finalNorm = readNorm(file, hidden, false, "final-norm");
+  result.head = readBlockProjection(file, target.vocabularySize, hidden, "head");
+  result.head.destination = ops::FloatOutput::Float32;
+  result.postProjection = readBlockProjection(file, target.hiddenSize, hidden, "post-projection");
+  file.finish();
+  records.push_back(file.record());
+  return result;
+}
+
+namespace {
+
+// The last of the target's layers whose geometry is `full`'s.
+uint32_t lastLayer(const QwenTargetGeometry &geometry, bool full) {
+  for (uint32_t layer = geometry.layers; layer--;)
+    if ((geometry.attentionGeometry(layer) == geometry.fullAttentionGeometry()) == full) return layer;
+  throw std::invalid_argument("the target has no layer an MTP drafter attends");
+}
+
+} // namespace
+
+Gemma4MtpChain::Gemma4MtpChain(metal::MetalBackend &backend, const Gemma4MtpWeights &weights,
+                               const QwenTargetGeometry &geometry, const ops::ExecutionPlans &operators)
+    : weights_(weights), geometry_(geometry), linear_(operators.decodeLinear()),
+      operators_(operators), slidingLayer_(lastLayer(geometry, false)), fullLayer_(lastLayer(geometry, true)) {
+  // Each buffer holds the storage rows of every plan of one row.
+  std::vector<const ops::Projection *> projections{&weights.preProjection, &weights.head, &weights.postProjection};
+  for (const Gemma4MtpLayerWeights &layer : weights.layers)
+    projections.insert(projections.end(), {&layer.query, &layer.output, &layer.mlp.gate, &layer.mlp.up,
+                                           &layer.mlp.down});
+  uint32_t rows = 1;
+  ops::LinearScratchSize scratch;
+  for (const ops::Projection *projection : projections) {
+    rows = std::max(rows, linear_.storageRows(1, projection->shape()));
+    scratch.include(linear_.scratchSize(projection->shape(), 1));
+  }
+  const auto shared = [&](uint64_t bytes, const char *label) {
+    metal::MetalBuffer buffer = backend.allocateBuffer(std::max<uint64_t>(bytes, 16), metal::BufferStorage::Shared,
+                                                       label);
+    std::memset(buffer.contents(), 0, buffer.sizeBytes());
+    return buffer;
+  };
+  const auto bf16 = [&](uint64_t width, const char *label) { return shared(uint64_t{rows} * width * 2, label); };
+  const uint32_t hidden = weights.hiddenSize, target = geometry.hiddenSize;
+  const auto sliding = geometry.attentionGeometry(slidingLayer_), full = geometry.attentionGeometry(fullLayer_);
+  const uint32_t queryWidth = std::max(sliding.queryWidth(), full.queryWidth());
+  input_ = bf16(2 * uint64_t{target}, "mtp input");
+  residual_ = bf16(hidden, "mtp residual");
+  normalized_ = bf16(hidden, "mtp normalized");
+  packed_ = bf16(std::max(ops::PagedAttention::packedRowWidth(sliding.queryHeads, geometry.kvLayout),
+                          ops::PagedAttention::packedRowWidth(full.queryHeads, geometry.kvLayout.baseView())),
+                 "mtp packed");
+  // A lane's staged queries take its chunk stride of rows (a page's), fp32 at the most.
+  queries_ = shared(uint64_t{queryWidth} * kv::kPageTokens * 2 * sizeof(float), "mtp queries");
+  const ops::AttentionWorkspace slidingWorkspace =
+      operators.laneAttentionWorkspace(sliding.queryHeads, geometry.kvLayout);
+  const ops::AttentionWorkspace fullWorkspace =
+      operators.laneAttentionWorkspace(full.queryHeads, geometry.kvLayout.baseView());
+  partials_ = shared(std::max(slidingWorkspace.partialsBytes, fullWorkspace.partialsBytes), "mtp partials");
+  statistics_ = shared(std::max(slidingWorkspace.statisticsBytes, fullWorkspace.statisticsBytes), "mtp statistics");
+  attention_ = bf16(queryWidth, "mtp attention");
+  output_ = bf16(hidden, "mtp attention output");
+  denseInput_ = bf16(hidden, "mtp dense input");
+  moeInput_ = bf16(hidden, "mtp unread experts' input");
+  routerInput_ = shared(uint64_t{rows} * hidden * sizeof(float), "mtp unread router input");
+  gate_ = bf16(weights.intermediateSize, "mtp gate");
+  up_ = bf16(weights.intermediateSize, "mtp up");
+  intermediate_ = bf16(weights.intermediateSize, "mtp intermediate");
+  dense_ = bf16(hidden, "mtp dense output");
+  logits_ = shared(uint64_t{rows} * geometry.vocabularySize * sizeof(float), "mtp logits");
+  hidden_ = bf16(target, "mtp hidden");
+  groupValues_ = shared(ops::Gemma4Ffn::kArgmaxGroups * sizeof(float), "mtp argmax values");
+  groupIndices_ = shared(ops::Gemma4Ffn::kArgmaxGroups * sizeof(uint32_t), "mtp argmax indices");
+  laneRows_ = shared(sizeof(ops::LaneRows), "mtp lane rows");
+  *static_cast<ops::LaneRows *>(laneRows_.contents()) = {0, 1};
+  slidingCos_ = shared(uint64_t{sliding.rotatedPairs} * sizeof(float), "mtp sliding rope cos");
+  slidingSin_ = shared(uint64_t{sliding.rotatedPairs} * sizeof(float), "mtp sliding rope sin");
+  fullCos_ = shared(uint64_t{full.rotatedPairs} * sizeof(float), "mtp full rope cos");
+  fullSin_ = shared(uint64_t{full.rotatedPairs} * sizeof(float), "mtp full rope sin");
+  for (uint32_t token = 0; token <= weights.depth; ++token) tokens_.push_back(shared(sizeof(uint32_t), "mtp token"));
+  scratch_ = {shared(scratch.input, "mtp scratch input"), shared(scratch.sums, "mtp scratch sums"),
+              shared(scratch.partials, "mtp scratch partials"), shared(scratch.counters, "mtp scratch counters"),
+              shared(scratch.rotated, "mtp scratch rotated")};
+}
+
+void Gemma4MtpChain::add(metal::CommandGraph &graph, const ops::EmbeddingWeights &table, float embeddingScale,
+                         std::span<const SplashKvLayer> kv, const QwenHeadDraftLane &lane) const {
+  const uint32_t target = geometry_.hiddenSize;
+  if (lane.hidden.size() != target || lane.chunk.chunk_tokens != 1 ||
+      lane.pageTables.size() != geometry_.kvLayout.blockPages())
+    throw std::invalid_argument("invalid MTP drafter lane");
+  std::memcpy(static_cast<uint16_t *>(input_.contents()) + target, lane.hidden.data(), target * sizeof(uint16_t));
+  *static_cast<uint32_t *>(tokens_.front().contents()) = lane.token;
+  // The query's RoPE at its position, as the target's tables rotate its keys.
+  const auto rope = [&](const QwenTargetDimensions::AttentionGeometry &g, const metal::MetalBuffer &cosines,
+                        const metal::MetalBuffer &sines) {
+    std::vector<float> frequencies(g.rotatedPairs);
+    proportionalInverseFrequencies(g.rotaryTheta, g.rotaryPairs, g.rotatedPairs, {}, frequencies);
+    for (uint32_t pair = 0; pair < g.rotatedPairs; ++pair) {
+      const double angle = static_cast<double>(lane.chunk.committed_tokens) * frequencies[pair];
+      static_cast<float *>(cosines.contents())[pair] = static_cast<float>(std::cos(angle));
+      static_cast<float *>(sines.contents())[pair] = static_cast<float>(std::sin(angle));
+    }
+  };
+  rope(geometry_.attentionGeometry(slidingLayer_), slidingCos_, slidingSin_);
+  rope(geometry_.attentionGeometry(fullLayer_), fullCos_, fullSin_);
+  const std::span sequences(&lane.chunk, 1);
+  const ops::AttentionWorkspace workspace{partials_.sizeBytes(), statistics_.sizeBytes()};
+  const ops::AttentionPlan sliding =
+      operators_.attention(sequences, geometry_.attentionGeometry(slidingLayer_).queryHeads, geometry_.kvLayout,
+                           workspace, {.windowTokens = geometry_.kvLayout.windowTokens});
+  const ops::AttentionPlan full = operators_.attention(
+      sequences, geometry_.attentionGeometry(fullLayer_).queryHeads, geometry_.kvLayout.baseView(), workspace);
+  const uint32_t hidden = weights_.hiddenSize;
+  for (uint32_t step = 0; step < weights_.depth; ++step) {
+    ops::Gemma4Ffn::addScaledEmbedding(graph, tokens_[step], table, input_, 1, embeddingScale);
+    linear_.addProjection(graph, input_, weights_.preProjection, residual_, 1, scratch_);
+    for (uint32_t index = 0; index < weights_.layers.size(); ++index) {
+      const bool isFull = gemma4MtpFullLayer(index);
+      addLayer(graph, weights_.layers[index], isFull, kv, lane, isFull ? full : sliding);
+    }
+    ops::Normalization::addRms(graph, residual_, weights_.finalNorm, normalized_, hidden, 1);
+    linear_.addProjection(graph, normalized_, weights_.head, logits_, 1, scratch_);
+    ops::Gemma4Ffn::addArgmax(graph, logits_, geometry_.vocabularySize, groupValues_, groupIndices_,
+                              tokens_[step + 1]);
+    if (step + 1 == weights_.depth) break;
+    linear_.addProjection(graph, normalized_, weights_.postProjection, hidden_, 1, scratch_);
+    ops::RowCopy::add(graph, hidden_, {0, target, 0}, input_, {0, 2 * target, target}, 1, target);
+  }
+}
+
+void Gemma4MtpChain::addLayer(metal::CommandGraph &graph, const Gemma4MtpLayerWeights &layer, bool full,
+                              std::span<const SplashKvLayer> kv, const QwenHeadDraftLane &lane,
+                              const ops::AttentionPlan &plan) const {
+  const uint32_t hidden = weights_.hiddenSize;
+  const uint32_t attended = full ? fullLayer_ : slidingLayer_;
+  const kv::Layout layout = full ? geometry_.kvLayout.baseView() : geometry_.kvLayout;
+  const std::span sequences(&lane.chunk, 1);
+  const std::span pageTables(&lane.pageTables[geometry_.kvLayout.blockPage(attended)], 1);
+  const ops::AttentionRows rows{laneRows_, 1};
+  ops::Normalization::addRms(graph, residual_, layer.inputNorm, normalized_, hidden, 1);
+  linear_.addProjection(graph, normalized_, layer.query, packed_, 1, scratch_);
+  ops::PagedAttention::addQueries(graph, packed_, layer.queryNorm, full ? fullCos_ : slidingCos_,
+                                  full ? fullSin_ : slidingSin_, queries_, kv[attended], pageTables, sequences, rows,
+                                  geometry_.attentionGeometry(attended).queryHeads, layout,
+                                  geometry_.attentionVariant(attended));
+  const ops::AttentionHistory history{kv[attended], pageTables.front(), {}};
+  static_cast<void>(ops::PagedAttention::addAttention(
+      graph, plan, queries_, partials_, statistics_, sequences, std::span(&history, 1), rows,
+      {packed_, attention_, ops::AttentionOutput::Every, scratch_, ops::LinearInput::Plain}));
+  linear_.addProjection(graph, attention_, layer.output, output_, 1, scratch_);
+  ops::Gemma4Ffn::addInputs(graph,
+                            {.attention = output_,
+                             .residual = residual_,
+                             .h = residual_,
+                             .denseInput = denseInput_,
+                             .moeInput = moeInput_,
+                             .routerInput = routerInput_},
+                            {layer.postAttentionNorm, layer.preFeedforwardNorm, layer.preFeedforwardNorm,
+                             layer.preFeedforwardNorm},
+                            1, hidden);
+  ops::Gemma4Ffn::addDense(graph, linear_, {.gate = &layer.mlp.gate, .up = &layer.mlp.up, .down = &layer.mlp.down},
+                           {.input = denseInput_,
+                            .gate = gate_,
+                            .up = up_,
+                            .intermediate = intermediate_,
+                            .output = dense_,
+                            .scratch = scratch_},
+                           1);
+  ops::Gemma4Ffn::addMtpOutput(graph, dense_, residual_, layer.postFeedforwardNorm, layer.layerScalar, residual_, 1,
+                               hidden);
+}
+
+std::vector<uint32_t> Gemma4MtpChain::tokens() const {
+  std::vector<uint32_t> result;
+  for (size_t index = 1; index < tokens_.size(); ++index)
+    result.push_back(*static_cast<const uint32_t *>(tokens_[index].contents()));
+  return result;
+}
+
+} // namespace splash::model

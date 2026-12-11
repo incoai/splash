@@ -157,6 +157,42 @@ struct Gemma4LayerWeights final {
   metal::MetalBuffer layerOutputScale;  // layer_output_scale, one F32
 };
 
+// Gemma 4's MTP drafter (mlx-vlm's gemma4_assistant, language_model.mtp.*):
+// a step reads the target's token embedding beside the hidden row the step
+// before it left (the target's final-normed row, then its own
+// post_projection), projects them to its width (pre_projection), runs its
+// layers, each a query alone over the K/V the target's last layer of its
+// type keeps, and reads its next token from its own embed_tokens as the
+// logits' head. Its projections load 4-bit (af4g64) or as stored (BF16).
+inline constexpr uint32_t kGemma4MtpLayers = 4;
+// Its layers' types: sliding but the last, which is full.
+[[nodiscard]] constexpr bool gemma4MtpFullLayer(uint32_t layer) noexcept { return layer + 1 == kGemma4MtpLayers; }
+
+struct Gemma4MtpLayerWeights final {
+  ops::NormWeights inputNorm;           // input_layernorm
+  ops::Projection query;                // self_attn.q_proj
+  ops::NormWeights queryNorm;           // self_attn.q_norm, F32 (the q/k prepare kernels' norms)
+  ops::Projection output;               // self_attn.o_proj
+  ops::NormWeights postAttentionNorm;   // post_attention_layernorm
+  ops::NormWeights preFeedforwardNorm;  // pre_feedforward_layernorm
+  Gemma4DenseFfnWeights mlp;            // mlp.gate_proj, up_proj, down_proj
+  ops::NormWeights postFeedforwardNorm; // post_feedforward_layernorm
+  metal::MetalBuffer layerScalar;       // layer_scalar, one bf16
+};
+
+struct Gemma4MtpWeights final {
+  // Its width and its FFN's (1024 and 8192), as its tensors give them.
+  uint32_t hiddenSize = 0;
+  uint32_t intermediateSize = 0;
+  ops::Projection preProjection; // [hidden, embedding | target hidden]
+  std::vector<Gemma4MtpLayerWeights> layers;
+  ops::NormWeights finalNorm;
+  ops::Projection head;           // model.embed_tokens as the logits' projection, fp32 out
+  ops::Projection postProjection; // [target hidden, hidden]
+  // The tokens a chain drafts.
+  uint32_t depth = 0;
+};
+
 // Gemma 4's weights: the Qwen targets' head and records, its layers, the final
 // norm, and the full layers' RoPE factors (rope_freqs, F32 [256]), which a
 // GGUF's head image holds once for every full layer, as llama.cpp's GGUF
@@ -166,6 +202,8 @@ struct Gemma4Weights final : QwenTargetWeightsBase {
   std::vector<Gemma4LayerWeights> layers;
   ops::NormWeights finalNorm;
   metal::MetalBuffer ropeFactors;
+  // Its MTP drafter, where its checkpoint holds one and a start loads it.
+  std::optional<Gemma4MtpWeights> mtp;
 };
 
 // Reads Gemma 4's images (planned by gguf::planImages for gemma4): each
