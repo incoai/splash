@@ -477,7 +477,7 @@ bool moeInt8Experts(const MoeShape &shape, std::span<const BlockMoeWeights *cons
 //
 // A prefill chunk on the staged passes whose routes average
 // MoeCalibration::wideTileRoutes or more an expert (on the M5 Pro 64 from 20
-// cores and 128 on the 16-core, never elsewhere: KernelCalibration.hpp) runs
+// cores, and 128 on the 16-core M5 Pro and 40-core M5 Max) runs
 // 64-row tiles, which stream an expert's weights once for up to 64 of its
 // rows, their tiles running 8-, 16-, 32- or 64-row matmuls by their live
 // rows; a row's bits are the same on every tile. From 20 cores Inkling-2-Mini
