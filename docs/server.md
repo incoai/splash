@@ -266,7 +266,8 @@ The default listener is `127.0.0.1:8000`. To accept LAN connections:
 splash serve --model mlx-community/Qwen3.8-27B-4bit --host 0.0.0.0 --api-key YOUR_KEY
 ```
 
-Connect to the server's LAN IP. `--host` selects the IPv4 bind address;
+Connect to the server's LAN IP. Without `--api-key` the start warns that any device
+that can reach it can use it. `--host` selects the IPv4 bind address;
 `--allowed-host NAME` accepts an additional HTTP Host name, such as the Mac's
 `.local` name, a custom DNS name or a proxy hostname. It does not change the
 listener or allowlist client IPs. A request that names the server any other way
@@ -276,6 +277,16 @@ HTTP from another machine too, and behind a proxy that serves it under a path,
 such as `https://example.com/splash/`, and strips the path from what it
 forwards: the page names its files and the API relative to its own address, so
 it is opened at the path with its trailing slash.
+
+From a phone on the same network, open the chat page at the server's address,
+such as `http://192.168.1.50:8000/`, and enter the API key when it asks; the
+Mac's `.local` name may not resolve on some Android networks, where its LAN
+address does. Plain HTTP leaves the key and the prompts readable on the network,
+so use it only on a network you trust, and keep the Mac awake: a sleeping Mac
+serves nothing. To reach the server from elsewhere, put it on a private network
+such as Tailscale — `--host 0.0.0.0` with an API key and `--allowed-host` for
+its name there — or behind the HTTPS proxy above. Do not forward its port to
+the internet.
 
 `--host unix:PATH` listens on a UNIX socket at `PATH` instead of a TCP port, so
 that the server listens on no IP address and file permissions decide who

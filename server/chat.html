@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="en">
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Splash</title>
 <link rel="icon" href="favicon.ico" type="image/svg+xml">
 <link rel="stylesheet" href="chat-assets/github-11.12.0.min.css">
@@ -164,6 +164,8 @@
     #chat { padding: 66px 16px 140px }
     #empty { top: calc(50% - 58px); left: 50%; font-size: 23px }
     form { left: 50%; bottom: max(8px, env(safe-area-inset-bottom)); width: calc(100% - 16px) }
+    /* At 16px and up a phone browser does not zoom the page to the field it focuses. */
+    textarea, input, select { font-size: 16px }
     textarea { max-height: 140px }
   }
   @media (max-width: 430px) {

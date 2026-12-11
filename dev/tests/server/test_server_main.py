@@ -949,6 +949,61 @@ class ServerMainTests(unittest.TestCase):
                 )
                 self.assertIs(warning in status.call_args_list, warned)
 
+    def test_main_warns_when_listening_beyond_loopback_without_a_key(self):
+        def warning(host):
+            return mock.call(
+                f"Warning · --host {host} without --api-key lets any device "
+                "that can reach this server use it",
+                error=True,
+            )
+
+        for host, key, warned in (
+            ("127.0.0.1", None, False),
+            ("localhost", None, False),
+            ("::1", None, False),
+            ("0.0.0.0", None, True),
+            ("192.168.1.50", None, True),
+            ("0.0.0.0", "key", False),
+            ("unix:/tmp/splash.sock", None, False),
+        ):
+            with self.subTest(host=host, key=key):
+                runtime = mock.Mock()
+                runtime.capabilities = engine_ready(131072)
+                with (
+                    mock.patch.object(
+                        api,
+                        "parse_args",
+                        return_value=main_args(host=host, api_key=key),
+                    ),
+                    unprepared_hold(),
+                    mock.patch.object(api, "load_thinking_key", return_value=None),
+                    mock.patch.object(
+                        transformers.AutoTokenizer,
+                        "from_pretrained",
+                        return_value=object(),
+                    ),
+                    mock.patch.object(api, "validate_tokenizer"),
+                    mock.patch.object(api, "check_capabilities"),
+                    mock.patch.object(api, "ChatTemplates", **NO_THINKING_END),
+                    mock.patch.object(
+                        api.engine_runtime,
+                        "MultiplexedRuntime",
+                        return_value=runtime,
+                    ),
+                    mock.patch.object(api, "NativeBackend"),
+                    mock.patch.object(api, "ConstraintFactory"),
+                    mock.patch.object(api, "Frontend"),
+                    mock.patch.object(
+                        api,
+                        "FrontendServer",
+                        return_value=mock.Mock(server_port=8000),
+                    ),
+                    mock.patch.object(api.signal, "signal"),
+                    mock.patch.object(api, "print_status") as status,
+                ):
+                    api.main()
+                self.assertIs(warning(host) in status.call_args_list, warned)
+
     def test_main_cleans_up_when_native_startup_fails_after_reserved_bind(self):
         args = main_args(max_context=128, max_memory=32 * 1024**3)
         runtime = mock.Mock()
