@@ -610,4 +610,29 @@ void PagedAttention::addStageLayer(metal::CommandGraph &graph, SplashKvLayer poo
   graph.add("paged_kv_stage_layer", {std::move(poolTable), std::move(stagedTable)}, params, {pages, 1, 1});
 }
 
+void PagedAttention::addQueries(metal::CommandGraph &graph, metal::MetalBuffer packed, const NormWeights &queryNorm,
+                                metal::MetalBuffer ropeCos, metal::MetalBuffer ropeSin, metal::MetalBuffer queries,
+                                SplashKvLayer layer, std::span<const metal::MetalBuffer> pageTables,
+                                std::span<const kv::ChunkedPrefillParams> sequences, const AttentionRows &rows,
+                                uint32_t queryHeads, kv::Layout layout, AttentionVariant variant) {
+  const CompiledAttention &kernel = compiledAttention(queryHeads, layout, variant);
+  const CommandRows command = commandRows(sequences, layout);
+  if (pageTables.size() != sequences.size())
+    throw std::invalid_argument("a query projection takes a page table per sequence");
+  requireRows(rows, command, sequences.size());
+  requireBytes(packed, uint64_t{rows.rows} * packedWidth(kernel) * 2, "attention queries' packed rows");
+  requireQueries(queries, command, queryHeads / layout.kvHeads, layout, command.last.chunk_tokens);
+  for (size_t s = 0; s < sequences.size(); ++s) requirePageTable(pageTables[s], sequences[s]);
+  metal::BufferList bindings = projectionBindings(kernel, variant, rows.rows, std::move(packed), queryNorm, queryNorm,
+                                                  std::move(ropeCos), std::move(ropeSin), std::move(queries),
+                                                  pageTables);
+  bindings.push_back(rows.layout);
+  // The kernel's threadgroups past the query heads are the K and V heads' stores: none is dispatched.
+  graph.add(qkNormKernel(kernelName(kernelFormat(layout) + "_qkv",
+                                    std::string(kernel.suffix) + (variant.rotated ? "" : "_nope")),
+                         queryNorm, queryNorm, layout.headDimension),
+            std::move(bindings), everyRow(sequences, command, rows, layer),
+            rowGroups(queryHeads, command, sequences.size()), {layout.headDimension, 1, 1});
+}
+
 } // namespace splash::ops

@@ -163,4 +163,34 @@ void Gemma4Ffn::addScaledEmbedding(metal::CommandGraph &graph, const metal::Meta
             {(rows * table.inputSize + 255) / 256, 1, 1}, {256, 1, 1});
 }
 
+void Gemma4Ffn::addMtpOutput(metal::CommandGraph &graph, const metal::MetalBuffer &ffn, const metal::MetalBuffer &h,
+                             const NormWeights &norm, const metal::MetalBuffer &scalar,
+                             const metal::MetalBuffer &output, uint32_t rows, uint32_t width) {
+  requireRows(rows, width);
+  if (norm.float32) throw std::invalid_argument("a Gemma 4 MTP layer's norm is bf16");
+  const uint64_t bytes = bf16Rows(rows, width);
+  requireBytes(ffn, bytes, "Gemma 4 MTP FFN output");
+  requireBytes(h, bytes, "Gemma 4 MTP h");
+  requireBytes(output, bytes, "Gemma 4 MTP layer output");
+  requireBytes(norm.buffer, norm.bytes(width), "Gemma 4 MTP norm");
+  requireBytes(scalar, sizeof(uint16_t), "Gemma 4 MTP layer scalar");
+  graph.add("gemma4_mtp_output", {ffn, h, norm.buffer, scalar, output}, Gemma4MtpOutputParams{rows, width, {}},
+            {rows, 1, 1}, {GEMMA4_FFN_THREADS, 1, 1});
+}
+
+void Gemma4Ffn::addArgmax(metal::CommandGraph &graph, const metal::MetalBuffer &logits, uint32_t values,
+                          const metal::MetalBuffer &groupValues, const metal::MetalBuffer &groupIndices,
+                          const metal::MetalBuffer &token) {
+  if (!values) throw std::invalid_argument("an argmax of no values");
+  requireBytes(logits, uint64_t{values} * sizeof(float), "argmax logits");
+  requireBytes(groupValues, kArgmaxGroups * sizeof(float), "argmax group values");
+  requireBytes(groupIndices, kArgmaxGroups * sizeof(uint32_t), "argmax group indices");
+  requireBytes(token, sizeof(uint32_t), "argmax token");
+  const Gemma4ArgmaxParams params{values, (values + kArgmaxGroups - 1) / kArgmaxGroups, kArgmaxGroups, 0};
+  graph.add("gemma4_argmax_partial", {logits, groupValues, groupIndices}, params, {kArgmaxGroups, 1, 1},
+            {GEMMA4_FFN_THREADS, 1, 1});
+  graph.add("gemma4_argmax_final", {groupValues, groupIndices, token}, params, {1, 1, 1},
+            {GEMMA4_FFN_THREADS, 1, 1});
+}
+
 } // namespace splash::ops

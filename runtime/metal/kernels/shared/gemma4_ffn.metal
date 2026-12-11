@@ -213,3 +213,86 @@ __attribute__((always_inline)) inline void gemma4_embedding(device const uint *t
   }
 GGUF_EMBEDDING_FORMATS(GEMMA4_EMBED)
 #undef GEMMA4_EMBED
+
+// gemma4_mtp_output: (h + rms_norm(ffn) * norm) * scalar, a row a threadgroup. Each thread reads its columns of h
+// before it writes them, so output may be h's own rows.
+kernel void gemma4_mtp_output(device const bfloat *ffn [[buffer(0)]], device const bfloat *h [[buffer(1)]],
+                              device const bfloat *norm [[buffer(2)]], device const bfloat *scalar [[buffer(3)]],
+                              device bfloat *output [[buffer(4)]], constant Gemma4MtpOutputParams &p [[buffer(5)]],
+                              uint row [[threadgroup_position_in_grid]],
+                              uint thread_index [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                              uint simd_group [[simdgroup_index_in_threadgroup]]) {
+#pragma clang fp reassociate(off)
+  threadgroup float reductions[8];
+  if (row >= p.rows)
+    return;
+  const ulong base = ulong(row) * p.width;
+  float x[GEMMA4_FFN_COLUMNS];
+  const float inverse =
+      rms_inverse_of_sums(gemma4_load_row(ffn + base, p.width, thread_index, x), p.width, reductions, thread_index,
+                          lane, simd_group);
+  const float scale = float(scalar[0]);
+  for (uint i = 0; i < GEMMA4_FFN_COLUMNS; ++i) {
+    const uint column = thread_index + GEMMA4_FFN_THREADS * i;
+    if (column < p.width)
+      output[base + column] = bfloat(((x[i] * inverse) * float(norm[column]) + float(h[base + column])) * scale);
+  }
+}
+
+// The better of two (value, index) candidates: the larger value, the lower index of equal ones.
+inline void gemma4_argmax_take(thread float &value, thread uint &index, float other, uint other_index) {
+  if (other > value || (other == value && other_index < index)) {
+    value = other;
+    index = other_index;
+  }
+}
+
+inline void gemma4_argmax_reduce(thread float &value, thread uint &index, threadgroup float *values,
+                                 threadgroup uint *indices, uint thread_index, uint lane, uint simd_group) {
+  for (ushort offset = 16; offset; offset >>= 1)
+    gemma4_argmax_take(value, index, simd_shuffle_down(value, offset), simd_shuffle_down(index, offset));
+  if (lane == 0) {
+    values[simd_group] = value;
+    indices[simd_group] = index;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (thread_index == 0)
+    for (uint i = 1; i < GEMMA4_FFN_THREADS / 32; ++i)
+      gemma4_argmax_take(value, index, values[i], indices[i]);
+}
+
+kernel void gemma4_argmax_partial(device const float *logits [[buffer(0)]], device float *values [[buffer(1)]],
+                                  device uint *indices [[buffer(2)]], constant Gemma4ArgmaxParams &p [[buffer(3)]],
+                                  uint group [[threadgroup_position_in_grid]],
+                                  uint thread_index [[thread_index_in_threadgroup]],
+                                  uint lane [[thread_index_in_simdgroup]],
+                                  uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float best_values[GEMMA4_FFN_THREADS / 32];
+  threadgroup uint best_indices[GEMMA4_FFN_THREADS / 32];
+  float value = -INFINITY;
+  uint index = ~0u;
+  const uint first = group * p.span, end = min(first + p.span, p.values);
+  for (uint i = first + thread_index; i < end; i += GEMMA4_FFN_THREADS)
+    gemma4_argmax_take(value, index, logits[i], i);
+  gemma4_argmax_reduce(value, index, best_values, best_indices, thread_index, lane, simd_group);
+  if (thread_index == 0) {
+    values[group] = value;
+    indices[group] = index;
+  }
+}
+
+kernel void gemma4_argmax_final(device const float *values [[buffer(0)]], device const uint *indices [[buffer(1)]],
+                                device uint *token [[buffer(2)]], constant Gemma4ArgmaxParams &p [[buffer(3)]],
+                                uint thread_index [[thread_index_in_threadgroup]],
+                                uint lane [[thread_index_in_simdgroup]],
+                                uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float best_values[GEMMA4_FFN_THREADS / 32];
+  threadgroup uint best_indices[GEMMA4_FFN_THREADS / 32];
+  float value = -INFINITY;
+  uint index = ~0u;
+  for (uint i = thread_index; i < p.groups; i += GEMMA4_FFN_THREADS)
+    gemma4_argmax_take(value, index, values[i], indices[i]);
+  gemma4_argmax_reduce(value, index, best_values, best_indices, thread_index, lane, simd_group);
+  if (thread_index == 0)
+    token[0] = index == ~0u ? 0 : index;
+}

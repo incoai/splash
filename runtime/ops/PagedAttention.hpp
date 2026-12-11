@@ -392,6 +392,14 @@ public:
   static void addPathCommit(metal::CommandGraph &graph, kv::Layout layout, uint32_t regions, uint32_t extentPages,
                             std::span<const metal::MetalBuffer> pageTables, std::span<const uint32_t> committed,
                             uint32_t laneRows, const metal::MetalBuffer &paths);
+  // addProjection's query heads alone, of packed rows whose K and V heads are
+  // never read: a query that attends keys and values already in the pages
+  // (Gemma 4's MTP drafter), which it writes nothing into.
+  static void addQueries(metal::CommandGraph &graph, metal::MetalBuffer packed, const NormWeights &queryNorm,
+                         metal::MetalBuffer ropeCos, metal::MetalBuffer ropeSin, metal::MetalBuffer queries,
+                         SplashKvLayer layer, std::span<const metal::MetalBuffer> pageTables,
+                         std::span<const kv::ChunkedPrefillParams> sequences, const AttentionRows &rows,
+                         uint32_t queryHeads, kv::Layout layout, AttentionVariant variant = {});
 
 private:
   // Gathers a plan's sequences into dispatches that fit its workspace.

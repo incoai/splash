@@ -68,6 +68,25 @@ struct Gemma4EmbedParams {
   float scale;
 };
 
+// gemma4_mtp_output: an MTP drafter layer's end, (h + rms_norm(ffn) *
+// post_feedforward_norm) * layer_scalar, of `rows` rows of `width` values,
+// its norm and scalar bf16.
+struct Gemma4MtpOutputParams {
+  uint32_t rows;
+  uint32_t width;
+  uint32_t padding[2];
+};
+// gemma4_argmax_partial and _final: the first index of the largest of
+// `values` fp32 logits, each of `groups` threadgroups over its `span` of
+// them, then one threadgroup over the groups' results.
+struct Gemma4ArgmaxParams {
+  uint32_t values;
+  uint32_t span;
+  uint32_t groups;
+  uint32_t padding;
+};
+static_assert(sizeof(Gemma4MtpOutputParams) == 16, "Gemma 4 MTP output parameters are 16 bytes on both sides");
+static_assert(sizeof(Gemma4ArgmaxParams) == 16, "Gemma 4 argmax parameters are 16 bytes on both sides");
 static_assert(sizeof(Gemma4FfnInputParams) == 16, "Gemma 4 FFN input parameters are 16 bytes on both sides");
 static_assert(sizeof(Gemma4FfnOutputParams) == 16, "Gemma 4 FFN output parameters are 16 bytes on both sides");
 static_assert(sizeof(Gemma4GegluParams) == 32, "Gemma 4 GEGLU parameters are 32 bytes on both sides");
