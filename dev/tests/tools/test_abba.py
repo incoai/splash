@@ -1,3 +1,4 @@
+import math
 import unittest
 
 from dev.benchmarks import abba
@@ -12,6 +13,15 @@ class AbbaTests(unittest.TestCase):
         self.assertAlmostEqual(result["regression"], 0.019)
         self.assertEqual(result["bound"], abba.REGRESSION_FLOOR)
         self.assertEqual(result["noise"], 0)
+
+    def test_regression_at_the_bound_passes(self):
+        for first, last, limit in ((100, 100, 102), (99, 101, 104)):
+            with self.subTest(limit=limit):
+                at_bound = abba.compare(first, limit, limit, last)
+                self.assertEqual(at_bound["verdict"], abba.PASS)
+                above = math.nextafter(limit, math.inf)
+                over_bound = abba.compare(first, above, above, last)
+                self.assertEqual(over_bound["verdict"], abba.FAIL)
 
     def test_regression_above_the_floor_fails_on_a_quiet_run(self):
         result = abba.compare(100, 103, 103, 100)
