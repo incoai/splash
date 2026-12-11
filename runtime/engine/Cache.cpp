@@ -404,7 +404,7 @@ CacheLookup Cache::lookup(std::span<const uint32_t> prompt,
 
 void Cache::recordLookup(const CacheLookup &result) {
   lookup_.kvHitTokens += result.kvBoundary;
-  if (result.state && !result.state->state()->residentBytes())
+  if (result.state && !result.state->state()->resident())
     ++lookup_.stateDiskHits;
   if (result.junctionBoundary)
     ++lookup_.lazyJunctions;

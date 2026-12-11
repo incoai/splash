@@ -5,6 +5,7 @@
 
 #include <cstring>
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -241,14 +242,14 @@ std::unique_ptr<StateOffload>
 QwenCompositeState::offload(std::function<void()> completion) const {
   // The caller asked; nothing has changed since on the engine thread.
   if (!canOffload()) return {};
-  const auto spans = stateSpans(buffers_.gdn->buffers().stateBase, layout_.target.cachedCellBytes(),
-                                buffers_.window->buffer());
   return write(
       file_, staging_,
       [&](std::span<std::byte> staged) {
         std::byte *cursor = staged.data();
-        for (auto span : spans)
-          cursor = std::copy(span.begin(), span.end(), cursor);
+        if (layout_.cachedBytes())
+          for (auto span : stateSpans(buffers_.gdn->buffers().stateBase, layout_.target.cachedCellBytes(),
+                                      buffers_.window->buffer()))
+            cursor = std::copy(span.begin(), span.end(), cursor);
       },
       layout_, lengths_, std::move(completion));
 }
@@ -259,7 +260,7 @@ std::unique_ptr<StateOffload> QwenCompositeState::write(
     QwenLogicalLengths lengths, std::function<void()> completion) {
   if (!staging->held())
     throw std::logic_error("a staged state write without the staging buffer");
-  auto disk = file->acquire(layout.cachedBytes());
+  auto disk = file->acquire(layout.slotPayloadBytes());
   if (!disk) return {};
   auto result = std::shared_ptr<const QwenCompositeState>(
       new QwenCompositeState(layout, lengths, file, disk));
@@ -287,15 +288,20 @@ QwenCompositeState::persist(std::function<void()> completion) const {
   // As for offload(); it stages nothing.
   if (!canPersist())
     return {};
-  auto disk = file_->acquire(layout_.cachedBytes());
+  auto disk = file_->acquire(layout_.slotPayloadBytes());
   if (!disk)
     return {};
   auto copy = std::shared_ptr<const CompositeState>(
       new QwenCompositeState(layout_, lengths_, file_, disk));
-  const auto spans = stateSpans(buffers_.gdn->buffers().stateBase, layout_.target.cachedCellBytes(),
-                                buffers_.window->buffer());
-  auto operation = file_->write(std::move(disk), {spans.begin(), spans.end()},
-                                std::move(completion));
+  // A state of no bytes writes its slot's page of zeros.
+  alignas(kHostPageBytes) static constexpr std::array<std::byte, kHostPageBytes> kNoState{};
+  std::vector<std::span<const std::byte>> spans{kNoState};
+  if (layout_.cachedBytes()) {
+    const auto state = stateSpans(buffers_.gdn->buffers().stateBase, layout_.target.cachedCellBytes(),
+                                  buffers_.window->buffer());
+    spans.assign(state.begin(), state.end());
+  }
+  auto operation = file_->write(std::move(disk), std::move(spans), std::move(completion));
   // As for write(): nothing stops the file between the check and the write.
   if (!operation)
     throw std::logic_error("the state file closed with no state write in flight");
@@ -328,7 +334,7 @@ QwenStateStorage::QwenStateStorage(metal::MetalBackend &backend,
     file_ = std::move(file);
     staging_ = std::make_shared<StateStaging>();
     staging_->buffer = backend_.allocateBuffer(
-        layout_.cachedBytes(), metal::BufferStorage::Shared, "qwen-state-staging");
+        layout_.slotPayloadBytes(), metal::BufferStorage::Shared, "qwen-state-staging");
   }
   if (!layout_.target.cellBytes())
     emptyCell_ = std::shared_ptr<QwenGdnCell>(
@@ -346,7 +352,7 @@ QwenStateStorage::~QwenStateStorage() {
 PoolState QwenStateStorage::stagingState() const noexcept {
   if (!staging_)
     return {.name = "state_staging", .rebuildOnly = true};
-  const uint64_t bytes = layout_.cachedBytes();
+  const uint64_t bytes = layout_.slotPayloadBytes();
   const bool held = staging_->held(), takes = file_->takesWrite();
   const bool kept = held && (takes || staging_->writes);
   return {.name = "state_staging",
@@ -369,8 +375,9 @@ uint64_t QwenStateStorage::releaseStaging() noexcept {
 metal::AllocationResult QwenStateStorage::growStaging(const metal::AllocationAdmission &admit) {
   if (!stagingState().growUnitBytes)
     return {};
-  return admit(layout_.cachedBytes(), [&] {
-    staging_->buffer = backend_.allocateBuffer(layout_.cachedBytes(), metal::BufferStorage::Shared, "qwen-state-staging");
+  return admit(layout_.slotPayloadBytes(), [&] {
+    staging_->buffer =
+        backend_.allocateBuffer(layout_.slotPayloadBytes(), metal::BufferStorage::Shared, "qwen-state-staging");
   });
 }
 
@@ -661,6 +668,8 @@ QwenStateStorage::snapshotToDisk(uint32_t index, std::function<void()> completio
   return QwenCompositeState::write(
       file_, staging_,
       [&](std::span<std::byte> staged) {
+        if (!layout_.cachedBytes())
+          return;
         code(true, current(index), cachedCellBuffers(backend_, staging_->buffer, layout_.target));
         const MetalBuffer &from = window(index);
         std::memcpy(staged.data() + layout_.target.cachedCellBytes(), writableContents(from, "context window"),
@@ -777,8 +786,12 @@ std::unique_ptr<StateRestore> QwenStateStorage::beginRestore(
     throw std::invalid_argument("incompatible Qwen composite state");
   validateLengths(typed->lengths_, true);
   requireCommitted(lane(index));
-  if (!typed->disk_) {
-    restore(index, *typed, restoreDraftState);
+  // A state of no bytes is its lengths in either tier: nothing to read.
+  if (!typed->disk_ || !layout_.cachedBytes()) {
+    if (typed->disk_)
+      restoreLengths(index, typed->lengths_, restoreDraftState);
+    else
+      restore(index, *typed, restoreDraftState);
     committed();
     return {};
   }
@@ -823,7 +836,7 @@ std::shared_ptr<const CompositeState> QwenStateStorage::adopt(const SlotRecord &
   const uint32_t window = std::min(tokens, ExecutionLimits::draftContextTokens);
   const QwenLogicalLengths lengths{tokens, tokens - window, window, tokens};
   validateLengths(lengths, true);
-  if (record.payloadBytes != layout_.cachedBytes())
+  if (record.payloadBytes != layout_.slotPayloadBytes())
     throw std::invalid_argument("a recorded Qwen state does not match the state layout");
   return std::shared_ptr<const CompositeState>(
       new QwenCompositeState(layout_, lengths, file_, file_->adopt(record)));

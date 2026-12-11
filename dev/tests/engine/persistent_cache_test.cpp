@@ -52,6 +52,8 @@ struct Shelf final {
   // The quota its copies share with the KV tier's, if any, as the state
   // file's slots do.
   std::shared_ptr<model::DiskBudget> quota;
+  // Its states' bytes: none for a pure-attention target loaded without a draft.
+  uint64_t stateBytes = 100;
 };
 
 class ShelvedState final : public CompositeState {
@@ -67,8 +69,9 @@ public:
     if (shelf_->quota)
       shelf_->quota->release(bytes());
   }
-  uint64_t bytes() const noexcept override { return 100; }
+  uint64_t bytes() const noexcept override { return shelf_->stateBytes; }
   uint64_t residentBytes() const noexcept override { return disk_ ? 0 : bytes(); }
+  bool resident() const noexcept override { return !disk_; }
   bool writable() const noexcept override { return !disk_; }
   bool canOffload() const noexcept override {
     return !disk_ && shelf_->writable && (!shelf_->writeBudget || shelf_->writeBudget->admits());
@@ -634,6 +637,63 @@ void testRestorePointsComeBack() {
   next.cache.endRequest(2);
   const std::vector<uint64_t> later = next.cachePrompt(3, promptOf(5000, 1));
   require(later.front() > blocks.back(), "new blocks reused an id taken back");
+}
+
+// States of no bytes (a pure-attention target loaded without a draft keeps
+// its lengths alone) are kept on the SSD as any other: memory running short
+// writes them with the KV they restore through, a lookup restores the deepest
+// from there, and they come back in the next process; on a windowed layout a
+// point copied ahead comes back with its tail's window parts.
+void testStatesOfNoBytesComeBack() {
+  const std::vector<uint32_t> prompt = promptOf(1000, 4);
+  std::vector<uint32_t> continued = prompt;
+  continued.push_back(7);
+  Process earlier(true);
+  earlier.shelf->stateBytes = 0;
+  const std::vector<uint64_t> blocks = earlier.cachePrompt(1, prompt);
+  earlier.publish(blocks[1]);
+  earlier.publish(blocks[3]);
+  earlier.writeEverything();
+  require(earlier.shelf->disk.size() == 2 && !earlier.cache.snapshot().pool.pagesPrefix,
+          "memory running short did not write the states of no bytes and their KV");
+  CacheLookup lookup = earlier.cache.lookup(continued, {});
+  earlier.cache.beginRequest(2);
+  require(lookup.state && lookup.state->kvBlock() == blocks[3] && !lookup.state->state()->resident() &&
+              earlier.cache.restoreRequest(2, lookup).granted() && earlier.tier.restores == 4,
+          "a written state of no bytes was not restored from the SSD with its chain");
+  lookup = {};
+  earlier.tier.complete();
+  static_cast<void>(earlier.cache.pollTransfers());
+  earlier.cache.endRequest(2);
+  Process next(true);
+  next.shelf->stateBytes = 0;
+  const CacheAdoption adoption = next.adopt(earlier.kvLabels(), earlier.stateLabels());
+  require(adoption.blocks == 4 && adoption.states == 2 && adoption.dropped == 0,
+          "the next process did not take back the states of no bytes");
+  lookup = next.cache.lookup(continued, {});
+  next.cache.beginRequest(3);
+  require(lookup.state && lookup.state->kvBlock() == blocks[3] && lookup.resumeBoundary() == 128 &&
+              next.cache.restoreRequest(3, lookup).granted() && next.tier.restores == 4,
+          "the next process did not resume at the deepest state of no bytes");
+  lookup = {};
+  next.tier.complete();
+  static_cast<void>(next.cache.pollTransfers());
+  next.cache.endRequest(3);
+
+  constexpr CacheWindowPolicy window{2, 1};
+  Process windowed(true, nullptr, std::nullopt, window);
+  windowed.shelf->stateBytes = 0;
+  windowed.storage.budgetPages = 16;
+  const std::vector<uint32_t> longer = promptOf(3000, 6);
+  const std::vector<uint64_t> points = windowed.cachePrompt(1, longer, {}, {5});
+  require(windowed.persist(points[5]) == PersistStatus::Durable && windowed.windowLabels().size() == 2,
+          "a windowed point of no bytes did not become durable with its tail's window parts");
+  Process again(true, nullptr, std::nullopt, window);
+  again.shelf->stateBytes = 0;
+  again.storage.budgetPages = 16;
+  const CacheAdoption back = again.adopt(windowed.kvLabels(), windowed.stateLabels(), windowed.windowLabels());
+  require(back.blocks == 6 && back.states == 1 && back.dropped == 0,
+          "the next process did not take back the windowed point of no bytes");
 }
 
 // A salted restore point comes back under its salt alone.
@@ -2754,6 +2814,7 @@ int main() {
     testACrashWhileAPointIsCopiedLeavesAPointWhole();
     testRecomputedBlocksGetCopiesOfTheirPages();
     testRestorePointsComeBack();
+    testStatesOfNoBytesComeBack();
     testSaltedPointsComeBackUnderTheirSalt();
     testBrokenChainsStayBehind();
     testOldestPointGoes();

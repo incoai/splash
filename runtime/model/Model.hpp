@@ -263,6 +263,9 @@ public:
   // model's pool, and idle-state reclaim frees them.
   [[nodiscard]] virtual uint64_t bytes() const noexcept = 0;
   [[nodiscard]] virtual uint64_t residentBytes() const noexcept { return bytes(); }
+  // A RAM copy, not the disk tier's: what tells them apart where a state has
+  // no bytes (CompositeStateLayout::slotPayloadBytes).
+  [[nodiscard]] virtual bool resident() const noexcept { return residentBytes() == bytes(); }
   // Whether the disk tier can take this state's write at all: a RAM copy of
   // a model with a state tier.
   [[nodiscard]] virtual bool writable() const noexcept { return false; }

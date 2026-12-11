@@ -1109,7 +1109,7 @@ bool Engine::admit(Request &active, double now) {
     kv = allocate([&] { return cache_.restoreRequest(requestId, lookup, heldPages(active)); }, spec,
                   Refusal::Waits);
   const bool restoring =
-      lookup.state && (!lookup.state->state()->residentBytes() ||
+      lookup.state && (!lookup.state->state()->resident() ||
                        cache_.kvRestoreStatus(requestId) == KvRestoreStatus::Pending);
   if (kv.admission.granted() && (resuming || restoring)) {
     // Its new pages past the chain it restored come cleared: a resume's
@@ -1216,7 +1216,7 @@ void Engine::completeAdmission(Request &active, CacheLookup &lookup,
   cache_.recordLookup(lookup);
   // A state no RAM holds is the SSD cache's copy (Cache::recordLookup).
   const StateSource source = !lookup.state ? StateSource::None
-                             : lookup.state->state()->residentBytes() ? StateSource::Memory
+                             : lookup.state->state()->resident() ? StateSource::Memory
                                                                        : StateSource::Disk;
   const auto [reuseEnd, reuseEndTokens] = endOfReuse(lookup, std::exchange(active.failedRestoreTokens, 0));
   events_.started(active.request.id,

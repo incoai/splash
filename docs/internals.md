@@ -3902,7 +3902,13 @@ With `--persistent-cache` they are `kv.slots`, `kv-window.slots` and
 `state.slots` in the cache's directory, each beside a file of its slots'
 records, and stay for the next start. Otherwise, or when another process holds that directory or it cannot be
 used, they are temporary (`$TMPDIR/splash-cache-*`), unlinked as they are
-created and gone when the engine exits. A file's slots are all the size of its
+created and gone when the engine exits. A state of no bytes, a pure-attention
+target's loaded without a draft (Gemma 4), whose state is its lengths, takes a
+slot of one page of zeros (`CompositeStateLayout::slotPayloadBytes`), as a slot
+holds no empty payload: its slot and record keep the point it resumes from,
+spilled, written ahead and across restarts, its staging is that page, and a
+restore reads nothing of it. Before, such a model's quota opened no tier and
+the start said nothing of it. A file's slots are all the size of its
 payload in host pages, a state, a block's base part or its window part, each at
 its index times that size, and a slot is acquired for the payload it will hold
 and counts what it keeps on the volume (`SlotFile::quotaBytesFor`): the
