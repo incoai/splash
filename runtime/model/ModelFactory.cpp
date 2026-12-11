@@ -1,6 +1,7 @@
 #include "ModelFactory.hpp"
 #include "model/DraftCheckpoint.hpp"
 #include "model/ExpertStore.hpp"
+#include "model/Gemma4Mtp.hpp"
 #include "model/GgufTarget.hpp"
 #include "model/QwenState.hpp"
 #include "model/QwenTargetLoader.hpp"
@@ -120,7 +121,11 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
         case TargetSource::Safetensors: {
           SafetensorsTargetLoader loader(backend, images, directory, safetensorsTargetPlan(layout), table, experts,
                                          options.weights);
-          return readTarget(backend, images, descriptor, layout, std::ref(loader));
+          TargetWeights weights = readTarget(backend, images, descriptor, layout, std::ref(loader));
+          if (auto *gemma = std::get_if<Gemma4Weights>(&weights))
+            gemma->mtp = loadGemma4Mtp(backend, images, directory, gemma->layout,
+                                       {.depth = options.mtpDepth, .bfloat16 = options.mtpBfloat16}, gemma->files);
+          return weights;
         }
         case TargetSource::Gguf: {
           GgufTargetLoader loader(backend, images, findTargetGgufs(directory), ggufTargetPlan(layout), table,

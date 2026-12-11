@@ -1,0 +1,80 @@
+#pragma once
+
+// Gemma 4's MTP drafter (Gemma4MtpWeights): its loader and its chain of
+// greedy drafts on the GPU, each step's attention through the target's paged
+// attention over the K/V of the target's last layer of the step's type.
+
+#include "model/Gemma4.hpp"
+#include "model/QwenTarget.hpp"
+#include "model/WeightImages.hpp"
+#include "ops/ExecutionPlans.hpp"
+
+#include <cstdint>
+#include <filesystem>
+#include <optional>
+#include <span>
+#include <vector>
+
+namespace splash::model {
+
+// How a start loads the drafter: the tokens a chain drafts (0 loads none) and
+// whether its projections load as stored (BF16) instead of 4-bit.
+struct Gemma4MtpOptions final {
+  uint32_t depth = 4;
+  bool bfloat16 = false;
+};
+
+// The source tensor whose presence makes a checkpoint hold a drafter.
+inline constexpr std::string_view kGemma4MtpMarker = "language_model.mtp.pre_projection.weight";
+
+// The drafter of the Gemma 4 checkpoint in `directory`, its images loaded
+// into `images` and their records added to `records`; none where
+// options.depth is 0 or the checkpoint holds no kGemma4MtpMarker. One that
+// holds it must hold every tensor of the drafter, BF16 in the shapes of
+// `target`'s drafter, or is refused, the tensor at fault named.
+[[nodiscard]] std::optional<Gemma4MtpWeights> loadGemma4Mtp(metal::MetalBackend &backend, WeightImages &images,
+                                                            const std::filesystem::path &directory,
+                                                            const Gemma4Layout &target, Gemma4MtpOptions options,
+                                                            std::vector<WeightFileRecord> &records);
+
+// A target's chain of drafter steps for one lane (QwenHeadDraftLane), in
+// buffers of its own, which no other command may use while one runs.
+class Gemma4MtpChain final {
+public:
+  Gemma4MtpChain(metal::MetalBackend &backend, const Gemma4MtpWeights &weights, const QwenTargetGeometry &geometry,
+                 const ops::ExecutionPlans &operators);
+
+  // The chain's steps for `lane` into `graph`, its inputs written now: each
+  // step's token from the target's `table` times `embeddingScale`, its
+  // attention over `kv`'s layers.
+  void add(metal::CommandGraph &graph, const ops::EmbeddingWeights &table, float embeddingScale,
+           std::span<const SplashKvLayer> kv, const QwenHeadDraftLane &lane) const;
+  // The tokens of the last chain, once its command completed.
+  [[nodiscard]] std::vector<uint32_t> tokens() const;
+  // Its last step's logits, as tokens() reads them.
+  [[nodiscard]] std::span<const float> logits() const {
+    return {static_cast<const float *>(logits_.contents()), geometry_.vocabularySize};
+  }
+
+private:
+  void addLayer(metal::CommandGraph &graph, const Gemma4MtpLayerWeights &layer, bool full,
+                std::span<const SplashKvLayer> kv, const QwenHeadDraftLane &lane,
+                const ops::AttentionPlan &plan) const;
+
+  const Gemma4MtpWeights &weights_;
+  const QwenTargetGeometry &geometry_;
+  const ops::Linear &linear_;
+  const ops::ExecutionPlans &operators_;
+  // The target's layers each of the drafter's types attends.
+  uint32_t slidingLayer_ = 0, fullLayer_ = 0;
+  // Its step's rows: the input (token embedding | hidden), the residual, a
+  // norm's output, the packed queries, the attention's rows, the projections'
+  // outputs, the FFN's rows, the logits and the next step's hidden.
+  metal::MetalBuffer input_, residual_, normalized_, packed_, queries_, partials_, statistics_, attention_, output_,
+      denseInput_, moeInput_, routerInput_, gate_, up_, intermediate_, dense_, logits_, hidden_, groupValues_,
+      groupIndices_, laneRows_, slidingCos_, slidingSin_, fullCos_, fullSin_;
+  std::vector<metal::MetalBuffer> tokens_;
+  ops::LinearScratch scratch_;
+};
+
+} // namespace splash::model

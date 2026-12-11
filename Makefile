@@ -340,6 +340,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/Qwen4ExpTarget.cpp \
 	runtime/model/Flint.cpp \
 	runtime/model/Gemma4.cpp \
+	runtime/model/Gemma4Mtp.cpp \
 	runtime/model/Gemma4Target.cpp \
 	runtime/model/Inkling2Loop.cpp \
 	runtime/model/Inkling2LoopGguf.cpp \

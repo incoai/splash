@@ -58,6 +58,10 @@ struct ModelLoadOptions final {
   double expertFloorShare = kExpertFloorShare;
   std::shared_ptr<SsdReaders> readers;
   gguf::Float16Weights weights = gguf::Float16Weights::Published;
+  // A Gemma 4 checkpoint's MTP drafter (loadGemma4Mtp): the tokens its chain
+  // drafts, 0 loading none, and whether its projections load as stored.
+  uint32_t mtpDepth = 4;
+  bool mtpBfloat16 = false;
 };
 
 struct LoadedModel final {
