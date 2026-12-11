@@ -739,6 +739,7 @@ class Frontend:
                 body.get("messages"),
                 vision=self.vision,
                 frames_text_parts=self.chat_templates.frames_text_parts,
+                think_separator=self.chat_format.template_think_separator,
             )
         )
         # Every declaration's tools share one name space, tool_choice and

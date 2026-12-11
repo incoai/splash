@@ -143,7 +143,9 @@ def _merged(contents, apart):
     )
 
 
-def normalize_messages(messages, *, vision, frames_text_parts=False):
+def normalize_messages(
+    messages, *, vision, frames_text_parts=False, think_separator=""
+):
     """`messages` checked and in canonical form, each PDF a file part of its
     checked data, not yet rendered. The tools a system or developer message
     carries are a declaration of their own, {"role": "system", "tools":
@@ -151,7 +153,8 @@ def normalize_messages(messages, *, vision, frames_text_parts=False):
     message's text parts stay apart where `frames_text_parts`, for a
     template that frames each on its own (ChatTemplates.frames_text_parts),
     and are joined into its text otherwise; an assistant's reasoning is
-    always text."""
+    always text, without one `think_separator` at its end, which the
+    template writes after it (ChatFormat.template_think_separator)."""
     if not isinstance(messages, list) or not messages:
         raise APIError(400, "messages must be a non-empty array")
     normalized = []
@@ -200,7 +203,10 @@ def normalize_messages(messages, *, vision, frames_text_parts=False):
             if reasoning is None and isinstance(message.get("reasoning"), str):
                 reasoning = message["reasoning"]
             if reasoning is not None:
-                item["reasoning_content"] = _text_content(reasoning)
+                reasoning = _text_content(reasoning)
+                if think_separator and reasoning.endswith(think_separator):
+                    reasoning = reasoning[: -len(think_separator)]
+                item["reasoning_content"] = reasoning
         if role == "assistant" and message.get("tool_calls") is not None:
             if not isinstance(message["tool_calls"], list):
                 raise APIError(400, "assistant tool_calls must be an array")

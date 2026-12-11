@@ -288,6 +288,13 @@ class ChatFormat:
     # (chat_templates._thinking_end): Qwen's </think> unless a format states
     # its own.
     template_think_close: str = THINK_END
+    # What the chat template writes between a reply's reasoning and its
+    # close, which the model writes itself at its reasoning's end and the
+    # server returns in the reasoning: Gemma 4's line break. A history
+    # message's reasoning renders without one at its end, as the model wrote
+    # it. Empty where the template writes the reasoning as it is sent, or
+    # strips it (Qwen's).
+    template_think_separator: str = ""
     # Whether the generation prompt depends on how the conversation ends, so
     # that no one prompt serves every request: Gemma 4's template opens a new
     # model turn after a user's message but, after a tool result, lets the
@@ -483,5 +490,6 @@ GEMMA4 = ChatFormat(
     turn_openings=("<|turn>user", "<|turn>model"),
     image_pad=None,
     template_think_close="<channel|>",
+    template_think_separator="\n",
     generation_prompt_varies=True,
 )
