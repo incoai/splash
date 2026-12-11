@@ -123,6 +123,16 @@ struct Gemma4Ffn final {
   static void addScaledEmbedding(metal::CommandGraph &graph, const metal::MetalBuffer &tokens,
                                  const EmbeddingWeights &table, const metal::MetalBuffer &output, uint32_t rows,
                                  float scale);
+  // An MTP drafter layer's end (gemma4_mtp_output) of `rows` rows of `width`: (h + rms(ffn) * norm) * scalar, its
+  // norm and scalar bf16, into `output`, which may be h.
+  static void addMtpOutput(metal::CommandGraph &graph, const metal::MetalBuffer &ffn, const metal::MetalBuffer &h,
+                           const NormWeights &norm, const metal::MetalBuffer &scalar, const metal::MetalBuffer &output,
+                           uint32_t rows, uint32_t width);
+  // The first index of the largest of `values` fp32 logits into token[0], through kArgmaxGroups values and indices.
+  static constexpr uint32_t kArgmaxGroups = 256;
+  static void addArgmax(metal::CommandGraph &graph, const metal::MetalBuffer &logits, uint32_t values,
+                        const metal::MetalBuffer &groupValues, const metal::MetalBuffer &groupIndices,
+                        const metal::MetalBuffer &token);
 };
 
 } // namespace splash::ops
