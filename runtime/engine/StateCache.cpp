@@ -162,7 +162,7 @@ void StateCache::publishCompositeState(uint64_t kvBlock,
   if (!state) {  // a draftless pure-attention lane's state holds only its lengths
     throw std::invalid_argument("composite state payload is empty");
   }
-  if (state->residentBytes() != state->bytes())
+  if (!state->resident())
     throw std::invalid_argument("published state must be in RAM");
   if (!kv_.contains(kvBlock)) {
     throw std::invalid_argument("composite state KV block is unknown");
@@ -566,7 +566,7 @@ void StateCache::invalidate(uint64_t kvBlock) noexcept {
 
 void StateCache::adoptDisk(uint64_t kvBlock, std::shared_ptr<const CompositeState> state,
                            uint64_t lastUsed, bool checkpoint) {
-  if (!state || !state->bytes() || state->residentBytes())
+  if (!state || state->resident())
     throw std::invalid_argument("an adopted composite state is a disk copy");
   if (!kv_.contains(kvBlock) || entries_.contains(kvBlock))
     throw std::invalid_argument("adopted composite state has no block of its own");
@@ -594,8 +594,7 @@ void StateCache::promote(uint64_t kvBlock, const CompositeState *source,
                          std::shared_ptr<const CompositeState> state, const KvCache::TailUnits &units) {
   if (!promotable(kvBlock, source))
     return;
-  if (!state || state->bytes() != source->bytes() ||
-      state->residentBytes() != state->bytes())
+  if (!state || state->bytes() != source->bytes() || !state->resident())
     throw std::invalid_argument("invalid promoted state");
   if (state->bytes() > std::numeric_limits<uint64_t>::max() - bytes_)
     throw std::overflow_error("promoted state byte count overflowed");

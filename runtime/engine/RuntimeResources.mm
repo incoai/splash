@@ -174,8 +174,10 @@ void reportDiskTier(const DiskSpace &space, const model::DiskBudget &budget, uin
   line << "; ";
   if (kvSlotBytes)
     line << "KV pages of " << kvSlotBytes / 1024 << " KiB and ";
-  line << "states of " << mebibytes(stateBytes) << " MiB, a state's write staging through "
-       << mebibytes(stateBytes) << " MiB of the memory plan, held while the cache takes writes; --max-cache-disk 0 "
+  const std::string state =
+      stateBytes < kMiB ? std::to_string(stateBytes / 1024) + " KiB" : std::to_string(mebibytes(stateBytes)) + " MiB";
+  line << "states of " << state << ", a state's write staging through " << state
+       << " of the memory plan, held while the cache takes writes; --max-cache-disk 0 "
        << "turns it off.";
   logLine(line.str());
 }
@@ -778,7 +780,9 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   model::CompositeStateLayout stateLayout = config.model.stateLayout;
   stateLayout.target.format = config.stateFormat;
   stateLayout.target.cachedCodes = !config.exactCachedStates;
-  const uint64_t stateBytes = stateLayout.cachedBytes();
+  // A state's slot: a page for a state of no bytes, which the tier keeps as a
+  // resume point beside its KV as any other.
+  const uint64_t stateBytes = stateLayout.slotPayloadBytes();
   const bool automaticDisk = config.cacheDisk.automatic;
   const uint64_t cacheDiskBytes = automaticDisk ? kAutomaticCacheDiskBytes : config.cacheDisk.bytes;
   // A state's write to the disk tier stages through one buffer of a state's
@@ -884,7 +888,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
          .kvSlotBytes = kvSlotBytes,
          .stateSlotBytes = model::SlotFile::slotBytesFor(stateBytes),
          .activeLimitBytes = activeLimitBytes,
-         .cachedStateBytes = stateBytes,
+         .cachedStateBytes = stateLayout.cachedBytes(),
          .groupPages = groupPages,
          .lanes = lanes});
   };

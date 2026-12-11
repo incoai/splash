@@ -154,6 +154,13 @@ struct CompositeStateLayout final {
   [[nodiscard]] constexpr uint64_t cachedBytes() const noexcept {
     return target.cachedCellBytes() + draft.windowBytes();
   }
+  // What a cached state's slot in the SSD cache holds: its bytes, or one host
+  // page of zeros for a state of none (a pure-attention target loaded
+  // without a draft), whose slot and record, as a slot file holds no empty
+  // payload, keep the point it resumes from across evictions and restarts.
+  [[nodiscard]] constexpr uint64_t slotPayloadBytes() const noexcept {
+    return cachedBytes() ? cachedBytes() : kHostPageBytes;
+  }
 
   bool operator==(const CompositeStateLayout &) const = default;
 };
