@@ -3325,7 +3325,9 @@ its own sampling policy and RNG, and a greedy lane takes the argmax path in any
 batch. A batch with a constrained lane runs its cycle as three commands around
 the host mask exchange: the draft, the target forward while the server computes
 each constrained lane's masks, and the selection, in which only the constrained
-lanes read masks. A lane's mask request carries its rows as their tree,
+lanes read masks; a model loaded without a draft (Gemma 4), whose rows the
+host lays out (its anchor and its host chain, a chain the masks walk as any
+row's path), runs the last two alone. A lane's mask request carries its rows as their tree,
 each row's token and its parent row, and the server's grammar walks it depth
 first and only forward, on a copy of the request's committed matcher, each row
 with several children giving each but its last a copy of its own matcher, so

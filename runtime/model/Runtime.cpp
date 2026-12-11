@@ -754,8 +754,7 @@ struct Runtime::Impl {
   // draftOptional), whose steps hold the rows their cycles choose instead.
   std::optional<uint32_t> plainRows;
   // Whether the model was loaded without a draft: its decode cycles are plain
-  // steps, each lane's rows its anchor and its host chain (layOutPlainRows),
-  // and take no constrained lane.
+  // steps, each lane's rows its anchor and its host chain (layOutPlainRows).
   bool noDraft = false;
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
   // Whether a streamed-expert target's cycles plan a draft's block a lane
@@ -3636,13 +3635,19 @@ struct Runtime::Impl {
         : impl_(impl), lanes_(std::move(lanes)),
           items_(items.begin(), items.end()), reads_(std::move(reads)), step_(step),
           count_(std::move(count)), planned_(planned), wake_(std::move(completion)) {
-      submit(draft);
+      // A plain step's rows are the host's (layOutPlainRows): no draft runs,
+      // and its lanes' masks are asked for as its target forward starts.
+      if (drafted_)
+        submit(draft);
       impl_.targetModel->startVerifyReads();
+      if (!drafted_)
+        advance();
     }
 
     void advance() override {
-      if (stage_ == Stage::Draft && command_.ready()) {
-        addTiming(command_.wait());
+      if (stage_ == Stage::Draft && (!drafted_ || command_.ready())) {
+        if (drafted_)
+          addTiming(command_.wait());
         std::array<Request *, kLaneCount> entries{};
         for (uint32_t lane = 0; lane < lanes_.size(); ++lane) {
           DecodeLaneResult &laneResult = lanes_[lane];
@@ -3823,6 +3828,7 @@ struct Runtime::Impl {
     std::shared_ptr<SpilledKvReads> reads_;
     // The cycle's rows (ops::StepRows), which its commands lay out alike.
     ops::StepRows step_;
+    const bool drafted_ = !impl_.plainRows;
     WorkCount count_;
     std::optional<AwakeClock::time_point> planned_;
     CommandWork work_;
@@ -4407,11 +4413,6 @@ Runtime::decodeAsync(const BatchPlan &plan,
   // A plain step runs no draft: the host lays its rows out, and the step is
   // the rows it laid (a floor leaves a lane's chain short of them).
   if (impl_->plainRows) {
-    if (constrained && impl_->noDraft)
-      throw std::invalid_argument("this model runs without a draft, and its decode takes no constrained "
-                                  "(grammar or forced tool call) request");
-    if (constrained)
-      throw std::logic_error("a plain decode step takes no constrained lane");
     step.rows = impl_->layOutPlainRows(entries, std::span(proposals).first(width), std::span(depths).first(width),
                                        step, choice.floor);
   }
@@ -4642,12 +4643,6 @@ Runtime::provideMask(uint64_t requestId, std::span<const uint32_t> words, std::s
       !entry.maskWords.empty()) {
     throw std::logic_error("request is not waiting for a token mask");
   }
-  // A model loaded without a draft decodes in plain steps, which take no
-  // constrained lane (step()): its initial mask ends that request alone
-  // instead of failing the step, and with it the engine.
-  if (impl_->noDraft)
-    return "this model runs without a draft, and its decode takes no constrained "
-           "(grammar or forced tool call) request";
   const uint32_t maskWords = impl_->geometry.maskWords();
   // A verify mask's rows are those its request asked for; an initial mask
   // has one.
