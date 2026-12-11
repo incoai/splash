@@ -949,7 +949,8 @@ class UpstreamTest(unittest.TestCase):
         incomplete = files - {parts[1]}
         with self.assertRaisesRegex(
             models.ModelError,
-            f"the split GGUF Model-Q1_0 is incomplete: {parts[0]}, {parts[2]}",
+            f"the split GGUF Model-Q1_0 is incomplete: missing part 2 of 3; "
+            f"found {parts[0]}, {parts[2]}",
         ):
             upstream.select_gguf(incomplete, None)
         self.assertEqual(
