@@ -12,11 +12,13 @@ namespace splash::model {
 // post_attention_norm; ffn_norm, the dense gate, up and down, post_ffw_norm_1;
 // pre_ffw_norm_2, the router's input scale, the MoE block (readMoeBlock:
 // router, routed experts, expert scales); post_ffw_norm_2; post_ffw_norm;
-// layer_output_scale. The head image holds output_norm, rope_freqs and the
-// logits projection.
+// layer_output_scale. The head image holds output_norm, a GGUF's rope_freqs
+// and the logits projection. An MLX checkpoint's images hold the same
+// sections from its own tensors (Gemma4Target.cpp safetensorsTargetPlan) but
+// rope_freqs, which it does not store: ropeFactors stays empty, and no kernel
+// reads it (the RoPE tables are the layout's).
 Gemma4Weights loadGemma4Weights(metal::MetalBackend &backend, Gemma4Layout layout, const QwenTargetFiles &files) {
-  if (!std::holds_alternative<std::reference_wrapper<GgufTargetLoader>>(files))
-    throw std::invalid_argument("Gemma 4 loads from a GGUF alone");
+  const bool gguf = std::holds_alternative<std::reference_wrapper<GgufTargetLoader>>(files);
   return loadQwenTarget<Gemma4Weights>(
       backend, layout, files, [&](auto &loader, const BlockTargetFormat &format, const MoeExperts &experts) {
         Gemma4Weights result;
@@ -52,7 +54,9 @@ Gemma4Weights loadGemma4Weights(metal::MetalBackend &backend, Gemma4Layout layou
         {
           WeightFile file = loader.head();
           result.finalNorm = format.norm(file, hidden, "final-norm");
-          result.ropeFactors = file.section(uint64_t{layout.fullAttentionRotaryPairs} * kFloat32Bytes, "rope-factors");
+          if (gguf)
+            result.ropeFactors =
+                file.section(uint64_t{layout.fullAttentionRotaryPairs} * kFloat32Bytes, "rope-factors");
           result.logitsProjection = format.projection(file, layout.vocabularySize, hidden, "logits");
           // bf16 logits would round near-ties together (readQwenTargetHead).
           result.logitsProjection.destination = ops::FloatOutput::Float32;

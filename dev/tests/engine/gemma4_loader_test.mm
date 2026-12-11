@@ -5,7 +5,10 @@
 // layers without attn_v, the fused ffn_gate_up_exps split into gate and up
 // rows, ffn_down_exps.scale as the down projection's expert scales, the head's
 // output_norm, rope_freqs and tied token table) and the refusals of its
-// metadata and tensors. Given the QAT Q4_0 GGUF and the gguf-py row fixture
+// metadata and tensors; and a small MLX checkpoint's images (the same
+// sections from mlx-vlm's tensors, each module in its own affine width,
+// router.per_expert_scale as the down projection's expert scales, no
+// rope_freqs, its vision tower and MTP drafter unread). Given the QAT Q4_0 GGUF and the gguf-py row fixture
 // (dev/tests/fixtures/gemma4/rows.txt, dev/tools/gemma4_row_fixture.py), also
 // plans the real file from its header: every one of its tensors read once,
 // their bytes, both layer geometries, and rows read through the plan
@@ -13,13 +16,16 @@
 // dequantization bit for bit (Q4_0's nibble order, Q6_K's, the gate/up split).
 //   gemma4-loader [GGUF ROWS]
 #include "GgufFixtures.hpp"
+#include "TestCheckpoint.hpp"
 #include "model/Gemma4.hpp"
 #include "model/GgufPreparation.hpp"
 #include "model/ModelDescriptor.hpp"
 #include "model/QwenTargetLoader.hpp"
+#include "model/SafetensorsTarget.hpp"
 
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <set>
 #include <sstream>
 #include <type_traits>
@@ -30,34 +36,8 @@ namespace {
 
 constexpr uint32_t kQ4_0 = ggmlType("Q4_0"), kF32 = model::ggml::kF32;
 
-// A gemma4 target small enough to write: 3 layers, layer 2 full; sliding 2 q
-// heads over 1 KV head of 64, full 2 over 1 of 128 (K = V), 16 of its 64
-// RoPE pairs rotated; 4 experts of 64, 2 a token; a dense FFN of 128.
-model::QwenTargetDimensions smallGemma() {
-  model::QwenTargetDimensions g = model::Gemma4Layout{};
-  g.nativeContextTokens = 4096;
-  g.layers = 3;
-  g.hiddenSize = 256;
-  g.vocabularySize = 256;
-  g.attentionQueryHeads = 2;
-  g.attentionKvHeads = 1;
-  g.attentionHeadDimension = 64;
-  g.attentionWidth = 128;
-  g.packedFullWidth = 256;
-  g.rotaryPairs = 32;
-  g.slidingWindow = 128;
-  g.slidingLayers = 0b011;
-  g.fullAttentionQueryHeads = 2;
-  g.fullAttentionKvHeads = 1;
-  g.fullAttentionHeadDimension = 128;
-  g.fullAttentionRotaryPairs = 64;
-  g.fullAttentionRotatedPairs = 16;
-  g.intermediateSize = 128;
-  g.experts = 4;
-  g.expertsPerToken = 2;
-  g.expertIntermediateSize = 64;
-  return g;
-}
+// The small gemma4 target's dimensions (TestCheckpoint.hpp smallGemma4).
+model::QwenTargetDimensions smallGemma() { return splash::test::smallGemma4(); }
 
 // Its metadata as llama.cpp's converter writes a gemma4 GGUF's.
 std::vector<test_gguf::Key> gemmaKeys(const model::QwenTargetDimensions &g) {
@@ -424,6 +404,156 @@ void checkSmallPlan(const std::filesystem::path &directory) {
   }
 }
 
+// The bits of each module of the small MLX checkpoint, in groups of 64, as a
+// mixed-precision conversion keeps them (Jundot/gemma-4-26B-A4B-it-oQ3e-mtp:
+// 3-bit experts, a 4-bit token table, 6- or 8-bit attention and dense FFN): a
+// full layer's q and k of two widths, and layer 1's dense gate and up.
+std::pair<uint32_t, uint32_t> mixedBits(const std::string &module) {
+  if (module.find(".experts.") != std::string::npos) return {3, 64};
+  if (module.ends_with("embed_tokens")) return {4, 64};
+  if (module.ends_with("layers.2.self_attn.k_proj") || module.ends_with("layers.1.mlp.gate_proj") ||
+      module.ends_with("mlp.down_proj"))
+    return {8, 64};
+  return {6, 64};
+}
+
+// A small MLX checkpoint of the same target plans the GGUF plan's sections from mlx-vlm's tensors.
+void checkSmallCheckpoint(const std::filesystem::path &directory) {
+  const model::Gemma4Layout layout = splash::test::smallGemma4();
+  const std::vector<splash::test::SyntheticTensor> tensors = splash::test::gemma4MlxTensors(layout, mixedBits);
+  const auto planOf = [&](const std::string &name, const std::vector<splash::test::SyntheticTensor> &written)
+      -> std::pair<std::vector<model::gguf::Image>, std::string> {
+    splash::test::writeSyntheticShard(directory / name / "model.safetensors", written);
+    // The plan's rows read the checkpoint, which the checks below outlive.
+    static std::vector<std::unique_ptr<model::SafetensorsCheckpoint>> checkpoints;
+    checkpoints.push_back(std::make_unique<model::SafetensorsCheckpoint>(directory / name));
+    try {
+      model::SafetensorsTargetPlan::Images planned = model::safetensorsTargetPlan(layout).images(*checkpoints.back(), {});
+      return {planned.float32Norms ? std::move(planned.images) : std::vector<model::gguf::Image>{}, {}};
+    } catch (const std::exception &error) {
+      return {{}, error.what()};
+    }
+  };
+  const auto [images, error] = planOf("mlx", tensors);
+  check(error.empty() && images.size() == layout.layers + 2,
+        "a small MLX Gemma 4 plans 3 layer images, the head's and the embedding's, its norms F32" +
+            (error.empty() ? std::string() : " (" + error + ")"));
+  if (images.size() != layout.layers + 2) return;
+  const std::string model = "language_model.model.";
+  const auto expected = [&](uint32_t layer, bool v) {
+    const std::string p = model + "layers." + std::to_string(layer) + ".";
+    std::vector<std::string> names{p + "input_layernorm.weight", p + "self_attn.q_proj", p + "self_attn.k_proj"};
+    if (v) names.push_back(p + "self_attn.v_proj");
+    for (const char *name :
+         {"self_attn.q_norm.weight", "self_attn.k_norm.weight", "self_attn.o_proj", "post_attention_layernorm.weight",
+          "pre_feedforward_layernorm.weight", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj",
+          "post_feedforward_layernorm_1.weight", "pre_feedforward_layernorm_2.weight", "router.scale", "router.proj",
+          "experts.switch_glu.gate_proj", "experts.switch_glu.up_proj", "experts.switch_glu.down_proj",
+          "post_feedforward_layernorm_2.weight", "post_feedforward_layernorm.weight", "layer_scalar"})
+      names.push_back(p + name);
+    return names;
+  };
+  check(sectionOrder(images[0]) == expected(0, true),
+        "a sliding layer's sections from mlx-vlm's tensors, in loadGemma4Weights' order");
+  check(sectionOrder(images[2]) == expected(2, false), "a full layer's, without v_proj (K = V)");
+  check(sectionOrder(images[3]) == std::vector<std::string>{model + "norm.weight", model + "embed_tokens"} &&
+            repackOf(images[3], model + "embed_tokens") && copyOf(images[4], model + "embed_tokens") &&
+            images[3].copies.size() == 1,
+        "the head image: norm, then the tied embed_tokens as the logits (no rope_freqs); the embedding its rows");
+  // Each module keeps the format of its own tensors.
+  const auto format = [&](uint32_t image, const std::string &module) {
+    const model::gguf::Repack *repack = repackOf(images[image], model + module);
+    return repack ? repack->format : GGUF_FMT_COUNT;
+  };
+  check(format(2, "layers.2.self_attn.q_proj") == GGUF_FMT_AF6G64 &&
+            format(2, "layers.2.self_attn.k_proj") == GGUF_FMT_AF8G64 &&
+            format(1, "layers.1.mlp.gate_proj") == GGUF_FMT_AF8G64 &&
+            format(1, "layers.1.mlp.up_proj") == GGUF_FMT_AF6G64 &&
+            format(0, "layers.0.experts.switch_glu.gate_proj") == GGUF_FMT_AF3G64 &&
+            format(0, "layers.0.experts.switch_glu.down_proj") == GGUF_FMT_AF3G64 &&
+            format(3, "embed_tokens") == GGUF_FMT_AF4G64,
+        "each module in its own affine width: 6- and 8-bit q|k and gate/up, 3-bit experts, a 4-bit head");
+  const model::gguf::Repack *q = repackOf(images[2], model + "layers.2.self_attn.q_proj"),
+                            *k = repackOf(images[2], model + "layers.2.self_attn.k_proj"),
+                            *gate = repackOf(images[0], model + "layers.0.experts.switch_glu.gate_proj"),
+                            *down = repackOf(images[0], model + "layers.0.experts.switch_glu.down_proj");
+  check(q && k && gate && down && q->rows == 256 && k->rows == 128 && gate->rows == layout.experts * 64 &&
+            gate->columns == 256 && down->rows == layout.experts * 256 && down->columns == 64,
+        "a full layer's q and k of its own geometry; the experts' gate [4 x 64, 256] and down [4 x 256, 64]");
+  // Expert scales: gate and up 1, down router.per_expert_scale.
+  uint32_t unit = 0, perExpert = 0;
+  for (const model::gguf::Fill &fill : images[1].fills) {
+    if (fill.bytes.size() != layout.experts * sizeof(float)) continue;
+    bool ones = true, scales = true;
+    for (uint32_t e = 0; e < layout.experts; ++e) {
+      float value;
+      std::memcpy(&value, fill.bytes.data() + 4 * e, 4);
+      ones &= value == 1.0F;
+      scales &= value == splash::test::gemma4ExpertScale(e);
+    }
+    unit += ones;
+    perExpert += scales;
+  }
+  check(unit == 2 && perExpert == 1, "expert scales: gate and up 1, down router.per_expert_scale's values");
+  const model::gguf::Copy *scalar = copyOf(images[1], model + "layers.1.layer_scalar"),
+                          *routerScale = copyOf(images[1], model + "layers.1.router.scale");
+  check(scalar && scalar->conversion == model::gguf::Conversion::WidenToFloat32 &&
+            scalar->source.rows * scalar->source.rowBytes == 2 && routerScale &&
+            routerScale->conversion == model::gguf::Conversion::WidenToFloat32,
+        "layer_scalar one value and router.scale, bf16 widened to F32 as stored");
+  // Every text tensor is read, and none of the vision tower's, embed_vision's or the MTP drafter's.
+  const std::set<std::string> read = namesRead(images);
+  bool ignored = true, whole = true;
+  for (const splash::test::SyntheticTensor &tensor : tensors) {
+    const bool text = tensor.name.starts_with(model);
+    const std::string module = tensor.name.substr(0, tensor.name.rfind('.'));
+    const bool found = read.contains(tensor.name) || read.contains(module);
+    // The expert scale is read into the plan's values.
+    if (text && !tensor.name.ends_with("router.per_expert_scale")) whole &= found;
+    if (!text) ignored &= !found;
+  }
+  check(whole && ignored, "every language_model.model tensor is read; vision_tower, embed_vision and mtp are not");
+  // Refusals.
+  const auto without = [&](std::string_view suffix) {
+    std::vector<splash::test::SyntheticTensor> rest = tensors;
+    std::erase_if(rest, [&](const splash::test::SyntheticTensor &t) { return t.name.ends_with(suffix); });
+    return rest;
+  };
+  const auto refusal = [&](const std::string &name, std::string_view suffix, std::string_view part) {
+    const std::string message = planOf(name, without(suffix)).second;
+    if (message.find(part) == std::string::npos) std::printf("  refusal: %s\n", message.c_str());
+    return message.find(part) != std::string::npos;
+  };
+  check(refusal("no-scalar", "layers.1.layer_scalar", "layers.1.layer_scalar"),
+        "a checkpoint without a layer's layer_scalar is refused, naming it");
+  check(refusal("no-expert-scale", "layers.0.router.per_expert_scale", "layers.0.router.per_expert_scale"),
+        "one without a layer's router.per_expert_scale is refused, naming it");
+  check(refusal("no-table", "embed_tokens.weight", "no Gemma 4 token table"),
+        "one without mlx-vlm's token table is refused");
+  // A text-only mlx-lm conversion (model.*) is refused, naming the layout.
+  std::vector<splash::test::SyntheticTensor> textOnly = tensors;
+  for (splash::test::SyntheticTensor &tensor : textOnly)
+    if (tensor.name.starts_with(model)) tensor.name.erase(0, std::string_view("language_model.").size());
+  check(planOf("mlx-lm", textOnly).second.find("text-only mlx-lm conversion") != std::string::npos,
+        "a text-only mlx-lm conversion is refused, naming its layout");
+  // The router of a stock `mlx_vlm.convert -q` is 8-bit affine: its native rows, which the fp32-input router kernel
+  // (gguf_float_af8g64_f32_xf32) reads.
+  std::vector<splash::test::SyntheticTensor> quantizedRouter = tensors;
+  std::erase_if(quantizedRouter, [](const splash::test::SyntheticTensor &t) {
+    return t.name.ends_with("layers.0.router.proj.weight");
+  });
+  const std::string router = model + "layers.0.router.proj";
+  const uint64_t groups = layout.hiddenSize / 64;
+  quantizedRouter.push_back({router + ".weight", "U32", {layout.experts, layout.hiddenSize / 4}});
+  quantizedRouter.push_back({router + ".scales", "BF16", {layout.experts, groups}});
+  quantizedRouter.push_back({router + ".biases", "BF16", {layout.experts, groups}});
+  const auto [routerImages, routerError] = planOf("quantized-router", quantizedRouter);
+  const model::gguf::Copy *routerRows = routerImages.empty() ? nullptr : copyOf(routerImages[0], router);
+  check(routerError.empty() && routerRows && routerRows->source.type != model::ggml::kBF16 &&
+            routerRows->source.type != kF32,
+        "an 8-bit affine router.proj is planned as its native rows" + (routerError.empty() ? "" : " (" + routerError + ")"));
+}
+
 // Q4_0's nibble order in the CPU reference the fixture's rows are read
 // through: element j of a block in the low nibble of byte 2 + j, element
 // j + 16 in its high nibble, each d (nibble - 8).
@@ -576,6 +706,7 @@ int main(int argc, char **argv) {
     {
       const splash::test::TemporaryDirectory directory("splash-gemma4-loader");
       guarded("small gemma4 plan", [&] { checkSmallPlan(directory.path()); });
+      guarded("small MLX checkpoint", [&] { checkSmallCheckpoint(directory.path()); });
     }
     if (argc == 3) guarded("QAT Q4_0 GGUF", [&] { checkRealGguf(argv[1], argv[2]); });
     else std::printf("(no GGUF given: the QAT Q4_0 file's checks are skipped)\n");

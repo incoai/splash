@@ -11,6 +11,7 @@
 #include <bit>
 #include <cmath>
 #include <array>
+#include <cstring>
 #include <initializer_list>
 #include <numeric>
 #include <optional>
@@ -576,7 +577,8 @@ private:
   // its sources' gate, up and down rows of their modules' experts
   // (projectionRows), each of a source's column window of its rows (the
   // window of a row pair Inkling 2's release interleaves gate and up in), and
-  // their expert scales (expertScaleValues).
+  // their expert scales (expertScaleValues), each times its source's
+  // expertScale tensor's value for the expert where it names one.
   void sectionExperts(const std::vector<SectionSource> &sources, uint64_t experts, uint64_t width) {
     const uint64_t hidden = geometry_.hiddenSize;
     std::array<gguf::ImageBuilder::ExpertScales, 3> scales;
@@ -595,7 +597,26 @@ private:
       Repack repack = image_.expertPlanes(gguf_format_of(part.type), experts * rows, columns, source.name);
       repack.sources.push_back(std::move(part));
       image_.expertRepack(std::move(repack));
-      scales[projection] = expertScaleValues(source.name, experts);
+      std::vector<float> values = expertScaleValues(source.name, experts);
+      if (!source.expertScale.empty()) {
+        const SourceTensor &tensor = require(source.expertScale, {"F32", "BF16"}, {experts});
+        std::vector<uint8_t> stored(tensor.bytes);
+        tensor.read(0, stored);
+        for (uint64_t expert = 0; expert < experts; ++expert) {
+          float scale;
+          if (tensor.dtype == "F32") {
+            std::memcpy(&scale, &stored[expert * 4], sizeof scale);
+          } else {
+            uint16_t bits;
+            std::memcpy(&bits, &stored[expert * 2], sizeof bits);
+            scale = widenBfloat16(bits);
+          }
+          values[expert] *= scale;
+          if (!std::isfinite(values[expert]))
+            throw WeightStoreError("non-finite expert scale of " + source.expertScale);
+        }
+      }
+      scales[projection] = std::move(values);
     }
     image_.expertScales(experts, scales);
   }
