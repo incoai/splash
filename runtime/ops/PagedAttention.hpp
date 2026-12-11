@@ -49,6 +49,14 @@ inline constexpr uint32_t kAttentionMaximumSplits = SPLASH_ATTENTION_MAXIMUM_SPL
   return (rows + kAttentionTileRows - 1) / kAttentionTileRows;
 }
 
+// The rows of a tile one pass over a sequence's history serves: a tile's,
+// or a part's where a GQA group of `group` query heads at `headDimension`
+// runs its tile in parts (SPLASH_ATTENTION_TILE_PARTS_D), each of which reads
+// the history again.
+[[nodiscard]] constexpr uint32_t attentionPassRows(uint32_t group, uint32_t headDimension) noexcept {
+  return kAttentionTileRows / SPLASH_ATTENTION_TILE_PARTS_D(group, headDimension);
+}
+
 // The most pages a tile reads with a window of windowTokens keys before each
 // row: its keys span windowTokens + kAttentionTileRows tokens, which may
 // straddle a page boundary at either end.

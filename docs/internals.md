@@ -642,7 +642,13 @@ class of steps T falls in (`ops::ExecutionPlans::decodeRowClasses`) plus, for
 each of the step's passes over a thousand tokens of a lane's history, the
 cost k its cycles fit (`model::StepCosts::observeContext`); a lane
 holds at most eight of them unless the lanes' chances give one lane more, and
-sixteen then, which the selector packs in lane order.
+sixteen then, which the selector packs in lane order. A model loaded without
+a draft (`ModelDescriptor::draftOptional`, Gemma 4) runs no selector: its
+lanes' chances are their host chains' alone, the lookup chain's or a thinking
+end's, and the host lays the step's rows out itself
+(`Runtime::Impl::layOutPlainRows`), each lane a chain of its anchor and its
+host chain's first tokens, so a cycle whose lanes propose nothing is a step of
+a row a lane.
 
 A decode step's target forward is the prompt forward (`QwenTarget::addPrefill`
 over a chunk whose `decode` names the step's own buffers,

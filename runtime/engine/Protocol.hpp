@@ -363,7 +363,7 @@ struct DoneEvent {
   // computed, past the cached prefix it started from
   // (engine::EngineEventSink::completed).
   uint32_t deduplicatedTokens = 0;
-  // Its speculative decoding; zero without a draft and for scoring.
+  // Its speculative decoding (host chains alone without a draft); zero for scoring.
   engine::SpeculativeCounts speculation{};
   // A Length end short of the request's logical maximum, at a bound of the
   // engine's own: the SSD cache's quota, or memory a lone lane could not

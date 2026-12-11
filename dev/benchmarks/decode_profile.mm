@@ -37,7 +37,8 @@
 // (RuntimeInstrumentation::skipDraft): no draft, each lane R rows that all
 // hold its anchor, its row a step (R = 1, another engine's plain decode
 // step) or copied down a chain (more, another engine's verify of copied
-// tokens); --step-rows and --lane-rows give way to it. --experts on runs
+// tokens; a model loaded without a draft lays its lookup chain in them
+// first); --step-rows and --lane-rows give way to it. --experts on runs
 // one more cycle a width that copies each MoE visit's selection and prints
 // the mean distinct routed experts a visit. --serving-check on (with
 // --warmups on) begins serving after the start's warmups, as a start that is

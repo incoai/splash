@@ -318,13 +318,13 @@ RuntimeBootstrapReport ServingRuntime::requireWarmup(
       run(RuntimeBootstrapStage::PrefillRowClasses, report.warmup.prefillRowClasses,
           [&] { return modelRuntime.warmupPrefill(rows); });
     const auto &budget = memoryPlan.breakdown();
-    // Startup exercises only widths that fit this budget. This is not a
-    // serving concurrency limit: the engine still admits lanes dynamically.
+    // Startup exercises only widths that fit this budget (every width where a
+    // lane's state takes no bytes, a draftless pure-attention model's). This
+    // is not a concurrency limit: the engine still admits lanes dynamically.
     const uint32_t affordableWidth = static_cast<uint32_t>(std::min<uint64_t>(
         budget.maximumBatchWidth,
-        (budget.dynamicBudgetBytes -
-         uint64_t{kvPool.runwayPages()} * budget.kvPageBytes) /
-            budget.laneStateBytes));
+        (budget.dynamicBudgetBytes - uint64_t{kvPool.runwayPages()} * budget.kvPageBytes) /
+            std::max<uint64_t>(budget.laneStateBytes, 1)));
     for (uint32_t width = 1; width <= budget.maximumBatchWidth; ++width) {
       WarmupStepStatus &status = report.warmup.decodeBatches[width - 1];
       if (width > affordableWidth ||

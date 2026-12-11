@@ -100,7 +100,8 @@ struct DFlashDraftLayout final {
   uint32_t targetLayerCount = 0;
 
   // No draft: a family that may run without one (draftOptional) loaded
-  // from a root without draft/ decodes with plain steps, a row a lane.
+  // from a root without draft/ decodes with plain steps, a lane's rows its
+  // anchor and its host chain.
   [[nodiscard]] constexpr bool absent() const noexcept { return layers == 0; }
   [[nodiscard]] constexpr DraftStateLayout stateLayout() const noexcept {
     return {layers, kvHeads, attentionHeadDimension, hiddenSize};
