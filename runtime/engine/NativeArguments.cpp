@@ -178,6 +178,10 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       result.pleFileCache = value == "on"     ? model::TableFileCache::On
                             : value == "auto" ? model::TableFileCache::Auto
                                               : model::TableFileCache::Off;
+    } else if (option == "--log-reuse-divergence") {
+      if (value != "on" && value != "off")
+        throw UsageError("--log-reuse-divergence requires on or off");
+      result.logReuseDivergence = value == "on";
     } else if (option == "--expert-memory") {
       result.expertMemory = parseStreamedSetting(option, value);
     } else if (option == "--sparse-kv-memory") {

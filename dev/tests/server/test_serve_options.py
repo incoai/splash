@@ -205,6 +205,11 @@ OPTIONS = {
         {"auto": "auto", "on": "on", "off": "off"},
         ("", "AUTO", "ON", "true"),
     ),
+    "--log-reuse-divergence": values(
+        "--log-reuse-divergence",
+        {"off": "off", "on": "on"},
+        ("", "auto", "ON", "true"),
+    ),
     "--expert-memory": values(
         "--expert-memory",
         {
