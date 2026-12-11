@@ -564,6 +564,8 @@ SPLASH_ENTRIES := gguf_repack copy_rows_bf16 \
 	prefill_draft_context_store prefill_draft_context_load \
 	prefill_gdn_prepare_vh32 prefill_gdn_scan_vh32 prefill_gdn_gate_vh32_f32 \
 	prefill_gdn_prepare prefill_gdn_scan prefill_gdn_gate_f32 verify_gdn_fold verify_gdn_fold_exact \
+	verify_gdn_fold_vh32 verify_gdn_fold_exact_vh32 \
+	verify_gdn_fold_vh64 verify_gdn_fold_exact_vh64 \
 	moe_expert_gguf_m32_gate_up moe_expert_gguf_m32_down moe_expert_load \
 	moe_expert_gguf_m8_gate_up moe_expert_gguf_m8_down \
 	moe_expert_gguf_m32_down_s0 moe_expert_gguf_m32_gate_up_s0_softcap4_25 \
@@ -1188,6 +1190,14 @@ prefill_gdn_gate_f32_DEFS := -DVH=48u -DCONV=10240u -DPW=16640u
 verify_gdn_fold_SRC := gdn_fold
 verify_gdn_fold_exact_SRC := gdn_fold
 verify_gdn_fold_exact_DEFS := -DEXACT
+verify_gdn_fold_vh32_SRC := gdn_fold
+verify_gdn_fold_vh32_DEFS := -DVH=32u -DCONV=8192u
+verify_gdn_fold_exact_vh32_SRC := gdn_fold
+verify_gdn_fold_exact_vh32_DEFS := -DVH=32u -DCONV=8192u -DEXACT
+verify_gdn_fold_vh64_SRC := gdn_fold
+verify_gdn_fold_vh64_DEFS := -DVH=64u -DCONV=12288u
+verify_gdn_fold_exact_vh64_SRC := gdn_fold
+verify_gdn_fold_exact_vh64_DEFS := -DVH=64u -DCONV=12288u -DEXACT
 moe_expert_gguf_m32_gate_up_SRC := moe_expert_gguf_gate_up
 moe_expert_gguf_m32_down_SRC := moe_expert_gguf_down
 moe_expert_gguf_m8_gate_up_SRC := moe_expert_gguf_gate_up

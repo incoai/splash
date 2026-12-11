@@ -15,20 +15,25 @@
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
+#ifndef VH
+#define VH 48u
+#endif
+#ifndef CONV
+#define CONV 10240u
+#endif
 #define KEYHEADS 16u
-#define VALUEHEADS 48u
+#define VALUEHEADS VH
 #define HEADDIM 128u
-#define CONVDIM 10240u
+#define CONVDIM CONV
 #define ROWS 16u
 #define CARRIED 3u
-#define HEADSPERKEY 3u
-#define KEYW 2048u
-#define KVW 8192u
-#define GROUPS 4u
+#define HEADSPERKEY (VALUEHEADS / KEYHEADS)
+#define KEYW (KEYHEADS * HEADDIM)
+#define KVW (KEYW + VALUEHEADS * HEADDIM)
+#define GROUPS (HEADDIM / 32u)
 #define SIMDS 8u
-#define PASSES 2u
+#define PASSES (ROWS / SIMDS)
 #define RIF 2u
-#define CODECBLK 32u
 
 #define TAPE_KV_OFF (ROWS * CONVDIM * 2u)
 #define TAPE_DECAY_OFF (TAPE_KV_OFF + ROWS * KVW * 2u)
@@ -39,8 +44,9 @@ layout(set = 0, binding = 0, std430) readonly buffer State { uint16_t e[]; } sta
 layout(set = 0, binding = 1, std430) buffer Fold { uint16_t e[]; } fold;
 layout(set = 0, binding = 2, std430) buffer Tape { uint16_t e[]; } tape;
 layout(set = 0, binding = 3, std430) readonly buffer Retained { uint e[]; } retained;
-// GDNFoldParams, as in metal/abi/GDN.h.
-layout(set = 0, binding = 4, std430) readonly buffer Params {
+// GDNFoldParams, as in metal/abi/GDN.h, bound as the submit's bytes
+// payload (a uniform block, as in every kernel the engine dispatches).
+layout(set = 0, binding = 4, std140) uniform Params {
   uint64_t conv_layer_bytes;
   uint64_t recurrent_layer_bytes;
   uint64_t convolution_state_bytes;
@@ -132,7 +138,6 @@ void main() {
   // history after `rows` consumed, written to the cached cell.
   if (sgroup < CARRIED) {
     const uint source = rows + sgroup;
-    const uint prow = path != 0u ? pathRow(path, source - CARRIED) : source - CARRIED;
     const uint convIn = uint((uint64_t(layer) * params.conv_layer_bytes) >> 1u);
     const uint base =
         uint((uint64_t(layer) * params.conv_layer_bytes + uint64_t(sgroup) * CONVDIM * 2u) >> 1u);
@@ -142,9 +147,17 @@ void main() {
                            : i == 1u ? q_channel + 32u * g
                                      : KEYW + q_channel + 32u * g;
         if (i > 0u && !shared_writer) continue;
-        const float v = source < CARRIED
-            ? bf16(state.e[convIn + source * CONVDIM + channel])
-            : bf16(tape.e[tapeU16(stepTape, 0u, prow * CONVDIM + channel)]);
+        // source - CARRIED only stands where the tape read does: for the
+        // carried rows the state holds (source < CARRIED) it wraps below
+        // zero, and pathRow would walk a wrapped depth billions deep.
+        float v;
+        if (source < CARRIED) {
+          v = bf16(state.e[convIn + source * CONVDIM + channel]);
+        } else {
+          const uint prow =
+              path != 0u ? pathRow(path, source - CARRIED) : source - CARRIED;
+          v = bf16(tape.e[tapeU16(stepTape, 0u, prow * CONVDIM + channel)]);
+        }
         fold.e[base + channel] = bf16w(v);
       }
     }

@@ -1015,8 +1015,7 @@ int checkVulkanGdn(int argc, char **argv) {
   }
   metal::MetalBuffer foldB =
       backend.allocateBuffer(size_t(foldCellU16) * 2, metal::BufferStorage::Shared, "vulkan-gdn"),
-                       retainedB = buffer(&retainedPath, 4, "vulkan-gdn"),
-                       foldPrmB = buffer(&foldParams, sizeof(foldParams), "vulkan-gdn");
+                       retainedB = buffer(&retainedPath, 4, "vulkan-gdn");
   {
     uint16_t *init = static_cast<uint16_t *>(foldB.contents());
     for (uint32_t i = 0; i < foldCellU16; ++i) init[i] = 0x7777;
@@ -1026,8 +1025,8 @@ int checkVulkanGdn(int argc, char **argv) {
   foldPass.buffers = {{.index = 0, .buffer = nxtB},
                       {.index = 1, .buffer = foldB},
                       {.index = 2, .buffer = tapeB},
-                      {.index = 3, .buffer = retainedB},
-                      {.index = 4, .buffer = foldPrmB}};
+                      {.index = 3, .buffer = retainedB}};
+  foldPass.bytes = {{.index = 4, .data = &foldParams, .sizeBytes = sizeof(foldParams)}};
   foldPass.threadgroups = metal::DispatchSize{ValueHeads, 1, 1};
   foldPass.threadsPerThreadgroup = metal::DispatchSize{256, 1, 1};
   const metal::CommandTiming foldTiming = backend.submit(foldPass);
