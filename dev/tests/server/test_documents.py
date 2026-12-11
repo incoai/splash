@@ -204,10 +204,12 @@ class DocumentTests(unittest.TestCase):
         self.assertTrue(results[1][1]["image_url"]["url"].startswith("data:image/png"))
         self.assertIn("ALPHA 42", render_pdf()[0]["text"])
 
-    def test_small_pdf_uses_native_page_limit_instead_of_twenty_pages(self):
+    def test_small_pdf_renders_up_to_its_page_limit_instead_of_twenty_pages(self):
         from server.protocol import MAX_IMAGE_SPANS
 
-        self.assertEqual(documents.MAX_PAGES, MAX_IMAGE_SPANS)
+        # A PDF's pages are images of the native request, which holds more.
+        self.assertEqual(documents.MAX_PAGES, 64)
+        self.assertLess(documents.MAX_PAGES, MAX_IMAGE_SPANS)
         for pages in (21, documents.MAX_PAGES):
             with self.subTest(pages=pages):
                 parts = render_pdf(pdf_bytes(pages=pages, width=64, height=64))

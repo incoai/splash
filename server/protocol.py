@@ -47,7 +47,10 @@ NO_PARENT = 0xFFFFFFFF
 # The most words of a mask response's forced tokens: a row and a token for as
 # many tokens as a request simulates, after each of its rows.
 MAX_FORCED_WORDS = 2 * (MAX_SIMULATION_TOKENS + 1) * MAX_SIMULATION_TOKENS
-MAX_IMAGE_SPANS = 64
+# A request's images, PDF pages included. A sanity bound on a frame's spans:
+# what images cost is bounded as they are prepared, by the context, the
+# frame's bytes and the request's image budget (frontend, images.py).
+MAX_IMAGE_SPANS = 1024
 MAX_MASK_WORDS = 1 << 20
 
 _MAGIC = b"SPLH"
