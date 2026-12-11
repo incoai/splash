@@ -847,6 +847,19 @@ SERVE_OPTIONS = (
         engine=EngineArgument("--cache-history-spacing"),
     ),
     ServeOption(
+        "--log-reuse-divergence",
+        "cache",
+        dict(
+            choices=("on", "off"),
+            default="off",
+            help="log, for each request whose prompt parts from the cached "
+            "KV before its end, where it parts and up to 8 token ids of the "
+            "cached block and of the prompt from there: ids only, never text "
+            "(default: off)",
+        ),
+        engine=EngineArgument("--log-reuse-divergence"),
+    ),
+    ServeOption(
         "--persistent-cache",
         "cache",
         dict(

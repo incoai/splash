@@ -203,6 +203,11 @@ OPTIONS = {
     "--ple-file-cache": values(
         "--ple-file-cache", {"off": "off", "on": "on"}, ("", "auto", "ON", "true")
     ),
+    "--log-reuse-divergence": values(
+        "--log-reuse-divergence",
+        {"off": "off", "on": "on"},
+        ("", "auto", "ON", "true"),
+    ),
     "--expert-memory": values(
         "--expert-memory",
         {

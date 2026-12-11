@@ -209,6 +209,8 @@ void testServerCommandLines(const char *path) {
       {"mtp_precision_bf16", [](NativeArguments &read) { read.mtpBfloat16 = true; }},
       {"mtp_precision_default", [](NativeArguments &read) { read.mtpBfloat16 = false; }},
       {"mtp_keep_list", [](NativeArguments &read) { read.mtpKeepList = "/srv/keep.txt"; }},
+      {"log_reuse_divergence", [](NativeArguments &read) { read.logReuseDivergence = true; }},
+      {"log_reuse_divergence_default", [](NativeArguments &read) { read.logReuseDivergence = false; }},
   };
   // Every field but the model inspected from the directory, whose RoPE
   // scaling MAX_CONTEXT sets.
@@ -234,7 +236,8 @@ void testServerCommandLines(const char *path) {
            read.kvSpillAlways == meant.kvSpillAlways &&
            read.verifyRows == meant.verifyRows && read.int8Activations == meant.int8Activations &&
            read.weights == meant.weights && read.lanes == meant.lanes && read.mtpDepth == meant.mtpDepth &&
-           read.mtpBfloat16 == meant.mtpBfloat16 && read.mtpKeepList == meant.mtpKeepList;
+           read.mtpBfloat16 == meant.mtpBfloat16 && read.mtpKeepList == meant.mtpKeepList &&
+           read.logReuseDivergence == meant.logReuseDivergence;
   };
   const auto golden = readGolden(path);
   require(golden.size() == changes.size(),
@@ -341,6 +344,8 @@ void testRefusals() {
     refuses({"auto", "auto", "--ple-memory", size}, "--ple-memory requires a positive byte count, auto or off");
   for (const char *value : {"auto", "ON", "1", ""})
     refuses({"auto", "auto", "--ple-file-cache", value}, "--ple-file-cache requires on or off");
+  for (const char *value : {"auto", "ON", "1", ""})
+    refuses({"auto", "auto", "--log-reuse-divergence", value}, "--log-reuse-divergence requires on or off");
   for (const char *size : {"0", "16G", "Auto", ""})
     refuses({"auto", "auto", "--expert-memory", size},
             "--expert-memory requires a positive byte count, auto or off");

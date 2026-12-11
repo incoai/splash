@@ -465,8 +465,10 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # --mtp-keep-list, the file of the tokens the drafter's head holds alone
 # (RuntimeResourcesConfig::mtpKeepList). 35,645 adds 2 for a reply's states of
 # no bytes, each page's kept, so a follow-up that renders the reply back in
-# part resumes where it leaves it.
-ENGINE_LINE_BUDGET = 35_645
+# part resumes where it leaves it. 35,706 adds 61 for --log-reuse-divergence,
+# off unless given, which logs the token ids on both sides of where a prompt
+# parts from the cached KV (Cache::divergence).
+ENGINE_LINE_BUDGET = 35_706
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

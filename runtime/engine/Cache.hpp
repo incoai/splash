@@ -56,6 +56,17 @@ struct CacheLookup final {
   }
 };
 
+// Where a prompt's KV match ends before its last page (Cache::divergence):
+// the first page no block matches, the token it parts from the cached block
+// that shares most of that page with it, and that block's tokens from there.
+// Without a matched page before it there is no single cached side to read,
+// and `cached` stays empty.
+struct CacheDivergence final {
+  uint32_t page = 0;
+  uint32_t position = 0;
+  std::vector<uint32_t> cached;
+};
+
 class Cache;
 
 // A scheduling probe of one prompt: refresh() and lookup() take the same
@@ -776,6 +787,10 @@ public:
       std::span<const uint32_t> prompt,
       PromptIdentity identity,
       const CacheProbe *probe = nullptr);
+  // Where the prompt's match ends, none where it reaches the last page a
+  // lookup matches (it leaves one token to compute).
+  [[nodiscard]] std::optional<CacheDivergence> divergence(std::span<const uint32_t> prompt,
+                                                          PromptIdentity identity) const;
   void recordLookup(const CacheLookup &lookup);
   // Gives a state the lookup restored from disk the RAM copy `copy` takes
   // (StateRestore::snapshot, in a claim of the request), asked only while

@@ -6,6 +6,7 @@
 #include "TestExecutor.hpp"
 #include "TestKvPool.hpp"
 #include "TestRegistry.hpp"
+#include "TestStderr.hpp"
 #include "engine/Engine.hpp"
 
 #include <algorithm>
@@ -869,6 +870,37 @@ void testLengthReplyStatesResumeWhereTheReplyIsLeft() {
   };
   require(nextStart(true) == 160, "the next turn did not resume at the last page it shares with the reply");
   require(nextStart(false) == 64, "a reply's states with bytes did not roll");
+}
+
+// --log-reuse-divergence on: a prompt that differs from a cached one in one
+// token (at 100, of its fourth page) logs that token, the cached block's ids
+// and the prompt's from there, and the KV end the start reports (96).
+void testReuseDivergenceIsLogged() {
+  test::HarnessOptions options{.pages = 64};
+  options.engine.logReuseDivergence = true;
+  test::EngineHarness h(options);
+  double now = 1;
+  std::vector<uint32_t> prompt(200);
+  std::iota(prompt.begin(), prompt.end(), 1);
+  h.engine.submit(conversationTurn(1, prompt, 1));
+  tickUntil(h, now, [&] { return idle(h.engine); }, "the first request did not complete");
+  prompt[100] = 9999;
+  const std::string log = test::capturedStderr([&] {
+    h.engine.submit(conversationTurn(2, prompt, 1));
+    tickUntil(h, now, [&] { return idle(h.engine); }, "the second request did not complete");
+  });
+  const engine::StartFound &found = h.events.startsFound.at(1);
+  const std::string expected = "Reuse divergence · request 2 · cached " + std::to_string(found.matchedPromptTokens) +
+                               " · KV 96 · page 3 · token 100 · cached ids 101 102 103 104 105 106 107 108 · "
+                               "prompt ids 9999 102 103 104 105 106 107 108";
+  require(log.find(expected) != std::string::npos, "the divergence was not logged as expected: " + log);
+  // The start's own report: its KV ends at 96, past the state it resumed
+  // from by the tokens it reports.
+  require(found.prefixTokens == 96 && found.reuseEnd == ReuseEnd::KvWithoutState &&
+              found.matchedPromptTokens + found.reuseEndTokens == 96,
+          "the start reported another end of its reuse than the log (KV " + std::to_string(found.prefixTokens) +
+              ", resumed " + std::to_string(found.matchedPromptTokens) + ", end " +
+              std::to_string(static_cast<int>(found.reuseEnd)) + " by " + std::to_string(found.reuseEndTokens) + ")");
 }
 
 // Three longer lanes fill the others, so a Foreground arrival takes the
@@ -3494,6 +3526,7 @@ std::span<const test::TestCase> requestsTests() {
       {"testReplyStateResumesTheNextTurn", testReplyStateResumesTheNextTurn},
       {"testReplyStatesFollowSpeculativeCycles", testReplyStatesFollowSpeculativeCycles},
       {"testLengthReplyStatesResumeWhereTheReplyIsLeft", testLengthReplyStatesResumeWhereTheReplyIsLeft},
+      {"testReuseDivergenceIsLogged", testReuseDivergenceIsLogged},
       {"testPreemptedReplyKeepsItsDeepestState", testPreemptedReplyKeepsItsDeepestState},
       {"testPreemptedReplyCheckpointIsDropped", testPreemptedReplyCheckpointIsDropped},
       {"testALongPreemptedReplyKeepsItsNewestState", testALongPreemptedReplyKeepsItsNewestState},

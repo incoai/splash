@@ -1,5 +1,6 @@
 #include "engine/Engine.hpp"
 #include "AwakeClock.hpp"
+#include "StderrLine.hpp"
 #include "Supervision.hpp"
 #include "engine/EngineAllocate.hpp"
 
@@ -1222,6 +1223,18 @@ void Engine::completeAdmission(Request &active, CacheLookup &lookup,
   events_.started(active.request.id,
                   {resumeBoundary, lookup.kvBoundary, source, lookup.lostState, reuseEnd, reuseEndTokens},
                   *active.lane);
+  if (config_.logReuseDivergence)
+    if (const auto parted = cache_.divergence(active.exactTokens, promptIdentity(active.request))) {
+      const auto ids = [](std::span<const uint32_t> tokens) {
+        std::string text;
+        for (const uint32_t token : tokens.first(std::min<size_t>(tokens.size(), 8)))
+          text += ' ' + std::to_string(token);
+        return text.empty() ? std::string(" none") : text;
+      };
+      logLine("Reuse divergence · request ", active.request.id, " · cached ", resumeBoundary, " · KV ",
+              lookup.kvBoundary, " · page ", parted->page, " · token ", parted->position, " · cached ids",
+              ids(parted->cached), " · prompt ids", ids(std::span(active.exactTokens).subspan(parted->position)));
+    }
   if (active.request.returnProgress) {
     active.reportedPromptTokens = resumeBoundary;
     events_.promptProgress(active.request.id, resumeBoundary);

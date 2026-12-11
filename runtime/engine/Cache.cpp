@@ -402,6 +402,29 @@ CacheLookup Cache::lookup(std::span<const uint32_t> prompt,
   return result;
 }
 
+std::optional<CacheDivergence> Cache::divergence(std::span<const uint32_t> prompt, PromptIdentity identity) const {
+  std::vector<uint64_t> blocks;
+  static_cast<void>(extendMatch(blocks, prompt, identity));
+  if (prompt.empty() || blocks.size() == (prompt.size() - 1) / KvCache::pageTokens)
+    return std::nullopt;
+  const auto page = static_cast<uint32_t>(blocks.size());
+  CacheDivergence result{page, page * KvCache::pageTokens, {}};
+  if (blocks.empty())
+    return result;
+  const std::span<const uint32_t> rest = prompt.subspan(result.position);
+  size_t shared = 0;
+  for (const uint64_t child : kv_.children(blocks.back())) {
+    const std::span<const uint32_t> tokens = kv_.key(child).tokens;
+    const auto same = static_cast<size_t>(std::ranges::mismatch(tokens, rest).in1 - tokens.begin());
+    if (result.cached.empty() || same > shared) {
+      shared = same;
+      result.cached.assign(tokens.begin() + static_cast<std::ptrdiff_t>(same), tokens.end());
+    }
+  }
+  result.position += static_cast<uint32_t>(shared);
+  return result;
+}
+
 void Cache::recordLookup(const CacheLookup &result) {
   lookup_.kvHitTokens += result.kvBoundary;
   if (result.state && !result.state->state()->resident())

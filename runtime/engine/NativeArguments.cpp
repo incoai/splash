@@ -176,6 +176,10 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       if (value != "on" && value != "off")
         throw UsageError("--ple-file-cache requires on or off");
       result.pleFileCache = value == "on";
+    } else if (option == "--log-reuse-divergence") {
+      if (value != "on" && value != "off")
+        throw UsageError("--log-reuse-divergence requires on or off");
+      result.logReuseDivergence = value == "on";
     } else if (option == "--expert-memory") {
       result.expertMemory = parseStreamedSetting(option, value);
     } else if (option == "--sparse-kv-memory") {
