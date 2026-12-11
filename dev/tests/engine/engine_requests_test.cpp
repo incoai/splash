@@ -2049,11 +2049,10 @@ void testOneRequestPublishesJunctionAndLatestReplayState() {
           "one request did not retain both sparse composite states");
 }
 
-// A junction costs a cached state, its capture and a draft window of
-// draft context, so it is planned only where it saves a later request at
-// least a draft window of prefill: at a branch point that far past the state
-// the request resumes from.
-void testLazyJunctionNeedsADraftWindowOfGain() {
+// A junction costs a cached state, its capture and at most its gain in
+// draft-context rows, so it is planned only where it saves a later request at
+// least kMinimumJunctionGain (256 tokens) past the resumed state.
+void testLazyJunctionNeedsMinimumTokenGain() {
   test::EngineHarness h({.pages = 256, .shape = [](Executor &shape) { shape.maximumLanes = 1; }});
   Executor &executor = h.model;
   Events &events = h.events;
@@ -2095,6 +2094,168 @@ void testLazyJunctionNeedsADraftWindowOfGain() {
                            }) &&
               engine.snapshot().junctionMaterializations == 1,
           "a branch point 96 tokens past the resumed state planned a junction");
+}
+
+// Sibling prompts sharing 256, 512, 1024, or 1920 tokens past a head state
+// materialize a lazy junction on the first sibling and reuse it on subsequent
+// siblings, preserving DFlash2 draft-window continuation across both turns.
+void testShortPrefixJunctionPlansAndReusesPastHead() {
+  constexpr uint32_t kHead = 64;
+  for (const uint32_t gain : {256U, 512U, 1024U, 1920U}) {
+    const uint32_t sharedLen = kHead + gain;
+    test::EngineHarness h({.pages = 256, .shape = [](Executor &shape) { shape.maximumLanes = 1; }});
+    Executor &executor = h.model;
+    Events &events = h.events;
+    engine::Engine &engine = h.engine;
+    const auto sibling = [&](uint64_t id, uint32_t seed) {
+      std::vector<uint32_t> prompt(sharedLen + 82);
+      std::iota(prompt.begin(), prompt.begin() + sharedLen, 1);
+      std::iota(prompt.begin() + sharedLen, prompt.end(), seed);
+      EngineRequest value = request(id, std::move(prompt));
+      value.headTokens = kHead;
+      value.generationPromptTokens = 5;
+      return value;
+    };
+
+    engine.submit(sibling(1, 10'000));
+    h.runUntilIdle();
+    require(events.starts.back() == 0, "seed prompt did not start cold");
+    const uint64_t junctionsAfterSeed = engine.snapshot().junctionMaterializations;
+    require(junctionsAfterSeed == 1, "seed prompt did not publish its head state");
+
+    engine.submit(sibling(2, 20'000));
+    h.runUntilIdle();
+    const DraftContextPlan &plan2 = executor.plans.at(2);
+    require(events.starts.back() == kHead,
+            "first sibling did not resume from the head state");
+    require(engine.snapshot().junctionMaterializations == junctionsAfterSeed + 1,
+            "first sibling did not materialize a short-prefix junction at gain " +
+                std::to_string(gain));
+    require(plan2.restoresDraftState && plan2.captureSpans.size() == 1 &&
+                plan2.captureSpans[0].begin == kHead &&
+                plan2.captureSpans[0].end == sharedLen + 82 &&
+                !plan2.captureSpans[0].resetDraftState,
+            "short-prefix junction broke draft-state continuation on sibling 2");
+
+    const uint32_t prefillBefore = executor.prefillRows;
+    engine.submit(sibling(3, 30'000));
+    h.runUntilIdle();
+    const DraftContextPlan &plan3 = executor.plans.at(3);
+    require(events.starts.back() == sharedLen,
+            "subsequent sibling did not reuse the short-prefix junction at gain " +
+                std::to_string(gain));
+    require(executor.prefillRows == prefillBefore + 82,
+            "subsequent sibling recomputed tokens covered by the short-prefix junction");
+    require(plan3.restoresDraftState && plan3.captureSpans.size() == 1 &&
+                plan3.captureSpans[0].begin == sharedLen &&
+                !plan3.captureSpans[0].resetDraftState,
+            "resuming from a short-prefix junction broke draft-state continuation");
+    require(engine.snapshot().junctionMaterializations == junctionsAfterSeed + 1,
+            "reusing the short-prefix junction materialized a second junction");
+  }
+}
+
+// Branch points below the 256-token floor past the resumed state do not spam
+// junction states.
+void testShortPrefixJunctionIgnoresGapsBelowFloor() {
+  constexpr uint32_t kHead = 64;
+  for (const uint32_t gap : {32U, 96U, 224U}) {
+    const uint32_t sharedLen = kHead + gap;
+    test::EngineHarness h({.pages = 128, .shape = [](Executor &shape) { shape.maximumLanes = 1; }});
+    Executor &executor = h.model;
+    Events &events = h.events;
+    engine::Engine &engine = h.engine;
+    const auto sibling = [&](uint64_t id, uint32_t seed) {
+      std::vector<uint32_t> prompt(sharedLen + 96);
+      std::iota(prompt.begin(), prompt.begin() + sharedLen, 1);
+      std::iota(prompt.begin() + sharedLen, prompt.end(), seed);
+      EngineRequest value = request(id, std::move(prompt));
+      value.headTokens = kHead;
+      value.generationPromptTokens = 5;
+      return value;
+    };
+
+    engine.submit(sibling(1, 10'000));
+    h.runUntilIdle();
+    const uint64_t junctionsAfterSeed = engine.snapshot().junctionMaterializations;
+    engine.submit(sibling(2, 20'000));
+    h.runUntilIdle();
+    const auto &boundaries = executor.plans.at(2).boundaries;
+    require(events.starts.back() == kHead &&
+                std::none_of(boundaries.begin(), boundaries.end(),
+                             [&](const DraftBoundaryPlan &boundary) {
+                               return boundary.boundary == sharedLen;
+                             }) &&
+                engine.snapshot().junctionMaterializations == junctionsAfterSeed,
+            "a branch point " + std::to_string(gap) +
+                " tokens past the head planned a junction below the floor");
+    engine.submit(sibling(3, 30'000));
+    h.runUntilIdle();
+    require(events.starts.back() == kHead &&
+                engine.snapshot().junctionMaterializations == junctionsAfterSeed,
+            "subsequent sibling below the floor materialized a junction");
+  }
+}
+
+// Under a tight governed memory budget, many short-prefix junctions stay
+// bounded by LRU eviction without failing requests, and each group's newest
+// junction stays reusable.
+void testManyShortJunctionsStayBoundedUnderStateMemoryPressure() {
+  constexpr uint32_t kHead = 64;
+  constexpr uint32_t kGain = 512;
+  constexpr uint32_t kShared = kHead + kGain;
+  constexpr uint64_t kLimitBytes = 1024;
+  test::EngineHarness h({.pages = 1024,
+                         .pageBytes = 16,
+                         .extentPages = 4,
+                         .memory = test::FakeMemory::Config{},
+                         .limits = {.limitBytes = kLimitBytes},
+                         .shape = [](Executor &shape) { shape.maximumLanes = 1; }});
+  Events &events = h.events;
+  engine::Engine &engine = h.engine;
+
+  uint64_t nextId = 1;
+  uint32_t maxObservedEntries = 0;
+  for (uint32_t group = 0; group < 12; ++group) {
+    const auto sibling = [&](uint32_t turn) {
+      std::vector<uint32_t> prompt(kShared + 82);
+      // Distinct group prefix past the shared 64-token head.
+      std::iota(prompt.begin(), prompt.begin() + kHead, 1);
+      for (uint32_t i = kHead; i < kShared; ++i)
+        prompt[i] = 100'000 + group * 1000 + i;
+      for (uint32_t i = kShared; i < prompt.size(); ++i)
+        prompt[i] = 500'000 + group * 1000 + turn * 200 + i;
+      EngineRequest value = request(nextId++, std::move(prompt));
+      value.headTokens = kHead;
+      value.generationPromptTokens = 5;
+      return value;
+    };
+    engine.submit(sibling(0));
+    h.runUntilIdle();
+    engine.submit(sibling(1));
+    h.runUntilIdle();
+    engine.submit(sibling(2));
+    h.runUntilIdle();
+    const auto snap = engine.snapshot();
+    require(events.starts.back() == kShared,
+            "group " + std::to_string(group) + ": newest short-prefix junction was not reused (start=" +
+                std::to_string(events.starts.back()) +
+                ", junctions=" + std::to_string(snap.junctionMaterializations) +
+                ", failures=" + std::to_string(snap.junctionMaterializationFailures) +
+                ", entries=" + std::to_string(snap.resources.stateCache.entries) +
+                ", evictions=" + std::to_string(snap.resources.stateCache.evictions) + ")");
+    maxObservedEntries = std::max(maxObservedEntries, snap.resources.stateCache.entries);
+    require(h.memory->total() <= kLimitBytes,
+            "short-prefix junctions exceeded the governed memory limit");
+  }
+  const auto snapshot = engine.snapshot();
+  require(snapshot.failed == 0 && snapshot.completed == 36,
+          "short-prefix junctions failed requests under tight memory");
+  require(maxObservedEntries * test::State().bytes() < kLimitBytes,
+          "cached states were not bounded below the governed memory limit");
+  require(snapshot.resources.stateCache.evictions > 0 &&
+              snapshot.junctionMaterializations >= 12,
+          "short-prefix junctions were not bounded by LRU state eviction");
 }
 
 // Buffers refused for the latest replay state come from recycling the least
@@ -3511,7 +3672,11 @@ std::span<const test::TestCase> requestsTests() {
       {"testSharedPrefillBoundaryStopsAtTheFirstDifferentImage",
        testSharedPrefillBoundaryStopsAtTheFirstDifferentImage},
       {"testOneRequestPublishesJunctionAndLatestReplayState", testOneRequestPublishesJunctionAndLatestReplayState},
-      {"testLazyJunctionNeedsADraftWindowOfGain", testLazyJunctionNeedsADraftWindowOfGain},
+      {"testLazyJunctionNeedsMinimumTokenGain", testLazyJunctionNeedsMinimumTokenGain},
+      {"testShortPrefixJunctionPlansAndReusesPastHead", testShortPrefixJunctionPlansAndReusesPastHead},
+      {"testShortPrefixJunctionIgnoresGapsBelowFloor", testShortPrefixJunctionIgnoresGapsBelowFloor},
+      {"testManyShortJunctionsStayBoundedUnderStateMemoryPressure",
+       testManyShortJunctionsStayBoundedUnderStateMemoryPressure},
       {"testLatestReplayDenialRecyclesOlderStateNotTheJunction",
        testLatestReplayDenialRecyclesOlderStateNotTheJunction},
       {"testCancellationAfterJunctionDiscardsLaterState", testCancellationAfterJunctionDiscardsLaterState},

@@ -299,6 +299,70 @@ void testRestoresDraftStateFlag() {
     require(!plan.restoresDraftState, "cold plan claimed a restored draft ring");
 }
 
+void testShortPrefixJunctionPreservesDraftWindowInvariants() {
+  constexpr uint32_t kHead = 64;
+  constexpr uint32_t kWindow = model::ExecutionLimits::draftContextTokens;
+  // Short-prefix junctions (< draftContextTokens past the resumed head state)
+  // continue the restored draft ring: for short prompts (< 2048 past head) they
+  // add zero extra draft-context rows, and for long prompts they capture only
+  // the junction gain before resetting for later checkpoints.
+  for (const uint32_t gain : {256U, 512U, 1024U, 1920U}) {
+    const uint32_t junction = kHead + gain;
+    const uint32_t replay = junction + 64;
+    const uint32_t end = replay + 18;
+    const auto withJunction = cachedPlan(kHead, end, {junction, replay});
+    const auto withoutJunction = cachedPlan(kHead, end, {replay});
+    require(withJunction.restoresDraftState,
+            "short-prefix junction skipped restoring the head draft state");
+    require(withJunction.captureSpans.size() == 1 &&
+                withJunction.captureSpans[0].begin == kHead &&
+                withJunction.captureSpans[0].end == end &&
+                !withJunction.captureSpans[0].resetDraftState,
+            "short-prefix junction did not merge into one continuation span");
+    require(draftContextRows(withJunction) == draftContextRows(withoutJunction),
+            "short-prefix junction added extra draft-context rows on a 2K prompt");
+
+    // Long prompt with a short-prefix junction followed by rolling checkpoints.
+    const auto longPlan = cachedPlan(kHead, 10000, {junction, 4096, 8192, 9984});
+    require(longPlan.restoresDraftState &&
+                longPlan.captureSpans.front().begin == kHead &&
+                longPlan.captureSpans.front().end == junction &&
+                !longPlan.captureSpans.front().resetDraftState,
+            "long prompt short-prefix junction did not capture only its gain");
+    for (size_t i = 1; i < longPlan.captureSpans.size(); ++i)
+      require(longPlan.captureSpans[i].end - longPlan.captureSpans[i].begin >= kWindow,
+              "capture span after short-prefix junction was shorter than a draft window");
+
+    // Sub-chunk dispatches preserve exact draft windows at every boundary.
+    for (const auto &plan : {withJunction, longPlan}) {
+      for (const uint32_t budget : {64U, 256U, 1024U, 2048U}) {
+        std::vector<uint32_t> state;
+        for (uint32_t row = 0; row < kHead; ++row)
+          state.push_back(row);
+        uint32_t begin = plan.replayBegin;
+        for (const auto &boundary : plan.boundaries) {
+          while (begin < boundary.boundary) {
+            const uint32_t stop = std::min(begin + budget, boundary.boundary);
+            for (const auto &capture : draftCaptureSpansForDispatch(plan, begin, stop)) {
+              if (capture.resetDraftState)
+                state.clear();
+              for (uint32_t row = capture.absoluteBegin; row < capture.absoluteEnd; ++row)
+                state.push_back(row);
+            }
+            begin = stop;
+          }
+          const uint32_t rows = std::min(boundary.boundary, kWindow);
+          require(state.size() >= rows,
+                  "short-prefix junction dispatch dropped draft window rows");
+          for (uint32_t row = 0; row < rows; ++row)
+            require(state[state.size() - rows + row] == boundary.boundary - rows + row,
+                    "short-prefix junction draft window contains stale or reordered rows");
+        }
+      }
+    }
+  }
+}
+
 void testInvalidInputs() {
   const auto plan = activePlan(0, 4096);
   rejects([&] { (void)draftCaptureSpansForDispatch(plan, 0, 2049); },
@@ -323,6 +387,7 @@ int main() {
     testSparseCheckpointWindowsAndShortResume();
     testCheckpointWindowsAcrossSmallDispatches();
     testRestoresDraftStateFlag();
+    testShortPrefixJunctionPreservesDraftWindowInvariants();
     testInvalidInputs();
     std::cout << "draft context plan tests passed\n";
     return EXIT_SUCCESS;
