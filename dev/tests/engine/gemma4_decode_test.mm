@@ -23,7 +23,8 @@
 // - A start measures the step costs of such a model as of any other
 //   (Runtime::warmupDecodeBatch).
 // - A reply captures its states in decode, and a follow-up that renders it
-//   back resumes within a page of its end and decodes as a cold prompt does.
+//   back resumes within a page of its end and decodes as a cold prompt does;
+//   so does one that renders back only its start, from an earlier state.
 // - A constrained request (a parity grammar) takes only tokens its grammar
 //   admits, whatever rows its cycles take, beside an unconstrained lane.
 //
@@ -138,6 +139,8 @@ struct Decoded final {
   uint32_t captures = 0;
   std::shared_ptr<const CompositeState> captured;
   uint32_t capturedAt = 0;
+  // Every state it sealed, by its tokens.
+  std::vector<std::pair<uint32_t, std::shared_ptr<const CompositeState>>> states;
 };
 
 // How a run's cycles take their rows.
@@ -372,6 +375,7 @@ public:
           ++lane.captures;
           lane.captured = step.capturedStates.back();
           lane.capturedAt = items[index].stateCaptures.back().tokens;
+          lane.states.emplace_back(lane.capturedAt, lane.captured);
         }
         lane.tokens.insert(lane.tokens.end(), step.outputTokens.begin(), step.outputTokens.end());
         ++lane.cycles;
@@ -1213,8 +1217,34 @@ int run(const char *metallib) {
     // again; together they part from a cold decode by 3.36 at a token
     // (beyond kNearTie), each alone within it (M3 Pro).
     const Decoded followed = harness.decode(*plain, resumed, Rows::Anchors);
+    // A follow-up that renders back only the reply's first 40 tokens, which
+    // end between its first two states, resumes at the first, the last page
+    // it shares (Engine::publishStateBoundary keeps each state of no bytes),
+    // and decodes as a cold decode of its prompt does. It reads the reply's
+    // K/V below that state as the reply's decode wrote it, which the
+    // follow-up above left alone and the cold decodes overwrite.
+    const auto shared = static_cast<uint32_t>(first.prompt.size() + 40);
+    Request partial{std::vector<uint32_t>(next.prompt.begin(), next.prompt.begin() + shared)};
+    partial.prompt.insert(partial.prompt.end(), turn.begin(), turn.end());
+    partial.ignoreStops = true;
+    const bool between = reply.states.size() >= 2 && reply.states[0].first <= shared &&
+                         reply.states[1].first > shared && shared - reply.states[0].first < kv::kPageTokens;
+    Decoded partialFollowed;
+    if (between) {
+      Request resumedPartial = partial;
+      resumedPartial.resume = reply.states[0].second;
+      resumedPartial.resumeAt = reply.states[0].first;
+      partialFollowed = harness.decode(*plain, resumedPartial, Rows::Anchors);
+    }
     same(repeats ? "follow-up, repeated" : "follow-up, novel", "resumed", next,
          harness.decode(*plain, next, Rows::Anchors), followed);
+    if (!between) {
+      std::printf("FAILED: a reply's first two states do not hold %u between them\n", shared);
+      ++failures;
+      continue;
+    }
+    same(repeats ? "partial follow-up, repeated" : "partial follow-up, novel", "resumed", partial,
+         harness.decode(*plain, partial, Rows::Anchors), partialFollowed);
   }
   // A constrained request takes only the tokens its grammar admits (a
   // parity grammar, parityMasks), whatever rows its cycles take: its anchors
