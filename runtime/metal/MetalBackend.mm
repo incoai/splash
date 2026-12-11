@@ -3130,6 +3130,27 @@ CommandTiming MetalBackend::submit(const ComputeDispatch &dispatch) {
                                     std::span<const EventStep>()})
       .wait();
 }
+// Copies every bytes payload of `dispatches` into one owned block and
+// repoints the bindings at it: their data is only valid until submit()
+// returns, and a runner-encoded command reads it later than that.
+static std::shared_ptr<std::vector<std::byte>>
+copyBytesPayloads(std::vector<ComputeDispatch> &dispatches) {
+  size_t total = 0;
+  for (const ComputeDispatch &dispatch : dispatches)
+    for (const BytesBinding &binding : dispatch.bytes) total += (binding.sizeBytes + 15) & ~size_t(15);
+  auto payloads = std::make_shared<std::vector<std::byte>>();
+  payloads->reserve(total);
+  for (ComputeDispatch &dispatch : dispatches)
+    for (BytesBinding &binding : dispatch.bytes) {
+      if (!binding.data || !binding.sizeBytes) continue;
+      const size_t offset = (payloads->size() + 15) & ~size_t(15);
+      payloads->resize(offset + binding.sizeBytes);
+      std::memcpy(payloads->data() + offset, binding.data, binding.sizeBytes);
+      binding.data = payloads->data() + offset;
+    }
+  return payloads;
+}
+
 CommandTicket MetalBackend::submitCommandAsync(std::span<const ComputeDispatch> dispatches,
                                                CommandCompletion completion) {
   return submitCommandAsync(Command{dispatches, std::span<const EventStep>()},
@@ -3163,14 +3184,17 @@ CommandTicket MetalBackend::submitCommandAsync(const Command &command, CommandCo
     return CommandTicket(std::move(state));
   }
   // Event steps go to the runner; the caller's spans die with it, so the
-  // command is copied.
+  // command is copied. A bytes payload's owner may die with it too (the
+  // binding contract ends at submit()), so each one's bytes go into an
+  // owned block the runner keeps.
   auto dispatches =
       std::make_shared<std::vector<ComputeDispatch>>(command.dispatches.begin(), command.dispatches.end());
   auto events = std::make_shared<std::vector<EventStep>>(command.events.begin(), command.events.end());
+  auto payloads = copyBytesPayloads(*dispatches);
   impl_->startRunner();
   {
     std::lock_guard lock(impl_->runnerMutex);
-    impl_->runnerWork.push_back([impl = impl_.get(), state, dispatches, events] {
+    impl_->runnerWork.push_back([impl = impl_.get(), state, dispatches, events, payloads] {
       impl->runCommand(Command{std::span<const ComputeDispatch>(*dispatches),
                                std::span<const EventStep>(*events)},
                        state);
@@ -3232,10 +3256,11 @@ CommandTicket MetalBackend::submitCommandPartsAsync(const Command &first,
   auto dispatches =
       std::make_shared<std::vector<ComputeDispatch>>(second.dispatches.begin(), second.dispatches.end());
   auto events = std::make_shared<std::vector<EventStep>>(second.events.begin(), second.events.end());
+  auto payloads = copyBytesPayloads(*dispatches);
   impl_->startRunner();
   {
     std::lock_guard lock(impl_->runnerMutex);
-    impl_->runnerWork.push_back([impl = impl_.get(), state, dispatches, events, firstFence] {
+    impl_->runnerWork.push_back([impl = impl_.get(), state, dispatches, events, firstFence, payloads] {
       waitFence(*impl, firstFence);
       impl->runCommand(Command{std::span<const ComputeDispatch>(*dispatches),
                                std::span<const EventStep>(*events)},
