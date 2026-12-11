@@ -91,7 +91,7 @@ struct EngineRequest final {
   // Set only for a request whose thinking a budget caps.
   std::optional<ThinkingBudget> thinkingBudget;
   CacheSalt cacheSalt;
-  model::SteeringSpec steering{};
+  SteeringSpec steering{};
 
   [[nodiscard]] ModelRequest modelView() const noexcept {
     return {id,           prompt,   images,     imagePixels,

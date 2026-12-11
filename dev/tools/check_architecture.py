@@ -455,10 +455,10 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # (model::ModelMemoryPlan::holdShardedSelection). 35,611 adds 11 for
 # --ple-file-cache, off unless given, which lets a streamed MLX table read its
 # scales and biases through the file cache while the host has room for them
-# (RuntimeResourcesConfig::pleFileCache). 35,761 adds 150 for runtime
+# (RuntimeResourcesConfig::pleFileCache). 35,701 adds 90 for runtime
 # activation steering wire framing, --steering-vec loading, and cache salt
 # separation (NativeRuntime::handleRequest).
-ENGINE_LINE_BUDGET = 35_761
+ENGINE_LINE_BUDGET = 35_701
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

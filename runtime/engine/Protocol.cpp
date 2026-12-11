@@ -228,27 +228,11 @@ public:
     return true;
   }
 
-  bool text(uint32_t count, std::string &value) {
-    if (count > remaining())
-      return false;
-    value.assign(reinterpret_cast<const char *>(bytes_.data() + offset_), count);
-    offset_ += count;
-    return true;
-  }
-
   bool u32(uint32_t &value) {
     if (remaining() < 4)
       return false;
     value = loadU32(bytes_.data() + offset_);
     offset_ += 4;
-    return true;
-  }
-
-  bool text(uint32_t count, std::string &value) {
-    if (count > remaining())
-      return false;
-    value.assign(reinterpret_cast<const char *>(bytes_.data() + offset_), count);
-    offset_ += count;
     return true;
   }
 
@@ -260,14 +244,6 @@ public:
     return true;
   }
 
-  bool text(uint32_t count, std::string &value) {
-    if (count > remaining())
-      return false;
-    value.assign(reinterpret_cast<const char *>(bytes_.data() + offset_), count);
-    offset_ += count;
-    return true;
-  }
-
   bool f32(float &value) {
     uint32_t bits = 0;
     if (!u32(bits))
@@ -276,26 +252,10 @@ public:
     return true;
   }
 
-  bool text(uint32_t count, std::string &value) {
-    if (count > remaining())
-      return false;
-    value.assign(reinterpret_cast<const char *>(bytes_.data() + offset_), count);
-    offset_ += count;
-    return true;
-  }
-
   bool skip(uint64_t count) {
     if (count > remaining())
       return false;
     offset_ += static_cast<size_t>(count);
-    return true;
-  }
-
-  bool text(uint32_t count, std::string &value) {
-    if (count > remaining())
-      return false;
-    value.assign(reinterpret_cast<const char *>(bytes_.data() + offset_), count);
-    offset_ += count;
     return true;
   }
 
@@ -403,15 +363,6 @@ std::optional<ProtocolIssue> validateRequest(const RequestFrame &request,
   if (request.headTokens >= request.promptTokens.size()) {
     return invalid(IssueCode::InvalidCount, "head must leave a prompt token");
   }
-  if (!std::isfinite(request.steeringProjScale) ||
-      !std::isfinite(request.steeringAddScale)) {
-    return invalid(IssueCode::InvalidSampling,
-                   "steering scales must be finite");
-  }
-  if (request.steeringVectorName.size() > 256) {
-    return invalid(IssueCode::LimitExceeded,
-                   "steering vector name exceeds its limit");
-  }
   if (scoring) {
     if (!request.imageSpans.empty()) {
       return invalid(IssueCode::InvalidCount,
@@ -433,15 +384,6 @@ std::optional<ProtocolIssue> validateRequest(const RequestFrame &request,
   }
   if (auto error = request.sampling.validationError()) {
     return invalid(IssueCode::InvalidSampling, std::string(*error));
-  }
-  if (!std::isfinite(request.steeringProjScale) ||
-      !std::isfinite(request.steeringAddScale)) {
-    return invalid(IssueCode::InvalidSampling,
-                   "steering scales must be finite");
-  }
-  if (request.steeringVectorName.size() > 256) {
-    return invalid(IssueCode::LimitExceeded,
-                   "steering vector name exceeds its limit");
   }
   if (scoring) {
     if (request.constraint != ConstraintMode::None) {
