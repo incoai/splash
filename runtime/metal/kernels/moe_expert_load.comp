@@ -1,0 +1,481 @@
+// moe_expert_load (kernels/shared/gguf_repack.metal): threadgroup (x, y, z)
+// repacks, as gguf_repack does, the (row, 32-wide K group) pairs of one
+// QUANT_TILE_ROWS-row tile and MOE_EXPERT_LOAD_SPAN groups of projection z
+// of job y, from the rows the host staged for it. The staging image and the
+// job slots and sources are bound; each projection's planes in the slot's
+// chunk come through the chunk address table and are written through
+// buffer references, as the moe_expert_gguf_* kernels read them.
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer Src { uint words[]; } srcBuf;
+layout(set = 0, binding = 1, std430) readonly buffer SlotsBuf { uint v[]; } slotsBuf;
+layout(set = 0, binding = 2, std430) readonly buffer SourcesBuf { uint64_t v[]; } sourcesBuf;
+// MoeExpertLoadParams (abi/MoE.h), 184 bytes packed: three 56-byte
+// projections {format, rows, columns, row_bytes, stored_bytes[3], reserved,
+// slot_bytes[3] u64} then floor_slots, chunk_slots, source_planes, reserved.
+// Read through uvec4s so the packed layout survives std140.
+layout(set = 0, binding = 3, std140) uniform Params { uvec4 v[11]; uvec2 tail; } p;
+layout(set = 0, binding = 4, std140) uniform ChunksBuf { uvec4 v[216]; } chunks;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer PlaneRefW {
+  uint v[134217728];
+};
+
+#define MOE_EXPERT_LOAD_THREADS 256u
+#define MOE_EXPERT_LOAD_SPAN 32u
+#define MOE_EXPERT_CHUNK_ADDRESSES 9u
+
+// 32-bit field at byte offset b of projection z (packed 56-byte stride).
+uint pfield(uint z, uint b) {
+  const uint o = z * 56u + b;
+  const uvec4 w = p.v[o >> 4u];
+  return w[(o >> 2u) & 3u];
+}
+// slot_bytes[i] of projection z (u64 at packed offset 32 + 8i, 8-aligned).
+uint64_t pslot(uint z, uint i) {
+  const uint o = z * 56u + 32u + 8u * i;
+  const uvec4 w = p.v[o >> 4u];
+  return (o & 8u) == 0u ? (uint64_t(w.x) | (uint64_t(w.y) << 32u))
+                        : (uint64_t(w.z) | (uint64_t(w.w) << 32u));
+}
+uint64_t chunk_addr(uint i) {
+  const uvec4 w = chunks.v[i >> 1u];
+  return (i & 1u) == 0u ? (uint64_t(w.x) | (uint64_t(w.y) << 32u))
+                        : (uint64_t(w.z) | (uint64_t(w.w) << 32u));
+}
+
+#define QUANT_TILE_ROWS 64u
+
+#define GGUF_FMT_Q4K 0u
+#define GGUF_FMT_IQ4XS 1u
+#define GGUF_FMT_IQ4NL 2u
+#define GGUF_FMT_Q5K 3u
+#define GGUF_FMT_Q6K 4u
+#define GGUF_FMT_Q3K 5u
+#define GGUF_FMT_Q80 6u
+#define GGUF_FMT_IQ3S 7u
+#define GGUF_FMT_Q2K 8u
+#define GGUF_FMT_IQ3XXS 9u
+#define GGUF_FMT_IQ2XXS 10u
+#define GGUF_FMT_IQ2XS 11u
+#define GGUF_FMT_IQ2S 12u
+#define GGUF_FMT_IQ1S 13u
+#define GGUF_FMT_IQ1M 14u
+#define GGUF_FMT_Q40 15u
+#define GGUF_FMT_Q41 16u
+#define GGUF_FMT_MXFP4 17u
+#define GGUF_FMT_PQ20 18u
+#define GGUF_FMT_AF2G32 19u
+#define GGUF_FMT_NVFP4 37u
+#define GGUF_FMT_FP8 38u
+#define GGUF_FMT_Q50 39u
+#define GGUF_FMT_Q51 40u
+#define GGUF_FMT_BF16 41u
+#define GGUF_FMT_F16 42u
+#define GGUF_FMT_Q20 43u
+#define GGUF_FMT_NVFP464 44u
+#define GGUF_FMT_MXFP8 45u
+#define GGUF_FMT_BF1664 46u
+#define GGUF_FMT_F1664 47u
+
+// kQuantFormats (metal/abi/QuantFormat.h): FMT[i].x=block_bytes, .y=plane0,
+// .z=plane1, .w=meta_bytes | meta_groups<<16.
+const uvec4 FMT[48] = uvec4[48](
+    uvec4(144, 16, 0, 16 | (8 << 16)),   // 0 q4k
+    uvec4(136, 16, 0, 8 | (8 << 16)),    // 1 iq4xs
+    uvec4(18, 16, 0, 2 | (1 << 16)),     // 2 iq4nl
+    uvec4(176, 16, 4, 16 | (8 << 16)),   // 3 q5k
+    uvec4(210, 16, 8, 20 | (8 << 16)),   // 4 q6k
+    uvec4(110, 8, 4, 16 | (8 << 16)),    // 5 q3k
+    uvec4(34, 32, 0, 2 | (1 << 16)),     // 6 q80
+    uvec4(110, 16, 0, 2 | (8 << 16)),    // 7 iq3s
+    uvec4(84, 8, 0, 20 | (8 << 16)),     // 8 q2k
+    uvec4(98, 8, 4, 2 | (8 << 16)),      // 9 iq3xxs
+    uvec4(66, 8, 0, 2 | (8 << 16)),      // 10 iq2xxs
+    uvec4(74, 8, 1, 2 | (8 << 16)),      // 11 iq2xs
+    uvec4(82, 8, 2, 2 | (8 << 16)),      // 12 iq2s
+    uvec4(50, 4, 2, 2 | (8 << 16)),      // 13 iq1s
+    uvec4(56, 4, 2, 8 | (8 << 16)),      // 14 iq1m
+    uvec4(18, 16, 0, 2 | (1 << 16)),     // 15 q40
+    uvec4(20, 16, 0, 4 | (1 << 16)),     // 16 q41
+    uvec4(17, 16, 0, 1 | (1 << 16)),     // 17 mxfp4
+    uvec4(34, 8, 0, 2 | (4 << 16)),      // 18 pq20
+    uvec4(12, 8, 0, 4 | (1 << 16)),      // 19 af2g32
+    uvec4(20, 8, 0, 4 | (2 << 16)),      // 20 af2g64
+    uvec4(36, 8, 0, 4 | (4 << 16)),      // 21 af2g128
+    uvec4(16, 8, 4, 4 | (1 << 16)),      // 22 af3g32
+    uvec4(28, 8, 4, 4 | (2 << 16)),      // 23 af3g64
+    uvec4(52, 8, 4, 4 | (4 << 16)),      // 24 af3g128
+    uvec4(20, 16, 0, 4 | (1 << 16)),     // 25 af4g32
+    uvec4(36, 16, 0, 4 | (2 << 16)),     // 26 af4g64
+    uvec4(68, 16, 0, 4 | (4 << 16)),     // 27 af4g128
+    uvec4(24, 16, 4, 4 | (1 << 16)),     // 28 af5g32
+    uvec4(44, 16, 4, 4 | (2 << 16)),     // 29 af5g64
+    uvec4(84, 16, 4, 4 | (4 << 16)),     // 30 af5g128
+    uvec4(28, 16, 8, 4 | (1 << 16)),     // 31 af6g32
+    uvec4(52, 16, 8, 4 | (2 << 16)),     // 32 af6g64
+    uvec4(100, 16, 8, 4 | (4 << 16)),    // 33 af6g128
+    uvec4(36, 32, 0, 4 | (1 << 16)),     // 34 af8g32
+    uvec4(68, 32, 0, 4 | (2 << 16)),     // 35 af8g64
+    uvec4(132, 32, 0, 4 | (4 << 16)),    // 36 af8g128
+    uvec4(148, 16, 0, 20 | (8 << 16)),   // 37 nvfp4
+    uvec4(260, 32, 0, 4 | (8 << 16)),    // 38 fp8
+    uvec4(22, 16, 4, 2 | (1 << 16)),     // 39 q50
+    uvec4(24, 16, 4, 4 | (1 << 16)),     // 40 q51
+    uvec4(512, 64, 0, 4 | (8 << 16)),    // 41 bf16
+    uvec4(512, 64, 0, 4 | (8 << 16)),    // 42 f16
+    uvec4(18, 8, 0, 2 | (2 << 16)),      // 43 q20
+    uvec4(40, 16, 0, 8 | (2 << 16)),     // 44 nvfp464
+    uvec4(33, 32, 0, 1 | (1 << 16)),     // 45 mxfp8
+    uvec4(128, 64, 0, 4 | (2 << 16)),    // 46 bf1664
+    uvec4(128, 64, 0, 4 | (2 << 16)));   // 47 f1664
+
+uint fBlockBytes(uint f) { return FMT[f].x; }
+uint fPlane0(uint f) { return FMT[f].y; }
+uint fPlane1(uint f) { return FMT[f].z; }
+uint fMetaBytes(uint f) { return FMT[f].w & 0xffffu; }
+uint fMetaGroups(uint f) { return FMT[f].w >> 16u; }
+
+bool quantAffine(uint f) { return f >= 19u && f <= 36u; }
+uint affineBits(uint f) {
+  return f <= 21u ? 2u : f <= 24u ? 3u : f <= 27u ? 4u : f <= 30u ? 5u : f <= 33u ? 6u : 8u;
+}
+uint quantSlot(uint e) { return 8u * ((e >> 2u) & 3u) + 4u * (e >> 4u) + (e & 3u); }
+uint64_t quantTileIndex(uint row, uint block_, uint blocks) {
+  return (uint64_t(row / QUANT_TILE_ROWS) * blocks + block_) * QUANT_TILE_ROWS + row % QUANT_TILE_ROWS;
+}
+
+uint rd8(uint64_t a) { return (srcBuf.words[uint(a >> 2u)] >> (8u * (uint(a) & 3u))) & 0xffu; }
+uint rd16(uint64_t a) { return rd8(a) | (rd8(a + 1u) << 8u); }
+uint rd32(uint64_t a) { return rd16(a) | (rd16(a + 2u) << 16u); }
+void st8(uint64_t a, uint v) {
+  const uint s = 8u * (uint(a) & 3u);
+  const uint64_t al = a & ~3ul;
+  PlaneRefW(al).v[0] = (PlaneRefW(al).v[0] & ~(0xffu << s)) | ((v & 0xffu) << s);
+}
+void st16(uint64_t a, uint v) {
+  st8(a, v);
+  st8(a + 1u, v >> 8u);
+}
+void st32(uint64_t a, uint v) {
+  if ((uint(a) & 3u) == 0u) {
+    PlaneRefW(a).v[0] = v;
+  } else {
+    st8(a, v);
+    st8(a + 1u, v >> 8u);
+    st8(a + 2u, v >> 16u);
+    st8(a + 3u, v >> 24u);
+  }
+}
+
+// Word w of the little-endian string of 32 slot values of `bits` bits each.
+uint ggufBitWord(uint slots[32], uint bits, uint w) {
+  const uint per = 32u / bits;
+  uint word = 0u;
+  for (uint i = 0u; i < per; ++i) word |= slots[w * per + i] << (bits * i);
+  return word;
+}
+void ggufStoreBits(uint slots[32], uint bits, uint64_t dst) {
+  for (uint w = 0u; w < bits; ++w) st32(dst + 4u * w, ggufBitWord(slots, bits, w));
+}
+// 4-bit linear codes: word c holds slots 8c..8c+7, pair p at bits 4p (e0) and 16 + 4p (e1).
+void ggufStorePairs(uint slots[32], uint64_t dst) {
+  for (uint c = 0u; c < 4u; ++c) {
+    uint word = 0u;
+    for (uint i = 0u; i < 8u; ++i) word |= slots[8u * c + i] << ((i & 1u) * 16u + 4u * (i >> 1u));
+    st32(dst + 4u * c, word);
+  }
+}
+void ggufCopyNative(uint64_t blk, uint j, uint f, uint at0, uint at1, uint atMeta, uint64_t out0, uint64_t out1,
+                    uint64_t meta) {
+  for (uint i = 0u; i < fPlane0(f); ++i) st8(out0 + i, rd8(blk + at0 + fPlane0(f) * j + i));
+  for (uint i = 0u; i < fPlane1(f); ++i) st8(out1 + i, rd8(blk + at1 + fPlane1(f) * j + i));
+  if (j == 0u) for (uint i = 0u; i < fMetaBytes(f); ++i) st8(meta + i, rd8(blk + atMeta + i));
+}
+uint ggufNibblePairs(uint x) {
+  return (x & 0xFu) | ((x >> 12u) & 0xF0u) | ((x << 8u) & 0xF0000u) | ((x >> 4u) & 0xF00000u);
+}
+// Group j of a Q4_K or Q5_K block from its words.
+void ggufRepackKWords(uint64_t blk, uint qsAt, bool fifth, uint j, uint64_t out0, uint64_t out1, uint64_t meta) {
+  const uint64_t qs = blk + qsAt + (j / 2u) * 32u;
+  for (uint c = 0u; c < 4u; ++c) {
+    const uint word = ggufNibblePairs((rd32(qs + 4u * c) >> (4u * (j % 2u))) & 0x0F0F0F0Fu) |
+                      (ggufNibblePairs((rd32(qs + 4u * (4u + c)) >> (4u * (j % 2u))) & 0x0F0F0F0Fu) << 8u);
+    st32(out0 + 4u * c, word);
+  }
+  if (fifth) {
+    const uint64_t qh = blk + 16u;
+    uint bits = 0u;
+    for (uint k = 0u; k < 8u; ++k)
+      bits |= ((((rd32(qh + 4u * k) >> j) & 0x01010101u) * 0x204081u) >> 21u & 0xFu) << (8u * (k % 4u) + 4u * (k / 4u));
+    st32(out1, bits);
+  }
+  if (j == 0u)
+    for (uint c = 0u; c < 4u; ++c) st32(meta + 4u * c, rd32(blk + 4u * c));
+}
+// Group j of an MLX affine block's codes into its planes.
+void ggufRepackAffineCodes(uint64_t codes, uint f, uint j, uint64_t out0, uint64_t out1) {
+  const uint bits = affineBits(f), low = bits == 8u ? 8u : bits <= 3u ? 2u : 4u;
+  uint lo[32], hi[32];
+  for (uint e = 0u; e < 32u; ++e) {
+    const uint at = (32u * j + e) * bits, shift = at % 8u;
+    const uint word = rd8(codes + at / 8u) | (shift + bits > 8u ? rd8(codes + at / 8u + 1u) << 8u : 0u);
+    const uint code = (word >> shift) & ((1u << bits) - 1u);
+    lo[quantSlot(e)] = code & ((1u << low) - 1u);
+    hi[quantSlot(e)] = code >> low;
+  }
+  if (low == 4u) ggufStorePairs(lo, out0); else ggufStoreBits(lo, low, out0);
+  if (bits != low) ggufStoreBits(hi, bits - low, out1);
+}
+// Group j of 4-bit codes, element e in bits 4 (e % 2) of byte e / 2 of the group's 16 bytes.
+void ggufRepackNibbles(uint64_t codes, uint j, uint64_t out0) {
+  uint lo[32];
+  for (uint e = 0u; e < 32u; ++e) lo[quantSlot(e)] = (rd8(codes + 16u * j + e / 2u) >> (4u * (e % 2u))) & 15u;
+  ggufStoreBits(lo, 4u, out0);
+}
+
+void ggufRepackGroup(uint64_t row, uint f, uint G, uint n, uint g, uint64_t plane0, uint64_t plane1,
+                     uint64_t metaPlane) {
+  const uint metaGroups = fMetaGroups(f);
+  const uint b = g / metaGroups, j = g % metaGroups;
+  const uint64_t blk = row + uint64_t(b) * fBlockBytes(f);
+  const uint64_t out0 = plane0 + quantTileIndex(n, g, G) * fPlane0(f);
+  const uint64_t out1 = plane1 + quantTileIndex(n, g, G) * fPlane1(f);
+  const uint64_t meta = metaPlane + quantTileIndex(n, b, G / metaGroups) * fMetaBytes(f);
+  uint lo[32], hi[32];
+  if (quantAffine(f)) {   // MLX affine {s, z, codes}
+    ggufRepackAffineCodes(blk + 4u, f, j, out0, out1);
+    if (j == 0u) for (uint i = 0u; i < 4u; ++i) st8(meta + i, rd8(blk + i));
+    return;
+  }
+  switch (f) {
+    case GGUF_FMT_Q4K:
+      ggufRepackKWords(blk, 16u, false, j, out0, out1, meta);
+      break;
+    case GGUF_FMT_Q5K:
+      ggufRepackKWords(blk, 48u, true, j, out0, out1, meta);
+      break;
+    case GGUF_FMT_IQ4XS: {
+      for (uint l = 0u; l < 16u; ++l) {
+        const uint q = rd8(blk + 8u + 16u * j + l);
+        lo[quantSlot(l)] = q & 15u;
+        lo[quantSlot(16u + l)] = q >> 4u;
+      }
+      ggufStoreBits(lo, 4u, out0);
+      if (j == 0u) for (uint i = 0u; i < 8u; ++i) st8(meta + i, rd8(blk + i));
+      break;
+    }
+    case GGUF_FMT_Q6K: {
+      const uint hb = j / 4u, quarter = j % 4u;
+      for (uint e = 0u; e < 32u; ++e) {
+        lo[quantSlot(e)] = (rd8(blk + 64u * hb + 32u * (quarter & 1u) + e) >> (4u * (quarter >> 1u))) & 15u;
+        hi[quantSlot(e)] = (rd8(blk + 128u + 32u * hb + e) >> (2u * quarter)) & 3u;
+      }
+      ggufStorePairs(lo, out0);
+      ggufStoreBits(hi, 2u, out1);
+      if (j == 0u) {
+        for (uint i = 0u; i < 16u; ++i) st8(meta + i, rd8(blk + 192u + i));
+        st8(meta + 16u, rd8(blk + 208u));
+        st8(meta + 17u, rd8(blk + 209u));
+        st8(meta + 18u, 0u);
+        st8(meta + 19u, 0u);
+      }
+      break;
+    }
+    case GGUF_FMT_Q3K: {
+      const uint hb = j / 4u, jj = j % 4u;
+      for (uint e = 0u; e < 32u; ++e) {
+        lo[quantSlot(e)] = (rd8(blk + 32u + 32u * hb + e) >> (2u * jj)) & 3u;
+        hi[quantSlot(e)] = (rd8(blk + e) >> j) & 1u;
+      }
+      ggufStoreBits(lo, 2u, out0);
+      ggufStoreBits(hi, 1u, out1);
+      if (j == 0u) {
+        st8(meta, rd8(blk + 108u));
+        st8(meta + 1u, rd8(blk + 109u));
+        st8(meta + 2u, 0u);
+        st8(meta + 3u, 0u);
+        for (uint i = 0u; i < 12u; ++i) st8(meta + 4u + i, rd8(blk + 96u + i));
+      }
+      break;
+    }
+    case GGUF_FMT_Q80: {
+      for (uint e = 0u; e < 32u; ++e) lo[quantSlot(e)] = rd8(blk + 2u + e);
+      ggufStoreBits(lo, 8u, out0);
+      st8(meta, rd8(blk));
+      st8(meta + 1u, rd8(blk + 1u));
+      break;
+    }
+    case GGUF_FMT_Q2K: {
+      for (uint e = 0u; e < 32u; ++e) lo[quantSlot(e)] = (rd8(blk + 16u + 32u * (j / 4u) + e) >> (2u * (j % 4u))) & 3u;
+      ggufStoreBits(lo, 2u, out0);
+      if (j == 0u) {
+        for (uint i = 0u; i < 4u; ++i) st8(meta + i, rd8(blk + 80u + i));
+        for (uint i = 0u; i < 16u; ++i) st8(meta + 4u + i, rd8(blk + i));
+      }
+      break;
+    }
+    case GGUF_FMT_PQ20:
+    case GGUF_FMT_Q20: {
+      const uint64_t qs = blk + 2u + 8u * j;
+      const uint q0 = rd16(qs), q1 = rd16(qs + 2u), q2 = rd16(qs + 4u), q3 = rd16(qs + 6u);
+      st32(out0, (q0 & 0xFFu) | ((q2 & 0xFFu) << 8u) | ((q0 >> 8u) << 16u) | ((q2 >> 8u) << 24u));
+      st32(out0 + 4u, (q1 & 0xFFu) | ((q3 & 0xFFu) << 8u) | ((q1 >> 8u) << 16u) | ((q3 >> 8u) << 24u));
+      if (j == 0u) st16(meta, rd16(blk));
+      break;
+    }
+    case GGUF_FMT_IQ4NL:
+    case GGUF_FMT_Q40:
+    case GGUF_FMT_Q41:
+    case GGUF_FMT_MXFP4: {
+      for (uint l = 0u; l < 16u; ++l) {
+        const uint q = rd8(blk + fMetaBytes(f) + l);
+        lo[quantSlot(l)] = q & 15u;
+        lo[quantSlot(16u + l)] = q >> 4u;
+      }
+      if (f == GGUF_FMT_Q40 || f == GGUF_FMT_Q41) ggufStorePairs(lo, out0); else ggufStoreBits(lo, 4u, out0);
+      for (uint i = 0u; i < fMetaBytes(f); ++i) st8(meta + i, rd8(blk + i));
+      break;
+    }
+    case GGUF_FMT_Q50:
+    case GGUF_FMT_Q51: {
+      const uint64_t qh = blk + fMetaBytes(f), qs = qh + 4u;
+      for (uint l = 0u; l < 16u; ++l) {
+        lo[quantSlot(l)] = rd8(qs + l) & 15u;
+        lo[quantSlot(16u + l)] = rd8(qs + l) >> 4u;
+      }
+      for (uint e = 0u; e < 32u; ++e) hi[quantSlot(e)] = (rd8(qh + e / 8u) >> (e % 8u)) & 1u;
+      ggufStorePairs(lo, out0);
+      ggufStoreBits(hi, 1u, out1);
+      for (uint i = 0u; i < fMetaBytes(f); ++i) st8(meta + i, rd8(blk + i));
+      break;
+    }
+    case GGUF_FMT_NVFP4:
+    case GGUF_FMT_NVFP464: {
+      ggufRepackNibbles(blk + fMetaBytes(f), j, out0);
+      if (j == 0u) for (uint i = 0u; i < fMetaBytes(f); ++i) st8(meta + i, rd8(blk + i));
+      break;
+    }
+    case GGUF_FMT_FP8:
+    case GGUF_FMT_MXFP8: {
+      for (uint e = 0u; e < 32u; ++e) lo[quantSlot(e)] = rd8(blk + fMetaBytes(f) + 32u * j + e);
+      ggufStoreBits(lo, 8u, out0);
+      if (j == 0u) for (uint i = 0u; i < fMetaBytes(f); ++i) st8(meta + i, rd8(blk + i));
+      break;
+    }
+    case GGUF_FMT_BF16:
+    case GGUF_FMT_F16:
+    case GGUF_FMT_BF1664:
+    case GGUF_FMT_F1664: {
+      const uint64_t values = blk + 64u * j;
+      for (uint e = 0u; e < 32u; ++e) st16(out0 + 2u * quantSlot(e), rd16(values + 2u * e));
+      if (j == 0u) st32(meta, floatBitsToUint(1.0f));
+      break;
+    }
+    case GGUF_FMT_IQ3XXS:
+    case GGUF_FMT_IQ2XXS:
+    case GGUF_FMT_IQ2XS:
+      ggufCopyNative(blk, j, f, 2u, 66u, 0u, out0, out1, meta);
+      break;
+    case GGUF_FMT_IQ1S:
+      ggufCopyNative(blk, j, f, 2u, 34u, 0u, out0, out1, meta);
+      break;
+    case GGUF_FMT_IQ1M:
+      ggufCopyNative(blk, j, f, 0u, 32u, 48u, out0, out1, meta);
+      break;
+    case GGUF_FMT_IQ2S: {
+      for (uint i = 0u; i < 4u; ++i) {
+        st8(out0 + i, rd8(blk + 2u + 4u * j + i));
+        st8(out0 + 4u + i, rd8(blk + 34u + 4u * j + i));
+      }
+      st8(out1, rd8(blk + 66u + j));
+      st8(out1 + 1u, rd8(blk + 74u + j));
+      if (j == 0u) {
+        st8(meta, rd8(blk));
+        st8(meta + 1u, rd8(blk + 1u));
+      }
+      break;
+    }
+    case GGUF_FMT_IQ3S:
+    default: {   // IQ3_S: grid entry t covers elements 4t..4t+3; sign bit e negates element e
+      const uint64_t qs = blk + 2u + 8u * j, signs = blk + 74u + 4u * j;
+      const uint qh = rd8(blk + 66u + j), scale = (rd8(blk + 106u + j / 2u) >> (4u * (j % 2u))) & 15u;
+      for (uint e = 0u; e < 32u; ++e) hi[quantSlot(e)] = (rd8(signs + e / 8u) >> (e % 8u)) & 1u;
+      const uint sign = ggufBitWord(hi, 1u, 0u);
+      for (uint c = 0u; c < 4u; ++c)
+        st32(out0 + 4u * c, rd8(qs + c) | (rd8(qs + 4u + c) << 8u) | (((sign >> (8u * c)) & 0xFFu) << 16u) |
+                                (((qh >> c) & 1u) << 24u) | (((qh >> (4u + c)) & 1u) << 25u) | (scale << 26u));
+      if (j == 0u) {
+        st8(meta, rd8(blk));
+        st8(meta + 1u, rd8(blk + 1u));
+      }
+      break;
+    }
+  }
+}
+
+// Group g of row n of an MLX affine, MXFP4 or MXFP8 tensor of G groups a row
+// in format f, from its planes as staged (gguf_repack_stored_group): codes,
+// scales and biases offsets into staging, with per-plane row bytes the
+// projection records, into the group's planes bit for bit.
+void ggufRepackStoredGroup(uint64_t codes, uint64_t scales, uint64_t biases, uint z, uint f, uint G, uint n,
+                           uint g, uint64_t plane0, uint64_t plane1, uint64_t metaPlane) {
+  const uint metaGroups = fMetaGroups(f);
+  const uint b = g / metaGroups, j = g % metaGroups, blocks = G / metaGroups;
+  const uint codesBytes = pfield(z, 16u) / blocks, scaleBytes = pfield(z, 20u) / blocks;
+  codes += uint64_t(n) * pfield(z, 16u) + uint64_t(b) * codesBytes;
+  scales += uint64_t(n) * pfield(z, 20u) + uint64_t(b) * scaleBytes;
+  const uint64_t out0 = plane0 + quantTileIndex(n, g, G) * fPlane0(f);
+  const uint64_t out1 = plane1 + quantTileIndex(n, g, G) * fPlane1(f);
+  const uint64_t meta = metaPlane + quantTileIndex(n, b, blocks) * fMetaBytes(f);
+  if (quantAffine(f)) {
+    ggufRepackAffineCodes(codes, f, j, out0, out1);
+    biases += uint64_t(n) * pfield(z, 24u) + uint64_t(b) * scaleBytes;
+    if (j == 0u)
+      for (uint i = 0u; i < 2u; ++i) {
+        st8(meta + i, rd8(scales + i));
+        st8(meta + 2u + i, rd8(biases + i));
+      }
+    return;
+  }
+  if (f == GGUF_FMT_MXFP8) {
+    uint values[32];
+    for (uint e = 0u; e < 32u; ++e) values[quantSlot(e)] = rd8(codes + e);
+    ggufStoreBits(values, 8u, out0);
+  } else {
+    ggufRepackNibbles(codes, 0u, out0);
+  }
+  st8(meta, rd8(scales));
+}
+
+void main() {
+  const uint z = gl_WorkGroupID.z, job = gl_WorkGroupID.y;
+  const uint index = gl_LocalInvocationIndex;
+  const uint qrows = pfield(z, 4u), qcolumns = pfield(z, 8u);
+  const uint G = qcolumns / 32u, spans = (G + MOE_EXPERT_LOAD_SPAN - 1u) / MOE_EXPERT_LOAD_SPAN;
+  const uint n = gl_WorkGroupID.x / spans * QUANT_TILE_ROWS + index % QUANT_TILE_ROWS;
+  const uint first = gl_WorkGroupID.x % spans * MOE_EXPERT_LOAD_SPAN, end_ = min(G, first + MOE_EXPERT_LOAD_SPAN);
+  if (n >= qrows) return;
+  const uint slot = slotsBuf.v[job];
+  uint chunk = 0u, local = slot;
+  if (slot >= p.v[10].z) {
+    const uint elastic = slot - p.v[10].z;
+    chunk = 1u + elastic / p.v[10].w;
+    local = elastic - (chunk - 1u) * p.v[10].w;
+  }
+  const uint base = chunk * MOE_EXPERT_CHUNK_ADDRESSES + z * 3u;
+  const uint64_t w0 = chunk_addr(base) + local * pslot(z, 0u);
+  const uint64_t w1 = chunk_addr(base + 1u) + local * pslot(z, 1u);
+  const uint64_t meta = chunk_addr(base + 2u) + local * pslot(z, 2u);
+  const uint at = (job * 3u + z) * p.tail.x;
+  const uint f = pfield(z, 0u);
+  for (uint g = first + index / QUANT_TILE_ROWS; g < end_; g += MOE_EXPERT_LOAD_THREADS / QUANT_TILE_ROWS) {
+    if (pfield(z, 16u) != 0u)
+      ggufRepackStoredGroup(sourcesBuf.v[at], sourcesBuf.v[at + 1u], sourcesBuf.v[at + 2u], z, f, G, n, g, w0,
+                            w1, meta);
+    else
+      ggufRepackGroup(sourcesBuf.v[at] + uint64_t(n) * pfield(z, 12u), f, G, n, g, w0, w1, meta);
+  }
+}
