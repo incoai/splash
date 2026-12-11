@@ -32,7 +32,7 @@
 // Its layout, weights and GGUF plan and its target (
 // Gemma4Target.cpp: the layer order above on the shared attention, the
 // Gemma4Ffn ops and the MoE routing), served as one of kFamilies from its
-// GGUF alone.
+// GGUF or from an MLX conversion's safetensors (mlx-vlm's names, text only).
 
 #include "QwenHybridLayout.hpp"
 #include "QwenTarget.hpp"
@@ -158,8 +158,9 @@ struct Gemma4LayerWeights final {
 };
 
 // Gemma 4's weights: the Qwen targets' head and records, its layers, the final
-// norm, and the full layers' RoPE factors (rope_freqs, F32 [256]), which the
-// head image holds once for every full layer, as llama.cpp's GGUF does.
+// norm, and the full layers' RoPE factors (rope_freqs, F32 [256]), which a
+// GGUF's head image holds once for every full layer, as llama.cpp's GGUF
+// does; none from an MLX checkpoint, which stores none.
 struct Gemma4Weights final : QwenTargetWeightsBase {
   Gemma4Layout layout;
   std::vector<Gemma4LayerWeights> layers;
@@ -170,7 +171,8 @@ struct Gemma4Weights final : QwenTargetWeightsBase {
 // Reads Gemma 4's images (planned by gguf::planImages for gemma4): each
 // layer's sections in Gemma4Gguf's order, then the head image's final norm,
 // RoPE factors and logits projection (the tied token table, Q6_K), then the
-// embedding image. A GGUF source alone: its MLX checkpoint has no plan yet.
+// embedding image; or an MLX checkpoint's (safetensorsTargetPlan), the same
+// sections without the RoPE factors.
 [[nodiscard]] Gemma4Weights loadGemma4Weights(metal::MetalBackend &backend, Gemma4Layout layout,
                                               const QwenTargetFiles &files);
 
@@ -190,9 +192,8 @@ struct Gemma4Weights final : QwenTargetWeightsBase {
 // gate, up and down): each layer's gate | up (denseGateUp).
 void includeFamilyProjections(QwenTargetGeometry &geometry, const Gemma4Weights &weights);
 // Its target (Gemma4Target.cpp), and the families' other
-// overloads for it: no safetensors plan (it serves its GGUF alone; a plan
-// that refuses, which a descriptor of a safetensors Gemma never reaches,
-// ModelDescriptor.mm) and no streamed table.
+// overloads for it: its MLX checkpoints' plan (the GGUF plan's sections from
+// mlx-vlm's tensors, Gemma4Target.cpp) and no streamed table.
 [[nodiscard]] std::unique_ptr<QwenTarget> makeQwenTarget(const Gemma4Weights &weights,
                                                          const QwenTargetGeometry &geometry,
                                                          metal::MetalBackend &backend,

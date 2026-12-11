@@ -65,7 +65,7 @@ TargetWeights readTarget(metal::MetalBackend &backend, const Inkling2LoopLayout 
   return loadInkling2LoopWeights(backend, layout, files);
 }
 
-// Gemma 4 reads its GGUF alone (loadGemma4Weights).
+// Gemma 4's layers in its own order (loadGemma4Weights).
 TargetWeights readTarget(metal::MetalBackend &backend, const Gemma4Layout &layout, const QwenTargetFiles &files) {
   return loadGemma4Weights(backend, layout, files);
 }

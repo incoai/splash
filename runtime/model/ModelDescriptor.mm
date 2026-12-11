@@ -489,19 +489,22 @@ void validateTextConfig(NSDictionary *text, const FlintLayout &target, TargetSou
 
 // Gemma 4 26B-A4B's text configuration, in its config.json's
 // text_config, as the installer derives it from the GGUF (install/gguf.py
-// gemma4_text_config) in its release's keys: the sizes every family's holds
+// gemma4_text_config) in its release's keys, or as its release and its MLX
+// conversions state it: the sizes every family's holds
 // (sizeDifference: the sliding layers' 8 KV heads of 256), then its full
 // layers' heads (global_head_dim, num_global_key_value_heads) and shared K =
 // V (attention_k_eq_v), its window and the layers that slide (layer_types),
 // its dense and routed FFN widths, the experts a token takes (top_k_experts),
-// its softcap, its tied head and its stop tokens. Its safetensors checkpoints have no plan:
-// it serves its GGUF alone.
+// its softcap, its tied head and its stop tokens: the three the derived
+// config lists, or the release's one eos_token_id, the first of them (the
+// release lists the others in its generation_config.json). Where a
+// safetensors config states them (a GGUF's metadata does, which its planner
+// checks), its MoE beside the dense FFN, its GELU-tanh, its RMS epsilon, no
+// shared KV layers, no per-layer input, no double-wide MLP, and each
+// geometry's RoPE.
 void validateTextConfig(NSDictionary *text, const Gemma4Layout &target, TargetSource source) {
   const std::string_view name = sourceName(source);
   if (const auto difference = sizeDifference(text, target, source)) throw unsupportedModel(difference->difference);
-  if (source != TargetSource::Gguf)
-    throw std::invalid_argument(std::string(target.family) + " serves its GGUF alone, not a " +
-                                std::string(name) + " checkpoint");
   const QwenTargetDimensions::AttentionGeometry full = target.fullAttentionGeometry();
   requireNumbers(text, name, "text config",
                  {{"global_head_dim", full.headDimension},
@@ -511,12 +514,37 @@ void validateTextConfig(NSDictionary *text, const Gemma4Layout &target, TargetSo
                   {"moe_intermediate_size", target.expertIntermediateSize},
                   {"top_k_experts", target.expertsPerToken},
                   {"final_logit_softcapping", target.logitSoftcap}});
-  // Its head reads the token table (the GGUF holds no output.weight).
+  // Its head reads the token table (neither source holds a head of its own).
   requireBooleans(text, "text config", {{"attention_k_eq_v", full.sharedKv}, {"tie_word_embeddings", true}});
   requireLayerTypes(requireArray(text, @"layer_types", "text config layer_types"), target, name,
                     "text config layer_types");
-  requireWholes(requireArray(text, @"eos_token_id", "text config eos_token_id"), target.stopTokens.tokens(), name,
-                "text config eos_token_id");
+  if (source == TargetSource::Gguf || [text[@"eos_token_id"] isKindOfClass:[NSArray class]])
+    requireWholes(requireArray(text, @"eos_token_id", "text config eos_token_id"), target.stopTokens.tokens(), name,
+                  "text config eos_token_id");
+  else
+    requireNumbers(text, name, "text config", {{"eos_token_id", target.stopTokens.ids[0]}});
+  if (source != TargetSource::Safetensors) return;
+  for (const ExpectedNumber &number : {ExpectedNumber{"num_kv_shared_layers", 0},
+                                       ExpectedNumber{"hidden_size_per_layer_input", 0},
+                                       ExpectedNumber{"rms_norm_eps", SPLASH_RMS_EPSILON}})
+    if (stated(text, @(number.key))) requireNumbers(text, name, "text config", {number});
+  requireStatedBooleans(text, "text config",
+                        {{"enable_moe_block", true}, {"use_double_wide_mlp", false}, {"attention_bias", false}});
+  if (stated(text, @"hidden_activation"))
+    requireEqual(requireString(text, @"hidden_activation", "text config hidden_activation"), "gelu_pytorch_tanh", name,
+                 "text config hidden_activation");
+  if (!stated(text, @"rope_parameters")) return;
+  NSDictionary *rope = requireObject(text, @"rope_parameters", "text config rope_parameters");
+  NSDictionary *fullRope = requireObject(rope, @"full_attention", "text config rope_parameters full_attention");
+  NSDictionary *slidingRope =
+      requireObject(rope, @"sliding_attention", "text config rope_parameters sliding_attention");
+  requireNumbers(fullRope, name, "text config rope_parameters full_attention",
+                 {{"rope_theta", full.rotaryTheta},
+                  {"partial_rotary_factor", double(full.rotatedPairs) / full.rotaryPairs}});
+  requireEqual(requireString(fullRope, @"rope_type", "text config rope_parameters full_attention rope_type"),
+               "proportional", name, "text config rope_parameters full_attention rope_type");
+  requireNumbers(slidingRope, name, "text config rope_parameters sliding_attention",
+                 {{"rope_theta", target.rotaryTheta}});
 }
 
 // Inkling-2-Mini's text configuration, in its config.json's text_config (its

@@ -47,11 +47,100 @@ void includeFamilyProjections(QwenTargetGeometry &geometry, const Gemma4Weights 
     if (const std::optional<ops::Projection> gateUp = denseGateUp(layer)) geometry.include(*gateUp);
 }
 
+namespace {
+
+// The module names of Gemma 4's MLX conversions (mlx-vlm's gemma4:
+// language_model.model.*), whose text model alone the plan reads: their
+// vision tower, embed_vision and language_model.mtp.* (an MTP drafter's)
+// are no section's source.
+constexpr std::string_view kMlxModel = "language_model.model.";
+constexpr std::string_view kMlxTable = "language_model.model.embed_tokens";
+
+// A layer's sections in the order loadGemma4Weights reads them
+// (GgufImage.cpp Gemma4Gguf's), each named by its source in the checkpoint
+// after the layer's prefix, a tensor or a module: the GGUF's names for them
+// are attn_norm (input_layernorm), post_attention_norm
+// (post_attention_layernorm), ffn_norm (pre_feedforward_layernorm),
+// post_ffw_norm_1, pre_ffw_norm_2 and post_ffw_norm_2 (the
+// *_feedforward_layernorm_N of each), post_ffw_norm
+// (post_feedforward_layernorm), ffn_gate_inp.scale (router.scale, as stored:
+// the kernel multiplies by hidden^-1/2), ffn_gate_inp (router.proj) and
+// layer_output_scale (layer_scalar). Its norms are the multipliers stored
+// (mlx-vlm's RMSNormZeroShift), as the GGUF's are. The routed experts'
+// section is named by the layer's prefix alone.
+std::vector<gguf::Section> mlxLayerSections(const Gemma4Layout &g, uint32_t index) {
+  using Kind = gguf::Section::Kind;
+  const std::string p = std::string(kMlxModel) + "layers." + std::to_string(index) + ".";
+  const QwenTargetDimensions::AttentionGeometry a = g.attentionGeometry(index);
+  const uint64_t hidden = g.hiddenSize;
+  std::vector<gguf::Section> sections;
+  const auto norm = [&](const char *name, uint64_t width) {
+    sections.push_back({Kind::Norm, p + name, width});
+  };
+  const auto projection = [&](const char *name, uint64_t rows, uint64_t columns) {
+    sections.push_back({Kind::Quantized, p + name, rows, columns});
+  };
+  norm("input_layernorm.weight", hidden);
+  projection("self_attn.q_proj", a.queryWidth(), hidden);
+  projection("self_attn.k_proj", a.kvWidth(), hidden);
+  if (!a.sharedKv) projection("self_attn.v_proj", a.kvWidth(), hidden);
+  norm("self_attn.q_norm.weight", a.headDimension);
+  norm("self_attn.k_norm.weight", a.headDimension);
+  projection("self_attn.o_proj", hidden, a.queryWidth());
+  norm("post_attention_layernorm.weight", hidden);
+  norm("pre_feedforward_layernorm.weight", hidden);
+  projection("mlp.gate_proj", g.intermediateSize, hidden);
+  projection("mlp.up_proj", g.intermediateSize, hidden);
+  projection("mlp.down_proj", hidden, g.intermediateSize);
+  norm("post_feedforward_layernorm_1.weight", hidden);
+  norm("pre_feedforward_layernorm_2.weight", hidden);
+  norm("router.scale", hidden);
+  sections.push_back({Kind::Router, p + "router.proj", g.experts, hidden});
+  sections.push_back({Kind::RoutedExperts, p, g.experts, g.expertIntermediateSize});
+  norm("post_feedforward_layernorm_2.weight", hidden);
+  norm("post_feedforward_layernorm.weight", hidden);
+  sections.push_back({Kind::Values, p + "layer_scalar", 1});
+  return sections;
+}
+
+// A section's sources: its name, but the routed experts' three modules
+// (experts.switch_glu.*), the down projection's with router.per_expert_scale
+// as its expert scales (mlx-vlm multiplies each kept expert's weight by it,
+// as llama.cpp does each expert's down product by the GGUF's
+// ffn_down_exps.scale), and the head and the token table, both the tied
+// embed_tokens.
+std::vector<safetensors::SectionSource> mlxSources(const gguf::Section &section) {
+  if (section.kind == gguf::Section::Kind::RoutedExperts) {
+    const std::string experts = section.name + "experts.switch_glu.";
+    return {{experts + "gate_proj"},
+            {experts + "up_proj"},
+            {.name = experts + "down_proj", .expertScale = section.name + "router.per_expert_scale"}};
+  }
+  if (section.name == "output.weight" || section.name == "token_embd.weight") return {{std::string(kMlxTable)}};
+  return {{section.name}};
+}
+
+} // namespace
+
+// Gemma 4's MLX checkpoints: the GGUF plan's sections but rope_freqs, which
+// no checkpoint stores (the full layers' RoPE tables are the layout's:
+// GgufImage.cpp Gemma4Gguf), so the head image holds the final norm and the
+// tied token table alone; its norms F32, as planTargetImages widens them.
 SafetensorsTargetPlan safetensorsTargetPlan(const Gemma4Layout &layout) {
   return {.layerImages = layout.layers,
           .firstMoeLayer = 0,
-          .images = [](const SafetensorsCheckpoint &, gguf::PlanOptions) -> SafetensorsTargetPlan::Images {
-            throw std::invalid_argument("Gemma 4 serves its GGUF alone: its safetensors checkpoints have no plan");
+          .images = [layout](const SafetensorsCheckpoint &checkpoint, gguf::PlanOptions options) {
+            if (!checkpoint.find(std::string(kMlxTable) + ".weight"))
+              throw WeightStoreError(
+                  "the checkpoint holds no Gemma 4 token table: " + std::string(kMlxTable) + " (mlx-vlm's)" +
+                  (checkpoint.find("model.embed_tokens.weight") ? "; a text-only mlx-lm conversion (model.*) is not read" : ""));
+            return SafetensorsTargetPlan::Images{
+                safetensors::planTargetImages(
+                    checkpoint, layout, layout.layers, options,
+                    [&](uint32_t index) { return mlxLayerSections(layout, index); },
+                    {{gguf::Section::Kind::Norm, std::string(kMlxModel) + "norm.weight", layout.hiddenSize}},
+                    mlxSources),
+                true};
           }};
 }
 

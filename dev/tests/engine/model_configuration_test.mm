@@ -1423,6 +1423,37 @@ void testGemma4(const std::filesystem::path &fixtures) {
   // A Qwen family still needs its draft.
   rejects([&] { static_cast<void>(inspectWithoutDraft(mlxModel(fixtures, "qwen3.8-27b"))); }, "no draft/",
           "a Qwen3.8-27B root without draft/ was accepted");
+  // An MLX conversion's config (FIXTURES/gemma-4-26b-a4b/mlx-config.json: the text_config and quantization of
+  // Jundot/gemma-4-26B-A4B-it-oQ3e-mtp, 3-bit with 4-, 6- and 8-bit modules, less its vision and MTP configs)
+  // makes the same layout from safetensors, its text_config's one eos_token_id the first stop token; the keys
+  // a safetensors config states beyond the derived one's are held to the layout too.
+  SourceModel mlx = gemma;
+  mlx.record = R"({"version":1,"model":"community/fine-tune","target_format":"mlx-affine","vision_format":"none"})";
+  mlx.config = text(fixtures / "gemma-4-26b-a4b" / "mlx-config.json");
+  for (const model::ModelDescriptor &loaded :
+       {inspect(mlx), inspect(mlx.with(&SourceModel::config, R"("eos_token_id": 1,)",
+                                       R"("eos_token_id": [1, 106, 50],)"))})
+    require(loaded.target == model::TargetLayout{model::Gemma4Layout{}} &&
+                loaded.targetSource == model::TargetSource::Safetensors && !loaded.hasVision() && loaded.valid(),
+            "the MLX Gemma 4 26B-A4B config made another descriptor");
+  require(inspectWithoutDraft(mlx).draft.absent(), "an MLX Gemma 4 root without draft/ has a draft");
+  for (const Refused &refused : std::initializer_list<Refused>{
+           {R"("eos_token_id": 1,)", R"("eos_token_id": 106,)", "eos_token_id"},
+           {R"("eos_token_id": 1,)", R"("eos_token_id": [1, 106],)", "eos_token_id"},
+           {R"("top_k_experts": 8)", R"("top_k_experts": 4)", "top_k_experts"},
+           {R"("enable_moe_block": true)", R"("enable_moe_block": false)", "enable_moe_block"},
+           {R"("use_double_wide_mlp": false)", R"("use_double_wide_mlp": true)", "use_double_wide_mlp"},
+           {R"("num_kv_shared_layers": 0)", R"("num_kv_shared_layers": 20)", "num_kv_shared_layers"},
+           {R"("hidden_size_per_layer_input": 0)", R"("hidden_size_per_layer_input": 256)",
+            "hidden_size_per_layer_input"},
+           {R"("hidden_activation": "gelu_pytorch_tanh")", R"("hidden_activation": "silu")", "hidden_activation"},
+           {R"("partial_rotary_factor": 0.25)", R"("partial_rotary_factor": 0.5)", "partial_rotary_factor"},
+           {R"("rope_theta": 10000.0)", R"("rope_theta": 20000.0)", "sliding_attention rope_theta"},
+           {R"("rope_type": "proportional")", R"("rope_type": "default")", "full_attention rope_type"},
+           {R"("bits": 3,)", R"("bits": 7,)", "quantization is affine 7-bit"},
+           {R"("bits": 6,)", R"("bits": 7,)", "self_attn.q_proj is affine 7-bit"}})
+    refuses(mlx.with(&SourceModel::config, refused.from, refused.to), refused.error,
+            "an MLX Gemma 4 config with " + std::string(refused.to) + " was accepted");
 }
 
 int main(int argc, char **argv) {

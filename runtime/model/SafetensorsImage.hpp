@@ -127,12 +127,16 @@ enum class NormStorage : uint8_t { Multipliers, BelowMultipliers };
 // release interleaves its experts' gate and up rows, which are windows of a
 // row pair), or its values transposed, its rows the section's columns, with
 // `reversed` its rows last first. A FloatTensor section of a `widened`
-// source holds its BF16 rows as F32.
+// source holds its BF16 rows as F32. A routed experts' source may name a
+// tensor of a value an expert (`expertScale`, F32 or BF16 [experts]) that
+// multiplies its projection's products, beside any scale its format holds:
+// Gemma 4's router.per_expert_scale, its down projection's.
 struct SectionSource final {
   std::string name;
   uint64_t first = 0, rows = 0;
   uint32_t windows = 1, window = 0;
   bool transposed = false, reversed = false, widened = false;
+  std::string expertScale{};
 };
 // A family's names for the sections of its images: the sources of a section,
 // one but for the routed experts' three (gate, up and down) and a Values

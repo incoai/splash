@@ -157,7 +157,8 @@ FAMILIES = (
         projectors=("BF16", "F32", "F16", "Q8_0"),
         text_fallback=True,
     ),
-    # Gemma 4 26B-A4B (runtime/model/Gemma4.hpp), from its GGUF, text only.
+    # Gemma 4 26B-A4B (runtime/model/Gemma4.hpp), from its GGUF or an MLX
+    # conversion, text only.
     # No DFlash2 draft is released for it: its models run in plain steps
     # without one (draft_optional), or take one with --draft-model
     # (prepare_local_model draft=).
