@@ -709,6 +709,25 @@ class LocalModelTest(unittest.TestCase):
         ):
             assembly.hold(prepared)
 
+    def test_preparing_again_asks_the_engine_and_tokenizer_once_a_file_changes(self):
+        target = self.gguf(self.root / "model" / "model-Q4_K_M.gguf")
+        draft = draft_dir(self.root / "draft", MOE)
+        prepared = self.prepare(target, draft)
+        with (
+            mock.patch.object(
+                upstream, "_weights_auto_changes", wraps=upstream._weights_auto_changes
+            ) as weights,
+            mock.patch.object(
+                upstream, "_reasoning", wraps=upstream._reasoning
+            ) as said,
+        ):
+            self.assertEqual(self.prepare(target, draft), prepared)
+            self.assertEqual((weights.call_count, said.call_count), (0, 0))
+            (draft / "model.safetensors").write_bytes(b"retrained")
+            again = self.prepare(target, draft)
+            self.assertEqual((weights.call_count, said.call_count), (1, 1))
+        self.assertTrue(upstream.OPTION_KEYS <= assembly.verify(again).keys())
+
     def test_a_files_digest_is_read_before_the_installation_lock(self):
         # A file's first digest is read before the installation lock, which
         # installations and starting servers wait for; its record is taken
