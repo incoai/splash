@@ -347,13 +347,16 @@ builds compare cycle by cycle.
 
 To compare the model's numerics with another engine on the same weights,
 `make teacher-logits MODEL=... TEACHER_LOGITS_ARGS='TOKENS OUTPUT --window END:ROWS ...'`
-writes the installed model's teacher-forced next-token logits over windows of
-a file of uint32 token ids (`dev/benchmarks/teacher_logits.mm`): for each
-window, the fp32 logits of the prefill's final position and of ROWS decode
-positions after it, each computed by a verify row forced to the true next
-token, in `OUTPUT-END.f32`, and prints how well they predict the true ids. To
-compare windows with the same END, run them separately with different OUTPUT
-prefixes. The tool also takes `--kv-format`, `--state-format`, `--activations`, `--weights`,
+writes the installed model's teacher-forced next-token logits for the
+little-endian uint32 token IDs in TOKENS. END is the zero-based index of the
+last token to predict. ROWS must be a positive multiple of 8 below END.
+For example, `--window 32:8` needs at least 33 IDs. It prefills the first
+24 and writes nine full-vocabulary fp32 rows to `OUTPUT-32.f32`, predicting
+tokens at indices 24 through 32. The tool also prints how well those rows
+predict the true tokens. To compare windows with the same END, run them
+separately with different OUTPUT prefixes.
+
+The tool also takes `--kv-format`, `--state-format`, `--activations`, `--weights`,
 `--expert-memory` and `--ple-memory`, and, with `--captures yes`, writes the
 rows of the target layers the model's draft reads (its `target_layer_ids`: each
 layer's output rows, or, for Inkling 2, the rows passed into each application
