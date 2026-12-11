@@ -459,6 +459,12 @@ struct Runtime::Impl {
     // from, which a target's proposal head drafts from (draftHeadChains);
     // none until a selection leaves one.
     std::vector<uint16_t> headHidden;
+    // Whether its current cycle verifies its head chain or one that replaced
+    // it (proposeChain), and its head's counts, which its end reports.
+    enum class HeadUse : uint8_t { None, Verified, Lost } headUse = HeadUse::None;
+    HeadDraftCounts headCounts;
+    // A start's warmup request (prepareWarmupDecode), whose end reports none.
+    bool warmup = false;
     // The estimates of the rows draft steps made or joined past its anchor
     // of its latest tree in which the draft made a child of the anchor, best
     // first (keepChances), for the choice of a cycle's rows (laneCurve):
@@ -765,6 +771,9 @@ struct Runtime::Impl {
   // Whether the model was loaded without a draft: its decode cycles are plain
   // steps, each lane's rows its anchor and its host chain (layOutPlainRows).
   bool noDraft = false;
+  // The proposal head's counts of the requests that ended, which its
+  // destruction reports.
+  HeadDraftCounts headTotals;
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
   // Whether a streamed-expert target's cycles plan a draft's block a lane
   // (RuntimeInstrumentation::planBlocks).
@@ -1549,8 +1558,13 @@ struct Runtime::Impl {
     if (!noDraft || !targetModel->headDraftDepth()) return;
     for (const ModelBatchItem &item : items) {
       Request &entry = request(item.requestId);
-      if (entry.headHidden.empty() || !entry.grammarChain.empty() || readsSpilledKv(item) || !item.logicalPosition)
+      if (entry.headHidden.empty() || !entry.grammarChain.empty() || readsSpilledKv(item) || !item.logicalPosition) {
+        ++entry.headCounts.skipped[!entry.headHidden.empty()                      ? HeadDraftCounts::Other
+                                   : entry.constraint == ConstraintMode::TokenMask ? HeadDraftCounts::ConstrainedPrefill
+                                                                                   : HeadDraftCounts::FirstCycle];
         continue;
+      }
+      const auto start = AwakeClock::now();
       CommandGraph graph;
       targetModel->addHeadDraft(graph, kvPages,
                                 {.token = *entry.pendingToken,
@@ -1559,6 +1573,8 @@ struct Runtime::Impl {
                                  .pageTables = synchronizedTables(entry, item).pages});
       static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
       entry.headChain = targetModel->headDraftTokens();
+      ++entry.headCounts.drafted;
+      entry.headCounts.milliseconds += std::chrono::duration<double, std::milli>(AwakeClock::now() - start).count();
     }
   }
 
@@ -2986,12 +3002,16 @@ struct Runtime::Impl {
     if (syntheticHead)
       head = syntheticHead(entry.tokens, *entry.pendingToken);
 #endif
+    entry.headUse = head.empty() ? Request::HeadUse::None : Request::HeadUse::Lost;
     if (const uint32_t forced = policy.thinkingCutoff ? policy.thinkingCutoff->replacedProposals() : 0)
       return proposeForcedChain(lane, policy.thinkingCutoff->end.first(forced), depth);
     if (!entry.grammarChain.empty())
       return proposeForcedChain(lane, entry.grammarChain, depth);
     LaneProposals lookup = proposeLookup(entry, lane, depth);
-    return lookup.chain || !noDraft || head.empty() ? lookup : proposeHead(lane, head, depth);
+    if (lookup.chain || !noDraft || head.empty())
+      return lookup;
+    entry.headUse = Request::HeadUse::Verified;
+    return proposeHead(lane, head, depth);
   }
 
   // A head chain's estimate a token, given the one before it accepted: the
@@ -3631,6 +3651,14 @@ struct Runtime::Impl {
       const uint32_t accepted =
           std::min(laneResult.accepted, laneResult.retained - 1);
       const uint32_t verified = std::min(laneResult.rows.rows, laneResult.maximumRetained) - 1;
+      if (entry.headUse == Request::HeadUse::Lost)
+        ++entry.headCounts.lost;
+      if (entry.headUse == Request::HeadUse::Verified) {
+        ++entry.headCounts.verified;
+        for (uint32_t depth = 0; depth < std::min<size_t>(accepted, entry.headCounts.accepted.size()); ++depth)
+          ++entry.headCounts.accepted[depth];
+      }
+      entry.headUse = Request::HeadUse::None;
       results.push_back({entry.id,
                          0,
                          std::move(output),
@@ -3923,7 +3951,37 @@ struct Runtime::Impl {
 Runtime::Runtime(RuntimeContext context)
     : impl_(std::make_unique<Impl>(context)) {}
 
-Runtime::~Runtime() = default;
+Runtime::~Runtime() {
+  if (const HeadDraftCounts &totals = impl_->headTotals; totals.requests)
+    logLine("MTP summary · requests ", totals.requests, totals.describe(impl_->targetModel->headDraftDepth()));
+}
+
+void HeadDraftCounts::add(const HeadDraftCounts &other) {
+  requests += other.requests;
+  drafted += other.drafted;
+  verified += other.verified;
+  lost += other.lost;
+  for (size_t at = 0; at < skipped.size(); ++at) skipped[at] += other.skipped[at];
+  for (size_t at = 0; at < accepted.size(); ++at) accepted[at] += other.accepted[at];
+  milliseconds += other.milliseconds;
+}
+
+std::string HeadDraftCounts::describe(uint32_t depth) const {
+  std::ostringstream text;
+  uint64_t total = 0;
+  std::string depths;
+  for (uint32_t at = 0; at < std::min<size_t>(depth, accepted.size()); ++at) {
+    total += accepted[at];
+    depths += (at ? "/" : "") + std::to_string(accepted[at]);
+  }
+  text << " · drafted " << drafted << " · verified " << verified << " · accepted " << total << " (by depth "
+       << depths << ") · replaced " << lost << " · not drafted "
+       << skipped[ConstrainedPrefill] + skipped[FirstCycle] + skipped[Other] << " (constrained prefill "
+       << skipped[ConstrainedPrefill] << ", first cycle " << skipped[FirstCycle] << ", other " << skipped[Other]
+       << ") · drafter " << std::fixed << std::setprecision(1) << milliseconds << " ms, "
+       << std::setprecision(2) << (drafted ? milliseconds / static_cast<double>(drafted) : 0.0) << " ms/chain";
+  return text.str();
+}
 
 void Runtime::checkHealth() { impl_->backend.checkHealth(); }
 
@@ -4757,6 +4815,11 @@ void Runtime::end(uint64_t requestId) {
   auto found = impl_->requests.find(requestId);
   if (found == impl_->requests.end())
     return;
+  if (HeadDraftCounts &counts = found->second.headCounts; counts.drafted && !found->second.warmup) {
+    counts.requests = 1;
+    impl_->headTotals.add(counts);
+    logLine("MTP · request ", requestId, counts.describe(impl_->targetModel->headDraftDepth()));
+  }
   impl_->releaseImages(found->second);
   if (found->second.resident)
     impl_->releaseLane(found->second);
@@ -4827,6 +4890,7 @@ void Runtime::prepareWarmupDecode(uint64_t requestId, uint32_t anchor) {
   if (anchor >= impl_->geometry.target.vocabularySize)
     throw std::logic_error("decode warmup has no non-terminal input token");
   auto &entry = impl_->request(requestId);
+  entry.warmup = true;
   entry.pendingToken = anchor;
   entry.generatedTokens = 0;
   // In its lookup index too, the forced anchor replaces the one its prompt
@@ -5497,6 +5561,8 @@ void RuntimeInstrumentation::proposeHead(
     Runtime &runtime, std::function<std::vector<uint32_t>(std::span<const uint32_t>, uint32_t)> head) {
   runtime.impl_->syntheticHead = std::move(head);
 }
+
+HeadDraftCounts RuntimeInstrumentation::headTotals(const Runtime &runtime) { return runtime.impl_->headTotals; }
 
 void RuntimeInstrumentation::planBlocks(Runtime &runtime, bool enabled) { runtime.impl_->blockPlans = enabled; }
 
