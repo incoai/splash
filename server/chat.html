@@ -12,6 +12,9 @@
     color-scheme: light dark;
     --sidebar: 260px;
     --sidebar-duration: .22s;
+    --safe-top: env(safe-area-inset-top, 0px);
+    --safe-left: env(safe-area-inset-left, 0px);
+    --safe-right: env(safe-area-inset-right, 0px);
     --bg: #fff;
     --side: #f9f9f9;
     --text: #171717;
@@ -37,18 +40,23 @@
       --shadow: 0 8px 28px #0005;
     }
   }
-  body { margin: 0; color: var(--text); background: var(--bg); font: 15px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif }
+  body {
+    --content-left: calc(var(--sidebar) + var(--safe-left));
+    --content-width: calc(100vw - var(--content-left) - var(--safe-right));
+    --content-center: calc(var(--content-left) + var(--content-width) / 2);
+    margin: 0; color: var(--text); background: var(--bg); font: 15px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }
   button, input, textarea, select { color: inherit; font: inherit }
   button { border: 0; background: none; cursor: pointer }
   button:disabled { cursor: default; opacity: .45 }
   svg { display: block }
 
-  aside { position: fixed; inset: 0 auto 0 0; z-index: 20; overflow-y: auto; width: 260px; padding: 12px 8px; background: var(--side); border-right: 1px solid var(--border); transition: transform var(--sidebar-duration) ease, visibility 0s }
+  aside { position: fixed; inset: 0 auto 0 0; z-index: 20; overflow-y: auto; width: calc(260px + var(--safe-left)); padding: calc(12px + var(--safe-top)) 8px max(12px, env(safe-area-inset-bottom)) calc(8px + var(--safe-left)); background: var(--side); border-right: 1px solid var(--border); transition: transform var(--sidebar-duration) ease, visibility 0s }
   .brand { display: flex; align-items: center; gap: 9px; height: 38px; padding: 0 10px; font-size: 17px; font-weight: 650; letter-spacing: -.02em }
   .brand img { width: 19px; height: 19px }
   #sidebar-close, #sidebar-open { display: grid; place-items: center; width: 34px; height: 34px; padding: 0; border-radius: 9px; color: var(--muted) }
   #sidebar-close { margin-left: auto }
-  #sidebar-open { position: fixed; top: 14px; left: 18px; z-index: 12; display: none }
+  #sidebar-open { position: fixed; top: calc(14px + var(--safe-top)); left: calc(18px + var(--safe-left)); z-index: 12; display: none }
   #sidebar-close:hover, #sidebar-open:hover { color: var(--text); background: var(--hover) }
   #new-chat { display: flex; align-items: center; gap: 10px; width: 100%; margin-top: 9px; padding: 9px 10px; border-radius: 9px; text-align: left }
   #new-chat:hover { background: var(--hover) }
@@ -72,9 +80,9 @@
   #credentials[hidden] { display: none }
   #api-key { width: 100%; margin-top: 6px; padding: 6px 8px; color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: 6px }
 
-  main { min-height: 100vh; margin-left: var(--sidebar); transition: margin-left var(--sidebar-duration) ease }
+  main { min-height: 100vh; margin-left: var(--content-left); margin-right: var(--safe-right); padding-top: var(--safe-top); transition: margin-left var(--sidebar-duration) ease }
   #chat { width: min(760px, 100%); margin: auto; padding: 38px 20px 150px }
-  #empty { position: fixed; top: calc(50% - 58px); left: calc(var(--sidebar) + (100vw - var(--sidebar)) / 2); transform: translateX(-50%); font-size: 25px; font-weight: 600; letter-spacing: -.025em; transition: left var(--sidebar-duration) ease }
+  #empty { position: fixed; top: calc(50% - 58px); left: var(--content-center); transform: translateX(-50%); font-size: 25px; font-weight: 600; letter-spacing: -.025em; transition: left var(--sidebar-duration) ease }
   .message { margin: 28px 0; overflow-wrap: anywhere }
   .user { width: fit-content; max-width: 80%; margin-left: auto; padding: 10px 16px; border-radius: 20px; background: var(--bubble); white-space: pre-wrap }
   .user-attachments { display: flex; flex-wrap: wrap; gap: 8px }
@@ -115,7 +123,7 @@
   .stats { color: var(--muted); font-size: 12px; line-height: 1.5; white-space: nowrap }
   .error { color: #d33 }
 
-  form { position: fixed; left: calc(var(--sidebar) + (100vw - var(--sidebar)) / 2); bottom: max(18px, env(safe-area-inset-bottom)); z-index: 10; display: flex; align-items: flex-end; gap: 8px; width: min(720px, calc(100vw - var(--sidebar) - 28px)); min-height: 54px; transform: translateX(-50%); padding: 9px; border: 1px solid var(--border); border-radius: 28px; background: var(--composer); box-shadow: var(--shadow); transition: left var(--sidebar-duration) ease, width var(--sidebar-duration) ease }
+  form { position: fixed; left: var(--content-center); bottom: max(18px, env(safe-area-inset-bottom)); z-index: 10; display: flex; align-items: flex-end; gap: 8px; width: min(720px, calc(var(--content-width) - 28px)); min-height: 54px; transform: translateX(-50%); padding: 9px; border: 1px solid var(--border); border-radius: 28px; background: var(--composer); box-shadow: var(--shadow); transition: left var(--sidebar-duration) ease, width var(--sidebar-duration) ease }
   #scroll-bottom { position: absolute; right: 8px; bottom: calc(100% + 12px); padding: 7px 13px; border: 1px solid var(--border); border-radius: 20px; background: var(--composer); box-shadow: var(--shadow); font-size: 13px }
   #scroll-bottom[hidden] { display: none }
   #scroll-bottom:hover { background: var(--hover) }
@@ -151,21 +159,24 @@
     body.sidebar-collapsed #sidebar-open { display: grid }
   }
 
+  /* Keep touch fields at 16px in either orientation so iOS does not zoom on focus. */
+  @media (max-width: 720px), (any-pointer: coarse) {
+    textarea, input, select { font-size: 16px }
+  }
+
   @media (max-width: 720px) {
     :root { --sidebar: 0px }
     aside { transform: translateX(-100%) }
     body.menu-open aside { transform: none }
     #scrim { position: fixed; inset: 0; z-index: 15; background: #0005 }
     body.menu-open #scrim { display: block }
-    #mobile-header { position: fixed; inset: 0 0 auto; z-index: 12; display: flex; align-items: center; justify-content: space-between; height: 52px; padding: 0 12px; background: color-mix(in srgb, var(--bg) 92%, transparent); backdrop-filter: blur(12px) }
+    #mobile-header { position: fixed; inset: 0 0 auto; z-index: 12; display: flex; align-items: center; justify-content: space-between; height: calc(52px + var(--safe-top)); padding: var(--safe-top) max(12px, var(--safe-right)) 0 max(12px, var(--safe-left)); background: color-mix(in srgb, var(--bg) 92%, transparent); backdrop-filter: blur(12px) }
     #menu, #mobile-new { display: grid; width: 34px; height: 34px; place-items: center; border-radius: 9px }
     #menu:hover, #mobile-new:hover { background: var(--hover) }
     #mobile-header .brand { padding: 0; font-size: 16px }
     #chat { padding: 66px 16px 140px }
-    #empty { top: calc(50% - 58px); left: 50%; font-size: 23px }
-    form { left: 50%; bottom: max(8px, env(safe-area-inset-bottom)); width: calc(100% - 16px) }
-    /* At 16px and up a phone browser does not zoom the page to the field it focuses. */
-    textarea, input, select { font-size: 16px }
+    #empty { top: calc(50% - 58px); font-size: 23px }
+    form { bottom: max(8px, env(safe-area-inset-bottom)); width: calc(var(--content-width) - 16px) }
     textarea { max-height: 140px }
   }
   @media (max-width: 430px) {
