@@ -31,6 +31,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <unordered_map>
 #include <vector>
 
@@ -1149,6 +1150,10 @@ int main(int argc, char **argv) {
       throw std::invalid_argument("the logits scenario and --logits go together");
     if (logitsOptions && !logitsDirectory)
       throw std::invalid_argument("--logits-from, --logits-width and --logits-cache need --logits");
+    // A new output directory need not exist yet.
+    std::error_code pathError;
+    if (logitsFrom && std::filesystem::equivalent(*logitsFrom, *logitsDirectory, pathError))
+      throw std::invalid_argument("--logits and --logits-from must name different directories");
     if (progressPath)
       progress = std::make_unique<ProgressJournal>(*progressPath, samples);
 
