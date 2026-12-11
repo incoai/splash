@@ -1498,7 +1498,9 @@ void RuntimeResources::adoptPersistentCache() {
   persistentCache_.states->finishAdoption();
   logLine("Persistent cache ", directory.path().string(), ": took back ", adoption.states,
           " restore points over ", adoption.blocks, " KV blocks (", adoption.bytes / kMiB,
-          " MiB); left ", adoption.dropped, " copies behind.",
+          " MiB); released ", adoption.releasedStates, " older points over ", adoption.releasedBlocks,
+          " KV blocks (", adoption.releasedBytes / kMiB, " MiB) to keep within 1/", kTakenBackShare,
+          " of the quota; left ", adoption.dropped, " copies behind.",
           directory.uncleanExit() ? " The last process did not stop cleanly." : "");
   // A file cut short, one line each: what was wrong, and what the start
   // took back of the restore points the state file's records describe.

@@ -469,8 +469,12 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # off unless given, which logs the token ids on both sides of where a prompt
 # parts from the cached KV (Cache::divergence). 35,717 adds 11 for a copy
 # ahead taking history whose state holds no bytes, which stays in RAM, so that
-# a draftless Gemma 4's superseded points give their tails' room up.
-ENGINE_LINE_BUDGET = 35_717
+# a draftless Gemma 4's superseded points give their tails' room up. 35,744
+# adds 27 for a start that keeps the points used last within half of the
+# quota and releases the rest, and reports both (kTakenBackShare,
+# Cache::adopt), so that a quota finished conversations filled has room for
+# the next ones' points.
+ENGINE_LINE_BUDGET = 35_744
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

@@ -225,10 +225,26 @@ CacheAdoption Cache::adopt(std::vector<PersistedKv> blocks, std::vector<Persiste
   kv_.continueIdsAfter(highestId);
   // A lower limit than the earlier process had takes the oldest copies.
   result.dropped += fitDiskLimit();
+  // Then the points used longest ago go, each with the K/V only it restored
+  // through, until the rest fits its share of the limit (kTakenBackShare):
+  // the room new points need, which a copy ahead takes from no point taken
+  // back. The point used last stays whatever it takes.
+  const StateCacheSnapshot all = states_.snapshot();
+  const uint64_t allBlocks = kv_.diskBlocks(), allBytes = all.diskBytes + kv_.diskBytes();
+  for (std::optional<CacheEvictionCandidate> oldest;
+       diskBudget_ && diskBudget_->usedBytes() > diskBudget_->limitBytes() / kTakenBackShare &&
+       states_.snapshot().entries > 1 && (oldest = states_.diskCandidate(false));) {
+    static_cast<void>(releaseState(oldest->id, true, false));
+    while (unneededWindow() || kv_.unneededCopy())
+      static_cast<void>(freeDiskSpace(false, false));
+  }
   const StateCacheSnapshot held = states_.snapshot();
   result.states = held.entries;
   result.blocks = kv_.diskBlocks();
   result.bytes = held.diskBytes + kv_.diskBytes();
+  result.releasedStates = static_cast<uint32_t>(all.entries - held.entries);
+  result.releasedBlocks = static_cast<uint32_t>(allBlocks - result.blocks);
+  result.releasedBytes = allBytes - result.bytes;
   adoption_ = result;
   return result;
 }

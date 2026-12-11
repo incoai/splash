@@ -1184,7 +1184,11 @@ blocks of a point's chain again leaves their copies to the point: they count as
 its copies, not as the request's KV. One whose KV spills writes its own over
 them before its pages spill.
 
-A start takes back every recorded point whose chain is whole. A clean stop
+A start takes back the recorded points whose chains are whole, those used last
+first, while they fit half of the quota, and frees the rest, so that the
+conversations to come have room for their points however full the last process
+left the cache; its log line says what it took back and what it released
+(points, KV blocks, MiB). A clean stop
 writes the waiting points (newest first, up to 6 s; while the write budget is
 spent none, and the log says how many it left), gives up the copies no point
 needs (up to 2 s), such as those of the blocks a long request wrote past its

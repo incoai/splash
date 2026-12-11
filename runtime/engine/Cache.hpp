@@ -171,7 +171,16 @@ struct CacheAdoption final {
   // Records left behind, damaged, incomplete or of no state, and copies
   // given up for the quota.
   uint32_t dropped = 0;
+  // The points used longest ago, their KV blocks and bytes, that the start
+  // released so that what it keeps fits kTakenBackShare of the limit.
+  uint32_t releasedStates = 0;
+  uint32_t releasedBlocks = 0;
+  uint64_t releasedBytes = 0;
 };
+// A start keeps the points used last within the limit over this, half: a
+// loop's finished conversations, never resumed, filled a 10 GiB quota, and
+// as points no copy ahead takes left the live ones no room for a new point.
+inline constexpr uint64_t kTakenBackShare = 2;
 
 // What spilling holds and did (/status kv_spill). Spilled blocks, whose
 // pages hold only their index, and their copies' bytes; write-through of

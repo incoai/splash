@@ -1081,15 +1081,16 @@ std::vector<uint32_t> promptOfState(uint32_t block) {
   return std::vector<uint32_t>(KvCache::pageTokens + 1, block);
 }
 
-// Adoption under a lower limit gives up the oldest copies until the rest fits.
+// Adoption under a lower limit gives up the oldest copies until the rest fits its share of it
+// (kTakenBackShare).
 void testAdoptionTrimsToTheLimit() {
   const test::TemporaryDirectory directory("splash-adoption");
   const model::SlotFile::Persistence persistence{
       directory.path() / "state.slots", directory.path() / "state.records", {}, sizeof(StateLabel)};
   const std::vector<std::vector<std::byte>> kv = writeThreeStates(persistence);
   // The volume leaves less than the quota now.
-  auto budget = std::make_shared<model::DiskBudget>(3 * kHostPageBytes);
-  budget->setLimitBytes(2 * kHostPageBytes);
+  auto budget = std::make_shared<model::DiskBudget>(3 * kTakenBackShare * kHostPageBytes);
+  budget->setLimitBytes(2 * kTakenBackShare * kHostPageBytes);
   model::SlotFile file(kHostPageBytes, budget, persistence);
   Process next(true, budget);
   adoptStates(next, file, kv);
@@ -1110,7 +1111,8 @@ void testLowerLimitKeepsCopiesInUse() {
   const model::SlotFile::Persistence persistence{
       directory.path() / "state.slots", directory.path() / "state.records", {}, sizeof(StateLabel)};
   const std::vector<std::vector<std::byte>> kv = writeThreeStates(persistence);
-  auto budget = std::make_shared<model::DiskBudget>(3 * kHostPageBytes);
+  // A quota a start takes the three states back within (kTakenBackShare).
+  auto budget = std::make_shared<model::DiskBudget>(3 * kTakenBackShare * kHostPageBytes);
   model::SlotFile file(kHostPageBytes, budget, persistence);
   Process next(true, budget);
   adoptStates(next, file, kv);
@@ -2104,6 +2106,108 @@ void testSupersededPointsOfNoBytesMakeRoomAhead() {
   }
 }
 
+// A loop's case: four conversations one after another, each two strides past the head they share,
+// none resumed, their states of no bytes, fill the quota to its last byte. A restart keeps what was
+// used last within its share of the quota (kTakenBackShare), the newest conversation and the head,
+// and releases the rest, so that a new conversation's points find room; before the change it took
+// all four back, and as points taken back, which no copy ahead takes, they left the new one's points
+// refused with the quota full.
+void testARestartTakesBackTheNewestConversations() {
+  constexpr uint32_t kConversations = 4, kTurns = 2;
+  const uint64_t kQuota = uint64_t{1 + kConversations * kTurns} * kStridePages * 100;
+  const uint32_t memoryPages = 2 * (1 + kConversations * kTurns) * kStridePages;
+  uint64_t request = 0;
+  // A turn a stride longer than the conversation's last, whose point write-behind copies; the
+  // prompt's end is its head's where `head`.
+  const auto turn = [&](Process &at, WriteBehind &writes, std::vector<uint32_t> &prompt, uint32_t seed,
+                        bool head = false) {
+    const std::vector<uint32_t> more = promptOf(seed, kStridePages);
+    prompt.insert(prompt.end(), more.begin(), more.end());
+    std::vector<uint32_t> asked = prompt;
+    asked.push_back(7);
+    at.cache.beginRequest(++request);
+    if (const CacheLookup lookup = at.cache.lookup(asked, {}); lookup.state) {
+      require(at.cache.restoreRequest(request, lookup).granted(), "the turn did not restore its prefix");
+      at.tier.complete();
+      static_cast<void>(at.cache.pollTransfers());
+    }
+    require(admitTokens(at.cache, request, prompt.size()).granted(), "the turn's KV was not admitted");
+    at.cache.publishCommittedBlocks(request, prompt, static_cast<uint32_t>(prompt.size()), {});
+    const uint64_t block = at.cache.blockAt(request, static_cast<uint32_t>(prompt.size()));
+    if (head)
+      at.cache.noteHead(block);
+    at.publish(block, false, request);
+    at.cache.endRequest(request);
+    writes.published(block, static_cast<uint32_t>(prompt.size()), 0.0);
+    land(at, writes, 0.0);
+  };
+  const auto resumed = [](Process &at, std::vector<uint32_t> prompt) {
+    prompt.push_back(7);
+    return at.cache.lookup(prompt, {}).resumeBoundary();
+  };
+  const auto quota = std::make_shared<model::DiskBudget>(kQuota);
+  Process process(true, 2 * memoryPages, quota);
+  process.storage.budgetPages = memoryPages;
+  process.tier.budget = quota;
+  process.shelf->quota = quota;
+  process.shelf->stateBytes = 0;
+  WriteBehind writes(process.cache);
+  std::vector<uint32_t> head;
+  turn(process, writes, head, 900'000, true);
+  std::vector<uint32_t> prompts[kConversations];
+  for (uint32_t each = 0; each < kConversations; ++each) {
+    prompts[each] = head;
+    for (uint32_t step = 0; step < kTurns; ++step)
+      turn(process, writes, prompts[each], 100'000 * (each + 1) + 1000 * step);
+  }
+  require(!writes.snapshot().refused && quota->usedBytes() == kQuota,
+          "fixture: the conversations did not fill the quota, " + std::to_string(quota->usedBytes()) + " of " +
+              std::to_string(kQuota) + " bytes, " + std::to_string(writes.snapshot().refused) + " points refused");
+  process.cache.checkInvariants();
+  // A clean stop: each state's label takes its last use, the head's the newest conversation's.
+  process.cache.closePersistentTier();
+
+  const auto left = std::make_shared<model::DiskBudget>(kQuota);
+  Process next(true, 2 * memoryPages, left);
+  next.storage.budgetPages = memoryPages;
+  next.tier.budget = left;
+  next.shelf->quota = left;
+  next.shelf->stateBytes = 0;
+  const CacheAdoption taken = next.adopt(process.kvLabels(), process.stateLabels());
+  const uint64_t tookBytes = left->usedBytes();
+  uint32_t resumes[kConversations];
+  for (uint32_t each = 0; each < kConversations; ++each)
+    resumes[each] = resumed(next, prompts[each]);
+  // A new conversation from the head, three strides.
+  WriteBehind after(next.cache);
+  std::vector<uint32_t> fresh = head;
+  for (uint32_t step = 0; step < 3; ++step)
+    turn(next, after, fresh, 500'000 + 1000 * step);
+  const WriteBehindSnapshot ahead = after.snapshot();
+  std::cout << "a restart at a full quota of " << kQuota << " bytes: took back " << taken.states << " points over "
+            << taken.blocks << " KV blocks (" << taken.bytes << " bytes, " << tookBytes << " of the quota), released "
+            << taken.releasedStates << " points over " << taken.releasedBlocks << " KV blocks ("
+            << taken.releasedBytes << " bytes); the conversations resume at " << resumes[0] << ' ' << resumes[1]
+            << ' ' << resumes[2] << ' ' << resumes[3] << " of " << prompts[0].size()
+            << " tokens; a new conversation's points: " << ahead.durable << " durable, " << ahead.refused
+            << " refused\n";
+  // The control: what the start keeps fits its share, and what it released is the rest.
+  require(tookBytes <= kQuota / kTakenBackShare && taken.bytes == tookBytes,
+          "a restart took back " + std::to_string(tookBytes) + " of a quota of " + std::to_string(kQuota) +
+              " bytes, more than its share");
+  require(taken.releasedStates && taken.bytes + taken.releasedBytes == kQuota &&
+              taken.blocks + taken.releasedBlocks == (1 + kConversations * kTurns) * kStridePages,
+          "a restart did not report what it released");
+  require(resumes[kConversations - 1] == prompts[kConversations - 1].size(),
+          "a restart did not take back the newest conversation whole");
+  for (uint32_t each = 0; each + 1 < kConversations; ++each)
+    require(resumes[each] == head.size(), "conversation " + std::to_string(each) +
+                                              ", used before the newest, does not resume at the head it shares");
+  require(!ahead.refused && ahead.durable, "a new conversation's points found no room after a restart");
+  require(resumed(next, fresh) == fresh.size(), "the new conversation does not resume at its end");
+  next.cache.checkInvariants();
+}
+
 // A request's restore refreshes the copies on its chain, once, on the engine's thread: on a chain of
 // 8,100 blocks (260K tokens of Inkling-2-Mini), every block with a copy, restoring it from memory
 // stays within a bound a tick can afford (the refresh alone measured 0.17 ms at 3,100 blocks and
@@ -2931,6 +3035,7 @@ int main() {
     testAFullQuotaDoesNotRotate();
     testAFullQuotaDoesNotRotate(CacheWindowPolicy{2, 1});
     testSupersededPointsOfNoBytesMakeRoomAhead();
+    testARestartTakesBackTheNewestConversations();
     testARestoreRefreshesItsChainWithinATick();
     testAPointGivenUpAfterItWasDurableIsNoBase();
     testAPointWhoseChainLostACopyIsNoBase();
