@@ -21,12 +21,14 @@
 
 #include "model/Gemma4.hpp"
 
+#include "model/Gemma4Mtp.hpp"
 #include "model/SafetensorsTarget.hpp"
 #include "model/SparseRowStore.hpp"
 #include "ops/AneFfn.hpp"
 #include "ops/Gemma4Ffn.hpp"
 #include "ops/MoE.hpp"
 #include "ops/Normalization.hpp"
+#include "ops/PageStorage.hpp"
 
 #include <array>
 #include <memory>
@@ -162,6 +164,17 @@ public:
       throw std::invalid_argument("Gemma 4's target runs a MoE block beside a dense FFN in every layer");
     gateUps_.reserve(weights.layers.size());
     for (const Gemma4LayerWeights &layer : weights.layers) gateUps_.push_back(denseGateUp(layer));
+    if (weights.mtp) mtp_.emplace(backend, *weights.mtp, geometry_, operators);
+  }
+
+  [[nodiscard]] uint32_t headDraftDepth() const noexcept override { return mtp_ ? weights_.mtp->depth : 0; }
+  void addHeadDraft(metal::CommandGraph &graph, const kv::PageStorage &kv,
+                    const QwenHeadDraftLane &lane) const override {
+    if (!mtp_) QwenTarget::addHeadDraft(graph, kv, lane);
+    mtp_->add(graph, weights_.tokenEmbedding, geometry_.embeddingScale, kv.layers(), lane);
+  }
+  [[nodiscard]] std::vector<uint32_t> headDraftTokens() const override {
+    return mtp_ ? mtp_->tokens() : std::vector<uint32_t>{};
   }
 
   std::vector<metal::MetalBuffer> addPrefill(metal::CommandGraph &graph, std::span<const QwenTargetPrefillChunk> chunks,
@@ -278,6 +291,7 @@ private:
   const Gemma4Weights &weights_;
   // Each layer's gate | up (denseGateUp), where its pair fuses.
   std::vector<std::optional<ops::Projection>> gateUps_;
+  std::optional<Gemma4MtpChain> mtp_;
 };
 
 } // namespace
