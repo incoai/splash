@@ -4,7 +4,9 @@
 #include "metal/MetalBackend.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
+#include <cmath>
 #include <limits>
 #include <stdexcept>
 #include <type_traits>
@@ -237,6 +239,46 @@ bool NativeRuntime::handleRequest(protocol::RequestFrame &request) {
     engineRequest.flags = request.flags & kRequestFlagBits;
     engineRequest.thinkingBudget = request.thinkingBudget;
     engineRequest.cacheSalt = request.cacheSalt;
+    if (!request.steeringVectorName.empty()) {
+      const int32_t vectorId = config_.findSteeringVector
+                                   ? config_.findSteeringVector(request.steeringVectorName)
+                                   : -1;
+      if (vectorId < 0) {
+        requestError(request.requestId, "invalid_request",
+                     "unknown steering vector: " + request.steeringVectorName);
+        return true;
+      }
+      if (!std::isfinite(request.steeringProjScale) ||
+          !std::isfinite(request.steeringAddScale)) {
+        requestError(request.requestId, "invalid_request",
+                     "steering scales must be finite");
+        return true;
+      }
+      engineRequest.steering = {vectorId, request.steeringProjScale,
+                                request.steeringAddScale};
+      if (engineRequest.steering.active()) {
+        const auto mix64 = [](uint64_t x) {
+          x += 0x9E3779B97F4A7C15ULL;
+          x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+          x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+          return x ^ (x >> 31);
+        };
+        const float normProj =
+            request.steeringProjScale == 0.0F ? 0.0F : request.steeringProjScale;
+        const float normAdd =
+            request.steeringAddScale == 0.0F ? 0.0F : request.steeringAddScale;
+        const uint64_t a = (uint64_t{static_cast<uint32_t>(vectorId)} << 32) |
+                           std::bit_cast<uint32_t>(normProj);
+        const uint64_t b = std::bit_cast<uint32_t>(normAdd);
+        engineRequest.cacheSalt.lo ^= mix64(a ^ mix64(b ^ 0x5356454330303031ULL));
+        engineRequest.cacheSalt.hi ^= mix64(b ^ mix64(a ^ 0x7374656572696E67ULL));
+      }
+    } else if (request.steeringProjScale != 0.0F ||
+               request.steeringAddScale != 0.0F) {
+      requestError(request.requestId, "invalid_request",
+                   "steering scales require a steering vector name");
+      return true;
+    }
     engineRequest.returnProgress =
         request.flags & protocol::kReturnProgressFlag;
     engineRequest.deadlineMilliseconds =

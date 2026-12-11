@@ -229,6 +229,9 @@ class Job:
     requested_max_new_tokens: int | None = None
     # The request's cache_salt hashed to 128 bits; zero without one.
     cache_salt: int = 0
+    steering_vector_name: str = ""
+    steering_proj_scale: float = 0.0
+    steering_add_scale: float = 0.0
     latency: RequestLatency | None = None
 
     @property
@@ -1207,6 +1210,9 @@ class NativeBackend:
             cache_salt=job.cache_salt,
             thinking_budget=budget,
             head_tokens=job.head_tokens,
+            steering_vector_name=job.steering_vector_name,
+            steering_proj_scale=job.steering_proj_scale,
+            steering_add_scale=job.steering_add_scale,
         )
         return engine_runtime.GenerationRequest(
             frame,

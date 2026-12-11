@@ -63,6 +63,7 @@ using QwenMixerWeights = std::variant<QwenGdnWeights, QwenAttentionWeights>;
 
 class ExpertStore;
 class SparseRowStore;
+class SteeringBank;
 
 // A Qwen target's weights outside its layers and the record of every file
 // its weights were read from. A MoE target whose routed experts stream reads
@@ -256,6 +257,7 @@ struct QwenTargetStateCapture final {
 struct QwenTargetRequest final {
   std::span<const uint32_t> tokens;
   std::function<std::array<uint32_t, 3>(uint64_t)> rotary;
+  SteeringSpec steering{};
 };
 
 // A run of a prompt chunk's rows, from chunk row `begin`, whose embedding
@@ -621,6 +623,10 @@ public:
   // table.
   [[nodiscard]] virtual std::vector<uint32_t> verifyTableRows(const ops::LaneRows &rows) const;
 
+  void setSteeringBank(std::shared_ptr<const SteeringBank> bank) noexcept {
+    steeringBank_ = std::move(bank);
+  }
+
 protected:
   QwenTarget(const QwenTargetWeightsBase &weights, const QwenTargetGeometry &geometry, metal::MetalBackend &backend,
              const ops::ExecutionPlans &operators);
@@ -863,6 +869,7 @@ protected:
   QwenTargetGeometry geometry_;
   metal::MetalBackend &backend_;
   const ops::ExecutionPlans &operators_;
+  std::shared_ptr<const SteeringBank> steeringBank_;
 
 private:
   void requirePrefill(std::span<const QwenTargetPrefillChunk> chunks, const kv::PageStorage &kv,

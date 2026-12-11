@@ -11,6 +11,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 
@@ -36,6 +37,7 @@ struct NativeLoopConfig {
   std::function<void()> engineFailed;
   std::function<uint64_t()> unixMicros = systemUnixMicros;
   std::function<double()> monotonicMilliseconds = awakeMilliseconds;
+  std::function<int32_t(std::string_view)> findSteeringVector;
 };
 
 // Translates native protocol messages and events at the Engine boundary.

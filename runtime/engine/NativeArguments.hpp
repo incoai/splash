@@ -103,6 +103,8 @@ struct NativeArguments final {
   // --weights original|auto: whether the target's 16-bit projections load as
   // Q8_0 or as their files store them (RuntimeResourcesConfig::weights).
   model::gguf::Float16Weights weights = model::gguf::Float16Weights::Published;
+  // --steering-vec PATH (repeatable): SVEC0001 activation steering vector files.
+  std::vector<std::string> steeringVecPaths;
 };
 
 // Reads `serve-native MODEL_DIRECTORY MAX_CONTEXT|auto MAX_MEMORY_BYTES|auto

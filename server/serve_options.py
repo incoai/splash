@@ -405,6 +405,37 @@ def parse_served_model_name(value):
     return value
 
 
+def parse_steering_alias(value):
+    """A --steering-alias ALIAS=VECTOR[:PROJ[:ADD]] as (alias, (vector, proj, add))."""
+    alias, separator, spec = value.partition("=")
+    if not separator or not alias or not spec:
+        raise argparse.ArgumentTypeError(
+            "must be ALIAS=VECTOR[:PROJ_SCALE[:ADD_SCALE]]"
+        )
+    parse_served_model_name(alias)
+    parts = spec.split(":")
+    if len(parts) > 3 or not parts[0]:
+        raise argparse.ArgumentTypeError(
+            "must be ALIAS=VECTOR[:PROJ_SCALE[:ADD_SCALE]]"
+        )
+    vector = parts[0]
+    try:
+        proj = float(parts[1]) if len(parts) >= 2 and parts[1] != "" else 0.0
+        add = float(parts[2]) if len(parts) == 3 and parts[2] != "" else 0.0
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            "steering scales must be finite numbers"
+        ) from None
+    if not (math.isfinite(proj) and math.isfinite(add)):
+        raise argparse.ArgumentTypeError("steering scales must be finite numbers")
+    return alias, (vector, proj, add)
+
+
+def _steering_alias_text(entry):
+    alias, (vector, proj, add) = entry
+    return f"{alias}={vector}:{proj}:{add}"
+
+
 def parse_host(value):
     """An address to bind, which the bind checks, or unix:PATH with the path
     of a UNIX socket."""
@@ -1145,6 +1176,31 @@ SERVE_OPTIONS = (
         ),
         engine=EngineArgument("--idle-sleep", text=_spelled("allow")),
     ),
+    ServeOption(
+        "--steering-vec",
+        "requests",
+        dict(
+            action="append",
+            type=str,
+            default=[],
+            metavar="PATH",
+            help="SVEC0001 runtime activation steering vector file (repeatable)",
+        ),
+        engine=EngineArgument("--steering-vec"),
+    ),
+    ServeOption(
+        "--steering-alias",
+        "requests",
+        dict(
+            action="append",
+            type=parse_steering_alias,
+            default=[],
+            metavar="ALIAS=VEC[:PROJ[:ADD]]",
+            help="expose a steered model name in /v1/models with preset "
+            "projection/additive scales (repeatable)",
+        ),
+        text=_steering_alias_text,
+    ),
 )
 
 
@@ -1229,6 +1285,9 @@ def engine_argv(args):
             continue
         if isinstance(engine.at, int):
             positional[engine.at] = engine.text(value)
+        elif option.options.get("action") == "append":
+            for item in value:
+                flags.extend((engine.at, engine.text(item)))
         else:
             flags.extend((engine.at, engine.text(value)))
     return [positional[position] for position in sorted(positional)] + flags

@@ -245,6 +245,7 @@ bootstrapConfig(const engine::NativeArguments &arguments) {
   config.resources.lanes = arguments.lanes;
   config.resources.int8Activations = arguments.int8Activations;
   config.resources.weights = arguments.weights;
+  config.resources.steeringVecPaths = arguments.steeringVecPaths;
   config.nativeLoop.engine.maxContext = arguments.maxContext;
   config.nativeLoop.engine.decodeShare = arguments.decodeShare;
   return config;

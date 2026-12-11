@@ -328,6 +328,18 @@ OPTIONS = {
     "--allow-idle-sleep": ([(["--allow-idle-sleep"], True)], []),
     "--no-webui": ([(["--no-webui"], True)], []),
     "--strict-thinking": ([(["--strict-thinking"], True)], []),
+    "--steering-vec": values(
+        "--steering-vec",
+        {"/tmp/refusal.svec": "/tmp/refusal.svec"},
+        (),
+        repeatable=True,
+    ),
+    "--steering-alias": values(
+        "--steering-alias",
+        {"qwen4-direct=refusal:1.0:0.0": ("qwen4-direct", ("refusal", 1.0, 0.0))},
+        ("bad", "bad=vec:nan", "bad name=vec:1.0"),
+        repeatable=True,
+    ),
 }
 
 

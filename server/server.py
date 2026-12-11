@@ -1631,6 +1631,7 @@ def main():
             default_reasoning_effort=args.default_reasoning_effort,
             default_thinking_token_budget=args.thinking_token_budget,
             strict_thinking=args.strict_thinking,
+            steering_aliases=dict(args.steering_alias),
         )
         server.app = app
         server.server_activate()

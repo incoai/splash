@@ -171,6 +171,19 @@ struct ThinkingBudget final {
   bool operator==(const ThinkingBudget &) const = default;
 };
 
+// Per-request runtime activation steering parameters referencing a vector loaded
+// into LoadedModel::steeringBank.
+struct SteeringSpec final {
+  int32_t vectorId = -1;
+  float projScale = 0.0F;
+  float addScale = 0.0F;
+
+  [[nodiscard]] bool active() const noexcept {
+    return vectorId >= 0 && (projScale != 0.0F || addScale != 0.0F);
+  }
+  bool operator==(const SteeringSpec &) const = default;
+};
+
 // Immutable view of the fields a model needs to activate a sequence.  Engine
 // priority and deadline policy deliberately do not cross this boundary.
 struct ModelRequest final {
@@ -193,6 +206,7 @@ struct ModelRequest final {
   // before it are neither staged nor encoded; their spans still place
   // rotary positions.
   uint32_t restoredTokens = 0;
+  SteeringSpec steering{};
 };
 
 // One image in the prompt: the run of placeholder tokens it occupies (one per
