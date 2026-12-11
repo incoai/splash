@@ -2,3 +2,9 @@ target-version = "py313"
 
 [lint]
 select = ["E4", "E7", "E9", "F", "I"]
+
+# Pin the repo's three top-level packages as first-party so isort sorts them
+# identically no matter which config discovers the file or what src ruff
+# infers. Repo imports are written stdlib / third-party / (dev|install|server).
+[lint.isort]
+known-first-party = ["dev", "install", "server"]
