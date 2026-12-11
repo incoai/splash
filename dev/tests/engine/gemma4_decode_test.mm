@@ -18,6 +18,8 @@
 //   cycles than tokens.
 // - A start measures the step costs of such a model as of any other
 //   (Runtime::warmupDecodeBatch).
+// - A reply captures its states in decode, and a follow-up that renders it
+//   back resumes within a page of its end and decodes as a cold prompt does.
 //
 //   gemma4-decode METALLIB
 
@@ -114,6 +116,11 @@ struct Decoded final {
   // Of a decode of the anchors alone: the logits that selected each token,
   // its prompt's last row's and then each cycle's one row's.
   std::vector<std::vector<float>> logits;
+  // Of a decode that captures its reply's states: how many its cycles
+  // sealed, and the last, at `capturedAt` tokens.
+  uint32_t captures = 0;
+  std::shared_ptr<const CompositeState> captured;
+  uint32_t capturedAt = 0;
 };
 
 // How a run's cycles take their rows.
@@ -130,6 +137,13 @@ struct Request final {
   std::vector<uint32_t> prompt;
   bool ignoreStops = false;
   std::optional<ThinkingBudget> thinking{};
+  // Its cycles capture the state of each page their rows may reach, as the
+  // engine reserves a reply's (Engine::reserveReplyCapture).
+  bool captures = false;
+  // It resumes from this state at `resumeAt` tokens of its prompt, whose
+  // K/V up to there its lane's pages hold, and prefills the rest.
+  std::shared_ptr<const CompositeState> resume{};
+  uint32_t resumeAt = 0;
 };
 
 // A draftless model root of the small Gemma 4, its runtime's KV and states.
@@ -197,9 +211,16 @@ public:
       tables[lane].resize(lanePages_);
       std::iota(tables[lane].begin(), tables[lane].end(), lane * lanePages_);
       const auto count = static_cast<uint32_t>(request.prompt.size());
-      BatchPlan prefill{.kind = WorkKind::Prefill, .items = {{request.id, count, 0}}, .decodeStage = DecodeStage::Regular};
-      ModelBatchItem item = windowed(ModelBatchItem{request.id, 0, count, tables[lane], 1});
-      item.inputTokens = requests[lane].prompt;
+      const uint32_t from = requests[lane].resume ? requests[lane].resumeAt : 0;
+      if (requests[lane].resume) {
+        require(!executor.beginRestore(request.id, from, requests[lane].resume, true, {}),
+                "a RAM state's restore returned a read");
+        executor.setDraftContextPlan(request.id, planDraftContext(from, count, {}));
+      }
+      BatchPlan prefill{
+          .kind = WorkKind::Prefill, .items = {{request.id, count - from, from}}, .decodeStage = DecodeStage::Regular};
+      ModelBatchItem item = windowed(ModelBatchItem{request.id, from, count - from, tables[lane], 1});
+      item.inputTokens = std::span(requests[lane].prompt).subspan(from);
       const std::vector<ModelStepResult> prefilled = executor.prefill(prefill, std::span(&item, 1));
       require(prefilled.size() == 1 && prefilled[0].failure.empty(), "a prompt's prefill failed");
       positions[lane] = count;
@@ -215,8 +236,20 @@ public:
       for (uint32_t lane = 0; lane < lanes; ++lane) {
         if (!open[lane]) continue;
         plan.items.push_back({ids[lane], 0});
-        items.push_back(windowed(ModelBatchItem{ids[lane], positions[lane], 0, tables[lane], 1}));
+        ModelBatchItem &item = items.emplace_back(windowed(ModelBatchItem{ids[lane], positions[lane], 0, tables[lane], 1}));
         running.push_back(lane);
+        // The next page, where the cycle's rows may reach it within the
+        // lane's output left.
+        const auto position = static_cast<uint32_t>(positions[lane]);
+        const uint32_t page = (position / kv::kPageTokens + 1) * kv::kPageTokens;
+        const auto left = static_cast<uint32_t>(answer - result[lane].tokens.size());
+        if (requests[lane].captures &&
+            page - position <= std::min(model::ExecutionLimits::targetVerifyRows, left)) {
+          require(executor.capturesInDecode(), "a draftless model captures no state in decode");
+          metal::AllocationFailure refusal;
+          item.stateCaptures.push_back({page, executor.reserveState(ids[lane], page, refusal)});
+          require(item.stateCaptures.back().reservation != nullptr, "a reply capture's buffers were refused");
+        }
       }
       const std::vector<ModelStepResult> decoded = executor.decode(plan, items);
       require(decoded.size() == running.size(), "a decode step lost a lane");
@@ -224,6 +257,11 @@ public:
         const ModelStepResult &step = decoded[index];
         Decoded &lane = result[running[index]];
         require(step.failure.empty(), "a decode cycle failed: " + step.failure);
+        if (!step.capturedStates.empty()) {
+          ++lane.captures;
+          lane.captured = step.capturedStates.back();
+          lane.capturedAt = items[index].stateCaptures.back().tokens;
+        }
         lane.tokens.insert(lane.tokens.end(), step.outputTokens.begin(), step.outputTokens.end());
         ++lane.cycles;
         lane.proposed += step.draftedTokens;
@@ -432,6 +470,41 @@ int run(const char *metallib) {
       std::printf("FAILED: measured costs left no lookup proposal accepted\n");
       ++failures;
     }
+  }
+  // A reply captures its states in decode as a drafted model's does
+  // (Runtime::capturesInDecode), a page at a time, its state being its
+  // lengths, and its last, within a page of the reply's end, is the point a
+  // follow-up that renders the reply back resumes from: the follow-up decodes
+  // the tokens a cold decode of its whole prompt does.
+  for (const bool repeats : {false, true}) {
+    Request first{repeats ? repeated(200, 11, vocabulary, 8) : novel(200, vocabulary, 9)};
+    first.ignoreStops = true;
+    first.captures = true;
+    const Decoded reply = harness.decode(*plain, first, repeats ? Rows::Chosen : Rows::Anchors);
+    const auto end = static_cast<uint32_t>(first.prompt.size() + reply.tokens.size() - 1);
+    report(repeats ? "reply, repeated" : "reply, novel", "captures", reply);
+    if (!reply.captured || reply.captures < 2 || reply.capturedAt <= first.prompt.size() ||
+        reply.capturedAt > end || end - reply.capturedAt >= kv::kPageTokens) {
+      std::printf("FAILED: a draftless reply of %zu tokens captured %u states, the last at %u of %u\n",
+                  reply.tokens.size(), reply.captures, reply.capturedAt, end);
+      ++failures;
+      continue;
+    }
+    Request next{first.prompt};
+    next.prompt.insert(next.prompt.end(), reply.tokens.begin(), reply.tokens.end());
+    const std::vector<uint32_t> turn = novel(24, vocabulary, 10);
+    next.prompt.insert(next.prompt.end(), turn.begin(), turn.end());
+    next.ignoreStops = true;
+    Request resumed = next;
+    resumed.resume = reply.captured;
+    resumed.resumeAt = reply.capturedAt;
+    // In one-row steps: the K/V of the reply its decode wrote rounds
+    // otherwise than a prefill's, and steps of more rows round otherwise
+    // again; together they part from a cold decode by 3.36 at a token
+    // (beyond kNearTie), each alone within it (M3 Pro).
+    const Decoded followed = harness.decode(*plain, resumed, Rows::Anchors);
+    same(repeats ? "follow-up, repeated" : "follow-up, novel", "resumed", next,
+         harness.decode(*plain, next, Rows::Anchors), followed);
   }
   std::printf("gemma4-decode: %d failures, %u lookup tokens accepted, %u near ties (the largest %g)\n", failures,
               accepted, ties, largest);
