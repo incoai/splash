@@ -228,11 +228,27 @@ public:
     return true;
   }
 
+  bool text(uint32_t count, std::string &value) {
+    if (count > remaining())
+      return false;
+    value.assign(reinterpret_cast<const char *>(bytes_.data() + offset_), count);
+    offset_ += count;
+    return true;
+  }
+
   bool u32(uint32_t &value) {
     if (remaining() < 4)
       return false;
     value = loadU32(bytes_.data() + offset_);
     offset_ += 4;
+    return true;
+  }
+
+  bool text(uint32_t count, std::string &value) {
+    if (count > remaining())
+      return false;
+    value.assign(reinterpret_cast<const char *>(bytes_.data() + offset_), count);
+    offset_ += count;
     return true;
   }
 
@@ -244,6 +260,14 @@ public:
     return true;
   }
 
+  bool text(uint32_t count, std::string &value) {
+    if (count > remaining())
+      return false;
+    value.assign(reinterpret_cast<const char *>(bytes_.data() + offset_), count);
+    offset_ += count;
+    return true;
+  }
+
   bool f32(float &value) {
     uint32_t bits = 0;
     if (!u32(bits))
@@ -252,10 +276,26 @@ public:
     return true;
   }
 
+  bool text(uint32_t count, std::string &value) {
+    if (count > remaining())
+      return false;
+    value.assign(reinterpret_cast<const char *>(bytes_.data() + offset_), count);
+    offset_ += count;
+    return true;
+  }
+
   bool skip(uint64_t count) {
     if (count > remaining())
       return false;
     offset_ += static_cast<size_t>(count);
+    return true;
+  }
+
+  bool text(uint32_t count, std::string &value) {
+    if (count > remaining())
+      return false;
+    value.assign(reinterpret_cast<const char *>(bytes_.data() + offset_), count);
+    offset_ += count;
     return true;
   }
 
@@ -270,6 +310,14 @@ public:
       if (!u32(value))
         return false;
     }
+    return true;
+  }
+
+  bool text(uint32_t count, std::string &value) {
+    if (count > remaining())
+      return false;
+    value.assign(reinterpret_cast<const char *>(bytes_.data() + offset_), count);
+    offset_ += count;
     return true;
   }
 
@@ -316,6 +364,15 @@ std::optional<ProtocolIssue> validateRequest(const RequestFrame &request,
                    "absolute and remaining deadlines must be non-zero");
   }
   const bool scoring = !request.scoreTokens.empty();
+  if (!std::isfinite(request.steeringProjScale) ||
+      !std::isfinite(request.steeringAddScale)) {
+    return invalid(IssueCode::InvalidSampling,
+                   "steering scales must be finite");
+  }
+  if (request.steeringVectorName.size() > 256) {
+    return invalid(IssueCode::LimitExceeded,
+                   "steering vector name exceeds its limit");
+  }
   if (scoring) {
     if (request.logicalMaxOutputTokens != 0) {
       return invalid(IssueCode::InvalidCount,
@@ -346,6 +403,15 @@ std::optional<ProtocolIssue> validateRequest(const RequestFrame &request,
   if (request.headTokens >= request.promptTokens.size()) {
     return invalid(IssueCode::InvalidCount, "head must leave a prompt token");
   }
+  if (!std::isfinite(request.steeringProjScale) ||
+      !std::isfinite(request.steeringAddScale)) {
+    return invalid(IssueCode::InvalidSampling,
+                   "steering scales must be finite");
+  }
+  if (request.steeringVectorName.size() > 256) {
+    return invalid(IssueCode::LimitExceeded,
+                   "steering vector name exceeds its limit");
+  }
   if (scoring) {
     if (!request.imageSpans.empty()) {
       return invalid(IssueCode::InvalidCount,
@@ -367,6 +433,15 @@ std::optional<ProtocolIssue> validateRequest(const RequestFrame &request,
   }
   if (auto error = request.sampling.validationError()) {
     return invalid(IssueCode::InvalidSampling, std::string(*error));
+  }
+  if (!std::isfinite(request.steeringProjScale) ||
+      !std::isfinite(request.steeringAddScale)) {
+    return invalid(IssueCode::InvalidSampling,
+                   "steering scales must be finite");
+  }
+  if (request.steeringVectorName.size() > 256) {
+    return invalid(IssueCode::LimitExceeded,
+                   "steering vector name exceeds its limit");
   }
   if (scoring) {
     if (request.constraint != ConstraintMode::None) {
@@ -820,6 +895,7 @@ ProtocolResult<ClientMessage> decodeRequest(std::vector<uint8_t> &&payload,
   uint32_t scoreCount = 0;
   uint32_t thinkingEndCount = 0;
   uint32_t thinkingStartCount = 0;
+  uint32_t steeringNameBytes = 0;
   ThinkingBudget thinking;
   if (!reader.u64(request.requestId) || !reader.u8(priority) ||
       !reader.u8(constraint) ||
@@ -840,7 +916,9 @@ ProtocolResult<ClientMessage> decodeRequest(std::vector<uint8_t> &&payload,
       !reader.u64(request.cacheSalt.hi) || !reader.u32(thinking.tokens) ||
       !reader.u32(thinkingEndCount) || !reader.u32(thinking.alsoEnds) ||
       !reader.u32(request.headTokens) ||
-      !reader.u32(thinkingStartCount)) {
+      !reader.u32(thinkingStartCount) || !reader.u32(steeringNameBytes) ||
+      !reader.f32(request.steeringProjScale) ||
+      !reader.f32(request.steeringAddScale)) {
     return failure<ClientMessage>(
         makeIssue(FailureClass::ProtocolFatal, IssueCode::InvalidPayloadLength,
                   0, "request fixed payload is truncated"));
@@ -877,6 +955,11 @@ ProtocolResult<ClientMessage> decodeRequest(std::vector<uint8_t> &&payload,
         requestIssue(IssueCode::LimitExceeded, request.requestId,
                      "image span count exceeds its limit"));
   }
+  if (steeringNameBytes > 256) {
+    return failure<ClientMessage>(
+        requestIssue(IssueCode::LimitExceeded, request.requestId,
+                     "steering vector name exceeds its limit"));
+  }
   if (!reader.words(promptCount, request.promptTokens)) {
     return failure<ClientMessage>(
         requestIssue(IssueCode::InvalidPayloadLength, request.requestId,
@@ -899,11 +982,12 @@ ProtocolResult<ClientMessage> decodeRequest(std::vector<uint8_t> &&payload,
   const uint64_t wordBytes =
       (uint64_t{scoreCount} + thinkingEndCount + thinkingStartCount) *
       sizeof(uint32_t);
-  if (reader.remaining() != pixelBytes + wordBytes ||
+  if (reader.remaining() != pixelBytes + wordBytes + steeringNameBytes ||
       !reader.skip(pixelBytes) ||
       !reader.words(scoreCount, request.scoreTokens) ||
       !reader.words(thinkingEndCount, thinking.end) ||
-      !reader.words(thinkingStartCount, thinking.start)) {
+      !reader.words(thinkingStartCount, thinking.start) ||
+      !reader.text(steeringNameBytes, request.steeringVectorName)) {
     return failure<ClientMessage>(
         requestIssue(IssueCode::InvalidPayloadLength, request.requestId,
                      "image pixel, score or thinking token payload does not "

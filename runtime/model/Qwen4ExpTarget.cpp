@@ -4,6 +4,7 @@
 #include "model/Qwen4Exp.hpp"
 #include "model/RuntimeArenas.hpp"
 #include "model/SparseRowStore.hpp"
+#include "model/SteeringSvec.hpp"
 #include "ops/AneFfn.hpp"
 #include "ops/BlockIndexer.hpp"
 #include "ops/Embedding.hpp"
@@ -11,6 +12,7 @@
 #include "ops/NgramEmbedding.hpp"
 #include "ops/PageStorage.hpp"
 #include "ops/RowCopy.hpp"
+#include "ops/Steering.hpp"
 
 #include <algorithm>
 #include <stdexcept>
@@ -278,6 +280,7 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
                           step.decode ? addDecodeQsa(step, *layer.indexer) : addPrefillQsa(step, *layer.indexer));
       },
       layer.mixer);
+  addSteering(step, index, true);
   addMix(step, layer.ffnHyper, b.normalized, true);
   ops::MoE::addRouting(step.graph, step.ffn, layer.ffn, *step.moe);
 }
@@ -342,9 +345,52 @@ void Qwen4ExpTarget::addLoopProjection(PrefillStep &step, metal::MetalBuffer inp
 
 const ops::BlockMoeWeights *Qwen4ExpTarget::moe(uint32_t index) const { return &applications_[index]->ffn; }
 
+void Qwen4ExpTarget::addSteering(PrefillStep &step, uint32_t index, bool isAttn) const {
+  if (!steeringBank_ || step.sequences.empty()) return;
+  const SteeringSpec first = step.sequences.front().request.steering;
+  bool anyActive = false;
+  bool allSame = true;
+  for (const QwenTargetPrefillSequence &seq : step.sequences) {
+    if (seq.request.steering.active()) anyActive = true;
+    if (!(seq.request.steering == first)) allSame = false;
+  }
+  if (!anyActive) return;
+
+  const uint32_t layer = weights_.layout.loop().weightLayer(index);
+  if (allSame && first.active()) {
+    metal::MetalBuffer dir =
+        steeringBank_->layerBuffer(static_cast<uint32_t>(first.vectorId), layer, isAttn);
+    if (dir && step.rows > 0) {
+      ops::Steering::add(step.graph, step.scratch.branch, std::move(dir), step.rows,
+                         geometry_.hiddenSize, first.projScale, first.addScale);
+    }
+    return;
+  }
+
+  for (const QwenTargetPrefillSequence &seq : step.sequences) {
+    if (!seq.request.steering.active()) continue;
+    metal::MetalBuffer dir = steeringBank_->layerBuffer(
+        static_cast<uint32_t>(seq.request.steering.vectorId), layer, isAttn);
+    if (!dir) continue;
+    if (step.decode) {
+      ops::Steering::addLane(step.graph, step.scratch.branch, std::move(dir),
+                             step.buffers.laneRows, seq.lane, step.decode->step.laneCap,
+                             geometry_.hiddenSize, seq.request.steering.projScale,
+                             seq.request.steering.addScale);
+    } else if (seq.rows > 0) {
+      ops::Steering::add(
+          step.graph,
+          rowsOf<uint16_t>(step.scratch.branch, seq.rowBegin, seq.rows, geometry_.hiddenSize),
+          std::move(dir), seq.rows, geometry_.hiddenSize,
+          seq.request.steering.projScale, seq.request.steering.addScale);
+    }
+  }
+}
+
 void Qwen4ExpTarget::addPrefillExperts(PrefillStep &step, uint32_t index) const {
   const Qwen4Scratch &h = step.scratch;
   ops::MoE::addRouted(step.graph, step.ffn, applications_[index]->ffn, *step.moe);
+  addSteering(step, index, false);
   if (!defersCombine(step, index))
     ops::HyperConnection::addCombine(step.graph, h.streams, h.branch, h.weights, hyperShape(geometry_), step.rows);
   // The draft reads a decode step's every row of the layers it captures: the
