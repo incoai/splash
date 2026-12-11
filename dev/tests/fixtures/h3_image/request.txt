@@ -1,0 +1,19 @@
+# H3 Image request inputs from the H3 Image CPU reference (a dev tool kept
+# outside the tree), checked against torch and the official diffusers code;
+# read by image_request_test.mm. float32 values are their bits in hex.
+# The sigma grid the installer writes (image.sigmas), the adaLN tables'
+# timesteps (image.adaln.timesteps) and the references' (0.999), and the
+# schedule's sigma bits.
+sample_sigmas 1.0 0.9675236940383911 0.8875485062599182 0.75 0.5327739119529724 0.23200887441635132 0.0
+table_timesteps 0.0 0.03247630596160889 0.11245149374008179 0.25 0.4672260880470276 0.7679911255836487 0.999
+reference_timestep 0.999
+sigma_bits 3f800000 3f77afa2 3f633661 3f400000 3f0863df 3e6d93bc 00000000
+# noise seed count sha256 first last: torch.randn(count) of a fresh
+# CPU generator, float32 little-endian.
+noise 0 98304 9a074a382862489c90267b131766de17956346bc034634e89a3fcf32e936a03b bf901b85 3c7ce46e
+noise 42 98304 14ba925cf9d55e3bd00dc0c458153089dc731c457799f97405b5b92663a78311 3ff6a527 3f23d508
+noise 1234 98304 55c2953abffa4844dc950894995b28f054faf2955bce88c83b081a95978e4822 bde4ccb4 c03df398
+noise 1918 98304 db01d289f26bfc45663bd007526ec8da5ab175643e468287bbb68f879b25ed7e bf03061e 3fd81e76
+noise 0 393216 5fcda5168e79806398f0d097e40ce6df424b0422f2412bc5573b4491f5692b8f bf901b85 3f90fdaa
+noise 42 393216 a161d34a59402a5c802e42cf75b5d45efc8921d56f6a3a034476c9636082ece8 3ff6a527 3fa937df
+noise 1234 393216 76cfdd6035c48acd2a3bccbd47bf7ba38cadbd9ceb4fbd44d5e75d5d8c86e4eb bde4ccb4 3e867193
