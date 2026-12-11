@@ -45,7 +45,7 @@ def compare(r1: float, r2: float, r3: float, r4: float) -> dict:
     baseline = (r1 + r4) / 2
     candidate = (r2 + r3) / 2
     noise = max(abs(r1 - r4) / baseline, abs(r2 - r3) / candidate)
-    regression = candidate / baseline - 1
+    regression = (candidate - baseline) / baseline
     bound = max(REGRESSION_FLOOR, 2 * noise)
     if noise > NOISE_LIMIT:
         verdict = INCONCLUSIVE
