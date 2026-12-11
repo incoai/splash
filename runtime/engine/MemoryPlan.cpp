@@ -380,7 +380,7 @@ EngineMemoryPlan::Warmup EngineMemoryPlan::warmup(uint32_t runwayPages) const no
   const uint64_t room = saturatingSubtract(breakdown_.dynamicBudgetBytes,
                                            uint64_t{runwayPages} * breakdown_.kvPageBytes + model_.spill.heldBytes());
   const bool restores = room >= lane + restore;
-  const uint64_t widths = (room - (restores ? restore : 0)) / lane;
+  const uint64_t widths = (room - (restores ? restore : 0)) / std::max<uint64_t>(lane, 1);
   return {static_cast<uint32_t>(std::min<uint64_t>(breakdown_.maximumBatchWidth, widths)), restores};
 }
 

@@ -70,7 +70,8 @@ public:
   // those past an anchor estimated below `floor` (VerifyRowsParams), in
   // place of its cycles' choice (StepCosts::choose), which such steps do
   // not teach; none gives the choice back. A model loaded without a draft
-  // keeps its plain steps' row a lane, and none gives it that step back.
+  // takes a forced step of a row a lane, its anchors alone, which no host
+  // chain reaches: its cycles as they are without their lookup proposals.
   // For measuring steps' costs by their rows, and for steps whose lanes
   // take fewer rows than they hold.
   static void forceStepRows(Runtime &runtime, std::optional<uint32_t> rows, float floor = 0.0F);
@@ -84,7 +85,10 @@ public:
   // context and writes no state capture, so the draft's context falls
   // behind: a runtime that ran plain steps is not to draft again.
   // Unconstrained lanes only. None gives the step back to the cycles' choice,
-  // as forceStepRows(none) does. For measuring the target's verify alone
+  // as forceStepRows(none) does. A model loaded without a draft, whose every
+  // cycle is a plain step, takes the forced step alone: a lane's first rows
+  // past its anchor hold its host chain, the others its anchor
+  // (Runtime::Impl::layOutPlainRows). For measuring the target's verify alone
   // against another engine's (decode-profile --plain R).
   static void skipDraft(Runtime &runtime, std::optional<uint32_t> laneRows);
   // The next decode cycle of constrained request `requestId` gives each row

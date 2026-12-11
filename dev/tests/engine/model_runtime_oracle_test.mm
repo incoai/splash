@@ -3076,8 +3076,9 @@ void requireThinkingBudgetClosesThinking(model::Runtime &executor, bool hasDraft
           constexpr uint32_t rows = model::ExecutionLimits::draftQueryRows;
           const std::vector<uint32_t> &cycles = generated[lane].cycles;
           const uint32_t endCycles = cycles[first + length - 1] - cycles[first] + 1;
-          // A model loaded without a draft runs plain steps of one row a
-          // lane (Runtime: noDraft), so its end takes a cycle a token.
+          // A model loaded without a draft takes the rows its step leaves
+          // its chains (Runtime::Impl::layOutPlainRows), as few as one a
+          // lane, so its end may take a cycle a token.
           require(endCycles <= (hasDraft ? 1 + (length - 1 + rows - 1) / rows : length),
                   "a thinking budget's end took a decode cycle per token");
           mostEndCycles = std::max(mostEndCycles, endCycles);
@@ -3091,11 +3092,11 @@ void requireThinkingBudgetClosesThinking(model::Runtime &executor, bool hasDraft
           for (const auto &[anchor, drafted] : generated[lane].drafts) {
             const uint32_t committed = static_cast<uint32_t>(anchor) + 1;
             const bool ends = committed >= first && committed < first + length;
-            // A model loaded without a draft proposes none of a draft's.
-            const uint32_t proposals = !hasDraft ? 0
-                                                : std::min(model::ExecutionLimits::draftProposalTokens,
-                                                           committed < first ? first - committed : ~0U);
-            require(drafted == (ends ? 0 : proposals),
+            // A model loaded without a draft proposes its lookup chain alone,
+            // as long as its history repeats.
+            const uint32_t proposals = std::min(model::ExecutionLimits::draftProposalTokens,
+                                                committed < first ? first - committed : ~0U);
+            require(hasDraft ? drafted == (ends ? 0 : proposals) : drafted <= proposals,
                     "a cycle counted the end tokens it proposed as the draft's, or proposed past the thinking "
                     "it had left: " + std::to_string(drafted) + " drafted at token " + std::to_string(committed));
           }
@@ -3554,7 +3555,6 @@ void requireConstrainedFirstTokensKeepTheirLanes(model::Runtime &executor) {
 void requireThinkingEndVerifiesItsTokens(model::Runtime &executor, const model::LoadedModel &model, bool hasDraft) {
   const std::vector<uint32_t> &prompt = targetTokens->thinkingPrompt;
   const std::vector<uint32_t> &end = targetTokens->thinkingEnds[1];
-  const uint32_t rows = hasDraft ? model::ExecutionLimits::draftQueryRows : 1;
   const uint32_t length = static_cast<uint32_t>(prompt.size());
   const std::vector<uint32_t> pages = pageRange(108, 4);
   EngineRequest request = makeRequest(321, prompt, 64);
@@ -3562,6 +3562,11 @@ void requireThinkingEndVerifiesItsTokens(model::Runtime &executor, const model::
   beginCold(executor, request, 0);
   requireOpen(prefillChunk(executor, 321, 0, prompt, pages), "thinking end fixture");
   const ModelStepResult cycle = decodeOne(executor, 321, length, pages);
+  // A model loaded without a draft verifies the rows its step's costs choose.
+  const uint32_t rows =
+      hasDraft ? model::ExecutionLimits::draftQueryRows
+               : std::clamp<uint32_t>(static_cast<uint32_t>(cycle.outputTokens.size()), 1,
+                                      model::ExecutionLimits::draftQueryRows);
   const std::vector<uint32_t> gathered = model::RuntimeInstrumentation::lastTableRows(executor, 0);
   executor.end(321);
   require(std::ranges::equal(cycle.outputTokens, std::span(end).first(rows)),
@@ -4187,6 +4192,9 @@ void requireBatchedLanesMatchReordered(model::Runtime &executor, const model::Qw
     }
     Batch batch{std::vector<std::vector<std::vector<uint32_t>>>(width), {}};
     std::vector<uint64_t> positions(width, kPromptTokens);
+    // A model loaded without a draft shares a step's rows among its lanes'
+    // lookup chains in lane order, so its lanes take their anchors alone.
+    if (!drafted) model::RuntimeInstrumentation::forceStepRows(executor, width);
     for (uint32_t cycle = 0; cycle < kCycles; ++cycle) {
       BatchPlan plan{.kind = WorkKind::Decode, .decodeStage = DecodeStage::Regular};
       std::vector<ModelBatchItem> items(width);
@@ -4197,8 +4205,6 @@ void requireBatchedLanesMatchReordered(model::Runtime &executor, const model::Qw
       require(results.size() == width, label + ": the batch lost a lane");
       for (uint32_t request = 0; request < width; ++request) {
         const ModelStepResult &result = results[laneOf(request)];
-        // A model loaded without a draft runs plain steps of one row a lane
-        // and proposes no draft tokens.
         require(result.failure.empty() && !result.finished &&
                     (drafted ? result.draftedTokens == model::ExecutionLimits::draftProposalTokens
                              : result.draftedTokens == 0 && result.acceptedDraftTokens == 0 &&
@@ -4209,6 +4215,7 @@ void requireBatchedLanesMatchReordered(model::Runtime &executor, const model::Qw
         positions[request] += result.outputTokens.size() - result.outputTokensWithoutKv;
       }
     }
+    if (!drafted) model::RuntimeInstrumentation::forceStepRows(executor, std::nullopt);
     for (uint32_t request = 0; request < width; ++request)
       batch.committed.push_back(committedState(executor, states, laneOf(request)));
     for (uint32_t request = 0; request < width; ++request) executor.end(700 + request);
