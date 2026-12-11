@@ -16,8 +16,10 @@
 // The rows that outlive step 4 to step 5 are a prefill group's own (RuntimeArenas.hpp targetGroupTensor): h (the
 // hidden rows), the experts' input (Normalized), the dense FFN's output (AttentionOutput) and the routing; the
 // dense input, router input and gate | up rows are read within steps 2-4 and share the group's scratch.
-// Every row of every layer is computed (no last-rows output, QwenTarget::planOutputRows): a teacher-forced pass
-// reads every row's logits, and Gemma's last layer is a full one of 16 heads.
+// A prompt chunk's last layer, when the draft does not capture it, computes each sequence's last row alone past its
+// K/V stores (QwenTarget::planOutputRows), as the Qwen targets' do: a decode step, whose head reads every row's
+// logits, computes every row. Its steps 2-5 run on the read rows compacted to rows 0..: h over the output rows, the
+// layer's output over its input rows, which addReadRows then places.
 
 #include "model/Gemma4.hpp"
 
@@ -29,6 +31,7 @@
 #include "ops/MoE.hpp"
 #include "ops/Normalization.hpp"
 #include "ops/PageStorage.hpp"
+#include "ops/RowCopy.hpp"
 
 #include <array>
 #include <memory>
@@ -203,14 +206,19 @@ private:
     const Gemma4LayerWeights &layer = weights_.layers[index];
     const QwenTargetPrefillBuffers &b = step.buffers;
     const ops::Linear &linear = this->linear(step);
-    const uint32_t hidden = geometry_.hiddenSize, rows = step.rows;
-    step.readRows.clear();
+    const uint32_t hidden = geometry_.hiddenSize;
+    planOutputRows(step, index);
+    const uint32_t rows = step.outputRows();
     const metal::MetalBuffer input = b.hidden[index & 1];
     // 1. The attention, its o_proj rows alone.
     const ops::PreparedInput normalized =
-        ops::Normalization::addRms(step.graph, input, layer.inputNorm, b.normalized, hidden, rows, b.linearScratch,
-                                   linear.plan(layer.mixer.inputProjection, rows).input());
+        ops::Normalization::addRms(step.graph, input, layer.inputNorm, b.normalized, hidden, step.rows,
+                                   b.linearScratch, linear.plan(layer.mixer.inputProjection, step.rows).input());
     addPrefillMixer(step, layer.mixer, normalized, {b.attentionOutput, {}});
+    // The read rows' residual rows, compacted into the output rows, where h is computed.
+    const metal::MetalBuffer residual = step.readRows.empty() ? input : b.hidden[(index & 1) ^ 1];
+    for (uint32_t row = 0; row < step.readRows.size(); ++row)
+      ops::RowCopy::add(step.graph, input, {step.readRows[row], hidden, 0}, residual, {row, hidden, 0}, 1, hidden);
     // 2. h over x, and its three normed inputs. The dense FFN's input, gate | up and intermediate are
     // the step's tensors whole, as every family binds a projection's: its plans read and write their storage rows
     // (Gemma4Ffn::denseStorageRows; 33 rows store 48), past `rows` (a GPU smoke without it: "projection input buffer
@@ -221,8 +229,8 @@ private:
     const metal::MetalBuffer routerInput = b.fullQueries;
     ops::Gemma4Ffn::addInputs(step.graph,
                               {.attention = b.attentionOutput,
-                               .residual = input,
-                               .h = input,
+                               .residual = residual,
+                               .h = residual,
                                .denseInput = denseInput,
                                .moeInput = b.normalized,
                                .routerInput = routerInput},
@@ -250,7 +258,7 @@ private:
     metal::MetalBuffer up;
     if (!gateUp) {
       const uint64_t gateBytes =
-          uint64_t{ops::Gemma4Ffn::denseStorageRows(linear, dense, rows, rows)} * intermediate * sizeof(uint16_t);
+          uint64_t{ops::Gemma4Ffn::denseStorageRows(linear, dense, rows, step.rows)} * intermediate * sizeof(uint16_t);
       const uint64_t upOffset = (gateBytes + 255) / 256 * 256;
       if (b.fullPacked.sizeBytes() < upOffset + gateBytes)
         throw std::logic_error("Gemma 4's packed rows hold no gate and up rows apart");
@@ -264,19 +272,21 @@ private:
                               .intermediate = denseInput,
                               .output = b.attentionOutput,
                               .scratch = b.linearScratch},
-                             rows, rows);
+                             rows, step.rows);
   }
 
   void addPrefillExperts(PrefillStep &step, uint32_t index) const {
     const Gemma4LayerWeights &layer = weights_.layers[index];
     const QwenTargetPrefillBuffers &b = step.buffers;
-    const metal::MetalBuffer output = b.hidden[(index & 1) ^ 1];
+    const metal::MetalBuffer input = b.hidden[index & 1], output = b.hidden[(index & 1) ^ 1];
+    const bool compact = !step.readRows.empty();
     // 5. The routes' outputs, then the layer's output from them, the dense FFN's and h.
     ops::MoE::addRoutedExperts(step.graph, step.ffn, layer.moe, *step.moe);
-    ops::Gemma4Ffn::addOutput(step.graph, b.attentionOutput, step.ffn, *step.moe, b.hidden[index & 1],
+    ops::Gemma4Ffn::addOutput(step.graph, b.attentionOutput, step.ffn, *step.moe, compact ? output : input,
                               {layer.denseOutputNorm, layer.moeOutputNorm, layer.ffnOutputNorm,
                                layer.layerOutputScale},
-                              output);
+                              compact ? input : output);
+    addReadRows(step, input, output);
     addDraftCapture(step, index, output);
   }
 
