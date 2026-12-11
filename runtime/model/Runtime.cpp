@@ -452,9 +452,13 @@ struct Runtime::Impl {
     std::vector<uint32_t> lookupChain;
     // The tokens a proposal head (Gemma 4's MTP head) proposes past its
     // pending token, which its next cycle verifies where no lookup chain
-    // matches (proposeHead), and drops whatever it proposes. None comes from
-    // a head yet: RuntimeInstrumentation::proposeHead stands in for one.
+    // matches (proposeHead), and drops whatever it proposes: the target's
+    // (draftHeadChains), or RuntimeInstrumentation::proposeHead's in tests.
     std::vector<uint32_t> headChain;
+    // The target's final-normed hidden row its pending token was selected
+    // from, which a target's proposal head drafts from (draftHeadChains);
+    // none until a selection leaves one.
+    std::vector<uint16_t> headHidden;
     // The estimates of the rows draft steps made or joined past its anchor
     // of its latest tree in which the draft made a child of the anchor, best
     // first (keepChances), for the choice of a cycle's rows (laneCurve):
@@ -834,6 +838,8 @@ struct Runtime::Impl {
     if (model.descriptor.draft.absent()) {
       noDraft = true;
       plainRows = 1;
+      if (const uint32_t depth = targetModel->headDraftDepth())
+        logLine("MTP drafter loaded: a cycle verifies chains of up to ", depth, " drafted tokens.");
     }
     // A decode step's classes, up to the rows a step runs in one pass: a
     // streamed expert store's round (a 48-row step on a 32-row store takes a
@@ -1524,6 +1530,36 @@ struct Runtime::Impl {
         contents<uint16_t>(decodeArena->rows(TargetTensor::Hidden0, {lane, 1}), "target final hidden source");
     entry.finalTargetHidden.assign(source,
                                    source + geometry.target.hiddenSize);
+  }
+
+  // The final-normed hidden row `row` of the last head (DecodeTensor::FinalHidden), which selected the lane's
+  // pending token, for its proposal head's next chain.
+  void captureHeadHidden(Request &entry, uint32_t row) const {
+    if (!noDraft || !targetModel->headDraftDepth()) return;
+    const uint16_t *source =
+        contents<uint16_t>(decodeArena->all(DecodeTensor::FinalHidden), "final hidden") + uint64_t{row} *
+                                                                                            geometry.target.hiddenSize;
+    entry.headHidden.assign(source, source + geometry.target.hiddenSize);
+  }
+
+  // Each lane's head chain (Request::headChain) where the target has a proposal head: its chain from the lane's
+  // pending token and the hidden row that selected it, one command a lane, which this waits for. A lane without that
+  // row, of a grammar's forced chain, or whose pages hold only their index (readsSpilledKv) drafts none.
+  void draftHeadChains(std::span<const ModelBatchItem> items) {
+    if (!noDraft || !targetModel->headDraftDepth()) return;
+    for (const ModelBatchItem &item : items) {
+      Request &entry = request(item.requestId);
+      if (entry.headHidden.empty() || !entry.grammarChain.empty() || readsSpilledKv(item) || !item.logicalPosition)
+        continue;
+      CommandGraph graph;
+      targetModel->addHeadDraft(graph, kvPages,
+                                {.token = *entry.pendingToken,
+                                 .hidden = entry.headHidden,
+                                 .chunk = chunkParams(item.logicalPosition - 1, 1, item.pageTable),
+                                 .pageTables = synchronizedTables(entry, item).pages});
+      static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+      entry.headChain = targetModel->headDraftTokens();
+    }
   }
 
   static DispatchDraftCapturePlan
@@ -3577,6 +3613,7 @@ struct Runtime::Impl {
                               nextLength, false, capturesInDecode()));
       entry.generatedTokens += laneResult.retained;
       commitSelected(entry, {targetTokens, laneResult.retained});
+      captureHeadHidden(entry, laneResult.rows.first + std::bit_width(laneResult.retainedRows) - 1);
       // The mask row after the path of its deepest retained row.
       keepGrammarChain(entry, static_cast<uint32_t>(std::bit_width(laneResult.retainedRows)),
                        targetTokens[laneResult.retained - 1]);
@@ -4277,6 +4314,7 @@ Runtime::prefillAsync(const BatchPlan &plan,
           result.finished = true;
         } else if (selected) {
           impl->commitSelected(entry, {&*selected, 1});
+          impl->captureHeadHidden(entry, lane);
           // Unless it ends the request, the first token waits for the first
           // decode cycle; the engine sends it to the client now.
           if (!impl->emitTerminalAnchor(entry, result))
@@ -4385,6 +4423,7 @@ Runtime::decodeAsync(const BatchPlan &plan,
     return impl_->submitInitialSelection(items, std::move(completion));
 
   const uint32_t width = static_cast<uint32_t>(items.size());
+  impl_->draftHeadChains(items);
   std::vector<Impl::DecodeLaneResult> lanes(width);
   std::array<Impl::Request *, kLaneCount> requests{};
   std::array<uint64_t, kLaneCount> logicalPositions{};
@@ -5516,6 +5555,12 @@ RuntimeInstrumentation::LaneTables RuntimeInstrumentation::laneTables(const Runt
                  : std::span<const SplashKvPage>();
   };
   return {entries(tables.pages.front()), entries(tables.index)};
+}
+
+std::vector<MetalBuffer> RuntimeInstrumentation::lanePageTables(const Runtime &runtime, uint64_t requestId) {
+  const Runtime::Impl &impl = *runtime.impl_;
+  const Runtime::Impl::LaneTables tables = impl.laneTables(impl.requests.at(requestId).stateLane);
+  return {tables.pages.begin(), tables.pages.end()};
 }
 
 std::vector<uint8_t> RuntimeInstrumentation::pendingGdnRows(const Runtime &runtime, uint64_t requestId) {

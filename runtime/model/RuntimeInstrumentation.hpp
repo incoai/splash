@@ -182,6 +182,8 @@ public:
     std::span<const SplashKvPage> index;
   };
   [[nodiscard]] static LaneTables laneTables(const Runtime &runtime, uint64_t requestId);
+  // Those page tables as the attention binds them, one per page of a block.
+  [[nodiscard]] static std::vector<metal::MetalBuffer> lanePageTables(const Runtime &runtime, uint64_t requestId);
   // The rows resident request `requestId`'s latest decode step accepted,
   // which its GDN cell holds only once its next step folds them in
   // (QwenLaneMetadata::pendingPath): every GDN layer's tape rows
