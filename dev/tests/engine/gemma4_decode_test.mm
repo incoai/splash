@@ -56,6 +56,7 @@
 #include <cstdio>
 #include <deque>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <numeric>
@@ -64,6 +65,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 using namespace splash;
@@ -198,8 +200,8 @@ public:
   // With a drafter's tensors (model-mtp.safetensors beside the target's),
   // loaded 4-bit or as stored.
   explicit Harness(const char *metallib, std::vector<test::SyntheticTensor> drafter = {}, bool bfloat16 = false,
-                   const std::string &name = "")
-      : drafter_(std::move(drafter)), bfloat16_(bfloat16),
+                   const std::string &name = "", std::filesystem::path keepList = {})
+      : drafter_(std::move(drafter)), bfloat16_(bfloat16), keepList_(std::move(keepList)),
         root_(std::filesystem::temp_directory_path() /
               ("gemma4-decode-test-" + std::to_string(getpid()) + name)),
         backend_(metallib), model_(load()), operators_(backend_.capabilities(), ops::Int8Activations::Off),
@@ -416,7 +418,7 @@ private:
                                    ops::visionLayout(layout_.visionTower, layout_.hiddenSize),
                                    model::TargetSource::Safetensors, model::VisionSource::None);
     require(descriptor.valid() && descriptor.draft.absent(), "the small Gemma 4 has no draftless descriptor");
-    return model::loadModel(backend_, root_, descriptor, {.mtpBfloat16 = bfloat16_});
+    return model::loadModel(backend_, root_, descriptor, {.mtpBfloat16 = bfloat16_, .mtpKeepList = keepList_});
   }
 
   // The item with the window tables of its base pages (windowOffsets_).
@@ -450,6 +452,7 @@ private:
 
   std::vector<test::SyntheticTensor> drafter_;
   bool bfloat16_ = false;
+  std::filesystem::path keepList_;
   // The target's token table's 4-bit codes (seeded), eight a U32.
   std::vector<uint8_t> embeddingCodes_;
   model::Gemma4Layout layout_ = layout();
@@ -829,6 +832,7 @@ int runMtp(const char *metallib) {
   std::optional<Harness> drafted;
   std::unique_ptr<model::Runtime> runtime;
   Decoded decoded;
+  Drafter bigram;
   for (uint32_t round = 0; round < 3 && decoded.tokens != followed; ++round) {
     if (round) followed = decoded.tokens;
     std::vector<uint32_t> sequence = request.prompt;
@@ -844,7 +848,7 @@ int runMtp(const char *metallib) {
       for (uint32_t column = 0; column < kDrafterHidden; ++column)
         head[sequence[index + 1]][column] += input[column] / std::sqrt(squares / kDrafterHidden) / 16.0;
     }
-    const Drafter bigram = drafter(
+    bigram = drafter(
         target, 91,
         [&](const std::string &name, uint64_t row, uint64_t column) -> std::optional<double> {
           if (name == drafterName("pre_projection")) return row == column ? 1.0 : 0.0;
@@ -890,7 +894,8 @@ int runMtp(const char *metallib) {
     for (size_t depth = 1; depth < counts.accepted.size(); ++depth)
       if (counts.accepted[depth] > counts.accepted[depth - 1]) fail(what + " accepted a draft past a rejected one");
   };
-  counted(model::RuntimeInstrumentation::headTotals(*runtime), decoded, "the bigram decode");
+  const model::HeadDraftCounts fullCounts = model::RuntimeInstrumentation::headTotals(*runtime);
+  counted(fullCounts, decoded, "the bigram decode");
   // A constrained request takes only the tokens its parity grammar admits,
   // the plain decode's.
   Request parity{novel(40, vocabulary, 22)};
@@ -913,6 +918,125 @@ int runMtp(const char *metallib) {
   // Its first cycle has no hidden row of its prompt's: not drafted, by that cause.
   if (model::RuntimeInstrumentation::headTotals(*runtime).skipped[model::HeadDraftCounts::ConstrainedPrefill] != 1)
     fail("a constrained prompt's first cycle was not counted as one the drafter skipped");
+
+  // Keep-lists. A file of `lines` after `header`, at a path of its own.
+  const std::filesystem::path lists =
+      std::filesystem::temp_directory_path() / ("gemma4-decode-test-" + std::to_string(getpid()) + "-keep-lists");
+  std::filesystem::create_directories(lists);
+  uint32_t written = 0;
+  const auto keepList = [&](const std::vector<std::string> &lines, const std::string &header = "") {
+    const std::filesystem::path path = lists / ("keep-" + std::to_string(written++) + ".txt");
+    std::ofstream file(path);
+    file << (header.empty() ? "# splash-keep-list v1 vocab=" + std::to_string(vocabulary) : header) << '\n';
+    for (const std::string &line : lines) file << line << '\n';
+    return path;
+  };
+  const auto ids = [](const std::vector<uint32_t> &tokens) {
+    std::vector<std::string> lines;
+    for (const uint32_t token : tokens) lines.push_back(std::to_string(token));
+    return lines;
+  };
+  // A malformed file is refused, its cause and line named.
+  for (const auto &[what, path, cause] : std::vector<std::tuple<std::string, std::filesystem::path, std::string>>{
+           {"bad header", keepList({"1"}, "# keep-list vocab=256"), "line 1: the header is not"},
+           {"wrong vocabulary", keepList({"1"}, "# splash-keep-list v1 vocab=262144"),
+            "line 1: vocab=262144, but the model's vocabulary is 256"},
+           {"descending id", keepList({"3", "7", "5"}), "line 4: token id 5 does not ascend past 7"},
+           {"repeated id", keepList({"3", "3"}), "line 3: token id 3 does not ascend past 3"},
+           {"out-of-range id", keepList({"3", "256"}), "line 3: token id 256 is past the vocabulary of 256"},
+           {"not a number", keepList({"3", " 4"}), "line 3: \" 4\" is not a decimal token id"},
+           {"empty list", keepList({}), "holds no token id"}}) {
+    try {
+      static_cast<void>(model::readGemma4MtpKeepList(path, vocabulary));
+      fail("a keep-list with a " + what + " was read");
+    } catch (const std::exception &error) {
+      if (std::string(error.what()).find(cause) == std::string::npos)
+        fail("the " + what + " refusal names another cause: " + error.what());
+    }
+  }
+  // At load too.
+  try {
+    Harness refused(metallib, tensors(bigram), false, "-mtp-keep-refused", keepList({"9", "2"}));
+    fail("a drafter loaded a descending keep-list");
+  } catch (const std::exception &error) {
+    if (std::string(error.what()).find("line 3: token id 2 does not ascend past 9") == std::string::npos)
+      fail(std::string("the load's refusal names another cause: ") + error.what());
+    else std::printf("MTP keep-list refused at load: %s\n", error.what());
+  }
+  std::filesystem::remove_all(std::filesystem::temp_directory_path() /
+                              ("gemma4-decode-test-" + std::to_string(getpid()) + "-mtp-keep-refused"));
+
+  // The bigram drafter's chain from each token of the vocabulary, whatever
+  // the hidden row: its pre_projection reads the token alone.
+  const auto chainsOf = [&](Harness &harness) {
+    const auto &gemma = std::get<model::Gemma4Weights>(harness.model().target);
+    model::QwenTargetGeometry geometry = model::qwenTargetGeometry(gemma, {});
+    geometry.kvLayout = harness.pages().layout();
+    const model::Gemma4MtpChain chain(harness.backend(), *gemma.mtp, geometry, harness.operators());
+    const std::unique_ptr<model::Runtime> own = harness.runtime();
+    const std::vector<uint16_t> hidden(target.hiddenSize, 0);
+    std::vector<std::vector<uint32_t>> chains;
+    static_cast<void>(harness.decode(
+        *own, std::vector<Request>{{request.prompt}}, Rows::Chosen, 4,
+        [&](uint64_t id, uint64_t position, const Decoded &) {
+          const std::vector<metal::MetalBuffer> tables = model::RuntimeInstrumentation::lanePageTables(*own, id);
+          for (uint32_t token = 0; token < vocabulary; ++token) {
+            metal::CommandGraph graph;
+            chain.add(graph, gemma.tokenEmbedding, geometry.embeddingScale, harness.pages().layers(),
+                      {.token = token,
+                       .hidden = hidden,
+                       .chunk = ops::PagedAttention::chunkParams(position - 1, 1, kv::kPageTokens, harness.lanePages()),
+                       .pageTables = tables});
+            static_cast<void>(harness.backend().submitCommandAsync(graph.command()).wait());
+            chains.push_back(chain.tokens());
+          }
+        }));
+    return chains;
+  };
+  const std::vector<std::vector<uint32_t>> full = chainsOf(*drafted);
+  std::vector<bool> needed(vocabulary, false);
+  for (const std::vector<uint32_t> &chain : full)
+    for (const uint32_t token : chain) needed[token] = true;
+  std::vector<uint32_t> kept, missing;
+  for (uint32_t token = 0; token < vocabulary; ++token) (needed[token] ? kept : missing).push_back(token);
+  uint64_t fullAccepted = 0;
+  for (const uint64_t count : fullCounts.accepted) fullAccepted += count;
+  // A list of the tokens its chains draft: the same chains, the same decode,
+  // the same drafts accepted.
+  {
+    Harness listed(metallib, tensors(bigram), false, "-mtp-keep", keepList(ids(kept)));
+    const auto &mtp = *std::get<model::Gemma4Weights>(listed.model().target).mtp;
+    std::printf("MTP keep-list of %zu tokens: a head of %u rows\n", kept.size(), mtp.headRows);
+    if (mtp.headRows % 64 || mtp.headRows < kept.size() || mtp.headRows >= kept.size() + 64)
+      fail("a keep-list's head holds " + std::to_string(mtp.headRows) + " rows for " + std::to_string(kept.size()));
+    if (chainsOf(listed) != full) fail("a keep-list of the drafted tokens drafts other chains");
+    const std::unique_ptr<model::Runtime> own = listed.runtime();
+    const Decoded same = listed.decode(*own, request, Rows::Chosen);
+    const model::HeadDraftCounts counts = model::RuntimeInstrumentation::headTotals(*own);
+    counted(counts, same, "the keep-list decode");
+    if (same.tokens != decoded.tokens || same.cycles != decoded.cycles || same.accepted != decoded.accepted ||
+        counts.accepted != fullCounts.accepted || counts.drafted != fullCounts.drafted)
+      fail("a keep-list of the drafted tokens decodes otherwise than the full head");
+  }
+  // A list of none of them: the plain decode's tokens, fewer drafts accepted.
+  {
+    Harness listed(metallib, tensors(bigram), false, "-mtp-keep-missing", keepList(ids(missing)));
+    const std::unique_ptr<model::Runtime> own = listed.runtime();
+    const Decoded other = listed.decode(*own, request, Rows::Chosen);
+    const model::HeadDraftCounts counts = model::RuntimeInstrumentation::headTotals(*own);
+    counted(counts, other, "the missing keep-list decode");
+    uint64_t accepted = 0;
+    for (const uint64_t count : counts.accepted) accepted += count;
+    const auto from = static_cast<size_t>(std::ranges::mismatch(expected.tokens, other.tokens).in1 - expected.tokens.begin());
+    if (from < expected.tokens.size() &&
+        !(from < other.tokens.size() &&
+          expected.logits[from][expected.tokens[from]] - expected.logits[from][other.tokens[from]] <= kNearTie))
+      fail("a keep-list without the drafted tokens decodes token " + std::to_string(from) + " otherwise");
+    if (accepted >= fullAccepted)
+      fail("a keep-list without the drafted tokens accepted " + std::to_string(accepted) + " drafts, the full head " +
+           std::to_string(fullAccepted));
+  }
+  std::filesystem::remove_all(lists);
   return failures;
 }
 

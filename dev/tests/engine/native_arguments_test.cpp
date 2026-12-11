@@ -208,6 +208,7 @@ void testServerCommandLines(const char *path) {
       {"mtp_depth_default", [](NativeArguments &read) { read.mtpDepth = 4; }},
       {"mtp_precision_bf16", [](NativeArguments &read) { read.mtpBfloat16 = true; }},
       {"mtp_precision_default", [](NativeArguments &read) { read.mtpBfloat16 = false; }},
+      {"mtp_keep_list", [](NativeArguments &read) { read.mtpKeepList = "/srv/keep.txt"; }},
   };
   // Every field but the model inspected from the directory, whose RoPE
   // scaling MAX_CONTEXT sets.
@@ -233,7 +234,7 @@ void testServerCommandLines(const char *path) {
            read.kvSpillAlways == meant.kvSpillAlways &&
            read.verifyRows == meant.verifyRows && read.int8Activations == meant.int8Activations &&
            read.weights == meant.weights && read.lanes == meant.lanes && read.mtpDepth == meant.mtpDepth &&
-           read.mtpBfloat16 == meant.mtpBfloat16;
+           read.mtpBfloat16 == meant.mtpBfloat16 && read.mtpKeepList == meant.mtpKeepList;
   };
   const auto golden = readGolden(path);
   require(golden.size() == changes.size(),
@@ -334,6 +335,7 @@ void testRefusals() {
     refuses({"auto", "auto", "--mtp-depth", depth}, "--mtp-depth requires an integer in [0, 15]");
   for (const char *precision : {"4-bit", "bf16 ", "BF16", "fp16", ""})
     refuses({"auto", "auto", "--mtp-precision", precision}, "--mtp-precision requires 4bit or bf16");
+  refuses({"auto", "auto", "--mtp-keep-list", ""}, "--mtp-keep-list requires a file");
   // The server passes bytes, auto or off.
   for (const char *size : {"0", "2G", "OFF", ""})
     refuses({"auto", "auto", "--ple-memory", size}, "--ple-memory requires a positive byte count, auto or off");

@@ -124,7 +124,10 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
           TargetWeights weights = readTarget(backend, images, descriptor, layout, std::ref(loader));
           if (auto *gemma = std::get_if<Gemma4Weights>(&weights))
             gemma->mtp = loadGemma4Mtp(backend, images, directory, gemma->layout,
-                                       {.depth = options.mtpDepth, .bfloat16 = options.mtpBfloat16}, gemma->files);
+                                       {.depth = options.mtpDepth,
+                                        .bfloat16 = options.mtpBfloat16,
+                                        .keepList = options.mtpKeepList},
+                                       gemma->files);
           return weights;
         }
         case TargetSource::Gguf: {

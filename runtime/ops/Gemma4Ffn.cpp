@@ -180,15 +180,18 @@ void Gemma4Ffn::addMtpOutput(metal::CommandGraph &graph, const metal::MetalBuffe
 
 void Gemma4Ffn::addArgmax(metal::CommandGraph &graph, const metal::MetalBuffer &logits, uint32_t values,
                           const metal::MetalBuffer &groupValues, const metal::MetalBuffer &groupIndices,
-                          const metal::MetalBuffer &token) {
+                          const metal::MetalBuffer &token, const metal::MetalBuffer &indexTokens) {
   if (!values) throw std::invalid_argument("an argmax of no values");
   requireBytes(logits, uint64_t{values} * sizeof(float), "argmax logits");
   requireBytes(groupValues, kArgmaxGroups * sizeof(float), "argmax group values");
   requireBytes(groupIndices, kArgmaxGroups * sizeof(uint32_t), "argmax group indices");
   requireBytes(token, sizeof(uint32_t), "argmax token");
-  const Gemma4ArgmaxParams params{values, (values + kArgmaxGroups - 1) / kArgmaxGroups, kArgmaxGroups, 0};
-  graph.add("gemma4_argmax_partial", {logits, groupValues, groupIndices}, params, {kArgmaxGroups, 1, 1},
-            {GEMMA4_FFN_THREADS, 1, 1});
+  const bool mapped = static_cast<bool>(indexTokens);
+  if (mapped) requireBytes(indexTokens, uint64_t{values} * sizeof(uint32_t), "argmax index tokens");
+  const Gemma4ArgmaxParams params{values, (values + kArgmaxGroups - 1) / kArgmaxGroups, kArgmaxGroups, mapped};
+  // Unmapped, the logits stand in for the map the kernel binds but never reads.
+  graph.add("gemma4_argmax_partial", {logits, groupValues, groupIndices, mapped ? indexTokens : logits}, params,
+            {kArgmaxGroups, 1, 1}, {GEMMA4_FFN_THREADS, 1, 1});
   graph.add("gemma4_argmax_final", {groupValues, groupIndices, token}, params, {1, 1, 1},
             {GEMMA4_FFN_THREADS, 1, 1});
 }

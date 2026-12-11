@@ -390,6 +390,12 @@ def parse_mtp_depth(value):
     return depth
 
 
+def parse_mtp_keep_list(value):
+    if not value.strip():
+        raise argparse.ArgumentTypeError("must name a keep-list file")
+    return Path(value).expanduser().absolute()
+
+
 def parse_decode_share(value):
     try:
         share = float(value)
@@ -1181,6 +1187,22 @@ SERVE_OPTIONS = (
             "4bit)",
         ),
         engine=EngineArgument("--mtp-precision"),
+    ),
+    ServeOption(
+        "--mtp-keep-list",
+        "requests",
+        dict(
+            type=parse_mtp_keep_list,
+            default=None,
+            metavar="FILE",
+            help="the tokens a Gemma 4 MTP drafter may draft: a file whose "
+            "first line is '# splash-keep-list v1 vocab=N', N the model's "
+            "vocabulary, then one token id a line, ascending; its head reads "
+            "those rows alone, and the target still verifies every draft, so "
+            "answers do not change; the start refuses a malformed file "
+            "(default: every token)",
+        ),
+        engine=EngineArgument("--mtp-keep-list"),
     ),
     ServeOption(
         "--allow-idle-sleep",

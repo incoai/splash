@@ -960,7 +960,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                                    .readers = readers,
                                    .weights = config.weights,
                                    .mtpDepth = config.mtpDepth,
-                                   .mtpBfloat16 = config.mtpBfloat16};
+                                   .mtpBfloat16 = config.mtpBfloat16,
+                                   .mtpKeepList = config.mtpKeepList};
   };
   model::ModelLoadOptions loadOptions;
   // The room the stores' plan leaves cached states beside the K/V.

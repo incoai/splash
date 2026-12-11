@@ -60,3 +60,4 @@ mtp_depth_off | --mtp-depth off | auto auto --mtp-depth 0
 mtp_depth_default | --mtp-depth 4 | auto auto
 mtp_precision_bf16 | --mtp-precision bf16 | auto auto --mtp-precision bf16
 mtp_precision_default | --mtp-precision 4bit | auto auto
+mtp_keep_list | --mtp-keep-list /srv/keep.txt | auto auto --mtp-keep-list /srv/keep.txt

@@ -175,6 +175,14 @@ OPTIONS = {
         {"off": 0, "OFF": 0, "0": 0, "1": 1, "4": 4, "15": 15},
         ("", "16", "-1", "four"),
     ),
+    "--mtp-keep-list": values(
+        "--mtp-keep-list",
+        {
+            "/srv/keep.txt": Path("/srv/keep.txt"),
+            "~/keep.txt": Path.home() / "keep.txt",
+        },
+        ("", " "),
+    ),
     "--mtp-precision": values(
         "--mtp-precision",
         {"4bit": "4bit", "bf16": "bf16"},

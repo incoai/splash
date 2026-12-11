@@ -216,6 +216,10 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       if (value != "4bit" && value != "bf16")
         throw UsageError("--mtp-precision requires 4bit or bf16");
       result.mtpBfloat16 = value == "bf16";
+    } else if (option == "--mtp-keep-list") {
+      if (value.empty())
+        throw UsageError("--mtp-keep-list requires a file");
+      result.mtpKeepList = std::filesystem::absolute(std::filesystem::path(value));
     } else if (option == "--max-concurrent-requests") {
       if (!parsePositive(value, result.lanes) || result.lanes > model::ExecutionLimits::maximumBatchWidth)
         throw UsageError("--max-concurrent-requests requires an integer in [1, " +
