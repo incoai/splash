@@ -820,23 +820,13 @@ def run(port: int, model: str) -> None:
     calls = (
         tool_response.get("choices", [{}])[0].get("message", {}).get("tool_calls", [])
     )
-    # SMOKE_DRAFTLESS=1: a model served without
-    # a draft refuses constrained requests (Runtime::provideMask); the smoke
-    # then requires that refusal and goes on.
-    draftless = os.environ.get("SMOKE_DRAFTLESS") == "1"
-    if draftless:
-        require(code != 200, f"a draftless model answered a forced tool call: {code}")
-        print(f"tool protocol: REFUSED without a draft ({code}): PASS", flush=True)
-    else:
-        require(code == 200 and len(calls) == 1, "generic tool call failed")
-        require(
-            calls[0].get("function", {}).get("name") == "record_probe", "wrong tool"
-        )
-        require(
-            json.loads(calls[0]["function"]["arguments"]) == {"value": "ok"},
-            f"wrong strict tool arguments: {calls!r}",
-        )
-        print("tool protocol: PASS", flush=True)
+    require(code == 200 and len(calls) == 1, "generic tool call failed")
+    require(calls[0].get("function", {}).get("name") == "record_probe", "wrong tool")
+    require(
+        json.loads(calls[0]["function"]["arguments"]) == {"value": "ok"},
+        f"wrong strict tool arguments: {calls!r}",
+    )
+    print("tool protocol: PASS", flush=True)
 
     schema = {
         "type": "object",
@@ -867,15 +857,9 @@ def run(port: int, model: str) -> None:
         ),
     )
     content = structured.get("choices", [{}])[0].get("message", {}).get("content")
-    if draftless:
-        require(
-            code != 200, f"a draftless model answered a JSON schema request: {code}"
-        )
-        print(f"structured output: REFUSED without a draft ({code}): PASS", flush=True)
-    else:
-        require(code == 200 and json.loads(content) == {"result": "ok"}, "JSON failed")
-        print("structured output: PASS", flush=True)
-    if switch and not draftless:
+    require(code == 200 and json.loads(content) == {"result": "ok"}, "JSON failed")
+    print("structured output: PASS", flush=True)
+    if switch:
         run_thinking_budget_under_grammar(port, model, schema)
     else:
         # The check needs reasoning at every budget, which a model that
@@ -1133,23 +1117,14 @@ def run_sampling(port: int, model: str, switch: bool = True) -> None:
                 raise SmokeFailure(
                     f"concurrent {name} request failed: {error!r}"
                 ) from error
-    # SMOKE_DRAFTLESS=1: the forced tool call is refused, beside requests
-    # that must still all succeed.
-    draftless = os.environ.get("SMOKE_DRAFTLESS") == "1"
     for name, (code, document) in results.items():
-        if draftless and name == "tool":
-            require(
-                code != 200, f"a draftless model answered a forced tool call: {code}"
-            )
-            continue
         require(code == 200, f"concurrent {name} request failed: {document!r}")
-    if not draftless:
-        calls = results["tool"][1]["choices"][0]["message"].get("tool_calls", [])
-        require(
-            len(calls) == 1
-            and json.loads(calls[0]["function"]["arguments"]) == {"value": "ok"},
-            "a penalized tool call failed",
-        )
+    calls = results["tool"][1]["choices"][0]["message"].get("tool_calls", [])
+    require(
+        len(calls) == 1
+        and json.loads(calls[0]["function"]["arguments"]) == {"value": "ok"},
+        "a penalized tool call failed",
+    )
     require(
         results["ignore_eos"][1]["usage"]["completion_tokens"] == 32,
         "ignore_eos beside penalized requests stopped early",
@@ -1231,19 +1206,9 @@ def run_protocol_extensions(
             "output_config": {"format": {"type": "json_schema", "schema": schema}},
         },
     )
-    if (
-        os.environ.get("SMOKE_DRAFTLESS") == "1"
-    ):  # SMOKE_DRAFTLESS: constrained output is refused without a draft
-        require(
-            code != 200,
-            f"a draftless model answered Anthropic structured output: {code}",
-        )
-    else:
-        require(code == 200, f"Anthropic structured output failed: {structured!r}")
-        text = "".join(b.get("text", "") for b in structured["content"])
-        require(
-            json.loads(text) == {"answer": "yes"}, "Anthropic schema was not enforced"
-        )
+    require(code == 200, f"Anthropic structured output failed: {structured!r}")
+    text = "".join(b.get("text", "") for b in structured["content"])
+    require(json.loads(text) == {"answer": "yes"}, "Anthropic schema was not enforced")
     code, nullable = request(
         port,
         "POST",
@@ -1316,24 +1281,16 @@ def run_protocol_extensions(
             },
         },
     )
-    if (
-        os.environ.get("SMOKE_DRAFTLESS") == "1"
-    ):  # SMOKE_DRAFTLESS: constrained output is refused without a draft
-        require(
-            code != 200,
-            f"a draftless model answered tools plus a response schema: {code}",
-        )
-    else:
-        require(code == 200, f"tools plus response schema failed: {combined!r}")
-        calls = combined["choices"][0]["message"].get("tool_calls", [])
-        require(
-            len(calls) == 1 and calls[0]["function"]["name"] == "lookup",
-            "combined tools/schema lost the required call",
-        )
-        require(
-            json.loads(calls[0]["function"]["arguments"]) == {},
-            f"combined tools/schema changed strict tool arguments: {calls!r}",
-        )
+    require(code == 200, f"tools plus response schema failed: {combined!r}")
+    calls = combined["choices"][0]["message"].get("tool_calls", [])
+    require(
+        len(calls) == 1 and calls[0]["function"]["name"] == "lookup",
+        "combined tools/schema lost the required call",
+    )
+    require(
+        json.loads(calls[0]["function"]["arguments"]) == {},
+        f"combined tools/schema changed strict tool arguments: {calls!r}",
+    )
 
     code, high = request(
         port,

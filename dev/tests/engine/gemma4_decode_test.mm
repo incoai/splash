@@ -20,6 +20,8 @@
 //   (Runtime::warmupDecodeBatch).
 // - A reply captures its states in decode, and a follow-up that renders it
 //   back resumes within a page of its end and decodes as a cold prompt does.
+// - A constrained request (a parity grammar) takes only tokens its grammar
+//   admits, whatever rows its cycles take, beside an unconstrained lane.
 //
 //   gemma4-decode METALLIB
 
@@ -49,6 +51,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace splash;
@@ -144,7 +147,38 @@ struct Request final {
   // K/V up to there its lane's pages hold, and prefills the rest.
   std::shared_ptr<const CompositeState> resume{};
   uint32_t resumeAt = 0;
+  // Constrained by a grammar of alternating parity (parityMasks): its first
+  // token even, each one after a token of the other parity; or by one that
+  // admits every token, whose masks change nothing.
+  bool parity = false;
+  bool admitsAll = false;
+  [[nodiscard]] bool constrained() const noexcept { return parity || admitsAll; }
 };
+
+// The masks of a parity grammar's request (Request::parity) for a cycle's
+// rows, as a server's grammar finds them along each row's path: one before
+// the anchor, which admits it, then one after each row's token, which admits
+// the tokens of the other parity. A token's parity is the whole state, so a
+// row's parents do not matter. Initial: the first token's, the even ones.
+// All: every mask admits every token (Request::admitsAll).
+std::vector<uint32_t> parityMasks(std::span<const uint32_t> rows, uint32_t vocabulary, bool initial = false,
+                                  bool all = false) {
+  const uint32_t words = model::maskWordsPerToken(vocabulary);
+  const auto admit = [&](std::vector<uint32_t> &masks, uint32_t parity) {
+    const size_t base = masks.size();
+    masks.resize(base + words, 0);
+    for (uint32_t token = all ? 0 : parity; token < vocabulary; token += all ? 1 : 2)
+      masks[base + token / 32] |= 1u << (token % 32);
+  };
+  std::vector<uint32_t> masks;
+  if (initial) {
+    admit(masks, 0);
+    return masks;
+  }
+  admit(masks, rows[0] % 2);
+  for (const uint32_t token : rows) admit(masks, 1 - token % 2);
+  return masks;
+}
 
 // A draftless model root of the small Gemma 4, its runtime's KV and states.
 class Harness final {
@@ -207,6 +241,7 @@ public:
       request.maxNewTokens = answer;
       request.flags = requests[lane].ignoreStops ? RequestIgnoreEndOfSequence : 0;
       request.thinkingBudget = requests[lane].thinking;
+      if (requests[lane].constrained()) request.constraint = ConstraintMode::TokenMask;
       executor.beginColdRequest(request.modelView(), lane);
       tables[lane].resize(lanePages_);
       std::iota(tables[lane].begin(), tables[lane].end(), lane * lanePages_);
@@ -221,8 +256,19 @@ public:
           .kind = WorkKind::Prefill, .items = {{request.id, count - from, from}}, .decodeStage = DecodeStage::Regular};
       ModelBatchItem item = windowed(ModelBatchItem{request.id, from, count - from, tables[lane], 1});
       item.inputTokens = std::span(requests[lane].prompt).subspan(from);
-      const std::vector<ModelStepResult> prefilled = executor.prefill(prefill, std::span(&item, 1));
+      std::vector<ModelStepResult> prefilled = executor.prefill(prefill, std::span(&item, 1));
       require(prefilled.size() == 1 && prefilled[0].failure.empty(), "a prompt's prefill failed");
+      if (requests[lane].constrained()) {
+        require(prefilled[0].nextDecodeStage == DecodeStage::ApplyInitialMask,
+                "a constrained prompt's prefill asked for no first mask");
+        const std::optional<std::string> refused = executor.provideMask(
+            request.id, parityMasks({}, layout_.vocabularySize, true, requests[lane].admitsAll), {});
+        require(!refused, "a draftless model refused a constrained request's first mask: " + refused.value_or(""));
+        BatchPlan first{.kind = WorkKind::Decode, .items = {{request.id, 0}}, .decodeStage = DecodeStage::ApplyInitialMask};
+        ModelBatchItem selection = windowed(ModelBatchItem{request.id, count, 0, tables[lane], 1});
+        prefilled = executor.decode(first, std::span(&selection, 1));
+        require(prefilled.size() == 1 && prefilled[0].failure.empty(), "a constrained lane's first selection failed");
+      }
       positions[lane] = count;
       if (rows == Rows::Anchors) result[lane].logits.push_back(row(0));
       // A prompt whose first selection ends it has no cycle to run.
@@ -251,7 +297,26 @@ public:
           require(item.stateCaptures.back().reservation != nullptr, "a reply capture's buffers were refused");
         }
       }
-      const std::vector<ModelStepResult> decoded = executor.decode(plan, items);
+      std::vector<ModelStepResult> decoded;
+      if (std::ranges::none_of(running, [&](uint32_t lane) { return requests[lane].constrained(); })) {
+        decoded = executor.decode(plan, items);
+      } else {
+        // A constrained cycle waits for its masks, which the parity grammar
+        // gives along each row's path.
+        std::unique_ptr<ModelBatchTicket> ticket = executor.submit(plan, items, [] {});
+        while (!ticket->ready()) {
+          ticket->advance();
+          for (const ModelMaskRequest &asked : ticket->takeMaskRequests()) {
+            const auto lane = static_cast<uint32_t>(std::ranges::find(ids, asked.requestId) - ids.begin());
+            const std::optional<std::string> refused = executor.provideMask(
+                asked.requestId,
+                parityMasks(asked.simulationTokens, layout_.vocabularySize, false, requests.at(lane).admitsAll), {});
+            require(!refused, "a constrained cycle's masks were refused: " + refused.value_or(""));
+          }
+          if (!ticket->ready()) std::this_thread::yield();
+        }
+        decoded = ticket->wait();
+      }
       require(decoded.size() == running.size(), "a decode step lost a lane");
       for (uint32_t index = 0; index < running.size(); ++index) {
         const ModelStepResult &step = decoded[index];
@@ -505,6 +570,48 @@ int run(const char *metallib) {
     const Decoded followed = harness.decode(*plain, resumed, Rows::Anchors);
     same(repeats ? "follow-up, repeated" : "follow-up, novel", "resumed", next,
          harness.decode(*plain, next, Rows::Anchors), followed);
+  }
+  // A constrained request takes only the tokens its grammar admits (a
+  // parity grammar, parityMasks), whatever rows its cycles take: its anchors
+  // alone, the rows they choose, with lookup chains the masks walk along
+  // their paths, and a forced verify block a lane; and beside it an
+  // unconstrained lane decodes as alone.
+  const auto alternates = [&](const char *name, const char *rows, const Decoded &decoded) {
+    report(name, rows, decoded);
+    bool valid = decoded.tokens.size() > 1 && decoded.tokens[0] % 2 == 0;
+    for (size_t at = 1; valid && at < decoded.tokens.size(); ++at)
+      valid = decoded.tokens[at] % 2 != decoded.tokens[at - 1] % 2;
+    if (!valid) {
+      std::printf("FAILED: %s, rows %s: a constrained request took a token its grammar refuses\n", name, rows);
+      ++failures;
+    }
+  };
+  for (const size_t index : {size_t{0}, size_t{3}}) {
+    Request constrained = cases[index].request;
+    constrained.parity = true;
+    alternates(cases[index].name, "parity anchors", harness.decode(*plain, constrained, Rows::Anchors));
+    alternates(cases[index].name, "parity chosen", harness.decode(*plain, constrained, Rows::Chosen));
+    alternates(cases[index].name, "parity block", harness.decode(*plain, constrained, Rows::Block));
+  }
+  // A grammar that admits every token changes no token: its masks keep the
+  // lookup chains' rows the plain decode's own selections take.
+  for (const size_t index : {size_t{1}, size_t{3}}) {
+    Request free = cases[index].request;
+    free.admitsAll = true;
+    const Decoded decoded = harness.decode(*plain, free, Rows::Chosen);
+    accepted += decoded.accepted;
+    same(cases[index].name, "masked chosen", cases[index].request, anchors[index], decoded);
+    if (cases[index].repeats && !decoded.accepted) {
+      std::printf("FAILED: %s: a masked lane accepted no lookup row\n", cases[index].name);
+      ++failures;
+    }
+  }
+  {
+    Request constrained = cases[3].request;
+    constrained.parity = true;
+    const std::vector<Decoded> pair = harness.decode(*plain, {constrained, cases[1].request}, Rows::Chosen);
+    alternates("two lanes, parity", "chosen", pair[0]);
+    same("beside a constrained lane", "chosen", cases[1].request, anchors[1], pair[1]);
   }
   std::printf("gemma4-decode: %d failures, %u lookup tokens accepted, %u near ties (the largest %g)\n", failures,
               accepted, ties, largest);

@@ -8091,10 +8091,10 @@ int main(int argc, char **argv) {
     }
     requireNonFiniteRowFailsOnlyItsLane(executor, pages, states, backend,
                                         samplingSeedTokens, prompt128);
-    // A model loaded without a draft decodes in plain steps, which take no
-    // constrained (grammar or forced tool call) lane: the runtime refuses its
-    // mask (Runtime::provideMask), so the constrained checks are a drafted
-    // model's.
+    // A model loaded without a draft decodes its constrained lanes in plain
+    // steps, whose masks gemma4-decode checks on a seeded model; the
+    // constrained checks here were written for a draft's cycles and are not
+    // yet run on such a model.
     const bool drafted = states.layout().draft.layers != 0;
     if (!drafted)
       std::cout << "constrained_lanes=SKIP (the model runs without a draft)\n";
