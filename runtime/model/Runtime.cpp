@@ -2380,14 +2380,14 @@ struct Runtime::Impl {
   // to the state's window, which only a cycle whose retained rows reach the
   // page a reply's state is kept at runs.
   void prepareCapturePipelines(uint32_t lane, uint32_t stateLane) const {
-    // A family loaded without a draft runs only plain steps, which leave the
-    // captures alone (encodeVerifyCommit), and has no draft window to commit.
-    if (!capturesInDecode() || noDraft)
+    if (!capturesInDecode())
       return;
     CommandGraph graph;
     encodeCapture(graph, lane, stateLane, states.current(stateLane), states.window(stateLane), 1, 0,
                   {1, kDraftRows, ops::verifyLaneCap(kDraftRows, 1)});
-    backend.preparePipelines(graph.dispatches());
+    // A state of lengths alone (Gemma 4's) is captured by no kernel.
+    if (!graph.dispatches().empty())
+      backend.preparePipelines(graph.dispatches());
   }
 
   // The draft's context of chunk `index` of a command's chunks: the rows its
@@ -3317,7 +3317,10 @@ struct Runtime::Impl {
                                .foldAuxiliary = fold.auxiliary},
                               rows, step);
     // The window takes the first rows of the lane's retained path, which
-    // its capture holds when the lane retained them.
+    // its capture holds when the lane retained them; a model loaded without
+    // a draft keeps none.
+    if (noDraft)
+      return;
     ops::DraftAttention::addWindowCommit(graph, decodeArena->all(DecodeTensor::ContextHidden),
                                          window, decodeArena->get(lane, DecodeTensor::RetainedRows),
                                          decodeArena->get(lane, DecodeTensor::LaneLayout), step.rows, rows, position,
@@ -3335,9 +3338,14 @@ struct Runtime::Impl {
     encodeBatchAcceptance(graph, entries, maximumRetained, step);
     encodeKvPathCommit(graph, entries, items, step);
     encodeTargetStateCommit(graph, entries, step);
-    // A plain step leaves the draft's context and the captures alone.
-    if (plainRows)
+    // A plain step leaves the draft's context alone, and the captures but a
+    // model's loaded without a draft, whose state its commit and their folds
+    // hold whole.
+    if (plainRows) {
+      if (noDraft)
+        encodeDecodeCaptures(graph, entries, items, maximumRetained, step);
       return;
+    }
     encodeDraftStateCommitBatch(graph, entries, items, step);
     encodeDecodeCaptures(graph, entries, items, maximumRetained, step);
   }
@@ -4445,7 +4453,7 @@ Runtime::decodeAsync(const BatchPlan &plan,
     std::copy_n(contents<uint32_t>(impl_->decodeArena->get(lane, DecodeTensor::ChainTokens), "chain tokens"), chain,
                 path.begin() + 1);
     impl_->prepareDecodeLane(entry, item, lane, std::span(path).first(1 + chain));
-    if (!impl_->plainRows)
+    if (!impl_->plainRows || impl_->noDraft)
       impl_->prepareDecodeCapture(entry, item, laneResult);
     maximumRetained[lane] = laneResult.maximumRetained;
   }
@@ -4534,9 +4542,7 @@ std::shared_ptr<StateReservation> Runtime::reserveState(uint64_t requestId, uint
   return impl_->states.reserve(refusal);
 }
 
-// A model loaded without a draft runs only plain steps, which capture no
-// state (prepareCapturePipelines): the engine reserves none for its replies.
-bool Runtime::capturesInDecode() const noexcept { return !impl_->noDraft && impl_->capturesInDecode(); }
+bool Runtime::capturesInDecode() const noexcept { return impl_->capturesInDecode(); }
 
 std::shared_ptr<const CompositeState> Runtime::snapshot(uint64_t requestId) {
   const uint32_t lane = residentLane(requestId);

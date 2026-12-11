@@ -3214,7 +3214,11 @@ where the lane retained those rows. Both writes are one function of the runtime
 (`encodeDecodeCaptures`), which names the rows a lane retained: the path of its
 rows its acceptance wrote, whose first rows before the page both take. A
 target captures in decode where its fold gives the whole state at the page
-(`QwenTarget::foldsState`): Inkling-2-Mini's state is its convolutions' input
+(`QwenTarget::foldsState`), in its plain steps too where it was loaded without
+a draft: Gemma 4's state is its lengths, which no fold and no window add to,
+so a follow-up that renders its reply back resumes within a page of the
+reply's end, where before it resumed at the prompt's replay point and
+prefilled the reply again. Inkling-2-Mini's state is its convolutions' input
 rows alone, which its commit writes after the retained rows from the inputs
 its verify left on its own tape, and its fold is that dispatch over the
 path's first rows into the state's auxiliary state
