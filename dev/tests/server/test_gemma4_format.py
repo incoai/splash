@@ -11,6 +11,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
+from dev.tests import server_fixtures as fixtures
 from server import backend as backend_api
 from server import constraints, tool_schema
 from server import output as model_output
@@ -22,6 +23,7 @@ from server.chat_format import (
     QWEN,
     ToolCallSyntax,
 )
+from server.chat_messages import normalize_messages, template_messages
 from server.chat_templates import ChatTemplateError, ChatTemplates, template_options
 from server.latency import LatencyMetrics
 from server.tokenization import PromptTokenizer
@@ -239,14 +241,103 @@ class GemmaReasoningTests(unittest.TestCase):
         )
 
 
+class GemmaRoundTripTests(unittest.TestCase):
+    """A reply the server returned renders back into the next prompt as the
+    model wrote it after its generation prompt, by the model's template."""
+
+    ASK = {"role": "user", "content": "Plan a walk in the park."}
+    RESULT = {"role": "tool", "tool_call_id": "c0", "content": "dry"}
+
+    @classmethod
+    def setUpClass(cls):
+        from transformers import PreTrainedTokenizerFast
+
+        cls.tokenizer = PreTrainedTokenizerFast(
+            tokenizer_object=fixtures.byte_backend({0: "hello"})
+        )
+
+    def render(self, messages, separator=GEMMA4.template_think_separator):
+        normalized = template_messages(
+            normalize_messages(messages, vision=False, think_separator=separator)
+        )
+        return self.tokenizer.apply_chat_template(
+            normalized,
+            chat_template=TEMPLATE,
+            tokenize=False,
+            add_generation_prompt=True,
+            enable_thinking=True,
+        )
+
+    def returned(self, prompt, generated):
+        """The assistant message a client sends back for `generated`."""
+        parts = split(generated, thinking=prompt.endswith(GEMMA4.think_open))
+        content, calls, _ = project(parts.get("content", ""))
+        message = {"role": "assistant", "content": content}
+        if "reasoning_content" in parts:
+            message["reasoning_content"] = parts["reasoning_content"]
+        if calls:
+            message["tool_calls"] = [{**call, "id": "c0"} for call in calls]
+        return message
+
+    def assert_round_trip(self, history, generated, after=()):
+        prompt = self.render(history)
+        sent = self.returned(prompt, generated)
+        messages = [*history, sent, *after]
+        self.assertTrue(self.render(messages).startswith(prompt + generated))
+        # Rendered as the client sent it, it holds one line break more.
+        self.assertFalse(self.render(messages, "").startswith(prompt + generated))
+
+    def test_reasoning_and_a_call_render_as_written(self):
+        for newlines in (1, 2, 3):
+            with self.subTest(newlines=newlines):
+                self.assert_round_trip(
+                    [self.ASK],
+                    "<|channel>thought\nCheck the sky first."
+                    + "\n" * newlines
+                    + "<channel|>"
+                    + GemmaCallTests.CALL,
+                    after=[self.RESULT],
+                )
+
+    def test_reasoning_and_an_answer_render_as_written(self):
+        first = self.returned(
+            "", "<|channel>thought\nAsk.\n\n<channel|>" + GemmaCallTests.CALL
+        )
+        for newlines in (1, 2, 3):
+            with self.subTest(newlines=newlines):
+                self.assert_round_trip(
+                    [self.ASK, first, self.RESULT],
+                    "Dry, so go." + "\n" * newlines + "<channel|>Take the long path.",
+                )
+
+    def test_reasoning_without_the_separator_is_kept(self):
+        for reasoning in ("Ends here.", "Ends here.\n", " \n"):
+            with self.subTest(reasoning=reasoning):
+                message = {
+                    "role": "assistant",
+                    "content": "Ok.",
+                    "reasoning_content": reasoning,
+                }
+                kept = normalize_messages([self.ASK, message], vision=False)
+                self.assertEqual(kept[1]["reasoning_content"], reasoning)
+                dropped = normalize_messages(
+                    [self.ASK, message], vision=False, think_separator="\n"
+                )
+                self.assertEqual(
+                    dropped[1]["reasoning_content"], reasoning.removesuffix("\n")
+                )
+
+
 class GemmaFormatTests(unittest.TestCase):
     def test_the_format_is_gemma_s_and_others_keep_their_defaults(self):
         self.assertEqual(GEMMA4.call_syntax.call_open, "<|tool_call>call:")
         self.assertFalse(GEMMA4.prompt_switches_reasoning)
         self.assertTrue(GEMMA4.reasoning_switch)
+        self.assertEqual(GEMMA4.template_think_separator, "\n")
         for chat_format in (QWEN, FLINT, INKLING2):
             with self.subTest(chat_format=chat_format.stop_tokens):
                 self.assertEqual(chat_format.template_think_close, "</think>")
+                self.assertEqual(chat_format.template_think_separator, "")
                 self.assertFalse(chat_format.generation_prompt_varies)
 
     def test_a_gemma_syntax_states_its_string_delimiter_and_header_close(self):
@@ -403,6 +494,71 @@ class GemmaTokenizerTests(unittest.TestCase):
                     frontend._generation_prompt(probed, rendered, tokens, GEMMA4),
                     (starts_in_reasoning, len(probed[1])),
                 )
+
+    def test_a_returned_reply_renders_back_as_its_tokens(self):
+        from contextlib import nullcontext
+
+        app = fixtures.make_frontend(
+            self.tokenizer,
+            None,
+            "test-model",
+            4096,
+            10,
+            2,
+            vision=False,
+            chat_format=GEMMA4,
+            chat_templates=ChatTemplates(
+                self.tokenizer,
+                override=TEMPLATE,
+                think_close=GEMMA4.template_think_close,
+                generation_prompt_varies=True,
+            ),
+        )
+
+        def tokens(messages):
+            body = {
+                "messages": messages,
+                "tools": [
+                    {"type": "function", "function": {"name": name, "parameters": s}}
+                    for name, s in SCHEMAS.items()
+                ],
+                "chat_template_kwargs": {"enable_thinking": True},
+            }
+            prompt = app._prepare_prompt(
+                body, None, deadline=fixtures.FOREVER, without_slot=nullcontext
+            )
+            return app._render_prompt(prompt, float("inf"), 0).tokens
+
+        ask = {"role": "user", "content": "Is it warm in Paris?"}
+        before = tokens([ask])
+        for newlines in (1, 2, 3):
+            reasoning = "Look it up." + "\n" * newlines
+            written = self.prompts.tokens(
+                f"<|channel>thought\n{reasoning}<channel|>{GemmaCallTests.CALL}"
+            )
+            with self.subTest(newlines=newlines):
+                call = {
+                    "id": "c0",
+                    "type": "function",
+                    "function": {
+                        "name": "weather",
+                        "arguments": '{"city":"Paris","days":3}',
+                    },
+                }
+                after = tokens(
+                    [
+                        ask,
+                        {
+                            "role": "assistant",
+                            "content": "",
+                            "reasoning_content": reasoning,
+                            "tool_calls": [call],
+                        },
+                        {"role": "tool", "tool_call_id": "c0", "content": "warm"},
+                    ]
+                )
+                self.assertEqual(after[: len(before) + len(written)], before + written)
+                self.assertIn([107, 108, 109][newlines - 1], written)
 
     def test_the_grammar_compiles_and_accepts_a_call(self):
         from llguidance import LLMatcher
