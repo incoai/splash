@@ -263,11 +263,15 @@ bool NativeRuntime::handleRequest(protocol::RequestFrame &request) {
           x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
           return x ^ (x >> 31);
         };
+        const float normProj =
+            request.steeringProjScale == 0.0F ? 0.0F : request.steeringProjScale;
+        const float normAdd =
+            request.steeringAddScale == 0.0F ? 0.0F : request.steeringAddScale;
         const uint64_t a = (uint64_t{static_cast<uint32_t>(vectorId)} << 32) |
-                           std::bit_cast<uint32_t>(request.steeringProjScale);
-        const uint64_t b = std::bit_cast<uint32_t>(request.steeringAddScale);
-        engineRequest.cacheSalt.lo ^= mix64(a ^ 0x5356454330303031ULL);
-        engineRequest.cacheSalt.hi ^= mix64(b ^ 0x7374656572696E67ULL);
+                           std::bit_cast<uint32_t>(normProj);
+        const uint64_t b = std::bit_cast<uint32_t>(normAdd);
+        engineRequest.cacheSalt.lo ^= mix64(a ^ mix64(b ^ 0x5356454330303031ULL));
+        engineRequest.cacheSalt.hi ^= mix64(b ^ mix64(a ^ 0x7374656572696E67ULL));
       }
     } else if (request.steeringProjScale != 0.0F ||
                request.steeringAddScale != 0.0F) {

@@ -361,6 +361,8 @@ void Qwen4ExpTarget::addSteering(PrefillStep &step, uint32_t index, bool isAttn)
     metal::MetalBuffer dir =
         steeringBank_->layerBuffer(static_cast<uint32_t>(first.vectorId), layer, isAttn);
     if (dir && step.rows > 0) {
+      if (dir.sizeBytes() != uint64_t{geometry_.hiddenSize} * 2)
+        throw std::invalid_argument("steering vector hidden size does not match model");
       ops::Steering::add(step.graph, step.scratch.branch, std::move(dir), step.rows,
                          geometry_.hiddenSize, first.projScale, first.addScale);
     }
@@ -372,6 +374,8 @@ void Qwen4ExpTarget::addSteering(PrefillStep &step, uint32_t index, bool isAttn)
     metal::MetalBuffer dir = steeringBank_->layerBuffer(
         static_cast<uint32_t>(seq.request.steering.vectorId), layer, isAttn);
     if (!dir) continue;
+    if (dir.sizeBytes() != uint64_t{geometry_.hiddenSize} * 2)
+      throw std::invalid_argument("steering vector hidden size does not match model");
     if (step.decode) {
       ops::Steering::addLane(step.graph, step.scratch.branch, std::move(dir),
                              step.buffers.laneRows, seq.lane, step.decode->step.laneCap,

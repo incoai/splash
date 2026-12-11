@@ -56,14 +56,17 @@ uint32_t SteeringBank::load(metal::MetalBackend &backend,
   if (!in.is_open()) {
     throw std::runtime_error("failed to open steering vector: " + path);
   }
-  const auto fileSize = static_cast<size_t>(in.tellg());
-  if (fileSize < sizeof(SvecHeader)) {
+  const std::streamoff rawSize = in.tellg();
+  if (rawSize < 0 || static_cast<uint64_t>(rawSize) < sizeof(SvecHeader)) {
     throw std::runtime_error("truncated steering vector header: " + path);
   }
+  const uint64_t fileSize = static_cast<uint64_t>(rawSize);
   in.seekg(0);
 
   SvecHeader hdr{};
-  in.read(reinterpret_cast<char *>(&hdr), sizeof(hdr));
+  if (!in.read(reinterpret_cast<char *>(&hdr), sizeof(hdr))) {
+    throw std::runtime_error("failed to read steering vector header: " + path);
+  }
   if (std::memcmp(hdr.magic, kSvecMagic, sizeof(kSvecMagic)) != 0 ||
       hdr.version != kSvecVersion || hdr.dtype != kSvecDtypeBf16) {
     throw std::runtime_error("unsupported steering vector header: " + path);
@@ -75,17 +78,18 @@ uint32_t SteeringBank::load(metal::MetalBackend &backend,
 
   const uint64_t ffnCount = popcount64(hdr.ffnLayerMask);
   const uint64_t attnCount = popcount64(hdr.attnLayerMask);
-  const size_t strideElems = size_t{hdr.rank} * hdr.hiddenSize;
-  const size_t ffnBytes = size_t{ffnCount} * strideElems * 2u;
-  const size_t attnBytes = size_t{attnCount} * strideElems * 2u;
+  const uint64_t strideElems = uint64_t{hdr.rank} * hdr.hiddenSize;
+  const uint64_t ffnBytes = ffnCount * strideElems * 2ULL;
+  const uint64_t attnBytes = attnCount * strideElems * 2ULL;
   if (fileSize != sizeof(SvecHeader) + ffnBytes + attnBytes) {
     throw std::runtime_error("steering vector byte size mismatch: " + path);
   }
 
-  std::vector<uint8_t> payload(ffnBytes + attnBytes);
-  if (!payload.empty()) {
-    in.read(reinterpret_cast<char *>(payload.data()),
-            static_cast<std::streamsize>(payload.size()));
+  std::vector<uint8_t> payload(static_cast<size_t>(ffnBytes + attnBytes));
+  if (!payload.empty() &&
+      !in.read(reinterpret_cast<char *>(payload.data()),
+               static_cast<std::streamsize>(payload.size()))) {
+    throw std::runtime_error("failed to read steering vector payload: " + path);
   }
 
   SvecHeader zeroCrc = hdr;

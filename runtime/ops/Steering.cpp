@@ -37,6 +37,7 @@ void Steering::addLane(metal::CommandGraph &graph, metal::MetalBuffer activation
   if (projScale == 0.0f && addScale == 0.0f)
     return;
   requireBytes(direction, uint64_t{hidden} * 2, "steering direction");
+  requireBytes(laneRows, uint64_t{lane + 1} * 8, "steering lane rows");
   const SteeringLaneParams params{lane, laneCap, hidden, projScale, addScale, 0u};
   graph.add("steer_bf16_lane_rows",
             {std::move(activations), std::move(direction), std::move(laneRows)},
