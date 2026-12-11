@@ -15,6 +15,7 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import cast
 from unittest import mock
 
 from dev.tests.server_fixtures import (
@@ -655,11 +656,11 @@ class LauncherTests(unittest.TestCase):
 
     def test_the_apps_launch_options_are_the_serve_options(self):
         # The desktop app offers every option of splash serve but those of one
-        # model, those it sets itself, the effort of every request and the
-        # PLE table's file cache, off until its memory gate is proven, which
-        # it leaves to the command line, from one table (LaunchOption.all,
+        # model and those it sets itself, from one table (LaunchOption.all,
         # docs/package.md): a flag it keeps that serve no longer takes would
-        # fail every start, and a new option would never show.
+        # fail every start, and a new option would never show. The effort of
+        # every request, the PLE table's file cache and a chat template file
+        # are serve options it offers in its Debug section, so they count here.
         with (
             mock.patch("sys.stdout", io.StringIO()) as output,
             self.assertRaises(SystemExit),
@@ -674,9 +675,6 @@ class LauncherTests(unittest.TestCase):
             "--draft-model",
             "--draft-revision",
             "--mmproj",
-            "--chat-template-file",
-            "--reasoning-effort",
-            "--ple-file-cache",
         }
         self.assertIn("--max-memory", flags)
         table = Path(launcher.__file__).resolve().parents[1] / (
@@ -778,8 +776,10 @@ class LauncherTests(unittest.TestCase):
                         text=True,
                     )
                     processes.append(process)
-                    self.assertTrue(select.select([process.stdout], [], [], 10)[0])
-                    self.assertEqual(process.stdout.readline(), "ready\n")
+                    stdout = process.stdout
+                    assert stdout is not None
+                    self.assertTrue(select.select([stdout], [], [], 10)[0])
+                    self.assertEqual(stdout.readline(), "ready\n")
                     with (runtime / f"serve-{port}.lock").open("a+") as lock:
                         with self.assertRaises(BlockingIOError):
                             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -821,7 +821,7 @@ class LauncherTests(unittest.TestCase):
                 self.end_headers()
                 self.wfile.write(body)
 
-            def log_message(self, *args):
+            def log_message(self, format, *args):
                 pass
 
         with (
@@ -1125,7 +1125,7 @@ class LauncherTests(unittest.TestCase):
                 self.end_headers()
                 self.wfile.write(body)
 
-            def log_message(self, *args):
+            def log_message(self, format, *args):
                 pass
 
         with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
@@ -1161,7 +1161,7 @@ class LauncherTests(unittest.TestCase):
             def do_GET(self):
                 requests.append(
                     (
-                        self.server.server_port,
+                        cast(ThreadingHTTPServer, self.server).server_port,
                         self.path,
                         self.headers.get("Authorization"),
                     )
@@ -1172,7 +1172,7 @@ class LauncherTests(unittest.TestCase):
                 self.end_headers()
                 self.wfile.write(body)
 
-            def log_message(self, *args):
+            def log_message(self, format, *args):
                 pass
 
         with (

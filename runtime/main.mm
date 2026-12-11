@@ -231,6 +231,8 @@ bootstrapConfig(const engine::NativeArguments &arguments) {
   config.resources.kvFormat = arguments.kvFormat;
   config.resources.stateFormat = arguments.stateFormat;
   config.resources.exactCachedStates = arguments.exactCachedStates;
+  config.resources.sealKv = arguments.sealKv;
+  config.resources.sealPayloadBits = arguments.sealPayloadBits;
   config.resources.maximumImagePatches = arguments.maxImagePatches;
   config.resources.idleReleaseSeconds = arguments.idleReleaseSeconds;
   config.resources.aneFfn.enabled = arguments.neuralEngine;

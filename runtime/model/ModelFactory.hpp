@@ -144,6 +144,10 @@ struct RuntimeContext final {
   KvBlockCache *blockCache = nullptr;
   KvHistoryStream *historyStream = nullptr;
   VerifyRows verifyRows = VerifyRows::Auto;
+  // Whether the seal walk seals completed context blocks into SealKV codes,
+  // and the payload bits each code's K and V carry (RuntimeResourcesConfig).
+  bool sealKv = true;
+  uint32_t sealPayloadBits = 4;
   // What a start keeps of the step costs its decode warmups measure on this
   // Mac (Runtime::warmupDecodeBatch, StepCosts::text): the line a lane
   // count's were remembered as, if any, which the runtime reads when it is

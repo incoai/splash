@@ -58,6 +58,12 @@ struct NativeArguments final {
   ops::GdnStateFormat stateFormat = ops::GdnStateFormat::Float32;
   // --cached-states exact: cached states keep stateFormat, not codes.
   bool exactCachedStates = false;
+  // --seal-kv on|off: whether the seal walk seals completed context blocks
+  // into SealKV codes (SealKvStore); on by default.
+  bool sealKv = true;
+  // --seal-payload-bits 2|4: the bits each SealKV code's K and V payloads
+  // carry (SealKvCodec::encode); 4 by default.
+  uint32_t sealPayloadBits = 4;
   double decodeShare = EngineConfig{}.decodeShare;
   uint32_t maxImagePatches = ops::kMaximumImagePatches;
   // --idle-release SECONDS|off, infinite for off.

@@ -157,6 +157,10 @@ OPTIONS = {
     "--cached-states": values(
         "--cached-states", {"int8": "int8", "exact": "exact"}, ("", "fp32", "Exact")
     ),
+    "--seal-kv": values("--seal-kv", {"on": "on", "off": "off"}, ("", "ON", "true")),
+    "--seal-payload-bits": values(
+        "--seal-payload-bits", {"4": "4", "2": "2"}, ("", "1", "3", "8")
+    ),
     "--disable-ane": ([(["--disable-ane"], True)], []),
     "--recalibrate-ane": (
         [(["--recalibrate-ane"], True)],

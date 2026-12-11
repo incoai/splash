@@ -765,6 +765,29 @@ SERVE_OPTIONS = (
         needs="recurrent_state",
     ),
     ServeOption(
+        "--seal-kv",
+        "memory",
+        dict(
+            choices=("on", "off"),
+            default="on",
+            help="seal completed context blocks into SealKV codes the SSD keeps "
+            "beside the model (default: on); off skips the seal walk and its "
+            "sidecar",
+        ),
+        engine=EngineArgument("--seal-kv"),
+    ),
+    ServeOption(
+        "--seal-payload-bits",
+        "memory",
+        dict(
+            choices=("2", "4"),
+            default="4",
+            help="the bits each SealKV code's K and V payloads carry (default: "
+            "4); 2 takes about half the sidecar at a cost in precision",
+        ),
+        engine=EngineArgument("--seal-payload-bits"),
+    ),
+    ServeOption(
         "--idle-release",
         "memory",
         dict(

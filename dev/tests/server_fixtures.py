@@ -1000,6 +1000,8 @@ def main_args(**overrides):
             "kv_format": "int8",
             "state_format": "fp32",
             "cached_states": "int8",
+            "seal_kv": "on",
+            "seal_payload_bits": "4",
             "serve_record": None,
             **overrides,
         }

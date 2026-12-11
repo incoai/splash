@@ -636,6 +636,10 @@ struct Runtime::Impl {
   // The readers of spilled K/V, when the target's K/V spills.
   KvBlockCache *blockCache;
   KvHistoryStream *historyStream;
+  // Whether the seal walk seals completed blocks into SealKV codes, and the
+  // payload bits each code's K and V carry (RuntimeResourcesConfig).
+  const bool sealKv;
+  const uint32_t sealPayloadBits;
   // The resident requests the history's staging was reserved for
   // (reserveSpilledReads) since it was last given back, whose prefill
   // commands stream into it. A command in passes reserves it once, before
@@ -811,6 +815,7 @@ struct Runtime::Impl {
                    geometry.target.draftVocabulary, geometry.target.logitFinish(), geometry.target.stopTokens,
                    geometry.target.narrowDraftVocabulary),
         aneFfn(value.aneFfn), blockCache(value.blockCache), historyStream(value.historyStream),
+        sealKv(value.sealKv), sealPayloadBits(value.sealPayloadBits),
         limits(splash::model::commandLimits(geometry, aneFfn ? aneFfn->minimumRows() : 0)) {
     if (states.layout() != model.stateLayout(states.layout().target.format, states.layout().target.cachedCodes) ||
         kvPages.layout() != model.targetKvLayout(kvPages.layout().format) || !blockCache != !historyStream) {
@@ -3311,6 +3316,7 @@ struct Runtime::Impl {
   // them from there; a block whose page is absent or in Index form stays
   // unstored and a later cycle retries it.
   void sealSealedBlocks(uint32_t stateLane, const ModelBatchItem &item, uint32_t retained) {
+    if (!sealKv) return;
     SealLane &seal = sealLanes[stateLane];
     if (item.requestId != seal.requestId) {
       // The lane serves a new context: its walk restarts from block zero,
@@ -3322,7 +3328,7 @@ struct Runtime::Impl {
     if (!seal.store) {
       const kv::Layout pool = kvPages.layout();
       const ops::SealKvStorageLayout sidecar{pool.attentionLayers, pool.kvHeads, pool.headDimension,
-                                             4, 4, geometry.target.contextTokens()};
+                                             sealPayloadBits, sealPayloadBits, geometry.target.contextTokens()};
       seal.table.assign(kMaximumPageTableEntries, kv::kAbsentPage);
       seal.storage.assign(sidecar.totalBytes(), std::byte{0});
       seal.store = std::make_unique<ops::SealKvStore>(

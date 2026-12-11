@@ -111,6 +111,11 @@ struct RuntimeResourcesConfig {
   ops::GdnStateFormat stateFormat = ops::GdnStateFormat::Float32;
   // Cached states keep stateFormat rather than codes (--cached-states exact).
   bool exactCachedStates = false;
+  // Whether the seal walk seals completed context blocks into SealKV codes
+  // (--seal-kv), and the payload bits each code's K and V carry
+  // (--seal-payload-bits).
+  bool sealKv = true;
+  uint32_t sealPayloadBits = 4;
   std::filesystem::path metallibPath;
   std::filesystem::path modelRoot;
   model::ModelDescriptor model;
@@ -399,7 +404,7 @@ private:
                    AneFfnStart aneFfn, kv::Format kvFormat, std::string buildId, std::function<bool()> cancelled,
                    std::unique_ptr<model::KvBlockCache> blockCache,
                    std::unique_ptr<model::KvHistoryStream> historyStream, bool spillAlways,
-                   model::VerifyRows verifyRows);
+                   model::VerifyRows verifyRows, bool sealKv, uint32_t sealPayloadBits);
   // Takes back the restore points the last process left in a persistent
   // tier (Cache::adopt) and opens its files for this one.
   void adoptPersistentCache();
@@ -443,6 +448,9 @@ private:
   bool spillAlways_ = false;
   // --verify-rows, which modelContext() passes on.
   model::VerifyRows verifyRows_ = model::VerifyRows::Auto;
+  // --seal-kv and --seal-payload-bits, which modelContext() passes on.
+  bool sealKv_ = true;
+  uint32_t sealPayloadBits_ = 4;
   // Ends a probation once it has lasted, unless the process stops first.
   std::thread probation_;
   std::mutex probationMutex_;
