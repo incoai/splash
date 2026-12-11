@@ -22,7 +22,17 @@ namespace splash::model {
 struct Gemma4MtpOptions final {
   uint32_t depth = 4;
   bool bfloat16 = false;
+  // A keep-list (readGemma4MtpKeepList) whose tokens alone its head holds;
+  // empty for every token.
+  std::filesystem::path keepList;
 };
+
+// The token ids of the keep-list file at `path` for a vocabulary of
+// `vocabulary`: UTF-8 text, its first line "# splash-keep-list v1 vocab=N"
+// with N `vocabulary`, then one decimal id below it a line, strictly
+// ascending, at least one. Any other file is refused, the cause and its line
+// named.
+[[nodiscard]] std::vector<uint32_t> readGemma4MtpKeepList(const std::filesystem::path &path, uint32_t vocabulary);
 
 // The source tensor whose presence makes a checkpoint hold a drafter.
 inline constexpr std::string_view kGemma4MtpMarker = "language_model.mtp.pre_projection.weight";
@@ -51,9 +61,9 @@ public:
            std::span<const SplashKvLayer> kv, const QwenHeadDraftLane &lane) const;
   // The tokens of the last chain, once its command completed.
   [[nodiscard]] std::vector<uint32_t> tokens() const;
-  // Its last step's logits, as tokens() reads them.
+  // Its last step's logits, as tokens() reads them: one a head row.
   [[nodiscard]] std::span<const float> logits() const {
-    return {static_cast<const float *>(logits_.contents()), geometry_.vocabularySize};
+    return {static_cast<const float *>(logits_.contents()), weights_.headRows};
   }
 
 private:

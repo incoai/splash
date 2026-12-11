@@ -128,11 +128,12 @@ struct Gemma4Ffn final {
   static void addMtpOutput(metal::CommandGraph &graph, const metal::MetalBuffer &ffn, const metal::MetalBuffer &h,
                            const NormWeights &norm, const metal::MetalBuffer &scalar, const metal::MetalBuffer &output,
                            uint32_t rows, uint32_t width);
-  // The first index of the largest of `values` fp32 logits into token[0], through kArgmaxGroups values and indices.
+  // The first index of the largest of `values` fp32 logits into token[0], through kArgmaxGroups values and indices;
+  // with `indexTokens`, `values` ascending U32s, the one at that index, ties going to the least.
   static constexpr uint32_t kArgmaxGroups = 256;
   static void addArgmax(metal::CommandGraph &graph, const metal::MetalBuffer &logits, uint32_t values,
                         const metal::MetalBuffer &groupValues, const metal::MetalBuffer &groupIndices,
-                        const metal::MetalBuffer &token);
+                        const metal::MetalBuffer &token, const metal::MetalBuffer &indexTokens = {});
 };
 
 } // namespace splash::ops

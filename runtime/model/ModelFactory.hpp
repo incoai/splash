@@ -67,6 +67,8 @@ struct ModelLoadOptions final {
   // projections load as stored.
   uint32_t mtpDepth = 4;
   bool mtpBfloat16 = false;
+  // Its head's keep-list (Gemma4MtpOptions::keepList); empty for none.
+  std::filesystem::path mtpKeepList;
 };
 
 struct LoadedModel final {

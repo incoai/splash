@@ -14,8 +14,10 @@
 #include "ops/RowCopy.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstring>
+#include <fstream>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -40,21 +42,28 @@ public:
     image_.copy({name, ggml::kBF16, tensor.offset, 1, tensor.bytes, {}, tensor.file}, conversion);
   }
 
-  void projection(const std::string &module, uint64_t rows, uint64_t columns) {
+  // Its rows `kept`, in their order, where given; all of them without.
+  void projection(const std::string &module, uint64_t rows, uint64_t columns, std::span<const uint32_t> kept = {}) {
     const std::string name = module + ".weight";
     const SourceTensor &tensor = require(name, {rows, columns});
-    if (bfloat16_) {
-      const gguf::TensorRows source =
-          gguf::float16Planes({name, ggml::kBF16, tensor.offset, rows, columns * 2, {}, tensor.file}, columns, false,
-                              {.weights = gguf::Float16Weights::Published});
-      gguf::Repack repack = image_.planes(gguf_format_of(source.type), rows, columns, name);
-      repack.sources.push_back(source);
-      return image_.repack(std::move(repack));
+    const QuantFormat &af4 = kQuantFormats[GGUF_FMT_AF4G64];
+    const gguf::TensorRows all =
+        bfloat16_ ? gguf::float16Planes({name, ggml::kBF16, tensor.offset, rows, columns * 2, {}, tensor.file}, columns,
+                                        false, {.weights = gguf::Float16Weights::Published})
+                  : gguf::TensorRows{name, af4.ggml_type, 0, rows, ggufRowBytes(af4, columns), {}, tensor.file,
+                                     {.bfloat16 = &tensor}};
+    gguf::Repack repack = image_.planes(bfloat16_ ? gguf_format_of(all.type) : GGUF_FMT_AF4G64,
+                                        kept.empty() ? rows : kept.size(), columns, name);
+    if (kept.empty()) repack.sources.push_back(all);
+    // A run of consecutive rows a source.
+    for (size_t at = 0; at < kept.size();) {
+      size_t end = at + 1;
+      while (end < kept.size() && kept[end] == kept[end - 1] + 1) ++end;
+      gguf::TensorRows &run = repack.sources.emplace_back(all);
+      run.first = kept[at];
+      run.rows = end - at;
+      at = end;
     }
-    const QuantFormat &format = kQuantFormats[GGUF_FMT_AF4G64];
-    gguf::Repack repack = image_.planes(GGUF_FMT_AF4G64, rows, columns, name);
-    repack.sources.push_back({name, format.ggml_type, 0, rows, ggufRowBytes(format, columns), {}, tensor.file,
-                              {.bfloat16 = &tensor}});
     image_.repack(std::move(repack));
   }
 
@@ -100,7 +109,8 @@ std::pair<uint32_t, uint32_t> drafterSizes(const SafetensorsCheckpoint &checkpoi
 }
 
 std::vector<gguf::Image> planImages(const SafetensorsCheckpoint &checkpoint, const Gemma4Layout &target,
-                                    uint64_t hidden, uint64_t intermediate, bool bfloat16) {
+                                    uint64_t hidden, uint64_t intermediate, bool bfloat16,
+                                    std::span<const uint32_t> headRows) {
   std::vector<gguf::Image> images;
   for (uint32_t index = 0; index < kGemma4MtpLayers; ++index) {
     const auto attention = target.attentionGeometry(gemma4MtpFullLayer(index) ? target.layers - 1 : 0);
@@ -122,13 +132,47 @@ std::vector<gguf::Image> planImages(const SafetensorsCheckpoint &checkpoint, con
   Builder b(checkpoint, "mtp.bin", kGemma4MtpLayers, bfloat16);
   b.projection(std::string(kPrefix) + "pre_projection", hidden, 2 * uint64_t{target.hiddenSize});
   b.stored(std::string(kPrefix) + "model.norm.weight", hidden);
-  b.projection(std::string(kPrefix) + "model.embed_tokens", target.vocabularySize, hidden);
+  b.projection(std::string(kPrefix) + "model.embed_tokens", target.vocabularySize, hidden, headRows);
   b.projection(std::string(kPrefix) + "post_projection", target.hiddenSize, hidden);
   images.push_back(b.finish());
   return images;
 }
 
 } // namespace
+
+std::vector<uint32_t> readGemma4MtpKeepList(const std::filesystem::path &path, uint32_t vocabulary) {
+  const auto refuse = [&](uint64_t line, const std::string &cause) -> void {
+    throw WeightStoreError("the MTP keep-list " + path.string() + (line ? ", line " + std::to_string(line) : "") +
+                           ": " + cause);
+  };
+  const auto number = [](std::string_view text, uint32_t &value) {
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+    return !text.empty() && error == std::errc{} && end == text.data() + text.size();
+  };
+  std::ifstream file(path);
+  if (!file) refuse(0, "cannot be read");
+  constexpr std::string_view header = "# splash-keep-list v1 vocab=";
+  std::string text;
+  uint32_t listed = 0;
+  if (!std::getline(file, text) || !text.starts_with(header) ||
+      !number(std::string_view(text).substr(header.size()), listed))
+    refuse(1, "the header is not \"" + std::string(header) + "N\"");
+  if (listed != vocabulary)
+    refuse(1, "vocab=" + std::to_string(listed) + ", but the model's vocabulary is " + std::to_string(vocabulary));
+  std::vector<uint32_t> ids;
+  for (uint64_t line = 2; std::getline(file, text); ++line) {
+    uint32_t id = 0;
+    if (!number(text, id)) refuse(line, "\"" + text.substr(0, 32) + "\" is not a decimal token id");
+    if (id >= vocabulary)
+      refuse(line, "token id " + std::to_string(id) + " is past the vocabulary of " + std::to_string(vocabulary));
+    if (!ids.empty() && id <= ids.back())
+      refuse(line, "token id " + std::to_string(id) + " does not ascend past " + std::to_string(ids.back()));
+    ids.push_back(id);
+  }
+  if (file.bad()) refuse(0, "cannot be read");
+  if (ids.empty()) refuse(0, "holds no token id");
+  return ids;
+}
 
 std::optional<Gemma4MtpWeights> loadGemma4Mtp(metal::MetalBackend &backend, WeightImages &images,
                                               const std::filesystem::path &directory, const Gemma4Layout &target,
@@ -142,7 +186,13 @@ std::optional<Gemma4MtpWeights> loadGemma4Mtp(metal::MetalBackend &backend, Weig
   const auto planned = std::make_shared<Planned>(directory);
   if (!planned->checkpoint.find(kGemma4MtpMarker)) return std::nullopt;
   const auto [hidden, intermediate] = drafterSizes(planned->checkpoint);
-  planned->images = planImages(planned->checkpoint, target, hidden, intermediate, options.bfloat16);
+  // The head's rows: the keep-list's tokens, the last repeated to whole tiles, whose logits tie its own.
+  std::vector<uint32_t> headRows;
+  if (!options.keepList.empty()) {
+    headRows = readGemma4MtpKeepList(options.keepList, target.vocabularySize);
+    headRows.resize((headRows.size() + QUANT_TILE_ROWS - 1) / QUANT_TILE_ROWS * QUANT_TILE_ROWS, headRows.back());
+  }
+  planned->images = planImages(planned->checkpoint, target, hidden, intermediate, options.bfloat16, headRows);
   const auto open = [&](size_t index) {
     WeightFile file = loadImage(backend, images, "target/", {planned, &planned->images[index]},
                                 [planned] { planned->checkpoint.checkUnchanged(); });
@@ -173,8 +223,14 @@ std::optional<Gemma4MtpWeights> loadGemma4Mtp(metal::MetalBackend &backend, Weig
   WeightFile file = open(kGemma4MtpLayers);
   result.preProjection = readBlockProjection(file, hidden, 2 * target.hiddenSize, "pre-projection");
   result.finalNorm = readNorm(file, hidden, false, "final-norm");
-  result.head = readBlockProjection(file, target.vocabularySize, hidden, "head");
+  result.headRows = headRows.empty() ? target.vocabularySize : static_cast<uint32_t>(headRows.size());
+  result.head = readBlockProjection(file, result.headRows, hidden, "head");
   result.head.destination = ops::FloatOutput::Float32;
+  if (!headRows.empty()) {
+    result.headTokens = backend.allocateBuffer(headRows.size() * sizeof(uint32_t), metal::BufferStorage::Shared,
+                                               "mtp head tokens");
+    std::memcpy(result.headTokens.contents(), headRows.data(), headRows.size() * sizeof(uint32_t));
+  }
   result.postProjection = readBlockProjection(file, target.hiddenSize, hidden, "post-projection");
   file.finish();
   records.push_back(file.record());
@@ -240,7 +296,7 @@ Gemma4MtpChain::Gemma4MtpChain(metal::MetalBackend &backend, const Gemma4MtpWeig
   up_ = bf16(weights.intermediateSize, "mtp up");
   intermediate_ = bf16(weights.intermediateSize, "mtp intermediate");
   dense_ = bf16(hidden, "mtp dense output");
-  logits_ = shared(uint64_t{rows} * geometry.vocabularySize * sizeof(float), "mtp logits");
+  logits_ = shared(uint64_t{rows} * weights.headRows * sizeof(float), "mtp logits");
   hidden_ = bf16(target, "mtp hidden");
   groupValues_ = shared(ops::Gemma4Ffn::kArgmaxGroups * sizeof(float), "mtp argmax values");
   groupIndices_ = shared(ops::Gemma4Ffn::kArgmaxGroups * sizeof(uint32_t), "mtp argmax indices");
@@ -294,8 +350,8 @@ void Gemma4MtpChain::add(metal::CommandGraph &graph, const ops::EmbeddingWeights
     }
     ops::Normalization::addRms(graph, residual_, weights_.finalNorm, normalized_, hidden, 1);
     linear_.addProjection(graph, normalized_, weights_.head, logits_, 1, scratch_);
-    ops::Gemma4Ffn::addArgmax(graph, logits_, geometry_.vocabularySize, groupValues_, groupIndices_,
-                              tokens_[step + 1]);
+    ops::Gemma4Ffn::addArgmax(graph, logits_, weights_.headRows, groupValues_, groupIndices_, tokens_[step + 1],
+                              weights_.headTokens);
     if (step + 1 == weights_.depth) break;
     linear_.addProjection(graph, normalized_, weights_.postProjection, hidden_, 1, scratch_);
     ops::RowCopy::add(graph, hidden_, {0, target, 0}, input_, {0, 2 * target, target}, 1, target);

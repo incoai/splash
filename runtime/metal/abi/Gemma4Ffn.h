@@ -78,12 +78,13 @@ struct Gemma4MtpOutputParams {
 };
 // gemma4_argmax_partial and _final: the first index of the largest of
 // `values` fp32 logits, each of `groups` threadgroups over its `span` of
-// them, then one threadgroup over the groups' results.
+// them, then one threadgroup over the groups' results; where `mapped`, the
+// partial reads each index's token from its map (ascending) in its place.
 struct Gemma4ArgmaxParams {
   uint32_t values;
   uint32_t span;
   uint32_t groups;
-  uint32_t padding;
+  uint32_t mapped;
 };
 static_assert(sizeof(Gemma4MtpOutputParams) == 16, "Gemma 4 MTP output parameters are 16 bytes on both sides");
 static_assert(sizeof(Gemma4ArgmaxParams) == 16, "Gemma 4 argmax parameters are 16 bytes on both sides");

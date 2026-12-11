@@ -262,7 +262,8 @@ inline void gemma4_argmax_reduce(thread float &value, thread uint &index, thread
 }
 
 kernel void gemma4_argmax_partial(device const float *logits [[buffer(0)]], device float *values [[buffer(1)]],
-                                  device uint *indices [[buffer(2)]], constant Gemma4ArgmaxParams &p [[buffer(3)]],
+                                  device uint *indices [[buffer(2)]], device const uint *index_tokens [[buffer(3)]],
+                                  constant Gemma4ArgmaxParams &p [[buffer(4)]],
                                   uint group [[threadgroup_position_in_grid]],
                                   uint thread_index [[thread_index_in_threadgroup]],
                                   uint lane [[thread_index_in_simdgroup]],
@@ -273,7 +274,7 @@ kernel void gemma4_argmax_partial(device const float *logits [[buffer(0)]], devi
   uint index = ~0u;
   const uint first = group * p.span, end = min(first + p.span, p.values);
   for (uint i = first + thread_index; i < end; i += GEMMA4_FFN_THREADS)
-    gemma4_argmax_take(value, index, logits[i], i);
+    gemma4_argmax_take(value, index, logits[i], p.mapped ? index_tokens[i] : i);
   gemma4_argmax_reduce(value, index, best_values, best_indices, thread_index, lane, simd_group);
   if (thread_index == 0) {
     values[group] = value;
