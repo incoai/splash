@@ -1481,6 +1481,17 @@ def main():
                 "page open in a browser that reaches this server use it",
                 error=True,
             )
+        if (
+            args.api_key is None
+            and unix_socket.path(args.host) is None
+            and args.host.lower().strip("[]") not in ("127.0.0.1", "localhost", "::1")
+            and not args.host.lower().startswith("127.")
+        ):
+            print_status(
+                f"Warning · --host {args.host} without --api-key lets any device "
+                "that can reach this server use it",
+                error=True,
+            )
         thinking_codec = ThinkingCodec(load_thinking_key())
         print_status(f"Loading · {args.model}")
         serve_record.entered(args.serve_record, "loading")
