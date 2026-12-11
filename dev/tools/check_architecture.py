@@ -467,8 +467,10 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # no bytes, each page's kept, so a follow-up that renders the reply back in
 # part resumes where it leaves it. 35,706 adds 61 for --log-reuse-divergence,
 # off unless given, which logs the token ids on both sides of where a prompt
-# parts from the cached KV (Cache::divergence).
-ENGINE_LINE_BUDGET = 35_706
+# parts from the cached KV (Cache::divergence). 35,717 adds 11 for a copy
+# ahead taking history whose state holds no bytes, which stays in RAM, so that
+# a draftless Gemma 4's superseded points give their tails' room up.
+ENGINE_LINE_BUDGET = 35_717
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

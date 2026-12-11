@@ -910,7 +910,12 @@ what memory needs now or writes a spilling request's KV, and while a request
 waits for that memory, and take at most a quarter of its writes in flight. The
 [persistent cache](#persistent-cache) copies points by progress instead,
 whether memory has run short or not and while their requests run too, and makes
-room for them only from copies no state needs and history.
+room for them only from copies no state needs and history. A model whose
+states hold no bytes, Gemma 4 served without a draft, keeps every state in
+memory, so its history is always also in memory: there a copy ahead takes the
+SSD copy of such history too, and the window parts of its tail with it, so a
+conversation that goes on keeps the tails of its newest points rather than of
+every point it passed.
 
 Once a conversation goes on, the restore points of its earlier turns are
 history. As they leave memory the cache writes a conversation's first one and

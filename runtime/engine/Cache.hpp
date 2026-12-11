@@ -1839,8 +1839,8 @@ private:
   //   3  a request: the only copy of a state in use
   // A room request takes only what is worth less than what it writes (its
   // Worth: the rank of what it writes and its last use, writeWorth):
-  //   a copy ahead (persistent), of what  rank 0 and history
-  //   memory holds
+  //   a copy ahead (persistent), of what  rank 0 and history, in RAM too
+  //   memory holds                        where its state holds no bytes
   //   a point's only copy (a demotion, a   ranks 0-1, and the points used
   //   state's write; rank 2)               before it (Worth::lastUse)
   //   history's copy (rank 1: what sparse  rank 0, and the rank-1 copies

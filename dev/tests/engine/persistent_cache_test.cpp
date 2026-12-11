@@ -2016,6 +2016,94 @@ void testAFullQuotaDoesNotRotate(std::optional<CacheWindowPolicy> window = std::
   process.cache.checkInvariants();
 }
 
+// Gemma 4's case: states of no bytes stay in RAM, so a point's SSD copy is a copy of what memory
+// holds, which a copy ahead gives up for no write. On a windowed layout whose tails, 32 pages of
+// window parts five times a base part each, outweigh a stride of base parts, three conversations go
+// on a stride a turn, all in memory, on a quota that holds their chains and each one's two newest
+// tails. The points their turns supersede give their room up to the new ones, each conversation
+// keeping the window parts of its two newest points alone, where before the change a new point was
+// refused once the superseded tails filled the quota. A restart takes back each conversation's newest
+// point.
+void testSupersededPointsOfNoBytesMakeRoomAhead() {
+  constexpr CacheWindowPolicy window{32, 5};
+  constexpr uint32_t kRounds = 5, kTail = 32 * 500;
+  // Every conversation's chain at its last turn, two tails each and one more.
+  const uint64_t kQuota = 3 * kRounds * kStridePages * 100 + 7 * kTail;
+  const auto quota = std::make_shared<model::DiskBudget>(kQuota);
+  const uint32_t memoryPages = 3 * (kRounds + 1) * (kStridePages + 32 * 5);
+  Process process(true, 2 * memoryPages, quota, window);
+  process.storage.budgetPages = memoryPages;
+  process.tier.budget = quota;
+  process.shelf->quota = quota;
+  process.shelf->stateBytes = 0;
+  WriteBehind writes(process.cache);
+  std::vector<uint32_t> prompts[3];
+  uint64_t request = 0;
+  const auto turn = [&](uint32_t each) {
+    std::vector<uint32_t> &prompt = prompts[each];
+    const std::vector<uint32_t> more = promptOf(100'000 * (each + 1) + 1000 * ++request, kStridePages);
+    prompt.insert(prompt.end(), more.begin(), more.end());
+    std::vector<uint32_t> asked = prompt;
+    asked.push_back(7);
+    process.cache.beginRequest(request);
+    if (const CacheLookup lookup = process.cache.lookup(asked, {}); lookup.state) {
+      require(process.cache.restoreRequest(request, lookup).granted(), "the turn did not restore its prefix");
+      process.tier.complete();
+      static_cast<void>(process.cache.pollTransfers());
+    }
+    require(admitTokens(process.cache, request, prompt.size()).granted(), "the turn's KV was not admitted");
+    process.cache.publishCommittedBlocks(request, prompt, static_cast<uint32_t>(prompt.size()), {});
+    const uint64_t block = process.cache.blockAt(request, static_cast<uint32_t>(prompt.size()));
+    process.publish(block, false, request);
+    process.cache.endRequest(request);
+    writes.published(block, static_cast<uint32_t>(prompt.size()), 0.0);
+    land(process, writes, 0.0);
+  };
+  // The bytes each conversation's copies take on the tier, base and window parts, by their blocks'
+  // first tokens (promptOf's seeds), from the labels a next process reads.
+  const auto bytesOf = [&] {
+    std::array<uint64_t, 3> bytes{};
+    for (const kv::Component part : kv::kAllComponents)
+      for (const auto &label : part == kv::Component::Base ? process.kvLabels() : process.windowLabels())
+        if (const auto read = decodeKvSlotLabel(label, true))
+          bytes.at(read->block.tokens[0] / 100'000 - 1) += process.tier.slotBytes(kv::componentBit(part));
+    return bytes;
+  };
+  const auto windowParts = [&] {
+    std::array<uint32_t, 3> parts{};
+    for (const auto &label : process.windowLabels())
+      if (const auto read = decodeKvSlotLabel(label, true))
+        ++parts.at(read->block.tokens[0] / 100'000 - 1);
+    return parts;
+  };
+  for (uint32_t round = 0; round < kRounds; ++round) {
+    for (uint32_t each = 0; each < 3; ++each)
+      turn(each);
+    const std::array<uint64_t, 3> bytes = bytesOf();
+    const std::array<uint32_t, 3> parts = windowParts();
+    std::cout << "no-byte points ahead, round " << round << ": tier bytes " << bytes[0] << ' ' << bytes[1] << ' '
+              << bytes[2] << " (labels), " << quota->usedBytes() << " of " << kQuota << " (quota), window parts "
+              << parts[0] << ' ' << parts[1] << ' ' << parts[2] << ", refused " << writes.snapshot().refused
+              << ", superseded points given up " << process.cache.snapshot().kvTier.quotaGivenUp[2] << '\n';
+    // The labels' count and the quota's agree: no part is held unlabelled.
+    require(bytes[0] + bytes[1] + bytes[2] == quota->usedBytes(), "the labels and the quota disagree");
+    require(!writes.snapshot().refused, "round " + std::to_string(round) + " refused a point ahead");
+  }
+  // Each conversation still holds the tails of its two newest points.
+  for (const uint32_t held : windowParts())
+    require(held >= 2 * 32, "a conversation lost the window parts of one of its two newest points");
+  require(process.cache.snapshot().kvTier.quotaGivenUp[2], "no superseded point was given up");
+  process.cache.checkInvariants();
+  Process next(true, 2 * memoryPages, nullptr, window);
+  static_cast<void>(next.adopt(process.kvLabels(), process.stateLabels(), process.windowLabels()));
+  for (uint32_t each = 0; each < 3; ++each) {
+    std::vector<uint32_t> asked = prompts[each];
+    asked.push_back(7);
+    require(next.cache.lookup(asked, {}).resumeBoundary() == prompts[each].size(),
+            "a restart did not take back conversation " + std::to_string(each) + "'s newest point");
+  }
+}
+
 // A request's restore refreshes the copies on its chain, once, on the engine's thread: on a chain of
 // 8,100 blocks (260K tokens of Inkling-2-Mini), every block with a copy, restoring it from memory
 // stays within a bound a tick can afford (the refresh alone measured 0.17 ms at 3,100 blocks and
@@ -2842,6 +2930,7 @@ int main() {
     testTurnsThroughAFullQuotaWriteEachPageOnce(CacheWindowPolicy{2, 1});
     testAFullQuotaDoesNotRotate();
     testAFullQuotaDoesNotRotate(CacheWindowPolicy{2, 1});
+    testSupersededPointsOfNoBytesMakeRoomAhead();
     testARestoreRefreshesItsChainWithinATick();
     testAPointGivenUpAfterItWasDurableIsNoBase();
     testAPointWhoseChainLostACopyIsNoBase();
