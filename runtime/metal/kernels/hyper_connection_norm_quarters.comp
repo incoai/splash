@@ -76,12 +76,15 @@ void main() {
   memoryBarrierBuffer();
   barrier();
 #endif
+  // All quarters' scales first: Metal's four quarters run in parallel, so
+  // every scales[s] exists before any quarter's dot reads them all. A
+  // serialized quarter loop that folds its dot in the same pass would read
+  // quarters not yet scaled.
   for (uint q = 0u; q < STREAMS; ++q) {
-    float mine[NVALS];
     float sum = 0.0;
     for (uint i = 0u; i < NVALS; ++i) {
-      mine[i] = streams.e[uint(xbase) + q * NHIDDEN + tid + i * 256u];
-      sum += mine[i] * mine[i];
+      const float v = streams.e[uint(xbase) + q * NHIDDEN + tid + i * 256u];
+      sum += v * v;
     }
     sq[tid] = sum;
     barrier();
@@ -94,10 +97,12 @@ void main() {
       scales[q] = inversesqrt(total / float(NHIDDEN) + 1e-6);
     }
     barrier();
+  }
+  for (uint q = 0u; q < STREAMS; ++q) {
     if (param(4u) == 0u) {
       for (uint i = 0u; i < NVALS; ++i) {
         uint c = q * NHIDDEN + tid + i * 256u;
-        normalized.e[uint(xbase) + c] = bf16u(mine[i] * scales[q] * norm.e[c]);
+        normalized.e[uint(xbase) + c] = bf16u(streams.e[uint(xbase) + c] * scales[q] * norm.e[c]);
       }
     } else {
       float dot = 0.0;
