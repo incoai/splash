@@ -33,18 +33,26 @@
 #include "engine/MemoryGovernor.hpp"
 #include "engine/Types.hpp"
 #include "metal/MetalBackend.hpp"
+#include "metal/CommandGraph.hpp"
+#include "metal/abi/KvExtent.h"
+#include "model/Gemma4Mtp.hpp"
 #include "model/ModelFactory.hpp"
 #include "model/QwenState.hpp"
 #include "model/Runtime.hpp"
 #include "model/RuntimeInstrumentation.hpp"
 #include "ops/PageStorage.hpp"
+#include "ops/PagedAttention.hpp"
 
 #import <Foundation/Foundation.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <functional>
+#include <map>
 #include <cstdio>
 #include <deque>
 #include <filesystem>
@@ -187,8 +195,13 @@ std::vector<uint32_t> parityMasks(std::span<const uint32_t> rows, uint32_t vocab
 // A draftless model root of the small Gemma 4, its runtime's KV and states.
 class Harness final {
 public:
-  explicit Harness(const char *metallib)
-      : root_(std::filesystem::temp_directory_path() / ("gemma4-decode-test-" + std::to_string(getpid()))),
+  // With a drafter's tensors (model-mtp.safetensors beside the target's),
+  // loaded 4-bit or as stored.
+  explicit Harness(const char *metallib, std::vector<test::SyntheticTensor> drafter = {}, bool bfloat16 = false,
+                   const std::string &name = "")
+      : drafter_(std::move(drafter)), bfloat16_(bfloat16),
+        root_(std::filesystem::temp_directory_path() /
+              ("gemma4-decode-test-" + std::to_string(getpid()) + name)),
         backend_(metallib), model_(load()), operators_(backend_.capabilities(), ops::Int8Activations::Off),
         governor_(backend_, backend_.capabilities().recommendedMaxWorkingSetBytes, 1, 1, queryHostMemory, 0),
         claim_(governor_, governor_.ledger().open({.cls = ClaimClass::Floor})) {
@@ -211,6 +224,30 @@ public:
   ~Harness() { std::filesystem::remove_all(root_); }
 
   [[nodiscard]] uint32_t vocabulary() const { return layout_.vocabularySize; }
+  [[nodiscard]] const model::Gemma4Layout &layoutOf() const { return layout_; }
+  [[nodiscard]] const model::LoadedModel &model() const { return model_; }
+  [[nodiscard]] metal::MetalBackend &backend() { return backend_; }
+  [[nodiscard]] const ops::ExecutionPlans &operators() const { return operators_; }
+  [[nodiscard]] const kv::PageStorage &pages() const { return *pages_; }
+  [[nodiscard]] uint32_t lanePages() const { return lanePages_; }
+  // The value of the target's token table at (token, column): its 4-bit code
+  // times the seeded scale 1/60 plus the bias -1/8, each a bf16.
+  [[nodiscard]] double embedding(uint32_t token, uint32_t column) const {
+    const uint64_t word = (uint64_t{token} * layout_.hiddenSize + column) / 8;
+    uint32_t bits = 0;
+    std::memcpy(&bits, embeddingCodes_.data() + word * 4, 4);
+    const auto bf16 = [](float value) {
+      return static_cast<double>(std::bit_cast<float>(std::bit_cast<uint32_t>(value) & 0xffff0000U));
+    };
+    return static_cast<double>(bits >> (4 * (column % 8)) & 15U) * bf16(1.0F / 60.0F) + bf16(-0.125F);
+  }
+  // Lane 0's page of `layer` that holds position `position`: its base page,
+  // or its window unit's page.
+  [[nodiscard]] uint32_t lanePage(uint32_t layer, uint64_t position) const {
+    const uint32_t base = static_cast<uint32_t>(position / kv::kPageTokens);
+    const uint32_t block = pages_->layout().blockPage(layer);
+    return block ? base + windowOffsets_.at(block - 1) : base;
+  }
 
   // A runtime of its own, measured as a start measures it (`costs`) or not,
   // under --verify-rows auto or all.
@@ -224,8 +261,11 @@ public:
 
   // The requests, a lane each, prefilled in a command of their own and then
   // decoded together, a cycle a step, to `answer` tokens or a stop token.
+  // `atEnd` sees each lane's request, the K/V rows its pages hold and its
+  // tokens before it ends.
   std::vector<Decoded> decode(model::Runtime &executor, const std::vector<Request> &requests, Rows rows,
-                              uint32_t answer = kAnswer) {
+                              uint32_t answer = kAnswer,
+                              const std::function<void(uint64_t, uint64_t, const Decoded &)> &atEnd = {}) {
     const auto lanes = static_cast<uint32_t>(requests.size());
     const auto row = [&](uint32_t lane) {
       const std::span<const float> logits = model::RuntimeInstrumentation::lastLogits(executor, lane);
@@ -341,6 +381,7 @@ public:
         open[running[index]] = !step.finished && lane.tokens.size() < answer;
       }
     }
+    for (uint32_t lane = 0; atEnd && lane < lanes; ++lane) atEnd(ids[lane], positions[lane], result[lane]);
     for (const uint64_t id : ids) executor.end(id);
     model::RuntimeInstrumentation::forceStepRows(executor, std::nullopt);
     return result;
@@ -354,7 +395,16 @@ private:
   model::LoadedModel load() {
     std::filesystem::remove_all(root_);
     const auto bits = [](const std::string &) { return std::pair<uint32_t, uint32_t>{4, 64}; };
-    test::writeSyntheticShard(root_ / "target" / "model.safetensors", seeded(test::gemma4MlxTensors(layout_, bits)));
+    std::vector<test::SyntheticTensor> tensors = seeded(test::gemma4MlxTensors(layout_, bits));
+    for (const test::SyntheticTensor &tensor : tensors)
+      if (tensor.name == "language_model.model.embed_tokens.weight") embeddingCodes_ = tensor.data;
+    // A drafter's shard holds the drafter's tensors in place of the target's unread ones.
+    if (!drafter_.empty())
+      std::erase_if(tensors, [](const test::SyntheticTensor &tensor) {
+        return tensor.name.starts_with("language_model.mtp.");
+      });
+    test::writeSyntheticShard(root_ / "target" / "model.safetensors", tensors);
+    if (!drafter_.empty()) test::writeSyntheticShard(root_ / "target" / "model-mtp.safetensors", drafter_);
     // Its draft absent, as a root without draft/ describes it
     // (ModelDescriptor.mm absentDraftLayout).
     model::DFlashDraftLayout draft;
@@ -366,7 +416,7 @@ private:
                                    ops::visionLayout(layout_.visionTower, layout_.hiddenSize),
                                    model::TargetSource::Safetensors, model::VisionSource::None);
     require(descriptor.valid() && descriptor.draft.absent(), "the small Gemma 4 has no draftless descriptor");
-    return model::loadModel(backend_, root_, descriptor);
+    return model::loadModel(backend_, root_, descriptor, {.mtpBfloat16 = bfloat16_});
   }
 
   // The item with the window tables of its base pages (windowOffsets_).
@@ -398,6 +448,10 @@ private:
     return layout;
   }
 
+  std::vector<test::SyntheticTensor> drafter_;
+  bool bfloat16_ = false;
+  // The target's token table's 4-bit codes (seeded), eight a U32.
+  std::vector<uint8_t> embeddingCodes_;
   model::Gemma4Layout layout_ = layout();
   std::filesystem::path root_;
   metal::MetalBackend backend_;
@@ -434,6 +488,412 @@ std::vector<uint32_t> repeated(uint32_t count, uint32_t period, uint32_t vocabul
 void report(const char *name, const char *rows, const Decoded &decoded) {
   std::printf("%-22s %-8s tokens=%zu cycles=%u proposed=%u accepted=%u most_rows=%u\n", name, rows,
               decoded.tokens.size(), decoded.cycles, decoded.proposed, decoded.accepted, decoded.mostRows);
+}
+
+// ---------------------------------------------------------------- MTP drafter
+// A synthetic drafter of 64 wide with an FFN of 128 over the small Gemma's
+// attention, its tensors BF16. Its projections' values lie on a 4-bit grid
+// whose every group of 64 holds its ends (-1/8 + c/64, c 0 and 15 among
+// them), which af4g64 holds exactly: its 4-bit load computes what the BF16
+// one does.
+constexpr uint32_t kDrafterHidden = 64, kDrafterIntermediate = 128;
+
+struct DrafterTensor final {
+  std::vector<uint64_t> shape;
+  std::vector<double> values;
+};
+using Drafter = std::map<std::string, DrafterTensor>;
+
+std::string drafterName(const std::string &name) { return "language_model.mtp." + name; }
+std::string drafterLayer(uint32_t layer, const std::string &name) {
+  return drafterName("model.layers." + std::to_string(layer) + "." + name);
+}
+
+// Its projections on the grid (`grid`) or as `value` gives each (row,
+// column); its norms each `norm`, its layer scalars `scalar`.
+Drafter drafter(const model::Gemma4Layout &target, uint32_t seed,
+                const std::function<std::optional<double>(const std::string &, uint64_t, uint64_t)> &value,
+                double scalar) {
+  uint64_t state = seed;
+  const auto next = [&] {
+    state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+    return static_cast<uint32_t>(state >> 33);
+  };
+  Drafter result;
+  const auto projection = [&](const std::string &name, uint64_t rows, uint64_t columns) {
+    DrafterTensor &tensor = result[name + ".weight"];
+    tensor.shape = {rows, columns};
+    for (uint64_t row = 0; row < rows; ++row)
+      for (uint64_t column = 0; column < columns; ++column) {
+        const uint32_t code = column % 64 == 0 ? 0 : column % 64 == 1 ? 15 : next() % 16;
+        tensor.values.push_back(value(name, row, column).value_or(-0.125 + code / 64.0));
+      }
+  };
+  const auto norm = [&](const std::string &name, uint64_t width) {
+    DrafterTensor &tensor = result[name];
+    tensor.shape = {width};
+    for (uint64_t index = 0; index < width; ++index)
+      tensor.values.push_back(value(name, 0, index).value_or(0.5 + (next() % 16) / 16.0));
+  };
+  const uint32_t hidden = kDrafterHidden;
+  projection(drafterName("pre_projection"), hidden, 2 * uint64_t{target.hiddenSize});
+  for (uint32_t layer = 0; layer < model::kGemma4MtpLayers; ++layer) {
+    const auto attention = target.attentionGeometry(model::gemma4MtpFullLayer(layer) ? target.layers - 1 : 0);
+    norm(drafterLayer(layer, "input_layernorm.weight"), hidden);
+    projection(drafterLayer(layer, "self_attn.q_proj"), attention.queryWidth(), hidden);
+    norm(drafterLayer(layer, "self_attn.q_norm.weight"), attention.headDimension);
+    projection(drafterLayer(layer, "self_attn.o_proj"), hidden, attention.queryWidth());
+    norm(drafterLayer(layer, "post_attention_layernorm.weight"), hidden);
+    norm(drafterLayer(layer, "pre_feedforward_layernorm.weight"), hidden);
+    projection(drafterLayer(layer, "mlp.gate_proj"), kDrafterIntermediate, hidden);
+    projection(drafterLayer(layer, "mlp.up_proj"), kDrafterIntermediate, hidden);
+    projection(drafterLayer(layer, "mlp.down_proj"), hidden, kDrafterIntermediate);
+    norm(drafterLayer(layer, "post_feedforward_layernorm.weight"), hidden);
+    result[drafterLayer(layer, "layer_scalar")] = {{1}, {scalar}};
+  }
+  norm(drafterName("model.norm.weight"), hidden);
+  projection(drafterName("model.embed_tokens"), target.vocabularySize, hidden);
+  projection(drafterName("post_projection"), target.hiddenSize, hidden);
+  return result;
+}
+
+uint16_t bf16Bits(double value) {
+  return static_cast<uint16_t>(std::bit_cast<uint32_t>(static_cast<float>(value)) >> 16);
+}
+double bf16(double value) {
+  return static_cast<double>(std::bit_cast<float>(uint32_t{bf16Bits(value)} << 16));
+}
+
+std::vector<test::SyntheticTensor> tensors(const Drafter &drafter) {
+  std::vector<test::SyntheticTensor> result;
+  for (const auto &[name, tensor] : drafter) {
+    test::SyntheticTensor &out = result.emplace_back(test::SyntheticTensor{name, "BF16", tensor.shape});
+    for (const double value : tensor.values) {
+      if (bf16(value) != value) throw std::logic_error("a drafter value is no bf16: " + name);
+      const uint16_t bits = bf16Bits(value);
+      out.data.insert(out.data.end(), {static_cast<uint8_t>(bits), static_cast<uint8_t>(bits >> 8)});
+    }
+  }
+  return result;
+}
+
+// The drafter's steps in fp64, each step's token the GPU's (`tokens`, from
+// `token`): each step's logits. Not `exact`, it rounds to bf16 the rows the
+// kernels store as bf16 between them.
+std::vector<std::vector<double>> referenceChain(const Harness &harness, const Drafter &d, uint32_t token,
+                                                std::vector<double> hidden, uint64_t position,
+                                                std::span<const uint32_t> tokens, bool exact) {
+  const model::Gemma4Layout &target = harness.layoutOf();
+  const auto values = [&](const std::string &name) -> const std::vector<double> & { return d.at(name).values; };
+  const auto multiply = [&](const std::string &name, const std::vector<double> &input) {
+    const DrafterTensor &w = d.at(name + ".weight");
+    std::vector<double> out(w.shape[0], 0.0);
+    for (uint64_t row = 0; row < w.shape[0]; ++row)
+      for (uint64_t column = 0; column < w.shape[1]; ++column) out[row] += w.values[row * w.shape[1] + column] * input[column];
+    return out;
+  };
+  const auto rms = [](std::span<const double> x, std::span<const double> w) {
+    double sum = 0.0;
+    for (const double value : x) sum += value * value;
+    const double inverse = 1.0 / std::sqrt(sum / x.size() + 1e-6);
+    std::vector<double> out(x.size());
+    for (size_t i = 0; i < x.size(); ++i) out[i] = x[i] * inverse * (w.empty() ? 1.0 : w[i]);
+    return out;
+  };
+  const auto gelu = [](double x) { return 0.5 * x * (1.0 + std::tanh(std::sqrt(2.0 / M_PI) * (x + 0.044715 * x * x * x))); };
+  const auto stored = [exact](std::vector<double> x) {
+    if (exact) return x;
+    for (double &value : x) value = bf16(value);
+    return x;
+  };
+  // The target's last layer of each type, whose K/V the drafter attends.
+  const uint32_t fullLayer = target.layers - 1, slidingLayer = target.layers - 2;
+  std::vector<std::vector<double>> logits;
+  for (size_t step = 0; step < tokens.size(); ++step) {
+    std::vector<double> input(2 * target.hiddenSize);
+    for (uint32_t column = 0; column < target.hiddenSize; ++column) {
+      input[column] = bf16(harness.embedding(token, column) * target.embeddingScale);
+      input[target.hiddenSize + column] = hidden[column];
+    }
+    std::vector<double> x = stored(multiply(drafterName("pre_projection"), input));
+    for (uint32_t index = 0; index < model::kGemma4MtpLayers; ++index) {
+      const bool full = model::gemma4MtpFullLayer(index);
+      const uint32_t layer = full ? fullLayer : slidingLayer;
+      const auto g = target.attentionGeometry(layer);
+      const std::vector<double> q = stored(multiply(drafterLayer(index, "self_attn.q_proj"),
+                                                    stored(rms(x, values(drafterLayer(index, "input_layernorm.weight"))))));
+      std::vector<double> attention(g.queryWidth(), 0.0);
+      const uint64_t first = full ? 0 : position - std::min<uint64_t>(position, 1023);
+      for (uint32_t head = 0; head < g.queryHeads; ++head) {
+        std::vector<double> qh = rms(std::span(q).subspan(head * g.headDimension, g.headDimension),
+                                     values(drafterLayer(index, "self_attn.q_norm.weight")));
+        const uint32_t half = g.headDimension / 2;
+        for (uint32_t pair = 0; pair < g.rotatedPairs; ++pair) {
+          const double angle =
+              position * static_cast<double>(std::pow(g.rotaryTheta, -static_cast<float>(pair) / g.rotaryPairs));
+          const double a = qh[pair], b = qh[pair + half];
+          qh[pair] = a * std::cos(angle) - b * std::sin(angle);
+          qh[pair + half] = b * std::cos(angle) + a * std::sin(angle);
+        }
+        qh = stored(qh);
+        const uint32_t kvHead = head / (g.queryHeads / g.kvHeads);
+        std::vector<double> scores;
+        std::vector<std::vector<double>> rows;
+        for (uint64_t p = first; p <= position; ++p) {
+          const auto spans = harness.pages().layerSpans(harness.lanePage(layer, p), layer);
+          const auto *keys = reinterpret_cast<const uint16_t *>(spans[SPLASH_KV_KEYS].data());
+          const auto *vals = reinterpret_cast<const uint16_t *>(spans[SPLASH_KV_VALUES].data());
+          const uint32_t slot = static_cast<uint32_t>(p % kv::kPageTokens);
+          const uint64_t slab = full ? splash_kv_view_slab(0, target.attentionKvHeads, target.attentionHeadDimension,
+                                                           kvHead, g.headDimension)
+                                     : 0;
+          const uint32_t pageHead = full ? 0 : kvHead;
+          double score = 0.0;
+          std::vector<double> v(g.headDimension);
+          for (uint32_t dim = 0; dim < g.headDimension; ++dim) {
+            const auto widen = [](uint16_t bits) { return static_cast<double>(std::bit_cast<float>(uint32_t{bits} << 16)); };
+            score += qh[dim] * widen(keys[slab + splash_kv_key_element(pageHead, slot, dim, g.headDimension)]);
+            v[dim] = widen(vals[slab + splash_kv_value_element(pageHead, slot, dim, g.headDimension)]);
+          }
+          scores.push_back(score);
+          rows.push_back(std::move(v));
+        }
+        const double most = *std::ranges::max_element(scores);
+        double total = 0.0;
+        for (double &score : scores) total += (score = std::exp(score - most));
+        for (size_t r = 0; r < rows.size(); ++r)
+          for (uint32_t dim = 0; dim < g.headDimension; ++dim)
+            attention[head * g.headDimension + dim] += scores[r] / total * rows[r][dim];
+      }
+      const std::vector<double> o = stored(multiply(drafterLayer(index, "self_attn.o_proj"), stored(attention)));
+      const std::vector<double> normedO = rms(o, values(drafterLayer(index, "post_attention_layernorm.weight")));
+      for (uint32_t i = 0; i < x.size(); ++i) x[i] += normedO[i];
+      const std::vector<double> dense = stored(rms(x, values(drafterLayer(index, "pre_feedforward_layernorm.weight"))));
+      x = stored(x);
+      const std::vector<double> gate = stored(multiply(drafterLayer(index, "mlp.gate_proj"), dense));
+      std::vector<double> up = stored(multiply(drafterLayer(index, "mlp.up_proj"), dense));
+      for (size_t i = 0; i < up.size(); ++i) up[i] *= gelu(gate[i]);
+      const std::vector<double> ffn = rms(stored(multiply(drafterLayer(index, "mlp.down_proj"), stored(up))),
+                                          values(drafterLayer(index, "post_feedforward_layernorm.weight")));
+      const double scalar = values(drafterLayer(index, "layer_scalar"))[0];
+      for (uint32_t i = 0; i < x.size(); ++i) x[i] = (x[i] + ffn[i]) * scalar;
+      x = stored(x);
+    }
+    const std::vector<double> normed = stored(rms(x, values(drafterName("model.norm.weight"))));
+    logits.push_back(multiply(drafterName("model.embed_tokens"), normed));
+    hidden = stored(multiply(drafterName("post_projection"), normed));
+    token = tokens[step];
+  }
+  return logits;
+}
+
+int runMtp(const char *metallib) {
+  int failures = 0;
+  const auto fail = [&](const std::string &message) {
+    std::printf("FAILED: MTP %s\n", message.c_str());
+    ++failures;
+  };
+  Harness base(metallib, {}, false, "-base");
+  const model::Gemma4Layout target = base.layoutOf();
+  const uint32_t vocabulary = base.vocabulary();
+  // Loader: the target's unread language_model.mtp.* tensors are no drafter.
+  if (std::get<model::Gemma4Weights>(base.model().target).mtp) fail("drafter loaded from no drafter's tensors");
+
+  // Numerics: the GPU chain of a seeded drafter at the end of a decode past
+  // the window against referenceChain, each step's token the reference's best
+  // or within its near ties, the last step's logits within a tolerance, in
+  // both forms of its projections.
+  // Its query norms small, so that its scores stay near those of a trained
+  // model's (a few units), where a bf16 query moves no probability by much.
+  const Drafter seededDrafter = drafter(
+      target, 77,
+      [](const std::string &name, uint64_t, uint64_t column) -> std::optional<double> {
+        if (name.ends_with("q_norm.weight")) return 0.0625 + (column % 8) / 128.0;
+        return std::nullopt;
+      },
+      0.5);
+  for (const bool bfloat16 : {true, false}) {
+    Harness harness(metallib, tensors(seededDrafter), bfloat16, bfloat16 ? "-mtp-bf16" : "-mtp-4bit");
+    const auto &gemma = std::get<model::Gemma4Weights>(harness.model().target);
+    if (!gemma.mtp || gemma.mtp->hiddenSize != kDrafterHidden || gemma.mtp->depth != 4) {
+      fail("drafter not loaded");
+      continue;
+    }
+    const std::unique_ptr<model::Runtime> runtime = harness.runtime();
+    model::QwenTargetGeometry geometry = model::qwenTargetGeometry(gemma, {});
+    geometry.kvLayout = harness.pages().layout();
+    const model::Gemma4MtpChain chain(harness.backend(), *gemma.mtp, geometry, harness.operators());
+    const auto check = [&](uint64_t id, uint64_t position, const Decoded &) {
+      std::vector<uint16_t> hidden(target.hiddenSize);
+      std::vector<double> hiddenValues(target.hiddenSize);
+      for (uint32_t i = 0; i < target.hiddenSize; ++i) {
+        hiddenValues[i] = bf16(std::sin(0.37 * i + 1.0) * 1.5);
+        hidden[i] = bf16Bits(hiddenValues[i]);
+      }
+      const std::vector<metal::MetalBuffer> tables = model::RuntimeInstrumentation::lanePageTables(*runtime, id);
+      const uint32_t token = 11;
+      const auto draft = [&](const model::Gemma4MtpChain &chain) {
+        metal::CommandGraph graph;
+        chain.add(graph, gemma.tokenEmbedding, geometry.embeddingScale, harness.pages().layers(),
+                  {.token = token,
+                   .hidden = hidden,
+                   .chunk = ops::PagedAttention::chunkParams(position - 1, 1, kv::kPageTokens, harness.lanePages()),
+                   .pageTables = tables});
+        static_cast<void>(harness.backend().submitCommandAsync(graph.command()).wait());
+        return chain.tokens();
+      };
+      // The GPU time of a pass of these small dimensions, its dispatches and
+      // attention without its projections' weights: 20 chains in a command,
+      // the median of 5.
+      {
+        metal::CommandGraph graph;
+        for (uint32_t copy = 0; copy < 20; ++copy)
+          chain.add(graph, gemma.tokenEmbedding, geometry.embeddingScale, harness.pages().layers(),
+                    {.token = token,
+                     .hidden = hidden,
+                     .chunk = ops::PagedAttention::chunkParams(position - 1, 1, kv::kPageTokens, harness.lanePages()),
+                     .pageTables = tables});
+        std::vector<double> packedTimes;
+        for (uint32_t round = 0; round < 5; ++round)
+          packedTimes.push_back(harness.backend().submitCommandAsync(graph.command()).wait().gpuSeconds);
+        std::ranges::sort(packedTimes);
+        std::printf("MTP 20 chains in one command: %.3f ms a pass (%zu dispatches a pass)\n",
+                    packedTimes[2] * 1e3 / 20 / gemma.mtp->depth, graph.dispatches().size() / 20 / gemma.mtp->depth);
+      }
+      const std::vector<uint32_t> drafted = draft(chain);
+      const std::vector<std::vector<double>> reference =
+          referenceChain(harness, seededDrafter, token, hiddenValues, position - 1, drafted, false);
+      const std::vector<std::vector<double>> exact =
+          referenceChain(harness, seededDrafter, token, hiddenValues, position - 1, drafted, true);
+      std::printf("MTP %s at %llu:", bfloat16 ? "bf16" : "4-bit", static_cast<unsigned long long>(position));
+      for (uint32_t step = 0; step < drafted.size(); ++step) {
+        // A chain `step` + 1 deep: its last logits are this step's.
+        model::Gemma4MtpWeights shorter = *gemma.mtp;
+        shorter.depth = step + 1;
+        const model::Gemma4MtpChain prefix(harness.backend(), shorter, geometry, harness.operators());
+        if (draft(prefix) != std::vector(drafted.begin(), drafted.begin() + step + 1))
+          fail("a shorter chain drafts other tokens");
+        // Off the reference by no more than its bf16 rows move it (exact), a
+        // chain's later steps the more.
+        double worst = 0.0, rounding = 0.0, scale = 0.0;
+        for (uint32_t t = 0; t < vocabulary; ++t) {
+          worst = std::max(worst, std::abs(prefix.logits()[t] - reference[step][t]));
+          rounding = std::max(rounding, std::abs(exact[step][t] - reference[step][t]));
+          scale = std::max(scale, std::abs(reference[step][t]));
+        }
+        const double gap = *std::ranges::max_element(reference[step]) - reference[step][drafted[step]];
+        const double tolerance = std::max(0.03 * scale, 3.0 * rounding);
+        std::printf(" token %u (%.4f below the best, logits within %.4f, bf16 rows move them %.4f, of %.3f)",
+                    drafted[step], gap, worst, rounding, scale);
+        if (gap > tolerance) fail("step " + std::to_string(step) + " drafted a token the reference ranks far below");
+        if (!(worst <= tolerance)) fail("step " + std::to_string(step) + "'s logits are off the reference");
+      }
+      std::printf("\n");
+    };
+    for (const auto &[name, prompt] :
+         {std::pair{"short", novel(48, vocabulary, 11)}, std::pair{"past the window", novel(kWindow + 70, vocabulary, 12)}}) {
+      static_cast<void>(name);
+      static_cast<void>(harness.decode(*runtime, std::vector<Request>{{prompt}}, Rows::Anchors, 8, check));
+    }
+  }
+
+  // Loader: a drafter of a tensor out of shape, or without one, is refused by
+  // that tensor's name.
+  for (const auto &[what, broken] : {std::pair{"shape", true}, std::pair{"missing", false}}) {
+    Drafter bad = seededDrafter;
+    const std::string name = drafterLayer(2, "mlp.up_proj.weight");
+    if (broken) bad[name].shape = {kDrafterIntermediate / 2, 2 * kDrafterHidden};
+    else bad.erase(name);
+    try {
+      Harness refused(metallib, tensors(bad), false, std::string("-mtp-") + what);
+      fail(std::string("a drafter of a ") + what + " tensor was loaded");
+    } catch (const std::exception &error) {
+      if (std::string(error.what()).find(name) == std::string::npos) fail(std::string("refusal names no tensor: ") + error.what());
+      else std::printf("MTP %s tensor refused: %s\n", what, error.what());
+    }
+    std::filesystem::remove_all(std::filesystem::temp_directory_path() /
+                                ("gemma4-decode-test-" + std::to_string(getpid()) + "-mtp-" + what));
+  }
+
+  // End to end: a drafter that drafts by its token alone (pre_projection the
+  // token embedding's first columns, its layers passing their input through:
+  // post norms 0, scalars 1), its head row n the normalized inputs of the
+  // tokens the plain decode follows with n, decodes the plain decode's
+  // tokens and has its drafts accepted.
+  const Request request{novel(48, vocabulary, 21)};
+  const std::unique_ptr<model::Runtime> plain = base.runtime();
+  const Decoded expected = base.decode(*plain, request, Rows::Anchors);
+  // The bigrams of a drafted decode's own tokens, which part from the plain
+  // decode's at near ties: a drafter of the last decode's, three times.
+  std::vector<uint32_t> followed = expected.tokens;
+  std::optional<Harness> drafted;
+  std::unique_ptr<model::Runtime> runtime;
+  Decoded decoded;
+  for (uint32_t round = 0; round < 3 && decoded.tokens != followed; ++round) {
+    if (round) followed = decoded.tokens;
+    std::vector<uint32_t> sequence = request.prompt;
+    sequence.insert(sequence.end(), followed.begin(), followed.end());
+    std::vector<std::vector<double>> head(vocabulary, std::vector<double>(kDrafterHidden, 0.0));
+    for (size_t index = 0; index + 1 < sequence.size(); ++index) {
+      std::vector<double> input(kDrafterHidden);
+      double squares = 0.0;
+      for (uint32_t column = 0; column < kDrafterHidden; ++column) {
+        input[column] = bf16(base.embedding(sequence[index], column) * target.embeddingScale);
+        squares += input[column] * input[column];
+      }
+      for (uint32_t column = 0; column < kDrafterHidden; ++column)
+        head[sequence[index + 1]][column] += input[column] / std::sqrt(squares / kDrafterHidden) / 16.0;
+    }
+    const Drafter bigram = drafter(
+        target, 91,
+        [&](const std::string &name, uint64_t row, uint64_t column) -> std::optional<double> {
+          if (name == drafterName("pre_projection")) return row == column ? 1.0 : 0.0;
+          if (name == drafterName("model.embed_tokens")) return bf16(head[row][column]);
+          if (name.ends_with("post_attention_layernorm.weight") || name.ends_with("post_feedforward_layernorm.weight"))
+            return 0.0;
+          if (name == drafterName("model.norm.weight")) return 1.0;
+          return std::nullopt;
+        },
+        1.0);
+    runtime.reset();
+    drafted.reset();
+    drafted.emplace(metallib, tensors(bigram), false, "-mtp-bigram");
+    runtime = drafted->runtime();
+    decoded = drafted->decode(*runtime, request, Rows::Chosen);
+    report("MTP bigram drafter", "chosen", decoded);
+  }
+  const auto at = static_cast<size_t>(std::ranges::mismatch(expected.tokens, decoded.tokens).in1 - expected.tokens.begin());
+  if (at < expected.tokens.size()) {
+    const float gap = at < decoded.tokens.size()
+                          ? expected.logits[at][expected.tokens[at]] - expected.logits[at][decoded.tokens[at]]
+                          : std::numeric_limits<float>::infinity();
+    if (!(gap <= kNearTie)) fail("token " + std::to_string(at) + " is not the plain decode's");
+    else std::printf("MTP decode parts from the plain one at a near tie (token %zu, %g)\n", at, gap);
+  }
+  if (!decoded.accepted || decoded.cycles >= decoded.tokens.size())
+    fail("no drafted token was accepted: " + std::to_string(decoded.accepted) + " of " + std::to_string(decoded.proposed));
+  std::printf("MTP drafts: %u of %u accepted, %zu tokens in %u cycles\n", decoded.accepted, decoded.proposed,
+              decoded.tokens.size(), decoded.cycles);
+  // A constrained request takes only the tokens its parity grammar admits,
+  // the plain decode's.
+  Request parity{novel(40, vocabulary, 22)};
+  parity.parity = true;
+  const Decoded constrained = drafted->decode(*runtime, parity, Rows::Chosen, 32);
+  const Decoded plainConstrained = base.decode(*plain, parity, Rows::Anchors, 32);
+  for (size_t index = 0; index < constrained.tokens.size(); ++index)
+    if (constrained.tokens[index] % 2 != index % 2) {
+      fail("a constrained request took a token its grammar refuses");
+      break;
+    }
+  const auto parted =
+      static_cast<size_t>(std::ranges::mismatch(plainConstrained.tokens, constrained.tokens).in1 - plainConstrained.tokens.begin());
+  if (parted < plainConstrained.tokens.size() &&
+      !(parted < constrained.tokens.size() && plainConstrained.logits[parted][plainConstrained.tokens[parted]] -
+                                                      plainConstrained.logits[parted][constrained.tokens[parted]] <=
+                                                  kNearTie))
+    fail("a constrained request's token " + std::to_string(parted) + " is not the plain decode's");
+  std::printf("MTP constrained: %zu tokens, %u drafts accepted\n", constrained.tokens.size(), constrained.accepted);
+  return failures;
 }
 
 int run(const char *metallib) {
@@ -664,11 +1124,13 @@ int run(const char *metallib) {
 int main(int argc, char **argv) {
   @autoreleasepool {
     try {
-      if (argc != 2) {
-        std::cerr << "usage: gemma4-decode METALLIB\n";
+      if (argc != 2 && !(argc == 3 && std::string_view(argv[2]) == "mtp")) {
+        std::cerr << "usage: gemma4-decode METALLIB [mtp]\n";
         return 2;
       }
-      return run(argv[1]);
+      const int mtp = runMtp(argv[1]);
+      std::printf("gemma4-decode MTP: %d failures\n", mtp);
+      return (argc == 3 ? 0 : run(argv[1])) || mtp ? 1 : 0;
     } catch (const std::exception &error) {
       std::cerr << "gemma4-decode: " << error.what() << '\n';
       return 1;
