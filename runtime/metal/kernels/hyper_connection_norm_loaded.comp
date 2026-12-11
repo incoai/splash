@@ -1,18 +1,32 @@
-// The first mix step of a row, prefill's rows and non-injecting mixes
-// (kernels/shared/hyper_connection.metal, hyper_norm_loaded_row<2048>): a
-// threadgroup of 256 threads per row, each holding 8 values of each of the
-// four streams; each stream's RMS norm times the mix's norm weights into
-// bf16, and, when it injects, 2 sigmoid(inject(normalized) / streams).
+// hyper_connection_{,combine_}norm_loaded_<NHIDDEN>
+// (shared/hyper_connection.metal, hyper_norm_loaded_row): a threadgroup of
+// 256 threads per row, each holding NHIDDEN/256 values of each of the four
+// streams; each stream's RMS norm times the mix's norm weights into bf16,
+// and, when it injects, 2 sigmoid(inject(normalized) / streams). COMBINE
+// first adds the block output into the streams by the mix before's
+// injection weights, as hyper_connection_combine does, and stores them.
 #version 450
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+#ifndef NHIDDEN
+#define NHIDDEN 2048u
+#endif
+#ifdef COMBINE
+layout(set = 0, binding = 0, std430) buffer Streams { float v[]; } streamBuf;
+#else
 layout(set = 0, binding = 0, std430) readonly buffer Streams { float v[]; } streamBuf;
+#endif
 layout(set = 0, binding = 1, std430) readonly buffer Norm { float v[]; } normBuf;
 layout(set = 0, binding = 2, std430) readonly buffer Inject { float v[]; } injectBuf;
 layout(set = 0, binding = 3, std430) writeonly buffer Normalized { uint16_t v[]; } normOut;
+#ifdef COMBINE
+layout(set = 0, binding = 4, std430) buffer Weights { float v[]; } weightBuf;
+#else
 layout(set = 0, binding = 4, std430) writeonly buffer Weights { float v[]; } weightBuf;
-layout(set = 0, binding = 5, std140) uniform Params {
+#endif
+layout(set = 0, binding = 5, std430) readonly buffer Branch { uint16_t v[]; } branchBuf;
+layout(set = 0, binding = 6, std140) uniform Params {
   uint rows;
   uint hidden;
   uint streams;
@@ -20,8 +34,7 @@ layout(set = 0, binding = 5, std140) uniform Params {
   uint inject;
 };
 
-#define NHIDDEN 2048u
-#define NVALUES 8u
+#define NVALUES (NHIDDEN / 256u)
 
 shared float partial[256];
 shared float totals[4];
@@ -30,6 +43,7 @@ uint16_t bf16u(float v) {
   const uint b = floatBitsToUint(v);
   return uint16_t((b + 0x7fffu + ((b >> 16u) & 1u)) >> 16u);
 }
+float bf16w(uint16_t v) { return uintBitsToFloat(uint(v) << 16); }
 
 void reduce4(inout float values[4], uint count) {
   const uint tid = gl_LocalInvocationID.x;
@@ -55,6 +69,19 @@ void main() {
   float xs[4][NVALUES];
   for (uint s = 0u; s < 4u; ++s)
     for (uint i = 0u; i < NVALUES; ++i) xs[s][i] = streamBuf.v[uint(x0 + s * NHIDDEN + tid + i * 256u)];
+#ifdef COMBINE
+  {
+    float b[NVALUES], w[4];
+    for (uint i = 0u; i < NVALUES; ++i)
+      b[i] = bf16w(branchBuf.v[uint(uint64_t(row) * NHIDDEN + tid + i * 256u)]);
+    for (uint s = 0u; s < 4u; ++s) w[s] = weightBuf.v[row * 4u + s];
+    for (uint s = 0u; s < 4u; ++s)
+      for (uint i = 0u; i < NVALUES; ++i) {
+        xs[s][i] += b[i] * w[s];
+        streamBuf.v[uint(x0 + s * NHIDDEN + tid + i * 256u)] = xs[s][i];
+      }
+  }
+#endif
   float sums[4] = float[4](0.0f, 0.0f, 0.0f, 0.0f);
   for (uint s = 0u; s < 4u; ++s)
     for (uint i = 0u; i < NVALUES; ++i) sums[s] += xs[s][i] * xs[s][i];

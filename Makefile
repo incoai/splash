@@ -546,6 +546,8 @@ SPLASH_ENTRIES := gguf_repack copy_rows_bf16 \
 	decode_sample_first_rows \
 	hyper_connection_init hyper_connection_low hyper_connection_mix \
 	hyper_connection_combine hyper_connection_norm_loaded_2048 \
+	hyper_connection_norm_loaded_2560 hyper_connection_combine_norm_loaded_2048 \
+	hyper_connection_combine_norm_loaded_2560 \
 	gguf_float_bf16_f32 gguf_float_bf16_bf16 gguf_float_af8g64_f32 \
 	decode_sample_penalize decode_sample_argmax_sharded \
 	decode_sample_argmax_reduce decode_sample_mass_sharded \
@@ -562,7 +564,7 @@ SPLASH_ENTRIES := gguf_repack copy_rows_bf16 \
 	prefill_draft_context_store prefill_draft_context_load \
 	prefill_gdn_prepare_vh32 prefill_gdn_scan_vh32 prefill_gdn_gate_vh32_f32 \
 	prefill_gdn_prepare prefill_gdn_scan prefill_gdn_gate_f32 verify_gdn_fold verify_gdn_fold_exact \
-	moe_expert_gguf_m32_gate_up moe_expert_gguf_m32_down \
+	moe_expert_gguf_m32_gate_up moe_expert_gguf_m32_down moe_expert_load \
 	moe_expert_gguf_m8_gate_up moe_expert_gguf_m8_down \
 	moe_expert_gguf_m32_down_s0 moe_expert_gguf_m32_gate_up_s0_softcap4_25 \
 	moe_group_routes moe_group_routes_verified moe_group_routes_s0 \
@@ -579,7 +581,9 @@ SPLASH_ENTRIES := gguf_repack copy_rows_bf16 \
 	attention_block_lists attention_sparse_reduce_kv2_g8_vt \
 	attention_q8_qkv_kv2_g8_vt_f32 attention_q8_qkv_f32 \
 	attention_q8_split attention_reduce attention_reduce_table16 \
-	hyper_connection_norm_quarters_2048 decode_linear_gguf_prepare \
+	hyper_connection_norm_quarters_2048 hyper_connection_norm_quarters_2560 \
+	hyper_connection_combine_norm_quarters_2048 \
+	hyper_connection_combine_norm_quarters_2560 decode_linear_gguf_prepare \
 	hyper_connection_low_table16 hyper_connection_mix_table16 \
 	norm_rms_table16_decode norm_rms_table16_decode_f32 \
 	decode_accept_tree \
@@ -716,6 +720,22 @@ draft_context_kv_commit_SRC := draft_context_kv_commit
 draft_context_kv_commit_DEFS := -DKVH=8u
 draft_context_window_commit_SRC := draft_context_window_commit
 draft_mask_rows_SRC := draft_mask_rows
+hyper_connection_norm_loaded_2048_SRC := hyper_connection_norm_loaded
+hyper_connection_norm_loaded_2048_DEFS := -DNHIDDEN=2048u
+hyper_connection_combine_norm_loaded_2048_SRC := hyper_connection_norm_loaded
+hyper_connection_combine_norm_loaded_2048_DEFS := -DNHIDDEN=2048u -DCOMBINE
+hyper_connection_norm_loaded_2560_SRC := hyper_connection_norm_loaded
+hyper_connection_norm_loaded_2560_DEFS := -DNHIDDEN=2560u
+hyper_connection_combine_norm_loaded_2560_SRC := hyper_connection_norm_loaded
+hyper_connection_combine_norm_loaded_2560_DEFS := -DNHIDDEN=2560u -DCOMBINE
+hyper_connection_norm_quarters_2048_SRC := hyper_connection_norm_quarters
+hyper_connection_norm_quarters_2048_DEFS := -DNHIDDEN=2048u
+hyper_connection_combine_norm_quarters_2048_SRC := hyper_connection_norm_quarters
+hyper_connection_combine_norm_quarters_2048_DEFS := -DNHIDDEN=2048u -DCOMBINE
+hyper_connection_norm_quarters_2560_SRC := hyper_connection_norm_quarters
+hyper_connection_norm_quarters_2560_DEFS := -DNHIDDEN=2560u
+hyper_connection_combine_norm_quarters_2560_SRC := hyper_connection_norm_quarters
+hyper_connection_combine_norm_quarters_2560_DEFS := -DNHIDDEN=2560u -DCOMBINE
 attention_sparse_reduce_kv2_g8_vt_table16_SRC := sparse_reduce_g8
 attention_sparse_reduce_kv2_g8_vt_table16_DEFS := -DTABLE16
 gguf_decode_af8g64_m48_a_SRC := gguf_decode_staged

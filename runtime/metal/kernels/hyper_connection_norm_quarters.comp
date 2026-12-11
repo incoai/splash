@@ -1,25 +1,40 @@
-// hyper_connection_norm_quarters_2048 (shared/hyper_connection.metal): a
-// workgroup of 1024 in Metal — four quarters of 256 threads, one per
-// stream — serialized here to one 256-thread group running quarter 0..3 in
-// turn (same values, same fold order). Each stream's RMS norm times the mix
-// weights into bf16, plus injection weights when p.inject.
+// hyper_connection_{,combine_}norm_quarters_<NHIDDEN>
+// (shared/hyper_connection.metal, hyper_norm_quarter_row): a workgroup of
+// 1024 in Metal — four quarters of 256 threads, one per stream — serialized
+// here to one 256-thread group running quarter 0..3 in turn (same values,
+// same fold order). Each stream's RMS norm times the mix's norm weights
+// into bf16, plus injection weights when p.inject. COMBINE first adds the
+// block output into the streams by the mix before's injection weights and
+// stores them; every quarter's combine lands before the loop reads any
+// stream, matching the parallel version's device-memory barrier.
 #version 460
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
+#ifndef NHIDDEN
 #define NHIDDEN 2048u
+#endif
 #define STREAMS 4u
-#define NVALS 8u
+#define NVALS (NHIDDEN / 256u)
 
+#ifdef COMBINE
+layout(set = 0, binding = 0, std430) buffer Streams { float e[]; } streams;
+#else
 layout(set = 0, binding = 0, std430) readonly buffer Streams { float e[]; } streams;
+#endif
 layout(set = 0, binding = 1, std430) readonly buffer Norm { float e[]; } norm;
 layout(set = 0, binding = 2, std430) readonly buffer Inject { float e[]; } inject;
 layout(set = 0, binding = 3, std430) writeonly buffer Out { uint16_t e[]; } normalized;
+#ifdef COMBINE
+layout(set = 0, binding = 4, std430) buffer Weights { float e[]; } weights;
+#else
 layout(set = 0, binding = 4, std430) writeonly buffer Weights { float e[]; } weights;
+#endif
+layout(set = 0, binding = 5, std430) readonly buffer Branch { uint16_t e[]; } branch;
 // HyperConnectionParams: rows, hidden, streams, rank, inject.
-layout(set = 0, binding = 5, std140) uniform Params { uvec4 p[2]; } params;
+layout(set = 0, binding = 6, std140) uniform Params { uvec4 p[2]; } params;
 uint param(uint i) { return params.p[i >> 2u][i & 3u]; }
 
 shared float scratch[STREAMS * 8u];
@@ -49,6 +64,18 @@ void main() {
   uint tid = gl_LocalInvocationIndex;
   uint sg = tid / 32u;
   uint64_t xbase = uint64_t(row) * STREAMS * NHIDDEN;
+#ifdef COMBINE
+  for (uint q = 0u; q < STREAMS; ++q) {
+    const float w = weights.e[row * STREAMS + q];
+    for (uint i = 0u; i < NVALS; ++i) {
+      const uint c = q * NHIDDEN + tid + i * 256u;
+      streams.e[uint(xbase) + c] +=
+          bf16w(branch.e[uint(uint64_t(row) * NHIDDEN + tid + i * 256u)]) * w;
+    }
+  }
+  memoryBarrierBuffer();
+  barrier();
+#endif
   for (uint q = 0u; q < STREAMS; ++q) {
     float mine[NVALS];
     float sum = 0.0;
