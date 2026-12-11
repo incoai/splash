@@ -1,7 +1,9 @@
 #include "model/Gemma4Mtp.hpp"
 
 #include "metal/abi/QuantFormat.h"
+#include "metal/abi/Sampling.h"
 #include "model/GgufImage.hpp"
+#include "model/ModelFactory.hpp"
 #include "model/GgufPreparation.hpp"
 #include "model/RopeScaling.hpp"
 #include "model/SafetensorsCheckpoint.hpp"
@@ -23,6 +25,7 @@ namespace splash::model {
 namespace {
 
 constexpr std::string_view kPrefix = "language_model.mtp.";
+static_assert(kMaximumMtpDepth == SPLASH_TREE_CHAIN_TOKENS);
 
 // Plans one image of the drafter's BF16 tensors, its projections 4-bit
 // (af4g64, which Splash quantizes as MLX's affine quantization rounds) or as

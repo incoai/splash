@@ -103,6 +103,11 @@ struct NativeArguments final {
   // --weights original|auto: whether the target's 16-bit projections load as
   // Q8_0 or as their files store them (RuntimeResourcesConfig::weights).
   model::gguf::Float16Weights weights = model::gguf::Float16Weights::Published;
+  // --mtp-depth DEPTH and --mtp-precision 4bit|bf16: a Gemma 4 checkpoint's
+  // MTP drafter's chain, 0 loading none, and its projections' form
+  // (RuntimeResourcesConfig::mtpDepth, mtpBfloat16).
+  uint32_t mtpDepth = 4;
+  bool mtpBfloat16 = false;
 };
 
 // Reads `serve-native MODEL_DIRECTORY MAX_CONTEXT|auto MAX_MEMORY_BYTES|auto

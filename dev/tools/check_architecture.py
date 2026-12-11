@@ -459,7 +459,10 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # model whose states hold no bytes (Gemma 4 without a draft): a state's slot
 # is a page there (model::CompositeStateLayout::slotPayloadBytes), which the
 # start opens the tier for and reports, where its quota opened nothing.
-ENGINE_LINE_BUDGET = 35_614
+# 35,634 adds 20 for --mtp-depth and --mtp-precision, which carry a Gemma 4
+# MTP drafter's load options from the command line to its load
+# (RuntimeResourcesConfig::mtpDepth, mtpBfloat16).
+ENGINE_LINE_BUDGET = 35_634
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

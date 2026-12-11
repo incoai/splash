@@ -50,6 +50,10 @@ using TargetWeights = std::variant<Qwen3_8Weights, Qwen3_6MoeWeights, Qwen4ExpWe
 // says (gguf::float16Planes, --weights). With tableFileCache, a streamed MLX
 // table reads its scales and biases through the file cache while the host
 // has room for them (SparseRowStoreOptions::fileCache, --ple-file-cache).
+// The deepest MTP drafter chain a cycle verifies: a verify block's rows past
+// its anchor (SPLASH_TREE_CHAIN_TOKENS).
+inline constexpr uint32_t kMaximumMtpDepth = 15;
+
 struct ModelLoadOptions final {
   uint64_t streamedTableBytes = 0;
   bool tableFileCache = false;
@@ -59,7 +63,8 @@ struct ModelLoadOptions final {
   std::shared_ptr<SsdReaders> readers;
   gguf::Float16Weights weights = gguf::Float16Weights::Published;
   // A Gemma 4 checkpoint's MTP drafter (loadGemma4Mtp): the tokens its chain
-  // drafts, 0 loading none, and whether its projections load as stored.
+  // drafts, 0 loading none, at most kMaximumMtpDepth, and whether its
+  // projections load as stored.
   uint32_t mtpDepth = 4;
   bool mtpBfloat16 = false;
 };

@@ -40,6 +40,10 @@ DEFAULT_QUEUE_SIZE = 32
 # (SPLASH_MAXIMUM_BATCH_WIDTH).
 DEFAULT_CONCURRENT_REQUESTS = 4
 MAX_CONCURRENT_REQUESTS = 8
+# The tokens a Gemma 4 MTP drafter's chain drafts unless --mtp-depth says
+# otherwise, and the most a cycle verifies (model::kMaximumMtpDepth).
+DEFAULT_MTP_DEPTH = 4
+MAX_MTP_DEPTH = 15
 # The port both commands serve on unless --port names another, or for the
 # launcher SPLASH_PORT does.
 DEFAULT_PORT = 8000
@@ -368,6 +372,22 @@ def parse_concurrent_requests(value):
             f"must be a number of requests from 1 to {MAX_CONCURRENT_REQUESTS}"
         )
     return requests
+
+
+def parse_mtp_depth(value):
+    """off, 0, or the tokens a chain of a Gemma 4 MTP drafter drafts, 1 to
+    MAX_MTP_DEPTH (model::kMaximumMtpDepth)."""
+    if value.strip().lower() == "off":
+        return 0
+    try:
+        depth = int(value)
+    except ValueError:
+        depth = -1
+    if not 0 <= depth <= MAX_MTP_DEPTH:
+        raise argparse.ArgumentTypeError(
+            f"must be off or a number of tokens from 0 to {MAX_MTP_DEPTH}"
+        )
+    return depth
 
 
 def parse_decode_share(value):
@@ -1133,6 +1153,34 @@ SERVE_OPTIONS = (
             "which is faster but lets those outputs differ from run to run)",
         ),
         engine=EngineArgument("--verify-rows"),
+    ),
+    ServeOption(
+        "--mtp-depth",
+        "requests",
+        dict(
+            type=parse_mtp_depth,
+            default=DEFAULT_MTP_DEPTH,
+            metavar="TOKENS",
+            help="tokens each chain of a Gemma 4 checkpoint's MTP drafter "
+            f"drafts, 1 to {MAX_MTP_DEPTH}, for the target to verify on a "
+            "model served without a draft; off (0) loads no drafter "
+            f"(default: {DEFAULT_MTP_DEPTH})",
+        ),
+        text=lambda depth: "off" if depth == 0 else str(depth),
+        engine=EngineArgument("--mtp-depth"),
+    ),
+    ServeOption(
+        "--mtp-precision",
+        "requests",
+        dict(
+            choices=("4bit", "bf16"),
+            default="4bit",
+            help="how a Gemma 4 MTP drafter's projections load: 4bit "
+            "quantizes them as MLX's affine 4-bit, bf16 keeps them as stored, "
+            "about four times the memory and bytes a draft reads (default: "
+            "4bit)",
+        ),
+        engine=EngineArgument("--mtp-precision"),
     ),
     ServeOption(
         "--allow-idle-sleep",
