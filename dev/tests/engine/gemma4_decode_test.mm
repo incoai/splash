@@ -874,6 +874,23 @@ int runMtp(const char *metallib) {
     fail("no drafted token was accepted: " + std::to_string(decoded.accepted) + " of " + std::to_string(decoded.proposed));
   std::printf("MTP drafts: %u of %u accepted, %zu tokens in %u cycles\n", decoded.accepted, decoded.proposed,
               decoded.tokens.size(), decoded.cycles);
+  // Its counts: each cycle drafted a chain or names why not, each chain was
+  // verified or replaced, the drafts accepted by depth are the cycle's own
+  // where no chain was replaced, and the tokens are the cycles' and their
+  // accepted drafts', and a terminal anchor's.
+  const auto counted = [&](const model::HeadDraftCounts &counts, const Decoded &run, const std::string &what) {
+    uint64_t skipped = 0, accepted = 0;
+    for (const uint64_t count : counts.skipped) skipped += count;
+    for (const uint64_t count : counts.accepted) accepted += count;
+    const uint64_t rest = run.tokens.size() - run.cycles - run.accepted;
+    std::printf("MTP counts %s:%s\n", what.c_str(), counts.describe(4).c_str());
+    if (counts.requests != 1 || counts.drafted + skipped != run.cycles || counts.verified + counts.lost != counts.drafted ||
+        accepted > run.accepted || (!counts.lost && accepted != run.accepted) || rest > 1)
+      fail(what + "'s counts do not add up to its cycles and tokens");
+    for (size_t depth = 1; depth < counts.accepted.size(); ++depth)
+      if (counts.accepted[depth] > counts.accepted[depth - 1]) fail(what + " accepted a draft past a rejected one");
+  };
+  counted(model::RuntimeInstrumentation::headTotals(*runtime), decoded, "the bigram decode");
   // A constrained request takes only the tokens its parity grammar admits,
   // the plain decode's.
   Request parity{novel(40, vocabulary, 22)};
@@ -893,6 +910,9 @@ int runMtp(const char *metallib) {
                                                   kNearTie))
     fail("a constrained request's token " + std::to_string(parted) + " is not the plain decode's");
   std::printf("MTP constrained: %zu tokens, %u drafts accepted\n", constrained.tokens.size(), constrained.accepted);
+  // Its first cycle has no hidden row of its prompt's: not drafted, by that cause.
+  if (model::RuntimeInstrumentation::headTotals(*runtime).skipped[model::HeadDraftCounts::ConstrainedPrefill] != 1)
+    fail("a constrained prompt's first cycle was not counted as one the drafter skipped");
   return failures;
 }
 
