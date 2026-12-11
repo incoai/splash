@@ -170,6 +170,16 @@ OPTIONS = {
         {"auto": "auto", "all": "all"},
         ("", "budget", "every", "ALL"),
     ),
+    "--mtp-depth": values(
+        "--mtp-depth",
+        {"off": 0, "OFF": 0, "0": 0, "1": 1, "4": 4, "15": 15},
+        ("", "16", "-1", "four"),
+    ),
+    "--mtp-precision": values(
+        "--mtp-precision",
+        {"4bit": "4bit", "bf16": "bf16"},
+        ("", "4-bit", "BF16", "fp16"),
+    ),
     "--ple-memory": values(
         "--ple-memory",
         {

@@ -213,6 +213,15 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       if (!parsePositive(value, result.gpuSharePercent) || result.gpuSharePercent < kLeastGpuSharePercent ||
           result.gpuSharePercent > 100)
         throw UsageError("--gpu-share requires a percent in [" + std::to_string(kLeastGpuSharePercent) + ", 100]");
+    } else if (option == "--mtp-depth") {
+      uint32_t depth = 0;
+      if ((value != "0" && !parsePositive(value, depth)) || depth > model::kMaximumMtpDepth)
+        throw UsageError("--mtp-depth requires an integer in [0, " + std::to_string(model::kMaximumMtpDepth) + "]");
+      result.mtpDepth = depth;
+    } else if (option == "--mtp-precision") {
+      if (value != "4bit" && value != "bf16")
+        throw UsageError("--mtp-precision requires 4bit or bf16");
+      result.mtpBfloat16 = value == "bf16";
     } else if (option == "--max-concurrent-requests") {
       if (!parsePositive(value, result.lanes) || result.lanes > model::ExecutionLimits::maximumBatchWidth)
         throw UsageError("--max-concurrent-requests requires an integer in [1, " +
