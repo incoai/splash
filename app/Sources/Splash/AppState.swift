@@ -118,6 +118,9 @@ final class AppState {
         showsSidebar = defaults.object(forKey: Preference.sidebar) as? Bool ?? true
         options = ServeSettings.current(defaults)
         modelFiles = Self.keptModelFiles(defaults)
+        downloaded = defaults.data(forKey: Preference.components).flatMap {
+            try? PropertyListDecoder().decode([InstalledComponent].self, from: $0)
+        } ?? []
         drawer = Drawer(shell: shell)
         chats = ChatStore(folder: folders.chats)
         draft = Draft(files: chats.attachments, kept: chats.drafts) { [chats] in chats.selection }
@@ -126,7 +129,13 @@ final class AppState {
         catalog = Catalog(contentsOf: runtime.suggestedModels)
         transcript = Transcript(runtime: runtime, attachments: chats.attachments)
         installer.installed = { [weak self] in self?.didInstall($0) }
-        installer.changed = { [weak self] in self?.refresh() }
+        installer.componentInstalled = { [weak self] model, component in
+            self?.didDownload(component, for: model)
+        }
+        installer.changed = { [weak self] removed in
+            if let removed { self?.modelFiles[removed] = nil }
+            self?.refresh()
+        }
         // The last terminal closed, the drawer showing terminals closes too.
         drawer.emptied = { [weak self] in
             guard let self, drawer.part == .terminal else { return }
@@ -261,8 +270,10 @@ final class AppState {
     /// that option, and Thinking offers what its record says its chat template renders.
     func family(of model: String?) -> ModelFamily {
         let listed = installed.first { $0.id == model }
+        // The assembly describes the original template only.
+        let custom = model.flatMap { modelFiles[$0]?.chatTemplate } != nil
         return (listed?.family.flatMap { families[$0] } ?? .unknown)
-            .weights(quantizable: listed?.quantizableWeights).thinking(listed?.reasoning)
+            .weights(quantizable: listed?.quantizableWeights).thinking(custom ? nil : listed?.reasoning)
     }
 
     /// The name to show for model `id`; its variant tells installed variants of a model apart.
@@ -466,7 +477,7 @@ final class AppState {
         // A download, or a check's update, stops, its finished files kept in the Hub cache for the
         // next ask to go on from; a check that has found nothing loses nothing,
         // and a deletion, quick, ends first.
-        let downloading = installer.running && (installer.work == .download || installer.progress != nil)
+        let downloading = installer.running && (installer.work.isDownload || installer.progress != nil)
         return QuitCost(model: server.model.map(displayName(of:)), requests: requests,
                         download: downloading ? installer.model.map(displayName(of:)) : nil, programs: drawer.runningPrograms)
     }
@@ -719,15 +730,16 @@ final class AppState {
         let runtime = runtime
         let paths = localModels
         let files = modelFiles
+        let downloads = downloaded
         let textOnly = options["--language-only"]
         if let model { picking = model }
         listings += 1
         let count = listings
         let task = Task {
-            let found = await Task.detached {
-                runtime.installedModels() + paths.map { path in
+            let (found, cached) = await Task.detached {
+                let models = runtime.installedModels() + paths.map { path in
                     var local = InstalledModel.local(path)
-                    var settings = ServeSettings(projector: files[path]?.projector, draft: files[path]?.draft)
+                    var settings = ServeSettings(projector: files[path]?.projector, draft: files[path]?.draft, lora: files[path]?.lora)
                     settings["--language-only"] = textOnly
                     if !local.missing, let prepared = runtime.preparedLocal(path, settings: settings) {
                         local.family = prepared.family
@@ -736,8 +748,11 @@ final class AppState {
                     }
                     return local
                 }
+                return (models, downloads.filter { FileManager.default.fileExists(atPath: $0.path) })
             }.value
             guard count == listings else { return }
+            // A download can finish while this listing is still looking at the old folders.
+            if downloaded == downloads && cached != downloads { downloaded = cached }
             let all = found + listedModels.filter { model in
                 server.running && server.model == model.id && !found.contains { $0.id == model.id }
             }
@@ -777,37 +792,82 @@ final class AppState {
 
     /// Takes model files off the list, and what they started with; the files stay where they are.
     func removeLocal(_ path: String) {
+        if case .component(_, let target) = installer.work, target == path {
+            installer.cancel()
+            installer.dismissFailure()
+        }
         localModels.removeAll { $0 == path }
         modelFiles[path] = nil
         refresh()
     }
 
-    /// What model files on this Mac start with besides: a GGUF's vision projector, without which
-    /// it serves text alone, and a draft in place of its family's released one.
+    /// File overrides belong to one model. Only a local GGUF can supply its own projector.
     struct ModelFiles: Equatable {
         var projector: String?
         var draft: String?
+        var lora: String?
+        var chatTemplate: String?
     }
 
-    /// What each of the model files on this Mac starts with besides, by its path, kept as they
-    /// are set; read once, as the rows that show them render often.
     var modelFiles: [String: ModelFiles] = [:] {
         didSet {
-            let kept = modelFiles.filter { $0.value != ModelFiles() }
-                .mapValues { ["projector": $0.projector, "draft": $0.draft].compactMapValues { $0 } }
+            guard oldValue != modelFiles else { return }
+            let kept = modelFiles.filter { $0.value != ModelFiles() }.mapValues {
+                ["projector": $0.projector, "draft": $0.draft, "lora": $0.lora,
+                 "chatTemplate": $0.chatTemplate].compactMapValues { $0 }
+            }
             defaults.set(kept, forKey: Preference.localModelFiles)
-            if oldValue != modelFiles && !localModels.isEmpty { refresh() }
+            if localModels.contains(where: { oldValue[$0] != modelFiles[$0] }) { refresh() }
         }
     }
 
-    /// The model files' projector and draft `defaults` keep.
     private static func keptModelFiles(_ defaults: UserDefaults) -> [String: ModelFiles] {
         let kept = defaults.dictionary(forKey: Preference.localModelFiles) as? [String: [String: String]] ?? [:]
-        return kept.mapValues { ModelFiles(projector: $0["projector"], draft: $0["draft"]) }
+        return kept.mapValues {
+            ModelFiles(projector: $0["projector"], draft: $0["draft"], lora: $0["lora"], chatTemplate: $0["chatTemplate"])
+        }
     }
 
-    /// The settings `model` starts with: the launch options it takes, whether it takes Weights,
-    /// and, for model files on this Mac, their own projector and draft.
+    /// The download history is independent of any model's current override.
+    private var downloaded: [InstalledComponent]
+
+    func components(_ kind: ModelComponent) -> [InstalledComponent] {
+        downloaded.filter { $0.kind == kind }
+    }
+
+    func componentPath(_ kind: ModelComponent, for model: String) -> String? {
+        switch kind {
+        case .draft: modelFiles[model]?.draft
+        case .lora: modelFiles[model]?.lora
+        }
+    }
+
+    func setComponent(_ kind: ModelComponent, path: String?, for model: String) {
+        guard componentPath(kind, for: model) != path else { return }
+        switch kind {
+        case .draft: modelFiles[model, default: ModelFiles()].draft = path
+        case .lora: modelFiles[model, default: ModelFiles()].lora = path
+        }
+    }
+
+    func downloadComponent(_ kind: ModelComponent, repo: String, for model: String) {
+        guard ready, !installer.running, isInstalled(model) else { return }
+        installer.install(repo, .component(kind, model: model))
+    }
+
+    private func didDownload(_ component: InstalledComponent, for model: String) {
+        guard ready, isInstalled(model) else { return }
+        let latest = [component] + downloaded.filter {
+            $0.kind != component.kind || ($0.repo != component.repo && $0.path != component.path)
+        }
+        downloaded = latest
+        if let data = try? PropertyListEncoder().encode(latest) {
+            defaults.set(data, forKey: Preference.components)
+        }
+        setComponent(component.kind, path: component.path, for: model)
+    }
+
+    /// Combine the model’s own files with the launch options its family supports.
     func settings(for model: String) -> ServeSettings {
         let family = family(of: model)
         var settings = requestedSettings(for: model).usable(by: family)
@@ -817,8 +877,11 @@ final class AppState {
 
     private func requestedSettings(for model: String) -> ServeSettings {
         var settings = options
-        settings.projector = modelFiles[model]?.projector
-        settings.draft = modelFiles[model]?.draft
+        let files = modelFiles[model]
+        if model.hasPrefix("/") { settings.projector = files?.projector }
+        settings.draft = files?.draft
+        settings.lora = files?.lora
+        settings.chatTemplate = files?.chatTemplate
         return settings
     }
 
@@ -863,6 +926,7 @@ final class AppState {
     /// `install/upstream.py`); the app's starts ask the Hub nothing about the model (`--offline`).
     var awaitingDraft: [InstalledModel] {
         installed.filter { model in
+            guard modelFiles[model.id]?.draft == nil else { return false }
             let textOnly = settings(for: model.id).textOnly
             guard let draft = textOnly == model.textOnly ? model.draft : textOnly ? model.textOnlyDraft : nil,
                   let family = model.family.flatMap({ families[$0] })

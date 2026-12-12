@@ -1229,6 +1229,27 @@ def _cached_holding(selection, target):
     )
 
 
+def component_link(root, base):
+    """One replaceable component selection per installation, hidden from
+    model listings. Its serving process receives the immutable assembly
+    path, never this mutable link."""
+    return root / ".selections" / ("components-" + hub.pin_owner(base))
+
+
+def _unlink(link):
+    """Drop a selection and its pins, keeping any held assembly pinned."""
+    record = assembly.recorded(link)
+    pins = assembly.pins(record) if record else ()
+    refs = [ref for path, _ in pins for ref in hub.pins_of(path, link)]
+    if pins and assembly.is_held(link.resolve()):
+        for path, repo in pins:
+            hub.pin(path, repo, link.resolve())
+    link.unlink()
+    for ref in refs:
+        with models.freeing():
+            hub.unpin(ref)
+
+
 def remove(selection):
     """Remove selection's installation, and what of its sources nothing else
     uses, and return the bytes freed in the Hub cache: its selection link,
@@ -1254,13 +1275,7 @@ def remove(selection):
             # keep their files, as another models root's do. Its pins are
             # named while the link is there: its name on disk names their
             # owner (hub.pin_owner).
-            record = assembly.recorded(link)
-            pins = assembly.pins(record) if record else ()
-            refs = [ref for path, _ in pins for ref in hub.pins_of(path, link)]
-            link.unlink()
-            for ref in refs:
-                with models.freeing():
-                    hub.unpin(ref)
+            _unlink(link)
         return assembly.collect_garbage(root, removed=removed)
 
 
@@ -1277,13 +1292,25 @@ def _selections_of(selection):
         or selection.draft_model
         or selection.draft_revision
     ):
-        links = [
-            link
-            for link in models.selection_links(selection.models_root)
-            if link != selection.link
-            and (record := assembly.recorded(link))
-            and record["model"] == selection.model
-        ]
+        # A case-insensitive volume can list this very link under a different
+        # spelling. Compare links themselves, not the assemblies they point to.
+        own = selection.link.lstat()
+        for link in models.selection_links(selection.models_root):
+            if os.path.samestat(own, link.lstat()):
+                continue
+            record = assembly.recorded(link)
+            if not record or not assembly.matches_hub_model(record, selection.model):
+                continue
+            # On a case-sensitive volume two spellings can have separate
+            # installations. Only remove selections of this one.
+            base = selection.models_root / record["model"]
+            if base.is_symlink() and os.path.samestat(own, base.lstat()):
+                links.append(link)
+    # Removing a particular selection (including a text-only install)
+    # also takes the local overrides derived from just that selection.
+    component = component_link(selection.models_root, selection.link)
+    if component.is_symlink() and component not in links:
+        links.append(component)
     return [*links, selection.link]
 
 
@@ -1713,7 +1740,9 @@ def bring_records_current(models_root, first=None):
                 assembly.collect_garbage(models_root)
 
 
-def publish(models_root, link, record, files, *, keep_tower=False):
+def publish(
+    models_root, link, record, files, *, keep_tower=False, base=None, handoff=None
+):
     """Publish the assembly of record and files (assembly path -> source
     file) at link, a selection link under models_root, and return it, or
     with keep_tower the assembly link names where that has the commit's
@@ -1741,6 +1770,14 @@ def publish(models_root, link, record, files, *, keep_tower=False):
         records = {
             path: assembly.file_record(path, entry) for path, entry in records.items()
         }
+        if base is not None:
+            source, resolved, checked = base
+            if source.resolve() != resolved or any(
+                records[files[name]] != entry for name, entry in checked.items()
+            ):
+                raise models.ModelError(
+                    "the installed model changed during preparation; retry"
+                )
         if record["target_format"] == "gguf":
             record["metadata"], derived = assembly.derived_metadata(
                 models_root, files, records
@@ -1769,6 +1806,12 @@ def publish(models_root, link, record, files, *, keep_tower=False):
             for snapshot, repo_id in replaced:
                 hub.pin(snapshot, repo_id, link.resolve())
         published = assembly.build(models_root, record, files)
+        if base is None and previous and link.resolve() != published:
+            # An update must not leave a component selection pinning the old
+            # weights forever. Running servers retain their own assemblies.
+            component = component_link(models_root, link)
+            if component.is_symlink():
+                _unlink(component)
         models.link_selection(link, published)
         if pins:
             hub.record_owner(link)
@@ -1781,6 +1824,11 @@ def publish(models_root, link, record, files, *, keep_tower=False):
             [ref for snapshot, _ in replaced for ref in hub.pins_of(snapshot, link)],
         )
         assembly.collect_garbage(models_root)
+        # The next start can replace this link as soon as we unlock. Pass
+        # the launcher a hold on its own assembly before that can happen.
+        if handoff is not None:
+            with assembly.hold_locked(published) as held:
+                handoff(held)
     return published
 
 

@@ -503,14 +503,15 @@ class FakeHub:
             ],
         )
 
-    def fetch(self, repo_id, name, revision):
+    def fetch(self, repo_id, name, revision, cache=None):
         if self.download_failure:
             raise self.download_failure
-        path = self.snapshot(repo_id, revision) / name
+        root = (cache or self.cache) / hub.folder_name(repo_id)
+        path = root / "snapshots" / revision / name
         # As huggingface_hub does, a cached file is returned as it is.
         if not path.exists():
             source = self.remote / repo_id / revision / name
-            blobs = self.cache / hub.folder_name(repo_id) / "blobs"
+            blobs = root / "blobs"
             blob = blobs / blob_id(source)
             if not blob.exists():
                 blobs.mkdir(parents=True, exist_ok=True)
@@ -526,8 +527,11 @@ class FakeHub:
             self.fetch(repo_id, name, revision)
         return str(self.snapshot(repo_id, revision))
 
-    def hf_hub_download(self, repo_id, filename, *, revision):
-        return str(self.fetch(repo_id, filename, revision))
+    def hf_hub_download(
+        self, repo_id, filename, *, revision, cache_dir=None, tqdm_class=None
+    ):
+        cache = Path(cache_dir) if cache_dir is not None else None
+        return str(self.fetch(repo_id, filename, revision, cache))
 
     def try_to_load_from_cache(self, repo_id, filename, *, revision):
         path = self.snapshot(repo_id, revision) / filename

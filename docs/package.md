@@ -107,28 +107,46 @@ which every program of the runtime refuses. The app offers
 memory with its download size and a few words about the model, and starts
 coding agents with `splash AGENT --port PORT`, typed into a new terminal of the
 window's drawer in the folder the agents work in, the last one chosen, whose
-environment holds the running server's API key. Its launch options are every option `splash serve` takes but the
-ones of one model (`--revision`, `--draft-model`, `--draft-revision`, `--mmproj`,
-`--chat-template-file`), the ones it
-sets itself, `--reasoning-effort` and `--ple-file-cache`, which it leaves to the command line,
-from one table (`LaunchOption.all`) the tests hold to `splash serve --help`.
-Its Loop option gives `--loop-adapter` the two adapters of
-Looped-Qwen4-35B-A3B's repository, which a Qwen4-35B-A3B start fetches into
-the Hugging Face cache before the server starts offline, at once where the
-cache holds it ([loop adapters](models.md#loop-adapters)). For local files,
-the app reads the preparation matching the chosen draft, projector and
-Text only setting. If a file changed or the selection is new, a start that
-needs Loop, Weights or Thinking prepares it locally before choosing those
-options. A Loop download requires a family that supports it. Its GPU
-use option sets `--gpu-share`: Full, the default, 100; Balanced 75; or Quiet 50,
-the least the server takes. Balanced answers at about three quarters of the speed and
-Quiet at about half, the GPU drawing that much less power: on a 48 GB M5 Pro
-MacBook Pro decoding Qwen4-35B-A3B, 18 W and 12 W instead of 24-25 W, the fans
-at about 5,000-5,300 rpm after 3-5 minutes and at Quiet at their floor for 3
-minutes, then at about 4,100-4,300, instead of about 7,500 (an M5 Max Mac
-Studio's stay at their floor). It is the one option a
-model takes while it runs: a change
-reaches the running server at once through `POST /v1/gpu-share`, and asks no
+environment holds the running server's API key. The app keeps the launch options in
+\`LaunchOption.all\`. It sets the model and offline mode itself. The command
+line also offers \`--revision\`, \`--draft-revision\`, \`--reasoning-effort\`
+and \`--ple-file-cache\`.
+
+On the Server screen, open a model’s **…** menu or right-click the row.
+For both downloaded and local models, **LoRA Adapter** and **Draft Model**
+each offer **Choose Local Folder…** and **Download from Hugging Face…**.
+Enter `owner/repo` or paste the Hugging Face repository URL for a
+[PEFT adapter](models.md#lora-adapters) or a
+[BF16 DFlash2 draft](models.md#drafts). For an adapter in a subfolder,
+append its path, for example `owner/repo:de/peft`. The menu also lists
+previous downloads so other models can reuse them.
+
+A successful download selects the folder for that model. Splash checks
+compatibility with the target when it next starts. To undo the choice,
+select **None** for LoRA or **Automatic** for the draft. **Choose Chat
+Template…** selects a Jinja file. Local GGUFs can also use a vision projector.
+
+Removing a model forgets its choices. Local files stay in place, and
+separately downloaded components stay in the Hugging Face cache. A shared
+snapshot can also retain model weights from the same repository and commit.
+Removing the snapshot manually makes its components unavailable.
+
+**Launch Options → Advanced** shows only the groups available for the selected
+model. Opening a group scrolls only as far as needed to show its contents
+while keeping the heading visible. A dot beside a setting marks a saved
+override. Each heading counts the overrides **Restore Defaults** can clear,
+including temporarily disabled settings. Each sampling field counts
+separately. The API key and per-model files are kept separately.
+
+Model preparation depends on the draft, projector, LoRA and Text only
+setting. A custom chat template is read when the server starts. **Launch
+Options → Advanced → Inference** includes Loop for supported models.
+A Qwen4-35B-A3B start fetches the selected [loop adapter](models.md#loop-adapters)
+before starting offline.
+
+**Energy Mode** sets \`--gpu-share\` for Splash. High Performance (the default)
+allows 100% of GPU time, Balanced 75% and Power Saver 50%. The change reaches
+the running server at once through `POST /v1/gpu-share`, and asks no
 restart, unless the server refuses it, as an earlier version's does, when it
 applies at the next start ([GPU share](internals.md#gpu-share)). It offers a model only those its family can use, and passes
 no other: at launch it runs `install/families.py`, which reports for each
@@ -153,7 +171,7 @@ still runs the download command above; it leaves any other process alone and
 forgets the record. It serves model files on this Mac
 the user adds with `splash serve --model local/NAME
 --model-dir PATH`, NAME being the file's or folder's name made a repository
-name, with the `--mmproj` and `--draft-model` their row's menu chooses, and at
+name, with the file options chosen in the model’s menu, and at
 launch it runs `install/cached.py`. Since it starts models `--offline`, an
 installed model's menu checks it for updates, which `prepare` installs, and
 deletes it with `install/models.py remove`. The Server offers that check as

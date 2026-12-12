@@ -93,8 +93,13 @@ class Handler(BaseHTTPRequestHandler):
             # An SSD cache the disk left off, with the engine's reason the test writes.
             if (root / "cache-off").exists():
                 body["disk"] = {"capacity_bytes": 0, "off_reason": (root / "cache-off").read_text()}
+        overloaded = root / "overload-status"
+        refused = self.path == "/status" and overloaded.exists()
+        if refused:
+            overloaded.unlink()
+            body = {"error": {"code": "frontend_overloaded"}}
         data = json.dumps(body).encode()
-        self.send_response(200)
+        self.send_response(503 if refused else 200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()

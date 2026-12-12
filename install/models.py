@@ -455,6 +455,11 @@ def parse_args(argv=None):
         help="skip vision preparation and loading",
     )
     commands = parser.add_subparsers(dest="command", required=True)
+    component = commands.add_parser(
+        "component", help="fetch a PEFT LoRA or DFlash2 draft into the Hub cache"
+    )
+    component.add_argument("--kind", required=True, choices=("lora", "draft"))
+    component.add_argument("--repo", required=True, metavar="OWNER/REPO[:LORA_FOLDER]")
     prepare = commands.add_parser("prepare")
     prepare.add_argument(
         "--json-progress",
@@ -477,10 +482,13 @@ def parse_args(argv=None):
         help="remove the model's installations and the Hub cache files no other uses",
     )
     args = parser.parse_args(argv)
-    if args.model is None and getattr(args, "loop_adapter", None) is None:
+    if args.command == "component":
+        if args.model is not None:
+            parser.error("component takes --repo, not --model")
+    elif args.model is None and getattr(args, "loop_adapter", None) is None:
         parser.error("the following arguments are required: --model")
     if args.model is None:
-        # prepare --loop-adapter alone: a model's options would be dropped.
+        # A component or loop adapter alone takes no target options.
         given = [
             option
             for option, value in (
@@ -513,7 +521,7 @@ def local_draft(draft_model) -> bool:
 
 def main(argv=None):
     args = parse_args(argv)
-    # None for prepare --loop-adapter alone.
+    # None for component or prepare --loop-adapter alone.
     selection = None
     if args.model is not None:
         selection = Selection.of(
@@ -532,7 +540,23 @@ def main(argv=None):
 
     try:
         take_stop_signals()
-        if args.command == "prepare":
+        if args.command == "component":
+            from . import components
+
+            hub.report_json_progress()
+            path = components.fetch(args.kind, args.repo, args.models)
+            print(
+                json.dumps(
+                    {
+                        "event": "component",
+                        "kind": args.kind,
+                        "repo": args.repo,
+                        "path": str(path),
+                    }
+                ),
+                flush=True,
+            )
+        elif args.command == "prepare":
             if args.json_progress:
                 hub.report_json_progress()
             if selection is not None:
@@ -561,7 +585,7 @@ def main(argv=None):
                 f"({'full' if args.full else 'quick'})."
             )
     except (ModelError, OSError) as error:
-        if args.command in ("prepare", "remove"):
+        if args.command in ("prepare", "remove", "component"):
             # The app and the launcher word the failure by it, beside any
             # progress and messages.
             # An OSError of the installer's own, as a disk that fills while

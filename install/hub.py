@@ -358,7 +358,7 @@ def record_owner(installation: Path):
     where the link is not there or its volume has no UUID, remove that
     record. Call it before pinning and once the link is published: until
     then another models root takes the pins for an installation's that is
-    there (_went), as it must while one is published, its pins written
+    there (_pin_scope), as it must while one is published, its pins written
     before its link, even where a link removed earlier left its record. A
     record that cannot be written or removed stays as it was."""
     link = _owner_link(installation)
@@ -373,27 +373,40 @@ def record_owner(installation: Path):
             _publish(record, content)
 
 
-def _went(owner: str) -> bool:
-    """Whether the installation whose pins lie in refs/splash/<owner> went:
-    its record (record_owner) names a selection link that is not there, on
-    the volume recorded, which holds the nearest folder of the link's path
-    that is there. One without a record, which an earlier release, another
-    account or a held assembly in its own name (upstream.publish) pinned
-    for, is there, and so is one whose volume is not mounted, and one whose
-    link cannot be looked at, as in a folder the user has not let the app
-    read (Documents, Desktop, Downloads)."""
+def _pin_scope(snapshot: Path, ref: Path) -> Path | None:
+    """What this pin keeps. A standalone component in a snapshot subfolder
+    owns that folder. An installation elsewhere, a pin of the snapshot root
+    or one whose owner we cannot verify keeps the snapshot whole. Only a
+    missing owner on its recorded volume has gone."""
+    from . import components
+
+    owner = ref.parent.name
     try:
         record = models.read_json(PIN_OWNERS / owner)
-    except models.ModelError:
-        return False
-    link = Path(record["link"])
-    try:
-        os.lstat(link)
-    except (FileNotFoundError, NotADirectoryError):
-        return _volume(link.parent) == record["volume"]
-    except OSError:
+        link = Path(record["link"])
+        volume = record["volume"]
+        if hashlib.sha256(os.fsencode(link)).hexdigest() != owner or not volume:
+            return snapshot
+        pin = ref.lstat()
+        if not stat.S_ISREG(pin.st_mode) or pin.st_size != len(snapshot.name):
+            return snapshot
+        if ref.read_bytes() != snapshot.name.encode():
+            return snapshot
+        try:
+            status = link.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            return None if _volume(link.parent) == volume else snapshot
+        if (
+            stat.S_ISDIR(status.st_mode)
+            and (root := snapshot.resolve()) in link.parents
+            and link.resolve() == link
+            and _volume(link.parent) == volume
+            and components.pinned_adapter(root, link)
+        ):
+            return link
+    except (models.ModelError, OSError, KeyError, TypeError, ValueError):
         pass
-    return False
+    return snapshot
 
 
 def _volume(path: Path) -> str | None:
@@ -432,8 +445,8 @@ def release(entries, kept, owners, *, keep_shared=False) -> int:
     Hub's folders of a repository whose snapshots and blobs are empty, with
     the repository's own unless something else lies in it. A snapshot an
     installation of another models root pins (a pin whose owner is not in
-    owners and did not go: _pinned_elsewhere) keeps every entry, and with
-    keep_shared, as an update asks, so
+    owners and did not go: _pinned_elsewhere) keeps every entry. A pin of a
+    component subfolder keeps its entries. With keep_shared, as an update asks, so
     does one another tool has downloaded into (_holds_others), which may use
     the rest, and nobody asked for them to go as a deletion does. Nothing
     else is touched: no
@@ -452,15 +465,19 @@ def release(entries, kept, owners, *, keep_shared=False) -> int:
     named = {}
     for snapshot, paths in sorted(snapshots.items()):
         folder = snapshot.parent.parent
-        if _pinned_elsewhere(snapshot, owners):
+        protected = _pinned_elsewhere(snapshot, owners)
+        if snapshot in protected:
             continue
         if keep_shared and _holds_others(snapshot, paths, kept_entries):
             continue
         blobs = named.setdefault(folder, set())
         with models.freeing():
+            folders = {_file(path) for path in protected}
             for entry in sorted(paths):
                 try:
                     if _file(entry) in kept_entries:
+                        continue
+                    if folders and folders & _identities(entry.parents, os.stat):
                         continue
                     if entry.is_symlink():
                         blobs.add(entry.resolve())
@@ -489,21 +506,19 @@ def release(entries, kept, owners, *, keep_shared=False) -> int:
 
 
 def _pinned_elsewhere(snapshot, owners):
-    """Whether an installation of another models root than owners name pins
-    snapshot. The pins of one that went (_went) are removed: they hold
-    nothing for anyone, and `hf cache prune`, which counts every reference,
-    would keep the snapshot for them."""
-    elsewhere = False
+    """Folders protected by other owners. Retire the pins of owners that
+    went, or even hf cache prune would keep their snapshots."""
+    protected = set()
     for ref in (snapshot.parent.parent / "refs" / "splash").glob(f"*/{snapshot.name}"):
-        owner = ref.parent.name
-        if owner in owners:
+        if ref.parent.name in owners:
             continue
-        if not _went(owner):
-            elsewhere = True
-            continue
-        with models.freeing():
-            unpin(ref)
-    return elsewhere
+        scope = _pin_scope(snapshot, ref)
+        if scope is not None:
+            protected.add(scope)
+        else:
+            with models.freeing():
+                unpin(ref)
+    return protected
 
 
 def _holds_others(snapshot, entries, kept):

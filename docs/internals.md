@@ -3683,7 +3683,7 @@ longer (over the sustained decode, 72% and 48%). Every share gave the same
 tokens.
 
 The engine and the server refuse a share below 50, and the app offers 100, 75
-and 50 alone (Full, Balanced, Quiet). Below 50 each command owes more than its
+and 50 alone (High Performance, Balanced, Power Saver). Below 50 each command owes more than its
 own time, nine times at 10, and the share buys less: at 10 the GPU idled so
 long before each command that it took 23% (MacBook Pro) and 41% (Studio)
 longer, and 10 decoded at 8% and 7% of the speed at 100. A request cancelled

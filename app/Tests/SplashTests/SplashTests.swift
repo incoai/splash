@@ -77,25 +77,24 @@ struct ServeSettingsTests {
         let settings = ServeSettings(values: [
             "--port": "8100", "--max-context": "131072", "--max-memory": "48G", "--idle-release": "off",
             "--language-only": "true", "--kv-format": "bf16", "--cached-states": "exact", "--max-cache-disk": "16G",
-            "--persistent-cache": "true",
+            "--persistent-cache": "true", "--disable-ane": "true",
             "--host": "0.0.0.0", "--allowed-origin": "a.example, b.example", "--no-webui": "true",
-            "--thinking-end-text": "Now the answer. </think>", "--disable-ane": "true",
+            "--thinking-end-text": "Now the answer. </think>",
         ], apiKey: "secret")
         #expect(settings.serveArguments(model: "a/b", localName: nil)
             == ["serve", "--model", "a/b", "--port", "8100", "--offline", "--max-context", "131072",
                 "--max-memory", "48G", "--idle-release", "off", "--language-only", "--kv-format", "bf16",
-                "--cached-states", "exact", "--max-cache-disk", "16G", "--persistent-cache", "--host", "0.0.0.0",
+                "--cached-states", "exact", "--max-cache-disk", "16G", "--persistent-cache", "--disable-ane",
+                "--host", "0.0.0.0",
                 "--allowed-origin", "a.example", "--allowed-origin", "b.example", "--no-webui",
-                "--thinking-end-text", "Now the answer. </think>", "--disable-ane"])
+                "--thinking-end-text", "Now the answer. </think>"])
         // The key reaches the server in its environment, never its command line.
         #expect(settings.environment == ["SPLASH_API_KEY": "secret"])
         #expect(settings.request("status").value(forHTTPHeaderField: "Authorization") == "Bearer secret")
         #expect(settings.url.absoluteString == "http://127.0.0.1:8100")
     }
 
-    /// Model files on this Mac start with their own projector and draft, which their start alone
-    /// passes, after the files; a model Splash installed passes neither. A change of either
-    /// starts the model otherwise.
+    /// A local model may have a projector. A draft can replace the default for either source.
     @Test func passesTheModelFilesOwnProjectorAndDraft() {
         var settings = ServeSettings(values: ["--port": "8100"])
         settings.projector = "/models/mmproj-BF16.gguf"
@@ -103,7 +102,8 @@ struct ServeSettingsTests {
         #expect(settings.serveArguments(model: "/models/q.gguf", localName: nil)
             == ["serve", "--model", "local/q", "--model-dir", "/models/q.gguf", "--mmproj", "/models/mmproj-BF16.gguf",
                 "--draft-model", "/models/draft", "--port", "8100", "--offline"])
-        #expect(settings.serveArguments(model: "a/b", localName: nil) == ["serve", "--model", "a/b", "--port", "8100", "--offline"])
+        #expect(settings.serveArguments(model: "a/b", localName: nil)
+            == ["serve", "--model", "a/b", "--draft-model", "/models/draft", "--port", "8100", "--offline"])
         #expect(settings.usable(by: .unknown).projector == settings.projector && settings.usable(by: .unknown).draft == settings.draft)
         var other = settings
         other.projector = nil
@@ -152,14 +152,14 @@ struct ServeSettingsTests {
     /// An option the others leave no effect says what it lacks.
     @Test func aDimmedOptionSaysWhatItNeeds() {
         let off = ServeSettings(values: ["--max-cache-disk": "0", "--language-only": "true", "--disable-ane": "true"])
-        let ssd = "Needs the SSD cache (SSD Cache Size not Off)."
+        let ssd = "Turn on the SSD cache by choosing a size."
         #expect(LaunchOption.all.filter { !$0.applies(off) }.map { [$0.flag, $0.lacks(off)] } == [
             ["--sparse-kv-memory", ssd], ["--max-cache-disk-writes", ssd], ["--cache-history-spacing", ssd],
             ["--persistent-cache", ssd],
-            ["--cache-dir", "Needs Keep after stopping on. \(ssd)"],
-            ["--announce-served-name", "Needs a served model name."],
-            ["--max-image-pixels", "Needs the model’s vision (Text only off)."],
-            ["--recalibrate-ane", "Needs Neural Engine for long prompts on."],
+            ["--cache-dir", "Turn on “Keep after stopping”. \(ssd)"],
+            ["--recalibrate-ane", "Turn on “Neural Engine for long prompts”."],
+            ["--announce-served-name", "Add a model alias first."],
+            ["--max-image-pixels", "Turn off “Text only” to enable vision."],
         ])
         // Only what it lacks.
         let cacheDir = LaunchOption.all.first { $0.flag == "--cache-dir" }
@@ -224,8 +224,8 @@ struct ServeSettingsTests {
         #expect(Self.flint.weights(quantizable: true) == Self.flint)
         #expect(LaunchOptions.options(.memory, for: .unknown).count == 7)
         // Recalibrating the Neural Engine goes with the Neural Engine.
-        #expect(LaunchOptions.options(.requests, for: Self.moe).map(\.flag).filter { $0.hasSuffix("-ane") } == [])
-        #expect(LaunchOptions.options(.requests, for: .unknown).map(\.flag).filter { $0.hasSuffix("-ane") }
+        #expect(LaunchOptions.options(.inference, for: Self.moe).map(\.flag).filter { $0.hasSuffix("-ane") } == [])
+        #expect(LaunchOptions.options(.inference, for: .unknown).map(\.flag).filter { $0.hasSuffix("-ane") }
             == ["--disable-ane", "--recalibrate-ane"])
     }
 
@@ -273,7 +273,7 @@ struct ServeSettingsTests {
         #expect(Int(bound.1.replacing("_", with: "")) == ContextLength.ceiling)
     }
 
-    /// The app's Earlier turns starts at, and takes no spacing below, those of `splash serve`:
+    /// The app’s Checkpoint interval starts at, and takes no spacing below, those of `splash serve`:
     /// DEFAULT_CACHE_HISTORY_SPACING and MIN_CACHE_HISTORY_SPACING.
     @Test func theAppTakesTheHistorySpacingSplashServeTakes() throws {
         let options = URL(filePath: #filePath).deletingLastPathComponent().appending(path: "../../../server/serve_options.py")
@@ -293,14 +293,51 @@ struct ServeSettingsTests {
         #expect(Int(least.1) == GpuShare.least)
     }
 
-    /// GPU use offers Full, the default, Balanced and Quiet, and no percent typed in: Quiet is the
-    /// least share `splash serve` takes.
-    @Test func gpuUseOffersFullBalancedAndQuiet() throws {
+    @Test func energyModeUsesTheSameSharesAndLoopIsAdvanced() throws {
+        let supported = ModelFamily(unusable: [])
+        let main = LaunchOptions.options(.main, for: supported).map(\.flag)
+        #expect(main.contains("--gpu-share") && !main.contains("--loop-adapter"))
+        #expect(LaunchOptions.options(.inference, for: supported).contains { $0.flag == "--loop-adapter" })
         let option = try #require(LaunchOption.all.first { $0.flag == "--gpu-share" })
         guard case .choice(let standard, let choices, let custom) = option.kind else { throw CancellationError() }
-        #expect(standard == "Full" && choices.map(\.value) == ["75", "50"] && choices.map(\.title) == ["Balanced", "Quiet"])
+        #expect(option.title == "Energy Mode" && standard == "High Performance")
+        #expect(choices.map(\.value) == ["75", "50"] && choices.map(\.title) == ["Balanced", "Power Saver"])
         #expect(custom == nil && choices.last.flatMap { Int($0.value) } == GpuShare.least)
         #expect(["100", "60", "49", "40", "10"].allSatisfy { !option.accepts($0) })
+    }
+
+    @Test func loopNeedsAnIdentifiedCompatibleFamily() throws {
+        let flag = "--loop-adapter"
+        let adapter = "\(LaunchOption.loopedQwen4):mlx/default_t2"
+        let saved = ServeSettings(values: [flag: adapter])
+        for family in [ModelFamily.unknown, ModelFamily(unusable: [flag], contextTokens: 8192)] {
+            let group = try #require(LaunchOptions.groups(for: family, settings: saved).first { $0.id == .inference })
+            #expect(!group.options.contains { $0.flag == flag })
+            #expect(group.preview?.contains("Loop") == false && group.count == 0)
+            #expect(saved.usable(by: family)[flag] == nil)
+            #expect(saved.defaults(for: family)[flag] == adapter)
+        }
+        let supported = ModelFamily(unusable: [])
+        let group = try #require(LaunchOptions.groups(for: supported, settings: saved).first { $0.id == .inference })
+        #expect(group.preview?.contains("Loop") == true && group.count == 1)
+        #expect(saved.usable(by: supported)[flag] == adapter)
+        #expect(saved.defaults(for: supported)[flag] == nil)
+    }
+
+    @Test func advancedGroupsCountOnlySettingsRestoreDefaultsCanClear() {
+        let settings = ServeSettings(values: ["--state-format": "bf16", "--expert-memory": "16G", "--max-memory": "24G",
+                                               "--sampling-default": "temperature=0.5,min_p=0.1", "--queue-size": "64"],
+                                     apiKey: "secret")
+        let groups = LaunchOptions.groups(for: Self.flint, settings: settings)
+        #expect(groups.first { $0.id == .memory }?.count == 1)
+        #expect(groups.first { $0.id == .api }?.count == 2)
+        #expect(groups.first { $0.id == .requests }?.count == 1)
+        #expect(groups.reduce(0) { $0 + $1.count } == 4)
+        let reset = settings.defaults(for: Self.flint)
+        #expect(LaunchOptions.groups(for: Self.flint, settings: reset).allSatisfy { $0.count == 0 })
+        #expect(LaunchOptions.groups(for: .unknown, settings: reset).first { $0.id == .memory }?.count == 1)
+        let hidden = ModelFamily(unusable: Set(LaunchOptions.options(.inference, for: ModelFamily()).map(\.flag)))
+        #expect(!LaunchOptions.groups(for: hidden, settings: settings).contains { $0.id == .inference })
     }
 
     /// Restore Defaults acts on the options the card shows the model picked; the values kept for
@@ -319,7 +356,7 @@ struct ServeSettingsTests {
         #expect(ContextLength.message(.unknown).contains("YaRN"))
     }
 
-    /// The Activations menu names the family's own default as its default item and offers the
+    /// The Activation precision menu names the family's own default as its default item and offers the
     /// other value; a start passes neither that default nor a value kept that equals it.
     @Test func theActivationsMenuNamesTheFamilysDefault() throws {
         let activations = try #require(LaunchOption.all.first { $0.flag == "--activations" })
@@ -388,6 +425,8 @@ struct ServeSettingsTests {
         #expect(Sampling.parse(temperature, " 0.7 ") == "0.7" && Sampling.parse(temperature, "2.5") == nil)
         #expect(Sampling.parse(topP, "0") == nil && Sampling.parse(topP, "1") == "1")
         #expect(Sampling.parse(topK, "20") == "20" && Sampling.parse(topK, "0.5") == nil)
+        #expect(Sampling.parse(topK, "20.0") == "20" && Sampling.parse(topK, "-1") == "-1")
+        #expect(Sampling.parse(topK, "9223372036854775808") == nil && Sampling.parse(topK, "1e100") == nil)
         #expect(Sampling.parse(repetition, "0") == nil && Sampling.parse(minP, "x") == nil)
         var qwen = Self.moe, inkling = Self.moe
         qwen.sampling = ["temperature": 1.0, "top_p": 0.95, "top_k": 20]
@@ -395,6 +434,9 @@ struct ServeSettingsTests {
         #expect(Sampling.main.map { Sampling.placeholder($0, qwen) } == ["1", "0.95", "20"])
         #expect(Sampling.main.map { Sampling.placeholder($0, inkling) } == ["1", "1", "Off"])
         #expect(Sampling.placeholder(topK, .unknown) == "Model’s Default")
+        var oversized = qwen
+        oversized.sampling = ["top_k": 1e100]
+        #expect(Sampling.placeholder(topK, oversized) == String(1e100))
         #expect(Sampling.more.map { Sampling.placeholder($0, qwen) } == ["0", "0", "1", "0"])
         let family = try JSONDecoder().decode(ModelFamily.self, from: Data(#"{"unusable": [], "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 20}}"#.utf8))
         #expect(family.sampling?["top_k"] == 20)
@@ -447,7 +489,7 @@ struct ServeSettingsTests {
         #expect(Server.problem(failure("memory_budget", "device_memory", required: 10_858_659_840, budget: 1_073_741_824),
                                port: 8000, autoWeights: true)
             == "It needs \(10.1.formatted()) GB of memory but this Mac can give it 1 GB. Set Weights to Auto in Launch "
-            + "Options, which loads its 16-bit weights in 8 bits, or choose a smaller model.")
+            + "Options › Advanced › Memory to load 16-bit weights in 8 bits, or choose a smaller model.")
         #expect(problem(failure("context_budget", "device_memory", plan: 73728))
             == "Its context fits up to 72K tokens on this Mac. Choose a shorter context length, or Auto.")
         #expect(problem(failure("context_budget", "max_memory", plan: 73721))
@@ -459,7 +501,7 @@ struct ServeSettingsTests {
         #expect(problem(failure("command_memory"))
             == "Another app is using the GPU memory this model needs, such as another Splash server. Quit it, then start again.")
         #expect(problem(failure("port"))
-            == "Port 8000 is in use by another app. Quit that app, or choose another port in Launch Options › Advanced.")
+            == "Port 8000 is in use by another app. Quit that app, or choose another port in Launch Options › Advanced › Network and Access.")
         #expect(problem(failure("upgrade"))
             == "Splash is being updated. Wait for the update to finish, then start it again.")
         #expect(problem(failure("install", message: "a/b is not installed"))
@@ -525,6 +567,9 @@ struct ServeSettingsTests {
         #expect(remedy(projector: "/m/mmproj.gguf", draft: "/m/draft") == .without(projector: true, draft: true))
         // A projector Text only left out of the start had no part in its failure.
         #expect(remedy(projector: "/m/mmproj.gguf", textOnly: true) == .removeFromList)
+        for settings in [ServeSettings(lora: "/a"), ServeSettings(draft: "/b", chatTemplate: "/t")] {
+            #expect(Server.remedy(for: failure, settings: settings, memory: 36, local: true) == nil)
+        }
         #expect(remedy() == .removeFromList)
         #expect(Server.remedy(for: failure, settings: ServeSettings(), memory: 36) == nil)
         #expect([Server.Remedy.without(projector: true, draft: false), .without(projector: false, draft: true),
@@ -719,6 +764,167 @@ struct AppStateTests {
         #expect(state.modelFiles.isEmpty)
     }
 
+    @Test func adapterAndTemplateBelongToTheModel() throws {
+        let fake = try FakeRuntime("splash-model-overrides", launcher: "stepped_server")
+        defer { try? FileManager.default.removeItem(at: fake.root) }
+        let local = "/models/Model A.gguf", hub = "owner/Model-B"
+        let adapter = "/models/LoRA 适配器", template = "/templates/agent chat.jinja"
+        let state = fake.state()
+        defer { state.quit() }
+        state.modelFiles[local] = AppState.ModelFiles(lora: adapter, chatTemplate: template)
+        state.modelFiles[hub] = AppState.ModelFiles(chatTemplate: "/templates/b.jinja")
+        let again = fake.state()
+        defer { again.quit() }
+        let settings = again.settings(for: local)
+        let launch = settings.serveArguments(model: local)
+        #expect(launch.contains(["--lora", adapter]))
+        #expect(launch.contains(["--chat-template-file", template]))
+        let prepare = Runtime(root: fake.root).localCommand(local, settings: settings)
+        #expect(prepare.contains(["--lora", adapter]) && !prepare.contains("--chat-template-file"))
+        let remote = again.settings(for: hub).serveArguments(model: hub)
+        #expect(remote.contains(["--chat-template-file", "/templates/b.jinja"]) && !remote.contains("--lora"))
+        again.setComponent(.lora, path: adapter, for: hub)
+        again.setComponent(.draft, path: "/models/custom draft", for: hub)
+        let custom = again.settings(for: hub)
+        #expect(custom.serveArguments(model: hub)
+            == ["serve", "--model", hub, "--draft-model", "/models/custom draft", "--lora", adapter,
+                "--port", "8000", "--offline", "--chat-template-file", "/templates/b.jinja"])
+        #expect(custom.differs(from: state.settings(for: hub), model: hub, family: .unknown))
+        again.setComponent(.draft, path: nil, for: hub)
+        #expect(again.settings(for: hub).lora == adapter && again.settings(for: hub).draft == nil)
+        #expect(!again.settings(for: "owner/Other").serveArguments(model: "owner/Other").contains("--chat-template-file"))
+        again.modelFiles[local]?.lora = nil
+        let noAdapter = again.settings(for: local)
+        #expect(settings.differs(from: noAdapter, model: local, family: .unknown))
+        #expect(noAdapter.chatTemplate == template)
+        again.modelFiles[local]?.chatTemplate = nil
+        #expect(noAdapter.differs(from: again.settings(for: local), model: local, family: .unknown))
+        again.installer.changed(hub)
+        let cleared = fake.state()
+        defer { cleared.quit() }
+        #expect(cleared.modelFiles.isEmpty)
+    }
+
+    @Test func componentRepositoriesAcceptDraftRootsAndLoRAFolders() {
+        let repo = "owner/Model-A.v1"
+        #expect(ModelComponent.draft.repositoryID(" " + repo + " ") == repo)
+        #expect(ModelComponent.lora.repositoryID(repo) == repo)
+        #expect(ModelComponent.draft.repositoryID("https://huggingface.co/" + repo) == repo)
+        #expect(ModelComponent.lora.repositoryID("https://huggingface.co/" + repo + ":de/peft") == repo + ":de/peft")
+        #expect(ModelComponent.lora.repositoryID("https://other.example/owner/adapter") == nil)
+        #expect(ModelComponent.lora.repositoryID(repo + ":de/peft") == repo + ":de/peft")
+        #expect(ModelComponent.draft.repositoryID(repo + ":de/peft") == nil)
+        for invalid in ["", "/model", "model", "a/b/c", "a/b.git", "a/b:", "a/b:/peft",
+                        "a/b:de/../adapter", "a/b:x//y", "a/b:de/.", "a/b:x:y", "a/b:a*"] {
+            #expect(ModelComponent.lora.repositoryID(invalid) == nil)
+        }
+    }
+
+    @Test func componentDownloadsFollowTheOriginalTargetAndSurviveRelaunch() async throws {
+        let fake = try FakeRuntime("splash-components", launcher: "stepped_server")
+        defer { try? FileManager.default.removeItem(at: fake.root) }
+        let hub = "org/model:Q4", local = fake.root.appending(path: "local.gguf")
+        try fake.install(hub)
+        try Data([1]).write(to: local)
+        let state = fake.state()
+        defer { state.quit() }
+        await state.launch()
+        state.addLocal(local)
+        await state.listed()
+        let script = fake.root.appending(path: "install/models.py")
+        let done = fake.root.appending(path: "done")
+        try """
+        import json, sys, time
+        from pathlib import Path
+        _, cmd, k, kind, r, repo = sys.argv
+        assert (cmd, k, r) == ("component", "--kind", "--repo")
+        path = Path(__file__).parent / (kind + " 目录")
+        path.mkdir(exist_ok=True)
+        print(json.dumps(dict(event="download", repo=repo.split(":")[0], done=1, total=2)), flush=True)
+        while not Path("\(done.path)").is_file():
+            time.sleep(0.01)
+        print(json.dumps(dict(event="component", kind=kind, repo=repo, path=str(path))))
+        """.write(to: script, atomically: true, encoding: .utf8)
+
+        let repo = "owner/adapter:de/peft"
+        state.selection = hub
+        state.downloadComponent(.lora, repo: repo, for: hub)
+        try await waitFor(state.installer.progress?.fraction == 0.5, "the adapter download")
+        #expect(state.installer.work == .component(.lora, model: hub))
+        #expect(state.quitCost.download != nil)
+        state.selection = local.path
+        state.downloadComponent(.draft, repo: "owner/draft", for: local.path)
+        #expect(state.installer.model == repo && state.componentPath(.lora, for: hub) == nil)
+        try Data().write(to: done)
+        try await waitFor(!state.installer.running, "the downloaded adapter")
+        #expect(state.installer.failure == nil && state.selection == local.path)
+        let adapter = try #require(state.components(.lora).first)
+        #expect(adapter.repo == repo && adapter.path.hasSuffix("/lora 目录"))
+        #expect(state.settings(for: hub).lora == adapter.path && state.settings(for: local.path).lora == nil)
+        state.downloadComponent(.draft, repo: "owner/draft", for: local.path)
+        try await waitFor(!state.installer.running, "the downloaded draft")
+        let draft = try #require(state.components(.draft).first)
+        #expect(state.settings(for: local.path).draft == draft.path && state.settings(for: hub).draft == nil)
+        state.setComponent(.draft, path: draft.path, for: hub)
+        state.setComponent(.lora, path: nil, for: hub)
+        let again = fake.state()
+        defer { again.quit() }
+        await again.launch()
+        await again.listed()
+        #expect(again.components(.lora) == [adapter] && again.components(.draft) == [draft])
+        #expect(again.settings(for: hub).draft == draft.path && again.settings(for: hub).lora == nil)
+        again.setComponent(.lora, path: adapter.path, for: hub)
+        #expect(again.settings(for: hub).serveArguments(model: hub).contains(["--lora", adapter.path]))
+        try FileManager.default.removeItem(atPath: adapter.path)
+        await again.refresh().value
+        #expect(again.components(.lora).isEmpty && again.components(.draft) == [draft])
+        // Missing files must be diagnosed on start, never silently revert to an unadapted model.
+        #expect(again.settings(for: hub).lora == adapter.path)
+
+        try "raise SystemExit(1)".write(to: script, atomically: true, encoding: .utf8)
+        again.downloadComponent(.draft, repo: "owner/other", for: local.path)
+        try await waitFor(!again.installer.running, "the failed draft download")
+        #expect(again.installer.failure?.model == "owner/other")
+        again.removeLocal(local.path)
+        #expect(again.installer.failure == nil && again.modelFiles[local.path] == nil)
+        #expect(again.settings(for: hub).draft == draft.path)
+    }
+
+    @Test func unsuccessfulDownloadsPreserveTheCurrentSelection() async throws {
+        let fake = try FakeRuntime("splash-component-failures", launcher: "stepped_server")
+        defer { try? FileManager.default.removeItem(at: fake.root) }
+        let id = "owner/model"
+        try fake.install(id)
+        let state = fake.state()
+        defer { state.quit() }
+        await state.launch()
+        state.setComponent(.lora, path: "/previous", for: id)
+        let script = fake.root.appending(path: "install/models.py")
+        let event = #"print('{"event":"component","kind":"lora","repo":"a/b","path":"/new"}', flush=True)"#
+        for program in ["pass", event.replacingOccurrences(of: "a/b", with: "a/c"),
+                        event.replacingOccurrences(of: "lora", with: "draft"),
+                        event.replacingOccurrences(of: "/new", with: "relative"), event + "\nraise SystemExit(1)"] {
+            try program.write(to: script, atomically: true, encoding: .utf8)
+            state.downloadComponent(.lora, repo: "a/b", for: id)
+            try await waitFor(!state.installer.running, "the rejected download")
+            #expect(state.installer.failure?.model == "a/b" && state.components(.lora).isEmpty)
+            #expect(state.settings(for: id).lora == "/previous")
+        }
+        try """
+        import signal, sys, time
+        signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
+        \(event)
+        print('{"event":"download","repo":"a/b","done":1,"total":2}', flush=True)
+        time.sleep(30)
+        """.write(to: script, atomically: true, encoding: .utf8)
+        state.downloadComponent(.lora, repo: "a/b", for: id)
+        try await waitFor(state.installer.progress != nil, "a cancellable download")
+        state.installer.cancel()
+        try await waitFor(!state.installer.running, "the cancelled download")
+        #expect(state.installer.failure == nil && state.components(.lora).isEmpty)
+        #expect(state.settings(for: id).lora == "/previous")
+    }
+
     /// A check for updates says what the installer reports it found last: that the model is up
     /// to date or updated, or that it couldn't be checked or updated, whatever downloaded; nothing
     /// where the installer reported nothing.
@@ -798,11 +1004,13 @@ struct AppStateTests {
         if state.findingCachedModels { #expect(!state.canDelete("a/b")) }
         try await waitFor(!state.findingCachedModels, "the look through the cache")
         #expect(state.canDelete("a/b"))
+        state.modelFiles["a/b"] = .init(chatTemplate: "/template")
         state.delete("a/b")
         #expect(state.installer.running && state.installer.work == .removal)
         try await waitFor(!state.installer.running, "the removal")
         try await waitFor(!state.isInstalled("a/b"), "the list")
         #expect(state.installer.failure == nil)
+        #expect(state.modelFiles["a/b"] == nil)
         #expect(state.installer.finished?.model == "a/b" && state.installer.finished?.result == .deleted(freed: 1))
         try """
         import json, shutil
@@ -816,6 +1024,70 @@ struct AppStateTests {
         try await waitFor(!state.installer.running, "the refusal")
         #expect(state.installer.failure?.message == "c/d is being served: stop it, then remove it")
         try await waitFor(!state.isInstalled("c/d"), "the list")
+    }
+
+    /// A failed removal can leave a model unlisted without deleting its selection, or fail
+    /// after unlinking it. Only the latter should forget the target's overrides on reinstall.
+    @Test(arguments: [false, true])
+    func failedRemovalFollowsTheRequestedSelection(textOnly: Bool) async throws {
+        let fake = try FakeRuntime("splash-unlink", launcher: "stepped_server")
+        let manager = FileManager.default
+        defer { try? manager.removeItem(at: fake.root) }
+        let model = "a/b:Q4", other = "c/d"
+        try fake.install(model)
+        try fake.install(other)
+        let models = Runtime(root: fake.root).models
+        let selection = textOnly ? ".selections/" + Runtime.textOnlySelection(model) : model
+        let link = models.appending(path: selection)
+        let assembly = fake.root.appending(path: "assembly")
+        try manager.moveItem(at: models.appending(path: model), to: assembly)
+        try manager.createDirectory(at: link.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try manager.createSymbolicLink(at: link, withDestinationURL: assembly)
+
+        let state = fake.state()
+        defer { state.quit() }
+        await state.launch()
+        try await waitFor(!state.findingCachedModels && state.isInstalled(model))
+        let files = AppState.ModelFiles(draft: "/draft", lora: "/adapter", chatTemplate: "/template")
+        state.modelFiles[model] = files
+        state.modelFiles[other] = files
+        let moved = fake.root.appending(path: "moved")
+        func fail(after action: String, listed: Bool) async throws {
+            try """
+            from pathlib import Path
+            link = Path("\(link.path)")
+            \(action)
+            print('{"event":"error","message":"interrupted"}', flush=True)
+            raise SystemExit(1)
+            """.write(to: fake.root.appending(path: "install/models.py"), atomically: true, encoding: .utf8)
+            state.selection = model
+            state.delete(model)
+            state.selection = other
+            try await waitFor(!state.installer.running)
+            await state.listed()
+            #expect(state.installer.failure?.model == model)
+            #expect(state.installer.failure?.message == "interrupted")
+            #expect(state.isInstalled(model) == listed)
+            #expect(state.modelFiles[other] == files)
+        }
+
+        try await fail(after: "pass", listed: true)
+        #expect(state.modelFiles[model] == files)
+        try await fail(after: "link.unlink(); link.symlink_to('\(assembly.path)')", listed: true)
+        #expect(state.modelFiles[model] == files)
+        try await fail(after: "link.rename('\(moved.path)')", listed: false)
+        #expect(state.modelFiles[model] == files)
+        try manager.moveItem(at: moved, to: link)
+        await state.refresh().value
+        try #require(state.isInstalled(model))
+
+        try await fail(after: "link.unlink()", listed: false)
+        #expect(state.modelFiles[model] == nil)
+        try manager.createSymbolicLink(at: link, withDestinationURL: assembly)
+        await state.refresh().value
+        #expect(state.isInstalled(model))
+        #expect(state.settings(for: model).lora == nil)
+        #expect(fake.state().modelFiles == [other: files])
     }
 
     /// The server's status is asked less often while neither the window nor the menu bar's panel
@@ -1173,7 +1445,7 @@ struct ServerTests {
         let starting = try JSONDecoder().decode(ServeRecord.self, from: Data(#"{"pid":4242,"phase":"starting"}"#.utf8))
         // Refused the port's lock, which another server holds, with its record.
         #expect(problem(starting, pid: 4243, holder: 4242)
-            == "Another Splash server is using port 8000. Stop it, or choose another port in Launch Options › Advanced.")
+            == "Another Splash server is using port 8000. Stop it, or choose another port in Launch Options › Advanced › Network and Access.")
         // Its own lock, which an engine it started may hold a moment longer.
         #expect(problem(nil, pid: 4242, holder: 4242) == unknown)
     }
@@ -1342,7 +1614,7 @@ struct ServerTests {
         let server = Server(runtime: runtime, log: root.appending(path: "server.log"), defaults: .kept(in: root))
         let needs = "It needs \(10.1.formatted()) GB of memory but this Mac can give it \(1.formatted()) GB. "
         for (takesWeights, weights, said) in [
-            (true, nil, "Set Weights to Auto in Launch Options, which loads its 16-bit weights in 8 bits, or choose a "
+            (true, nil, "Set Weights to Auto in Launch Options › Advanced › Memory to load 16-bit weights in 8 bits, or choose a "
                 + "smaller model."),
             (true, "auto", "Choose a smaller model."),
             (false, nil, "Choose a smaller model."),
@@ -1738,6 +2010,10 @@ struct ModelFamilyTests {
         await state.launch()
         #expect(state.installed.count == 4)
         #expect(state.awaitingDraft.map(\.id) == ["a/Qwen4-GGUF:Q4"])
+        state.setComponent(.draft, path: "/my/draft", for: "a/Qwen4-GGUF:Q4")
+        #expect(state.awaitingDraft.isEmpty)
+        state.setComponent(.draft, path: nil, for: "a/Qwen4-GGUF:Q4")
+        #expect(state.awaitingDraft.map(\.id) == ["a/Qwen4-GGUF:Q4"])
         await Snapshot.save("server-awaiting-draft", MainView().environment(state))
         // A start with Text only on serves b's and d's installations of RadixArk's draft; a has
         // none with that option until its next start makes one.
@@ -1773,6 +2049,14 @@ struct ModelFamilyTests {
         settings["--language-only"] = "true"
         #expect(runtime.localSelection(path, settings: settings).lastPathComponent
                 == "4742a48bd0e3d0b61b0df2e5997f9e42663957b403477d8361d1b4f7d5c5b27e")
+        var adapted = settings
+        adapted.lora = "/models/LoRA 适配器"
+        #expect(runtime.localSelection(path, settings: adapted).lastPathComponent
+                == "cc75b69855bc4e9e21290b0d4ffdcaafb5148685a0fb63e1316937d315146ac0")
+        adapted["--language-only"] = nil
+        adapted.chatTemplate = "/templates/chat.jinja"
+        #expect(runtime.localSelection(path, settings: adapted).lastPathComponent
+                == "4204fc8206520f00099af216b560941f649eec49d8640c1a580d0eae143133cd")
         let file = fake.root.appending(path: "target.gguf")
         try Data(count: 10).write(to: file)
         try localRecord(runtime, file, family: "Flint")
@@ -1862,6 +2146,77 @@ struct ModelFamilyTests {
         #expect(state.server.settings["--loop-adapter"] == adapter)
     }
 
+    @Test func localPreparationIsOnlyForModelDependentOptions() {
+        let family = ModelFamily(unusable: ["--state-format"], maxContextTokens: 32768)
+        let settings = ServeSettings(values: ["--port": "8001", "--max-context": "8192", "--kv-format": "bf16"])
+        #expect(!settings.needsLocalPreparation([family]))
+        #expect(ServeSettings(values: ["--max-context": "65536"]).needsLocalPreparation([family]))
+        #expect(ServeSettings(values: ["--state-format": "bf16"]).needsLocalPreparation([family]))
+        // A missing family report must never bypass the local check before a download.
+        for (flag, value) in [("--loop-adapter", "o/a:path"), ("--weights", "auto"), (ModelFamily.effort, "high")] {
+            #expect(ServeSettings(values: [flag: value]).needsLocalPreparation([]))
+        }
+    }
+
+    /// Each change of files selects a new preparation. The first serve must already have
+    /// the options a restart with that record would use.
+    @Test func localFileChangesApplyFamilyOptionsOnTheFirstStart() async throws {
+        let fake = try FakeRuntime("splash-local-options", launcher: "stepped_server")
+        defer { try? FileManager.default.removeItem(at: fake.root) }
+        let runtime = Runtime(root: fake.root)
+        let scripts = fake.root.appending(path: "install")
+        let file = fake.root.appending(path: "target.gguf")
+        try Data(count: 10).write(to: file)
+        try #"print('{"Local": {"unusable":["--state-format"],"activations":"bf16","kv_formats":["int8","bf16","nvfp4"],"max_context_tokens":32768}}')"#
+            .write(to: scripts.appending(path: "families.py"), atomically: true, encoding: .utf8)
+        // Either local.py or serve publishes the assembly, whichever runs first.
+        let prepare = """
+        import json, sys
+        from pathlib import Path
+        root = Path(__file__).parent
+        pending = root / "pending"
+        if pending.exists(): pending.replace((root / "destination").read_text())
+        """
+        try prepare.write(to: scripts.appending(path: "local.py"), atomically: true, encoding: .utf8)
+        let launcher = scripts.appending(path: "launcher.py")
+        let capture = #"(root / "arguments").write_text(json.dumps(sys.argv[1:]))"#
+        let script = try String(contentsOf: launcher, encoding: .utf8)
+        try [prepare, capture, script].joined(separator: "\n").write(to: launcher, atomically: true, encoding: .utf8)
+        for step in ["loaded", "warm"] { try Data().write(to: fake.root.appending(path: step)) }
+        try localRecord(runtime, file, family: "Local")
+        let state = fake.state()
+        defer { state.quit() }
+        await state.launch()
+        state.addLocal(file)
+        await state.listed()
+        let cases: [ServeSettings] = [
+            ServeSettings(values: ["--kv-format": "nvfp4"], lora: "/a/lora"),
+            ServeSettings(values: ["--activations": "auto"], draft: "/a/draft"),
+            ServeSettings(values: ["--max-context": "65536", "--state-format": "bf16"], projector: "/a/mmproj.gguf"),
+        ]
+        for var choice in cases {
+            choice["--port"] = String(fake.port)
+            state.options = ServeSettings(values: choice.values)
+            state.modelFiles[file.path] = .init(projector: choice.projector, draft: choice.draft, lora: choice.lora)
+            await state.listed()
+            #expect(state.installed.last?.family == nil)
+            try localRecord(runtime, file, family: "Local", settings: choice)
+            let record = runtime.localSelection(file.path, settings: choice).appending(path: "model.json")
+            try record.path.write(to: scripts.appending(path: "destination"), atomically: true, encoding: .utf8)
+            try FileManager.default.moveItem(at: record, to: scripts.appending(path: "pending"))
+            state.start(file.path)
+            try await waitFor(state.server.phase == .ready, "local model ready")
+            await state.listed()
+            #expect(state.installed.last?.family == "Local")
+            let data = try Data(contentsOf: scripts.appending(path: "arguments"))
+            let arguments = try JSONDecoder().decode([String].self, from: data)
+            #expect(arguments == state.settings(for: file.path).serveArguments(model: file.path))
+            #expect(!state.optionsChanged)
+            state.stop()
+            try await waitFor(state.server.phase == .stopped, "stopped")
+        }
+    }
+
     @Test func aLocalPreparationFailureDoesNotTryTheAdapterOrStart() async throws {
         let fake = try FakeRuntime("splash-loop-failure", launcher: "stepped_server")
         defer { try? FileManager.default.removeItem(at: fake.root) }
@@ -1882,6 +2237,31 @@ struct ModelFamilyTests {
         try await waitFor(!server.running, "failed preflight")
         #expect(!FileManager.default.fileExists(atPath: scripts.appending(path: "unexpected").path))
         #expect(server.remedy == .without(projector: false, draft: true))
+    }
+
+    @Test func localRecordLookupCanBeStoppedOrSupersededBeforeLaunching() async throws {
+        let fake = try FakeRuntime("splash-local-stop", launcher: "stepped_server")
+        defer { try? FileManager.default.removeItem(at: fake.root) }
+        let seen = fake.root.appending(path: "seen")
+        try """
+        import sys
+        from pathlib import Path
+        with Path(__file__).resolve().parents[1].joinpath("seen").open("a") as f:
+            print(sys.argv[sys.argv.index("--model") + 1], file=f)
+        """.write(to: fake.root.appending(path: "install/launcher.py"), atomically: true, encoding: .utf8)
+        let server = Server(runtime: Runtime(root: fake.root), log: fake.root.appending(path: "log"),
+                            defaults: .kept(in: fake.root))
+        defer { server.stop() }
+        let settings = ServeSettings(values: ["--port": "0"])
+        let local = fake.root.appending(path: "local.gguf").path
+        server.start(local, settings: settings)
+        #expect(server.running && server.phase == .starting)
+        server.stop()
+        #expect(!server.running && server.phase == .stopped)
+        server.start(local, settings: settings)
+        server.start("a/b", settings: settings)
+        try await waitFor(!server.running, "the replacement start")
+        #expect(try String(contentsOf: seen, encoding: .utf8) == "a/b\n")
     }
 
     @Test func aFirstLocalStartCanRecommendAutoWeights() async throws {

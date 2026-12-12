@@ -155,7 +155,7 @@ extension ServerScreenTests {
 }
 
 extension ServerScreenTests {
-    /// GPU use reaches the model running at once, Full as 100: the server takes it, at once or once
+    /// GPU use reaches the model running at once, High Performance as 100: the server takes it, at once or once
     /// its engine's command ends (202), and it asks no restart; a busy server is asked again. A
     /// server that refuses it, as an earlier version's does, keeps the share it took last, however
     /// many changes it refused, which a restart then applies.
@@ -175,10 +175,10 @@ extension ServerScreenTests {
         try await waitFor(state.server.phase == .ready, "ready")
         #expect(sent() == nil)
         state.options["--gpu-share"] = "50"
-        try await waitFor(sent() == "50", "Quiet sent")
+        try await waitFor(sent() == "50", "Power Saver sent")
         #expect(state.server.settings["--gpu-share"] == "50" && !state.optionsChanged)
         state.options["--gpu-share"] = nil
-        try await waitFor(sent() == "100", "Full sent")
+        try await waitFor(sent() == "100", "High Performance sent")
         #expect(state.server.settings["--gpu-share"] == nil && !state.optionsChanged)
         try signal("busy-gpu-share")
         state.options["--gpu-share"] = "75"
@@ -228,6 +228,29 @@ extension ServerScreenTests {
         #expect(server.settings["--gpu-share"] == nil)
     }
 
+    @Test func anOverloadedStatusDoesNotEndRecovery() async throws {
+        let fake = try FakeRuntime("splash-status-overloaded", launcher: "stepped_server")
+        defer { try? FileManager.default.removeItem(at: fake.root) }
+        let state = fake.state()
+        defer { state.quit() }
+        state.options["--port"] = String(fake.port)
+        for name in ["loaded", "warm", "recovering"] {
+            try "".write(to: fake.root.appending(path: name), atomically: true, encoding: .utf8)
+        }
+        state.server.start("example/Model", settings: state.settings(for: "example/Model"))
+        try await waitFor(state.server.recovering, "the engine to start recovering")
+        let answers = Seen { state.server.answers }
+        let overload = fake.root.appending(path: "overload-status")
+        try "".write(to: overload, atomically: true, encoding: .utf8)
+        try await waitFor(!FileManager.default.fileExists(atPath: overload.path), "a refused status")
+        // Wait for the next successful status while the engine is still recovering.
+        try "off".write(to: fake.root.appending(path: "cache-off"), atomically: true, encoding: .utf8)
+        try await waitFor(state.server.cacheOff == "off", "the next status")
+        #expect(answers.values == [false])
+        try FileManager.default.removeItem(at: fake.root.appending(path: "recovering"))
+        try await waitFor(state.server.answers, "the actual recovery")
+    }
+
     /// GPU use set while the engine recovers, which the server cannot give it then, so that the
     /// settings go back to the share it last took, reaches the engine that recovered: the change is
     /// sent again once the recovery ends.
@@ -261,8 +284,8 @@ extension ServerScreenTests {
             #expect(sent() == nil && state.optionsChanged)
         }
         try FileManager.default.removeItem(at: fake.root.appending(path: "recovering"))
-        try await waitFor(sent() == "50", "Quiet sent once the engine recovered")
-        try await waitFor(state.server.settings["--gpu-share"] == "50" && !state.optionsChanged, "Quiet taken")
+        try await waitFor(sent() == "50", "Power Saver sent once the engine recovered")
+        try await waitFor(state.server.settings["--gpu-share"] == "50" && !state.optionsChanged, "Power Saver taken")
     }
 
     /// The server's line for its own failure of a request the engine took names the request, as
@@ -723,13 +746,35 @@ extension ServerScreenTests {
         defer { state.quit() }
         let window = await Self.serverWindow(state, picked: "mlx-community/Qwen3.8-27B-4bit")
         defer { window.orderOut(nil) }
-        let limit = try #require(ServeSettings.memoryLimits(memory: Catalog.memory).first)
-        for value in ["\(limit)G", nil] {
-            // The page's left part, the options' names: none of it changes.
-            let change = try await Self.pictures(of: window) { state.options["--max-memory"] = value }
+        // A setting in a collapsed group changes only the count on the right. Every pixel on
+        // the left must stay put as the header's button appears and disappears.
+        for value in ["64", nil] {
+            let change = try await Self.pictures(of: window) { state.options["--queue-size"] = value }
             let before = Self.page(change.before, of: window, right: 400)
             let moved = (change.drawn.map(\.picture) + [change.after]).filter { Self.page($0, of: window, right: 400) != before }.count
-            #expect(moved == 0, "setting the memory limit to \(value ?? "Auto") moved the page in \(moved) frames")
+            #expect(moved == 0, "showing or hiding Restore Defaults moved the page in \(moved) frames")
+        }
+
+        // A visible setting also gains a six-point dot. It must be the only change on the
+        // left, and clearing the setting must restore the original pixels.
+        let limit = try #require(ServeSettings.memoryLimits(memory: Catalog.memory).first)
+        let change = try await Self.pictures(of: window) { state.options["--max-memory"] = "\(limit)G" }
+        let before = Self.page(change.before, of: window, right: 400)
+        let after = Self.page(change.after, of: window, right: 400)
+        let scale = CGFloat(change.after.pixelsHigh) / window.frame.height
+        let bytes = change.after.bitsPerPixel / 8
+        var mark = CGRect.null
+        for y in before.indices where before[y] != after[y] {
+            for x in before[y].indices where before[y][x] != after[y][x] {
+                mark = mark.union(CGRect(x: x / bytes, y: y, width: 1, height: 1))
+            }
+        }
+        #expect(abs(mark.width / scale - 6) <= 1 && abs(mark.height / scale - 6) <= 1)
+        let reset = try await Self.pictures(of: window) { state.options["--max-memory"] = nil }
+        #expect(Self.page(reset.after, of: window, right: 400) == before)
+        for frame in change.drawn + reset.drawn {
+            let page = Self.page(frame.picture, of: window, right: 400)
+            #expect(page == before || page == after, "the setting moved during the transition")
         }
     }
 
@@ -933,14 +978,14 @@ extension ServerScreenTests {
         let end = try #require(scroll.documentView).frame.height - scroll.contentView.bounds.height + scroll.contentInsets.bottom
         scroll.scroll(by: end - scroll.contentView.bounds.minY)
         pump(0.3)
-        // The Advanced row, by the plain view in its background (`ViewAnchor`, which opening it
-        // scrolls to the top), so that the click doesn't depend on how a Mac draws its chevron.
+        // The Advanced row, by the plain view in its background, independent of its chevron.
         func plainViews(in view: NSView) -> [NSView] {
             view.subviews.flatMap { (type(of: $0) == NSView.self ? [$0] : []) + plainViews(in: $0) }
         }
         let row = try #require(plainViews(in: scroll.documentView!).last { $0.frame.width >= 300 })
         let frame = row.convert(row.bounds, to: nil)
         let point = NSPoint(x: frame.minX + 40, y: frame.midY)
+        let start = scroll.contentView.bounds.minY
         let closed = scroll.documentView!.frame.height
         let change = try await Self.pictures(of: window, every: 0.005) {
             Self.click(point, in: window)
@@ -949,8 +994,58 @@ extension ServerScreenTests {
         }
         let before = try #require(Self.redTop(change.before, of: window))
         let tops = change.drawn.map { Self.redTop($0.picture, of: window) }
-        #expect(scroll.documentView!.frame.height > closed + 300, "Advanced opened")
+        let growth = scroll.documentView!.frame.height - closed
+        let groups = LaunchOptions.groups(for: .unknown, settings: state.options).count
+        #expect(groups == 6)
+        #expect(abs(growth - CGFloat(groups) * (Grouped.line + 2 * Grouped.rowPadding + 1)) <= 2,
+                "Advanced should reveal only the group headings, grew by \(growth) points")
+        #expect(scroll.contentView.bounds.minY == start, "the headings fit without scrolling")
         #expect(tops.allSatisfy { ($0 ?? .infinity) >= before - 1 }, "the section under the disclosure, at \(before), was drawn at \(tops)")
+    }
+
+    /// A disclosure with room for only part of its content should reveal the last row, keeping
+    /// what came before it in view. A manual scroll takes over even before the first drawn frame.
+    @Test func openingAdvancedScrollsOnlyAsFarAsNeeded() async throws {
+        let (state, folder) = AppState.forTests()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let row = ScrollTarget()
+        let window = await Snapshot.window(GroupedPage(column: 640) { LaunchOptionsSample(row: row) }.environment(state),
+                                           size: ServerPictures.size, appearance: .aqua)
+        defer { window.orderOut(nil) }
+        let scroll = try #require(window.contentView?.pageScroll)
+        let anchor = try #require(row.view)
+        let document = try #require(scroll.documentView)
+        let clip = scroll.contentView
+        let visible = clip.bounds.height - scroll.contentInsets.bottom
+        let last = anchor.convert(anchor.bounds, to: document).maxY + Grouped.rowPadding
+        let closed = document.frame.height
+        func click() {
+            let frame = anchor.convert(anchor.bounds, to: nil)
+            Self.click(NSPoint(x: frame.minX + 40, y: frame.midY), in: window)
+            pump(0)
+        }
+        let start = last + Grouped.line * 2 - visible
+        scroll.scroll(by: start - clip.bounds.minY)
+        pump(0.1)
+        click()
+        pump(Motion.settleSpring.settlingDuration * 2)
+        let growth = document.frame.height - closed
+        #expect(growth > Grouped.line * 2)
+        #expect(abs(clip.bounds.maxY - scroll.contentInsets.bottom - last - growth) <= 1)
+        let opened = clip.bounds.minY
+        #expect(opened > start)
+        click()
+        pump(Motion.settleSpring.settlingDuration * 2)
+        #expect(clip.bounds.minY == opened)
+
+        scroll.scroll(by: start - clip.bounds.minY)
+        pump(0.1)
+        click()
+        scroll.scroll(by: Grouped.line)
+        let manual = clip.bounds.minY
+        pump(Motion.settleSpring.settlingDuration * 2)
+        #expect(clip.bounds.minY == manual)
+        #expect(row.link == nil)
     }
 
     /// Closing Advanced before its options have unfolded ends the scroll to them within the time
@@ -965,18 +1060,20 @@ extension ServerScreenTests {
                                            size: ServerPictures.size, appearance: .aqua)
         defer { window.orderOut(nil) }
         pump(0.3)
-        // The page at its end, where the Advanced row shows however many options are above it.
+        // Leave only a few rows of room so the scroll starts. Follow the moving heading to close it.
         let scroll = try #require(window.contentView?.pageScroll)
-        let end = try #require(scroll.documentView).frame.height - scroll.contentView.bounds.height + scroll.contentInsets.bottom
-        scroll.scroll(by: end - scroll.contentView.bounds.minY)
-        pump(0.3)
         let anchor = try #require(row.view)
-        let frame = anchor.convert(anchor.bounds, to: nil)
-        let point = NSPoint(x: frame.minX + 40, y: frame.midY)
-        Self.click(point, in: window)
+        let frame = anchor.convert(anchor.bounds, to: scroll.documentView)
+        scroll.scroll(by: frame.maxY + 2 * Grouped.line + scroll.contentInsets.bottom - scroll.contentView.bounds.maxY)
+        pump(0.1)
+        func click() {
+            let frame = anchor.convert(anchor.bounds, to: nil)
+            Self.click(NSPoint(x: frame.minX + 40, y: frame.midY), in: window)
+        }
+        click()
         pump(0.05)
         #expect(row.link != nil || Motion.reduced, "opening Advanced started no scroll")
-        Self.click(point, in: window)
+        click()
         pump(Motion.settleSpring.settlingDuration)
         #expect(row.link == nil, "the scroll still ran after Advanced closed")
     }

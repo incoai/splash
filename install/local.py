@@ -32,6 +32,7 @@ from __future__ import annotations
 import functools
 import json
 import os
+import socket
 import sys
 import tempfile
 from contextlib import redirect_stdout
@@ -42,7 +43,7 @@ if __name__ == "__main__" and not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     __package__ = "install"
 
-from . import assembly, hub, models, paths, upstream
+from . import assembly, families, hub, models, paths, upstream
 from .models import ModelError
 
 __all__ = ["ModelError", "prepare_local_model"]
@@ -196,6 +197,74 @@ def _lora_files(lora):
             + " and no ".join(missing)
         )
     return files
+
+
+def _from_installation(args):
+    """Serve the exact installed target with this start's local components.
+
+    Keep its tokenizer (including borrowed files), target shards and chosen
+    vision projector. Do not re-select a target from a cache that might now
+    contain different variants, or fall back to a draft the user replaced.
+    """
+    root = args.models.resolve()
+    link = Path(args.target)
+    resolved = link.resolve(strict=True)
+    record = assembly.recorded(resolved)
+    if (
+        not record
+        or not assembly.matches_hub_model(record, args.installed)
+        or resolved.parent != root / ".resolved"
+    ):
+        raise ModelError(f"{link} is not an installation of {args.installed}")
+    selected = {
+        name: entry
+        for name, entry in record["files"].items()
+        if not (args.language_only and name.startswith("vision/"))
+        and not (args.draft_model and name.startswith("draft/"))
+        and not name.startswith("lora/")
+    }
+    component = upstream.component_link(root, link)
+    previous = assembly.recorded(component)
+    # Only target shards always came from the verified base. A local draft
+    # can name the very same path as an installed draft without checking it.
+    cached = {}
+    if previous and previous["sources"]["target"] == record["sources"]["target"]:
+        cached = {n: e for n, e in previous["files"].items() if n.startswith("target/")}
+    checked = assembly.verify_files(resolved, selected, previous=cached)
+    files = {name: Path(entry["path"]) for name, entry in selected.items()}
+    if args.language_only:
+        record["vision_format"] = "none"
+    if args.lora:
+        files.update(_lora_files(_path(args.lora)))
+    if args.draft_model:
+        draft = hub.Repository.local_directory(args.draft_model)
+        family = families.named(record["family"])
+        if family is None:
+            raise ModelError(f"unknown installed family {record['family']}")
+        # model-check reads only headers, also from the installed shards.
+        target = upstream.Target(
+            record["target_format"],
+            record["vision_format"],
+            resolved / "config.json",
+            resolved / "target",
+            family,
+            {},
+        )
+        files.update(upstream.draft_files(draft, target))
+        record["sources"]["draft"] = draft.identity()
+
+    def handoff(held):
+        with socket.socket(fileno=args.handoff) as sender:
+            socket.send_fds(sender, [b"H"], [held.fileno()])
+
+    return upstream.publish(
+        root,
+        component,
+        record,
+        files,
+        base=(link, resolved, checked),
+        handoff=handoff if args.handoff is not None else None,
+    )
 
 
 def _path(value) -> Path:
@@ -390,6 +459,8 @@ def _main(argv=None):
 
     parser = argparse.ArgumentParser(description="Prepare local Splash model files")
     parser.add_argument("target")
+    parser.add_argument("--installed", metavar="MODEL")
+    parser.add_argument("--handoff", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--models", type=Path, default=paths.MODELS)
     parser.add_argument("--draft-model")
     parser.add_argument("--mmproj")
@@ -399,14 +470,17 @@ def _main(argv=None):
     try:
         models.take_stop_signals()
         with redirect_stdout(sys.stderr):
-            prepared = _prepare_paths(
-                _path(args.target),
-                args.draft_model,
-                args.mmproj,
-                args.lora,
-                args.language_only,
-                args.models,
-            )
+            if args.installed:
+                prepared = _from_installation(args)
+            else:
+                prepared = _prepare_paths(
+                    _path(args.target),
+                    args.draft_model,
+                    args.mmproj,
+                    args.lora,
+                    args.language_only,
+                    args.models,
+                )
         print(prepared)
     except ModelError as error:
         print(json.dumps(serve_record.failure(serve_record.MODEL, str(error))))

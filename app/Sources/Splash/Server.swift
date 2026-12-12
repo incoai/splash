@@ -242,7 +242,7 @@ final class Server {
         record = ChildRecord(defaults: defaults, key: Preference.serverPID, stop: SIGTERM, killAfter: killAfter)
     }
 
-    var running: Bool { child != nil }
+    var running: Bool { child != nil || watch != nil }
 
     /// Whether neither the window nor the menu bar's panel shows the server's status: it is asked
     /// every 10 s rather than every 2 s then, for the menu bar's icon alone.
@@ -257,6 +257,8 @@ final class Server {
             stop()
             queued = (model, settings)
         } else {
+            watch?.cancel()
+            watch = nil
             launch(model, settings: settings)
         }
     }
@@ -265,10 +267,12 @@ final class Server {
     /// server stops its engine, its flush included (`ChildProcess.stop`).
     func stop() {
         queued = nil
-        guard let child, phase != .stopping else { return }
+        guard running, phase != .stopping else { return }
+        watch?.cancel()
+        watch = nil
+        guard let child else { phase = .stopped; return }
         stopRequested = true
         phase = .stopping
-        watch?.cancel()
         child.stop(SIGINT, killAfter: killAfter)
     }
 
@@ -324,15 +328,26 @@ final class Server {
         adapterDownload = nil
         adapterFailure = nil
         phase = .starting
-        if model.hasPrefix("/") {
-            let prepared = runtime.preparedLocal(model, settings: settings)
-            let requested = ["--loop-adapter", "--weights", ModelFamily.effort]
-            if prepared == nil && requested.contains(where: { settings[$0] != nil }) {
-                return prepareLocal(model, from: start)
+        guard model.hasPrefix("/") else { return fetchAdapter(model, from: start) }
+        readLocal(model) { server, prepared in
+            if prepared == nil && settings.needsLocalPreparation(server.families.values) {
+                return server.prepareLocal(model, from: start)
             }
-            useLocal(prepared)
+            server.useLocal(prepared)
+            server.fetchAdapter(model, from: start)
         }
-        fetchAdapter(model, from: start)
+    }
+
+    /// Resolving a local selection can touch every shard on an external volume.
+    /// While no child is running, a stop or switch discards this lookup instead.
+    private func readLocal(_ model: String, then: @escaping (Server, InstalledModel?) -> Void) {
+        watch = Task { [weak self, runtime, settings] in
+            guard !Task.isCancelled else { return }
+            let prepared = await Task.detached { runtime.preparedLocal(model, settings: settings) }.value
+            guard let self, !Task.isCancelled else { return }
+            self.watch = nil
+            then(self, prepared)
+        }
     }
 
     /// Only prepare a new selection ahead of serve when an option needs its record. The
@@ -353,7 +368,13 @@ final class Server {
                     }
                     // A source checkout may still need its environment built. Let serve
                     // diagnose that case, without attempting an unverified adapter.
-                    self.useLocal(status == 0 ? self.runtime.preparedLocal(model, settings: self.settings) : nil)
+                    if status == 0 {
+                        return self.readLocal(model) { server, prepared in
+                            server.useLocal(prepared)
+                            server.fetchAdapter(model, from: start)
+                        }
+                    }
+                    self.useLocal(nil)
                     self.fetchAdapter(model, from: start)
                 })
         } catch {
@@ -363,11 +384,9 @@ final class Server {
 
     private func useLocal(_ prepared: InstalledModel?) {
         let known = prepared?.family.flatMap { families[$0] }
-        let family = (known ?? .unknown).weights(quantizable: prepared?.quantizableWeights).thinking(prepared?.reasoning)
+        let family = (known ?? .unknown).weights(quantizable: prepared?.quantizableWeights).thinking(settings.chatTemplate == nil ? prepared?.reasoning : nil)
         settings = settings.usable(by: family)
         settings.takesWeights = family.uses("--weights")
-        // Never request a download for a family we couldn't identify.
-        if known == nil { settings["--loop-adapter"] = nil }
     }
 
     private func fetchAdapter(_ model: String, from start: UInt64) {
@@ -465,12 +484,20 @@ final class Server {
 
     private func exited(_ status: Int32) {
         watch?.cancel()
+        watch = nil
         guard finishedChild() else { return }
         let record = runtime.serveRecord(port: settings.port)
         // A first start can have written its record before failing the device budget.
         if let model, model.hasPrefix("/"), record?.failure?.bound == "device_memory" {
-            settings.takesWeights = runtime.preparedLocal(model, settings: settings)?.quantizableWeights == true
+            return readLocal(model) { server, prepared in
+                server.settings.takesWeights = prepared?.quantizableWeights == true
+                server.reportExit(record)
+            }
         }
+        reportExit(record)
+    }
+
+    private func reportExit(_ record: ServeRecord?) {
         phase = .failed(Self.exitProblem(record: record, pid: pid, port: settings.port,
                                          holder: runtime.serveLockHolder(port: settings.port),
                                          autoWeights: settings.takesWeights && settings["--weights"] != "auto"))
@@ -490,7 +517,7 @@ final class Server {
             return problem(failure, port: port, autoWeights: autoWeights)
         }
         if let holder, holder != pid {
-            return "Another Splash server is using port \(port). Stop it, or choose another port in Launch Options › Advanced."
+            return "Another Splash server is using port \(port). Stop it, or choose another port in Launch Options › Advanced › Network and Access."
         }
         return "It stopped unexpectedly. The log has the details."
     }
@@ -505,6 +532,9 @@ final class Server {
                                    local: Bool = false) -> Remedy? {
         switch (failure.kind, failure.bound) {
         case (let kind, _) where local && (kind == "model" || kind == "install"):
+            // A bad adapter or template can also cause a model error. Do not offer to
+            // discard unrelated files or remove the model in that case.
+            guard settings.lora == nil && settings.chatTemplate == nil else { return nil }
             let projector = settings.passedProjector != nil, draft = settings.draft != nil
             return projector || draft ? .without(projector: projector, draft: draft) : .removeFromList
         case ("memory_budget", "max_memory"):
@@ -520,7 +550,7 @@ final class Server {
 
     /// That another app holds `port`.
     nonisolated static func portTaken(_ port: Int) -> String {
-        "Port \(port) is in use by another app. Quit that app, or choose another port in Launch Options › Advanced."
+        "Port \(port) is in use by another app. Quit that app, or choose another port in Launch Options › Advanced › Network and Access."
     }
 
     /// A failure on `port` in the words of the launch options: the model, with its reserves,
@@ -539,7 +569,7 @@ final class Server {
         case ("memory_budget", "device_memory"):
             return "It needs \(Format.memory(failure.required_bytes ?? 0)) of memory but this Mac can give it "
                 + "\(Format.memory(failure.budget_bytes ?? 0)). "
-                + (autoWeights ? "Set Weights to Auto in Launch Options, which loads its 16-bit weights in 8 bits, "
+                + (autoWeights ? "Set Weights to Auto in Launch Options › Advanced › Memory to load 16-bit weights in 8 bits, "
                     + "or choose a smaller model." : "Choose a smaller model.")
         case ("context_budget", let bound?):
             let tokens = ContextLength.figure(failure.plan_context_tokens ?? 0)
@@ -831,7 +861,9 @@ final class Server {
         let asked = Date.now
         var request = settings.request("status")
         request.timeoutInterval = 2
-        guard let (data, _) = try? await URLSession.shared.data(for: request) else { return nil }
+        // A refusal has no status fields. Keep the last report until the server answers again.
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
         return Self.report(data, at: asked)
     }
 }

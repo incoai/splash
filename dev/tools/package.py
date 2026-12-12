@@ -25,6 +25,7 @@ INSTALL_FILES = (
     "clients.py",
     "paths.py",
     "models.py",
+    "components.py",
     "hub.py",
     "delta.py",
     "families.py",

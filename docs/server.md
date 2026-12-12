@@ -205,7 +205,7 @@ paths for `--model-dir`, `--draft-model`, `--mmproj` and `--lora`.
 | `--model` | Required | The upstream model, `OWNER/REPO`, or a GGUF's `OWNER/REPO:VARIANT`; with `--model-dir`, the name the API reports. See [upstream model loading](models.md#upstream-model-loading). |
 | `--model-dir` | None | Prepare a local GGUF file or GGUF/MLX model directory without the Hub. See [local model files](models.md#local-model-files). |
 | `--mmproj` | None | A local GGUF target's vision projector; requires `--model-dir`. |
-| `--lora` | None | A local PEFT LoRA adapter directory, applied to the model as it runs; requires `--model-dir`. See [LoRA adapters](models.md#lora-adapters). |
+| `--lora` | None | A local PEFT LoRA adapter directory for a Hub or local model. Splash applies the adapter at runtime. See [LoRA adapters](models.md#lora-adapters). |
 | `--revision` | Default branch | Select an upstream target branch, tag, or commit. See [revisions](#revisions). |
 | `--draft-model` | The family's released DFlash2 draft | A compatible repository or local directory containing the draft's BF16 weights, even for a quantized target. Splash quantizes the draft projections at load time. See [drafts](models.md#drafts). |
 | `--draft-revision` | The draft repository's default branch | A draft branch, tag or commit; a 40-hex commit pins the draft ([Revisions](#revisions)). |
@@ -1762,8 +1762,10 @@ step of speculative decoding keeps no token past the close, whose next tokens
 are selected again with the stop tokens. Pair it with an output limit or a
 [thinking budget](#thinking-token-budget): thinking that would have stopped goes
 on until it closes, up to the context's end for a client that sets no limit.
-The desktop app's Finish thinking offers Off, the default, Agent Turns (`auto`)
-and Always (`on`); a switch kept on by an earlier version reads as Always.
+In the Mac app, open **Advanced → API Settings → Prevent early stop during
+thinking**. Choose **Off** (the default), **When Tools Are Available**
+(`auto`) or **Always** (`on`). A switch left on in an earlier version
+maps to **Always**.
 
 `/status` `strict_thinking` names the mode and counts, since the server
 started, the `requests` it held, and, of every request in any mode, those the

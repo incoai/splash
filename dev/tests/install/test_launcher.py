@@ -1439,6 +1439,9 @@ class LauncherTests(unittest.TestCase):
                 "draft_revision": None,
             }
             with (
+                # Online, a local draft is part of the installer's source
+                # selection. Offline starts may reuse an installed target.
+                mock.patch.dict(os.environ, {"HF_HUB_OFFLINE": "0"}),
                 mock.patch.object(launcher, "RUNTIME_DIR", runtime),
                 mock.patch.object(launcher.socket, "socket"),
                 mock.patch.object(launcher, "_ensure_installed") as install,
@@ -1494,6 +1497,70 @@ class LauncherTests(unittest.TestCase):
                 ),
                 ("prepare", MODEL_ID, "v2", True, options["draft_model"]),
             )
+
+    def test_offline_local_draft_reuses_the_exact_installed_revision(self):
+        root = launcher.paths.MODELS
+        base = launcher.model_artifacts.selection_link(root, MODEL_ID, revision="v2")
+        base.mkdir(parents=True)
+        (base / "model.json").touch()
+        with tempfile.TemporaryDirectory() as draft:
+            for flag, value in [(["--offline"], "0"), ([], "1")]:
+                with (
+                    self.subTest(flag=flag, offline=value),
+                    mock.patch.dict(os.environ, {"HF_HUB_OFFLINE": value}),
+                    mock.patch.object(launcher, "_check_port"),
+                    mock.patch.object(launcher, "_ensure_runtime"),
+                    mock.patch.object(launcher, "_ensure_installed") as install,
+                    mock.patch.object(launcher, "_prepare_local_model") as attach,
+                    contextlib.ExitStack() as locks,
+                ):
+                    args = launcher.parse_args(
+                        [
+                            "serve",
+                            "--model",
+                            MODEL_ID,
+                            "--revision",
+                            "v2",
+                            "--draft-model",
+                            draft,
+                            "--language-only",
+                            *flag,
+                        ]
+                    )
+                    self.assertIs(
+                        launcher._prepare_start(args, locks), attach.return_value
+                    )
+                    install.assert_not_called()
+                    attach.assert_called_once_with(args, locks, installed=base)
+
+    def test_hub_lora_keeps_the_requested_hub_draft_and_revision(self):
+        options = dict(draft_model="owner/draft", draft_revision="e" * 40)
+        args = launcher.parse_args(
+            [
+                "serve",
+                "--model",
+                MODEL_ID,
+                "--draft-model",
+                options["draft_model"],
+                "--draft-revision",
+                options["draft_revision"],
+                "--lora",
+                "my adapter",
+            ]
+        )
+        with (
+            mock.patch.object(launcher, "_check_port"),
+            mock.patch.object(launcher, "_ensure_installed") as prepare,
+            mock.patch.object(launcher, "_prepare_local_model") as attach,
+            contextlib.ExitStack() as locks,
+        ):
+            self.assertIs(launcher._prepare_start(args, locks), attach.return_value)
+        selection = launcher.model_artifacts.Selection.of(
+            launcher.paths.MODELS, MODEL_ID, **options
+        )
+        prepare.assert_called_once_with(selection)
+        attach.assert_called_once_with(args, locks, installed=selection.link)
+        self.assertEqual(args.lora, str(Path.cwd() / "my adapter"))
 
     def test_a_draft_revision_reaches_the_installer(self):
         with tempfile.TemporaryDirectory() as temporary:

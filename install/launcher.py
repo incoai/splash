@@ -274,8 +274,7 @@ def _ensure_installed(selection):
         raise LauncherError(failure, serve_record.INSTALL, said=True)
 
 
-def _prepare_local_model(args):
-    _ensure_runtime()
+def _prepare_local_model(args, locks, *, installed=None):
     # Preparation needs Splash's dependencies, which the launcher's Python
     # need not have. The helper prints only the public interface's result,
     # or its refusal as a serve record failure; progress goes to the
@@ -288,8 +287,19 @@ def _prepare_local_model(args):
         "--models",
         str(paths.MODELS),
     ]
+    draft = args.draft_model
+    pass_fds = ()
+    if installed is not None:
+        receiver, sender = socket.socketpair()
+        locks.enter_context(receiver)
+        locks.enter_context(sender)
+        pass_fds = (sender.fileno(),)
+        command += ["--installed", args.model, "--handoff", str(sender.fileno())]
+        # A Hub draft, if requested, is already part of this selection.
+        if not model_artifacts.local_draft(draft):
+            draft = None
     for flag, value in (
-        ("--draft-model", args.draft_model),
+        ("--draft-model", draft),
         ("--mmproj", args.mmproj),
         ("--lora", args.lora),
     ):
@@ -297,12 +307,13 @@ def _prepare_local_model(args):
             command = [*command, flag, value]
     if args.language_only:
         command = [*command, "--language-only"]
-    command = [*command, "--", args.model_dir]
+    command += ["--", str(installed or args.model_dir)]
     with tempfile.TemporaryFile(mode="w+") as result:
         failed = _run_held(
             command,
             cwd=ROOT,
             stdout=result,
+            pass_fds=pass_fds,
             env=dict(os.environ, PYTHONPATH=str(ROOT)),
         )
         result.seek(0)
@@ -314,10 +325,23 @@ def _prepare_local_model(args):
             message, kind = refusal["message"], refusal["kind"]
         except (ValueError, TypeError, KeyError):
             raise LauncherError("local model preparation failed") from None
-        raise LauncherError(message, kind, subject=f"cannot prepare {args.model_dir}")
+        raise LauncherError(
+            message, kind, subject=f"cannot prepare {args.model_dir or args.model}"
+        )
     prepared = Path(output)
     if not prepared.is_absolute():
         raise LauncherError("local model preparation returned no absolute directory")
+    if installed is not None:
+        # The helper sent a shared lock on model.json while the installation
+        # lock still protected the selection. The socket owns it until we
+        # receive it. Keep it across exec, like the serving and port locks.
+        sender.close()
+        _, descriptors, _, _ = socket.recv_fds(receiver, 1, 1)
+        if not descriptors:
+            raise LauncherError("model preparation returned no assembly lock")
+        (descriptor,) = descriptors
+        locks.callback(os.close, descriptor)
+        os.set_inheritable(descriptor, True)
     return prepared
 
 
@@ -416,7 +440,39 @@ def _check_port(host, port):
             raise OSError(errno.EADDRINUSE, os.strerror(errno.EADDRINUSE))
 
 
-def _prepare_start(args):
+def _installed_base(model, **options):
+    """Find the installed Hub selection for an offline component override."""
+    link = model_artifacts.selection_link(paths.MODELS, model, **options)
+    if model_artifacts.installation_kind(link) == model_artifacts.ASSEMBLY:
+        return link
+    if link.parent != paths.MODELS / ".selections" or link.is_symlink():
+        return None
+
+    # Options put the model's original spelling in the selection hash. On
+    # a miss, try that spelling with every other option kept exactly as given.
+    from . import assembly
+
+    found = None
+    for other in link.parent.glob("*"):
+        if not model_artifacts.is_hex_digest(other.name, 64) or not other.is_symlink():
+            continue
+        record = assembly.recorded(other)
+        if not record or not assembly.matches_hub_model(record, model):
+            continue
+        if other != model_artifacts.selection_link(
+            paths.MODELS, record["model"], **options
+        ):
+            continue
+        if found is not None:
+            raise LauncherError(
+                f"multiple installations match {model}, use the exact model ID",
+                serve_record.MODEL,
+            )
+        found = other
+    return found
+
+
+def _prepare_start(args, locks):
     """The model directory to serve, once the port is free and the model
     prepared."""
     # Fail before downloads/builds if another service owns the selected port.
@@ -434,7 +490,8 @@ def _prepare_start(args):
             f"cannot bind {address}: {error}", serve_record.PORT
         ) from None
     if args.model_dir is not None:
-        return _prepare_local_model(args)
+        _ensure_runtime()
+        return _prepare_local_model(args, locks)
     selection = model_artifacts.Selection.of(
         paths.MODELS,
         args.model,
@@ -443,7 +500,31 @@ def _prepare_start(args):
         draft_model=args.draft_model,
         draft_revision=args.draft_revision,
     )
+    local_draft = model_artifacts.local_draft(args.draft_model)
+    offline = args.offline or os.environ.get("HF_HUB_OFFLINE", "").upper() in {
+        "1",
+        "ON",
+        "YES",
+        "TRUE",
+    }
+    if offline and (local_draft or args.lora):
+        # Reuse the installed target even if the Hub cache's branch moved,
+        # or its default draft is no longer available for download. A full
+        # installation may also serve text only, never the reverse.
+        for text_only in [True, False] if args.language_only else [False]:
+            base = _installed_base(
+                args.model,
+                revision=args.revision,
+                language_only=text_only,
+                draft_model=None if local_draft else args.draft_model,
+                draft_revision=args.draft_revision,
+            )
+            if base is not None:
+                _ensure_runtime()
+                return _prepare_local_model(args, locks, installed=base)
     _ensure_installed(selection)
+    if args.lora:
+        return _prepare_local_model(args, locks, installed=selection.link)
     return selection.link
 
 
@@ -538,6 +619,7 @@ def serve(args):
     with (
         _serve_lock(args.port).open("a+") as lock,
         (RUNTIME_DIR / "serve.lock").open("a+") as installation,
+        contextlib.ExitStack() as locks,
     ):
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -577,7 +659,7 @@ def serve(args):
                     "Splash is being upgraded; wait for the upgrade to finish",
                     serve_record.UPGRADE,
                 ) from None
-            command, environment = _server(args, _prepare_start(args), record)
+            command, environment = _server(args, _prepare_start(args, locks), record)
             os.set_inheritable(installation.fileno(), True)
             os.set_inheritable(lock.fileno(), True)
             _flush_console()
@@ -788,8 +870,8 @@ def parse_args(argv=None):
         "--lora",
         type=_local_path,
         metavar="DIR",
-        help="local PEFT LoRA adapter directory, applied to the model as it runs "
-        "(requires --model-dir)",
+        help="local PEFT LoRA adapter directory for a Hub or local model, "
+        "applied at runtime without changing its weights",
     )
     model.add_argument(
         "--revision",
@@ -863,8 +945,6 @@ def parse_args(argv=None):
                 )
         elif args.mmproj is not None:
             parser.error("--mmproj requires --model-dir")
-        elif args.lora is not None:
-            parser.error("--lora requires --model-dir")
         elif args.draft_revision is not None and model_artifacts.local_draft(
             args.draft_model
         ):

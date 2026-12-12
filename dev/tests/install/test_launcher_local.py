@@ -215,7 +215,6 @@ class LocalServeTests(unittest.TestCase):
     def test_conflicting_local_options_are_refused_before_setup(self):
         for options, reason in (
             (["--mmproj", "tower.gguf"], "--mmproj requires --model-dir"),
-            (["--lora", "adapter"], "--lora requires --model-dir"),
             (
                 ["--model-dir", "model", "--revision", "main"],
                 "--revision cannot be used with --model-dir",

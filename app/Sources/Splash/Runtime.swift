@@ -90,6 +90,10 @@ struct Runtime: Sendable {
                       ["--model", model] + sourceFlags(textOnly) + ["prepare", "--json-progress"])
     }
 
+    func componentCommand(_ kind: ModelComponent, repo: String) -> [String] {
+        scriptCommand("install/models.py", ["component", "--kind", kind.rawValue, "--repo", repo])
+    }
+
     /// The same offline helper as the launcher's, to identify new local files before
     /// choosing family-specific options or fetching an adapter.
     func localCommand(_ path: String, settings: ServeSettings) -> [String] {
@@ -110,6 +114,22 @@ struct Runtime: Sendable {
     /// as the model alone names no installation then.
     func removeCommand(_ model: String, textOnly: Bool = false) -> [String] {
         scriptCommand("install/models.py", ["--model", model] + sourceFlags(textOnly) + ["remove"])
+    }
+
+    /// Removal unlinks the requested selection last. Hold the link itself, not its assembly:
+    /// a missing file, a scan error or a temporarily moved link must not erase the model's choices.
+    func trackRemoval(_ model: String, textOnly: Bool) -> (() -> Bool)? {
+        let name = textOnly ? ".selections/" + Self.textOnlySelection(model) : model
+        let path = models.appending(path: name).path
+        let descriptor = open(path, O_SYMLINK | O_EVTONLY | O_CLOEXEC)
+        guard descriptor >= 0 else { return nil }
+        let link = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        return {
+            var info = stat()
+            guard fstat(link.fileDescriptor, &info) == 0, info.st_nlink == 0 else { return false }
+            // A replacement at the same path is still an installation.
+            return lstat(path, &info) != 0 && errno == ENOENT
+        }
     }
 
     private func sourceFlags(_ textOnly: Bool) -> [String] {
@@ -356,12 +376,13 @@ struct Runtime: Sendable {
             let json = String(decoding: try! encoder.encode(Self.localPath(path)), as: UTF8.self)
             return json.utf16.map { $0 < 127 ? String(UnicodeScalar($0)!) : String(format: "\\u%04x", $0) }.joined()
         }
-        let json = #"{"target":\#(quoted(path)),"draft":\#(quoted(settings.draft)),"mmproj":\#(quoted(settings.passedProjector)),"language_only":\#(settings.textOnly)}"#
+        let adapter = settings.lora.map { #","lora":\#(quoted($0))"# } ?? ""
+        let json = #"{"target":\#(quoted(path)),"draft":\#(quoted(settings.draft)),"mmproj":\#(quoted(settings.passedProjector)),"language_only":\#(settings.textOnly)\#(adapter)}"#
         let key = SHA256.hash(data: Data(json.utf8)).map { String(format: "%02x", $0) }.joined()
         return models.appending(path: ".selections/\(key)")
     }
 
-    /// A different draft, projector or text-only setting can have its own preparation under
+    /// A different draft, projector, LoRA or text-only setting can have its own preparation under
     /// the same target path. A replaced file must not inherit the previous model's options.
     func preparedLocal(_ path: String, settings: ServeSettings) -> InstalledModel? {
         guard let record = assembly(localSelection(path, settings: settings)),

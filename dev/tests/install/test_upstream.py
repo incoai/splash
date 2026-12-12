@@ -2659,10 +2659,10 @@ class UpstreamTest(unittest.TestCase):
         fake.publish(DENSE.draft_repo, "e" * 40, build_draft)
         fetch = fake.fetch
 
-        def fetch_or_fail(repo_id, name, revision):
+        def fetch_or_fail(repo_id, name, revision, cache=None):
             if revision == failing_revision:
                 raise OSError(errno.ECONNRESET, "connection reset by peer")
-            return fetch(repo_id, name, revision)
+            return fetch(repo_id, name, revision, cache)
 
         with mock.patch.object(fake, "fetch", side_effect=fetch_or_fail):
             _, warnings = self.prepare(chosen)
