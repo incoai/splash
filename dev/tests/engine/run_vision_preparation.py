@@ -30,12 +30,14 @@ from dev.tests.fixture_files import (  # noqa: E402
 
 DTYPES = ("BF16", "F16", "F32")
 # The name prefix of each safetensors source's tower: MLX's, transformers'
-# (as Model Optimizer keeps it), and mlx-community's Qwen4-35B-A3B
-# conversions', whose patch embedding is transformers' flattened.
+# (as Model Optimizer keeps it), mlx-community's Qwen4-35B-A3B conversions',
+# whose patch embedding is transformers' flattened, and MLX-LM's, an MLX
+# tower under transformers' older names (ukisai/Swift-1.5-4bit-MLX).
 TOWER = {
     "mlx": "vision_tower.",
     "transformers": "model.visual.",
     "mlx-community": "model.vision_tower.",
+    "mlx-lm": "visual.",
 }
 GGML_TYPES = {"F32": 0, "F16": 1, "Q4_0": 2, "Q8_0": 8, "BF16": 30}
 VISION_SHARD = "model-00001-of-00002.safetensors"
@@ -57,8 +59,8 @@ def encode(values, dtype):
 
 def fixture(root, source, shift=0, case=None):
     """Writes a tiny tower (depth 2, width 8, 2x2 patches) of source "mlx",
-    "transformers", "mlx-community" or "gguf" whose tensors cycle through
-    BF16, F16 and F32,
+    "transformers", "mlx-community", "mlx-lm" or "gguf" whose tensors cycle
+    through BF16, F16 and F32,
     and the vision/model.bin it must prepare."""
     tensors = {}
     sections = []
@@ -89,7 +91,7 @@ def fixture(root, source, shift=0, case=None):
                 for frame in range(2)
                 for pixel in range(4)
             ]
-            if source == "mlx":
+            if source in ("mlx", "mlx-lm"):
                 tensors[TOWER[source] + mlx] = (
                     [rows, 2, 2, 2, 3],
                     dtype,
@@ -176,6 +178,7 @@ def fixture(root, source, shift=0, case=None):
         write_safetensors(root / VISION_SHARD, tensors)
         norm = {
             "mlx": "language_model.model.norm.weight",
+            "mlx-lm": "language_model.model.norm.weight",
             "mlx-community": "model.norm.weight",
         }.get(source, "model.language_model.norm.weight")
         write_safetensors(root / TEXT_SHARD, {norm: ([8], "BF16", bytes(16))})
@@ -596,7 +599,9 @@ def check_inkling(binary, root):
 
 
 def quantized_scales(source):
-    scales = "scales" if source in ("mlx", "mlx-community") else "weight_scale"
+    scales = (
+        "scales" if source in ("mlx", "mlx-community", "mlx-lm") else "weight_scale"
+    )
     return TOWER[source] + "blocks.0.attn.qkv." + scales
 
 
@@ -614,7 +619,7 @@ def main():
     golden = json.loads(Path(sys.argv[2]).read_text())["vision_image"]
     with tempfile.TemporaryDirectory(prefix="splash-vision-preparation-") as temp:
         root = Path(temp)
-        for source in ("mlx", "transformers", "mlx-community", "gguf"):
+        for source in ("mlx", "transformers", "mlx-community", "mlx-lm", "gguf"):
             safetensors = source in TOWER
             file = VISION_SHARD if safetensors else "mmproj.gguf"
             # Every tensor as BF16, F16 and F32; BF16 is copied and exact F32
@@ -684,8 +689,8 @@ def main():
         assert result.returncode == 0, result.stderr
         check_inkling(binary, root)
         print(
-            "Vision layouts from MLX, transformers, mlx-community's Qwen4 and GGUF, "
-            "exact BF16 conversion, "
+            "Vision layouts from MLX, transformers, mlx-community's Qwen4, MLX-LM and "
+            "GGUF, exact BF16 conversion, "
             "rejected sources and zero padding, and Inkling's tower from an mmproj "
             "with Q8_0 matrices and from its release's and transformers' "
             "checkpoints and oMLX's and an nvfp4 conversion's under vision_tower. PASS"

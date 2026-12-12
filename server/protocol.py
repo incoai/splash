@@ -335,7 +335,8 @@ class RequestFrame:
     # The request's cache_salt hashed to 128 bits (request_fields.cache_salt);
     # zero without one.
     cache_salt: int
-    # Only a request that generates inside a thinking block has one; a score
+    # Only a request whose thinking a budget caps has one, whether the
+    # generation prompt opened it or the model opens it itself; a score
     # request never does.
     thinking_budget: ThinkingBudget | None = None
     # Where the prompt's head (its system prompt and tools) ends; zero

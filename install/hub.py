@@ -815,9 +815,10 @@ class Repository:
 
         return Path(hf_hub_download(self.name, name, revision=self.revision))
 
-    def open(self, name):
+    def open(self, name, *, block_size=8 << 20):
         """A binary stream of one file read on demand: reading a GGUF header
-        costs a few range requests, not a download."""
+        costs a few range requests, not a download, each of the bytes asked
+        for and block_size more."""
         self._require(name)
         if self.paths is not None:
             return self.paths[name].open("rb")
@@ -827,7 +828,7 @@ class Repository:
         if isinstance(cached, str):
             return open(cached, "rb")
         return HfFileSystem().open(
-            f"{self.name}/{name}", "rb", revision=self.revision, block_size=8 << 20
+            f"{self.name}/{name}", "rb", revision=self.revision, block_size=block_size
         )
 
     def stored(self, names):

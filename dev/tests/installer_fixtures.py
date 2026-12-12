@@ -65,40 +65,99 @@ def family_config(family, name="config.json"):
     return json.loads((CONFIGS / family.name.lower() / name).read_text())
 
 
+def safetensors_tensors(family):
+    """The language model's tensors of a real MLX checkpoint of family's,
+    name: (dtype, shape), as the fixture mlx-tensors.json keeps them: each
+    tensor of every layer of one name, dtype and shape once, the layer
+    number N, with the layers as [first, end, step] runs. Their headers alone
+    were read: Qwen3.8-27B's mlx-community/Qwen3.8-27B-4bit (revision
+    b935172e4bb5), Qwen3.6-35B-A3B's mlx-community/Qwen3.6-35B-A3B-4bit
+    (38740b847e4c), Qwen3.5-122B-A10B's ornith-ai/Ornith-1.5-122B-MLX-4bit
+    (06a57aba4fba), Qwen3.8-Flash-Next's mlx-community/Qwen3.8-Flash-Next-4bit
+    (07b5dc6c5460), Qwen4-35B-A3B's mlx-community/Qwen4-35B-A3B-4bit
+    (8f55c0174eea), Flint's mlx-community/flint-mixed-3-4bit (b1c305855ae7) and
+    Inkling-2-Mini's release, thinkingmachines/Inkling-2-Mini (fcd43a4241eb),
+    whose config.json the family's fixture is."""
+    tensors = {}
+    for name, dtype, shape, *runs in family_config(family, "mlx-tensors.json"):
+        layers = [n for run in runs[0] for n in range(*run)] if runs else [None]
+        for layer in layers:
+            tensors[name.replace(".layers.N.", f".layers.{layer}.")] = (dtype, shape)
+    return tensors
+
+
 def mlx_target(root, family, *, changes=None):
     """An MLX repository of family's target: its MLX config.json, with
     changes to its text model's keys (text_config, or a flat config's own),
-    tokenizer files and weights."""
+    tokenizer files and weights: one shard's header of every tensor of the
+    language model of a real checkpoint of the family's
+    (safetensors_tensors), without their data."""
     root.mkdir(parents=True, exist_ok=True)
     mlx = CONFIGS / family.name.lower() / "mlx-config.json"
     target = family_config(family, mlx.name if mlx.exists() else "config.json")
     (target["text_config"] if "text_config" in target else target).update(changes or {})
     (root / "config.json").write_text(json.dumps(target))
-    for name in ("tokenizer.json", "tokenizer_config.json", "model.safetensors"):
+    for name in ("tokenizer.json", "tokenizer_config.json"):
         (root / name).write_text("{}")
+    fixture_files.write_safetensors_header(
+        root / "model.safetensors", safetensors_tensors(family)
+    )
     return root
 
 
+def mlx_shards(root, family, shards, rest):
+    """family's MLX target at root (mlx_target) split into an index's shards
+    in place of its one model.safetensors: each tensor shards names in the
+    shard it names (a tower's, of no language model tensor, one BF16 value),
+    and every other tensor of the language model (safetensors_tensors) in the
+    shard rest, each shard the header of its tensors without their data."""
+    (root / "model.safetensors").unlink()
+    tensors = safetensors_tensors(family)
+    placed = dict.fromkeys(tensors, rest) | shards
+    (root / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": placed})
+    )
+    for shard in set(placed.values()):
+        (root / shard).parent.mkdir(parents=True, exist_ok=True)
+        fixture_files.write_safetensors_header(
+            root / shard,
+            {n: tensors.get(n, ("BF16", [1])) for n, s in placed.items() if s == shard},
+        )
+
+
 # A tokenizer release (families.TokenizerRelease) the tests give a family:
-# its repository at a commit, whose tiktoken.model holds TIKTOKEN, and whose
-# tokenizers add the tokens ADDED_TOKENS.
-TIKTOKEN = b"tiktoken"
-RELEASE = families.TokenizerRelease(
-    "someone/release", "c" * 40, hashlib.sha256(TIKTOKEN).hexdigest()
-)
+# its repository at a commit, whose tiktoken tokenizer is TIKTOKEN_FILES, and
+# whose tokenizers add the tokens ADDED_TOKENS.
 ADDED_TOKENS = {"9": {"content": "<|im_end|>", "special": True}}
+TIKTOKEN_FILES = {
+    "tiktoken.model": b"tiktoken",
+    "tokenizer_config.json": json.dumps(
+        {
+            "added_tokens_decoder": ADDED_TOKENS,
+            "auto_map": {"AutoTokenizer": ["x", None]},
+        }
+    ).encode(),
+    "encoding_release.py": b"# renders a chat",
+}
+RELEASE = families.TokenizerRelease(
+    "someone/release",
+    "c" * 40,
+    tuple((name, hashlib.sha256(b).hexdigest()) for name, b in TIKTOKEN_FILES.items()),
+)
+RELEASE_TEMPLATE = "{{ messages }}"
 
 
-def tiktoken_target(root, family, *, tiktoken=TIKTOKEN, added=ADDED_TOKENS):
+def tiktoken_target(root, family, files=None):
     """An MLX repository of family's target that holds only a tiktoken
     tokenizer, as a checkpoint of Qwen4's release that leaves out
-    tokenizer-compat/ does: tiktoken.model, holding tiktoken, and a
-    tokenizer_config.json for its remote code that adds the tokens added."""
+    tokenizer-compat/ does: TIKTOKEN_FILES, but for files (name -> bytes,
+    or None to leave one out)."""
     mlx_target(root, family)
     (root / "tokenizer.json").unlink()
-    config = {"added_tokens_decoder": added, "auto_map": {"AutoTokenizer": ["x", None]}}
-    (root / "tokenizer_config.json").write_text(json.dumps(config))
-    (root / "tiktoken.model").write_bytes(tiktoken)
+    (root / "tokenizer_config.json").unlink()
+    for name, content in (TIKTOKEN_FILES | (files or {})).items():
+        if content is not None:
+            (root / name).write_bytes(content)
     return root
 
 
@@ -107,11 +166,12 @@ def tokenizer_release(root):
     transformers tokenizer, whole, in tokenizer-compat/."""
     compat = root / "tokenizer-compat"
     compat.mkdir(parents=True)
-    (root / "tiktoken.model").write_bytes(TIKTOKEN)
+    for name, content in TIKTOKEN_FILES.items():
+        (root / name).write_bytes(content)
     (compat / "tokenizer.json").write_text('{"model": {}}')
     config = {"added_tokens_decoder": ADDED_TOKENS}
     (compat / "tokenizer_config.json").write_text(json.dumps(config))
-    (compat / "chat_template.jinja").write_text("{{ messages }}")
+    (compat / "chat_template.jinja").write_text(RELEASE_TEMPLATE)
     return root
 
 

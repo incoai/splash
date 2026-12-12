@@ -82,7 +82,7 @@ struct NativeArguments final {
   StreamedSetting pleMemory;
   StreamedSetting expertMemory;
   // --ple-file-cache on|off|auto (RuntimeResourcesConfig::pleFileCache).
-  model::TableFileCache pleFileCache = model::TableFileCache::Off;
+  model::TableFileCache pleFileCache = model::TableFileCache::Auto;
   // --sparse-kv-memory BYTES|auto: the target of a block-sparse target's hot
   // block cache; none, auto, its floor (RuntimeResourcesConfig::sparseKvMemory).
   std::optional<uint64_t> sparseKvMemory;

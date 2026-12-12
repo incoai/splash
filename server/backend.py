@@ -181,8 +181,9 @@ class Job:
     # The format a chat request's output is read in; None for a request
     # without a chat template.
     chat_format: ChatFormat | None = None
-    # A thinking request's budget of thinking tokens, its own or the server's;
-    # None for no cap. The engine is sent its share of the output
+    # The budget of thinking tokens, its own or the server's, of a request
+    # whose generation prompt opens its thinking or whose model opens it
+    # itself; None for no cap. The engine is sent its share of the output
     # (NativeBackend._thinking_budget).
     thinking_token_budget: int | None = None
     reasoning_tokens: int = 0

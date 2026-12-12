@@ -664,17 +664,17 @@ SERVE_OPTIONS = (
         "memory",
         dict(
             choices=("on", "off", "auto"),
-            default="off",
+            default="auto",
             help="read the streamed PLE table's rows through the macOS file "
             "cache, so that rows read before, by this server or an earlier "
             "one, are copies of their kept pages instead of SSD reads (three "
             "a row of an MLX checkpoint, one of a GGUF): on while macOS "
             "reports normal memory pressure; auto only an MLX checkpoint's "
             "table on a Mac of 48 GB or more, while its file cache is also "
-            "above its floor, and as off otherwise; the pages are outside "
-            "--max-memory, macOS takes them back as other file pages, and "
-            "they are dropped under memory pressure (default: off, every row "
-            "read uncached)",
+            "above its floor, and as off otherwise; off reads every row "
+            "uncached; the pages are outside --max-memory, macOS takes them "
+            "back as other file pages, and they are dropped under memory "
+            "pressure (default: auto)",
         ),
         engine=EngineArgument("--ple-file-cache"),
         needs="ple_table",

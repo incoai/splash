@@ -26,6 +26,7 @@ from dev.tests.installer_fixtures import (
     draft_dir,
     family_config,
     fixture,
+    mlx_shards,
     mlx_target,
     pins,
     prepared_towers,
@@ -78,6 +79,21 @@ class LocalModelTest(unittest.TestCase):
             patch = mock.patch(name, replacement)
             patch.start()
             self.addCleanup(patch.stop)
+        # The engine's model check reports the budget of the Mac it runs on,
+        # against which the installer tells a 16-bit target's weights
+        # (upstream.weights_note): these consoles are a 64 GB Mac's, whose GPU
+        # holds 49.5 GiB of a start, on any Mac and CI runner.
+        checked = upstream._model_check
+
+        def on_64_gb(*arguments):
+            result = checked(*arguments)
+            if "memory_budget_bytes" in result:
+                result["memory_budget_bytes"] = int(49.5 * 2**30)
+            return result
+
+        patch = mock.patch.object(upstream, "_model_check", on_64_gb)
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def prepare(self, target, draft=None, **options):
         with (
@@ -208,15 +224,19 @@ class LocalModelTest(unittest.TestCase):
 
     def test_without_a_draft_the_familys_is_taken_from_the_hub_cache(self):
         target = self.gguf(self.root / "model" / "model-Q4_K_M.gguf")
+        # Splash ships no hf command, so the remedy says where it comes from.
         remedy = (
-            f"run 'hf download {MOE.draft_repo}', or pass a local {MOE.name} "
-            "DFlash2 draft directory with --draft-model on the command line or draft= in Python"
+            f"run 'hf download {MOE.draft_repo}' (hf comes with 'pip install -U "
+            f"huggingface_hub'), or pass a local {MOE.name} DFlash2 draft directory "
+            "with --draft-model on the command line or draft= in Python"
         )
         with self.assertRaisesRegex(
             models.ModelError,
-            f"cannot resolve {MOE.draft_repo}: no draft was given, and preparing "
-            "local files asks no Hub; the Hub cache records no commit for the "
-            f"default branch; {remedy}",
+            re.escape(
+                f"cannot resolve {MOE.draft_repo}: no draft was given, and preparing "
+                "local files asks no Hub; the Hub cache records no commit for the "
+                f"default branch; {remedy}"
+            ),
         ):
             self.prepare(target)
         cached_snapshot(
@@ -247,7 +267,8 @@ class LocalModelTest(unittest.TestCase):
         missing = "f" * 40
         self.cache_main(MOE.draft_repo, missing)
         with self.assertRaisesRegex(
-            models.ModelError, f"the Hub cache has no snapshot of {missing}; {remedy}"
+            models.ModelError,
+            re.escape(f"the Hub cache has no snapshot of {missing}; {remedy}"),
         ):
             self.prepare(target)
 
@@ -279,6 +300,14 @@ class LocalModelTest(unittest.TestCase):
             (prepared / "tokenizer/config.json").readlink(), target / "config.json"
         )
         self.assertEqual(pins(self.cache), [RELEASE.revision])
+        # One that is not the release's is refused for that, before its draft
+        # is looked for: none is cached, and none given.
+        other = tiktoken_target(self.root / "other", DENSE, {"tiktoken.model": b"x"})
+        with self.assertRaisesRegex(
+            models.ModelError,
+            f"{other}'s tiktoken.model is not {RELEASE.repo}'s",
+        ):
+            self.prepare(other, language_only=True)
 
     def test_a_draft_the_family_named_before_stands_in_for_its_own(self):
         """Qwen4-35B-A3B's draft is incoai's; where the Hub cache lacks it,
@@ -313,8 +342,8 @@ class LocalModelTest(unittest.TestCase):
             self.assertEqual(
                 output.getvalue(),
                 f"Drafting with {former}@{'b' * 12}, Qwen4-35B-A3B's former draft: "
-                f"the Hub cache lacks its draft, {own}; run 'hf download {own}' to "
-                "draft with it.\n",
+                f"the Hub cache lacks its draft, {own}; run 'hf download {own}' (hf "
+                "comes with 'pip install -U huggingface_hub') to draft with it.\n",
             )
             self.assertEqual(
                 assembly.verify(prepared)["sources"]["draft"],
@@ -345,16 +374,10 @@ class LocalModelTest(unittest.TestCase):
         family = families.named("Inkling-2-Mini")
         shards = {
             "model.vision_tower.layers.0.lambda_1": "model-00001-of-00002.safetensors",
-            "model.language_model.embed_tokens.weight": "model-00001-of-00002.safetensors",
-            "lm_head.weight": "model-00002-of-00002.safetensors",
+            "model.llm.embed.weight": "model-00001-of-00002.safetensors",
         }
         target = mlx_target(self.root / "Inkling-2-Mini-4bit", family)
-        (target / "model.safetensors").unlink()
-        (target / "model.safetensors.index.json").write_text(
-            json.dumps({"weight_map": shards})
-        )
-        for name in set(shards.values()):
-            (target / name).write_text(name)
+        mlx_shards(target, family, shards, "model-00002-of-00002.safetensors")
         draft = draft_dir(self.root / "draft", family)
         prepared = self.prepare(target, draft)
         record = assembly.verify(prepared, full=True)
@@ -432,15 +455,11 @@ class LocalModelTest(unittest.TestCase):
         # The engine's own check (its vision-check) binds the tower's
         # tensors, of which this checkpoint holds one.
         family = families.named("Inkling-2-Mini")
-        shards = {
-            "model.vision_tower.embeddings.patch_embedding.weight": "vision.safetensors",
-            "model.language_model.embed_tokens.weight": "text.safetensors",
+        tower = {
+            "model.vision_tower.embeddings.patch_embedding.weight": "vision.safetensors"
         }
         target = mlx_target(self.root / "Inkling-2-Mini-4bit", family)
-        (target / "model.safetensors").unlink()
-        (target / "model.safetensors.index.json").write_text(
-            json.dumps({"weight_map": shards})
-        )
+        mlx_shards(target, family, tower, "text.safetensors")
         write_safetensors(
             target / "vision.safetensors",
             {
@@ -451,7 +470,6 @@ class LocalModelTest(unittest.TestCase):
                 )
             },
         )
-        (target / "text.safetensors").write_text("text")
         draft = draft_dir(self.root / "draft", family)
         with (
             mock.patch.object(upstream, "check_vision", CHECK_VISION),
@@ -498,12 +516,7 @@ class LocalModelTest(unittest.TestCase):
             "language_model.lm_head.weight": "model-00002-of-00002.safetensors",
         }
         target = mlx_target(self.root / "Qwen3.8-27B-4bit", DENSE)
-        (target / "model.safetensors").unlink()
-        (target / "model.safetensors.index.json").write_text(
-            json.dumps({"weight_map": shards})
-        )
-        for name in set(shards.values()):
-            (target / name).write_text(name)
+        mlx_shards(target, DENSE, shards, "model-00002-of-00002.safetensors")
         draft = draft_dir(self.root / "draft", DENSE)
         with self.assertRaisesRegex(
             models.ModelError,

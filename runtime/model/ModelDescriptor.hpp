@@ -2,6 +2,7 @@
 
 #include "DFlashDraft.hpp"
 #include "Flint.hpp"
+#include "GgufImage.hpp"
 #include "Inkling2Loop.hpp"
 #include "Model.hpp"
 #include "Qwen3_6Moe.hpp"
@@ -59,6 +60,8 @@ struct ModelDescriptor final {
   // Container selection belongs to loading; runtime dispatch follows each weight.
   TargetSource targetSource{};
   VisionSource visionSource{};
+  // Integer group boundaries and zero conventions are not determined by tensor shapes.
+  std::vector<gguf::IntegerScheme> integerSchemes;
   // The SHA-256 of the record that names the digest of every source file,
   // an assembly's model.json, which the installer verifies at every start
   // (inspectModelRoot): what every image is written from
@@ -153,24 +156,23 @@ struct FamilyFacts final {
 // inspectModelRoot holds its assembly to: config, the target's config.json
 // or the one the installer derives from its GGUF; targetFormat and
 // visionFormat, the source formats its record names (mlx-affine or gguf;
-// none, safetensors or gguf); ggufHeaders, the directory of a GGUF target's
-// headers as the installer read them (its one file's, or each split part's
-// under the part's name), from which it plans the target as every start
-// plans the GGUF (gguf::planImages); and draft, once chosen, the DFlash2
-// draft's config.json. The installer runs it before any weight download
+// none, safetensors or gguf); and draft, once chosen, the DFlash2 draft's
+// config.json. The installer runs it before any weight download
 // (the engine's model-check command). targetHeaders is the directory of the
-// target's files or their headers: a GGUF's, which it needs, or a
-// checkpoint's shards, which the installer gives it once it has them. With them it sets
-// *quantizableWeights to whether --weights auto loads any of the target's
-// tensors in another format than --weights original does (gguf::imageFormats
-// of its two plans), which the app offers the option by; it leaves it unset
-// for a checkpoint without them, or one whose headers do not plan.
+// target's files or their headers as the installer read them: a GGUF's (its
+// one file's, or each split part's under the part's name), which it needs, or
+// a safetensors checkpoint's shards'. It plans the target from them as every
+// start plans it (gguf::planImages, safetensorsTargetPlan), without the
+// values a start reads (SafetensorsCheckpoint::holdsValues), and refuses what
+// a start would. With them it sets *weights to the target's weights under
+// the two --weights modes (gguf::weightModes); it leaves it unset for a
+// checkpoint without them.
 [[nodiscard]] std::string_view
 inspectSourceConfiguration(std::string_view targetFormat, std::string_view visionFormat,
                            const std::filesystem::path &config,
                            const std::optional<std::filesystem::path> &targetHeaders,
                            const std::optional<std::filesystem::path> &draft,
-                           std::optional<bool> *quantizableWeights = nullptr);
+                           std::optional<gguf::WeightModes> *weights = nullptr);
 
 // Prepares once the image of the vision tower that an upstream model's
 // configuration describes (inspectSourceConfiguration's arguments but the

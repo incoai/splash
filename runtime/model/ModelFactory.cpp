@@ -114,8 +114,8 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
                                            backend.capabilities().physicalMemoryBytes);
         switch (descriptor.targetSource) {
         case TargetSource::Safetensors: {
-          SafetensorsTargetLoader loader(backend, images, directory, safetensorsTargetPlan(layout), table, experts,
-                                         options.weights);
+          const auto plan = safetensorsTargetPlan(layout, descriptor.integerSchemes);
+          SafetensorsTargetLoader loader(backend, images, directory, plan, table, experts, options.weights);
           return readTarget(backend, images, descriptor, layout, std::ref(loader));
         }
         case TargetSource::Gguf: {

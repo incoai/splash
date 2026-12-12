@@ -184,7 +184,7 @@ OPTIONS = {
     ),
     "--ple-file-cache": values(
         "--ple-file-cache",
-        {"off": "off", "on": "on", "auto": "auto"},
+        {"auto": "auto", "on": "on", "off": "off"},
         ("", "AUTO", "ON", "true"),
     ),
     "--expert-memory": values(

@@ -13,7 +13,11 @@ make -j4
 ([MLX targets](models.md#mlx-targets)) such as `mlx-community/Qwen3.8-27B-4bit`, an NVFP4
 repository of Model Optimizer ([Model Optimizer targets](models.md#model-optimizer-targets))
 or compressed-tensors ([Compressed-tensors targets](models.md#compressed-tensors-targets))
-such as `nvidia/Qwen3.8-27B-NVFP4` or `unsloth/Qwen3.8-27B-NVFP4`, or a GGUF
+such as `nvidia/Qwen3.8-27B-NVFP4` or `unsloth/Qwen3.8-27B-NVFP4`, a fine-grained
+FP8 repository ([Fine-grained FP8 targets](models.md#fine-grained-fp8-targets))
+such as `Qwen/Qwen3.8-27B-FP8`, an integer repository of GPTQ, AWQ, AutoRound
+or compressed-tensors ([Integer targets](models.md#integer-targets)) such as
+`RedHatAI/Qwen3.8-27B-INT4` or `cyankiwi/Qwen3.8-27B-AWQ-INT4`, or a GGUF
 repository and variant, `OWNER/REPO:VARIANT`, such as
 `unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M`.
 Splash identifies the model from its own metadata and pairs the DFlash2 draft
@@ -206,12 +210,12 @@ paths for `--model-dir`, `--draft-model` and `--mmproj`.
 | `--no-webui` | Off | Disable the chat page. |
 | `--max-memory` | Auto | Set the ceiling on Metal allocations in place of the automatic one, e.g. `28G`, up to the GPU's recommended working set less a margin; not combined process RSS. See [memory and context](#memory-and-context). |
 | `--max-context` | Auto | Set the context limit, e.g. `100K` or `1M` (K = 1024 tokens, M = 1,000,000), up to the model's limit; past the 256K native window a model with YaRN turns it on. See [memory and context](#memory-and-context). |
-| `--weights` | `original` | How a model's weights load: `original`, the default, every weight as the model's files store it; `auto` its BF16 and F16 projections, routed experts and output head in the form the engine picks, which is Q8_0, the reference GGUF quantization of their values, in about half the memory and of the bytes each decode step reads (Inkling-2-Mini's release: 0.98 GiB less weights, a one-lane decode cycle 45.1 ms against 52.6 on a 16-core M5 Pro). Against 1.7.3, the default newly keeps a checkpoint's 16-bit projections as stored, which 1.7.3 loaded as Q8_0, and loads a GGUF's as 1.7.3 did; `auto` loads a checkpoint's (MLX, Model Optimizer, compressed-tensors, Inkling 2's release) and Flash-Next's hyper-connection projections as 1.7.3 did, and a GGUF's other 16-bit projections and heads, which 1.7.3 kept as stored, as Q8_0 too (Unsloth's UD-Q8_K_XL attention projections and heads, a Flash-Next GGUF's BF16 PLE projections). Routed experts whose values MXFP8 holds exactly load as MXFP8, and every quantized weight, router, gate, norm and token table as stored, under either; a model without 16-bit projections, as most quants are, loads the same weights under both. The start's `Runtime precision` line names the mode (`--activations`, below), and the two modes of such a model keep apart [persistent caches](#persistent-cache). The desktop app shows the option only for an installed model that has such weights, as its installation recorded (`quantizable_weights` in its `model.json`: whether the engine plans any of its tensors, a GGUF's or a checkpoint's, in another form under `auto`); the app gives a model installed before 1.7.4 that record as it launches, and a start gives it to the model it starts. See [16-bit weights](models.md#16-bit-weights). |
+| `--weights` | `original` | How a model's weights load: `original`, the default, every weight as the model's files store it; `auto` its BF16 and F16 projections, routed experts and output head in the form the engine picks, which is Q8_0, the reference GGUF quantization of their values, in about half the memory and of the bytes each decode step reads (Inkling-2-Mini's release: 0.98 GiB less weights, a one-lane decode cycle 45.1 ms against 52.6 on a 16-core M5 Pro). Against 1.7.3, the default newly keeps a checkpoint's 16-bit projections as stored, which 1.7.3 loaded as Q8_0, and loads a GGUF's as 1.7.3 did; `auto` loads a checkpoint's (MLX, Model Optimizer, compressed-tensors, Inkling 2's release) and Flash-Next's hyper-connection projections as 1.7.3 did, and a GGUF's other 16-bit projections and heads, which 1.7.3 kept as stored, as Q8_0 too (Unsloth's UD-Q8_K_XL attention projections and heads, a Flash-Next GGUF's BF16 PLE projections). Routed experts whose values MXFP8 holds exactly load as MXFP8, and every quantized weight, router, gate, norm and token table as stored, under either; a model without 16-bit projections, as most quants are, loads the same weights under both. The start's `Runtime precision` line names the mode (`--activations`, below), and the two modes of such a model keep apart [persistent caches](#persistent-cache). The desktop app shows the option only for an installed model that has such weights, as its installation recorded (`quantizable_weights` in its `model.json`: whether the engine plans any of its tensors, a GGUF's or a checkpoint's, in another form under `auto`); the app gives a model installed before 1.7.4 that record as it launches, and a start gives it to the model it starts. A model whose weights take more than the Mac's memory as stored and fit it under `auto`, such as a 35B-A3B's BF16 variant on a 64 GB Mac, is told so as it installs, before any download. See [16-bit weights](models.md#16-bit-weights). |
 | `--kv-format` | `int8` | Target KV storage: `int8`, `bf16`, or for Qwen4-35B-A3B `nvfp4`. See [KV cache precision](#kv-cache-precision). |
 | `--state-format` | `fp32` | Recurrent state storage: `fp32` or `bf16`. See [state precision](#state-precision). |
 | `--cached-states` | `int8` | Cached recurrent state storage: `int8` codes, or `exact`, in `--state-format`'s precision. See [state precision](#state-precision). |
 | `--ple-memory` | Auto | Qwen3.8-Flash-Next and Qwen4-35B-A3B: read the PLE n-gram table from the SSD through a host row cache of this size, e.g. `2G`; `off` loads the whole table, 28.8 GB of Flash-Next's IQ4_NL GGUF and 11.5 GB of Qwen4-35B-A3B's. Auto streams it through a cache of at most the rows of a 128K-token prompt, less where memory is short. See [PLE table streaming](#ple-table-streaming). |
-| `--ple-file-cache` | `off` | A streamed PLE table (Qwen3.8-Flash-Next, Qwen4-35B-A3B), MLX or GGUF: `on` reads its rows through the macOS file cache while macOS reports normal memory pressure, `auto` only an MLX checkpoint's table on a Mac of 48 GB or more, while its file cache is also above its floor, and as `off` otherwise, so that a row read before, by this server or an earlier one, is a copy of its kept pages instead of SSD reads (three a row of an MLX checkpoint, one of a GGUF); the pages are outside `--max-memory`, macOS takes them back as other file pages, and they are dropped under memory pressure. `off` reads every row uncached. See [PLE table streaming](#ple-table-streaming). |
+| `--ple-file-cache` | `auto` | A streamed PLE table (Qwen3.8-Flash-Next, Qwen4-35B-A3B), MLX or GGUF: `on` reads its rows through the macOS file cache while macOS reports normal memory pressure, `auto` only an MLX checkpoint's table on a Mac of 48 GB or more, while its file cache is also above its floor, and as `off` otherwise, so that a row read before, by this server or an earlier one, is a copy of its kept pages instead of SSD reads (three a row of an MLX checkpoint, one of a GGUF); the pages are outside `--max-memory`, macOS takes them back as other file pages, and they are dropped under memory pressure. `off` reads every row uncached. See [PLE table streaming](#ple-table-streaming). |
 | `--expert-memory` | Auto | MoE targets: the memory routed experts keep, e.g. `16G`; they stream through a store of exactly this size, which neither grows nor gives memory back, and read the other experts from the SSD when a step routes them; a size that holds every expert, or `off`, loads them all. Auto loads them all where memory holds them, else gives them what the context leaves, given back down to their floor while requests need it. See [streamed experts](#streamed-experts). |
 | `--sparse-kv-memory` | Auto | Qwen3.8-Flash-Next and Qwen4-35B-A3B: memory for the KV blocks read back from the SSD for requests whose KV is there, e.g. `1200M`; never below its floor; auto takes the memory the history staging already sets aside. See [KV on the SSD](#kv-on-the-ssd). |
 | `--idle-release` | `10m` | Time without a request before the engine unwires its memory and frees the weights and the prefix cache's memory, writing the cache to the SSD cache first; the next request restores the weights and reads back what it reuses. Without the SSD cache, or where it takes no more writes, the cache is dropped and the next turn prefills it again. `off` keeps all of it, though `POST /v1/memory/release` still frees the weights and the cache. See [weight loading](internals.md#weight-loading). |
@@ -546,9 +550,10 @@ memory requirements also include the cache and Metal staging buffers. The
 rows each command gathers are read through a host cache with a SIZE-byte
 cache and working-memory reservation, auto's share of the budget: at most
 the rows of every id a 128K-token prompt stages, 2M rows, 237 MiB with
-IQ4_NL's 90-byte rows. A BF16 or F16 table streams as stored, 320 bytes a
-row (the gather rounds F16 values to bf16), so auto, which reserves rows by
-count, reserves about 1.9 times the bytes of a Q8_0 table. The cache hits only rows read before, and a request
+Flash-Next's 90-byte IQ4_NL rows. A BF16 or F16 table streams as stored,
+320 bytes a row on Flash-Next and 256 on Qwen4-35B-A3B (the gather rounds F16
+values to bf16), so auto, which reserves rows by count, reserves about 1.9
+times the bytes of a Q8_0 table. The cache hits only rows read before, and a request
 reads few distinct rows (a 128K-token prompt about 1.1M): caches from
 256 MiB, which no run filled, to 2 GiB hit as often, while each GiB more of
 the expert store makes a 24 GB Mac decode 11-23% faster, so the experts take
@@ -597,11 +602,13 @@ size with a warning.
   0.25-0.32 million uncached, with the floor test letting the reads through.
   On a 48 GB M5 Pro the same sessions compressed 0.23-0.71 million pages
   against 0.09-0.10 million uncached and took no clearly less time a step,
-  where a server started for each request took 2-3% less; so `off` stays
-  the default. Once macOS reports pressure (warning or critical) the table's
-  kept pages are dropped, once as it starts (`CachedSpans`,
-  `runtime/model/WeightSource.hpp`). Off, the default, rows read uncached and
-  nothing is dropped. Either way the bytes read are the same, and the gather
+  where a server started for each request took 2-3% less, and under macOS's
+  warning and critical memory pressure its outputs were those it gave at
+  normal pressure; so `auto` is the default. Once macOS reports pressure
+  (warning or critical) the table's kept pages are dropped, once as it starts
+  (`CachedSpans`, `runtime/model/WeightSource.hpp`), and rows read as before
+  once it reports normal pressure again. Off, rows read uncached and nothing
+  is dropped. Either way the bytes read are the same, and the gather
   then reads the rows with the table's own kernel, so a row's values are
   computed exactly as from the table.
 - A prefill knows its rows on the CPU and stages them before its command is
@@ -705,7 +712,8 @@ off` loads every expert, as a SIZE that holds them all does.
   them: each projection's codes, scales and biases, nine ranges an expert,
   and the repack kernel builds the slot's planes from them, bitwise those of
   the expert loaded whole. Experts a checkpoint stores otherwise (NVFP4 or FP8
-  with a tensor scale, rows the image permutes) are built on the CPU. At the
+  with a tensor scale, FP8 with block scales, rows the image permutes) are
+  built on the CPU. At the
   engine's 32 readers an SSD reads these ranges by their bytes: one range an
   expert reads within 3-12% of nine on a 48 GB M5 Pro and a 24 GB M6, so an
   MLX target streams at its experts' bytes, 3.1 MB an expert for

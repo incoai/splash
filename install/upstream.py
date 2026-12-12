@@ -22,6 +22,7 @@ import json
 import os
 import re
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -48,11 +49,18 @@ TOKENIZER_COMPAT = "tokenizer-compat/"
 # the transformers tokenizer (ModelFamily.tokenizer_release,
 # borrowed_tokenizer).
 TIKTOKEN_MODEL = "tiktoken.model"
+# The chat template among TOKENIZER_FILES, which a target that keeps only a
+# tiktoken tokenizer may hold beside it (borrowed_tokenizer).
+CHAT_TEMPLATE = "chat_template.jinja"
 # The name prefixes of a safetensors checkpoint's vision tower tensors: MLX's,
 # transformers' (as NVIDIA's Model Optimizer keeps them, and Inkling 2's
-# release its own), and transformers' Inkling 2 (as its MLX conversions keep
-# them).
-VISION_TOWER = ("vision_tower.", "model.visual.", "model.vision_tower.")
+# release its own), transformers' Inkling 2 (as its MLX conversions keep
+# them), and MLX-LM's (as ukisai/Swift-1.5-4bit-MLX keeps its quantized one).
+VISION_TOWER = ("vision_tower.", "model.visual.", "model.vision_tower.", "visual.")
+# The tensors a quantized module keeps beside its packed weight, MLX's and
+# Model Optimizer's, which no vision tower the engine prepares holds
+# (VisionLoader.cpp bindCheckpoint).
+QUANTIZED_SCALES = (".scales", ".weight_scale")
 # Where an MLX repository keeps its image processor's configuration: a file of
 # its own, or the image_processor object of processor_config.json, where newer
 # Transformers releases save it.
@@ -81,9 +89,10 @@ class Target:
     # The configuration the engine reads, the assembly's config.json: the MLX
     # repository's, or the one derived from the GGUF's metadata.
     config: Path
-    # The directory of a GGUF's headers, which the engine plans the target
-    # from as it plans the GGUF at every start (check_model); None for MLX.
-    gguf_headers: Path | None
+    # The directory of the target's headers, a GGUF's or a safetensors
+    # checkpoint's shards', which the engine plans the target from as every
+    # start plans it (check_model).
+    headers: Path
     # The family the engine finds the configuration to describe.
     family: families.ModelFamily
     # Assembly path -> repository file, for every path a repository file
@@ -553,23 +562,76 @@ def read_projector(repo, name):
     return header, precision, f"{architecture}: {', '.join(sorted(types))}"
 
 
-def check_model(target_format, vision_format, config, *, gguf_headers=None, draft=None):
+def _model_check(target_format, vision_format, config, headers, draft):
+    """The engine's answer of check_model's check, of a known family."""
+    arguments = ["model-check", target_format, vision_format, str(config)]
+    if headers is not None:
+        arguments.append(str(headers))
+    if draft is not None:
+        arguments.append(str(draft))
+    checked = json.loads(models.run_engine(arguments, "model check"))
+    if families.named(name := checked["family"]) is None:
+        raise models.ModelError(f"no DFlash2 draft is known for the {name} family")
+    return checked
+
+
+def check_model(target_format, vision_format, config, *, headers=None, draft=None):
     """The family the engine finds a model's configuration to describe, by
     the rules it holds the model's assembly to at every start (its
     model-check command): config, the target's configuration, with the
-    source formats the record names; gguf_headers, the directory of a GGUF
-    target's headers (gguf_target), each tensor of which it plans as it
-    loads it; and draft, its draft's config.json once chosen. A ModelError
-    gives the engine's reason when it refuses them."""
-    arguments = ["model-check", target_format, vision_format, str(config)]
-    if gguf_headers is not None:
-        arguments.append(str(gguf_headers))
-    if draft is not None:
-        arguments.append(str(draft))
-    name = json.loads(models.run_engine(arguments, "model check"))["family"]
-    if (family := families.named(name)) is None:
-        raise models.ModelError(f"no DFlash2 draft is known for the {name} family")
-    return family
+    source formats the record names; headers, the directory of the target's
+    headers (a GGUF's, gguf_target, or its shards', safetensors_headers),
+    each tensor of which it plans as it loads it; and draft, its draft's
+    config.json once chosen. A ModelError gives the engine's reason when it
+    refuses them."""
+    checked = _model_check(target_format, vision_format, config, headers, draft)
+    return families.named(checked["family"])
+
+
+def check_headers(target_format, config, headers):
+    """check_model of a target and the directory of its headers, before any
+    download, having said what its weights take where --weights changes how
+    they load (weights_note)."""
+    checked = _model_check(target_format, "none", config, headers, None)
+    if note := weights_note(checked):
+        print(note, flush=True)
+    return families.named(checked["family"])
+
+
+def weights_note(checked):
+    """What a target's weights take under each --weights, as the engine's
+    model check of its headers planned them (checked: its weight_bytes),
+    said where they take more as stored than this Mac's GPU holds of a start
+    (its memory_budget_bytes, the engine's automatic budget) and less under
+    --weights auto, which loads its BF16 and F16 projections, experts and
+    head as Q8_0 (quantizable_weights): where auto's fit that budget, the
+    option that loads them; where they take more than it either way, that a
+    MoE model's routed experts stream from the SSD and a dense model does not
+    load; else None, as for every target that fits as stored."""
+    sizes, budget = checked.get("weight_bytes"), checked.get("memory_budget_bytes")
+    if not checked.get("quantizable_weights") or not sizes or not budget:
+        return None
+    stored, quantized = sizes["original"], sizes["auto"]
+    if stored <= budget:
+        return None
+    # In GiB, as a Mac's memory is sold.
+    taken = (
+        f"Its weights take {stored / 2**30:.1f} GiB as stored (--weights "
+        f"original, the default) and {quantized / 2**30:.1f} GiB under --weights "
+        "auto, which loads its BF16 and F16 projections, experts and head as "
+        f"Q8_0; this Mac's GPU holds at most {budget / 2**30:.1f} GiB of a start"
+    )
+    if quantized <= budget:
+        return (
+            f"{taken}: start it with --weights auto (Weights: Auto in the app), "
+            "or as stored a MoE model's routed experts stream from the SSD and a "
+            "dense model does not load."
+        )
+    return (
+        f"{taken}, less than its weights take either way: a MoE model's routed "
+        "experts stream from the SSD under either, and a dense model does not "
+        "load."
+    )
 
 
 def inspect_target(repo, variant, language_only, scratch):
@@ -590,7 +652,7 @@ def inspect_target(repo, variant, language_only, scratch):
             n.endswith(".safetensors") for n in repo.files
         ):
             return _gguf_target(repo, variant, text_only, into)
-        return mlx_target(repo, text_only)
+        return mlx_target(repo, text_only, into)
 
     try:
         return with_text_fallback(inspect, language_only)
@@ -708,21 +770,17 @@ def gguf_target(repo, names, scratch, *, projector=None):
     target.mkdir()
     # The first part's metadata describes the model. Of a later part's
     # metadata the engine decodes split.no alone, which its model check
-    # finds in the header written here, and the inspection decodes none.
-    # Once a later part's header is written, all that is kept of the part is
-    # how many values its float and its quantized tensors hold
-    # (tensor_values).
-    first, counts = None, []
+    # finds in the header written here, and the inspection decodes none:
+    # nothing of a later part is kept once its header is written.
+    first = None
     for link, part in zip(linked, names, strict=True):
         with repo.open(part) as stream:
             header = gguf.Metadata(stream, tensors=True, values=first is None)
         (target / link).write_bytes(header.raw)
         first = first or header
-        counts.append(gguf.tensor_values(header))
     config = scratch / "config.json"
     config.write_bytes(models.json_bytes(gguf.model_config(first)))
-    gguf.require_quantized(counts)
-    family = check_model("gguf", "none", config, gguf_headers=target)
+    family = check_headers("gguf", config, target)
     vision_format = "none"
     if projector is not None and family.vision:
         name, vision_header = projector(repo, family)
@@ -735,7 +793,7 @@ def gguf_target(repo, names, scratch, *, projector=None):
         # The engine's refusal refuses the projector; an engine that cannot
         # run the check fails the inspection, as check_vision's does.
         try:
-            check_model("gguf", "gguf", config, gguf_headers=target)
+            check_model("gguf", "gguf", config, headers=target)
         except models.EngineRefusal as error:
             raise models.VisionError(f"vision projector {name}: {error}") from None
         files[assembly.GGUF_VISION] = name
@@ -743,14 +801,17 @@ def gguf_target(repo, names, scratch, *, projector=None):
     return Target("gguf", vision_format, config, target, family, files)
 
 
-def mlx_target(repo, language_only):
+def mlx_target(repo, language_only, scratch):
     """The MLX target in repo, which serves images unless language_only or
     its family has no vision tower (family.vision), as _gguf_target's. Its
     tokenizer files are all its root's or, where only TOKENIZER_COMPAT holds
     a tokenizer.json, all that directory's: one tokenizer's files. One that
     holds neither but a tiktoken tokenizer (TIKTOKEN_MODEL) is served its
-    family's release's (Target.tokenizer), and refused for a family without
-    one."""
+    family's release's (Target.tokenizer), but for a chat template of its
+    own, and refused for a family without one. Once its configuration
+    passed, its shards' headers are written into a directory of scratch, and
+    the engine plans the target from them as every start plans its
+    checkpoint, before any download."""
     compat = TOKENIZER_COMPAT + "tokenizer.json" in repo.files
     tokenizer = (
         TOKENIZER_COMPAT if compat and "tokenizer.json" not in repo.files else ""
@@ -786,6 +847,12 @@ def mlx_target(repo, language_only):
             f"({TIKTOKEN_MODEL}), which Splash does not load, and no tokenizer.json "
             f"at its root or in {TOKENIZER_COMPAT}"
         )
+    # The target's shards: those holding a tensor other than the tower's. A
+    # tower in a shard of its own is not the target's (an OptiQ checkpoint
+    # keeps it in a subdirectory).
+    shards = _weight_files(repo, exclude=VISION_TOWER)
+    headers = safetensors_headers(repo, shards, scratch)
+    check_headers("mlx-affine", config, headers)
     # Serving text only drops the processor requirement and no other; so does
     # a family without a vision tower, which serves text only.
     vision = not language_only and family.vision
@@ -793,16 +860,13 @@ def mlx_target(repo, language_only):
         # A checkpoint that lacks only the processor can serve text.
         refuse(models.VisionError, [" or ".join(PROCESSOR_FILES)])
     files = {path: "config.json" for path in ("config.json", "tokenizer/config.json")}
-    if not tiktoken:
-        files |= {
-            "tokenizer/" + n: tokenizer + n
-            for n in TOKENIZER_FILES
-            if tokenizer + n in repo.files
-        }
-    # The target's shards: those holding a tensor other than the tower's. A
-    # tower in a shard of its own is not the target's (an OptiQ checkpoint
-    # keeps it in a subdirectory).
-    files |= {"target/" + n: n for n in _weight_files(repo, exclude=VISION_TOWER)}
+    # A tiktoken tokenizer's chat template, where it keeps one beside it,
+    # renders its chats over its release's (borrowed_tokenizer).
+    names = (CHAT_TEMPLATE,) if tiktoken else TOKENIZER_FILES
+    files |= {
+        "tokenizer/" + n: tokenizer + n for n in names if tokenizer + n in repo.files
+    }
+    files |= {"target/" + n: n for n in shards}
     vision_format = "none"
     if vision:
         # The text passed, so a refusal of the tower's processor, shards or
@@ -810,10 +874,16 @@ def mlx_target(repo, language_only):
         try:
             _validate_processor(_image_processor(repo, family), family)
             shards = _weight_files(repo, VISION_TOWER)
+            quantized = shards and _quantized_tensor(repo, VISION_TOWER)
         except models.ModelError as error:
             raise models.VisionError(str(error)) from None
         if not shards:
             raise models.VisionError(f"{repo.name} has no vision tower")
+        if quantized:
+            raise models.VisionError(
+                f"{repo.name}'s vision tower is quantized ({quantized}): quantized "
+                "vision towers are not supported"
+            )
         vision_format = "safetensors"
         try:
             check_model("mlx-affine", vision_format, config)
@@ -824,7 +894,7 @@ def mlx_target(repo, language_only):
         "mlx-affine",
         vision_format,
         config,
-        None,
+        headers,
         family,
         files,
         tokenizer=family.tokenizer_release if tiktoken else None,
@@ -834,30 +904,39 @@ def mlx_target(repo, language_only):
 def borrowed_tokenizer(repo, release, resolve):
     """(release's repository, its tokenizer files by assembly path) for the
     MLX target in repo that holds only a tiktoken tokenizer
-    (Target.tokenizer): repo's TIKTOKEN_MODEL must be release's, byte for
-    byte (TokenizerRelease.tiktoken_sha256), and its tokenizer_config.json
-    must add the tokens release's does, before release's repository is
-    resolved, resolve(), and its tokenizer files downloaded
-    (release_tokenizer). A ModelError refuses any other."""
-    own = repo.download({TIKTOKEN_MODEL, "tokenizer_config.json"})
+    (Target.tokenizer): each file of release's tiktoken tokenizer
+    (TokenizerRelease.files) must be repo's too, byte for byte, before
+    release's repository is resolved, resolve(), and its tokenizer files
+    downloaded (release_tokenizer). A ModelError refuses any other. A chat
+    template repo keeps of its own renders its chats instead (mlx_target),
+    which is said where it is not release's."""
+    pinned = dict(release.files)
     unserved = (
         f"; Splash does not load a tiktoken tokenizer, and {repo.name} holds no "
         f"tokenizer.json at its root or in {TOKENIZER_COMPAT}"
     )
-    if models.sha256(own[TIKTOKEN_MODEL]) != release.tiktoken_sha256:
+    if missing := sorted(set(pinned) - repo.files):
         raise models.ModelError(
-            f"{repo.name}'s {TIKTOKEN_MODEL} is not {release.repo}'s, whose "
+            f"{repo.name} holds no {', '.join(missing)} of {release.repo}'s "
+            "tiktoken tokenizer" + unserved
+        )
+    own = repo.download(set(pinned) | ({CHAT_TEMPLATE} & repo.files))
+    if changed := sorted(n for n in pinned if models.sha256(own[n]) != pinned[n]):
+        raise models.ModelError(
+            f"{repo.name}'s {', '.join(changed)} "
+            f"{'is' if len(changed) == 1 else 'are'} not {release.repo}'s, whose "
             f"{TOKENIZER_COMPAT} tokenizer serves only its own" + unserved
         )
     source = resolve()
     files = release_tokenizer(source)
-    added = "added_tokens_decoder"
-    if models.read_json(own["tokenizer_config.json"]).get(added) != models.read_json(
-        files["tokenizer/tokenizer_config.json"]
-    ).get(added):
-        raise models.ModelError(
-            f"{repo.name}'s tokenizer_config.json adds other tokens than "
-            f"{release.repo}'s {TOKENIZER_COMPAT} tokenizer" + unserved
+    released = files.get("tokenizer/" + CHAT_TEMPLATE)
+    if CHAT_TEMPLATE in own and (
+        released is None or own[CHAT_TEMPLATE].read_bytes() != released.read_bytes()
+    ):
+        print(
+            f"{repo.name} renders chats with its own {CHAT_TEMPLATE}, not "
+            f"{release.repo}'s.",
+            flush=True,
         )
     return source, files
 
@@ -902,6 +981,21 @@ def _image_processor(repo, family):
     return config
 
 
+def _quantized_tensor(repo, prefix):
+    """The first tensor of the checkpoint's whose name starts with prefix
+    that holds a quantized module's scales (QUANTIZED_SCALES), or None: from
+    its shard index, or a single file's header, without a download."""
+    if "model.safetensors.index.json" in repo.files:
+        index = models.read_json(repo.file("model.safetensors.index.json"))
+        tensors = index["weight_map"]
+    else:
+        tensors = _safetensors_tensors(repo, "model.safetensors")
+    return min(
+        (t for t in tensors if t.startswith(prefix) and t.endswith(QUANTIZED_SCALES)),
+        default=None,
+    )
+
+
 def _weight_files(repo, prefix="", exclude=None):
     """The checkpoint's shards holding a tensor whose name starts with prefix,
     and not with exclude (each a string or a tuple of them). exclude filters
@@ -939,23 +1033,53 @@ def _weight_files(repo, prefix="", exclude=None):
     return names
 
 
-def _safetensors_tensors(repo, name):
-    """The tensor names in a safetensors file's header: its length (8 bytes,
-    little-endian), then a JSON object, read on demand, without a download."""
-    with repo.open(name) as stream:
-        size = int.from_bytes(stream.read(8), "little")
+def _safetensors_header(repo, name):
+    """A safetensors file's header, read on demand, without a download: its
+    bytes, its length (8 bytes, little-endian) and the JSON object after it,
+    and that object. A header is tens of kilobytes, which one range request
+    of its length and 64 KiB more reads, and a second the rest of a longer
+    one."""
+    with repo.open(name, block_size=1 << 16) as stream:
+        prefix = stream.read(8)
+        size = int.from_bytes(prefix, "little")
         # The native checkpoint reader's bound on one header, the safetensors
         # format's own.
-        if not 2 <= size <= 100_000_000:
+        if len(prefix) != 8 or not 2 <= size <= 100_000_000:
             raise models.ModelError(f"invalid safetensors header in {name}")
+        text = stream.read(size)
         try:
-            header = json.loads(stream.read(size))
+            header = json.loads(text)
         except (ValueError, RecursionError) as error:
             # Not UTF-8 or not JSON, or past the reader's bounds (read_json).
             raise models.ModelError(f"invalid safetensors header in {name}") from error
-    if not isinstance(header, dict):
+    if len(text) != size or not isinstance(header, dict):
         raise models.ModelError(f"invalid safetensors header in {name}")
-    return set(header) - {"__metadata__"}
+    return prefix + text, header
+
+
+def _safetensors_tensors(repo, name):
+    """The tensor names in a safetensors file's header (_safetensors_header)."""
+    return set(_safetensors_header(repo, name)[1]) - {"__metadata__"}
+
+
+# The shards' headers safetensors_headers reads at once.
+HEADER_READERS = 8
+
+
+def safetensors_headers(repo, shards, scratch):
+    """A new directory of scratch holding each of the shards of repo's
+    checkpoint as its header alone (_safetensors_header), under its name:
+    what the engine's model check plans the target from before any download,
+    as it plans a GGUF from its headers (check_model)."""
+    directory = Path(tempfile.mkdtemp(prefix="headers-", dir=scratch))
+    names = sorted(shards)
+    # The Hub answers a few range requests at once as fast as one.
+    with ThreadPoolExecutor(HEADER_READERS) as pool:
+        for name, (header, _) in zip(
+            names, pool.map(lambda n: _safetensors_header(repo, n), names)
+        ):
+            (directory / name).write_bytes(header)
+    return directory
 
 
 def _validate_processor(config, family):
@@ -1370,6 +1494,12 @@ def _install(
         if language_only is None:
             language_only = selection.language_only
         target = inspect_target(repo, selection.variant, language_only, Path(scratch))
+        # A tokenizer its release serves is checked before the draft is.
+        tokenizer, borrowed = None, {}
+        if target.tokenizer is not None:
+            tokenizer, borrowed = _tokenizer(
+                target.tokenizer, repo, installed, selection
+            )
         if draft is None:
             draft = _resolve_draft(target.family, selection, installed, repo)
         # The target's files download after the draft's, which makes room for
@@ -1378,12 +1508,7 @@ def _install(
         names = set(target.files.values())
         following = sum(size for size, _ in repo.missing(names))
         draft, files = _draft(target, installed, draft, following)
-        tokenizer = None
-        if target.tokenizer is not None:
-            tokenizer, borrowed = _tokenizer(
-                target.tokenizer, repo, installed, selection
-            )
-            files |= borrowed
+        files |= borrowed
         vision = "disabled" if target.vision_format == "none" else "enabled"
         if target.vision_note:
             vision += f" ({target.vision_note})"
@@ -1891,7 +2016,7 @@ def draft_files(repo, target, following=0):
             target.format,
             target.vision_format,
             target.config,
-            gguf_headers=target.gguf_headers,
+            headers=target.headers,
             draft=config,
         )
     except models.ModelError as error:

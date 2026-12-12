@@ -52,7 +52,7 @@ using TargetWeights =
 // SparseRowStoreOptions::fileCache, --ple-file-cache).
 struct ModelLoadOptions final {
   uint64_t streamedTableBytes = 0;
-  TableFileCache tableFileCache = TableFileCache::Off;
+  TableFileCache tableFileCache = TableFileCache::Auto;
   uint64_t expertMemoryBytes = 0;
   uint64_t expertFloorBytes = 0;
   double expertFloorShare = kExpertFloorShare;

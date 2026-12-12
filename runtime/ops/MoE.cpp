@@ -347,9 +347,9 @@ void addCombine(metal::CommandGraph &graph, const MoeBuffers &buffers, const Moe
         *convolution);
     return;
   }
-  // From 64 rows (a prefill chunk) one simdgroup per 256 values of a row
-  // reads 16 bytes a thread and keeps every core busy; a decode step's 8 to
-  // 32 rows leave too few simdgroups, and moe_combine stays faster there.
+  // From 64 rows (a prefill chunk, or a decode step of four lanes' 16-row
+  // blocks) one simdgroup per 256 values of a row reads 16 bytes a thread and
+  // keeps every core busy; fewer rows leave too few, and moe_combine is faster.
   if (shape.hiddenSize % 256 == 0 && plan.rows() >= 64) {
     graph.add("moe_combine_vec",
               {scratch.expertOutput, scratch.routeRows, scratch.routingWeights,

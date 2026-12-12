@@ -372,7 +372,7 @@ QuantizedSegment gatheredValues(MetalBackend &backend, Fmt f, uint32_t N, uint32
 int nativeRowWeights(MetalBackend &backend) {
   int failures = 0;
   for (uint32_t f = 0; f < GGUF_FMT_COUNT; ++f) {
-    if (float16(Fmt(f))) continue;
+    if (float16(Fmt(f)) || !testedFormat(f)) continue;
     int formatFailures = 0;
     std::string ks;
     for (const uint32_t K : {96u, 160u, 512u, 2048u}) {
@@ -1473,7 +1473,8 @@ int moe(MetalBackend &backend) {
       models.push_back({fmtNamed(gate), fmtNamed(up), fmtNamed(down), fmtNamed(gate), fmtNamed(up), fmtNamed(down)});
   } else {
     for (int f = 0; f < FMT_COUNT; ++f)
-      for (const bool upInGateFormats : {false, true}) models.push_back(modelFormats(shape, f, upInGateFormats));
+      if (testedFormat(f))
+        for (const bool upInGateFormats : {false, true}) models.push_back(modelFormats(shape, f, upInGateFormats));
   }
   for (const std::array<Fmt, 6> &formatSet : models) {
     const Model m = makeModel(backend, shape, formatSet);

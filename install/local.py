@@ -129,14 +129,13 @@ def _prepare(target, draft, mmproj, language_only, models_root):
     with tempfile.TemporaryDirectory(prefix="splash-target-") as scratch:
         source, inspected = _inspect(target, mmproj, language_only, Path(scratch))
         inspected = _prepared_tower(target, mmproj, source, inspected, Path(scratch))
-        repo = _draft(inspected.family, draft)
-        files = upstream.draft_files(repo, inspected)
-        tokenizer = None
+        tokenizer, files = None, {}
         if inspected.tokenizer is not None:
-            tokenizer, borrowed = upstream.borrowed_tokenizer(
+            tokenizer, files = upstream.borrowed_tokenizer(
                 source, inspected.tokenizer, lambda: _release(inspected.tokenizer)
             )
-            files |= borrowed
+        repo = _draft(inspected.family, draft)
+        files |= upstream.draft_files(repo, inspected)
     files |= {path: source.paths[name] for path, name in inspected.files.items()}
     record = upstream.assembly_record(
         str(target), inspected, source, repo, tokenizer=tokenizer
@@ -157,7 +156,7 @@ def _prepared_tower(target, mmproj, source, inspected, scratch):
             inspected,
             source.paths,
             scratch,
-            lambda: upstream.mlx_target(source, True),
+            lambda: upstream.mlx_target(source, True, scratch),
         )
     except models.VisionError as error:
         fix = "omit mmproj" if mmproj else "pass language_only=True"
@@ -189,7 +188,7 @@ def _inspect(target, mmproj, language_only, scratch):
                 )
             try:
                 inspected = upstream.with_text_fallback(
-                    lambda text_only: upstream.mlx_target(repo, text_only),
+                    lambda text_only: upstream.mlx_target(repo, text_only, scratch),
                     language_only,
                 )
             except models.VisionError as error:
@@ -327,6 +326,11 @@ def _draft(family, draft):
     with no request to the Hub (hub.Repository.resolve)."""
     if draft:
         return hub.Repository.local_directory(draft)
+    # Splash ships no hf command: Hugging Face's own package installs it.
+    download = (
+        f"run 'hf download {family.draft_repo}' "
+        "(hf comes with 'pip install -U huggingface_hub')"
+    )
     try:
         return upstream.family_draft(
             family,
@@ -334,13 +338,12 @@ def _draft(family, draft):
                 name,
                 unreachable="no draft was given, and preparing local files asks no Hub",
             ),
-            f"run 'hf download {family.draft_repo}' to draft with it",
+            f"{download} to draft with it",
         )
     except ModelError as error:
         raise ModelError(
-            f"{error}; run 'hf download {family.draft_repo}', or pass a local "
-            f"{family.name} DFlash2 draft directory with --draft-model on the "
-            "command line or draft= in Python"
+            f"{error}; {download}, or pass a local {family.name} DFlash2 draft "
+            "directory with --draft-model on the command line or draft= in Python"
         ) from None
 
 

@@ -51,6 +51,12 @@ inline constexpr uint64_t kBlockReadBytes = 64 << 10;
   return ((bytes + block - 1) / block * block + block + page - 1) / page * page;
 }
 
+// What a model's source files hold: whole files, whose tensor data must lie
+// in them, or only their headers, as the installer copies a GGUF's or a
+// safetensors checkpoint's before any download for the engine's model check,
+// which plans the target from them (inspectSourceConfiguration).
+enum class SourceContents : uint8_t { Files, Headers };
+
 // A source file of a model's weights, open until the model is unloaded: its
 // images are written from it again whenever their memory is restored
 // (WeightImages). Its parser reads the metadata through descriptor() and
@@ -113,18 +119,20 @@ struct FileCacheSample final {
 // (Off), or through the file cache while macOS reports normal pressure (On)
 // or while the host has room for their pages (Auto, fileCacheRoom).
 enum class TableFileCache : uint8_t { Off, On, Auto };
-// How a table reads as --ple-file-cache asks, of a GGUF (`gguf`) or an MLX
+// How a table reads as --ple-file-cache asks, of a GGUF (`gguf`) or a
 // checkpoint, on a Mac of `physicalMemoryBytes`: auto reads only an MLX
 // checkpoint's table through the file cache, and only on a Mac of 48 GiB or
-// more, else as off. A GGUF's row is one read of the SSD, which its cached
-// pages did not make faster; on a 36 GB Mac, an MLX table's kept pages made
-// macOS compress 7-10 times as many pages over a long session as uncached
-// reads, however much room the file cache had.
+// more, else as off; a checkpoint's table of 16-bit or E4M3 rows its loader
+// reads as off (SafetensorsTarget.cpp). A GGUF's row is one read of the SSD,
+// which its cached pages did not make faster; on a 36 GB Mac, an MLX table's
+// kept pages made macOS compress 7-10 times as many pages over a long session
+// as uncached reads, however much room the file cache had.
 [[nodiscard]] TableFileCache tableFileCacheOf(TableFileCache asked, bool gguf, uint64_t physicalMemoryBytes) noexcept;
 
 // What a CachedSpans found and did: its spans' bytes, whether they read
 // through the file cache as last sampled, its samples of the host, and the
-// times it dropped their pages under memory pressure.
+// times it dropped their pages under memory pressure, each span's mapped and
+// invalidated.
 struct CachedSpansStats final {
   uint64_t bytes = 0;
   bool cached = false;
@@ -159,7 +167,9 @@ public:
   [[nodiscard]] CachedSpansStats stats() const noexcept;
 
 private:
-  void drop() const noexcept;
+  // Drops the spans' pages from the file cache; false where a span's could
+  // not be mapped or invalidated.
+  [[nodiscard]] bool drop() const noexcept;
 
   std::vector<Span> spans_;
   TableFileCache mode_;

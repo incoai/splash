@@ -179,6 +179,11 @@ void readsThroughTheFileCache(const std::filesystem::path &path) {
     const WeightSource removed(path);
     std::filesystem::rename(path, moved);
     require(!reopenWeightSource(removed, WeightReads::Cached), "a source was opened again on a file removed since");
+    std::filesystem::create_directory(path);
+    require(!reopenWeightSource(removed, WeightReads::Cached), "a directory replaced the open weight source");
+    removed.readData(0, piece);
+    require(piece[0] == value, "a directory at the source path changed the open file");
+    std::filesystem::remove(path);
     std::filesystem::rename(moved, path);
   }
   const std::shared_ptr<const WeightSource> shortened = reopenWeightSource(WeightSource(path), WeightReads::Cached);
@@ -227,8 +232,8 @@ void autoReadsOnlyAnMlxTableOnALargeMac() {
 // Spans read through the file cache while macOS reports normal pressure (on)
 // and the file cache is at or above its floor (auto), uncached otherwise;
 // their kept pages stay until pressure starts, which drops them once, and no
-// other page; the samples and drops are counted; the host is sampled once an
-// interval, by one reader at a time.
+// other page; the samples and the drops that left none of the spans' pages
+// are counted; the host is sampled once an interval, by one reader at a time.
 void readsAsTheHostAllows(const std::filesystem::path &path) {
   constexpr uint64_t kPage = 16384;
   std::vector<uint8_t> bytes(8 * kPage);
@@ -284,6 +289,11 @@ void readsAsTheHostAllows(const std::filesystem::path &path) {
   CachedSpans unsampled({{cached.get(), 0, kPage}}, TableFileCache::On,
                         [] { return std::optional<FileCacheSample>{}; }, std::chrono::nanoseconds(0));
   require(!unsampled.cached() && !unsampled.stats().drops, "spans read cached on a host that could not be sampled");
+  // A drop that left a span's pages, its file not mapped, is not counted.
+  CachedSpans unmapped({{cached.get(), 0, uint64_t{1} << 62}}, TableFileCache::On,
+                       [] { return std::optional<FileCacheSample>{FileCacheSample{}}; }, std::chrono::nanoseconds(0));
+  require(!unmapped.cached() && unmapped.stats().samples == 1 && !unmapped.stats().drops,
+          "a drop that could not map its span was counted");
 
   const uint32_t before = samples;
   CachedSpans paced({{cached.get(), 0, kPage}}, TableFileCache::Auto,

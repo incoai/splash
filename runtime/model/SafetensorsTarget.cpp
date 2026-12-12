@@ -4,6 +4,7 @@
 #include "model/WeightSource.hpp"
 #include "metal/abi/QuantFormat.h"
 
+#include <algorithm>
 #include <deque>
 #include <map>
 #include <memory>
@@ -18,7 +19,9 @@ namespace {
 // rows in order (the copies of its image), as one file of rows back to back
 // that SparseRowStore reads: each read builds whole rows (readRepackRows)
 // from their codes, scales and biases, or from E4M3 values and the table's
-// scale, each piece read as the aligned blocks it lies in (SourceRead).
+// scale, which the plan holds (gguf::TensorScale::value), or reads BF16 or
+// F16 rows as stored, each piece read as the aligned blocks it lies in
+// (SourceRead).
 //
 // With --ple-file-cache on or auto (SparseRowStoreOptions::fileCache), every
 // piece of a row reads through the file cache (WeightReads::Cached) as the
@@ -28,14 +31,17 @@ namespace {
 // read is then a copy of its kept pages. A row read so counts as read through
 // the file cache (SparseRowStats). A shard replaced at its path since the
 // checkpoint opened it reads uncached (reopenWeightSource), as before. Off,
-// the default, every piece reads uncached, and nothing is opened again or
-// sampled.
+// every piece reads uncached, and nothing is opened again or sampled. Auto,
+// the default, reads only an MLX checkpoint's table so (tableFileCacheOf),
+// whose rows are built from the planes of its codes, scales and biases; a
+// table of a release's 16-bit or E4M3 rows, a read of its values a row as a
+// GGUF's is, reads as off (rowsFileCache).
 class TableReader final : public RowReader {
 public:
   TableReader(gguf::Repack table, std::shared_ptr<const void> planned, const SafetensorsCheckpoint &checkpoint,
               TableFileCache fileCache)
       : table_(std::move(table)), planned_(std::move(planned)), checkpoint_(checkpoint),
-        rowBytes_(ggufRowBytes(kQuantFormats[table_.format], table_.columns)),
+        rowBytes_(quant_stored_row_bytes(table_.format, table_.columns)),
         planes_(fileCache == TableFileCache::Off ? nullptr : std::make_unique<Planes>(table_, fileCache)) {}
   WeightReads read(uint64_t offset, std::span<uint8_t> bytes) override {
     if (offset % rowBytes_ || bytes.size() % rowBytes_)
@@ -73,6 +79,14 @@ private:
   std::unique_ptr<Planes> planes_; // with --ple-file-cache on or auto
 };
 
+// How `table`'s rows read as --ple-file-cache's `mode` asks (TableReader):
+// auto as off unless every row is built from a quantized tensor's planes.
+TableFileCache rowsFileCache(const gguf::Repack &table, TableFileCache mode) {
+  const bool planes =
+      std::ranges::all_of(table.sources, [](const gguf::TensorRows &rows) { return rows.safetensors.codes != nullptr; });
+  return mode == TableFileCache::Auto && !planes ? TableFileCache::Off : mode;
+}
+
 std::vector<CachedSpans::Span> TableReader::Planes::reopen() {
   std::map<const WeightSource *, const WeightSource *> reopened;
   std::set<std::pair<const WeightSource *, uint64_t>> seen;
@@ -106,7 +120,8 @@ std::vector<CachedSpans::Span> TableReader::Planes::reopen() {
       if (!rows.safetensors.codes && !rows.safetensors.bfloat16)
         span(rows.file, rows.offset + rows.first * bytes, rows.rows * bytes);
     }
-    if (rows.scale.file && cached(rows.scale.file) != rows.scale.file) {
+    // A scale the plan holds is not read.
+    if (rows.scale.file && !rows.scale.value && cached(rows.scale.file) != rows.scale.file) {
       rows.scale.file = cached(rows.scale.file);
       span(rows.scale.file, rows.scale.offset, rows.scale.bytes);
     }
@@ -141,18 +156,17 @@ std::optional<TargetImages::StreamedTable> SafetensorsTargetLoader::streamTable(
   const gguf::Image *plan = tablePlan();
   if (!plan || !plan->streamedRows) return std::nullopt;
   const gguf::StreamedRows &rows = *plan->streamedRows;
-  const QuantFormat &format = kQuantFormats[rows.format];
   gguf::Repack table;
   table.format = rows.format;
   table.rows = rows.rows;
-  table.columns = rows.rowBytes / format.block_bytes * format.block_elements;
+  table.columns = rows.columns;
   for (const gguf::Copy &copy : plan->copies) table.sources.push_back(copy.source);
   planned_->checkpoint.checkUnchanged();
+  const TableFileCache fileCache = rowsFileCache(table, tableOptions().fileCache);
   return StreamedTable{
-      std::make_shared<SparseRowStore>(SparseRowTable{rows.tensor, rows.rows, rows.rowBytes, 0},
-                                       std::make_unique<TableReader>(std::move(table), planned_, planned_->checkpoint,
-                                                                     tableOptions().fileCache),
-                                       tableOptions()),
+      std::make_shared<SparseRowStore>(
+          SparseRowTable{rows.tensor, rows.rows, rows.rowBytes, 0},
+          std::make_unique<TableReader>(std::move(table), planned_, planned_->checkpoint, fileCache), tableOptions()),
       rows.format, tableRecord(*plan)};
 }
 

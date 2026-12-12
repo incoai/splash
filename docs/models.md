@@ -9,21 +9,33 @@ runs the engine's own check on it, `model-check` (`build/splash model-check`
 in a checkout, `engine/splash model-check` in a packaged installation), which
 holds it to the rules every start applies to the installation
 (`inspectSourceConfiguration` in `ModelDescriptor.mm`) and names the family
-it describes. For a GGUF the check also takes the headers of its files,
-which the installer copies as it reads them, and plans the target from them
-as every start plans the file (`gguf::planImages`): its metadata (sizes, RoPE
-base, dimensions and scaling, RMS epsilon, GDN sizes, FFN widths, experts and
-a family's arrays) and each tensor's presence, type and shape. The target's
+it describes. The check also takes the headers of the target's files, which
+the installer copies as it reads them, and plans the target from them as
+every start plans it: a GGUF's (`gguf::planImages`), its metadata (sizes,
+RoPE base, dimensions and scaling, RMS epsilon, GDN sizes, FFN widths,
+experts and a family's arrays) and each tensor's presence, type and shape;
+a safetensors checkpoint's, each of its target shards' 8-byte length and
+JSON header, one HTTP range request of its first 64 KiB (a second for a
+longer header), eight shards at a time (`upstream.safetensors_headers`; 3.6 s for the 131 of
+`Qwen/Qwen3.8-Flash-Next`, 12-10), every tensor the family's images read by
+name, dtype and shape (`safetensorsTargetPlan`, of a
+`SafetensorsCheckpoint` of headers alone). Of a checkpoint's values the plan
+reads none: what they decide at a start (whether its norms are stored as
+their multipliers or 1 below them, a table's scale of 1, an MLX NVFP4
+expert's global scales) the start reads, as it reads a 16-bit expert's
+values to tell whether they are MXFP8's. The target's
 text configuration is checked before its vision tower (a GGUF's projector, an
 MLX target's processor and the shards holding its tower) and the tower's
 configuration, so a model of no family Splash serves is told so whatever its
 tower, and the check runs again with the draft's `config.json` once the
 family's draft is chosen.
-A GGUF that holds most of its values unquantized is refused first
-(`gguf.require_quantized`, [GGUF targets](#gguf-targets)), and a model the
-engine refuses with its reason; no weight file is downloaded for either. An MLX
-target's tensor shapes are checked only when the model loads; an MLX vision
-tower's weights, which must not be quantized (`VisionLoader.cpp`), once its
+A model the engine refuses is refused with its reason, and no weight file is
+downloaded for it: a checkpoint lacking a tensor the images read, or
+holding one of a type or shape they do not, as `safetensors weights this
+build cannot load: missing source tensor: NAME` (or `source tensor type or
+shape does not match: NAME`), where 1.8.0 said so at its first start, after
+the download. An MLX vision tower's weights,
+which must not be quantized (`VisionLoader.cpp`), are checked once its
 files have downloaded ([Vision](#vision)) and at every load.
 `families.FAMILIES` names the draft trained for each family (incoai's;
 `incoai/Qwen4-35B-A3B-DFlash2` is a fine-tune of RadixArk's
@@ -97,6 +109,22 @@ deleting it in the app removes every installation of the model.
 
 ## MLX targets
 
+A safetensors target's config names its quantization: MLX's `quantization`
+object (below), or a transformers `quantization_config` of a `quant_method`
+the images load, `modelopt` ([Model Optimizer
+targets](#model-optimizer-targets)), `compressed-tensors`
+([Compressed-tensors targets](#compressed-tensors-targets)), `fp8`
+([Fine-grained FP8 targets](#fine-grained-fp8-targets)), `gptq`, `awq` or
+`auto-round` ([Integer targets](#integer-targets)), one list in the engine
+(`kQuantizationMethods`, `ModelDescriptor.mm`) that both the check and its
+refusal of any other method (`bitsandbytes`, `hqq`, ...) read, by name. A
+config that states neither, or states `null`, is a checkpoint of unquantized
+weights, as each family's release and MLX's bf16 conversions are: its
+projections, experts and head load as [16-bit weights](#16-bit-weights) and
+its other tensors as an MLX target's unquantized ones do, each by the dtype
+its header gives it; a config's `dtype` or `torch_dtype`, which Qwen's
+releases state in `text_config` and Flint's at the top, plays no part.
+
 An MLX target's `quantization` gives a mode, bits and group size, and may give
 a module its own, as mlx-lm writes it; a module's entry wins, and its mode
 defaults to affine. The engine loads affine 2, 3, 4, 5, 6 or 8 bits in groups
@@ -151,6 +179,18 @@ Flint's sinks (`self_attn.softmax_offset`) widen to the F32 its GGUF holds, its
 leading layers' FFN is dense and its shared expert, two routed experts wide and
 ungated, runs as two slices.
 
+For long reasoning on Qwen4-35B-A3B we recommend its GGUF, and the app
+suggests `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M` on every Mac
+(`install/suggested-models.tsv` lists it before the MLX conversion, for the
+same memory). In our tests on a 36 GB M5 Max, 108 runs of each quantization
+over twelve long-reasoning prompts at a 16K-token cap,
+`mlx-community/Qwen4-35B-A3B-4bit`, which quantizes every linear layer to
+4-bit affine in groups of 64, attention and GDN included, ran out of tokens
+with its thinking open 72 times against the GGUF's 49 and fell into
+verbatim thinking loops 7 times against none (#1050); on the GGUF Splash
+loops no more than llama.cpp. The MLX conversion is supported and serves as
+any other.
+
 ## Model Optimizer targets
 
 NVIDIA's Model Optimizer checkpoints (`quantization_config` with
@@ -158,7 +198,13 @@ NVIDIA's Model Optimizer checkpoints (`quantization_config` with
 `nvidia/Qwen3.6-35B-A3B-NVFP4`, load as safetensors targets beside MLX's. Each
 layer they quantize, by `quantized_layers` or else by `quant_algo` for every
 layer the `ignore` patterns leave, must hold NVFP4 in groups of 16 (`NVFP4`,
-`W4A16_NVFP4`) or FP8 with one scale per tensor (`FP8`); any other algorithm
+`W4A16_NVFP4`), FP8 with one scale per tensor (`FP8`), FP8 with one scale
+per 128 × 128 block (`FP8_PB_WO`, its `group_size` 128 where stated, or
+`FP8_BLOCK_SCALES`, the name early Qwen3.8-Flash-Next checkpoints give it,
+which load as [fine-grained FP8 targets](#fine-grained-fp8-targets) do) or
+MXFP8 in groups of 32 (`MXFP8`), with the scales Model Optimizer writes by
+default (a layer of another `weight_scale_encoding`, such as
+local-inference-lab's `csf` NVFP4 experts, is refused); any other algorithm
 is refused before any weight download, naming the layer, and a projection or
 the head they leave unquantized loads as an MLX target's does ([16-bit
 weights](#16-bit-weights)). An
@@ -166,10 +212,15 @@ NVFP4 weight is `g * e4m3 * e2m1`: its
 E2M1 code (two per byte of `.weight`, U8), its 16 elements' E4M3 scale
 (`.weight_scale`, F8_E4M3) and the tensor's FP32 `.weight_scale_2`; an FP8
 weight is `g * e4m3`, its E4M3 value (`.weight`, F8_E4M3) and the tensor's
-FP32 `.weight_scale`. The kernels read them weights-only, as NVFP4 and FP8 rows
+FP32 `.weight_scale`; an MXFP8 weight is `2^(e - 127) * e4m3`, its E4M3 value
+(`.weight`) and its 32 values' E8M0 exponent (`.weight_scale`, U8 `[rows,
+columns / 32]`), which load as MLX's mxfp8 of the same bytes does, the same
+native rows bit for bit. The kernels read them weights-only, as NVFP4 and FP8 rows
 of `runtime/metal/abi/QuantFormat.h` whose meta unit holds `g` beside the
 E4M3 scales, so every kernel decodes them through the format table alone;
-`.input_scale` and the KV cache quantization, which scale activations on
+FP8 rows of a multiple of 128 inputs but not of 256 take FP8's form of
+128-element blocks (`fp8128`, a `g` per 128 values), as NVFP4's take its
+64-element one. `.input_scale` and the KV cache quantization, which scale activations on
 NVIDIA GPUs, play no part. The checkpoints keep transformers' module names:
 `model.language_model.*`, `lm_head`, each routed expert a module
 `mlp.experts.<e>` of its own (stacked into one tensor's planes, each expert
@@ -193,10 +244,10 @@ table is its 128 `split_ngram_parts` shards back to back
 RadixArk's quantizes it as one FP8 layer: E4M3 values under one
 `ngram_embedding.weight_scale` (0.005126953125). Its rows of 128 values are
 no whole 256-value FP8 block, so the table loads as the bf16 rows of `g *
-e4m3` (in BF16's form of 64-element blocks), the values the gather of FP8 rows
-would round them to, built from the checkpoint's bytes as they load or
-stream: 41.0 GB of rows for its 20.5 GB of FP8, which `splash serve` streams
-from the SSD by default ([PLE table streaming](server.md#ple-table-streaming)).
+e4m3`, the values the gather of FP8 rows would round them to, built from the
+checkpoint's bytes as they load or stream: 41.0 GB of rows for its 20.5 GB of
+FP8, which `splash serve` streams from the SSD by default ([PLE table
+streaming](server.md#ple-table-streaming)).
 A table of quantized modules, whose rows the gather reads as stored, takes a
 `weight_scale` of 1 alone.
 
@@ -206,9 +257,19 @@ llm-compressor's checkpoints (`quantization_config` with `quant_method`
 `compressed-tensors`), such as `unsloth/Qwen3.8-27B-NVFP4` and
 `unsloth/Qwen3.6-35B-A3B-NVFP4`, load as Model Optimizer's do. Each config
 group's weights must be NVFP4 (`nvfp4-pack-quantized`: float 4-bit by
-`tensor_group` in groups of 16) or FP8 (`float-quantized`: float 8-bit by
-`channel` or `tensor`), symmetric and in their stored column order; anything
-else is refused before any weight download, naming the group. A projection no
+`tensor_group` in groups of 16), FP8 (`float-quantized`: float 8-bit by
+`channel`, `tensor` or `block` of `block_structure` `[128, 128]`, as
+llm-compressor's `FP8_BLOCK` scheme writes it), MXFP4 or MXFP8
+(`mxfp4-pack-quantized`, `mxfp8-quantized`: float 4- or 8-bit by `group` in
+groups of 32, such as `RedHatAI/Qwen3.8-27B-MXFP4` and intel-ai's AutoRound
+MXFP8 releases) or integers (`pack-quantized`, [below](#integer-targets)),
+each the one its scheme names in a `mixed-precision` checkpoint whose groups
+name no format, and in their stored column order (no `actorder` `group`),
+floats symmetric; anything else is refused before any weight download, naming
+the group. So is a `transform_config` rotation (QuIP's, SpinQuant's) applied at
+inference, at a module's `input` or `output` or attention's `q_attn` or
+`k_cache`; one at a weight's input or output (`weight_input`,
+`weight_output`) is in the values stored. A projection no
 group quantizes, or one an `ignore` entry names, such as the BF16 head of
 RedHatAI's checkpoints, loads as an MLX target's does ([16-bit
 weights](#16-bit-weights)). An
@@ -216,7 +277,106 @@ NVFP4
 weight's codes are
 `.weight_packed`, its `g` the reciprocal of the F32 `.weight_global_scale`;
 an FP8 weight's F32 or BF16 `.weight_scale` is the tensor's `g` or, `[rows,
-1]`, each row's, which that row's meta units hold.
+1]`, each row's, which that row's meta units hold, or, `[ceil(rows / 128),
+columns / 128]`, each 128 × 128 block's, which loads as a [fine-grained FP8
+target's](#fine-grained-fp8-targets) does. An MXFP4 weight's codes are
+`.weight_packed` (U8, two a byte, the low nibble first) and an MXFP8 weight's
+values `.weight` (F8_E4M3), each 32 under the U8 E8M0 exponent `e` of
+`.weight_scale` (`2^(e - 127)`, compressed-tensors' `decompress_mx_scale`):
+the bytes MLX's mxfp4 and mxfp8 hold, which they load as, bit for bit.
+
+## Fine-grained FP8 targets
+
+transformers' fine-grained FP8 checkpoints (`quantization_config` with
+`quant_method` `fp8`), as Qwen publishes the FP8 releases of every Qwen family
+(`Qwen/Qwen3.8-27B-FP8`, `Qwen/Qwen3.6-35B-A3B-FP8`, `Qwen/Qwen4-35B-A3B-FP8`,
+...) and RedHatAI and unsloth copy them, load as Model Optimizer's do. Their
+quantized weights are E4M3 values (`fmt` `e4m3` where stated) under one scale
+per 128 × 128 block (`weight_block_size` `[128, 128]`, transformers' default;
+`null` scales each tensor as a whole), F32 or BF16 multipliers of `scale_fmt`
+`float` or `ue8m0` (powers of two, which those types hold exactly; the
+F8_E8M0 grids transformers itself saves for `ue8m0` are a dtype Splash
+refuses); any other block size or value or scale format is refused before any
+weight download, and `activation_scheme` plays no part. A weight is `g * e4m3`
+for its E4M3 value (`.weight`, F8_E4M3) and the scale of its block,
+`.weight_scale_inv` `[ceil(rows / 128), columns / 128]` (F32 in
+Qwen4-35B-A3B-FP8's experts, BF16 in the others), as llama.cpp's converter
+(`dequant_simple`) and the block FP8 kernels of vLLM and SGLang read it: row
+`r`'s value in column `c` takes the scale of block `(r / 128, c / 128)`, a
+module's last block of rows only part of one (transformers' `Fp8Dequantize`
+reads a grid of whole blocks alike). Such rows load as FP8's form of
+128-element blocks (`fp8128`, 8.25 bits a weight), whose meta unit, four groups
+wide, holds the `g` of its 128 values, so the kernels read every scale of a row
+exactly, as stored, and the decode, prefill, MoE and gather tiles run it
+through the format table as they run FP8 (the Apple9 register tile at rows of
+a multiple of 256 inputs, the staged tile otherwise, as Qwen3.8-Flash-Next's
+expert down projections of 640). The checkpoints keep transformers' module
+names, each routed expert a module of its own, and
+leave `modules_to_not_convert` (the head, the token table, GDN alpha and beta,
+the router and shared-expert gate, the vision tower, and in Qwen4-35B-A3B and
+Qwen3.8-Flash-Next every projection but the experts') in BF16, which loads as
+an MLX target's 16-bit weights do ([16-bit weights](#16-bit-weights)). Qwen4's
+FP8 PLE table, E4M3 under one `ngram_embedding.weight_scale`, and
+Qwen3.8-Flash-Next-FP8's, of rows of 160 values, load as RadixArk's does
+([Model Optimizer targets](#model-optimizer-targets)). A checkpoint whose rows
+are not whole 128-value blocks is refused, naming the module.
+
+## Integer targets
+
+The integer checkpoints of GPTQ (`quant_method` `gptq`: AutoGPTQ's and
+GPTQModel's, such as `Qwen/Qwen3.5-122B-A10B-GPTQ-Int4`), AWQ (`awq`:
+AutoAWQ's GEMM, such as `QuantTrio/Qwen3.6-35B-A3B-AWQ`), AutoRound
+(`auto-round`, packed as GPTQ's or AWQ's) and compressed-tensors
+(`pack-quantized`, such as `RedHatAI/Qwen3.8-27B-INT4` and
+`cyankiwi/Qwen3.8-27B-AWQ-INT4`) load as safetensors targets beside MLX's.
+Their weights are `s * (q - z)`: a b-bit code `q`, 4 or 8 bits, and its
+group's F16 or BF16 scale `s` and integer zero point `z`, in groups of a
+multiple of 32 columns or of a whole row. They load in the zero-point formats
+of `runtime/metal/abi/QuantFormat.h` (`zp<b>g<32, 64 or 128>`, the largest
+group that divides both the row width and the checkpoint's group size): the
+codes in the planes the MLX affine formats of their width use, and per group
+a meta unit of `s`'s FP32 value, which holds any F16 or BF16 scale exactly,
+with `z` in its low 9 bits, which are zero in it. The kernels compute `s * q
+- s * z` in FP32, exactly, so a weight is its method's own value but for the
+one rounding to half every format takes in the staged tiles; MLX's affine
+meta (bf16 `s` and bias `-s * z`) holds neither an F16 scale nor most such
+biases. Each layout as its method stores it (`IntegerLayout` in
+`runtime/model/GgufImage.hpp`): compressed-tensors' `.weight_packed` `[rows,
+columns b / 32]` (I32, codes along a row from the low bits, signed values
+stored `2^(b-1)` above), `.weight_scale` `[rows, groups]` and, unless
+symmetric (`z` then `2^(b-1)`), `.weight_zero_point` `[rows b / 32, groups]`;
+GPTQ's `.qweight` `[columns b / 32, rows]`, `.scales` `[groups, rows]` and
+`.qzeros` `[groups, rows b / 32]` use the v1 layout (`gptq_v2` is refused).
+For GPTQ with `sym: true`, the zero point is always `2^(b-1)`. Otherwise
+the v1 zero point is the packed value plus one. AWQ's `.qweight`
+`[columns, rows b / 32]` and `.qzeros` in AWQ's order of a word's eight
+codes, beside GPTQ's `.scales`. A `g_idx` (GPTQ's, compressed-tensors'
+`.weight_g_idx`) whose groups each keep their columns together loads in the
+order it gives the groups; one of act-order groups, whose columns the
+weight's groups would need permuted (GPTQ's `desc_act` without
+`static_groups`, compressed-tensors' `actorder` `group`, `dynamic` or `true`),
+is refused, by the config before any download and by the loader otherwise. A
+module's integer packing, bit width, number of scales and presence of zero
+points must agree with a scheme in `quantization_config`. A compressed-tensors
+integer group must state `symmetric`. A literal module name in its targets or
+in AutoRound's `extra_config` selects that module's settings. For patterns and
+GPTQModel's `dynamic`, Splash checks which declared packings fit the tensors.
+A row has `ceil(columns / group_size)` groups. For example, both 128 and 160
+give four groups over 512 columns. If both sizes fit, the checkpoint must
+supply a `g_idx` to tell the groups apart. Missing or conflicting integer
+packings are refused. A module left unquantized loads as
+an MLX target's does ([16-bit weights](#16-bit-weights)). The codes stored
+along a weight's columns (GPTQ, AWQ) are read as whole rows of their tensor,
+every row of a repack chunk at once, and a streamed expert's a whole expert
+a read. Many of these checkpoints keep their
+unquantized tensors in F16 (AutoAWQ casts a model to F16; cyankiwi's
+Qwen3.6-35B-A3B-AWQ-4bit): a transformers checkpoint's F16 or F32 norms load
+as their F32 `1 + w` (its gated norm as the F32 value), its GDN convolution
+and time bias as the bf16 values the kernels read, which each F16 value must
+equal exactly (a cast of the release's bf16 does) or the load is refused, its
+router, gates, GDN alpha and beta and float segments as the F32 values they
+equal, its token table as stored, and its F16 projections and head as any
+16-bit projection does ([16-bit weights](#16-bit-weights)).
 
 ## Inkling 2's checkpoints
 
@@ -439,13 +599,15 @@ Q8_0 under `--weights auto`, and with `--weights original`, the default, its pla
 stored, with an FP32 scale of 1 per 256 values ([16-bit
 weights](#16-bit-weights)); the staged tiles round each value once to half, the
 Apple9 register tile reads BF16 exactly and takes no F16, so a projection with
-an F16 weight stages there. Whole-BF16 and F16 models are not a target: before
-any weight download, and before the engine's model check, the installer
-refuses a GGUF whose BF16, F16 and F32 tensors hold more of its values than
-its quantized ones (`gguf.require_quantized`), with one message that asks for
-a quantized variant. A whole-BF16 file with its token table quantized is still
-refused; these files pass, and so does a MoE whose routed experts alone are
-quantized. The native loader does not check this.
+an F16 weight stages there. A whole-BF16 or F16 GGUF, such as unsloth's
+`BF16` variants, is a target like any other: its tensors are of formats the
+image holds, and the engine's model check plans it from its headers before
+any download (unsloth's `BF16` of Qwen3.6-35B-A3B, Qwen4-35B-A3B,
+Qwen3.8-27B, Qwen3.8-Flash-Next, Flint and Ornith-1.5-122B, 12-10). An F32
+projection, routed expert or
+head, as a whole-F32 file holds, is a type the planes do not hold, which the
+model check refuses by name before any download, naming the repository's BF16
+variant, which holds a BF16 release's values in half the bytes.
 
 Routed experts of BF16 or F16 values load as MXFP8 where every 32 of their
 values are exactly an MXFP8 block's (an E8M0 power of two times E4M3 values),
@@ -455,7 +617,8 @@ half the bytes; each block takes the smallest exponent that holds its largest
 magnitude, 2^-127 at least (`gguf::mxfp8Block`). Whether a tensor's values are
 MXFP8's needs them, which a start reads once before it sizes and plans the
 target (`exactlyMxfp8`, every value of each 16-bit expert tensor, on a thread
-per core). On an M5 Pro (48 GB), UD-Q8_K_XL's 8.15 GB of them took 1.05 s
+per core, until one is not; a layer's experts of a module each are one stack,
+asked expert by expert). On an M5 Pro (48 GB), UD-Q8_K_XL's 8.15 GB of them took 1.05 s
 beside the weights' 3.88 s load from a fresh copy of the file, which no cache
 held, and 0.43 s beside 1.93 s from the page cache. Experts of other values
 load as every 16-bit projection does ([16-bit weights](#16-bit-weights)): as
@@ -615,6 +778,46 @@ exact BF16 and a Q8_0 projector's projections as Q8_0
 image's record names the format every tensor loads in, so the two modes of a
 model with 16-bit projections never share a
 [persistent cache](server.md#persistent-cache).
+
+A model whose weights are all 16-bit, a GGUF's `BF16` variant or a
+family's release, takes about twice the memory of its Q8_0: Qwen4-35B-A3B's
+BF16 GGUF 65.8 GiB of weights as stored and 35.2 GiB under `--weights auto`,
+its PLE table besides, which streams where memory is short. The engine's
+model check of its headers reports both (`weight_bytes` beside
+`quantizable_weights`) and the most the Mac's GPU holds of a start, its
+automatic budget (`memory_budget_bytes`: 26.0 GiB on a 36 GB Mac, 35.5 GiB
+on a 48 GB one, 49.5 GiB on a 64 GB one). Where the weights as stored take more than
+that budget, the installer says so before any download: where they fit it
+under `auto`, naming `--weights auto` (the app's Weights: Auto), as stored a
+MoE model's routed experts would stream from the SSD, twice Q8_0's bytes at
+every step, and a dense model would not load; where they take more than it
+either way, as Qwen3.8-27B's BF16 release (50.5 GiB, 27.8 GiB under `auto`)
+does on a 36 GB Mac, that a MoE model's routed experts stream under either
+and a dense model does not load. It says nothing of a model that fits as
+stored, or of one, such as Unsloth's UD-Q4_K_M and UD-Q8_K_XL, that keeps a
+few projections 16-bit. No suggested
+model (`install/suggested-models.tsv`) is a 16-bit variant: one installs by
+its ID, such as `unsloth/Qwen3.6-35B-A3B-GGUF:BF16` or
+`mlx-community/Qwen3.6-35B-A3B-bf16`, and `--weights` stays `original` by
+default.
+
+A safetensors checkpoint of 16-bit weights, as Qwen's and Flint's BF16
+releases and mlx-community's bf16 conversions store them, loads by this rule
+in any of its layouts. Its routed experts are read from whichever tensors hold
+them, by the tensors it holds rather than its names: MLX's stacked
+`mlp.switch_mlp.<projection>`, transformers' one tensor of every expert's
+matrices (`mlp.experts.gate_up_proj` [experts, 2 x width, hidden], each
+expert's gate rows then its up rows, as `Qwen3_5MoeExperts` chunks them, and
+`mlp.experts.down_proj` [experts, hidden, width], as Qwen's MoE releases store
+them), or a module of each expert's (`mlp.experts.<e>.<projection>`, as Model
+Optimizer's checkpoints and, under mlx-lm's `model.` names, Flint's BF16
+release store them). The same values write the same images in every layout,
+and a layer's experts load in one form, as one stack of them does: MXFP8 where
+every expert's values are MXFP8's. A BF16 or F16 PLE table loads as stored at
+any width, loaded or streamed, as a GGUF's does: Qwen4-35B-A3B's release keeps
+rows of 128 values, Qwen3.8-Flash-Next's of 160. A norm a checkpoint keeps in
+F32 (Qwen3.5-122B-A10B's release keeps its GDN gated norms so) loads as the
+values its BF16 form would.
 
 What the mode costs, on Inkling-2-Mini's release
 (thinkingmachines/Inkling-2-Mini, BF16 attention projections and head) on a
@@ -1055,7 +1258,7 @@ is allocated: Qwen4-35B-A3B serves as before.
 
 Vision comes from the target repository: MLX's `vision_tower.*` tensors (or
 transformers' `model.visual.*`, as Model Optimizer keeps them, whose patch
-embedding is already in the image's order), linking
+embedding is already in the image's order, or MLX-LM's `visual.*`), linking
 only `config.json` and the shards holding them, or the GGUF repository's root
 projector, a GGUF whose name holds `mmproj` (as `mmproj-BF16.gguf` or
 `MODEL-mmproj-BF16.gguf`), chosen by its header: a `clip` projector whose
@@ -1068,7 +1271,12 @@ BF16. The processor configuration (MLX `preprocessor_config.json`, or the
 `image_processor` object of `processor_config.json`, where newer Transformers
 releases save it; the GGUF's `clip.vision` metadata) must describe the
 preprocessing Splash implements for the family's tower (`server/images.py`);
-it is checked before any weight download and not installed. The models of a
+it is checked before any weight download and not installed. The tower's
+precision is checked then too: a tower that keeps a quantized module's scales
+(MLX's `.scales`, Model Optimizer's `.weight_scale`), as MLX-LM's exports keep
+theirs under `visual.*` (`ukisai/Swift-1.5-4bit-MLX`), is refused, as
+preparation reads BF16, F16 or F32 vision weights, and `--language-only`
+installs the text without its shards. The models of a
 family without a vision tower (Flint; `vision` in `install/families.py`) serve
 text only: their installation reads no projector, with or without
 `--language-only`.
@@ -1182,12 +1390,18 @@ tokenizer, `tiktoken.model` without `tokenizer-compat/` (as some Qwen4
 fine-tunes ship), takes every tokenizer file of the release's
 `tokenizer-compat/`, at the commit its family names
 (`families.TokenizerRelease`: `Qwen/Qwen4-35B-A3B` for Qwen4-35B-A3B), once
-its `tiktoken.model` has the SHA-256 the family records of the release's and
-its `tokenizer_config.json` adds the same tokens; `model.json` names that
-release as a third source, `tokenizer`, whose snapshot the installation pins.
-Any other such checkpoint, and one of a family without a release, is refused.
-A local model directory takes the release's files from the Hugging Face cache
-only, and a refusal names the `hf download` that fetches them. For
+each file of its tiktoken tokenizer has the SHA-256 the family records of the
+release's: `tiktoken.model`, `tokenizer_config.json`, and the remote code that
+tokenizes and renders a chat with them (`tokenization_qwen4.py`,
+`encoding_qwen4.py`): its tokenizer is then the release's, whose transformers
+form `tokenizer-compat/` is. A `chat_template.jinja` of its own beside
+them renders its chats instead, which the installation says where it is not
+the release's. The check runs before its draft is asked for or downloaded;
+`model.json` names that release as a third source, `tokenizer`, whose
+snapshot the installation pins. Any other such checkpoint, and one of a
+family without a release, is refused. A local model directory takes the
+release's files from the Hugging Face cache only, and a refusal names the
+`hf download` that fetches them. For
 GGUF, `install/gguf.py` reads the selected file's
 metadata without mapping or decoding weight tensors. Vocabulary IDs, BPE merge
 ranks, control/user-defined token types, BOS/EOS/padding IDs and template text
@@ -1536,7 +1750,7 @@ or have no use.
   directory by default ([files Splash writes](server.md#files-splash-writes)).
 
 The files are checked as a download is, by the engine's `model-check` on their
-metadata and a GGUF's headers ([Upstream model
+metadata and headers, a GGUF's or a checkpoint's shards' ([Upstream model
 loading](#upstream-model-loading)) and its `vision-check` on a vision tower's
 weights ([Vision](#vision)). When Splash cannot serve them without a
 download (a missing file or split part, an unsupported format, a draft of

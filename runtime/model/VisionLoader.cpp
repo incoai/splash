@@ -76,9 +76,10 @@ vision::Input input(std::string name, SourceTensor tensor) {
 }
 
 // The prefixes a safetensors checkpoint gives a Qwen tower's tensors: MLX's
-// vision_tower.*, transformers' model.visual.* (as Model Optimizer keeps it)
-// and model.vision_tower.* (mlx-community's Qwen4-35B-A3B conversions).
-constexpr std::string_view kTowerPrefixes[] = {"vision_tower.", "model.visual.", "model.vision_tower."};
+// vision_tower.*, transformers' model.visual.* (as Model Optimizer keeps it),
+// model.vision_tower.* (mlx-community's Qwen4-35B-A3B conversions) and
+// MLX-LM's visual.* (ukisai/Swift-1.5-4bit-MLX).
+constexpr std::string_view kTowerPrefixes[] = {"vision_tower.", "model.visual.", "model.vision_tower.", "visual."};
 
 // A safetensors checkpoint's unquantized tower, under the prefix whose patch
 // embedding it holds (kTowerPrefixes). The patch embedding's order its shape

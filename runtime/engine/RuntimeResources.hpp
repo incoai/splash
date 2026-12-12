@@ -155,10 +155,10 @@ struct RuntimeResourcesConfig {
   // it to the memory plan (planStreamedMemory). Ignored, with a warning, for
   // a target without one, and a size that holds the whole table loads it.
   StreamedSetting pleMemory;
-  // --ple-file-cache on|auto: a streamed table reads its rows through the
-  // file cache as the host allows (model::SparseRowStoreOptions::fileCache);
-  // off, the default, uncached.
-  model::TableFileCache pleFileCache = model::TableFileCache::Off;
+  // --ple-file-cache on|auto, the default: a streamed table reads its rows
+  // through the file cache as the host allows (model::tableFileCacheOf,
+  // model::SparseRowStoreOptions::fileCache); off, uncached.
+  model::TableFileCache pleFileCache = model::TableFileCache::Auto;
   // --expert-memory: a MoE target's routed experts stream from their files
   // through a store of exactly a size (its slots, staging and tables), all
   // of it its floor, so it neither grows nor gives memory back; or load with
