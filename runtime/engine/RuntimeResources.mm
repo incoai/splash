@@ -1378,6 +1378,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
       windowPolicy = CacheWindowPolicy{.windowPages = kvLayout.windowPages(), .unitPages = kvLayout.windowUnitPages()};
     auto cache = std::make_unique<engine::Cache>(*kvPool, kvTier.get(), disk.budget, spillPolicy, windowPolicy);
     cache->sparseHistory(config.cacheHistorySpacingTokens);
+    cache->liveConversations(config.lanes);
     if (disk.space)
       cache->setDiskMeasure([space = disk.space.get()] { space->measure(); });
     if (!disk.budget && cacheDiskBytes)

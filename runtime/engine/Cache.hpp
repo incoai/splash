@@ -954,6 +954,10 @@ public:
   // Sparse history's spacing in tokens: --cache-history-spacing
   // (RuntimeResourcesConfig), and tests whose chains of a few dozen pages
   // reach it (cache-property runs it at 4 to 8 pages).
+  // The conversations that may be live at once, the runtime's lanes
+  // (--max-concurrent-requests): a copy ahead takes no chain's end among
+  // that many used last (idleEnd).
+  void liveConversations(uint32_t lanes) noexcept { liveConversations_ = lanes; }
   void sparseHistory(uint32_t tokens) noexcept { sparseHistoryTokens_ = tokens; }
   [[nodiscard]] uint32_t sparseHistoryTokens() const noexcept { return sparseHistoryTokens_; }
 
@@ -1849,7 +1853,8 @@ private:
   // A room request takes only what is worth less than what it writes (its
   // Worth: the rank of what it writes and its last use, writeWorth):
   //   a copy ahead (persistent), of what  rank 0 and history, in RAM too
-  //   memory holds                        where its state holds no bytes
+  //   memory holds                        where its state holds no bytes;
+  //                                       then an idle chain's end (idleEnd)
   //   a point's only copy (a demotion, a   ranks 0-1, and the points used
   //   state's write; rank 2)               before it (Worth::lastUse)
   //   history's copy (rank 1: what sparse  rank 0, and the rank-1 copies
@@ -1876,6 +1881,9 @@ private:
   struct DiskReplacement final {
     DiskVictim kind;
     CacheEvictionCandidate at;
+    // The state leaves memory too, and the copies only it needed with it
+    // (idleEnd).
+    bool whole = false;
   };
   // Its answer: the next victim, or refused when a point is left and none
   // was used before what the write holds.
@@ -1887,6 +1895,19 @@ private:
   // History on the SSD: superseded, by a deeper state of its chain that
   // holds an SSD copy (freeDiskSpace's table).
   [[nodiscard]] bool diskHistory(uint64_t block) const;
+  // A state below the block holds an SSD copy.
+  [[nodiscard]] bool diskPointBelow(uint64_t block) const;
+  // What a copy ahead takes once rank 0 and history are gone: the end of a
+  // conversation that is not live, the one used longest ago. An end is a
+  // point on the SSD with none below it, so a head is none while a
+  // conversation below it keeps a point; it is idle once as many ends as
+  // conversations may be live (liveConversations) were used after it, and
+  // before the write. Live conversations, no more than that many, so never
+  // take each other's ends in turn. Its state is only on the SSD, or holds
+  // no bytes and leaves memory with its copy; none in use.
+  [[nodiscard]] std::optional<DiskReplacement> idleEnd(uint64_t before) const;
+  // The copies no point needs go, as a full quota gives them up first.
+  void dropUnneededCopies();
   // A persistent tier's copy of a block a state lies at or below: a point
   // a restart takes back may restore through it.
   [[nodiscard]] bool copyUnderState(uint64_t block) const {
@@ -2261,6 +2282,8 @@ private:
   // A copy ahead found the quota full of only copies, and none has found
   // room since (freeDiskSpace's console line).
   bool quotaFullAhead_ = false;
+  // liveConversations(): the default lanes until the runtime says.
+  uint32_t liveConversations_ = 4;
   // The last room request was refused: what was left was worth no less than
   // what it would write (freeDiskSpace). Its item leaves without a copy.
   bool quotaRefused_ = false;

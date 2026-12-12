@@ -473,8 +473,11 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # adds 27 for a start that keeps the points used last within half of the
 # quota and releases the rest, and reports both (kTakenBackShare,
 # Cache::adopt), so that a quota finished conversations filled has room for
-# the next ones' points.
-ENGINE_LINE_BUDGET = 35_744
+# the next ones' points. 35,801 adds 57 for a copy ahead that takes the end
+# of a conversation used before as many others as the runtime has lanes, its
+# chain with it (Cache::idleEnd), so that a loop of new conversations keeps
+# writing points at a full quota and live ones still take none in turn.
+ENGINE_LINE_BUDGET = 35_801
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

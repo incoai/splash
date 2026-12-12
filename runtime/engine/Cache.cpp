@@ -235,8 +235,7 @@ CacheAdoption Cache::adopt(std::vector<PersistedKv> blocks, std::vector<Persiste
        diskBudget_ && diskBudget_->usedBytes() > diskBudget_->limitBytes() / kTakenBackShare &&
        states_.snapshot().entries > 1 && (oldest = states_.diskCandidate(false));) {
     static_cast<void>(releaseState(oldest->id, true, false));
-    while (unneededWindow() || kv_.unneededCopy())
-      static_cast<void>(freeDiskSpace(false, false));
+    dropUnneededCopies();
   }
   const StateCacheSnapshot held = states_.snapshot();
   result.states = held.entries;
@@ -4264,13 +4263,22 @@ bool Cache::freeDiskSpace(bool inUse, bool active, bool ahead, Worth worth) {
   case DiskVictim::StateOnly:
   case DiskVictim::StateInUse:
     quotaGaveUpState_ = true;
-    if (states_.stateResident(id))
+    if (states_.stateResident(id) && !next->whole)
       states_.dropDisk(id);
     else
       static_cast<void>(releaseState(id, true, false));
+    // An idle end's chain goes with it, whole: no copy stays that no point
+    // needs.
+    if (next->whole)
+      dropUnneededCopies();
     break;
   }
   return true;
+}
+
+void Cache::dropUnneededCopies() {
+  while (unneededWindow() || kv_.unneededCopy())
+    static_cast<void>(freeDiskSpace(false, false));
 }
 
 Cache::DiskChoice Cache::nextDiskReplacement(bool inUse, bool active, bool ahead, Worth worth) const {
@@ -4323,6 +4331,8 @@ Cache::DiskChoice Cache::nextDiskReplacement(bool inUse, bool active, bool ahead
     consider(DiskVictim::StateCopy, states_.diskCandidate(true));
     consider(DiskVictim::KvCopy, kv_.diskCandidate(true));
   }
+  if (!next && ahead)
+    next = idleEnd(worth.lastUse);
   if (next || ahead)
     return {next};
   if (forHistory)
@@ -4335,9 +4345,32 @@ Cache::DiskChoice Cache::nextDiskReplacement(bool inUse, bool active, bool ahead
   return {pick(DiskVictim::StateInUse, inUse ? states_.inUseDiskCandidate() : std::nullopt)};
 }
 
-bool Cache::diskHistory(uint64_t block) const {
-  if (!superseded(block))
-    return false;
+std::optional<Cache::DiskReplacement> Cache::idleEnd(uint64_t before) const {
+  // The ends in both orders of copies not in use, the oldest first.
+  std::vector<DiskReplacement> ends;
+  for (const bool duplicate : {false, true})
+    for (auto each = states_.diskCandidate(duplicate); each; each = states_.diskCandidate(duplicate, each)) {
+      ++searchVisits_;
+      if (!diskPointBelow(each->id))
+        ends.push_back({duplicate ? DiskVictim::StateCopy : DiskVictim::StateOnly, *each, true});
+    }
+  if (ends.size() <= liveConversations_)
+    return std::nullopt;
+  std::ranges::sort(ends, {}, [](const DiskReplacement &end) { return end.at.lastUsed; });
+  before = std::min(before, ends[ends.size() - liveConversations_].at.lastUsed);
+  for (const DiskReplacement &end : ends) {
+    if (end.at.lastUsed >= before)
+      break;
+    if (!certainReuse(end.at.id) && !states_.inUse(end.at.id) &&
+        (end.kind == DiskVictim::StateOnly || !states_.bytes(end.at.id)))
+      return end;
+  }
+  return std::nullopt;
+}
+
+bool Cache::diskHistory(uint64_t block) const { return superseded(block) && diskPointBelow(block); }
+
+bool Cache::diskPointBelow(uint64_t block) const {
   // The nearest states below it on each branch: one with an SSD copy
   // supersedes it there; one without passes the search on below it.
   for (std::vector<uint64_t> pending = kv_.children(block); !pending.empty();) {

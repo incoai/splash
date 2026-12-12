@@ -3848,9 +3848,29 @@ refused, and once the quota is full a reclaim writes what it takes, as for any
 victim without a copy, in the one replacement order below. A persistent tier copies its points, whether memory has run short or
 not and in use too, so that a start after a crash takes them back, makes room
 for it only from what is worth less than a copy of what memory holds: window
-parts no point needs, copies no state needs and history, never another
-resident conversation's point nor an only copy (`nextDiskReplacement`'s
-`ahead`). A point that finds no such room is refused and asks again at its
+parts no point needs, copies no state needs and history, and then the end of
+a conversation that is not live, never a live conversation's point
+(`nextDiskReplacement`'s `ahead`, `Cache::idleEnd`). An end is a point on the
+SSD with no point on the SSD below it: a head is none while any conversation
+below it keeps a point, so it stays for the next one to resume at. An end is
+idle once as many ends as the runtime has lanes (`--max-concurrent-requests`,
+`Cache::liveConversations`) were used after it, by the copies' recency, a
+counter, and it was used before what the copy writes; one whose state is in
+use, or of certain reuse, never goes. The one used longest ago goes first,
+its state from memory too where it holds no bytes (a state with bytes in
+memory keeps its copy), and every copy only it needed in the same step
+(`dropUnneededCopies`), so that no copy stays that no point needs; the point
+above it is then its conversation's end and goes next if more room is needed.
+Before this rule a loop whose every iteration was a new conversation on one
+head filled the quota with finished conversations, each a point a copy
+ahead took none of, and the live ones' points were refused 180 to 210 times
+an hour. The live conversations are no more than the lanes, so among
+themselves the oldest has fewer ends used after it than the rule asks, and
+none takes another's in turn: with nothing idle left the old refusal stands.
+A live conversation left unused while as many others as there are lanes ran
+after it is idle by this rule and may lose its copies, which its next stride
+writes again, once for the conversations that passed it, not in turn. A
+point that finds no such room is refused and asks again at its
 next stride; had it taken a resident conversation's point, that
 conversation's next stride would have copied its chain again whole and taken
 another's, so that conversations taking turns at a full quota rewrote each
@@ -3989,7 +4009,8 @@ a state in use. A state on the SSD is history only where a deeper state of its
 chain supersedes it and holds an SSD copy itself. A write takes room only from
 what is worth less than what it writes, its worth the rank of what it writes
 and its last use (`Cache::writeWorth`): a persistent copy ahead from rank 0 and
-history; a demotion or a state's write of a point from ranks 0 and 1 and the
+history, then from the ends of conversations that are not live
+(`Cache::idleEnd`); a demotion or a state's write of a point from ranks 0 and 1 and the
 points used before its own; a write sparse history makes of history, the
 state's and its window parts', from rank 0 and the rank-1 copies used before
 its own, never a point's only copy; a Spill lane's active KV, and the limit as

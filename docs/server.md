@@ -1139,11 +1139,20 @@ memory lets them go or a crash comes) together, the least recently used first,
 and the only copies of a prefix memory no longer holds, which cost a hit, last. A
 write takes room only from what is worth less than what it writes. A point's
 copies, being copies of what memory holds, take room only from copies no state
-needs and history: under a full quota a conversation's newer point is refused
-(`write_behind.refused`) rather than take another resident conversation's
+needs and history, and then from conversations that are not live: the newest
+point of the conversation used longest ago, with every copy only it needed,
+once as many conversations as `--max-concurrent-requests` allows at once
+were used after it. The head those conversations share stays while any of
+them keeps a point, so the next conversation resumes at it. A loop whose
+every iteration is a new conversation so keeps its newest conversations on
+the SSD, where finished ones used to fill the quota and every new point was
+refused. Between live conversations the earlier rule stands: under a full
+quota with nothing idle left a conversation's newer point is refused
+(`write_behind.refused`) rather than take another live conversation's
 point, which that conversation's next point would write again whole, and so
 on in turn (on Inkling-2-Mini at a 7G quota, 168-359 GB in 23 minutes before
-this rule). A point's chain is copied before its state, so a refused point
+that rule); as the live ones are no more than the requests that run at once,
+none of them has that many used after it. A point's chain is copied before its state, so a refused point
 leaves no state copy, only copies its next attempt goes on from, and an
 attempt that finds no room writes nothing: with nobody new arriving, a full
 quota writes nothing. Memory letting pages go writes them as before, taking
@@ -1154,12 +1163,13 @@ What a crash takes back depends on which of three states the cache is in:
 
 - While the quota has room, every conversation's newest point within a stride
   is on the SSD, and the crash bound above holds.
-- Once the quota is full, new points are refused: each conversation keeps the
+- Once the quota is full of conversations in use, as many as run at once or
+  fewer, new points are refused: each conversation keeps the
   last point it had copied, or none, and a crash loses everything past it,
-  more than a stride, up to the whole conversation. The quota does not turn
-  over by recency here: a conversation nobody has used for hours keeps its
-  point's room while memory holds it, so a restart may take that conversation
-  back whole and the one in use only up to an older point. The log says so
+  more than a stride, up to the whole conversation. The quota turns over by
+  recency only past those: a conversation used before as many others as run
+  at once gives its room up, and a crash then takes back none of it. The log
+  says so
   when a copy ahead first finds the quota full, and again each time one does
   after another found room.
 - Once memory has let go more than the quota holds, the SSD holds what memory
