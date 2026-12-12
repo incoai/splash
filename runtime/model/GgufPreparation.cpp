@@ -875,16 +875,19 @@ void writeGgufImage(metal::MetalBackend &backend, const metal::MetalBuffer &imag
   if (destination.size() != plan.bytes) throw GgufError("GGUF image size differs from its plan");
   std::vector<std::pair<uint64_t, uint64_t>> extents;
   for (const gguf::Fill &fill : plan.fills) extents.emplace_back(fill.offset, fill.bytes.size());
-  // Copies the CPU converts read whole 4-byte values; the GPU decodes the
-  // others from their rows as stored. Only a transposed copy reads a column
-  // window of its rows.
+  // Copies the CPU converts read whole 4-byte values, or, widening 16-bit
+  // floats, whole 2-byte ones (a row of one bf16 value: an MLX Gemma 4's
+  // layer_scalar; addCopyTasks splits a row's steps on 4 bytes, which keeps
+  // them whole); the GPU decodes the others from their rows as stored.
+  // Only a transposed copy reads a column window of its rows.
   std::vector<const gguf::Copy *> decoded;
   uint64_t staging = 0, ids = 0;
   for (const gguf::Copy &copy : plan.copies) {
     const bool decodes = copy.conversion == gguf::Conversion::DequantizeToFloat32;
+    const uint64_t valueBytes = copy.conversion == gguf::Conversion::WidenToFloat32 ? 2 : 4;
     if (!copy.source.rows || !copy.source.rowBytes || !validWindow(copy.source) ||
         (copy.source.windows != 1 && copy.conversion != gguf::Conversion::TransposeToFloat32) ||
-        (copy.conversion != gguf::Conversion::None && !decodes && copy.source.rowBytes % 4))
+        (copy.conversion != gguf::Conversion::None && !decodes && copy.source.rowBytes % valueBytes))
       throw GgufError("invalid prepared weight copy");
     extents.emplace_back(copy.destination, copyBytes(copy));
     if (!decodes) continue;

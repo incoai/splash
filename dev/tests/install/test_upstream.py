@@ -92,7 +92,12 @@ class UpstreamTest(unittest.TestCase):
         return output.getvalue(), warnings.getvalue()
 
     def test_every_family_names_its_own_draft_repository(self):
-        repos = [family.draft_repo for family in families.FAMILIES]
+        # Of the families a draft is released for; the others name none.
+        repos = [
+            family.draft_repo
+            for family in families.FAMILIES
+            if family.draft_repo is not None
+        ]
         # The drafts a family named before are no family's now.
         repos += [repo for family in families.FAMILIES for repo in family.former_drafts]
         for repo in repos:
@@ -2430,6 +2435,60 @@ class UpstreamTest(unittest.TestCase):
             assembly.verify(chosen.link)["sources"]["draft"]["revision"], DRAFT_COMMIT
         )
         self.assertEqual(list(moved.iterdir()), [])
+
+    def test_a_family_without_a_released_draft_installs_with_draft_model(self):
+        # A family that names no released draft and is not draft_optional:
+        # without --draft-model its models are refused before any weight
+        # downloads, and with one they install as any family's do.
+        fake = fake_hub(self, self.cache)
+        unreleased = dataclasses.replace(DENSE, draft_repo=None)
+        with mock.patch.object(families, "FAMILIES", (unreleased, MOE)):
+            with self.assertRaisesRegex(
+                models.ModelError,
+                f"^no DFlash2 draft is released for {DENSE.name}; pass "
+                f"--draft-model with the repository or local directory of a "
+                f"{DENSE.name} DFlash2 draft$",
+            ):
+                self.prepare(selection(self.root))
+            self.assertFalse(
+                [name for name in fake.downloads if name.endswith(".safetensors")]
+            )
+            local = draft_dir(self.root / "draft", DENSE)
+            chosen = selection(self.root, draft_model=str(local))
+            self.prepare(chosen)
+            # Installed, the selection (its --draft-model with it) starts
+            # again on the draft its installation records.
+            output, _ = self.prepare(chosen)
+            self.assertIn("is already installed", output)
+        self.assertEqual(
+            assembly.verify(chosen.link)["sources"]["draft"]["repo"], str(local)
+        )
+
+    def test_a_family_that_runs_without_a_draft_installs_none(self):
+        # Gemma 4's family runs in plain steps without a draft
+        # (draft_optional): without --draft-model it installs no draft and
+        # asks the Hub for none; started again it is up to date, and a draft
+        # given later is taken in.
+        fake = fake_hub(self, self.cache)
+        optional = dataclasses.replace(DENSE, draft_repo=None, draft_optional=True)
+        with mock.patch.object(families, "FAMILIES", (optional, MOE)):
+            chosen = selection(self.root)
+            output, _ = self.prepare(chosen)
+            self.assertIn("draft none (plain steps)", output)
+            record = assembly.verify(chosen.link, full=True)
+            self.assertIsNone(record["sources"]["draft"])
+            self.assertFalse(any(n.startswith("draft/") for n in record["files"]))
+            self.assertFalse(
+                [n for n in fake.downloads if "DFlash2" in n or n.startswith("draft")]
+            )
+            output, _ = self.prepare(chosen)
+            self.assertIn("is already installed", output)
+            local = draft_dir(self.root / "draft", DENSE)
+            given = selection(self.root, draft_model=str(local))
+            self.prepare(given)
+            self.assertEqual(
+                assembly.verify(given.link)["sources"]["draft"]["repo"], str(local)
+            )
 
     def test_an_incompatible_draft_is_an_error_not_a_crash(self):
         fake_hub(self, self.cache)

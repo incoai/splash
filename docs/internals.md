@@ -642,7 +642,13 @@ class of steps T falls in (`ops::ExecutionPlans::decodeRowClasses`) plus, for
 each of the step's passes over a thousand tokens of a lane's history, the
 cost k its cycles fit (`model::StepCosts::observeContext`); a lane
 holds at most eight of them unless the lanes' chances give one lane more, and
-sixteen then, which the selector packs in lane order.
+sixteen then, which the selector packs in lane order. A model loaded without
+a draft (`ModelDescriptor::draftOptional`, Gemma 4) runs no selector: its
+lanes' chances are their host chains' alone, the lookup chain's or a thinking
+end's, and the host lays the step's rows out itself
+(`Runtime::Impl::layOutPlainRows`), each lane a chain of its anchor and its
+host chain's first tokens, so a cycle whose lanes propose nothing is a step of
+a row a lane.
 
 A decode step's target forward is the prompt forward (`QwenTarget::addPrefill`
 over a chunk whose `decode` names the step's own buffers,
@@ -3208,7 +3214,11 @@ where the lane retained those rows. Both writes are one function of the runtime
 (`encodeDecodeCaptures`), which names the rows a lane retained: the path of its
 rows its acceptance wrote, whose first rows before the page both take. A
 target captures in decode where its fold gives the whole state at the page
-(`QwenTarget::foldsState`): Inkling-2-Mini's state is its convolutions' input
+(`QwenTarget::foldsState`), in its plain steps too where it was loaded without
+a draft: Gemma 4's state is its lengths, which no fold and no window add to,
+so a follow-up that renders its reply back resumes within a page of the
+reply's end, where before it resumed at the prompt's replay point and
+prefilled the reply again. Inkling-2-Mini's state is its convolutions' input
 rows alone, which its commit writes after the retained rows from the inputs
 its verify left on its own tape, and its fold is that dispatch over the
 path's first rows into the state's auxiliary state
@@ -3223,7 +3233,15 @@ what the commit writes where the lane retained exactly those rows, and leaves
 the indexer's blocks to the lane's commit; a page ends an indexer block, so a
 state's pending keys are zeros. Each such state is a rolling
 checkpoint of the reply that retires the one before it, which a preempted lane
-resumes from once its KV holds a token past it, and the last, once the request
+resumes from once its KV holds a token past it. A state of no bytes (Gemma 4's
+without a draft) retires none: it costs its tail's window units, which the
+reply's later states share but for a reply past the window, so each page's
+stays cached as opportunistic as the last (`Engine::publishStateBoundary`),
+and a next prompt that renders the reply back only to some token resumes at
+the last page it shares, not at its prompt's replay point. On the Gemma
+agent loops' log nearly every follow-up left its reply about 63 tokens before
+its end, past the last page, and prefilled a median 160 tokens of matched KV
+again. The last, once the request
 ends, is the reply's state: the point a next request whose prompt renders the
 reply back token for token resumes from, that of a reply cancelled or ended by a
 stop sequence too, as far as the prompt renders it back. The prompt's replay
@@ -3315,7 +3333,9 @@ its own sampling policy and RNG, and a greedy lane takes the argmax path in any
 batch. A batch with a constrained lane runs its cycle as three commands around
 the host mask exchange: the draft, the target forward while the server computes
 each constrained lane's masks, and the selection, in which only the constrained
-lanes read masks. A lane's mask request carries its rows as their tree,
+lanes read masks; a model loaded without a draft (Gemma 4), whose rows the
+host lays out (its anchor and its host chain, a chain the masks walk as any
+row's path), runs the last two alone. A lane's mask request carries its rows as their tree,
 each row's token and its parent row, and the server's grammar walks it depth
 first and only forward, on a copy of the request's committed matcher, each row
 with several children giving each but its last a copy of its own matcher, so
@@ -3626,7 +3646,19 @@ The tails of the points the cache keeps are cache, not counted there. The cache
   (`KvSlotLabel`), by which a start pairs them; a window part alone, which a
   crash before its base part landed leaves, stays behind, and so does a
   state whose tail holds a block without its window part; a window part no
-  state taken back needs is given up.
+  state taken back needs is given up. A start keeps the points used last
+  within half of the limit (`kTakenBackShare`, `Cache::adopt`) and releases
+  the others, the one used longest ago first, each with the K/V only it
+  restored through, so a head stays with the chains that stay; the point
+  used last stays whatever it takes. Last use is the labels' recency, a
+  counter the next process continues, not a time: a clean stop labels each
+  state with its current one (`StateCache::relabel`), a head's that of the
+  last conversation resumed through it, and after a crash a label holds the
+  recency its copy was written at. A point taken back is one no copy ahead
+  takes (`nextDiskReplacement`'s `ahead`), so without the share a quota that
+  a loop's finished conversations had filled (42 points over 10,090 MiB of
+  10 GiB) stayed full for the live ones after every restart; the start's
+  log line gives the points, KV blocks and MiB taken back and released.
 
 ## Disk tier
 
@@ -3816,9 +3848,29 @@ refused, and once the quota is full a reclaim writes what it takes, as for any
 victim without a copy, in the one replacement order below. A persistent tier copies its points, whether memory has run short or
 not and in use too, so that a start after a crash takes them back, makes room
 for it only from what is worth less than a copy of what memory holds: window
-parts no point needs, copies no state needs and history, never another
-resident conversation's point nor an only copy (`nextDiskReplacement`'s
-`ahead`). A point that finds no such room is refused and asks again at its
+parts no point needs, copies no state needs and history, and then the end of
+a conversation that is not live, never a live conversation's point
+(`nextDiskReplacement`'s `ahead`, `Cache::idleEnd`). An end is a point on the
+SSD with no point on the SSD below it: a head is none while any conversation
+below it keeps a point, so it stays for the next one to resume at. An end is
+idle once as many ends as the runtime has lanes (`--max-concurrent-requests`,
+`Cache::liveConversations`) were used after it, by the copies' recency, a
+counter, and it was used before what the copy writes; one whose state is in
+use, or of certain reuse, never goes. The one used longest ago goes first,
+its state from memory too where it holds no bytes (a state with bytes in
+memory keeps its copy), and every copy only it needed in the same step
+(`dropUnneededCopies`), so that no copy stays that no point needs; the point
+above it is then its conversation's end and goes next if more room is needed.
+Before this rule a loop whose every iteration was a new conversation on one
+head filled the quota with finished conversations, each a point a copy
+ahead took none of, and the live ones' points were refused 180 to 210 times
+an hour. The live conversations are no more than the lanes, so among
+themselves the oldest has fewer ends used after it than the rule asks, and
+none takes another's in turn: with nothing idle left the old refusal stands.
+A live conversation left unused while as many others as there are lanes ran
+after it is idle by this rule and may lose its copies, which its next stride
+writes again, once for the conversations that passed it, not in turn. A
+point that finds no such room is refused and asks again at its
 next stride; had it taken a resident conversation's point, that
 conversation's next stride would have copied its chain again whole and taken
 another's, so that conversations taking turns at a full quota rewrote each
@@ -3896,7 +3948,13 @@ With `--persistent-cache` they are `kv.slots`, `kv-window.slots` and
 `state.slots` in the cache's directory, each beside a file of its slots'
 records, and stay for the next start. Otherwise, or when another process holds that directory or it cannot be
 used, they are temporary (`$TMPDIR/splash-cache-*`), unlinked as they are
-created and gone when the engine exits. A file's slots are all the size of its
+created and gone when the engine exits. A state of no bytes, a pure-attention
+target's loaded without a draft (Gemma 4), whose state is its lengths, takes a
+slot of one page of zeros (`CompositeStateLayout::slotPayloadBytes`), as a slot
+holds no empty payload: its slot and record keep the point it resumes from,
+spilled, written ahead and across restarts, its staging is that page, and a
+restore reads nothing of it. Before, such a model's quota opened no tier and
+the start said nothing of it. A file's slots are all the size of its
 payload in host pages, a state, a block's base part or its window part, each at
 its index times that size, and a slot is acquired for the payload it will hold
 and counts what it keeps on the volume (`SlotFile::quotaBytesFor`): the
@@ -3951,7 +4009,8 @@ a state in use. A state on the SSD is history only where a deeper state of its
 chain supersedes it and holds an SSD copy itself. A write takes room only from
 what is worth less than what it writes, its worth the rank of what it writes
 and its last use (`Cache::writeWorth`): a persistent copy ahead from rank 0 and
-history; a demotion or a state's write of a point from ranks 0 and 1 and the
+history, then from the ends of conversations that are not live
+(`Cache::idleEnd`); a demotion or a state's write of a point from ranks 0 and 1 and the
 points used before its own; a write sparse history makes of history, the
 state's and its window parts', from rank 0 and the rank-1 copies used before
 its own, never a point's only copy; a Spill lane's active KV, and the limit as

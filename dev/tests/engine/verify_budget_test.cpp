@@ -753,6 +753,18 @@ void contextPerPass() {
   for (uint32_t cycle = 0; cycle < 300; ++cycle)
     costs.observeContext({1, 8, StepCosts::kNarrowCap}, eight, history, 9.0);
   require(costs.contextCost() == 0.0, "a slope below none was taken");
+  // A pass of four rows (Gemma 4's whole-history layers): 8 rows pass over
+  // 30K twice, 60, and four once.
+  StepCosts parts = table();
+  parts.setPassRows(4);
+  parts.observeContext({1, 8, StepCosts::kNarrowCap}, eight, history, 10.0 + 6.0);
+  parts.observeContext({1, 4, StepCosts::kNarrowCap}, std::vector<uint32_t>{4}, history, 10.0 + 3.0);
+  require(std::fabs(parts.contextCost() - 0.1) < 1e-9,
+          "a pass of four rows was not counted: " + std::to_string(parts.contextCost()));
+  // 8 rows in 10 + 6 beat 4 in 13 and 10.2 in 12 + 12.
+  const StepCosts::Choice two = parts.choose(spansOf(lane), history);
+  require(two.step.rows == 8 && std::fabs(two.milliseconds - 16.0) < 1e-9,
+          "a lane's second pass of four rows was not priced");
   StepCosts unmeasured(kClasses, 64, false);
   unmeasured.observeContext({1, 8, StepCosts::kNarrowCap}, eight, history, 40.0);
   require(unmeasured.contextCost() == 0.0, "an unmeasured lane count's cycle taught k");

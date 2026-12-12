@@ -1,5 +1,6 @@
 #include "engine/Engine.hpp"
 #include "AwakeClock.hpp"
+#include "StderrLine.hpp"
 #include "Supervision.hpp"
 #include "engine/EngineAllocate.hpp"
 
@@ -1109,7 +1110,7 @@ bool Engine::admit(Request &active, double now) {
     kv = allocate([&] { return cache_.restoreRequest(requestId, lookup, heldPages(active)); }, spec,
                   Refusal::Waits);
   const bool restoring =
-      lookup.state && (!lookup.state->state()->residentBytes() ||
+      lookup.state && (!lookup.state->state()->resident() ||
                        cache_.kvRestoreStatus(requestId) == KvRestoreStatus::Pending);
   if (kv.admission.granted() && (resuming || restoring)) {
     // Its new pages past the chain it restored come cleared: a resume's
@@ -1216,12 +1217,24 @@ void Engine::completeAdmission(Request &active, CacheLookup &lookup,
   cache_.recordLookup(lookup);
   // A state no RAM holds is the SSD cache's copy (Cache::recordLookup).
   const StateSource source = !lookup.state ? StateSource::None
-                             : lookup.state->state()->residentBytes() ? StateSource::Memory
+                             : lookup.state->state()->resident() ? StateSource::Memory
                                                                        : StateSource::Disk;
   const auto [reuseEnd, reuseEndTokens] = endOfReuse(lookup, std::exchange(active.failedRestoreTokens, 0));
   events_.started(active.request.id,
                   {resumeBoundary, lookup.kvBoundary, source, lookup.lostState, reuseEnd, reuseEndTokens},
                   *active.lane);
+  if (config_.logReuseDivergence)
+    if (const auto parted = cache_.divergence(active.exactTokens, promptIdentity(active.request))) {
+      const auto ids = [](std::span<const uint32_t> tokens) {
+        std::string text;
+        for (const uint32_t token : tokens.first(std::min<size_t>(tokens.size(), 8)))
+          text += ' ' + std::to_string(token);
+        return text.empty() ? std::string(" none") : text;
+      };
+      logLine("Reuse divergence · request ", active.request.id, " · cached ", resumeBoundary, " · KV ",
+              lookup.kvBoundary, " · page ", parted->page, " · token ", parted->position, " · cached ids",
+              ids(parted->cached), " · prompt ids", ids(std::span(active.exactTokens).subspan(parted->position)));
+    }
   if (active.request.returnProgress) {
     active.reportedPromptTokens = resumeBoundary;
     events_.promptProgress(active.request.id, resumeBoundary);
@@ -1499,8 +1512,10 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
   // rebuilt replay point counts as a replay-state publication, not a
   // junction.
   const bool replay = !checkpoint && objective.tokens == promptReplayBoundary(active);
-  // It and the head's state keep the lane's checkpoint cached.
-  const bool keeps = keepsCheckpoint(active, objective);
+  // It, the head's state and a reply's state of no bytes, whose tail the
+  // reply's later states share, keep the lane's checkpoint cached.
+  const bool keeps = keepsCheckpoint(active, objective) ||
+                     (checkpoint && objective.tokens > active.promptTokens && state && !state->bytes());
   uint64_t &failures = checkpoint ? counters_.checkpointPublicationFailures
                        : replay   ? counters_.replayStatePublicationFailures
                                   : counters_.junctionMaterializationFailures;

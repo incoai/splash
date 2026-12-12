@@ -356,6 +356,33 @@ const OracleTokens kInklingTokens{
                        150107, 149880, 150114, 152692, 150231, 149894, 149878, 150046, 150264, 13,     188959,
                        151319, 149941, 155939, 220,    68058,  13,     200010, 200001, 200008, 200010, 200001,
                        200004}};
+// Gemma 4's texts, the tokens of its GGUF's tokenizer and chat template with
+// thinking on (a system turn of <|think|>), each thinking prompt opening the
+// thought channel; its </think> is <channel|>.
+const OracleTokens kGemmaTokens{
+    .vocabulary = 262144,
+    // <bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\n...<turn|>\n
+    // <|turn>model\n<|channel>thought\n
+    .thinkingPrompt = {2,      105,    9731,   107,    98,     107,    106,    107,    105,    2364,   107,
+                       1613,   1418,   8355,   1548,   1534,   236743, 236770, 532,    236743, 236825, 236771,
+                       236764, 1299,   2426,   1546,   886,    684,    7464,   11247,  1680,   611,    3890,
+                       236761, 106,    107,    105,    4368,   107,    100,    45518,  107},
+    .thinkEnd = 101,
+    .thinkingEnds = {std::vector<uint32_t>{101},
+                     std::vector<uint32_t>{71692, 506, 5809, 990, 236764, 564, 735, 531, 2583, 506, 3465, 2721, 580,
+                                           506, 6972, 5467, 1492, 236761, 107, 101}},
+    // <bos><|turn>system\n<|think|>\n...<turn|>\n<|turn>user\nHello<turn|>\n
+    // <|turn>model\n<|channel>thought\n
+    .samplingSeed = {2,      105,    9731,   107,    98,     107,    47875,  522,    4514,   563,    1076,   531,
+                     1123,   11480,  236761, 7323,   1751,   13058,  1343,   506,    4209,   236764, 18855,  2307,
+                     20345,  236764, 1966,   59332,  24277,  236764, 532,    56856,  79101,  236764, 25725,  236764,
+                     532,    29972,  528,    506,    1626,   3890,   236761, 106,    107,    105,    2364,   107,
+                     9259,   106,    107,    105,    4368,   107,    100,    45518,  107},
+    // <bos><|turn>user\n...<turn|>\n<|turn>model\n<|channel>thought\n<channel|>
+    .productionSeed = {2,      105,    2364,   107,    4377,   31097,  699,    236743, 236770, 236764,
+                       5712,   1546,   1548,   532,    1061,   5422,   1463,   580,    496,    861,
+                       1757,   236761, 42940,  3097,   611,    5370,   236743, 236778, 236771, 236771,
+                       236761, 106,    107,    105,    4368,   107,    100,    45518,  107,    101}};
 // The target's texts (oracleTokens), which main chooses before any check
 // runs; the Qwen families' until then.
 const OracleTokens *targetTokens = &kQwenTokens;
@@ -368,6 +395,7 @@ uint32_t targetPaddingRows = 0;
 uint32_t imagePatchPixels = splash::ops::kImagePatchPixels;
 [[nodiscard]] const OracleTokens &oracleTokens(const model::ModelDescriptor &descriptor) {
   if (std::holds_alternative<model::Inkling2LoopLayout>(descriptor.target)) return kInklingTokens;
+  if (std::holds_alternative<model::Gemma4Layout>(descriptor.target)) return kGemmaTokens;
   return std::holds_alternative<model::FlintLayout>(descriptor.target) ? kFlintTokens : kQwenTokens;
 }
 
@@ -976,8 +1004,9 @@ StateSamples sampleCommittedState(const metal::MetalBackend &backend,
     }
   }
   // The context window's rows of the rings' positions, byte for byte: a
-  // restore copies the window and computes the rings from it again.
-  if (lengths.draftLength && lengths.hasCurrentContextWindow()) {
+  // restore copies the window and computes the rings from it again. A model
+  // without a draft keeps no context window.
+  if (layout.layers && lengths.draftLength && lengths.hasCurrentContextWindow()) {
     const auto *bytes = static_cast<const uint8_t *>(states.window(lane).contents());
     const uint64_t codeBytes = layout.contextWidth / 2;
     const uint64_t groupBytes = uint64_t{layout.contextWidth} / SPLASH_DRAFT_CONTEXT_GROUP * 4;
@@ -1397,6 +1426,10 @@ void requireRepeatedImagePlacements(model::Runtime &executor,
 void requireFullWindowRestore(model::Runtime &executor,
                               const metal::MetalBackend &backend,
                               model::QwenStateStorage &states) {
+  if (states.layout().draft.layers == 0) {
+    std::cout << "full_window_restore=SKIP (the model runs without a draft)\n";
+    return;
+  }
   constexpr uint32_t window = model::ExecutionLimits::draftContextTokens;
   constexpr uint32_t boundary = window + 64;
   std::vector<uint32_t> prompt(boundary + 64);
@@ -1453,8 +1486,12 @@ StateBytes restoredBytes(model::Runtime &executor, const model::QwenStateStorage
 
 // The rows of the positions a context window holds at `boundary`, the last
 // 2048 before it (slot position % 2048): each slot's codes, then its group
-// parameters. The window's other slots hold nothing a restore reads.
+// parameters. The window's other slots hold nothing a restore reads. A model
+// without a draft holds no window, so it has no rows to compare (the captured
+// window check requires a drafted lane to hold one).
 std::vector<uint8_t> windowRows(const std::vector<uint8_t> &window, uint32_t width, uint64_t boundary) {
+  if (window.empty())
+    return {};
   constexpr uint64_t slots = model::ExecutionLimits::draftContextTokens;
   const uint64_t codeBytes = width / 2;
   const uint64_t groupBytes = uint64_t{width} / SPLASH_DRAFT_CONTEXT_GROUP * 4;
@@ -1595,14 +1632,24 @@ void requireStatesCapturedInsideCommands(model::Runtime &executor, const metal::
   std::vector<StateBytes> capturedBytes;
   for (size_t index = 0; index < capturedAt.size(); ++index)
     capturedBytes.push_back(restoredBytes(executor, states, 410, 3, tokens, capturedAt[index], capturing.capturedStates[index]));
+  // A model without a draft has no context window (its lanes hold none), so
+  // there is no window to compare; the cell and the logits still are. A
+  // drafted model's lane holds one both before and after the command.
+  const bool windowed = states.layout().draft.layers != 0;
+  require(windowed == (!before.empty() && !after.empty()) && before.empty() == after.empty(),
+          "a lane's context window was missing, or held where the model runs without a draft");
+  if (!windowed)
+    std::cout << "captured_window=SKIP (the model runs without a draft)\n";
   // Below 2048 the command's rows from 2048 on take the first slots; past it
   // the ring wraps.
-  require(requireCapturedWindow(capturedBytes[0].window, before, after, width, end, firstCaptured, "captured at 1024") == 64 &&
-              requireCapturedWindow(capturedBytes[1].window, before, after, width, end, secondCaptured, "captured at 2080") == 32 &&
-              requireCapturedWindow(capturedBytes[2].window, before, after, width, end, end, "captured at 2112") == 0,
-          "captured windows took the wrong positions from the lane's window before the command");
-  require(std::memcmp(before.data(), after.data(), uint64_t{64} * width / 2) != 0,
-          "the command left the slots it overwrote as they were");
+  if (windowed) {
+    require(requireCapturedWindow(capturedBytes[0].window, before, after, width, end, firstCaptured, "captured at 1024") == 64 &&
+                requireCapturedWindow(capturedBytes[1].window, before, after, width, end, secondCaptured, "captured at 2080") == 32 &&
+                requireCapturedWindow(capturedBytes[2].window, before, after, width, end, end, "captured at 2112") == 0,
+            "captured windows took the wrong positions from the lane's window before the command");
+    require(std::memcmp(before.data(), after.data(), uint64_t{64} * width / 2) != 0,
+            "the command left the slots it overwrote as they were");
+  }
   // The lane's state as its codes hold it.
   decodeLane(states, 1);
   require(capturedBytes[2].cell == bytesOf(states.current(1).stateBase) && capturedBytes[2].window == after,
@@ -1620,9 +1667,10 @@ void requireStatesCapturedInsideCommands(model::Runtime &executor, const metal::
       prefill(403, secondCaptured, tokens.subspan(secondCaptured), resumedPages, resumedBoundary).first;
   const StateBytes resumedCaptured =
       restoredBytes(executor, states, 410, 3, tokens, end, resumed.capturedStates.front());
-  require(requireCapturedWindow(resumedCaptured.window, resumedBefore, bytesOf(states.window(2)), width, longer, end,
-                            "captured after a restore") == 32,
-          "the window captured after a restore took the wrong positions from the restored window");
+  if (windowed)
+    require(requireCapturedWindow(resumedCaptured.window, resumedBefore, bytesOf(states.window(2)), width, longer, end,
+                              "captured after a restore") == 32,
+            "the window captured after a restore took the wrong positions from the restored window");
 
   // The same restore from the state of commands that ended at 1024 and
   // 2080, where a bf16 state was rounded as the captured states rounded it.
@@ -2475,6 +2523,10 @@ void requireCaptureInsideItsPathMatchesExactRows(model::Runtime &executor, model
     std::cout << "decode_capture_inside_path=SKIP (the target folds no state in decode)\n";
     return;
   }
+  if (states.layout().draft.layers == 0) {
+    std::cout << "decode_capture_inside_path=SKIP (the model runs without a draft)\n";
+    return;
+  }
   const std::vector<uint32_t> pages = pageRange(100, 5);
   model::RuntimeInstrumentation::forceStepRows(executor, model::ExecutionLimits::draftQueryRows);
   const auto [length, page] = promptCrossingAPage(executor, states, chat, 2400, pages);
@@ -2567,24 +2619,31 @@ void requireCacheHitMatchesCold(model::Runtime &executor, std::span<const uint32
   const std::vector<float> fromRam = lastLogits();
   executor.end(2801);
 
-  std::unique_ptr<StateOffload> write = state->offload({});
-  require(write != nullptr, "the disk tier admitted no state");
-  while (!write->ready())
-    std::this_thread::yield();
-  require(write->finish(), "a state's write to the disk tier failed");
-  const std::shared_ptr<const CompositeState> disk = write->state();
-  write.reset();
-  beginCold(executor, makeRequest(2802, prompt, 1), 2);
-  std::unique_ptr<StateRestore> read = executor.beginRestore(2802, kBoundary, disk, true, {});
-  require(read != nullptr, "a restore from the disk tier returned no read");
-  while (!read->ready())
-    std::this_thread::yield();
-  require(read->finish(), "a restore from the disk tier failed");
-  read.reset();
-  executor.setDraftContextPlan(2802, planDraftContext(kBoundary, kLength, {}));
-  prefillChunk(executor, 2802, kBoundary, tokens.subspan(kBoundary), hitPages(44));
-  const std::vector<float> fromDisk = lastLogits();
-  executor.end(2802);
+  // A draftless pure-attention lane's state holds only its lengths (Gemma 4
+  // without a draft): nothing goes to the disk tier, which the oracle keeps
+  // off for it, so its hit is checked from RAM alone.
+  const bool onDisk = state->bytes() != 0;
+  std::vector<float> fromDisk;
+  if (onDisk) {
+    std::unique_ptr<StateOffload> write = state->offload({});
+    require(write != nullptr, "the disk tier admitted no state");
+    while (!write->ready())
+      std::this_thread::yield();
+    require(write->finish(), "a state's write to the disk tier failed");
+    const std::shared_ptr<const CompositeState> disk = write->state();
+    write.reset();
+    beginCold(executor, makeRequest(2802, prompt, 1), 2);
+    std::unique_ptr<StateRestore> read = executor.beginRestore(2802, kBoundary, disk, true, {});
+    require(read != nullptr, "a restore from the disk tier returned no read");
+    while (!read->ready())
+      std::this_thread::yield();
+    require(read->finish(), "a restore from the disk tier failed");
+    read.reset();
+    executor.setDraftContextPlan(2802, planDraftContext(kBoundary, kLength, {}));
+    prefillChunk(executor, 2802, kBoundary, tokens.subspan(kBoundary), hitPages(44));
+    fromDisk = lastLogits();
+    executor.end(2802);
+  }
 
   const auto top = [](const std::vector<float> &logits) {
     return static_cast<uint32_t>(std::max_element(logits.begin(), logits.end()) - logits.begin());
@@ -2607,12 +2666,14 @@ void requireCacheHitMatchesCold(model::Runtime &executor, std::span<const uint32
     if (p[index] != -INFINITY) divergence += std::exp(p[index]) * (p[index] - q[index]);
   std::cout << "cache_hit_cold cached_states=" << (exact ? "exact" : "codes") << " cold_top=" << top(cold)
             << " hit_top=" << top(fromRam) << " kl=" << divergence
-            << " disk_equal=" << (fromDisk == fromRam) << " exact_equal=" << (fromRam == cold) << '\n';
+            << " disk_equal=" << (onDisk ? (fromDisk == fromRam ? "1" : "0") : "no-disk-state")
+            << " exact_equal=" << (fromRam == cold) << '\n';
   require(top(fromRam) == top(cold) && divergence <= kBound,
           "a cache hit's next token or distribution left the cold prefill's bound");
   if (exact)
     require(fromRam == cold, "an exact cached state's hit gave other logits than the cold prefill");
-  require(fromDisk == fromRam, "a state read back from the disk tier restored other logits than its RAM copy");
+  if (onDisk)
+    require(fromDisk == fromRam, "a state read back from the disk tier restored other logits than its RAM copy");
   std::cout << "cache_hit_cold=PASS\n";
 }
 
@@ -2858,13 +2919,18 @@ void requireNonFiniteRowFailsOnlyItsLane(model::Runtime &executor,
   require(decoded[1].failure.empty() && !decoded[1].outputTokens.empty() &&
               !decoded[1].finished && inVocabulary(decoded[1]),
           "a non-finite lane disturbed its healthy neighbour");
-  require(ringsHoldNonFinite(states, 0),
-          "the failed decode left no row that is not finite in its draft rings");
+  // A model loaded without a draft (Gemma 4 without one) keeps no draft
+  // rings, so there is nothing for the failed cycle to leave or clear.
+  const bool rings = states.layout().draft.layers != 0;
+  if (rings)
+    require(ringsHoldNonFinite(states, 0),
+            "the failed decode left no row that is not finite in its draft rings");
   executor.end(201);
   // The next start takes the rings the failed lane returned last.
   beginCold(executor, makeRequest(210, prompt40, 16), 0);
-  require(ringsAreClear(states, 0),
-          "the failed lane's draft rings came back with what it left in them");
+  if (rings)
+    require(ringsAreClear(states, 0),
+            "the failed lane's draft rings came back with what it left in them");
   executor.end(210);
   const ModelStepResult continued =
       decodeOne(executor, 202, 40 + decoded[1].outputTokens.size(), pagesB);
@@ -2968,7 +3034,7 @@ decodeTogether(model::Runtime &executor, std::span<const uint64_t> ids,
 // replace the draft's proposals, so a decode cycle returns as many of them as
 // it verifies, and those proposals are not counted as drafted. Lanes decoded
 // together end at their own budgets, and one without a budget thinks on.
-void requireThinkingBudgetClosesThinking(model::Runtime &executor) {
+void requireThinkingBudgetClosesThinking(model::Runtime &executor, bool hasDraft) {
   const std::vector<uint32_t> &prompt = targetTokens->thinkingPrompt;
   const std::array<std::vector<uint32_t>, 3> pageTables{
       pageRange(108, 4), pageRange(116, 4), pageRange(120, 4)};
@@ -3010,7 +3076,10 @@ void requireThinkingBudgetClosesThinking(model::Runtime &executor) {
           constexpr uint32_t rows = model::ExecutionLimits::draftQueryRows;
           const std::vector<uint32_t> &cycles = generated[lane].cycles;
           const uint32_t endCycles = cycles[first + length - 1] - cycles[first] + 1;
-          require(endCycles <= 1 + (length - 1 + rows - 1) / rows,
+          // A model loaded without a draft takes the rows its step leaves
+          // its chains (Runtime::Impl::layOutPlainRows), as few as one a
+          // lane, so its end may take a cycle a token.
+          require(endCycles <= (hasDraft ? 1 + (length - 1 + rows - 1) / rows : length),
                   "a thinking budget's end took a decode cycle per token");
           mostEndCycles = std::max(mostEndCycles, endCycles);
           // A cycle that starts with no thinking token left, its anchor the
@@ -3023,9 +3092,11 @@ void requireThinkingBudgetClosesThinking(model::Runtime &executor) {
           for (const auto &[anchor, drafted] : generated[lane].drafts) {
             const uint32_t committed = static_cast<uint32_t>(anchor) + 1;
             const bool ends = committed >= first && committed < first + length;
+            // A model loaded without a draft proposes its lookup chain alone,
+            // as long as its history repeats.
             const uint32_t proposals = std::min(model::ExecutionLimits::draftProposalTokens,
                                                 committed < first ? first - committed : ~0U);
-            require(drafted == (ends ? 0 : proposals),
+            require(hasDraft ? drafted == (ends ? 0 : proposals) : drafted <= proposals,
                     "a cycle counted the end tokens it proposed as the draft's, or proposed past the thinking "
                     "it had left: " + std::to_string(drafted) + " drafted at token " + std::to_string(committed));
           }
@@ -3479,10 +3550,11 @@ void requireConstrainedFirstTokensKeepTheirLanes(model::Runtime &executor) {
 // end's tokens replace. Qwen3.8-Flash-Next's GPU hashes the PLE rows of a
 // verify's rows from their tokens and the ones before them, which must be the
 // rows the CPU hashes for a prompt of the same tokens (model::qwen4PleRows).
-void requireThinkingEndVerifiesItsTokens(model::Runtime &executor, const model::LoadedModel &model) {
+// A model loaded without a draft runs plain steps of one row a lane, so its
+// first cycle gives the end's first token alone.
+void requireThinkingEndVerifiesItsTokens(model::Runtime &executor, const model::LoadedModel &model, bool hasDraft) {
   const std::vector<uint32_t> &prompt = targetTokens->thinkingPrompt;
   const std::vector<uint32_t> &end = targetTokens->thinkingEnds[1];
-  constexpr uint32_t rows = model::ExecutionLimits::draftQueryRows;
   const uint32_t length = static_cast<uint32_t>(prompt.size());
   const std::vector<uint32_t> pages = pageRange(108, 4);
   EngineRequest request = makeRequest(321, prompt, 64);
@@ -3490,6 +3562,11 @@ void requireThinkingEndVerifiesItsTokens(model::Runtime &executor, const model::
   beginCold(executor, request, 0);
   requireOpen(prefillChunk(executor, 321, 0, prompt, pages), "thinking end fixture");
   const ModelStepResult cycle = decodeOne(executor, 321, length, pages);
+  // A model loaded without a draft verifies the rows its step's costs choose.
+  const uint32_t rows =
+      hasDraft ? model::ExecutionLimits::draftQueryRows
+               : std::clamp<uint32_t>(static_cast<uint32_t>(cycle.outputTokens.size()), 1,
+                                      model::ExecutionLimits::draftQueryRows);
   const std::vector<uint32_t> gathered = model::RuntimeInstrumentation::lastTableRows(executor, 0);
   executor.end(321);
   require(std::ranges::equal(cycle.outputTokens, std::span(end).first(rows)),
@@ -4081,6 +4158,7 @@ void requireImageRegistryKeepsOnlyHeldRows(model::Runtime &executor) {
 // to it).
 void requireBatchedLanesMatchReordered(model::Runtime &executor, const model::QwenStateStorage &states,
                                        std::span<const uint32_t> seed) {
+  const bool drafted = states.layout().draft.layers != 0;
   constexpr uint32_t kCycles = 2;
   constexpr uint32_t kPromptTokens = 160;
   // Request r's prompt, from its own offset into the seed, and its pages,
@@ -4114,6 +4192,9 @@ void requireBatchedLanesMatchReordered(model::Runtime &executor, const model::Qw
     }
     Batch batch{std::vector<std::vector<std::vector<uint32_t>>>(width), {}};
     std::vector<uint64_t> positions(width, kPromptTokens);
+    // A model loaded without a draft shares a step's rows among its lanes'
+    // lookup chains in lane order, so its lanes take their anchors alone.
+    if (!drafted) model::RuntimeInstrumentation::forceStepRows(executor, width);
     for (uint32_t cycle = 0; cycle < kCycles; ++cycle) {
       BatchPlan plan{.kind = WorkKind::Decode, .decodeStage = DecodeStage::Regular};
       std::vector<ModelBatchItem> items(width);
@@ -4125,12 +4206,16 @@ void requireBatchedLanesMatchReordered(model::Runtime &executor, const model::Qw
       for (uint32_t request = 0; request < width; ++request) {
         const ModelStepResult &result = results[laneOf(request)];
         require(result.failure.empty() && !result.finished &&
-                    result.draftedTokens == model::ExecutionLimits::draftProposalTokens,
-                label + ": a lane did not verify the draft's block");
+                    (drafted ? result.draftedTokens == model::ExecutionLimits::draftProposalTokens
+                             : result.draftedTokens == 0 && result.acceptedDraftTokens == 0 &&
+                                   result.outputTokens.size() == 1 && result.outputTokensWithoutKv == 0),
+                drafted ? label + ": a lane did not verify the draft's block"
+                        : label + ": a draftless lane did not decode one plain token");
         batch.outputs[request].push_back(result.outputTokens);
         positions[request] += result.outputTokens.size() - result.outputTokensWithoutKv;
       }
     }
+    if (!drafted) model::RuntimeInstrumentation::forceStepRows(executor, std::nullopt);
     for (uint32_t request = 0; request < width; ++request)
       batch.committed.push_back(committedState(executor, states, laneOf(request)));
     for (uint32_t request = 0; request < width; ++request) executor.end(700 + request);
@@ -7765,10 +7850,14 @@ int main(int argc, char **argv) {
               "oracle KV extent is unavailable");
     // A disk tier of two states' slots, which a state read back from the
     // disk restores through (requireCacheHitMatchesCold).
+    // A draftless pure-attention family caches no state bytes and keeps no
+    // disk tier (a slot file takes no empty slots).
     const uint64_t stateSlotBytes = model::SlotFile::slotBytesFor(stateLayout.cachedBytes());
     model::QwenStateStorage states(
         backend, admission, model.stateLayout(stateFormat, !exactCachedStates),
-        std::make_shared<model::SlotFile>(stateSlotBytes, std::make_shared<model::DiskBudget>(2 * stateSlotBytes)));
+        stateSlotBytes ? std::make_shared<model::SlotFile>(stateSlotBytes,
+                                                           std::make_shared<model::DiskBudget>(2 * stateSlotBytes))
+                       : nullptr);
     model::RuntimeContext context{backend, model, pages, states, operators, aneFfn.get()};
     context.lanes = lanes;
     // The checks compare runs of one schedule bit for bit, which a draft's
@@ -7846,6 +7935,10 @@ int main(int argc, char **argv) {
     while (states.releaseOneIdle(false)) {
     }
     if (siblingsOnly) {
+      if (states.layout().draft.layers == 0) {
+        std::cout << "paths_ignore_siblings=SKIP (the model runs without a draft)\n";
+        return 0;
+      }
       requirePathsIgnoreTheirSiblings(executor, backend, pages, model.descriptor, targetTokens->samplingSeed, states);
       std::cout << "PASS model-runtime-oracle scope=siblings-only model=" << model.name()
                 << " (a branched lane's path computes what it computes whatever its tree's other rows hold, every "
@@ -7998,16 +8091,37 @@ int main(int argc, char **argv) {
     }
     requireNonFiniteRowFailsOnlyItsLane(executor, pages, states, backend,
                                         samplingSeedTokens, prompt128);
-    requireConstrainedLaneTakesTheMasksItAskedFor(executor, model.descriptor, samplingSeedTokens);
-    requireForcedChainGrowsNoTree(executor, model.descriptor, samplingSeedTokens);
-    requireGrammarChainsAreVerified(executor, model.descriptor, samplingSeedTokens);
-    requireThinkingBudgetClosesThinking(executor);
-    requireThinkingBudgetKeepsLookupChains(executor);
-    requireConstrainedThinkingEndWaitsForItsMask(executor);
-    requireSelfOpeningThinkingBudgetCapsEveryBlock(executor);
-    requireCyclesVerifyTheirOutputLeft(executor);
-    requireConstrainedFirstTokensKeepTheirLanes(executor);
-    requireThinkingEndVerifiesItsTokens(executor, model);
+    // A model loaded without a draft decodes its constrained lanes in plain
+    // steps, whose masks gemma4-decode checks on a seeded model; the
+    // constrained checks here were written for a draft's cycles and are not
+    // yet run on such a model.
+    const bool drafted = states.layout().draft.layers != 0;
+    if (!drafted)
+      std::cout << "constrained_lanes=SKIP (the model runs without a draft)\n";
+    if (drafted)
+      requireConstrainedLaneTakesTheMasksItAskedFor(executor, model.descriptor, samplingSeedTokens);
+    if (drafted)
+      requireForcedChainGrowsNoTree(executor, model.descriptor, samplingSeedTokens);
+    if (drafted)
+      requireGrammarChainsAreVerified(executor, model.descriptor, samplingSeedTokens);
+    requireThinkingBudgetClosesThinking(executor, drafted);
+    // Plain steps of one row a lane propose no lookup chain and verify no
+    // block of rows: the lookup-chain and output-left checks are a drafted
+    // model's too.
+    if (!drafted)
+      std::cout << "thinking_budget_lookup=SKIP output_left_rows=SKIP (the model runs without a draft)\n";
+    if (drafted)
+      requireThinkingBudgetKeepsLookupChains(executor);
+    if (drafted)
+      requireConstrainedThinkingEndWaitsForItsMask(executor);
+    // Its constrained half takes a mask: a drafted model's, as above.
+    if (drafted)
+      requireSelfOpeningThinkingBudgetCapsEveryBlock(executor);
+    if (drafted)
+      requireCyclesVerifyTheirOutputLeft(executor);
+    if (drafted)
+      requireConstrainedFirstTokensKeepTheirLanes(executor);
+    requireThinkingEndVerifiesItsTokens(executor, model, drafted);
     requireStatesCapturedInsideCommands(executor, backend, pages, states, aneFfn.get(), samplingSeedTokens);
     requireCapturesOutliveTheirItems(executor, states, samplingSeedTokens);
     requireDecodeCaptureMatchesTheLane(executor, states, samplingSeedTokens);
@@ -8020,7 +8134,8 @@ int main(int argc, char **argv) {
     requirePrefillPassesMatchWhole(executor, pages, states, samplingSeedTokens, model.descriptor.hasVision());
     requireBatchedLanesMatchReordered(executor, states, samplingSeedTokens);
     requirePromptEndsShareOneHead(executor, samplingSeedTokens);
-    requireConstrainedLaneSharesDecode(executor, states, model.descriptor, samplingSeedTokens);
+    if (drafted)
+      requireConstrainedLaneSharesDecode(executor, states, model.descriptor, samplingSeedTokens);
     requireDecodedIndexMatchesPrefill(executor, pages, states, samplingSeedTokens);
 
 
@@ -8106,12 +8221,17 @@ int main(int argc, char **argv) {
               << partitionedPending.acceptedDraftTokens << '\n';
     executor.end(50);
     executor.end(51);
-    requireBranchedPathsMatchChains(executor, pages, model.descriptor, samplingSeedTokens, states);
-    // A routed target's lanes alone have no bound (requireMixedStepMatchesLanesAlone).
-    requireMixedStepMatchesLanesAlone(executor, backend, samplingSeedTokens,
-                                      model.descriptor.capabilities.vocabularySize,
-                                      sparseMoe ? std::nullopt : std::optional<double>(bound));
-    requireRowsOfNoLane(executor, samplingSeedTokens);
+    if (drafted) {
+      requireBranchedPathsMatchChains(executor, pages, model.descriptor, samplingSeedTokens, states);
+      // A routed target's lanes alone have no bound (requireMixedStepMatchesLanesAlone).
+      requireMixedStepMatchesLanesAlone(executor, backend, samplingSeedTokens,
+                                        model.descriptor.capabilities.vocabularySize,
+                                        sparseMoe ? std::nullopt : std::optional<double>(bound));
+      requireRowsOfNoLane(executor, samplingSeedTokens);
+    } else {
+      std::cout << "branched_paths_match_chains=SKIP mixed_step_matches_lanes_alone=SKIP "
+                   "rows_of_no_lane=SKIP (the model runs without a draft)\n";
+    }
 
     // A reusable composite state contains no final hidden. A fresh
     // consumer must replay at least one complete input token; that replay
@@ -8189,23 +8309,27 @@ int main(int argc, char **argv) {
     executor.end(57);
     partitionedSamplingSnapshot.reset();
 
-    const std::vector<uint32_t> prompt8(prompt16.begin(), prompt16.begin() + 8);
-    const std::vector<uint32_t> constrainedPages{20};
-    EngineRequest constrainedShort = makeRequest(56, prompt8, 1);
-    constrainedShort.constraint = ConstraintMode::TokenMask;
-    beginCold(executor, constrainedShort, 0);
-    require(prefillChunk(executor, 56, 0, prompt8, constrainedPages)
-                    .nextDecodeStage == DecodeStage::ApplyInitialMask,
-            "constrained short prefill did not ask for its first mask");
-    const std::array<uint32_t, 1> forcedMicroToken{106};
-    provideMask(executor, 56, singletonMasks(forcedMicroToken));
-    ModelStepResult forcedMicro =
-        decodeOne(executor, 56, prompt8.size(), constrainedPages,
-                  DecodeStage::ApplyInitialMask);
-    require(forcedMicro.outputTokens ==
-                std::vector<uint32_t>{forcedMicroToken.front()},
-            "constrained short prefill final hidden is unusable");
-    executor.end(56);
+    if (drafted) {
+      const std::vector<uint32_t> prompt8(prompt16.begin(), prompt16.begin() + 8);
+      const std::vector<uint32_t> constrainedPages{20};
+      EngineRequest constrainedShort = makeRequest(56, prompt8, 1);
+      constrainedShort.constraint = ConstraintMode::TokenMask;
+      beginCold(executor, constrainedShort, 0);
+      require(prefillChunk(executor, 56, 0, prompt8, constrainedPages)
+                      .nextDecodeStage == DecodeStage::ApplyInitialMask,
+              "constrained short prefill did not ask for its first mask");
+      const std::array<uint32_t, 1> forcedMicroToken{106};
+      provideMask(executor, 56, singletonMasks(forcedMicroToken));
+      ModelStepResult forcedMicro =
+          decodeOne(executor, 56, prompt8.size(), constrainedPages,
+                    DecodeStage::ApplyInitialMask);
+      require(forcedMicro.outputTokens ==
+                  std::vector<uint32_t>{forcedMicroToken.front()},
+              "constrained short prefill final hidden is unusable");
+      executor.end(56);
+    } else {
+      std::cout << "constrained_short_prefill=SKIP (the model runs without a draft)\n";
+    }
 
     // Every decode runs and verifies a draft block's eight rows a lane, its
     // anchor and the rows of its tree, and retains no more than its output
@@ -8218,80 +8342,84 @@ int main(int argc, char **argv) {
     // draft ring. Kernel tests cover the recurrence's FP64 accuracy; this
     // check does not mix prefill and decode summation orders, whose tiny
     // differences can amplify through the full model.
-    std::string comparedCounts;
-    for (uint32_t outputLimit = 2; outputLimit <= 8; ++outputLimit) {
-      uint64_t id = 10 + outputLimit;
-      EngineRequest variant = makeRequest(id, prompt129, outputLimit);
-      beginCold(executor, variant, 0);
-      restoreActivePrefix(executor, id, prompt129.size(), 128, promptSnapshot);
-      ModelStepResult result = firstStep(
-          executor,
-          prefillChunk(executor, id, 128,
-                       std::span<const uint32_t>(prompt129).subspan(128, 1),
-                       pageTable),
-          id, 129, pageTable);
-      require(result.draftedTokens >= 1, "oracle prompt ended right after prefill");
-      require(!result.outputTokens.empty() &&
-                  result.outputTokens.size() <= outputLimit,
-              "fixed DFlash-8 decode exceeded its output limit");
-      require(result.acceptedDraftTokens <= result.draftedTokens,
-              "fixed DFlash-8 acceptance accounting mismatch");
-      const size_t stored =
-          result.outputTokens.size() - result.outputTokensWithoutKv;
-      require(stored >= 1 && states.metadata(0).lengths.targetTokens ==
-                                 129 + stored,
-              "fixed DFlash-8 state length mismatch");
+    if (drafted) {
+      std::string comparedCounts;
+      for (uint32_t outputLimit = 2; outputLimit <= 8; ++outputLimit) {
+        uint64_t id = 10 + outputLimit;
+        EngineRequest variant = makeRequest(id, prompt129, outputLimit);
+        beginCold(executor, variant, 0);
+        restoreActivePrefix(executor, id, prompt129.size(), 128, promptSnapshot);
+        ModelStepResult result = firstStep(
+            executor,
+            prefillChunk(executor, id, 128,
+                         std::span<const uint32_t>(prompt129).subspan(128, 1),
+                         pageTable),
+            id, 129, pageTable);
+        require(result.draftedTokens >= 1, "oracle prompt ended right after prefill");
+        require(!result.outputTokens.empty() &&
+                    result.outputTokens.size() <= outputLimit,
+                "fixed DFlash-8 decode exceeded its output limit");
+        require(result.acceptedDraftTokens <= result.draftedTokens,
+                "fixed DFlash-8 acceptance accounting mismatch");
+        const size_t stored =
+            result.outputTokens.size() - result.outputTokensWithoutKv;
+        require(stored >= 1 && states.metadata(0).lengths.targetTokens ==
+                                   129 + stored,
+                "fixed DFlash-8 state length mismatch");
 
-      const uint64_t replayId = 100 + outputLimit;
-      std::vector<uint32_t> replayPages = pageTable;
-      // Composite snapshots exclude KV: share sealed history and give the
-      // comparison its own writable page for the speculative suffix.
-      replayPages[4] = 80;
-      EngineRequest replayRequest = makeRequest(replayId, prompt129, outputLimit);
-      replayRequest.constraint = ConstraintMode::TokenMask;
-      beginCold(executor, replayRequest, 1);
-      restoreActivePrefix(executor, replayId, prompt129.size(), 128,
-                          promptSnapshot);
-      require(prefillChunk(executor, replayId, 128,
-                           std::span<const uint32_t>(prompt129).subspan(128, 1),
-                           replayPages)
-                      .nextDecodeStage == DecodeStage::ApplyInitialMask,
-              "replay did not request its initial mask");
-      const std::array<uint32_t, 1> firstAnchor{result.outputTokens.front()};
-      provideMask(executor, replayId, singletonMasks(firstAnchor));
-      static_cast<void>(decodeOne(executor, replayId, 129, replayPages,
-                                  DecodeStage::ApplyInitialMask));
-      auto pending =
-          beginMaskedDecodeOne(executor, replayId, 129, replayPages);
-      // Its mask request simulates the rows the replay verifies, the
-      // budgeted cycle's: its anchor and its tree's rows, a draft's block.
-      require(pending.maskRequests.size() == 1, "replay proposals were not exposed");
-      const ModelMaskRequest &asked = pending.maskRequests[0];
-      require(asked.simulationTokens.size() == model::StepCosts::kNarrowCap &&
-                  result.draftedTokens + 1 == std::min<size_t>(asked.simulationTokens.size(), outputLimit),
-              "the cycle verified other rows than a draft's block");
-      const std::span<const uint32_t> path = std::span(result.outputTokens).first(stored);
-      provideMask(executor, replayId,
-                  pathMasks(asked, path, unlikeChildren(asked, pathRows(asked, path).back(), 101), 100));
-      const auto replayed = finishMaskedDecode(std::move(pending));
-      require(replayed.size() == 1 &&
-                  replayed[0].acceptedDraftTokens == stored - 1 &&
-                  replayed[0].outputTokens.size() -
-                          replayed[0].outputTokensWithoutKv == stored &&
-                  states.metadata(1).lengths.targetTokens == 129 + stored,
-              "replay did not commit exactly the supplied prefix");
-      requireCommittedStateIdentical(
-          executor, states, 0, 1, "fixed DFlash-8 retained=" + std::to_string(stored));
-      comparedCounts += (comparedCounts.empty() ? "" : ",") + std::to_string(stored);
-      executor.end(replayId);
-      executor.end(id);
+        const uint64_t replayId = 100 + outputLimit;
+        std::vector<uint32_t> replayPages = pageTable;
+        // Composite snapshots exclude KV: share sealed history and give the
+        // comparison its own writable page for the speculative suffix.
+        replayPages[4] = 80;
+        EngineRequest replayRequest = makeRequest(replayId, prompt129, outputLimit);
+        replayRequest.constraint = ConstraintMode::TokenMask;
+        beginCold(executor, replayRequest, 1);
+        restoreActivePrefix(executor, replayId, prompt129.size(), 128,
+                            promptSnapshot);
+        require(prefillChunk(executor, replayId, 128,
+                             std::span<const uint32_t>(prompt129).subspan(128, 1),
+                             replayPages)
+                        .nextDecodeStage == DecodeStage::ApplyInitialMask,
+                "replay did not request its initial mask");
+        const std::array<uint32_t, 1> firstAnchor{result.outputTokens.front()};
+        provideMask(executor, replayId, singletonMasks(firstAnchor));
+        static_cast<void>(decodeOne(executor, replayId, 129, replayPages,
+                                    DecodeStage::ApplyInitialMask));
+        auto pending =
+            beginMaskedDecodeOne(executor, replayId, 129, replayPages);
+        // Its mask request simulates the rows the replay verifies, the
+        // budgeted cycle's: its anchor and its tree's rows, a draft's block.
+        require(pending.maskRequests.size() == 1, "replay proposals were not exposed");
+        const ModelMaskRequest &asked = pending.maskRequests[0];
+        require(asked.simulationTokens.size() == model::StepCosts::kNarrowCap &&
+                    result.draftedTokens + 1 == std::min<size_t>(asked.simulationTokens.size(), outputLimit),
+                "the cycle verified other rows than a draft's block");
+        const std::span<const uint32_t> path = std::span(result.outputTokens).first(stored);
+        provideMask(executor, replayId,
+                    pathMasks(asked, path, unlikeChildren(asked, pathRows(asked, path).back(), 101), 100));
+        const auto replayed = finishMaskedDecode(std::move(pending));
+        require(replayed.size() == 1 &&
+                    replayed[0].acceptedDraftTokens == stored - 1 &&
+                    replayed[0].outputTokens.size() -
+                            replayed[0].outputTokensWithoutKv == stored &&
+                    states.metadata(1).lengths.targetTokens == 129 + stored,
+                "replay did not commit exactly the supplied prefix");
+        requireCommittedStateIdentical(
+            executor, states, 0, 1, "fixed DFlash-8 retained=" + std::to_string(stored));
+        comparedCounts += (comparedCounts.empty() ? "" : ",") + std::to_string(stored);
+        executor.end(replayId);
+        executor.end(id);
+      }
+      std::cout << "budget_mask_commits=PASS retained=" << comparedCounts << '\n';
+    } else {
+      std::cout << "budget_mask_commits=SKIP (the model runs without a draft)\n";
     }
-    std::cout << "budget_mask_commits=PASS retained=" << comparedCounts << '\n';
 
     // The next cycle folds the rows a cycle retained into the cell it writes:
     // a budgeted lane and a masked lane that retain the same rows in two
     // cycles must then hold the same GDN cell, each folded from its own tape.
-    {
+    if (drafted) {
       constexpr uint64_t id = 60, replayId = 160;
       EngineRequest budgeted = makeRequest(id, prompt129, 64);
       beginCold(executor, budgeted, 0);
@@ -8358,6 +8486,8 @@ int main(int argc, char **argv) {
               "the second cycle did not fold the first one's rows in");
       executor.end(replayId);
       executor.end(id);
+    } else {
+      std::cout << "continued_second_cycle=SKIP (the model runs without a draft)\n";
     }
 
     // A Page32 composite state followed by one replayed token must equal a cold
@@ -8496,285 +8626,289 @@ int main(int argc, char **argv) {
     executor.end(34);
     otherSnapshot.reset();
 
-    const auto beforeConstrained = executor.telemetry();
+    if (drafted) {
+      const auto beforeConstrained = executor.telemetry();
 
-    // The constraint handshake exposes the rows the cycle verifies: the
-    // pending anchor and its tree's rows, a draft's block, whatever its
-    // budget of two tokens leaves. The next mask therefore has a row before
-    // the anchor and one after each of them.
-    EngineRequest constrained = makeRequest(40, prompt129, 2);
-    constrained.constraint = ConstraintMode::TokenMask;
-    beginCold(executor, constrained, 0);
-    restoreActivePrefix(executor, 40, prompt129.size(), 128, promptSnapshot);
-    require(prefillChunk(executor, 40, 128,
-                         std::span<const uint32_t>(prompt129).subspan(128, 1),
-                         pageTable)
-                    .nextDecodeStage == DecodeStage::ApplyInitialMask,
-            "initial constrained anchor did not request empty simulation");
-    const uint32_t anchorA = 100;
-    std::array<uint32_t, 1> initialTokens{anchorA};
-    std::vector<uint32_t> initialWords = singletonMasks(initialTokens);
-    require(initialWords.size() == targetTokens->maskWords(),
-            "empty simulation did not produce exactly one mask row");
-    provideMask(executor, 40, initialWords);
-    // The first token's selection drafts nothing and, with budget left,
-    // emits nothing: the first cycle emits it.
-    const ModelStepResult anchorSelection =
-        decodeOne(executor, 40, 129, pageTable,
-                  DecodeStage::ApplyInitialMask);
-    require(anchorSelection.outputTokens.empty() &&
-                anchorSelection.draftedTokens == 0 &&
-                anchorSelection.nextDecodeStage == DecodeStage::Regular,
-            "the first token's selection drafted or emitted a token");
+      // The constraint handshake exposes the rows the cycle verifies: the
+      // pending anchor and its tree's rows, a draft's block, whatever its
+      // budget of two tokens leaves. The next mask therefore has a row before
+      // the anchor and one after each of them.
+      EngineRequest constrained = makeRequest(40, prompt129, 2);
+      constrained.constraint = ConstraintMode::TokenMask;
+      beginCold(executor, constrained, 0);
+      restoreActivePrefix(executor, 40, prompt129.size(), 128, promptSnapshot);
+      require(prefillChunk(executor, 40, 128,
+                           std::span<const uint32_t>(prompt129).subspan(128, 1),
+                           pageTable)
+                      .nextDecodeStage == DecodeStage::ApplyInitialMask,
+              "initial constrained anchor did not request empty simulation");
+      const uint32_t anchorA = 100;
+      std::array<uint32_t, 1> initialTokens{anchorA};
+      std::vector<uint32_t> initialWords = singletonMasks(initialTokens);
+      require(initialWords.size() == targetTokens->maskWords(),
+              "empty simulation did not produce exactly one mask row");
+      provideMask(executor, 40, initialWords);
+      // The first token's selection drafts nothing and, with budget left,
+      // emits nothing: the first cycle emits it.
+      const ModelStepResult anchorSelection =
+          decodeOne(executor, 40, 129, pageTable,
+                    DecodeStage::ApplyInitialMask);
+      require(anchorSelection.outputTokens.empty() &&
+                  anchorSelection.draftedTokens == 0 &&
+                  anchorSelection.nextDecodeStage == DecodeStage::Regular,
+              "the first token's selection drafted or emitted a token");
 
-    PendingMaskedDecode verify =
-        beginMaskedDecodeOne(executor, 40, 129, pageTable);
-    require(verify.maskRequests.size() == 1 &&
-                verify.maskRequests[0].requestId == 40 &&
-                verify.maskRequests[0].simulationTokens.size() == model::StepCosts::kNarrowCap &&
-                verify.maskRequests[0].simulationTokens.front() == anchorA &&
-                verify.ticket->ownsMaskWait(40),
-            "constraint proposals were not exposed during target forward");
-    const size_t verifySimulated = verify.maskRequests[0].simulationTokens.size();
-    // A successor that no proposal is.
-    const uint32_t nextB = unlikeChildren(verify.maskRequests[0], 0, 101);
-    std::vector<uint32_t> verifyWords = pathMasks(verify.maskRequests[0], std::array{anchorA}, nextB, 103);
-    require(verifyWords.size() == (verifySimulated + 1) * targetTokens->maskWords(),
-            "the verify did not produce a mask row before its anchor and one after each row");
-    provideMask(executor, 40, verifyWords);
-    auto constrainedResults = finishMaskedDecode(std::move(verify));
-    require(constrainedResults.size() == 1,
-            "constrained overlap returned the wrong batch width");
-    // The rejected proposals make the masked successor the next anchor; as
-    // the last budgeted token it is emitted at once, without a KV row. The
-    // cycle verified its anchor and its tree's rows.
-    ModelStepResult constrainedFirst = std::move(constrainedResults[0]);
-    require(constrainedFirst.nextDecodeStage == DecodeStage::Regular &&
-                constrainedFirst.outputTokens ==
-                    std::vector<uint32_t>{anchorA, nextB} &&
-                constrainedFirst.outputTokensWithoutKv == 1 &&
-                !constrainedFirst.finished &&
-                constrainedFirst.draftedTokens == std::min<size_t>(verifySimulated, 2) - 1 &&
-                constrainedFirst.acceptedDraftTokens == 0,
-            "constrained verify mask offset is incorrect");
-    executor.end(40);
+      PendingMaskedDecode verify =
+          beginMaskedDecodeOne(executor, 40, 129, pageTable);
+      require(verify.maskRequests.size() == 1 &&
+                  verify.maskRequests[0].requestId == 40 &&
+                  verify.maskRequests[0].simulationTokens.size() == model::StepCosts::kNarrowCap &&
+                  verify.maskRequests[0].simulationTokens.front() == anchorA &&
+                  verify.ticket->ownsMaskWait(40),
+              "constraint proposals were not exposed during target forward");
+      const size_t verifySimulated = verify.maskRequests[0].simulationTokens.size();
+      // A successor that no proposal is.
+      const uint32_t nextB = unlikeChildren(verify.maskRequests[0], 0, 101);
+      std::vector<uint32_t> verifyWords = pathMasks(verify.maskRequests[0], std::array{anchorA}, nextB, 103);
+      require(verifyWords.size() == (verifySimulated + 1) * targetTokens->maskWords(),
+              "the verify did not produce a mask row before its anchor and one after each row");
+      provideMask(executor, 40, verifyWords);
+      auto constrainedResults = finishMaskedDecode(std::move(verify));
+      require(constrainedResults.size() == 1,
+              "constrained overlap returned the wrong batch width");
+      // The rejected proposals make the masked successor the next anchor; as
+      // the last budgeted token it is emitted at once, without a KV row. The
+      // cycle verified its anchor and its tree's rows.
+      ModelStepResult constrainedFirst = std::move(constrainedResults[0]);
+      require(constrainedFirst.nextDecodeStage == DecodeStage::Regular &&
+                  constrainedFirst.outputTokens ==
+                      std::vector<uint32_t>{anchorA, nextB} &&
+                  constrainedFirst.outputTokensWithoutKv == 1 &&
+                  !constrainedFirst.finished &&
+                  constrainedFirst.draftedTokens == std::min<size_t>(verifySimulated, 2) - 1 &&
+                  constrainedFirst.acceptedDraftTokens == 0,
+              "constrained verify mask offset is incorrect");
+      executor.end(40);
 
-    // Accept the proposals down a path of the tree the cycle grew and reject
-    // the others. Whatever its budget of four tokens leaves, the cycle
-    // verifies a draft's block, seven proposals, the draft's largest
-    // estimates after an anchor the target did not choose, so the tree's
-    // shape is the machine's. Where the tree holds a row two deep the path is
-    // the first one's: the cycle accepts its two proposals, its masks reject
-    // the third, and the successor they select, the budget's last token, is
-    // emitted at once without a KV row. Else it is the anchor's first
-    // child's, whose successor the next cycle would emit. The mask request
-    // simulates the tree after its anchor; the verified rows are counted only
-    // after target verification.
-    EngineRequest perfectConstraint = makeRequest(44, prompt129, 4);
-    perfectConstraint.constraint = ConstraintMode::TokenMask;
-    beginCold(executor, perfectConstraint, 0);
-    restoreActivePrefix(executor, 44, prompt129.size(), 128, promptSnapshot);
-    require(prefillChunk(executor, 44, 128,
-                         std::span<const uint32_t>(prompt129).subspan(128, 1),
-                         pageTable)
-                    .nextDecodeStage == DecodeStage::ApplyInitialMask,
-            "perfect constrained accounting skipped its initial mask");
-    const uint32_t perfectAnchor = 120;
-    std::array<uint32_t, 1> perfectInitialTokens{perfectAnchor};
-    provideMask(executor, 44, singletonMasks(perfectInitialTokens));
-    static_cast<void>(decodeOne(executor, 44, 129, pageTable,
-                                DecodeStage::ApplyInitialMask));
-    PendingMaskedDecode perfectPending =
-        beginMaskedDecodeOne(executor, 44, 129, pageTable);
-    require(perfectPending.maskRequests.size() == 1,
-            "perfect constraint did not overlap its mask request");
-    const ModelMaskRequest &perfectAsked = perfectPending.maskRequests[0];
-    const std::vector<uint32_t> perfectDepths = maskDepths(perfectAsked);
-    const size_t perfectSimulated = perfectAsked.simulationTokens.size();
-    require(perfectAsked.simulationTokens.front() == perfectAnchor &&
-                perfectSimulated == model::StepCosts::kNarrowCap,
-            "perfect constraint's cycle verifies other rows than a draft's block");
-    // The tree's first row two deep, or without one its first proposal, and
-    // the tokens down to it from the anchor's.
-    const auto perfectLast = static_cast<uint32_t>(
-        std::ranges::find(perfectDepths, std::min(std::ranges::max(perfectDepths), 2U)) - perfectDepths.begin());
-    std::vector<uint32_t> perfectPath{perfectAsked.simulationTokens[perfectLast]};
-    for (uint32_t row = perfectLast; row;) {
-      row = perfectAsked.parents[row];
-      perfectPath.insert(perfectPath.begin(), perfectAsked.simulationTokens[row]);
+      // Accept the proposals down a path of the tree the cycle grew and reject
+      // the others. Whatever its budget of four tokens leaves, the cycle
+      // verifies a draft's block, seven proposals, the draft's largest
+      // estimates after an anchor the target did not choose, so the tree's
+      // shape is the machine's. Where the tree holds a row two deep the path is
+      // the first one's: the cycle accepts its two proposals, its masks reject
+      // the third, and the successor they select, the budget's last token, is
+      // emitted at once without a KV row. Else it is the anchor's first
+      // child's, whose successor the next cycle would emit. The mask request
+      // simulates the tree after its anchor; the verified rows are counted only
+      // after target verification.
+      EngineRequest perfectConstraint = makeRequest(44, prompt129, 4);
+      perfectConstraint.constraint = ConstraintMode::TokenMask;
+      beginCold(executor, perfectConstraint, 0);
+      restoreActivePrefix(executor, 44, prompt129.size(), 128, promptSnapshot);
+      require(prefillChunk(executor, 44, 128,
+                           std::span<const uint32_t>(prompt129).subspan(128, 1),
+                           pageTable)
+                      .nextDecodeStage == DecodeStage::ApplyInitialMask,
+              "perfect constrained accounting skipped its initial mask");
+      const uint32_t perfectAnchor = 120;
+      std::array<uint32_t, 1> perfectInitialTokens{perfectAnchor};
+      provideMask(executor, 44, singletonMasks(perfectInitialTokens));
+      static_cast<void>(decodeOne(executor, 44, 129, pageTable,
+                                  DecodeStage::ApplyInitialMask));
+      PendingMaskedDecode perfectPending =
+          beginMaskedDecodeOne(executor, 44, 129, pageTable);
+      require(perfectPending.maskRequests.size() == 1,
+              "perfect constraint did not overlap its mask request");
+      const ModelMaskRequest &perfectAsked = perfectPending.maskRequests[0];
+      const std::vector<uint32_t> perfectDepths = maskDepths(perfectAsked);
+      const size_t perfectSimulated = perfectAsked.simulationTokens.size();
+      require(perfectAsked.simulationTokens.front() == perfectAnchor &&
+                  perfectSimulated == model::StepCosts::kNarrowCap,
+              "perfect constraint's cycle verifies other rows than a draft's block");
+      // The tree's first row two deep, or without one its first proposal, and
+      // the tokens down to it from the anchor's.
+      const auto perfectLast = static_cast<uint32_t>(
+          std::ranges::find(perfectDepths, std::min(std::ranges::max(perfectDepths), 2U)) - perfectDepths.begin());
+      std::vector<uint32_t> perfectPath{perfectAsked.simulationTokens[perfectLast]};
+      for (uint32_t row = perfectLast; row;) {
+        row = perfectAsked.parents[row];
+        perfectPath.insert(perfectPath.begin(), perfectAsked.simulationTokens[row]);
+      }
+      provideMask(executor, 44,
+                  pathMasks(perfectAsked, perfectPath,
+                            unlikeChildren(perfectAsked, pathRows(perfectAsked, perfectPath).back(), 121), 123));
+      auto perfectResults = finishMaskedDecode(std::move(perfectPending));
+      require(perfectResults.size() == 1,
+              "perfect constrained overlap returned the wrong width");
+      ModelStepResult perfectResult = std::move(perfectResults[0]);
+      // The cycle commits its path, and after two proposals the successor too.
+      const size_t perfectAccepted = perfectPath.size() - 1;
+      const size_t perfectEmitted = perfectAccepted == 2 ? 1 : 0;
+      require(perfectResult.nextDecodeStage == DecodeStage::Regular &&
+                  perfectResult.outputTokens.size() == perfectPath.size() + perfectEmitted &&
+                  std::equal(perfectPath.begin(), perfectPath.end(), perfectResult.outputTokens.begin()) &&
+                  perfectResult.outputTokensWithoutKv == perfectEmitted &&
+                  perfectResult.draftedTokens == std::min<size_t>(perfectSimulated, 4) - 1 &&
+                  perfectResult.acceptedDraftTokens == perfectAccepted,
+              "constrained acceptance did not report its path's " + std::to_string(perfectAccepted) + " of the " +
+                  std::to_string(perfectSimulated - 1) + " proposals it verified");
+      std::cout << "constrained_path proposals=" << perfectSimulated - 1 << " accepted=" << perfectAccepted << '\n';
+      executor.end(44);
+
+      EngineRequest alternateConstraint = makeRequest(41, prompt129, 1);
+      alternateConstraint.constraint = ConstraintMode::TokenMask;
+      beginCold(executor, alternateConstraint, 0);
+      restoreActivePrefix(executor, 41, prompt129.size(), 128, promptSnapshot);
+      require(prefillChunk(executor, 41, 128,
+                           std::span<const uint32_t>(prompt129).subspan(128, 1),
+                           pageTable)
+                      .nextDecodeStage == DecodeStage::ApplyInitialMask,
+              "second exact constrained hit skipped initial mask");
+      const uint32_t anchorC = 105;
+      std::array<uint32_t, 1> alternateTokens{anchorC};
+      provideMask(executor, 41, singletonMasks(alternateTokens));
+      ModelStepResult alternateOutput =
+          decodeOne(executor, 41, 129, pageTable,
+                    DecodeStage::ApplyInitialMask);
+      require(!alternateOutput.finished &&
+                  alternateOutput.outputTokensWithoutKv == 1 &&
+                  alternateOutput.outputTokens ==
+                      std::vector<uint32_t>{anchorC} &&
+                  anchorC != anchorA,
+              "exact prefix reused the producer constraint decision");
+      executor.end(41);
+
+      // A B2 constrained cycle keeps both lanes reserved while host grammar
+      // work overlaps the target forward. No proposal/logit state is copied to
+      // a different arena lane between draft and commit. One B2 plan selects
+      // both lanes' first tokens under their masks; each lane's first cycle
+      // runs alone and the B2 cycle continues both.
+      EngineRequest crossLane0 = makeRequest(42, prompt129, 3);
+      crossLane0.constraint = ConstraintMode::TokenMask;
+      crossLane0.sampling = {
+          .temperature = 4.0F, .topP = 1.0F, .topK = 32, .seed = 7001};
+      EngineRequest crossLane1 = crossLane0;
+      crossLane1.id = 43;
+      crossLane1.sampling.seed = 7002;
+      beginCold(executor, crossLane0, 0);
+      restoreActivePrefix(executor, 42, prompt129.size(), 128, promptSnapshot);
+      beginCold(executor, crossLane1, 1);
+      restoreActivePrefix(executor, 43, prompt129.size(), 128, promptSnapshot);
+      const std::vector<uint32_t> crossPages0{0, 1, 2, 3, 36};
+      const std::vector<uint32_t> crossPages1{0, 1, 2, 3, 37};
+      BatchPlan crossReplayPlan{.kind = WorkKind::Prefill,
+                                .items = {{42, 1}, {43, 1}},
+                                .decodeStage = DecodeStage::Regular};
+      std::array<ModelBatchItem, 2> crossReplayItems{
+          withRevision({.requestId = 42, .logicalPosition = 128, .tokenCount = 1,
+                        .pageTable = crossPages0}),
+          withRevision({.requestId = 43, .logicalPosition = 128, .tokenCount = 1,
+                        .pageTable = crossPages1})};
+      const auto crossReplayToken =
+          std::span<const uint32_t>(prompt129).subspan(128, 1);
+      crossReplayItems[0].inputTokens = crossReplayToken;
+      crossReplayItems[1].inputTokens = crossReplayToken;
+      auto crossReplay = executor.prefill(crossReplayPlan, crossReplayItems);
+      require(crossReplay.size() == 2 &&
+                  crossReplay[0].consumedPromptTokens == 1 &&
+                  crossReplay[1].consumedPromptTokens == 1 &&
+                  crossReplay[0].nextDecodeStage ==
+                      DecodeStage::ApplyInitialMask &&
+                  crossReplay[1].nextDecodeStage ==
+                      DecodeStage::ApplyInitialMask,
+              "B2 recurrent restore did not replay one complete token");
+      const std::array<uint32_t, 2> crossAnchors{110, 111};
+      provideMask(executor, 42, singletonMasks(std::span(crossAnchors).first(1)));
+      provideMask(executor, 43, singletonMasks(std::span(crossAnchors).last(1)));
+      const BatchPlan crossInitialPlan{.kind = WorkKind::Decode,
+                                       .items = {{42, 0}, {43, 0}},
+                                       .decodeStage = DecodeStage::ApplyInitialMask};
+      const std::vector<ModelBatchItem> crossItems{
+          withRevision({.requestId = 42, .logicalPosition = 129, .pageTable = crossPages0}),
+          withRevision({.requestId = 43, .logicalPosition = 129, .pageTable = crossPages1})};
+      const auto crossInitial = executor.decode(crossInitialPlan, crossItems);
+      require(crossInitial.size() == 2 && crossInitial[0].outputTokens.empty() &&
+                  crossInitial[1].outputTokens.empty() &&
+                  crossInitial[0].nextDecodeStage == DecodeStage::Regular &&
+                  crossInitial[1].nextDecodeStage == DecodeStage::Regular,
+              "a B2 plan did not select both lanes' first tokens");
+      // Each lane's first cycle keeps its anchor; the masked successor, which
+      // rejects every proposal after it, becomes its next anchor.
+      std::array<uint32_t, 2> crossNext{};
+      for (uint32_t lane = 0; lane < 2; ++lane) {
+        const uint64_t id = 42 + lane;
+        PendingMaskedDecode initial = beginMaskedDecodeOne(
+            executor, id, 129, lane ? crossPages1 : crossPages0);
+        // Its anchor and its tree's rows, a draft's block, whatever its budget
+        // of three tokens leaves.
+        require(initial.maskRequests.size() == 1 &&
+                    initial.maskRequests[0].simulationTokens.size() == model::StepCosts::kNarrowCap &&
+                    initial.maskRequests[0].simulationTokens.front() ==
+                        crossAnchors[lane],
+                "B1 initial constrained cycle did not draft from its anchor");
+        crossNext[lane] = unlikeChildren(initial.maskRequests[0], 0, 112);
+        provideMask(executor, id,
+                    pathMasks(initial.maskRequests[0], std::array{crossAnchors[lane]}, crossNext[lane], 114));
+        const auto initialResults = finishMaskedDecode(std::move(initial));
+        require(initialResults.size() == 1 &&
+                    initialResults[0].outputTokens ==
+                        std::vector<uint32_t>{crossAnchors[lane]} &&
+                    initialResults[0].outputTokensWithoutKv == 0,
+                "B1 initial constrained cycle did not keep only its anchor");
+      }
+      BatchPlan crossPlan{.kind = WorkKind::Decode,
+                          .items = {{42, 0}, {43, 0}},
+                          .decodeStage = DecodeStage::Regular};
+      const std::vector<ModelBatchItem> crossCycleItems{
+          withRevision({.requestId = 42, .logicalPosition = 130, .pageTable = crossPages0}),
+          withRevision({.requestId = 43, .logicalPosition = 130, .pageTable = crossPages1})};
+      PendingMaskedDecode crossPending =
+          beginMaskedDecode(executor, crossPlan, crossCycleItems);
+      require(crossPending.maskRequests.size() == 2 &&
+                  crossPending.ticket->ownsMaskWait(42) &&
+                  crossPending.ticket->ownsMaskWait(43),
+              "B2 target forward did not own both constraint masks");
+      // Each lane's B2 cycle verifies its anchor and its tree's rows, a
+      // draft's block whatever its budget leaves; a successor rejects them all.
+      std::array<uint32_t, 2> crossRejected{};
+      std::array<size_t, 2> crossSimulated{};
+      for (uint32_t lane = 0; lane < 2; ++lane) {
+        const ModelMaskRequest &asked = crossPending.maskRequests[lane];
+        crossSimulated[lane] = asked.simulationTokens.size();
+        require(crossSimulated[lane] == model::StepCosts::kNarrowCap,
+                "a B2 constrained lane simulated other rows than a draft's block");
+        crossRejected[lane] = unlikeChildren(asked, 0, 121);
+        provideMask(executor, asked.requestId,
+                    pathMasks(asked, std::array{crossNext[lane]}, crossRejected[lane], 123));
+      }
+      auto crossResults = finishMaskedDecode(std::move(crossPending));
+      // Each lane verified its anchor and its tree's rows.
+      require(crossResults.size() == 2 &&
+                  crossResults[0].outputTokens ==
+                      std::vector<uint32_t>{crossNext[0], crossRejected[0]} &&
+                  crossResults[1].outputTokens ==
+                      std::vector<uint32_t>{crossNext[1], crossRejected[1]} &&
+                  crossResults[0].outputTokensWithoutKv == 1 &&
+                  crossResults[1].outputTokensWithoutKv == 1 &&
+                  crossResults[0].draftedTokens == std::min<size_t>(crossSimulated[0], 2) - 1 &&
+                  crossResults[1].draftedTokens == std::min<size_t>(crossSimulated[1], 2) - 1 &&
+                  crossResults[0].acceptedDraftTokens == 0 &&
+                  crossResults[1].acceptedDraftTokens == 0,
+              "B2 constrained overlap corrupted a lane");
+      const model::ModelTelemetry constrainedTelemetry =
+          executor.telemetry();
+      require(constrainedTelemetry.constrainedMaskOverlapBatches -
+                      beforeConstrained.constrainedMaskOverlapBatches == 5 &&
+                  constrainedTelemetry.constrainedMaskOverlapRequests -
+                      beforeConstrained.constrainedMaskOverlapRequests == 6 &&
+                  constrainedTelemetry.totalConstrainedTargetForwardGpuSeconds >
+                      beforeConstrained.totalConstrainedTargetForwardGpuSeconds,
+              "constrained overlap telemetry does not match B1/B2 execution");
+      executor.end(42);
+      executor.end(43);
+    } else {
+      std::cout << "constrained_overlap=SKIP (the model runs without a draft)\n";
     }
-    provideMask(executor, 44,
-                pathMasks(perfectAsked, perfectPath,
-                          unlikeChildren(perfectAsked, pathRows(perfectAsked, perfectPath).back(), 121), 123));
-    auto perfectResults = finishMaskedDecode(std::move(perfectPending));
-    require(perfectResults.size() == 1,
-            "perfect constrained overlap returned the wrong width");
-    ModelStepResult perfectResult = std::move(perfectResults[0]);
-    // The cycle commits its path, and after two proposals the successor too.
-    const size_t perfectAccepted = perfectPath.size() - 1;
-    const size_t perfectEmitted = perfectAccepted == 2 ? 1 : 0;
-    require(perfectResult.nextDecodeStage == DecodeStage::Regular &&
-                perfectResult.outputTokens.size() == perfectPath.size() + perfectEmitted &&
-                std::equal(perfectPath.begin(), perfectPath.end(), perfectResult.outputTokens.begin()) &&
-                perfectResult.outputTokensWithoutKv == perfectEmitted &&
-                perfectResult.draftedTokens == std::min<size_t>(perfectSimulated, 4) - 1 &&
-                perfectResult.acceptedDraftTokens == perfectAccepted,
-            "constrained acceptance did not report its path's " + std::to_string(perfectAccepted) + " of the " +
-                std::to_string(perfectSimulated - 1) + " proposals it verified");
-    std::cout << "constrained_path proposals=" << perfectSimulated - 1 << " accepted=" << perfectAccepted << '\n';
-    executor.end(44);
-
-    EngineRequest alternateConstraint = makeRequest(41, prompt129, 1);
-    alternateConstraint.constraint = ConstraintMode::TokenMask;
-    beginCold(executor, alternateConstraint, 0);
-    restoreActivePrefix(executor, 41, prompt129.size(), 128, promptSnapshot);
-    require(prefillChunk(executor, 41, 128,
-                         std::span<const uint32_t>(prompt129).subspan(128, 1),
-                         pageTable)
-                    .nextDecodeStage == DecodeStage::ApplyInitialMask,
-            "second exact constrained hit skipped initial mask");
-    const uint32_t anchorC = 105;
-    std::array<uint32_t, 1> alternateTokens{anchorC};
-    provideMask(executor, 41, singletonMasks(alternateTokens));
-    ModelStepResult alternateOutput =
-        decodeOne(executor, 41, 129, pageTable,
-                  DecodeStage::ApplyInitialMask);
-    require(!alternateOutput.finished &&
-                alternateOutput.outputTokensWithoutKv == 1 &&
-                alternateOutput.outputTokens ==
-                    std::vector<uint32_t>{anchorC} &&
-                anchorC != anchorA,
-            "exact prefix reused the producer constraint decision");
-    executor.end(41);
-
-    // A B2 constrained cycle keeps both lanes reserved while host grammar
-    // work overlaps the target forward. No proposal/logit state is copied to
-    // a different arena lane between draft and commit. One B2 plan selects
-    // both lanes' first tokens under their masks; each lane's first cycle
-    // runs alone and the B2 cycle continues both.
-    EngineRequest crossLane0 = makeRequest(42, prompt129, 3);
-    crossLane0.constraint = ConstraintMode::TokenMask;
-    crossLane0.sampling = {
-        .temperature = 4.0F, .topP = 1.0F, .topK = 32, .seed = 7001};
-    EngineRequest crossLane1 = crossLane0;
-    crossLane1.id = 43;
-    crossLane1.sampling.seed = 7002;
-    beginCold(executor, crossLane0, 0);
-    restoreActivePrefix(executor, 42, prompt129.size(), 128, promptSnapshot);
-    beginCold(executor, crossLane1, 1);
-    restoreActivePrefix(executor, 43, prompt129.size(), 128, promptSnapshot);
-    const std::vector<uint32_t> crossPages0{0, 1, 2, 3, 36};
-    const std::vector<uint32_t> crossPages1{0, 1, 2, 3, 37};
-    BatchPlan crossReplayPlan{.kind = WorkKind::Prefill,
-                              .items = {{42, 1}, {43, 1}},
-                              .decodeStage = DecodeStage::Regular};
-    std::array<ModelBatchItem, 2> crossReplayItems{
-        withRevision({.requestId = 42, .logicalPosition = 128, .tokenCount = 1,
-                      .pageTable = crossPages0}),
-        withRevision({.requestId = 43, .logicalPosition = 128, .tokenCount = 1,
-                      .pageTable = crossPages1})};
-    const auto crossReplayToken =
-        std::span<const uint32_t>(prompt129).subspan(128, 1);
-    crossReplayItems[0].inputTokens = crossReplayToken;
-    crossReplayItems[1].inputTokens = crossReplayToken;
-    auto crossReplay = executor.prefill(crossReplayPlan, crossReplayItems);
-    require(crossReplay.size() == 2 &&
-                crossReplay[0].consumedPromptTokens == 1 &&
-                crossReplay[1].consumedPromptTokens == 1 &&
-                crossReplay[0].nextDecodeStage ==
-                    DecodeStage::ApplyInitialMask &&
-                crossReplay[1].nextDecodeStage ==
-                    DecodeStage::ApplyInitialMask,
-            "B2 recurrent restore did not replay one complete token");
-    const std::array<uint32_t, 2> crossAnchors{110, 111};
-    provideMask(executor, 42, singletonMasks(std::span(crossAnchors).first(1)));
-    provideMask(executor, 43, singletonMasks(std::span(crossAnchors).last(1)));
-    const BatchPlan crossInitialPlan{.kind = WorkKind::Decode,
-                                     .items = {{42, 0}, {43, 0}},
-                                     .decodeStage = DecodeStage::ApplyInitialMask};
-    const std::vector<ModelBatchItem> crossItems{
-        withRevision({.requestId = 42, .logicalPosition = 129, .pageTable = crossPages0}),
-        withRevision({.requestId = 43, .logicalPosition = 129, .pageTable = crossPages1})};
-    const auto crossInitial = executor.decode(crossInitialPlan, crossItems);
-    require(crossInitial.size() == 2 && crossInitial[0].outputTokens.empty() &&
-                crossInitial[1].outputTokens.empty() &&
-                crossInitial[0].nextDecodeStage == DecodeStage::Regular &&
-                crossInitial[1].nextDecodeStage == DecodeStage::Regular,
-            "a B2 plan did not select both lanes' first tokens");
-    // Each lane's first cycle keeps its anchor; the masked successor, which
-    // rejects every proposal after it, becomes its next anchor.
-    std::array<uint32_t, 2> crossNext{};
-    for (uint32_t lane = 0; lane < 2; ++lane) {
-      const uint64_t id = 42 + lane;
-      PendingMaskedDecode initial = beginMaskedDecodeOne(
-          executor, id, 129, lane ? crossPages1 : crossPages0);
-      // Its anchor and its tree's rows, a draft's block, whatever its budget
-      // of three tokens leaves.
-      require(initial.maskRequests.size() == 1 &&
-                  initial.maskRequests[0].simulationTokens.size() == model::StepCosts::kNarrowCap &&
-                  initial.maskRequests[0].simulationTokens.front() ==
-                      crossAnchors[lane],
-              "B1 initial constrained cycle did not draft from its anchor");
-      crossNext[lane] = unlikeChildren(initial.maskRequests[0], 0, 112);
-      provideMask(executor, id,
-                  pathMasks(initial.maskRequests[0], std::array{crossAnchors[lane]}, crossNext[lane], 114));
-      const auto initialResults = finishMaskedDecode(std::move(initial));
-      require(initialResults.size() == 1 &&
-                  initialResults[0].outputTokens ==
-                      std::vector<uint32_t>{crossAnchors[lane]} &&
-                  initialResults[0].outputTokensWithoutKv == 0,
-              "B1 initial constrained cycle did not keep only its anchor");
-    }
-    BatchPlan crossPlan{.kind = WorkKind::Decode,
-                        .items = {{42, 0}, {43, 0}},
-                        .decodeStage = DecodeStage::Regular};
-    const std::vector<ModelBatchItem> crossCycleItems{
-        withRevision({.requestId = 42, .logicalPosition = 130, .pageTable = crossPages0}),
-        withRevision({.requestId = 43, .logicalPosition = 130, .pageTable = crossPages1})};
-    PendingMaskedDecode crossPending =
-        beginMaskedDecode(executor, crossPlan, crossCycleItems);
-    require(crossPending.maskRequests.size() == 2 &&
-                crossPending.ticket->ownsMaskWait(42) &&
-                crossPending.ticket->ownsMaskWait(43),
-            "B2 target forward did not own both constraint masks");
-    // Each lane's B2 cycle verifies its anchor and its tree's rows, a
-    // draft's block whatever its budget leaves; a successor rejects them all.
-    std::array<uint32_t, 2> crossRejected{};
-    std::array<size_t, 2> crossSimulated{};
-    for (uint32_t lane = 0; lane < 2; ++lane) {
-      const ModelMaskRequest &asked = crossPending.maskRequests[lane];
-      crossSimulated[lane] = asked.simulationTokens.size();
-      require(crossSimulated[lane] == model::StepCosts::kNarrowCap,
-              "a B2 constrained lane simulated other rows than a draft's block");
-      crossRejected[lane] = unlikeChildren(asked, 0, 121);
-      provideMask(executor, asked.requestId,
-                  pathMasks(asked, std::array{crossNext[lane]}, crossRejected[lane], 123));
-    }
-    auto crossResults = finishMaskedDecode(std::move(crossPending));
-    // Each lane verified its anchor and its tree's rows.
-    require(crossResults.size() == 2 &&
-                crossResults[0].outputTokens ==
-                    std::vector<uint32_t>{crossNext[0], crossRejected[0]} &&
-                crossResults[1].outputTokens ==
-                    std::vector<uint32_t>{crossNext[1], crossRejected[1]} &&
-                crossResults[0].outputTokensWithoutKv == 1 &&
-                crossResults[1].outputTokensWithoutKv == 1 &&
-                crossResults[0].draftedTokens == std::min<size_t>(crossSimulated[0], 2) - 1 &&
-                crossResults[1].draftedTokens == std::min<size_t>(crossSimulated[1], 2) - 1 &&
-                crossResults[0].acceptedDraftTokens == 0 &&
-                crossResults[1].acceptedDraftTokens == 0,
-            "B2 constrained overlap corrupted a lane");
-    const model::ModelTelemetry constrainedTelemetry =
-        executor.telemetry();
-    require(constrainedTelemetry.constrainedMaskOverlapBatches -
-                    beforeConstrained.constrainedMaskOverlapBatches == 5 &&
-                constrainedTelemetry.constrainedMaskOverlapRequests -
-                    beforeConstrained.constrainedMaskOverlapRequests == 6 &&
-                constrainedTelemetry.totalConstrainedTargetForwardGpuSeconds >
-                    beforeConstrained.totalConstrainedTargetForwardGpuSeconds,
-            "constrained overlap telemetry does not match B1/B2 execution");
-    executor.end(42);
-    executor.end(43);
 
     // Width three is a real M24 graph, never a B2+B1 decomposition or a
     // rendezvous for a fourth request. State lanes are intentionally permuted
@@ -9620,6 +9754,10 @@ int main(int argc, char **argv) {
     };
     for (RequestKind kind : {RequestKind::Greedy, RequestKind::Sampling,
                              RequestKind::Constrained}) {
+      if (kind == RequestKind::Constrained && !drafted) {
+        std::cout << "preemption_constrained=SKIP (the model runs without a draft)\n";
+        continue;
+      }
       const auto reference = runPreemption(kind, 0);
       const auto promptResumed = runPreemption(kind, 1);
       // The interrupted 32-row prefix is discarded. Both prompt-only paths
@@ -9708,20 +9846,24 @@ int main(int argc, char **argv) {
                   runPreemption(RequestKind::Sampling, 2, sampled).transcript ==
                       resumed.transcript,
               "penalized sampled recomputation is not deterministic");
-      const ops::SamplingPenalties repetition{1.3F, 0.0F, 0.0F};
-      const auto masked =
-          runPreemption(RequestKind::Constrained, 0, repetition);
-      require(
-          runPreemption(RequestKind::Constrained, 1, repetition).transcript ==
-              masked.transcript,
-          "prompt recomputation changed a penalized constrained transcript");
-      const auto maskedResumed =
-          runPreemption(RequestKind::Constrained, 2, repetition);
-      require(std::equal(maskedResumed.transcript.begin(),
-                         maskedResumed.transcript.begin() +
-                             maskedResumed.pendingAnchorIndex + 1,
-                         masked.transcript.begin()),
-              "preemption changed penalized constrained history");
+      if (drafted) {
+        const ops::SamplingPenalties repetition{1.3F, 0.0F, 0.0F};
+        const auto masked =
+            runPreemption(RequestKind::Constrained, 0, repetition);
+        require(
+            runPreemption(RequestKind::Constrained, 1, repetition).transcript ==
+                masked.transcript,
+            "prompt recomputation changed a penalized constrained transcript");
+        const auto maskedResumed =
+            runPreemption(RequestKind::Constrained, 2, repetition);
+        require(std::equal(maskedResumed.transcript.begin(),
+                           maskedResumed.transcript.begin() +
+                               maskedResumed.pendingAnchorIndex + 1,
+                           masked.transcript.begin()),
+                "preemption changed penalized constrained history");
+      } else {
+        std::cout << "preemption_penalized_constrained=SKIP (the model runs without a draft)\n";
+      }
     }
     // Sampled requests whose top_k keeps every token keep the preemption
     // guarantees and repeat under a fixed seed, at top_p 0.95 and 1. They
@@ -9782,7 +9924,7 @@ int main(int argc, char **argv) {
     // prompt with a checkpoint, prefilled in budget-sized chunks, adds what
     // its plan's spans and boundaries hold, a skipped gap and two windows
     // included.
-    {
+    if (drafted) {
       std::vector<uint32_t> prompt(3800);
       for (uint32_t index = 0; index < prompt.size(); ++index)
         prompt[index] = samplingSeedTokens[index % samplingSeedTokens.size()];
@@ -9836,12 +9978,14 @@ int main(int argc, char **argv) {
                   after.draftStateResets - before.draftStateResets == resets,
               "prefill draft telemetry does not follow the plan");
       std::cout << "draft_telemetry_follows_plan=PASS\n";
+    } else {
+      std::cout << "draft_telemetry_follows_plan=SKIP (the model runs without a draft)\n";
     }
 
     // A plan whose first capture continues a draft ring the restore skipped
     // fails the prefill that would continue the empty ring, rather than
     // building a shorter window that decode then finds incomplete.
-    {
+    if (drafted) {
       const std::vector<uint32_t> pages = pageRange(0, 8);
       beginCold(executor, makeRequest(92, prompt128, 1), 0);
       prefillChunk(executor, 92, 0, prompt128, pages);
@@ -9870,6 +10014,8 @@ int main(int argc, char **argv) {
               "a capture continued a draft ring its restore skipped");
       executor.end(93);
       std::cout << "discontinuous_capture_fails=PASS\n";
+    } else {
+      std::cout << "discontinuous_capture_fails=SKIP (the model runs without a draft)\n";
     }
     requireFullWindowRestore(executor, backend, states);
 
@@ -9957,130 +10103,135 @@ int main(int argc, char **argv) {
     // finds them stale (StepCosts::stale). The checks hold the rule, not a
     // timing: what a start measures follows the level the runtime reports.
     // Every lane count the runtime runs.
-    const uint32_t kWidths = lanes;
-    std::unordered_map<uint32_t, std::string> remembered;
-    // The times each lane count was remembered since the last start.
-    std::unordered_map<uint32_t, uint32_t> remembers;
-    context.verifyRows = model::VerifyRows::Auto;
-    context.recallStepCosts = [&](uint32_t lanes) -> std::optional<std::string> {
-      const auto found = remembered.find(lanes);
-      return found == remembered.end() ? std::nullopt : std::optional(found->second);
-    };
-    context.rememberStepCosts = [&](uint32_t lanes, std::string_view line) {
-      remembered[lanes] = line;
-      ++remembers[lanes];
-    };
-    context.forgetStepCosts = [&](uint32_t lanes) { remembered.erase(lanes); };
-    // Whether the runtime holds a cost of every point of a lane count's
-    // steps: measured, or recalled from a line of costs.
-    const auto measured = [&](uint32_t lanes) {
-      const std::vector<model::StepCosts::Point> points = model::RuntimeInstrumentation::stepPoints(*runtime, lanes);
-      return !points.empty() &&
-             std::ranges::all_of(points, [](const model::StepCosts::Point &p) { return p.milliseconds > 0.0; });
-    };
-    const auto budgeted = [&] {
-      runtime.reset();
-      const metal::AllocationResult budgetArenas =
-          governedFor(governor, "the budgeted runtime's arenas")(arenaBytes, [&] { runtime.emplace(context); });
-      require(static_cast<bool>(budgetArenas), "the budgeted runtime's arenas exceed the oracle Metal budget");
-    };
-    budgeted();
-    const bool streamed = model.expertStore() != nullptr;
-    requireBudgetedCyclesAreWellFormed(*runtime, states, model.descriptor, samplingSeedTokens, streamed);
-    requireRowsOfNoLane(*runtime, samplingSeedTokens);
-    // A target whose experts stream measures no table: its cycles' cost line
-    // prices its steps (model::CostLine).
-    if (streamed) {
-      require(remembered.empty() && model::RuntimeInstrumentation::stepPoints(*runtime, 1).empty(),
-              "a target whose experts stream measured a step table");
-      std::cout << "streamed_cost_line=PASS\n";
-    }
-    for (uint32_t lanes = 1; lanes <= kWidths && !streamed; ++lanes)
-      require(measured(lanes) && remembers[lanes] == 1,
-              "the decode warmups did not measure and remember " + std::to_string(lanes) + " lanes' step costs");
-    if (!streamed) {
-      const std::unordered_map<uint32_t, std::string> first = remembered;
-      // A start that warms one lane up to `widths`, as a start whose memory
-      // affords no more does.
-      const auto warmups = [&](uint32_t widths = 0) {
-        remembers.clear();
-        budgeted();
-        for (uint32_t width = 1; width <= (widths ? widths : kWidths); ++width)
-          static_cast<void>(runtime->warmupDecodeBatch(width));
+    if (!drafted) {
+      std::cout << "budgeted_cycles=SKIP rows_of_no_lane=SKIP recalled_step_costs=SKIP "
+                   "history_cost=SKIP (the model runs without a draft)\n";
+    } else {
+      const uint32_t kWidths = lanes;
+      std::unordered_map<uint32_t, std::string> remembered;
+      // The times each lane count was remembered since the last start.
+      std::unordered_map<uint32_t, uint32_t> remembers;
+      context.verifyRows = model::VerifyRows::Auto;
+      context.recallStepCosts = [&](uint32_t lanes) -> std::optional<std::string> {
+        const auto found = remembered.find(lanes);
+        return found == remembered.end() ? std::nullopt : std::optional(found->second);
       };
-      // A start that recalls every lane count checks their level once and
-      // measures them all again exactly where the check found them stale
-      // (its step more than kStale cheaper than the table), else none.
-      const auto followsTheRule = [&](const std::unordered_map<uint32_t, std::string> &recalled,
-                                      const std::string &what) {
-        const std::optional<double> level = model::RuntimeInstrumentation::levelRatio(*runtime);
-        require(level.has_value(), what + " did not check their level");
-        const bool stale = model::StepCosts::stale(*level);
-        for (uint32_t lanes = 1; lanes <= kWidths; ++lanes)
-          require(measured(lanes) && remembers[lanes] == (stale ? 1U : 0U) &&
-                      (remembered.at(lanes) != recalled.at(lanes)) == stale,
-                  what + (stale ? " found them stale and did not measure " : " found them level and measured ") +
-                      std::to_string(lanes) + " lanes again");
-        return *level;
+      context.rememberStepCosts = [&](uint32_t lanes, std::string_view line) {
+        remembered[lanes] = line;
+        ++remembers[lanes];
       };
-      const auto recalledStarted = std::chrono::steady_clock::now();
-      warmups();
-      const double recalledSeconds =
-          std::chrono::duration<double>(std::chrono::steady_clock::now() - recalledStarted).count();
-      std::cout << "step_costs_level_ratio=" << followsTheRule(first, "a start that recalled its step costs") << '\n';
-      // That start's runtime has served no cycle: its cost of history is none.
-      requireServedCyclesTeachHistoryCost(*runtime, samplingSeedTokens);
-      // Tables remembered at twice their cost, as a start on a busy Mac would
-      // measure them: the next start finds them stale, as no Mac halves its
-      // speed between two starts of one run, and measures them all again.
-      for (auto &[lanes, line] : remembered) {
-        std::istringstream text(first.at(lanes));
-        std::ostringstream doubled;
-        doubled << std::setprecision(9);
-        for (std::string point; text >> point;) {
-          const size_t colon = point.rfind(':');
-          doubled << (doubled.tellp() > 0 ? " " : "") << point.substr(0, colon + 1) << 2.0 * std::stod(point.substr(colon + 1));
-        }
-        line = doubled.str();
+      context.forgetStepCosts = [&](uint32_t lanes) { remembered.erase(lanes); };
+      // Whether the runtime holds a cost of every point of a lane count's
+      // steps: measured, or recalled from a line of costs.
+      const auto measured = [&](uint32_t lanes) {
+        const std::vector<model::StepCosts::Point> points = model::RuntimeInstrumentation::stepPoints(*runtime, lanes);
+        return !points.empty() &&
+               std::ranges::all_of(points, [](const model::StepCosts::Point &p) { return p.milliseconds > 0.0; });
+      };
+      const auto budgeted = [&] {
+        runtime.reset();
+        const metal::AllocationResult budgetArenas =
+            governedFor(governor, "the budgeted runtime's arenas")(arenaBytes, [&] { runtime.emplace(context); });
+        require(static_cast<bool>(budgetArenas), "the budgeted runtime's arenas exceed the oracle Metal budget");
+      };
+      budgeted();
+      const bool streamed = model.expertStore() != nullptr;
+      requireBudgetedCyclesAreWellFormed(*runtime, states, model.descriptor, samplingSeedTokens, streamed);
+      requireRowsOfNoLane(*runtime, samplingSeedTokens);
+      // A target whose experts stream measures no table: its cycles' cost line
+      // prices its steps (model::CostLine).
+      if (streamed) {
+        require(remembered.empty() && model::RuntimeInstrumentation::stepPoints(*runtime, 1).empty(),
+                "a target whose experts stream measured a step table");
+        std::cout << "streamed_cost_line=PASS\n";
       }
-      const std::unordered_map<uint32_t, std::string> slowed = remembered;
-      warmups();
-      const double slowedLevel = followsTheRule(slowed, "a start that recalled tables twice their cost");
-      require(model::StepCosts::stale(slowedLevel), "a start that recalled tables twice their cost found them level");
-      std::cout << "step_costs_slowed_ratio=" << slowedLevel << '\n';
-      // The kept tables are one start's. A start that warms a width the kept
-      // set has no table for measures every width it warms and replaces the
-      // set; one that finds them stale replaces it too, so the tables of
-      // widths it does not warm go.
-      if (kWidths > 1) {
-        remembered.erase(kWidths);
+      for (uint32_t lanes = 1; lanes <= kWidths && !streamed; ++lanes)
+        require(measured(lanes) && remembers[lanes] == 1,
+                "the decode warmups did not measure and remember " + std::to_string(lanes) + " lanes' step costs");
+      if (!streamed) {
+        const std::unordered_map<uint32_t, std::string> first = remembered;
+        // A start that warms one lane up to `widths`, as a start whose memory
+        // affords no more does.
+        const auto warmups = [&](uint32_t widths = 0) {
+          remembers.clear();
+          budgeted();
+          for (uint32_t width = 1; width <= (widths ? widths : kWidths); ++width)
+            static_cast<void>(runtime->warmupDecodeBatch(width));
+        };
+        // A start that recalls every lane count checks their level once and
+        // measures them all again exactly where the check found them stale
+        // (its step more than kStale cheaper than the table), else none.
+        const auto followsTheRule = [&](const std::unordered_map<uint32_t, std::string> &recalled,
+                                        const std::string &what) {
+          const std::optional<double> level = model::RuntimeInstrumentation::levelRatio(*runtime);
+          require(level.has_value(), what + " did not check their level");
+          const bool stale = model::StepCosts::stale(*level);
+          for (uint32_t lanes = 1; lanes <= kWidths; ++lanes)
+            require(measured(lanes) && remembers[lanes] == (stale ? 1U : 0U) &&
+                        (remembered.at(lanes) != recalled.at(lanes)) == stale,
+                    what + (stale ? " found them stale and did not measure " : " found them level and measured ") +
+                        std::to_string(lanes) + " lanes again");
+          return *level;
+        };
+        const auto recalledStarted = std::chrono::steady_clock::now();
+        warmups();
+        const double recalledSeconds =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - recalledStarted).count();
+        std::cout << "step_costs_level_ratio=" << followsTheRule(first, "a start that recalled its step costs") << '\n';
+        // That start's runtime has served no cycle: its cost of history is none.
+        requireServedCyclesTeachHistoryCost(*runtime, samplingSeedTokens);
+        // Tables remembered at twice their cost, as a start on a busy Mac would
+        // measure them: the next start finds them stale, as no Mac halves its
+        // speed between two starts of one run, and measures them all again.
+        for (auto &[lanes, line] : remembered) {
+          std::istringstream text(first.at(lanes));
+          std::ostringstream doubled;
+          doubled << std::setprecision(9);
+          for (std::string point; text >> point;) {
+            const size_t colon = point.rfind(':');
+            doubled << (doubled.tellp() > 0 ? " " : "") << point.substr(0, colon + 1) << 2.0 * std::stod(point.substr(colon + 1));
+          }
+          line = doubled.str();
+        }
+        const std::unordered_map<uint32_t, std::string> slowed = remembered;
+        warmups();
+        const double slowedLevel = followsTheRule(slowed, "a start that recalled tables twice their cost");
+        require(model::StepCosts::stale(slowedLevel), "a start that recalled tables twice their cost found them level");
+        std::cout << "step_costs_slowed_ratio=" << slowedLevel << '\n';
+        // The kept tables are one start's. A start that warms a width the kept
+        // set has no table for measures every width it warms and replaces the
+        // set; one that finds them stale replaces it too, so the tables of
+        // widths it does not warm go.
+        if (kWidths > 1) {
+          remembered.erase(kWidths);
+          warmups();
+          for (uint32_t lanes = 1; lanes <= kWidths; ++lanes)
+            require(measured(lanes) && remembers[lanes] == 1,
+                    "a start that warmed past the kept tables did not measure and remember " + std::to_string(lanes) +
+                        " lanes again");
+          for (auto &[lanes, line] : remembered) line = slowed.at(lanes);
+          warmups(kWidths - 1);
+          const std::optional<double> level = model::RuntimeInstrumentation::levelRatio(*runtime);
+          require(level && model::StepCosts::stale(*level) && !remembered.contains(kWidths),
+                  "a start of fewer widths that recalled tables twice their cost kept the table of " +
+                      std::to_string(kWidths) + " lanes");
+        }
+        // A remembered line of points another build's classes made, beside the
+        // first start's tables of the other lane counts: the lane count is not
+        // recalled, so the start forgets the others and measures and remembers
+        // them all. Its costs lie far below any step's, so that a line recalled
+        // in error would pass its level check and keep every table. verify-budget
+        // holds the refusal of a line of a point at no cost.
+        remembered = first;
+        const std::string foreign = "8:8:0.001 16:16:0.001";
+        remembered[1] = foreign;
         warmups();
         for (uint32_t lanes = 1; lanes <= kWidths; ++lanes)
-          require(measured(lanes) && remembers[lanes] == 1,
-                  "a start that warmed past the kept tables did not measure and remember " + std::to_string(lanes) +
-                      " lanes again");
-        for (auto &[lanes, line] : remembered) line = slowed.at(lanes);
-        warmups(kWidths - 1);
-        const std::optional<double> level = model::RuntimeInstrumentation::levelRatio(*runtime);
-        require(level && model::StepCosts::stale(*level) && !remembered.contains(kWidths),
-                "a start of fewer widths that recalled tables twice their cost kept the table of " +
-                    std::to_string(kWidths) + " lanes");
+          require(measured(lanes) && remembers[lanes] == 1 && remembered[1] != foreign,
+                  "a start that recalled a line of another build's steps did not measure and remember " +
+                      std::to_string(lanes) + " lanes again");
+        std::cout << "recalled_step_costs=PASS decode_warmups_seconds=" << recalledSeconds << '\n';
       }
-      // A remembered line of points another build's classes made, beside the
-      // first start's tables of the other lane counts: the lane count is not
-      // recalled, so the start forgets the others and measures and remembers
-      // them all. Its costs lie far below any step's, so that a line recalled
-      // in error would pass its level check and keep every table. verify-budget
-      // holds the refusal of a line of a point at no cost.
-      remembered = first;
-      const std::string foreign = "8:8:0.001 16:16:0.001";
-      remembered[1] = foreign;
-      warmups();
-      for (uint32_t lanes = 1; lanes <= kWidths; ++lanes)
-        require(measured(lanes) && remembers[lanes] == 1 && remembered[1] != foreign,
-                "a start that recalled a line of another build's steps did not measure and remember " +
-                    std::to_string(lanes) + " lanes again");
-      std::cout << "recalled_step_costs=PASS decode_warmups_seconds=" << recalledSeconds << '\n';
     }
     std::cout << "model_runtime_oracle_test: PASS\n";
     return 0;

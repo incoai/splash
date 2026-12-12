@@ -49,6 +49,14 @@ inline constexpr uint32_t kAttentionMaximumSplits = SPLASH_ATTENTION_MAXIMUM_SPL
   return (rows + kAttentionTileRows - 1) / kAttentionTileRows;
 }
 
+// The rows of a tile one pass over a sequence's history serves: a tile's,
+// or a part's where a GQA group of `group` query heads at `headDimension`
+// runs its tile in parts (SPLASH_ATTENTION_TILE_PARTS_D), each of which reads
+// the history again.
+[[nodiscard]] constexpr uint32_t attentionPassRows(uint32_t group, uint32_t headDimension) noexcept {
+  return kAttentionTileRows / SPLASH_ATTENTION_TILE_PARTS_D(group, headDimension);
+}
+
 // The most pages a tile reads with a window of windowTokens keys before each
 // row: its keys span windowTokens + kAttentionTileRows tokens, which may
 // straddle a page boundary at either end.
@@ -106,6 +114,18 @@ struct AttentionVariant final {
   // selected list can use instead of full committed history.
   uint32_t selectedBlocks = 0;
   bool operator==(const AttentionVariant &) const = default;
+};
+
+// What a geometry's kernels compute beyond its heads, gate and
+// RoPE, as a target's layout states it (PagedAttention::compiles): its scores'
+// scale (0 for 1/sqrt(head dimension), model::QwenTargetDimensions::
+// attentionScale), a weightless RMS norm of its values (valueNorm), and
+// values that are the k projection's rows (sharedKv, K = V). Every family's
+// but Gemma 4's are the defaults.
+struct AttentionTraits final {
+  float scoreScale = 0.0F;
+  bool valueNorm = false;
+  bool sharedKv = false;
 };
 
 // The block lists a sparse plan's tiles attend through (metal/abi/
@@ -286,10 +306,19 @@ public:
   [[nodiscard]] static AttentionWorkspace workspace(uint32_t slots, uint32_t queryHeads, kv::Layout layout);
   // Whether the compiled geometry of `queryHeads` over a layout's KV heads
   // (kCompiledAttention) computes attention as a target's layout states it:
-  // gated or not, rotating `rotaryPairs` pairs. Throws for a geometry with
-  // no kernels.
+  // gated or not, rotating `rotaryPairs` pairs (the pairs of its RoPE table's
+  // rows), with `traits`. Throws for a geometry with no kernels.
   [[nodiscard]] static bool compiles(uint32_t queryHeads, kv::Layout layout, bool gated,
-                                     uint32_t rotaryPairs);
+                                     uint32_t rotaryPairs, AttentionTraits traits = {});
+  // The kernels a geometry's operations dispatch, for tests: the
+  // path commit of a layout's pages (addPathCommit: a view's, of the base
+  // page, kv::Layout::pageLayout, or the pages' own), the q/k projection of a
+  // variant with F32 or bf16 norms (addProjection), and the width of its
+  // packed projection rows (q, gates, k and, unless K = V, v).
+  [[nodiscard]] static std::string pathCommitKernel(kv::Layout layout);
+  [[nodiscard]] static std::string projectionKernel(uint32_t queryHeads, kv::Layout layout,
+                                                    AttentionVariant variant, bool float32Norms);
+  [[nodiscard]] static uint64_t packedRowWidth(uint32_t queryHeads, kv::Layout layout);
 
   // A sequence's chunk: `chunkTokens` rows after `logicalPosition`, staged
   // `chunkStride` rows per KV head, its page table `pageTableEntries` long.
@@ -363,6 +392,14 @@ public:
   static void addPathCommit(metal::CommandGraph &graph, kv::Layout layout, uint32_t regions, uint32_t extentPages,
                             std::span<const metal::MetalBuffer> pageTables, std::span<const uint32_t> committed,
                             uint32_t laneRows, const metal::MetalBuffer &paths);
+  // addProjection's query heads alone, of packed rows whose K and V heads are
+  // never read: a query that attends keys and values already in the pages
+  // (Gemma 4's MTP drafter), which it writes nothing into.
+  static void addQueries(metal::CommandGraph &graph, metal::MetalBuffer packed, const NormWeights &queryNorm,
+                         metal::MetalBuffer ropeCos, metal::MetalBuffer ropeSin, metal::MetalBuffer queries,
+                         SplashKvLayer layer, std::span<const metal::MetalBuffer> pageTables,
+                         std::span<const kv::ChunkedPrefillParams> sequences, const AttentionRows &rows,
+                         uint32_t queryHeads, kv::Layout layout, AttentionVariant variant = {});
 
 private:
   // Gathers a plan's sequences into dispatches that fit its workspace.

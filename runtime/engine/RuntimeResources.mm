@@ -174,8 +174,10 @@ void reportDiskTier(const DiskSpace &space, const model::DiskBudget &budget, uin
   line << "; ";
   if (kvSlotBytes)
     line << "KV pages of " << kvSlotBytes / 1024 << " KiB and ";
-  line << "states of " << mebibytes(stateBytes) << " MiB, a state's write staging through "
-       << mebibytes(stateBytes) << " MiB of the memory plan, held while the cache takes writes; --max-cache-disk 0 "
+  const std::string state =
+      stateBytes < kMiB ? std::to_string(stateBytes / 1024) + " KiB" : std::to_string(mebibytes(stateBytes)) + " MiB";
+  line << "states of " << state << ", a state's write staging through " << state
+       << " of the memory plan, held while the cache takes writes; --max-cache-disk 0 "
        << "turns it off.";
   logLine(line.str());
 }
@@ -531,7 +533,7 @@ std::string startMemoryRefusal(std::string_view why) {
 
 void requireLoadedModel(const model::LoadedModel &loaded) {
   if (!loaded.targetActualAllocatedBytes() ||
-      !loaded.draft.actualAllocatedBytes ||
+      (!loaded.draft.actualAllocatedBytes && !loaded.draft.layout.absent()) ||
       (loaded.descriptor.hasVision() && !loaded.vision.actualAllocatedBytes) ||
       loaded.manifestFingerprintSha256.empty() ||
       loaded.targetManifestFingerprint().empty()) {
@@ -601,6 +603,8 @@ std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
   // page's form (KvSlotLabel). A layout without one keeps the line it had.
   if (kv.windowedLayers)
     canonical << " window " << kv.windowTokens << " layers 0x" << std::hex << kv.windowedLayers << std::dec;
+  // A base view's arrangement in its slots (kv::Layout::baseKvHeads); a layout without one keeps its line.
+  if (kv.hasBaseView()) canonical << " base-view " << kv.baseKvHeads << ' ' << kv.baseHeadDimension << " v1";
   // How a slot holds a page; nothing for the spans' order, so the caches
   // written before slots had another order stay valid.
   canonical << KvPageTier::slotFormatToken(kv) << '\n'
@@ -776,7 +780,9 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   model::CompositeStateLayout stateLayout = config.model.stateLayout;
   stateLayout.target.format = config.stateFormat;
   stateLayout.target.cachedCodes = !config.exactCachedStates;
-  const uint64_t stateBytes = stateLayout.cachedBytes();
+  // A state's slot: a page for a state of no bytes, which the tier keeps as a
+  // resume point beside its KV as any other.
+  const uint64_t stateBytes = stateLayout.slotPayloadBytes();
   const bool automaticDisk = config.cacheDisk.automatic;
   const uint64_t cacheDiskBytes = automaticDisk ? kAutomaticCacheDiskBytes : config.cacheDisk.bytes;
   // A state's write to the disk tier stages through one buffer of a state's
@@ -882,7 +888,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
          .kvSlotBytes = kvSlotBytes,
          .stateSlotBytes = model::SlotFile::slotBytesFor(stateBytes),
          .activeLimitBytes = activeLimitBytes,
-         .cachedStateBytes = stateBytes,
+         .cachedStateBytes = stateLayout.cachedBytes(),
          .groupPages = groupPages,
          .lanes = lanes});
   };
@@ -952,7 +958,10 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                                    .expertFloorBytes = plan.expertFloorBytes,
                                    .expertFloorShare = plan.expertFloorShare,
                                    .readers = readers,
-                                   .weights = config.weights};
+                                   .weights = config.weights,
+                                   .mtpDepth = config.mtpDepth,
+                                   .mtpBfloat16 = config.mtpBfloat16,
+                                   .mtpKeepList = config.mtpKeepList};
   };
   model::ModelLoadOptions loadOptions;
   // The room the stores' plan leaves cached states beside the K/V.
@@ -1369,6 +1378,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
       windowPolicy = CacheWindowPolicy{.windowPages = kvLayout.windowPages(), .unitPages = kvLayout.windowUnitPages()};
     auto cache = std::make_unique<engine::Cache>(*kvPool, kvTier.get(), disk.budget, spillPolicy, windowPolicy);
     cache->sparseHistory(config.cacheHistorySpacingTokens);
+    cache->liveConversations(config.lanes);
     if (disk.space)
       cache->setDiskMeasure([space = disk.space.get()] { space->measure(); });
     if (!disk.budget && cacheDiskBytes)
@@ -1489,7 +1499,9 @@ void RuntimeResources::adoptPersistentCache() {
   persistentCache_.states->finishAdoption();
   logLine("Persistent cache ", directory.path().string(), ": took back ", adoption.states,
           " restore points over ", adoption.blocks, " KV blocks (", adoption.bytes / kMiB,
-          " MiB); left ", adoption.dropped, " copies behind.",
+          " MiB); released ", adoption.releasedStates, " older points over ", adoption.releasedBlocks,
+          " KV blocks (", adoption.releasedBytes / kMiB, " MiB) to keep within 1/", kTakenBackShare,
+          " of the quota; left ", adoption.dropped, " copies behind.",
           directory.uncleanExit() ? " The last process did not stop cleanly." : "");
   // A file cut short, one line each: what was wrong, and what the start
   // took back of the restore points the state file's records describe.

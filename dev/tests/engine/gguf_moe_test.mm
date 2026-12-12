@@ -153,6 +153,10 @@ using namespace moe_fixture;
 #define GGUF_MOE_GATE_SOFTCAP 0
 #define GGUF_MOE_UP_SOFTCAP 0
 #endif
+// gguf-moe-gemma: Gemma 4's GELU-tanh experts (ops::MoeActivation::GeluTanh).
+#ifndef GGUF_MOE_GELU_TANH
+#define GGUF_MOE_GELU_TANH false
+#endif
 constexpr uint32_t kHidden = GGUF_MOE_HIDDEN;
 constexpr uint32_t kIntermediate = GGUF_MOE_INTERMEDIATE;
 constexpr uint32_t kExperts = GGUF_MOE_EXPERTS;
@@ -169,7 +173,9 @@ constexpr MoeShape kShape{.hiddenSize = kHidden,
                           .selectionBias = GGUF_MOE_SELECTION_BIAS,
                           .routedScale = GGUF_MOE_ROUTED_SCALE,
                           .gateSoftcap = GGUF_MOE_GATE_SOFTCAP,
-                          .upSoftcap = GGUF_MOE_UP_SOFTCAP};
+                          .upSoftcap = GGUF_MOE_UP_SOFTCAP,
+                          .activation = GGUF_MOE_GELU_TANH ? splash::ops::MoeActivation::GeluTanh
+                                                           : splash::ops::MoeActivation::Silu};
 static_assert(kShape.valid(), "the test's routing is compiled");
 // The 64-row passes are compiled for a routing of one shared slice or none
 // (ops::MoePlan refuses two slices 64-row tiles): gguf-moe-sigmoid runs 8- and
@@ -203,10 +209,14 @@ double upFactor(double u) {
   return kShape.upSoftcap ? kShape.upSoftcap * std::tanh(u / kShape.upSoftcap) : u;
 }
 double gateFactor(double g) {
+  if (GGUF_MOE_GELU_TANH) return 0.5 * g * (1.0 + std::tanh(0.7978845608028654 * (g + 0.044715 * g * g * g)));
   return kShape.gateSoftcap ? kShape.gateSoftcap * std::tanh(g / kShape.gateSoftcap) / (1.0 + std::exp(-g)) : silu(g);
 }
 // Found by ternary search; at a gate softcap of 4.
-constexpr double kGateArgmin = GGUF_MOE_GATE_SOFTCAP == 4 ? -1.218755728162627 : kSiluArgmin;
+// gelu_pytorch_tanh's minimum (-0.170040750571254) by ternary search.
+constexpr double kGateArgmin = GGUF_MOE_GELU_TANH          ? -0.7524614184790372
+                               : GGUF_MOE_GATE_SOFTCAP == 4 ? -1.218755728162627
+                                                            : kSiluArgmin;
 static_assert(GGUF_MOE_GATE_SOFTCAP == 0 || GGUF_MOE_GATE_SOFTCAP == 4, "the gate factor's minimum is known");
 
 // fp32 accumulation of n exact products: at most n u sum |x w| (u = 2^-24).
@@ -1069,7 +1079,16 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
             lo = std::min(lo, uc * sc);
             hi = std::max(hi, uc * sc);
           }
-        const double slack = std::ldexp(std::max(std::fabs(lo), std::fabs(hi)), -8) + 1e-7;
+        // GELU-tanh (gguf-moe-gemma): the kernel's fp32 1 + tanh(z) cancels for a negative gate, where
+        // precise::tanh is within a few ulps (2^-24 each) of -1, or is -1, which makes the gate factor exactly 0
+        // past g ~ -5.1. Its absolute error is then up to 0.5 |g| x 8 ulps, times the up factor, a term the
+        // relative slack misses (an M5 Max, staged decode B64: 0 outside [0.000000, 0.000001]). Emulated
+        // on the CPU (bf16 g in [-7, -3], |u| 0.5-8, tanh +-4 ulps): the old bound fails 1,505,976 of 3,600,090
+        // such cases, this one none.
+        double slack = std::ldexp(std::max(std::fabs(lo), std::fabs(hi)), -8) + 1e-7;
+        if (GGUF_MOE_GELU_TANH)
+          slack += std::max(std::fabs(upFactor(bf16(u.value - eu))), std::fabs(upFactor(bf16(u.value + eu)))) * 0.5 *
+                   std::max(std::fabs(g0), std::fabs(g1)) * std::ldexp(1.0, -21);
         const float got = float(intermediate[uint64_t{grouped} * kIntermediate + n]);
         h[n] = got;
         const double exact = upFactor(bf16(u.value)) * gateFactor(bf16(g.value));

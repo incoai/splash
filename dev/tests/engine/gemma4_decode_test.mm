@@ -1,0 +1,1313 @@
+// A Gemma 4 loaded without a draft (ModelDescriptor::draftOptional) decodes
+// in plain steps whose rows past a lane's anchor hold its lookup chain
+// (Runtime::Impl::layOutPlainRows), on a small MLX checkpoint of the family
+// (TestCheckpoint.hpp smallGemma4: two sliding layers and a full one) whose
+// values are seeded, so that a token follows from its whole context: a row
+// attended wrongly, or an accepted row's K/V left out of its slot, selects
+// another token some cycles later.
+// - A request's tokens are the plain decode's, token for token but at the
+//   plain decode's own near ties (kNearTie), whatever rows its cycles take:
+//   its anchors alone (forceStepRows of a row a lane, a plain one-token
+//   decode), the rows its cycles choose, before any cost is measured and by
+//   the costs a start measures, under --verify-rows all, and a forced
+//   verify block a lane; for prompts that repeat themselves and prompts that
+//   do not, before, across and past the sliding window, with and without stop
+//   tokens, under a thinking budget whose end is a forced chain, and two
+//   lanes in one step as each alone.
+// - A prompt that repeats itself has its lookup proposals accepted: fewer
+//   cycles than tokens.
+// - A proposal head's chains (RuntimeInstrumentation::proposeHead, standing
+//   in for Gemma 4's MTP head) are verified where no lookup chain matches:
+//   right, partly wrong or all wrong, the tokens are the plain decode's, and
+//   right ones are accepted.
+// - A start measures the step costs of such a model as of any other
+//   (Runtime::warmupDecodeBatch).
+// - A reply captures its states in decode, and a follow-up that renders it
+//   back resumes within a page of its end and decodes as a cold prompt does;
+//   so does one that renders back only its start, from an earlier state.
+// - A constrained request (a parity grammar) takes only tokens its grammar
+//   admits, whatever rows its cycles take, beside an unconstrained lane.
+//
+//   gemma4-decode METALLIB
+
+#include "TestCheckpoint.hpp"
+#include "engine/MemoryGovernor.hpp"
+#include "engine/Types.hpp"
+#include "metal/MetalBackend.hpp"
+#include "metal/CommandGraph.hpp"
+#include "metal/abi/KvExtent.h"
+#include "model/Gemma4Mtp.hpp"
+#include "model/ModelFactory.hpp"
+#include "model/QwenState.hpp"
+#include "model/Runtime.hpp"
+#include "model/RuntimeInstrumentation.hpp"
+#include "ops/PageStorage.hpp"
+#include "ops/PagedAttention.hpp"
+
+#import <Foundation/Foundation.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <map>
+#include <cstdio>
+#include <deque>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <memory>
+#include <numeric>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <tuple>
+#include <vector>
+
+using namespace splash;
+using namespace splash::engine;
+
+namespace {
+
+// The lanes of the two-lane case, and the most tokens a lane holds: a prompt
+// past the sliding layers' window (kWindow) and its answer.
+constexpr uint32_t kLanes = 2;
+constexpr uint32_t kWindow = 1024;
+constexpr uint32_t kLaneTokens = kWindow + 512;
+// A request's answer: enough cycles for a wrong row to show.
+constexpr uint32_t kAnswer = 96;
+// How far below the plain decode's selection, in its own logits, a token
+// another step's rounding selects may lie. The seeded model's router takes
+// its two experts of eight at margins a step's rounding crosses: a prefill
+// of a decoded answer's first half and the one-row decode of it part by up to
+// 2.21 (of a mean 4.3 between a row's best logit and its median one), and
+// the steps of more rows from the one-row decode by up to 2.35 (M3 Pro).
+constexpr float kNearTie = 3.0F;
+
+void require(bool condition, const std::string &message) {
+  if (!condition) throw std::runtime_error(message);
+}
+
+// The checkpoint's tensors with seeded values in place of zeros: each
+// quantized module's codes any bits, its weights so spread evenly over
+// [-1/8, 1/8] (4-bit codes c: c / 60 - 1/8), the router's rows over
+// [-1/2, 1/2], and every norm's and scale's multiplier 1.
+std::vector<test::SyntheticTensor> seeded(std::vector<test::SyntheticTensor> tensors) {
+  uint64_t state = 2612;
+  const auto next = [&] {
+    state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+    return static_cast<uint32_t>(state >> 33);
+  };
+  const auto bf16 = [](float value) { return static_cast<uint16_t>(std::bit_cast<uint32_t>(value) >> 16); };
+  for (test::SyntheticTensor &tensor : tensors) {
+    if (!tensor.data.empty() || !tensor.name.starts_with("language_model.model.")) continue;
+    const uint64_t count =
+        std::accumulate(tensor.shape.begin(), tensor.shape.end(), uint64_t{1}, std::multiplies<>());
+    if (tensor.dtype == "U32") {
+      tensor.data.resize(count * 4);
+      for (uint8_t &byte : tensor.data) byte = static_cast<uint8_t>(next());
+      continue;
+    }
+    const bool router = tensor.name.ends_with("router.proj.weight");
+    const float fixed = tensor.name.ends_with(".scales") ? 1.0F / 60.0F : tensor.name.ends_with(".biases") ? -0.125F : 1.0F;
+    for (uint64_t index = 0; index < count; ++index) {
+      const uint16_t bits = bf16(router ? static_cast<float>(next() % 1024) / 1024.0F - 0.5F : fixed);
+      tensor.data.insert(tensor.data.end(), {static_cast<uint8_t>(bits), static_cast<uint8_t>(bits >> 8)});
+    }
+  }
+  return tensors;
+}
+
+// What a request's decode gave: its tokens, the cycles that made them, and
+// the lookup proposals its cycles verified and accepted.
+struct Decoded final {
+  std::vector<uint32_t> tokens;
+  uint32_t cycles = 0;
+  uint32_t proposed = 0;
+  uint32_t accepted = 0;
+  uint32_t mostRows = 0;
+  // Of a decode of the anchors alone: the logits that selected each token,
+  // its prompt's last row's and then each cycle's one row's.
+  std::vector<std::vector<float>> logits;
+  // Of a decode that captures its reply's states: how many its cycles
+  // sealed, and the last, at `capturedAt` tokens.
+  uint32_t captures = 0;
+  std::shared_ptr<const CompositeState> captured;
+  uint32_t capturedAt = 0;
+  // Every state it sealed, by its tokens.
+  std::vector<std::pair<uint32_t, std::shared_ptr<const CompositeState>>> states;
+};
+
+// How a run's cycles take their rows.
+enum class Rows {
+  // The anchors alone: a plain decode of a token a cycle.
+  Anchors,
+  // As the cycles choose them (--verify-rows auto).
+  Chosen,
+  // A verify block a lane, forced: each lane's lookup chain, then its anchor.
+  Block,
+};
+
+struct Request final {
+  std::vector<uint32_t> prompt;
+  bool ignoreStops = false;
+  std::optional<ThinkingBudget> thinking{};
+  // Its cycles capture the state of each page their rows may reach, as the
+  // engine reserves a reply's (Engine::reserveReplyCapture).
+  bool captures = false;
+  // It resumes from this state at `resumeAt` tokens of its prompt, whose
+  // K/V up to there its lane's pages hold, and prefills the rest.
+  std::shared_ptr<const CompositeState> resume{};
+  uint32_t resumeAt = 0;
+  // Constrained by a grammar of alternating parity (parityMasks): its first
+  // token even, each one after a token of the other parity; or by one that
+  // admits every token, whose masks change nothing.
+  bool parity = false;
+  bool admitsAll = false;
+  [[nodiscard]] bool constrained() const noexcept { return parity || admitsAll; }
+};
+
+// The masks of a parity grammar's request (Request::parity) for a cycle's
+// rows, as a server's grammar finds them along each row's path: one before
+// the anchor, which admits it, then one after each row's token, which admits
+// the tokens of the other parity. A token's parity is the whole state, so a
+// row's parents do not matter. Initial: the first token's, the even ones.
+// All: every mask admits every token (Request::admitsAll).
+std::vector<uint32_t> parityMasks(std::span<const uint32_t> rows, uint32_t vocabulary, bool initial = false,
+                                  bool all = false) {
+  const uint32_t words = model::maskWordsPerToken(vocabulary);
+  const auto admit = [&](std::vector<uint32_t> &masks, uint32_t parity) {
+    const size_t base = masks.size();
+    masks.resize(base + words, 0);
+    for (uint32_t token = all ? 0 : parity; token < vocabulary; token += all ? 1 : 2)
+      masks[base + token / 32] |= 1u << (token % 32);
+  };
+  std::vector<uint32_t> masks;
+  if (initial) {
+    admit(masks, 0);
+    return masks;
+  }
+  admit(masks, rows[0] % 2);
+  for (const uint32_t token : rows) admit(masks, 1 - token % 2);
+  return masks;
+}
+
+// A draftless model root of the small Gemma 4, its runtime's KV and states.
+class Harness final {
+public:
+  // With a drafter's tensors (model-mtp.safetensors beside the target's),
+  // loaded 4-bit or as stored.
+  explicit Harness(const char *metallib, std::vector<test::SyntheticTensor> drafter = {}, bool bfloat16 = false,
+                   const std::string &name = "", std::filesystem::path keepList = {})
+      : drafter_(std::move(drafter)), bfloat16_(bfloat16), keepList_(std::move(keepList)),
+        root_(std::filesystem::temp_directory_path() /
+              ("gemma4-decode-test-" + std::to_string(getpid()) + name)),
+        backend_(metallib), model_(load()), operators_(backend_.capabilities(), ops::Int8Activations::Off),
+        governor_(backend_, backend_.capabilities().recommendedMaxWorkingSetBytes, 1, 1, queryHostMemory, 0),
+        claim_(governor_, governor_.ledger().open({.cls = ClaimClass::Floor})) {
+    const kv::Layout layout = model_.targetKvLayout(kv::Format::BFloat16);
+    const uint32_t extent = layout.maximumExtentPages();
+    lanePages_ = kLaneTokens / kv::kPageTokens;
+    // Each block's window unit lies past every lane's base pages, and the
+    // storage holds a start's runway, whose warmups lay their own pages.
+    const uint32_t stride = kLanes * lanePages_;
+    const uint32_t runway =
+        model::ExecutionLimits::runwayPages(extent, model::ExecutionLimits::defaultLanes, layout.blockPages());
+    const uint32_t pageCount = (std::max(stride * layout.blockPages(), runway) + extent - 1) / extent * extent;
+    for (uint32_t table = 0; table + 1 < layout.blockPages(); ++table) windowOffsets_.push_back((table + 1) * stride);
+    pages_ = std::make_unique<kv::PageStorage>(backend_, governor_.allocationAdmission(), layout, pageCount, extent);
+    for (uint32_t index = 0; index < pageCount / extent; ++index)
+      require(static_cast<bool>(pages_->allocateExtent(index)), "could not allocate the KV extents");
+    states_ = std::make_unique<model::QwenStateStorage>(backend_, governor_.allocationAdmission(),
+                                                        model_.stateLayout(ops::GdnStateFormat::Float32), nullptr);
+  }
+  ~Harness() { std::filesystem::remove_all(root_); }
+
+  [[nodiscard]] uint32_t vocabulary() const { return layout_.vocabularySize; }
+  [[nodiscard]] const model::Gemma4Layout &layoutOf() const { return layout_; }
+  [[nodiscard]] const model::LoadedModel &model() const { return model_; }
+  [[nodiscard]] metal::MetalBackend &backend() { return backend_; }
+  [[nodiscard]] const ops::ExecutionPlans &operators() const { return operators_; }
+  [[nodiscard]] const kv::PageStorage &pages() const { return *pages_; }
+  [[nodiscard]] uint32_t lanePages() const { return lanePages_; }
+  // The value of the target's token table at (token, column): its 4-bit code
+  // times the seeded scale 1/60 plus the bias -1/8, each a bf16.
+  [[nodiscard]] double embedding(uint32_t token, uint32_t column) const {
+    const uint64_t word = (uint64_t{token} * layout_.hiddenSize + column) / 8;
+    uint32_t bits = 0;
+    std::memcpy(&bits, embeddingCodes_.data() + word * 4, 4);
+    const auto bf16 = [](float value) {
+      return static_cast<double>(std::bit_cast<float>(std::bit_cast<uint32_t>(value) & 0xffff0000U));
+    };
+    return static_cast<double>(bits >> (4 * (column % 8)) & 15U) * bf16(1.0F / 60.0F) + bf16(-0.125F);
+  }
+  // Lane 0's page of `layer` that holds position `position`: its base page,
+  // or its window unit's page.
+  [[nodiscard]] uint32_t lanePage(uint32_t layer, uint64_t position) const {
+    const uint32_t base = static_cast<uint32_t>(position / kv::kPageTokens);
+    const uint32_t block = pages_->layout().blockPage(layer);
+    return block ? base + windowOffsets_.at(block - 1) : base;
+  }
+
+  // A runtime of its own, measured as a start measures it (`costs`) or not,
+  // under --verify-rows auto or all.
+  [[nodiscard]] std::unique_ptr<model::Runtime> runtime(model::VerifyRows verifyRows = model::VerifyRows::Auto,
+                                                        const std::optional<std::string> &costs = {}) {
+    model::RuntimeContext context{backend_, model_, *pages_, *states_, operators_};
+    context.verifyRows = verifyRows;
+    context.recallStepCosts = [costs](uint32_t lanes) { return lanes == 1 ? costs : std::nullopt; };
+    return std::make_unique<model::Runtime>(context);
+  }
+
+  // The requests, a lane each, prefilled in a command of their own and then
+  // decoded together, a cycle a step, to `answer` tokens or a stop token.
+  // `atEnd` sees each lane's request, the K/V rows its pages hold and its
+  // tokens before it ends.
+  std::vector<Decoded> decode(model::Runtime &executor, const std::vector<Request> &requests, Rows rows,
+                              uint32_t answer = kAnswer,
+                              const std::function<void(uint64_t, uint64_t, const Decoded &)> &atEnd = {}) {
+    const auto lanes = static_cast<uint32_t>(requests.size());
+    const auto row = [&](uint32_t lane) {
+      const std::span<const float> logits = model::RuntimeInstrumentation::lastLogits(executor, lane);
+      return std::vector<float>(logits.begin(), logits.begin() + layout_.vocabularySize);
+    };
+    model::RuntimeInstrumentation::forceStepRows(executor, rows == Rows::Anchors ? std::optional(lanes) : std::nullopt);
+    if (rows == Rows::Block)
+      model::RuntimeInstrumentation::skipDraft(executor, model::ExecutionLimits::targetVerifyRows);
+    std::vector<Decoded> result(lanes);
+    std::vector<uint64_t> ids(lanes), positions(lanes);
+    std::vector<std::vector<uint32_t>> tables(lanes);
+    std::vector<bool> open(lanes, true);
+    for (uint32_t lane = 0; lane < lanes; ++lane) {
+      EngineRequest request;
+      request.id = ids[lane] = ++id_;
+      request.prompt = requests[lane].prompt;
+      request.maxNewTokens = answer;
+      request.flags = requests[lane].ignoreStops ? RequestIgnoreEndOfSequence : 0;
+      request.thinkingBudget = requests[lane].thinking;
+      if (requests[lane].constrained()) request.constraint = ConstraintMode::TokenMask;
+      executor.beginColdRequest(request.modelView(), lane);
+      tables[lane].resize(lanePages_);
+      std::iota(tables[lane].begin(), tables[lane].end(), lane * lanePages_);
+      const auto count = static_cast<uint32_t>(request.prompt.size());
+      const uint32_t from = requests[lane].resume ? requests[lane].resumeAt : 0;
+      if (requests[lane].resume) {
+        require(!executor.beginRestore(request.id, from, requests[lane].resume, true, {}),
+                "a RAM state's restore returned a read");
+        executor.setDraftContextPlan(request.id, planDraftContext(from, count, {}));
+      }
+      BatchPlan prefill{
+          .kind = WorkKind::Prefill, .items = {{request.id, count - from, from}}, .decodeStage = DecodeStage::Regular};
+      ModelBatchItem item = windowed(ModelBatchItem{request.id, from, count - from, tables[lane], 1});
+      item.inputTokens = std::span(requests[lane].prompt).subspan(from);
+      std::vector<ModelStepResult> prefilled = executor.prefill(prefill, std::span(&item, 1));
+      require(prefilled.size() == 1 && prefilled[0].failure.empty(), "a prompt's prefill failed");
+      if (requests[lane].constrained()) {
+        require(prefilled[0].nextDecodeStage == DecodeStage::ApplyInitialMask,
+                "a constrained prompt's prefill asked for no first mask");
+        const std::optional<std::string> refused = executor.provideMask(
+            request.id, parityMasks({}, layout_.vocabularySize, true, requests[lane].admitsAll), {});
+        require(!refused, "a draftless model refused a constrained request's first mask: " + refused.value_or(""));
+        BatchPlan first{.kind = WorkKind::Decode, .items = {{request.id, 0}}, .decodeStage = DecodeStage::ApplyInitialMask};
+        ModelBatchItem selection = windowed(ModelBatchItem{request.id, count, 0, tables[lane], 1});
+        prefilled = executor.decode(first, std::span(&selection, 1));
+        require(prefilled.size() == 1 && prefilled[0].failure.empty(), "a constrained lane's first selection failed");
+      }
+      positions[lane] = count;
+      if (rows == Rows::Anchors) result[lane].logits.push_back(row(0));
+      // A prompt whose first selection ends it has no cycle to run.
+      result[lane].tokens = prefilled[0].outputTokens;
+      open[lane] = !prefilled[0].finished && result[lane].tokens.empty();
+    }
+    while (std::ranges::find(open, true) != open.end()) {
+      BatchPlan plan{.kind = WorkKind::Decode, .decodeStage = DecodeStage::Regular};
+      std::vector<ModelBatchItem> items;
+      std::vector<uint32_t> running;
+      for (uint32_t lane = 0; lane < lanes; ++lane) {
+        if (!open[lane]) continue;
+        plan.items.push_back({ids[lane], 0});
+        ModelBatchItem &item = items.emplace_back(windowed(ModelBatchItem{ids[lane], positions[lane], 0, tables[lane], 1}));
+        running.push_back(lane);
+        // The next page, where the cycle's rows may reach it within the
+        // lane's output left.
+        const auto position = static_cast<uint32_t>(positions[lane]);
+        const uint32_t page = (position / kv::kPageTokens + 1) * kv::kPageTokens;
+        const auto left = static_cast<uint32_t>(answer - result[lane].tokens.size());
+        if (requests[lane].captures &&
+            page - position <= std::min(model::ExecutionLimits::targetVerifyRows, left)) {
+          require(executor.capturesInDecode(), "a draftless model captures no state in decode");
+          metal::AllocationFailure refusal;
+          item.stateCaptures.push_back({page, executor.reserveState(ids[lane], page, refusal)});
+          require(item.stateCaptures.back().reservation != nullptr, "a reply capture's buffers were refused");
+        }
+      }
+      std::vector<ModelStepResult> decoded;
+      if (std::ranges::none_of(running, [&](uint32_t lane) { return requests[lane].constrained(); })) {
+        decoded = executor.decode(plan, items);
+      } else {
+        // A constrained cycle waits for its masks, which the parity grammar
+        // gives along each row's path.
+        std::unique_ptr<ModelBatchTicket> ticket = executor.submit(plan, items, [] {});
+        while (!ticket->ready()) {
+          ticket->advance();
+          for (const ModelMaskRequest &asked : ticket->takeMaskRequests()) {
+            const auto lane = static_cast<uint32_t>(std::ranges::find(ids, asked.requestId) - ids.begin());
+            const std::optional<std::string> refused = executor.provideMask(
+                asked.requestId,
+                parityMasks(asked.simulationTokens, layout_.vocabularySize, false, requests.at(lane).admitsAll), {});
+            require(!refused, "a constrained cycle's masks were refused: " + refused.value_or(""));
+          }
+          if (!ticket->ready()) std::this_thread::yield();
+        }
+        decoded = ticket->wait();
+      }
+      require(decoded.size() == running.size(), "a decode step lost a lane");
+      for (uint32_t index = 0; index < running.size(); ++index) {
+        const ModelStepResult &step = decoded[index];
+        Decoded &lane = result[running[index]];
+        require(step.failure.empty(), "a decode cycle failed: " + step.failure);
+        if (!step.capturedStates.empty()) {
+          ++lane.captures;
+          lane.captured = step.capturedStates.back();
+          lane.capturedAt = items[index].stateCaptures.back().tokens;
+          lane.states.emplace_back(lane.capturedAt, lane.captured);
+        }
+        lane.tokens.insert(lane.tokens.end(), step.outputTokens.begin(), step.outputTokens.end());
+        ++lane.cycles;
+        lane.proposed += step.draftedTokens;
+        lane.accepted += step.acceptedDraftTokens;
+        lane.mostRows = std::max(lane.mostRows, model::RuntimeInstrumentation::lastVerifyRows(executor, index));
+        if (rows == Rows::Anchors) lane.logits.push_back(row(index));
+        positions[running[index]] += step.outputTokens.size() - step.outputTokensWithoutKv;
+        open[running[index]] = !step.finished && lane.tokens.size() < answer;
+      }
+    }
+    for (uint32_t lane = 0; atEnd && lane < lanes; ++lane) atEnd(ids[lane], positions[lane], result[lane]);
+    for (const uint64_t id : ids) executor.end(id);
+    model::RuntimeInstrumentation::forceStepRows(executor, std::nullopt);
+    return result;
+  }
+
+  Decoded decode(model::Runtime &executor, const Request &request, Rows rows, uint32_t answer = kAnswer) {
+    return decode(executor, std::vector<Request>{request}, rows, answer).front();
+  }
+
+private:
+  model::LoadedModel load() {
+    std::filesystem::remove_all(root_);
+    const auto bits = [](const std::string &) { return std::pair<uint32_t, uint32_t>{4, 64}; };
+    std::vector<test::SyntheticTensor> tensors = seeded(test::gemma4MlxTensors(layout_, bits));
+    for (const test::SyntheticTensor &tensor : tensors)
+      if (tensor.name == "language_model.model.embed_tokens.weight") embeddingCodes_ = tensor.data;
+    // A drafter's shard holds the drafter's tensors in place of the target's unread ones.
+    if (!drafter_.empty())
+      std::erase_if(tensors, [](const test::SyntheticTensor &tensor) {
+        return tensor.name.starts_with("language_model.mtp.");
+      });
+    test::writeSyntheticShard(root_ / "target" / "model.safetensors", tensors);
+    if (!drafter_.empty()) test::writeSyntheticShard(root_ / "target" / "model-mtp.safetensors", drafter_);
+    // Its draft absent, as a root without draft/ describes it
+    // (ModelDescriptor.mm absentDraftLayout).
+    model::DFlashDraftLayout draft;
+    draft.hiddenSize = layout_.hiddenSize;
+    draft.vocabularySize = layout_.vocabularySize;
+    draft.targetLayerCount = 1;
+    const model::ModelDescriptor descriptor =
+        model::makeModelDescriptor("gemma4-decode-test", layout_, draft,
+                                   ops::visionLayout(layout_.visionTower, layout_.hiddenSize),
+                                   model::TargetSource::Safetensors, model::VisionSource::None);
+    require(descriptor.valid() && descriptor.draft.absent(), "the small Gemma 4 has no draftless descriptor");
+    return model::loadModel(backend_, root_, descriptor, {.mtpBfloat16 = bfloat16_, .mtpKeepList = keepList_});
+  }
+
+  // The item with the window tables of its base pages (windowOffsets_).
+  ModelBatchItem windowed(ModelBatchItem item) {
+    std::vector<std::vector<uint32_t>> &tables = windowTables_.emplace_back();
+    for (const uint32_t offset : windowOffsets_) {
+      std::vector<uint32_t> &table = tables.emplace_back();
+      for (const uint32_t page : item.pageTable) table.push_back(page + offset);
+    }
+    item.windowTables = tables;
+    return item;
+  }
+
+  // Gemma 4 26B-A4B's attention, the geometries its kernels are compiled for
+  // (two sliding layers and a full one, the window 1,024 tokens), around a
+  // width, a vocabulary, a dense FFN and a MoE small enough to write.
+  static model::Gemma4Layout layout() {
+    model::Gemma4Layout layout;
+    layout.nativeContextTokens = 4096;
+    layout.layers = 3;
+    layout.slidingLayers = 0b011;
+    layout.hiddenSize = 256;
+    layout.embeddingScale = 16.0F;
+    layout.vocabularySize = 256;
+    layout.intermediateSize = 128;
+    layout.experts = 8;
+    layout.expertsPerToken = 2;
+    layout.expertIntermediateSize = 64;
+    return layout;
+  }
+
+  std::vector<test::SyntheticTensor> drafter_;
+  bool bfloat16_ = false;
+  std::filesystem::path keepList_;
+  // The target's token table's 4-bit codes (seeded), eight a U32.
+  std::vector<uint8_t> embeddingCodes_;
+  model::Gemma4Layout layout_ = layout();
+  std::filesystem::path root_;
+  metal::MetalBackend backend_;
+  model::LoadedModel model_;
+  ops::ExecutionPlans operators_;
+  MemoryGovernor governor_;
+  MemoryGovernor::Scope claim_;
+  std::unique_ptr<kv::PageStorage> pages_;
+  std::unique_ptr<model::QwenStateStorage> states_;
+  // The distance from a block's base page to each page of its window unit,
+  // and the window tables of the items windowed() gave them.
+  std::vector<uint32_t> windowOffsets_;
+  std::deque<std::vector<std::vector<uint32_t>>> windowTables_;
+  uint32_t lanePages_ = 0;
+  uint64_t id_ = 0;
+};
+
+// `count` tokens that repeat nothing: no three of them in a row occur twice.
+std::vector<uint32_t> novel(uint32_t count, uint32_t vocabulary, uint32_t seed) {
+  std::vector<uint32_t> ids(count);
+  for (uint32_t index = 0; index < count; ++index)
+    ids[index] = (index * index * 7 + index * (31 + 2 * seed) + 11 * seed + 3) % vocabulary;
+  return ids;
+}
+
+// `count` tokens of a phrase of `period` said over and over.
+std::vector<uint32_t> repeated(uint32_t count, uint32_t period, uint32_t vocabulary, uint32_t seed) {
+  const std::vector<uint32_t> phrase = novel(period, vocabulary, seed);
+  std::vector<uint32_t> ids(count);
+  for (uint32_t index = 0; index < count; ++index) ids[index] = phrase[index % period];
+  return ids;
+}
+
+void report(const char *name, const char *rows, const Decoded &decoded) {
+  std::printf("%-22s %-8s tokens=%zu cycles=%u proposed=%u accepted=%u most_rows=%u\n", name, rows,
+              decoded.tokens.size(), decoded.cycles, decoded.proposed, decoded.accepted, decoded.mostRows);
+}
+
+// ---------------------------------------------------------------- MTP drafter
+// A synthetic drafter of 64 wide with an FFN of 128 over the small Gemma's
+// attention, its tensors BF16. Its projections' values lie on a 4-bit grid
+// whose every group of 64 holds its ends (-1/8 + c/64, c 0 and 15 among
+// them), which af4g64 holds exactly: its 4-bit load computes what the BF16
+// one does.
+constexpr uint32_t kDrafterHidden = 64, kDrafterIntermediate = 128;
+
+struct DrafterTensor final {
+  std::vector<uint64_t> shape;
+  std::vector<double> values;
+};
+using Drafter = std::map<std::string, DrafterTensor>;
+
+std::string drafterName(const std::string &name) { return "language_model.mtp." + name; }
+std::string drafterLayer(uint32_t layer, const std::string &name) {
+  return drafterName("model.layers." + std::to_string(layer) + "." + name);
+}
+
+// Its projections on the grid (`grid`) or as `value` gives each (row,
+// column); its norms each `norm`, its layer scalars `scalar`.
+Drafter drafter(const model::Gemma4Layout &target, uint32_t seed,
+                const std::function<std::optional<double>(const std::string &, uint64_t, uint64_t)> &value,
+                double scalar) {
+  uint64_t state = seed;
+  const auto next = [&] {
+    state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+    return static_cast<uint32_t>(state >> 33);
+  };
+  Drafter result;
+  const auto projection = [&](const std::string &name, uint64_t rows, uint64_t columns) {
+    DrafterTensor &tensor = result[name + ".weight"];
+    tensor.shape = {rows, columns};
+    for (uint64_t row = 0; row < rows; ++row)
+      for (uint64_t column = 0; column < columns; ++column) {
+        const uint32_t code = column % 64 == 0 ? 0 : column % 64 == 1 ? 15 : next() % 16;
+        tensor.values.push_back(value(name, row, column).value_or(-0.125 + code / 64.0));
+      }
+  };
+  const auto norm = [&](const std::string &name, uint64_t width) {
+    DrafterTensor &tensor = result[name];
+    tensor.shape = {width};
+    for (uint64_t index = 0; index < width; ++index)
+      tensor.values.push_back(value(name, 0, index).value_or(0.5 + (next() % 16) / 16.0));
+  };
+  const uint32_t hidden = kDrafterHidden;
+  projection(drafterName("pre_projection"), hidden, 2 * uint64_t{target.hiddenSize});
+  for (uint32_t layer = 0; layer < model::kGemma4MtpLayers; ++layer) {
+    const auto attention = target.attentionGeometry(model::gemma4MtpFullLayer(layer) ? target.layers - 1 : 0);
+    norm(drafterLayer(layer, "input_layernorm.weight"), hidden);
+    projection(drafterLayer(layer, "self_attn.q_proj"), attention.queryWidth(), hidden);
+    norm(drafterLayer(layer, "self_attn.q_norm.weight"), attention.headDimension);
+    projection(drafterLayer(layer, "self_attn.o_proj"), hidden, attention.queryWidth());
+    norm(drafterLayer(layer, "post_attention_layernorm.weight"), hidden);
+    norm(drafterLayer(layer, "pre_feedforward_layernorm.weight"), hidden);
+    projection(drafterLayer(layer, "mlp.gate_proj"), kDrafterIntermediate, hidden);
+    projection(drafterLayer(layer, "mlp.up_proj"), kDrafterIntermediate, hidden);
+    projection(drafterLayer(layer, "mlp.down_proj"), hidden, kDrafterIntermediate);
+    norm(drafterLayer(layer, "post_feedforward_layernorm.weight"), hidden);
+    result[drafterLayer(layer, "layer_scalar")] = {{1}, {scalar}};
+  }
+  norm(drafterName("model.norm.weight"), hidden);
+  projection(drafterName("model.embed_tokens"), target.vocabularySize, hidden);
+  projection(drafterName("post_projection"), target.hiddenSize, hidden);
+  return result;
+}
+
+uint16_t bf16Bits(double value) {
+  return static_cast<uint16_t>(std::bit_cast<uint32_t>(static_cast<float>(value)) >> 16);
+}
+double bf16(double value) {
+  return static_cast<double>(std::bit_cast<float>(uint32_t{bf16Bits(value)} << 16));
+}
+
+std::vector<test::SyntheticTensor> tensors(const Drafter &drafter) {
+  std::vector<test::SyntheticTensor> result;
+  for (const auto &[name, tensor] : drafter) {
+    test::SyntheticTensor &out = result.emplace_back(test::SyntheticTensor{name, "BF16", tensor.shape});
+    for (const double value : tensor.values) {
+      if (bf16(value) != value) throw std::logic_error("a drafter value is no bf16: " + name);
+      const uint16_t bits = bf16Bits(value);
+      out.data.insert(out.data.end(), {static_cast<uint8_t>(bits), static_cast<uint8_t>(bits >> 8)});
+    }
+  }
+  return result;
+}
+
+// The drafter's steps in fp64, each step's token the GPU's (`tokens`, from
+// `token`): each step's logits. Not `exact`, it rounds to bf16 the rows the
+// kernels store as bf16 between them.
+std::vector<std::vector<double>> referenceChain(const Harness &harness, const Drafter &d, uint32_t token,
+                                                std::vector<double> hidden, uint64_t position,
+                                                std::span<const uint32_t> tokens, bool exact) {
+  const model::Gemma4Layout &target = harness.layoutOf();
+  const auto values = [&](const std::string &name) -> const std::vector<double> & { return d.at(name).values; };
+  const auto multiply = [&](const std::string &name, const std::vector<double> &input) {
+    const DrafterTensor &w = d.at(name + ".weight");
+    std::vector<double> out(w.shape[0], 0.0);
+    for (uint64_t row = 0; row < w.shape[0]; ++row)
+      for (uint64_t column = 0; column < w.shape[1]; ++column) out[row] += w.values[row * w.shape[1] + column] * input[column];
+    return out;
+  };
+  const auto rms = [](std::span<const double> x, std::span<const double> w) {
+    double sum = 0.0;
+    for (const double value : x) sum += value * value;
+    const double inverse = 1.0 / std::sqrt(sum / x.size() + 1e-6);
+    std::vector<double> out(x.size());
+    for (size_t i = 0; i < x.size(); ++i) out[i] = x[i] * inverse * (w.empty() ? 1.0 : w[i]);
+    return out;
+  };
+  const auto gelu = [](double x) { return 0.5 * x * (1.0 + std::tanh(std::sqrt(2.0 / M_PI) * (x + 0.044715 * x * x * x))); };
+  const auto stored = [exact](std::vector<double> x) {
+    if (exact) return x;
+    for (double &value : x) value = bf16(value);
+    return x;
+  };
+  // The target's last layer of each type, whose K/V the drafter attends.
+  const uint32_t fullLayer = target.layers - 1, slidingLayer = target.layers - 2;
+  std::vector<std::vector<double>> logits;
+  for (size_t step = 0; step < tokens.size(); ++step) {
+    std::vector<double> input(2 * target.hiddenSize);
+    for (uint32_t column = 0; column < target.hiddenSize; ++column) {
+      input[column] = bf16(harness.embedding(token, column) * target.embeddingScale);
+      input[target.hiddenSize + column] = hidden[column];
+    }
+    std::vector<double> x = stored(multiply(drafterName("pre_projection"), input));
+    for (uint32_t index = 0; index < model::kGemma4MtpLayers; ++index) {
+      const bool full = model::gemma4MtpFullLayer(index);
+      const uint32_t layer = full ? fullLayer : slidingLayer;
+      const auto g = target.attentionGeometry(layer);
+      const std::vector<double> q = stored(multiply(drafterLayer(index, "self_attn.q_proj"),
+                                                    stored(rms(x, values(drafterLayer(index, "input_layernorm.weight"))))));
+      std::vector<double> attention(g.queryWidth(), 0.0);
+      const uint64_t first = full ? 0 : position - std::min<uint64_t>(position, 1023);
+      for (uint32_t head = 0; head < g.queryHeads; ++head) {
+        std::vector<double> qh = rms(std::span(q).subspan(head * g.headDimension, g.headDimension),
+                                     values(drafterLayer(index, "self_attn.q_norm.weight")));
+        const uint32_t half = g.headDimension / 2;
+        for (uint32_t pair = 0; pair < g.rotatedPairs; ++pair) {
+          const double angle =
+              position * static_cast<double>(std::pow(g.rotaryTheta, -static_cast<float>(pair) / g.rotaryPairs));
+          const double a = qh[pair], b = qh[pair + half];
+          qh[pair] = a * std::cos(angle) - b * std::sin(angle);
+          qh[pair + half] = b * std::cos(angle) + a * std::sin(angle);
+        }
+        qh = stored(qh);
+        const uint32_t kvHead = head / (g.queryHeads / g.kvHeads);
+        std::vector<double> scores;
+        std::vector<std::vector<double>> rows;
+        for (uint64_t p = first; p <= position; ++p) {
+          const auto spans = harness.pages().layerSpans(harness.lanePage(layer, p), layer);
+          const auto *keys = reinterpret_cast<const uint16_t *>(spans[SPLASH_KV_KEYS].data());
+          const auto *vals = reinterpret_cast<const uint16_t *>(spans[SPLASH_KV_VALUES].data());
+          const uint32_t slot = static_cast<uint32_t>(p % kv::kPageTokens);
+          const uint64_t slab = full ? splash_kv_view_slab(0, target.attentionKvHeads, target.attentionHeadDimension,
+                                                           kvHead, g.headDimension)
+                                     : 0;
+          const uint32_t pageHead = full ? 0 : kvHead;
+          double score = 0.0;
+          std::vector<double> v(g.headDimension);
+          for (uint32_t dim = 0; dim < g.headDimension; ++dim) {
+            const auto widen = [](uint16_t bits) { return static_cast<double>(std::bit_cast<float>(uint32_t{bits} << 16)); };
+            score += qh[dim] * widen(keys[slab + splash_kv_key_element(pageHead, slot, dim, g.headDimension)]);
+            v[dim] = widen(vals[slab + splash_kv_value_element(pageHead, slot, dim, g.headDimension)]);
+          }
+          scores.push_back(score);
+          rows.push_back(std::move(v));
+        }
+        const double most = *std::ranges::max_element(scores);
+        double total = 0.0;
+        for (double &score : scores) total += (score = std::exp(score - most));
+        for (size_t r = 0; r < rows.size(); ++r)
+          for (uint32_t dim = 0; dim < g.headDimension; ++dim)
+            attention[head * g.headDimension + dim] += scores[r] / total * rows[r][dim];
+      }
+      const std::vector<double> o = stored(multiply(drafterLayer(index, "self_attn.o_proj"), stored(attention)));
+      const std::vector<double> normedO = rms(o, values(drafterLayer(index, "post_attention_layernorm.weight")));
+      for (uint32_t i = 0; i < x.size(); ++i) x[i] += normedO[i];
+      const std::vector<double> dense = stored(rms(x, values(drafterLayer(index, "pre_feedforward_layernorm.weight"))));
+      x = stored(x);
+      const std::vector<double> gate = stored(multiply(drafterLayer(index, "mlp.gate_proj"), dense));
+      std::vector<double> up = stored(multiply(drafterLayer(index, "mlp.up_proj"), dense));
+      for (size_t i = 0; i < up.size(); ++i) up[i] *= gelu(gate[i]);
+      const std::vector<double> ffn = rms(stored(multiply(drafterLayer(index, "mlp.down_proj"), stored(up))),
+                                          values(drafterLayer(index, "post_feedforward_layernorm.weight")));
+      const double scalar = values(drafterLayer(index, "layer_scalar"))[0];
+      for (uint32_t i = 0; i < x.size(); ++i) x[i] = (x[i] + ffn[i]) * scalar;
+      x = stored(x);
+    }
+    const std::vector<double> normed = stored(rms(x, values(drafterName("model.norm.weight"))));
+    logits.push_back(multiply(drafterName("model.embed_tokens"), normed));
+    hidden = stored(multiply(drafterName("post_projection"), normed));
+    token = tokens[step];
+  }
+  return logits;
+}
+
+int runMtp(const char *metallib) {
+  int failures = 0;
+  const auto fail = [&](const std::string &message) {
+    std::printf("FAILED: MTP %s\n", message.c_str());
+    ++failures;
+  };
+  Harness base(metallib, {}, false, "-base");
+  const model::Gemma4Layout target = base.layoutOf();
+  const uint32_t vocabulary = base.vocabulary();
+  // Loader: the target's unread language_model.mtp.* tensors are no drafter.
+  if (std::get<model::Gemma4Weights>(base.model().target).mtp) fail("drafter loaded from no drafter's tensors");
+
+  // Numerics: the GPU chain of a seeded drafter at the end of a decode past
+  // the window against referenceChain, each step's token the reference's best
+  // or within its near ties, the last step's logits within a tolerance, in
+  // both forms of its projections.
+  // Its query norms small, so that its scores stay near those of a trained
+  // model's (a few units), where a bf16 query moves no probability by much.
+  const Drafter seededDrafter = drafter(
+      target, 77,
+      [](const std::string &name, uint64_t, uint64_t column) -> std::optional<double> {
+        if (name.ends_with("q_norm.weight")) return 0.0625 + (column % 8) / 128.0;
+        return std::nullopt;
+      },
+      0.5);
+  for (const bool bfloat16 : {true, false}) {
+    Harness harness(metallib, tensors(seededDrafter), bfloat16, bfloat16 ? "-mtp-bf16" : "-mtp-4bit");
+    const auto &gemma = std::get<model::Gemma4Weights>(harness.model().target);
+    if (!gemma.mtp || gemma.mtp->hiddenSize != kDrafterHidden || gemma.mtp->depth != 4) {
+      fail("drafter not loaded");
+      continue;
+    }
+    const std::unique_ptr<model::Runtime> runtime = harness.runtime();
+    model::QwenTargetGeometry geometry = model::qwenTargetGeometry(gemma, {});
+    geometry.kvLayout = harness.pages().layout();
+    const model::Gemma4MtpChain chain(harness.backend(), *gemma.mtp, geometry, harness.operators());
+    const auto check = [&](uint64_t id, uint64_t position, const Decoded &) {
+      std::vector<uint16_t> hidden(target.hiddenSize);
+      std::vector<double> hiddenValues(target.hiddenSize);
+      for (uint32_t i = 0; i < target.hiddenSize; ++i) {
+        hiddenValues[i] = bf16(std::sin(0.37 * i + 1.0) * 1.5);
+        hidden[i] = bf16Bits(hiddenValues[i]);
+      }
+      const std::vector<metal::MetalBuffer> tables = model::RuntimeInstrumentation::lanePageTables(*runtime, id);
+      const uint32_t token = 11;
+      const auto draft = [&](const model::Gemma4MtpChain &chain) {
+        metal::CommandGraph graph;
+        chain.add(graph, gemma.tokenEmbedding, geometry.embeddingScale, harness.pages().layers(),
+                  {.token = token,
+                   .hidden = hidden,
+                   .chunk = ops::PagedAttention::chunkParams(position - 1, 1, kv::kPageTokens, harness.lanePages()),
+                   .pageTables = tables});
+        static_cast<void>(harness.backend().submitCommandAsync(graph.command()).wait());
+        return chain.tokens();
+      };
+      // The GPU time of a pass of these small dimensions, its dispatches and
+      // attention without its projections' weights: 20 chains in a command,
+      // the median of 5.
+      {
+        metal::CommandGraph graph;
+        for (uint32_t copy = 0; copy < 20; ++copy)
+          chain.add(graph, gemma.tokenEmbedding, geometry.embeddingScale, harness.pages().layers(),
+                    {.token = token,
+                     .hidden = hidden,
+                     .chunk = ops::PagedAttention::chunkParams(position - 1, 1, kv::kPageTokens, harness.lanePages()),
+                     .pageTables = tables});
+        std::vector<double> packedTimes;
+        for (uint32_t round = 0; round < 5; ++round)
+          packedTimes.push_back(harness.backend().submitCommandAsync(graph.command()).wait().gpuSeconds);
+        std::ranges::sort(packedTimes);
+        std::printf("MTP 20 chains in one command: %.3f ms a pass (%zu dispatches a pass)\n",
+                    packedTimes[2] * 1e3 / 20 / gemma.mtp->depth, graph.dispatches().size() / 20 / gemma.mtp->depth);
+      }
+      const std::vector<uint32_t> drafted = draft(chain);
+      const std::vector<std::vector<double>> reference =
+          referenceChain(harness, seededDrafter, token, hiddenValues, position - 1, drafted, false);
+      const std::vector<std::vector<double>> exact =
+          referenceChain(harness, seededDrafter, token, hiddenValues, position - 1, drafted, true);
+      std::printf("MTP %s at %llu:", bfloat16 ? "bf16" : "4-bit", static_cast<unsigned long long>(position));
+      for (uint32_t step = 0; step < drafted.size(); ++step) {
+        // A chain `step` + 1 deep: its last logits are this step's.
+        model::Gemma4MtpWeights shorter = *gemma.mtp;
+        shorter.depth = step + 1;
+        const model::Gemma4MtpChain prefix(harness.backend(), shorter, geometry, harness.operators());
+        if (draft(prefix) != std::vector(drafted.begin(), drafted.begin() + step + 1))
+          fail("a shorter chain drafts other tokens");
+        // Off the reference by no more than its bf16 rows move it (exact), a
+        // chain's later steps the more.
+        double worst = 0.0, rounding = 0.0, scale = 0.0;
+        for (uint32_t t = 0; t < vocabulary; ++t) {
+          worst = std::max(worst, std::abs(prefix.logits()[t] - reference[step][t]));
+          rounding = std::max(rounding, std::abs(exact[step][t] - reference[step][t]));
+          scale = std::max(scale, std::abs(reference[step][t]));
+        }
+        const double gap = *std::ranges::max_element(reference[step]) - reference[step][drafted[step]];
+        const double tolerance = std::max(0.03 * scale, 3.0 * rounding);
+        std::printf(" token %u (%.4f below the best, logits within %.4f, bf16 rows move them %.4f, of %.3f)",
+                    drafted[step], gap, worst, rounding, scale);
+        if (gap > tolerance) fail("step " + std::to_string(step) + " drafted a token the reference ranks far below");
+        if (!(worst <= tolerance)) fail("step " + std::to_string(step) + "'s logits are off the reference");
+      }
+      std::printf("\n");
+    };
+    for (const auto &[name, prompt] :
+         {std::pair{"short", novel(48, vocabulary, 11)}, std::pair{"past the window", novel(kWindow + 70, vocabulary, 12)}}) {
+      static_cast<void>(name);
+      static_cast<void>(harness.decode(*runtime, std::vector<Request>{{prompt}}, Rows::Anchors, 8, check));
+    }
+  }
+
+  // Loader: a drafter of a tensor out of shape, or without one, is refused by
+  // that tensor's name.
+  for (const auto &[what, broken] : {std::pair{"shape", true}, std::pair{"missing", false}}) {
+    Drafter bad = seededDrafter;
+    const std::string name = drafterLayer(2, "mlp.up_proj.weight");
+    if (broken) bad[name].shape = {kDrafterIntermediate / 2, 2 * kDrafterHidden};
+    else bad.erase(name);
+    try {
+      Harness refused(metallib, tensors(bad), false, std::string("-mtp-") + what);
+      fail(std::string("a drafter of a ") + what + " tensor was loaded");
+    } catch (const std::exception &error) {
+      if (std::string(error.what()).find(name) == std::string::npos) fail(std::string("refusal names no tensor: ") + error.what());
+      else std::printf("MTP %s tensor refused: %s\n", what, error.what());
+    }
+    std::filesystem::remove_all(std::filesystem::temp_directory_path() /
+                                ("gemma4-decode-test-" + std::to_string(getpid()) + "-mtp-" + what));
+  }
+
+  // End to end: a drafter that drafts by its token alone (pre_projection the
+  // token embedding's first columns, its layers passing their input through:
+  // post norms 0, scalars 1), its head row n the normalized inputs of the
+  // tokens the plain decode follows with n, decodes the plain decode's
+  // tokens and has its drafts accepted.
+  const Request request{novel(48, vocabulary, 21)};
+  const std::unique_ptr<model::Runtime> plain = base.runtime();
+  const Decoded expected = base.decode(*plain, request, Rows::Anchors);
+  // The bigrams of a drafted decode's own tokens, which part from the plain
+  // decode's at near ties: a drafter of the last decode's, three times.
+  std::vector<uint32_t> followed = expected.tokens;
+  std::optional<Harness> drafted;
+  std::unique_ptr<model::Runtime> runtime;
+  Decoded decoded;
+  Drafter bigram;
+  for (uint32_t round = 0; round < 3 && decoded.tokens != followed; ++round) {
+    if (round) followed = decoded.tokens;
+    std::vector<uint32_t> sequence = request.prompt;
+    sequence.insert(sequence.end(), followed.begin(), followed.end());
+    std::vector<std::vector<double>> head(vocabulary, std::vector<double>(kDrafterHidden, 0.0));
+    for (size_t index = 0; index + 1 < sequence.size(); ++index) {
+      std::vector<double> input(kDrafterHidden);
+      double squares = 0.0;
+      for (uint32_t column = 0; column < kDrafterHidden; ++column) {
+        input[column] = bf16(base.embedding(sequence[index], column) * target.embeddingScale);
+        squares += input[column] * input[column];
+      }
+      for (uint32_t column = 0; column < kDrafterHidden; ++column)
+        head[sequence[index + 1]][column] += input[column] / std::sqrt(squares / kDrafterHidden) / 16.0;
+    }
+    bigram = drafter(
+        target, 91,
+        [&](const std::string &name, uint64_t row, uint64_t column) -> std::optional<double> {
+          if (name == drafterName("pre_projection")) return row == column ? 1.0 : 0.0;
+          if (name == drafterName("model.embed_tokens")) return bf16(head[row][column]);
+          if (name.ends_with("post_attention_layernorm.weight") || name.ends_with("post_feedforward_layernorm.weight"))
+            return 0.0;
+          if (name == drafterName("model.norm.weight")) return 1.0;
+          return std::nullopt;
+        },
+        1.0);
+    runtime.reset();
+    drafted.reset();
+    drafted.emplace(metallib, tensors(bigram), false, "-mtp-bigram");
+    runtime = drafted->runtime();
+    decoded = drafted->decode(*runtime, request, Rows::Chosen);
+    report("MTP bigram drafter", "chosen", decoded);
+  }
+  const auto at = static_cast<size_t>(std::ranges::mismatch(expected.tokens, decoded.tokens).in1 - expected.tokens.begin());
+  if (at < expected.tokens.size()) {
+    const float gap = at < decoded.tokens.size()
+                          ? expected.logits[at][expected.tokens[at]] - expected.logits[at][decoded.tokens[at]]
+                          : std::numeric_limits<float>::infinity();
+    if (!(gap <= kNearTie)) fail("token " + std::to_string(at) + " is not the plain decode's");
+    else std::printf("MTP decode parts from the plain one at a near tie (token %zu, %g)\n", at, gap);
+  }
+  if (!decoded.accepted || decoded.cycles >= decoded.tokens.size())
+    fail("no drafted token was accepted: " + std::to_string(decoded.accepted) + " of " + std::to_string(decoded.proposed));
+  std::printf("MTP drafts: %u of %u accepted, %zu tokens in %u cycles\n", decoded.accepted, decoded.proposed,
+              decoded.tokens.size(), decoded.cycles);
+  // Its counts: each cycle drafted a chain or names why not, each chain was
+  // verified or replaced, the drafts accepted by depth are the cycle's own
+  // where no chain was replaced, and the tokens are the cycles' and their
+  // accepted drafts', and a terminal anchor's.
+  const auto counted = [&](const model::HeadDraftCounts &counts, const Decoded &run, const std::string &what) {
+    uint64_t skipped = 0, accepted = 0;
+    for (const uint64_t count : counts.skipped) skipped += count;
+    for (const uint64_t count : counts.accepted) accepted += count;
+    const uint64_t rest = run.tokens.size() - run.cycles - run.accepted;
+    std::printf("MTP counts %s:%s\n", what.c_str(), counts.describe(4).c_str());
+    if (counts.requests != 1 || counts.drafted + skipped != run.cycles || counts.verified + counts.lost != counts.drafted ||
+        accepted > run.accepted || (!counts.lost && accepted != run.accepted) || rest > 1)
+      fail(what + "'s counts do not add up to its cycles and tokens");
+    for (size_t depth = 1; depth < counts.accepted.size(); ++depth)
+      if (counts.accepted[depth] > counts.accepted[depth - 1]) fail(what + " accepted a draft past a rejected one");
+  };
+  const model::HeadDraftCounts fullCounts = model::RuntimeInstrumentation::headTotals(*runtime);
+  counted(fullCounts, decoded, "the bigram decode");
+  // A constrained request takes only the tokens its parity grammar admits,
+  // the plain decode's.
+  Request parity{novel(40, vocabulary, 22)};
+  parity.parity = true;
+  const Decoded constrained = drafted->decode(*runtime, parity, Rows::Chosen, 32);
+  const Decoded plainConstrained = base.decode(*plain, parity, Rows::Anchors, 32);
+  for (size_t index = 0; index < constrained.tokens.size(); ++index)
+    if (constrained.tokens[index] % 2 != index % 2) {
+      fail("a constrained request took a token its grammar refuses");
+      break;
+    }
+  const auto parted =
+      static_cast<size_t>(std::ranges::mismatch(plainConstrained.tokens, constrained.tokens).in1 - plainConstrained.tokens.begin());
+  if (parted < plainConstrained.tokens.size() &&
+      !(parted < constrained.tokens.size() && plainConstrained.logits[parted][plainConstrained.tokens[parted]] -
+                                                      plainConstrained.logits[parted][constrained.tokens[parted]] <=
+                                                  kNearTie))
+    fail("a constrained request's token " + std::to_string(parted) + " is not the plain decode's");
+  std::printf("MTP constrained: %zu tokens, %u drafts accepted\n", constrained.tokens.size(), constrained.accepted);
+  // Its first cycle has no hidden row of its prompt's: not drafted, by that cause.
+  if (model::RuntimeInstrumentation::headTotals(*runtime).skipped[model::HeadDraftCounts::ConstrainedPrefill] != 1)
+    fail("a constrained prompt's first cycle was not counted as one the drafter skipped");
+
+  // Keep-lists. A file of `lines` after `header`, at a path of its own.
+  const std::filesystem::path lists =
+      std::filesystem::temp_directory_path() / ("gemma4-decode-test-" + std::to_string(getpid()) + "-keep-lists");
+  std::filesystem::create_directories(lists);
+  uint32_t written = 0;
+  const auto keepList = [&](const std::vector<std::string> &lines, const std::string &header = "") {
+    const std::filesystem::path path = lists / ("keep-" + std::to_string(written++) + ".txt");
+    std::ofstream file(path);
+    file << (header.empty() ? "# splash-keep-list v1 vocab=" + std::to_string(vocabulary) : header) << '\n';
+    for (const std::string &line : lines) file << line << '\n';
+    return path;
+  };
+  const auto ids = [](const std::vector<uint32_t> &tokens) {
+    std::vector<std::string> lines;
+    for (const uint32_t token : tokens) lines.push_back(std::to_string(token));
+    return lines;
+  };
+  // A malformed file is refused, its cause and line named.
+  for (const auto &[what, path, cause] : std::vector<std::tuple<std::string, std::filesystem::path, std::string>>{
+           {"bad header", keepList({"1"}, "# keep-list vocab=256"), "line 1: the header is not"},
+           {"wrong vocabulary", keepList({"1"}, "# splash-keep-list v1 vocab=262144"),
+            "line 1: vocab=262144, but the model's vocabulary is 256"},
+           {"descending id", keepList({"3", "7", "5"}), "line 4: token id 5 does not ascend past 7"},
+           {"repeated id", keepList({"3", "3"}), "line 3: token id 3 does not ascend past 3"},
+           {"out-of-range id", keepList({"3", "256"}), "line 3: token id 256 is past the vocabulary of 256"},
+           {"not a number", keepList({"3", " 4"}), "line 3: \" 4\" is not a decimal token id"},
+           {"empty list", keepList({}), "holds no token id"}}) {
+    try {
+      static_cast<void>(model::readGemma4MtpKeepList(path, vocabulary));
+      fail("a keep-list with a " + what + " was read");
+    } catch (const std::exception &error) {
+      if (std::string(error.what()).find(cause) == std::string::npos)
+        fail("the " + what + " refusal names another cause: " + error.what());
+    }
+  }
+  // At load too.
+  try {
+    Harness refused(metallib, tensors(bigram), false, "-mtp-keep-refused", keepList({"9", "2"}));
+    fail("a drafter loaded a descending keep-list");
+  } catch (const std::exception &error) {
+    if (std::string(error.what()).find("line 3: token id 2 does not ascend past 9") == std::string::npos)
+      fail(std::string("the load's refusal names another cause: ") + error.what());
+    else std::printf("MTP keep-list refused at load: %s\n", error.what());
+  }
+  std::filesystem::remove_all(std::filesystem::temp_directory_path() /
+                              ("gemma4-decode-test-" + std::to_string(getpid()) + "-mtp-keep-refused"));
+
+  // The bigram drafter's chain from each token of the vocabulary, whatever
+  // the hidden row: its pre_projection reads the token alone.
+  const auto chainsOf = [&](Harness &harness) {
+    const auto &gemma = std::get<model::Gemma4Weights>(harness.model().target);
+    model::QwenTargetGeometry geometry = model::qwenTargetGeometry(gemma, {});
+    geometry.kvLayout = harness.pages().layout();
+    const model::Gemma4MtpChain chain(harness.backend(), *gemma.mtp, geometry, harness.operators());
+    const std::unique_ptr<model::Runtime> own = harness.runtime();
+    const std::vector<uint16_t> hidden(target.hiddenSize, 0);
+    std::vector<std::vector<uint32_t>> chains;
+    static_cast<void>(harness.decode(
+        *own, std::vector<Request>{{request.prompt}}, Rows::Chosen, 4,
+        [&](uint64_t id, uint64_t position, const Decoded &) {
+          const std::vector<metal::MetalBuffer> tables = model::RuntimeInstrumentation::lanePageTables(*own, id);
+          for (uint32_t token = 0; token < vocabulary; ++token) {
+            metal::CommandGraph graph;
+            chain.add(graph, gemma.tokenEmbedding, geometry.embeddingScale, harness.pages().layers(),
+                      {.token = token,
+                       .hidden = hidden,
+                       .chunk = ops::PagedAttention::chunkParams(position - 1, 1, kv::kPageTokens, harness.lanePages()),
+                       .pageTables = tables});
+            static_cast<void>(harness.backend().submitCommandAsync(graph.command()).wait());
+            chains.push_back(chain.tokens());
+          }
+        }));
+    return chains;
+  };
+  const std::vector<std::vector<uint32_t>> full = chainsOf(*drafted);
+  std::vector<bool> needed(vocabulary, false);
+  for (const std::vector<uint32_t> &chain : full)
+    for (const uint32_t token : chain) needed[token] = true;
+  std::vector<uint32_t> kept, missing;
+  for (uint32_t token = 0; token < vocabulary; ++token) (needed[token] ? kept : missing).push_back(token);
+  uint64_t fullAccepted = 0;
+  for (const uint64_t count : fullCounts.accepted) fullAccepted += count;
+  // A list of the tokens its chains draft: the same chains, the same decode,
+  // the same drafts accepted.
+  {
+    Harness listed(metallib, tensors(bigram), false, "-mtp-keep", keepList(ids(kept)));
+    const auto &mtp = *std::get<model::Gemma4Weights>(listed.model().target).mtp;
+    std::printf("MTP keep-list of %zu tokens: a head of %u rows\n", kept.size(), mtp.headRows);
+    if (mtp.headRows % 64 || mtp.headRows < kept.size() || mtp.headRows >= kept.size() + 64)
+      fail("a keep-list's head holds " + std::to_string(mtp.headRows) + " rows for " + std::to_string(kept.size()));
+    if (chainsOf(listed) != full) fail("a keep-list of the drafted tokens drafts other chains");
+    const std::unique_ptr<model::Runtime> own = listed.runtime();
+    const Decoded same = listed.decode(*own, request, Rows::Chosen);
+    const model::HeadDraftCounts counts = model::RuntimeInstrumentation::headTotals(*own);
+    counted(counts, same, "the keep-list decode");
+    if (same.tokens != decoded.tokens || same.cycles != decoded.cycles || same.accepted != decoded.accepted ||
+        counts.accepted != fullCounts.accepted || counts.drafted != fullCounts.drafted)
+      fail("a keep-list of the drafted tokens decodes otherwise than the full head");
+  }
+  // A list of none of them: the plain decode's tokens, fewer drafts accepted.
+  {
+    Harness listed(metallib, tensors(bigram), false, "-mtp-keep-missing", keepList(ids(missing)));
+    const std::unique_ptr<model::Runtime> own = listed.runtime();
+    const Decoded other = listed.decode(*own, request, Rows::Chosen);
+    const model::HeadDraftCounts counts = model::RuntimeInstrumentation::headTotals(*own);
+    counted(counts, other, "the missing keep-list decode");
+    uint64_t accepted = 0;
+    for (const uint64_t count : counts.accepted) accepted += count;
+    const auto from = static_cast<size_t>(std::ranges::mismatch(expected.tokens, other.tokens).in1 - expected.tokens.begin());
+    if (from < expected.tokens.size() &&
+        !(from < other.tokens.size() &&
+          expected.logits[from][expected.tokens[from]] - expected.logits[from][other.tokens[from]] <= kNearTie))
+      fail("a keep-list without the drafted tokens decodes token " + std::to_string(from) + " otherwise");
+    if (accepted >= fullAccepted)
+      fail("a keep-list without the drafted tokens accepted " + std::to_string(accepted) + " drafts, the full head " +
+           std::to_string(fullAccepted));
+  }
+  std::filesystem::remove_all(lists);
+  return failures;
+}
+
+int run(const char *metallib) {
+  Harness harness(metallib);
+  const uint32_t vocabulary = harness.vocabulary();
+  struct Case final {
+    const char *name;
+    Request request;
+    // Whether its prompt repeats itself.
+    bool repeats;
+  };
+  const std::vector<Case> cases{
+      {"novel short", {novel(48, vocabulary, 1)}, false},
+      {"novel across the window", {novel(kWindow - 40, vocabulary, 2), true}, false},
+      {"novel past the window", {novel(kWindow + 70, vocabulary, 3), true}, false},
+      {"repeated phrase", {repeated(240, 12, vocabulary, 4), true}, true},
+      {"repeated across window", {repeated(kWindow - 30, 23, vocabulary, 5), true}, true},
+      {"repeated, stops kept", {repeated(160, 9, vocabulary, 6)}, true},
+      {"thinking budget", {repeated(120, 10, vocabulary, 7), true, ThinkingBudget{5, {17, 18, 19, 20, 21}, 21}}, true},
+  };
+  int failures = 0;
+  uint32_t ties = 0;
+  float largest = 0.0F;
+  const std::unique_ptr<model::Runtime> plain = harness.runtime();
+  // `decoded` is the plain decode of `request`, `expected`: the same tokens,
+  // but where the plain decode's own logits hold another within kNearTie of
+  // the one it selected, a near tie that a step of other rows, whose kernels
+  // round otherwise, breaks the other way; from there on the plain decode of
+  // the tokens so far, as a prompt.
+  const auto same = [&](const char *name, const char *rows, Request request, Decoded expected,
+                        const Decoded &decoded) {
+    report(name, rows, decoded);
+    for (size_t base = 0;;) {
+      const std::span<const uint32_t> rest = std::span(decoded.tokens).subspan(base);
+      const size_t at = static_cast<size_t>(std::ranges::mismatch(expected.tokens, rest).in1 - expected.tokens.begin());
+      if (at == expected.tokens.size() && at == rest.size()) return;
+      const float gap = at < std::min(expected.tokens.size(), rest.size())
+                            ? expected.logits[at][expected.tokens[at]] - expected.logits[at][rest[at]]
+                            : std::numeric_limits<float>::infinity();
+      // A thinking budget counts a request's own tokens: none starts anew
+      // inside it.
+      const bool thinks = request.thinking && base + at < request.thinking->tokens + request.thinking->end.size();
+      if (!(gap <= kNearTie) || thinks) {
+        std::printf("FAILED: %s, rows %s: token %zu is not the plain decode's, %g below its best\n", name, rows,
+                    base + at, gap);
+        ++failures;
+        return;
+      }
+      ++ties;
+      largest = std::max(largest, gap);
+      request.prompt.insert(request.prompt.end(), rest.begin(), rest.begin() + at + 1);
+      request.thinking.reset();
+      base += at + 1;
+      if (base == decoded.tokens.size()) return;
+      expected = harness.decode(*plain, request, Rows::Anchors, kAnswer - static_cast<uint32_t>(base));
+    }
+  };
+
+  const std::unique_ptr<model::Runtime> all = harness.runtime(model::VerifyRows::All);
+  std::vector<Decoded> anchors;
+  uint32_t accepted = 0;
+  for (const Case &each : cases) {
+    const Decoded expected = harness.decode(*plain, each.request, Rows::Anchors);
+    report(each.name, "anchors", expected);
+    require(expected.cycles >= expected.tokens.size() - 1 && !expected.proposed,
+            "a decode of the anchors alone proposed a token");
+    const Decoded chosen = harness.decode(*plain, each.request, Rows::Chosen);
+    same(each.name, "chosen", each.request, expected, chosen);
+    same(each.name, "all", each.request, expected, harness.decode(*all, each.request, Rows::Chosen));
+    same(each.name, "block", each.request, expected, harness.decode(*plain, each.request, Rows::Block));
+    if (each.repeats && !(chosen.accepted && chosen.cycles < expected.cycles)) {
+      std::printf("FAILED: %s: no lookup proposal was accepted (%u cycles for %zu tokens)\n", each.name, chosen.cycles,
+                  chosen.tokens.size());
+      ++failures;
+    }
+    accepted += chosen.accepted;
+    anchors.push_back(expected);
+  }
+  // Two lanes of one step, each as alone.
+  {
+    const std::vector<Decoded> pair = harness.decode(*plain, {cases[3].request, cases[1].request}, Rows::Chosen);
+    same("two lanes, repeated", "chosen", cases[3].request, anchors[3], pair[0]);
+    same("two lanes, novel", "chosen", cases[1].request, anchors[1], pair[1]);
+  }
+  // A proposal head's chains (RuntimeInstrumentation::proposeHead) on prompts
+  // that do not repeat, where few lookup chains match: whether a head
+  // proposes the plain decode's next tokens, a wrong second one, or none of
+  // them, the lanes decode the plain decode's tokens, and the right head's
+  // are accepted, past what lookup chains alone get accepted.
+  for (const size_t index : {size_t{0}, size_t{2}}) {
+    const Case &each = cases[index];
+    const Decoded &expected = anchors[index];
+    const Decoded lookups = harness.decode(*plain, each.request, Rows::Chosen);
+    // The plain decode's tokens after the anchor, while the lane's tokens are
+    // the plain decode's so far, with token `wrong` of them (from 0) another.
+    const auto head = [&](uint32_t wrong) {
+      return [&, wrong](std::span<const uint32_t> tokens, uint32_t anchor) {
+        const size_t at = tokens.size() - each.request.prompt.size();
+        std::vector<uint32_t> chain;
+        if (at >= expected.tokens.size() || expected.tokens[at] != anchor) return chain;
+        for (size_t next = at + 1; next < expected.tokens.size() && chain.size() < 3; ++next)
+          chain.push_back(chain.size() == wrong ? (expected.tokens[next] + 1) % vocabulary : expected.tokens[next]);
+        return chain;
+      };
+    };
+    const std::unique_ptr<model::Runtime> headed = harness.runtime();
+    model::RuntimeInstrumentation::proposeHead(*headed, head(3));
+    const Decoded right = harness.decode(*headed, each.request, Rows::Chosen);
+    same(each.name, "head", each.request, expected, right);
+    model::RuntimeInstrumentation::proposeHead(*headed, head(1));
+    const Decoded second = harness.decode(*headed, each.request, Rows::Chosen);
+    same(each.name, "head 2nd", each.request, expected, second);
+    model::RuntimeInstrumentation::proposeHead(*headed, head(0));
+    const Decoded wrong = harness.decode(*headed, each.request, Rows::Chosen);
+    same(each.name, "head bad", each.request, expected, wrong);
+    if (!(right.accepted > lookups.accepted && right.cycles < lookups.cycles)) {
+      std::printf("FAILED: %s: no head proposal was accepted (%u cycles, %u accepted; lookups alone %u, %u)\n",
+                  each.name, right.cycles, right.accepted, lookups.cycles, lookups.accepted);
+      ++failures;
+    }
+  }
+  // A start's warmups measure a draftless lane's step costs, and its cycles
+  // then take the rows those costs choose.
+  {
+    const std::unique_ptr<model::Runtime> measured = harness.runtime();
+    static_cast<void>(measured->warmupPrefill(1));
+    static_cast<void>(measured->warmupDecodeBatch(1));
+    const std::vector<model::StepCosts::Point> points = model::RuntimeInstrumentation::stepPoints(*measured, 1);
+    std::printf("measured step costs:");
+    for (const model::StepCosts::Point &point : points)
+      std::printf(" %u:%u:%.2f", point.last, point.cap, point.milliseconds);
+    std::printf("\n");
+    if (points.size() < 2) {
+      std::printf("FAILED: a draftless start measured no step costs\n");
+      ++failures;
+    }
+    const Decoded chosen = harness.decode(*measured, cases[3].request, Rows::Chosen);
+    same("repeated phrase", "measured", cases[3].request, anchors[3], chosen);
+    if (!chosen.accepted) {
+      std::printf("FAILED: measured costs left no lookup proposal accepted\n");
+      ++failures;
+    }
+  }
+  // A reply captures its states in decode as a drafted model's does
+  // (Runtime::capturesInDecode), a page at a time, its state being its
+  // lengths, and its last, within a page of the reply's end, is the point a
+  // follow-up that renders the reply back resumes from: the follow-up decodes
+  // the tokens a cold decode of its whole prompt does.
+  for (const bool repeats : {false, true}) {
+    Request first{repeats ? repeated(200, 11, vocabulary, 8) : novel(200, vocabulary, 9)};
+    first.ignoreStops = true;
+    first.captures = true;
+    const Decoded reply = harness.decode(*plain, first, repeats ? Rows::Chosen : Rows::Anchors);
+    const auto end = static_cast<uint32_t>(first.prompt.size() + reply.tokens.size() - 1);
+    report(repeats ? "reply, repeated" : "reply, novel", "captures", reply);
+    if (!reply.captured || reply.captures < 2 || reply.capturedAt <= first.prompt.size() ||
+        reply.capturedAt > end || end - reply.capturedAt >= kv::kPageTokens) {
+      std::printf("FAILED: a draftless reply of %zu tokens captured %u states, the last at %u of %u\n",
+                  reply.tokens.size(), reply.captures, reply.capturedAt, end);
+      ++failures;
+      continue;
+    }
+    Request next{first.prompt};
+    next.prompt.insert(next.prompt.end(), reply.tokens.begin(), reply.tokens.end());
+    const std::vector<uint32_t> turn = novel(24, vocabulary, 10);
+    next.prompt.insert(next.prompt.end(), turn.begin(), turn.end());
+    next.ignoreStops = true;
+    Request resumed = next;
+    resumed.resume = reply.captured;
+    resumed.resumeAt = reply.capturedAt;
+    // In one-row steps: the K/V of the reply its decode wrote rounds
+    // otherwise than a prefill's, and steps of more rows round otherwise
+    // again; together they part from a cold decode by 3.36 at a token
+    // (beyond kNearTie), each alone within it (M3 Pro).
+    const Decoded followed = harness.decode(*plain, resumed, Rows::Anchors);
+    // A follow-up that renders back only the reply's first 40 tokens, which
+    // end between its first two states, resumes at the first, the last page
+    // it shares (Engine::publishStateBoundary keeps each state of no bytes),
+    // and decodes as a cold decode of its prompt does. It reads the reply's
+    // K/V below that state as the reply's decode wrote it, which the
+    // follow-up above left alone and the cold decodes overwrite.
+    const auto shared = static_cast<uint32_t>(first.prompt.size() + 40);
+    Request partial{std::vector<uint32_t>(next.prompt.begin(), next.prompt.begin() + shared)};
+    partial.prompt.insert(partial.prompt.end(), turn.begin(), turn.end());
+    partial.ignoreStops = true;
+    const bool between = reply.states.size() >= 2 && reply.states[0].first <= shared &&
+                         reply.states[1].first > shared && shared - reply.states[0].first < kv::kPageTokens;
+    Decoded partialFollowed;
+    if (between) {
+      Request resumedPartial = partial;
+      resumedPartial.resume = reply.states[0].second;
+      resumedPartial.resumeAt = reply.states[0].first;
+      partialFollowed = harness.decode(*plain, resumedPartial, Rows::Anchors);
+    }
+    same(repeats ? "follow-up, repeated" : "follow-up, novel", "resumed", next,
+         harness.decode(*plain, next, Rows::Anchors), followed);
+    if (!between) {
+      std::printf("FAILED: a reply's first two states do not hold %u between them\n", shared);
+      ++failures;
+      continue;
+    }
+    same(repeats ? "partial follow-up, repeated" : "partial follow-up, novel", "resumed", partial,
+         harness.decode(*plain, partial, Rows::Anchors), partialFollowed);
+  }
+  // A constrained request takes only the tokens its grammar admits (a
+  // parity grammar, parityMasks), whatever rows its cycles take: its anchors
+  // alone, the rows they choose, with lookup chains the masks walk along
+  // their paths, and a forced verify block a lane; and beside it an
+  // unconstrained lane decodes as alone.
+  const auto alternates = [&](const char *name, const char *rows, const Decoded &decoded) {
+    report(name, rows, decoded);
+    bool valid = decoded.tokens.size() > 1 && decoded.tokens[0] % 2 == 0;
+    for (size_t at = 1; valid && at < decoded.tokens.size(); ++at)
+      valid = decoded.tokens[at] % 2 != decoded.tokens[at - 1] % 2;
+    if (!valid) {
+      std::printf("FAILED: %s, rows %s: a constrained request took a token its grammar refuses\n", name, rows);
+      ++failures;
+    }
+  };
+  for (const size_t index : {size_t{0}, size_t{3}}) {
+    Request constrained = cases[index].request;
+    constrained.parity = true;
+    alternates(cases[index].name, "parity anchors", harness.decode(*plain, constrained, Rows::Anchors));
+    alternates(cases[index].name, "parity chosen", harness.decode(*plain, constrained, Rows::Chosen));
+    alternates(cases[index].name, "parity block", harness.decode(*plain, constrained, Rows::Block));
+  }
+  // A grammar that admits every token changes no token: its masks keep the
+  // lookup chains' rows the plain decode's own selections take.
+  for (const size_t index : {size_t{1}, size_t{3}}) {
+    Request free = cases[index].request;
+    free.admitsAll = true;
+    const Decoded decoded = harness.decode(*plain, free, Rows::Chosen);
+    accepted += decoded.accepted;
+    same(cases[index].name, "masked chosen", cases[index].request, anchors[index], decoded);
+    if (cases[index].repeats && !decoded.accepted) {
+      std::printf("FAILED: %s: a masked lane accepted no lookup row\n", cases[index].name);
+      ++failures;
+    }
+  }
+  {
+    Request constrained = cases[3].request;
+    constrained.parity = true;
+    const std::vector<Decoded> pair = harness.decode(*plain, {constrained, cases[1].request}, Rows::Chosen);
+    alternates("two lanes, parity", "chosen", pair[0]);
+    same("beside a constrained lane", "chosen", cases[1].request, anchors[1], pair[1]);
+  }
+  std::printf("gemma4-decode: %d failures, %u lookup tokens accepted, %u near ties (the largest %g)\n", failures,
+              accepted, ties, largest);
+  return failures ? 1 : 0;
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+  @autoreleasepool {
+    try {
+      if (argc != 2 && !(argc == 3 && std::string_view(argv[2]) == "mtp")) {
+        std::cerr << "usage: gemma4-decode METALLIB [mtp]\n";
+        return 2;
+      }
+      const int mtp = runMtp(argv[1]);
+      std::printf("gemma4-decode MTP: %d failures\n", mtp);
+      return (argc == 3 ? 0 : run(argv[1])) || mtp ? 1 : 0;
+    } catch (const std::exception &error) {
+      std::cerr << "gemma4-decode: " << error.what() << '\n';
+      return 1;
+    }
+  }
+}

@@ -127,6 +127,10 @@ struct QwenTargetDimensions {
   // selector_softcap_mode after_correction).
   float logitSoftcap = 0.0F;
   uint32_t vocabularyTokens = 0;
+  // Whether its head is its token table (tie_word_embeddings): the head's
+  // projection reads the table's tensor, as a checkpoint of it holds no
+  // other (no GGUF output.weight, no lm_head). Gemma 4's is.
+  bool tiedEmbeddings = false;
   // How its DFlash2 drafts read it, as their producer captured it. At each
   // target layer id they read (DFlashDraftLayout::targetLayers), the rows
   // that layer writes; with draftReadsLayerInputs, the rows passed into that
@@ -200,6 +204,102 @@ struct QwenTargetDimensions {
   // BF16, every family's, and a format its attention was trained with
   // (Qwen4-35B-A3B's NVFP4). Any other start stops (kvFormatRefusal).
   kv::Formats kvFormats = kv::kElementFormats;
+  // Gemma 4's additions (model/Gemma4.hpp), which its family sets
+  // and every other family leaves at these defaults, so that shared code
+  // reads them only where the default means none (attentionGeometry,
+  // requireQwenLayout, the GGUF planner's metadata check).
+  //
+  // A second attention geometry: the attention layers slidingLayers does not
+  // name (Gemma's full layers) attend with fullAttentionQueryHeads query
+  // heads over fullAttentionKvHeads KV heads of fullAttentionHeadDimension,
+  // through a NeoX RoPE of fullAttentionRotaryPairs pairs over the whole head
+  // (inverse frequency theta^(-i / pairs)) at base fullAttentionRotaryTheta,
+  // of which only the first fullAttentionRotatedPairs rotate: the GGUF's
+  // rope_freqs holds a factor per pair, 1 for those and 1e30 (a frequency of
+  // 0, an exact identity) for the rest ("proportional" RoPE). With
+  // fullAttentionSharedKv they have no v projection: their values are the k
+  // projection's rows (K = V), normed apart from the keys (valueNorm). The
+  // sliding layers keep the geometry above (attention*, rotary*), which the KV
+  // pages store (kvLayout): the full layers' K/V is a view inside a sliding
+  // layer's slot, so fullAttentionKvHeads *
+  // fullAttentionHeadDimension is at most attentionKvHeads *
+  // attentionHeadDimension. Zero head dimension: one geometry.
+  uint32_t fullAttentionQueryHeads = 0;
+  uint32_t fullAttentionKvHeads = 0;
+  uint32_t fullAttentionHeadDimension = 0;
+  uint32_t fullAttentionRotaryPairs = 0;
+  uint32_t fullAttentionRotatedPairs = 0;
+  float fullAttentionRotaryTheta = 0.0F;
+  bool fullAttentionSharedKv = false;
+  // Whether every attention layer's values take a weightless RMS norm (v_norm,
+  // epsilon SPLASH_RMS_EPSILON) before they are stored.
+  bool valueNorm = false;
+  // The attention's score scale; 0 for 1 / sqrt(head dimension). Gemma's is
+  // 1: its q and k norms carry the scale.
+  float attentionScale = 0.0F;
+  // Sandwich norms: a layer's mixer output takes an RMS norm
+  // (post_attention_norm) before the residual adds it, and its FFN output
+  // another (post_ffw_norm) before the residual adds it.
+  bool sandwichNorms = false;
+  // A dense FFN of intermediateSize beside every MoE block, in place of a
+  // shared expert (sharedExpertSlices 0): it reads its own RMS norm of the
+  // layer's residual (ffn_norm), the experts another (pre_ffw_norm_2), and
+  // their outputs are normed apart (post_ffw_norm_1, post_ffw_norm_2) and
+  // summed into the FFN's output.
+  bool parallelDenseFfn = false;
+  // Whether GELU (tanh approximation) gates every FFN, the dense one's and
+  // the experts', gelu(gate) * up, in place of silu(gate) * up.
+  bool geluFfn = false;
+  // Whether the router reads its own input, not the experts': the weightless
+  // RMS norm of the layer's residual times hiddenSize^-1/2 times a learned
+  // vector (ffn_gate_inp.scale). Its routing is then a softmax over every
+  // expert, the top expertsPerToken renormalized to sum 1, each expert's
+  // output times its own scale (ffn_down_exps.scale, the down projection's
+  // expert scales: ops::BlockMoeWeights::expertScales).
+  bool routerInputScale = false;
+  // Whether each layer's output, the whole residual, is multiplied by a
+  // learned scalar of the layer (layer_output_scale) at the layer's end.
+  bool layerOutputScale = false;
+  // The factor the token table's rows are multiplied by as the first layer
+  // reads them; 0 for 1. Gemma's sqrt(hiddenSize) rounded to bf16: 53.
+  float embeddingScale = 0.0F;
+
+  // One attention layer's geometry (attentionGeometry).
+  struct AttentionGeometry final {
+    uint32_t queryHeads = 0;
+    uint32_t kvHeads = 0;
+    uint32_t headDimension = 0;
+    uint32_t rotaryPairs = 0;
+    uint32_t rotatedPairs = 0;
+    float rotaryTheta = 0.0F;
+    // No v projection: the values are the k projection's rows.
+    bool sharedKv = false;
+
+    [[nodiscard]] constexpr uint32_t queryWidth() const noexcept { return queryHeads * headDimension; }
+    [[nodiscard]] constexpr uint32_t kvWidth() const noexcept { return kvHeads * headDimension; }
+    // The rows of its fused input projection without an output gate: q, k
+    // and, unless shared, v.
+    [[nodiscard]] constexpr uint32_t projectedWidth() const noexcept {
+      return queryWidth() + (sharedKv ? 1 : 2) * kvWidth();
+    }
+    bool operator==(const AttentionGeometry &) const = default;
+  };
+  // Whether its attention layers take two geometries.
+  [[nodiscard]] constexpr bool twoAttentionGeometries() const noexcept { return fullAttentionHeadDimension != 0; }
+  // The geometry attention layer `attention` (the a-th) attends
+  // in: the full one for a layer slidingLayers does not name, of a target of
+  // two geometries; else the one every layer of every other family takes.
+  [[nodiscard]] constexpr AttentionGeometry attentionGeometry(uint32_t attention) const noexcept {
+    if (twoAttentionGeometries() && !(attention < 64 && (slidingLayers >> attention & 1)))
+      return fullAttentionGeometry();
+    return {attentionQueryHeads, attentionKvHeads, attentionHeadDimension, rotaryPairs, rotaryPairs, rotaryTheta,
+            false};
+  }
+  // The second geometry's values (all zero for one geometry).
+  [[nodiscard]] constexpr AttentionGeometry fullAttentionGeometry() const noexcept {
+    return {fullAttentionQueryHeads, fullAttentionKvHeads, fullAttentionHeadDimension, fullAttentionRotaryPairs,
+            fullAttentionRotatedPairs, fullAttentionRotaryTheta, fullAttentionSharedKv};
+  }
 
   [[nodiscard]] constexpr bool
   isFullAttentionLayer(uint32_t layer) const noexcept {
@@ -245,7 +345,9 @@ struct QwenTargetDimensions {
             .selectionBias = expertSelectionBias,
             .routedScale = expertRoutedScale,
             .gateSoftcap = expertGateSoftcap,
-            .upSoftcap = expertUpSoftcap};
+            .upSoftcap = expertUpSoftcap,
+            // Gemma 4's experts are GELU-tanh gated (geluFfn).
+            .activation = geluFfn ? ops::MoeActivation::GeluTanh : ops::MoeActivation::Silu};
   }
   // The window the target serves with `scaling`: the native one, or YaRN's,
   // the native one times its factor, rounded to the nearest token so that a
@@ -346,7 +448,11 @@ struct QwenHybridLayout : QwenTargetDimensions {
             .valuesTokenMajor = kv::valuesTokenMajorFor(reads),
             .windowTokens = slidingWindow ? slidingWindow - 1 : 0,
             .windowedLayers = slidingLayers,
-            .reads = reads};
+            .reads = reads,
+            // A second geometry's layers (Gemma 4's full layers,
+            // those of the base page) store it as a view in their slots.
+            .baseKvHeads = fullAttentionKvHeads,
+            .baseHeadDimension = fullAttentionHeadDimension};
   }
   // The GDN layers' state and, after it in a cell, a PLE convolution's
   // history and the QSA indexer's pending keys.

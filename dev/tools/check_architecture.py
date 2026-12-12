@@ -455,8 +455,29 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # (model::ModelMemoryPlan::holdShardedSelection). 35,611 adds 11 for
 # --ple-file-cache, off unless given, which lets a streamed MLX table read its
 # scales and biases through the file cache while the host has room for them
-# (RuntimeResourcesConfig::pleFileCache).
-ENGINE_LINE_BUDGET = 35_611
+# (RuntimeResourcesConfig::pleFileCache). 35,614 adds 3 for the SSD cache of a
+# model whose states hold no bytes (Gemma 4 without a draft): a state's slot
+# is a page there (model::CompositeStateLayout::slotPayloadBytes), which the
+# start opens the tier for and reports, where its quota opened nothing.
+# 35,634 adds 20 for --mtp-depth and --mtp-precision, which carry a Gemma 4
+# MTP drafter's load options from the command line to its load
+# (RuntimeResourcesConfig::mtpDepth, mtpBfloat16). 35,643 adds 9 for
+# --mtp-keep-list, the file of the tokens the drafter's head holds alone
+# (RuntimeResourcesConfig::mtpKeepList). 35,645 adds 2 for a reply's states of
+# no bytes, each page's kept, so a follow-up that renders the reply back in
+# part resumes where it leaves it. 35,706 adds 61 for --log-reuse-divergence,
+# off unless given, which logs the token ids on both sides of where a prompt
+# parts from the cached KV (Cache::divergence). 35,717 adds 11 for a copy
+# ahead taking history whose state holds no bytes, which stays in RAM, so that
+# a draftless Gemma 4's superseded points give their tails' room up. 35,744
+# adds 27 for a start that keeps the points used last within half of the
+# quota and releases the rest, and reports both (kTakenBackShare,
+# Cache::adopt), so that a quota finished conversations filled has room for
+# the next ones' points. 35,801 adds 57 for a copy ahead that takes the end
+# of a conversation used before as many others as the runtime has lanes, its
+# chain with it (Cache::idleEnd), so that a loop of new conversations keeps
+# writing points at a full quota and live ones still take none in turn.
+ENGINE_LINE_BUDGET = 35_801
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(
@@ -700,9 +721,10 @@ def identifier_parts(identifier: str) -> list[str]:
     return [part.lower() for part in IDENTIFIER_PART.findall(identifier)]
 
 
-def family_names(path: Path) -> list[tuple[str, str]]:
+def family_names(path: Path) -> list[tuple[str, str | None]]:
     """The name and the draft's repository of each family the installer
-    serves (FAMILIES in install/families.py)."""
+    serves (FAMILIES in install/families.py), None for a family no draft is
+    released for."""
     families = next(
         node.value
         for node in ast.parse(path.read_text()).body
@@ -713,7 +735,7 @@ def family_names(path: Path) -> list[tuple[str, str]]:
 
 
 def family_words(
-    families: list[tuple[str, str]], headers: tuple[str, ...]
+    families: list[tuple[str, str | None]], headers: tuple[str, ...]
 ) -> frozenset[str]:
     """The words a family goes by: the first word of a family's name and of
     its draft's repository after the owner, the model's brand (Qwen, Ornith,
@@ -730,7 +752,10 @@ def family_words(
     return frozenset(
         part
         for family, repository in families
-        for name in (words(family), words(repository.rpartition("/")[2]))
+        for name in (
+            words(family),
+            words(repository.rpartition("/")[2]) if repository else [],
+        )
         for part in name
         if part == name[0] or part in header_words
     )

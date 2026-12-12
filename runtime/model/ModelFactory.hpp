@@ -33,8 +33,8 @@ class QwenStateStorage;
 class SsdReaders;
 class VisionLoader;
 
-using TargetWeights =
-    std::variant<Qwen3_8Weights, Qwen3_6MoeWeights, Qwen4ExpWeights, FlintWeights, Inkling2LoopWeights>;
+using TargetWeights = std::variant<Qwen3_8Weights, Qwen3_6MoeWeights, Qwen4ExpWeights, FlintWeights,
+                                   Inkling2LoopWeights, Gemma4Weights>;
 
 // How a model loads beside its descriptor: with streamedTableBytes, the rows
 // of a table the target's GGUF holds (model/ModelSizing.hpp) stream from its
@@ -50,6 +50,10 @@ using TargetWeights =
 // says (gguf::float16Planes, --weights). With tableFileCache, a streamed MLX
 // table reads its scales and biases through the file cache while the host
 // has room for them (SparseRowStoreOptions::fileCache, --ple-file-cache).
+// The deepest MTP drafter chain a cycle verifies: a verify block's rows past
+// its anchor (SPLASH_TREE_CHAIN_TOKENS).
+inline constexpr uint32_t kMaximumMtpDepth = 15;
+
 struct ModelLoadOptions final {
   uint64_t streamedTableBytes = 0;
   bool tableFileCache = false;
@@ -58,6 +62,13 @@ struct ModelLoadOptions final {
   double expertFloorShare = kExpertFloorShare;
   std::shared_ptr<SsdReaders> readers;
   gguf::Float16Weights weights = gguf::Float16Weights::Published;
+  // A Gemma 4 checkpoint's MTP drafter (loadGemma4Mtp): the tokens its chain
+  // drafts, 0 loading none, at most kMaximumMtpDepth, and whether its
+  // projections load as stored.
+  uint32_t mtpDepth = 4;
+  bool mtpBfloat16 = false;
+  // Its head's keep-list (Gemma4MtpOptions::keepList); empty for none.
+  std::filesystem::path mtpKeepList;
 };
 
 struct LoadedModel final {

@@ -84,6 +84,10 @@ struct EngineConfig final {
   // prompt cannot fit together spills, or else is refused at once
   // (Engine::imagesFit); none checks nothing.
   std::function<uint64_t(uint64_t)> residentTokensBeside;
+  // --log-reuse-divergence on: a start whose prompt's KV match ends before
+  // its last page logs the token ids on both sides of that end
+  // (Cache::divergence), ids alone, never text.
+  bool logReuseDivergence = false;
 };
 
 // What a request fails with once it has waited the resource wait limit for

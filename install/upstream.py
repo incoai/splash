@@ -1299,7 +1299,8 @@ def _install(
             vision += f" ({target.vision_note})"
         print(
             f"Installing {selection.model} as {target.family.name} ({target.format}); "
-            f"draft {draft.name}; vision {vision}.",
+            f"draft {draft.name if draft else 'none (plain steps)'}; "
+            f"vision {vision}.",
             flush=True,
         )
         downloaded = repo.download(names)
@@ -1359,7 +1360,11 @@ def assembly_record(model, target, repo, draft, installed=None):
         "family": target.family.name,
         "target_format": target.format,
         "vision_format": target.vision_format,
-        "sources": {"target": repo.identity(), "draft": draft.identity()},
+        # A family that runs without a draft (draft_optional) records none.
+        "sources": {
+            "target": repo.identity(),
+            "draft": None if draft is None else draft.identity(),
+        },
     }
     if target.vision_note and repo.listed:
         record["vision_unavailable"] = target.vision_note
@@ -1564,10 +1569,14 @@ def _changes(installed, family, draft):
         return [f"no supported family is named {installed['family']}"]
     changes = []
     recorded = installed["sources"]["draft"]
-    if draft.identity() != recorded:
+    if draft is None:
+        # A family that runs without a draft (draft_optional), given none.
+        if recorded is not None:
+            changes.append("it runs without a draft now")
+    elif draft.identity() != recorded:
         changes.append(
             f"{draft.name} moved from {recorded['revision'][:12]} to {draft.revision[:12]}"
-            if draft.name == recorded["repo"]
+            if recorded and draft.name == recorded["repo"]
             else f"its draft is now {_at(draft)}"
         )
     if installed["target_format"] == "gguf" and installed[
@@ -1592,6 +1601,14 @@ def _resolve_draft(family, selection, installed, target):
     a draft the family named before where the cache lacks its own
     (family_draft), and a --draft-revision commit may be one of such a
     draft's (_draft_names)."""
+    if not selection.draft_model and family.draft_repo is None:
+        if family.draft_optional:
+            # Its models run in plain steps without one: None, no Hub request.
+            return None
+        raise models.ModelError(
+            f"no DFlash2 draft is released for {family.name}; pass --draft-model "
+            f"with the repository or local directory of a {family.name} DFlash2 draft"
+        )
     recorded = installed and installed["sources"]["draft"]
     asked = target.listed
     if recorded and not asked:
@@ -1720,6 +1737,9 @@ def _draft(target, installed, draft, following=0):
     (downloaded and checked for the target). following is the bytes of the
     downloads after it (Repository.download's reserve)."""
     family = target.family
+    if draft is None:
+        # A draft_optional family's model, given no draft.
+        return None, {}
     recorded = installed and installed["sources"]["draft"]
     if draft.identity() != recorded:
         try:

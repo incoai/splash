@@ -1224,6 +1224,73 @@ void testSyntheticBlockMoeModel(MetalBackend &backend, const std::filesystem::pa
             "streamableWeights is not what an MLX block MoE target loads");
 }
 
+// An MLX Gemma 4 (mlx-vlm's names, a mixed-precision conversion's widths)
+// loads through its own plan (Gemma4Target.cpp) in loadGemma4Weights' order:
+// a sliding layer's fused q | k | v and a full layer's q | k of two widths,
+// the dense gate, up and down each in its own, the 3-bit experts with
+// router.per_expert_scale as the down projection's expert scales, its bf16
+// router as stored, F32 norms, router scale and layer scalar, the tied 4-bit
+// token table as head and embedding, and no RoPE factors, which no checkpoint
+// stores; streamableWeights plans the bytes it loads.
+void testSyntheticGemma4Model(MetalBackend &backend, const std::filesystem::path &root) {
+    // A fourth layer, sliding, which the synthetic draft reads (syntheticDraft),
+    // and two sliding KV heads of 64, whose slot holds the full layers' one of
+    // 128 as a view (requireQwenLayout).
+    splash::model::Gemma4Layout target = splash::test::smallGemma4();
+    target.layers = 4;
+    target.slidingLayers = 0b1011;
+    target.attentionKvHeads = 2;
+    target.packedFullWidth = 384;
+    const uint32_t af3 = quant_affine_format_of(3, 64), af4 = quant_affine_format_of(4, 64),
+                   af6 = quant_affine_format_of(6, 64), af8 = quant_affine_format_of(8, 64);
+    const auto bits = [](const std::string &module) -> std::pair<uint32_t, uint32_t> {
+        if (module.find(".experts.") != std::string::npos) return {3, 64};
+        if (module.ends_with("embed_tokens")) return {4, 64};
+        if (module.ends_with("k_proj") || module.ends_with("mlp.gate_proj")) return {8, 64};
+        return {6, 64};
+    };
+    const ModelDescriptor descriptor = writeBlockModel(root, target, splash::test::gemma4MlxTensors(target, bits));
+    const uint64_t planned = splash::model::streamableWeights(root, descriptor, {}).loadedBytes;
+    const auto model = loadModel(backend, root, descriptor);
+    const auto &weights = std::get<splash::model::Gemma4Weights>(model.target);
+    require(weights.layers.size() == target.layers && weights.files.size() == target.layers + 2 &&
+                !weights.ropeFactors && weights.finalNorm.float32 &&
+                segmentFormats(weights.logitsProjection) == std::vector<uint32_t>{af4} &&
+                weights.tokenEmbedding.rows().formatId == af4,
+            "an MLX Gemma 4 did not read its layers, its F32 final norm and its tied 4-bit token table");
+    for (uint32_t index = 0; index < target.layers; ++index) {
+        const auto &layer = weights.layers[index];
+        const auto attention = target.attentionGeometry(index);
+        require(segmentFormats(layer.mixer.inputProjection) ==
+                        (attention.sharedKv ? std::vector<uint32_t>{af6, af8} : std::vector<uint32_t>{af6, af8, af6}) &&
+                    layer.mixer.inputProjection.outputSize == attention.projectedWidth() &&
+                    segmentFormats(layer.mixer.outputProjection) == std::vector<uint32_t>{af6} &&
+                    layer.mixer.queryNorm.float32 && layer.inputNorm.float32 && layer.ffnOutputNorm.float32,
+                "an MLX Gemma 4 layer did not read its attention's q | k (| v) and F32 norms");
+        require(segmentFormats(layer.dense.gate) == std::vector<uint32_t>{af8} &&
+                    segmentFormats(layer.dense.up) == std::vector<uint32_t>{af6} &&
+                    segmentFormats(layer.dense.down) == std::vector<uint32_t>{af6} &&
+                    !splash::model::denseGateUp(layer),
+                "an MLX Gemma 4 layer did not keep its dense gate and up apart in their own widths");
+        const splash::ops::BlockMoeWeights &moe = layer.moe;
+        std::vector<float> scales(3 * target.experts);
+        std::memcpy(scales.data(), moe.expertScales.contents(), scales.size() * sizeof(float));
+        bool scaled = true;
+        for (uint32_t e = 0; e < target.experts; ++e)
+            scaled &= scales[e] == 1.0f && scales[target.experts + e] == 1.0f &&
+                      scales[2 * target.experts + e] == splash::test::gemma4ExpertScale(e);
+        float layerScalar = 0.0f;
+        std::memcpy(&layerScalar, layer.layerOutputScale.contents(), sizeof layerScalar);
+        require(scaled && layerScalar == splash::test::kGemma4LayerScalar && layer.routerInputScale.float32 &&
+                    moe.gate.routed.formatId == af3 && moe.up.routed.formatId == af3 &&
+                    moe.down.routed.formatId == af3 && moe.router.isFloat() &&
+                    moe.router.formatId == GGUF_FMT_BF16 && moe.router.outputSize == target.experts,
+                "an MLX Gemma 4 MoE did not read its 3-bit experts, per-expert scales, bf16 router and layer scalar");
+    }
+    require(declaredBytes(weights.files) + declaredBytes(model.draft.files) == planned,
+            "streamableWeights is not what an MLX Gemma 4 target loads");
+}
+
 // An MLX Flint (mlx-community's, of mlx-lm's names) loads as the block images
 // its GGUF's do: every layer's ungated attention with its sinks, the bf16
 // values widened to the F32 the attention reads, its norms widened to the F32
@@ -1918,6 +1985,7 @@ int main(int argc, const char *argv[]) {
         testSyntheticBlockModel(production, temporary.path() / "block-model");
         testSyntheticBlockMoeModel(production, temporary.path() / "block-moe-model");
         testSyntheticFlintModel(production, temporary.path() / "flint-model");
+        testSyntheticGemma4Model(production, temporary.path() / "gemma4-model");
         testSyntheticFlashNext(production, temporary.path() / "flash-next");
         testSyntheticQwen4MlxCommunity(production, temporary.path() / "qwen4-mlx-community");
         testSyntheticLoopAdapter(production, temporary.path() / "loop-adapter");

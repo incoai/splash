@@ -25,10 +25,11 @@ struct Pool final {
   std::vector<double> passes;
 };
 
-// The passes a lane of `rows` rows takes, a pass a draft's block of rows.
-uint32_t passesOf(uint32_t rows) { return (rows + StepCosts::kNarrowCap - 1) / StepCosts::kNarrowCap; }
+// The passes a lane of `rows` rows takes, a pass `passRows` rows.
+uint32_t passesOf(uint32_t rows, uint32_t passRows) { return (rows + passRows - 1) / passRows; }
 
-Pool poolOf(std::span<const std::span<const float>> chances, uint32_t cap, std::span<const uint64_t> contexts = {}) {
+Pool poolOf(std::span<const std::span<const float>> chances, uint32_t cap, std::span<const uint64_t> contexts = {},
+            uint32_t passRows = StepCosts::kNarrowCap) {
   const auto history = [&](size_t lane) { return lane < contexts.size() ? double(contexts[lane]) / 1000.0 : 0.0; };
   double anchors = 0.0;
   for (size_t lane = 0; lane < chances.size(); ++lane)
@@ -51,7 +52,7 @@ Pool poolOf(std::span<const std::span<const float>> chances, uint32_t cap, std::
     ++held[*taker];
     pool.widest.push_back(std::max(pool.widest.back(), held[*taker]));
     pool.passes.push_back(pool.passes.back() +
-                          (passesOf(held[*taker]) - passesOf(held[*taker] - 1)) * history(*taker));
+                          (passesOf(held[*taker], passRows) - passesOf(held[*taker] - 1, passRows)) * history(*taker));
   }
 }
 
@@ -283,7 +284,7 @@ void StepCosts::observeContext(const ops::StepRows &step, std::span<const uint32
     return;
   double passes = 0.0;
   for (size_t lane = 0; lane < step.lanes; ++lane)
-    passes += passesOf(std::max(laneRows[lane], 1U)) * double(contexts[lane]) / 1000.0;
+    passes += passesOf(std::max(laneRows[lane], 1U), passRows_) * double(contexts[lane]) / 1000.0;
   // A stall counts at twice the cycle's predicted cost, as 1.6.2's line
   // counted one: dropped, every cycle at a history whose passes the table
   // lacks would read as a stall from a k of none, which would never learn.
@@ -305,7 +306,7 @@ StepCosts::Choice StepCosts::choose(std::span<const std::span<const float>> chan
     const uint32_t rows = std::min(lanes - 1 + uint32_t(block.expected.size()), points.back().last);
     return {.step = {lanes, rows, kNarrowCap}, .expected = block.expected[rows - lanes]};
   }
-  const Pool pool = poolOf(chances, kWideCap, contexts);
+  const Pool pool = poolOf(chances, kWideCap, contexts, passRows_);
   // The most rows the lanes' chances fill.
   const auto bound = static_cast<uint32_t>(lanes - 1 + pool.expected.size());
   // A step of `rows` rows takes the wide cap where a lane of it holds more

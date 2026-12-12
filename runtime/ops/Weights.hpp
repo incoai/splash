@@ -102,6 +102,12 @@ enum class FloatOutput : uint8_t { BFloat16, Float32 };
 [[nodiscard]] constexpr uint64_t elementBytes(FloatOutput type) noexcept {
   return type == FloatOutput::Float32 ? sizeof(float) : sizeof(uint16_t);
 }
+// The element type a float projection reads: bf16 activations, or fp32 (Gemma 4's router input, which
+// llama.cpp keeps in F32).
+enum class FloatInput : uint8_t { BFloat16, Float32 };
+[[nodiscard]] constexpr uint64_t elementBytes(FloatInput type) noexcept {
+  return type == FloatInput::Float32 ? sizeof(float) : sizeof(uint16_t);
+}
 
 // A prepared tensor occupying a projection's output columns
 // [columnOffset, columnOffset + outputSize), in one of two layouts. Planes:

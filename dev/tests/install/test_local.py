@@ -202,6 +202,72 @@ class LocalModelTest(unittest.TestCase):
         ):
             self.prepare(target, draft, mmproj=mmproj, language_only=True)
 
+    def test_a_family_without_a_released_draft_needs_a_draft(self):
+        # A family that names no released draft and is not draft_optional:
+        # its files prepare with a draft directory and are refused without one.
+        target = self.gguf(self.root / "model" / "model-Q4_K_M.gguf")
+        patched = tuple(
+            dataclasses.replace(family, draft_repo=None)
+            if family.name == MOE.name
+            else family
+            for family in families.FAMILIES
+        )
+        with mock.patch.object(families, "FAMILIES", patched):
+            with self.assertRaisesRegex(
+                models.ModelError,
+                f"no DFlash2 draft is released for {MOE.name}; pass the "
+                f"directory of a {MOE.name} DFlash2 draft as draft$",
+            ):
+                self.prepare(target)
+            draft = draft_dir(self.root / "draft", MOE)
+            prepared = self.prepare(target, draft)
+        self.assertEqual(
+            assembly.verify(prepared)["sources"]["draft"],
+            {"repo": str(draft), "revision": None},
+        )
+
+    def test_a_family_that_runs_without_a_draft_prepares_none(self):
+        # Gemma 4's family runs in plain steps without a draft
+        # (draft_optional): its files prepare without one, the record names
+        # no draft source and the assembly holds no draft/. A draft given is
+        # still prepared.
+        target = self.gguf(self.root / "model" / "model-Q4_K_M.gguf")
+        patched = tuple(
+            dataclasses.replace(family, draft_repo=None, draft_optional=True)
+            if family.name == MOE.name
+            else family
+            for family in families.FAMILIES
+        )
+        with mock.patch.object(families, "FAMILIES", patched):
+            prepared = self.prepare(target)
+            record = assembly.verify(prepared, full=True)
+            self.assertIsNone(record["sources"]["draft"])
+            self.assertFalse(any(n.startswith("draft/") for n in record["files"]))
+            self.assertFalse((prepared / "draft").exists())
+            # The vocabulary it serves is its target's.
+            config = models.read_json(prepared / "config.json")
+            self.assertEqual(
+                assembly.vocabulary(prepared),
+                (config.get("text_config") or config)["vocab_size"],
+            )
+            link = models.local_selection_link(self.models, target, None, None, False)
+            self.assertEqual(assembly.recorded(link), record)
+            draft = draft_dir(self.root / "draft", MOE)
+            self.assertEqual(
+                assembly.verify(self.prepare(target, draft))["sources"]["draft"],
+                {"repo": str(draft), "revision": None},
+            )
+        # A record that names no draft source but links draft files is not
+        # one installation writes.
+        broken = dict(
+            record,
+            files=dict(
+                record["files"],
+                **{"draft/config.json": next(iter(record["files"].values()))},
+            ),
+        )
+        self.assertFalse(assembly._well_formed(broken))
+
     def test_without_a_draft_the_familys_is_taken_from_the_hub_cache(self):
         target = self.gguf(self.root / "model" / "model-Q4_K_M.gguf")
         remedy = (

@@ -6,6 +6,7 @@
 #include "model/WeightStore.hpp"
 #include "ops/AneFfn.hpp"
 #include "ops/Embedding.hpp"
+#include "ops/Gemma4Ffn.hpp"
 #include "ops/LogitFinish.hpp"
 #include "ops/Normalization.hpp"
 #include "ops/PageStorage.hpp"
@@ -79,10 +80,22 @@ QwenTarget::QwenTarget(const QwenTargetWeightsBase &weights, const QwenTargetGeo
   if (!geometry_.valid()) throw std::invalid_argument("Qwen target weights do not match execution geometry");
 }
 
+// With two geometries (Gemma 4) the full layers' too, in the
+// pages' base view, rotating the pairs of their table (the rotated ones).
 void QwenTarget::requireSharedAttention() const {
+  const ops::AttentionTraits traits{.scoreScale = geometry_.attentionScale, .valueNorm = geometry_.valueNorm};
   if (!ops::PagedAttention::compiles(geometry_.attentionQueryHeads, geometry_.kvLayout, geometry_.attentionGate,
-                                     geometry_.rotaryPairs))
+                                     geometry_.rotaryPairs, traits))
     throw std::invalid_argument("no attention kernel for the target's output gate and RoPE");
+  if (geometry_.twoAttentionGeometries()) {
+    const QwenTargetDimensions::AttentionGeometry full = geometry_.fullAttentionGeometry();
+    ops::AttentionTraits fullTraits = traits;
+    fullTraits.sharedKv = full.sharedKv;
+    if (!geometry_.kvLayout.hasBaseView() ||
+        !ops::PagedAttention::compiles(full.queryHeads, geometry_.kvLayout.baseView(), geometry_.attentionGate,
+                                       full.rotatedPairs, fullTraits))
+      throw std::invalid_argument("no attention kernel for the target's full-attention geometry");
+  }
 }
 
 void QwenTarget::requireDraftRows(bool inputs, bool normedTokens) const {
@@ -108,12 +121,21 @@ std::vector<uint32_t> QwenTarget::verifyTableRows(const ops::LaneRows &) const {
 
 void QwenTarget::addVerifyInput(metal::CommandGraph &, const QwenVerifyInput &) const {}
 
+void QwenTarget::addHeadDraft(metal::CommandGraph &, const kv::PageStorage &, const QwenHeadDraftLane &) const {
+  throw std::logic_error("the target has no proposal head");
+}
+
 void QwenTarget::addEmbedding(metal::CommandGraph &graph,
                               metal::MetalBuffer tokens,
                               metal::MetalBuffer hidden,
                               uint32_t rows) const {
-  ops::Embedding::add(graph, std::move(tokens), weightsBase_.tokenEmbedding, std::move(hidden),
-                      rows);
+  // A family whose first layer reads its rows scaled (Gemma 4's sqrt(hidden)); none of the others.
+  // Scaled in fp32 before the gather's one rounding to bf16, as llama.cpp scales its F32 rows.
+  if (geometry_.embeddingScale != 0.0F)
+    ops::Gemma4Ffn::addScaledEmbedding(graph, tokens, weightsBase_.tokenEmbedding, hidden, rows,
+                                       geometry_.embeddingScale);
+  else
+    ops::Embedding::add(graph, std::move(tokens), weightsBase_.tokenEmbedding, hidden, rows);
 }
 
 void QwenTarget::addDraftEmbedding(metal::CommandGraph &graph, metal::MetalBuffer tokens, metal::MetalBuffer hidden,
@@ -205,12 +227,16 @@ QwenTarget::PrefillStep QwenTarget::prefillStep(metal::CommandGraph &graph, cons
   return step;
 }
 
+// The plan of the layers no window bounds is in their geometry:
+// with a base view (Gemma 4's full layers), the view's and its query heads.
 void QwenTarget::planAttention(PrefillStep &step) const {
   const ops::AttentionWorkspace workspace{step.buffers.attentionPartials.sizeBytes(),
                                           step.buffers.attentionStatistics.sizeBytes()};
-  step.attention.emplace(operators_.attention(step.attentionSequences(), geometry_.attentionQueryHeads,
-                                              geometry_.kvLayout, workspace,
-                                              {.selectedBlocks = geometry_.indexerTopBlocks}));
+  const bool view = geometry_.kvLayout.hasBaseView();
+  step.attention.emplace(operators_.attention(
+      step.attentionSequences(), view ? geometry_.fullAttentionQueryHeads : geometry_.attentionQueryHeads,
+      view ? geometry_.kvLayout.baseView() : geometry_.kvLayout, workspace,
+      {.selectedBlocks = geometry_.indexerTopBlocks}));
   if (const uint32_t window = geometry_.kvLayout.windowTokens)
     step.windowedAttention.emplace(operators_.attention(step.attentionSequences(), geometry_.attentionQueryHeads,
                                                         geometry_.kvLayout, workspace, {.windowTokens = window}));
@@ -310,12 +336,14 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
   const ops::Linear &linear = this->linear(step);
   const uint32_t layer = step.attentionLayer++;
   const ops::AttentionVariant variant = geometry_.attentionVariant(layer);
+  // The layer's geometry and the layout it attends in (its base
+  // view for a full layer of two geometries), and its RoPE table: the full
+  // layers' own (fullRopeCos) where they rotate other pairs.
+  const uint32_t queryHeads = geometry_.attentionGeometry(layer).queryHeads;
+  const kv::Layout layout = geometry_.kvLayout.layerLayout(layer);
+  const bool fullTable = geometry_.twoAttentionGeometries() && layout.isView();
   if (!blocks.empty() && blocks.size() != step.sequences.size())
     throw std::invalid_argument("Qwen attention blocks do not match its sequences");
-  // A layer that outputs its read rows alone adds its output to their
-  // residual rows, which it gathers.
-  if (!step.readRows.empty() && !output.residual)
-    throw std::logic_error("a Qwen prefill layer that outputs its read rows alone has no residual rows");
   const std::span<const kv::ChunkedPrefillParams> sequences = step.attentionSequences();
   const ops::AttentionRows rows{b.laneRows, step.rows, step.decode ? step.decode->tree : metal::MetalBuffer{}};
   const std::span<const metal::MetalBuffer> pageTables =
@@ -325,9 +353,10 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
               .prepared = std::move(normalized)},
              mixer.inputProjection, linear.plan(mixer.inputProjection, step.rows));
   // The q/k projection stores each row's key and value in its page slot.
-  ops::PagedAttention::addProjection(step.graph, b.fullPacked, mixer.queryNorm, mixer.keyNorm, b.ropeCos, b.ropeSin,
-                                     b.fullQueries, step.kvLayers[layer], pageTables, sequences, rows,
-                                     geometry_.attentionQueryHeads, geometry_.kvLayout, variant);
+  ops::PagedAttention::addProjection(step.graph, b.fullPacked, mixer.queryNorm, mixer.keyNorm,
+                                     fullTable ? b.fullRopeCos : b.ropeCos, fullTable ? b.fullRopeSin : b.ropeSin,
+                                     b.fullQueries, step.kvLayers[layer], pageTables, sequences, rows, queryHeads,
+                                     layout, variant);
   std::array<ops::AttentionHistory, ExecutionLimits::maximumBatchWidth> histories{};
   if (step.decode) {
     std::array<ops::AttentionBlocks, ExecutionLimits::maximumBatchWidth> attended{};
@@ -376,10 +405,10 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
       {b.fullPacked, b.attentionHidden, lastRows ? ops::AttentionOutput::Last : ops::AttentionOutput::Every,
        b.linearScratch, lastRows ? ops::LinearInput::Plain : outputPlan.input()},
       mixer.sinks);
-  // The read rows' residual rows, gathered into the normalized rows the
-  // input projection has read.
+  // The read rows' residual rows, where given, gathered into the normalized
+  // rows the input projection has read.
   metal::MetalBuffer residual = std::move(output.residual);
-  if (lastRows) {
+  if (lastRows && residual) {
     for (uint32_t row = 0; row < step.readRows.size(); ++row)
       ops::RowCopy::add(step.graph, residual, {step.readRows[row], geometry_.hiddenSize, 0}, b.normalized,
                         {row, geometry_.hiddenSize, 0}, 1, geometry_.hiddenSize);

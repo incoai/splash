@@ -203,6 +203,14 @@ void testServerCommandLines(const char *path) {
       // Auto is the engine's default, which the server leaves out.
       {"expert_memory_auto", [](NativeArguments &) {}},
       {"sparse_kv_memory", [](NativeArguments &read) { read.sparseKvMemory = 1200 * (kGiB >> 10); }},
+      {"mtp_depth", [](NativeArguments &read) { read.mtpDepth = 2; }},
+      {"mtp_depth_off", [](NativeArguments &read) { read.mtpDepth = 0; }},
+      {"mtp_depth_default", [](NativeArguments &read) { read.mtpDepth = 4; }},
+      {"mtp_precision_bf16", [](NativeArguments &read) { read.mtpBfloat16 = true; }},
+      {"mtp_precision_default", [](NativeArguments &read) { read.mtpBfloat16 = false; }},
+      {"mtp_keep_list", [](NativeArguments &read) { read.mtpKeepList = "/srv/keep.txt"; }},
+      {"log_reuse_divergence", [](NativeArguments &read) { read.logReuseDivergence = true; }},
+      {"log_reuse_divergence_default", [](NativeArguments &read) { read.logReuseDivergence = false; }},
   };
   // Every field but the model inspected from the directory, whose RoPE
   // scaling MAX_CONTEXT sets.
@@ -227,7 +235,9 @@ void testServerCommandLines(const char *path) {
            read.expertMemory == meant.expertMemory && read.sparseKvMemory == meant.sparseKvMemory &&
            read.kvSpillAlways == meant.kvSpillAlways &&
            read.verifyRows == meant.verifyRows && read.int8Activations == meant.int8Activations &&
-           read.weights == meant.weights && read.lanes == meant.lanes;
+           read.weights == meant.weights && read.lanes == meant.lanes && read.mtpDepth == meant.mtpDepth &&
+           read.mtpBfloat16 == meant.mtpBfloat16 && read.mtpKeepList == meant.mtpKeepList &&
+           read.logReuseDivergence == meant.logReuseDivergence;
   };
   const auto golden = readGolden(path);
   require(golden.size() == changes.size(),
@@ -324,11 +334,18 @@ void testRefusals() {
             "--max-concurrent-requests requires an integer in [1, 8]");
   for (const char *rows : {"budget", "every", "ALL", ""})
     refuses({"auto", "auto", "--verify-rows", rows}, "--verify-rows requires auto or all");
+  for (const char *depth : {"16", "-1", "off", "four", ""})
+    refuses({"auto", "auto", "--mtp-depth", depth}, "--mtp-depth requires an integer in [0, 15]");
+  for (const char *precision : {"4-bit", "bf16 ", "BF16", "fp16", ""})
+    refuses({"auto", "auto", "--mtp-precision", precision}, "--mtp-precision requires 4bit or bf16");
+  refuses({"auto", "auto", "--mtp-keep-list", ""}, "--mtp-keep-list requires a file");
   // The server passes bytes, auto or off.
   for (const char *size : {"0", "2G", "OFF", ""})
     refuses({"auto", "auto", "--ple-memory", size}, "--ple-memory requires a positive byte count, auto or off");
   for (const char *value : {"auto", "ON", "1", ""})
     refuses({"auto", "auto", "--ple-file-cache", value}, "--ple-file-cache requires on or off");
+  for (const char *value : {"auto", "ON", "1", ""})
+    refuses({"auto", "auto", "--log-reuse-divergence", value}, "--log-reuse-divergence requires on or off");
   for (const char *size : {"0", "16G", "Auto", ""})
     refuses({"auto", "auto", "--expert-memory", size},
             "--expert-memory requires a positive byte count, auto or off");
@@ -409,7 +426,7 @@ void testRefusals() {
                  "MODEL_DIRECTORY must name an existing directory");
   const test::TemporaryDirectory empty("splash-native-arguments-empty");
   commandRefused({"serve-native", empty.path().string(), "auto", "auto"},
-                 "MODEL_DIRECTORY must hold the model's target/ and draft/ directories");
+                 "MODEL_DIRECTORY must hold the model's target/ directory");
 }
 
 } // namespace

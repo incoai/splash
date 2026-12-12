@@ -11,11 +11,13 @@
 #include "model/DFlashDraft.hpp"
 #include "model/DraftCheckpoint.hpp"
 #include "model/Flint.hpp"
+#include "model/Gemma4.hpp"
 #include "model/SafetensorsImage.hpp"
 #include "model/SafetensorsTarget.hpp"
 #include "model/VisionLoader.hpp"
 #include "ops/Vision.hpp"
 
+#include <bit>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -193,6 +195,106 @@ std::vector<SyntheticTensor> mlxTargetTensors(const Layout &layout, Quantization
   bfloat16(language + "norm.weight", {hidden});
   quantized(flint ? "lm_head" : "language_model.lm_head", layout.vocabularySize, hidden);
   quantized(language + "embed_tokens", layout.vocabularySize, hidden);
+  return result;
+}
+
+// A gemma4 target small enough to write: 3 layers, layer 2 full; sliding 2 q
+// heads over 1 KV head of 64, full 2 over 1 of 128 (K = V), 16 of its 64
+// RoPE pairs rotated; 4 experts of 64, 2 a token; a dense FFN of 128.
+inline model::Gemma4Layout smallGemma4() {
+  model::Gemma4Layout g;
+  g.nativeContextTokens = 4096;
+  g.layers = 3;
+  g.hiddenSize = 256;
+  g.vocabularySize = 256;
+  g.attentionQueryHeads = 2;
+  g.attentionKvHeads = 1;
+  g.attentionHeadDimension = 64;
+  g.attentionWidth = 128;
+  g.packedFullWidth = 256;
+  g.rotaryPairs = 32;
+  g.slidingWindow = 128;
+  g.slidingLayers = 0b011;
+  g.fullAttentionQueryHeads = 2;
+  g.fullAttentionKvHeads = 1;
+  g.fullAttentionHeadDimension = 128;
+  g.fullAttentionRotaryPairs = 64;
+  g.fullAttentionRotatedPairs = 16;
+  g.intermediateSize = 128;
+  g.experts = 4;
+  g.expertsPerToken = 2;
+  g.expertIntermediateSize = 64;
+  return g;
+}
+
+// Expert e's value of a synthetic Gemma 4 checkpoint's router.per_expert_scale
+// (exact in bf16 for every expert of 128), and each layer's layer_scalar.
+inline constexpr float gemma4ExpertScale(uint32_t expert) { return 0.5F + 0.25F * float(expert); }
+inline constexpr float kGemma4LayerScalar = 0.5F;
+
+// The tensors of an MLX Gemma 4 of geometry g as mlx-vlm saves it
+// (language_model.model.*), which Gemma4Target.cpp's safetensors plan reads:
+// bf16 norms, router scale, per-expert scale (gemma4ExpertScale) and layer
+// scalar, a bf16 router, and each quantized module's codes, scales and biases
+// in the bits and group size quantization(module) gives; a full layer without
+// v_proj (K = V) and no lm_head (the head is the token table). Beside them,
+// tensors the plan must leave unread: a vision tower's, embed_vision's and an
+// MTP drafter's (language_model.mtp.*).
+template <class Quantization>
+std::vector<SyntheticTensor> gemma4MlxTensors(const model::QwenTargetDimensions &g, Quantization quantization) {
+  std::vector<SyntheticTensor> result;
+  const auto bfloat16 = [&](const std::string &name, std::vector<uint64_t> shape, std::vector<float> values = {}) {
+    std::vector<uint8_t> data;
+    for (const float value : values) {
+      const uint16_t bits = uint16_t(std::bit_cast<uint32_t>(value) >> 16);
+      data.insert(data.end(), {uint8_t(bits), uint8_t(bits >> 8)});
+    }
+    result.push_back({name, "BF16", std::move(shape), std::move(data)});
+  };
+  const auto quantized = [&](const std::string &module, uint64_t rows, uint64_t columns, uint64_t experts = 1) {
+    const auto [bits, group] = quantization(module);
+    const auto shape = [&](uint64_t last) {
+      return experts > 1 ? std::vector<uint64_t>{experts, rows, last} : std::vector<uint64_t>{rows, last};
+    };
+    result.push_back({module + ".weight", "U32", shape(columns * bits / 32)});
+    bfloat16(module + ".scales", shape(columns / group));
+    bfloat16(module + ".biases", shape(columns / group));
+  };
+  const std::string language = "language_model.model.";
+  const uint64_t hidden = g.hiddenSize;
+  std::vector<float> expertScales;
+  for (uint32_t expert = 0; expert < g.experts; ++expert) expertScales.push_back(gemma4ExpertScale(expert));
+  for (uint32_t layer = 0; layer < g.layers; ++layer) {
+    const std::string p = language + "layers." + std::to_string(layer) + ".";
+    const auto a = g.attentionGeometry(layer);
+    bfloat16(p + "input_layernorm.weight", {hidden});
+    quantized(p + "self_attn.q_proj", a.queryWidth(), hidden);
+    quantized(p + "self_attn.k_proj", a.kvWidth(), hidden);
+    if (!a.sharedKv) quantized(p + "self_attn.v_proj", a.kvWidth(), hidden);
+    bfloat16(p + "self_attn.q_norm.weight", {a.headDimension});
+    bfloat16(p + "self_attn.k_norm.weight", {a.headDimension});
+    quantized(p + "self_attn.o_proj", hidden, a.queryWidth());
+    for (const char *norm : {"post_attention_layernorm", "pre_feedforward_layernorm", "post_feedforward_layernorm_1",
+                             "pre_feedforward_layernorm_2", "post_feedforward_layernorm_2",
+                             "post_feedforward_layernorm"})
+      bfloat16(p + norm + ".weight", {hidden});
+    quantized(p + "mlp.gate_proj", g.intermediateSize, hidden);
+    quantized(p + "mlp.up_proj", g.intermediateSize, hidden);
+    quantized(p + "mlp.down_proj", hidden, g.intermediateSize);
+    bfloat16(p + "router.scale", {hidden});
+    bfloat16(p + "router.proj.weight", {g.experts, hidden});
+    bfloat16(p + "router.per_expert_scale", {g.experts}, expertScales);
+    quantized(p + "experts.switch_glu.gate_proj", g.expertIntermediateSize, hidden, g.experts);
+    quantized(p + "experts.switch_glu.up_proj", g.expertIntermediateSize, hidden, g.experts);
+    quantized(p + "experts.switch_glu.down_proj", hidden, g.expertIntermediateSize, g.experts);
+    bfloat16(p + "layer_scalar", {1}, {kGemma4LayerScalar});
+  }
+  bfloat16(language + "norm.weight", {hidden});
+  quantized(language + "embed_tokens", g.vocabularySize, hidden);
+  bfloat16("vision_tower.vision_model.embeddings.position_embedding.weight", {4, 64});
+  bfloat16("embed_vision.embedding_projection.weight", {hidden, 64});
+  bfloat16("language_model.mtp.model.norm.weight", {64});
+  bfloat16("language_model.mtp.model.layers.0.layer_scalar", {1});
   return result;
 }
 

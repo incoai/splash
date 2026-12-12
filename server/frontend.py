@@ -62,9 +62,13 @@ def _generation_prompt(probed, rendered, tokens, chat_format):
     its tokens). `probed` is its text and tokens, as the startup probe found
     them for the request's template options, and the rendered prompt must end
     with that text, which is empty only where the model opens its own message
-    (chat_format.opens_own_message)."""
+    (chat_format.opens_own_message) or the request's own conversation found
+    it (chat_format.generation_prompt_varies), as Gemma 4's after a tool
+    result."""
     text, ids = probed
-    if not (text or chat_format.opens_own_message) or not rendered.endswith(text):
+    if not (
+        text or chat_format.opens_own_message or chat_format.generation_prompt_varies
+    ) or not rendered.endswith(text):
         raise APIError(
             400, "chat template must end with an assistant generation prefix"
         )
@@ -735,6 +739,7 @@ class Frontend:
                 body.get("messages"),
                 vision=self.vision,
                 frames_text_parts=self.chat_templates.frames_text_parts,
+                think_separator=self.chat_format.template_think_separator,
             )
         )
         # Every declaration's tools share one name space, tool_choice and
@@ -814,6 +819,26 @@ class Frontend:
             f"Reasoning effort · {effort} is served as {alias}: "
             f"the chat template of {self.model} rejects {effort}"
         )
+
+    def _conversation_generation_prompt(self, messages, source, options, rendered):
+        """The generation prompt of this request's own conversation, where
+        the chat format's depends on how the conversation ends
+        (ChatFormat.generation_prompt_varies): what the rendered prompt
+        `rendered`, its marks taken out, gains over the same conversation
+        without one, and its tokens; empty where the template appends
+        nothing, as Gemma 4's after a tool result without thinking. A prompt
+        that does not extend that rendering is refused."""
+        with self.latencies.measure("template"):
+            history, _ = self._apply_chat_template(
+                messages, source, {**options, "add_generation_prompt": False}
+            )
+            history = unquoted(history)
+        if not rendered.startswith(history):
+            raise APIError(
+                400, "chat template must end with an assistant generation prefix"
+            )
+        text = rendered[len(history) :]
+        return text, tuple(self.prompt_tokenizer.tokens(text)) if text else ()
 
     def _render_prompt(
         self,
@@ -921,8 +946,15 @@ class Frontend:
         remaining_request_time(deadline)
         thinking, generation_prompt_tokens = False, 0
         if add_generation_prompt:
+            probed = (
+                self._conversation_generation_prompt(
+                    prompt.messages, chat_template.source, options, rendered
+                )
+                if self.chat_format.generation_prompt_varies
+                else chat_template.generation_prompt(options)
+            )
             thinking, generation_prompt_tokens = _generation_prompt(
-                chat_template.generation_prompt(options),
+                probed,
                 rendered,
                 tokens,
                 self.chat_format,

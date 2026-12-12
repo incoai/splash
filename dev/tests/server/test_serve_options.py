@@ -170,6 +170,24 @@ OPTIONS = {
         {"auto": "auto", "all": "all"},
         ("", "budget", "every", "ALL"),
     ),
+    "--mtp-depth": values(
+        "--mtp-depth",
+        {"off": 0, "OFF": 0, "0": 0, "1": 1, "4": 4, "15": 15},
+        ("", "16", "-1", "four"),
+    ),
+    "--mtp-keep-list": values(
+        "--mtp-keep-list",
+        {
+            "/srv/keep.txt": Path("/srv/keep.txt"),
+            "~/keep.txt": Path.home() / "keep.txt",
+        },
+        ("", " "),
+    ),
+    "--mtp-precision": values(
+        "--mtp-precision",
+        {"4bit": "4bit", "bf16": "bf16"},
+        ("", "4-bit", "BF16", "fp16"),
+    ),
     "--ple-memory": values(
         "--ple-memory",
         {
@@ -184,6 +202,11 @@ OPTIONS = {
     ),
     "--ple-file-cache": values(
         "--ple-file-cache", {"off": "off", "on": "on"}, ("", "auto", "ON", "true")
+    ),
+    "--log-reuse-divergence": values(
+        "--log-reuse-divergence",
+        {"off": "off", "on": "on"},
+        ("", "auto", "ON", "true"),
     ),
     "--expert-memory": values(
         "--expert-memory",

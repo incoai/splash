@@ -1497,6 +1497,54 @@ void testWriteBudgetOnlyWhenSet(const char *metallibPath) {
           "a write budget that was set did not start with a quarter of a day's");
 }
 
+// A model whose states hold no bytes, a Gemma 4 loaded without a draft
+// (two sliding layers and a full one, the geometries its kernels take), keeps
+// an SSD cache as any other: its quota opens the tier, its states a page each
+// (CompositeStateLayout::slotPayloadBytes), which the start reports, and a
+// persistent one opens its files again at the next start.
+void testStatesOfNoBytesKeepTheSsdCache(const char *metallibPath) {
+  const test::TemporaryDirectory root("splash-stateless-model"), caches("splash-stateless");
+  model::Gemma4Layout layout;
+  layout.nativeContextTokens = 4096;
+  layout.layers = 3;
+  layout.slidingLayers = 0b011;
+  layout.hiddenSize = 256;
+  layout.embeddingScale = 16.0F;
+  layout.vocabularySize = 256;
+  layout.intermediateSize = 128;
+  layout.experts = 8;
+  layout.expertsPerToken = 2;
+  layout.expertIntermediateSize = 64;
+  test::writeSyntheticShard(root.path() / "target" / "model.safetensors",
+                            test::gemma4MlxTensors(layout, [](const std::string &) {
+                              return std::pair<uint32_t, uint32_t>{4, 64};
+                            }));
+  model::DFlashDraftLayout draft;
+  draft.hiddenSize = layout.hiddenSize;
+  draft.vocabularySize = layout.vocabularySize;
+  draft.targetLayerCount = 1;
+  RuntimeResourcesConfig config = loadableConfig(metallibPath, root.path() / "unused", "stateless-test");
+  config.modelRoot = root.path();
+  config.model = model::makeModelDescriptor("stateless-test", layout, draft,
+                                            ops::visionLayout(layout.visionTower, layout.hiddenSize),
+                                            model::TargetSource::Safetensors, model::VisionSource::None);
+  config.model.sourceIdentity = "synthetic";
+  require(config.model.draft.absent() && !config.model.stateLayout.cachedBytes(),
+          "the small Gemma 4 has states of some bytes");
+  config.cacheDisk = {.bytes = kGiB};
+  config.persistentCache = true;
+  config.cacheRoot = caches.path() / "prefix-cache";
+  for (int start = 0; start < 2; ++start) {
+    KvTierSnapshot tier;
+    const std::string log = test::capturedStderr(
+        [&] { tier = RuntimeResources::create(config, 0)->cache().snapshot().kvTier; });
+    require(tier.capacityBytes == kGiB && log.find("SSD cache: up to ") != std::string::npos &&
+                log.find(" of persistent files in ") != std::string::npos &&
+                log.find("states of 16 KiB") != std::string::npos,
+            "a start of a model whose states hold no bytes kept no SSD cache, or did not say so:\n" + log);
+  }
+}
+
 // Every start removes the caches under its root that nobody used for two
 // weeks and keeps the others, one without --persistent-cache or the SSD
 // cache too.
@@ -2599,6 +2647,7 @@ int main(int argc, char **argv) {
       testAReplyCaptureAfterTheWarmupsCreatesNothing(argv[1]);
       testADecodeCapturePastItsCycleWaits(argv[1]);
       testWriteBudgetOnlyWhenSet(argv[1]);
+      testStatesOfNoBytesKeepTheSsdCache(argv[1]);
       testStaleCachesGoAtEveryStart(argv[1]);
       testActivationsKeepCachesApart(argv[1]);
       testMadeCacheRootStaysOutOfBackups(argv[1]);

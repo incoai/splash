@@ -1,6 +1,7 @@
 #include "ModelFactory.hpp"
 #include "model/DraftCheckpoint.hpp"
 #include "model/ExpertStore.hpp"
+#include "model/Gemma4Mtp.hpp"
 #include "model/GgufTarget.hpp"
 #include "model/QwenState.hpp"
 #include "model/QwenTargetLoader.hpp"
@@ -65,6 +66,11 @@ TargetWeights readTarget(metal::MetalBackend &backend, const Inkling2LoopLayout 
   return loadInkling2LoopWeights(backend, layout, files);
 }
 
+// Gemma 4's layers in its own order (loadGemma4Weights).
+TargetWeights readTarget(metal::MetalBackend &backend, const Gemma4Layout &layout, const QwenTargetFiles &files) {
+  return loadGemma4Weights(backend, layout, files);
+}
+
 // A family's target, and a looped Qwen4's with its adapter.
 template <class Layout>
 TargetWeights readTarget(metal::MetalBackend &backend, WeightImages &, const ModelDescriptor &, const Layout &layout,
@@ -115,7 +121,14 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
         case TargetSource::Safetensors: {
           SafetensorsTargetLoader loader(backend, images, directory, safetensorsTargetPlan(layout), table, experts,
                                          options.weights);
-          return readTarget(backend, images, descriptor, layout, std::ref(loader));
+          TargetWeights weights = readTarget(backend, images, descriptor, layout, std::ref(loader));
+          if (auto *gemma = std::get_if<Gemma4Weights>(&weights))
+            gemma->mtp = loadGemma4Mtp(backend, images, directory, gemma->layout,
+                                       {.depth = options.mtpDepth,
+                                        .bfloat16 = options.mtpBfloat16,
+                                        .keepList = options.mtpKeepList},
+                                       gemma->files);
+          return weights;
         }
         case TargetSource::Gguf: {
           GgufTargetLoader loader(backend, images, findTargetGgufs(directory), ggufTargetPlan(layout), table,
@@ -157,9 +170,16 @@ LoadedModel loadModel(metal::MetalBackend &backend,
   // Every source's metadata is checked before the first image is written:
   // the vision tower's and the draft's here, the target's by its loader.
   const auto vision = planVisionLoader(root, result.descriptor);
-  DraftCheckpointLoader draft(backend, images, root / "draft", result.descriptor.draft);
+  // A family that may run without a draft (ModelDescriptor::draftOptional)
+  // and whose root has none loads no draft: its layout stays absent().
+  std::optional<DraftCheckpointLoader> draft;
+  if (!result.descriptor.draft.absent())
+    draft.emplace(backend, images, root / "draft", result.descriptor.draft);
   result.target = loadTarget(backend, images, root, result.descriptor, options);
-  result.draft = loadDFlashDraftWeights(backend, draft, result.descriptor.draft);
+  if (draft)
+    result.draft = loadDFlashDraftWeights(backend, *draft, result.descriptor.draft);
+  else
+    result.draft.layout = result.descriptor.draft;
   result.vision = loadVisionWeights(backend, images, vision.get());
 
   std::vector<WeightFileRecord> records(result.targetFiles().begin(),

@@ -206,6 +206,7 @@ public:
   [[nodiscard]] uint64_t residentBytes() const noexcept override {
     return disk_ ? 0 : bytes();
   }
+  [[nodiscard]] bool resident() const noexcept override { return !disk_; }
   [[nodiscard]] bool writable() const noexcept override { return !disk_ && file_; }
   [[nodiscard]] bool canPersist() const noexcept override { return writable() && file_->takesWrite(); }
   [[nodiscard]] bool canOffload() const noexcept override { return canPersist() && staging_->held(); }

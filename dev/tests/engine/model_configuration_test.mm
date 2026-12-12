@@ -82,6 +82,14 @@ constexpr std::string_view kLargeMoeGgufConfig =
     R"("max_position_embeddings":262144,"num_attention_heads":32,"num_key_value_heads":2,)"
     R"("head_dim":256,"num_experts":256,"num_hidden_layers":48,"vocab_size":248320}})";
 
+// The descriptor inspection makes of model's assembly without draft/.
+model::ModelDescriptor inspectWithoutDraft(const SourceModel &model) {
+  const test::TemporaryDirectory root("splash-source-model");
+  test::writeFile(root.path() / "model.json", model.record);
+  test::writeFile(root.path() / "config.json", model.config);
+  return model::inspectModelRoot(root.path());
+}
+
 // The descriptor inspection makes of model's assembly.
 model::ModelDescriptor inspect(const SourceModel &model) {
   const test::TemporaryDirectory root("splash-source-model");
@@ -1365,10 +1373,95 @@ void testLoopAdapter(const std::filesystem::path &fixtures) {
           "a loop adapter over Qwen3.8-27B was accepted");
 }
 
+// Gemma 4 26B-A4B: the config the installer derives from the QAT Q4_0 GGUF's metadata
+// (install/gguf.py gemma4_text_config; FIXTURES/gemma-4-26b-a4b/config.json, written from the release's file) and
+// a draft of made-up sizes (FIXTURES/gemma-4-26b-a4b/draft/config.json) make its descriptor; each key its layout states is
+// held to it by name.
+void testGemma4(const std::filesystem::path &fixtures) {
+  const SourceModel gemma{
+      R"({"version":1,"model":"community/fine-tune","target_format":"gguf","vision_format":"none"})",
+      text(fixtures / "gemma-4-26b-a4b" / "config.json"), text(fixtures / "gemma-4-26b-a4b" / "draft" / "config.json")};
+  const model::ModelDescriptor descriptor = inspect(gemma);
+  const auto *layout = std::get_if<model::Gemma4Layout>(&descriptor.target);
+  require(layout && *layout == model::Gemma4Layout{} && descriptor.family() == "Gemma-4-26B-A4B" &&
+              descriptor.targetSource == model::TargetSource::Gguf && !descriptor.hasVision() && descriptor.valid() &&
+              descriptor.draft == test::gemma4Draft(),
+          "the GGUF Gemma 4 26B-A4B config made another descriptor");
+  // Its 25 sliding layers read a window of 1,023 keys before a row's, its 5 full ones every key; no GDN state.
+  require(descriptor.targetKvLayout.attentionLayers == 30 && descriptor.targetKvLayout.windowTokens == 1023 &&
+              std::popcount(descriptor.targetKvLayout.windowedLayers) == 25 &&
+              descriptor.targetKvLayout.kvHeads == 8 && descriptor.targetKvLayout.headDimension == 256 &&
+              !descriptor.stateLayout.target.layers,
+          "Gemma 4's KV and state layouts are not its layers'");
+  struct Refused final {
+    std::string_view from, to, error;
+  };
+  for (const Refused &refused : std::initializer_list<Refused>{
+           {R"("sliding_window": 1024)", R"("sliding_window": 512)", "sliding_window"},
+           {R"("global_head_dim": 512)", R"("global_head_dim": 256)", "global_head_dim"},
+           {R"("num_global_key_value_heads": 2)", R"("num_global_key_value_heads": 4)", "num_global_key_value_heads"},
+           {R"("attention_k_eq_v": true)", R"("attention_k_eq_v": false)", "attention_k_eq_v"},
+           {R"("final_logit_softcapping": 30.0)", R"("final_logit_softcapping": 50.0)", "final_logit_softcapping"},
+           {R"("top_k_experts": 8)", R"("top_k_experts": 4)", "top_k_experts"},
+           {R"("moe_intermediate_size": 704)", R"("moe_intermediate_size": 768)", "moe_intermediate_size"},
+           {R"("intermediate_size": 2112)", R"("intermediate_size": 2048)", "intermediate_size"},
+           {R"("tie_word_embeddings": true)", R"("tie_word_embeddings": false)", "tie_word_embeddings"},
+           {"\n      106,", "\n      107,", "eos_token_id"},
+           {R"("full_attention")", R"("sliding_attention")", "layer_types"}})
+    refuses(gemma.with(&SourceModel::config, refused.from, refused.to), refused.error,
+            "a Gemma 4 config with " + std::string(refused.to) + " was accepted");
+  // A draft reading a layer past the target's 30 is refused.
+  refuses(gemma.with(&SourceModel::draft, "\n      29\n", "\n      30\n"), "target_layer_ids",
+          "a Gemma 4 draft reading layer 30 was accepted");
+  // Gemma 4 may run without a draft: a root without draft/ is valid, its
+  // draft absent, with its target's width and one captured layer.
+  const model::ModelDescriptor plain = inspectWithoutDraft(gemma);
+  require(plain.valid() && plain.draftOptional() && plain.draft.absent() &&
+              plain.draft.hiddenSize == layout->hiddenSize && plain.draft.vocabularySize == layout->vocabularySize &&
+              plain.draft.targetLayerIds().size() == 1 && plain.draft.targetLayerIds()[0] == 0,
+          "a Gemma 4 root without draft/ made another descriptor");
+  // A Qwen family still needs its draft.
+  rejects([&] { static_cast<void>(inspectWithoutDraft(mlxModel(fixtures, "qwen3.8-27b"))); }, "no draft/",
+          "a Qwen3.8-27B root without draft/ was accepted");
+  // An MLX conversion's config (FIXTURES/gemma-4-26b-a4b/mlx-config.json: the text_config and quantization of
+  // Jundot/gemma-4-26B-A4B-it-oQ3e-mtp, 3-bit with 4-, 6- and 8-bit modules, less its vision and MTP configs)
+  // makes the same layout from safetensors, its text_config's one eos_token_id the first stop token; the keys
+  // a safetensors config states beyond the derived one's are held to the layout too.
+  SourceModel mlx = gemma;
+  mlx.record = R"({"version":1,"model":"community/fine-tune","target_format":"mlx-affine","vision_format":"none"})";
+  mlx.config = text(fixtures / "gemma-4-26b-a4b" / "mlx-config.json");
+  for (const model::ModelDescriptor &loaded :
+       {inspect(mlx), inspect(mlx.with(&SourceModel::config, R"("eos_token_id": 1,)",
+                                       R"("eos_token_id": [1, 106, 50],)"))})
+    require(loaded.target == model::TargetLayout{model::Gemma4Layout{}} &&
+                loaded.targetSource == model::TargetSource::Safetensors && !loaded.hasVision() && loaded.valid(),
+            "the MLX Gemma 4 26B-A4B config made another descriptor");
+  require(inspectWithoutDraft(mlx).draft.absent(), "an MLX Gemma 4 root without draft/ has a draft");
+  for (const Refused &refused : std::initializer_list<Refused>{
+           {R"("eos_token_id": 1,)", R"("eos_token_id": 106,)", "eos_token_id"},
+           {R"("eos_token_id": 1,)", R"("eos_token_id": [1, 106],)", "eos_token_id"},
+           {R"("top_k_experts": 8)", R"("top_k_experts": 4)", "top_k_experts"},
+           {R"("enable_moe_block": true)", R"("enable_moe_block": false)", "enable_moe_block"},
+           {R"("use_double_wide_mlp": false)", R"("use_double_wide_mlp": true)", "use_double_wide_mlp"},
+           {R"("num_kv_shared_layers": 0)", R"("num_kv_shared_layers": 20)", "num_kv_shared_layers"},
+           {R"("hidden_size_per_layer_input": 0)", R"("hidden_size_per_layer_input": 256)",
+            "hidden_size_per_layer_input"},
+           {R"("hidden_activation": "gelu_pytorch_tanh")", R"("hidden_activation": "silu")", "hidden_activation"},
+           {R"("partial_rotary_factor": 0.25)", R"("partial_rotary_factor": 0.5)", "partial_rotary_factor"},
+           {R"("rope_theta": 10000.0)", R"("rope_theta": 20000.0)", "sliding_attention rope_theta"},
+           {R"("rope_type": "proportional")", R"("rope_type": "default")", "full_attention rope_type"},
+           {R"("bits": 3,)", R"("bits": 7,)", "quantization is affine 7-bit"},
+           {R"("bits": 6,)", R"("bits": 7,)", "self_attn.q_proj is affine 7-bit"}})
+    refuses(mlx.with(&SourceModel::config, refused.from, refused.to), refused.error,
+            "an MLX Gemma 4 config with " + std::string(refused.to) + " was accepted");
+}
+
 int main(int argc, char **argv) {
   try {
     if (argc != 2) throw std::invalid_argument("usage: model-configuration FIXTURES");
     testFamilies(argv[1]);
+    testGemma4(argv[1]);
+    std::cout << "model configuration: Gemma 4 26B-A4B PASS\n";
     testSources();
     testOneRulePerValue(argv[1]);
     testQuantization(argv[1]);

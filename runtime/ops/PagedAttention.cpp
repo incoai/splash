@@ -22,10 +22,17 @@ constexpr uint32_t kMaximumSequences = SPLASH_MAXIMUM_BATCH_WIDTH;
 bool selectsBlocks(kv::Layout layout) { return layout.reads == kv::Reads::SelectedBlocks; }
 
 // The parts a dense tile of a layout's GQA group runs in, each a threadgroup
-// of the split (SPLASH_ATTENTION_TILE_PARTS); a sparse tile is one.
+// of the split (SPLASH_ATTENTION_TILE_PARTS_D: by the group and, past 256, the
+// head dimension; every geometry up to 256 as before); a sparse tile is one.
 uint32_t tileParts(uint32_t queryHeads, kv::Layout layout) {
-  return selectsBlocks(layout) ? 1 : SPLASH_ATTENTION_TILE_PARTS(queryHeads / layout.kvHeads);
+  return selectsBlocks(layout) ? 1 : SPLASH_ATTENTION_TILE_PARTS_D(queryHeads / layout.kvHeads, layout.headDimension);
 }
+static_assert([] {
+  for (uint32_t group = 1; group <= 64; ++group)
+    for (uint32_t headDimension : {64U, 128U, 256U})
+      if (SPLASH_ATTENTION_TILE_PARTS_D(group, headDimension) != SPLASH_ATTENTION_TILE_PARTS(group)) return false;
+  return SPLASH_ATTENTION_TILE_PARTS_D(8U, 512U) == 2;
+}(), "every head dimension up to 256 keeps its group's parts; d512 doubles them");
 
 // The compiled attention geometries (kernels/shared/attention_qkv.metal,
 // paged_attention.metal, sparse_attention.metal and
@@ -63,6 +70,15 @@ struct CompiledAttention final {
   std::string_view suffix;
   std::string_view commitSuffix;
   kv::Formats formats = kv::kElementFormats;
+  // The pages' geometry where the geometry is a view in them
+  // (kv::Layout::baseView), zero for its own; the scores' scale, zero for
+  // 1/sqrt(headDimension); whether its values take a weightless RMS norm and,
+  // sharedKv, are the k projection's rows (K = V: a packed row of q and k).
+  uint32_t pageKvHeads = 0;
+  uint32_t pageHeadDimension = 0;
+  float scoreScale = 0.0F;
+  bool valueNorm = false;
+  bool sharedKv = false;
 };
 constexpr std::array kCompiledAttention{
     CompiledAttention{24, 4, 256, kv::Reads::EveryPage, true, false, 32, false, 0, "", ""},
@@ -72,14 +88,30 @@ constexpr std::array kCompiledAttention{
     CompiledAttention{16, 2, 256, kv::Reads::SelectedBlocks, true, false, 32, false, 0, "_kv2_g8_vt", "_kv2_vt",
                       kv::kElementFormats | kv::formatBit(kv::Format::Nvfp4)},
     CompiledAttention{32, 4, 128, kv::Reads::EveryPage, false, true, 64, true, 512, "_kv4_g8_d128", "_kv4_d128"},
+    // Gemma 4 26B-A4B, scores scaled by 1,
+    // values normed, F32 norms alone: its sliding layers' 16 query heads over
+    // its pages' 8 KV heads of 256, rotated whole (128 pairs), over the window
+    // of the 1023 keys before each row (1,024 with its own: sliding_window
+    // 1024); its full layers' 16 over a view of 2 heads of 512 in the same
+    // pages, K = V, 64 pairs of its table rotated, the whole history. Their
+    // pages commit as 8 heads of 256 (window pages) and as the view (the base
+    // page, kv::Layout::pageLayout).
+    CompiledAttention{16, 8, 256, kv::Reads::EveryPage, false, false, 128, false, 1023, "_kv8_g2", "_kv8",
+                      kv::kElementFormats, 0, 0, 1.0F, true, false},
+    CompiledAttention{16, 2, 512, kv::Reads::EveryPage, false, false, 64, false, 0, "_kv2_g8_d512_view",
+                      "_kv2_d512_view", kv::kElementFormats, 8, 256, 1.0F, true, true},
 };
 
 // Whether a compiled geometry's pages are a layout's: its KV heads, head
 // dimension and value order, in a format it is compiled for.
+// A view's pages are the view's geometry in its pages' (kv::Layout::
+// pageKvHeads), which a geometry compiled for them names; a layout's own
+// pages are a geometry's of no view.
 bool storesLayout(const CompiledAttention &compiled, kv::Layout layout) {
   return compiled.kvHeads == layout.kvHeads && compiled.headDimension == layout.headDimension &&
          kv::valuesTokenMajorFor(compiled.reads) == layout.valuesTokenMajor &&
-         (compiled.formats & kv::formatBit(layout.format));
+         (compiled.formats & kv::formatBit(layout.format)) && compiled.pageKvHeads == layout.pageKvHeads &&
+         compiled.pageHeadDimension == layout.pageHeadDimension;
 }
 
 // The KV path commit kernels' suffix of a layout's KV heads, head dimension
@@ -166,8 +198,10 @@ void requireQueries(const metal::MetalBuffer &queries, const CommandRows &rows, 
 
 // A packed projection row: every query head's q and, gated, its gate, then
 // the K and V heads. The gates read each row's query heads only.
+// K = V (sharedKv): the K heads alone.
 uint64_t packedWidth(const CompiledAttention &compiled) {
-  return (uint64_t{compiled.queryHeads} * (compiled.gated ? 2 : 1) + uint64_t{compiled.kvHeads} * 2) *
+  return (uint64_t{compiled.queryHeads} * (compiled.gated ? 2 : 1) +
+          uint64_t{compiled.kvHeads} * (compiled.sharedKv ? 1 : 2)) *
          compiled.headDimension;
 }
 uint64_t gateBytes(uint64_t rows, const CompiledAttention &compiled) {
@@ -318,9 +352,24 @@ AttentionWorkspace PagedAttention::workspace(uint32_t slots, uint32_t queryHeads
   return attentionWorkspace(slots * slotRows(queryHeads), layout.headDimension);
 }
 
-bool PagedAttention::compiles(uint32_t queryHeads, kv::Layout layout, bool gated, uint32_t rotaryPairs) {
+bool PagedAttention::compiles(uint32_t queryHeads, kv::Layout layout, bool gated, uint32_t rotaryPairs,
+                              AttentionTraits traits) {
   const CompiledAttention &compiled = compiledAttention(queryHeads, layout);
-  return compiled.gated == gated && compiled.rotaryPairs == rotaryPairs;
+  return compiled.gated == gated && compiled.rotaryPairs == rotaryPairs && compiled.scoreScale == traits.scoreScale &&
+         compiled.valueNorm == traits.valueNorm && compiled.sharedKv == traits.sharedKv;
+}
+
+std::string PagedAttention::pathCommitKernel(kv::Layout layout) { return commitKernel(layout); }
+
+std::string PagedAttention::projectionKernel(uint32_t queryHeads, kv::Layout layout, AttentionVariant variant,
+                                             bool float32Norms) {
+  const CompiledAttention &kernel = compiledAttention(queryHeads, layout, variant);
+  return kernelName(kernelFormat(layout) + "_qkv", std::string(kernel.suffix) + (variant.rotated ? "" : "_nope")) +
+         (float32Norms ? "_f32" : "");
+}
+
+uint64_t PagedAttention::packedRowWidth(uint32_t queryHeads, kv::Layout layout) {
+  return packedWidth(compiledAttention(queryHeads, layout));
 }
 
 kv::ChunkedPrefillParams PagedAttention::chunkParams(uint64_t logicalPosition, uint32_t chunkTokens,
@@ -559,6 +608,31 @@ void PagedAttention::addStageLayer(metal::CommandGraph &graph, SplashKvLayer poo
                                    static_cast<uint32_t>(layout.dataBytesPerLayerPage()),
                                    static_cast<uint32_t>(layout.scaleBytesPerLayerPage())};
   graph.add("paged_kv_stage_layer", {std::move(poolTable), std::move(stagedTable)}, params, {pages, 1, 1});
+}
+
+void PagedAttention::addQueries(metal::CommandGraph &graph, metal::MetalBuffer packed, const NormWeights &queryNorm,
+                                metal::MetalBuffer ropeCos, metal::MetalBuffer ropeSin, metal::MetalBuffer queries,
+                                SplashKvLayer layer, std::span<const metal::MetalBuffer> pageTables,
+                                std::span<const kv::ChunkedPrefillParams> sequences, const AttentionRows &rows,
+                                uint32_t queryHeads, kv::Layout layout, AttentionVariant variant) {
+  const CompiledAttention &kernel = compiledAttention(queryHeads, layout, variant);
+  const CommandRows command = commandRows(sequences, layout);
+  if (pageTables.size() != sequences.size())
+    throw std::invalid_argument("a query projection takes a page table per sequence");
+  requireRows(rows, command, sequences.size());
+  requireBytes(packed, uint64_t{rows.rows} * packedWidth(kernel) * 2, "attention queries' packed rows");
+  requireQueries(queries, command, queryHeads / layout.kvHeads, layout, command.last.chunk_tokens);
+  for (size_t s = 0; s < sequences.size(); ++s) requirePageTable(pageTables[s], sequences[s]);
+  metal::BufferList bindings = projectionBindings(kernel, variant, rows.rows, std::move(packed), queryNorm, queryNorm,
+                                                  std::move(ropeCos), std::move(ropeSin), std::move(queries),
+                                                  pageTables);
+  bindings.push_back(rows.layout);
+  // The kernel's threadgroups past the query heads are the K and V heads' stores: none is dispatched.
+  graph.add(qkNormKernel(kernelName(kernelFormat(layout) + "_qkv",
+                                    std::string(kernel.suffix) + (variant.rotated ? "" : "_nope")),
+                         queryNorm, queryNorm, layout.headDimension),
+            std::move(bindings), everyRow(sequences, command, rows, layer),
+            rowGroups(queryHeads, command, sequences.size()), {layout.headDimension, 1, 1});
 }
 
 } // namespace splash::ops
