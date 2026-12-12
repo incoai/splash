@@ -24,7 +24,6 @@ import hashlib
 import importlib.util
 import json
 import os
-import shutil
 import stat
 import sys
 import tempfile
@@ -524,7 +523,7 @@ def _remove_repository(folder):
     unless something else, a user's file or another tool's, lies in it."""
     for name in ("snapshots", "blobs", "refs", ".no_exist"):
         if (folder / name).exists():
-            shutil.rmtree(folder / name)
+            models.remove_tree(folder / name)
     with suppress(OSError):
         folder.rmdir()
 
