@@ -14,33 +14,12 @@
 
 namespace splash::model {
 
-// A lookup-only block replaces the draft's whole tree. After a weak copy,
-// let the draft handle the next step, or three if even the first token
-// missed. Consecutive weak copies double the wait up to eight steps.
-// Only committed steps of this request advance its wait.
-class BurstBackoff final {
-public:
-  [[nodiscard]] bool ready() const noexcept { return wait_ == 0; }
-
-  void drafted() noexcept {
-    if (wait_) --wait_;
-  }
-
-  void verified(uint32_t accepted, uint32_t proposed) noexcept {
-    if (!proposed) return;
-    if (accepted > proposed / 2) {
-      wait_ = penalty_ = 0;
-      return;
-    }
-    const unsigned delay = (accepted ? 1U : 3U) << penalty_;
-    wait_ = static_cast<uint8_t>(delay < 8 ? delay : 8);
-    if (penalty_ < 3) ++penalty_;
-  }
-
-private:
-  uint8_t wait_ = 0;
-  uint8_t penalty_ = 0;
-};
+// After a weak 15-token lookup, let the neural draft handle the next
+// cycle, or three if even the first token missed (DankAttn, on_burst_result).
+constexpr uint8_t burstCooldown(uint32_t accepted) noexcept {
+  if (!accepted) return 3;
+  return accepted < 8 ? 1 : 0;
+}
 
 // A request's tokens, its prompt and then every token its decode selects (an
 // anchor included), and for the latest of them the match: the earlier

@@ -448,7 +448,7 @@ struct Runtime::Impl {
     // the match's length and the chain's tokens, none without.
     uint32_t lookupLength = 0;
     std::vector<uint32_t> lookupChain;
-    BurstBackoff burstBackoff;
+    uint8_t burstWait = 0;
     // The estimates of the rows draft steps made or joined past its anchor
     // of its latest tree in which the draft made a child of the anchor, best
     // first (keepChances), for the choice of a cycle's rows (laneCurve):
@@ -3496,13 +3496,13 @@ struct Runtime::Impl {
           std::min(laneResult.accepted, laneResult.retained - 1);
       const uint32_t verified = std::min(laneResult.rows.rows, laneResult.maximumRetained) - 1;
       if (laneResult.burst) {
-        entry.burstBackoff.verified(accepted, verified);
+        entry.burstWait = burstCooldown(accepted);
         ++counters.burstCycles;
         counters.burstProposedTokens += verified;
         counters.burstAcceptedTokens += accepted;
         counters.burstRejectedCycles += accepted < verified;
-      } else if (burstEdit) {
-        entry.burstBackoff.drafted();
+      } else if (entry.burstWait) {
+        --entry.burstWait;
       }
       results.push_back({entry.id,
                          0,
@@ -4348,7 +4348,7 @@ Runtime::decodeAsync(const BatchPlan &plan,
   // Keep the draft's route for constrained and batched work. A long
   // match may verify a complete 16-row lookup block alone.
   const Impl::Request &first = *requests[0];
-  bool burst = impl_->burstEdit && width == 1 && first.burstBackoff.ready() && !impl_->forcedStep && !constrained &&
+  bool burst = impl_->burstEdit && width == 1 && !first.burstWait && !impl_->forcedStep && !constrained &&
                !Impl::samplingPolicy(first).thinkingCutoff &&
                first.lookupLength >= 16 && first.lookupChain.size() >= kDecodeRows - 1 &&
                first.maxNewTokens - first.generatedTokens >= kDecodeRows && impl_->mostStepRows >= kDecodeRows;
