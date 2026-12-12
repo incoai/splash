@@ -58,6 +58,276 @@ void runUntilCheckpoint(test::EngineHarness &h, uint64_t publications) {
              "engine did not publish the expected checkpoint");
 }
 
+// With or without cold KV, the host can refuse growth from the start
+// or after one token. The reply takes no KV just to create a state. It
+// can borrow prefill space. Without that space the lane still finishes.
+void testReplyCaptureUnderPressure() {
+  enum class Source { None, Cold, MidReply, Debt };
+  for (Source source : {Source::None, Source::Cold, Source::MidReply, Source::Debt}) {
+    test::EngineHarness h({.pages = 512, .pageBytes = 16, .extentPages = 4,
+                           .memory = test::FakeMemory::Config{}, .limits = {.limitBytes = 32768}});
+    auto &memory = *h.memory;
+    h.model.decodeFinishes = false;
+    h.model.firstTokens = true;
+    h.model.laneFootprintBytes = 512;
+    h.model.lendPrefill = source == Source::MidReply || source == Source::Cold;
+    if (source == Source::Cold) {
+      h.engine.submit(h.request(1, std::vector<uint32_t>(4000, 7)));
+      h.runUntilIdle();
+    }
+    const auto pressure = [&] {
+      const auto other = source == Source::Debt ? memory.hostBytes() - memory.total() -
+                                                     test::GovernorLimits{}.hostSpareReserveBytes - kHostMarginBytes / 2
+                                                 : test::FakeMemory::Config{}.otherBytes;
+      memory.setHost(other, MemoryPressure::Warning);
+      h.governor->setPressure(MemoryPressure::Warning);
+    };
+    const bool before = source == Source::Cold || source == Source::None;
+    const auto initial = memory.total();
+    const auto mark = memory.changes().size();
+    if (before)
+      pressure();
+    std::vector<uint32_t> prompt(60, 3);
+    auto turn = h.request(2, prompt);
+    turn.generationPromptTokens = 7;
+    turn.maxNewTokens = before ? 301 : 42;
+    turn.deadlineMilliseconds = 1e9;
+    h.model.speculativeCounts[2] = {7, 6};
+    h.engine.submit(turn);
+    if (!before) {
+      h.runUntil([&] { return h.events.outputs.contains(2); }, "the reply never started");
+      pressure();
+    }
+    for (int i = 0; i < 500 && !h.events.usage.contains(2); ++i) {
+      if (!h.engine.commandInFlight()) {
+        h.engine.collectLandings(h.now());
+        static_cast<void>(h.governor->controlPass(h.now()));
+      }
+      static_cast<void>(h.tick());
+      h.advanceTo(h.now() + kHostSettleMilliseconds);
+    }
+    require(h.events.usage.contains(2) && h.events.outputs.at(2).size() == turn.maxNewTokens,
+            "pressure cut the reply short");
+    if (source == Source::Cold)
+      for (size_t i = mark; i < memory.changes().size(); ++i)
+        require(memory.changes()[i].totalAfter <= initial, "the reply borrowed more than it returned");
+    memory.setHost(test::FakeMemory::Config{}.otherBytes, MemoryPressure::Normal);
+    h.governor->setPressure(MemoryPressure::Normal);
+    prompt.resize(prompt.size() + turn.maxNewTokens, 42);
+    prompt.push_back(5);
+    h.engine.submit(h.request(3, prompt));
+    h.runUntilIdle();
+    const uint32_t expected = source == Source::Cold ? 352 : source == Source::MidReply ? 96 : 32;
+    require(h.events.starts.back() == expected, "unexpected reply resume boundary under pressure");
+  }
+}
+
+// The prefill workspace never becomes a cache entry. Only a successful
+// lane can trade released memory for an independent, page-aligned copy.
+void testBorrowedReplyHandoff() {
+  enum class End { Complete, Anchor, Cancel, Critical, Queued, Interleaved };
+  for (End end : {End::Complete, End::Anchor, End::Cancel, End::Critical, End::Queued, End::Interleaved}) {
+    test::EngineHarness h({.pages = 128, .pageBytes = 16, .extentPages = 4,
+                           .memory = test::FakeMemory::Config{}, .limits = {.limitBytes = 4096}});
+    h.model.laneFootprintBytes = 512;
+    h.model.lendPrefill = true;
+    h.model.decodeFinishes = false;
+    h.memory->setHost(h.memory->hostBytes() - test::GovernorLimits{}.hostSpareReserveBytes -
+                          kHostMarginBytes / 2, MemoryPressure::Warning);
+    h.governor->setPressure(MemoryPressure::Warning);
+    std::vector<uint32_t> prompt(60, 3);
+    auto turn = h.request(1, prompt);
+    turn.generationPromptTokens = 7;
+    turn.maxNewTokens = 68;
+    h.engine.submit(turn);
+    h.runUntil([&] { return h.events.outputs[1].size() == 67 && !h.engine.commandInFlight(); },
+               "the reply did not reach its last row");
+    require(h.model.stagedReply(1) == 96 && !h.engine.snapshot().checkpointPublications,
+            "an incomplete page replaced the last complete page or became visible early");
+    if (end == End::Anchor)
+      h.model.decodeTokensWithoutKv = 1;
+    if (end == End::Critical) {
+      h.memory->setHost(test::FakeMemory::Config{}.otherBytes, MemoryPressure::Critical);
+      h.governor->setPressure(MemoryPressure::Critical);
+    }
+    if (end == End::Cancel) {
+      static_cast<void>(h.tick());
+      h.engine.cancel(1, h.now());
+    }
+    if (end == End::Queued) {
+      // The last command already holds a capture, but the next request
+      // needs its lane. Transferring even one cell would make it grow.
+      static_cast<void>(h.tick());
+      require(h.engine.commandInFlight(), "the last decode was not in flight");
+      h.engine.submit(h.request(2, std::vector<uint32_t>(128, 8)));
+      h.runUntil([&] { return h.events.usage.contains(1); }, "the first reply never completed");
+      require(!h.engine.snapshot().checkpointPublications && !h.model.stagedReply(1),
+              "an optional reply consumed the next request's lane");
+      continue;
+    }
+    const uint64_t before = h.memory->total();
+    const size_t mark = h.memory->changes().size();
+    h.runUntilIdle();
+    require(!h.model.stagedReply(1), "a temporary capture outlived its lane");
+    for (size_t i = mark; i < h.memory->changes().size(); ++i)
+      require(h.memory->changes()[i].totalAfter <= before, "the handoff grew past the lane's charge");
+    h.memory->setHost(test::FakeMemory::Config{}.otherBytes, MemoryPressure::Normal);
+    h.governor->setPressure(MemoryPressure::Normal);
+    if (end == End::Interleaved) {
+      h.engine.submit(h.request(2, std::vector<uint32_t>(128, 8)));
+      h.runUntilIdle();
+    }
+    prompt.resize(128, 42);
+    prompt.push_back(5);
+    h.engine.submit(h.request(3, prompt));
+    h.runUntilIdle();
+    const uint32_t expected = end == End::Cancel || end == End::Critical ? 32 : end == End::Anchor ? 96 : 128;
+    require(h.events.starts.back() == expected, "the copied state had the wrong last committed row");
+  }
+}
+
+// A first-turn client may render the whole reply, change it, or never
+// return. Keep its paid checkpoint only while idle with enough headroom.
+// The prompt must survive an edit, even after repeated host passes.
+void testIdleReplyYieldsToTheNextRequestAndToReclaim() {
+  enum class Next { Matches, Edited, LongIdle, Critical, Released, Other, Normal, Tiered, Persistent, Full, Known, Short, Invalid };
+  for (Next next : {Next::Matches, Next::Edited, Next::LongIdle, Next::Critical,
+                    Next::Released, Next::Other, Next::Normal, Next::Tiered, Next::Persistent, Next::Full,
+                    Next::Known, Next::Short, Next::Invalid}) {
+    test::Weights weights;
+    test::HarnessOptions options{.pages = 1024, .pageBytes = 16, .extentPages = 4,
+                                  .memory = test::FakeMemory::Config{}, .limits = {.limitBytes = 32768}};
+    if (next == Next::Released)
+      options.engine.weights = WeightResidencyConfig{
+          .weights = &weights, .admit = [](uint64_t, const std::function<void()> &allocate) -> metal::AllocationResult {
+            allocate();
+            return {};
+          }};
+    if (next == Next::Tiered || next == Next::Persistent || next == Next::Full)
+      options.tier = test::TierOptions{.capacity = next == Next::Full ? 0U : 1024U, .transferLimit = 8,
+                                       .persistent = next != Next::Tiered};
+    test::EngineHarness h(std::move(options));
+    // In these cases pressure starts after a normal capture.
+    const bool normal = next == Next::Normal || next == Next::Persistent || next == Next::Known;
+    h.model.lendPrefill = !normal;
+    h.model.laneFootprintBytes = 512;
+    h.model.decodeFinishes = false;
+    h.model.speculativeCounts[1] = {5, 4};
+    auto &memory = *h.memory;
+    const auto debt = [&](MemoryPressure pressure) {
+      memory.setHost(memory.hostBytes() - memory.total() - test::GovernorLimits{}.hostSpareReserveBytes -
+                         kHostMarginBytes / 2, pressure);
+      h.governor->setPressure(pressure);
+    };
+    if (!normal)
+      debt(MemoryPressure::Warning);
+    const auto pass = [&] {
+      h.engine.collectLandings(h.now());
+      static_cast<void>(h.governor->controlPass(h.now()));
+      h.advanceTo(h.now() + kHostSettleMilliseconds);
+      if (h.tier)
+        h.tier->complete();
+    };
+    std::vector<uint32_t> prompt(16060, 4);
+    auto turn = h.request(1, prompt);
+    turn.generationPromptTokens = 7;
+    turn.maxNewTokens = 300;
+    h.engine.submit(turn);
+    h.runUntilIdle();
+    prompt.resize(16360, 42);
+    prompt.push_back(6);
+    if (next == Next::Known) {
+      // A client returning the first reply makes its second reply ordinary. It can still edit it.
+      prompt.resize(16701, 9);
+      auto second = h.request(2, prompt);
+      second.generationPromptTokens = 7;
+      second.maxNewTokens = turn.maxNewTokens;
+      h.model.speculativeCounts[2] = {5, 4};
+      h.engine.submit(second);
+      h.runUntilIdle();
+      // Only one state is extra. The reply already needs every page of the prompt.
+      h.governor->setPressure(MemoryPressure::Warning);
+      for (int i = 0; i < 5; ++i) {
+        memory.setHost(memory.hostBytes() - memory.total() - test::GovernorLimits{}.hostSpareReserveBytes -
+                           State().bytes(), MemoryPressure::Warning);
+        pass();
+      }
+      prompt.resize(17001, 42);
+      prompt.push_back(8);
+      require(h.cache.probe(prompt, {}).cachedTokens() == 16992, "an edit displaced the ordinary reply");
+      std::fill(prompt.begin() + 16701, prompt.end(), 99);
+      h.engine.submit(h.request(3, prompt));
+      h.runUntilIdle();
+      require(h.events.starts.back() == 16672, "an ordinary reply displaced its prompt before an edit");
+      continue;
+    }
+    if (normal)
+      debt(MemoryPressure::Warning);
+    require(h.cache.probe(prompt, {}).cachedTokens() == 16352, "no sealed state at the reply's last page");
+    for (int i = 0; i < 5; ++i)
+      pass();
+    const auto after = h.cache.probe(prompt, {});
+    require(after.cachedTokens() == 16352, "host passes took an imminent continuation");
+    const uint64_t reply = after.restoredChain().back();
+    require(h.cache.checkpointState(reply) && h.cache.stateResident(reply) && !h.cache.stillTakenBack(reply),
+            "preferring the idle reply promoted it or sent it to write-behind");
+    if (next == Next::Invalid) {
+      const auto block = h.cache.probe(prompt, {}).restoredChain().back();
+      const auto point = h.cache.idleAlternative(after.restoredChain()[16032 / KvCache::pageTokens - 1], block);
+      auto reader = h.cache.pinState(block);
+      require(reader && point && h.cache.wantIdleReply(*point), "the last complete reply was not wanted");
+      h.cache.invalidateState(block);
+      require(h.cache.stateResident(block) && !h.cache.wantIdleReply(*point),
+              "the previous reader kept an invalid reply wanted");
+      pass();
+      reader.reset();
+      require(h.cache.probe(prompt, {}).cachedTokens() == 16032, "invalidating a reply lost its prompt");
+      h.cache.publishCompositeState(block, std::make_shared<State>(), true);
+      require(!h.cache.wantIdleReply(*point), "an older publication kept its replacement wanted");
+      continue;
+    }
+    if (next == Next::Critical)
+      debt(MemoryPressure::Critical);
+    if (next == Next::Released) {
+      require(h.engine.releaseWeights(h.now()), "weights were not released");
+      memory.setHost(test::FakeMemory::Config{}.otherBytes, MemoryPressure::Normal);
+      h.governor->setPressure(MemoryPressure::Normal);
+    }
+    if (next == Next::LongIdle)
+      h.advanceTo(h.now() + 60000.0);
+    if (next == Next::Short || h.tier) {
+      // Ten pages at 16 B round up to three extents of 4 pages. A
+      // cached state costs 64 B. Keep it at 256 B, yield at 255 B.
+      const auto outside = memory.hostBytes() - memory.total() - test::GovernorLimits{}.hostSpareReserveBytes;
+      memory.setHost(outside - 256, MemoryPressure::Warning);
+      pass();
+      require(h.cache.probe(prompt, {}).cachedTokens() == 16352, "the exact idle budget was refused");
+      memory.setHost(outside - 255, MemoryPressure::Warning);
+    }
+    if (next == Next::Other)
+      h.engine.submit(h.request(2, std::vector<uint32_t>(60, 9)));
+    if (next == Next::Edited)
+      std::fill(prompt.begin() + 16060, prompt.end(), 43);
+    if (next == Next::Matches || next == Next::Edited)
+      h.engine.submit(h.request(2, prompt));
+    for (int i = 0; i < 3; ++i)
+      pass();
+    if (next == Next::Critical || next == Next::Released)
+      require(!h.cache.probe(prompt, {}).cachedTokens(), "a dormant or critical engine retained its reply");
+    else if (next == Next::LongIdle)
+      require(h.cache.probe(prompt, {}).cachedTokens() == 16352, "elapsed time alone evicted a paid reply");
+    else if (next == Next::Other || next == Next::Short || h.tier)
+      require(h.cache.probe(prompt, {}).cachedTokens() == 16032, "a reply outlived its idle budget");
+    if (next == Next::Matches || next == Next::Edited) {
+      memory.setHost(test::FakeMemory::Config{}.otherBytes, MemoryPressure::Normal);
+      h.governor->setPressure(MemoryPressure::Normal);
+      h.runUntilIdle();
+      require(h.events.starts.back() == (next == Next::Edited ? 16032 : 16352),
+              "the continuation did not resume at its deepest matching point");
+    }
+  }
+}
+
 void testConcurrentProgressRetainsAtMostOnePointPerLane() {
   test::EngineHarness h({.pages = 2048, .shape = [](Executor &shape) { shape.maximumLanes = 2; }});
   engine::Cache &resources = h.cache;
@@ -1201,6 +1471,9 @@ void testCheckpointsSkipNearResumeAndReplayBoundaries() {
 
 std::span<const test::TestCase> checkpointsTests() {
   static constexpr test::TestCase kTests[] = {
+      {"testIdleReplyYieldsToTheNextRequestAndToReclaim", testIdleReplyYieldsToTheNextRequestAndToReclaim},
+      {"testBorrowedReplyHandoff", testBorrowedReplyHandoff},
+      {"testReplyCaptureUnderPressure", testReplyCaptureUnderPressure},
       {"testConcurrentProgressRetainsAtMostOnePointPerLane", testConcurrentProgressRetainsAtMostOnePointPerLane},
       {"testSharedCheckpointSurvivesPeerRollingReplacement", testSharedCheckpointSurvivesPeerRollingReplacement},
       {"testRepeatedRetriesRollTheRestoredCheckpoint", testRepeatedRetriesRollTheRestoredCheckpoint},

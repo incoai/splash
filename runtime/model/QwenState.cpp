@@ -602,6 +602,28 @@ QwenStateStorage::reserve(metal::AllocationFailure &refusal) {
       pool_, {std::move(buffers.cached), std::move(buffers.window)}));
 }
 
+std::shared_ptr<const QwenCompositeState>
+QwenStateStorage::saveReply(const MetalBuffer &cell, const MetalBuffer &window, QwenLogicalLengths lengths,
+                            const std::function<void(uint64_t)> &fund) {
+  if (!idleWindows())
+    return {};
+  if (!idleCachedCells() && !emptyCell_) {
+    if (!idleCells() || layout_.target.cachedCellBytes() > layout_.target.cellBytes())
+      return {};
+    const uint64_t released = releaseOneIdle(false);
+    if (released < layout_.target.cachedCellBytes())
+      return {};
+    fund(released);
+  }
+  metal::AllocationFailure refusal;
+  const auto destination = reserve(refusal);
+  if (!destination)
+    return {};
+  copyExact(destination->buffers().gdn->buffers().stateBase, cell, "reply cell");
+  copyExact(destination->buffers().window->buffer(), window, "reply window");
+  return seal(*destination, lengths);
+}
+
 void QwenStateStorage::addCode(metal::CommandGraph &graph, bool quantize, const GdnParityBuffers &cell,
                                const GdnParityBuffers &cached) const {
   const GdnStateLayout &gdn = layout_.target;

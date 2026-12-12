@@ -278,6 +278,8 @@ public:
     return {{}, StateFailure::ConcurrencyLimit};
   }
   void suspend(uint64_t id) override {
+    if (id == borrower)
+      borrower = 0;
     Request &entry = requests.at(id);
     if (!entry.resident)
       throw std::logic_error("request is already suspended");
@@ -392,6 +394,7 @@ public:
         captures.push_back({item.requestId, capture.tokens, end});
         captured.push_back(seal(static_cast<Reservation &>(*capture.reservation)));
       }
+      borrower = 0;
       // The step that completes the prompt selects its first token; a replay
       // never does again. A constrained prompt's end waits for the first
       // mask instead, and a score request's returns its option logits.
@@ -480,7 +483,13 @@ public:
           if (capture.tokens > stored)
             continue;
           captures.push_back({item.requestId, capture.tokens, stored});
-          step.capturedStates.push_back(seal(static_cast<Reservation &>(*capture.reservation)));
+          if (dynamic_cast<Borrowed *>(capture.reservation.get())) {
+            staged = capture.tokens;
+          } else {
+            if (item.requestId == borrower)
+              borrower = 0;
+            step.capturedStates.push_back(seal(static_cast<Reservation &>(*capture.reservation)));
+          }
         }
         if (speculative != speculativeCounts.end()) {
           step.draftedTokens = speculative->second.first;
@@ -602,6 +611,31 @@ public:
             .streamsWeights = streamedExperts};
   }
   bool capturesInDecode() const noexcept override { return decodeStateCaptures; }
+  bool lendPrefill = false;
+  struct Borrowed final : StateReservation {};
+  uint64_t borrower = 0;
+  uint32_t staged = 0;
+  std::shared_ptr<StateReservation> borrowReply(uint64_t id) override {
+    if (!lendPrefill || laneFootprintBytes < State().bytes())
+      return {};
+    if (borrower != id)
+      staged = 0;
+    borrower = id;
+    return std::make_shared<Borrowed>();
+  }
+  uint32_t stagedReply(uint64_t id) const noexcept override { return id == borrower ? staged : 0; }
+  std::shared_ptr<const CompositeState> finishReply(uint64_t id, const std::function<void(uint64_t)> &fund) override {
+    auto &entry = requests.at(id);
+    releaseLane(id);
+    entry.resident = false;
+    borrower = 0;
+    const uint64_t cost = State().bytes();
+    if (pooledLaneBytes < cost)
+      return {};
+    pooledLaneBytes -= cost;
+    fund(giveBackStates(cost));
+    return restoredCopy();
+  }
   // With timing, the profile's work (TimedWork); otherwise the default.
   model::CommandWork prefillWork(std::span<const model::PrefillLane> lanes, uint32_t first,
                                  uint32_t passesLeft) const override {
@@ -776,6 +810,8 @@ public:
     return std::nullopt;
   }
   void end(uint64_t id) override {
+    if (id == borrower)
+      borrower = 0;
     ++ends;
     if (const auto found = requests.find(id); found != requests.end() && found->second.resident) {
       releaseLane(id);

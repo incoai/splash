@@ -396,6 +396,7 @@ static_assert([] {
 struct TargetArenaLayout final {
   std::array<uint64_t, targetTensorCount> sizes{};
   std::array<uint64_t, targetTensorCount> offsets{};
+  uint64_t carriedBytes = 0;
   uint64_t bytes = 0;
 };
 
@@ -411,6 +412,7 @@ struct TargetArenaLayout final {
     carried = checkedAdd(carried, alignUp(layout.sizes[index]), "target arena");
   }
   std::array<uint64_t, static_cast<uint32_t>(TargetPhase::Count)> cursors{};
+  layout.carriedBytes = carried;
   cursors.fill(carried);
   uint64_t total = carried;
   for (uint32_t index = 0; index < targetTensorCount; ++index) {
@@ -572,7 +574,10 @@ public:
         base_(backend.allocateBuffer(bytes_, metal::BufferStorage::Shared, "qwen-shared-prefill")),
         target_(backend, base_, 0, geometry.target, prefillTargetRows(geometry, operators)) {
     const auto sizes = prefillTensorBytes(geometry, operators);
-    uint64_t cursor = TargetArena::bytes(geometry.target, target_.shape());
+    const auto layout = targetArenaLayout(geometry.target, target_.shape());
+    transientBegin_ = layout.carriedBytes;
+    transientBytes_ = layout.bytes - layout.carriedBytes;
+    uint64_t cursor = layout.bytes;
     for (uint32_t index = 0; index < sizes.size(); ++index) {
       if (sizes[index]) {
         tensors_[index] = backend.view(base_, cursor, sizes[index]);
@@ -616,6 +621,14 @@ public:
     if (!chunkViews_[index].empty()) throw std::logic_error("a prefill group's tensor is bound by its chunk");
     return tensors_[index];
   }
+  // Only the transient layer workspace can be loaned to decode. The
+  // carried tensors precede it and the persistent RoPE tables and linear
+  // counters follow it. Both slots must fit without changing the arena.
+  [[nodiscard]] metal::MetalBuffer borrowTarget(metal::MetalBackend &backend, uint64_t bytes, uint32_t slot) const {
+    if (!bytes || bytes > transientBytes_ / 2 || slot > 1)
+      return {};
+    return backend.view(base_, transientBegin_ + slot * bytes, bytes);
+  }
   [[nodiscard]] uint32_t chunks() const noexcept { return chunks_; }
   // A group's scratch cell (PrefillTensor::GroupCell), whose views are empty
   // when cells have no bytes; null without groups. Its layers share one
@@ -632,6 +645,7 @@ public:
 private:
   uint64_t bytes_ = 0;
   uint32_t chunks_ = 1;
+  uint64_t transientBegin_ = 0, transientBytes_ = 0;
   metal::MetalBuffer base_;
   TargetArena target_;
   std::array<metal::MetalBuffer, prefillTensorCount> tensors_{};

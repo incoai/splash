@@ -2469,8 +2469,8 @@ The host's rule weighs each claim against the host's headroom: its spare
 memory beyond a reserve of 7% of the Mac's memory (2 to 7 GiB), counting the
 free, file-backed and purgeable pages and half of what compressing the
 anonymous pages would free at the compressor's present ratio, at most a
-quarter of them. Elective work, a start, optional work or a pool's growth
-into free room, keeps a 1 GiB margin of headroom, waits under macOS's
+quarter of them. Growth for a start, optional work or a pool keeps a 1 GiB
+margin of headroom, waits under macOS's
 warning, and waits in the band, which begins when the headroom falls short of
 the margin and ends once it clears the margin by a pool's unit; a pool's
 growth leaves the host, besides the margin, what the lanes in service are
@@ -2501,7 +2501,9 @@ Every claim walks one order. A unit the claim's rights (`TakeRights`) do not
 take is skipped, not a stop:
 
 1. Idle state buffers beyond those the next lane starts from, and those
-   too under macOS's critical pressure. Qwen's pool keeps a lane's buffers
+   too under macOS's critical pressure. A lone lane retrying a host-refused
+   KV claim in place under warning leaves the idle buffers while its bytes
+   fit. Qwen's pool keeps a lane's buffers
    for the next start only while no lane is in service: beside one that is,
    whose own the next start takes once it ends, it keeps none, since a lane's
    cells serve no cached state (after two concurrent chats at a 22 GB limit
@@ -2553,7 +2555,8 @@ every source of units reads (`MemoryLedger::Order`, `Cache::walkFor`):
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `InService`, can wait | yes | yes | yes | yes | its own, and its priority's or lower | yes | yes | yes | where it reaches them | last, for KV |
 | `InService`, immediate | yes | no | yes | no | no | no | yes | yes | no | no |
-| `Start` | yes | yes | yes | no | its priority's or lower | no | yes | yes | no | no |
+| `Start`, can wait | yes | yes | yes | no | its priority's or lower | no | yes | yes | no | no |
+| `Start`, immediate exchange | yes | no | yes | no | no | no | yes | no | no | no |
 | `Optional` of a request | yes | no | yes | no | no | no | yes | no | no | no |
 | `Optional` KV its lane takes anyway (`laneNeeds`) | yes | no | yes | no | its own | no | yes | no | no | no |
 | `Optional` of the engine's own, of no request | no | no | no | no | no | no | no | no | no | no |
@@ -2562,6 +2565,42 @@ every source of units reads (`MemoryLedger::Order`, `Cache::walkFor`):
 | `Host` of a released engine | yes | yes | yes | no | none: no lane runs | no | yes | yes | no | no |
 | `Host` under critical pressure | yes | no | yes | no | every lane's | yes | yes | yes | yes | first |
 | A need the host refused | in place | no | yes | no | its own, in place | no | as its class | as its class | no | no |
+
+When the host refuses a new state buffer, a Resident start may exchange
+cache that frees at once (`Engine::startExchange`). This requires pressure
+below critical and measured headroom for the margin and other waiting
+refusals. The cache must cover the buffer and the lanes' projected
+growth, including verify scratch. The start pays for its extra KV extents
+and any new prompt replay state up front. Only the remaining freed bytes
+can fund the retry, within the engine's limit.
+
+For a sliding window, admission counts every projected block with its
+window unit. Without a writable SSD tier, a request with no restored
+prefix pays up front for every base page and the window units its lane
+can hold at once (`kvWindowFloorBlocks`). Earlier units can be reused as
+the window advances. A writable tier keeps the full charge even when its
+write budget is spent. The budget can refill during the request, and
+writes can then hold units beyond the window. Restores can require
+rebuilding a shared tail. They and the other lanes keep the full charge.
+
+A Resident start that takes all its buffers from the pool still needs KV
+(`Engine::pooledStartFits`). Under pressure it waits if the host cannot
+be measured or reports critical pressure. Otherwise the engine checks the
+pages and buffers available now, even if a cancellation just returned them.
+
+- The lane can start even with a host deficit if its projected tokens fit
+  in pages already held or free, it needs no new replay state, and it adds
+  no KV extent beside the lanes in service.
+- With no deficit, a lane restoring a cached prompt can start if it needs
+  no new prompt replay state and has pages through its first verification.
+  Later decode steps can grow as work in service.
+- Other pooled starts wait for the deficit to clear and for immediately
+  reclaimable cache to cover the projected growth of all lanes.
+
+The deficit includes the 1 GiB margin and what the host refused other
+waiting claims. These checks govern additional lanes. When a lane ends or
+yields to higher priority work, the next request running alone can grow
+under the in-service rule.
 
 Under critical pressure every claim that takes units takes the next lane's buffers
 first, with the idle ones, and the empty extent the next request starts from,
@@ -2583,7 +2622,8 @@ the one a conversation's next turn most likely resumes from; the chains queued
 requests will restore are of certain reuse too. Only the KV of the lanes in
 service is never taken: every other claim takes certain reuse in its recency
 order, starts and the host's pass among them, but a pool's growth, which takes
-none, and optional work, which takes the resume point alone. Kept from starts
+none, and optional work and immediate exchanges, which take the resume
+point alone. Kept from starts
 and the host's pass, queued chains made sessions arriving together take turns
 (#758). The host's own pass takes certain reuse only while a start it refused
 waits, or at critical pressure: a pass for its margin alone, which other
@@ -3266,8 +3306,8 @@ retained rows may reach the next whole page reserves that page's state
 (`Engine::reserveReplyCapture`). Its claim takes what frees at once, as any
 optional claim, but no running lane's recovery point, which each lane's next
 capture replaces only once published: those are pinned while the claim runs.
-Refused, the cycle captures none, and the cycles after it at that page try the
-lane's pool and the room alone, so a reply walks the take order once a page.
+After a refusal, later cycles at that page try the lane's pool and the room
+alone, so a reply walks the take order once a page.
 No claim of a Spill lane's request, its capture's included, takes the free
 Index pages its own next page moves into (`EngineVictims::movesInto`). A decode step leaves the rows it retains on the lane's tape
 for the lane's next step to fold into the GDN state, so the cycle folds the rows
@@ -3294,7 +3334,7 @@ scratch; its fold is the commit's own dispatches over the path's first rows
 (`ops::NgramEmbedding::addFold`, `ops::BlockIndexer::addFold`), bit for bit
 what the commit writes where the lane retained exactly those rows, and leaves
 the indexer's blocks to the lane's commit; a page ends an indexer block, so a
-state's pending keys are zeros. Each such state is a rolling
+state's pending keys are zeros. Each published state is a rolling
 checkpoint of the reply that retires the one before it, which a preempted lane
 resumes from once its KV holds a token past it, and the last, once the request
 ends, is the reply's state: the point a next request whose prompt renders the
@@ -3339,16 +3379,38 @@ reasoning renders a think opener the same, so a reply under 32 to 63 tokens
 cannot show it), and a request whose
 start's match reaches a marked block renders an earlier reply back
 (`CacheLookup::rendersReply`), as agent clients that send their reasoning back
-do: when it ends, its own reply's last state becomes an ordinary state, stamped
-after its prompt's replay point, where it lies past the block the reply shares
-with its prompt (`Engine::finish`; one at that block's end, a short reply's,
-stays opportunistic and costs its follow-up under 32 tokens of prefill),
-which reclaim and the SSD cache take by the recency of every ordinary state and
-write-behind takes as it takes the replay point, so its next turn resumes there
-after a reclaim too, from the SSD; each later turn that renders the one before
-back keeps its own, and one that does not leaves its reply's opportunistic
-again. Each conversation is judged by its own chain, so clients of both kinds
-share a server. A suspended lane whose reply holds at least
+do. For such a client `Engine::finish` normally makes the last reply state
+ordinary, stamped after the prompt's replay point, if it lies at least a
+page past the prompt. A state at the end of the block shared with the
+prompt saves under 32 tokens of prefill and stays opportunistic. Reclaim
+and write-behind treat the promoted state like the replay point, so a
+later turn may restore it from the SSD. A turn that leaves out the earlier
+reply leaves its own state opportunistic again. Each conversation is
+judged by its own chain, so clients of both kinds share a server.
+
+When the host refuses a capture short of critical pressure, a lone Resident
+lane with no pass command may borrow two slots in the prefill arena
+(`Runtime::borrowReply`). One holds the last complete page's state while
+the other takes the next. A probe cannot see either. Prefill or suspension
+discards them. If the request ends uncancelled and still alone,
+`Engine::saveStagedReply` can try once to publish a state at least a page
+past the prompt. It returns the lane first and copies into idle buffers,
+exchanging at most one running cell for a cached cell no larger. Without
+a persistent cache or a writable KV tier this copy stays opportunistic
+even for a client that renders replies back, leaving the prompt ordinary.
+
+With or without an SSD cache, a Resident request ending alone without
+cancellation can leave two ways back into the conversation. While idle
+the engine may favor the reply for a continuation if the prompt is the
+resume point, or the prompt for an edit if the reply is the resume point
+(`Cache::idleAlternative`). Either capture path qualifies. This reserves
+no memory and schedules no write. Each pass checks that the extra state
+and its unshared KV pages, the pages rounded up to whole extents, fit
+both the 1 GiB margin and current headroom. The preference ends at the next
+request, on weight release or critical pressure, or when the state is
+lost, replaced or copied to disk.
+
+A suspended lane whose reply holds at least
 `WriteBehind::kMinimumTokens` past its prompt's replay point keeps its reply's
 newest state (`StateCache::keepReply`), whatever its client: the point it
 resumes from, which a reclaim meanwhile writes, once, and which its next capture

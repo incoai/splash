@@ -190,18 +190,6 @@ uint64_t kvCapacityPagesFor(const kv::Layout &layout, uint64_t pages) noexcept {
   return extentPages ? pages - pages % extentPages : 0;
 }
 
-uint32_t kvWindowFloorBlocks(const kv::Layout &layout, uint32_t commandPages) noexcept {
-  if (!layout.windowUnitPages())
-    return 0;
-  const uint32_t command =
-      commandPages ? commandPages : model::ExecutionLimits::prefillTokenBudget / kv::kPageTokens;
-  return layout.windowPages() + command + 1;
-}
-
-uint64_t kvBlockPages(const kv::Layout &layout, uint64_t blocks, uint32_t floorBlocks) noexcept {
-  return blocks + uint64_t{layout.windowUnitPages()} * std::min<uint64_t>(blocks, floorBlocks);
-}
-
 uint64_t kvPageBlocks(const kv::Layout &layout, uint64_t pages, uint32_t floorBlocks) noexcept {
   const uint64_t unit = layout.windowUnitPages();
   const uint64_t floor = uint64_t{floorBlocks} * (1 + unit);

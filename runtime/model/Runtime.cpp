@@ -480,6 +480,17 @@ struct Runtime::Impl {
     std::vector<float> chances;
   };
 
+  // Two disjoint views in idle prefill workspace alternate: a rejected
+  // speculative path must never touch the last committed page.
+  struct ReplyDraft final : StateReservation {
+    uint64_t requestId = 0;
+    uint32_t slot = 0;
+    GdnParityBuffers cell;
+    MetalBuffer window;
+    QwenLogicalLengths lengths;
+  };
+  std::shared_ptr<ReplyDraft> replyDraft;
+
   struct DecodeLaneResult final {
     Request *request = nullptr;
     uint32_t retained = 0;
@@ -504,6 +515,7 @@ struct Runtime::Impl {
     // The state its item captures (prepareDecodeCapture), sealed with these
     // lengths when the lane retains the rows before its boundary.
     QwenStateReservation *capture = nullptr;
+    std::shared_ptr<ReplyDraft> draft;
     QwenLogicalLengths captureLengths;
     // Why the lane's selection is unusable (invalidSelection), found before
     // any lane commits.
@@ -1103,6 +1115,8 @@ struct Runtime::Impl {
   // A resident request returns its lane's buffers to the pool, and its
   // floor of the hot block cache.
   void releaseLane(Request &entry) {
+    if (replyDraft && replyDraft->requestId == entry.id)
+      replyDraft.reset();
     if (entry.resultInvalid)
       states.clearDraftRings(entry.stateLane);
     states.releaseLane(entry.stateLane, entry.id);
@@ -2708,7 +2722,9 @@ struct Runtime::Impl {
       return;
     const StateCapture &capture = item.stateCaptures.front();
     auto *reservation = dynamic_cast<QwenStateReservation *>(capture.reservation.get());
-    if (item.stateCaptures.size() > 1 || !reservation || !capturesInDecode() ||
+    auto draft = std::dynamic_pointer_cast<ReplyDraft>(capture.reservation);
+    if (item.stateCaptures.size() > 1 || (!reservation && (!draft || draft->requestId != entry.id)) ||
+        !capturesInDecode() ||
         capture.tokens <= item.logicalPosition ||
         capture.tokens > item.logicalPosition + std::min(ExecutionLimits::targetVerifyRows,
                                                          entry.maxNewTokens - entry.generatedTokens))
@@ -2719,8 +2735,15 @@ struct Runtime::Impl {
         advanceDraftContext(states.metadata(entry.stateLane).lengths, capture.tokens,
                             item.logicalPosition, capture.tokens, false, true);
     states.validateLengths(laneResult.captureLengths, true);
-    states.copyWindow(entry.stateLane, *reservation);
-    laneResult.capture = reservation;
+    if (draft) {
+      const auto &source = states.window(entry.stateLane);
+      std::memcpy(contents<uint8_t>(draft->window, "reply window"), contents<uint8_t>(source, "draft window"),
+                  source.sizeBytes());
+      laneResult.draft = std::move(draft);
+    } else {
+      states.copyWindow(entry.stateLane, *reservation);
+      laneResult.capture = reservation;
+    }
   }
 
   // Batch lanes beyond the active width replay the last active request so
@@ -3356,8 +3379,10 @@ struct Runtime::Impl {
         const uint32_t rows = static_cast<uint32_t>(capture.tokens - items[lane].logicalPosition);
         if (rows > maximumRetained[lane])
           continue;
-        const QwenCachedBuffers &state = static_cast<QwenStateReservation &>(*capture.reservation).buffers();
-        encodeCapture(graph, lane, entries[lane]->stateLane, state.gdn->buffers(), state.window->buffer(), rows,
+        const auto *draft = dynamic_cast<const ReplyDraft *>(capture.reservation.get());
+        const auto *state = draft ? nullptr : &static_cast<QwenStateReservation &>(*capture.reservation).buffers();
+        encodeCapture(graph, lane, entries[lane]->stateLane, draft ? draft->cell : state->gdn->buffers(),
+                      draft ? draft->window : state->window->buffer(), rows,
                       static_cast<uint32_t>(items[lane].logicalPosition), step);
       }
     }
@@ -3620,8 +3645,16 @@ struct Runtime::Impl {
       ModelStepResult &result = results.back();
       if (entry.generatedTokens < entry.maxNewTokens)
         emitTerminalAnchor(entry, result);
-      if (laneResult.capture && laneResult.captureLengths.targetTokens <= nextLength)
-        result.capturedStates.push_back(states.seal(*laneResult.capture, laneResult.captureLengths));
+      if (laneResult.captureLengths.targetTokens <= nextLength) {
+        if (laneResult.capture) {
+          result.capturedStates.push_back(states.seal(*laneResult.capture, laneResult.captureLengths));
+          if (replyDraft && replyDraft->requestId == entry.id)
+            replyDraft.reset();
+        } else if (laneResult.draft) {
+          replyDraft = laneResult.draft;
+          replyDraft->lengths = laneResult.captureLengths;
+        }
+      }
     }
 
     counters.lastDecodeGpuSeconds = timing.gpuSeconds;
@@ -4102,6 +4135,7 @@ Runtime::prefillAsync(const BatchPlan &plan,
                       std::function<void()> completion) {
   impl_->requireCommand(plan, items);
   validatePlan(plan, items, WorkKind::Prefill);
+  impl_->replyDraft.reset();
   if (plan.decodeStage != DecodeStage::Regular) {
     throw std::invalid_argument("Qwen prefill cannot resume a mask plan");
   }
@@ -4617,6 +4651,43 @@ std::shared_ptr<StateReservation> Runtime::reserveState(uint64_t requestId, uint
 }
 
 bool Runtime::capturesInDecode() const noexcept { return impl_->capturesInDecode(); }
+
+std::shared_ptr<StateReservation> Runtime::borrowReply(uint64_t requestId) {
+  const auto layout = impl_->states.layout();
+  const uint64_t cell = layout.target.cachedCellBytes();
+  if (!cell || cell > layout.target.cellBytes())
+    return {};
+  const uint32_t slot = impl_->replyDraft ? impl_->replyDraft->slot ^ 1 : 0;
+  auto &backend = impl_->backend;
+  const auto space = impl_->prefillArena->borrowTarget(backend, alignUp(layout.cachedBytes()), slot);
+  if (!space)
+    return {};
+  auto draft = std::make_shared<Impl::ReplyDraft>();
+  draft->requestId = requestId;
+  draft->slot = slot;
+  draft->cell = cachedCellBuffers(backend, backend.view(space, 0, cell), layout.target);
+  draft->window = backend.view(space, cell, layout.draft.windowBytes());
+  return draft;
+}
+
+uint32_t Runtime::stagedReply(uint64_t requestId) const noexcept {
+  const auto &draft = impl_->replyDraft;
+  return draft && draft->requestId == requestId ? static_cast<uint32_t>(draft->lengths.targetTokens) : 0;
+}
+
+std::shared_ptr<const CompositeState>
+Runtime::finishReply(uint64_t requestId, const std::function<void(uint64_t)> &fund) {
+  if (!stagedReply(requestId))
+    return {};
+  // The decode ticket has drained, but a speculative next draft may
+  // still read the departing lane's rings.
+  impl_->dropDraftAhead();
+  auto draft = std::exchange(impl_->replyDraft, {});
+  auto &entry = impl_->request(requestId);
+  impl_->releaseLane(entry);
+  entry.resident = false;
+  return impl_->states.saveReply(draft->cell.stateBase, draft->window, draft->lengths, fund);
+}
 
 std::shared_ptr<const CompositeState> Runtime::snapshot(uint64_t requestId) {
   const uint32_t lane = residentLane(requestId);

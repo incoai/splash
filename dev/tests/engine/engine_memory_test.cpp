@@ -3655,6 +3655,7 @@ void testAResumeWithoutTheImagesPrefixAsksForItsPixels() {
               resources.snapshot().pool.pagesAllocated == pagesAllocated &&
               host.governor.ledger().claims().size() == claims,
           "a resume without its image's pixels or the prefix holding it took memory before it had them");
+  require(engine.nextWakeupMilliseconds() == 100'000, "a suspended lane kept a retry while waiting for pixels");
   engine.providePixels(2, 0, std::vector<uint8_t>(ImageSpan{8, 16, 8, 8}.pixelBytes(splash::ops::kImagePatchPixels), 1));
   for (const double end = now + 5000; now < end && !idle(engine); ++now)
     static_cast<void>(engine.tick(now));

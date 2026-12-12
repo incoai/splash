@@ -37,10 +37,21 @@ minimumRequiredBytes(uint64_t fixedBytes, uint64_t laneStateBytes,
 // write (`commandPages`, zero for a prefill chunk's) and one more, where its
 // window starts inside a page; past them a lane holds a block's base page
 // alone, its window having passed it. Zero without a window.
-[[nodiscard]] uint32_t kvWindowFloorBlocks(const kv::Layout &layout, uint32_t commandPages) noexcept;
+[[nodiscard]] constexpr uint32_t kvWindowFloorBlocks(uint32_t windowPages, uint32_t commandPages) noexcept {
+  const uint32_t command = commandPages ? commandPages : model::ExecutionLimits::prefillTokenBudget / kv::kPageTokens;
+  return windowPages ? windowPages + command + 1 : 0;
+}
+[[nodiscard]] inline uint32_t kvWindowFloorBlocks(const kv::Layout &layout, uint32_t commandPages) noexcept {
+  return layout.windowUnitPages() ? kvWindowFloorBlocks(layout.windowPages(), commandPages) : 0;
+}
 // The pages one request's `blocks` blocks take, of which `floorBlocks`
 // (kvWindowFloorBlocks) whole; kvPageBlocks is the inverse.
-[[nodiscard]] uint64_t kvBlockPages(const kv::Layout &layout, uint64_t blocks, uint32_t floorBlocks) noexcept;
+[[nodiscard]] constexpr uint64_t kvBlockPages(uint32_t unitPages, uint64_t blocks, uint32_t floorBlocks) noexcept {
+  return blocks + uint64_t{unitPages} * std::min<uint64_t>(blocks, floorBlocks);
+}
+[[nodiscard]] inline uint64_t kvBlockPages(const kv::Layout &layout, uint64_t blocks, uint32_t floorBlocks) noexcept {
+  return kvBlockPages(layout.windowUnitPages(), blocks, floorBlocks);
+}
 [[nodiscard]] uint64_t kvPageBlocks(const kv::Layout &layout, uint64_t pages, uint32_t floorBlocks) noexcept;
 // The cached states a plan whose experts stream holds room for beside one
 // request's K/V capacity of `capacityPages` pages, so that the pool's last

@@ -100,6 +100,9 @@ TakeRights takeRights(const ClaimSpec &spec, const Need &need, MemoryPressure pr
   const bool host = spec.cls == ClaimClass::Host;
   const bool inService = spec.cls == ClaimClass::InService;
   const bool hostCritical = host && critical;
+  // A start seeking an immediate exchange spends cold cache. The usual
+  // waiting start and a host pass on its behalf can take a queued chain.
+  const bool exchange = spec.cls == ClaimClass::Start && spec.timing == NeedTiming::Immediate;
   const bool waits = (host ? !critical : spec.timing == NeedTiming::CanWait) && !need.hostRefused;
   const bool belowALane = highestLane && *highestLane < spec.priority;
   return {.units = true,
@@ -107,9 +110,10 @@ TakeRights takeRights(const ClaimSpec &spec, const Need &need, MemoryPressure pr
           .waitsForLandings = waits && !host,
           .inUse = (inService && waits && spec.reach == ReclaimClass::InUse) || hostCritical,
           .certainReuse = spec.cls == ClaimClass::Growth || (host && !critical && !spec.takesReuse) ? Reuse::None
-                          : spec.cls == ClaimClass::Optional ? Reuse::ResumePoint
-                                                             : Reuse::All,
+                          : spec.cls == ClaimClass::Optional || exchange ? Reuse::ResumePoint
+                                                                         : Reuse::All,
           .reserves = critical || inService || spec.cls == ClaimClass::Start ? Reserves::NextExtent : Reserves::None,
+          .dropCold = exchange && !critical && !belowALane && need.afterStart && !need.hostRefused,
           .rebuiltPools = !belowALane && spec.cls != ClaimClass::Growth,
           .storeAboveFloor = !belowALane && ((inService && waits) || hostCritical),
           .passCommand = inService && waits && spec.supersedes,
@@ -314,10 +318,10 @@ bool MemoryLedger::holdsGrowth() const noexcept {
   });
 }
 
-uint64_t MemoryLedger::hostRefusedWaitingBytes() const noexcept {
+uint64_t MemoryLedger::hostRefusedWaitingBytes(ClaimId except) const noexcept {
   uint64_t bytes = 0;
   for (const auto &[id, state] : claims_)
-    if ((state.waiting || state.hostRefusedWaiting) && state.refusal.hostRefused)
+    if (id != except.value && (state.waiting || state.hostRefusedWaiting) && state.refusal.hostRefused)
       bytes = saturatingAdd(bytes, state.refusal.bytes);
   return bytes;
 }
@@ -702,17 +706,22 @@ uint64_t MemoryLedger::takeUnsized(const VictimQuery &query) {
 // place keeps them). A claim that can wait, short only by the room waiting
 // claims ranked above it hold, waits as their holds end.
 FreeResult MemoryLedger::free(ClaimId claimId, const Need &need, uint64_t freeBytes, MemoryPressure pressure,
-                              bool exempts) {
+                              FreeMode mode) {
   const uint64_t id = claimId.value;
   ClaimState &claim = claims_.at(id);
-  const ClaimSpec &spec = claim.spec;
+  ClaimSpec spec = claim.spec;
+  if (mode == FreeMode::ImmediateExchange)
+    spec.timing = NeedTiming::Immediate;
   const VictimQuery query = claimQuery(spec, need, pressure, nullptr);
-
-  FreeResult result{.nowBytes = takeUnsized(query)};
+  // An in-place page retry has no use for bytes. Leave the model's idle
+  // buffers for the next reply capture unless the retry needs to grow.
+  const uint64_t held = heldFor(spec, id);
+  const bool inPlace = spec.lone && pressure == MemoryPressure::Warning && need.hostRefused && need.kv &&
+                       freeBytes >= saturatingAdd(need.bytes, held);
+  FreeResult result{.nowBytes = inPlace ? 0 : takeUnsized(query)};
   const uint64_t room = saturatingAdd(freeBytes, result.nowBytes);
   // Waiting claims ranked above it hold room it waits for, and the lanes'
   // projected growth room a pool's growth leaves them.
-  const uint64_t held = heldFor(spec, id);
   const uint64_t forClaim = saturatingSubtract(room, held);
   const uint64_t lackingBytes =
       need.hostRefused || !need.bytes ? 0 : saturatingSubtract(saturatingAdd(need.bytes, held), room);
@@ -831,8 +840,11 @@ FreeResult MemoryLedger::free(ClaimId claimId, const Need &need, uint64_t freeBy
   // Met past the host on its retry, the line says so: logged short, a
   // prefill whose every extent the host refused read as short for 67 s
   // while it ran at its full rate.
-  const bool exempted = exempts && need.hostRefused && result.outcome == FreeOutcome::Short;
+  const bool exempted =
+      mode == FreeMode::AllowHostExemption && need.hostRefused && result.outcome == FreeOutcome::Short;
   if (exempted) {
+    if (inPlace)
+      result.nowBytes = saturatingAdd(result.nowBytes, takeUnsized(query));
     claim.hostExempt = true;
     result.outcome = FreeOutcome::Met;
   }

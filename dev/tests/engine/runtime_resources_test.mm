@@ -2305,6 +2305,89 @@ std::unique_ptr<model::Runtime> runtimeOf(RuntimeResources &resources) {
   return runtime;
 }
 
+// A borrowed decode capture is private until its lane ends. Restore the
+// independent copy and compare its continuation with an ordinary capture.
+void testABorrowedReplyRestoresLikeAnOrdinaryCapture(const char *metallibPath) {
+  const test::TemporaryDirectory root("splash-borrowed-reply");
+  const auto config = loadableConfig(metallibPath, root.path(), "borrowed-reply-test");
+  const auto resources = RuntimeResources::create(config, 0);
+  auto runtime = runtimeOf(*resources);
+  auto &governor = resources->memoryGovernor();
+  const KvPool::RunwayHold runway(resources->kvPool());
+  const test::ClaimScope claim(governor, ClaimClass::Optional);
+  constexpr uint32_t page = kv::kPageTokens, first = page - 1;
+  const std::vector<uint32_t> prompt(first, 7);
+  const std::vector<uint32_t> pages{0, 1, 2, 3};
+  const auto run = [&](bool borrow, bool cancel = false) -> std::vector<uint32_t> {
+    constexpr uint64_t id = 739;
+    runtime->beginColdRequest({.id = id, .prompt = prompt, .maxNewTokens = 96}, 0);
+    ModelBatchItem chunk{.requestId = id, .tokenCount = first, .pageTable = pages, .pageTableRevision = 1};
+    chunk.inputTokens = prompt;
+    const auto prefill = runtime->prefill({.kind = WorkKind::Prefill, .items = {{id, first}}}, std::span(&chunk, 1));
+    require(prefill.size() == 1 && prefill.front().failure.empty(), "reply prefill failed");
+    const auto before = resources->backend().refreshMemoryStats().allocatedBytes;
+    std::shared_ptr<const CompositeState> state;
+    std::vector<uint32_t> continuation = prompt;
+    constexpr uint32_t boundary = 2 * page;
+    for (unsigned cycle = 0; continuation.size() < boundary; ++cycle) {
+      require(cycle < boundary, "the reply never reached its second page");
+      const uint32_t position = static_cast<uint32_t>(continuation.size());
+      ModelBatchItem item{.requestId = id, .logicalPosition = position, .pageTable = pages, .pageTableRevision = 1};
+      const uint32_t target = position < page ? page : boundary;
+      if (target - position <= model::ExecutionLimits::targetVerifyRows) {
+        metal::AllocationFailure refusal = metal::AllocationFailure::None;
+        item.stateCaptures.push_back({target, borrow ? runtime->borrowReply(id) : runtime->reserveState(id, target, refusal)});
+        require(item.stateCaptures.front().reservation != nullptr, "no room for a reply capture");
+      }
+      auto result = runtime->decode({.kind = WorkKind::Decode, .items = {{id, 0}}}, std::span(&item, 1));
+      require(result.size() == 1 && result.front().failure.empty() && !result.front().outputTokens.empty() &&
+                  !result.front().outputTokensWithoutKv, "reply capture failed");
+      const auto &tokens = result.front().outputTokens;
+      continuation.insert(continuation.end(), tokens.begin(), tokens.end());
+      if (borrow) {
+        require(runtime->stagedReply(id) == (continuation.size() >= boundary ? boundary : page) &&
+                    result.front().capturedStates.empty(), "a temporary capture escaped or was overwritten");
+        if (cancel) {
+          // The ticket has drained, but the caller dropped the reply.
+          runtime->end(id);
+          require(!runtime->stagedReply(id), "a cancelled reply outlived its lane");
+          return {};
+        }
+      } else if (!result.front().capturedStates.empty()) {
+        state = result.front().capturedStates.front();
+      }
+    }
+    if (borrow) {
+      const test::ClaimScope ending(governor, {.cls = ClaimClass::Optional, .finishingLane = true,
+                                               .timing = NeedTiming::Immediate});
+      state = runtime->finishReply(id, governor.returningLane());
+      require(resources->backend().refreshMemoryStats().allocatedBytes <= before,
+              "a borrowed capture grew past its lane's charge");
+    }
+    runtime->end(id);
+    require(state && !runtime->stagedReply(id), "no independent reply state");
+    continuation.resize(boundary);
+    continuation.resize(boundary + 8, 5);
+    runtime->beginColdRequest({.id = id, .prompt = continuation, .maxNewTokens = 16}, 0);
+    require(!runtime->beginRestore(id, boundary, state, true, {}), "a resident reply required a disk restore");
+    runtime->setDraftContextPlan(id, planDraftContext(boundary, boundary + 8, {}));
+    ModelBatchItem suffix{.requestId = id, .logicalPosition = boundary, .tokenCount = 8,
+                          .pageTable = pages, .pageTableRevision = 1};
+    suffix.inputTokens = std::span(continuation).subspan(boundary);
+    const auto resumed = runtime->prefill({.kind = WorkKind::Prefill, .items = {{id, 8}}}, std::span(&suffix, 1));
+    require(resumed.size() == 1 && resumed.front().failure.empty(), "a restored reply lost its context");
+    ModelBatchItem step{.requestId = id, .logicalPosition = boundary + 8, .pageTable = pages, .pageTableRevision = 1};
+    auto result = runtime->decode({.kind = WorkKind::Decode, .items = {{id, 0}}}, std::span(&step, 1));
+    runtime->end(id);
+    require(result.size() == 1 && result.front().failure.empty() && !result.front().outputTokens.empty(),
+            "a restored reply failed to decode");
+    return result.front().outputTokens;
+  };
+  static_cast<void>(run(true, true));
+  const auto borrowed = run(true);
+  require(run(false) == borrowed, "the borrowed reply changed the continuation");
+}
+
 // The plan counts every buffer of a start whose KV spills too
 // (testThePlanCountsEveryBuffer): the page tables its readers allocate, the
 // hot block cache's and one for each staging buffer, are the plan's
@@ -2673,6 +2756,7 @@ int main(int argc, char **argv) {
       testALongRequestAfterTheWarmupsCreatesNothing(argv[1]);
       testAReplyCaptureAfterTheWarmupsCreatesNothing(argv[1]);
       testADecodeCapturePastItsCycleWaits(argv[1]);
+      testABorrowedReplyRestoresLikeAnOrdinaryCapture(argv[1]);
       testWriteBudgetOnlyWhenSet(argv[1]);
       testStaleCachesGoAtEveryStart(argv[1]);
       testActivationsKeepCachesApart(argv[1]);

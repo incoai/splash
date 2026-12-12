@@ -1001,6 +1001,16 @@ public:
   // reach (ModelBatchItem::stateCaptures), which keeps its lanes' draft
   // context windows current for those states to take.
   [[nodiscard]] virtual bool capturesInDecode() const noexcept { return false; }
+  // A solitary decode can borrow otherwise unused prefill workspace for
+  // a reply that could not reserve a cache slot. The latest complete page
+  // stays private to the model until the next prefill, suspension or end.
+  // finishReply returns the lane first and uses what it actually released
+  // to copy that page into independent cache storage. Called immediately
+  // before end(), once the request has completed successfully.
+  [[nodiscard]] virtual std::shared_ptr<StateReservation> borrowReply(uint64_t) { return {}; }
+  [[nodiscard]] virtual uint32_t stagedReply(uint64_t) const noexcept { return 0; }
+  [[nodiscard]] virtual std::shared_ptr<const CompositeState>
+  finishReply(uint64_t, const std::function<void(uint64_t)> &) { return {}; }
   // Copies the request's committed state at its current page-aligned
   // boundary into the buffers of a cached state, taken as reserveState()
   // takes them: the state of a boundary its prefill command ended at without

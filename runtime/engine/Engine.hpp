@@ -729,7 +729,11 @@ private:
     uint32_t fullPages = 0;  // the Resident lanes' pages and the Spill lanes' next prefill commands'
     uint64_t bytes = 0;      // the Spill lanes' floors and the readers' hot block floors
   };
-  [[nodiscard]] LaneDemand laneDemand() const;
+  [[nodiscard]] LaneDemand laneDemand(bool withScratch = false) const;
+  // The start's extra KV and replay costs beside the lanes in service.
+  [[nodiscard]] StartExchange startExchange(const Request &start);
+  void refreshWantedChains();
+  [[nodiscard]] bool pooledStartFits(const Request *start, const ClaimSpec &spec, ClaimId claim);
   // laneDemand in bytes, the Full pages at a Full page's bytes.
   [[nodiscard]] uint64_t laneDemandBytes() const;
   // The highest priority among the lanes in service, none without one.
@@ -925,6 +929,9 @@ private:
   bool publishStateBoundary(Request &request, Request::StateBoundary objective,
                             std::shared_ptr<const CompositeState> state, bool recycled,
                             bool fromLane, double nowMilliseconds);
+  // Only a new checkpoint belongs to the reply. Reuse preserves the previous owner's priority.
+  bool publishReply(Request &request, uint32_t tokens, std::shared_ptr<const CompositeState> state,
+                    bool recycled, double nowMilliseconds);
   // Takes what the plan's lanes need to run it as planned, and returns
   // Runnable with its items and captures; or, when that changed what the
   // plan was made from, Replan, the lanes refused added to `excluded`, a
@@ -1129,6 +1136,7 @@ private:
   enum class Verdict : uint8_t { Wait, Yield, Fail };
   [[nodiscard]] Verdict judge(const Denial &denial, uint64_t requestId) const;
   [[nodiscard]] bool anotherResident(uint64_t requestId) const;
+  [[nodiscard]] bool canBorrowPrefill(uint64_t requestId) const;
   // The prompt rows a lane in prefill has processed, the tokens a decoding
   // lane holds, or what the start of a request that runs neither would
   // restore (its admission probe's cached tokens; none before it is probed).
@@ -1388,6 +1396,8 @@ private:
                                           std::string_view what,
                                           metal::AllocationFailure failure,
                                           std::string_view detail = {}) const;
+  // Whether the lane published a private capture while returning its buffers.
+  [[nodiscard]] bool saveStagedReply(Request &request);
   void finish(Request &request, EngineFinishReason reason,
               std::span<const float> optionLogits);
   void finishFailure(Request &request, LaneEnd end);
@@ -1442,6 +1452,7 @@ private:
   [[nodiscard]] bool belowRunnable(const Request &request) const;
   std::function<void()> completionNotifier_;
   std::optional<Pending> pending_;
+  std::optional<Cache::IdleReply> idleReply_;
   PassCommand passCommand_{scheduler_, [this](uint64_t id) { return requests_.at(id).pendingEnd.has_value(); }};
   // When the latest command retired, or the pause after it ended, until a
   // tick finds nothing to do.
@@ -1482,6 +1493,7 @@ private:
   // suspension itself met a limit that only freed memory lifts, unlike a
   // host pause.
   bool allocationFailed_ = false;
+  bool refreshBeforeExchange_ = true;  // once per admission pass, only if a start needs an exchange
   EngineSnapshot counters_;
   // EngineSnapshot::tickHostMilliseconds.
   model::LatencyHistogram tickHosts_;

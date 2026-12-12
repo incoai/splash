@@ -163,6 +163,10 @@ void Engine::submit(EngineRequest value) {
   // Only an in-process caller can submit a request carrying pixels.
   if (stored.request.imagePixels.capacity())
     static_cast<void>(reservePixels(stored, stored.request.imagePixels.capacity()));
+  if (idleReply_) {
+    idleReply_.reset();
+    cache_.setWantedChains({});
+  }
 }
 
 void Engine::cancel(uint64_t id, double now) {
@@ -390,30 +394,25 @@ bool Engine::tick(double now) {
     return true;
   }
 
-  // No request runs until the weights are back: a tick takes back a part,
-  // so that frames are answered between them.
-  if (!weightsHeld()) {
-    progressed = advanceWeights(now) || progressed;
-    if (!weightsHeld()) {
-      sweepTerminal(now);
-      return progressed;
-    }
-  }
-  // A pause (setGpuShare) holds admission and planning off until its end, so
-  // that the next command starts there and the model's cost samples, from
-  // its plan, never span the pause (a draft-ahead tail runs in it); the work
-  // above goes on meanwhile. A loop that wakes late leaves its lateness as
-  // credit to the commands that follow, up to a whole pause; idling earns none.
-  if (pause_) {
-    if (now < pause_->until) {
-      sweepTerminal(now);
-      return progressed;
-    }
+  // A pause holds admission and planning, not a weights restore. Pay it
+  // when due even if idle weights are still released, or its timer wakes
+  // the loop forever. A late wake credits at most one pause to later work.
+  if (pause_ && now >= pause_->until) {
     counters_.pausedMilliseconds += now - pause_->since;
     gpuShareOwedMilliseconds_ =
         pause_->credits ? std::max(pause_->until - now, -kGpuSharePauseMilliseconds) : 0.0;
     busySinceMilliseconds_ = now;
     pause_.reset();
+  }
+  // A tick takes back one part so frames are answered between them.
+  if (!weightsHeld()) {
+    // No command was running while the weights were gone.
+    busySinceMilliseconds_.reset();
+    progressed = advanceWeights(now) || progressed;
+  }
+  if (!weightsHeld() || pause_) {
+    sweepTerminal(now);
+    return progressed;
   }
   // The Index runway refills before admission judges memory, and under
   // --kv-spill always the pages whose copies landed leave first.
@@ -732,6 +731,7 @@ EngineSnapshot Engine::snapshot() const {
 }
 
 bool Engine::admitQueued(double now) {
+  refreshBeforeExchange_ = true;
   const std::optional<RequestPriority> tier = suspendedTier();
   // Once pressure has preempted work, let resident lanes finish while memory
   // is still short before spending their released headroom on a retry or a
@@ -1062,6 +1062,10 @@ bool Engine::admit(Request &active, double now) {
   modelRequest.prompt = active.exactTokens;
   CacheLookup lookup = cache_.lookup(modelRequest.prompt, promptIdentity(active.request),
                                      active.admissionProbe ? &*active.admissionProbe : nullptr);
+  // A start earlier in this pass may have reclaimed a probed state.
+  // Count only the chain this lookup still restores when pricing the lane.
+  if (active.admissionProbe && active.admissionProbe->cachedTokens() != lookup.resumeBoundary())
+    cache_.refresh(*active.admissionProbe, modelRequest.prompt, promptIdentity(active.request));
   // Only unstarted requests wait for a resident producer. Recheck planned
   // boundaries each step so producer loss leaves no stale dependency or lease.
   if (!resuming && pendingSharedPrefill(active, lookup.resumeBoundary())) {
@@ -1598,28 +1602,23 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
     // The captured state goes back to the model's pool.
     ++counters_.deduplicatedStatePublications;
   } else {
-    // The previous recovery point retires here or after the publication.
-    // Here, before a checkpoint or a junction is published, a resident one
-    // goes, and gives its buffers to the state of a boundary the command
-    // ended at without them (below). One only on disk gives none: it stays
-    // the recovery point until this state is published, and retires after
-    // the publication, as does the one a reused state leaves. No checkpoint
-    // is published while a restore lease pins the one before it. The
-    // prompt's replay point and the head's state keep the lane's checkpoint
-    // (below).
+    // A capture already has its own buffers. Retire its predecessor only
+    // after publication, even when both copies are in RAM. Only a snapshot
+    // from the lane can need those buffers to publish at all. A restore
+    // lease on the previous checkpoint still prevents rolling it forward.
     if (checkpoint && checkpointPinned(active)) {
       ++failures;
       return false;
     }
-    const bool resident = cache_.stateResident(active.latestCheckpoint.kvBlock);
-    if (!keeps && resident)
-      static_cast<void>(retireCheckpoint(active));
     // The command has completed, so the state it ended at for its lane's
     // checkpoint is taken from the lane now. The replay point and the
     // head's state keep that checkpoint only beside buffers of their own;
     // refused them, each takes the checkpoint's unless a peer still holds
     // it. Then what the ledger frees for the state's claim (stateClaim).
     if (fromLane) {
+      const bool resident = cache_.stateResident(active.latestCheckpoint.kvBlock);
+      if (!keeps && resident)
+        static_cast<void>(retireCheckpoint(active));
       bool first = true;
       recycled = allocate(
                      [&] {
@@ -1679,6 +1678,17 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
     cache_.noteHead(block);
   if (!checkpoint)
     writeBehind_.published(block, objective.tokens, now, objective.tokens == headBoundary(active));
+  return true;
+}
+
+bool Engine::publishReply(Request &active, uint32_t tokens, std::shared_ptr<const CompositeState> state,
+                          bool recycled, double now) {
+  // A peer or an identical earlier turn can already hold a checkpoint here.
+  const bool fresh = !cache_.checkpointState(cache_.blockAt(active.request.id, tokens));
+  if (!publishStateBoundary(active, {.tokens = tokens, .disposable = true}, std::move(state), recycled, false, now) ||
+      !fresh)
+    return false;
+  cache_.markReply(active.latestCheckpoint);
   return true;
 }
 
@@ -2099,17 +2109,8 @@ void Engine::apply(const Pending &command, std::span<const ModelStepResult> resu
       const std::vector<LaneCapture> &reached = captures[index];
       if (result.capturedStates.size() > reached.size())
         throw std::logic_error("model returned mismatched captured states");
-      if (!result.capturedStates.empty()) {
-        // A capture at a page that holds a checkpoint already, a peer's or
-        // one an identical earlier turn kept, reuses it as it is: only a
-        // fresh publication is the reply's.
-        const bool fresh =
-            !cache_.checkpointState(cache_.blockAt(active.request.id, reached.front().tokens));
-        if (publishStateBoundary(active, {.tokens = reached.front().tokens, .disposable = true},
-                                 result.capturedStates.front(), false, false, now) &&
-            fresh)
-          cache_.markReply(active.latestCheckpoint);
-      }
+      if (!result.capturedStates.empty())
+        publishReply(active, reached.front().tokens, result.capturedStates.front(), false, now);
     }
     const uint64_t completionTokens =
         active.exactTokens.size() - active.promptTokens;
@@ -2421,6 +2422,25 @@ uint32_t Engine::promptTokensHeld(uint64_t kvTokens) noexcept {
       std::min<uint64_t>(kvTokens > rows ? kvTokens - rows : 0, std::numeric_limits<uint32_t>::max()));
 }
 
+bool Engine::saveStagedReply(Request &active) {
+  const uint64_t id = active.request.id;
+  const uint32_t at = model_.stagedReply(id);
+  if (!at || !active.lane || at > active.publishedTokens ||
+      at < uint64_t{active.promptTokens} + KvCache::pageTokens || !canBorrowPrefill(id) || checkpointPinned(active) ||
+      cache_.stateResident(cache_.blockAt(id, at)) || governor().evaluate().pressure == MemoryPressure::Critical)
+    return false;
+
+  // The model returns the lane before copying its last complete page. Try once, while its KV is still held.
+  std::shared_ptr<const CompositeState> saved;
+  static_cast<void>(allocate(
+      [&] {
+        saved = model_.finishReply(id, governor().returningLane());
+        return StateBuffers{.ok = saved != nullptr};
+      },
+      {.cls = ClaimClass::Optional, .finishingLane = true, .timing = NeedTiming::Immediate}, Refusal::SettledOnce));
+  return saved && publishReply(active, at, std::move(saved), true, active.lastTokenMilliseconds.value_or(0));
+}
+
 void Engine::finish(Request &active, EngineFinishReason reason,
                     std::span<const float> optionLogits) {
   if (reason == EngineFinishReason::Cancelled)
@@ -2439,25 +2459,22 @@ void Engine::finish(Request &active, EngineFinishReason reason,
                     active.speculation);
   if (reason != EngineFinishReason::Cancelled)
     ++counters_.completed;
-  const StateCheckpoint reply = active.rendersReplies ? active.latestCheckpoint : StateCheckpoint{};
+  const bool staged = reason != EngineFinishReason::Cancelled && saveStagedReply(active);
+  const StateCheckpoint reply = active.latestCheckpoint;
+  const uint64_t prompt = active.replayPoint.block();
   release(active);
-  // Where its prompt rendered a reply back, its reply's last state becomes
-  // ordinary, stamped after the replay point, and is written behind as it,
-  // where it lies past the block the reply shares with its prompt: on a
-  // block the reply filled whole, which a prompt renders back or leaves
-  // (Cache::superseded). One at that shared block's end, a short reply's or
-  // the last capture memory allowed, stays opportunistic: it saves its
-  // follow-up under 32 tokens of prefill and kept would cost a state's
-  // write every turn of a tool loop. Elsewhere it stays opportunistic too:
-  // kept ordinary, 11 chats' replies at a 22 GB limit left 1 cached prefix
-  // of 22, where keeping none left 18.
-  // reuseStoredState, which makes it ordinary, comes after every test: an
-  // ordinary reply state is one written behind.
-  if (reply && active.lastTokenMilliseconds &&
-      cache_.checkpointState(reply.kvBlock).publication == reply.publication &&
-      cache_.stateDepth(reply.kvBlock) >= active.promptTokens + KvCache::pageTokens &&
+  // A state in the shared page would save under 32 tokens at the cost of a write per turn.
+  if (!reply || !active.lastTokenMilliseconds || cache_.checkpointState(reply.kvBlock).publication != reply.publication)
+    return;
+  const uint32_t at = cache_.stateDepth(reply.kvBlock);
+  if (at < uint64_t{active.promptTokens} + KvCache::pageTokens) return;
+  // A staged copy without a disk tier stays opportunistic to leave the prompt available for edits.
+  if (active.rendersReplies && (!staged || cache_.persistent() || cache_.kvTierWritable()) &&
       cache_.reuseStoredState(reply.kvBlock))
-    writeBehind_.published(reply.kvBlock, cache_.stateDepth(reply.kvBlock), *active.lastTokenMilliseconds);
+    writeBehind_.published(reply.kvBlock, at, *active.lastTokenMilliseconds);
+
+  if (reason != EngineFinishReason::Cancelled && active.kvMode == KvMode::Resident && canBorrowPrefill(active.request.id))
+    idleReply_ = cache_.idleAlternative(prompt, reply.kvBlock);
 }
 
 void Engine::finishFailure(Request &active, LaneEnd end) {
