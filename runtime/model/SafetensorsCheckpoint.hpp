@@ -14,11 +14,18 @@ namespace splash::model {
 // the images read tensor data in bounded slices, without loading the MLX
 // runtime or allocating tensors. It reads no configuration: inspection checks
 // the model's config.json, the target's quantization included
-// (inspectModelRoot).
+// (inspectModelRoot). Of headers alone (SourceContents::Headers), as the
+// installer copies them before any download, its tensors' data need not lie
+// in its files, and a plan reads none of their values (holdsValues).
 class SafetensorsCheckpoint final {
 public:
-  explicit SafetensorsCheckpoint(const std::filesystem::path &directory);
+  explicit SafetensorsCheckpoint(const std::filesystem::path &directory,
+                                 SourceContents contents = SourceContents::Files);
   ~SafetensorsCheckpoint();
+  // Whether its files hold its tensors' values: the plan of a checkpoint of
+  // headers alone takes what their values decide as a start would without
+  // them, and the start that loads it reads them.
+  [[nodiscard]] bool holdsValues() const noexcept;
   [[nodiscard]] const SourceTensor *find(std::string_view name) const noexcept;
   [[nodiscard]] const SourceTensor &require(std::string_view name) const;
   // The names of its tensors that start with prefix, in order.

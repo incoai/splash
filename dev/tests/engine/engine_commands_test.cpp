@@ -1,3 +1,4 @@
+#include "EngineHarness.hpp"
 #include "EngineTestSupport.hpp"
 #include "MemoryPasses.hpp"
 #include "TestChecks.hpp"
@@ -5,11 +6,13 @@
 #include "TestExecutor.hpp"
 #include "TestKvPool.hpp"
 #include "TestRegistry.hpp"
+#include "TimingProfile.hpp"
 #include "engine/Engine.hpp"
 #include "engine/PassCommand.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -1353,6 +1356,208 @@ void testSpillPromptsTriedTogetherPrefillApart() {
           "two Spill prompts tried together prefilled together, the later one behind");
 }
 
+// An engine on the harness's clock whose prefill commands take
+// kPacedPrefillMilliseconds and decode ones kPacedDecodeMilliseconds, at a GPU
+// share of `percent` where given, serving a request that decodes on and, once
+// it decodes, a second one beside it.
+constexpr double kPacedPrefillMilliseconds = 40.0, kPacedDecodeMilliseconds = 10.0;
+// Engine.cpp's kGpuSharePauseMilliseconds: the least pause.
+constexpr double kPacedLeastPauseMilliseconds = 50.0;
+struct PacedHarness final {
+  explicit PacedHarness(std::optional<uint32_t> percent) {
+    harness.model.decodeFinishes = false;
+    harness.model.commandTimes = [](const BatchPlan &plan, std::span<const ModelBatchItem>) {
+      return test::CommandTimes{.wallMilliseconds = plan.kind == WorkKind::Prefill ? kPacedPrefillMilliseconds
+                                                                                    : kPacedDecodeMilliseconds};
+    };
+    if (percent)
+      harness.engine.setGpuShare(*percent, harness.now());
+    submit(1);
+    harness.runUntil([&] { return harness.commands().size() >= 4; }, "the first request did not decode");
+    submit(2);
+    harness.runUntil([&] { return harness.commands().size() >= 16; }, "the requests did not decode together");
+  }
+  void submit(uint64_t id) {
+    EngineRequest decoder = harness.request(id, std::vector<uint32_t>(40, uint32_t(id)));
+    decoder.maxNewTokens = 4000;
+    decoder.deadlineMilliseconds = 1e9;
+    harness.engine.submit(std::move(decoder));
+  }
+  // The time between the end of command `index - 1` and the start of command `index`.
+  [[nodiscard]] double gapBefore(size_t index) const {
+    const auto &before = harness.commands()[index - 1];
+    return harness.commands()[index].startMilliseconds - (before.startMilliseconds + before.wallMilliseconds);
+  }
+  // Runs until a command retired and the pause after it holds the next.
+  void runUntilPaused() {
+    harness.runUntil(
+        [&] {
+          const std::optional<double> wakeup = harness.engine.nextWakeupMilliseconds();
+          return !harness.engine.commandInFlight() && wakeup && *wakeup > harness.now() && *wakeup < 1e8;
+        },
+        "no pause held a command back");
+  }
+
+  test::EngineHarness harness{{.pages = 1024, .timing = &test::kM6FlashNextQ2}};
+};
+
+// Below a whole share each command, prefill or decode, of one lane or two,
+// owes a pause of its own time times 100 / share - 1: its own time at 50%, the
+// least share. The commands run back to back until they owe the least pause,
+// and then the next waits for all they owe, however long the pause before them
+// was, so that the pauses do not compound and the GPU works 50% of the time. The model's
+// commands start at the pauses' ends, so that its cost samples, from each
+// submission to its results, hold no pause; the engine's own time for each
+// command (batchCompleted's cycle) holds none either, and the pauses' sum is
+// reported apart.
+void testAGpuShareOwesEachCommandsOwnTime() {
+  PacedHarness paced(50);
+  const auto &commands = paced.harness.commands();
+  require(std::ranges::any_of(commands, [](const auto &command) { return command.lanes.size() == 2; }) &&
+              std::ranges::count_if(commands, [](const auto &command) { return command.kind == WorkKind::Prefill; }) ==
+                  2,
+          "the requests did not prefill apart and decode together");
+  double busy = 0.0, paused = 0.0, owed = 0.0, busyToLastPause = 0.0;
+  size_t pauses = 0;
+  for (size_t index = 1; index < commands.size(); ++index) {
+    busy += commands[index - 1].wallMilliseconds;
+    owed += commands[index - 1].wallMilliseconds;
+    const double gap = paced.gapBefore(index);
+    if (owed < kPacedLeastPauseMilliseconds) {
+      require(gap == 0.0, "command " + std::to_string(index) + " waited " + std::to_string(gap) +
+                              " ms, its commands owing less than the least pause");
+      continue;
+    }
+    require(std::abs(gap - owed) < 1e-9, "command " + std::to_string(index) + " waited " + std::to_string(gap) +
+                                             " ms where the commands before it owed " + std::to_string(owed));
+    paused += gap;
+    owed = 0.0;
+    busyToLastPause = busy;
+    ++pauses;
+  }
+  require(pauses >= 4 && std::abs(busyToLastPause / (busyToLastPause + paused) - 0.5) < 1e-9,
+          "the GPU did not work 50% of the time");
+  require(std::abs(paced.harness.engine.snapshot().pausedMilliseconds - paused) < 1e-9 &&
+              paced.harness.engine.snapshot().gpuSharePercent == 50,
+          "the pauses' time or the share was reported otherwise");
+  const std::vector<std::pair<WorkKind, double>> &cycles = paced.harness.events.cycles;
+  for (size_t index = 0; index < cycles.size(); ++index)
+    require(cycles[index].second == commands[index].wallMilliseconds,
+            "the engine's time for command " + std::to_string(index) + " held its pause");
+}
+
+// A pause the loop ends late leaves its lateness to the commands after it, at
+// most a whole least pause: the next pause is that much shorter, so that the
+// GPU still works the share of the time.
+void testALatePauseLeavesItsLatenessAsCredit() {
+  for (const double late : {7.0, 400.0}) {
+    PacedHarness paced(50);
+    test::EngineHarness &harness = paced.harness;
+    paced.runUntilPaused();
+    harness.advanceTo(*harness.engine.nextWakeupMilliseconds() + late);
+    const size_t resumed = harness.commands().size();
+    paced.runUntilPaused();
+    const auto &commands = harness.commands();
+    double owed = 0.0;
+    for (size_t index = resumed; index < commands.size(); ++index)
+      owed += commands[index].wallMilliseconds;
+    const double credit = std::min(late, kPacedLeastPauseMilliseconds);
+    require(std::abs(*harness.engine.nextWakeupMilliseconds() - harness.now() - (owed - credit)) < 1e-9,
+            "a pause " + std::to_string(late) + " ms late was not followed by one " + std::to_string(credit) +
+                " ms shorter");
+  }
+}
+
+// An engine with nothing to do pays what its commands owed as it idles: a
+// request that comes at once waits for the rest, one that comes later waits
+// for nothing, and idleness earns no credit, so that the pause after a
+// request is all its commands owe. At 75% a one-token request's two commands
+// of 40 ms owe 26.7 ms, less than the least pause.
+void testAnIdleEnginePaysWhatItsCommandsOwed() {
+  test::EngineHarness harness{{.pages = 1024, .timing = &test::kM6FlashNextQ2}};
+  harness.model.commandTimes = [](const BatchPlan &, std::span<const ModelBatchItem>) {
+    return test::CommandTimes{.wallMilliseconds = kPacedPrefillMilliseconds};
+  };
+  harness.engine.setGpuShare(75, harness.now());
+  const auto &commands = harness.commands();
+  // Serves request `id`, ticks once with nothing to do, as the native loop
+  // does before the next request comes, and returns its first command's
+  // index.
+  const auto serve = [&](uint64_t id) {
+    const size_t first = commands.size();
+    harness.engine.submit(harness.request(id, std::vector<uint32_t>(40, uint32_t(id))));
+    harness.runUntil(
+        [&] { return harness.events.completedCount == id && !harness.engine.commandInFlight(); },
+        "the request did not complete");
+    require(!harness.tick(), "an engine with nothing to do made progress");
+    double owed = 0.0;
+    for (size_t index = first; index < commands.size(); ++index)
+      owed += commands[index].wallMilliseconds / 3.0;
+    require(owed < kPacedLeastPauseMilliseconds && commands.size() > first,
+            "a one-token request's commands owed a whole pause");
+    return first;
+  };
+  const auto retiredBefore = [&](size_t index) {
+    return commands[index - 1].startMilliseconds + commands[index - 1].wallMilliseconds;
+  };
+  const auto owedBefore = [&](size_t from, size_t to) {
+    double owed = 0.0;
+    for (size_t index = from; index < to; ++index)
+      owed += commands[index].wallMilliseconds / 3.0;
+    return owed;
+  };
+  const size_t first = serve(1);
+  const size_t second = serve(2);
+  require(std::abs(commands[second].startMilliseconds - (retiredBefore(second) + owedBefore(first, second))) < 1e-9,
+          "a request that came as the engine idled did not wait for what its commands owed");
+  harness.advanceTo(harness.now() + 500.0);
+  const double later = harness.now();
+  const size_t third = serve(3);
+  require(commands[third].startMilliseconds == later, "a request that came after the debt was paid waited");
+  const std::optional<double> wakeup = harness.engine.nextWakeupMilliseconds();
+  require(wakeup && std::abs(*wakeup - harness.now() - owedBefore(third, commands.size())) < 1e-9,
+          "idleness left credit: the pause after the third request was not all its commands owed");
+}
+
+// At a whole share, as before any is set, nothing waits: each command starts
+// as the one before it ends, and no pause is counted.
+void testAWholeGpuShareNeverWaits() {
+  for (const std::optional<uint32_t> percent : {std::optional<uint32_t>(), std::optional<uint32_t>(100)}) {
+    PacedHarness paced(percent);
+    for (size_t index = 1; index < paced.harness.commands().size(); ++index)
+      require(paced.gapBefore(index) == 0.0, "a command waited at a whole share");
+    require(paced.harness.engine.snapshot().pausedMilliseconds == 0.0 &&
+                paced.harness.engine.snapshot().gpuSharePercent == 100,
+            "a pause was counted at a whole share");
+  }
+}
+
+// A change of the share ends the pause in effect, which the share before set,
+// and counts the time it held: the next command starts at once at a whole
+// share. The share in effect set again changes nothing. A share outside 50 to
+// 100 percent is refused.
+void testAGpuShareChangeEndsThePause() {
+  PacedHarness paced(50);
+  test::EngineHarness &harness = paced.harness;
+  paced.runUntilPaused();
+  const size_t retired = harness.commands().size();
+  const double until = *harness.engine.nextWakeupMilliseconds();
+  harness.engine.setGpuShare(50, harness.now());
+  require(harness.engine.nextWakeupMilliseconds() == until && !harness.tick() && harness.commands().size() == retired,
+          "the share in effect set again ended its pause");
+  const double paused = harness.engine.snapshot().pausedMilliseconds;
+  harness.advanceTo(harness.now() + 3.0);
+  harness.engine.setGpuShare(100, harness.now());
+  require(harness.engine.snapshot().pausedMilliseconds == paused + 3.0,
+          "the pause a change ended was not counted until the change");
+  require(harness.tick() && harness.commands().size() == retired + 1 &&
+              harness.commands().back().startMilliseconds == harness.now(),
+          "the next command waited out the pause a share before the change set");
+  for (const uint32_t percent : {49U, 10U, 101U, 0U})
+    test::rejects([&] { harness.engine.setGpuShare(percent, harness.now()); },
+                  "the GPU share must be from 50 to 100 percent", "a GPU share outside 50 to 100 percent was taken");
+}
+
 } // namespace
 
 std::span<const test::TestCase> commandsTests() {
@@ -1396,6 +1601,11 @@ std::span<const test::TestCase> commandsTests() {
       {"testAPreemptingStartWaitsUntilItLeads", testAPreemptingStartWaitsUntilItLeads},
       {"testPreemptingStartsAreJudgedTogether", testPreemptingStartsAreJudgedTogether},
       {"testSpillPromptsTriedTogetherPrefillApart", testSpillPromptsTriedTogetherPrefillApart},
+      {"testAGpuShareOwesEachCommandsOwnTime", testAGpuShareOwesEachCommandsOwnTime},
+      {"testALatePauseLeavesItsLatenessAsCredit", testALatePauseLeavesItsLatenessAsCredit},
+      {"testAnIdleEnginePaysWhatItsCommandsOwed", testAnIdleEnginePaysWhatItsCommandsOwed},
+      {"testAWholeGpuShareNeverWaits", testAWholeGpuShareNeverWaits},
+      {"testAGpuShareChangeEndsThePause", testAGpuShareChangeEndsThePause},
   };
   return kTests;
 }

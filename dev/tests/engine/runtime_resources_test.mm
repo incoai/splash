@@ -276,6 +276,66 @@ void testAToolsStoreIsItsSize(const RuntimeResourcesConfig &config) {
               " of its " + std::to_string(store.capBytes));
 }
 
+// A tool that plans its streamed parts (decode-profile, teacher-logits:
+// tools::planStreamedParts) with `config`'s --expert-memory and --ple-memory
+// holds what splash serve's start of `config` holds without an SSD cache,
+// under its --max-memory: each part loaded whole where the start loads it
+// so, and otherwise streamed through the start's store, the routed experts'
+// of its cap, all of it its floor from the load on. Returns the start.
+StreamedStart requireAToolsStoresAreTheStarts(const RuntimeResourcesConfig &config, const std::string &budget) {
+  const StreamedStart start = startStreamed(config);
+  metal::MetalBackend backend(config.metallibPath.string());
+  const ops::ExecutionPlans operators(backend.capabilities(),
+                                      config.int8Activations.value_or(config.model.activations()));
+  model::ModelLoadOptions options{.readers = std::make_shared<model::SsdReaders>(model::kSsdReaders),
+                                  .weights = config.weights};
+  tools::planStreamedParts(backend, config.modelRoot, config.model, operators, config.kvFormat, config.stateFormat,
+                           config.lanes, config.maximumMemoryBytes, {config.expertMemory, config.pleMemory}, options);
+  const model::LoadedModel loaded = model::loadModel(backend, config.modelRoot, config.model, options);
+  const model::ExpertStore *experts = loaded.expertStore();
+  const uint64_t table = loaded.streamedTable() ? loaded.streamedTable()->committedBytes() : 0;
+  require((experts != nullptr) == start.experts.has_value() && table == start.table &&
+              (!experts || (experts->stats().capBytes == start.experts->capBytes &&
+                            experts->stats().floorBytes == experts->stats().capBytes)),
+          config.buildId + " under " + budget + ": a tool that plans its stores streamed " +
+              (experts ? std::to_string(experts->stats().capBytes) : std::string("no")) + " bytes of experts and " +
+              std::to_string(table) + " of its table, where the start streams " +
+              (start.experts ? std::to_string(start.experts->capBytes) : std::string("no")) + " and " +
+              std::to_string(start.table));
+  return start;
+}
+
+// The MoE model's routed experts load whole under a roomy budget and stream
+// under budgets a byte short of every expert beside the floors and the KV
+// kept resident, and short of that by the arenas too; Flash-Next's table
+// loads whole under a roomy budget and streams under one short of half of it
+// above its smallest, and loads whole under --ple-memory off: in each, a
+// tool that plans its stores loads what the start does, at serve's default,
+// auto, for each part, and off.
+void testAToolsStoresAreTheStarts(RuntimeResourcesConfig moe, const char *metallibPath) {
+  const StreamedStart whole = requireAToolsStoresAreTheStarts(moe, "no limit");
+  require(!whole.experts, "the MoE model's experts did not load whole under a roomy budget");
+  const uint64_t holdsEvery = whole.minimumRequired + residentAllowanceBytes(moe);
+  for (const uint64_t limit : {holdsEvery - 1, holdsEvery - whole.arenaBytes - 1}) {
+    moe.maximumMemoryBytes = limit;
+    require(requireAToolsStoresAreTheStarts(moe, std::to_string(limit) + " bytes").experts.has_value(),
+            "the MoE model's experts did not stream under a budget short of them");
+  }
+  const test::TemporaryDirectory root("splash-tool-table");
+  RuntimeResourcesConfig flash = flashNextConfig(metallibPath, root.path(), 491'520);
+  const model::StreamableWeights weights =
+      model::streamableWeights(flash.modelRoot, flash.model, {.streamExperts = true, .streamTable = true});
+  const StreamedStart roomy = requireAToolsStoresAreTheStarts(flash, "no limit");
+  require(!roomy.table, "Flash-Next's table did not load whole under a roomy budget");
+  flash.maximumMemoryBytes = roomy.minimumRequired + residentAllowanceBytes(flash) -
+                             (weights.tableBytes - weights.tableMinimumBytes) / 2;
+  require(requireAToolsStoresAreTheStarts(flash, std::to_string(flash.maximumMemoryBytes) + " bytes").table != 0,
+          "Flash-Next's table did not stream under a budget short of it");
+  flash.pleMemory = {StreamedSetting::Mode::Off, 0};
+  flash.maximumMemoryBytes = 0;
+  require(!requireAToolsStoresAreTheStarts(flash, "--ple-memory off").table, "--ple-memory off streamed the table");
+}
+
 // --expert-memory auto loads a MoE target's routed experts where the plan
 // holds them, and otherwise streams them through a store of all that the
 // first 64K tokens of KV leave: in one load either way, as the plan, its
@@ -2039,7 +2099,10 @@ void testThePlanCountsEveryBuffer(const char *metallibPath) {
 // 160K plans the arenas with it from the first, as the stores the plan sizes
 // for it leave the KV of that context alone, where an automatic context's
 // plan takes it in, and an automatic context that reaches 128K without the
-// scratch but not with it serves 128K without it.
+// scratch but not with it serves 128K without it, bound by memory, not the
+// window. A relaunch of
+// --max-context 160K whose budget now holds less than 128K gives it back:
+// its decode arena is a start of 128K's at that budget.
 void testShardedSelectionOnlyWhereTheContextReachesIt(const char *metallibPath) {
   const test::TemporaryDirectory root("splash-sharded-selection");
   RuntimeResourcesConfig config = flashNextConfig(metallibPath, root.path());
@@ -2047,6 +2110,7 @@ void testShardedSelectionOnlyWhereTheContextReachesIt(const char *metallibPath) 
     uint64_t planned = 0, allocated = 0, taken = 0;
     uint32_t context = 0;
     bool sharded = false;
+    ContextBounds bounds;
   };
   // A start asked for `maxContext` (zero: automatic), with its runtime
   // where `runtime`.
@@ -2056,7 +2120,7 @@ void testShardedSelectionOnlyWhereTheContextReachesIt(const char *metallibPath) 
     const EngineMemoryPlan &plan = resources->memoryPlan();
     const model::ModelMemoryPlan &arenas = plan.model().footprint.runtime;
     Started started{plan.breakdown().sharedDecodeBytes, 0, arenas.shardedSelectionBytes, plan.maximumContextTokens(),
-                    arenas.shardedSelection};
+                    arenas.shardedSelection, plan.breakdown().contextBounds};
     if (!runtime)
       return started;
     std::unique_ptr<model::RuntimeModel> model;
@@ -2075,9 +2139,8 @@ void testShardedSelectionOnlyWhereTheContextReachesIt(const char *metallibPath) 
               std::to_string(past.allocated - below.allocated) + " allocated)");
   require(automatic.context > 131'072 && automatic.sharded,
           "an automatic context past 128K tokens did not hold sharded selection's scratch");
-  require(!past.taken && automatic.taken == 8'404'992,
-          "--max-context 160K did not plan the arenas with sharded selection's scratch from the first, or an "
-          "automatic context's plan did not take it in");
+  require(past.taken == 8'404'992 && automatic.taken == 8'404'992,
+          "the plan of --max-context 160K or of an automatic context did not count sharded selection's scratch");
   // The least budget a start needs, and a budget whose KV holds about 50K
   // tokens beside the floors (4,416 B a token), its parts streaming.
   const uint64_t least = startStreamed(config).minimumRequired;
@@ -2085,6 +2148,14 @@ void testShardedSelectionOnlyWhereTheContextReachesIt(const char *metallibPath) 
   const Started tight = start(0, false);
   require(tight.context <= 131'072 && !tight.sharded,
           "an automatic context of " + std::to_string(tight.context) + " tokens held sharded selection's scratch");
+  config.relaunchContext = 163'840;
+  const Started relaunched = start(163'840, false);
+  config.relaunchContext = 0;
+  const Started at128 = start(131'072, false);
+  require(!relaunched.sharded && relaunched.context <= 131'072 && relaunched.planned == at128.planned,
+          "a relaunch of --max-context 160K whose budget holds " + std::to_string(relaunched.context) +
+              " tokens kept sharded selection's scratch: its decode arena " +
+              std::to_string(relaunched.planned - at128.planned) + " bytes past a start of 128K's");
   // Halving, to a MiB, from it to 2 GiB above the least budget for the least
   // budget whose automatic context holds the scratch: a MiB less, the plan
   // without it reaches 128K and the one with it does not, and the start
@@ -2101,6 +2172,10 @@ void testShardedSelectionOnlyWhereTheContextReachesIt(const char *metallibPath) 
   require(!capped.sharded && capped.context == 131'072,
           "an automatic context that reaches 128K tokens without sharded selection's scratch but not with it "
           "served " + std::to_string(capped.context) + " tokens" + (capped.sharded ? " with it" : ""));
+  require(capped.bounds.bound() == "memory" && capped.bounds.window == automatic.bounds.window,
+          "the context capped at 128K for the scratch memory lacks was bound by " +
+              std::string(capped.bounds.bound()) + ", window " + std::to_string(capped.bounds.window) + " of " +
+              std::to_string(automatic.bounds.window));
 }
 
 // The decode arena holds a step of four lanes of a verify block's 16 rows,
@@ -2228,6 +2303,89 @@ std::unique_ptr<model::Runtime> runtimeOf(RuntimeResources &resources) {
               [&] { runtime = std::make_unique<model::Runtime>(resources.modelContext()); })),
           "a runtime's arenas were refused");
   return runtime;
+}
+
+// A borrowed decode capture is private until its lane ends. Restore the
+// independent copy and compare its continuation with an ordinary capture.
+void testABorrowedReplyRestoresLikeAnOrdinaryCapture(const char *metallibPath) {
+  const test::TemporaryDirectory root("splash-borrowed-reply");
+  const auto config = loadableConfig(metallibPath, root.path(), "borrowed-reply-test");
+  const auto resources = RuntimeResources::create(config, 0);
+  auto runtime = runtimeOf(*resources);
+  auto &governor = resources->memoryGovernor();
+  const KvPool::RunwayHold runway(resources->kvPool());
+  const test::ClaimScope claim(governor, ClaimClass::Optional);
+  constexpr uint32_t page = kv::kPageTokens, first = page - 1;
+  const std::vector<uint32_t> prompt(first, 7);
+  const std::vector<uint32_t> pages{0, 1, 2, 3};
+  const auto run = [&](bool borrow, bool cancel = false) -> std::vector<uint32_t> {
+    constexpr uint64_t id = 739;
+    runtime->beginColdRequest({.id = id, .prompt = prompt, .maxNewTokens = 96}, 0);
+    ModelBatchItem chunk{.requestId = id, .tokenCount = first, .pageTable = pages, .pageTableRevision = 1};
+    chunk.inputTokens = prompt;
+    const auto prefill = runtime->prefill({.kind = WorkKind::Prefill, .items = {{id, first}}}, std::span(&chunk, 1));
+    require(prefill.size() == 1 && prefill.front().failure.empty(), "reply prefill failed");
+    const auto before = resources->backend().refreshMemoryStats().allocatedBytes;
+    std::shared_ptr<const CompositeState> state;
+    std::vector<uint32_t> continuation = prompt;
+    constexpr uint32_t boundary = 2 * page;
+    for (unsigned cycle = 0; continuation.size() < boundary; ++cycle) {
+      require(cycle < boundary, "the reply never reached its second page");
+      const uint32_t position = static_cast<uint32_t>(continuation.size());
+      ModelBatchItem item{.requestId = id, .logicalPosition = position, .pageTable = pages, .pageTableRevision = 1};
+      const uint32_t target = position < page ? page : boundary;
+      if (target - position <= model::ExecutionLimits::targetVerifyRows) {
+        metal::AllocationFailure refusal = metal::AllocationFailure::None;
+        item.stateCaptures.push_back({target, borrow ? runtime->borrowReply(id) : runtime->reserveState(id, target, refusal)});
+        require(item.stateCaptures.front().reservation != nullptr, "no room for a reply capture");
+      }
+      auto result = runtime->decode({.kind = WorkKind::Decode, .items = {{id, 0}}}, std::span(&item, 1));
+      require(result.size() == 1 && result.front().failure.empty() && !result.front().outputTokens.empty() &&
+                  !result.front().outputTokensWithoutKv, "reply capture failed");
+      const auto &tokens = result.front().outputTokens;
+      continuation.insert(continuation.end(), tokens.begin(), tokens.end());
+      if (borrow) {
+        require(runtime->stagedReply(id) == (continuation.size() >= boundary ? boundary : page) &&
+                    result.front().capturedStates.empty(), "a temporary capture escaped or was overwritten");
+        if (cancel) {
+          // The ticket has drained, but the caller dropped the reply.
+          runtime->end(id);
+          require(!runtime->stagedReply(id), "a cancelled reply outlived its lane");
+          return {};
+        }
+      } else if (!result.front().capturedStates.empty()) {
+        state = result.front().capturedStates.front();
+      }
+    }
+    if (borrow) {
+      const test::ClaimScope ending(governor, {.cls = ClaimClass::Optional, .finishingLane = true,
+                                               .timing = NeedTiming::Immediate});
+      state = runtime->finishReply(id, governor.returningLane());
+      require(resources->backend().refreshMemoryStats().allocatedBytes <= before,
+              "a borrowed capture grew past its lane's charge");
+    }
+    runtime->end(id);
+    require(state && !runtime->stagedReply(id), "no independent reply state");
+    continuation.resize(boundary);
+    continuation.resize(boundary + 8, 5);
+    runtime->beginColdRequest({.id = id, .prompt = continuation, .maxNewTokens = 16}, 0);
+    require(!runtime->beginRestore(id, boundary, state, true, {}), "a resident reply required a disk restore");
+    runtime->setDraftContextPlan(id, planDraftContext(boundary, boundary + 8, {}));
+    ModelBatchItem suffix{.requestId = id, .logicalPosition = boundary, .tokenCount = 8,
+                          .pageTable = pages, .pageTableRevision = 1};
+    suffix.inputTokens = std::span(continuation).subspan(boundary);
+    const auto resumed = runtime->prefill({.kind = WorkKind::Prefill, .items = {{id, 8}}}, std::span(&suffix, 1));
+    require(resumed.size() == 1 && resumed.front().failure.empty(), "a restored reply lost its context");
+    ModelBatchItem step{.requestId = id, .logicalPosition = boundary + 8, .pageTable = pages, .pageTableRevision = 1};
+    auto result = runtime->decode({.kind = WorkKind::Decode, .items = {{id, 0}}}, std::span(&step, 1));
+    runtime->end(id);
+    require(result.size() == 1 && result.front().failure.empty() && !result.front().outputTokens.empty(),
+            "a restored reply failed to decode");
+    return result.front().outputTokens;
+  };
+  static_cast<void>(run(true, true));
+  const auto borrowed = run(true);
+  require(run(false) == borrowed, "the borrowed reply changed the continuation");
 }
 
 // The plan counts every buffer of a start whose KV spills too
@@ -2598,6 +2756,7 @@ int main(int argc, char **argv) {
       testALongRequestAfterTheWarmupsCreatesNothing(argv[1]);
       testAReplyCaptureAfterTheWarmupsCreatesNothing(argv[1]);
       testADecodeCapturePastItsCycleWaits(argv[1]);
+      testABorrowedReplyRestoresLikeAnOrdinaryCapture(argv[1]);
       testWriteBudgetOnlyWhenSet(argv[1]);
       testStaleCachesGoAtEveryStart(argv[1]);
       testActivationsKeepCachesApart(argv[1]);
@@ -2626,6 +2785,7 @@ int main(int argc, char **argv) {
         const RuntimeResourcesConfig moe = moeConfig(argv[1], root.path());
         testStreamableWeightsAreWhatLoads(moe);
         testAToolsStoreIsItsSize(moe);
+        testAToolsStoresAreTheStarts(moe, argv[1]);
         testAutomaticExpertMemory(moe);
         testVerifyRows(argv[1], moe);
         testStreamedRuntimeBoundary(moe);

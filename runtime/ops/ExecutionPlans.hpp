@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ops/DraftAttention.hpp"
+#include "ops/GDN.hpp"
 #include "ops/KernelSelection.hpp"
 #include "ops/Linear.hpp"
 #include "ops/MoE.hpp"
@@ -20,13 +21,15 @@ namespace splash::ops {
 // The kernels outside the projections and MoE blocks whose choice a decode
 // step's rows move, where a target's layers run them
 // (ExecutionPlans::decodeRowClasses): message gates (MessageGate::groupRows),
-// block residual mixes (BlockResidualMix::rowKernels) and relative
-// attention's decode tile (RelativeAttention::decodeTileRows), which its
-// rows and lanes move both, as its layout states them.
+// block residual mixes (BlockResidualMix::rowKernels), relative attention's
+// decode tile (RelativeAttention::decodeTileRows), which its rows and lanes
+// move both, and hyper-connection mix norms (HyperConnection::normGroupRows),
+// as its layout states them.
 struct DecodeRowKernels final {
   bool messageGates = false;
   bool blockResidualMixes = false;
   bool relativeAttention = false;
+  bool hyperNorms = false;
 };
 
 // The device's plans of every operator a model runs, at the runtime's
@@ -68,15 +71,19 @@ public:
   // kernel no class before them and no chunk of the most rows runs, in each
   // of `relativeAttention`'s variants over `kvLayout`'s pages, where they
   // name those of a target whose layers attend through it (its layout's,
-  // model::QwenHybridLayout::relativeAttention; ExecutionPlans.cpp); but not
-  // a class the most rows start, whose chunk is warmup's of the most rows.
+  // model::QwenHybridLayout::relativeAttention; ExecutionPlans.cpp), and
+  // with `hyperNorms`, a hyper-connected target's, each kernel of its mix
+  // norms (HyperConnection::normGroupRows); but not a class the most rows
+  // start, whose chunk is warmup's of the most rows.
   // Startup warmup runs a chunk of each and one of the most rows;
   // kernel-selection checks that they select every projection and float
-  // tile, MoE expert passes and router tile a chunk of any rows selects, and
-  // the kernels its prefill attention runs after each history it plans.
+  // tile, MoE expert passes and router tile and hyper-connection mix norm a
+  // chunk of any rows selects, and the kernels its prefill attention runs
+  // after each history it plans.
   [[nodiscard]] std::vector<uint32_t>
   prefillRowClasses(std::optional<std::pair<MoeShape, uint32_t>> moe,
-                    std::span<const RelativeAttentionVariant> relativeAttention = {}, kv::Layout kvLayout = {}) const;
+                    std::span<const RelativeAttentionVariant> relativeAttention = {}, kv::Layout kvLayout = {},
+                    bool hyperNorms = false) const;
   // The fewest rows of each class of decode step of up to `mostRows` rows,
   // at most a verify block a lane, whose kernels it picks by its rows: its
   // projections' tile and staged height, as prefillRowClasses walks them, a
@@ -85,9 +92,10 @@ public:
   // (MoePlan::narrow) where `moe` names its blocks' shape and router format,
   // and the kernels `kernels` says its layers run that follow its rows: its
   // message gates' group of rows (MessageGate::groupRows), its block
-  // residual mixes' launch (BlockResidualMix::rowKernels) and its relative
+  // residual mixes' launch (BlockResidualMix::rowKernels), its relative
   // attention's tile (RelativeAttention::decodeTileRows of the step at the
-  // wide cap, whose classes hold one tile at the narrow cap too).
+  // wide cap, whose classes hold one tile at the narrow cap too) and its
+  // hyper-connection mix norms' kernel (HyperConnection::normGroupRows).
   // A decode step's paged attention and GDN kernels follow its lane cap, not
   // its rows; its norms and heads follow its projections' plans. The choice
   // of a cycle's rows prices a class by a step of its last rows
@@ -111,6 +119,12 @@ public:
   // The shards of each proposal row's top-16 in a draft step of `lanes`
   // lanes (DraftSelector::shards).
   [[nodiscard]] uint32_t draftSelectorShards(uint32_t lanes) const;
+  // The simdgroups of each threadgroup of a decode step's GDN over `lanes`
+  // lanes (GDN::decodeSimdgroups).
+  [[nodiscard]] uint32_t gdnDecodeSimdgroups(const GdnShape &shape, uint32_t lanes) const;
+  // The rows each threadgroup of a hyper-connection mix norm of `rows` rows
+  // takes (HyperConnection::normGroupRows).
+  [[nodiscard]] uint32_t hyperNormGroupRows(uint32_t rows) const;
   // The plan of `rows` rows of `step`'s work through a MoE target's blocks,
   // whose routers are in `routerFormat` (moeRouterFormat).
   [[nodiscard]] MoePlan moe(MoeShape shape, uint32_t routerFormat, uint32_t rows,

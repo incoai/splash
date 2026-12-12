@@ -253,19 +253,22 @@ def selection_link(
     return models / f"{repo_id}{serve_options.VARIANT_SEPARATOR}{variant}"
 
 
-def local_selection_link(models: Path, target, draft, mmproj, language_only) -> Path:
+def local_selection_link(
+    models: Path, target, draft, mmproj, language_only, lora=None
+) -> Path:
     """The selection link of a model prepared from local files (local.py):
     .selections/<hash of its paths and options>, apart from every Hub
-    selection's, whose hashed form is a list."""
-    return _hashed_link(
-        models,
-        {
-            "target": str(target),
-            "draft": draft and str(draft),
-            "mmproj": mmproj and str(mmproj),
-            "language_only": language_only,
-        },
-    )
+    selection's, whose hashed form is a list. A selection without a LoRA
+    adapter hashes as it did before selections had one."""
+    selection = {
+        "target": str(target),
+        "draft": draft and str(draft),
+        "mmproj": mmproj and str(mmproj),
+        "language_only": language_only,
+    }
+    if lora:
+        selection["lora"] = str(lora)
+    return _hashed_link(models, selection)
 
 
 def _hashed_link(models: Path, selection) -> Path:
@@ -432,9 +435,9 @@ def parse_args(argv=None):
     parser.add_argument("--models", type=Path, default=MODELS)
     parser.add_argument(
         "--model",
-        required=True,
         type=serve_options.parse_model_id,
-        help="Hugging Face repository ID (owner/repo[:variant])",
+        help="Hugging Face repository ID (owner/repo[:variant]); prepare "
+        "--loop-adapter alone takes none",
     )
     parser.add_argument("--revision", help="optional upstream branch, tag or commit")
     parser.add_argument(
@@ -452,10 +455,25 @@ def parse_args(argv=None):
         help="skip vision preparation and loading",
     )
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("prepare").add_argument(
+    component = commands.add_parser(
+        "component", help="fetch a PEFT LoRA or DFlash2 draft into the Hub cache"
+    )
+    component.add_argument("--kind", required=True, choices=("lora", "draft"))
+    component.add_argument("--repo", required=True, metavar="OWNER/REPO[:LORA_FOLDER]")
+    prepare = commands.add_parser("prepare")
+    prepare.add_argument(
         "--json-progress",
         action="store_true",
         help="also report download progress as JSON lines on stdout",
+    )
+    prepare.add_argument(
+        "--loop-adapter",
+        type=serve_options.parse_loop_adapter,
+        metavar="FOLDER",
+        help="also fetch this loop adapter, a Hub repository's folder as "
+        "OWNER/REPO:FOLDER, into the Hub cache, for starts without the Hub "
+        "(--offline) to serve; one the cache holds is taken as it is, without "
+        "the Hub, and a local folder as it is",
     )
     commands.add_parser("verify").add_argument("--full", action="store_true")
     commands.add_parser("link", help="print the selection link")
@@ -464,6 +482,26 @@ def parse_args(argv=None):
         help="remove the model's installations and the Hub cache files no other uses",
     )
     args = parser.parse_args(argv)
+    if args.command == "component":
+        if args.model is not None:
+            parser.error("component takes --repo, not --model")
+    elif args.model is None and getattr(args, "loop_adapter", None) is None:
+        parser.error("the following arguments are required: --model")
+    if args.model is None:
+        # A component or loop adapter alone takes no target options.
+        given = [
+            option
+            for option, value in (
+                ("--revision", args.revision),
+                ("--draft-model", args.draft_model),
+                ("--draft-revision", args.draft_revision),
+                ("--language-only", args.language_only),
+            )
+            if value
+        ]
+        if given:
+            need = "needs" if len(given) == 1 else "need"
+            parser.error(f"{' and '.join(given)} {need} --model")
     if args.draft_revision is not None and local_draft(args.draft_model):
         parser.error(DRAFT_REVISION_OF_A_DIRECTORY)
     return args
@@ -483,14 +521,17 @@ def local_draft(draft_model) -> bool:
 
 def main(argv=None):
     args = parse_args(argv)
-    selection = Selection.of(
-        args.models,
-        args.model,
-        revision=args.revision,
-        language_only=args.language_only,
-        draft_model=args.draft_model,
-        draft_revision=args.draft_revision,
-    )
+    # None for component or prepare --loop-adapter alone.
+    selection = None
+    if args.model is not None:
+        selection = Selection.of(
+            args.models,
+            args.model,
+            revision=args.revision,
+            language_only=args.language_only,
+            draft_model=args.draft_model,
+            draft_revision=args.draft_revision,
+        )
     if args.command == "link":
         print(selection.link)
         return 0
@@ -499,11 +540,30 @@ def main(argv=None):
 
     try:
         take_stop_signals()
-        if args.command == "prepare":
+        if args.command == "component":
+            from . import components
+
+            hub.report_json_progress()
+            path = components.fetch(args.kind, args.repo, args.models)
+            print(
+                json.dumps(
+                    {
+                        "event": "component",
+                        "kind": args.kind,
+                        "repo": args.repo,
+                        "path": str(path),
+                    }
+                ),
+                flush=True,
+            )
+        elif args.command == "prepare":
             if args.json_progress:
                 hub.report_json_progress()
-            outcome = upstream.prepare(selection)
-            if args.json_progress:
+            if selection is not None:
+                outcome = upstream.prepare(selection)
+            if args.loop_adapter is not None:
+                hub.loop_adapter_folder(args.loop_adapter, cached=True)
+            if args.json_progress and selection is not None:
                 # What it did, last, which the app words.
                 print(json.dumps({"event": "prepared", "outcome": outcome}), flush=True)
         elif args.command == "remove":
@@ -525,7 +585,7 @@ def main(argv=None):
                 f"({'full' if args.full else 'quick'})."
             )
     except (ModelError, OSError) as error:
-        if args.command in ("prepare", "remove"):
+        if args.command in ("prepare", "remove", "component"):
             # The app and the launcher word the failure by it, beside any
             # progress and messages.
             # An OSError of the installer's own, as a disk that fills while

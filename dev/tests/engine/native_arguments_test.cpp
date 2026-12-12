@@ -4,6 +4,8 @@
 #include "TestChecks.hpp"
 #include "TestFiles.hpp"
 #include "engine/NativeArguments.hpp"
+#include "model/ModelFactory.hpp"
+#include "model/WeightSource.hpp"
 
 #include <cstdlib>
 #include <filesystem>
@@ -146,6 +148,8 @@ void testServerCommandLines(const char *path) {
          read.maxCacheDisk = {.bytes = 5 * kGiB};
          read.decodeShare = 0.0;
        }},
+      {"gpu_share", [](NativeArguments &read) { read.gpuSharePercent = 60; }},
+      {"gpu_share_default", [](NativeArguments &read) { read.gpuSharePercent = 100; }},
       {"image_patches", [](NativeArguments &read) { read.maxImagePatches = 4096; }},
       {"image_patches_rounded",
        [](NativeArguments &read) { read.maxImagePatches = 3904; }},
@@ -195,8 +199,9 @@ void testServerCommandLines(const char *path) {
        }},
       {"ple_memory", [](NativeArguments &read) { read.pleMemory = {StreamedSetting::Mode::Size, 2 * kGiB}; }},
       {"ple_memory_off", [](NativeArguments &read) { read.pleMemory = {StreamedSetting::Mode::Off, 0}; }},
-      {"ple_file_cache", [](NativeArguments &read) { read.pleFileCache = true; }},
-      {"ple_file_cache_default", [](NativeArguments &read) { read.pleFileCache = false; }},
+      {"ple_file_cache", [](NativeArguments &read) { read.pleFileCache = model::TableFileCache::On; }},
+      {"ple_file_cache_off", [](NativeArguments &read) { read.pleFileCache = model::TableFileCache::Off; }},
+      {"ple_file_cache_default", [](NativeArguments &read) { read.pleFileCache = model::TableFileCache::Auto; }},
       {"expert_memory",
        [](NativeArguments &read) { read.expertMemory = {StreamedSetting::Mode::Size, 16 * kGiB}; }},
       {"expert_memory_off", [](NativeArguments &read) { read.expertMemory = {StreamedSetting::Mode::Off, 0}; }},
@@ -218,7 +223,7 @@ void testServerCommandLines(const char *path) {
            read.persistentCache == meant.persistentCache && read.cacheRoot == meant.cacheRoot &&
            read.kvFormat == meant.kvFormat && read.stateFormat == meant.stateFormat &&
            read.exactCachedStates == meant.exactCachedStates &&
-           read.decodeShare == meant.decodeShare &&
+           read.decodeShare == meant.decodeShare && read.gpuSharePercent == meant.gpuSharePercent &&
            read.maxImagePatches == meant.maxImagePatches &&
            read.idleReleaseSeconds == meant.idleReleaseSeconds &&
            read.preventIdleSleep == meant.preventIdleSleep &&
@@ -272,6 +277,29 @@ void testVerifyRows() {
           "--verify-rows auto was not the engine's rule");
 }
 
+// --ple-file-cache is auto unless given, the engine's as the server's: an
+// MLX checkpoint's table reads through the file cache on a Mac of 48 GiB or
+// more, and a GGUF's table, or any table on a smaller Mac, as off
+// (model::tableFileCacheOf). The Mac's memory is given, not read.
+void testPleFileCacheDefault() {
+  const ModelDirectory model;
+  constexpr uint64_t kGiB = uint64_t{1} << 30;
+  using enum model::TableFileCache;
+  const model::TableFileCache asked = parse(model, {"auto", "auto"}).pleFileCache;
+  require(asked == Auto && engine::RuntimeResourcesConfig{}.pleFileCache == Auto &&
+              model::ModelLoadOptions{}.tableFileCache == Auto,
+          "--ple-file-cache is not auto unless given");
+  for (const uint64_t memory : {48 * kGiB, 64 * kGiB, 128 * kGiB})
+    require(model::tableFileCacheOf(asked, true, memory) == Auto,
+            "by default an MLX table read uncached on a Mac of 48 GiB or more");
+  for (const uint64_t memory : {48 * kGiB - 16384, 36 * kGiB, 24 * kGiB, 16 * kGiB})
+    require(model::tableFileCacheOf(asked, true, memory) == Off,
+            "by default an MLX table read through the file cache on a Mac under 48 GiB");
+  for (const uint64_t memory : {16 * kGiB, 48 * kGiB, 128 * kGiB})
+    require(model::tableFileCacheOf(asked, false, memory) == Off,
+            "by default a GGUF's table read through the file cache");
+}
+
 // The stores' memory is the planner's unless set, which the server writes
 // only for off or a size; --kv-spill always, which only validation passes,
 // spills every request of a target that can.
@@ -304,6 +332,11 @@ void testRefusals() {
   for (const char *share : {"-1", "nan", "inf", "half"})
     refuses({"auto", "auto", "--decode-share", share},
             "--decode-share requires a nonnegative number");
+  for (const char *percent : {"49", "10", "9", "101", "0", "60.5", "-60", ""})
+    refuses({"auto", "auto", "--gpu-share", percent}, "--gpu-share requires a percent in [50, 100]");
+  for (const uint32_t percent : {50U, 75U, 100U})
+    require(parse(model, {"auto", "auto", "--gpu-share", std::to_string(percent)}).gpuSharePercent == percent,
+            "--gpu-share " + std::to_string(percent) + " was not read");
   for (const char *patches : {"0", "6", "16388"})
     refuses({"auto", "auto", "--max-image-patches", patches},
             "--max-image-patches requires a positive multiple of 4");
@@ -327,8 +360,8 @@ void testRefusals() {
   // The server passes bytes, auto or off.
   for (const char *size : {"0", "2G", "OFF", ""})
     refuses({"auto", "auto", "--ple-memory", size}, "--ple-memory requires a positive byte count, auto or off");
-  for (const char *value : {"auto", "ON", "1", ""})
-    refuses({"auto", "auto", "--ple-file-cache", value}, "--ple-file-cache requires on or off");
+  for (const char *value : {"AUTO", "ON", "1", ""})
+    refuses({"auto", "auto", "--ple-file-cache", value}, "--ple-file-cache requires on, off or auto");
   for (const char *size : {"0", "16G", "Auto", ""})
     refuses({"auto", "auto", "--expert-memory", size},
             "--expert-memory requires a positive byte count, auto or off");
@@ -441,6 +474,7 @@ int main(int argc, char **argv) {
     testNeuralEngine();
     testInt8Activations();
     testVerifyRows();
+    testPleFileCacheDefault();
     testStreamedMemoryAndSpill();
     testRefusals();
     testARelaunchKeepsItsFirstEnginesMaxContext();

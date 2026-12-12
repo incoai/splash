@@ -47,12 +47,14 @@ PEP 366 header. `serve_options.py` defines the options
 help and help group, and how the launcher passes it on; it imports only the
 standard library, since the launcher parses them before `.venv` exists.
 
-The two hyper-connection norm kernels of each compiled width
-(`HYPER_CONNECTION_NORM_WIDTHS`, the Qwen4 families' hidden sizes), which split
-a mix's rows between them, must write the same bits, and so must their combining
-pair and the combine and norm it stands for, and a down projection's low-step
-epilogue and the low step apart, which only an uninstrumented run of
-the production metallib on the release GPU and toolchain shows
+The hyper-connection norm kernels of each compiled width
+(`HYPER_CONNECTION_NORM_WIDTHS`, the Qwen4 families' hidden sizes) that run a
+mix of up to 64 rows, a threadgroup per stream of one row and of two, must write
+the same bits, and so must each combining kernel and the combine and norm it
+stands for, and a down projection's low-step epilogue and the low step apart
+(a mix of more rows runs a threadgroup a row, which adds the injection dots in
+another order: its weights differ by rounding), which only an uninstrumented
+run of the production metallib on the release GPU and toolchain shows
 (`build/engine-tests/qwen4-kernels build/splash.metallib bitwise`, which
 `make test-engine-metal` runs). Shader validation is a separate bounds and
 numerical-closeness gate; it does not establish bitwise equality of
@@ -274,7 +276,24 @@ every format, and the planner chooses the form by a tensor's width
 `f1664`: `g` per 64 values), which rows of 16-bit values kept as stored that
 are not whole 256-value blocks take (`quant_float16_form`), as
 Qwen3.8-Flash-Next's hyper-connection up projections of 320 inputs do under
-`--weights original`. Every MoE layer's image holds its routed
+`--weights original`, and so does FP8 (`fp8128`: `g` per 128 values), which a
+block-scaled checkpoint's rows take, each 128 values of a row under the scale
+of their 128 × 128 block (`gguf::TensorScale::blocks`; [Fine-grained FP8
+targets](models.md#fine-grained-fp8-targets)), and FP8 rows of one `g` that
+are not whole 256-value blocks. The integer checkpoints of GPTQ, AWQ,
+AutoRound and compressed-tensors load into the zero-point formats
+(`zp<b>g<g>`), whose native block the writer builds from each layout's codes,
+scales and zero points (`readIntegerRows`: a GPTQ or AWQ tensor's codes,
+stored along the columns, read as whole rows of it for a repack chunk's rows
+at once) and whose kernels share the MLX affine formats' planes ([Integer
+targets](models.md#integer-targets)). A checkpoint's routed experts are read
+from whichever tensors hold them (`Builder::experts`): one stack, MLX's
+`switch_mlp` or transformers' fused `experts.down_proj`, is one source; the
+gate and up rows of `experts.gate_up_proj`, and a module of each expert's, are
+a source each, whose 16-bit values take the form the whole stack's would. A
+checkpoint's 16-bit n-gram table is its rows as stored, at any width, as a
+GGUF's is, which a streamed table reads as `readRepackRows` reads rows as
+stored (`quant_stored_row_bytes`). Every MoE layer's image holds its routed
 experts' scales after them, F32 [3][experts] (`ImageBuilder::expertScales`):
 a GGUF experts tensor's `.scale` as stored, whatever its type, and 1 for
 experts without one, which the expert passes multiply their sums by
@@ -297,15 +316,17 @@ in the BF16 values of an Inkling projector's Q8_0 tensors that are not a project
 in two conversions: the GDN decay above and the RMSNorm weights below. The first are a safetensors
 target's quantized shared-expert gate, and its quantized GDN alpha
 or beta beside one of another format or an unquantized one, an MLX target's
-([MLX targets](models.md#mlx-targets)) or a Model Optimizer or compressed-tensors
-target's in NVFP4 or FP8, and a GGUF's quantized alpha or beta beside one of
+([MLX targets](models.md#mlx-targets)) or a Model Optimizer, compressed-tensors
+or fine-grained FP8 target's in NVFP4 or FP8, and a GGUF's quantized alpha or beta beside one of
 another type, its quantized shared-expert gate and hyper-connection injection
 weights, and its quantized tensors of a float projection (Inkling 2's
 message gates, which its fused gate kernels read as F32 rows, and its sink
 projections), which the GPU decodes as GGML does.
 In the second conversion, a
-Model Optimizer or compressed-tensors target's RMSNorm weight `w`, stored 1
-below the weight the norm multiplies by, loads as
+safetensors target's RMSNorm weight `w` stored 1 below the weight the norm
+multiplies by, as transformers' checkpoints store theirs (Model Optimizer's,
+compressed-tensors', fine-grained FP8's, GPTQ's, AWQ's, AutoRound's and the
+16-bit releases', which a start tells by its q and k norms' mean), loads as
 the F32 `1 + w` ([Model Optimizer targets](models.md#model-optimizer-targets)), which
 can round where `|w| < 2^-16` or `|w| >= 2^24`. Loading rounds the draft's
 projections only as MLX's affine quantization does ([Drafts](models.md#drafts)). A
@@ -364,7 +385,7 @@ Flint GGUF, whose RoPE rotates whole heads, need not state,
 and plans the `MDGG0001` layout. A Flint GGUF's family keys hold its window,
 leading dense layers, shared expert's slices, sigmoid router and normalized,
 unscaled routing weights (`expert_weights_scale` 1) and its two layer
-patterns to the family's, and a router bias (`ffn_exp_probs_b`), which its
+patterns to the family's, and a router bias (`exp_probs_b`), which its
 blocks would not add, is refused. A family whose layer images are not one for
 each layer the runtime runs plans through its own `ggufTargetPlan`
 (`GgufTarget.hpp`): the count of its layer images, its metadata checked key by
@@ -940,7 +961,11 @@ every projection
   (`ExecutionPlans::prefillRowClasses`): each decode tile and height a chunk
   takes, from 1 (the column tile), 3, 9, 17, 25, 33 and 49 rows (on Apple9
   also 65 and 97, the staged tile's row groups), and the prefill tile, from
-  65 rows (on Apple9 129); a MoE target's expert passes
+  65 rows (on Apple9 129); a hyper-connected target's mix norms in
+  threadgroups of two rows a stream (`ops::HyperConnection::normGroupRows`),
+  from the rows that outnumber the GPU's cores (13 rows on 12 cores; 17 on 16
+  and 33 on 32, where a decode tile's class starts too); a MoE target's
+  expert passes
   (`ops::selectMoe`), each a class: the 32-row staged passes from the rows
   whose routes outnumber its experts (33 on Qwen3.6-35B-A3B and
   Qwen3.5-122B-A10B, 43 on Flint, 52 on Qwen3.8-Flash-Next), the M5 Pro's
@@ -958,7 +983,7 @@ every projection
   over INT8 queries, and elsewhere over the bf16 queries 129 rows take.
   These need no memory the first did not, and are required as it is. Every other kernel choice a
   chunk's rows make has one threshold (the float tiles, the MoE router's
-  tile, the staged norm, the hyper-connection norm's quarters, the block
+  tile, the staged norm, the block
   residual mix's kernel of a threadgroup a row from 65 rows, Inkling-2-Mini's
   message gates' `message_gate_rows` from 129 rows, where 128 and fewer run a
   decode step's two fused kernels on the rows their mixes normalized, and the
@@ -974,13 +999,17 @@ every projection
   command runs, so a memory-limited restore warmup leaves none of its kernels
   to serving, and what a state captured inside a chunk runs, which no warmup
   captures (Flash-Next's PLE history, `QwenTarget::addInsideCapture`);
-- a decode of each width the memory plan holds, and a state restore. Each
-  decode also creates, without running it, its verify after the longest
-  history the target serves: each choice a verify's history makes has one
-  threshold, whose other side the decodes' short history does not take,
-  INT8 queries past 7.2K tokens on Apple10 and Flash-Next's sparse attention
-  past 2,048 (its indexer's scoring and selection, and the attention's block
-  lists, which a prefill past 2,048 tokens runs too);
+- a decode of each width the memory plan holds beside the state a restore
+  caches, and that restore where the plan holds a lane beside its state (it
+  takes a lane the decodes left idle), both beside what the start holds from
+  its outset, the KV runway and a spilling target's Index runway and readers'
+  tables (`EngineMemoryPlan::warmup`). Each decode also creates, without
+  running it, its verify after the longest history the target serves: each
+  choice a verify's history makes has one threshold, whose other side the
+  decodes' short history does not take, INT8 queries past 7.2K tokens on
+  Apple10 and Flash-Next's sparse attention past 2,048 (its indexer's
+  scoring and selection, and the attention's block lists, which a prefill
+  past 2,048 tokens runs too);
 
 and it prepares the sampling kernels' dispatches without running them
 (`MetalBackend::preparePipelines`). What memory keeps from running
@@ -994,8 +1023,9 @@ more, a wait its request notices, as a cold pipeline of every GGUF format's
 seconds were.
 
 The start counts its warm-up in steps, a command each: the prefill of the most
-rows, each row class's, each decode width a batch may take (one the plan does
-not hold, or memory keeps from running, ends at once) and the state restore.
+rows, each row class's, each decode width a batch may take and the state
+restore (one the plan does not hold, or memory keeps from running, ends at
+once).
 Warming says how many of all have ended, as the warm-up begins and as each
 step ends ([Native protocol](#native-protocol)); the server prints each
 (`Warming up · 3 of 11 steps`) and writes it to its serve record, from which
@@ -1389,7 +1419,10 @@ permuted slots across a floor chunk and elastic chunks of other, few slots, the 
 bitwise as in one chunk, and refuses floor and elastic chunks one unit short, a malformed chunk list
 or chunks made for another block; `gguf-moe-e512` runs all of it at Qwen3.8-Flash-Next's 512 experts
 and `gguf-moe-sigmoid` at Flint's routing, a sigmoid router's top 6 and two ungated shared slices, on
-8- and 32-row tiles alone;
+8- and 32-row tiles alone (with `SPLASH_TEST_FORMATS=<kQuantFormats names,...>`, `gguf-dequant`,
+`gguf-projection` and the `gguf-moe` suites run those formats' sections alone, each format with the
+partners a whole run gives it, so a format's change fits one hold of a shared GPU and runs the
+combinations a whole run does; a name of no format is refused);
 and `expert-store`, streamed experts at four shapes bitwise against the resident ones, in loads
 of every kind, through a release and a restore, in a floor and three smaller elastic chunks,
 beside a size of one block, which the store reads whole into its floor
@@ -1573,6 +1606,43 @@ at 2K and 32K tokens of real text it is about that of a cache hit against a cold
 against 1.3e-2 at 2K, 6.7e-2 against 6.2e-2 at 32K), and a second turn does not add to it. The
 prefill arena holds the codes, 47 MB at 2,048 rows on the 35B.
 
+### LoRA updates
+
+The [adapter loader](../runtime/model/LoraAdapter.cpp) packs the matrices of each
+[LoRA adapter](models.md#lora-adapters) in BF16. It distributes the module's
+scale between `A` and `B` and pads the rank to a multiple of 32. The GDN
+input packs `in_proj_b` and `in_proj_a` into one segment with their ranks
+combined. For GGUF, the loader reorders the columns of the GDN output's
+`A` to match the model's value heads.
+
+A module with an all-zero `A` or `B` contributes nothing. The loader still
+validates and hashes it, but leaves its projection on the base path if
+there are no other updates. An entirely inactive adapter retains no
+adapter buffer.
+
+For an adapted linear projection, `LinearPlan::sums` keeps the base
+projection's tile and writes `W x` in FP32 without applying its epilogue.
+`lora::addUpdate` computes `t = A x` in BF16 scratch. A separate
+[`lora_tile` kernel](../runtime/metal/kernels/shared/lora.metal) reads
+`B` and `t` in BF16, accumulates their product in FP32 and adds it to
+`W x`. It then applies the residual or gated activation, if any, before
+rounding the result to BF16. The vocabulary head updates its FP32 logits
+in place, so it needs no extra buffer for the sums.
+
+If either projection of a dense gate/up pair has an update, the two run
+in sequence and reuse the same scratch. An update to any dense FFN
+projection keeps the dense FFNs on the GPU. Other adapters leave the
+[Neural Engine split](#neural-engine-prefill) available.
+
+For a [supported shared expert](models.md#lora-adapters), only layers
+with an update run an additional dense FFN. It uses the same projection
+code as a dense model and reuses the combine destination for its output.
+Before combining experts, `lora_shared_output` replaces the original
+shared rows at the positions assigned by routing. The standard combine
+then applies the scalar gate exactly once. This repeats the base shared
+expert computation on those layers but keeps adapter logic out of
+routing, streaming and the expert kernels.
+
 ## Sparse attention
 
 Qwen3.8-Flash-Next's full-attention layers attend sparsely (QSA): past 512
@@ -1698,9 +1768,12 @@ them.
 
 ## Neural Engine prefill
 
-Prefill commands of a dense target split each layer's FFN by intermediate
-channel (`runtime/ops/AneFfn.cpp`), from the least rows startup finds the split
-faster at (below). The GPU runs the leading
+For dense targets, Splash can split each layer's FFN by intermediate
+channel (`runtime/ops/AneFfn.cpp`). Startup calibration finds the shortest
+prompt chunk that benefits from the split. If a [LoRA adapter](#lora-updates)
+changes any FFN projection, the GPU runs the entire FFN instead.
+
+When the split is active, the GPU runs the leading
 channels on its prefill kernels, its down projection reading a view of the
 leading inputs of down's rows (`Projection::leadingInputs`) through instances
 of the residual kernels of their own (`<kernel>_leading_inputs`), which run
@@ -2396,8 +2469,8 @@ The host's rule weighs each claim against the host's headroom: its spare
 memory beyond a reserve of 7% of the Mac's memory (2 to 7 GiB), counting the
 free, file-backed and purgeable pages and half of what compressing the
 anonymous pages would free at the compressor's present ratio, at most a
-quarter of them. Elective work, a start, optional work or a pool's growth
-into free room, keeps a 1 GiB margin of headroom, waits under macOS's
+quarter of them. Growth for a start, optional work or a pool keeps a 1 GiB
+margin of headroom, waits under macOS's
 warning, and waits in the band, which begins when the headroom falls short of
 the margin and ends once it clears the margin by a pool's unit; a pool's
 growth leaves the host, besides the margin, what the lanes in service are
@@ -2428,7 +2501,9 @@ Every claim walks one order. A unit the claim's rights (`TakeRights`) do not
 take is skipped, not a stop:
 
 1. Idle state buffers beyond those the next lane starts from, and those
-   too under macOS's critical pressure. Qwen's pool keeps a lane's buffers
+   too under macOS's critical pressure. A lone lane retrying a host-refused
+   KV claim in place under warning leaves the idle buffers while its bytes
+   fit. Qwen's pool keeps a lane's buffers
    for the next start only while no lane is in service: beside one that is,
    whose own the next start takes once it ends, it keeps none, since a lane's
    cells serve no cached state (after two concurrent chats at a 22 GB limit
@@ -2480,7 +2555,8 @@ every source of units reads (`MemoryLedger::Order`, `Cache::walkFor`):
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `InService`, can wait | yes | yes | yes | yes | its own, and its priority's or lower | yes | yes | yes | where it reaches them | last, for KV |
 | `InService`, immediate | yes | no | yes | no | no | no | yes | yes | no | no |
-| `Start` | yes | yes | yes | no | its priority's or lower | no | yes | yes | no | no |
+| `Start`, can wait | yes | yes | yes | no | its priority's or lower | no | yes | yes | no | no |
+| `Start`, immediate exchange | yes | no | yes | no | no | no | yes | no | no | no |
 | `Optional` of a request | yes | no | yes | no | no | no | yes | no | no | no |
 | `Optional` KV its lane takes anyway (`laneNeeds`) | yes | no | yes | no | its own | no | yes | no | no | no |
 | `Optional` of the engine's own, of no request | no | no | no | no | no | no | no | no | no | no |
@@ -2489,6 +2565,42 @@ every source of units reads (`MemoryLedger::Order`, `Cache::walkFor`):
 | `Host` of a released engine | yes | yes | yes | no | none: no lane runs | no | yes | yes | no | no |
 | `Host` under critical pressure | yes | no | yes | no | every lane's | yes | yes | yes | yes | first |
 | A need the host refused | in place | no | yes | no | its own, in place | no | as its class | as its class | no | no |
+
+When the host refuses a new state buffer, a Resident start may exchange
+cache that frees at once (`Engine::startExchange`). This requires pressure
+below critical and measured headroom for the margin and other waiting
+refusals. The cache must cover the buffer and the lanes' projected
+growth, including verify scratch. The start pays for its extra KV extents
+and any new prompt replay state up front. Only the remaining freed bytes
+can fund the retry, within the engine's limit.
+
+For a sliding window, admission counts every projected block with its
+window unit. Without a writable SSD tier, a request with no restored
+prefix pays up front for every base page and the window units its lane
+can hold at once (`kvWindowFloorBlocks`). Earlier units can be reused as
+the window advances. A writable tier keeps the full charge even when its
+write budget is spent. The budget can refill during the request, and
+writes can then hold units beyond the window. Restores can require
+rebuilding a shared tail. They and the other lanes keep the full charge.
+
+A Resident start that takes all its buffers from the pool still needs KV
+(`Engine::pooledStartFits`). Under pressure it waits if the host cannot
+be measured or reports critical pressure. Otherwise the engine checks the
+pages and buffers available now, even if a cancellation just returned them.
+
+- The lane can start even with a host deficit if its projected tokens fit
+  in pages already held or free, it needs no new replay state, and it adds
+  no KV extent beside the lanes in service.
+- With no deficit, a lane restoring a cached prompt can start if it needs
+  no new prompt replay state and has pages through its first verification.
+  Later decode steps can grow as work in service.
+- Other pooled starts wait for the deficit to clear and for immediately
+  reclaimable cache to cover the projected growth of all lanes.
+
+The deficit includes the 1 GiB margin and what the host refused other
+waiting claims. These checks govern additional lanes. When a lane ends or
+yields to higher priority work, the next request running alone can grow
+under the in-service rule.
 
 Under critical pressure every claim that takes units takes the next lane's buffers
 first, with the idle ones, and the empty extent the next request starts from,
@@ -2510,7 +2622,8 @@ the one a conversation's next turn most likely resumes from; the chains queued
 requests will restore are of certain reuse too. Only the KV of the lanes in
 service is never taken: every other claim takes certain reuse in its recency
 order, starts and the host's pass among them, but a pool's growth, which takes
-none, and optional work, which takes the resume point alone. Kept from starts
+none, and optional work and immediate exchanges, which take the resume
+point alone. Kept from starts
 and the host's pass, queued chains made sessions arriving together take turns
 (#758). The host's own pass takes certain reuse only while a start it refused
 waits, or at critical pressure: a pass for its margin alone, which other
@@ -3193,8 +3306,8 @@ retained rows may reach the next whole page reserves that page's state
 (`Engine::reserveReplyCapture`). Its claim takes what frees at once, as any
 optional claim, but no running lane's recovery point, which each lane's next
 capture replaces only once published: those are pinned while the claim runs.
-Refused, the cycle captures none, and the cycles after it at that page try the
-lane's pool and the room alone, so a reply walks the take order once a page.
+After a refusal, later cycles at that page try the lane's pool and the room
+alone, so a reply walks the take order once a page.
 No claim of a Spill lane's request, its capture's included, takes the free
 Index pages its own next page moves into (`EngineVictims::movesInto`). A decode step leaves the rows it retains on the lane's tape
 for the lane's next step to fold into the GDN state, so the cycle folds the rows
@@ -3221,7 +3334,7 @@ scratch; its fold is the commit's own dispatches over the path's first rows
 (`ops::NgramEmbedding::addFold`, `ops::BlockIndexer::addFold`), bit for bit
 what the commit writes where the lane retained exactly those rows, and leaves
 the indexer's blocks to the lane's commit; a page ends an indexer block, so a
-state's pending keys are zeros. Each such state is a rolling
+state's pending keys are zeros. Each published state is a rolling
 checkpoint of the reply that retires the one before it, which a preempted lane
 resumes from once its KV holds a token past it, and the last, once the request
 ends, is the reply's state: the point a next request whose prompt renders the
@@ -3266,16 +3379,38 @@ reasoning renders a think opener the same, so a reply under 32 to 63 tokens
 cannot show it), and a request whose
 start's match reaches a marked block renders an earlier reply back
 (`CacheLookup::rendersReply`), as agent clients that send their reasoning back
-do: when it ends, its own reply's last state becomes an ordinary state, stamped
-after its prompt's replay point, where it lies past the block the reply shares
-with its prompt (`Engine::finish`; one at that block's end, a short reply's,
-stays opportunistic and costs its follow-up under 32 tokens of prefill),
-which reclaim and the SSD cache take by the recency of every ordinary state and
-write-behind takes as it takes the replay point, so its next turn resumes there
-after a reclaim too, from the SSD; each later turn that renders the one before
-back keeps its own, and one that does not leaves its reply's opportunistic
-again. Each conversation is judged by its own chain, so clients of both kinds
-share a server. A suspended lane whose reply holds at least
+do. For such a client `Engine::finish` normally makes the last reply state
+ordinary, stamped after the prompt's replay point, if it lies at least a
+page past the prompt. A state at the end of the block shared with the
+prompt saves under 32 tokens of prefill and stays opportunistic. Reclaim
+and write-behind treat the promoted state like the replay point, so a
+later turn may restore it from the SSD. A turn that leaves out the earlier
+reply leaves its own state opportunistic again. Each conversation is
+judged by its own chain, so clients of both kinds share a server.
+
+When the host refuses a capture short of critical pressure, a lone Resident
+lane with no pass command may borrow two slots in the prefill arena
+(`Runtime::borrowReply`). One holds the last complete page's state while
+the other takes the next. A probe cannot see either. Prefill or suspension
+discards them. If the request ends uncancelled and still alone,
+`Engine::saveStagedReply` can try once to publish a state at least a page
+past the prompt. It returns the lane first and copies into idle buffers,
+exchanging at most one running cell for a cached cell no larger. Without
+a persistent cache or a writable KV tier this copy stays opportunistic
+even for a client that renders replies back, leaving the prompt ordinary.
+
+With or without an SSD cache, a Resident request ending alone without
+cancellation can leave two ways back into the conversation. While idle
+the engine may favor the reply for a continuation if the prompt is the
+resume point, or the prompt for an edit if the reply is the resume point
+(`Cache::idleAlternative`). Either capture path qualifies. This reserves
+no memory and schedules no write. Each pass checks that the extra state
+and its unshared KV pages, the pages rounded up to whole extents, fit
+both the 1 GiB margin and current headroom. The preference ends at the next
+request, on weight release or critical pressure, or when the state is
+lost, replaced or copied to disk.
+
+A suspended lane whose reply holds at least
 `WriteBehind::kMinimumTokens` past its prompt's replay point keeps its reply's
 newest state (`StateCache::keepReply`), whatever its client: the point it
 resumes from, which a reclaim meanwhile writes, once, and which its next capture
@@ -3309,6 +3444,28 @@ the CPU makes before the draft's part goes: the second part's builder runs
 while the GPU may read, so it writes no buffer (`Runtime::decodeAsync`). A
 second part that cannot be built leaves the command its first part, and the
 backend as healthy as a refused command leaves it.
+
+A decode cycle also leaves the next cycle's draft layers behind it, a tail
+(`MetalBackend::submitCommandPartsAsync`): a buffer committed after the
+cycle's last, outside its command, which the GPU runs while the host takes
+the cycle's results and plans the next cycle. Its inputs come from what the
+verify left, on the GPU (`ops::DraftAttention::addAhead`): each lane's
+anchor, the last token it retained, and its next position, the cycle's plus
+the rows it retained, which give the draft's block, its RoPE rows and its
+attention's cache lengths. The next cycle continues the tail, its first part
+the draft's head and proposals, only where the same requests in the same state
+lanes decode at the positions and anchors the tail derived, no constrained
+lane among them, and no command came between (`Runtime::Impl::
+continuesDraftAhead`); its GPU time then adds the tail's run, not the
+GPU's idle time between the two. Any other
+command, and a release of memory, waits for the tail first, and a decode
+cycle that does not continue it writes its own draft inputs only then. The
+tail computes what the cycle's own draft step would, so outputs are those of
+a cycle built whole. Without it the GPU stood between a verify's end and the
+next draft's start for the completion's notice, the results' reading, the
+next plan and the draft's encoding, and the commit's start: 0.25-0.27 ms a
+cycle on a 16-core M5 Pro and 0.31-0.34 ms on a 32-core M5 Max
+(Qwen4-35B-A3B, one lane, 4K, decode-profile).
 
 Greedy, sampled and constrained requests share decode batches; each lane keeps
 its own sampling policy and RNG, and a greedy lane takes the argmax path in any
@@ -3443,6 +3600,104 @@ tenth of its rate, the longest gap was 1,543 ms, as with no wait, where waits of
 235 ms that pass owes made it 1,780 ms: the copies of five of the eight conversions
 outlasted the wait, the GPU idle for the 471 to 474 ms of a pass, and those of three
 landed within it, past the debt. These policies do not extend client deadlines.
+
+### GPU share
+
+A Mac that serves for long grows loud: on a 64 GB M5 Pro MacBook Pro, one client
+decoding Qwen4-35B-A3B takes the fans from 1,400 rpm to 3,400-4,000 within three
+minutes, while macOS still reports the thermal state `nominal` or `fair`. The
+engine's GPU share (`--gpu-share`, `POST /v1/gpu-share`, `Engine::setGpuShare`),
+a whole percent from 50 (`kLeastGpuSharePercent`) to 100, trades speed for
+power and fan noise. Below 100 percent each prefill or decode command owes
+a pause of its duration times `(100 / share − 1)`. Once the commands owe 50 ms
+(`kGpuSharePauseMilliseconds`), the engine holds admission and planning
+back for all they owe. Every lane shares the rule. The engine times a
+command from its plan to its retirement, including waits for the server's
+masks (`ConstrainedDecodeTicket`) or the SSD cache's reads. Starting the
+clock after any preceding pause keeps the pauses from compounding. The
+model's cost samples (`StepCosts::observeContext`, `CostLine::observe`)
+also start after the pause. Warmup runs at full speed. The selected share
+takes effect at Ready, as a `GpuShare` frame sent before Ready does.
+
+A decode command can retire with its draft-ahead tail still on the GPU.
+A command that continues the tail adds to its GPU time
+(`model_timing.decode.*_gpu_ms`) only the part of the tail's run before
+the command's own first buffer starts. GPU time can overlap the quota
+pause. It excludes any idle gap between the tail and that buffer.
+
+On the 48 GB M5 Pro MacBook Pro, with
+`--verify-rows auto`, the decode commands at 50 verified 4% fewer rows (5.71
+against 5.96) for the same tokens a command (2.72 against 2.73). The loop wakes for a pause's end on a
+millisecond timer, a little late; the lateness is credit, up to 50 ms, that the
+commands after it owe less. An engine with nothing to do pays what its
+commands owed as it idles: a request that comes sooner waits for the rest, and
+idleness earns no credit. A change of the share ends the pause in effect and
+what was owed. At 100, the default, nothing is owed and no command waits: a
+branch at each retirement and at each tick with nothing to do is all it adds,
+and the same greedy replies give the same tokens as before. Host steps spin at
+every share
+([Host steps](#host-steps)): with their spins off below 100, the same shares
+ran with the same fan speed and power.
+
+A pause after every command instead fell short of the share: each pause, a
+few to 25 ms, ended about 2 ms late, and a command after an idle GPU ran slower.
+On a 48 GB M5 Pro MacBook Pro decoding Qwen4-35B-A3B, three chat replies at each
+share, a pause after every command waited 27% more than its command owed at 75
+and 9% more at 50, and a decode command took 3-4% longer than at 100, so that 75
+ran at 68% of the speed at 100 and 50 at 46% (on 12-08 the 64 GB Mac decoded
+34-36% and 54-57% slower). With the pauses the commands owe, the same replies
+waited 0.99 and 1.00 times what they owed, a decode command took 1% less and 2%
+more than at 100, and 75 ran at 76% of the speed at 100, 50 at 49%.
+
+Qwen4-35B-A3B UD-Q4_K_M decoding for one client, the share changed while it
+decodes, once raised 50, 75, 100 from a cool Mac and once lowered 100, 75, 50,
+each for 2.5 to 5 minutes, over its last 45 s, and on the MacBook Pro once 50
+alone for 11.7 minutes from a cool Mac (12-10, macOS 27); the decode speed is
+against 100 in the same run:
+
+| Mac | Share | Decode | Fans | GPU power | System power | GPU, hottest sensor |
+|---|---|---|---|---|---|---|
+| 48 GB M5 Pro MacBook Pro, High Power | 100 | 1 | about 7,500 rpm, reached in 2.5 minutes from the floor | 24-25 W | 78-80 W | 92-96 °C |
+| | 75 | 0.73 | 5,000-5,300 rpm after 3-5 minutes, from 2,400 or from 7,500 | 18 W | 64 W | 85-91 °C |
+| | 50 | 0.49 | 2,410 rpm, the floor, for the first 3 minutes; 4,100-4,300 rpm after 7-11 | 12 W | 47-48 W | 77-89 °C |
+| M5 Max Mac Studio | 100 | 1 | 1,000-1,010 rpm | 30-32 W | 105-112 W | 62-66 °C |
+| | 75 | 0.72 | 1,000 rpm | 21-23 W | 83-90 W | 57-59 °C |
+| | 50 | 0.46-0.48 | 1,000 rpm | 12-14 W | 63-68 W | 51-54 °C |
+
+The GPU's power follows the share. Whether the fans follow depends on the Mac:
+the Studio's stayed at their floor at every share, while its GPU ran 2-9 and
+7-15 °C cooler. The MacBook Pro's follow the heat: they reached about
+7,500 rpm at 100 within 2.5 minutes; at 75 they ran at 5,000-5,300 after
+3-5 minutes, from below and from above, each run still moving; at 50 they stayed
+at their floor for 3 minutes, until the GPU reached 89 °C, then rose to
+4,100 rpm after 7 minutes, and, after another program's burst of work had
+taken them to 6,700, came back down to 4,300 after 11 minutes (the 50 alone
+run): a lower share slows the fans by about a third at 75 and 45% at 50, and
+delays their rise, but leaves them off their floor in a long decode. The pauses
+are what the commands owe, within 3% (`gpu_share.paused_ms` against
+`metrics.decode_cycle_ms`), and the speed follows the share as far as a command
+after a pause runs as fast: three greedy replies of the same tokens decoded at
+75.2% and 49.5% of the speed at 100 on the MacBook Pro, whose commands took 0.1%
+and 1% longer, and at 70% and 45% on the Studio, whose commands took 8% and 11%
+longer (over the sustained decode, 72% and 48%). Every share gave the same
+tokens.
+
+The engine and the server refuse a share below 50, and the app offers 100, 75
+and 50 alone (High Performance, Balanced, Power Saver). Below 50 each command owes more than its
+own time, nine times at 10, and the share buys less: at 10 the GPU idled so
+long before each command that it took 23% (MacBook Pro) and 41% (Studio)
+longer, and 10 decoded at 8% and 7% of the speed at 100. A request cancelled
+while its prompt shares a command in passes with other lanes ends with that
+command's last pass (`PassCommand`), so the pauses between the passes delay
+its end too: at 10 by about 18 s after 2 s of passes, at 50 by as long as the
+passes took. And 50 already halves the GPU's power.
+
+Pacing is the one measure that works the same on every Mac without sensors or
+root: fewer lanes, smaller prefill chunks or other formats change what a
+command does, not how much of the time the GPU works, and the Neural Engine
+takes part only in a dense model's long prompts. A cap on the rows a decode
+step verifies would cut each command's work instead, at the cost of accepted
+tokens.
 
 ### Resource waits
 
@@ -4200,8 +4455,8 @@ Request logs omit bodies; full crash traces require explicit
 last frames of an engine that fails after Ready, at most 512 and 16 MiB, are
 written to `~/Library/Logs/Splash/crash/`, which keeps the newest four traces
 within 64 MiB; a start that fails was sent nothing to replay, and writes none.
-A frame over 16 MiB, such as a request with large images, is kept only as a
-marker with its size and SHA-256 (`omitted_frames` counts them), and a trace
+A frame over 16 MiB, such as an image's pixels at Inkling 2's largest size, is
+kept only as a marker with its size and SHA-256 (`omitted_frames` counts them), and a trace
 missing engine input that way cannot be replayed.
 `python -m server.crash_trace <trace>`, run from the checkout root, replays a
 trace.

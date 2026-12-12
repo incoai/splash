@@ -18,7 +18,7 @@ from pathlib import Path
 from . import images, origins, request_fields, unix_socket
 from .chat_format import REASONING_EFFORTS, named_effort
 from .http_security import validate_api_key
-from .protocol import MAX_THINKING_END_TOKENS, SAMPLING_FIELDS
+from .protocol import LEAST_GPU_SHARE_PERCENT, MAX_THINKING_END_TOKENS, SAMPLING_FIELDS
 
 # The most context --max-context takes: the most any family serves
 # (QwenTargetDimensions::maximumContextTokens(), its native window or YaRN's,
@@ -234,8 +234,8 @@ LOOP_ADAPTER_FILES = ("loop_adapter_mlx.json", "loop_adapter_mlx.safetensors")
 @dataclass(frozen=True)
 class HubLoopAdapter:
     """A loop adapter's folder in a Hub repository, OWNER/REPO:FOLDER, which
-    the launcher downloads into the Hub cache and starts the server with as
-    a local folder (launcher._loop_adapter_folder)."""
+    the server serves from the Hub cache, fetching it there unless it starts
+    offline (install/hub.py loop_adapter_folder)."""
 
     repo: str
     folder: str
@@ -380,6 +380,18 @@ def parse_decode_share(value):
     return share
 
 
+def parse_gpu_share(value):
+    try:
+        percent = int(value)
+    except ValueError:
+        percent = 0
+    if not LEAST_GPU_SHARE_PERCENT <= percent <= 100:
+        raise argparse.ArgumentTypeError(
+            f"must be a whole percent from {LEAST_GPU_SHARE_PERCENT} to 100"
+        )
+    return percent
+
+
 def parse_max_image_pixels(value):
     try:
         pixels = int(value)
@@ -446,6 +458,24 @@ def parse_reasoning_effort(value):
             f"must be one of {', '.join(REASONING_EFFORTS)}"
         )
     return effort
+
+
+# Which requests --strict-thinking holds to their close of thinking: auto,
+# those that may call a tool; on, every one; off, none.
+STRICT_THINKING_MODES = ("auto", "on", "off")
+
+
+def parse_strict_thinking(value):
+    """A --strict-thinking mode; 1 and true spell on, 0 and false off, as
+    SPLASH_STRICT_THINKING may."""
+    mode = {"1": "on", "true": "on", "0": "off", "false": "off"}.get(
+        value.strip().lower(), value.strip().lower()
+    )
+    if mode not in STRICT_THINKING_MODES:
+        raise argparse.ArgumentTypeError(
+            "must be auto, on (or 1, true) or off (or 0, false)"
+        )
+    return mode
 
 
 def parse_sampling_default(value):
@@ -530,7 +560,8 @@ class ServeOption:
     group: str
     # add_argument's keywords, help included.
     options: dict
-    # The environment variable that gives the default.
+    # The environment variable that gives the default, in place of the
+    # options' own.
     environment: str | None = None
     # A secret reaches the server in its environment variable, never on its
     # command line, where other processes can read it.
@@ -554,7 +585,7 @@ class ServeOption:
 
     def default(self):
         if self.environment is not None:
-            return os.environ.get(self.environment)
+            return os.environ.get(self.environment, self.options.get("default"))
         return self.options.get("default")
 
 
@@ -663,15 +694,18 @@ SERVE_OPTIONS = (
         "--ple-file-cache",
         "memory",
         dict(
-            choices=("on", "off"),
-            default="off",
-            help="read the scales and biases of an MLX checkpoint's streamed "
-            "PLE table through the macOS file cache while the Mac has room "
-            "for their pages (1.28 GB of Qwen4-35B-A3B's), so that a row the "
-            "row cache lacks is one SSD read instead of three; the pages are "
-            "outside --max-memory and are dropped under memory pressure or "
-            "near the file cache's floor (default: off, every row read "
-            "uncached; a GGUF's rows read uncached either way)",
+            choices=("on", "off", "auto"),
+            default="auto",
+            help="read the streamed PLE table's rows through the macOS file "
+            "cache, so that rows read before, by this server or an earlier "
+            "one, are copies of their kept pages instead of SSD reads (three "
+            "a row of an MLX checkpoint, one of a GGUF): on while macOS "
+            "reports normal memory pressure; auto only an MLX checkpoint's "
+            "table on a Mac of 48 GB or more, while its file cache is also "
+            "above its floor, and as off otherwise; off reads every row "
+            "uncached; the pages are outside --max-memory, macOS takes them "
+            "back as other file pages, and they are dropped under memory "
+            "pressure (default: auto)",
         ),
         engine=EngineArgument("--ple-file-cache"),
         needs="ple_table",
@@ -759,7 +793,10 @@ SERVE_OPTIONS = (
             help="recurrent state storage of cached states (default: int8): int8 "
             "codes take about a quarter of an fp32 state, and a restored state "
             "can differ at near ties; exact keeps --state-format's, so a "
-            "restore is exact",
+            "restore gives back the state it cached, but the rows after it are "
+            "computed again in chunks of their own and the draft's context comes "
+            "back from 4-bit codes, so a request the cache serves need not "
+            "repeat a cold one's output",
         ),
         engine=EngineArgument("--cached-states"),
         needs="recurrent_state",
@@ -928,12 +965,18 @@ SERVE_OPTIONS = (
         "--strict-thinking",
         "api",
         dict(
-            action="store_true",
-            default=False,
+            type=parse_strict_thinking,
+            nargs="?",
+            const="on",
+            default="off",
+            metavar="auto|on|off",
             help="while a request's thinking is open, never end its output on "
             "a stop token: some reasoning models end a turn inside their "
-            "thinking, which leaves an answer of reasoning alone (default: "
-            "SPLASH_STRICT_THINKING, else off)",
+            "thinking, which leaves an answer of reasoning alone. auto holds "
+            "only the requests that offer tools, an agent's turns; on every "
+            "thinking request; off none. A request generated under a grammar "
+            "ends no thinking on a stop token either way; the flag alone is on "
+            "(default: SPLASH_STRICT_THINKING, else off)",
         ),
         environment="SPLASH_STRICT_THINKING",
         needs="prompt_switches_reasoning",
@@ -1060,6 +1103,23 @@ SERVE_OPTIONS = (
         engine=EngineArgument("--decode-share"),
     ),
     ServeOption(
+        "--gpu-share",
+        "requests",
+        dict(
+            type=parse_gpu_share,
+            default=100,
+            metavar="PERCENT",
+            help="the share of the time the engine keeps the GPU at work, "
+            f"{LEAST_GPU_SHARE_PERCENT} to 100: below 100 each command, prefill "
+            "or decode, owes a pause of its time times 100 / PERCENT - 1, which "
+            "the engine waits once 50 ms is owed, so that the GPU draws less "
+            "power and the fans may slow down while answers come about that "
+            "much slower; POST /v1/gpu-share changes it while the server runs "
+            "(default: 100, no pauses)",
+        ),
+        engine=EngineArgument("--gpu-share"),
+    ),
+    ServeOption(
         "--disable-ane",
         "requests",
         dict(
@@ -1123,8 +1183,11 @@ SERVE_OPTIONS = (
         dict(
             choices=("auto", "all"),
             default="auto",
-            help="rows each decode cycle verifies: all verifies every row of "
-            "a draft's block a lane, so greedy and seeded outputs repeat "
+            help="rows each decode cycle verifies: all verifies every eligible row of "
+            "each lane's draft block. To repeat greedy or seeded output, run one "
+            "request at a time with the same cached prefixes and memory to spare: "
+            "a repeat the prefix cache serves can differ, so compare cold runs, "
+            "each with a fresh cache_salt "
             "(default: auto, where each cycle takes the step of the most "
             "expected accepted tokens per cost, by the costs the Mac measured "
             "at a start and the cost of a long history and the acceptance "

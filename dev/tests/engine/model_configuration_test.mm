@@ -10,6 +10,7 @@
 //   model-configuration FIXTURES
 
 #include "GgufFixtures.hpp"
+#include "TestCheckpoint.hpp"
 #include "TestChecks.hpp"
 #include "TestDrafts.hpp"
 #include "TestFiles.hpp"
@@ -82,13 +83,18 @@ constexpr std::string_view kLargeMoeGgufConfig =
     R"("max_position_embeddings":262144,"num_attention_heads":32,"num_key_value_heads":2,)"
     R"("head_dim":256,"num_experts":256,"num_hidden_layers":48,"vocab_size":248320}})";
 
-// The descriptor inspection makes of model's assembly.
-model::ModelDescriptor inspect(const SourceModel &model) {
+// The descriptor inspection makes of model's assembly, with the LoRA adapter
+// of `adapter`, its adapter_config.json, where one is given.
+model::ModelDescriptor inspect(const SourceModel &model, std::string_view adapter = {}) {
   const test::TemporaryDirectory root("splash-source-model");
   std::filesystem::create_directory(root.path() / "draft");
   test::writeFile(root.path() / "model.json", model.record);
   test::writeFile(root.path() / "config.json", model.config);
   test::writeFile(root.path() / "draft" / "config.json", model.draft);
+  if (!adapter.empty()) {
+    std::filesystem::create_directory(root.path() / "lora");
+    test::writeFile(root.path() / "lora" / "adapter_config.json", adapter);
+  }
   return model::inspectModelRoot(root.path());
 }
 
@@ -431,12 +437,9 @@ void testQuantization(const std::filesystem::path &fixtures) {
     std::string_view from, to, error;
   };
   for (const Refused &refused : std::initializer_list<Refused>{
-           // MLX's own object, not the quantization_config a transformers
-           // checkpoint (GPTQ, AWQ, ...) states.
-           {dense, R"("quantization": {)", R"("unused": {)",
-            "this model requires an MLX checkpoint (affine 2, 3, 4, 5, 6 or 8 bits in groups of 32, 64 or 128, mxfp4, "
-            "mxfp8 or nvfp4), an NVFP4 or FP8 checkpoint of Model Optimizer or compressed-tensors, or a supported "
-            "GGUF"},
+           // MLX's own object, not the copy of it mlx-lm writes as a
+           // quantization_config, which names no method.
+           {dense, R"("quantization": {)", R"("unused": {)", "quantization_config quant_method must be a string"},
            {dense, R"("bits": 4)", R"("bits": 7)",
             "quantization is affine 7-bit in groups of 64; MLX weights load as affine 2, 3, 4, 5, 6 or 8 bits in "
             "groups of 32, 64 or 128, or as mxfp4, mxfp8 or nvfp4"},
@@ -450,6 +453,28 @@ void testQuantization(const std::filesystem::path &fixtures) {
        })
     refuses(refused.model.with(&SourceModel::config, refused.from, refused.to), refused.error,
             "an MLX quantization was accepted with " + std::string(refused.to));
+  // A checkpoint that states no quantization, or states null, holds its
+  // weights unquantized, as the releases of every family do, whatever its
+  // dtype keys say: the images load them as 16-bit weights and refuse a
+  // tensor of another type by name. A transformers quantization_config of a
+  // method the images do not load is refused by its name.
+  const auto unquantizedCheckpoint = [&](const SourceModel &model) {
+    return withQuantizationConfig(model, "null").with(&SourceModel::config, R"("quantization_config")",
+                                                      R"("unused_config")");
+  };
+  for (const SourceModel &model : {dense, moe}) {
+    static_cast<void>(inspect(unquantizedCheckpoint(model)));
+    static_cast<void>(inspect(withQuantizationConfig(model, "null")));
+  }
+  static_cast<void>(inspect(unquantizedCheckpoint(dense).with(&SourceModel::config, R"("dtype": "bfloat16")",
+                                                              R"("dtype": "float32")")));
+  for (const std::string_view method : {"bitsandbytes", "hqq"})
+    refuses(withQuantizationConfig(dense, R"({"quant_method": ")" + std::string(method) + R"(", "bits": 4})"),
+            "quantization_config quant_method " + std::string(method) +
+                " is no method Splash loads: it loads checkpoints of quant_method modelopt",
+            "a quantization_config of " + std::string(method) + " was accepted");
+  refuses(withQuantizationConfig(dense, R"(["gptq"])"), "quantization_config must be an object",
+          "a quantization_config of no object was accepted");
   // A projection of each kind and the head left unquantized, which the images
   // load as their 16-bit values.
   struct Unquantized final {
@@ -499,11 +524,22 @@ void testQuantization(const std::filesystem::path &fixtures) {
            {dense, R"("quant_algo": "NVFP4", "group_size": 16, "ignore": ["mtp*", "model.visual*"])"},
            {dense, R"("quant_algo": "W4A16_NVFP4", "group_size": 16)"},
            {dense, R"("quant_algo": "FP8")"},
+           // FP8 in 128 x 128 blocks, of the group size stated or not, and by the name early composed
+           // Qwen3.8-Flash-Next checkpoints give it.
+           {dense, R"("quant_algo": "FP8_PB_WO")"},
+           {dense, R"("quant_algo": "MIXED_PRECISION", "quantized_layers": {"lm_head": {"quant_algo": "FP8_PB_WO", )"
+                   R"("group_size": 128}, "model.language_model.layers.0.mlp.experts": {"quant_algo": "NVFP4", )"
+                   R"("group_size": 16}})"},
+           {dense, R"("quant_algo": "FP8_BLOCK_SCALES")"},
            {moe, moeLayers("")},
            {moe, R"("quant_algo": "NVFP4", "ignore": ["mtp*", "*mlp.gate", "*shared_expert_gate"])"},
            // Projections left unquantized.
            {dense, R"("quant_algo": "NVFP4", "ignore": ["*.self_attn.q_proj"])"},
            {dense, R"("quant_algo": "MIXED_PRECISION", "quantized_layers": {"lm_head": {"quant_algo": "NVFP4"}})"},
+           // MXFP8, as local-inference-lab's Flash-Next release states its attention and shared experts.
+           {dense, R"("quant_algo": "MXFP8")"},
+           {moe, R"("quant_algo": "MIXED_PRECISION", "quantized_layers": {"lm_head": )"
+                 R"({"quant_algo": "MXFP8", "group_size": 32}})"},
            {moe, moeLayers("model.language_model.layers.0.mlp.experts")},
            {moe, R"("quant_algo": "NVFP4", "ignore": ["*.experts.*.down_proj"])"},
        })
@@ -515,8 +551,16 @@ void testQuantization(const std::filesystem::path &fixtures) {
   };
   for (const RefusedModelOptimizer &refused : std::initializer_list<RefusedModelOptimizer>{
            {dense, R"("quant_algo": "W4A8_AWQ")",
-            "quantization_config is W4A8_AWQ; Model Optimizer weights load as NVFP4, W4A16_NVFP4 or FP8"},
+            "quantization_config is W4A8_AWQ; Model Optimizer weights load as NVFP4, W4A16_NVFP4, FP8, FP8_PB_WO or "
+            "MXFP8"},
+           {dense, R"("quant_algo": "FP8_PB_WO", "group_size": 64)",
+            "quantization_config is FP8_PB_WO in blocks of 64; Model Optimizer block FP8 loads in blocks of 128"},
            {dense, R"("quant_algo": "NVFP4", "group_size": 32)", "quantization_config is NVFP4 in groups of 32"},
+           {dense, R"("quant_algo": "MXFP8", "group_size": 16)", "quantization_config is MXFP8 in groups of 16"},
+           // local-inference-lab's Flash-Next NVFP4 experts, whose scales Model Optimizer's default does not hold.
+           {dense, R"("quant_algo": "MIXED_PRECISION", "quantized_layers": {"lm_head": )"
+                   R"({"quant_algo": "NVFP4", "group_size": 16, "weight_scale_encoding": "csf"}})",
+            "quantization_config quantized_layers lm_head encodes its scales as csf"},
            {dense, R"("quant_algo": "MIXED_PRECISION", "quantized_layers": {"lm_head": {"quant_algo": "INT4_AWQ"}})",
             "quantization_config quantized_layers lm_head is INT4_AWQ"},
        })
@@ -552,6 +596,13 @@ void testQuantization(const std::filesystem::path &fixtures) {
   static_cast<void>(inspect(compressedTensors(dense, fp8Group + ", " + ffn, ignore)));
   static_cast<void>(inspect(compressedTensors(moe, fp8Group + ", " + ffn, ignore)));
   static_cast<void>(inspect(compressedTensors(dense, nvfp4Group(R"(["Linear"])"), "[]")));
+  // FP8 in 128 x 128 blocks, as llm-compressor's FP8_BLOCK scheme writes it.
+  const auto fp8Blocks = [](std::string_view structure) {
+    return R"("group_0": {"format": "float-quantized", "targets": ["Linear"], "weights": {"num_bits": 8, )"
+           R"("type": "float", "strategy": "block", "block_structure": )" +
+           std::string(structure) + R"(, "group_size": null, "symmetric": true, "actorder": null}})";
+  };
+  static_cast<void>(inspect(compressedTensors(dense, fp8Blocks("[128, 128]"), "[]")));
   // Projections left unquantized: the head, and the experts' down projections.
   static_cast<void>(inspect(compressedTensors(dense, fp8Group + ", " + ffn, R"(["lm_head"])")));
   static_cast<void>(inspect(compressedTensors(
@@ -559,27 +610,224 @@ void testQuantization(const std::filesystem::path &fixtures) {
       fp8Group + ", " +
           nvfp4Group(R"(["re:.*mlp\\.experts\\.\\d+\\.(gate|up)_proj$", "re:.*shared_expert\\.(gate|up|down)_proj$"])"),
       ignore)));
+  // Integers (pack-quantized), as RedHatAI's, cyankiwi's, lued's and nicosuter's Qwen3.8-27B releases state them:
+  // 4 or 8 bits by group or channel, symmetric or not, static or no actorder; MXFP4 and MXFP8 by group of 32, as
+  // RedHatAI's MXFP4 and intel-ai's MXFP8 releases state them, and a mixed-precision checkpoint's groups of either
+  // by their schemes alone (intel-ai's Flash-Next MXFP4 release).
+  const auto integerGroup = [](std::string_view weights, std::string_view format = R"("format": "pack-quantized", )") {
+    return std::string(R"("group_0": {)") + std::string(format) +
+           R"("targets": ["Linear"], "input_activations": null, "weights": {"actorder": null, )" +
+           R"("block_structure": null, "dynamic": false, "observer": "memoryless_minmax", "observer_kwargs": {}, )" +
+           R"("scale_dtype": null, )" + std::string(weights) + "}}";
+  };
+  for (const std::string &weights : std::initializer_list<std::string>{
+           R"("group_size": 128, "num_bits": 4, "strategy": "group", "symmetric": true, "type": "int", "zp_dtype": null)",
+           R"("group_size": 32, "num_bits": 4, "strategy": "group", "symmetric": false, "type": "int", )"
+           R"("zp_dtype": "torch.int8")",
+           R"("group_size": 128, "num_bits": 8, "strategy": "group", "symmetric": true, "type": "int", "zp_dtype": null)",
+           R"("group_size": null, "num_bits": 4, "strategy": "channel", "symmetric": true, "type": "int", )"
+           R"("zp_dtype": null)"})
+    static_cast<void>(inspect(compressedTensors(dense, integerGroup(weights), R"(["lm_head"])")));
+  static_cast<void>(inspect(compressedTensors(
+      dense, integerGroup(R"("group_size": 32, "num_bits": 4, "strategy": "group", "symmetric": true, "type": "float")",
+                          R"("format": "mxfp4-pack-quantized", )"),
+      R"(["lm_head"])")));
+  static_cast<void>(inspect(compressedTensors(
+      dense, integerGroup(R"("group_size": 32, "num_bits": 8, "strategy": "group", "symmetric": true, "type": "float")",
+                          R"("format": "mxfp8-quantized", )"),
+      R"(["lm_head"])")));
+  // intel-ai's MXFP8 release: its group's format null, the checkpoint's mxfp8-quantized.
+  static_cast<void>(inspect(withQuantizationConfig(
+      dense, R"({"quant_method": "compressed-tensors", "format": "mxfp8-quantized", "config_groups": {)" +
+                 integerGroup(R"("group_size": 32, "num_bits": 8, "strategy": "group", "symmetric": true, )"
+                              R"("type": "float")",
+                              R"("format": null, )") +
+                 R"(}, "ignore": ["lm_head"], "provider": "auto-round"})")));
+  static_cast<void>(inspect(compressedTensors(
+      moe, integerGroup(R"("group_size": 32, "num_bits": 4, "strategy": "group", "symmetric": true, "type": "float")", ""),
+      R"(["lm_head"])")));
   struct RefusedGroups final {
     const SourceModel &model;
     std::string groups, ignore;
     std::string_view error;
   };
   for (const RefusedGroups &refused : std::initializer_list<RefusedGroups>{
-           {dense,
-            R"("group_1": {"format": "pack-quantized", "targets": ["Linear"], )"
-            R"("weights": {"num_bits": 4, "type": "int", )"
-            R"("strategy": "group", "group_size": 128}})",
+           // Minachist's Flash-Next INT4-Mixed holds 6-bit groups.
+           {dense, integerGroup(R"("group_size": 64, "num_bits": 6, "strategy": "group", "symmetric": true, )"
+                                R"("type": "int")"),
             "[]",
-            "quantization_config config_groups group_1 is pack-quantized: int 4-bit by group in groups of 128; "
-            "compressed-tensors weights load as NVFP4"},
+            "quantization_config config_groups group_0 weights is 6-bit integers in groups of 64; integer weights "
+            "load as 4 or 8 bits"},
+           {dense, integerGroup(R"("group_size": 48, "num_bits": 4, "strategy": "group", "symmetric": true, )"
+                                R"("type": "int")"),
+            "[]", "quantization_config config_groups group_0 weights is 4-bit integers in groups of 48"},
+           {dense, integerGroup(R"("group_size": 128, "num_bits": 4, "strategy": "tensor", "symmetric": true, )"
+                                R"("type": "int")"),
+            "[]", "quantization_config config_groups group_0 is pack-quantized: int 4-bit by tensor in groups of 128"},
+           {dense, integerGroup(R"("group_size": 32, "num_bits": 4, "strategy": "group", "symmetric": false, )"
+                                R"("type": "float")",
+                                R"("format": "mxfp4-pack-quantized", )"),
+            "[]", "quantization_config config_groups group_0 is asymmetric or ordered by activation groups"},
            {dense, nvfp4Group(R"(["Linear"])", R"("group_size": 32)"), "[]",
             "quantization_config config_groups group_1 is nvfp4-pack-quantized: float 4-bit by tensor_group in "
             "groups of 32"},
            {dense, nvfp4Group(R"(["Linear"])", R"("group_size": 16, "actorder": "group")"), "[]",
             "quantization_config config_groups group_1 is asymmetric or ordered by activation groups"},
+           {dense, fp8Blocks("[64, 64]"), "[]",
+            "quantization_config config_groups group_0 is float-quantized: float 8-bit by block; compressed-tensors "
+            "weights load as NVFP4 (nvfp4-pack-quantized: float 4-bit by tensor_group in groups of 16), FP8 "
+            "(float-quantized: float 8-bit by channel, tensor or block of [128, 128]), MXFP4 or MXFP8"},
+           // compressed-tensors' alias of actorder group.
+           {dense, nvfp4Group(R"(["Linear"])", R"("group_size": 16, "actorder": "dynamic")"), "[]",
+            "quantization_config config_groups group_1 is asymmetric or ordered by activation groups"},
        })
     refuses(compressedTensors(refused.model, refused.groups, refused.ignore), refused.error,
             "a compressed-tensors quantization was accepted with " + refused.groups);
+  // Its transforms (QuIP's and SpinQuant's Hadamard rotations): one at a weight's input or output is in the values
+  // stored; one at a module's input or output, or at attention's queries or keys, runs at inference, which Splash
+  // does not, so it is refused. compressed-tensors 0.17 writes an empty transform_config into every config.
+  const auto transformed = [&](std::string_view transform) {
+    return withQuantizationConfig(
+        dense, R"({"quant_method": "compressed-tensors", "format": "pack-quantized", "config_groups": {)" +
+                   integerGroup(R"("group_size": 128, "num_bits": 4, "strategy": "group", "symmetric": true, )"
+                                R"("type": "int")") +
+                   R"(}, "ignore": ["lm_head"], "sparsity_config": {}, "transform_config": )" +
+                   std::string(transform) + "}");
+  };
+  for (const std::string_view accepted :
+       {R"({})", R"(null)",
+        R"({"config_groups": {"u": {"type": "hadamard", "apply": [{"targets": ["Linear"], "location": )"
+        R"("weight_input", "inverse": true}, {"targets": ["Linear"], "location": "weight_output"}]}}})"})
+    static_cast<void>(inspect(transformed(accepted)));
+  for (const auto &[transform, error] : std::initializer_list<std::pair<std::string_view, std::string_view>>{
+           {R"({"config_groups": {"v": {"type": "hadamard", "apply": [{"targets": ["re:.*down_proj$"], )"
+            R"("location": "weight_input"}, {"targets": ["re:.*down_proj$"], "location": "input", )"
+            R"("inverse": true}]}}})",
+            "quantization_config transform_config config_groups v is a hadamard transform at input; Splash loads "
+            "transforms at a weight's input or output (weight_input, weight_output), which its stored values hold"},
+           {R"({"config_groups": {"r3": {"type": "random-hadamard", "apply": [{"targets": ["re:.*self_attn$"], )"
+            R"("location": "q_attn"}]}}})",
+            "quantization_config transform_config config_groups r3 is a random-hadamard transform at q_attn"},
+           {R"({"config_groups": {"u": {"type": "hadamard", "apply": [{"targets": ["Linear"]}]}}})",
+            "quantization_config transform_config config_groups u apply location"},
+           {R"([1])", "quantization_config transform_config must be an object"},
+       })
+    refuses(transformed(transform), error,
+            "a compressed-tensors quantization was accepted with transform_config " + std::string(transform));
+  // transformers' fine-grained FP8, as Qwen's FP8 releases state it: E4M3 in
+  // 128 x 128 blocks, its scales float or ue8m0, the block size stated or
+  // not (transformers' default) or null (a scale per tensor). Another block
+  // size, value format or scale format is refused.
+  const auto fineGrained = [&](const SourceModel &model, std::string_view quantization) {
+    return withQuantizationConfig(model, R"({"quant_method": "fp8", )" + std::string(quantization) + "}");
+  };
+  for (const auto &[model, accepted] : std::initializer_list<std::pair<const SourceModel &, std::string_view>>{
+           {dense, R"("activation_scheme": "dynamic", "fmt": "e4m3", "weight_block_size": [128, 128], )"
+                   R"("modules_to_not_convert": ["lm_head", "model.visual.blocks.0.attn.proj"])"},
+           {moe, R"("weight_per_tensor": false, "act_per_tensor": false, "activation_scheme": "dynamic", )"
+                 R"("weight_block_size": [128, 128])"},
+           {dense, R"("activation_scheme": "dynamic")"},
+           {dense, R"("weight_block_size": null, "scale_fmt": "float")"},
+           {dense, R"("weight_block_size": [128, 128], "scale_fmt": "ue8m0")"},
+       })
+    static_cast<void>(inspect(fineGrained(model, accepted)));
+  struct RefusedFineGrained final {
+    std::string_view quantization, error;
+  };
+  for (const RefusedFineGrained &refused : std::initializer_list<RefusedFineGrained>{
+           {R"("weight_block_size": [64, 64])",
+            "quantization_config weight_block_size must be [128, 128]; fine-grained FP8 loads in blocks of 128 x 128"},
+           {R"("weight_block_size": [1, 128])", "quantization_config weight_block_size must be [128, 128]"},
+           {R"("weight_block_size": 128)", "quantization_config weight_block_size must be [128, 128]"},
+           {R"("fmt": "e5m2")", "quantization_config fmt is e5m2; fine-grained FP8 loads E4M3 weights"},
+           {R"("scale_fmt": "e4m3")", "quantization_config scale_fmt is e4m3; fine-grained FP8 loads scales of float "
+                                      "or ue8m0"},
+       })
+    refuses(fineGrained(dense, refused.quantization), refused.error,
+            "a fine-grained FP8 quantization was accepted with " + std::string(refused.quantization));
+  // GPTQ, as Qwen's Qwen3.5-122B-A10B-GPTQ-Int4 (AutoGPTQ's) and GPTQModel's releases state it: 4 or 8 bits in
+  // groups of a multiple of 32 or of whole rows (-1), its v1 checkpoint format, columns in their stored order unless
+  // its groups are static, and a dynamic entry of its own bits and group size or leaving modules unquantized.
+  const auto gptq = [&](const SourceModel &model, std::string_view quantization) {
+    return withQuantizationConfig(model, R"({"quant_method": "gptq", )" + std::string(quantization) + "}");
+  };
+  for (const std::string_view accepted : {
+           R"("bits": 4, "group_size": 128, "damp_percent": 0.01, "desc_act": false, "static_groups": false, )"
+           R"("sym": true, "true_sequential": true, "dynamic": {"-:.*shared_expert.*": {}}, )"
+           R"("modules_to_not_convert": [])",
+           R"("bits": 4, "checkpoint_format": "gptq", "desc_act": false, "format": "gptq", "group_size": 32, )"
+           R"("lm_head": false, "dynamic": {"+:.*down_proj.*": {"bits": 8, "group_size": 32}}, "sym": true)",
+           R"("bits": 8, "checkpoint_format": "gptq", "desc_act": false, "group_size": 32, "sym": false)",
+           R"("bits": 4, "group_size": -1, "desc_act": true, "sym": true)",
+           R"("bits": 4, "group_size": 128, "desc_act": true, "static_groups": true, "sym": true)",
+           R"("bits": 4, "group_size": 128, "desc_act": false, "dynamic": {"+:.*layers\\.0\\..*": )"
+           R"({"desc_act": true, "static_groups": true}, "+:.*down_proj.*": {"desc_act": true, "group_size": -1}})"})
+    static_cast<void>(inspect(gptq(dense, accepted)));
+  struct RefusedMethod final {
+    std::string quantization;
+    std::string_view error;
+  };
+  for (const RefusedMethod &refused : std::initializer_list<RefusedMethod>{
+           {R"("bits": 4, "group_size": 128, "checkpoint_format": "gptq_v2")",
+            "quantization_config checkpoint_format is gptq_v2; GPTQ weights load in its v1 format (gptq)"},
+           {R"("bits": 4, "group_size": 128, "desc_act": true)", "quantization_config desc_act: GPTQ ordered by "
+                                                                 "activation groups its columns out of order"},
+           {R"("bits": 3, "group_size": 128)", "quantization_config is 3-bit integers in groups of 128"},
+           {R"("bits": 4, "group_size": 16)", "quantization_config is 4-bit integers in groups of 16"},
+           {R"("bits": 4, "group_size": 128, "dynamic": {"+:.*down_proj.*": {"bits": 2}})",
+            "quantization_config dynamic +:.*down_proj.* is 2-bit integers in groups of 128"},
+           // A dynamic entry's own act order, or the checkpoint's under a group size of its own, as GPTQModel
+           // applies to the modules the entry matches.
+           {R"("bits": 4, "group_size": 128, "desc_act": false, "dynamic": {"+:.*layers\\.0\\..*": {"desc_act": true}})",
+            "quantization_config dynamic +:.*layers\\.0\\..* desc_act: GPTQ ordered by activation groups its columns "
+            "out of order"},
+           {R"("bits": 4, "group_size": -1, "desc_act": true, "dynamic": {"+:.*down_proj.*": {"group_size": 128}})",
+            "quantization_config dynamic +:.*down_proj.* desc_act: GPTQ ordered by activation groups"},
+           {R"("bits": 4, "group_size": 128, "dynamic": {"+:.*down_proj.*": {"desc_act": "yes"}})",
+            "quantization_config dynamic +:.*down_proj.* desc_act"},
+       })
+    refuses(gptq(dense, refused.quantization), refused.error,
+            "a GPTQ quantization was accepted with " + refused.quantization);
+  // AWQ (AutoAWQ's), as QuantTrio's and cyankiwi's releases state it: 4 bits, GEMM, with zero points.
+  const auto awq = [&](const SourceModel &model, std::string_view quantization) {
+    return withQuantizationConfig(model, R"({"quant_method": "awq", )" + std::string(quantization) + "}");
+  };
+  static_cast<void>(inspect(awq(moe, R"("bits": 4, "group_size": 128, "version": "gemm", "zero_point": true, )"
+                                     R"("modules_to_not_convert": ["mlp.gate", "shared_expert"])")));
+  static_cast<void>(inspect(awq(dense, R"("zero_point": true, "group_size": 32, "bits": 4, "version": "GEMM")")));
+  for (const RefusedMethod &refused : std::initializer_list<RefusedMethod>{
+           {R"("bits": 4, "group_size": 128, "version": "gemv", "zero_point": true)",
+            "quantization_config version is gemv; AWQ weights load in its GEMM packing (gemm)"},
+           {R"("bits": 4, "group_size": 128, "version": "gemm", "zero_point": false)",
+            "quantization_config zero_point is false"},
+           {R"("bits": 8, "group_size": 128, "version": "gemm", "zero_point": true)",
+            "quantization_config is 8-bit AWQ"},
+       })
+    refuses(awq(dense, refused.quantization), refused.error,
+            "an AWQ quantization was accepted with " + refused.quantization);
+  // AutoRound (Intel's), as its Qwen3.5-122B-A10B and Flash-Next W4A16 releases state it: integers packed as
+  // GPTQ's or AWQ's, an extra_config entry its own bits, 16 leaving a module unquantized.
+  const auto autoRound = [&](const SourceModel &model, std::string_view quantization) {
+    return withQuantizationConfig(model, R"({"quant_method": "auto-round", )" + std::string(quantization) + "}");
+  };
+  for (const std::string_view accepted : {
+           R"("autoround_version": "0.12.0", "bits": 4, "data_type": "int", "group_size": 128, )"
+           R"("packing_format": "auto_round:auto_gptq", "sym": true, "extra_config": )"
+           R"({"model.language_model.layers.0.mlp.shared_expert.down_proj": {"bits": 16, "data_type": "float"}, )"
+           R"("model.language_model.layers.1.mlp.down_proj": {"bits": 8, "group_size": 128}})",
+           R"("bits": 4, "group_size": 128, "packing_format": "auto_round:auto_awq", "sym": false)",
+           R"("bits": 4, "group_size": 128, "sym": true)"})
+    static_cast<void>(inspect(autoRound(dense, accepted)));
+  for (const RefusedMethod &refused : std::initializer_list<RefusedMethod>{
+           {R"("bits": 8, "group_size": 32, "data_type": "mx_fp", "packing_format": "auto_round:auto_gptq")",
+            "quantization_config is mx_fp; AutoRound weights load as integers (int)"},
+           {R"("bits": 4, "group_size": 128, "packing_format": "auto_round:fp8")",
+            "quantization_config packing_format is auto_round:fp8"},
+           {R"("bits": 4, "group_size": 128, "extra_config": {"lm_head": {"bits": 2}})",
+            "quantization_config extra_config lm_head is 2-bit integers in groups of 128"},
+       })
+    refuses(autoRound(dense, refused.quantization), refused.error,
+            "an AutoRound quantization was accepted with " + refused.quantization);
 }
 
 // The vision tower the record names is the family's, over RGB patches of two
@@ -732,7 +980,7 @@ void testConfigurationCheck(const std::filesystem::path &fixtures) {
   const test::TemporaryDirectory directory("splash-model-check");
   uint32_t checks = 0;
   // Whether the last check found weights --weights auto loads otherwise.
-  std::optional<bool> quantizable;
+  std::optional<model::gguf::WeightModes> weights;
   const auto check = [&](std::string_view targetFormat, std::string_view visionFormat, std::string_view config,
                          const std::optional<GgufHeaders> &headers, std::optional<std::string_view> draft) {
     // Each check's files in a directory of their own.
@@ -751,9 +999,9 @@ void testConfigurationCheck(const std::filesystem::path &fixtures) {
       }
     }
     if (draft) test::writeFile(draftConfig.emplace(root / "draft.json"), *draft);
-    quantizable.reset();
+    weights.reset();
     return std::string(model::inspectSourceConfiguration(targetFormat, visionFormat, root / "config.json",
-                                                         headerDirectory, draftConfig, &quantizable));
+                                                         headerDirectory, draftConfig, &weights));
   };
   const SourceModel dense = mlxModel(fixtures, "qwen3.8-27b");
   const SourceModel moe = mlxModel(fixtures, "qwen3.6-35b-a3b");
@@ -776,15 +1024,179 @@ void testConfigurationCheck(const std::filesystem::path &fixtures) {
               check("gguf", "none", kMoeGgufConfig, moeHeaders, std::nullopt) == "Qwen3.6-35B-A3B",
           "a GGUF's derived config and headers were not found to be its family");
   // A GGUF none of whose tensors is 16-bit loads the same under either
-  // --weights; one with a BF16 head does not; a checkpoint's weights the
-  // check does not read.
-  require(quantizable == false, "a GGUF of quantized tensors was found to load otherwise under --weights auto");
+  // --weights, in as many bytes; one with a BF16 head does not: its head's
+  // planes take BF16's 516 bytes a 256-value block as stored and Q8_0's 34 a
+  // 32-value block under auto, each plane in whole weight-file alignments; a
+  // checkpoint's weights the check does not read.
+  require(weights && !weights->differ && weights->originalBytes == weights->autoBytes,
+          "a GGUF of quantized tensors was found to load otherwise under --weights auto");
+  const model::Qwen3_8Layout denseLayout;
+  const auto headPlanes = [&](uint32_t format) {
+    const model::GgufPlaneBytes planes =
+        model::ggufPlaneBytes(kQuantFormats[format], denseLayout.vocabularySize, denseLayout.hiddenSize);
+    return planes.plane0 + planes.plane1 + planes.meta;
+  };
+  const uint64_t headBytes = headPlanes(GGUF_FMT_BF16) - headPlanes(GGUF_FMT_Q80);
+  const auto bf16Head = [&] {
+    return weights && weights->differ && weights->originalBytes > weights->autoBytes &&
+           weights->originalBytes - weights->autoBytes + 3 * model::kWeightFileAlignment > headBytes &&
+           weights->originalBytes - weights->autoBytes < headBytes + 3 * model::kWeightFileAlignment;
+  };
   require(check("gguf", "none", kDenseGgufConfig, ggufHeaders(model::Qwen3_8Layout{}, gguf_fixtures::ggmlType("BF16")),
                 std::nullopt) == "Qwen3.8-27B" &&
-              quantizable == true,
+              bf16Head(),
           "a GGUF with a BF16 head was not found to load otherwise under --weights auto");
-  require(check("mlx-affine", "none", moe.config, std::nullopt, std::nullopt) == "Qwen3.6-35B-A3B" && !quantizable,
+  require(check("mlx-affine", "none", moe.config, std::nullopt, std::nullopt) == "Qwen3.6-35B-A3B" && !weights,
           "a checkpoint's check named what --weights auto does to weights it did not read");
+  // A safetensors target with its shards' headers alone, as the installer
+  // reads them before any download: an MLX Qwen3.8-27B 4-bit in groups of 64
+  // (test::mlxTargetTensors), planned as every start plans its checkpoint,
+  // which loads the same under either --weights, or with its head BF16 does
+  // not; one that lacks a tensor is refused, naming it, as its start would
+  // refuse it.
+  const auto shards = [&](const std::vector<test::SyntheticTensor> &tensors) {
+    const std::filesystem::path root = directory.path() / std::to_string(++checks), target = root / "target";
+    std::filesystem::create_directories(target);
+    test::writeFile(root / "config.json", dense.config);
+    test::writeSyntheticHeader(target / "model.safetensors", tensors);
+    weights.reset();
+    return std::string(
+        model::inspectSourceConfiguration("mlx-affine", "none", root / "config.json", target, std::nullopt, &weights));
+  };
+  const auto fourBit = [](const std::string &) { return std::pair{4u, 64u}; };
+  std::vector<test::SyntheticTensor> checkpoint = test::mlxTargetTensors(model::Qwen3_8Layout{}, fourBit);
+  require(shards(checkpoint) == "Qwen3.8-27B" && weights && !weights->differ &&
+              weights->originalBytes == weights->autoBytes,
+          "a checkpoint's headers were not found to plan as its family's");
+  std::vector<test::SyntheticTensor> unquantizedHead;
+  for (const test::SyntheticTensor &tensor : checkpoint)
+    if (!tensor.name.starts_with("language_model.lm_head."))
+      unquantizedHead.push_back(tensor);
+    else if (tensor.name.ends_with(".weight"))
+      unquantizedHead.push_back({tensor.name, "BF16", {tensor.shape[0], tensor.shape[1] * 8}});
+  require(shards(unquantizedHead) == "Qwen3.8-27B" && bf16Head(),
+          "a checkpoint with a BF16 head was not found to load otherwise under --weights auto");
+  std::erase_if(checkpoint, [](const test::SyntheticTensor &tensor) {
+    return tensor.name.starts_with("language_model.model.layers.3.self_attn.o_proj.");
+  });
+  rejects([&] { static_cast<void>(shards(checkpoint)); },
+          "safetensors weights this build cannot load: missing source tensor: "
+          "language_model.model.layers.3.self_attn.o_proj.weight",
+          "a checkpoint's headers lacking a projection were accepted");
+
+  // The 35B shared expert's down projection has 512 inputs. Both 128 and
+  // 160 give four scale columns, but only 128 gives four full groups.
+  const std::string module = "language_model.model.layers.0.mlp.shared_expert.down_proj";
+  auto partial = test::mlxTargetTensors(model::Qwen3_6MoeLayout{}, fourBit);
+  std::erase_if(partial, [&](const auto &tensor) { return tensor.name.starts_with(module + "."); });
+  const auto packed = [&](std::string_view bits, std::string_view group, std::string_view symmetric) {
+    return withQuantizationConfig(moe,
+        R"({"quant_method":"compressed-tensors","format":"pack-quantized","config_groups":{"g":{"targets":["Linear"],)"
+        R"("weights":{"type":"int","strategy":"group","num_bits":)" + std::string(bits) +
+        R"(,"group_size":)" + std::string(group) + R"(,"symmetric":)" + std::string(symmetric) + "}}}}");
+  };
+  const auto integer = [&](const SourceModel &source) {
+    const auto root = directory.path() / std::to_string(++checks);
+    std::filesystem::create_directories(root / "target");
+    test::writeFile(root / "config.json", source.config);
+    test::writeSyntheticHeader(root / "target" / "model.safetensors", partial);
+    std::optional<model::gguf::WeightModes> modes;
+    static_cast<void>(model::inspectSourceConfiguration("mlx-affine", "none", root / "config.json", root / "target",
+                                                         std::nullopt, &modes));
+    return modes.value().originalBytes;
+  };
+  const size_t original = partial.size();
+  partial.push_back({module + ".weight_packed", "I32", {2048, 64}});
+  partial.push_back({module + ".weight_scale", "BF16", {2048, 4}});
+  partial.push_back({module + ".weight_shape", "I64", {2}});
+  const auto symmetric = packed("4", "128", "true"), asymmetric = packed("4", "128", "false");
+  const uint64_t full = integer(symmetric);
+  require(integer(packed("4", "160", "true")) > full, "a short integer group planned the wrong number of scales");
+  const auto mismatch = [&](const SourceModel &source, std::string_view reason = "has no matching integer packing") {
+    rejects([&] { integer(source); }, module + " " + std::string(reason),
+            "a packed projection was accepted despite a conflict: " + std::string(reason));
+  };
+  const auto wrongIndex = [&](const SourceModel &source, const std::string &suffix) {
+    partial.push_back({module + suffix, "I32", {512}});
+    mismatch(source, "has a column index of another packing");
+    partial.pop_back();
+  };
+  wrongIndex(symmetric, ".g_idx");
+  mismatch(asymmetric, "zero points disagree");
+  refuses(packed("4", "128", "null"), "weights symmetric must be true or false", "an unspecified zero was assumed");
+  const auto named = symmetric.with(&SourceModel::config, R"("targets":["Linear"])",
+                                   R"("targets":["language_model.model.layers.0.mlp.shared_expert.down_proj"])");
+  require(integer(named) == full, "a named integer target did not match its module");
+  mismatch(named.with(&SourceModel::config, "shared_expert.down_proj", "shared_expert.gate_proj"));
+  partial.push_back({module + ".qzeros", "I32", {4, 256}});
+  mismatch(symmetric, "mixes weight or zero point packings");
+  partial.pop_back();
+  mismatch(packed("8", "128", "true"));
+  mismatch(packed("4", "64", "true"));
+  mismatch(withQuantizationConfig(moe, "null"));
+  partial.push_back({module + ".weight_zero_point", "I32", {256, 4}});
+  require(integer(asymmetric) == full, "an explicit zero point changed the number of native groups");
+  mismatch(symmetric, "zero points disagree");
+
+  partial.resize(original);
+  partial.push_back({module + ".qweight", "I32", {64, 2048}});
+  partial.push_back({module + ".scales", "F16", {4, 2048}});
+  partial.push_back({module + ".qzeros", "I32", {4, 256}});
+  const auto gptq = withQuantizationConfig(moe, R"({"quant_method":"gptq","bits":4,"group_size":128})");
+  const auto awq = withQuantizationConfig(
+      moe, R"({"quant_method":"awq","bits":4,"group_size":128,"version":"gemm","zero_point":true})");
+  require(integer(gptq) == full, "a GPTQ projection did not load in its declared groups");
+  const auto fixed = gptq.with(&SourceModel::config, R"("bits":4)", R"("bits":4,"sym":true)");
+  require(integer(fixed) == full, "symmetric GPTQ did not accept a stored zero tensor");
+  refuses(fixed.with(&SourceModel::config, R"("sym":true)", R"("sym":1)"), "sym must be true or false",
+          "an invalid GPTQ zero convention was accepted");
+  wrongIndex(gptq, ".weight_g_idx");
+  refuses(gptq.with(&SourceModel::config, R"("group_size":128)", R"("group_size":128.5)"), "must be a whole number",
+          "a fractional group size was rounded down");
+  const auto dynamic = withQuantizationConfig(
+      moe, R"({"quant_method":"gptq","bits":8,"group_size":128,"dynamic":{"+:.*down_proj$":{"bits":4,"group_size":128}}})");
+  require(integer(dynamic) == full, "a declared dynamic packing did not match");
+  const auto ambiguous = dynamic.with(&SourceModel::config, R"("bits":8,"group_size":128)",
+                                      R"("bits":4,"group_size":160)");
+  mismatch(ambiguous, "holds 4 groups of 512 columns");
+  partial.push_back({module + ".g_idx", "I32", {512}});
+  require(integer(ambiguous) > full, "an index disambiguating 128 and 160 did not allow 32-column blocks");
+  const auto inherited = ambiguous.with(&SourceModel::config, R"("dynamic")", R"("sym":true,"dynamic")");
+  require(integer(inherited) > full, "a dynamic GPTQ scheme did not inherit sym");
+  mismatch(inherited.with(&SourceModel::config, R"("bits":4,"group_size":128)", R"("bits":4,"group_size":128,"sym":false)"),
+           "zero points disagree");
+  partial.pop_back();
+  const auto rounded = withQuantizationConfig(
+      moe, R"({"quant_method":"auto-round","bits":8,"group_size":128,"extra_config":{)"
+           R"("language_model.model.layers.0.mlp.shared_expert.down_proj":{"bits":4}}})");
+  require(integer(rounded) == full, "a named AutoRound packing did not match");
+  mismatch(rounded.with(&SourceModel::config, "shared_expert.down_proj", "shared_expert.gate_proj"));
+  const auto pattern = rounded.with(&SourceModel::config, module, ".*down_proj$");
+  require(integer(pattern) == full, "an AutoRound pattern with a distinct packing did not match");
+  const auto mixed = withQuantizationConfig(
+      moe, R"({"quant_method":"auto-round","bits":4,"group_size":128,"extra_config":{".*down_proj$":{"group_size":160}}})");
+  mismatch(mixed, "holds 4 groups of 512 columns");
+  partial.push_back({module + ".g_idx", "I32", {512}});
+  require(integer(mixed) > full, "an AutoRound pattern's group boundary was lost despite its index");
+  partial.pop_back();
+  const auto literal = mixed.with(&SourceModel::config, R"("extra_config":{)",
+                                  R"("extra_config":{"language_model.model.layers.0.mlp.shared_expert.down_proj":{"group_size":128},)");
+  require(integer(literal) == full, "a pattern displaced a literal AutoRound override");
+  mismatch(rounded.with(&SourceModel::config, R"("bits":4)", R"("bits":16)"));
+  mismatch(awq);
+  mismatch(symmetric);
+  mismatch(withQuantizationConfig(moe, "null"));
+  mismatch(withQuantizationConfig(moe,
+      R"({"quant_method":"gptq","bits":4,"group_size":128,"checkpoint_format":"gptq_v2"})")
+               .with(&SourceModel::config, R"("unused": {)", R"("quantization": {)"));
+  partial[original].shape = {512, 256};
+  require(integer(awq) == full, "an AWQ projection did not load in its declared groups");
+  mismatch(gptq);
+  wrongIndex(awq, ".g_idx");
+  wrongIndex(awq, ".weight_g_idx");
+  partial.push_back({module + ".weight_packed", "I32", {2048, 64}});
+  mismatch(awq, "mixes weight or zero point packings");
+
   // A split GGUF's headers, each part's under its name; a part alone is not
   // the target.
   require(check("gguf", "none", kMoeGgufConfig, moeHeaders.split(3), std::nullopt) == "Qwen3.6-35B-A3B",
@@ -803,6 +1215,28 @@ void testConfigurationCheck(const std::filesystem::path &fixtures) {
               check("gguf", "none", kLargeMoeGgufConfig, ggufHeaders(model::kQwen3_5_122BLayout), largeMoe.draft) ==
                   "Qwen3.5-122B-A10B",
           "a Qwen3.5-122B-A10B's configuration was not found to be its family");
+  // Qwen's release of it (release-config.json: Qwen/Qwen3.5-122B-A10B's
+  // config.json at dc4d348443bc), of BF16 weights, states
+  // tie_word_embeddings at its top level alone, where transformers'
+  // composite config keeps it: the text model's keys a text_config leaves
+  // out are read there, and held to the family's alike; one a text_config
+  // states is its own.
+  SourceModel release = largeMoe;
+  release.config = text(fixtures / "qwen3.5-122b-a10b" / "release-config.json");
+  require(check("mlx-affine", "none", release.config, std::nullopt, largeMoe.draft) == "Qwen3.5-122B-A10B",
+          "Qwen's Qwen3.5-122B-A10B release config was not found to be its family");
+  rejects([&] {
+    static_cast<void>(check(
+        "mlx-affine", "none",
+        release.with(&SourceModel::config, R"("tie_word_embeddings": false)", R"("tie_word_embeddings": true)").config,
+        std::nullopt, largeMoe.draft));
+  }, "text config tie_word_embeddings must be false", "a release's tied head at its top level was accepted");
+  require(check("mlx-affine", "none",
+                moe.with(&SourceModel::config, R"("architectures": [)",
+                         R"("tie_word_embeddings": true, "architectures": [)")
+                    .config,
+                std::nullopt, moe.draft) == "Qwen3.6-35B-A3B",
+          "a text_config's own tie_word_embeddings did not stand over its config's");
   rejects([&] { static_cast<void>(check("mlx-affine", "none", moe.config, std::nullopt, largeMoe.draft)); },
           "draft config hidden_size mismatch: checkpoint 3072, runtime 2048", "a larger family's draft was accepted");
   rejects([&] { static_cast<void>(check("mlx-affine", "none", largeMoe.config, std::nullopt, moe.draft)); },
@@ -1054,10 +1488,11 @@ void testFlint(const std::filesystem::path &fixtures) {
     refuses(masked(token), "is not one of the target's reserved tokens 150019 to 150143",
             "a Flint draft's mask token outside the reserved tokens was accepted");
   // mlx-community's MLX Flint (its quantization trimmed to a few layers'
-  // entries) makes the same layout from safetensors; the release's
-  // config.json, which states no quantization, is no MLX checkpoint.
+  // entries) makes the same layout from safetensors, and so does the
+  // release's config.json, which states no quantization: its BF16
+  // checkpoint's.
   SourceModel mlx = flint.with(&SourceModel::record, R"("gguf")", R"("mlx-affine")");
-  refuses(mlx, "this model requires an MLX checkpoint", "an MLX Flint without its quantization was accepted");
+  require(inspect(mlx).target == descriptor.target, "the release's Flint made another descriptor than its GGUF");
   mlx.config = text(fixtures / "flint" / "mlx-config.json");
   const model::ModelDescriptor mlxDescriptor = inspect(mlx);
   require(mlxDescriptor.targetSource == model::TargetSource::Safetensors && mlxDescriptor.family() == "Flint" &&
@@ -1171,6 +1606,11 @@ void testInkling2(const std::filesystem::path &fixtures) {
   refuses(derived.with(&SourceModel::config, R"("num_experts": 128, "eos_token_id": 200006)",
                        R"("num_experts": 128, "eos_token_id": 200007)"),
           "text config eos_token_id mismatch", "another stop token was accepted");
+  // The release states its stop token at its config's top level alone,
+  // which its text model's keys are read from where a text_config leaves
+  // them out.
+  refuses(release.with(&SourceModel::config, R"("eos_token_id": 200006)", R"("eos_token_id": 200007)"),
+          "text config eos_token_id mismatch", "the release's other stop token was accepted");
   refuses(release.with(&SourceModel::config, R"("qk_l2_clip_threshold": 22.627416997969522)",
                        R"("qk_l2_clip_threshold": 22.7)"),
           "text config qk_l2_clip_threshold mismatch", "another query clip was accepted");
@@ -1365,10 +1805,130 @@ void testLoopAdapter(const std::filesystem::path &fixtures) {
           "a loop adapter over Qwen3.8-27B was accepted");
 }
 
+// A root's LoRA adapter is a plain PEFT LoRA, whose rank and scale the
+// descriptor takes, and its modules' own from rank_pattern and alpha_pattern;
+// a configuration that changes what a module computes is refused by the key
+// that does.
+void testLoraAdapter(const std::filesystem::path &fixtures) {
+  const SourceModel dense = mlxModel(fixtures, "qwen3.8-27b");
+  require(!inspect(dense).lora, "a root without an adapter describes one");
+  // As peft saves a plain adapter: the keys of its variants present, and off.
+  const std::string plain =
+      R"({"peft_type":"LORA","r":32,"lora_alpha":64,"use_dora":false,"use_rslora":false,"bias":"none",)"
+      R"("lora_bias":false,"fan_in_fan_out":false,"rank_pattern":{},"alpha_pattern":{},"modules_to_save":null,)"
+      R"("target_modules":["q_proj","v_proj"],"base_model_name_or_path":"Qwen/Qwen3.8-27B"})";
+  const auto with = [&](std::string_view from, std::string_view to) {
+    std::string text = plain;
+    const size_t at = text.find(from);
+    require(at != std::string::npos, "the adapter config has no " + std::string(from));
+    return text.replace(at, from.size(), to);
+  };
+  require(inspect(dense, plain).lora == model::LoraAdapterLayout{32, 2.0f},
+          "a plain adapter's rank and scale are not its r and lora_alpha / r");
+  // PEFT initializes the layers before restoring A and B. Only the original
+  // base plus the saved factors can be reproduced by an additive adapter.
+  const auto initialized = [&](std::string_view value) {
+    return inspect(dense, with(R"("r":32)", R"("r":32,"init_lora_weights":)" + std::string(value))).lora;
+  };
+  for (const auto value : {"true", "false", "null", R"("gaussian")", R"("eva")", R"("orthogonal")",
+                           R"("mica")", R"("nora")", R"(true,"loftq_config":{"loftq_bits":4})"})
+    require(initialized(value) == model::LoraAdapterLayout{32, 2.0f}, "a plain LoRA initialization was refused");
+  for (const auto value : {R"("pissa")", R"("pissa_niter_16")", R"("olora")", R"("corda")", R"("loftq")",
+                           R"("loftq","loftq_config":{"loftq_bits":4})", R"("unknown")", "1"})
+    rejects([&] { static_cast<void>(initialized(value)); }, "init_lora_weights",
+            "an unsupported LoRA initialization was accepted: " + std::string(value));
+  // rsLoRA scales by alpha over the rank's root.
+  model::LoraAdapterLayout rsLora(16, 2.0f);
+  rsLora.alpha = 8;
+  rsLora.rsLora = true;
+  require(inspect(dense, with(R"("r":32,"lora_alpha":64,"use_dora":false,"use_rslora":false)",
+                              R"("r":16,"lora_alpha":8,"use_dora":false,"use_rslora":true)"))
+                  .lora == rsLora,
+          "an rsLoRA adapter's scale is not lora_alpha over the root of r");
+  // rank_pattern and alpha_pattern: each key's rank or alpha, as written; the
+  // modules take them as PEFT matches the keys (model/LoraAdapter.cpp).
+  model::LoraAdapterLayout patterned(32, 2.0f);
+  patterned.rankPattern = {{"linear_attn.out_proj", 8}, {"model.language_model.layers.3.self_attn.o_proj", 256}};
+  patterned.alphaPattern = {{"linear_attn.out_proj", 16}, {"mlp.gate", 32}};
+  require(inspect(dense, with(R"("rank_pattern":{},"alpha_pattern":{})",
+                              R"("rank_pattern":{"linear_attn.out_proj":8,)"
+                              R"("model.language_model.layers.3.self_attn.o_proj":256},)"
+                              R"("alpha_pattern":{"linear_attn.out_proj":16,"mlp.gate":32})"))
+                  .lora == patterned,
+          "an adapter's rank_pattern and alpha_pattern are not its layout's");
+  // layers_to_transform and layers_pattern choose the layers PEFT trains, whose
+  // modules alone its file holds: the plain adapter's layout.
+  for (const std::string_view layers : {R"("layers_to_transform":[0,2],"layers_pattern":"layers",)",
+                                        R"("layers_to_transform":3,"layers_pattern":["layers"],)"})
+    require(inspect(dense, with(R"("modules_to_save":null,)", std::string(layers) + R"("modules_to_save":null,)"))
+                    .lora == model::LoraAdapterLayout{32, 2.0f},
+            "an adapter of the layers " + std::string(layers) + " is not the plain adapter's layout");
+  for (const auto &[from, to, what] : std::initializer_list<std::array<std::string_view, 3>>{
+           {R"("rank_pattern":{})", R"("rank_pattern":{"q_proj":257})", "rank_pattern rank of q_proj is not in"},
+           {R"("rank_pattern":{})", R"("rank_pattern":{"q_proj":0})", "rank_pattern rank of q_proj is not in"},
+           {R"("rank_pattern":{})", R"("rank_pattern":{"q_proj":1.5})", "rank_pattern rank of q_proj is not in"},
+           {R"("alpha_pattern":{})", R"("alpha_pattern":{"q_proj":0})", "alpha_pattern alpha of q_proj is not positive"},
+           {R"("rank_pattern":{})", R"("rank_pattern":{"layers\\.[0-3]\\.q_proj":8})",
+            "rank_pattern key \"layers\\.[0-3]\\.q_proj\" is not a module name Splash matches"},
+           {R"("rank_pattern":{})", R"("rank_pattern":["q_proj"])", "rank_pattern is not an object"}})
+    rejects([&] { static_cast<void>(inspect(dense, with(from, to))); }, std::string(what),
+            "an adapter whose " + std::string(what) + " was accepted");
+  for (const auto &[from, to, key] : std::initializer_list<std::array<std::string_view, 3>>{
+           {R"("use_dora":false)", R"("use_dora":true)", "use_dora"},
+           {R"("modules_to_save":null)", R"("kasa_config":{})", "kasa_config"},
+           {R"("bias":"none")", R"("bias":"all")", "bias"},
+           {R"("lora_bias":false)", R"("lora_bias":true)", "lora_bias"},
+           {R"("fan_in_fan_out":false)", R"("fan_in_fan_out":true)", "fan_in_fan_out"},
+           {R"("modules_to_save":null)", R"("modules_to_save":["lm_head"])", "modules_to_save"}})
+    rejects([&] { static_cast<void>(inspect(dense, with(from, to))); },
+            "the LoRA adapter sets " + std::string(key) + ", which Splash does not apply",
+            "an adapter with " + std::string(key) + " was accepted");
+  // Every such key at once; routed experts' target_parameters with the modules Splash applies.
+  rejects([&] {
+            static_cast<void>(inspect(dense, with(R"("use_dora":false,"use_rslora":false,"bias":"none",)",
+                                                  R"("use_dora":true,"use_rslora":false,"bias":"all",)")));
+          },
+          "the LoRA adapter sets use_dora, bias, which Splash does not apply", "an adapter of two variants was accepted");
+  rejects([&] {
+            static_cast<void>(inspect(
+                dense, with(R"("modules_to_save":null,)",
+                            R"("modules_to_save":null,"target_parameters":["mlp.experts.gate_up_proj","mlp.experts.down_proj"],)")));
+          },
+          "the LoRA adapter sets target_parameters (mlp.experts.gate_up_proj, mlp.experts.down_proj: LoRA of routed "
+          "experts, which Splash runs none of; it applies lm_head and the decoder layers' self_attn q_proj",
+          "an adapter of routed experts was accepted");
+  rejects([&] { static_cast<void>(inspect(dense, with(R"("peft_type":"LORA")", R"("peft_type":"LOHA")"))); },
+          "is not a PEFT LoRA", "an adapter of another kind was accepted");
+  for (const std::string_view rank : {R"("r":0,)", R"("r":257,)", R"("r":1.5,)"})
+    rejects([&] { static_cast<void>(inspect(dense, with(R"("r":32,)", rank))); }, "the LoRA adapter's rank is not in",
+            "an adapter of a rank Splash does not take was accepted");
+  rejects([&] { static_cast<void>(inspect(dense, with(R"("lora_alpha":64)", R"("lora_alpha":0)"))); },
+          "its alpha is not positive", "an adapter without a scale was accepted");
+  for (const char *field : {"", R"("use_rslora":null,)"})
+    require(inspect(dense, with(R"("use_rslora":false,)", field)).lora == model::LoraAdapterLayout{32, 2.0f},
+            "an unset use_rslora changed the plain adapter's scale");
+  for (const std::string value : {"1", "0", "2", "-1", "0.125", R"("false")"})
+    rejects([&] { static_cast<void>(inspect(dense, with(R"("use_rslora":false)", R"("use_rslora":)" + value))); },
+            "use_rslora must be true or false", value + " accepted as use_rslora");
+  rejects([&] {
+            static_cast<void>(
+                inspect(dense, with(R"("use_dora":false)", R"("use_dora":false,"alora_invocation_tokens":[1])")));
+          },
+          "the LoRA adapter sets alora_invocation_tokens, which Splash does not apply",
+          "an adapter with alora_invocation_tokens was accepted");
+  // The modules are the Qwen layers': a family of other layers takes none.
+  const SourceModel inkling{
+      R"({"version":1,"model":"community/fine-tune","target_format":"gguf","vision_format":"none"})",
+      text(fixtures / "inkling-2-mini" / "config.json"), text(fixtures / "inkling-2-mini" / "draft" / "config.json")};
+  rejects([&] { static_cast<void>(inspect(inkling, plain)); }, "Splash applies no LoRA adapter to Inkling-2-Mini",
+          "an Inkling-2-Mini adapter was accepted");
+}
+
 int main(int argc, char **argv) {
   try {
     if (argc != 2) throw std::invalid_argument("usage: model-configuration FIXTURES");
     testFamilies(argv[1]);
+    testLoraAdapter(argv[1]);
     testSources();
     testOneRulePerValue(argv[1]);
     testQuantization(argv[1]);
@@ -1381,8 +1941,9 @@ int main(int argc, char **argv) {
     testNextLayerMix(argv[1]);
     testLoopAdapter(argv[1]);
     testDraftHeads(argv[1]);
-    std::cout << "model configuration: every family, sources, one rule per value, quantization, vision, pruned "
-                 "experts, the installer's check, YaRN, Flint, Inkling-2-Mini, the next layer's mix, loop adapters, draft heads PASS\n";
+    std::cout << "model configuration: every family, LoRA adapters, sources, one rule per value, quantization, vision, "
+                 "pruned experts, the installer's check, YaRN, Flint, Inkling-2-Mini, the next layer's mix, loop "
+                 "adapters, draft heads PASS\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';
     return 1;

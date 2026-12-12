@@ -16,7 +16,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from dev.tools import package, publish_test
+from dev.tools import package, package_brew, publish_test
 from install import paths
 
 
@@ -66,7 +66,7 @@ class PackageTests(unittest.TestCase):
                     mock.patch.object(
                         package.subprocess,
                         "run",
-                        return_value=subprocess.CompletedProcess([], 0),
+                        return_value=subprocess.CompletedProcess([], 0, ""),
                     ) as run,
                     mock.patch.object(
                         package.urllib.request,
@@ -77,7 +77,7 @@ class PackageTests(unittest.TestCase):
                     mock.patch("sys.stdout"),
                 ):
                     package.main(["--version", version, "--macos-min", "26.4"])
-                self.assertEqual(run.call_count, 5)
+                self.assertEqual(run.call_count, 7)
                 with tarfile.open(
                     root / f"dist/splash-{version}-arm64-macos26.tar.gz"
                 ) as archive:
@@ -87,6 +87,91 @@ class PackageTests(unittest.TestCase):
                             content = archive.extractfile(member).read()
                             self.assertNotIn(b"hf_legacycredential", content)
                             self.assertNotIn(b"hf_testcredential", content)
+
+    def test_the_archive_records_the_checkout_it_is_built_from(self):
+        # Its commit and whether it was clean, which make release-app checks
+        # of the archive it carries: one built with an edit, since stashed,
+        # or with an untracked source the build takes (the Makefile's
+        # wildcards), whatever git's configuration hides of them, is not
+        # taken for its commit's.
+        isolated = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            mock.patch.dict(os.environ, isolated),
+        ):
+            root = Path(temporary)
+            write_source(root)
+            (root / ".gitignore").write_text("build/\ndist/\n")
+            git = ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com"]
+            for arguments in (["init", "-q"], ["add", "."], ["commit", "-qm", "One"]):
+                subprocess.run(
+                    git + arguments, cwd=root, check=True, capture_output=True
+                )
+            head = subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=root,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            cached = root / "build/release/python-runtime.tar.gz"
+            cached.parent.mkdir()
+            write_distribution(cached, ("python/bin/python3",))
+            run = subprocess.run
+
+            def build(command, **options):
+                # git answers; the build's own steps are left out.
+                if command[0] == "git":
+                    return run(command, **options)
+                return subprocess.CompletedProcess(command, 0)
+
+            # A checksum already carried by an earlier release. Rebuilding
+            # the same version must leave its copy alone.
+            saved = root / "dist/saved"
+            saved.parent.mkdir()
+            saved.write_text("earlier checksum\n")
+            digest = saved.parent / "splash-1.5.0-arm64-macos26.tar.gz.sha256"
+            digest.hardlink_to(saved)
+            for version, edited, untracked in (
+                ("1.5.0", False, False),
+                ("1.5.1", True, False),
+                ("1.5.2", False, True),
+            ):
+                if edited:
+                    (root / "server/server.py").write_text("edited")
+                if untracked:
+                    subprocess.run(
+                        ["git", "checkout", "-q", "server/server.py"],
+                        cwd=root,
+                        check=True,
+                    )
+                    subprocess.run(
+                        ["git", "config", "status.showUntrackedFiles", "no"],
+                        cwd=root,
+                        check=True,
+                    )
+                    (root / "runtime/metal/kernels/decode").mkdir(parents=True)
+                    (root / "runtime/metal/kernels/decode/extra.metal").write_text("")
+                with (
+                    self.subTest(version=version),
+                    mock.patch.object(package, "ROOT", root),
+                    mock.patch.object(package, "PYTHON_SHA256", package.digest(cached)),
+                    mock.patch.object(package.subprocess, "run", side_effect=build),
+                    mock.patch("sys.stdout"),
+                ):
+                    package.main(["--version", version, "--macos-min", "26.4"])
+                name = package.archive_name(version, "26.4")
+                self.assertEqual(saved.read_text(), "earlier checksum\n")
+                self.assertEqual(
+                    (root / f"dist/{name}.tar.gz.sha256").read_text().strip(),
+                    package.digest(root / f"dist/{name}.tar.gz"),
+                )
+                with tarfile.open(root / f"dist/{name}.tar.gz") as archive:
+                    built = json.load(archive.extractfile(f"{name}/release.json"))
+                clean = not (edited or untracked)
+                self.assertEqual(
+                    built, {"version": version, "commit": head, "clean": clean}
+                )
 
     def test_release_has_only_runtime_files_and_excludes_credentials(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -311,6 +396,45 @@ class PackageTests(unittest.TestCase):
                     results.append((namespace["MODELS"], namespace["RUNTIME"]))
                 self.assertEqual(results[0], results[1])
                 self.assertTrue(results[0][0].is_relative_to(root / "home"))
+
+    def test_bottle_trust_is_local_to_the_temporary_formula(self):
+        for supports_trust in (True, False):
+            with (
+                self.subTest(supports_trust=supports_trust),
+                tempfile.TemporaryDirectory() as tmp,
+            ):
+                root = Path(tmp)
+                (root / "splash.rb").write_text("fixture")
+                (root / "Formula").mkdir()
+                calls = []
+                configs = set()
+
+                def run(command, *, env, **kwargs):
+                    _, action, *args = command
+                    configs.add(Path(env["XDG_CONFIG_HOME"]))
+                    calls.append((action, *args))
+                    if action == "info":
+                        raise RuntimeError("stop before install")
+                    output = str(root)
+                    if action == "commands":
+                        output = "install\ntrust\n" if supports_trust else "install\n"
+                    return subprocess.CompletedProcess(command, 0, stdout=output)
+
+                with mock.patch.object(package_brew.subprocess, "run", run):
+                    with self.assertRaisesRegex(RuntimeError, "stop before install"):
+                        package_brew.main(
+                            ["check", "--version", "1.8.1", "--dist", tmp]
+                        )
+                (config,) = configs
+                self.assertFalse(config.exists())
+                self.assertEqual(calls[-1][0], "untap")
+                tap = calls[-1][1]
+                self.assertTrue(tap.startswith("splash-check/package-"))
+                trusts = [call for call in calls if call[0] == "trust"]
+                expected = (
+                    [("trust", "--formula", f"{tap}/splash")] if supports_trust else []
+                )
+                self.assertEqual(trusts, expected)
 
     def test_formula_invokes_bundled_runtime_without_build_or_dependency_install(self):
         text = package.formula(
@@ -832,7 +956,8 @@ class InstallerTests(unittest.TestCase):
         )
 
     def test_printed_tester_instructions_install_from_the_published_repo(self):
-        self.publish("1.0")
+        # The version just uploaded, also with --no-latest, while `latest`
+        # names an earlier one.
         (self.root / "dist").symlink_to(self.releases)
         installer = self.root / "dev/tools/install.sh"
         installer.parent.mkdir(parents=True)
@@ -847,23 +972,6 @@ class InstallerTests(unittest.TestCase):
                 data = Path(data).read_bytes()
             (hub / path_in_repo).write_bytes(data)
 
-        printed = io.StringIO()
-        with (
-            mock.patch.object(publish_test, "ROOT", self.root),
-            mock.patch.object(publish_test, "HfApi") as api,
-            contextlib.redirect_stdout(printed),
-        ):
-            api.return_value.upload_file.side_effect = upload
-            publish_test.main(
-                [
-                    "--version",
-                    "1.0",
-                    "--macos-min",
-                    "26.4",
-                    "--repo",
-                    "owner/splash-releases",
-                ]
-            )
         # This curl serves the uploaded files only to requests that carry the
         # token, as the private repo does.
         commands = self.root / "commands"
@@ -885,20 +993,37 @@ class InstallerTests(unittest.TestCase):
             "shutil.copyfileobj(source, target)\n"
         )
         curl.chmod(0o755)
-        result = subprocess.run(
-            ["/bin/sh", "-c", printed.getvalue().split("run:\n", 1)[1]],
-            env={
-                "PATH": str(commands) + os.pathsep + os.environ["PATH"],
-                "HOME": str(self.root / "home"),
-                "SPLASH_TOKEN": "test-token",
-                "SPLASH_BIN_DIR": str(self.bin),
-            },
-            capture_output=True,
-            text=True,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.current(), "splash-1.0-arm64-macos26")
-        self.assertIn("app/current/install/launcher.py", self.command.read_text())
+        for version, options in (("1.0", []), ("2.0", ["--no-latest"])):
+            with self.subTest(version=version):
+                self.publish(version)
+                printed = io.StringIO()
+                with (
+                    mock.patch.object(publish_test, "ROOT", self.root),
+                    mock.patch.object(publish_test, "HfApi") as api,
+                    contextlib.redirect_stdout(printed),
+                ):
+                    api.return_value.upload_file.side_effect = upload
+                    publish_test.main(
+                        ["--version", version, "--macos-min", "26.4"]
+                        + ["--repo", "owner/splash-releases", *options]
+                    )
+                result = subprocess.run(
+                    ["/bin/sh", "-c", printed.getvalue().split("run:\n", 1)[1]],
+                    env={
+                        "PATH": str(commands) + os.pathsep + os.environ["PATH"],
+                        "HOME": str(self.root / "home"),
+                        "SPLASH_TOKEN": "test-token",
+                        "SPLASH_BIN_DIR": str(self.bin),
+                    },
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.current(), f"splash-{version}-arm64-macos26")
+                self.assertIn(
+                    "app/current/install/launcher.py", self.command.read_text()
+                )
+        self.assertEqual((hub / "latest").read_text(), "1.0\n")
 
 
 if __name__ == "__main__":

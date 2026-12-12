@@ -266,6 +266,9 @@ struct LinearScratch final {
   // The bf16 input rows a rotated projection's quantized segments read
   // (ProjectionShape::rotated), sized by scratchSize(shape, rows).rotated.
   metal::MetalBuffer rotated{};
+  // An updated projection's t = A x and base sums before the epilogue.
+  metal::MetalBuffer loraDown{};
+  metal::MetalBuffer loraRows{};
 };
 // One layer's SwiGLU projections: down(silu(gate x) * up x).
 struct SwiGluProjections final {
@@ -280,7 +283,7 @@ struct PrefillFfnBuffers final {
   LinearScratch scratch;
 };
 struct LinearScratchSize final {
-  uint64_t input = 0, sums = 0, partials = 0, counters = 0, rotated = 0;
+  uint64_t input = 0, sums = 0, partials = 0, counters = 0, rotated = 0, loraDown = 0, loraRows = 0;
   // Grows each field to hold `other`'s too.
   LinearScratchSize &include(const LinearScratchSize &other) noexcept {
     input = std::max(input, other.input);
@@ -288,6 +291,8 @@ struct LinearScratchSize final {
     partials = std::max(partials, other.partials);
     counters = std::max(counters, other.counters);
     rotated = std::max(rotated, other.rotated);
+    loraDown = std::max(loraDown, other.loraDown);
+    loraRows = std::max(loraRows, other.loraRows);
     return *this;
   }
 };
@@ -335,6 +340,10 @@ public:
   [[nodiscard]] LinearInput input() const noexcept;
   [[nodiscard]] LinearScratchSize scratchSize() const noexcept;
   [[nodiscard]] uint64_t gateScratchBytes() const noexcept;
+  // The plan's tile and configuration over its rows without its epilogue:
+  // the sums a kernel after it adds a LoRA update to (Linear::add). A tile
+  // takes the same rows whatever its epilogue.
+  [[nodiscard]] LinearPlan sums() const;
 
 private:
   friend class Linear;
@@ -413,7 +422,8 @@ public:
                                 LinearEpilogue epilogue = LinearEpilogue::None, const Projection *gate = nullptr,
                                 uint32_t chunkRows = 0) const;
   // Rows of storage a step of `rows` rows binds for a projection of `shape`:
-  // the most storageRows of its plans, a one-pass gate/up pair's among them.
+  // the most storageRows of its plans, a one-pass gate/up pair's among them,
+  // and with a LoRA update a pair's up plan of its own (addSwiGlu).
   [[nodiscard]] uint32_t storageRows(uint32_t rows, ProjectionShape shape) const;
   // The scratch of every plan of up to `rows` rows of a projection of
   // `shape`, every epilogue and every tile the device may run them on: the
@@ -444,7 +454,9 @@ public:
   // policy plans a HyperMix workload as it plans the plain one, so its gate
   // sums and stream average match the two dispatches bit for bit.
   [[nodiscard]] static bool takesHyperMix(const LinearPlan &plan, const Projection &projection) noexcept;
-  // Returns what the scratch table describes after the dispatch.
+  // Returns what the scratch table describes after the dispatch. For an
+  // updated projection, lora_tile adds B(Ax) to the base plan's FP32 sums
+  // before applying the epilogue and rounding once.
   PreparedInput add(metal::CommandGraph &graph, LinearBuffers buffers,
                     const Projection &projection, const LinearPlan &plan,
                     const Projection *gate = nullptr) const;
@@ -463,7 +475,7 @@ public:
   // one gate/up plan where the chunk's rows run the decode tiles, otherwise a
   // gate plan and an up plan that takes what gate's plan leaves of x in the
   // scratch table; `normalized` describes what its producer wrote of the
-  // first plan's input (swiGluInput).
+  // first plan's input (swiGluInput). An updated gate or up runs separately.
   void addSwiGlu(metal::CommandGraph &graph, const SwiGluProjections &ffn, const PrefillFfnBuffers &buffers,
                  metal::MetalBuffer residual, metal::MetalBuffer output, uint32_t rows, uint32_t chunkRows = 0,
                  PreparedInput normalized = {}) const;
@@ -472,6 +484,9 @@ public:
   [[nodiscard]] LinearInput swiGluInput(const SwiGluProjections &ffn, uint32_t rows, uint32_t chunkRows = 0) const;
 
 private:
+  PreparedInput addPlan(metal::CommandGraph &graph, LinearBuffers buffers, const Projection &projection,
+                        const LinearPlan &plan, const Projection *gate) const;
+  [[nodiscard]] bool pairs(const SwiGluProjections &ffn, uint32_t rows, uint32_t chunkRows) const;
   // The partials and counters a dispatch of `splits` K partitions binds: the
   // scratch's, or for one partition, which reads neither, the output.
   [[nodiscard]] static std::array<metal::MetalBuffer, 2> splitScratch(const LinearBuffers &buffers,
