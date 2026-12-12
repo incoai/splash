@@ -23,7 +23,7 @@ class RuntimeInstrumentation;
 // those whose draft at each depth (from 1) the target accepted; and the wall
 // time its chains took.
 struct HeadDraftCounts final {
-  enum Skip : uint32_t { ConstrainedPrefill, FirstCycle, Other, kSkips };
+  enum Skip : uint32_t { ConstrainedPrefill, FirstCycle, Other, Lookup, kSkips };
   uint64_t requests = 0;
   uint64_t drafted = 0, verified = 0, lost = 0;
   std::array<uint64_t, kSkips> skipped{};

@@ -1618,6 +1618,12 @@ struct Runtime::Impl {
                                                                                    : HeadDraftCounts::FirstCycle];
         continue;
       }
+      // A lookup chain takes the cycle wherever it matches (proposeChain), so a head chain drafted here would be
+      // dropped: 52% of the chains of a day of loop traffic were, 6% of its decode time.
+      if (!entry.lookup.proposals(1).empty()) {
+        ++entry.headCounts.skipped[HeadDraftCounts::Lookup];
+        continue;
+      }
       const auto start = AwakeClock::now();
       CommandGraph graph;
       targetModel->addHeadDraft(graph, kvPages,
@@ -4172,7 +4178,8 @@ std::string HeadDraftCounts::describe(uint32_t depth) const {
   }
   text << " · drafted " << drafted << " · verified " << verified << " · accepted " << total << " (by depth "
        << depths << ") · replaced " << lost << " · not drafted "
-       << skipped[ConstrainedPrefill] + skipped[FirstCycle] + skipped[Other] << " (constrained prefill "
+       << skipped[ConstrainedPrefill] + skipped[FirstCycle] + skipped[Other] + skipped[Lookup]
+       << " (lookup chain " << skipped[Lookup] << ", constrained prefill "
        << skipped[ConstrainedPrefill] << ", first cycle " << skipped[FirstCycle] << ", other " << skipped[Other]
        << ") · drafter " << std::fixed << std::setprecision(1) << milliseconds << " ms, "
        << std::setprecision(2) << (drafted ? milliseconds / static_cast<double>(drafted) : 0.0) << " ms/chain";
