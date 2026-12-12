@@ -93,8 +93,10 @@ def _run_held(command, *, relay=None, **options):
         with subprocess.Popen(command, **options) as program:
             try:
                 signal.pthread_sigmask(signal.SIG_UNBLOCK, STOP_SIGNALS)
-                for line in program.stdout if relay is not None else ():
-                    relay(line)
+                if relay is not None:
+                    assert program.stdout is not None
+                    for line in program.stdout:
+                        relay(line)
                 return program.wait()
             except BaseException:
                 program.terminate()
@@ -422,7 +424,11 @@ def _server(args, model_dir, record):
         PYTHONUNBUFFERED="1",
         TRANSFORMERS_VERBOSITY="error",
         PYTHONPATH=str(ROOT),
-        **serve_options.serve_environment(args),
+        **{
+            key: value
+            for key, value in serve_options.serve_environment(args).items()
+            if key is not None
+        },
     )
     return command, environment
 

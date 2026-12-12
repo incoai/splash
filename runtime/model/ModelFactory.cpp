@@ -109,6 +109,7 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
         // step stages and prefetches from the family.
         SparseRowStoreOptions table = streamedTableRows(layout);
         table.cacheBytes = options.streamedTableBytes;
+        table.warmBytes = options.streamedTableWarmBytes;
         table.readers = options.readers;
         table.fileCache = options.tableFileCache;
         switch (descriptor.targetSource) {

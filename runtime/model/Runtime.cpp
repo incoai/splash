@@ -28,6 +28,7 @@
 #include "ops/RoPE.hpp"
 #include "ops/RowCopy.hpp"
 #include "ops/Sampling.hpp"
+#include "ops/SealKvStore.hpp"
 #include "ops/Vision.hpp"
 
 #include <algorithm>
@@ -44,6 +45,7 @@
 #include <iterator>
 #include <limits>
 #include <list>
+#include <memory>
 #include <numeric>
 #include <optional>
 #include <span>
@@ -566,6 +568,19 @@ struct Runtime::Impl {
   };
   std::vector<std::weak_ptr<const HeldState>> stateHolds;
   std::array<PageTableBinding, kLaneCount> pageTableBindings{};
+  // One state lane's SealKV seal walk: the context's page-table copy — the
+  // store reads it as a command does, sized for every table a command can
+  // carry — the sidecar storage, and the store that seals the walk's
+  // blocks. Built on the lane's first committed cycle; a lane that never
+  // decodes never pays for the storage.
+  struct SealLane final {
+    uint64_t requestId = 0;
+    std::vector<uint32_t> table;
+    std::vector<std::byte> storage;
+    std::unique_ptr<ops::SealKvStore> store;
+    uint64_t revision = 0;
+  };
+  std::array<SealLane, kLaneCount> sealLanes;
   ModelTelemetry counters;
   // Each place that builds a step's command graph; graphs from one site
   // share a shape.
@@ -621,6 +636,10 @@ struct Runtime::Impl {
   // The readers of spilled K/V, when the target's K/V spills.
   KvBlockCache *blockCache;
   KvHistoryStream *historyStream;
+  // Whether the seal walk seals completed blocks into SealKV codes, and the
+  // payload bits each code's K and V carry (RuntimeResourcesConfig).
+  const bool sealKv;
+  const uint32_t sealPayloadBits;
   // The resident requests the history's staging was reserved for
   // (reserveSpilledReads) since it was last given back, whose prefill
   // commands stream into it. A command in passes reserves it once, before
@@ -796,6 +815,7 @@ struct Runtime::Impl {
                    geometry.target.draftVocabulary, geometry.target.logitFinish(), geometry.target.stopTokens,
                    geometry.target.narrowDraftVocabulary),
         aneFfn(value.aneFfn), blockCache(value.blockCache), historyStream(value.historyStream),
+        sealKv(value.sealKv), sealPayloadBits(value.sealPayloadBits),
         limits(splash::model::commandLimits(geometry, aneFfn ? aneFfn->minimumRows() : 0)) {
     if (states.layout() != model.stateLayout(states.layout().target.format, states.layout().target.cachedCodes) ||
         kvPages.layout() != model.targetKvLayout(kvPages.layout().format) || !blockCache != !historyStream) {
@@ -3288,6 +3308,41 @@ struct Runtime::Impl {
     return true;
   }
 
+  // Advances one state lane's seal walk: syncs the lane's page-table copy
+  // to its command's table, builds the lane's store on its first cycle, and
+  // seals every context block the committed rows complete. `stateLane` is
+  // the serving request's state lane, which its context keeps. The pool's
+  // pages hold the rows exactly as the kernels wrote them, so the walk reads
+  // them from there; a block whose page is absent or in Index form stays
+  // unstored and a later cycle retries it.
+  void sealSealedBlocks(uint32_t stateLane, const ModelBatchItem &item, uint32_t retained) {
+    if (!sealKv) return;
+    SealLane &seal = sealLanes[stateLane];
+    if (item.requestId != seal.requestId) {
+      // The lane serves a new context: its walk restarts from block zero,
+      // and the store reads the new context's table.
+      seal.requestId = item.requestId;
+      seal.revision = 0;
+      seal.store.reset();
+    }
+    if (!seal.store) {
+      const kv::Layout pool = kvPages.layout();
+      const ops::SealKvStorageLayout sidecar{pool.attentionLayers, pool.kvHeads, pool.headDimension,
+                                             sealPayloadBits, sealPayloadBits, geometry.target.contextTokens()};
+      seal.table.assign(kMaximumPageTableEntries, kv::kAbsentPage);
+      seal.storage.assign(sidecar.totalBytes(), std::byte{0});
+      seal.store = std::make_unique<ops::SealKvStore>(
+          pool, [this](uint32_t page, uint32_t layer) { return kvPages.layerSpans(page, layer); },
+          seal.table, sidecar, seal.storage);
+    }
+    if (item.pageTableRevision != seal.revision) {
+      seal.revision = item.pageTableRevision;
+      std::copy(item.pageTable.begin(), item.pageTable.end(), seal.table.begin());
+      std::fill(seal.table.begin() + item.pageTable.size(), seal.table.end(), kv::kAbsentPage);
+    }
+    counters.sealedBlocks += seal.store->advance(uint64_t{item.logicalPosition} + retained);
+  }
+
   // A cycle's results once its command completed, which ends the command's
   // reads of spilled K/V; `step` the rows it laid out. Where it can
   // give a sample (no constrained lane, its step chosen by the
@@ -3334,6 +3389,13 @@ struct Runtime::Impl {
       laneResult.failure = invalidSelection({retainedTokens(laneResult), laneResult.retained}, laneResult.rows.first,
                                             laneResult.retainedRows);
     }
+    // The commit wrote every lane's retained rows to the pool; the blocks
+    // those rows complete seal from the pool's pages on this host walk. Each
+    // lane seals on its state lane's slot, which a request keeps for its
+    // context: the scheduler's batch order shifts lanes when one completes,
+    // and a walk followed the batch slot would re-seal the whole context.
+    for (uint32_t lane = 0; lane < items.size(); ++lane)
+      sealSealedBlocks(lanes[lane].request->stateLane, items[lane], lanes[lane].retained);
     // A cycle whose every lane commits teaches the verify budget its lanes'
     // labels and its cost, and the lookup rates what it verified of its
     // lanes' lookup chains, but a constrained lane's: its masks reject the
@@ -4279,6 +4341,24 @@ Runtime::decodeAsync(const BatchPlan &plan,
     depths[lane] = std::min({left, kDecodeRows, cutoff && cutoff->row ? cutoff->row + 1 : kDecodeRows}) - 1;
     proposals[lane] = impl_->proposeChain(entry, lane, policy, depths[lane]);
     curves[lane] = impl_->laneCurve(entry, proposals[lane], depths[lane]);
+    // Seppia cuts its draft walk by the same ratio it prices a cycle by, and
+    // the rows a lane would draft past this depth are GPU time its rows are
+    // not going to verify (StepCosts::draftDepth). Only where costs choose
+    // the cycle's rows in the first place: under --verify-rows all a cycle's
+    // shape and outputs repeat whatever its draft proposes, so a draft cut
+    // here would break that and buy nothing.
+    // On an M5 Max with Qwen4-35B-A3B, this cut improved aggregate throughput
+    // only at four active lanes; at widths one through three it cost more in
+    // accepted tokens than it saved in cycle time. Keep the Seppia ratio at
+    // the measured width until its costs are calibrated for other widths.
+    if (width == 4 && (impl_->stepCosts || impl_->costLine)) {
+      const uint32_t drafted = std::max(1U, std::min(depths[lane], StepCosts::draftDepth(curves[lane])));
+      if (drafted < depths[lane]) {
+        depths[lane] = drafted;
+        proposals[lane] = impl_->proposeChain(entry, lane, policy, depths[lane]);
+        curves[lane] = impl_->laneCurve(entry, proposals[lane], depths[lane]);
+      }
+    }
     // The rows the lane holds: its anchor and its tree to its depth, or, for
     // a forced chain, which grows no tree beside it, the chain.
     holds[lane] = 1 + (proposals[lane].forced ? std::min(proposals[lane].chain, depths[lane]) : depths[lane]);

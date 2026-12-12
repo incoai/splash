@@ -210,6 +210,8 @@ paths for `--model-dir`, `--draft-model` and `--mmproj`.
 | `--kv-format` | `int8` | Target KV storage: `int8`, `bf16`, or for Qwen4-35B-A3B `nvfp4`. See [KV cache precision](#kv-cache-precision). |
 | `--state-format` | `fp32` | Recurrent state storage: `fp32` or `bf16`. See [state precision](#state-precision). |
 | `--cached-states` | `int8` | Cached recurrent state storage: `int8` codes, or `exact`, in `--state-format`'s precision. See [state precision](#state-precision). |
+| `--seal-kv` | `on` | Seal completed context blocks into SealKV codes in a host-RAM sidecar (`on` or `off`); `off` skips the seal walk and its sidecar. |
+| `--seal-payload-bits` | `4` | The bits each SealKV code's K and V payloads carry: `4` or `2`; `2` takes about half the sidecar at a cost in precision. |
 | `--ple-memory` | Auto | Qwen3.8-Flash-Next and Qwen4-35B-A3B: read the PLE n-gram table from the SSD through a host row cache of this size, e.g. `2G`; `off` loads the whole table, 28.8 GB of Flash-Next's IQ4_NL GGUF and 11.5 GB of Qwen4-35B-A3B's. Auto streams it through a cache of at most the rows of a 128K-token prompt, less where memory is short. See [PLE table streaming](#ple-table-streaming). |
 | `--ple-file-cache` | `off` | An MLX checkpoint's streamed PLE table (Qwen3.8-Flash-Next, Qwen4-35B-A3B): `on` reads its rows' scales and biases through the macOS file cache while the Mac has room for their pages, 1.28 GB of Qwen4-35B-A3B's, outside `--max-memory`, so that a row the row cache lacks is one SSD read instead of three; `off` reads every row uncached. A GGUF's rows read uncached either way. See [PLE table streaming](#ple-table-streaming). |
 | `--expert-memory` | Auto | MoE targets: the memory routed experts keep, e.g. `16G`; they stream through a store of exactly this size, which neither grows nor gives memory back, and read the other experts from the SSD when a step routes them; a size that holds every expert, or `off`, loads them all. Auto loads them all where memory holds them, else gives them what the context leaves, given back down to their floor while requests need it. See [streamed experts](#streamed-experts). |
@@ -561,6 +563,33 @@ and the two that stage) reads a row's blocks into, 16 KiB for rows up to
 excess vector capacity, job metadata, allocator overhead and reader stacks are
 additional, and oversized stages grow their scratch. Other models ignore a
 size with a warning.
+
+A row is read as the aligned 4 KiB blocks it lies in, a direct read that
+leaves nothing in the file cache. Where the Mac's memory, less the engine's
+budget (`--max-memory`) and the spare memory other applications keep, holds
+the table, the engine also reads the table once into the file cache while it
+starts, and is ready once that pass ended: about 6.5 s more for
+Qwen4-35B-A3B's 11.5 GB IQ4_NL table and 12 s more for its 21.8 GB Q8_0
+table from a TB5 NVMe on an M5 Max. A request served during the pass would
+decode at about half its speed, which is why the engine waits; from a drive
+so slow that the pass takes more than a minute, the engine is ready after
+that minute and reads the rest as it reads dropped pages (below). Afterwards
+the table's rows read from memory, and a Qwen4-35B-A3B decode cycle's PLE
+stage takes 0.2 ms rather than 1.1-1.4 ms. The pages are the system's file
+cache, outside the engine's memory: macOS drops them when another process
+needs memory. The engine maps the pages it read, which macOS drops after
+unmapped ones, looks every 10 s whether the table is still in memory, and
+reads the dropped pages again unless the system reports memory pressure: at
+the drive's speed while no request runs, and 2 MiB after each decode step's
+table stage while requests run, about 140 MiB a second beside one stream,
+since a stage that reads behind a longer read takes several times as long. A
+table dropped again soon after waits longer each time.
+`/status` reports this under `streamed_table`: the pass (`warm_bytes`,
+`warmed_bytes`, `warm_ms`), the table's bytes in memory at the last check
+(`warm_resident_bytes`), and the times and bytes read again (`rewarms`,
+`rewarmed_bytes`). Only `--ple-memory off`, which loads the table into the
+engine's own memory and counts it in the budget, keeps every row in memory
+whatever else the Mac runs.
 
 - A step's rows are staged before its PLE layer gathers them: the CPU copies
   each distinct row the step reads once into a small Shared buffer of the

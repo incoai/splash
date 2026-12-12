@@ -168,6 +168,7 @@ struct LaunchOption: Identifiable, Sendable {
     enum Section: String, CaseIterable {
         case main = "Launch Options", memory = "Memory", cache = "SSD Cache"
         case network = "Network and Access", api = "API", requests = "Requests"
+        case debug = "Debug"
     }
 
     enum Kind {
@@ -431,7 +432,7 @@ struct ModelFamily: Decodable, Equatable, Sendable {
 }
 
 extension LaunchOption {
-    static let all: [LaunchOption] = main + memory + cache + network + api + requests
+    static let all: [LaunchOption] = main + memory + cache + network + api + requests + debug
 
     private static let main: [LaunchOption] = [
         LaunchOption(
@@ -498,6 +499,14 @@ extension LaunchOption {
             flag: "--cached-states", title: "Cached state",
             help: "How a hybrid model such as Qwen3.6 keeps the state of each conversation it has cached, in memory and on the SSD. 8-bit takes the least room. Exact keeps the state as Recurrent state runs it, so a conversation goes on exactly where it left off, in up to 3.25 times the room.",
             section: .memory, kind: .choice(standard: "8-bit", choices: [("exact", "Exact")], custom: nil)),
+        LaunchOption(
+            flag: "--seal-kv", title: "SealKV codes",
+            help: "Compresses the KV of finished context blocks into SealKV codes held in host RAM, so a long conversation’s history takes far less room than full KV. Off skips the seal walk.",
+            section: .memory, kind: .choice(standard: "On", choices: [("off", "Off")], custom: nil)),
+        LaunchOption(
+            flag: "--seal-payload-bits", title: "SealKV payload",
+            help: "The bits each SealKV code's K and V payloads carry. 2-bit takes about half the room of 4-bit, at a cost in precision.",
+            section: .memory, kind: .choice(standard: "4-bit", choices: [("2", "2-bit")], custom: nil)),
         LaunchOption(
             flag: "--expert-memory", title: "Expert cache",
             help: "MoE expert weights kept in memory; the others are read from the SSD as needed. Auto gives them what the context leaves. All keeps every expert in memory.",
@@ -690,6 +699,33 @@ extension LaunchOption {
             flag: "--allow-idle-sleep", title: "Keep Mac awake while answering",
             help: "The Mac doesn’t sleep in the middle of an answer; the display still may.",
             section: .requests, kind: .toggle(on: false)),
+    ]
+
+    /// Knobs the Server screen doesn’t offer: they steer the same engine the options above do,
+    /// for testing a build.
+    private static let debug: [LaunchOption] = [
+        LaunchOption(
+            flag: "--ple-file-cache", title: "PLE file cache",
+            help: "Reads the scales and biases of an MLX checkpoint’s streamed PLE table through the macOS file cache "
+                + "while the Mac has room for their pages (1.28 GB of Qwen4-35B-A3B’s), so a row the row cache lacks "
+                + "is one SSD read instead of three. The pages sit outside Memory limit and are dropped under memory "
+                + "pressure. Off by default; a GGUF’s rows read uncached either way.",
+            section: .debug, kind: .choice(standard: "Off", choices: [("on", "On")], custom: nil)),
+        LaunchOption(
+            flag: "--reasoning-effort", title: "Thinking for every request",
+            help: "The effort of every Chat, Responses and Messages request, whatever the request asks; none turns "
+                + "thinking off. Left alone, each request’s own stands.",
+            section: .debug,
+            kind: .choice(standard: "Each Request’s Own",
+                          choices: [("none", "No Thinking"), ("minimal", "Minimal"), ("low", "Low"), ("medium", "Medium"),
+                                    ("high", "High"), ("xhigh", "Extra High"), ("max", "Max")], custom: nil)),
+        LaunchOption(
+            flag: "--chat-template-file", title: "Chat template file",
+            help: "A Jinja chat template to render every request with, in place of the model’s own; read once "
+                + "at startup.",
+            section: .debug,
+            kind: .text(Value(prompt: "The model’s", message: "The path of a Jinja chat template file.",
+                              parse: { $0.isEmpty ? nil : $0 }), list: false)),
     ]
 
     /// What the options of the SSD cache need: the cache itself.

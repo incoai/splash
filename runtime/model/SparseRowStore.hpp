@@ -29,8 +29,11 @@
 #include "model/LatencyHistogram.hpp"
 #include "model/SsdReaders.hpp"
 
+#include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -75,6 +78,34 @@ public:
   virtual void checkUnchanged() = 0;
   // The file's size when it was opened.
   [[nodiscard]] virtual uint64_t size() const = 0;
+  // Reads the file's bytes [offset, offset + bytes) once through the
+  // system's file cache and maps their pages, so that later reads of them
+  // are served from memory for as long as the system keeps the pages: it
+  // drops the pages a process maps after those only its cache holds. False
+  // where the reader cannot (it has no file, or the file at its path is no
+  // longer the one it opened): the store's warm pass then stops. Called from
+  // the store's warming thread, as the two below are.
+  virtual bool warm(uint64_t offset, uint64_t bytes) {
+    static_cast<void>(offset);
+    static_cast<void>(bytes);
+    return false;
+  }
+  // Whether the page of the file that holds `offset` is in memory, or
+  // nothing where the reader cannot tell.
+  [[nodiscard]] virtual std::optional<bool> resident(uint64_t offset) {
+    static_cast<void>(offset);
+    return std::nullopt;
+  }
+  // Warms again the pages of [offset, offset + bytes) that are not in
+  // memory, a run of them at a time, each of at most the bytes `room`
+  // returned for it, once it returned; it ends once `room` returns 0.
+  // Returns the bytes it read.
+  virtual uint64_t warmMissing(uint64_t offset, uint64_t bytes, const std::function<uint64_t()> &room) {
+    static_cast<void>(offset);
+    static_cast<void>(bytes);
+    static_cast<void>(room);
+    return 0;
+  }
 };
 
 // A reader of the source the table's metadata was parsed from, uncached, as
@@ -96,6 +127,21 @@ struct SparseRowStoreOptions final {
   // The ids of a stage whose scratch the working memory holds; a larger
   // stage grows its scratch past that.
   uint32_t stageRows = 0;
+  // The room the system's file cache has for the table beside the engine's
+  // memory. A table no larger is read once into the file cache after the
+  // store is made (RowReader::warm), so that its rows read from memory
+  // rather than the drive: on an M5 Max a cold Qwen4 PLE stage takes
+  // 1.1-1.4 ms a decode cycle, a resident one 0.2 ms. commit() returns once
+  // the pass ended (warmWait). The pages are the system's: outside the
+  // engine's memory, dropped when another process needs them. The store
+  // then reads them again (warmCheck). 0 never warms.
+  uint64_t warmBytes = 0;
+  // The longest commit() waits for the warm pass: 1.7 GiB a second from a
+  // TB5 NVMe, minutes from a slow drive. A pass still running then reads
+  // on between the steps' stages.
+  std::chrono::milliseconds warmWait{60'000};
+  // How often the store looks whether a warmed table is still in memory.
+  std::chrono::milliseconds warmCheck{10'000};
   // --ple-file-cache on: an MLX checkpoint's table reads its rows' scales and
   // biases through the file cache while the host has room for their pages
   // (SafetensorsTarget's TableReader); off, every read is uncached. The store
@@ -142,6 +188,17 @@ struct SparseRowStats final {
   LatencyStats read; // one row's read, any thread
   bool poisoned = false;
   std::string failure;
+  // The warm pass (SparseRowStoreOptions::warmBytes): the bytes it reads (0
+  // without one), has read so far, and its time. After it, the table's bytes
+  // in memory as the last check found them (from a sample of its pages, so
+  // an estimate while some are missing), and the times and bytes the store
+  // read pages again that the system had dropped.
+  uint64_t warmBytes = 0;
+  uint64_t warmedBytes = 0;
+  uint64_t warmNanoseconds = 0;
+  uint64_t warmResidentBytes = 0;
+  uint64_t rewarms = 0;
+  uint64_t rewarmedBytes = 0;
 };
 
 class SparseRowStore final {
@@ -161,11 +218,13 @@ public:
   // thread stacks.
   [[nodiscard]] static uint64_t workingBytes(uint32_t rowBytes, uint32_t prefetchRows, uint32_t stageRows) noexcept;
 
-  // Allocates the cache now. Throws std::invalid_argument when the table is
-  // invalid, ends past the reader's file, the options name no readers, or no
-  // row fits in options.cacheBytes beside the working memory.
+  // Allocates the cache now, and starts the warm pass where
+  // options.warmBytes holds the table. Throws std::invalid_argument when the
+  // table is invalid, ends past the reader's file, the options name no
+  // readers, or no row fits in options.cacheBytes beside the working memory.
   SparseRowStore(SparseRowTable table, std::unique_ptr<RowReader> reader, SparseRowStoreOptions options);
-  // Stops its prefetches; a read in progress finishes first.
+  // Stops its prefetches, its warm pass and the checks after it; a read in
+  // progress finishes first.
   ~SparseRowStore();
   SparseRowStore(const SparseRowStore &) = delete;
   SparseRowStore &operator=(const SparseRowStore &) = delete;
@@ -179,8 +238,11 @@ public:
   // back as it is: until then a page takes memory only once a row is cached
   // in it, so that host memory measured meanwhile counts room the cache
   // takes later. The working memory of stages and prefetches is not
-  // committed, as they allocate it while they run. The engine commits the
-  // store of the model it serves once, before it serves (RuntimeResources).
+  // committed, as they allocate it while they run. It then waits for the
+  // warm pass to end, so that the first request already reads the table
+  // from memory, though no longer than options.warmWait. The engine commits
+  // the store of the model it serves once, before it warms up and serves
+  // (RuntimeResources).
   void commit();
 
   // Stages the rows of `ids` (any order, repeats allowed): row u of `rows`

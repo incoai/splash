@@ -14,8 +14,11 @@
 
 #include <fcntl.h>
 #include <mach/mach.h>
+#include <sys/mman.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -65,8 +68,11 @@ public:
     if (changed) throw SparseRowError("streamed table source was written while the model is loaded: memory");
   }
   [[nodiscard]] uint64_t size() const override { return bytes_.size(); }
+  // Cannot warm (it has no file) unless a hook says it did.
+  bool warm(uint64_t, uint64_t) override { return warmHook && warmHook(); }
 
   std::function<void(uint64_t row)> hook;
+  std::function<bool()> warmHook;
   std::atomic<bool> changed{false};
   std::atomic<uint64_t> reads{0};
 
@@ -541,6 +547,138 @@ void readsRowsAcrossBlocks(const std::filesystem::path &directory) {
   require(!wrong.load(), "a row read across aligned blocks differs from the file's");
 }
 
+// Drops the file's pages from memory, as the system does when another process
+// needs them; false where none of the file's pages left.
+bool dropFromMemory(const std::filesystem::path &path, uint64_t bytes) {
+  const int file = open(path.c_str(), O_RDONLY);
+  require(file >= 0, "the warm test cannot open its file");
+  void *const map = mmap(nullptr, bytes, PROT_READ, MAP_SHARED, file, 0);
+  require(map != MAP_FAILED, "the warm test cannot map its file");
+  msync(map, bytes, MS_INVALIDATE);
+  std::vector<char> states((bytes + size_t(getpagesize()) - 1) / size_t(getpagesize()));
+  require(mincore(map, bytes, states.data()) == 0, "the warm test cannot ask which pages are in memory");
+  munmap(map, bytes);
+  close(file);
+  return std::ranges::any_of(states, [](char state) { return !(state & MINCORE_INCORE); });
+}
+
+// A store whose options hold room for its table reads the table once into
+// the file cache (SparseRowStoreOptions::warmBytes): all of its bytes from a
+// file, none from a reader that cannot, none when the table is larger than
+// the room. Its rows stage the same meanwhile, commit() returns once the
+// pass ended or took longer than warmWait, the pages the system drops
+// afterwards are read again, and a store that goes during the pass stops it.
+void warmsTheTable(const std::filesystem::path &directory) {
+  const auto path = directory / "warm.bin";
+  const uint64_t rows = (uint64_t{20} << 20) / rowBytes; // 20 MiB: three of the pass's 8 MiB chunks
+  const std::vector<uint8_t> bytes = randomBytes(kOffset + rows * rowBytes, 13);
+  splash::test::writeFile(path, bytes);
+  const uint64_t tableBytes = rows * rowBytes;
+  const auto warmed = [&](uint64_t room) {
+    SparseRowStoreOptions options = optionsOf(bytesFor(1024, 64), 2, 64);
+    options.warmBytes = room;
+    options.warmCheck = std::chrono::milliseconds(10);
+    return std::make_unique<SparseRowStore>(tableOf(rows), openRowReader(std::make_shared<WeightSource>(path)),
+                                            std::move(options));
+  };
+  {
+    const std::unique_ptr<SparseRowStore> store = warmed(tableBytes);
+    std::vector<uint8_t> staged(rowBytes);
+    std::vector<uint32_t> slots(1);
+    const std::vector<uint32_t> last{uint32_t(rows - 1)};
+    store->stage(last, staged, slots, SparseRowUse::Decode);
+    require(std::memcmp(staged.data(), bytes.data() + kOffset + (rows - 1) * rowBytes, rowBytes) == 0,
+            "a row staged during the warm pass differs from the file's");
+    store->commit();
+    SparseRowStats stats = store->stats();
+    require(stats.warmBytes == tableBytes && stats.warmedBytes == tableBytes &&
+                stats.warmResidentBytes == tableBytes && !stats.rewarms && !stats.poisoned,
+            "commit() returned before the warm pass read the whole table");
+    // Dropped pages are read again at the next check, unless the system
+    // reports memory pressure (the store then waits) or drops none.
+    int pressure = 1;
+    size_t size = sizeof pressure;
+    sysctlbyname("kern.memorystatus_vm_pressure_level", &pressure, &size, nullptr, 0);
+    if (pressure <= 1 && dropFromMemory(path, bytes.size())) {
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+      do {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        stats = store->stats();
+      } while ((!stats.rewarms || stats.warmResidentBytes < tableBytes) && std::chrono::steady_clock::now() < deadline);
+      require(stats.rewarms && stats.rewarmedBytes && stats.rewarmedBytes <= stats.rewarms * tableBytes &&
+                  stats.warmResidentBytes == tableBytes,
+              "the store did not read the dropped pages of its table again");
+      const std::vector<uint32_t> first{0};
+      store->stage(first, staged, slots, SparseRowUse::Decode);
+      require(std::memcmp(staged.data(), bytes.data() + kOffset, rowBytes) == 0,
+              "a row staged after the table was read again differs from the file's");
+      // While steps run, a stage every fraction of a millisecond here, the
+      // pages are read again between the stages, a short read after each.
+      std::atomic<bool> staging{true};
+      std::atomic<uint64_t> wrong{0};
+      std::thread stager([&] {
+        std::vector<uint8_t> row(rowBytes);
+        std::vector<uint32_t> slot(1);
+        for (uint32_t id = 0; staging.load(); id = (id + 7919) % uint32_t(rows)) {
+          store->stage(std::vector<uint32_t>{id}, row, slot, SparseRowUse::Decode);
+          if (std::memcmp(row.data(), bytes.data() + kOffset + uint64_t(id) * rowBytes, rowBytes)) wrong.fetch_add(1);
+          std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
+      });
+      const uint64_t before = stats.rewarms;
+      if (dropFromMemory(path, bytes.size())) {
+        const auto busyDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        do {
+          std::this_thread::sleep_for(std::chrono::milliseconds(5));
+          stats = store->stats();
+        } while ((stats.rewarms == before || stats.warmResidentBytes < tableBytes) &&
+                 std::chrono::steady_clock::now() < busyDeadline);
+        staging.store(false);
+        stager.join();
+        require(stats.rewarms > before && stats.warmResidentBytes == tableBytes,
+                "the store did not read its dropped pages again while stages ran");
+      } else {
+        staging.store(false);
+        stager.join();
+      }
+      require(!wrong.load(), "a row staged while the table was read again differs from the file's");
+    }
+  }
+  require(warmed(tableBytes - 1)->stats().warmBytes == 0, "a table larger than the room was warmed");
+  require(warmed(0)->stats().warmBytes == 0, "a store without room warmed its table");
+  warmed(tableBytes).reset(); // goes during its pass
+  Fixture memory(64, 32);
+  require(memory.store->stats().warmBytes == 0, "a store without warm room warmed");
+  SparseRowStoreOptions options = optionsOf(bytesFor(32, 64), 2, 64);
+  options.warmBytes = ~uint64_t{0};
+  SparseRowStore cannot(tableOf(64), std::make_unique<MemoryReader>(randomBytes(kOffset + 64 * rowBytes, 3)),
+                        std::move(options));
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  require(cannot.stats().warmedBytes == 0, "a reader without a file cache counted warmed bytes");
+  // A pass that takes longer than warmWait: commit() returns without it, and
+  // the pass ends later, between stages.
+  std::atomic<bool> open{false};
+  auto slowReader = std::make_unique<MemoryReader>(randomBytes(kOffset + 64 * rowBytes, 5));
+  slowReader->warmHook = [&open] {
+    while (!open.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return true;
+  };
+  options = optionsOf(bytesFor(32, 64), 2, 64);
+  options.warmBytes = ~uint64_t{0};
+  options.warmWait = std::chrono::milliseconds(10);
+  SparseRowStore slow(tableOf(64), std::move(slowReader), std::move(options));
+  slow.commit();
+  require(slow.stats().warmedBytes == 0, "commit() waited for a warm pass longer than its limit");
+  std::vector<uint8_t> staged(rowBytes);
+  std::vector<uint32_t> slots(1);
+  slow.stage(std::vector<uint32_t>{7}, staged, slots, SparseRowUse::Decode);
+  open.store(true);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+  while (slow.stats().warmedBytes < 64 * rowBytes && std::chrono::steady_clock::now() < deadline)
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  require(slow.stats().warmedBytes == 64 * rowBytes, "a warm pass commit() stopped waiting for did not end");
+}
+
 } // namespace
 
 int main() {
@@ -569,6 +707,7 @@ int main() {
       concurrentUse();
       readsAnOpenFile(directory.path());
       readsRowsAcrossBlocks(directory.path());
+      warmsTheTable(directory.path());
       keepsTheSourceIdentity(directory.path());
     }
   } catch (const std::exception &error) {

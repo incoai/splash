@@ -1,0 +1,4 @@
+# clangd has no compile_commands.json here; mirror the build's flags
+# (dev/native.mk ENGINE_TEST_CXXFLAGS) so runtime/ops-style includes resolve.
+CompileFlags:
+  Add: [-std=c++20, -Iruntime, -Idev, -Wall, -Wextra]

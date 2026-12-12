@@ -41,6 +41,9 @@ kv_format_default | --kv-format int8 | auto auto
 state_format_default | --state-format fp32 | auto auto
 cached_states_exact | --cached-states exact | auto auto --cached-states exact
 cached_states_default | --cached-states int8 | auto auto
+seal_off | --seal-kv off | auto auto --seal-kv off
+seal_payload_2bit | --seal-payload-bits 2 | auto auto --seal-payload-bits 2
+seal_default | --seal-kv on --seal-payload-bits 4 | auto auto
 weights_auto | --weights auto | auto auto --weights auto
 weights_default | --weights original | auto auto
 relaunch |  | auto auto --relaunch-context 61433

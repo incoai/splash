@@ -807,6 +807,31 @@ void laneChancesBound() {
           "a lane's chances ran past its tree's depth");
 }
 
+// A lane's draft depth by the Bellman ratio (StepCosts::draftDepth, seppia's
+// DFlash2 walk): the k of the most expected accepted tokens per draft cost.
+// A chain that survives every row is drafted whole, since each slot's tokens
+// outweigh its cost; a chain whose survivals fall off is cut where a deeper
+// slot would earn less than it costs; and a lane is never cut below the token
+// its anchor verifies, whatever its draft proposes.
+void draftDepthTruncates() {
+  // Every row certain: each slot returns a token more than the last and costs
+  // less than it returns, so the ratio rises to the chain's last row.
+  require(StepCosts::draftDepth(std::vector<float>(8, 1.0F)) == 8,
+          "a chain that survives every row was cut short");
+  // A chain whose survivals halve: two slots return 1.5 expected tokens at
+  // 1.095 slots' cost, and the third's 1.366 per slot earns less than the
+  // second's, so the walk stops at two.
+  const std::vector<float> halving{1.0F, 0.5F, 0.25F, 0.125F, 0.0625F, 0.03125F, 0.015625F, 0.0078125F};
+  require(StepCosts::draftDepth(halving) == 2, "a chain whose survivals halve was not cut at two");
+  // A lane of no rows, and a chain whose first row is not certain: both are
+  // cut to the anchor's token and never below it.
+  require(StepCosts::draftDepth(std::vector<float>{}) == 1, "a lane of no rows was cut below one");
+  require(StepCosts::draftDepth(std::vector<float>{0.5F, 0.5F, 0.5F, 0.5F}) == 1,
+          "an uncertain chain was drafted deeper than its anchor alone");
+  require(StepCosts::draftDepth(halving) <= StepCosts::draftDepth(std::vector<float>(8, 1.0F)),
+          "a less certain chain was drafted deeper than a certain one");
+}
+
 // 1.6.2's fit of a lane count's samples, from the samples alone: the decayed
 // sums of their rows, times and tokens, the least-squares line through them,
 // its slope shrunk toward the seed's as much as five cycles spread a row a
@@ -1181,6 +1206,7 @@ int main() {
     choiceOverTheTable();
     unmeasuredAndBounds();
     laneChancesBound();
+    draftDepthTruncates();
     recallsTheTable();
     contextPerPass();
     costLineFitsTheSamples();

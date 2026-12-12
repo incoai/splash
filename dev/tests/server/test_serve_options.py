@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from dev.tests.server_fixtures import main_args
 from install import launcher
 from server import images, serve_options
 from server import server as api
@@ -156,6 +157,10 @@ OPTIONS = {
     ),
     "--cached-states": values(
         "--cached-states", {"int8": "int8", "exact": "exact"}, ("", "fp32", "Exact")
+    ),
+    "--seal-kv": values("--seal-kv", {"on": "on", "off": "off"}, ("", "ON", "true")),
+    "--seal-payload-bits": values(
+        "--seal-payload-bits", {"4": "4", "2": "2"}, ("", "1", "3", "8")
     ),
     "--disable-ane": ([(["--disable-ane"], True)], []),
     "--recalibrate-ane": (
@@ -354,6 +359,7 @@ class ServeOptionsTests(unittest.TestCase):
             "SPLASH_REASONING_EFFORT",
             "SPLASH_DEFAULT_REASONING_EFFORT",
             "SPLASH_THINKING_TOKEN_BUDGET",
+            "SPLASH_STRICT_THINKING",
             "SPLASH_THINKING_END_TEXT",
         ):
             os.environ.pop(name, None)
@@ -447,6 +453,21 @@ class ServeOptionsTests(unittest.TestCase):
                     mock.patch.dict(os.environ, {name: "two words"}),
                 ):
                     self.assertIn(flag, self.refuse(parse, required))
+        for parse, required in PARSERS:
+            with self.subTest(
+                parser=parse.__module__, name="SPLASH_STRICT_THINKING", set=False
+            ):
+                self.assertIsNone(parse(required).strict_thinking)
+            with (
+                self.subTest(
+                    parser=parse.__module__, name="SPLASH_STRICT_THINKING", set=True
+                ),
+                mock.patch.dict(os.environ, {"SPLASH_STRICT_THINKING": "1"}),
+            ):
+                self.assertEqual(parse(required).strict_thinking, "1")
+                self.assertIs(
+                    parse([*required, "--strict-thinking"]).strict_thinking, True
+                )
 
     def test_both_parsers_take_the_thinking_end_text_from_the_environment(self):
         # Any text parses; the server checks it with the model's tokenizer.
@@ -493,6 +514,15 @@ class ServeOptionsTests(unittest.TestCase):
         defaults = launcher.parse_args(LAUNCHER_ARGS)
         self.assertEqual(serve_options.serve_argv(defaults), [])
         self.assertEqual(serve_options.serve_environment(defaults), {})
+        # A local --loop-adapter path forwards as the Path the server parses.
+        local_adapter = launcher.parse_args(
+            [*LAUNCHER_ARGS, f"--loop-adapter={LOOP_ADAPTER}"]
+        )
+        local_argv = serve_options.serve_argv(local_adapter)
+        self.assertEqual(local_argv, [f"--loop-adapter={LOOP_ADAPTER}"])
+        self.assertEqual(
+            api.parse_args([*SERVER_ARGS, *local_argv]).loop_adapter, LOOP_ADAPTER
+        )
 
     def forward_all_but(self, left_out):
         launched = [
@@ -641,6 +671,34 @@ class ServeOptionsTests(unittest.TestCase):
                 "1000000",
             ],
         )
+
+    def test_native_command_passes_a_local_loop_adapter(self):
+        model = "community/custom-splash"
+        required = [str(api.ROOT / "install/models" / model), "--model", model]
+        args = api.parse_args([*required, f"--loop-adapter={LOOP_ADAPTER}"])
+        self.assertEqual(
+            api._native_command(args, args.model_root),
+            [
+                args.binary,
+                "serve-native",
+                args.model_root,
+                "auto",
+                "auto",
+                "--loop-adapter",
+                str(LOOP_ADAPTER),
+            ],
+        )
+
+    def test_main_args_fixture_matches_server_defaults(self):
+        fixture = vars(main_args())
+        parsed = vars(api.parse_args([fixture["model_root"], "--model", "owner/repo"]))
+        overrides = {
+            "model": "test-model",
+            "port": 0,
+            "binary": "splash",
+            "queue_size": 1,
+        }
+        self.assertEqual(fixture, {**parsed, **overrides})
 
 
 if __name__ == "__main__":

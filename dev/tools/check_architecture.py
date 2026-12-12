@@ -455,8 +455,17 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # (model::ModelMemoryPlan::holdShardedSelection). 35,611 adds 11 for
 # --ple-file-cache, off unless given, which lets a streamed MLX table read its
 # scales and biases through the file cache while the host has room for them
-# (RuntimeResourcesConfig::pleFileCache).
-ENGINE_LINE_BUDGET = 35_611
+# (RuntimeResourcesConfig::pleFileCache). 35,627 adds 16 for a streamed
+# table's warm pass: the file cache's room for the table, its log line and
+# its progress in /status (SparseRowStoreOptions::warmBytes); what /status
+# reports of the table afterwards (its bytes in memory, the times and bytes
+# the store read dropped pages again); and what /status reports of the state
+# lanes' SealKV seal walks: their sealed block count. 35,652 adds 25 for the
+# seal knobs: --seal-kv and --seal-payload-bits parse
+# (engine::parseNativeArguments), ride the config chain
+# (RuntimeResourcesConfig, model::RuntimeContext), and the seal walk reads
+# them instead of its constants (Runtime.cpp's sealSealedBlocks).
+ENGINE_LINE_BUDGET = 35_652
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(
@@ -709,7 +718,8 @@ def family_names(path: Path) -> list[tuple[str, str]]:
         if isinstance(node, ast.Assign)
         and any(getattr(target, "id", None) == "FAMILIES" for target in node.targets)
     )
-    return [(family.args[0].value, family.args[1].value) for family in families.elts]
+    elts = getattr(families, "elts", ())
+    return [(family.args[0].value, family.args[1].value) for family in elts]
 
 
 def family_words(
@@ -936,7 +946,7 @@ def check_package_imports() -> list[str]:
                 else:
                     modules = []
                 for module in modules:
-                    if module.split(".")[0] in own_names:
+                    if module and module.split(".")[0] in own_names:
                         errors.append(
                             f"{name}: imports {module} without a relative import"
                         )

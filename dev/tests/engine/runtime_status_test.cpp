@@ -937,7 +937,8 @@ void testKvWindowStatus() {
 
 // A streamed table's store (--ple-memory): null without one; with one its
 // memory, per use its stages, rows, hit rate and stage latencies, its reads,
-// prefetches and failure. An added field: the schema version stays.
+// prefetches and failure, its warm pass and what the later checks found of
+// the table in memory. Added fields: the schema version stays.
 void testStreamedTableStatus() {
   const auto memoryPlan = plan();
   const auto status = [&](const std::optional<model::SparseRowStats> &table) {
@@ -957,6 +958,12 @@ void testStreamedTableStatus() {
   table.prefetchReadRows = 30000;
   table.poisoned = true;
   table.failure = "injected";
+  table.warmBytes = 28800138240;
+  table.warmedBytes = 4294967296;
+  table.warmNanoseconds = 2500000000;
+  table.warmResidentBytes = 3221225472;
+  table.rewarms = 2;
+  table.rewarmedBytes = 1073741824;
   const std::string json = status(table);
   require(json.find("\"streamed_table\":{\"table\":\"per_layer_token_embd.weight\",\"table_bytes\":28800138240,"
                     "\"cache_bytes\":2147483648,\"cache_capacity_rows\":18000000,\"cached_rows\":1200,"
@@ -968,7 +975,9 @@ void testStreamedTableStatus() {
               json.find("\"read_errors\":0,\"read_ms\":{\"p50\":0,\"p95\":0,\"p99\":0,\"max\":0,\"total\":0,"
                         "\"samples\":0},\"prefetch_requested_rows\":32768,") != std::string::npos &&
               json.find("\"prefetch_read_rows\":30000,\"prefetch_dropped_rows\":0,\"poisoned\":true,"
-                        "\"failure\":\"injected\"}") != std::string::npos &&
+                        "\"failure\":\"injected\",\"warm_bytes\":28800138240,\"warmed_bytes\":4294967296,"
+                        "\"warm_ms\":2500,\"warm_resident_bytes\":3221225472,\"rewarms\":2,"
+                        "\"rewarmed_bytes\":1073741824}") != std::string::npos &&
               json.find("\"schema_version\":8,") != std::string::npos &&
               json.find("\"weights_read_bytes\":22500,") != std::string::npos,
           "the streamed table's status is missing or inaccurate");

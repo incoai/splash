@@ -185,6 +185,31 @@ public:
   // k (contextCost).
   [[nodiscard]] Choice choose(std::span<const std::span<const float>> chances,
                               std::span<const uint64_t> contexts = {}) const;
+
+  // A lane's draft depth: the k of the most expected accepted tokens per
+  // cost, by the ratio choose takes over a cycle's rows, over one lane's
+  // draft instead of over every lane's rows (seppia's DFlash2 walk, whose
+  // bellman_step truncates the draft rather than the verification).
+  // `chances` are the lane's rows best first (VerifyBudget::laneChances),
+  // each the chance the target accepts the row before it, so a chain of k
+  // tokens survives at the product of its first k and returns the sum of
+  // those survivals in expected tokens. A slot past the first costs
+  // kDraftStepCost of a slot's price, since a draft computes its rows
+  // together and a deeper draft costs less than its slots do; the ratio
+  // starts above every single slot's own, at 1 / kDraftC0, so that a chain
+  // is cut only where a deeper one earns less than it costs. At most one is
+  // returned below, never none: a lane drafts at least its anchor's token.
+  [[nodiscard]] static uint32_t draftDepth(std::span<const float> chances);
+
+  // Seppia's DFlash2 defaults (its dflash2.cpp's k_default_step_cost_ratio
+  // and k_default_c0_ratio), taken as they are: a draft slot's cost as a
+  // fraction of a cycle's, and the chance a cycle's first slot is worth.
+  // Neither is measured on a Mac, where the draft's rows are the target's
+  // kernels' rather than a drafter's own; they are the ratio's shape, and a
+  // measurement of a Mac's draft cost would replace both.
+  static constexpr float kDraftStepCost = 0.095F;
+  static constexpr float kDraftC0 = 0.80F;
+
   // A cycle of `step` that could give a sample, in `milliseconds` from its
   // plan to its results, its lanes' rows `laneRows` and histories `contexts`:
   // where its lane count is measured, its wall, at most twice its predicted

@@ -1,0 +1,12 @@
+# Project-level ruff config discovered by tools that run ruff from the repo
+# root (editors, pi-lens). Mirrors dev/ruff.toml, which dev/Makefile passes
+# explicitly via --config; keep the two in sync. known-first-party pins the
+# first-party set so isort classifies dev/install/server the same way
+# regardless of where ruff resolves the config from.
+target-version = "py313"
+
+[lint]
+select = ["E4", "E7", "E9", "F", "I"]
+
+[lint.isort]
+known-first-party = ["dev", "install", "server"]

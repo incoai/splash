@@ -163,7 +163,13 @@ void writeStreamedTable(json::Writer &w, const std::optional<model::SparseRowSta
         .field("prefetch_read_rows", table->prefetchReadRows)
         .field("prefetch_dropped_rows", table->prefetchDroppedRows)
         .field("poisoned", table->poisoned)
-        .field("failure", table->failure);
+        .field("failure", table->failure)
+        .field("warm_bytes", table->warmBytes)
+        .field("warmed_bytes", table->warmedBytes)
+        .field("warm_ms", double(table->warmNanoseconds) / 1e6)
+        .field("warm_resident_bytes", table->warmResidentBytes)
+        .field("rewarms", table->rewarms)
+        .field("rewarmed_bytes", table->rewarmedBytes);
   });
 }
 
@@ -827,6 +833,8 @@ std::string runtimeStatusJson(const StatusStart &start, const StatusSample &samp
     writeAneFfn(w, sample.aneFfn, executorTelemetry.aneFfnReruns);
     w.key("kv");
     writeKv(w, core.resources);
+    w.key("seal_kv");
+    w.object([&] { w.field("sealed_blocks", executorTelemetry.sealedBlocks); });
     w.key("state");
     writeState(w, core.resources, executorTelemetry);
     w.key("disk");

@@ -324,6 +324,31 @@ StepCosts::Choice StepCosts::choose(std::span<const std::span<const float>> chan
   return best;
 }
 
+uint32_t StepCosts::draftDepth(std::span<const float> chances) {
+  // Seppia's walk, slot by slot: the survivals' product is what a chain of
+  // that many tokens returns whole, their sum what it returns in expected
+  // tokens, and the ratio compares that against what the slot costs.
+  float cumSurv = 1.0F;
+  float expToks = 0.0F;
+  float bestRate = 1.0F / kDraftC0;
+  uint32_t bestK = 0;
+  for (uint32_t slot = 0; slot < chances.size(); ++slot) {
+    cumSurv *= chances[slot];
+    expToks += cumSurv;
+    const uint32_t k = slot + 1;
+    const float rate = expToks / (1.0F + static_cast<float>(k - 1) * kDraftStepCost);
+    if (rate > bestRate) {
+      bestRate = rate;
+      bestK = k;
+    }
+    // No later slot can beat a ratio this low's own cost: the survivals only
+    // shrink, and each costs kDraftStepCost more.
+    if (cumSurv <= bestRate * kDraftStepCost)
+      break;
+  }
+  return std::max(bestK, 1U);
+}
+
 namespace {
 
 // A cycle's cost at 1, 2, 4 and 8 rows a lane, for one to eight lanes

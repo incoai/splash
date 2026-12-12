@@ -158,12 +158,17 @@ TEST_QWEN_STATE_TEST := $(ENGINE_TEST_BUILD)/qwen-state-storage
 TEST_STATUS_TEST := $(ENGINE_TEST_BUILD)/runtime-status
 TEST_JSON_WRITER := $(ENGINE_TEST_BUILD)/json-writer
 TEST_Q8_CPU_TEST := $(ENGINE_TEST_BUILD)/q8-paged-kv
+TEST_SEAL_KV_CODEC := $(ENGINE_TEST_BUILD)/seal-kv-codec
+TEST_SEAL_KV_SIDECAR := $(ENGINE_TEST_BUILD)/seal-kv-sidecar
+TEST_SEAL_KV_SEALER := $(ENGINE_TEST_BUILD)/seal-kv-sealer
+TEST_SEAL_KV_STORE := $(ENGINE_TEST_BUILD)/seal-kv-store
 TEST_Q8_METAL_TEST := $(ENGINE_TEST_BUILD)/q8-paged-kv-metal
 TEST_Q8_STORAGE_TEST := $(ENGINE_TEST_BUILD)/q8-page-storage
 TEST_Q8_ATTENTION_TEST := $(ENGINE_TEST_BUILD)/q8-flash-attention
 TEST_Q8_PREFILL_TEST := $(ENGINE_TEST_BUILD)/q8-chunked-prefill
 TEST_GDN_METAL_TEST := $(ENGINE_TEST_BUILD)/gdn-metal
 TEST_STATE_CODEC_TEST := $(ENGINE_TEST_BUILD)/state-codec-metal
+TEST_SEAL_KV_METAL := $(ENGINE_TEST_BUILD)/seal-kv-decode-metal
 TEST_OPERATOR_WORKSPACE := $(ENGINE_TEST_BUILD)/operator-workspace
 TEST_EXECUTION_PLANS := $(ENGINE_TEST_BUILD)/execution-plans
 TEST_KERNEL_SELECTION := $(ENGINE_TEST_BUILD)/kernel-selection
@@ -294,7 +299,11 @@ TEST_CPU_TARGETS := $(TEST_SLOT_FILE) $(TEST_SPARSE_ROW_STORE) $(TEST_SSD_READER
 	$(TEST_MEMORY_LEDGER) \
 	$(TEST_STATUS_TEST) \
 	$(TEST_JSON_WRITER) \
-	$(TEST_Q8_CPU_TEST)
+	$(TEST_Q8_CPU_TEST) \
+	$(TEST_SEAL_KV_CODEC) \
+	$(TEST_SEAL_KV_SIDECAR) \
+	$(TEST_SEAL_KV_SEALER) \
+	$(TEST_SEAL_KV_STORE)
 
 TEST_METAL_TARGETS := $(TEST_DRAFT_PREPARATION) \
 	$(TEST_GGUF_PROJECTION) \
@@ -329,6 +338,7 @@ TEST_METAL_TARGETS := $(TEST_DRAFT_PREPARATION) \
 	$(TEST_Q8_PREFILL_TEST) \
 	$(TEST_GDN_METAL_TEST) \
 	$(TEST_STATE_CODEC_TEST) \
+	$(TEST_SEAL_KV_METAL) \
 	$(TEST_DFLASH_BATCH_CONTROL_TEST) \
 	$(TEST_DRAFT_ATTENTION_TEST) \
 	$(TEST_GDN_DECODE_TEST) \
@@ -423,6 +433,21 @@ $(TEST_MEMORY_LEDGER) $(TEST_MEMORY_LEDGER_ASAN): runtime/metal/DeviceCapabiliti
 		runtime/engine/MemoryPlan.cpp runtime/engine/MemoryGovernor.cpp runtime/engine/MemoryLedger.cpp \
 		dev/tests/engine/memory_ledger_test.cpp
 $(TEST_Q8_CPU_TEST): dev/tests/engine/q8_paged_kv_test.cc
+$(TEST_SEAL_KV_CODEC): runtime/ops/SealKvCodec.cpp runtime/ops/SealKvCodec.hpp \
+		runtime/ops/SealKvStorageLayout.hpp runtime/ops/SealKvPolicy.hpp \
+		dev/tests/engine/seal_kv_codec_test.cpp
+$(TEST_SEAL_KV_SIDECAR): runtime/ops/SealKvCodec.cpp runtime/ops/SealKvCodec.hpp \
+		runtime/ops/SealKvSidecar.hpp runtime/ops/SealKvStorageLayout.hpp runtime/ops/SealKvPolicy.hpp \
+		dev/tests/engine/seal_kv_sidecar_test.cpp
+$(TEST_SEAL_KV_SEALER): runtime/ops/SealKvCodec.cpp runtime/ops/SealKvCodec.hpp \
+		runtime/ops/SealKvSealer.hpp runtime/ops/SealKvSidecar.hpp \
+		runtime/ops/SealKvStorageLayout.hpp runtime/ops/SealKvPolicy.hpp \
+		dev/tests/engine/seal_kv_sealer_test.cpp
+$(TEST_SEAL_KV_STORE): runtime/ops/SealKvCodec.cpp runtime/ops/SealKvCodec.hpp \
+		runtime/ops/SealKvStore.hpp runtime/ops/SealKvSealer.hpp runtime/ops/SealKvSidecar.hpp \
+		runtime/ops/SealKvStorageLayout.hpp runtime/ops/SealKvPolicy.hpp \
+		runtime/ops/PagedKv.hpp runtime/metal/abi/KvExtent.h runtime/model/Bfloat16.hpp \
+		dev/tests/engine/seal_kv_store_test.cpp
 $(TEST_LEGACY_WEIGHT_CACHE): dev/tests/engine/legacy_weight_cache_test.cpp
 
 $(TEST_WEIGHT_SOURCE) $(TEST_GGUF_FILE) $(TEST_MEMORY_TEST) $(TEST_KV_PAGE_CACHE_TEST) \
@@ -431,7 +456,7 @@ $(TEST_WEIGHT_SOURCE) $(TEST_GGUF_FILE) $(TEST_MEMORY_TEST) $(TEST_KV_PAGE_CACHE
 		$(TEST_ELASTIC_KV_TEST) $(TEST_NATIVE_LOOP_TEST) $(TEST_ENGINE_SIM) $(TEST_METRICS_TEST) \
 		$(TEST_MEMORY_AUDIT_TEST) $(TEST_MEMORY_GOVERNOR_TEST) $(TEST_MEMORY_LEDGER) $(TEST_STATUS_TEST) \
 		$(TEST_JSON_WRITER) \
-		$(TEST_Q8_CPU_TEST) $(TEST_SLOT_FILE) $(TEST_SPARSE_ROW_STORE) $(TEST_SSD_READERS) $(TEST_SLOT_RECYCLER) \
+		$(TEST_Q8_CPU_TEST) $(TEST_SEAL_KV_CODEC) $(TEST_SEAL_KV_SIDECAR) $(TEST_SEAL_KV_SEALER) $(TEST_SEAL_KV_STORE) $(TEST_SLOT_FILE) $(TEST_SPARSE_ROW_STORE) $(TEST_SSD_READERS) $(TEST_SLOT_RECYCLER) \
 		$(TEST_EXPERT_CHUNK_LAYOUT) $(TEST_VERIFY_BUDGET) $(TEST_LOOKUP_PROPOSALS) \
 		$(TEST_CACHE_DIRECTORY) $(TEST_DISK_SPACE) $(TEST_KV_SLOT_FORMAT) $(TEST_KV_PAGE_TIER_HOST) \
 		$(TEST_LEGACY_WEIGHT_CACHE) $(TEST_PERSISTENT_CACHE) $(TEST_ENGINE_CACHE_TEST) $(TEST_CACHE_PROPERTY) \
@@ -535,6 +560,9 @@ $(TEST_GDN_METAL_TEST): dev/tests/engine/gdn_metal_test.mm \
 		$(ENGINE_LIBRARY) $(LIB)
 $(TEST_STATE_CODEC_TEST): dev/tests/engine/state_codec_metal_test.mm \
 		$(ENGINE_LIBRARY) $(TEST_PRODUCTION_LIB)
+$(TEST_SEAL_KV_METAL): dev/tests/engine/seal_kv_decode_metal_test.mm \
+		runtime/metal/abi/SealKv.h runtime/metal/kernels/common/seal_kv_decode.h \
+		$(ENGINE_LIBRARY) $(LIB)
 $(TEST_ATTENTION_PLAN): dev/tests/engine/paged_attention_plan_test.mm \
 		$(ENGINE_LIBRARY) $(TEST_PRODUCTION_LIB)
 $(TEST_ATTENTION_VARIANTS): dev/tests/engine/attention_variants_metal_test.mm \
@@ -617,7 +645,8 @@ $(TEST_MODEL_CONFIGURATION) $(TEST_DRAFT_PREPARATION) $(TEST_GGUF_PROJECTION) $(
 		$(TEST_EXPERT_STORE) $(TEST_KV_BLOCK_CACHE) $(TEST_KV_HISTORY_STREAM) $(TEST_QWEN4_KERNELS) \
 		$(TEST_INKLING2_TARGET) \
 		$(TEST_CONVOLUTION_MIX_KERNELS) \
-		$(TEST_GDN_METAL_TEST) $(TEST_STATE_CODEC_TEST) $(TEST_ATTENTION_PLAN) $(TEST_LINEAR_PLAN) \
+		$(TEST_GDN_METAL_TEST) $(TEST_STATE_CODEC_TEST) $(TEST_SEAL_KV_METAL) \
+		$(TEST_ATTENTION_PLAN) $(TEST_LINEAR_PLAN) \
 		$(TEST_DFLASH_BATCH_CONTROL_TEST) $(TEST_DRAFT_ATTENTION_TEST) \
 		$(TEST_GDN_DECODE_TEST) $(TEST_DRAFT_SELECTOR_TEST) \
 		$(TEST_TARGET_SAMPLING_TEST) $(TEST_TARGET_SAMPLING_WIDE_TEST) $(TEST_DENSE_ATTENTION_TEST) $(TEST_INKLING_VISION_METAL_TEST) \
@@ -783,6 +812,10 @@ test-engine-cpu: $(TEST_CPU_TARGETS) $(TEST_ATTENTION_SWEEP) $(TEST_BACKEND_BENC
 	$(ENGINE_CPU_STEP) $(TEST_STATUS_TEST) dev/tests/engine/status_golden.json dev/tests/engine/status_variants_golden.jsonl
 	$(ENGINE_CPU_STEP) $(TEST_JSON_WRITER)
 	$(ENGINE_CPU_STEP) $(TEST_Q8_CPU_TEST)
+	$(ENGINE_CPU_STEP) $(TEST_SEAL_KV_CODEC)
+	$(ENGINE_CPU_STEP) $(TEST_SEAL_KV_SIDECAR)
+	$(ENGINE_CPU_STEP) $(TEST_SEAL_KV_SEALER)
+	$(ENGINE_CPU_STEP) $(TEST_SEAL_KV_STORE)
 	$(ENGINE_CPU_STEP) $(TEST_ENGINE_SIM)
 	@if [ -s $(ENGINE_CPU_FAILED) ]; then echo "test-engine-cpu failed:"; sed "s/^/  /" $(ENGINE_CPU_FAILED); exit 1; fi
 
@@ -827,6 +860,7 @@ test-engine-metal: $(TEST_METAL_TARGETS)
 	$(METAL_TEST_ENV) $(TEST_Q8_PREFILL_TEST) $(TEST_Q8_ATTENTION_LIB)
 	$(METAL_TEST_ENV) $(TEST_GDN_METAL_TEST) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_STATE_CODEC_TEST) $(TEST_PRODUCTION_LIB)
+	$(METAL_TEST_ENV) $(TEST_SEAL_KV_METAL) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_DFLASH_BATCH_CONTROL_TEST) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_DRAFT_ATTENTION_TEST) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_GDN_DECODE_TEST) $(LIB)

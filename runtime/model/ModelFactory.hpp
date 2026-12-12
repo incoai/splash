@@ -47,11 +47,15 @@ using TargetWeights =
 // ExpertStoreOptions, --expert-memory). Other models load as without them.
 // Streamed weights read on `readers`, the engine's one pool of SSD readers,
 // which KV reads share. The target's 16-bit projections load as `weights`
-// says (gguf::float16Planes, --weights). With tableFileCache, a streamed MLX
-// table reads its scales and biases through the file cache while the host
-// has room for them (SparseRowStoreOptions::fileCache, --ple-file-cache).
+// says (gguf::float16Planes, --weights). A streamed table no larger than
+// streamedTableWarmBytes, the room the file cache has for it, is read once
+// into the file cache in the background (SparseRowStoreOptions::warmBytes).
+// With tableFileCache, a streamed MLX table reads its scales and biases
+// through the file cache while the host has room for them
+// (SparseRowStoreOptions::fileCache, --ple-file-cache).
 struct ModelLoadOptions final {
   uint64_t streamedTableBytes = 0;
+  uint64_t streamedTableWarmBytes = 0;
   bool tableFileCache = false;
   uint64_t expertMemoryBytes = 0;
   uint64_t expertFloorBytes = 0;
@@ -140,6 +144,10 @@ struct RuntimeContext final {
   KvBlockCache *blockCache = nullptr;
   KvHistoryStream *historyStream = nullptr;
   VerifyRows verifyRows = VerifyRows::Auto;
+  // Whether the seal walk seals completed context blocks into SealKV codes,
+  // and the payload bits each code's K and V carry (RuntimeResourcesConfig).
+  bool sealKv = true;
+  uint32_t sealPayloadBits = 4;
   // What a start keeps of the step costs its decode warmups measure on this
   // Mac (Runtime::warmupDecodeBatch, StepCosts::text): the line a lane
   // count's were remembered as, if any, which the runtime reads when it is

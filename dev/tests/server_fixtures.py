@@ -18,12 +18,16 @@ import threading
 import time
 import unittest
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 from unittest import mock
 
 from llguidance import LLTokenizer
 from openai import OpenAI
 from openai._streaming import SSEDecoder
 from tokenizers import Regex, Tokenizer, decoders, models, pre_tokenizers
+
+if TYPE_CHECKING:
+    from transformers import BatchEncoding
 
 from dev.tests import native_peer
 from install import families, launcher
@@ -210,7 +214,9 @@ class FakeTokenizer:
         "{%- if add_generation_prompt %}{{- '<|im_start|>assistant\\n' }}{%- endif %}"
     )
 
-    def apply_chat_template(self, messages, **kwargs):
+    def apply_chat_template(
+        self, messages, **kwargs
+    ) -> "str | list[int] | list[str] | list[list[int]] | BatchEncoding":
         self.templates.append((messages, kwargs))
         rendered = ""
         if kwargs.get("add_generation_prompt"):
@@ -225,7 +231,7 @@ class FakeTokenizer:
     def decode(self, token_ids, **kwargs):
         return "".join(self.fragments[token] for token in token_ids)
 
-    def convert_tokens_to_ids(self, token):
+    def convert_tokens_to_ids(self, token) -> int | None:
         return 26 if token == "</think>" else None
 
 
@@ -801,12 +807,12 @@ class FakeProcess:
         self.stdin.close()
         self.stdout.close()
 
-    def wait(self, timeout=None):
+    def wait(self, timeout: float | None = None):
         deadline = None if timeout is None else time.monotonic() + timeout
         with self._condition:
             while self._exit_code is None:
                 remaining = None if deadline is None else deadline - time.monotonic()
-                if remaining is not None and remaining <= 0:
+                if timeout is not None and remaining is not None and remaining <= 0:
                     raise subprocess.TimeoutExpired("fake-native", timeout)
                 self._condition.wait(remaining)
             return self._exit_code
@@ -962,7 +968,7 @@ def main_args(**overrides):
             "default_reasoning_effort": None,
             "thinking_token_budget": None,
             "thinking_end_text": None,
-            "strict_thinking": False,
+            "strict_thinking": None,
             "chat_template_file": None,
             "max_context": None,
             "max_memory": None,
@@ -1000,6 +1006,8 @@ def main_args(**overrides):
             "kv_format": "int8",
             "state_format": "fp32",
             "cached_states": "int8",
+            "seal_kv": "on",
+            "seal_payload_bits": "4",
             "serve_record": None,
             **overrides,
         }
@@ -1165,8 +1173,14 @@ class Harness:
         self.thread = threading.Thread(target=self.server.serve_forever)
         self.thread.start()
 
+    def _connection(self):
+        host = self.server.server_address[0]
+        port = self.server.server_address[1]
+        assert isinstance(host, str)
+        return http.client.HTTPConnection(host, port, timeout=3)
+
     def request(self, method, path, body=None, headers=None):
-        connection = http.client.HTTPConnection(*self.server.server_address, timeout=3)
+        connection = self._connection()
         if headers is None:
             headers = {"Content-Type": "application/json"} if body is not None else {}
         data = json.dumps(body) if body is not None else None
@@ -1177,7 +1191,7 @@ class Harness:
         return response.status, response.getheader("Content-Type"), payload
 
     def raw_post(self, payload, length):
-        connection = http.client.HTTPConnection(*self.server.server_address, timeout=3)
+        connection = self._connection()
         connection.putrequest("POST", "/v1/chat/completions")
         connection.putheader("Content-Type", "application/json")
         connection.putheader("Content-Length", str(length))
@@ -1188,7 +1202,7 @@ class Harness:
         return response.status, body
 
     def open_stream(self, path, body):
-        connection = http.client.HTTPConnection(*self.server.server_address, timeout=3)
+        connection = self._connection()
         connection.request(
             "POST",
             path,

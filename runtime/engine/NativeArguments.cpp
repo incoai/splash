@@ -146,6 +146,14 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       if (value != "int8" && value != "exact")
         throw UsageError("--cached-states requires int8 or exact");
       result.exactCachedStates = value == "exact";
+    } else if (option == "--seal-kv") {
+      if (value != "on" && value != "off")
+        throw UsageError("--seal-kv requires on or off");
+      result.sealKv = value == "on";
+    } else if (option == "--seal-payload-bits") {
+      if (value != "2" && value != "4")
+        throw UsageError("--seal-payload-bits requires 2 or 4");
+      result.sealPayloadBits = value == "2" ? 2 : 4;
     } else if (option == "--decode-share") {
       result.decodeShare = parseDecodeShare(value);
     } else if (option == "--max-image-patches") {
