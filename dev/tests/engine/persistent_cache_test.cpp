@@ -2106,6 +2106,176 @@ void testSupersededPointsOfNoBytesMakeRoomAhead() {
   }
 }
 
+// A turn a stride longer than the conversation's last, whose point write-behind copies; the
+// prompt's end is its head's where `head`.
+void strideTurn(Process &at, WriteBehind &writes, uint64_t request, std::vector<uint32_t> &prompt, uint32_t seed,
+                bool head = false) {
+  const std::vector<uint32_t> more = promptOf(seed, kStridePages);
+  prompt.insert(prompt.end(), more.begin(), more.end());
+  std::vector<uint32_t> asked = prompt;
+  asked.push_back(7);
+  at.cache.beginRequest(request);
+  if (const CacheLookup lookup = at.cache.lookup(asked, {}); lookup.state) {
+    require(at.cache.restoreRequest(request, lookup).granted(), "the turn did not restore its prefix");
+    at.tier.complete();
+    static_cast<void>(at.cache.pollTransfers());
+  }
+  require(admitTokens(at.cache, request, prompt.size()).granted(), "the turn's KV was not admitted");
+  at.cache.publishCommittedBlocks(request, prompt, static_cast<uint32_t>(prompt.size()), {});
+  const uint64_t block = at.cache.blockAt(request, static_cast<uint32_t>(prompt.size()));
+  if (head)
+    at.cache.noteHead(block);
+  at.publish(block, false, request);
+  at.cache.endRequest(request);
+  writes.published(block, static_cast<uint32_t>(prompt.size()), 0.0);
+  land(at, writes, 0.0);
+}
+
+// Where a request for the prompt and a token more resumes.
+uint32_t resumedAt(Process &at, std::vector<uint32_t> prompt) {
+  prompt.push_back(7);
+  return at.cache.lookup(prompt, {}).resumeBoundary();
+}
+
+// A loop's case within one process: conversations one after another, each two strides past the head
+// they share, none resumed, their states of no bytes and so all in memory, on a limit the first four
+// fill, with two lanes. A copy ahead takes the end of the conversation used longest ago once two
+// ends were used after it, and its chain with it, so the next four conversations' points are all
+// written, where before the change each was refused with the quota full. The two used last keep
+// their points, the labels hold no copy no point needs, and the head stays: a new conversation
+// resumes at it, in this process and the next.
+void testACopyAheadTakesIdleConversationsEnds(std::optional<CacheWindowPolicy> window = std::nullopt) {
+  constexpr uint32_t kConversations = 8, kFill = 4, kTurns = 2, kPoints = 1 + kConversations * kTurns;
+  const uint32_t memoryPages = (kPoints + 2) * (kStridePages + 32 * 5);
+  const auto quota = std::make_shared<model::DiskBudget>(uint64_t{1} << 40);
+  Process process(true, 2 * memoryPages, quota, window);
+  process.storage.budgetPages = memoryPages;
+  process.tier.budget = quota;
+  process.shelf->quota = quota;
+  process.shelf->stateBytes = 0;
+  process.cache.liveConversations(2);
+  WriteBehind writes(process.cache);
+  uint64_t request = 0;
+  std::vector<uint32_t> head;
+  strideTurn(process, writes, ++request, head, 900'000, true);
+  std::vector<uint32_t> prompts[kConversations];
+  uint64_t refusedAt[kConversations];
+  for (uint32_t each = 0; each < kConversations; ++each) {
+    // The limit is what the first conversations took: full from here on.
+    if (each == kFill)
+      quota->setLimitBytes(quota->usedBytes());
+    prompts[each] = head;
+    for (uint32_t step = 0; step < kTurns; ++step)
+      strideTurn(process, writes, ++request, prompts[each], 100'000 * (each + 1) + 1000 * step);
+    refusedAt[each] = writes.snapshot().refused;
+  }
+  const KvTierSnapshot tier = process.cache.snapshot().kvTier;
+  uint32_t resumes[kConversations];
+  for (uint32_t each = 0; each < kConversations; ++each)
+    resumes[each] = resumedAt(process, prompts[each]);
+  std::vector<uint32_t> fresh = head;
+  const std::vector<uint32_t> more = promptOf(700'000, 1);
+  fresh.insert(fresh.end(), more.begin(), more.end());
+  const uint32_t freshAt = resumedAt(process, fresh);
+  process.cache.closePersistentTier();
+  uint64_t labelled = 0;
+  for (const kv::Component part : kv::kAllComponents)
+    labelled += (part == kv::Component::Base ? process.kvLabels() : process.windowLabels()).size() *
+                process.tier.slotBytes(kv::componentBit(part));
+  Process next(true, 2 * memoryPages, nullptr, window);
+  const CacheAdoption taken = next.adopt(process.kvLabels(), process.stateLabels(), process.windowLabels());
+  std::cout << (window ? "windowed" : "dense") << ": copies ahead at a full limit of " << quota->limitBytes()
+            << " bytes: points refused after each conversation";
+  for (const uint64_t refused : refusedAt)
+    std::cout << ' ' << refused;
+  std::cout << "; ends taken " << tier.quotaGivenUp[2] + tier.quotaGivenUp[3] << ", " << quota->usedBytes()
+            << " bytes used, " << labelled << " labelled; the conversations resume at";
+  for (const uint32_t at : resumes)
+    std::cout << ' ' << at;
+  std::cout << " of " << prompts[0].size() << " tokens, a new one at " << freshAt << "; a restart takes back "
+            << taken.states << " points, leaves " << taken.dropped << " copies behind and resumes the newest two at "
+            << resumedAt(next, prompts[kConversations - 2]) << ' ' << resumedAt(next, prompts[kConversations - 1])
+            << ", a new one at " << resumedAt(next, fresh) << '\n';
+  require(!writes.snapshot().refused, "a full quota of finished conversations refused " +
+                                          std::to_string(writes.snapshot().refused) + " points of new ones");
+  require(quota->usedBytes() <= quota->limitBytes() && labelled == quota->usedBytes(),
+          "the quota holds a copy no label names, or more than its limit");
+  for (uint32_t each = kConversations - 2; each < kConversations; ++each)
+    require(resumes[each] == prompts[each].size() && resumedAt(next, prompts[each]) == prompts[each].size(),
+            "conversation " + std::to_string(each) + ", one of the two used last, lost its point");
+  require(resumes[0] == head.size(), "the oldest conversation's end was not taken, or the head went with it");
+  require(freshAt == head.size() && resumedAt(next, fresh) == head.size(),
+          "a new conversation does not resume at the head");
+  require(!taken.dropped, "a take left " + std::to_string(taken.dropped) + " copies no point needs");
+  process.cache.checkInvariants();
+  next.cache.checkInvariants();
+}
+
+// Two live conversations taking turns on two lanes at a full quota, beside one that finished before
+// them: a copy ahead takes the finished one's ends, used before two others, and then no more. Each
+// live one's later points are refused, as before the change, instead of taking the other's: no
+// state copy is given up, no page is written twice, and a restart resumes both where their last
+// points landed.
+void testLiveConversationsTakeNoEndsInTurn() {
+  constexpr uint32_t kRounds = 8, kFull = 3;
+  const uint32_t memoryPages = 2 * (3 + 2 * kRounds) * kStridePages;
+  const auto quota = std::make_shared<model::DiskBudget>(uint64_t{1} << 40);
+  Process process(true, 2 * memoryPages, quota);
+  process.storage.budgetPages = memoryPages;
+  process.tier.budget = quota;
+  process.shelf->quota = quota;
+  process.shelf->stateBytes = 0;
+  process.cache.liveConversations(2);
+  WriteBehind writes(process.cache);
+  uint64_t request = 0;
+  std::vector<uint32_t> head;
+  strideTurn(process, writes, ++request, head, 900'000, true);
+  std::vector<uint32_t> finished = head, live[2] = {head, head};
+  for (uint32_t step = 0; step < 2; ++step)
+    strideTurn(process, writes, ++request, finished, 300'000 + 1000 * step);
+  uint64_t taken = 0, rewrites = 0, refused = 0;
+  uint32_t landed[2] = {};
+  for (uint32_t round = 0; round < kRounds; ++round) {
+    // Full once each live conversation is three strides long.
+    if (round == kFull)
+      quota->setLimitBytes(quota->usedBytes());
+    for (uint32_t each = 0; each < 2; ++each)
+      strideTurn(process, writes, ++request, live[each], 100'000 * (each + 1) + 1000 * round);
+    const KvTierSnapshot tier = process.cache.snapshot().kvTier;
+    // The finished one's two strides hold the live ones' fourth; from the fifth on nothing gives.
+    if (round == kFull) {
+      refused = writes.snapshot().refused;
+      for (uint32_t each = 0; each < 2; ++each)
+        landed[each] = static_cast<uint32_t>(live[each].size());
+    }
+    // The state copies given up by then: the finished one's, and the live ones' own history.
+    if (round == kFull + 1) {
+      taken = tier.quotaGivenUp[2] + tier.quotaGivenUp[3];
+      rewrites = tier.rewrites;
+    }
+    std::cout << "two live conversations, round " << round << ": state copies given up "
+              << tier.quotaGivenUp[2] + tier.quotaGivenUp[3] << ", refused " << writes.snapshot().refused
+              << ", pages written again " << tier.rewrites << '\n';
+  }
+  const KvTierSnapshot tier = process.cache.snapshot().kvTier;
+  require(taken && !refused, "the finished conversation's ends did not make room for the live ones' fourth stride");
+  require(resumedAt(process, finished) == head.size(), "the finished conversation kept a point past the head");
+  require(tier.quotaGivenUp[2] + tier.quotaGivenUp[3] == taken && tier.rewrites == rewrites,
+          "live conversations at a full quota took " +
+              std::to_string(tier.quotaGivenUp[2] + tier.quotaGivenUp[3] - taken) + " of each other's points and " +
+              std::to_string(tier.rewrites - rewrites) + " pages were written again");
+  require(writes.snapshot().refused == 2 * (kRounds - kFull - 1),
+          "the live conversations' points past a full quota were not refused");
+  process.cache.checkInvariants();
+  Process next(true, 2 * memoryPages);
+  static_cast<void>(next.adopt(process.kvLabels(), process.stateLabels()));
+  for (uint32_t each = 0; each < 2; ++each)
+    require(resumedAt(next, live[each]) == landed[each],
+            "a restart resumes live conversation " + std::to_string(each) + " at token " +
+                std::to_string(resumedAt(next, live[each])) + ", not at its last landed point, " +
+                std::to_string(landed[each]));
+}
+
 // A loop's case: four conversations one after another, each two strides past the head they share,
 // none resumed, their states of no bytes, fill the quota to its last byte. A restart keeps what was
 // used last within its share of the quota (kTakenBackShare), the newest conversation and the head,
@@ -2117,34 +2287,9 @@ void testARestartTakesBackTheNewestConversations() {
   const uint64_t kQuota = uint64_t{1 + kConversations * kTurns} * kStridePages * 100;
   const uint32_t memoryPages = 2 * (1 + kConversations * kTurns) * kStridePages;
   uint64_t request = 0;
-  // A turn a stride longer than the conversation's last, whose point write-behind copies; the
-  // prompt's end is its head's where `head`.
   const auto turn = [&](Process &at, WriteBehind &writes, std::vector<uint32_t> &prompt, uint32_t seed,
-                        bool head = false) {
-    const std::vector<uint32_t> more = promptOf(seed, kStridePages);
-    prompt.insert(prompt.end(), more.begin(), more.end());
-    std::vector<uint32_t> asked = prompt;
-    asked.push_back(7);
-    at.cache.beginRequest(++request);
-    if (const CacheLookup lookup = at.cache.lookup(asked, {}); lookup.state) {
-      require(at.cache.restoreRequest(request, lookup).granted(), "the turn did not restore its prefix");
-      at.tier.complete();
-      static_cast<void>(at.cache.pollTransfers());
-    }
-    require(admitTokens(at.cache, request, prompt.size()).granted(), "the turn's KV was not admitted");
-    at.cache.publishCommittedBlocks(request, prompt, static_cast<uint32_t>(prompt.size()), {});
-    const uint64_t block = at.cache.blockAt(request, static_cast<uint32_t>(prompt.size()));
-    if (head)
-      at.cache.noteHead(block);
-    at.publish(block, false, request);
-    at.cache.endRequest(request);
-    writes.published(block, static_cast<uint32_t>(prompt.size()), 0.0);
-    land(at, writes, 0.0);
-  };
-  const auto resumed = [](Process &at, std::vector<uint32_t> prompt) {
-    prompt.push_back(7);
-    return at.cache.lookup(prompt, {}).resumeBoundary();
-  };
+                        bool head = false) { strideTurn(at, writes, ++request, prompt, seed, head); };
+  const auto resumed = resumedAt;
   const auto quota = std::make_shared<model::DiskBudget>(kQuota);
   Process process(true, 2 * memoryPages, quota);
   process.storage.budgetPages = memoryPages;
@@ -3036,6 +3181,9 @@ int main() {
     testAFullQuotaDoesNotRotate(CacheWindowPolicy{2, 1});
     testSupersededPointsOfNoBytesMakeRoomAhead();
     testARestartTakesBackTheNewestConversations();
+    testACopyAheadTakesIdleConversationsEnds();
+    testACopyAheadTakesIdleConversationsEnds(CacheWindowPolicy{32, 5});
+    testLiveConversationsTakeNoEndsInTurn();
     testARestoreRefreshesItsChainWithinATick();
     testAPointGivenUpAfterItWasDurableIsNoBase();
     testAPointWhoseChainLostACopyIsNoBase();
