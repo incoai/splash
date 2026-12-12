@@ -527,20 +527,22 @@ void invalidLookupsAndContextEdges() {
 
 // A draft's gate and up, af4g64 planes (DraftCheckpoint), run as one pair
 // over its block's rows, 8 a lane, on the tile their format takes, which the
-// shape gateUpWorkspace sizes by does not name. Where the pair runs two
-// passes, its gate pass writes the rows its tile stores: 16 at one lane's 8 on
-// the matrix tile's 16-row fragment, which Inkling-2-Mini's draft takes on an
-// M5 of 10 GPU cores (on the staged tile's 16-row lane a start at one lane
-// threw "projection gate scratch buffer holds 114688 bytes, needs 221184").
+// shape gateUpWorkspace sizes by does not name. On Apple10/11 a same-format
+// pair of up to kMaximumMatrixPairRows (16) rows runs in one pass with no gate
+// scratch; where a pair runs two passes (mixed formats, > 16 rows, or Apple9),
+// its gate pass writes the rows its tile stores: 16 at one lane's 8 on the
+// matrix tile's 16-row fragment, which Inkling-2-Mini's draft takes on an M5
+// of 10 GPU cores (on the staged tile's 16-row lane a start at one lane threw
+// "projection gate scratch buffer holds 114688 bytes, needs 221184").
 void draftGateUpScratch() {
   // Inkling-2-Mini's, Qwen3.6-35B-A3B's and Flint's, Qwen3.8-27B's,
   // Qwen3.8-Flash-Next's and Ornith's.
   constexpr std::array pairs{LinearMatrix{6912, 2304}, LinearMatrix{6144, 2048}, LinearMatrix{17408, 5120},
                              LinearMatrix{7680, 2560}, LinearMatrix{9216, 3072}};
-  const auto planes = [](LinearMatrix matrix) {
+  const auto planes = [](LinearMatrix matrix, uint32_t format = GGUF_FMT_AF4G64) {
     return Projection(matrix.outputSize, matrix.inputSize,
-                      BlockWeights{{QuantizedSegment::planes(GGUF_FMT_AF4G64, matrix.outputSize, matrix.inputSize, {},
-                                                             {}, {})}});
+                      BlockWeights{{QuantizedSegment::planes(format, matrix.outputSize, matrix.inputSize, {}, {},
+                                                             {})}});
   };
   bool tallerTile = false;
   for (uint32_t family : {9U, 10U, 11U})
@@ -569,10 +571,13 @@ void draftGateUpScratch() {
   DeviceCapabilities m5 = device(10);
   m5.gpuCoreCount = 10;
   const ExecutionPlans plans(m5, Int8Activations::On);
-  const Projection up = planes(pairs[0]);
-  const LinearPlan pair = plans.draftLinear().plan(up, SPLASH_DRAFT_QUERY_ROWS, LinearEpilogue::GateUp, &up);
-  require(pair.configuration().tile == LinearTile::GgufMatrix && pair.storageRows() == 16 &&
-              !pair.configuration().oneGateUpPass && pair.gateScratchBytes() == 221184 &&
+  const Projection up = planes(pairs[0]), otherGate = planes(pairs[0], GGUF_FMT_AF8G64);
+  const LinearPlan onePass = plans.draftLinear().plan(up, SPLASH_DRAFT_QUERY_ROWS, LinearEpilogue::GateUp, &up);
+  const LinearPlan twoPass = plans.draftLinear().plan(up, SPLASH_DRAFT_QUERY_ROWS, LinearEpilogue::GateUp, &otherGate);
+  require(onePass.configuration().tile == LinearTile::GgufMatrix && onePass.storageRows() == 16 &&
+              onePass.configuration().oneGateUpPass && onePass.gateScratchBytes() == 0 &&
+              twoPass.configuration().tile == LinearTile::GgufMatrix && twoPass.storageRows() == 16 &&
+              !twoPass.configuration().oneGateUpPass && twoPass.gateScratchBytes() == 221184 &&
               plans.gateUpWorkspace(gateUp(pairs[0]), SPLASH_DRAFT_QUERY_ROWS) == 221184,
           "Inkling-2-Mini's draft at one lane on an M5 of 10 cores left its gate scratch's 16 rows");
 }
