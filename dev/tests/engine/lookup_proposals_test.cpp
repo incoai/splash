@@ -450,6 +450,30 @@ void outcomesOfCycles() {
           "verify rows past the tree were accepted");
 }
 
+static void burstRecovery() {
+  splash::model::BurstBackoff request;
+  const auto expectWait = [&](unsigned steps) {
+    for (unsigned step = 0; step < steps; ++step) {
+      require(!request.ready(), "retried a weak lookup too soon");
+      require(splash::model::BurstBackoff{}.ready(), "one request blocked another");
+      request.drafted();
+    }
+    require(request.ready(), "draft fallback never returned to lookup");
+  };
+  request.verified(0, 15);
+  expectWait(3);
+  request.verified(0, 15);
+  expectWait(6);
+  request.verified(0, 15);
+  expectWait(8);
+  request.verified(8, 15);
+  expectWait(0);
+  request.verified(7, 15);
+  expectWait(1);
+  request.verified(1, 15);
+  expectWait(2);
+}
+
 int main(int argc, char **argv) {
   try {
     if (argc != 2)
@@ -464,6 +488,7 @@ int main(int argc, char **argv) {
     learnsFromOutcomes();
     greedyAndSampledLanesCountApart();
     outcomesOfCycles();
+    burstRecovery();
   } catch (const std::exception &error) {
     std::cerr << "lookup_proposals_test: FAIL: " << error.what() << '\n';
     return 1;
