@@ -409,7 +409,8 @@ struct MoeConfig final {
   // the plan's rows and the router's format (selectFloatTile).
   FloatTile ggufRouterTile = FloatTile::Simdgroup;
   // A resident block's prefill passes on int8 activations where its expert
-  // projections are af4g64 or af5g64 (MoE::addRouted, moe_int8.metal).
+  // projections are in formats quant_moe_int8_format takes, routed and shared
+  // independently (MoE::addRouted, moe_int8.metal).
   bool int8Passes = false;
   // The K partitions of the 8-row gate/up and down passes
   // (moe_gguf_expert_tile): 1, or 2, a threadgroup of twice the simdgroups,

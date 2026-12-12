@@ -31,7 +31,7 @@
 //   tiles on the column tile and the plan's partitions: the numbers behind MoeCalibration's law.
 //   gguf-moe-benchmark <metallib> int8 [35b|flash-next|flint] [rounds] [gate/up format] [down format] [shared format]
 // - prefill chunks of 64 to 2048 rows routed at random, on the staged expert passes and on the int8 passes
-//   (MoeConfig::int8Passes, MLX affine 4- and 5-bit formats, af4g64 throughout by default), with the routes per
+//   (MoeConfig::int8Passes, the formats quant_moe_int8_format takes, af4g64 throughout by default), with the routes per
 //   expert, the rows each routed expert takes on average and the passes the plan picks.
 //   gguf-moe-benchmark <metallib> repack [rounds]
 // - the repack of streamed experts into their slots (moe_expert_load) at 1, 2, 4, 8 and 32 jobs, and of a tensor of
@@ -271,6 +271,8 @@ int timing(MetalBackend &backend, const MoeShape &shape, uint32_t rounds, bool i
     const auto passes = [&](uint32_t rows, bool on) {
       splash::ops::MoeConfig config = plans.moe(shape, routerFormat, rows, splash::ops::StepKind::Prefill).configuration();
       config.int8Passes = on;
+      if (on && config.expertTile == splash::ops::MoeExpertTile::M64)
+        config.expertTile = splash::ops::MoeExpertTile::M32;
       return MoE::plan(shape, rows, config);
     };
     // The plan's passes where every block's experts take them (MoeShape::int8Experts).
@@ -545,8 +547,7 @@ int main(int argc, const char *argv[]) {
     if (tiles || int8 || partitions) args.erase(args.begin() + 2);
     const size_t count = args.size();
     const std::string shapeName = count > 2 ? args[2] : "35b";
-    // The int8 passes take MLX affine 4- and 5-bit experts alone (quant_moe_int8_format): int8 runs af4g64
-    // throughout by default.
+    // The int8 passes take quant_moe_int8_format experts: int8 runs af4g64 throughout by default.
     const Fmt mlx = Fmt(GGUF_FMT_AF4G64);
     const Fmt gateUp = count > 4 ? fmtNamed(args[4]) : int8 ? mlx : Q4K,
               down = count > 5 ? fmtNamed(args[5]) : int8 ? mlx : Q5K,
