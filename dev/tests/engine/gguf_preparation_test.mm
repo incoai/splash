@@ -588,6 +588,457 @@ std::optional<std::array<uint8_t, 33>> searchedMxfp8Block(const float *values) {
 // E4M3's range); each also with one value given a fifth significant bit,
 // which no exponent holds, and with one value 2^-10 of its exponent's scale;
 // zeros of either sign, and a block with an infinity or a NaN.
+// The fixture's native rows with their block scales in a model's range: the
+// fixtures' random headers run to fp16's 65504, which a Q4_K cannot hold.
+std::vector<uint8_t> realisticScales(std::vector<uint8_t> native, Fmt f) {
+  const uint16_t scale = f2h(0.001F);
+  for (size_t at = 0; at < native.size(); at += kQuantFormats[f].block_bytes) {
+    if (f == Q6K)
+      std::memcpy(native.data() + at + kQ6KD, &scale, 2);
+    else {
+      std::memcpy(native.data() + at, &scale, 2);
+      if (f == Q5K) std::memcpy(native.data() + at + 2, &scale, 2);
+    }
+  }
+  return native;
+}
+
+// Q6_K blocks (model/GgufImage.cpp quantizeQ6KBlock) against the reference
+// reader's decode of them: random model-magnitude values, a Q8_0 source's
+// values requantized (the loader's --weights q6k path), the all-zero block,
+// and the values Q6_K cannot hold. A block's decode must hold, for every
+// value, the level nearest to it in its sub-block's step (-32 to 31), which
+// the packing alone can break; and no value lands a step or more from its
+// step's level unless its level clamps.
+void checkQ6KBlocks() {
+  std::mt19937 rng(1907);
+  const auto quantize = [](const std::vector<float> &values) {
+    std::array<uint8_t, 210> block{};
+    const bool held = model::gguf::quantizeQ6KBlock(
+        std::span<const float, 256>(values.data(), 256), std::span<uint8_t, 210>(block.data(), 210));
+    return std::pair{held, block};
+  };
+  const auto decoded = [](const std::array<uint8_t, 210> &block) {
+    std::vector<float> values(256);
+    rowValues(Q6K, block.data(), 256, values.data());
+    return values;
+  };
+  // The largest |value - decoded| over its step, and the share of values a
+  // packing fault moves by tens of steps; also whether every decoded value is
+  // the level nearest the input in the block's own d and scale.
+  const auto inspect = [&decoded](const std::array<uint8_t, 210> &block, const std::vector<float> &values,
+                                  double &worst, double &mean, uint32_t &misplaced) {
+    const std::vector<float> out = decoded(block);
+    uint16_t d16;
+    std::memcpy(&d16, block.data() + 208, 2);
+    const float d = h2f(d16);
+    worst = mean = 0;
+    misplaced = 0;
+    for (uint32_t i = 0; i < 256; ++i) {
+      const float step = d * float(int8_t(block[192 + i / 16]));
+      if (step == 0.0F) continue;
+      const double ratio = std::fabs(double(values[i]) - out[i]) / std::fabs(double(step));
+      worst = std::max(worst, ratio);
+      mean += ratio / 256;
+      const int level = std::clamp(int(std::nearbyint(values[i] / step)), -32, 31);
+      if (std::fabs(out[i] - step * float(level)) > 1e-5F * std::fabs(step) + 1e-30F) ++misplaced;
+    }
+  };
+  uint32_t blocks = 0, misplaced = 0;
+  double worst = 0, mean = 0;
+  for (int trial = 0; trial < 200; ++trial) {
+    std::normal_distribution<float> values(0.0F, 0.02F);
+    std::vector<float> block(256);
+    for (float &value : block) value = values(rng);
+    // A zero sub-block, as a real projection's weights hold.
+    if (trial % 7 == 0)
+      for (uint32_t i = 0; i < 16; ++i) block[trial % 13 * 16 + i] = 0.0F;
+    const auto [ok, bytes] = quantize(block);
+    check(ok, "a Q6_K block of finite values is built");
+    double blockWorst = 0, blockMean = 0;
+    uint32_t blockMisplaced = 0;
+    inspect(bytes, block, blockWorst, blockMean, blockMisplaced);
+    worst = std::max(worst, blockWorst);
+    mean += blockMean;
+    misplaced += blockMisplaced;
+    ++blocks;
+    // Deterministic: a second build of the same values is the same bytes.
+    const auto [again, twice] = quantize(block);
+    check(again && twice == bytes, "a Q6_K block is built deterministically");
+  }
+  mean /= blocks;
+  check(misplaced == 0, "Q6_K decodes every value as the level nearest it in its sub-block's step: " +
+                            std::to_string(misplaced) + " of " + std::to_string(blocks * 256) + " misplaced");
+  check(worst <= 1.5 && mean <= 0.35,
+        "Q6_K values land within a step of their value (a clamped level one more), " + std::to_string(worst) +
+            " worst, " + std::to_string(mean) + " mean");
+  // A Q8_0 source's values, requantized as --weights q6k requantizes them.
+  std::vector<float> source(256), fromQ8(256);
+  for (float &value : source) value = std::normal_distribution<float>(0.0F, 0.05F)(rng);
+  const std::vector<uint8_t> q8 = quantizeQ8_0(source);
+  rowValues(Q80, q8.data(), 256, fromQ8.data());
+  const auto [ok, bytes] = quantize(fromQ8);
+  double blockWorst = 0, blockMean = 0;
+  uint32_t blockMisplaced = 0;
+  inspect(bytes, fromQ8, blockWorst, blockMean, blockMisplaced);
+  check(ok && blockMisplaced == 0 && blockWorst <= 1.5 && blockMean <= 0.35,
+        "Q8_0 values requantized to Q6_K land on the levels nearest them, " + std::to_string(blockWorst) + " worst");
+  // The all-zero block decodes to zero; a value Q6_K cannot hold is refused.
+  const std::vector<float> zeros(256, 0.0F);
+  const auto [zeroOk, zeroBlock] = quantize(zeros);
+  const std::vector<float> zeroValues = decoded(zeroBlock);
+  check(zeroOk && std::all_of(zeroBlock.begin(), zeroBlock.end(), [](uint8_t b) { return b == 0; }) &&
+            std::all_of(zeroValues.begin(), zeroValues.end(), [](float v) { return v == 0.0F; }),
+        "an all-zero Q6_K block is zero bytes and decodes to zeros");
+  for (const float special : {INFINITY, NAN, 1e9F}) {
+    std::vector<float> values(256, 0.01F);
+    values[37] = special;
+    check(!quantize(values).first, "a Q6_K block refuses a value Q6_K cannot hold");
+  }
+  // q8_0Planes: a Q8_0 tensor's planes, 0.772x its rows, and the refusal of a
+  // row Q6_K blocks do not tile.
+  model::gguf::TensorRows stored;
+  stored.name = "q8-to-q6k";
+  stored.type = kQuantFormats[GGUF_FMT_Q80].ggml_type;
+  stored.rowBytes = model::ggufRowBytes(kQuantFormats[GGUF_FMT_Q80], 2 * 1024);
+  stored.rows = 4;
+  const model::gguf::TensorRows q6k = model::gguf::q8_0Planes(stored, 1024);
+  check(q6k.type == kQuantFormats[GGUF_FMT_Q6K].ggml_type && q6k.q8_0RowBytes == stored.rowBytes &&
+            q6k.rowBytes == model::ggufRowBytes(kQuantFormats[GGUF_FMT_Q6K], 2 * 1024),
+        "a Q8_0 tensor's planes load as Q6_K's, a window of whole 256-value blocks");
+  bool refused = false;
+  try {
+    const model::gguf::TensorRows untiled = model::gguf::q8_0Planes(stored, 320);
+    (void)untiled;
+  } catch (const std::exception &) {
+    refused = true;
+  }
+  check(refused, "a Q8_0 row Q6_K blocks do not tile is left as stored");
+}
+
+// Q4_K blocks (model/GgufImage.cpp quantizeQ4KBlock) against the reference
+// reader's decode: random model-magnitude values, a group of a different
+// width in the same block, the all-zero block, and the values Q4_K cannot
+// hold. Every decoded value must be the level nearest its input in its
+// group's snapped step, above the group's minimum; the packing alone breaks
+// that, and rounding alone stays inside half a step.
+void checkQ4KBlocks() {
+  std::mt19937 rng(1909);
+  const auto quantize = [](const std::vector<float> &values) {
+    std::array<uint8_t, 144> block{};
+    const bool held = model::gguf::quantizeQ4KBlock(std::span<const float, 256>(values.data(), 256),
+                                                    std::span<uint8_t, 144>(block.data(), 144));
+    return std::pair{held, block};
+  };
+  const auto decoded = [](const std::array<uint8_t, 144> &block) {
+    std::vector<float> values(256);
+    rowValues(Q4K, block.data(), 256, values.data());
+    return values;
+  };
+  const auto inspect = [&decoded](const std::array<uint8_t, 144> &block, const std::vector<float> &values,
+                                  double &worst, double &mean, uint32_t &misplaced) {
+    const std::vector<float> out = decoded(block);
+    uint16_t d16, m16;
+    std::memcpy(&d16, block.data(), 2);
+    std::memcpy(&m16, block.data() + 2, 2);
+    const float d = h2f(d16), dmin = h2f(m16);
+    worst = mean = 0;
+    misplaced = 0;
+    for (uint32_t j = 0; j < 8; ++j) {
+      const uint8_t *scales = block.data() + 4;
+      const uint8_t scale = j < 4 ? uint8_t(scales[j] & 63)
+                                  : uint8_t((scales[j + 4] & 0xF) | ((scales[j - 4] >> 6) << 4)),
+                    minimum = j < 4 ? uint8_t(scales[j + 4] & 63)
+                                    : uint8_t((scales[j + 4] >> 4) | ((scales[j - 0] >> 6) << 4));
+      const float step = d * scale, offset = dmin * minimum;
+      if (step == 0.0F) continue;
+      for (uint32_t l = 0; l < 32; ++l) {
+        const float x = values[j * 32 + l];
+        const double level = (double(x) + offset) / step;
+        // A level past 0 or 15 clamps: its error is the format's own step, as
+        // Q6_K's clamped level is.
+        if (level < 0.0 || level > 15.0) continue;
+        const double ratio = std::fabs(double(x) - out[j * 32 + l]) / std::fabs(double(step));
+        worst = std::max(worst, ratio);
+        mean += ratio / 256;
+        const int nearest = std::clamp(int(std::nearbyint(level)), 0, 15);
+        if (std::fabs(out[j * 32 + l] - (step * float(nearest) - offset)) > 1e-5F * std::fabs(step) + 1e-30F)
+          ++misplaced;
+      }
+    }
+  };
+  uint32_t blocks = 0, misplaced = 0;
+  double worst = 0, mean = 0;
+  std::normal_distribution<float> draw(0.0F, 0.02F);
+  for (int trial = 0; trial < 200; ++trial) {
+    std::vector<float> block(256);
+    for (float &value : block) value = draw(rng);
+    // A strongly negative group, which the minimum carries, and a zero one.
+    if (trial % 5 == 0)
+      for (uint32_t l = 0; l < 32; ++l) block[(trial % 8) * 32 + l] -= 0.3F;
+    if (trial % 7 == 0)
+      for (uint32_t l = 0; l < 32; ++l) block[(trial % 8) * 32 + l] = 0.0F;
+    const auto [ok, bytes] = quantize(block);
+    check(ok, "a Q4_K block of finite values is built");
+    double blockWorst = 0, blockMean = 0;
+    uint32_t blockMisplaced = 0;
+    inspect(bytes, block, blockWorst, blockMean, blockMisplaced);
+    worst = std::max(worst, blockWorst);
+    mean += blockMean;
+    misplaced += blockMisplaced;
+    ++blocks;
+    const auto [again, twice] = quantize(block);
+    check(again && twice == bytes, "a Q4_K block is built deterministically");
+  }
+  mean /= blocks;
+  check(misplaced == 0, "Q4_K decodes every value as the level nearest it in its group's step: " +
+                            std::to_string(misplaced) + " of " + std::to_string(blocks * 256) + " misplaced");
+  // A level-0 value sits up to a step above its group's minimum, which the
+  // block's dmin rounds; every other level rounds inside half a step.
+  check(worst <= 1.0 && mean <= 0.3,
+        "Q4_K values land within a step of their value, " + std::to_string(worst) + " worst, " +
+            std::to_string(mean) + " mean");
+  // The all-zero block decodes to zero; the values Q4_K cannot hold are refused.
+  const std::vector<float> zeros(256, 0.0F);
+  const auto [zeroOk, zeroBlock] = quantize(zeros);
+  const std::vector<float> zeroValues = decoded(zeroBlock);
+  check(zeroOk && std::all_of(zeroBlock.begin(), zeroBlock.end(), [](uint8_t b) { return b == 0; }) &&
+            std::all_of(zeroValues.begin(), zeroValues.end(), [](float v) { return v == 0.0F; }),
+        "an all-zero Q4_K block is zero bytes and decodes to zeros");
+  for (const float special : {INFINITY, NAN, 1e9F}) {
+    std::vector<float> values(256, 0.01F);
+    values[37] = special;
+    check(!quantize(values).first, "a Q4_K block refuses a value Q4_K cannot hold");
+  }
+  // The values of a Q5_K, Q6_K and Q8_0 block, as requantizeRows reads
+  // them, requantized to Q4_K: the executor's inputs without a GPU.
+  for (const Fmt source : {Q5K, Q6K, Q80}) {
+    const std::vector<uint8_t> native = realisticScales(fixture(source, 1, 256, 1910 + source), source);
+    std::vector<float> values(256);
+    rowValues(source, native.data(), 256, values.data());
+    float lo = values.front(), hi = values.front();
+    for (float v : values) { lo = std::min(lo, v); hi = std::max(hi, v); }
+    const auto [ok, bytes] = quantize(values);
+    double w = 0, m = 0;
+    uint32_t misplaced = 0;
+    inspect(bytes, values, w, m, misplaced);
+    check(ok && misplaced == 0 && w <= 1.0 && m <= 0.3,
+          std::string("a ") + fmtName(source) + " block's values requantize to Q4_K within a step [" +
+              std::to_string(lo) + ", " + std::to_string(hi) + "] ok=" + std::to_string(ok) +
+              " worst=" + std::to_string(w) + " mean=" + std::to_string(m) + " misplaced=" + std::to_string(misplaced));
+  }
+}
+
+// Q5_K blocks (model/GgufImage.cpp quantizeQ5KBlock) against the reference
+// reader's decode: random model-magnitude values, a group of a different
+// width in the same block, the all-zero block, and the values Q5_K cannot
+// hold. Every decoded value must be the level nearest its input in its
+// group's snapped step, above the group's minimum; the packing alone breaks
+// that, and rounding alone stays inside half a step.
+void checkQ5KBlocks() {
+  std::mt19937 rng(1913);
+  const auto quantize = [](const std::vector<float> &values) {
+    std::array<uint8_t, 176> block{};
+    const bool held = model::gguf::quantizeQ5KBlock(std::span<const float, 256>(values.data(), 256),
+                                                    std::span<uint8_t, 176>(block.data(), 176));
+    return std::pair{held, block};
+  };
+  const auto decoded = [](const std::array<uint8_t, 176> &block) {
+    std::vector<float> values(256);
+    rowValues(Q5K, block.data(), 256, values.data());
+    return values;
+  };
+  const auto inspect = [&decoded](const std::array<uint8_t, 176> &block, const std::vector<float> &values,
+                                  double &worst, double &mean, uint32_t &misplaced) {
+    const std::vector<float> out = decoded(block);
+    uint16_t d16, m16;
+    std::memcpy(&d16, block.data(), 2);
+    std::memcpy(&m16, block.data() + 2, 2);
+    const float d = h2f(d16), dmin = h2f(m16);
+    worst = mean = 0;
+    misplaced = 0;
+    for (uint32_t j = 0; j < 8; ++j) {
+      const uint8_t *scales = block.data() + 4;
+      const uint8_t scale = j < 4 ? uint8_t(scales[j] & 63)
+                                  : uint8_t((scales[j + 4] & 0xF) | ((scales[j - 4] >> 6) << 4)),
+                    minimum = j < 4 ? uint8_t(scales[j + 4] & 63)
+                                    : uint8_t((scales[j + 4] >> 4) | ((scales[j - 0] >> 6) << 4));
+      const float step = d * scale, offset = dmin * minimum;
+      if (step == 0.0F) continue;
+      for (uint32_t l = 0; l < 32; ++l) {
+        const float x = values[j * 32 + l];
+        const double level = (double(x) + offset) / step;
+        // A level past 0 or 31 clamps: its error is the format's own step, as
+        // Q4_K's clamped level is.
+        if (level < 0.0 || level > 31.0) continue;
+        const double ratio = std::fabs(double(x) - out[j * 32 + l]) / std::fabs(double(step));
+        worst = std::max(worst, ratio);
+        mean += ratio / 256;
+        const int nearest = std::clamp(int(std::nearbyint(level)), 0, 31);
+        if (std::fabs(out[j * 32 + l] - (step * float(nearest) - offset)) > 1e-5F * std::fabs(step) + 1e-30F)
+          ++misplaced;
+      }
+    }
+  };
+  uint32_t blocks = 0, misplaced = 0;
+  double worst = 0, mean = 0;
+  std::normal_distribution<float> draw(0.0F, 0.02F);
+  for (int trial = 0; trial < 200; ++trial) {
+    std::vector<float> block(256);
+    for (float &value : block) value = draw(rng);
+    // A strongly negative group, which the minimum carries, and a zero one.
+    if (trial % 5 == 0)
+      for (uint32_t l = 0; l < 32; ++l) block[(trial % 8) * 32 + l] -= 0.3F;
+    if (trial % 7 == 0)
+      for (uint32_t l = 0; l < 32; ++l) block[(trial % 8) * 32 + l] = 0.0F;
+    const auto [ok, bytes] = quantize(block);
+    check(ok, "a Q5_K block of finite values is built");
+    double blockWorst = 0, blockMean = 0;
+    uint32_t blockMisplaced = 0;
+    inspect(bytes, block, blockWorst, blockMean, blockMisplaced);
+    worst = std::max(worst, blockWorst);
+    mean += blockMean;
+    misplaced += blockMisplaced;
+    ++blocks;
+    const auto [again, twice] = quantize(block);
+    check(again && twice == bytes, "a Q5_K block is built deterministically");
+  }
+  mean /= blocks;
+  check(misplaced == 0, "Q5_K decodes every value as the level nearest it in its group's step: " +
+                            std::to_string(misplaced) + " of " + std::to_string(blocks * 256) + " misplaced");
+  // A level-0 value sits up to a step above its group's minimum, which the
+  // block's dmin rounds; every other level rounds inside half a step.
+  check(worst <= 1.0 && mean <= 0.3,
+        "Q5_K values land within a step of their value, " + std::to_string(worst) + " worst, " +
+            std::to_string(mean) + " mean");
+  // The all-zero block decodes to zero; the values Q5_K cannot hold are refused.
+  const std::vector<float> zeros(256, 0.0F);
+  const auto [zeroOk, zeroBlock] = quantize(zeros);
+  const std::vector<float> zeroValues = decoded(zeroBlock);
+  check(zeroOk && std::all_of(zeroBlock.begin(), zeroBlock.end(), [](uint8_t b) { return b == 0; }) &&
+            std::all_of(zeroValues.begin(), zeroValues.end(), [](float v) { return v == 0.0F; }),
+        "an all-zero Q5_K block is zero bytes and decodes to zeros");
+  for (const float special : {INFINITY, NAN, 1e9F}) {
+    std::vector<float> values(256, 0.01F);
+    values[37] = special;
+    check(!quantize(values).first, "a Q5_K block refuses a value Q5_K cannot hold");
+  }
+  // The values of a Q5_K, Q6_K and Q8_0 block, as requantizeRows reads them,
+  // requantized to Q5_K: the executor's inputs without a GPU.
+  for (const Fmt source : {Q5K, Q6K, Q80}) {
+    const std::vector<uint8_t> native = realisticScales(fixture(source, 1, 256, 1914 + source), source);
+    std::vector<float> values(256);
+    rowValues(source, native.data(), 256, values.data());
+    const auto [ok, bytes] = quantize(values);
+    double w = 0, m = 0;
+    uint32_t misplaced = 0;
+    inspect(bytes, values, w, m, misplaced);
+    check(ok && misplaced == 0 && w <= 1.0 && m <= 0.3,
+          std::string("a ") + fmtName(source) + " block's values requantize to Q5_K within a step ok=" +
+              std::to_string(ok) + " worst=" + std::to_string(w) + " mean=" + std::to_string(m) +
+              " misplaced=" + std::to_string(misplaced));
+  }
+}
+
+// Q3_K blocks (model/GgufImage.cpp quantizeQ3KBlock) against the reference
+// reader's decode: random model-magnitude values, a group of a different
+// width in the same block, the all-zero block, and the values Q3_K cannot
+// hold. Every decoded value must be the level nearest its input in its
+// group's snapped step, -4 to 3; the packing alone breaks that.
+void checkQ3KBlocks() {
+  std::mt19937 rng(1917);
+  const auto quantize = [](const std::vector<float> &values) {
+    std::array<uint8_t, 110> block{};
+    const bool held = model::gguf::quantizeQ3KBlock(std::span<const float, 256>(values.data(), 256),
+                                                    std::span<uint8_t, 110>(block.data(), 110));
+    return std::pair{held, block};
+  };
+  const auto decoded = [](const std::array<uint8_t, 110> &block) {
+    std::vector<float> values(256);
+    rowValues(Q3K, block.data(), 256, values.data());
+    return values;
+  };
+  const auto inspect = [&decoded](const std::array<uint8_t, 110> &block, const std::vector<float> &values,
+                                  double &worst, double &mean, uint32_t &misplaced) {
+    const std::vector<float> out = decoded(block);
+    const float d = h2f(uint16_t(block[108] | (block[109] << 8)));
+    worst = mean = 0;
+    misplaced = 0;
+    for (uint32_t j = 0; j < 16; ++j) {
+      const uint8_t *scales = block.data() + 96;
+      const int sc = (int(j < 8 ? uint8_t(scales[j] & 0xF) : uint8_t(scales[j - 8] >> 4)) |
+                      int(((scales[8 + j % 4] >> (2 * (j / 4))) & 3) << 4)) - 32;
+      const float step = d * float(sc);
+      if (step == 0.0F) continue;
+      for (uint32_t ii = 0; ii < 16; ++ii) {
+        const float x = values[j * 16 + ii];
+        const double wanted = double(x) / step;
+        if (wanted < -4.0 || wanted > 3.0) continue;
+        const double ratio = std::fabs(double(x) - out[j * 16 + ii]) / std::fabs(double(step));
+        worst = std::max(worst, ratio);
+        mean += ratio / 256;
+        const int nearest = std::clamp(int(std::nearbyint(wanted)), -4, 3);
+        const int level = std::clamp(int(std::nearbyint(double(out[j * 16 + ii]) / step)), -4, 3);
+        if (level != nearest) ++misplaced;
+      }
+    }
+  };
+  uint32_t blocks = 0, misplaced = 0;
+  double worst = 0, mean = 0;
+  std::normal_distribution<float> draw(0.0F, 0.02F);
+  for (int trial = 0; trial < 200; ++trial) {
+    std::vector<float> block(256);
+    for (float &value : block) value = draw(rng);
+    if (trial % 5 == 0)
+      for (uint32_t l = 0; l < 16; ++l) block[(trial % 16) * 16 + l] -= 0.3F;
+    if (trial % 7 == 0)
+      for (uint32_t l = 0; l < 16; ++l) block[(trial % 16) * 16 + l] = 0.0F;
+    const auto [ok, bytes] = quantize(block);
+    check(ok, "a Q3_K block of finite values is built");
+    double blockWorst = 0, blockMean = 0;
+    uint32_t blockMisplaced = 0;
+    inspect(bytes, block, blockWorst, blockMean, blockMisplaced);
+    worst = std::max(worst, blockWorst);
+    mean += blockMean;
+    misplaced += blockMisplaced;
+    ++blocks;
+    const auto [again, twice] = quantize(block);
+    check(again && twice == bytes, "a Q3_K block is built deterministically");
+  }
+  mean /= blocks;
+  check(misplaced == 0, "Q3_K decodes every value as the level nearest it in its group's step: " +
+                            std::to_string(misplaced) + " of " + std::to_string(blocks * 256) + " misplaced");
+  check(worst <= 1.0 && mean <= 0.3,
+        "Q3_K values land within a step of their value, " + std::to_string(worst) + " worst, " +
+            std::to_string(mean) + " mean");
+  const std::vector<float> zeros(256, 0.0F);
+  const auto [zeroOk, zeroBlock] = quantize(zeros);
+  const std::vector<float> zeroValues = decoded(zeroBlock);
+  check(zeroOk && std::all_of(zeroBlock.begin(), zeroBlock.end(), [](uint8_t b) { return b == 0; }) &&
+            std::all_of(zeroValues.begin(), zeroValues.end(), [](float v) { return v == 0.0F; }),
+        "an all-zero Q3_K block is zero bytes and decodes to zeros");
+  for (const float special : {INFINITY, NAN, 1e9F}) {
+    std::vector<float> values(256, 0.01F);
+    values[37] = special;
+    check(!quantize(values).first, "a Q3_K block refuses a value Q3_K cannot hold");
+  }
+  // The values of a Q4_K, Q5_K and Q6_K block, as requantizeRows reads them,
+  // requantized to Q3_K: the executor's inputs without a GPU.
+  for (const Fmt source : {Q4K, Q5K, Q6K}) {
+    const std::vector<uint8_t> native = realisticScales(fixture(source, 1, 256, 1918 + source), source);
+    std::vector<float> values(256);
+    rowValues(source, native.data(), 256, values.data());
+    const auto [ok, bytes] = quantize(values);
+    double w = 0, m = 0;
+    uint32_t misplaced = 0;
+    inspect(bytes, values, w, m, misplaced);
+    check(ok && misplaced == 0 && w <= 1.0 && m <= 0.3,
+          std::string("a ") + fmtName(source) + " block's values requantize to Q3_K within a step ok=" +
+              std::to_string(ok) + " worst=" + std::to_string(w) + " mean=" + std::to_string(m) +
+              " misplaced=" + std::to_string(misplaced));
+  }
+}
+
 void checkMxfp8Blocks() {
   std::mt19937 rng(1420);
   uint32_t blocks = 0, agreed = 0, exact = 0;
@@ -933,6 +1384,56 @@ void checkDenseTarget(MetalBackend &backend, const std::filesystem::path &direct
       check(attention.queryNorm.float32 && attention.keyNorm.float32, at + "F32 query and key norms");
     }
   }
+  {
+    // --weights q6k loads the file's Q8_0 projection planes, and builds its
+    // F16 gate's, as Q6_K - 0.772x their bytes, every row a whole block - and
+    // leaves every other tensor as it stored it: the head (Q6_K in the file)
+    // and the Q4_K and IQ4_XS planes keep their formats.
+    model::WeightImages requant(backend, "fixture-q6k");
+    model::GgufTargetLoader q6kFiles(backend, requant, model::findTargetGgufs(target), model::ggufTargetPlan(layout),
+                                     {}, {}, model::gguf::Float16Weights::Q6_K);
+    const model::Qwen3_8Weights q6k = model::loadQwen3_8Weights(backend, layout, q6kFiles);
+    std::vector<std::pair<const ops::Projection *, std::vector<uint32_t>>> published, requantized;
+    const auto collect = [](const model::Qwen3_8Weights &w,
+                            std::vector<std::pair<const ops::Projection *, std::vector<uint32_t>>> &all) {
+      const auto formats = [](const ops::Projection &p) {
+        std::vector<uint32_t> result;
+        for (const ops::QuantizedSegment &s : p.blocks().segments) result.push_back(s.formatId);
+        return result;
+      };
+      all.push_back({&w.logitsProjection, formats(w.logitsProjection)});
+      for (const auto &layer : w.layers) {
+        all.push_back({&layer.gateProjection, formats(layer.gateProjection)});
+        all.push_back({&layer.upProjection, formats(layer.upProjection)});
+        all.push_back({&layer.downProjection, formats(layer.downProjection)});
+        std::visit(
+            [&](const auto &mixer) {
+              all.push_back({&mixer.inputProjection, formats(mixer.inputProjection)});
+              all.push_back({&mixer.outputProjection, formats(mixer.outputProjection)});
+            },
+            layer.mixer);
+      }
+    };
+    collect(weights, published);
+    collect(q6k, requantized);
+    uint32_t converted = 0, strayed = 0, segments = 0;
+    for (size_t index = 0; index < requantized.size(); ++index)
+      for (size_t s = 0; s < requantized[index].second.size(); ++s) {
+        const uint32_t loaded = requantized[index].second[s], stored = published[index].second[s];
+        ++segments;
+        converted += loaded == GGUF_FMT_Q6K && stored != GGUF_FMT_Q6K;
+        strayed += loaded != GGUF_FMT_Q6K && loaded != stored;
+      }
+    check(converted > 0 && strayed == 0 && segments > converted,
+          "--weights q6k loads the target's Q8_0 and F16 planes as Q6_K (" + std::to_string(converted) + " of " +
+              std::to_string(segments) + ") and every other tensor as stored");
+    const ops::QuantizedSegment &gate = q6k.layers.front().gateProjection.blocks().segments.front();
+    const ops::QuantizedSegment &stored = weights.layers.front().gateProjection.blocks().segments.front();
+    check(gate.formatId == GGUF_FMT_Q6K && stored.formatId == GGUF_FMT_F16 &&
+              model::ggufRowBytes(kQuantFormats[GGUF_FMT_Q6K], gate.inputSize) * gate.outputSize * 1000 <
+                  model::ggufRowBytes(kQuantFormats[GGUF_FMT_F16], stored.inputSize) * stored.outputSize * 775,
+          "a Q6_K plane is under 0.775 of the F16 plane it was built from");
+  }
 }
 
 // The tensor data section's offset in the executor's source file: not zero,
@@ -1027,6 +1528,299 @@ void checkRepack(MetalBackend &backend, const std::filesystem::path &directory, 
     check(std::equal(actual.begin(), actual.end(), reference.begin(), reference.end()), what);
   } catch (const std::exception &error) {
     check(false, what + ": " + error.what());
+  }
+}
+
+// One tensor the file stores as Q8_0 blocks, loaded as Q6_K (--weights q6k:
+// q8_0Planes then the writer's requantizeQ8_0Rows) through the production
+// executor, against the CPU reference's Q6_K planes of the Q8_0 rows' own
+// values, window after window.
+void checkQ8_0ToQ6K(MetalBackend &backend, const std::filesystem::path &directory) {
+  constexpr uint32_t kRows = 256, kWindow = 512, kWindows = 2;
+  const uint32_t K = kWindows * kWindow, rows = kRows * kWindows;
+  const QuantFormat &layout = kQuantFormats[GGUF_FMT_Q6K];
+  std::mt19937 rng(1911);
+  std::normal_distribution<float> values(0.0F, 0.02F);
+  std::vector<float> row(K);
+  std::vector<float> all;
+  for (uint32_t r = 0; r < kRows; ++r) {
+    for (float &v : row) v = values(rng);
+    all.insert(all.end(), row.begin(), row.end());
+  }
+  const std::vector<uint8_t> q8 = quantizeQ8_0(all);
+  std::vector<float> widened;
+  repack(Q80, q8, kRows, K, &widened);
+  // Q6_K's native rows of the Q8_0 rows' values, window after window in image
+  // order, as the writer builds them from the file's Q8_0 blocks.
+  std::vector<uint8_t> q6;
+  for (uint32_t window = 0; window < kWindows; ++window)
+    for (uint32_t r = 0; r < kRows; ++r) {
+      const float *values10 = widened.data() + uint64_t{r} * K + uint64_t{window} * kWindow;
+      for (uint32_t b = 0; b < kWindow / 256; ++b) {
+        std::array<uint8_t, 210> block{};
+        if (!model::gguf::quantizeQ6KBlock(std::span<const float, 256>(values10 + 256 * b, 256),
+                                           std::span<uint8_t, 210>(block.data(), 210))) {
+          check(false, "the Q6_K reference built a value Q6_K cannot hold");
+          return;
+        }
+        q6.insert(q6.end(), block.begin(), block.end());
+      }
+    }
+  const Packed expected = repack(Q6K, q6, rows, kWindow, nullptr);
+  const uint64_t plane0 = model::kWeightFileAlignment, plane1 = model::alignWeightOffset(plane0 + expected.w0.size());
+  const uint64_t meta = layout.plane1_bytes ? model::alignWeightOffset(plane1 + expected.w1.size()) : plane1;
+  const uint64_t bytes = model::alignWeightOffset(meta + expected.meta.size()) + model::kWeightFileAlignment;
+  const auto inputPath = directory / "q6k-source";
+  const std::string what = "Q8_0 rows loaded as Q6_K, windows=2";
+  try {
+    std::vector<uint8_t> input(kSourceOffset, 0);
+    input.insert(input.end(), q8.begin(), q8.end());
+    splash::test::writeFile(inputPath, input);
+    model::WeightSource source(inputPath);
+    source.setDataOffset(kSourceOffset);
+    model::gguf::Repack step;
+    step.format = GGUF_FMT_Q6K;
+    step.rows = rows;
+    step.columns = kWindow;
+    step.plane0 = plane0;
+    step.plane1 = layout.plane1_bytes ? plane1 : 0;
+    step.meta = meta;
+    for (uint32_t window = 0; window < kWindows; ++window) {
+      model::gguf::TensorRows sources{"fixture", layout.ggml_type, 0, kRows, model::ggufRowBytes(layout, K),
+                                      {}, &source};
+      sources.q8_0RowBytes = rowBytes(Q80, K);
+      sources.windows = kWindows;
+      sources.window = window;
+      step.sources.push_back(sources);
+    }
+    model::gguf::Image plan;
+    plan.bytes = bytes;
+    plan.repacks.push_back(step);
+    const auto image = backend.allocateBuffer(bytes, splash::metal::BufferStorage::Shared, "repack-output");
+    std::memset(image.contents(), 0xFF, bytes);
+    model::writeGgufImage(backend, image, plan);
+    const auto actual = model::contentsOf(image);
+    std::vector<uint8_t> reference(bytes, 0);
+    std::copy(expected.w0.begin(), expected.w0.end(), reference.begin() + plane0);
+    if (layout.plane1_bytes) std::copy(expected.w1.begin(), expected.w1.end(), reference.begin() + plane1);
+    std::copy(expected.meta.begin(), expected.meta.end(), reference.begin() + meta);
+    check(std::equal(actual.begin(), actual.end(), reference.begin(), reference.end()), what);
+  } catch (const std::exception &error) {
+    check(false, what + ": " + error.what());
+  }
+}
+
+// A dense projection's or a routed expert's rows the file stores as Q5_K,
+// Q6_K or Q8_0, loaded as Q4_K
+// (--expert-weights q4k: planeRows' requant, then the writer's
+// requantizeRows) through the production executor, against the CPU
+// reference's Q4_K planes of the source blocks' own values.
+void checkExpertQ4K(MetalBackend &backend, const std::filesystem::path &directory) {
+  constexpr uint32_t kRows = 256, K = 512;
+  const QuantFormat &q4k = kQuantFormats[GGUF_FMT_Q4K];
+  for (const Fmt source : {Q5K, Q6K, Q80}) {
+    const std::vector<uint8_t> native = realisticScales(fixture(source, kRows, K, 1930 + source), source);
+    std::vector<float> values;
+    repack(source, native, kRows, K, &values);
+    std::vector<uint8_t> q4;
+    for (uint32_t r = 0; r < kRows; ++r)
+      for (uint32_t b = 0; b < K / q4k.block_elements; ++b) {
+        std::array<uint8_t, 144> block{};
+        if (!model::gguf::quantizeQ4KBlock(
+                std::span<const float, 256>(values.data() + r * K + b * q4k.block_elements, q4k.block_elements),
+                std::span<uint8_t, 144>(block.data(), 144))) {
+          check(false, std::string("the Q4_K reference built a value Q4_K cannot hold for ") + fmtName(source));
+          return;
+        }
+        q4.insert(q4.end(), block.begin(), block.end());
+      }
+    const Packed expected = repack(Q4K, q4, kRows, K, nullptr);
+    const uint64_t plane0 = model::kWeightFileAlignment, meta = model::alignWeightOffset(plane0 + expected.w0.size());
+    const uint64_t bytes = model::alignWeightOffset(meta + expected.meta.size()) + model::kWeightFileAlignment;
+    const auto inputPath = directory / ("expert-q4k-" + std::to_string(int(source)));
+    const std::string what = std::string("a ") + fmtName(source) + " expert loads as Q4_K";
+    try {
+      std::vector<uint8_t> input(kSourceOffset, 0);
+      input.insert(input.end(), native.begin(), native.end());
+      splash::test::writeFile(inputPath, input);
+      model::WeightSource stored(inputPath);
+      stored.setDataOffset(kSourceOffset);
+      model::gguf::Repack step;
+      step.format = GGUF_FMT_Q4K;
+      step.rows = kRows;
+      step.columns = K;
+      step.plane0 = plane0;
+      step.plane1 = 0;
+      step.meta = meta;
+      model::gguf::TensorRows rows{"fixture", q4k.ggml_type, 0, kRows,
+                                   model::ggufRowBytes(q4k, K), {}, &stored};
+      rows.requantFormat = source;
+      rows.requantRowBytes = rowBytes(source, K);
+      step.sources.push_back(rows);
+      model::gguf::Image plan;
+      plan.bytes = bytes;
+      plan.repacks.push_back(step);
+      const auto image = backend.allocateBuffer(bytes, splash::metal::BufferStorage::Shared, "repack-output");
+      std::memset(image.contents(), 0xFF, bytes);
+      model::writeGgufImage(backend, image, plan);
+      const auto actual = model::contentsOf(image);
+      std::vector<uint8_t> reference(bytes, 0);
+      std::copy(expected.w0.begin(), expected.w0.end(), reference.begin() + plane0);
+      std::copy(expected.meta.begin(), expected.meta.end(), reference.begin() + meta);
+      const auto mismatch = std::mismatch(actual.begin(), actual.end(), reference.begin(), reference.end());
+      const uint64_t first = uint64_t(mismatch.first - actual.begin());
+      check(mismatch.first == actual.end(), what + (mismatch.first == actual.end()
+                                                       ? ""
+                                                       : ": first difference at " + std::to_string(first) +
+                                                             (first < expected.w0.size() + plane0 ? " (plane0)" : " (meta)")
+                                                             + " actual " + std::to_string(int(*mismatch.first)) +
+                                                             " expected " + std::to_string(int(*mismatch.second))));
+    } catch (const std::exception &error) {
+      check(false, what + ": " + error.what());
+    }
+  }
+}
+
+// A dense projection's rows the file stores as Q5_K, Q6_K or Q8_0, loaded as
+// Q5_K (--weights q5k: planeRows' requant, then the writer's requantizeRows)
+// through the production executor, against the CPU reference's Q5_K planes of
+// the source blocks' own values.
+void checkDenseQ5K(MetalBackend &backend, const std::filesystem::path &directory) {
+  constexpr uint32_t kRows = 256, K = 512;
+  const QuantFormat &q5k = kQuantFormats[GGUF_FMT_Q5K];
+  for (const Fmt source : {Q5K, Q6K, Q80}) {
+    const std::vector<uint8_t> native = realisticScales(fixture(source, kRows, K, 1940 + source), source);
+    std::vector<float> values;
+    repack(source, native, kRows, K, &values);
+    std::vector<uint8_t> q5;
+    for (uint32_t r = 0; r < kRows; ++r)
+      for (uint32_t b = 0; b < K / q5k.block_elements; ++b) {
+        std::array<uint8_t, 176> block{};
+        if (!model::gguf::quantizeQ5KBlock(
+                std::span<const float, 256>(values.data() + r * K + b * q5k.block_elements, q5k.block_elements),
+                std::span<uint8_t, 176>(block.data(), 176))) {
+          check(false, std::string("the Q5_K reference built a value Q5_K cannot hold for ") + fmtName(source));
+          return;
+        }
+        q5.insert(q5.end(), block.begin(), block.end());
+      }
+    const Packed expected = repack(Q5K, q5, kRows, K, nullptr);
+    const uint64_t plane0 = model::kWeightFileAlignment, plane1 = model::alignWeightOffset(plane0 + expected.w0.size());
+    const uint64_t meta = model::alignWeightOffset(plane1 + expected.w1.size());
+    const uint64_t bytes = model::alignWeightOffset(meta + expected.meta.size()) + model::kWeightFileAlignment;
+    const auto inputPath = directory / ("dense-q5k-" + std::to_string(int(source)));
+    const std::string what = std::string("a ") + fmtName(source) + " dense projection loads as Q5_K";
+    try {
+      std::vector<uint8_t> input(kSourceOffset, 0);
+      input.insert(input.end(), native.begin(), native.end());
+      splash::test::writeFile(inputPath, input);
+      model::WeightSource stored(inputPath);
+      stored.setDataOffset(kSourceOffset);
+      model::gguf::Repack step;
+      step.format = GGUF_FMT_Q5K;
+      step.rows = kRows;
+      step.columns = K;
+      step.plane0 = plane0;
+      step.plane1 = plane1;
+      step.meta = meta;
+      model::gguf::TensorRows rows{"fixture", q5k.ggml_type, 0, kRows,
+                                   model::ggufRowBytes(q5k, K), {}, &stored};
+      rows.requantFormat = source;
+      rows.requantRowBytes = rowBytes(source, K);
+      step.sources.push_back(rows);
+      model::gguf::Image plan;
+      plan.bytes = bytes;
+      plan.repacks.push_back(step);
+      const auto image = backend.allocateBuffer(bytes, splash::metal::BufferStorage::Shared, "repack-output");
+      std::memset(image.contents(), 0xFF, bytes);
+      model::writeGgufImage(backend, image, plan);
+      const auto actual = model::contentsOf(image);
+      std::vector<uint8_t> reference(bytes, 0);
+      std::copy(expected.w0.begin(), expected.w0.end(), reference.begin() + plane0);
+      std::copy(expected.w1.begin(), expected.w1.end(), reference.begin() + plane1);
+      std::copy(expected.meta.begin(), expected.meta.end(), reference.begin() + meta);
+      const auto mismatch = std::mismatch(actual.begin(), actual.end(), reference.begin(), reference.end());
+      const uint64_t first = uint64_t(mismatch.first - actual.begin());
+      check(mismatch.first == actual.end(), what + (mismatch.first == actual.end()
+                                                       ? ""
+                                                       : ": first difference at " + std::to_string(first) +
+                                                             (first < expected.w0.size() + plane0 ? " (plane0)" : " (meta)")
+                                                             + " actual " + std::to_string(int(*mismatch.first)) +
+                                                             " expected " + std::to_string(int(*mismatch.second))));
+    } catch (const std::exception &error) {
+      check(false, what + ": " + error.what());
+    }
+  }
+}
+
+// A routed down projection's rows the file stores as Q4_K, Q5_K or Q6_K,
+// loaded as Q3_K (--expert-weights q3k: planeRows' requant, then the writer's
+// requantizeRows) through the production executor, against the CPU
+// reference's Q3_K planes of the source blocks' own values.
+void checkExpertQ3K(MetalBackend &backend, const std::filesystem::path &directory) {
+  constexpr uint32_t kRows = 256, K = 512;
+  const QuantFormat &q3k = kQuantFormats[GGUF_FMT_Q3K];
+  for (const Fmt source : {Q4K, Q5K, Q6K}) {
+    const std::vector<uint8_t> native = realisticScales(fixture(source, kRows, K, 1970 + source), source);
+    std::vector<float> values(kRows * K);
+    for (uint32_t r = 0; r < kRows; ++r)
+      rowValues(source, native.data() + r * rowBytes(source, K), K, values.data() + r * K);
+    std::vector<uint8_t> q3;
+    for (uint32_t r = 0; r < kRows; ++r)
+      for (uint32_t b = 0; b < K / q3k.block_elements; ++b) {
+        std::array<uint8_t, 110> block{};
+        if (!model::gguf::quantizeQ3KBlock(
+                std::span<const float, 256>(values.data() + r * K + b * q3k.block_elements, q3k.block_elements),
+                std::span<uint8_t, 110>(block.data(), 110))) {
+          check(false, std::string("the Q3_K reference built a value Q3_K cannot hold for ") + fmtName(source));
+          return;
+        }
+        q3.insert(q3.end(), block.begin(), block.end());
+      }
+    const Packed expected = repack(Q3K, q3, kRows, K, nullptr);
+    const uint64_t plane0 = model::kWeightFileAlignment, plane1 = model::alignWeightOffset(plane0 + expected.w0.size());
+    const uint64_t meta = model::alignWeightOffset(plane1 + expected.w1.size());
+    const uint64_t bytes = model::alignWeightOffset(meta + expected.meta.size()) + model::kWeightFileAlignment;
+    const auto inputPath = directory / ("expert-q3k-" + std::to_string(int(source)));
+    const std::string what = std::string("a ") + fmtName(source) + " down projection loads as Q3_K";
+    try {
+      std::vector<uint8_t> input(kSourceOffset, 0);
+      input.insert(input.end(), native.begin(), native.end());
+      splash::test::writeFile(inputPath, input);
+      model::WeightSource stored(inputPath);
+      stored.setDataOffset(kSourceOffset);
+      model::gguf::Repack step;
+      step.format = GGUF_FMT_Q3K;
+      step.rows = kRows;
+      step.columns = K;
+      step.plane0 = plane0;
+      step.plane1 = plane1;
+      step.meta = meta;
+      model::gguf::TensorRows rows{"fixture", q3k.ggml_type, 0, kRows, model::ggufRowBytes(q3k, K), {}, &stored};
+      rows.requantFormat = source;
+      rows.requantRowBytes = rowBytes(source, K);
+      step.sources.push_back(rows);
+      model::gguf::Image plan;
+      plan.bytes = bytes;
+      plan.repacks.push_back(step);
+      const auto image = backend.allocateBuffer(bytes, splash::metal::BufferStorage::Shared, "repack-output");
+      std::memset(image.contents(), 0xFF, bytes);
+      model::writeGgufImage(backend, image, plan);
+      const auto actual = model::contentsOf(image);
+      std::vector<uint8_t> reference(bytes, 0);
+      std::copy(expected.w0.begin(), expected.w0.end(), reference.begin() + plane0);
+      std::copy(expected.w1.begin(), expected.w1.end(), reference.begin() + plane1);
+      std::copy(expected.meta.begin(), expected.meta.end(), reference.begin() + meta);
+      const auto mismatch = std::mismatch(actual.begin(), actual.end(), reference.begin(), reference.end());
+      const uint64_t first = uint64_t(mismatch.first - actual.begin());
+      check(mismatch.first == actual.end(), what + (mismatch.first == actual.end()
+                                                       ? ""
+                                                       : ": first difference at " + std::to_string(first) +
+                                                             " actual " + std::to_string(int(*mismatch.first)) +
+                                                             " expected " + std::to_string(int(*mismatch.second))));
+    } catch (const std::exception &error) {
+      check(false, what + ": " + error.what());
+    }
   }
 }
 
@@ -2388,9 +3182,17 @@ int main(int argc, char **argv) {
     const Goldens hashes = goldens(argv[2], @"gguf_images");
     MetalBackend backend(argv[1]);
     checkPipelineOrder();
+    checkQ6KBlocks();
+    checkQ4KBlocks();
+    checkQ5KBlocks();
+    checkQ3KBlocks();
     checkMxfp8Blocks();
     // First of the GPU's, so that the peak allocation it checks against is its own.
     checkExecutor(backend, directory.path());
+    guarded("Q8_0 rows loaded as Q6_K", [&] { checkQ8_0ToQ6K(backend, directory.path()); });
+    guarded("experts above Q4_K loaded as Q4_K", [&] { checkExpertQ4K(backend, directory.path()); });
+    guarded("dense projections loaded as Q5_K", [&] { checkDenseQ5K(backend, directory.path()); });
+    guarded("down projections loaded as Q3_K", [&] { checkExpertQ3K(backend, directory.path()); });
     guarded("a load that fails mid-image", [&] { checkFailedLoad(backend, directory.path()); });
     guarded("preparation of the dense target", [&] { checkDense(backend, directory.path(), hashes); });
     guarded("preparation of the MoE target", [&] { checkMoe(backend, directory.path(), hashes); });

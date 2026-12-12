@@ -146,8 +146,12 @@ MemoryAuditResult auditActualMemory(const EngineMemoryPlan &plan,
   uint64_t backendUnclassified = actual.backendAllocatedBytes - categorized;
   uint64_t deviceUntracked =
       actual.deviceCurrentAllocatedBytes - actual.backendAllocatedBytes;
-  const uint64_t reserves =
-      budget.pipelineReserveBytes + budget.runtimeOverheadReserveBytes;
+  // The reserve the plan charged: a loaded start's measured untracked memory
+  // (RuntimeResources), a plan made before its model loads the compile-time
+  // bound the footprint defaults to. The audit bounds the unclassified memory
+  // and the peak beside it by that reserve, the one the plan's fixed runtime
+  // and the governor charge, so that a budget holding the plan holds its audit.
+  const uint64_t reserves = budget.untrackedReserveBytes;
   uint64_t backendPeakWithReserves = 0;
   if (!checkedAdd(actual.backendPeakAllocatedBytes, reserves,
                   backendPeakWithReserves)) {

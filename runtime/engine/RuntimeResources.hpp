@@ -176,8 +176,11 @@ struct RuntimeResourcesConfig {
   // benchmark round verifies every row of a draft's block a lane (all) so
   // that rounds repeat one another.
   model::VerifyRows verifyRows = model::VerifyRows::Auto;
-  // --max-concurrent-requests: the lanes the runtime runs and plans for.
+  // --max-concurrent-requests: the lanes the runtime runs and plans for, or
+  // with `auto` the widest whose plan holds the context asked for, from
+  // lanes down (RuntimeResources::create).
   uint32_t lanes = model::ExecutionLimits::defaultLanes;
+  bool lanesAutomatic = false;
   // --activations: whether the plans may round activations to int8 where
   // an int8-activation path takes them (ops::Int8Activations), for the
   // engine's life; none, not given, is ModelDescriptor::activations.
@@ -187,6 +190,10 @@ struct RuntimeResourcesConfig {
   // the planned geometry and the load all take, and so the weights' manifest
   // and the persistent cache's namespace.
   model::gguf::Float16Weights weights = model::gguf::Float16Weights::Published;
+  // --expert-weights: whether a GGUF's routed experts stored above Q4_K load
+  // as Q4_K (model::gguf::ExpertWeights), which the sizing, the planned
+  // geometry and the load all take.
+  model::gguf::ExpertWeights expertWeights = model::gguf::ExpertWeights::Published;
   // The prefill FFN's Neural Engine split (startAneFfn): off with
   // --disable-ane, and a benchmark round runs the split of the first so that
   // rounds repeat one another.
@@ -202,6 +209,12 @@ struct RuntimeResourcesConfig {
   // does (startAneFfn); and it serves this context where its plan holds it
   // (ServingRuntime::start). Zero for none.
   uint32_t relaunchContext = 0;
+  // A start in the same process after an earlier one keeps that start's
+  // untracked reserve (MemoryPlan's untrackedReserveBytes) instead of
+  // measuring the host heap again: the heap the earlier start left behind
+  // is in the measurement, and counting it again plans less context than
+  // the first start held. Zero measures.
+  uint64_t relaunchUntrackedReserveBytes = 0;
   // The process's existing pressure observer runs before resource assembly;
   // it only publishes a level. Bootstrap checks it at Metal operation
   // boundaries; after Ready the transport control handler keeps it current.

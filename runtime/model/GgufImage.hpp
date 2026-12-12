@@ -140,9 +140,12 @@ struct TensorScale {
 // tensor's tensors (safetensors.codes or safetensors.bfloat16 set), from
 // llama.cpp's NVFP4 rows (ggufNvfp4RowBytes set: rows of block_nvfp4 that long
 // from `offset` on), by building a tensor of BF16 or F16 values, a GGUF's
-// or a safetensors checkpoint's, into Q8_0 or, exactly, MXFP8 (float16Planes;
-// float16RowBytes set: rows of float16Type values that long from `offset`
-// on), or by building E4M3 values into BF16's (float8RowBytes set: rows of
+// or a safetensors checkpoint's, into Q8_0, Q6_K, Q5_K, Q4_K or, exactly,
+// MXFP8
+// (float16Planes; float16RowBytes set: rows of float16Type values that long
+// from `offset` on), by building a GGUF's Q8_0 rows into Q6_K's (q8_0Planes;
+// q8_0RowBytes set: rows of block_q8_0 that long from `offset` on), or by
+// building E4M3 values into BF16's (float8RowBytes set: rows of
 // E4M3 values that long from `offset` on, each value its product by the rows'
 // tensor scale rounded once to bf16, as the gather of FP8 rows rounds its
 // decode: a Model Optimizer FP8 table's rows, too narrow for FP8's 256-value
@@ -164,6 +167,11 @@ struct TensorRows {
   uint64_t ggufNvfp4RowBytes = 0;
   uint32_t float16Type = 0;
   uint64_t float16RowBytes = 0;
+  uint64_t q8_0RowBytes = 0;
+  // Rows built as Q4_K or Q5_K from blocks of `requantFormat` that long from
+  // `offset` on (requantizeRows).
+  uint32_t requantFormat = 0;
+  uint64_t requantRowBytes = 0;
   uint64_t float8RowBytes = 0;
   uint64_t first = 0; // the source row of image row 0
   uint32_t windows = 1;
@@ -260,14 +268,68 @@ struct Image {
   std::optional<StreamedRows> streamedRows;
 };
 
-// How the BF16 and F16 matrices the projection kernels read load (splash
-// serve --weights), from a GGUF or a safetensors checkpoint alike: as the
-// Q8_0 the reference GGUF quantization makes of their values
+// How the matrices the projection kernels read load (splash serve --weights),
+// from a GGUF or a safetensors checkpoint alike: as the Q8_0 the reference
+// GGUF quantization makes of their BF16 or F16 values
 // (quantize_row_q8_0_ref), as 1.7.3 loaded them, which --weights auto asks
 // for, or as their files store them, which --weights original does. Every decode
 // cycle reads a projection whole, and Q8_0 holds a value in 1.06 bytes where
-// a 16-bit plane takes 2.02.
-enum class Float16Weights : uint8_t { Q8_0, Published };
+// a 16-bit plane takes 2.02. Q6_K (--weights q6k) loads the projection
+// planes a file stores as Q8_0, and builds those of BF16 or F16 values, as
+// Q6_K - 0.77x Q8_0's bytes - where their rows are whole 256-value blocks,
+// and as auto loads them otherwise. q4k-dense and q4k load a dense
+// projection's planes as Q4_K - 0.53x Q8_0's - and its output head as Q6_K
+// (q4k-dense, the quality-preserving tier) or Q4_K (q4k); the head's role is
+// the call's (denseForm). q5k-dense and q5k load them as Q5_K - 0.69x Q8_0's,
+// between Q6_K's and Q4_K's - with the head Q6_K (q5k-dense) or Q5_K (q5k).
+enum class Float16Weights : uint8_t { Q8_0, Published, Q6_K, Q4_K_Dense, Q4_K, Q5_K_Dense, Q5_K };
+
+// The format a dense projection's planes load in under `weights`: as the file
+// stores them (Stored), Q8_0's, Q6_K's, Q5_K's or Q4_K's. `head` is the
+// output head's role: q4k-dense keeps it Q6_K, q4k takes it Q4_K, q5k-dense
+// keeps it Q6_K and q5k takes it Q5_K. A caller keeps a tensor whose rows are
+// not whole blocks of the format as stored.
+enum class DenseForm : uint8_t { Stored, Q8_0, Q6_K, Q5_K, Q4_K };
+[[nodiscard]] constexpr DenseForm denseForm(Float16Weights weights, bool head) noexcept {
+  return weights == Float16Weights::Published ? DenseForm::Stored
+         : weights == Float16Weights::Q8_0      ? DenseForm::Q8_0
+         : weights == Float16Weights::Q6_K      ? DenseForm::Q6_K
+         : weights == Float16Weights::Q5_K_Dense ? (head ? DenseForm::Q6_K : DenseForm::Q5_K)
+         : weights == Float16Weights::Q5_K      ? DenseForm::Q5_K
+         : weights == Float16Weights::Q4_K_Dense ? (head ? DenseForm::Q6_K : DenseForm::Q4_K)
+                                                 : DenseForm::Q4_K;
+}
+
+// How a routed expert's quantized blocks load (splash serve --expert-weights),
+// a GGUF's only: as the file stores them, or as Q4_K's, the format
+// quantize_row_q4_K_ref makes of their values, for the tensors a file stores
+// above it (Q5_K, Q6_K, Q8_0) - 0.84, 0.79 and 0.61 of their bytes. A decode
+// cycle reads each routed expert whole, and its bytes are the cycle's largest
+// share, so the tier trades a little quality for the bandwidth. IQ4_XS and
+// Q4_K load as stored under either, and a tensor whose rows are not whole
+// 256-value blocks keeps its format. q3k is the down-only step past q4k: a
+// routed down projection stored as Q4_K, Q5_K or Q6_K loads as Q3_K - 0.76,
+// 0.63 and 0.52 of those bytes, 110 bytes a 256-value block - while its gate
+// and up projections load as q4k's (Q4_K above Q4_K), and Q3_K, IQ4_XS and
+// Q8_0 down projections stay as stored. The shared expert is not a routed
+// expert and keeps its format under every mode.
+enum class ExpertWeights : uint8_t { Published, Q4_K, Q3_K };
+
+// Whether `weights` loads a routed expert's gate or up projection the file
+// stores in `format` as Q4_K: above Q4_K's 4.5 bits, and whole 256-value
+// blocks. q3k keeps this tier for gate and up.
+[[nodiscard]] constexpr bool expertQ4K(ExpertWeights weights, uint32_t format) noexcept {
+  return (weights == ExpertWeights::Q4_K || weights == ExpertWeights::Q3_K) &&
+         (format == GGUF_FMT_Q5K || format == GGUF_FMT_Q6K || format == GGUF_FMT_Q80);
+}
+
+// Whether `weights` loads a routed expert's down projection the file stores in
+// `format` as Q3_K: q3k alone, from Q4_K, Q5_K or Q6_K, and whole 256-value
+// blocks.
+[[nodiscard]] constexpr bool expertQ3K(ExpertWeights weights, uint32_t format) noexcept {
+  return weights == ExpertWeights::Q3_K &&
+         (format == GGUF_FMT_Q4K || format == GGUF_FMT_Q5K || format == GGUF_FMT_Q6K);
+}
 
 // How a target's images are planned: with streamExperts, every MoE layer's
 // routed experts stream (Image::experts) instead of loading with it; with
@@ -286,6 +348,7 @@ struct PlanOptions {
   bool streamExperts = false;
   bool streamTable = false;
   Float16Weights weights = Float16Weights::Published;
+  ExpertWeights expertWeights = ExpertWeights::Published;
   std::function<bool(const WeightSource &file, uint64_t offset, uint64_t values, uint32_t type)> exactlyMxfp8{};
   std::function<bool(const WeightSource &file, uint64_t offset, uint64_t values)> exactlyBfloat16{};
   std::span<const IntegerScheme> integerSchemes{}; // sorted by module, empty names first (checkpoint defaults)
@@ -298,18 +361,22 @@ struct PlanOptions {
 enum class WeightReader : uint8_t { Planes, FloatKernel };
 
 // The forms a weight loads in: as its file stores it, or built from its
-// values (by the writer, TensorRows::float16RowBytes and
-// Conversion::NarrowToBfloat16).
-enum class WeightForm : uint8_t { Stored, Mxfp8, Q8_0, Bfloat16 };
+// values (by the writer, TensorRows::float16RowBytes, TensorRows::q8_0RowBytes
+// and Conversion::NarrowToBfloat16).
+enum class WeightForm : uint8_t { Stored, Mxfp8, Q8_0, Q6_K, Q5_K, Q4_K, Bfloat16 };
 
 // The form a weight of `type` that `reader` reads loads in: the one rule both
-// planners take every weight's form from (float16Planes, floatKernelType), in
-// order:
+// planners take every weight's form from (float16Planes, q8_0Planes,
+// floatKernelType), in order:
 // - BF16 or F16 values MXFP8 holds exactly (`exactMxfp8`, a routed experts'
 //   tensor's, PlanOptions::exactlyMxfp8): MXFP8, lossless at half the bytes;
 // - other BF16 or F16 values the projection kernels read: Q8_0, the reference
 //   GGUF quantization of the values, or as stored, as `weights` (--weights)
-//   says;
+//   says, and Q6_K, Q5_K or Q4_K where they say so and the caller holds whole
+//   256-value blocks;
+// - Q8_0 rows the projection kernels read: Q6_K (q8_0Planes) or Q5_K/Q4_K
+//   (requantPlanes), where `weights` asks for them and the caller holds whole
+//   256-value blocks;
 // - F32 values a float kernel reads, every one a BF16 value (`exactBfloat16`,
 //   PlanOptions::exactlyBfloat16): BF16, lossless at half the bytes, the same
 //   outputs where the tile is unchanged (selectFloatTile takes the neural
@@ -318,7 +385,7 @@ enum class WeightForm : uint8_t { Stored, Mxfp8, Q8_0, Bfloat16 };
 // - anything else as stored.
 // The two exact forms lose nothing, so they hold under either `weights`.
 [[nodiscard]] WeightForm weightForm(uint32_t type, WeightReader reader, Float16Weights weights, bool exactMxfp8,
-                                    bool exactBfloat16) noexcept;
+                                    bool exactBfloat16, bool head = false) noexcept;
 
 // The rows the planes of a matrix the projection kernels read take of its
 // BF16 or F16 values, `stored` (every row of the tensor as stored), planes of
@@ -326,14 +393,33 @@ enum class WeightForm : uint8_t { Stored, Mxfp8, Q8_0, Bfloat16 };
 // (`experts`, a stack of them or one expert's module) whose values MXFP8
 // holds exactly (options.exactlyMxfp8, which reads them), MXFP8's native
 // rows, lossless at half the bytes, whatever options.weights says; else, by
-// options.weights, Q8_0's, the reference GGUF quantization of the values, or
-// the values as stored in the 16-bit form whose blocks tile the planes' rows
-// (quant_float16_form), the form weightForm gives them. The writer builds
-// MXFP8's and Q8_0's native rows from the values
+// options.weights, Q8_0's, the reference GGUF quantization of the values,
+// Q6_K's where it asks for them and `columns` holds whole 256-value blocks,
+// or the values as stored in the 16-bit form whose blocks tile the planes'
+// rows (quant_float16_form), the form weightForm gives them. The writer
+// builds MXFP8's, Q8_0's and Q6_K's native rows from the values
 // (TensorRows::float16RowBytes). Both planners take every 16-bit
 // projection's, expert's and head's planes from here, and nothing else
 // (routers, gates, norms, sinks, tables) reaches it.
-[[nodiscard]] TensorRows float16Planes(TensorRows stored, uint64_t columns, bool experts, const PlanOptions &options);
+[[nodiscard]] TensorRows float16Planes(TensorRows stored, uint64_t columns, bool experts, const PlanOptions &options,
+                                       bool head = false);
+
+// The rows the planes of a matrix the projection kernels read take of its
+// Q8_0 rows, `stored` (every row of the tensor as stored, block_q8_0's), when
+// options.weights loads them as Q6_K (weightForm): Q6_K's native rows, built
+// from the Q8_0 blocks' values (TensorRows::q8_0RowBytes). `columns` must
+// hold whole 256-value blocks, which Q6_K's planes take (ggufColumnUnit);
+// the caller keeps the tensor as stored otherwise. Both planners take every
+// Q8_0 projection's, expert's and head's planes from here, and nothing else.
+[[nodiscard]] TensorRows q8_0Planes(TensorRows stored, uint64_t columns);
+
+// The rows the planes of a matrix the projection kernels read take of a tensor
+// the file stores in `format`'s blocks (Q5_K, Q6_K or Q8_0), requantized as
+// `target`'s (Q4_K, Q5_K or Q3_K): its native rows, built from the source
+// blocks' values (TensorRows::requantFormat and requantRowBytes). `columns`
+// must hold whole target blocks, which the caller checks; other rows keep
+// their format.
+[[nodiscard]] TensorRows requantPlanes(TensorRows stored, uint64_t columns, uint32_t format, uint32_t target);
 
 // The type of the rows a float kernel reads of a weight of `type`, `values`
 // values at data offset `offset` of `file`, by weightForm: BF16 where they
@@ -352,6 +438,46 @@ enum class WeightForm : uint8_t { Stored, Mxfp8, Q8_0, Bfloat16 };
 // which holds every value of any MXFP8 block, whatever its own exponent.
 // False, `block` unspecified, when a value is not.
 [[nodiscard]] bool mxfp8Block(std::span<const float, 32> values, std::span<uint8_t, 33> block) noexcept;
+
+// The Q6_K native block of 256 values (block_q6_K: ql[128], qh[64], 16 int8
+// sub-block scales, fp16 d) into `block`, as the reference
+// quantize_row_q6_K_ref rounds them: each 16-value sub-block's scale is the
+// least-squares fit make_qx_quants(16, 32, ..., rmse_type 1) takes, the
+// block's d is 1/iscale of its largest, each sub-block's scale is
+// iscale * its fit's rounded and clamped to 127, and each value is its level
+// (-32 to 31) at d * scale. False, `block` unspecified, when a value is not
+// finite or d is not an fp16 Q6_K holds (a magnitude past 128 * 65504).
+[[nodiscard]] bool quantizeQ6KBlock(std::span<const float, 256> values, std::span<uint8_t, 210> block) noexcept;
+
+// The Q4_K native block of 256 values (block_q4_K: fp16 d, fp16 dmin, 12
+// scale bytes, 128 code bytes) into `block`, as the reference
+// quantize_row_q4_K_ref rounds them: each 32-value group's scale and minimum
+// are make_qkx2_quants(32, 15, ..., weights av_x + |x|, -1, 0.1, 20)'s, the
+// block's d and dmin are its largest scales over 63, the scales snap to 6
+// bits, and each value is its level 0-15 of d * scale less dmin * min. False,
+// `block` unspecified, when a value is not finite or d or dmin is not an fp16
+// Q4_K holds.
+[[nodiscard]] bool quantizeQ4KBlock(std::span<const float, 256> values, std::span<uint8_t, 144> block) noexcept;
+
+// The Q5_K native block of 256 values (block_q5_K: fp16 d, fp16 dmin, 12
+// scale bytes, 32 fifth-bit bytes, 128 code bytes) into `block`, as the
+// reference quantize_row_q5_K_ref rounds them: each 32-value group's scale and
+// minimum are make_qkx2_quants(32, 31, ..., weights av_x + |x|, -0.5, 0.1,
+// 15)'s, the block's d and dmin are its largest scales over 63, the scales
+// snap to 6 bits, and each value is its level 0-31 of d * scale less
+// dmin * min. False, `block` unspecified, when a value is not finite or d or
+// dmin is not an fp16 Q5_K holds.
+[[nodiscard]] bool quantizeQ5KBlock(std::span<const float, 256> values, std::span<uint8_t, 176> block) noexcept;
+
+// The Q3_K native block of 256 values (block_q3_K: 32 high-bit bytes, 64
+// two-bit code bytes, 12 scale bytes, fp16 d) into `block`, as the reference
+// quantize_row_q3_K_ref rounds them: each 16-value group's scale is
+// make_q3_quants(16, 4, ..., rmse true)'s, the block's d is 1/iscale of its
+// largest magnitude, each group's scale is iscale * its fit's rounded and
+// clamped to -32..31, and each value is its level -4..3 at d * scale. False,
+// `block` unspecified, when a value is not finite or d is not an fp16 Q3_K
+// holds.
+[[nodiscard]] bool quantizeQ3KBlock(std::span<const float, 256> values, std::span<uint8_t, 110> block) noexcept;
 
 // The routed experts each layer's image streams (Image::experts), in layer
 // order; throws unless every layer's do.
@@ -405,10 +531,13 @@ template <class Images> [[nodiscard]] WeightModes weightModes(const Images &imag
 // width.
 [[nodiscard]] uint64_t decodedColumns(const TensorRows &rows);
 
-// The header type of the image of a table a family adds (Qwen3.8-Flash-Next's
-// PLE table, ple.bin), beside the layers' 0 and 1 (GDN and full attention)
-// and the head's 2, which both planners give it.
-inline constexpr uint32_t kTableImageType = 3;
+// The role a target image plays (Image::type): one of a layer's (0 a GDN
+// layer's, 1 a full-attention layer's), the head's, or a table's
+// (Qwen3.8-Flash-Next's PLE table, ple.bin). Both planners give the head's
+// image kHeadImageType; the vocabulary projection it holds is the head's role
+// the q4k modes name (Builder::quantized's `head`).
+inline constexpr uint32_t kGdnLayerImageType = 0, kAttentionLayerImageType = 1, kHeadImageType = 2,
+                          kTableImageType = 3;
 
 // Lays out one image: its header block, then 16 KiB-aligned sections, each a
 // descriptor, copied rows or a quantized tensor's planes. The planners of a
@@ -418,6 +547,7 @@ class ImageBuilder {
 public:
   // With streamExperts, routed experts stream (expertPlanes).
   ImageBuilder(std::string name, uint32_t layer, uint32_t type, bool streamExperts = false);
+
 
   // A section of `bytes` bytes after the last one, and its offset.
   [[nodiscard]] uint64_t section(uint64_t bytes);

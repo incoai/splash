@@ -70,8 +70,22 @@ struct StreamedSettings final {
 [[nodiscard]] inline bool takeLoadOption(std::string_view option, std::string_view value,
                                          model::ModelLoadOptions &options, StreamedSettings *planned = nullptr) {
   if (option == "--weights") {
-    if (value != "auto" && value != "original") throw std::invalid_argument("--weights takes original or auto");
-    options.weights = value == "auto" ? model::gguf::Float16Weights::Q8_0 : model::gguf::Float16Weights::Published;
+    if (value == "original") options.weights = model::gguf::Float16Weights::Published;
+    else if (value == "auto") options.weights = model::gguf::Float16Weights::Q8_0;
+    else if (value == "q6k") options.weights = model::gguf::Float16Weights::Q6_K;
+    else if (value == "q5k-dense") options.weights = model::gguf::Float16Weights::Q5_K_Dense;
+    else if (value == "q5k") options.weights = model::gguf::Float16Weights::Q5_K;
+    else if (value == "q4k-dense") options.weights = model::gguf::Float16Weights::Q4_K_Dense;
+    else if (value == "q4k") options.weights = model::gguf::Float16Weights::Q4_K;
+    else throw std::invalid_argument("--weights takes original, auto, q6k, q5k-dense, q5k, q4k-dense or q4k");
+    return true;
+  }
+  if (option == "--expert-weights") {
+    if (value != "original" && value != "q4k" && value != "q3k")
+      throw std::invalid_argument("--expert-weights takes original, q4k or q3k");
+    options.expertWeights = value == "q4k"   ? model::gguf::ExpertWeights::Q4_K
+                            : value == "q3k" ? model::gguf::ExpertWeights::Q3_K
+                                             : model::gguf::ExpertWeights::Published;
     return true;
   }
   if (option == "--ple-file-cache") {

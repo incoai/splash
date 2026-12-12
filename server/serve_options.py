@@ -359,13 +359,17 @@ def parse_queue_size(value):
 
 
 def parse_concurrent_requests(value):
+    # "auto": the widest width whose plan holds the context asked for, from
+    # the most down, which the engine chooses at its start.
+    if value == "auto":
+        return "auto"
     try:
         requests = int(value)
     except ValueError:
         requests = 0
     if not 1 <= requests <= MAX_CONCURRENT_REQUESTS:
         raise argparse.ArgumentTypeError(
-            f"must be a number of requests from 1 to {MAX_CONCURRENT_REQUESTS}"
+            f"must be auto or a number of requests from 1 to {MAX_CONCURRENT_REQUESTS}"
         )
     return requests
 
@@ -747,16 +751,38 @@ SERVE_OPTIONS = (
         "--weights",
         "memory",
         dict(
-            choices=("original", "auto"),
+            choices=("original", "auto", "q6k", "q5k-dense", "q5k", "q4k-dense", "q4k"),
             default="original",
             help="how a model's weights load (default: original): original loads "
             "every weight as the model's files store it; auto loads the BF16 "
             "and F16 projections, experts and output head in the form the "
             "engine picks, Q8_0 at about half their memory and of the bytes "
-            "a token reads, as Splash 1.7.3 loaded a checkpoint's; experts "
-            "MXFP8 holds exactly load as MXFP8 under either",
+            "a token reads, as Splash 1.7.3 loaded a checkpoint's; q6k loads "
+            "the dense Q8_0 projections and the output head as Q6_K, about "
+            "three quarters of their bytes; q5k-dense loads the dense "
+            "projections as Q5_K and the head as Q6_K, q5k both as Q5_K, "
+            "about two thirds their bytes; q4k-dense loads the dense "
+            "projections as Q4_K and the head as Q6_K, q4k both as Q4_K, "
+            "about half their bytes; experts MXFP8 holds exactly load as "
+            "MXFP8 under every mode",
         ),
         engine=EngineArgument("--weights"),
+    ),
+    ServeOption(
+        "--expert-weights",
+        "memory",
+        dict(
+            choices=("original", "q4k", "q3k"),
+            default="original",
+            help="how a GGUF's routed experts load (default: original): "
+            "original loads them as their file stores them; q4k loads the "
+            "experts stored above Q4_K (Q5_K, Q6_K, Q8_0) as Q4_K, 0.84, 0.79 "
+            "and 0.61 of their bytes, for a little quality; q3k adds a "
+            "down-only step: a routed down projection stored as Q4_K, Q5_K or "
+            "Q6_K loads as Q3_K, while gate and up load as q4k's; IQ4_XS and "
+            "Q4_K experts load as stored, and it composes with --weights",
+        ),
+        engine=EngineArgument("--expert-weights"),
     ),
     ServeOption(
         "--kv-format",
@@ -1081,10 +1107,11 @@ SERVE_OPTIONS = (
             default=DEFAULT_CONCURRENT_REQUESTS,
             metavar="REQUESTS",
             help="requests the engine runs at once, 1 to "
-            f"{MAX_CONCURRENT_REQUESTS}; more let more clients be answered "
-            "together, each a little slower, and take memory for their "
-            "states and arenas: where that streams more of the weights or "
-            "leaves less context than four would, the start logs both, and "
+            f"{MAX_CONCURRENT_REQUESTS}, or auto for the widest whose memory "
+            "plan holds the context asked for; more let more clients be "
+            "answered together, each a little slower, and take memory for "
+            "their states and arenas: where that streams more of the weights "
+            "or leaves less context than four would, the start logs both, and "
             "/status reports four's context (default: "
             f"{DEFAULT_CONCURRENT_REQUESTS})",
         ),

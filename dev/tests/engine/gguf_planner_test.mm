@@ -3665,12 +3665,484 @@ void checkSafetensorsFloat32Norms(const std::filesystem::path &directory) {
   }
 }
 
+// --weights q4k-dense, q4k, q5k-dense and q5k: a dense projection's Q8_0
+// planes load as Q4_K or Q5_K,
+// and the output head's as Q6_K (q4k-dense, q5k-dense) or Q4_K/Q5_K (q4k,
+// q5k); the routed experts
+// and the shared expert's planes are not the dense tier and keep their
+// formats. The byte counts the modes leave are printed.
+void checkDenseWeights(const std::filesystem::path &directory) {
+  using model::gguf::Float16Weights;
+  SmallTarget target;
+  target.geometry = qwen4ExpGeometry();
+  target.geometry.ffnKind = model::QwenFfnKind::SparseMoe;
+  target.geometry.experts = 4;
+  target.geometry.expertsPerToken = 2;
+  target.geometry.expertIntermediateSize = 256;
+  TensorTypes types = qwen4ExpTypes();
+  for (const char *name : {"hc_attn_down.weight", "hc_attn_inject.weight", "hc_ffn_down.weight",
+                           "hc_ffn_inject.weight", "output_hc_down.weight", "hc_attn_up.weight", "hc_ffn_up.weight",
+                           "output_hc_up.weight", "ffn_gate_shexp.weight", "ffn_up_shexp.weight",
+                           "ffn_down_shexp.weight"})
+    types[name] = kQ8_0;
+  for (const char *layer : {"blk.0.", "blk.1."}) {
+    for (const char *name : {"ffn_gate_exps.weight", "ffn_up_exps.weight"})
+      types[std::string(layer) + name] = kQ4_K;
+    types[std::string(layer) + "ffn_down_exps.weight"] = kIQ4_XS;
+  }
+  target.tensors = targetTensors(target.geometry, types);
+  randomize(target.tensors, 1970);
+  const std::filesystem::path path = directory / "dense-q4k.gguf";
+  writeGguf(path, target.tensors, target.geometry);
+  const auto plan = [&](Float16Weights weights) {
+    return model::gguf::planImages(model::GgufFile(*std::make_shared<model::WeightSource>(path)),
+                                   architecture(target.geometry), target.geometry,
+                                   model::readingValues({.weights = weights}));
+  };
+  const auto formatOf = [](const std::vector<model::gguf::Image> &images, const std::string &tensor) {
+    for (const model::gguf::Image &image : images)
+      for (const model::gguf::Repack &repack : image.repacks)
+        for (const model::gguf::TensorRows &source : repack.sources)
+          if (source.name == tensor) return repack.format;
+    return GGUF_FMT_COUNT;
+  };
+  const auto bytes = [](const std::vector<model::gguf::Image> &images, bool head) {
+    uint64_t total = 0;
+    for (const model::gguf::Image &image : images)
+      for (const model::gguf::Repack &repack : image.repacks) {
+        bool experts = false, isHead = false;
+        for (const model::gguf::TensorRows &source : repack.sources) {
+          experts |= source.name.find("_exps.weight") != std::string::npos;
+          isHead |= source.name == "output.weight";
+        }
+        if (experts || isHead != head) continue;
+        total += repack.rows * model::ggufRowBytes(kQuantFormats[repack.format], repack.columns);
+      }
+    return total;
+  };
+  struct Case {
+    Float16Weights weights;
+    uint32_t dense, head;
+    const char *name;
+  };
+  uint64_t denseBytes[5] = {}, headBytes[5] = {};
+  int at = 0;
+  for (const Case &c : {Case{Float16Weights::Q6_K, GGUF_FMT_Q6K, GGUF_FMT_Q6K, "q6k"},
+                        Case{Float16Weights::Q5_K_Dense, GGUF_FMT_Q5K, GGUF_FMT_Q6K, "q5k-dense"},
+                        Case{Float16Weights::Q5_K, GGUF_FMT_Q5K, GGUF_FMT_Q5K, "q5k"},
+                        Case{Float16Weights::Q4_K_Dense, GGUF_FMT_Q4K, GGUF_FMT_Q6K, "q4k-dense"},
+                        Case{Float16Weights::Q4_K, GGUF_FMT_Q4K, GGUF_FMT_Q4K, "q4k"}}) {
+    const std::vector<model::gguf::Image> images = plan(c.weights);
+    const uint32_t attention = formatOf(images, "blk.1.attn_output.weight"),
+                   gdn = formatOf(images, "blk.0.ssm_out.weight"),
+                   shared = formatOf(images, "blk.0.ffn_up_shexp.weight"),
+                   experts = formatOf(images, "blk.0.ffn_down_exps.weight"), head = formatOf(images, "output.weight");
+    const auto named = [](uint32_t format) {
+      return format < GGUF_FMT_COUNT ? std::string(gguf_reference::fmtName(format)) : std::string("no plane");
+    };
+    const std::string formats = "attn " + named(attention) + ", gdn " + named(gdn) + ", shexp " + named(shared) +
+                                ", exps " + named(experts) + ", head " + named(head);
+    check(attention == c.dense && gdn == c.dense && shared == c.dense && head == c.head &&
+              experts == GGUF_FMT_IQ4XS,
+          std::string("--weights ") + c.name + " loads a dense projection as " + named(c.dense) + ", the head as " +
+              named(c.head) + ", and a routed expert as stored [" + formats + "]");
+    denseBytes[at] = bytes(images, false);
+    headBytes[at] = bytes(images, true);
+    std::printf("  %-9s dense %llu B, head %llu B\n", c.name, (unsigned long long)denseBytes[at],
+                (unsigned long long)headBytes[at]);
+    ++at;
+  }
+  check(denseBytes[3] == denseBytes[4] && denseBytes[3] < denseBytes[1],
+        "--weights q4k-dense and q4k read the same dense bytes, fewer than q5k's");
+  check(headBytes[3] == headBytes[0] && headBytes[4] < headBytes[3],
+        "--weights q4k-dense keeps the head's q6k bytes, q4k takes fewer");
+  check(denseBytes[1] == denseBytes[2] && denseBytes[0] > denseBytes[1] && denseBytes[1] > denseBytes[3],
+        "--weights q5k-dense and q5k read the same dense bytes, between q6k's and q4k's");
+  check(headBytes[1] == headBytes[0] && headBytes[2] < headBytes[1] && headBytes[2] > headBytes[4],
+        "--weights q5k-dense keeps the head's q6k bytes, q5k takes fewer, more than q4k's");
+  // Whole 256-value blocks alone: a dense projection 320 wide (not whole Q5_K
+  // blocks) loads as Q8_0 under q5k, and a Q8_0 row Q5_K blocks do not tile is
+  // refused as Q5_K.
+  const model::gguf::TensorRows narrow{"narrow", model::ggml::kBF16, 0, 1, 320 * 2, {}, nullptr};
+  const model::gguf::TensorRows asQ8 =
+      model::gguf::float16Planes(narrow, 320, false, {.weights = Float16Weights::Q5_K});
+  check(asQ8.type == kQuantFormats[GGUF_FMT_Q80].ggml_type,
+        "--weights q5k leaves a dense projection 320 wide as Q8_0, its rows not whole 256-value blocks");
+  const model::gguf::TensorRows q8{"q8", kQuantFormats[GGUF_FMT_Q80].ggml_type, 0, 1,
+                                   model::ggufRowBytes(kQuantFormats[GGUF_FMT_Q80], 320), {}, nullptr};
+  bool refused = false;
+  try {
+    [[maybe_unused]] const model::gguf::TensorRows requantized =
+        model::gguf::requantPlanes(q8, 320, GGUF_FMT_Q80, GGUF_FMT_Q5K);
+  } catch (const std::exception &) {
+    refused = true;
+  }
+  check(refused, "a Q8_0 row 320 wide is refused as Q5_K, its rows not whole 256-value blocks");
+}
+
+// --expert-weights q3k: a routed down projection stored as Q4_K, Q5_K or Q6_K
+// loads as Q3_K, its gate and up projections as q4k's, and the shared expert
+// and every dense tensor keep their formats; the down planes lose the bytes
+// the formats differ by, and the gate/up planes do not move from q4k's.
+void checkExpertQ3KDown(const std::filesystem::path &directory) {
+  using model::gguf::ExpertWeights;
+  SmallTarget target;
+  target.geometry = qwen4ExpGeometry();
+  target.geometry.ffnKind = model::QwenFfnKind::SparseMoe;
+  target.geometry.experts = 4;
+  target.geometry.expertsPerToken = 2;
+  target.geometry.expertIntermediateSize = 256;
+  TensorTypes types = qwen4ExpTypes();
+  types["blk.0.ffn_gate_exps.weight"] = kQ6_K;
+  types["blk.0.ffn_up_exps.weight"] = kQ5_K;
+  types["blk.0.ffn_down_exps.weight"] = kQ4_K;
+  types["blk.1.ffn_gate_exps.weight"] = kQ5_K;
+  types["blk.1.ffn_up_exps.weight"] = kQ6_K;
+  types["blk.1.ffn_down_exps.weight"] = kQ6_K;
+  for (const char *name : {"hc_attn_down.weight", "hc_attn_inject.weight", "hc_ffn_down.weight",
+                           "hc_ffn_inject.weight", "output_hc_down.weight", "hc_attn_up.weight", "hc_ffn_up.weight",
+                           "output_hc_up.weight"})
+    types[name] = kQ8_0;
+  for (const char *name : {"ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"})
+    types[name] = kQ8_0;
+  target.tensors = targetTensors(target.geometry, types);
+  randomize(target.tensors, 1980);
+  const std::filesystem::path path = directory / "expert-q3k-down.gguf";
+  writeGguf(path, target.tensors, target.geometry);
+  const Plan q4k = plan(path, target.geometry, {.expertWeights = ExpertWeights::Q4_K});
+  const Plan q3k = plan(path, target.geometry, {.expertWeights = ExpertWeights::Q3_K});
+  check(!q4k.error && !q3k.error,
+        std::string("planner loads the q3k-down fixture: ") + (q4k.error ? *q4k.error : *q3k.error));
+  const auto formatOf = [](const std::vector<model::gguf::Image> &images, const std::string &tensor) {
+    for (const model::gguf::Image &image : images)
+      for (const model::gguf::Repack &repack : image.repacks)
+        for (const model::gguf::TensorRows &source : repack.sources)
+          if (source.name == tensor) return repack.format;
+    return GGUF_FMT_COUNT;
+  };
+  const auto bytes = [](const std::vector<model::gguf::Image> &images, bool down) {
+    uint64_t total = 0;
+    for (const model::gguf::Image &image : images)
+      for (const model::gguf::Repack &repack : image.repacks)
+        for (const model::gguf::TensorRows &source : repack.sources)
+          if (source.name.find("_exps.weight") != std::string::npos &&
+              (source.name.find("ffn_down_exps.weight") != std::string::npos) == down) {
+            total += repack.rows * model::ggufRowBytes(kQuantFormats[repack.format], repack.columns);
+            break;
+          }
+    return total;
+  };
+  const auto totalBytes = [](const std::vector<model::gguf::Image> &images) {
+    uint64_t total = 0;
+    for (const model::gguf::Image &image : images) total += image.bytes;
+    return total;
+  };
+  for (const bool down : {false, true}) {
+    const char *role = down ? "down" : "gate/up";
+    check(formatOf(q3k.images, std::string("blk.0.ffn_") + (down ? "down" : "gate") + "_exps.weight") ==
+                  (down ? GGUF_FMT_Q3K : GGUF_FMT_Q4K) &&
+              formatOf(q3k.images, std::string("blk.1.ffn_") + (down ? "down" : "gate") + "_exps.weight") ==
+                  (down ? GGUF_FMT_Q3K : GGUF_FMT_Q4K) &&
+              formatOf(q3k.images, "blk.0.ffn_down_shexp.weight") == GGUF_FMT_Q80,
+          std::string("--expert-weights q3k loads a routed ") + role + " as " +
+              (down ? "Q3_K" : "Q4_K") + ", and the shared expert as stored");
+  }
+  const uint64_t q4Down = bytes(q4k.images, true), q3Down = bytes(q3k.images, true),
+                 q4GateUp = bytes(q4k.images, false), q3GateUp = bytes(q3k.images, false);
+  const uint64_t q4Total = totalBytes(q4k.images), q3Total = totalBytes(q3k.images);
+  std::printf("  q4k down %llu B, gate/up %llu B, image %llu B\n", (unsigned long long)q4Down,
+              (unsigned long long)q4GateUp, (unsigned long long)q4Total);
+  std::printf("  q3k down %llu B, gate/up %llu B, image %llu B\n", (unsigned long long)q3Down,
+              (unsigned long long)q3GateUp, (unsigned long long)q3Total);
+  check(q3Down < q4Down && q3GateUp == q4GateUp && q3Total < q4Total,
+        "q3k's down planes are fewer bytes than q4k's, its gate/up planes the same, and its image smaller");
+}
+
+// The fixture's native rows with their block scales in a model's range: the
+// fixtures' random headers run to fp16's 65504, which a Q4_K cannot hold.
+std::vector<uint8_t> realisticScales(std::vector<uint8_t> native, gguf_reference::Fmt f) {
+  const uint16_t scale = gguf_reference::f2h(0.001F);
+  for (size_t at = 0; at < native.size(); at += kQuantFormats[f].block_bytes) {
+    if (f == gguf_reference::Q6K)
+      std::memcpy(native.data() + at + gguf_reference::kQ6KD, &scale, 2);
+    else {
+      std::memcpy(native.data() + at, &scale, 2);
+      if (f == gguf_reference::Q5K) std::memcpy(native.data() + at + 2, &scale, 2);
+    }
+  }
+  return native;
+}
+
+// A Q5_K, Q6_K and Q8_0 expert's rows requantized to Q4_K by the production
+// reader (readRepackRows, no GPU), against the CPU reference's Q4_K blocks of
+// the source blocks' own values: the reader's block strides, offsets and
+// decode, byte for byte.
+void checkExpertQ4KRows(const std::filesystem::path &directory) {
+  constexpr uint32_t kRows = 8, K = 512;
+  const QuantFormat &q4k = kQuantFormats[GGUF_FMT_Q4K];
+  for (const gguf_reference::Fmt source : {gguf_reference::Q5K, gguf_reference::Q6K, gguf_reference::Q80}) {
+    const std::vector<uint8_t> native = realisticScales(fixture(source, kRows, K, 1960 + source), source);
+    std::vector<float> values(kRows * K);
+    for (uint32_t r = 0; r < kRows; ++r)
+      gguf_reference::rowValues(source, native.data() + r * gguf_reference::rowBytes(source, K), K,
+                                values.data() + r * K);
+    std::vector<uint8_t> expected;
+    bool held = true;
+    for (uint32_t r = 0; r < kRows && held; ++r)
+      for (uint32_t b = 0; b < K / q4k.block_elements && held; ++b) {
+        std::array<uint8_t, 144> block{};
+        held = model::gguf::quantizeQ4KBlock(
+            std::span<const float, 256>(values.data() + r * K + b * q4k.block_elements, q4k.block_elements),
+            std::span<uint8_t, 144>(block.data(), 144));
+        expected.insert(expected.end(), block.begin(), block.end());
+      }
+    if (!held) {
+      check(false, "the Q4_K reference built a value Q4_K cannot hold");
+      continue;
+    }
+    const auto path = directory / ("expert-q4k-rows-" + std::to_string(int(source)));
+    std::vector<uint8_t> input(96, 0);
+    input.insert(input.end(), native.begin(), native.end());
+    splash::test::writeFile(path, input);
+    model::WeightSource file(path);
+    file.setDataOffset(96);
+    model::gguf::Repack step;
+    step.format = GGUF_FMT_Q4K;
+    step.rows = kRows;
+    step.columns = K;
+    model::gguf::TensorRows rows{"fixture", q4k.ggml_type, 0, kRows, model::ggufRowBytes(q4k, K), {}, &file};
+    rows.requantFormat = source;
+    rows.requantRowBytes = gguf_reference::rowBytes(source, K);
+    step.sources.push_back(rows);
+    std::vector<uint8_t> got(expected.size(), 0xAA);
+    model::readRepackRows(step, 0, kRows, got.data());
+    const auto mismatch = std::mismatch(got.begin(), got.end(), expected.begin(), expected.end());
+    const uint64_t first = uint64_t(mismatch.first - got.begin());
+    check(mismatch.first == got.end(),
+          std::string(gguf_reference::fmtName(source)) + " expert rows requantized to Q4_K, byte for byte" +
+              (mismatch.first == got.end()
+                   ? ""
+                   : " (first difference at " + std::to_string(first) + " of " + std::to_string(got.size()) +
+                         ", block " + std::to_string(first / 144) + ", got " + std::to_string(int(*mismatch.first)) +
+                         " expected " + std::to_string(int(*mismatch.second)) + ")"));
+  }
+}
+
+// A Q4_K, Q5_K and Q6_K down projection's rows requantized to Q3_K by the
+// production reader (readRepackRows, no GPU), against the CPU reference's
+// Q3_K blocks of the source blocks' own values: the reader's block strides,
+// offsets and decode, byte for byte.
+void checkExpertQ3KRows(const std::filesystem::path &directory) {
+  constexpr uint32_t kRows = 8, K = 512;
+  const QuantFormat &q3k = kQuantFormats[GGUF_FMT_Q3K];
+  for (const gguf_reference::Fmt source : {gguf_reference::Q4K, gguf_reference::Q5K, gguf_reference::Q6K}) {
+    const std::vector<uint8_t> native = realisticScales(fixture(source, kRows, K, 2000 + source), source);
+    std::vector<float> values(kRows * K);
+    for (uint32_t r = 0; r < kRows; ++r)
+      gguf_reference::rowValues(source, native.data() + r * gguf_reference::rowBytes(source, K), K,
+                                values.data() + r * K);
+    std::vector<uint8_t> expected;
+    bool held = true;
+    for (uint32_t r = 0; r < kRows && held; ++r)
+      for (uint32_t b = 0; b < K / q3k.block_elements && held; ++b) {
+        std::array<uint8_t, 110> block{};
+        held = model::gguf::quantizeQ3KBlock(
+            std::span<const float, 256>(values.data() + r * K + b * q3k.block_elements, q3k.block_elements),
+            std::span<uint8_t, 110>(block.data(), 110));
+        expected.insert(expected.end(), block.begin(), block.end());
+      }
+    if (!held) {
+      check(false, "the Q3_K reference built a value Q3_K cannot hold");
+      continue;
+    }
+    const auto path = directory / ("expert-q3k-rows-" + std::to_string(int(source)));
+    std::vector<uint8_t> input(96, 0);
+    input.insert(input.end(), native.begin(), native.end());
+    splash::test::writeFile(path, input);
+    model::WeightSource file(path);
+    file.setDataOffset(96);
+    model::gguf::Repack step;
+    step.format = GGUF_FMT_Q3K;
+    step.rows = kRows;
+    step.columns = K;
+    model::gguf::TensorRows rows{"fixture", q3k.ggml_type, 0, kRows, model::ggufRowBytes(q3k, K), {}, &file};
+    rows.requantFormat = source;
+    rows.requantRowBytes = gguf_reference::rowBytes(source, K);
+    step.sources.push_back(rows);
+    std::vector<uint8_t> got(expected.size(), 0xAA);
+    model::readRepackRows(step, 0, kRows, got.data());
+    const auto mismatch = std::mismatch(got.begin(), got.end(), expected.begin(), expected.end());
+    const uint64_t first = uint64_t(mismatch.first - got.begin());
+    check(mismatch.first == got.end(),
+          std::string(gguf_reference::fmtName(source)) + " down rows requantized to Q3_K, byte for byte" +
+              (mismatch.first == got.end()
+                   ? ""
+                   : " (first difference at " + std::to_string(first) + " of " + std::to_string(got.size()) +
+                         ", block " + std::to_string(first / 110) + ", got " + std::to_string(int(*mismatch.first)) +
+                         " expected " + std::to_string(int(*mismatch.second)) + ")"));
+  }
+}
+
+// A Q5_K, Q6_K and Q8_0 tensor's rows requantized to Q5_K by the production
+// reader (readRepackRows, no GPU), against the CPU reference's Q5_K blocks of
+// the source blocks' own values: the reader's block strides, offsets and
+// decode, byte for byte.
+void checkDenseQ5KRows(const std::filesystem::path &directory) {
+  constexpr uint32_t kRows = 8, K = 512;
+  const QuantFormat &q5k = kQuantFormats[GGUF_FMT_Q5K];
+  for (const gguf_reference::Fmt source : {gguf_reference::Q5K, gguf_reference::Q6K, gguf_reference::Q80}) {
+    const std::vector<uint8_t> native = realisticScales(fixture(source, kRows, K, 1990 + source), source);
+    std::vector<float> values(kRows * K);
+    for (uint32_t r = 0; r < kRows; ++r)
+      gguf_reference::rowValues(source, native.data() + r * gguf_reference::rowBytes(source, K), K,
+                                values.data() + r * K);
+    std::vector<uint8_t> expected;
+    bool held = true;
+    for (uint32_t r = 0; r < kRows && held; ++r)
+      for (uint32_t b = 0; b < K / q5k.block_elements && held; ++b) {
+        std::array<uint8_t, 176> block{};
+        held = model::gguf::quantizeQ5KBlock(
+            std::span<const float, 256>(values.data() + r * K + b * q5k.block_elements, q5k.block_elements),
+            std::span<uint8_t, 176>(block.data(), 176));
+        expected.insert(expected.end(), block.begin(), block.end());
+      }
+    if (!held) {
+      check(false, "the Q5_K reference built a value Q5_K cannot hold");
+      continue;
+    }
+    const auto path = directory / ("dense-q5k-rows-" + std::to_string(int(source)));
+    std::vector<uint8_t> input(96, 0);
+    input.insert(input.end(), native.begin(), native.end());
+    splash::test::writeFile(path, input);
+    model::WeightSource file(path);
+    file.setDataOffset(96);
+    model::gguf::Repack step;
+    step.format = GGUF_FMT_Q5K;
+    step.rows = kRows;
+    step.columns = K;
+    model::gguf::TensorRows rows{"fixture", q5k.ggml_type, 0, kRows, model::ggufRowBytes(q5k, K), {}, &file};
+    rows.requantFormat = source;
+    rows.requantRowBytes = gguf_reference::rowBytes(source, K);
+    step.sources.push_back(rows);
+    std::vector<uint8_t> got(expected.size(), 0xAA);
+    model::readRepackRows(step, 0, kRows, got.data());
+    const auto mismatch = std::mismatch(got.begin(), got.end(), expected.begin(), expected.end());
+    const uint64_t first = uint64_t(mismatch.first - got.begin());
+    check(mismatch.first == got.end(),
+          std::string(gguf_reference::fmtName(source)) + " dense rows requantized to Q5_K, byte for byte" +
+              (mismatch.first == got.end()
+                   ? ""
+                   : " (first difference at " + std::to_string(first) + " of " + std::to_string(got.size()) +
+                         ", block " + std::to_string(first / 176) + ", got " + std::to_string(int(*mismatch.first)) +
+                         " expected " + std::to_string(int(*mismatch.second)) + ")"));
+  }
+}
+
+// --expert-weights q4k: a routed expert stored above Q4_K loads as Q4_K's
+// planes, whole 256-value blocks, and IQ4_XS, Q4_K and every dense tensor keep
+// theirs; the expert planes lose the bytes the formats differ by.
+void checkExpertWeights(const std::filesystem::path &directory) {
+  using model::gguf::ExpertWeights;
+  SmallTarget target;
+  target.geometry = qwen4ExpGeometry();
+  // Its two layers routed: the fixture's Qwen4 is otherwise dense.
+  target.geometry.ffnKind = model::QwenFfnKind::SparseMoe;
+  target.geometry.experts = 4;
+  target.geometry.expertsPerToken = 2;
+  target.geometry.expertIntermediateSize = 256;
+  TensorTypes types = qwen4ExpTypes();
+  for (const uint32_t above : {kQ5_K, kQ6_K}) {
+    for (const char *name : {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"})
+      types[std::string("blk.0.") + name] = above;
+    types["blk.1.ffn_gate_exps.weight"] = kIQ4_XS;
+    types["blk.1.ffn_up_exps.weight"] = kQ4_K;
+    types["blk.1.ffn_down_exps.weight"] = kIQ4_XS;
+    // The hyper-connection projections the fixture holds as F32 unless a test
+    // names them, as the release's are Q8_0: dense, so Q6_K's role leaves them.
+    for (const char *name : {"hc_attn_down.weight", "hc_attn_inject.weight", "hc_ffn_down.weight",
+                             "hc_ffn_inject.weight", "output_hc_down.weight", "hc_attn_up.weight", "hc_ffn_up.weight",
+                             "output_hc_up.weight"})
+      types[name] = kQ8_0;
+    // The shared expert's slices are not routed experts: they load as stored.
+    for (const char *name : {"ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"})
+      types[name] = kQ8_0;
+    target.tensors = targetTensors(target.geometry, types);
+    randomize(target.tensors, 1950 + above);
+    const std::filesystem::path path = directory / ("expert-q4k-" + std::to_string(above) + ".gguf");
+    writeGguf(path, target.tensors, target.geometry);
+    const Plan stored = plan(path, target.geometry, {.expertWeights = ExpertWeights::Published});
+    const Plan q4k = plan(path, target.geometry, {.expertWeights = ExpertWeights::Q4_K});
+    check(!stored.error && !q4k.error, std::string("planner loads the ") + model::ggmlTypeName(above) +
+                                           " expert fixture: " + (stored.error ? *stored.error : *q4k.error));
+    // The routed experts' repacks of both loads, in image order.
+    const auto experts = [](const std::vector<model::gguf::Image> &images) {
+      std::vector<const model::gguf::Repack *> result;
+      for (const model::gguf::Image &image : images)
+        for (const model::gguf::Repack &repack : image.repacks)
+          for (const model::gguf::TensorRows &source : repack.sources)
+            if (source.name.find("_exps.weight") != std::string::npos) {
+              result.push_back(&repack);
+              break;
+            }
+      return result;
+    };
+    const auto expertBytes = [](const std::vector<model::gguf::Image> &images) {
+      uint64_t bytes = 0;
+      for (const model::gguf::Image &image : images)
+        for (const model::gguf::Repack &repack : image.repacks)
+          for (const model::gguf::TensorRows &source : repack.sources)
+            if (source.name.find("_exps.weight") != std::string::npos)
+              bytes += repack.rows * model::ggufRowBytes(kQuantFormats[repack.format], repack.columns);
+      return bytes;
+    };
+    const std::vector<const model::gguf::Repack *> before = experts(stored.images), after = experts(q4k.images);
+    bool everyAbove = before.size() == 6 && after.size() == 6;   // 3 tensors a layer, 2 MoE layers
+    for (size_t index = 0; index < after.size() && index < before.size(); ++index) {
+      // Layer 0's three experts are the fixture's "above" type, layer 1's are
+      // IQ4_XS, Q4_K and IQ4_XS; the sources keep image order.
+      const int layer = int(index / 3);
+      const uint32_t expected = layer == 0 ? GGUF_FMT_Q4K
+                                           : (index % 3 == 1 ? GGUF_FMT_Q4K : GGUF_FMT_IQ4XS);
+      everyAbove &= after[index]->format == expected && after[index]->rows == before[index]->rows &&
+                    after[index]->columns == before[index]->columns;
+    }
+    check(everyAbove, std::string("planner loads the ") + model::ggmlTypeName(above) +
+                          " experts as Q4_K and IQ4_XS and Q4_K experts as stored");
+    // The shared expert's planes are its own, and keep their format.
+    const auto shared = [](const std::vector<model::gguf::Image> &images) {
+      std::vector<uint32_t> result;
+      for (const model::gguf::Image &image : images)
+        for (const model::gguf::Repack &repack : image.repacks)
+          for (const model::gguf::TensorRows &source : repack.sources)
+            if (source.name.find("_shexp.weight") != std::string::npos) result.push_back(repack.format);
+      return result;
+    };
+    const bool sharedUnchanged =
+        !shared(stored.images).empty() && shared(stored.images) == shared(q4k.images);
+    check(sharedUnchanged, "--expert-weights q4k leaves the shared expert's planes as stored");
+    const uint64_t storedBytes = expertBytes(stored.images), q4kBytes = expertBytes(q4k.images);
+    check(q4kBytes < storedBytes, "--expert-weights q4k takes " + std::to_string(storedBytes - q4kBytes) +
+                                      " of " + std::to_string(storedBytes) + " expert bytes (" +
+                                      std::to_string(100 * (storedBytes - q4kBytes) / storedBytes) + "%)");
+    const std::string typeName = model::ggmlTypeName(above);
+    std::printf("  experts as %s: %llu bytes stored, %llu as Q4_K (%lld saved)\n", typeName.c_str(),
+                (unsigned long long)storedBytes, (unsigned long long)q4kBytes,
+                (long long)(storedBytes - q4kBytes));
+  }
+}
+
 } // namespace
 
 int main() {
   @autoreleasepool {
     const splash::test::TemporaryDirectory directory("splash-gguf-planner");
     guarded("planner on the dense target", [&] { checkDense(directory.path()); });
+    guarded("planner --weights q4k-dense and q4k", [&] { checkDenseWeights(directory.path()); });
+    guarded("planner dense rows requantized to Q5_K", [&] { checkDenseQ5KRows(directory.path()); });
+    guarded("planner --expert-weights q4k rows", [&] { checkExpertQ4KRows(directory.path()); });
+    guarded("planner --expert-weights q4k", [&] { checkExpertWeights(directory.path()); });
+    guarded("planner --expert-weights q3k down", [&] { checkExpertQ3KDown(directory.path()); });
+    guarded("planner q3k down rows", [&] { checkExpertQ3KRows(directory.path()); });
     guarded("planner on the MoE target", [&] { checkMoe(directory.path()); });
     guarded("planner on quantized alpha/beta", [&] { checkQuantizedAlphaBeta(directory.path()); });
     guarded("planner on llama.cpp's fused tensors", [&] { checkFusedTensors(directory.path()); });

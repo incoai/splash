@@ -133,10 +133,11 @@ public:
   // column windows of `columns` inputs, window w's rows after window w - 1's
   // (gguf::TensorRows::windows; a shared expert's down projection as slices
   // of the routed experts' width, ops::MoeShape::sharedSlices).
-  void projection(const Source &module, uint64_t rows, uint64_t columns, uint32_t windows = 1) {
-    const TensorRows source =
-        sliced(projectionRows(module.module, module.moduleRows ? module.moduleRows : rows, windows * columns, 1, columns),
-               module, rows);
+  void projection(const Source &module, uint64_t rows, uint64_t columns, uint32_t windows = 1, bool head = false) {
+    const TensorRows source = sliced(
+        projectionRows(module.module, module.moduleRows ? module.moduleRows : rows, windows * columns, 1, columns, false,
+                       head),
+        module, rows);
     Repack repack = image_.planes(gguf_format_of(source.type), windows * rows, columns, module.module);
     for (uint32_t window = 0; window < windows; ++window) {
       TensorRows rows = source;
@@ -733,12 +734,12 @@ private:
   // column window's where they hold windows of each row, whole native blocks
   // of their format (requireWholeBlocks).
   TensorRows projectionRows(const std::string &module, uint64_t rows, uint64_t columns, uint64_t experts = 1,
-                            uint64_t planeColumns = 0, bool routed = false) const {
+                            uint64_t planeColumns = 0, bool routed = false, bool head = false) const {
     if (const std::optional<TensorRows> source = quantized(module, rows, columns, experts)) return *source;
     std::vector<uint64_t> shape{rows, columns};
     if (experts > 1) shape.insert(shape.begin(), experts);
     return float16Rows(module, require(module + ".weight", {"BF16", "F16"}, shape),
-                       planeColumns ? planeColumns : columns, routed, options_);
+                       planeColumns ? planeColumns : columns, routed, options_, head);
   }
 
   // The rows the planes take of the BF16 or F16 `weight` of `module`, its
@@ -746,12 +747,12 @@ private:
   // as `options` says: rows of the `width` inputs the planes hold, whole
   // native blocks of their format (requireWholeBlocks).
   TensorRows float16Rows(const std::string &module, const SourceTensor &weight, uint64_t width, bool routed,
-                         const gguf::PlanOptions &options) const {
+                         const gguf::PlanOptions &options, bool head = false) const {
     const uint64_t columns = weight.shape.back();
     const TensorRows source =
         gguf::float16Planes(this->rows(module, weight, weight.dtype == "BF16" ? ggml::kBF16 : ggml::kF16,
                                        weight.bytes / (columns * 2), columns * 2),
-                            width, routed, options);
+                            width, routed, options, head);
     requireWholeBlocks(module, gguf_format_of(source.type), width);
     return source;
   }
@@ -1180,10 +1181,10 @@ void walkImages(const QwenTargetDimensions &g, ModuleNames names, const std::vec
     layer(b, g, modelPrefix(names) + "layers." + std::to_string(index) + ".", index);
     done(b);
   }
-  auto head = make("head.bin", g.layers, 2u);
+  auto head = make("head.bin", g.layers, gguf::kHeadImageType);
   if (g.hyperConnected()) hyper(head, g, modelPrefix(names) + "hyper_connection_mixer.", false);
   else head.norm(modelPrefix(names) + "norm", g.hiddenSize);
-  head.projection(headName(names), g.vocabularySize, g.hiddenSize);
+  head.projection(headName(names), g.vocabularySize, g.hiddenSize, 1, true);
   done(head);
   auto embedding = make("embedding.bin", g.vocabularySize, g.hiddenSize);
   embedding.embedding(modelPrefix(names) + "embed_tokens");
@@ -1303,7 +1304,7 @@ std::vector<gguf::Image> planTargetImages(const SafetensorsCheckpoint &checkpoin
     plan(b, layer(index));
     images.push_back(b.finish());
   }
-  Builder headImage = builder("head.bin", layerImages, 2u);
+  Builder headImage = builder("head.bin", layerImages, gguf::kHeadImageType);
   plan(headImage, head);
   plan(headImage, {{Kind::Quantized, "output.weight", geometry.vocabularySize, geometry.hiddenSize}});
   images.push_back(headImage.finish());

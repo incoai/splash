@@ -75,7 +75,7 @@ void writeModel(const std::filesystem::path &root, const model::ModelDescriptor 
 // weights.
 struct StreamedStart final {
   uint32_t context = 0;
-  uint64_t minimumRequired = 0, arenaBytes = 0, dynamicBudget = 0, table = 0, heldBack = 0;
+  uint64_t minimumRequired = 0, arenaBytes = 0, dynamicBudget = 0, table = 0, heldBack = 0, reserve = 0;
   std::optional<model::ExpertStoreStats> experts;
   bool tier = false;
   uint64_t volumeAvailable = 0;
@@ -104,6 +104,7 @@ StreamedStart startStreamed(const RuntimeResourcesConfig &config, uint32_t reque
     started.dynamicBudget = budget.dynamicBudgetBytes;
     started.table = budget.streamedTableBytes;
     started.heldBack = budget.hostHeldBackBytes;
+    started.reserve = budget.untrackedReserveBytes;
     started.experts = resources->streamedExpertStats();
     const KvTierSnapshot tier = resources->cache().snapshot().kvTier;
     started.tier = tier.capacityBytes != 0;
@@ -354,6 +355,9 @@ void testAutomaticExpertMemory(RuntimeResourcesConfig config) {
   require(!whole.experts && whole.loads == 1 &&
               whole.log.find("Routed experts load with their layers") != std::string::npos,
           "routed experts memory holds did not load with their layers in one load");
+  // Later starts in the process keep the reserve `whole` measured: their host
+  // heap holds what it left, and only the first measurement is the start's.
+  config.relaunchUntrackedReserveBytes = whole.reserve;
   const auto streams = [&](const StreamedStart &start, const char *message) {
     require(start.experts && start.experts->slots > kMoeExperts &&
                 start.experts->slots < kMoeLayers * kMoeExperts && start.loads == 1 &&
@@ -479,8 +483,11 @@ void testVerifyRows(const char *metallibPath, RuntimeResourcesConfig moe) {
                                     "(--verify-rows auto): greedy and seeded outputs can differ from run to run.";
   requireStart(moe, budgeted, true, "a MoE target with resident experts did not budget its rows");
   // A budget a byte short of the whole model's minimum, below the one that
-  // holds every expert and the KV allowance, streams them.
-  moe.maximumMemoryBytes = startStreamed(moe).minimumRequired - 1;
+  // holds every expert and the KV allowance, streams them. Later starts keep
+  // the reserve the first measured.
+  const StreamedStart whole = startStreamed(moe);
+  moe.relaunchUntrackedReserveBytes = whole.reserve;
+  moe.maximumMemoryBytes = whole.minimumRequired - 1;
   requireStart(moe,
                "Decode cycles verify the rows their cost line's floor passes (--verify-rows auto): greedy and "
                "seeded outputs can differ from run to run.",
@@ -1348,8 +1355,11 @@ void testARelaunchKeepsTheLanesNote(const char *metallibPath) {
     static_cast<void>(test::capturedStderr([&] { resources = RuntimeResources::create(config, 0); }));
     return std::pair(resources->aneFfnOutcome().context, resources->memoryPlan().breakdown());
   };
-  // A budget whose memory, not the window, bounds the context.
-  config.maximumMemoryBytes = start().second.minimumRequiredBytes + 64 * kMiB;
+  // A budget whose memory, not the window, bounds the context. Later starts
+  // keep the reserve the first measured.
+  const EngineMemoryBreakdown anchored = start().second;
+  config.relaunchUntrackedReserveBytes = anchored.untrackedReserveBytes;
+  config.maximumMemoryBytes = anchored.minimumRequiredBytes + 64 * kMiB;
   const auto [served, first] = start();
   require(first.defaultLanesContextTokens > served,
           "eight lanes that leave less context than four did not carry four's");
@@ -1641,7 +1651,7 @@ void testAutomaticTierYieldsToTheContext(const char *metallibPath) {
   const test::TemporaryDirectory root("splash-automatic");
   RuntimeResourcesConfig config = loadableConfig(metallibPath, root.path(), "automatic-test");
   config.diskVolume = reading(localVolume(500 * kGiB));
-  uint64_t minimumRequired = 0;
+  uint64_t minimumRequired = 0, reserve = 0;
   // The status's off_reason of the last start.
   std::string offReason;
   const auto start = [&](uint32_t requestedContextTokens, uint32_t &contextTokens,
@@ -1650,6 +1660,7 @@ void testAutomaticTierYieldsToTheContext(const char *metallibPath) {
       auto resources = RuntimeResources::create(config, requestedContextTokens);
       contextTokens = resources->memoryPlan().maximumContextTokens();
       minimumRequired = resources->memoryPlan().breakdown().minimumRequiredBytes;
+      reserve = resources->memoryPlan().breakdown().untrackedReserveBytes;
       tier = resources->cache().snapshot().kvTier.capacityBytes != 0;
       offReason = resources->cache().snapshot().kvTier.offReason;
     });
@@ -1657,6 +1668,10 @@ void testAutomaticTierYieldsToTheContext(const char *metallibPath) {
   uint32_t without = 0, with = 0, yielded = 0;
   bool tier = false;
   static_cast<void>(start(0, without, tier));
+  // Later starts in the process keep the reserve the first measured: their
+  // host heap holds what it left, and only the first measurement is the
+  // start's.
+  config.relaunchUntrackedReserveBytes = reserve;
   // A budget whose KV the staging shortens: the plan's least, the staging
   // and a little KV.
   config.maximumMemoryBytes =
@@ -1687,7 +1702,7 @@ void testAutomaticContextIgnoresTheVolume(const char *metallibPath) {
   RuntimeResourcesConfig config = loadableConfig(metallibPath, root.path(), "volume-test");
   struct Started {
     uint32_t context = 0, planContext = 0;
-    uint64_t staging = 0, minimumRequired = 0;
+    uint64_t staging = 0, minimumRequired = 0, reserve = 0;
     bool tier = false, persistent = false;
     std::string log, offReason;
   };
@@ -1699,6 +1714,7 @@ void testAutomaticContextIgnoresTheVolume(const char *metallibPath) {
       started.planContext = resources->memoryPlan().maximumContextTokens();
       started.staging = resources->memoryPlan().breakdown().stateStagingBytes;
       started.minimumRequired = resources->memoryPlan().breakdown().minimumRequiredBytes;
+      started.reserve = resources->memoryPlan().breakdown().untrackedReserveBytes;
       const CacheSnapshot cache = resources->cache().snapshot();
       started.tier = cache.kvTier.capacityBytes != 0;
       started.persistent = cache.persistent;
@@ -1714,9 +1730,11 @@ void testAutomaticContextIgnoresTheVolume(const char *metallibPath) {
                std::string::npos;
   };
   // A budget whose KV the staging shortens: the plan's least, the staging
-  // and a little KV.
+  // and a little KV. Later starts keep the reserve the first measured.
+  const Started least = start();
+  config.relaunchUntrackedReserveBytes = least.reserve;
   config.maximumMemoryBytes =
-      start().minimumRequired + config.model.stateLayout.cachedBytes() + 64 * kMiB;
+      least.minimumRequired + config.model.stateLayout.cachedBytes() + 64 * kMiB;
   const Started off = start();
   config.cacheDisk = {.automatic = true};
   config.diskVolume = reading(localVolume(500 * kGiB));
@@ -1828,7 +1846,11 @@ void testRelaunchKeepsTheSpilledContext(const char *metallibPath) {
   const StreamedStart first = startStreamed(config);
   require(first.volumeAvailable == 500 * kGiB,
           "an SSD cache whose files opened did not read the volume its start read to open them");
-  require(startStreamed(config, first.context).context >= first.context,
+  // The relaunch keeps the first engine's untracked reserve: the host heap the
+  // first engine left behind is not the heap a fresh measurement would see.
+  RuntimeResourcesConfig keptReserve = config;
+  keptReserve.relaunchUntrackedReserveBytes = first.reserve;
+  require(startStreamed(keptReserve, first.context).context >= first.context,
           "a --max-context of the context a start spills for was not held");
   config.diskVolume = reading(localVolume(11 * kGiB));
   const StreamedStart refused = startStreamed(config);
@@ -1836,6 +1858,9 @@ void testRelaunchKeepsTheSpilledContext(const char *metallibPath) {
               refused.log.find("SSD cache off: 11.0 GiB available on /Volumes/Test") != std::string::npos,
           "a block-sparse target did not spill past what its memory holds, or spilled to an SSD cache "
           "whose volume has no room for it");
+  // The relaunch in this process keeps the first start's reserve, as the
+  // start above did.
+  config.relaunchUntrackedReserveBytes = first.reserve;
   config.relaunchContext = first.context;
   const StreamedStart relaunch = startStreamed(config);
   require(relaunch.tier && relaunch.context >= first.context,
@@ -1863,7 +1888,10 @@ void testAStoreKeepsTheFloorOfTheRunsSpill(const char *metallibPath) {
   config.diskVolume = reading(localVolume(500 * kGiB));
   // Halving from the least memory a start needs, where the experts stream
   // through their smallest store, to 2 GiB above it, where they load whole.
-  uint64_t streams = startStreamed(config).minimumRequired, whole = streams + 2 * kGiB;
+  // Later starts keep the reserve the first measured.
+  const StreamedStart leastStart = startStreamed(config);
+  config.relaunchUntrackedReserveBytes = leastStart.reserve;
+  uint64_t streams = leastStart.minimumRequired, whole = streams + 2 * kGiB;
   while (streams + 1 < whole) {
     config.maximumMemoryBytes = streams + (whole - streams) / 2;
     (startStreamed(config).experts ? streams : whole) = config.maximumMemoryBytes;
@@ -1928,25 +1956,33 @@ void testAnExplicitRelaunchServesItsFirstContext(const char *metallibPath) {
   config.resources = loadableConfig(metallibPath, root.path(), "explicit-relaunch-test");
   config.resources.diskVolume = reading(localVolume(500 * kGiB));
   // The context the plan of a start asked for `requestedContextTokens`
-  // holds, and the least memory it needs.
+  // holds, the least memory it needs and the reserve it measured.
+  struct Planned {
+    uint32_t context = 0;
+    uint64_t minimumRequired = 0, reserve = 0;
+  };
   const auto plan = [&](uint32_t requestedContextTokens) {
-    std::pair<uint32_t, uint64_t> planned;
+    Planned planned;
     static_cast<void>(test::capturedStderr([&] {
       const auto resources = RuntimeResources::create(config.resources, requestedContextTokens);
       planned = {resources->memoryPlan().maximumContextTokens(),
-                 resources->memoryPlan().breakdown().minimumRequiredBytes};
+                 resources->memoryPlan().breakdown().minimumRequiredBytes,
+                 resources->memoryPlan().breakdown().untrackedReserveBytes};
     }));
     return planned;
   };
   // A budget whose KV the staging shortens: the plan's least, the staging
   // and a little KV. Without the SSD cache it holds the context a first
-  // engine started with --max-context serves.
+  // engine started with --max-context serves. Later starts keep the reserve
+  // the first measured.
+  const Planned anchored = plan(0);
+  config.resources.relaunchUntrackedReserveBytes = anchored.reserve;
   config.resources.maximumMemoryBytes =
-      plan(0).second + config.resources.model.stateLayout.cachedBytes() + 64 * kMiB;
-  const uint32_t first = plan(0).first;
+      anchored.minimumRequired + config.resources.model.stateLayout.cachedBytes() + 64 * kMiB;
+  const uint32_t first = plan(0).context;
   config.resources.cacheDisk = {.automatic = true};
   config.resources.relaunchContext = first;
-  require(plan(0).first < first && plan(first).first == first,
+  require(plan(0).context < first && plan(first).context == first,
           "the automatic SSD cache's staging cost a relaunch planned as an automatic start no context, or "
           "one planned for --max-context did not hold it");
   // What the relaunch announces (Ready's maxContextTokens, which the status
@@ -1962,7 +1998,7 @@ void testAnExplicitRelaunchServesItsFirstContext(const char *metallibPath) {
   };
   require(relaunch().first == first, "a relaunch on its first engine's budget served less than its --max-context");
   config.resources.maximumMemoryBytes -= 32 * kMiB;
-  const uint32_t held = plan(first).first;
+  const uint32_t held = plan(first).context;
   const auto [served, log] = relaunch();
   require(held < first && served == held &&
               log.find("The memory plan holds " + std::to_string(held) + " tokens of context, less than the " +
@@ -2005,6 +2041,8 @@ void testTheTableIgnoresTheHostsSpareMemory(const char *metallibPath) {
   const StreamedStart whole = startStreamed(config);
   require(weights.tableMinimumBytes < weights.tableBytes && !whole.table,
           "the fixture's table does not stream above its smallest, or loads whole on a roomy limit");
+  // Later starts keep the reserve `whole` measured.
+  config.relaunchUntrackedReserveBytes = whole.reserve;
   config.maximumMemoryBytes = whole.minimumRequired + residentAllowanceBytes(config) -
                               (weights.tableBytes - weights.tableMinimumBytes) / 2;
   const StreamedStart roomy = startStreamed(config);
@@ -2553,7 +2591,9 @@ void testDenseRuntimeBoundary(const char *metallibPath) {
 // given back again moves the backend's allocations by its bytes, rounded to
 // whole pages.
 void testStreamedRuntimeBoundary(RuntimeResourcesConfig moe) {
-  moe.maximumMemoryBytes = startStreamed(moe).minimumRequired - 1;
+  const StreamedStart whole = startStreamed(moe);
+  moe.relaunchUntrackedReserveBytes = whole.reserve;
+  moe.maximumMemoryBytes = whole.minimumRequired - 1;
   const std::unique_ptr<RuntimeResources> resources = RuntimeResources::create(moe, 0);
   const std::unique_ptr<model::Runtime> runtime = runtimeOf(*resources);
   require(resources->streamedExpertStats().has_value(), "the MoE start did not stream its experts");
@@ -2789,8 +2829,10 @@ int main(int argc, char **argv) {
         testAutomaticExpertMemory(moe);
         testVerifyRows(argv[1], moe);
         testStreamedRuntimeBoundary(moe);
+        const StreamedStart least = startStreamed(moe);
         RuntimeResourcesConfig streamed = moe;
-        streamed.maximumMemoryBytes = startStreamed(moe).minimumRequired - 1;
+        streamed.relaunchUntrackedReserveBytes = least.reserve;
+        streamed.maximumMemoryBytes = least.minimumRequired - 1;
         testLedgerAccountsSumToTheBackend(streamed);
         testTwoLaunchesGetOneFloor(streamed);
         testStartupGrowsByTheHostRule(streamed);

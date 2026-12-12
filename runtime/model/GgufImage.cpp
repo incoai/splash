@@ -10,7 +10,10 @@
 #include <array>
 #include <bit>
 #include <charconv>
+#include <cstdio>
+#include <cstdlib>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <map>
 #include <optional>
@@ -240,13 +243,13 @@ public:
   // Quantized rows [N, windows * K] of `source` repacked into planes
   // (planeRows), rows in `order`, as `windows` column windows of K inputs,
   // window w's N rows after window w - 1's (TensorRows::windows).
-  void quantized(const Source &source, uint64_t rows, uint64_t columns, RowOrder order = {},
-                 uint32_t windows = 1) {
+  void quantized(const Source &source, uint64_t rows, uint64_t columns, RowOrder order = {}, uint32_t windows = 1,
+                 bool head = false) {
     const GgufTensor *tensor = find(source.name, quantizedType);
     if (!tensor) return;
     if (!holds(*tensor, source, rows) || tensor->columns() != windows * columns)
       throw GgufError("unexpected shape for " + source.name);
-    const TensorRows sourceRows = sliced(planeRows(*tensor, tensor->rows(), columns, order), source, rows);
+    const TensorRows sourceRows = sliced(planeRows(*tensor, tensor->rows(), columns, order, false, head), source, rows);
     Repack repack = image_.planes(gguf_format_of(sourceRows.type), windows * rows, columns, source.name);
     for (uint32_t window = 0; window < windows; ++window) {
       TensorRows part = sourceRows;
@@ -261,19 +264,20 @@ public:
   // throwing unless they are whole plane tiles: of BF16 or F16 values that are
   // exactly MXFP8's (a release's MXFP8 experts that Unsloth's UD-Q8_K_XL widens
   // to BF16), MXFP8.
-  std::pair<uint32_t, TensorRows> expertRows(const GgufTensor &tensor, uint64_t rows, uint64_t columns) {
-    TensorRows source = planeRows(tensor, rows, columns, {}, true);
+  std::pair<uint32_t, TensorRows> expertRows(const GgufTensor &tensor, uint64_t rows, uint64_t columns,
+                                             bool down) {
+    TensorRows source = planeRows(tensor, rows, columns, {}, true, false, down);
     const uint32_t format = gguf_format_of(source.type);
     requireTiles(format, rows, columns, tensor.name);
     return {format, std::move(source)};
   }
 
   // One routed experts' tensor [experts * N, K] (routedExperts).
-  void expertTensor(const std::string &name, uint64_t rows, uint64_t columns) {
+  void expertTensor(const std::string &name, uint64_t rows, uint64_t columns, bool down) {
     const GgufTensor *tensor = find(name, quantizedType);
     if (!tensor) return;
     if (tensor->rows() != rows || tensor->columns() != columns) throw GgufError("unexpected shape for " + name);
-    auto [format, source] = expertRows(*tensor, rows, columns);
+    auto [format, source] = expertRows(*tensor, rows, columns, down);
     Repack repack = image_.expertPlanes(format, rows, columns, name);
     repack.sources.push_back(std::move(source));
     image_.expertRepack(std::move(repack));
@@ -291,12 +295,12 @@ public:
                       upName = prefix + "ffn_up_exps.weight", downName = prefix + "ffn_down_exps.weight";
     const bool unfused = !file_.find(fusedName);
     if (unfused) {
-      expertTensor(gateName, experts * width, hidden);
-      expertTensor(upName, experts * width, hidden);
+      expertTensor(gateName, experts * width, hidden, false);
+      expertTensor(upName, experts * width, hidden, false);
     } else if (const GgufTensor *fused = find(fusedName, quantizedType)) {
       if (fused->rows() != 2 * experts * width || fused->columns() != hidden)
         throw GgufError("unexpected shape for " + fusedName);
-      const auto [format, rows] = expertRows(*fused, 2 * experts * width, hidden);
+      const auto [format, rows] = expertRows(*fused, 2 * experts * width, hidden, false);
       // Expert e's gate rows are rows 2e width.. of the fused tensor, its up rows the next width.
       for (const uint64_t up : {0, 1}) {
         Repack repack = image_.expertPlanes(format, experts * width, hidden, fusedName);
@@ -309,7 +313,7 @@ public:
         image_.expertRepack(std::move(repack));
       }
     }
-    expertTensor(downName, experts * hidden, width);
+    expertTensor(downName, experts * hidden, width, true);
     image_.expertScales(experts, {expertScale(unfused ? gateName : fusedName, experts),
                                   expertScale(unfused ? upName : fusedName, experts), expertScale(downName, experts)});
   }
@@ -606,13 +610,49 @@ private:
 
   // The rows [0, count) of `tensor` the planes of a projection take, planes
   // of `columns` inputs (a column window's), rows in `order`: a format's
-  // native rows as stored (tensorRows), or those float16Planes takes of BF16
-  // or F16 values, of routed experts with `experts`.
+  // native rows as stored (tensorRows), those float16Planes takes of BF16
+  // or F16 values, or those q8_0Planes and requantPlanes take of Q8_0 (or, for
+  // a routed expert, Q5_K and Q6_K) rows where --weights q6k and the q4k
+  // modes load them as Q6_K or Q4_K, of routed experts with `experts` - which
+  // --expert-weights q4k loads as Q4_K's where the file stores them above it.
+  // `head` is the output head's role (denseForm); `down` a routed expert's
+  // down projection, which q3k loads as Q3_K alone.
   TensorRows planeRows(const GgufTensor &tensor, uint64_t count, uint64_t columns, RowOrder order = {},
-                       bool experts = false) const {
-    if (!float16Type(tensor.type))
-      return tensorRows(tensor, count, ggufRowBytes(kQuantFormats[imageFormat(tensor)], tensor.columns()), order);
-    return float16Planes(tensorRows(tensor, count, tensor.bytes / count, order), columns, experts, options_);
+                       bool experts = false, bool head = false, bool down = false) const {
+    if (!float16Type(tensor.type)) {
+      const uint32_t format = imageFormat(tensor);
+      TensorRows rows = tensorRows(tensor, count, ggufRowBytes(kQuantFormats[format], tensor.columns()), order);
+      // q3k's routed down projection loads as Q3_K from Q4_K, Q5_K or Q6_K;
+      // every other format it stores keeps its format.
+      if (experts && down && options_.expertWeights == ExpertWeights::Q3_K) {
+        if (expertQ3K(options_.expertWeights, format) &&
+            !(tensor.columns() % kQuantFormats[GGUF_FMT_Q3K].block_elements))
+          return requantPlanes(std::move(rows), columns, format, GGUF_FMT_Q3K);
+        return rows;
+      }
+      // A routed expert's gate or up projection above Q4_K loads as Q4_K's
+      // where the rows are whole blocks of it; every other tensor keeps its
+      // format.
+      if (experts && expertQ4K(options_.expertWeights, format) &&
+          !(tensor.columns() % kQuantFormats[GGUF_FMT_Q4K].block_elements))
+        return requantPlanes(std::move(rows), columns, format, GGUF_FMT_Q4K);
+      const WeightForm loaded = weightForm(tensor.type, WeightReader::Planes, options_.weights, false, false, head);
+      // A dense projection's Q8_0 rows load as the mode's format, whole blocks
+      // of it alone; anything else stays as stored.
+      if (!experts && loaded == WeightForm::Q4_K &&
+          !(tensor.columns() % kQuantFormats[GGUF_FMT_Q4K].block_elements))
+        return requantPlanes(std::move(rows), columns, GGUF_FMT_Q80, GGUF_FMT_Q4K);
+      // A dense projection's Q5_K mode requantizes the rows a file stores above
+      // or at Q5_K (Q5_K, Q6_K or Q8_0) as Q5_K, whole blocks of it alone.
+      if (!experts && loaded == WeightForm::Q5_K &&
+          (format == GGUF_FMT_Q5K || format == GGUF_FMT_Q6K || format == GGUF_FMT_Q80) &&
+          !(tensor.columns() % kQuantFormats[GGUF_FMT_Q5K].block_elements))
+        return requantPlanes(std::move(rows), columns, format, GGUF_FMT_Q5K);
+      if (loaded == WeightForm::Q6_K && !(columns % kQuantFormats[GGUF_FMT_Q6K].block_elements))
+        rows = q8_0Planes(std::move(rows), columns);
+      return rows;
+    }
+    return float16Planes(tensorRows(tensor, count, tensor.bytes / count, order), columns, experts, options_, head);
   }
 
   // A tensor's rows as the image holds them (tensorRows), rowBytes each,
@@ -890,13 +930,13 @@ std::vector<Image> targetImages(const GgufFile &file, const QwenTargetDimensions
   std::vector<Image> images;
   for (uint32_t index = 0; index < layerImages; ++index) {
     Builder image(file, g, problems, "layer-" + std::to_string(index) + ".bin", index,
-                  g.isFullAttentionLayer(index) ? 1u : 0u, options);
+                  g.isFullAttentionLayer(index) ? kAttentionLayerImageType : kGdnLayerImageType, options);
     layer(image, index);
     images.push_back(image.finish());
   }
-  Builder headImage(file, g, problems, "head.bin", layerImages, 2, options);
+  Builder headImage(file, g, problems, "head.bin", layerImages, kHeadImageType, options);
   head(headImage);
-  headImage.quantized("output.weight", g.vocabularySize, g.hiddenSize);
+  headImage.quantized("output.weight", g.vocabularySize, g.hiddenSize, {}, 1, true);
   images.push_back(headImage.finish());
   Builder embedding(file, g, problems, "embedding.bin", g.vocabularySize, g.hiddenSize, options);
   embedding.embeddingRows("token_embd.weight");
@@ -969,29 +1009,90 @@ std::vector<StreamedExperts> streamedExperts(std::span<const Image> layers) {
 uint64_t loadedBytes(const Image &image) { return image.streamedRows ? 0 : image.bytes; }
 
 WeightForm weightForm(uint32_t type, WeightReader reader, Float16Weights weights, bool exactMxfp8,
-                      bool exactBfloat16) noexcept {
-  if (reader == WeightReader::Planes && float16Type(type))
-    return exactMxfp8 ? WeightForm::Mxfp8 : weights == Float16Weights::Q8_0 ? WeightForm::Q8_0 : WeightForm::Stored;
+                      bool exactBfloat16, bool head) noexcept {
+  if (reader == WeightReader::Planes) {
+    const DenseForm form = denseForm(weights, head);
+    const WeightForm dense = form == DenseForm::Q4_K ? WeightForm::Q4_K
+                             : form == DenseForm::Q5_K ? WeightForm::Q5_K
+                             : form == DenseForm::Q6_K ? WeightForm::Q6_K
+                             : form == DenseForm::Q8_0 ? WeightForm::Q8_0
+                                                       : WeightForm::Stored;
+    if (float16Type(type)) return exactMxfp8 ? WeightForm::Mxfp8 : dense;
+    // A Q8_0 tensor the projection kernels read, requantized by q8_0Planes or
+    // requantPlanes where the rows are whole blocks of its target (as the
+    // 16-bit form above is).
+    if (gguf_format_of(type) == GGUF_FMT_Q80) return dense;
+  }
   if (reader == WeightReader::FloatKernel && floatType(type) && exactBfloat16) return WeightForm::Bfloat16;
   return WeightForm::Stored;
 }
 
-TensorRows float16Planes(TensorRows stored, uint64_t columns, bool experts, const PlanOptions &options) {
+TensorRows float16Planes(TensorRows stored, uint64_t columns, bool experts, const PlanOptions &options, bool head) {
   const uint32_t type = gguf_format_of(stored.type);
   if (type != GGUF_FMT_BF16 && type != GGUF_FMT_F16) throw GgufError("not a tensor of 16-bit floats: " + stored.name);
   const bool mxfp8 = experts && !(columns % ggufColumnUnit(kQuantFormats[GGUF_FMT_MXFP8])) && options.exactlyMxfp8 &&
                      options.exactlyMxfp8(*stored.file, stored.offset, stored.rows * stored.rowBytes / 2, stored.type);
   const uint32_t form = quant_float16_form(type, columns);
-  const WeightForm loaded = weightForm(stored.type, WeightReader::Planes, options.weights, mxfp8, false);
-  const uint32_t format = loaded == WeightForm::Mxfp8  ? GGUF_FMT_MXFP8
-                          : loaded == WeightForm::Q8_0 ? GGUF_FMT_Q80
-                                                       : form;
+  const WeightForm loaded = weightForm(stored.type, WeightReader::Planes, options.weights, mxfp8, false, head);
+  // Q6_K, Q5_K and Q4_K take rows of whole 256-value blocks alone; other rows
+  // load as auto loads them (Q8_0).
+  const bool q4k = loaded == WeightForm::Q4_K && !(columns % kQuantFormats[GGUF_FMT_Q4K].block_elements);
+  const bool q5k = loaded == WeightForm::Q5_K && !(columns % kQuantFormats[GGUF_FMT_Q5K].block_elements);
+  const bool q6k = loaded == WeightForm::Q6_K && !(columns % kQuantFormats[GGUF_FMT_Q6K].block_elements);
+  const uint32_t format = loaded == WeightForm::Mxfp8 ? GGUF_FMT_MXFP8
+                          : q4k                       ? GGUF_FMT_Q4K
+                          : q5k                       ? GGUF_FMT_Q5K
+                          : q6k                       ? GGUF_FMT_Q6K
+                          : loaded == WeightForm::Q8_0 || loaded == WeightForm::Q6_K ||
+                                    loaded == WeightForm::Q5_K || loaded == WeightForm::Q4_K ? GGUF_FMT_Q80
+                                                               : form;
   if (format != form) {
     stored.float16Type = stored.type;
     stored.float16RowBytes = stored.rowBytes;
     stored.rowBytes = ggufRowBytes(kQuantFormats[format], stored.rowBytes / 2);
   }
   stored.type = kQuantFormats[format].ggml_type;
+  return stored;
+}
+
+TensorRows requantPlanes(TensorRows stored, uint64_t columns, uint32_t format, uint32_t target) {
+  if (gguf_format_of(stored.type) != format)
+    throw GgufError("not a tensor of " + std::string(kQuantFormats[format].name) + " blocks: " + stored.name);
+  const QuantFormat &layout = kQuantFormats[target];
+  if (columns % layout.block_elements)
+    throw GgufError("a weight loads as " + std::string(layout.name) + " in whole " +
+                    std::to_string(layout.block_elements) + "-value blocks: " + stored.name);
+  // The row's values, as float16Planes takes a 16-bit row's: stored.rowBytes is
+  // the whole row's, every window's, and the plane's rows are `columns` of it.
+  const uint64_t values = stored.rowBytes / kQuantFormats[format].block_bytes * kQuantFormats[format].block_elements;
+  if (values % columns)
+    throw GgufError("a tensor's row is not whole " + std::to_string(columns) + "-value windows: " + stored.name);
+  stored.requantFormat = format;
+  stored.requantRowBytes = stored.rowBytes;
+  stored.rowBytes = ggufRowBytes(layout, values);
+  stored.type = layout.ggml_type;
+  return stored;
+}
+
+TensorRows q8_0Planes(TensorRows stored, uint64_t columns) {
+  if (gguf_format_of(stored.type) != GGUF_FMT_Q80)
+    throw GgufError("not a tensor of Q8_0 blocks: " + stored.name);
+  const QuantFormat &format = kQuantFormats[GGUF_FMT_Q6K];
+  if (columns % format.block_elements)
+    throw GgufError("a Q8_0 weight loads as Q6_K in whole " + std::to_string(format.block_elements) +
+                    "-value blocks: " + stored.name);
+  // The row's values, as float16Planes takes a 16-bit row's: stored.rowBytes is
+  // the whole row's, every window's, and the plane's rows are `columns` of it
+  // (TensorRows::windows divides rowBytes). A `columns` that is not a whole
+  // number of windows would size every plane but the plan's, so it is refused
+  // here rather than by the repack's own check.
+  const uint64_t values = stored.rowBytes / kQuantFormats[GGUF_FMT_Q80].block_bytes *
+                          kQuantFormats[GGUF_FMT_Q80].block_elements;
+  if (values % columns)
+    throw GgufError("a Q8_0 tensor's row is not whole " + std::to_string(columns) + "-value windows: " + stored.name);
+  stored.q8_0RowBytes = stored.rowBytes;
+  stored.rowBytes = ggufRowBytes(format, values);
+  stored.type = format.ggml_type;
   return stored;
 }
 
@@ -1069,6 +1170,451 @@ bool mxfp8Block(std::span<const float, 32> values, std::span<uint8_t, 33> block)
     }
     block[1 + i] = static_cast<uint8_t>(bits >> 24 & 0x80) | code;
   }
+  return true;
+}
+
+// GGML's GROUP_MAX_EPS (ggml-quants.c): a block or sub-block whose largest
+// magnitude is below it is all zeros.
+constexpr float kGroupMaxEps = 1e-15F;
+
+// GGML's nearest_int (ggml-quants.c): round to the nearest integer, halves to
+// even, through the bits of value + 2^23 + 2^22 - the form every compiler
+// builds its floats in; |value| at most 2^22 - 1.
+int nearestInt(float value) noexcept {
+  const float shifted = value + 12582912.0F;
+  int bits;
+  std::memcpy(&bits, &shifted, sizeof bits);
+  return (bits & 0x007FFFFF) - 0x00400000;
+}
+
+// make_qx_quants(16, 32, x, L, 1, NULL)'s scale (ggml-quants.c), its L
+// dropped: the least-squares scale of the levels -32..31 the first iscale's
+// rounding gives, then the best of iscales near -nmax/max, each weighted by
+// x^2 (rmse_type 1). Q6_K re-rounds every level from the block's d and the
+// sub-block's snapped scale, so make_qx_quants' L never reaches a block.
+float q6KScale16(const float *x) noexcept {
+  float max = 0.0F, amax = 0.0F;
+  for (int i = 0; i < 16; ++i) {
+    const float ax = std::fabs(x[i]);
+    if (ax > amax) {
+      amax = ax;
+      max = x[i];
+    }
+  }
+  if (amax < kGroupMaxEps) return 0.0F;
+  float iscale = -32.0F / max;
+  const auto sums = [&](float level_scale, float &sumlx, float &suml2) {
+    sumlx = suml2 = 0.0F;
+    for (int i = 0; i < 16; ++i) {
+      int l = nearestInt(level_scale * x[i]);
+      l = std::max(-32, std::min(31, l));
+      const float w = x[i] * x[i];
+      sumlx += w * x[i] * l;
+      suml2 += w * l * l;
+    }
+  };
+  float sumlx, suml2;
+  sums(iscale, sumlx, suml2);
+  float scale = suml2 ? sumlx / suml2 : 0.0F;
+  float best = scale * sumlx;
+  for (int is = -9; is <= 9; ++is) {
+    if (is == 0) continue;
+    iscale = -(32.0F + 0.1F * float(is)) / max;
+    sums(iscale, sumlx, suml2);
+    if (suml2 > 0 && sumlx * sumlx > best * suml2) {
+      scale = sumlx / suml2;
+      best = scale * sumlx;
+    }
+  }
+  return scale;
+}
+
+bool quantizeQ6KBlock(std::span<const float, 256> values, std::span<uint8_t, 210> block) noexcept {
+  constexpr uint32_t kSubBlock = 16, kSubBlocks = 256 / kSubBlock;
+  float scales[kSubBlocks];
+  float max_scale = 0.0F, max_abs_scale = 0.0F;
+  for (uint32_t ib = 0; ib < kSubBlocks; ++ib) {
+    scales[ib] = q6KScale16(values.data() + kSubBlock * ib);
+    if (!std::isfinite(scales[ib])) return false;
+    const float abs_scale = std::fabs(scales[ib]);
+    if (abs_scale > max_abs_scale) {
+      max_abs_scale = abs_scale;
+      max_scale = scales[ib];
+    }
+  }
+  // Where GGML leaves the block's bytes alone, write the zero block: d 0
+  // decodes every value 0 whatever its levels.
+  std::memset(block.data(), 0, block.size());
+  if (max_abs_scale < kGroupMaxEps) return true;
+  const float iscale = -128.0F / max_scale;
+  const __fp16 d = static_cast<__fp16>(1.0F / iscale);
+  const float widened = static_cast<float>(d);
+  if (!std::isfinite(widened) || widened == 0.0F) return false;
+  uint8_t levels[256];
+  for (uint32_t ib = 0; ib < kSubBlocks; ++ib) {
+    const int8_t scale = static_cast<int8_t>(std::min(127, nearestInt(iscale * scales[ib])));
+    block[192 + ib] = static_cast<uint8_t>(scale);
+    const float sub = widened * static_cast<float>(scale);
+    for (uint32_t ii = 0; ii < kSubBlock; ++ii) {
+      const int l = sub != 0.0F ? std::max(-32, std::min(31, nearestInt(values[kSubBlock * ib + ii] / sub))) : 0;
+      levels[kSubBlock * ib + ii] = static_cast<uint8_t>(l + 32);
+    }
+  }
+  std::memcpy(block.data() + 208, &d, sizeof d);
+  // GGML's ql/qh packing: a 32-value span's levels in ql's nibbles, their top
+  // two bits in qh, four spans a 128-value half.
+  uint8_t *ql = block.data(), *qh = block.data() + 128;
+  for (uint32_t j = 0; j < 256; j += 128) {
+    for (uint32_t l = 0; l < 32; ++l) {
+      const uint8_t q1 = levels[j + l + 0] & 0xF, q2 = levels[j + l + 32] & 0xF, q3 = levels[j + l + 64] & 0xF,
+                    q4 = levels[j + l + 96] & 0xF;
+      ql[l + 0] = static_cast<uint8_t>(q1 | (q3 << 4));
+      ql[l + 32] = static_cast<uint8_t>(q2 | (q4 << 4));
+      qh[l] = static_cast<uint8_t>((levels[j + l] >> 4) | ((levels[j + l + 32] >> 4) << 2) |
+                                   ((levels[j + l + 64] >> 4) << 4) | ((levels[j + l + 96] >> 4) << 6));
+    }
+    ql += 64;
+    qh += 32;
+  }
+  return true;
+}
+
+// GGML's get_scale_min_k4 (ggml-quants.c): group j's 6-bit scale and minimum.
+namespace {
+void getScaleMinK4(uint32_t j, const uint8_t *scales, uint8_t &d, uint8_t &m) noexcept {
+  if (j < 4) {
+    d = scales[j] & 63;
+    m = scales[j + 4] & 63;
+  } else {
+    d = uint8_t((scales[j + 4] & 0xF) | ((scales[j - 4] >> 6) << 4));
+    m = uint8_t((scales[j + 4] >> 4) | ((scales[j - 0] >> 6) << 4));
+  }
+}
+
+// make_qkx2_quants(32, nmax, x, weights, L, &min, Laux, rmin, 0.1f, nstep,
+// false)'s scale and min (ggml-quants.c), its L dropped: Q4_K and Q5_K
+// re-derive every level from the block's snapped d, dmin and scales, as the
+// reference does. Q4_K takes nmax 15 from rmin -1 over 20 steps, Q5_K nmax 31
+// from rmin -0.5 over 15.
+struct QKFit final {
+  float scale = 0.0F;
+  float min = 0.0F;
+};
+
+QKFit QKFit32(const float *x, const float *weights, int nmax, float rmin, int nstep) noexcept {
+  constexpr int n = 32;
+  constexpr float rdelta = 0.1F;
+  float min = x[0], max = x[0], sum_w = weights[0], sum_x = sum_w * x[0];
+  for (int i = 1; i < n; ++i) {
+    if (x[i] < min) min = x[i];
+    if (x[i] > max) max = x[i];
+    const float w = weights[i];
+    sum_w += w;
+    sum_x += w * x[i];
+  }
+  if (min > 0) min = 0;
+  if (max == min) return {0.0F, -min};
+  float iscale = nmax / (max - min), scale = 1 / iscale;
+  float best_error = 0;
+  for (int i = 0; i < n; ++i) {
+    const int l = std::max(0, std::min(nmax, nearestInt(iscale * (x[i] - min))));
+    const float diff = scale * float(l) + min - x[i];
+    best_error += weights[i] * diff * diff;
+  }
+  uint8_t candidates[32];
+  for (int is = 0; is <= nstep; ++is) {
+    iscale = (rmin + rdelta * float(is) + nmax) / (max - min);
+    float sum_l = 0, sum_l2 = 0, sum_xl = 0;
+    for (int i = 0; i < n; ++i) {
+      const int l = std::max(0, std::min(nmax, nearestInt(iscale * (x[i] - min))));
+      candidates[i] = uint8_t(l);
+      const float w = weights[i];
+      sum_l += w * l;
+      sum_l2 += w * l * l;
+      sum_xl += w * l * x[i];
+    }
+    const float D = sum_w * sum_l2 - sum_l * sum_l;
+    if (!(D > 0)) continue;
+    float this_scale = (sum_w * sum_xl - sum_x * sum_l) / D;
+    float this_min = (sum_l2 * sum_x - sum_l * sum_xl) / D;
+    if (this_min > 0) {
+      this_min = 0;
+      this_scale = sum_xl / sum_l2;
+    }
+    float cur_error = 0;
+    for (int i = 0; i < n; ++i) {
+      const float diff = this_scale * float(candidates[i]) + this_min - x[i];
+      cur_error += weights[i] * diff * diff;
+    }
+    if (cur_error < best_error) {
+      best_error = cur_error;
+      scale = this_scale;
+      min = this_min;
+    }
+  }
+  return {scale, -min};
+}
+// make_q3_quants(16, 4, x, L, true)'s scale (ggml-quants.c), its L dropped:
+// Q3_K re-derives every level from the block's snapped d and scales, as the
+// reference does. The least-squares fit is refined five times by moving one
+// level at a time while the weighted squared error falls.
+float q3Scale16(const float *x) noexcept {
+  constexpr int n = 16, nmax = 4;
+  float max = 0.0F, amax = 0.0F;
+  for (int i = 0; i < n; ++i) {
+    const float ax = std::fabs(x[i]);
+    if (ax > amax) {
+      amax = ax;
+      max = x[i];
+    }
+  }
+  if (amax < kGroupMaxEps) return 0.0F;
+  const float iscale = -float(nmax) / max;
+  int8_t levels[16];
+  float sumlx = 0.0F, suml2 = 0.0F;
+  for (int i = 0; i < n; ++i) {
+    const int l = std::max(-nmax, std::min(nmax - 1, nearestInt(iscale * x[i])));
+    levels[i] = int8_t(l);
+    const float w = x[i] * x[i];
+    sumlx += w * x[i] * float(l);
+    suml2 += w * float(l) * float(l);
+  }
+  for (int itry = 0; itry < 5; ++itry) {
+    int changed = 0;
+    for (int i = 0; i < n; ++i) {
+      const float w = x[i] * x[i];
+      float slx = sumlx - w * x[i] * float(levels[i]);
+      if (!(slx > 0.0F)) continue;
+      float sl2 = suml2 - w * float(levels[i]) * float(levels[i]);
+      const int moved = std::max(-nmax, std::min(nmax - 1, nearestInt(x[i] * sl2 / slx)));
+      if (moved == levels[i]) continue;
+      slx += w * x[i] * float(moved);
+      sl2 += w * float(moved) * float(moved);
+      if (sl2 > 0.0F && slx * slx * suml2 > sumlx * sumlx * sl2) {
+        levels[i] = int8_t(moved);
+        sumlx = slx;
+        suml2 = sl2;
+        ++changed;
+      }
+    }
+    if (!changed) break;
+  }
+  return suml2 > 0.0F ? sumlx / suml2 : 0.0F;
+}
+
+} // namespace
+
+bool quantizeQ4KBlock(std::span<const float, 256> values, std::span<uint8_t, 144> block) noexcept {
+  constexpr uint32_t kGroups = 8, kGroup = 32;
+  for (const float value : values)
+    if (!std::isfinite(value)) return false;
+  float scales[kGroups], mins[kGroups], weights[kGroup];
+  float max_scale = 0.0F, max_min = 0.0F;
+  for (uint32_t j = 0; j < kGroups; ++j) {
+    float sum_x2 = 0.0F;
+    for (uint32_t l = 0; l < kGroup; ++l) sum_x2 += values[j * kGroup + l] * values[j * kGroup + l];
+    const float av_x = std::sqrt(sum_x2 / kGroup);
+    for (uint32_t l = 0; l < kGroup; ++l) weights[l] = av_x + std::fabs(values[j * kGroup + l]);
+    const QKFit fit = QKFit32(values.data() + j * kGroup, weights, 15, -1.0F, 20);
+    if (!std::isfinite(fit.scale) || !std::isfinite(fit.min)) return false;
+    scales[j] = fit.scale;
+    mins[j] = fit.min;
+    max_scale = std::max(max_scale, fit.scale);
+    max_min = std::max(max_min, fit.min);
+  }
+  std::memset(block.data(), 0, block.size());
+  // The block's d and dmin, then the 6-bit scales (get_scale_min_k4's layout).
+  const float inv_scale = max_scale > 0.0F ? 63.0F / max_scale : 0.0F;
+  const float inv_min = max_min > 0.0F ? 63.0F / max_min : 0.0F;
+  uint8_t *packed = block.data() + 4;
+  for (uint32_t j = 0; j < kGroups; ++j) {
+    const uint8_t ls = uint8_t(std::min(63, nearestInt(inv_scale * scales[j])));
+    const uint8_t lm = uint8_t(std::min(63, nearestInt(inv_min * mins[j])));
+    if (j < 4) {
+      packed[j] = ls;
+      packed[j + 4] = lm;
+    } else {
+      packed[j + 4] = uint8_t((ls & 0xF) | ((lm & 0xF) << 4));
+      packed[j - 4] = uint8_t(packed[j - 4] | ((ls >> 4) << 6));
+      packed[j - 0] = uint8_t(packed[j - 0] | ((lm >> 4) << 6));
+    }
+  }
+  const __fp16 d = static_cast<__fp16>(max_scale / 63.0F), dmin = static_cast<__fp16>(max_min / 63.0F);
+  if (!std::isfinite(float(d)) || !std::isfinite(float(dmin))) return false;
+  std::memcpy(block.data(), &d, 2);
+  std::memcpy(block.data() + 2, &dmin, 2);
+  // Each value's level of its group's snapped scale and minimum; a group whose
+  // d is 0 decodes to its minimum whatever its levels, and gets zeros (GGML
+  // leaves those levels unset).
+  uint8_t levels[256];
+  for (uint32_t j = 0; j < kGroups; ++j) {
+    uint8_t sc, mn;
+    getScaleMinK4(j, packed, sc, mn);
+    const float dj = float(d) * sc;
+    const float dm = float(dmin) * mn;
+    for (uint32_t l = 0; l < kGroup; ++l) {
+      const int q = dj != 0.0F ? std::max(0, std::min(15, nearestInt((values[j * kGroup + l] + dm) / dj))) : 0;
+      levels[j * kGroup + l] = uint8_t(q);
+    }
+  }
+  uint8_t *qs = block.data() + 16;
+  for (uint32_t j = 0; j < 256; j += 64) {
+    for (uint32_t l = 0; l < 32; ++l) qs[l] = uint8_t(levels[j + l] | (levels[j + l + 32] << 4));
+    qs += 32;
+  }
+  return true;
+}
+
+bool quantizeQ5KBlock(std::span<const float, 256> values, std::span<uint8_t, 176> block) noexcept {
+  constexpr uint32_t kGroups = 8, kGroup = 32;
+  for (const float value : values)
+    if (!std::isfinite(value)) return false;
+  float scales[kGroups], mins[kGroups], weights[kGroup];
+  float max_scale = 0.0F, max_min = 0.0F;
+  for (uint32_t j = 0; j < kGroups; ++j) {
+    float sum_x2 = 0.0F;
+    for (uint32_t l = 0; l < kGroup; ++l) sum_x2 += values[j * kGroup + l] * values[j * kGroup + l];
+    const float av_x = std::sqrt(sum_x2 / kGroup);
+    for (uint32_t l = 0; l < kGroup; ++l) weights[l] = av_x + std::fabs(values[j * kGroup + l]);
+    const QKFit fit = QKFit32(values.data() + j * kGroup, weights, 31, -0.5F, 15);
+    if (!std::isfinite(fit.scale) || !std::isfinite(fit.min)) return false;
+    scales[j] = fit.scale;
+    mins[j] = fit.min;
+    max_scale = std::max(max_scale, fit.scale);
+    max_min = std::max(max_min, fit.min);
+  }
+  std::memset(block.data(), 0, block.size());
+  // The block's d and dmin, then the same 6-bit scales Q4_K packs
+  // (get_scale_min_k4's layout), the fifth-bit bytes and the code bytes.
+  const float inv_scale = max_scale > 0.0F ? 63.0F / max_scale : 0.0F;
+  const float inv_min = max_min > 0.0F ? 63.0F / max_min : 0.0F;
+  uint8_t *packed = block.data() + 4;
+  for (uint32_t j = 0; j < kGroups; ++j) {
+    const uint8_t ls = uint8_t(std::min(63, nearestInt(inv_scale * scales[j])));
+    const uint8_t lm = uint8_t(std::min(63, nearestInt(inv_min * mins[j])));
+    if (j < 4) {
+      packed[j] = ls;
+      packed[j + 4] = lm;
+    } else {
+      packed[j + 4] = uint8_t((ls & 0xF) | ((lm & 0xF) << 4));
+      packed[j - 4] = uint8_t(packed[j - 4] | ((ls >> 4) << 6));
+      packed[j - 0] = uint8_t(packed[j - 0] | ((lm >> 4) << 6));
+    }
+  }
+  const __fp16 d = static_cast<__fp16>(max_scale / 63.0F), dmin = static_cast<__fp16>(max_min / 63.0F);
+  if (!std::isfinite(float(d)) || !std::isfinite(float(dmin))) return false;
+  std::memcpy(block.data(), &d, 2);
+  std::memcpy(block.data() + 2, &dmin, 2);
+  // Each value's level of its group's snapped scale and minimum; a group whose
+  // d is 0 decodes to its minimum whatever its levels, and gets zeros (GGML
+  // leaves those levels unset).
+  uint8_t levels[256] = {};
+  for (uint32_t j = 0; j < kGroups; ++j) {
+    uint8_t sc, mn;
+    getScaleMinK4(j, packed, sc, mn);
+    const float dj = float(d) * sc;
+    const float dm = float(dmin) * mn;
+    for (uint32_t l = 0; l < kGroup; ++l) {
+      const int q = dj != 0.0F ? std::max(0, std::min(31, nearestInt((values[j * kGroup + l] + dm) / dj))) : 0;
+      levels[j * kGroup + l] = uint8_t(q);
+    }
+  }
+  // GGML's packing: a 64-value span's 32 low nibbles in qs, and the fifth bit
+  // of each of its 64 levels in the span's two bits of qh.
+  uint8_t *qh = block.data() + 16, *qs = block.data() + 48;
+  uint8_t m1 = 1, m2 = 2;
+  for (uint32_t n = 0; n < 256; n += 64) {
+    for (uint32_t j = 0; j < 32; ++j) {
+      int l1 = levels[n + j], l2 = levels[n + j + 32];
+      if (l1 > 15) {
+        l1 -= 16;
+        qh[j] = uint8_t(qh[j] | m1);
+      }
+      if (l2 > 15) {
+        l2 -= 16;
+        qh[j] = uint8_t(qh[j] | m2);
+      }
+      qs[j] = uint8_t(l1 | (l2 << 4));
+    }
+    m1 = uint8_t(m1 << 2);
+    m2 = uint8_t(m2 << 2);
+    qs += 32;
+  }
+  return true;
+}
+
+bool quantizeQ3KBlock(std::span<const float, 256> values, std::span<uint8_t, 110> block) noexcept {
+  constexpr uint32_t kGroups = 16, kGroup = 16;
+  for (const float value : values)
+    if (!std::isfinite(value)) return false;
+  float scales[kGroups];
+  float max_scale = 0.0F, amax = 0.0F;
+  for (uint32_t j = 0; j < kGroups; ++j) {
+    scales[j] = q3Scale16(values.data() + j * kGroup);
+    if (!std::isfinite(scales[j])) return false;
+    const float magnitude = std::fabs(scales[j]);
+    if (magnitude > amax) {
+      amax = magnitude;
+      max_scale = scales[j];
+    }
+  }
+  std::memset(block.data(), 0, block.size());
+  // block_q3_K: hmask[32], qs[64], scales[12], d.
+  uint8_t *const packed = block.data() + 96;
+  if (max_scale != 0.0F) {
+    const float iscale = -32.0F / max_scale;
+    for (uint32_t j = 0; j < kGroups; ++j) {
+      int l = std::max(-32, std::min(31, nearestInt(iscale * scales[j]))) + 32;
+      if (j < 8) {
+        packed[j] = uint8_t(l & 0xF);
+      } else {
+        packed[j - 8] = uint8_t(packed[j - 8] | ((l & 0xF) << 4));
+      }
+      l >>= 4;
+      packed[j % 4 + 8] = uint8_t(packed[j % 4 + 8] | (l << (2 * (j / 4))));
+    }
+    const __fp16 d = static_cast<__fp16>(1.0F / iscale);
+    if (!std::isfinite(float(d))) return false;
+    std::memcpy(block.data() + 108, &d, 2);
+  }
+  const float d = [&] {
+    uint16_t bits;
+    std::memcpy(&bits, block.data() + 108, 2);
+    return float(std::bit_cast<__fp16>(bits));
+  }();
+  // Each value's level of its group's snapped scale; a group whose d is 0
+  // decodes to 0 whatever its levels, and gets zeros (GGML leaves those levels
+  // unset).
+  uint8_t levels[256] = {};
+  for (uint32_t j = 0; j < kGroups; ++j) {
+    const int sc = int(j < 8 ? uint8_t(packed[j] & 0xF) : uint8_t(packed[j - 8] >> 4)) |
+                   int(((packed[8 + j % 4] >> (2 * (j / 4))) & 3) << 4);
+    const float dj = d * float(sc - 32);
+    if (dj == 0.0F) continue;
+    for (uint32_t ii = 0; ii < kGroup; ++ii) {
+      const int l = std::max(-4, std::min(3, nearestInt(values[j * kGroup + ii] / dj)));
+      levels[j * kGroup + ii] = uint8_t(l + 4);
+    }
+  }
+  // GGML's packing: the high bit of each level in hmask, bit m of byte m, and
+  // its low two bits in qs, four 32-value spans a 128-value half.
+  uint8_t *const hmask = block.data(), *qs = block.data() + 32;
+  uint32_t m = 0;
+  uint8_t hm = 1;
+  for (uint32_t j = 0; j < 256; ++j) {
+    if (levels[j] > 3) {
+      hmask[m] = uint8_t(hmask[m] | hm);
+      levels[j] = uint8_t(levels[j] - 4);
+    }
+    if (++m == 32) {
+      m = 0;
+      hm = uint8_t(hm << 1);
+    }
+  }
+  for (uint32_t j = 0; j < 256; j += 128)
+    for (uint32_t l = 0; l < 32; ++l)
+      qs[j / 4 + l] = uint8_t(levels[j + l] | (levels[j + l + 32] << 2) | (levels[j + l + 64] << 4) |
+                              (levels[j + l + 96] << 6));
   return true;
 }
 

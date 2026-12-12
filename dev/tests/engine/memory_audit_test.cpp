@@ -135,6 +135,35 @@ void testUnreportedAllocationsCountAgainstReserves() {
           "unreported allocations beyond the reserves were accepted");
 }
 
+// The audit bounds by the reserve the plan charged, not the compile-time
+// constants beside it: a loaded start's measured reserve (here a quarter of
+// them, as a start that measures its host heap charges) bounds what a warmup
+// may leave unclassified, so a budget holding the plan holds its audit.
+void testAuditBoundsByTheChargedReserve() {
+  DeviceCapabilities device;
+  device.deviceName = "test";
+  device.appleGpuFamily = 9;
+  device.macosMajor = 26;
+  device.macosMinor = 4;
+  device.physicalMemoryBytes = 32 * kGiB;
+  device.recommendedMaxWorkingSetBytes = 24 * kGiB;
+  device.maxBufferLengthBytes = 16 * kGiB;
+  device.maxThreadgroupMemoryBytes = 32 * 1024;
+  device.maxThreadgroupWidth = 1024;
+  device.hasUnifiedMemory = true;
+  ModelMemoryProfile model = test::modelMemoryProfile(2 * kGiB, 1 * kGiB, kGiB);
+  constexpr uint64_t charged = 256 * kMiB;
+  model.footprint.untrackedReserveBytes = charged;
+  const auto memoryPlan = test::requireMemoryPlan(device, model);
+  require(memoryPlan.breakdown().untrackedReserveBytes == charged,
+          "the plan did not charge the footprint's reserve");
+  require(auditActualMemory(memoryPlan, report(memoryPlan, charged)).valid,
+          "unreported allocations within the charged reserve were rejected");
+  require(auditActualMemory(memoryPlan, report(memoryPlan, charged + 1)).error ==
+              MemoryAuditError::RuntimeReserveExceeded,
+          "unreported allocations beyond the charged reserve were accepted");
+}
+
 // The plan sets the disk tier's state staging aside beside the reserves, so the
 // audit bounds it by that plan: it is neither charged to the reserves nor
 // counted a second time beside the backend's peak that includes it.
@@ -342,6 +371,7 @@ int main() {
     testStateMayTakeWhatTheStoreHasNotGrownInto();
     testOptionalVisionAudit();
     testUnreportedAllocationsCountAgainstReserves();
+    testAuditBoundsByTheChargedReserve();
     testStateStagingHasItsOwnBound();
     testNeuralEngineSplitHasItsOwnBound();
     testStreamedTableHasItsOwnBound();

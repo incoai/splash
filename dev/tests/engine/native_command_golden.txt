@@ -38,13 +38,22 @@ activations_auto | --activations auto | auto auto --activations auto
 verify_rows_all | --verify-rows all | auto auto --verify-rows all
 verify_rows_auto | --verify-rows auto | auto auto
 max_concurrent_requests | --max-concurrent-requests 8 | auto auto --max-concurrent-requests 8
+max_concurrent_requests_auto | --max-concurrent-requests auto | auto auto --max-concurrent-requests auto
 max_concurrent_requests_default | --max-concurrent-requests 4 | auto auto
 kv_format_default | --kv-format int8 | auto auto
 state_format_default | --state-format fp32 | auto auto
 cached_states_exact | --cached-states exact | auto auto --cached-states exact
 cached_states_default | --cached-states int8 | auto auto
 weights_auto | --weights auto | auto auto --weights auto
+weights_q6k | --weights q6k | auto auto --weights q6k
+weights_q5k_dense | --weights q5k-dense | auto auto --weights q5k-dense
+weights_q5k | --weights q5k | auto auto --weights q5k
+weights_q4k_dense | --weights q4k-dense | auto auto --weights q4k-dense
+weights_q4k | --weights q4k | auto auto --weights q4k
 weights_default | --weights original | auto auto
+expert_weights_q4k | --expert-weights q4k | auto auto --expert-weights q4k
+expert_weights_q3k | --expert-weights q3k | auto auto --expert-weights q3k
+expert_weights_default | --expert-weights original | auto auto
 relaunch |  | auto auto --relaunch-context 61433
 relaunch_limits | --max-context 100K --max-memory 32G | 102400 34359738368 --relaunch-context 61433
 yarn | --max-context 1M | 1000000 auto

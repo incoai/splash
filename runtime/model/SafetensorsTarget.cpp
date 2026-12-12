@@ -126,17 +126,18 @@ std::vector<CachedSpans::Span> TableReader::Planes::reopen() {
 SafetensorsTargetLoader::SafetensorsTargetLoader(metal::MetalBackend &backend, WeightImages &images,
                                                  const std::filesystem::path &directory,
                                                  const SafetensorsTargetPlan &plan, SparseRowStoreOptions table,
-                                                 ExpertStoreOptions experts, gguf::Float16Weights weights)
+                                                 ExpertStoreOptions experts, gguf::Float16Weights weights,
+                                                 gguf::ExpertWeights expertWeights)
     : SafetensorsTargetLoader(backend, images, std::make_shared<Planned>(directory), plan, std::move(table),
-                              experts, weights) {}
+                              experts, weights, expertWeights) {}
 
 SafetensorsTargetLoader::SafetensorsTargetLoader(metal::MetalBackend &backend, WeightImages &images,
                                                  std::shared_ptr<Planned> planned, const SafetensorsTargetPlan &plan,
                                                  SparseRowStoreOptions table, ExpertStoreOptions experts,
-                                                 gguf::Float16Weights weights)
+                                                 gguf::Float16Weights weights, gguf::ExpertWeights expertWeights)
     : TargetImages(backend, images, std::shared_ptr<std::vector<gguf::Image>>(planned, &planned->images),
                    [planned] { planned->checkpoint.checkUnchanged(); }, plan.layerImages, plan.firstMoeLayer,
-                   std::move(table), experts, weights),
+                   std::move(table), experts, weights, expertWeights),
       planned_(std::move(planned)) {
   const gguf::PlanOptions options = readingValues(planOptions());
   SafetensorsTargetPlan::Images plannedImages = plan.images(planned_->checkpoint, options);
