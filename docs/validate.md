@@ -400,6 +400,68 @@ report. Its cache checks reuse each context's cached prefix, so they need that
 memory free: when other programs leave too little, the engine evicts cached
 prefixes and the checks fail, naming what each lookup found.
 
+## Speed against other engines
+
+`dev/benchmarks/speed.py` times any server that streams an OpenAI-compatible
+`/v1/chat/completions`, from the client's side, so Splash and other engines
+serving the same model file on one Mac are measured the same way. It needs
+Python 3.9 or later and no packages; to run it without a checkout, copy it
+with `dev/benchmarks/speed_prompts.json`. With a server running:
+
+```sh
+python3 dev/benchmarks/speed.py --engine splash http://127.0.0.1:8000/v1 --out splash.json
+```
+
+It takes the first model `/v1/models` lists (give another after the URL),
+sends two short warm-up requests, then measures two cases:
+
+- `short`: the 16 coding prompts the Splash 1.0 launch measured decode with
+  (HumanEvalPack prompts, the first 16 single-turn ones of SPEED-Bench's
+  qualitative coding category that it publishes whole), one at a time, each
+  to at most 1,024 tokens; `--concurrency 1,4`
+  also sends them four at a time;
+- `long`: a prompt of about 32K tokens (`--long-tokens`) built from the same
+  prompts, three times, each behind a new random tag so that no cache holds
+  it, and each followed by the same request again (`long replay`), which a
+  prefix cache answers.
+
+Requests are greedy with thinking off
+(`chat_template_kwargs.enable_thinking`) unless `--temperature`, `--top-p` or
+`--thinking on|server` say otherwise; `--extra-body` adds fields to every
+request. The table gives each case's median TTFT; prefill tok/s, the cold
+long prompt's tokens the server did not report cached over TTFT; decode
+tok/s, the completion tokens after the first over the time from the first
+streamed token to the last, as the mean and standard error over requests;
+and, for concurrent runs, aggregate tok/s, all their completion tokens over
+the run's wall time. Token counts are the server's usage
+(`stream_options.include_usage`); a server that sends none is counted by its
+streamed chunks, marked `~`. The `--out` JSON holds every request. A decode
+rate follows the text each answer takes, so read a difference smaller than
+about two standard errors as noise. Each concurrency and pass sends the
+short prompts behind a tag of its own, so that none reads what an earlier one
+left in the server's prefix cache; a second run against the same server finds
+them there, which `--nonce SEED` avoids by starting each tag with SEED, the
+same text for every engine given the same SEED.
+
+To compare engines, run them on one Mac, plugged in and otherwise idle, one
+engine loaded at a time, on the same model file with the same options: serve
+one, run the script, stop the server, serve the next. Then print the runs as
+one table, which notes runs whose Mac, settings or prompts differ:
+
+```sh
+python3 dev/benchmarks/speed.py --report splash.json llama.json
+```
+
+Give each engine a label and its own base URL, and after them its model's
+name where its `/v1/models` lists more than one (the script takes the
+first), such as `--engine llama.cpp http://127.0.0.1:8080/v1` for
+`llama-server -m MODEL.gguf --jinja --port 8080`. LM Studio serves on port
+1234 and Ollama on 11434 by default, oMLX on 8000 like Splash. An engine
+serves at most its parallel slots at once and queues the rest (llama-server's
+`-np`). The script names an engine that streamed reasoning with thinking off:
+it takes another switch, such as Ollama's
+`--extra-body '{"reasoning_effort": "none"}'`.
+
 ## Serving benchmark
 
 `dev/benchmarks/serving` measures a server under concurrent requests and

@@ -149,7 +149,8 @@ Selected SPEED-Bench coding prompts over HTTP on M5 Pro:
 
 [Launch benchmarks](https://inco.ai/blog/splash/) ·
 [Flash-Next benchmark](https://github.com/incoai/splash/releases/tag/1.4.0) ·
-[Run benchmarks locally](docs/validate.md#local-benchmarks)
+[Run benchmarks locally](docs/validate.md#local-benchmarks) ·
+[Compare engines on your Mac](docs/validate.md#speed-against-other-engines)
 
 ### GGUF against llama.cpp
 
