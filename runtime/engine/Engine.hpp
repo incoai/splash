@@ -587,6 +587,9 @@ private:
     std::vector<StateBoundary> stateBoundaries;
     size_t stateBoundaryCursor = 0;
     StateCheckpoint latestCheckpoint;
+    // Its reply's states of no bytes kept behind latestCheckpoint, oldest
+    // first: with it, the reply's tail (kReplyTailStates).
+    std::vector<StateCheckpoint> replyTail;
     // The page its reply's capture claim was refused at (reserveReplyCapture).
     uint32_t captureRefusedAt = 0;
     // Its prompt rendered an earlier reply back (CacheLookup::rendersReply):
@@ -914,6 +917,22 @@ private:
   // meanwhile.
   [[nodiscard]] bool checkpointPinned(const Request &request) const;
   [[nodiscard]] bool retireCheckpoint(Request &request);
+  // The states of no bytes a reply keeps, a page apart, its newest among
+  // them. The agent loops render a reply back up to about 63 tokens short of
+  // its end, so the follow-up's last shared page lies at most 2 pages (64
+  // tokens) under the reply's last state, 3 where the reply ends inside a
+  // page; 4 pages (128 tokens) hold that with a page to spare. Each state
+  // kept costs every count of the cache a search (Cache::releasedUnits).
+  static constexpr size_t kReplyTailStates = 4;
+  // The tails of ended replies kept at once; the oldest beyond them goes
+  // down to its last state.
+  // ponytail: a fixed count, by lanes if more conversations than these idle
+  // at once and resume short of their replies' ends.
+  static constexpr size_t kReplyTails = 16;
+  // Retires the tail's states but its last, which stays as a reply's last
+  // state did before its tail was kept, and `kept`, the one a start restored.
+  void retireReplyTail(const std::vector<StateCheckpoint> &tail, uint64_t kept);
+  std::vector<std::vector<StateCheckpoint>> replyTails_;
   // Publishes the request's complete blocks up to committedTokens and keeps
   // the tokens of those found cached for its next command to read.
   void publishCommittedBlocks(Request &request, uint32_t committedTokens);

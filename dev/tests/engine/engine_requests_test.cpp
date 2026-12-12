@@ -872,6 +872,40 @@ void testLengthReplyStatesResumeWhereTheReplyIsLeft() {
   require(nextStart(false) == 64, "a reply's states with bytes did not roll");
 }
 
+// A reply of 30 pages whose states hold no bytes (97 tokens and 960, states
+// at 128 to 1056) keeps its last 4 (Engine::kReplyTailStates), at 960 to
+// 1056. A next turn that renders it back 63 tokens short of its end (to 994)
+// resumes at the last page it shares (992), and the tail's other states but
+// the reply's last retire.
+void testAReplyKeepsATailOfItsStatesOfNoBytes() {
+  // The next turn's start where it renders `rendered` of the reply's 960
+  // tokens back, and the checkpoints cached after it.
+  const auto nextStart = [](uint32_t rendered) {
+    test::EngineHarness h({.pages = 96});
+    h.model.decodeFinishes = false;
+    h.model.lengthStates = true;
+    double now = 1;
+    std::vector<uint32_t> prompt(97);
+    std::iota(prompt.begin(), prompt.end(), 1);
+    h.engine.submit(conversationTurn(1, prompt, 960));
+    // More ticks than tickUntil gives a turn.
+    for (uint32_t step = 0; step < 4000 && !idle(h.engine); ++step)
+      static_cast<void>(h.engine.tick(now++));
+    require(idle(h.engine), "the turn did not complete");
+    require(h.cache.snapshot().stateCache.checkpointEntries == 4,
+            "a reply of 30 pages did not keep 4 states of no bytes");
+    h.engine.submit(conversationTurn(2, nextTurn(prompt, rendered), 1));
+    tickUntil(h, now, [&] { return idle(h.engine); }, "the next turn did not complete");
+    require(h.model.restored == h.events.starts.at(1), "the next turn's start and its model's restore disagree");
+    return std::pair{h.events.starts.at(1), h.cache.snapshot().stateCache.checkpointEntries};
+  };
+  // The 4 kept are the last: 1056, 1024, 992 and 960, and none at 928.
+  require(nextStart(960).first == 1056 && nextStart(897).first == 992 && nextStart(865).first == 960,
+          "the next turn did not resume at the last page it shares with the reply's tail");
+  require(nextStart(833).first == 64, "a reply kept a state of no bytes before its tail");
+  require(nextStart(897).second <= 2, "the states of a reply's tail did not retire once a turn went on from it");
+}
+
 // --log-reuse-divergence on: a prompt that differs from a cached one in one
 // token (at 100, of its fourth page) logs that token, the cached block's ids
 // and the prompt's from there, and the KV end the start reports (96).
@@ -3811,6 +3845,7 @@ std::span<const test::TestCase> requestsTests() {
       {"testReplyStateResumesTheNextTurn", testReplyStateResumesTheNextTurn},
       {"testReplyStatesFollowSpeculativeCycles", testReplyStatesFollowSpeculativeCycles},
       {"testLengthReplyStatesResumeWhereTheReplyIsLeft", testLengthReplyStatesResumeWhereTheReplyIsLeft},
+      {"testAReplyKeepsATailOfItsStatesOfNoBytes", testAReplyKeepsATailOfItsStatesOfNoBytes},
       {"testReuseDivergenceIsLogged", testReuseDivergenceIsLogged},
       {"testPreemptedReplyKeepsItsDeepestState", testPreemptedReplyKeepsItsDeepestState},
       {"testPreemptedReplyCheckpointIsDropped", testPreemptedReplyCheckpointIsDropped},
