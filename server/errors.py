@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import threading
 import time
+from contextlib import contextmanager
 
 from . import protocol as wire
 
@@ -43,6 +44,30 @@ class FrameSizeError(APIError):
 
     def __init__(self):
         super().__init__(400, "images exceed the request size limit")
+
+
+class ImageCountError(APIError):
+    """More images than a request holds (wire.MAX_IMAGE_SPANS), PDF pages
+    included. Each API names its oldest image in the refusal."""
+
+    def __init__(self):
+        super().__init__(400, f"requests support at most {wire.MAX_IMAGE_SPANS} images")
+
+
+@contextmanager
+def oldest_image_named(image_paths):
+    """A refusal of a request's images, past their count (ImageCountError) or
+    past the request frame (FrameSizeError), that names the oldest image the
+    client sent, as `image_paths()` lists them, oldest first: every later
+    request of a conversation holds the same images, so a client can only go
+    on by taking one out, and it needs to know which. A request whose images
+    are all PDF pages has none to name."""
+    try:
+        yield
+    except (ImageCountError, FrameSizeError) as error:
+        if paths := image_paths():
+            raise APIError(400, f"{paths[0]}: {error.message}") from error
+        raise
 
 
 def remaining_request_time(deadline):

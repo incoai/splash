@@ -114,7 +114,7 @@ struct ProtocolLimits {
   uint32_t maxTokenBatch = 4096;
   uint32_t maxSimulationTokens = 32;
   uint32_t maxMaskWords = 1U << 20;
-  uint32_t maxImageSpans = 64;
+  uint32_t maxImageSpans = 1024; // server/protocol.py MAX_IMAGE_SPANS
   uint32_t imagePatchPixels = ops::kImagePatchPixels; // the side of a grid's patch (ImageSpan)
 };
 

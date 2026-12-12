@@ -5,7 +5,7 @@ completions have no tools."""
 from functools import partial
 
 from .. import request_fields
-from ..errors import APIError
+from ..errors import APIError, oldest_image_named
 from ..metrics import timings_dict, usage_dict
 
 
@@ -18,7 +18,8 @@ def post_completion(exchange, body, deadline):
 
 
 def post_chat_count_tokens(exchange, body, deadline):
-    tokens = exchange.app.count_tokens(body, deadline=deadline)
+    with oldest_image_named(partial(image_paths, body)):
+        tokens = exchange.app.count_tokens(body, deadline=deadline)
     exchange.send_json(200, {"input_tokens": tokens})
 
 
@@ -27,10 +28,29 @@ def _post(exchange, body, deadline, prepare, *, chat):
     output: whole, or as a stream."""
     streamed, flags = request_fields.generation(body)
     stream_options = _stream_options(body)
-    job = prepare(body, deadline=deadline, flags=flags)
+    if chat:
+        with oldest_image_named(partial(image_paths, body)):
+            job = prepare(body, deadline=deadline, flags=flags)
+    else:
+        job = prepare(body, deadline=deadline, flags=flags)
     if streamed:
         return job, partial(stream, exchange, stream_options=stream_options, chat=chat)
     return job, partial(complete, exchange, chat=chat)
+
+
+def image_paths(body):
+    """Where each image part of a Chat request's messages lies, in their
+    order, as OpenAI's API names a field in an error: messages[I].content[J],
+    then the part's type."""
+    messages = body.get("messages") if isinstance(body, dict) else None
+    paths = []
+    for i, message in enumerate(messages if isinstance(messages, list) else ()):
+        content = message.get("content") if isinstance(message, dict) else None
+        for j, part in enumerate(content if isinstance(content, list) else ()):
+            kind = part.get("type") if isinstance(part, dict) else None
+            if kind in ("image_url", "input_image"):
+                paths.append(f"messages[{i}].content[{j}].{kind}")
+    return paths
 
 
 def _stream_options(body):
