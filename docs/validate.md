@@ -352,8 +352,9 @@ writes the installed model's teacher-forced next-token logits over windows of
 a file of uint32 token ids (`dev/benchmarks/teacher_logits.mm`): for each
 window, the fp32 logits of the prefill's final position and of ROWS decode
 positions after it, each computed by a verify row forced to the true next
-token, in `OUTPUT-END.f32`, and prints how well they predict the true ids. It
-also takes `--kv-format`, `--state-format`, `--activations`, `--weights`,
+token, in `OUTPUT-END.f32`, and prints how well they predict the true ids. To
+compare windows with the same END, run them separately with different OUTPUT
+prefixes. The tool also takes `--kv-format`, `--state-format`, `--activations`, `--weights`,
 `--expert-memory` and `--ple-memory`, and, with `--captures yes`, writes the
 rows of the target layers the model's draft reads (its `target_layer_ids`: each
 layer's output rows, or, for Inkling 2, the rows passed into each application

@@ -66,6 +66,7 @@
 #include <iostream>
 #include <iterator>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -312,10 +313,13 @@ int main(int argc, char **argv) {
       }
       if (windows.empty())
         throw std::invalid_argument("no --window given");
-      const std::vector<uint32_t> tokens = readTokens(argv[3]);
-      uint32_t lastEnd = 0;
+      std::set<uint32_t> ends;
       for (const Window &window : windows)
-        lastEnd = std::max(lastEnd, window.end);
+        if (!ends.insert(window.end).second)
+          throw std::invalid_argument("--window arguments must have distinct END values (repeated " +
+                                      std::to_string(window.end) + ")");
+      const uint32_t lastEnd = *ends.rbegin();
+      const std::vector<uint32_t> tokens = readTokens(argv[3]);
       // The last window's last row predicts id END.
       require(lastEnd < tokens.size(), "TOKENS holds no id " + std::to_string(lastEnd));
 
