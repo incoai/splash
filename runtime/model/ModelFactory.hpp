@@ -69,6 +69,10 @@ struct ModelLoadOptions final {
   bool mtpBfloat16 = false;
   // Its head's keep-list (Gemma4MtpOptions::keepList); empty for none.
   std::filesystem::path mtpKeepList;
+  // --output-keep-list: the tokens whose rows alone a Gemma 4 target's head
+  // holds (readGemma4OutputKeepList), so the only ones a reply writes; empty
+  // for every token.
+  std::filesystem::path outputKeepList;
 };
 
 struct LoadedModel final {

@@ -2,6 +2,8 @@
 
 #include "model/QwenTargetLoader.hpp"
 
+#include <algorithm>
+#include <span>
 #include <stdexcept>
 
 namespace splash::model {
@@ -57,7 +59,20 @@ Gemma4Weights loadGemma4Weights(metal::MetalBackend &backend, Gemma4Layout layou
           if (gguf)
             result.ropeFactors =
                 file.section(uint64_t{layout.fullAttentionRotaryPairs} * kFloat32Bytes, "rope-factors");
-          result.logitsProjection = format.projection(file, layout.vocabularySize, hidden, "logits");
+          // Under an output keep-list the rows of its tokens alone, and of
+          // each vocabulary token its row, the first that holds it.
+          const std::span<const uint32_t> kept =
+              gguf ? std::span<const uint32_t>{}
+                   : std::get<std::reference_wrapper<SafetensorsTargetLoader>>(files).get().headRows();
+          const uint32_t rows = kept.empty() ? layout.vocabularySize : static_cast<uint32_t>(kept.size());
+          result.logitsProjection = format.projection(file, rows, hidden, "logits");
+          if (!kept.empty()) {
+            result.headTokenRows = backend.allocateBuffer(layout.vocabularySize * sizeof(uint32_t),
+                                                          metal::BufferStorage::Shared, "head token rows");
+            const std::span tokenRows(static_cast<uint32_t *>(result.headTokenRows.contents()), layout.vocabularySize);
+            std::ranges::fill(tokenRows, ~0u);
+            for (uint32_t row = rows; row-- > 0;) tokenRows[kept[row]] = row;
+          }
           // bf16 logits would round near-ties together (readQwenTargetHead).
           result.logitsProjection.destination = ops::FloatOutput::Float32;
           file.finish();

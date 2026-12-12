@@ -113,9 +113,9 @@ struct NativeArguments final {
   // (RuntimeResourcesConfig::mtpDepth, mtpBfloat16).
   uint32_t mtpDepth = 4;
   bool mtpBfloat16 = false;
-  // --mtp-keep-list FILE: the tokens the drafter's head alone drafts
-  // (RuntimeResourcesConfig::mtpKeepList); empty for all.
-  std::filesystem::path mtpKeepList;
+  // --mtp-keep-list FILE and --output-keep-list FILE: the tokens the drafter's
+  // head alone drafts and the target's alone writes; empty for all.
+  std::filesystem::path mtpKeepList, outputKeepList;
 };
 
 // Reads `serve-native MODEL_DIRECTORY MAX_CONTEXT|auto MAX_MEMORY_BYTES|auto

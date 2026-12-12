@@ -41,6 +41,7 @@
 #include "ops/MoE.hpp"
 #include "ops/Normalization.hpp"
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -65,6 +66,12 @@ struct Gemma4Layout final : QwenHybridLayout {
   // No DFlash2 draft exists for Gemma 4: a root without draft/ serves it
   // with plain steps (ModelDescriptor::draftOptional).
   static constexpr bool kDraftOptional = true;
+  // The tokens an output keep-list holds beside the stop tokens, which the
+  // server's chat format (server/chat_format.py GEMMA4) compares, forces or
+  // writes a grammar's tags with: <|tool_call> 48, <tool_call|> 49, <|"|> 52,
+  // <|channel> 100, <channel|> 101, and the channel's "\n" 107 and "thought"
+  // 45518 (think_start_ids).
+  static constexpr std::array<uint32_t, 7> kOutputKeepTokens{48, 49, 52, 100, 101, 107, 45518};
 
   constexpr Gemma4Layout()
       : QwenHybridLayout{{.nativeContextTokens = 262'144,

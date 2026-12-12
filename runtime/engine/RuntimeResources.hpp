@@ -187,11 +187,11 @@ struct RuntimeResourcesConfig {
   // the planned geometry and the load all take, and so the weights' manifest
   // and the persistent cache's namespace.
   model::gguf::Float16Weights weights = model::gguf::Float16Weights::Published;
-  // --mtp-depth, --mtp-precision and --mtp-keep-list
-  // (model::ModelLoadOptions::mtpDepth, mtpBfloat16, mtpKeepList).
+  // --mtp-depth, --mtp-precision, --mtp-keep-list and --output-keep-list
+  // (model::ModelLoadOptions' mtpDepth, mtpBfloat16 and the two lists).
   uint32_t mtpDepth = 4;
   bool mtpBfloat16 = false;
-  std::filesystem::path mtpKeepList;
+  std::filesystem::path mtpKeepList, outputKeepList;
   // The prefill FFN's Neural Engine split (startAneFfn): off with
   // --disable-ane, and a benchmark round runs the split of the first so that
   // rounds repeat one another.

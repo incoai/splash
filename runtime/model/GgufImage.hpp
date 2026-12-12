@@ -216,6 +216,19 @@ struct Repack {
   uint64_t columns = 0;
   uint64_t plane0 = 0, plane1 = 0, meta = 0; // image offsets; plane1 when the format has one
   std::vector<TensorRows> sources;
+  // Its sources the rows `kept` of `all` in their order, a run of consecutive
+  // rows a source; all of them where `kept` names none.
+  void keep(const TensorRows &all, std::span<const uint32_t> kept) {
+    if (kept.empty()) sources.push_back(all);
+    for (size_t at = 0; at < kept.size();) {
+      size_t end = at + 1;
+      while (end < kept.size() && kept[end] == kept[end - 1] + 1) ++end;
+      TensorRows &run = sources.emplace_back(all);
+      run.first = all.first + kept[at];
+      run.rows = end - at;
+      at = end;
+    }
+  }
 };
 // A layer's routed experts when they stream from their source instead of
 // loading with the layer (PlanOptions::streamExperts, model/ExpertStore.hpp):
@@ -289,6 +302,10 @@ struct PlanOptions {
   std::function<bool(const WeightSource &file, uint64_t offset, uint64_t values, uint32_t type)> exactlyMxfp8{};
   std::function<bool(const WeightSource &file, uint64_t offset, uint64_t values)> exactlyBfloat16{};
   std::span<const IntegerScheme> integerSchemes{}; // sorted by module, empty names first (checkpoint defaults)
+  // The tokens whose rows alone a checkpoint's head image holds
+  // (safetensors::planTargetImages), in their order: an output keep-list's.
+  // Empty for every token.
+  std::span<const uint32_t> headRows{};
 };
 
 // The kernels that read a weight: the projection kernels, from planes

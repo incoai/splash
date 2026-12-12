@@ -1001,6 +1001,7 @@ def main_args(**overrides):
             "mtp_depth": serve_options.DEFAULT_MTP_DEPTH,
             "mtp_precision": "4bit",
             "mtp_keep_list": None,
+            "output_keep_list": None,
             "decode_share": None,
             "gpu_share": 100,
             "max_concurrent_requests": serve_options.DEFAULT_CONCURRENT_REQUESTS,

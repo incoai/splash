@@ -183,6 +183,14 @@ OPTIONS = {
         },
         ("", " "),
     ),
+    "--output-keep-list": values(
+        "--output-keep-list",
+        {
+            "/srv/keep.txt": Path("/srv/keep.txt"),
+            "~/keep.txt": Path.home() / "keep.txt",
+        },
+        ("", " "),
+    ),
     "--mtp-precision": values(
         "--mtp-precision",
         {"4bit": "4bit", "bf16": "bf16"},

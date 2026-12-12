@@ -71,6 +71,10 @@ class SparseRowStore;
 // (model/SparseRowStore.hpp).
 struct QwenTargetWeightsBase {
   ops::Projection logitsProjection;
+  // Under an output keep-list, whose tokens' rows alone logitsProjection
+  // holds, the row of each vocabulary token (U32), ~0 for a token it holds
+  // no row of; none without one.
+  metal::MetalBuffer headTokenRows;
   ops::EmbeddingWeights tokenEmbedding;
   std::vector<WeightFileRecord> files;
   uint64_t actualAllocatedBytes = 0;
@@ -163,6 +167,8 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   std::vector<ops::ProjectionShape> prefillProjections;
   std::vector<ops::ProjectionShape> decodeProjections;
   std::vector<ops::ProjectionShape> gateUpProjections;
+  // The head's rows (finish): the vocabulary, or an output keep-list's.
+  uint32_t headRows = 0;
 
   void include(const ops::Projection &projection) { decodeProjections.push_back(projection.shape()); }
   void finish(std::span<const ops::BlockMoeWeights *const> moeBlocks, const ops::Projection &logits);
@@ -890,6 +896,9 @@ protected:
   QwenTargetGeometry geometry_;
   metal::MetalBackend &backend_;
   const ops::ExecutionPlans &operators_;
+  // Under an output keep-list (QwenTargetWeightsBase::headTokenRows), the
+  // logits of the head's rows, as many rows as the logits it finishes into.
+  mutable metal::MetalBuffer keptLogits_;
 
 private:
   void requirePrefill(std::span<const QwenTargetPrefillChunk> chunks, const kv::PageStorage &kv,

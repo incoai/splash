@@ -26,6 +26,12 @@ struct LogitFinish final {
   // them, of `rows` rows of `vocabulary` fp32 logits, in place.
   static void add(metal::CommandGraph &graph, metal::MetalBuffer logits, uint32_t vocabulary, uint32_t rows,
                   LogitFinishValues values);
+  // The finish of a head of `keptRows` rows, `kept`'s logits (an output
+  // keep-list): logits[r][t] = c tanh(kept[r][tokenRows[t]] / c), -infinity
+  // for a token whose tokenRows (U32, one a vocabulary token) is past them.
+  static void addKept(metal::CommandGraph &graph, metal::MetalBuffer kept, uint32_t keptRows,
+                      metal::MetalBuffer tokenRows, metal::MetalBuffer logits, uint32_t vocabulary, uint32_t rows,
+                      float softcap);
 };
 
 } // namespace splash::ops

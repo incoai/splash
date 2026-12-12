@@ -54,16 +54,7 @@ public:
                                      {.bfloat16 = &tensor}};
     gguf::Repack repack = image_.planes(bfloat16_ ? gguf_format_of(all.type) : GGUF_FMT_AF4G64,
                                         kept.empty() ? rows : kept.size(), columns, name);
-    if (kept.empty()) repack.sources.push_back(all);
-    // A run of consecutive rows a source.
-    for (size_t at = 0; at < kept.size();) {
-      size_t end = at + 1;
-      while (end < kept.size() && kept[end] == kept[end - 1] + 1) ++end;
-      gguf::TensorRows &run = repack.sources.emplace_back(all);
-      run.first = kept[at];
-      run.rows = end - at;
-      at = end;
-    }
+    repack.keep(all, kept);
     image_.repack(std::move(repack));
   }
 
@@ -142,7 +133,7 @@ std::vector<gguf::Image> planImages(const SafetensorsCheckpoint &checkpoint, con
 
 std::vector<uint32_t> readGemma4MtpKeepList(const std::filesystem::path &path, uint32_t vocabulary) {
   const auto refuse = [&](uint64_t line, const std::string &cause) -> void {
-    throw WeightStoreError("the MTP keep-list " + path.string() + (line ? ", line " + std::to_string(line) : "") +
+    throw WeightStoreError("the keep-list " + path.string() + (line ? ", line " + std::to_string(line) : "") +
                            ": " + cause);
   };
   const auto number = [](std::string_view text, uint32_t &value) {
@@ -172,6 +163,20 @@ std::vector<uint32_t> readGemma4MtpKeepList(const std::filesystem::path &path, u
   if (file.bad()) refuse(0, "cannot be read");
   if (ids.empty()) refuse(0, "holds no token id");
   return ids;
+}
+
+std::vector<uint32_t> readGemma4OutputKeepList(const std::filesystem::path &path, const Gemma4Layout &layout) {
+  std::vector<uint32_t> rows = readGemma4MtpKeepList(path, layout.vocabularySize);
+  const auto require = [&](uint32_t token) {
+    if (token < layout.vocabularySize && !std::ranges::binary_search(rows, token))
+      throw WeightStoreError("the output keep-list " + path.string() + " lacks token " + std::to_string(token) +
+                             ", which ends a reply or marks its reasoning or tool call");
+  };
+  for (const uint32_t token : layout.stopTokens.tokens()) require(token);
+  for (const uint32_t token : Gemma4Layout::kOutputKeepTokens) require(token);
+  const uint64_t units = (rows.size() + kGemma4OutputKeepUnit - 1) / kGemma4OutputKeepUnit * kGemma4OutputKeepUnit;
+  rows.resize(units <= layout.vocabularySize ? units : gguf::tiledRows(rows.size()), rows.back());
+  return rows;
 }
 
 std::optional<Gemma4MtpWeights> loadGemma4Mtp(metal::MetalBackend &backend, WeightImages &images,

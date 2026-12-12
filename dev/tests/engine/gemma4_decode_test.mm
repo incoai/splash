@@ -27,8 +27,12 @@
 //   so does one that renders back only its start, from an earlier state.
 // - A constrained request (a parity grammar) takes only tokens its grammar
 //   admits, whatever rows its cycles take, beside an unconstrained lane.
+// - Under an output keep-list (--output-keep-list, runOutputKeep) the head
+//   holds the listed tokens' rows alone: a list of the tokens a decode writes
+//   decodes them, a token off it is never written and the decode goes on,
+//   and a malformed list or one without a stop or marker token is refused.
 //
-//   gemma4-decode METALLIB
+//   gemma4-decode METALLIB [mtp|keep]
 
 #include "TestCheckpoint.hpp"
 #include "engine/MemoryGovernor.hpp"
@@ -62,6 +66,7 @@
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -203,8 +208,10 @@ public:
   // With a drafter's tensors (model-mtp.safetensors beside the target's),
   // loaded 4-bit or as stored.
   explicit Harness(const char *metallib, std::vector<test::SyntheticTensor> drafter = {}, bool bfloat16 = false,
-                   const std::string &name = "", std::filesystem::path keepList = {})
+                   const std::string &name = "", std::filesystem::path keepList = {},
+                   std::filesystem::path outputKeepList = {})
       : drafter_(std::move(drafter)), bfloat16_(bfloat16), keepList_(std::move(keepList)),
+        outputKeepList_(std::move(outputKeepList)),
         root_(std::filesystem::temp_directory_path() /
               ("gemma4-decode-test-" + std::to_string(getpid()) + name)),
         backend_(metallib), model_(load()), operators_(backend_.capabilities(), ops::Int8Activations::Off),
@@ -422,7 +429,8 @@ private:
                                    ops::visionLayout(layout_.visionTower, layout_.hiddenSize),
                                    model::TargetSource::Safetensors, model::VisionSource::None);
     require(descriptor.valid() && descriptor.draft.absent(), "the small Gemma 4 has no draftless descriptor");
-    return model::loadModel(backend_, root_, descriptor, {.mtpBfloat16 = bfloat16_, .mtpKeepList = keepList_});
+    return model::loadModel(backend_, root_, descriptor,
+                            {.mtpBfloat16 = bfloat16_, .mtpKeepList = keepList_, .outputKeepList = outputKeepList_});
   }
 
   // The item with the window tables of its base pages (windowOffsets_).
@@ -456,7 +464,7 @@ private:
 
   std::vector<test::SyntheticTensor> drafter_;
   bool bfloat16_ = false;
-  std::filesystem::path keepList_;
+  std::filesystem::path keepList_, outputKeepList_;
   // The target's token table's 4-bit codes (seeded), eight a U32.
   std::vector<uint8_t> embeddingCodes_;
   model::Gemma4Layout layout_ = layout();
@@ -1044,6 +1052,183 @@ int runMtp(const char *metallib) {
   return failures;
 }
 
+// --output-keep-list: the target's head holds the listed tokens' rows alone.
+int runOutputKeep(const char *metallib) {
+  int failures = 0;
+  const auto fail = [&](const std::string &message) {
+    std::printf("FAILED: output keep-list %s\n", message.c_str());
+    ++failures;
+  };
+  const std::string temporary =
+      (std::filesystem::temp_directory_path() / ("gemma4-decode-test-" + std::to_string(getpid()))).string();
+  const std::filesystem::path lists = temporary + "-output-lists";
+  std::filesystem::create_directories(lists);
+  uint32_t written = 0;
+  const auto keepList = [&](const std::set<uint32_t> &tokens, const std::vector<std::string> &more = {}) {
+    const std::filesystem::path path = lists / ("keep-" + std::to_string(written++) + ".txt");
+    std::ofstream file(path);
+    file << "# splash-keep-list v1 vocab=256\n";
+    for (const uint32_t token : tokens) file << token << '\n';
+    for (const std::string &line : more) file << line << '\n';
+    return path;
+  };
+  Harness full(metallib);
+  const uint32_t vocabulary = full.vocabulary();
+  const model::Gemma4Layout &layout = full.layoutOf();
+  // The tokens every list holds: the stop tokens and the markers its vocabulary holds.
+  std::set<uint32_t> required;
+  for (const uint32_t token : layout.stopTokens.tokens()) required.insert(token);
+  for (const uint32_t token : model::Gemma4Layout::kOutputKeepTokens)
+    if (token < vocabulary) required.insert(token);
+  std::set<uint32_t> every;
+  for (uint32_t token = 0; token < vocabulary; ++token) every.insert(token);
+
+  // A malformed list is refused, and one without a token the engine needs, each by its cause.
+  std::vector<std::tuple<std::string, std::filesystem::path, std::string>> refusals{
+      {"descending id", keepList({3, 7}, {"5"}), "line 4: token id 5 does not ascend past 7"},
+      {"repeated id", keepList({3}, {"3"}), "line 3: token id 3 does not ascend past 3"},
+      {"out-of-range id", keepList({3}, {"256"}), "line 3: token id 256 is past the vocabulary of 256"},
+      {"not a number", keepList({3}, {"x"}), "line 3: \"x\" is not a decimal token id"},
+      {"empty list", keepList({}), "holds no token id"}};
+  for (const uint32_t token : required) {
+    std::set<uint32_t> without = every;
+    without.erase(token);
+    refusals.emplace_back("list without token " + std::to_string(token), keepList(without),
+                          "lacks token " + std::to_string(token));
+  }
+  for (const auto &[what, path, cause] : refusals) {
+    try {
+      static_cast<void>(model::readGemma4OutputKeepList(path, layout));
+      fail("a " + what + " was read");
+    } catch (const std::exception &error) {
+      if (std::string(error.what()).find(cause) == std::string::npos)
+        fail("the " + what + " refusal names another cause: " + error.what());
+    }
+  }
+  std::printf("output keep-list: %zu malformed or incomplete lists refused by cause\n", refusals.size());
+  // At load too.
+  for (const auto &[path, cause] :
+       {std::pair{keepList({3, 9}, {"2"}), std::string("line 4: token id 2 does not ascend past 9")},
+        std::pair{keepList({3, 9}), "lacks token " + std::to_string(*required.begin())}}) {
+    try {
+      Harness refused(metallib, {}, false, "-output-keep-refused", {}, path);
+      fail("a target loaded a list its reader refuses");
+    } catch (const std::exception &error) {
+      if (std::string(error.what()).find(cause) == std::string::npos)
+        fail(std::string("the load's refusal names another cause: ") + error.what());
+      else std::printf("output keep-list refused at load: %s\n", error.what());
+    }
+    std::filesystem::remove_all(temporary + "-output-keep-refused");
+  }
+
+  // The full head's decodes: a token a cycle with its logits, the rows its
+  // cycles choose over a prompt that repeats itself, and under a grammar.
+  const Request plain{novel(48, vocabulary, 31), true};
+  const Request repeating{repeated(240, 12, vocabulary, 32), true};
+  Request parity{novel(40, vocabulary, 33), true};
+  parity.parity = true;
+  const auto decodes = [&](Harness &harness) {
+    const std::unique_ptr<model::Runtime> own = harness.runtime();
+    return std::array<Decoded, 3>{harness.decode(*own, plain, Rows::Anchors),
+                                  harness.decode(*own, repeating, Rows::Chosen),
+                                  harness.decode(*own, parity, Rows::Chosen)};
+  };
+  const std::array<Decoded, 3> expected = decodes(full);
+  if (std::get<model::Gemma4Weights>(full.model().target).headTokenRows ||
+      std::get<model::Gemma4Weights>(full.model().target).logitsProjection.outputSize != vocabulary)
+    fail("a target loaded without a list holds another head than its vocabulary's");
+  std::set<uint32_t> written_ = required;
+  for (const Decoded &decoded : expected) written_.insert(decoded.tokens.begin(), decoded.tokens.end());
+  const float infinity = std::numeric_limits<float>::infinity();
+
+  // A list of the tokens those decodes write: the same tokens, their logits
+  // the full head's, and no logit for a token off it. The prompts hold tokens
+  // off the list.
+  {
+    Harness listed(metallib, {}, false, "-output-keep", {}, keepList(written_));
+    const auto &gemma = std::get<model::Gemma4Weights>(listed.model().target);
+    const uint32_t rows = gemma.logitsProjection.outputSize;
+    std::printf("output keep-list of %zu tokens: a head of %u rows for a vocabulary of %u\n", written_.size(), rows,
+                vocabulary);
+    if (!gemma.headTokenRows || rows % 64 || rows < written_.size() || rows >= written_.size() + 64)
+      fail("a list of " + std::to_string(written_.size()) + " tokens loads a head of " + std::to_string(rows) + " rows");
+    uint32_t promptOff = 0;
+    for (const uint32_t token : plain.prompt) promptOff += !written_.contains(token);
+    const std::array<Decoded, 3> same = decodes(listed);
+    const char *names[] = {"anchors", "chosen rows over a repeating prompt", "a parity grammar"};
+    for (size_t index = 0; index < same.size(); ++index) {
+      std::printf("output keep-list %-36s tokens=%zu cycles=%u accepted=%u identical=%d\n", names[index],
+                  same[index].tokens.size(), same[index].cycles, same[index].accepted,
+                  same[index].tokens == expected[index].tokens);
+      if (same[index].tokens != expected[index].tokens)
+        fail(std::string("a list of the written tokens decodes ") + names[index] + " otherwise than the full head");
+    }
+    float largest = 0.0F;
+    uint32_t finiteOff = 0;
+    for (size_t row = 0; row < same[0].logits.size() && row < expected[0].logits.size(); ++row)
+      for (uint32_t token = 0; token < vocabulary; ++token)
+        if (written_.contains(token))
+          largest = std::max(largest, std::abs(same[0].logits[row][token] - expected[0].logits[row][token]));
+        else finiteOff += same[0].logits[row][token] != -infinity;
+    std::printf("output keep-list logits: %zu rows, kept tokens within %g of the full head's, %u finite off the list, "
+                "%u of %zu prompt tokens off the list\n",
+                same[0].logits.size(), largest, finiteOff, promptOff, plain.prompt.size());
+    if (same[0].logits.size() != expected[0].logits.size() || largest > 1e-3F || finiteOff)
+      fail("a list's logits are not the full head's on it and -infinity off it");
+    if (!promptOff) fail("the prompt holds no token off the list");
+  }
+
+  // The list without a token the plain decode writes: never written, the
+  // tokens before it the full head's, in its place the best listed token of
+  // the full head's logits, and the decode goes on to its limit. Nor over a
+  // prompt that repeats the token, whose lookup chains propose it.
+  {
+    // A token it first writes some tokens in.
+    const std::vector<uint32_t> &tokens = expected[0].tokens;
+    auto found = tokens.begin() + 8;
+    while (found != tokens.end() && (required.contains(*found) || std::find(tokens.begin(), found, *found) != found))
+      ++found;
+    require(found != tokens.end(), "the plain decode writes no new token past its eighth");
+    const uint32_t removed = *found;
+    const auto first = static_cast<size_t>(found - expected[0].tokens.begin());
+    std::set<uint32_t> kept = written_;
+    kept.erase(removed);
+    Harness listed(metallib, {}, false, "-output-keep-removed", {}, keepList(kept));
+    const std::unique_ptr<model::Runtime> own = listed.runtime();
+    const Decoded other = listed.decode(*own, plain, Rows::Anchors);
+    const std::vector<float> &logits = expected[0].logits[first];
+    uint32_t best = *kept.begin();
+    for (const uint32_t token : kept)
+      if (logits[token] > logits[best]) best = token;
+    const bool prefix = other.tokens.size() > first &&
+                        std::equal(other.tokens.begin(), other.tokens.begin() + first, expected[0].tokens.begin());
+    std::printf("output keep-list without token %u (the full head's token %zu): tokens=%zu written=%td "
+                "prefix=%d then %u, the full head's best listed %u\n",
+                removed, first, other.tokens.size(), std::ranges::count(other.tokens, removed), prefix,
+                prefix ? other.tokens[first] : ~0u, best);
+    if (std::ranges::count(other.tokens, removed)) fail("a token off the list was written");
+    if (other.tokens.size() != expected[0].tokens.size()) fail("the decode without a token stopped short");
+    if (!prefix || (other.tokens[first] != best && logits[best] - logits[other.tokens[first]] > kNearTie))
+      fail("the decode without a token does not go on with the best listed one");
+    if (!prefix || other.logits[first][removed] != -infinity) fail("the removed token has a logit");
+    std::vector<uint32_t> phrase = novel(12, vocabulary, 34);
+    phrase[5] = removed;
+    std::vector<uint32_t> prompt;
+    for (uint32_t repeat = 0; repeat < 20; ++repeat) prompt.insert(prompt.end(), phrase.begin(), phrase.end());
+    const Decoded looked = listed.decode(*own, Request{prompt, true}, Rows::Chosen);
+    std::printf("output keep-list without token %u, a prompt repeating it: tokens=%zu cycles=%u proposed=%u "
+                "accepted=%u written=%td off the list=%td\n",
+                removed, looked.tokens.size(), looked.cycles, looked.proposed, looked.accepted,
+                std::ranges::count(looked.tokens, removed),
+                std::ranges::count_if(looked.tokens, [&](uint32_t token) { return !kept.contains(token); }));
+    if (looked.tokens.size() != kAnswer ||
+        std::ranges::any_of(looked.tokens, [&](uint32_t token) { return !kept.contains(token); }))
+      fail("a prompt that repeats a token off the list has it or another off the list written");
+  }
+  std::filesystem::remove_all(lists);
+  return failures;
+}
+
 int run(const char *metallib) {
   Harness harness(metallib);
   const uint32_t vocabulary = harness.vocabulary();
@@ -1298,13 +1483,16 @@ int run(const char *metallib) {
 int main(int argc, char **argv) {
   @autoreleasepool {
     try {
-      if (argc != 2 && !(argc == 3 && std::string_view(argv[2]) == "mtp")) {
-        std::cerr << "usage: gemma4-decode METALLIB [mtp]\n";
+      const std::string_view only = argc == 3 ? argv[2] : "";
+      if (argc != 2 && only != "mtp" && only != "keep") {
+        std::cerr << "usage: gemma4-decode METALLIB [mtp|keep]\n";
         return 2;
       }
-      const int mtp = runMtp(argv[1]);
-      std::printf("gemma4-decode MTP: %d failures\n", mtp);
-      return (argc == 3 ? 0 : run(argv[1])) || mtp ? 1 : 0;
+      const int mtp = only == "keep" ? 0 : runMtp(argv[1]);
+      if (only != "keep") std::printf("gemma4-decode MTP: %d failures\n", mtp);
+      const int keep = only == "mtp" ? 0 : runOutputKeep(argv[1]);
+      if (only != "mtp") std::printf("gemma4-decode output keep-list: %d failures\n", keep);
+      return (argc == 3 ? 0 : run(argv[1])) || mtp || keep ? 1 : 0;
     } catch (const std::exception &error) {
       std::cerr << "gemma4-decode: " << error.what() << '\n';
       return 1;

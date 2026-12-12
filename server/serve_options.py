@@ -1281,6 +1281,22 @@ SERVE_OPTIONS = (
         engine=EngineArgument("--mtp-keep-list"),
     ),
     ServeOption(
+        "--output-keep-list",
+        "requests",
+        dict(
+            type=parse_mtp_keep_list,
+            default=None,
+            metavar="FILE",
+            help="the tokens a Gemma 4 MLX checkpoint served without a draft "
+            "may write: a file as --mtp-keep-list's; its output head reads "
+            "those rows alone, a token off the list is never selected or "
+            "sampled, and a prompt may still hold any token; the start "
+            "refuses a malformed file and one without a stop, reasoning or "
+            "tool-call token (default: every token)",
+        ),
+        engine=EngineArgument("--output-keep-list"),
+    ),
+    ServeOption(
         "--allow-idle-sleep",
         "requests",
         dict(

@@ -31,6 +31,9 @@ struct SafetensorsTargetPlan final {
   uint32_t layerImages = 0;
   uint32_t firstMoeLayer = 0;
   std::function<Images(const SafetensorsCheckpoint &, gguf::PlanOptions)> images;
+  // The tokens whose rows alone its head image holds
+  // (gguf::PlanOptions::headRows), which a load sets; empty for every token.
+  std::vector<uint32_t> headRows{};
 };
 // A family whose checkpoints safetensors::planImages plans, an image a layer,
 // its norms as its checkpoint stores them (safetensors::normStorage); a
@@ -89,6 +92,8 @@ public:
   [[nodiscard]] const SafetensorsCheckpoint &checkpoint() const noexcept { return planned_->checkpoint; }
   // Whether its images hold F32 norms (safetensors::float32Norms).
   [[nodiscard]] bool float32Norms() const noexcept { return float32Norms_; }
+  // The tokens of its head image's rows (SafetensorsTargetPlan::headRows).
+  [[nodiscard]] std::span<const uint32_t> headRows() const noexcept { return headRows_; }
 
 private:
   // The checkpoint and its images, which their writers share.
@@ -103,6 +108,7 @@ private:
 
   std::shared_ptr<Planned> planned_;
   bool float32Norms_ = false;
+  std::vector<uint32_t> headRows_;
 };
 
 } // namespace splash::model

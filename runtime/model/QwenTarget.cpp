@@ -46,6 +46,7 @@ void QwenTargetGeometry::finish(std::span<const ops::BlockMoeWeights *const> moe
   moeInt8Experts = ops::moeInt8Experts(moeBlockShape(), moeBlocks);
   prefillProjections = decodeProjections;
   include(logits);
+  headRows = logits.outputSize;
   // The draft's head over its subset of the vocabulary: a view of the head's
   // rows (DFlashDraft), the head's shape over fewer of them; over its
   // narrower subset, planned as the subset's view (Projection::plannedAs).
@@ -480,8 +481,16 @@ void QwenTarget::addHead(metal::CommandGraph &graph, const ops::Linear &linear, 
                          metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch,
                          ops::PreparedInput prepared) const {
   const ops::Projection &head = vocabularyProjection();
+  // Under an output keep-list the head writes its rows' logits apart, which
+  // the finish then spreads over the vocabulary's.
+  const metal::MetalBuffer &tokenRows = weightsBase_.headTokenRows;
+  const uint32_t width = tokenRows ? head.outputSize : geometry_.vocabularySize;
+  if (const uint64_t bytes = logits.sizeBytes() / geometry_.vocabularySize * width;
+      tokenRows && keptLogits_.sizeBytes() < bytes)
+    keptLogits_ = backend_.allocateBuffer(bytes, metal::BufferStorage::Shared, "kept logits");
+  const metal::MetalBuffer &output = tokenRows ? keptLogits_ : logits;
   if (rows <= ops::kMaximumDecodeTileRows) {
-    linear.add(graph, {.input = std::move(input), .output = logits, .scratch = scratch, .prepared = prepared}, head,
+    linear.add(graph, {.input = std::move(input), .output = output, .scratch = scratch, .prepared = prepared}, head,
                linear.plan(head, rows));
   } else {
     // Each pass's views hold its plan's storage rows, which a step's row
@@ -491,12 +500,15 @@ void QwenTarget::addHead(metal::CommandGraph &graph, const ops::Linear &linear, 
       const ops::LinearPlan plan = linear.plan(head, std::min(rows - first, ops::kMaximumDecodeTileRows));
       linear.add(graph,
                  {.input = rowsOf<uint16_t>(input, first, plan.storageRows(), geometry_.hiddenSize),
-                  .output = rowsOf<float>(logits, first, plan.storageRows(), geometry_.vocabularySize),
+                  .output = rowsOf<float>(output, first, plan.storageRows(), width),
                   .scratch = scratch},
                  head, plan);
     }
   }
-  if (geometry_.finishesLogits())
+  if (tokenRows)
+    ops::LogitFinish::addKept(graph, keptLogits_, width, tokenRows, std::move(logits), geometry_.vocabularySize, rows,
+                              geometry_.logitSoftcap);
+  else if (geometry_.finishesLogits())
     ops::LogitFinish::add(graph, std::move(logits), geometry_.vocabularySize, rows, geometry_.logitFinish());
 }
 

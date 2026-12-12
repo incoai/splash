@@ -33,6 +33,18 @@ struct Gemma4MtpOptions final {
 // ascending, at least one. Any other file is refused, the cause and its line
 // named.
 [[nodiscard]] std::vector<uint32_t> readGemma4MtpKeepList(const std::filesystem::path &path, uint32_t vocabulary);
+// The rows of the target's head under the output keep-list at `path`
+// (--output-keep-list), a file as readGemma4MtpKeepList reads: its tokens,
+// the last repeated to a whole kGemma4OutputKeepUnit rows, of which the
+// head's plans split as the whole vocabulary's do (to whole tiles where the
+// vocabulary holds fewer): at 181,568 rows, whole tiles, an M3 Pro's plan of
+// 8 rows is the staged tile's and no faster than the vocabulary's register
+// tile, at 181,760 the register tile's in 0.67 of its time. Refused too, the
+// token named, without one of the layout's stop tokens or of
+// Gemma4Layout::kOutputKeepTokens that its vocabulary holds.
+inline constexpr uint64_t kGemma4OutputKeepUnit = 512;
+[[nodiscard]] std::vector<uint32_t> readGemma4OutputKeepList(const std::filesystem::path &path,
+                                                             const Gemma4Layout &layout);
 
 // The source tensor whose presence makes a checkpoint hold a drafter.
 inline constexpr std::string_view kGemma4MtpMarker = "language_model.mtp.pre_projection.weight";

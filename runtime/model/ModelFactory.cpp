@@ -109,6 +109,16 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
                                    .floorBytes = options.expertFloorBytes,
                                    .floorShare = options.expertFloorShare,
                                    .readers = options.readers};
+  // An output keep-list's rows of the head, which a draftless Gemma 4 MLX
+  // checkpoint alone loads so (loadGemma4Weights): a DFlash2 draft views the
+  // whole head's rows.
+  std::vector<uint32_t> headRows;
+  if (!options.outputKeepList.empty()) {
+    const Gemma4Layout *gemma = std::get_if<Gemma4Layout>(&descriptor.target);
+    if (!gemma || descriptor.targetSource != TargetSource::Safetensors || !descriptor.draft.absent())
+      throw WeightStoreError("--output-keep-list takes a Gemma 4 MLX checkpoint served without a draft");
+    headRows = readGemma4OutputKeepList(options.outputKeepList, *gemma);
+  }
   TargetWeights target = std::visit(
       [&](const auto &layout) -> TargetWeights {
         const std::filesystem::path directory = root / "target";
@@ -120,7 +130,8 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
         table.fileCache = options.tableFileCache;
         switch (descriptor.targetSource) {
         case TargetSource::Safetensors: {
-          const auto plan = safetensorsTargetPlan(layout, descriptor.integerSchemes);
+          SafetensorsTargetPlan plan = safetensorsTargetPlan(layout, descriptor.integerSchemes);
+          plan.headRows = headRows;
           SafetensorsTargetLoader loader(backend, images, directory, plan, table, experts, options.weights);
           TargetWeights weights = readTarget(backend, images, descriptor, layout, std::ref(loader));
           if (auto *gemma = std::get_if<Gemma4Weights>(&weights))

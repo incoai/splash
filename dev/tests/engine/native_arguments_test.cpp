@@ -214,6 +214,7 @@ void testServerCommandLines(const char *path) {
       {"mtp_precision_bf16", [](NativeArguments &read) { read.mtpBfloat16 = true; }},
       {"mtp_precision_default", [](NativeArguments &read) { read.mtpBfloat16 = false; }},
       {"mtp_keep_list", [](NativeArguments &read) { read.mtpKeepList = "/srv/keep.txt"; }},
+      {"output_keep_list", [](NativeArguments &read) { read.outputKeepList = "/srv/keep.txt"; }},
       {"log_reuse_divergence", [](NativeArguments &read) { read.logReuseDivergence = true; }},
       {"log_reuse_divergence_default", [](NativeArguments &read) { read.logReuseDivergence = false; }},
   };
@@ -242,7 +243,7 @@ void testServerCommandLines(const char *path) {
            read.verifyRows == meant.verifyRows && read.int8Activations == meant.int8Activations &&
            read.weights == meant.weights && read.lanes == meant.lanes && read.mtpDepth == meant.mtpDepth &&
            read.mtpBfloat16 == meant.mtpBfloat16 && read.mtpKeepList == meant.mtpKeepList &&
-           read.logReuseDivergence == meant.logReuseDivergence;
+           read.outputKeepList == meant.outputKeepList && read.logReuseDivergence == meant.logReuseDivergence;
   };
   const auto golden = readGolden(path);
   require(golden.size() == changes.size(),
@@ -372,6 +373,7 @@ void testRefusals() {
   for (const char *precision : {"4-bit", "bf16 ", "BF16", "fp16", ""})
     refuses({"auto", "auto", "--mtp-precision", precision}, "--mtp-precision requires 4bit or bf16");
   refuses({"auto", "auto", "--mtp-keep-list", ""}, "--mtp-keep-list requires a file");
+  refuses({"auto", "auto", "--output-keep-list", ""}, "--output-keep-list requires a file");
   // The server passes bytes, auto or off.
   for (const char *size : {"0", "2G", "OFF", ""})
     refuses({"auto", "auto", "--ple-memory", size}, "--ple-memory requires a positive byte count, auto or off");

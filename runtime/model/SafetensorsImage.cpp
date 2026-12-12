@@ -462,8 +462,10 @@ public:
   }
 
   // A section of a family's images from its sources (planTargetImages), in
-  // the form its kind takes.
-  void section(const gguf::Section &section, const std::vector<SectionSource> &sources) {
+  // the form its kind takes; of a Quantized section the rows `kept` alone,
+  // where it names any.
+  void section(const gguf::Section &section, const std::vector<SectionSource> &sources,
+               std::span<const uint32_t> kept = {}) {
     using Kind = gguf::Section::Kind;
     if (section.kind == Kind::RoutedExperts ? sources.size() != 3
                                             : sources.empty() || (sources.size() > 1 && section.kind != Kind::Values))
@@ -475,7 +477,7 @@ public:
     switch (section.kind) {
     case Kind::Norm:
     case Kind::Values: return sectionValues(section, sources);
-    case Kind::Quantized: return sectionProjection(source, section.rows, section.columns);
+    case Kind::Quantized: return sectionProjection(source, section.rows, section.columns, kept);
     case Kind::FloatTensor:
       return tensor ? sectionFloatTensor(source, section.rows, section.columns)
                     : moduleFloatTensor(source, section.rows, section.columns);
@@ -519,10 +521,11 @@ private:
 
   // A Quantized section [rows, columns]: the planes of its source's rows of
   // its module's projection rows (projectionRows).
-  void sectionProjection(const SectionSource &source, uint64_t rows, uint64_t columns) {
+  void sectionProjection(const SectionSource &source, uint64_t rows, uint64_t columns,
+                         std::span<const uint32_t> kept) {
     const TensorRows part = moduleRows(source, rows, columns, projectionRows(source.name, moduleRows(source), columns));
-    Repack repack = image_.planes(gguf_format_of(part.type), rows, columns, source.name);
-    repack.sources.push_back(part);
+    Repack repack = image_.planes(gguf_format_of(part.type), kept.empty() ? rows : kept.size(), columns, source.name);
+    repack.keep(part, kept);
     image_.repack(std::move(repack));
   }
 
@@ -1327,7 +1330,8 @@ std::vector<gguf::Image> planTargetImages(const SafetensorsCheckpoint &checkpoin
   }
   Builder headImage = builder("head.bin", layerImages, 2u);
   plan(headImage, head);
-  plan(headImage, {{Kind::Quantized, "output.weight", geometry.vocabularySize, geometry.hiddenSize}});
+  const gguf::Section output{Kind::Quantized, "output.weight", geometry.vocabularySize, geometry.hiddenSize};
+  headImage.section(output, sources(output), options.headRows);
   images.push_back(headImage.finish());
   Builder embedding = builder("embedding.bin", geometry.vocabularySize, geometry.hiddenSize);
   const std::vector<SectionSource> table =
