@@ -133,27 +133,26 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
   for (; next < argc; next += 2) {
     const std::string_view option(argv[next]);
     const std::string_view value(next + 1 < argc ? argv[next + 1] : "");
+    auto chooseFirst = [&](const char *first, const char *second) {
+      if (value != first && value != second)
+        throw UsageError(std::string(option) + " requires " + first + " or " + second);
+      return value == first;
+    };
     if (option == "--kv-format") {
       const std::optional<kv::Format> format = kv::parseFormat(value);
       if (!format) throw UsageError("--kv-format requires " + kv::formatChoices());
       result.kvFormat = *format;
     } else if (option == "--state-format") {
-      if (value != "fp32" && value != "bf16")
-        throw UsageError("--state-format requires fp32 or bf16");
       result.stateFormat =
-          value == "fp32" ? ops::GdnStateFormat::Float32 : ops::GdnStateFormat::BFloat16;
+          chooseFirst("fp32", "bf16") ? ops::GdnStateFormat::Float32 : ops::GdnStateFormat::BFloat16;
     } else if (option == "--cached-states") {
-      if (value != "int8" && value != "exact")
-        throw UsageError("--cached-states requires int8 or exact");
-      result.exactCachedStates = value == "exact";
+      result.exactCachedStates = !chooseFirst("int8", "exact");
     } else if (option == "--decode-share") {
       result.decodeShare = parseDecodeShare(value);
     } else if (option == "--max-image-patches") {
       result.maxImagePatches = parseMaxImagePatches(value);
     } else if (option == "--persistent-cache") {
-      if (value != "on" && value != "off")
-        throw UsageError("--persistent-cache requires on or off");
-      result.persistentCache = value == "on";
+      result.persistentCache = chooseFirst("on", "off");
     } else if (option == "--max-cache-disk-writes") {
       if (value != "0" && !parsePositive(value, result.maxCacheDiskWritesBytes))
         throw UsageError("--max-cache-disk-writes requires a nonnegative integer byte count");
@@ -169,15 +168,11 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     } else if (option == "--idle-release") {
       result.idleReleaseSeconds = parseIdleRelease(value);
     } else if (option == "--idle-sleep") {
-      if (value != "prevent" && value != "allow")
-        throw UsageError("--idle-sleep requires prevent or allow");
-      result.preventIdleSleep = value == "prevent";
+      result.preventIdleSleep = chooseFirst("prevent", "allow");
     } else if (option == "--ple-memory") {
       result.pleMemory = parseStreamedSetting(option, value);
     } else if (option == "--ple-file-cache") {
-      if (value != "on" && value != "off")
-        throw UsageError("--ple-file-cache requires on or off");
-      result.pleFileCache = value == "on";
+      result.pleFileCache = chooseFirst("on", "off");
     } else if (option == "--expert-memory") {
       result.expertMemory = parseStreamedSetting(option, value);
     } else if (option == "--sparse-kv-memory") {
@@ -190,25 +185,20 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
         throw UsageError("--kv-spill requires always");
       result.kvSpillAlways = true;
     } else if (option == "--ane") {
-      if (value != "on" && value != "off")
-        throw UsageError("--ane requires on or off");
-      result.neuralEngine = value == "on";
+      result.neuralEngine = chooseFirst("on", "off");
     } else if (option == "--ane-calibration") {
       if (value != "again")
         throw UsageError("--ane-calibration requires again");
       result.recalibrateAne = true;
     } else if (option == "--activations") {
-      if (value != "auto" && value != "bf16")
-        throw UsageError("--activations requires auto or bf16");
-      result.int8Activations = value == "auto" ? ops::Int8Activations::On : ops::Int8Activations::Off;
+      result.int8Activations = chooseFirst("auto", "bf16") ? ops::Int8Activations::On : ops::Int8Activations::Off;
     } else if (option == "--weights") {
-      if (value != "auto" && value != "original")
-        throw UsageError("--weights requires original or auto");
-      result.weights = value == "auto" ? model::gguf::Float16Weights::Q8_0 : model::gguf::Float16Weights::Published;
+      result.weights = chooseFirst("original", "auto") ? model::gguf::Float16Weights::Published
+                                                       : model::gguf::Float16Weights::Q8_0;
     } else if (option == "--verify-rows") {
-      if (value != "auto" && value != "all")
-        throw UsageError("--verify-rows requires auto or all");
-      result.verifyRows = value == "all" ? model::VerifyRows::All : model::VerifyRows::Auto;
+      result.verifyRows = chooseFirst("auto", "all") ? model::VerifyRows::Auto : model::VerifyRows::All;
+    } else if (option == "--burst-edit") {
+      result.burstEdit = chooseFirst("on", "off");
     } else if (option == "--max-concurrent-requests") {
       if (!parsePositive(value, result.lanes) || result.lanes > model::ExecutionLimits::maximumBatchWidth)
         throw UsageError("--max-concurrent-requests requires an integer in [1, " +

@@ -1135,6 +1135,17 @@ SERVE_OPTIONS = (
         engine=EngineArgument("--verify-rows"),
     ),
     ServeOption(
+        "--burst-edit",
+        "requests",
+        dict(
+            choices=("off", "on"),
+            default="off",
+            help="verify copied spans directly on the target for single-lane "
+            "text requests; constrained requests keep normal drafting (default: off)",
+        ),
+        engine=EngineArgument("--burst-edit"),
+    ),
+    ServeOption(
         "--allow-idle-sleep",
         "requests",
         dict(

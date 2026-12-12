@@ -444,11 +444,23 @@ void testCleanRuntimeStatus(const char *goldenPath) {
                           "\"prefill\":{\"last_gpu_ms\":0,\"last_wall_ms\":0,"
                           "\"total_gpu_ms\":0,\"total_wall_ms\":0},"
                           "\"decode\":{\"last_gpu_ms\":0,\"last_wall_ms\":0,"
-                          "\"total_gpu_ms\":0,\"total_wall_ms\":0}}") !=
+                          "\"total_gpu_ms\":0,\"total_wall_ms\":0},"
+                          "\"burst\":{\"enabled\":false,\"cycles\":0,\"max_window_rows\":0,\"proposed_tokens\":0,"
+                          "\"accepted_tokens\":0,\"rejected_cycles\":0}}") !=
               std::string::npos,
           "status invented model timings from request metrics");
   require(unmeasured.find("\"verify_rows\":\"all\"") != std::string::npos,
           "status lost the rows decode cycles verify");
+  StatusInputs burst = status;
+  burst.sample.telemetry.burstEdit = true;
+  burst.sample.telemetry.burstCycles = 2;
+  burst.sample.telemetry.burstMaxWindowRows = 32;
+  burst.sample.telemetry.burstProposedTokens = 30;
+  burst.sample.telemetry.burstAcceptedTokens = 26;
+  burst.sample.telemetry.burstRejectedCycles = 1;
+  require(burst.json().find("\"burst\":{\"enabled\":true,\"cycles\":2,\"max_window_rows\":32,\"proposed_tokens\":30,"
+                            "\"accepted_tokens\":26,\"rejected_cycles\":1}") != std::string::npos,
+          "status lost the lookup-only burst's measured counts");
 }
 
 // Whole documents for the branches the representative one leaves out. A

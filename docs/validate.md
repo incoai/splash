@@ -106,6 +106,20 @@ The models they are run with, one per family and source format:
 Both source formats load into the block layout of the GGUF projection and MoE
 kernels, an MLX target in its MLX formats, a GGUF target in its GGUF ones.
 
+The CPU lookup test covers the history window ramp, block boundaries,
+cooldown and interruptions. In a served test compare the same complete edit
+and a fresh request with the switch off and on. Check `model_timing.burst`
+before and after each. A large planned window alone does not show how many
+proposals matched.
+
+For lookup-only verification on a prepared target with its draft, run
+`build/engine-tests/model-runtime-oracle build/splash.metallib MODEL_ROOT --burst-only`.
+It compares accepted and rejected blocks with a control that runs the draft
+and verifies the same 16 rows. It checks subsequent drafting, rejection
+backoff and sampled target draws. Differences across verification shapes
+are diagnostic. Add `--burst-cross-schedule-bit-equality` to also require
+the same output tokens across schedules.
+
 On a 24 GB Mac, `test-agent-real` stops a client's workflow at macOS's warning
 memory pressure, which the smaller GGUF variants such a Mac uses can reach under
 an agent's load; `SPLASH_TEST_PRESSURE_STOP=4` stops only at critical pressure,

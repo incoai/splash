@@ -159,6 +159,23 @@ public:
   // The lookup chain request `requestId`'s latest decode cycle proposed beside
   // its draft's tree, until its next; none where it proposed none.
   [[nodiscard]] static std::span<const uint32_t> lookupChain(const Runtime &runtime, uint64_t requestId);
+  // Enable the production lookup-only shortcut on this runtime for oracle
+  // comparisons, without rebuilding its target or changing request state.
+  static void setBurstEdit(Runtime &runtime, bool enabled);
+  // Matched-shape oracle control: run the neural draft, then replace only
+  // its verify layout with the same copied chain before the target runs.
+  // No selection is forced; target sampling and every commit stay intact.
+  static void setBurstDraftControl(Runtime &runtime, bool enabled);
+  // Replace only the next cycle's lookup proposals. Their tokens remain
+  // speculative, so the target must reject a wrong chain and keep its state.
+  static void replaceLookupChain(Runtime &runtime, uint64_t requestId, std::vector<uint32_t> tokens,
+                                 uint32_t matchLength = 64);
+  // The uniforms staged before the request's latest decode cycle; a
+  // lookup-only row samples its full target distribution with its row's.
+  [[nodiscard]] static std::span<const float> samplingUniforms(const Runtime &runtime, uint64_t requestId);
+  // Poison the prior cycle's rotation tables before a lookup-only cycle;
+  // its context commit must regenerate them from its own positions.
+  static void clearDraftRope(Runtime &runtime);
   // The GPU tables of resident request `requestId`'s lane as its last
   // command left them, every entry the lane holds: its page table and, for
   // a layout with a block index, its index table (none without).

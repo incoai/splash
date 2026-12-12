@@ -448,6 +448,7 @@ struct Runtime::Impl {
     // the match's length and the chain's tokens, none without.
     uint32_t lookupLength = 0;
     std::vector<uint32_t> lookupChain;
+    BurstWindow burst;
     // The estimates of the rows draft steps made or joined past its anchor
     // of its latest tree in which the draft made a child of the anchor, best
     // first (keepChances), for the choice of a cycle's rows (laneCurve):
@@ -488,6 +489,8 @@ struct Runtime::Impl {
     // Whether its host chain was forced (LaneProposals::forced): the draft's
     // rows beside the chain's tokens are dead, as no other is selected there.
     bool forcedChain = false;
+    // A prompt-lookup chain verified without running the neural draft.
+    BurstWindow::Plan burst;
     // The rows of its path, from its anchor's, whose selections are its
     // target's own: every one, or those before a thinking cutoff's row, from
     // which the cutoff selects the end of thinking.
@@ -567,6 +570,7 @@ struct Runtime::Impl {
   std::vector<std::weak_ptr<const HeldState>> stateHolds;
   std::array<PageTableBinding, kLaneCount> pageTableBindings{};
   ModelTelemetry counters;
+  bool burstEdit = false;
   // Each place that builds a step's command graph; graphs from one site
   // share a shape.
   enum class GraphSite : uint8_t { Prefill, DecodeDraft, DecodeTarget, VerifyForward, VerifyCommit, Count };
@@ -747,6 +751,8 @@ struct Runtime::Impl {
   };
   std::optional<ForcedStep> forcedStep;
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
+  std::unordered_map<uint64_t, std::pair<uint32_t, std::vector<uint32_t>>> lookupOverrides;
+  bool burstDraftControl = false;
   // Whether a streamed-expert target's cycles plan a draft's block a lane
   // (RuntimeInstrumentation::planBlocks).
   bool blockPlans = false;
@@ -797,6 +803,7 @@ struct Runtime::Impl {
                    geometry.target.narrowDraftVocabulary),
         aneFfn(value.aneFfn), blockCache(value.blockCache), historyStream(value.historyStream),
         limits(splash::model::commandLimits(geometry, aneFfn ? aneFfn->minimumRows() : 0)) {
+    burstEdit = value.burstEdit;
     if (states.layout() != model.stateLayout(states.layout().target.format, states.layout().target.cachedCodes) ||
         kvPages.layout() != model.targetKvLayout(kvPages.layout().format) || !blockCache != !historyStream) {
       throw std::invalid_argument(
@@ -2705,6 +2712,37 @@ struct Runtime::Impl {
   // Lanes of storage a draft step of `lanes` lanes binds (draftStepLanes).
   uint32_t draftStorageLanes(uint32_t lanes) const { return draftStepLanes(geometry, operators, lanes); }
 
+  // A copied block remains speculative: the target selects every row and
+  // the ordinary acceptance/commit keeps only its matching prefix.
+  void layOutBurst(Request &entry) {
+    const uint32_t rows = 1 + static_cast<uint32_t>(entry.lookupChain.size());
+    auto *tokens = contents<uint32_t>(decodeArena->all(DecodeTensor::InputTokens), "burst input tokens");
+    auto *tree = contents<SplashTreeRow>(decodeArena->all(DecodeTensor::TreeRows), "burst tree rows");
+    auto *sources = contents<uint32_t>(decodeArena->all(DecodeTensor::VerifySources), "burst sources");
+    auto *treeTokens = contents<uint32_t>(decodeArena->get(0, DecodeTensor::DraftTreeTokens), "burst tree tokens");
+    auto *trees = contents<SplashTreeRow>(decodeArena->get(0, DecodeTensor::DraftTrees), "burst trees");
+    auto *scores = contents<float>(decodeArena->get(0, DecodeTensor::DraftTreeScores), "burst tree scores");
+    auto *caps = contents<float>(decodeArena->get(0, DecodeTensor::DraftTreeCaps), "burst tree caps");
+    for (uint32_t depth = 0; depth < rows; ++depth) {
+      tokens[depth] = depth ? entry.lookupChain[depth - 1] : *entry.pendingToken;
+      tree[depth] = {(2u << depth) - 1u,
+                     static_cast<uint16_t>(depth ? depth - 1 : SPLASH_TREE_ROOT),
+                     static_cast<uint16_t>(depth)};
+      // No neural child was drawn: sampled rows draw the full target
+      // distribution, and acceptance follows only a matching copied child.
+      sources[depth] = SPLASH_NO_TOKEN;
+      treeTokens[depth] = tokens[depth];
+      trees[depth] = tree[depth];
+      scores[2 * depth] = -1.0F;
+      scores[2 * depth + 1] = 1.0F;
+      caps[depth] = 1.0F;
+    }
+    *contents<ops::LaneRows>(decodeArena->get(0, DecodeTensor::LaneLayout), "burst lane rows") = {0, rows};
+    *contents<uint32_t>(decodeArena->get(0, DecodeTensor::DraftTreeSizes), "burst tree size") = rows;
+    std::fill_n(contents<uint8_t>(decodeArena->get(0, DecodeTensor::DraftTreeDraws), "burst tree draws"),
+                rows * SPLASH_TREE_CHILDREN, uint8_t{0xff});
+  }
+
   // The cycle's step (`step`): each lane's tree of the draft's proposals and
   // its host chain (`proposals`), no deeper than depths[lane], and the rows
   // of the trees it verifies, the best by the acceptance model's estimates
@@ -2883,10 +2921,19 @@ struct Runtime::Impl {
     const LookupIndex &index = entry.lookup;
     if (index.tokens().size() != entry.tokens.size() + 1 || index.tokens().back() != *entry.pendingToken)
       throw std::logic_error("a lookup index does not hold its request's tokens");
-    const std::span<const uint32_t> chain = index.proposals(std::min(depth, SPLASH_TREE_CHAIN_TOKENS));
+    std::span<const uint32_t> chain = index.proposals(std::min(depth, SPLASH_TREE_CHAIN_TOKENS));
+    uint32_t length = index.match().length;
+#ifdef SPLASH_RUNTIME_INSTRUMENTATION
+    std::optional<std::pair<uint32_t, std::vector<uint32_t>>> injected;
+    if (const auto found = lookupOverrides.find(entry.id); found != lookupOverrides.end()) {
+      injected = std::move(found->second);
+      lookupOverrides.erase(found);
+      length = injected->first;
+      chain = std::span<const uint32_t>(injected->second).first(std::min<size_t>(depth, injected->second.size()));
+    }
+#endif
     if (chain.empty())
       return {};
-    const uint32_t length = index.match().length;
     const bool samples = samplingEnabled(entry);
     auto *tokens = contents<uint32_t>(decodeArena->get(lane, DecodeTensor::ChainTokens), "chain tokens");
     auto *rates = contents<float>(decodeArena->get(lane, DecodeTensor::ChainRates), "chain rates");
@@ -2916,9 +2963,10 @@ struct Runtime::Impl {
   // A tree of no such child (a host chain's that outranked each of the
   // draft's), and a forced chain's, which grows none, leave the chances as
   // they were.
-  void keepChances(Request &entry, uint32_t lane, bool forced) const {
+  // Return the bit mask of lookup rows so sibling proposals do not break a copy streak.
+  uint32_t keepChances(Request &entry, uint32_t lane, bool forced) const {
     if (forced)
-      return;
+      return 0;
     const uint32_t size =
         std::min(*contents<uint32_t>(decodeArena->get(lane, DecodeTensor::DraftTreeSizes), "draft tree size"),
                  ExecutionLimits::targetVerifyRows);
@@ -2930,8 +2978,8 @@ struct Runtime::Impl {
     bool anchorDrafted = false;
     for (uint32_t row = 1; row < size; ++row)
       anchorDrafted = anchorDrafted || (tree[row].parent == 0 && drafted(row));
-    if (!anchorDrafted)
-      return;
+    if (!anchorDrafted && !burstEdit)
+      return 0;
     // A chain token's row is its predecessor's child of its token.
     uint32_t chained = 0;
     for (uint32_t depth = 0, parent = 0; depth < entry.lookupChain.size(); ++depth) {
@@ -2943,12 +2991,14 @@ struct Runtime::Impl {
       chained |= 1U << row;
       parent = row;
     }
+    if (!anchorDrafted) return chained;
     Request::Chances &kept = entry.chances.emplace();
     for (uint32_t row = 1; row < size; ++row)
       if (drafted(row))
         (chained >> row & 1U ? kept.joined : kept.draft).push_back(scores[2 * row + 1]);
     std::ranges::sort(kept.draft, std::greater<>());
     std::ranges::sort(kept.joined, std::greater<>());
+    return chained;
   }
 
   // A lane's chances of a cycle's rows (VerifyBudget::laneChances), at most
@@ -3347,7 +3397,7 @@ struct Runtime::Impl {
     for (uint32_t lane = 0; lane < items.size() && commits && verifyBudget && !forcedStep; ++lane) {
       const DecodeLaneResult &laneResult = lanes[lane];
       Request &entry = *laneResult.request;
-      if (entry.lookupChain.empty() || entry.constraint == ConstraintMode::TokenMask)
+      if (entry.lookupChain.empty() || entry.constraint == ConstraintMode::TokenMask || laneResult.burst)
         continue;
       const uint32_t size =
           std::min(*contents<uint32_t>(decodeArena->get(lane, DecodeTensor::DraftTreeSizes), "draft tree size"),
@@ -3365,7 +3415,7 @@ struct Runtime::Impl {
       if (!outcome.verified.empty())
         lookupAcceptance.observe(samplingEnabled(entry), entry.lookupLength, outcome.verified, outcome.accepted);
     }
-    if (verifyBudget && commits && !forcedStep) {
+    if (verifyBudget && commits && !forcedStep && !lanes.front().burst) {
       std::array<VerifyBudget::Lane, kLaneCount> observed{};
       for (uint32_t lane = 0; lane < items.size(); ++lane) {
         const DecodeLaneResult &laneResult = lanes[lane];
@@ -3427,13 +3477,6 @@ struct Runtime::Impl {
                               nextLength, items[lane].logicalPosition,
                               nextLength, false, capturesInDecode()));
       entry.generatedTokens += laneResult.retained;
-      commitSelected(entry, {targetTokens, laneResult.retained});
-      // The mask row after the path of its deepest retained row.
-      keepGrammarChain(entry, static_cast<uint32_t>(std::bit_width(laneResult.retainedRows)),
-                       targetTokens[laneResult.retained - 1]);
-      entry.maskWords.clear();
-      entry.verifyMaskRows = 0;
-      keepChances(entry, lane, laneResult.forcedChain);
       // The end replaced the first proposals, which acceptance keeps as far
       // as the lane retains them; the draft proposed the others, and the
       // speculation counts the ones the lane verified that it could retain,
@@ -3445,6 +3488,30 @@ struct Runtime::Impl {
       const uint32_t accepted =
           std::min(laneResult.accepted, laneResult.retained - 1);
       const uint32_t verified = std::min(laneResult.rows.rows, laneResult.maximumRetained) - 1;
+      if (laneResult.burst) {
+        const auto plan = laneResult.burst;
+        const bool nextMatches = plan.rows > verified + 1 && accepted == verified &&
+                                 entry.lookup.tokens()[plan.start + verified] == targetTokens[verified];
+        entry.burst.verified(plan, accepted, verified + 1, nextMatches);
+        counters.burstMaxWindowRows = std::max(counters.burstMaxWindowRows, plan.rows);
+        ++counters.burstCycles;
+        counters.burstProposedTokens += verified;
+        counters.burstAcceptedTokens += accepted;
+        counters.burstRejectedCycles += accepted < verified;
+      } else {
+        const uint32_t chain = keepChances(entry, lane, laneResult.forcedChain);
+        if (burstEdit) {
+          const uint32_t matched = std::popcount(chain & laneResult.retainedRows);
+          const uint32_t tested = std::popcount(chain & ((1u << (verified + 1)) - 1));
+          entry.burst.drafted(entry.lookup.match().end + 1, matched, std::max(accepted, tested));
+        }
+      }
+      commitSelected(entry, {targetTokens, laneResult.retained});
+      // The mask row after the path of its deepest retained row.
+      keepGrammarChain(entry, static_cast<uint32_t>(std::bit_width(laneResult.retainedRows)),
+                       targetTokens[laneResult.retained - 1]);
+      entry.maskWords.clear();
+      entry.verifyMaskRows = 0;
       results.push_back({entry.id,
                          0,
                          std::move(output),
@@ -3773,6 +3840,7 @@ void Runtime::suspend(uint64_t requestId) {
   // 128K-token prompt, which a resume's replay indexes again
   // (Request::lookup).
   entry.lookup = LookupIndex();
+  entry.burst = {};
   entry.replayingGeneration |= entry.promptComplete;
   entry.promptComplete = false;
   entry.resident = false;
@@ -4237,6 +4305,9 @@ Runtime::decodeAsync(const BatchPlan &plan,
   std::vector<std::vector<float>> curves(width);
   // A cycle with a constrained lane waits for the host's masks between its
   // commands (ConstrainedDecodeTicket).
+#ifdef SPLASH_RUNTIME_INSTRUMENTATION
+  const bool injected = width == 1 && impl_->lookupOverrides.contains(items.front().requestId);
+#endif
   bool constrained = false;
   for (uint32_t lane = 0; lane < width; ++lane) {
     const ModelBatchItem &item = items[lane];
@@ -4286,11 +4357,41 @@ Runtime::decodeAsync(const BatchPlan &plan,
     logicalPositions[lane] = item.logicalPosition;
   }
   // The cycle's rows, which every one of its commands lays out alike.
-  const StepCosts::Choice choice = impl_->chooseStep(curves, std::span(holds).first(width),
-                                                     std::span(logicalPositions).first(width), constrained);
+  Impl::Request &first = *requests[0];
+  BurstWindow::Plan burst;
+  if (impl_->burstEdit && width == 1 && !impl_->forcedStep && !constrained &&
+      !Impl::samplingPolicy(first).thinkingCutoff && !Impl::samplingPenalties(first).active() &&
+      impl_->mostStepRows >= kDecodeRows) {
+    const uint32_t remaining = first.maxNewTokens - first.generatedTokens;
+#ifdef SPLASH_RUNTIME_INSTRUMENTATION
+    if (injected) {
+      if (!first.burst.cooling() && first.lookupChain.size() == kDecodeRows - 1 && remaining >= kDecodeRows)
+        burst = {0, kDecodeRows};
+    } else if (!impl_->plainRows)
+#endif
+    {
+      burst = first.burst.plan(first.lookup, remaining);
+      if (burst) {
+        const auto source = first.lookup.tokens().subspan(burst.start, burst.rows - 1);
+        if (!first.burst.continuing()) {
+          const auto stop = std::ranges::find_if(source, [&](uint32_t t) { return isStopToken(impl_->geometry, t); });
+          if (stop != source.end()) burst.rows = static_cast<uint32_t>(stop - source.begin()) + 2;
+          if (burst.rows < 24) burst = {};
+        }
+        if (burst) {
+          const auto block = source.first(std::min(kDecodeRows, burst.rows) - 1);
+          first.lookupChain.assign(block.begin(), block.end());
+        }
+      }
+    }
+  }
+  const uint32_t burstRows = std::min(kDecodeRows, burst.rows);
+  const StepCosts::Choice choice = burst
+      ? StepCosts::Choice{.step = stepOf(1, burstRows)}
+      : impl_->chooseStep(curves, std::span(holds).first(width), std::span(logicalPositions).first(width), constrained);
   const ops::StepRows step = choice.step;
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
-  if ((impl_->stepCosts || impl_->costLine) && !impl_->forcedStep) {
+  if ((impl_->stepCosts || impl_->costLine) && !impl_->forcedStep && !burst) {
     uint32_t chances = 0;
     for (const std::vector<float> &curve : curves)
       chances += static_cast<uint32_t>(curve.size());
@@ -4315,6 +4416,7 @@ Runtime::decodeAsync(const BatchPlan &plan,
     // rows past a row of each other lane.
     laneResult.maximumRetained = std::min({remaining, step.laneCap, step.rows - (width - 1)});
     laneResult.forcedChain = proposals[lane].forced;
+    laneResult.burst = burst;
     if (const auto cutoff = Impl::samplingPolicy(entry).thinkingCutoff) {
       laneResult.endDrafts = cutoff->replacedProposals();
       laneResult.ownSelections = std::min(cutoff->row, ExecutionLimits::targetVerifyRows);
@@ -4323,9 +4425,10 @@ Runtime::decodeAsync(const BatchPlan &plan,
     // Its verify path's tokens the CPU knows: its anchor, then its host
     // chain as far as the step's rows may reach along it.
     std::array<uint32_t, kDecodeRows> path{*entry.pendingToken};
-    const uint32_t chain = std::min({proposals[lane].chain, depths[lane], step.laneCap - 1});
-    std::copy_n(contents<uint32_t>(impl_->decodeArena->get(lane, DecodeTensor::ChainTokens), "chain tokens"), chain,
-                path.begin() + 1);
+    const uint32_t chain = burst ? burstRows - 1 : std::min({proposals[lane].chain, depths[lane], step.laneCap - 1});
+    const auto *tokens = burst ? entry.lookupChain.data() :
+        contents<uint32_t>(impl_->decodeArena->get(lane, DecodeTensor::ChainTokens), "chain tokens");
+    std::copy_n(tokens, chain, path.begin() + 1);
     impl_->prepareDecodeLane(entry, item, lane, std::span(path).first(1 + chain));
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
     if (!impl_->plainRows)
@@ -4336,6 +4439,13 @@ Runtime::decodeAsync(const BatchPlan &plan,
 
   const std::span<Impl::Request *const> entries(requests.data(), width);
   CommandGraph draft = impl_->newGraph(Impl::GraphSite::DecodeDraft);
+  bool burstWithDraft = false;
+#ifdef SPLASH_RUNTIME_INSTRUMENTATION
+  burstWithDraft = burst && impl_->burstDraftControl;
+#endif
+  if (burst && !burstWithDraft) {
+    impl_->layOutBurst(*requests[0]);
+  } else
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
   // A plain step runs no draft: the host lays its rows out.
   if (impl_->plainRows) {
@@ -4383,6 +4493,21 @@ Runtime::decodeAsync(const BatchPlan &plan,
   CommandGraph target = impl_->newGraph(Impl::GraphSite::DecodeTarget);
   const auto targetPart = [&] {
     impl_->targetModel->startVerifyReads();
+#ifdef SPLASH_RUNTIME_INSTRUMENTATION
+    if (burstWithDraft) {
+      // The first part has finished before this host step. Replace the
+      // draft's output layout, never its target state, with the same exact
+      // chain as the skip-draft run. The target arithmetic below is shared.
+      target.host([impl = impl_.get(), entry = requests[0]] { impl->layOutBurst(*entry); });
+    }
+#endif
+    if (burst) {
+      // The neural draft was skipped, but its committed context keys still
+      // need the current positions' rotations, never the prior cycle's.
+      impl_->addRopeTables(target, {}, 0, impl_->decodeArena->batchSlice(DecodeTensor::DraftPositions, width),
+                           width * kDecodeRows, {}, {}, impl_->decodeArena->batchSlice(DecodeTensor::DraftRopeCos, width),
+                           impl_->decodeArena->batchSlice(DecodeTensor::DraftRopeSin, width));
+    }
     impl_->encodeBatchVerifyInput(target, step, Impl::anchorPositions(entries, items));
     impl_->encodeBatchEmbedding(target, DecodeTensor::InputTokens,
                                 impl_->decodeArena->lanesRows(TargetTensor::Hidden0, width), width, step.rows);
@@ -4397,12 +4522,16 @@ Runtime::decodeAsync(const BatchPlan &plan,
   // A cycle the costs chose, with no constrained lane, gives the cost of
   // passes over history a sample, and one a streamed-expert target's line
   // sized its line, constrained or not (finalizeDecode).
-  const bool samples = !impl_->forcedStep && (impl_->costLine || (impl_->stepCosts && !constrained));
+  const bool samples = !burst && !impl_->forcedStep && (impl_->costLine || (impl_->stepCosts && !constrained));
   auto finish = [impl, lanes = std::move(lanes), reads, items = std::move(copiedItems), step,
                  planned = samples ? std::optional(planned) : std::nullopt,
                  constrained](CommandTiming timing) mutable {
     return impl->finalizeDecode(lanes, items, timing, *reads, step, planned, constrained);
   };
+  if (burst && !burstWithDraft) {
+    CommandTicket command = impl_->backend.submitCommandAsync(targetPart(), std::move(completion));
+    return std::make_unique<DeferredMetalTicket>(std::move(command), std::move(finish), std::move(count));
+  }
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
   // A plain step has no draft part: its command is the target's alone.
   if (impl_->plainRows) {
@@ -4641,6 +4770,7 @@ void Runtime::prepareWarmupDecode(uint64_t requestId, uint32_t anchor) {
   // In its lookup index too, the forced anchor replaces the one its prompt
   // selected.
   entry.lookup = LookupIndex();
+  entry.burst = {};
   entry.lookup.append(entry.tokens);
   entry.lookup.append({&anchor, 1});
 }
@@ -5124,6 +5254,7 @@ ModelTelemetry Runtime::telemetry() const noexcept {
   result.visionArenaBytes = impl_->vision ? impl_->vision->arenaBytes() : 0;
   result.embeddingCacheBytes = impl_->embeddingCacheBytes;
   result.verifyBudget = impl_->verifyBudget.has_value();
+  result.burstEdit = impl_->burstEdit;
   result.stateHeldImageBytes = impl_->heldRowsBytes(false);
   for (const auto &[_, held] : impl_->imageRows) {
     if (const std::shared_ptr<const Impl::ImageRows> rows = held.lock())
@@ -5343,6 +5474,35 @@ std::span<const uint32_t> RuntimeInstrumentation::lookupTokens(const Runtime &ru
 
 std::span<const uint32_t> RuntimeInstrumentation::lookupChain(const Runtime &runtime, uint64_t requestId) {
   return runtime.impl_->requests.at(requestId).lookupChain;
+}
+
+void RuntimeInstrumentation::setBurstEdit(Runtime &runtime, bool enabled) {
+  runtime.impl_->burstEdit = enabled;
+}
+
+void RuntimeInstrumentation::setBurstDraftControl(Runtime &runtime, bool enabled) {
+  runtime.impl_->burstDraftControl = enabled;
+}
+
+std::span<const float> RuntimeInstrumentation::samplingUniforms(const Runtime &runtime, uint64_t requestId) {
+  return runtime.impl_->requests.at(requestId).cycleUniforms;
+}
+
+void RuntimeInstrumentation::clearDraftRope(Runtime &runtime) {
+  for (const DecodeTensor tensor : {DecodeTensor::DraftRopeCos, DecodeTensor::DraftRopeSin}) {
+    const MetalBuffer buffer = runtime.impl_->decodeArena->all(tensor);
+    std::memset(buffer.contents(), 0, buffer.sizeBytes());
+  }
+}
+
+void RuntimeInstrumentation::replaceLookupChain(Runtime &runtime, uint64_t requestId, std::vector<uint32_t> tokens,
+                                                uint32_t matchLength) {
+  if (tokens.empty() || tokens.size() >= ExecutionLimits::targetVerifyRows ||
+      matchLength < LookupIndex::kMinimumMatch || matchLength > LookupIndex::kLongestMatch ||
+      std::ranges::any_of(tokens, [&](uint32_t token) { return token >= runtime.impl_->geometry.target.vocabularySize; }))
+    throw std::invalid_argument("invalid lookup chain fixture");
+  static_cast<void>(runtime.impl_->requests.at(requestId));
+  runtime.impl_->lookupOverrides[requestId] = {matchLength, std::move(tokens)};
 }
 
 RuntimeInstrumentation::LaneTables RuntimeInstrumentation::laneTables(const Runtime &runtime, uint64_t requestId) {
