@@ -31,11 +31,14 @@
 //   holds the listed tokens' rows alone: a list of the tokens a decode writes
 //   decodes them, a token off it is never written and the decode goes on,
 //   and a malformed list or one without a stop or marker token is refused.
+//   Neither list moves the persistent cache's namespace, and a restore point
+//   written under the full head restores under the list, and the reverse.
 //
 //   gemma4-decode METALLIB [mtp|keep]
 
 #include "TestCheckpoint.hpp"
 #include "engine/MemoryGovernor.hpp"
+#include "engine/RuntimeResources.hpp"
 #include "engine/Types.hpp"
 #include "metal/MetalBackend.hpp"
 #include "metal/CommandGraph.hpp"
@@ -242,6 +245,19 @@ public:
   [[nodiscard]] const ops::ExecutionPlans &operators() const { return operators_; }
   [[nodiscard]] const kv::PageStorage &pages() const { return *pages_; }
   [[nodiscard]] uint32_t lanePages() const { return lanePages_; }
+  // Lane 0's block `block` as a tier slot holds it (kv::PageStorage::blockSpans): what a restore point keeps of it.
+  [[nodiscard]] std::vector<std::span<std::byte>> blockBytes(uint32_t block) const {
+    std::vector<uint32_t> pages{block};
+    for (const uint32_t offset : windowOffsets_) pages.push_back(block + offset);
+    return pages_->blockSpans(pages);
+  }
+  // The persistent cache's namespace of its model, as a start names it (RuntimeResources::create).
+  [[nodiscard]] std::string cacheNamespace(kv::Format format = kv::Format::BFloat16) const {
+    return engine::persistentCacheNamespace(
+        engine::makeRuntimeCacheIdentity(model_.cacheFingerprintSha256, model_.targetManifestFingerprint(), "build",
+                                         model_.targetKvLayout(format), model_.descriptor.ropeScaling),
+        model_.stateLayout(ops::GdnStateFormat::Float32));
+  }
   // The value of the target's token table at (token, column): its 4-bit code
   // times the seeded scale 1/60 plus the bias -1/8, each a bf16.
   [[nodiscard]] double embedding(uint32_t token, uint32_t column) const {
@@ -1027,6 +1043,12 @@ int runMtp(const char *metallib) {
     std::printf("MTP keep-list of %zu tokens: a head of %u rows\n", kept.size(), mtp.headRows);
     if (mtp.headRows % 64 || mtp.headRows < kept.size() || mtp.headRows >= kept.size() + 64)
       fail("a keep-list's head holds " + std::to_string(mtp.headRows) + " rows for " + std::to_string(kept.size()));
+    // Its head computes no K/V: the cache the full head's, though its weights' manifest is another.
+    std::printf("MTP keep-list cache namespace %s, the full head's %s\n", listed.cacheNamespace().c_str(),
+                drafted->cacheNamespace().c_str());
+    if (listed.cacheNamespace() != drafted->cacheNamespace() ||
+        listed.model().manifestFingerprintSha256 == drafted->model().manifestFingerprintSha256)
+      fail("a keep-list's drafter keeps a cache of its own, or the full head's weights");
     if (chainsOf(listed) != full) fail("a keep-list of the drafted tokens drafts other chains");
     const std::unique_ptr<model::Runtime> own = listed.runtime();
     const Decoded same = listed.decode(*own, request, Rows::Chosen);
@@ -1182,6 +1204,100 @@ int runOutputKeep(const char *metallib) {
     if (same[0].logits.size() != expected[0].logits.size() || largest > 1e-3F || finiteOff)
       fail("a list's logits are not the full head's on it and -infinity off it");
     if (!promptOff) fail("the prompt holds no token off the list");
+
+    // Its head computes no K/V: the cache namespace the full head's, though
+    // its weights' manifest is another. Controls: another KV format names
+    // another, and so does a change to a layer's image, not one to the head's.
+    const std::vector<model::WeightFileRecord> records(listed.model().targetFiles().begin(),
+                                                       listed.model().targetFiles().end());
+    const auto changed = [&](std::string_view path) {
+      std::vector<model::WeightFileRecord> other = records;
+      require(std::ranges::count(other, path, &model::WeightFileRecord::relativePath) == 1,
+              "the target has no image " + std::string(path));
+      for (model::WeightFileRecord &record : other)
+        if (record.relativePath == path) record.formats += " changed";
+      return model::cacheFingerprint(listed.model().descriptor, other);
+    };
+    const std::string &cache = listed.model().cacheFingerprintSha256;
+    std::printf("output keep-list cache namespace %s, the full head's %s, int8 KV's %s\n",
+                listed.cacheNamespace().c_str(), full.cacheNamespace().c_str(),
+                full.cacheNamespace(kv::Format::Int8).c_str());
+    if (listed.cacheNamespace() != full.cacheNamespace() ||
+        listed.model().manifestFingerprintSha256 == full.model().manifestFingerprintSha256)
+      fail("a list keeps a cache of its own, or loads the full head's weights");
+    if (full.cacheNamespace(kv::Format::Int8) == full.cacheNamespace() ||
+        model::cacheFingerprint(listed.model().descriptor, records) != cache ||
+        changed("target/layer-0.bin") == cache || changed("target/head.bin") != cache)
+      fail("the cache namespace does not follow what computes K/V alone");
+
+    // A restore point holds its blocks' K/V and a state of no bytes: one the
+    // full head wrote restores under the list, and the list's under the full
+    // head. A reply both decode alike writes the same bytes; swapped, a
+    // follow-up resumed from the reply's last state decodes as from its own.
+    Request first = plain;
+    first.captures = true;
+    const std::unique_ptr<model::Runtime> fullRuntime = full.runtime(), listedRuntime = listed.runtime();
+    const Decoded fullReply = full.decode(*fullRuntime, first, Rows::Anchors);
+    const Decoded listedReply = listed.decode(*listedRuntime, first, Rows::Anchors);
+    require(fullReply.captured && listedReply.captured && fullReply.capturedAt == listedReply.capturedAt &&
+                fullReply.tokens == listedReply.tokens,
+            "a reply under the list captured other states or tokens");
+    const uint32_t blocks = fullReply.capturedAt / kv::kPageTokens;
+    uint64_t bytes = 0, differing = 0;
+    const auto blockPairs = [&](const std::function<void(std::span<std::byte>, std::span<std::byte>)> &each) {
+      for (uint32_t block = 0; block < blocks; ++block) {
+        const auto ours = full.blockBytes(block), theirs = listed.blockBytes(block);
+        for (size_t part = 0; part < ours.size(); ++part) each(ours[part], theirs[part]);
+      }
+    };
+    blockPairs([&](std::span<std::byte> ours, std::span<std::byte> theirs) {
+      bytes += ours.size();
+      for (size_t at = 0; at < ours.size(); ++at) differing += ours[at] != theirs[at];
+    });
+    const auto swap = [&] {
+      blockPairs([](std::span<std::byte> ours, std::span<std::byte> theirs) {
+        std::swap_ranges(ours.begin(), ours.end(), theirs.begin());
+      });
+    };
+    Request next{first.prompt};
+    next.prompt.insert(next.prompt.end(), fullReply.tokens.begin(), fullReply.tokens.end());
+    const std::vector<uint32_t> turn = novel(24, vocabulary, 36);
+    next.prompt.insert(next.prompt.end(), turn.begin(), turn.end());
+    next.ignoreStops = true;
+    const auto resumed = [&](Harness &harness, model::Runtime &runtime, const Decoded &reply) {
+      Request request = next;
+      request.resume = reply.captured;
+      request.resumeAt = reply.capturedAt;
+      return harness.decode(runtime, request, Rows::Anchors).tokens;
+    };
+    swap();
+    const std::vector<uint32_t> fullSwapped = resumed(full, *fullRuntime, fullReply);
+    const std::vector<uint32_t> listedSwapped = resumed(listed, *listedRuntime, listedReply);
+    swap();
+    const std::vector<uint32_t> fullOwn = resumed(full, *fullRuntime, fullReply);
+    const std::vector<uint32_t> listedOwn = resumed(listed, *listedRuntime, listedReply);
+    // A cold prefill's tokens up to where the resumed decode parts from them,
+    // a near tie of its logits (kNearTie): the reply's K/V, which its decode
+    // wrote, rounds otherwise than a prefill's (run's follow-ups).
+    const auto parting = [&](Harness &harness, model::Runtime &runtime, const std::vector<uint32_t> &tokens) {
+      const Decoded cold = harness.decode(runtime, next, Rows::Anchors);
+      const auto at = static_cast<size_t>(std::ranges::mismatch(cold.tokens, tokens).in1 - cold.tokens.begin());
+      if (at == cold.tokens.size() && at == tokens.size()) return std::pair<size_t, float>{at, 0.0F};
+      if (at >= std::min(cold.tokens.size(), tokens.size()))
+        return std::pair{at, std::numeric_limits<float>::infinity()};
+      return std::pair{at, cold.logits[at][cold.tokens[at]] - cold.logits[at][tokens[at]]};
+    };
+    const auto [fullAt, fullGap] = parting(full, *fullRuntime, fullSwapped);
+    const auto [listedAt, listedGap] = parting(listed, *listedRuntime, listedSwapped);
+    std::printf("output keep-list restore point of %u blocks: %llu bytes, %llu differ between the heads; resumed "
+                "from the other head's as from its own: full %d list %d; as a cold prefill up to token %zu/%zu, "
+                "then %g/%g below its best\n",
+                blocks, static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(differing),
+                fullSwapped == fullOwn, listedSwapped == listedOwn, fullAt, listedAt, fullGap, listedGap);
+    if (!blocks || differing || fullSwapped != fullOwn || listedSwapped != listedOwn)
+      fail("a restore point written under one head decodes otherwise under the other");
+    if (!(fullGap <= kNearTie) || !(listedGap <= kNearTie))
+      fail("a follow-up resumed across heads parts from a cold prefill past a near tie");
   }
 
   // The list without a token the plain decode writes: never written, the

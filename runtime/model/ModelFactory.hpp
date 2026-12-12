@@ -83,6 +83,8 @@ struct LoadedModel final {
   DFlashDraftWeights draft;
   VisionTowerWeights vision;
   std::string manifestFingerprintSha256;
+  // What the persistent cache's namespace takes (cacheFingerprint).
+  std::string cacheFingerprintSha256;
 
   [[nodiscard]] const std::string &name() const noexcept {
     return descriptor.name;
@@ -179,6 +181,13 @@ struct RuntimeContext final {
 [[nodiscard]] std::string stepCostsKey(const LoadedModel &model, const kv::PageStorage &kvPages,
                                        const QwenStateStorage &stateStorage, const ops::ExecutionPlans &operators,
                                        const metal::MetalBackend &backend, std::string_view buildId);
+
+// The weight manifest's fingerprint of `records` without the images that
+// compute no K/V and that a keep-list changes: a Gemma 4 MLX target's head
+// (its final norm and logits' rows) and its MTP drafter's. A restore point
+// holds K/V and states alone and a restore prefills the prompt's last token,
+// whose logits the head computes anew, so the lists share one cache.
+[[nodiscard]] std::string cacheFingerprint(const ModelDescriptor &descriptor, std::vector<WeightFileRecord> records);
 
 // Validates only the interface between independently defined target and draft
 // architectures. Each architecture validates its own tensor and state layout.

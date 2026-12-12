@@ -1217,7 +1217,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   RuntimeCacheIdentity cacheIdentity;
   const model::CompositeStateLayout states = loaded.stateLayout(config.stateFormat, !config.exactCachedStates);
   try {
-    cacheIdentity = makeRuntimeCacheIdentity(loaded.manifestFingerprintSha256, loaded.targetManifestFingerprint(),
+    cacheIdentity = makeRuntimeCacheIdentity(loaded.cacheFingerprintSha256, loaded.targetManifestFingerprint(),
                                              config.buildId, loaded.targetKvLayout(config.kvFormat),
                                              loaded.descriptor.ropeScaling);
     cacheIdentity.cachedStates = !states.target.layers ? "none" : states.target.cachedCodes ? "int8" : "exact";
