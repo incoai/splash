@@ -115,7 +115,7 @@ def render_text(tokenizer, text: str) -> str:
                 add_generation_prompt=True,
             ),
         },
-    )
+    )[0]
 
 
 def encode(tokenizer, text: str) -> list[int]:

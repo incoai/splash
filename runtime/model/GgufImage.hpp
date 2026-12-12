@@ -8,6 +8,7 @@
 // is one quantized tensor of experts * N rows.
 
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -17,6 +18,7 @@
 #include <variant>
 #include <vector>
 
+#include "model/Bfloat16.hpp"
 #include "model/GgufFile.hpp"
 #include "model/GgufImageLayout.hpp"
 #include "model/QwenHybridLayout.hpp"
@@ -42,22 +44,60 @@ struct RowOrder {
   bool reversed = false;
 };
 
+// How a checkpoint stores the tensors of a weight [rows, columns] in a
+// zero-point format (metal/abi/QuantFormat.h): b-bit codes and zero points
+// packed 32 / b to an I32 word from its low bits on, along the dimension
+// named, and F16 or BF16 scales, one a row and group.
+//   Rows (compressed-tensors' pack-quantized): codes [rows, columns b / 32]
+//     along the columns, scales [rows, groups] and zero points [rows b / 32,
+//     groups] along the rows; codes and zero points signed values stored
+//     2^(b-1) above them (pack_to_int32), and a symmetric tensor stores no
+//     zero points: its z is 2^(b-1).
+//   Gptq (GPTQ's, and AutoRound's auto_gptq): codes [columns b / 32, rows]
+//     along the columns, scales [groups, rows] and zeros [groups, rows b / 32]
+//     along the rows. GPTQ v1 stores each z one below. With explicit
+//     symmetric GPTQ, z is the midpoint regardless of the stored zeros.
+//   Awq (AutoAWQ's GEMM, and AutoRound's auto_awq): codes [columns, rows b /
+//     32] and zeros [groups, rows b / 32] along the rows, in AWQ's order of a
+//     word's codes (row 8 w + i at bits 4 kAwqOrder[i], vLLM's awq_triton.py
+//     reverse_awq_order), scales [groups, rows].
+// A column's group is column / group, or its entry of `groups` where the
+// checkpoint states them (GPTQ's g_idx, compressed-tensors' weight_g_idx).
+enum class IntegerLayout : uint8_t { Rows, Gptq, Awq };
+
+// A packing the target configuration declares. A group of zero denotes
+// one group per row. A named module overrides the checkpoint's defaults.
+struct IntegerScheme {
+  IntegerLayout layout;
+  uint32_t bits;
+  uint32_t group;
+  bool zeroPoints;  // The packing requires a zero tensor.
+  std::string module{};
+  bool symmetric = false;  // GPTQ may store zeros even with a fixed midpoint.
+};
+
 // A quantized safetensors tensor's codes and scales, and an affine one's
 // biases, which the writer interleaves into the native rows of its format
 // (metal/abi/QuantFormat.h): per group an affine tensor's bf16 scale, its
 // bias and its codes, an mxfp4 tensor's block_mxfp4, its E8M0 scale and
 // codes (GGUF_FMT_MXFP4), or an mxfp8 tensor's E8M0 scale and E4M3 values;
 // per 256 elements (NVFP4_64's 64) an nvfp4 tensor's E4M3 scales, its row's
-// tensor scale (TensorScale) and codes, or an fp8 tensor's row's tensor scale
-// and E4M3 values. Or a BF16 weight, which the writer quantizes into
-// native af4g64 rows as MLX's affine quantization rounds it (a DFlash2
-// draft's projections).
+// tensor scale (TensorScale) and codes, or per 256 (FP8_128's 128) an fp8
+// tensor's tensor scale of them and E4M3 values; per group of a zero-point
+// format its meta unit and codes, from an integer tensor's codes, scales,
+// zero points and column groups, as its layout stores them in groups of
+// `group` columns. Or a BF16 weight, which the writer quantizes into native
+// af4g64 rows as MLX's affine quantization rounds it (a DFlash2 draft's
+// projections).
 struct SafetensorsSource {
   const SourceTensor *codes = nullptr, *scales = nullptr, *biases = nullptr;
   const SourceTensor *bfloat16 = nullptr;
+  const SourceTensor *zeros = nullptr, *groups = nullptr;
+  IntegerLayout layout = IntegerLayout::Rows;
+  uint64_t group = 0;
 };
 // Whether a quantized safetensors tensor may be in a format: MLX affine,
-// mxfp4, mxfp8, nvfp4 or fp8.
+// mxfp4, mxfp8, nvfp4, fp8 (of either block size) or a zero-point format.
 [[nodiscard]] constexpr bool safetensorsFormat(uint32_t format) {
   return quant_loader_format(format) || format == GGUF_FMT_MXFP4;
 }
@@ -71,13 +111,27 @@ struct SafetensorsSource {
 // experts tensor's are its layer's expert scales,
 // ImageBuilder::expertScales); MLX's nvfp4 global_scale holds g times the
 // divisor 6 * 448 its dequantization divides by. Without one (rowsPerValue
-// 0), as in MLX's own nvfp4, g is 1.
+// 0), as in MLX's own nvfp4, g is 1. With `blocks`, the values are a grid of
+// `blocks` columns, the g of each native block of rowsPerValue rows: a
+// block-scaled fp8 tensor's weight_scale_inv (or weight_scale) [ceil(rows /
+// 128), columns / 128], which scales row r's block b by its value (r / 128,
+// b), for rows of `blocks` FP8_128 blocks. A table's scale of one value
+// holds its g, which its plan reads once (`value`), so that a streamed
+// table's row reads its values alone.
 struct TensorScale {
   const WeightSource *file = nullptr;
   uint64_t offset = 0, bytes = 0;
   uint64_t rowsPerValue = 0;
   bool bfloat16 = false, reciprocal = false;
   float divisor = 1.0F;
+  uint64_t blocks = 0;
+  std::optional<float> value{};
+
+  // The g of a stored value's bits: an F32's, or a BF16's in the low 16.
+  [[nodiscard]] float g(uint32_t bits) const noexcept {
+    const float quotient = (bfloat16 ? widenBfloat16(uint16_t(bits)) : std::bit_cast<float>(bits)) / divisor;
+    return reciprocal ? 1.0F / quotient : quotient;
+  }
 };
 
 // Rows [first, first + rows) of one source tensor in image order, read from
@@ -123,17 +177,17 @@ struct Fill {
   uint64_t offset = 0;
   std::vector<uint8_t> bytes;
 };
-// How a copy writes each value: as stored, narrowed from F32 to the bf16
-// value it equals exactly (rows the kernels read as bf16), widened from BF16
-// or F16 to the F32 value it equals (rows the kernels read as F32), as the F32
-// decay -exp(A_log) of a safetensors GDN's A_log, BF16 or F32, which
+// How a copy writes each value: as stored, narrowed from F32 or F16 to the
+// bf16 value it equals exactly (rows the kernels read as bf16), widened from
+// BF16 or F16 to the F32 value it equals (rows the kernels read as F32), as
+// the F32 decay -exp(A_log) of a safetensors GDN's A_log, BF16, F16 or F32, which
 // float(-exp(double)) rounds once, as the F32 values of a quantized tensor's
 // rows as stored (decodedColumns), which the GPU decodes as the format's
 // gather does (kernels/common/gguf_embedding_formats.h) and the kernels read
 // unquantized (a safetensors shared-expert gate, GDN alpha and beta of two
 // types or of F16, a GGUF's quantized hyper-connection injection weights and
 // shared-expert scalar gate and its quantized tensors of a float projection),
-// as the F32 1 + w of a BF16 or F32 RMSNorm weight w, which a checkpoint
+// as the F32 1 + w of a BF16, F16 or F32 RMSNorm weight w, which a checkpoint
 // stores 1 below the weight the norm multiplies by (exact but where
 // |w| < 2^-16 or |w| >= 2^24, which it may round once), or as the F32 values of BF16 or F32
 // rows transposed, the source's rows the columns written (a checkpoint's
@@ -172,9 +226,9 @@ struct StreamedExperts {
 };
 // Where a table's rows are in its GGUF (tableRows), for reading them from the
 // file (model/SparseRowStore.hpp) instead of loading the table's image: the
-// rows exactly as the image would hold them. A safetensors table's rows are
-// those its image's copies read (model/SafetensorsTarget.hpp streamTable),
-// its file and offset 0.
+// rows exactly as the image would hold them, of `columns` values. A
+// safetensors table's rows are those its image's copies read
+// (model/SafetensorsTarget.hpp streamTable), its file and offset 0.
 struct StreamedRows final {
   std::string tensor;
   uint32_t file = 0;   // the part of a split GGUF that holds it
@@ -182,6 +236,7 @@ struct StreamedRows final {
   uint64_t rows = 0;
   uint32_t rowBytes = 0;
   uint32_t format = 0; // its GGUF_FMT_*
+  uint64_t columns = 0;
 };
 struct Image {
   std::string name; // layer-N.bin, head.bin, embedding.bin, a family's table's (ple.bin)
@@ -233,6 +288,7 @@ struct PlanOptions {
   Float16Weights weights = Float16Weights::Published;
   std::function<bool(const WeightSource &file, uint64_t offset, uint64_t values, uint32_t type)> exactlyMxfp8{};
   std::function<bool(const WeightSource &file, uint64_t offset, uint64_t values)> exactlyBfloat16{};
+  std::span<const IntegerScheme> integerSchemes{}; // sorted by module, empty names first (checkpoint defaults)
 };
 
 // The kernels that read a weight: the projection kernels, from planes
@@ -309,6 +365,34 @@ enum class WeightForm : uint8_t { Stored, Mxfp8, Q8_0, Bfloat16 };
 // source in other formats never shares another's persistent cache, while
 // --expert-memory and a streamed table change nothing.
 [[nodiscard]] std::string imageFormats(const Image &image);
+
+// A target's weights under the two --weights modes, as the images
+// `images(options)` plans of it under each (PlanOptions::weights): the bytes
+// its first `weightImages` images take, its layers', the routed experts'
+// with them, its head's and its embedding's, and not those of a family's
+// tables after them, which stream where memory is short; and whether auto
+// loads any tensor in another format than original does (imageFormats),
+// which the app offers the option by. Both planners' targets alike, from
+// their headers (the engine's model check).
+struct WeightModes final {
+  uint64_t originalBytes = 0, autoBytes = 0;
+  bool differ = false;
+};
+template <class Images> [[nodiscard]] WeightModes weightModes(const Images &images, size_t weightImages) {
+  WeightModes modes;
+  const auto planned = [&](Float16Weights weights, uint64_t &bytes) {
+    std::vector<std::string> formats;
+    const std::vector<Image> plan = images(PlanOptions{.weights = weights});
+    for (size_t index = 0; index < plan.size(); ++index) {
+      formats.push_back(imageFormats(plan[index]));
+      if (index < weightImages) bytes += plan[index].bytes;
+    }
+    return formats;
+  };
+  modes.differ =
+      planned(Float16Weights::Q8_0, modes.autoBytes) != planned(Float16Weights::Published, modes.originalBytes);
+  return modes;
+}
 
 // The destination bytes of `sourceBytes` bytes of rows copied with
 // `conversion`: halved when narrowed, doubled when widened (and for the decay

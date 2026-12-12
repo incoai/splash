@@ -37,10 +37,21 @@ minimumRequiredBytes(uint64_t fixedBytes, uint64_t laneStateBytes,
 // write (`commandPages`, zero for a prefill chunk's) and one more, where its
 // window starts inside a page; past them a lane holds a block's base page
 // alone, its window having passed it. Zero without a window.
-[[nodiscard]] uint32_t kvWindowFloorBlocks(const kv::Layout &layout, uint32_t commandPages) noexcept;
+[[nodiscard]] constexpr uint32_t kvWindowFloorBlocks(uint32_t windowPages, uint32_t commandPages) noexcept {
+  const uint32_t command = commandPages ? commandPages : model::ExecutionLimits::prefillTokenBudget / kv::kPageTokens;
+  return windowPages ? windowPages + command + 1 : 0;
+}
+[[nodiscard]] inline uint32_t kvWindowFloorBlocks(const kv::Layout &layout, uint32_t commandPages) noexcept {
+  return layout.windowUnitPages() ? kvWindowFloorBlocks(layout.windowPages(), commandPages) : 0;
+}
 // The pages one request's `blocks` blocks take, of which `floorBlocks`
 // (kvWindowFloorBlocks) whole; kvPageBlocks is the inverse.
-[[nodiscard]] uint64_t kvBlockPages(const kv::Layout &layout, uint64_t blocks, uint32_t floorBlocks) noexcept;
+[[nodiscard]] constexpr uint64_t kvBlockPages(uint32_t unitPages, uint64_t blocks, uint32_t floorBlocks) noexcept {
+  return blocks + uint64_t{unitPages} * std::min<uint64_t>(blocks, floorBlocks);
+}
+[[nodiscard]] inline uint64_t kvBlockPages(const kv::Layout &layout, uint64_t blocks, uint32_t floorBlocks) noexcept {
+  return kvBlockPages(layout.windowUnitPages(), blocks, floorBlocks);
+}
 [[nodiscard]] uint64_t kvPageBlocks(const kv::Layout &layout, uint64_t pages, uint32_t floorBlocks) noexcept;
 // The cached states a plan whose experts stream holds room for beside one
 // request's K/V capacity of `capacityPages` pages, so that the pool's last
@@ -117,6 +128,11 @@ struct ModelMemoryFootprint final {
   // one request's K/V (StreamedMemoryPlan::cachedStatesBytes), which the K/V
   // capacity does not take; zero otherwise.
   uint64_t cachedStatesBytes = 0;
+  // A cached state's buffers as the runtime caches them
+  // (model::CompositeStateLayout::cachedBytes), one of which the start's
+  // restore warmup caches beside the lanes its decodes warmed
+  // (EngineMemoryPlan::warmup).
+  uint64_t restoreStateBytes = 0;
 };
 
 // What a spill-capable target plans for long requests' K/V on the SSD cache
@@ -159,9 +175,10 @@ struct KvSpillPlan final {
   uint32_t floorTokens = 0;
   uint64_t floorBytes = 0;
   // What the target holds from its start whatever its requests do: the
-  // Index runway, which no claim takes, and the readers' tables. Beside it no
-  // request's KV kept resident has it (ContextBounds::resident).
-  [[nodiscard]] uint64_t heldBytes() const noexcept { return indexRunwayBytes + tableBytes; }
+  // Index runway, which no claim takes, and the readers' tables; none where
+  // it does not spill. Beside it no request's KV kept resident has it
+  // (ContextBounds::resident), nor does a start's warmup run.
+  [[nodiscard]] uint64_t heldBytes() const noexcept { return enabled ? indexRunwayBytes + tableBytes : 0; }
   // What the plan sets aside for one Spill request's readers: the larger of
   // the hot cache's target and the history staging. Not the most they hold:
   // once their floors pass its target, each further lane decoding over Index
@@ -260,7 +277,8 @@ enum class BudgetErrorCode {
 // The longest context a request may take, and what bounds it: the model's
 // window (model); the context one request's KV holds resident (memory); and
 // for a spill-capable target the longest one spilling serves, which memory
-// or the SSD cache's room bounds (KvSpillPlan::memoryTokens, diskTokens).
+// or the SSD cache's room bounds (KvSpillPlan::memoryTokens, diskTokens);
+// memory caps both at 128K once the arenas gave sharded selection's scratch back.
 struct ContextBounds final {
   uint32_t window = 0;
   uint32_t resident = 0;
@@ -427,10 +445,24 @@ public:
   // What admission decides which requests spill by (EngineSpillConfig).
   [[nodiscard]] SpillGeometry spillGeometry() const noexcept;
   // The tokens of context the budget holds one request with `besideBytes`
-  // more beside its lane's state, priced as its KV capacity is, less the
-  // speculative scratch: ContextBounds::resident, uncapped by the window,
-  // beside nothing.
-  [[nodiscard]] uint64_t residentTokensBeside(uint64_t besideBytes) const noexcept;
+  // more beside its lane's state, in whole extents of the pool's size
+  // (kvExtentPages) as its KV capacity is, less the speculative scratch:
+  // ContextBounds::resident, uncapped by the window, beside nothing. `lone`:
+  // what a lone request's claims take beside its images (Engine::imagesFit),
+  // which evict cached states and shrink a store of streamed experts to its
+  // floor, with the store's bytes above it (hostHeldBackBytes).
+  [[nodiscard]] uint64_t residentTokensBeside(uint64_t besideBytes, bool lone = false) const noexcept;
+  // What of a start's warmup (ServingRuntime::requireWarmup) the dynamic
+  // budget holds beside its KV runway of `runwayPages` Full pages and what a
+  // target that spills holds (KvSpillPlan::heldBytes), as the start's audit
+  // counts them: the state the restore caches where a lane fits beside it
+  // (ModelMemoryFootprint::restoreStateBytes), and the decode widths up to
+  // the most whose lanes fit in the rest.
+  struct Warmup final {
+    uint32_t decodeWidth = 0;
+    bool restore = false;
+  };
+  [[nodiscard]] Warmup warmup(uint32_t runwayPages) const noexcept;
   // Takes the context a first start of `defaultLanes`, the plan of the
   // default's lanes, would serve, its most capped by `askedTokens`
   // (--max-context, none uncapped), where it is more than `servedTokens`,

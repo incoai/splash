@@ -317,7 +317,8 @@ class ChatFormat:
         the reasoning or leaves it out (Qwen's). A model that opens its
         reasoning itself (think_start_ids) reasons as it decides, at most
         told the effort (Inkling 2's, which still reasons at none), and no
-        generation starts in its reasoning, which a thinking budget caps."""
+        generation starts in its reasoning: a thinking budget caps the
+        reasoning the model opens with those tokens."""
         return self.reasoning_switch and not self.think_start_ids
 
 

@@ -21,6 +21,7 @@
 
 #include "metal/CommandGraph.hpp"
 #include "ops/AneFfn.hpp"
+#include "ops/BlockIndexer.hpp"
 #include "ops/Linear.hpp"
 #include "ops/PagedAttention.hpp"
 #include "ops/PagedKv.hpp"
@@ -249,6 +250,13 @@ StateAdmission admitIdleLane(const QwenStateStorage &states, uint32_t lanes,
   return {{}, StateFailure::ConcurrencyLimit};
 }
 
+// `head` without its LoRA update (Impl::draftHead).
+ops::Projection withoutLora(const ops::Projection &head) {
+  ops::Projection result = head;
+  result.lora = {};
+  return result;
+}
+
 // A prefill arena's linear scratch. Prefill plans read plain bf16 rows; the
 // int8 prefill tile quantizes them into the table and sums.
 ops::LinearScratch prefillScratch(const PrefillArena &arena) {
@@ -256,7 +264,9 @@ ops::LinearScratch prefillScratch(const PrefillArena &arena) {
           .sums = arena.get(PrefillTensor::LinearSums),
           .partials = arena.get(PrefillTensor::LinearPartials),
           .counters = arena.get(PrefillTensor::LinearCounters),
-          .rotated = arena.get(PrefillTensor::LinearRotated)};
+          .rotated = arena.get(PrefillTensor::LinearRotated),
+          .loraDown = arena.get(PrefillTensor::LinearLoraDown),
+          .loraRows = arena.get(PrefillTensor::LinearLoraRows)};
 }
 
 // A prefill arena's tensors as the draft's context prefill of chunk `chunk`
@@ -375,10 +385,17 @@ struct Runtime::Impl {
     // While the request thinks under a budget (ModelRequest::thinkingBudget),
     // that budget with the thinking tokens it may still select and, once
     // they ran out, the tokens of its end it selected; none once thinking
-    // ended.
+    // ended. A budget whose model opens its thinking itself
+    // (ThinkingBudget::start) is open from a block's opening to its close,
+    // and while it waits for the block its output begins with, holds the
+    // opening's tokens the output selected; one whose model opens its
+    // thinking again after text (RequestThinkingReturns) stays for the whole
+    // output.
     struct Thinking final {
       ThinkingBudget budget;
       uint32_t endSelected = 0;
+      bool open = true;
+      uint32_t startSelected = 0;
     };
     std::optional<Thinking> thinking;
     // A constrained request's final prompt row, held from its prompt's end
@@ -463,6 +480,17 @@ struct Runtime::Impl {
     std::vector<float> chances;
   };
 
+  // Two disjoint views in idle prefill workspace alternate: a rejected
+  // speculative path must never touch the last committed page.
+  struct ReplyDraft final : StateReservation {
+    uint64_t requestId = 0;
+    uint32_t slot = 0;
+    GdnParityBuffers cell;
+    MetalBuffer window;
+    QwenLogicalLengths lengths;
+  };
+  std::shared_ptr<ReplyDraft> replyDraft;
+
   struct DecodeLaneResult final {
     Request *request = nullptr;
     uint32_t retained = 0;
@@ -487,6 +515,7 @@ struct Runtime::Impl {
     // The state its item captures (prepareDecodeCapture), sealed with these
     // lengths when the lane retains the rows before its boundary.
     QwenStateReservation *capture = nullptr;
+    std::shared_ptr<ReplyDraft> draft;
     QwenLogicalLengths captureLengths;
     // Why the lane's selection is unusable (invalidSelection), found before
     // any lane commits.
@@ -561,7 +590,7 @@ struct Runtime::Impl {
   ModelTelemetry counters;
   // Each place that builds a step's command graph; graphs from one site
   // share a shape.
-  enum class GraphSite : uint8_t { Prefill, DecodeDraft, DecodeTarget, VerifyForward, VerifyCommit, Count };
+  enum class GraphSite : uint8_t { Prefill, DecodeDraft, DecodeTarget, DecodeAhead, VerifyForward, VerifyCommit, Count };
   // The dispatch count of the last graph each site built. The next graph at
   // a site reserves that many, so a steady shape never regrows its dispatch
   // list, which would move every dispatch's inline bindings.
@@ -575,6 +604,11 @@ struct Runtime::Impl {
   }
   ops::Sampling sampling;
   std::unique_ptr<QwenTarget> targetModel;
+  // The vocabulary head the draft runs where the target's has a LoRA update:
+  // the target's without it, as the draft runs without the adapter (its
+  // layers have no modules an adapter names). Unused without an update,
+  // where the draft runs the target's head itself.
+  ops::Projection draftHead;
   DFlashDraft draftModel;
   // The acceptance model and costs a decode cycle's rows follow
   // (--verify-rows auto): its step's rows, by the costs the start measures
@@ -738,6 +772,25 @@ struct Runtime::Impl {
     float floor = 0.0F;
   };
   std::optional<ForcedStep> forcedStep;
+  // The draft step a decode cycle's tail runs for the next cycle of its lanes
+  // (Runtime::decodeAsync): the backend submission the tail follows, its
+  // lanes' requests and state lanes, and, once the cycle's results are in
+  // (deriveDraftAhead), each lane's next position and anchor as the tail
+  // derives them from what the verify left.
+  struct DraftAhead final {
+    uint64_t follows = 0;
+    uint32_t width = 0;
+    std::array<uint64_t, kLaneCount> requests{};
+    std::array<uint32_t, kLaneCount> stateLanes{};
+    std::array<uint64_t, kLaneCount> positions{};
+    std::array<uint32_t, kLaneCount> anchors{};
+    bool derived = false;
+  };
+  std::optional<DraftAhead> draftAhead;
+  // Whether a decode cycle runs its draft layers and writes their inputs
+  // itself, or continues the last cycle's tail, which ran them and wrote
+  // what they read (continuesDraftAhead).
+  enum class DraftLayers : uint8_t { Run, RanAhead };
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
   // Whether a streamed-expert target's cycles plan a draft's block a lane
   // (RuntimeInstrumentation::planBlocks).
@@ -772,7 +825,8 @@ struct Runtime::Impl {
       : backend(value.backend),
         model(value.model),
         geometry(RuntimeGeometry::from(value.model, value.kvPages.layout().format, value.stateStorage.layout().target,
-                                       StreamedParts::loaded(value.model, value.blockCache != nullptr), value.lanes)),
+                                       StreamedParts::loaded(value.model, value.blockCache != nullptr), value.lanes,
+                                       value.shardedSelection)),
         operators(value.operators),
         kvPages(value.kvPages),
         states(value.stateStorage),
@@ -783,8 +837,11 @@ struct Runtime::Impl {
                                                 geometry.prefillChunks);
                         },
                         value.model.target)),
-        draftModel(value.model.draft, value.backend, operators, targetModel->vocabularyProjection(),
-                   geometry.target.draftVocabulary, geometry.target.logitFinish(), geometry.target.stopTokens),
+        draftHead(withoutLora(targetModel->vocabularyProjection())),
+        draftModel(value.model.draft, value.backend, operators,
+                   targetModel->vocabularyProjection().lora ? draftHead : targetModel->vocabularyProjection(),
+                   geometry.target.draftVocabulary, geometry.target.logitFinish(), geometry.target.stopTokens,
+                   geometry.target.narrowDraftVocabulary),
         aneFfn(value.aneFfn), blockCache(value.blockCache), historyStream(value.historyStream),
         limits(splash::model::commandLimits(geometry, aneFfn ? aneFfn->minimumRows() : 0)) {
     if (states.layout() != model.stateLayout(states.layout().target.format, states.layout().target.cachedCodes) ||
@@ -819,7 +876,8 @@ struct Runtime::Impl {
     const ops::DecodeRowKernels rowKernels = std::visit([](const auto &layout) {
       return ops::DecodeRowKernels{.messageGates = layout.messageGates(),
                                    .blockResidualMixes = layout.blockResidualMixes(),
-                                   .relativeAttention = !layout.relativeAttention().empty()};
+                                   .relativeAttention = !layout.relativeAttention().empty(),
+                                   .hyperNorms = layout.hyperConnected()};
     }, geometry.layout);
     for (uint32_t lanes = 1; lanes <= kLaneCount; ++lanes)
       stepClasses[lanes - 1] = operators.decodeRowClasses(mostStepRows, moe, rowKernels, lanes);
@@ -832,7 +890,8 @@ struct Runtime::Impl {
           return std::vector<ops::RelativeAttentionVariant>(variants.begin(), variants.end());
         },
         geometry.layout);
-    prefillClasses = operators.prefillRowClasses(moe, relativeAttention, geometry.target.kvLayout);
+    prefillClasses = operators.prefillRowClasses(moe, relativeAttention, geometry.target.kvLayout,
+                                                 geometry.target.hyperConnected());
     if (value.verifyRows == VerifyRows::Auto) {
       verifyBudget.emplace();
       if (model.expertStore()) {
@@ -879,9 +938,9 @@ struct Runtime::Impl {
   // Warmup selects greedily, so the first sampled, penalized or constrained
   // request would compile the policy's kernels inside its TTFT and stall the
   // engine meanwhile; compile them now. A sampled, penalized and constrained
-  // lane whose thinking budget ran out and a greedy one reach every kernel
-  // the first-token and verify selections and the drafts they verify
-  // dispatch.
+  // lane whose thinking budget ran out and that excludes a token, and a
+  // greedy one, reach every kernel the first-token and verify selections and
+  // the drafts they verify dispatch.
   void preparePolicyPipelines() const {
     const std::array<uint32_t, 1> end{};
     const ops::SamplingPolicy sampled{
@@ -891,7 +950,8 @@ struct Runtime::Impl {
         .constrained = true,
         .penalties = {1.1F, 0.5F, 0.5F},
         .minP = 0.05F,
-        .thinkingCutoff = ops::ThinkingCutoff{.end = end}};
+        .thinkingCutoff = ops::ThinkingCutoff{.end = end},
+        .excludedToken = 0};
     const std::array<ops::SamplingPolicy, 2> policies{sampled, {}};
     const std::array<uint32_t, 2> stateLanes{0, 1};
     // Both policies in one command of two lanes, or one after the other on a
@@ -1055,6 +1115,8 @@ struct Runtime::Impl {
   // A resident request returns its lane's buffers to the pool, and its
   // floor of the hot block cache.
   void releaseLane(Request &entry) {
+    if (replyDraft && replyDraft->requestId == entry.id)
+      replyDraft.reset();
     if (entry.resultInvalid)
       states.clearDraftRings(entry.stateLane);
     states.releaseLane(entry.stateLane, entry.id);
@@ -1177,6 +1239,9 @@ struct Runtime::Impl {
         staged.push_back({span, nullptr});
         continue;
       }
+      // The engine refuses such a request before it starts (Engine::admit).
+      if (span.pixelsOmitted)
+        throw std::logic_error("an image without its pixels lies past the restored prefix");
       // New rows enter the registry now, so a repeated placement shares
       // them; they have no buffers until the admission allocates them.
       std::shared_ptr<ImageRows> rows = findRows(span);
@@ -1214,7 +1279,7 @@ struct Runtime::Impl {
           rows.embeddings = backend.allocateBuffer(
               embeddingBytes(span), BufferStorage::Private, "image embeddings");
         }
-        pixels += pixelBytes(span);
+        pixels += span.carriedPixelBytes(model.descriptor.vision.patchSize);
       }
     };
     StateAdmission admission = laneAdmission(
@@ -1553,32 +1618,43 @@ struct Runtime::Impl {
   // thinking tokens left, its row n starts the budget's end, and once none
   // are left, its row 0 goes on with the end's tokens not yet selected; an
   // end that waits (thinkingEndWaits) starts at the first of those rows
-  // whose mask admits it.
+  // whose mask admits it. Outside a block of a model that opens its
+  // thinking itself, nothing is cut, and once no thinking token is left, no
+  // row selects the opening's last token.
   static ops::SamplingPolicy samplingPolicy(const Request &entry) noexcept {
     std::optional<ops::ThinkingCutoff> cutoff;
+    uint32_t excludedToken = SPLASH_NO_TOKEN;
     if (entry.thinking) {
       const ThinkingBudget &budget = entry.thinking->budget;
-      cutoff = ops::ThinkingCutoff{
-          budget.tokens,
-          std::span(budget.end).subspan(entry.thinking->endSelected),
-          budget.alsoEnds, thinkingEndWaits(entry)};
+      if (entry.thinking->open)
+        cutoff = ops::ThinkingCutoff{
+            budget.tokens,
+            std::span(budget.end).subspan(entry.thinking->endSelected),
+            budget.alsoEnds, thinkingEndWaits(entry)};
+      else if (!budget.tokens)
+        excludedToken = budget.start.back();
     }
     return {entry.sampling.topK, entry.sampling.temperature,
             entry.sampling.topP, entry.constraint == ConstraintMode::TokenMask,
             (entry.flags & RequestIgnoreEndOfSequence) != 0 || thinksStrictly(entry),
-            samplingPenalties(entry), entry.sampling.minP, cutoff};
+            samplingPenalties(entry), entry.sampling.minP, cutoff, excludedToken};
   }
 
   // A strictly thinking request selects no stop token while its thinking is
   // open (RequestStrictThinking), and its acceptance retains no row past a
-  // token that ends it (thinkingEnds).
+  // token that ends it (thinkingEnds). So does a request whose model opens
+  // its thinking itself, which retains none past the opening's last token
+  // either, so that each of its cycles starts in or out of a block, as its
+  // cutoff and its excluded token (samplingPolicy) read it.
   static bool thinksStrictly(const Request &entry) noexcept {
-    return (entry.flags & RequestStrictThinking) != 0 && entry.thinking.has_value();
+    return (entry.flags & RequestStrictThinking) != 0 && entry.thinking && entry.thinking->open;
   }
   static ops::ThinkingEnds thinkingEnds(const Request &entry) noexcept {
-    if (!thinksStrictly(entry))
+    if (!entry.thinking || (entry.thinking->budget.start.empty() && !thinksStrictly(entry)))
       return {};
     const ThinkingBudget &budget = entry.thinking->budget;
+    if (!entry.thinking->open)
+      return {budget.start.back(), SPLASH_NO_TOKEN};
     return {budget.end.back(), budget.alsoEnds};
   }
 
@@ -1651,7 +1727,14 @@ struct Runtime::Impl {
   // thinking budget until one ends thinking, and once the budget ran out,
   // it is the end's next token, or while the end waits (thinkingEndWaits),
   // a thinking token past the budget; the cutoff (samplingPolicy) never lets
-  // thinking run past it otherwise.
+  // thinking run past it otherwise. A budget whose model opens its thinking
+  // itself counts the tokens inside its block alone: it opens where the
+  // output begins with the opening and ends with the block, and an output
+  // that begins otherwise does not think under it. Where the model opens its
+  // thinking again after text, a block opens wherever the output selects
+  // the opening's last token and closes where thinking ends, either the
+  // last token of its selections (thinkingEnds), and leaves the thinking
+  // tokens it did not spend to the next.
   void commitSelected(Request &entry, std::span<const uint32_t> tokens) {
     if (tokens.empty())
       throw std::logic_error("no selected token to commit");
@@ -1660,15 +1743,29 @@ struct Runtime::Impl {
     for (const uint32_t token : tokens) {
       if (!entry.thinking)
         break;
-      ThinkingBudget &budget = entry.thinking->budget;
-      if (token == budget.end.back() || token == budget.alsoEnds)
+      Request::Thinking &thinking = *entry.thinking;
+      ThinkingBudget &budget = thinking.budget;
+      const bool returns = (entry.flags & RequestThinkingReturns) != 0;
+      if (!thinking.open && returns) {
+        thinking.open = token == budget.start.back();
+      } else if (!thinking.open && token == budget.start[thinking.startSelected]) {
+        thinking.open = ++thinking.startSelected == budget.start.size();
+      } else if (!thinking.open) {
         entry.thinking.reset();
-      else if (budget.tokens)
+      } else if (token == budget.end.back() || token == budget.alsoEnds) {
+        if (returns) {
+          thinking.open = false;
+          thinking.endSelected = 0;
+        } else {
+          entry.thinking.reset();
+        }
+      } else if (budget.tokens) {
         --budget.tokens;
-      else if (token == budget.end[entry.thinking->endSelected])
-        ++entry.thinking->endSelected;
-      else if (!thinkingEndWaits(entry))
+      } else if (token == budget.end[thinking.endSelected]) {
+        ++thinking.endSelected;
+      } else if (!thinkingEndWaits(entry)) {
         throw std::logic_error("thinking went past its budget");
+      }
     }
     // The previous anchor and every selection before the new one are now
     // read (Request::tokens); its lookup index, which holds the previous
@@ -2184,7 +2281,7 @@ struct Runtime::Impl {
     for (uint32_t lane = 0; lane < entries.size(); ++lane) {
       QwenTargetRequest request = targetRequest(*entries[lane]);
       request.tokens = tokens;
-      targetModel->prepareVerifyLane(lane, history, request);
+      targetModel->prepareVerifyLane(lane, history, request, {});
       items[lane] = {.requestId = entries[lane]->id, .logicalPosition = history, .pageTable = pages};
     }
     for (const ops::StepRows &step : preparedSteps(static_cast<uint32_t>(entries.size()))) {
@@ -2224,30 +2321,32 @@ struct Runtime::Impl {
   // (encodeTargetDecodeForward). The lanes' inputs are written for them; the
   // next decode writes its own.
   void prepareDecodeSteps(std::span<Request *const> entries, std::span<const ModelBatchItem> items, bool ownTapes) {
+    // It writes the lanes' inputs, which a tail may read.
+    dropDraftAhead();
     const auto width = static_cast<uint32_t>(entries.size());
     std::array<uint64_t, kLaneCount> positions{};
     std::array<uint32_t, kLaneCount> depths{}, retained{};
     std::array<LaneProposals, kLaneCount> proposals{};
     for (uint32_t lane = 0; lane < width; ++lane) {
       Request &entry = *entries[lane];
-      prepareDecodeLane(entry, items[lane], lane);
+      prepareDecodeLane(entry, items[lane], lane, {}, DraftLayers::Run);
       depths[lane] = kDecodeRows - 1;
       proposals[lane] = proposeChain(entry, lane, samplingPolicy(entry), depths[lane]);
       positions[lane] = items[lane].logicalPosition;
+    }
+    {
+      CommandGraph tail;
+      tail.prepareAlternates();
+      encodeDraftAhead(tail, entries, std::span(positions).first(width));
+      backend.preparePipelines(tail.dispatches());
     }
     for (const ops::StepRows &step : preparedSteps(width)) {
       // Never run: their ops add their plans' alternates too.
       CommandGraph draft, target;
       draft.prepareAlternates();
       target.prepareAlternates();
-      addRopeTables(draft, {}, 0, decodeArena->batchSlice(DecodeTensor::DraftPositions, width), width * kDecodeRows,
-                    {}, {}, decodeArena->batchSlice(DecodeTensor::DraftRopeCos, width),
-                    decodeArena->batchSlice(DecodeTensor::DraftRopeSin, width));
-      targetModel->addDraftEmbedding(draft, decodeArena->batchSlice(DecodeTensor::DraftInputTokens, width),
-                                     decodeArena->batchSlice(DecodeTensor::DraftHidden0, width), width * kDraftRows);
-      draftModel.addMaskRows(draft, decodeArena->batchSlice(DecodeTensor::DraftHidden0, width), width);
       encodeDraftBatchGraph(draft, entries, std::span(positions).first(width), std::span(depths).first(width),
-                            std::span(proposals).first(width), step, 0.0F);
+                            std::span(proposals).first(width), step, 0.0F, DraftLayers::Run);
       backend.preparePipelines(draft.dispatches());
       for (uint32_t lane = 0; lane < width; ++lane)
         retained[lane] = std::min({entries[lane]->maxNewTokens - entries[lane]->generatedTokens, step.laneCap,
@@ -2549,11 +2648,13 @@ struct Runtime::Impl {
   // Writes a lane's inputs that the CPU makes: the anchor at row 0 of the
   // lane's draft input rows (whose other rows the draft's block fills with
   // mask tokens), the draft's RoPE positions of its rows, and the target's
-  // own inputs of its verify rows (QwenTarget::prepareVerifyLane). The
-  // verify's tokens, the anchor's among them, and its RoPE rows follow the
-  // layout the cycle's selector writes (encodeBatchVerifyInput).
+  // own inputs of its verify rows (QwenTarget::prepareVerifyLane), given
+  // `path`, the tokens of its verify path the CPU knows (its anchor first; a
+  // warmup's none). The verify's tokens, the anchor's among them, and its
+  // RoPE rows follow the layout the cycle's selector writes
+  // (encodeBatchVerifyInput).
   void prepareDecodeLane(Request &entry, const ModelBatchItem &item,
-                         uint32_t lane) {
+                         uint32_t lane, std::span<const uint32_t> path, DraftLayers layers) {
     if (!entry.resident || !entry.promptComplete || !entry.pendingToken) {
       throw std::logic_error("decode request is not ready");
     }
@@ -2568,13 +2669,17 @@ struct Runtime::Impl {
     if (entry.tokens.size() != item.logicalPosition)
       throw std::logic_error("decode token history is not exact");
     static_cast<void>(synchronizedTables(entry, item));
+    targetModel->prepareVerifyLane(lane, item.logicalPosition, targetRequest(entry), path);
+    // A cycle whose draft layers ran ahead (Runtime::decodeAsync) has its
+    // draft's inputs from that tail, which may still read them.
+    if (layers == DraftLayers::RanAhead)
+      return;
     auto *draftInput = contents<uint32_t>(
         decodeArena->get(lane, DecodeTensor::DraftInputTokens),
         "draft input tokens");
     draftInput[0] = *entry.pendingToken;
     std::fill(draftInput + 1, draftInput + kDraftRows,
               geometry.target.maskToken);
-    targetModel->prepareVerifyLane(lane, item.logicalPosition, targetRequest(entry));
 
     // The draft's RoPE rows are its verify block's positions, kDecodeRows a
     // lane, the draft's rows the first: the draft is a text model over
@@ -2617,7 +2722,9 @@ struct Runtime::Impl {
       return;
     const StateCapture &capture = item.stateCaptures.front();
     auto *reservation = dynamic_cast<QwenStateReservation *>(capture.reservation.get());
-    if (item.stateCaptures.size() > 1 || !reservation || !capturesInDecode() ||
+    auto draft = std::dynamic_pointer_cast<ReplyDraft>(capture.reservation);
+    if (item.stateCaptures.size() > 1 || (!reservation && (!draft || draft->requestId != entry.id)) ||
+        !capturesInDecode() ||
         capture.tokens <= item.logicalPosition ||
         capture.tokens > item.logicalPosition + std::min(ExecutionLimits::targetVerifyRows,
                                                          entry.maxNewTokens - entry.generatedTokens))
@@ -2628,8 +2735,15 @@ struct Runtime::Impl {
         advanceDraftContext(states.metadata(entry.stateLane).lengths, capture.tokens,
                             item.logicalPosition, capture.tokens, false, true);
     states.validateLengths(laneResult.captureLengths, true);
-    states.copyWindow(entry.stateLane, *reservation);
-    laneResult.capture = reservation;
+    if (draft) {
+      const auto &source = states.window(entry.stateLane);
+      std::memcpy(contents<uint8_t>(draft->window, "reply window"), contents<uint8_t>(source, "draft window"),
+                  source.sizeBytes());
+      laneResult.draft = std::move(draft);
+    } else {
+      states.copyWindow(entry.stateLane, *reservation);
+      laneResult.capture = reservation;
+    }
   }
 
   // Batch lanes beyond the active width replay the last active request so
@@ -2693,26 +2807,13 @@ struct Runtime::Impl {
   }
 #endif
 
-  void encodeDraftBatchGraph(CommandGraph &graph,
-                             std::span<Request *const> entries,
-                             std::span<const uint64_t> logicalPositions,
-                             std::span<const uint32_t> depths,
-                             std::span<const LaneProposals> proposals,
-                             const ops::StepRows &step, float floor) {
-    if (entries.empty() || entries.size() > kLaneCount ||
-        entries.size() != logicalPositions.size() ||
-        entries.size() != depths.size() || entries.size() != proposals.size()) {
-      throw std::invalid_argument("invalid draft decode batch");
-    }
-    const uint32_t lanes = static_cast<uint32_t>(entries.size());
-    const uint32_t storage = draftStorageLanes(lanes);
+  // The draft step's buffers of `lanes` lanes: the decode arena's batch slices
+  // of a draft step of that many (draftStorageLanes), and the lanes' rings.
+  DFlashDecodeBuffers draftDecodeBuffers(std::span<Request *const> entries) const {
+    const uint32_t storage = draftStorageLanes(static_cast<uint32_t>(entries.size()));
     auto d = [&](DecodeTensor tensor) {
       return decodeArena->batchSlice(tensor, storage);
     };
-    std::array<uint32_t, kLaneCount> cacheLengths{};
-    for (uint32_t lane = 0; lane < lanes; ++lane)
-      cacheLengths[lane] = static_cast<uint32_t>(logicalPositions[lane]);
-
     DFlashDecodeBuffers buffers;
     buffers.linearScratch = decodeArena->linearScratch();
     for (uint32_t hidden = 0; hidden < buffers.hidden.size(); ++hidden) {
@@ -2736,6 +2837,47 @@ struct Runtime::Impl {
     buffers.ropeSin = d(DecodeTensor::DraftRopeSin);
     buffers.gateScratch = decodeArena->gateScratch();
     bindDraftRings(entries, buffers.persistentKeys, buffers.persistentValues);
+    return buffers;
+  }
+
+  // The draft's inputs of `lanes` lanes from the rows the host
+  // (prepareDecodeLane) or a tail (ops::DraftAttention::addAhead) wrote: the
+  // RoPE tables of its positions, the draft's rows alone (the target's follow
+  // the layout the cycle's selector writes: encodeBatchVerifyInput), the
+  // embedding of its input tokens and the mask rows its block fills.
+  void encodeDraftInputs(CommandGraph &graph, uint32_t lanes) const {
+    addRopeTables(graph, {}, 0, decodeArena->batchSlice(DecodeTensor::DraftPositions, lanes), lanes * kDecodeRows, {},
+                  {}, decodeArena->batchSlice(DecodeTensor::DraftRopeCos, lanes),
+                  decodeArena->batchSlice(DecodeTensor::DraftRopeSin, lanes));
+    targetModel->addDraftEmbedding(graph, decodeArena->batchSlice(DecodeTensor::DraftInputTokens, lanes),
+                                   decodeArena->batchSlice(DecodeTensor::DraftHidden0, lanes), lanes * kDraftRows);
+    draftModel.addMaskRows(graph, decodeArena->batchSlice(DecodeTensor::DraftHidden0, lanes), lanes);
+  }
+
+  // The draft step of a decode cycle: its inputs and its layers, over the
+  // cache lengths it writes for their attention, unless they ran ahead in
+  // the last cycle's tail (encodeDraftAhead), then its head and its
+  // proposals.
+  void encodeDraftBatchGraph(CommandGraph &graph,
+                             std::span<Request *const> entries,
+                             std::span<const uint64_t> logicalPositions,
+                             std::span<const uint32_t> depths,
+                             std::span<const LaneProposals> proposals,
+                             const ops::StepRows &step, float floor, DraftLayers layers) {
+    if (entries.empty() || entries.size() > kLaneCount ||
+        entries.size() != logicalPositions.size() ||
+        entries.size() != depths.size() || entries.size() != proposals.size()) {
+      throw std::invalid_argument("invalid draft decode batch");
+    }
+    const uint32_t lanes = static_cast<uint32_t>(entries.size());
+    const uint32_t storage = draftStorageLanes(lanes);
+    auto d = [&](DecodeTensor tensor) {
+      return decodeArena->batchSlice(tensor, storage);
+    };
+    std::array<uint32_t, kLaneCount> cacheLengths{};
+    for (uint32_t lane = 0; lane < lanes; ++lane)
+      cacheLengths[lane] = static_cast<uint32_t>(logicalPositions[lane]);
+    const DFlashDecodeBuffers buffers = draftDecodeBuffers(entries);
     std::array<ops::DraftTreeLane, kLaneCount> trees{};
     std::array<std::span<const uint32_t>, kLaneCount> tokens{};
     for (uint32_t lane = 0; lane < lanes; ++lane) {
@@ -2775,7 +2917,14 @@ struct Runtime::Impl {
     }
     const DFlashDraftStep draft = draftModel.step(std::span(cacheLengths).first(lanes),
                                                   std::span(tokens).first(lanes), std::span(trees).first(lanes));
-    draftModel.addDecode(graph, std::move(buffers), draft);
+    if (layers == DraftLayers::Run) {
+      encodeDraftInputs(graph, lanes);
+      const MetalBuffer lengths = decodeArena->get(0, DecodeTensor::DraftAttentionLengths);
+      ops::DraftAttention::writeLengths(lengths, draft.cacheLengths,
+                                        operators.draftAttention(geometry.draft.attentionShape(), lanes));
+      draftModel.addLayers(graph, buffers, lanes, lengths);
+    }
+    draftModel.addHead(graph, buffers, draft);
     const ops::DraftSelectorBuffers selection{
         d(DecodeTensor::Logits),          d(DecodeTensor::TopPartialIds),   d(DecodeTensor::TopPartialValues),
         d(DecodeTensor::Candidates),      d(DecodeTensor::Unary),           d(DecodeTensor::SelectorHidden),
@@ -2786,6 +2935,89 @@ struct Runtime::Impl {
         d(DecodeTensor::VerifySources)};
     draftModel.addSelection(graph, selection, draft);
     ops::DraftSelector::addVerifyRows(graph, selection, step, floor);
+  }
+
+  // A decode cycle's tail (MetalBackend::submitCommandPartsAsync): the draft
+  // layers of the next cycle of `entries`' lanes, which the GPU runs while
+  // the host takes this cycle's results and plans the next. Its inputs come
+  // from what this cycle's verify leaves (ops::DraftAttention::addAhead):
+  // each lane's anchor, the last token it retains, and its next position,
+  // `positions[lane]` plus the rows it retains, as the next cycle's own
+  // inputs would be (prepareDecodeLane). The next cycle continues it only
+  // where the results bear that out (continuesDraftAhead); the head and the
+  // proposals, which read the lanes' tokens and plans, stay with that cycle.
+  void encodeDraftAhead(CommandGraph &graph, std::span<Request *const> entries,
+                        std::span<const uint64_t> positions) {
+    const auto lanes = static_cast<uint32_t>(entries.size());
+    std::array<uint32_t, kLaneCount> starts{};
+    for (uint32_t lane = 0; lane < lanes; ++lane)
+      starts[lane] = static_cast<uint32_t>(positions[lane]);
+    const MetalBuffer lengths = decodeArena->get(0, DecodeTensor::DraftAttentionLengths);
+    ops::DraftAttention::addAhead(
+        graph, decodeArena->batchSlice(DecodeTensor::RetainedCount, lanes),
+        decodeArena->batchSlice(DecodeTensor::LaneLayout, lanes), decodeArena->all(DecodeTensor::OutputTokens),
+        decodeArena->batchSlice(DecodeTensor::DraftInputTokens, lanes),
+        decodeArena->batchSlice(DecodeTensor::DraftPositions, lanes), lengths, std::span(starts).first(lanes),
+        geometry.target.maskToken, operators.draftAttention(geometry.draft.attentionShape(), lanes));
+    encodeDraftInputs(graph, lanes);
+    draftModel.addLayers(graph, draftDecodeBuffers(entries), lanes, lengths);
+  }
+
+  // Each lane's next position and anchor as the tail of the cycle whose
+  // results `lanes` hold derives them (encodeDraftAhead), from the counts and
+  // tokens the verify left, before the host acts on them.
+  void deriveDraftAhead(std::span<const DecodeLaneResult> lanes, std::span<const ModelBatchItem> items) {
+    if (!draftAhead || draftAhead->derived)
+      return;
+    if (draftAhead->width != items.size()) {
+      draftAhead.reset();
+      return;
+    }
+    for (uint32_t lane = 0; lane < items.size(); ++lane) {
+      const DecodeLaneResult &result = lanes[lane];
+      if (draftAhead->requests[lane] != items[lane].requestId || !result.retained ||
+          result.retained > kDecodeRows) {
+        draftAhead.reset();
+        return;
+      }
+      draftAhead->positions[lane] = items[lane].logicalPosition + result.retained;
+      draftAhead->anchors[lane] = retainedTokens(result)[result.retained - 1];
+    }
+    draftAhead->derived = true;
+  }
+
+  // Whether a decode cycle of `items` continues the last cycle's tail: the
+  // same lanes in the same state lanes, each at the position and anchor the
+  // tail derived, of a request it drafts as it would (no constrained lane,
+  // none rebuilding its rings), and no command since. Either way the tail is
+  // the last's to continue.
+  bool continuesDraftAhead(std::span<const ModelBatchItem> items) {
+    const std::optional<DraftAhead> ahead = std::exchange(draftAhead, std::nullopt);
+#ifdef SPLASH_RUNTIME_INSTRUMENTATION
+    if (plainRows)
+      return false;
+#endif
+    if (!ahead || !ahead->derived || ahead->width != items.size() || backend.tailFollows() != ahead->follows)
+      return false;
+    for (uint32_t lane = 0; lane < items.size(); ++lane) {
+      const auto found = requests.find(items[lane].requestId);
+      if (found == requests.end())
+        return false;
+      const Request &entry = found->second;
+      if (ahead->requests[lane] != entry.id || ahead->stateLanes[lane] != entry.stateLane || !entry.resident ||
+          items[lane].logicalPosition != ahead->positions[lane] || !entry.pendingToken ||
+          *entry.pendingToken != ahead->anchors[lane] || entry.constraint == ConstraintMode::TokenMask ||
+          entry.draftRebuild)
+        return false;
+    }
+    return true;
+  }
+
+  // Forgets the last cycle's tail and waits for it, before the host writes
+  // what it reads.
+  void dropDraftAhead() {
+    draftAhead.reset();
+    backend.settleTail();
   }
 
   // A lane's proposals of a cycle beside its draft's: its host chain of at
@@ -3147,8 +3379,10 @@ struct Runtime::Impl {
         const uint32_t rows = static_cast<uint32_t>(capture.tokens - items[lane].logicalPosition);
         if (rows > maximumRetained[lane])
           continue;
-        const QwenCachedBuffers &state = static_cast<QwenStateReservation &>(*capture.reservation).buffers();
-        encodeCapture(graph, lane, entries[lane]->stateLane, state.gdn->buffers(), state.window->buffer(), rows,
+        const auto *draft = dynamic_cast<const ReplyDraft *>(capture.reservation.get());
+        const auto *state = draft ? nullptr : &static_cast<QwenStateReservation &>(*capture.reservation).buffers();
+        encodeCapture(graph, lane, entries[lane]->stateLane, draft ? draft->cell : state->gdn->buffers(),
+                      draft ? draft->window : state->window->buffer(), rows,
                       static_cast<uint32_t>(items[lane].logicalPosition), step);
       }
     }
@@ -3289,6 +3523,7 @@ struct Runtime::Impl {
       laneResult.failure = invalidSelection({retainedTokens(laneResult), laneResult.retained}, laneResult.rows.first,
                                             laneResult.retainedRows);
     }
+    deriveDraftAhead(lanes.first(items.size()), items);
     // A cycle whose every lane commits teaches the verify budget its lanes'
     // labels and its cost, and the lookup rates what it verified of its
     // lanes' lookup chains, but a constrained lane's: its masks reject the
@@ -3410,8 +3645,16 @@ struct Runtime::Impl {
       ModelStepResult &result = results.back();
       if (entry.generatedTokens < entry.maxNewTokens)
         emitTerminalAnchor(entry, result);
-      if (laneResult.capture && laneResult.captureLengths.targetTokens <= nextLength)
-        result.capturedStates.push_back(states.seal(*laneResult.capture, laneResult.captureLengths));
+      if (laneResult.captureLengths.targetTokens <= nextLength) {
+        if (laneResult.capture) {
+          result.capturedStates.push_back(states.seal(*laneResult.capture, laneResult.captureLengths));
+          if (replyDraft && replyDraft->requestId == entry.id)
+            replyDraft.reset();
+        } else if (laneResult.draft) {
+          replyDraft = laneResult.draft;
+          replyDraft->lengths = laneResult.captureLengths;
+        }
+      }
     }
 
     counters.lastDecodeGpuSeconds = timing.gpuSeconds;
@@ -3480,6 +3723,7 @@ struct Runtime::Impl {
           items_(items.begin(), items.end()), reads_(std::move(reads)), step_(step),
           count_(std::move(count)), planned_(planned), wake_(std::move(completion)) {
       submit(draft);
+      impl_.targetModel->startVerifyReads();
     }
 
     void advance() override {
@@ -3778,8 +4022,13 @@ StateAdmission Runtime::beginAt(const ModelRequest &request, uint32_t stateLane)
   entry.sampling = request.sampling;
   entry.constraint = request.constraint;
   entry.flags = request.flags;
-  if (request.thinkingBudget)
-    entry.thinking = Impl::Request::Thinking{*request.thinkingBudget};
+  // A prompt that ends with the opening opened the block its output starts
+  // in.
+  if (request.thinkingBudget) {
+    const std::vector<uint32_t> &start = request.thinkingBudget->start;
+    entry.thinking = Impl::Request::Thinking{
+        *request.thinkingBudget, 0, start.empty() || request.prompt.back() == start.back()};
+  }
   entry.scoreTokens.assign(request.scoreTokens.begin(),
                            request.scoreTokens.end());
   std::vector<Impl::ImageState> images;
@@ -3886,6 +4135,7 @@ Runtime::prefillAsync(const BatchPlan &plan,
                       std::function<void()> completion) {
   impl_->requireCommand(plan, items);
   validatePlan(plan, items, WorkKind::Prefill);
+  impl_->replyDraft.reset();
   if (plan.decodeStage != DecodeStage::Regular) {
     throw std::invalid_argument("Qwen prefill cannot resume a mask plan");
   }
@@ -3909,7 +4159,7 @@ Runtime::prefillAsync(const BatchPlan &plan,
   }
   const std::shared_ptr<SpilledKvReads> reads = impl_->prefillReads(items, layers);
   CommandGraph encodes;
-  const auto outputs = impl_->encodePrefillGraph(graph, encodes, items, entries, *reads, layers);
+  auto outputs = impl_->encodePrefillGraph(graph, encodes, items, entries, *reads, layers);
   impl_->recordGraph(Impl::GraphSite::Prefill, graph);
   // A state captured inside the command starts from the lane's context
   // window as the command finds it, whose older rows the command's own rows
@@ -3949,8 +4199,9 @@ Runtime::prefillAsync(const BatchPlan &plan,
         entries[lane]->rngCounter = draws[lane];
       reads->end();
       CommandGraph again, encodes;
-      static_cast<void>(
-          impl->encodePrefillGraph(again, encodes, items, entries, *reads, layers));
+      // A GPU-only rerun can partition the rows differently. Its final
+      // row and capture spans replace the split's along with the values.
+      outputs = impl->encodePrefillGraph(again, encodes, items, entries, *reads, layers);
       const CommandTiming rerun = impl->backend.submitCommandAsync(again.command()).wait();
       timing.gpuSeconds += rerun.gpuSeconds;
       timing.wallSeconds += rerun.wallSeconds;
@@ -4174,8 +4425,17 @@ Runtime::decodeAsync(const BatchPlan &plan,
   const auto planned = AwakeClock::now();
   impl_->requireCommand(plan, items);
   validatePlan(plan, items, WorkKind::Decode);
-  if (plan.decodeStage != DecodeStage::Regular)
+  if (plan.decodeStage != DecodeStage::Regular) {
+    impl_->dropDraftAhead();
     return impl_->submitInitialSelection(items, std::move(completion));
+  }
+  // A cycle that continues the last one's tail finds its draft layers run
+  // (encodeDraftAhead); any other waits for that tail before it writes what
+  // the tail reads.
+  const Impl::DraftLayers layers =
+      impl_->continuesDraftAhead(items) ? Impl::DraftLayers::RanAhead : Impl::DraftLayers::Run;
+  if (layers == Impl::DraftLayers::Run)
+    impl_->backend.settleTail();
 
   const uint32_t width = static_cast<uint32_t>(items.size());
   std::vector<Impl::DecodeLaneResult> lanes(width);
@@ -4269,7 +4529,13 @@ Runtime::decodeAsync(const BatchPlan &plan,
       laneResult.ownSelections = std::min(cutoff->row, ExecutionLimits::targetVerifyRows);
     }
 
-    impl_->prepareDecodeLane(entry, item, lane);
+    // Its verify path's tokens the CPU knows: its anchor, then its host
+    // chain as far as the step's rows may reach along it.
+    std::array<uint32_t, kDecodeRows> path{*entry.pendingToken};
+    const uint32_t chain = std::min({proposals[lane].chain, depths[lane], step.laneCap - 1});
+    std::copy_n(contents<uint32_t>(impl_->decodeArena->get(lane, DecodeTensor::ChainTokens), "chain tokens"), chain,
+                path.begin() + 1);
+    impl_->prepareDecodeLane(entry, item, lane, std::span(path).first(1 + chain), layers);
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
     if (!impl_->plainRows)
 #endif
@@ -4288,17 +4554,8 @@ Runtime::decodeAsync(const BatchPlan &plan,
   } else
 #endif
   {
-    // The draft's RoPE rows alone: the target's follow the layout the cycle's
-    // selector writes (encodeBatchVerifyInput).
-    impl_->addRopeTables(draft, {}, 0, impl_->decodeArena->batchSlice(DecodeTensor::DraftPositions, width),
-                         width * kDecodeRows, {}, {}, impl_->decodeArena->batchSlice(DecodeTensor::DraftRopeCos, width),
-                         impl_->decodeArena->batchSlice(DecodeTensor::DraftRopeSin, width));
-    impl_->targetModel->addDraftEmbedding(draft, impl_->decodeArena->batchSlice(DecodeTensor::DraftInputTokens, width),
-                                         impl_->decodeArena->batchSlice(DecodeTensor::DraftHidden0, width),
-                                         width * kDraftRows);
-    impl_->draftModel.addMaskRows(draft, impl_->decodeArena->batchSlice(DecodeTensor::DraftHidden0, width), width);
     impl_->encodeDraftBatchGraph(draft, entries, {logicalPositions.data(), width}, {depths.data(), width},
-                                 std::span(proposals).first(width), step, choice.floor);
+                                 std::span(proposals).first(width), step, choice.floor, layers);
     impl_->recordGraph(Impl::GraphSite::DecodeDraft, draft);
   }
   std::shared_ptr<SpilledKvReads> reads = impl_->decodeReads(items);
@@ -4325,6 +4582,7 @@ Runtime::decodeAsync(const BatchPlan &plan,
   // rows of the decode arena and nothing a lane keeps.
   CommandGraph target = impl_->newGraph(Impl::GraphSite::DecodeTarget);
   const auto targetPart = [&] {
+    impl_->targetModel->startVerifyReads();
     impl_->encodeBatchVerifyInput(target, step, Impl::anchorPositions(entries, items));
     impl_->encodeBatchEmbedding(target, DecodeTensor::InputTokens,
                                 impl_->decodeArena->lanesRows(TargetTensor::Hidden0, width), width, step.rows);
@@ -4352,7 +4610,28 @@ Runtime::decodeAsync(const BatchPlan &plan,
     return std::make_unique<DeferredMetalTicket>(std::move(command), std::move(finish), std::move(count));
   }
 #endif
-  CommandTicket command = impl_->backend.submitCommandPartsAsync(draft.command(), targetPart, std::move(completion));
+  // Its tail: the next cycle's draft layers, which the GPU runs while the
+  // host takes this cycle's results and plans the next (encodeDraftAhead).
+  // A cycle of the same lanes continues it: on the 48 GB M5 Pro the GPU
+  // otherwise stood 0.25-0.27 ms a cycle between a verify's end and the next
+  // draft's start, and on an M5 Max 0.31-0.34 ms (Qwen4-35B-A3B, one lane).
+  CommandGraph tail = impl_->newGraph(Impl::GraphSite::DecodeAhead);
+  const auto tailPart = [&] {
+    impl_->encodeDraftAhead(tail, entries, std::span(logicalPositions).first(width));
+    impl_->recordGraph(Impl::GraphSite::DecodeAhead, tail);
+    return tail.command();
+  };
+  CommandTicket command =
+      impl_->backend.submitCommandPartsAsync(draft.command(), targetPart, std::move(completion), tailPart,
+                                             layers == Impl::DraftLayers::RanAhead);
+  if (const uint64_t follows = impl_->backend.tailFollows()) {
+    Impl::DraftAhead next{.follows = follows, .width = width};
+    for (uint32_t lane = 0; lane < width; ++lane) {
+      next.requests[lane] = requests[lane]->id;
+      next.stateLanes[lane] = requests[lane]->stateLane;
+    }
+    impl_->draftAhead = next;
+  }
   return std::make_unique<DeferredMetalTicket>(std::move(command), std::move(finish), std::move(count));
 }
 
@@ -4372,6 +4651,43 @@ std::shared_ptr<StateReservation> Runtime::reserveState(uint64_t requestId, uint
 }
 
 bool Runtime::capturesInDecode() const noexcept { return impl_->capturesInDecode(); }
+
+std::shared_ptr<StateReservation> Runtime::borrowReply(uint64_t requestId) {
+  const auto layout = impl_->states.layout();
+  const uint64_t cell = layout.target.cachedCellBytes();
+  if (!cell || cell > layout.target.cellBytes())
+    return {};
+  const uint32_t slot = impl_->replyDraft ? impl_->replyDraft->slot ^ 1 : 0;
+  auto &backend = impl_->backend;
+  const auto space = impl_->prefillArena->borrowTarget(backend, alignUp(layout.cachedBytes()), slot);
+  if (!space)
+    return {};
+  auto draft = std::make_shared<Impl::ReplyDraft>();
+  draft->requestId = requestId;
+  draft->slot = slot;
+  draft->cell = cachedCellBuffers(backend, backend.view(space, 0, cell), layout.target);
+  draft->window = backend.view(space, cell, layout.draft.windowBytes());
+  return draft;
+}
+
+uint32_t Runtime::stagedReply(uint64_t requestId) const noexcept {
+  const auto &draft = impl_->replyDraft;
+  return draft && draft->requestId == requestId ? static_cast<uint32_t>(draft->lengths.targetTokens) : 0;
+}
+
+std::shared_ptr<const CompositeState>
+Runtime::finishReply(uint64_t requestId, const std::function<void(uint64_t)> &fund) {
+  if (!stagedReply(requestId))
+    return {};
+  // The decode ticket has drained, but a speculative next draft may
+  // still read the departing lane's rings.
+  impl_->dropDraftAhead();
+  auto draft = std::exchange(impl_->replyDraft, {});
+  auto &entry = impl_->request(requestId);
+  impl_->releaseLane(entry);
+  entry.resident = false;
+  return impl_->states.saveReply(draft->cell.stateBase, draft->window, draft->lengths, fund);
+}
 
 std::shared_ptr<const CompositeState> Runtime::snapshot(uint64_t requestId) {
   const uint32_t lane = residentLane(requestId);
@@ -5101,18 +5417,23 @@ void withPrefillArena(
 namespace {
 
 // The lane state of a model of `descriptor` in `stateFormat` and the arenas
-// of `geometry`.
+// of its geometry `without` sharded selection's scratch or `with` it, as
+// `sharded`, and the bytes that scratch adds to the arenas without it.
 ModelMemoryPlan memoryPlanOf(const ModelDescriptor &descriptor, ops::GdnStateFormat stateFormat,
-                             const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators) {
+                             const RuntimeGeometry &without, const RuntimeGeometry &with, bool sharded,
+                             const ops::ExecutionPlans &operators) {
   CompositeStateLayout states = descriptor.stateLayout;
   states.target.format = stateFormat;
+  const RuntimeGeometry &geometry = sharded ? with : without;
   const uint64_t tables = decodePageTableBytes(geometry, operators, 1);
   return {states.laneBytes(),
           plannedPrefillBytes(geometry, operators),
           plannedDecodeBytes(geometry, operators),
           geometry.target.lanes,
           tables,
-          decodePageTableBytes(geometry, operators, geometry.target.kvLayout.blockPages()) - tables};
+          decodePageTableBytes(geometry, operators, geometry.target.kvLayout.blockPages()) - tables,
+          geometry.target.shardedSelection,
+          plannedDecodeBytes(with, operators) - plannedDecodeBytes(without, operators)};
 }
 
 } // namespace
@@ -5120,18 +5441,43 @@ ModelMemoryPlan memoryPlanOf(const ModelDescriptor &descriptor, ops::GdnStateFor
 ModelMemoryPlan plannedRuntimeMemory(const LoadedModel &model,
                                      const ops::ExecutionPlans &operators,
                                      kv::Format kvFormat,
-                                     ops::GdnStateFormat stateFormat, StreamedParts parts, uint32_t lanes) {
+                                     ops::GdnStateFormat stateFormat, StreamedParts parts, uint32_t lanes,
+                                     bool shardedSelection) {
   requireCompatibleModel(model);
-  return memoryPlanOf(model.descriptor, stateFormat, RuntimeGeometry::from(model, kvFormat, stateFormat, parts, lanes),
-                      operators);
+  const auto geometry = [&](bool sharded) {
+    return RuntimeGeometry::from(model, kvFormat, stateFormat, parts, lanes, sharded);
+  };
+  return memoryPlanOf(model.descriptor, stateFormat, geometry(false), geometry(true), shardedSelection, operators);
 }
 
 ModelMemoryPlan plannedRuntimeMemory(const ModelDescriptor &descriptor, const QwenTargetGeometry &target,
                                      const ops::ExecutionPlans &operators, kv::Format kvFormat,
-                                     ops::GdnStateFormat stateFormat, StreamedParts parts, uint32_t lanes) {
-  return memoryPlanOf(
-      descriptor, stateFormat,
-      RuntimeGeometry::from(descriptor, descriptor.draft, target, kvFormat, stateFormat, parts, lanes), operators);
+                                     ops::GdnStateFormat stateFormat, StreamedParts parts, uint32_t lanes,
+                                     bool shardedSelection) {
+  const auto geometry = [&](bool sharded) {
+    return RuntimeGeometry::from(descriptor, descriptor.draft, target, kvFormat, stateFormat, parts, lanes, sharded);
+  };
+  return memoryPlanOf(descriptor, stateFormat, geometry(false), geometry(true), shardedSelection, operators);
+}
+
+bool ModelMemoryPlan::holdShardedSelection(uint32_t askedTokens, uint32_t heldTokens) {
+  const bool reaches =
+      ops::BlockIndexer::shardsSelection(askedTokens ? std::min(askedTokens, heldTokens) : heldTokens);
+  if (!shardedSelectionBytes || reaches == shardedSelection)
+    return false;
+  shardedSelection = reaches;
+  if (reaches) {
+    sharedDecodePlannedAllocatedBytes += shardedSelectionBytes;
+    contextCapTokens = std::numeric_limits<uint32_t>::max();
+  } else {
+    sharedDecodePlannedAllocatedBytes -= shardedSelectionBytes;
+    contextCapTokens = ops::BlockIndexer::kShardedSelectBlocks * BLOCK_INDEXER_BLOCK;
+  }
+  return true;
+}
+
+bool ModelMemoryPlan::plannedWithShardedSelection(uint32_t requestedTokens) {
+  return ops::BlockIndexer::shardsSelection(requestedTokens);
 }
 
 std::unique_ptr<RuntimeModel> createRuntime(RuntimeContext context) {

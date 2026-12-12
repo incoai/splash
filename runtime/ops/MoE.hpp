@@ -264,8 +264,10 @@ struct BlockMoeWeights final {
   ExpertChunks chunks = {};
   // A biased selection's bias (MoeShape::selectionBias), F32 [experts].
   metal::MetalBuffer selectionBias = {};
+  // Views of the shared expert for a layer whose adapter updates it.
+  Projection sharedGateProjection = {}, sharedUpProjection = {}, sharedDownProjection = {};
+  bool sharedLora = false;
 };
-
 // The one chunk of a block whose routed segments hold all its `slots`
 // experts, slot e expert e: its floor chunk, of floorSlots = chunkSlots =
 // slots, gate's, up's and down's plane0, plane1Slot() and meta, which
@@ -420,6 +422,11 @@ struct MoeConfig final {
   // (MoeCalibration::narrowRows; selectMoe), at most MOE_NARROW_ROWS, the
   // rows its in-place matmul is compiled for.
   uint32_t narrowRows = MOE_NARROW_ROWS;
+  // A resident block's gate/up and down passes over all its tiles in one
+  // dispatch (moe_expert_gguf_m<rows>_chained), on 8-, 16- or 32-row tiles of
+  // one K partition count for both passes and at most
+  // MOE_CHAINED_MAX_DOWN_COLUMNS down column tiles (selectMoe).
+  bool chainedPasses = false;
   bool operator==(const MoeConfig &) const = default;
 };
 
@@ -528,6 +535,11 @@ struct MoE final {
                          const BlockMoeWeights &weights, const MoePlan &plan);
   static void addResident(metal::CommandGraph &graph, const MoeBuffers &buffers,
                           const BlockMoeWeights &weights, const MoePlan &plan);
+  // Separate steps for callers that supply a computed expert result before combining.
+  static void addExpertOutputs(metal::CommandGraph &graph, const MoeBuffers &buffers,
+                               const BlockMoeWeights &weights, const MoePlan &plan);
+  static void addCombine(metal::CommandGraph &graph, const MoeBuffers &buffers, const MoePlan &plan,
+                         const MoeCombineConvolution *convolution = nullptr);
   static void addRouted(metal::CommandGraph &graph, const MoeBuffers &buffers,
                         const BlockMoeWeights &weights, const MoePlan &plan,
                         const MoeCombineConvolution *convolution = nullptr);

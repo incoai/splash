@@ -68,9 +68,14 @@ enum RequestFlag : uint32_t {
   // unconstrained generation with a thinking budget can carry it (the native
   // protocol's bit 1 is kReturnProgressFlag).
   RequestStrictThinking = 1U << 2,
+  // The model opens its thinking again after text: its thinking budget counts
+  // every block it opens (ThinkingBudget::start). Only a request whose
+  // thinking budget has a start can carry it.
+  RequestThinkingReturns = 1U << 3,
 };
 
-inline constexpr uint32_t kRequestFlagBits = RequestIgnoreEndOfSequence | RequestStrictThinking;
+inline constexpr uint32_t kRequestFlagBits =
+    RequestIgnoreEndOfSequence | RequestStrictThinking | RequestThinkingReturns;
 
 // A request's token selection, its fields in the native request frame's
 // order. The defaults are greedy selection with nothing changing the logits.
@@ -130,11 +135,27 @@ struct SamplingParameters final {
 // admits the end; the target then selects the `end` tokens in order, the
 // last of which closes the block. Thinking also ends where the request
 // selects that close or `alsoEnds` first, such as a tool call's opening that
-// follows thinking directly; no other end token is either.
+// follows thinking directly; no other end token is either. Where `start` is
+// not empty, the model opens its thinking itself with those tokens: a block
+// is open from the output's start where the prompt ends with the last of
+// them, and otherwise opens where the output begins with them all, and the
+// budget ends with it. A model that opens its thinking again after text
+// (RequestThinkingReturns) opens a block wherever the request selects their
+// last, the block's kind, which may follow a name the model gives its
+// message, and `tokens` counts the thinking of every block together. Once
+// none is left and no block is open, the request never selects that token,
+// so the model opens no other block.
 struct ThinkingBudget final {
+  ThinkingBudget() = default;
+  ThinkingBudget(uint32_t tokens, std::vector<uint32_t> end, uint32_t alsoEnds,
+                 std::vector<uint32_t> start = {})
+      : tokens(tokens), end(std::move(end)), alsoEnds(alsoEnds),
+        start(std::move(start)) {}
+
   uint32_t tokens = 0;
   std::vector<uint32_t> end;
   uint32_t alsoEnds = 0;
+  std::vector<uint32_t> start;
 
   // Why the target cannot end thinking with this budget: no end tokens, or
   // one before the last that would end thinking itself. Null when it can.
@@ -170,7 +191,8 @@ struct ModelRequest final {
   const ThinkingBudget *thinkingBudget = nullptr;
   // Prompt tokens the lane takes from a cached state. Images that end at or
   // before it are neither staged nor encoded; their spans still place
-  // rotary positions.
+  // rotary positions. Every image whose pixels the request omits ends there
+  // (Engine::admit).
   uint32_t restoredTokens = 0;
 };
 
@@ -190,6 +212,10 @@ struct ImageSpan final {
   uint64_t digestHi = 0;
   uint32_t contentHeight = 0;
   uint32_t contentWidth = 0;
+  // The request holds none of the image's pixels: the prefix the model
+  // restores must hold the image's rows. The engine asks for the pixels of
+  // such an image past it before the request starts (Engine::awaitsPixels).
+  bool pixelsOmitted = false;
 
   [[nodiscard]] uint32_t end() const noexcept { return offset + tokens; }
   [[nodiscard]] ops::ImageGrid grid() const noexcept {
@@ -198,13 +224,24 @@ struct ImageSpan final {
   [[nodiscard]] uint64_t pixelBytes(uint32_t patchPixels) const noexcept {
     return grid().pixelBytes(patchPixels);
   }
+  // The pixel bytes the request carries for the image.
+  [[nodiscard]] uint64_t carriedPixelBytes(uint32_t patchPixels) const noexcept {
+    return pixelsOmitted ? 0 : pixelBytes(patchPixels);
+  }
+  // The same image in the same place, its pixels carried or not.
+  [[nodiscard]] bool sameImage(const ImageSpan &other) const noexcept {
+    return offset == other.offset && tokens == other.tokens && gridHeight == other.gridHeight &&
+           gridWidth == other.gridWidth && digestLo == other.digestLo && digestHi == other.digestHi &&
+           contentHeight == other.contentHeight && contentWidth == other.contentWidth;
+  }
   bool operator==(const ImageSpan &) const = default;
 };
 
 // The first rule a request's image spans break, or none: each covers a valid
 // grid within the patch limit with one token per merged patch group, the
 // runs are sorted, disjoint and inside the prompt, and the pixels are the
-// grids' own, in patches of `patchPixels` a side.
+// grids' own of the images the request carries, in patches of `patchPixels`
+// a side.
 [[nodiscard]] inline std::optional<std::string_view>
 imageSpansValidationError(std::span<const ImageSpan> spans, size_t promptTokens,
                           uint64_t pixelBytes, uint32_t patchPixels) noexcept {
@@ -225,7 +262,7 @@ imageSpansValidationError(std::span<const ImageSpan> spans, size_t promptTokens,
              "prompt";
     }
     previousEnd = end;
-    gridPixelBytes += grid.pixelBytes(patchPixels);
+    gridPixelBytes += span.carriedPixelBytes(patchPixels);
   }
   if (pixelBytes != gridPixelBytes)
     return "image pixels do not match the image grids";
@@ -803,6 +840,33 @@ struct ModelMemoryPlan final {
   // (DecodeTensor::PageTable holds one a page of a block).
   uint64_t pageTableBytes = 0;
   uint64_t windowTableBytes = 0;
+  // Whether the decode arena holds sharded selection's scratch
+  // (QwenTargetGeometry::shardedSelection), and the bytes that scratch adds
+  // to the arenas without it, none where the target has none.
+  bool shardedSelection = true;
+  uint64_t shardedSelectionBytes = 0;
+  // The most context the arenas serve: 128K once they gave that scratch
+  // back, which memory bounds, not the model's window (engine::ContextBounds).
+  uint32_t contextCapTokens = std::numeric_limits<uint32_t>::max();
+
+  // Fits the arenas to the context a plan of them holds, `heldTokens`, or
+  // the one asked for where that is less (`askedTokens`, zero: none asked
+  // for), and says whether they changed, for the plan to be made again:
+  // selection shards once a lane's anchor has more than 32,768 complete
+  // blocks, past 128K tokens (ops::BlockIndexer::shardsSelection). They take
+  // the scratch where that context reaches it, and give it back where the
+  // plan with it no longer does, planned with it or not (a relaunch of
+  // --max-context past 128K whose budget now holds less), capping the
+  // context at 128K (contextCapTokens): a start never holds the scratch
+  // without a context that needs it, nor a context that needs it without
+  // the scratch.
+  bool holdShardedSelection(uint32_t askedTokens, uint32_t heldTokens);
+  // Whether the arenas of a start asked for `requestedTokens` (--max-context,
+  // zero: the automatic context) are planned with that scratch from the
+  // first: where that context reaches it, as the streamed stores are sized
+  // beside the arenas and the KV of that context alone, which the scratch
+  // would come out of were it taken in later.
+  [[nodiscard]] static bool plannedWithShardedSelection(uint32_t requestedTokens);
 };
 
 // Fixed reserves the memory plan carries beside the planned arenas: Metal
@@ -937,6 +1001,16 @@ public:
   // reach (ModelBatchItem::stateCaptures), which keeps its lanes' draft
   // context windows current for those states to take.
   [[nodiscard]] virtual bool capturesInDecode() const noexcept { return false; }
+  // A solitary decode can borrow otherwise unused prefill workspace for
+  // a reply that could not reserve a cache slot. The latest complete page
+  // stays private to the model until the next prefill, suspension or end.
+  // finishReply returns the lane first and uses what it actually released
+  // to copy that page into independent cache storage. Called immediately
+  // before end(), once the request has completed successfully.
+  [[nodiscard]] virtual std::shared_ptr<StateReservation> borrowReply(uint64_t) { return {}; }
+  [[nodiscard]] virtual uint32_t stagedReply(uint64_t) const noexcept { return 0; }
+  [[nodiscard]] virtual std::shared_ptr<const CompositeState>
+  finishReply(uint64_t, const std::function<void(uint64_t)> &) { return {}; }
   // Copies the request's committed state at its current page-aligned
   // boundary into the buffers of a cached state, taken as reserveState()
   // takes them: the state of a boundary its prefill command ended at without

@@ -473,11 +473,14 @@ void workspaceBounds() {
   // tiles, 274 of them at 64 rows (16 full tiles' routes, a partial tile for
   // each of 256 experts, and two of the shared expert's), whose grouped rows
   // are the 576 routes' and, where the passes' matmuls read, the 31 rows a
-  // last tile's may read past its live rows.
+  // last tile's may read past its live rows. Its tile count holds the chained
+  // passes' counters of those 274 tiles, 33 words each (a word for a tile's
+  // gate/up arrivals and one a down column tile).
   const auto moe = plans.moeWorkspace(routedShape, kRouterFormat, 4 * SPLASH_TARGET_VERIFY_ROWS, StepKind::Decode);
   require(moe.groupedInputBytes == 607 * 2048 * 2 && moe.expertOutputBytes == 576 * 2048 * 2 &&
               moe.expertIntermediateBytes == 607 * 512 * 2 && moe.groupedRoutesBytes == 576 * 4 &&
-              moe.tileDescriptorsBytes == 274 * 12 && moe.tileCountBytes == 80 && moe.expertSlotsBytes == 1024,
+              moe.tileDescriptorsBytes == 274 * 12 && moe.tileCountBytes == 92 + 274 * 33 * 4 &&
+              moe.expertSlotsBytes == 1024,
           "MoE decode workspace changed");
   // The gate pass of the decode tiles' most rows, 64 a gate/up pair runs in two passes.
   require(plans.gateUpWorkspace(gateUp(matrices[0]), kMaximumDecodeTileRows) == 2228224 &&
@@ -608,7 +611,9 @@ void precisionLineNamesWhatThePlansSelect() {
                                  .windowTokens = model.kvLayout().windowed(a) ? model.kvLayout().windowTokens : 0};
         if (std::find(paged.begin(), paged.end(), v) == paged.end()) paged.push_back(v);
       }
-      for (const kv::Format format : {kv::Format::Int8, kv::Format::BFloat16}) {
+      for (const kv::FormatFacts &facts : kv::kFormatFacts) {
+        if (!(model.kvFormats & kv::formatBit(facts.format))) continue;
+        const kv::Format format = facts.format;
         kv::Layout layout = model.kvLayout();
         layout.format = format;
         const ExecutionPlans plans(gpu, Int8Activations::On), off(gpu, Int8Activations::Off);
@@ -631,7 +636,7 @@ void precisionLineNamesWhatThePlansSelect() {
                            .find("q8q") != std::string::npos;
         }
         } catch (const std::exception &error) {
-          std::cerr << where << (format == kv::Format::Int8 ? "int8" : "bf16") << " pages: " << error.what() << '\n';
+          std::cerr << where << facts.name << " pages: " << error.what() << '\n';
           continue;
         }
         require(!queries || (family >= 10 && format == kv::Format::Int8 && model.kvLayout().reads != kv::Reads::SelectedBlocks),

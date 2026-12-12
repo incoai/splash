@@ -2,6 +2,25 @@ import Darwin
 import Foundation
 import Observation
 
+/// A model can use either a local folder or a cached Hugging Face snapshot for each of these.
+enum ModelComponent: String, Codable, Sendable {
+    case draft, lora
+
+    var title: String {
+        switch self {
+        case .draft: "Draft Model"
+        case .lora: "LoRA Adapter"
+        }
+    }
+}
+
+/// A successful download. Keep the exact folder so future starts work offline.
+struct InstalledComponent: Codable, Equatable, Sendable {
+    let kind: ModelComponent
+    let repo: String
+    let path: String
+}
+
 /// Downloads and installs models, one at a time, with the installer `splash serve` runs before it
 /// serves. A model can download while another one serves.
 @MainActor @Observable
@@ -136,18 +155,30 @@ final class Installer {
     /// The download of the model's own files. A model's draft downloads first; it is small, and
     /// a bar that filled for it and started over would mislead, so it shows as preparation.
     private(set) var progress: Progress?
+    /// The download of the model's draft, which the download's row counts in words while the
+    /// model's own has not begun: all a check for updates fetches where it replaces the draft.
+    private(set) var draftProgress: Progress?
     /// The last installation that failed: its model and why.
     private(set) var failure: (model: String, message: String)?
     /// What the installer does with a model: downloads it, checks an installed one for updates,
     /// which downloads only what has moved on, if anything, or removes an installed one.
-    enum Work {
+    enum Work: Equatable {
         case download, check, removal
+        case component(ModelComponent, model: String)
+
+        var isDownload: Bool {
+            switch self {
+            case .download, .component: true
+            case .check, .removal: false
+            }
+        }
 
         /// What it does to the model `name`: a check, once it finds something to download,
         /// downloads it.
         func phrase(_ name: String, downloading: Bool) -> String {
             switch self {
             case .download: "Downloading \(name)"
+            case .component(let kind, _): "Downloading \(name) (\(kind.title))"
             case .check: downloading ? "Downloading \(name)" : "Checking \(name) for updates"
             case .removal: "Deleting \(name)"
             }
@@ -161,8 +192,11 @@ final class Installer {
 
     /// Gets each model once it is downloaded.
     @ObservationIgnored var installed: (String) -> Void = { _ in }
+    /// The requested target model and its downloaded folder, only after a successful exit.
+    @ObservationIgnored var componentInstalled: (String, InstalledComponent) -> Void = { _, _ in }
     /// Called once a check ended or a deletion ran, which may have changed a model's files.
-    @ObservationIgnored var changed: () -> Void = {}
+    /// Pass the model ID only once its removal is confirmed so the app can forget its file choices.
+    @ObservationIgnored var changed: (String?) -> Void = { _ in }
 
     /// The downloads' log, which each download begins again.
     let log: URL
@@ -172,6 +206,7 @@ final class Installer {
     let record: ChildRecord
     private var cancelled = false
     private var reported: Failure?
+    private var component: InstalledComponent?
     /// What the check running found, or the bytes the deletion running freed, as reported.
     private var outcome: Outcome?
     private var freed: Int64?
@@ -211,23 +246,29 @@ final class Installer {
         self.model = model
         self.work = work
         progress = nil
+        draftProgress = nil
         began = nil
         failure = nil
         finished = nil
         reported = nil
+        component = nil
         outcome = nil
         freed = nil
         cancelled = false
         resetLog(log)
         do {
+            let command = switch work {
+            case .download, .check: runtime.installCommand(model, textOnly: textOnly)
+            case .removal: runtime.removeCommand(model, textOnly: textOnly)
+            case .component(let kind, _): runtime.componentCommand(kind, repo: model)
+            }
+            let removed = work == .removal ? runtime.trackRemoval(model, textOnly: textOnly) : nil
             child = try record.start(
-                work == .removal
-                    ? runtime.removeCommand(model, textOnly: textOnly)
-                    : runtime.installCommand(model, textOnly: textOnly),
+                command,
                 environment: runtime.environment,
                 log: log,
                 line: { [weak self] in self?.received($0) },
-                exited: { [weak self] in self?.exited($0) }
+                exited: { [weak self] in self?.exited($0, unlinked: removed) }
             )
         } catch {
             failure = (model, "Splash couldn’t start: \(error.localizedDescription)")
@@ -272,6 +313,10 @@ final class Installer {
             self.reported = reported
             return
         }
+        if case .component = work, let result: InstalledComponent = Self.event("component", in: line) {
+            component = result
+            return
+        }
         if let outcome = Outcome(line: line) {
             self.outcome = outcome
             return
@@ -280,27 +325,42 @@ final class Installer {
             self.freed = freed
             return
         }
-        guard let event = Progress(line: line) else { return }
-        guard let model, event.repo == model.split(separator: ":")[0] else { return }
+        guard let event = Progress(line: line), let model else { return }
+        // The installer downloads from two repositories: the draft's, then the model's own.
+        guard event.repo == model.split(separator: ":")[0] else {
+            draftProgress = event
+            return
+        }
         if began == nil { began = (.now, event.done) }
         progress = event
     }
 
-    private func exited(_ status: Int32) {
+    private func exited(_ status: Int32, unlinked: (() -> Bool)?) {
         child = nil
         activity.map(ProcessInfo.processInfo.endActivity)
         activity = nil
         guard let model else { return }
         self.model = nil
         progress = nil
-        // A removal that failed may have removed the model all the same: the list says.
-        if work == .removal { changed() }
+        draftProgress = nil
+        // A failure after the unlink still forgets the selection. Keep reporting the failure.
+        if work == .removal {
+            let deleted = status == 0 || unlinked?() == true
+            changed(deleted ? model : nil)
+        }
         if status == 0 {
             switch work {
             case .download: installed(model)
+            case .component(let kind, let target):
+                guard !cancelled else { return }
+                guard let component, component.kind == kind, component.repo == model, component.path.hasPrefix("/") else {
+                    failure = (model, "The download did not return a folder for this selection.")
+                    return
+                }
+                componentInstalled(target, component)
             case .check:
                 finished = outcome.map { (model, .checked($0)) }
-                changed()
+                changed(nil)
             case .removal: finished = freed.map { (model, .deleted(freed: $0)) }
             }
         } else if !cancelled {

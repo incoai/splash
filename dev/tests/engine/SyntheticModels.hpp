@@ -38,7 +38,7 @@ struct PlannedModel final {
   ops::VisionLayout vision;
 };
 
-// Its draft's attention heads are `draftHeads`, the incoai drafts' by default.
+// Its draft's attention heads are `draftHeads`, 32 over 8 by default.
 inline PlannedModel plannedModel(model::DraftAttentionHeads draftHeads = {}) {
   PlannedModel result;
   model::Qwen3_8Layout &target = result.target;
@@ -48,6 +48,7 @@ inline PlannedModel plannedModel(model::DraftAttentionHeads draftHeads = {}) {
   target.stopTokens = {1022, 1023};
   // Not the Qwen tokenizer's 248,320 tokens: its draft proposes from all of them.
   target.draftVocabulary = {};
+  target.narrowDraftVocabulary = {};
   target.intermediateSize = 1024;
   constexpr std::array<uint32_t, 2> draftReads{1, 3};
   result.draft =
@@ -123,6 +124,7 @@ inline engine::RuntimeResourcesConfig moeConfig(const char *metallibPath, const 
   target.vocabularySize = planned.target.vocabularySize;
   target.stopTokens = planned.target.stopTokens;
   target.draftVocabulary = planned.target.draftVocabulary;
+  target.narrowDraftVocabulary = planned.target.narrowDraftVocabulary;
   target.experts = kMoeExperts;
   static_cast<void>(test::writeSyntheticModel(root, target, planned.draft, planned.vision));
   engine::RuntimeResourcesConfig config;
@@ -156,6 +158,7 @@ inline engine::RuntimeResourcesConfig flashNextConfig(const char *metallibPath, 
   target.stopTokens = {250, 251};
   // Not the Qwen tokenizer's 248,320 tokens: its draft proposes from all of them.
   target.draftVocabulary = {};
+  target.narrowDraftVocabulary = {};
   target.pleEosToken = 250;
   target.pleImageToken = 253;
   target.experts = 4;

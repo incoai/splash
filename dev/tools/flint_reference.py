@@ -140,7 +140,7 @@ class FlintModel:
             raise ValueError("Flint routes by sigmoid scores")
         if not key("expert_weights_norm") or key("expert_weights_scale", 1.0) != 1.0:
             raise ValueError("Flint's routing weights are normalized, unscaled")
-        if any(name.endswith(".ffn_exp_probs_b.bias") for name in self.tensors):
+        if any(name.endswith(".exp_probs_b.bias") for name in self.tensors):
             raise ValueError("Flint's router has no expert bias")
         sliding = tuple(key("attention.sliding_window_pattern"))
         rotary = tuple(key("attention.rope_pattern"))

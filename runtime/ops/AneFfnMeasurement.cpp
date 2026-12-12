@@ -136,7 +136,8 @@ Readers Measurement::readers(std::span<const SwiGluProjections> layers, std::uni
 Timings Measurement::time() {
   const std::vector<SwiGluProjections> layers = sampled();
   std::unique_ptr<AneFfn> split;
-  return ane_ffn::time(AneFfn::units(layers_), AneFfn::kMaximumRows, readers(layers, split));
+  const uint32_t units = AneFfn::units(layers_);
+  return ane_ffn::time(units, AneFfn::kMaximumRows, readers(layers, split), AneFfn::limitedUnits(units));
 }
 
 Timing Measurement::time(uint32_t aneUnits) {
