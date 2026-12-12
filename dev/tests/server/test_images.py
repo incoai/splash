@@ -1394,6 +1394,142 @@ class ImageRequestTest(HarnessTestCase):
             "messages.2.content.1.image: requests support at most 1024 images",
         )
 
+    def test_chat_and_responses_past_an_image_limit_name_their_oldest(self):
+        # As Messages does: one image past the limit, the oldest in a tool
+        # result, is named in the refusal, as OpenAI's API names a field, so
+        # that a client can take it out and go on. As many as the limit are
+        # taken.
+        limit = native_wire.MAX_IMAGE_SPANS
+        runtime = FakeRuntime(Plan([[4]]), Plan([[4]]))
+        harness = self.harness(
+            runtime, tokenizer=ImagePadTokenizer(), max_context=131072
+        )
+        url = png_data_url((30, 200, 30))
+        chat_image = {"type": "image_url", "image_url": {"url": url}}
+        responses_image = {"type": "input_image", "image_url": url}
+        call = {"id": "call_1", "type": "function"}
+
+        def chat(images):
+            return chat_body(
+                messages=[
+                    {"role": "user", "content": "screenshot it"},
+                    {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {**call, "function": {"name": "look", "arguments": "{}"}}
+                        ],
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": "call_1",
+                        "content": [{"type": "text", "text": "ok"}, chat_image],
+                    },
+                    {"role": "user", "content": [chat_image] * (images - 1)},
+                ]
+            )
+
+        def responses(images):
+            return responses_body(
+                input=[
+                    {"role": "user", "content": "screenshot it"},
+                    {
+                        "type": "function_call",
+                        "call_id": "call_1",
+                        "name": "look",
+                        "arguments": "{}",
+                    },
+                    {
+                        "type": "function_call_output",
+                        "call_id": "call_1",
+                        "output": [
+                            {"type": "input_text", "text": "ok"},
+                            responses_image,
+                        ],
+                    },
+                    {"role": "user", "content": [responses_image] * (images - 1)},
+                ]
+            )
+
+        oldest = {
+            "/v1/chat/completions": (chat, "messages[2].content[1].image_url"),
+            "/v1/chat/completions/count_tokens": (
+                chat,
+                "messages[2].content[1].image_url",
+            ),
+            "/v1/responses": (responses, "input[2].output[1].input_image"),
+        }
+        for path, (body, named) in oldest.items():
+            with self.subTest(path=path):
+                status, _, refused = harness.request("POST", path, body(limit + 1))
+                self.assertEqual(status, 400, refused)
+                self.assertEqual(
+                    json.loads(refused)["error"]["message"],
+                    f"{named}: requests support at most {limit} images",
+                )
+        self.assertEqual(runtime.requests, [])
+        for path in ("/v1/chat/completions", "/v1/responses"):
+            with self.subTest(path=path):
+                status, _, taken = harness.request("POST", path, oldest[path][0](limit))
+                self.assertEqual(status, 200, taken)
+                self.assertEqual(len(runtime.requests[-1].frame.image_spans), limit)
+
+    def test_image_limit_locations_are_in_the_original_client_input(self):
+        runtime = FakeRuntime()
+        harness = self.harness(runtime, tokenizer=ImagePadTokenizer())
+        image = {"type": "input_image", "image_url": png_data_url((30, 200, 30))}
+        text = {"type": "input_text", "text": "look"}
+        message = {"role": "user", "content": [text, image]}
+        history = "resp_old"
+        harness.app.response_store.put({"id": history}, [message])
+        prior = "resp_three"
+        harness.app.response_store.put({"id": prior}, [message, message, message])
+        call = {
+            "type": "function_call",
+            "call_id": "a",
+            "name": "look",
+            "arguments": "{}",
+        }
+        result = {
+            "type": "function_call_output",
+            "call_id": "a",
+            "output": {"content": [text, image, image, image]},
+        }
+        cases = [
+            (
+                "/v1/chat/completions",
+                chat_body(messages=[message, message, message], stream=True),
+                "messages[0].content[1].input_image: ",
+            ),
+            (
+                "/v1/responses",
+                responses_body(previous_response_id=history, input=[message, message]),
+                "input[0].content[1].input_image: ",
+            ),
+            (
+                "/v1/responses",
+                responses_body(
+                    input=[{"role": "user", "content": "look"}, call, result]
+                ),
+                "input[2].output.content[1].input_image: ",
+            ),
+            (
+                "/v1/responses",
+                responses_body(previous_response_id=prior, input="again"),
+                "",
+            ),
+        ]
+        with mock.patch.object(native_wire, "MAX_IMAGE_SPANS", 2):
+            for endpoint, body, location in cases:
+                with self.subTest(endpoint=endpoint, location=location):
+                    status, _, refusal = harness.request("POST", endpoint, body)
+                    self.assertEqual(status, 400, refusal)
+                    self.assertEqual(
+                        json.loads(refusal)["error"]["message"],
+                        location + "requests support at most 2 images",
+                    )
+        self.assertEqual(runtime.requests, [])
+
     def test_tool_results_carry_images_like_user_content(self):
         runtime = FakeRuntime(Plan([[4]]), Plan([[4]]))
         harness = self.harness(runtime, tokenizer=ImagePadTokenizer())

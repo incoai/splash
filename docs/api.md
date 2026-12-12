@@ -796,10 +796,14 @@ tokens, and resizes only an image of more patches than the cap gives
 tokens) ([Vision](models.md#vision)); `/v1/models` reports
 `limits.image_aspect` 200 for every model, Inkling 2 included. A request
 carries at most 1,024 images, PDF pages included (`limits.images`), and its
-PDFs at most 64 pages together (`limits.pdf_pages`). A Messages request of
-more image blocks is refused naming the oldest, as Anthropic's API names a
-block (`messages.2.content.0.image: requests support at most 1024 images`), on
-which Claude Code takes an image out and sends the request again.
+PDFs at most 64 pages together (`limits.pdf_pages`). When a request exceeds
+the image count, the error identifies the oldest image the client sent so
+it can remove that image and retry. Messages uses Anthropic block paths
+(`messages.2.content.0.image`). Chat completions and Responses use paths
+such as `messages[2].content[1].image_url` and
+`input[2].output[1].input_image`. For Responses, only the current input can
+supply a path. Stored history and rendered PDF pages have no image path.
+
 A request reaches the engine with its images' sizes and content digests and
 none of their pixels. The engine asks for the pixels of the images it encodes,
 those past the cached prefix it restores, as a request starts or resumes,

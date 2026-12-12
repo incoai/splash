@@ -30,6 +30,7 @@ from .documents import render_files
 from .errors import (
     APIError,
     ContextLengthError,
+    ImageCountError,
     RequestValidationError,
     field_error,
     remaining_request_time,
@@ -390,9 +391,8 @@ class Frontend:
         without their pixels, which the engine asks for those it encodes
         (_image_pixels): one the image cache remembers is not decoded."""
         urls = image_urls(messages)
-        limit = wire.MAX_IMAGE_SPANS
-        if len(urls) > limit:
-            raise APIError(400, f"requests support at most {limit} images")
+        if len(urls) > wire.MAX_IMAGE_SPANS:
+            raise ImageCountError()
         described = []
         tokens = 0
         for url in urls:
