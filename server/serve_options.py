@@ -771,8 +771,8 @@ SERVE_OPTIONS = (
         dict(
             choices=("on", "off"),
             default="on",
-            help="seal completed context blocks into SealKV codes the SSD keeps "
-            "beside the model (default: on); off skips the seal walk and its "
+            help="seal completed context blocks into SealKV codes in a "
+            "host-RAM sidecar (default: on); off skips the seal walk and its "
             "sidecar",
         ),
         engine=EngineArgument("--seal-kv"),

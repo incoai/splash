@@ -76,17 +76,21 @@ struct ServeSettingsTests {
     @Test func passesTheOptionsSetInTheTablesOrder() {
         let settings = ServeSettings(values: [
             "--port": "8100", "--max-context": "131072", "--max-memory": "48G", "--idle-release": "off",
-            "--language-only": "true", "--kv-format": "bf16", "--cached-states": "exact", "--max-cache-disk": "16G",
-            "--persistent-cache": "true",
+            "--language-only": "true", "--kv-format": "bf16", "--cached-states": "exact",
+            "--seal-kv": "off", "--seal-payload-bits": "2",
+            "--max-cache-disk": "16G", "--persistent-cache": "true",
             "--host": "0.0.0.0", "--allowed-origin": "a.example, b.example", "--no-webui": "true",
             "--thinking-end-text": "Now the answer. </think>", "--disable-ane": "true",
+            "--ple-file-cache": "on", "--reasoning-effort": "low", "--chat-template-file": "/tmp/template.jinja",
         ], apiKey: "secret")
         #expect(settings.serveArguments(model: "a/b", localName: nil)
             == ["serve", "--model", "a/b", "--port", "8100", "--offline", "--max-context", "131072",
                 "--max-memory", "48G", "--idle-release", "off", "--language-only", "--kv-format", "bf16",
-                "--cached-states", "exact", "--max-cache-disk", "16G", "--persistent-cache", "--host", "0.0.0.0",
+                "--cached-states", "exact", "--seal-kv", "off", "--seal-payload-bits", "2",
+                "--max-cache-disk", "16G", "--persistent-cache", "--host", "0.0.0.0",
                 "--allowed-origin", "a.example", "--allowed-origin", "b.example", "--no-webui",
-                "--thinking-end-text", "Now the answer. </think>", "--disable-ane"])
+                "--thinking-end-text", "Now the answer. </think>", "--disable-ane",
+                "--ple-file-cache", "on", "--reasoning-effort", "low", "--chat-template-file", "/tmp/template.jinja"])
         // The key reaches the server in its environment, never its command line.
         #expect(settings.environment == ["SPLASH_API_KEY": "secret"])
         #expect(settings.request("status").value(forHTTPHeaderField: "Authorization") == "Bearer secret")
@@ -212,17 +216,17 @@ struct ServeSettingsTests {
         #expect(settings.differs(from: other, model: "a/b", family: .unknown))
         // The card leaves them out, and the bands of parts left empty.
         #expect(LaunchOptions.options(.memory, for: Self.flint).map(\.flag)
-            == ["--weights", "--kv-format", "--expert-memory"])
+            == ["--weights", "--kv-format", "--seal-kv", "--seal-payload-bits", "--expert-memory"])
         // Weights is kept only for a model some of whose weights Auto would load otherwise: left
         // out for one that has none and for one whose record doesn't say, which starts without it.
         for quantizable in [false, nil] as [Bool?] {
             #expect(LaunchOptions.options(.memory, for: Self.flint.weights(quantizable: quantizable)).map(\.flag)
-                == ["--kv-format", "--expert-memory"])
+                == ["--kv-format", "--seal-kv", "--seal-payload-bits", "--expert-memory"])
             #expect(ServeSettings(values: ["--weights": "auto"], apiKey: "k")
                 .usable(by: Self.flint.weights(quantizable: quantizable)).values.isEmpty)
         }
         #expect(Self.flint.weights(quantizable: true) == Self.flint)
-        #expect(LaunchOptions.options(.memory, for: .unknown).count == 7)
+        #expect(LaunchOptions.options(.memory, for: .unknown).count == 9)
         // Recalibrating the Neural Engine goes with the Neural Engine.
         #expect(LaunchOptions.options(.requests, for: Self.moe).map(\.flag).filter { $0.hasSuffix("-ane") } == [])
         #expect(LaunchOptions.options(.requests, for: .unknown).map(\.flag).filter { $0.hasSuffix("-ane") }
@@ -262,6 +266,16 @@ struct ServeSettingsTests {
         let option = LaunchOption.all.first { $0.flag == "--kv-format" }
         #expect(option?.choices(for: qwen4).map(\.value) == ["bf16", "nvfp4"])
         #expect(option?.choices(for: flashNext).map(\.value) == ["bf16"])
+    }
+
+    /// The app's Loop offers are the two adapters Looped-Qwen4-35B-A3B ships, in the
+    /// `OWNER/REPO:FOLDER` form the server's `--loop-adapter` parses.
+    @Test func theLoopOffersAreTheShippedAdapters() {
+        let option = LaunchOption.all.first { $0.flag == "--loop-adapter" }
+        #expect(option?.choices(for: Self.moe).map(\.value) == [
+            "sliderforthewin/Looped-Qwen4-35B-A3B:mlx/default_t2",
+            "sliderforthewin/Looped-Qwen4-35B-A3B:mlx/default_t3",
+        ])
     }
 
     /// The app takes the context lengths `splash serve` takes: its ceiling is the server's

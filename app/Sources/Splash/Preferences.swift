@@ -501,7 +501,7 @@ extension LaunchOption {
             section: .memory, kind: .choice(standard: "8-bit", choices: [("exact", "Exact")], custom: nil)),
         LaunchOption(
             flag: "--seal-kv", title: "SealKV codes",
-            help: "Compresses the KV of finished context blocks into codes the SSD keeps beside the model, so a long conversation's history costs far less to keep. Off skips the seal walk.",
+            help: "Compresses the KV of finished context blocks into SealKV codes held in host RAM, so a long conversation’s history takes far less room than full KV. Off skips the seal walk.",
             section: .memory, kind: .choice(standard: "On", choices: [("off", "Off")], custom: nil)),
         LaunchOption(
             flag: "--seal-payload-bits", title: "SealKV payload",

@@ -461,10 +461,10 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # reports of the table afterwards (its bytes in memory, the times and bytes
 # the store read dropped pages again); and what /status reports of the state
 # lanes' SealKV seal walks: their sealed block count. 35,652 adds 25 for the
-# seal knobs: --seal-kv and --seal-payload-bits parse (NativeArguments::
-# addNativeOption), ride the config chain (RuntimeResourcesConfig,
-# model::ModelFactoryConfig), and the seal walk reads them instead of its
-# constants (Runtime.cpp's sealSealedBlocks).
+# seal knobs: --seal-kv and --seal-payload-bits parse
+# (engine::parseNativeArguments), ride the config chain
+# (RuntimeResourcesConfig, model::RuntimeContext), and the seal walk reads
+# them instead of its constants (Runtime.cpp's sealSealedBlocks).
 ENGINE_LINE_BUDGET = 35_652
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}

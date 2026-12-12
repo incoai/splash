@@ -33,14 +33,16 @@ std::filesystem::path modelConfigs;
 // the assembly's record and configurations of an MLX Qwen3.8-27B.
 class ModelDirectory final {
 public:
-  ModelDirectory() {
+  explicit ModelDirectory(const char *familyDir = "qwen3.8-27b",
+                          const char *modelName = "mlx-community/Qwen3.8-27B-4bit",
+                          const char *configName = "config.json") {
     for (const char *directory : {"target", "draft"})
       std::filesystem::create_directory(path() / directory);
     test::writeFile(path() / "model.json",
-                    R"({"version":1,"model":"mlx-community/Qwen3.8-27B-4bit",)"
-                    R"("target_format":"mlx-affine","vision_format":"none"})");
-    const std::filesystem::path configs = modelConfigs / "qwen3.8-27b";
-    std::filesystem::copy_file(configs / "config.json", path() / "config.json");
+                    std::string(R"({"version":1,"model":")") + modelName +
+                        R"(","target_format":"mlx-affine","vision_format":"none"})");
+    const std::filesystem::path configs = modelConfigs / familyDir;
+    std::filesystem::copy_file(configs / configName, path() / "config.json");
     std::filesystem::copy_file(configs / "draft" / "config.json", path() / "draft" / "config.json");
   }
 
@@ -169,6 +171,13 @@ void testServerCommandLines(const char *path) {
        [](NativeArguments &read) { read.stateFormat = ops::GdnStateFormat::Float32; }},
       {"cached_states_exact", [](NativeArguments &read) { read.exactCachedStates = true; }},
       {"cached_states_default", [](NativeArguments &read) { read.exactCachedStates = false; }},
+      {"seal_off", [](NativeArguments &read) { read.sealKv = false; }},
+      {"seal_payload_2bit", [](NativeArguments &read) { read.sealPayloadBits = 2; }},
+      {"seal_default",
+       [](NativeArguments &read) {
+         read.sealKv = true;
+         read.sealPayloadBits = 4;
+       }},
       {"weights_auto", [](NativeArguments &read) { read.weights = model::gguf::Float16Weights::Q8_0; }},
       {"weights_default",
        [](NativeArguments &read) { read.weights = model::gguf::Float16Weights::Published; }},
@@ -218,6 +227,7 @@ void testServerCommandLines(const char *path) {
            read.persistentCache == meant.persistentCache && read.cacheRoot == meant.cacheRoot &&
            read.kvFormat == meant.kvFormat && read.stateFormat == meant.stateFormat &&
            read.exactCachedStates == meant.exactCachedStates &&
+           read.sealKv == meant.sealKv && read.sealPayloadBits == meant.sealPayloadBits &&
            read.decodeShare == meant.decodeShare &&
            read.maxImagePatches == meant.maxImagePatches &&
            read.idleReleaseSeconds == meant.idleReleaseSeconds &&
@@ -301,6 +311,14 @@ void testRefusals() {
           "--state-format requires fp32 or bf16");
   refuses({"auto", "auto", "--state-format"}, "--state-format requires fp32 or bf16");
   refuses({"auto", "auto", "--cached-states", "fp32"}, "--cached-states requires int8 or exact");
+  for (const char *value : {"ON", "true", "1", ""})
+    refuses({"auto", "auto", "--seal-kv", value}, "--seal-kv requires on or off");
+  refuses({"auto", "auto", "--seal-kv"}, "--seal-kv requires on or off");
+  for (const char *bits : {"1", "3", "8", "two", ""})
+    refuses({"auto", "auto", "--seal-payload-bits", bits},
+            "--seal-payload-bits requires 2 or 4");
+  refuses({"auto", "auto", "--seal-payload-bits"},
+          "--seal-payload-bits requires 2 or 4");
   for (const char *share : {"-1", "nan", "inf", "half"})
     refuses({"auto", "auto", "--decode-share", share},
             "--decode-share requires a nonnegative number");
@@ -412,6 +430,27 @@ void testRefusals() {
                  "MODEL_DIRECTORY must hold the model's target/ and draft/ directories");
 }
 
+// A Qwen4-family model root accepts --loop-adapter and produces a looped
+// ModelDescriptor whose loopAdapter points at the adapter folder.
+void testLoopAdapter() {
+  const ModelDirectory model("qwen4-35b-a3b", "community/qwen4", "mlx-config.json");
+  const test::TemporaryDirectory adapter("splash-native-arguments-loop");
+  test::writeFile(
+      adapter.path() / "loop_adapter_mlx.json",
+      R"({"format": "mlx_serve_looped_qwen4_exp_v1", "num_passes": 3, "core_start": 12, "core_end": 28,)"
+      R"( "hc_count": 4, "hidden_size": 2048, "mixer_layers": [15, 19, 23, 27], "mixer_source": "core_exit",)"
+      R"( "s_hat_mode": "rms_match", "delta_rms_match": true, "sushi_compat": false, "strip_zero_loras": true,)"
+      R"( "max_trained_passes": 3, "coda_lora_layers": 0, "gate_lora_rank": 16, "loop_cd_omega": 0.0,)"
+      R"( "loop_cd_ref": "first", "has_dflash_bridges": false, "dtype": "bfloat16", "tensor_count": 54})");
+  test::writeFile(adapter.path() / "loop_adapter_mlx.safetensors", "weights");
+  const NativeArguments read =
+      parse(model, {"auto", "auto", "--loop-adapter", adapter.path().string()});
+  const auto *layout = std::get_if<model::Qwen4ExpLayout>(&read.model.target);
+  require(read.model.loopAdapter == std::filesystem::absolute(adapter.path()) &&
+              layout && layout->looped() && layout->layers == 72,
+          "--loop-adapter did not configure a looped Qwen4 model descriptor");
+}
+
 } // namespace
 
 // A relaunch of a server started with --max-context keeps it as MAX_CONTEXT
@@ -443,6 +482,7 @@ int main(int argc, char **argv) {
     testVerifyRows();
     testStreamedMemoryAndSpill();
     testRefusals();
+    testLoopAdapter();
     testARelaunchKeepsItsFirstEnginesMaxContext();
     std::cout << "native arguments tests passed\n";
     return EXIT_SUCCESS;
