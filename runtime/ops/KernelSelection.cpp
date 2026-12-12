@@ -303,7 +303,8 @@ LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step,
             .oneGateUpPass = gateUp};
   if (matrix)
     return {.tile = LinearTile::GgufMatrix,
-            .splits = matrixSplits(p.matrixSplits, w, unit.weightBits16, cores, calibration.memoryBytesPerSecond)};
+            .splits = matrixSplits(p.matrixSplits, w, unit.weightBits16, cores, calibration.memoryBytesPerSecond),
+            .oneGateUpPass = gateUp && unit.oneFormat && w.rows <= kMaximumMatrixPairRows};
   return stagedProjection(calibration, step, w, unit, pairTensors);
 }
 
@@ -496,6 +497,11 @@ std::vector<LinearConfig> decodeConfigurations(const KernelCalibration &calibrat
   if (configurations.front().tile == LinearTile::GgufMatrix) {
     configurations.front().splits =
         matrixSplits(p.matrixSplits, w, kLeastWeightBits16, cores, calibration.memoryBytesPerSecond);
+    if (w.epilogue == LinearEpilogue::GateUp && w.rows <= kMaximumMatrixPairRows) {
+      LinearConfig onePass = configurations.front();
+      onePass.oneGateUpPass = true;
+      configurations.push_back(onePass);
+    }
     return configurations;
   }
   if (registers(p.decodeRegister, FormatClass::FourBitsOrMore, tableTiles(w.rows), n / GGUF_TILE_COLUMNS, cores))

@@ -322,3 +322,85 @@ inline void trellis_strip(device const bfloat *x, device const bfloat *low, uint
     trellis_strip_sums<Rows, Staged, Split>(x, low, input_size, strip, code, u_begin, u_end, stride, lane, stage, fold);
   }
 }
+
+// One-pass gate/up sums of two tensors of the same format F over one fragment
+// (Rows = 8 short tile or GGUF_FRAGMENT_ROWS = 16, kMaximumMatrixPairRows = 16),
+// sharing the input rows loaded into L1 across both matmuls per 32-input group.
+template <class F, ushort Rows, class Fold>
+inline void matrix_sums_gate_up(device const bfloat *x, uint input_size,
+                                device uchar *g_w0, device uchar *g_w1, device uchar *g_meta,
+                                device uchar *u_w0, device uchar *u_w1, device uchar *u_meta,
+                                uint column0, uint g_begin, uint g_end, uint stride, threadgroup half2 *tl,
+                                ushort lane, Fold fold) {
+  static_assert(Rows == 8 || Rows == GGUF_FRAGMENT_ROWS);
+  constexpr auto descriptor = matmul2d_descriptor(Rows, GGUF_COLUMN_COLUMNS, kMatrixStep, false, true,
+                                                  false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<descriptor, execution_simdgroup> op;
+  device bfloat *rows = const_cast<device bfloat *>(x);
+  const array<int, 2> strides{1, int(input_size)};
+  const auto step = [&](uint input) __attribute__((always_inline)) {
+    return tensor(rows + input, extents<int, kMatrixStep, Rows>(), strides);
+  };
+  auto first = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
+  auto second = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
+  auto slice = step(0);
+  auto g0 = op.template get_destination_cooperative_tensor<decltype(slice), decltype(first), float>();
+  auto u0 = op.template get_destination_cooperative_tensor<decltype(slice), decltype(first), float>();
+#pragma unroll
+  for (ushort e = 0; e < g0.get_capacity(); ++e) {
+    g0[e] = 0.0f;
+    u0[e] = 0.0f;
+  }
+  const ushort2 coord = MatmulLaneQuads::at(lane);
+  const ushort chunk = coord.x / 4;
+  const uint groups = input_size / 32, units = groups / F::MetaGroups;
+  const uint plane_tile = column0 / QUANT_TILE_ROWS, plane_row = column0 % QUANT_TILE_ROWS + coord.y;
+  const ulong row0 = ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row;
+  const ulong rowm = ulong(plane_tile) * units * QUANT_TILE_ROWS + plane_row;
+  device uchar *gc0 = g_w0 + row0 * F::P0, *gc1 = g_w1 + row0 * F::P1, *gcm = g_meta + rowm * F::MetaBytes;
+  device uchar *uc0 = u_w0 + row0 * F::P0, *uc1 = u_w1 + row0 * F::P1, *ucm = u_meta + rowm * F::MetaBytes;
+  const auto decode_weights = [&](device uchar *c0, device uchar *c1, device uchar *cm, uint g) __attribute__((always_inline)) {
+    device uchar *p0 = c0 + ulong(g) * QUANT_TILE_ROWS * F::P0;
+    device uchar *p1 = c1 + ulong(g) * QUANT_TILE_ROWS * F::P1;
+    device uchar *pm = cm + ulong(g / F::MetaGroups) * QUANT_TILE_ROWS * F::MetaBytes;
+#pragma unroll
+    for (ushort j = 0; j < 4; ++j) {
+      const typename F::Chunk q = F::loadChunk(p0 + 8 * j * F::P0, p1 + 8 * j * F::P1, chunk);
+      const typename F::Meta m = F::loadMeta(pm + 8 * j * F::MetaBytes);
+      QuantCoef k;
+      if constexpr (F::ScaleInChunk) k = F::coef(m, q); else k = F::coef(m, ushort(g % F::MetaGroups));
+      half4 lo, hi;
+      if constexpr (F::Id == GGUF_FMT_Q4K) {
+        k.s *= 0x1p24f;
+        dequant_linear_chunk<F>(q, k, lo, hi);
+      } else dequant_chunk<F>(q, k, tl, lo, hi);
+#pragma unroll
+      for (ushort i = 0; i < 4; ++i) {
+        first[4 * j + i] = lo[i];
+        second[4 * j + i] = hi[i];
+      }
+    }
+  };
+  for (uint g = g_begin; g < g_end; g += stride) {
+    auto a = step(g * 32);
+    auto b = step(g * 32 + kMatrixStep);
+    decode_weights(gc0, gc1, gcm, g);
+    op.run(a, first, g0);
+    op.run(b, second, g0);
+    decode_weights(uc0, uc1, ucm, g);
+    op.run(a, first, u0);
+    op.run(b, second, u0);
+  }
+  const auto emit = [&](ushort t, thread auto &sums) __attribute__((always_inline)) {
+    fold(t, [&](auto write) __attribute__((always_inline)) {
+#pragma unroll
+      for (ushort e = 0; e < 16; ++e) {
+        const uint2 offset = MatmulLaneQuads::offset(e, kMatrixRuns);
+        if (offset.y >= Rows) continue;
+        write(uint(coord.y + offset.y), uint(coord.x + offset.x), float(sums[e]));
+      }
+    });
+  };
+  emit(ushort(0), g0);
+  emit(ushort(1), u0);
+}
