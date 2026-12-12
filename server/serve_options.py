@@ -14,6 +14,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 from . import images, origins, request_fields, unix_socket
 from .chat_format import REASONING_EFFORTS, named_effort
@@ -504,7 +505,7 @@ class EngineArgument:
     # one, so leaving it out moves none.
     at: str | int
     # A parsed value as the engine's command line spells it.
-    text: Callable[[object], str] = str
+    text: Callable[[Any], str] = str
     # Written at the default too: the engine requires MAX_CONTEXT and
     # MAX_MEMORY.
     required: bool = False
@@ -536,7 +537,7 @@ class ServeOption:
     # command line, where other processes can read it.
     secret: bool = False
     # A parsed value as the server's command line spells it.
-    text: Callable[[object], str] = str
+    text: Callable[[Any], str] = str
     engine: EngineArgument | None = None
     # What a model's family must have for the option to act on it, one of
     # the facts install/families.py reports: a fact of its layout, as the
