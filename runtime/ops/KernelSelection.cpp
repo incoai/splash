@@ -266,7 +266,8 @@ LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step,
   // tile runs bf16 activations alone, unmeasured against them.
   if (p.matrixSplits && k / 32 >= GGUF_COLUMN_SPLITS && !unit.decodeInt8Takes)
     return {.tile = LinearTile::GgufMatrix,
-            .splits = matrixSplits(*p.matrixSplits, n, k, unit.weightBits16, calibration.memoryBytesPerSecond)};
+            .splits = matrixSplits(*p.matrixSplits, n, k, unit.weightBits16, calibration.memoryBytesPerSecond),
+            .oneGateUpPass = gateUp && unit.oneFormat && w.rows <= kMaximumMatrixPairRows};
   return stagedProjection(calibration, step, w, unit, pairTensors);
 }
 
@@ -402,6 +403,11 @@ std::vector<LinearConfig> decodeConfigurations(const KernelCalibration &calibrat
   if (configurations.front().tile == LinearTile::GgufMatrix) {
     configurations.front().splits =
         matrixSplits(*p.matrixSplits, n, k, kLeastWeightBits16, calibration.memoryBytesPerSecond);
+    if (w.epilogue == LinearEpilogue::GateUp && w.rows <= kMaximumMatrixPairRows) {
+      LinearConfig onePass = configurations.front();
+      onePass.oneGateUpPass = true;
+      configurations.push_back(onePass);
+    }
     return configurations;
   }
   if (registers(p.decodeRegister, FormatClass::FourBitsOrMore, tableTiles(w.rows), n / GGUF_TILE_COLUMNS, cores))

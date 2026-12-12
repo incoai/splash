@@ -949,6 +949,44 @@ void oneGateUpPass(MetalBackend &backend, const Linear &linear, bool spread) {
           "S 1-" + std::to_string(mostSplits) + ", one lane on the 16-row tile too, bitwise the two passes");
 }
 
+// Gate/up in one pass (LinearConfig::oneGateUpPass) on the matrix tile (gguf_matrix_gate_up_m16), gate and up in each
+// format ([768, K]), Q4_K and MLX 4-bit at the 27B's [17408, 5120], and MLX 8-bit at [1024, 2048] and [1536, 2560]:
+// up to kMaximumMatrixPairRows (3-16 rows), at every K split the matrix tile takes, bitwise the two passes.
+void matrixOneGateUpPass(MetalBackend &backend, const Linear &linear) {
+  uint32_t mostSplits = 1;
+  const auto pairs = [&](Fmt f, uint32_t N, uint32_t K, uint32_t columns, std::span<const uint32_t> rowCounts) {
+    const Tensor g = tensor(backend, f, N, K), u = tensor(backend, f, N, K);
+    const Projection gate = projection({&g}, columns), up = projection({&u}, columns);
+    const std::vector<float> x = activations(Inputs::Dense, kMaximumRows, K);
+    for (const uint32_t splits : kSplits) {
+      if (!takesSplits(LinearTile::GgufMatrix, f, K, splits)) continue;
+      mostSplits = std::max(mostSplits, splits);
+      for (const uint32_t rowCount : rowCounts) {
+        const LinearWorkload wl{{columns, K}, rowCount, LinearEpilogue::GateUp};
+        LinearConfig c = config(LinearTile::GgufMatrix, splits, false);
+        const LinearPlan twoPasses = Linear::plan(wl, c, FloatOutput::BFloat16);
+        c.oneGateUpPass = true;
+        const LinearPlan onePass = Linear::plan(wl, c, FloatOutput::BFloat16);
+        const std::string label = "matrix " + std::string(fmtName(f)) + " " + std::to_string(N) + "x" +
+                                  std::to_string(K) + " S=" + std::to_string(splits) + " R=" + std::to_string(rowCount);
+        const std::vector<uint16_t> rows = storageRows(x, K, wl.rows, onePass.storageRows());
+        const Outcome two = run(backend, linear, twoPasses, up, &gate, rows, {}, kPoisonNaN, N, label + " two passes");
+        const Outcome one = run(backend, linear, onePass, up, &gate, rows, {}, kPoisonFinite, N, label);
+        if (!sameRows(one.output, 0, two.output, 0, wl.rows, columns)) fail(label + ": differs from the two passes");
+      }
+    }
+  };
+  const uint32_t K = decodeInputs(false);
+  constexpr uint32_t kAllRows[] = {3, 8, 13, 16}, kEndRows[] = {8, 13, 16};
+  for (int fi = 0; fi < FMT_COUNT; ++fi) pairs(Fmt(fi), 768, K, 768 + kPadding, kAllRows);
+  for (const Fmt f : {Q4K, Fmt(GGUF_FMT_AF4G64)}) pairs(f, 17408, 5120, 17408, kEndRows);
+  pairs(Fmt(GGUF_FMT_AF8G64), 1024, 2048, 1024, kEndRows);
+  pairs(Fmt(GGUF_FMT_AF8G64), 1536, 2560, 1536, kEndRows);
+  section("matrix one-pass gate/up: " + std::to_string(FMT_COUNT) + " formats at 768x" + std::to_string(K) +
+          " (3-16 rows), Q4_K and MLX 4-bit at 17408x5120, and MLX 8-bit at 1024x2048 and 1536x2560, S 1-" +
+          std::to_string(mostSplits) + ", bitwise the two passes");
+}
+
 // ---------------------------------------------------------------- prefill
 // 168- and 136-row chunks on the 128-row tiles: the second tile holds 40 or 8 rows, so its last two or three 32-row
 // simdgroups skip their matmuls, though not the barriers of the stage they share, and leave the rows from 192 or 160
@@ -2318,8 +2356,10 @@ int main(int argc, char **argv) {
       }
       if (wants("column")) columnTile(backend, linear);
       if (wants("side-by-side")) sideBySidePlans(backend);
-      if (wants("one-pass"))
+      if (wants("one-pass")) {
         for (const bool spread : {false, true}) oneGateUpPass(backend, linear, spread);
+        if (matrixRuns(linear)) matrixOneGateUpPass(backend, linear);
+      }
       if (wants("prefill")) prefill(backend, linear, 1024, tileFormats(LinearTile::GgufStaged));
       if (wants("int8")) {
         decodeInt8(backend, linear);
