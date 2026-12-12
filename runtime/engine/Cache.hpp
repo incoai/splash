@@ -2180,9 +2180,43 @@ private:
     // (tailLanded), which does not change within a count either.
     std::unordered_map<uint64_t, bool> tailLanded;
     // Of each block asked, the point sparse history spaces its writes from
-    // (copiedBelow).
-    std::unordered_map<uint64_t, uint64_t> copied;
+    // (copiedBelow), and the state above it that answer was read from: the
+    // nearest that stays, 0 for none within the spacing.
+    struct Copied final {
+      uint64_t point = 0;
+      uint64_t through = 0;
+    };
+    std::unordered_map<uint64_t, Copied> copied;
+    // Of each such state, the blocks whose answers were read from it, and
+    // whether it was history then, where its answer reads that (copiedRank):
+    // a count's eviction takes back only the answers read from the state it
+    // evicts and from a state it turns from history to a point or back
+    // (dropCopied), and those read from them in turn.
+    std::unordered_map<uint64_t, std::vector<uint64_t>> copiedThrough;
+    std::unordered_map<uint64_t, uint8_t> copiedRank;
+    // Those of them whose answer of history a state gone took back since
+    // (followGone), to be asked again before an answer read through them
+    // is used (copiedStands).
+    std::unordered_set<uint64_t> copiedAsked;
+    void clearCopied() {
+      copied.clear();
+      copiedThrough.clear();
+      copiedRank.clear();
+      copiedAsked.clear();
+    }
   };
+  // Takes back the count's answers of copiedBelow read from the state, and
+  // those read from them.
+  void dropCopied(SupersededMemo &memo, uint64_t state) const;
+  // Whether the answers read from the state stand: taken back (dropCopied)
+  // where it turned from history to a point or back since they were read.
+  bool copiedStands(SupersededMemo &memo, uint64_t state, const std::unordered_set<uint64_t> &gone) const;
+  // The same, asked afresh of the cache as the count's evictions leave it.
+  [[nodiscard]] uint64_t copiedBelowNow(uint64_t block, const std::unordered_set<uint64_t> &gone) const;
+  mutable bool checkingCopied_ = false;
+  // The state's release from memory writes: its state, or its tail's window
+  // parts (releaseMode).
+  [[nodiscard]] bool releaseWrites(uint64_t block) const;
   // A release of the count in hand took the state's RAM copy and kept its
   // disk copy (SupersededMemo::demoted).
   [[nodiscard]] bool countDemoted(uint64_t block) const {
@@ -2190,6 +2224,9 @@ private:
   }
   // Takes the memo's answers back for the states `gone` gained since.
   void followGone(SupersededMemo &memo, const std::unordered_set<uint64_t> &gone) const;
+  // The state, gone, is one no search of history reads: no answer changes
+  // as it goes.
+  [[nodiscard]] bool goneUnread(uint64_t state, const std::unordered_set<uint64_t> &gone) const;
   // The base part of every block of the chain ending at the block has
   // landed.
   [[nodiscard]] bool chainLanded(uint64_t block) const;

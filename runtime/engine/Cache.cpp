@@ -1398,15 +1398,19 @@ Cache::Worth Cache::writeWorth(uint64_t block, const std::unordered_set<uint64_t
           .lastUse = kv_.lastUsed(block)};
 }
 
-Cache::ReleaseMode Cache::releaseMode(uint64_t block, const std::unordered_set<uint64_t> &gone,
-                                      const uint64_t *below) const {
-  if (!states_.stateResident(block) || countDemoted(block))
-    return {.evict = true};
+bool Cache::releaseWrites(uint64_t block) const {
   KvCache::Gone pins;
   const KvCache::PinRelease release = pinRelease(block, false);
   // Its state's write (the staging buffer's, where the state tier takes it)
   // and its tail's window parts' (the KV tier's).
-  const bool writes = release.written || kv_.freedCounts(block, pins, release).written != 0;
+  return release.written || kv_.freedCounts(block, pins, release).written != 0;
+}
+
+Cache::ReleaseMode Cache::releaseMode(uint64_t block, const std::unordered_set<uint64_t> &gone,
+                                      const uint64_t *below) const {
+  if (!states_.stateResident(block) || countDemoted(block))
+    return {.evict = true};
+  const bool writes = releaseWrites(block);
   if (!keptLeaving(block, gone, writes, below))
     return {.evict = true, .worth = writeWorth(block, gone)};
   return {.evict = false, .writes = writes, .worth = writeWorth(block, gone)};
@@ -1477,32 +1481,127 @@ bool Cache::historyWritten(uint64_t block, const std::unordered_set<uint64_t> &g
                       sparseHistoryTokens_;
 }
 
+bool Cache::copiedStands(SupersededMemo &memo, uint64_t state, const std::unordered_set<uint64_t> &gone) const {
+  // Asked of a state whose answer of history a state gone took back since
+  // an answer was read from it (followGone): those read from it stand
+  // unless it is history no longer, or history now.
+  if (!memo.copiedAsked.erase(state))
+    return true;
+  const auto rank = memo.copiedRank.find(state);
+  if (rank == memo.copiedRank.end() || rank->second == writeWorth(state, gone).rank)
+    return true;
+  dropCopied(memo, state);
+  return false;
+}
+
 uint64_t Cache::copiedBelow(uint64_t block, const std::unordered_set<uint64_t> &gone) const {
   // Asked once a block within a peek or a step's search, where nothing
   // changes (MemoScope), but within a count of releases, against the states
   // it evicted (`gone`).
-  const bool memo = supersededMemo_ && (gone.empty() ? !supersededMemo_->gone : supersededMemo_->gone == &gone);
-  if (memo)
-    if (const auto found = supersededMemo_->copied.find(block); found != supersededMemo_->copied.end())
-      return found->second;
+  SupersededMemo *const memo =
+      supersededMemo_ && (gone.empty() ? !supersededMemo_->gone : supersededMemo_->gone == &gone) ? supersededMemo_
+                                                                                                    : nullptr;
+  if (memo) {
+    // An answer the count has stands while the states it was read through,
+    // up its chain, are the history or the points they were: of those a
+    // state gone since took back (copiedAsked), asked again here, from the
+    // block up, as far as any is left to ask.
+    if (memo->gone) {
+      followGone(*memo, gone);
+      for (uint64_t at = block; !memo->copiedAsked.empty(); ++searchVisits_) {
+        const auto read = memo->copied.find(at);
+        if (read == memo->copied.end() || !read->second.through)
+          break;
+        at = read->second.through;
+        if (!copiedStands(*memo, at, gone))
+          break;
+      }
+    }
+    if (const auto found = memo->copied.find(block); found != memo->copied.end()) {
+      // Under test, the answer kept is the one asked afresh.
+      if (checkKept_ && !checkingCopied_ && found->second.point != copiedBelowNow(block, gone))
+        throw std::logic_error("cache invariant broken: a count's answer of the copy below block " +
+                               std::to_string(block) + " is not the one a walk finds against its evictions");
+      return found->second.point;
+    }
+  }
   // Up its chain to the nearest point, as far as sparse history's spacing,
   // whose copy on the SSD stays as it leaves memory (copyStays); past one
   // that leaves without a copy, the point it leaves for. How a point leaves
   // asks for the point below it: asked once, and that point's answer is the
-  // one past it.
-  uint64_t copied = 0;
+  // one past it. A state in memory with no copy that leaves with no write
+  // leaves without one whatever is history (copyStays), so its answer reads
+  // no state's history.
+  uint64_t copied = 0, through = 0;
   uint64_t id = kv_.key(block).parent;
   for (uint32_t blocks = 1; id && blocks * KvCache::pageTokens <= sparseHistoryTokens_;
        ++blocks, id = kv_.key(id).parent, ++searchVisits_) {
     if (!states_.contains(id) || gone.contains(id))
       continue;
+    ++searchVisits_;
+    through = id;
     const uint64_t under = copiedBelow(id, gone);
-    copied = copyStays(id, gone, &under) ? id : under;
+    const bool leaves =
+        states_.stateResident(id) && !countDemoted(id) && !states_.onDisk(id) && !releaseWrites(id);
+    if (memo && !leaves) {
+      static_cast<void>(copiedStands(*memo, id, gone));
+      memo->copiedRank.insert_or_assign(id, writeWorth(id, gone).rank);
+    }
+    copied = !leaves && copyStays(id, gone, &under) ? id : under;
     break;
   }
-  if (memo)
-    supersededMemo_->copied.emplace(block, copied);
+  if (memo) {
+    memo->copied.insert_or_assign(block, SupersededMemo::Copied{copied, through});
+    if (through)
+      memo->copiedThrough[through].push_back(block);
+  }
   return copied;
+}
+
+uint64_t Cache::copiedBelowNow(uint64_t block, const std::unordered_set<uint64_t> &gone) const {
+  SupersededMemo *const memo = supersededMemo_;
+  std::unordered_map<uint64_t, SupersededMemo::Copied> copied;
+  std::unordered_map<uint64_t, std::vector<uint64_t>> through;
+  std::unordered_map<uint64_t, uint8_t> rank;
+  std::unordered_set<uint64_t> asked;
+  const auto swap = [&] {
+    memo->copied.swap(copied);
+    memo->copiedThrough.swap(through);
+    memo->copiedRank.swap(rank);
+    memo->copiedAsked.swap(asked);
+  };
+  const uint64_t visits = searchVisits_;
+  checkingCopied_ = true;
+  swap();
+  const uint64_t answer = copiedBelow(block, gone);
+  swap();
+  checkingCopied_ = false;
+  searchVisits_ = visits;
+  return answer;
+}
+
+void Cache::dropCopied(SupersededMemo &memo, uint64_t state) const {
+  for (std::vector<uint64_t> pending{state}; !pending.empty();) {
+    const uint64_t from = pending.back();
+    pending.pop_back();
+    // No answer reads its history from here on.
+    memo.copiedRank.erase(from);
+    memo.copiedAsked.erase(from);
+    const auto read = memo.copiedThrough.find(from);
+    if (read == memo.copiedThrough.end())
+      continue;
+    const std::vector<uint64_t> blocks = std::move(read->second);
+    memo.copiedThrough.erase(read);
+    for (const uint64_t block : blocks) {
+      ++searchVisits_;
+      // One asked again since reads from the state it found then.
+      const auto found = memo.copied.find(block);
+      if (found == memo.copied.end() || found->second.through != from)
+        continue;
+      memo.copied.erase(found);
+      pending.push_back(block);
+    }
+  }
 }
 
 StateEviction Cache::releaseState(uint64_t block, bool evict, bool counted) {
@@ -1817,12 +1916,12 @@ Cache::ReleasedUnits Cache::releasedUnits(const Walk &walk, ReclaimClass upTo, u
   memo.walked.clear();
   memo.passed.clear();
   memo.demoted.clear();
-  memo.copied.clear();
+  memo.clearCopied();
   struct GoneEnd final {
     SupersededMemo &memo;
     ~GoneEnd() {
       memo.gone = nullptr;
-      memo.copied.clear();
+      memo.clearCopied();
     }
   } const goneEnd{memo};
   // Its units with no write free now; those a write in flight moves free as
@@ -1836,13 +1935,18 @@ Cache::ReleasedUnits Cache::releasedUnits(const Walk &walk, ReclaimClass upTo, u
     const KvCache::Freed freed = kv_.freedBy(block, gone, pinRelease(block, evict));
     // The point each block spaces its writes from (copiedBelow) passes over
     // the points that leave without a copy, as far down its chain as they
-    // go: an eviction may change it for a block however far up (the history
-    // it leaves below it, Cache::superseded), so none of those found before
-    // stands. A demotion changes none: whether a point's copy stays is the
-    // same before and after its release (copyStays).
+    // go: an eviction changes it for the blocks that read it from the state
+    // evicted, and may for a block however far up (the history it leaves
+    // below it, Cache::superseded), read from a state it makes history or a
+    // point again, which the next answer asks (copiedAsked); the others
+    // stand. A count that asked each again after every eviction visited
+    // the states below each release at each, and held an engine's loop 30 s
+    // over two conversations of a few hundred states. A demotion changes
+    // none: whether a point's copy stays is the same before and after its
+    // release (copyStays).
     if (evict || !states_.onDisk(block)) {
       evicted.insert(block);
-      memo.copied.clear();
+      dropCopied(memo, block);
     } else if (states_.stateResident(block)) {
       memo.demoted.insert(block);
     }
@@ -4840,6 +4944,35 @@ bool Cache::newestPoint(uint64_t block) const {
   return kv_.contains(block) && states_.ordinary(block) && !superseded(block);
 }
 
+bool Cache::goneUnread(uint64_t state, const std::unordered_set<uint64_t> &gone) const {
+  // What a search of history (supersededNow) reads of the states gone: the
+  // ordinary ones, which end it and which a request went on to; whether
+  // any state stays below a block; and the state nearest above a reply's
+  // end no prompt rendered through (leftBehind). A state that is none of
+  // these changes no answer as it goes: one not ordinary, with a state that
+  // stays below it, and with no such end below it down the reply's own
+  // blocks to the nearest state that stays. So a reply's states of each
+  // page (Engine::publishStateBoundary) go without a walk up their chain;
+  // each one's walk took back the answers of every state above it, which a
+  // count then asked again at each of its releases.
+  if (states_.ordinary(state) || !stateBelow(state, gone))
+    return false;
+  for (std::vector<uint64_t> pending{state}; !pending.empty();) {
+    const uint64_t at = pending.back();
+    pending.pop_back();
+    for (const uint64_t child : kv_.children(at)) {
+      ++searchVisits_;
+      if (!kv_.heldReply(child) || kv_.replyStart(child))
+        continue;
+      if (unrenderedReply(child))
+        return false;
+      if (!states_.contains(child) || gone.contains(child))
+        pending.push_back(child);
+    }
+  }
+  return true;
+}
+
 void Cache::followGone(SupersededMemo &memo, const std::unordered_set<uint64_t> &gone) const {
   if (memo.seen.size() == gone.size())
     return;
@@ -4848,12 +4981,16 @@ void Cache::followGone(SupersededMemo &memo, const std::unordered_set<uint64_t> 
       return;
     memo.passed.insert(id);
     memo.answers.erase(id);
+    if (memo.copiedRank.contains(id))
+      memo.copiedAsked.insert(id);
   };
   for (const uint64_t each : gone) {
     ++searchVisits_;
     if (!memo.seen.insert(each).second || !kv_.contains(each))
       continue;
     takeBack(each);
+    if (goneUnread(each, gone))
+      continue;
     SupersededMemo::Walked walk;
     // To the second state that stops searches: whether a request went on
     // from the first (supersededNow's wentOn) reads the states below it.
