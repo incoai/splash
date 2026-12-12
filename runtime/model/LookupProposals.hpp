@@ -14,13 +14,6 @@
 
 namespace splash::model {
 
-// After a weak 15-token lookup, let the neural draft handle the next
-// cycle, or three if even the first token missed (DankAttn, on_burst_result).
-constexpr uint8_t burstCooldown(uint32_t accepted) noexcept {
-  if (!accepted) return 3;
-  return accepted < 8 ? 1 : 0;
-}
-
 // A request's tokens, its prompt and then every token its decode selects (an
 // anchor included), and for the latest of them the match: the earlier
 // occurrence of the longest suffix of the tokens, its length counted up to
@@ -105,6 +98,34 @@ private:
   uint32_t last_ = 0;
   uint32_t capped_ = 0;
   Match match_;
+};
+
+// History mode of DankAttn's Burst Edit, over the existing lookup index.
+// A window can span multiple decode cycles. Keep offsets only: appending
+// selections may move the index's underlying tokens between those cycles.
+class BurstWindow final {
+public:
+  struct Plan final {
+    uint32_t start = 0; // First proposal in the history, after this cycle's anchor.
+    uint32_t rows = 0;  // Remaining window including that anchor.
+    explicit operator bool() const noexcept { return rows != 0; }
+  };
+
+  [[nodiscard]] Plan plan(const LookupIndex &index, uint32_t remaining) const noexcept;
+  void drafted(uint32_t start, uint32_t matched, uint32_t proposed) noexcept;
+  void verified(Plan plan, uint32_t accepted, uint32_t rows, bool nextMatches) noexcept;
+  [[nodiscard]] bool continuing() const noexcept { return left_ != 0; }
+  [[nodiscard]] bool cooling() const noexcept { return wait_ != 0; }
+
+private:
+  uint32_t cursor_ = 0;
+  uint16_t window_ = 32;
+  uint16_t left_ = 0;
+  uint16_t confirmed_ = 0;
+  uint8_t good_ = 0;
+  uint8_t clean_ = 0;
+  uint8_t wait_ = 0;
+  bool warm_ = false;
 };
 
 // How a lookup token compares with the draft's candidates at its depth (the

@@ -450,11 +450,50 @@ void outcomesOfCycles() {
           "verify rows past the tree were accepted");
 }
 
-static_assert(splash::model::burstCooldown(0) == 3);
-static_assert(splash::model::burstCooldown(1) == 1);
-static_assert(splash::model::burstCooldown(7) == 1);
-static_assert(splash::model::burstCooldown(8) == 0);
-static_assert(splash::model::burstCooldown(15) == 0);
+static void historyBursts() {
+  using splash::model::BurstWindow;
+  std::vector<uint32_t> source(1200);
+  for (uint32_t i = 0; i < source.size(); ++i) source[i] = 100 + i;
+  LookupIndex index;
+  index.append(source);
+  index.append(std::span(source).first(20));
+  BurstWindow window;
+  require(!window.plan(index, 512), "a suffix alone triggered a burst");
+  window.drafted(4, 8, 8);
+  window.drafted(12, 8, 8);
+  require(!window.plan(index, 23) && window.plan(index, 24).rows == 24, "history minimum");
+  uint32_t pos = 20;
+  for (uint32_t size : {32u, 64u, 96u, 128u, 128u, 256u}) {
+    for (uint32_t left = size; left; left -= 16) {
+      const auto plan = window.plan(index, 512);
+      require(plan.rows == left && plan.start == pos, "window size or continuation offset");
+      window.verified(plan, 15, 16, left > 16);
+      index.append(std::span(source).subspan(pos, 16));
+      pos += 16;
+    }
+  }
+  auto partial = window;
+  partial.verified(partial.plan(index, 512), 15, 16, false);
+  require(!partial.plan(index, 512) && !partial.cooling(), "mismatching next anchor continued");
+  partial.drafted(pos - 4, 4, 4);
+  require(partial.plan(index, 512).rows == 32, "forward re-lock after an edit");
+  auto interrupted = window;
+  interrupted.verified(interrupted.plan(index, 512), 15, 16, true);
+  interrupted.drafted(0, 0, 7);
+  require(!interrupted.plan(index, 512), "batched step retained a stale cursor");
+  require(window.plan(index, 41).rows == 41, "output budget did not cap the window");
+  for (uint32_t count : {0u, 1u, 7u, 8u}) {
+    auto trial = window;
+    trial.verified(trial.plan(index, 512), count, 16, false);
+    const uint32_t wait = count == 0 ? 3 : count < 8 ? 1 : 0;
+    for (uint32_t i = 0; i < wait; ++i) {
+      require(trial.cooling() && !trial.plan(index, 512), "retried too soon");
+      trial.drafted(0, 0, 7);
+    }
+    require(!trial.cooling(), "cooldown grew across failed attempts");
+  }
+  require(!BurstWindow{}.plan(index, 512), "a request inherited another cursor");
+}
 
 int main(int argc, char **argv) {
   try {
@@ -470,6 +509,7 @@ int main(int argc, char **argv) {
     learnsFromOutcomes();
     greedyAndSampledLanesCountApart();
     outcomesOfCycles();
+    historyBursts();
   } catch (const std::exception &error) {
     std::cerr << "lookup_proposals_test: FAIL: " << error.what() << '\n';
     return 1;

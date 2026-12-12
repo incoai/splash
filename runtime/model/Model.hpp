@@ -908,6 +908,7 @@ struct ModelTelemetry final {
   bool verifyBudget = false;
   // Lookup-only verify blocks skip the neural draft, never target checking.
   bool burstEdit = false;
+  uint32_t burstMaxWindowRows = 0;
   uint64_t burstCycles = 0;
   uint64_t burstProposedTokens = 0;
   uint64_t burstAcceptedTokens = 0;

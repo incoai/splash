@@ -637,8 +637,8 @@ void writeModelTiming(json::Writer &w, const model::ModelTelemetry &telemetry) {
           .field("total_wall_ms", telemetry.totalDecodeWallSeconds * 1000.0);
     });
     w.object("burst", [&] {
-      w.field("enabled", telemetry.burstEdit)
-          .field("cycles", telemetry.burstCycles)
+      w.field("enabled", telemetry.burstEdit).field("cycles", telemetry.burstCycles)
+          .field("max_window_rows", telemetry.burstMaxWindowRows)
           .field("proposed_tokens", telemetry.burstProposedTokens)
           .field("accepted_tokens", telemetry.burstAcceptedTokens)
           .field("rejected_cycles", telemetry.burstRejectedCycles);
