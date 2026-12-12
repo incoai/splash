@@ -33,6 +33,8 @@ import time
 from contextlib import contextmanager, suppress
 from pathlib import Path
 
+from server import serve_options
+
 from . import models
 from .paths import PIN_OWNERS
 
@@ -134,8 +136,9 @@ def reason(error) -> str:
 
 def failure_kind(error) -> str | None:
     """What the app words a Hub, network or disk failure by
-    (models.ModelError.kind): no such repository, no connection, a
-    connection that dropped during the download ("interrupted"), access
+    (models.ModelError.kind): no such repository, no connection (a SOCKS
+    proxy's too, network_errors), a connection that dropped during the
+    download ("interrupted"), access
     denied, or a disk that filled ("disk", without the figures
     _require_room gives, as a disk can fill after that check, which counts
     the purgeable space macOS frees only as it is needed); None for any
@@ -149,6 +152,7 @@ def failure_kind(error) -> str | None:
         HfHubHTTPError,
         RepositoryNotFoundError,
     )
+    from socksio.exceptions import SOCKSError
 
     status = (
         error.response.status_code
@@ -161,7 +165,7 @@ def failure_kind(error) -> str | None:
         return "not_found"
     if status in (401, 403):
         return "auth"
-    if isinstance(error, (httpx.ConnectError, httpx.TimeoutException)):
+    if isinstance(error, (httpx.ConnectError, httpx.TimeoutException, SOCKSError)):
         return "offline"
     if isinstance(error, (httpx.NetworkError, httpx.RemoteProtocolError)):
         return "interrupted"
@@ -170,16 +174,25 @@ def failure_kind(error) -> str | None:
     return None
 
 
+def network_errors():
+    """What a Hub request raises where the Hub, the network, the cache or a
+    proxy fails: OSError, httpx's errors, and socksio's, which httpx raises
+    as they are where a SOCKS proxy's answer is no SOCKS reply, as ssh -D's
+    when its far end cannot reach the Hub (it closes the channel)."""
+    import httpx
+    from socksio.exceptions import SOCKSError
+
+    return (OSError, httpx.HTTPError, SOCKSError)
+
+
 @contextmanager
 def as_model_errors(context: str):
     """Report a Hub, network or cache failure in the block as a ModelError,
     "context: reason", which callers print without a traceback, classed for
     the app (failure_kind)."""
-    import httpx
-
     try:
         yield
-    except (OSError, httpx.HTTPError) as error:
+    except network_errors() as error:
         raise models.ModelError(
             f"{context}: {reason(error)}", kind=failure_kind(error)
         ) from error
@@ -745,14 +758,13 @@ class Repository:
             # alone took 67 ms of that start's 0.14 s). The clients take the
             # system's proxy from the environment (take_system_proxy).
             take_system_proxy()
-            import httpx
             from huggingface_hub import HfApi
 
             try:
                 info = HfApi().model_info(
                     name, revision=revision, files_metadata=True, timeout=HUB_TIMEOUT
                 )
-            except (OSError, httpx.HTTPError) as error:
+            except network_errors() as error:
                 why, kind = reason(error), failure_kind(error)
             else:
                 if not models.is_hex_digest(info.sha, 40):
@@ -900,6 +912,41 @@ class Repository:
 
     def identity(self):
         return {"repo": self.name, "revision": self.revision}
+
+
+def loop_adapter_folder(adapter, *, cached=False):
+    """The local folder --loop-adapter names: a local one as it is; a Hub
+    repository's (serve_options.HubLoopAdapter) once its files are in the Hub
+    cache, the commit the default branch names asked for and fetched unless
+    HF_HUB_OFFLINE is set (Repository.resolve). With cached, the files the
+    Hub cache holds at the commit it records for that branch are taken
+    without a request: `install/models.py prepare --loop-adapter` fetches an
+    adapter once, ahead of the offline starts that serve it. Where the Hub
+    does not answer and the snapshot that stands in lacks the folder, as
+    that of another adapter of the repository, the refusal is the Hub's, by
+    its kind; a download that fails is worded by its kind, as a model's
+    (as_model_errors)."""
+    if not isinstance(adapter, serve_options.HubLoopAdapter):
+        return adapter
+    with as_model_errors(f"cannot fetch {adapter}"):
+        if cached:
+            for commit in _cached_commits(adapter.repo, None, None):
+                path = snapshot(adapter.repo, commit) / adapter.folder
+                if all(
+                    (path / name).is_file() for name in serve_options.LOOP_ADAPTER_FILES
+                ):
+                    return path
+        names = [
+            f"{adapter.folder}/{name}" for name in serve_options.LOOP_ADAPTER_FILES
+        ]
+        repository = Repository.resolve(adapter.repo)
+        if repository.unreachable_reason and not repository.files.issuperset(names):
+            raise models.ModelError(
+                f"cannot fetch {adapter}: could not reach the Hub "
+                f"({repository.unreachable_reason}), and the Hub cache lacks it",
+                kind=repository.unreachable_kind,
+            )
+        return repository.download(names)[names[0]].parent
 
 
 def _paths(directory):

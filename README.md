@@ -89,7 +89,11 @@ BF16. Choose a variant with `--model OWNER/REPO:VARIANT`. BF16 weights take
 about twice the memory of Q8_0; `--weights auto` loads them as Q8_0.
 
 Splash also supports NVFP4 checkpoints from NVIDIA, RadixArk and Unsloth,
-and Ternary Bonsai 2 and 2.5 with vision.
+and Ternary Bonsai 2 and 2.5 with vision. It loads Qwen's
+[FP8](docs/models.md#fine-grained-fp8-targets) and
+[BF16](docs/models.md#16-bit-weights) releases too, and the
+[integer checkpoints](docs/models.md#integer-targets) of GPTQ, AWQ, AutoRound
+and llm-compressor.
 
 [Model formats and compatibility](docs/models.md#upstream-model-loading) ·
 [Models tested on 24 GB Macs](docs/performance.md#smaller-ggufs-on-24-gb-macs)

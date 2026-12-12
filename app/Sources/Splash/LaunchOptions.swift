@@ -3,7 +3,8 @@ import SwiftUI
 /// How a model starts: the `splash serve` options of `LaunchOption.all` the model picked can use,
 /// in one card, the main ones first and the others under Advanced, which opens them below it in the
 /// same card, each part under a band of its own. Each is on Auto or the server's own default until
-/// changed; a change applies the next time a model starts.
+/// changed; a change applies the next time a model starts, but GPU use's, which the model running
+/// takes at once (`Server.share`).
 struct LaunchOptions: View {
     @Environment(AppState.self) private var state
     @State var advanced = false

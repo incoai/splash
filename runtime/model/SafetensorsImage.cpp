@@ -710,7 +710,10 @@ private:
 
   // A tensor's bf16 values, which the kernels read: a BF16 tensor as stored,
   // an F16 one's values, each exactly a bf16 value (AWQ's and GPTQ's F16
-  // checkpoints cast bf16 weights), else refused.
+  // checkpoints cast bf16 weights), else refused as they are written. Its
+  // header shows its type, not its values: a plan of headers alone takes it
+  // (the installer's check), and the start that loads it refuses a value
+  // bf16 does not hold.
   void bfloat16Values(const std::string &name, std::vector<uint64_t> shape) {
     const SourceTensor &tensor = require(name, {"BF16", "F16"}, std::move(shape));
     if (tensor.dtype == "BF16") return image_.copy(rows(name, tensor, ggml::kBF16, 1, tensor.bytes));

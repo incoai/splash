@@ -104,6 +104,10 @@ public:
     throw std::logic_error("unconstrained benchmark requested a token mask");
   }
 
+  void pixelsRequested(uint64_t, std::span<const uint32_t>) override {
+    throw std::logic_error("text benchmark requested an image's pixels");
+  }
+
   void completed(uint64_t requestId, EngineFinishReason, bool, uint32_t,
                  uint32_t, uint32_t, std::span<const float> optionLogits,
                  const SpeculativeCounts &counts) override {

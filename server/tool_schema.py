@@ -121,6 +121,12 @@ class ToolPolicy:
         }
 
 
+def offers_calls(policy):
+    """Whether output under `policy`, a request's (None without tools), may
+    call a tool: tools are offered under a choice other than none."""
+    return policy is not None and bool(policy.schemas)
+
+
 class ParameterTypes:
     """The JSON types by which the values of a request's tool calls convert,
     read by the output projector as a call first names a tool, and kept for
@@ -542,12 +548,15 @@ def _applied(root):
             if not isinstance(ref, str) or not definitions:
                 continue
             ref = "#" + unquote(ref[1:])
-            reached = [
-                pointer
-                for pointer in definitions
-                if not ref.startswith("#/") or (ref + "/").startswith(pointer + "/")
-            ]
-            pending.extend(definitions.pop(pointer) for pointer in reached)
+            if ref.startswith("#/"):
+                # A pointer reaches at most one top-level definition, even
+                # when it continues into that definition's children.
+                pointer = "/".join(ref.split("/", 3)[:3])
+                if pointer in definitions:
+                    pending.append(definitions.pop(pointer))
+            else:
+                pending.extend(definitions.values())
+                definitions.clear()
 
 
 def _strict_schema(schema):
@@ -559,12 +568,21 @@ def _strict_schema(schema):
 
     A schema that other schemas of the same instance extend, as an allOf
     does, may declare only some of its properties, and closing it would
-    refuse the others; a schema composed that way where it applies
-    (_applied) is left as declared."""
+    refuse the others. Leave those schemas as declared. Where composition
+    occurs only below the root, the root itself still closes unless it
+    could be reused by reference in another context."""
     if any(_extended(node) for node in _applied(schema)):
-        return schema
-    output = copy.deepcopy(schema)
-    for node in subschemas(output):
+        if _extended(schema) or any(
+            node.keys() & {"$ref", "$dynamicRef", "$recursiveRef"}
+            for node in _applied(schema)
+        ):
+            return schema
+        output = schema.copy()
+        nodes = (output,)
+    else:
+        output = copy.deepcopy(schema)
+        nodes = subschemas(output)
+    for node in nodes:
         if not isinstance(node, dict):
             continue
         keys = set(node)
@@ -586,21 +604,43 @@ def _strict_schema(schema):
     return output
 
 
-def _strict_tool_schema(schema):
-    """The schema a strict tool's arguments are generated to: `_strict_schema`
-    of its parameters, except that parameters which say nothing but
-    annotations and identifiers (none, `{}`, `true`, a description, or only
-    `$defs`) are an object that takes no properties. Closed that way, such a
-    tool's arguments are `{}`; left to `_strict_schema`, which closes only a
-    node that says it is an object, they stayed any value."""
-    schema = _json_type_names(schema)
-    if schema is True:
-        schema = {}
-    if isinstance(schema, dict) and not (
-        set(schema) - SCHEMA_ANNOTATIONS - SCHEMA_IDENTIFIERS
+def _parameter_target(root):
+    """Follow only pure root references. A sibling assertion can change
+    which arguments the target accepts."""
+    node = root
+    seen = set()
+    while isinstance(node, dict) and (
+        node.keys() - SCHEMA_ANNOTATIONS - SCHEMA_IDENTIFIERS == {"$ref"}
     ):
-        return {**schema, "type": "object", "additionalProperties": False}
-    return _strict_schema(schema)
+        if id(node) in seen:
+            return None
+        seen.add(id(node))
+        node = _referenced(node, root)
+    return node
+
+
+def _strict_tool_schema(schema):
+    """Close a strict tool's parameters as an argument object, including
+    empty parameters that do not declare an object type."""
+    schema = _json_type_names(schema)
+    target = _parameter_target(schema)
+    if target is True or (
+        isinstance(target, dict)
+        and not target.keys() - SCHEMA_ANNOTATIONS - SCHEMA_IDENTIFIERS
+    ):
+        return {"type": "object", "additionalProperties": False}
+    strict = _strict_schema(schema)
+    # Like direct properties, properties behind a pure reference describe
+    # an object. Add its type at the call site, leaving other uses alone.
+    if (
+        target is not schema
+        and isinstance(target, dict)
+        and "properties" in target
+        and "type" not in target
+        and not _extended(target)
+    ):
+        return {**strict, "type": "object"}
+    return strict
 
 
 def _object_root(schema):

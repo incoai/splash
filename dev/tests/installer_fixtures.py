@@ -86,6 +86,57 @@ def safetensors_tensors(family):
     return tensors
 
 
+def mlx_config(family):
+    """family's MLX config.json: its mlx-config.json where it keeps one."""
+    mlx = CONFIGS / family.name.lower() / "mlx-config.json"
+    return family_config(family, mlx.name if mlx.exists() else "config.json")
+
+
+def qwen_tower(family, prefix, quantized=None):
+    """The tensors of the Qwen vision tower of family's MLX configuration
+    (mlx_config), name: (dtype, shape), under prefix, each the engine binds
+    (VisionLoader.cpp qwenPlan) in BF16; with quantized, the suffix of the
+    scales a quantized module keeps beside its packed weight (.scales,
+    .weight_scale or .weight_scale_inv), every linear module's weight packed
+    beside them."""
+    vision = mlx_config(family)["vision_config"]
+    hidden, side = vision["hidden_size"], vision["patch_size"]
+    merged = hidden * vision["spatial_merge_size"] ** 2
+    tensors = {}
+
+    def linear(name, rows, columns):
+        tensors[prefix + name + ".weight"] = (
+            ("U32", [rows, columns // 8]) if quantized else ("BF16", [rows, columns])
+        )
+        if quantized:
+            tensors[prefix + name + quantized] = ("BF16", [rows, columns // 64])
+        tensors[prefix + name + ".bias"] = ("BF16", [rows])
+
+    def norm(name):
+        for part in (".weight", ".bias"):
+            tensors[prefix + name + part] = ("BF16", [hidden])
+
+    patch = [hidden, vision["temporal_patch_size"], side, side, 3]
+    tensors[prefix + "patch_embed.proj.weight"] = ("BF16", patch)
+    tensors[prefix + "patch_embed.proj.bias"] = ("BF16", [hidden])
+    tensors[prefix + "pos_embed.weight"] = (
+        "BF16",
+        [vision["num_position_embeddings"], hidden],
+    )
+    for block in range(vision["depth"]):
+        stem = f"blocks.{block}."
+        norm(stem + "norm1")
+        linear(stem + "attn.qkv", 3 * hidden, hidden)
+        linear(stem + "attn.proj", hidden, hidden)
+        norm(stem + "norm2")
+        linear(stem + "mlp.linear_fc1", vision["intermediate_size"], hidden)
+        linear(stem + "mlp.linear_fc2", hidden, vision["intermediate_size"])
+    norm("merger.norm")
+    linear("merger.linear_fc1", merged, merged)
+    linear("merger.linear_fc2", vision["out_hidden_size"], merged)
+    return tensors
+
+
 def mlx_target(root, family, *, changes=None):
     """An MLX repository of family's target: its MLX config.json, with
     changes to its text model's keys (text_config, or a flat config's own),
@@ -93,8 +144,7 @@ def mlx_target(root, family, *, changes=None):
     language model of a real checkpoint of the family's
     (safetensors_tensors), without their data."""
     root.mkdir(parents=True, exist_ok=True)
-    mlx = CONFIGS / family.name.lower() / "mlx-config.json"
-    target = family_config(family, mlx.name if mlx.exists() else "config.json")
+    target = mlx_config(family)
     (target["text_config"] if "text_config" in target else target).update(changes or {})
     (root / "config.json").write_text(json.dumps(target))
     for name in ("tokenizer.json", "tokenizer_config.json"):
@@ -105,15 +155,17 @@ def mlx_target(root, family, *, changes=None):
     return root
 
 
-def mlx_shards(root, family, shards, rest):
+def mlx_shards(root, family, shards, rest, tower=None):
     """family's MLX target at root (mlx_target) split into an index's shards
     in place of its one model.safetensors: each tensor shards names in the
-    shard it names (a tower's, of no language model tensor, one BF16 value),
-    and every other tensor of the language model (safetensors_tensors) in the
-    shard rest, each shard the header of its tensors without their data."""
+    shard it names (a tower's, of no language model tensor, as tower gives
+    its dtype and shape, else one BF16 value), and every other tensor of the
+    language model (safetensors_tensors) in the shard rest, each shard the
+    header of its tensors without their data."""
     (root / "model.safetensors").unlink()
-    tensors = safetensors_tensors(family)
-    placed = dict.fromkeys(tensors, rest) | shards
+    language = safetensors_tensors(family)
+    tensors = (tower or {}) | language
+    placed = dict.fromkeys(language, rest) | shards
     (root / "model.safetensors.index.json").write_text(
         json.dumps({"weight_map": placed})
     )

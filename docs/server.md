@@ -69,11 +69,19 @@ stopped. While the engine restarts, the [serve record](#serve-record) says
 `Retry-After` the time until the next bound on the restart's start: when it
 should be ready, as long after its spawn as the start before took, then up to
 30 s more while it waits for memory the Mac refused ([errors](api.md#errors)).
-A request the failed engine was running that has no output yet, and carried no
-image, is re-run once on the restarted engine, its client seeing one start and
-no error; one with output, an image, or whose re-run fails too, gets 503
-`runtime_unavailable`, and one waiting for its re-run gets 500 `engine_failed`
-if restarts stop, or 503 `server_shutdown` if the server stops. An engine that
+A replacement waits for the previous engine to exit. If the old process
+outlives both stop periods, [`/health`](api.md) reports 503 until it exits.
+Waiting for that process to exit does not count as a failed start or use
+the replacement's startup timeout.
+
+Splash normally retries a request once if the failed engine produced no
+output. When recovery finds the old process still alive past both stop
+periods, it logs the delay and ends requests waiting for that retry.
+Those requests, requests that already produced output and failed retries
+get `runtime_unavailable`. The HTTP status is 503 if the response has
+not started. An open stream reports the error as an event. A request
+waiting for a retry gets 500 `engine_failed` if restarts stop or 503
+`server_shutdown` if the server stops. An engine that
 fails while it runs only re-runs is restarted at once, its failure counting
 toward neither the six nor the quarantine below. An engine whose
 loop leaves a status request unanswered for 30 seconds, while requests are
@@ -201,7 +209,7 @@ paths for `--model-dir`, `--draft-model` and `--mmproj`.
 | `--draft-model` | The family's released DFlash2 draft | A compatible repository or local directory containing the draft's BF16 weights, even for a quantized target. Splash quantizes the draft projections at load time. See [drafts](models.md#drafts). |
 | `--draft-revision` | The draft repository's default branch | A draft branch, tag or commit; a 40-hex commit pins the draft ([Revisions](#revisions)). |
 | `--language-only` | Off | Skip vision loading; image and PDF input is rejected. See [vision](models.md#vision). |
-| `--offline` | Off | Start the installed model without asking the Hub, as `HF_HUB_OFFLINE=1` does. See [revisions](#revisions). |
+| `--offline` | Off | Start the installed model without asking the Hub, as `HF_HUB_OFFLINE=1` does; a source checkout's build uses only installed packages and local wheel directories listed in `PIP_FIND_LINKS`. It ignores pip configuration files and other pip environment settings. See [revisions](#revisions). |
 | `--port` | `SPLASH_PORT` or `8000` | HTTP port. |
 | `--host` | `127.0.0.1` | HTTP bind address, or `unix:PATH` for a UNIX socket. See [network and authentication](#network-and-authentication). |
 | `--allowed-host` | No extra names | Additional HTTP Host name, e.g. `mymac.local`; repeatable. |
@@ -215,7 +223,7 @@ paths for `--model-dir`, `--draft-model` and `--mmproj`.
 | `--state-format` | `fp32` | Recurrent state storage: `fp32` or `bf16`. See [state precision](#state-precision). |
 | `--cached-states` | `int8` | Cached recurrent state storage: `int8` codes, or `exact`, in `--state-format`'s precision. See [state precision](#state-precision). |
 | `--ple-memory` | Auto | Qwen3.8-Flash-Next and Qwen4-35B-A3B: read the PLE n-gram table from the SSD through a host row cache of this size, e.g. `2G`; `off` loads the whole table, 28.8 GB of Flash-Next's IQ4_NL GGUF and 11.5 GB of Qwen4-35B-A3B's. Auto streams it through a cache of at most the rows of a 128K-token prompt, less where memory is short. See [PLE table streaming](#ple-table-streaming). |
-| `--ple-file-cache` | `auto` | A streamed PLE table (Qwen3.8-Flash-Next, Qwen4-35B-A3B), MLX or GGUF: `on` reads its rows through the macOS file cache while macOS reports normal memory pressure, `auto` only an MLX checkpoint's table on a Mac of 48 GB or more, while its file cache is also above its floor, and as `off` otherwise, so that a row read before, by this server or an earlier one, is a copy of its kept pages instead of SSD reads (three a row of an MLX checkpoint, one of a GGUF); the pages are outside `--max-memory`, macOS takes them back as other file pages, and they are dropped under memory pressure. `off` reads every row uncached. See [PLE table streaming](#ple-table-streaming). |
+| `--ple-file-cache` | `auto` | A streamed PLE table (Qwen3.8-Flash-Next, Qwen4-35B-A3B), MLX or GGUF: `on` reads its rows through the macOS file cache while macOS reports normal memory pressure, `auto` only a table with separate code, scale and bias planes on a Mac of 48 GB or more, while its file cache is also above its floor, and as `off` otherwise, so that a row read before, by this server or an earlier one, is a copy of its kept pages instead of SSD reads (three a row of an MLX checkpoint, one of a GGUF); the pages are outside `--max-memory`, macOS takes them back as other file pages, and they are dropped under memory pressure. `off` reads every row uncached. See [PLE table streaming](#ple-table-streaming). |
 | `--expert-memory` | Auto | MoE targets: the memory routed experts keep, e.g. `16G`; they stream through a store of exactly this size, which neither grows nor gives memory back, and read the other experts from the SSD when a step routes them; a size that holds every expert, or `off`, loads them all. Auto loads them all where memory holds them, else gives them what the context leaves, given back down to their floor while requests need it. See [streamed experts](#streamed-experts). |
 | `--sparse-kv-memory` | Auto | Qwen3.8-Flash-Next and Qwen4-35B-A3B: memory for the KV blocks read back from the SSD for requests whose KV is there, e.g. `1200M`; never below its floor; auto takes the memory the history staging already sets aside. See [KV on the SSD](#kv-on-the-ssd). |
 | `--idle-release` | `10m` | Time without a request before the engine unwires its memory and frees the weights and the prefix cache's memory, writing the cache to the SSD cache first; the next request restores the weights and reads back what it reuses. Without the SSD cache, or where it takes no more writes, the cache is dropped and the next turn prefills it again. `off` keeps all of it, though `POST /v1/memory/release` still frees the weights and the cache. See [weight loading](internals.md#weight-loading). |
@@ -231,7 +239,7 @@ paths for `--model-dir`, `--draft-model` and `--mmproj`.
 | `--default-reasoning-effort` | `SPLASH_DEFAULT_REASONING_EFFORT` or the template's | Effort of Chat and Responses requests that set none. See [default reasoning effort](#default-reasoning-effort). The desktop app's Thinking menu offers the efforts the installed model's own chat template tells apart, with its default named, as its installation recorded them (`reasoning` in its `model.json`, what `/v1/models` reports). |
 | `--thinking-token-budget` | `SPLASH_THINKING_TOKEN_BUDGET` or none | Thinking tokens of a request that sets no budget. See [thinking token budget](#thinking-token-budget). |
 | `--thinking-end-text` | `SPLASH_THINKING_END_TEXT` or the template's close | Text that ends thinking where a budget runs out, `</think>` its last token, which stands for Inkling 2's `<|end_message|>`; unset, the close the chat template writes after a reasoning. See [thinking token budget](#thinking-token-budget). |
-| `--strict-thinking` | `SPLASH_STRICT_THINKING` or off | While a request's thinking is open, never end its output on a stop token. See [strict thinking](#strict-thinking). |
+| `--strict-thinking` | `SPLASH_STRICT_THINKING` or off | While a request's thinking is open, never end its output on a stop token: `auto`, only a request that offers tools, as an agent's turn does; `on` (the flag alone), every one; `off`, none. See [strict thinking](#strict-thinking). |
 | `--chat-template-file` | The model's own | A Jinja chat template to render every request with, in place of the model's. See [custom chat templates](models.md#custom-chat-templates). |
 | `--max-request-size` | `128M` | Largest HTTP request body. See [request limits](api.md#request-limits-and-timeouts). |
 | `--max-image-pixels` | `4194304` | Maximum resized pixels per image. An image's vision scratch grows with its patches (pixels / 256), to about 600 MiB at the default for Qwen's tower and about 500 MiB for Inkling 2's. For Inkling 2, which pads an image rather than resize it, pixels / 256 is the most 20-pixel patches an image keeps its size within: 16,384 at the default, which is 4,096 tokens or about 6.5 megapixels ([Vision](models.md#vision)). |
@@ -240,6 +248,7 @@ paths for `--model-dir`, `--draft-model` and `--mmproj`.
 | `--queue-size` | `32` | Requests admitted at once, running or waiting; more get 503 with `Retry-After`. |
 | `--max-concurrent-requests` | `4` | Requests the engine runs at once, 1 to 8: its lanes, each holding a request from its start to its end, and a decode step holds a verify block of each (64 rows at four, 128 at eight). More let more clients be answered together, each a little slower, and take memory for their states and arenas. Where that streams more of the weights than four lanes would, the start logs both stores; else where it leaves less context than four would serve, with the same SSD cache staging and Neural Engine split and no more than `--max-context`, the start logs both contexts and `/status` reports four's as `memory_plan.budget.default_lanes_context_tokens` (0 otherwise). Where the planned memory holds fewer lanes' states beside one request of the context served, as at a tight `--max-memory` on a model whose lane state is large (181 MiB on Qwen3.6-35B-A3B), requests beyond those wait for a lane's memory although lanes are free: the start says how many run at once and what would hold one more (a larger `--max-memory`, a smaller `--expert-memory` where the routed experts stream, or a smaller `--max-context`), and `/status` reports it as `memory_plan.budget.concurrent_requests`. A step of more than 64 rows runs its projections on two row groups of the decode tiles: a decode step rounds no activations because other requests share it (`--activations`, below). |
 | `--decode-share` | `0.5` | Decode time owed per unit of prefill time while other requests generate. A request waiting for memory on its way back is owed it too, and the prompt's next unit waits for that memory until its last unit has ended for as long as it took, at most 500 ms. Higher keeps their output faster during a long prompt and slows that prompt; `0` alternates one command each. |
+| `--gpu-share` | `100` | The target share of GPU time, a whole percent from 50 to 100. Below 100 each prefill or decode command owes a pause of its duration times `(100 / PERCENT − 1)`. Once the commands owe 50 ms, the engine holds admission and planning back for all they owe. A command's time runs from its plan to its end, including waits for the server's masks or the SSD cache's reads. A draft-ahead tail can still run as a pause begins. On a 48 GB M5 Pro MacBook Pro (High Power mode) decoding Qwen4-35B-A3B UD-Q4_K_M for one client, 75 decoded at 73-75% of the speed at 100 with the GPU at 18 W instead of 24-25 W and the fans at about 5,000-5,300 rpm after 3-5 minutes instead of about 7,500, and 50 at 48-50% with 12 W and the fans at their floor, about 2,400 rpm, for the first 3 minutes and at about 4,100-4,300 after 7-11 minutes; an M5 Max Mac Studio, whose GPU runs a command a little slower after a pause, decoded at 70-73% and 44-48%, its GPU at 21-23 and 12-14 W instead of 30-32 W and 2-9 and 7-15 °C cooler, its fans at their floor at every share. It refuses less than 50: a command would wait longer than it ran, nine times as long at 10, a request cancelled while its prompt shares a command in passes with others would end only after their passes and the pauses between them, and a GPU that idles that long runs each command up to 40% slower (10 decoded at 7-8% of the speed), while 50 already halves the GPU's power. `POST /v1/gpu-share` changes it while the server runs, and `/status` reports it and the time the engine waited (`gpu_share`). See [GPU share](internals.md#gpu-share). |
 | `--disable-ane` | Off | Prefill on the GPU alone. By default a dense model's long prompts also use the Neural Engine when that is faster. See [Neural Engine prefill](internals.md#neural-engine-prefill). |
 | `--recalibrate-ane` | Off | Calibrate the Neural Engine's share of long prompts again at this start instead of taking the one this Mac kept, as after a start beside another client of the Neural Engine; needs the Neural Engine, which `--disable-ane` turns off. See [Neural Engine prefill](internals.md#neural-engine-prefill). |
 | `--activations` | `auto`; Inkling-2 and Qwen4-35B-A3B: `bf16` | On M5 and later Macs, whose GPUs multiply int8 at twice their bf16 rate, `auto` rounds activations to int8 where that is faster and leaves the others bf16: prefill chunks of more than 64 rows through a target's MLX 4-, 5- and 8-bit weights in groups of 64 and its Q8_0 weights (a GGUF's attention and GDN projections), a resident MoE model's MLX 4- and 5-bit experts too in chunks of six or more routes an expert (192 rows on Qwen3.6-35B-A3B), rounded per row and 64 inputs, about a quarter less time to the first token on Qwen3.8-27B MLX 4-bit; a Ternary-Bonsai (rotated PQ2_0) model's decode, its vocabulary heads included, in every projection plan of 16 rows or more whatever its lanes, 13-16% less time a cycle on a 20-core M5 Pro; and attention over the INT8 KV cache where a split reads 8 pages or more, 4-7% sooner first tokens at 32K-64K (see [KV cache precision](#kv-cache-precision)). An image encode keeps every activation bf16 under either value, an Inkling 2 Q8_0 projector's too ([Vision](models.md#vision)). `bf16` is a precision opt-out for evaluations and bf16 parity: every activation stays bf16, and a [persistent cache](#persistent-cache) keeps what it computes apart from what an `auto` run computed, so neither restores the other's. What `auto` costs, as next-token KL against bf16: about 2.2e-3 for Qwen3.8-27B MLX 4-bit's prefill on the GPU alone, 2.8e-4 for Bonsai's decode, and with INT8 queries 1.37x the KL the INT8 KV cache alone gives Qwen3.8-27B. The Neural Engine split, which multiplies its part in int8 whatever this option, has its own switch, `--disable-ane`. Each start prints one line once its warmup has planned every class of chunk and step, `Runtime precision on GPU family N with C cores: …`, that names how the target's 16-bit projections loaded (`--weights`: `q8, 16-bit projections as Q8_0` or `published, as their files store them`), the KV format, the cached states' storage and the activations it runs at: under `auto`, the int8 paths this model's plans took on that GPU (prefill chunks of more than 64 rows, rotated PQ2_0 projections in decode and in prefill chunks of up to 32 rows) and whether its attention scores INT8 queries over long histories, none of them on a Mac before M5; and whether a Neural Engine split serves, which multiplies its share in int8; `/status` reports `--cached-states` and `--activations` as `identity.cache.cached_states` and `activations`, beside the KV format. See [kernel selection](internals.md#kernel-selection). Inkling-2's default is `bf16`, since `auto` takes only about 3 to 8% off its prompts, and Qwen4-35B-A3B's, since its GGUFs' int8 paths take nothing off its prompts (4K and 32K prefill within 2%) while moving its next tokens most of any precision option (median KL 7.7e-3 against bf16); `--activations auto` gives either `auto`. |
@@ -513,11 +522,14 @@ A request refused at its start because neither memory nor the [SSD
 cache](#kv-on-the-ssd) holds it names its lane, tokens and
 `device_untracked_bytes` the same way, with what its least start needs
 (`memory_needed_bytes`) and what memory has for it (`memory_available_bytes`).
-A request with images is refused at its start, before it takes any memory,
-where its vision scratch and image buffers, its lane's state and its prompt's
-KV cannot fit together in what the memory plan holds a lone request: building
-the scratch would otherwise reclaim every cached prefix before the request
-failed for its KV. Where its KV can go to the [SSD cache](#kv-on-the-ssd) in
+A request with images is refused at its start, before it takes a lane,
+where its vision scratch and image buffers, its lane's state and the KV of its
+prompt through the command that writes the images' last rows cannot fit
+together in what a lone request's claims take, the plan's whole KV extents
+with a [streamed expert store](#streamed-experts) at its floor: building the
+scratch would otherwise reclaim every cached prefix before the request failed
+for its KV. Past that command the images' memory can be reclaimed, so an image
+early in a long prompt does not count against the rest of it. Where its KV can go to the [SSD cache](#kv-on-the-ssd) in
 less memory, it goes there instead, and is refused only where that cache
 cannot take it. Its message names the tokens of KV that fit beside its
 images. The client is told the prompt tokens memory holds the request now,
@@ -527,6 +539,15 @@ helps, which the log line names too: a shorter conversation, or a larger
 smaller image, a larger `--max-memory` or a smaller `--max-image-pixels`,
 which bounds the scratch; never a smaller `--max-context`, which sizes no
 memory a lone request lacks.
+
+Before a start takes a lane, the engine reserves space on the host for
+the RGB it requests beyond the restored prefix. Foreground requests share
+256 MiB, and normal and background requests together share another 256 MiB.
+The reservation covers frames still due as well as pixels received. It ends
+when the lane takes the images or the request ends, including cancellation.
+This limit is separate from the model buffers, frames in transit and the
+server's decoded image cache. See [images and PDFs](api.md#images-and-pdfs)
+for the overload and size errors.
 
 ### PLE table streaming
 
@@ -538,8 +559,10 @@ an MLX checkpoint's is its shards `ple.ple_embedding.ngram_embedding.shards.N`
 of quantized rows, each row read as its codes, scales and biases; a Model
 Optimizer checkpoint's, such as RadixArk's, its shards
 `ple.ple_embedding.ngram_embedding.shard_N` of E4M3 values, each row built
-as it is read into the bf16 of its values times the table's `weight_scale`,
-256 bytes a row)
+as it is read into the bf16 of its values times the table's `weight_scale`
+(read once at start, so a row is one read), 256 bytes a row, as
+Qwen4-35B-A3B's FP8 release's is; Qwen3.8-Flash-Next-FP8's,
+of rows of 160 values, BF16 rows as stored)
 is read by a handful of rows per token: 16 per position, eight heads each of
 the 2- and 3-gram hashes of the token and the tokens before it. With
 `--ple-memory auto`, the default ([memory and context](#memory-and-context)),
@@ -593,10 +616,12 @@ size with a warning.
   cache while macOS reports normal pressure, and `auto` only while its
   file-backed pages are also at or above the floor, sampled every 100 ms while
   rows are read; otherwise rows read uncached, and the pages kept stay for
-  macOS to take back. `auto` reads so only an MLX checkpoint's table on a Mac
-  of 48 GB or more (`tableFileCacheOf`), and a GGUF's table, or any on a
-  smaller Mac, as `off`: a GGUF's row is one read, which its cached pages did
-  not make faster (Qwen4-35B-A3B UD-Q4_K_M on an M5 Max and a 48 GB M5 Pro),
+  macOS to take back. `auto` reads so only a table whose rows are built from
+  planes, an MLX checkpoint's, on a Mac of 48 GB or more (`tableFileCacheOf`),
+  and a table of rows as stored, a GGUF's or a checkpoint's 16-bit or E4M3
+  one, or any on a smaller Mac, as `off`: such a row is one read, which its
+  cached pages did not make faster (Qwen4-35B-A3B UD-Q4_K_M on an M5 Max and
+  a 48 GB M5 Pro),
   and on a 36 GB M5 Max, over one server's 33 agent turns of MLX 4-bit, the
   table's kept pages made macOS compress 2.0-2.5 million pages against
   0.25-0.32 million uncached, with the floor test letting the reads through.
@@ -712,7 +737,8 @@ off` loads every expert, as a SIZE that holds them all does.
   them: each projection's codes, scales and biases, nine ranges an expert,
   and the repack kernel builds the slot's planes from them, bitwise those of
   the expert loaded whole. Experts a checkpoint stores otherwise (NVFP4 or FP8
-  with a tensor scale, FP8 with block scales, rows the image permutes) are
+  with a tensor scale, FP8 with block scales, integer codes with zero points,
+  16-bit rows loaded in another format, rows the image permutes) are
   built on the CPU. At the
   engine's 32 readers an SSD reads these ranges by their bytes: one range an
   expert reads within 3-12% of nine on a 48 GB M5 Pro and a 24 GB M6, so an
@@ -1711,17 +1737,39 @@ completions have no reasoning split and refuse a budget with 400.
 Qwen4-35B-A3B and Qwen3.8-Flash-Next sometimes select `<|endoftext|>` inside
 an open thinking block, more often deep in a long one, which ends the request
 there: the reply is reasoning alone, with `finish_reason` `stop`, no content and
-no tool call, and an agent takes its turn for finished. With `--strict-thinking`
-(or `SPLASH_STRICT_THINKING`), off by default, a chat request that starts in a
-thinking block selects no stop token until its thinking closes, at `</think>`
-or, where the output may call a tool, at a call's opening: in its place it
-selects the token the model ranks or draws next, so the model goes on thinking
-and closes the block itself. The rest of the output, and any request that
-starts outside thinking, ignores its stop tokens or generates under a grammar,
-selects as without it. A step of speculative decoding keeps no token past the
-close, whose next tokens are selected again with the stop tokens. Pair it with
-an output limit or a [thinking budget](#thinking-token-budget): thinking that
-would have stopped goes on until it closes.
+no tool call, and an agent takes its turn for finished. A chat request strict
+thinking holds, one that starts in a thinking block, selects no stop token
+until its thinking closes, at `</think>` or, where the output may call a tool,
+at a call's opening: in its place it selects the token the model ranks or draws
+next, so the model goes on thinking and closes the block itself.
+`--strict-thinking` (or `SPLASH_STRICT_THINKING`) says which requests it holds:
+
+- `off` (`0` or `false` in the variable), the default: none, so every
+  request ends as the model ends it.
+- `auto`: only those that offer tools, as an agent's turns do: tools offered
+  under a `tool_choice` other than `none`, in Chat, Responses and Messages
+  alike. A request without tools ends as the model ends it.
+- `on`, the flag alone (`1` or `true`): every one.
+
+Output under a grammar (a required or named tool, `parallel_tool_calls` false,
+a strict tool, a response format, `tool_choice` `none`) ends no thinking on a
+stop token in any mode: its grammar admits none before the close ([tool
+calls](api.md#tool-calls)). The rest of the output, and any request that starts
+outside thinking or ignores its stop tokens, selects as without it, as does
+every request of Inkling 2 and Flint, whose models open their own reasoning. A
+step of speculative decoding keeps no token past the close, whose next tokens
+are selected again with the stop tokens. Pair it with an output limit or a
+[thinking budget](#thinking-token-budget): thinking that would have stopped goes
+on until it closes, up to the context's end for a client that sets no limit.
+The desktop app's Finish thinking offers Off, the default, Agent Turns (`auto`)
+and Always (`on`); a switch kept on by an earlier version reads as Always.
+
+`/status` `strict_thinking` names the mode and counts, since the server
+started, the `requests` it held, and, of every request in any mode, those the
+output limit ended inside their thinking (`thinking_open_at_length`). A model
+such as Inkling 2 can return to thinking after emitting text. The Done line
+marks these two conditions independently with `strict thinking` and `thinking
+open at length`. The server does not count suppressed stop tokens.
 
 ## Agent launchers
 

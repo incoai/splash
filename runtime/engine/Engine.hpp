@@ -55,6 +55,12 @@ struct EngineConfig final {
   // Patches per image the server's --max-image-pixels allows; zero rejects
   // images.
   uint32_t maxImagePatches = ops::kMaximumImagePatches;
+  // The side of an image grid's patches in pixels, which sizes an image's
+  // pixels (ModelCapabilities::imagePatchPixels).
+  uint32_t imagePatchPixels = ops::kImagePatchPixels;
+  // Host RGB reserved across pending starts, separately for Foreground and
+  // for all other requests. The model's image buffers have their own claim.
+  uint64_t pixelStagingBytes = 256ULL << 20;
   // Decode time owed for each unit of time a prefill runs while requests of
   // equal or higher priority decode. At 0.5 a stream keeps about a third of
   // its solo rate through a long prefill, which meanwhile takes 1.5x as long;
@@ -78,11 +84,11 @@ struct EngineConfig final {
   // the next request (WeightResidency): the native loop's; empty where
   // nothing is released.
   std::optional<WeightResidencyConfig> weights;
-  // The tokens of KV the memory plan holds a lone request beside so many
-  // bytes more than its lane's state (EngineMemoryPlan::
-  // residentTokensBeside), by which a start whose images' vision memory and
-  // prompt cannot fit together spills, or else is refused at once
-  // (Engine::imagesFit); none checks nothing.
+  // The tokens of KV a lone request's claims take beside so many bytes more
+  // than its lane's state (EngineMemoryPlan::residentTokensBeside, lone), by
+  // which a start whose images' vision memory and prompt cannot fit together
+  // spills, or else is refused at once (Engine::imagesFit); none checks
+  // nothing.
   std::function<uint64_t(uint64_t)> residentTokensBeside;
 };
 
@@ -200,6 +206,8 @@ struct EngineSnapshot final {
   // Ended by their deadlines, counted neither cancelled nor failed (Engine::settle).
   uint64_t timedOut = 0;
   uint64_t failed = 0;
+  // The images whose pixels starts and resumes asked for (Engine::awaitsPixels).
+  uint64_t pixelsRequested = 0;
   uint64_t cacheHits = 0;
   uint64_t coldMisses = 0;
   uint64_t reusedTokens = 0;
@@ -247,6 +255,11 @@ struct EngineSnapshot final {
   // The host time of each tick that submitted a command, from its first
   // planning call (admission) to the command's submission.
   model::LatencyStats tickHostMilliseconds;
+  // The GPU share (Engine::setGpuShare), and the time of the pauses it made,
+  // each from a command's retirement, or the idle tick that began it, to the
+  // tick or the change of share that ended it.
+  uint32_t gpuSharePercent = 100;
+  double pausedMilliseconds = 0.0;
 };
 
 // KV blocks define prefix identity; composite recurrent state is attached
@@ -257,7 +270,7 @@ struct EngineSnapshot final {
 // reports an invalid request with std::invalid_argument, which the caller
 // answers with that request's error. Any other exception out of submit(), and
 // every exception out of tick(), cancel(), stop(), failRequest(),
-// provideMask(), collectLandings() and flushRestorePoints(), is
+// provideMask(), providePixels(), collectLandings() and flushRestorePoints(), is
 // engine-fatal: NativeRuntime reports EngineUnhealthy and the process exits.
 // Code below them therefore does not roll back on an exception; the only
 // cleanup on that path is RAII teardown itself needs (state IO drains,
@@ -283,6 +296,13 @@ public:
   void stop(uint64_t requestId);
   void failRequest(uint64_t requestId, LaneOutcome outcome, std::string message);
   void provideMask(uint64_t requestId, std::span<const uint32_t> words, std::span<const uint32_t> forced);
+  // The pixels of the image of a request's span, by its index in the request,
+  // as the engine asks for them (EngineEventSink::pixelsRequested): the
+  // request starts once every image it asked for is there, and keeps them
+  // until it does. Pixels of an image it holds or of a span it does not
+  // have, or not of the image's size, fail the request (InvalidPixels); an
+  // unknown id is ignored.
+  void providePixels(uint64_t requestId, uint32_t span, std::vector<uint8_t> pixels);
   void setCompletionNotifier(std::function<void()> notifier);
 
   // While the weights are released or being restored (weightsHeld), a tick
@@ -331,6 +351,18 @@ public:
   [[nodiscard]] bool releaseWeights(double nowMilliseconds);
   // At Ready: the idle release counts from here, not from warmup.
   void startIdleClock(double nowMilliseconds);
+  // The share of the time the engine keeps the GPU at work, in percent, from
+  // kLeastGpuSharePercent to 100 (100 until set): below 100 each command owes
+  // a pause of its own time, from its plan or the pause before it to its
+  // retirement, times 100 / percent - 1, and once the commands owe
+  // kGpuSharePauseMilliseconds a retirement holds the next plan back for all
+  // they owe (tick), so that the GPU idles, draws less power and the fans
+  // slow down; an engine with nothing to do pays what they owe as it idles.
+  // Every command still runs at full speed; a pause follows prefill and
+  // decode alike and holds every lane. A change, at `nowMilliseconds`, ends
+  // the pause in effect and what the commands owed; the share in effect
+  // again changes nothing.
+  void setGpuShare(uint32_t percent, double nowMilliseconds);
   // Restoring from the arrival of a request that found them released.
   [[nodiscard]] WeightsSnapshot weightsSnapshot() const;
   // Neither released nor being restored; true for an engine with no weights
@@ -480,6 +512,10 @@ private:
     uint64_t resumeKvTargetTokens = 0;
     ResourceWait resourceWait;
     ClaimHandle claim;
+    // The spans of the images whose pixels it asked for at its latest attempt
+    // to start (awaitsPixels), not yet there: admission passes it by until
+    // they are.
+    std::vector<uint32_t> pixelsAwaited;
     // The latest attempt to start it was refused memory, or the SSD cache's
     // quota of active KV. While the scheduler wants it, it holds back the
     // starts the scheduler wants after it that compete for it
@@ -603,7 +639,8 @@ private:
     std::vector<std::vector<LaneCapture>> captures;
     std::unique_ptr<ModelBatchTicket> ticket;
     // Where the engine's time for this command starts: the previous
-    // command's retirement when the engine stayed busy, else its plan.
+    // command's retirement, or the end of the pause after it, when the engine
+    // stayed busy, else its plan.
     double startedMilliseconds = 0.0;
   };
   enum class Prepared : uint8_t {
@@ -649,9 +686,10 @@ private:
   // spill, Spill only when its projection's Resident KV is more than its
   // Spill peak (its floor, and the larger of the staging its prompt's
   // history takes and its lane's hot block floor, priced as laneDemand
-  // prices it), and either its images do not fit beside its prompt's
-  // Resident KV in what a lone request may take (imagesFit, its probe's
-  // cached tokens restored) or memory for the Resident KV, less the pages in
+  // prices it), and either its images do not fit beside the Resident KV of
+  // its prompt through the command that writes their last rows in what a
+  // lone request may take (imagesFit, its probe's cached tokens restored) or
+  // memory for the Resident KV, less the pages in
   // memory of the chain it restores (Cache::residentChainPages), beside
   // every lane's projected growth (laneDemand) is not there for its start
   // without the expert store, as the governor finds it keeping that chain,
@@ -1331,11 +1369,18 @@ private:
   // Whether a Resident start's images fit beside its prompt's KV in what a
   // lone request may take (EngineConfig::residentTokensBeside): with none
   // held or encoded, its vision scratch and image buffers, its lane's state
-  // and its prompt's KV. Its refusal otherwise, which takes nothing: the
-  // vision scratch would make the governor reclaim every cached prefix
-  // before the request failed for its KV. One whose KV the SSD cache holds in
-  // less memory spills instead (placement).
+  // and the KV of its prompt through the command that writes the images'
+  // last rows, past which their memory is reclaimable. Its refusal
+  // otherwise, which takes nothing: the vision scratch would make the
+  // governor reclaim every cached prefix before the request failed for its
+  // KV. One whose KV the SSD cache holds in less memory spills instead
+  // (placement).
   [[nodiscard]] std::optional<LaneEnd> imagesFit(const Request &request, uint32_t restoredTokens) const;
+  // Make room for pixels already received and the frames still due, or end
+  // the request. A start needing frames cannot take a lane in either case.
+  [[nodiscard]] bool reservePixels(Request &request, uint64_t bytes);
+  // Whether missing pixels held up or ended this start or resume.
+  [[nodiscard]] bool awaitsPixels(Request &request, uint32_t restoredTokens);
   // The end of a request that cannot fit even alone: what it could not
   // allocate and why, and its memoryShortfall; for a Resident lane, the
   // prompt tokens its KV and the free blocks beside hold it.
@@ -1398,8 +1443,22 @@ private:
   std::function<void()> completionNotifier_;
   std::optional<Pending> pending_;
   PassCommand passCommand_{scheduler_, [this](uint64_t id) { return requests_.at(id).pendingEnd.has_value(); }};
-  // When the latest command retired, until a tick finds nothing to do.
+  // When the latest command retired, or the pause after it ended, until a
+  // tick finds nothing to do.
   std::optional<double> busySinceMilliseconds_;
+  // setGpuShare's; below 100 the pause the commands since the latest one owe
+  // (less, after a late pause, its lateness), and the pause after the latest
+  // command, or after the engine found nothing to do: from then until the
+  // next plan may start. Only a pause after a command leaves its lateness as
+  // credit; it holds that command's lanes (tick's resource waits).
+  uint32_t gpuShare_ = 100;
+  double gpuShareOwedMilliseconds_ = 0.0;
+  struct Pause final {
+    double since = 0.0, until = 0.0;
+    bool credits = true;
+    std::vector<uint64_t> lanes;
+  };
+  std::optional<Pause> pause_;
   // The next prefill unit's wait for a decoder whose memory lands
   // (Scheduler::waitsUntil), as the last tick left it: since the tick that
   // began it, until the scheduler's bound, when the loop wakes. Every tick

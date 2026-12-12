@@ -432,9 +432,9 @@ def parse_args(argv=None):
     parser.add_argument("--models", type=Path, default=MODELS)
     parser.add_argument(
         "--model",
-        required=True,
         type=serve_options.parse_model_id,
-        help="Hugging Face repository ID (owner/repo[:variant])",
+        help="Hugging Face repository ID (owner/repo[:variant]); prepare "
+        "--loop-adapter alone takes none",
     )
     parser.add_argument("--revision", help="optional upstream branch, tag or commit")
     parser.add_argument(
@@ -452,10 +452,20 @@ def parse_args(argv=None):
         help="skip vision preparation and loading",
     )
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("prepare").add_argument(
+    prepare = commands.add_parser("prepare")
+    prepare.add_argument(
         "--json-progress",
         action="store_true",
         help="also report download progress as JSON lines on stdout",
+    )
+    prepare.add_argument(
+        "--loop-adapter",
+        type=serve_options.parse_loop_adapter,
+        metavar="FOLDER",
+        help="also fetch this loop adapter, a Hub repository's folder as "
+        "OWNER/REPO:FOLDER, into the Hub cache, for starts without the Hub "
+        "(--offline) to serve; one the cache holds is taken as it is, without "
+        "the Hub, and a local folder as it is",
     )
     commands.add_parser("verify").add_argument("--full", action="store_true")
     commands.add_parser("link", help="print the selection link")
@@ -464,6 +474,23 @@ def parse_args(argv=None):
         help="remove the model's installations and the Hub cache files no other uses",
     )
     args = parser.parse_args(argv)
+    if args.model is None and getattr(args, "loop_adapter", None) is None:
+        parser.error("the following arguments are required: --model")
+    if args.model is None:
+        # prepare --loop-adapter alone: a model's options would be dropped.
+        given = [
+            option
+            for option, value in (
+                ("--revision", args.revision),
+                ("--draft-model", args.draft_model),
+                ("--draft-revision", args.draft_revision),
+                ("--language-only", args.language_only),
+            )
+            if value
+        ]
+        if given:
+            need = "needs" if len(given) == 1 else "need"
+            parser.error(f"{' and '.join(given)} {need} --model")
     if args.draft_revision is not None and local_draft(args.draft_model):
         parser.error(DRAFT_REVISION_OF_A_DIRECTORY)
     return args
@@ -483,14 +510,17 @@ def local_draft(draft_model) -> bool:
 
 def main(argv=None):
     args = parse_args(argv)
-    selection = Selection.of(
-        args.models,
-        args.model,
-        revision=args.revision,
-        language_only=args.language_only,
-        draft_model=args.draft_model,
-        draft_revision=args.draft_revision,
-    )
+    # None for prepare --loop-adapter alone.
+    selection = None
+    if args.model is not None:
+        selection = Selection.of(
+            args.models,
+            args.model,
+            revision=args.revision,
+            language_only=args.language_only,
+            draft_model=args.draft_model,
+            draft_revision=args.draft_revision,
+        )
     if args.command == "link":
         print(selection.link)
         return 0
@@ -502,8 +532,11 @@ def main(argv=None):
         if args.command == "prepare":
             if args.json_progress:
                 hub.report_json_progress()
-            outcome = upstream.prepare(selection)
-            if args.json_progress:
+            if selection is not None:
+                outcome = upstream.prepare(selection)
+            if args.loop_adapter is not None:
+                hub.loop_adapter_folder(args.loop_adapter, cached=True)
+            if args.json_progress and selection is not None:
                 # What it did, last, which the app words.
                 print(json.dumps({"event": "prepared", "outcome": outcome}), flush=True)
         elif args.command == "remove":

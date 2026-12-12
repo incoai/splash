@@ -323,9 +323,10 @@ weights, and its quantized tensors of a float projection (Inkling 2's
 message gates, which its fused gate kernels read as F32 rows, and its sink
 projections), which the GPU decodes as GGML does.
 In the second conversion, a
-Model Optimizer, compressed-tensors or fine-grained FP8 target's RMSNorm
-weight `w`, stored 1
-below the weight the norm multiplies by, loads as
+safetensors target's RMSNorm weight `w` stored 1 below the weight the norm
+multiplies by, as transformers' checkpoints store theirs (Model Optimizer's,
+compressed-tensors', fine-grained FP8's, GPTQ's, AWQ's, AutoRound's and the
+16-bit releases', which a start tells by its q and k norms' mean), loads as
 the F32 `1 + w` ([Model Optimizer targets](models.md#model-optimizer-targets)), which
 can round where `|w| < 2^-16` or `|w| >= 2^24`. Loading rounds the draft's
 projections only as MLX's affine quantization does ([Drafts](models.md#drafts)). A
@@ -998,13 +999,17 @@ every projection
   command runs, so a memory-limited restore warmup leaves none of its kernels
   to serving, and what a state captured inside a chunk runs, which no warmup
   captures (Flash-Next's PLE history, `QwenTarget::addInsideCapture`);
-- a decode of each width the memory plan holds, and a state restore. Each
-  decode also creates, without running it, its verify after the longest
-  history the target serves: each choice a verify's history makes has one
-  threshold, whose other side the decodes' short history does not take,
-  INT8 queries past 7.2K tokens on Apple10 and Flash-Next's sparse attention
-  past 2,048 (its indexer's scoring and selection, and the attention's block
-  lists, which a prefill past 2,048 tokens runs too);
+- a decode of each width the memory plan holds beside the state a restore
+  caches, and that restore where the plan holds a lane beside its state (it
+  takes a lane the decodes left idle), both beside what the start holds from
+  its outset, the KV runway and a spilling target's Index runway and readers'
+  tables (`EngineMemoryPlan::warmup`). Each decode also creates, without
+  running it, its verify after the longest history the target serves: each
+  choice a verify's history makes has one threshold, whose other side the
+  decodes' short history does not take, INT8 queries past 7.2K tokens on
+  Apple10 and Flash-Next's sparse attention past 2,048 (its indexer's
+  scoring and selection, and the attention's block lists, which a prefill
+  past 2,048 tokens runs too);
 
 and it prepares the sampling kernels' dispatches without running them
 (`MetalBackend::preparePipelines`). What memory keeps from running
@@ -1018,8 +1023,9 @@ more, a wait its request notices, as a cold pipeline of every GGUF format's
 seconds were.
 
 The start counts its warm-up in steps, a command each: the prefill of the most
-rows, each row class's, each decode width a batch may take (one the plan does
-not hold, or memory keeps from running, ends at once) and the state restore.
+rows, each row class's, each decode width a batch may take and the state
+restore (one the plan does not hold, or memory keeps from running, ends at
+once).
 Warming says how many of all have ended, as the warm-up begins and as each
 step ends ([Native protocol](#native-protocol)); the server prints each
 (`Warming up · 3 of 11 steps`) and writes it to its serve record, from which
@@ -1414,8 +1420,9 @@ bitwise as in one chunk, and refuses floor and elastic chunks one unit short, a 
 or chunks made for another block; `gguf-moe-e512` runs all of it at Qwen3.8-Flash-Next's 512 experts
 and `gguf-moe-sigmoid` at Flint's routing, a sigmoid router's top 6 and two ungated shared slices, on
 8- and 32-row tiles alone (with `SPLASH_TEST_FORMATS=<kQuantFormats names,...>`, `gguf-dequant`,
-`gguf-projection` and the `gguf-moe` suites run those formats' sections alone, so a format's change
-fits one hold of a shared GPU);
+`gguf-projection` and the `gguf-moe` suites run those formats' sections alone, each format with the
+partners a whole run gives it, so a format's change fits one hold of a shared GPU and runs the
+combinations a whole run does; a name of no format is refused);
 and `expert-store`, streamed experts at four shapes bitwise against the resident ones, in loads
 of every kind, through a release and a restore, in a floor and three smaller elastic chunks,
 beside a size of one block, which the store reads whole into its floor
@@ -3344,7 +3351,7 @@ verify left, on the GPU (`ops::DraftAttention::addAhead`): each lane's
 anchor, the last token it retained, and its next position, the cycle's plus
 the rows it retained, which give the draft's block, its RoPE rows and its
 attention's cache lengths. The next cycle continues the tail, its first part
-the draft's head and proposals, only where the same lanes in the same state
+the draft's head and proposals, only where the same requests in the same state
 lanes decode at the positions and anchors the tail derived, no constrained
 lane among them, and no command came between (`Runtime::Impl::
 continuesDraftAhead`); its GPU time then adds the tail's run, not the
@@ -3491,6 +3498,104 @@ tenth of its rate, the longest gap was 1,543 ms, as with no wait, where waits of
 235 ms that pass owes made it 1,780 ms: the copies of five of the eight conversions
 outlasted the wait, the GPU idle for the 471 to 474 ms of a pass, and those of three
 landed within it, past the debt. These policies do not extend client deadlines.
+
+### GPU share
+
+A Mac that serves for long grows loud: on a 64 GB M5 Pro MacBook Pro, one client
+decoding Qwen4-35B-A3B takes the fans from 1,400 rpm to 3,400-4,000 within three
+minutes, while macOS still reports the thermal state `nominal` or `fair`. The
+engine's GPU share (`--gpu-share`, `POST /v1/gpu-share`, `Engine::setGpuShare`),
+a whole percent from 50 (`kLeastGpuSharePercent`) to 100, trades speed for
+power and fan noise. Below 100 percent each prefill or decode command owes
+a pause of its duration times `(100 / share − 1)`. Once the commands owe 50 ms
+(`kGpuSharePauseMilliseconds`), the engine holds admission and planning
+back for all they owe. Every lane shares the rule. The engine times a
+command from its plan to its retirement, including waits for the server's
+masks (`ConstrainedDecodeTicket`) or the SSD cache's reads. Starting the
+clock after any preceding pause keeps the pauses from compounding. The
+model's cost samples (`StepCosts::observeContext`, `CostLine::observe`)
+also start after the pause. Warmup runs at full speed. The selected share
+takes effect at Ready, as a `GpuShare` frame sent before Ready does.
+
+A decode command can retire with its draft-ahead tail still on the GPU.
+A command that continues the tail adds to its GPU time
+(`model_timing.decode.*_gpu_ms`) only the part of the tail's run before
+the command's own first buffer starts. GPU time can overlap the quota
+pause. It excludes any idle gap between the tail and that buffer.
+
+On the 48 GB M5 Pro MacBook Pro, with
+`--verify-rows auto`, the decode commands at 50 verified 4% fewer rows (5.71
+against 5.96) for the same tokens a command (2.72 against 2.73). The loop wakes for a pause's end on a
+millisecond timer, a little late; the lateness is credit, up to 50 ms, that the
+commands after it owe less. An engine with nothing to do pays what its
+commands owed as it idles: a request that comes sooner waits for the rest, and
+idleness earns no credit. A change of the share ends the pause in effect and
+what was owed. At 100, the default, nothing is owed and no command waits: a
+branch at each retirement and at each tick with nothing to do is all it adds,
+and the same greedy replies give the same tokens as before. Host steps spin at
+every share
+([Host steps](#host-steps)): with their spins off below 100, the same shares
+ran with the same fan speed and power.
+
+A pause after every command instead fell short of the share: each pause, a
+few to 25 ms, ended about 2 ms late, and a command after an idle GPU ran slower.
+On a 48 GB M5 Pro MacBook Pro decoding Qwen4-35B-A3B, three chat replies at each
+share, a pause after every command waited 27% more than its command owed at 75
+and 9% more at 50, and a decode command took 3-4% longer than at 100, so that 75
+ran at 68% of the speed at 100 and 50 at 46% (on 12-08 the 64 GB Mac decoded
+34-36% and 54-57% slower). With the pauses the commands owe, the same replies
+waited 0.99 and 1.00 times what they owed, a decode command took 1% less and 2%
+more than at 100, and 75 ran at 76% of the speed at 100, 50 at 49%.
+
+Qwen4-35B-A3B UD-Q4_K_M decoding for one client, the share changed while it
+decodes, once raised 50, 75, 100 from a cool Mac and once lowered 100, 75, 50,
+each for 2.5 to 5 minutes, over its last 45 s, and on the MacBook Pro once 50
+alone for 11.7 minutes from a cool Mac (12-10, macOS 27); the decode speed is
+against 100 in the same run:
+
+| Mac | Share | Decode | Fans | GPU power | System power | GPU, hottest sensor |
+|---|---|---|---|---|---|---|
+| 48 GB M5 Pro MacBook Pro, High Power | 100 | 1 | about 7,500 rpm, reached in 2.5 minutes from the floor | 24-25 W | 78-80 W | 92-96 °C |
+| | 75 | 0.73 | 5,000-5,300 rpm after 3-5 minutes, from 2,400 or from 7,500 | 18 W | 64 W | 85-91 °C |
+| | 50 | 0.49 | 2,410 rpm, the floor, for the first 3 minutes; 4,100-4,300 rpm after 7-11 | 12 W | 47-48 W | 77-89 °C |
+| M5 Max Mac Studio | 100 | 1 | 1,000-1,010 rpm | 30-32 W | 105-112 W | 62-66 °C |
+| | 75 | 0.72 | 1,000 rpm | 21-23 W | 83-90 W | 57-59 °C |
+| | 50 | 0.46-0.48 | 1,000 rpm | 12-14 W | 63-68 W | 51-54 °C |
+
+The GPU's power follows the share. Whether the fans follow depends on the Mac:
+the Studio's stayed at their floor at every share, while its GPU ran 2-9 and
+7-15 °C cooler. The MacBook Pro's follow the heat: they reached about
+7,500 rpm at 100 within 2.5 minutes; at 75 they ran at 5,000-5,300 after
+3-5 minutes, from below and from above, each run still moving; at 50 they stayed
+at their floor for 3 minutes, until the GPU reached 89 °C, then rose to
+4,100 rpm after 7 minutes, and, after another program's burst of work had
+taken them to 6,700, came back down to 4,300 after 11 minutes (the 50 alone
+run): a lower share slows the fans by about a third at 75 and 45% at 50, and
+delays their rise, but leaves them off their floor in a long decode. The pauses
+are what the commands owe, within 3% (`gpu_share.paused_ms` against
+`metrics.decode_cycle_ms`), and the speed follows the share as far as a command
+after a pause runs as fast: three greedy replies of the same tokens decoded at
+75.2% and 49.5% of the speed at 100 on the MacBook Pro, whose commands took 0.1%
+and 1% longer, and at 70% and 45% on the Studio, whose commands took 8% and 11%
+longer (over the sustained decode, 72% and 48%). Every share gave the same
+tokens.
+
+The engine and the server refuse a share below 50, and the app offers 100, 75
+and 50 alone (Full, Balanced, Quiet). Below 50 each command owes more than its
+own time, nine times at 10, and the share buys less: at 10 the GPU idled so
+long before each command that it took 23% (MacBook Pro) and 41% (Studio)
+longer, and 10 decoded at 8% and 7% of the speed at 100. A request cancelled
+while its prompt shares a command in passes with other lanes ends with that
+command's last pass (`PassCommand`), so the pauses between the passes delay
+its end too: at 10 by about 18 s after 2 s of passes, at 50 by as long as the
+passes took. And 50 already halves the GPU's power.
+
+Pacing is the one measure that works the same on every Mac without sensors or
+root: fewer lanes, smaller prefill chunks or other formats change what a
+command does, not how much of the time the GPU works, and the Neural Engine
+takes part only in a dense model's long prompts. A cap on the rows a decode
+step verifies would cut each command's work instead, at the cost of accepted
+tokens.
 
 ### Resource waits
 
@@ -4248,8 +4353,8 @@ Request logs omit bodies; full crash traces require explicit
 last frames of an engine that fails after Ready, at most 512 and 16 MiB, are
 written to `~/Library/Logs/Splash/crash/`, which keeps the newest four traces
 within 64 MiB; a start that fails was sent nothing to replay, and writes none.
-A frame over 16 MiB, such as a request with large images, is kept only as a
-marker with its size and SHA-256 (`omitted_frames` counts them), and a trace
+A frame over 16 MiB, such as an image's pixels at Inkling 2's largest size, is
+kept only as a marker with its size and SHA-256 (`omitted_frames` counts them), and a trace
 missing engine input that way cannot be replayed.
 `python -m server.crash_trace <trace>`, run from the checkout root, replays a
 trace.

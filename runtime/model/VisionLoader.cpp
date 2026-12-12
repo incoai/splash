@@ -10,6 +10,7 @@
 #include <sys/mman.h>
 
 #include <algorithm>
+#include <array>
 #include <string_view>
 #include <cerrno>
 #include <cmath>
@@ -75,18 +76,12 @@ vision::Input input(std::string name, SourceTensor tensor) {
   return {std::move(name), std::move(tensor)};
 }
 
-// The prefixes a safetensors checkpoint gives a Qwen tower's tensors: MLX's
-// vision_tower.*, transformers' model.visual.* (as Model Optimizer keeps it),
-// model.vision_tower.* (mlx-community's Qwen4-35B-A3B conversions) and
-// MLX-LM's visual.* (ukisai/Swift-1.5-4bit-MLX).
-constexpr std::string_view kTowerPrefixes[] = {"vision_tower.", "model.visual.", "model.vision_tower.", "visual."};
-
 // A safetensors checkpoint's unquantized tower, under the prefix whose patch
-// embedding it holds (kTowerPrefixes). The patch embedding's order its shape
-// tells: MLX's Conv3d weight [output, frame, patch-row, patch-col, channel],
-// which preparation reorders, or transformers' [output, channel, frame,
-// patch-row, patch-col], in the image's order already, or that weight
-// flattened to [output, channel * frame * patch-row * patch-col]
+// embedding it holds (vision::kCheckpointPrefixes). The patch embedding's
+// order its shape tells: MLX's Conv3d weight [output, frame, patch-row,
+// patch-col, channel], which preparation reorders, or transformers' [output,
+// channel, frame, patch-row, patch-col], in the image's order already, or
+// that weight flattened to [output, channel * frame * patch-row * patch-col]
 // (mlx-community's Qwen4-35B-A3B conversions, equal to the release's Conv3d
 // weight flattened, read 12-03), both of which the writer copies as stored.
 void bindCheckpoint(const SafetensorsCheckpoint &checkpoint, const ops::VisionLayout &layout, Plan &plan) {
@@ -96,17 +91,12 @@ void bindCheckpoint(const SafetensorsCheckpoint &checkpoint, const ops::VisionLa
     return checkpoint.find(std::string(prefix) + "patch_embed.proj.weight") != nullptr;
   };
   // Of none, MLX's, which a refusal then names.
-  const auto found = std::ranges::find_if(kTowerPrefixes, holds);
-  const std::string prefix = found == std::ranges::end(kTowerPrefixes) ? mlxPrefix : std::string(*found);
+  const auto found = std::ranges::find_if(vision::kCheckpointPrefixes, holds);
+  const std::string prefix =
+      found == std::ranges::end(vision::kCheckpointPrefixes) ? mlxPrefix : std::string(*found);
   for (auto &s : plan.sections) {
     const std::string name = prefix + s.mlx.substr(mlxPrefix.size());
-    // A quantized module keeps its scales beside the packed weight.
-    const auto stem = name.substr(0, name.rfind('.'));
-    for (const auto &scales : {stem + ".scales", stem + ".weight_scale"})
-      if (const SourceTensor *quantized = checkpoint.find(scales))
-        throw WeightStoreError("the vision tower is quantized (" + scales + " in " + quantized->file->path().string() +
-                               "); preparation needs BF16, F16 or F32 vision weights");
-    const auto &tensor = checkpoint.require(name);
+    const SourceTensor &tensor = vision::checkpointTensor(checkpoint, name);
     const std::vector<uint64_t> mlxPatch{s.rows, 2, p, p, 3}, imagePatch{s.rows, 3, 2, p, p},
         flatPatch{s.rows, 3 * 2 * p * p};
     const bool matches = s.patch            ? tensor.shape == mlxPatch || tensor.shape == imagePatch ||
@@ -202,19 +192,19 @@ struct VisionLoader::Planned {
 };
 
 VisionLoader::VisionLoader(const std::filesystem::path &directory, VisionSource source,
-                           const ops::VisionLayout &layout) {
+                           const ops::VisionLayout &layout, SourceContents contents) {
   requireVisionLayout(layout);
   auto planned = std::make_shared<Planned>();
   planned->layout = layout;
   planned->plan = plan(layout);
   const bool inkling = layout.tower == ops::VisionTower::Inkling;
   if (source == VisionSource::Safetensors) {
-    planned->checkpoint = std::make_unique<SafetensorsCheckpoint>(directory);
+    planned->checkpoint = std::make_unique<SafetensorsCheckpoint>(directory, contents);
     if (inkling) bindInklingCheckpoint(*planned->checkpoint, layout, planned->plan);
     else bindCheckpoint(*planned->checkpoint, layout, planned->plan);
   } else if (source == VisionSource::Gguf) {
     planned->mmproj = std::make_unique<WeightSource>(directory / "mmproj.gguf");
-    const GgufFile mmproj(*planned->mmproj);
+    const GgufFile mmproj(std::array<WeightSource *, 1>{planned->mmproj.get()}, contents);
     if (inkling) bindInklingMmproj(mmproj, layout, planned->plan);
     else bindMmproj(mmproj, layout, planned->plan);
   } else {

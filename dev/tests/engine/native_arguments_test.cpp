@@ -148,6 +148,8 @@ void testServerCommandLines(const char *path) {
          read.maxCacheDisk = {.bytes = 5 * kGiB};
          read.decodeShare = 0.0;
        }},
+      {"gpu_share", [](NativeArguments &read) { read.gpuSharePercent = 60; }},
+      {"gpu_share_default", [](NativeArguments &read) { read.gpuSharePercent = 100; }},
       {"image_patches", [](NativeArguments &read) { read.maxImagePatches = 4096; }},
       {"image_patches_rounded",
        [](NativeArguments &read) { read.maxImagePatches = 3904; }},
@@ -221,7 +223,7 @@ void testServerCommandLines(const char *path) {
            read.persistentCache == meant.persistentCache && read.cacheRoot == meant.cacheRoot &&
            read.kvFormat == meant.kvFormat && read.stateFormat == meant.stateFormat &&
            read.exactCachedStates == meant.exactCachedStates &&
-           read.decodeShare == meant.decodeShare &&
+           read.decodeShare == meant.decodeShare && read.gpuSharePercent == meant.gpuSharePercent &&
            read.maxImagePatches == meant.maxImagePatches &&
            read.idleReleaseSeconds == meant.idleReleaseSeconds &&
            read.preventIdleSleep == meant.preventIdleSleep &&
@@ -288,13 +290,13 @@ void testPleFileCacheDefault() {
               model::ModelLoadOptions{}.tableFileCache == Auto,
           "--ple-file-cache is not auto unless given");
   for (const uint64_t memory : {48 * kGiB, 64 * kGiB, 128 * kGiB})
-    require(model::tableFileCacheOf(asked, false, memory) == Auto,
+    require(model::tableFileCacheOf(asked, true, memory) == Auto,
             "by default an MLX table read uncached on a Mac of 48 GiB or more");
   for (const uint64_t memory : {48 * kGiB - 16384, 36 * kGiB, 24 * kGiB, 16 * kGiB})
-    require(model::tableFileCacheOf(asked, false, memory) == Off,
+    require(model::tableFileCacheOf(asked, true, memory) == Off,
             "by default an MLX table read through the file cache on a Mac under 48 GiB");
   for (const uint64_t memory : {16 * kGiB, 48 * kGiB, 128 * kGiB})
-    require(model::tableFileCacheOf(asked, true, memory) == Off,
+    require(model::tableFileCacheOf(asked, false, memory) == Off,
             "by default a GGUF's table read through the file cache");
 }
 
@@ -330,6 +332,11 @@ void testRefusals() {
   for (const char *share : {"-1", "nan", "inf", "half"})
     refuses({"auto", "auto", "--decode-share", share},
             "--decode-share requires a nonnegative number");
+  for (const char *percent : {"49", "10", "9", "101", "0", "60.5", "-60", ""})
+    refuses({"auto", "auto", "--gpu-share", percent}, "--gpu-share requires a percent in [50, 100]");
+  for (const uint32_t percent : {50U, 75U, 100U})
+    require(parse(model, {"auto", "auto", "--gpu-share", std::to_string(percent)}).gpuSharePercent == percent,
+            "--gpu-share " + std::to_string(percent) + " was not read");
   for (const char *patches : {"0", "6", "16388"})
     refuses({"auto", "auto", "--max-image-patches", patches},
             "--max-image-patches requires a positive multiple of 4");

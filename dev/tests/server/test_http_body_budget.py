@@ -1,6 +1,7 @@
 import argparse
 import base64
 import concurrent.futures
+import functools
 import gc
 import http.client
 import io
@@ -338,6 +339,96 @@ class HttpBodyBudgetTests(unittest.TestCase):
         del job
         self.assertEqual(admission.active, 0)
 
+    def test_image_sources_stay_charged_while_held(self):
+        # The sources of a request's images stay charged while what gives the
+        # pixels the engine asks for holds them, until the request ends;
+        # input its API retains holds them already, and is charged once.
+        admission = api.HttpAdmission(4096)
+        job = SimpleJob()
+        job.pixel_provider = functools.partial(len, "x" * 300)
+        job.image_source_bytes = 300
+        api.RequestBodyReservation(admission, 1000).retain_for(job)
+        self.assertEqual(admission.active, 300)
+        job.pixel_provider = None
+        self.assertEqual(admission.active, 0)
+        stored = SimpleJob()
+        stored.retained_input = ["x" * 300]
+        stored.pixel_provider = functools.partial(len, stored.retained_input[0])
+        stored.image_source_bytes = stored.retained_image_bytes = 300
+        api.RequestBodyReservation(admission, 1000).retain_for(stored)
+        retained = json_codec.encoded_size([stored.retained_input])
+        self.assertEqual(admission.active, retained)
+        stored.pixel_provider = None
+        self.assertEqual(admission.active, retained)
+        del stored
+        self.assertEqual(admission.active, 0)
+
+    def test_stored_pdf_pages_need_their_own_capacity_even_from_history(self):
+        runtime = fixtures.FakeRuntime()
+        harness = self.harness(
+            runtime=runtime, tokenizer=fixtures.ImagePadTokenizer(), max_context=65536
+        )
+        data = base64.b64encode(fixtures.pdf_bytes(pages=2, width=400, height=400))
+        pdf = {
+            "type": "input_file",
+            "file_data": "data:application/pdf;base64," + data.decode(),
+        }
+        history = [{"role": "user", "content": [pdf]}]
+        harness.app.response_store.put({"id": "resp_previous"}, history)
+        for body in (
+            {"input": history},
+            {"input": history, "store": False},
+            {"input": "continue", "previous_response_id": "resp_previous"},
+        ):
+            with self.subTest(
+                history="previous_response_id" in body, store=body.get("store")
+            ):
+                runtime.requests.clear()
+                harness.server.request_bodies = api.HttpAdmission(4096)
+                status, _, payload = harness.request("POST", "/v1/responses", body)
+                self.assertEqual(status, 503, payload)
+                self.assertEqual(
+                    json.loads(payload)["error"]["code"], "frontend_overloaded"
+                )
+                self.assertFalse(runtime.requests)
+                self.wait_bytes(harness, 0)
+
+    def test_a_stored_image_and_pdf_share_only_the_original_image(self):
+        app = self.harness(
+            tokenizer=fixtures.ImagePadTokenizer(), max_context=65536
+        ).app
+        url = fixtures.png_data_url()
+        pdf = base64.b64encode(fixtures.pdf_bytes(pages=2)).decode()
+        content = [
+            {"type": "input_image", "image_url": {"url": url}},
+            {"type": "input_file", "file_data": "data:application/pdf;base64," + pdf},
+        ]
+        for provider_first in (True, False):
+            with self.subTest(provider_first=provider_first):
+                admission = api.HttpAdmission(1 << 20)
+                reservation = api.RequestBodyReservation(admission, 4096)
+                job, conversation = responses_dialect.prepare(
+                    app,
+                    {"input": [{"role": "user", "content": content}]},
+                    reserve_input=reservation.grow,
+                    deadline=fixtures.FOREVER,
+                )
+                reservation.retain_for(job)
+                sources = job.image_source_bytes
+                retained = json_codec.encoded_size([job.retained_input])
+                self.assertGreater(sources, len(url))
+                self.assertEqual(admission.active, retained + sources - len(url))
+                if provider_first:
+                    job.pixel_provider = None
+                    self.assertEqual(admission.active, retained)
+                    del job, conversation
+                else:
+                    provider = job.pixel_provider
+                    del job, conversation
+                    self.assertEqual(admission.active, sources)
+                    del provider
+                self.assertEqual(admission.active, 0)
+
     def test_responses_input_is_charged_through_stream_and_cancel(self):
         plan = fixtures.Plan([[4]], block=True)
         harness = self.harness(runtime=fixtures.FakeRuntime(plan))
@@ -596,8 +687,21 @@ class HttpBodyBudgetTests(unittest.TestCase):
         self.assertGreater(len(json.dumps(body)), 16 * 1024**2)
         status, _, payload = harness.request("POST", "/v1/chat/completions", body)
         self.assertEqual(status, 200, payload)
-        request = harness.backend.runtime.requests[-1].frame
-        self.assertEqual(len(request.image_spans), 5)
+        request = harness.backend.runtime.requests[-1]
+        self.assertEqual(len(request.frame.image_spans), 5)
+        self.assertEqual(
+            len(request.pixel_provider(4)), request.frame.image_spans[4].pixel_bytes
+        )
+        del request
+        # What gives the pixels the engine asks for holds the images' sources
+        # until the request ends; this fixture archives its requests and
+        # calls, which hold it, where the real transport drops it at their
+        # end.
+        self.assertGreater(
+            harness.server.request_bodies.stats()["active"], 16 * 1024**2
+        )
+        harness.backend.runtime.requests.clear()
+        harness.backend.runtime.calls.clear()
         self.wait_bytes(harness, 0)
 
 
@@ -606,3 +710,6 @@ class SimpleJob:
     retained_input = None
     response_format = None
     stop_sequences = ()
+    pixel_provider = None
+    image_source_bytes = 0
+    retained_image_bytes = 0

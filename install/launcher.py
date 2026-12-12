@@ -126,9 +126,21 @@ def _base_url(port):
 _LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "0.0.0.0")
 
 
+class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
+    """A redirect is the error it reports, not followed: the server never
+    redirects, and a request that followed one would take the server's key
+    to wherever it pointed."""
+
+    def redirect_request(self, request, response, code, message, headers, url):
+        return None
+
+
 # The server is on this Mac's loopback: requests to it connect directly, so
-# no proxy, the environment's or the system's, receives the server's key.
-_DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+# no proxy, the environment's or the system's, receives the server's key, nor
+# any address a redirect names.
+_DIRECT = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}), _RefuseRedirects()
+)
 
 
 def _request_json(path, timeout=2, *, port=serve_options.DEFAULT_PORT):
@@ -154,6 +166,31 @@ def _request_json(path, timeout=2, *, port=serve_options.DEFAULT_PORT):
         return None
 
 
+def _offline_pip():
+    """Allow installed packages and local wheel directories only. --no-index
+    alone still follows find-links URLs and additional requirements from
+    the environment or pip configuration files."""
+    links = []
+    for value in os.environ.get("PIP_FIND_LINKS", "").split():
+        if value.startswith("file:///"):
+            value = urllib.request.url2pathname(value[7:])
+        elif "://" in value:
+            continue
+        path = ROOT / value
+        if path.is_dir():
+            links.append(path.resolve().as_uri())
+    for key in list(os.environ):
+        if key.startswith("PIP_"):
+            del os.environ[key]
+    os.environ["PIP_CONFIG_FILE"] = os.devnull
+    os.environ["PIP_NO_INDEX"] = "1"
+    # The checkout pins every dependency and checks them with pip check.
+    # Do not follow direct URLs in a wheel's dependency metadata.
+    os.environ["PIP_NO_DEPS"] = "1"
+    if links:
+        os.environ["PIP_FIND_LINKS"] = " ".join(links)
+
+
 def _ensure_runtime():
     if not paths.PACKAGED:
         # Serialize builds across ports; make keeps the lock if the launcher exits.
@@ -163,13 +200,26 @@ def _ensure_runtime():
             except BlockingIOError:
                 diagnostics.print_line("Another Splash build is running; waiting...")
                 fcntl.flock(lock, fcntl.LOCK_EX)
+            # Each its own make, so that a failure of the environment's alone,
+            # not a Mac without Xcode's Metal tools, says how --offline
+            # installs what it lacks.
             for command in (
-                ["make", "platform-check", "install-environment"],
+                ["make", "platform-check"],
+                ["make", "install-environment"],
                 ["make", "-j4", "all"],
             ):
                 if subprocess.run(
                     command, cwd=ROOT, pass_fds=(lock.fileno(),)
                 ).returncode:
+                    if command[1] == "install-environment" and os.environ.get(
+                        "PIP_NO_INDEX"
+                    ):
+                        # pip said which package it found no index for.
+                        raise LauncherError(
+                            "source build failed: under --offline the "
+                            "environment installs no package it lacks; start "
+                            "it once without --offline"
+                        )
                     raise LauncherError("source build failed")
     # The engine refuses an unsupported Mac only once the model is prepared;
     # its own check refuses it before tens of GB are downloaded.
@@ -459,8 +509,9 @@ def serve(args):
     # the installer takes them.
     model_artifacts.take_stop_signals()
     if args.offline:
-        # The installer and the server both read it.
         os.environ["HF_HUB_OFFLINE"] = "1"
+        if not paths.PACKAGED:
+            _offline_pip()
     if sys.dont_write_bytecode:
         # A child inherits the environment, not -B: every Python program
         # serve starts writes no bytecode either (the server's PDF workers,

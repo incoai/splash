@@ -1670,11 +1670,13 @@ void testSyntheticFlashNext(MetalBackend &backend, const std::filesystem::path &
             "an MLX Flash-Next's PLE hash or table is not its checkpoint's");
 
     // Streamed, rows across the shards' boundaries, the same with
-    // --ple-file-cache off, on and auto, the default. Off, the reader never
+    // --ple-file-cache off, on and auto, the default, which reads an MLX
+    // table as on on a Mac of 48 GiB or more and as off on a smaller one
+    // (tableFileCacheOf), this Mac's memory deciding. Off, the reader never
     // opens the shards again (nor samples the host, which only the files
     // opened again read by): the descriptors open on the file while the table
-    // streams are the checkpoint's alone; on or auto, one more for each file
-    // of the table, whose codes, scales and biases all read through it.
+    // streams are the checkpoint's alone; on, one more for each file of the
+    // table, whose codes, scales and biases all read through it.
     const std::filesystem::path shard = std::filesystem::canonical(root / "target" / "model.safetensors");
     const auto openDescriptors = [&] {
         uint32_t count = 0;
@@ -1684,11 +1686,15 @@ void testSyntheticFlashNext(MetalBackend &backend, const std::filesystem::path &
         return count;
     };
     using splash::model::TableFileCache;
+    const auto readsCached = [&](TableFileCache fileCache) {
+        return splash::model::tableFileCacheOf(fileCache, true, backend.capabilities().physicalMemoryBytes) !=
+               TableFileCache::Off;
+    };
     const auto streamRows = [&](TableFileCache fileCache) {
         const std::string named = fileCache == TableFileCache::On     ? "on"
                                   : fileCache == TableFileCache::Auto ? "auto"
                                                                       : "off";
-        const bool reopened = fileCache != TableFileCache::Off;
+        const bool reopened = readsCached(fileCache);
         splash::model::WeightImages streamedImages(backend, "sources");
         splash::model::SafetensorsTargetLoader streaming(
             backend, streamedImages, root / "target", splash::model::safetensorsTargetPlan(target),
@@ -1734,8 +1740,9 @@ void testSyntheticFlashNext(MetalBackend &backend, const std::filesystem::path &
     const uint32_t uncached = streamRows(TableFileCache::Off), cached = streamRows(TableFileCache::On),
                    automatic = streamRows(TableFileCache::Auto);
     require(uncached == before + 1, "with --ple-file-cache off a streamed MLX table opened its file again");
-    require(cached == before + 2 && automatic == before + 2,
-            "with --ple-file-cache on or auto a streamed MLX table did not open its file again");
+    require(cached == before + 2 && automatic == before + (readsCached(TableFileCache::Auto) ? 2 : 1),
+            "with --ple-file-cache on, or auto on a Mac of 48 GiB or more, a streamed MLX table did not open its "
+            "file again, or auto on a smaller Mac did");
     require(openDescriptors() == before, "a streamed MLX table left its file open");
 }
 
@@ -1756,7 +1763,7 @@ void testSyntheticFlashNextSixteenBit(MetalBackend &backend, const std::filesyst
             std::vector<uint8_t> data(bytes);
             for (size_t at = 0; at < bytes; at += 2) {
                 seed = seed * 1664525u + 1013904223u;
-                // A bf16 of magnitude below 2^-2, any sign and mantissa.
+                // A bf16 of exponent 2^-31 to 2^0 (magnitude below 2), any sign and mantissa.
                 data[at] = static_cast<uint8_t>(seed >> 24);
                 data[at + 1] = static_cast<uint8_t>(0x30 | (seed >> 31 << 7) | (seed >> 20 & 0xF));
             }

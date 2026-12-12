@@ -12,7 +12,8 @@ The paths an assembly links, and what reads each:
                          the one derived from the GGUF (ModelDescriptor.mm
                          inspectSourceModel)
   target/<shard>         the MLX safetensors shards except those holding only
-                         vision_tower.* (SafetensorsCheckpoint.mm)
+                         a vision tower's tensors (SafetensorsCheckpoint.mm;
+                         the engine's model-check names a tower's prefixes)
   target/<name>.gguf     the GGUF target, or the parts of a split one
                          (GgufTarget.cpp findTargetGgufs)
   tokenizer/config.json  the same configuration again, from which the
@@ -29,7 +30,7 @@ The paths an assembly links, and what reads each:
                          DraftCheckpoint.cpp), with the mask token's
                          embedding, draft/mask_embedding.safetensors, when
                          the release ships one
-  vision/<shard>         the MLX shards holding vision_tower.*
+  vision/<shard>         the MLX shards holding a vision tower's tensors
                          (VisionLoader.cpp, through SafetensorsCheckpoint.mm)
   vision/mmproj.gguf     the GGUF vision projector (VisionLoader.cpp)
 """

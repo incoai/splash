@@ -58,10 +58,13 @@ bool NativeRuntime::receive(std::span<const uint8_t> bytes) {
       if (decoded) {
         if (!handle(*decoded.value))
           return false;
-      } else if (type == protocol::FrameType::MaskResponse &&
+      } else if ((type == protocol::FrameType::MaskResponse ||
+                  type == protocol::FrameType::ImagePixels) &&
                  decoded.issue->failureClass ==
                      protocol::FailureClass::RequestError) {
-        if (!handleMaskIssue(std::move(*decoded.issue)))
+        if (!handleResponseIssue(std::move(*decoded.issue),
+                                 type == protocol::FrameType::MaskResponse ? LaneOutcome::InvalidMask
+                                                                           : LaneOutcome::InvalidPixels))
           return false;
       } else {
         if (type == protocol::FrameType::Request &&
@@ -165,6 +168,7 @@ void NativeRuntime::announceReady(const protocol::ReadyEvent &ready) {
   ready_ = true;
   // The idle release counts from here: warmup is not idleness.
   core_.startIdleClock(config_.monotonicMilliseconds());
+  core_.setGpuShare(config_.gpuSharePercent, config_.monotonicMilliseconds());
 }
 
 std::optional<double> NativeRuntime::millisecondsUntilNextWakeup() const {
@@ -188,6 +192,10 @@ bool NativeRuntime::handle(protocol::ClientMessage &message) {
           return handleRelease(typed);
         } else if constexpr (std::is_same_v<T, protocol::StopFrame>) {
           return handleStop(typed);
+        } else if constexpr (std::is_same_v<T, protocol::GpuShareFrame>) {
+          return handleGpuShare(typed);
+        } else if constexpr (std::is_same_v<T, protocol::ImagePixelsFrame>) {
+          return handlePixels(typed);
         } else {
           return handleStatus(typed);
         }
@@ -229,7 +237,6 @@ bool NativeRuntime::handleRequest(protocol::RequestFrame &request) {
     engineRequest.generationPromptTokens = request.generationPromptTokens;
     engineRequest.headTokens = request.headTokens;
     engineRequest.images = std::move(request.imageSpans);
-    engineRequest.imagePixels = std::move(request.imagePixels);
     engineRequest.maxNewTokens = request.logicalMaxOutputTokens;
     engineRequest.scoreTokens = std::move(request.scoreTokens);
     engineRequest.sampling = request.sampling;
@@ -287,6 +294,13 @@ bool NativeRuntime::handleMask(const protocol::MaskResponseFrame &mask) {
   return true;
 }
 
+bool NativeRuntime::handlePixels(protocol::ImagePixelsFrame &pixels) {
+  // A request can end while the server prepares its images.
+  if (telemetry_.contains(pixels.requestId))
+    core_.providePixels(pixels.requestId, pixels.span, std::move(pixels.pixels));
+  return true;
+}
+
 bool NativeRuntime::handleStatus(const protocol::StatusRequestFrame &status) {
   std::string json = statusProvider_();
   if (json.empty())
@@ -305,13 +319,21 @@ bool NativeRuntime::handleRelease(const protocol::ReleaseRequestFrame &release) 
   return handleStatus(protocol::StatusRequestFrame{release.correlationId});
 }
 
-bool NativeRuntime::handleMaskIssue(protocol::ProtocolIssue issue) {
+bool NativeRuntime::handleGpuShare(const protocol::GpuShareFrame &share) {
+  // Before Ready the share waits for it, as --gpu-share's does.
+  config_.gpuSharePercent = share.percent;
+  if (ready_)
+    core_.setGpuShare(share.percent, config_.monotonicMilliseconds());
+  return handleStatus(protocol::StatusRequestFrame{share.correlationId});
+}
+
+bool NativeRuntime::handleResponseIssue(protocol::ProtocolIssue issue, LaneOutcome outcome) {
   if (!telemetry_.contains(issue.requestId)) {
-    // Once framing establishes the request id, ignore late mask responses
-    // for requests that have already ended, including invalid mask contents.
+    // Once framing establishes the request id, ignore late responses for
+    // requests that have already ended, including invalid contents.
     return true;
   }
-  core_.failRequest(issue.requestId, LaneOutcome::InvalidMask,
+  core_.failRequest(issue.requestId, outcome,
                     std::string(protocol::issueCodeName(issue.code)) + ": " +
                         issue.message);
   return !closeConnection_;
@@ -481,6 +503,10 @@ void NativeRuntime::maskRequested(const ModelMaskRequest &request) {
   pendingMasks_.emplace(requestId, PendingMask{maskRequestId, expectedWords});
   send(protocol::MaskRequestEvent{requestId, maskRequestId, wordsPerToken, request.simulationTokens,
                                   request.parents});
+}
+
+void NativeRuntime::pixelsRequested(uint64_t requestId, std::span<const uint32_t> spans) {
+  send(protocol::PixelsRequestEvent{requestId, std::vector<uint32_t>(spans.begin(), spans.end())});
 }
 
 void NativeRuntime::completed(uint64_t requestId, EngineFinishReason reason, bool bounded,

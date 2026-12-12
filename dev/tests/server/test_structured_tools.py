@@ -71,6 +71,9 @@ NO_ARGUMENT_PARAMETERS = (
     {},
     True,
     {"description": "no args"},
+    {"$defs": {"args": {}}, "$ref": "#/$defs/args"},
+    {"definitions": {"args": True}, "$ref": "#/definitions/args"},
+    {"$defs": {"args": {"$ref": "#/$defs/empty"}, "empty": {}}, "$ref": "#/$defs/args"},
     {"$defs": {"unused": {"allOf": [{"type": "string"}]}}},
 )
 
@@ -819,7 +822,18 @@ class StructuredToolGrammarTest(unittest.TestCase):
             ready,
         )
         cases = [(parameters, {}) for parameters in NO_ARGUMENT_PARAMETERS]
-        cases.append(({"properties": {"q": {"type": "string"}}}, {"q": "x"}))
+        fields = {"properties": {"q": {"type": "string"}}}
+        cases.append((fields, {"q": "x"}))
+        cases.append(({"$defs": {"args": fields}, "$ref": "#/$defs/args"}, {"q": "x"}))
+        cases.append(
+            (
+                {
+                    "type": "object",
+                    "properties": {"q": {"allOf": [{"type": "string"}]}},
+                },
+                {"q": "x"},
+            )
+        )
         for parameters, arguments in cases:
             with self.subTest(parameters=parameters):
                 tools = strict_tools(
@@ -833,6 +847,7 @@ class StructuredToolGrammarTest(unittest.TestCase):
                 for text, accepted in (
                     (call, True),
                     (inkling2_call("ping", {**arguments, "extra": 1}), False),
+                    (inkling2_call("ping", {"extra": 1}), False),
                     (call.replace(body, '"args":"x"'), False),
                     (call.replace(body, '"args":1'), False),
                 ):
@@ -858,6 +873,11 @@ class StructuredToolGrammarTest(unittest.TestCase):
                     "properties": {"q": {"$ref": f"#/{keyword}/u"}},
                     keyword: unused,
                 }
+                self.assertIs(tool_schema._strict_schema(reached), reached)
+                # A nested pointer names the same definition, including
+                # escaped names and percent-encoded fragments.
+                reached[keyword] = {"u/v ~": unused["u"]}
+                reached["properties"]["q"]["$ref"] = f"#/{keyword}/u~1v%20~0/allOf/0"
                 self.assertIs(tool_schema._strict_schema(reached), reached)
 
     def test_control_tokens_are_masked_inside_json_strings(self):

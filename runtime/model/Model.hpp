@@ -191,7 +191,8 @@ struct ModelRequest final {
   const ThinkingBudget *thinkingBudget = nullptr;
   // Prompt tokens the lane takes from a cached state. Images that end at or
   // before it are neither staged nor encoded; their spans still place
-  // rotary positions.
+  // rotary positions. Every image whose pixels the request omits ends there
+  // (Engine::admit).
   uint32_t restoredTokens = 0;
 };
 
@@ -211,6 +212,10 @@ struct ImageSpan final {
   uint64_t digestHi = 0;
   uint32_t contentHeight = 0;
   uint32_t contentWidth = 0;
+  // The request holds none of the image's pixels: the prefix the model
+  // restores must hold the image's rows. The engine asks for the pixels of
+  // such an image past it before the request starts (Engine::awaitsPixels).
+  bool pixelsOmitted = false;
 
   [[nodiscard]] uint32_t end() const noexcept { return offset + tokens; }
   [[nodiscard]] ops::ImageGrid grid() const noexcept {
@@ -219,13 +224,24 @@ struct ImageSpan final {
   [[nodiscard]] uint64_t pixelBytes(uint32_t patchPixels) const noexcept {
     return grid().pixelBytes(patchPixels);
   }
+  // The pixel bytes the request carries for the image.
+  [[nodiscard]] uint64_t carriedPixelBytes(uint32_t patchPixels) const noexcept {
+    return pixelsOmitted ? 0 : pixelBytes(patchPixels);
+  }
+  // The same image in the same place, its pixels carried or not.
+  [[nodiscard]] bool sameImage(const ImageSpan &other) const noexcept {
+    return offset == other.offset && tokens == other.tokens && gridHeight == other.gridHeight &&
+           gridWidth == other.gridWidth && digestLo == other.digestLo && digestHi == other.digestHi &&
+           contentHeight == other.contentHeight && contentWidth == other.contentWidth;
+  }
   bool operator==(const ImageSpan &) const = default;
 };
 
 // The first rule a request's image spans break, or none: each covers a valid
 // grid within the patch limit with one token per merged patch group, the
 // runs are sorted, disjoint and inside the prompt, and the pixels are the
-// grids' own, in patches of `patchPixels` a side.
+// grids' own of the images the request carries, in patches of `patchPixels`
+// a side.
 [[nodiscard]] inline std::optional<std::string_view>
 imageSpansValidationError(std::span<const ImageSpan> spans, size_t promptTokens,
                           uint64_t pixelBytes, uint32_t patchPixels) noexcept {
@@ -246,7 +262,7 @@ imageSpansValidationError(std::span<const ImageSpan> spans, size_t promptTokens,
              "prompt";
     }
     previousEnd = end;
-    gridPixelBytes += grid.pixelBytes(patchPixels);
+    gridPixelBytes += span.carriedPixelBytes(patchPixels);
   }
   if (pixelBytes != gridPixelBytes)
     return "image pixels do not match the image grids";

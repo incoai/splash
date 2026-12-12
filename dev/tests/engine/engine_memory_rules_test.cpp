@@ -1568,7 +1568,8 @@ void testAnImageThatCannotFitIsRefusedBeforeItTakesAnything() {
   require(harness.now() == submitted && !harness.model.requests.contains(2),
           "the image that cannot fit began a lane before it was refused");
   const std::string &message = harness.events.failureDetails.front().first;
-  require(message.find("holds the KV of 100 tokens, fewer than its 300") != std::string::npos &&
+  require(message.find("holds the KV of 100 tokens, fewer than the 300 of its tokens that take KV beside them") !=
+                  std::string::npos &&
               harness.events.capacities.front() == CapacityShortfall{CapacityLimit::ImageMemory, 99},
           "the image's refusal does not name what fits beside its images: " + message);
   // The conversation cached before it lost nothing.
@@ -1580,6 +1581,33 @@ void testAnImageThatCannotFitIsRefusedBeforeItTakesAnything() {
   harness.runUntilIdle();
   require(harness.events.failedCount == 1 && harness.events.completedCount == 3,
           "an image that fits beside its prompt was not served");
+}
+
+// An image's memory is reclaimable once the command that writes its last rows completes, so a prompt takes KV
+// beside it only for its tokens through that command: one of 4,000 tokens whose image comes first is served where
+// 3,000 fit beside the image, and the same prompt with its image last is refused before it takes anything.
+void testAPromptTakesKvBesideItsImagesOnlyThroughTheirCommand() {
+  HarnessOptions options{.pages = 256};
+  // The plan's lone request holds 10,000 tokens beside 4 KiB of images, 3,000 beside more.
+  options.engine.residentTokensBeside = [](uint64_t bytes) { return bytes > 4096 ? uint64_t{3000} : 10'000; };
+  test::EngineHarness harness(std::move(options));
+  harness.model.imageBytes = 600 * 1024;
+  const auto withImage = [&](uint64_t id, uint32_t at) {
+    EngineRequest value = waitRequest(id, 4000, 7 + static_cast<uint32_t>(id), 8);
+    value.images = {{at, 16, 8, 8, id, id}};
+    value.imagePixels.assign(value.images.front().pixelBytes(splash::ops::kImagePatchPixels), 1);
+    return value;
+  };
+  harness.engine.submit(withImage(1, 0));
+  harness.runUntilIdle();
+  require(harness.events.failedCount == 0 && harness.events.completedCount == 1,
+          "a prompt of 4,000 tokens whose image comes first was not served beside 3,000 tokens' room past its image");
+  harness.engine.submit(withImage(2, 3984));
+  harness.runUntilIdle();
+  require(harness.events.failures == std::vector<std::string>{"capacity_exhausted"} &&
+              !harness.model.requests.contains(2) &&
+              harness.events.capacities.front() == CapacityShortfall{CapacityLimit::ImageMemory, 2999},
+          "a prompt of 4,000 tokens whose image comes last was not refused before it took anything");
 }
 
 // A lone request whose every count meets its need in error, so that its attempts are refused again at each try,
@@ -2043,6 +2071,8 @@ std::span<const test::TestCase> rulesTests() {
        testARequestThatCannotFitAloneFailsAtOnceWithATrueMessage},
       {"testAnImageThatCannotFitIsRefusedBeforeItTakesAnything",
        testAnImageThatCannotFitIsRefusedBeforeItTakesAnything},
+      {"testAPromptTakesKvBesideItsImagesOnlyThroughTheirCommand",
+       testAPromptTakesKvBesideItsImagesOnlyThroughTheirCommand},
       {"testALoneRetryOnACountThatNeverHoldsEndsAtTheResourceWait",
        testALoneRetryOnACountThatNeverHoldsEndsAtTheResourceWait},
       {"testAWaitEndsAtTheClientsDeadline", testAWaitEndsAtTheClientsDeadline},

@@ -74,7 +74,7 @@ std::optional<TargetImages::StreamedTable> GgufTargetLoader::streamTable() const
   const SparseRowTable table{rows.tensor, rows.rows, rows.rowBytes, rows.offset};
   return StreamedTable{
       std::make_shared<SparseRowStore>(
-          table, openRowReader(std::shared_ptr<const WeightSource>(planned_, &source), tableOptions().fileCache, table),
+          table, openRowReader(std::shared_ptr<const WeightSource>(planned_, &source), tableFileCache(false), table),
           tableOptions()),
       rows.format, tableRecord(*plan)};
 }

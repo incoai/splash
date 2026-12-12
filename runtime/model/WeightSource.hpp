@@ -119,15 +119,16 @@ struct FileCacheSample final {
 // (Off), or through the file cache while macOS reports normal pressure (On)
 // or while the host has room for their pages (Auto, fileCacheRoom).
 enum class TableFileCache : uint8_t { Off, On, Auto };
-// How a table reads as --ple-file-cache asks, of a GGUF (`gguf`) or a
-// checkpoint, on a Mac of `physicalMemoryBytes`: auto reads only an MLX
-// checkpoint's table through the file cache, and only on a Mac of 48 GiB or
-// more, else as off; a checkpoint's table of 16-bit or E4M3 rows its loader
-// reads as off (SafetensorsTarget.cpp). A GGUF's row is one read of the SSD,
-// which its cached pages did not make faster; on a 36 GB Mac, an MLX table's
-// kept pages made macOS compress 7-10 times as many pages over a long session
-// as uncached reads, however much room the file cache had.
-[[nodiscard]] TableFileCache tableFileCacheOf(TableFileCache asked, bool gguf, uint64_t physicalMemoryBytes) noexcept;
+// How a table reads as --ple-file-cache asks, its rows built from a quantized
+// tensor's planes or not (`planes`), on a Mac of `physicalMemoryBytes`: auto
+// reads through the file cache only a table whose every row is built from
+// planes, an MLX checkpoint's, and only on a Mac of 48 GiB or more, else as
+// off. An MLX row is three random reads, its codes, scales and biases; a
+// GGUF's row, and a checkpoint's of 16-bit or E4M3 values, is one read of
+// the SSD, which its cached pages did not make faster. On a 36 GB Mac, an MLX
+// table's kept pages made macOS compress 7-10 times as many pages over a long
+// session as uncached reads, however much room the file cache had.
+[[nodiscard]] TableFileCache tableFileCacheOf(TableFileCache asked, bool planes, uint64_t physicalMemoryBytes) noexcept;
 
 // What a CachedSpans found and did: its spans' bytes, whether they read
 // through the file cache as last sampled, its samples of the host, and the

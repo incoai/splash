@@ -45,7 +45,8 @@ inline std::optional<engine::HostMemory> hostMemory(std::optional<uint64_t> byte
 // Every submitted request has ended and no command is in flight.
 inline bool idle(const engine::NativeRuntime &loop) {
   const engine::EngineSnapshot counts = loop.statusSnapshot();
-  return counts.submitted == counts.completed + counts.cancelled + counts.timedOut + counts.failed &&
+  return counts.submitted ==
+             counts.completed + counts.cancelled + counts.timedOut + counts.failed &&
          !loop.commandInFlight();
 }
 

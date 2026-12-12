@@ -1570,14 +1570,18 @@ std::string_view inspectSourceConfiguration(std::string_view targetFormat, std::
 }
 
 void checkVisionSource(std::string_view targetFormat, std::string_view visionFormat,
-                       const std::filesystem::path &config, const std::filesystem::path &root) {
+                       const std::filesystem::path &config, const std::filesystem::path &root,
+                       SourceContents contents) {
   @autoreleasepool {
     const ModelDescriptor descriptor =
         describeSourceModel({}, targetFormat, visionFormat, readObject(config, "upstream model config"), nil);
     if (descriptor.visionSource != VisionSource::Safetensors && descriptor.visionSource != VisionSource::Gguf)
       throw std::invalid_argument("a vision check needs a vision source");
-    VisionLoader(root / "vision", descriptor.visionSource, descriptor.vision).check();
+    const VisionLoader tower(root / "vision", descriptor.visionSource, descriptor.vision, contents);
+    if (contents == SourceContents::Files) tower.check();
   }
 }
+
+std::span<const std::string_view> visionTensorPrefixes() noexcept { return vision::kCheckpointPrefixes; }
 
 } // namespace splash::model

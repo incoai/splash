@@ -1102,6 +1102,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         loaded.streamedTable() ? loaded.streamedTable()->committedBytes() : 0,
         hostHeldBackBytes,
         cachedStatesBytes,
+        stateBytes,
     };
     // A lane's prefill command writes a group of chunks where the routed
     // experts stream (model::RuntimeGeometry::prefillChunks).

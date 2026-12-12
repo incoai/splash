@@ -172,9 +172,16 @@ def fixture(root, source, shift=0, case=None):
     (root / "expected.bin").write_bytes(weight_file("MDFV0001", 2, 0, sections))
     if source in TOWER:
         # A quantized module's scales: MLX's beside its packed weight, Model
-        # Optimizer's weight_scale beside its codes.
+        # Optimizer's weight_scale beside its codes, a fine-grained FP8
+        # checkpoint's block scales' inverses beside its E4M3 values.
         if case == "quantized":
             tensors[quantized_scales(source)] = ([24, 1], "BF16", bytes(48))
+        if case == "quantized-fp8":
+            tensors[TOWER[source] + "blocks.0.attn.qkv.weight_scale_inv"] = (
+                [1, 1],
+                "F32",
+                bytes(4),
+            )
         write_safetensors(root / VISION_SHARD, tensors)
         norm = {
             "mlx": "language_model.model.norm.weight",
@@ -657,6 +664,11 @@ def main():
                 rejected[("quantized", 0)] = (
                     "quantized",
                     quantized_scales(source),
+                    "{}",
+                )
+                rejected[("quantized-fp8", 0)] = (
+                    "quantized",
+                    TOWER[source] + "blocks.0.attn.qkv.weight_scale_inv",
                     "{}",
                 )
             else:

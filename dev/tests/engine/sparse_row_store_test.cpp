@@ -559,7 +559,10 @@ void readsAnOpenFile(const std::filesystem::path &directory) {
 
 // With the file cache on or auto, the production reader reads the same rows
 // through it, on the file opened again, from several threads at once, as the
-// host allows, and reports the table's span of the file.
+// host allows, and reports the table's span of the file. The host is judged as
+// the reader sampled it and as the test did before and after the reads, so that
+// it changing after them (pressure, the file cache crossing its floor) fails
+// nothing.
 void readsThroughTheFileCache(const std::filesystem::path &directory) {
   const auto path = directory / "cached.bin";
   const uint64_t rows = 3 * 4096 / 64 + 5;
@@ -570,8 +573,12 @@ void readsThroughTheFileCache(const std::filesystem::path &directory) {
         openRowReader(std::make_shared<WeightSource>(path), mode, tableOf(rows));
     require(reader->cachedSpans() && reader->cachedSpans()->bytes() == rows * rowBytes,
             "a reader of the file cache reported other bytes than its table's");
+    const auto allows = [mode](const std::optional<FileCacheSample> &host) {
+      return host && host->normalPressure && (mode == TableFileCache::On || fileCacheRoom(*host));
+    };
     std::atomic<uint64_t> wrong{0}, cached{0};
     std::vector<std::thread> threads;
+    const std::optional<FileCacheSample> before = sampleFileCache();
     for (uint32_t t = 0; t < 4; ++t)
       threads.emplace_back([&, t] {
         std::vector<uint8_t> row(rowBytes);
@@ -581,11 +588,20 @@ void readsThroughTheFileCache(const std::filesystem::path &directory) {
         }
       });
     for (std::thread &thread : threads) thread.join();
+    const std::optional<FileCacheSample> after = sampleFileCache();
     require(!wrong.load(), "a row read through the file cache differs from the file's");
-    const std::optional<FileCacheSample> host = sampleFileCache();
-    if (host && host->normalPressure && (mode == TableFileCache::On || fileCacheRoom(*host)))
+    // Reads within one sampling interval follow its sample: none through the
+    // file cache where it said no, some where it said yes (the sampling read
+    // and those after it).
+    const CachedSpansStats spans = reader->cachedSpans()->stats();
+    require(spans.samples > 0, "a reader of the file cache never sampled the host");
+    if (spans.samples == 1)
+      require(spans.cached ? cached.load() > 0 : !cached.load(),
+              "a reader of the file cache read other than its one sample of the host allowed");
+    if (allows(before) && allows(after))
       require(cached.load() > 0, "a reader of the file cache read no row through it on a host with room");
-    if (!host) require(!cached.load(), "a reader of the file cache read through it on a host it cannot sample");
+    if (!before && !after)
+      require(!cached.load(), "a reader of the file cache read through it on a host it cannot sample");
   }
 }
 

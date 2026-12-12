@@ -35,8 +35,10 @@ holding one of a type or shape they do not, as `safetensors weights this
 build cannot load: missing source tensor: NAME` (or `source tensor type or
 shape does not match: NAME`), where 1.8.0 said so at its first start, after
 the download. An MLX vision tower's weights,
-which must not be quantized (`VisionLoader.cpp`), are checked once its
-files have downloaded ([Vision](#vision)) and at every load.
+which must not be quantized (`VisionLoader.cpp`), are refused before the
+download where their names keep a quantized module's scales, and their
+types are checked once its files have downloaded ([Vision](#vision)) and at
+every load.
 `families.FAMILIES` names the draft trained for each family (incoai's;
 `incoai/Qwen4-35B-A3B-DFlash2` is a fine-tune of RadixArk's
 `RadixArk/Qwen4-35B-A3B-Dflash2`); repository names and model-card `base_model`
@@ -180,9 +182,9 @@ leading layers' FFN is dense and its shared expert, two routed experts wide and
 ungated, runs as two slices.
 
 For long reasoning on Qwen4-35B-A3B we recommend its GGUF, and the app
-suggests `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M` on every Mac
-(`install/suggested-models.tsv` lists it before the MLX conversion, for the
-same memory). In our tests on a 36 GB M5 Max, 108 runs of each quantization
+suggests `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M` on every Mac it suggests
+Qwen4-35B-A3B on, 24 GB or more (`install/suggested-models.tsv` lists it
+before the MLX conversion, for the same memory). In our tests on a 36 GB M5 Max, 108 runs of each quantization
 over twelve long-reasoning prompts at a 16K-token cap,
 `mlx-community/Qwen4-35B-A3B-4bit`, which quantizes every linear layer to
 4-bit affine in groups of 64, attention and GDN included, ran out of tokens
@@ -264,13 +266,13 @@ llm-compressor's `FP8_BLOCK` scheme writes it), MXFP4 or MXFP8
 groups of 32, such as `RedHatAI/Qwen3.8-27B-MXFP4` and intel-ai's AutoRound
 MXFP8 releases) or integers (`pack-quantized`, [below](#integer-targets)),
 each the one its scheme names in a `mixed-precision` checkpoint whose groups
-name no format, and in their stored column order (no `actorder` `group`),
-floats symmetric; anything else is refused before any weight download, naming
-the group. So is a `transform_config` rotation (QuIP's, SpinQuant's) applied at
-inference, at a module's `input` or `output` or attention's `q_attn` or
-`k_cache`; one at a weight's input or output (`weight_input`,
-`weight_output`) is in the values stored. A projection no
-group quantizes, or one an `ignore` entry names, such as the BF16 head of
+name no format, and in their stored column order (no `actorder` `group`, or
+its aliases `dynamic` and `true`), floats symmetric; anything else is refused
+before any weight download, naming the group. So is a `transform_config`
+rotation (QuIP's, SpinQuant's) applied at inference, at a module's `input` or
+`output` or attention's `q_attn` or `k_cache`; one at a weight's input or
+output (`weight_input`, `weight_output`) is in the values stored. A projection
+no group quantizes, or one an `ignore` entry names, such as the BF16 head of
 RedHatAI's checkpoints, loads as an MLX target's does ([16-bit
 weights](#16-bit-weights)). An
 NVFP4
@@ -329,9 +331,9 @@ AutoAWQ's GEMM, such as `QuantTrio/Qwen3.6-35B-A3B-AWQ`), AutoRound
 (`auto-round`, packed as GPTQ's or AWQ's) and compressed-tensors
 (`pack-quantized`, such as `RedHatAI/Qwen3.8-27B-INT4` and
 `cyankiwi/Qwen3.8-27B-AWQ-INT4`) load as safetensors targets beside MLX's.
-Their weights are `s * (q - z)`: a b-bit code `q`, 4 or 8 bits, and its
-group's F16 or BF16 scale `s` and integer zero point `z`, in groups of a
-multiple of 32 columns or of a whole row. They load in the zero-point formats
+Their weights are `s * (q - z)`: a b-bit code `q`, 4 or 8 bits (AWQ's 4
+alone), and its group's F16 or BF16 scale `s` and integer zero point `z`, in
+groups of a multiple of 32 columns or of a whole row. They load in the zero-point formats
 of `runtime/metal/abi/QuantFormat.h` (`zp<b>g<32, 64 or 128>`, the largest
 group that divides both the row width and the checkpoint's group size): the
 codes in the planes the MLX affine formats of their width use, and per group
@@ -376,7 +378,12 @@ and time bias as the bf16 values the kernels read, which each F16 value must
 equal exactly (a cast of the release's bf16 does) or the load is refused, its
 router, gates, GDN alpha and beta and float segments as the F32 values they
 equal, its token table as stored, and its F16 projections and head as any
-16-bit projection does ([16-bit weights](#16-bit-weights)).
+16-bit projection does ([16-bit weights](#16-bit-weights)). Loading never
+rounds a weight, and a header names a tensor's type but not its values: the
+installer's check of the headers takes such a checkpoint, and one whose F16
+convolution or time bias holds a value bf16 does not (cast from F32, or
+trained in F16) is refused by the start that loads it, once downloaded,
+naming the tensor (`NAME is not bf16-exact`).
 
 ## Inkling 2's checkpoints
 
@@ -817,7 +824,9 @@ every expert's values are MXFP8's. A BF16 or F16 PLE table loads as stored at
 any width, loaded or streamed, as a GGUF's does: Qwen4-35B-A3B's release keeps
 rows of 128 values, Qwen3.8-Flash-Next's of 160. A norm a checkpoint keeps in
 F32 (Qwen3.5-122B-A10B's release keeps its GDN gated norms so) loads as the
-values its BF16 form would.
+values its BF16 form would: where the image holds its norms as stored, in
+BF16, a start refuses one whose values BF16 does not hold exactly (`NAME is
+not bf16-exact`).
 
 What the mode costs, on Inkling-2-Mini's release
 (thinkingmachines/Inkling-2-Mini, BF16 attention projections and head) on a
@@ -911,8 +920,8 @@ records it asks for no draft. An installation of a former draft moves to the
 family's own at a start that asks the Hub for its draft, fetching it, as from
 any other draft; one started without the Hub, or at a target commit
 (`--revision`), keeps the draft it has. The app, whose starts ask the Hub
-nothing, offers Update, its check for updates, where the installation a start
-serves by Text only as set has a former draft.
+nothing about the model, offers Update, its check for updates, where the
+installation a start serves by Text only as set has a former draft.
 
 A draft's `config.json` states its layers, intermediate size, rotary base and
 the target layers whose rows it reads (`dflash_config.target_layer_ids`,
@@ -1216,7 +1225,12 @@ Russian text's), so its drafts propose from all of them.
 repository as `OWNER/REPO:FOLDER` (such as
 `sliderforthewin/Looped-Qwen4-35B-A3B:mlx/default_t2`), whose two files the
 server fetches into the Hub cache when it starts, unless `HF_HUB_OFFLINE` is
-set, as
+set (`--offline`): an offline start serves the folder the cache holds, which
+`install/models.py prepare --loop-adapter OWNER/REPO:FOLDER` fetches ahead of
+it, taking one the cache holds without the Hub. The app's starts, offline,
+run that first, so a start with Loop downloads the adapter once, and its log
+names the adapter and its passes (`Loop adapter · OWNER/REPO:FOLDER, N
+passes`). A folder holds the two files as
 [Looped-Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B)
 (MIT) ships them in `mlx/default_t2` and `mlx/default_t3`, the recurrence of Jason
 Titus's [looped Qwen](https://github.com/jasontitus/loopedqwen-next)
@@ -1271,12 +1285,17 @@ BF16. The processor configuration (MLX `preprocessor_config.json`, or the
 `image_processor` object of `processor_config.json`, where newer Transformers
 releases save it; the GGUF's `clip.vision` metadata) must describe the
 preprocessing Splash implements for the family's tower (`server/images.py`);
-it is checked before any weight download and not installed. The tower's
-precision is checked then too: a tower that keeps a quantized module's scales
-(MLX's `.scales`, Model Optimizer's `.weight_scale`), as MLX-LM's exports keep
-theirs under `visual.*` (`ukisai/Swift-1.5-4bit-MLX`), is refused, as
-preparation reads BF16, F16 or F32 vision weights, and `--language-only`
-installs the text without its shards. The models of a
+it is checked before any weight download and not installed. A checkpoint's
+tower is checked then too: the engine binds it to its shards' headers as
+every start binds it (its `vision-check` of headers alone), which refuses a
+tower of names, types or shapes it does not read, or one that keeps a
+quantized module's scales (MLX's `.scales`, Model Optimizer's
+`.weight_scale`, a fine-grained FP8 checkpoint's `.weight_scale_inv`), as
+MLX-LM's exports keep theirs under `visual.*` (`ukisai/Swift-1.5-4bit-MLX`),
+as preparation reads BF16, F16 or F32 vision weights; `--language-only`
+installs the text without its shards. The engine names the prefixes a tower's
+tensors take (its `model-check`'s `vision_prefixes`), by which the installer
+tells the tower's shards from the target's. The models of a
 family without a vision tower (Flint; `vision` in `install/families.py`) serve
 text only: their installation reads no projector, with or without
 `--language-only`.
@@ -1344,9 +1363,11 @@ F32, all of them BF16-exact, and loads byte-identical to the MLX tower.
 Quantized MLX towers, deepstack projectors and mmproj tensors the tower does not
 use are rejected. The installer has the engine prepare a tower once its files
 are downloaded, as every start prepares it (the engine's `vision-check`, under
-a second and the image's memory): a tower it refuses, of names it does not
-bind or of a weight that is not exactly a BF16, which headers do not show, is
-refused at installation, naming `--language-only`, not at every start.
+a second and the image's memory): a tower it refuses, a GGUF projector of
+names it does not bind, or either of a weight that is not exactly a BF16,
+which headers do not show, is refused at installation, naming
+`--language-only`, not at every start; a checkpoint's tower of names it does
+not bind is refused before its download.
 Inkling 2, which 1.7.2 served as text only, serves text instead, as from a
 source without a tower Splash serves (a GGUF repository without an `inkling2v`
 projector, a checkpoint without its tower): the installation records why

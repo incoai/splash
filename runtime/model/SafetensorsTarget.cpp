@@ -32,10 +32,10 @@ namespace {
 // the file cache (SparseRowStats). A shard replaced at its path since the
 // checkpoint opened it reads uncached (reopenWeightSource), as before. Off,
 // every piece reads uncached, and nothing is opened again or sampled. Auto,
-// the default, reads only an MLX checkpoint's table so (tableFileCacheOf),
-// whose rows are built from the planes of its codes, scales and biases; a
-// table of a release's 16-bit or E4M3 rows, a read of its values a row as a
-// GGUF's is, reads as off (rowsFileCache).
+// the default, reads so only a table whose rows are built from the planes of
+// codes, scales and biases, an MLX checkpoint's (tableFileCacheOf); a table
+// of a release's 16-bit or E4M3 rows, a read of its values a row as a GGUF's
+// is, reads as off.
 class TableReader final : public RowReader {
 public:
   TableReader(gguf::Repack table, std::shared_ptr<const void> planned, const SafetensorsCheckpoint &checkpoint,
@@ -78,14 +78,6 @@ private:
   uint64_t rowBytes_;
   std::unique_ptr<Planes> planes_; // with --ple-file-cache on or auto
 };
-
-// How `table`'s rows read as --ple-file-cache's `mode` asks (TableReader):
-// auto as off unless every row is built from a quantized tensor's planes.
-TableFileCache rowsFileCache(const gguf::Repack &table, TableFileCache mode) {
-  const bool planes =
-      std::ranges::all_of(table.sources, [](const gguf::TensorRows &rows) { return rows.safetensors.codes != nullptr; });
-  return mode == TableFileCache::Auto && !planes ? TableFileCache::Off : mode;
-}
 
 std::vector<CachedSpans::Span> TableReader::Planes::reopen() {
   std::map<const WeightSource *, const WeightSource *> reopened;
@@ -162,7 +154,10 @@ std::optional<TargetImages::StreamedTable> SafetensorsTargetLoader::streamTable(
   table.columns = rows.columns;
   for (const gguf::Copy &copy : plan->copies) table.sources.push_back(copy.source);
   planned_->checkpoint.checkUnchanged();
-  const TableFileCache fileCache = rowsFileCache(table, tableOptions().fileCache);
+  // Auto reads through the file cache only rows built from planes.
+  const bool planes =
+      std::ranges::all_of(table.sources, [](const gguf::TensorRows &rows) { return rows.safetensors.codes != nullptr; });
+  const TableFileCache fileCache = tableFileCache(planes);
   return StreamedTable{
       std::make_shared<SparseRowStore>(
           SparseRowTable{rows.tensor, rows.rows, rows.rowBytes, 0},

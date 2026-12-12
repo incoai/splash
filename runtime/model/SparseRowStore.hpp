@@ -104,10 +104,10 @@ struct SparseRowStoreOptions final {
   // The ids of a stage whose scratch the working memory holds; a larger
   // stage grows its scratch past that.
   uint32_t stageRows = 0;
-  // --ple-file-cache: how the table's reader reads its rows, a GGUF's
-  // (openRowReader) or an MLX checkpoint's (SafetensorsTarget's
-  // TableReader); off, every read is uncached. The store itself reads as its
-  // reader does.
+  // --ple-file-cache as asked: the table's reader, a GGUF's (openRowReader)
+  // or a checkpoint's (SafetensorsTarget's TableReader), reads its rows as
+  // it takes on this Mac (tableFileCacheOf); off, every read is uncached.
+  // The store itself reads as its reader does.
   TableFileCache fileCache = TableFileCache::Off;
 };
 

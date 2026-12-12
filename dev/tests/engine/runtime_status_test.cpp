@@ -94,9 +94,10 @@ StatusInputs representativeStatus() {
   engine.maximumContextTokens = 102400;
   require(memoryPlan.maximumContextTokens() > engine.maximumContextTokens,
           "context regression needs a model capacity larger than the limit");
-  engine.submitted = 3;
+  engine.submitted = 4;
   engine.completed = 2;
   engine.timedOut = 1;
+  engine.pixelsRequested = 1;
   engine.cacheHits = 1;
   engine.coldMisses = 2;
   engine.reusedTokens = 64;
@@ -166,6 +167,9 @@ StatusInputs representativeStatus() {
   engine.resources.kvTier.copies = 64;
   engine.resources.adoption = {2, 96, 4096, 1};
   engine.writeBehind = {1, 5, 3, 0};
+  // A GPU share of 60%, whose waits held commands back 1.2 s in all.
+  engine.gpuSharePercent = 60;
+  engine.pausedMilliseconds = 1234.5;
   // Sliding windows, and a target whose KV can spill: a request spilled,
   // one converted and one's output was bounded.
   engine.resources.window =

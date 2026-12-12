@@ -84,7 +84,11 @@ final class AppState {
     /// The launch options the next start uses; their API key reaches the Keychain once typed
     /// (`keepKey`).
     var options: ServeSettings {
-        didSet { options.save(defaults) }
+        didSet {
+            options.save(defaults)
+            if options.textOnly != oldValue.textOnly && !localModels.isEmpty { refresh() }
+            shareGpu()
+        }
     }
     /// The API key the Keychain holds, as last read or written.
     @ObservationIgnored private var keptKey: String?
@@ -130,7 +134,12 @@ final class AppState {
         }
         // A start prepares model files on this Mac, which then have a family, and the model that
         // runs stays listed only while it runs.
-        server.phaseChanged = { [weak self] in self?.refresh() }
+        server.phaseChanged = { [weak self] in
+            self?.refresh()
+            self?.shareGpu()
+        }
+        // The GPU use set while the engine recovered, which the server could not give it then.
+        server.recovered = { [weak self] in self?.shareGpu() }
         // Asked from the page, which then has the keyboard: the composer takes it back.
         transcript.askAgain = { [weak self] in
             self?.retry()
@@ -199,11 +208,18 @@ final class AppState {
         }
     }
 
-    /// What runs, in a sentence: VoiceOver announces it, and the Chat's composer says it while a
-    /// model starts, stops or fails.
-    var status: String {
+    /// What runs, in a sentence: the Chat's composer says it while a model starts, stops or fails.
+    var status: String { sentence(serverStatus.phrase) }
+
+    /// `status` as VoiceOver announces it, at each change (`MainView`): a start's step as
+    /// `Server.announcedStep` words it.
+    var announcement: String {
+        sentence(server.phase == .starting ? server.announcedStep : serverStatus.phrase)
+    }
+
+    private func sentence(_ phrase: String) -> String {
         guard server.phase != .stopped, let model = server.model else { return "No model running" }
-        return "\(displayName(of: model)) · \(serverStatus.phrase)"
+        return "\(displayName(of: model)) · \(phrase)"
     }
 
     /// What the installer does, a download, a check or a deletion, in the words the menus use.
@@ -229,6 +245,14 @@ final class AppState {
     var optionsChanged: Bool {
         guard server.phase == .ready, let model = server.model else { return false }
         return server.settings.differs(from: settings(for: model), model: model, family: family(of: model))
+    }
+
+    /// Gives the model running the GPU use set where it runs with another: the one option it takes at
+    /// once, set while it runs or while it started.
+    private func shareGpu() {
+        guard server.phase == .ready, let model = server.model else { return }
+        let set = settings(for: model)["--gpu-share"]
+        if set != server.settings["--gpu-share"] { server.share(set) }
     }
 
     /// What the family of `model`, a listed one, makes of the launch options; unknown for model
@@ -281,6 +305,7 @@ final class AppState {
         await installer.stopLeftover { self.launchWait = "Stopping the download Splash left running…" }
         await server.stopLeftover { self.launchWait = "Stopping the model Splash left running…" }
         families = await served.value
+        server.families = families
         launchWait = nil
         installCached()
     }
@@ -353,7 +378,9 @@ final class AppState {
         guard canStart(model) else { return }
         selection = model
         chats.stop()
-        server.start(model, settings: settings(for: model))
+        // A local file can have changed since the last listing. Filter the original choices
+        // against the preparation actually used for the start.
+        server.start(model, settings: model.hasPrefix("/") ? requestedSettings(for: model) : settings(for: model))
     }
 
     func stop() {
@@ -513,9 +540,10 @@ final class AppState {
         let pdfs = attachments.filter { $0.kind == .pdf }
         guard vision else { return pdfs.isEmpty ? "This model can’t see images" : "This model can’t read PDFs" }
         guard let limits else { return nil }
-        // What a request takes of attachments together: their PDFs' bytes; images, each of a PDF's
-        // pages one; and their bytes, sent as base64, a third larger.
+        // What a request takes of attachments together: their PDFs' bytes and pages; images, each of
+        // a PDF's pages one; and their bytes, sent as base64, a third larger.
         let pdfBytes = { (all: [Attachment]) in all.reduce(0) { $0 + ($1.kind == .pdf ? $1.bytes : 0) } }
+        let pdfPages = { (all: [Attachment]) in all.reduce(0) { $0 + ($1.kind == .pdf ? $1.pages ?? 1 : 0) } }
         let images = { (all: [Attachment]) in all.reduce(0) { $0 + ($1.kind == .pdf ? $1.pages ?? 1 : 1) } }
         let encoded = { (all: [Attachment]) in (all.reduce(0) { $0 + $1.bytes } + 2) / 3 * 4 }
         if let pdf = pdfs.first(where: { $0.bytes > limits.pdf_bytes }) {
@@ -533,6 +561,9 @@ final class AppState {
         if images(attachments) > limits.images {
             return "The images and PDF pages are more than the model’s \(limits.images)"
         }
+        if pdfPages(attachments) > limits.pdf_pages {
+            return "These PDFs have more pages together than the model’s \(limits.pdf_pages)"
+        }
         if encoded(attachments) > limits.request_bytes {
             return "The attachments are larger than one message to the model takes"
         }
@@ -543,6 +574,9 @@ final class AppState {
         }
         if images(carried) > limits.images {
             return "This chat’s images and PDF pages are more than the model’s \(limits.images). Start a new chat to attach more."
+        }
+        if pdfPages(carried) > limits.pdf_pages {
+            return "This chat’s PDFs have more pages together than the model’s \(limits.pdf_pages). Start a new chat to attach more."
         }
         if encoded(carried) > limits.request_bytes {
             return "This chat’s attachments are larger than one message to the model takes. Start a new chat to attach more."
@@ -684,19 +718,26 @@ final class AppState {
     func refresh(picking model: String? = nil) -> Task<Void, Never> {
         let runtime = runtime
         let paths = localModels
+        let files = modelFiles
+        let textOnly = options["--language-only"]
         if let model { picking = model }
         listings += 1
         let count = listings
         let task = Task {
-            let (models, prepared, local) = await Task.detached {
-                (runtime.installedModels(), runtime.preparedFamilies(), paths.map(InstalledModel.local))
+            let found = await Task.detached {
+                runtime.installedModels() + paths.map { path in
+                    var local = InstalledModel.local(path)
+                    var settings = ServeSettings(projector: files[path]?.projector, draft: files[path]?.draft)
+                    settings["--language-only"] = textOnly
+                    if !local.missing, let prepared = runtime.preparedLocal(path, settings: settings) {
+                        local.family = prepared.family
+                        local.quantizableWeights = prepared.quantizableWeights
+                        local.reasoning = prepared.reasoning
+                    }
+                    return local
+                }
             }.value
             guard count == listings else { return }
-            let found = models + local.map { model in
-                var model = model
-                model.family = prepared[model.id]
-                return model
-            }
             let all = found + listedModels.filter { model in
                 server.running && server.model == model.id && !found.contains { $0.id == model.id }
             }
@@ -755,6 +796,7 @@ final class AppState {
             let kept = modelFiles.filter { $0.value != ModelFiles() }
                 .mapValues { ["projector": $0.projector, "draft": $0.draft].compactMapValues { $0 } }
             defaults.set(kept, forKey: Preference.localModelFiles)
+            if oldValue != modelFiles && !localModels.isEmpty { refresh() }
         }
     }
 
@@ -764,13 +806,19 @@ final class AppState {
         return kept.mapValues { ModelFiles(projector: $0["projector"], draft: $0["draft"]) }
     }
 
-    /// The settings `model` starts with: the launch options it takes, and, for model files on this
-    /// Mac, their own projector and draft.
+    /// The settings `model` starts with: the launch options it takes, whether it takes Weights,
+    /// and, for model files on this Mac, their own projector and draft.
     func settings(for model: String) -> ServeSettings {
-        var settings = options.usable(by: family(of: model))
-        let files = modelFiles[model]
-        settings.projector = files?.projector
-        settings.draft = files?.draft
+        let family = family(of: model)
+        var settings = requestedSettings(for: model).usable(by: family)
+        settings.takesWeights = family.uses("--weights")
+        return settings
+    }
+
+    private func requestedSettings(for model: String) -> ServeSettings {
+        var settings = options
+        settings.projector = modelFiles[model]?.projector
+        settings.draft = modelFiles[model]?.draft
         return settings
     }
 
@@ -800,7 +848,7 @@ final class AppState {
     /// The models installed text only, Text only off, whose family serves images: installations
     /// made before Splash served them (Inkling-2-Mini's before 1.7.3). A check for updates takes
     /// the vision tower in, as a start that reaches the Hub does (`_lacks_tower` in
-    /// `install/upstream.py`); the app's starts ask the Hub nothing (`--offline`).
+    /// `install/upstream.py`); the app's starts ask the Hub nothing about the model (`--offline`).
     var awaitingVision: [InstalledModel] {
         installed.filter { model in
             model.towerless && !model.textOnly && !settings(for: model.id).textOnly
@@ -812,7 +860,7 @@ final class AppState {
     /// named before its own (`former_drafts` in `install/families.py`), as Splash before 1.8.0
     /// installed Qwen4-35B-A3B's. A check for updates, which names that option as set, installs the
     /// family's own there, as a start that reaches the Hub does (`_resolve_draft` in
-    /// `install/upstream.py`); the app's starts ask the Hub nothing (`--offline`).
+    /// `install/upstream.py`); the app's starts ask the Hub nothing about the model (`--offline`).
     var awaitingDraft: [InstalledModel] {
         installed.filter { model in
             let textOnly = settings(for: model.id).textOnly

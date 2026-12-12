@@ -284,6 +284,25 @@ struct ServeSettingsTests {
         #expect(Int(floor.1) == HistorySpacing.floor)
     }
 
+    /// The app takes the GPU shares `splash serve` takes: its least is the server's
+    /// LEAST_GPU_SHARE_PERCENT.
+    @Test func theAppTakesTheGpuSharesSplashServeTakes() throws {
+        let protocolSource = URL(filePath: #filePath).deletingLastPathComponent().appending(path: "../../../server/protocol.py")
+        let source = try String(contentsOf: protocolSource, encoding: .utf8)
+        let least = try #require(source.firstMatch(of: /(?m)^LEAST_GPU_SHARE_PERCENT = (\d+)$/))
+        #expect(Int(least.1) == GpuShare.least)
+    }
+
+    /// GPU use offers Full, the default, Balanced and Quiet, and no percent typed in: Quiet is the
+    /// least share `splash serve` takes.
+    @Test func gpuUseOffersFullBalancedAndQuiet() throws {
+        let option = try #require(LaunchOption.all.first { $0.flag == "--gpu-share" })
+        guard case .choice(let standard, let choices, let custom) = option.kind else { throw CancellationError() }
+        #expect(standard == "Full" && choices.map(\.value) == ["75", "50"] && choices.map(\.title) == ["Balanced", "Quiet"])
+        #expect(custom == nil && choices.last.flatMap { Int($0.value) } == GpuShare.least)
+        #expect(["100", "60", "49", "40", "10"].allSatisfy { !option.accepts($0) })
+    }
+
     /// Restore Defaults acts on the options the card shows the model picked; the values kept for
     /// those it leaves out stay, and the API key; alone they don't offer it.
     @Test func defaultsAreRestoredForTheOptionsShown() {
@@ -379,6 +398,9 @@ struct ServeSettingsTests {
         #expect(Sampling.more.map { Sampling.placeholder($0, qwen) } == ["0", "0", "1", "0"])
         let family = try JSONDecoder().decode(ModelFamily.self, from: Data(#"{"unusable": [], "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 20}}"#.utf8))
         #expect(family.sampling?["top_k"] == 20)
+        // Qwen3.5-122B-A10B's temperature of 0.6, as its family's record writes it, shows as written.
+        let large = try JSONDecoder().decode(ModelFamily.self, from: Data(#"{"unusable": [], "sampling": {"temperature": 0.6, "top_p": 0.95, "top_k": 20}}"#.utf8))
+        #expect(Sampling.main.map { Sampling.placeholder($0, large) } == ["0.6", "0.95", "20"])
     }
 
     /// The context menu offers the lengths the model picked serves, 1M tokens where YaRN stretches
@@ -418,9 +440,14 @@ struct ServeSettingsTests {
         }
         func problem(_ failure: ServeRecord.Failure) -> String { Server.problem(failure, port: 8000) }
         #expect(problem(failure("memory_budget", "max_memory", required: 10_858_659_840, budget: 1_073_741_824))
-            == "It needs 10.1 GB of memory but the memory limit is 1 GB. Raise the memory limit in Launch Options.")
+            == "It needs \(10.1.formatted()) GB of memory but the memory limit is 1 GB. Raise the memory limit in Launch Options.")
         #expect(problem(failure("memory_budget", "device_memory", required: 10_858_659_840, budget: 1_073_741_824))
-            == "It needs 10.1 GB of memory but this Mac can give it 1 GB. Choose a smaller model.")
+            == "It needs \(10.1.formatted()) GB of memory but this Mac can give it 1 GB. Choose a smaller model.")
+        // Of a model whose 16-bit weights Weights: Auto would load in 8 bits, started without it.
+        #expect(Server.problem(failure("memory_budget", "device_memory", required: 10_858_659_840, budget: 1_073_741_824),
+                               port: 8000, autoWeights: true)
+            == "It needs \(10.1.formatted()) GB of memory but this Mac can give it 1 GB. Set Weights to Auto in Launch "
+            + "Options, which loads its 16-bit weights in 8 bits, or choose a smaller model.")
         #expect(problem(failure("context_budget", "device_memory", plan: 73728))
             == "Its context fits up to 72K tokens on this Mac. Choose a shorter context length, or Auto.")
         #expect(problem(failure("context_budget", "max_memory", plan: 73721))
@@ -517,6 +544,25 @@ struct ServeSettingsTests {
         defaults.set(["--port": "70000", "--max-context": "-1", "--max-memory": "lots", "--nope": "1",
                       "--kv-format": "bf16"], forKey: Preference.launchOptions)
         #expect(ServeSettings.current(defaults).values == ["--kv-format": "bf16"])
+    }
+
+    /// Finish thinking was a switch in earlier versions: one kept on reads as Always, and a start passes
+    /// nothing at its default, Off.
+    @Test func finishThinkingKeptOnReadsAsAlways() throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "splash-options-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let defaults = UserDefaults.kept(in: folder)
+        defaults.set(["--strict-thinking": "true", "--port": "9000"], forKey: Preference.launchOptions)
+        #expect(ServeSettings.current(defaults).values == ["--strict-thinking": "on", "--port": "9000"])
+        let start = ["serve", "--model", "a/b", "--port", "8000", "--offline"]
+        #expect(ServeSettings().serveArguments(model: "a/b") == start)
+        for value in ["auto", "on"] {
+            let settings = ServeSettings(values: ["--strict-thinking": value])
+            #expect(settings.usable(by: Self.moe).serveArguments(model: "a/b") == start + ["--strict-thinking", value])
+            // Flint and Inkling 2 open their own reasoning, on which it acts in neither.
+            #expect(settings.usable(by: Self.flint).serveArguments(model: "a/b") == start)
+            #expect(settings.usable(by: Self.inkling).serveArguments(model: "a/b") == start)
+        }
     }
 
     @Test func typedValuesTakeServesForms() throws {
@@ -631,6 +677,27 @@ struct AppStateTests {
                 #expect(!place.path(percentEncoded: false).hasPrefix(library), "\(place.path) is in the user's Library")
             }
         }
+    }
+
+    /// A start's settings say whether its model takes Weights, as its record's
+    /// `quantizable_weights` says, which a failure for want of this Mac's memory names
+    /// (`Server.problem`); a model whose record doesn't say doesn't.
+    @Test func aStartsSettingsSayWhetherItsModelTakesWeights() async throws {
+        let fake = try FakeRuntime("splash-takes-weights", launcher: "stepped_server")
+        defer { try? FileManager.default.removeItem(at: fake.root) }
+        let launcher = fake.root.appending(path: "install/launcher.py").path(percentEncoded: false)
+        for (model, quantizable) in [("a/sixteen-bit", "true"), ("a/quantized", "false")] {
+            let link = Runtime(root: fake.root).models.appending(path: model)
+            try FileManager.default.createDirectory(at: link, withIntermediateDirectories: true)
+            let record = #"{"model": "\#(model)", "family": "Qwen3.8-27B", "quantizable_weights": \#(quantizable), "#
+                + #""files": {"target": {"path": "\#(launcher)", "bytes": 1000}}}"#
+            try record.write(to: link.appending(path: "model.json"), atomically: true, encoding: .utf8)
+        }
+        let state = try await ServerScreenTests.launchedWithModels(fake)
+        defer { state.quit() }
+        #expect(state.settings(for: "a/sixteen-bit").takesWeights)
+        #expect(!state.settings(for: "a/quantized").takesWeights)
+        #expect(!state.settings(for: "mlx-community/Qwen3.8-27B-4bit").takesWeights)
     }
 
     /// What model files on this Mac start with besides is kept as it is set, joins the settings
@@ -1055,7 +1122,7 @@ struct ServerTests {
         #expect(record.pid == 4242 && record.phase == .failed)
         let failure = try #require(record.failure)
         #expect(Server.problem(failure, port: 8000)
-            == "It needs 10.1 GB of memory but the memory limit is 1 GB. Raise the memory limit in Launch Options.")
+            == "It needs \(10.1.formatted()) GB of memory but the memory limit is 1 GB. Raise the memory limit in Launch Options.")
         // A warm-up, with its steps done of all.
         let warming = try JSONDecoder().decode(ServeRecord.self, from: Data(contentsOf: Self.goldens.appending(
             path: "server/serve_record_warming_golden.json")))
@@ -1085,7 +1152,7 @@ struct ServerTests {
             try JSONDecoder().decode(ServeRecord.self, from: Data(contentsOf: Self.goldens.appending(path: "server/\(name)")))
         }
         let record = try golden("serve_record_golden.json")
-        let words = "It needs 10.1 GB of memory but the memory limit is 1 GB. Raise the memory limit in Launch Options."
+        let words = "It needs \(10.1.formatted()) GB of memory but the memory limit is 1 GB. Raise the memory limit in Launch Options."
         func problem(_ record: ServeRecord?, pid: pid_t, holder: pid_t? = nil) -> String {
             Server.exitProblem(record: record, pid: pid, port: 8000, holder: holder)
         }
@@ -1186,6 +1253,106 @@ struct ServerTests {
         try await waitFor(!server.running, "the end")
         let lines = try String(contentsOf: log, encoding: .utf8).split(separator: "\n")
         #expect(lines.count == 2 && lines[0].hasPrefix("── Starting a/b, ") && lines[1] == "SPLASH_APP_PID=\(getpid())")
+    }
+
+    /// A start with Loop gets the adapter into the Hugging Face cache first, saying how far its
+    /// download is, which VoiceOver announces once, not at each percent, then serves offline, as
+    /// every start does; a fetch that fails fails the start, saying why, and one stopped stops the
+    /// start: nothing serves after either.
+    @MainActor @Test func aStartWithLoopGetsTheAdapterThenServesOffline() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "splash-loop-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let runtime = Runtime(root: root)
+        try FileManager.default.createDirectory(at: runtime.python.deletingLastPathComponent(), withIntermediateDirectories: true)
+        var go = root.appending(path: "go").path(percentEncoded: false)
+        // A checkout whose Python says its arguments and ends; its installer reports half the
+        // download and waits for the test, then ends as `outcome` says.
+        func python(_ outcome: String) throws {
+            try """
+            #!/bin/sh
+            echo "$*"
+            case "$*" in *" prepare "*)
+                echo '{"event": "download", "repo": "o/looped", "done": 12, "total": 24}'
+                n=0; while [ ! -e '\(go)' ] && [ $n -lt 100 ]; do sleep 0.1; n=$((n+1)); done
+                \(outcome);;
+            esac
+
+            """.write(to: runtime.python, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: runtime.python.path)
+        }
+        let log = root.appending(path: "server.log")
+        let server = Server(runtime: runtime, log: log, defaults: .kept(in: root))
+        let settings = ServeSettings(values: ["--port": "0", "--loop-adapter": "o/looped:mlx/default_t2"])
+        var lines: [Substring] { ((try? String(contentsOf: log, encoding: .utf8)) ?? "").split(separator: "\n") }
+        let prefix = "-I -B -u \(root.path(percentEncoded: false))/install/"
+        // Half the download, as the app words it in the Mac's locale ("50 %" in a German region).
+        let half = "Downloading the Loop adapter · \(0.5.formatted(.percent.precision(.fractionLength(0))))"
+
+        try python("exit 0")
+        server.start("a/b", settings: settings)
+        try await waitFor(server.stepPhrase == half, "the download")
+        #expect(server.announcedStep == "Downloading the Loop adapter")
+        FileManager.default.createFile(atPath: go, contents: nil)
+        try await waitFor(!server.running, "the end")
+        let serve = settings.serveArguments(model: "a/b")
+        #expect(serve.contains("--offline") && serve.suffix(2) == ["--loop-adapter", "o/looped:mlx/default_t2"])
+        #expect(Array(lines.dropFirst()) == [
+            "\(prefix)models.py prepare --json-progress --loop-adapter o/looped:mlx/default_t2",
+            #"{"event": "download", "repo": "o/looped", "done": 12, "total": 24}"#,
+            "\(prefix)launcher.py " + serve.joined(separator: " "),
+        ])
+
+        try python(#"echo '{"event": "error", "kind": "offline", "message": "cannot resolve o/looped"}'; exit 1"#)
+        server.start("a/b", settings: settings)
+        try await waitFor(!server.running, "the failure")
+        #expect(server.phase == .failed("Splash couldn’t get the Loop adapter. "
+                                        + "Splash couldn’t reach Hugging Face. Check the internet connection, then try again."))
+        #expect(!lines.last!.contains("launcher.py"))
+
+        go = root.appending(path: "never").path(percentEncoded: false)
+        try python("exit 0")
+        server.start("a/b", settings: settings)
+        try await waitFor(server.stepPhrase == half, "the download")
+        server.stop()
+        try await waitFor(!server.running, "the stop")
+        #expect(server.phase == .stopped)
+        #expect(lines.last!.hasPrefix(#"{"event": "download""#))
+    }
+
+    /// A start that needs more memory than this Mac gives fails saying so, and, for a model whose
+    /// 16-bit weights Weights: Auto loads in 8 bits, started as stored, that Auto is an option: its
+    /// settings say it takes Weights (`AppState.settings`, from its record's `quantizable_weights`).
+    @MainActor @Test func aStartOutOfTheMacsMemorySaysWhetherAutoWeightsIsAnOption() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "splash-device-memory-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let runtime = Runtime(root: root)
+        for folder in [runtime.python.deletingLastPathComponent(), runtime.locks] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        let record = runtime.locks.appending(path: "serve-0.json").path(percentEncoded: false)
+        let failure = #"{\"kind\":\"memory_budget\",\"message\":\"m\",\"bound\":\"device_memory\","#
+            + #"\"required_bytes\":10858659840,\"budget_bytes\":1073741824}"#
+        try """
+        #!/bin/sh
+        echo "{\\"pid\\":$$,\\"phase\\":\\"failed\\",\\"failure\\":\(failure)}" > '\(record)'
+        exit 1
+
+        """.write(to: runtime.python, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: runtime.python.path)
+        let server = Server(runtime: runtime, log: root.appending(path: "server.log"), defaults: .kept(in: root))
+        let needs = "It needs \(10.1.formatted()) GB of memory but this Mac can give it \(1.formatted()) GB. "
+        for (takesWeights, weights, said) in [
+            (true, nil, "Set Weights to Auto in Launch Options, which loads its 16-bit weights in 8 bits, or choose a "
+                + "smaller model."),
+            (true, "auto", "Choose a smaller model."),
+            (false, nil, "Choose a smaller model."),
+        ] as [(Bool, String?, String)] {
+            var settings = ServeSettings(values: ["--port": "0"], takesWeights: takesWeights)
+            settings["--weights"] = weights
+            server.start("a/b", settings: settings)
+            try await waitFor(!server.running, "the failure")
+            #expect(server.phase == .failed(needs + said))
+        }
     }
 
     /// A server whose engine failed as its start ended has started: its record says recovering,
@@ -1476,7 +1643,7 @@ struct ModelFamilyTests {
         try record("a/Flint-GGUF:Q4", model: "a/Flint-GGUF:Q4", family: "Flint")
         try record(".selections/0123", model: "/models/27B.gguf", family: "Qwen3.8-27B")
         #expect(runtime.installedModels().map { [$0.id, $0.family] } == [["a/Flint-GGUF:Q4", "Flint"]])
-        #expect(runtime.preparedFamilies() == ["/models/27B.gguf": "Qwen3.8-27B"])
+        #expect(runtime.preparedLocal("/models/27B.gguf", settings: ServeSettings()) == nil)
     }
 
     /// A model installed with Text only alone, as the app downloads one with it on, is listed by the
@@ -1594,6 +1761,156 @@ struct ModelFamilyTests {
         #expect(await runtime.families().isEmpty)
     }
 
+    /// The selection link uses Python's compact JSON, including non-ASCII paths and quote marks.
+    @Test func localOptionsFollowTheExactPreparationAndItsFiles() throws {
+        let fake = try FakeRuntime("splash-options", launcher: "stepped_server")
+        defer { try? FileManager.default.removeItem(at: fake.root) }
+        let runtime = Runtime(root: fake.root)
+        var settings = ServeSettings(projector: "/models/vision.gguf", draft: "/models/草稿")
+        let path = #"/models/a "測🌀".gguf"#
+        #expect(runtime.localSelection(path, settings: settings).lastPathComponent
+                == "42849337327afc491677aac2ef0e6747bdaf39ff6e01b5d85ccd12eac1a400fd")
+        settings["--language-only"] = "true"
+        #expect(runtime.localSelection(path, settings: settings).lastPathComponent
+                == "4742a48bd0e3d0b61b0df2e5997f9e42663957b403477d8361d1b4f7d5c5b27e")
+        let file = fake.root.appending(path: "target.gguf")
+        try Data(count: 10).write(to: file)
+        try localRecord(runtime, file, family: "Flint")
+        try localRecord(runtime, file, family: "Other", settings: settings)
+        let prepared = try #require(runtime.preparedLocal(file.path, settings: ServeSettings()))
+        #expect(prepared.family == "Flint" && prepared.quantizableWeights == true)
+        #expect(prepared.reasoning?.efforts == ["medium", "high"])
+        #expect(runtime.preparedLocal(file.path, settings: settings)?.family == "Other")
+        settings.draft = nil
+        #expect(runtime.preparedLocal(file.path, settings: settings) == nil)
+        // Replacing a file at the same path, even at the same size, invalidates both selections.
+        try Data(repeating: 4, count: 10).write(to: file, options: .atomic)
+        #expect(runtime.preparedLocal(file.path, settings: ServeSettings()) == nil)
+    }
+
+    private func localRecord(_ runtime: Runtime, _ file: URL, family: String, settings: ServeSettings = ServeSettings()) throws {
+        let folder = runtime.localSelection(file.path, settings: settings)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        var info = stat()
+        try #require(stat(file.path, &info) == 0)
+        func ns(_ time: timespec) -> Int { time.tv_sec * 1_000_000_000 + time.tv_nsec }
+        let source: [String: Any] = ["path": file.path, "bytes": info.st_size,
+                                     "mtime_ns": ns(info.st_mtimespec), "ctime_ns": ns(info.st_ctimespec)]
+        let record: [String: Any] = [
+            "model": Runtime.localPath(file.path),
+            "family": family, "files": ["target": source], "quantizable_weights": true,
+            "reasoning": ["efforts": ["medium", "high"], "default": "medium"],
+        ]
+        try JSONSerialization.data(withJSONObject: record).write(to: folder.appending(path: "model.json"))
+    }
+
+    /// First use need not download an adapter to find out that a local model cannot take it.
+    /// The same preferences still apply to a Qwen4, even when it replaces a file in place.
+    @Test func localStartChecksItsFamilyBeforeFetchingLoop() async throws {
+        let fake = try FakeRuntime("splash-loop-check", launcher: "stepped_server")
+        defer { try? FileManager.default.removeItem(at: fake.root) }
+        let folder = fake.root.appending(path: "install")
+        let file = fake.root.appending(path: "new target.gguf")
+        try Data(count: 10).write(to: file)
+        try #"print('{"Qwen4": {"unusable":[]}, "Other": {"unusable":["--loop-adapter"]}}')"#
+            .write(to: folder.appending(path: "families.py"), atomically: true, encoding: .utf8)
+        try """
+        import hashlib, json, pathlib, sys
+        target = pathlib.Path(sys.argv[-1])
+        path = str(target.parent.resolve() / target.name)
+        selection = dict(target=path, draft=None, mmproj=None, language_only=False)
+        key = hashlib.sha256(json.dumps(selection, separators=(',', ':')).encode()).hexdigest()
+        link = pathlib.Path(sys.argv[sys.argv.index('--models')+1]) / '.selections' / key
+        link.mkdir(parents=True, exist_ok=True)
+        info = target.stat()
+        source = dict(path=path, bytes=info.st_size, mtime_ns=info.st_mtime_ns, ctime_ns=info.st_ctime_ns)
+        family = 'Qwen4' if target.read_bytes()[0] else 'Other'
+        record = dict(model=path, family=family, files=dict(target=source), quantizable_weights=True,
+                      reasoning=dict(efforts=['medium','high'], default='medium'))
+        (link / 'model.json').write_text(json.dumps(record))
+        """.write(to: folder.appending(path: "local.py"), atomically: true, encoding: .utf8)
+        try """
+        from pathlib import Path
+        Path(__file__).with_name("download").touch()
+        """.write(to: folder.appending(path: "models.py"), atomically: true, encoding: .utf8)
+        let download = folder.appending(path: "download")
+        for step in ["loaded", "warm"] { try Data().write(to: fake.root.appending(path: step)) }
+        let state = fake.state()
+        defer { state.quit() }
+        await state.launch()
+        state.addLocal(file)
+        await state.listed()
+        let adapter = "o/looped:mlx/default_t2"
+        state.options["--port"] = String(fake.port)
+        state.options["--loop-adapter"] = adapter
+        state.options["--weights"] = "auto"
+        state.options[ModelFamily.effort] = "high"
+        state.start(file.path)
+        try await waitFor(state.server.phase == .ready, "local start")
+        await state.listed()
+        #expect(!FileManager.default.fileExists(atPath: download.path))
+        #expect(state.server.settings["--loop-adapter"] == nil && state.options["--loop-adapter"] == adapter)
+        #expect(state.server.settings["--weights"] == "auto" && state.server.settings.takesWeights)
+        #expect(state.settings(for: file.path)["--weights"] == "auto" && state.family(of: file.path).efforts() == ["high", "none"])
+        #expect(state.server.settings[ModelFamily.effort] == "high")
+        state.stop()
+        try await waitFor(state.server.phase == .stopped, "stopped")
+        try Data(repeating: 1, count: 10).write(to: file, options: .atomic)
+        state.start(file.path)
+        try await waitFor(state.server.phase == .ready, "Qwen4 start")
+        #expect(FileManager.default.fileExists(atPath: download.path))
+        #expect(state.server.settings["--loop-adapter"] == adapter)
+    }
+
+    @Test func aLocalPreparationFailureDoesNotTryTheAdapterOrStart() async throws {
+        let fake = try FakeRuntime("splash-loop-failure", launcher: "stepped_server")
+        defer { try? FileManager.default.removeItem(at: fake.root) }
+        let runtime = Runtime(root: fake.root)
+        let scripts = fake.root.appending(path: "install")
+        try """
+        print('{"kind":"model","message":"the requested draft is missing"}')
+        raise SystemExit(1)
+        """.write(to: scripts.appending(path: "local.py"), atomically: true, encoding: .utf8)
+        for script in ["models.py", "launcher.py"] {
+            try "from pathlib import Path; Path(__file__).with_name('unexpected').touch()"
+                .write(to: scripts.appending(path: script), atomically: true, encoding: .utf8)
+        }
+        let server = Server(runtime: runtime, log: fake.root.appending(path: "log"), defaults: .kept(in: fake.root))
+        defer { server.stop() }
+        server.start(fake.root.appending(path: "absent").path,
+                     settings: ServeSettings(values: ["--port": "0", "--loop-adapter": "o/a:path"], draft: "/missing"))
+        try await waitFor(!server.running, "failed preflight")
+        #expect(!FileManager.default.fileExists(atPath: scripts.appending(path: "unexpected").path))
+        #expect(server.remedy == .without(projector: false, draft: true))
+    }
+
+    @Test func aFirstLocalStartCanRecommendAutoWeights() async throws {
+        let fake = try FakeRuntime("splash-local-memory", launcher: "stepped_server")
+        defer { try? FileManager.default.removeItem(at: fake.root) }
+        let runtime = Runtime(root: fake.root)
+        let file = fake.root.appending(path: "model.gguf")
+        try Data(count: 10).write(to: file)
+        try """
+        import json, os, time
+        from pathlib import Path
+        root = Path(__file__).resolve().parents[1]
+        while not (root / "prepared").exists(): time.sleep(0.02)
+        record = root / "build/runtime/serve-0.json"
+        record.parent.mkdir(parents=True, exist_ok=True)
+        record.write_text(json.dumps(dict(pid=os.getpid(), phase="failed", failure=dict(
+            kind="memory_budget", bound="device_memory", message="needs Auto", required_bytes=2**31, budget_bytes=2**30))))
+        raise SystemExit(1)
+        """.write(to: fake.root.appending(path: "install/launcher.py"), atomically: true, encoding: .utf8)
+        let server = Server(runtime: runtime, log: fake.root.appending(path: "log"), defaults: .kept(in: fake.root))
+        defer { server.stop() }
+        server.start(file.path, settings: ServeSettings(values: ["--port": "0"]))
+        try localRecord(runtime, file, family: "Other")
+        try Data().write(to: fake.root.appending(path: "prepared"))
+        try await waitFor(!server.running, "memory refusal")
+        guard case .failed(let message) = server.phase else { Issue.record("No memory refusal"); return }
+        #expect(message.contains("Set Weights to Auto"))
+    }
+
     /// Model files on this Mac have the family of their preparation, which their first start
     /// writes: the list has it once that start has ended, failed too.
     @Test func modelFilesOnThisMacHaveTheFamilyTheirStartPrepared() async throws {
@@ -1616,10 +1933,7 @@ struct ModelFamilyTests {
         state.start(file.path)
         // The start prepares the files under a selection link of its options, as `splash serve` does,
         // then the engine refuses them.
-        let record = runtime.models.appending(path: ".selections/0123")
-        try FileManager.default.createDirectory(at: record, withIntermediateDirectories: true)
-        try #"{"model": "\#(file.path)", "family": "Flint"}"#
-            .write(to: record.appending(path: "model.json"), atomically: true, encoding: .utf8)
+        try localRecord(runtime, file, family: "Flint")
         for step in ["refused", "loaded"] { FileManager.default.createFile(atPath: fake.root.appending(path: step).path, contents: nil) }
         try await waitFor(state.serverStatus.look == .failed, "failed")
         try await waitFor(state.installed.last?.family == "Flint", "the family of its preparation")
@@ -1758,9 +2072,9 @@ struct OutputTests {
         // repository downloading (the draft, first) and the cache's path for the log: what it
         // needs and how much more than is free, which read apart even where what is free rounds
         // to what it needs.
-        for (needed, available, said) in [(3_870_000_000, 310_000_000, "It needs 3.9 GB of disk space, 3.6 GB more than is free."),
-                                           (4_040_000_000, 3_960_000_000, "It needs 4.0 GB of disk space, 80 MB more than is free."),
-                                           (25_400_000_000, 24_600_000_000, "It needs 25 GB of disk space, 800 MB more than is free.")] {
+        for (needed, available, said) in [(3_870_000_000, 310_000_000, "It needs \(3.9.formatted()) GB of disk space, \(3.6.formatted()) GB more than is free."),
+                                           (4_040_000_000, 3_960_000_000, "It needs \(4.0.formatted(.number.precision(.fractionLength(1)))) GB of disk space, \(Format.size(80_000_000)) more than is free."),
+                                           (25_400_000_000, 24_600_000_000, "It needs 25 GB of disk space, \(Format.size(800_000_000)) more than is free.")] {
             let disk = try #require(Installer.Failure(line: #"{"event": "error", "kind": "disk", "needed": \#(needed), "#
                 + #""available": \#(available), "message": "not enough disk space for incoai/b-DFlash2: the installation "#
                 + #"needs more than is available in /Users/x/.cache/huggingface/hub"}"#))
@@ -1812,22 +2126,22 @@ struct OutputTests {
     }
 
     @Test func formatsFiguresAndTimes() {
-        #expect(Format.seconds(9.84) == "9.8s" && Format.seconds(24.4) == "24s" && Format.seconds(84) == "1m 24s")
-        #expect(Format.latency(.milliseconds(136)) == ("136", "ms") && Format.latency(.milliseconds(1440)) == ("1.4", "s"))
+        #expect(Format.seconds(9.84) == "\(9.8.formatted())s" && Format.seconds(24.4) == "24s" && Format.seconds(84) == "1m 24s")
+        #expect(Format.latency(.milliseconds(136)) == ("136", "ms") && Format.latency(.milliseconds(1440)) == (1.4.formatted(), "s"))
         #expect(Format.parts("4.3 GB") == ("4.3", "GB") && Format.parts("12") == ("12", nil))
         #expect(Format.whole(36.8) == "37")
     }
 
     @Test func formatsSizes() {
-        #expect(Format.size(120_000_000) == "120 MB")
-        #expect(Format.size(6_730_000_000) == "6.7 GB")
+        #expect(Format.size(120_000_000) == Int64(120_000_000).formatted(.byteCount(style: .file)))
+        #expect(Format.size(6_730_000_000) == "\(6.7.formatted()) GB")
         #expect(Format.size(10_980_000_000) == "11 GB")
         #expect(Format.size(21_250_000_000) == "21 GB")
         #expect(Format.size(Format.gigabytes(24)) == "24 GB")
         // Memory counts as the memory limit does: a 16 GB limit is 16 GiB.
         #expect(Format.memory(16 << 30) == "16 GB")
-        #expect(Format.memory(18_467_000_000) == "17.2 GB")
-        #expect(Format.memory(512 << 20) == "512 MB")
+        #expect(Format.memory(18_467_000_000) == "\(17.2.formatted()) GB")
+        #expect(Format.memory(512 << 20) == Int64(512 << 20).formatted(.byteCount(style: .memory)))
     }
 }
 
@@ -1931,9 +2245,10 @@ struct ChatTests {
 
     /// What the model can't take stays in the draft, which says why: a kind it doesn't take, a PDF
     /// over its bytes or pages, PDFs over their bytes together, an image over its bytes, more
-    /// images and pages than a request takes, or more bytes than it takes once encoded; the PDFs'
-    /// bytes, the images and pages, and the encoded bytes also with the attachments of the chat's
-    /// earlier messages, which each message sends again, as the chat's.
+    /// images and pages than a request takes, PDFs over their pages together, which a request
+    /// takes fewer of than images, or more bytes than it takes once encoded; the PDFs' bytes, the
+    /// images and pages, the PDFs' pages, and the encoded bytes also with the attachments of the
+    /// chat's earlier messages, which each message sends again, as the chat's.
     @Test func attachmentsTheModelCannotTakeSayWhy() {
         let limits = Server.Limits(request_bytes: 800, images: 4, image_bytes: 300, pdf_bytes: 400, pdf_pages: 3)
         func pdf(_ name: String, bytes: Int = 100, pages: Int? = 1) -> Splash.Attachment {
@@ -1958,6 +2273,7 @@ struct ChatTests {
             == "These PDFs are larger together than the model’s \(Format.size(400)) limit")
         #expect(problem([Splash.Attachment(kind: .image, type: "image/png", bytes: 301)]) == "An image is larger than the model’s \(Format.size(300)) limit")
         #expect(problem([image, image, pdf("a.pdf", pages: 3)]) == "The images and PDF pages are more than the model’s 4")
+        #expect(problem([pdf("a.pdf", pages: 2), pdf("b.pdf", pages: 2)]) == "These PDFs have more pages together than the model’s 3")
         // Sent as base64, a third larger: 700 bytes are 936.
         #expect(problem([image, image, image, pdf("a.pdf", bytes: 400)]) == "The attachments are larger than one message to the model takes")
         // With the chat's earlier attachments, which a new chat leaves behind; the draft's own
@@ -1967,6 +2283,8 @@ struct ChatTests {
             == "This chat’s PDFs are larger together than the model’s \(Format.size(400)) limit. Start a new chat to attach more.")
         #expect(problem([pdf("b.pdf", pages: 3)], earlier: [image, pdf("a.pdf")])
             == "This chat’s images and PDF pages are more than the model’s 4. Start a new chat to attach more.")
+        #expect(problem([pdf("b.pdf", pages: 2)], earlier: [pdf("a.pdf", pages: 2)])
+            == "This chat’s PDFs have more pages together than the model’s 3. Start a new chat to attach more.")
         #expect(problem([image, image, image], earlier: [pdf("a.pdf", bytes: 400)])
             == "This chat’s attachments are larger than one message to the model takes. Start a new chat to attach more.")
         #expect(problem([image, image, pdf("a.pdf", pages: 3)], earlier: [image]) == "The images and PDF pages are more than the model’s 4")

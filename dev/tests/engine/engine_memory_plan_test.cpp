@@ -769,6 +769,62 @@ void testDense35BKeepsMainsPlan() {
   }
 }
 
+// What one request holds beside more than its lane's state, a lone one's
+// claims beside its images (Engine::imagesFit) and one beside the states of
+// the requests the plan runs at once (noteConcurrentRequests), is counted in
+// the extents the pool allocates, the most whole ones the room holds: the
+// 35B's pool on the M6 takes extents of 512 pages, of the 256 and 512 its
+// layout allows, and an extent size of the smaller room's own, 256 pages
+// beside 56 MiB of images, counted 221,169 tokens where the pool holds
+// 212,977, so an image prompt between the two took its images' memory, made
+// the governor reclaim every cached prefix and failed for its KV. A store of
+// streamed experts gives a lone request's claims what it holds above its
+// floor.
+void testWhatARequestHoldsBesideMoreIsCountedInThePoolsExtents() {
+  const EngineMemoryPlan plan = test::requireMemoryPlan(deviceOf(kM6), k35BQ2.profile());
+  const EngineMemoryBreakdown &budget = plan.breakdown();
+  require(budget.kvExtentPages == 512 && budget.kvSmallestExtentPages == 256 && !budget.hostHeldBackBytes,
+          "the 35B's pool on the M6 does not take extents of 512 pages where its layout allows 256");
+  const uint64_t extent = uint64_t{budget.kvExtentPages} * (budget.kvPageBytes + 32 * model::kLookupIndexTokenBytes);
+  const uint64_t room = budget.dynamicBudgetBytes - budget.laneStateBytes;
+  const auto held = [&](uint64_t beside) {
+    const uint64_t tokens = (room - beside) / extent * budget.kvExtentPages * 32;
+    return tokens > model::ExecutionLimits::speculativeScratchTokens
+               ? tokens - model::ExecutionLimits::speculativeScratchTokens
+               : 0;
+  };
+  require(plan.residentTokensBeside(56 * kMiB, true) == 212'977,
+          "beside 56 MiB of images a lone request holds " + std::to_string(plan.residentTokensBeside(56 * kMiB, true)) +
+              " tokens, not the 212,977 the pool's extents hold");
+  for (uint64_t beside = 0; beside <= room; beside += kMiB)
+    for (const bool lone : {false, true})
+      require(plan.residentTokensBeside(beside, lone) == held(beside),
+              "beside " + std::to_string(beside / kMiB) + " MiB more " + (lone ? "a lone" : "one") +
+                  " request holds " + std::to_string(plan.residentTokensBeside(beside, lone)) + " tokens, not the " +
+                  std::to_string(held(beside)) + " the pool's extents hold");
+  // With 2 GiB of a store above the floor it starts at, the plan's context
+  // is less, and a lone request holds its pool's extents of the room with
+  // those 2 GiB beside its images.
+  ModelMemoryProfile streamed = k35BQ2.profile();
+  streamed.footprint.hostHeldBackBytes = 2 * kGiB;
+  const EngineMemoryPlan store = test::requireMemoryPlan(deviceOf(kM6), streamed);
+  const EngineMemoryBreakdown &shrinks = store.breakdown();
+  const uint64_t storeExtent =
+      uint64_t{shrinks.kvExtentPages} * (shrinks.kvPageBytes + 32 * model::kLookupIndexTokenBytes);
+  const auto inExtents = [&](uint64_t bytes) {
+    return bytes / storeExtent * shrinks.kvExtentPages * 32 - model::ExecutionLimits::speculativeScratchTokens;
+  };
+  const uint64_t lone = inExtents(shrinks.dynamicBudgetBytes + 2 * kGiB - shrinks.laneStateBytes - 56 * kMiB);
+  require(store.maximumContextTokens() < plan.maximumContextTokens() &&
+              store.residentTokensBeside(56 * kMiB, true) == lone &&
+              store.residentTokensBeside(56 * kMiB) ==
+                  inExtents(shrinks.dynamicBudgetBytes - shrinks.laneStateBytes - 56 * kMiB) &&
+              lone > store.residentTokensBeside(56 * kMiB),
+          "beside 56 MiB of images and a store 2 GiB above its floor, which its claims shrink it to, a lone "
+          "request holds " + std::to_string(store.residentTokensBeside(56 * kMiB, true)) + " tokens, not " +
+              std::to_string(lone));
+}
+
 // A runtime of eight lanes is planned as eight: its arenas, which hold
 // 191.6 MB more decode and 1.0 MB more prefill than four lanes' on the 35B
 // (model::plannedDecodeBytes, Apple10), and their KV runway are in the plan
@@ -1612,6 +1668,7 @@ int main() {
     testAutoStreamsTheTableWhereMemoryHoldsIt();
     testSpillAllowanceFollowsASmallerRequestedContext();
     testDense35BKeepsMainsPlan();
+    testWhatARequestHoldsBesideMoreIsCountedInThePoolsExtents();
     testEightLanesArePlannedAsEight();
     testDenseExplicitContextKeepsMainsExperts();
     testDenseExplicitContextStreamsExperts();

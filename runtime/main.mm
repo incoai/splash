@@ -149,6 +149,7 @@ void printUsage(std::string_view executable) {
       " serve-native MODEL_DIRECTORY"
       " MAX_CONTEXT|auto MAX_MEMORY_BYTES|auto [MAX_CACHE_DISK_BYTES]"
       " [--kv-format int8|bf16|nvfp4] [--state-format fp32|bf16] [--cached-states int8|exact] [--decode-share SHARE]"
+      " [--gpu-share PERCENT]"
       " [--max-image-patches PATCHES] [--persistent-cache on|off] [--cache-dir DIRECTORY]"
       " [--max-cache-disk-writes BYTES] [--cache-history-spacing TOKENS]"
       " [--idle-release SECONDS|off] [--idle-sleep prevent|allow] [--ane on|off]"
@@ -159,7 +160,7 @@ void printUsage(std::string_view executable) {
       " [--max-concurrent-requests REQUESTS]");
   writeStderrLine("       " + command + " model-check mlx-affine none|safetensors CONFIG [SHARDS] [DRAFT_CONFIG]");
   writeStderrLine("       " + command + " model-check gguf none|gguf CONFIG GGUF_HEADERS [DRAFT_CONFIG]");
-  writeStderrLine("       " + command + " vision-check mlx-affine|gguf safetensors|gguf CONFIG ROOT");
+  writeStderrLine("       " + command + " vision-check mlx-affine|gguf safetensors|gguf CONFIG ROOT [headers]");
   writeStderrLine("       " + command + " device-check");
   writeStderrLine("       " + command + " families");
 }
@@ -248,6 +249,7 @@ bootstrapConfig(const engine::NativeArguments &arguments) {
   config.resources.weights = arguments.weights;
   config.nativeLoop.engine.maxContext = arguments.maxContext;
   config.nativeLoop.engine.decodeShare = arguments.decodeShare;
+  config.nativeLoop.gpuSharePercent = arguments.gpuSharePercent;
   return config;
 }
 
@@ -441,14 +443,21 @@ int checkModel(int argc, char **argv) {
   std::optional<model::gguf::WeightModes> weights;
   const std::string_view family = model::inspectSourceConfiguration(
       argv[2], argv[3], argv[4], draftIndex == 6 ? path(5) : std::nullopt, path(draftIndex), &weights);
-  // quantizable_weights: whether --weights auto loads any weight of the
-  // target in another format; weight_bytes: the bytes its weights load into
-  // under either; memory_budget_bytes: the most this Mac's GPU holds of a
-  // start without --max-memory, weights and all (the engine's automatic
-  // budget); all absent where its headers were not given.
+  // vision_prefixes: the prefixes a safetensors checkpoint gives a vision
+  // tower's tensors, which no target's tensor has, and by which the
+  // installer tells the tower's shards from the target's
+  // (model::visionTensorPrefixes); quantizable_weights: whether
+  // --weights auto loads any weight of the target in another format;
+  // weight_bytes: the bytes its weights load into under either;
+  // memory_budget_bytes: the most this Mac's GPU holds of a start without
+  // --max-memory, weights and all (the engine's automatic budget); these
+  // three absent where its headers were not given.
   json::Writer w;
   w.object([&] {
     w.field("family", family);
+    w.array("vision_prefixes", [&] {
+      for (const std::string_view prefix : model::visionTensorPrefixes()) w.value(prefix);
+    });
     if (weights) {
       w.field("quantizable_weights", weights->differ);
       w.key("weight_bytes");
@@ -465,13 +474,18 @@ int checkModel(int argc, char **argv) {
   return 0;
 }
 
-// The tower of an upstream model's configuration prepared once from ROOT's
-// vision/, which the installer links its downloaded files into: nothing but
-// its status, or the refusal (model::checkVisionSource).
+// The tower of an upstream model's configuration checked from ROOT's
+// vision/, which the installer links the tower's files into: bound to their
+// headers alone, which it copies before any download, with `headers`
+// after ROOT; else prepared once from the downloaded files. Nothing but its
+// status, or the refusal (model::checkVisionSource).
 int checkVision(int argc, char **argv) {
-  if (argc != 6)
-    throw engine::UsageError("vision-check takes the source formats, the target's config and the tower's root");
-  model::checkVisionSource(argv[2], argv[3], argv[4], argv[5]);
+  const bool headers = argc == 7 && std::string_view(argv[6]) == "headers";
+  if (argc != 6 && !headers)
+    throw engine::UsageError("vision-check takes the source formats, the target's config, the tower's root and, "
+                             "for its headers alone, headers");
+  model::checkVisionSource(argv[2], argv[3], argv[4], argv[5],
+                           headers ? model::SourceContents::Headers : model::SourceContents::Files);
   return 0;
 }
 

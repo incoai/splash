@@ -1209,6 +1209,9 @@ struct Runtime::Impl {
         staged.push_back({span, nullptr});
         continue;
       }
+      // The engine refuses such a request before it starts (Engine::admit).
+      if (span.pixelsOmitted)
+        throw std::logic_error("an image without its pixels lies past the restored prefix");
       // New rows enter the registry now, so a repeated placement shares
       // them; they have no buffers until the admission allocates them.
       std::shared_ptr<ImageRows> rows = findRows(span);
@@ -1246,7 +1249,7 @@ struct Runtime::Impl {
           rows.embeddings = backend.allocateBuffer(
               embeddingBytes(span), BufferStorage::Private, "image embeddings");
         }
-        pixels += pixelBytes(span);
+        pixels += span.carriedPixelBytes(model.descriptor.vision.patchSize);
       }
     };
     StateAdmission admission = laneAdmission(

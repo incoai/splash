@@ -41,6 +41,11 @@ struct ServeSettings: Equatable {
     /// family's (`--draft-model`).
     var projector: String?
     var draft: String?
+    /// Whether the model takes Weights (`--weights`), as one does whose 16-bit weights Auto loads
+    /// in 8 bits (`ModelFamily.weights`), which its start's settings say (`AppState.settings`):
+    /// what a start that ran out of this Mac's memory with them as stored can set
+    /// (`Server.problem`).
+    var takesWeights = false
 
     /// Whether the model starts without its vision, as Text only has it (`--language-only`), which
     /// `splash serve` refuses beside a vision projector.
@@ -57,8 +62,10 @@ struct ServeSettings: Equatable {
     var port: Int { values["--port"].flatMap(Int.init) ?? Self.defaultPort }
 
     /// The options UserDefaults keeps, of the flags the app offers and values they take; no key.
+    /// Finish thinking was a switch in earlier versions: one kept on is Always.
     static func current(_ defaults: UserDefaults) -> ServeSettings {
-        let kept = defaults.dictionary(forKey: Preference.launchOptions) as? [String: String] ?? [:]
+        var kept = defaults.dictionary(forKey: Preference.launchOptions) as? [String: String] ?? [:]
+        if kept["--strict-thinking"] == "true" { kept["--strict-thinking"] = "on" }
         return ServeSettings(values: kept.filter { flag, value in LaunchOption.all.contains { $0.flag == flag && $0.accepts(value) } })
     }
 
@@ -67,12 +74,15 @@ struct ServeSettings: Equatable {
         defaults.set(values, forKey: Preference.launchOptions)
     }
 
+    var localFiles: [String] {
+        (passedProjector.map { ["--mmproj", $0] } ?? []) + (draft.map { ["--draft-model", $0] } ?? [])
+    }
+
     /// What `splash serve` takes to serve `model`, a Hugging Face ID or the path of model files on
     /// this Mac, with these options.
     func serveArguments(model: String, localName: String? = Self.localName) -> [String] {
         let source = model.hasPrefix("/")
-            ? ["--model", Self.localID(model), "--model-dir", model] + (passedProjector.map { ["--mmproj", $0] } ?? [])
-                + (draft.map { ["--draft-model", $0] } ?? [])
+            ? ["--model", Self.localID(model), "--model-dir", model] + localFiles
             : ["--model", model]
         var arguments = ["serve"] + source + ["--port", String(port), "--offline"]
         for option in LaunchOption.all where option.flag != "--port" && option.applies(self) {
@@ -163,7 +173,8 @@ struct ServeSettings: Equatable {
 /// sets itself (`--model`, `--model-dir`, `--offline`), those of one model rather than every
 /// start (`--revision`, `--draft-model`, `--draft-revision`, `--mmproj`, `--chat-template-file`)
 /// and `--reasoning-effort` and `--ple-file-cache`, left to the command line. `--loop-adapter`
-/// takes the adapters of Looped-Qwen4-35B-A3B's repository, which only Qwen4-35B-A3B runs.
+/// takes the adapters of Looped-Qwen4-35B-A3B's repository, which only Qwen4-35B-A3B runs and a
+/// start fetches before the server starts offline (`Server`).
 struct LaunchOption: Identifiable, Sendable {
     enum Section: String, CaseIterable {
         case main = "Launch Options", memory = "Memory", cache = "SSD Cache"
@@ -457,6 +468,11 @@ extension LaunchOption {
             section: .main,
             kind: .choice(standard: "4", choices: [1, 2, 3, 5, 6, 7, 8].map { (String($0), String($0)) }, custom: nil)),
         LaunchOption(
+            flag: "--gpu-share", title: "GPU use",
+            help: "How much of the time the model may keep the GPU busy: Full all of it, Balanced three quarters, Quiet half. Less makes the GPU draw less power and the fans quieter, and answers come about that much slower: on a 48 GB M5 Pro MacBook Pro with Qwen4-35B-A3B, Balanced answered at three quarters of the speed with the GPU at 18 W instead of 24 W and the fans near 5,000-5,300 rpm instead of 7,500, and Quiet at half with 12 W and the fans at their lowest for 3 minutes, then near 4,100-4,300 rpm. A change applies at once.",
+            section: .main,
+            kind: .choice(standard: "Full", choices: GpuShare.presets, custom: nil)),
+        LaunchOption(
             flag: "--idle-release", title: "Free memory when idle",
             help: "An idle model frees its memory and loads again with the next message.",
             section: .main,
@@ -469,7 +485,7 @@ extension LaunchOption {
             section: .main, kind: .toggle(on: true)),
         LaunchOption(
             flag: "--loop-adapter", title: "Loop",
-            help: "Runs the model’s middle layers two or three times a token with Looped-Qwen4-35B-A3B’s adapter, a 24 MB download: each answer comes about a quarter slower with two passes and about two fifths slower with three.",
+            help: "Runs the model’s middle layers two or three times a token with Looped-Qwen4-35B-A3B’s adapter, which the first start with it downloads, 24 MB: each answer comes about a quarter slower with two passes and about two fifths slower with three.",
             section: .main,
             kind: .choice(standard: "Off",
                           choices: [("\(LaunchOption.loopedQwen4):mlx/default_t2", "2 Passes"),
@@ -609,8 +625,9 @@ extension LaunchOption {
             kind: .text(Value(prompt: "Model’s Default", message: "", parse: { $0.isEmpty ? nil : $0 }), list: false)),
         LaunchOption(
             flag: "--strict-thinking", title: "Finish thinking",
-            help: "The model can’t end a reply while it is still thinking. Some models stop mid-thought, which leaves a coding agent a reply of reasoning alone.",
-            section: .api, kind: .toggle(on: true)),
+            help: "The model can’t end a reply while it is still thinking. Some models stop mid-thought, which leaves a coding agent a reply of reasoning alone. Agent Turns does this only for requests that offer tools, as an agent’s do.",
+            section: .api,
+            kind: .choice(standard: "Off", choices: [("auto", "Agent Turns"), ("on", "Always")], custom: nil)),
         LaunchOption(
             flag: "--served-model-name", title: "Served model names",
             help: "More names requests may give the model, such as gpt-4o for an app that asks for it.",
@@ -803,6 +820,14 @@ enum Sampling {
         if setting.name == "top_k" { return value <= 0 ? "Off" : String(Int(value)) }
         return value == value.rounded() ? String(Int(value)) : String(value)
     }
+}
+
+/// How much of the time the model may keep the GPU busy, in percent (`--gpu-share`), which the
+/// model running takes at once (`Server.share`): Full, 100, the default, or one of `presets`, the
+/// last `least`, serve's LEAST_GPU_SHARE_PERCENT, which a test holds it to (ServeSettingsTests).
+enum GpuShare {
+    static let least = 50
+    static let presets = [(value: "75", title: "Balanced"), (value: String(least), title: "Quiet")]
 }
 
 /// How far apart, in tokens, the SSD cache writes a conversation's earlier turns

@@ -110,8 +110,7 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
         SparseRowStoreOptions table = streamedTableRows(layout);
         table.cacheBytes = options.streamedTableBytes;
         table.readers = options.readers;
-        table.fileCache = tableFileCacheOf(options.tableFileCache, descriptor.targetSource == TargetSource::Gguf,
-                                           backend.capabilities().physicalMemoryBytes);
+        table.fileCache = options.tableFileCache;
         switch (descriptor.targetSource) {
         case TargetSource::Safetensors: {
           const auto plan = safetensorsTargetPlan(layout, descriptor.integerSchemes);

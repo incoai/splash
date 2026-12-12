@@ -209,23 +209,24 @@ void judgesTheFileCacheRoom() {
     require(live->fileBackedBytes > 0, "a host with a file cache floor reported no file pages");
 }
 
-// --ple-file-cache auto reads only an MLX checkpoint's table through the file
-// cache, and only on a Mac of 48 GiB or more; a GGUF's table, and any table
-// on a smaller Mac, reads as off. On and off read as asked. The Mac's memory
-// is given, not read: a hosted CI runner has 7-14 GB.
+// --ple-file-cache auto reads through the file cache only a table whose rows
+// are built from planes, an MLX checkpoint's, and only on a Mac of 48 GiB or
+// more; a table of rows read as stored, a GGUF's or a checkpoint's 16-bit or
+// E4M3 one, and any table on a smaller Mac, reads as off. On and off read as
+// asked. The Mac's memory is given, not read: a hosted CI runner has 7-14 GB.
 void autoReadsOnlyAnMlxTableOnALargeMac() {
   constexpr uint64_t kGiB = 1ull << 30;
   using enum TableFileCache;
   for (const uint64_t memory : {48 * kGiB, 64 * kGiB, 128 * kGiB})
-    require(tableFileCacheOf(Auto, false, memory) == Auto,
+    require(tableFileCacheOf(Auto, true, memory) == Auto,
             "auto read an MLX table uncached on a Mac of 48 GiB or more");
   for (const uint64_t memory : {48 * kGiB - 16384, 36 * kGiB, 24 * kGiB, 7 * kGiB})
-    require(tableFileCacheOf(Auto, false, memory) == Off, "auto read an MLX table cached on a Mac under 48 GiB");
+    require(tableFileCacheOf(Auto, true, memory) == Off, "auto read an MLX table cached on a Mac under 48 GiB");
   for (const uint64_t memory : {7 * kGiB, 48 * kGiB, 128 * kGiB})
-    require(tableFileCacheOf(Auto, true, memory) == Off, "auto read a GGUF's table cached");
-  for (const bool gguf : {false, true})
+    require(tableFileCacheOf(Auto, false, memory) == Off, "auto read a table of rows as stored cached");
+  for (const bool planes : {false, true})
     for (const uint64_t memory : {7 * kGiB, 128 * kGiB})
-      require(tableFileCacheOf(On, gguf, memory) == On && tableFileCacheOf(Off, gguf, memory) == Off,
+      require(tableFileCacheOf(On, planes, memory) == On && tableFileCacheOf(Off, planes, memory) == Off,
               "on or off read other than asked");
 }
 

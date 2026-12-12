@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -174,14 +175,24 @@ inspectSourceConfiguration(std::string_view targetFormat, std::string_view visio
                            const std::optional<std::filesystem::path> &draft,
                            std::optional<gguf::WeightModes> *weights = nullptr);
 
-// Prepares once the image of the vision tower that an upstream model's
-// configuration describes (inspectSourceConfiguration's arguments but the
-// headers and draft): written from its source in root's vision/ as every
-// start writes it, then freed. A tower whose files preparation refuses, one
-// quantized or of a weight not exactly a BF16, is so refused at installation,
-// which runs it once the tower downloaded (the engine's vision-check
-// command), instead of at every start.
+// Checks the vision tower that an upstream model's configuration describes
+// (inspectSourceConfiguration's arguments but the headers and draft) from
+// its source in root's vision/, as every start reads it (the engine's
+// vision-check command). Of its headers alone, as the installer copies them
+// before any download, the tower is bound to them as every start binds it,
+// which refuses one quantized, or of a tensor missing or of a type or shape
+// preparation does not read. Of its files, once downloaded, its image is
+// also written once, then freed, which refuses one of a weight not exactly a
+// BF16, which headers do not show: so refused at installation instead of at
+// every start.
 void checkVisionSource(std::string_view targetFormat, std::string_view visionFormat,
-                       const std::filesystem::path &config, const std::filesystem::path &root);
+                       const std::filesystem::path &config, const std::filesystem::path &root,
+                       SourceContents contents);
+
+// The prefixes a safetensors checkpoint gives a vision tower's tensors, any
+// family's (vision::kCheckpointPrefixes), which no target's tensor has: the
+// installer tells the tower's shards from the target's by them (the
+// engine's model-check).
+[[nodiscard]] std::span<const std::string_view> visionTensorPrefixes() noexcept;
 
 } // namespace splash::model

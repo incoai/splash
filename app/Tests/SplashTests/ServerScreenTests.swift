@@ -155,6 +155,116 @@ extension ServerScreenTests {
 }
 
 extension ServerScreenTests {
+    /// GPU use reaches the model running at once, Full as 100: the server takes it, at once or once
+    /// its engine's command ends (202), and it asks no restart; a busy server is asked again. A
+    /// server that refuses it, as an earlier version's does, keeps the share it took last, however
+    /// many changes it refused, which a restart then applies.
+    @Test func gpuUseReachesTheModelRunningAtOnce() async throws {
+        let fake = try FakeRuntime("splash-gpu-use", launcher: "stepped_server")
+        defer { try? FileManager.default.removeItem(at: fake.root) }
+        let state = fake.state()
+        defer { state.quit() }
+        func signal(_ name: String) throws {
+            try "".write(to: fake.root.appending(path: name), atomically: true, encoding: .utf8)
+        }
+        func sent() -> String? { try? String(contentsOf: fake.root.appending(path: "gpu-share"), encoding: .utf8) }
+        state.options["--port"] = String(fake.port)
+        state.server.start("example/Model", settings: state.settings(for: "example/Model"))
+        try signal("loaded")
+        try signal("warm")
+        try await waitFor(state.server.phase == .ready, "ready")
+        #expect(sent() == nil)
+        state.options["--gpu-share"] = "50"
+        try await waitFor(sent() == "50", "Quiet sent")
+        #expect(state.server.settings["--gpu-share"] == "50" && !state.optionsChanged)
+        state.options["--gpu-share"] = nil
+        try await waitFor(sent() == "100", "Full sent")
+        #expect(state.server.settings["--gpu-share"] == nil && !state.optionsChanged)
+        try signal("busy-gpu-share")
+        state.options["--gpu-share"] = "75"
+        try await waitFor(sent() == "75", "a busy server asked again")
+        #expect(state.server.settings["--gpu-share"] == "75" && !state.optionsChanged)
+        try signal("later-gpu-share")
+        state.options["--gpu-share"] = "50"
+        try await waitFor(sent() == "50", "taken once the command ends")
+        #expect(state.server.settings["--gpu-share"] == "50" && !state.optionsChanged)
+        try signal("refuse-gpu-share")
+        state.options["--gpu-share"] = "75"
+        state.options["--gpu-share"] = nil
+        try await waitFor(state.server.settings["--gpu-share"] == "50", "the refused shares undone")
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(sent() == "50" && state.server.settings["--gpu-share"] == "50" && state.optionsChanged)
+    }
+
+    /// The first POST outlives both the queued change and the server. Its late acceptance
+    /// must not become the fallback for a refused change on the next server.
+    @Test func aLateGpuReplyBelongsToTheServerThatReceivedTheRequest() async throws {
+        let fake = try FakeRuntime("splash-late-gpu", launcher: "stepped_server")
+        defer { try? FileManager.default.removeItem(at: fake.root) }
+        let server = Server(runtime: Runtime(root: fake.root), log: fake.root.appending(path: "server.log"),
+                            defaults: .kept(in: fake.root))
+        defer { server.stop() }
+        for name in ["loaded", "warm"] {
+            try Data().write(to: fake.root.appending(path: name))
+        }
+        let settings = ServeSettings(values: ["--port": String(fake.port)])
+        server.start("a/first", settings: settings)
+        try await waitFor(server.phase == .ready, "the first server")
+        var pending: CheckedContinuation<Int?, Never>?
+        var answered = false
+        server.share("50") { _ in
+            let status: Int? = await withCheckedContinuation { pending = $0 }
+            answered = true
+            return status
+        }
+        try await waitFor(pending != nil, "the first POST")
+        server.share("75")
+        server.start("b/second", settings: settings)
+        try await waitFor(server.model == "b/second" && server.phase == .ready, "the next server")
+        pending?.resume(returning: 202)
+        try await waitFor(answered, "the late acknowledgement")
+        server.share("75") { _ in 404 }
+        try await waitFor(server.settings["--gpu-share"] != "75", "the fallback")
+        #expect(server.settings["--gpu-share"] == nil)
+    }
+
+    /// GPU use set while the engine recovers, which the server cannot give it then, so that the
+    /// settings go back to the share it last took, reaches the engine that recovered: the change is
+    /// sent again once the recovery ends.
+    @Test(arguments: [false, true])
+    func gpuUseSetWhileTheEngineRecoversReachesItOnceRecovered(lateRefusal: Bool) async throws {
+        let fake = try FakeRuntime("splash-gpu-use-recovering", launcher: "stepped_server")
+        defer { try? FileManager.default.removeItem(at: fake.root) }
+        let state = fake.state()
+        defer { state.quit() }
+        func sent() -> String? { try? String(contentsOf: fake.root.appending(path: "gpu-share"), encoding: .utf8) }
+        state.options["--port"] = String(fake.port)
+        state.server.start("example/Model", settings: state.settings(for: "example/Model"))
+        for name in ["loaded", "warm", "recovering"] {
+            try "".write(to: fake.root.appending(path: name), atomically: true, encoding: .utf8)
+        }
+        try await waitFor(state.server.phase == .ready && state.server.recovering, "ready and recovering")
+        // A status reporting recovery can get back before the last 503.
+        var attempts = 0
+        if lateRefusal {
+            state.server.share("50") { _ in
+                attempts += 1
+                if attempts == Server.shareAttempts { try? await waitFor(!state.server.recovering, "the recovery") }
+                return 503
+            }
+        }
+        state.options["--gpu-share"] = "50"
+        if lateRefusal {
+            try await waitFor(attempts == Server.shareAttempts, "the last POST in flight")
+        } else {
+            try await waitFor(state.server.settings["--gpu-share"] == nil, "the share the server could not take undone")
+            #expect(sent() == nil && state.optionsChanged)
+        }
+        try FileManager.default.removeItem(at: fake.root.appending(path: "recovering"))
+        try await waitFor(sent() == "50", "Quiet sent once the engine recovered")
+        try await waitFor(state.server.settings["--gpu-share"] == "50" && !state.optionsChanged, "Quiet taken")
+    }
+
     /// The server's line for its own failure of a request the engine took names the request, as
     /// the backend's lines do: it ends that request's row, which stays the one row.
     @Test func aFailureLineThatNamesARequestEndsItsRow() throws {

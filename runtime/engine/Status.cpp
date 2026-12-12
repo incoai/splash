@@ -810,6 +810,11 @@ std::string runtimeStatusJson(const StatusStart &start, const StatusSample &samp
           .key("tick_host_ms");
       writeLatency(w, core.tickHostMilliseconds);
     });
+    // The share of the time the loop keeps the GPU at work, which trades
+    // speed for heat, and the time its pauses held commands back.
+    w.object("gpu_share", [&] {
+      w.field("percent", core.gpuSharePercent).field("paused_ms", core.pausedMilliseconds);
+    });
     w.key("identity");
     writeIdentity(w, start.cacheIdentity);
     w.key("memory_plan");
@@ -866,7 +871,8 @@ std::string runtimeStatusJson(const StatusStart &start, const StatusSample &samp
           .field("total_residual_wait_ms", executorTelemetry.totalConstrainedMaskWaitSeconds * 1000.0);
     });
     w.object("images", [&] {
-      w.field("encodes", executorTelemetry.imageEncodes)
+      w.field("pixels_requested", core.pixelsRequested)
+          .field("encodes", executorTelemetry.imageEncodes)
           .field("embedding_reuses", executorTelemetry.imageEmbeddingReuses)
           .field("embedding_evictions", executorTelemetry.imageEmbeddingEvictions)
           .field("arena_bytes", executorTelemetry.visionArenaBytes)

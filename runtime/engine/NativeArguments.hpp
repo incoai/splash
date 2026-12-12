@@ -59,6 +59,9 @@ struct NativeArguments final {
   // --cached-states exact: cached states keep stateFormat, not codes.
   bool exactCachedStates = false;
   double decodeShare = EngineConfig{}.decodeShare;
+  // --gpu-share PERCENT: the share of the time the engine keeps the GPU at
+  // work from Ready on (NativeLoopConfig::gpuSharePercent).
+  uint32_t gpuSharePercent = 100;
   uint32_t maxImagePatches = ops::kMaximumImagePatches;
   // --idle-release SECONDS|off, infinite for off.
   double idleReleaseSeconds = RuntimeResourcesConfig{}.idleReleaseSeconds;

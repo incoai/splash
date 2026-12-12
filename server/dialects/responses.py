@@ -9,7 +9,7 @@ from functools import partial
 
 from .. import json_codec, request_fields
 from .. import protocol as wire
-from ..chat_messages import field_value, image_part, media_content
+from ..chat_messages import field_value, image_part, image_urls, media_content
 from ..errors import APIError
 from ..lru import LRUCache
 from ..metrics import timings_dict
@@ -105,6 +105,10 @@ def prepare(app, body, *, deadline, reserve_input, flags=wire.RequestFlag(0)):
         # The items stay charged to the request body budget until the job is
         # released.
         job.retained_input = conversation.items
+        if store and job.pixel_provider is not None:
+            # These URLs belong to the original input or its history. A PDF
+            # is still a file here. Only the provider holds its page URLs.
+            job.retained_image_bytes = sum(map(len, image_urls(chat["messages"])))
         return job, conversation
 
 

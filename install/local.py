@@ -37,6 +37,11 @@ import tempfile
 from contextlib import redirect_stdout
 from pathlib import Path
 
+if __name__ == "__main__" and not __package__:
+    # The desktop app invokes the same helper by script path under -I.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    __package__ = "install"
+
 from . import hub, models, paths, upstream
 from .models import ModelError
 
