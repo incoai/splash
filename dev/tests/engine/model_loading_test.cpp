@@ -1547,11 +1547,11 @@ void testSyntheticFlashNext(MetalBackend &backend, const std::filesystem::path &
             "an MLX Flash-Next's PLE hash or table is not its checkpoint's");
 
     // Streamed, rows across the shards' boundaries, the same with
-    // --ple-file-cache off, the default, and on. Off, the reader never opens
-    // the shards again (nor samples the host, which only the files opened
-    // again read by): the descriptors open on the file while the table
-    // streams are the checkpoint's alone; on, one more for each file of the
-    // table's scales and biases.
+    // --ple-file-cache off, the default, on and auto. Off, the reader never
+    // opens the shards again (nor samples the host, which only the files
+    // opened again read by): the descriptors open on the file while the table
+    // streams are the checkpoint's alone; on or auto, one more for each file
+    // of the table, whose codes, scales and biases all read through it.
     const std::filesystem::path shard = std::filesystem::canonical(root / "target" / "model.safetensors");
     const auto openDescriptors = [&] {
         uint32_t count = 0;
@@ -1560,7 +1560,12 @@ void testSyntheticFlashNext(MetalBackend &backend, const std::filesystem::path &
             if (fcntl(descriptor, F_GETPATH, path) == 0 && std::filesystem::path(path) == shard) ++count;
         return count;
     };
-    const auto streamRows = [&](bool fileCache) {
+    using splash::model::TableFileCache;
+    const auto streamRows = [&](TableFileCache fileCache) {
+        const std::string named = fileCache == TableFileCache::On     ? "on"
+                                  : fileCache == TableFileCache::Auto ? "auto"
+                                                                      : "off";
+        const bool reopened = fileCache != TableFileCache::Off;
         splash::model::WeightImages streamedImages(backend, "sources");
         splash::model::SafetensorsTargetLoader streaming(
             backend, streamedImages, root / "target", splash::model::safetensorsTargetPlan(target),
@@ -1584,15 +1589,30 @@ void testSyntheticFlashNext(MetalBackend &backend, const std::filesystem::path &
             require(expected.size() == rowBytes &&
                         std::equal(expected.begin(), expected.end(), rows.begin() + uint64_t{slots[index]} * rowBytes),
                     "an MLX Flash-Next's streamed PLE row " + std::to_string(ids[index]) +
-                        " is not its shard's group scales, biases and codes, with --ple-file-cache " +
-                        (fileCache ? "on" : "off"));
+                        " is not its shard's group scales, biases and codes, with --ple-file-cache " + named);
         }
+        // Off, no row reads through the file cache and nothing is sampled;
+        // on or auto, the spans are the whole table's, the first read sampled
+        // the host, and the rows read through the file cache are those read
+        // once the sample allowed it (rows read beside the sample read
+        // uncached), so the stage read through it if any did.
+        const splash::model::SparseRowStats stats = streamed.streamedTable->stats();
+        const splash::model::SparseRowStats::Use &decode = stats.uses[1];
+        require(decode.readStages == 1 && stats.fileCache.has_value() == reopened &&
+                    (reopened ? stats.fileCache->bytes == streamed.streamedTable->table().rows * rowBytes &&
+                                    stats.fileCache->samples >= 1 && decode.cachedReadRows <= decode.readRows &&
+                                    decode.cachedStages == (decode.cachedReadRows != 0)
+                              : !decode.cachedReadRows && !decode.cachedStages),
+                "an MLX Flash-Next's streamed table miscounted its reads through the file cache, with "
+                "--ple-file-cache " + named);
         return openDescriptors();
     };
     const uint32_t before = openDescriptors();
-    const uint32_t uncached = streamRows(false), cached = streamRows(true);
+    const uint32_t uncached = streamRows(TableFileCache::Off), cached = streamRows(TableFileCache::On),
+                   automatic = streamRows(TableFileCache::Auto);
     require(uncached == before + 1, "with --ple-file-cache off a streamed MLX table opened its file again");
-    require(cached == before + 2, "with --ple-file-cache on a streamed MLX table did not open its file again");
+    require(cached == before + 2 && automatic == before + 2,
+            "with --ple-file-cache on or auto a streamed MLX table did not open its file again");
     require(openDescriptors() == before, "a streamed MLX table left its file open");
 }
 

@@ -350,10 +350,11 @@ request waits to resume from, and from one whose state, or the KV past it,
 memory could not hold. With `--state-format bf16` the state is also rounded at
 each state a chunk captures (a replay point, junction or checkpoint). So under
 `--verify-rows all` a greedy or seeded request repeats its output when it runs
-alone with the same cached prefixes; alongside other
+alone with the same cached prefixes and memory to spare (below); alongside other
 requests, or with other prefixes cached, it can differ. A request's own repeat
 is such a case: served from the prefix cache, it computes only the rows past the
-state its first run cached, so its output can differ from that run's, which
+state its first run cached, and its draft's context comes back from 4-bit codes
+([Drafts](models.md#drafts)), so its output can differ from that run's, which
 computed the whole prompt; repeats meant to match each take a `cache_salt` of
 their own (below). By default a decode cycle's rows follow the step costs the
 Mac measured, and the cost of a long history and the acceptance learned from
@@ -382,8 +383,9 @@ split](internals.md#neural-engine-prefill) may have stopped: the split stays off
 for the life of the process, so such a server prefills on the GPU alone the
 chunks a fresh one splits. And where other requests' cache leaves its states no
 free memory, a state's prefill command can end at the state's boundary instead
-of capturing it inside a longer command, which changes the chunks. Either way
-the logits differ slightly.
+of capturing it inside a longer command, which changes the chunks: `/status`
+counts such cuts in `cache.capture_cuts`, and the plans made again for them in
+`scheduler.replans`. Either way the logits differ slightly.
 
 ## Output limits and streaming
 

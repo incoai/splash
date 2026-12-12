@@ -3,13 +3,19 @@
 //
 //   teacher-logits METALLIB MODEL_ROOT TOKENS OUTPUT --window END:ROWS [--window END:ROWS...]
 //                  [--kv-format int8|bf16|nvfp4] [--state-format fp32|bf16] [--activations auto|bf16]
-//                  [--weights original|auto] [--expert-memory SIZE] [--ple-memory SIZE] [--captures yes]
+//                  [--weights original|auto] [--expert-memory auto|off|SIZE] [--ple-memory auto|off|SIZE]
+//                  [--captures yes]
 //                  [--draft yes] [--captured-rows FILE]
 //
 // TOKENS holds little-endian uint32 token ids, read as they are: no BOS, no
-// chat template. For each window a cold request prefills ids [0, END - ROWS)
-// and then decodes ROWS positions teacher-forced through the production
-// verify: a thinking budget of no tokens whose end is the true continuation
+// chat template. --expert-memory and --ple-memory hold a MoE target's
+// routed experts and a PLE table as splash serve's do
+// (tools/LoadOptions.hpp): auto, the default, as serve's memory plan holds
+// them on this Mac (tools::planStreamedParts), off whole, a SIZE through a
+// store of SIZE. For each window a cold
+// request prefills ids [0, END - ROWS) and then decodes ROWS positions
+// teacher-forced through the production verify: a thinking budget of no
+// tokens whose end is the true continuation
 // makes each verify row select the next true id and replaces the draft's
 // proposals with them, so every cycle retains all its rows (the runtime's
 // thinking cutoff); a sentinel id that is not in the window closes the end.
@@ -270,7 +276,8 @@ int main(int argc, char **argv) {
       if (argc < 5) {
         std::cerr << "usage: teacher-logits METALLIB MODEL_ROOT TOKENS OUTPUT --window END:ROWS "
                      "[--window END:ROWS...] [--kv-format int8|bf16|nvfp4] [--state-format fp32|bf16] "
-                     "[--activations auto|bf16] [--weights original|auto] [--expert-memory SIZE] [--ple-memory SIZE] "
+                     "[--activations auto|bf16] [--weights original|auto] [--expert-memory auto|off|SIZE] "
+                     "[--ple-memory auto|off|SIZE] "
                      "[--captures yes] "
                      "[--draft yes] [--captured-rows FILE]\n";
         return 2;
@@ -282,6 +289,7 @@ int main(int argc, char **argv) {
       kv::Format format = kv::Format::Int8;
       ops::GdnStateFormat stateFormat = ops::GdnStateFormat::Float32;
       model::ModelLoadOptions loadOptions;
+      tools::StreamedSettings streamed;
       for (int index = 5; index < argc; index += 2) {
         const std::string_view option(argv[index]);
         if (index + 1 >= argc)
@@ -308,7 +316,7 @@ int main(int argc, char **argv) {
           if (value != "auto" && value != "bf16")
             throw std::invalid_argument("--activations requires auto or bf16");
           int8Activations = value == "auto" ? ops::Int8Activations::On : ops::Int8Activations::Off;
-        } else if (!tools::takeLoadOption(option, value, loadOptions))
+        } else if (!tools::takeLoadOption(option, value, loadOptions, &streamed))
           throw std::invalid_argument("unknown option " + std::string(option));
       }
       if (windows.empty())
@@ -330,8 +338,12 @@ int main(int argc, char **argv) {
       const model::ModelDescriptor descriptor = model::inspectModelRoot(root);
       if (const std::optional<std::string> refusal = model::kvFormatRefusal(descriptor, format))
         throw std::invalid_argument(*refusal);
-      model::LoadedModel model = model::loadModel(backend, root, descriptor, loadOptions);
       ops::ExecutionPlans operators(backend.capabilities(), int8Activations.value_or(descriptor.activations()));
+      // The routed experts and the PLE table as splash serve's plan holds
+      // them, unless --expert-memory or --ple-memory says otherwise.
+      tools::planStreamedParts(backend, root, descriptor, operators, format, stateFormat,
+                               model::ExecutionLimits::defaultLanes, 0, streamed, loadOptions);
+      model::LoadedModel model = model::loadModel(backend, root, descriptor, loadOptions);
       const uint32_t vocabulary =
           std::visit([](const auto &layout) { return layout.vocabularySize; }, model.descriptor.target);
       for (const uint32_t token : tokens)

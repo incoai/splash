@@ -561,12 +561,14 @@ evaluateEngineMemoryPlan(const DeviceCapabilities &device,
                                   std::move(breakdown))};
   }
   const KvSpillPlan &spill = model.spill;
+  // Arenas that gave sharded selection's scratch back serve 128K: memory bounds it (ContextBounds), not the window.
+  const uint32_t cap = model.footprint.runtime.contextCapTokens;
   breakdown.contextBounds = {
       .window = model.maximumContextTokens,
       .resident = static_cast<uint32_t>(std::min<uint64_t>(
-          model.maximumContextTokens,
+          std::min(model.maximumContextTokens, cap),
           saturatingSubtract(breakdown.kvCapacityTokens, model::ExecutionLimits::speculativeScratchTokens))),
-      .spilled = spill.memoryTokens,
+      .spilled = std::min(spill.memoryTokens, cap),
       .disk = spill.diskTokens};
   if (!breakdown.kvExtentPages ||
       breakdown.dynamicBudgetBytes < breakdown.minimumDynamicBytes) {

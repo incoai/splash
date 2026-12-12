@@ -126,8 +126,9 @@ void writeLatency(json::Writer &w, const model::LatencyStats &latency) {
 }
 
 // A streamed table's store (--ple-memory), or null: its memory, its cache,
-// per use (prefill, decode) its stages, rows and stage latencies, its reads
-// and prefetches, and whether a failure poisoned it.
+// per use (prefill, decode) its stages, rows and stage latencies and those
+// read through the file cache, its reads and prefetches, its file cache
+// (--ple-file-cache on or auto, else null), and whether a failure poisoned it.
 void writeStreamedTable(json::Writer &w, const std::optional<model::SparseRowStats> &table) {
   if (!table) {
     w.null();
@@ -149,7 +150,9 @@ void writeStreamedTable(json::Writer &w, const std::optional<model::SparseRowSta
             .field("hit_rows", counters.hitRows)
             .field("read_rows", counters.readRows)
             .field("hit_rate",
-                   counters.uniqueRows ? double(counters.hitRows) / double(counters.uniqueRows) : 0.0);
+                   counters.uniqueRows ? double(counters.hitRows) / double(counters.uniqueRows) : 0.0)
+            .field("read_stages", counters.readStages).field("cached_stages", counters.cachedStages)
+            .field("cached_read_rows", counters.cachedReadRows);
         w.key("stage_ms");
         writeLatency(w, counters.stage);
       });
@@ -162,8 +165,15 @@ void writeStreamedTable(json::Writer &w, const std::optional<model::SparseRowSta
     w.field("prefetch_requested_rows", table->prefetchRequestedRows)
         .field("prefetch_read_rows", table->prefetchReadRows)
         .field("prefetch_dropped_rows", table->prefetchDroppedRows)
-        .field("poisoned", table->poisoned)
-        .field("failure", table->failure);
+        .key("file_cache");
+    if (const std::optional<model::CachedSpansStats> &spans = table->fileCache)
+      w.object([&] {
+        w.field("bytes", spans->bytes).field("cached", spans->cached);
+        w.field("samples", spans->samples).field("drops", spans->drops);
+      });
+    else
+      w.null();
+    w.field("poisoned", table->poisoned).field("failure", table->failure);
   });
 }
 

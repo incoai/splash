@@ -62,7 +62,7 @@ struct Machine final {
   uint64_t hostBytes = 0, otherBytes = 0, hostReserveBytes = 0, hostSpareReserveBytes = 0;
   uint64_t pageBytes = 0, indexPageBytes = 0;
   uint32_t extentPages = 256;
-  // A lane's state buffers: lane_state_bytes over the four lanes it plans.
+  // A lane's state buffers: lane_state_bytes, one lane's.
   uint64_t laneStateBytes = 0;
   // A decoding Spill lane's floor of the hot block cache.
   uint64_t laneHotFloorBytes = 0;
@@ -75,6 +75,10 @@ struct Machine final {
 // The Studio (36 GB) at --max-memory 18G serving Flash-Next Q2_0, its numbers
 // as /status reports them. Its store chunk of 954 slots puts the floor and cap
 // at 5724 and 6678 slots, the whole chunks nearest the recorded 5672 and 6679.
+// Its lanes hold a quarter of lane_state_bytes and its floor is a chunk below
+// its cap, where the plan gives a lane all of it and a store whose run spills
+// every slot (expertFloorShare): at those the churn's decoding lanes yield for
+// memory, with decode gaps of up to 51 s.
 const Machine kStudio18G{
     .name = "studio-18g",
     .profile = &test::kStudio18GFlashNextQ2,
@@ -114,7 +118,7 @@ const Machine k35BStudio18G{
     .hostReserveBytes = 2'147'483'648,
     .hostSpareReserveBytes = 2'705'829'392,
     .pageBytes = 332'800,
-    .laneStateBytes = 181'469'184 / 4,
+    .laneStateBytes = 181'469'184,
     .store = {.unitBytes = 560 * 1'911'603, .floor = 10, .cap = 12, .whole = 18},
     .commandRows = 8192,
 };
@@ -719,15 +723,19 @@ void testStarvedRequestsProgressBesideAttendedTraffic() {
   }
 }
 
-// Three 60K prompts at once, 2,000 tokens of output each, with the model's states written behind to the
-// SSD cache as the 35B's are; runs until they end, observing each step, and gives their prompts.
+// A 40K prompt and two 60K prompts at once, 512 tokens of output each, with the model's states written behind
+// to the SSD cache as the 35B's are; runs until they end, observing each step, and gives their prompts. The 40K
+// prefills first, the first 60K's lane starts beside it and its prefill takes a store chunk as the 40K decodes,
+// and the second 60K grows into cache. Three 60K prompts take none: beside one 60K conversation's KV no second
+// lane's state fits below the store's cap, so they run one at a time, each growing into the one before's cache.
 std::vector<std::vector<uint32_t>> burst(Serving &serving, const std::function<void()> &observe) {
   serving.fixture.executor.keptTier = std::make_shared<test::OffloadControl>();
   serving.fixture.executor.keptTier->ready = true;
   std::vector<std::vector<uint32_t>> prompts;
-  for (uint64_t id = 1; id <= 3; ++id) {
-    prompts.push_back(prompt(id, 60'000));
-    serving.submit(id, prompts.back(), 2'000);
+  for (const uint32_t tokens : {40'000U, 60'000U, 60'000U}) {
+    const uint64_t id = prompts.size() + 1;
+    prompts.push_back(prompt(id, tokens));
+    serving.submit(id, prompts.back(), 512);
   }
   serving.run([&] { return serving.ended.size() == 3; }, observe, "the burst did not end");
   require(serving.errors.empty(), at(serving.machine) + "a request of the burst failed");
@@ -746,7 +754,7 @@ std::vector<std::optional<uint64_t>> resumeBlocks(Serving &serving,
   return result;
 }
 
-// The 35B (store floor 0.85 of its cap) after a burst of three 60K prompts that took a store chunk: the
+// The 35B (store floor 0.85 of its cap) after a burst of a 40K and two 60K prompts that took a store chunk: the
 // chunk comes back no sooner than a quiet period after the burst took it and within a minute of the
 // last request's end, from cache that frees now (copied or dead cache, and the one state the idle
 // staging buffer writes): no demotion starts for it, the newest conversation's resume point stays in
@@ -791,7 +799,7 @@ void testRegrowthAfterABurstTakesOnlyCacheThatFreesNow() {
 // margin.
 void testCriticalTakesTheMarginASecondAndKeepsTheResumePoint() {
   const Machine &machine = k35BStudio18G;
-  constexpr double critical = 66'000.0, normal = 72'000.0;
+  constexpr double critical = 44'000.0, normal = 50'000.0;
   std::vector<test::HostEvent> script;
   for (double at = critical; at < normal; at += 500.0)
     script.push_back({at, machine.otherBytes, engine::MemoryPressure::Critical});

@@ -260,7 +260,8 @@ enum class BudgetErrorCode {
 // The longest context a request may take, and what bounds it: the model's
 // window (model); the context one request's KV holds resident (memory); and
 // for a spill-capable target the longest one spilling serves, which memory
-// or the SSD cache's room bounds (KvSpillPlan::memoryTokens, diskTokens).
+// or the SSD cache's room bounds (KvSpillPlan::memoryTokens, diskTokens);
+// memory caps both at 128K once the arenas gave sharded selection's scratch back.
 struct ContextBounds final {
   uint32_t window = 0;
   uint32_t resident = 0;

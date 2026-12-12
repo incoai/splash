@@ -20,50 +20,49 @@ namespace {
 // from their codes, scales and biases, or from E4M3 values and the table's
 // scale, each piece read as the aligned blocks it lies in (SourceRead).
 //
-// With --ple-file-cache on (SparseRowStoreOptions::fileCache), a row's scales
-// and biases, and its tensor scale, read through the file cache
-// (WeightReads::Cached) while the host has room for their pages
-// (CachedSpans), on the shards opened again for it (Planes): they are small
-// pieces of their own planes ~40 MB from the codes (4 and 4 bytes of a
-// 72-byte af4g64 row), so a row read uncached is three random reads where a
-// GGUF row is one, and an SSD serves a fixed number of them a second. The
-// planes are a ninth of an af4g64 4-bit table (Qwen4-35B-A3B's 1.28 GB),
-// more with smaller groups or bits: a row whose pages are kept is one read of
-// its codes. They are clean file pages outside the engine's plan, so they are
-// kept only while macOS reports normal pressure and the file cache holds them
-// above its floor (vm.vm_page_filecache_min), below which macOS would
-// compress the engine's memory to keep them; otherwise the row reads uncached
-// and they are dropped. A shard replaced at its path since the checkpoint
-// opened it reads uncached (reopenWeightSource), as before. Off, the default,
-// every piece reads uncached, and nothing is opened again or sampled.
+// With --ple-file-cache on or auto (SparseRowStoreOptions::fileCache), every
+// piece of a row reads through the file cache (WeightReads::Cached) as the
+// host allows (CachedSpans), on the shards opened again for it (Planes): an
+// MLX row is three random reads, its codes, scales and biases ~40 MB apart in
+// their own planes, where a GGUF row is one, and a row a previous process
+// read is then a copy of its kept pages. A row read so counts as read through
+// the file cache (SparseRowStats). A shard replaced at its path since the
+// checkpoint opened it reads uncached (reopenWeightSource), as before. Off,
+// the default, every piece reads uncached, and nothing is opened again or
+// sampled.
 class TableReader final : public RowReader {
 public:
   TableReader(gguf::Repack table, std::shared_ptr<const void> planned, const SafetensorsCheckpoint &checkpoint,
-              bool fileCache)
+              TableFileCache fileCache)
       : table_(std::move(table)), planned_(std::move(planned)), checkpoint_(checkpoint),
         rowBytes_(ggufRowBytes(kQuantFormats[table_.format], table_.columns)),
-        planes_(fileCache ? std::make_unique<Planes>(table_) : nullptr) {}
-  void read(uint64_t offset, std::span<uint8_t> bytes) override {
+        planes_(fileCache == TableFileCache::Off ? nullptr : std::make_unique<Planes>(table_, fileCache)) {}
+  WeightReads read(uint64_t offset, std::span<uint8_t> bytes) override {
     if (offset % rowBytes_ || bytes.size() % rowBytes_)
       throw SparseRowError("a streamed table is read by whole rows");
-    readRepackRows(planes_ && planes_->cached() ? planes_->table : table_, offset / rowBytes_,
-                   bytes.size() / rowBytes_, bytes.data(), SourceRead::Blocks);
+    const bool cached = planes_ && planes_->cached();
+    readRepackRows(cached ? planes_->table : table_, offset / rowBytes_, bytes.size() / rowBytes_, bytes.data(),
+                   SourceRead::Blocks);
+    return cached ? WeightReads::Cached : WeightReads::Uncached;
   }
   void checkUnchanged() override { checkpoint_.checkUnchanged(); }
   [[nodiscard]] uint64_t size() const override { return table_.rows * rowBytes_; }
+  [[nodiscard]] CachedSpans *cachedSpans() noexcept override {
+    return planes_ && planes_->spans.bytes() ? &planes_->spans : nullptr;
+  }
 
 private:
-  // The table with its scales, biases and tensor scales on its shards opened
-  // again to read through the file cache, and the spans they read; a shard
-  // that cannot be opened again so keeps its uncached reads.
+  // The table with its pieces on its shards opened again to read through the
+  // file cache, and the spans they read; a shard that cannot be opened again
+  // so keeps its uncached reads.
   struct Planes final {
-    explicit Planes(const gguf::Repack &uncached) : table(uncached), spans(reopen()) {}
+    Planes(const gguf::Repack &uncached, TableFileCache mode) : table(uncached), spans(reopen(), mode) {}
     [[nodiscard]] bool cached() { return spans.bytes() && spans.cached(); }
     std::vector<CachedSpans::Span> reopen();
 
     gguf::Repack table;
     std::vector<std::shared_ptr<const WeightSource>> sources; // the shards opened again
-    std::deque<SourceTensor> tensors;                         // the scales and biases read from them
+    std::deque<SourceTensor> tensors;                         // the pieces read from them
     CachedSpans spans;
   };
 
@@ -71,7 +70,7 @@ private:
   std::shared_ptr<const void> planned_; // holds the checkpoint
   const SafetensorsCheckpoint &checkpoint_;
   uint64_t rowBytes_;
-  std::unique_ptr<Planes> planes_; // with --ple-file-cache on
+  std::unique_ptr<Planes> planes_; // with --ple-file-cache on or auto
 };
 
 std::vector<CachedSpans::Span> TableReader::Planes::reopen() {
@@ -97,8 +96,16 @@ std::vector<CachedSpans::Span> TableReader::Planes::reopen() {
     return &copy;
   };
   for (gguf::TensorRows &rows : table.sources) {
-    rows.safetensors.scales = plane(rows.safetensors.scales);
-    rows.safetensors.biases = plane(rows.safetensors.biases);
+    for (const SourceTensor **tensor : {&rows.safetensors.codes, &rows.safetensors.scales, &rows.safetensors.biases,
+                                        &rows.safetensors.bfloat16})
+      *tensor = plane(*tensor);
+    // A table's rows as stored or its E4M3 values read from the tensor's file.
+    if (rows.file && cached(rows.file) != rows.file) {
+      rows.file = cached(rows.file);
+      const uint64_t bytes = rows.float8RowBytes ? rows.float8RowBytes : rows.rowBytes;
+      if (!rows.safetensors.codes && !rows.safetensors.bfloat16)
+        span(rows.file, rows.offset + rows.first * bytes, rows.rows * bytes);
+    }
     if (rows.scale.file && cached(rows.scale.file) != rows.scale.file) {
       rows.scale.file = cached(rows.scale.file);
       span(rows.scale.file, rows.scale.offset, rows.scale.bytes);

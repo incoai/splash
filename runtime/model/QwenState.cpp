@@ -450,6 +450,10 @@ void QwenStateStorage::clearForColdStart(uint32_t index) {
 void QwenStateStorage::clearDraftRings(uint32_t index) {
   const Lane &target = lane(index);
   requireAssigned(target);
+  // A failed lane's verify ticket can end while its draft tail still
+  // reads the rings. Never write them after a wait was abandoned either.
+  backend_.checkHealth();
+  backend_.settleTail();
   for (const DFlashDraftRingLayer &layer : target.cells.draft->layers()) {
     clear(layer.keys, "draft ring keys");
     clear(layer.values, "draft ring values");
@@ -457,8 +461,20 @@ void QwenStateStorage::clearDraftRings(uint32_t index) {
 }
 
 uint64_t QwenStateStorage::releaseOneIdle(bool keepLane) noexcept {
-  const uint64_t before = backend_.memoryStats().allocatedBytes;
   const BufferCounts kept = keptForStart(keepLane, false);
+  // A pooled draft ring may be one that a decode cycle's tail still binds
+  // (Runtime::decodeAsync), which holds its memory until the tail ends: wait
+  // for the tail, as a release of memory does (MetalBackend::releaseMemory),
+  // so that the ring's bytes return now. A tail that failed left the backend
+  // unhealthy, which says why.
+  if (idleCells() <= kept.cells && !idleCachedCells() && idleRings() > kept.rings) {
+    try {
+      backend_.settleTail();
+    } catch (...) {
+      return 0;
+    }
+  }
+  const uint64_t before = backend_.memoryStats().allocatedBytes;
   if (idleCells() > kept.cells)
     pool_->cells.pop_back();
   else if (idleCachedCells())

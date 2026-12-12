@@ -47,12 +47,14 @@ PEP 366 header. `serve_options.py` defines the options
 help and help group, and how the launcher passes it on; it imports only the
 standard library, since the launcher parses them before `.venv` exists.
 
-The two hyper-connection norm kernels of each compiled width
-(`HYPER_CONNECTION_NORM_WIDTHS`, the Qwen4 families' hidden sizes), which split
-a mix's rows between them, must write the same bits, and so must their combining
-pair and the combine and norm it stands for, and a down projection's low-step
-epilogue and the low step apart, which only an uninstrumented run of
-the production metallib on the release GPU and toolchain shows
+The hyper-connection norm kernels of each compiled width
+(`HYPER_CONNECTION_NORM_WIDTHS`, the Qwen4 families' hidden sizes) that run a
+mix of up to 64 rows, a threadgroup per stream of one row and of two, must write
+the same bits, and so must each combining kernel and the combine and norm it
+stands for, and a down projection's low-step epilogue and the low step apart
+(a mix of more rows runs a threadgroup a row, which adds the injection dots in
+another order: its weights differ by rounding), which only an uninstrumented
+run of the production metallib on the release GPU and toolchain shows
 (`build/engine-tests/qwen4-kernels build/splash.metallib bitwise`, which
 `make test-engine-metal` runs). Shader validation is a separate bounds and
 numerical-closeness gate; it does not establish bitwise equality of
@@ -940,7 +942,11 @@ every projection
   (`ExecutionPlans::prefillRowClasses`): each decode tile and height a chunk
   takes, from 1 (the column tile), 3, 9, 17, 25, 33 and 49 rows (on Apple9
   also 65 and 97, the staged tile's row groups), and the prefill tile, from
-  65 rows (on Apple9 129); a MoE target's expert passes
+  65 rows (on Apple9 129); a hyper-connected target's mix norms in
+  threadgroups of two rows a stream (`ops::HyperConnection::normGroupRows`),
+  from the rows that outnumber the GPU's cores (13 rows on 12 cores; 17 on 16
+  and 33 on 32, where a decode tile's class starts too); a MoE target's
+  expert passes
   (`ops::selectMoe`), each a class: the 32-row staged passes from the rows
   whose routes outnumber its experts (33 on Qwen3.6-35B-A3B and
   Qwen3.5-122B-A10B, 43 on Flint, 52 on Qwen3.8-Flash-Next), the M5 Pro's
@@ -958,7 +964,7 @@ every projection
   over INT8 queries, and elsewhere over the bf16 queries 129 rows take.
   These need no memory the first did not, and are required as it is. Every other kernel choice a
   chunk's rows make has one threshold (the float tiles, the MoE router's
-  tile, the staged norm, the hyper-connection norm's quarters, the block
+  tile, the staged norm, the block
   residual mix's kernel of a threadgroup a row from 65 rows, Inkling-2-Mini's
   message gates' `message_gate_rows` from 129 rows, where 128 and fewer run a
   decode step's two fused kernels on the rows their mixes normalized, and the
@@ -3309,6 +3315,28 @@ the CPU makes before the draft's part goes: the second part's builder runs
 while the GPU may read, so it writes no buffer (`Runtime::decodeAsync`). A
 second part that cannot be built leaves the command its first part, and the
 backend as healthy as a refused command leaves it.
+
+A decode cycle also leaves the next cycle's draft layers behind it, a tail
+(`MetalBackend::submitCommandPartsAsync`): a buffer committed after the
+cycle's last, outside its command, which the GPU runs while the host takes
+the cycle's results and plans the next cycle. Its inputs come from what the
+verify left, on the GPU (`ops::DraftAttention::addAhead`): each lane's
+anchor, the last token it retained, and its next position, the cycle's plus
+the rows it retained, which give the draft's block, its RoPE rows and its
+attention's cache lengths. The next cycle continues the tail, its first part
+the draft's head and proposals, only where the same lanes in the same state
+lanes decode at the positions and anchors the tail derived, no constrained
+lane among them, and no command came between (`Runtime::Impl::
+continuesDraftAhead`); its GPU time then adds the tail's run, not the
+GPU's idle time between the two. Any other
+command, and a release of memory, waits for the tail first, and a decode
+cycle that does not continue it writes its own draft inputs only then. The
+tail computes what the cycle's own draft step would, so outputs are those of
+a cycle built whole. Without it the GPU stood between a verify's end and the
+next draft's start for the completion's notice, the results' reading, the
+next plan and the draft's encoding, and the commit's start: 0.25-0.27 ms a
+cycle on a 16-core M5 Pro and 0.31-0.34 ms on a 32-core M5 Max
+(Qwen4-35B-A3B, one lane, 4K, decode-profile).
 
 Greedy, sampled and constrained requests share decode batches; each lane keeps
 its own sampling policy and RNG, and a greedy lane takes the argmax path in any

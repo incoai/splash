@@ -1,5 +1,6 @@
 #include "model/RuntimeArenas.hpp"
 
+#include "metal/abi/DraftAttention.h"
 #include "ops/DraftSelector.hpp"
 #include "ops/Sampling.hpp"
 
@@ -258,6 +259,7 @@ decodeTensorBytes(const RuntimeGeometry &geometry,
   // The draft's own rows: its block's, kDraftRows a lane.
   const uint64_t d = kDraftRows;
   put(DecodeTensor::DraftInputTokens, bytesFor<uint32_t>(d));
+  put(DecodeTensor::DraftAttentionLengths, sizeof(DraftAttentionBatchParams));
   for (uint32_t index = 0; index < 2; ++index) {
     put(static_cast<DecodeTensor>(
             static_cast<uint32_t>(DecodeTensor::DraftHidden0) + index),

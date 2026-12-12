@@ -11,7 +11,7 @@ TEST_METALFLAGS := $(filter-out -O3,$(PROD_METALFLAGS))
 # (PRODUCTION_FLAG_TOOLS).
 NATIVE_CONFIG_DIGEST := $(shell printf '%s\0' $(CONFIG_DIGEST) \
 	"$$(shasum -a 256 dev/native.mk)" | shasum -a 256 | cut -c1-16)
-# Test kernels build with METAL and METALLIB, and four with PROD_METALFLAGS
+# Test kernels build with METAL and METALLIB, and six with PROD_METALFLAGS
 # (above), so the production Metal configuration is part of theirs.
 TEST_CONFIG_DIGEST := $(shell printf '%s\0' $(NATIVE_CONFIG_DIGEST) \
 	$(METAL_CONFIG_DIGEST) $(call shell-quote,$(ENGINE_TEST_CXXFLAGS)) \
@@ -345,17 +345,24 @@ TEST_METAL_TARGETS := $(TEST_DRAFT_PREPARATION) \
 	$(LIB) $(HOST_STEP_LIB) $(TEST_METAL_BACKEND_LIB) $(TEST_PRODUCTION_LIB) $(TEST_HOST_STEP_LIB) \
 	$(TEST_Q8_LIB) $(TEST_Q8_ATTENTION_LIB) $(TEST_GGUF_DEQUANT_LIB)
 
-# Keep every output that uses a flag set together, including standalone
-# benchmarks, real-model tests and intermediate test AIRs/metallibs.
-TEST_CONFIG_TARGETS := $(filter-out $(LIB) $(HOST_STEP_LIB),$(sort $(TEST_CPU_TARGETS) $(TEST_METAL_TARGETS))) \
+# Test AIRs compiled over the kernel headers, and the libraries linked from
+# those alone, record the headers' names (TEST_KERNEL_CONFIG), as
+# production's AIRs do, so that a removed or renamed header recompiles them;
+# host_step's records none, as HOST_STEP_LIB.
+TEST_KERNEL_CONFIG_TARGETS := $(TEST_Q8_KERNEL_AIRS) $(TEST_RESIDENCY_AIR) \
+	$(TEST_Q8_ATTENTION_LIB) $(TEST_GGUF_DEQUANT_AIR) $(TEST_GGUF_DEQUANT_LIB) $(TEST_GGUF_MOE_AIR) \
+	$(TEST_ATTENTION_STORE_AIR) $(TEST_STATE_CODEC_AIR) $(TEST_MESSAGE_GATE_AIR) \
+	$(TEST_RMS_NORM_EPILOGUE_AIR) $(TEST_MIX_CONV_PRECISION_AIR) $(TEST_KV_NVFP4_AIR)
+# Every other output that records the test configuration, including
+# standalone benchmarks, real-model tests and intermediate test AIRs/metallibs.
+TEST_CONFIG_TARGETS := $(filter-out $(LIB) $(HOST_STEP_LIB) $(TEST_KERNEL_CONFIG_TARGETS), \
+	$(sort $(TEST_CPU_TARGETS) $(TEST_METAL_TARGETS))) \
 	$(TEST_MODEL_RUNTIME_ORACLE) $(TEST_VISION_ENCODER_TEST) \
 	$(TEST_DECODE_PROFILE) $(TEST_TEACHER_LOGITS) $(TEST_ATTENTION_SWEEP) $(TEST_DRAFT_ATTENTION_SWEEP) \
 	$(TEST_DRAFT_SELECTOR_SWEEP) $(TEST_GRAPH_ENCODE_BENCHMARK) \
 	$(TEST_GGUF_PROJECTION_BENCHMARK) $(TEST_GGUF_MOE_BENCHMARK) $(TEST_VISION_TOWER_BENCHMARK) $(TEST_DENSE_LINEAR_BENCHMARK) \
 	$(TEST_MESSAGE_GATE_BENCHMARK) \
-	$(TEST_Q8_AIR) $(TEST_Q8_KERNEL_AIRS) $(TEST_RESIDENCY_AIR) $(TEST_HOST_STEP_AIR) $(TEST_METAL_BACKEND_AIR) \
-	$(TEST_GGUF_DEQUANT_AIR) $(TEST_GGUF_MOE_AIR) $(TEST_ATTENTION_STORE_AIR) $(TEST_STATE_CODEC_AIR) \
-	$(TEST_MESSAGE_GATE_AIR) $(TEST_RMS_NORM_EPILOGUE_AIR) $(TEST_MIX_CONV_PRECISION_AIR) $(TEST_KV_NVFP4_AIR)
+	$(TEST_Q8_AIR) $(TEST_HOST_STEP_AIR) $(TEST_METAL_BACKEND_AIR)
 # Benchmarks and tools that build with the production flags.
 PRODUCTION_FLAG_TOOLS := $(TEST_BACKEND_BENCHMARK) $(WEIGHT_DIGESTS)
 SANITIZER_CONFIG_TARGETS := $(TEST_SLOT_FILE_ASAN) $(TEST_SLOT_FILE_TSAN) \

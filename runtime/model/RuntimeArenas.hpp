@@ -671,6 +671,11 @@ enum class DecodeTensor : uint32_t {
   // writes (ops::DraftSelector::addVerifyRows), or a first token's selection.
   LaneLayout,
   DraftInputTokens,
+  // The draft attention's parameters with each lane's cache length
+  // (DraftAttentionBatchParams), which the host writes for a cycle's draft
+  // step (ops::DraftAttention::writeLengths) or a cycle's tail for the draft
+  // step after it (addAhead); the first lane's share.
+  DraftAttentionLengths,
   DraftHidden0,
   DraftHidden1,
   DraftNormalized,

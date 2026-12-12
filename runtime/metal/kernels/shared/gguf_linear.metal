@@ -355,6 +355,7 @@ GGUF_DECODE_FUSED(8) GGUF_DECODE_FUSED(16) GGUF_DECODE_FUSED(32) GGUF_DECODE_FUS
   }
 // The plain kernel on the narrow tile (GGUF_PREFILL_NARROW_COLUMNS columns, GGUF_PREFILL_NARROW_STEP-input steps), for
 // a dispatch whose 64-column grid leaves cores idle (ops::prefillColumns): grid (row tiles, its narrow column tiles).
+// Its row offsets are the plain kernel's, past the first tile alone (#981).
 #define GGUF_PREFILL_NARROW(F, f)                                                                                  \
   kernel void gguf_prefill_##f##_a_n32(device bfloat *input [[buffer(0)]], GGUF_SEGMENTS,                       \
                                        device bfloat *output [[buffer(10)]],                                      \
@@ -362,9 +363,14 @@ GGUF_DECODE_FUSED(8) GGUF_DECODE_FUSED(16) GGUF_DECODE_FUSED(32) GGUF_DECODE_FUS
     GGUF_PREFILL_TABLES(F);                                                                                        \
     GGUF_SEGMENT_OF(group.y, p.cols, GGUF_PREFILL_NARROW_COLUMNS);                                                 \
     const uint first = group.x * GGUF_PREFILL_ROWS, rows = p.rows > first ? p.rows - first : 0;                    \
+    device bfloat *tile_input = input, *tile_output = output;                                                      \
+    if (group.x != 0) {                                                                                            \
+      tile_input += ulong(first) * p.input_size;                                                                   \
+      tile_output += ulong(first) * p.out_stride;                                                                  \
+    }                                                                                                              \
     gguf_prefill_tile<F, GGUF_PREFILL_SIMDGROUP_ROWS, GGUF_PREFILL_SIMDGROUPS, GGUF_PREFILL_NARROW_COLUMNS,       \
-                      GGUF_PREFILL_NARROW_STEP>(input + ulong(first) * p.input_size, w0, w1, meta,                 \
-                                                output + ulong(first) * p.out_stride, p.input_size,                \
+                      GGUF_PREFILL_NARROW_STEP>(tile_input, w0, w1, meta,                                         \
+                                                tile_output, p.input_size,                                         \
                                                 local * GGUF_PREFILL_NARROW_COLUMNS, rows, stage, tl, simd_lane,   \
                                                 simd_group, p.out_stride, p.offset[s]);                            \
   }

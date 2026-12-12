@@ -6,6 +6,7 @@
 #include "model/Qwen4Exp.hpp"
 #include "model/SparseRowStore.hpp"
 #include "ops/BlockIndexer.hpp"
+#include "ops/HyperConnection.hpp"
 #include "ops/NgramEmbedding.hpp"
 
 #include <algorithm>
@@ -114,6 +115,8 @@ std::vector<Tensor> tensors(const QwenTargetGeometry &g, uint64_t pleRowBytes, b
       {&Qwen4Scratch::low, bytesFor<uint16_t>(g.hyperRank), 0, false},
       {&Qwen4Scratch::gate, bytesFor<uint16_t>(g.streamWidth()), 0, false},
       {&Qwen4Scratch::weights, bytesFor<float>(g.hyperConnections), 0, true},
+      {&Qwen4Scratch::normPartials, 0, ops::HyperNormScratch::kPartialsBytes, false},
+      {&Qwen4Scratch::normCounters, 0, ops::HyperNormScratch::kCountersBytes, false},
       {&Qwen4Scratch::branch, bytesFor<uint16_t>(g.hiddenSize), 0, false},
       {&Qwen4Scratch::zeros, bytesFor<uint16_t>(g.hiddenSize), 0, false},
       {&Qwen4Scratch::pleIndices, bytesFor<uint32_t>(g.pleHeads()), 0, true},
@@ -228,10 +231,10 @@ Qwen4Steps::Qwen4Steps(const Qwen4ExpWeights &weights, const QwenTargetGeometry 
     decodeTensors_.push_back({tensor.field, tensor.rowBytes, tensor.fixedBytes, tensor.carried, cursor});
     cursor += alignUp(bytesOf(tensor, decodeStorageRows(geometry_.lanes)));
   }
-  // The rows the MoE adds a block's output to.
-  for (const metal::MetalBuffer &zeros :
-       {prefillScratch(0).zeros, verifyScratch(decodeStorageRows(geometry_.lanes)).zeros})
-    std::memset(zeros.contents(), 0, zeros.sizeBytes());
+  // The rows the MoE adds a block's output to, and the mix norms' counters.
+  for (const Qwen4Scratch &scratch : {prefillScratch(0), verifyScratch(decodeStorageRows(geometry_.lanes))})
+    for (const metal::MetalBuffer &zeros : {scratch.zeros, scratch.normCounters})
+      std::memset(zeros.contents(), 0, zeros.sizeBytes());
 }
 
 QwenTargetScratchBytes Qwen4Steps::scratchBytes(const QwenTargetGeometry &geometry, uint64_t tableRowBytes,

@@ -195,8 +195,9 @@ void testServerCommandLines(const char *path) {
        }},
       {"ple_memory", [](NativeArguments &read) { read.pleMemory = {StreamedSetting::Mode::Size, 2 * kGiB}; }},
       {"ple_memory_off", [](NativeArguments &read) { read.pleMemory = {StreamedSetting::Mode::Off, 0}; }},
-      {"ple_file_cache", [](NativeArguments &read) { read.pleFileCache = true; }},
-      {"ple_file_cache_default", [](NativeArguments &read) { read.pleFileCache = false; }},
+      {"ple_file_cache", [](NativeArguments &read) { read.pleFileCache = model::TableFileCache::On; }},
+      {"ple_file_cache_auto", [](NativeArguments &read) { read.pleFileCache = model::TableFileCache::Auto; }},
+      {"ple_file_cache_default", [](NativeArguments &read) { read.pleFileCache = model::TableFileCache::Off; }},
       {"expert_memory",
        [](NativeArguments &read) { read.expertMemory = {StreamedSetting::Mode::Size, 16 * kGiB}; }},
       {"expert_memory_off", [](NativeArguments &read) { read.expertMemory = {StreamedSetting::Mode::Off, 0}; }},
@@ -327,8 +328,8 @@ void testRefusals() {
   // The server passes bytes, auto or off.
   for (const char *size : {"0", "2G", "OFF", ""})
     refuses({"auto", "auto", "--ple-memory", size}, "--ple-memory requires a positive byte count, auto or off");
-  for (const char *value : {"auto", "ON", "1", ""})
-    refuses({"auto", "auto", "--ple-file-cache", value}, "--ple-file-cache requires on or off");
+  for (const char *value : {"AUTO", "ON", "1", ""})
+    refuses({"auto", "auto", "--ple-file-cache", value}, "--ple-file-cache requires on, off or auto");
   for (const char *size : {"0", "16G", "Auto", ""})
     refuses({"auto", "auto", "--expert-memory", size},
             "--expert-memory requires a positive byte count, auto or off");

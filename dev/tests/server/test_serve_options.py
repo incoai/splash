@@ -183,7 +183,9 @@ OPTIONS = {
         ("0", "bad", "-2G", ".5G"),
     ),
     "--ple-file-cache": values(
-        "--ple-file-cache", {"off": "off", "on": "on"}, ("", "auto", "ON", "true")
+        "--ple-file-cache",
+        {"off": "off", "on": "on", "auto": "auto"},
+        ("", "AUTO", "ON", "true"),
     ),
     "--expert-memory": values(
         "--expert-memory",

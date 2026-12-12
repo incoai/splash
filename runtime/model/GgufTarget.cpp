@@ -71,10 +71,11 @@ std::optional<TargetImages::StreamedTable> GgufTargetLoader::streamTable() const
   const WeightSource &source = file().source(rows.file);
   // The file the metadata was parsed from, unwritten since.
   source.checkUnchanged();
+  const SparseRowTable table{rows.tensor, rows.rows, rows.rowBytes, rows.offset};
   return StreamedTable{
-      std::make_shared<SparseRowStore>(SparseRowTable{rows.tensor, rows.rows, rows.rowBytes, rows.offset},
-                                       openRowReader(std::shared_ptr<const WeightSource>(planned_, &source)),
-                                       tableOptions()),
+      std::make_shared<SparseRowStore>(
+          table, openRowReader(std::shared_ptr<const WeightSource>(planned_, &source), tableOptions().fileCache, table),
+          tableOptions()),
       rows.format, tableRecord(*plan)};
 }
 

@@ -936,8 +936,10 @@ void testKvWindowStatus() {
 }
 
 // A streamed table's store (--ple-memory): null without one; with one its
-// memory, per use its stages, rows, hit rate and stage latencies, its reads,
-// prefetches and failure. An added field: the schema version stays.
+// memory, per use its stages, rows, hit rate, stages and rows read through
+// the file cache and stage latencies, its reads, prefetches, the spans it
+// reads through the file cache (null without them) and failure. An added
+// field: the schema version stays.
 void testStreamedTableStatus() {
   const auto memoryPlan = plan();
   const auto status = [&](const std::optional<model::SparseRowStats> &table) {
@@ -951,23 +953,29 @@ void testStreamedTableStatus() {
   table.cacheBytes = 2147483648;
   table.cacheCapacityRows = 18000000;
   table.cachedRows = 1200;
-  table.uses[1] = {10, 1280, 1000, 750, 250, {10, 12.5, 3.25, 1.024, 2.048, 4.096}};
+  table.uses[1] = {10, 1280, 1000, 750, 250, {10, 12.5, 3.25, 1.024, 2.048, 4.096}, 8, 6, 190};
   table.readBytes = 22500;
   table.prefetchRequestedRows = 32768;
   table.prefetchReadRows = 30000;
   table.poisoned = true;
   table.failure = "injected";
+  require(status(table).find("\"prefetch_dropped_rows\":0,\"file_cache\":null,\"poisoned\":true,") !=
+              std::string::npos,
+          "a streamed table that reads nothing through the file cache does not report null for it");
+  table.fileCache = model::CachedSpansStats{.bytes = 1279262720, .cached = true, .samples = 42, .drops = 1};
   const std::string json = status(table);
   require(json.find("\"streamed_table\":{\"table\":\"per_layer_token_embd.weight\",\"table_bytes\":28800138240,"
                     "\"cache_bytes\":2147483648,\"cache_capacity_rows\":18000000,\"cached_rows\":1200,"
                     "\"evictions\":0,\"prefill\":{\"stages\":0,") != std::string::npos &&
               json.find("\"decode\":{\"stages\":10,\"requested_rows\":1280,\"unique_rows\":1000,"
-                        "\"hit_rows\":750,\"read_rows\":250,\"hit_rate\":0.75,\"stage_ms\":{\"p50\":1.024,"
+                        "\"hit_rows\":750,\"read_rows\":250,\"hit_rate\":0.75,\"read_stages\":8,"
+                        "\"cached_stages\":6,\"cached_read_rows\":190,\"stage_ms\":{\"p50\":1.024,"
                         "\"p95\":2.048,\"p99\":4.096,\"max\":3.25,\"total\":12.5,\"samples\":10}}") !=
                   std::string::npos &&
               json.find("\"read_errors\":0,\"read_ms\":{\"p50\":0,\"p95\":0,\"p99\":0,\"max\":0,\"total\":0,"
                         "\"samples\":0},\"prefetch_requested_rows\":32768,") != std::string::npos &&
-              json.find("\"prefetch_read_rows\":30000,\"prefetch_dropped_rows\":0,\"poisoned\":true,"
+              json.find("\"prefetch_read_rows\":30000,\"prefetch_dropped_rows\":0,\"file_cache\":{\"bytes\":"
+                        "1279262720,\"cached\":true,\"samples\":42,\"drops\":1},\"poisoned\":true,"
                         "\"failure\":\"injected\"}") != std::string::npos &&
               json.find("\"schema_version\":8,") != std::string::npos &&
               json.find("\"weights_read_bytes\":22500,") != std::string::npos,

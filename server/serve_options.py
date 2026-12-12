@@ -663,15 +663,18 @@ SERVE_OPTIONS = (
         "--ple-file-cache",
         "memory",
         dict(
-            choices=("on", "off"),
+            choices=("on", "off", "auto"),
             default="off",
-            help="read the scales and biases of an MLX checkpoint's streamed "
-            "PLE table through the macOS file cache while the Mac has room "
-            "for their pages (1.28 GB of Qwen4-35B-A3B's), so that a row the "
-            "row cache lacks is one SSD read instead of three; the pages are "
-            "outside --max-memory and are dropped under memory pressure or "
-            "near the file cache's floor (default: off, every row read "
-            "uncached; a GGUF's rows read uncached either way)",
+            help="read the streamed PLE table's rows through the macOS file "
+            "cache, so that rows read before, by this server or an earlier "
+            "one, are copies of their kept pages instead of SSD reads (three "
+            "a row of an MLX checkpoint, one of a GGUF): on while macOS "
+            "reports normal memory pressure; auto only an MLX checkpoint's "
+            "table on a Mac of 48 GB or more, while its file cache is also "
+            "above its floor, and as off otherwise; the pages are outside "
+            "--max-memory, macOS takes them back as other file pages, and "
+            "they are dropped under memory pressure (default: off, every row "
+            "read uncached)",
         ),
         engine=EngineArgument("--ple-file-cache"),
         needs="ple_table",
@@ -759,7 +762,10 @@ SERVE_OPTIONS = (
             help="recurrent state storage of cached states (default: int8): int8 "
             "codes take about a quarter of an fp32 state, and a restored state "
             "can differ at near ties; exact keeps --state-format's, so a "
-            "restore is exact",
+            "restore gives back the state it cached, but the rows after it are "
+            "computed again in chunks of their own and the draft's context comes "
+            "back from 4-bit codes, so a request the cache serves need not "
+            "repeat a cold one's output",
         ),
         engine=EngineArgument("--cached-states"),
         needs="recurrent_state",
@@ -1125,7 +1131,9 @@ SERVE_OPTIONS = (
             default="auto",
             help="rows each decode cycle verifies: all verifies every eligible row of "
             "each lane's draft block. To repeat greedy or seeded output, run one "
-            "request at a time with the same cached prefixes "
+            "request at a time with the same cached prefixes and memory to spare: "
+            "a repeat the prefix cache serves can differ, so compare cold runs, "
+            "each with a fresh cache_salt "
             "(default: auto, where each cycle takes the step of the most "
             "expected accepted tokens per cost, by the costs the Mac measured "
             "at a start and the cost of a long history and the acceptance "

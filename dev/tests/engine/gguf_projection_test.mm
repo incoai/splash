@@ -2177,8 +2177,9 @@ void stagedGather(MetalBackend &backend) {
   class MemoryRows final : public model::RowReader {
   public:
     explicit MemoryRows(const std::vector<uint8_t> &bytes) : bytes_(bytes) {}
-    void read(uint64_t offset, std::span<uint8_t> out) override {
+    model::WeightReads read(uint64_t offset, std::span<uint8_t> out) override {
       std::memcpy(out.data(), bytes_.data() + offset, out.size());
+      return model::WeightReads::Uncached;
     }
     void checkUnchanged() override {}
     [[nodiscard]] uint64_t size() const override { return bytes_.size(); }

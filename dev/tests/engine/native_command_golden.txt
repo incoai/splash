@@ -50,6 +50,7 @@ yarn_double | --max-context 512K | 524288 auto
 ple_memory | --ple-memory 2G | auto auto --ple-memory 2147483648
 ple_memory_off | --ple-memory off | auto auto --ple-memory off
 ple_file_cache | --ple-file-cache on | auto auto --ple-file-cache on
+ple_file_cache_auto | --ple-file-cache auto | auto auto --ple-file-cache auto
 ple_file_cache_default | --ple-file-cache off | auto auto
 expert_memory | --expert-memory 16G | auto auto --expert-memory 17179869184
 expert_memory_off | --expert-memory off | auto auto --expert-memory off

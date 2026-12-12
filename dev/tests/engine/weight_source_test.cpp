@@ -190,27 +190,46 @@ void readsThroughTheFileCache(const std::filesystem::path &path) {
 }
 
 // The host's room for cached pages: normal pressure, and the file-backed
-// pages at least the pages' bytes above the floor.
+// pages at or above the floor.
 void judgesTheFileCacheRoom() {
-  constexpr uint64_t kGiB = 1ull << 30, planes = kGiB;
-  const FileCacheSample host{.normalPressure = true, .fileBackedBytes = 4 * kGiB + planes, .floorBytes = 4 * kGiB};
-  require(fileCacheRoom(host, planes), "pages above the floor had no room");
-  require(!fileCacheRoom({true, host.fileBackedBytes - 1, host.floorBytes}, planes),
-          "pages that reach into the floor had room");
-  require(!fileCacheRoom({false, 64 * kGiB, host.floorBytes}, planes), "pages had room under pressure");
-  require(!fileCacheRoom({true, 2 * kGiB, host.floorBytes}, 0), "a file cache under its floor had room");
+  constexpr uint64_t kGiB = 1ull << 30;
+  require(fileCacheRoom({true, 4 * kGiB, 4 * kGiB}), "a file cache at its floor had no room");
+  require(!fileCacheRoom({true, 4 * kGiB - 1, 4 * kGiB}), "a file cache under its floor had room");
+  require(!fileCacheRoom({false, 64 * kGiB, 4 * kGiB}), "pages had room under pressure");
   // A Mac reports its pressure and its file cache's floor; a virtual machine,
   // such as a hosted CI runner, may report no floor, and then spans read
-  // uncached (fallsBackWhenTheHostHasNoRoom).
+  // uncached (readsAsTheHostAllows).
   const std::optional<FileCacheSample> live = sampleFileCache();
   if (live && live->floorBytes > 0)
     require(live->fileBackedBytes > 0, "a host with a file cache floor reported no file pages");
 }
 
-// Spans read through the file cache while the host has room, uncached once it
-// has not, with the pages they kept dropped and no other page; the host is
-// sampled once an interval, by one reader at a time.
-void fallsBackWhenTheHostHasNoRoom(const std::filesystem::path &path) {
+// --ple-file-cache auto reads only an MLX checkpoint's table through the file
+// cache, and only on a Mac of 48 GiB or more; a GGUF's table, and any table
+// on a smaller Mac, reads as off. On and off read as asked. The Mac's memory
+// is given, not read: a hosted CI runner has 7-14 GB.
+void autoReadsOnlyAnMlxTableOnALargeMac() {
+  constexpr uint64_t kGiB = 1ull << 30;
+  using enum TableFileCache;
+  for (const uint64_t memory : {48 * kGiB, 64 * kGiB, 128 * kGiB})
+    require(tableFileCacheOf(Auto, false, memory) == Auto,
+            "auto read an MLX table uncached on a Mac of 48 GiB or more");
+  for (const uint64_t memory : {48 * kGiB - 16384, 36 * kGiB, 24 * kGiB, 7 * kGiB})
+    require(tableFileCacheOf(Auto, false, memory) == Off, "auto read an MLX table cached on a Mac under 48 GiB");
+  for (const uint64_t memory : {7 * kGiB, 48 * kGiB, 128 * kGiB})
+    require(tableFileCacheOf(Auto, true, memory) == Off, "auto read a GGUF's table cached");
+  for (const bool gguf : {false, true})
+    for (const uint64_t memory : {7 * kGiB, 128 * kGiB})
+      require(tableFileCacheOf(On, gguf, memory) == On && tableFileCacheOf(Off, gguf, memory) == Off,
+              "on or off read other than asked");
+}
+
+// Spans read through the file cache while macOS reports normal pressure (on)
+// and the file cache is at or above its floor (auto), uncached otherwise;
+// their kept pages stay until pressure starts, which drops them once, and no
+// other page; the samples and drops are counted; the host is sampled once an
+// interval, by one reader at a time.
+void readsAsTheHostAllows(const std::filesystem::path &path) {
   constexpr uint64_t kPage = 16384;
   std::vector<uint8_t> bytes(8 * kPage);
   for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = static_cast<uint8_t>(i * 37 + i / 1021);
@@ -219,46 +238,56 @@ void fallsBackWhenTheHostHasNoRoom(const std::filesystem::path &path) {
   const std::shared_ptr<const WeightSource> cached = reopenWeightSource(uncached, WeightReads::Cached);
   require(cached != nullptr, "the fixture was not opened again");
 
-  FileCacheSample host{.normalPressure = true, .fileBackedBytes = 8 * kPage, .floorBytes = 0};
+  FileCacheSample host{.normalPressure = true, .fileBackedBytes = 4 * kPage - 1, .floorBytes = 4 * kPage};
   std::atomic<uint32_t> samples = 0, sampling = 0;
   std::atomic<bool> overlapped = false;
-  CachedSpans spans({{cached.get(), 4 * kPage + 100, 2 * kPage}}, [&]() -> std::optional<FileCacheSample> {
+  const CachedSpans::Sampler sampler = [&]() -> std::optional<FileCacheSample> {
     if (sampling.fetch_add(1)) overlapped = true;
     ++samples;
     const FileCacheSample sample = host;
     sampling.fetch_sub(1);
     return sample;
-  }, std::chrono::nanoseconds(0));
+  };
+  const std::vector<CachedSpans::Span> kept{{cached.get(), 4 * kPage + 100, 2 * kPage}};
+  CachedSpans spans(kept, TableFileCache::Auto, sampler, std::chrono::nanoseconds(0));
+  CachedSpans on(kept, TableFileCache::On, sampler, std::chrono::nanoseconds(0));
   require(spans.bytes() == 2 * kPage, "the spans' bytes were not counted");
 
-  host.fileBackedBytes = 2 * kPage - 1; // their bytes, less one, above the floor
-  require(!spans.cached(), "spans without room for them read cached");
-  host.fileBackedBytes = 2 * kPage;
-  require(spans.cached(), "spans with room read uncached");
+  require(!spans.cached(), "auto spans read cached under the file cache's floor");
+  require(on.cached(), "spans on read uncached at normal pressure");
+  host.fileBackedBytes = 4 * kPage;
+  require(spans.cached(), "auto spans at the file cache's floor read uncached");
   require(std::ranges::none_of(cachedPages(path, true), std::identity{}), "the fixture's pages were not dropped");
   std::array<uint8_t, 4> piece{};
   for (const uint64_t page : {1, 4, 5, 6}) cached->readFile(page * kPage + 8, piece);
-  require(spans.cached(), "kept spans with room read uncached");
-  host.fileBackedBytes = 2 * kPage - 1;
-  require(!spans.cached(), "kept spans reaching into the floor read cached");
+  host.fileBackedBytes = 4 * kPage - 1;
+  require(!spans.cached(), "auto spans under the file cache's floor read cached");
   std::vector<bool> pages = cachedPages(path, false);
-  require(!pages[4] && !pages[5] && !pages[6], "the spans' pages stayed in the file cache");
-  require(pages[1], "a page outside the spans was dropped");
+  require(pages[4] && pages[5] && pages[6], "the spans' pages were dropped at normal pressure");
 
-  host.fileBackedBytes = 8 * kPage;
-  require(spans.cached(), "spans with room again read uncached");
-  cached->readFile(5 * kPage + 8, piece);
   host.normalPressure = false;
+  require(!spans.cached() && !on.cached(), "spans read cached under pressure");
+  pages = cachedPages(path, false);
+  require(!pages[4] && !pages[5] && !pages[6], "the spans' pages stayed in the file cache under pressure");
+  require(pages[1], "a page outside the spans was dropped");
+  cached->readFile(5 * kPage + 8, piece);
   require(!spans.cached(), "spans read cached under pressure");
-  require(!cachedPages(path, false)[5], "the spans' pages stayed in the file cache under pressure");
+  require(cachedPages(path, false)[5], "the spans' pages were dropped again under the same pressure");
+  host = {.normalPressure = true, .fileBackedBytes = 8 * kPage, .floorBytes = 4 * kPage};
+  require(spans.cached(), "auto spans with room again read uncached");
+  host.normalPressure = false;
+  require(!spans.cached() && !cachedPages(path, false)[5], "the spans' pages stayed as pressure started again");
+  const CachedSpansStats stats = spans.stats();
+  require(stats.bytes == 2 * kPage && !stats.cached && stats.samples == 7 && stats.drops == 2,
+          "the spans' samples and drops are miscounted");
   host.normalPressure = true;
-  CachedSpans unsampled({{cached.get(), 0, kPage}}, [] { return std::optional<FileCacheSample>{}; },
-                        std::chrono::nanoseconds(0));
-  require(!unsampled.cached(), "spans read cached on a host that could not be sampled");
+  CachedSpans unsampled({{cached.get(), 0, kPage}}, TableFileCache::On,
+                        [] { return std::optional<FileCacheSample>{}; }, std::chrono::nanoseconds(0));
+  require(!unsampled.cached() && !unsampled.stats().drops, "spans read cached on a host that could not be sampled");
 
   const uint32_t before = samples;
-  CachedSpans paced({{cached.get(), 0, kPage}}, [&] { return std::optional<FileCacheSample>{host}; },
-                    std::chrono::hours(1));
+  CachedSpans paced({{cached.get(), 0, kPage}}, TableFileCache::Auto,
+                    [&] { return std::optional<FileCacheSample>{host}; }, std::chrono::hours(1));
   std::vector<std::thread> threads;
   std::atomic<uint32_t> readCached = 0;
   for (uint32_t thread = 0; thread < 8; ++thread)
@@ -300,10 +329,11 @@ int main() {
     readsBlocksAsPlain(directory.path() / "blocks.bin");
     readsThroughTheFileCache(directory.path() / "cached.bin");
     judgesTheFileCacheRoom();
-    fallsBackWhenTheHostHasNoRoom(directory.path() / "spans.bin");
+    autoReadsOnlyAnMlxTableOnALargeMac();
+    readsAsTheHostAllows(directory.path() / "spans.bin");
     aFailingSourceIsNamed(path);
-    std::cout << "weight source: reads, reads as blocks, reads through the file cache while the host has room, "
-                 "writes to the open file, replacement and naming PASS\n";
+    std::cout << "weight source: reads, reads as blocks, reads through the file cache as the host allows and "
+                 "auto as the table and the Mac allow, writes to the open file, replacement and naming PASS\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';
     return 1;

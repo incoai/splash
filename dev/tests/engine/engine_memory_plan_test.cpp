@@ -82,6 +82,29 @@ void testUnifiedElasticBudget() {
           "memory status did not name the working-set margin");
 }
 
+// Arenas that gave sharded selection's scratch back serve 128K
+// (model::ModelMemoryPlan::contextCapTokens): of a budget that holds more of
+// the model's window of 262,144 tokens, memory bounds that context, not the
+// window, and the memory plan in /status says so with that window.
+void testAContextCappedForTheScratchItLacksIsBoundByMemory() {
+  ModelMemoryProfile profile = model();
+  const EngineMemoryPlan whole = test::requireMemoryPlan(device(), profile);
+  require(whole.maximumContextTokens() > 131'072, "the profile's plan does not hold more than 128K of its window");
+  profile.footprint.runtime.shardedSelection = false;
+  profile.footprint.runtime.contextCapTokens = 131'072;
+  const EngineMemoryPlan capped = test::requireMemoryPlan(device(), profile);
+  const ContextBounds &bounds = capped.breakdown().contextBounds;
+  require(capped.maximumContextTokens() == 131'072 && bounds.window == 262'144 && bounds.resident == 131'072 &&
+              bounds.bound() == "memory",
+          "a context capped at 128K for the scratch it lacks served " + std::to_string(capped.maximumContextTokens()) +
+              " tokens bound by " + std::string(bounds.bound()) + ", window " + std::to_string(bounds.window));
+  const std::string json = test::jsonOf(capped);
+  require(json.find("\"model_name\":\"Qwen3.8-27B\",\"maximum_context_tokens\":262144,") != std::string::npos &&
+              json.find("\"context_bounds\":{\"window\":262144,\"resident\":131072,") != std::string::npos &&
+              json.find("\"bound\":\"memory\"}") != std::string::npos,
+          "the memory plan in /status does not name memory as the bound of a context capped for the scratch: " + json);
+}
+
 // What the budget holds a lone request beside more than its lane's state is
 // its KV capacity less the speculative scratch beside nothing, and an extent's
 // tokens less beside an extent's bytes, windowed or not.
@@ -1350,6 +1373,26 @@ void testPlanSetsTheStoresFloor() {
           "the store's chunks above its floor moved the context or the KV the plan holds");
 }
 
+// What spilling serves is capped at 128K too where the arenas gave sharded
+// selection's scratch back: Flash-Next on the M6, whose spilling serves
+// 400,864 tokens of its window, the SSD cache's room, serves 128K bound by
+// memory.
+void testASpilledContextCappedForTheScratchItLacksIsBoundByMemory() {
+  const StreamedMemoryPlan streamed = requirePlan(kFlashNext.inputs(kM6));
+  ModelMemoryProfile profile = kFlashNext.profile(streamed.expertBytes, streamed.tableBytes, streamed.spill);
+  profile.footprint.runtime.shardedSelection = false;
+  profile.footprint.runtime.contextCapTokens = 131'072;
+  const EngineMemoryPlan plan = test::requireMemoryPlan(deviceOf(kM6), profile);
+  const ContextBounds &bounds = plan.breakdown().contextBounds;
+  require(streamed.spill.enabled && bounds.resident <= 131'072 && bounds.spilled == 131'072 &&
+              bounds.disk > 131'072 && bounds.window == 1'010'000 && plan.maximumContextTokens() == 131'072 &&
+              bounds.bound() == "memory",
+          "Flash-Next's spilled context capped for the scratch it lacks serves " +
+              std::to_string(plan.maximumContextTokens()) + " tokens bound by " + std::string(bounds.bound()) +
+              " (resident " + std::to_string(bounds.resident) + ", spilled " + std::to_string(bounds.spilled) +
+              ", disk " + std::to_string(bounds.disk) + ", window " + std::to_string(bounds.window) + ")");
+}
+
 // The plan serves what spilling serves, the window where memory and the SSD
 // cache's room hold it, and admission's geometry follows the plan. The M5
 // Pro, whose experts load whole, holds one request's KV of the whole window
@@ -1548,6 +1591,7 @@ int main() {
   try {
     testUnifiedElasticBudget();
     testTheContextBesideMoreIsTheCapacityLessWhatItTakes();
+    testAContextCappedForTheScratchItLacksIsBoundByMemory();
     testTheRequestsRunAtOnceAreTheLanesWhoseStatesFitBesideOne();
     testBf16BudgetAndStatus();
     testStateFormatStatus();
@@ -1584,6 +1628,7 @@ int main() {
     testServedPlanStagesAsTheSizedPlan();
     testPlanSetsTheStoresFloor();
     testEnginePlanServesTheSpilledContext();
+    testASpilledContextCappedForTheScratchItLacksIsBoundByMemory();
     testASpillingTargetRunsItsLanesBesideTheServedContextsFloor();
     testResidentContextIsWhatALoneStartTakes();
     testContextBoundNames();

@@ -282,6 +282,10 @@ lambdas' anonymous classes and its classes' names in the alias metadata, which
 the same change renames. So are its structs' names: the library's linker
 gives each struct layout the name of the first module's struct of that layout,
 so a struct of an existing layout added anywhere renames it in every kernel.
+The comparison tells which kernels a change reaches, such as a shared header's
+or a flag's, and does not judge them: a kernel whose code a change rewrites
+differs, and its tests, the comparisons with `BASELINE` and its benchmarks
+decide whether it is right.
 
 Two pairs of constants in `runtime/engine/Protocol.hpp` and `server/protocol.py`
 version what the server and the engine exchange. When the native wire layout

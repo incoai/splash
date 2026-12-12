@@ -621,9 +621,8 @@ void ExpertStore::Impl::stage(uint32_t index, uint32_t capacity, ExpertStoreStat
     waiting[expert] = 0;
   };
   // A read-ahead's group is one expert, and its pieces follow one another.
-  // Of the pieces its readers still read (it is halted), the round waits for
-  // those of an expert it stages, a few hundred us at most, and keeps the
-  // places of the others.
+  // Wait only for reads of an expert being staged. Leave the other
+  // staging slots with their readers until those reads complete.
   const std::vector<Piece> &aheadPieces = ahead.reads.pieces;
   const SsdReaders::Batch *batch = ahead.batch.get();
   const auto reading = [&](size_t piece) { return piece < batch->taken() && !batch->ended(piece); };
@@ -634,7 +633,15 @@ void ExpertStore::Impl::stage(uint32_t index, uint32_t capacity, ExpertStoreStat
     const bool routed = ahead.block == index && waiting[group.expert];
     bool ended = true;
     for (size_t rest = piece; rest < end; ++rest) {
-      while (routed && reading(rest)) std::this_thread::yield();
+      if (routed && reading(rest)) {
+        // Hand a normal read straight on. If the read stalls, do not
+        // keep the host-step runner busy until it returns.
+        const auto until = AwakeClock::now() + std::chrono::microseconds(500);
+        do {
+          if (AwakeClock::now() < until) std::this_thread::yield();
+          else std::this_thread::sleep_for(std::chrono::microseconds(50));
+        } while (reading(rest));
+      }
       ended = ended && !reading(rest);
     }
     if (!ended) {

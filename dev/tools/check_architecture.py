@@ -455,8 +455,16 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # (model::ModelMemoryPlan::holdShardedSelection). 35,611 adds 11 for
 # --ple-file-cache, off unless given, which lets a streamed MLX table read its
 # scales and biases through the file cache while the host has room for them
-# (RuntimeResourcesConfig::pleFileCache).
-ENGINE_LINE_BUDGET = 35_611
+# (RuntimeResourcesConfig::pleFileCache). 35,621 adds 10 for that option's
+# /status: per use the stages and rows read through the file cache, and the
+# host's samples and the drops of those pages they led to. 35,623 adds 2 for
+# --ple-file-cache on|off|auto reading every piece of a streamed table, a
+# GGUF's too, through the file cache, and dropping its pages only under memory
+# pressure (model::TableFileCache). 35,625 adds 2 for a context the plan caps
+# at 128K where its arenas gave sharded selection's scratch back, which memory
+# bounds, not the model's window (model::ModelMemoryPlan::contextCapTokens,
+# ContextBounds).
+ENGINE_LINE_BUDGET = 35_625
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

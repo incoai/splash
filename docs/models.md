@@ -838,10 +838,23 @@ the floor, and the others belong to no lane and route no expert
 (`VerifyRowsParams`). Before the line's first sample the floor is its seed's,
 and every 32nd cycle of a lane count verifies a draft's block a lane within
 the round, which keeps the line's rows spread. `--verify-rows all` has every
-cycle verify every row of each lane's draft block that the output limit
-allows. To compare greedy or seeded runs, serve one request at a time with
-the same cached prefixes. For cold runs, give each request a fresh
-`cache_salt` ([Sampling](api.md#sampling)). The startup log says which rows
+cycle verify every row of each lane's draft block, whatever output the lane
+has left. A greedy or seeded request then repeats its output where it
+computes the same chunks over the same cached prefix: alone on the server,
+and with memory to spare, as a state whose capture memory cuts short changes
+the chunks, which `/status` counts in `cache.capture_cuts` and
+`scheduler.replans` ([Sampling](api.md#sampling)). A repeat the prefix cache
+serves computes its rows past the state it restores in chunks of their own,
+and its draft's context comes back from the state's 4-bit window ([Replay
+points and checkpoints](internals.md#replay-points-and-checkpoints)), so it
+can differ from the first run even under `--cached-states exact`; to compare
+cold runs, give each request a fresh `cache_salt`, which keeps the cache from
+serving it but not memory from cutting its captures. The draft's proposals
+reach the target's results under `all` too: on a MoE target through the rows
+that share an expert's tiles, and near each multiple of 1,024 tokens through
+attention, which shares a row's history out over its splits by the length of
+the row's whole draft block, so that where the earlier cycles' acceptance
+started the block can change the row's logits (#676). The startup log says which rows
 the cycles verify and why, and `/status` reports it as `verify_rows`. The selector grows
 each lane's verify rows into a tree over its candidates (`draft_select_tree`):
 from the anchor, best first by the estimate that the target accepts a row's

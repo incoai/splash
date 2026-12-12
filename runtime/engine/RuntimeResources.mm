@@ -1110,8 +1110,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         loaded.name(), loaded.maximumContextTokens(), loaded.targetKvLayout(config.kvFormat), footprint,
         config.stateFormat, streamed.plan ? streamed.plan->spill : KvSpillPlan{}, commandPages};
     EngineMemoryPlanResult result = evaluateEngineMemoryPlan(device, modelProfile, config.maximumMemoryBytes);
-    while (result.plan && modelProfile.footprint.runtime.holdShardedSelection(
-                              asked, result.plan->maximumContextTokens(), modelProfile.maximumContextTokens))
+    while (result.plan && modelProfile.footprint.runtime.holdShardedSelection(asked, result.plan->maximumContextTokens()))
       result = evaluateEngineMemoryPlan(device, modelProfile, config.maximumMemoryBytes);
     if (streamed.plan || !result.plan)
       return result;

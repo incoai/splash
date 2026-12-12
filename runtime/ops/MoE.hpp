@@ -420,6 +420,11 @@ struct MoeConfig final {
   // (MoeCalibration::narrowRows; selectMoe), at most MOE_NARROW_ROWS, the
   // rows its in-place matmul is compiled for.
   uint32_t narrowRows = MOE_NARROW_ROWS;
+  // A resident block's gate/up and down passes over all its tiles in one
+  // dispatch (moe_expert_gguf_m<rows>_chained), on 8-, 16- or 32-row tiles of
+  // one K partition count for both passes and at most
+  // MOE_CHAINED_MAX_DOWN_COLUMNS down column tiles (selectMoe).
+  bool chainedPasses = false;
   bool operator==(const MoeConfig &) const = default;
 };
 

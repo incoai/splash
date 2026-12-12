@@ -132,6 +132,17 @@ struct BlockIndexerTreeParams {
 static_assert(sizeof(BlockIndexerTreeParams) == 32 + 8 * SPLASH_MAXIMUM_BATCH_WIDTH,
               "block indexer tree parameters are the same size on both sides");
 
+// A verify step's projection and pool in one dispatch
+// (block_indexer_project_pool_tree): the pool's parameters, and the step's
+// rows the projection's layout reaches.
+struct BlockIndexerTreeProjectParams {
+  BlockIndexerTreeParams tree;
+  uint32_t rows;
+};
+
+static_assert(sizeof(BlockIndexerTreeProjectParams) == sizeof(BlockIndexerTreeParams) + 4,
+              "block indexer tree projection parameters are the same size on both sides");
+
 // A sequence's pending keys after its first `retained` rows from
 // first_position (block_indexer_pending): the keys of the rows' last block
 // that they do not complete, from the rows' keys and, before the first row,

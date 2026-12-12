@@ -826,22 +826,25 @@ struct ModelMemoryPlan final {
   uint64_t windowTableBytes = 0;
   // Whether the decode arena holds sharded selection's scratch
   // (QwenTargetGeometry::shardedSelection), and the bytes that scratch adds
-  // to arenas planned without it, none where they were planned with it or
-  // the target has none.
+  // to the arenas without it, none where the target has none.
   bool shardedSelection = true;
   uint64_t shardedSelectionBytes = 0;
+  // The most context the arenas serve: 128K once they gave that scratch
+  // back, which memory bounds, not the model's window (engine::ContextBounds).
+  uint32_t contextCapTokens = std::numeric_limits<uint32_t>::max();
 
-  // Fits arenas planned without sharded selection's scratch to the context
-  // a plan of them holds, `heldTokens`, or the one asked for where that is
-  // less (`askedTokens`, zero: none asked for), and says whether they
-  // changed, for the plan to be made again: selection shards once a lane's
-  // anchor has more than 32,768 complete blocks, past 128K tokens
-  // (ops::BlockIndexer::shardsSelection). They take the scratch where that
-  // context reaches it, and give it back where the plan with it no longer
-  // does, with `windowTokens`, the most context the plan holds, capped at
-  // 128K: a start never holds the scratch without a context that needs it,
-  // nor a context that needs it without the scratch.
-  bool holdShardedSelection(uint32_t askedTokens, uint32_t heldTokens, uint32_t &windowTokens);
+  // Fits the arenas to the context a plan of them holds, `heldTokens`, or
+  // the one asked for where that is less (`askedTokens`, zero: none asked
+  // for), and says whether they changed, for the plan to be made again:
+  // selection shards once a lane's anchor has more than 32,768 complete
+  // blocks, past 128K tokens (ops::BlockIndexer::shardsSelection). They take
+  // the scratch where that context reaches it, and give it back where the
+  // plan with it no longer does, planned with it or not (a relaunch of
+  // --max-context past 128K whose budget now holds less), capping the
+  // context at 128K (contextCapTokens): a start never holds the scratch
+  // without a context that needs it, nor a context that needs it without
+  // the scratch.
+  bool holdShardedSelection(uint32_t askedTokens, uint32_t heldTokens);
   // Whether the arenas of a start asked for `requestedTokens` (--max-context,
   // zero: the automatic context) are planned with that scratch from the
   // first: where that context reaches it, as the streamed stores are sized
