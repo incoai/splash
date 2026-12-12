@@ -65,6 +65,7 @@
 // model's vision role: K encodes of a synthetic image per patch grid (height
 // x width in patches), fused and then attributed.
 
+#include "benchmarks/ExpertRouting.hpp"
 #include "engine/Types.hpp"
 #include "model/Runtime.hpp"
 #include "model/RuntimeInstrumentation.hpp"
@@ -105,6 +106,8 @@
 
 using namespace splash;
 using namespace splash::engine;
+using benchmark::Routing;
+using benchmark::routingOf;
 using metal::BackendInstrumentation;
 
 namespace {
@@ -148,50 +151,6 @@ void print(const std::string &title, const Table &table, double divisor,
                 entry.dispatches / divisor, entry.gpuSeconds * 1e3 / divisor,
                 entry.gpuSeconds / total * 100.0);
   }
-}
-
-// A cycle's routed experts, from a copy of each MoE visit's selection
-// (moe_route_select's ids, `top_k` a row of its `rows` rows, MoeRouteParams
-// first in its parameters): its visits, their rows and routes a row, the
-// mean distinct experts a visit, and the mean experts a visit by the routes
-// each takes, 1, 2-4, 5-8, 9-16 and more (past 8, an 8-route tile's second
-// pass).
-constexpr std::array<uint32_t, 4> kRouteBins{1, 4, 8, 16};
-struct Routing final {
-  size_t visits = 0;
-  uint32_t rows = 0, topK = 0;
-  double distinct = 0.0;
-  std::array<double, kRouteBins.size() + 1> byRoutes{};
-};
-Routing routingOf(const std::vector<metal::DispatchSnapshot> &snapshots) {
-  Routing routing;
-  double distinct = 0.0;
-  for (const metal::DispatchSnapshot &snapshot : snapshots) {
-    uint32_t params[4] = {};
-    if (snapshot.parameters.size() < sizeof(params)) throw std::runtime_error("short MoE routing parameters");
-    std::memcpy(params, snapshot.parameters.data(), sizeof(params));
-    routing.rows = params[0];
-    routing.topK = params[3];
-    const uint64_t ids = uint64_t{routing.rows} * routing.topK;
-    if (snapshot.buffer.size() < ids * sizeof(uint32_t)) throw std::runtime_error("short MoE selection");
-    std::vector<uint32_t> selected(ids);
-    std::memcpy(selected.data(), snapshot.buffer.data(), ids * sizeof(uint32_t));
-    std::sort(selected.begin(), selected.end());
-    for (size_t first = 0; first < selected.size();) {
-      size_t last = first;
-      while (last < selected.size() && selected[last] == selected[first]) ++last;
-      const auto routes = static_cast<uint32_t>(last - first);
-      routing.byRoutes[std::ranges::lower_bound(kRouteBins, routes) - kRouteBins.begin()] += 1.0;
-      distinct += 1.0;
-      first = last;
-    }
-  }
-  routing.visits = snapshots.size();
-  if (routing.visits) {
-    routing.distinct = distinct / double(routing.visits);
-    for (double &bin : routing.byRoutes) bin /= double(routing.visits);
-  }
-  return routing;
 }
 
 // "e1 e2-4 e5-8 e9-16 e17+": a routing's mean experts a visit by their routes.
@@ -911,6 +870,8 @@ int main(int argc, char **argv) {
                                loadOptions);
       model::LoadedModel model =
           model::loadModel(backend, root, descriptor, loadOptions);
+      const uint32_t routesPerToken =
+          std::visit([](const auto &layout) { return layout.moeBlockShape().routesPerToken(); }, descriptor.target);
 
       // Enough Page32 pages for each width's lanes of prompt plus generated rows.
       const uint32_t pagesPerLane =
@@ -1161,7 +1122,7 @@ int main(int argc, char **argv) {
           BackendInstrumentation::snapshotEvery(backend, "moe_route_select", 1);
           static_cast<void>(cycleOf(active));
           BackendInstrumentation::snapshotEvery(backend, {}, 0);
-          printExperts(title, routingOf(BackendInstrumentation::takeSnapshots(backend)));
+          printExperts(title, routingOf(BackendInstrumentation::takeSnapshots(backend), routesPerToken));
         }
         if (census) {
           // Each captured cycle runs as usual, its MoE selections copied.
@@ -1174,7 +1135,7 @@ int main(int argc, char **argv) {
             BackendInstrumentation::snapshotEvery(backend, {}, 0);
             BackendInstrumentation::captureCommands(backend, false);
             captured.push_back(BackendInstrumentation::takeCapturedCommands(backend));
-            routing.push_back(routingOf(BackendInstrumentation::takeSnapshots(backend)));
+            routing.push_back(routingOf(BackendInstrumentation::takeSnapshots(backend), routesPerToken));
           }
           printCensus(backend, title, captured, routing, replayed, attribute ? cycles : 0, median.gpuSeconds);
         }
