@@ -150,6 +150,15 @@ public:
   // rows it never writes read zero rather than what the page held before.
   // std::logic_error for a page anyone else holds.
   void clearPage(uint32_t page);
+  // The page's bytes in the storage's span order, for a checkpoint copy:
+  // the whole page into `out`, or the page from `in`. The storage's rules
+  // apply (PageStorage); a test storage may refuse.
+  void readPage(uint32_t page, std::span<std::byte> out) const {
+    storage_.readPage(page, out);
+  }
+  void writePage(uint32_t page, std::span<const std::byte> in) {
+    storage_.writePage(page, in);
+  }
 
   [[nodiscard]] uint32_t pageCount() const noexcept;
   [[nodiscard]] uint64_t bytesPerPage(kv::PageForm form = kv::PageForm::Full) const noexcept;

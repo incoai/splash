@@ -38,6 +38,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <iomanip>
@@ -424,6 +425,11 @@ struct Runtime::Impl {
     // decode stage.
     uint32_t verifyMaskRows = 0;
     uint64_t rngCounter = 0;
+    // A sampled prefill's anchor draw: its batch lane and the RNG counter
+    // before uploadInitialUniform, for a prompt-end checkpoint's replay.
+    uint32_t anchorLane = 0;
+    uint64_t anchorRngCounter = 0;
+    bool anchorSampled = false;
     DecodeStage decodeStage = DecodeStage::Regular;
     std::optional<DraftContextPlan> draftContextPlan;
     // The draft rings a restore left to compute from its context window:
@@ -2478,7 +2484,12 @@ struct Runtime::Impl {
                       hidden);
     if (entry.constraint != ConstraintMode::None) return std::nullopt;
     const bool scoring = !entry.scoreTokens.empty();
-    if (!scoring && samplingEnabled(entry)) uploadInitialUniform(entry, lane);
+    if (!scoring && samplingEnabled(entry)) {
+      entry.anchorLane = lane;
+      entry.anchorRngCounter = entry.rngCounter;
+      entry.anchorSampled = true;
+      uploadInitialUniform(entry, lane);
+    }
     return InitialSelection{&entry, lane, !scoring};
   }
 
@@ -3552,8 +3563,9 @@ struct Runtime::Impl {
       const LookupOutcome outcome =
           lookupOutcome(entry.lookupChain, treeTokens, tree, std::min(laneResult.rows.rows, size),
                         {retainedTokens(laneResult), laneResult.retained}, candidates);
-      if (!outcome.verified.empty())
+      if (!outcome.verified.empty()) {
         lookupAcceptance.observe(samplingEnabled(entry), entry.lookupLength, outcome.verified, outcome.accepted);
+      }
     }
     if (verifyBudget && commits && !forcedStep) {
       std::array<VerifyBudget::Lane, kLaneCount> observed{};
@@ -4052,11 +4064,16 @@ std::unique_ptr<StateRestore> Runtime::beginRestore(
     std::shared_ptr<const CompositeState> state, bool restoreDraft,
     std::function<void()> completion) {
   Impl::Request &entry = impl_->request(requestId);
-  if (!entry.resident || !state || boundary >= entry.promptTokens)
+  if (!entry.resident || !state || boundary > entry.promptTokens)
     throw std::invalid_argument("invalid state restore");
+  const bool carriesRings = state->carriesDraftRings();
   return impl_->states.beginRestore(entry.stateLane, *state, restoreDraft,
-      std::move(completion), [this, requestId, boundary, restoreDraft] {
+      std::move(completion), [this, requestId, boundary, restoreDraft, carriesRings] {
         finishRestore(requestId, boundary, restoreDraft);
+        // A prompt-end state restored the rings themselves; no prefill chunk
+        // exists to rebuild them, and none is needed.
+        if (carriesRings)
+          impl_->request(requestId).draftRebuild.reset();
       });
 }
 
@@ -4456,8 +4473,8 @@ Runtime::decodeAsync(const BatchPlan &plan,
     }
     if (!entry.pendingToken)
       throw std::logic_error("decode request has no current anchor");
-    if (entry.draftRebuild)
-      throw std::logic_error("a restored lane computes its draft rings in a prefill chunk");
+    // A lane restored at its prompt end has no prefill chunk to rebuild its
+    // draft rings; the cycle's draft part runs the rebuild first.
     const uint32_t remaining = entry.maxNewTokens - entry.generatedTokens;
     if (!remaining)
       throw std::logic_error("completed request was decoded");
@@ -4554,6 +4571,14 @@ Runtime::decodeAsync(const BatchPlan &plan,
   } else
 #endif
   {
+    // A restored lane's rings first, in this cycle's draft part: a prompt-end
+    // restore skips the prefill chunk that would have rebuilt them.
+    for (uint32_t lane = 0; lane < width; ++lane) {
+      if (const auto &rebuild = requests[lane]->draftRebuild) {
+        impl_->addDraftRebuild(draft, requests[lane]->stateLane, *rebuild);
+        requests[lane]->draftRebuild.reset();
+      }
+    }
     impl_->encodeDraftBatchGraph(draft, entries, {logicalPositions.data(), width}, {depths.data(), width},
                                  std::span(proposals).first(width), step, choice.floor, layers);
     impl_->recordGraph(Impl::GraphSite::DecodeDraft, draft);
@@ -4697,6 +4722,64 @@ std::shared_ptr<const CompositeState> Runtime::snapshot(uint64_t requestId) {
   return impl_->holdStraddledRows(impl_->request(requestId),
                                   impl_->states.metadata(lane).lengths.targetTokens,
                                   std::move(state));
+}
+
+std::shared_ptr<const CompositeState> Runtime::snapshotEnd(uint64_t requestId) {
+  return impl_->states.snapshotEnd(residentLane(requestId));
+}
+
+void Runtime::restoreEndToken(uint64_t requestId, uint32_t anchor) {
+  Impl::Request &entry = impl_->request(requestId);
+  entry.promptComplete = true;
+  entry.pendingToken = anchor;
+  // The lookup index a prefill would have built over the prompt and its
+  // anchor, which the first decode cycle's proposals read.
+  entry.lookup = LookupIndex();
+  entry.lookup.append(entry.tokens);
+  entry.lookup.append({&anchor, 1});
+}
+
+std::shared_ptr<const EndSample> Runtime::snapshotEndSample(uint64_t requestId) {
+  Impl::Request &entry = impl_->request(requestId);
+  if (!entry.anchorSampled || !Impl::samplingEnabled(entry))
+    return nullptr;
+  const uint32_t vocabulary = impl_->geometry.target.vocabularySize;
+  const float *logits = contents<float>(impl_->decodeArena->all(DecodeTensor::Logits), "end logits");
+  auto sample = std::make_shared<EndSample>();
+  sample->logits.assign(logits + uint64_t{entry.anchorLane} * vocabulary,
+                        logits + uint64_t{entry.anchorLane + 1} * vocabulary);
+  sample->seed = entry.sampling.seed;
+  sample->rngCounter = entry.anchorRngCounter;
+  return sample;
+}
+
+std::optional<uint32_t> Runtime::sampleEndAnchor(uint64_t requestId, const EndSample &sample) {
+  Impl::Request &entry = impl_->request(requestId);
+  const uint32_t vocabulary = impl_->geometry.target.vocabularySize;
+  if (sample.logits.size() != vocabulary)
+    return std::nullopt;
+  // The one-row selection is a command of one batch lane, lane 0; the
+  // penalty table still reads the request's state lane.
+  const uint32_t lane = 0;
+  // The same seed continues its own stream; a new one draws the same
+  // distribution from its activation state (0).
+  if (entry.sampling.seed == sample.seed)
+    entry.rngCounter = sample.rngCounter;
+  float *row = contents<float>(impl_->decodeArena->rows(DecodeTensor::Logits, {lane, 1}), "end logits");
+  std::memcpy(row, sample.logits.data(), uint64_t{vocabulary} * sizeof(float));
+  impl_->uploadInitialUniform(entry, lane);
+  const std::array<ops::SamplingPolicy, 1> policies{Impl::samplingPolicy(entry)};
+  const std::array<uint32_t, 1> stateLanes{entry.stateLane};
+  metal::CommandGraph graph;
+  impl_->sampling.addInitial(graph, policies, impl_->samplingBuffers(1), laneRowsOf(1),
+                             impl_->geometry.target.stopTokens,
+                             {impl_->penaltyTable, stateLanes});
+  static_cast<void>(impl_->backend.submitCommandAsync(graph.command()).wait());
+  const uint32_t token = impl_->initialToken(lane);
+  if (!impl_->invalidSelection({&token, 1}, lane, 1).empty())
+    return std::nullopt;
+  impl_->commitSelected(entry, {&token, 1});
+  return token;
 }
 
 bool Runtime::canSnapshotToDisk() const noexcept {
@@ -5077,8 +5160,14 @@ WarmupStepResult Runtime::warmupDecodeBatch(uint32_t width) {
   // which ignore the stop tokens as the measurement's lanes do, so that no
   // replay follows a lane's end.
   const bool first = !std::exchange(impl_->warmedUp, true);
-  const bool checking = first && impl_->stepCosts && impl_->stepCosts->measured(width);
-  const uint32_t lanePages = checking ? StepCosts::lanePages(StepCosts::kReplays) : 1;
+  const bool hadTable = impl_->stepCosts && impl_->stepCosts->measured(width);
+  // The first warmup checks the table it recalled, at the two points a step's
+  // rows choice turns on: its lanes hold the check's replays too. A start
+  // without a table measures one after the warmup lanes are released.
+  const bool checking = first && hadTable;
+  const size_t checks =
+      checking ? StepCosts::kReplays * impl_->stepCosts->checkPoints(width).size() : 0;
+  const uint32_t lanePages = checking ? StepCosts::lanePages(checks) : 1;
   double wallSeconds = 0.0;
   std::vector<WarmupLaneResult> lanes;
   std::array<WarmupPages, ExecutionLimits::maximumBatchWidth> pages;
@@ -5091,7 +5180,7 @@ WarmupStepResult Runtime::warmupDecodeBatch(uint32_t width) {
       request.prompt = warmupPrompt;
       // The warmup's cycle and the check's replays, each at most a verify
       // block and its anchor.
-      request.maxNewTokens = checking ? (2 + StepCosts::kReplays) * ExecutionLimits::targetVerifyRows : 16;
+      request.maxNewTokens = checking ? (2 + checks) * ExecutionLimits::targetVerifyRows : 16;
       if (checking) request.flags = RequestIgnoreEndOfSequence;
       beginColdRequest(request, stateLane(lane));
       for (uint32_t page = 0; page < lanePages; ++page) pages[lane].add(5 + lane * lanePages + page, impl_->kvPages.layout().blockPages());
@@ -5171,32 +5260,53 @@ WarmupStepResult Runtime::warmupDecodeBatch(uint32_t width) {
       for (uint32_t lane = 0; lane < width; ++lane) after.push_back(warmupItem(firstId + lane, positions[lane], 0, pages[lane]));
       impl_->prepareDecodeSteps(std::span(entries).first(width), after, false);
     }
-    if (checking) {
-      const ops::StepRows step = impl_->stepCosts->steps(width).back();
-      impl_->forcedStep = Impl::ForcedStep{step.rows, step.laneCap};
-      std::vector<double> replays;
-      for (uint32_t replay = 0; replay < StepCosts::kReplays; ++replay) {
-        for (uint32_t lane = 0; lane < width; ++lane) items[lane] = warmupItem(firstId + lane, positions[lane], 0, pages[lane]);
-        const auto started = AwakeClock::now();
-        const std::vector<ModelStepResult> checked = decode(plan, items);
-        replays.push_back(std::chrono::duration<double, std::milli>(AwakeClock::now() - started).count());
-        requireLanesSucceeded(checked);
-        for (uint32_t lane = 0; lane < width; ++lane)
-          positions[lane] += checked[lane].outputTokens.size() - checked[lane].outputTokensWithoutKv;
+    // The check: the narrow cap's last step and the largest, a fresh sample
+    // of each against a table an earlier start measured. A poisoned table can
+    // be inflated at the narrow point while its largest passes (a q4k start
+    // measured under load), so both are sampled.
+    const auto sample = [&] {
+      double worst = 0.0;
+      for (const size_t point : impl_->stepCosts->checkPoints(width)) {
+        const StepCosts::Point &checked = impl_->stepCosts->points(width)[point];
+        impl_->forcedStep = Impl::ForcedStep{checked.last, checked.cap};
+        std::vector<double> replays;
+        for (uint32_t replay = 0; replay < StepCosts::kReplays; ++replay) {
+          for (uint32_t lane = 0; lane < width; ++lane)
+            items[lane] = warmupItem(firstId + lane, positions[lane], 0, pages[lane]);
+          const auto started = AwakeClock::now();
+          const std::vector<ModelStepResult> decoded = decode(plan, items);
+          replays.push_back(std::chrono::duration<double, std::milli>(AwakeClock::now() - started).count());
+          requireLanesSucceeded(decoded);
+          for (uint32_t lane = 0; lane < width; ++lane)
+            positions[lane] += decoded[lane].outputTokens.size() - decoded[lane].outputTokensWithoutKv;
+        }
+        const double level = impl_->stepCosts->level(width, point, replays);
+        worst = std::max(worst, level);
+        std::ostringstream times;
+        times << std::fixed << std::setprecision(2);
+        for (const double ms : replays) times << (times.tellp() > 0 ? " " : "") << ms;
+        logLine("Decode step costs as an earlier start measured them, checked: a step of ", checked.last,
+                " rows over ", width, width == 1 ? " lane" : " lanes", " takes ", times.str(), " ms, the table's ",
+                std::fixed, std::setprecision(2), checked.milliseconds, " ms, level ", std::setprecision(3), level,
+                StepCosts::stale(level) ? ", more than a step's noise above its median" : "");
       }
-      const double level = impl_->stepCosts->level(width, replays);
+      return worst;
+    };
+    if (checking) {
+      const double level = sample();
       stale = StepCosts::stale(level);
-      const double table = impl_->stepCosts->points(width).back().milliseconds;
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
       impl_->levelRatio = level;
 #endif
-      std::ostringstream times;
-      times << std::fixed << std::setprecision(2);
-      for (const double ms : replays) times << (times.tellp() > 0 ? " " : "") << ms;
-      logLine("Decode step costs as an earlier start measured them, checked: a step of ", step.rows, " rows over ",
-              width, width == 1 ? " lane" : " lanes", " takes ", times.str(), " ms, the table's ", std::fixed,
-              std::setprecision(2), table, " ms",
-              stale ? ", more than a fifth above its median: measuring them again" : "");
+      if (stale) {
+        impl_->stepCosts->forget();
+      } else if (impl_->stepCosts->provisional(width)) {
+        // A clean sample confirms the table a start under load measured.
+        impl_->stepCosts->confirm(width);
+        if (impl_->rememberStepCosts) impl_->rememberStepCosts(width, impl_->stepCosts->text(width));
+        logLine("Decode step costs of ", width, width == 1 ? " lane" : " lanes",
+                " confirmed by a fresh sample: ", impl_->stepCosts->text(width));
+      }
     }
     for (uint32_t lane = 0; lane < width; ++lane) end(firstId + lane);
   } catch (...) {
@@ -5204,27 +5314,24 @@ WarmupStepResult Runtime::warmupDecodeBatch(uint32_t width) {
       end(firstId + lane);
     throw;
   }
-  if (stale)
-    impl_->stepCosts->forget();
-  // The steps' costs, which no earlier start of this model and build on this
-  // Mac measured and remembered (or whose level a check found stale), for
-  // later starts. The first a start measures replaces the kept set: every
-  // table goes, and the widths it warmed before this one are measured too.
-  const auto measure = [&](uint32_t lanes) {
-    measureDecodeSteps(lanes);
-    logLine("Decode step costs of ", lanes, lanes == 1 ? " lane" : " lanes", " measured: ",
-            impl_->stepCosts->text(lanes));
-    if (impl_->rememberStepCosts)
-      impl_->rememberStepCosts(lanes, impl_->stepCosts->text(lanes));
-  };
-  if (impl_->stepCosts && !impl_->stepCosts->measured(width)) {
+  // Measure what no table holds, and what a stale check forgot, once the
+  // warmup lanes are released: measureDecodeSteps claims lanes of its own,
+  // which would collide with the warmup's (QwenState lane assignment). Only
+  // this width's table is measured here: Bootstrap warms every width in
+  // order, and measuring another width's steps from this call leaves state
+  // that a later width's warmup then reads (a 5-lane warmup NaN).
+  if (impl_->stepCosts && (!impl_->stepCosts->measured(width) || stale)) {
+    if (stale) impl_->stepCosts->forget();
     if (!std::exchange(impl_->measuredSteps, true)) {
+      // The first table this start measures replaces the kept set.
       impl_->stepCosts->forget();
       for (uint32_t lanes = 1; lanes <= ExecutionLimits::maximumBatchWidth && impl_->forgetStepCosts; ++lanes)
         impl_->forgetStepCosts(lanes);
-      for (uint32_t lanes = 1; lanes < width; ++lanes) measure(lanes);
     }
-    measure(width);
+    measureDecodeSteps(width);
+    logLine("Decode step costs of ", width, width == 1 ? " lane" : " lanes", " measured: ",
+            impl_->stepCosts->text(width));
+    if (impl_->rememberStepCosts) impl_->rememberStepCosts(width, impl_->stepCosts->text(width));
   }
   return {"real B" + std::to_string(width) + " draft/verify/commit decode",
           wallSeconds, std::move(lanes)};

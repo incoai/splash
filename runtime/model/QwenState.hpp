@@ -339,7 +339,11 @@ public:
   // Stores committed state into a pooled or newly admitted cache slot while
   // the lane retains its own cells; it throws for a lane with pending rows,
   // whose cell does not hold its state (a decode cycle folds those rows into
-  // the state it captures instead: ops::GDN::addFold).
+  // the state it captures instead: ops::GDN::addFold). The end snapshot
+  // keeps the running cell and window (no int8 codes), so it may sit at a
+  // length the page-aligned cached form refuses; one caller (a prompt-end
+  // checkpoint) keeps it.
+  [[nodiscard]] std::shared_ptr<const CompositeState> snapshotEnd(uint32_t lane);
   // Returns nullptr on capacity pressure, with nothing allocated; dropping a
   // cached state makes its slot available for retry.
   [[nodiscard]] std::shared_ptr<const QwenCompositeState>
@@ -374,6 +378,9 @@ public:
   // state's: page-aligned, with a whole draft window and its context window.
   void validateLengths(const QwenLogicalLengths &lengths,
                        bool cacheSnapshot) const;
+  // A snapshotEnd()'s lengths: everything a cached snapshot needs but the
+  // page alignment, which the running cell does not require.
+  void validateEndLengths(const QwenLogicalLengths &lengths) const;
   [[nodiscard]] bool canSnapshotToDisk() const noexcept {
     return file_ && file_->takesWrite() && staging_->held();
   }

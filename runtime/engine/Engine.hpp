@@ -909,6 +909,10 @@ private:
   // cannot retire (retireCheckpoint), so no checkpoint after it is published
   // meanwhile.
   [[nodiscard]] bool checkpointPinned(const Request &request) const;
+  // Whether a prompt that just completed may keep an end checkpoint: greedy,
+  // text only, with no constraint or thinking budget, and long enough for a
+  // complete draft window.
+  [[nodiscard]] bool endCheckpointEligible(const Request &request) const noexcept;
   [[nodiscard]] bool retireCheckpoint(Request &request);
   // Publishes the request's complete blocks up to committedTokens and keeps
   // the tokens of those found cached for its next command to read.

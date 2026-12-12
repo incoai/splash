@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <deque>
 #include <limits>
+#include <list>
 #include <map>
 #include <memory>
 #include <optional>
@@ -36,9 +37,35 @@ struct PromptIdentity final {
   CacheSalt salt;
 };
 
+// A prompt-end checkpoint: the state at the prompt's exact length (running
+// format) and the open page's rows, at the deepest matched full block. Each
+// slot is self-contained; the cache keeps a few (Cache::endTails_).
+struct EndTail final {
+  uint64_t tipBlock = 0;
+  uint32_t tokens = 0;
+  // The prompt's tokens past the tip, 1..32; they key the exact prompt.
+  std::vector<uint32_t> tail;
+  // The open page's bytes, as KvPool::readPage gives them; shared with a
+  // lookup so an eviction between lookup and restore cannot take it.
+  std::shared_ptr<const std::vector<std::byte>> page;
+  std::shared_ptr<const CompositeState> state;
+  // A sampled prompt's final-row logits and pre-draw RNG state; null for a
+  // greedy prompt, whose selected anchor is replayed as it is.
+  std::shared_ptr<const EndSample> sample;
+  uint32_t anchor = 0;
+};
+
 struct CacheLookup final {
   uint32_t kvBoundary = 0;
   std::optional<CompositeStateLease> state;
+  // An exact prompt-end checkpoint matched at this chain: its state at
+  // `endBoundary`, its tip block and its first token.
+  uint32_t endBoundary = 0;
+  uint64_t endTip = 0;
+  uint32_t endAnchor = 0;
+  std::shared_ptr<const CompositeState> endState;
+  std::shared_ptr<const EndSample> endSample;
+  std::shared_ptr<const std::vector<std::byte>> endPage;
   // The matched KV ends at a branch point past the state: another branch
   // goes on below the deepest matched block and holds a state there. Zero
   // at a chain end or inside a dead tail, where this request's own deeper
@@ -52,6 +79,8 @@ struct CacheLookup final {
   bool rendersReply = false;
 
   [[nodiscard]] uint32_t resumeBoundary() const noexcept {
+    if (endState)
+      return endBoundary;
     return state ? state->boundary() : 0;
   }
 };
@@ -220,6 +249,13 @@ struct CacheSnapshot final {
   CacheAdoption adoption;
   // A windowed layout's; none for another.
   std::optional<KvWindowSnapshot> window;
+  // The prompt-end checkpoints kept (Cache::publishEndTail), the most
+  // recently used one's length, the bytes they hold (states, pages, samples)
+  // and how many slots.
+  bool endCheckpoint = false;
+  uint32_t endCheckpointTokens = 0;
+  uint64_t endCheckpointBytes = 0;
+  uint32_t endCheckpointSlots = 0;
 };
 
 // Whether an admission of pages was refused. A refusal says no more than
@@ -799,7 +835,34 @@ public:
   // holds it spilled too.
   [[nodiscard]] TokenAdmission restoreRequest(uint64_t requestId,
                                               const CacheLookup &lookup,
-                                              std::array<uint32_t, kv::kPageForms> held = {});
+                                              std::array<uint32_t, kv::kPageForms> held = {},
+                                              uint64_t chainBlock = 0);
+  // Restores the matched chain up to an end checkpoint's tip block, which is
+  // deeper than the replay state's. Its state comes from the checkpoint.
+  [[nodiscard]] TokenAdmission restoreEndRequest(uint64_t requestId,
+                                                 const CacheLookup &lookup,
+                                                 std::array<uint32_t, kv::kPageForms> held = {});
+  // Keeps a prompt-end checkpoint: the state at `tokens`, the open page's
+  // rows and the prompt's anchor token, at the deepest matched block. The
+  // old one goes first, its state's buffers returning to the model's pool.
+  void publishEndTail(uint64_t requestId, std::span<const uint32_t> exactTokens,
+                      uint32_t tokens, uint32_t anchor,
+                      std::shared_ptr<const CompositeState> state,
+                      std::shared_ptr<const EndSample> sample);
+  // Makes room before a capture: evicts the least recently used checkpoint
+  // when the slots are full, so the new state allocates into its budget.
+  void makeEndTailRoom();
+  // Copies the checkpoint's open page into the page ensureTokens() allocated
+  // for it, after restoreEndRequest() and ensureTokens().
+  void applyEndTail(uint64_t requestId, const CacheLookup &lookup);
+  // Drops the checkpoint and the tip block's hold; its state returns to the
+  // model's pool.
+  void dropEndTail();
+  [[nodiscard]] bool hasEndTail() const noexcept { return !endTails_.empty(); }
+  [[nodiscard]] uint32_t endTailCount() const noexcept {
+    return static_cast<uint32_t>(endTails_.size());
+  }
+  [[nodiscard]] uint64_t endTailBytes() const noexcept;
   [[nodiscard]] KvRestoreStatus kvRestoreStatus(uint64_t requestId) const;
 
   // Gives the request pages for its first tokenCount tokens, which the work
@@ -2256,6 +2319,14 @@ private:
   KvCache kv_;
   StateCache states_;
   std::unordered_map<uint64_t, Request> requests_;
+  // The prompt-end checkpoints (EndTail), most recently used first; each
+  // holds its tip block. The count is a constant: one state per warmed
+  // prompt, and the least recently used leaves before the next capture.
+  std::list<EndTail> endTails_;
+  // One slot until the first decode step/restore is per-lane and the slots'
+  // bytes are charged to the budget: four concurrent replays all found their
+  // checkpoints, but three serialized behind a ~24 ms first step.
+  static constexpr size_t kEndTailSlots = 1;
   // The chains requests waiting to start restore (setWantedChains).
   RestoredChains wanted_;
   // Window parts being read into lanes' unit pages (UnitRead).

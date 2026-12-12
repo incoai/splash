@@ -269,6 +269,17 @@ imageSpansValidationError(std::span<const ImageSpan> spans, size_t promptTokens,
   return std::nullopt;
 }
 
+// A prompt-end checkpoint's sampled first token: the final prompt row's
+// logits and the RNG state before the anchor draw (the request's seed and
+// rngCounter). A replay with the same seed draws the cold run's token; a new
+// seed draws from the same distribution.
+struct EndSample final {
+  std::vector<float> logits;
+  uint64_t seed = 0;
+  uint64_t rngCounter = 0;
+  [[nodiscard]] uint64_t bytes() const noexcept { return logits.size() * sizeof(float); }
+};
+
 // Immutable target-recurrent plus draft-context state.  Concrete model
 // implementations own its buffers; the engine only pins and accounts it.
 class CompositeState {
@@ -279,6 +290,9 @@ public:
   // model's pool, and idle-state reclaim frees them.
   [[nodiscard]] virtual uint64_t bytes() const noexcept = 0;
   [[nodiscard]] virtual uint64_t residentBytes() const noexcept { return bytes(); }
+  // A prompt-end checkpoint's state carries the draft rings themselves, so a
+  // restore skips the in-command rebuild a cached window needs.
+  [[nodiscard]] virtual bool carriesDraftRings() const noexcept { return false; }
   // Whether the disk tier can take this state's write at all: a RAM copy of
   // a model with a state tier.
   [[nodiscard]] virtual bool writable() const noexcept { return false; }
@@ -1017,6 +1031,25 @@ public:
   // buffers. Null when the governor refuses; the caller may release a cached
   // state and retry.
   [[nodiscard]] virtual std::shared_ptr<const CompositeState> snapshot(uint64_t requestId) = 0;
+  // A copy of the lane's state at its exact committed length, in the running
+  // format, for a prompt-end checkpoint. It need not be page-aligned, which
+  // the cached snapshot form requires. Null when the model cannot take one or
+  // the governor refuses it.
+  [[nodiscard]] virtual std::shared_ptr<const CompositeState> snapshotEnd(uint64_t) { return nullptr; }
+  // The final prompt row's logits and the pre-draw RNG state, for a sampled
+  // request's prompt-end checkpoint. Null for a greedy request, which keeps
+  // its selected anchor instead.
+  [[nodiscard]] virtual std::shared_ptr<const EndSample> snapshotEndSample(uint64_t) { return nullptr; }
+  // Samples the first token of a request restored at its prompt end from the
+  // checkpoint's logits and RNG state: the same seed reproduces the cold
+  // run's draw, a new seed draws from the same distribution. Null when the
+  // model cannot run the selection.
+  [[nodiscard]] virtual std::optional<uint32_t> sampleEndAnchor(uint64_t, const EndSample &) {
+    return std::nullopt;
+  }
+  // A request restored at its prompt end: its prompt is complete and the
+  // token the prompt selected waits for its first decode cycle.
+  virtual void restoreEndToken(uint64_t, uint32_t) {}
   // The bytes a prefill's staging of `pages` pages of history would
   // allocate now (reserveSpilledReads(requestId, {Prefill, pages})): zero
   // when the staging holds them or the model reads no spilled K/V, and by

@@ -388,6 +388,24 @@ CacheLookup Cache::lookup(std::span<const uint32_t> prompt,
       kv_.touch(*resident);
     result.kvBoundary = static_cast<uint32_t>(blocks.size() * KvCache::pageTokens);
     result.state = states_.acquireDeepest(blocks);
+    // The end checkpoint carries its own state and pins its tip block; the
+    // page-aligned replay state is only a chain lease and is evictable, so
+    // its absence must not hide the checkpoint.
+    for (auto slot = endTails_.begin(); slot != endTails_.end(); ++slot) {
+      if (slot->tipBlock != blocks.back() || slot->tokens != prompt.size() ||
+          !kv_.contains(slot->tipBlock) ||
+          !std::equal(slot->tail.begin(), slot->tail.end(), prompt.end() - slot->tail.size()))
+        continue;
+      if (slot != endTails_.begin())
+        endTails_.splice(endTails_.begin(), endTails_, slot);
+      result.endBoundary = endTails_.front().tokens;
+      result.endTip = endTails_.front().tipBlock;
+      result.endAnchor = endTails_.front().anchor;
+      result.endState = endTails_.front().state;
+      result.endSample = endTails_.front().sample;
+      result.endPage = endTails_.front().page;
+      break;
+    }
     if (result.kvBoundary > result.resumeBoundary() && kv_.stateBelow(blocks.back()))
       result.junctionBoundary = result.kvBoundary;
   }
@@ -562,6 +580,83 @@ uint64_t Cache::blockAt(uint64_t requestId, uint32_t boundary) const {
     throw std::out_of_range("state boundary KV block is not published");
   }
   return active.cachedBlocks[index];
+}
+
+TokenAdmission Cache::restoreEndRequest(uint64_t requestId, const CacheLookup &lookup,
+                                         std::array<uint32_t, kv::kPageForms> held) {
+  return restoreRequest(requestId, lookup, held, lookup.endTip);
+}
+
+void Cache::publishEndTail(uint64_t requestId, std::span<const uint32_t> exactTokens,
+                           uint32_t tokens, uint32_t anchor,
+                           std::shared_ptr<const CompositeState> state,
+                           std::shared_ptr<const EndSample> sample) {
+  if (!state || !tokens || tokens > exactTokens.size())
+    return;
+  Request &active = request(requestId);
+  const uint32_t tipBlocks = (tokens - 1) / KvCache::pageTokens;
+  if (!tipBlocks || tipBlocks > active.cachedBlocks.size() || tipBlocks >= active.pages.size())
+    return;
+  const uint64_t tip = active.cachedBlocks[tipBlocks - 1];
+  const uint32_t page = active.pages[tipBlocks];
+  if (!kv_.contains(tip) || page == KvCache::noPage || pool_.form(page) != kv::PageForm::Full)
+    return;
+  const uint32_t begin = tipBlocks * KvCache::pageTokens;
+  auto bytes = std::make_shared<std::vector<std::byte>>(pool_.bytesPerPage(kv::PageForm::Full));
+  pool_.readPage(page, *bytes);
+  std::shared_ptr<const std::vector<std::byte>> pageBytes = std::move(bytes);
+  // The same exact prompt replaces its slot; a full cache evicts its least
+  // recently used one first (makeEndTailRoom usually did, before the
+  // capture, so the new state allocated into the freed budget).
+  for (auto slot = endTails_.begin(); slot != endTails_.end(); ++slot) {
+    if (slot->tipBlock == tip && slot->tokens == tokens &&
+        std::equal(slot->tail.begin(), slot->tail.end(), exactTokens.begin() + begin)) {
+      kv_.releaseActive(slot->tipBlock);
+      endTails_.erase(slot);
+      break;
+    }
+  }
+  endTails_.push_front(EndTail{tip, tokens,
+                               {exactTokens.begin() + begin, exactTokens.begin() + tokens},
+                               std::move(pageBytes), std::move(state), std::move(sample), anchor});
+  kv_.retainActive(tip);
+  while (endTails_.size() > kEndTailSlots) {
+    kv_.releaseActive(endTails_.back().tipBlock);
+    endTails_.pop_back();
+  }
+}
+
+void Cache::applyEndTail(uint64_t requestId, const CacheLookup &lookup) {
+  if (!lookup.endPage)
+    throw std::logic_error("an end checkpoint's open page has no checkpoint");
+  Request &active = request(requestId);
+  const uint32_t tipBlocks = (lookup.endBoundary - 1) / KvCache::pageTokens;
+  if (tipBlocks >= active.pages.size() || active.pages[tipBlocks] == KvCache::noPage)
+    throw std::logic_error("an end checkpoint has no open page");
+  pool_.writePage(active.pages[tipBlocks], *lookup.endPage);
+}
+
+void Cache::makeEndTailRoom() {
+  while (endTails_.size() >= kEndTailSlots) {
+    kv_.releaseActive(endTails_.back().tipBlock);
+    endTails_.pop_back();
+  }
+}
+
+void Cache::dropEndTail() {
+  for (const EndTail &slot : endTails_)
+    kv_.releaseActive(slot.tipBlock);
+  endTails_.clear();
+}
+
+uint64_t Cache::endTailBytes() const noexcept {
+  uint64_t bytes = 0;
+  for (const EndTail &slot : endTails_) {
+    bytes += slot.page ? slot.page->size() : 0;
+    bytes += slot.state ? slot.state->bytes() : 0;
+    bytes += slot.sample ? slot.sample->bytes() : 0;
+  }
+  return bytes;
 }
 
 bool Cache::reuseCompositeState(uint64_t kvBlock, bool checkpoint) {
@@ -3883,14 +3978,17 @@ void Cache::checkInvariants() const {
 // states promoted back into RAM.
 
 TokenAdmission Cache::restoreRequest(uint64_t requestId, const CacheLookup &lookup,
-                                     std::array<uint32_t, kv::kPageForms> held) {
+                                     std::array<uint32_t, kv::kPageForms> held,
+                                     uint64_t chainBlock) {
   Request &active = request(requestId);
   if (!active.pages.empty() || !active.cachedBlocks.empty()) {
     throw std::logic_error("restore target already owns KV pages");
   }
-  if (!lookup.state)
+  if (!lookup.state && !chainBlock)
     return {};
-  KvCache::Chain chain = kv_.chain(lookup.state->kvBlock());
+  // An end checkpoint restores to its tip block, deeper than the replay
+  // state's, and needs no state lease of its own.
+  KvCache::Chain chain = kv_.chain(chainBlock ? chainBlock : lookup.state->kvBlock());
   const bool spills = active.mode == KvMode::Spill;
   const uint32_t densePages = spill_ ? spill_->densePages : 0;
   // Resident blocks are a rooted prefix of the chain. A disk-only block
@@ -5237,7 +5335,11 @@ CacheSnapshot Cache::snapshot() const {
           extentCompactMaxMilliseconds_,
           persistent_,
           adoption_,
-          window};
+          window,
+          !endTails_.empty(),
+          endTails_.empty() ? 0 : endTails_.front().tokens,
+          endTailBytes(),
+          endTailCount()};
 }
 
 Cache::Request &Cache::request(uint64_t requestId) {

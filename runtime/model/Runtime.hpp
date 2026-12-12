@@ -59,6 +59,13 @@ public:
   finishReply(uint64_t requestId, const std::function<void(uint64_t)> &fund) override;
   [[nodiscard]] std::shared_ptr<const CompositeState>
   snapshot(uint64_t requestId) override;
+  [[nodiscard]] std::shared_ptr<const CompositeState>
+  snapshotEnd(uint64_t requestId) override;
+  [[nodiscard]] std::shared_ptr<const EndSample>
+  snapshotEndSample(uint64_t requestId) override;
+  [[nodiscard]] std::optional<uint32_t>
+  sampleEndAnchor(uint64_t requestId, const EndSample &sample) override;
+  void restoreEndToken(uint64_t requestId, uint32_t anchor) override;
   [[nodiscard]] bool canSnapshotToDisk() const noexcept override;
   [[nodiscard]] std::unique_ptr<StateOffload>
   snapshotToDisk(uint64_t requestId, std::function<void()> completion) override;

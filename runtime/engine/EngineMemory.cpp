@@ -352,7 +352,9 @@ bool Engine::fitsResidentAlone(const Request &active) const {
 }
 
 uint64_t Engine::chainEnd(const CacheLookup &lookup) noexcept {
-  return lookup.state ? lookup.state->kvBlock() : 0;
+  if (lookup.state)
+    return lookup.state->kvBlock();
+  return lookup.endState ? lookup.endTip : 0;
 }
 
 uint64_t Engine::chainEnd(const Request &active) const {
