@@ -33,8 +33,11 @@
 //   and a malformed list or one without a stop or marker token is refused.
 //   Neither list moves the persistent cache's namespace, and a restore point
 //   written under the full head restores under the list, and the reverse.
+// - A prompt's last row, which its chunk's last layer computes alone, has
+//   the logits of the row computed with every row of its chunk, under the
+//   vocabulary's head and under an output keep-list's (runLastRows).
 //
-//   gemma4-decode METALLIB [mtp|keep]
+//   gemma4-decode METALLIB [mtp|keep|rows]
 
 #include "TestCheckpoint.hpp"
 #include "engine/MemoryGovernor.hpp"
@@ -418,6 +421,34 @@ public:
 
   Decoded decode(model::Runtime &executor, const Request &request, Rows rows, uint32_t answer = kAnswer) {
     return decode(executor, std::vector<Request>{request}, rows, answer).front();
+  }
+
+  // The logits of a cold prompt's last row, the prompt prefilled in one
+  // command or, `split`, in two, the second its last token alone: a chunk of
+  // a row a sequence, whose every row the last layer computes
+  // (QwenTarget::planOutputRows).
+  std::vector<float> promptLogits(model::Runtime &executor, const std::vector<uint32_t> &prompt, bool split) {
+    EngineRequest request;
+    request.id = ++id_;
+    request.prompt = prompt;
+    request.maxNewTokens = 1;
+    request.flags = RequestIgnoreEndOfSequence;
+    executor.beginColdRequest(request.modelView(), 0);
+    std::vector<uint32_t> table(lanePages_);
+    std::iota(table.begin(), table.end(), 0);
+    const auto count = static_cast<uint32_t>(prompt.size());
+    for (uint32_t from = 0, rows = split ? count - 1 : count; from < count; from += rows, rows = count - from) {
+      BatchPlan prefill{
+          .kind = WorkKind::Prefill, .items = {{request.id, rows, from}}, .decodeStage = DecodeStage::Regular};
+      ModelBatchItem item = windowed(ModelBatchItem{request.id, from, rows, table, 1});
+      item.inputTokens = std::span(prompt).subspan(from, rows);
+      const std::vector<ModelStepResult> prefilled = executor.prefill(prefill, std::span(&item, 1));
+      require(prefilled.size() == 1 && prefilled[0].failure.empty(), "a prompt's prefill failed");
+    }
+    const std::span<const float> logits = model::RuntimeInstrumentation::lastLogits(executor, 0);
+    std::vector<float> row(logits.begin(), logits.begin() + layout_.vocabularySize);
+    executor.end(request.id);
+    return row;
   }
 
 private:
@@ -1351,6 +1382,97 @@ int runOutputKeep(const char *metallib) {
   return failures;
 }
 
+// A prompt chunk's last layer computes its last row alone
+// (QwenTarget::planOutputRows): the row's logits are those of the same row
+// computed with every row of its chunk, a chunk of that row alone after a
+// command of the rows before it, under the vocabulary's head and under an
+// output keep-list's; a prompt before, across and past the sliding window.
+// The one-row chunk's layers round otherwise than the prompt's (their plans
+// are a row's): the two part by up to 0.21 of a logit (M3 Pro; a build that
+// plans no output rows parts by the same), where another row's logits lie
+// whole logits away. Each line holds the logits' hashes, which a build that
+// plans no output rows prints the same.
+constexpr float kSplitRounding = 1.0F;
+
+int runLastRows(const char *metallib) {
+  int failures = 0;
+  const std::filesystem::path path =
+      std::filesystem::temp_directory_path() / ("gemma4-decode-test-" + std::to_string(getpid()) + "-rows-list.txt");
+  Harness full(metallib);
+  const uint32_t vocabulary = full.vocabulary();
+  // Three tokens of four, and the ones every list holds.
+  std::set<uint32_t> kept(full.layoutOf().stopTokens.tokens().begin(), full.layoutOf().stopTokens.tokens().end());
+  for (const uint32_t token : model::Gemma4Layout::kOutputKeepTokens)
+    if (token < vocabulary) kept.insert(token);
+  for (uint32_t token = 0; token < vocabulary; ++token)
+    if (token % 4 != 3) kept.insert(token);
+  {
+    std::ofstream file(path);
+    file << "# splash-keep-list v1 vocab=" << vocabulary << '\n';
+    for (const uint32_t token : kept) file << token << '\n';
+  }
+  Harness listed(metallib, {}, false, "-rows-keep", {}, path);
+  const auto hash = [](const std::vector<float> &row) {
+    uint64_t value = 1469598103934665603ULL;
+    for (const float logit : row)
+      for (uint32_t bits = std::bit_cast<uint32_t>(logit), byte = 0; byte < 4; ++byte)
+        value = (value ^ (bits >> (8 * byte) & 255U)) * 1099511628211ULL;
+    return static_cast<unsigned long long>(value);
+  };
+  const float infinity = std::numeric_limits<float>::infinity();
+  for (const uint32_t count : {48u, 300u, kWindow - 40, kWindow + 376}) {
+    const std::vector<uint32_t> prompt = novel(count, vocabulary, 41 + count);
+    std::vector<float> head;
+    for (Harness *harness : {&full, &listed}) {
+      const bool list = harness == &listed;
+      const std::unique_ptr<model::Runtime> own = harness->runtime();
+      const std::vector<float> whole = harness->promptLogits(*own, prompt, false);
+      const std::vector<float> again = harness->promptLogits(*own, prompt, false);
+      const std::vector<float> split = harness->promptLogits(*own, prompt, true);
+      // The largest distance of the split's finite logits, the tokens off
+      // the list that hold a logit, and how far the list's are from the
+      // vocabulary head's.
+      // and from the row before's, the logits of the prompt without its last
+      // token.
+      const std::vector<float> before =
+          harness->promptLogits(*own, std::vector<uint32_t>(prompt.begin(), prompt.end() - 1), false);
+      float apart = 0.0F, heads = 0.0F, other = 0.0F;
+      uint32_t finiteOff = 0;
+      for (uint32_t token = 0; token < vocabulary; ++token) {
+        if (list && !kept.contains(token)) {
+          finiteOff += whole[token] != -infinity || split[token] != -infinity;
+          continue;
+        }
+        apart = std::max(apart, std::abs(whole[token] - split[token]));
+        other = std::max(other, std::abs(whole[token] - before[token]));
+        if (list) heads = std::max(heads, std::abs(whole[token] - head[token]));
+      }
+      const auto best = [](const std::vector<float> &row) { return std::ranges::max_element(row) - row.begin(); };
+      std::printf("last rows %-10s prompt=%-4u whole=%016llx again=%016llx split=%016llx apart=%g token=%td/%td "
+                  "the row before=%g off the list=%u from the full head=%g\n",
+                  list ? "keep-list" : "full head", count, hash(whole), hash(again), hash(split), apart, best(whole),
+                  best(split), other, finiteOff, heads);
+      if (whole != again) {
+        std::printf("FAILED: last rows: a prompt of %u tokens prefilled twice gives other logits\n", count);
+        ++failures;
+      }
+      if (!(apart <= kSplitRounding && other > kSplitRounding)) {
+        std::printf("FAILED: last rows: a prompt of %u tokens' last row computed alone is not the row computed with "
+                    "every row of its chunk (%s)\n",
+                    count, list ? "keep-list" : "full head");
+        ++failures;
+      }
+      if (finiteOff || heads > 1e-3F) {
+        std::printf("FAILED: last rows: a list's logits are not the full head's on it and -infinity off it\n");
+        ++failures;
+      }
+      if (!list) head = whole;
+    }
+  }
+  std::filesystem::remove(path);
+  return failures;
+}
+
 int run(const char *metallib) {
   Harness harness(metallib);
   const uint32_t vocabulary = harness.vocabulary();
@@ -1606,15 +1728,17 @@ int main(int argc, char **argv) {
   @autoreleasepool {
     try {
       const std::string_view only = argc == 3 ? argv[2] : "";
-      if (argc != 2 && only != "mtp" && only != "keep") {
-        std::cerr << "usage: gemma4-decode METALLIB [mtp|keep]\n";
+      if (argc != 2 && only != "mtp" && only != "keep" && only != "rows") {
+        std::cerr << "usage: gemma4-decode METALLIB [mtp|keep|rows]\n";
         return 2;
       }
-      const int mtp = only == "keep" ? 0 : runMtp(argv[1]);
-      if (only != "keep") std::printf("gemma4-decode MTP: %d failures\n", mtp);
-      const int keep = only == "mtp" ? 0 : runOutputKeep(argv[1]);
-      if (only != "mtp") std::printf("gemma4-decode output keep-list: %d failures\n", keep);
-      return (argc == 3 ? 0 : run(argv[1])) || mtp || keep ? 1 : 0;
+      const int mtp = argc == 2 || only == "mtp" ? runMtp(argv[1]) : 0;
+      if (argc == 2 || only == "mtp") std::printf("gemma4-decode MTP: %d failures\n", mtp);
+      const int keep = argc == 2 || only == "keep" ? runOutputKeep(argv[1]) : 0;
+      if (argc == 2 || only == "keep") std::printf("gemma4-decode output keep-list: %d failures\n", keep);
+      const int rows = argc == 2 || only == "rows" ? runLastRows(argv[1]) : 0;
+      if (argc == 2 || only == "rows") std::printf("gemma4-decode last rows: %d failures\n", rows);
+      return (argc == 3 ? 0 : run(argv[1])) || mtp || keep || rows ? 1 : 0;
     } catch (const std::exception &error) {
       std::cerr << "gemma4-decode: " << error.what() << '\n';
       return 1;
