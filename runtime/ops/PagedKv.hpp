@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -182,6 +183,16 @@ public:
   // holds alone and that no command reaches yet (KvPool::clearPage).
   // std::logic_error, clearing nothing, for a page of an unallocated extent.
   virtual void clearPages(std::span<const uint32_t> pages) = 0;
+  // The bytes of one page in the order spans() gives them, for a prompt-end
+  // checkpoint's copy: all of `out` from the page, or the page from `in`
+  // (whose size must be the page's). A storage that does not reach its pages
+  // on the host refuses.
+  virtual void readPage(uint32_t, std::span<std::byte>) const {
+    throw std::logic_error("this KV storage cannot read a page's bytes");
+  }
+  virtual void writePage(uint32_t, std::span<const std::byte>) {
+    throw std::logic_error("this KV storage cannot write a page's bytes");
+  }
 };
 
 // Shared cache format and execution limits; model dimensions live in Layout.

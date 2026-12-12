@@ -40,6 +40,9 @@ struct IndexerSequence final {
   uint32_t topBlocks = 0;
   uint32_t maskWords = 0;
   uint32_t scoreStride = 0;
+  // The most blocks of each eight-row tile's selection the bitmap keeps, by
+  // their highest score over the tile's rows (0: every block the rows chose).
+  uint32_t unionCap = 0;
 };
 
 // The blocks a prompt sequence's rows complete, which the pool pools into
@@ -143,9 +146,18 @@ struct BlockIndexer final {
                       metal::MetalBuffer inverseFrequencies, float ropeScale, const IndexerSequence &sequence);
   // A prompt sequence's rows' scores of their complete blocks' pooled keys
   // and, from them, their bitmaps, in batches of the score scratch's
-  // scoreRows rows.
+  // scoreRows rows. Above kShardedSelectBlocks blocks of history, and with
+  // `selectScratch` (rows * selectScratchRowBytes()), each row's radix
+  // selection shards across threadgroups as a verify's does; the bitmaps are
+  // the ones the one-threadgroup select writes.
   static void addSelect(metal::CommandGraph &graph, metal::MetalBuffer queries, metal::MetalBuffer scores,
-                        uint32_t scoreRows, metal::MetalBuffer mask, const IndexerSequence &sequence);
+                        uint32_t scoreRows, metal::MetalBuffer mask, const IndexerSequence &sequence,
+                        metal::MetalBuffer selectScratch = {});
+  // The selection alone, over scores a sequence's rows already hold: each
+  // batch's bitmaps as addSelect writes them, without scoring.
+  static void addRank(metal::CommandGraph &graph, metal::MetalBuffer scores, uint32_t scoreRows,
+                      metal::MetalBuffer mask, const IndexerSequence &sequence,
+                      metal::MetalBuffer selectScratch = {});
   // A verify step's pool: each of its rows that completes a block pools it
   // from its path into its block key (bf16 rows of BLOCK_INDEXER_DIMENSION,
   // a row per row of the step); none goes into the index.
@@ -167,6 +179,15 @@ struct BlockIndexer final {
   [[nodiscard]] static constexpr uint64_t selectScratchRowBytes() noexcept {
     return BLOCK_INDEXER_SELECT_SCRATCH_ROW_BYTES;
   }
+  // The history a prompt must have committed before a prefill chunk's tile
+  // union cap applies (IndexerSequence::unionCap): a shorter prompt keeps
+  // every block its rows selected, where a fixed budget would be a large
+  // share of a short history and a large share of its quality. 32,768 keeps
+  // an 8K or 32K prompt bit for bit and pays from 128K. Below it the trade
+  // was priced twice (2026-12-10): 16,384 bought ~2.7% of a 32K prompt for a
+  // 32K mean KL of 1.6e-2, and 8,192 bought ~2.8% for a 16K KL of 1.9e-2 — a
+  // 32K prompt is not attention-bound enough for any gate to clear 5%.
+  static constexpr uint64_t kUnionCapHistoryTokens = 32768;
   // Whether a lane's anchor, at most `contextTokens` in, can reach sharded
   // selection: the verify rows past it count in no history, so a context of
   // 128K tokens cannot, and a runtime of such a context reserves no
