@@ -1958,28 +1958,87 @@ kernel void draft_verify_rows(device const uint *tree_tokens [[buffer(0)]],
   }
 }
 
-// One shard of a greedy row: its admitted token with the largest selectable
-// logit, the lowest id among ties, per thread in token order and then over
-// the group. A row with no selectable logit keeps the sentinel id.
+// One shard of a greedy row: coalesced 16-byte float4 loads over a contiguous
+// shard slice, skipping row.admits() when unconstrained, while preserving exact
+// lowest-id tie-breaking and NaN/-inf exclusion.
 inline void argmax_shard(TargetRow row, uint shard, device float &partial_value,
                          device uint &partial_index,
                          threadgroup float *group_values,
                          threadgroup uint *group_indices, uint thread_index) {
   constexpr uint Shards = SPLASH_TARGET_SAMPLING_SHARDS;
+  const uint shard_tokens =
+      max(4u, ((row.vocabulary + Shards - 1u) / Shards + 3u) & ~3u);
+  const uint begin = min(shard * shard_tokens, row.vocabulary);
+  const uint end = min(begin + shard_tokens, row.vocabulary);
+  const uint span = end - begin;
+
+  const ulong base_elems = reinterpret_cast<ulong>(row.logits) / sizeof(float);
+  uint head = uint((4u - ((base_elems + begin) & 3u)) & 3u);
+  head = min(head, span);
+  const uint vector_begin = begin + head;
+  const uint vectors = (end - vector_begin) >> 2;
+  const uint tail_begin = vector_begin + (vectors << 2);
+
   float best = -INFINITY;
   uint best_index = 0xffffffffu;
-  for (uint token = shard * 256 + thread_index; token < row.vocabulary;
-       token += Shards * 256) {
-    if (!row.admits(token))
-      continue;
-    float value = row.logits[token];
-    if (unselectable_logit(value))
-      continue;
-    if (value > best || (value == best && token < best_index)) {
+  const bool unconstrained =
+      !row.constrained && !row.exclude_stop;
+
+  if (thread_index < head) {
+    const uint token = begin + thread_index;
+    const float value = row.logits[token];
+    if (!unselectable_logit(value) && (unconstrained || row.admits(token))) {
       best = value;
       best_index = token;
     }
   }
+
+  device const float4 *vector_logits =
+      reinterpret_cast<device const float4 *>(row.logits + vector_begin);
+  if (unconstrained) {
+    for (uint v = thread_index; v < vectors; v += 256u) {
+      const float4 vec = vector_logits[v];
+      const uint base_tok = vector_begin + (v << 2);
+      for (uint k = 0; k < 4u; ++k) {
+        const float value = vec[k];
+        if (unselectable_logit(value))
+          continue;
+        const uint token = base_tok + k;
+        if (value > best || (value == best && token < best_index)) {
+          best = value;
+          best_index = token;
+        }
+      }
+    }
+  } else {
+    for (uint v = thread_index; v < vectors; v += 256u) {
+      const float4 vec = vector_logits[v];
+      const uint base_tok = vector_begin + (v << 2);
+      for (uint k = 0; k < 4u; ++k) {
+        const uint token = base_tok + k;
+        if (!row.admits(token))
+          continue;
+        const float value = vec[k];
+        if (unselectable_logit(value))
+          continue;
+        if (value > best || (value == best && token < best_index)) {
+          best = value;
+          best_index = token;
+        }
+      }
+    }
+  }
+
+  if (thread_index < end - tail_begin) {
+    const uint token = tail_begin + thread_index;
+    const float value = row.logits[token];
+    if (!unselectable_logit(value) && (unconstrained || row.admits(token)) &&
+        (value > best || (value == best && token < best_index))) {
+      best = value;
+      best_index = token;
+    }
+  }
+
   uint lane = thread_index & 31;
   uint simd_group = thread_index >> 5;
   float simd_best = simd_max(best);
