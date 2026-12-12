@@ -31,7 +31,7 @@
 //   tiles on the column tile and the plan's partitions: the numbers behind MoeCalibration's law.
 //   gguf-moe-benchmark <metallib> int8 [35b|flash-next|flint] [rounds] [gate/up format] [down format] [shared format]
 // - prefill chunks of 64 to 2048 rows routed at random, on the staged expert passes and on the int8 passes
-//   (MoeConfig::int8Passes, MLX affine 4- and 5-bit formats, af4g64 throughout by default), with the routes per
+//   (MoeConfig::int8Passes, the formats quant_moe_int8_format takes, af4g64 throughout by default), with the routes per
 //   expert, the rows each routed expert takes on average and the passes the plan picks.
 //   gguf-moe-benchmark <metallib> repack [rounds]
 // - the repack of streamed experts into their slots (moe_expert_load) at 1, 2, 4, 8 and 32 jobs, and of a tensor of

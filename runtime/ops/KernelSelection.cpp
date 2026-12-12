@@ -507,10 +507,10 @@ bool moeInt8Experts(const MoeShape &shape, std::span<const BlockMoeWeights *cons
 // 1.004 twice), 0.3-5.7% shorter on the M5 Pro; from 6 on shorter in every
 // run, by 0.7-3.0% on the M5 Max and 1.5-8.2% on the M5 Pro at 6 to 12, 4-6%
 // at 16 and 15-21% at the 35B's 2,048 rows (64). On 8-bit experts (40-core M5
-// Max, gguf-moe-benchmark int8), full 2,048-row chunks take 7.3-9.7% less time
-// on af8g64, af8g128 and mixed af8g64/af8g128 (3.5-4.2% on Q8_0). So the 35B
-// and the 122B (8 of 256) take them from 192 rows, Flint (6 of 256) from 256
-// and Flash-Next (10 of 512) from 308.
+// Max, gguf-moe-benchmark int8), full 2,048-row chunks take 9.0-13.3% less time
+// on af8g64, af8g128 and mixed af8g64/af8g128 (Q8_0: 5.4% on the 35B, 0.95-1.01
+// of the staged time on Flash-Next). So the 35B and the 122B (8 of 256) take them
+// from 192 rows, Flint (6 of 256) from 256 and Flash-Next (10 of 512) from 308.
 MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Activations, StepKind step,
                     const MoeShape &shape, uint32_t routerFormat, uint32_t rows) noexcept {
   const uint64_t routes = uint64_t{rows} * shape.expertsPerToken;

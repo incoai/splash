@@ -882,11 +882,11 @@ The rules:
    [int8-activation tile](#int8-activation-prefill) runs its experts on int8
    passes too where every block's experts are resident, its routing is one
    the passes compile (one or two shared slices, SiLU) and each projection's
-   routed and shared experts share af4g64 or af5g64 (`ops::moeInt8Experts`;
-   not Q8_0, which the tile takes for dense projections alone), once its
+   routed and shared experts are each in a format the int8 tile takes
+   (`ops::moeInt8Experts`, `quant_moe_int8_format`, routed and shared independently), once its
    routes average six or more an expert
    (`ops::selectMoe`, `MoeConfig::int8Passes`): from 192 rows on
-   Qwen3.6-35B-A3B and Qwen3.5-122B-A10B, 256 on Flint's shape and 308 on
+   Qwen3.6-35B-A3B, Qwen4-35B-A3B and Qwen3.5-122B-A10B, 256 on Flint's shape and 308 on
    Qwen3.8-Flash-Next's. Smaller chunks and every decode step (rule 1) keep
    the staged passes.
 5. *Attention.* The kernels follow how a layout reads its pages
@@ -1561,8 +1561,9 @@ the chunk's MoE input rows once,
 `moe_gather_int8` copies each route's codes and scales into the grouping's tiles, and
 `moe_expert_int8_<gate|up|down>[_s2]` (`kernels/shared/moe_int8.metal`) run the tile over them,
 each pass specialized on its routed and shared formats through function constants `kMoeFormat0` and
-`kMoeFormat1` (`passFormats<2>`, as `moe_gguf.metal` does, with each format's tile out of line to
-keep mixed-format register footprints separate), each tile's expert reached as the staged passes
+`kMoeFormat1` (`passFormats<2>`, as `moe_gguf.metal` does, each format's tile inlined: out of
+line, the 35B's `af8g64` passes kept about half their 2,048-row gain, 0.932 of the staged time
+against 0.872 inlined on a 40-core M5 Max), each tile's expert reached as the staged passes
 reach it, with the SwiGLU intermediate rounded by the same rule before down. A chunk takes these
 passes once its routes average six or more an expert
 (`ops::selectMoe`, `kInt8PassRoutesPerExpert`): from 192 rows on Qwen3.6-35B-A3B, Qwen4-35B-A3B and
@@ -1572,17 +1573,18 @@ the int8 tile runs both 16-row fragments of an expert's tile whatever its live r
 `af4g64` is shorter in every run (`gguf-moe-benchmark int8` on a 32-core M5 Max and a 20-core M5
 Pro, measured on Apple10 alone). On 8-bit experts (40-core M5 Max, `gguf-moe-benchmark int8`),
 higher weight-bandwidth share shifts the break-even upward on small chunks (`6-12` routes/expert on
-`35b` and `flint` sit within 1-4% of staged; `flash-next` `af8g64` already wins from 6.25
-routes/expert), while full 2,048-row chunks run consistently faster: 7.7% less time on `35b`
-`af8g64`, 7.3% on mixed `af8g64`/`af8g128` (0.6% from uniform `af8g64`), 8.3% on `af8g128`, 4.2% on
-`Q8_0`, 8.5% on `flash-next` `af8g64` (3.5% on `Q8_0`), and 9.7% on `flint` `af8g64` (6.9% on mixed
-`af8g64`/`af8g128`). Decode steps, smaller chunks, streamed experts and other formats keep the
-staged passes, and Apple9 runs none of the int8 tiles. On the 35B MLX 4-bit the passes take a
+`35b` and `flint` sit within 2% of staged, `Q8_0` above at 1.03; `flash-next` `af8g64` already
+wins from 6.25 routes/expert), while full 2,048-row chunks take 12.7% less time on `35b`
+`af8g64`, 12.7% on mixed `af8g64`/`af8g128` (0.2% from uniform `af8g64`), 13.3% on `af8g128`, 5.4%
+on `Q8_0`, 9.0% on `flash-next` `af8g64` and 10.8% on `flint` `af8g64` (10.6% on mixed
+`af8g64`/`af8g128`); `flash-next` `Q8_0` measured 0.95-1.01 of the staged time over six runs.
+Decode steps, smaller chunks, streamed experts and other formats keep the staged passes, and Apple9
+runs none of the int8 tiles. On the 35B MLX 4-bit the passes take a
 2,048-row chunk 9% less time on a 32-core M5 Max and 11% on a 20-core M5 Pro, 32K tokens of context
 5% and 8%. On a Qwen4-35B-A3B 8-bit MLX checkpoint (`af8g64` routed, `af8g128` shared and GDN
 projections, 40-core M5 Max, `--activations auto` against `bf16`), 2,048-row warmup prefill GPU time
-drops 9.9% (1.11x) and 128K cold prefill drops 9-13% (1.10-1.15x), with 98.96% top-1 agreement over
-96 prefixes (KL median 2.2e-6, mean 7.5e-3, next-token NLL change -8.2e-3). With `--activations bf16` every chunk's experts run the staged passes, bit for bit. Against 1.7.0, whose dense
+drops 11.2% (1.13x) and 128K cold prefill drops 8-10% (1.09-1.11x), with 98.96% top-1 agreement
+over 96 prefixes (KL median 2.2e-6, mean 7.5e-3, next-token NLL change -8.2e-3). With `--activations bf16` every chunk's experts run the staged passes, bit for bit. Against 1.7.0, whose dense
 projections already round, the next-token KL over 96 prefixes of six greedy transcripts is 1.3e-3
 (the same prefixes scored four at a time: 6.9e-4), the most likely token unchanged at every prefix;
 at 2K and 32K tokens of real text it is about that of a cache hit against a cold prefill (1.7e-2
