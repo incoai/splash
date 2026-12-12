@@ -16,6 +16,10 @@
 //   lanes in one step as each alone.
 // - A prompt that repeats itself has its lookup proposals accepted: fewer
 //   cycles than tokens.
+// - A proposal head's chains (RuntimeInstrumentation::proposeHead, standing
+//   in for Gemma 4's MTP head) are verified where no lookup chain matches:
+//   right, partly wrong or all wrong, the tokens are the plain decode's, and
+//   right ones are accepted.
 // - A start measures the step costs of such a model as of any other
 //   (Runtime::warmupDecodeBatch).
 // - A reply captures its states in decode, and a follow-up that renders it
@@ -513,6 +517,43 @@ int run(const char *metallib) {
     const std::vector<Decoded> pair = harness.decode(*plain, {cases[3].request, cases[1].request}, Rows::Chosen);
     same("two lanes, repeated", "chosen", cases[3].request, anchors[3], pair[0]);
     same("two lanes, novel", "chosen", cases[1].request, anchors[1], pair[1]);
+  }
+  // A proposal head's chains (RuntimeInstrumentation::proposeHead) on prompts
+  // that do not repeat, where few lookup chains match: whether a head
+  // proposes the plain decode's next tokens, a wrong second one, or none of
+  // them, the lanes decode the plain decode's tokens, and the right head's
+  // are accepted, past what lookup chains alone get accepted.
+  for (const size_t index : {size_t{0}, size_t{2}}) {
+    const Case &each = cases[index];
+    const Decoded &expected = anchors[index];
+    const Decoded lookups = harness.decode(*plain, each.request, Rows::Chosen);
+    // The plain decode's tokens after the anchor, while the lane's tokens are
+    // the plain decode's so far, with token `wrong` of them (from 0) another.
+    const auto head = [&](uint32_t wrong) {
+      return [&, wrong](std::span<const uint32_t> tokens, uint32_t anchor) {
+        const size_t at = tokens.size() - each.request.prompt.size();
+        std::vector<uint32_t> chain;
+        if (at >= expected.tokens.size() || expected.tokens[at] != anchor) return chain;
+        for (size_t next = at + 1; next < expected.tokens.size() && chain.size() < 3; ++next)
+          chain.push_back(chain.size() == wrong ? (expected.tokens[next] + 1) % vocabulary : expected.tokens[next]);
+        return chain;
+      };
+    };
+    const std::unique_ptr<model::Runtime> headed = harness.runtime();
+    model::RuntimeInstrumentation::proposeHead(*headed, head(3));
+    const Decoded right = harness.decode(*headed, each.request, Rows::Chosen);
+    same(each.name, "head", each.request, expected, right);
+    model::RuntimeInstrumentation::proposeHead(*headed, head(1));
+    const Decoded second = harness.decode(*headed, each.request, Rows::Chosen);
+    same(each.name, "head 2nd", each.request, expected, second);
+    model::RuntimeInstrumentation::proposeHead(*headed, head(0));
+    const Decoded wrong = harness.decode(*headed, each.request, Rows::Chosen);
+    same(each.name, "head bad", each.request, expected, wrong);
+    if (!(right.accepted > lookups.accepted && right.cycles < lookups.cycles)) {
+      std::printf("FAILED: %s: no head proposal was accepted (%u cycles, %u accepted; lookups alone %u, %u)\n",
+                  each.name, right.cycles, right.accepted, lookups.cycles, lookups.accepted);
+      ++failures;
+    }
   }
   // A start's warmups measure a draftless lane's step costs, and its cycles
   // then take the rows those costs choose.

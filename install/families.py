@@ -106,10 +106,10 @@ class ModelFamily:
     former_drafts: tuple[str, ...] = ()
     # Whether the family's models also run without a draft, in plain steps
     # (a lane's anchor and its lookup proposals), when none is given: Gemma
-    # 4's, for which no DFlash2 draft exists. An assembly of one records its
-    # draft source as None and holds no draft/ (the engine's
-    # ModelDescriptor::draftOptional). Another family's models are refused
-    # without a draft.
+    # 4's, for which no DFlash2
+    # draft exists. An assembly of one records its draft source as None and
+    # holds no draft/ (the engine's ModelDescriptor::draftOptional). Another
+    # family's models are refused without a draft.
     draft_optional: bool = False
 
 

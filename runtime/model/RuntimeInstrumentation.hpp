@@ -7,6 +7,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <utility>
@@ -106,6 +107,14 @@ public:
   // greedy lane's most likely candidates. Its verify selects by its own
   // policy and uniforms. For checking what a cycle's own draft decides.
   static void redrawTree(Runtime &runtime, uint64_t requestId, float temperature, uint64_t noise);
+  // Every later decode cycle of a model loaded without a draft takes each
+  // lane's head chain from `head`, given the lane's tokens before its
+  // pending one and that token: the tokens it proposes past the pending one,
+  // in place of a proposal head's (Runtime::Impl::proposeHead); none gives
+  // the lanes no head chain. For checking that a head's proposals are laid,
+  // verified and accepted only where they are the target's own selections.
+  static void proposeHead(Runtime &runtime,
+                          std::function<std::vector<uint32_t>(std::span<const uint32_t>, uint32_t)> head);
   // Whether a streamed-expert target's later cycles each plan a draft's
   // block a lane within its store's round, at their floor, whatever class
   // their floor passes the lanes' last chances into (CostLine::choose): for

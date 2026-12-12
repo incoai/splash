@@ -450,6 +450,11 @@ struct Runtime::Impl {
     // the match's length and the chain's tokens, none without.
     uint32_t lookupLength = 0;
     std::vector<uint32_t> lookupChain;
+    // The tokens a proposal head (Gemma 4's MTP head) proposes past its
+    // pending token, which its next cycle verifies where no lookup chain
+    // matches (proposeHead), and drops whatever it proposes. None comes from
+    // a head yet: RuntimeInstrumentation::proposeHead stands in for one.
+    std::vector<uint32_t> headChain;
     // The estimates of the rows draft steps made or joined past its anchor
     // of its latest tree in which the draft made a child of the anchor, best
     // first (keepChances), for the choice of a cycle's rows (laneCurve):
@@ -782,6 +787,10 @@ struct Runtime::Impl {
   // The temperature and noise a request's next cycle draws its tree at, by
   // request (RuntimeInstrumentation::redrawTree).
   std::unordered_map<uint64_t, std::pair<float, uint64_t>> treeDraws;
+  // The proposal head that stands in for a model's own, which sets each
+  // lane's head chain from its tokens and pending token as its cycle
+  // proposes (RuntimeInstrumentation::proposeHead).
+  std::function<std::vector<uint32_t>(std::span<const uint32_t>, uint32_t)> syntheticHead;
 #endif
   explicit Impl(RuntimeContext value)
       : backend(value.backend),
@@ -2931,13 +2940,42 @@ struct Runtime::Impl {
   // and ChainRates) and its chances (VerifyBudget::laneChances). A thinking
   // end at the lane's first row is its proposals, a chain the verify selects
   // whatever its logits. Its host chain is otherwise the tokens its grammar
-  // forces after its anchor, where it forces any, or its lookup chain.
+  // forces after its anchor, where it forces any, or its lookup chain, or,
+  // for a model loaded without a draft, where no lookup chain matches, its
+  // head chain (proposeHead).
   LaneProposals proposeChain(Request &entry, uint32_t lane, const ops::SamplingPolicy &policy, uint32_t depth) {
     entry.lookupChain.clear();
+    std::vector<uint32_t> head = std::exchange(entry.headChain, {});
+#ifdef SPLASH_RUNTIME_INSTRUMENTATION
+    if (syntheticHead)
+      head = syntheticHead(entry.tokens, *entry.pendingToken);
+#endif
     if (const uint32_t forced = policy.thinkingCutoff ? policy.thinkingCutoff->replacedProposals() : 0)
       return proposeForcedChain(lane, policy.thinkingCutoff->end.first(forced), depth);
-    return entry.grammarChain.empty() ? proposeLookup(entry, lane, depth)
-                                      : proposeForcedChain(lane, entry.grammarChain, depth);
+    if (!entry.grammarChain.empty())
+      return proposeForcedChain(lane, entry.grammarChain, depth);
+    LaneProposals lookup = proposeLookup(entry, lane, depth);
+    return lookup.chain || !noDraft || head.empty() ? lookup : proposeHead(lane, head, depth);
+  }
+
+  // A head chain's estimate a token, given the one before it accepted: the
+  // rate Gemma 4 26B-A4B's MTP head was accepted at in mlx-vlm (65-70%).
+  // ponytail: one fixed rate; count the head's outcomes by depth and
+  // sampling, as LookupAcceptance does a lookup chain's, once a real head
+  // proposes.
+  static constexpr float kHeadRate = 0.65F;
+
+  // A lane's head chain, at most `depth` tokens in its chain rows, each
+  // estimated at kHeadRate times the one before it. The verify accepts a
+  // token only where it is the target's own selection, as any host chain's.
+  LaneProposals proposeHead(uint32_t lane, std::span<const uint32_t> tokens, uint32_t depth) {
+    const auto chain = static_cast<uint32_t>(std::min<size_t>({tokens.size(), depth, SPLASH_TREE_CHAIN_TOKENS}));
+    std::copy_n(tokens.begin(), chain,
+                contents<uint32_t>(decodeArena->get(lane, DecodeTensor::ChainTokens), "chain tokens"));
+    LaneProposals proposals{chain, false, {}};
+    for (float chance = kHeadRate; proposals.chances.size() < chain; chance *= kHeadRate)
+      proposals.chances.push_back(chance);
+    return proposals;
   }
 
   // A host chain whose every token the target selects once the path before
@@ -5414,6 +5452,11 @@ void RuntimeInstrumentation::redrawTree(Runtime &runtime, uint64_t requestId, fl
   if (!(temperature > 0.0F) || !std::isfinite(temperature))
     throw std::invalid_argument("a redrawn tree's temperature is not positive");
   runtime.impl_->treeDraws[requestId] = {temperature, noise};
+}
+
+void RuntimeInstrumentation::proposeHead(
+    Runtime &runtime, std::function<std::vector<uint32_t>(std::span<const uint32_t>, uint32_t)> head) {
+  runtime.impl_->syntheticHead = std::move(head);
 }
 
 void RuntimeInstrumentation::planBlocks(Runtime &runtime, bool enabled) { runtime.impl_->blockPlans = enabled; }
