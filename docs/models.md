@@ -758,7 +758,27 @@ UD-IQ3_XXS of Inkling-2-Mini, Qwen3.6-35B-A3B and Qwen3.8-27B; the Inkling
 ones hold BF16 tap and sink projections only, which load as stored) and load
 the same under both modes. Under `--weights original` each loads as its
 file stores it, in BF16's or F16's planes, or, for rows that are not whole
-256-value blocks, in the type's form of 64-element blocks. Under either, routed
+256-value blocks, in the type's form of 64-element blocks. `--weights q6k`
+loads a file's Q8_0 dense projections and output head as Q6_K, 210 bytes a
+256-value block against Q8_0's 272, and leaves every other tensor as stored;
+a Qwen4-35B-A3B UD-Q4_K_M image drops from 23.06 to 22.50 GB and its decode
+cycle by about 7.5% on an M5 Pro, at a higher next-token KL than Q8_0 (mean
+0.032-0.041 against a teacher-forced reference over 2K-32K tokens).
+`q4k-dense` takes the dense projections to Q4_K (the head stays Q6_K) and
+`q4k` takes the head too; `q5k-dense` takes them to Q5_K (176 bytes a block,
+the head stays Q6_K) and `q5k` takes the head too. `--expert-weights q4k`
+requantizes routed experts
+stored above Q4_K (Q5_K/Q6_K/Q8_0) to Q4_K, 2.25 GB fewer bytes on the same
+image; `--expert-weights q3k` is the down-only step past it: a routed down
+projection stored as Q4_K, Q5_K or Q6_K loads as Q3_K (110 bytes a 256-value
+block), while gate and up load as q4k's and the shared expert keeps its format.
+On Qwen4-35B-A3B that is 1.34 GB fewer target weights (20.32 to 18.98 GB);
+teacher-forced KL against Q8_0 is 0.057 / 0.135 / 0.047 at 2K / 8K / 32K
+(q4k: 0.039 / 0.057 / 0.037), and 16K decode measured 13-18% faster in an
+ABBA. It is an opt-in speed-max tier, not the recommended max recipe: the 8K
+KL is at the q4k-dense boundary and the short/B1 gain is within noise. The dense Q4_K modes are a larger precision step (mean KL 0.14-0.15 at
+2K) than Q6_K; Q5_K sits between them; the expert mode adds about 0.02 to
+Q6_K's KL. Under either, routed
 experts whose values are exactly MXFP8's load as MXFP8, lossless at half the
 bytes ([GGUF targets](#gguf-targets)), a stack of them or each expert's
 module of its own alike, and every other tensor loads as it always does:
