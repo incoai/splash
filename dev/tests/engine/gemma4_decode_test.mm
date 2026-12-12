@@ -900,8 +900,14 @@ int runMtp(const char *metallib) {
     for (const uint64_t count : counts.accepted) accepted += count;
     const uint64_t rest = run.tokens.size() - run.cycles - run.accepted;
     std::printf("MTP counts %s:%s\n", what.c_str(), counts.describe(4).c_str());
+    // The run's accepted drafts are the drafter's and those of the chains
+    // that took a cycle in its place: a lookup or forced chain that replaced
+    // its chain, or a lookup chain it drafted none for. The run does not say
+    // whose each is, so what the drafter's leave is those chains': at most a
+    // cycle's rows but its anchor for each such cycle, and none without one.
+    const uint64_t others = counts.lost + counts.skipped[model::HeadDraftCounts::Lookup];
     if (counts.requests != 1 || counts.drafted + skipped != run.cycles || counts.verified + counts.lost != counts.drafted ||
-        accepted > run.accepted || (!counts.lost && accepted != run.accepted) || rest > 1)
+        accepted > run.accepted || run.accepted - accepted > others * (run.mostRows - 1) || rest > 1)
       fail(what + "'s counts do not add up to its cycles and tokens");
     for (size_t depth = 1; depth < counts.accepted.size(); ++depth)
       if (counts.accepted[depth] > counts.accepted[depth - 1]) fail(what + " accepted a draft past a rejected one");
