@@ -10,7 +10,7 @@ from functools import partial
 from .. import json_codec, request_fields
 from .. import protocol as wire
 from ..chat_messages import field_value, image_part, media_content
-from ..errors import APIError
+from ..errors import APIError, oldest_image_named
 from ..lru import LRUCache
 from ..metrics import timings_dict
 from ..output import BlockSequencer
@@ -93,14 +93,15 @@ def prepare(app, body, *, deadline, reserve_input, flags=wire.RequestFlag(0)):
             previous_items = json_codec.loads(previous.history_json)
         items = [*previous_items, *canonical_input(body.get("input"))]
         chat, namespaces = to_chat_body(body, items)
-        job = app.chat_job(
-            chat,
-            deadline=deadline,
-            without_slot=without_slot,
-            flags=flags,
-            output_field="max_output_tokens",
-            tool_namespaces=namespaces,
-        )
+        with oldest_image_named(partial(image_paths, body.get("input"))):
+            job = app.chat_job(
+                chat,
+                deadline=deadline,
+                without_slot=without_slot,
+                flags=flags,
+                output_field="max_output_tokens",
+                tool_namespaces=namespaces,
+            )
         conversation = Conversation(previous_id, store, items if store else None)
         # The items stay charged to the request body budget until the job is
         # released.
@@ -346,6 +347,27 @@ def normalize_input(instructions, items):
             )
     flush()
     return messages
+
+
+def image_paths(items):
+    """Where each input_image part of a Responses request's own input lies,
+    in its order, as OpenAI's API names a field in an error: a message's
+    input[I].content[J] or a tool output's input[I].output[J], then the part's
+    type. A previous response's images have none: the client can't take
+    them out."""
+    paths = []
+    for i, item in enumerate(items if isinstance(items, list) else ()):
+        if not isinstance(item, dict):
+            continue
+        field, parts = "content", item.get("content")
+        if item.get("type") in ("function_call_output", "custom_tool_call_output"):
+            field, parts = "output", item.get("output")
+            if isinstance(parts, dict):
+                field, parts = "output.content", parts.get("content")
+        for j, part in enumerate(parts if isinstance(parts, list) else ()):
+            if isinstance(part, dict) and part.get("type") == "input_image":
+                paths.append(f"input[{i}].{field}[{j}].input_image")
+    return paths
 
 
 def canonical_input(items):

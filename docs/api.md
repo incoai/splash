@@ -781,17 +781,20 @@ carries at most 1,024 images, PDF pages included: a bound on the count alone,
 as what images cost is bounded by the context, the request's bytes and the
 frame below. A conversation that gathers images, as an agent's screenshots do,
 sends them all again with every request, so the count is the whole
-history's. A Messages request of more image blocks is refused naming the
-oldest, as Anthropic's API names a block
-(`messages.2.content.0.image: requests support at most 1024 images`).
+history's. A request of more images is refused naming the oldest the client
+sent, so that it can take that image out and go on: a Messages request as
+Anthropic's API names a block
+(`messages.2.content.0.image: requests support at most 1024 images`), a Chat
+or Responses request as OpenAI's names a field
+(`messages[2].content[1].image_url: …`, `input[2].output[1].input_image: …`).
+A request whose images are all PDF pages has none to name.
 The images' pixels travel to the engine with the request, three bytes a pixel
 at the size the model takes them (Inkling 2's padding included), and a request
 holds at most 256 MiB: at the default `--max-image-pixels`, 21 images of the
 largest size (13 on Inkling 2, whose largest takes 19.7 MB), 22 of 2000x2000
 and 55 to 57 of 1568x980. A request of more returns 400 `images exceed the
-request size limit`; a Messages request's refusal names its oldest image
-block, as past 1,024 images, and Claude Code takes that image out and sends
-the request again.
+request size limit`, naming its oldest image as past 1,024 images; Claude
+Code takes that image out and sends the request again.
 
 PDFs arrive inline too: Chat `file` parts with `file_data`, Responses
 `input_file` items and Messages `document` blocks with a base64
