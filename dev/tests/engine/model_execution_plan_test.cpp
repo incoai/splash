@@ -6,6 +6,7 @@
 #include "model/QwenTargetLoader.hpp"
 #include "model/RuntimeArenas.hpp"
 #include "ops/BlockIndexer.hpp"
+#include "ops/Lora.hpp"
 
 #include "metal/abi/Gguf.h"
 #include "metal/abi/QuantFormat.h"
@@ -179,9 +180,9 @@ void checkGateUpLayers() {
         ops::BlockWeights{{ops::QuantizedSegment::planes(format, up.outputSize, up.inputSize, {}, {}, {})}});
   };
   auto &mixed = target.layers.back();
-  mixed.gateProjection = planes(GGUF_FMT_F16);
   mixed.upProjection = planes(GGUF_FMT_Q80);
   for (uint32_t family : {9U, 10U, 11U}) {
+    mixed.gateProjection = planes(GGUF_FMT_F16);
     DeviceCapabilities device;
     device.appleGpuFamily = family;
     device.gpuCoreCount = 16;
@@ -238,6 +239,36 @@ void checkGateUpLayers() {
                     sizes[uint32_t(model::PrefillTensor::LinearCounters)] >= required.counters,
                 "the short-prefill split scratch is too small");
       }
+    }
+    // Even at one or two rows a mixed pair cannot use the column tile. Updating either tensor
+    // separates the plans, so a plain up after an updated gate still runs UpWithGate.
+    mixed.gateProjection = planes(GGUF_FMT_Q4K);
+    auto &gate = mixed.gateProjection, &up = mixed.upProjection;
+    for (auto *updated : {&gate, &up, static_cast<ops::Projection *>(nullptr)}) {
+      if (updated) updated->lora = {.rank = 32, .slots = 1};
+      const auto geometry = model::RuntimeGeometry::from(dense, kv::Format::Int8, ops::GdnStateFormat::Float32,
+                                                         model::StreamedParts::loaded(dense), 1);
+      const auto scratch = model::DecodeArena::linearScratchSize(geometry, plans);
+      const auto &linear = plans.decodeLinear();
+      for (uint32_t rows : {1U, 2U, geometry.target.stepRows()}) {
+        const auto plan = updated ? linear.plan(up, rows, ops::LinearEpilogue::UpWithGate)
+                                  : linear.plan(up, rows, ops::LinearEpilogue::GateUp, &gate);
+        auto required = plan.scratchSize();
+        if (updated) {
+          const auto first = linear.plan(gate, rows);
+          required.include(first.scratchSize());
+          const auto storage = updated == &gate ? first.storageRows() : plan.storageRows();
+          required.loraRows = uint64_t{storage} * up.outputSize * sizeof(float);
+          required.loraDown = ops::lora::rowsBytes(rows, updated->lora.values());
+        }
+        require(scratch.input >= required.input && scratch.sums >= required.sums &&
+                    scratch.partials >= required.partials && scratch.counters >= required.counters &&
+                    scratch.loraRows >= required.loraRows && scratch.loraDown >= required.loraDown &&
+                    model::DecodeArena::gateScratchBytes(geometry, plans) >= plan.gateScratchBytes() &&
+                    model::decodeStorageRows(1) >= plan.storageRows(),
+                "the decode arena cannot hold the mixed gate/up plan");
+      }
+      if (updated) updated->lora = {};
     }
   }
 }

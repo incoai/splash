@@ -1045,6 +1045,20 @@ void prefill(MetalBackend &backend, const Linear &linear, uint32_t K, const std:
       // A plain chunk on the narrow prefill tile, as a 40-core Apple10 or Apple9 runs a grid of so few
       // threadgroups (prefillColumns), and on the 64-column tile, as the 10-core Apple9 runs every one: bitwise
       // each other's, on any GPU.
+      // A plain chunk's fp32 instance writes the sums its bf16 instance rounds (the sums a LoRA update's tile adds
+      // to, LinearPlan::sums), on the 64-column tile and the narrow one (a 40-core Apple10's).
+      if (epilogue == LinearEpilogue::None) {
+        const LinearPlan sums = Linear::plan(w, kTiles, FloatOutput::Float32);
+        floatOutput(backend, linear, sums, p, storageRows(x, K, chunk, storage), whole, within(dots, true), covered,
+                    name);
+        if (K % GGUF_PREFILL_NARROW_STEP == 0) {
+          DeviceCapabilities device;
+          device.appleGpuFamily = 10;
+          device.gpuCoreCount = 40;
+          floatOutput(backend, Linear(device, Int8Activations::Off, StepKind::Prefill), sums, p,
+                      storageRows(x, K, chunk, storage), whole, within(dots, true), covered, name + " narrow");
+        }
+      }
       if (epilogue == LinearEpilogue::None && K % GGUF_PREFILL_NARROW_STEP == 0) {
         const auto on = [&](uint32_t family, uint32_t cores) {
           DeviceCapabilities device;
@@ -1490,6 +1504,11 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
                             covered, name);
     const Outcome base = run(backend, linear, Linear::plan(w, kTile, FloatOutput::BFloat16), p, nullptr,
                              storageRows(x, K, rows, storage), aux, kPoisonNaN, covered, name + " bf16 tile");
+    // A plain chunk's fp32 instance writes the sums its bf16 instance rounds (LinearPlan::sums), whose error the
+    // checks below bound.
+    if (epilogue == LinearEpilogue::None)
+      floatOutput(backend, linear, Linear::plan(w, kInt8, FloatOutput::Float32), p, storageRows(x, K, rows, storage),
+                  out, [](uint64_t) { return Interval{-INFINITY, INFINITY}; }, covered, name);
     // One quantization of the chunk's rows, then a GEMM dispatch per segment.
     const auto dispatches = [&](bool gemm) {
       return std::count_if(out.pipelines.begin(), out.pipelines.end(), [&](const std::string &pipeline) {

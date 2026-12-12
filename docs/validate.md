@@ -15,14 +15,20 @@ check-native-cpu` builds production and runs native CPU tests without a GPU;
 `make check-native-metal` requires a supported Metal device and runs the kernel
 tests under shader validation, and the Linear pipeline resource check without
 it, then `test-sanitizers-metal`. They include loading small synthetic MLX,
-GGUF and vision sources and the GGUF kernels on synthetic tensors. On macOS
-27.2.1 run `gguf-projection` under shader validation alone: validation with
-several GPU processes at once corrupts the int8 prefill tile's registers there,
-and `MTL_SHADER_VALIDATION_GLOBAL_MEMORY=0` hides the K partitions' stores from
-the split column and staged spread gate/up tiles' reduction (1,241 failures on a
-16-core M5 Pro, none under full validation). `make
-check-native-build` builds every native test, benchmark and tool and runs
-none. Hosted CI runs the CPU checks and `check-native-build` in one job,
+GGUF and vision sources and the GGUF kernels on synthetic tensors.
+
+Run shader validation tests one at a time with full validation enabled.
+Concurrent Metal work can corrupt the int8 prefill sums during validation.
+Setting `MTL_SHADER_VALIDATION_GLOBAL_MEMORY=0` can hide writes between
+partitions of a split projection.
+
+Tests for [LoRA updates](internals.md#lora-updates) cover the standalone correction
+(`lora-projection`), loading a PEFT adapter and checking the result against
+a CPU reference (`lora-peft`), and shared expert updates (`gguf-moe`).
+`ane-ffn` checks that an updated dense FFN stays on the GPU.
+
+`make check-native-build` builds every native test, benchmark and tool and
+runs none. Hosted CI runs the CPU checks and `check-native-build` in one job,
 `check-app` in another and `test-sanitizers` in four beside them, a part
 each (`test-sanitizers-asan`, `test-sanitizers-tsan`,
 `test-sanitizers-engine-sim-tsan` and `test-sanitizers-cache-property-tsan`).
@@ -274,18 +280,22 @@ that model alone once the Mac has cooled.
 
 `.venv/bin/python dev/tools/kernel_identity.py BASELINE/build build` compares
 the AIR of each kernel the decode path may run in the two builds'
-`splash.metallib` (`--match` for others) and fails if any differs. The helpers
-a kernel's module defines are compared in the order they appear there, not by
-name: C++ names them for their template values, which a kernel template that
-gains a value renames without changing their code. So are the numbers of its
-lambdas' anonymous classes and its classes' names in the alias metadata, which
-the same change renames. So are its structs' names: the library's linker
-gives each struct layout the name of the first module's struct of that layout,
-so a struct of an existing layout added anywhere renames it in every kernel.
-The comparison tells which kernels a change reaches, such as a shared header's
-or a flag's, and does not judge them: a kernel whose code a change rewrites
-differs, and its tests, the comparisons with `BASELINE` and its benchmarks
-decide whether it is right.
+`splash.metallib` (`--match` for others) and lists those that differ. It is a
+diagnostic, not a check a release must pass: a kernel whose code differs says
+where to look and what to measure, since its code can change, as when it
+comes to share a body with another kernel, while its outputs and speed stay
+as they were; a release is judged by its outputs, within the tests'
+tolerances, and by its speed. The helpers a kernel's module defines are
+compared in the order they appear there, not by name: C++ names them for
+their template values, which a kernel template that gains a value renames
+without changing their code. So are its classes' names in the alias metadata,
+which the same change renames, and the names of its structs, classes and
+unions: C++ numbers the lambdas' anonymous classes across the source file,
+and the library's linker gives each type layout the name of the first
+module's type of that layout, so a struct of an existing layout added
+anywhere renames it in every kernel, and numbers the types of one name across
+the library (`%union.anon.N`, `%"class.metal::cooperative_tensor.N"`), so a
+change anywhere renumbers them in kernels it did not touch.
 
 Two pairs of constants in `runtime/engine/Protocol.hpp` and `server/protocol.py`
 version what the server and the engine exchange. When the native wire layout

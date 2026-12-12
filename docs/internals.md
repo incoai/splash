@@ -1608,46 +1608,40 @@ prefill arena holds the codes, 47 MB at 2,048 rows on the 35B.
 
 ### LoRA updates
 
-A [LoRA adapter](models.md#lora-adapters) is loaded beside the target (`runtime/model/LoraAdapter.cpp`)
-and attached to the projections its modules name as their update (`ops::ProjectionLora`): the
-tensors' A one after another as BF16 rows, each segment's B as BF16 rows with the adapter's scale in
-them, the rank padded with zeros to whole steps of the staged tile. From there the update is part of
-the projection: `Linear` adds it wherever it runs the projection, and neither the model's steps nor
-the engine know of it. A quantized weight cannot take the update itself, which is smaller than the
-weight's rounding, so the update stays a second, low-rank product.
+The [adapter loader](../runtime/model/LoraAdapter.cpp) packs the matrices of each
+[LoRA adapter](models.md#lora-adapters) in BF16. It distributes the module's
+scale between `A` and `B` and pads the rank to a multiple of 32. The GDN
+input packs `in_proj_b` and `in_proj_a` into one segment with their ranks
+combined. For GGUF, the loader reorders the columns of the GDN output's
+`A` to match the model's value heads.
 
-Every path first writes `t = A x` of the plan's input, one dispatch for all the tensors of a
-projection or of a gate/up pair (`lora::addDown`): a decode step's few rows on a kernel that runs one
-fragment of rows a threadgroup, a chunk's on the float projection. The staged and matrix decode tiles
-then add `B t` to their own sums before rounding or epilogues (`gguf_decode_lora_*`,
-`gguf_matrix_lora_*`, `gguf_matrix_fused_lora_*`), so the tile's store and epilogue are the plain
-tile's and an update of zeros changes no bit; a decode step of more than 64 rows adds it in each of
-the tile's two row groups, its gate plan and its up plan each with their own. A plan on any other
-tile, a chunk's int8 prefill tile and a decode step's column tile among them, writes its sums as
-without the update, and a tile kernel after it adds `B t` by the same matmul where the value that
-depends on the sum is rounded (`lora_tile`, `lora_swiglu_tile`): a residual plan's sums go to the
-scratch and take the residual with the update; a gate and an up are multiplied with theirs; and rows
-that are stored as they are, the attention's packed q, k and v, are rounded again with a dither of
-one unit, since on the grid they were rounded to a correction below half a unit would be lost whole.
-The rows `t` and those sums are linear scratch of the arenas, sized from the projections' shapes
-(`ProjectionShape::loraValues`).
+A module with an all-zero `A` or `B` contributes nothing. The loader still
+validates and hashes it, but leaves its projection on the base path if
+there are no other updates. An entirely inactive adapter retains no
+adapter buffer.
 
-The [Neural Engine split](#neural-engine-prefill) takes updates of one rank on every layer's gate,
-up and down, or none: the program adds gate's and up's `B t` over the ANE's channels as a small FP16
-product beside its int8 one, and down's rotated A runs as int8 rows after down's own, whose products
-the GPU adds to its own part of down's `t` before it multiplies B, in the step's join. Gate's and
-up's rows of B are staged with the layer's weights, in the surfaces' descending order. Each kind of
-command's share holds its own parts of every layer's down A, the rows over its GPU channels and the
-codes over its ANE channels with their scales, so that a share computes what a split of it alone
-computes, as it does without an adapter. An adapter that leaves the FFN alone leaves the split as it
-is, and one that updates only some layers' FFN keeps the FFN on the GPU.
+For an adapted linear projection, `LinearPlan::sums` keeps the base
+projection's tile and writes `W x` in FP32 without applying its epilogue.
+`lora::addUpdate` computes `t = A x` in BF16 scratch. A separate
+[`lora_tile` kernel](../runtime/metal/kernels/shared/lora.metal) reads
+`B` and `t` in BF16, accumulates their product in FP32 and adds it to
+`W x`. It then applies the residual or gated activation, if any, before
+rounding the result to BF16. The vocabulary head updates its FP32 logits
+in place, so it needs no extra buffer for the sums.
 
-With an adapter of rank 32 on every module of Qwen3.8-27B MLX 4-bit on a 20-core M5 Pro, a decode
-cycle takes 72.1-73.3 ms against 71.2-71.3 without, and a 9.3K-token prompt
-prefills at 857-893 tokens/s against 915-945 (747-761 against 770-786 with `--disable-ane`). The
-memory plan holds 304 MiB for the adapter, 71 MiB more of linear scratch and 96 MiB more for the
-split.
-`lora-projection` checks each path against the float product on the device.
+If either projection of a dense gate/up pair has an update, the two run
+in sequence and reuse the same scratch. An update to any dense FFN
+projection keeps the dense FFNs on the GPU. Other adapters leave the
+[Neural Engine split](#neural-engine-prefill) available.
+
+For a [supported shared expert](models.md#lora-adapters), only layers
+with an update run an additional dense FFN. It uses the same projection
+code as a dense model and reuses the combine destination for its output.
+Before combining experts, `lora_shared_output` replaces the original
+shared rows at the positions assigned by routing. The standard combine
+then applies the scalar gate exactly once. This repeats the base shared
+expert computation on those layers but keeps adapter logic out of
+routing, streaming and the expert kernels.
 
 ## Sparse attention
 
@@ -1774,9 +1768,12 @@ them.
 
 ## Neural Engine prefill
 
-Prefill commands of a dense target split each layer's FFN by intermediate
-channel (`runtime/ops/AneFfn.cpp`), from the least rows startup finds the split
-faster at (below). The GPU runs the leading
+For dense targets, Splash can split each layer's FFN by intermediate
+channel (`runtime/ops/AneFfn.cpp`). Startup calibration finds the shortest
+prompt chunk that benefits from the split. If a [LoRA adapter](#lora-updates)
+changes any FFN projection, the GPU runs the entire FFN instead.
+
+When the split is active, the GPU runs the leading
 channels on its prefill kernels, its down projection reading a view of the
 leading inputs of down's rows (`Projection::leadingInputs`) through instances
 of the residual kernels of their own (`<kernel>_leading_inputs`), which run

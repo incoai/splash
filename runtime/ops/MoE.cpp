@@ -334,10 +334,12 @@ void addInt8Experts(metal::CommandGraph &graph, const MoeBuffers &buffers, const
   pass("down", weights.down, intermediate, hidden, scratch.expertOutput);
 }
 
+} // namespace
+
 // The combine, or with `convolution` the combine running a verify step's
 // convolution of its rows (MoeCombineConvolution).
-void addCombine(metal::CommandGraph &graph, const MoeBuffers &buffers, const MoePlan &plan,
-                const MoeCombineConvolution *convolution) {
+void MoE::addCombine(metal::CommandGraph &graph, const MoeBuffers &buffers, const MoePlan &plan,
+                     const MoeCombineConvolution *convolution) {
   const MoeShape shape = plan.shape();
   const MoeScratch &scratch = buffers.scratch;
   const MoeCombineParams params{plan.rows(), shape.hiddenSize, shape.routesPerToken()};
@@ -362,8 +364,6 @@ void addCombine(metal::CommandGraph &graph, const MoeBuffers &buffers, const Moe
              buffers.residual, buffers.output},
             params, {plan.rows(), shape.hiddenSize / 256, 1});
 }
-
-} // namespace
 
 void MoE::addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers, const BlockMoeWeights &weights,
                      const MoePlan &plan) {
@@ -414,10 +414,9 @@ void MoE::addResident(metal::CommandGraph &graph, const MoeBuffers &buffers,
 
 // A streamed block's passes over the experts its load brought, on the load
 // slot table, after addResident's beside the load; a resident block's gather
-// and passes over every expert. Then the combine.
-void MoE::addRouted(metal::CommandGraph &graph, const MoeBuffers &buffers,
-                    const BlockMoeWeights &weights, const MoePlan &plan,
-                    const MoeCombineConvolution *convolution) {
+// and passes over every expert.
+void MoE::addExpertOutputs(metal::CommandGraph &graph, const MoeBuffers &buffers,
+                           const BlockMoeWeights &weights, const MoePlan &plan) {
   const MoeGroupParams group = groupParams(plan, weights);
   if (weights.stream) {
     addExperts(graph, buffers, weights, weights.loadSlotTable, plan, group, MOE_TILES_LOADED);
@@ -427,6 +426,12 @@ void MoE::addRouted(metal::CommandGraph &graph, const MoeBuffers &buffers,
     addGather(graph, buffers, plan);
     addExperts(graph, buffers, weights, weights.slotTable, plan, group, MOE_TILES_ALL);
   }
+}
+
+void MoE::addRouted(metal::CommandGraph &graph, const MoeBuffers &buffers,
+                    const BlockMoeWeights &weights, const MoePlan &plan,
+                    const MoeCombineConvolution *convolution) {
+  addExpertOutputs(graph, buffers, weights, plan);
   addCombine(graph, buffers, plan, convolution);
 }
 

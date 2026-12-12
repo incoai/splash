@@ -264,11 +264,8 @@ struct BlockMoeWeights final {
   ExpertChunks chunks = {};
   // A biased selection's bias (MoeShape::selectionBias), F32 [experts].
   metal::MetalBuffer selectionBias = {};
-  // The shared expert as dense projections (gate, up, down; the scalar
-  // gate stays its F32 segment), present only where a runtime LoRA adapter
-  // updates the shared expert (model/LoraAdapter): the MoE passes then read
-  // zeroed shared segments and the target runs this FFN beside them.
-  Projection sharedGateProjection, sharedUpProjection, sharedDownProjection;
+  // Views of the shared expert for a layer whose adapter updates it.
+  Projection sharedGateProjection = {}, sharedUpProjection = {}, sharedDownProjection = {};
   bool sharedLora = false;
 };
 // The one chunk of a block whose routed segments hold all its `slots`
@@ -538,6 +535,11 @@ struct MoE final {
                          const BlockMoeWeights &weights, const MoePlan &plan);
   static void addResident(metal::CommandGraph &graph, const MoeBuffers &buffers,
                           const BlockMoeWeights &weights, const MoePlan &plan);
+  // Separate steps for callers that supply a computed expert result before combining.
+  static void addExpertOutputs(metal::CommandGraph &graph, const MoeBuffers &buffers,
+                               const BlockMoeWeights &weights, const MoePlan &plan);
+  static void addCombine(metal::CommandGraph &graph, const MoeBuffers &buffers, const MoePlan &plan,
+                         const MoeCombineConvolution *convolution = nullptr);
   static void addRouted(metal::CommandGraph &graph, const MoeBuffers &buffers,
                         const BlockMoeWeights &weights, const MoePlan &plan,
                         const MoeCombineConvolution *convolution = nullptr);

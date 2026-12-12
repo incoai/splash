@@ -82,9 +82,8 @@ def prepare_local_model(
     lora: the directory of a PEFT LoRA adapter trained for the target
     (adapter_config.json and adapter_model.safetensors), which the engine
     applies to the target's projections as it runs, the quantized weights
-    unchanged. Its modules are those of the layers' attention and dense FFN
-    projections (q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj,
-    down_proj) at one rank; the engine refuses any other when it loads.
+    unchanged. For the modules it accepts and their ranks and scales, see
+    docs/models.md, LoRA adapters.
     language_only: serve text only.
     models_dir: where prepared models are kept, Splash's own models
     directory by default. Preparations there run one at a time, beside the

@@ -250,6 +250,13 @@ StateAdmission admitIdleLane(const QwenStateStorage &states, uint32_t lanes,
   return {{}, StateFailure::ConcurrencyLimit};
 }
 
+// `head` without its LoRA update (Impl::draftHead).
+ops::Projection withoutLora(const ops::Projection &head) {
+  ops::Projection result = head;
+  result.lora = {};
+  return result;
+}
+
 // A prefill arena's linear scratch. Prefill plans read plain bf16 rows; the
 // int8 prefill tile quantizes them into the table and sums.
 ops::LinearScratch prefillScratch(const PrefillArena &arena) {
@@ -585,6 +592,11 @@ struct Runtime::Impl {
   }
   ops::Sampling sampling;
   std::unique_ptr<QwenTarget> targetModel;
+  // The vocabulary head the draft runs where the target's has a LoRA update:
+  // the target's without it, as the draft runs without the adapter (its
+  // layers have no modules an adapter names). Unused without an update,
+  // where the draft runs the target's head itself.
+  ops::Projection draftHead;
   DFlashDraft draftModel;
   // The acceptance model and costs a decode cycle's rows follow
   // (--verify-rows auto): its step's rows, by the costs the start measures
@@ -813,7 +825,9 @@ struct Runtime::Impl {
                                                 geometry.prefillChunks);
                         },
                         value.model.target)),
-        draftModel(value.model.draft, value.backend, operators, targetModel->vocabularyProjection(),
+        draftHead(withoutLora(targetModel->vocabularyProjection())),
+        draftModel(value.model.draft, value.backend, operators,
+                   targetModel->vocabularyProjection().lora ? draftHead : targetModel->vocabularyProjection(),
                    geometry.target.draftVocabulary, geometry.target.logitFinish(), geometry.target.stopTokens,
                    geometry.target.narrowDraftVocabulary),
         aneFfn(value.aneFfn), blockCache(value.blockCache), historyStream(value.historyStream),
@@ -4111,7 +4125,7 @@ Runtime::prefillAsync(const BatchPlan &plan,
   }
   const std::shared_ptr<SpilledKvReads> reads = impl_->prefillReads(items, layers);
   CommandGraph encodes;
-  const auto outputs = impl_->encodePrefillGraph(graph, encodes, items, entries, *reads, layers);
+  auto outputs = impl_->encodePrefillGraph(graph, encodes, items, entries, *reads, layers);
   impl_->recordGraph(Impl::GraphSite::Prefill, graph);
   // A state captured inside the command starts from the lane's context
   // window as the command finds it, whose older rows the command's own rows
@@ -4151,8 +4165,9 @@ Runtime::prefillAsync(const BatchPlan &plan,
         entries[lane]->rngCounter = draws[lane];
       reads->end();
       CommandGraph again, encodes;
-      static_cast<void>(
-          impl->encodePrefillGraph(again, encodes, items, entries, *reads, layers));
+      // A GPU-only rerun can partition the rows differently. Its final
+      // row and capture spans replace the split's along with the values.
+      outputs = impl->encodePrefillGraph(again, encodes, items, entries, *reads, layers);
       const CommandTiming rerun = impl->backend.submitCommandAsync(again.command()).wait();
       timing.gpuSeconds += rerun.gpuSeconds;
       timing.wallSeconds += rerun.wallSeconds;

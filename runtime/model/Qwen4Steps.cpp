@@ -118,9 +118,6 @@ std::vector<Tensor> tensors(const QwenTargetGeometry &g, uint64_t pleRowBytes, b
       {&Qwen4Scratch::normPartials, 0, ops::HyperNormScratch::kPartialsBytes, false},
       {&Qwen4Scratch::normCounters, 0, ops::HyperNormScratch::kCountersBytes, false},
       {&Qwen4Scratch::branch, bytesFor<uint16_t>(g.hiddenSize), 0, false},
-      {&Qwen4Scratch::sharedScalar, sizeof(float), 0, false},
-      {&Qwen4Scratch::sharedGate, 2 * uint64_t(g.sharedExpertSlices * g.expertIntermediateSize), 0, false},
-      {&Qwen4Scratch::sharedInter, 2 * uint64_t(g.sharedExpertSlices * g.expertIntermediateSize), 0, false},
       {&Qwen4Scratch::zeros, bytesFor<uint16_t>(g.hiddenSize), 0, false},
       {&Qwen4Scratch::pleIndices, bytesFor<uint32_t>(g.pleHeads()), 0, true},
       {&Qwen4Scratch::pleRows, bytesFor<uint16_t>(g.pleWidth()), 0, false},
@@ -155,6 +152,13 @@ std::vector<Tensor> tensors(const QwenTargetGeometry &g, uint64_t pleRowBytes, b
   if (pleRowBytes) {
     result.push_back({&Qwen4Scratch::pleSlots, bytesFor<uint32_t>(g.pleHeads()), 0, true});
     result.push_back({&Qwen4Scratch::pleStaging, uint64_t{g.pleHeads()} * pleRowBytes, 0, true});
+  }
+  // A runtime LoRA adapter's shared-expert FFN beside the MoE passes
+  // (QwenTargetGeometry::sharedExpertLora), of a target that is not looped.
+  if (g.sharedExpertLora) {
+    const uint64_t width = uint64_t{g.sharedExpertSlices} * g.expertIntermediateSize;
+    result.push_back({&Qwen4Scratch::sharedGate, bytesFor<uint16_t>(width), 0, false});
+    result.push_back({&Qwen4Scratch::sharedInter, bytesFor<uint16_t>(width), 0, false});
   }
   if (looped) {
     result.push_back({&Qwen4Scratch::loopAnchor, bytesFor<float>(g.streamWidth()), 0, true});

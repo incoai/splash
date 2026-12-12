@@ -84,13 +84,9 @@ struct ProjectionShape final {
   // is planned as (Projection::plannedAs); 0 for its own.
   uint32_t planOutputs = 0;
   // The values of a row of its LoRA update's t = A x (ProjectionLora::values);
-  // 0 without one. The linear scratch holds the rows t and, for a plan whose
-  // tile does not add the update, the plan's sums before it
-  // (Linear::scratchSize).
+  // zero when no adapter applies.
   uint32_t loraValues = 0;
-  // Its destination is FloatOutput::Float32 (the vocabulary head): its LoRA
-  // update is added to its fp32 output rows in place, so it takes no
-  // loraRows scratch (Linear::scratchSize).
+  // The vocabulary head can receive an update in place in its FP32 output.
   bool float32Output = false;
   auto operator<=>(const ProjectionShape &) const = default;
 };
@@ -173,14 +169,12 @@ struct BlockWeights final {
 };
 
 // A LoRA adapter's update of a projection: a segment's output columns add
-// B (A x) of the projection's input x, B with the adapter's alpha / rank in
-// it. `a` holds the A of the projection's tensors one after another, bf16
-// rows [slots * rank][inputSize], so that one dispatch computes every t = A x
-// of an input; a segment names its tensor's slot, and segments that are
-// views of one tensor's rows share it. Every module of an adapter has the
-// one rank, padded with zeros to whole steps of the staged tile
-// (GGUF_STAGED_STEP), whose matmul adds B t (Linear::add). Without an update
-// the rank is 0.
+// B (A x) of the projection's input x, with the module's scale folded
+// into the packed factors. `a` holds consecutive bf16 rows of shape
+// [slots * rank][inputSize] so one dispatch computes every t = A x.
+// Segments viewing the same tensor share a slot. The storage rank covers
+// the largest slot of this projection, padded with
+// zeros to whole GGUF_STAGED_STEP tiles. Without an update the rank is 0.
 struct ProjectionLora final {
   struct Segment final {
     // bf16 rows [the segment's outputSize][rank]; none: no update.
@@ -192,8 +186,6 @@ struct ProjectionLora final {
   QuantizedSegment a;
   // One per segment of the projection.
   std::vector<Segment> segments;
-  // Tells the dither of this projection's rows from another's (lora_tile).
-  uint32_t seed = 0;
   [[nodiscard]] explicit operator bool() const noexcept { return rank != 0; }
   // The values of a row of t.
   [[nodiscard]] uint32_t values() const noexcept { return slots * rank; }

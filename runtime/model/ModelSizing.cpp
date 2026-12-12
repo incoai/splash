@@ -107,7 +107,10 @@ StreamableWeights streamableWeights(const std::filesystem::path &root, const Mod
   result.loadedBytes += draftImageBytes(root / "draft", descriptor.draft);
   if (descriptor.loopAdapter)
     result.loadedBytes += qwen4LoopImageBytes(*descriptor.loopAdapter, std::get<Qwen4ExpLayout>(descriptor.target));
-  if (descriptor.lora) result.loadedBytes += loraAdapterBytes(root / "lora", *descriptor.lora);
+  if (descriptor.lora)
+    result.loadedBytes += loraAdapterBytes(
+        root / "lora", *descriptor.lora,
+        std::visit([](const auto &layout) { return loraTargetShapes(layout); }, descriptor.target));
   // The tower's image as its source writes it: an Inkling mmproj's Q8_0
   // projections make its image 329 MiB against the BF16 one's 610.
   if (const auto vision = planVisionLoader(root, descriptor)) result.loadedBytes += vision->image().bytes;

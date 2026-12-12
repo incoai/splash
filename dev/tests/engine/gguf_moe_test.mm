@@ -78,6 +78,7 @@
 #include "metal/abi/Gguf.h"
 #include "metal/abi/MoE.h"
 #include "ops/LaneRows.hpp"
+#include "ops/Lora.hpp"
 
 #import <Foundation/Foundation.h>
 
@@ -1381,6 +1382,68 @@ int int8Experts(MetalBackend &backend) {
   return failures;
 }
 
+// A shared FFN writes token rows into the eventual combine destination.
+// Even a row with no routed experts has its shared slot. Shuffle the
+// packed rows so only routeRows identifies the slots to replace.
+void sharedOutputScatter(MetalBackend &backend) {
+  if constexpr (kSharedSlices != 1) return;
+  for (const uint32_t rows : {1u, 7u, 67u}) {
+    const MoePlan plan = MoE::plan(kShape, rows, MoeConfig{MoeExpertTile::M32});
+    const uint32_t routes = rows * kRoutes;
+    std::vector<uint32_t> index(routes, UINT32_MAX);
+    std::vector<float> weights(routes, 0.25f);
+    uint32_t live = 0;
+    for (uint32_t r = 0; r < rows; ++r)
+      live += r % 5 == 2 ? 1 : kRoutes;
+    std::vector<uint32_t> order(live);
+    std::iota(order.begin(), order.end(), 0);
+    std::mt19937 random(712);
+    std::shuffle(order.begin(), order.end(), random);
+    uint32_t next = 0;
+    for (uint32_t r = 0; r < rows; ++r) {
+      for (uint32_t slot = 0; slot < kRoutes; ++slot)
+        if (r % 5 != 2 || slot == kTopK) index[r * kRoutes + slot] = order[next++];
+      weights[r * kRoutes + kTopK] = 0.25f * (1 + r % 3);
+    }
+
+    // Distinct exact bf16 values for routed rows, unused padding and the replacement.
+    std::vector<__bf16> grouped(routes * kHidden, -99);
+    for (uint32_t g = 0; g < live; ++g)
+      for (uint32_t d = 0; d < kHidden; ++d)
+        grouped[g * kHidden + d] = -float(1 + (g + d) % 7);
+    splash::ops::MoeBuffers b;
+    b.scratch.routeRows = upload(backend, index.data(), index.size() * sizeof(uint32_t), "scatter-routes");
+    b.scratch.routingWeights = upload(backend, weights.data(), weights.size() * sizeof(float), "scatter-weights");
+    b.scratch.expertOutput = upload(backend, grouped.data(), grouped.size() * sizeof(__bf16), "scatter-experts");
+    std::vector<float> shared(rows * kHidden), residual(rows * kHidden, 0.5f);
+    std::vector<__bf16> expected(rows * kHidden);
+    for (uint32_t r = 0; r < rows; ++r) {
+      const uint32_t route = r * kRoutes;
+      for (uint32_t d = 0; d < kHidden; ++d) {
+        const uint32_t at = r * kHidden + d;
+        shared[at] = float(1 + (r * 17 + d) % 79);
+        float sum = residual[at];
+        grouped[index[route + kTopK] * kHidden + d] = shared[at];
+        for (uint32_t slot = 0; slot < kTopK; ++slot)
+          if (index[route + slot] != UINT32_MAX)
+            sum += weights[route + slot] * float(grouped[index[route + slot] * kHidden + d]);
+        sum += weights[route + kTopK] * shared[at];
+        expected[at] = __bf16(sum);
+      }
+    }
+    b.output = bfloatBuffer(backend, shared, "scatter-shared");
+    b.residual = bfloatBuffer(backend, residual, "scatter-residual");
+    CommandGraph graph;
+    splash::ops::lora::replaceSharedOutput(graph, b, plan);
+    MoE::addCombine(graph, b, plan);
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    require(!std::memcmp(b.scratch.expertOutput.contents(), grouped.data(), grouped.size() * sizeof(__bf16)),
+            "the shared scatter missed its grouped row or wrote a routed row or padding");
+    require(!std::memcmp(b.output.contents(), expected.data(), expected.size() * sizeof(__bf16)),
+            "combine did not add the weighted shared output exactly once");
+  }
+}
+
 int moe(MetalBackend &backend) {
   int failures = 0;
   if (!kWideTiles) printf("64-row tiles: not compiled for the routing's two shared slices\n");
@@ -2200,6 +2263,7 @@ int main(int argc, const char *argv[]) {
         return failed ? 1 : 0;
       }
       bufferExtents(backend);
+      sharedOutputScatter(backend);
       // The float projections and the router's formats are the same
       // whatever the routing: a biased routing's build runs its MoE alone.
       const bool floats = !kShape.selectionBias;

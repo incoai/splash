@@ -1812,34 +1812,76 @@ splash serve --model local/qwen-coder \
   --lora /models/my-adapter
 ```
 
-The engine applies the adapter as it runs instead of merging it into the
-weights: a quantized weight cannot take an update smaller than its own
-rounding, so each adapted projection computes `W x + (alpha / r) B (A x)`
-with `W` as quantized and `A` and `B` in BF16. The adapter is part of the
-prepared model, as a projector is: its digest is in the assembly's record, so
-a retrained adapter is another model with its own SSD cache entries, and
-serving another adapter, or none, takes a restart with another `--lora`.
+Splash leaves the base weights intact. For each adapted projection it
+computes `W x + scale × B (A x)`, keeping the adapter matrices in BF16.
+This preserves small corrections that could disappear if merged into
+quantized weights. The prepared model records the adapter's digest, so a
+retrained adapter gets separate SSD cache entries. Restart the server to
+switch adapters. Omit `--lora` to serve the original model.
 
-An adapter is one for the served target's architecture: its modules are the
-layers' `self_attn.q_proj`, `k_proj`, `v_proj` and `o_proj` and, on a target
-with a dense FFN, `mlp.gate_proj`, `up_proj` and `down_proj`, each of the
-projection's shape, in F32, F16 or BF16. A layer whose mixer is not an
-attention has no `self_attn` modules, and a MoE layer's FFN none. The engine
-refuses at startup an adapter with a tensor of any other name, a module that
-does not match its projection, and a configuration that changes what a module
-computes: DoRA, a bias, `modules_to_save`, per-module ranks or alphas
-(`rank_pattern`, `alpha_pattern`) and `fan_in_fan_out`. rsLoRA's scale,
-`alpha / sqrt(r)`, is applied. An adapter trained on the unquantized model
-runs on any quantization of it, GGUF or MLX; an adapter trained with a chat
-template of its own needs that template too
-([custom chat templates](#custom-chat-templates)).
+Each module has one `.lora_A.weight` and one `.lora_B.weight`, F32, F16 or
+BF16, of the shapes its projection and rank require. After the optional
+`base_model.model.` prefix, both tensors must name the same module. A
+decoder module follows `layers.N.`, `model.layers.N.` or
+`model.language_model.layers.N.`, where `N` is the layer number. The head's
+whole name is `lm_head`.
 
-An adapter costs its own size in memory at BF16, about 300 MB at rank 32 on
-every module of Qwen3.8-27B, with about 170 MB more of scratch and of the
-Neural Engine split's own rows, and some speed: on a 20-core M5 Pro with
-Qwen3.8-27B MLX 4-bit and that adapter a decode cycle takes 1-3% longer and a
-9K-token prompt prefills 6% slower
-([how it runs](internals.md#lora-updates)).
+In `adapter_config.json`, `rank_pattern` overrides `r` and `alpha_pattern`
+overrides `lora_alpha` independently for each module. Ranks are integers
+from 1 to 256. Alpha and the scale (`alpha / r`, or `alpha / sqrt(r)` for
+rsLoRA) must be positive and finite. Each pattern key matches the module
+name after the optional prefix or a suffix starting after a dot, such as
+`linear_attn.out_proj`. A key must contain one or more letters, digits,
+underscores or dots. As in PEFT, each dot in the key matches any one
+character. If two keys in the same pattern give one module different
+values, Splash refuses the adapter.
+
+Splash accepts the following modules. For example, the query projection
+on layer 3 is `layers.3.self_attn.q_proj`.
+
+| Component | Module prefix | Projection names |
+|---|---|---|
+| Attention | `self_attn.` | `q_proj`, `k_proj`, `v_proj`, `o_proj` |
+| GDN | `linear_attn.` | `in_proj_qkv`, `in_proj_z`, `in_proj_b`, `in_proj_a`, `out_proj` |
+| Dense FFN | `mlp.` | `gate_proj`, `up_proj`, `down_proj` |
+| MoE shared expert | `mlp.shared_expert.` | `gate_proj`, `up_proj`, `down_proj` |
+| Vocabulary head | None | `lm_head` |
+
+Shared expert updates require Qwen4-35B-A3B or Qwen3.8-Flash-Next with
+looping off. An adapted shared expert runs separately on the GPU, which
+can increase the time per token.
+
+Routed experts (`target_parameters`), other families' shared experts,
+Inkling 2's layers, vision towers and multi-token prediction heads take no
+updates. Splash checks the configuration before the tensors. It refuses
+the whole adapter for settings such as DoRA, a bias, `modules_to_save` or
+`fan_in_fan_out`, for an unrecognized tensor path, a missing or duplicate
+matrix or a mismatch with the target's projections. For selected
+layers (`layers_to_transform`, with or without `layers_pattern`), Splash
+applies the modules the checkpoint holds.
+
+Splash applies the saved A and B matrices to the original base weights.
+It accepts boolean `init_lora_weights` values and the `gaussian`, `eva`,
+`orthogonal`, `mica` and `nora` initializers. For PiSSA, OLoRA, CorDA or
+LoftQ, export a standard LoRA update for the original base model before
+loading it. Editing the configuration alone does not convert the weights.
+
+An adapter trained on the unquantized model works with GGUF and MLX
+quantizations of that model. If the adapter uses its own chat template,
+[select that template](#custom-chat-templates) too.
+
+The DFlash2 draft uses the original weights, including the original
+vocabulary head. The adapted target checks every proposal. If the adapter
+changes which tokens the target prefers, it may accept fewer draft tokens.
+
+If the adapter changes any dense FFN gate, up or down projection, Splash
+runs the dense FFNs on the GPU. Adapters that leave these projections
+unchanged can still use [Neural Engine prefill](internals.md#neural-engine-prefill).
+
+Splash pads adapter ranks to multiples of 32. Active adapters stay in memory
+when `--idle-release` or `POST /v1/memory/release` releases the base weights.
+See [LoRA updates](internals.md#lora-updates) for the compute and memory
+requirements.
 
 ## Splash packages
 
