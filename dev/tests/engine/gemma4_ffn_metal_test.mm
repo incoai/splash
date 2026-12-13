@@ -5,7 +5,8 @@
 // - gemma4_geglu of gate | up side by side and of two buffers, Gemma's 2112;
 // - gemma4_ffn_output (F32 and bf16 weights) from a MoE step's scratch (MoE::plan of Gemma's shape at 2816 and 256
 //   columns): grouped expert rows in a scrambled order, a route a verified grouping left out (~0u), its fp32
-//   routing weights;
+//   routing weights; and served with 4 and 12 experts a token under --expert-weight-scale mass
+//   (MoeShape::massRanks 8), whose weights sum to 0.6 and 1.3 and scale the normed MoE output so;
 // each value within one bf16 step of the mirror's (the GPU's rsqrt, tanh and fused multiply-adds round apart from
 // the CPU's), the share bit for bit printed, and the row past the last untouched.
 //   gemma4-ffn-metal <splash.metallib>
@@ -296,9 +297,13 @@ int floatInputRouter(MetalBackend &backend, uint32_t rows) {
   return ok ? 0 : 1;
 }
 
-int ffnOutput(MetalBackend &backend, uint32_t width, uint32_t rows, bool float32) {
+// `experts` a token (0: Gemma's 8), their weights summing to `mass` under massRanks 8 (0: to 1, without).
+int ffnOutput(MetalBackend &backend, uint32_t width, uint32_t rows, bool float32, uint32_t experts = 0,
+              float mass = 0.0f) {
   ops::MoeShape shape = model::Gemma4Layout{}.moeBlockShape();
   shape.hiddenSize = width;
+  if (experts) shape.expertsPerToken = experts;
+  if (mass) shape.massRanks = 8;
   const ops::MoePlan plan = ops::MoE::plan(shape, rows, ops::MoeConfig{});
   const uint32_t routesPerRow = shape.routesPerToken(), routes = rows * routesPerRow;
   // Grouped rows in a scrambled order; row 0's last route left out.
@@ -311,7 +316,7 @@ int ffnOutput(MetalBackend &backend, uint32_t width, uint32_t rows, bool float32
   for (uint32_t r = 0; r < rows; ++r) {
     float sum = 0;
     for (uint32_t k = 0; k < routesPerRow; ++k) sum += routing[r * routesPerRow + k] = gamma(rng);
-    for (uint32_t k = 0; k < routesPerRow; ++k) routing[r * routesPerRow + k] /= sum;
+    for (uint32_t k = 0; k < routesPerRow; ++k) routing[r * routesPerRow + k] *= (mass ? mass : 1.0f) / sum;
   }
   const std::vector<float> expertOutput = bf16Values(size_t{routes} * width, 0.3f);
   const std::vector<float> dense = bf16Values(size_t{rows} * width, 2.0f), h = bf16Values(size_t{rows} * width, 4.0f);
@@ -342,13 +347,14 @@ int ffnOutput(MetalBackend &backend, uint32_t width, uint32_t rows, bool float32
     }
     const std::vector<float> row =
         gemma4_reference::outputRow(dense.data() + size_t{r} * width, rowRoutes, h.data() + size_t{r} * width,
-                                    w1.data(), w2.data(), wp.data(), layerScale, width, &terms);
+                                    w1.data(), w2.data(), wp.data(), layerScale, width, &terms, mass != 0.0f);
     expected.insert(expected.end(), row.begin(), row.end());
   }
   Comparison c;
   compare(c, out, expected, width, &terms);
   return report("gemma4_ffn_output" + std::string(float32 ? "_f32 " : " ") + std::to_string(rows) + " x " +
-                    std::to_string(width),
+                    std::to_string(width) +
+                    (mass ? ", " + std::to_string(routesPerRow) + " experts, mass " + std::to_string(mass) : ""),
                 c);
 }
 
@@ -374,6 +380,8 @@ int main(int argc, char **argv) {
       for (const uint32_t width : {2816u, 256u})
         for (const uint32_t rows : {1u, 9u, 64u}) failures += ffnOutput(backend, width, rows, true);
       failures += ffnOutput(backend, 2816, 9, false);
+      failures += ffnOutput(backend, 2816, 9, true, 4, 0.6f);
+      failures += ffnOutput(backend, 2816, 9, true, 12, 1.3f);
     } catch (const std::exception &error) {
       std::cerr << "FAIL: " << error.what() << '\n';
       return 1;

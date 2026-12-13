@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -158,6 +159,7 @@ void printUsage(std::string_view executable) {
       " [--expert-memory BYTES|auto|off] [--sparse-kv-memory BYTES|auto]"
       " [--kv-spill always] [--verify-rows auto|all] [--mtp-depth DEPTH] [--mtp-precision 4bit|bf16]"
       " [--mtp-keep-list FILE] [--output-keep-list FILE] [--log-reuse-divergence on|off]"
+      " [--experts-per-token N] [--expert-weight-scale raw|mass]"
       " [--max-concurrent-requests REQUESTS]");
   writeStderrLine("       " + command + " model-check mlx-affine none|safetensors CONFIG [SHARDS] [DRAFT_CONFIG]");
   writeStderrLine("       " + command + " model-check gguf none|gguf CONFIG GGUF_HEADERS [DRAFT_CONFIG]");
@@ -212,6 +214,51 @@ std::filesystem::path splashCaches() {
   const char *home = std::getenv("HOME");
   return home && *home ? std::filesystem::path(home) / "Library/Caches/Splash"
                        : std::filesystem::path();
+}
+
+// serve-native's --experts-per-token N (0: the model's) and
+// --expert-weight-scale raw|mass, taken out of argv before the engine reads
+// its options (takeServedExperts), then applied to the model it inspected
+// (serveExperts).
+// ponytail: read beside parseNativeArguments, whose runtime/engine line
+// budget is the owner's to raise; into NativeArguments once raised.
+struct ServedExperts final {
+  uint32_t perToken = 0;
+  bool mass = false;
+};
+ServedExperts takeServedExperts(int &argc, char **argv) {
+  ServedExperts served;
+  int kept = 0;
+  for (int index = 0; index < argc; ++index) {
+    const std::string_view option = argv[index];
+    if (option != "--experts-per-token" && option != "--expert-weight-scale") {
+      argv[kept++] = argv[index];
+      continue;
+    }
+    const std::string_view value = index + 1 < argc ? argv[++index] : "";
+    if (option == "--expert-weight-scale") {
+      if (value != "raw" && value != "mass") throw engine::UsageError("--expert-weight-scale requires raw or mass");
+      served.mass = value == "mass";
+    } else if (const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), served.perToken);
+               error != std::errc() || end != value.data() + value.size() || !served.perToken ||
+               served.perToken > model::kMaximumServedExpertsPerToken) {
+      throw engine::UsageError("--experts-per-token requires an integer in [1, " +
+                               std::to_string(model::kMaximumServedExpertsPerToken) + "]");
+    }
+  }
+  argc = kept;
+  return served;
+}
+// `model` served with `served`'s routing, whose start logs a MoE target's
+// experts a token and their weights' scale (model::routedExpertsLine).
+model::ModelDescriptor serveExperts(const model::ModelDescriptor &model, ServedExperts served) {
+  try {
+    model::ModelDescriptor result = model::servedExperts(model, served.perToken, served.mass);
+    if (const std::string line = model::routedExpertsLine(result); !line.empty()) logLine(line);
+    return result;
+  } catch (const std::invalid_argument &error) {
+    throw engine::UsageError(error.what());
+  }
 }
 
 engine::RuntimeBootstrapConfig
@@ -329,7 +376,9 @@ int serveNative(int argc, char **argv) {
 
   std::unique_ptr<engine::ServingRuntime> runtime;
   try {
-    const engine::NativeArguments arguments = engine::parseNativeArguments(argc, argv);
+    const ServedExperts experts = takeServedExperts(argc, argv);
+    engine::NativeArguments arguments = engine::parseNativeArguments(argc, argv);
+    arguments.model = serveExperts(arguments.model, experts);
     pressureMonitor.emplace(transport.controlNotifier());
     engine::StartupRetryWindow recovery(supervision::kStartRetryWindow);
     bool reportedRecoveryWait = false;

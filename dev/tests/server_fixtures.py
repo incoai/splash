@@ -1002,6 +1002,8 @@ def main_args(**overrides):
             "mtp_precision": "4bit",
             "mtp_keep_list": None,
             "output_keep_list": None,
+            "experts_per_token": None,
+            "expert_weight_scale": "raw",
             "decode_share": None,
             "gpu_share": 100,
             "max_concurrent_requests": serve_options.DEFAULT_CONCURRENT_REQUESTS,

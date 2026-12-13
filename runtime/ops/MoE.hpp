@@ -123,13 +123,20 @@ struct MoeShape final {
   uint32_t upSoftcap = 0;
   // The experts' gated activation (MoeActivation).
   MoeActivation activation = MoeActivation::Silu;
+  // A softmax router without a shared expert weights its expertsPerToken
+  // experts by their exps over the sum of the top massRanks' exps, 0 for
+  // their own (the softmax of their scores): Gemma 4 served with
+  // --expert-weight-scale mass, whose FFN end scales the normed MoE output
+  // by the weights' sum (Gemma4Ffn::addOutput).
+  uint32_t massRanks = 0;
 
   [[nodiscard]] constexpr bool valid() const noexcept {
     // Experts of an intermediate width that fills 64-column tiles, and a
     // routing compiled for the router, shared slices, gate and experts.
     return hiddenSize && hiddenSize % 256 == 0 && experts && expertsPerToken && expertsPerToken <= experts &&
            expertIntermediateSize && expertIntermediateSize % 64 == 0 && compiledRouting() &&
-           (selectionBias || routedScale == 1.0f);
+           (selectionBias || routedScale == 1.0f) &&
+           (!massRanks || (router == MoeRouter::Softmax && !sharedSlices && massRanks <= experts));
   }
   // The compiled routing of the router, the shared slices and the experts,
   // or none.

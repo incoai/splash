@@ -263,6 +263,14 @@ struct QwenTargetDimensions {
   // The factor the token table's rows are multiplied by as the first layer
   // reads them; 0 for 1. Gemma's sqrt(hiddenSize) rounded to bf16: 53.
   float embeddingScale = 0.0F;
+  // The routed experts a token takes as served (--experts-per-token,
+  // servedExperts), 0 for expertsPerToken, the model's own; with
+  // expertWeightMass (--expert-weight-scale mass) their weights keep the
+  // share of the model's own count's mass (ops::MoeShape::massRanks). Their
+  // MoE blocks' shape takes them (moeBlockShape); the configs' checks the
+  // model's count.
+  uint32_t servedExpertsPerToken = 0;
+  bool expertWeightMass = false;
 
   // One attention layer's geometry (attentionGeometry).
   struct AttentionGeometry final {
@@ -337,7 +345,7 @@ struct QwenTargetDimensions {
   [[nodiscard]] constexpr ops::MoeShape moeBlockShape() const noexcept {
     return {.hiddenSize = hiddenSize,
             .experts = experts,
-            .expertsPerToken = expertsPerToken,
+            .expertsPerToken = servedExpertsPerToken ? servedExpertsPerToken : expertsPerToken,
             .expertIntermediateSize = expertIntermediateSize,
             .router = moeRouter,
             .sharedSlices = sharedExpertSlices,
@@ -347,7 +355,8 @@ struct QwenTargetDimensions {
             .gateSoftcap = expertGateSoftcap,
             .upSoftcap = expertUpSoftcap,
             // Gemma 4's experts are GELU-tanh gated (geluFfn).
-            .activation = geluFfn ? ops::MoeActivation::GeluTanh : ops::MoeActivation::Silu};
+            .activation = geluFfn ? ops::MoeActivation::GeluTanh : ops::MoeActivation::Silu,
+            .massRanks = expertWeightMass && servedExpertsPerToken ? expertsPerToken : 0};
   }
   // The window the target serves with `scaling`: the native one, or YaRN's,
   // the native one times its factor, rounded to the nearest token so that a

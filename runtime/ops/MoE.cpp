@@ -488,7 +488,7 @@ void MoE::addRoutes(metal::CommandGraph &graph, const metal::MetalBuffer &input,
   if (floatInput && shape.sharedGate) throw std::invalid_argument("a shared expert gate reads bf16 router input");
   addGgufFloat(graph, input, router, scores, rows, width, 0, FloatOutput::Float32,
                floatInput ? FloatTile::Simdgroup : routerTile, inputType);
-  const MoeRouteParams route{rows, shape.hiddenSize, shape.experts, shape.expertsPerToken};
+  const MoeRouteParams route{rows, shape.hiddenSize, shape.experts, shape.expertsPerToken, shape.massRanks};
   const std::string select = routingKernel("moe_route_select_f32", shape, &CompiledMoeRouting::selectSuffix);
   if (shape.selectionBias) {
     graph.add(select, {scores, selectionBias, selected, routingWeights}, MoeBiasedRouteParams{route, shape.routedScale},

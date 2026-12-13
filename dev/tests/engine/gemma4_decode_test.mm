@@ -36,13 +36,18 @@
 // - A prompt's last row, which its chunk's last layer computes alone, has
 //   the logits of the row computed with every row of its chunk, under the
 //   vocabulary's head and under an output keep-list's (runLastRows).
+// - Served routing (--experts-per-token, --expert-weight-scale, runExperts) on
+//   a 32-expert, 8-a-token sibling: the model's own count decodes bit for bit
+//   as its routing, 4 raw and 4 mass decode apart, 12 and 16 run, and each
+//   prints the routed experts' share of a decode cycle's GPU time.
 //
-//   gemma4-decode METALLIB [mtp|keep|rows]
+//   gemma4-decode METALLIB [mtp|keep|rows|experts|digest]
 
 #include "TestCheckpoint.hpp"
 #include "engine/MemoryGovernor.hpp"
 #include "engine/RuntimeResources.hpp"
 #include "engine/Types.hpp"
+#include "metal/BackendInstrumentation.hpp"
 #include "metal/MetalBackend.hpp"
 #include "metal/CommandGraph.hpp"
 #include "metal/abi/KvExtent.h"
@@ -73,6 +78,7 @@
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <ranges>
 #include <set>
 #include <span>
 #include <stdexcept>
@@ -214,11 +220,15 @@ class Harness final {
 public:
   // With a drafter's tensors (model-mtp.safetensors beside the target's),
   // loaded 4-bit or as stored.
+  // Of `target`, served with `experts` routed experts a token and `mass`
+  // (model::servedExperts, as serve-native's --experts-per-token and
+  // --expert-weight-scale).
   explicit Harness(const char *metallib, std::vector<test::SyntheticTensor> drafter = {}, bool bfloat16 = false,
                    const std::string &name = "", std::filesystem::path keepList = {},
-                   std::filesystem::path outputKeepList = {})
+                   std::filesystem::path outputKeepList = {}, const model::Gemma4Layout &target = Harness::layout(),
+                   uint32_t experts = 0, bool mass = false)
       : drafter_(std::move(drafter)), bfloat16_(bfloat16), keepList_(std::move(keepList)),
-        outputKeepList_(std::move(outputKeepList)),
+        outputKeepList_(std::move(outputKeepList)), experts_(experts), mass_(mass), layout_(target),
         root_(std::filesystem::temp_directory_path() /
               ("gemma4-decode-test-" + std::to_string(getpid()) + name)),
         backend_(metallib), model_(load()), operators_(backend_.capabilities(), ops::Int8Activations::Off),
@@ -472,10 +482,11 @@ private:
     draft.hiddenSize = layout_.hiddenSize;
     draft.vocabularySize = layout_.vocabularySize;
     draft.targetLayerCount = 1;
-    const model::ModelDescriptor descriptor =
+    const model::ModelDescriptor descriptor = model::servedExperts(
         model::makeModelDescriptor("gemma4-decode-test", layout_, draft,
                                    ops::visionLayout(layout_.visionTower, layout_.hiddenSize),
-                                   model::TargetSource::Safetensors, model::VisionSource::None);
+                                   model::TargetSource::Safetensors, model::VisionSource::None),
+        experts_, mass_);
     require(descriptor.valid() && descriptor.draft.absent(), "the small Gemma 4 has no draftless descriptor");
     return model::loadModel(backend_, root_, descriptor,
                             {.mtpBfloat16 = bfloat16_, .mtpKeepList = keepList_, .outputKeepList = outputKeepList_});
@@ -492,6 +503,7 @@ private:
     return item;
   }
 
+public:
   // Gemma 4 26B-A4B's attention, the geometries its kernels are compiled for
   // (two sliding layers and a full one, the window 1,024 tokens), around a
   // width, a vocabulary, a dense FFN and a MoE small enough to write.
@@ -510,12 +522,15 @@ private:
     return layout;
   }
 
+private:
   std::vector<test::SyntheticTensor> drafter_;
   bool bfloat16_ = false;
   std::filesystem::path keepList_, outputKeepList_;
+  uint32_t experts_ = 0;
+  bool mass_ = false;
   // The target's token table's 4-bit codes (seeded), eight a U32.
   std::vector<uint8_t> embeddingCodes_;
-  model::Gemma4Layout layout_ = layout();
+  model::Gemma4Layout layout_;
   std::filesystem::path root_;
   metal::MetalBackend backend_;
   model::LoadedModel model_;
@@ -1530,6 +1545,141 @@ int runLastRows(const char *metallib) {
   return failures;
 }
 
+// A decode of the anchors alone (a 300-token prompt's prefill, then 32
+// one-row steps) on `harness`'s own runtime.
+Decoded plainDecode(Harness &harness, uint32_t answer = 32, uint32_t promptTokens = 300) {
+  const std::unique_ptr<model::Runtime> runtime = harness.runtime();
+  Request request{novel(promptTokens, harness.vocabulary(), 5)};
+  request.ignoreStops = true;
+  return harness.decode(*runtime, request, Rows::Anchors, answer);
+}
+
+// FNV-1a of a plain decode's tokens and logits' bytes: `gemma4-decode
+// METALLIB digest` prints the small Gemma 4's, its own routing's, so that a
+// build compares bit for bit with another (the one before
+// --experts-per-token's).
+uint64_t decodeDigest(const Decoded &decoded) {
+  uint64_t hash = 1469598103934665603ULL;
+  const auto add = [&](const void *data, size_t bytes) {
+    for (size_t at = 0; at < bytes; ++at) hash = (hash ^ static_cast<const uint8_t *>(data)[at]) * 1099511628211ULL;
+  };
+  add(decoded.tokens.data(), decoded.tokens.size() * sizeof(uint32_t));
+  for (const std::vector<float> &row : decoded.logits) add(row.data(), row.size() * sizeof(float));
+  return hash;
+}
+
+// GPU seconds of a plain decode's dispatches, each its own command
+// (BackendInstrumentation's dispatch profiling): all, the routed experts'
+// (moe_*: selection, grouping, gather, expert passes) and the selection's.
+struct DecodeTime final {
+  double total = 0.0, experts = 0.0, selection = 0.0;
+};
+DecodeTime profiledDecode(Harness &harness, uint32_t answer) {
+  metal::BackendInstrumentation::setDispatchProfiling(harness.backend(), true);
+  (void)plainDecode(harness, answer, 8);
+  metal::BackendInstrumentation::setDispatchProfiling(harness.backend(), false);
+  DecodeTime time;
+  for (const metal::DispatchTiming &dispatch : metal::BackendInstrumentation::takeDispatchProfile(harness.backend())) {
+    time.total += dispatch.gpuSeconds;
+    if (dispatch.pipelineName.starts_with("moe_")) time.experts += dispatch.gpuSeconds;
+    if (dispatch.pipelineName.starts_with("moe_route_select")) time.selection += dispatch.gpuSeconds;
+  }
+  return time;
+}
+
+// --experts-per-token and --expert-weight-scale (model::servedExperts) on a
+// sibling of the small Gemma 4 of 32 experts, 8 a token, as the 26B-A4B's
+// 128 and 8: the model's own count, raw or mass, decodes bit for bit as the
+// model's routing and keeps its cache; 4 raw and 4 mass decode other logits
+// than it and than each other, each with a cache of its own; 12 and 16 decode
+// to their end, finite. Refusals: another target, a count past 16 or the
+// experts. Each prints a decode cycle's GPU time and the routed experts'
+// share of it, its 8-token prompt's prefill taken out.
+int runExperts(const char *metallib) {
+  int failures = 0;
+  const auto fail = [&](const std::string &message) {
+    std::printf("FAILED: experts %s\n", message.c_str());
+    ++failures;
+  };
+  model::Gemma4Layout wide = Harness::layout();
+  wide.experts = 32;
+  wide.expertsPerToken = 8;
+  struct Served final {
+    const char *name;
+    uint32_t experts;
+    bool mass;
+  };
+  const std::vector<Served> runs{{"model's 8", 0, false}, {"8 raw", 8, false}, {"8 mass", 8, true},
+                                 {"4 raw", 4, false},      {"4 mass", 4, true}, {"12 raw", 12, false},
+                                 {"12 mass", 12, true},    {"16 raw", 16, false}, {"16 mass", 16, true}};
+  std::map<std::string, Decoded> decoded;
+  std::map<std::string, std::string> namespaces;
+  for (const Served &served : runs) {
+    Harness harness(metallib, {}, false, "-experts-" + std::to_string(served.experts) + (served.mass ? "m" : "r"), {},
+                    {}, wide, served.experts, served.mass);
+    if (served.experts == 0) {
+      // Refusals, by the model's descriptor.
+      const model::ModelDescriptor &descriptor = harness.model().descriptor;
+      for (const auto &[experts, what] : std::vector<std::pair<uint32_t, std::string>>{{17, "17"}, {33, "33"}}) {
+        bool refused = false;
+        try {
+          (void)model::servedExperts(descriptor, experts, false);
+        } catch (const std::invalid_argument &) {
+          refused = true;
+        }
+        if (!refused) fail(what + " experts a token of 32 were served");
+      }
+      bool otherRefused = false;
+      try {
+        (void)model::servedExperts(model::ModelDescriptor{}, 4, false);
+      } catch (const std::invalid_argument &) {
+        otherRefused = true;
+      }
+      if (!otherRefused) fail("another target than Gemma 4's took --experts-per-token");
+      if (!(model::servedExperts(descriptor, 8, true).target == descriptor.target) ||
+          !(model::servedExperts(descriptor, 0, true).target == descriptor.target))
+        fail("the model's own count or mass alone changed its layout");
+    }
+    const ops::MoeShape shape = std::get<model::Gemma4Layout>(harness.model().descriptor.target).moeBlockShape();
+    Decoded &own = decoded[served.name] = plainDecode(harness);
+    namespaces[served.name] = harness.cacheNamespace();
+    const bool finite = std::ranges::all_of(own.logits, [](const std::vector<float> &row) {
+      return std::ranges::all_of(row, [](float value) { return std::isfinite(value); });
+    });
+    if (own.tokens.size() != 32 || !finite) fail(std::string(served.name) + " decoded no 32 tokens of finite logits");
+    // A cycle's time: a decode of 33 tokens' less one of 1, over the 32 cycles between.
+    (void)profiledDecode(harness, 1);
+    const DecodeTime one = profiledDecode(harness, 1), more = profiledDecode(harness, 33);
+    const double cycle = (more.total - one.total) / 32, experts = (more.experts - one.experts) / 32,
+                 selection = (more.selection - one.selection) / 32;
+    std::printf("experts %-9s served %2u a token, mass ranks %u: digest %016llx, cycle %.1f us, routed experts "
+                "%.1f us (%.1f%%, selection %.1f us)\n",
+                served.name, shape.expertsPerToken, shape.massRanks,
+                static_cast<unsigned long long>(decodeDigest(own)), cycle * 1e6, experts * 1e6,
+                cycle > 0 ? experts / cycle * 100 : 0.0, selection * 1e6);
+  }
+  const auto same = [&](const char *a, const char *b) {
+    return decoded[a].tokens == decoded[b].tokens && decoded[a].logits == decoded[b].logits;
+  };
+  // Where logits part: the first row (the prompt's prefill) and the decode's.
+  const auto parts = [&](const char *a, const char *b) {
+    const auto &x = decoded[a].logits, &y = decoded[b].logits;
+    return x.size() == y.size() && x.front() != y.front() &&
+           std::ranges::any_of(std::views::iota(size_t{1}, x.size()), [&](size_t row) { return x[row] != y[row]; });
+  };
+  if (!same("model's 8", "8 raw") || !same("model's 8", "8 mass"))
+    fail("the model's own count decodes other logits than its routing");
+  if (namespaces["model's 8"] != namespaces["8 raw"] || namespaces["model's 8"] != namespaces["8 mass"])
+    fail("the model's own count keeps a cache of its own");
+  if (!parts("4 raw", "model's 8") || !parts("4 mass", "model's 8") || !parts("4 raw", "4 mass") ||
+      !parts("16 raw", "16 mass"))
+    fail("4 or 16 experts, raw or mass, decode the logits of another routing in prefill or decode");
+  std::set<std::string> distinct;
+  for (const auto &[name, space] : namespaces) distinct.insert(space);
+  if (distinct.size() != runs.size() - 2) fail("a served routing shares another's cache");
+  return failures;
+}
+
 int run(const char *metallib) {
   Harness harness(metallib);
   const uint32_t vocabulary = harness.vocabulary();
@@ -1785,17 +1935,26 @@ int main(int argc, char **argv) {
   @autoreleasepool {
     try {
       const std::string_view only = argc == 3 ? argv[2] : "";
-      if (argc != 2 && only != "mtp" && only != "keep" && only != "rows") {
-        std::cerr << "usage: gemma4-decode METALLIB [mtp|keep|rows]\n";
+      if (argc != 2 && only != "mtp" && only != "keep" && only != "rows" && only != "experts" && only != "digest") {
+        std::cerr << "usage: gemma4-decode METALLIB [mtp|keep|rows|experts|digest]\n";
         return 2;
       }
-      const int mtp = argc == 2 || only == "mtp" ? runMtp(argv[1]) : 0;
-      if (argc == 2 || only == "mtp") std::printf("gemma4-decode MTP: %d failures\n", mtp);
-      const int keep = argc == 2 || only == "keep" ? runOutputKeep(argv[1]) : 0;
-      if (argc == 2 || only == "keep") std::printf("gemma4-decode output keep-list: %d failures\n", keep);
-      const int rows = argc == 2 || only == "rows" ? runLastRows(argv[1]) : 0;
-      if (argc == 2 || only == "rows") std::printf("gemma4-decode last rows: %d failures\n", rows);
-      return (argc == 3 ? 0 : run(argv[1])) || mtp || keep || rows ? 1 : 0;
+      if (only == "digest") {
+        Harness harness(argv[1]);
+        std::printf("gemma4-decode digest %016llx\n",
+                    static_cast<unsigned long long>(decodeDigest(plainDecode(harness))));
+        return 0;
+      }
+      const bool all = argc == 2;
+      const int mtp = all || only == "mtp" ? runMtp(argv[1]) : 0;
+      if (all || only == "mtp") std::printf("gemma4-decode MTP: %d failures\n", mtp);
+      const int keep = all || only == "keep" ? runOutputKeep(argv[1]) : 0;
+      if (all || only == "keep") std::printf("gemma4-decode output keep-list: %d failures\n", keep);
+      const int rows = all || only == "rows" ? runLastRows(argv[1]) : 0;
+      if (all || only == "rows") std::printf("gemma4-decode last rows: %d failures\n", rows);
+      const int experts = all || only == "experts" ? runExperts(argv[1]) : 0;
+      if (all || only == "experts") std::printf("gemma4-decode served experts: %d failures\n", experts);
+      return (all ? run(argv[1]) : 0) || mtp || keep || rows || experts ? 1 : 0;
     } catch (const std::exception &error) {
       std::cerr << "gemma4-decode: " << error.what() << '\n';
       return 1;

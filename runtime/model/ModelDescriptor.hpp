@@ -168,6 +168,18 @@ inspectModelRoot(const std::filesystem::path &root);
 // the family's YaRN window, or the native one of a family YaRN does not
 // serve, or for a model that is already scaled.
 [[nodiscard]] ModelDescriptor servedFor(ModelDescriptor model, uint32_t contextTokens);
+// The most routed experts a token takes as served (--experts-per-token).
+inline constexpr uint32_t kMaximumServedExpertsPerToken = 16;
+// `model` routing `expertsPerToken` experts a token, 0 for its own count,
+// their weights the softmax of theirs or with `mass` their share of its own
+// count's mass (QwenTargetDimensions::servedExpertsPerToken,
+// expertWeightMass). Its own count serves as it loads, under either scale.
+// std::invalid_argument for a target other than Gemma 4's and a count past
+// kMaximumServedExpertsPerToken or its experts.
+[[nodiscard]] ModelDescriptor servedExperts(ModelDescriptor model, uint32_t expertsPerToken, bool mass);
+// The start's line naming a MoE target's routed experts a token, of how
+// many, and their weights' scale as served; empty for a dense target.
+[[nodiscard]] std::string routedExpertsLine(const ModelDescriptor &model);
 // `model` with the loop adapter in `adapter` (model/Qwen4Loop.hpp): its
 // manifest's loop over the target's layers (Qwen4ExpLayout::withLoop), the
 // KV and state of every layer application, the draft reading the last pass's

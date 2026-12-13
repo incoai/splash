@@ -74,16 +74,21 @@ struct Route {
   const float *output; // nullptr: a route a verified grouping left out
 };
 // gemma4_ffn_output of one row: the dense FFN's bf16 output, the routes in route order, h, the three weights and
-// layer_output_scale.
+// layer_output_scale; with `mass`, the normed MoE output times the sum of the row's routing weights
+// (ops::MoeShape::massRanks).
 inline std::vector<float> outputRow(const float *dense, const std::vector<Route> &routes, const float *h,
                                     const float *denseOutputNorm, const float *moeOutputNorm,
                                     const float *ffnOutputNorm, float layerOutputScale, uint32_t width,
-                                    std::vector<float> *magnitudes = nullptr) {
+                                    std::vector<float> *magnitudes = nullptr, bool mass = false) {
   std::vector<float> moe(width, 0.0f), sum(width), out(width);
-  for (const Route &route : routes)
+  float weights = 0.0f;
+  for (const Route &route : routes) {
+    weights += route.weight;
     if (route.output)
       for (uint32_t i = 0; i < width; ++i) moe[i] += route.weight * route.output[i];
-  const float denseInverse = inverseRms(dense, width), moeInverse = inverseRms(moe.data(), width);
+  }
+  const float denseInverse = inverseRms(dense, width),
+              moeInverse = inverseRms(moe.data(), width) * (mass ? weights : 1.0f);
   for (uint32_t i = 0; i < width; ++i)
     sum[i] = (dense[i] * denseInverse) * denseOutputNorm[i] + (moe[i] * moeInverse) * moeOutputNorm[i];
   const float sumInverse = inverseRms(sum.data(), width);

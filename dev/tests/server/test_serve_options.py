@@ -191,6 +191,16 @@ OPTIONS = {
         },
         ("", " "),
     ),
+    "--experts-per-token": values(
+        "--experts-per-token",
+        {"1": 1, "4": 4, "16": 16},
+        ("", "0", "17", "-1", "four"),
+    ),
+    "--expert-weight-scale": values(
+        "--expert-weight-scale",
+        {"raw": "raw", "mass": "mass"},
+        ("", "Mass", "norm"),
+    ),
     "--mtp-precision": values(
         "--mtp-precision",
         {"4bit": "4bit", "bf16": "bf16"},
@@ -687,6 +697,15 @@ class ServeOptionsTests(unittest.TestCase):
                     ),
                     [args.binary, "serve-native", args.model_root, *arguments],
                 )
+        # The served routing, which serve-native reads before the engine's
+        # options (runtime/main.mm takeServedExperts), left out at its defaults.
+        routing = ["--experts-per-token", "4", "--expert-weight-scale", "mass"]
+        self.assertEqual(
+            api._native_command(
+                api.parse_args([*required, *routing]), args.model_root, None
+            ),
+            [args.binary, "serve-native", args.model_root, "auto", "auto", *routing],
+        )
 
     def test_a_relaunch_starts_with_the_gpu_share_set_last(self):
         """A relaunch after POST /v1/gpu-share starts with the share it

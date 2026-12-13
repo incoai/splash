@@ -12,7 +12,8 @@
 //   3. addDense: the dense FFN, down(gelu_tanh(gate x) * up x), beside the MoE block (it may run beside a streamed
 //      block's load).
 //   4. addOutput: rms(rms(dense) * post_ffw_norm_1 + rms(sum of routes) * post_ffw_norm_2) * post_ffw_norm + h,
-//      times layer_output_scale: the layer's output, the next layer's residual.
+//      times layer_output_scale: the layer's output, the next layer's residual. Under MoeShape::massRanks
+//      rms(sum of routes) is times the row's routing weights' sum (arXiv 2612.13386's token alpha, after the norm).
 // Every norm's epsilon is SPLASH_RMS_EPSILON (1e-6, Gemma's), its weights plain w (not 1 + w).
 
 #include "metal/CommandGraph.hpp"
@@ -90,7 +91,9 @@ struct Gemma4Ffn final {
   // The kernels' parameters, checked: 1 to SPLASH_PREFILL_TOKEN_BUDGET rows of 1 to GEMMA4_FFN_MAXIMUM_WIDTH values,
   // and at least one route a row. Throw std::invalid_argument otherwise.
   [[nodiscard]] static Gemma4FfnInputParams inputParams(uint32_t rows, uint32_t width);
-  [[nodiscard]] static Gemma4FfnOutputParams outputParams(uint32_t rows, uint32_t width, uint32_t routesPerRow);
+  // With `mass`, the normed MoE output is times its routing weights' sum (MoeShape::massRanks).
+  [[nodiscard]] static Gemma4FfnOutputParams outputParams(uint32_t rows, uint32_t width, uint32_t routesPerRow,
+                                                          bool mass = false);
   // gelu(gate) * up of rows of `width`, gate's from column gateOffset of rows gateStride apart, up's from upOffset of
   // rows upStride apart, each within its stride.
   [[nodiscard]] static Gemma4GegluParams gegluParams(uint32_t rows, uint32_t width, uint32_t gateStride,

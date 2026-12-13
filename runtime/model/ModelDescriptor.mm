@@ -1505,6 +1505,32 @@ ModelDescriptor servedFor(ModelDescriptor model, uint32_t contextTokens) {
   return model;
 }
 
+ModelDescriptor servedExperts(ModelDescriptor model, uint32_t expertsPerToken, bool mass) {
+  if (!expertsPerToken && !mass) return model;
+  auto *gemma = std::get_if<Gemma4Layout>(&model.target);
+  if (!gemma) throw std::invalid_argument("--experts-per-token and --expert-weight-scale take a Gemma 4 target");
+  if (expertsPerToken > std::min(kMaximumServedExpertsPerToken, gemma->experts))
+    throw std::invalid_argument("--experts-per-token: at most " +
+                                std::to_string(std::min(kMaximumServedExpertsPerToken, gemma->experts)));
+  gemma->servedExpertsPerToken = expertsPerToken == gemma->expertsPerToken ? 0 : expertsPerToken;
+  gemma->expertWeightMass = mass && gemma->servedExpertsPerToken;
+  return model;
+}
+
+std::string routedExpertsLine(const ModelDescriptor &model) {
+  return std::visit(
+      [](const auto &layout) -> std::string {
+        if (layout.ffnKind != QwenFfnKind::SparseMoe) return {};
+        const ops::MoeShape shape = layout.moeBlockShape();
+        return "Routed experts: " + std::to_string(shape.expertsPerToken) + " a token of " +
+               std::to_string(shape.experts) + ", weights " +
+               (shape.massRanks ? "mass (their share of the top " + std::to_string(shape.massRanks) + "'s softmax)"
+                                : std::string("raw")) +
+               (layout.servedExpertsPerToken ? "" : ", the model's own routing") + ".";
+      },
+      model.target);
+}
+
 ModelDescriptor withLoopAdapter(ModelDescriptor model, const std::filesystem::path &adapter) {
   @autoreleasepool {
     const auto *target = std::get_if<Qwen4ExpLayout>(&model.target);

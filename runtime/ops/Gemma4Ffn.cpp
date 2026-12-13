@@ -34,10 +34,10 @@ Gemma4FfnInputParams Gemma4Ffn::inputParams(uint32_t rows, uint32_t width) {
   return {rows, width, gemma4RouterScale(width), 0};
 }
 
-Gemma4FfnOutputParams Gemma4Ffn::outputParams(uint32_t rows, uint32_t width, uint32_t routesPerRow) {
+Gemma4FfnOutputParams Gemma4Ffn::outputParams(uint32_t rows, uint32_t width, uint32_t routesPerRow, bool mass) {
   requireRows(rows, width);
   if (!routesPerRow) throw std::invalid_argument("Gemma 4 FFN output: a MoE step routes each row");
-  return {rows, width, routesPerRow, 0};
+  return {rows, width, routesPerRow, mass};
 }
 
 Gemma4GegluParams Gemma4Ffn::gegluParams(uint32_t rows, uint32_t width, uint32_t gateStride, uint32_t gateOffset,
@@ -127,7 +127,7 @@ void Gemma4Ffn::addOutput(metal::CommandGraph &graph, const metal::MetalBuffer &
                           const metal::MetalBuffer &output) {
   const MoeShape shape = plan.shape();
   const uint32_t rows = plan.rows(), width = shape.hiddenSize, routes = shape.routesPerToken();
-  const Gemma4FfnOutputParams params = outputParams(rows, width, routes);
+  const Gemma4FfnOutputParams params = outputParams(rows, width, routes, shape.massRanks != 0);
   const uint64_t bytes = bf16Rows(rows, width);
   requireBytes(dense, bytes, "Gemma 4 dense FFN output");
   requireBytes(h, bytes, "Gemma 4 h");

@@ -44,6 +44,9 @@ MAX_CONCURRENT_REQUESTS = 8
 # otherwise, and the most a cycle verifies (model::kMaximumMtpDepth).
 DEFAULT_MTP_DEPTH = 4
 MAX_MTP_DEPTH = 15
+# The most routed experts a Gemma 4 token takes as served
+# (model::kMaximumServedExpertsPerToken).
+MAX_EXPERTS_PER_TOKEN = 16
 # The port both commands serve on unless --port names another, or for the
 # launcher SPLASH_PORT does.
 DEFAULT_PORT = 8000
@@ -394,6 +397,18 @@ def parse_mtp_keep_list(value):
     if not value.strip():
         raise argparse.ArgumentTypeError("must name a keep-list file")
     return Path(value).expanduser().absolute()
+
+
+def parse_experts_per_token(value):
+    try:
+        experts = int(value)
+    except ValueError:
+        experts = 0
+    if not 1 <= experts <= MAX_EXPERTS_PER_TOKEN:
+        raise argparse.ArgumentTypeError(
+            f"must be a number of experts from 1 to {MAX_EXPERTS_PER_TOKEN}"
+        )
+    return experts
 
 
 def parse_decode_share(value):
@@ -1299,6 +1314,33 @@ SERVE_OPTIONS = (
             "token of the chat format (default: every token)",
         ),
         engine=EngineArgument("--output-keep-list"),
+    ),
+    ServeOption(
+        "--experts-per-token",
+        "requests",
+        dict(
+            type=parse_experts_per_token,
+            default=None,
+            metavar="N",
+            help="routed experts a Gemma 4 token takes, 1 to "
+            f"{MAX_EXPERTS_PER_TOKEN} and at most the model's experts; "
+            "its persistent cache is its own (default: the model's, 8)",
+        ),
+        engine=EngineArgument("--experts-per-token"),
+    ),
+    ServeOption(
+        "--expert-weight-scale",
+        "requests",
+        dict(
+            choices=("raw", "mass"),
+            default="raw",
+            help="the weights of a Gemma 4 token's routed experts under "
+            "--experts-per-token: raw, the softmax of the chosen experts' "
+            "scores, as the model routes its own count; mass, the MoE "
+            "output after its norm times the chosen experts' share of the "
+            "model's own count's softmax mass (default: raw)",
+        ),
+        engine=EngineArgument("--expert-weight-scale"),
     ),
     ServeOption(
         "--allow-idle-sleep",

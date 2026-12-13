@@ -163,6 +163,12 @@ using namespace moe_fixture;
 #ifndef GGUF_MOE_GELU_TANH
 #define GGUF_MOE_GELU_TANH false
 #endif
+// gguf-moe-gemma-n4-mass and -n16-mass: Gemma 4 served with 4 and 16 experts
+// a token whose weights are their exps over the top 8's
+// (ops::MoeShape::massRanks, --expert-weight-scale mass).
+#ifndef GGUF_MOE_MASS_RANKS
+#define GGUF_MOE_MASS_RANKS 0
+#endif
 constexpr uint32_t kHidden = GGUF_MOE_HIDDEN;
 constexpr uint32_t kIntermediate = GGUF_MOE_INTERMEDIATE;
 constexpr uint32_t kExperts = GGUF_MOE_EXPERTS;
@@ -181,7 +187,10 @@ constexpr MoeShape kShape{.hiddenSize = kHidden,
                           .gateSoftcap = GGUF_MOE_GATE_SOFTCAP,
                           .upSoftcap = GGUF_MOE_UP_SOFTCAP,
                           .activation = GGUF_MOE_GELU_TANH ? splash::ops::MoeActivation::GeluTanh
-                                                           : splash::ops::MoeActivation::Silu};
+                                                           : splash::ops::MoeActivation::Silu,
+                          .massRanks = GGUF_MOE_MASS_RANKS};
+// The ranks whose weights' sum each weight divides.
+constexpr uint32_t kMassRanks = GGUF_MOE_MASS_RANKS ? GGUF_MOE_MASS_RANKS : kTopK;
 static_assert(kShape.valid(), "the test's routing is compiled");
 // The 64-row passes are compiled for a routing of one shared slice or none
 // (ops::MoePlan refuses two slices 64-row tiles): gguf-moe-sigmoid runs 8- and
@@ -1033,14 +1042,15 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
     // fp32 weights: a softmax weight moves by at most twice the largest score
     // error of the routes (relative), a sigmoid by its argument's error, and
     // a sigmoid over the sum of the top k's sigmoids by twice it; the
-    // routing's scale multiplies them.
+    // routing's scale multiplies them. Under mass ranks a softmax weight is
+    // its exp over the sum of the top kMassRanks' exps.
     const auto weight = [&](uint32_t rank) {
       return kShape.router == splash::ops::MoeRouter::Softmax ? std::exp(score[order[rank]] - score[order[0]])
                                                               : sigmoid(score[order[rank]]);
     };
     double denominator = 0, scoreError = 0;
-    for (uint32_t rank = 0; rank < kTopK; ++rank) {
-      denominator += weight(rank);
+    for (uint32_t rank = 0; rank < std::max(kTopK, kMassRanks); ++rank) {
+      if (rank < kMassRanks) denominator += weight(rank);
       scoreError = std::max(scoreError, bound[order[rank]]);
     }
     for (uint32_t rank = 0; rank < kTopK; ++rank) {

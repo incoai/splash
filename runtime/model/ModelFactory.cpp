@@ -210,6 +210,12 @@ LoadedModel loadModel(metal::MetalBackend &backend,
                  result.draft.files.end());
   records.insert(records.end(), result.vision.files.begin(),
                  result.vision.files.end());
+  // Served routing (servedExperts) computes other K/V and step costs: a cache
+  // and costs of its own.
+  if (const auto *gemma = std::get_if<Gemma4Layout>(&result.descriptor.target); gemma && gemma->servedExpertsPerToken)
+    records.push_back({.relativePath = "served-routing",
+                       .formats = "experts " + std::to_string(gemma->servedExpertsPerToken) +
+                                  (gemma->expertWeightMass ? " mass" : " raw")});
   result.manifestFingerprintSha256 = weightManifestFingerprint(records);
   result.cacheFingerprintSha256 = cacheFingerprint(std::move(records));
   // A model with a LoRA adapter keeps its namespace whole, the adapter's

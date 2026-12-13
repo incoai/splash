@@ -34,12 +34,13 @@ struct Gemma4FfnInputParams {
 // (each row's routes_per_row grouped expert outputs and fp32 routing
 // weights, ops::MoE::addExpertOutputs) through post_ffw_norm_1 and
 // post_ffw_norm_2, summed, through post_ffw_norm, onto h, times the layer's
-// layer_output_scale.
+// layer_output_scale. With mass set, the normed MoE output is times the sum
+// of its row's routing weights (ops::MoeShape::massRanks).
 struct Gemma4FfnOutputParams {
   uint32_t rows;
   uint32_t width;
   uint32_t routes_per_row;
-  uint32_t padding;
+  uint32_t mass;
 };
 
 // gemma4_geglu: gelu_pytorch_tanh(gate) * up of `rows` rows of `width`

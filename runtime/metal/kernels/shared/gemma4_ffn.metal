@@ -137,8 +137,16 @@ inline void gemma4_ffn_output_row(device const bfloat *dense, device const bfloa
   }
   const float dense_inverse =
       rms_inverse_of_sums(dense_squares, p.width, reductions[0], thread_index, lane, simd_group);
-  const float moe_inverse =
+  float moe_inverse =
       rms_inverse_of_sums(gemma4_squares(m), p.width, reductions[1], thread_index, lane, simd_group);
+  // Under mass the weights sum to the top routes' share of the mass ranks', the
+  // factor the norm would otherwise take back.
+  if (p.mass) {
+    float total = 0.0f;
+    for (uint slot = 0; slot < p.routes_per_row; ++slot)
+      total += routing_weights[first_route + slot];
+    moe_inverse *= total;
+  }
   for (uint i = 0; i < GEMMA4_FFN_COLUMNS; ++i) {
     const uint column = thread_index + GEMMA4_FFN_THREADS * i;
     // ffn_moe_combined = ffn_mlp + ffn_moe.
