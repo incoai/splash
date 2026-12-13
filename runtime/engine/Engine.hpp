@@ -587,9 +587,6 @@ private:
     std::vector<StateBoundary> stateBoundaries;
     size_t stateBoundaryCursor = 0;
     StateCheckpoint latestCheckpoint;
-    // Its reply's states of no bytes kept behind latestCheckpoint, oldest
-    // first: with it, the reply's tail (kReplyTailStates).
-    std::vector<StateCheckpoint> replyTail;
     // The page its reply's capture claim was refused at (reserveReplyCapture).
     uint32_t captureRefusedAt = 0;
     // Its prompt rendered an earlier reply back (CacheLookup::rendersReply):
@@ -924,15 +921,20 @@ private:
   // page; 4 pages (128 tokens) hold that with a page to spare. Each state
   // kept costs every count of the cache a search (Cache::releasedUnits).
   static constexpr size_t kReplyTailStates = 4;
-  // The tails of ended replies kept at once; the oldest beyond them goes
-  // down to its last state.
+  // The replies' tails kept at once, live and ended: beyond them the oldest
+  // state that a reply's last kept retires.
   // ponytail: a fixed count, by lanes if more conversations than these idle
   // at once and resume short of their replies' ends.
   static constexpr size_t kReplyTails = 16;
-  // Retires the tail's states but its last, which stays as a reply's last
-  // state did before its tail was kept, and `kept`, the one a start restored.
-  void retireReplyTail(const std::vector<StateCheckpoint> &tail, uint64_t kept);
-  std::vector<std::vector<StateCheckpoint>> replyTails_;
+  // The states the replies' tails keep behind each one's last, the oldest
+  // first, and the requests whose replies they are.
+  struct ReplyTail { StateCheckpoint point; uint64_t request; };
+  std::vector<ReplyTail> replyTails_;
+  // Retires the replies' tail states of the request, the oldest first, while
+  // it has `beyond` or more, unless a lane holds one.
+  void retireReplyTail(uint64_t request, size_t beyond = 1);
+  // Retires the replyTails_ entry, unless a lane holds its state.
+  void retireTailState(size_t index);
   // Publishes the request's complete blocks up to committedTokens and keeps
   // the tokens of those found cached for its next command to read.
   void publishCommittedBlocks(Request &request, uint32_t committedTokens);

@@ -1261,18 +1261,11 @@ void Engine::completeAdmission(Request &active, CacheLookup &lookup,
   if (lookup.state) {
     active.unprovenState = lookup.state->kvBlock();
     active.latestCheckpoint = cache_.checkpointState(lookup.state->kvBlock());
-    // A start from a state of an ended reply's tail goes on from that
-    // reply: the tail's other states retire, as a reply's states did when
-    // each retired the one before it.
-    const auto ended = std::find_if(replyTails_.begin(), replyTails_.end(), [&](const auto &tail) {
-      return std::any_of(tail.begin(), tail.end(), [&](const StateCheckpoint &point) {
-        return point.kvBlock == lookup.state->kvBlock();
-      });
-    });
-    if (!resuming && ended != replyTails_.end()) {
-      retireReplyTail(*ended, lookup.state->kvBlock());
-      replyTails_.erase(ended);
-    }
+    // A start from a reply's tail goes on from that reply: its tail retires.
+    const auto tail = std::ranges::find(replyTails_, active.latestCheckpoint.kvBlock,
+                                        [](const ReplyTail &each) { return each.point.kvBlock; });
+    if (!resuming && tail != replyTails_.end())
+      retireReplyTail(tail->request);
     // A restored replay point of the prompt already has the ordinary state
     // the lane needs, in whichever tier holds it: a promotion that found no
     // cache slot leaves it on disk. Other restored progress points, the end of
@@ -1518,16 +1511,21 @@ bool Engine::retireCheckpoint(Request &active) {
   return true;
 }
 
-void Engine::retireReplyTail(const std::vector<StateCheckpoint> &tail, uint64_t kept) {
-  for (size_t index = 0; index + 1 < tail.size(); ++index) {
-    const StateCheckpoint point = tail[index];
-    // A lane that holds one as its recovery point retires it as it rolls.
-    if (point.kvBlock != kept && std::none_of(requests_.begin(), requests_.end(), [&](const auto &entry) {
-          return !entry.second.finalized && entry.second.latestCheckpoint.kvBlock == point.kvBlock &&
-                 entry.second.latestCheckpoint.publication == point.publication;
-        }))
-      static_cast<void>(cache_.retireCheckpointState(point));
-  }
+void Engine::retireReplyTail(uint64_t request, size_t beyond) {
+  const auto own = [&](const ReplyTail &tail) { return tail.request == request; };
+  while (static_cast<size_t>(std::ranges::count_if(replyTails_, own)) >= beyond)
+    retireTailState(static_cast<size_t>(std::ranges::find_if(replyTails_, own) - replyTails_.begin()));
+}
+
+void Engine::retireTailState(size_t index) {
+  const StateCheckpoint point = replyTails_[index].point;
+  replyTails_.erase(replyTails_.begin() + static_cast<std::ptrdiff_t>(index));
+  // A lane that holds it as its recovery point retires it as it rolls.
+  if (std::none_of(requests_.begin(), requests_.end(), [&](const auto &entry) {
+        return !entry.second.finalized && entry.second.latestCheckpoint.kvBlock == point.kvBlock &&
+               entry.second.latestCheckpoint.publication == point.publication;
+      }))
+    static_cast<void>(cache_.retireCheckpointState(point));
 }
 
 void Engine::publishCommittedBlocks(Request &active, uint32_t committedTokens) {
@@ -1710,14 +1708,13 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
   if (!keeps)
     static_cast<void>(retireCheckpoint(active));
   // A reply's state of no bytes keeps the states before it only as far as
-  // its tail: the one that leaves the tail retires, unless a peer holds it.
+  // its tail: the one that leaves the tail retires, and the oldest of all
+  // the tails beyond kReplyTails of them.
   if (tailed && active.latestCheckpoint && active.latestCheckpoint.kvBlock != block) {
-    active.replyTail.push_back(active.latestCheckpoint);
-    if (active.replyTail.size() >= kReplyTailStates) {
-      active.latestCheckpoint = active.replyTail.front();
-      active.replyTail.erase(active.replyTail.begin());
-      static_cast<void>(retireCheckpoint(active));
-    }
+    replyTails_.push_back({active.latestCheckpoint, active.request.id});
+    retireReplyTail(active.request.id, kReplyTailStates);
+    if (replyTails_.size() > kReplyTails * (kReplyTailStates - 1))
+      retireTailState(0);
   }
   active.latestCheckpoint = checkpoint ? cache_.checkpointState(block)
                                        : StateCheckpoint{};
@@ -2554,17 +2551,6 @@ void Engine::vacateLane(Request &active, bool keepContinuation) {
 
 void Engine::release(Request &active) {
   std::vector<uint8_t>().swap(active.request.imagePixels);
-  // Its reply's tail stays for the start that goes on from it.
-  if (!active.replyTail.empty()) {
-    if (active.latestCheckpoint)
-      active.replyTail.push_back(active.latestCheckpoint);
-    replyTails_.push_back(std::move(active.replyTail));
-    active.replyTail.clear();
-    if (replyTails_.size() > kReplyTails) {
-      retireReplyTail(replyTails_.front(), 0);
-      replyTails_.erase(replyTails_.begin());
-    }
-  }
   active.resourceWait = {};
   // An ended request holds no claim.
   active.claim.reset();

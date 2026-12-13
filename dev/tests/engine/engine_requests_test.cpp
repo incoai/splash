@@ -876,7 +876,9 @@ void testLengthReplyStatesResumeWhereTheReplyIsLeft() {
 // at 128 to 1056) keeps its last 4 (Engine::kReplyTailStates), at 960 to
 // 1056. A next turn that renders it back 63 tokens short of its end (to 994)
 // resumes at the last page it shares (992), and the tail's other states but
-// the reply's last retire.
+// the reply's last retire. Of 17 replies of 5 pages, the tails of 16 stay
+// (Engine::kReplyTails): each reply's last state and 48 of the 51 states
+// behind them, where without the bound 68 stayed.
 void testAReplyKeepsATailOfItsStatesOfNoBytes() {
   // The next turn's start where it renders `rendered` of the reply's 960
   // tokens back, and the checkpoints cached after it.
@@ -904,6 +906,18 @@ void testAReplyKeepsATailOfItsStatesOfNoBytes() {
           "the next turn did not resume at the last page it shares with the reply's tail");
   require(nextStart(833).first == 64, "a reply kept a state of no bytes before its tail");
   require(nextStart(897).second <= 2, "the states of a reply's tail did not retire once a turn went on from it");
+  test::EngineHarness h({.pages = 512});
+  h.model.decodeFinishes = false;
+  h.model.lengthStates = true;
+  double now = 1;
+  for (uint32_t conversation = 0; conversation < 17; ++conversation) {
+    std::vector<uint32_t> prompt(97);
+    std::iota(prompt.begin(), prompt.end(), 1000 * conversation + 1);
+    h.engine.submit(conversationTurn(conversation + 1, prompt, 160));
+    tickUntil(h, now, [&] { return idle(h.engine); }, "a turn did not complete");
+  }
+  const uint64_t kept = h.cache.snapshot().stateCache.checkpointEntries;
+  require(kept == 17 + 48, "17 replies of 5 pages kept " + std::to_string(kept) + " states of no bytes");
 }
 
 // --log-reuse-divergence on: a prompt that differs from a cached one in one
