@@ -136,7 +136,12 @@ CONCRETE_MODEL_HEADERS = (
 # are the shaders and their ABI headers.
 LAYERS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
     ("frontend", ("server/", "splash", "install/", "app/"), ()),
-    ("startup", ("runtime/main.mm",), ("engine assembly", "engine", "shared")),
+    ("startup", ("runtime/main.mm",), ("engine assembly", "engine", "clef", "shared")),
+    (
+        "clef",
+        ("runtime/clef/",),
+        ("model interface", "model", "ops", "metal", "kernels", "shared"),
+    ),
     (
         "engine assembly",
         tuple(sorted(ENGINE_ASSEMBLY)),

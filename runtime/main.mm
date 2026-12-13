@@ -1,4 +1,5 @@
 #include "AwakeClock.hpp"
+#include "clef/ClefServe.hpp"
 #include "LegacyWeightCache.hpp"
 #include "StderrLine.hpp"
 #include "Supervision.hpp"
@@ -534,6 +535,8 @@ int main(int argc, char **argv) {
         return splash::printFamilies(argc);
       if (command == "serve-native")
         return splash::serveNative(argc, argv);
+      if (command == "serve-clef")
+        return splash::clef::serve(argc, argv);
       throw splash::engine::UsageError(command.empty() ? std::string("expected a command")
                                                        : "unknown command " + std::string(command));
     } catch (const std::exception &) {

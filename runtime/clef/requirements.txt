@@ -1,0 +1,5 @@
+torch>=2.6
+transformers==5.27.1
+accelerate>=1
+tiktoken>=0.7
+safetensors>=0.4

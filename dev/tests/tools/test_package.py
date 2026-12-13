@@ -183,6 +183,7 @@ class PackageTests(unittest.TestCase):
                 ("server", package.SERVER_FILES),
                 ("server/dialects", package.DIALECT_FILES),
                 ("server/chat-assets", package.CHAT_ASSET_FILES),
+                ("runtime/clef", package.CLEF_FILES),
                 ("build", (*package.ENGINE_FILES, *package.OPTIONAL_ENGINE_FILES)),
             ):
                 (root / folder).mkdir(parents=True)
@@ -205,6 +206,10 @@ class PackageTests(unittest.TestCase):
             (root / "install/private-junk").write_text("must not ship")
             (root / "server/local.log").write_text("must not ship")
             (root / "server/chat-assets/private-junk").write_text("must not ship")
+            (root / "runtime/clef/private-junk").write_text("must not ship")
+            (root / "runtime/clef/test_model.py").write_text("must not ship")
+            (root / "runtime/clef/model.safetensors").write_text("must not ship")
+            (root / "runtime/clef/joint_head.safetensors").write_text("must not ship")
             token = root / "install/download-token"
             token.write_text("hf_testdistributiontoken")
             with mock.patch.object(package, "ROOT", root):
@@ -215,6 +220,7 @@ class PackageTests(unittest.TestCase):
                     "install",
                     "server",
                     "engine",
+                    "runtime",
                     "LICENSE",
                     "THIRD_PARTY_NOTICES",
                     "release.json",
@@ -252,6 +258,35 @@ class PackageTests(unittest.TestCase):
                     (assets / name).read_bytes(),
                     (root / "server/chat-assets" / name).read_bytes(),
                 )
+            self.assertTrue((stage / "server/clef.py").is_file())
+            self.assertTrue((stage / "server/clef_images.py").is_file())
+            self.assertEqual(
+                {p.name for p in (stage / "runtime").iterdir()},
+                {"clef"},
+            )
+            clef = stage / "runtime/clef"
+            self.assertEqual(
+                {p.name for p in clef.iterdir()},
+                {
+                    "checkpoint.py",
+                    "head.py",
+                    "tokenizer.py",
+                    "worker.py",
+                    "requirements.txt",
+                },
+            )
+            for name in package.CLEF_FILES:
+                self.assertEqual(
+                    (clef / name).read_bytes(),
+                    (root / "runtime/clef" / name).read_bytes(),
+                )
+            for name in (
+                "test_model.py",
+                "model.safetensors",
+                "joint_head.safetensors",
+                "private-junk",
+            ):
+                self.assertFalse((clef / name).exists())
             self.assertNotIn(
                 "hf_testdistributiontoken", (stage / "release.json").read_text()
             )
@@ -366,6 +401,18 @@ class PackageTests(unittest.TestCase):
                     folder = path.parent.relative_to(package.ROOT).as_posix()
                     with self.subTest(path=f"{folder}/{path.name}"):
                         self.assertIn(path.name, shipped.get(folder, ()))
+        # runtime/clef's worker modules ship the same way, by the folder
+        # SOURCE_FOLDERS names for them. test_model.py is a development
+        # script beside them and the one module there that must not ship;
+        # checkpoint weights beside them likewise stay out of the stage, as
+        # the staged-release test above plants and asserts.
+        self.assertNotIn("test_model.py", shipped.get("runtime/clef", ()))
+        for path in (package.ROOT / "runtime/clef").rglob("*.py"):
+            if path.name == "test_model.py":
+                continue
+            folder = path.parent.relative_to(package.ROOT).as_posix()
+            with self.subTest(path=f"{folder}/{path.name}"):
+                self.assertIn(path.name, shipped.get(folder, ()))
 
     def test_the_installer_names_the_archive_make_package_builds(self):
         macos_min = re.search(

@@ -121,12 +121,92 @@ def _close_at_once(connection):
     connection.close()
 
 
-def _watch(events, descriptor, change):
-    try:
-        events.control([select.kevent(descriptor, select.KQ_FILTER_READ, change)], 0)
-    except OSError:
-        # Closed once it gave its slot away.
-        pass
+class _KqueueWatcher:
+    """Read watching by kqueue, as WaitingConnections ran it: watched
+    connections edge-triggered, the wakeup level-triggered."""
+
+    def __init__(self, wakeup, maxevents):
+        self.events = select.kqueue()
+        self.maxevents = maxevents
+        self._control(wakeup, select.KQ_EV_ADD)
+
+    def watch(self, descriptor):
+        self._control(descriptor, select.KQ_EV_ADD | select.KQ_EV_CLEAR)
+
+    def unwatch(self, descriptor):
+        self._control(descriptor, select.KQ_EV_DELETE)
+
+    def wait(self, timeout):
+        return [
+            (event.ident, bool(event.flags & select.KQ_EV_EOF))
+            for event in self.events.control(None, self.maxevents, timeout)
+        ]
+
+    def close(self):
+        self.events.close()
+
+    def _control(self, descriptor, change):
+        try:
+            self.events.control(
+                [select.kevent(descriptor, select.KQ_FILTER_READ, change)], 0
+            )
+        except OSError:
+            # Closed once it gave its slot away.
+            pass
+
+
+class _EpollWatcher:
+    """Read watching by epoll, the same split: EPOLLET on watched
+    connections, level-triggered on the wakeup, so its one recv per event
+    matches kqueue. EPOLLRDHUP is asked for because EPOLLHUP alone need
+    not report a peer that only shut down its writing."""
+
+    def __init__(self, wakeup, maxevents):
+        self.events = select.epoll()
+        self.maxevents = maxevents
+        self.mask = select.EPOLLIN | select.EPOLLET | select.EPOLLRDHUP
+        try:
+            self.events.register(wakeup, select.EPOLLIN)
+        except OSError:
+            pass
+
+    def watch(self, descriptor):
+        try:
+            self.events.register(descriptor, self.mask)
+        except FileExistsError:
+            # EV_ADD on a watched descriptor updates it; epoll asks for a
+            # modify instead.
+            try:
+                self.events.modify(descriptor, self.mask)
+            except OSError:
+                pass
+        except OSError:
+            # Closed once it gave its slot away.
+            pass
+
+    def unwatch(self, descriptor):
+        try:
+            self.events.unregister(descriptor)
+        except OSError:
+            pass
+
+    def wait(self, timeout):
+        # -1 is epoll's block-until-an-event timeout, kqueue's None.
+        timeout = -1 if timeout is None else timeout
+        ended = select.EPOLLHUP | select.EPOLLERR | select.EPOLLRDHUP
+        return [
+            (descriptor, bool(mask & ended))
+            for descriptor, mask in self.events.poll(timeout, self.maxevents)
+        ]
+
+    def close(self):
+        self.events.close()
+
+
+def _watcher(wakeup, maxevents):
+    if hasattr(select, "kqueue"):
+        return _KqueueWatcher(wakeup, maxevents)
+    return _EpollWatcher(wakeup, maxevents)
 
 
 class Workers:
@@ -166,7 +246,7 @@ class WaitingConnections:
     answered ones, until their clients close.
 
     One given a slot is looked at, left unread for its thread, as it is
-    handed over and on each arrival kqueue reports. Once _ready, it keeps its
+    handed over and on each arrival the watcher reports. Once _ready, it keeps its
     slot (`slots.arrived`) and goes to `dispatch(connection, address)`; one
     not ready by its accept deadline is closed without a response; one that
     gives its slot away comes back here answered.
@@ -265,8 +345,7 @@ class WaitingConnections:
             pass
 
     def _run(self):
-        events = select.kqueue()
-        _watch(events, self.wakeup[0].fileno(), select.KQ_EV_ADD)
+        watcher = _watcher(self.wakeup[0].fileno(), self.EVENTS)
         # Each connection held, by descriptor: ones given a slot, as
         # [connection, address, deadline], and answered ones, as
         # [connection, deadline]. Another thread closes a connection given a
@@ -276,7 +355,6 @@ class WaitingConnections:
         # which is looked at when it is taken, and as its slot is gone it is
         # dropped here, at the latest by its deadline.
         waiting, lingering = {}, {}
-        watch = select.KQ_EV_ADD | select.KQ_EV_CLEAR
         while True:
             with self.lock:
                 given, self.given = self.given, []
@@ -288,20 +366,20 @@ class WaitingConnections:
                         _close_at_once(connection)
                 for connection, _ in (*lingering.values(), *answered):
                     _close_at_once(connection)
-                events.close()
+                watcher.close()
                 return
             for connection, address, deadline in given:
                 descriptor = connection.fileno()
                 if _ready(connection):
-                    self._serve(events, connection, address)
+                    self._serve(watcher, connection, address)
                 else:
                     waiting[descriptor] = [connection, address, deadline]
-                    _watch(events, descriptor, watch)
+                    watcher.watch(descriptor)
             for connection, deadline in answered:
                 descriptor = connection.fileno()
                 # It gave its slot away from there, or one closed before did.
                 waiting.pop(descriptor, None)
-                _watch(events, descriptor, watch)
+                watcher.watch(descriptor)
                 if not _drain(connection):
                     _close_at_once(connection)
                     continue
@@ -315,8 +393,7 @@ class WaitingConnections:
             timeout = None
             if deadlines:
                 timeout = max(0.0, min(deadlines) - time.monotonic())
-            for event in events.control(None, self.EVENTS, timeout):
-                descriptor = event.ident
+            for descriptor, ended in watcher.wait(timeout):
                 if descriptor == self.wakeup[0].fileno():
                     try:
                         self.wakeup[0].recv(4096)
@@ -324,9 +401,9 @@ class WaitingConnections:
                         pass
                 elif descriptor in waiting:
                     connection, address, _ = waiting[descriptor]
-                    if event.flags & select.KQ_EV_EOF or _ready(connection):
+                    if ended or _ready(connection):
                         del waiting[descriptor]
-                        self._serve(events, connection, address, descriptor)
+                        self._serve(watcher, connection, address, descriptor)
                 elif descriptor in lingering:
                     connection, _ = lingering[descriptor]
                     if not _drain(connection):
@@ -344,7 +421,7 @@ class WaitingConnections:
                     del lingering[descriptor]
                     _close_at_once(connection)
 
-    def _serve(self, events, connection, address, watched=None):
+    def _serve(self, watcher, connection, address, watched=None):
         """Hand `connection`, ready, to its thread with its slot, no longer
         watching `watched`, its descriptor, if it was watched. One that has
         given its slot away comes back answered, still watched, or has been
@@ -352,7 +429,7 @@ class WaitingConnections:
         if not self.slots.arrived(connection):
             return
         if watched is not None:
-            _watch(events, watched, select.KQ_EV_DELETE)
+            watcher.unwatch(watched)
         self.dispatch(connection, address)
 
 

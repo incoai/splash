@@ -36,6 +36,7 @@ from .backend import (
     thinking_end_tokens,
 )
 from .chat_templates import ChatTemplateError, ChatTemplates, read_template_file
+from .clef import ClefApp, open_worker, post_clef, post_pointer
 from .connections import ConnectionSlots, HttpAdmission, RequestBodyReservation
 from .constraints import (
     ConstraintFactory,
@@ -108,7 +109,11 @@ SSE_KEEPALIVE_SECONDS = 2.0
 # and drops it once its peer stops answering, 60 s after its last data.
 TCP_KEEPALIVE_OPTIONS = (
     (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1),
-    (socket.IPPROTO_TCP, socket.TCP_KEEPALIVE, 30),
+    (
+        socket.IPPROTO_TCP,
+        socket.TCP_KEEPALIVE if sys.platform == "darwin" else socket.TCP_KEEPIDLE,
+        30,
+    ),
     (socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 10),
     (socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3),
 )
@@ -539,7 +544,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
 
     def _dispatch(self, method):
         """Serve a request of `method`, which carries no body, by its route."""
-        route, captured = find_route(self.route, method)
+        route, captured = find_route(self.route, method, self.server.routes)
         if route is None:
             # A read of a path no route serves is a client probing for an API
             # it might speak (Hermes tries five at each start): it is
@@ -598,6 +603,18 @@ class FrontendHandler(BaseHTTPRequestHandler):
                 "limits": self._limits(),
                 "reasoning": self.app.reasoning,
                 **(
+                    {
+                        "extraction": {
+                            "head": self.app.pointer.name,
+                            "types": ["text", "number", "date", "time"],
+                            "max_fields": 32,
+                            "max_source_tokens_times_fields": 32768,
+                        }
+                    }
+                    if isinstance(self.app, ClefApp) and self.app.pointer is not None
+                    else {}
+                ),
+                **(
                     {"root": self.app.response_model}
                     if name != self.app.response_model
                     else {}
@@ -614,7 +631,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
         a PDF's bytes and pages, which the request's PDFs share."""
         return {
             "request_bytes": self.server.max_request_bytes,
-            "images": MAX_IMAGE_SPANS,
+            "images": getattr(self.app, "max_images", MAX_IMAGE_SPANS),
             "image_bytes": MAX_IMAGE_BYTES,
             "image_source_pixels": MAX_SOURCE_PIXELS,
             "image_jpeg_source_pixels": MAX_JPEG_SOURCE_PIXELS,
@@ -643,7 +660,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         started_at = time.monotonic()
-        route, _ = find_route(self.route, "POST")
+        route, _ = find_route(self.route, "POST", self.server.routes)
         if route is None:
             self.safe_error(APIError(404, "not found", "not_found"))
             return
@@ -1091,13 +1108,29 @@ ROUTES = {
 }
 
 
-def find_route(path, method=None):
+CLEF_ROUTES = {
+    key: ROUTES[key]
+    for key in (
+        ("GET", "/health"),
+        ("GET", "/ready"),
+        ("GET", "/v1/models"),
+        ("GET", _MODEL_PATH),
+    )
+}
+CLEF_ROUTES["POST", "/v1/systemone"] = Route(
+    post_clef,
+    dialects.scoring.ERRORS,
+    request_id_header=dialects.scoring.REQUEST_ID_HEADER,
+)
+
+
+def find_route(path, method=None, routes=ROUTES):
     """The route serving `method` on `path`, a route of any method when None,
     and what its path pattern captures; (None, ()) when no route does. HEAD
     is served by GET's route."""
     if method == "HEAD":
         method = "GET"
-    for (route_method, key), route in ROUTES.items():
+    for (route_method, key), route in routes.items():
         if method not in (None, route_method):
             continue
         if isinstance(key, str):
@@ -1185,6 +1218,16 @@ class FrontendServer(HTTPServer):
         self.refused_origins = RefusedOriginLog()
         self.instance_id = secrets.token_hex(12)
         self.started_at = time.time()
+        self.routes = CLEF_ROUTES if isinstance(app, ClefApp) else ROUTES
+        if isinstance(app, ClefApp):
+            request_capacity = 1
+            if app.pointer is not None:
+                self.routes = dict(CLEF_ROUTES)
+                self.routes["POST", "/v1/clairic"] = Route(
+                    post_pointer,
+                    dialects.scoring.ERRORS,
+                    request_id_header=dialects.scoring.REQUEST_ID_HEADER,
+                )
         self.requests = HttpAdmission(request_capacity)
         self.token_counts = HttpAdmission(request_capacity)
         self.connections = ConnectionSlots(
@@ -1466,6 +1509,33 @@ def _start_failed(error):
     stopped."""
     print_status(f"Error · {error}", error=True)
     raise SystemExit(1) from None
+
+
+class ClefServer(FrontendServer):
+    def service_actions(self):
+        if not self.app.is_ready():
+            raise OSError("Clef worker stopped")
+
+
+def serve_clef(args):
+    """Serve the original decision checkpoint without opening the chat engine."""
+    previous = signal.signal(signal.SIGTERM, _interrupt)
+    try:
+        with open_worker(args) as worker:
+            with ClefServer(
+                ("127.0.0.1", args.port),
+                ClefApp(worker),
+                api_key=args.api_key,
+                webui=False,
+            ) as server:
+                print_status(
+                    f"Ready · {ClefApp.response_model} · http://127.0.0.1:{server.server_port}"
+                )
+                server.serve_forever()
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        signal.signal(signal.SIGTERM, previous)
 
 
 def main():
