@@ -773,12 +773,13 @@ def parse_args(argv=None):
     clef = commands.add_parser(
         "serve-clef",
         help="run the Clef model server on loopback",
-        description="Serve a Clef checkpoint on loopback with a separate worker Python.",
+        description="Serve Cloudflare/clef-2 on loopback with native Metal or a fallback Python worker.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Examples:\n"
-            "  splash serve-clef --checkpoint DIR --worker-python PATH\n"
-            "  splash serve-clef --checkpoint DIR --worker-python PATH --device mps --port 8001\n\n"
+            "  splash serve-clef --checkpoint DIR\n"
+            "  splash serve-clef --checkpoint DIR --device metal --expert-memory 16G --port 8001\n"
+            "  splash serve-clef --checkpoint DIR --device cpu --worker-python PATH\n\n"
             "The server listens on 127.0.0.1 only; there is no --host option."
         ),
         allow_abbrev=False,
@@ -793,16 +794,30 @@ def parse_args(argv=None):
     clef.add_argument(
         "--worker-python",
         type=_path_argument,
-        required=True,
+        default=None,
         metavar="PATH",
-        help="Python executable the Clef worker runs with",
+        help="Python executable for the fallback cpu/mps worker",
     )
     clef.add_argument(
         "--device",
-        choices=("cpu", "mps"),
-        default="cpu",
+        choices=("auto", "metal", "cpu", "mps"),
+        default="auto",
         metavar="DEVICE",
-        help="compute device for the Clef worker (default: cpu)",
+        help="compute backend: auto, metal, cpu, or mps (default: auto)",
+    )
+    clef.add_argument(
+        "--expert-memory",
+        type=serve_options.parse_expert_memory,
+        default=None,
+        metavar="SIZE",
+        help="GPU expert cache budget for native Metal (e.g. 16G, off, or auto)",
+    )
+    clef.add_argument(
+        "--ple-memory",
+        type=serve_options.parse_ple_memory,
+        default=None,
+        metavar="SIZE",
+        help="PLE n-gram row cache budget for native Metal (e.g. 512M, off, or auto)",
     )
     _add_port(
         clef,
@@ -842,6 +857,11 @@ def parse_args(argv=None):
             args.port = _environment_port()
         except argparse.ArgumentTypeError as error:
             parser.error(f"SPLASH_PORT: {error}")
+    if args.command == "serve-clef":
+        if args.device in ("cpu", "mps") and args.worker_python is None:
+            parser.error(f"--worker-python is required for --device {args.device}")
+        if args.device == "metal" and args.worker_python is not None:
+            parser.error("--worker-python cannot be used with --device metal")
     if args.command == "serve":
         if args.model_dir is not None:
             for flag, value in (

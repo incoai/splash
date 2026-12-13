@@ -5,10 +5,13 @@ import math
 import os
 import socket
 import subprocess
+import sys
 from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
+from types import SimpleNamespace
 
+from .clef_encode import Qwen4Tokenizer, encode_clef_record
 from .dialects import scoring
 from .errors import (
     APIError,
@@ -19,18 +22,76 @@ from .errors import (
 from .latency import LatencyMetrics
 
 
+def _native_artifacts():
+    root = Path(__file__).resolve().parents[1]
+    folder = "engine" if (root / "release.json").is_file() else "build"
+    binary = root / folder / "splash"
+    metallib = root / folder / "splash.metallib"
+    return binary, metallib
+
+
+def _select_backend(args):
+    device = getattr(args, "device", "auto")
+    worker_python = getattr(args, "worker_python", None)
+    binary, metallib = _native_artifacts()
+    native_ready = sys.platform == "darwin" and binary.is_file() and metallib.is_file()
+
+    if device == "metal":
+        if not native_ready:
+            raise OSError(
+                f"native Metal engine not built ({binary} and {metallib} required); run 'make' on Apple Silicon"
+            )
+        return "metal", binary, metallib
+    if device == "auto":
+        if worker_python is None and native_ready:
+            return "metal", binary, metallib
+        if worker_python is not None:
+            return "cpu", None, None
+        raise OSError("native Metal engine not found and --worker-python was not given")
+    if worker_python is None:
+        raise OSError(f"--worker-python is required for --device {device}")
+    return device, None, None
+
+
+def _memory_arg(value):
+    if value is None:
+        return None
+    if value == "off":
+        return "0"
+    return str(value)
+
+
 @contextmanager
 def open_worker(args):
-    """The child owns its model dependencies. Only JSON records cross the socket."""
-    command = [
-        args.worker_python,
-        "-B",
-        "-u",
-        "-m",
-        "runtime.clef.worker",
-        args.checkpoint,
-        args.device,
-    ]
+    """Launch the native Metal runner or fallback Python worker over a socketpair."""
+    backend, binary, metallib = _select_backend(args)
+    tokenizer = None
+    if backend == "metal":
+        tokenizer = Qwen4Tokenizer(Path(args.checkpoint))
+        command = [
+            str(binary),
+            "serve-clef",
+            "--checkpoint",
+            str(args.checkpoint),
+            "--metallib",
+            str(metallib),
+        ]
+        expert_mem = _memory_arg(getattr(args, "expert_memory", None))
+        if expert_mem is not None:
+            command.extend(["--expert-memory", expert_mem])
+        ple_mem = _memory_arg(getattr(args, "ple_memory", None))
+        if ple_mem is not None:
+            command.extend(["--ple-memory", ple_mem])
+    else:
+        command = [
+            str(args.worker_python),
+            "-B",
+            "-u",
+            "-m",
+            "runtime.clef.worker",
+            str(args.checkpoint),
+            backend,
+        ]
     channel, peer = socket.socketpair()
     with channel, peer:
         process = subprocess.Popen(
@@ -50,7 +111,10 @@ def open_worker(args):
                 message = json.loads(ready)
                 if message.get("ready") is not True:
                     raise OSError(message.get("error", "Clef worker did not start"))
-                yield ClefWorker(process, channel, replies)
+                if backend == "metal":
+                    yield NativeClefWorker(process, channel, replies, tokenizer)
+                else:
+                    yield ClefWorker(process, channel, replies)
         finally:
             if process.poll() is None:
                 process.terminate()
@@ -70,14 +134,12 @@ class ClefWorker:
     def is_ready(self):
         return self.process.poll() is None
 
-    def score(self, record, deadline):
-        # One admission slot holds the socket from request through reply.
+    def _exchange(self, payload, deadline):
         self.channel.settimeout(remaining_request_time(deadline))
         try:
-            self.channel.sendall(json.dumps(record, allow_nan=False).encode() + b"\n")
+            self.channel.sendall(json.dumps(payload, allow_nan=False).encode() + b"\n")
             response = json.loads(self.replies.readline())
         except (OSError, ValueError) as error:
-            # A late reply can never become the next record's answer.
             self.process.terminate()
             if isinstance(error, TimeoutError):
                 raise APIError(
@@ -90,7 +152,46 @@ class ClefWorker:
             if response.get("status") == 400:
                 raise APIError(400, response["error"])
             raise APIError(500, "Clef inference failed", "internal_server_error")
+        return response
+
+    def score(self, record, deadline):
+        response = self._exchange(record, deadline)
         return response["probabilities"], response["tokens"]
+
+
+class NativeClefWorker(ClefWorker):
+    def __init__(self, process, channel, replies, tokenizer):
+        super().__init__(process, channel, replies)
+        self.tokenizer = tokenizer
+
+    def score(self, record, deadline):
+        specs = [(qid, SimpleNamespace(**spec)) for qid, spec in record["specs"]]
+        try:
+            encoded = encode_clef_record(
+                self.tokenizer, record["body"], specs, ClefApp.max_context
+            )
+        except ValueError as error:
+            raise APIError(400, str(error)) from error
+        payload = {
+            "ids": encoded["ids"],
+            "questions": encoded["questions"],
+            "options": encoded["options"],
+            "counts": encoded["counts"],
+            "types": encoded["types"],
+        }
+        response = self._exchange(payload, deadline)
+        rows = response["probabilities"]
+        if len(rows) != len(specs):
+            raise APIError(500, "invalid Clef probabilities", "internal_server_error")
+        probabilities = {}
+        for (qid, spec), keys, probs in zip(specs, encoded["labels"], rows):
+            if len(probs) != len(keys):
+                raise APIError(
+                    500, "invalid Clef probabilities", "internal_server_error"
+                )
+            by_key = dict(zip(keys, probs))
+            probabilities[qid] = [by_key[key] for key in spec.labels]
+        return probabilities, response["tokens"]
 
 
 class ClefApp:

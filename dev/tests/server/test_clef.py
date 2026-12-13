@@ -171,3 +171,90 @@ class ClefTests(unittest.TestCase):
 
         self.assertEqual(status, 200, response)
         self.assertIn(MODEL, [model["id"] for model in response["data"]])
+
+
+class ClefNativeEncoderTests(unittest.TestCase):
+    def test_bpe_encode_matches_merges_and_specials(self):
+        from server import clef_encode
+
+        ranks = {bytes([b]): b for b in range(256)}
+        ranks[b"ab"] = 256
+        ranks[b"abc"] = 257
+        self.assertEqual(clef_encode._bpe_encode(b"abc", ranks), [257])
+        self.assertEqual(clef_encode._bpe_encode(b"abx", ranks), [256, ord("x")])
+
+    def test_native_worker_protocol_maps_sorted_options_back(self):
+        import json
+        import socket
+
+        from server import clef
+
+        class FakeTokenizer:
+            def tokenize_segment(self, text, *, allow_special=False):
+                return [ord(ch) % 200 for ch in text[:4]] or [1]
+
+        class FakeProcess:
+            def poll(self):
+                return None
+
+            def terminate(self):
+                pass
+
+        client, server_sock = socket.socketpair()
+        try:
+            with client.makefile("rb") as replies:
+                worker = clef.NativeClefWorker(
+                    FakeProcess(), client, replies, FakeTokenizer()
+                )
+                body = {
+                    "state": "Paris is in France.",
+                    "questions": {
+                        "country": {
+                            "type": "choice",
+                            "instructions": "Which country?",
+                            "criteria": {"fr": "France", "de": "Germany"},
+                        }
+                    },
+                }
+                specs = [
+                    (
+                        "country",
+                        {
+                            "kind": "choice",
+                            "instructions": "Which country?",
+                            "labels": ("fr", "de"),
+                            "descriptions": ("France", "Germany"),
+                        },
+                    )
+                ]
+                import threading
+
+                captured = {}
+
+                def responder():
+                    line = server_sock.recv(65536).decode("utf-8")
+                    captured["req"] = json.loads(line)
+                    server_sock.sendall(
+                        json.dumps(
+                            {
+                                "probabilities": [[0.001, 0.999]],
+                                "tokens": len(captured["req"]["ids"]),
+                            }
+                        ).encode("utf-8")
+                        + b"\n"
+                    )
+
+                t = threading.Thread(target=responder)
+                t.start()
+                probs, tokens = worker.score(
+                    {"body": body, "specs": specs}, time.monotonic() + 30
+                )
+                t.join()
+                self.assertEqual(captured["req"]["counts"], [2])
+                self.assertEqual(captured["req"]["types"], [1])
+                self.assertEqual(tokens, len(captured["req"]["ids"]))
+                self.assertAlmostEqual(probs["country"][0], 0.999, places=6)
+                self.assertAlmostEqual(probs["country"][1], 0.001, places=6)
+        finally:
+            client.close()
+            server_sock.close()

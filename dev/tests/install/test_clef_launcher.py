@@ -48,14 +48,15 @@ class ClefLauncherTests(unittest.TestCase):
         return fake
 
     def test_serve_clef_defaults(self):
-        args = launcher.parse_args(self.required)
+        args = launcher.parse_args(["serve-clef", "--checkpoint", str(self.checkpoint)])
         self.assertEqual(args.command, "serve-clef")
         self.assertEqual(args.checkpoint, local_path(self.checkpoint))
-        self.assertEqual(args.worker_python, local_path(self.worker_python))
+        self.assertIsNone(args.worker_python)
         self.assertIsInstance(args.checkpoint, Path)
-        self.assertIsInstance(args.worker_python, Path)
         self.assertTrue(args.checkpoint.is_absolute())
-        self.assertEqual(args.device, "cpu")
+        self.assertEqual(args.device, "auto")
+        self.assertIsNone(args.expert_memory)
+        self.assertIsNone(args.ple_memory)
         self.assertEqual(args.port, serve_options.DEFAULT_PORT)
         self.assertFalse(args.explicit_port)
         self.assertIsNone(args.api_key)
@@ -76,10 +77,29 @@ class ClefLauncherTests(unittest.TestCase):
             ]
         )
         self.assertEqual(args.device, "mps")
+        self.assertEqual(args.worker_python, local_path(self.worker_python))
         self.assertEqual(args.port, 9123)
         self.assertTrue(args.explicit_port)
         self.assertEqual(args.api_key, "secret123")
         self.assertEqual(args.host, "127.0.0.1")
+
+        metal = launcher.parse_args(
+            [
+                "serve-clef",
+                "--checkpoint",
+                str(self.checkpoint),
+                "--device",
+                "metal",
+                "--expert-memory",
+                "16G",
+                "--ple-memory",
+                "512M",
+            ]
+        )
+        self.assertEqual(metal.device, "metal")
+        self.assertIsNone(metal.worker_python)
+        self.assertEqual(metal.expert_memory, 16 * 1024**3)
+        self.assertEqual(metal.ple_memory, 512 * 1024**2)
 
     def test_serve_clef_port_and_key_from_environment(self):
         with mock.patch.dict(
@@ -100,7 +120,18 @@ class ClefLauncherTests(unittest.TestCase):
     def test_serve_clef_requires_checkpoint_and_worker_python(self):
         cases = [
             (["serve-clef"], "--checkpoint"),
-            (["serve-clef", "--checkpoint", str(self.checkpoint)], "--worker-python"),
+            (
+                ["serve-clef", "--checkpoint", str(self.checkpoint), "--device", "cpu"],
+                "--worker-python",
+            ),
+            (
+                ["serve-clef", "--checkpoint", str(self.checkpoint), "--device", "mps"],
+                "--worker-python",
+            ),
+            (
+                [*self.required, "--device", "metal"],
+                "--worker-python",
+            ),
             (
                 ["serve-clef", "--worker-python", str(self.worker_python)],
                 "--checkpoint",
@@ -162,6 +193,8 @@ class ClefLauncherTests(unittest.TestCase):
             "--checkpoint",
             "--worker-python",
             "--device",
+            "--expert-memory",
+            "--ple-memory",
             "--port",
             "--api-key",
         ):

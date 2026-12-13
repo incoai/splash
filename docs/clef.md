@@ -5,21 +5,18 @@ matching joint head. It is a decision-only `/v1/systemone` server, not a chat
 or text-generation server. Use the original text checkpoint and matching head
 from the same revision; do not use an adapter or a chat checkpoint.
 
-## Prepare the environments and checkpoint
+## Prepare the environment and checkpoint
 
-Create Splash's front environment and the separate Clef worker environment
-with Python 3.12. Keep their dependencies separate:
+On Apple Silicon, Splash runs `Cloudflare/clef-2` directly on its native Metal
+Qwen4 engine and native C++/Accelerate joint head (`build/splash serve-clef`),
+with no separate PyTorch or `transformers` environment required:
 
 ```sh
-python3.12 -m venv .venv
-.venv/bin/python -m pip install -r install/requirements.txt
-
-python3.12 -m venv .venv-clef
-.venv-clef/bin/python -m pip install -r runtime/clef/requirements.txt
+make
 ```
 
-Allow at least 107 GiB of free disk space for the checkpoint, then download
-the exact revision:
+Allow at least 107 GiB of free disk space for the original BF16 checkpoint, then
+download the exact revision:
 
 ```sh
 .venv/bin/hf download Cloudflare/clef-2 \
@@ -28,28 +25,44 @@ the exact revision:
   --local-dir clef-2
 ```
 
+If you want to run the portable CPU fallback (for example on Linux or without
+Metal), create a separate Python 3.12 worker environment:
+
+```sh
+python3.12 -m venv .venv-clef
+.venv-clef/bin/python -m pip install -r runtime/clef/requirements.txt
+```
+
 ## Start the server
 
 ```text
-./splash serve-clef --checkpoint DIR --worker-python PATH [--port PORT] [--device cpu|mps] [--api-key KEY]
+./splash serve-clef --checkpoint DIR [--device auto|metal|cpu|mps] [--expert-memory SIZE] [--ple-memory SIZE] [--worker-python PATH] [--port PORT] [--api-key KEY]
 ```
 
-For example:
+On Apple Silicon (native Metal, default `--device auto`):
+
+```sh
+./splash serve-clef --checkpoint "$PWD/clef-2"
+```
+
+The native Metal runner loads the original BF16 weights directly, streams the
+38 GiB PLE n-gram table on demand (`--ple-memory`,
+default 512M cache), and keeps routed MoE experts inside a bounded GPU cache
+(`--expert-memory`, default 1/8 of host memory clamped to 4G–16G, or `off`
+to hold all experts resident).
+
+Portable CPU fallback:
 
 ```sh
 ./splash serve-clef \
   --checkpoint "$PWD/clef-2" \
+  --device cpu \
   --worker-python "$PWD/.venv-clef/bin/python"
 ```
 
 The server binds to `127.0.0.1` only; there is no host override. `--api-key`
 adds bearer-token or `x-api-key` authentication without changing that
-loopback-only binding.
-
-CPU is the default device. `--device mps` is experimental: it uses PyTorch
-MPS rather than Splash's native Metal kernels. A full run on a 128 GiB
-M5 Max was stopped due to memory pressure before the first answer. Use CPU
-for a resident service. A System One record accepts at most 16,384 input tokens.
+loopback-only binding. A System One record accepts at most 16,384 input tokens.
 
 ## Health
 
