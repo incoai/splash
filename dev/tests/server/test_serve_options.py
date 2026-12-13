@@ -504,6 +504,14 @@ class ServeOptionsTests(unittest.TestCase):
                 )
                 self.assertIn("temperature must be a number in [0, 2]", refusal)
 
+    def test_a_zero_shutdown_timeout_is_forwarded_as_off(self):
+        args = launcher.parse_args([*LAUNCHER_ARGS, "--shutdown-timeout=0"])
+        self.assertEqual(
+            serve_options.serve_argv(args), ["--shutdown-timeout=off"]
+        )
+        served = api.parse_args([*SERVER_ARGS, *serve_options.serve_argv(args)])
+        self.assertEqual(served.shutdown_timeout, 0.0)
+
     def test_launcher_forwards_exactly_what_the_server_parses(self):
         # Every option at once, but that options refused together each travel
         # without the other: the effort of every request and the default
