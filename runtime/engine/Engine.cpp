@@ -1175,7 +1175,7 @@ bool Engine::admit(Request &active, double now) {
     return false;
   }
   const uint32_t resumeBoundary = lookup.resumeBoundary();
-  const bool endRestore = static_cast<bool>(lookup.endState);
+  const bool endRestore = static_cast<bool>(lookup.endState) && endReplayMatches(active, lookup);
   active.diskRestoredTokens = cache_.diskOnlyTokens(chainEnd(lookup));
   // The matched chain first, then the first work's pages for a lane that
   // will not go through ordinary prefill admission before it runs: one
@@ -1514,18 +1514,32 @@ bool Engine::checkpointPinned(const Request &active) const {
   return !checkpointShared(active) && cache_.checkpointPinned(active.latestCheckpoint);
 }
 
-bool Engine::endCheckpointEligible(const Request &active) const noexcept {
-  // Validation switch: the campaign's ABBA control runs the same build with
-  // the prompt-end checkpoint off, so only the checkpoint differs.
-  if (std::getenv("SPLASH_NO_END_CHECKPOINT"))
+bool Engine::endReplayMatches(const Request &active, const CacheLookup &lookup) const noexcept {
+  const SamplingParameters &replay = active.request.sampling;
+  const SamplingParameters &capture = lookup.endSampling;
+  if (active.request.constraint != ConstraintMode::None || !active.request.scoreTokens.empty() ||
+      active.request.thinkingBudget)
     return false;
+  if (replay.repetitionPenalty != capture.repetitionPenalty ||
+      replay.presencePenalty != capture.presencePenalty ||
+      replay.frequencyPenalty != capture.frequencyPenalty)
+    return false;
+  // A greedy capture kept no logits: only a greedy replay selects its anchor.
+  const bool replaySamples =
+      replay.temperature > 0.0F && replay.minP < 1.0F && replay.topK != 1;
+  return lookup.endSample || !replaySamples;
+}
+
+bool Engine::endCheckpointEligible(const Request &active) const noexcept {
   // The draft window must be complete for this prompt's length, not the full
   // 2,048-token window: snapshotEnd validates that. Two pages is the
-  // shortest prompt publishEndTail can key (one full block). A sampled
-  // prompt is allowed: its final-row logits and pre-draw RNG state are kept,
-  // and a request whose sample the model cannot take falls back to the tail
-  // at the capture below.
+  // shortest prompt publishEndTail can key (one full block), and a
+  // page-aligned length keys none (its chain state is the replay's). A
+  // sampled prompt is allowed: its final-row logits and pre-draw RNG state
+  // are kept, and a request whose sample the model cannot take falls back
+  // to the tail at the capture below.
   return active.promptTokens >= 2 * kv::kPageTokens &&
+         active.promptTokens % kv::kPageTokens != 0 &&
          active.request.constraint == ConstraintMode::None &&
          active.request.images.empty() && active.request.scoreTokens.empty() &&
          !active.request.thinkingBudget && !active.replaying;
@@ -2119,7 +2133,8 @@ void Engine::apply(const Pending &command, std::span<const ModelStepResult> resu
                                   active.request.sampling.topK != 1;
             if (!sampled || sample) {
               cache_.publishEndTail(active.request.id, active.exactTokens, active.promptTokens,
-                                    *result.firstToken, std::move(state), std::move(sample));
+                                    *result.firstToken, std::move(state), std::move(sample),
+                                    active.request.sampling);
             }
           }
         } catch (const std::exception &) {

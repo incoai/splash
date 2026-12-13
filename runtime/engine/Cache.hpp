@@ -53,6 +53,11 @@ struct EndTail final {
   // greedy prompt, whose selected anchor is replayed as it is.
   std::shared_ptr<const EndSample> sample;
   uint32_t anchor = 0;
+  // The capture request's sampling parameters: a replay restores the
+  // checkpoint only under penalties equal to these (and, for a greedy
+  // capture, a greedy replay), so its anchor is the one its own selection
+  // makes (Engine::admit).
+  SamplingParameters sampling;
 };
 
 struct CacheLookup final {
@@ -66,6 +71,8 @@ struct CacheLookup final {
   std::shared_ptr<const CompositeState> endState;
   std::shared_ptr<const EndSample> endSample;
   std::shared_ptr<const std::vector<std::byte>> endPage;
+  // The capture request's sampling parameters (EndTail::sampling).
+  SamplingParameters endSampling;
   // The matched KV ends at a branch point past the state: another branch
   // goes on below the deepest matched block and holds a state there. Zero
   // at a chain end or inside a dead tail, where this request's own deeper
@@ -837,28 +844,22 @@ public:
                                               const CacheLookup &lookup,
                                               std::array<uint32_t, kv::kPageForms> held = {},
                                               uint64_t chainBlock = 0);
-  // Restores the matched chain up to an end checkpoint's tip block, which is
-  // deeper than the replay state's. Its state comes from the checkpoint.
-  [[nodiscard]] TokenAdmission restoreEndRequest(uint64_t requestId,
-                                                 const CacheLookup &lookup,
-                                                 std::array<uint32_t, kv::kPageForms> held = {});
   // Keeps a prompt-end checkpoint: the state at `tokens`, the open page's
   // rows and the prompt's anchor token, at the deepest matched block. The
   // old one goes first, its state's buffers returning to the model's pool.
+  // A page-aligned length keeps none: the chain's own state there is the
+  // replay's, and a checkpoint keyed at the block before it would never
+  // match the chain's tip.
   void publishEndTail(uint64_t requestId, std::span<const uint32_t> exactTokens,
                       uint32_t tokens, uint32_t anchor,
                       std::shared_ptr<const CompositeState> state,
-                      std::shared_ptr<const EndSample> sample);
+                      std::shared_ptr<const EndSample> sample, const SamplingParameters &sampling);
   // Makes room before a capture: evicts the least recently used checkpoint
   // when the slots are full, so the new state allocates into its budget.
   void makeEndTailRoom();
   // Copies the checkpoint's open page into the page ensureTokens() allocated
-  // for it, after restoreEndRequest() and ensureTokens().
+  // for it, after the chain restore and ensureTokens().
   void applyEndTail(uint64_t requestId, const CacheLookup &lookup);
-  // Drops the checkpoint and the tip block's hold; its state returns to the
-  // model's pool.
-  void dropEndTail();
-  [[nodiscard]] bool hasEndTail() const noexcept { return !endTails_.empty(); }
   [[nodiscard]] uint32_t endTailCount() const noexcept {
     return static_cast<uint32_t>(endTails_.size());
   }

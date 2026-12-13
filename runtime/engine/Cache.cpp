@@ -404,6 +404,7 @@ CacheLookup Cache::lookup(std::span<const uint32_t> prompt,
       result.endState = endTails_.front().state;
       result.endSample = endTails_.front().sample;
       result.endPage = endTails_.front().page;
+      result.endSampling = endTails_.front().sampling;
       break;
     }
     if (result.kvBoundary > result.resumeBoundary() && kv_.stateBelow(blocks.back()))
@@ -582,16 +583,12 @@ uint64_t Cache::blockAt(uint64_t requestId, uint32_t boundary) const {
   return active.cachedBlocks[index];
 }
 
-TokenAdmission Cache::restoreEndRequest(uint64_t requestId, const CacheLookup &lookup,
-                                         std::array<uint32_t, kv::kPageForms> held) {
-  return restoreRequest(requestId, lookup, held, lookup.endTip);
-}
-
 void Cache::publishEndTail(uint64_t requestId, std::span<const uint32_t> exactTokens,
                            uint32_t tokens, uint32_t anchor,
                            std::shared_ptr<const CompositeState> state,
-                           std::shared_ptr<const EndSample> sample) {
-  if (!state || !tokens || tokens > exactTokens.size())
+                           std::shared_ptr<const EndSample> sample,
+                           const SamplingParameters &sampling) {
+  if (!state || !tokens || tokens > exactTokens.size() || tokens % KvCache::pageTokens == 0)
     return;
   Request &active = request(requestId);
   const uint32_t tipBlocks = (tokens - 1) / KvCache::pageTokens;
@@ -618,7 +615,7 @@ void Cache::publishEndTail(uint64_t requestId, std::span<const uint32_t> exactTo
   }
   endTails_.push_front(EndTail{tip, tokens,
                                {exactTokens.begin() + begin, exactTokens.begin() + tokens},
-                               std::move(pageBytes), std::move(state), std::move(sample), anchor});
+                               std::move(pageBytes), std::move(state), std::move(sample), anchor, sampling});
   kv_.retainActive(tip);
   while (endTails_.size() > kEndTailSlots) {
     kv_.releaseActive(endTails_.back().tipBlock);
@@ -641,12 +638,6 @@ void Cache::makeEndTailRoom() {
     kv_.releaseActive(endTails_.back().tipBlock);
     endTails_.pop_back();
   }
-}
-
-void Cache::dropEndTail() {
-  for (const EndTail &slot : endTails_)
-    kv_.releaseActive(slot.tipBlock);
-  endTails_.clear();
 }
 
 uint64_t Cache::endTailBytes() const noexcept {

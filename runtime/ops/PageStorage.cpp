@@ -145,6 +145,34 @@ void PageStorage::copyPages(std::span<const PageCopy> copies) {
     }
 }
 
+void PageStorage::readPage(uint32_t page, std::span<std::byte> out) const {
+    const std::vector<std::span<std::byte>> pieces = spans(page);
+    uint64_t total = 0;
+    for (const std::span<std::byte> piece : pieces) total += piece.size();
+    if (out.size() != total) {
+        throw std::invalid_argument("a KV page's copy is another size");
+    }
+    size_t at = 0;
+    for (const std::span<std::byte> piece : pieces) {
+        std::memcpy(out.data() + at, piece.data(), piece.size());
+        at += piece.size();
+    }
+}
+
+void PageStorage::writePage(uint32_t page, std::span<const std::byte> in) {
+    const std::vector<std::span<std::byte>> pieces = spans(page);
+    uint64_t total = 0;
+    for (const std::span<std::byte> piece : pieces) total += piece.size();
+    if (in.size() != total) {
+        throw std::invalid_argument("a KV page's copy is another size");
+    }
+    size_t at = 0;
+    for (const std::span<std::byte> piece : pieces) {
+        std::memcpy(piece.data(), in.data() + at, piece.size());
+        at += piece.size();
+    }
+}
+
 void PageStorage::clearPages(std::span<const uint32_t> pages) {
     for (const uint32_t page : pages) {
         if (!isAllocated(page)) {

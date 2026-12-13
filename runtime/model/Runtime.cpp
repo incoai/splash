@@ -4732,6 +4732,9 @@ void Runtime::restoreEndToken(uint64_t requestId, uint32_t anchor) {
   Impl::Request &entry = impl_->request(requestId);
   entry.promptComplete = true;
   entry.pendingToken = anchor;
+  // As a cold selection commits its anchor, so the replay's penalty history
+  // counts it from the first decode on.
+  impl_->commitSelected(entry, {&anchor, 1});
   // The lookup index a prefill would have built over the prompt and its
   // anchor, which the first decode cycle's proposals read.
   entry.lookup = LookupIndex();
@@ -4768,7 +4771,13 @@ std::optional<uint32_t> Runtime::sampleEndAnchor(uint64_t requestId, const EndSa
   float *row = contents<float>(impl_->decodeArena->rows(DecodeTensor::Logits, {lane, 1}), "end logits");
   std::memcpy(row, sample.logits.data(), uint64_t{vocabulary} * sizeof(float));
   impl_->uploadInitialUniform(entry, lane);
-  const std::array<ops::SamplingPolicy, 1> policies{Impl::samplingPolicy(entry)};
+  // The stored logits already carry the capture's penalties (the replay's
+  // are equal, or admit would not restore): select over them without
+  // penalizing again. restoreEndToken commits the token, as a cold
+  // selection's commit counts it.
+  ops::SamplingPolicy policy = Impl::samplingPolicy(entry);
+  policy.penalties = {};
+  const std::array<ops::SamplingPolicy, 1> policies{policy};
   const std::array<uint32_t, 1> stateLanes{entry.stateLane};
   metal::CommandGraph graph;
   impl_->sampling.addInitial(graph, policies, impl_->samplingBuffers(1), laneRowsOf(1),
@@ -4778,7 +4787,6 @@ std::optional<uint32_t> Runtime::sampleEndAnchor(uint64_t requestId, const EndSa
   const uint32_t token = impl_->initialToken(lane);
   if (!impl_->invalidSelection({&token, 1}, lane, 1).empty())
     return std::nullopt;
-  impl_->commitSelected(entry, {&token, 1});
   return token;
 }
 
