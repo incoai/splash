@@ -87,6 +87,7 @@ class ClientTests(unittest.TestCase):
         client_version=None,
         input_modalities=None,
         later_system=False,
+        reasoning=None,
     ):
         return clients.command(
             name,
@@ -101,6 +102,7 @@ class ClientTests(unittest.TestCase):
             if input_modalities is None
             else input_modalities,
             later_system=later_system,
+            reasoning=reasoning,
         )
 
     def test_server_key_reaches_every_provider_without_entering_argv(self):
@@ -593,6 +595,30 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(agent.stat().st_mode & 0o777, 0o700)
         self.assertEqual(self.pi_models.stat().st_mode & 0o777, 0o600)
         self.assertEqual([path.name for path in agent.iterdir()], ["models.json"])
+
+    def test_pi_thinking_level_map_includes_server_efforts(self):
+        self.command(
+            "pi",
+            reasoning={
+                "thinks": True,
+                "efforts": ["low", "medium", "xhigh"],
+                "default": "xhigh",
+            },
+        )
+        (model,) = json.loads(self.pi_models.read_text())["providers"]["splash"][
+            "models"
+        ]
+        self.assertEqual(
+            model["thinkingLevelMap"],
+            {"off": "none", "low": "low", "medium": "medium", "xhigh": "xhigh"},
+        )
+
+    def test_pi_thinking_level_map_without_reasoning_offers_only_off(self):
+        self.command("pi", reasoning={"thinks": False, "efforts": [], "default": None})
+        (model,) = json.loads(self.pi_models.read_text())["providers"]["splash"][
+            "models"
+        ]
+        self.assertEqual(model["thinkingLevelMap"], {"off": "none"})
 
     def test_pi_keeps_system_messages_in_place_where_the_server_renders_them(self):
         self.command("pi", later_system=True)
