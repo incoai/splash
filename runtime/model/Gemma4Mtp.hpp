@@ -71,15 +71,23 @@ public:
 
   // The chain's steps for `lane` into `graph`, its inputs written now into
   // its slot: each step's token from the target's `table` times
-  // `embeddingScale`, its attention over `kv`'s layers.
-  void add(metal::CommandGraph &graph, const ops::EmbeddingWeights &table, float embeddingScale,
+  // `embeddingScale`, its attention over `kv`'s layers. Whether it drafts
+  // over the narrow head (narrow).
+  bool add(metal::CommandGraph &graph, const ops::EmbeddingWeights &table, float embeddingScale,
            std::span<const SplashKvLayer> kv, const QwenHeadDraftLane &lane) const;
+  // Whether a chain of `lane` drafts over the keep-list's narrow head: where
+  // its token and its last DFlashDraft::kVocabularyWindow - 1 recent tokens
+  // lie in the list, as a DFlash2 draft's step chooses its subset
+  // (DFlashDraft::vocabulary), but a lane at a time, as each lane's chain is
+  // its own; else over the whole head, whose drafts a list of text that
+  // leaves it would lose.
+  [[nodiscard]] bool narrow(const QwenHeadDraftLane &lane) const;
   // The tokens of the last chain that wrote none to its lane's own buffer,
   // once its command completed.
   [[nodiscard]] std::vector<uint32_t> tokens() const;
-  // Its last step's logits, as tokens() reads them: one a head row.
+  // Its last step's logits, as tokens() reads them: one a row of the head it drafted over.
   [[nodiscard]] std::span<const float> logits() const {
-    return {static_cast<const float *>(logits_.contents()), weights_.headRows};
+    return {static_cast<const float *>(logits_.contents()), logitRows_};
   }
 
 private:
@@ -110,6 +118,7 @@ private:
   // The tokens a chain drafts where its lane names no buffer of its own.
   std::vector<metal::MetalBuffer> tokens_;
   ops::LinearScratch scratch_;
+  mutable uint32_t logitRows_ = 0;
 };
 
 } // namespace splash::model

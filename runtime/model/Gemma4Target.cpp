@@ -172,10 +172,10 @@ public:
   }
 
   [[nodiscard]] uint32_t headDraftDepth() const noexcept override { return mtp_ ? weights_.mtp->depth : 0; }
-  void addHeadDraft(metal::CommandGraph &graph, const kv::PageStorage &kv,
+  bool addHeadDraft(metal::CommandGraph &graph, const kv::PageStorage &kv,
                     const QwenHeadDraftLane &lane) const override {
-    if (!mtp_) QwenTarget::addHeadDraft(graph, kv, lane);
-    mtp_->add(graph, weights_.tokenEmbedding, geometry_.embeddingScale, kv.layers(), lane);
+    if (!mtp_) return QwenTarget::addHeadDraft(graph, kv, lane);
+    return mtp_->add(graph, weights_.tokenEmbedding, geometry_.embeddingScale, kv.layers(), lane);
   }
 
   std::vector<metal::MetalBuffer> addPrefill(metal::CommandGraph &graph, std::span<const QwenTargetPrefillChunk> chunks,

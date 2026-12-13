@@ -1649,7 +1649,7 @@ struct Runtime::Impl {
         continue;
       }
       const ModelBatchItem &item = items[lane];
-      targetModel->addHeadDraft(
+      entry.headCounts.narrow += targetModel->addHeadDraft(
           graph, kvPages,
           {.token = *entry.pendingToken,
            .hidden = entry.headHidden,
@@ -1658,7 +1658,8 @@ struct Runtime::Impl {
            .slot = lane,
            .tokens = backend.view(decodeArena->all(DecodeTensor::InputTokens),
                                   (uint64_t{rows.first} + 1) * sizeof(uint32_t), steps * sizeof(uint32_t)),
-           .steps = steps});
+           .steps = steps,
+           .recent = entry.tokens});
       ++entry.headCounts.drafted;
     }
   }
@@ -4228,6 +4229,7 @@ Runtime::~Runtime() {
 void HeadDraftCounts::add(const HeadDraftCounts &other) {
   requests += other.requests;
   drafted += other.drafted;
+  narrow += other.narrow;
   verified += other.verified;
   for (size_t at = 0; at < skipped.size(); ++at) skipped[at] += other.skipped[at];
   for (size_t at = 0; at < accepted.size(); ++at) accepted[at] += other.accepted[at];
@@ -4241,7 +4243,8 @@ std::string HeadDraftCounts::describe(uint32_t depth) const {
     total += accepted[at];
     depths += (at ? "/" : "") + std::to_string(accepted[at]);
   }
-  text << " · drafted " << drafted << " · verified " << verified << " · accepted " << total << " (by depth "
+  text << " · drafted " << drafted << " (narrow head " << narrow << ", full " << drafted - narrow << ") · verified "
+       << verified << " · accepted " << total << " (by depth "
        << depths << ") · not drafted " << std::accumulate(skipped.begin(), skipped.end(), uint64_t{0})
        << " (lookup chain " << skipped[Lookup] << ", no rows " << skipped[NoRows] << ", constrained prefill "
        << skipped[ConstrainedPrefill] << ", first cycle " << skipped[FirstCycle] << ", other " << skipped[Other]

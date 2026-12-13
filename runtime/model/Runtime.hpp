@@ -26,12 +26,14 @@ class RuntimeInstrumentation;
 struct HeadDraftCounts final {
   enum Skip : uint32_t { ConstrainedPrefill, FirstCycle, Other, Lookup, NoRows, kSkips };
   uint64_t requests = 0;
-  uint64_t drafted = 0, verified = 0;
+  // Its chains drafted, those of them over a keep-list's narrow head
+  // (Gemma4MtpChain::narrow), and those verified.
+  uint64_t drafted = 0, narrow = 0, verified = 0;
   std::array<uint64_t, kSkips> skipped{};
   std::array<uint64_t, 16> accepted{};
 
   void add(const HeadDraftCounts &other);
-  // As a log line's parts: " · drafted 40 · verified 37 · ...", the accepted
+  // As a log line's parts: " · drafted 40 (narrow head 38, full 2) · verified 37 · ...", the accepted
   // ones of depths 1 to `depth`.
   [[nodiscard]] std::string describe(uint32_t depth) const;
 };

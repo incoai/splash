@@ -191,10 +191,15 @@ struct Gemma4MtpWeights final {
   std::vector<Gemma4MtpLayerWeights> layers;
   ops::NormWeights finalNorm;
   ops::Projection head;           // model.embed_tokens as the logits' projection, fp32 out
-  // The head's rows, and under a keep-list the token of each (U32), whose
-  // rows alone it holds: the target's vocabulary and none without one.
-  uint32_t headRows = 0;
-  metal::MetalBuffer headTokens;
+  uint32_t headRows = 0;          // the target's vocabulary
+  // Under a keep-list, a copy of its tokens' rows of the head (the last
+  // repeated to whole tiles), the token of each row (U32) and the list; none
+  // without one. A chain drafts over it where its lane's recent tokens lie in
+  // the list (Gemma4MtpChain::add), else over the whole head.
+  ops::Projection narrowHead;
+  uint32_t narrowRows = 0;
+  metal::MetalBuffer narrowTokens;
+  std::vector<uint32_t> keepList;
   ops::Projection postProjection; // [target hidden, hidden]
   // The tokens a chain drafts.
   uint32_t depth = 0;

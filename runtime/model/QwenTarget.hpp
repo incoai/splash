@@ -409,6 +409,8 @@ struct QwenPrefillLayers final {
 // its inputs in the head's slot `slot` (one a lane, a command's chains each
 // in its own); `steps` tokens into `tokens`, a buffer of as many, or where
 // that is empty, the head's own depth of them into the head's own buffers.
+// `recent`, the lane's tokens before `token`, choose a narrowed head's use
+// (Gemma4MtpChain::narrow).
 struct QwenHeadDraftLane final {
   uint32_t token = 0;
   std::span<const uint16_t> hidden;
@@ -417,6 +419,7 @@ struct QwenHeadDraftLane final {
   uint32_t slot = 0;
   metal::MetalBuffer tokens{};
   uint32_t steps = 0;
+  std::span<const uint32_t> recent;
 };
 
 struct QwenVerifyInput final {
@@ -604,9 +607,10 @@ public:
                             uint32_t rows, ops::LinearScratch scratch) const = 0;
   // A proposal head's chain of drafts (Gemma 4's MTP drafter): the tokens it
   // drafts, none for a target without one; and its steps for `lane` into
-  // `graph`, which write its tokens into the lane's buffer.
+  // `graph`, which write its tokens into the lane's buffer, and whether they
+  // draft over a keep-list's narrowed head.
   [[nodiscard]] virtual uint32_t headDraftDepth() const noexcept { return 0; }
-  virtual void addHeadDraft(metal::CommandGraph &graph, const kv::PageStorage &kv,
+  virtual bool addHeadDraft(metal::CommandGraph &graph, const kv::PageStorage &kv,
                             const QwenHeadDraftLane &lane) const;
   // The inputs the target makes itself of a step's verify input, which the
   // draft's selector writes and addEmbedding gathers: none, but a family's

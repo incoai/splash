@@ -2,6 +2,7 @@
 
 #include "metal/abi/QuantFormat.h"
 #include "metal/abi/Sampling.h"
+#include "model/DFlashDraft.hpp"
 #include "model/GgufImage.hpp"
 #include "model/ModelFactory.hpp"
 #include "model/GgufPreparation.hpp"
@@ -123,7 +124,8 @@ std::vector<gguf::Image> planImages(const SafetensorsCheckpoint &checkpoint, con
   Builder b(checkpoint, "mtp.bin", kGemma4MtpLayers, bfloat16);
   b.projection(std::string(kPrefix) + "pre_projection", hidden, 2 * uint64_t{target.hiddenSize});
   b.stored(std::string(kPrefix) + "model.norm.weight", hidden);
-  b.projection(std::string(kPrefix) + "model.embed_tokens", target.vocabularySize, hidden, headRows);
+  b.projection(std::string(kPrefix) + "model.embed_tokens", target.vocabularySize, hidden);
+  if (!headRows.empty()) b.projection(std::string(kPrefix) + "model.embed_tokens", target.vocabularySize, hidden, headRows);
   b.projection(std::string(kPrefix) + "post_projection", target.hiddenSize, hidden);
   images.push_back(b.finish());
   // The drafter reads the target's K/V and writes none.
@@ -192,10 +194,11 @@ std::optional<Gemma4MtpWeights> loadGemma4Mtp(metal::MetalBackend &backend, Weig
   const auto planned = std::make_shared<Planned>(directory);
   if (!planned->checkpoint.find(kGemma4MtpMarker)) return std::nullopt;
   const auto [hidden, intermediate] = drafterSizes(planned->checkpoint);
-  // The head's rows: the keep-list's tokens, the last repeated to whole tiles, whose logits tie its own.
-  std::vector<uint32_t> headRows;
+  // The narrow head's rows: the keep-list's tokens, the last repeated to whole tiles, whose logits tie its own.
+  std::vector<uint32_t> keepList, headRows;
   if (!options.keepList.empty()) {
-    headRows = readGemma4MtpKeepList(options.keepList, target.vocabularySize);
+    keepList = readGemma4MtpKeepList(options.keepList, target.vocabularySize);
+    headRows = keepList;
     headRows.resize((headRows.size() + QUANT_TILE_ROWS - 1) / QUANT_TILE_ROWS * QUANT_TILE_ROWS, headRows.back());
   }
   planned->images = planImages(planned->checkpoint, target, hidden, intermediate, options.bfloat16, headRows);
@@ -229,13 +232,17 @@ std::optional<Gemma4MtpWeights> loadGemma4Mtp(metal::MetalBackend &backend, Weig
   WeightFile file = open(kGemma4MtpLayers);
   result.preProjection = readBlockProjection(file, hidden, 2 * target.hiddenSize, "pre-projection");
   result.finalNorm = readNorm(file, hidden, false, "final-norm");
-  result.headRows = headRows.empty() ? target.vocabularySize : static_cast<uint32_t>(headRows.size());
+  result.headRows = target.vocabularySize;
   result.head = readBlockProjection(file, result.headRows, hidden, "head");
   result.head.destination = ops::FloatOutput::Float32;
   if (!headRows.empty()) {
-    result.headTokens = backend.allocateBuffer(headRows.size() * sizeof(uint32_t), metal::BufferStorage::Shared,
-                                               "mtp head tokens");
-    std::memcpy(result.headTokens.contents(), headRows.data(), headRows.size() * sizeof(uint32_t));
+    result.narrowRows = static_cast<uint32_t>(headRows.size());
+    result.narrowHead = readBlockProjection(file, result.narrowRows, hidden, "narrow-head");
+    result.narrowHead.destination = ops::FloatOutput::Float32;
+    result.narrowTokens = backend.allocateBuffer(headRows.size() * sizeof(uint32_t), metal::BufferStorage::Shared,
+                                                 "mtp head tokens");
+    std::memcpy(result.narrowTokens.contents(), headRows.data(), headRows.size() * sizeof(uint32_t));
+    result.keepList = std::move(keepList);
   }
   result.postProjection = readBlockProjection(file, target.hiddenSize, hidden, "post-projection");
   file.finish();
@@ -260,6 +267,7 @@ Gemma4MtpChain::Gemma4MtpChain(metal::MetalBackend &backend, const Gemma4MtpWeig
       operators_(operators), slidingLayer_(lastLayer(geometry, false)), fullLayer_(lastLayer(geometry, true)) {
   // Each buffer holds the storage rows of every plan of one row.
   std::vector<const ops::Projection *> projections{&weights.preProjection, &weights.head, &weights.postProjection};
+  if (weights.narrowRows) projections.push_back(&weights.narrowHead);
   for (const Gemma4MtpLayerWeights &layer : weights.layers)
     projections.insert(projections.end(), {&layer.query, &layer.output, &layer.mlp.gate, &layer.mlp.up,
                                            &layer.mlp.down});
@@ -321,7 +329,14 @@ Gemma4MtpChain::Gemma4MtpChain(metal::MetalBackend &backend, const Gemma4MtpWeig
               shared(scratch.rotated, "mtp scratch rotated")};
 }
 
-void Gemma4MtpChain::add(metal::CommandGraph &graph, const ops::EmbeddingWeights &table, float embeddingScale,
+bool Gemma4MtpChain::narrow(const QwenHeadDraftLane &lane) const {
+  const auto holds = [&](uint32_t token) { return std::ranges::binary_search(weights_.keepList, token); };
+  return weights_.narrowRows && holds(lane.token) &&
+         std::ranges::all_of(lane.recent.last(std::min<size_t>(lane.recent.size(), DFlashDraft::kVocabularyWindow - 1)),
+                             holds);
+}
+
+bool Gemma4MtpChain::add(metal::CommandGraph &graph, const ops::EmbeddingWeights &table, float embeddingScale,
                          std::span<const SplashKvLayer> kv, const QwenHeadDraftLane &lane) const {
   const uint32_t target = geometry_.hiddenSize;
   const uint32_t steps = lane.tokens ? lane.steps : weights_.depth;
@@ -359,6 +374,9 @@ void Gemma4MtpChain::add(metal::CommandGraph &graph, const ops::EmbeddingWeights
   const ops::AttentionPlan full = operators_.attention(
       sequences, geometry_.attentionGeometry(fullLayer_).queryHeads, geometry_.kvLayout.baseView(), workspace);
   const uint32_t hidden = weights_.hiddenSize;
+  const bool narrowed = narrow(lane);
+  const ops::Projection &head = narrowed ? weights_.narrowHead : weights_.head;
+  logitRows_ = narrowed ? weights_.narrowRows : weights_.headRows;
   // The slot's hidden row into the input's second half, which each step
   // after the first overwrites with its own.
   ops::RowCopy::add(graph, slot.hidden, {0, target, 0}, input_, {0, 2 * target, target}, 1, target);
@@ -370,13 +388,14 @@ void Gemma4MtpChain::add(metal::CommandGraph &graph, const ops::EmbeddingWeights
       addLayer(graph, weights_.layers[index], isFull, kv, lane, slot, isFull ? full : sliding);
     }
     ops::Normalization::addRms(graph, residual_, weights_.finalNorm, normalized_, hidden, 1);
-    linear_.addProjection(graph, normalized_, weights_.head, logits_, 1, scratch_);
-    ops::Gemma4Ffn::addArgmax(graph, logits_, weights_.headRows, groupValues_, groupIndices_, token(step + 1),
-                              weights_.headTokens);
+    linear_.addProjection(graph, normalized_, head, logits_, 1, scratch_);
+    ops::Gemma4Ffn::addArgmax(graph, logits_, logitRows_, groupValues_, groupIndices_, token(step + 1),
+                              narrowed ? weights_.narrowTokens : metal::MetalBuffer{});
     if (step + 1 == steps) break;
     linear_.addProjection(graph, normalized_, weights_.postProjection, hidden_, 1, scratch_);
     ops::RowCopy::add(graph, hidden_, {0, target, 0}, input_, {0, 2 * target, target}, 1, target);
   }
+  return narrowed;
 }
 
 void Gemma4MtpChain::addLayer(metal::CommandGraph &graph, const Gemma4MtpLayerWeights &layer, bool full,

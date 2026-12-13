@@ -461,9 +461,18 @@ targets](#gguf-targets)).
 Two keep-lists narrow a head to the rows of a file's tokens
 (`--mtp-keep-list`, `--output-keep-list`), gathered into its image as runs of
 source rows. The drafter's list is lossless: the target verifies every draft,
-and a token off the list is only never drafted. The output list is **lossy**:
-it narrows the target's own head, so a token off it is never written and
-answers can differ from the full model's; the server refuses one without its
+and a token off the list is only never drafted from the list's head. The
+drafter keeps the full head beside the list's
+(`Gemma4MtpWeights::narrowHead`), and a lane's chain drafts over the list's
+head while its token and its last 63 tokens lie in the list, else over the
+full head (`Gemma4MtpChain::narrow`): a DFlash2 draft's choice of its subset
+(`DFlashDraft::vocabulary`), made a lane at a time, as each lane's chain is
+its own. The end-of-request `MTP` line counts the chains over each head. On
+Gemma 4 26B-A4B (a drafter 1,024 wide, its 4-bit head 576 bytes a row) the
+full head is 144 MiB, a list of 75,030 tokens 41 MiB beside it. The output
+list is **lossy**: it narrows the target's own head, so a token off it is
+never written and answers can differ from the full model's; the server
+refuses one without its
 chat format's reasoning and tool-call tokens. Neither is a view of the head's
 rows, as a DFlash2 draft's vocabulary subsets are (`ops::DraftVocabulary`):
 a view takes whole tiles of 64 rows, and a list of scattered ids touches

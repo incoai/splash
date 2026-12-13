@@ -46,6 +46,7 @@
 #include "metal/MetalBackend.hpp"
 #include "metal/CommandGraph.hpp"
 #include "metal/abi/KvExtent.h"
+#include "model/DFlashDraft.hpp"
 #include "model/Gemma4Mtp.hpp"
 #include "model/ModelFactory.hpp"
 #include "model/QwenState.hpp"
@@ -1058,7 +1059,10 @@ int runMtp(const char *metallib) {
                               ("gemma4-decode-test-" + std::to_string(getpid()) + "-mtp-keep-refused"));
 
   // The bigram drafter's chain from each token of the vocabulary, whatever
-  // the hidden row: its pre_projection reads the token alone.
+  // the hidden row: its pre_projection reads the token alone. With no recent
+  // tokens, a chain from a listed token drafts over the narrow head, which
+  // `narrowed` counts.
+  uint32_t narrowed = 0;
   const auto chainsOf = [&](Harness &harness) {
     const auto &gemma = std::get<model::Gemma4Weights>(harness.model().target);
     model::QwenTargetGeometry geometry = model::qwenTargetGeometry(gemma, {});
@@ -1073,11 +1077,12 @@ int runMtp(const char *metallib) {
           const std::vector<metal::MetalBuffer> tables = model::RuntimeInstrumentation::lanePageTables(*own, id);
           for (uint32_t token = 0; token < vocabulary; ++token) {
             metal::CommandGraph graph;
-            chain.add(graph, gemma.tokenEmbedding, geometry.embeddingScale, harness.pages().layers(),
-                      {.token = token,
-                       .hidden = hidden,
-                       .chunk = ops::PagedAttention::chunkParams(position - 1, 1, kv::kPageTokens, harness.lanePages()),
-                       .pageTables = tables});
+            narrowed += chain.add(graph, gemma.tokenEmbedding, geometry.embeddingScale, harness.pages().layers(),
+                                  {.token = token,
+                                   .hidden = hidden,
+                                   .chunk = ops::PagedAttention::chunkParams(position - 1, 1, kv::kPageTokens,
+                                                                             harness.lanePages()),
+                                   .pageTables = tables});
             static_cast<void>(harness.backend().submitCommandAsync(graph.command()).wait());
             chains.push_back(chain.tokens());
           }
@@ -1085,53 +1090,83 @@ int runMtp(const char *metallib) {
     return chains;
   };
   const std::vector<std::vector<uint32_t>> full = chainsOf(*drafted);
+  if (narrowed) fail("a drafter without a keep-list drafted over a narrow head");
   std::vector<bool> needed(vocabulary, false);
   for (const std::vector<uint32_t> &chain : full)
     for (const uint32_t token : chain) needed[token] = true;
+  // And the tokens of the decode's context, so that every cycle's lane holds only listed tokens.
+  std::vector<bool> context = needed;
+  for (const uint32_t token : request.prompt) context[token] = true;
+  for (const uint32_t token : decoded.tokens) context[token] = true;
   std::vector<uint32_t> kept, missing;
-  for (uint32_t token = 0; token < vocabulary; ++token) (needed[token] ? kept : missing).push_back(token);
-  uint64_t fullAccepted = 0;
-  for (const uint64_t count : fullCounts.accepted) fullAccepted += count;
-  // A list of the tokens its chains draft: the same chains, the same decode,
-  // the same drafts accepted.
+  for (uint32_t token = 0; token < vocabulary; ++token) (context[token] ? kept : missing).push_back(token);
+  if (missing.empty()) {
+    fail("the decode's context and chains hold every token, which leaves none off a list");
+    return failures;
+  }
+  // A list of the tokens its chains draft and its context: the same chains,
+  // each from a listed token over the narrow head, the same decode, the same
+  // drafts accepted, every chain over the narrow head.
   {
     Harness listed(metallib, tensors(bigram), false, "-mtp-keep", keepList(ids(kept)));
-    const auto &mtp = *std::get<model::Gemma4Weights>(listed.model().target).mtp;
-    std::printf("MTP keep-list of %zu tokens: a head of %u rows\n", kept.size(), mtp.headRows);
-    if (mtp.headRows % 64 || mtp.headRows < kept.size() || mtp.headRows >= kept.size() + 64)
-      fail("a keep-list's head holds " + std::to_string(mtp.headRows) + " rows for " + std::to_string(kept.size()));
+    const auto &gemma = std::get<model::Gemma4Weights>(listed.model().target);
+    const auto &mtp = *gemma.mtp;
+    std::printf("MTP keep-list of %zu tokens: a narrow head of %u rows beside the full head's %u\n", kept.size(),
+                mtp.narrowRows, mtp.headRows);
+    if (mtp.narrowRows % 64 || mtp.narrowRows < kept.size() || mtp.narrowRows >= kept.size() + 64 ||
+        mtp.headRows != vocabulary || mtp.keepList != kept)
+      fail("a keep-list's head holds " + std::to_string(mtp.narrowRows) + " rows for " + std::to_string(kept.size()));
     // Its head computes no K/V: the cache the full head's, though its weights' manifest is another.
     std::printf("MTP keep-list cache namespace %s, the full head's %s\n", listed.cacheNamespace().c_str(),
                 drafted->cacheNamespace().c_str());
     if (listed.cacheNamespace() != drafted->cacheNamespace() ||
         listed.model().manifestFingerprintSha256 == drafted->model().manifestFingerprintSha256)
       fail("a keep-list's drafter keeps a cache of its own, or the full head's weights");
-    if (chainsOf(listed) != full) fail("a keep-list of the drafted tokens drafts other chains");
+    narrowed = 0;
+    const std::vector<std::vector<uint32_t>> chains = chainsOf(listed);
+    if (chains != full) fail("a keep-list of the drafted tokens drafts other chains");
+    if (narrowed != chains.size() / vocabulary * kept.size())
+      fail(std::to_string(narrowed) + " of " + std::to_string(chains.size()) + " chains drafted over the narrow head, " +
+           "not those from its " + std::to_string(kept.size()) + " listed tokens");
+    // A lane's choice: the narrow head while its token and its last
+    // kVocabularyWindow - 1 recent tokens are listed, else the full head.
+    model::QwenTargetGeometry geometry = model::qwenTargetGeometry(gemma, {});
+    geometry.kvLayout = listed.pages().layout();
+    const model::Gemma4MtpChain chain(listed.backend(), mtp, geometry, listed.operators());
+    constexpr size_t window = model::DFlashDraft::kVocabularyWindow - 1;
+    std::vector<uint32_t> recent(window + 8, kept.front());
+    const auto narrow = [&](uint32_t token) { return chain.narrow({.token = token, .recent = recent}); };
+    const bool listedLane = narrow(kept.back()), offToken = narrow(missing.front());
+    recent[recent.size() - window] = missing.front();
+    const bool offInWindow = narrow(kept.back());
+    recent[recent.size() - window] = kept.front();
+    recent[recent.size() - window - 1] = missing.front();
+    const bool offPastWindow = narrow(kept.back());
+    std::printf("MTP keep-list choice: listed lane %d, off-list token %d, off-list recent token in the window %d, "
+                "past it %d\n",
+                listedLane, offToken, offInWindow, offPastWindow);
+    if (!listedLane || offToken || offInWindow || !offPastWindow)
+      fail("a lane's choice of the narrow head is not its window's tokens' all lying in the list");
     const std::unique_ptr<model::Runtime> own = listed.runtime();
     const Decoded same = listed.decode(*own, request, Rows::Chosen);
     const model::HeadDraftCounts counts = model::RuntimeInstrumentation::headTotals(*own);
     counted(counts, same, "the keep-list decode");
     if (same.tokens != decoded.tokens || same.cycles != decoded.cycles || same.accepted != decoded.accepted ||
-        counts.accepted != fullCounts.accepted || counts.drafted != fullCounts.drafted)
-      fail("a keep-list of the drafted tokens decodes otherwise than the full head");
+        counts.accepted != fullCounts.accepted || counts.drafted != fullCounts.drafted || !counts.drafted ||
+        counts.narrow != counts.drafted)
+      fail("a keep-list of the drafted tokens decodes otherwise than the full head, or not over its narrow head");
   }
-  // A list of none of them: the plain decode's tokens, fewer drafts accepted.
+  // A list of none of them: each lane's context leaves it, so its chains fall
+  // back to the full head and decode as it does.
   {
     Harness listed(metallib, tensors(bigram), false, "-mtp-keep-missing", keepList(ids(missing)));
     const std::unique_ptr<model::Runtime> own = listed.runtime();
     const Decoded other = listed.decode(*own, request, Rows::Chosen);
     const model::HeadDraftCounts counts = model::RuntimeInstrumentation::headTotals(*own);
     counted(counts, other, "the missing keep-list decode");
-    uint64_t accepted = 0;
-    for (const uint64_t count : counts.accepted) accepted += count;
-    const auto from = static_cast<size_t>(std::ranges::mismatch(expected.tokens, other.tokens).in1 - expected.tokens.begin());
-    if (from < expected.tokens.size() &&
-        !(from < other.tokens.size() &&
-          expected.logits[from][expected.tokens[from]] - expected.logits[from][other.tokens[from]] <= kNearTie))
-      fail("a keep-list without the drafted tokens decodes token " + std::to_string(from) + " otherwise");
-    if (accepted >= fullAccepted)
-      fail("a keep-list without the drafted tokens accepted " + std::to_string(accepted) + " drafts, the full head " +
-           std::to_string(fullAccepted));
+    if (other.tokens != decoded.tokens || other.cycles != decoded.cycles || other.accepted != decoded.accepted ||
+        counts.accepted != fullCounts.accepted || counts.drafted != fullCounts.drafted || counts.narrow)
+      fail("a keep-list without the context's tokens decodes otherwise than the full head, or over its narrow head");
   }
   std::filesystem::remove_all(lists);
   return failures;
