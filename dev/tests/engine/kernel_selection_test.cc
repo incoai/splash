@@ -733,8 +733,8 @@ void narrowMoeSteps() {
 // A MoE decode step of up to the decode tiles' 64 rows chains its expert
 // passes in one dispatch (MoeConfig::chainedPasses), both in one K partition
 // count, the down pass's where the partition law splits them differently: on
-// 16- and 32-row tiles, and on 8-row ones up to 32 rows. Other steps run them
-// apart.
+// 16- and 32-row tiles, and on 8-row ones up to 32 rows. A prefill also
+// chains the latter. Other prefill steps run the passes apart.
 void chainedMoeSteps() {
   for (const auto [family, cores] : kDevices) {
     const ExecutionPlans plans(device(family, cores), Int8Activations::On);
@@ -742,6 +742,11 @@ void chainedMoeSteps() {
       if (f.ffnKind != model::QwenFfnKind::SparseMoe) return;
       const MoeShape shape = f.moeBlockShape();
       for (uint32_t rows = 1; rows <= 2 * kMaximumDecodeTileRows; ++rows) {
+        const auto prompt = plans.moe(shape, QuantizedSegment::kFloat32, rows, StepKind::Prefill).configuration();
+        const bool shortPrompt = prompt.expertTile == MoeExpertTile::M8 && rows <= 32 && !prompt.int8Passes;
+        test::require(prompt.chainedPasses == shortPrompt &&
+                          (!shortPrompt || (prompt.gateUpPartitions == 1 && prompt.downPartitions == 1)),
+                      "unexpected prefill expert chaining at " + std::to_string(rows) + " rows");
         const MoeConfig c = plans.moe(shape, QuantizedSegment::kFloat32, rows, StepKind::Decode).configuration();
         const bool chains = rows <= kMaximumDecodeTileRows && (c.expertTile != MoeExpertTile::M8 || rows <= 32);
         test::require(c.chainedPasses == chains && (!chains || c.gateUpPartitions == c.downPartitions),
@@ -1330,7 +1335,10 @@ void warmupCovers(const std::string &name, const ExecutionPlans &plans, std::vec
             warmed(plans.prefillRowClasses(std::pair{shape, routerFormat}, {}, {}, family.hyperConnected()));
         const auto config = [&](uint32_t rows) { return plans.moe(shape, routerFormat, rows, StepKind::Prefill).configuration(); };
         check("moe experts " + f + " " + set.name, noHistory,
-              [&](uint32_t rows, uint32_t) { return std::pair{config(rows).expertTile, config(rows).int8Passes}; },
+              [&](uint32_t rows, uint32_t) {
+                const auto c = config(rows);
+                return std::tuple{c.expertTile, c.int8Passes, c.chainedPasses};
+              },
               0, chunks);
         check("moe router " + f + " " + set.name, noHistory,
               [&](uint32_t rows, uint32_t) { return config(rows).ggufRouterTile; }, 0, chunks);
