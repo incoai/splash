@@ -45,6 +45,7 @@ class ServerMainTests(unittest.TestCase):
         args = main_args(shutdown_timeout=0)
         runtime = mock.Mock()
         runtime.capabilities = engine_ready(262144)
+        runtime.gpu_share = None
         backend = mock.Mock()
         server = mock.Mock(server_port=8000)
         tokenizer = object()
@@ -121,6 +122,12 @@ class ServerMainTests(unittest.TestCase):
         self.assertEqual(
             relaunch_command(engine_ready(61433)),
             [*command, "--relaunch-context", "61433"],
+        )
+        # And the GPU share POST /v1/gpu-share set last.
+        runtime.gpu_share = 75
+        self.assertEqual(
+            relaunch_command(engine_ready(61433)),
+            [*command, "--gpu-share", "75", "--relaunch-context", "61433"],
         )
         backend_type.assert_called_once_with(
             runtime,
@@ -544,6 +551,42 @@ class ServerMainTests(unittest.TestCase):
                 self.assertIn(
                     f"error: {failure['message']}", stderr.read_text().splitlines()
                 )
+
+    def test_a_start_names_the_loop_adapter_it_serves_and_its_passes(self):
+        """The console and the log say a loop runs: the adapter, by the name
+        it was given, and the passes its manifest names. A Hub one serves from
+        the folder the Hub cache holds it in (hub.loop_adapter_folder)."""
+        adapter = api.ROOT / "dev/tests/fixtures/loop-adapter"
+        named = api.serve_options.HubLoopAdapter("owner/looped", "mlx/default_t3")
+        for loop_adapter in (adapter, named):
+            with self.subTest(loop_adapter=str(loop_adapter)):
+                args = main_args(loop_adapter=loop_adapter)
+                runtime = mock.Mock()
+                runtime.capabilities = engine_ready(131072)
+                with contextlib.ExitStack() as stack:
+                    for patch in self.main_starting(args, runtime):
+                        stack.enter_context(patch)
+                    stack.enter_context(mock.patch.object(api, "check_capabilities"))
+                    status = stack.enter_context(mock.patch.object(api, "print_status"))
+                    folder = stack.enter_context(
+                        mock.patch.object(
+                            api.hub, "loop_adapter_folder", return_value=adapter
+                        )
+                    )
+                    api.main()
+                folder.assert_called_once_with(loop_adapter)
+                self.assertEqual(args.loop_adapter, adapter)
+                status.assert_any_call(f"Loop adapter · {loop_adapter}, 3 passes")
+
+    def test_a_loop_manifest_names_its_passes_as_a_whole_number(self):
+        """The passes a start reports are the manifest's whole number; a
+        boolean, which JSON tells apart from one, names no count."""
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        manifest = folder / api.serve_options.LOOP_ADAPTER_FILES[0]
+        for passes, named in ((3, 3), (True, None), (3.0, None), ("3", None)):
+            with self.subTest(passes=passes):
+                manifest.write_text(json.dumps({"num_passes": passes}))
+                self.assertEqual(api._loop_passes(folder), named)
 
     def test_an_effort_for_every_request_needs_a_model_that_takes_one(self):
         """--reasoning-effort stops the start of a model that decides itself

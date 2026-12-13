@@ -11,6 +11,8 @@
 // (metal/abi/MoE.h) and stores the live rows alone: the rows it reads past
 // them, the next tile's or rows of no tile, which the scratch holds up to
 // tile_rows - 1 past the routes' (ops::MoeScratch), give results it discards.
+// Chained down bounds the input itself to the live rows (moe_tile_input_rows):
+// only they are ready when the tile runs.
 // A narrow step's gate/up pass reads its input rows in place, all of them in
 // the matmul of moe_matmul_rows(its rows, MOE_NARROW_ROWS) rows. The staged
 // passes' column tiles (moe_column_tile) read their live rows alone.

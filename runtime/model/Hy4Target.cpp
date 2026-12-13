@@ -695,7 +695,14 @@ void Hy4Target::addMoeFfnHalf(metal::CommandGraph &graph, uint32_t index, uint32
       addMixNorm(graph, x, layer.ffnMix, s.mix, layer.ffnNorm, s.normalized, layout, count);
     // Larger batches reuse the 256-row router's accumulation path. Only the
     // grouping spans more rows, with the same M32 expert tile configuration.
-    const auto original = operators_.moe(shape, geometry_.moeRouterFormat, std::min(count, kTile), kMoeStep);
+    // A step of the decode tiles chains its expert passes (ops::MoeChaining) where its scratch holds their
+    // counters, as the decode arena's does; the prefill arena's, sized for prefill's plans, runs them apart.
+    const uint32_t planned = std::min(count, kTile);
+    const auto original = [&] {
+      auto chained = operators_.moe(shape, geometry_.moeRouterFormat, planned, kMoeStep);
+      if (moeScratch.tileCount.sizeBytes() >= chained.workspace().tileCountBytes) return chained;
+      return operators_.moe(shape, geometry_.moeRouterFormat, planned, kMoeStep, ops::MoeChaining::Off);
+    }();
     const auto plan = count > kTile ? ops::MoE::plan(shape, count, original.configuration()) : original;
     const ops::MoeBuffers buffers{.input = s.routedInput, .residual = s.zeros, .output = s.routedOutput,
                                   .scratch = moeScratch, .routerInput = s.normalized};

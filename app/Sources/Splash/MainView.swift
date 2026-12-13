@@ -45,8 +45,8 @@ struct MainView: View {
                         .sharedBackgroundVisibility(.hidden)
                 }
             }
-            .onChange(of: state.status) { _, status in
-                AccessibilityNotification.Announcement(status).post()
+            .onChange(of: state.announcement) { _, announcement in
+                AccessibilityNotification.Announcement(announcement).post()
             }
             // The Chat's page loads with the window, so that the Chat shows at once; while the window
             // is open, the server's status is asked often (`AppState.windowShows`).

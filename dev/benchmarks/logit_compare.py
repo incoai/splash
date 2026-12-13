@@ -76,7 +76,13 @@ def compare(reference: Path, candidate: Path) -> dict:
     kl, agree, nll = [], 0, []
     for prefix, (row, following) in expected.items():
         p, q = log_softmax(expected_rows[row]), log_softmax(got_rows[got[prefix][0]])
-        kl.append(float(np.exp(p) @ (p - q)))
+        # Padded head rows have zero reference probability and add no KL term.
+        support = p != -np.inf
+        ref, cand = p[support], q[support]
+        if np.isneginf(cand).any():
+            kl.append(np.inf)
+        else:
+            kl.append(float(np.exp(ref) @ (ref - cand)))
         agree += int(expected_rows[row].argmax() == got_rows[got[prefix][0]].argmax())
         nll.append(float(p[following] - q[following]))
     kl = np.array(kl)
@@ -85,7 +91,10 @@ def compare(reference: Path, candidate: Path) -> dict:
         "top1_agreement": agree / len(kl),
         "kl_mean": float(kl.mean()),
         "kl_median": float(np.median(kl)),
-        "kl_p99": float(np.percentile(kl, 99)),
+        # Linear interpolation over sorted ranks also handles an infinite endpoint.
+        "kl_p99": float(
+            np.interp(0.99 * (len(kl) - 1), np.arange(len(kl)), np.sort(kl))
+        ),
         "kl_max": float(kl.max()),
         "nll_change_mean": float(np.mean(nll)),
     }

@@ -23,7 +23,10 @@ a temporary tap and remove their installation; they refuse to replace an
 existing Splash installation. The install check requires a poured bottle and
 runs the bundled launcher without a compiler or separate Python installation.
 
-To publish, tag the verified release commit in `incoai/splash` with the version
+To publish, make the archive and the bottle from a clean checkout of the
+verified release commit, its notes committed: a release carries only an
+archive whose `release.json` says `make package` built it from a clean
+checkout of that commit. Tag that commit in `incoai/splash` with the version
 (no `v` prefix), preserving existing history and tags, and make the release
 with `make release-app` ([releases](#releases)). Its folder carries the runtime
 archive, its `.sha256` file and the bottle beside the desktop app's disk images
@@ -104,13 +107,48 @@ which every program of the runtime refuses. The app offers
 memory with its download size and a few words about the model, and starts
 coding agents with `splash AGENT --port PORT`, typed into a new terminal of the
 window's drawer in the folder the agents work in, the last one chosen, whose
-environment holds the running server's API key. Its launch options are every option `splash serve` takes but the
-ones of one model (`--revision`, `--draft-model`, `--draft-revision`, `--mmproj`,
-`--chat-template-file`), the ones it
-sets itself, `--reasoning-effort` and `--ple-file-cache`, which it leaves to the command line,
-from one table (`LaunchOption.all`) the tests hold to `splash serve --help`.
-Its Loop option gives `--loop-adapter` the two adapters of
-Looped-Qwen4-35B-A3B's repository, which a Qwen4-35B-A3B start fetches. It offers a model only those its family can use, and passes
+environment holds the running server's API key. The app keeps the launch options in
+\`LaunchOption.all\`. It sets the model and offline mode itself. The command
+line also offers \`--revision\`, \`--draft-revision\`, \`--reasoning-effort\`
+and \`--ple-file-cache\`.
+
+On the Server screen, open a model’s **…** menu or right-click the row.
+For both downloaded and local models, **LoRA Adapter** and **Draft Model**
+each offer **Choose Local Folder…** and **Download from Hugging Face…**.
+Enter `owner/repo` or paste the Hugging Face repository URL for a
+[PEFT adapter](models.md#lora-adapters) or a
+[BF16 DFlash2 draft](models.md#drafts). For an adapter in a subfolder,
+append its path, for example `owner/repo:de/peft`. The menu also lists
+previous downloads so other models can reuse them.
+
+A successful download selects the folder for that model. Splash checks
+compatibility with the target when it next starts. To undo the choice,
+select **None** for LoRA or **Automatic** for the draft. **Choose Chat
+Template…** selects a Jinja file. Local GGUFs can also use a vision projector.
+
+Removing a model forgets its choices. Local files stay in place, and
+separately downloaded components stay in the Hugging Face cache. A shared
+snapshot can also retain model weights from the same repository and commit.
+Removing the snapshot manually makes its components unavailable.
+
+**Launch Options → Advanced** shows only the groups available for the selected
+model. Opening a group scrolls only as far as needed to show its contents
+while keeping the heading visible. A dot beside a setting marks a saved
+override. Each heading counts the overrides **Restore Defaults** can clear,
+including temporarily disabled settings. Each sampling field counts
+separately. The API key and per-model files are kept separately.
+
+Model preparation depends on the draft, projector, LoRA and Text only
+setting. A custom chat template is read when the server starts. **Launch
+Options → Advanced → Inference** includes Loop for supported models.
+A Qwen4-35B-A3B start fetches the selected [loop adapter](models.md#loop-adapters)
+before starting offline.
+
+**Energy Mode** sets \`--gpu-share\` for Splash. High Performance (the default)
+allows 100% of GPU time, Balanced 75% and Power Saver 50%. The change reaches
+the running server at once through `POST /v1/gpu-share`, and asks no
+restart, unless the server refuses it, as an earlier version's does, when it
+applies at the next start ([GPU share](internals.md#gpu-share)). It offers a model only those its family can use, and passes
 no other: at launch it runs `install/families.py`, which reports for each
 family it serves, from the engine's `families` command and the options' own
 needs (`ServeOption.needs`), the options none of its models can use and the
@@ -133,7 +171,7 @@ still runs the download command above; it leaves any other process alone and
 forgets the record. It serves model files on this Mac
 the user adds with `splash serve --model local/NAME
 --model-dir PATH`, NAME being the file's or folder's name made a repository
-name, with the `--mmproj` and `--draft-model` their row's menu chooses, and at
+name, with the file options chosen in the model’s menu, and at
 launch it runs `install/cached.py`. Since it starts models `--offline`, an
 installed model's menu checks it for updates, which `prepare` installs, and
 deletes it with `install/models.py remove`. The Server offers that check as
@@ -258,11 +296,12 @@ candidate, `x.y.z-rc.N`, is a prerelease, never the latest.
 ### Releases
 
 A release is made from its annotated tag, on the Mac that holds the Developer
-ID and the release key, once `make package` and `make package-bottle`
-([package](#package)) have left the command line's files of its version in
-`dist/`, and published by hand. Its notes are `docs/release-notes/<version>.md`,
-committed before the tag; [1.6.0's](release-notes/1.6.0.md) are the first kept
-there, and earlier releases' are only on their GitHub releases:
+ID and the release key, and published by hand, once `make package` and
+`make package-bottle` ([package](#package)) have left in `dist/` the command
+line's files of its version, made from a clean checkout of the tag's commit.
+Its notes are `docs/release-notes/<version>.md`, committed before the tag and
+the archive; [1.6.0's](release-notes/1.6.0.md) are the first kept there, and
+earlier releases' are only on their GitHub releases:
 
 ```sh
 git tag -a $VERSION -m $VERSION    # on the release commit
@@ -276,10 +315,12 @@ make release-app RELEASE_VERSION=$VERSION \
 release from being whole, and stops on any of it: a change in the checkout,
 untracked files included, which is why the notes are committed first; a HEAD
 that is not the tag's commit, as the app shows the tag's `x.y.z`; an identity no
-keychain holds; no notary credentials; an empty `SPARKLE_PUBLIC_KEY`; a
+keychain holds; no notary credentials; an empty `SPARKLE_PUBLIC_KEY`; no
+release key, in the login keychain or `SPARKLE_KEY_FILE`; a
 `dist/release/<version>` already made; and, unless it is a release candidate,
 `x.y.z-rc.N`, which carries the app alone, a `dist/` without the version's
-runtime archive, its `.sha256` file, its bottle and the formula naming them.
+runtime archive, built from a clean checkout of HEAD as its `release.json`
+records, its `.sha256` file, its bottle and the formula naming them.
 While a renewed certificate and the one it renews are both valid, their
 identities share a name, and `SIGN_IDENTITY` is the SHA-1 that
 `security find-identity -v -p codesigning` lists for the one to sign with.
@@ -318,7 +359,8 @@ and its end, replaces `dist/Splash.app` with an ad hoc build, runs the notary
 service's checks on it, prints the commands it leaves out, the signature of the
 app's 70-odd files as one, and writes `dist/release/<version>-dry-run`,
 replacing an earlier one, which a release never reads. That folder has no
-notary logs, and no `appcast.xml` while `SPARKLE_PUBLIC_KEY` is empty.
+notary logs, and no `appcast.xml` without the release key or while
+`SPARKLE_PUBLIC_KEY` is empty.
 
 The setup, once, on a personal Apple Developer account:
 
@@ -415,8 +457,9 @@ names this version, to `TEST_RELEASE_REPO` with the developer's own
 exist; `publish_test.py --no-latest` uploads without moving `latest`. It
 prints the command testers run with a read token for the repository in
 `SPLASH_TOKEN`: curl reads the token's header from its standard input, so the
-token is in no command line or URL. The installer requires an Apple Silicon
-Mac on macOS 26.4 or newer. It downloads the version `latest` names, or
+token is in no command line or URL. After `--no-latest`, the command names this
+version in `SPLASH_VERSION`. The installer requires an Apple Silicon Mac on
+macOS 26.4 or newer. It downloads the version `latest` names, or
 `SPLASH_VERSION`, checks its SHA-256, unpacks it under
 `~/Library/Application Support/Splash/app`, points `current` at it, writes a
 `splash` command into `/opt/homebrew/bin` or `/usr/local/bin` when writable,

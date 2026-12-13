@@ -1911,15 +1911,24 @@ class NativeBackendRetryTests(unittest.TestCase):
         self.relaunch()
         self.assertEqual(len(self.native.calls), 1)
 
-    def test_request_that_carried_image_pixels_is_not_rerun(self):
+    def test_an_image_request_is_rerun_with_what_gives_its_pixels(self):
+        # A request holds its images' sources until it ends, so the
+        # restarted engine asks for their pixels as the failed one did.
         job = make_job()
-        job.image_spans = (wire.ImageSpan(0, 1, 1, 1, 1, 2),)
-        job.image_pixels = bytes(job.image_spans[0].pixel_bytes)
-        self.transport.submit(job)
-        self.fail_call(self.native.calls[0])
-        self.assert_error(job, 503, "runtime_unavailable")
+        job.image_spans = (wire.ImageSpan(0, 1, 2, 2, 1, 2),)
+        job.pixel_provider = lambda _span: bytes(job.image_spans[0].pixel_bytes)
+        self.failed_before_its_first_token(job)
         self.relaunch()
-        self.assertEqual(len(self.native.calls), 1)
+        self.assertEqual(len(self.native.calls), 2)
+        first, second = self.native.requests
+        self.assertEqual(second.frame, first.frame)
+        self.assertIs(second.pixel_provider, first.pixel_provider)
+        call = self.native.calls[1]
+        call.emit(wire.StartEvent(call.request_id, 0, 0))
+        call.emit(wire.TokensEvent(call.request_id, 0, (7,)))
+        call.complete(result=success_result(call, tokens=(7,)))
+        self.assertEqual(self.events_to_terminal(job)[-1][0], "done")
+        self.assertIsNone(job.pixel_provider)
 
     def test_rerun_that_fails_again_is_not_rerun_twice(self):
         job = make_job()
@@ -2144,7 +2153,9 @@ class CallbackStreamerTests(unittest.TestCase):
 
     def test_reasoning_tokens_end_where_the_splitter_ends_reasoning(self):
         # A call-open token ends the reasoning where a call may follow and its
-        # text opens one; a </think> ends it always.
+        # text opens one; a </think> ends it always. An output that meets
+        # neither ends inside its reasoning (reasoning_open); one cut inside a
+        # call that opened there does not.
         think_end = QWEN.think_end_id
         call = QWEN.call_open_id
         texts = {
@@ -2158,12 +2169,14 @@ class CallbackStreamerTests(unittest.TestCase):
             backend_tokenizer=None,
             decode=lambda ids: "".join(texts[token] for token in ids),
         )
-        for token_ids, tool_calls, expected in (
-            ([1, 2, think_end, 1], False, 2),
-            ([1, call, 3, think_end], False, 3),
-            ([1, call, 3, think_end], True, 1),
-            ([1, call, 2, think_end], True, 3),
-            ([1, 2], True, 2),
+        for token_ids, tool_calls, expected, inside in (
+            ([1, 2, think_end, 1], False, 2, False),
+            ([1, call, 3, think_end], False, 3, False),
+            ([1, call, 3, think_end], True, 1, False),
+            ([1, call, 2, think_end], True, 3, False),
+            ([1, call, 3], True, 1, False),
+            ([1, call, 3], False, 3, True),
+            ([1, 2], True, 2, True),
         ):
             with self.subTest(token_ids=token_ids, tool_calls=tool_calls):
                 streamer = backend_api.CallbackStreamer(tokenizer, lambda *_: None)
@@ -2171,7 +2184,11 @@ class CallbackStreamerTests(unittest.TestCase):
                 self.assertEqual(
                     streamer.count_reasoning_tokens(QWEN, True, tool_calls), expected
                 )
+                self.assertEqual(
+                    streamer.reasoning_open(QWEN, True, tool_calls), inside
+                )
                 self.assertEqual(streamer.count_reasoning_tokens(QWEN, False, True), 0)
+                self.assertFalse(streamer.reasoning_open(QWEN, False, True))
 
     def test_reasoning_tokens_count_what_the_splitter_reads(self):
         """The tokens count_reasoning_tokens counts decode to exactly the

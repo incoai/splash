@@ -41,8 +41,8 @@ inline void writeSyntheticShard(const std::filesystem::path &path,
   uint64_t offset = 0;
   std::vector<uint64_t> offsets;
   for (const SyntheticTensor &tensor : tensors) {
-    uint64_t bytes = tensor.dtype == "I64"                              ? 8
-                     : tensor.dtype == "U32" || tensor.dtype == "F32"     ? 4
+    uint64_t bytes = tensor.dtype == "I64"                                                ? 8
+                     : tensor.dtype == "U32" || tensor.dtype == "I32" || tensor.dtype == "F32" ? 4
                      : tensor.dtype == "U8" || tensor.dtype == "F8_E4M3" ? 1
                                                                          : 2;
     std::string shape;
@@ -75,6 +75,16 @@ inline void writeSyntheticShard(const std::filesystem::path &path,
                  std::streamsize(tensors[index].data.size()));
     }
   require(bool(file), "unable to write a synthetic safetensors shard's data");
+}
+
+// The shard of tensors (writeSyntheticShard) cut at the end of its header, as
+// the installer copies a checkpoint's shards before any download
+// (model::SourceContents::Headers).
+inline void writeSyntheticHeader(const std::filesystem::path &path, const std::vector<SyntheticTensor> &tensors) {
+  writeSyntheticShard(path, tensors);
+  uint64_t length = 0;
+  std::ifstream(path, std::ios::binary).read(reinterpret_cast<char *>(&length), sizeof length);
+  std::filesystem::resize_file(path, sizeof length + length);
 }
 
 // The tensors of a DFlash2 draft of layout as its repository releases them,
@@ -200,8 +210,10 @@ std::vector<SyntheticTensor> mlxTargetTensors(const Layout &layout, Quantization
 // floatQuantized): as Model Optimizer does, NVFP4's .weight beside the F32
 // tensor scale weight_scale_2 and FP8 with one F32 weight_scale, or as
 // compressed-tensors does, NVFP4's .weight_packed beside the F32
-// weight_global_scale [1] (1 / g) and FP8 with a BF16 weight_scale per row.
-enum class FloatCheckpoint { ModelOptimizer, CompressedTensors };
+// weight_global_scale [1] (1 / g) and FP8 with a BF16 weight_scale per row;
+// or as transformers' fine-grained FP8 does (Qwen's FP8 releases), every
+// quantized module FP8 with a BF16 weight_scale_inv per 128 x 128 block.
+enum class FloatCheckpoint { ModelOptimizer, CompressedTensors, FineGrainedFp8 };
 
 // The tensors of a target of layout in NVFP4 and FP8, as `checkpoint` saves
 // them, which model/SafetensorsImage.cpp reads by transformers names: bf16
@@ -221,7 +233,10 @@ std::vector<SyntheticTensor> floatTargetTensors(const Layout &layout, Format for
   };
   const bool compressed = checkpoint == FloatCheckpoint::CompressedTensors;
   const auto quantized = [&](const std::string &module, uint64_t rows, uint64_t columns) {
-    if (format(module) == GGUF_FMT_NVFP4) {
+    if (checkpoint == FloatCheckpoint::FineGrainedFp8) {
+      result.push_back({module + ".weight", "F8_E4M3", {rows, columns}});
+      result.push_back({module + ".weight_scale_inv", "BF16", {(rows + 127) / 128, columns / 128}});
+    } else if (format(module) == GGUF_FMT_NVFP4) {
       result.push_back({module + (compressed ? ".weight_packed" : ".weight"), "U8", {rows, columns / 2}});
       result.push_back({module + ".weight_scale", "F8_E4M3", {rows, columns / 16}});
       if (compressed)

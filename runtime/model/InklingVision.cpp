@@ -143,6 +143,11 @@ constexpr CheckpointNames kCheckpointNames[] = {
     {"vision_tower.backbone.", "vision_tower.", true, false, "vision_tower."},
     {"vision_tower.", "vision_tower.", false, false, "vision_tower."},
 };
+// Each owner is a tower's prefix, which the installer keeps out of the
+// target's shards.
+static_assert(std::ranges::all_of(kCheckpointNames, [](const CheckpointNames &names) {
+  return std::ranges::find(vision::kCheckpointPrefixes, names.owner) != std::ranges::end(vision::kCheckpointPrefixes);
+}));
 
 // The names of the checkpoint's tower: those whose patch embedding it holds,
 // else transformers', which a refusal then names.
@@ -251,13 +256,7 @@ void bindInklingCheckpoint(const SafetensorsCheckpoint &checkpoint, const ops::V
     const auto shape = checkpointShape(s, static_cast<uint32_t>(std::max<size_t>(tensors.size(), 1)));
     for (const std::string &gguf : tensors) {
       const std::string name = checkpointName(gguf, names);
-      // A quantized module keeps its scales beside the packed weight.
-      const auto stem = name.substr(0, name.rfind('.'));
-      for (const auto &scales : {stem + ".scales", stem + ".weight_scale"})
-        if (const SourceTensor *quantized = checkpoint.find(scales))
-          throw WeightStoreError("the vision tower is quantized (" + scales + " in " +
-                                 quantized->file->path().string() + "); preparation needs BF16, F16 or F32 vision weights");
-      const SourceTensor &tensor = checkpoint.require(name);
+      const SourceTensor &tensor = vision::checkpointTensor(checkpoint, name);
       if (tensor.shape != shape) throw WeightStoreError("vision tensor shape mismatch: " + name);
       if (tensor.dtype != "BF16" && tensor.dtype != "F16" && tensor.dtype != "F32")
         throw WeightStoreError("vision tensor " + name + " in " + tensor.file->path().string() + " is " + tensor.dtype +

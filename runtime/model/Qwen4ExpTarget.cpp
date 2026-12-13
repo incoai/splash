@@ -8,6 +8,7 @@
 #include "ops/BlockIndexer.hpp"
 #include "ops/Embedding.hpp"
 #include "ops/HyperConnection.hpp"
+#include "ops/Lora.hpp"
 #include "ops/NgramEmbedding.hpp"
 #include "ops/PageStorage.hpp"
 #include "ops/RowCopy.hpp"
@@ -171,7 +172,8 @@ ops::PreparedInput Qwen4ExpTarget::addMix(PrefillStep &step, const Qwen4HyperWei
   const ops::Linear &linear = this->linear(step);
   const ops::HyperShape hs = hyperShape(geometry_);
   ops::HyperConnection::addNorm(step.graph, h.streams, hyper.norm, hyper.inject, h.normalized, h.weights, hs,
-                                step.rows, combines ? h.branch : metal::MetalBuffer{});
+                                step.rows, combines ? h.branch : metal::MetalBuffer{},
+                                {h.normPartials, h.normCounters}, operators_.hyperNormGroupRows(step.rows));
   // The down projection's plan runs the low step as its epilogue where its
   // tile takes it and the up projection reads the low rows plain: the low
   // step of its own took 1.0 us a mix at 16 rows on a 16-core M5 Pro, its
@@ -344,7 +346,17 @@ const ops::BlockMoeWeights *Qwen4ExpTarget::moe(uint32_t index) const { return &
 
 void Qwen4ExpTarget::addPrefillExperts(PrefillStep &step, uint32_t index) const {
   const Qwen4Scratch &h = step.scratch;
-  ops::MoE::addRouted(step.graph, step.ffn, applications_[index]->ffn, *step.moe);
+  const auto &ffn = applications_[index]->ffn;
+  ops::MoE::addExpertOutputs(step.graph, step.ffn, ffn, *step.moe);
+  if (ffn.sharedLora) {
+    // Use the ordinary dense projections for the adapted expert. Replace
+    // its grouped rows before the router applies the scalar gate, once.
+    linear(step).addSwiGlu(step.graph, {&ffn.sharedGateProjection, &ffn.sharedUpProjection, &ffn.sharedDownProjection},
+                           {step.ffn.input, h.sharedGate, h.sharedInter, step.buffers.linearScratch},
+                           h.zeros, h.branch, step.rows);
+    ops::lora::replaceSharedOutput(step.graph, step.ffn, *step.moe);
+  }
+  ops::MoE::addCombine(step.graph, step.ffn, *step.moe);
   if (!defersCombine(step, index))
     ops::HyperConnection::addCombine(step.graph, h.streams, h.branch, h.weights, hyperShape(geometry_), step.rows);
   // The draft reads a decode step's every row of the layers it captures: the
@@ -511,23 +523,23 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addDecodeQsa(PrefillStep &step
   const metal::MetalBuffer blockKeys = rowsOf<uint16_t>(h.qsaBlockKeys, layer * h.keyLayerRows, step.rows, keyWidth);
   std::array<metal::MetalBuffer, ExecutionLimits::maximumBatchWidth> pending;
   for (uint32_t lane = 0; lane < lanes; ++lane) pending[lane] = steps_.qsaPending(step.sequences[lane].auxiliaryIn, layer);
-  if (sparse) {
-    addIndexerProjections(step.graph, linear, b.normalized, indexer, h.indexerQuery, h.indexerKey, step.rows);
-    ops::BlockIndexer::addProject(step.graph, rowsOf<float>(h.indexerQuery, 0, step.rows, queryWidth),
-                                  rowsOf<float>(h.indexerKey, 0, step.rows, keyWidth), indexer.queryNorm,
-                                  rowsOf<float>(b.ropeCos, 0, step.rows, geometry_.rotaryPairs),
-                                  rowsOf<float>(b.ropeSin, 0, step.rows, geometry_.rotaryPairs), queries, keys,
-                                  b.laneRows, {lanes, step.rows, laneCap});
-  } else if (!addIndexerKeyProjection(step.graph, linear, b.normalized, indexer, h.indexerKey, keys, step.rows)) {
-    ops::BlockIndexer::addProjectKeys(step.graph, rowsOf<float>(h.indexerKey, 0, step.rows, keyWidth), keys, b.laneRows,
-                                      {lanes, step.rows, laneCap});
+  const ops::IndexerBlocks pooled{step.laneBlocks.records, std::span(step.laneBlocks.counts).first(lanes),
+                                   step.laneBlocks.laneRecords, keys, std::span(pending).first(lanes)};
+  if (!sparse) {
+    if (!addIndexerKeyProjection(step.graph, linear, b.normalized, indexer, h.indexerKey, keys, step.rows))
+      ops::BlockIndexer::addProjectKeys(step.graph, rowsOf<float>(h.indexerKey, 0, step.rows, keyWidth), keys,
+                                        b.laneRows, {lanes, step.rows, laneCap});
+    ops::BlockIndexer::addTreePool(step.graph, pooled, blockKeys, indexer.keyNorm, b.ropeInverseFrequencies,
+                                   geometry_.ropeScaling.attentionFactor(), tree);
+    return std::vector<ops::AttentionBlocks>(lanes, {h.qsaLists, h.qsaListCounts, 0, 0});
   }
-  ops::BlockIndexer::addTreePool(step.graph,
-                                 {step.laneBlocks.records, std::span(step.laneBlocks.counts).first(lanes),
-                                  step.laneBlocks.laneRecords, keys, std::span(pending).first(lanes)},
-                                 blockKeys, indexer.keyNorm, b.ropeInverseFrequencies,
-                                 geometry_.ropeScaling.attentionFactor(), tree);
-  if (!sparse) return std::vector<ops::AttentionBlocks>(lanes, {h.qsaLists, h.qsaListCounts, 0, 0});
+  addIndexerProjections(step.graph, linear, b.normalized, indexer, h.indexerQuery, h.indexerKey, step.rows);
+  ops::BlockIndexer::addTreeProjectPool(step.graph, rowsOf<float>(h.indexerQuery, 0, step.rows, queryWidth),
+                                        rowsOf<float>(h.indexerKey, 0, step.rows, keyWidth), indexer.queryNorm,
+                                        rowsOf<float>(b.ropeCos, 0, step.rows, geometry_.rotaryPairs),
+                                        rowsOf<float>(b.ropeSin, 0, step.rows, geometry_.rotaryPairs), queries, pooled,
+                                        blockKeys, indexer.keyNorm, b.ropeInverseFrequencies,
+                                        geometry_.ropeScaling.attentionFactor(), tree);
   const metal::MetalBuffer rowMasks = rowsOf<uint32_t>(h.qsaRowMasks, 0, step.rows, 1);
   const ops::AttentionBlocks lists{h.qsaLists, h.qsaListCounts, h.listStride, 0, {}, {}, rowMasks};
   ops::BlockIndexer::addTreeSelect(step.graph, queries, blockKeys, h.qsaScores,
@@ -641,6 +653,15 @@ void includeFamilyProjections(QwenTargetGeometry &geometry, const Qwen4ExpWeight
     if (layer.ple) {
       geometry.include(layer.ple->key);
       geometry.include(layer.ple->value);
+    }
+    // A runtime LoRA adapter's external shared FFN runs these projections
+    // beside the MoE passes (addPrefillExperts); register them like the
+    // hyper mixes so their plans calibrate.
+    if (layer.ffn.sharedLora) {
+      geometry.sharedExpertLora = true;
+      geometry.include(layer.ffn.sharedGateProjection);
+      geometry.include(layer.ffn.sharedUpProjection);
+      geometry.include(layer.ffn.sharedDownProjection);
     }
   }
   hyper(weights.finalHyper);

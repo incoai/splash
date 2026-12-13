@@ -104,7 +104,7 @@ class ThinkingTokenBudgetTests(unittest.TestCase):
                 for request in runtime.requests
             ]
 
-        harness, runtime = self.harness(strict_thinking=True)
+        harness, runtime = self.harness(strict_thinking="on")
         # Without a budget, the thinking takes one of the whole output, which
         # gives the engine its end; a budget of its own stands.
         for fields in ({}, {"thinking_token_budget": 7}):

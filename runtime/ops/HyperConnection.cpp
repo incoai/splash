@@ -39,9 +39,14 @@ void requireLoopShape(HyperShape shape) {
 
 } // namespace
 
-std::string hyperNormKernel(bool quarters, uint32_t hidden, bool combines) {
+std::string hyperNormKernel(uint32_t groupRows, uint32_t hidden, bool combines) {
   return std::string(combines ? "hyper_connection_combine_norm_" : "hyper_connection_norm_") +
-         (quarters ? "quarters_" : "loaded_") + std::to_string(hidden);
+         (groupRows ? "streams" + std::to_string(groupRows) + "_" : std::string("loaded_")) + std::to_string(hidden);
+}
+
+uint32_t HyperConnection::normGroupRows(uint32_t rows, uint32_t cores, uint32_t rowThreadgroupsPerCore) noexcept {
+  if (rows > HYPER_CONNECTION_NORM_STREAM_ROWS) return 0;
+  return uint64_t{rows} * HYPER_CONNECTION_MAXIMUM_STREAMS <= uint64_t{rowThreadgroupsPerCore} * cores ? 1 : 2;
 }
 
 void HyperConnection::addInit(metal::CommandGraph &graph, metal::MetalBuffer embedding, metal::MetalBuffer streams,
@@ -55,7 +60,8 @@ void HyperConnection::addInit(metal::CommandGraph &graph, metal::MetalBuffer emb
 
 void HyperConnection::addNorm(metal::CommandGraph &graph, metal::MetalBuffer streams, const NormWeights &norm,
                               metal::MetalBuffer inject, metal::MetalBuffer normalized, metal::MetalBuffer weights,
-                              HyperShape shape, uint32_t rows, metal::MetalBuffer branch) {
+                              HyperShape shape, uint32_t rows, metal::MetalBuffer branch,
+                              const HyperNormScratch &scratch, uint32_t groupRows) {
   requireShape(shape);
   if (shape.streams != HYPER_CONNECTION_MAXIMUM_STREAMS || !hyper_connection_norm_compiled(shape.hidden))
     throw std::invalid_argument("no hyper-connection norm kernel for the shape");
@@ -75,12 +81,24 @@ void HyperConnection::addNorm(metal::CommandGraph &graph, metal::MetalBuffer str
                                            std::move(normalized),
                                            injects || combines ? weights : norm.buffer,
                                            combines ? branch : norm.buffer};
-  // An injecting mix of decode's few rows runs a threadgroup of a quarter per
-  // stream each, the rest one of kThreads (kernels/shared/hyper_connection.metal).
-  const bool quarters = injects && rows <= HYPER_CONNECTION_NORM_QUARTER_ROWS;
-  graph.add(hyperNormKernel(quarters, shape.hidden, combines), std::move(bindings),
-            hyperParams(shape, rows, injects), {rows, 1, 1},
-            {quarters ? HYPER_CONNECTION_NORM_QUARTER_THREADS : kThreads, 1, 1});
+  // Decode's few rows run a threadgroup per stream of groupRows rows, the
+  // rest one per row (kernels/shared/hyper_connection.metal).
+  if (rows > HYPER_CONNECTION_NORM_STREAM_ROWS) {
+    graph.add(hyperNormKernel(0, shape.hidden, combines), std::move(bindings), hyperParams(shape, rows, injects),
+              {rows, 1, 1}, {kThreads, 1, 1});
+    return;
+  }
+  if (!groupRows || groupRows > HYPER_CONNECTION_NORM_GROUP_ROWS)
+    throw std::invalid_argument("invalid hyper-connection norm group rows");
+  if (injects) {
+    requireBytes(scratch.partials, HyperNormScratch::kPartialsBytes, "hyper-connection norm partials");
+    requireBytes(scratch.counters, HyperNormScratch::kCountersBytes, "hyper-connection norm counters");
+  }
+  bindings.push_back(injects ? scratch.partials : norm.buffer);
+  bindings.push_back(injects ? scratch.counters : norm.buffer);
+  graph.add(hyperNormKernel(groupRows, shape.hidden, combines), std::move(bindings),
+            hyperParams(shape, rows, injects), {shape.streams, (rows + groupRows - 1) / groupRows, 1},
+            {kThreads, 1, 1});
 }
 
 PreparedInput HyperConnection::addLow(metal::CommandGraph &graph, metal::MetalBuffer low, HyperShape shape,
