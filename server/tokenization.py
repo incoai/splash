@@ -275,9 +275,11 @@ class PromptTokenizer:
             tokens.extend(following.ids)
         return tokens
 
-    def encode(self, text, salt=0):
+    def encode(self, text, salt=0) -> list[int] | array:
         """The tokens of the rendered prompt `text` (tokens), reusing a
-        cached prompt of its request's cache salt `salt`, zero for none."""
+        cached prompt of its request's cache salt `salt`, zero for none.
+        The caller owns the result. Keep a reusable prompt in 4-byte words
+        through submission, including the suffix beyond its last marker."""
         boundary = text.rfind(self.marker)
         if not self.enabled or boundary < 0:
             return self.tokens(text)
@@ -321,14 +323,13 @@ class PromptTokenizer:
                         key, shared, reused_chars = kept, count, start
             if key is None:
                 self.misses += 1
-                reused, char_ends, token_ends = array("I"), array("Q"), array("Q")
+                tokens, char_ends, token_ends = array("I"), array("Q"), array("Q")
             else:
                 cached_tokens, char_ends, token_ends = self.entries.get((salt, key))
                 char_ends, token_ends = char_ends[:shared], token_ends[:shared]
-                reused = cached_tokens[: token_ends[-1]]
+                tokens = cached_tokens[: token_ends[-1]]
                 self.hits += 1
-                self.reused_tokens += len(reused)
-        tokens = reused.tolist()
+                self.reused_tokens += len(tokens)
         if reused_chars < boundary:
             # The rest of the prefix encodes in one call: one call per message
             # took a cold 800-message, 15.9K-token Qwen3.8 prompt from 11.9 to
@@ -338,17 +339,18 @@ class PromptTokenizer:
             # consume part of a marker, which is then no tokenizer boundary:
             # fewer tokens than markers are left, the last marker finds none,
             # and the prompt encodes whole.
-            index = len(tokens) - 1
-            tokens.extend(self.tokens(prefix[reused_chars:]))
+            suffix = self.tokens(prefix[reused_chars:])
+            index = -1
             end = reused_chars
             while end < boundary:
                 end = prefix.find(self.marker, end) + len(self.marker)
                 try:
-                    index = tokens.index(self.marker_id, index + 1)
+                    index = suffix.index(self.marker_id, index + 1)
                 except ValueError:
                     return self.tokens(text)
                 char_ends.append(end)
-                token_ends.append(index + 1)
+                token_ends.append(len(tokens) + index + 1)
+            tokens.extend(suffix)
             # A cached prompt: its tokens, and where each of its messages
             # ends, in characters and in tokens.
             entry = (array("I", tokens), char_ends, token_ends)
@@ -361,7 +363,8 @@ class PromptTokenizer:
                     if key is not None and prefix.startswith(key):
                         self.entries.pop((salt, key))
                     self.entries.put((salt, prefix), entry, size)
-        return tokens + self.tokens(text[boundary:])
+        tokens.extend(self.tokens(text[boundary:]))
+        return tokens
 
     def split(self, text):
         """`text` cut just past its last marker where the tokenizer splits it

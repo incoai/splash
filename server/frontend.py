@@ -4,6 +4,7 @@ import hashlib
 import json
 import secrets
 import threading
+from array import array
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import partial
@@ -161,7 +162,7 @@ def _head_tokens(messages, tools, tokens, openings):
 @dataclass
 class RenderedPrompt:
     text: str
-    tokens: list[int]
+    tokens: list[int] | array
     # Described without their pixels (Frontend._prepare_images), and their
     # data URLs.
     images: list
