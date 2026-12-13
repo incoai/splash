@@ -15,12 +15,20 @@ check-native-cpu` builds production and runs native CPU tests without a GPU;
 `make check-native-metal` requires a supported Metal device and runs the kernel
 tests under shader validation, and the Linear pipeline resource check without
 it, then `test-sanitizers-metal`. They include loading small synthetic MLX,
-GGUF and vision sources and the GGUF kernels on synthetic tensors. On macOS
-27.2.1 run `gguf-projection` under shader validation alone, or with
-`MTL_SHADER_VALIDATION_GLOBAL_MEMORY=0`: validation with several GPU processes
-at once corrupts the int8 prefill tile's registers there. `make
-check-native-build` builds every native test, benchmark and tool and runs
-none. Hosted CI runs the CPU checks and `check-native-build` in one job,
+GGUF and vision sources and the GGUF kernels on synthetic tensors.
+
+Run shader validation tests one at a time with full validation enabled.
+Concurrent Metal work can corrupt the int8 prefill sums during validation.
+Setting `MTL_SHADER_VALIDATION_GLOBAL_MEMORY=0` can hide writes between
+partitions of a split projection.
+
+Tests for [LoRA updates](internals.md#lora-updates) cover the standalone correction
+(`lora-projection`), loading a PEFT adapter and checking the result against
+a CPU reference (`lora-peft`), and shared expert updates (`gguf-moe`).
+`ane-ffn` checks that an updated dense FFN stays on the GPU.
+
+`make check-native-build` builds every native test, benchmark and tool and
+runs none. Hosted CI runs the CPU checks and `check-native-build` in one job,
 `check-app` in another and `test-sanitizers` in four beside them, a part
 each (`test-sanitizers-asan`, `test-sanitizers-tsan`,
 `test-sanitizers-engine-sim-tsan` and `test-sanitizers-cache-property-tsan`).
@@ -272,14 +280,22 @@ that model alone once the Mac has cooled.
 
 `.venv/bin/python dev/tools/kernel_identity.py BASELINE/build build` compares
 the AIR of each kernel the decode path may run in the two builds'
-`splash.metallib` (`--match` for others) and fails if any differs. The helpers
-a kernel's module defines are compared in the order they appear there, not by
-name: C++ names them for their template values, which a kernel template that
-gains a value renames without changing their code. So are the numbers of its
-lambdas' anonymous classes and its classes' names in the alias metadata, which
-the same change renames. So are its structs' names: the library's linker
-gives each struct layout the name of the first module's struct of that layout,
-so a struct of an existing layout added anywhere renames it in every kernel.
+`splash.metallib` (`--match` for others) and lists those that differ. It is a
+diagnostic, not a check a release must pass: a kernel whose code differs says
+where to look and what to measure, since its code can change, as when it
+comes to share a body with another kernel, while its outputs and speed stay
+as they were; a release is judged by its outputs, within the tests'
+tolerances, and by its speed. The helpers a kernel's module defines are
+compared in the order they appear there, not by name: C++ names them for
+their template values, which a kernel template that gains a value renames
+without changing their code. So are its classes' names in the alias metadata,
+which the same change renames, and the names of its structs, classes and
+unions: C++ numbers the lambdas' anonymous classes across the source file,
+and the library's linker gives each type layout the name of the first
+module's type of that layout, so a struct of an existing layout added
+anywhere renames it in every kernel, and numbers the types of one name across
+the library (`%union.anon.N`, `%"class.metal::cooperative_tensor.N"`), so a
+change anywhere renumbers them in kernels it did not touch.
 
 Two pairs of constants in `runtime/engine/Protocol.hpp` and `server/protocol.py`
 version what the server and the engine exchange. When the native wire layout
@@ -352,8 +368,9 @@ writes the installed model's teacher-forced next-token logits over windows of
 a file of uint32 token ids (`dev/benchmarks/teacher_logits.mm`): for each
 window, the fp32 logits of the prefill's final position and of ROWS decode
 positions after it, each computed by a verify row forced to the true next
-token, in `OUTPUT-END.f32`, and prints how well they predict the true ids. It
-also takes `--kv-format`, `--state-format`, `--activations`, `--weights`,
+token, in `OUTPUT-END.f32`, and prints how well they predict the true ids. To
+compare windows with the same END, run them separately with different OUTPUT
+prefixes. The tool also takes `--kv-format`, `--state-format`, `--activations`, `--weights`,
 `--expert-memory` and `--ple-memory`, and, with `--captures yes`, writes the
 rows of the target layers the model's draft reads (its `target_layer_ids`: each
 layer's output rows, or, for Inkling 2, the rows passed into each application
@@ -398,6 +415,68 @@ graded proposals equal.
 report. Its cache checks reuse each context's cached prefix, so they need that
 memory free: when other programs leave too little, the engine evicts cached
 prefixes and the checks fail, naming what each lookup found.
+
+## Speed against other engines
+
+`dev/benchmarks/speed.py` times any server that streams an OpenAI-compatible
+`/v1/chat/completions`, from the client's side, so Splash and other engines
+serving the same model file on one Mac are measured the same way. It needs
+Python 3.9 or later and no packages; to run it without a checkout, copy it
+with `dev/benchmarks/speed_prompts.json`. With a server running:
+
+```sh
+python3 dev/benchmarks/speed.py --engine splash http://127.0.0.1:8000/v1 --out splash.json
+```
+
+It takes the first model `/v1/models` lists (give another after the URL),
+sends two short warm-up requests, then measures two cases:
+
+- `short`: the 16 coding prompts the Splash 1.0 launch measured decode with
+  (HumanEvalPack prompts, the first 16 single-turn ones of SPEED-Bench's
+  qualitative coding category that it publishes whole), one at a time, each
+  to at most 1,024 tokens; `--concurrency 1,4`
+  also sends them four at a time;
+- `long`: a prompt of about 32K tokens (`--long-tokens`) built from the same
+  prompts, three times, each behind a new random tag so that no cache holds
+  it, and each followed by the same request again (`long replay`), which a
+  prefix cache answers.
+
+Requests are greedy with thinking off
+(`chat_template_kwargs.enable_thinking`) unless `--temperature`, `--top-p` or
+`--thinking on|server` say otherwise; `--extra-body` adds fields to every
+request. The table gives each case's median TTFT; prefill tok/s, the cold
+long prompt's tokens the server did not report cached over TTFT; decode
+tok/s, the completion tokens after the first over the time from the first
+streamed token to the last, as the mean and standard error over requests;
+and, for concurrent runs, aggregate tok/s, all their completion tokens over
+the run's wall time. Token counts are the server's usage
+(`stream_options.include_usage`); a server that sends none is counted by its
+streamed chunks, marked `~`. The `--out` JSON holds every request. A decode
+rate follows the text each answer takes, so read a difference smaller than
+about two standard errors as noise. Each concurrency and pass sends the
+short prompts behind a tag of its own, so that none reads what an earlier one
+left in the server's prefix cache; a second run against the same server finds
+them there, which `--nonce SEED` avoids by starting each tag with SEED, the
+same text for every engine given the same SEED.
+
+To compare engines, run them on one Mac, plugged in and otherwise idle, one
+engine loaded at a time, on the same model file with the same options: serve
+one, run the script, stop the server, serve the next. Then print the runs as
+one table, which notes runs whose Mac, settings or prompts differ:
+
+```sh
+python3 dev/benchmarks/speed.py --report splash.json llama.json
+```
+
+Give each engine a label and its own base URL, and after them its model's
+name where its `/v1/models` lists more than one (the script takes the
+first), such as `--engine llama.cpp http://127.0.0.1:8080/v1` for
+`llama-server -m MODEL.gguf --jinja --port 8080`. LM Studio serves on port
+1234 and Ollama on 11434 by default, oMLX on 8000 like Splash. An engine
+serves at most its parallel slots at once and queues the rest (llama-server's
+`-np`). The script names an engine that streamed reasoning with thinking off:
+it takes another switch, such as Ollama's
+`--extra-body '{"reasoning_effort": "none"}'`.
 
 ## Serving benchmark
 

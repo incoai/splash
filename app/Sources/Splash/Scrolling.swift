@@ -36,7 +36,7 @@ private struct Scroller<Content: View>: NSViewRepresentable {
         scroll.autohidesScrollers = true
         scroll.horizontalScrollElasticity = .none
         scroll.automaticallyAdjustsContentInsets = false
-        let document = Document(rootView: Measured(content: content, height: context.coordinator.measured))
+        let document = Document(rootView: Measured(content: content, coordinator: context.coordinator))
         document.sizingOptions = []
         document.autoresizingMask = [.width]
         document.frame = NSRect(x: 0, y: 0, width: scroll.contentSize.width, height: 1)
@@ -47,7 +47,7 @@ private struct Scroller<Content: View>: NSViewRepresentable {
     }
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
-        (scroll.documentView as? Document)?.rootView = Measured(content: content, height: context.coordinator.measured)
+        (scroll.documentView as? Document)?.rootView = Measured(content: content, coordinator: context.coordinator)
         context.coordinator.inset(bottom)
     }
 
@@ -92,12 +92,22 @@ private struct Scroller<Content: View>: NSViewRepresentable {
     /// until the document grows.
     struct Measured: View {
         let content: Content
-        let height: (CGFloat) -> Void
+        let coordinator: Coordinator
 
         var body: some View {
             content
                 .fixedSize(horizontal: false, vertical: true)
-                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height($0) }
+                // The sections animate their own changes, so the page's outer edge can jump
+                // to its new height. Give its marker the same SwiftUI motion as the rows.
+                .background {
+                    GeometryReader { size in
+                        ViewAnchor { coordinator.foot = $0 }
+                            .frame(width: 1, height: 1)
+                            .offset(y: size.size.height - 1)
+                            .animation(Motion.settle, value: size.size.height)
+                    }
+                }
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { coordinator.measured($0) }
                 .frame(maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .top)
         }
     }
@@ -105,10 +115,16 @@ private struct Scroller<Content: View>: NSViewRepresentable {
     @MainActor
     final class Coordinator: NSObject {
         weak var scroll: NSScrollView?
+        weak var foot: NSView?
+
+        private var drawnHeight: CGFloat? {
+            guard let document = scroll?.documentView, let foot else { return nil }
+            return foot.convert(foot.bounds, to: document).maxY
+        }
+
         /// The scroll to the content's new end under way (`measured`): from where, to where, the
-        /// content's height, when it began, and where it put the clip last, to tell the reader's
-        /// scrolling.
-        private var glide: (from: CGFloat, to: CGFloat, height: CGFloat, began: CFTimeInterval, placed: CGFloat?)?
+        /// final and drawn heights, when it began and where the clip was last placed.
+        private var glide: (from: CGFloat, to: CGFloat, height: CGFloat, startHeight: CGFloat, began: CFTimeInterval, placed: CGFloat)?
         private var link: CADisplayLink?
 
         /// Makes the document as tall as its content. A content that gets shorter than where the
@@ -120,11 +136,12 @@ private struct Scroller<Content: View>: NSViewRepresentable {
         func measured(_ height: CGFloat) {
             guard let scroll, let document = scroll.documentView else { return }
             let size = NSSize(width: scroll.contentView.bounds.width, height: max(1, height.rounded(.up)))
-            guard document.frame.size != size else { return }
+            guard document.frame.size != size else { return stop() }
             let clip = scroll.contentView
             let end = max(size.height - clip.bounds.height + scroll.contentInsets.bottom, -scroll.contentInsets.top)
-            if !Motion.reduced, size.width == document.frame.width, clip.bounds.minY > end + 0.5 {
-                glide = (clip.bounds.minY, end, size.height, CACurrentMediaTime(), nil)
+            if !Motion.reduced, size.width == document.frame.width, clip.bounds.minY > end + 0.5,
+               let start = drawnHeight, start > size.height {
+                glide = (clip.bounds.minY, end, size.height, start, CACurrentMediaTime(), clip.bounds.minY)
                 if link == nil {
                     link = scroll.displayLink(target: self, selector: #selector(step))
                     link?.add(to: .main, forMode: .common)
@@ -139,15 +156,17 @@ private struct Scroller<Content: View>: NSViewRepresentable {
             guard let scroll, let document = scroll.documentView, let glide else { return stop() }
             let clip = scroll.contentView
             // Scrolled by the reader since: the content takes its height, as far as it goes.
-            if let placed = glide.placed, abs(clip.bounds.minY - placed) > 0.5 {
+            if abs(clip.bounds.minY - glide.placed) > 0.5 {
                 document.setFrameSize(NSSize(width: document.frame.width, height: glide.height))
                 return stop()
             }
-            let time = link.targetTimestamp - glide.began
-            let done = time >= Motion.settleSeconds * 2
-            let y = done ? glide.to : glide.from + (glide.to - glide.from) * Motion.settleSpring.value(target: 1.0, time: time)
-            // The document keeps room for the clip until the scroll ends.
+            // The content can start moving a frame after the click, later on a busy main
+            // thread. Move the same share of the way as the end of the content.
+            let at = drawnHeight ?? glide.height
             let visible = clip.bounds.height - scroll.contentInsets.bottom
+            let done = at <= glide.height || link.targetTimestamp - glide.began >= Motion.settleSeconds * 2
+            let share = max(0, (glide.startHeight - at) / (glide.startHeight - glide.height))
+            let y = done ? glide.to : glide.from + (glide.to - glide.from) * share
             document.setFrameSize(NSSize(width: document.frame.width, height: done ? glide.height : max(glide.height, (y + visible).rounded(.up))))
             clip.setBoundsOrigin(NSPoint(x: clip.bounds.minX, y: y))
             scroll.reflectScrolledClipView(clip)

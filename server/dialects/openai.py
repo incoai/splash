@@ -5,12 +5,13 @@ completions have no tools."""
 from functools import partial
 
 from .. import request_fields
-from ..errors import APIError
+from ..errors import APIError, oldest_image_named
 from ..metrics import timings_dict, usage_dict
 
 
 def post_chat(exchange, body, deadline):
-    return _post(exchange, body, deadline, exchange.app.prepare, chat=True)
+    with oldest_image_named(_image_paths(body)):
+        return _post(exchange, body, deadline, exchange.app.prepare, chat=True)
 
 
 def post_completion(exchange, body, deadline):
@@ -18,7 +19,8 @@ def post_completion(exchange, body, deadline):
 
 
 def post_chat_count_tokens(exchange, body, deadline):
-    tokens = exchange.app.count_tokens(body, deadline=deadline)
+    with oldest_image_named(_image_paths(body)):
+        tokens = exchange.app.count_tokens(body, deadline=deadline)
     exchange.send_json(200, {"input_tokens": tokens})
 
 
@@ -31,6 +33,17 @@ def _post(exchange, body, deadline, prepare, *, chat):
     if streamed:
         return job, partial(stream, exchange, stream_options=stream_options, chat=chat)
     return job, partial(complete, exchange, chat=chat)
+
+
+def _image_paths(body):
+    """Chat paths refer to the original message and content indices."""
+    for i, message in enumerate(body["messages"]):
+        content = message.get("content")
+        if isinstance(content, list):
+            for j, part in enumerate(content):
+                kind = part.get("type")
+                if kind in ("image_url", "input_image"):
+                    yield f"messages[{i}].content[{j}].{kind}"
 
 
 def _stream_options(body):

@@ -740,10 +740,12 @@ public:
   // memory in a form its start takes in place (restoreRequest): any but the
   // Index form, which a Resident start moves to Full pages.
   [[nodiscard]] uint32_t residentChainPages(std::span<const uint64_t> chain) const;
-  // The need `blocks` more blocks of the lanes make, their pages as
+  // The need for `blocks` more base pages with at most `windowBlocks` window units,
+  // all blocks by default. Price the pages as
   // ensureTokens takes them (KvPool::takeFreePages): the free pages first,
   // which a walk for it keeps (Need::keptPages), then whole extents.
-  [[nodiscard]] Need growthNeed(uint32_t blocks) const;
+  [[nodiscard]] Need growthNeed(uint32_t blocks, uint32_t windowBlocks = std::numeric_limits<uint32_t>::max()) const;
+  [[nodiscard]] const std::optional<CacheWindowPolicy> &windowPolicy() const noexcept { return window_; }
   // The most blocks whose growthNeed `bytes` meets: of the free pages, then
   // those of the whole extents the bytes allocate.
   [[nodiscard]] uint64_t growthPages(uint64_t bytes) const;
@@ -1012,6 +1014,10 @@ public:
   // the request resumes from (CacheProbe::restoredChain), are of certain
   // reuse until the next call.
   void setWantedChains(std::vector<std::span<const uint64_t>> chains);
+  // The alternative to the newest ordinary state, without a lease on either.
+  struct IdleReply { uint64_t block, publication, bytes; };
+  [[nodiscard]] std::optional<IdleReply> idleAlternative(uint64_t prompt, uint64_t reply) const;
+  [[nodiscard]] bool wantIdleReply(IdleReply point);
 
   // Releases every empty extent, but one with keepRunway, and returns the
   // bytes released.
@@ -1334,6 +1340,7 @@ private:
     WalkScope scope;
     ReclaimTiming timing = ReclaimTiming::CanWait;
     bool writes = true;
+    bool dropCold = false;
     bool keepResumePoint = false;
     // The chains it keeps: those queued requests restore (wanted_), or none,
     // and the chain a start's placement reuses (VictimQuery::kept).

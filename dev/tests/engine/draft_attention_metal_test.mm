@@ -234,10 +234,11 @@ void runCase(MetalBackend &backend, uint32_t lanes, DraftAttentionShape shape,
       static_cast<const uint16_t *>(queries.contents()) +
           uint64_t{lanes} * kRows * shape.attentionSize);
 
+  const DraftAttentionPlan plan = DraftAttention::plan(shape, lanes, splits);
+  MetalBuffer lengths = backend.allocateBuffer(sizeof(DraftAttentionBatchParams), BufferStorage::Shared, "lengths");
+  DraftAttention::writeLengths(lengths, std::span(cacheLengths).first(lanes), plan);
   CommandGraph graph;
-  DraftAttention::addDecode(graph,
-      {queries, keys, values, queryKeys, queryValues},
-      std::span(cacheLengths).first(lanes), DraftAttention::plan(shape, lanes, splits));
+  DraftAttention::addDecode(graph, {queries, keys, values, queryKeys, queryValues}, lengths, plan);
   const auto dispatches = graph.dispatches();
   require(dispatches.size() == 2 &&
               dispatches[0].threadgroups.x == groupsOf(shape) &&
@@ -248,17 +249,6 @@ void runCase(MetalBackend &backend, uint32_t lanes, DraftAttentionShape shape,
               dispatches[1].threadgroups.z == 1,
           "draft attention core dispatch changed");
   static_cast<void>(backend.submitCommandAsync(dispatches).wait());
-  // A cache length for each of the plan's lanes, no fewer.
-  CommandGraph mismatched;
-  rejects(
-      [&] {
-        DraftAttention::addDecode(mismatched,
-            {queries, keys, values, queryKeys, queryValues},
-            std::span(cacheLengths).first(lanes - 1),
-            DraftAttention::plan(shape, lanes, splits));
-      },
-      "invalid draft attention geometry", "fewer cache lengths than lanes were accepted");
-  require(mismatched.empty(), "mismatched cache lengths encoded a graph");
 
   const auto *output = static_cast<const uint16_t *>(queries.contents());
   std::vector<float> reference(uint64_t{kGroupRows} * kHeadDim);
@@ -300,6 +290,139 @@ void runCase(MetalBackend &backend, uint32_t lanes, DraftAttentionShape shape,
       }
     }
   }
+}
+
+// The draft's inputs of the step after a verify (DraftAttention::addAhead):
+// each lane's verify block's positions from its start plus the rows it
+// retained, its draft block's tokens its anchor, the last token it retained
+// by its lane rows, then the mask token (the mask token alone for a lane that
+// retained none), and the attention's parameters with each lane's cache
+// length, the lanes past the step's at zero, byte for byte those the host
+// writes (DraftAttention::writeLengths); and the attention over the lengths
+// the GPU wrote, bitwise the one over the host's.
+void aheadCase(MetalBackend &backend, uint32_t lanes, DraftAttentionShape shape,
+               const std::array<uint32_t, kLanes> &starts, const std::array<uint32_t, kLanes> &retained,
+               uint32_t splits) {
+  constexpr uint32_t kMaskToken = 248077;
+  Random random(0xa11ead00ULL + starts[0] + retained[0]);
+  const DraftAttentionPlan plan = DraftAttention::plan(shape, lanes, splits);
+  // Every lane's rows of a step, an unaligned first row each.
+  std::vector<LaneRows> layout;
+  for (uint32_t lane = 0; lane < lanes; ++lane)
+    layout.push_back({lane * kRopeRows + lane % 3, kRopeRows - lane % 3});
+  MetalBuffer laneRows = laneRowsBuffer(backend, layout);
+  const uint32_t outputRows = kLanes * kRopeRows + 8;
+  MetalBuffer outputTokens = backend.allocateBuffer(outputRows * sizeof(uint32_t), BufferStorage::Shared, "outputs");
+  auto *output = static_cast<uint32_t *>(outputTokens.contents());
+  for (uint32_t row = 0; row < outputRows; ++row) output[row] = static_cast<uint32_t>((random.unit() + 1.0F) * 120000.0F);
+  MetalBuffer counts = backend.allocateBuffer(lanes * sizeof(uint32_t), BufferStorage::Shared, "retained");
+  std::copy_n(retained.begin(), lanes, static_cast<uint32_t *>(counts.contents()));
+  MetalBuffer tokens = backend.allocateBuffer(lanes * kRows * sizeof(uint32_t), BufferStorage::Shared, "tokens");
+  MetalBuffer positions =
+      backend.allocateBuffer(lanes * kRopeRows * sizeof(uint32_t), BufferStorage::Shared, "positions");
+  MetalBuffer lengths =
+      backend.allocateBuffer(sizeof(DraftAttentionBatchParams), BufferStorage::Shared, "lengths");
+  for (const MetalBuffer *stale : {&tokens, &positions, &lengths})
+    std::memset(stale->contents(), 0xa5, stale->sizeBytes());
+
+  // Two copies of the same attention inputs: one over the lengths the GPU
+  // writes, one over the lengths the host writes.
+  const uint64_t ringElements = ringElementsOf(shape);
+  std::vector<MetalBuffer> keys, values;
+  for (uint32_t lane = 0; lane < kLanes; ++lane) {
+    keys.push_back(randomBfloat(backend, ringElements, random, "draft keys"));
+    values.push_back(randomBfloat(backend, ringElements, random, "draft values"));
+  }
+  MetalBuffer queryKeys = randomBfloat(backend, uint64_t{lanes} * shape.kvHeads * kRows * kHeadDim, random, "qk");
+  MetalBuffer queryValues = randomBfloat(backend, uint64_t{lanes} * shape.kvHeads * kHeadDim * kRows, random, "qv");
+  const uint64_t queryBytes = plan.workspace().groupedQueriesBytes;
+  MetalBuffer ahead = randomBfloat(backend, queryBytes / 2, random, "draft queries");
+  MetalBuffer given = backend.allocateBuffer(queryBytes, BufferStorage::Shared, "draft queries given");
+  std::memcpy(given.contents(), ahead.contents(), queryBytes);
+
+  CommandGraph graph;
+  DraftAttention::addAhead(graph, counts, laneRows, outputTokens, tokens, positions, lengths,
+                           std::span(starts).first(lanes), kMaskToken, plan);
+  DraftAttention::addDecode(graph, {ahead, keys, values, queryKeys, queryValues}, lengths, plan);
+  std::array<uint32_t, kLanes> cacheLengths{};
+  for (uint32_t lane = 0; lane < lanes; ++lane) cacheLengths[lane] = starts[lane] + retained[lane];
+  MetalBuffer hostLengths =
+      backend.allocateBuffer(sizeof(DraftAttentionBatchParams), BufferStorage::Shared, "host lengths");
+  std::memset(hostLengths.contents(), 0xa5, hostLengths.sizeBytes());
+  DraftAttention::writeLengths(hostLengths, std::span(cacheLengths).first(lanes), plan);
+  DraftAttention::addDecode(graph, {given, keys, values, queryKeys, queryValues}, hostLengths, plan);
+  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+
+  const auto *written = static_cast<const uint32_t *>(tokens.contents());
+  const auto *rows = static_cast<const uint32_t *>(positions.contents());
+  const auto *params = static_cast<const DraftAttentionBatchParams *>(lengths.contents());
+  require(params->value_stride == kWindow && params->lanes == lanes && params->splits == splits,
+          "a draft step ahead wrote other attention parameters");
+  for (uint32_t lane = 0; lane < kLanes; ++lane) {
+    if (lane >= lanes) {
+      require(params->cache_length[lane] == 0, "a draft step ahead left a lane past its own a cache length");
+      continue;
+    }
+    const uint32_t start = starts[lane] + retained[lane];
+    require(params->cache_length[lane] == start, "a draft step ahead wrote the wrong cache length");
+    for (uint32_t row = 0; row < kRopeRows; ++row)
+      require(rows[lane * kRopeRows + row] == start + row, "a draft step ahead wrote the wrong positions");
+    const uint32_t anchor =
+        retained[lane] ? output[layout[lane].first + retained[lane] - 1] : kMaskToken;
+    require(written[lane * kRows] == anchor, "a draft step ahead wrote the wrong anchor");
+    for (uint32_t row = 1; row < kRows; ++row)
+      require(written[lane * kRows + row] == kMaskToken, "a draft step ahead wrote the wrong block token");
+  }
+  require(std::memcmp(params, hostLengths.contents(), sizeof(DraftAttentionBatchParams)) == 0,
+          "a draft step ahead wrote other attention parameters than the host writes");
+  require(std::memcmp(ahead.contents(), given.contents(), uint64_t{lanes} * kRows * shape.attentionSize * 2) == 0,
+          "the draft attention over lengths the GPU wrote differs from the one over the host's");
+}
+
+// The attention's parameters the host writes (DraftAttention::writeLengths)
+// over stale bytes: the window, the plan's lanes and splits, each lane's
+// cache length and the lanes past the plan's at zero. A count of lengths
+// other than the plan's lanes, a length past the context limit and a buffer
+// short of the parameters are refused before a byte is written, and a buffer
+// the host cannot see is refused.
+void hostLengths(MetalBackend &backend, DraftAttentionShape shape) {
+  MetalBuffer lengths = backend.allocateBuffer(sizeof(DraftAttentionBatchParams), BufferStorage::Shared, "lengths");
+  const std::array<uint32_t, kLanes> cacheLengths{SPLASH_MAXIMUM_CONTEXT_TOKENS, 0, 2047, 2048, 6000, 1, 8191, 300};
+  const auto *params = static_cast<const DraftAttentionBatchParams *>(lengths.contents());
+  for (uint32_t lanes = 1; lanes <= kLanes; ++lanes)
+    for (const uint32_t splits : kSplitCounts) {
+      std::memset(lengths.contents(), 0xa5, lengths.sizeBytes());
+      DraftAttention::writeLengths(lengths, std::span(cacheLengths).first(lanes),
+                                   DraftAttention::plan(shape, lanes, splits));
+      require(params->value_stride == kWindow && params->lanes == lanes && params->splits == splits,
+              "the host wrote other attention parameters");
+      for (uint32_t lane = 0; lane < kLanes; ++lane)
+        require(params->cache_length[lane] == (lane < lanes ? cacheLengths[lane] : 0),
+                "the host wrote the wrong cache lengths");
+    }
+  const DraftAttentionPlan plan = DraftAttention::plan(shape, 3, kSplits);
+  std::memset(lengths.contents(), 0xa5, lengths.sizeBytes());
+  const std::vector<uint8_t> stale(static_cast<const uint8_t *>(lengths.contents()),
+                                   static_cast<const uint8_t *>(lengths.contents()) + lengths.sizeBytes());
+  rejects([&] { DraftAttention::writeLengths(lengths, std::span(cacheLengths).first(2), plan); },
+          "invalid draft attention geometry", "fewer cache lengths than lanes were accepted");
+  rejects([&] { DraftAttention::writeLengths(lengths, std::span(cacheLengths).first(4), plan); },
+          "invalid draft attention geometry", "more cache lengths than lanes were accepted");
+  const std::array<uint32_t, 3> past{0, SPLASH_MAXIMUM_CONTEXT_TOKENS + 1, 0};
+  rejects([&] { DraftAttention::writeLengths(lengths, past, plan); }, "draft attention cache length exceeds limit",
+          "a cache length past the context limit was accepted");
+  rejects(
+      [&] {
+        DraftAttention::writeLengths(backend.view(lengths, 0, sizeof(DraftAttentionBatchParams) - 4),
+                                     std::span(cacheLengths).first(3), plan);
+      },
+      "draft attention lengths buffer holds", "a lengths buffer one element short was accepted");
+  require(std::memcmp(lengths.contents(), stale.data(), stale.size()) == 0,
+          "a refused write of the attention's parameters wrote some");
+  const MetalBuffer device =
+      backend.allocateBuffer(sizeof(DraftAttentionBatchParams), BufferStorage::Private, "device lengths");
+  rejects([&] { DraftAttention::writeLengths(device, std::span(cacheLengths).first(3), plan); },
+          "draft attention lengths are not visible to the host", "a private lengths buffer was written");
 }
 
 void planGeometry() {
@@ -507,10 +630,11 @@ void surroundingPhases(MetalBackend &backend, DraftAttentionShape shape,
   std::fill_n(empty, ringBytes / 2, uint16_t{0x7FC0});
   std::array<MetalBuffer, kLanes> rings;
   rings.fill(ring);
-  const std::array<uint32_t, kLanes> lengths{};
+  const std::array<uint32_t, kLanes> cacheLengths{};
+  const auto lengths = allocate(sizeof(DraftAttentionBatchParams));
+  DraftAttention::writeLengths(lengths, std::span(cacheLengths).first(lanes), plan);
   CommandGraph attention;
-  DraftAttention::addDecode(attention, {queries, rings, rings, queryKeys, queryValues},
-                            std::span(lengths).first(lanes), plan);
+  DraftAttention::addDecode(attention, {queries, rings, rings, queryKeys, queryValues}, lengths, plan);
   static_cast<void>(backend.submitCommandAsync(attention.dispatches()).wait());
   require(preparedKeys == snapshot(queryKeys, workspace.queryKeysBytes) &&
               preparedValues == snapshot(queryValues, workspace.queryValuesBytes),
@@ -1073,9 +1197,9 @@ void bufferExtents(MetalBackend &backend, DraftAttentionShape shape) {
     extents.push_back({3 + lane, ring, 2, "draft key ring"});
     extents.push_back({3 + lanes + lane, ring, 2, "draft value ring"});
   }
-  const std::array<uint32_t, lanes> lengths{0, 2047, 6000};
+  extents.push_back({3 + 2 * lanes, sizeof(DraftAttentionBatchParams), 4, "draft attention lengths"});
   splash::test::requireExtents(backend, extents, [&](CommandGraph &graph, const Buffers &b) {
-    DraftAttention::addDecode(graph, {b[0], rings(b, 3), rings(b, 3 + lanes), b[1], b[2]}, lengths, plan);
+    DraftAttention::addDecode(graph, {b[0], rings(b, 3), rings(b, 3 + lanes), b[1], b[2]}, b[3 + 2 * lanes], plan);
   });
   splash::test::requireExtents(backend,
                                Extents{{0, contextTokens * contextRow, 2, "draft context K/V"},
@@ -1139,6 +1263,7 @@ int main(int argc, char **argv) {
     planGeometry();
     MetalBackend backend(argv[1]);
     for (const auto shape : kShapes) {
+      hostLengths(backend, shape);
       bufferExtents(backend, shape);
       for (uint32_t lanes = 1; lanes <= kLanes; ++lanes)
         surroundingPhases(backend, shape, lanes);
@@ -1156,6 +1281,11 @@ int main(int argc, char **argv) {
         runCase(backend, 4, shape, {2046, 2049, 4095, 4096}, splits);
         runCase(backend, 2, shape, {8191, 262144, 0, 0}, splits);
         runCase(backend, kLanes, shape, {262137, 4094, 500, 6143, 512, 2049, 0, 8191}, splits);
+        aheadCase(backend, 1, shape, {0}, {1}, splits);
+        aheadCase(backend, 2, shape, {2040, 4090, 0, 0}, {16, 7, 0, 0}, splits);
+        aheadCase(backend, 3, shape, {262120, 2047, 9, 0}, {3, 0, 16, 0}, splits);
+        aheadCase(backend, kLanes, shape, {5000, 0, 2047, 2048, 4094, 300, 8190, 1}, {1, 2, 3, 4, 5, 6, 7, 16},
+                  splits);
       }
     }
     std::cout << "draft_attention_metal_test: PASS\n";

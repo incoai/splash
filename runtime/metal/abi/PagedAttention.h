@@ -48,10 +48,20 @@ static_assert(SPLASH_ATTENTION_TILE_ROWS == 8, "a tile's parts divide its eight 
 // A sparse split takes at least SPLASH_SPARSE_SPLIT_BLOCKS entries of its
 // tile's list, and a list spreads over at least SPLASH_SPARSE_MINIMUM_SPLITS
 // splits while it gives each a partition unit, so that a lane's split count
-// follows its own list, not its history.
+// follows its own list, not its history, up to the splits its dispatch
+// takes (ops::PagedAttention::plan).
 #define SPLASH_SPARSE_PARTITION_BLOCKS 8u
 #define SPLASH_SPARSE_SPLIT_BLOCKS 48u
 #define SPLASH_SPARSE_MINIMUM_SPLITS 32u
+// A verify step's sparse split (the _halves kernels) runs its tile in
+// SPLASH_SPARSE_VERIFY_PARTS parts, a threadgroup each of its rows' share
+// over the split's same entries, which writes its rows of the split's
+// partial slot: each row's sums are those of the whole tile, and the smaller
+// threadgroup memory and accumulator keep more of them resident (verify
+// steps ran 6-17% faster on 12-, 16- and 32-core GPUs at their splits, a
+// prompt chunk's tiles 6-15% slower on a 16-core M5 Pro, which keep one).
+#define SPLASH_SPARSE_VERIFY_PARTS 2u
+static_assert(SPLASH_ATTENTION_TILE_ROWS % SPLASH_SPARSE_VERIFY_PARTS == 0, "a sparse tile's parts are whole rows");
 
 static_assert(SPLASH_MAXIMUM_PHYSICAL_KV_TOKENS / SPLASH_ATTENTION_BLOCK_TOKENS <
                   1u << (32 - SPLASH_ATTENTION_BLOCK_ROW_BITS),

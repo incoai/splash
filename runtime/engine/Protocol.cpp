@@ -29,11 +29,14 @@ constexpr uint64_t kRequestEndFixedBytes = 8;
 constexpr uint64_t kMaskResponseFixedBytes = 24;
 constexpr uint64_t kStatusRequestFixedBytes = 8;
 constexpr uint64_t kReleaseRequestFixedBytes = 8;
+constexpr uint64_t kGpuShareFixedBytes = 12;
+constexpr uint64_t kImagePixelsFixedBytes = 12;
 constexpr uint64_t kReadyFixedBytes = 21;
 constexpr uint64_t kStartFixedBytes = 27;
 constexpr uint64_t kPromptProgressFixedBytes = 20;
 constexpr uint64_t kTokensFixedBytes = 16;
 constexpr uint64_t kMaskRequestFixedBytes = 24;
+constexpr uint64_t kPixelsRequestFixedBytes = 12;
 constexpr uint64_t kDoneFixedBytes = 62;
 constexpr uint64_t kErrorFixedBytes = 27;
 constexpr uint64_t kStatusJsonFixedBytes = 8;
@@ -84,7 +87,6 @@ std::optional<PayloadBounds> payloadBounds(FrameType type,
   };
   switch (type) {
   case FrameType::Request:
-    // Image pixels dominate prompt tokens; the frame limit is the bound.
     return bounded(kRequestFixedBytes, limits.maxFramePayloadBytes);
   case FrameType::Cancel:
   case FrameType::Stop:
@@ -99,6 +101,13 @@ std::optional<PayloadBounds> payloadBounds(FrameType type,
     return bounded(kStatusRequestFixedBytes, kStatusRequestFixedBytes);
   case FrameType::ReleaseRequest:
     return bounded(kReleaseRequestFixedBytes, kReleaseRequestFixedBytes);
+  case FrameType::GpuShare:
+    return bounded(kGpuShareFixedBytes, kGpuShareFixedBytes);
+  case FrameType::ImagePixels:
+    // At most an image of the most patches the protocol takes.
+    return bounded(kImagePixelsFixedBytes + 1,
+                   kImagePixelsFixedBytes +
+                       ops::imagePixelBytes(ops::kMaximumImagePatches, 1, limits.imagePatchPixels));
   default:
     // The engine never receives an event.
     return std::nullopt;
@@ -139,6 +148,8 @@ bool clientFrameType(uint16_t raw, FrameType &type) {
   case FrameType::StatusRequest:
   case FrameType::ReleaseRequest:
   case FrameType::Stop:
+  case FrameType::GpuShare:
+  case FrameType::ImagePixels:
     type = static_cast<FrameType>(raw);
     return true;
   default:
@@ -335,8 +346,8 @@ std::optional<ProtocolIssue> validateRequest(const RequestFrame &request,
     return invalid(IssueCode::LimitExceeded,
                    "image span count exceeds its limit");
   }
-  if (auto error = imageSpansValidationError(request.imageSpans, request.promptTokens.size(),
-                                             request.imagePixels.size(), limits.imagePatchPixels)) {
+  if (auto error = imageSpansValidationError(request.imageSpans, request.promptTokens.size(), 0,
+                                             limits.imagePatchPixels)) {
     return invalid(IssueCode::InvalidCount, std::string(*error));
   }
   if (request.generationPromptTokens >= request.promptTokens.size()) {
@@ -532,6 +543,17 @@ std::optional<ProtocolIssue> validateMaskRequest(const MaskRequestEvent &event,
     return invalidEvent(IssueCode::LimitExceeded, event.requestId,
                         "mask request output would exceed the mask limit");
   }
+  return std::nullopt;
+}
+
+std::optional<ProtocolIssue> validatePixelsRequest(const PixelsRequestEvent &event,
+                                                   const ProtocolLimits &limits) {
+  if (!event.requestId)
+    return invalidEvent(IssueCode::InvalidRequestId, 0, "pixels request id must be non-zero");
+  if (event.spans.empty() || event.spans.size() > limits.maxImageSpans ||
+      std::ranges::adjacent_find(event.spans, std::ranges::greater_equal{}) != event.spans.end())
+    return invalidEvent(IssueCode::InvalidCount, event.requestId,
+                        "pixels request spans must be ascending, distinct and within the span limit");
   return std::nullopt;
 }
 
@@ -738,6 +760,18 @@ EncodedEvent encodeMaskRequest(const MaskRequestEvent &event,
   return success(writer.take());
 }
 
+EncodedEvent encodePixelsRequest(const PixelsRequestEvent &event, const ProtocolLimits &limits) {
+  if (auto issue = validatePixelsRequest(event, limits))
+    return failure<std::vector<uint8_t>>(std::move(*issue));
+  Writer writer = frameWriter(FrameType::PixelsRequest,
+                              kPixelsRequestFixedBytes + event.spans.size() * sizeof(uint32_t));
+  writer.u64(event.requestId);
+  writer.u32(static_cast<uint32_t>(event.spans.size()));
+  for (uint32_t span : event.spans)
+    writer.u32(span);
+  return success(writer.take());
+}
+
 EncodedEvent encodeDone(const DoneEvent &event) {
   if (auto issue = validateDone(event))
     return failure<std::vector<uint8_t>>(std::move(*issue));
@@ -883,42 +917,32 @@ ProtocolResult<ClientMessage> decodeRequest(std::vector<uint8_t> &&payload,
                      "prompt count does not match the binary token payload"));
   }
   request.imageSpans.resize(imageSpanCount);
-  uint64_t pixelBytes = 0;
   for (ImageSpan &span : request.imageSpans) {
     if (!reader.u32(span.offset) || !reader.u32(span.tokens) ||
         !reader.u32(span.gridHeight) || !reader.u32(span.gridWidth) ||
         !reader.u32(span.contentHeight) || !reader.u32(span.contentWidth) ||
-        !reader.u64(span.digestLo) || !reader.u64(span.digestHi) ||
-        !checkedAdd(pixelBytes, span.pixelBytes(limits.imagePatchPixels), pixelBytes)) {
+        !reader.u64(span.digestLo) || !reader.u64(span.digestHi)) {
       return failure<ClientMessage>(
           requestIssue(IssueCode::InvalidPayloadLength, request.requestId,
                        "image span payload is malformed"));
     }
+    // Its pixels come as the engine asks for them (ImagePixelsFrame).
+    span.pixelsOmitted = true;
   }
-  const size_t pixelsOffset = payload.size() - reader.remaining();
   const uint64_t wordBytes =
       (uint64_t{scoreCount} + thinkingEndCount + thinkingStartCount) *
       sizeof(uint32_t);
-  if (reader.remaining() != pixelBytes + wordBytes ||
-      !reader.skip(pixelBytes) ||
+  if (reader.remaining() != wordBytes ||
       !reader.words(scoreCount, request.scoreTokens) ||
       !reader.words(thinkingEndCount, thinking.end) ||
       !reader.words(thinkingStartCount, thinking.start)) {
     return failure<ClientMessage>(
         requestIssue(IssueCode::InvalidPayloadLength, request.requestId,
-                     "image pixel, score or thinking token payload does not "
-                     "match its counts"));
+                     "score or thinking token payload does not match its "
+                     "counts"));
   }
   if (thinking.tokens != kNoThinkingBudget)
     request.thinkingBudget = std::move(thinking);
-  // The pixels are most of a large frame, so they stay in its buffer: the
-  // words behind them are read, and moving the pixels to its front
-  // allocates nothing.
-  if (pixelBytes) {
-    payload.resize(pixelsOffset + pixelBytes);
-    payload.erase(payload.begin(), payload.begin() + pixelsOffset);
-    request.imagePixels = std::move(payload);
-  }
   if (auto issue = validateRequest(request, limits)) {
     return failure<ClientMessage>(std::move(*issue));
   }
@@ -973,6 +997,24 @@ ProtocolResult<ClientMessage> decodeMaskResponse(const Frame &frame,
   return success(ClientMessage{std::move(response)});
 }
 
+ProtocolResult<ClientMessage> decodeImagePixels(std::vector<uint8_t> &&payload) {
+  Reader reader(payload);
+  ImagePixelsFrame pixels;
+  if (!reader.u64(pixels.requestId) || !reader.u32(pixels.span)) {
+    return failure<ClientMessage>(
+        makeIssue(FailureClass::ProtocolFatal, IssueCode::InvalidPayloadLength,
+                  0, "image pixels fixed payload is truncated"));
+  }
+  if (!pixels.requestId) {
+    return failure<ClientMessage>(requestIssue(
+        IssueCode::InvalidRequestId, 0, "image pixels request id must be non-zero"));
+  }
+  // The pixels are the frame, so they stay in its buffer.
+  payload.erase(payload.begin(), payload.begin() + kImagePixelsFixedBytes);
+  pixels.pixels = std::move(payload);
+  return success(ClientMessage{std::move(pixels)});
+}
+
 ProtocolResult<ClientMessage> decodeStatusRequest(const Frame &frame) {
   Reader reader(frame.payload);
   StatusRequestFrame request;
@@ -995,6 +1037,22 @@ ProtocolResult<ClientMessage> decodeReleaseRequest(const Frame &frame) {
   return success(ClientMessage{request});
 }
 
+ProtocolResult<ClientMessage> decodeGpuShare(const Frame &frame) {
+  Reader reader(frame.payload);
+  GpuShareFrame share;
+  if (!reader.u64(share.correlationId) || !reader.u32(share.percent) || reader.remaining()) {
+    return failure<ClientMessage>(
+        makeIssue(FailureClass::ProtocolFatal, IssueCode::InvalidPayloadLength,
+                  0, "GPU share payload has an invalid length"));
+  }
+  if (share.percent < engine::kLeastGpuSharePercent || share.percent > 100) {
+    return failure<ClientMessage>(makeIssue(
+        FailureClass::ProtocolFatal, IssueCode::LimitExceeded, 0,
+        "GPU share must be from " + std::to_string(engine::kLeastGpuSharePercent) + " to 100 percent"));
+  }
+  return success(ClientMessage{share});
+}
+
 std::string_view frameTypeName(FrameType type) {
   switch (type) {
   case FrameType::Request:
@@ -1009,6 +1067,10 @@ std::string_view frameTypeName(FrameType type) {
     return "release_request";
   case FrameType::Stop:
     return "stop";
+  case FrameType::GpuShare:
+    return "gpu_share";
+  case FrameType::ImagePixels:
+    return "image_pixels";
   case FrameType::Ready:
     return "ready";
   case FrameType::PromptProgress:
@@ -1029,6 +1091,8 @@ std::string_view frameTypeName(FrameType type) {
     return "start_failed";
   case FrameType::Warming:
     return "warming";
+  case FrameType::PixelsRequest:
+    return "pixels_request";
   }
   return "unknown";
 }
@@ -1148,6 +1212,10 @@ ProtocolResult<ClientMessage> decodeFrame(Frame &&frame,
       return decodeReleaseRequest(frame);
     case FrameType::Stop:
       return decodeRequestEnd<StopFrame>(frame);
+    case FrameType::GpuShare:
+      return decodeGpuShare(frame);
+    case FrameType::ImagePixels:
+      return decodeImagePixels(std::move(frame.payload));
     default:
       break;
     }
@@ -1189,6 +1257,8 @@ serializeEvent(const EngineEvent &event, const ProtocolLimits &limits) {
             return encodeStartFailed(value, limits);
           } else if constexpr (std::is_same_v<T, WarmingEvent>) {
             return encodeWarming(value);
+          } else if constexpr (std::is_same_v<T, PixelsRequestEvent>) {
+            return encodePixelsRequest(value, limits);
           } else {
             return encodeStatusJson(value, limits);
           }

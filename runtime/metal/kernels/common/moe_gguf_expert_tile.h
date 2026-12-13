@@ -35,6 +35,15 @@ inline float moe_partition_total(threadgroup half *stage, uint half_index, uint 
   return total;
 }
 
+// A chained down tile can read only its own live rows: the next expert
+// may still be writing its rows. A static Rows-row slice would read them
+// even if the source tensor declared a shorter height.
+template <ushort Rows, bool Chained>
+inline auto moe_tile_input_rows(uint live) {
+  if constexpr (Chained) return dextents<int, 1>{int(live)};
+  else return extents<int, Rows>{};
+}
+
 // A GGUF expert pass of projection Projection (metal/abi/MoE.h: 0 gate, 1 up, 2 down) over the grouped tiles: the
 // down pass (kernels/shared/moe_gguf.metal), and the gate and up passes apart of gguf-moe's reference. Threadgroup
 // (x, y) computes 64 columns of tile y with the weights of the tile's expert (moe_gguf_segment), the routed ones in the
@@ -53,7 +62,8 @@ inline float moe_partition_total(threadgroup half *stage, uint half_index, uint 
 // pass decodes (moe_gguf.metal's moe_formats, every format for gguf-moe's reference). Without `column_tiles` every tile
 // runs the staged tile (moe_gguf.metal's kMoeColumnTiles). Each sum is its expert's scale of the projection
 // (moe_expert_scale) times the products'.
-template <ushort Rows, uint Shared, uint Projection, ushort Partitions, class Store, class Formats = any_quant_format>
+template <ushort Rows, uint Shared, uint Projection, ushort Partitions, bool Chained = false, class Store,
+          class Formats = any_quant_format>
 inline void moe_gguf_expert_tile(device bfloat *input, device const MoeTileDescriptor *tiles,
                                  device const uint *tile_count, device uchar *sw0, device uchar *sw1,
                                  device uchar *smeta, device const uint *slots, device const float *expert_scales,
@@ -96,9 +106,9 @@ inline void moe_gguf_expert_tile(device bfloat *input, device const MoeTileDescr
     constexpr ushort R = decltype(rows)::value;
     auto acc = staged_accumulator<R, GGUF_STAGED_COLUMNS, GGUF_STAGED_STEP>(x, p.input_size, my);
     gguf_zero(acc);
-    staged_accumulate_any<R, GGUF_STAGED_COLUMNS, GGUF_STAGED_STEP>(s.format, x, s.w0, s.w1, s.meta, p.input_size, origin, my, tl,
-                                            simd_group * 32 + simd_lane, simd_lane, first, last, first, acc,
-                                            formats);
+    staged_accumulate_any<R, GGUF_STAGED_COLUMNS, GGUF_STAGED_STEP>(
+        s.format, x, s.w0, s.w1, s.meta, p.input_size, origin, my, tl, simd_group * 32 + simd_lane, simd_lane,
+        first, last, first, acc, formats, moe_tile_input_rows<R, Chained>(tile.rows));
     if constexpr (Partitions > 1) {
       static_assert(R * GGUF_STAGED_COLUMNS * sizeof(float) <= kStagedSimdgroupStage * sizeof(half),
                     "a partition's sums fit its stage");

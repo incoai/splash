@@ -64,8 +64,7 @@ Inkling-2-Mini may still reason briefly. In Anthropic Messages, use `thinking`.
 
 ## Models
 
-Splash supports these model families, with a matching DFlash2 draft selected
-automatically:
+Splash automatically selects a matching DFlash2 draft for each model below.
 
 | Model | GGUF example | MLX example |
 | --- | --- | --- |
@@ -77,17 +76,15 @@ automatically:
 | Flint | [`unsloth/flint-GGUF:UD-Q4_K_XL`](https://huggingface.co/unsloth/flint-GGUF/tree/main) | [`mlx-community/flint-mixed-3-4bit`](https://huggingface.co/mlx-community/flint-mixed-3-4bit/tree/main) |
 | Inkling-2-Mini | [`unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/main) | [`mlx-community/Inkling-2-Mini-4bit`](https://huggingface.co/mlx-community/Inkling-2-Mini-4bit/tree/main) |
 
-MLX checkpoints support 2-, 3-, 4-, 5-, 6- and 8-bit affine quantization,
-MXFP4, MXFP8 and NVFP4, including mixed precision across layers.
+Use `--model OWNER/REPO:VARIANT` to select a GGUF variant.
 
-GGUFs include Unsloth’s 1–8-bit variants, mixed-precision UD and NVFP4.
-Choose a quantized variant with `--model OWNER/REPO:VARIANT`. GGUFs with
-more floating-point than quantized weight values are unsupported.
+- **Weights** · Splash also supports compatible [AWQ, GPTQ, AutoRound and compressed-tensors](docs/models.md#integer-targets)
+  checkpoints, [block-scaled FP8](docs/models.md#fine-grained-fp8-targets), MXFP4, MXFP8, NVFP4 and [BF16/F16](docs/models.md#16-bit-weights).
+- **[LoRA](docs/models.md#lora-adapters)** · Add `--lora DIR` to apply a PEFT adapter without changing the base weights.
+- **[Mac app](docs/package.md#desktop-app)** · Open **…** next to a model to choose a chat template or load a LoRA adapter
+  or DFlash2 draft from disk or Hugging Face.
 
-Splash also supports NVFP4 checkpoints from NVIDIA, RadixArk and Unsloth,
-and Ternary Bonsai 2 and 2.5 with vision.
-
-[Model formats and compatibility](docs/models.md#upstream-model-loading) ·
+[All supported formats](docs/models.md#upstream-model-loading) ·
 [Models tested on 24 GB Macs](docs/performance.md#smaller-ggufs-on-24-gb-macs)
 
 To serve local files offline, point Splash at a GGUF file or model directory:
@@ -149,7 +146,8 @@ Selected SPEED-Bench coding prompts over HTTP on M5 Pro:
 
 [Launch benchmarks](https://inco.ai/blog/splash/) ·
 [Flash-Next benchmark](https://github.com/incoai/splash/releases/tag/1.4.0) ·
-[Run benchmarks locally](docs/validate.md#local-benchmarks)
+[Run benchmarks locally](docs/validate.md#local-benchmarks) ·
+[Compare engines on your Mac](docs/validate.md#speed-against-other-engines)
 
 ### GGUF against llama.cpp
 
@@ -187,6 +185,7 @@ ship precompiled, with no Xcode or local tuning required.
 
 ## More
 
+- [What’s new in Splash 1.8.1](docs/release-notes/1.8.1.md)
 - [Documentation](docs/README.md): configuration, API, internals, building, and testing.
 - [Issues and feedback](https://github.com/incoai/splash/issues)
 - [Apache-2.0](LICENSE). GGUF kernels include MIT-licensed material from
