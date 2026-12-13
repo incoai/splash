@@ -122,6 +122,12 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   // and a target's own scratch hold, as its start chose them
   // (RuntimeResourcesConfig::lanes).
   uint32_t lanes = ExecutionLimits::defaultLanes;
+  // Whether a lane's history may pass the QSA selection's sharding threshold
+  // in the context the runtime serves, where a decode step's scratch holds
+  // the sharded passes': its start's plan decides it from that context
+  // (ModelMemoryPlan::holdShardedSelection), and a runtime that cannot reach
+  // it reserves none and selects in one pass.
+  bool shardedSelection = true;
   // The most rows of its decode steps (ExecutionLimits::stepRows).
   [[nodiscard]] constexpr uint32_t stepRows() const noexcept { return ExecutionLimits::stepRows(lanes); }
   // The format of the sparse MoE blocks' routers, which their plans follow
@@ -130,6 +136,10 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   // Whether the blocks' experts take the int8 prefill passes: their routing
   // and formats (ops::moeInt8Experts), and resident (RuntimeGeometry::from).
   bool moeInt8Experts = false;
+  // Whether a runtime LoRA adapter updates a block's shared expert, which the
+  // target then runs as a dense FFN beside the MoE passes on scratch rows of
+  // its own (Qwen4ExpTarget::addPrefillExperts, model/LoraAdapter.hpp).
+  bool sharedExpertLora = false;
   // The blocks' shape as their plans take it.
   [[nodiscard]] ops::MoeShape moeShape() const noexcept {
     ops::MoeShape shape = moeBlockShape();
@@ -412,7 +422,8 @@ struct QwenTargetCommitBuffers final {
 // cell the verify wrote, which holds the state before its rows, the lanes'
 // decode tapes and the offset of the verify's slot in them; for a family's
 // auxiliary state, the lane's before the step, which its commit reads
-// (QwenTargetCommitBuffers::auxiliaryIn); and the cached cell, which takes
+// (QwenTargetCommitBuffers::auxiliaryIn), and the lane's position before
+// the step, its anchor's; and the cached cell, which takes
 // the GDN state's codes, and its auxiliary state.
 struct QwenTargetFoldBuffers final {
   metal::MetalBuffer retainedRows;
@@ -421,6 +432,7 @@ struct QwenTargetFoldBuffers final {
   metal::MetalBuffer gdnTape;
   uint64_t stepSlot = 0;
   metal::MetalBuffer auxiliaryIn;
+  uint32_t position = 0;
   metal::MetalBuffer fold;
   metal::MetalBuffer foldAuxiliary;
 };
@@ -544,8 +556,17 @@ public:
                                 metal::MetalBuffer captured) const;
   // Writes the inputs the target makes on the CPU of batch lane `lane`'s
   // verify rows, those from `position` on of `request`, before the cycle's
-  // commands are encoded.
-  virtual void prepareVerifyLane(uint32_t lane, uint64_t position, const QwenTargetRequest &request);
+  // commands are encoded. `path`, the tokens of the lane's verify path from
+  // its first row on that the CPU knows before the draft runs (a decode
+  // step's anchor and its host chain, of which the step verifies some
+  // prefix; none for a warmup), lets the target read what those rows read
+  // while the draft runs (startVerifyReads).
+  virtual void prepareVerifyLane(uint32_t lane, uint64_t position, const QwenTargetRequest &request,
+                                 std::span<const uint32_t> path);
+  // Starts the reads the cycle's prepareVerifyLane calls prepared, once its
+  // draft went to the GPU: waking the readers before, on the engine thread,
+  // delays the draft's part.
+  virtual void startVerifyReads();
   // The head over `rows` rows of the last layer's output: one sweep of the
   // vocabulary projection, over the rows of the first tokens after prompts
   // (Runtime's initial selections), not a decode step's, whose forward ends
@@ -576,10 +597,10 @@ public:
   // Whether addStateFold gives the whole state a lane holds at a boundary
   // inside a verify's retained rows, so that decode captures states
   // (Model::capturesInDecode): the GDN state's fold, and a family's own of
-  // its auxiliary state (Inkling-2-Mini's convolutions). A family whose
-  // commit alone writes its auxiliary state, after every retained row
-  // (Qwen3.8-Flash-Next's PLE history and its indexer's pending keys),
-  // folds none.
+  // its auxiliary state, its commit's dispatches over the path's first rows
+  // (Inkling-2-Mini's convolutions, the Qwen4 architecture's PLE history and
+  // its indexer's pending keys). A family with auxiliary state folds it only
+  // where it says so.
   [[nodiscard]] virtual bool foldsState() const noexcept;
   // After a verify's acceptance in a step of `step`, the state after its
   // first `rows` rows of one lane, which the lane's next step would hold had

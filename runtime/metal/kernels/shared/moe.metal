@@ -248,9 +248,10 @@ inline bool moe_unverified_route(device const SplashLaneRows *lane_rows, constan
 // experts the slot table holds come first, then the shared slices', slice
 // after slice, each slice's holding every row in order, then those of
 // experts it marks MOE_SLOT_ABSENT. It writes the tile count with the expert
-// passes' grids (MoeTileCount) and a streamed block's slot table into
-// expert_slots (ops::MoeScratch::expertSlots). Slots threads, one per expert
-// slot. A Verified grouping routes its lanes' rows alone (MoeGroupParams).
+// passes' grids (MoeTileCount), for chained passes zeroes their counters, and
+// copies a streamed block's slot table into expert_slots
+// (ops::MoeScratch::expertSlots). Slots threads, one per expert slot. A
+// Verified grouping routes its lanes' rows alone (MoeGroupParams).
 template <uint Slots, uint Shared, bool Verified>
 inline void moe_group_routes_phase(
     device const uint *selected, device MoeTileDescriptor *tiles, device MoeTileCount *tile_count,
@@ -343,13 +344,19 @@ inline void moe_group_routes_phase(
       route_rows[route] = grouped;
     }
   }
+  const uint live = resident + total.y;
   if (thread_index == 0) {
-    const uint live = resident + total.y;
     *tile_count = MoeTileCount{live, resident,
                                {params.gate_up_columns, live, 1}, {params.down_columns, live, 1},
                                {params.gate_up_columns, resident, 1}, {params.down_columns, resident, 1},
                                {params.gate_up_columns, total.y, 1},
-                               {params.down_columns, total.y, 1}};
+                               {params.down_columns, total.y, 1},
+                               {live * (params.gate_up_columns + params.down_columns), 1, 1}};
+  }
+  if (params.chained) {
+    device uint *counters = reinterpret_cast<device uint *>(tile_count + 1);
+    for (uint word = thread_index; word < live * moe_chained_tile_words(params.down_columns); word += Slots)
+      counters[word] = 0;
   }
 }
 
@@ -467,6 +474,42 @@ kernel void moe_combine(
     return;
   output[ulong(row) * params.hidden_size + dimension] =
       bfloat(moe_combine_value(expert_output, route_rows, routing_weights, residual, params, row, dimension));
+}
+
+// Vectorized MoE combine for 256-aligned hidden widths: one 32-thread
+// simdgroup per 256-element tile (8 bf16 values = 16 bytes per thread),
+// broadcasting each route's row and weight across the simdgroup while keeping
+// the exact per-element fp32 route accumulation order of moe_combine.
+kernel void moe_combine_vec(
+    device const bfloat *expert_output [[buffer(0)]],
+    device const uint *route_rows [[buffer(1)]],
+    device const float *routing_weights [[buffer(2)]],
+    device const bfloat *residual [[buffer(3)]],
+    device bfloat *output [[buffer(4)]],
+    constant MoeCombineParams &params [[buffer(5)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const uint row = group.x;
+  const uint dimension = group.y * 256 + lane * 8;
+  if (row >= params.rows || dimension >= params.hidden_size)
+    return;
+  const ulong base = ulong(row) * params.hidden_size + dimension;
+  const uint4 res = *reinterpret_cast<device const uint4 *>(residual + base);
+  float4 lo = float4(as_type<bfloat4>(res.xy));
+  float4 hi = float4(as_type<bfloat4>(res.zw));
+  const ulong route = ulong(row) * params.routes_per_row;
+  for (uint slot = 0; slot < params.routes_per_row; ++slot) {
+    const uint grouped = route_rows[route + slot];
+    if (grouped == ~0u)
+      continue;
+    const float weight = routing_weights[route + slot];
+    const uint4 exp = *reinterpret_cast<device const uint4 *>(
+        expert_output + ulong(grouped) * params.hidden_size + dimension);
+    lo += weight * float4(as_type<bfloat4>(exp.xy));
+    hi += weight * float4(as_type<bfloat4>(exp.zw));
+  }
+  *reinterpret_cast<device uint4 *>(output + base) =
+      uint4(as_type<uint2>(bfloat4(lo)), as_type<uint2>(bfloat4(hi)));
 }
 
 // A verify step's combine and the short convolution of its rows

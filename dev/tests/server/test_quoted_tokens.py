@@ -634,7 +634,7 @@ class QuotedTokenTests(unittest.TestCase):
                     # template the server chose at startup, through the
                     # server's rendering (an effort a template rejects renders
                     # as its alias, as Qwen4's renders "none" as off).
-                    expected = chat_templates.render_chat_template(
+                    expected, _ = chat_templates.render_chat_template(
                         family.tokenizer,
                         messages,
                         {
@@ -1302,6 +1302,75 @@ class SpelledTagTests(fixtures.HarnessTestCase):
                     ),
                     {"reasoning": "", "text": "It writes ", "call": ""},
                 )
+
+    def test_a_stop_inside_a_tag_s_token_leaves_none_of_the_tag(self):
+        # A stop the text of a tag's token holds ends the output before the
+        # tag: none of the tag is returned, after an answer or before it.
+        for family in served():
+            syntax = family.chat_format.call_syntax
+            if not family.chat_format.text_frames:
+                continue
+            stop = syntax.call_tag.strip("<|>")
+            call = self.written(
+                family,
+                syntax.call_tag
+                + syntax.function_opening("weather")
+                + syntax.json_prefix("weather")
+                + '{"city":"Paris"}}'
+                + syntax.call_close,
+            )
+            for lead, text in (
+                (self.written(family, "Sure."), "Sure."),
+                (self.answer(family, "Sure."), ""),
+            ):
+                for stream in (False, True):
+                    with self.subTest(family.name, text=text, stream=stream):
+                        self.assertEqual(
+                            self.respond(
+                                family,
+                                lead + call,
+                                "/v1/chat/completions",
+                                stream,
+                                thinking=False,
+                                stop=[stop],
+                            ),
+                            {"reasoning": "", "text": text, "call": ""},
+                        )
+
+    def test_a_tag_spelled_across_two_frames_of_the_answer_stays_text(self):
+        # The answer's first text frame ends with the start of a tag the model
+        # spells and its next begins with the rest: the frames' tags are
+        # dropped, and the text the model wrote is returned whole.
+        for family in served():
+            chat_format = family.chat_format
+            if not chat_format.text_frames:
+                continue
+            frame, close = chat_format.text_frames[0], chat_format.text_close
+            first, rest = close[:-4], close[-4:]
+            output = (
+                self.written(family, frame)
+                + self.written(family, f"It writes {first}")
+                + self.written(family, close)
+                + self.written(family, frame)
+                + self.written(family, f"{rest} here.")
+                + self.written(family, close)
+            )
+            for stream in (False, True):
+                with self.subTest(family.name, stream=stream):
+                    self.assertEqual(
+                        self.respond(
+                            family,
+                            output,
+                            "/v1/chat/completions",
+                            stream,
+                            thinking=False,
+                        ),
+                        {
+                            "reasoning": "",
+                            "text": f"It writes {close} here.",
+                            "call": "",
+                        },
+                    )
 
 
 if __name__ == "__main__":

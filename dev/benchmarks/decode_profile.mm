@@ -1,7 +1,8 @@
 // Per-kernel GPU time attribution for the production executor.
 //
-//   decode-profile METALLIB MODEL_ROOT [--prompt-tokens N] [--cycles K] [--kv-format int8|bf16]
-//                  [--state-format fp32|bf16] [--weights original|auto] [--expert-memory SIZE] [--ple-memory SIZE]
+//   decode-profile METALLIB MODEL_ROOT [--prompt-tokens N] [--cycles K] [--kv-format int8|bf16|nvfp4]
+//                  [--state-format fp32|bf16] [--weights original|auto] [--expert-memory auto|off|SIZE]
+//                  [--ple-memory auto|off|SIZE]
 //                  [--dispatch-list FILE] [--verify-rows auto|all] [--step-rows T] [--attribute on|off]
 //                  [--census on|off] [--census-cycles N] [--plain R] [--experts on|off] [--chat-tokens FILE]
 //                  [--warmups on|off] [--warmup-widths N] [--serving-check on|off]
@@ -55,9 +56,14 @@
 // (Runtime::prepareDecodeBatch), the rest joining while serving. --block-plans on has a streamed-expert
 // target's cycles plan a draft's block a lane at their floor
 // (RuntimeInstrumentation::planBlocks), for what the larger class's kernels
-// cost a cycle. --max-memory SIZE holds the memory governor to SIZE, as
-// serve's limit holds the engine's, and refuses any allocation past SIZE in
-// all (BackendInstrumentation::capAllocations), so that a run fails as a Mac
+// cost a cycle. --expert-memory and --ple-memory hold a MoE target's routed
+// experts and a PLE table as splash serve's do (tools/LoadOptions.hpp):
+// auto, the default, as serve's memory plan holds them on this Mac
+// (tools::planStreamedParts), off whole, a SIZE through a store of SIZE.
+// --max-memory SIZE holds the memory governor to SIZE, as serve's limit
+// holds the engine's, and the automatic plan of those parts under it, and
+// refuses any allocation past SIZE in all
+// (BackendInstrumentation::capAllocations), so that a run fails as a Mac
 // with less memory would rather than pressing on the host's.
 // Its chat and counting requests are built in in the Qwen families' tokens and Flint's; --chat-tokens FILE gives
 // them in a model's own, as `python -m dev.benchmarks.chat_prompts decode-profile MODEL_ROOT FILE` renders them
@@ -698,8 +704,9 @@ int main(int argc, char **argv) {
     try {
       if (argc < 3) {
         std::cerr << "usage: decode-profile METALLIB MODEL_ROOT "
-                     "[--prompt-tokens N] [--cycles K] [--kv-format int8|bf16] "
-                     "[--state-format fp32|bf16] [--weights original|auto] [--expert-memory SIZE] [--ple-memory SIZE] "
+                     "[--prompt-tokens N] [--cycles K] [--kv-format int8|bf16|nvfp4] "
+                     "[--state-format fp32|bf16] [--weights original|auto] [--expert-memory auto|off|SIZE] "
+                     "[--ple-memory auto|off|SIZE] "
                      "[--dispatch-list FILE] [--verify-rows auto|all] [--step-rows T] [--lane-rows R] [--activations auto|bf16] [--attribute on|off] [--census on|off] [--census-cycles N] [--plain R] [--experts on|off] "
                      "[--widths N] "
                      "[--warmups on|off] [--warmup-widths N] [--serving-check on|off] "
@@ -721,6 +728,7 @@ int main(int argc, char **argv) {
       std::vector<ops::ImageGrid> grids;
       // Streamed routed experts and PLE table (tools/LoadOptions.hpp).
       model::ModelLoadOptions loadOptions;
+      tools::StreamedSettings streamed;
       bool textOptions = false;
       std::string dispatchList;
       // The most bytes the backend's buffers hold (--max-memory), zero for
@@ -776,9 +784,9 @@ int main(int argc, char **argv) {
         }
         else if (option == "--kv-format") {
           const std::string_view value(argv[index + 1]);
-          if (value != "int8" && value != "bf16")
-            throw std::invalid_argument("--kv-format takes int8 or bf16");
-          format = value == "int8" ? kv::Format::Int8 : kv::Format::BFloat16;
+          const std::optional<kv::Format> parsed = kv::parseFormat(value);
+          if (!parsed) throw std::invalid_argument("--kv-format takes " + kv::formatChoices());
+          format = *parsed;
           textOptions = true;
         } else if (option == "--state-format") {
           const std::string_view value(argv[index + 1]);
@@ -789,7 +797,7 @@ int main(int argc, char **argv) {
         } else if (option == "--max-memory") {
           maxMemory = tools::parseBytes(argv[index + 1]);
           if (!maxMemory) throw std::invalid_argument("--max-memory takes a size such as 24G");
-        } else if (tools::takeLoadOption(option, argv[index + 1], loadOptions)) {
+        } else if (tools::takeLoadOption(option, argv[index + 1], loadOptions, &streamed)) {
           textOptions = true;
         } else if (option == "--verify-rows") {
           const std::string_view value(argv[index + 1]);
@@ -917,15 +925,24 @@ int main(int argc, char **argv) {
       }
       // The model's record and its prompts, refused before Metal opens where they do not fit it.
       const model::ModelDescriptor descriptor = model::inspectModelRoot(root);
+      if (const std::optional<std::string> refusal = model::kvFormatRefusal(descriptor, format))
+        throw std::invalid_argument(*refusal);
       std::vector<std::vector<uint32_t>> prompts =
           profilePrompts(descriptor, chatTokens, counting, promptTokens, promptFiles);
       metal::MetalBackend backend(argv[1]);
       if (maxMemory) BackendInstrumentation::capAllocations(backend, maxMemory);
       // Streamed weights read on a pool of SSD readers, as the engine's do.
       loadOptions.readers = std::make_shared<model::SsdReaders>(model::kSsdReaders);
+      ops::ExecutionPlans operators(backend.capabilities(), int8Activations.value_or(descriptor.activations()));
+      // The lanes a start runs that profiles its widths: the default's, or
+      // more as --max-concurrent-requests asks.
+      const uint32_t runtimeLanes = std::max(widths, model::ExecutionLimits::defaultLanes);
+      // The routed experts and the PLE table as splash serve's plan holds
+      // them, unless --expert-memory or --ple-memory says otherwise.
+      tools::planStreamedParts(backend, root, descriptor, operators, format, stateFormat, runtimeLanes, maxMemory,
+                               streamed, loadOptions);
       model::LoadedModel model =
           model::loadModel(backend, root, descriptor, loadOptions);
-      ops::ExecutionPlans operators(backend.capabilities(), int8Activations.value_or(descriptor.activations()));
 
       // Enough Page32 pages for each width's lanes of prompt plus generated rows.
       const uint32_t pagesPerLane =
@@ -933,11 +950,16 @@ int main(int argc, char **argv) {
               kv::kPageTokens +
           2;
       // Whole extents of the largest size the pool rule picks, as a large
-      // pool's would be.
+      // pool's would be, and at least the startup runway of the runtime's
+      // lanes, as the engine's KV pool holds it: a start's warmups
+      // (--warmups on) run on its pages from page 0, a block's base page and
+      // its window unit's (ExecutionLimits::runwayPages), more than a short
+      // prompt's lanes take of a windowed layout's.
       const kv::Layout kvLayout = model.targetKvLayout(format);
       const uint32_t extentPages = kvLayout.maximumExtentPages();
       const uint32_t pageCount =
-          (pagesPerLane * kvLayout.blockPages() * widths + extentPages - 1) / extentPages * extentPages;
+          std::max((pagesPerLane * kvLayout.blockPages() * widths + extentPages - 1) / extentPages * extentPages,
+                   model::ExecutionLimits::runwayPages(extentPages, runtimeLanes, kvLayout.blockPages()));
       const uint64_t workingSet = backend.capabilities().recommendedMaxWorkingSetBytes;
       MemoryGovernor governor(
           backend, maxMemory ? std::min(maxMemory, workingSet) : workingSet, 1, 1,
@@ -956,9 +978,7 @@ int main(int argc, char **argv) {
                                       model.stateLayout(stateFormat), nullptr);
       model::RuntimeContext context{backend, model, pages, states, operators};
       context.verifyRows = verifyRows;
-      // The lanes a start runs that profiles its widths: the default's, or
-      // more as --max-concurrent-requests asks.
-      context.lanes = std::max(widths, model::ExecutionLimits::defaultLanes);
+      context.lanes = runtimeLanes;
       model::Runtime executor(context);
       if (warmups) {
         // A start's prefill warmups (Bootstrap): the prefill of the most rows,
@@ -1234,23 +1254,35 @@ int main(int argc, char **argv) {
       }
 
       // A streamed table's stages and reads over the whole run (--ple-memory),
-      // which tell what reading its rows from its source costs.
+      // which tell what reading its rows from its source costs, and how many
+      // of the stages that read rows read them through the file cache
+      // (--ple-file-cache on or auto).
       if (const model::SparseRowStore *store = model.streamedTable()) {
         const model::SparseRowStats stats = store->stats();
         for (uint32_t use = 0; use < model::kSparseRowUses; ++use) {
           const model::SparseRowStats::Use &u = stats.uses[use];
           std::printf("table %s %s: %llu stages, %llu ids, %llu distinct, %llu hit, %llu read; stage mean %.3f "
-                      "p50 %.3f p95 %.3f p99 %.3f max %.3f ms\n",
+                      "p50 %.3f p95 %.3f p99 %.3f max %.3f ms; %llu of %llu reading stages (%.1f%%) and %llu rows "
+                      "read through the file cache\n",
                       stats.table.c_str(), use == 0 ? "prefill" : "decode", (unsigned long long)u.stages,
                       (unsigned long long)u.requestedRows, (unsigned long long)u.uniqueRows,
                       (unsigned long long)u.hitRows, (unsigned long long)u.readRows,
                       u.stage.count ? u.stage.totalMilliseconds / u.stage.count : 0.0, u.stage.p50Milliseconds,
-                      u.stage.p95Milliseconds, u.stage.p99Milliseconds, u.stage.maximumMilliseconds);
+                      u.stage.p95Milliseconds, u.stage.p99Milliseconds, u.stage.maximumMilliseconds,
+                      (unsigned long long)u.cachedStages, (unsigned long long)u.readStages,
+                      u.readStages ? 100.0 * double(u.cachedStages) / double(u.readStages) : 0.0,
+                      (unsigned long long)u.cachedReadRows);
         }
         std::printf("table %s reads: %llu bytes, %llu prefetched rows; a row's read p50 %.3f p95 %.3f p99 %.3f ms\n",
                     stats.table.c_str(), (unsigned long long)stats.readBytes,
                     (unsigned long long)stats.prefetchReadRows, stats.read.p50Milliseconds, stats.read.p95Milliseconds,
                     stats.read.p99Milliseconds);
+        if (const std::optional<model::CachedSpansStats> &spans = stats.fileCache)
+          std::printf("table %s file cache: %.1f MiB of its files, %s now; %llu samples of the host, "
+                      "%llu drops\n",
+                      stats.table.c_str(), double(spans->bytes) / double(1 << 20),
+                      spans->cached ? "cached" : "uncached", (unsigned long long)spans->samples,
+                      (unsigned long long)spans->drops);
       }
       for (uint32_t index = 0; index < widths; ++index)
         executor.end(lanes[index].id);

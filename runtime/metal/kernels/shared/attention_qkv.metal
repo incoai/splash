@@ -8,7 +8,8 @@
 // a SplashLaneRows a sequence).
 
 // W: the q/k norm weights' stored type (float: a GGUF's F32 norms, _f32);
-// CacheElement and ValuesTokenMajor: the layer's pages' (int8_t for q8_, and
+// CacheElement and ValuesTokenMajor: the layer's pages' (int8_t for q8_,
+// SplashKvNvfp4 for nvfp4_, and
 // token-major values for the selected blocks' readers); HeadDim, RotaryPairs
 // and Gated: full_qkv_storage_phase's. A sequence's page table is its binding
 // among the eight (SPLASH_LANE_BINDING).
@@ -80,6 +81,8 @@ ATTENTION_QKV_FORMATS(_f32, 24, 4, 256, 32, true, float, false)
 ATTENTION_QKV_FORMATS(_kv2_g8_f32, 16, 2, 256, 32, true, float, false)
 ATTENTION_QKV_FORMATS(_kv2_g12_vt_f32, 24, 2, 256, 32, true, float, true)
 ATTENTION_QKV_FORMATS(_kv2_g8_vt_f32, 16, 2, 256, 32, true, float, true)
+// Qwen4-35B-A3B's NVFP4 pages (kv_nvfp4.h), its alone.
+ATTENTION_QKV(attention_nvfp4_qkv_kv2_g8_vt_f32, 16, 2, 256, 32, true, float, SplashKvNvfp4, true)
 ATTENTION_QKV_FORMATS(_kv2_g16, 32, 2, 256, 32, true, bfloat, false)
 ATTENTION_QKV_FORMATS(_kv2_g16_f32, 32, 2, 256, 32, true, float, false)
 // Four KV heads of 128 dimensions without an output gate, their whole heads

@@ -1777,6 +1777,79 @@ void chainHalves(MetalBackend &backend, const GdnShape &shape, bool float32) {
   std::cout << what << ": a 16-row chain is its two 8-row steps bit for bit\n";
 }
 
+// Threadgroups of sixteen simdgroups (GDN::decodeSimdgroups) leave what
+// threadgroups of eight leave, bit for bit: three steps of every layer over
+// `lanes` lanes whose blocks are 1 to `cap` rows, a random tree on even lanes
+// and a chain on odd ones, each step after the first folding the path to a
+// random row of the lane's block before it (past eight rows of a 16-row
+// block's on the 16-row kernels). The state cells, the tape, the hidden rows
+// and, on Table16, the out-projection's table and sums.
+void sixteenSimdgroups(MetalBackend &backend, const GdnShape &shape, bool float32, GdnStateFormat format,
+                       LinearInput layout, uint32_t lanes, uint32_t cap) {
+  const std::string what = caseName("sixteen simdgroups", shape, lanes, layout) +
+                           (float32 ? " f32 norm " : " bf16 norm ") + std::string(formatName(format)) + " cap " +
+                           std::to_string(cap);
+  const GdnHeadOrder order = float32 ? GdnHeadOrder::Tiled : GdnHeadOrder::Grouped;
+  const Cell cell(shape, format);
+  const uint32_t width = shape.valueHeads * shape.headDimension;
+  Random random(0x5E1E + shape.valueHeads + lanes + cap + float32 + 2 * (format == GdnStateFormat::BFloat16));
+  Fixture eight(backend, shape, lanes, float32), sixteen(backend, shape, lanes, float32);
+  const PreparedTables eightTables(backend, LinearInput::Table16, width, lanes),
+      sixteenTables(backend, LinearInput::Table16, width, lanes);
+  for (Fixture *fixture : {&eight, &sixteen})
+    if (format == GdnStateFormat::BFloat16) narrowCells(*fixture, cell);
+  std::array<uint32_t, kMaxLanes> accepted{};
+  for (uint32_t step = 0; step < 3; ++step) {
+    const std::string where = what + " step " + std::to_string(step);
+    std::array<BlockTree, kMaxLanes> trees;
+    for (uint32_t lane = 0; lane < lanes; ++lane) {
+      const auto rows = 1 + std::min(cap - 1, static_cast<uint32_t>((random.unit() + 1.0F) * 0.5F * cap));
+      trees[lane] = randomTree(random, rows, lane % 2 ? 1 : 3);
+      for (Fixture *fixture : {&eight, &sixteen}) {
+        GdnDecodeBlock &block = fixture->blocks[lane];
+        block.rows = rows;
+        if (step) block.tape = {block.tape.stepSlot, block.tape.pendingSlot, accepted[lane]};
+        for (uint32_t row = 0; row < rows; ++row)
+          static_cast<TreeRow *>(fixture->tree.contents())[lane * kRows + row] = trees[lane].node(row);
+      }
+    }
+    CommandGraph eightGraph, sixteenGraph;
+    for (uint32_t layer = 0; layer < kLayers; ++layer)
+      for (const auto &[fixture, tables, graph, simdgroups] :
+           {std::tuple{&eight, &eightTables, &eightGraph, 8U}, std::tuple{&sixteen, &sixteenTables, &sixteenGraph, 16U}}) {
+        GdnDecodeBuffers buffers = fixture->decodeBuffers(layer);
+        buffers.linearScratch = tables->scratch();
+        (void)GDN::addDecode(*graph, buffers, shape, layer, cell.strides(), order, layout, simdgroups);
+      }
+    for (const auto &dispatch : sixteenGraph.dispatches())
+      require(dispatch.pipelineName.find("_sg16") != std::string::npos &&
+                  dispatch.threadsPerThreadgroup.x == 16 * 32,
+              where + ": " + dispatch.pipelineName + " is not of sixteen simdgroups");
+    (void)backend.submitCommandAsync(eightGraph.dispatches()).wait();
+    (void)backend.submitCommandAsync(sixteenGraph.dispatches()).wait();
+    for (uint32_t lane = 0; lane < lanes; ++lane)
+      require(!std::memcmp(eight.next[lane].contents(), sixteen.next[lane].contents(), cell.bytes),
+              where + " lane " + std::to_string(lane) + ": state cell differs");
+    require(!std::memcmp(eight.tape.contents(), sixteen.tape.contents(), eight.tape.sizeBytes()),
+            where + ": tape differs");
+    require(!std::memcmp(eight.hidden.contents(), sixteen.hidden.contents(), eight.hidden.sizeBytes()),
+            where + ": hidden rows differ");
+    if (layout != LinearInput::Plain)
+      require(!std::memcmp(eightTables.table.contents(), sixteenTables.table.contents(), eightTables.tableSize) &&
+                  !std::memcmp(eightTables.sums.contents(), sixteenTables.sums.contents(), eightTables.sumsSize),
+              where + ": table differs");
+    for (uint32_t lane = 0; lane < lanes; ++lane)
+      accepted[lane] = trees[lane].ancestors(
+          std::min(trees[lane].rows() - 1, static_cast<uint32_t>((random.unit() + 1.0F) * 0.5F * trees[lane].rows())));
+    for (Fixture *fixture : {&eight, &sixteen}) {
+      std::swap(fixture->current, fixture->next);
+      fixture->fillPacked();
+      fixture->clear();
+    }
+  }
+  std::cout << what << ": three steps as eight simdgroups leave them\n";
+}
+
 void rejectsInvalid(MetalBackend &backend) {
   const GdnShape &shape = kShapes.front();
   Fixture fixture(backend, shape, 1);
@@ -1800,6 +1873,21 @@ void rejectsInvalid(MetalBackend &backend) {
                        fixture.cell.strides(), GdnHeadOrder::Grouped, LinearInput::Plain);
       },
       "invalid GDN shape", "an inconsistent GDN shape was accepted");
+  for (const uint32_t simdgroups : {0U, 4U, 12U, 32U})
+    rejects(
+        [&] {
+          GDN::addDecode(graph, fixture.decodeBuffers(0), shape, 0, fixture.cell.strides(), GdnHeadOrder::Grouped,
+                         LinearInput::Plain, simdgroups);
+        },
+        "invalid GDN decode geometry", "a GDN decode of neither 8 nor 16 simdgroups was accepted");
+  // Sixteen simdgroups where a step's threadgroups, a value head of a lane
+  // each, are no more than the cores: the 35B's 32 heads of one lane on 32
+  // cores, not of two lanes, nor on 20 cores; never where the device takes 8.
+  const GdnShape vh32{16, 32, 128, 8192, 12544};
+  require(GDN::decodeSimdgroups(vh32, 1, 32, 16) == 16 && GDN::decodeSimdgroups(vh32, 2, 32, 16) == 8 &&
+              GDN::decodeSimdgroups(vh32, 1, 20, 16) == 8 && GDN::decodeSimdgroups(vh32, 2, 80, 16) == 16 &&
+              GDN::decodeSimdgroups(vh32, 1, 32, 8) == 8,
+          "the GDN decode simdgroups law missed a step's share of the cores");
   // A lane cap of no rows or past a verify block's, and fewer of the step's
   // rows than its lanes.
   for (const auto &[cap, rows] : {std::pair{0U, kRows}, std::pair{kRows + 1, kRows}, std::pair{kRows, 0U}})
@@ -2213,6 +2301,13 @@ int main(int argc, char **argv) {
         narrowKernelsFoldPathsPastTheirRows(backend, shape, format);
     for (const GdnShape &shape : kShapes)
       for (bool float32 : familyNorms(shape)) chainHalves(backend, shape, float32);
+    for (const GdnShape &shape : kShapes)
+      for (bool float32 : familyNorms(shape))
+        for (GdnStateFormat format : {GdnStateFormat::Float32, GdnStateFormat::BFloat16})
+          for (LinearInput layout : {LinearInput::Plain, LinearInput::Table16})
+            for (const uint32_t lanes : {1U, kMaxLanes})
+              for (const uint32_t cap : {SPLASH_GDN_NARROW_ROWS, kRows})
+                sixteenSimdgroups(backend, shape, float32, format, layout, lanes, cap);
     std::cout << "gdn_decode_metal_test: PASS\n";
     return 0;
   } catch (const std::exception &error) {

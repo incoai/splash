@@ -93,6 +93,8 @@ inline bool moe_column_tile(Tiles tiles, uint32_t t) {
 // groupings route every row. Only a streamed grouping, of a step whose passes
 // run around its load, reads the MoE block's slot table (MoeTileCount) and
 // copies it for the passes beside the load.
+// A grouping for chained passes (ops::MoeConfig::chainedPasses) zeroes their
+// counters (MoeTileCount).
 struct MoeGroupParams {
   uint32_t rows;
   uint32_t top_k;
@@ -102,10 +104,11 @@ struct MoeGroupParams {
   uint32_t down_columns;
   uint32_t streamed;
   uint32_t lanes;
+  uint32_t chained;
 };
 
-static_assert(sizeof(MoeGroupParams) == 32,
-              "MoE grouping parameters are 32 bytes on both sides");
+static_assert(sizeof(MoeGroupParams) == 36,
+              "MoE grouping parameters are 36 bytes on both sides");
 
 // The most rows of a narrow step (a verify block, ops::MoePlan::narrow),
 // whose gate/up pass reads its rows in place (MoeGgufGateUpParams): the rows
@@ -121,7 +124,11 @@ static_assert(sizeof(MoeGroupParams) == 32,
 // (MTLDispatchThreadgroupsIndirectArguments) to launch the live tiles alone.
 // Tiles [0, resident) are the resident experts' and then the shared slices',
 // and tiles [resident, tiles) those of the experts whose slot-table entry is
-// MOE_SLOT_ABSENT, which a load brings.
+// MOE_SLOT_ABSENT, which a load brings. chained_grid is the grid
+// (tiles * (gate_up_columns + down_columns), 1, 1) of chained passes over all
+// of them (moe_expert_gguf_m<rows>_chained), whose counters follow the count
+// in its buffer: moe_chained_tile_words(down_columns) a live tile, which the
+// grouping zeroes.
 struct MoeTileCount {
   uint32_t tiles;
   uint32_t resident;
@@ -131,10 +138,19 @@ struct MoeTileCount {
   uint32_t resident_down_grid[3];
   uint32_t loaded_gate_up_grid[3];
   uint32_t loaded_down_grid[3];
+  uint32_t chained_grid[3];
 };
 
-static_assert(sizeof(MoeTileCount) == 80,
-              "the MoE tile count is 80 bytes on both sides");
+static_assert(sizeof(MoeTileCount) == 92,
+              "the MoE tile count is 92 bytes on both sides");
+
+// A chained pass's counters of a tile (kernels/shared/moe_gguf.metal): the
+// arrivals of its gate/up threadgroups, then a word per down column tile, at
+// most MOE_CHAINED_MAX_DOWN_COLUMNS (a hidden size of 4096).
+#define MOE_CHAINED_MAX_DOWN_COLUMNS 64u
+inline uint32_t moe_chained_tile_words(uint32_t down_columns) {
+  return 1u + down_columns;
+}
 
 // The tiles an expert pass runs (MoeTileCount): all of them, the resident
 // experts' and shared slices', or the others; tile moe_first_tile + y runs at
@@ -265,6 +281,21 @@ struct MoeGgufGateUpParams {
 
 static_assert(sizeof(MoeGgufGateUpParams) == 48,
               "MoE GGUF gate/up parameters are 48 bytes on both sides");
+
+// The gate/up and down passes in one dispatch (moe_expert_gguf_m<rows>_chained):
+// each pass's parameters, over all tiles (MOE_TILES_ALL), and the most loads
+// a down threadgroup makes of its tile's word before it hands its work to the
+// tile's last gate/up threadgroup: MOE_CHAINED_POLLS (the MoE test also runs
+// 0, so that most down tiles take the hand-off).
+#define MOE_CHAINED_POLLS 4096u
+struct MoeGgufChainedParams {
+  struct MoeGgufGateUpParams gate_up;
+  struct MoeGgufExpertParams down;
+  uint32_t polls;
+};
+
+static_assert(sizeof(MoeGgufChainedParams) == 84,
+              "MoE GGUF chained parameters are 84 bytes on both sides");
 
 // One projection (gate, up or down) of the experts a load writes into their
 // slots (moe_expert_load, model/ExpertStore.cpp): rows x columns in `format`,

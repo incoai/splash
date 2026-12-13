@@ -13,6 +13,21 @@ template <class F> struct gguf_moe_test_format {
   template <class Body> void operator()(uint, Body body) const { body(F()); }
 };
 
+// A three-row expert followed immediately by a different one. Write even
+// the discarded rows of the 8-row matmul to expose any neighbor it read.
+kernel void gguf_moe_test_partial(device bfloat *input [[buffer(0)]], device uchar *weights [[buffer(1)]],
+                                  device uchar *meta [[buffer(2)]], device float *output [[buffer(3)]],
+                                  uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup half stage[kStagedSimdgroupStage];
+  threadgroup half2 table[kQuantPairTableEntries];
+  auto acc = staged_accumulator<8, 32, 32>(input, 64, stage);
+  gguf_zero(acc);
+  staged_accumulate_any<8, 32, 32>(GGUF_FMT_BF1664, input, weights, weights, meta, 64, 0, stage, table,
+                                   lane, lane, 0, 2, 0, acc, gguf_moe_test_format<FmtBF1664>(),
+                                   moe_tile_input_rows<8, true>(3));
+  gguf_elements(acc, [&](uint r, uint c, float v) { output[r * 32 + c] = v; });
+}
+
 // A reference pass's tile in format F, out of line, as the production gate/up pass's tiles are
 // (kernels/shared/moe_gguf.metal's moe_gate_up_staged): inlined, every format's tiles grew the 32-row passes until a
 // 10-core M4 (Apple9) under shader validation computed them wrongly once MXFP8 joined the formats, the same passes

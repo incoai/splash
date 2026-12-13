@@ -87,13 +87,15 @@ __attribute__((always_inline)) inline void gguf_staged_tile_walk(uint step_begin
 // barrier inside a conditional must be reached by every thread of the threadgroup. Each thread loads the next step's
 // payload while the step's matmul runs, and so its meta unit when the next step enters a new one (a unit spans
 // F::MetaGroups groups): both DRAM round trips overlap a matmul. Both go to the registers the step has just
-// dequantized from, so the prefetch holds no second meta unit.
-template <class F, ushort Rows, ushort Cols, ushort KS, ushort Threads, class Acc>
+// dequantized from, so the prefetch holds no second meta unit. InputRows is the slice's extent: a static Rows
+// by default, or dynamic_extent so matmul2d checks the live input height while still producing a Rows-row tile.
+template <class F, ushort Rows, ushort Cols, ushort KS, ushort Threads, class Acc, size_t InputRows = Rows>
 inline void gguf_staged_steps(device bfloat *input, device uchar *w0, device uchar *w1, device uchar *meta, uint input_size,
                               uint output_origin, threadgroup half *stage, threadgroup half2 *tl, uint thread_index,
-                              uint step_begin, uint step_end, uint step_first, bool matmuls, thread Acc &acc) {
+                              uint step_begin, uint step_end, uint step_first, bool matmuls, thread Acc &acc,
+                              extents<int, InputRows> input_rows = {}) {
   constexpr ushort GPS = KS / 32, Items = Cols * GPS, IPT = (Items + Threads - 1) / Threads;
-  auto a = tensor(input, dextents<int, 2>{int(input_size), Rows}, array<int, 2>{1, int(input_size)});
+  auto a = tensor(input, dextents<int, 2>{int(input_size), input_rows.extent(0)}, array<int, 2>{1, int(input_size)});
   constexpr auto descriptor = matmul2d_descriptor(Rows, Cols, KS, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<descriptor, execution_simdgroups<1>> operation;
   const uint groups = input_size / 32, units = groups / F::MetaGroups;
@@ -122,7 +124,7 @@ inline void gguf_staged_steps(device bfloat *input, device uchar *w0, device uch
     for (ushort it = 0; it < IPT; ++it) {
       const uint item = thread_index + it * Threads; if (item >= Items) break;
       const uint col = item % Cols, gi = item / Cols, g = step * GPS + gi;
-      dequant32<F>(packed[it], hdr[it], g % F::MetaGroups, tl, buf + col * KS + gi * 32);
+      dequant32<F, (Rows >= 32)>(packed[it], hdr[it], g % F::MetaGroups, tl, buf + col * KS + gi * 32);
     }
     if constexpr (Threads == 32) simdgroup_barrier(mem_flags::mem_threadgroup);
     else threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -138,6 +140,73 @@ inline void gguf_staged_steps(device bfloat *input, device uchar *w0, device uch
       }
     }
     if (matmuls) {
+      auto a_slice = a.template slice<KS, InputRows>(step * KS, 0);
+      if (buffer) operation.run(a_slice, b1, acc); else operation.run(a_slice, b0, acc);
+    }
+  };
+  gguf_staged_tile_walk(step_begin, step_end, step_first, run_step);
+}
+
+// gguf_staged_steps for a hyper-connection mix's prefill tile (gguf_prefill_hyper_mix): the Cols columns are Cols /
+// GroupCols groups of GroupCols from output_origin, group_stride apart, each group inside one plane tile (group_stride
+// a multiple of QUANT_TILE_ROWS), the mix's columns of every stream. A loop of its own rather than a parameter of
+// gguf_staged_steps: with the groups in that loop, the 10-core M4's (Apple9) compile under shader validation of the
+// run-time-format fused decode tiles (gguf_decode_fused_m32 and _m48) summed wrongly, though their arithmetic was
+// unchanged.
+template <class F, ushort Rows, ushort Cols, ushort KS, ushort Threads, ushort GroupCols, class Acc>
+inline void gguf_staged_group_steps(device bfloat *input, device uchar *w0, device uchar *w1, device uchar *meta,
+                                    uint input_size, uint output_origin, threadgroup half *stage, threadgroup half2 *tl,
+                                    uint thread_index, uint step_begin, uint step_end, uint step_first, bool matmuls,
+                                    thread Acc &acc, uint group_stride) {
+  constexpr ushort GPS = KS / 32, Items = Cols * GPS, IPT = (Items + Threads - 1) / Threads;
+  static_assert(GroupCols < Cols && Cols % GroupCols == 0, "the tile's columns are whole groups");
+  auto a = tensor(input, dextents<int, 2>{int(input_size), Rows}, array<int, 2>{1, int(input_size)});
+  constexpr auto descriptor = matmul2d_descriptor(Rows, Cols, KS, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<descriptor, execution_simdgroups<1>> operation;
+  const uint groups = input_size / 32, units = groups / F::MetaGroups;
+  const uint plane_tile = output_origin / QUANT_TILE_ROWS, plane_row = output_origin % QUANT_TILE_ROWS;
+  device uchar *tw0 = w0 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row) * F::P0;
+  device uchar *tw1 = w1 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row) * F::P1;
+  device uchar *tmeta = meta + (ulong(plane_tile) * units * QUANT_TILE_ROWS + plane_row) * F::MetaBytes;
+  // Tile column col's entries from the tile's first column's, in a plane's rows and in the meta's.
+  const auto plane_column = [&](uint col) { return col / GroupCols * group_stride * groups + col % GroupCols; };
+  const auto meta_column = [&](uint col) { return col / GroupCols * group_stride * units + col % GroupCols; };
+  tensor<threadgroup half, dextents<int, 2>, tensor_inline> bt0(stage, dextents<int, 2>{KS, Cols}, array<int, 2>{1, KS});
+  tensor<threadgroup half, dextents<int, 2>, tensor_inline> bt1(stage + KS * Cols, dextents<int, 2>{KS, Cols}, array<int, 2>{1, KS});
+  auto b0 = bt0.slice<KS, Cols>(0, 0), b1 = bt1.slice<KS, Cols>(0, 0);
+  typename F::Payload packed[IPT]; typename F::Meta hdr[IPT];
+#pragma unroll
+  for (ushort it = 0; it < IPT; ++it) {
+    const uint item = thread_index + it * Threads; const bool live = item < Items;
+    const uint col = live ? item % Cols : 0, gi = live ? item / Cols : 0;
+    const ulong g = ulong(step_first) * GPS + gi;
+    const ulong entry = g * QUANT_TILE_ROWS + plane_column(col);
+    if (live && step_begin < step_end) packed[it] = F::load(tw0 + entry * F::P0, tw1 + entry * F::P1);
+    hdr[it] = F::loadMeta(tmeta + (ulong(g / F::MetaGroups) * QUANT_TILE_ROWS + meta_column(col)) * F::MetaBytes);
+  }
+  const auto run_step = [&](uint step, uint next, bool more, uint buffer) __attribute__((always_inline)) {
+    threadgroup half *buf = stage + buffer * (KS * Cols);
+#pragma unroll
+    for (ushort it = 0; it < IPT; ++it) {
+      const uint item = thread_index + it * Threads; if (item >= Items) break;
+      const uint col = item % Cols, gi = item / Cols, g = step * GPS + gi;
+      dequant32<F, (Rows >= 32)>(packed[it], hdr[it], g % F::MetaGroups, tl, buf + col * KS + gi * 32);
+    }
+    if constexpr (Threads == 32) simdgroup_barrier(mem_flags::mem_threadgroup);
+    else threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (more) {
+#pragma unroll
+      for (ushort it = 0; it < IPT; ++it) {
+        const uint item = thread_index + it * Threads; if (item >= Items) break;
+        const uint col = item % Cols, gi = item / Cols; const ulong g = ulong(next) * GPS + gi;
+        const ulong entry = g * QUANT_TILE_ROWS + plane_column(col);
+        packed[it] = F::load(tw0 + entry * F::P0, tw1 + entry * F::P1);
+        const uint unit = uint(g / F::MetaGroups);
+        if (unit != (step * GPS + gi) / F::MetaGroups)
+          hdr[it] = F::loadMeta(tmeta + (ulong(unit) * QUANT_TILE_ROWS + meta_column(col)) * F::MetaBytes);
+      }
+    }
+    if (matmuls) {
       auto a_slice = a.template slice<KS, Rows>(step * KS, 0);
       if (buffer) operation.run(a_slice, b1, acc); else operation.run(a_slice, b0, acc);
     }
@@ -147,12 +216,12 @@ inline void gguf_staged_steps(device bfloat *input, device uchar *w0, device uch
 
 // The decode tile loop of one simdgroup without the store: its Cols columns over steps [step_begin, step_end) of K
 // from step_first.
-template <class F, ushort Rows, ushort Cols, ushort KS, class Acc>
+template <class F, ushort Rows, ushort Cols, ushort KS, class Acc, size_t InputRows = Rows>
 inline void staged_accumulate(device bfloat *input, device uchar *w0, device uchar *w1, device uchar *meta, uint input_size, uint output_origin,
                      threadgroup half *stage, threadgroup half2 *tl, uint simd_lane, uint step_begin, uint step_end,
-                     uint step_first, thread Acc &acc) {
+                     uint step_first, thread Acc &acc, extents<int, InputRows> input_rows = {}) {
   gguf_staged_steps<F, Rows, Cols, KS, 32>(input, w0, w1, meta, input_size, output_origin, stage, tl, simd_lane, step_begin,
-                                           step_end, step_first, true, acc);
+                                           step_end, step_first, true, acc, input_rows);
   simdgroup_barrier(mem_flags::mem_threadgroup);   // the stage may be reused by a following accumulate
 }
 
@@ -229,13 +298,15 @@ struct any_quant_format {
 
 // runtime dequantizer selection (uniform per threadgroup): the format's pair table, which every thread of the
 // threadgroup fills, then its tile loop, for each format `formats` switches to
-template <ushort Rows, ushort Cols, ushort KS, class Acc, class Formats = any_quant_format>
+template <ushort Rows, ushort Cols, ushort KS, class Acc, class Formats = any_quant_format, size_t InputRows = Rows>
 inline void staged_accumulate_any(uint fmt, device bfloat *input, device uchar *w0, device uchar *w1, device uchar *meta, uint input_size, uint origin,
                            threadgroup half *stage, threadgroup half2 *tl, uint thread_index, uint simd_lane, uint sb, uint se,
-                           uint sf, thread Acc &acc, Formats formats = Formats()) {
+                           uint sf, thread Acc &acc, Formats formats = Formats(),
+                           extents<int, InputRows> input_rows = {}) {
   formats(fmt, [&](auto format) {
     typedef decltype(format) F;
     quant_pair_table<F>(tl, thread_index, GGUF_STAGED_THREADS);
-    staged_accumulate<F, Rows, Cols, KS>(input, w0, w1, meta, input_size, origin, stage, tl, simd_lane, sb, se, sf, acc);
+    staged_accumulate<F, Rows, Cols, KS>(input, w0, w1, meta, input_size, origin, stage, tl, simd_lane, sb, se, sf,
+                                          acc, input_rows);
   });
 }

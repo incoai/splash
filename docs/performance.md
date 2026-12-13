@@ -27,7 +27,9 @@ grew with load: 3.8× at four concurrent 32K requests on the 35B. The
 [launch post](https://inco.ai/blog/splash/) has the method and the full
 comparison against oMLX, Lily, uzu, and Ollama.
 
-For repeatable measurements on your Mac, see [local benchmarks](validate.md#local-benchmarks).
+For repeatable measurements on your Mac, see [local benchmarks](validate.md#local-benchmarks);
+to time other engines on it the same way, see
+[speed against other engines](validate.md#speed-against-other-engines).
 
 ## GGUF against llama.cpp
 

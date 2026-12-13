@@ -478,7 +478,7 @@ std::pair<metal::CommandGraph, ops::PreparedInput> encode(const Case &data, cons
 void checkPlan(const Case &data, const Staging &staging, const ops::AttentionPlan &plan,
                const metal::CommandGraph &graph) {
   const std::string window = data.variant.windowTokens ? "_w" + std::to_string(data.variant.windowTokens) : "";
-  const std::string format = data.layout.format == kv::Format::Int8 ? "q8" : "bf16";
+  const std::string format(kv::formatFacts(data.layout.format)->kernelPrefix);
   require(plan.sinks &&
               plan.splitPipeline() ==
                   "attention_" + (data.int8Queries ? std::string("q8q") : format) + "_split_kv4_g8_d128" + window &&

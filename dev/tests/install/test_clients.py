@@ -665,20 +665,23 @@ class ClientTests(unittest.TestCase):
 
     def test_invalid_pi_models_are_not_overwritten(self):
         self.pi_models.parent.mkdir(parents=True)
-        for models in (
-            b"broken",
-            b"[]",
-            b"null",
-            b'{"providers": []}',
-            b'{"providers": null}',
-            # Pi strips comments; rewriting the file would drop them.
-            b'{"providers": {}} // mine\n',
-            b"\xff",
+        not_json = "Pi's models.json is not plain JSON"
+        invalid = "Invalid Pi models.json"
+        for models, error in (
+            (b"broken", not_json),
+            # Pi reads comments and trailing commas; a rewrite would drop them.
+            (b'{"providers": {}} // mine\n', not_json),
+            (b'{"providers": {},}\n', not_json),
+            (b"\xff", not_json),
+            (b"[]", invalid),
+            (b"null", invalid),
+            (b'{"providers": []}', invalid),
+            (b'{"providers": null}', invalid),
         ):
             self.pi_models.write_bytes(models)
             with (
                 self.subTest(models=models),
-                self.assertRaisesRegex(clients.ClientError, "Invalid Pi models.json"),
+                self.assertRaisesRegex(clients.ClientError, error),
             ):
                 self.command("pi")
             self.assertEqual(self.pi_models.read_bytes(), models)
@@ -1068,6 +1071,28 @@ class ClientTests(unittest.TestCase):
             self.command("hermes")
         self.assertEqual(path.read_text(), "display: {interface: tui}\n")
         self.assertEqual(list(home.iterdir()), [path])
+
+    def test_hermes_updates_a_symlinked_profile_in_place(self):
+        dotfiles = self.home / "dotfiles"
+        dotfiles.mkdir()
+        (dotfiles / "hermes.yaml").write_text("display: {interface: tui}\n")
+        home = self.hermes_root / "profiles/splash"
+        home.mkdir(parents=True)
+        (home / "config.yaml").symlink_to(dotfiles / "hermes.yaml")
+        self.command("hermes")
+        self.assertTrue((home / "config.yaml").is_symlink())
+        config = yaml.safe_load((dotfiles / "hermes.yaml").read_text())
+        self.assertEqual(config["model"]["default"], MODEL)
+        self.assertEqual(config["display"], {"interface": "tui"})
+        self.assertEqual([path.name for path in dotfiles.iterdir()], ["hermes.yaml"])
+
+    def test_hermes_profile_keeps_its_text_unescaped(self):
+        home = self.hermes_root / "profiles/splash"
+        home.mkdir(parents=True)
+        path = home / "config.yaml"
+        path.write_text("agent:\n  system_prompt: 用中文回答\n")
+        self.command("hermes")
+        self.assertIn("  system_prompt: 用中文回答\n", path.read_text())
 
     def test_no_client_filters_tools_bypasses_permissions_or_changes_cwd(self):
         cwd = Path.cwd()

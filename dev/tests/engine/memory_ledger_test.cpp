@@ -1398,6 +1398,70 @@ void testHostRefusedNeedIsMetInPlaceFirst() {
           "a start was exempted from the host");
 }
 
+// Only memory released now by the same claim pays for one retry. Count
+// the prompt state now and leave the lanes' growth in the cache. A transfer
+// that has not landed, or bytes the host still needs, cannot pay.
+void testAStartExchangePaysForOneRetryBesideTheLanes() {
+  enum class Case { Fits, Short, Landing, Critical, Deficit, Higher, Unreleased, Nested, Abandoned, Driver, Unmeasured };
+  for (const Case test : {Case::Fits, Case::Short, Case::Landing, Case::Critical, Case::Deficit,
+                          Case::Higher, Case::Unreleased, Case::Nested, Case::Abandoned, Case::Driver,
+                          Case::Unmeasured}) {
+    Fixture f(host(2 * kGiB, MemoryPressure::Warning), 160);
+    bool measured = true;
+    if (test == Case::Unmeasured) {
+      f.governor.emplace(f.backend, 160, 2 * kGiB, 2 * kGiB,
+                         [&] { return measured ? f.memory.hostMemory()() : std::nullopt; }, 0);
+      f.governor->setPressure(MemoryPressure::Warning);
+    }
+    TestSource cache("cache", test == Case::Unreleased ? nullptr : &f.memory);
+    cache.units = {unit(1, 96), unit(2, test == Case::Short ? 63 : 64, test == Case::Landing)};
+    f.memory.hold("cache", 160);
+    f.ledger().addSource(cache);
+    const ClaimId start = f.ledger().open(request(2, RequestPriority::Normal, ClaimClass::Start));
+    const auto admit = [&](uint64_t bytes) { return f.memory.allocate(f.governor->allocationAdmission(), "lane", bytes); };
+    const StartExchange exchange{.projected = {.bytes = 64 + 32, .afterStart = true}, .prepayBytes = 32};
+    {
+      const MemoryGovernor::Scope scope(*f.governor, start);
+      require(admit(64).failure == metal::AllocationFailure::HostPressure, "the host did not refuse the lane");
+      const Need need = f.governor->need(start, Need{.unheldStateBuffer = true});
+      if (test == Case::Deficit)
+        f.memory.setHost(62 * kGiB - kHostMarginBytes, MemoryPressure::Warning);
+      cache.duringTake = [&] {
+        measured = false;
+        if (test == Case::Critical)
+          f.governor->setPressure(MemoryPressure::Critical);
+        if (test == Case::Higher) {
+          const ClaimId ahead = f.ledger().open(request(1, RequestPriority::Foreground));
+          waitForItsCopies(f.ledger(), ahead, {.bytes = 64});
+        }
+      };
+      const FreeResult result = f.governor->free(start, need, &exchange);
+      if (test == Case::Short || test == Case::Landing || test == Case::Deficit) {
+        require(result.outcome == FreeOutcome::Short && cache.taken.empty(), "a partial exchange spent the cache");
+      } else {
+        require(cache.taken == std::vector<uint64_t>{1}, "the exchange took the lanes' projected growth");
+      }
+      if (test == Case::Nested) {
+        const auto other = f.ledger().open(request(3, RequestPriority::Normal, ClaimClass::Start));
+        require(!f.allocate(other, 64), "another scope spent the exchange");
+        f.ledger().close(other);
+      }
+      if (test == Case::Driver) {
+        const auto failed = f.governor->allocationAdmission()(64, [] {
+          throw metal::MetalAllocationError("driver refused the buffer", metal::AllocationFailure::EngineBudget);
+        });
+        require(failed.failure == metal::AllocationFailure::EngineBudget, "the driver's refusal was lost");
+      }
+      if (test != Case::Abandoned) {
+        const bool fits = test == Case::Fits || test == Case::Nested;
+        require(static_cast<bool>(admit(64)) == fits && !admit(1), "the exchange paid for the wrong retry");
+      }
+    }
+    require(!f.allocate(start, 1), "a later scope spent a previous exchange");
+    f.ledger().close(start);
+  }
+}
+
 // What a lane needs (ClaimSpec::laneNeeds), refused by the host, is met in place by any unit its class may take
 // before it passes the host.
 void testWhatALaneNeedsIsMetInPlaceBeforeTheHost() {
@@ -2189,13 +2253,14 @@ void testAGrantOfOtherMemoryKeepsAKvNeedsLines() {
   const Need restore{.bytes = 198 * kMiB, .hostRefused = true, .pages = 537, .kv = true};
   for (int attempt = 0; attempt < 3; ++attempt) {
     ledger.granted(claim);
-    require(ledger.free(claim, restore, 0, MemoryPressure::Normal, true).outcome == FreeOutcome::Met,
+    const auto freed = ledger.free(claim, restore, 0, MemoryPressure::Normal, FreeMode::AllowHostExemption);
+    require(freed.outcome == FreeOutcome::Met,
             "a restore the host refused a request in service was not met past the host");
   }
   require(lines.size() == 1 && lines[0].find("537 pages: met past the host") != std::string::npos,
           "a restore's need logged " + std::to_string(lines.size()) + " lines over three attempts of its start");
   ledger.granted(claim, true);
-  static_cast<void>(ledger.free(claim, restore, 0, MemoryPressure::Normal, true));
+  static_cast<void>(ledger.free(claim, restore, 0, MemoryPressure::Normal, FreeMode::AllowHostExemption));
   require(lines.size() == 2, "a KV need did not log afresh after its pages were granted");
 }
 
@@ -2214,8 +2279,9 @@ void testAKvGrantEndsTheKvNeedsLoggedWait() {
   ledger.setNow(1.5);
   static_cast<void>(ledger.free(claim, pages, 0, MemoryPressure::Normal));
   require(lines.size() == 1 && lines[0].find(": pending") != std::string::npos, "fixture: the KV wait did not log");
-  require(ledger.free(claim, {.bytes = 198 * kMiB, .hostRefused = true}, 0, MemoryPressure::Normal, true).outcome ==
-              FreeOutcome::Met && lines.size() == 2,
+  const Need other{.bytes = 198 * kMiB, .hostRefused = true};
+  const auto freed = ledger.free(claim, other, 0, MemoryPressure::Normal, FreeMode::AllowHostExemption);
+  require(freed.outcome == FreeOutcome::Met && lines.size() == 2,
           "fixture: the other need was not met past the host, or did not log");
   ledger.granted(claim, true);
   require(lines.size() == 3 && lines[2].find("claim of request 9: granted") != std::string::npos,
@@ -2679,6 +2745,7 @@ void testStartGrowthFollowsThePressureNow() {
 
 std::span<const test::TestCase> ledgerTests() {
   static constexpr test::TestCase kTests[] = {
+      {"testAStartExchangePaysForOneRetryBesideTheLanes", testAStartExchangePaysForOneRetryBesideTheLanes},
       {"testAccountsSumToCharged", testAccountsSumToCharged},
       {"testSnapshotRendersEveryAccount", testSnapshotRendersEveryAccount},
       {"testWaitingClaimHoldsRoomForItsRank", testWaitingClaimHoldsRoomForItsRank},

@@ -42,14 +42,73 @@ class SamplingDefaults:
     top_k: int
 
 
-# What Qwen publishes with its models: temperature 1.0, top_p 0.95, top_k 20.
+# What Qwen publishes with every model of its families here but
+# Qwen3.5-122B-A10B (generation_config.json): temperature 1.0, top_p 0.95,
+# top_k 20. Each family's values hold with thinking or without, as vLLM's
+# and SGLang's do (docs/api.md, Sampling).
 QWEN_SAMPLING = SamplingDefaults(temperature=1.0, top_p=0.95, top_k=20)
+# What Qwen3.5-122B-A10B's generation_config.json gives, and Ornith-1.5-122B's
+# the same: Qwen's with temperature 0.6.
+QWEN3_5_122B_SAMPLING = SamplingDefaults(temperature=0.6, top_p=0.95, top_k=20)
 # What Flint's GGUF release states (general.sampling.temp, top_p, top_k),
 # which are Qwen's numbers.
 FLINT_SAMPLING = SamplingDefaults(temperature=1.0, top_p=0.95, top_k=20)
 # What Inkling 2's GGUF release states (general.sampling.temp, top_p, top_k):
 # temperature 1.0 over every token.
 INKLING2_SAMPLING = SamplingDefaults(temperature=1.0, top_p=1.0, top_k=0)
+
+
+@dataclass(frozen=True)
+class TokenizerRelease:
+    """A release whose transformers tokenizer, whole in its tokenizer-compat/,
+    serves the checkpoints made of it that keep only its tiktoken tokenizer
+    (tiktoken.model and its remote code, which Splash does not run): one
+    whose tiktoken tokenizer files are the release's, byte for byte
+    (upstream.borrowed_tokenizer)."""
+
+    # The release's repository, and the commit whose tokenizer-compat/ files
+    # an installation links.
+    repo: str
+    revision: str
+    # The files of the release's tiktoken tokenizer at that commit, each with
+    # its SHA-256: the vocabulary, the configuration that adds its tokens and
+    # splits text before it, and the remote code that tokenizes and renders
+    # a chat with them. A checkpoint that holds the same bytes has the
+    # release's tokenizer, whose transformers form tokenizer-compat/ is; one
+    # that changes any of them may not.
+    files: tuple[tuple[str, str], ...]
+
+    def identity(self):
+        """The source an assembly's record names it by."""
+        return {"repo": self.repo, "revision": self.revision}
+
+
+# Qwen4-35B-A3B's release, whose tokenizer-compat/ its MLX conversions may
+# leave out (dsif2012/Qwen4-35B-A3B-Uncensored-oQ4e-mtp and
+# mlx-community/Qwen4-35B-A3B-oQ4e-mtp, whose four files are these, read
+# 12-10). Its tokenizer files have not changed since 419177ea (12-03).
+QWEN4_TOKENIZER = TokenizerRelease(
+    "Qwen/Qwen4-35B-A3B",
+    "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+    (
+        (
+            "tiktoken.model",
+            "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
+        ),
+        (
+            "tokenizer_config.json",
+            "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15",
+        ),
+        (
+            "tokenization_qwen4.py",
+            "ce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18",
+        ),
+        (
+            "encoding_qwen4.py",
+            "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7",
+        ),
+    ),
+)
 
 
 @dataclass(frozen=True)
@@ -84,6 +143,20 @@ class ModelFamily:
     # conversions hold no tower, and which 1.7.2 served as text only. Another
     # family's such source asks for --language-only.
     text_fallback: bool = False
+    # Whether its models run a looped adapter's passes (--loop-adapter).
+    loops: bool = False
+    # The drafts the family named before draft_repo, newest first. Where its
+    # draft can come only from the Hub cache and the cache lacks it or holds
+    # it in part, the first of them the cache holds whole stands in
+    # (upstream.family_draft), and a --draft-revision commit may be one of
+    # theirs (upstream._draft_names); a start that asks the Hub for the
+    # draft moves an installation of one to draft_repo, as from any other
+    # draft.
+    former_drafts: tuple[str, ...] = ()
+    # The release whose tokenizer serves an MLX target that keeps only its
+    # tiktoken tokenizer (TokenizerRelease); None where a target must hold a
+    # tokenizer.json.
+    tokenizer_release: TokenizerRelease | None = None
 
 
 FAMILIES = (
@@ -94,7 +167,10 @@ FAMILIES = (
     # Its fine-tune Ornith-1.5-122B is the family too, and the draft
     # released for it the family's.
     ModelFamily(
-        "Qwen3.5-122B-A10B", "incoai/Ornith-1.5-122B-DFlash2", QWEN, QWEN_SAMPLING
+        "Qwen3.5-122B-A10B",
+        "incoai/Ornith-1.5-122B-DFlash2",
+        QWEN,
+        QWEN3_5_122B_SAMPLING,
     ),
     ModelFamily(
         "Qwen3.8-Flash-Next",
@@ -103,12 +179,17 @@ FAMILIES = (
         QWEN_SAMPLING,
     ),
     # Flash-Next's architecture at Qwen3.6-35B-A3B's sizes. Its DFlash2
-    # draft is RadixArk's, whose attention is causal over 16 query heads.
+    # draft, incoai's fine-tune of RadixArk's, keeps RadixArk's layout:
+    # attention causal over 16 query heads. RadixArk's was its draft until
+    # 1.8.0.
     ModelFamily(
         "Qwen4-35B-A3B",
-        "RadixArk/Qwen4-35B-A3B-Dflash2",
+        "incoai/Qwen4-35B-A3B-DFlash2",
         QWEN,
         QWEN_SAMPLING,
+        loops=True,
+        former_drafts=("RadixArk/Qwen4-35B-A3B-Dflash2",),
+        tokenizer_release=QWEN4_TOKENIZER,
     ),
     # It has no vision tower.
     ModelFamily("Flint", "incoai/Flint-DFlash2", FLINT, FLINT_SAMPLING, vision=False),
@@ -146,9 +227,11 @@ def option_report(engine_facts):
     the model, and whether it turns the reasoning on and off). Each family's
     report holds the flags of the options that need a fact it lacks
     (ServeOption.needs, LAUNCHER_NEEDS), which act on none of its models,
+    the drafts the family named before its own (ModelFamily.former_drafts),
     the context its models serve: their native window, and the most past
-    it, with YaRN; its models' default --activations; and the sampling a
-    request of them gets where it names none."""
+    it, with YaRN; its models' default --activations; the --kv-format
+    values they take; and the sampling a request of them gets where it names
+    none."""
     needs = {
         option.flag: option.needs
         for option in serve_options.SERVE_OPTIONS
@@ -161,12 +244,19 @@ def option_report(engine_facts):
             "vision": family.vision,
             "reasoning_switch": family.chat_format.reasoning_switch,
             "prompt_switches_reasoning": family.chat_format.prompt_switches_reasoning,
+            "loops": family.loops,
+            # A budget caps the reasoning a generation prompt opens, and a
+            # model that opens its reasoning itself (think_start_ids).
+            "thinking_budget": family.chat_format.prompt_switches_reasoning
+            or bool(family.chat_format.think_start_ids),
         }
         report[family.name] = {
             "unusable": [flag for flag, fact in needs.items() if not facts[fact]],
+            "former_drafts": list(family.former_drafts),
             "context_tokens": engine["context_tokens"],
             "max_context_tokens": engine["max_context_tokens"],
             "activations": engine["activations"],
+            "kv_formats": engine["kv_formats"],
             "sampling": {
                 "temperature": family.sampling.temperature,
                 "top_p": family.sampling.top_p,

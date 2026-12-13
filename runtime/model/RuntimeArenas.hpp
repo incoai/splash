@@ -87,19 +87,21 @@ struct RuntimeGeometry final {
   }
   [[nodiscard]] static RuntimeGeometry from(const LoadedModel &model, kv::Format kvFormat,
                                             ops::GdnStateFormat stateFormat, StreamedParts parts,
-                                            uint32_t lanes = ExecutionLimits::defaultLanes) {
+                                            uint32_t lanes = ExecutionLimits::defaultLanes,
+                                            bool shardedSelection = true) {
     const DFlashDraftLayout &draft = model.draft.layout;
     return from(model.descriptor, draft,
                 std::visit([&](const auto &weights) { return qwenTargetGeometry(weights, draft.targetLayerIds()); },
                            model.target),
-                kvFormat, stateFormat, parts, lanes);
+                kvFormat, stateFormat, parts, lanes, shardedSelection);
   }
   // The same with a cached state's form as `states`, a runtime's state
   // storage's, holds it (GdnStateLayout::cachedCodes).
   [[nodiscard]] static RuntimeGeometry from(const LoadedModel &model, kv::Format kvFormat,
                                             const GdnStateLayout &states, StreamedParts parts,
-                                            uint32_t lanes = ExecutionLimits::defaultLanes) {
-    RuntimeGeometry result = from(model, kvFormat, states.format, parts, lanes);
+                                            uint32_t lanes = ExecutionLimits::defaultLanes,
+                                            bool shardedSelection = true) {
+    RuntimeGeometry result = from(model, kvFormat, states.format, parts, lanes, shardedSelection);
     result.target.stateLayout.cachedCodes = states.cachedCodes;
     return result;
   }
@@ -107,15 +109,20 @@ struct RuntimeGeometry final {
   // whose target's weights give `target` (qwenTargetGeometry, as they loaded
   // or as their files plan them, plannedTargetGeometry), with `parts`
   // streaming, of a runtime of `lanes` lanes, one to
-  // ExecutionLimits::maximumBatchWidth.
+  // ExecutionLimits::maximumBatchWidth, whose context may reach sharded
+  // selection where `shardedSelection` (QwenTargetGeometry::shardedSelection).
   [[nodiscard]] static RuntimeGeometry from(const ModelDescriptor &descriptor, const DFlashDraftLayout &draft,
                                             QwenTargetGeometry target, kv::Format kvFormat,
                                             ops::GdnStateFormat stateFormat, StreamedParts parts,
-                                            uint32_t lanes = ExecutionLimits::defaultLanes) {
+                                            uint32_t lanes = ExecutionLimits::defaultLanes,
+                                            bool shardedSelection = true) {
     if (!lanes || lanes > ExecutionLimits::maximumBatchWidth)
       throw std::invalid_argument("invalid model runtime lanes");
+    if (const std::optional<std::string> refusal = kvFormatRefusal(descriptor, kvFormat))
+      throw std::invalid_argument(*refusal);
     RuntimeGeometry result;
     target.lanes = lanes;
+    target.shardedSelection = shardedSelection;
     result.draft = draft;
     result.target = std::move(target);
     result.target.kvLayout = descriptor.targetKvLayout;
@@ -389,6 +396,7 @@ static_assert([] {
 struct TargetArenaLayout final {
   std::array<uint64_t, targetTensorCount> sizes{};
   std::array<uint64_t, targetTensorCount> offsets{};
+  uint64_t carriedBytes = 0;
   uint64_t bytes = 0;
 };
 
@@ -404,6 +412,7 @@ struct TargetArenaLayout final {
     carried = checkedAdd(carried, alignUp(layout.sizes[index]), "target arena");
   }
   std::array<uint64_t, static_cast<uint32_t>(TargetPhase::Count)> cursors{};
+  layout.carriedBytes = carried;
   cursors.fill(carried);
   uint64_t total = carried;
   for (uint32_t index = 0; index < targetTensorCount; ++index) {
@@ -502,6 +511,9 @@ enum class PrefillTensor : uint32_t {
   LinearSums,
   // The rotated input of a rotated projection (ops::LinearScratch::rotated).
   LinearRotated,
+  // The rows of a projection's LoRA update (ops::LinearScratch).
+  LinearLoraDown,
+  LinearLoraRows,
   // A prefill group's scratch GDN cell, which carries the state from a chunk
   // to the next when the lane's cells cannot (Runtime's prefill groups): one
   // layer's convolution and recurrent state, and the auxiliary
@@ -562,7 +574,10 @@ public:
         base_(backend.allocateBuffer(bytes_, metal::BufferStorage::Shared, "qwen-shared-prefill")),
         target_(backend, base_, 0, geometry.target, prefillTargetRows(geometry, operators)) {
     const auto sizes = prefillTensorBytes(geometry, operators);
-    uint64_t cursor = TargetArena::bytes(geometry.target, target_.shape());
+    const auto layout = targetArenaLayout(geometry.target, target_.shape());
+    transientBegin_ = layout.carriedBytes;
+    transientBytes_ = layout.bytes - layout.carriedBytes;
+    uint64_t cursor = layout.bytes;
     for (uint32_t index = 0; index < sizes.size(); ++index) {
       if (sizes[index]) {
         tensors_[index] = backend.view(base_, cursor, sizes[index]);
@@ -606,6 +621,14 @@ public:
     if (!chunkViews_[index].empty()) throw std::logic_error("a prefill group's tensor is bound by its chunk");
     return tensors_[index];
   }
+  // Only the transient layer workspace can be loaned to decode. The
+  // carried tensors precede it and the persistent RoPE tables and linear
+  // counters follow it. Both slots must fit without changing the arena.
+  [[nodiscard]] metal::MetalBuffer borrowTarget(metal::MetalBackend &backend, uint64_t bytes, uint32_t slot) const {
+    if (!bytes || bytes > transientBytes_ / 2 || slot > 1)
+      return {};
+    return backend.view(base_, transientBegin_ + slot * bytes, bytes);
+  }
   [[nodiscard]] uint32_t chunks() const noexcept { return chunks_; }
   // A group's scratch cell (PrefillTensor::GroupCell), whose views are empty
   // when cells have no bytes; null without groups. Its layers share one
@@ -622,6 +645,7 @@ public:
 private:
   uint64_t bytes_ = 0;
   uint32_t chunks_ = 1;
+  uint64_t transientBegin_ = 0, transientBytes_ = 0;
   metal::MetalBuffer base_;
   TargetArena target_;
   std::array<metal::MetalBuffer, prefillTensorCount> tensors_{};
@@ -664,6 +688,11 @@ enum class DecodeTensor : uint32_t {
   // writes (ops::DraftSelector::addVerifyRows), or a first token's selection.
   LaneLayout,
   DraftInputTokens,
+  // The draft attention's parameters with each lane's cache length
+  // (DraftAttentionBatchParams), which the host writes for a cycle's draft
+  // step (ops::DraftAttention::writeLengths) or a cycle's tail for the draft
+  // step after it (addAhead); the first lane's share.
+  DraftAttentionLengths,
   DraftHidden0,
   DraftHidden1,
   DraftNormalized,
@@ -864,6 +893,8 @@ public:
     linearScratch_.counters =
         allocate(linearSize.counters, metal::BufferStorage::Shared, "linear-counters");
     linearScratch_.rotated = allocate(linearSize.rotated, metal::BufferStorage::Private, "linear-rotated");
+    linearScratch_.loraDown = allocate(linearSize.loraDown, metal::BufferStorage::Private, "linear-lora-down");
+    linearScratch_.loraRows = allocate(linearSize.loraRows, metal::BufferStorage::Private, "linear-lora-rows");
     if (linearSize.counters)
       std::memset(linearScratch_.counters.contents(), 0, linearSize.counters);
     bytes_ = decodeArenaBytes(geometry_, operators);
