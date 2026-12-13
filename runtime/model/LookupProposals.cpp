@@ -131,6 +131,57 @@ void LookupIndex::extend(uint32_t token) {
     states_[state].recent = position;
 }
 
+// Re-anchor on a long exact match. Keep a shorter exact match as a
+// fallback when a copied region diverges. Only look back over the last
+// three match windows, so the work per cycle is bounded even on a long
+// transcript. The scan reads the request's selected tokens alone.
+bool LookupEdits::propose(const LookupIndex &index, uint32_t prompt, std::span<uint32_t> scratch) noexcept {
+  const auto history = index.tokens();
+  const auto end = static_cast<uint32_t>(history.size());
+  const auto [length, previous] = index.match();
+  const uint32_t exact = length >= 10 ? end - 1 - previous : 0;
+  if (distance_ > end || distance_ < 32 || length >= 20)
+    distance_ = exact;
+  // Do not carry a substitution from one generated paragraph to the next.
+  // Both the source and all proposed tokens must belong to the prompt.
+  if (distance_ < 32 || end - distance_ < kMinimumRun || scratch.empty() || scratch.size() > distance_ ||
+      end - distance_ + scratch.size() > prompt)
+    return false;
+
+  std::array<uint32_t, 8> changes{};
+  uint32_t count = 0, run = 0;
+  const uint32_t limit = std::min({end - distance_, distance_, 3 * LookupIndex::kLongestMatch});
+  for (; run < limit; ++run) {
+    const uint32_t at = end - run - 1;
+    if (history[at] == history[at - distance_])
+      continue;
+    if (count == changes.size() || (count && changes[count - 1] - at < 3))
+      break;
+    changes[count++] = at;
+  }
+  if (run < kMinimumRun || run < 6 * count || run <= length) {
+    distance_ = exact;
+    return false;
+  }
+
+  // Bridge an edit at the end immediately. Predict a repeated replacement
+  // only once three tokens on both sides are available. Exact lookup still
+  // wins ties. The target verifies every token, including replacements.
+  std::copy_n(history.begin() + (end - distance_), scratch.size(), scratch.begin());
+  bool changed = false;
+  for (auto &token : scratch) {
+    for (uint32_t i = 0; i < count; ++i) {
+      const uint32_t at = changes[i];
+      if (end - at <= 3 || at - (end - run) < 3 || history[at - distance_] != token)
+        continue;
+      token = history[at];
+      changed = true;
+      break;
+    }
+  }
+  return changed || distance_ != exact;
+}
+
 uint32_t LookupAcceptance::lengthBucket(uint32_t length) {
   if (length < LookupIndex::kMinimumMatch)
     throw std::invalid_argument("invalid lookup match length");
