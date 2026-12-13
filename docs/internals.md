@@ -3907,19 +3907,14 @@ The tails of the points the cache keeps are cache, not counted there. The cache
   (`KvSlotLabel`), by which a start pairs them; a window part alone, which a
   crash before its base part landed leaves, stays behind, and so does a
   state whose tail holds a block without its window part; a window part no
-  state taken back needs is given up. A start keeps the points used last
-  within half of the limit (`kTakenBackShare`, `Cache::adopt`) and releases
-  the others, the one used longest ago first, each with the K/V only it
-  restored through, so a head stays with the chains that stay; the point
-  used last stays whatever it takes. Last use is the labels' recency, a
-  counter the next process continues, not a time: a clean stop labels each
-  state with its current one (`StateCache::relabel`), a head's that of the
-  last conversation resumed through it, and after a crash a label holds the
-  recency its copy was written at. A point taken back is one no copy ahead
-  takes (`nextDiskReplacement`'s `ahead`), so without the share a quota that
-  a loop's finished conversations had filled (42 points over 10,090 MiB of
-  10 GiB) stayed full for the live ones after every restart; the start's
-  log line gives the points, KV blocks and MiB taken back and released.
+  state taken back needs is given up. A point taken back keeps the last use
+  its label holds, the labels' recency, a counter the next process
+  continues, not a time: a clean stop labels each state with its current
+  one (`StateCache::relabel`), a head's that of the last conversation
+  resumed through it, and after a crash a label holds the recency its copy
+  was written at. So the conversations a quota's last process finished are
+  idle ends a copy ahead takes (`Cache::idleEnd`), the one used longest ago
+  first, when the live ones need room.
 
 ## Disk tier
 

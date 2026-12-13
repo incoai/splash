@@ -1081,16 +1081,15 @@ std::vector<uint32_t> promptOfState(uint32_t block) {
   return std::vector<uint32_t>(KvCache::pageTokens + 1, block);
 }
 
-// Adoption under a lower limit gives up the oldest copies until the rest fits its share of it
-// (kTakenBackShare).
+// Adoption under a lower limit gives up the oldest copies until the rest fits.
 void testAdoptionTrimsToTheLimit() {
   const test::TemporaryDirectory directory("splash-adoption");
   const model::SlotFile::Persistence persistence{
       directory.path() / "state.slots", directory.path() / "state.records", {}, sizeof(StateLabel)};
   const std::vector<std::vector<std::byte>> kv = writeThreeStates(persistence);
   // The volume leaves less than the quota now.
-  auto budget = std::make_shared<model::DiskBudget>(3 * kTakenBackShare * kHostPageBytes);
-  budget->setLimitBytes(2 * kTakenBackShare * kHostPageBytes);
+  auto budget = std::make_shared<model::DiskBudget>(3 * kHostPageBytes);
+  budget->setLimitBytes(2 * kHostPageBytes);
   model::SlotFile file(kHostPageBytes, budget, persistence);
   Process next(true, budget);
   adoptStates(next, file, kv);
@@ -1111,8 +1110,7 @@ void testLowerLimitKeepsCopiesInUse() {
   const model::SlotFile::Persistence persistence{
       directory.path() / "state.slots", directory.path() / "state.records", {}, sizeof(StateLabel)};
   const std::vector<std::vector<std::byte>> kv = writeThreeStates(persistence);
-  // A quota a start takes the three states back within (kTakenBackShare).
-  auto budget = std::make_shared<model::DiskBudget>(3 * kTakenBackShare * kHostPageBytes);
+  auto budget = std::make_shared<model::DiskBudget>(3 * kHostPageBytes);
   model::SlotFile file(kHostPageBytes, budget, persistence);
   Process next(true, budget);
   adoptStates(next, file, kv);
@@ -2277,11 +2275,10 @@ void testLiveConversationsTakeNoEndsInTurn() {
 }
 
 // A loop's case: four conversations one after another, each two strides past the head they share,
-// none resumed, their states of no bytes, fill the quota to its last byte. A restart keeps what was
-// used last within its share of the quota (kTakenBackShare), the newest conversation and the head,
-// and releases the rest, so that a new conversation's points find room; before the change it took
-// all four back, and as points taken back, which no copy ahead takes, they left the new one's points
-// refused with the quota full.
+// none resumed, their states of no bytes, fill the quota to its last byte. A restart takes all of it
+// back, and a new conversation's points find room in the ends of the conversations not live
+// (Cache::idleEnd, two lanes), the ones used longest ago first, so the newest stays whole. With four
+// lanes, as many as the conversations, none is idle and all three are refused.
 void testARestartTakesBackTheNewestConversations() {
   constexpr uint32_t kConversations = 4, kTurns = 2;
   const uint64_t kQuota = uint64_t{1 + kConversations * kTurns} * kStridePages * 100;
@@ -2318,37 +2315,33 @@ void testARestartTakesBackTheNewestConversations() {
   next.tier.budget = left;
   next.shelf->quota = left;
   next.shelf->stateBytes = 0;
+  next.cache.liveConversations(2);
   const CacheAdoption taken = next.adopt(process.kvLabels(), process.stateLabels());
-  const uint64_t tookBytes = left->usedBytes();
-  uint32_t resumes[kConversations];
+  // The control: the start takes back the whole quota, each conversation whole.
+  require(taken.states == 1 + kConversations * kTurns && left->usedBytes() == kQuota,
+          "a restart took back " + std::to_string(taken.states) + " points over " + std::to_string(left->usedBytes()) +
+              " of a quota of " + std::to_string(kQuota) + " bytes");
   for (uint32_t each = 0; each < kConversations; ++each)
-    resumes[each] = resumed(next, prompts[each]);
+    require(resumed(next, prompts[each]) == prompts[each].size(),
+            "a restart did not take back conversation " + std::to_string(each) + " whole");
   // A new conversation from the head, three strides.
   WriteBehind after(next.cache);
   std::vector<uint32_t> fresh = head;
   for (uint32_t step = 0; step < 3; ++step)
     turn(next, after, fresh, 500'000 + 1000 * step);
   const WriteBehindSnapshot ahead = after.snapshot();
+  uint32_t resumes[kConversations];
+  for (uint32_t each = 0; each < kConversations; ++each)
+    resumes[each] = resumed(next, prompts[each]);
   std::cout << "a restart at a full quota of " << kQuota << " bytes: took back " << taken.states << " points over "
-            << taken.blocks << " KV blocks (" << taken.bytes << " bytes, " << tookBytes << " of the quota), released "
-            << taken.releasedStates << " points over " << taken.releasedBlocks << " KV blocks ("
-            << taken.releasedBytes << " bytes); the conversations resume at " << resumes[0] << ' ' << resumes[1]
-            << ' ' << resumes[2] << ' ' << resumes[3] << " of " << prompts[0].size()
-            << " tokens; a new conversation's points: " << ahead.durable << " durable, " << ahead.refused
-            << " refused\n";
-  // The control: what the start keeps fits its share, and what it released is the rest.
-  require(tookBytes <= kQuota / kTakenBackShare && taken.bytes == tookBytes,
-          "a restart took back " + std::to_string(tookBytes) + " of a quota of " + std::to_string(kQuota) +
-              " bytes, more than its share");
-  require(taken.releasedStates && taken.bytes + taken.releasedBytes == kQuota &&
-              taken.blocks + taken.releasedBlocks == (1 + kConversations * kTurns) * kStridePages,
-          "a restart did not report what it released");
-  require(resumes[kConversations - 1] == prompts[kConversations - 1].size(),
-          "a restart did not take back the newest conversation whole");
-  for (uint32_t each = 0; each + 1 < kConversations; ++each)
-    require(resumes[each] == head.size(), "conversation " + std::to_string(each) +
-                                              ", used before the newest, does not resume at the head it shares");
+            << taken.blocks << " KV blocks; a new conversation's points: " << ahead.durable << " durable, "
+            << ahead.refused << " refused; then the conversations resume at " << resumes[0] << ' ' << resumes[1]
+            << ' ' << resumes[2] << ' ' << resumes[3] << " of " << prompts[0].size() << " tokens\n";
   require(!ahead.refused && ahead.durable, "a new conversation's points found no room after a restart");
+  require(resumes[kConversations - 1] == prompts[kConversations - 1].size(),
+          "the newest conversation taken back gave up its points to a new one");
+  for (uint32_t each = 0; each < kConversations; ++each)
+    require(resumes[each] >= head.size(), "conversation " + std::to_string(each) + " lost the head it shares");
   require(resumed(next, fresh) == fresh.size(), "the new conversation does not resume at its end");
   next.cache.checkInvariants();
 }
