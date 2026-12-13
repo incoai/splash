@@ -468,7 +468,7 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addPrefillQsa(PrefillStep &ste
                                  rowsOf<uint32_t>(h.qsaMask, sequence.rowBegin, sequence.rows, h.maskWords), rows);
     blocks[index] = {h.qsaLists, h.qsaListCounts, h.listStride, lists};
     sparseRows.push_back({static_cast<uint32_t>(index), sequence.rows, rows.firstPosition, lists});
-    lists += step.attention->sequences()[index].tiles();
+    lists += step.attention->sequences()[index].lists();
   }
   if (!sparseRows.empty())
     ops::PagedAttention::addBlockLists(step.graph, h.qsaMask, h.maskWords, sparseRows, {b.laneRows, step.rows},
@@ -569,7 +569,7 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addDecodeQsa(PrefillStep &step
   for (uint32_t lane = 0, list = 0; lane < lanes; ++lane) {
     laneLists[lane] = {lane, laneCap, firstPositions[lane], list};
     blocks[lane].list = list;
-    list += step.attention->sequences()[lane].tiles();
+    list += step.attention->sequences()[lane].lists();
   }
   ops::PagedAttention::addBlockLists(step.graph, h.qsaMask, h.maskWords, std::span(laneLists).first(lanes),
                                      {b.laneRows, step.rows}, lists);

@@ -48,6 +48,12 @@ inline constexpr uint32_t kAttentionMaximumSplits = SPLASH_ATTENTION_MAXIMUM_SPL
 [[nodiscard]] constexpr uint32_t attentionTiles(uint32_t rows) noexcept {
   return (rows + kAttentionTileRows - 1) / kAttentionTileRows;
 }
+// A sparse tile's parts read a block list each (SPLASH_SPARSE_PARTS), of
+// kAttentionListRows rows.
+inline constexpr uint32_t kAttentionListRows = SPLASH_ATTENTION_LIST_ROWS;
+[[nodiscard]] constexpr uint32_t attentionLists(uint32_t rows) noexcept {
+  return attentionTiles(rows) * SPLASH_SPARSE_PARTS;
+}
 
 // The most pages a tile reads with a window of windowTokens keys before each
 // row: its keys span windowTokens + kAttentionTileRows tokens, which may
@@ -192,6 +198,7 @@ public:
     uint32_t firstTile = 0;
     uint32_t splits = 0;
     [[nodiscard]] uint32_t tiles() const noexcept { return kv::attentionTiles(rows); }
+    [[nodiscard]] uint32_t lists() const noexcept { return kv::attentionLists(rows); }
   };
   struct Dispatch final {
     // The plan's sequences it runs, in row order.
@@ -212,8 +219,8 @@ public:
   const bool sinks;
   // The tile splits the workspace holds, which each dispatch's fit.
   const uint32_t workspaceSlots;
-  // The threadgroups a sparse split runs each tile in: a verify step's
-  // SPLASH_SPARSE_VERIFY_PARTS (PagedAttention::plan), otherwise one.
+  // The threadgroups a sparse split runs each tile in, SPLASH_SPARSE_PARTS,
+  // and a dense one in one.
   [[nodiscard]] uint32_t sparseParts() const noexcept { return sparseParts_; }
 
   [[nodiscard]] std::span<const Sequence> sequences() const noexcept { return {sequences_.data(), sequenceCount_}; }

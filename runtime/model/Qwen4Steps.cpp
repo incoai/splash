@@ -67,18 +67,19 @@ uint32_t prefillScoreRows(const QwenTargetGeometry &g) {
   return static_cast<uint32_t>(nativeScores / scoreStride(g) / BLOCK_INDEXER_SCORE_ROWS * BLOCK_INDEXER_SCORE_ROWS);
 }
 
-// The attention's tiles of rows, whose block masks become a block list each
-// (ops::PagedAttention::addBlockLists). A prompt row attends at most its top
-// blocks and the block of its tail; a verify row its top blocks before its
-// lane's anchor's block and, from it on, blocks of its lane's K/V slots,
-// which a verify block's rows span (kSlotBlocks, five at 16 rows): no more of
-// those than a tile has rows, so a tile's list holds at most this many
-// entries, though a tree row alone may list more than its top blocks and one
+// The attention's parts of tiles of rows, whose block masks become a block
+// list each (ops::PagedAttention::addBlockLists). A prompt row attends at
+// most its top blocks and the block of its tail; a verify row its top blocks
+// before its lane's anchor's block and, from it on, blocks of its lane's K/V
+// slots, which a verify block's rows span (kSlotBlocks, five at 16 rows), so
+// a list holds at most its rows' top blocks and the more of a row each and
+// those, though a tree row alone may list more than its top blocks and one
 // (512 and three slot blocks at depth 4 on Qwen3.8-Flash-Next).
-constexpr uint32_t kTileRows = SPLASH_ATTENTION_TILE_ROWS;
+constexpr uint32_t kListRows = SPLASH_ATTENTION_LIST_ROWS;
 constexpr uint32_t kSlotBlocks = (SPLASH_TARGET_VERIFY_ROWS + 2 * BLOCK_INDEXER_BLOCK - 2) / BLOCK_INDEXER_BLOCK;
-static_assert(kSlotBlocks <= kTileRows, "a tile's list holds its lane's slot blocks beside its rows' top blocks");
-uint32_t listStride(const QwenTargetGeometry &g) { return kTileRows * (g.indexerTopBlocks + 1); }
+uint32_t listStride(const QwenTargetGeometry &g) {
+  return kListRows * g.indexerTopBlocks + std::max(kListRows, kSlotBlocks);
+}
 
 // The tokens before a lane's verify rows that its rows' n-grams reach.
 uint32_t priorCount(const QwenTargetGeometry &g) { return g.pleNgram - 1; }
@@ -130,11 +131,12 @@ std::vector<Tensor> tensors(const QwenTargetGeometry &g, uint64_t pleRowBytes, b
       {&Qwen4Scratch::qsaKeys, keyRowBytes(decode), keyFixedBytes(g, decode), false},
       {&Qwen4Scratch::qsaScores, 0, bytesFor<float>(uint64_t{scoreRows} * scoreStride(g)), false},
       {&Qwen4Scratch::qsaMask, bytesFor<uint32_t>(maskWords(g)), 0, false},
-      // A list of listStride entries per tile of rows, and a word per row
-      // for the lists' counts: a step's rows fill whole tiles but the last of
-      // each of its sequences (at most one a lane), which may hold fewer.
-      {&Qwen4Scratch::qsaLists, bytesFor<uint32_t>(listStride(g) / kTileRows),
-       bytesFor<uint32_t>(uint64_t{g.lanes} * listStride(g)), false},
+      // A list of listStride entries per part of a tile of rows, and a word
+      // per row for the lists' counts: a step's rows fill whole tiles but
+      // the last of each of its sequences (at most one a lane), which may
+      // hold fewer.
+      {&Qwen4Scratch::qsaLists, bytesFor<uint32_t>((listStride(g) + kListRows - 1) / kListRows),
+       bytesFor<uint32_t>(uint64_t{g.lanes} * SPLASH_SPARSE_PARTS * listStride(g)), false},
       {&Qwen4Scratch::qsaListCounts, bytesFor<uint32_t>(1), bytesFor<uint32_t>(g.lanes), false},
   };
   // A decode step's block keys of every attention layer and each row's mask

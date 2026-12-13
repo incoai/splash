@@ -42,7 +42,7 @@ static_assert(kRows == splash::ops::kNarrowLaneRows, "a lane of the narrow cap's
 // token-major values; a group of more than eight runs each tile in parts,
 // each a threadgroup of the split with partial slots of its own
 // (splash_attention_tile_part). A lane's tile is a verify step's, which the
-// sparse kernels run in the plan's parts (the _halves kernels), each a
+// sparse kernels run in the plan's parts, each a
 // threadgroup of its rows over the split's entries. A dense geometry also
 // runs its INT8-query entries (q8q).
 struct Shape {
@@ -340,24 +340,26 @@ constexpr uint32_t kQsaTopBlocks = 40;
 // after them, which a tile reading another list than its own would attend.
 constexpr uint32_t kQsaJunkLists = 3;
 
-// The case's block list (metal/abi/PagedAttention.h): each block of its
-// rows' history that one of them attends, with their bits.
-std::vector<uint32_t> blockList(const Case &data) {
+// The block list of the case's tile's part `part` (metal/abi/PagedAttention.h):
+// each block of its rows' history that one of them attends, with their bits.
+std::vector<uint32_t> blockList(const Case &data, uint32_t part) {
   constexpr uint32_t kBlockTokens = SPLASH_ATTENTION_BLOCK_TOKENS;
   const uint32_t history = (data.params.committed_tokens + data.params.row_bound + kBlockTokens - 1) / kBlockTokens;
+  const uint32_t first = part * SPLASH_ATTENTION_LIST_ROWS,
+                 end = std::min(data.params.row_bound, first + SPLASH_ATTENTION_LIST_ROWS);
   std::vector<uint32_t> result;
   for (uint32_t block = 0; block < history; ++block) {
     uint32_t rows = 0;
-    for (uint32_t row = 0; row < data.params.row_bound; ++row)
-      rows |= uint32_t(data.attends(row, block * kBlockTokens)) << row;
+    for (uint32_t row = first; row < end; ++row)
+      rows |= uint32_t(data.attends(row, block * kBlockTokens)) << (row - first);
     if (rows) result.push_back(block << SPLASH_ATTENTION_BLOCK_ROW_BITS | rows);
   }
   return result;
 }
 
 // A dispatch's block lists and their counts: kQsaJunkLists lists, then
-// `copies` copies of the case's (one per verify lane), then kQsaJunkLists
-// more; `stride` entries each.
+// `copies` copies of the case's parts' (one per verify lane), then
+// kQsaJunkLists more; `stride` entries each.
 struct BlockLists {
   id<MTLBuffer> lists;
   id<MTLBuffer> counts;
@@ -365,16 +367,18 @@ struct BlockLists {
 };
 
 BlockLists qsaBlockLists(id<MTLDevice> device, const Case &data, uint32_t copies) {
-  const std::vector<uint32_t> list = blockList(data);
+  std::array<std::vector<uint32_t>, SPLASH_SPARSE_PARTS> parts;
+  for (uint32_t part = 0; part < SPLASH_SPARSE_PARTS; ++part) parts[part] = blockList(data, part);
   constexpr uint32_t kBlockTokens = SPLASH_ATTENTION_BLOCK_TOKENS;
   const uint32_t history = (data.params.committed_tokens + data.params.row_bound + kBlockTokens - 1) / kBlockTokens;
-  const uint32_t total = copies + 2 * kQsaJunkLists;
+  const uint32_t total = copies * SPLASH_SPARSE_PARTS + 2 * kQsaJunkLists;
   BlockLists result{makeBuffer(device, uint64_t{total} * history * 4), makeBuffer(device, total * 4), history};
   auto *entries = static_cast<uint32_t *>(result.lists.contents);
   auto *counts = static_cast<uint32_t *>(result.counts.contents);
   for (uint32_t index = 0; index < total; ++index) {
     uint32_t *out = entries + uint64_t{index} * history;
-    const bool junk = index < kQsaJunkLists || index >= kQsaJunkLists + copies;
+    const bool junk = index < kQsaJunkLists || index >= kQsaJunkLists + copies * SPLASH_SPARSE_PARTS;
+    const std::vector<uint32_t> &list = parts[(index - kQsaJunkLists) % SPLASH_SPARSE_PARTS];
     if (junk)
       for (uint32_t block = 0; block < history; ++block)
         out[block] = block << SPLASH_ATTENTION_BLOCK_ROW_BITS | ((1u << kRows) - 1u);
@@ -655,7 +659,7 @@ Dispatch dispatch(id<MTLDevice> device, id<MTLCommandQueue> queue,
     sequence.first_tile = lane * laneTiles;
     sequence.first_slot = lane * laneTiles * shape.kvHeads * splits;
     sequence.block_stride = blocks.stride;
-    sequence.block_list = blocks.stride ? kQsaJunkLists + lane : 0;
+    sequence.block_list = blocks.stride ? kQsaJunkLists + lane * SPLASH_SPARSE_PARTS : 0;
   }
   id<MTLCommandBuffer> command = [queue commandBuffer];
   id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
