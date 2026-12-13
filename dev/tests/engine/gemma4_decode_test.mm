@@ -30,7 +30,7 @@
 // - Under an output keep-list (--output-keep-list, runOutputKeep) the head
 //   holds the listed tokens' rows alone: a list of the tokens a decode writes
 //   decodes them, a token off it is never written and the decode goes on,
-//   and a malformed list or one without a stop or marker token is refused.
+//   and a malformed list or one without a stop token is refused.
 //   Neither list moves the persistent cache's namespace, and a restore point
 //   written under the full head restores under the list, and the reverse.
 // - A prompt's last row, which its chunk's last layer computes alone, has
@@ -1152,11 +1152,9 @@ int runOutputKeep(const char *metallib) {
   Harness full(metallib);
   const uint32_t vocabulary = full.vocabulary();
   const model::Gemma4Layout &layout = full.layoutOf();
-  // The tokens every list holds: the stop tokens and the markers its vocabulary holds.
+  // The tokens every list holds: the stop tokens (the server requires its chat format's markers).
   std::set<uint32_t> required;
   for (const uint32_t token : layout.stopTokens.tokens()) required.insert(token);
-  for (const uint32_t token : model::Gemma4Layout::kOutputKeepTokens)
-    if (token < vocabulary) required.insert(token);
   std::set<uint32_t> every;
   for (uint32_t token = 0; token < vocabulary; ++token) every.insert(token);
 
@@ -1420,8 +1418,6 @@ int runLastRows(const char *metallib) {
   const uint32_t vocabulary = full.vocabulary();
   // Three tokens of four, and the ones every list holds.
   std::set<uint32_t> kept(full.layoutOf().stopTokens.tokens().begin(), full.layoutOf().stopTokens.tokens().end());
-  for (const uint32_t token : model::Gemma4Layout::kOutputKeepTokens)
-    if (token < vocabulary) kept.insert(token);
   for (uint32_t token = 0; token < vocabulary; ++token)
     if (token % 4 != 3) kept.insert(token);
   {

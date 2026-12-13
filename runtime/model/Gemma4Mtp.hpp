@@ -40,8 +40,9 @@ struct Gemma4MtpOptions final {
 // vocabulary holds fewer): at 181,568 rows, whole tiles, an M3 Pro's plan of
 // 8 rows is the staged tile's and no faster than the vocabulary's register
 // tile, at 181,760 the register tile's in 0.67 of its time. Refused too, the
-// token named, without one of the layout's stop tokens or of
-// Gemma4Layout::kOutputKeepTokens that its vocabulary holds.
+// token named, without one of the layout's stop tokens. The list is lossy: a
+// token off it is never written. The server refuses one without its chat
+// format's reasoning and tool-call tokens (constraints.check_output_keep_list).
 inline constexpr uint64_t kGemma4OutputKeepUnit = 512;
 [[nodiscard]] std::vector<uint32_t> readGemma4OutputKeepList(const std::filesystem::path &path,
                                                              const Gemma4Layout &layout);

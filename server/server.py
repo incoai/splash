@@ -41,6 +41,7 @@ from .constraints import (
     ConstraintFactory,
     TokenizerContractError,
     check_capabilities,
+    check_output_keep_list,
     validate_tokenizer,
 )
 from .diagnostics import console_stats, log_unexpected, print_request, print_status
@@ -1604,6 +1605,8 @@ def main():
                 f"{type(error).__name__}: {error}"
             ) from error
         validate_tokenizer(tokenizer, family.chat_format)
+        if args.output_keep_list is not None:
+            check_output_keep_list(args.output_keep_list, tokenizer, family.chat_format)
         thinking_end = _thinking_end(
             tokenizer, args.thinking_end_text, family.chat_format
         )

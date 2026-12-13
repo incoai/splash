@@ -170,10 +170,9 @@ std::vector<uint32_t> readGemma4OutputKeepList(const std::filesystem::path &path
   const auto require = [&](uint32_t token) {
     if (token < layout.vocabularySize && !std::ranges::binary_search(rows, token))
       throw WeightStoreError("the output keep-list " + path.string() + " lacks token " + std::to_string(token) +
-                             ", which ends a reply or marks its reasoning or tool call");
+                             ", which ends a reply");
   };
   for (const uint32_t token : layout.stopTokens.tokens()) require(token);
-  for (const uint32_t token : Gemma4Layout::kOutputKeepTokens) require(token);
   const uint64_t units = (rows.size() + kGemma4OutputKeepUnit - 1) / kGemma4OutputKeepUnit * kGemma4OutputKeepUnit;
   rows.resize(units <= layout.vocabularySize ? units : gguf::tiledRows(rows.size()), rows.back());
   return rows;
