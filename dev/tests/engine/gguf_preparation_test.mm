@@ -695,6 +695,12 @@ void checkQ6KBlocks() {
     values[37] = special;
     check(!quantize(values).first, "a Q6_K block refuses a value Q6_K cannot hold");
   }
+  // An all-non-finite block is refused, not built as zeros, and a block whose
+  // values are too small for an fp16 step is built as the zero block.
+  check(!quantize(std::vector<float>(256, NAN)).first, "an all-NaN Q6_K block is refused");
+  const auto [tinyOk, tinyBlock] = quantize(std::vector<float>(256, 1e-5F));
+  check(tinyOk && std::all_of(tinyBlock.begin(), tinyBlock.end(), [](uint8_t b) { return b == 0; }),
+        "a Q6_K block too small for an fp16 step is the zero block");
   // q8_0Planes: a Q8_0 tensor's planes, 0.772x its rows, and the refusal of a
   // row Q6_K blocks do not tile.
   model::gguf::TensorRows stored;

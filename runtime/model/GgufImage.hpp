@@ -303,7 +303,7 @@ enum class DenseForm : uint8_t { Stored, Q8_0, Q6_K, Q5_K, Q4_K };
 // How a routed expert's quantized blocks load (splash serve --expert-weights),
 // a GGUF's only: as the file stores them, or as Q4_K's, the format
 // quantize_row_q4_K_ref makes of their values, for the tensors a file stores
-// above it (Q5_K, Q6_K, Q8_0) - 0.84, 0.79 and 0.61 of their bytes. A decode
+// above it (Q5_K, Q6_K, Q8_0) - about 0.8, 0.7 and 0.6 of their bytes. A decode
 // cycle reads each routed expert whole, and its bytes are the cycle's largest
 // share, so the tier trades a little quality for the bandwidth. IQ4_XS and
 // Q4_K load as stored under either, and a tensor whose rows are not whole

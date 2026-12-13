@@ -643,9 +643,10 @@ private:
           !(tensor.columns() % kQuantFormats[GGUF_FMT_Q4K].block_elements))
         return requantPlanes(std::move(rows), columns, GGUF_FMT_Q80, GGUF_FMT_Q4K);
       // A dense projection's Q5_K mode requantizes the rows a file stores above
-      // or at Q5_K (Q5_K, Q6_K or Q8_0) as Q5_K, whole blocks of it alone.
+      // Q5_K (Q6_K or Q8_0) as Q5_K, whole blocks of it alone; rows stored as
+      // Q5_K load as stored, as Q4_K's and Q6_K's do under their modes.
       if (!experts && loaded == WeightForm::Q5_K &&
-          (format == GGUF_FMT_Q5K || format == GGUF_FMT_Q6K || format == GGUF_FMT_Q80) &&
+          (format == GGUF_FMT_Q6K || format == GGUF_FMT_Q80) &&
           !(tensor.columns() % kQuantFormats[GGUF_FMT_Q5K].block_elements))
         return requantPlanes(std::move(rows), columns, format, GGUF_FMT_Q5K);
       if (loaded == WeightForm::Q6_K && !(columns % kQuantFormats[GGUF_FMT_Q6K].block_elements))
@@ -1230,6 +1231,8 @@ float q6KScale16(const float *x) noexcept {
 }
 
 bool quantizeQ6KBlock(std::span<const float, 256> values, std::span<uint8_t, 210> block) noexcept {
+  for (const float value : values)
+    if (!std::isfinite(value)) return false;
   constexpr uint32_t kSubBlock = 16, kSubBlocks = 256 / kSubBlock;
   float scales[kSubBlocks];
   float max_scale = 0.0F, max_abs_scale = 0.0F;
@@ -1249,7 +1252,11 @@ bool quantizeQ6KBlock(std::span<const float, 256> values, std::span<uint8_t, 210
   const float iscale = -128.0F / max_scale;
   const __fp16 d = static_cast<__fp16>(1.0F / iscale);
   const float widened = static_cast<float>(d);
-  if (!std::isfinite(widened) || widened == 0.0F) return false;
+  if (!std::isfinite(widened)) return false;
+  // A block whose step underflows fp16 (values of about 1e-4 and below across
+  // the block) decodes to zero from the zero block written above, as Q4_K's
+  // and Q5_K's tiny blocks do.
+  if (widened == 0.0F) return true;
   uint8_t levels[256];
   for (uint32_t ib = 0; ib < kSubBlocks; ++ib) {
     const int8_t scale = static_cast<int8_t>(std::min(127, nearestInt(iscale * scales[ib])));
