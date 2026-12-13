@@ -12,7 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from .clef_encode import Qwen4Tokenizer, encode_clef_record
-from .clef_images import ClefImageError, prepare_clef_images
+from .clef_images import MAX_CLEF_IMAGES, ClefImageError, prepare_clef_images
 from .dialects import scoring
 from .errors import (
     APIError,
@@ -219,6 +219,7 @@ class ClefApp:
     def __init__(self, worker):
         self.worker = worker
         self.vision = bool(getattr(worker, "vision", False))
+        self.max_images = MAX_CLEF_IMAGES if self.vision else 0
         self.input_modalities = ["text", "image"] if self.vision else ["text"]
         self.latencies = LatencyMetrics()
         self.backend = self

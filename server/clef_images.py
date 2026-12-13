@@ -21,9 +21,10 @@ from .images import (
     decode_data_url,
     prepare,
 )
-from .protocol import MAX_IMAGE_SPANS
 
-MAX_CLEF_IMAGES = MAX_IMAGE_SPANS
+# Clef sends all prepared grids in one worker message, unlike chat's
+# on-demand image frames. Keep the original batch limit.
+MAX_CLEF_IMAGES = 64
 
 
 class ClefImageError(ValueError):

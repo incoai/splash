@@ -619,7 +619,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
         a PDF's bytes and pages, which the request's PDFs share."""
         return {
             "request_bytes": self.server.max_request_bytes,
-            "images": MAX_IMAGE_SPANS,
+            "images": getattr(self.app, "max_images", MAX_IMAGE_SPANS),
             "image_bytes": MAX_IMAGE_BYTES,
             "image_source_pixels": MAX_SOURCE_PIXELS,
             "image_jpeg_source_pixels": MAX_JPEG_SOURCE_PIXELS,

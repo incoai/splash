@@ -334,6 +334,7 @@ class ClefTests(unittest.TestCase):
         model = next(m for m in response["data"] if m["id"] == MODEL)
         self.assertFalse(model["vision"])
         self.assertEqual(model["input_modalities"], ["text"])
+        self.assertEqual(model["limits"]["images"], 0)
 
     def test_models_advertise_vision_for_vision_worker(self):
         self.use_vision_worker()
@@ -345,6 +346,7 @@ class ClefTests(unittest.TestCase):
         model = next(m for m in response["data"] if m["id"] == MODEL)
         self.assertTrue(model["vision"])
         self.assertEqual(model["input_modalities"], ["text", "image"])
+        self.assertEqual(model["limits"]["images"], 64)
 
 
 class ClefNativeEncoderTests(unittest.TestCase):
