@@ -7,6 +7,7 @@ import math
 import queue
 import threading
 import time
+from array import array
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 
@@ -167,7 +168,7 @@ class NativeResult:
 @dataclass
 class Job:
     request_id: int
-    prompt_tokens: list
+    prompt_tokens: list | array
     max_new_tokens: int
     seed: int
     sampling: wire.SamplingParameters
@@ -1268,7 +1269,7 @@ class NativeBackend:
             absolute_deadline_unix_micros=0,
             remaining_deadline_micros=0,
             logical_max_output_tokens=job.max_new_tokens,
-            prompt_tokens=tuple(job.prompt_tokens),
+            prompt_tokens=wire.freeze_prompt(job.prompt_tokens),
             sampling=job.sampling,
             seed=job.seed,
             constraint=constraint,
