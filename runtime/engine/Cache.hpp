@@ -1859,9 +1859,8 @@ private:
   //   3  a request: the only copy of a state in use
   // A room request takes only what is worth less than what it writes (its
   // Worth: the rank of what it writes and its last use, writeWorth):
-  //   a copy ahead (persistent), of what  rank 0 and history, in RAM too
-  //   memory holds                        where its state holds no bytes;
-  //                                       then an idle chain's end (idleEnd)
+  //   a copy ahead (persistent), of what  rank 0 and history, then an idle
+  //   memory holds                        chain's end (idleEnd)
   //   a point's only copy (a demotion, a   ranks 0-1, and the points used
   //   state's write; rank 2)               before it (Worth::lastUse)
   //   history's copy (rank 1: what sparse  rank 0, and the rank-1 copies
@@ -1910,8 +1909,8 @@ private:
   // conversation below it keeps a point; it is idle once as many ends as
   // conversations may be live (liveConversations) were used after it, and
   // before the write. Live conversations, no more than that many, so never
-  // take each other's ends in turn. Its state is only on the SSD, or holds
-  // no bytes and leaves memory with its copy; none in use.
+  // take each other's ends in turn. Its copy is the state's only one (one of
+  // no bytes leaves memory with it); none in use.
   [[nodiscard]] std::optional<DiskReplacement> idleEnd(uint64_t before) const;
   // The copies no point needs go, as a full quota gives them up first.
   void dropUnneededCopies();

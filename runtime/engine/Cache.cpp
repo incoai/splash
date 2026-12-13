@@ -4345,16 +4345,6 @@ Cache::DiskChoice Cache::nextDiskReplacement(bool inUse, bool active, bool ahead
     else if (!point)
       point = each;
   }
-  // A state of no bytes (a draftless Gemma 4's lengths) stays in RAM for
-  // nothing, so its copy is one of what memory holds that its leaving never
-  // writes again: a copy ahead takes it as history once it is history.
-  std::optional<CacheEvictionCandidate> freeHistory;
-  if (ahead)
-    for (auto each = states_.diskCandidate(true); each && !freeHistory; each = states_.diskCandidate(true, each)) {
-      ++searchVisits_;
-      if (!states_.bytes(each->id) && !certainReuse(each->id) && diskHistory(each->id))
-        freeHistory = each;
-    }
   // Rank 1, one order, the oldest first: history and the copies of what
   // memory holds, of which a copy ahead, itself one, takes none, and a
   // write of rank 1 only those used before it.
@@ -4365,7 +4355,6 @@ Cache::DiskChoice Cache::nextDiskReplacement(bool inUse, bool active, bool ahead
       next = DiskReplacement{kind, *at};
   };
   consider(DiskVictim::StateOnly, history);
-  consider(DiskVictim::StateCopy, freeHistory);
   if (!ahead) {
     consider(DiskVictim::StateCopy, states_.diskCandidate(true));
     consider(DiskVictim::KvCopy, kv_.diskCandidate(true));
@@ -4400,8 +4389,7 @@ std::optional<Cache::DiskReplacement> Cache::idleEnd(uint64_t before) const {
   for (const DiskReplacement &end : ends) {
     if (end.at.lastUsed >= before)
       break;
-    if (!certainReuse(end.at.id) && !states_.inUse(end.at.id) &&
-        (end.kind == DiskVictim::StateOnly || !states_.bytes(end.at.id)))
+    if (end.kind == DiskVictim::StateOnly && !certainReuse(end.at.id) && !states_.inUse(end.at.id))
       return end;
   }
   return std::nullopt;

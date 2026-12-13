@@ -2018,8 +2018,8 @@ void testAFullQuotaDoesNotRotate(std::optional<CacheWindowPolicy> window = std::
   process.cache.checkInvariants();
 }
 
-// Gemma 4's case: states of no bytes stay in RAM, so a point's SSD copy is a copy of what memory
-// holds, which a copy ahead gives up for no write. On a windowed layout whose tails, 32 pages of
+// Gemma 4's case: states of no bytes stay in RAM for nothing, so a point's SSD copy counts as its
+// only one, which a copy ahead gives up as history. On a windowed layout whose tails, 32 pages of
 // window parts five times a base part each, outweigh a stride of base parts, three conversations go
 // on a stride a turn, all in memory, on a quota that holds their chains and each one's two newest
 // tails. The points their turns supersede give their room up to the new ones, each conversation
@@ -2086,7 +2086,7 @@ void testSupersededPointsOfNoBytesMakeRoomAhead() {
     std::cout << "no-byte points ahead, round " << round << ": tier bytes " << bytes[0] << ' ' << bytes[1] << ' '
               << bytes[2] << " (labels), " << quota->usedBytes() << " of " << kQuota << " (quota), window parts "
               << parts[0] << ' ' << parts[1] << ' ' << parts[2] << ", refused " << writes.snapshot().refused
-              << ", superseded points given up " << process.cache.snapshot().kvTier.quotaGivenUp[2] << '\n';
+              << ", superseded points given up " << process.cache.snapshot().kvTier.quotaGivenUp[3] << '\n';
     // The labels' count and the quota's agree: no part is held unlabelled.
     require(bytes[0] + bytes[1] + bytes[2] == quota->usedBytes(), "the labels and the quota disagree");
     require(!writes.snapshot().refused, "round " + std::to_string(round) + " refused a point ahead");
@@ -2094,7 +2094,7 @@ void testSupersededPointsOfNoBytesMakeRoomAhead() {
   // Each conversation still holds the tails of its two newest points.
   for (const uint32_t held : windowParts())
     require(held >= 2 * 32, "a conversation lost the window parts of one of its two newest points");
-  require(process.cache.snapshot().kvTier.quotaGivenUp[2], "no superseded point was given up");
+  require(process.cache.snapshot().kvTier.quotaGivenUp[3], "no superseded point was given up");
   process.cache.checkInvariants();
   Process next(true, 2 * memoryPages, nullptr, window);
   static_cast<void>(next.adopt(process.kvLabels(), process.stateLabels(), process.windowLabels()));
