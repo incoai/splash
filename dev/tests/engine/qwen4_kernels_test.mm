@@ -2564,9 +2564,23 @@ void qsaShardedSelect(MetalBackend &backend, const std::string &name, QsaSelectL
   const auto rank = [&](bool sharded) {
     const MetalBuffer mask = upload(backend, std::vector<uint32_t>(uint64_t{rows} * words, kQsaPoison));
     CommandGraph graph;
-    ops::BlockIndexer::addRank(graph, scoreBuffer, batchRows, mask, sequence,
-                               sharded ? scratch(backend, uint64_t{rows} * ops::BlockIndexer::selectScratchRowBytes())
-                                       : MetalBuffer{});
+    const MetalBuffer selectScratch =
+        sharded ? scratch(backend, uint64_t{rows} * ops::BlockIndexer::selectScratchRowBytes()) : MetalBuffer{};
+    // One score batch at a time, as production scores them: addRank's scores
+    // buffer holds one batch's rows, its mask the views' rows.
+    for (uint32_t offset = 0; offset < rows; offset += batchRows) {
+      const uint32_t count = std::min(batchRows, rows - offset);
+      ops::IndexerSequence batch = sequence;
+      batch.rows = count;
+      batch.firstPosition = lane.first + offset;
+      ops::BlockIndexer::addRank(
+          graph, backend.view(scoreBuffer, uint64_t{offset} * stride * sizeof(float),
+                              uint64_t{count} * stride * sizeof(float)),
+          count,
+          backend.view(mask, uint64_t{offset} * words * sizeof(uint32_t),
+                       uint64_t{count} * words * sizeof(uint32_t)),
+          batch, selectScratch);
+    }
     const size_t dispatches = graph.dispatches().size();
     run(backend, graph);
     return Ranked{download<uint32_t>(mask, uint64_t{rows} * words), dispatches};

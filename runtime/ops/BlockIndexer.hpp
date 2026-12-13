@@ -158,7 +158,9 @@ struct BlockIndexer final {
                         uint32_t scoreRows, metal::MetalBuffer mask, const IndexerSequence &sequence,
                         metal::MetalBuffer selectScratch = {});
   // The selection alone, over scores a sequence's rows already hold: each
-  // batch's bitmaps as addSelect writes them, without scoring.
+  // batch's bitmaps as addSelect writes them, without scoring. The scores
+  // buffer holds one batch (scoreRows rows at a time, reused per batch);
+  // the mask holds every row's bitmap.
   static void addRank(metal::CommandGraph &graph, metal::MetalBuffer scores, uint32_t scoreRows,
                       metal::MetalBuffer mask, const IndexerSequence &sequence,
                       metal::MetalBuffer selectScratch = {});
