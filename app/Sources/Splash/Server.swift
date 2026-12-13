@@ -83,6 +83,9 @@ final class Server {
     }
     /// Called each time `phase` is set.
     @ObservationIgnored var phaseChanged: () -> Void = {}
+    /// Called each time a ready server's status is taken, after `thermalState` and `activity` are
+    /// its latest: Smart cooling follows the work and the Mac's heat from here.
+    @ObservationIgnored var statusTaken: () -> Void = {}
     /// While starting: what the start does, and since when.
     private(set) var step = Step.starting
     private(set) var stepSince = Date.now
@@ -156,6 +159,9 @@ final class Server {
     private(set) var reasoning: Reasoning?
     /// Once ready: the work the server reports, as its status gives it.
     private(set) var activity = Activity()
+    /// Once ready: the Mac's thermal state as macOS reports it, in the server's words: nominal,
+    /// fair, serious or critical. None until the first status says, or where a fake server omits it.
+    private(set) var thermalState: String?
     /// Once ready: what the server does.
     var serving: Serving { recovering ? .recovering : asleep ? .sleeping : .running }
     /// Whether the model answers a request now: ready, and not recovering.
@@ -717,11 +723,13 @@ final class Server {
         asleep = report.asleep
         recovering = report.recovering
         activity = report.activity
+        thermalState = report.thermalState
         requests = ServedRequest.taking(report.live, taken: report.taken, into: requests)
         // A relaunched engine may serve less context than the first did.
         if let served = report.context { context = served }
         cacheOff = report.cacheOff
         lanesCost = report.lanesCost
+        statusTaken()
     }
 
     /// The requests a server answers at once past the default's, the context it serves with them
@@ -738,6 +746,8 @@ final class Server {
         var activity: Activity
         var asleep: Bool
         var recovering = false
+        /// The Mac's thermal state as the server reports it, where it does.
+        var thermalState: String? = nil
         /// The tokens of context the server serves now.
         var context: Int?
         /// Why the SSD cache asked for is off.
@@ -771,6 +781,7 @@ final class Server {
             ),
             asleep: status.weights?.released ?? false,
             recovering: status.transport?.recovering ?? false,
+            thermalState: status.thermal_state,
             context: status.capabilities?.max_context_tokens,
             cacheOff: status.disk?.off_reason,
             // The context it serves, against what four lanes would serve.
@@ -832,6 +843,7 @@ final class Server {
         let capabilities: Capabilities?
         let weights: Weights?
         let transport: Transport?
+        let thermal_state: String?
         let requests: Requests?
         let active_requests: [Request]?
         let metrics: Metrics?

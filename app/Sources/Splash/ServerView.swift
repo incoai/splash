@@ -131,6 +131,7 @@ private struct ServerSections: View {
                     otherModels
                 }
                 LaunchOptions(advanced: advanced, expanded: advanced ? Set(LaunchOption.Section.allCases) : [])
+                CoolingSection()
             }
             GroupedSection {
                 ForEach(available, id: \.id) { variant in

@@ -48,6 +48,33 @@ final class AppState {
     var showsSidebar: Bool {
         didSet { defaults.set(showsSidebar, forKey: Preference.sidebar) }
     }
+    /// How this Mac's fans follow a model, from one launch to the next (`FanMode`). The mode is
+    /// applied while a model starts or runs and given back to macOS when it stops, so choosing
+    /// Max never leaves a quiet Mac with its fans pinned.
+    private(set) var fanMode: FanMode
+    /// Whether this Mac has no fans: its only modes are Default and Smart, as MTPLX offers.
+    let fanless: Bool
+    /// The fan controller. ThermalForge is the native helper MTPLX uses; a test can ask for one
+    /// that only records commands.
+    let fanControl: any FanControlBackend
+    /// Whether a helper answered when last asked; nil until the launch's check is done.
+    private(set) var fanControlAvailable: Bool?
+    /// What the helper's check said, for the card's footer.
+    private(set) var fanControlDetail: String?
+    /// Why the last fan command failed, where one did.
+    private(set) var fanProblem: String?
+    /// Whether a fan command is in flight, for the card's spinner.
+    private(set) var fanApplying = false
+    /// Whether the fans are being held away from macOS's curve, so that a stop or a quit returns
+    /// them even when the user's chosen mode stays Max for the next start.
+    @ObservationIgnored private var fanEngaged = false
+    /// Set before a maximum request is sent, not after it succeeds: a lost reply must not make
+    /// Splash believe it never touched the fans, or a stop or quit would leave them pinned.
+    @ObservationIgnored private var fanHoldRequested = false
+    @ObservationIgnored private var fanRequest = 0
+    @ObservationIgnored private var fanCommand: Task<Void, Never>?
+    @ObservationIgnored private var fanRetry: Task<Void, Never>?
+    @ObservationIgnored private var smartPolicy = SmartFanPolicy()
     /// The terminals and logs under the window's content, whether they show, as ⌘J has it, and
     /// the height the user dragged them to.
     let drawer: Drawer
@@ -111,10 +138,16 @@ final class AppState {
     /// The app on `runtime`, writing in `folders`, its API key in `keychain`, its settings in
     /// `defaults`, its terminals running `shell`: none has a default, so that the app names the
     /// user's at its one call site (`AppDelegate`) and no test reaches them by leaving one out.
-    init(runtime: Runtime, folders: Folders, keychain: Keychain, defaults: UserDefaults, shell: @escaping () -> Shell) {
+    /// `fanControl` is ThermalForge unless a test asks for a recorder of its own.
+    init(runtime: Runtime, folders: Folders, keychain: Keychain, defaults: UserDefaults,
+         shell: @escaping () -> Shell, fanControl: any FanControlBackend = ThermalForge()) {
         self.runtime = runtime
         self.keychain = keychain
         self.defaults = defaults
+        let fanless = FanHardware.isFanless()
+        self.fanless = fanless
+        self.fanControl = fanControl
+        fanMode = FanMode.normalized(defaults.string(forKey: Preference.fanMode)).launchable(fanless: fanless)
         showsSidebar = defaults.object(forKey: Preference.sidebar) as? Bool ?? true
         options = ServeSettings.current(defaults)
         modelFiles = Self.keptModelFiles(defaults)
@@ -146,7 +179,10 @@ final class AppState {
         server.phaseChanged = { [weak self] in
             self?.refresh()
             self?.shareGpu()
+            self?.fanPhaseChanged()
         }
+        // Smart cooling follows each status's requests and thermal state.
+        server.statusTaken = { [weak self] in self?.fanStatusChanged() }
         // The GPU use set while the engine recovered, which the server could not give it then.
         server.recovered = { [weak self] in self?.shareGpu() }
         // Asked from the page, which then has the keyboard: the composer takes it back.
@@ -182,8 +218,16 @@ final class AppState {
         server.running && (server.model == model || server.next == model)
     }
 
-    /// Whether the app runs something it must stop or wait for before it quits.
-    var busy: Bool { server.running || installer.running || cachedInstaller != nil }
+    /// Whether the app runs something it must stop or wait for before it quits. A held fan stops
+    /// counting once the quit has begun: the quit's own reset is what `fanApplying` waits for, and
+    /// a failed reset must not keep the app from ever quitting.
+    var busy: Bool {
+        server.running || installer.running || cachedInstaller != nil || fanApplying
+            || (!quitting && fanNeedsRestore)
+    }
+
+    /// Whether Splash may be holding the fans away from macOS's curve.
+    private var fanNeedsRestore: Bool { fanEngaged || fanHoldRequested || fanApplying }
 
     /// Whether the models the Hugging Face cache holds are still being looked for.
     var findingCachedModels: Bool { cachedInstaller != nil }
@@ -319,6 +363,7 @@ final class AppState {
         server.families = families
         launchWait = nil
         installCached()
+        Task { await checkFanControl() }
     }
 
     /// Installs, without downloading, the models other tools or a source checkout of Splash left
@@ -397,6 +442,158 @@ final class AppState {
     func stop() {
         chats.stop()
         server.stop()
+    }
+
+    /// Chooses a cooling mode. The choice is kept for every later start; where a model starts or
+    /// runs, the fans change now.
+    func setFanMode(_ mode: FanMode) {
+        let mode = mode.launchable(fanless: fanless)
+        guard mode != fanMode else { return }
+        fanMode = mode
+        defaults.set(mode.rawValue, forKey: Preference.fanMode)
+        fanRetry?.cancel()
+        fanRetry = nil
+        smartPolicy = SmartFanPolicy()
+        fanProblem = nil
+        fanModeChanged()
+    }
+
+    /// Ask again whether ThermalForge is there, as after installing it or waking its daemon, and
+    /// apply the chosen mode again now that it is.
+    func rescanFanControl() {
+        Task {
+            await checkFanControl()
+            guard fanControlAvailable == true else { return }
+            fanProblem = nil
+            fanModeChanged()
+        }
+    }
+
+    func checkFanControl() async {
+        let availability = await fanControl.availability()
+        fanControlAvailable = availability.available
+        fanControlDetail = availability.detail
+    }
+
+    /// The fans to use as a model starts, serves, stops or fails. Default gives them back; Max
+    /// holds full speed; Smart leaves them with macOS until a request actually needs airflow.
+    private func fanPhaseChanged() {
+        guard !fanless else { return }
+        switch server.phase {
+        case .starting:
+            smartPolicy = SmartFanPolicy()
+            applyModeWhileStarting()
+        case .ready:
+            switch fanMode {
+            case .default: if fanNeedsRestore { applyFanAction(.automatic) }
+            case .smart: fanStatusChanged()
+            case .max: if !fanNeedsRestore { applyFanAction(.maximum) }
+            }
+        case .stopped, .failed:
+            smartPolicy = SmartFanPolicy()
+            if fanNeedsRestore { applyFanAction(.automatic) }
+        case .stopping:
+            break
+        }
+    }
+
+    private func fanModeChanged() {
+        guard !fanless else { return }
+        switch server.phase {
+        case .starting:
+            applyModeWhileStarting()
+        case .ready:
+            switch fanMode {
+            case .default: applyFanAction(.automatic)
+            case .smart:
+                smartPolicy = SmartFanPolicy()
+                if server.activity.running > 0 { fanStatusChanged() }
+                else if fanNeedsRestore { applyFanAction(.automatic) }
+            case .max: applyFanAction(.maximum)
+            }
+        case .stopped, .failed, .stopping:
+            // The next start applies it. A model that was stopped has already put the fans back,
+            // but a reset that failed must still be retryable without starting it again.
+            if fanMode == .default, fanNeedsRestore { applyFanAction(.automatic) }
+        }
+    }
+
+    /// What a changed mode does to the fans while a model is starting, where Smart cannot tell
+    /// work from idleness yet and so behaves as Default does.
+    private func applyModeWhileStarting() {
+        switch fanMode {
+        case .default, .smart:
+            if fanNeedsRestore { applyFanAction(.automatic) }
+        case .max: applyFanAction(.maximum)
+        }
+    }
+
+    /// One ready server's status: Smart holds the fans only while a request is running, and hands
+    /// them straight back to macOS after a short grace once it ends. The policy returns at most
+    /// one command, so a steady state sends none.
+    private func fanStatusChanged() {
+        guard fanMode == .smart, server.phase == .ready, !fanless else { return }
+        let busy = server.activity.running > 0
+        if let action = smartPolicy.update(busy: busy, thermal: server.thermalState, at: .now) {
+            applyFanAction(action)
+        }
+    }
+
+    /// A chat request is leaving now: raise the fans before the first token, rather than waiting
+    /// up to a status poll to learn that the model is working.
+    private func fanAnticipateWork() {
+        guard fanMode == .smart, server.phase == .ready, !fanless else { return }
+        if let action = smartPolicy.anticipate(at: .now) {
+            applyFanAction(action)
+        }
+    }
+
+    private func applyFanAction(_ action: FanAction) {
+        guard !fanless else { return }
+        if action.isHold { fanHoldRequested = true }
+        fanRequest += 1
+        let request = fanRequest
+        fanApplying = true
+        fanCommand?.cancel()
+        fanCommand = Task { [fanControl] in
+            let result = await fanControl.apply(action)
+            guard request == self.fanRequest else { return }
+            self.fanApplying = false
+            if result.ok {
+                self.fanEngaged = action.isHold
+                self.fanHoldRequested = action.isHold
+                self.fanProblem = nil
+                self.fanControlAvailable = true
+                self.fanRetry?.cancel()
+                self.fanRetry = nil
+            } else {
+                // Keep the hold flags: a maximum request may have reached the hardware even when
+                // its reply did not, and a failed automatic must be retried on stop or quit.
+                self.fanProblem = result.message
+                if case .speed = action { self.smartPolicy.failed() }
+                self.scheduleFanRetry(action)
+            }
+        }
+    }
+
+    /// A failed hold or release is tried again after a pause, while the app is still running. A
+    /// failed Smart command is retried by the next status instead, so a changed thermal reading wins.
+    private func scheduleFanRetry(_ action: FanAction) {
+        guard fanNeedsRestore else { return }
+        fanRetry?.cancel()
+        fanRetry = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(5))
+            guard !Task.isCancelled, let self, !self.fanApplying else { return }
+            switch action {
+            case .maximum:
+                if self.fanMode == .max, self.server.running { self.applyFanAction(.maximum) }
+            case .automatic:
+                if self.fanNeedsRestore { self.applyFanAction(.automatic) }
+            case .speed:
+                if self.server.phase == .ready { self.fanStatusChanged() }
+                else if self.fanNeedsRestore { self.applyFanAction(.automatic) }
+            }
+        }
     }
 
     /// Starts `model` again with the launch options its failure asks for, or without the projector
@@ -489,6 +686,10 @@ final class AppState {
         quitting = true
         chats.quit()
         drawer.endAll()
+        // Fans pinned for a model must not outlive the app. The stop below would restore them on
+        // its own; asking now also covers a model that has already stopped, and a maximum request
+        // whose reply was lost.
+        if fanNeedsRestore { applyFanAction(.automatic) }
         // A deletion cut short would leave files no one uses: the quit waits for it.
         if installer.work != .removal { installer.cancel() }
         server.stop()
@@ -629,6 +830,7 @@ final class AppState {
     /// opened meanwhile (`ChatStore.stream`).
     func sendDraft() {
         guard canSendDraft, let target else { return }
+        fanAnticipateWork()
         let message = draft.message, chat = chats.selection
         chats.send(message.text, attachments: message.attachments, to: target) { [weak self] refused in
             self?.draft.restore(refused)
@@ -640,6 +842,7 @@ final class AppState {
     /// Asks the running model again for the open conversation's last answer.
     func retry() {
         guard let target else { return }
+        fanAnticipateWork()
         chats.retry(with: target) { [weak self] refused in self?.draft.restore(refused) }
     }
 
