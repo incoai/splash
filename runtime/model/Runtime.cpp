@@ -660,6 +660,8 @@ struct Runtime::Impl {
   // The lookup chains' acceptance, which every unconstrained request's
   // cycles teach under --verify-rows auto, greedy and sampled lanes apart.
   LookupAcceptance lookupAcceptance;
+  // A proposal head's chains' acceptance, which they teach alike.
+  HeadAcceptance headAcceptance;
   ops::AneFfn *aneFfn;
   // The readers of spilled K/V, when the target's K/V spills.
   KvBlockCache *blockCache;
@@ -3202,26 +3204,21 @@ struct Runtime::Impl {
     if (lookup.chain || !noDraft || head.empty())
       return lookup;
     entry.headUse = Request::HeadUse::Verified;
-    return proposeHead(lane, head, depth);
+    return proposeHead(lane, head, depth, samplingEnabled(entry));
   }
 
-  // A head chain's estimate a token, given the one before it accepted: the
-  // rate Gemma 4 26B-A4B's MTP head was accepted at in mlx-vlm (65-70%).
-  // ponytail: one fixed rate; count the head's outcomes by depth and
-  // sampling, as LookupAcceptance does a lookup chain's, once a real head
-  // proposes.
-  static constexpr float kHeadRate = 0.65F;
-
   // A lane's head chain, at most `depth` tokens in its chain rows, each
-  // estimated at kHeadRate times the one before it. The verify accepts a
-  // token only where it is the target's own selection, as any host chain's.
-  LaneProposals proposeHead(uint32_t lane, std::span<const uint32_t> tokens, uint32_t depth) {
+  // estimated at the one before it times its depth's rate (HeadAcceptance).
+  // The verify accepts a token only where it is the target's own selection,
+  // as any host chain's.
+  LaneProposals proposeHead(uint32_t lane, std::span<const uint32_t> tokens, uint32_t depth, bool samples) {
     const auto chain = static_cast<uint32_t>(std::min<size_t>({tokens.size(), depth, SPLASH_TREE_CHAIN_TOKENS}));
     std::copy_n(tokens.begin(), chain,
                 contents<uint32_t>(decodeArena->get(lane, DecodeTensor::ChainTokens), "chain tokens"));
     LaneProposals proposals{chain, false, {}};
-    for (float chance = kHeadRate; proposals.chances.size() < chain; chance *= kHeadRate)
-      proposals.chances.push_back(chance);
+    float chance = 1.0F;
+    for (uint32_t at = 0; at < chain; ++at)
+      proposals.chances.push_back(chance *= headAcceptance.rate(samples, at));
     return proposals;
   }
 
@@ -3732,9 +3729,10 @@ struct Runtime::Impl {
     }
     deriveDraftAhead(lanes.first(items.size()), items);
     // A cycle whose every lane commits teaches the verify budget its lanes'
-    // labels and its cost, and the lookup rates what it verified of its
-    // lanes' lookup chains, but a constrained lane's: its masks reject the
-    // copied tokens its grammar forbids, whatever the target would choose.
+    // labels and its cost, and the lookup and head rates what it verified of
+    // its lanes' lookup and head chains, but a constrained lane's: its masks
+    // reject the copied tokens its grammar forbids, whatever the target would
+    // choose.
     // Under --verify-rows all nothing learns, so that a cycle's trees, and
     // its rows' results, repeat. A model loaded without a draft has no
     // candidates for a copied token to agree with and no draft's labels: its
@@ -3746,7 +3744,29 @@ struct Runtime::Impl {
     for (uint32_t lane = 0; lane < items.size() && commits && verifyBudget && !forcedStep; ++lane) {
       const DecodeLaneResult &laneResult = lanes[lane];
       Request &entry = *laneResult.request;
-      if (entry.lookupChain.empty() || entry.constraint == ConstraintMode::TokenMask)
+      if (entry.constraint == ConstraintMode::TokenMask)
+        continue;
+      // A head chain's rows are its lane's after its anchor (layOutPlainRows),
+      // each a label up to its first rejection, none past the tokens the lane
+      // retained.
+      if (entry.headUse == Request::HeadUse::Verified) {
+        const uint32_t *chain =
+            contents<uint32_t>(decodeArena->all(DecodeTensor::InputTokens), "verify input tokens") +
+            laneResult.rows.first + 1;
+        const uint32_t *retained = retainedTokens(laneResult);
+        const uint32_t labelled = std::min(laneResult.rows.rows - 1, laneResult.retained);
+        uint32_t verified = 0, accepted = 0;
+        while (verified < labelled) {
+          const bool kept = chain[verified] == retained[verified];
+          ++verified;
+          if (!kept)
+            break;
+          ++accepted;
+        }
+        headAcceptance.observe(samplingEnabled(entry), verified, accepted);
+        continue;
+      }
+      if (entry.lookupChain.empty())
         continue;
       const uint32_t size =
           std::min(*contents<uint32_t>(decodeArena->get(lane, DecodeTensor::DraftTreeSizes), "draft tree size"),
