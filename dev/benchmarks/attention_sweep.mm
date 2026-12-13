@@ -384,8 +384,8 @@ QsaBlocks qsaBlocks(metal::MetalBackend &backend, const AttentionFixturePlan &pl
                     const std::vector<uint32_t> &bitmaps, uint32_t words, bool indexer, bool located) {
   QsaBlocks result;
   if (!words) return result;
-  result.lists = plan.lanes * kv::attentionTiles(plan.rows);
-  const uint32_t stride = kv::kAttentionTileRows * (kQsaTopBlocks + 1);
+  result.lists = plan.lanes * kv::attentionLists(plan.rows);
+  const uint32_t stride = kv::kAttentionListRows * (kQsaTopBlocks + 1);
   result.bitmaps = sharedBuffer<uint32_t>(backend, uint64_t{plan.lanes} * plan.rows * words, "attention-sweep-qsa");
   std::ranges::copy(bitmaps, static_cast<uint32_t *>(result.bitmaps.contents()));
   result.words = words;
@@ -491,7 +491,7 @@ metal::CommandGraph caseGraph(const AttentionFixture &fixture, const QsaBlocks &
   if (qsa.words) {
     std::vector<BlockListRows> sequences;
     for (uint32_t lane = 0; lane < plan.lanes; ++lane)
-      sequences.push_back({lane, plan.rows, plan.histories[lane], lane * kv::attentionTiles(plan.rows)});
+      sequences.push_back({lane, plan.rows, plan.histories[lane], lane * kv::attentionLists(plan.rows)});
     PagedAttention::addBlockLists(graph, qsa.bitmaps, qsa.words, sequences, fixture.rows(), qsa.blocks);
   }
   fixture.addGraph(graph, fixture.attentionPlan(plans), qsa.blocks);

@@ -103,23 +103,25 @@ std::vector<uint32_t> blocksOf(uint32_t first, uint32_t end) {
 
 using Lanes = std::vector<std::shared_ptr<const KvPageSources>>;
 
-// Resolves each lane's list of `blocks`, ascending, which every verify row
-// selects, in a command of its own that makes the lists first, as QSA's
+// Resolves each lane's list of `blocks`, ascending, which every row of the
+// lane's one list selects (a part of a tile, SPLASH_SPARSE_PARTS; the tile's
+// other lists hold nothing), in a command of its own that makes the lists first, as QSA's
 // selection does (PagedAttention::addBlockLists of the rows' masks, the rows
 // past every block); returns each lane's locations.
 std::vector<std::vector<uint32_t>> resolve(MetalBackend &backend, KvBlockCache &cache, uint32_t layer,
                                            const Lanes &lanes, const std::vector<std::vector<uint32_t>> &blocks,
                                            const std::shared_ptr<KvReadStats> &stats) {
-  constexpr uint32_t kRows = splash::ops::kNarrowLaneRows;
+  constexpr uint32_t kRows = kv::kAttentionListRows;
   uint32_t history = 0;
   for (const std::vector<uint32_t> &list : blocks)
     if (!list.empty()) history = std::max(history, (list.back() + 1) * SPLASH_ATTENTION_BLOCK_TOKENS);
   const uint32_t stride = history / SPLASH_ATTENTION_BLOCK_TOKENS + kRows,
                  words = (history + kRows) / SPLASH_ATTENTION_BLOCK_TOKENS / 32 + 1;
-  const uint64_t entries = uint64_t{stride} * lanes.size();
+  constexpr uint32_t kLaneLists = SPLASH_SPARSE_PARTS;
+  const uint64_t entries = uint64_t{stride} * lanes.size() * kLaneLists;
   const MetalBuffer masks = test::sharedBuffer(backend, lanes.size() * kRows * words * sizeof(uint32_t)),
                     lists = test::sharedBuffer(backend, entries * sizeof(uint32_t)),
-                    counts = test::sharedBuffer(backend, lanes.size() * sizeof(uint32_t)),
+                    counts = test::sharedBuffer(backend, lanes.size() * kLaneLists * sizeof(uint32_t)),
                     locations = test::sharedBuffer(backend, entries * sizeof(uint32_t)),
                     layout = test::sharedBuffer(backend, lanes.size() * sizeof(SplashLaneRows));
   std::memset(masks.contents(), 0, masks.sizeBytes());
@@ -130,20 +132,21 @@ std::vector<std::vector<uint32_t>> resolve(MetalBackend &backend, KvBlockCache &
       for (const uint32_t block : blocks[lane])
         static_cast<uint32_t *>(masks.contents())[(lane * kRows + row) * words + block / 32] |= 1u << (block % 32);
     static_cast<SplashLaneRows *>(layout.contents())[lane] = {lane * kRows, kRows};
-    sequences.push_back({lane, kRows, history, lane});
+    sequences.push_back({lane, kRows, history, lane * kLaneLists});
   }
   metal::CommandGraph graph;
   const ops::AttentionBlocks lanesBlocks{lists, counts, stride, 0};
   ops::PagedAttention::addBlockLists(graph, masks, words, sequences,
                                      {layout, static_cast<uint32_t>(lanes.size()) * kRows}, lanesBlocks);
-  const ops::AttentionBlocks located = cache.addResolve(graph, layer, lanes, lanesBlocks, 1, locations, stats);
+  const ops::AttentionBlocks located =
+      cache.addResolve(graph, layer, lanes, lanesBlocks, kLaneLists, locations, stats);
   require(located.locations.sameView(locations) && located.locationPages && located.lists.sameView(lists) &&
               located.stride == stride,
           "a resolve did not hand its lists on with their locations");
   static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
   std::vector<std::vector<uint32_t>> result(lanes.size());
   for (size_t lane = 0; lane < lanes.size(); ++lane) {
-    const auto *at = static_cast<const uint32_t *>(locations.contents()) + lane * stride;
+    const auto *at = static_cast<const uint32_t *>(locations.contents()) + lane * kLaneLists * stride;
     result[lane].assign(at, at + blocks[lane].size());
   }
   return result;
@@ -585,7 +588,7 @@ template <typename T>
 void attendsThroughLocations(MetalBackend &backend, kv::Format format, uint32_t rows, uint32_t cap) {
   using Tensor = test::AttentionFixturePlan::Tensor;
   constexpr uint32_t kQueryHeads = 24, kLayer = 1, kTokens = SPLASH_ATTENTION_BLOCK_TOKENS;
-  const uint32_t laneLists = kv::attentionTiles(cap);
+  const uint32_t laneLists = kv::attentionLists(cap);
   const kv::Layout layout = layoutOf(format);
   const test::AttentionShape shape{kQueryHeads, layout.kvHeads, layout.headDimension, format, true};
   const test::AttentionFixturePlan::Histories histories{1503, 1219};
