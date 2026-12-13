@@ -4905,6 +4905,21 @@ ModelBatchItem warmupItem(uint64_t id, uint64_t position, uint32_t tokens, const
           .windowTables = pages.windows};
 }
 
+// Each decode warmup starts with one token per lane. Submit them as one
+// ragged prompt so all eight lanes share a single pass over the weights.
+void prefillWarmupLanes(Runtime &runtime, uint64_t firstId, std::span<const WarmupPages> pages) {
+  BatchPlan plan{.kind = WorkKind::Prefill, .decodeStage = DecodeStage::Regular};
+  std::array<uint32_t, ExecutionLimits::maximumBatchWidth> tokens{};
+  std::vector<ModelBatchItem> items;
+  for (uint32_t lane = 0; lane < pages.size(); ++lane) {
+    tokens[lane] = lane;
+    plan.items.push_back({firstId + lane, 1});
+    items.push_back(warmupItem(firstId + lane, 0, 1, pages[lane]));
+    items.back().inputTokens = std::span(tokens).subspan(lane, 1);
+  }
+  requireLanesSucceeded(runtime.prefill(plan, items));
+}
+
 } // namespace
 
 void Runtime::prepareWarmupDecode(uint64_t requestId, uint32_t anchor) {
@@ -5011,12 +5026,10 @@ WarmupStepResult Runtime::warmupPrefill(uint32_t rows) {
 // points (StepCosts::steps), their rows forced and each verified, each timed
 // from its plan to its results: a serving cycle's next waits for its tokens,
 // so a cycle costs its host's work, its graph's and its results', and its
-// GPU's. Each point's cost is the median of kReplays passes over every point,
-// each from the lanes' prompts anew and so over the same tokens and the
-// experts they route, and each starting its points a pass's share further
-// along, so that no point always runs first after the prompts: the first
-// pass's first touch of a buffer or an expert's pages, and a cycle slowed by
-// other work on the GPU (an app's rendering), move no point.
+// GPU's. A smooth sweep measures every step once. A large jump between
+// neighbors can be a kernel change or other GPU work: take the median of
+// three passes in that case, rotating their starts so a point is first
+// after the prompts at most once where there are at least three points.
 void Runtime::measureDecodeSteps(uint32_t width) {
   constexpr uint64_t firstId = std::numeric_limits<uint64_t>::max() - 120;
   const std::vector<ops::StepRows> steps = impl_->stepCosts->steps(width);
@@ -5043,14 +5056,11 @@ void Runtime::measureDecodeSteps(uint32_t width) {
         ModelRequest request{.id = firstId + lane, .prompt = prompt, .maxNewTokens = answer};
         request.flags = RequestIgnoreEndOfSequence;
         beginColdRequest(request, stateLane(lane));
-        BatchPlan prefillPlan{
-            .kind = WorkKind::Prefill, .items = {{request.id, 1}}, .decodeStage = DecodeStage::Regular};
-        ModelBatchItem item = warmupItem(request.id, 0, 1, pages[lane]);
-        item.inputTokens = prompt;
-        requireLanesSucceeded(prefill(prefillPlan, std::span<const ModelBatchItem>(&item, 1)));
-        prepareWarmupDecode(request.id, lane);
         positions[lane] = 1;
       }
+      prefillWarmupLanes(*this, firstId, std::span(pages).first(width));
+      for (uint32_t lane = 0; lane < width; ++lane)
+        prepareWarmupDecode(firstId + lane, lane);
       for (size_t index = 0; index < steps.size(); ++index) {
         const size_t step = (index + pass * steps.size() / replays.size()) % steps.size();
         BatchPlan plan{.kind = WorkKind::Decode};
@@ -5068,6 +5078,10 @@ void Runtime::measureDecodeSteps(uint32_t width) {
           positions[lane] += decoded[lane].outputTokens.size() - decoded[lane].outputTokensWithoutKv;
       }
       ending();
+      if (!pass && !StepCosts::needsReplay(replays.front())) {
+        replays.resize(1);
+        break;
+      }
     }
   } catch (...) {
     impl_->forcedStep = forced;
@@ -5107,7 +5121,7 @@ WarmupStepResult Runtime::warmupDecodeBatch(uint32_t width) {
   bool stale = false;
   try {
     for (uint32_t lane = 0; lane < width; ++lane) {
-      std::vector<uint32_t> warmupPrompt{lane};
+      const std::array<uint32_t, 1> warmupPrompt{lane};
       ModelRequest request;
       request.id = firstId + lane;
       request.prompt = warmupPrompt;
@@ -5118,15 +5132,10 @@ WarmupStepResult Runtime::warmupDecodeBatch(uint32_t width) {
       beginColdRequest(request, stateLane(lane));
       for (uint32_t page = 0; page < lanePages; ++page) pages[lane].add(5 + lane * lanePages + page, impl_->kvPages.layout().blockPages());
       requireRunwayPages(impl_->kvPages, pages[lane], impl_->geometry.target.lanes);
-      BatchPlan prefillPlan{.kind = WorkKind::Prefill,
-                            .items = {{request.id, 1}},
-                            .decodeStage = DecodeStage::Regular};
-      ModelBatchItem item = warmupItem(request.id, 0, 1, pages[lane]);
-      item.inputTokens = request.prompt;
-      requireLanesSucceeded(
-          prefill(prefillPlan, std::span<const ModelBatchItem>(&item, 1)));
-      prepareWarmupDecode(request.id, warmupPrompt.back());
     }
+    prefillWarmupLanes(*this, firstId, std::span(pages).first(width));
+    for (uint32_t lane = 0; lane < width; ++lane)
+      prepareWarmupDecode(firstId + lane, lane);
     BatchPlan plan;
     plan.kind = WorkKind::Decode;
     std::vector<ModelBatchItem> items;

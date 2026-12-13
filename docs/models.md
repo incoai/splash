@@ -1004,13 +1004,17 @@ draft: a row verified for its own draws, or for its descendants' estimates,
 which its draws condition, would leave a sampled lane's tokens off the
 target's distribution (`VerifyRowsParams`). `inkling2-target` checks it on
 greedy and sampled lanes: a cycle whose draft draws its tree anew takes the
-same step and its lane verifies the same rows. The start measures the table
-on the Mac before it serves (in the decode warmups, three passes over a step
-of each class at each lane count, each step's median wall time: a first
-start's decode warmups of
-Qwen3.8-27B on a 48 GB M5 Pro take 11.1 s, a later start's 1.0 s), later
-starts of the same build, models and formats on the Mac read it back from
-beside the Neural Engine's calibrations instead, and no cycle changes it. The
+same step and its lane verifies the same rows. Before serving, the runtime batches the one-token prompts for
+each decode warmup and times every step in that lane count's table. If
+either of two adjacent steps takes more than 1.2 times as long as the
+other, or the table has only one step, it runs two more passes and keeps
+each step's median. This checks for stalls at either end of the sweep as
+well as in the middle. Smaller disturbances can still affect the choice
+of step. Later starts of the same build, models and formats on the Mac
+read the tables from beside the Neural Engine's calibrations and check
+the largest step of the first width three times. If its saved time exceeds
+1.2 times the new median, the runtime measures the tables again. Serving
+does not update the tables. The
 table's steps ran at a few tokens of history, and each attention pass, one
 for a lane's first eight rows and one more for its rows past them, reads the
 lane's whole history (on Qwen3.6-35B-A3B on a 48 GB M5 Pro a step at 32K

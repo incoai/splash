@@ -166,6 +166,16 @@ bool timed(double ms) { return std::isfinite(ms) && ms > 0.0; }
 
 } // namespace
 
+bool StepCosts::needsReplay(std::span<const double> sweep) noexcept {
+  // Adjacent costs on an eight-lane 35B run differed by at most 14%.
+  // Use the table's 20% staleness threshold in both directions so a stall
+  // at either end of the sweep also triggers the median.
+  if (sweep.size() < 2 || !std::ranges::all_of(sweep, timed)) return true;
+  return std::adjacent_find(sweep.begin(), sweep.end(), [](double a, double b) {
+    return stale(std::max(a, b) / std::min(a, b));
+  }) != sweep.end();
+}
+
 void StepCosts::measure(uint32_t lanes, std::span<const std::vector<double>> replays) {
   std::vector<Point> &points = table(lanes);
   if (replays.empty() || std::ranges::any_of(replays, [&](const std::vector<double> &replay) {
