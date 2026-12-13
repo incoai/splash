@@ -233,7 +233,8 @@ with its own `g`), and RMSNorm weights stored 1 below the weight the norm
 multiplies by, which load as the F32 `1 + w` (the GDN's gated norm as stored,
 widened to F32). Their unquantized tensors (GDN alpha and beta, the router,
 the shared-expert gate, the bf16 token table) load as an MLX target's do, and
-their MTP modules are not read.
+their MTP modules are not read (Gemma 4's MLX checkpoints are the one family
+whose MTP drafter loads: [Gemma 4's checkpoints](#gemma-4s-checkpoints)).
 
 Qwen4-35B-A3B's checkpoints in this layout, such as
 `RadixArk/Qwen4-35B-A3B-NVFP4` (NVFP4 routed experts, everything else but
@@ -430,6 +431,46 @@ gate's down projection BF16 and its forget and gain F32, of the release's
 BF16 values, so all of them load as BF16. A checkpoint's MTP head is not loaded;
 its vision tower is ([Vision](#vision)). Where a checkpoint and a GGUF hold
 the same values, the images are the same bytes (`gguf-preparation`).
+
+## Gemma 4's checkpoints
+
+Gemma 4 26B-A4B (`runtime/model/Gemma4.hpp`) loads, text only, from its GGUF
+or from an MLX conversion of mlx-vlm's names (`language_model.model.*`;
+`Gemma4Target.cpp safetensorsTargetPlan`): the GGUF plan's sections but
+`rope_freqs`, which no checkpoint stores, so its head image holds the final
+norm and the tied token table alone. No DFlash2 draft exists for it: its
+models install and run without one (`draft_optional`, `ModelDescriptor::
+draftOptional`), in plain steps, or take one with `--draft-model`.
+
+An MLX checkpoint that holds `language_model.mtp.pre_projection.weight` also
+holds an MTP drafter, the one family whose MTP modules Splash loads
+(`Gemma4Mtp.cpp loadGemma4Mtp`; the family's `mtp_drafter` fact,
+`Gemma4Layout::kTargetDrafter`): its layers, pre- and post-projection, final
+norm and head (`model.embed_tokens`) load BF16 into `target/mtp-layer-N.bin`
+and `target/mtp.bin`, quantized to affine 4-bit unless `--mtp-precision
+bf16`, and a model served without a DFlash2 draft runs its greedy chains of
+`--mtp-depth` tokens over the target's K/V for the target to verify, so
+answers do not change ([Server options](server.md#server-options)). A checkpoint
+holding some of its tensors but not that one loads none; one holding it but
+not every tensor, in BF16 and the shapes its sizes give, is refused, the
+tensor named. A load that attaches it says so in its descriptor
+(`ModelDescriptor::targetDrafter`): a model whose draft is `absent()` then
+still drafts. The GGUF's `mtp-*.gguf` heads are not read ([GGUF
+targets](#gguf-targets)).
+
+Two keep-lists narrow a head to the rows of a file's tokens
+(`--mtp-keep-list`, `--output-keep-list`), gathered into its image as runs of
+source rows. The drafter's list is lossless: the target verifies every draft,
+and a token off the list is only never drafted. The output list is **lossy**:
+it narrows the target's own head, so a token off it is never written and
+answers can differ from the full model's; the server refuses one without its
+chat format's reasoning and tool-call tokens. Neither is a view of the head's
+rows, as a DFlash2 draft's vocabulary subsets are (`ops::DraftVocabulary`):
+a view takes whole tiles of 64 rows, and a list of scattered ids touches
+nearly every tile. The head images and the drafter's compute no K/V, so
+their plans mark them cache-free (`gguf::Image::cacheFree`) and every list,
+drafter precision and depth shares one persistent cache
+([Persistent cache](server.md#persistent-cache)).
 
 ## GGUF targets
 
@@ -892,7 +933,8 @@ implement, and Q2_0 keeps a Q2_0 token table the rotation cannot gather.
 
 ## Drafts
 
-Every model decodes with a DFlash2 draft. Each family names the repository
+Every model decodes with a DFlash2 draft, but Gemma 4's, which may run without
+one ([Gemma 4's checkpoints](#gemma-4s-checkpoints)). Each family names the repository
 of the DFlash2 checkpoint trained for it (`families.FAMILIES`), which holds
 it as the release publishes it: `config.json` and BF16 `model.safetensors`
 (or the shards its index names), and `mask_embedding.safetensors` when the
