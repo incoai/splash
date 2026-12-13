@@ -776,13 +776,14 @@ SERVE_OPTIONS = (
             default="original",
             help="how a GGUF's routed experts load (default: original): "
             "original loads them as their file stores them; q4k loads the "
-            "experts stored above Q4_K (Q5_K, Q6_K, Q8_0) as Q4_K, 0.84, 0.79 "
-            "and 0.61 of their bytes, for a little quality; q3k adds a "
+            "experts stored above Q4_K (Q5_K, Q6_K, Q8_0) as Q4_K, about "
+            "0.8, 0.7 and 0.6 of their bytes, for a little quality; q3k adds a "
             "down-only step: a routed down projection stored as Q4_K, Q5_K or "
             "Q6_K loads as Q3_K, while gate and up load as q4k's; IQ4_XS and "
             "Q4_K experts load as stored, and it composes with --weights",
         ),
         engine=EngineArgument("--expert-weights"),
+        needs="experts",
     ),
     ServeOption(
         "--kv-format",

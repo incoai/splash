@@ -111,8 +111,9 @@ struct NativeArguments final {
   // target's projection planes load as Q8_0, Q6_K, Q5_K, Q4_K, or as their
   // files store them (RuntimeResourcesConfig::weights).
   model::gguf::Float16Weights weights = model::gguf::Float16Weights::Published;
-  // --expert-weights original|q4k: whether a GGUF's routed experts stored
-  // above Q4_K load as Q4_K (RuntimeResourcesConfig::expertWeights).
+  // --expert-weights original|q4k|q3k: whether a GGUF's routed experts stored
+  // above Q4_K load as Q4_K, and its routed down projections past that
+  // (RuntimeResourcesConfig::expertWeights).
   model::gguf::ExpertWeights expertWeights = model::gguf::ExpertWeights::Published;
 };
 

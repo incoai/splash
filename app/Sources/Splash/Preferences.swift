@@ -488,7 +488,7 @@ extension LaunchOption {
             flag: "--max-concurrent-requests", title: "Max concurrent requests",
             help: "How many requests can run at once. Higher limits use more memory and can leave less room for context.",
             section: .main,
-            kind: .choice(standard: "4", choices: [1, 2, 3, 5, 6, 7, 8].map { (String($0), String($0)) }, custom: nil)),
+            kind: .choice(standard: "4", choices: [1, 2, 3, 5, 6, 7, 8].map { (String($0), String($0)) } + [("auto", "Auto")], custom: nil)),
         LaunchOption(
             flag: "--gpu-share", title: "Energy Mode",
             help: "Balanced and Power Saver use less GPU time to save power, but replies take longer. Changes apply immediately.",

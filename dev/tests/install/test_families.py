@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[3]
 UNUSABLE = {
     "Qwen3.8-27B": {
         "--expert-memory",
+        "--expert-weights",
         "--ple-memory",
         "--ple-file-cache",
         "--sparse-kv-memory",

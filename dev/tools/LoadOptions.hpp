@@ -62,9 +62,10 @@ struct StreamedSettings final {
 // SIZE as parseBytes reads it, without the fraction (7.5G) and the
 // spellings (7GB, 7g) splash serve also takes. Unlike splash serve, which loads a part whole
 // where SIZE holds all of it, any SIZE streams. The expert store is SIZE
-// from the load on, all of it its floor, as splash serve's is. --weights
-// original|auto loads the target's 16-bit projections as splash serve's does,
-// and --ple-file-cache on|off|auto reads a streamed table as its does.
+// from the load on, all of it its floor, as splash serve's is. --weights and
+// --expert-weights load the target's projections and routed experts as
+// splash serve's modes do, and --ple-file-cache on|off|auto reads a streamed
+// table as its does.
 // Throws std::invalid_argument for a value that is not a size, or of
 // --weights or --ple-file-cache, none of its values.
 [[nodiscard]] inline bool takeLoadOption(std::string_view option, std::string_view value,
@@ -126,7 +127,8 @@ struct StreamedSettings final {
       model::streamableWeights(root, descriptor,
                                {.streamExperts = options.expertMemoryBytes != 0,
                                 .streamTable = options.streamedTableBytes != 0,
-                                .weights = options.weights});
+                                .weights = options.weights,
+                                .expertWeights = options.expertWeights});
   return streamable.loadedBytes + std::min(options.expertMemoryBytes, streamable.expertBytes) +
          std::min(options.streamedTableBytes, streamable.tableBytes);
 }
