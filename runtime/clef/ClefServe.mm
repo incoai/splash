@@ -350,7 +350,6 @@ struct ClefEngine final {
     model::SparseRowStoreOptions tableOpts = model::streamedTableRows(layout);
     tableOpts.cacheBytes = options.pleMemoryBytes;
     tableOpts.readers = readers;
-    tableOpts.fileCache = false;
 
     model::ExpertStoreOptions expertOpts{};
     if (options.expertMemoryBytes > 0) {

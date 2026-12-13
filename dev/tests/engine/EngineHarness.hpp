@@ -46,6 +46,8 @@ struct HarnessOptions final {
   // The model's command limits (Executor::groupRows, passes, maximumLanes),
   // set before the engine reads them.
   std::function<void(Executor &)> shape;
+  std::optional<engine::CacheWindowPolicy> window;
+  std::shared_ptr<model::DiskBudget> writeBudget{};
 };
 
 class EngineHarness final {
@@ -64,7 +66,8 @@ public:
         governor(memoryGovernor(options_, memory, backend)), startup_(startScope(governor)),
         storage(options_.pages, options_.pageBytes, options_.extentPages),
         pool(memory ? storage.through(*memory, governor->allocationAdmission()) : storage, 0),
-        tier(kvTier(options_)), cache(pool, tier ? &*tier : nullptr, nullptr), model(),
+        tier(kvTier(options_)), cache(pool, tier ? &*tier : nullptr, options_.writeBudget, std::nullopt, options_.window),
+        model(),
         engine((options_.shape ? options_.shape(model) : void(), config(options_, governor)), cache, model, events) {
     guardReleases(storage, engine);
     // The accounts a start books (RuntimeResources::create).
@@ -79,6 +82,10 @@ public:
       tier->transferLimit = options_.tier->transferLimit;
       tier->bytesPerMillisecond = options_.tier->bytesPerMillisecond;
       tier->clock = clock;
+    }
+    if (options_.window) {
+      model.windowPages = options_.window->windowPages;
+      model.unitPages = options_.window->unitPages;
     }
     if (memory) {
       model.memory = &*memory;
@@ -204,7 +211,8 @@ private:
   static std::optional<TestKvTier> kvTier(const HarnessOptions &options) {
     if (!options.tier)
       return std::nullopt;
-    return std::optional<TestKvTier>(std::in_place, options.tier->persistent);
+    return std::optional<TestKvTier>(std::in_place, options.tier->persistent,
+                                     options.window ? 100ULL * options.window->unitPages : 0);
   }
   static engine::EngineConfig config(const HarnessOptions &options, std::optional<engine::MemoryGovernor> &governor) {
     engine::EngineConfig result = options.engine;

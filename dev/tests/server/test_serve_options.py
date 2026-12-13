@@ -183,7 +183,9 @@ OPTIONS = {
         ("0", "bad", "-2G", ".5G"),
     ),
     "--ple-file-cache": values(
-        "--ple-file-cache", {"off": "off", "on": "on"}, ("", "auto", "ON", "true")
+        "--ple-file-cache",
+        {"auto": "auto", "on": "on", "off": "off"},
+        ("", "AUTO", "ON", "true"),
     ),
     "--expert-memory": values(
         "--expert-memory",
@@ -281,6 +283,11 @@ OPTIONS = {
         {"0": 0.0, "0.25": 0.25, "2": 2.0},
         ("-0.5", "inf", "nan", "half"),
     ),
+    "--gpu-share": values(
+        "--gpu-share",
+        {"50": 50, "75": 75, "100": 100, "60": 60},
+        ("49", "10", "9", "101", "0", "60.5", "60%", "half", ""),
+    ),
     "--allowed-host": values(
         "--allowed-host", {"proxy.example": "proxy.example"}, (), repeatable=True
     ),
@@ -327,7 +334,21 @@ OPTIONS = {
     ),
     "--allow-idle-sleep": ([(["--allow-idle-sleep"], True)], []),
     "--no-webui": ([(["--no-webui"], True)], []),
-    "--strict-thinking": ([(["--strict-thinking"], True)], []),
+    # The flag alone is on; 1, true, 0 and false spell on and off, as
+    # SPLASH_STRICT_THINKING may.
+    "--strict-thinking": (
+        [
+            (["--strict-thinking=auto"], "auto"),
+            (["--strict-thinking=off"], "off"),
+            (["--strict-thinking", "off"], "off"),
+            (["--strict-thinking=0"], "off"),
+            (["--strict-thinking=False"], "off"),
+            (["--strict-thinking=1"], "on"),
+            (["--strict-thinking=true"], "on"),
+            (["--strict-thinking"], "on"),
+        ],
+        [["--strict-thinking=yes"], ["--strict-thinking="], ["--strict-thinking=2"]],
+    ),
 }
 
 
@@ -355,6 +376,7 @@ class ServeOptionsTests(unittest.TestCase):
             "SPLASH_DEFAULT_REASONING_EFFORT",
             "SPLASH_THINKING_TOKEN_BUDGET",
             "SPLASH_THINKING_END_TEXT",
+            "SPLASH_STRICT_THINKING",
         ):
             os.environ.pop(name, None)
 
@@ -429,6 +451,9 @@ class ServeOptionsTests(unittest.TestCase):
             ),
             ("SPLASH_THINKING_TOKEN_BUDGET", "4096", 4096, "--thinking-token-budget"),
             ("SPLASH_API_KEY", "environment-key", "environment-key", "--api-key"),
+            ("SPLASH_STRICT_THINKING", "0", "off", "--strict-thinking"),
+            ("SPLASH_STRICT_THINKING", "1", "on", "--strict-thinking"),
+            ("SPLASH_STRICT_THINKING", "auto", "auto", "--strict-thinking"),
         ):
             for parse, required in PARSERS:
                 with (
@@ -493,6 +518,34 @@ class ServeOptionsTests(unittest.TestCase):
         defaults = launcher.parse_args(LAUNCHER_ARGS)
         self.assertEqual(serve_options.serve_argv(defaults), [])
         self.assertEqual(serve_options.serve_environment(defaults), {})
+
+    def test_each_strict_thinking_mode_reaches_the_server(self):
+        # The flag alone, the app's --strict-thinking auto or on, and the
+        # environment's spellings; off, the default, travels as nothing.
+        for arguments, environment, argv, mode in (
+            ([], {}, [], "off"),
+            (["--strict-thinking"], {}, ["--strict-thinking=on"], "on"),
+            (["--strict-thinking", "auto"], {}, ["--strict-thinking=auto"], "auto"),
+            (
+                ["--strict-thinking", "auto"],
+                {"SPLASH_STRICT_THINKING": "1"},
+                ["--strict-thinking=auto"],
+                "auto",
+            ),
+            ([], {"SPLASH_STRICT_THINKING": "0"}, ["--strict-thinking=off"], "off"),
+            ([], {"SPLASH_STRICT_THINKING": "true"}, ["--strict-thinking=on"], "on"),
+        ):
+            with (
+                self.subTest(arguments=arguments, environment=environment),
+                mock.patch.dict(os.environ, environment),
+            ):
+                args = launcher.parse_args([*LAUNCHER_ARGS, *arguments])
+                self.assertEqual(serve_options.serve_argv(args), argv)
+                # The server inherits the launcher's environment.
+                served = api.parse_args([*SERVER_ARGS, *argv])
+                self.assertEqual(
+                    (args.strict_thinking, served.strict_thinking), (mode, mode)
+                )
 
     def forward_all_but(self, left_out):
         launched = [
@@ -604,22 +657,33 @@ class ServeOptionsTests(unittest.TestCase):
                     [args.binary, "serve-native", args.model_root, *arguments],
                 )
 
-    def test_a_hub_loop_adapter_serves_from_its_files_in_the_hub_cache(self):
-        names = [f"mlx/default_t2/{name}" for name in serve_options.LOOP_ADAPTER_FILES]
-        cached = Path("/cache/snapshots/abc")
-        with mock.patch("install.hub.Repository.resolve") as resolve:
-            resolve.return_value.download.return_value = {
-                name: cached / name for name in names
-            }
-            folder = api._loop_adapter_folder(
-                serve_options.HubLoopAdapter("owner/looped", "mlx/default_t2")
-            )
-        resolve.assert_called_once_with("owner/looped")
-        resolve.return_value.download.assert_called_once_with(names)
-        self.assertEqual(folder, cached / "mlx/default_t2")
-        # A local folder serves as it is.
-        self.assertEqual(api._loop_adapter_folder(LOOP_ADAPTER), LOOP_ADAPTER)
-        self.assertIsNone(api._loop_adapter_folder(None))
+    def test_a_relaunch_starts_with_the_gpu_share_set_last(self):
+        """A relaunch after POST /v1/gpu-share starts with the share it
+        set, whatever the start's --gpu-share; at 100 it passes none, as the
+        engine's own default."""
+        model = "community/custom-splash"
+        required = [str(api.ROOT / "install/models" / model), "--model", model]
+        args = api.parse_args([*required, "--gpu-share", "60"])
+        for share, passed in (
+            (None, ["--gpu-share", "60"]),
+            (75, ["--gpu-share", "75"]),
+            (100, []),
+        ):
+            with self.subTest(share=share):
+                self.assertEqual(
+                    api._native_command(args, args.model_root, 61433, share),
+                    [
+                        args.binary,
+                        "serve-native",
+                        args.model_root,
+                        "auto",
+                        "auto",
+                        *passed,
+                        "--relaunch-context",
+                        "61433",
+                    ],
+                )
+        self.assertEqual(args.gpu_share, 60)
 
     def test_a_relaunch_asks_for_the_first_context_as_relaunch_context(self):
         """A relaunch after --max-context asks for the first engine's context

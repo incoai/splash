@@ -278,10 +278,8 @@ void DFlashDraft::addContextKv(metal::CommandGraph &graph,
   }
 }
 
-void DFlashDraft::addDecode(metal::CommandGraph &graph, DFlashDecodeBuffers buffers,
-                            const DFlashDraftStep &step) const {
-  const std::span<const uint32_t> cacheLengths = step.cacheLengths;
-  const uint32_t lanes = static_cast<uint32_t>(cacheLengths.size());
+void DFlashDraft::addLayers(metal::CommandGraph &graph, const DFlashDecodeBuffers &buffers, uint32_t lanes,
+                            const metal::MetalBuffer &lengths) const {
   if (!lanes || lanes > ExecutionLimits::maximumBatchWidth ||
       buffers.persistentKeys.size() != weights_.layout.layers ||
       buffers.persistentValues.size() != weights_.layout.layers) {
@@ -319,12 +317,10 @@ void DFlashDraft::addDecode(metal::CommandGraph &graph, DFlashDecodeBuffers buff
          weights.keyNorm, buffers.ropeCos, buffers.ropeSin, buffers.queryKeys,
          buffers.queryValues},
         attentionPlan);
-    ops::DraftAttention::addDecode(
-        graph,
-        {buffers.attention, buffers.persistentKeys[layer],
-         buffers.persistentValues[layer], buffers.queryKeys,
-         buffers.queryValues},
-        cacheLengths, attentionPlan);
+    const ops::DraftDecodeAttentionBuffers attention{buffers.attention, buffers.persistentKeys[layer],
+                                                     buffers.persistentValues[layer], buffers.queryKeys,
+                                                     buffers.queryValues};
+    ops::DraftAttention::addDecode(graph, attention, lengths, attentionPlan);
     linear.add(graph, {.input = buffers.attention, .output = buffers.projected, .scratch = scratch},
                weights.outputProjection, linear.plan(weights.outputProjection, rows));
     ops::DraftAttention::addConvolution(
@@ -359,7 +355,14 @@ void DFlashDraft::addDecode(metal::CommandGraph &graph, DFlashDecodeBuffers buff
          buffers.residual, buffers.hidden[next]},
         attentionPlan, ops::DraftConvolutionStage::Residual);
   }
+}
 
+void DFlashDraft::addHead(metal::CommandGraph &graph, const DFlashDecodeBuffers &buffers,
+                          const DFlashDraftStep &step) const {
+  const DFlashDraftLayout &layout = weights_.layout;
+  const uint32_t rows = static_cast<uint32_t>(step.cacheLengths.size()) * ExecutionLimits::draftQueryRows;
+  const ops::Linear &linear = operators_.draftLinear();
+  const ops::LinearScratch &scratch = buffers.linearScratch;
   // The final norm feeds the shared vocabulary head and then the selector;
   // the selector reuses whatever table the head leaves when the layouts match.
   // The head is the target's weights, so it runs on the target's plans of a

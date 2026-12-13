@@ -69,7 +69,8 @@ void validate(const BlockMoeWeights &weights, MoeShape shape) {
     throw std::invalid_argument("MoE expert chunks were checked for another block");
 }
 
-MoeWorkspace workspaceFor(MoeShape shape, uint32_t rows, uint32_t tileRows, bool int8Passes, bool narrow) {
+MoeWorkspace workspaceFor(MoeShape shape, uint32_t rows, uint32_t tileRows, bool int8Passes, bool narrow,
+                          bool chained) {
   if (!shape.valid())
     throw std::invalid_argument("invalid MoE workspace shape");
   const uint64_t routes = uint64_t{rows} * shape.routesPerToken();
@@ -88,8 +89,11 @@ MoeWorkspace workspaceFor(MoeShape shape, uint32_t rows, uint32_t tileRows, bool
   // larger of it and the intermediate size, the gate/up input's then down's.
   // The int8 tile reads a tile's live rows alone, so neither holds a row more.
   const uint32_t widest = std::max(shape.hiddenSize, shape.expertIntermediateSize);
+  // Chained passes' counters follow the tile count (MoeTileCount).
+  const uint64_t counters =
+      chained ? uint64_t{tiles} * moe_chained_tile_words(shape.hiddenSize / GGUF_TILE_COLUMNS) * sizeof(uint32_t) : 0;
   return {routes * sizeof(uint32_t), routes * sizeof(float),
-          uint64_t{tiles} * sizeof(MoeTileDescriptor), sizeof(MoeTileCount),
+          uint64_t{tiles} * sizeof(MoeTileDescriptor), sizeof(MoeTileCount) + counters,
           routes * sizeof(uint32_t), routes * sizeof(uint32_t), uint64_t{shape.experts} * sizeof(uint32_t),
           std::max(groupedBytes, scoreBytes),
           matmulRows * shape.expertIntermediateSize * sizeof(uint16_t),
@@ -136,7 +140,10 @@ std::array<uint32_t, Count> passFormats(std::array<uint32_t, Count> formats) {
 // gather writes into groupedInput or, a narrow step's (MoePlan::narrow), from
 // its input rows in place through the grouped routes (MoeGgufGateUpParams),
 // then down to expertOutput (moe_expert_gguf_m<rows>_down), each times its
-// experts' scales (BlockMoeWeights::expertScales).
+// experts' scales (BlockMoeWeights::expertScales). A plan's chained passes
+// (MoeConfig::chainedPasses) over all tiles run both in one dispatch
+// (moe_expert_gguf_m<rows>_chained), which writes the same intermediate and
+// outputs.
 void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const BlockMoeWeights &weights,
                 const metal::MetalBuffer &slots, const MoePlan &plan, const MoeGroupParams &group, uint32_t range) {
   const MoeScratch &scratch = buffers.scratch;
@@ -173,25 +180,51 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
   // One pair table where gate and up share their formats, one each otherwise.
   const bool mixed = gate.routed.formatId != up.routed.formatId || gate.shared.formatId != up.shared.formatId;
   const std::string activation(compiledRouting(shape).activationSuffix);
+  const MoeGgufGateUpParams gateUpParams{hidden, intermediate, shape.experts, gate.routed.formatId,
+                                         gate.shared.formatId, up.routed.formatId, up.shared.formatId,
+                                         floorSlots, chunkSlots, range, plan.narrow() ? plan.rows() : 0,
+                                         shape.routesPerToken()};
+  const MoeGgufExpertParams downParams{intermediate, hidden, shape.experts, down.routed.formatId,
+                                       down.shared.formatId, floorSlots, chunkSlots, range};
+  const std::array<uint32_t, 4> gateUpFormats =
+      passFormats<4>({gate.routed.formatId, gate.shared.formatId, up.routed.formatId, up.shared.formatId});
+  const std::array<uint32_t, 2> downFormats = passFormats<2>({down.routed.formatId, down.shared.formatId});
+  // The chained passes: their grid the gate/up and down column tiles of every live tile, their counters past the
+  // tile count, which the grouping zeroed where it chains (groupParams), their formats the gate/up pass's then the
+  // down pass's.
+  if (group.chained && range == MOE_TILES_ALL) {
+    std::array<uint32_t, 6> formats{};
+    std::copy(gateUpFormats.begin(), gateUpFormats.end(), formats.begin());
+    std::copy(downFormats.begin(), downFormats.end(), formats.begin() + 4);
+    graph.add(kernel(gateUpPartitions) + (mixed ? "_chained_mixed" : "_chained") + slices + activation,
+              {plan.narrow() ? buffers.input : scratch.groupedInput, scratch.tileDescriptors, scratch.tileCount,
+               gate.shared.plane0, gate.shared.plane1Slot(), gate.shared.meta,
+               up.shared.plane0, up.shared.plane1Slot(), up.shared.meta,
+               scratch.expertIntermediate, slots, weights.expertScales, scratch.groupedRoutes,
+               down.shared.plane0, down.shared.plane1Slot(), down.shared.meta, scratch.expertOutput},
+              MoeGgufChainedParams{gateUpParams, downParams, MOE_CHAINED_POLLS},
+              {(group.gate_up_columns + group.down_columns) * tiles, 1, 1},
+              metal::IndirectGrid{scratch.tileCount, offsetof(MoeTileCount, chained_grid)},
+              {GGUF_STAGED_THREADS * gateUpPartitions, 1, 1});
+    graph.specialize(formats);
+    graph.addresses(weights.chunks.planes());
+    return;
+  }
   graph.add(kernel(gateUpPartitions) + (mixed ? "_gate_up_mixed" : "_gate_up") + slices + activation,
             {plan.narrow() ? buffers.input : scratch.groupedInput, scratch.tileDescriptors, scratch.tileCount,
              gate.shared.plane0, gate.shared.plane1Slot(), gate.shared.meta,
              up.shared.plane0, up.shared.plane1Slot(), up.shared.meta,
              scratch.expertIntermediate, slots, weights.expertScales, scratch.groupedRoutes},
-            MoeGgufGateUpParams{hidden, intermediate, shape.experts, gate.routed.formatId, gate.shared.formatId,
-                                up.routed.formatId, up.shared.formatId, floorSlots, chunkSlots, range,
-                                plan.narrow() ? plan.rows() : 0, shape.routesPerToken()},
-            {group.gate_up_columns, tiles, 1}, gateUpGrid, {GGUF_STAGED_THREADS * gateUpPartitions, 1, 1});
-  graph.specialize(passFormats<4>({gate.routed.formatId, gate.shared.formatId, up.routed.formatId, up.shared.formatId}));
+            gateUpParams, {group.gate_up_columns, tiles, 1}, gateUpGrid,
+            {GGUF_STAGED_THREADS * gateUpPartitions, 1, 1});
+  graph.specialize(gateUpFormats);
   graph.addresses(weights.chunks.planes());
   // Down, projection 2 of the routed experts, which it reaches in the chunks.
   graph.add(kernel(downPartitions) + "_down" + slices,
             {scratch.expertIntermediate, scratch.tileDescriptors, scratch.tileCount, down.shared.plane0,
              down.shared.plane1Slot(), down.shared.meta, scratch.expertOutput, slots, weights.expertScales},
-            MoeGgufExpertParams{intermediate, hidden, shape.experts, down.routed.formatId, down.shared.formatId,
-                                floorSlots, chunkSlots, range},
-            {group.down_columns, tiles, 1}, downGrid, {GGUF_STAGED_THREADS * downPartitions, 1, 1});
-  graph.specialize(passFormats<2>({down.routed.formatId, down.shared.formatId}));
+            downParams, {group.down_columns, tiles, 1}, downGrid, {GGUF_STAGED_THREADS * downPartitions, 1, 1});
+  graph.specialize(downFormats);
   graph.addresses(weights.chunks.planes());
 }
 
@@ -214,7 +247,15 @@ MoePlan::MoePlan(MoeShape shape, uint32_t rows, MoeConfig config)
   // A narrow step's in-place matmul is compiled for MOE_NARROW_ROWS rows.
   if (config.narrowRows > MOE_NARROW_ROWS)
     throw std::invalid_argument("invalid MoE narrow rows: past the in-place matmul's");
-  workspace_ = workspaceFor(shape, rows, tileRows(), config.int8Passes, narrow());
+  // The chained passes are compiled for the decode tiles (moe_gguf.metal): 8 rows in one or two K partitions,
+  // both passes alike, 16 and 32 in one.
+  if (config.chainedPasses &&
+      (config.int8Passes || config.gateUpPartitions != config.downPartitions ||
+       (config.expertTile != MoeExpertTile::M8 && config.expertTile != MoeExpertTile::M16 &&
+        config.expertTile != MoeExpertTile::M32) ||
+       shape.hiddenSize / GGUF_TILE_COLUMNS > MOE_CHAINED_MAX_DOWN_COLUMNS))
+    throw std::invalid_argument("invalid MoE chained passes: no kernel of the plan's tiles and partitions");
+  workspace_ = workspaceFor(shape, rows, tileRows(), config.int8Passes, narrow(), config.chainedPasses);
   maximumTiles_ = moeMaximumTiles(rows, shape, tileRows());
 }
 
@@ -232,7 +273,9 @@ MoeGroupParams groupParams(const MoePlan &plan, const BlockMoeWeights &weights) 
           shape.expertIntermediateSize / GGUF_STAGED_COLUMNS,
           shape.hiddenSize / GGUF_TILE_COLUMNS,
           weights.stream != nullptr,
-          0};
+          0,
+          // A streamed block's passes run around its load, apart (MoE::addRouted).
+          plan.configuration().chainedPasses && !weights.stream};
 }
 
 // The grouped rows' inputs, which the gate/up pass reads but a narrow step's,
@@ -291,10 +334,12 @@ void addInt8Experts(metal::CommandGraph &graph, const MoeBuffers &buffers, const
   pass("down", weights.down, intermediate, hidden, scratch.expertOutput);
 }
 
+} // namespace
+
 // The combine, or with `convolution` the combine running a verify step's
 // convolution of its rows (MoeCombineConvolution).
-void addCombine(metal::CommandGraph &graph, const MoeBuffers &buffers, const MoePlan &plan,
-                const MoeCombineConvolution *convolution) {
+void MoE::addCombine(metal::CommandGraph &graph, const MoeBuffers &buffers, const MoePlan &plan,
+                     const MoeCombineConvolution *convolution) {
   const MoeShape shape = plan.shape();
   const MoeScratch &scratch = buffers.scratch;
   const MoeCombineParams params{plan.rows(), shape.hiddenSize, shape.routesPerToken()};
@@ -304,9 +349,9 @@ void addCombine(metal::CommandGraph &graph, const MoeBuffers &buffers, const Moe
         *convolution);
     return;
   }
-  // From 64 rows (a prefill chunk) one simdgroup per 256 values of a row
-  // reads 16 bytes a thread and keeps every core busy; a decode step's 8 to
-  // 32 rows leave too few simdgroups, and moe_combine stays faster there.
+  // From 64 rows (a prefill chunk, or a decode step of four lanes' 16-row
+  // blocks) one simdgroup per 256 values of a row reads 16 bytes a thread and
+  // keeps every core busy; fewer rows leave too few, and moe_combine is faster.
   if (shape.hiddenSize % 256 == 0 && plan.rows() >= 64) {
     graph.add("moe_combine_vec",
               {scratch.expertOutput, scratch.routeRows, scratch.routingWeights,
@@ -319,8 +364,6 @@ void addCombine(metal::CommandGraph &graph, const MoeBuffers &buffers, const Moe
              buffers.residual, buffers.output},
             params, {plan.rows(), shape.hiddenSize / 256, 1});
 }
-
-} // namespace
 
 void MoE::addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers, const BlockMoeWeights &weights,
                      const MoePlan &plan) {
@@ -371,10 +414,9 @@ void MoE::addResident(metal::CommandGraph &graph, const MoeBuffers &buffers,
 
 // A streamed block's passes over the experts its load brought, on the load
 // slot table, after addResident's beside the load; a resident block's gather
-// and passes over every expert. Then the combine.
-void MoE::addRouted(metal::CommandGraph &graph, const MoeBuffers &buffers,
-                    const BlockMoeWeights &weights, const MoePlan &plan,
-                    const MoeCombineConvolution *convolution) {
+// and passes over every expert.
+void MoE::addExpertOutputs(metal::CommandGraph &graph, const MoeBuffers &buffers,
+                           const BlockMoeWeights &weights, const MoePlan &plan) {
   const MoeGroupParams group = groupParams(plan, weights);
   if (weights.stream) {
     addExperts(graph, buffers, weights, weights.loadSlotTable, plan, group, MOE_TILES_LOADED);
@@ -384,6 +426,12 @@ void MoE::addRouted(metal::CommandGraph &graph, const MoeBuffers &buffers,
     addGather(graph, buffers, plan);
     addExperts(graph, buffers, weights, weights.slotTable, plan, group, MOE_TILES_ALL);
   }
+}
+
+void MoE::addRouted(metal::CommandGraph &graph, const MoeBuffers &buffers,
+                    const BlockMoeWeights &weights, const MoePlan &plan,
+                    const MoeCombineConvolution *convolution) {
+  addExpertOutputs(graph, buffers, weights, plan);
   addCombine(graph, buffers, plan, convolution);
 }
 

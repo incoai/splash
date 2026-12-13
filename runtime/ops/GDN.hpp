@@ -181,11 +181,18 @@ public:
   // Also writes the out-projection's `input` table into
   // buffers.linearScratch when it is not Plain, the table rows of the step's
   // rows, and throws when the scratch cannot hold it.
+  // Each threadgroup, a value head of a lane, runs `simdgroups` simdgroups:
+  // 8, or 16 (decodeSimdgroups), the same bits.
   static PreparedInput addDecode(metal::CommandGraph &graph, GdnDecodeBuffers buffers,
                                  GdnShape shape, uint32_t layer,
                                  GdnStateStrides state,
                                  GdnHeadOrder order,
-                                 LinearInput input);
+                                 LinearInput input, uint32_t simdgroups = 8);
+  // The simdgroups of a decode step's threadgroups over `lanes` lanes on
+  // `cores` GPU cores: `ownCoreSimdgroups` (KernelCalibration::gdn) where the
+  // step's threadgroups are no more than the cores, else 8.
+  [[nodiscard]] static uint32_t decodeSimdgroups(const GdnShape &shape, uint32_t lanes, uint32_t cores,
+                                                 uint32_t ownCoreSimdgroups) noexcept;
   // The state after the first `rows` rows of the path a lane retained of a
   // decode step's rows, in each of `layers` layers, as a cached state stores
   // it in buffers.fold: those rows folded into the state before them, the
