@@ -179,11 +179,17 @@ ops::PreparedInput Qwen4ExpTarget::addMix(PrefillStep &step, const Qwen4HyperWei
   // step of its own took 1.0 us a mix at 16 rows on a 16-core M5 Pro, its
   // dispatch. Else it runs apart, into the up projection's table where that
   // reads one.
-  const ops::LinearPlan downPlan = linear.plan(hyper.down, step.rows), upPlan = linear.plan(hyper.up, step.rows);
+  // A final mix on the last row still uses its full chunk's projection
+  // configuration, just as the attention output projection does.
+  const uint32_t chunk = step.readRows.empty() ? step.rows : step.sequences.front().rows;
+  const auto plan = [&](const ops::Projection &p, ops::LinearEpilogue epilogue = ops::LinearEpilogue::None) {
+    return linear.plan(p, step.rows, epilogue, nullptr, chunk);
+  };
+  const ops::LinearPlan downPlan = plan(hyper.down), upPlan = plan(hyper.up);
   const bool lowInDown =
       upPlan.input() == ops::LinearInput::Plain && ops::Linear::takesHyperLow(downPlan, hyper.down);
   linear.add(step.graph, {.input = h.normalized, .output = h.low, .scratch = scratch}, hyper.down,
-             lowInDown ? linear.plan(hyper.down, step.rows, ops::LinearEpilogue::HyperLow) : downPlan);
+             lowInDown ? plan(hyper.down, ops::LinearEpilogue::HyperLow) : downPlan);
   ops::PreparedInput prepared =
       lowInDown ? ops::PreparedInput{}
                 : ops::HyperConnection::addLow(step.graph, h.low, hs, step.rows, scratch, upPlan.input());
@@ -192,7 +198,7 @@ ops::PreparedInput Qwen4ExpTarget::addMix(PrefillStep &step, const Qwen4HyperWei
     linear.add(step.graph,
                {.input = h.low, .output = std::move(output), .residual = h.normalized, .scratch = scratch,
                 .prepared = std::move(prepared)},
-               hyper.up, linear.plan(hyper.up, step.rows, ops::LinearEpilogue::HyperMix));
+               hyper.up, plan(hyper.up, ops::LinearEpilogue::HyperMix));
     return {};
   }
   linear.add(step.graph, {.input = h.low, .output = h.gate, .scratch = scratch, .prepared = std::move(prepared)},
@@ -230,6 +236,9 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
     return rowsOf<uint16_t>(buffer, begin, count, width);
   };
   const Qwen4ExpLayerWeights &layer = *applications_[index];
+  // A single sequence can address the final row of both hyper-connection
+  // buffers in place. Packed sequences still need their separate rows.
+  if (step.sequences.size() == 1) planOutputRows(step, index);
   addLoop(step, index);
   if (layer.ple) {
     const Qwen4PleWeights &ple = *layer.ple;
@@ -280,6 +289,13 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
                           step.decode ? addDecodeQsa(step, *layer.indexer) : addPrefillQsa(step, *layer.indexer));
       },
       layer.mixer);
+  // The final attention wrote its last branch at row zero. Pair it
+  // with the same row of the residual streams and injection weights.
+  if (!step.readRows.empty()) {
+    step.scratch.streams = f32Rows(h.streams, step.readRows.front(), 1, geometry_.streamWidth());
+    step.scratch.weights = f32Rows(h.weights, step.readRows.front(), 1, geometry_.hyperConnections);
+    step.rows = 1;
+  }
   addMix(step, layer.ffnHyper, b.normalized, true);
   ops::MoE::addRouting(step.graph, step.ffn, layer.ffn, *step.moe);
 }
@@ -384,7 +400,10 @@ metal::MetalBuffer Qwen4ExpTarget::addPrefillEnd(PrefillStep &step) const {
             addMix(step, weights_.finalHyper, d->finalHidden, combines, head));
     return d->finalHidden;
   }
-  addMix(step, weights_.finalHyper, step.buffers.hidden[1], combines);
+  auto output = step.buffers.hidden[1];
+  if (!step.readRows.empty())
+    output = rowsOf<uint16_t>(output, step.readRows.front(), 1, geometry_.hiddenSize);
+  addMix(step, weights_.finalHyper, output, combines);
   return step.buffers.hidden[1];
 }
 
@@ -449,15 +468,24 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addPrefillQsa(PrefillStep &ste
       ops::BlockIndexer::addPending(step.graph, keys, pending, steps_.qsaPending(capture.auxiliary, layer),
                                     rows.firstPosition, capture.row);
     if (!ops::BlockIndexer::sparse(rows.firstPosition, sequence.rows, topBlocks)) continue;
-    ops::BlockIndexer::addSelect(step.graph, u16Rows(h.qsaQueries, sequence, queryWidth), h.qsaScores, h.scoreRows,
-                                 rowsOf<uint32_t>(h.qsaMask, sequence.rowBegin, sequence.rows, h.maskWords), rows);
+    // The full sequence contributed its keys above. Score only the tiles
+    // attention reads, leaving masks at their original packed row offsets.
+    const auto &planned = step.attention->sequences()[index];
+    const uint32_t skip = step.readRows.empty() ? 0 : planned.lastTileBegin();
+    const uint32_t begin = sequence.rowBegin + skip, count = sequence.rows - skip;
+    ops::IndexerSequence selected = rows;
+    selected.firstPosition += skip;
+    selected.rows = count;
+    ops::BlockIndexer::addSelect(step.graph, rowsOf<uint16_t>(h.qsaQueries, begin, count, queryWidth), h.qsaScores,
+                                 h.scoreRows, rowsOf<uint32_t>(h.qsaMask, begin, count, h.maskWords), selected);
     blocks[index] = {h.qsaLists, h.qsaListCounts, h.listStride, lists};
     sparseRows.push_back({static_cast<uint32_t>(index), sequence.rows, rows.firstPosition, lists});
-    lists += step.attention->sequences()[index].tiles();
+    lists += planned.tiles();
   }
   if (!sparseRows.empty())
     ops::PagedAttention::addBlockLists(step.graph, h.qsaMask, h.maskWords, sparseRows, {b.laneRows, step.rows},
-                                       {h.qsaLists, h.qsaListCounts, h.listStride, 0});
+                                       {h.qsaLists, h.qsaListCounts, h.listStride, 0},
+                                       step.readRows.empty() ? ops::AttentionOutput::Every : ops::AttentionOutput::Last);
   return blocks;
 }
 

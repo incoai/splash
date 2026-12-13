@@ -2003,6 +2003,28 @@ void blockListsMatchMasks(metal::MetalBackend &backend) {
                             listed + uint64_t{first + lists + 1} * c.stride,
                             [](uint32_t entry) { return entry == ~0U; }),
             "block lists were written past the dispatch's lists");
+    // A final prefill layer reads only each sequence's last tile. It must
+    // use exactly that list and leave all other tiles untouched.
+    const auto tails = buffer(listBuffer.sizeBytes()), tailCounts = buffer(counts.sizeBytes());
+    std::memset(tails.contents(), 0xff, tails.sizeBytes());
+    std::memset(tailCounts.contents(), 0xff, tailCounts.sizeBytes());
+    metal::CommandGraph last;
+    ops::PagedAttention::addBlockLists(last, mask, words, sequences, command, {tails, tailCounts, c.stride, first},
+                                       ops::AttentionOutput::Last);
+    static_cast<void>(backend.submitCommandAsync(last.dispatches()).wait());
+    for (const auto &sequence : sequences) {
+      const uint32_t end = first + sequence.list + kv::attentionTiles(sequence.rows);
+      for (uint32_t t = first + sequence.list; t < end; ++t) {
+        const auto *tile = static_cast<const uint32_t *>(tails.contents()) + uint64_t{t} * c.stride;
+        const uint32_t count = static_cast<const uint32_t *>(tailCounts.contents())[t];
+        if (t + 1 == end)
+          require(count == listCounts[t] && std::equal(tile, tile + c.stride, listed + uint64_t{t} * c.stride),
+                  "last tile differs from the full block list");
+        else
+          require(count == ~0U && std::all_of(tile, tile + c.stride, [](uint32_t x) { return x == ~0U; }),
+                  "a last-tile dispatch wrote an earlier tile");
+      }
+    }
     test::requireExtent(backend, mask, uint64_t{maskRows} * words * 4, 4, "attention block mask",
                         [&](metal::CommandGraph &encoded, const metal::MetalBuffer &view) {
                           ops::PagedAttention::addBlockLists(encoded, view, words, sequences, command, blocks);

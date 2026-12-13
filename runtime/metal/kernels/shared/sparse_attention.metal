@@ -40,7 +40,8 @@ kernel void attention_block_lists(device const uint *mask [[buffer(0)]],
   const SplashLaneRows entry = layout[s.sequence];
   const uint sequence_rows =
       entry.rows <= s.row_bound && ulong(entry.first) + entry.rows <= p.rows ? entry.rows : 0;
-  const uint tile = group.x, first_row = tile * p.tile_rows;
+  const uint tile = p.last_tiles ? (s.row_bound - 1) / p.tile_rows : group.x;
+  const uint first_row = tile * p.tile_rows;
   if (first_row >= sequence_rows) {
     // A tile of its bound past its rows (a decode lane of fewer rows than
     // the step's lane cap) has an empty list, which the spilled K/V's

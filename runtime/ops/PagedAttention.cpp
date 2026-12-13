@@ -528,7 +528,7 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
 
 void PagedAttention::addBlockLists(metal::CommandGraph &graph, const metal::MetalBuffer &mask, uint32_t maskWords,
                                    std::span<const BlockListRows> sequences, const AttentionRows &rows,
-                                   const AttentionBlocks &blocks) {
+                                   const AttentionBlocks &blocks, AttentionOutput output) {
   // The sparse kernels read a list's rows as an attention tile's, each a bit
   // of an entry.
   constexpr uint32_t tileRows = kv::kAttentionTileRows;
@@ -538,7 +538,8 @@ void PagedAttention::addBlockLists(metal::CommandGraph &graph, const metal::Meta
     throw std::invalid_argument("invalid attention block lists");
   SplashAttentionBlockListParams params{
       .tile_rows = tileRows, .mask_words = maskWords, .stride = blocks.stride,
-      .sequences = static_cast<uint32_t>(sequences.size()), .rows = rows.rows, .sequence = {}};
+      .sequences = static_cast<uint32_t>(sequences.size()), .rows = rows.rows,
+      .last_tiles = output == AttentionOutput::Last ? 1U : 0U, .sequence = {}};
   uint64_t lists = 0;
   uint32_t tiles = 0, entries = 0;
   for (size_t index = 0; index < sequences.size(); ++index) {
@@ -561,7 +562,7 @@ void PagedAttention::addBlockLists(metal::CommandGraph &graph, const metal::Meta
   requireBytes(blocks.lists, lists * blocks.stride * sizeof(uint32_t), "attention block lists");
   requireBytes(blocks.counts, lists * sizeof(uint32_t), "attention block list counts");
   graph.add("attention_block_lists", {mask, blocks.lists, blocks.counts, rows.layout}, params,
-            {tiles, sequences.size(), 1}, {SPLASH_ATTENTION_BLOCK_LIST_THREADS, 1, 1});
+            {params.last_tiles ? 1U : tiles, sequences.size(), 1}, {SPLASH_ATTENTION_BLOCK_LIST_THREADS, 1, 1});
 }
 
 void PagedAttention::addPathCommit(metal::CommandGraph &graph, kv::Layout layout, uint32_t regions, uint32_t extentPages,

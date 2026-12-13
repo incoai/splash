@@ -95,7 +95,8 @@ static_assert(SPLASH_TARGET_KV_BLOCK_TOKENS / SPLASH_ATTENTION_BLOCK_TOKENS ==
 // block masks are the masks' rows of its packed rows, `mask_words` words
 // each, the first at position `first_position`, its last tile holding the
 // rest; its tile t's entries go to list `list` + t, `stride` entries each,
-// and a tile of its bound past its rows lists nothing. A threadgroup of
+// and a tile of its bound past its rows lists nothing. With last_tiles, only
+// the last tile of each bound is dispatched at its usual offset. A group of
 // SPLASH_ATTENTION_BLOCK_LIST_THREADS threads lists one tile.
 #define SPLASH_ATTENTION_BLOCK_LIST_THREADS 256u
 struct SplashAttentionBlockListSequence {
@@ -111,10 +112,11 @@ struct SplashAttentionBlockListParams {
   uint32_t stride;
   uint32_t sequences;
   uint32_t rows;
+  uint32_t last_tiles;
   SplashAttentionBlockListSequence sequence[SPLASH_MAXIMUM_BATCH_WIDTH];
 };
 
-static_assert(sizeof(SplashAttentionBlockListParams) == 20 + 16 * SPLASH_MAXIMUM_BATCH_WIDTH,
+static_assert(sizeof(SplashAttentionBlockListParams) == 24 + 16 * SPLASH_MAXIMUM_BATCH_WIDTH,
               "Block list parameters are the same size on both sides");
 
 // One sequence of an attention layer's dispatches (ops::PagedAttention): at
