@@ -365,6 +365,8 @@ class ArchitectureTests(unittest.TestCase):
     def test_layers_depend_only_on_the_layers_below(self):
         allowed = (
             ("runtime/main.mm", "engine/Bootstrap.hpp"),
+            ("runtime/main.mm", "clef/ClefServe.hpp"),
+            ("runtime/clef/ClefServe.mm", "model/Qwen4Exp.hpp"),
             ("runtime/main.mm", "engine/FdTransport.hpp"),
             ("runtime/engine/Bootstrap.mm", "model/QwenTarget.hpp"),
             ("runtime/engine/RuntimeResources.mm", "ops/ExecutionPlans.hpp"),
@@ -384,6 +386,7 @@ class ArchitectureTests(unittest.TestCase):
         )
         forbidden = (
             ("runtime/main.mm", "model/QwenTarget.hpp", "startup", "model"),
+            ("runtime/clef/ClefServe.mm", "engine/Engine.hpp", "clef", "engine"),
             ("runtime/engine/Scheduler.cpp", "model/QwenTarget.hpp", "engine", "model"),
             ("runtime/engine/Status.cpp", "model/QwenTarget.hpp", "engine", "model"),
             ("runtime/engine/Scheduler.cpp", "ops/GDN.hpp", "engine", "ops"),

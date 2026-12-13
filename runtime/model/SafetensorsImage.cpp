@@ -153,6 +153,40 @@ public:
       image_.expertRepack(std::move(repack));
       return;
     }
+    if ((projection == "gate_proj" || projection == "up_proj") && checkpoint_.find(mlp + "experts.gate_up_proj")) {
+      const std::string name = mlp + "experts.gate_up_proj";
+      const SourceTensor &fused = require(name, {"BF16", "F16"}, {count, 2 * rows, columns});
+      const uint32_t float16Type = fused.dtype == "BF16" ? ggml::kBF16 : ggml::kF16;
+      const uint64_t storedRowBytes = columns * 2;
+      const TensorRows whole =
+          gguf::float16Planes(this->rows(name, fused, float16Type, count * 2 * rows, storedRowBytes), columns, true,
+                              options_);
+      requireWholeBlocks(name, gguf_format_of(whole.type), columns);
+      const uint64_t halfRows = projection == "up_proj" ? rows : 0;
+      Repack repack = image_.expertPlanes(gguf_format_of(whole.type), count * rows, columns, name);
+      repack.sources.reserve(count);
+      for (uint64_t e = 0; e < count; ++e) {
+        TensorRows slice = whole;
+        slice.offset = fused.offset + (e * 2 * rows + halfRows) * storedRowBytes;
+        slice.rows = rows;
+        repack.sources.push_back(std::move(slice));
+      }
+      image_.expertRepack(std::move(repack));
+      return;
+    }
+    if (projection == "down_proj" && checkpoint_.find(mlp + "experts.down_proj")) {
+      const std::string name = mlp + "experts.down_proj";
+      const SourceTensor &stacked = require(name, {"BF16", "F16"}, {count, rows, columns});
+      const uint32_t float16Type = stacked.dtype == "BF16" ? ggml::kBF16 : ggml::kF16;
+      const TensorRows source =
+          gguf::float16Planes(this->rows(name, stacked, float16Type, count * rows, columns * 2), columns, true,
+                              options_);
+      requireWholeBlocks(name, gguf_format_of(source.type), columns);
+      Repack repack = image_.expertPlanes(gguf_format_of(source.type), count * rows, columns, name);
+      repack.sources.push_back(source);
+      image_.expertRepack(std::move(repack));
+      return;
+    }
     std::vector<TensorRows> sources;
     for (uint64_t e = 0; e < count; ++e) {
       sources.push_back(
@@ -272,6 +306,7 @@ public:
       const SourceTensor &codes = checkpoint_.require(module + ".weight");
       if (codes.shape.empty()) throw WeightStoreError("source tensor type or shape does not match: " + module);
       parts.push_back(codes.dtype == "F8_E4M3" ? scaledFloat8Rows(module, codes.shape.front(), columns, scale)
+                      : codes.dtype == "BF16"  ? bfloat16TableRows(module, codes.shape.front(), columns)
                                                : requireQuantized(module, codes.shape.front(), columns));
       if (parts.back().type != parts.front().type)
         throw WeightStoreError(module + " is in another format than the table's first module");
@@ -306,6 +341,15 @@ public:
       result.scale = {g.file, g.offset, g.bytes, rows, g.dtype == "BF16", false};
     }
     return result;
+  }
+
+  // A table module's unquantized BF16 values [rows, columns] in BF16's form of
+  // 64-element blocks, read directly from the checkpoint's shards.
+  TensorRows bfloat16TableRows(const std::string &module, uint64_t rows, uint64_t columns) const {
+    const SourceTensor &values = require(module + ".weight", {"BF16"}, {rows, columns});
+    requireWholeBlocks(module, GGUF_FMT_BF1664, columns);
+    const QuantFormat &format = kQuantFormats[GGUF_FMT_BF1664];
+    return this->rows(module, values, format.ggml_type, rows, ggufRowBytes(format, columns));
   }
 
   // A scale a checkpoint states for every value of a table of quantized

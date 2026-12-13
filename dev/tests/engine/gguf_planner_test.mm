@@ -2425,6 +2425,162 @@ void checkQwen4Transformers(const std::filesystem::path &directory) {
   }
 }
 
+// Unquantized BF16 transformers Qwen4 checkpoints (such as Cloudflare/clef-2)
+// store routed experts as fused 3D tensors experts.gate_up_proj and
+// experts.down_proj and the PLE table as unquantized BF16 shards without a
+// weight_scale. Under --weights original every expert half and table shard
+// keeps its exact BF16 rows, loaded or streamed.
+void checkQwen4TransformersBfloat16(const std::filesystem::path &directory) {
+  model::QwenTargetDimensions g = qwen4ExpGeometry();
+  g.ffnKind = model::QwenFfnKind::SparseMoe;
+  g.experts = 4;
+  g.expertsPerToken = 2;
+  g.expertIntermediateSize = 128;
+  g.float32NormsOnly = true;
+  g.attentionNormMean = 1.49F;
+  constexpr uint64_t kShards = 4, kShardRows = 5;
+  const uint64_t hidden = g.hiddenSize, streams = g.streamWidth(), columns = g.pleHeadDimension;
+  std::vector<splash::test::SyntheticTensor> tensors;
+  const auto bfloat16 = [&](const std::string &name, std::vector<uint64_t> shape, std::vector<uint8_t> data = {}) {
+    tensors.push_back({name, "BF16", std::move(shape), std::move(data)});
+  };
+  const auto hyper = [&](const std::string &stem, bool inject) {
+    bfloat16(stem + "hc_norm.weight", {streams});
+    bfloat16(stem + "input_mix_weight_down.weight", {g.hyperRank, streams});
+    bfloat16(stem + "input_mix_weight_up.weight", {streams, g.hyperRank});
+    if (inject) bfloat16(stem + "block_inject_weight.weight", {g.hyperConnections, streams});
+  };
+  std::vector<uint8_t> half;
+  for (uint32_t at = 0; at < g.attentionHeadDimension; ++at) half.insert(half.end(), {0x00, 0x3F});
+  std::vector<uint8_t> table(kShards * kShardRows * columns * 2);
+  for (size_t i = 0; i < table.size() / 2; ++i) {
+    const uint16_t bits = static_cast<uint16_t>(0x3F80u + (i % 97u));
+    std::memcpy(table.data() + 2 * i, &bits, 2);
+  }
+  const uint64_t inter = g.expertIntermediateSize;
+  std::vector<uint8_t> gateUp(g.experts * 2 * inter * hidden * 2);
+  for (uint64_t e = 0; e < g.experts; ++e)
+    for (uint64_t r = 0; r < 2 * inter; ++r) {
+      const uint16_t tag = static_cast<uint16_t>(0x3C00u + e * 512u + r);
+      for (uint64_t c = 0; c < hidden; ++c)
+        std::memcpy(gateUp.data() + 2 * ((e * 2 * inter + r) * hidden + c), &tag, 2);
+    }
+  std::vector<uint8_t> down(g.experts * hidden * inter * 2);
+  for (uint64_t e = 0; e < g.experts; ++e)
+    for (uint64_t r = 0; r < hidden; ++r) {
+      const uint16_t tag = static_cast<uint16_t>(0x4000u + e * 256u + (r % 256u));
+      for (uint64_t c = 0; c < inter; ++c)
+        std::memcpy(down.data() + 2 * ((e * hidden + r) * inter + c), &tag, 2);
+    }
+  const std::string language = "model.language_model.";
+  for (uint32_t layer = 0; layer < g.layers; ++layer) {
+    const std::string p = language + "layers." + std::to_string(layer) + ".";
+    hyper(p + "attn_hyper_connection.", true);
+    if (g.isFullAttentionLayer(layer)) {
+      const std::string a = p + "self_attn.";
+      const uint64_t kv = uint64_t{g.attentionKvHeads} * g.attentionHeadDimension;
+      bfloat16(a + "q_proj.weight", {2ull * g.attentionWidth, hidden});
+      bfloat16(a + "k_proj.weight", {kv, hidden});
+      bfloat16(a + "v_proj.weight", {kv, hidden});
+      bfloat16(a + "q_norm.weight", {g.attentionHeadDimension}, half);
+      bfloat16(a + "k_norm.weight", {g.attentionHeadDimension}, half);
+      bfloat16(a + "o_proj.weight", {hidden, g.attentionWidth});
+      bfloat16(a + "indexer.index_qk_proj.weight", {uint64_t{g.indexerHeads + 1} * g.indexerHeadDimension, hidden});
+      bfloat16(a + "indexer.q_layernorm.weight", {g.indexerHeadDimension});
+      bfloat16(a + "indexer.k_layernorm.weight", {g.indexerHeadDimension});
+    } else {
+      const std::string l = p + "linear_attn.";
+      bfloat16(l + "in_proj_qkv.weight", {g.convolutionDimension, hidden});
+      bfloat16(l + "in_proj_z.weight", {g.attentionWidth, hidden});
+      bfloat16(l + "in_proj_b.weight", {g.gdnValueHeads, hidden});
+      bfloat16(l + "in_proj_a.weight", {g.gdnValueHeads, hidden});
+      bfloat16(l + "conv1d.weight", {g.convolutionDimension, 1, model::kGdnConvolutionTaps});
+      bfloat16(l + "A_log", {g.gdnValueHeads});
+      bfloat16(l + "dt_bias", {g.gdnValueHeads});
+      bfloat16(l + "norm.weight", {g.gdnHeadDimension});
+      bfloat16(l + "out_proj.weight", {hidden, g.attentionWidth});
+    }
+    hyper(p + "mlp_hyper_connection.", true);
+    const std::string m = p + "mlp.";
+    bfloat16(m + "gate.weight", {g.experts, hidden});
+    bfloat16(m + "experts.gate_up_proj", {g.experts, 2 * inter, hidden}, gateUp);
+    bfloat16(m + "experts.down_proj", {g.experts, hidden, inter}, down);
+    bfloat16(m + "shared_expert.gate_proj.weight", {inter, hidden});
+    bfloat16(m + "shared_expert.up_proj.weight", {inter, hidden});
+    bfloat16(m + "shared_expert.down_proj.weight", {hidden, inter});
+    bfloat16(m + "shared_expert_gate.weight", {1, hidden});
+    if (layer != g.pleLayer) continue;
+    const std::string e = p + "ple.";
+    bfloat16(e + "key_proj.weight", {streams, g.pleWidth()});
+    bfloat16(e + "value_proj.weight", {hidden, g.pleWidth()});
+    for (const char *norm : {"norm_key", "norm_query", "norm_conv"}) bfloat16(e + norm + ".weight", {streams});
+    bfloat16(e + "conv1d.weight", {streams, 1, g.pleConvolutionTaps});
+    for (uint64_t shard = 0; shard < kShards; ++shard) {
+      const auto begin = table.begin() + shard * kShardRows * columns * 2;
+      tensors.push_back({e + "ple_embedding.ngram_embedding.shard_" + std::to_string(shard) + ".weight", "BF16",
+                         {kShardRows, columns}, std::vector<uint8_t>(begin, begin + kShardRows * columns * 2)});
+    }
+  }
+  hyper(language + "hyper_connection_mixer.", false);
+  bfloat16("lm_head.weight", {g.vocabularySize, hidden});
+  bfloat16(language + "embed_tokens.weight", {g.vocabularySize, hidden});
+  const std::filesystem::path root = directory / "qwen4-transformers-bf16";
+  splash::test::writeSyntheticShard(root / "model.safetensors", tensors);
+  const model::SafetensorsCheckpoint checkpoint(root);
+  for (const bool stream : {false, true}) {
+    const std::string mode = stream ? " (streamed)" : " (resident)";
+    const std::vector<model::gguf::Image> images = model::safetensors::planImages(
+        checkpoint, g, model::safetensors::NormStorage::BelowMultipliers,
+        {.streamExperts = stream, .streamTable = stream, .weights = model::gguf::Float16Weights::Published});
+    check(images.size() == g.layers + 3, "planner builds BF16 Qwen4 images" + mode);
+    std::array<const model::gguf::Repack *, 3> expertProjs{};
+    if (stream) {
+      if (images[0].experts)
+        for (size_t z = 0; z < 3; ++z) expertProjs[z] = &images[0].experts->projections[z];
+    } else {
+      size_t found = 0;
+      for (const model::gguf::Repack &repack : images[0].repacks) {
+        if (!repack.sources.empty() &&
+            (repack.sources.front().name == language + "layers.0.mlp.experts.gate_up_proj" ||
+             repack.sources.front().name == language + "layers.0.mlp.experts.down_proj")) {
+          if (found < 3) expertProjs[found++] = &repack;
+        }
+      }
+    }
+    const bool haveExperts = expertProjs[0] && expertProjs[1] && expertProjs[2];
+    const uint32_t gateFmt = quant_float16_form(GGUF_FMT_BF16, hidden),
+                   downFmt = quant_float16_form(GGUF_FMT_BF16, inter);
+    check(haveExperts && expertProjs[0]->format == gateFmt && expertProjs[1]->format == gateFmt &&
+              expertProjs[2]->format == downFmt,
+          "planner splits fused 3D BF16 experts in published BF16 format" + mode);
+    if (!haveExperts) continue;
+    std::vector<uint8_t> gateRead(g.experts * inter * hidden * 2), upRead(g.experts * inter * hidden * 2),
+        downRead(down.size());
+    model::readRepackRows(*expertProjs[0], 0, g.experts * inter, gateRead.data());
+    model::readRepackRows(*expertProjs[1], 0, g.experts * inter, upRead.data());
+    model::readRepackRows(*expertProjs[2], 0, g.experts * hidden, downRead.data());
+    bool expertsExact = downRead == down;
+    const uint64_t halfBytes = inter * hidden * 2;
+    for (uint64_t e = 0; expertsExact && e < g.experts; ++e) {
+      expertsExact = std::memcmp(gateRead.data() + e * halfBytes, gateUp.data() + (2 * e) * halfBytes, halfBytes) == 0 &&
+                     std::memcmp(upRead.data() + e * halfBytes, gateUp.data() + (2 * e + 1) * halfBytes, halfBytes) == 0;
+    }
+    check(expertsExact, "planner reads fused 3D gate/up/down expert slices bit-for-bit" + mode);
+    const model::gguf::Image &plan = images.back();
+    model::gguf::Repack rows;
+    rows.format = GGUF_FMT_BF1664;
+    rows.rows = kShards * kShardRows;
+    rows.columns = columns;
+    for (const model::gguf::Copy &copy : plan.copies) rows.sources.push_back(copy.source);
+    const bool streamed = plan.streamedRows && plan.streamedRows->format == GGUF_FMT_BF1664 &&
+                          plan.streamedRows->rows == rows.rows && plan.streamedRows->rowBytes == columns * 2;
+    std::vector<uint8_t> tableRead(table.size());
+    model::readRepackRows(rows, 0, rows.rows, tableRead.data());
+    check(plan.name == "ple.bin" && rows.sources.size() == kShards && streamed == stream && tableRead == table,
+          "planner reads unquantized BF16 PLE table shards bit-for-bit" + mode);
+  }
+}
+
 } // namespace
 
 int main() {
@@ -2451,6 +2607,8 @@ int main() {
             [&] { checkSafetensorsAffineGroups128(directory.path()); });
     guarded("planner on 16-bit weights under --weights", [&] { checkFloat16Weights(directory.path()); });
     guarded("planner on Qwen4's transformers layout", [&] { checkQwen4Transformers(directory.path()); });
+    guarded("planner on Qwen4's BF16 fused experts and PLE shards",
+            [&] { checkQwen4TransformersBfloat16(directory.path()); });
     std::printf("%s (%d failures)\n", failures ? "GGUF planner tests FAILED" : "GGUF planner tests passed", failures);
     return failures ? 1 : 0;
   }
