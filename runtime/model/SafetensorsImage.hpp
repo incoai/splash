@@ -99,7 +99,9 @@ enum class NormStorage : uint8_t { Multipliers, BelowMultipliers };
 // Qwen3.8-Flash-Next 1.454 (mlx-community/Qwen3.8-Flash-Next-OptiQ-2bit;
 // mlx-community/Qwen3.8-Flash-Next-4bit 0.454 below); Flint 1.707
 // (mlx-community/flint-mixed-3-4bit). Reads two tensors a full-attention
-// layer: a loader decides it once and plans with the answer.
+// layer: a loader decides it once and plans with the answer. A checkpoint of
+// headers alone (SafetensorsCheckpoint::holdsValues) has its norms checked
+// and is taken as one of multipliers.
 [[nodiscard]] NormStorage normStorage(const SafetensorsCheckpoint &checkpoint, const QwenTargetDimensions &geometry);
 
 // Whether the images hold the norms as F32 rather than bf16 as stored: those

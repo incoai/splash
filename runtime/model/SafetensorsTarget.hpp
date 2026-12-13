@@ -14,6 +14,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace splash::model {
@@ -43,18 +44,28 @@ template <class Layout> [[nodiscard]] SafetensorsTargetPlan safetensorsTargetPla
           }};
 }
 
-// Whether --weights auto plans any image of `checkpoint` in another format
-// than --weights original does (gguf::imageFormats of the two plans), from
-// its headers alone: what the app offers the option by (model-check).
-[[nodiscard]] inline bool weightsAutoChanges(const SafetensorsTargetPlan &plan,
-                                             const SafetensorsCheckpoint &checkpoint) {
-  const auto formats = [&](gguf::Float16Weights weights) {
-    std::vector<std::string> result;
-    for (const gguf::Image &image : plan.images(checkpoint, {.weights = weights}).images)
-      result.push_back(gguf::imageFormats(image));
-    return result;
-  };
-  return formats(gguf::Float16Weights::Q8_0) != formats(gguf::Float16Weights::Published);
+// Carry the same declared integer packings into both header plans, every
+// sizing pass and the load, including families with their own image plan.
+template <class Layout>
+[[nodiscard]] SafetensorsTargetPlan safetensorsTargetPlan(const Layout &layout,
+                                                         const std::vector<gguf::IntegerScheme> &schemes) {
+  SafetensorsTargetPlan plan = safetensorsTargetPlan(layout);
+  if (!schemes.empty())
+    plan.images = [images = std::move(plan.images), schemes](const SafetensorsCheckpoint &checkpoint,
+                                                            gguf::PlanOptions options) {
+      options.integerSchemes = schemes;
+      return images(checkpoint, options);
+    };
+  return plan;
+}
+
+// The images of `checkpoint` under the two --weights modes
+// (gguf::weightModes), from its headers alone: what the app offers the
+// option by (model-check).
+[[nodiscard]] inline gguf::WeightModes weightModes(const SafetensorsTargetPlan &plan,
+                                                   const SafetensorsCheckpoint &checkpoint) {
+  return gguf::weightModes([&](const gguf::PlanOptions &options) { return plan.images(checkpoint, options).images; },
+                           plan.layerImages + 2);
 }
 
 class SafetensorsTargetLoader final : public TargetImages {

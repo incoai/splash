@@ -16,6 +16,7 @@ from dev.tests.installer_fixtures import (
     CONFIGS,
     FakeHub,
     draft_dir,
+    mlx_shards,
     prepared_towers,
     selection,
 )
@@ -25,8 +26,9 @@ FAMILY = families.named("Muse Glimmer")
 CONFIG = CONFIGS / "muse glimmer" / "mlx-config.json"
 REPO = "mlx-community/Muse-Glimmer-30B-4bit"
 # Where its tensors lie, as the release's index places them: its text model
-# in the first three shards, its vision tower from the third on, and the
-# tower's adapter and projection in the fourth.
+# in the first three shards (every tensor not named here in the first), its
+# vision tower from the third on, and the tower's adapter and projection in
+# the fourth.
 SHARDS = {
     "language_model.model.embed_tokens.weight": "model-00001-of-00004.safetensors",
     "language_model.model.layers.30.mlp.up_proj.weight": "model-00002-of-00004.safetensors",
@@ -59,11 +61,14 @@ PROCESSOR = {
 def glimmer_mlx(root, processor=None):
     """The release's files at root: its config, tokenizer, processor
     configuration (or `processor`'s image_processor), shard index and
-    shards."""
+    shards, each the header of its tensors (mlx_shards), its text model's
+    the release's own."""
     root.mkdir(parents=True, exist_ok=True)
     (root / "config.json").write_text(CONFIG.read_text())
     for name in ("tokenizer.json", "tokenizer_config.json"):
         (root / name).write_text("{}")
+    (root / "model.safetensors").touch()
+    mlx_shards(root, FAMILY, SHARDS, TEXT_SHARDS[0])
     (root / "processor_config.json").write_text(
         json.dumps(
             PROCESSOR
@@ -71,11 +76,6 @@ def glimmer_mlx(root, processor=None):
             else {"image_processor": PROCESSOR["image_processor"] | processor}
         )
     )
-    (root / "model.safetensors.index.json").write_text(
-        json.dumps({"weight_map": SHARDS})
-    )
-    for name in set(SHARDS.values()):
-        (root / name).write_text(name)
     return root
 
 

@@ -743,6 +743,10 @@ class CheckTests(unittest.TestCase):
     def test_g8_fails_the_servers_own_failures(self):
         failing = {
             "restart": [status(0), status(60, transport__restarts=1)],
+            "restart before first sample": [
+                status(0, transport__restarts=1),
+                status(60, transport__restarts=1),
+            ],
             "failed": [status(0), status(60, requests__failed=1)],
             "metal": [status(0), status(60, metal__healthy=False)],
             "tick": [status(0), status(60, loop__max_tick_ms=6000)],

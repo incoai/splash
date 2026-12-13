@@ -1342,6 +1342,52 @@ void testAdmissionWaitsOutEarlierLanes() {
   }
 }
 
+// Below a whole GPU share a pause holds the working lane's next command; a
+// request that waits for memory behind it does not reach its limit through the
+// pauses, as it does not at 100 while the lane works, and once the lane ends,
+// its wait runs to the limit as before. At 50, the least share, each 150 ms
+// command owes 150 ms, longer than the 100 ms limit; at 75, 50 ms.
+void testAGpuSharePauseKeepsAWaitBehindItsLanes() {
+  for (const uint32_t percent : {100u, 75u, 50u}) {
+    test::TestKvStorage storage(32, 4096, 4);
+    KvPool pool(storage, 0);
+    engine::Cache resources(pool, nullptr, nullptr);
+    Executor executor;
+    executor.decodeFinishes = false;
+    double now = 1;
+    executor.clock = [&now] { return now; };
+    executor.commandTimes = [](const BatchPlan &, std::span<const ModelBatchItem>) {
+      return test::CommandTimes{.wallMilliseconds = 150.0};
+    };
+    Events events;
+    EngineConfig config = test::engineConfig();
+    config.resourceWaitTimeoutMilliseconds = 100.0;
+    engine::Engine engine(config, resources, executor, events);
+    guardReleases(storage, engine);
+    engine.setGpuShare(percent, 0.0);
+    auto running = request(310, {310});
+    running.maxNewTokens = 100000;
+    running.deadlineMilliseconds = 1e9;
+    engine.submit(std::move(running));
+    static_cast<void>(engine.tick(now));
+    executor.beginAllocationFailure = metal::AllocationFailure::HostPressure;
+    executor.beginGrowthBlocked = [] { return true; };
+    auto waiting = request(311, {311});
+    waiting.deadlineMilliseconds = 1e9;
+    engine.submit(std::move(waiting));
+    while (now < 3000 && !events.failedCount)
+      static_cast<void>(engine.tick(now += 50));
+    require(events.failedCount == 0 && (percent == 100) == (engine.snapshot().pausedMilliseconds == 0.0),
+            "at " + std::to_string(percent) + "% a request waiting behind a working lane failed in its pauses");
+    executor.decodeFinishes = true;
+    while (!events.failedCount && now < 20000)
+      static_cast<void>(engine.tick(now += 10));
+    require(events.completedCount == 1 && events.failures == std::vector<std::string>{"resource_timeout"},
+            "at " + std::to_string(percent) + "% a wait with nothing ahead of it did not expire");
+    require(idle(engine) && executor.requests.empty(), "the resource wait leaked a request");
+  }
+}
+
 // A lane in service refused memory counts the lanes admitted before its first refusal: a start submitted after it and
 // admitted after that refusal does not extend its wait, however often the lane is refused again while that start runs.
 // The wait fails at its limit, retryably, while the start's command is still in flight.
@@ -1825,6 +1871,51 @@ void testActivationReceivesTheRestoreBoundary() {
   require(attempts.size() >= 2 && attempts.front() == 64 && attempts.back() == 0 &&
               events.starts.back() == 0,
           "the retry without its prefix activated with the dropped restore boundary");
+}
+
+// A start without the pixels of an image its prefix holds, which lets that prefix go for memory, asks for them
+// first and never activates without its prefix and them: the state stays cached, the lane and the KV free, until
+// they are there; it then lets the prefix go and starts from none, as one holding them does.
+void testADroppedLeaseAsksForTheOmittedImagesPixels() {
+  test::TestKvStorage storage(8, 4096, 4);
+  KvPool pool(storage, 0);
+  engine::Cache resources(pool, nullptr, nullptr);
+  Executor executor(1);
+  Events events;
+  engine::Engine engine(test::engineConfig(), resources, executor, events);
+  guardReleases(storage, engine);
+  const std::vector<uint32_t> prompt(65, 247);
+  const ImageSpan image{8, 16, 8, 8, 0x1111, 0x2222};
+  const std::vector<uint8_t> pixels(image.pixelBytes(splash::ops::kImagePatchPixels), 1);
+  auto withImage = [&](uint64_t id, bool omitted) {
+    EngineRequest result = request(id, prompt);
+    result.images = {image};
+    result.images[0].pixelsOmitted = omitted;
+    if (!omitted)
+      result.imagePixels = pixels;
+    return result;
+  };
+  engine.submit(withImage(247, false));
+  runUntilIdle(engine);
+  std::vector<uint32_t> attempts;
+  executor.beginObserver = [&] { attempts.push_back(executor.lastRestoredTokens); };
+  executor.statesLacked = [&] { return resources.snapshot().stateCache.entries != 0 ? 1U : 0U; };
+  executor.beginGrowthBlocked = [&] { return executor.statesLacked() != 0; };
+  engine.submit(withImage(248, true));
+  for (uint32_t step = 0; step < 32 && events.pixelRequests.empty(); ++step)
+    static_cast<void>(engine.tick(step + 1));
+  for (uint32_t step = 32; step < 40; ++step)
+    static_cast<void>(engine.tick(step + 1));
+  require(attempts == std::vector<uint32_t>{64} &&
+              events.pixelRequests == std::vector<std::pair<uint64_t, std::vector<uint32_t>>>{{248, {0}}} &&
+              executor.requests.empty() && resources.snapshot().pool.pagesActive == 0 &&
+              resources.snapshot().stateCache.entries == 1 && events.failures.empty(),
+          "a start without its image's pixels gave its prefix up or activated without them");
+  engine.providePixels(248, 0, pixels);
+  runUntilIdle(engine);
+  require(events.completedCount == 2 && events.failures.empty() && attempts.back() == 0 &&
+              events.starts.back() == 0 && events.pixelRequests.size() == 1,
+          "the start did not let its prefix go and run from its image's pixels once they were there");
 }
 
 // A start refused memory beside a resident lane waits with its prompt's state still cached, rather than release its
@@ -2852,6 +2943,51 @@ void testRepeatedSuspensionKeepsTheFirstReplayEnd() {
           "a second suspension lowered the replay end of the first");
 }
 
+void testReplayChunkCrossingTheSuspensionPointCountsOnlyRowsBelowIt() {
+  test::TestKvStorage storage(1024, 4096, 4);
+  KvPool pool(storage, 0);
+  engine::Cache resources(pool, nullptr, nullptr);
+  Executor executor(2);
+  // No state is kept, so the resume replays from the first token.
+  executor.deniedReservations = std::numeric_limits<uint32_t>::max();
+  executor.decodeFinishes = false;
+  Events events;
+  engine::Engine engine(test::engineConfig(), resources, executor, events);
+  guardReleases(storage, engine);
+  storage.growthAllowed = [&](uint32_t) {
+    return !(executor.requests.contains(48) && executor.requests.at(48).resident &&
+             executor.requests.contains(49) && executor.requests.at(49).resident);
+  };
+  auto decoder = request(47, std::vector<uint32_t>(16, 47));
+  decoder.maxNewTokens = 100'000;
+  engine.submit(std::move(decoder));
+  engine.submit(request(48, std::vector<uint32_t>(8192, 48)));
+  double now = 1;
+  // While request 47 decodes, request 48 prefills in contended units, so the
+  // uncontended replay's chunks fall elsewhere than its first pass's.
+  for (; now < kSuspensionPointTickLimit &&
+         !(executor.requests.contains(48) && executor.requests.at(48).position > 0);
+       ++now)
+    static_cast<void>(engine.tick(now));
+  // One uncontended chunk past the short unit, request 48 stops between the
+  // replay's chunk boundaries.
+  const uint32_t suspendAt = executor.requests.at(48).position + 2048;
+  require(suspendAt % 2048 != 0, "contended fixture did not cut a short prefill unit");
+  engine.cancel(47, now);
+  executor.decodeFinishes = true;
+
+  suspendPrefillForForegroundPeer(engine, resources, executor, 49, 8192, suspendAt, now);
+  runUntilIdle(engine);
+
+  require(engine.idle() && events.completedCount == 3 && events.failedCount == 0 &&
+              executor.restored == 0 && engine.snapshot().resourceResumptions == 1,
+          "crossing replay fixture did not finish every request");
+  // The replay chunk that crosses the suspension point counts only the rows
+  // below it as replay; the rest is ordinary prefill.
+  require(engine.snapshot().resourceReplayTokens == suspendAt,
+          "a replay chunk crossing the suspension point counted rows above it");
+}
+
 void testPrefillGrowthPreservesAnActiveDecodePeer() {
   test::TestKvStorage storage(512, 4096, 4);
   KvPool pool(storage, 0);
@@ -3451,6 +3587,157 @@ void testResumedLaneRebuildsItsPointFromCachedKv(uint32_t extentsPerState) {
               storage.releasedExtents == releases + extentsPerState &&
               resources.lookup(next, {}).resumeBoundary() == 4096,
           "the rebuilt point did not come from the older KV");
+}
+
+// A request without the pixels of an image its cached prefix held, suspended once its output began, resumes where
+// nothing holds that prefix any more: it asks for them at its resume, before it takes a lane or a page, never
+// replays the image without them, and resumes and completes once they are there.
+void testAResumeWithoutTheImagesPrefixAsksForItsPixels() {
+  test::TestKvStorage storage{1024, 4096, 4};
+  KvPool pool{storage, 0};
+  engine::Cache resources{pool, nullptr, nullptr};
+  Executor executor{1};
+  Events events;
+  GovernedHost host;
+  engine::Engine engine{host.connect({.prefillCheckpointTokens = 8192}), resources, executor, events};
+  guardReleases(storage, engine);
+  const std::vector<uint32_t> prompt(4097, 5);
+  auto withImage = [&](uint64_t id, bool omitted) {
+    EngineRequest value = request(id, prompt);
+    value.images = {{8, 16, 8, 8, 0x1111, 0x2222}};
+    value.images[0].pixelsOmitted = omitted;
+    if (!omitted)
+      value.imagePixels.assign(value.images[0].pixelBytes(splash::ops::kImagePatchPixels), 1);
+    return value;
+  };
+  double now = 1;
+  engine.submit(withImage(1, false));
+  for (; now < 1000 && !idle(engine); ++now)
+    static_cast<void>(engine.tick(now));
+  require(events.completedCount == 1 && resources.snapshot().stateCache.entries == 1,
+          "the first turn did not cache its prompt's state");
+  // The next starts from that state without the image's pixels, and is suspended once it decodes, capturing none.
+  executor.decodeFinishes = false;
+  executor.deniedReservations = std::numeric_limits<uint32_t>::max();
+  EngineRequest next = withImage(2, true);
+  next.maxNewTokens = 10'000;
+  next.deadlineMilliseconds = 100'000;
+  engine.submit(std::move(next));
+  for (; now < 20'000 && executor.suspensions == 0; ++now) {
+    if (events.emitted >= 200) {
+      storage.growthBlocked = true;
+      storage.allocationFailure = metal::AllocationFailure::HostPressure;
+      host.setPressure(MemoryPressure::Warning);
+    }
+    static_cast<void>(engine.tick(now));
+  }
+  require(events.starts.back() == 4096 && executor.suspensions == 1 && !engine.commandInFlight(),
+          "the request without the image's pixels did not start from its prefix and suspend");
+  // The prefix and the lane's KV go.
+  while (test::releaseStep(resources).gave()) {
+  }
+  require(resources.snapshot().stateCache.entries == 0 && resources.snapshot().pool.pagesPrefix == 0,
+          "the prefix holding the image stayed");
+  storage.growthBlocked = false;
+  host.setPressure(MemoryPressure::Normal);
+  executor.deniedReservations = 0;
+  executor.decodeFinishes = true;
+  // What the suspended request holds: its continuation and its claim.
+  const size_t claims = host.governor.ledger().claims().size();
+  const uint64_t pagesAllocated = resources.snapshot().pool.pagesAllocated;
+  now += 101;
+  for (const double end = now + 1000; now < end && events.pixelRequests.empty(); ++now)
+    static_cast<void>(engine.tick(now));
+  for (const double end = now + 100; now < end; ++now)
+    static_cast<void>(engine.tick(now));
+  require(events.pixelRequests == std::vector<std::pair<uint64_t, std::vector<uint32_t>>>{{2, {0}}} &&
+              executor.resumptions == 0 && events.failures.empty() && resources.snapshot().pool.pagesActive == 0 &&
+              resources.snapshot().pool.pagesAllocated == pagesAllocated &&
+              host.governor.ledger().claims().size() == claims,
+          "a resume without its image's pixels or the prefix holding it took memory before it had them");
+  require(engine.nextWakeupMilliseconds() == 100'000, "a suspended lane kept a retry while waiting for pixels");
+  engine.providePixels(2, 0, std::vector<uint8_t>(ImageSpan{8, 16, 8, 8}.pixelBytes(splash::ops::kImagePatchPixels), 1));
+  for (const double end = now + 5000; now < end && !idle(engine); ++now)
+    static_cast<void>(engine.tick(now));
+  require(idle(engine) && executor.resumptions == 1 && events.completedCount == 2 && events.failures.empty(),
+          "the resume did not complete once its image's pixels were there");
+}
+
+// A suspended request alone whose resume is refused memory while its prefix is cached lets that prefix go (judge
+// Fail) and starts without it: it asks for the pixels of the image that prefix holds first, before it takes a lane
+// or a page, its prefix still cached, and then recomputes the image and completes. One that held them at its start
+// let them go once that start staged them, and asks too.
+void testAResumeLettingItsPrefixGoAsksForItsPixels() {
+  for (const bool omitted : {false, true}) {
+    test::TestKvStorage storage{1024, 4096, 4};
+    KvPool pool{storage, 0};
+    engine::Cache resources{pool, nullptr, nullptr};
+    Executor executor{1};
+    Events events;
+    GovernedHost host;
+    engine::Engine engine{host.connect({.prefillCheckpointTokens = 8192}), resources, executor, events};
+    guardReleases(storage, engine);
+    const std::vector<uint32_t> prompt(4097, 5);
+    auto withImage = [&](uint64_t id, bool leaveOut) {
+      EngineRequest value = request(id, prompt);
+      value.images = {{8, 16, 8, 8, 0x1111, 0x2222}};
+      value.images[0].pixelsOmitted = leaveOut;
+      if (!leaveOut)
+        value.imagePixels.assign(value.images[0].pixelBytes(splash::ops::kImagePatchPixels), 1);
+      return value;
+    };
+    double now = 1;
+    engine.submit(withImage(1, false));
+    for (; now < 1000 && !idle(engine); ++now)
+      static_cast<void>(engine.tick(now));
+    require(events.completedCount == 1 && resources.snapshot().stateCache.entries == 1,
+            "the first turn did not cache its prompt's state");
+    executor.decodeFinishes = false;
+    executor.deniedReservations = std::numeric_limits<uint32_t>::max();
+    EngineRequest next = withImage(2, omitted);
+    next.maxNewTokens = 10'000;
+    next.deadlineMilliseconds = 100'000;
+    engine.submit(std::move(next));
+    for (; now < 20'000 && executor.suspensions == 0; ++now) {
+      if (events.emitted >= 200) {
+        storage.growthBlocked = true;
+        storage.allocationFailure = metal::AllocationFailure::HostPressure;
+        host.setPressure(MemoryPressure::Warning);
+      }
+      static_cast<void>(engine.tick(now));
+    }
+    require(events.starts.back() == 4096 && executor.suspensions == 1 && !engine.commandInFlight(),
+            "the second turn did not start from its prefix and suspend");
+    storage.growthBlocked = false;
+    host.setPressure(MemoryPressure::Normal);
+    executor.deniedReservations = 0;
+    executor.decodeFinishes = true;
+    // The prefix stays cached, and while it is, the resume is refused memory by the engine's budget: its
+    // activation lacks the buffers of the cached state.
+    executor.statesLacked = [&] { return resources.snapshot().stateCache.entries != 0 ? 1U : 0U; };
+    executor.resumeGrowthBlocked = [&] { return executor.statesLacked() != 0; };
+    // What the suspended request holds: its continuation and its claim.
+    const size_t claims = host.governor.ledger().claims().size();
+    now += 101;
+    for (const double end = now + 5000; now < end && events.pixelRequests.empty(); ++now)
+      static_cast<void>(engine.tick(now));
+    require(events.pixelRequests == std::vector<std::pair<uint64_t, std::vector<uint32_t>>>{{2, {0}}} &&
+                executor.resumptions == 0 && events.failures.empty() &&
+                resources.snapshot().stateCache.entries == 1 && resources.snapshot().pool.pagesActive == 0 &&
+                host.governor.ledger().claims().size() == claims,
+            "a resume without its image's pixels that lets its prefix go took memory before it had them: omitted " +
+                std::to_string(omitted));
+    engine.providePixels(
+        2, 0, std::vector<uint8_t>(ImageSpan{8, 16, 8, 8}.pixelBytes(splash::ops::kImagePatchPixels), 1));
+    for (const double end = now + 5000; now < end && !idle(engine); ++now)
+      static_cast<void>(engine.tick(now));
+    require(idle(engine) && events.failedCount == 0 && events.completedCount == 2 && executor.resumptions == 1,
+            "a resume did not let its prefix go and complete: omitted " + std::to_string(omitted) + " idle " +
+                std::to_string(idle(engine)) + " failed " + std::to_string(events.failedCount) + " completed " +
+                std::to_string(events.completedCount) + " resumptions " + std::to_string(executor.resumptions) +
+                " attempts " + std::to_string(executor.resumeAttempts) + " suspensions " +
+                std::to_string(executor.suspensions));
+  }
 }
 
 // Buffers that extents cannot fit stop taking extents once one state's worth is released; neither point is
@@ -6543,6 +6830,7 @@ std::span<const test::TestCase> memoryTests() {
       {"testPausedPageShortageKeepsCachedStates", testPausedPageShortageKeepsCachedStates},
       {"testSingletonHostPressureWaitRecoversOrTerminates", testSingletonHostPressureWaitRecoversOrTerminates},
       {"testAdmissionWaitsOutEarlierLanes", testAdmissionWaitsOutEarlierLanes},
+      {"testAGpuSharePauseKeepsAWaitBehindItsLanes", testAGpuSharePauseKeepsAWaitBehindItsLanes},
       {"testStartsAdmittedBesideALaneInServiceDoNotExtendItsWait",
        testStartsAdmittedBesideALaneInServiceDoNotExtendItsWait},
       {"testLaneAdmittedBeforeARefusalHoldsTheWaitOpen", testLaneAdmittedBeforeARefusalHoldsTheWaitOpen},
@@ -6555,6 +6843,7 @@ std::span<const test::TestCase> memoryTests() {
       {"testAdmissionPinsDesiredStateAndCountsOnlySuccess", testAdmissionPinsDesiredStateAndCountsOnlySuccess},
       {"testAdmissionCanDropItsOwnCachePinToMakeProgress", testAdmissionCanDropItsOwnCachePinToMakeProgress},
       {"testActivationReceivesTheRestoreBoundary", testActivationReceivesTheRestoreBoundary},
+      {"testADroppedLeaseAsksForTheOmittedImagesPixels", testADroppedLeaseAsksForTheOmittedImagesPixels},
       {"testRefusedStartKeepsItsLeaseBesideAResidentLane", testRefusedStartKeepsItsLeaseBesideAResidentLane},
       {"testRefusedStartKeepsItsLeaseWhileMemoryIsPending", testRefusedStartKeepsItsLeaseWhileMemoryIsPending},
       {"testDroppedLeaseLooksUpAgain", testDroppedLeaseLooksUpAgain},
@@ -6583,6 +6872,8 @@ std::span<const test::TestCase> memoryTests() {
       {"testMidPrefillSuspensionCountsOnlyProcessedTokensAsReplay",
        testMidPrefillSuspensionCountsOnlyProcessedTokensAsReplay},
       {"testRepeatedSuspensionKeepsTheFirstReplayEnd", testRepeatedSuspensionKeepsTheFirstReplayEnd},
+      {"testReplayChunkCrossingTheSuspensionPointCountsOnlyRowsBelowIt",
+       testReplayChunkCrossingTheSuspensionPointCountsOnlyRowsBelowIt},
       {"testPrefillGrowthPreservesAnActiveDecodePeer", testPrefillGrowthPreservesAnActiveDecodePeer},
       {"testARefusedDecodeLeavesThePromptOutsideItsCommand", testARefusedDecodeLeavesThePromptOutsideItsCommand},
       {"testKvPressureSuspendsInsteadOfKillingActiveWork", testKvPressureSuspendsInsteadOfKillingActiveWork},
@@ -6602,6 +6893,8 @@ std::span<const test::TestCase> memoryTests() {
       {"testResumedProducerPlansJunctionsForSiblings", testResumedProducerPlansJunctionsForSiblings},
       {"testResumedLaneRebuildsItsPointFromCachedKv(1)", [] { testResumedLaneRebuildsItsPointFromCachedKv(1); }},
       {"testResumedLaneRebuildsItsPointFromCachedKv(2)", [] { testResumedLaneRebuildsItsPointFromCachedKv(2); }},
+      {"testAResumeWithoutTheImagesPrefixAsksForItsPixels", testAResumeWithoutTheImagesPrefixAsksForItsPixels},
+      {"testAResumeLettingItsPrefixGoAsksForItsPixels", testAResumeLettingItsPrefixGoAsksForItsPixels},
       {"testRefusedBuffersTakeAtMostOneStateOfExtents", testRefusedBuffersTakeAtMostOneStateOfExtents},
       {"testRefusedStateAsksAgainOnceAnExtentLeft", testRefusedStateAsksAgainOnceAnExtentLeft},
       {"testPausedPublicationInUseTakesNoKv", testPausedPublicationInUseTakesNoKv},

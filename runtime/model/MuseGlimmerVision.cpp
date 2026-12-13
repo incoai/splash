@@ -125,13 +125,7 @@ void bindMuseGlimmerCheckpoint(const SafetensorsCheckpoint &checkpoint, const op
     const uint32_t partRows = parts.mlx.empty() ? s.rows : s.rows / uint32_t(parts.mlx.size());
     for (const std::string &part : parts.mlx) {
       const std::string name = prefix + part;
-      const auto &tensor = checkpoint.require(name);
-      const std::string stem = name.substr(0, name.rfind('.'));
-      // A quantized module keeps its scales beside the packed weight.
-      for (const auto &scales : {stem + ".scales", stem + ".weight_scale"})
-        if (const SourceTensor *quantized = checkpoint.find(scales))
-          throw WeightStoreError("the vision tower is quantized (" + scales + " in " +
-                                 quantized->file->path().string() + "); preparation reads BF16, F16 or F32");
+      const SourceTensor &tensor = vision::checkpointTensor(checkpoint, name);
       const std::vector<uint64_t> shape =
           s.columns == 1 ? std::vector<uint64_t>{partRows} : std::vector<uint64_t>{partRows, s.columns};
       if (tensor.shape != shape) throw WeightStoreError("vision tensor shape mismatch: " + name);

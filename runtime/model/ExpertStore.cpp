@@ -68,6 +68,7 @@ struct ProjectionLayout final {
   uint64_t rowBytes = 0;
   std::array<uint64_t, 3> planes{}; // plane0, plane1, meta
   std::array<uint64_t, 3> stored{}; // codes, scales, biases; none for native rows
+  bool wholeSources = false;        // its rows read whole experts (readsWholeSources)
   // The bytes of an expert's staged plane p; the native rows are plane 0.
   [[nodiscard]] uint64_t stagedBytes(size_t p) const noexcept {
     return rows * (stored[0] ? stored[p] : p ? 0 : rowBytes);
@@ -100,6 +101,7 @@ ExpertLayout expertLayout(const gguf::StreamedExperts &experts, ops::MoeShape sh
                  {planes.plane0, planes.plane1, planes.meta}, {}};
     if (const auto stored = storedPlanes(repack))
       for (size_t p = 0; p < 3; ++p) layout[z].stored[p] = (*stored)[p].rowBytes;
+    layout[z].wholeSources = readsWholeSources(repack);
   }
   return layout;
 }
@@ -335,7 +337,8 @@ struct ExpertStore::Impl {
   [[nodiscard]] bool streams(uint32_t block) const noexcept { return sizes[blocks[block].size].streams; }
   // Adds to `reads` a group of the experts from `expert` on at the places
   // from `place` on of `staged`, `count` of them, read in pieces of at most
-  // pieceBytes (whole pages, or whole rows for a built run), and returns it.
+  // pieceBytes (whole pages, or whole rows for a built run), or of one whole
+  // expert where its rows read whole (readsWholeSources), and returns it.
   const Group &addGroup(Reads &reads, uint32_t block, uint32_t expert, uint32_t count, uint32_t place,
                         const Places &staged, uint64_t pieceBytes) const;
   // Where expert k of `group` starts in the staging, its projection z's
@@ -570,7 +573,13 @@ const ExpertStore::Impl::Group &ExpertStore::Impl::addGroup(Reads &reads, uint32
       Run &run = group.runs[z][p];
       run.at = at;
       run.bytes = bytes;
-      uint64_t piece = std::max(pieceBytes / projection.rowBytes, uint64_t{1}) * projection.rowBytes;
+      // Built rows read in pieces of whole rows, or of whole experts where
+      // reading any of an expert's rows reads all of its codes
+      // (readsWholeSources: GPTQ's, AWQ's), which a piece of its rows read
+      // again: two pieces of a Qwen3.6-35B-A3B expert's read 2.00 times its
+      // bytes, four of a Qwen3.5-122B-A10B's 4.00 times.
+      const uint64_t unit = projection.rowBytes * (projection.wholeSources ? projection.rows : 1);
+      uint64_t piece = std::max(pieceBytes / unit, uint64_t{1}) * unit;
       if (stored[p]) {
         // Widened to whole host pages: an uncached (F_NOCACHE) read skips the
         // buffer cache only when it starts and ends on them, in the file and
@@ -621,9 +630,8 @@ void ExpertStore::Impl::stage(uint32_t index, uint32_t capacity, ExpertStoreStat
     waiting[expert] = 0;
   };
   // A read-ahead's group is one expert, and its pieces follow one another.
-  // Of the pieces its readers still read (it is halted), the round waits for
-  // those of an expert it stages, a few hundred us at most, and keeps the
-  // places of the others.
+  // Wait only for reads of an expert being staged. Leave the other
+  // staging slots with their readers until those reads complete.
   const std::vector<Piece> &aheadPieces = ahead.reads.pieces;
   const SsdReaders::Batch *batch = ahead.batch.get();
   const auto reading = [&](size_t piece) { return piece < batch->taken() && !batch->ended(piece); };
@@ -634,7 +642,15 @@ void ExpertStore::Impl::stage(uint32_t index, uint32_t capacity, ExpertStoreStat
     const bool routed = ahead.block == index && waiting[group.expert];
     bool ended = true;
     for (size_t rest = piece; rest < end; ++rest) {
-      while (routed && reading(rest)) std::this_thread::yield();
+      if (routed && reading(rest)) {
+        // Hand a normal read straight on. If the read stalls, do not
+        // keep the host-step runner busy until it returns.
+        const auto until = AwakeClock::now() + std::chrono::microseconds(500);
+        do {
+          if (AwakeClock::now() < until) std::this_thread::yield();
+          else std::this_thread::sleep_for(std::chrono::microseconds(50));
+        } while (reading(rest));
+      }
       ended = ended && !reading(rest);
     }
     if (!ended) {
@@ -1147,6 +1163,8 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
     throw std::invalid_argument("an expert floor of " + std::to_string(options.floorBytes >> 20) +
                                 " MiB lies outside the smallest store and the store's " +
                                 std::to_string(options.memoryBytes >> 20) + " MiB");
+  for (const Impl::Block &block : impl.blocks)
+    for (const gguf::Repack &projection : block.experts.projections) validateStoredPlanes(projection);
   const uint64_t fixed = fixedBytesOf(geometry, blocks, shape);
   const uint64_t largest = options.bufferBytes && options.bufferBytes < backend.capabilities().maxBufferLengthBytes
                                ? options.bufferBytes

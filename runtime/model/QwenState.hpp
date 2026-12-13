@@ -355,6 +355,12 @@ public:
   // lane's context window alone; seal() moves the slot's buffers into the
   // cached state of `lengths`, which leaves the reservation empty.
   [[nodiscard]] std::shared_ptr<QwenStateReservation> reserve(metal::AllocationFailure &refusal);
+  // A reply captured into temporary prefill workspace. Its lane has
+  // just returned a window and two cells. Exchange at most one cell for
+  // a compressed one and copy the committed capture before any prefill.
+  [[nodiscard]] std::shared_ptr<const QwenCompositeState>
+  saveReply(const metal::MetalBuffer &cell, const metal::MetalBuffer &window, QwenLogicalLengths lengths,
+            const std::function<void(uint64_t)> &fund);
   // The codec's quantize and decode of the lane's cell, its other cell
   // standing in for a cached one: what preparing their pipelines reads, which
   // nothing runs.

@@ -2,6 +2,7 @@ import copy
 import json
 import unittest
 from itertools import product
+from types import SimpleNamespace
 from unittest import mock
 
 from dev.tests.server_fixtures import FakeRuntime, Harness, Plan
@@ -490,8 +491,12 @@ class ProtocolRecoveryTests(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertIn("100 tokens > 1", json.loads(raw)["error"]["message"])
         self.assertIn("image tokens alone", json.loads(raw)["error"]["message"])
+        pad = harness.app.tokenizer.convert_tokens_to_ids(
+            harness.app.chat_format.image_pad
+        )
+        image = SimpleNamespace(tokens=100)
         with self.assertRaises(api_errors.ContextLengthError) as caught:
-            harness.app._check_image_request_size(100, 1, 4)
+            harness.app._expand_image_pads([pad], [image], [0])
         self.assertEqual(caught.exception.input_tokens, 100)
         status, _, raw = harness.request("POST", "/v1/chat/completions", request_body())
         self.assertEqual(status, 400)

@@ -62,7 +62,7 @@ struct Machine final {
   uint64_t hostBytes = 0, otherBytes = 0, hostReserveBytes = 0, hostSpareReserveBytes = 0;
   uint64_t pageBytes = 0, indexPageBytes = 0;
   uint32_t extentPages = 256;
-  // A lane's state buffers: lane_state_bytes over the four lanes it plans.
+  // A lane's state buffers: lane_state_bytes, one lane's.
   uint64_t laneStateBytes = 0;
   // A decoding Spill lane's floor of the hot block cache.
   uint64_t laneHotFloorBytes = 0;
@@ -72,9 +72,10 @@ struct Machine final {
   uint32_t commandRows = model::ExecutionLimits::prefillTokenBudget;
 };
 
-// The Studio (36 GB) at --max-memory 18G serving Flash-Next Q2_0, its numbers
-// as /status reports them. Its store chunk of 954 slots puts the floor and cap
-// at 5724 and 6678 slots, the whole chunks nearest the recorded 5672 and 6679.
+// Flash-Next Q2_0 on the Studio (36 GB) at --max-memory 18G. Round the
+// reported cap of 6679 slots to whole chunks. A spill-capable plan gives
+// each lane all of lane_state_bytes and keeps the store at its cap
+// (expertFloorShare).
 const Machine kStudio18G{
     .name = "studio-18g",
     .profile = &test::kStudio18GFlashNextQ2,
@@ -87,9 +88,9 @@ const Machine kStudio18G{
     .hostSpareReserveBytes = 2'705'829'392,
     .pageBytes = 423'936,
     .indexPageBytes = 24'576,
-    .laneStateBytes = 276'496'384 / 4,
+    .laneStateBytes = 276'496'384,
     .laneHotFloorBytes = 408'944'640,
-    .store = {.unitBytes = 954 * kSlotBytes, .floor = 6, .cap = 7, .whole = 26},
+    .store = {.unitBytes = 954 * kSlotBytes, .floor = 7, .cap = 7, .whole = 26},
     .spill = {.fullPageBytes = 423'936,
               .indexPageBytes = 24'576,
               .slotBytes = 100,  // the test tier's slots (TestKvTier::slotBytes), as its quota counts them
@@ -99,6 +100,16 @@ const Machine kStudio18G{
               .groupPages = 256},
     .commandRows = 8192,
 };
+
+// Preserve the historical conversion and release schedules, including
+// their decode gap bounds, with lighter lanes and a reclaimable chunk.
+const Machine kStudio18GLegacy = [] {
+  Machine machine = kStudio18G;
+  machine.name = "studio-18g-legacy";
+  machine.laneStateBytes /= 4;
+  --machine.store.floor;
+  return machine;
+}();
 
 // Qwen3.6-35B-A3B at --max-memory 18G on the Studio, streaming its experts
 // without HiSparse: no Index pages, no Spill, the store's floor 10 of its 12
@@ -114,7 +125,7 @@ const Machine k35BStudio18G{
     .hostReserveBytes = 2'147'483'648,
     .hostSpareReserveBytes = 2'705'829'392,
     .pageBytes = 332'800,
-    .laneStateBytes = 181'469'184 / 4,
+    .laneStateBytes = 181'469'184,
     .store = {.unitBytes = 560 * 1'911'603, .floor = 10, .cap = 12, .whole = 18},
     .commandRows = 8192,
 };
@@ -241,17 +252,22 @@ struct Serving final {
   // Sends a request now.
   void submit(uint64_t id, std::vector<uint32_t> tokens, uint32_t output,
               engine::RequestPriority priority = engine::RequestPriority::Normal) {
-    submittedAt[id] = fixture.monotonic;
+    requestedOutput[id] = output;
     require(fixture.loop.receive(protocol::peer::serialize(frame(id, std::move(tokens), output, priority))),
             "a request frame was refused");
   }
-  [[nodiscard]] bool active(uint64_t id) const { return submittedAt.contains(id) && !ended.contains(id); }
-  // Reads what the loop wrote since the last step: each request's end.
+  [[nodiscard]] bool active(uint64_t id) const { return requestedOutput.contains(id) && !ended.contains(id); }
+  // Reads each request's output and end since the last step.
   void drain() {
     if (fixture.output.empty())
       return;
     for (const protocol::EngineEvent &event : reader.feed(fixture.output)) {
-      if (const auto *done = std::get_if<protocol::DoneEvent>(&event)) {
+      if (const auto *tokens = std::get_if<protocol::TokensEvent>(&event)) {
+        uint32_t &offset = emitted[tokens->requestId];
+        require(offset == tokens->sequenceOffset, "a request skipped or repeated an output offset");
+        offset += static_cast<uint32_t>(tokens->tokens.size());
+      } else if (const auto *done = std::get_if<protocol::DoneEvent>(&event)) {
+        require(emitted[done->requestId] == done->completionTokens, "a request ended with the wrong output count");
         ended.insert(done->requestId);
         endings[done->requestId] = {done->completionTokens, done->reason};
       } else if (const auto *error = std::get_if<protocol::ErrorEvent>(&event)) {
@@ -261,13 +277,20 @@ struct Serving final {
     }
     fixture.output.clear();
   }
+  void checkCompleted() const {
+    require(errors.empty(), errors.empty() ? "" : errors.front());
+    for (const auto &[id, output] : requestedOutput)
+      require(endings.contains(id) && endings.at(id) == std::pair{output, engine::EngineFinishReason::Length},
+              at(machine) + "request " + std::to_string(id) + " did not finish its output");
+    require(fixture.governor->ledger().claims().empty(), at(machine) + "a memory claim survived the requests");
+  }
   // Requests are in flight, yet no command has run for a resource wait since
   // `since` or the last command's end, and no claim waits that the engine
   // would still fail in time.
   [[nodiscard]] bool stalled(double since) const {
     since = std::max(since, lastCommandEnd);
     if (fixture.loop.commandInFlight() || fixture.monotonic - since <= engine::kResourceWaitTimeoutMilliseconds ||
-        std::ranges::none_of(submittedAt, [&](const auto &request) { return active(request.first); }))
+        std::ranges::none_of(requestedOutput, [&](const auto &request) { return active(request.first); }))
       return false;
     const engine::MemoryClaimsSnapshot claims = memory().claims;
     return !claims.waiting || claims.oldestMilliseconds > engine::kResourceWaitTimeoutMilliseconds;
@@ -310,8 +333,9 @@ struct Serving final {
   test::LoopFixture fixture;
   std::optional<test::FakeElasticPool> experts;
   double lastCommandEnd = 0.0;
-  std::map<uint64_t, double> submittedAt;
+  std::map<uint64_t, uint32_t> requestedOutput;
   std::set<uint64_t> ended;
+  std::map<uint64_t, uint32_t> emitted;
   // How each request that completed ended: its output and finish reason.
   std::map<uint64_t, std::pair<uint32_t, engine::EngineFinishReason>> endings;
   std::vector<std::string> errors;
@@ -396,33 +420,38 @@ struct ChurnEpisode final {
   double longestWait = 0.0;
 };
 
+constexpr double kWarningStart = 300'000.0, kWarningEnd = 420'000.0, kRelease = 600'000.0, kChurnEnd = 900'000.0;
+
+// Other applications leave the host a store chunk short of its spare
+// reserve: warned from 300 to 420 s, given back at 600 s.
+std::vector<test::HostEvent> hostEpisode(const Machine &machine) {
+  const uint64_t started = machine.fixedBytes + uint64_t{machine.store.cap} * machine.store.unitBytes;
+  const uint64_t episodeOther = machine.hostBytes - started - machine.hostSpareReserveBytes + machine.store.unitBytes;
+  return {{kWarningStart, episodeOther, engine::MemoryPressure::Warning},
+          {kWarningEnd, episodeOther, engine::MemoryPressure::Normal},
+          {kRelease, machine.otherBytes, engine::MemoryPressure::Normal}};
+}
+
 // A 15-minute churn of `prompts` through a host episode short of critical
 // pressure.
 ChurnEpisode churnThroughAHostEpisode(const ChurnPrompts &prompts) {
-  const Machine &machine = kStudio18G;
-  constexpr double episode = 300'000.0, warningEnd = 420'000.0, release = 600'000.0, end = 900'000.0;
-  constexpr double episodeEnd = release + 60'000.0;
-  // Other applications leave the host a store chunk short of its spare
-  // reserve: warned from 300 to 420 s, given back at 600 s.
-  const uint64_t started = machine.fixedBytes + uint64_t{machine.store.cap} * machine.store.unitBytes;
-  const uint64_t episodeOther = machine.hostBytes - started - machine.hostSpareReserveBytes + machine.store.unitBytes;
-  Serving serving(machine, {{episode, episodeOther, engine::MemoryPressure::Warning},
-                            {warningEnd, episodeOther, engine::MemoryPressure::Normal},
-                            {release, machine.otherBytes, engine::MemoryPressure::Normal}});
+  const Machine &machine = kStudio18GLegacy;
+  constexpr double episodeEnd = kRelease + 60'000.0;
+  Serving serving(machine, hostEpisode(machine));
   Churn churn(serving, {2, 0, 1}, prompts);
   uint64_t last = serving.experts->state().currentBytes;
   int direction = 0;
   std::map<int, uint32_t> turnsByLevel;  // per level of the host: 1 warning, 2 short, 3 the minute after
   bool episodeShrank = false;
   double oldestClaim = 0.0, oldestWait = 0.0;
-  churn.run(end, [&] {
+  churn.run(kChurnEnd, [&] {
     const double now = serving.now();
     const uint64_t current = serving.experts->state().currentBytes;
     if (current != last) {
       const int moved = current > last ? 1 : -1;
-      episodeShrank |= moved < 0 && now >= episode && now < release;
-      if (now >= episode && now < episodeEnd && direction && moved != direction)
-        ++turnsByLevel[now < warningEnd ? 1 : now < release ? 2 : 3];
+      episodeShrank |= moved < 0 && now >= kWarningStart && now < kRelease;
+      if (now >= kWarningStart && now < episodeEnd && direction && moved != direction)
+        ++turnsByLevel[now < kWarningEnd ? 1 : now < kRelease ? 2 : 3];
       direction = moved;
       last = current;
     }
@@ -473,7 +502,7 @@ std::string describe(const ChurnPrompts &prompts) {
 // The churn through the host episode in each of `workloads` keeps the store, turning it at most once a host level,
 // with bounded gaps and waits; a failure names every workload that broke a check.
 void churnsKeepTheirBounds(std::span<const ChurnPrompts> workloads) {
-  const Machine &machine = kStudio18G;
+  const Machine &machine = kStudio18GLegacy;
   std::string failures;
   ChurnEpisode longest;
   ChurnPrompts most;
@@ -541,6 +570,37 @@ void testChurnKeepsItsBoundsWhereLanesConvert() {
                                                      {.first = 63'543, .output = 1204},
                                                      {.first = 65'043, .output = 1904}}};
   churnsKeepTheirBounds(kWorkloads);
+}
+
+// With full states and no reclaimable expert chunk, a decoder can yield
+// during this churn. Its gap includes suspension and replay. Record that
+// gap separately from the bound for uninterrupted decoding above.
+void testSpillChurnResumesSuspendedLanes() {
+  const Machine &machine = kStudio18G;
+  constexpr ChurnPrompts prompts{.step = 13'200, .output = 1904};
+  Serving serving(machine, hostEpisode(machine));
+  Churn churn(serving, {2, 0, 1}, prompts);
+  const auto &suspended = serving.fixture.executor.suspendedIds;
+  size_t seen = 0;
+  bool decoderYielded = false;
+  churn.run(kChurnEnd, [&] {
+    for (; seen < suspended.size(); ++seen)
+      decoderYielded |= serving.emitted.contains(suspended[seen]);
+  });
+  require(decoderYielded, at(machine) + "no decoder yielded during the churn");
+  require(std::ranges::all_of(churn.rounds, [](uint32_t round) { return round >= 3; }),
+          at(machine) + "a worker did not finish two rounds in 15 minutes");
+  // A lane may still be suspended at the cutoff. Stop arrivals and
+  // drain all three workers, including the last partially emitted replies.
+  serving.run([&] { return serving.ended.size() == serving.requestedOutput.size(); }, {},
+              "the churn did not drain", 2 * kChurnEnd);
+  serving.checkCompleted();
+  const engine::EngineSnapshot counts = serving.fixture.loop.statusSnapshot();
+  require(counts.resourceResumptions == counts.resourceSuspensions,
+          at(machine) + "a suspended request did not resume");
+  note(at(machine) + std::to_string(counts.completed) + " requests, " + std::to_string(counts.resourceResumptions) +
+       " resumptions, " + std::to_string(counts.resourceReplayTokens) + " replayed tokens, longest decode gap " +
+       std::to_string(serving.fixture.loop.metricsSnapshot().decodeGap.maximumMilliseconds) + " ms");
 }
 
 // The engine harness running `profile`'s commands on its clock, a pass a
@@ -719,18 +779,21 @@ void testStarvedRequestsProgressBesideAttendedTraffic() {
   }
 }
 
-// Three 60K prompts at once, 2,000 tokens of output each, with the model's states written behind to the
-// SSD cache as the 35B's are; runs until they end, observing each step, and gives their prompts.
-std::vector<std::vector<uint32_t>> burst(Serving &serving, const std::function<void()> &observe) {
+// Three simultaneous requests with the 35B's state write-behind. By
+// default the first 60K prefill takes a store chunk as the 40K decodes.
+std::vector<std::vector<uint32_t>> burst(Serving &serving, const std::function<void()> &observe,
+                                         std::array<uint32_t, 3> sizes = {40'000, 60'000, 60'000},
+                                         uint32_t output = 512) {
   serving.fixture.executor.keptTier = std::make_shared<test::OffloadControl>();
   serving.fixture.executor.keptTier->ready = true;
   std::vector<std::vector<uint32_t>> prompts;
-  for (uint64_t id = 1; id <= 3; ++id) {
-    prompts.push_back(prompt(id, 60'000));
-    serving.submit(id, prompts.back(), 2'000);
+  for (const uint32_t tokens : sizes) {
+    const uint64_t id = prompts.size() + 1;
+    prompts.push_back(prompt(id, tokens));
+    serving.submit(id, prompts.back(), output);
   }
   serving.run([&] { return serving.ended.size() == 3; }, observe, "the burst did not end");
-  require(serving.errors.empty(), at(serving.machine) + "a request of the burst failed");
+  serving.checkCompleted();
   return prompts;
 }
 
@@ -746,7 +809,43 @@ std::vector<std::optional<uint64_t>> resumeBlocks(Serving &serving,
   return result;
 }
 
-// The 35B (store floor 0.85 of its cap) after a burst of three 60K prompts that took a store chunk: the
+// A second lane's state no longer fits beside a 60K prompt. The other
+// two requests wait while their predecessors decode, then use the freed
+// memory in turn. Resend the first prompt after both have displaced it.
+void testLongBurstQueuesThenRestoresTheOldestPrompt() {
+  const Machine &machine = k35BStudio18G;
+  Serving serving(machine);
+  std::set<uint64_t> waited;
+  const auto observe = [&] {
+    const engine::EngineSnapshot counts = serving.fixture.loop.statusSnapshot();
+    const engine::SchedulerSnapshot &schedule = counts.scheduler;
+    require(schedule.prefilling + schedule.decoding <= 1 && serving.experts->units() == machine.store.cap,
+            at(machine) + "the long burst overlapped lanes or took a store chunk");
+    if (schedule.decoding && schedule.waitingResources)
+      for (const auto &request : counts.activeRequests)
+        if (request.phase == engine::Phase::WaitingResources)
+          waited.insert(request.id);
+  };
+  const auto prompts = burst(serving, observe, {60'000, 60'000, 60'000}, 2'000);
+  require(waited.size() == 2, at(machine) + "expected two requests to wait beside a decoder");
+  // Only the final page needs recomputing. Check the rows the executor
+  // actually processed against the cache probe before the resend.
+  const auto &oldest = prompts.front();
+  const uint32_t cached = serving.fixture.cache.probe(oldest, {}).cachedTokens();
+  test::Executor &model = serving.fixture.executor;
+  const uint32_t reads = model.diskReads, rows = model.prefillRows;
+  model.restoreControl->ready = true;
+  serving.submit(4, oldest, kTokensPerCommand);
+  serving.run([&] { return !serving.active(4); }, {}, "the oldest prompt did not finish on resend");
+  serving.checkCompleted();
+  require(model.diskReads > reads && oldest.size() - cached <= engine::KvCache::pageTokens &&
+              model.prefillRows - rows == oldest.size() - cached,
+          at(machine) + "the oldest prompt did not resume from its disk state at the cached boundary");
+  note(at(machine) + "three 60K prompts finished 2,000 tokens each, the first restored " +
+       std::to_string(cached) + " tokens on resend");
+}
+
+// The 35B (store floor 0.85 of its cap) after a burst of a 40K and two 60K prompts that took a store chunk: the
 // chunk comes back no sooner than a quiet period after the burst took it and within a minute of the
 // last request's end, from cache that frees now (copied or dead cache, and the one state the idle
 // staging buffer writes): no demotion starts for it, the newest conversation's resume point stays in
@@ -791,7 +890,7 @@ void testRegrowthAfterABurstTakesOnlyCacheThatFreesNow() {
 // margin.
 void testCriticalTakesTheMarginASecondAndKeepsTheResumePoint() {
   const Machine &machine = k35BStudio18G;
-  constexpr double critical = 66'000.0, normal = 72'000.0;
+  constexpr double critical = 44'000.0, normal = 50'000.0;
   std::vector<test::HostEvent> script;
   for (double at = critical; at < normal; at += 500.0)
     script.push_back({at, machine.otherBytes, engine::MemoryPressure::Critical});
@@ -983,10 +1082,10 @@ void testAColdPromptStartsWithinTheOvertakesAmidCachedResends() {
 // the limit and the host hold every request, at twice the limit: with the same output and finish reason (the fake
 // model's tokens do not depend on the K/V it reads). SPLASH_SIM_RELEASE_SEEDS runs more seeds than the four.
 void testRandomSchedulesWithReleasesEndAsWithoutThem() {
-  Machine tight = kStudio18G;
+  Machine tight = kStudio18GLegacy;
   tight.name = "studio-17g";
   tight.limitBytes -= 1ULL << 30;
-  Machine ample = kStudio18G;
+  Machine ample = kStudio18GLegacy;
   ample.name = "studio-ample";
   ample.limitBytes *= 2;
   ample.hostBytes *= 2;
@@ -1033,8 +1132,8 @@ void testRandomSchedulesWithReleasesEndAsWithoutThem() {
     std::ranges::sort(schedule, {}, &Arrival::at);
     const double critical = double(pick(60, 180)) * 1'000.0;
     const std::vector<test::HostEvent> script{
-        {critical, kStudio18G.otherBytes, engine::MemoryPressure::Critical},
-        {critical + 3'000.0, kStudio18G.otherBytes, engine::MemoryPressure::Normal}};
+        {critical, tight.otherBytes, engine::MemoryPressure::Critical},
+        {critical + 3'000.0, tight.otherBytes, engine::MemoryPressure::Normal}};
     // A run's yields outside the critical pressure and the 5 s after it, the calm ones and those of promoted
     // lanes or lanes of their priority, and the tokens it replayed after yields (resource_replay_tokens).
     size_t calmYields = 0, promotedYields = 0;
@@ -1112,6 +1211,8 @@ std::span<const test::TestCase> simTests() {
       {"testStarvedRequestsProgressBesideAttendedTraffic", testStarvedRequestsProgressBesideAttendedTraffic},
       {"testChurnKeepsTheStoreThroughAHostEpisode", testChurnKeepsTheStoreThroughAHostEpisode},
       {"testChurnKeepsItsBoundsWhereLanesConvert", testChurnKeepsItsBoundsWhereLanesConvert},
+      {"testSpillChurnResumesSuspendedLanes", testSpillChurnResumesSuspendedLanes},
+      {"testLongBurstQueuesThenRestoresTheOldestPrompt", testLongBurstQueuesThenRestoresTheOldestPrompt},
       {"testRegrowthAfterABurstTakesOnlyCacheThatFreesNow", testRegrowthAfterABurstTakesOnlyCacheThatFreesNow},
       {"testCriticalTakesTheMarginASecondAndKeepsTheResumePoint",
        testCriticalTakesTheMarginASecondAndKeepsTheResumePoint},

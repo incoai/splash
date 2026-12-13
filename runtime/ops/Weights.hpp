@@ -83,6 +83,11 @@ struct ProjectionShape final {
   // tensors side by side it holds (Projection::sideBySide) or of the view it
   // is planned as (Projection::plannedAs); 0 for its own.
   uint32_t planOutputs = 0;
+  // The values of a row of its LoRA update's t = A x (ProjectionLora::values);
+  // zero when no adapter applies.
+  uint32_t loraValues = 0;
+  // The vocabulary head can receive an update in place in its FP32 output.
+  bool float32Output = false;
   auto operator<=>(const ProjectionShape &) const = default;
 };
 
@@ -163,6 +168,29 @@ struct BlockWeights final {
   std::vector<QuantizedSegment> segments;
 };
 
+// A LoRA adapter's update of a projection: a segment's output columns add
+// B (A x) of the projection's input x, with the module's scale folded
+// into the packed factors. `a` holds consecutive bf16 rows of shape
+// [slots * rank][inputSize] so one dispatch computes every t = A x.
+// Segments viewing the same tensor share a slot. The storage rank covers
+// the largest slot of this projection, padded with
+// zeros to whole GGUF_STAGED_STEP tiles. Without an update the rank is 0.
+struct ProjectionLora final {
+  struct Segment final {
+    // bf16 rows [the segment's outputSize][rank]; none: no update.
+    metal::MetalBuffer b;
+    uint32_t slot = 0;
+  };
+  uint32_t rank = 0;
+  uint32_t slots = 0;
+  QuantizedSegment a;
+  // One per segment of the projection.
+  std::vector<Segment> segments;
+  [[nodiscard]] explicit operator bool() const noexcept { return rank != 0; }
+  // The values of a row of t.
+  [[nodiscard]] uint32_t values() const noexcept { return slots * rank; }
+};
+
 // A projection of outputSize x inputSize. Its segments tile its leading
 // output columns in order: each takes every input and starts where the
 // previous one ends; the columns past the last are padding. A default value
@@ -205,7 +233,9 @@ public:
             weights ? uint32_t(128 * bytes / weights) : 0,
             weights && prefillInt8Formats,
             weights && decodeInt8Formats,
-            planOutputs_};
+            planOutputs_,
+            lora.values(),
+            destination == FloatOutput::Float32};
   }
 
   // Two or three projections of one input, each one unrotated tensor of one
@@ -243,6 +273,9 @@ public:
   // rotation and destination as it does; or, of an unrotated quantized
   // tensor, over the leading `inputs` inputs of each of its rows, whole quant
   // groups and meta units, which reads its planes as they are (planeInputs()).
+  // A view of rows keeps the tensor's LoRA update over its rows; a view of
+  // leading inputs has none, its caller adding the update's share of the
+  // inputs it leaves out as well.
   [[nodiscard]] Projection rows(const metal::MetalBackend &backend, std::initializer_list<RowRange> ranges) const;
   [[nodiscard]] Projection leadingInputs(uint32_t inputs) const;
   // Whether the view of leading inputs takes it: its own planes, not a view,
@@ -260,6 +293,10 @@ public:
   // the bf16 plan.
   FloatOutput destination = FloatOutput::BFloat16;
   InputRotation rotation;
+  // The projection's LoRA update, which Linear adds wherever it runs the
+  // projection; a loader attaches it (one ProjectionLora::Segment per
+  // segment).
+  ProjectionLora lora;
 
 private:
   BlockWeights weights_;
