@@ -183,13 +183,35 @@ std::array<uint64_t, prefillTensorCount> prefillTensorBytes(const RuntimeGeometr
   return result;
 }
 
+// The draft projects its context after all chunks' target layers, or in a
+// rebuild of its own. Those three intermediates can occupy the dead target
+// phase, past the carried rows (including the final hidden rows). Captures,
+// rotary tables and linear scratch remain live and must stay outside both.
+PrefillArenaLayout prefillArenaLayout(const TargetArenaLayout &target,
+                                     const std::array<uint64_t, prefillTensorCount> &sizes) {
+  PrefillArenaLayout result;
+  const auto place = [&](uint32_t i) {
+    result.offsets[i] = result.bytes;
+    result.bytes = checkedAdd(result.bytes, alignUp(sizes[i]), "prefill arena");
+  };
+  result.bytes = target.carriedBytes;
+  const auto context = [](uint32_t i) {
+    const auto tensor = static_cast<PrefillTensor>(i);
+    return tensor == PrefillTensor::ContextProjected || tensor == PrefillTensor::ContextHidden ||
+           tensor == PrefillTensor::ContextKv;
+  };
+  for (uint32_t i = 0; i < sizes.size(); ++i)
+    if (context(i)) place(i);
+  result.bytes = std::max(result.bytes, target.bytes);
+  for (uint32_t i = 0; i < sizes.size(); ++i)
+    if (!context(i)) place(i);
+  return result;
+}
+
 uint64_t prefillArenaBytes(const RuntimeGeometry &geometry,
                           const ops::ExecutionPlans &operators) {
-  uint64_t bytes = TargetArena::bytes(geometry.target, prefillTargetRows(geometry, operators));
-  for (uint64_t value : prefillTensorBytes(geometry, operators)) {
-    bytes = checkedAdd(bytes, alignUp(value), "prefill arena");
-  }
-  return bytes;
+  const auto target = targetArenaLayout(geometry.target, prefillTargetRows(geometry, operators));
+  return prefillArenaLayout(target, prefillTensorBytes(geometry, operators)).bytes;
 }
 
 uint64_t plannedPrefillBytes(const RuntimeGeometry &geometry,
