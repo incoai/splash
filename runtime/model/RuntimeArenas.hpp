@@ -557,6 +557,13 @@ constexpr uint32_t prefillTensorCount =
 [[nodiscard]] std::array<uint64_t, prefillTensorCount>
 prefillTensorBytes(const RuntimeGeometry &geometry,
                    const ops::ExecutionPlans &operators);
+struct PrefillArenaLayout final {
+  std::array<uint64_t, prefillTensorCount> offsets{};
+  uint64_t bytes = 0;
+};
+
+[[nodiscard]] PrefillArenaLayout prefillArenaLayout(
+    const TargetArenaLayout &target, const std::array<uint64_t, prefillTensorCount> &sizes);
 [[nodiscard]] uint64_t prefillArenaBytes(const RuntimeGeometry &geometry,
                                          const ops::ExecutionPlans &operators);
 // The arena's and the target's own prefill scratch (qwenTargetScratchBytes).
@@ -577,18 +584,16 @@ public:
     const auto layout = targetArenaLayout(geometry.target, target_.shape());
     transientBegin_ = layout.carriedBytes;
     transientBytes_ = layout.bytes - layout.carriedBytes;
-    uint64_t cursor = layout.bytes;
+    const auto placement = prefillArenaLayout(layout, sizes);
+    if (placement.bytes != bytes_) throw std::logic_error("prefill arena mismatch");
     for (uint32_t index = 0; index < sizes.size(); ++index) {
       if (sizes[index]) {
-        tensors_[index] = backend.view(base_, cursor, sizes[index]);
+        tensors_[index] = backend.view(base_, placement.offsets[index], sizes[index]);
         if (chunks_ > 1 && prefillGroupTensor(static_cast<PrefillTensor>(index)))
-          chunkViews_[index] = TargetArena::groupViews(backend, base_, cursor, sizes[index], chunks_);
+          chunkViews_[index] = TargetArena::groupViews(backend, base_, placement.offsets[index], sizes[index], chunks_);
       }
-      cursor += alignUp(sizes[index]);
     }
     if (chunks_ > 1) groupCell_ = groupCellBuffers(backend, get(PrefillTensor::GroupCell), geometry.target.stateLayout);
-    if (cursor != bytes_)
-      throw std::logic_error("prefill arena mismatch");
     // A target without RoPE has no table of its pairs; its draft's rotates.
     auto *target = static_cast<float *>(
         get(PrefillTensor::TargetInverseFrequencies).contents());
