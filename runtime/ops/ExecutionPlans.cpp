@@ -165,7 +165,8 @@ std::vector<uint32_t> ExecutionPlans::prefillRowClasses(std::optional<std::pair<
 // only at the accelerator tile's fewest rows, as they fill one 64-row tile
 // (selectFloatTile); and a MoE target's expert tile (32-row tiles once its
 // rows' routes outnumber its experts), its K partitions and whether the step
-// is narrow (MoePlan::narrow), which runs no gather. Its router's tile changes
+// is narrow (MoePlan::narrow), which runs no gather, and whether its expert
+// passes use int8 activations. Its router's tile changes
 // with them on no device. Its message gates' kernels compute a group of rows
 // of the least power of two that holds a step's (MessageGate::groupRows), its
 // block residual mixes run a threadgroup a row past 64 rows
@@ -181,7 +182,7 @@ std::vector<uint32_t> ExecutionPlans::decodeRowClasses(uint32_t mostRows,
     throw std::invalid_argument("a decode step takes one to the most lanes");
   const FloatTileCalibration &floats = calibration().floatTile;
   std::vector<uint32_t> first;
-  std::tuple<LinearTile, uint32_t, bool, uint32_t, bool, uint32_t, uint32_t, uint32_t, bool, uint32_t, uint32_t> last{};
+  std::tuple<LinearTile, uint32_t, bool, uint32_t, bool, bool, uint32_t, uint32_t, uint32_t, bool, uint32_t, uint32_t> last{};
   for (uint32_t rows = 1; rows <= mostRows; ++rows) {
     const LinearPlan plan = decodeLinear_.plan({{GGUF_TILE_COLUMNS, GGUF_TILE_COLUMNS}, rows});
     const LinearTile tile = plan.configuration().tile;
@@ -191,7 +192,8 @@ std::vector<uint32_t> ExecutionPlans::decodeRowClasses(uint32_t mostRows,
     if (moe)
       config = selectMoe(calibration(), linear_.int8Activations(), StepKind::Decode, moe->first, moe->second, rows);
     const std::tuple key{tile, named ? plan.storageRows() : 0, floats.neuralAccelerator && rows >= floats.minimumRows,
-                         uint32_t(config.expertTile), moe && MoE::plan(moe->first, rows, config).narrow(),
+                         uint32_t(config.expertTile), config.int8Passes,
+                         moe && MoE::plan(moe->first, rows, config).narrow(),
                          uint32_t(config.gateUpPartitions), uint32_t(config.downPartitions),
                          kernels.messageGates ? MessageGate::groupRows(rows) : 0u,
                          kernels.blockResidualMixes && BlockResidualMix::rowKernels(rows),

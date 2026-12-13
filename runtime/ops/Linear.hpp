@@ -387,7 +387,7 @@ struct UnitFormats;
 // The int8-activation paths a runtime's plans have selected so far, which each
 // plan that selects one marks (ExecutionPlans::activationsDescription): the
 // int8 prefill tile or expert passes in a prefill chunk's plans, the same
-// tile in a wide decode step's plans, and the int8 decode tiles in a prefill
+// paths in a decode step's plans, and the int8 decode tiles in a prefill
 // chunk's plans and in a decode step's.
 struct Int8PathsTaken final {
   std::atomic<bool> prefillTile{false}, decodePrefillTile{false}, prefillDecodeTiles{false}, decodeTiles{false};

@@ -88,7 +88,7 @@ public:
   // at most a verify block a lane, whose kernels it picks by its rows: its
   // projections' tile and staged height, as prefillRowClasses walks them, a
   // float projection's tile (selectFloatTile), and a MoE target's expert
-  // tile and K partitions (selectMoe) and whether the step is narrow
+  // tile, int8 passes and K partitions (selectMoe) and whether the step is narrow
   // (MoePlan::narrow) where `moe` names its blocks' shape and router format,
   // and the kernels `kernels` says its layers run that follow its rows: its
   // message gates' group of rows (MessageGate::groupRows), its block

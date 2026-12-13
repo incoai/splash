@@ -275,6 +275,93 @@ void decodeStepsTakeInt8TileOnWideProjections() {
   }
 }
 
+// The decode rule's two boundaries, 64 rows and 2048 columns, apply to
+// every int8 prefill format. The decode arena covers their codes and scales;
+// Apple9, unsupported formats, bf16 activations and draft plans keep bf16.
+void decodeInt8Boundaries() {
+  constexpr std::array scratchFields{&LinearScratchSize::input, &LinearScratchSize::sums,
+                                      &LinearScratchSize::partials, &LinearScratchSize::counters};
+  for (const uint32_t family : {9U, 10U, 11U}) {
+    const ExecutionPlans on(device(family), Int8Activations::On), off(device(family), Int8Activations::Off);
+    for (const uint32_t columns : {1984U, 2048U})
+      for (const uint32_t format : {GGUF_FMT_AF4G64, GGUF_FMT_AF5G64, GGUF_FMT_AF8G64, GGUF_FMT_Q80, GGUF_FMT_Q4K}) {
+        const Projection p(columns, 17408,
+                           BlockWeights{{QuantizedSegment::planes(format, columns, 17408, {}, {}, {})}});
+        const auto bound = on.decodeLinear().scratchSize(p.shape(), kStepRows);
+        for (const uint32_t rows : {64U, 65U, 96U, 128U})
+          for (const auto epilogue : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::UpWithGate}) {
+            const auto plan = on.decodeLinear().plan(p, rows, epilogue);
+            const auto bf16 = off.decodeLinear().plan(p, rows, epilogue);
+            const bool int8 = family >= 10 && columns == 2048 && rows > 64 && format != GGUF_FMT_Q4K;
+            require((plan.configuration().tile == LinearTile::GgufPrefillInt8) == int8 &&
+                        bf16.configuration().tile != LinearTile::GgufPrefillInt8 &&
+                        (int8 || plan.configuration() == bf16.configuration()) &&
+                        on.draftDecodeLinear().plan(p, rows, epilogue).configuration() == bf16.configuration(),
+                    "a decode projection crossed the int8 width, rows, format, device or precision boundary");
+            covers(bound, plan.scratchSize(), 1, scratchFields);
+          }
+      }
+  }
+}
+
+// The precision line names only paths selected by target plans: a narrow
+// projection and a 64-row step add no decode clause; a wide 65-row step or
+// a 96-row int8 expert pass does, without claiming an int8 prefill chunk.
+void decodePrecisionLineNamesSelectedPaths() {
+  const Projection narrow(1984, 17408,
+                          BlockWeights{{QuantizedSegment::planes(GGUF_FMT_AF4G64, 1984, 17408, {}, {}, {})}});
+  const Projection wide(2048, 17408,
+                        BlockWeights{{QuantizedSegment::planes(GGUF_FMT_AF4G64, 2048, 17408, {}, {}, {})}});
+  MoeShape shape{2048, 128, 8, 768};
+  shape.int8Experts = true;
+  const auto line = [](const ExecutionPlans &plans) { return plans.activationsDescription({}, 0, 0, {}, {}); };
+  const auto namesDecode = [&](const ExecutionPlans &plans) {
+    const auto description = line(plans);
+    require(description.find("prefill chunks") == std::string::npos,
+            "a decode-only plan added the precision line's prefill clause");
+    return description.find("decode steps of more than 64 rows") != std::string::npos;
+  };
+  for (const uint32_t family : {9U, 10U, 11U})
+    for (const Int8Activations setting : {Int8Activations::Off, Int8Activations::On}) {
+      const ExecutionPlans projections(device(family), setting), experts(device(family), setting);
+      const bool int8 = family >= 10 && setting == Int8Activations::On;
+      require(!namesDecode(projections), "the precision line named an unselected decode path");
+      static_cast<void>(projections.decodeLinear().plan(narrow, 65));
+      static_cast<void>(projections.decodeLinear().plan(wide, 64));
+      require(!namesDecode(projections), "the precision line named a bf16 decode projection");
+      static_cast<void>(projections.decodeLinear().plan(wide, 65));
+      static_cast<void>(experts.moe(shape, kRouterFormat, 95, StepKind::Decode));
+      require(!namesDecode(experts), "the precision line named bf16 expert passes");
+      static_cast<void>(experts.moe(shape, kRouterFormat, 96, StepKind::Decode));
+      require(namesDecode(projections) == int8 && namesDecode(experts) == int8,
+              "the precision line omitted or invented an int8 decode path");
+    }
+}
+
+// A decode class holds one set of kernels, including a switch to int8
+// expert passes within the staged tile's row groups: top 8 of 128 reaches
+// six routes an expert at 96 rows, between the 81- and 97-row classes.
+void decodeMoeClassesHoldTheirPlans() {
+  MoeShape shape{2048, 128, 8, 768};
+  shape.int8Experts = true;
+  for (const uint32_t family : {9U, 10U, 11U})
+    for (const Int8Activations setting : {Int8Activations::Off, Int8Activations::On}) {
+      const ExecutionPlans plans(device(family), setting);
+      const auto classes = plans.decodeRowClasses(kStepRows, std::pair{shape, kRouterFormat});
+      const auto workspace = plans.moeWorkspace(shape, kRouterFormat, kStepRows, StepKind::Decode);
+      for (size_t i = 0; i < classes.size(); ++i) {
+        const uint32_t last = i + 1 < classes.size() ? classes[i + 1] - 1 : kStepRows;
+        const auto expected = plans.moe(shape, kRouterFormat, last, StepKind::Decode).configuration();
+        for (uint32_t rows = classes[i]; rows <= last; ++rows) {
+          const auto plan = plans.moe(shape, kRouterFormat, rows, StepKind::Decode);
+          require(plan.configuration() == expected,
+                  "a decode class crosses the switch to int8 expert passes");
+          covers(workspace, plan.workspace(), 1, kMoeWorkspaceFields);
+        }
+      }
+    }
+}
+
 // MoE plans run the three expert passes on staged tiles on every GPU: a
 // verify block's 9 to 16 rows in place on 16-row tiles on Apple10 and
 // Apple11, each expert's routes one tile; otherwise, Apple9's verify block
@@ -677,6 +764,9 @@ int main() {
     draftPlans();
     ggufMoePlans();
     decodeStepsTakeInt8TileOnWideProjections();
+    decodeInt8Boundaries();
+    decodePrecisionLineNamesSelectedPaths();
+    decodeMoeClassesHoldTheirPlans();
     unknownCoreCount();
     memoryRates();
     prefillSplitsFollowTheDeviceRow();

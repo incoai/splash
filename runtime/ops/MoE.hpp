@@ -85,7 +85,7 @@ struct MoeShape final {
   bool sharedGate = true;
   // Whether every block's experts are resident and in a routing and formats
   // the int8 expert passes take (moeInt8Experts and RuntimeGeometry::from):
-  // its prefill plans then run the int8 passes and size their scratch
+  // its prefill and decode plans then run the int8 passes and size their scratch
   // (MoeConfig::int8Passes).
   bool int8Experts = false;
   // A biased selection ranks the experts by sigmoid(score) plus each one's
