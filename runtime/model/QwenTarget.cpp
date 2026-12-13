@@ -102,6 +102,10 @@ QwenTarget::~QwenTarget() = default;
 
 QwenTargetScratchBytes QwenTarget::allocatedScratchBytes() const noexcept { return {}; }
 
+std::vector<metal::MetalBuffer> QwenTarget::scratchBuffers() const { return {}; }
+
+void QwenTarget::writeScratchConstants() const {}
+
 const ops::Projection &QwenTarget::vocabularyProjection() const noexcept {
   return weightsBase_.logitsProjection;
 }

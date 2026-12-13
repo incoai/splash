@@ -182,6 +182,13 @@ Inkling2LoopSteps::Inkling2LoopSteps(const QwenTargetGeometry &geometry, const I
   decodeTensors_ = place(geometry_, shape_, true, 1, decodeBytes);
   prefill_ = backend_.allocateBuffer(prefillBytes, metal::BufferStorage::Shared, "inkling2-prefill-scratch");
   decode_ = backend_.allocateBuffer(decodeBytes, metal::BufferStorage::Shared, "inkling2-decode-scratch");
+  writeConstants();
+  requireStaging(prefillScratch(0), geometry_, kChunkRows);
+}
+
+std::vector<metal::MetalBuffer> Inkling2LoopSteps::buffers() const { return {prefill_, decode_}; }
+
+void Inkling2LoopSteps::writeConstants() const {
   // The rows the MoE adds its weighted sum to, which nothing writes, and the
   // fused gate's counters and a decode step's attention's, which each gate
   // and each layer's attention leaves zero.
@@ -190,7 +197,6 @@ Inkling2LoopSteps::Inkling2LoopSteps(const QwenTargetGeometry &geometry, const I
       std::memset(zeros.contents(), 0, zeros.sizeBytes());
   const metal::MetalBuffer attentionCounters = verifyScratch().attentionCounters;
   std::memset(attentionCounters.contents(), 0, attentionCounters.sizeBytes());
-  requireStaging(prefillScratch(0), geometry_, kChunkRows);
 }
 
 QwenTargetScratchBytes Inkling2LoopSteps::scratchBytes(const QwenTargetGeometry &geometry,

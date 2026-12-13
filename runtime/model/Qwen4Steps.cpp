@@ -238,6 +238,12 @@ Qwen4Steps::Qwen4Steps(const Qwen4ExpWeights &weights, const QwenTargetGeometry 
     decodeTensors_.push_back({tensor.field, tensor.rowBytes, tensor.fixedBytes, tensor.carried, cursor});
     cursor += alignUp(bytesOf(tensor, decodeStorageRows(geometry_.lanes)));
   }
+  writeConstants();
+}
+
+std::vector<metal::MetalBuffer> Qwen4Steps::buffers() const { return {prefill_, decode_}; }
+
+void Qwen4Steps::writeConstants() const {
   // The rows the MoE adds a block's output to, and the mix norms' counters.
   for (const Qwen4Scratch &scratch : {prefillScratch(0), verifyScratch(decodeStorageRows(geometry_.lanes))})
     for (const metal::MetalBuffer &zeros : {scratch.zeros, scratch.normCounters})
