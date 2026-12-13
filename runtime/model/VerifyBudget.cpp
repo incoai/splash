@@ -3,8 +3,6 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <cstdio>
-#include <cstdlib>
 #include <functional>
 #include <stdexcept>
 
@@ -84,34 +82,6 @@ double objective(std::span<const VerifyBudget::Label> labels, const Parameters &
   return value;
 }
 
-// A refit's model beside the prior and each position's labels (their count, mean feature and
-// empirical rate), where SPLASH_VERIFY_DEBUG is set: the calibration a family's prior should
-// hold, from a run long enough to refit. One line a refit, positions on it.
-void debugAcceptance(uint64_t cycles, bool samples, const VerifyBudget::Acceptance &fit,
-                     std::span<const VerifyBudget::Label> labels) {
-  if (!std::getenv("SPLASH_VERIFY_DEBUG"))
-    return;
-  std::fprintf(stderr, "verify-debug %s cycle=%llu labels=%zu slope=%.3f prior_slope=%.3f",
-               samples ? "sampled" : "greedy", static_cast<unsigned long long>(cycles), labels.size(),
-               double(fit.slope), double(VerifyBudget::kPrior.slope));
-  for (uint32_t position = 0; position < VerifyBudget::kPositions; ++position) {
-    double count = 0.0, accepted = 0.0, feature = 0.0;
-    for (const VerifyBudget::Label &label : labels)
-      if (label.position == position) {
-        count += 1.0;
-        accepted += label.accepted ? 1.0 : 0.0;
-        feature += label.feature;
-      }
-    const double mean = count > 0.0 ? feature / count : 0.0;
-    const double predicted =
-        count > 0.0 ? 1.0 / (1.0 + std::exp(-(double(fit.slope) * mean + fit.intercepts[position]))) : 0.0;
-    std::fprintf(stderr, " pos%u n=%.0f emp=%.3f mean=%.2f pred=%.3f int=%.3f prior_int=%.3f", position,
-                 count, count > 0.0 ? accepted / count : 0.0, mean, predicted,
-                 double(fit.intercepts[position]), double(VerifyBudget::kPrior.intercepts[position]));
-  }
-  std::fprintf(stderr, "\n");
-}
-
 } // namespace
 
 std::vector<VerifyBudget::Label> VerifyBudget::treeLabels(std::span<const uint32_t> tokens,
@@ -168,7 +138,6 @@ void VerifyBudget::observe(std::span<const Lane> lanes) {
       if (labels_[samples].empty()) continue;
       const std::vector<Label> kept = labels(samples);
       acceptance_[samples] = fit(kept, acceptance_[samples]);
-      debugAcceptance(cycles_, samples, acceptance_[samples], kept);
     }
 }
 

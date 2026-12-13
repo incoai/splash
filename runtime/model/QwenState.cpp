@@ -51,12 +51,24 @@ void copyExact(const MetalBuffer &destination, const MetalBuffer &source,
   const uint64_t chunk = (bytes + kThreads - 1) / kThreads;
   std::array<std::thread, kThreads - 1> workers;
   uint32_t started = 0;
-  for (uint32_t index = 1; index < kThreads; ++index) {
-    const uint64_t begin = std::min(bytes, uint64_t{index} * chunk);
-    const uint64_t end = std::min(bytes, begin + chunk);
-    if (begin >= end)
-      break;
-    workers[started++] = std::thread([to, from, begin, end] { std::memcpy(to + begin, from + begin, end - begin); });
+  try {
+    for (uint32_t index = 1; index < kThreads; ++index) {
+      const uint64_t begin = std::min(bytes, uint64_t{index} * chunk);
+      const uint64_t end = std::min(bytes, begin + chunk);
+      if (begin >= end)
+        break;
+      workers[started++] = std::thread([to, from, begin, end] { std::memcpy(to + begin, from + begin, end - begin); });
+    }
+  } catch (...) {
+    // A thread the system would not start: finish its ranges here, then
+    // join those that started below.
+    for (uint32_t index = started + 1; index < kThreads; ++index) {
+      const uint64_t begin = std::min(bytes, uint64_t{index} * chunk);
+      const uint64_t end = std::min(bytes, begin + chunk);
+      if (begin >= end)
+        break;
+      std::memcpy(to + begin, from + begin, end - begin);
+    }
   }
   std::memcpy(to, from, std::min(bytes, chunk));
   for (uint32_t index = 0; index < started; ++index)
