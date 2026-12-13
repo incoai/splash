@@ -1,4 +1,5 @@
 import json
+import time
 import unittest
 
 from dev.tests.server_fixtures import (
@@ -1246,6 +1247,35 @@ class ResponsesTests(HarnessTestCase):
                 {"role": "user", "content": "hello"},
                 {"role": "assistant", "content": "hi"},
                 {"role": "system", "content": "Answer in French."},
+                {"role": "user", "content": "again"},
+            ],
+        )
+
+    def test_many_assistant_items_merge_without_copying_again(self):
+        """Adding each item's text copied the text so far again: 10,000
+        message and reasoning items of 1,000 characters each took 2.2 s on an
+        M5 Pro, where collecting them once takes 10 ms."""
+        text = "x" * 1000
+        assistant = {"type": "message", "role": "assistant", "content": text}
+        reasoning = {
+            "type": "reasoning",
+            "summary": [{"type": "summary_text", "text": text}],
+        }
+        started = time.monotonic()
+        messages = responses_dialect.normalize_input(
+            None,
+            [assistant, reasoning] * 10_000
+            + [{"type": "message", "role": "user", "content": "again"}],
+        )
+        self.assertLess(time.monotonic() - started, 0.5)
+        self.assertEqual(
+            messages,
+            [
+                {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": text}] * 10_000,
+                    "reasoning_content": text * 10_000,
+                },
                 {"role": "user", "content": "again"},
             ],
         )

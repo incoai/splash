@@ -29,6 +29,11 @@ enum class QwenFfnKind : uint8_t { Dense, SparseMoe };
 // the agents' tool calls and turn ends, and a replay of the 27B's agent
 // cycles puts what they would lose at 5.5% of their tokens.
 inline constexpr ops::DraftVocabulary kQwenDraftVocabulary{148'288, 248'000};
+// The subset a Qwen draft tries first: kQwenDraftVocabulary's first tokens
+// below 95,724 hold every Latin-script and code token of them, and 95,724 to
+// 148,274 are CJK alone (52,551 tokens). Its head is 96,064 rows, 35% fewer;
+// a lane whose tokens leave it proposes from kQwenDraftVocabulary.
+inline constexpr ops::DraftVocabulary kQwenNarrowDraftVocabulary{95'744, 248'000};
 
 // The dimensions and tokens of a Qwen hybrid target: GDN layers, every
 // fullAttentionPeriod-th layer an attention layer instead (every layer with
@@ -107,6 +112,9 @@ struct QwenTargetDimensions {
   // (Flint's mixes its scripts through all its tokens: its first 98,304 hold
   // 98.1% of English text's tokens and 88.5% of Russian text's).
   ops::DraftVocabulary draftVocabulary{};
+  // A narrower subset of draftVocabulary, which a lane's steps propose from
+  // while its tokens lie in it (DFlashDraft::step), none for none.
+  ops::DraftVocabulary narrowDraftVocabulary{};
   // The finish of its vocabulary head's logits (ops::LogitFinish), which
   // every target's head applies (QwenTarget::addHead), zero for none: a
   // softcap c tanh(l / c) of its tokens' logits, and its tokens, the first
@@ -188,6 +196,10 @@ struct QwenTargetDimensions {
   // rounded to int8 where an int8-activation path takes them (ops::Int8Activations), unless the family's default is
   // bf16 because those paths gain it little.
   ops::Int8Activations activations = ops::Int8Activations::On;
+  // The KV formats its starts take (--kv-format, kv::FormatFacts): INT8 and
+  // BF16, every family's, and a format its attention was trained with
+  // (Qwen4-35B-A3B's NVFP4). Any other start stops (kvFormatRefusal).
+  kv::Formats kvFormats = kv::kElementFormats;
 
   [[nodiscard]] constexpr bool
   isFullAttentionLayer(uint32_t layer) const noexcept {

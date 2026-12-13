@@ -283,10 +283,21 @@ TargetSamplingParams Sampling::selection(std::span<const SamplingPolicy> policie
 void Sampling::addSelection(metal::CommandGraph &graph, const TargetSamplingParams &params,
                             std::span<const SamplingPolicy> policies, const SamplingBuffers &buffers,
                             const TargetRows &rows) const {
+  const uint32_t lanes = static_cast<uint32_t>(policies.size());
+  // Only a selection with a lane that excludes a token dispatches its
+  // exclusion, before any kernel selects.
+  ExcludedTokenParams excluded{};
+  excluded.vocabulary = vocabulary_;
+  bool excludes = false;
+  for (uint32_t lane = 0; lane < lanes; ++lane) {
+    excluded.token[lane] = policies[lane].excludedToken;
+    excludes = excludes || excluded.token[lane] != SPLASH_NO_TOKEN;
+  }
+  if (excludes)
+    graph.add("decode_sample_exclude", {buffers.logits, buffers.laneRows}, excluded, {lanes, 1, 1}, {1, 1, 1});
   // Greedy and sampled lanes run their own kernels, each over a grid of a
   // lane's rows by lanes; the groups of the other kind's lanes, and those
   // past a lane's rows, return at once.
-  const uint32_t lanes = static_cast<uint32_t>(policies.size());
   const uint32_t most = rows.laneCap;
   if (params.sampling_mask != (uint32_t{1} << lanes) - 1) {
     graph.add("decode_sample_argmax_sharded",
@@ -328,9 +339,10 @@ void Sampling::addSelection(metal::CommandGraph &graph, const TargetSamplingPara
 }
 
 void Sampling::addAcceptance(metal::CommandGraph &graph, AcceptanceBuffers buffers, const StepRows &step,
-                             std::span<const uint32_t> maximumRetained, const StopTokens &stopTokens) const {
+                             std::span<const uint32_t> maximumRetained, const StopTokens &stopTokens,
+                             std::span<const ThinkingEnds> thinkingEnds) const {
   requireStepRows(step);
-  if (maximumRetained.size() != step.lanes)
+  if (maximumRetained.size() != step.lanes || (!thinkingEnds.empty() && thinkingEnds.size() != step.lanes))
     throw std::invalid_argument("invalid DFlash acceptance batch");
   const uint32_t lanes = step.lanes;
   AcceptBatchParams params{};
@@ -340,6 +352,9 @@ void Sampling::addAcceptance(metal::CommandGraph &graph, AcceptanceBuffers buffe
     if (!maximumRetained[lane] || maximumRetained[lane] > step.laneCap)
       throw std::invalid_argument("invalid DFlash retention limit");
     params.remaining[lane] = maximumRetained[lane];
+    const ThinkingEnds ends = thinkingEnds.empty() ? ThinkingEnds{} : thinkingEnds[lane];
+    params.thinking_close[lane] = ends.close;
+    params.thinking_also_ends[lane] = ends.alsoEnds;
   }
   // A lane reads its rows' tokens, tree rows and selections.
   const uint64_t end = step.rows;

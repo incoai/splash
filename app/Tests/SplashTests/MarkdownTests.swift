@@ -129,6 +129,29 @@ extension TranscriptTests {
         #expect(checks == [1, 1, 0, 1, 1, 1, 1, 1, 1, 0, 1], "\(checks)")
     }
 
+    /// A paragraph of a formula's open marks that never close, as a model caught repeating one
+    /// writes, is searched for its close mark once. Searched from each open mark through the rest
+    /// of the paragraph, such a reply cost the square of its length on every frame it streamed.
+    @Test func openMarksThatNeverCloseAreSearchedOnce() async throws {
+        let searches = try await drawn(#"""
+            let searches = 0
+            const methods = ['indexOf', 'lastIndexOf'].map(name => [name, String.prototype[name]])
+            for (const [name, method] of methods) {
+              String.prototype[name] = function (search, ...rest) {
+                if (['\\)', '\\]', '$$'].includes(search)) searches += 1
+                return method.call(this, search, ...rest)
+              }
+            }
+            try {
+              markdown.draw(document.createElement('div'), `x ${'\\( '.repeat(2000)}\n\ny ${'a\\[b '.repeat(2000)}`)
+            } finally {
+              for (const [name, method] of methods) String.prototype[name] = method
+            }
+            return searches
+            """#, as: Int.self)
+        #expect(searches == 2)
+    }
+
     /// A code block's copy button, clicked while its reply streams, keeps its check for its time:
     /// the block drawn again as the text grows is the same block, the check no part of the text.
     @Test func aCopiedCheckStaysAsTheReplyStreams() async throws {

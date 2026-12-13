@@ -224,11 +224,12 @@ void GDN::addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &back
 
 PreparedInput GDN::addDecode(metal::CommandGraph &graph, GdnDecodeBuffers buffers,
                              GdnShape shape, uint32_t layer,
-                             GdnStateStrides state, GdnHeadOrder order, LinearInput input) {
+                             GdnStateStrides state, GdnHeadOrder order, LinearInput input,
+                             uint32_t simdgroups) {
   const uint32_t lanes = static_cast<uint32_t>(buffers.tapes.size());
   // Each lane holds 1 to laneCap of the step's rows.
   if (!lanes || lanes > SPLASH_MAXIMUM_BATCH_WIDTH || !state.valid() || !buffers.laneCap ||
-      buffers.laneCap > SPLASH_TARGET_VERIFY_ROWS || buffers.rows < lanes)
+      buffers.laneCap > SPLASH_TARGET_VERIFY_ROWS || buffers.rows < lanes || (simdgroups != 8 && simdgroups != 16))
     throw std::invalid_argument("invalid GDN decode geometry");
   const CompiledGdn &kernel = compiledGdn(shape);
   GDNDecodeBatchParams params{headFlags(shape, order),
@@ -291,11 +292,17 @@ PreparedInput GDN::addDecode(metal::CommandGraph &graph, GdnDecodeBuffers buffer
   if (prepare)
     bindings.insert(bindings.end(), {buffers.linearScratch.input, buffers.linearScratch.sums});
   const std::string name = std::string("verify_gdn_fused") + tableSuffix(input) + std::string(kernel.suffix);
-  graph.add(stateKernel(normKernel(name, buffers.mixerNorm, shape.headDimension), state.format) +
+  graph.add(stateKernel(normKernel(name, buffers.mixerNorm, shape.headDimension) + (simdgroups == 16 ? "_sg16" : ""),
+                        state.format) +
                 (most > SPLASH_GDN_NARROW_ROWS ? "_r16" : ""),
-            std::move(bindings), params, {shape.valueHeads, lanes, 1});
+            std::move(bindings), params, {shape.valueHeads, lanes, 1}, {32 * simdgroups, 1, 1});
   if (!prepare) return {};
   return {buffers.hidden, input};
+}
+
+uint32_t GDN::decodeSimdgroups(const GdnShape &shape, uint32_t lanes, uint32_t cores,
+                               uint32_t ownCoreSimdgroups) noexcept {
+  return uint64_t{shape.valueHeads} * lanes <= cores ? ownCoreSimdgroups : 8;
 }
 
 void GDN::addFold(metal::CommandGraph &graph, GdnFoldBuffers buffers, GdnShape shape,

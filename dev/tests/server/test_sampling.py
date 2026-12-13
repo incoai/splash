@@ -385,6 +385,68 @@ class SamplingTests(HarnessTestCase):
         sampling = app.prepare(chat_body(temperature=0.2), deadline=FOREVER).sampling
         self.assertEqual(sampling.temperature, 0.2)
 
+    def test_thinking_off_samples_as_thinking_on(self):
+        """A request that turns thinking off gets its family's sampling, the
+        one a request that thinks gets, through every API and every way it
+        turns thinking off: Splash keeps no sampling of its own for answers
+        without thinking, for 122B's temperature 0.6 as for Qwen's 1.0."""
+        cases = (
+            ("/v1/chat/completions", chat_body(), None),
+            ("/v1/chat/completions", chat_body(reasoning_effort="high"), True),
+            ("/v1/chat/completions", chat_body(reasoning_effort="none"), False),
+            ("/v1/chat/completions", chat_body(enable_thinking=False), False),
+            (
+                "/v1/chat/completions",
+                chat_body(chat_template_kwargs={"enable_thinking": False}),
+                False,
+            ),
+            (
+                "/v1/responses",
+                responses_body(store=False, reasoning={"effort": "high"}),
+                True,
+            ),
+            (
+                "/v1/responses",
+                responses_body(store=False, reasoning={"effort": "none"}),
+                False,
+            ),
+            (
+                "/v1/messages",
+                anthropic_body(
+                    thinking={"type": "enabled", "budget_tokens": 1024}, max_tokens=1100
+                ),
+                True,
+            ),
+            ("/v1/messages", anthropic_body(thinking={"type": "disabled"}), False),
+        )
+        qwen = [f for f in families.FAMILIES if f.chat_format is families.QWEN]
+        self.assertIn(families.QWEN3_5_122B_SAMPLING, [f.sampling for f in qwen])
+        for family in qwen:
+            args = mock.Mock(sampling_default=[])
+            harness = self.harness(
+                sampling_defaults=serve_main._sampling_defaults(family, args)
+            )
+            runtime = harness.backend.runtime
+            expected = (
+                family.sampling.temperature,
+                family.sampling.top_p,
+                family.sampling.top_k,
+            )
+            for path, body, thinks in cases:
+                with self.subTest(family=family.name, path=path, body=body):
+                    body = {**body}
+                    body.pop("temperature")
+                    runtime.requests.clear()
+                    status, _, payload = harness.request("POST", path, body)
+                    self.assertEqual(status, 200, payload)
+                    template = harness.tokenizer.templates[-1][1]
+                    self.assertEqual(template.get("enable_thinking"), thinks)
+                    sampling = runtime.requests[-1].frame.sampling
+                    self.assertEqual(
+                        (sampling.temperature, sampling.top_p, sampling.top_k),
+                        expected,
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

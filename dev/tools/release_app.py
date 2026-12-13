@@ -9,6 +9,7 @@ Developer ID or the notary service, and writes dist/release/VERSION-dry-run."""
 
 import argparse
 import collections
+import ctypes
 import json
 import os
 import plistlib
@@ -17,6 +18,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
@@ -176,7 +178,9 @@ def checkout_problems(version):
         ).stdout.rstrip()
 
     problems = []
-    changed = [line[3:] for line in git("status", "--porcelain").splitlines()]
+    # Untracked files whatever status.showUntrackedFiles says.
+    status = git("status", "--porcelain", "--untracked-files=normal")
+    changed = [line[3:] for line in status.splitlines()]
     if changed:
         problems.append(f"the checkout has changes: {', '.join(changed)}")
     tagged = git("rev-parse", f"refs/tags/{version}^{{commit}}")
@@ -270,11 +274,16 @@ def command_line(version, macos_min):
     """The command line's files of release version, as make package and make
     package-bottle leave them in dist/: the runtime archive, its checksum file
     and the bottles, which the release carries, and the formula, which goes to
-    the tap; and why they are not ready, or None."""
+    the tap; and why they are not ready, or None. The archive must be built
+    from a clean checkout of HEAD, the commit the release makes the app of, as
+    its release.json records (package.main), and the formula must name it and
+    the bottles, which Homebrew builds from it."""
     dist = ROOT / "dist"
-    archive = dist / f"{package.archive_name(version, macos_min)}.tar.gz"
+    name = package.archive_name(version, macos_min)
+    archive = dist / f"{name}.tar.gz"
     bottles = sorted(dist.glob(f"splash-{version}.*.bottle.tar.gz"))
-    files = [archive, archive.with_name(f"{archive.name}.sha256"), *bottles]
+    sidecar = archive.with_name(f"{archive.name}.sha256")
+    files = [archive, sidecar, *bottles]
     formula = dist / "splash.rb"
     missing = [path.name for path in files if not path.is_file()]
     if not bottles:
@@ -284,14 +293,59 @@ def command_line(version, macos_min):
             f"dist/ has no {', '.join(missing)}: make package and make package-bottle"
         )
         return files, formula, problem
+    return files, formula, command_line_problem(version, files, formula)
+
+
+def command_line_problem(version, files, formula):
+    """Check both the proposed files and the copies and links the release
+    made of them. A concurrent package build can replace a path in dist/."""
+    archive, sidecar, *bottles = files
+    name = archive.name.removesuffix(".tar.gz")
+    # An archive whose release.json is missing or unreadable, as one copied
+    # in by hand or damaged, records no checkout.
+    try:
+        with tarfile.open(archive) as opened:
+            record = opened.extractfile(f"{name}/release.json")
+            built = json.load(record) if record else None
+    except (OSError, tarfile.TarError, KeyError, ValueError):
+        built = None
+    if not isinstance(built, dict):
+        built = {}
+    head = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True
+    ).stdout.strip()
+    if not head or built.get("commit") != head or built.get("clean") is not True:
+        problem = (
+            f"{archive.name} is not built from a clean checkout of HEAD: remove "
+            f"dist/'s files of {version}, then make package and make package-bottle"
+        )
+        return problem
+    if built.get("version") != version:
+        return f"{archive.name} does not record version {version}"
+    checksum = package.digest(archive)
+    if sidecar.read_bytes().strip() != checksum.encode():
+        return f"{sidecar.name} does not match {archive.name}"
+    # The generated formula declares the archive's sha256 alone and each
+    # bottle's against its platform tag. A hash in a comment names neither.
+    expected = [("", checksum)]
+    for bottle in bottles:
+        tag = bottle.name.removeprefix(f"splash-{version}.").removesuffix(
+            ".bottle.tar.gz"
+        )
+        expected.append((tag, package.digest(bottle)))
     text = formula.read_text() if formula.is_file() else ""
-    if not all(package.digest(path) in text for path in (archive, *bottles)):
+    declared = re.findall(
+        r'^[ \t]*sha256[ \t]+(?:[^#"\n]*?(\w+):[ \t]*)?"([0-9a-f]{64})"[ \t]*$',
+        text,
+        re.MULTILINE,
+    )
+    if sorted(declared) != sorted(expected):
         problem = (
             f"dist/splash.rb is not the formula of {archive.name} and its bottle: "
             "make package-bottle"
         )
-        return files, formula, problem
-    return files, formula, None
+        return problem
+    return None
 
 
 def precheck(app):
@@ -494,11 +548,26 @@ end
 """
 
 
-def make(args, folder, identity, team, carried, run):
-    """Make release args.version in folder: build, sign, notarize and check
-    the app and its disk image, then add the command line's files and
-    formula, carried, unless that is None, the checksums, the notes, the
-    appcast and, unless it is a release candidate, the cask."""
+def make(args, folder, identity, team, carried, release_key, run):
+    """Make release args.version in folder: take the checked command line
+    files before the two notarizations, build, sign, notarize and check the
+    app and its disk image, then add the checksums, the notes, the
+    appcast, unless there is no release_key to sign it with, and, unless it
+    is a release candidate, the cask."""
+    if carried:
+        files, formula = carried
+        for path in files:
+            # The small checksum may be edited in dist/ after release.
+            if path.suffix == ".sha256":
+                shutil.copyfile(path, folder / path.name)
+            else:
+                os.link(path, folder / path.name)
+        (folder / "Formula").mkdir()
+        staged_formula = folder / "Formula" / f"{FORMULA}.rb"
+        shutil.copyfile(formula, staged_formula)
+        staged_files = [folder / path.name for path in files]
+        if problem := command_line_problem(args.version, staged_files, staged_formula):
+            raise RuntimeError(f"staged command line: {problem}")
     app = package_app.build_app(
         ROOT / "dist", args.version, args.macos_min, "-" if run.dry_run else identity
     )
@@ -523,12 +592,6 @@ def make(args, folder, identity, team, carried, run):
     notarize(image, notary, folder / "notary" / f"{image.name}.json", run)
     verify(image, args.version, team, run)
     os.link(image, folder / "Splash.dmg")
-    if carried:
-        files, formula = carried
-        for path in files:
-            os.link(path, folder / path.name)
-        (folder / "Formula").mkdir()
-        shutil.copyfile(formula, folder / "Formula" / f"{FORMULA}.rb")
     # The disk images and the archives, not the files that describe them.
     (folder / "SHA256SUMS").write_text(
         checksums(
@@ -536,7 +599,7 @@ def make(args, folder, identity, team, carried, run):
         )
     )
     shutil.copyfile(args.notes, folder / "notes.md")
-    if package_app.SPARKLE_PUBLIC_KEY:
+    if package_app.SPARKLE_PUBLIC_KEY and release_key:
         feed = appcast.generate(image, args.notes, args.version, args.sparkle_key_file)
         appcast.check(
             feed,
@@ -547,6 +610,8 @@ def make(args, folder, identity, team, carried, run):
             previous_release(args.version),
         )
         (folder / "appcast.xml").write_bytes(feed)
+    elif package_app.SPARKLE_PUBLIC_KEY:
+        print("Skipped appcast.xml: there is no release key.")
     else:
         print(
             "Skipped appcast.xml: SPARKLE_PUBLIC_KEY in dev/tools/package_app.py "
@@ -609,6 +674,19 @@ def publishing(version, folder, assets):
     ]
 
 
+def finish(staged, folder, dry_run):
+    """Only a completed dry run may replace its predecessor. A real release
+    must not replace even an empty directory created during notarization."""
+    if dry_run and folder.exists():
+        shutil.rmtree(folder)
+    # macOS renamex_np checks for an existing name and renames in one call.
+    rename_excl = 0x00000004  # RENAME_EXCL, sys/stdio.h
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.renamex_np(os.fsencode(staged), os.fsencode(folder), rename_excl):
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), str(folder))
+
+
 def main(argv=None):
     args = parse_args(argv)
     release = ROOT / "dist/release" / args.version
@@ -621,10 +699,19 @@ def main(argv=None):
             "there are no notary credentials: NOTARY_PROFILE, or NOTARY_KEY, "
             "NOTARY_KEY_ID and NOTARY_ISSUER"
         )
+    # The release key's private half, which signs the appcast once both
+    # notarizations are done: SPARKLE_KEY_FILE's, or the keychain item
+    # generate_appcast reads.
+    release_key = bool(args.sparkle_key_file) or appcast.keychain_holds_key()
     if not package_app.SPARKLE_PUBLIC_KEY:
         problems.append(
             "SPARKLE_PUBLIC_KEY in dev/tools/package_app.py is empty, and apps "
             "built without it check for no update"
+        )
+    elif not release_key:
+        problems.append(
+            f"there is no release key: no keychain holds one for {appcast.ACCOUNT}, "
+            "and SPARKLE_KEY_FILE is not set"
         )
     if release.exists():
         problems.append(f"{release} exists")
@@ -640,8 +727,6 @@ def main(argv=None):
         )
         for problem in problems:
             print(f"A release would stop here: {problem}.")
-        if folder.exists():
-            shutil.rmtree(folder)
     elif problems:
         sys.exit("\n".join(f"error: {problem}" for problem in problems))
     run = Runner(args.dry_run)
@@ -649,11 +734,11 @@ def main(argv=None):
     staged = Path(tempfile.mkdtemp(prefix=f".{folder.name}-", dir=folder.parent))
     run.shown[str(staged)] = str(release)
     try:
-        make(args, staged, args.sign or UNSET_IDENTITY, team, carried, run)
+        make(args, staged, args.sign or UNSET_IDENTITY, team, carried, release_key, run)
+        finish(staged, folder, args.dry_run)
     except BaseException:
         print(f"Stopped; what it made is in {staged}.", file=sys.stderr)
         raise
-    staged.replace(folder)
     print(f"Wrote {folder}:")
     for path in sorted(folder.rglob("*")):
         if path.is_file():

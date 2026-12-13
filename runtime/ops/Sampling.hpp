@@ -53,6 +53,16 @@ struct ThinkingCutoff final {
   }
 };
 
+// The tokens past which a lane's acceptance retains none of its path's rows:
+// the close and alsoEnds of a lane that thinks strictly (Model.hpp
+// RequestStrictThinking) or whose model opens its thinking itself (Model.hpp
+// ThinkingBudget::start), and such a model's opening's last token, as its
+// close, while no block of it is open; none for other lanes.
+struct ThinkingEnds final {
+  uint32_t close = SPLASH_NO_TOKEN;
+  uint32_t alsoEnds = SPLASH_NO_TOKEN;
+};
+
 // One lane's target policy. The defaults are a request's: greedy, and a
 // sampling lane keeps every token.
 struct SamplingPolicy final {
@@ -75,6 +85,10 @@ struct SamplingPolicy final {
   // While the lane thinks under a budget, where that budget runs out; the
   // cutoff's row selects the end of thinking whatever the lane's logits.
   std::optional<ThinkingCutoff> thinkingCutoff{};
+  // A token none of the lane's rows selects, SPLASH_NO_TOKEN for none: where
+  // a thinking budget whose model opens its thinking itself has run out, the
+  // opening's last token, so that the model opens no other block.
+  uint32_t excludedToken = SPLASH_NO_TOKEN;
 
   // A lane samples unless it keeps only its most likely token, at a
   // temperature of 0, a minP of 1 or a topK of 1: such a lane selects
@@ -210,10 +224,13 @@ public:
                  const PenaltyTable &penalties) const;
   // Each lane's acceptance of its rows of a decode step (addVerify's) as a
   // tree: the path its rows' selections follow from its anchor, of which
-  // it retains at most maximumRetained[lane] rows (metal/abi/Sampling.h
+  // it retains at most maximumRetained[lane] rows, and none past a stop
+  // token or its thinkingEnds[lane], of a step with any strictly thinking
+  // lane or one whose model opens its thinking itself (metal/abi/Sampling.h
   // AcceptBatchParams).
   void addAcceptance(metal::CommandGraph &graph, AcceptanceBuffers buffers, const StepRows &step,
-                     std::span<const uint32_t> maximumRetained, const StopTokens &stopTokens) const;
+                     std::span<const uint32_t> maximumRetained, const StopTokens &stopTokens,
+                     std::span<const ThinkingEnds> thinkingEnds = {}) const;
 
 private:
   // The rows a selection takes from each lane (metal/abi/Sampling.h
@@ -245,8 +262,9 @@ private:
   [[nodiscard]] TargetSamplingParams selection(std::span<const SamplingPolicy> policies,
                                                const SamplingBuffers &buffers, const TargetRows &rows,
                                                const StopTokens &stopTokens) const;
-  // Selects the rows `selection` names of each lane, then the end of thinking
-  // at each lane's thinking cutoff among them.
+  // Selects the rows `selection` names of each lane, none of them its
+  // excluded token, then the end of thinking at each lane's thinking cutoff
+  // among them.
   void addSelection(metal::CommandGraph &graph, const TargetSamplingParams &selection,
                     std::span<const SamplingPolicy> policies, const SamplingBuffers &buffers,
                     const TargetRows &rows) const;

@@ -37,6 +37,13 @@
 #define GGUF_PREFILL_STEP 64u
 #define GGUF_PREFILL_ROWS (GGUF_PREFILL_SIMDGROUP_ROWS * GGUF_PREFILL_SIMDGROUPS)
 #define GGUF_PREFILL_THREADS (GGUF_PREFILL_SIMDGROUPS * 32u)
+// The narrow prefill tile (ops::prefillColumns): the prefill tile's rows and
+// simdgroups over GGUF_PREFILL_NARROW_COLUMNS-column tiles, walking K in
+// GGUF_PREFILL_NARROW_STEP-input steps through a stage of the same bytes.
+// Each row's sums run over K in the same order as on the prefill tile, so its
+// outputs are the same bits.
+#define GGUF_PREFILL_NARROW_COLUMNS 32u
+#define GGUF_PREFILL_NARROW_STEP 128u
 // Apple9 register tile: four simdgroups of GGUF_REGISTER_COLUMNS columns.
 #define GGUF_REGISTER_COLUMNS 16u
 #define GGUF_REGISTER_THREADS (GGUF_TILE_COLUMNS / GGUF_REGISTER_COLUMNS * 32u)
@@ -221,6 +228,8 @@ static_assert(sizeof(GgufRotationParams) == 4, "GGUF rotation parameters are 4 b
 // W_p[n][k] for rows r < rows, W_p the values as stored
 // ([output_size[p]][input_size]).
 #define GGUF_FLOAT_PROJECTIONS 2u
+// K parts of the projections of few rows (gguf_float_few_*), a simdgroup each.
+#define GGUF_FLOAT_FEW_SPLITS 32u
 struct GgufFloatParams {
   uint32_t rows;
   uint32_t input_size;                          // K, a multiple of 8

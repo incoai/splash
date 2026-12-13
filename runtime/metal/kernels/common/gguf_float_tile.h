@@ -43,7 +43,6 @@ inline FloatProjection<T> float_projection(constant GgufFloatParams &p, uint til
 namespace gguf_float {
 
 constant constexpr uint kFragments = 4;          // 8-row fragments per threadgroup: 32 rows
-constant constexpr uint kRows = 8 * kFragments;
 constant constexpr uint kStep = 64;              // inputs per step: eight runs of 8
 // K parts, one per simdgroup: a router's decode dispatch has few threadgroups (32 to 64), and 8 parts are the
 // fastest there, where 16 take up to 29% longer.
@@ -110,17 +109,18 @@ template <typename F> struct Eight<Native<F>> {
 // of bf16 over its eight lanes, and holds the destination [row fm][column fn, fn + 1] (sgmatrix::lane_map). The
 // weights load a step ahead. Even and odd MMAs accumulate apart, which halves each chain of fp32 sums at no cost in
 // time: at the router's K = 2048 the mean error stays 5.5e-9 of sum |x w| (7.4e-9 with one chain per part). Rows of
-// K (a multiple of 8) start 16-byte aligned in page-aligned buffers. A threadgroup of Fragments fragments takes rows
-// [8 Fragments y, + 8 Fragments) and Fragments * kSplits * 256 bytes of `parts`: kFragments for its own dispatch, one
-// where its live rows fit one fragment (gguf_column_fused_float_*), which keeps that fragment's sums and their order.
-template <typename W, typename T, uint Fragments = kFragments>
+// K (a multiple of 8) start 16-byte aligned in page-aligned buffers.
+// Fragments and Splits are the threadgroup's 8-row fragments and K parts: kFragments and kSplits, or one fragment in
+// more parts for a decode step's few rows (gguf_float_few_*). A threadgroup takes rows [8 Fragments y, + 8 Fragments)
+// and Fragments * Splits * 256 bytes of `parts`. One fragment in kSplits parts (gguf_column_fused_float_*) keeps that
+// fragment's sums and their order as gguf_float_<w>_<t> has them.
+template <typename W, typename T, uint Fragments = kFragments, uint Splits = kSplits>
 inline void project(device const bfloat *input, FloatProjection<T> projection, constant GgufFloatParams &p, uint y,
                     uint sg, uint lane, threadgroup float2 *parts) {
-  constexpr uint Rows = 8 * Fragments;
   const sgmatrix::Lane l = sgmatrix::lane_map(lane);
-  const uint K = p.input_size, runs = K / 8, column = projection.tile * 8 + l.fn, row0 = y * Rows;
-  const uint live = min(Rows, p.rows - row0);
-  const uint steps = (K + kStep - 1) / kStep, first = sg * steps / kSplits, last = (sg + 1) * steps / kSplits;
+  const uint K = p.input_size, runs = K / 8, column = projection.tile * 8 + l.fn, row0 = y * (8 * Fragments);
+  const uint live = min(8 * Fragments, p.rows - row0);
+  const uint steps = (K + kStep - 1) / kStep, first = sg * steps / Splits, last = (sg + 1) * steps / Splits;
   device const uchar *w0 = float_row<W>(projection.weights, column, K),
                      *w1 = float_row<W>(projection.weights, column + 1, K);
   const auto load = [&](uint step, thread Eight<W> (&b)[2]) {
@@ -159,7 +159,7 @@ inline void project(device const bfloat *input, FloatProjection<T> projection, c
   const uint f = sg, row = f * 8 + l.fm;
   if (f >= Fragments || row >= live) return;
   float2 total = float2(0);
-  for (uint s = 0; s < kSplits; ++s) total += parts[(s * Fragments + f) * 32 + lane];
+  for (uint s = 0; s < Splits; ++s) total += parts[(s * Fragments + f) * 32 + lane];
   device T *out = projection.output + ulong(row0 + row) * projection.out_stride + projection.out_offset + column;
   out[0] = T(total.x);
   out[1] = T(total.y);

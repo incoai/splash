@@ -343,7 +343,8 @@ bool Inkling2LoopTarget::addTapped(PrefillStep &step, const metal::MetalBuffer &
   for (size_t i = 0; i < taps.size(); ++i) {
     const ops::Projection &p = *taps[i];
     const std::vector<ops::QuantizedSegment> &segments = p.blocks().segments;
-    if (segments.size() != 1 || !segments.front().isFloat() || p.rotation || p.destination != taps[0]->destination)
+    if (segments.size() != 1 || !segments.front().isFloat() || p.rotation || p.lora ||
+        p.destination != taps[0]->destination)
       return false;
     floats[i] = {&segments.front(), tapOutputs[i], p.outputSize, 0,
                  linear.ggufFloatTile(step.rows, p.outputSize, segments.front().formatId)};

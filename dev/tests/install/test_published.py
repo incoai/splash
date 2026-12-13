@@ -19,6 +19,7 @@ REPO = Path(__file__).resolve().parents[3]
 GENERATION_CONFIGS = {
     "Qwen3.8-27B": ("Qwen/Qwen3.8-27B", "nvidia/Qwen3.8-27B-NVFP4"),
     "Qwen3.6-35B-A3B": ("Qwen/Qwen3.6-35B-A3B", "mlx-community/Qwen3.6-35B-A3B-4bit"),
+    "Qwen3.5-122B-A10B": ("Qwen/Qwen3.5-122B-A10B", "ornith-ai/Ornith-1.5-122B"),
     "Qwen3.8-Flash-Next": (
         "Qwen/Qwen3.8-Flash-Next",
         "nvidia/Qwen3.8-Flash-Next-NVFP4",

@@ -80,7 +80,7 @@ inline void gguf_store_gate_up(thread Acc &gate, thread Acc &up, uint splits, ui
 // for them is no faster.
 // gguf_prefill_sums hands store(row, column, sum) each sum of the simdgroups' rows, padding rows past `rows` in a
 // simdgroup that owns some among them, the row from the tile's first and the column from output_origin's tile's
-// first of the segment; gguf_prefill_tile stores them into bf16 rows through the GGUF epilogue.
+// first of the segment; gguf_prefill_tile stores them into rows of the destination's type through the GGUF epilogue.
 template <class F, ushort RowsPerSG, ushort Simdgroups, ushort TileN, ushort KS, class Store>
 inline void gguf_prefill_sums(device bfloat *input, device uchar *w0, device uchar *w1, device uchar *meta,
                               uint input_size, uint output_origin, uint rows, threadgroup half *stage,
@@ -100,15 +100,55 @@ inline void gguf_prefill_sums(device bfloat *input, device uchar *w0, device uch
     store(simd_group * RowsPerSG + index[1], output_origin + index[0], acc[i]);
   }
 }
-template <class F, ushort RowsPerSG, ushort Simdgroups, ushort TileN, ushort KS, GgufEpilogue Ep = EpNone>
-inline void gguf_prefill_tile(device bfloat *input, device uchar *w0, device uchar *w1, device uchar *meta, device bfloat *output,
+template <class F, ushort RowsPerSG, ushort Simdgroups, ushort TileN, ushort KS, GgufEpilogue Ep = EpNone, class Out>
+inline void gguf_prefill_tile(device bfloat *input, device uchar *w0, device uchar *w1, device uchar *meta, device Out *output,
                     uint input_size, uint output_origin, uint rows, threadgroup half *stage, threadgroup half2 *tl,
                     uint simd_lane, uint simd_group, uint out_stride, uint out_offset, device bfloat *aux = nullptr) {
   gguf_prefill_sums<F, RowsPerSG, Simdgroups, TileN, KS>(input, w0, w1, meta, input_size, output_origin, rows, stage, tl,
                                                          simd_lane, simd_group, [&](uint row, uint column, float v) {
     const ulong o = ulong(row) * out_stride + out_offset + column;
-    output[o] = gguf_epilogue<Ep>(v, aux, o);
+    output[o] = gguf_epilogue<Ep, Out>(v, aux, o);
   });
+}
+
+// A hyper-connection mix's up projection with the mix as its epilogue (ops::LinearEpilogue::HyperMix) on a prefill
+// tile of rows: the tile's GGUF_TILE_COLUMNS columns are kMixColumns hidden columns from column0 of each stream, s *
+// hidden + column0 on (gguf_staged_group_steps), summed as gguf_prefill_tile sums any column tile. Each sum, rounded
+// to the bf16 gate the plain tile would store, goes to the stage once every simdgroup has run its last matmul, and
+// the threadgroup folds each row's and hidden column's gates with the normalized streams [rows][width] in stream order
+// as hyper_connection_mix does (hyper_mix_accum), into `output` [rows][hidden]: no gate rows in memory.
+constant constexpr ushort kMixColumns = GGUF_TILE_COLUMNS / HYPER_CONNECTION_MAXIMUM_STREAMS;
+template <class F>
+inline void gguf_prefill_hyper_mix(device bfloat *input, device uchar *w0, device uchar *w1, device uchar *meta,
+                                   device const bfloat *normalized, device bfloat *output, uint input_size,
+                                   uint width, uint column0, uint rows, threadgroup half *stage,
+                                   threadgroup half2 *tl, uint simd_lane, uint simd_group) {
+  constexpr ushort RowsPerSG = GGUF_PREFILL_SIMDGROUP_ROWS, TileN = GGUF_TILE_COLUMNS, KS = GGUF_PREFILL_STEP;
+  constexpr uint Threads = GGUF_PREFILL_THREADS, TileRows = GGUF_PREFILL_ROWS;
+  static_assert(TileRows * TileN <= 2 * TileN * KS, "a tile's gates fit in its stages");
+  const uint hidden = width / HYPER_CONNECTION_MAXIMUM_STREAMS, thread_index = simd_group * 32 + simd_lane;
+  const bool owns_rows = simd_group * RowsPerSG < rows;   // uniform per simdgroup
+  device bfloat *rows_input = input + ulong(simd_group) * RowsPerSG * input_size;
+  auto acc = staged_accumulator<RowsPerSG, TileN, KS>(rows_input, input_size, stage);
+  gguf_zero(acc);
+  gguf_staged_group_steps<F, RowsPerSG, TileN, KS, Threads, kMixColumns>(rows_input, w0, w1, meta, input_size,
+                                                                         column0, stage, tl, thread_index, 0,
+                                                                         input_size / KS, 0, owns_rows, acc, hidden);
+  threadgroup bfloat *gates = reinterpret_cast<threadgroup bfloat *>(stage);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (owns_rows)
+    gguf_elements(acc, [&](uint row, uint column, float v) {
+      gates[(simd_group * RowsPerSG + row) * TileN + column] = bfloat(v);
+    });
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint i = thread_index; i < min(rows, TileRows) * kMixColumns; i += Threads) {
+    const uint row = i / kMixColumns, column = i % kMixColumns;
+    device const bfloat *streams = normalized + ulong(row) * width + column0 + column;
+    float sum = 0.0f;
+    for (uint s = 0; s < HYPER_CONNECTION_MAXIMUM_STREAMS; ++s)
+      sum = hyper_mix_accum(sum, float(streams[s * hidden]), float(gates[row * TileN + s * kMixColumns + column]));
+    output[ulong(row) * hidden + column0 + column] = hyper_mix_finish(sum);
+  }
 }
 
 // The two stages of a prefill tile.
@@ -282,16 +322,27 @@ GGUF_DECODE_FUSED(8) GGUF_DECODE_FUSED(16) GGUF_DECODE_FUSED(32) GGUF_DECODE_FUS
   quant_pair_table<F>(tl, simd_group * 32 + simd_lane, GGUF_PREFILL_THREADS);                                      \
   threadgroup half stage[kPrefillStages]
 // The plain kernel takes up to three segments of its format (GgufPrefillSegmentsParams), so the segments of a fused
-// projection that share a format run as one dispatch, grid.y over their column tiles in segment order.
-#define GGUF_PREFILL(F, f)                                                                                         \
-  kernel void gguf_prefill_##f##_a(device bfloat *input [[buffer(0)]], GGUF_SEGMENTS,                            \
-                                   device bfloat *output [[buffer(10)]],                                          \
-                                   constant GgufPrefillSegmentsParams &p [[buffer(11)]], GGUF_PREFILL_THREAD) {    \
+// projection that share a format run as one dispatch, grid.y over their column tiles in segment order. A row tile's
+// input and output rows are offset past the first tile alone, as gguf_decode's row groups are (#807, #844): with the
+// offsets computed in every tile, shader validation on a 40-core M4 Max read row 0 of a q6k|iq3s|iq3xxs prefill of 8
+// to 168 rows as zero (#981). Every tile reads and writes the addresses it did before. Its _f32 instance writes the
+// fp32 sums of a projection whose LoRA update a kernel after it adds (ops::Linear::add, lora_tile).
+#define GGUF_PREFILL(F, f, Out, suffix)                                                                            \
+  kernel void gguf_prefill_##f##_a##suffix(device bfloat *input [[buffer(0)]], GGUF_SEGMENTS,                    \
+                                           device Out *output [[buffer(10)]],                                     \
+                                           constant GgufPrefillSegmentsParams &p [[buffer(11)]],                  \
+                                           GGUF_PREFILL_THREAD) {                                                 \
     GGUF_PREFILL_TABLES(F);                                                                                        \
     GGUF_SEGMENT_OF(group.y, p.cols, GGUF_TILE_COLUMNS);                                                           \
     const uint first = group.x * GGUF_PREFILL_ROWS, rows = p.rows > first ? p.rows - first : 0;                    \
-    gguf_prefill_tile<F, GGUF_PREFILL_SIMDGROUP_ROWS, GGUF_PREFILL_SIMDGROUPS, GGUF_TILE_COLUMNS, GGUF_PREFILL_STEP>(input + ulong(first) * p.input_size, w0, w1, meta,                        \
-                                         output + ulong(first) * p.out_stride, p.input_size,                       \
+    device bfloat *tile_input = input;                                                                             \
+    device Out *tile_output = output;                                                                              \
+    if (group.x != 0) {                                                                                            \
+      tile_input += ulong(first) * p.input_size;                                                                   \
+      tile_output += ulong(first) * p.out_stride;                                                                  \
+    }                                                                                                              \
+    gguf_prefill_tile<F, GGUF_PREFILL_SIMDGROUP_ROWS, GGUF_PREFILL_SIMDGROUPS, GGUF_TILE_COLUMNS, GGUF_PREFILL_STEP>(tile_input, w0, w1, meta,                                                    \
+                                         tile_output, p.input_size,                                                \
                                          local * GGUF_TILE_COLUMNS, rows, stage, tl, simd_lane, simd_group,        \
                                          p.out_stride, p.offset[s]);                                               \
   }
@@ -305,10 +356,59 @@ GGUF_DECODE_FUSED(8) GGUF_DECODE_FUSED(16) GGUF_DECODE_FUSED(32) GGUF_DECODE_FUS
                                              group.y * GGUF_TILE_COLUMNS, rows, stage, tl, simd_lane, simd_group,  \
                                              p.out_stride, p.out_offset, aux + ulong(first) * p.out_stride);       \
   }
-#define GGUF_PREFILL_FORMAT(F, f) \
-  GGUF_PREFILL(F, f) GGUF_PREFILL_EPILOGUE(F, f, r, EpResidual) GGUF_PREFILL_EPILOGUE(F, f, g, EpUpWithGate)
+// The plain kernel on the narrow tile (GGUF_PREFILL_NARROW_COLUMNS columns, GGUF_PREFILL_NARROW_STEP-input steps), for
+// a dispatch whose 64-column grid leaves cores idle (ops::prefillColumns): grid (row tiles, its narrow column tiles).
+// Its row offsets are the plain kernel's, past the first tile alone (#981).
+#define GGUF_PREFILL_NARROW(F, f, Out, suffix)                                                                     \
+  kernel void gguf_prefill_##f##_a_n32##suffix(device bfloat *input [[buffer(0)]], GGUF_SEGMENTS,               \
+                                               device Out *output [[buffer(10)]],                                 \
+                                               constant GgufPrefillSegmentsParams &p [[buffer(11)]],              \
+                                               GGUF_PREFILL_THREAD) {                                             \
+    GGUF_PREFILL_TABLES(F);                                                                                        \
+    GGUF_SEGMENT_OF(group.y, p.cols, GGUF_PREFILL_NARROW_COLUMNS);                                                 \
+    const uint first = group.x * GGUF_PREFILL_ROWS, rows = p.rows > first ? p.rows - first : 0;                    \
+    device bfloat *tile_input = input;                                                                             \
+    device Out *tile_output = output;                                                                              \
+    if (group.x != 0) {                                                                                            \
+      tile_input += ulong(first) * p.input_size;                                                                   \
+      tile_output += ulong(first) * p.out_stride;                                                                  \
+    }                                                                                                              \
+    gguf_prefill_tile<F, GGUF_PREFILL_SIMDGROUP_ROWS, GGUF_PREFILL_SIMDGROUPS, GGUF_PREFILL_NARROW_COLUMNS,       \
+                      GGUF_PREFILL_NARROW_STEP>(tile_input, w0, w1, meta,                                         \
+                                                tile_output, p.input_size,                                         \
+                                                local * GGUF_PREFILL_NARROW_COLUMNS, rows, stage, tl, simd_lane,   \
+                                                simd_group, p.out_stride, p.offset[s]);                            \
+  }
+static_assert(GGUF_PREFILL_NARROW_COLUMNS * GGUF_PREFILL_NARROW_STEP == GGUF_TILE_COLUMNS * GGUF_PREFILL_STEP,
+              "the narrow prefill tile's stage holds the prefill tile's bytes");
+#define GGUF_PREFILL_FORMAT(F, f)                                                                                  \
+  GGUF_PREFILL(F, f, bfloat, ) GGUF_PREFILL(F, f, float, _f32) GGUF_PREFILL_NARROW(F, f, bfloat, )                 \
+  GGUF_PREFILL_NARROW(F, f, float, _f32) GGUF_PREFILL_EPILOGUE(F, f, r, EpResidual)                                \
+  GGUF_PREFILL_EPILOGUE(F, f, g, EpUpWithGate)
 QUANT_FORMATS(GGUF_PREFILL_FORMAT)
 #undef GGUF_PREFILL_FORMAT
+#undef GGUF_PREFILL_NARROW
+
+// A hyper-connection mix's up projection and mix (gguf_prefill_hyper_mix): grid (GGUF_PREFILL_ROWS-row tiles of the
+// chunk, hidden / kMixColumns), the plain tile's threads, in the format its tensor holds at run time (fused_formats),
+// as the column and matrix tiles' instances. Bindings: the low rows, the planes, the mix rows, the normalized streams;
+// p.out_stride is the projection's width, the streams'.
+kernel void gguf_prefill_u(device bfloat *input [[buffer(0)]], device uchar *w0 [[buffer(1)]],
+                           device uchar *w1 [[buffer(2)]], device uchar *meta [[buffer(3)]],
+                           device bfloat *output [[buffer(4)]], device const bfloat *normalized [[buffer(5)]],
+                           constant GgufColumnParams &p [[buffer(6)]], GGUF_PREFILL_THREAD) {
+  threadgroup half2 tl[kQuantPairTableEntries];
+  threadgroup half stage[kPrefillStages];
+  const uint first = group.x * GGUF_PREFILL_ROWS, rows = p.rows > first ? p.rows - first : 0;
+  fused_formats()(p.format, [&](auto f) {
+    typedef decltype(f) F;
+    quant_pair_table<F>(tl, simd_group * 32 + simd_lane, GGUF_PREFILL_THREADS);
+    gguf_prefill_hyper_mix<F>(input + ulong(first) * p.input_size, w0, w1, meta,
+                              normalized + ulong(first) * p.out_stride,
+                              output + ulong(first) * (p.out_stride / HYPER_CONNECTION_MAXIMUM_STREAMS), p.input_size,
+                              p.out_stride, group.y * kMixColumns, rows, stage, tl, simd_lane, simd_group);
+  });
+}
 
 // The dense instances (ops::DenseLinear), of a vision image's quantized format, Q8_0: each sum through the dense
 // epilogue (kernels/common/dense_epilogue.h) with the output's bias, and LayerScale for the scaled residual (buffer

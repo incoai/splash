@@ -526,12 +526,14 @@ class ModelOpenedReasoningTests(unittest.TestCase):
         chat_format = replace(
             FLINT, think_start_ids=(6,), think_end_id=7, call_open_id=10
         )
-        for token_ids, expected in (
-            ([6, 1, 2, 7, 1], 2),
-            ([6, 1, 10, 2, 7], 3),
-            ([6, 1, 2], 2),
-            ([1, 6, 2, 7], 0),
-            ([], 0),
+        # The last item: whether the output ends inside the block
+        # (reasoning_open).
+        for token_ids, expected, inside in (
+            ([6, 1, 2, 7, 1], 2, False),
+            ([6, 1, 10, 2, 7], 3, False),
+            ([6, 1, 2], 2, True),
+            ([1, 6, 2, 7], 0, False),
+            ([], 0, False),
         ):
             with self.subTest(token_ids=token_ids):
                 streamer = backend_api.CallbackStreamer(tokenizer, lambda *_: None)
@@ -539,7 +541,11 @@ class ModelOpenedReasoningTests(unittest.TestCase):
                 self.assertEqual(
                     streamer.count_reasoning_tokens(chat_format, False, True), expected
                 )
+                self.assertEqual(
+                    streamer.reasoning_open(chat_format, False, True), inside
+                )
                 self.assertEqual(streamer.count_reasoning_tokens(None, False, True), 0)
+                self.assertFalse(streamer.reasoning_open(None, False, True))
 
 
 class GlmGrammarTests(unittest.TestCase):
@@ -945,18 +951,18 @@ class FlintPromptTests(unittest.TestCase):
     def test_reasoning_options_leave_the_prompt_to_the_model(self):
         frontend = self.frontend()
         prompts = set()
-        for options in (
-            {},
-            {"reasoning_effort": "none"},
-            {"reasoning_effort": "high"},
-            {"chat_template_kwargs": {"enable_thinking": False}},
-            {"thinking_token_budget": 3},
+        for options, budget in (
+            ({}, None),
+            ({"reasoning_effort": "none"}, None),
+            ({"reasoning_effort": "high"}, None),
+            ({"chat_template_kwargs": {"enable_thinking": False}}, None),
+            ({"thinking_token_budget": 3}, 3),
         ):
             with self.subTest(**options):
                 body = fixtures.chat_body(**options)
                 job = frontend.prepare(body, deadline=fixtures.FOREVER)
                 self.assertFalse(job.thinking)
-                self.assertIsNone(job.thinking_token_budget)
+                self.assertEqual(job.thinking_token_budget, budget)
                 self.assertIs(job.chat_format, frontend.chat_format)
                 prompts.add(frontend.apply_template(body, deadline=fixtures.FOREVER))
         self.assertEqual(prompts, {"<|user|>hello<|assistant|>"})
@@ -1086,10 +1092,10 @@ class FlintServingTests(fixtures.HarnessTestCase):
         FLINT, think_start_ids=(40,), think_end_id=42, call_open_id=44
     )
 
-    def harness(self, *plans, **options):
+    def harness(self, *plans, template=TEMPLATE, **options):
         # Prompts render with Flint's template; the engine's tokens decode
         # to the fragments.
-        tokenizer = fixtures.TemplateTokenizer(TEMPLATE)
+        tokenizer = fixtures.TemplateTokenizer(template)
         tokenizer.fragments = self.FRAGMENTS
         tokenizer.backend_tokenizer = fixtures.byte_backend(self.FRAGMENTS)
         return super().harness(
@@ -1167,6 +1173,39 @@ class FlintServingTests(fixtures.HarnessTestCase):
         self.assertEqual(message["content"], "Let me look.")
         self.assertNotIn("reasoning_content", message)
 
+    def test_a_budget_caps_the_block_the_output_begins_with(self):
+        # Flint reasons only where its output begins, so the budget carries
+        # its opening and leaves the blocks to that one; its opening counts
+        # toward the output limit. A template whose generation prompt opens
+        # the reasoning spends no opening, and its budget still carries it,
+        # for the engine to find the block open where the prompt ends with
+        # it.
+        opened = TEMPLATE.replace(
+            "<|assistant|>\n{%- endif -%}", "<|assistant|><think>\n{%- endif -%}"
+        )
+        frames = []
+        for template in (TEMPLATE, opened):
+            harness = self.harness(
+                *(fixtures.Plan([[41], [42], [43]]) for _ in range(2)),
+                template=template,
+                default_thinking_token_budget=3,
+            )
+            for max_tokens in (4, 5):
+                status, _, payload = harness.request(
+                    "POST",
+                    "/v1/chat/completions",
+                    fixtures.chat_body(max_tokens=max_tokens),
+                )
+                self.assertEqual(status, 200, payload)
+            frames += [request.frame for request in harness.backend.runtime.requests]
+        budget = wire.ThinkingBudget(3, (42,), 42, (40,))
+        self.assertEqual(
+            [frame.thinking_budget for frame in frames], [None, budget, budget, budget]
+        )
+        self.assertFalse(
+            any(frame.flags & wire.RequestFlag.THINKING_RETURNS for frame in frames)
+        )
+
     def test_a_required_call_is_constrained_in_flint_s_tags(self):
         factory = fixtures.FakeConstraintFactory()
         harness = self.harness(
@@ -1213,6 +1252,38 @@ class InklingReadingTests(unittest.TestCase):
                         split(text, size, INKLING2, tool_calls=False)[:2], expected
                     )
 
+    def test_a_message_is_the_block_its_kind_opens_whatever_its_name(self):
+        # The model may name its message between <|message_model|> and its
+        # kind, as the vendor's response_template reads it: text without "<",
+        # here as long as a tool's name at most. The name is dropped with the
+        # frame its kind completes; a longer one begins a call, which the
+        # splitter leaves as it is written.
+        def named(name, kind, text):
+            return MODEL + name + kind + text + END
+
+        longest = "w" * tool_schema.MAX_NAME_LENGTH
+        longer = named(longest + "w", THINKING, "Plan.")
+        for text, expected in (
+            (
+                named("weather", THINKING, "Plan.") + block(TEXT, "Answer"),
+                ("Plan.", "Answer"),
+            ),
+            (
+                named(" ", THINKING, "Plan.") + named("assistant", TEXT, "Answer"),
+                ("Plan.", "Answer"),
+            ),
+            (named("ls", "<|content_tool_error|>", "No file."), ("", "No file.")),
+            (named("py", "<|content_invoke_tool_text|>", "print(1)"), ("", "print(1)")),
+            (named(longest, THINKING, "Plan."), ("Plan.", "")),
+            (longer, ("", longer)),
+        ):
+            for tool_calls, size in product((False, True), range(1, len(text) + 2)):
+                with self.subTest(text=text, tool_calls=tool_calls, size=size):
+                    self.assertEqual(
+                        split(text, size, INKLING2, tool_calls=tool_calls)[:2],
+                        expected,
+                    )
+
     def test_reasoning_after_text_is_its_own_part_in_order(self):
         splitter = model_output.ReasoningSplitter(False, False, INKLING2)
         text = block(TEXT, "b") + block(THINKING, "c") + block(TEXT, "d")
@@ -1229,20 +1300,36 @@ class InklingReadingTests(unittest.TestCase):
         )
 
     def test_reasoning_tokens_are_those_inside_its_blocks(self):
-        model, thinking, text, end = 200001, 200008, 200004, 200010
-        for token_ids, expected in (
-            ([model, thinking, 1, 2, end, model, text, 3, end], 2),
-            ([model, text, 3, end, model, thinking, 1, end, model, thinking, 2], 2),
-            ([model, text, 1, 2, end], 0),
-            ([], 0),
+        model, thinking, text, end, name = 200001, 200008, 200004, 200010, 4
+        texts = {model: MODEL, thinking: THINKING, text: TEXT, end: END}
+        texts |= {1: "a", 2: "b", 3: "c", name: "weather"}
+        # The last item: whether the output ends inside a reasoning block
+        # (reasoning_open).
+        for token_ids, expected, inside in (
+            ([model, thinking, 1, 2, end, model, text, 3, end], 2, False),
+            (
+                [model, text, 3, end, model, thinking, 1, end, model, thinking, 2],
+                2,
+                True,
+            ),
+            ([model, text, 1, 2, end], 0, False),
+            ([model, name, thinking, 1, 2, end, model, name, text, 3, end], 2, False),
+            ([], 0, False),
         ):
             with self.subTest(token_ids=token_ids):
                 streamer = backend_api.CallbackStreamer(
-                    SimpleNamespace(backend_tokenizer=None), lambda *_: None
+                    SimpleNamespace(
+                        backend_tokenizer=None,
+                        decode=lambda ids: "".join(texts[token] for token in ids),
+                    ),
+                    lambda *_: None,
                 )
                 streamer.token_ids = token_ids
                 self.assertEqual(
                     streamer.count_reasoning_tokens(INKLING2, False, False), expected
+                )
+                self.assertEqual(
+                    streamer.reasoning_open(INKLING2, False, False), inside
                 )
 
     def test_its_tags_decode_as_text_and_its_stop_token_does_not(self):
@@ -1359,6 +1446,42 @@ class InklingCallReadingTests(unittest.TestCase):
         _, content, calls, events = self.read(cut, 4, incomplete=True)
         self.assertEqual((content, calls), ("", []))
         self.assertNotIn("tool", [kind for kind, _ in events])
+
+    def test_output_cut_at_a_message_s_opening_writes_nothing_of_it(self):
+        # Every message opens with <|message_model|>, so max_tokens 1 cuts
+        # there, as may a cut after any block. A message the output ends in
+        # before its name writes neither its tag in the answer nor a call
+        # cut before its close; from the name on, a call is cut, counted
+        # where tools may be called and the text the model wrote where not.
+        tokens = [
+            *(MODEL, THINKING, "Plan.", END, MODEL, TEXT, "Sunny.", END),
+            *(MODEL, "weather", "<|content_invoke_tool_json|>"),
+            *('{"name":"weather","args":{}}', END),
+        ]
+        named = tokens.index("weather")
+        for cut, tools in product(range(len(tokens) + 1), (False, True)):
+            splitter = model_output.ReasoningSplitter(False, tools, INKLING2)
+            projector = model_output.StreamingToolCallProjector(
+                self.POLICY if tools else None,
+                "r",
+                syntax=INKLING2_JSON,
+                think_close=END,
+            )
+            parts = [part for token in tokens[:cut] for part in splitter.put(token)]
+            for kind, value in parts + splitter.finish():
+                if kind == "content":
+                    projector.put(value)
+            content, _, _ = projector.finish(incomplete=True)
+            with self.subTest(cut=cut, tools=tools):
+                if tools or cut <= named:
+                    self.assertFalse(
+                        [tag for tag in INKLING2.visible_tags if tag in content]
+                    )
+                if tools:
+                    self.assertEqual(
+                        projector.rejections,
+                        ["cut"] if named < cut < len(tokens) else [],
+                    )
 
     def test_a_call_whose_header_names_no_function_takes_its_object_s_name(self):
         # Inkling at temperature 1 may leave the name out of a call's header:
@@ -1643,14 +1766,49 @@ class InklingPromptTests(unittest.TestCase):
 
     def test_its_effort_reaches_the_model_but_switches_nothing(self):
         # Its model opens its reasoning itself, and still reasons at effort
-        # none: /status reports no switch, and the thinking budget's options,
-        # which cap a reasoning the generation prompt opens, act on nothing.
+        # none: /status reports no switch, while a thinking budget caps the
+        # reasoning from the tokens the model opens it with.
         self.assertTrue(INKLING2.reasoning_switch)
         self.assertFalse(INKLING2.prompt_switches_reasoning)
         self.assertFalse(self.frontend().reasoning_switch)
         self.assertEqual(
             (QWEN.prompt_switches_reasoning, FLINT.prompt_switches_reasoning),
             (True, False),
+        )
+
+    def test_text_parts_render_as_its_template_frames_them(self):
+        # Each part a message of its own, in every role, as the shipped
+        # template writes them: joined into one, a system reminder and the
+        # question after it ran together.
+        def parts(*texts):
+            return [{"type": "text", "text": text} for text in texts]
+
+        call = {"name": "read", "arguments": {"path": "a.py"}}
+        messages = [
+            {"role": "system", "content": parts("You are an agent.", "Be brief.")},
+            {
+                "role": "user",
+                "content": parts(
+                    "<system-reminder>It is May.</system-reminder>", "Fix"
+                ),
+            },
+            {
+                "role": "assistant",
+                "content": parts("I will read it.", "Reading."),
+                "tool_calls": [{"id": "call_1", "type": "function", "function": call}],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "content": parts("Summarize this file.", "def f(): pass"),
+            },
+        ]
+        self.assertEqual(
+            self.frontend().apply_template(
+                {"model": "test-model", "messages": messages},
+                deadline=fixtures.FOREVER,
+            ),
+            inkling2_tokenizer().apply_chat_template(messages, tokenize=False),
         )
 
     def test_tools_render_in_its_tool_declaration(self):
@@ -1819,6 +1977,7 @@ class InklingServingTests(fixtures.HarnessTestCase):
         57: "weather",
         58: '{"name":"weather","args":{"ci',
         60: 'ty":"Paris"}}',
+        61: "Again.",
     }
     CALLED = [[50], [51], [52], [53], [50], [57], [59], [58], [60], [53]]
     # Inkling 2's format over the fake vocabulary's IDs.
@@ -1828,6 +1987,17 @@ class InklingServingTests(fixtures.HarnessTestCase):
     REASONED = [[50], [51], [52], [53], [50], [54], [55], [56], [53]]
     # A text block, then reasoning, then another text block.
     RETURNING = [[50], [54], [55], [53], [50], [51], [52], [53], [50], [54], [56], [53]]
+    # Reasoning, text, reasoning again, text.
+    REASONED_TWICE = [[50], [51], [52], [53], [50], [54], [55], [53]] + [
+        [50],
+        [51],
+        [61],
+        [53],
+        [50],
+        [54],
+        [56],
+        [53],
+    ]
 
     def harness(self, *plans, **options):
         tokenizer = fixtures.TemplateTokenizer(INKLING2_TEMPLATE)
@@ -1866,6 +2036,76 @@ class InklingServingTests(fixtures.HarnessTestCase):
         )
         self.assertEqual(
             [record["reasoning"]["effort"] for record in started], [None, "none"]
+        )
+
+    def test_a_budget_caps_the_reasoning_the_model_opens(self):
+        # Its model opens the reasoning itself, at every effort, so the
+        # server's budget and a request's own count each block it opens with
+        # its two opening tokens, as its reasoning returns after text; its
+        # close ends the reasoning, whether calls may follow or not, as its
+        # call opening is the model's message token that also opens its
+        # reasoning.
+        harness = self.harness(
+            *(fixtures.Plan(self.REASONED) for _ in range(4)),
+            default_thinking_token_budget=3,
+        )
+        tools = [
+            {
+                "type": "function",
+                "function": {"name": "weather", "parameters": SCHEMAS["weather"]},
+            }
+        ]
+        for options in (
+            {"reasoning_effort": "none"},
+            {"tools": tools},
+            {"tools": tools, "tool_choice": "none"},
+            {"thinking_token_budget": 5},
+        ):
+            with self.subTest(**options):
+                status, _, payload = harness.request(
+                    "POST",
+                    "/v1/chat/completions",
+                    fixtures.chat_body(max_tokens=32, **options),
+                )
+                self.assertEqual(status, 200, payload)
+        self.assertEqual(
+            [
+                request.frame.thinking_budget
+                for request in harness.backend.runtime.requests
+            ],
+            [wire.ThinkingBudget(3, (53,), 53, (50, 51))] * 3
+            + [wire.ThinkingBudget(5, (53,), 53, (50, 51))],
+        )
+        self.assertTrue(
+            all(
+                request.frame.flags & wire.RequestFlag.THINKING_RETURNS
+                for request in harness.backend.runtime.requests
+            )
+        )
+
+    def test_a_budget_leaves_room_for_the_opening_below_the_output_limit(self):
+        # The model spends its two opening tokens before the budget counts,
+        # so a budget of 3 caps something only under a limit past 5.
+        harness = self.harness(
+            *(fixtures.Plan(self.REASONED) for _ in range(2)),
+            default_thinking_token_budget=3,
+        )
+        for max_tokens in (5, 6):
+            status, _, payload = harness.request(
+                "POST",
+                "/v1/chat/completions",
+                fixtures.chat_body(max_tokens=max_tokens),
+            )
+            self.assertEqual(status, 200, payload)
+        frames = [request.frame for request in harness.backend.runtime.requests]
+        self.assertEqual(
+            [frame.thinking_budget for frame in frames],
+            [None, wire.ThinkingBudget(3, (53,), 53, (50, 51))],
+        )
+        # Without a budget, the frame says nothing of its blocks.
+        self.assertEqual(
+            [bool(frame.flags & wire.RequestFlag.THINKING_RETURNS) for frame in frames],
+            [False, True],
         )
 
     def test_chat_completions_read_the_reasoning_and_the_answer(self):
@@ -1938,6 +2178,65 @@ class InklingServingTests(fixtures.HarnessTestCase):
             [item["type"] for item in json.loads(payload)["output"]],
             ["message", "reasoning", "message"],
         )
+
+    def test_each_hidden_thinking_block_is_signed_with_its_own_reasoning(self):
+        # Hidden, reasoning that returns after text is a block of its own
+        # whose signature holds that block's reasoning alone, streamed or
+        # not, so that history sent back restores each block's once.
+        harness = self.harness(
+            fixtures.Plan(self.REASONED_TWICE),
+            fixtures.Plan(self.REASONED_TWICE),
+            fixtures.Plan(self.REASONED),
+        )
+        thinking = {"type": "adaptive", "display": "omitted"}
+        signed = {}
+        for stream in (False, True):
+            status, _, payload = harness.request(
+                "POST",
+                "/v1/messages",
+                fixtures.anthropic_body(
+                    max_tokens=64, thinking=thinking, stream=stream
+                ),
+            )
+            self.assertEqual(status, 200, payload)
+            if stream:
+                signatures = [
+                    event["delta"]["signature"]
+                    for event in fixtures.stream_events(payload)
+                    if event.get("delta", {}).get("type") == "signature_delta"
+                ]
+            else:
+                content = json.loads(payload)["content"]
+                self.assertEqual(
+                    [block["type"] for block in content],
+                    ["thinking", "text", "thinking", "text"],
+                )
+                signatures = [
+                    block["signature"]
+                    for block in content
+                    if block["type"] == "thinking"
+                ]
+            signed[stream] = [
+                harness.app.thinking_codec.decode(signature) for signature in signatures
+            ]
+        self.assertEqual(
+            signed, {False: ["Check.", "Again."], True: ["Check.", "Again."]}
+        )
+        status, _, payload = harness.request(
+            "POST",
+            "/v1/messages",
+            fixtures.anthropic_body(
+                max_tokens=64,
+                messages=[
+                    {"role": "user", "content": "hello"},
+                    {"role": "assistant", "content": content},
+                    {"role": "user", "content": "and tomorrow?"},
+                ],
+            ),
+        )
+        self.assertEqual(status, 200, payload)
+        history = harness.tokenizer.templates[-1][0]
+        self.assertEqual(history[1]["reasoning_content"], "Check.Again.")
 
     def test_a_call_is_read_streamed_and_complete(self):
         harness = self.harness(fixtures.Plan(self.CALLED), fixtures.Plan(self.CALLED))

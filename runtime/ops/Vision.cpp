@@ -112,6 +112,26 @@ std::shared_ptr<ImageEncoder> ImageEncoder::make(metal::MetalBackend &backend, c
   return std::make_shared<Vision>(backend, model, maximumPatches);
 }
 
+// An image's kernels differ from another's only in the projections' tiles,
+// which the graph's alternates add (DenseLinear::add).
+void ImageEncoder::preparePipelines(metal::MetalBackend &backend, const VisionWeights &model) {
+  // A tower of another layout than its kernels' encodes no image: make
+  // refuses it.
+  if (model.layout != visionLayout(model.layout.tower, model.layout.outputHiddenSize))
+    return;
+  constexpr ImageGrid grid{2, 2};
+  const std::shared_ptr<ImageEncoder> encoder = make(backend, model, static_cast<uint32_t>(grid.patches()));
+  const MetalBuffer pixels =
+      backend.allocateBuffer(grid.pixelBytes(model.layout.patchSize), metal::BufferStorage::Shared, "image pixels");
+  const MetalBuffer embeddings =
+      backend.allocateBuffer(uint64_t{grid.mergedTokens()} * model.layout.outputHiddenSize * kBf16Bytes,
+                             metal::BufferStorage::Private, "image embeddings");
+  CommandGraph graph;
+  graph.prepareAlternates();
+  encoder->encode(graph, grid, pixels, embeddings);
+  backend.preparePipelines(graph.dispatches());
+}
+
 uint64_t Vision::scratchBytes(const VisionLayout &layout,
                               uint32_t maximumPatches) {
   requireLayout(layout);
