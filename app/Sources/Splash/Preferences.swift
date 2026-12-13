@@ -16,6 +16,8 @@ enum Preference {
     static let sidebar = "sidebar"
     /// The reasoning effort chosen for each model, by its ID; none for its default.
     static let efforts = "efforts"
+    /// How the fans follow the work, as `FanMode` names it.
+    static let fanMode = "fanMode"
     /// The launch options set, by flag (`ServeSettings`).
     static let launchOptions = "launchOptions"
     /// The server and the download the app runs (`ChildRecord`), kept until they exit, to stop
