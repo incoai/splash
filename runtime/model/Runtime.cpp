@@ -459,18 +459,15 @@ struct Runtime::Impl {
     // the match's length and the chain's tokens, none without.
     uint32_t lookupLength = 0;
     std::vector<uint32_t> lookupChain;
-    // The tokens a proposal head (Gemma 4's MTP head) proposes past its
-    // pending token, which its next cycle verifies where no lookup chain
-    // matches (proposeHead), and drops whatever it proposes: the target's
-    // (draftHeadChains), or RuntimeInstrumentation::proposeHead's in tests.
-    std::vector<uint32_t> headChain;
     // The target's final-normed hidden row its pending token was selected
-    // from, which a target's proposal head drafts from (draftHeadChains);
+    // from, which a target's proposal head drafts from (encodeHeadChains);
     // none until a selection leaves one.
     std::vector<uint16_t> headHidden;
-    // Whether its current cycle verifies its head chain or one that replaced
-    // it (proposeChain), and its head's counts, which its end reports.
-    enum class HeadUse : uint8_t { None, Verified, Lost } headUse = HeadUse::None;
+    // Whether its current cycle verifies a proposal head's chain (Gemma 4's
+    // MTP head, or RuntimeInstrumentation::proposeHead's in tests), which it
+    // does where no lookup chain matches (proposeChain), and its head's
+    // counts, which its end reports.
+    enum class HeadUse : uint8_t { None, Verified } headUse = HeadUse::None;
     HeadDraftCounts headCounts;
     // A start's warmup request (prepareWarmupDecode), whose end reports none.
     bool warmup = false;
@@ -491,10 +488,14 @@ struct Runtime::Impl {
   // host chain's tokens, whether they are forced, tokens the target selects
   // whatever its logits, which grows no tree of its draft's beside them, and
   // their chances (VerifyBudget::laneChances).
+  // A target's proposal head drafts its host chain's tokens on the GPU in
+  // the cycle's draft part (`head`, encodeHeadChains), which writes them
+  // into the rows they take, of a chain the host knows the length alone of.
   struct LaneProposals final {
     uint32_t chain = 0;
     bool forced = false;
     std::vector<float> chances;
+    bool head = false;
   };
 
   // Two disjoint views in idle prefill workspace alternate: a rejected
@@ -1607,36 +1608,58 @@ struct Runtime::Impl {
     entry.headHidden.assign(source, source + geometry.target.hiddenSize);
   }
 
-  // Each lane's head chain (Request::headChain) where the target has a proposal head: its chain from the lane's
-  // pending token and the hidden row that selected it, one command a lane, which this waits for. A lane without that
-  // row, of a grammar's forced chain, or whose pages hold only their index (readsSpilledKv) drafts none.
-  void draftHeadChains(std::span<const ModelBatchItem> items) {
-    if (!noDraft || !targetModel->headDraftDepth()) return;
-    for (const ModelBatchItem &item : items) {
-      Request &entry = request(item.requestId);
-      if (entry.headHidden.empty() || !entry.grammarChain.empty() || readsSpilledKv(item) || !item.logicalPosition) {
-        ++entry.headCounts.skipped[!entry.headHidden.empty()                      ? HeadDraftCounts::Other
-                                   : entry.constraint == ConstraintMode::TokenMask ? HeadDraftCounts::ConstrainedPrefill
-                                                                                   : HeadDraftCounts::FirstCycle];
+  // Whether the target's proposal head may draft a lane's chain this cycle: from the hidden row that selected its
+  // pending token, over its pages' K/V. A lane without that row, of a grammar's forced chain, or whose pages hold only
+  // their index (readsSpilledKv) drafts none.
+  bool headDrafts(const Request &entry, const ModelBatchItem &item) const {
+    return noDraft && targetModel->headDraftDepth() && !entry.headHidden.empty() && entry.grammarChain.empty() &&
+           !readsSpilledKv(item) && item.logicalPosition;
+  }
+
+  // Counts a cycle in which the target's proposal head drafts no chain of a lane's: by the cause headDrafts names,
+  // else `cause`.
+  void skipHead(Request &entry, const ModelBatchItem &item, HeadDraftCounts::Skip cause) const {
+    if (!noDraft || !targetModel->headDraftDepth())
+      return;
+    ++entry.headCounts.skipped[headDrafts(entry, item)                          ? cause
+                               : !entry.headHidden.empty()                      ? HeadDraftCounts::Other
+                               : entry.constraint == ConstraintMode::TokenMask ? HeadDraftCounts::ConstrainedPrefill
+                                                                               : HeadDraftCounts::FirstCycle];
+  }
+
+  // The cycle's draft part where a model loaded without a draft has a proposal head: each head lane's chain
+  // (LaneProposals::head) from its pending token and the hidden row that selected it, as deep as the rows the step
+  // laid for it (layOutPlainRows), its tokens into those rows of the verify's input, one lane after another in one
+  // command that the target's part follows on the GPU, as a draft's part. A lane the step laid no chain row for
+  // drafts none.
+  // ponytail: no draft-ahead (encodeDraftAhead): a chain starts at the cycle's selection, its RoPE and attention at
+  // the position the host learns from the verify; a tail would need both on the GPU.
+  void encodeHeadChains(CommandGraph &graph, std::span<Request *const> entries, std::span<const ModelBatchItem> items,
+                        std::span<const LaneProposals> proposals) {
+    for (uint32_t lane = 0; lane < entries.size(); ++lane) {
+      Request &entry = *entries[lane];
+      if (!proposals[lane].head)
+        continue;
+      // A forced step's rows past its chain hold its anchor, which rows a chain may take as well.
+      const ops::LaneRows rows = laneRows(lane);
+      const uint32_t steps = std::min(rows.rows - 1, proposals[lane].chain);
+      if (!steps) {
+        ++entry.headCounts.skipped[HeadDraftCounts::NoRows];
+        entry.headUse = Request::HeadUse::None;
         continue;
       }
-      // A lookup chain takes the cycle wherever it matches (proposeChain), so a head chain drafted here would be
-      // dropped: 52% of the chains of a day of loop traffic were, 6% of its decode time.
-      if (!entry.lookup.proposals(1).empty()) {
-        ++entry.headCounts.skipped[HeadDraftCounts::Lookup];
-        continue;
-      }
-      const auto start = AwakeClock::now();
-      CommandGraph graph;
-      targetModel->addHeadDraft(graph, kvPages,
-                                {.token = *entry.pendingToken,
-                                 .hidden = entry.headHidden,
-                                 .chunk = chunkParams(item.logicalPosition - 1, 1, item.pageTable),
-                                 .pageTables = synchronizedTables(entry, item).pages});
-      static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
-      entry.headChain = targetModel->headDraftTokens();
+      const ModelBatchItem &item = items[lane];
+      targetModel->addHeadDraft(
+          graph, kvPages,
+          {.token = *entry.pendingToken,
+           .hidden = entry.headHidden,
+           .chunk = chunkParams(item.logicalPosition - 1, 1, item.pageTable),
+           .pageTables = synchronizedTables(entry, item).pages,
+           .slot = lane,
+           .tokens = backend.view(decodeArena->all(DecodeTensor::InputTokens),
+                                  (uint64_t{rows.first} + 1) * sizeof(uint32_t), steps * sizeof(uint32_t)),
+           .steps = steps});
       ++entry.headCounts.drafted;
-      entry.headCounts.milliseconds += std::chrono::duration<double, std::milli>(AwakeClock::now() - start).count();
     }
   }
 
@@ -2450,7 +2473,7 @@ struct Runtime::Impl {
       Request &entry = *entries[lane];
       prepareDecodeLane(entry, items[lane], lane, {}, DraftLayers::Run);
       depths[lane] = kDecodeRows - 1;
-      proposals[lane] = proposeChain(entry, lane, samplingPolicy(entry), depths[lane]);
+      proposals[lane] = proposeChain(entry, items[lane], lane, samplingPolicy(entry), depths[lane]);
       positions[lane] = items[lane].logicalPosition;
     }
     if (!noDraft) {
@@ -2919,9 +2942,12 @@ struct Runtime::Impl {
   // no token deeper than depths[lane] or estimated below `floor`: row d of a
   // lane holds its chain's token d - 1, which acceptance retains only where
   // it is the selection of the row before it, so the cycle's tokens are
-  // those of cycles of the anchors alone. A forced step's rows left over go
-  // to the lanes in order, up to its cap each, and hold the lane's anchor,
-  // as every row does under skipDraft: rows to run, whatever they propose.
+  // those of cycles of the anchors alone; a proposal head's chain rows the
+  // cycle's draft part writes on the GPU (encodeHeadChains), and their
+  // tokens in the lane's tree are not its chain's. A forced step's rows left
+  // over go to the lanes in order, up to its cap each, and hold the lane's
+  // anchor, as every row does under skipDraft: rows to run, whatever they
+  // propose.
   uint32_t layOutPlainRows(std::span<Request *const> entries, std::span<const LaneProposals> proposals,
                            std::span<const uint32_t> depths, const ops::StepRows &step, float floor) {
     const auto width = static_cast<uint32_t>(entries.size());
@@ -3187,35 +3213,56 @@ struct Runtime::Impl {
   // whatever its logits. Its host chain is otherwise the tokens its grammar
   // forces after its anchor, where it forces any, or its lookup chain, or,
   // for a model loaded without a draft, where no lookup chain matches, its
-  // head chain (proposeHead).
-  LaneProposals proposeChain(Request &entry, uint32_t lane, const ops::SamplingPolicy &policy, uint32_t depth) {
+  // head chain (proposeHead). A lookup chain takes the cycle wherever it
+  // matches, so the head drafts none there: 52% of the chains of a day of
+  // loop traffic drafted beside one were dropped, 6% of its decode time.
+  LaneProposals proposeChain(Request &entry, const ModelBatchItem &item, uint32_t lane,
+                             const ops::SamplingPolicy &policy, uint32_t depth) {
     entry.lookupChain.clear();
-    std::vector<uint32_t> head = std::exchange(entry.headChain, {});
-#ifdef SPLASH_RUNTIME_INSTRUMENTATION
-    if (syntheticHead)
-      head = syntheticHead(entry.tokens, *entry.pendingToken);
-#endif
-    entry.headUse = head.empty() ? Request::HeadUse::None : Request::HeadUse::Lost;
-    if (const uint32_t forced = policy.thinkingCutoff ? policy.thinkingCutoff->replacedProposals() : 0)
+    entry.headUse = Request::HeadUse::None;
+    if (const uint32_t forced = policy.thinkingCutoff ? policy.thinkingCutoff->replacedProposals() : 0) {
+      skipHead(entry, item, HeadDraftCounts::Other);
       return proposeForcedChain(lane, policy.thinkingCutoff->end.first(forced), depth);
-    if (!entry.grammarChain.empty())
+    }
+    if (!entry.grammarChain.empty()) {
+      skipHead(entry, item, HeadDraftCounts::Other);
       return proposeForcedChain(lane, entry.grammarChain, depth);
+    }
     LaneProposals lookup = proposeLookup(entry, lane, depth);
-    if (lookup.chain || !noDraft || head.empty())
+    if (lookup.chain || !noDraft) {
+      skipHead(entry, item, HeadDraftCounts::Lookup);
       return lookup;
+    }
+#ifdef SPLASH_RUNTIME_INSTRUMENTATION
+    if (syntheticHead) {
+      const std::vector<uint32_t> head = syntheticHead(entry.tokens, *entry.pendingToken);
+      if (head.empty())
+        return lookup;
+      entry.headUse = Request::HeadUse::Verified;
+      return proposeHead(lane, head, depth, samplingEnabled(entry));
+    }
+#endif
+    if (!headDrafts(entry, item)) {
+      skipHead(entry, item, HeadDraftCounts::Other);
+      return lookup;
+    }
     entry.headUse = Request::HeadUse::Verified;
-    return proposeHead(lane, head, depth, samplingEnabled(entry));
+    return proposeHead(lane, {}, depth, samplingEnabled(entry));
   }
 
   // A lane's head chain, at most `depth` tokens in its chain rows, each
-  // estimated at the one before it times its depth's rate (HeadAcceptance).
-  // The verify accepts a token only where it is the target's own selection,
-  // as any host chain's.
+  // estimated at the one before it times its depth's rate (HeadAcceptance):
+  // `tokens`, or where none are given, the target's proposal head's chain,
+  // which the cycle's draft part drafts (encodeHeadChains). The verify
+  // accepts a token only where it is the target's own selection, as any
+  // host chain's.
   LaneProposals proposeHead(uint32_t lane, std::span<const uint32_t> tokens, uint32_t depth, bool samples) {
-    const auto chain = static_cast<uint32_t>(std::min<size_t>({tokens.size(), depth, SPLASH_TREE_CHAIN_TOKENS}));
-    std::copy_n(tokens.begin(), chain,
+    const bool drafts = tokens.empty();
+    const auto chain = static_cast<uint32_t>(
+        std::min<size_t>({drafts ? targetModel->headDraftDepth() : tokens.size(), depth, SPLASH_TREE_CHAIN_TOKENS}));
+    std::copy_n(tokens.begin(), drafts ? 0 : chain,
                 contents<uint32_t>(decodeArena->get(lane, DecodeTensor::ChainTokens), "chain tokens"));
-    LaneProposals proposals{chain, false, {}};
+    LaneProposals proposals{chain, false, {}, drafts};
     float chance = 1.0F;
     for (uint32_t at = 0; at < chain; ++at)
       proposals.chances.push_back(chance *= headAcceptance.rate(samples, at));
@@ -3865,8 +3912,6 @@ struct Runtime::Impl {
       const uint32_t accepted =
           std::min(laneResult.accepted, laneResult.retained - 1);
       const uint32_t verified = std::min(laneResult.rows.rows, laneResult.maximumRetained) - 1;
-      if (entry.headUse == Request::HeadUse::Lost)
-        ++entry.headCounts.lost;
       if (entry.headUse == Request::HeadUse::Verified) {
         ++entry.headCounts.verified;
         for (uint32_t depth = 0; depth < std::min<size_t>(accepted, entry.headCounts.accepted.size()); ++depth)
@@ -3959,9 +4004,11 @@ struct Runtime::Impl {
                             std::optional<AwakeClock::time_point> planned, std::function<void()> completion)
         : impl_(impl), lanes_(std::move(lanes)),
           items_(items.begin(), items.end()), reads_(std::move(reads)), step_(step),
-          count_(std::move(count)), planned_(planned), wake_(std::move(completion)) {
-      // A plain step's rows are the host's (layOutPlainRows): no draft runs,
-      // and its lanes' masks are asked for as its target forward starts.
+          drafted_(!draft.dispatches().empty()), count_(std::move(count)), planned_(planned),
+          wake_(std::move(completion)) {
+      // A plain step's rows are the host's (layOutPlainRows): no draft runs
+      // but its head chains, whose tokens its lanes' masks read, and without
+      // them its lanes' masks are asked for as its target forward starts.
       if (drafted_)
         submit(draft);
       impl_.targetModel->startVerifyReads();
@@ -4153,7 +4200,7 @@ struct Runtime::Impl {
     std::shared_ptr<SpilledKvReads> reads_;
     // The cycle's rows (ops::StepRows), which its commands lay out alike.
     ops::StepRows step_;
-    const bool drafted_ = !impl_.plainRows;
+    const bool drafted_;
     WorkCount count_;
     std::optional<AwakeClock::time_point> planned_;
     CommandWork work_;
@@ -4182,10 +4229,8 @@ void HeadDraftCounts::add(const HeadDraftCounts &other) {
   requests += other.requests;
   drafted += other.drafted;
   verified += other.verified;
-  lost += other.lost;
   for (size_t at = 0; at < skipped.size(); ++at) skipped[at] += other.skipped[at];
   for (size_t at = 0; at < accepted.size(); ++at) accepted[at] += other.accepted[at];
-  milliseconds += other.milliseconds;
 }
 
 std::string HeadDraftCounts::describe(uint32_t depth) const {
@@ -4197,12 +4242,10 @@ std::string HeadDraftCounts::describe(uint32_t depth) const {
     depths += (at ? "/" : "") + std::to_string(accepted[at]);
   }
   text << " · drafted " << drafted << " · verified " << verified << " · accepted " << total << " (by depth "
-       << depths << ") · replaced " << lost << " · not drafted "
-       << skipped[ConstrainedPrefill] + skipped[FirstCycle] + skipped[Other] + skipped[Lookup]
-       << " (lookup chain " << skipped[Lookup] << ", constrained prefill "
+       << depths << ") · not drafted " << std::accumulate(skipped.begin(), skipped.end(), uint64_t{0})
+       << " (lookup chain " << skipped[Lookup] << ", no rows " << skipped[NoRows] << ", constrained prefill "
        << skipped[ConstrainedPrefill] << ", first cycle " << skipped[FirstCycle] << ", other " << skipped[Other]
-       << ") · drafter " << std::fixed << std::setprecision(1) << milliseconds << " ms, "
-       << std::setprecision(2) << (drafted ? milliseconds / static_cast<double>(drafted) : 0.0) << " ms/chain";
+       << ")";
   return text.str();
 }
 
@@ -4715,7 +4758,6 @@ Runtime::decodeAsync(const BatchPlan &plan,
     impl_->backend.settleTail();
 
   const uint32_t width = static_cast<uint32_t>(items.size());
-  impl_->draftHeadChains(items);
   std::vector<Impl::DecodeLaneResult> lanes(width);
   std::array<Impl::Request *, kLaneCount> requests{};
   std::array<uint64_t, kLaneCount> logicalPositions{};
@@ -4764,7 +4806,7 @@ Runtime::decodeAsync(const BatchPlan &plan,
     const std::optional<ops::ThinkingCutoff> &cutoff = policy.thinkingCutoff;
     const uint32_t left = impl_->verifyBudget ? remaining : kDecodeRows;
     depths[lane] = std::min({left, kDecodeRows, cutoff && cutoff->row ? cutoff->row + 1 : kDecodeRows}) - 1;
-    proposals[lane] = impl_->proposeChain(entry, lane, policy, depths[lane]);
+    proposals[lane] = impl_->proposeChain(entry, item, lane, policy, depths[lane]);
     curves[lane] = impl_->laneCurve(entry, proposals[lane], depths[lane]);
     // The rows the lane holds: its anchor and its tree to its depth, or, for
     // a forced chain, which grows no tree beside it, and for any host chain
@@ -4817,9 +4859,11 @@ Runtime::decodeAsync(const BatchPlan &plan,
     }
 
     // Its verify path's tokens the CPU knows: its anchor, then its host
-    // chain as far as the step's rows may reach along it.
+    // chain as far as the step's rows may reach along it, but a proposal
+    // head's, which the GPU drafts.
     std::array<uint32_t, kDecodeRows> path{*entry.pendingToken};
-    const uint32_t chain = std::min({proposals[lane].chain, depths[lane], step.laneCap - 1});
+    const uint32_t chain =
+        proposals[lane].head ? 0 : std::min({proposals[lane].chain, depths[lane], step.laneCap - 1});
     std::copy_n(contents<uint32_t>(impl_->decodeArena->get(lane, DecodeTensor::ChainTokens), "chain tokens"), chain,
                 path.begin() + 1);
     impl_->prepareDecodeLane(entry, item, lane, std::span(path).first(1 + chain), layers);
@@ -4828,12 +4872,16 @@ Runtime::decodeAsync(const BatchPlan &plan,
     maximumRetained[lane] = laneResult.maximumRetained;
   }
 
+  // The draft's part, or a proposal head's chains, none on a plain step
+  // without a head lane.
   CommandGraph draft = impl_->newGraph(Impl::GraphSite::DecodeDraft);
-  if (!impl_->plainRows) {
+  if (!impl_->plainRows)
     impl_->encodeDraftBatchGraph(draft, entries, {logicalPositions.data(), width}, {depths.data(), width},
                                  std::span(proposals).first(width), step, choice.floor, layers);
+  else if (impl_->noDraft)
+    impl_->encodeHeadChains(draft, entries, items, std::span(proposals).first(width));
+  if (!draft.dispatches().empty())
     impl_->recordGraph(Impl::GraphSite::DecodeDraft, draft);
-  }
   std::shared_ptr<SpilledKvReads> reads = impl_->decodeReads(items);
   // The weights it reads on demand and the spilled K/V its reads bring.
   WorkCount count({}, impl_->model.expertStore(), reads);
@@ -4879,9 +4927,13 @@ Runtime::decodeAsync(const BatchPlan &plan,
                  constrained](CommandTiming timing) mutable {
     return impl->finalizeDecode(lanes, items, timing, *reads, step, planned, constrained);
   };
-  // A plain step has no draft part: its command is the target's alone.
+  // A plain step's command is the target's alone, after its head chains
+  // where it drafts any, and has no tail.
   if (impl_->plainRows) {
-    CommandTicket command = impl_->backend.submitCommandAsync(targetPart(), std::move(completion));
+    CommandTicket command =
+        draft.dispatches().empty()
+            ? impl_->backend.submitCommandAsync(targetPart(), std::move(completion))
+            : impl_->backend.submitCommandPartsAsync(draft.command(), targetPart, std::move(completion));
     return std::make_unique<DeferredMetalTicket>(std::move(command), std::move(finish), std::move(count));
   }
   // Its tail: the next cycle's draft layers, which the GPU runs while the

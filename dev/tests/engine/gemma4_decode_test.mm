@@ -823,6 +823,25 @@ int runMtp(const char *metallib) {
                     packedTimes[2] * 1e3 / 20 / gemma.mtp->depth, graph.dispatches().size() / 20 / gemma.mtp->depth);
       }
       const std::vector<uint32_t> drafted = draft(chain);
+      // As a cycle's draft part drafts it: a lane's slot of its own behind
+      // another lane's chain, two steps into a buffer of the lane's.
+      {
+        metal::MetalBuffer own = harness.backend().allocateBuffer(16, metal::BufferStorage::Shared, "mtp test tokens");
+        metal::CommandGraph graph;
+        for (const uint32_t slot : {0U, 1U})
+          chain.add(graph, gemma.tokenEmbedding, geometry.embeddingScale, harness.pages().layers(),
+                    {.token = slot ? token : token + 1,
+                     .hidden = hidden,
+                     .chunk = ops::PagedAttention::chunkParams(position - 1, 1, kv::kPageTokens, harness.lanePages()),
+                     .pageTables = tables,
+                     .slot = slot,
+                     .tokens = slot ? own : metal::MetalBuffer{},
+                     .steps = slot ? 2U : 0U});
+        static_cast<void>(harness.backend().submitCommandAsync(graph.command()).wait());
+        const auto *written = static_cast<const uint32_t *>(own.contents());
+        if (written[0] != drafted[0] || written[1] != drafted[1])
+          fail("a lane's chain behind another's drafts other tokens");
+      }
       const std::vector<std::vector<double>> reference =
           referenceChain(harness, seededDrafter, token, hiddenValues, position - 1, drafted, false);
       const std::vector<std::vector<double>> exact =
@@ -937,23 +956,22 @@ int runMtp(const char *metallib) {
     fail("no drafted token was accepted: " + std::to_string(decoded.accepted) + " of " + std::to_string(decoded.proposed));
   std::printf("MTP drafts: %u of %u accepted, %zu tokens in %u cycles\n", decoded.accepted, decoded.proposed,
               decoded.tokens.size(), decoded.cycles);
-  // Its counts: each cycle drafted a chain or names why not, each chain was
-  // verified or replaced, the drafts accepted by depth are the cycle's own
-  // where no chain was replaced, and the tokens are the cycles' and their
-  // accepted drafts', and a terminal anchor's.
+  // Its counts: each cycle drafted a chain in its command or names why
+  // not, each chain was verified, the drafts accepted by depth are the
+  // cycle's own, and the tokens are the cycles' and their accepted drafts',
+  // and a terminal anchor's.
   const auto counted = [&](const model::HeadDraftCounts &counts, const Decoded &run, const std::string &what) {
     uint64_t skipped = 0, accepted = 0;
     for (const uint64_t count : counts.skipped) skipped += count;
     for (const uint64_t count : counts.accepted) accepted += count;
     const uint64_t rest = run.tokens.size() - run.cycles - run.accepted;
     std::printf("MTP counts %s:%s\n", what.c_str(), counts.describe(4).c_str());
-    // The run's accepted drafts are the drafter's and those of the chains
-    // that took a cycle in its place: a lookup or forced chain that replaced
-    // its chain, or a lookup chain it drafted none for. The run does not say
-    // whose each is, so what the drafter's leave is those chains': at most a
-    // cycle's rows but its anchor for each such cycle, and none without one.
-    const uint64_t others = counts.lost + counts.skipped[model::HeadDraftCounts::Lookup];
-    if (counts.requests != 1 || counts.drafted + skipped != run.cycles || counts.verified + counts.lost != counts.drafted ||
+    // The run's accepted drafts are the drafter's and those of the lookup
+    // chains it drafted none beside. The run does not say whose each is, so
+    // what the drafter's leave is those chains': at most a cycle's rows but
+    // its anchor for each such cycle, and none without one.
+    const uint64_t others = counts.skipped[model::HeadDraftCounts::Lookup];
+    if (counts.requests != 1 || counts.drafted + skipped != run.cycles || counts.verified != counts.drafted ||
         accepted > run.accepted || run.accepted - accepted > others * (run.mostRows - 1) || rest > 1)
       fail(what + "'s counts do not add up to its cycles and tokens");
     for (size_t depth = 1; depth < counts.accepted.size(); ++depth)

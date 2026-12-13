@@ -255,7 +255,7 @@ uint32_t lastLayer(const QwenTargetGeometry &geometry, bool full) {
 
 Gemma4MtpChain::Gemma4MtpChain(metal::MetalBackend &backend, const Gemma4MtpWeights &weights,
                                const QwenTargetGeometry &geometry, const ops::ExecutionPlans &operators)
-    : weights_(weights), geometry_(geometry), linear_(operators.decodeLinear()),
+    : backend_(backend), weights_(weights), geometry_(geometry), linear_(operators.decodeLinear()),
       operators_(operators), slidingLayer_(lastLayer(geometry, false)), fullLayer_(lastLayer(geometry, true)) {
   // Each buffer holds the storage rows of every plan of one row.
   std::vector<const ops::Projection *> projections{&weights.preProjection, &weights.head, &weights.postProjection};
@@ -307,10 +307,13 @@ Gemma4MtpChain::Gemma4MtpChain(metal::MetalBackend &backend, const Gemma4MtpWeig
   groupIndices_ = shared(ops::Gemma4Ffn::kArgmaxGroups * sizeof(uint32_t), "mtp argmax indices");
   laneRows_ = shared(sizeof(ops::LaneRows), "mtp lane rows");
   *static_cast<ops::LaneRows *>(laneRows_.contents()) = {0, 1};
-  slidingCos_ = shared(uint64_t{sliding.rotatedPairs} * sizeof(float), "mtp sliding rope cos");
-  slidingSin_ = shared(uint64_t{sliding.rotatedPairs} * sizeof(float), "mtp sliding rope sin");
-  fullCos_ = shared(uint64_t{full.rotatedPairs} * sizeof(float), "mtp full rope cos");
-  fullSin_ = shared(uint64_t{full.rotatedPairs} * sizeof(float), "mtp full rope sin");
+  for (uint32_t lane = 0; lane < std::max(geometry.lanes, 1U); ++lane)
+    slots_.push_back({.hidden = shared(uint64_t{target} * 2, "mtp lane hidden"),
+                      .token = shared(sizeof(uint32_t), "mtp lane token"),
+                      .slidingCos = shared(uint64_t{sliding.rotatedPairs} * sizeof(float), "mtp sliding rope cos"),
+                      .slidingSin = shared(uint64_t{sliding.rotatedPairs} * sizeof(float), "mtp sliding rope sin"),
+                      .fullCos = shared(uint64_t{full.rotatedPairs} * sizeof(float), "mtp full rope cos"),
+                      .fullSin = shared(uint64_t{full.rotatedPairs} * sizeof(float), "mtp full rope sin")});
   for (uint32_t token = 0; token <= weights.depth; ++token) tokens_.push_back(shared(sizeof(uint32_t), "mtp token"));
   scratch_ = {shared(scratch.input, "mtp scratch input"), shared(scratch.sums, "mtp scratch sums"),
               shared(scratch.partials, "mtp scratch partials"), shared(scratch.counters, "mtp scratch counters"),
@@ -320,11 +323,20 @@ Gemma4MtpChain::Gemma4MtpChain(metal::MetalBackend &backend, const Gemma4MtpWeig
 void Gemma4MtpChain::add(metal::CommandGraph &graph, const ops::EmbeddingWeights &table, float embeddingScale,
                          std::span<const SplashKvLayer> kv, const QwenHeadDraftLane &lane) const {
   const uint32_t target = geometry_.hiddenSize;
+  const uint32_t steps = lane.tokens ? lane.steps : weights_.depth;
   if (lane.hidden.size() != target || lane.chunk.chunk_tokens != 1 ||
-      lane.pageTables.size() != geometry_.kvLayout.blockPages())
+      lane.pageTables.size() != geometry_.kvLayout.blockPages() || lane.slot >= slots_.size() || !steps ||
+      steps > weights_.depth || (lane.tokens && lane.tokens.sizeBytes() < uint64_t{steps} * sizeof(uint32_t)))
     throw std::invalid_argument("invalid MTP drafter lane");
-  std::memcpy(static_cast<uint16_t *>(input_.contents()) + target, lane.hidden.data(), target * sizeof(uint16_t));
-  *static_cast<uint32_t *>(tokens_.front().contents()) = lane.token;
+  const Slot &slot = slots_[lane.slot];
+  std::memcpy(slot.hidden.contents(), lane.hidden.data(), target * sizeof(uint16_t));
+  *static_cast<uint32_t *>(slot.token.contents()) = lane.token;
+  // Step `step`'s token: the lane's at 0, else the one step - 1 drafted.
+  const auto token = [&](uint32_t step) {
+    if (!step) return slot.token;
+    return lane.tokens ? backend_.view(lane.tokens, uint64_t{step - 1} * sizeof(uint32_t), sizeof(uint32_t))
+                       : tokens_[step];
+  };
   // The query's RoPE at its position, as the target's tables rotate its keys.
   const auto rope = [&](const QwenTargetDimensions::AttentionGeometry &g, const metal::MetalBuffer &cosines,
                         const metal::MetalBuffer &sines) {
@@ -336,8 +348,8 @@ void Gemma4MtpChain::add(metal::CommandGraph &graph, const ops::EmbeddingWeights
       static_cast<float *>(sines.contents())[pair] = static_cast<float>(std::sin(angle));
     }
   };
-  rope(geometry_.attentionGeometry(slidingLayer_), slidingCos_, slidingSin_);
-  rope(geometry_.attentionGeometry(fullLayer_), fullCos_, fullSin_);
+  rope(geometry_.attentionGeometry(slidingLayer_), slot.slidingCos, slot.slidingSin);
+  rope(geometry_.attentionGeometry(fullLayer_), slot.fullCos, slot.fullSin);
   const std::span sequences(&lane.chunk, 1);
   const ops::AttentionWorkspace workspace{partials_.sizeBytes(), statistics_.sizeBytes()};
   const ops::AttentionPlan sliding =
@@ -346,25 +358,28 @@ void Gemma4MtpChain::add(metal::CommandGraph &graph, const ops::EmbeddingWeights
   const ops::AttentionPlan full = operators_.attention(
       sequences, geometry_.attentionGeometry(fullLayer_).queryHeads, geometry_.kvLayout.baseView(), workspace);
   const uint32_t hidden = weights_.hiddenSize;
-  for (uint32_t step = 0; step < weights_.depth; ++step) {
-    ops::Gemma4Ffn::addScaledEmbedding(graph, tokens_[step], table, input_, 1, embeddingScale);
+  // The slot's hidden row into the input's second half, which each step
+  // after the first overwrites with its own.
+  ops::RowCopy::add(graph, slot.hidden, {0, target, 0}, input_, {0, 2 * target, target}, 1, target);
+  for (uint32_t step = 0; step < steps; ++step) {
+    ops::Gemma4Ffn::addScaledEmbedding(graph, token(step), table, input_, 1, embeddingScale);
     linear_.addProjection(graph, input_, weights_.preProjection, residual_, 1, scratch_);
     for (uint32_t index = 0; index < weights_.layers.size(); ++index) {
       const bool isFull = gemma4MtpFullLayer(index);
-      addLayer(graph, weights_.layers[index], isFull, kv, lane, isFull ? full : sliding);
+      addLayer(graph, weights_.layers[index], isFull, kv, lane, slot, isFull ? full : sliding);
     }
     ops::Normalization::addRms(graph, residual_, weights_.finalNorm, normalized_, hidden, 1);
     linear_.addProjection(graph, normalized_, weights_.head, logits_, 1, scratch_);
-    ops::Gemma4Ffn::addArgmax(graph, logits_, weights_.headRows, groupValues_, groupIndices_, tokens_[step + 1],
+    ops::Gemma4Ffn::addArgmax(graph, logits_, weights_.headRows, groupValues_, groupIndices_, token(step + 1),
                               weights_.headTokens);
-    if (step + 1 == weights_.depth) break;
+    if (step + 1 == steps) break;
     linear_.addProjection(graph, normalized_, weights_.postProjection, hidden_, 1, scratch_);
     ops::RowCopy::add(graph, hidden_, {0, target, 0}, input_, {0, 2 * target, target}, 1, target);
   }
 }
 
 void Gemma4MtpChain::addLayer(metal::CommandGraph &graph, const Gemma4MtpLayerWeights &layer, bool full,
-                              std::span<const SplashKvLayer> kv, const QwenHeadDraftLane &lane,
+                              std::span<const SplashKvLayer> kv, const QwenHeadDraftLane &lane, const Slot &slot,
                               const ops::AttentionPlan &plan) const {
   const uint32_t hidden = weights_.hiddenSize;
   const uint32_t attended = full ? fullLayer_ : slidingLayer_;
@@ -374,8 +389,8 @@ void Gemma4MtpChain::addLayer(metal::CommandGraph &graph, const Gemma4MtpLayerWe
   const ops::AttentionRows rows{laneRows_, 1};
   ops::Normalization::addRms(graph, residual_, layer.inputNorm, normalized_, hidden, 1);
   linear_.addProjection(graph, normalized_, layer.query, packed_, 1, scratch_);
-  ops::PagedAttention::addQueries(graph, packed_, layer.queryNorm, full ? fullCos_ : slidingCos_,
-                                  full ? fullSin_ : slidingSin_, queries_, kv[attended], pageTables, sequences, rows,
+  ops::PagedAttention::addQueries(graph, packed_, layer.queryNorm, full ? slot.fullCos : slot.slidingCos,
+                                  full ? slot.fullSin : slot.slidingSin, queries_, kv[attended], pageTables, sequences, rows,
                                   geometry_.attentionGeometry(attended).queryHeads, layout,
                                   geometry_.attentionVariant(attended));
   const ops::AttentionHistory history{kv[attended], pageTables.front(), {}};

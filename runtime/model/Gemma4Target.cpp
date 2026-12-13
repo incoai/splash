@@ -176,9 +176,6 @@ public:
     if (!mtp_) QwenTarget::addHeadDraft(graph, kv, lane);
     mtp_->add(graph, weights_.tokenEmbedding, geometry_.embeddingScale, kv.layers(), lane);
   }
-  [[nodiscard]] std::vector<uint32_t> headDraftTokens() const override {
-    return mtp_ ? mtp_->tokens() : std::vector<uint32_t>{};
-  }
 
   std::vector<metal::MetalBuffer> addPrefill(metal::CommandGraph &graph, std::span<const QwenTargetPrefillChunk> chunks,
                                              const kv::PageStorage &kv, SpilledKvReads &spilled,

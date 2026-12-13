@@ -59,19 +59,22 @@ inline constexpr std::string_view kGemma4MtpMarker = "language_model.mtp.pre_pro
                                                             const Gemma4Layout &target, Gemma4MtpOptions options,
                                                             std::vector<WeightFileRecord> &records);
 
-// A target's chain of drafter steps for one lane (QwenHeadDraftLane), in
-// buffers of its own, which no other command may use while one runs.
+// A target's chains of drafter steps (QwenHeadDraftLane), in buffers of its
+// own, which no other command may use while one runs: a command may hold a
+// chain of each of the target's lanes, whose inputs each lane's slot holds,
+// one after another through the steps' buffers.
 class Gemma4MtpChain final {
 public:
   Gemma4MtpChain(metal::MetalBackend &backend, const Gemma4MtpWeights &weights, const QwenTargetGeometry &geometry,
                  const ops::ExecutionPlans &operators);
 
-  // The chain's steps for `lane` into `graph`, its inputs written now: each
-  // step's token from the target's `table` times `embeddingScale`, its
-  // attention over `kv`'s layers.
+  // The chain's steps for `lane` into `graph`, its inputs written now into
+  // its slot: each step's token from the target's `table` times
+  // `embeddingScale`, its attention over `kv`'s layers.
   void add(metal::CommandGraph &graph, const ops::EmbeddingWeights &table, float embeddingScale,
            std::span<const SplashKvLayer> kv, const QwenHeadDraftLane &lane) const;
-  // The tokens of the last chain, once its command completed.
+  // The tokens of the last chain that wrote none to its lane's own buffer,
+  // once its command completed.
   [[nodiscard]] std::vector<uint32_t> tokens() const;
   // Its last step's logits, as tokens() reads them: one a head row.
   [[nodiscard]] std::span<const float> logits() const {
@@ -79,10 +82,17 @@ public:
   }
 
 private:
+  // A lane's inputs: its target hidden row, its first token and its query's
+  // RoPE tables at its position.
+  struct Slot final {
+    metal::MetalBuffer hidden, token, slidingCos, slidingSin, fullCos, fullSin;
+  };
+
   void addLayer(metal::CommandGraph &graph, const Gemma4MtpLayerWeights &layer, bool full,
-                std::span<const SplashKvLayer> kv, const QwenHeadDraftLane &lane,
+                std::span<const SplashKvLayer> kv, const QwenHeadDraftLane &lane, const Slot &slot,
                 const ops::AttentionPlan &plan) const;
 
+  const metal::MetalBackend &backend_;
   const Gemma4MtpWeights &weights_;
   const QwenTargetGeometry &geometry_;
   const ops::Linear &linear_;
@@ -94,7 +104,9 @@ private:
   // outputs, the FFN's rows, the logits and the next step's hidden.
   metal::MetalBuffer input_, residual_, normalized_, packed_, queries_, partials_, statistics_, attention_, output_,
       denseInput_, moeInput_, routerInput_, gate_, up_, intermediate_, dense_, logits_, hidden_, groupValues_,
-      groupIndices_, laneRows_, slidingCos_, slidingSin_, fullCos_, fullSin_;
+      groupIndices_, laneRows_;
+  std::vector<Slot> slots_;
+  // The tokens a chain drafts where its lane names no buffer of its own.
   std::vector<metal::MetalBuffer> tokens_;
   ops::LinearScratch scratch_;
 };
