@@ -128,6 +128,18 @@ void searchedSequences() {
   }
 }
 
+// Many continuations of the same suffix, then revisit them in reverse
+// order and split their longer matches too. Include a match that ends at
+// the first three tokens and one with the largest possible token id.
+void revisitsEarlierBranches() {
+  std::vector<uint32_t> tokens = {7, 8, 9};
+  for (uint32_t i = 0; i < 512; ++i)
+    tokens.insert(tokens.end(), {1, UINT32_MAX - i, 7, 8, 9});
+  for (uint32_t i = 512; i > 0; --i)
+    tokens.insert(tokens.end(), {2, UINT32_MAX - (i - 1), 7, 8, 9});
+  matchesTheSearch(tokens, "revisited branches");
+}
+
 void longestThenMostRecent() {
   // "2 3 4 5" ended at 4; "3 4 5" ended at 8 too: the longer wins.
   const LookupIndex longest = indexOf({1, 2, 3, 4, 5, 9, 3, 4, 5, 2, 3, 4, 5});
@@ -455,6 +467,7 @@ int main(int argc, char **argv) {
     if (argc != 2)
       throw std::runtime_error("usage: lookup-proposals FIXTURE");
     searchedSequences();
+    revisitsEarlierBranches();
     longestThenMostRecent();
     countedUpToTheLongest();
     acrossThePromptsEnd();
