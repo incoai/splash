@@ -1,3 +1,4 @@
+import functools
 import gc
 import threading
 import time
@@ -8,7 +9,6 @@ from unittest import mock
 
 from dev.tests.server_fixtures import FakeFactory, FakeTokenizer, request, send_success
 from server import backend as backend_api
-from server import images
 from server import protocol as wire
 from server import runtime as engine_runtime
 from server import server as api
@@ -33,12 +33,9 @@ class RequestLifetimeTests(unittest.TestCase):
         return backend, factory.processes[0]
 
     def job(self):
-        self.enterContext(
-            mock.patch.object(images.ImageCache, "REQUEST_BUDGET_BYTES", 1024)
-        )
-        cache = images.ImageCache()
-        owner = cache.request_batch()
-        owner.append(images.PreparedImage(2, 2, b"pixels", 0, 0))
+        """A request of an image, what gives its pixels, as a weak reference,
+        and the request, as one."""
+        span = wire.ImageSpan(0, 1, 2, 2, 1, 2)
         job = backend_api.Job(
             request_id=1,
             prompt_tokens=[101, 102],
@@ -46,9 +43,12 @@ class RequestLifetimeTests(unittest.TestCase):
             seed=0,
             sampling=wire.SamplingParameters(top_k=1),
             deadline=time.monotonic() + 30,
-            image_owner=owner,
+            image_spans=(span,),
+            pixel_provider=functools.partial(
+                lambda _index, size: bytes(size), size=span.pixel_bytes
+            ),
         )
-        return job, cache, weakref.ref(job)
+        return job, weakref.ref(job.pixel_provider), weakref.ref(job)
 
     def terminal(self, job):
         while True:
@@ -56,12 +56,12 @@ class RequestLifetimeTests(unittest.TestCase):
             if event[0] in ("done", "error"):
                 return event
 
-    def assert_released(self, cache, job):
+    def assert_released(self, sources, job):
         deadline = time.monotonic() + 1
         while job() is not None and time.monotonic() < deadline:
             threading.Event().wait(0.001)
         self.assertIsNone(job(), "request retained after all active holders left")
-        self.assertEqual(cache.stats()["request_bytes"], 0)
+        self.assertIsNone(sources(), "the request's image sources outlived it")
 
     def test_native_terminals_release_the_request_without_cycle_collection(self):
         for outcome in (
@@ -74,7 +74,7 @@ class RequestLifetimeTests(unittest.TestCase):
         ):
             with self.subTest(outcome=outcome):
                 backend, process = self.backend()
-                job, cache, held = self.job()
+                job, sources, held = self.job()
                 if outcome == "callback_error":
 
                     class Constraint:
@@ -137,14 +137,14 @@ class RequestLifetimeTests(unittest.TestCase):
                     self.assertEqual(result.message, "event callback failed")
                     self.assertIsNone(call.callback_error.__traceback__)
                 del call, job
-                self.assert_released(cache, held)
+                self.assert_released(sources, held)
                 self.assertFalse(backend.active)
 
     def test_pre_admission_and_submit_failures_release_the_request(self):
         for outcome in ("expired", "closed", "full", "write_error"):
             with self.subTest(outcome=outcome):
                 backend, _ = self.backend()
-                job, cache, held = self.job()
+                job, sources, held = self.job()
                 if outcome == "expired":
                     job.deadline = time.monotonic() - 1
                     backend.submit(job)
@@ -175,37 +175,34 @@ class RequestLifetimeTests(unittest.TestCase):
                 self.assertEqual(kind, "error")
                 self.assertIsNone(error.__traceback__)
                 del job
-                self.assert_released(cache, held)
+                self.assert_released(sources, held)
                 self.assertFalse(backend.active)
 
-    def test_pixel_bytes_are_released_once_the_request_frame_is_written(self):
+    def test_a_request_s_image_sources_go_once_it_ends(self):
+        # What gives the pixels the engine asks for holds the image's
+        # sources while the request runs, after its output began too, and
+        # goes at its end, though its job may live on.
         backend, process = self.backend()
-        job, cache, held = self.job()
-        span = wire.ImageSpan(1, 256, 32, 32, 1, 2)
-        pixels = bytes(span.pixel_bytes)
-        job.prompt_tokens = [101] * 258
-        job.image_spans = (span,)
-        job.image_pixels = pixels
+        job, sources, held = self.job()
         backend.submit(job)
-        process.stdin.wait_for(wire.RequestFrame)
-
-        self.assertEqual(job.image_pixels, b"")
-        holders = (
-            engine_runtime.RuntimeCall,
-            engine_runtime.GenerationRequest,
-            wire.RequestFrame,
-        )
-        self.assertFalse(
-            [held for held in gc.get_referrers(pixels) if isinstance(held, holders)]
-        )
-        # The written frame was the last copy of the pixels: the image charge
-        # ends with it, not with the response.
-        self.assertEqual(cache.stats()["request_bytes"], 0)
         call = backend.active[job.request_id].call
-        send_success(process, call, tokens=(4,))
+        process.send(wire.PixelsRequestEvent(call.request_id, (0,)))
+        (pixels,) = process.stdin.wait_for(wire.ImagePixelsFrame)
+        self.assertEqual(len(pixels.pixels), job.image_spans[0].pixel_bytes)
+        process.send(wire.StartEvent(call.request_id, 0, 0))
+        process.send(wire.TokensEvent(call.request_id, 0, (4,)))
+        process.send(wire.PixelsRequestEvent(call.request_id, (0,)))
+        process.stdin.wait_for(wire.ImagePixelsFrame, count=2)
+        self.assertIsNotNone(sources())
+        process.send(
+            wire.DoneEvent(
+                call.request_id, wire.FinishReason.STOP, 2, 1, 100, 0, 100, ()
+            )
+        )
         self.assertEqual(self.terminal(job)[0], "done")
+        self.assertIsNone(sources())
         del call, job
-        self.assert_released(cache, held)
+        self.assert_released(sources, held)
 
     def test_mask_worker_releases_the_request_once_it_exits(self):
         backend, process = self.backend()
@@ -220,7 +217,7 @@ class RequestLifetimeTests(unittest.TestCase):
                     raise TimeoutError("test mask was not released")
                 return b"\xff" * (8 * (len(tokens) + 1)), ()
 
-        job, cache, held = self.job()
+        job, sources, held = self.job()
         job.constraint = Constraint()
         backend.submit(job)
         call = backend.active[job.request_id].call
@@ -237,10 +234,10 @@ class RequestLifetimeTests(unittest.TestCase):
         del call, job
         self.assertIsNotNone(held())
         release.set()
-        self.assert_released(cache, held)
+        self.assert_released(sources, held)
 
     def test_a_terminal_call_drops_its_callback_once_it_returns(self):
-        job, cache, held = self.job()
+        job, sources, held = self.job()
         entered = threading.Event()
         release = threading.Event()
         self.addCleanup(release.set)
@@ -261,7 +258,7 @@ class RequestLifetimeTests(unittest.TestCase):
         thread.join(1)
         self.assertFalse(thread.is_alive())
         self.assertIsNone(call.callback_error)
-        self.assert_released(cache, held)
+        self.assert_released(sources, held)
 
     def test_callback_failure_after_native_failure_does_not_retain_retired_state(self):
         backend, process = self.backend()
@@ -276,7 +273,7 @@ class RequestLifetimeTests(unittest.TestCase):
                     raise TimeoutError("test callback was not released")
                 raise api.APIError(400, "late callback failure")
 
-        job, cache, held = self.job()
+        job, sources, held = self.job()
         job.constraint = Constraint()
         backend.submit(job)
         call = backend.active[job.request_id].call
@@ -294,12 +291,12 @@ class RequestLifetimeTests(unittest.TestCase):
         reader.join(1)
         self.assertFalse(reader.is_alive())
         del call, job
-        self.assert_released(cache, held)
+        self.assert_released(sources, held)
 
     def test_callback_diagnostics_do_not_retain_request_frames(self):
         for completion in (False, True):
             with self.subTest(completion=completion):
-                job, cache, held = self.job()
+                job, sources, held = self.job()
 
                 def callback(*_args, request_job=job):
                     try:
@@ -328,7 +325,7 @@ class RequestLifetimeTests(unittest.TestCase):
                 self.assertIsNone(failure.__context__)
                 self.assertIsNone(failure.__cause__)
                 del call, job, callback
-                self.assert_released(cache, held)
+                self.assert_released(sources, held)
 
 
 if __name__ == "__main__":

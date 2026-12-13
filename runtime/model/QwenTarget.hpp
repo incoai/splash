@@ -136,6 +136,10 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   // Whether the blocks' experts take the int8 prefill passes: their routing
   // and formats (ops::moeInt8Experts), and resident (RuntimeGeometry::from).
   bool moeInt8Experts = false;
+  // Whether a runtime LoRA adapter updates a block's shared expert, which the
+  // target then runs as a dense FFN beside the MoE passes on scratch rows of
+  // its own (Qwen4ExpTarget::addPrefillExperts, model/LoraAdapter.hpp).
+  bool sharedExpertLora = false;
   // The blocks' shape as their plans take it.
   [[nodiscard]] ops::MoeShape moeShape() const noexcept {
     ops::MoeShape shape = moeBlockShape();

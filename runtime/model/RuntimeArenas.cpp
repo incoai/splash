@@ -1,5 +1,6 @@
 #include "model/RuntimeArenas.hpp"
 
+#include "metal/abi/DraftAttention.h"
 #include "ops/DraftSelector.hpp"
 #include "ops/Sampling.hpp"
 
@@ -166,6 +167,8 @@ std::array<uint64_t, prefillTensorCount> prefillTensorBytes(const RuntimeGeometr
   put(PrefillTensor::LinearTable, linear.input);
   put(PrefillTensor::LinearSums, linear.sums);
   put(PrefillTensor::LinearRotated, linear.rotated);
+  put(PrefillTensor::LinearLoraDown, linear.loraDown);
+  put(PrefillTensor::LinearLoraRows, linear.loraRows);
   return result;
 }
 
@@ -267,6 +270,7 @@ decodeTensorBytes(const RuntimeGeometry &geometry,
   // The draft's own rows: its block's, kDraftRows a lane.
   const uint64_t d = kDraftRows;
   put(DecodeTensor::DraftInputTokens, bytesFor<uint32_t>(d));
+  put(DecodeTensor::DraftAttentionLengths, sizeof(DraftAttentionBatchParams));
   for (uint32_t index = 0; index < 2; ++index) {
     put(static_cast<DecodeTensor>(
             static_cast<uint32_t>(DecodeTensor::DraftHidden0) + index),
@@ -412,7 +416,8 @@ uint64_t decodeArenaBytes(const RuntimeGeometry &geometry,
   const ops::LinearScratchSize linear = DecodeArena::linearScratchSize(geometry, operators);
   uint64_t bytes = decodeArenaBaseBytes(geometry, operators);
   for (const uint64_t scratch : {DecodeArena::gateScratchBytes(geometry, operators), linear.input, linear.sums,
-                                 linear.partials, linear.counters, linear.rotated})
+                                 linear.partials, linear.counters, linear.rotated, linear.loraDown,
+                                 linear.loraRows})
     bytes = checkedAdd(bytes, alignUp(scratch), "decode scratch");
   return bytes;
 }

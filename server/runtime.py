@@ -153,10 +153,34 @@ class MaskComputationFailed(EngineRuntimeError):
         return MaskComputationFailed(*self.args, retryable=self.retryable)
 
 
+def _without_frames(error: BaseException) -> BaseException:
+    """Keep the error for diagnostics without retaining a request through
+    its traceback or a decoder's chained exception."""
+    error.__traceback__ = None
+    error.__context__ = None
+    error.__cause__ = None
+    return error
+
+
+class PixelsUnavailable(EngineRuntimeError):
+    """The pixels of an image the engine asked for could not be provided:
+    `cause` is the provider's error, which the request ends with."""
+
+    def __init__(self, cause: BaseException):
+        super().__init__(str(cause))
+        self.cause = _without_frames(cause)
+
+    def restate(self) -> PixelsUnavailable:
+        return PixelsUnavailable(self.cause)
+
+
 # A mask request's masks and its forced tokens (wire.MaskResponseFrame).
 MaskProvider: TypeAlias = Callable[
     [wire.MaskRequestEvent], tuple[bytes, tuple[int, ...]]
 ]
+# The pixels of the image of a request's span, by its index in the request
+# (wire.ImagePixelsFrame), which the engine asked for.
+PixelProvider: TypeAlias = Callable[[int], bytes]
 EventCallback: TypeAlias = Callable[["RuntimeCall", wire.EngineEvent], None]
 CompletionCallback: TypeAlias = Callable[["RuntimeCall"], None]
 # The failure, the seconds the engine served, the fingerprints of the requests
@@ -213,12 +237,16 @@ class GenerationRequest:
     mask_provider: MaskProvider | None
     # What identifies its content across retries (protocol.request_fingerprint).
     fingerprint: bytes
+    # What gives the pixels of its images; None for a text-only request.
+    pixel_provider: PixelProvider | None = None
 
     def __post_init__(self):
         if (self.frame.constraint is wire.ConstraintMode.TOKEN_MASK) != (
             self.mask_provider is not None
         ):
             raise ValueError("a token-mask request needs exactly one mask provider")
+        if bool(self.frame.image_spans) != (self.pixel_provider is not None):
+            raise ValueError("an image request needs exactly one pixel provider")
 
 
 class RuntimeCall:
@@ -236,15 +264,17 @@ class RuntimeCall:
         self._client = client
         self.request_id = request_id
         self.generation = generation
-        # The counts native events are checked against, not the request:
-        # its pixels must not outlive the written frame.
+        # The counts native events are checked against, not the request,
+        # whose prompt need not outlive the written frame.
         frame = request.frame
         self._prompt_tokens = len(frame.prompt_tokens)
         self._logical_max = frame.logical_max_output_tokens
         self._score_tokens = len(frame.score_tokens)
+        self._image_spans = len(frame.image_spans)
         self._return_progress = bool(frame.flags & wire.RequestFlag.RETURN_PROGRESS)
         self.fingerprint = request.fingerprint
         self.mask_provider = request.mask_provider
+        self.pixel_provider = request.pixel_provider
         self._on_event = on_event
         self._on_complete = on_complete
         self._event = threading.Event()
@@ -254,7 +284,9 @@ class RuntimeCall:
         self._start: wire.StartEvent | None = None
         self._progress: wire.PromptProgressEvent | None = None
         self._next_token_offset = 0
-        self._mask_error: MaskComputationFailed | None = None
+        # Why a mask or an image's pixels the engine asked for were not
+        # sent: the call ends with it.
+        self._provider_error: MaskComputationFailed | PixelsUnavailable | None = None
         self._callback_error: BaseException | None = None
         self._end_requested = False
         self._end_timer = None
@@ -329,10 +361,7 @@ class RuntimeCall:
             self.cancel()
 
     def _record_callback_error(self, error: BaseException) -> None:
-        # Keep diagnostics without retaining the callback's request frames.
-        error.__traceback__ = None
-        error.__context__ = None
-        error.__cause__ = None
+        _without_frames(error)
         with self._lock:
             if self._callback_error is None:
                 self._callback_error = error
@@ -392,10 +421,12 @@ class RuntimeCall:
         self._emit(event)
         return None
 
-    def _record_mask_error(self, error: MaskComputationFailed) -> None:
+    def _record_provider_error(
+        self, error: MaskComputationFailed | PixelsUnavailable
+    ) -> None:
         with self._lock:
-            if not self._event.is_set() and self._mask_error is None:
-                self._mask_error = error
+            if not self._event.is_set() and self._provider_error is None:
+                self._provider_error = error
 
     def _check_done(self, done: wire.DoneEvent) -> wire.DoneEvent:
         with self._lock:
@@ -462,9 +493,11 @@ class RuntimeCall:
                 )
             return done
 
-    def _terminal_mask_error(self) -> MaskComputationFailed | None:
+    def _terminal_provider_error(
+        self,
+    ) -> MaskComputationFailed | PixelsUnavailable | None:
         with self._lock:
-            return self._mask_error
+            return self._provider_error
 
     def _set_terminal(
         self,
@@ -478,6 +511,10 @@ class RuntimeCall:
             self._result = result
             self._error = error
             self._on_event = None
+            # Queued workers must let go of both the images and the job
+            # a mask provider can hold.
+            self.pixel_provider = None
+            self.mask_provider = None
             callback, self._on_complete = self._on_complete, None
             self._event.set()
             if self._end_timer is not None:
@@ -551,6 +588,12 @@ class MultiplexedRuntime:
             max_workers=mask_workers,
             thread_name_prefix="splash-mask",
         )
+        # A cancelled request can leave a decode running after it freed
+        # its admission slot. Bound such work without blocking the reader.
+        self._pixel_slots = threading.BoundedSemaphore(pending_limit)
+        self._pixel_executor = ThreadPoolExecutor(
+            thread_name_prefix="splash-image-pixels"
+        )
 
         self._state_lock = threading.RLock()
         self._write_lock = threading.Lock()
@@ -572,12 +615,15 @@ class MultiplexedRuntime:
         self._ready_at: float | None = None
         # The first engine's Ready, whose context every relaunch asks for.
         self._first_ready: wire.ReadyEvent | None = None
+        # The GPU share set_gpu_share set last (gpu_share).
+        self._gpu_share: int | None = None
         # The latest engine's Ready, kept while a failed one is relaunched.
         self._latest_ready: wire.ReadyEvent | None = None
         # The seconds the latest engine took from its spawn to Ready, which a
         # relaunch is expected to take again from its own.
         self._last_start_seconds: float | None = None
         self._terminal_error: EngineRuntimeError | None = None
+        self._exit_deadline: float | None = None
         # Set once the current generation has its terminal error, replaced
         # with each generation: what a write that found the engine gone waits
         # for (_write_bytes).
@@ -651,6 +697,25 @@ class MultiplexedRuntime:
         None until an engine was Ready."""
         with self._state_lock:
             return self._latest_ready
+
+    def wait_for_failed_exit(self) -> bool:
+        """Wait out the failed engine's stop budget before starting a new
+        launch clock. The failure handler already sent TERM and armed KILL."""
+        with self._state_lock:
+            process, deadline = self._process, self._exit_deadline
+        return process is None or deadline is None or self._wait_exit(process, deadline)
+
+    @property
+    def exit_overdue(self) -> bool:
+        """A failed engine still holds up its replacement past both stop
+        graces. Probe the process without waiting on the engine or its I/O."""
+        with self._state_lock:
+            return (
+                self._exit_deadline is not None
+                and time.monotonic() >= self._exit_deadline
+                and self._process is not None
+                and self._process.poll() is None
+            )
 
     @property
     def ready(self) -> bool:
@@ -791,17 +856,58 @@ class MultiplexedRuntime:
         `--idle-release off` too; the status JSON that answers shows which
         (`weights`: `released` and not `restoring`). The next request restores
         them, as after the idle release."""
-        return self._status(timeout, None, False, release=True)
+        return self._status(timeout, None, False, wire.ReleaseRequestFrame)
+
+    def set_gpu_share(
+        self, percent: int, timeout: float = 5.0
+    ) -> wire.StatusJsonEvent | None:
+        """Sets the share of the time the engine keeps the GPU at work, in
+        percent (wire.GpuShareFrame), from its next command on; the status
+        JSON that answers reports it (`gpu_share`). The engine takes its
+        frames in order, so the share is set once the frame is written: each
+        engine started after it starts with it (gpu_share), and where the
+        engine does not answer within `timeout` (a long command) this returns
+        None, and the engine takes it once that command ends."""
+        written = False
+
+        def take() -> None:
+            nonlocal written
+            written = True
+            with self._state_lock:
+                self._gpu_share = percent
+
+        try:
+            return self._status(
+                timeout,
+                None,
+                False,
+                lambda correlation_id: wire.GpuShareFrame(correlation_id, percent),
+                take,
+            )
+        except TimeoutError:
+            if written:
+                return None
+            raise
+
+    @property
+    def gpu_share(self) -> int | None:
+        """The GPU share set_gpu_share set last, which a relaunched engine
+        starts with; None while every engine starts with its command's."""
+        with self._state_lock:
+            return self._gpu_share
 
     def _status(
         self,
         timeout: float,
         generation: int | None,
         fail_unanswered: bool,
-        release: bool = False,
+        frame: Callable[[int], wire.ClientMessage] = wire.StatusRequestFrame,
+        written: Callable[[], None] | None = None,
     ) -> wire.StatusJsonEvent:
         """Asks the engine of ``generation``, or the current one when None, so
-        that a probe never measures a newer engine."""
+        that a probe never measures a newer engine, with the frame `frame`
+        makes of the correlation id, which a status JSON answers; `written`
+        runs once the frame is written, before another frame is."""
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("status timeout must be positive")
         deadline = time.monotonic() + timeout
@@ -816,12 +922,10 @@ class MultiplexedRuntime:
             waiter = _StatusWaiter()
             self._status_waiters[correlation_id] = waiter
         try:
-            encoded = wire.serialize_message(
-                wire.ReleaseRequestFrame(correlation_id)
-                if release
-                else wire.StatusRequestFrame(correlation_id)
+            encoded = wire.serialize_message(frame(correlation_id))
+            self._write_bytes(
+                encoded, generation, deadline=deadline, on_written=written
             )
-            self._write_bytes(encoded, generation, deadline=deadline)
         except BaseException:
             with self._state_lock:
                 self._status_waiters.pop(correlation_id, None)
@@ -866,6 +970,7 @@ class MultiplexedRuntime:
             self._stderr_relay = None
             self._ready_message = None
         self._mask_executor.shutdown(wait=True, cancel_futures=True)
+        self._pixel_executor.shutdown(wait=True, cancel_futures=True)
 
     def kill(self) -> None:
         """SIGKILL the engine now, without waiting for its graceful exit.
@@ -1019,6 +1124,15 @@ class MultiplexedRuntime:
                 return
             with self._state_lock:
                 attempt.stopping = None
+        # The previous generation is fenced. Its last writer can still be
+        # recording a fully written GPU share, even after the reply arrived.
+        # Wait outside the state lock, and never hold the write lock across
+        # a relaunch callback or a process spawn.
+        if not self._write_lock.acquire(
+            timeout=max(0.0, attempt.deadline - time.monotonic())
+        ):
+            return
+        self._write_lock.release()
         with self._state_lock:
             # close(), a newer attempt or the attempt's deadline may have won
             # while the old engine was being stopped; spawning now would
@@ -1081,6 +1195,7 @@ class MultiplexedRuntime:
                 self._process = process
                 self._stderr_relay = relay
                 self._terminal_error = None
+                self._exit_deadline = None
                 self._generation_failed = threading.Event()
                 self._ready_message = None
                 self._last_status = None
@@ -1119,10 +1234,12 @@ class MultiplexedRuntime:
         *,
         call: RuntimeCall | None = None,
         deadline: float | None = None,
+        on_written: Callable[[], None] | None = None,
     ) -> None:
         # The caller's deadline bounds only the start of a frame. A started
         # frame must be finished: then only the I/O timeout, counted from the
-        # last write that made progress, bounds it.
+        # last write that made progress, bounds it. `on_written` runs once the
+        # whole frame is written, under the write lock, in wire order.
         limit = time.monotonic() + self._thresholds.write_progress
         if deadline is not None:
             limit = min(deadline, limit)
@@ -1167,6 +1284,8 @@ class MultiplexedRuntime:
                     offset += written
                     limit = time.monotonic() + self._thresholds.write_progress
                 self._crash_trace.record_bytes(generation, "client_to_engine", encoded)
+                if on_written is not None:
+                    on_written()
             except TimeoutError:
                 if offset == 0:
                     raise
@@ -1448,10 +1567,18 @@ class MultiplexedRuntime:
                 )
             self._submit_mask(call, message)
             return
+        if isinstance(message, wire.PixelsRequestEvent):
+            call = self._require_call(generation, message.request_id)
+            if call.pixel_provider is None or message.spans[-1] >= call._image_spans:
+                raise ProtocolFatal(
+                    "native requested pixels of an image the request does not have"
+                )
+            self._submit_pixels(call, message)
+            return
         if isinstance(message, wire.DoneEvent):
             call = self._require_call(generation, message.request_id)
             result = call._check_done(message)
-            if error := call._terminal_mask_error():
+            if error := call._terminal_provider_error():
                 self._finish_call(call, error=error)
             else:
                 self._finish_call(call, result=result)
@@ -1509,7 +1636,6 @@ class MultiplexedRuntime:
     def _submit_mask(self, call: RuntimeCall, event: wire.MaskRequestEvent) -> None:
         if call.end_requested or call.done:
             return
-        provider = call.mask_provider
         if not self._mask_slots.acquire(blocking=False):
             self._mask_failed(
                 call, MaskComputationFailed("token-mask queue is full", retryable=True)
@@ -1517,7 +1643,8 @@ class MultiplexedRuntime:
             return
 
         def compute():
-            if call.end_requested or call.done:
+            provider = call.mask_provider
+            if provider is None or call.end_requested or call.done:
                 return b"", ()
             return provider(event)
 
@@ -1566,8 +1693,42 @@ class MultiplexedRuntime:
         future.add_done_callback(complete)
 
     def _mask_failed(self, call: RuntimeCall, error: MaskComputationFailed) -> None:
-        call._record_mask_error(error)
+        call._record_provider_error(error)
         call.cancel()
+
+    def _submit_pixels(self, call: RuntimeCall, event: wire.PixelsRequestEvent) -> None:
+        """Send the pixels of each image the engine asked for, a frame each,
+        off the reader thread; a failure ends the request with it."""
+
+        def send():
+            with self._pixel_slots:
+                # Queued work holds only the call. Cancellation clears its
+                # provider before a worker gets here.
+                provider = call.pixel_provider
+                if provider is not None:
+                    send_images(provider)
+
+        def send_images(provider):
+            try:
+                for span in event.spans:
+                    if call.end_requested or call.done:
+                        return
+                    frame = wire.ImagePixelsFrame(call.request_id, span, provider(span))
+                    encoded = wire.serialize_message(frame)
+                    del frame
+                    if call.end_requested or call.done:
+                        return
+                    self._write_bytes(encoded, call.generation, call=call)
+                    del encoded
+            except BaseException as error:
+                call._record_provider_error(PixelsUnavailable(error))
+                call.cancel()
+
+        try:
+            self._pixel_executor.submit(send)
+        except RuntimeError as error:
+            call._record_provider_error(PixelsUnavailable(error))
+            call.cancel()
 
     def _finish_call(
         self,
@@ -1598,6 +1759,9 @@ class MultiplexedRuntime:
             # kept, so its frames do not outlive the requests they ran for.
             failure = error.restate()
             self._terminal_error = failure
+            # The same budget as _stop_process: one grace for TERM, then one
+            # for KILL. A relaunch retry must not restart the failed engine's clock.
+            self._exit_deadline = time.monotonic() + 2 * self._thresholds.stop_grace
             self._generation_failed.set()
             served_seconds = (
                 None if self._ready_at is None else time.monotonic() - self._ready_at
@@ -1693,9 +1857,14 @@ class MultiplexedRuntime:
                 except OSError:
                     pass
 
-        timer = threading.Timer(self._thresholds.stop_grace, kill_if_alive)
-        timer.daemon = True
-        timer.start()
+        try:
+            timer = threading.Timer(self._thresholds.stop_grace, kill_if_alive)
+            timer.daemon = True
+            timer.start()
+        except RuntimeError:
+            # Without a timer, stop now so the failure still reaches the
+            # listener and every pending call.
+            kill_if_alive()
 
     def _stop_process(
         self,

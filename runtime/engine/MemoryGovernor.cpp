@@ -225,12 +225,20 @@ MemoryGovernor::tryReserve(uint64_t bytes, metal::AllocationFailure &failure) {
   const ClaimState &claim = ledger_.claim(scope_);
   const bool fits = engineFits && ledger_.heldBytes(scope_) <= limitBytes_ - observed - requested;
   const ClaimClass cls = hostClass(claim.spec);
-  const bool hostAdmits = hostRule_.admits(cls, hostBytes(cls, bytes), claim.hostExempt);
+  // The finishing lane reuses its own charge. Unlike a cache exchange
+  // it takes no reclaimable unit away from a host pass. Even when short
+  // of the margin, this single reservation can only lower the charge.
+  const bool ending = claim.spec.finishingLane && !claim.spec.requestId;
+  const uint64_t ceiling = std::exchange(exchangeLimit_, 0);
+  const bool exchanged = !overflows && observed < ceiling && requested <= ceiling - observed && host &&
+                         hostRule_.level() != MemoryPressure::Critical &&
+                         (ending || !hostRule_.deficitBytes(ledger_.hostRefusedWaitingBytes(scope_), 0));
+  const bool hostAdmits = exchanged || (!ending && hostRule_.admits(cls, hostBytes(cls, bytes), claim.hostExempt));
   // What the scope's work released and its allocations have not taken back
   // pays for one of no more than that past both, under critical pressure
   // too: the scope's net change never raises the charge, so it takes no room
   // from the limit, the claims ranked above or the host (fund).
-  const bool funded = !overflows && bytes <= fundedBytes_;
+  const bool funded = !ending && !overflows && bytes <= fundedBytes_;
   if (!funded && (!fits || !hostAdmits)) {
     // The host's refusal lifts with its pressure, the limit's only once
     // memory is freed: a refusal they share is the host's.
@@ -333,11 +341,24 @@ void MemoryGovernor::release(uint64_t bytes) noexcept { reservedBytes_ = saturat
 
 MemoryGovernor::Scope::Scope(MemoryGovernor &governor, ClaimId claim) noexcept
     : governor_(governor), previousClaim_(std::exchange(governor.scope_, claim)),
-      previousFunded_(std::exchange(governor.fundedBytes_, 0)) {}
+      previousFunded_(std::exchange(governor.fundedBytes_, 0)),
+      previousExchange_(std::exchange(governor.exchangeLimit_, 0)) {}
 
 MemoryGovernor::Scope::~Scope() {
   governor_.scope_ = previousClaim_;
   governor_.fundedBytes_ = previousFunded_;
+  governor_.exchangeLimit_ = previousExchange_;
+}
+
+std::function<void(uint64_t)> MemoryGovernor::returningLane() {
+  const auto &spec = ledger_.claim(scope_).spec;
+  if (spec.cls != ClaimClass::Optional || !spec.finishingLane || spec.requestId)
+    throw std::logic_error("a lane returned outside its finishing claim");
+  return [this, claim = scope_, before = chargedBytes(true)](uint64_t released) {
+    if (scope_.value != claim.value)
+      throw std::logic_error("a lane returned in another claim");
+    exchangeLimit_ = std::min(before, saturatingAdd(chargedBytes(true), released));
+  };
 }
 
 void MemoryGovernor::fund(uint64_t bytes) {
@@ -408,14 +429,56 @@ std::array<uint32_t, kv::kPageForms> MemoryGovernor::heldPages(ClaimId claim) co
   return ledger_.heldPages(claim, std::min(roomBytes(), hostRoom));
 }
 
-FreeResult MemoryGovernor::free(ClaimId claim, const Need &need) {
-  const Scope scope(*this, claim);
-  // What the claim lacks stands: a refusal of what its takes allocate, as a
-  // release's refill of the Index runway, says nothing of it.
-  const Need refusal = ledger_.claim(claim).refusal;
-  const FreeResult result = ledger_.free(claim, need, roomBytes(), hostRule_.level(),
-                                         hostClass(ledger_.claim(claim).spec) == ClaimClass::InService);
-  ledger_.refused(claim, refusal);
+bool MemoryGovernor::fitsInCache(const ClaimSpec &spec, const StartExchange &exchange,
+                                 uint64_t bytes, ClaimId claim) {
+  const auto host = sampleHost();
+  sampleHostRule(host);
+  if (!host || hostRule_.level() == MemoryPressure::Critical)
+    return false;
+  if (!bytes && exchange.pooled == StartExchange::Reuse::FullProjection)
+    return true;
+  if (hostRule_.deficitBytes(ledger_.hostRefusedWaitingBytes(claim), 0))
+    return false;
+  // Without a deficit a pooled restore can use its prompt now and grow later as in-service work.
+  if (!bytes && exchange.pooled == StartExchange::Reuse::RestoredPrompt)
+    return true;
+  Need projected = exchange.projected;
+  projected.bytes = saturatingAdd(projected.bytes, bytes);
+  ClaimSpec immediate = spec;
+  immediate.timing = NeedTiming::Immediate;
+  return ledger_.available(immediate, projected, 0, hostRule_.level()) == projected.bytes;
+}
+
+FreeResult MemoryGovernor::free(ClaimId claim, const Need &need, const StartExchange *exchange) {
+  const ClaimState &state = ledger_.claim(claim);
+  const Need refusal = state.refusal;
+  Need take = need;
+  // Only the immediate cache pays for a state: no landing, no free room
+  // under the budget, no part of a payment the host is still owed. The
+  // waiting request's own refusal is the allocation, not a second debt.
+  if (exchange && (scope_ != claim || !fitsInCache(state.spec, *exchange, need.bytes, claim)))
+    exchange = nullptr;
+  const uint64_t before = exchange ? chargedBytes(true) : 0;
+  if (exchange) {
+    take.hostRefused = false;
+    take.bytes = saturatingAdd(take.bytes, exchange->prepayBytes);
+    take.afterStart = exchange->projected.afterStart;
+    take.keptPages = exchange->projected.keptPages;
+  }
+  FreeResult result;
+  {
+    const Scope scope(*this, claim);
+    const FreeMode mode = exchange ? FreeMode::ImmediateExchange
+                          : hostClass(state.spec) == ClaimClass::InService ? FreeMode::AllowHostExemption
+                                                                          : FreeMode::Normal;
+    result = ledger_.free(claim, take, exchange ? 0 : roomBytes(), hostRule_.level(), mode);
+    // What the claim lacks stands: a refusal of what its takes allocate,
+    // as a release's refill of the Index runway, says nothing of it.
+    ledger_.refused(claim, refusal);
+  }
+  if (exchange && result.outcome == FreeOutcome::Met && !result.laterBytes && result.nowBytes)
+    exchangeLimit_ = std::min(saturatingSubtract(before, exchange->prepayBytes),
+                              saturatingAdd(chargedBytes(true), result.nowBytes));
   return result;
 }
 
@@ -428,6 +491,13 @@ bool MemoryGovernor::admits(ClaimClass cls) const noexcept { return hostRule_.ad
 bool MemoryGovernor::copyDemand() const noexcept { return ledger_.copyDemand(); }
 
 bool MemoryGovernor::claimWaiting() const noexcept { return ledger_.claimWaiting(); }
+
+bool MemoryGovernor::canKeepIdleReply(uint64_t bytes) const noexcept {
+  if (systemPressure_ == MemoryPressure::Critical || bytes > kHostMarginBytes)
+    return false;
+  const auto host = sampleHost();
+  return host && hostHeadroomBytes(host, reservedBytes_ + unseenGrowthBytes(host)) >= bytes;
+}
 
 // The host's claim of what the pass finds, up to `target`, taken at once in
 // its scope: the target is net of what lands already (HostRule::deficitBytes).

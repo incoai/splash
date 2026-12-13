@@ -116,7 +116,7 @@ class Hy4GgufTests(unittest.TestCase):
         config_path = self.root / "config.json"
         config_path.write_text(json.dumps(config))
         self.assertEqual(
-            upstream.check_model("gguf", "none", config_path, gguf_headers=headers),
+            upstream.check_model("gguf", "none", config_path, headers=headers),
             families.named("Hy4-flash"),
         )
 

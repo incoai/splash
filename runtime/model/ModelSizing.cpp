@@ -5,6 +5,7 @@
 #include "model/GgufPreparation.hpp"
 #include "model/GgufTarget.hpp"
 #include "model/Hy4Gguf.hpp"
+#include "model/LoraAdapter.hpp"
 #include "model/ModelFactory.hpp"
 #include "model/SafetensorsTarget.hpp"
 #include "model/SparseRowStore.hpp"
@@ -98,7 +99,7 @@ StreamableWeights streamableWeights(const std::filesystem::path &root, const Mod
           return weights;
         }
         const SafetensorsCheckpoint checkpoint(directory);
-        const SafetensorsTargetPlan plan = safetensorsTargetPlan(layout);
+        const SafetensorsTargetPlan plan = safetensorsTargetPlan(layout, descriptor.integerSchemes);
         return targetWeights(
             layout,
             [&](gguf::PlanOptions options) { return plan.images(checkpoint, readingValues(options)).images; },
@@ -108,6 +109,10 @@ StreamableWeights streamableWeights(const std::filesystem::path &root, const Mod
   if (descriptor.draft.dflash()) result.loadedBytes += draftImageBytes(root / "draft", descriptor.draft);
   if (descriptor.loopAdapter)
     result.loadedBytes += qwen4LoopImageBytes(*descriptor.loopAdapter, std::get<Qwen4ExpLayout>(descriptor.target));
+  if (descriptor.lora)
+    result.loadedBytes += loraAdapterBytes(
+        root / "lora", *descriptor.lora,
+        std::visit([](const auto &layout) { return loraTargetShapes(layout); }, descriptor.target));
   // The tower's image as its source writes it: an Inkling mmproj's Q8_0
   // projections make its image 329 MiB against the BF16 one's 610.
   if (const auto vision = planVisionLoader(root, descriptor)) result.loadedBytes += vision->image().bytes;
