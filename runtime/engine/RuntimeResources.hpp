@@ -361,6 +361,9 @@ public:
   [[nodiscard]] const RuntimeCacheIdentity &cacheIdentity() const noexcept {
     return cacheIdentity_;
   }
+  // The routed experts' load mode as loaded: where the plan streamed them,
+  // --expert-weights gives way to the stored formats (RuntimeResources::create).
+  [[nodiscard]] model::gguf::ExpertWeights expertWeights() const noexcept { return expertWeights_; }
   // The larger share the prefill FFN's Neural Engine split runs at, of one
   // step or two, and the least rows of a command it takes; 0 for none.
   [[nodiscard]] double aneFfnShare() const noexcept {
@@ -434,6 +437,7 @@ private:
   ops::ExecutionPlans operators_;
   EngineMemoryPlan memoryPlan_;
   RuntimeCacheIdentity cacheIdentity_;
+  model::gguf::ExpertWeights expertWeights_ = model::gguf::ExpertWeights::Published;
   std::unique_ptr<MemoryGovernor> memoryGovernor_;
   // The start's Floor claim and its scope, from the governor's construction
   // until serving begins; the scope goes before the governor.

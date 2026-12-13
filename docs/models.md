@@ -772,7 +772,10 @@ stored above Q4_K (Q5_K/Q6_K/Q8_0) to Q4_K, 2.25 GB fewer bytes on the same
 image; `--expert-weights q3k` is the down-only step past it: a routed down
 projection stored as Q4_K, Q5_K or Q6_K loads as Q3_K (110 bytes a 256-value
 block), while gate and up load as q4k's and the shared expert keeps its format.
-On Qwen4-35B-A3B that is 1.34 GB fewer target weights (20.32 to 18.98 GB);
+Where the memory plan streams the routed experts instead of holding them, they
+load as stored under either mode: a streamed expert would otherwise be
+requantized by the store's readers on every read. On Qwen4-35B-A3B that is
+1.34 GB fewer target weights where they load whole (20.32 to 18.98 GB);
 teacher-forced KL against Q8_0 is 0.057 / 0.135 / 0.047 at 2K / 8K / 32K
 (q4k: 0.039 / 0.057 / 0.037), and 16K decode measured 13-18% faster in an
 ABBA. It is an opt-in speed-max tier, not the recommended max recipe: the 8K

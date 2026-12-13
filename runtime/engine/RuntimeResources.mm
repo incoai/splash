@@ -957,6 +957,9 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
           std::string("model allocated-size plan is invalid: ") + error.what());
     }
   };
+  // The routed experts' load mode, which the plan below may give up (see
+  // there): the stores and the load take it as it stands when they are sized.
+  model::gguf::ExpertWeights expertWeights = config.expertWeights;
   // The stores the plan gives the parts: the routed experts' store at its
   // cap, which starts at its floor.
   const auto storesOf = [&](const StreamedMemoryPlan &plan) {
@@ -967,7 +970,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                                    .expertFloorShare = plan.expertFloorShare,
                                    .readers = readers,
                                    .weights = config.weights,
-                                   .expertWeights = config.expertWeights};
+                                   .expertWeights = expertWeights};
   };
   model::ModelLoadOptions loadOptions;
   // The room the stores' plan leaves cached states beside the K/V.
@@ -979,7 +982,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                                           {.streamExperts = true,
                                            .streamTable = config.pleMemory.mode != StreamedSetting::Mode::Off,
                                            .weights = config.weights,
-                                           .expertWeights = config.expertWeights});
+                                           .expertWeights = expertWeights});
     if (!streamable.tableRefusal.empty()) {
       if (config.pleMemory.mode == StreamedSetting::Mode::Size)
         throw RuntimeResourcesError(RuntimeResourceStage::Configuration,
@@ -994,7 +997,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     // the target's files give its geometry.
     plannedTarget = model::plannedTargetGeometry(*backend, config.modelRoot, config.model,
                                                  streamable.tableBytes ? streamable.tableMinimumBytes : 0, readers,
-                                                 config.weights, config.expertWeights);
+                                                 config.weights, expertWeights);
     planArenas(plannedTarget);
     // --max-concurrent-requests auto asks for the most lanes: a store plan
     // that cannot hold the widest gives way to the next, never below the
@@ -1013,9 +1016,31 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     // state, the KV runway, the streamed stores at their smallest or at the
     // size --expert-memory or --ple-memory sets, the floors of KV on the SSD
     // cache and any SSD cache state staging.
-    const StreamedMemoryResult planned = storesPlan();
+    StreamedMemoryResult planned = storesPlan();
     if (!planned.plan)
       throw planRefusal(planned, config.maximumMemoryBytes, hardBudgetBytes, streamable, config.model, lanes);
+    if (expertWeights != model::gguf::ExpertWeights::Published && planned.plan->expertBytes) {
+      // The plan streams the routed experts: a requantized expert would be
+      // rebuilt by the store's readers on every read that misses (the CPU
+      // row builder, at several milliseconds an expert), far more than the
+      // bytes it saves. They load as stored instead, sized and planned
+      // again at their stored sizes; the start line reports the mode loaded.
+      logLine("Routed experts stream from their files, so --expert-weights does not requantize them: "
+              "they load as stored.");
+      expertWeights = model::gguf::ExpertWeights::Published;
+      streamable = model::streamableWeights(config.modelRoot, config.model,
+                                            {.streamExperts = true,
+                                             .streamTable = config.pleMemory.mode != StreamedSetting::Mode::Off,
+                                             .weights = config.weights,
+                                             .expertWeights = expertWeights});
+      plannedTarget = model::plannedTargetGeometry(*backend, config.modelRoot, config.model,
+                                                   streamable.tableBytes ? streamable.tableMinimumBytes : 0, readers,
+                                                   config.weights, expertWeights);
+      planArenas(plannedTarget);
+      planned = storesPlan();
+      if (!planned.plan)
+        throw planRefusal(planned, config.maximumMemoryBytes, hardBudgetBytes, streamable, config.model, lanes);
+    }
     loadOptions = storesOf(*planned.plan);
     cachedStatesBytes = planned.plan->cachedStatesBytes;
     // Fail before loading the model when the machine has no headroom at
@@ -1582,6 +1607,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         std::move(kvTier), std::move(disk.space), std::move(kvPool), std::move(cache),
         std::move(aneFfn), config.kvFormat, config.buildId, config.cancelled, std::move(blockCache),
         std::move(historyStream), config.kvSpillAlways, config.verifyRows));
+    result->expertWeights_ = expertWeights;
     result->adoptPersistentCache();
     return result;
   } catch (const RuntimeResourcesError &) {

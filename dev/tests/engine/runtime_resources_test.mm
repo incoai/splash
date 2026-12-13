@@ -455,6 +455,24 @@ void testAutomaticExpertMemory(RuntimeResourcesConfig config) {
   }
 }
 
+// --expert-weights requantizes routed experts where they load whole, but
+// where the plan streams them they load as stored: a streamed requantized
+// expert is rebuilt by the store's readers on every read, which measured
+// an order of magnitude slower at a 24G budget than loading them as stored.
+void testExpertWeightsGiveWayToStreaming(RuntimeResourcesConfig config) {
+  config.expertWeights = model::gguf::ExpertWeights::Q4_K;
+  const StreamedStart whole = startStreamed(config);
+  require(!whole.experts, "requantized routed experts did not load whole under a roomy budget");
+  // Later starts keep the reserve `whole` measured.
+  config.relaunchUntrackedReserveBytes = whole.reserve;
+  config.maximumMemoryBytes = whole.minimumRequired - 1;
+  const StreamedStart streamed = startStreamed(config);
+  require(streamed.experts.has_value() &&
+              streamed.log.find("Routed experts stream from their files, so --expert-weights does not "
+                                "requantize them: they load as stored") != std::string::npos,
+          "streamed routed experts were requantized instead of loading as stored");
+}
+
 // --verify-rows: by default a target's decode cycles verify the rows of the
 // step their measured costs choose, a MoE target's whose routed experts load
 // with their layers too, and those of a target whose experts stream from the
@@ -2880,6 +2898,7 @@ int main(int argc, char **argv) {
         testAToolsStoreIsItsSize(moe);
         testAToolsStoresAreTheStarts(moe, argv[1]);
         testAutomaticExpertMemory(moe);
+        testExpertWeightsGiveWayToStreaming(moe);
         testVerifyRows(argv[1], moe);
         testStreamedRuntimeBoundary(moe);
         const StreamedStart least = startStreamed(moe);

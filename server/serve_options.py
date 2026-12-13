@@ -780,7 +780,10 @@ SERVE_OPTIONS = (
             "0.8, 0.7 and 0.6 of their bytes, for a little quality; q3k adds a "
             "down-only step: a routed down projection stored as Q4_K, Q5_K or "
             "Q6_K loads as Q3_K, while gate and up load as q4k's; IQ4_XS and "
-            "Q4_K experts load as stored, and it composes with --weights",
+            "Q4_K experts load as stored, and it composes with --weights; "
+            "where the memory plan streams the experts instead of holding "
+            "them, they load as stored (a streamed requantized expert is "
+            "rebuilt on every read)",
         ),
         engine=EngineArgument("--expert-weights"),
         needs="experts",

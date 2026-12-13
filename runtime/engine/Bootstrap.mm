@@ -619,9 +619,9 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
           resources->cacheIdentity().cachedStates, " (--cached-states), activations ",
           modelRuntime->activationsDescription(config.nativeLoop.engine.maxContext), " (--activations)",
           resources->aneFfnMinimumRows() ? "; the Neural Engine FFN split multiplies its share in int8" : "",
-          config.resources.expertWeights == model::gguf::ExpertWeights::Q4_K
+          resources->expertWeights() == model::gguf::ExpertWeights::Q4_K
               ? ", routed experts above Q4_K as Q4_K (--expert-weights)"
-          : config.resources.expertWeights == model::gguf::ExpertWeights::Q3_K
+          : resources->expertWeights() == model::gguf::ExpertWeights::Q3_K
               ? ", routed down experts above Q3_K as Q3_K, gate/up above Q4_K as Q4_K (--expert-weights)"
               : "",
           ".");
