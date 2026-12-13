@@ -1399,8 +1399,13 @@ void testAutomaticLanes(const char *metallibPath) {
     return resources->memoryPlan().breakdown();
   }();
   config.maximumMemoryBytes = fourBreakdown.minimumRequiredBytes - 1;
-  require(test::rejects([&] { static_cast<void>(start(0)); }),
-          "automatic lanes narrowed below the default width to fit a budget four lanes cannot hold");
+  bool refused = false;
+  try {
+    static_cast<void>(start(0));
+  } catch (const std::exception &) {
+    refused = true;
+  }
+  require(refused, "automatic lanes narrowed below the default width to fit a budget four lanes cannot hold");
   config.maximumMemoryBytes = fourBreakdown.minimumRequiredBytes + 64 * kMiB;
   const uint32_t window = config.model.capabilities.maximumContextTokens;
   const auto [servedContext, fallback] = start(window);
