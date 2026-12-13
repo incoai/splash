@@ -1025,13 +1025,11 @@ bool Engine::pendingSharedPrefill(const Request &active,
 
 uint32_t Engine::awaitedSharedBoundary(const Request &waiter, uint32_t resumeBoundary,
                                        const Request &producer) {
+  if (resumeBoundary >= replayStateBoundary(waiter)) return 0;
   const uint32_t shared = sharedPrefillBoundary(waiter, producer);
-  const auto remaining =
-      std::span(producer.stateBoundaries).subspan(producer.stateBoundaryCursor);
-  const auto past =
-      std::ranges::upper_bound(remaining, shared, {}, &Request::StateBoundary::tokens);
-  if (past == remaining.begin() || std::prev(past)->tokens <= resumeBoundary)
-    return 0;
+  const auto remaining = std::span(producer.stateBoundaries).subspan(producer.stateBoundaryCursor);
+  const auto past = std::ranges::upper_bound(remaining, shared, {}, &Request::StateBoundary::tokens);
+  if (past == remaining.begin() || std::prev(past)->tokens <= resumeBoundary) return 0;
   return std::prev(past)->tokens;
 }
 
@@ -1435,6 +1433,9 @@ bool Engine::addStateBoundary(Request &active, uint32_t after, uint32_t tokens,
 }
 
 bool Engine::addSharedPrefillBoundaries(Request &active, uint32_t after, bool completeAfter) {
+  // A full hit cannot add a later shared state. Avoid comparing entire
+  // prompts between every pair of lanes on a warm batch.
+  if (after >= replayStateBoundary(active)) return false;
   bool changed = false;
   for (const auto &[id, peer] : requests_) {
     // A request finalized earlier in this admission pass is still listed
@@ -1442,9 +1443,8 @@ bool Engine::addSharedPrefillBoundaries(Request &active, uint32_t after, bool co
     if (id == active.request.id || peer.lane || scheduler_.suspended(id) || peer.finalized ||
         peer.request.priority < active.request.priority)
       continue;
-    changed = addStateBoundary(active, after, sharedPrefillBoundary(active, peer), false,
-                               completeAfter) ||
-              changed;
+    if (addStateBoundary(active, after, sharedPrefillBoundary(active, peer), false, completeAfter))
+      changed = true;
   }
   return changed;
 }
