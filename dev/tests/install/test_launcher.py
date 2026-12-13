@@ -682,6 +682,8 @@ class LauncherTests(unittest.TestCase):
             "--mtp-precision",
             "--mtp-keep-list",
             "--output-keep-list",
+            "--experts-per-token",
+            "--expert-weight-scale",
             "--log-reuse-divergence",
         }
         self.assertIn("--max-memory", flags)

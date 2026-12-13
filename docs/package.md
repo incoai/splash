@@ -111,7 +111,8 @@ environment holds the running server's API key. The app keeps the launch options
 \`LaunchOption.all\`. It sets the model and offline mode itself. The command
 line also offers \`--revision\`, \`--draft-revision\`, \`--reasoning-effort\`,
 \`--ple-file-cache\`, Gemma 4's \`--mtp-depth\`, \`--mtp-precision\`,
-\`--mtp-keep-list\` and \`--output-keep-list\`, and \`--log-reuse-divergence\`.
+\`--mtp-keep-list\`, \`--output-keep-list\`, \`--experts-per-token\` and
+\`--expert-weight-scale\`, and \`--log-reuse-divergence\`.
 
 On the Server screen, open a model’s **…** menu or right-click the row.
 For both downloaded and local models, **LoRA Adapter** and **Draft Model**
