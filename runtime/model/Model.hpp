@@ -269,17 +269,6 @@ imageSpansValidationError(std::span<const ImageSpan> spans, size_t promptTokens,
   return std::nullopt;
 }
 
-// A prompt-end checkpoint's sampled first token: the final prompt row's
-// logits and the RNG state before the anchor draw (the request's seed and
-// rngCounter). A replay with the same seed draws the cold run's token; a new
-// seed draws from the same distribution.
-struct EndSample final {
-  std::vector<float> logits;
-  uint64_t seed = 0;
-  uint64_t rngCounter = 0;
-  [[nodiscard]] uint64_t bytes() const noexcept { return logits.size() * sizeof(float); }
-};
-
 // Immutable target-recurrent plus draft-context state.  Concrete model
 // implementations own its buffers; the engine only pins and accounts it.
 class CompositeState {
@@ -1036,17 +1025,6 @@ public:
   // the cached snapshot form requires. Null when the model cannot take one or
   // the governor refuses it.
   [[nodiscard]] virtual std::shared_ptr<const CompositeState> snapshotEnd(uint64_t) { return nullptr; }
-  // The final prompt row's logits and the pre-draw RNG state, for a sampled
-  // request's prompt-end checkpoint. Null for a greedy request, which keeps
-  // its selected anchor instead.
-  [[nodiscard]] virtual std::shared_ptr<const EndSample> snapshotEndSample(uint64_t) { return nullptr; }
-  // Samples the first token of a request restored at its prompt end from the
-  // checkpoint's logits and RNG state: the same seed reproduces the cold
-  // run's draw, a new seed draws from the same distribution. Null when the
-  // model cannot run the selection.
-  [[nodiscard]] virtual std::optional<uint32_t> sampleEndAnchor(uint64_t, const EndSample &) {
-    return std::nullopt;
-  }
   // A request restored at its prompt end: its prompt is complete and the
   // token the prompt selected waits for its first decode cycle.
   virtual void restoreEndToken(uint64_t, uint32_t) {}

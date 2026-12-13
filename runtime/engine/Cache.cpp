@@ -402,7 +402,6 @@ CacheLookup Cache::lookup(std::span<const uint32_t> prompt,
       result.endTip = endTails_.front().tipBlock;
       result.endAnchor = endTails_.front().anchor;
       result.endState = endTails_.front().state;
-      result.endSample = endTails_.front().sample;
       result.endPage = endTails_.front().page;
       result.endSampling = endTails_.front().sampling;
       break;
@@ -586,7 +585,6 @@ uint64_t Cache::blockAt(uint64_t requestId, uint32_t boundary) const {
 void Cache::publishEndTail(uint64_t requestId, std::span<const uint32_t> exactTokens,
                            uint32_t tokens, uint32_t anchor,
                            std::shared_ptr<const CompositeState> state,
-                           std::shared_ptr<const EndSample> sample,
                            const SamplingParameters &sampling) {
   if (!state || !tokens || tokens > exactTokens.size() || tokens % KvCache::pageTokens == 0)
     return;
@@ -615,7 +613,7 @@ void Cache::publishEndTail(uint64_t requestId, std::span<const uint32_t> exactTo
   }
   endTails_.push_front(EndTail{tip, tokens,
                                {exactTokens.begin() + begin, exactTokens.begin() + tokens},
-                               std::move(pageBytes), std::move(state), std::move(sample), anchor, sampling});
+                               std::move(pageBytes), std::move(state), anchor, sampling});
   kv_.retainActive(tip);
   while (endTails_.size() > kEndTailSlots) {
     kv_.releaseActive(endTails_.back().tipBlock);
@@ -645,7 +643,6 @@ uint64_t Cache::endTailBytes() const noexcept {
   for (const EndTail &slot : endTails_) {
     bytes += slot.page ? slot.page->size() : 0;
     bytes += slot.state ? slot.state->bytes() : 0;
-    bytes += slot.sample ? slot.sample->bytes() : 0;
   }
   return bytes;
 }

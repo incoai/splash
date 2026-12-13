@@ -914,9 +914,9 @@ private:
   // complete draft window.
   [[nodiscard]] bool endCheckpointEligible(const Request &request) const noexcept;
   // Whether `active` may restore the end checkpoint `lookup` matched: the
-  // anchor it would select cold is the capture's, so its penalties equal the
-  // capture's, it is unconstrained and unscored like the capture was, and
-  // where the capture was greedy (no sampled logits kept) it is greedy too.
+  // anchor it would select cold is the capture's, so it is greedy like the
+  // capture, its penalties equal the capture's, and it is unconstrained and
+  // unscored like the capture was.
   [[nodiscard]] bool endReplayMatches(const Request &active, const CacheLookup &lookup) const noexcept;
   [[nodiscard]] bool retireCheckpoint(Request &request);
   // Publishes the request's complete blocks up to committedTokens and keeps

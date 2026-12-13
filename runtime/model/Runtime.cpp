@@ -4731,63 +4731,15 @@ std::shared_ptr<const CompositeState> Runtime::snapshotEnd(uint64_t requestId) {
 void Runtime::restoreEndToken(uint64_t requestId, uint32_t anchor) {
   Impl::Request &entry = impl_->request(requestId);
   entry.promptComplete = true;
-  entry.pendingToken = anchor;
-  // As a cold selection commits its anchor, so the replay's penalty history
-  // counts it from the first decode on.
+  // As a cold selection commits its anchor (which sets the pending token
+  // and counts it in the penalty history), so does the restore, before
+  // anything else reads the pending token.
   impl_->commitSelected(entry, {&anchor, 1});
   // The lookup index a prefill would have built over the prompt and its
   // anchor, which the first decode cycle's proposals read.
   entry.lookup = LookupIndex();
   entry.lookup.append(entry.tokens);
   entry.lookup.append({&anchor, 1});
-}
-
-std::shared_ptr<const EndSample> Runtime::snapshotEndSample(uint64_t requestId) {
-  Impl::Request &entry = impl_->request(requestId);
-  if (!entry.anchorSampled || !Impl::samplingEnabled(entry))
-    return nullptr;
-  const uint32_t vocabulary = impl_->geometry.target.vocabularySize;
-  const float *logits = contents<float>(impl_->decodeArena->all(DecodeTensor::Logits), "end logits");
-  auto sample = std::make_shared<EndSample>();
-  sample->logits.assign(logits + uint64_t{entry.anchorLane} * vocabulary,
-                        logits + uint64_t{entry.anchorLane + 1} * vocabulary);
-  sample->seed = entry.sampling.seed;
-  sample->rngCounter = entry.anchorRngCounter;
-  return sample;
-}
-
-std::optional<uint32_t> Runtime::sampleEndAnchor(uint64_t requestId, const EndSample &sample) {
-  Impl::Request &entry = impl_->request(requestId);
-  const uint32_t vocabulary = impl_->geometry.target.vocabularySize;
-  if (sample.logits.size() != vocabulary)
-    return std::nullopt;
-  // The one-row selection is a command of one batch lane, lane 0; the
-  // penalty table still reads the request's state lane.
-  const uint32_t lane = 0;
-  // The same seed continues its own stream; a new one draws the same
-  // distribution from its activation state (0).
-  if (entry.sampling.seed == sample.seed)
-    entry.rngCounter = sample.rngCounter;
-  float *row = contents<float>(impl_->decodeArena->rows(DecodeTensor::Logits, {lane, 1}), "end logits");
-  std::memcpy(row, sample.logits.data(), uint64_t{vocabulary} * sizeof(float));
-  impl_->uploadInitialUniform(entry, lane);
-  // The stored logits already carry the capture's penalties (the replay's
-  // are equal, or admit would not restore): select over them without
-  // penalizing again. restoreEndToken commits the token, as a cold
-  // selection's commit counts it.
-  ops::SamplingPolicy policy = Impl::samplingPolicy(entry);
-  policy.penalties = {};
-  const std::array<ops::SamplingPolicy, 1> policies{policy};
-  const std::array<uint32_t, 1> stateLanes{entry.stateLane};
-  metal::CommandGraph graph;
-  impl_->sampling.addInitial(graph, policies, impl_->samplingBuffers(1), laneRowsOf(1),
-                             impl_->geometry.target.stopTokens,
-                             {impl_->penaltyTable, stateLanes});
-  static_cast<void>(impl_->backend.submitCommandAsync(graph.command()).wait());
-  const uint32_t token = impl_->initialToken(lane);
-  if (!impl_->invalidSelection({&token, 1}, lane, 1).empty())
-    return std::nullopt;
-  return token;
 }
 
 bool Runtime::canSnapshotToDisk() const noexcept {

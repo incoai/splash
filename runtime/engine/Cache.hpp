@@ -49,9 +49,6 @@ struct EndTail final {
   // lookup so an eviction between lookup and restore cannot take it.
   std::shared_ptr<const std::vector<std::byte>> page;
   std::shared_ptr<const CompositeState> state;
-  // A sampled prompt's final-row logits and pre-draw RNG state; null for a
-  // greedy prompt, whose selected anchor is replayed as it is.
-  std::shared_ptr<const EndSample> sample;
   uint32_t anchor = 0;
   // The capture request's sampling parameters: a replay restores the
   // checkpoint only under penalties equal to these (and, for a greedy
@@ -69,7 +66,6 @@ struct CacheLookup final {
   uint64_t endTip = 0;
   uint32_t endAnchor = 0;
   std::shared_ptr<const CompositeState> endState;
-  std::shared_ptr<const EndSample> endSample;
   std::shared_ptr<const std::vector<std::byte>> endPage;
   // The capture request's sampling parameters (EndTail::sampling).
   SamplingParameters endSampling;
@@ -852,8 +848,7 @@ public:
   // match the chain's tip.
   void publishEndTail(uint64_t requestId, std::span<const uint32_t> exactTokens,
                       uint32_t tokens, uint32_t anchor,
-                      std::shared_ptr<const CompositeState> state,
-                      std::shared_ptr<const EndSample> sample, const SamplingParameters &sampling);
+                      std::shared_ptr<const CompositeState> state, const SamplingParameters &sampling);
   // Makes room before a capture: evicts the least recently used checkpoint
   // when the slots are full, so the new state allocates into its budget.
   void makeEndTailRoom();
