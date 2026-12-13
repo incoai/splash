@@ -17,6 +17,7 @@
 #include "model/SpilledKvReads.hpp"
 #include "model/StepCosts.hpp"
 #include "model/VerifyBudget.hpp"
+#include "model/WeightImages.hpp"
 #include "model/WorkFormulas.hpp"
 
 #include "metal/CommandGraph.hpp"
@@ -453,6 +454,10 @@ struct Runtime::Impl {
     // its first cycle's encode spent while every lane waited). A suspension
     // drops it with the lane, and a resume's replay builds it again.
     LookupIndex lookup;
+    // Only a request that can reach a decode cycle needs prompt proposals.
+    [[nodiscard]] bool needsLookup() const noexcept {
+      return scoreTokens.empty() && maxNewTokens >= 2;
+    }
     // The lookup chain its current cycle verifies beside its draft's tree:
     // the match's length and the chain's tokens, none without.
     uint32_t lookupLength = 0;
@@ -1784,7 +1789,7 @@ struct Runtime::Impl {
   // cycle reads it of, one that scores or whose prompt selects its one
   // token, indexes no prompt: 84-89 bytes a token, 23 MB at 262K tokens.
   static void followPrompt(Request &entry, uint64_t end) {
-    if (!entry.scoreTokens.empty() || entry.maxNewTokens < 2)
+    if (!entry.needsLookup())
       return;
     LookupIndex &index = entry.lookup;
     const size_t held = index.tokens().size();
@@ -4407,9 +4412,26 @@ Runtime::prefillAsync(const BatchPlan &plan,
     ticket = std::make_unique<DeferredMetalTicket>(impl_->backend.submitCommandAsync(encodes.command(), completion),
                                                    submit, std::move(finish), std::move(count));
   }
-  // While the GPU runs it, each lane's lookup index takes its chunk's tokens.
-  for (uint32_t lane = 0; lane < items.size(); ++lane)
+  // Ordinary chunks total at most one prefill budget. After a restore,
+  // several lanes can each owe hundreds of thousands of tokens. Index
+  // independent histories concurrently while the GPU runs the short tail.
+  const auto follow = [&](size_t lane, unsigned) {
     Impl::followPrompt(*entries[lane], items[lane].logicalPosition + items[lane].tokenCount);
+  };
+  size_t restored = 0;
+  bool distinct = true;
+  for (size_t lane = 0; lane < items.size(); ++lane) {
+    const auto &entry = *entries[lane];
+    if (entry.needsLookup() &&
+        items[lane].logicalPosition >= entry.lookup.tokens().size() + ExecutionLimits::prefillTokenBudget)
+      ++restored;
+    for (size_t prior = 0; prior < lane; ++prior)
+      if (entries[prior] == &entry) distinct = false;
+  }
+  if (restored > 1 && distinct)
+    parallelFor(items.size(), follow);
+  else
+    for (size_t lane = 0; lane < items.size(); ++lane) follow(lane, 0);
   return ticket;
 }
 
