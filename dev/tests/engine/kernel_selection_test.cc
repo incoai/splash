@@ -730,11 +730,11 @@ void narrowMoeSteps() {
   }
 }
 
-// A MoE decode step of up to the decode tiles' 64 rows chains its expert
-// passes in one dispatch (MoeConfig::chainedPasses), both in one K partition
-// count, the down pass's where the partition law splits them differently: on
-// 16- and 32-row tiles, and on 8-row ones up to 32 rows. Other steps run them
-// apart.
+// Past Apple9, a MoE decode step of up to the decode tiles' 64 rows chains its
+// expert passes in one dispatch (MoeConfig::chainedPasses), both in one K
+// partition count, the down pass's where the partition law splits them
+// differently: on 16- and 32-row tiles, and on 8-row ones up to 32 rows. Other
+// steps, and every step on Apple9, run them apart.
 void chainedMoeSteps() {
   for (const auto [family, cores] : kDevices) {
     const ExecutionPlans plans(device(family, cores), Int8Activations::On);
@@ -743,7 +743,8 @@ void chainedMoeSteps() {
       const MoeShape shape = f.moeBlockShape();
       for (uint32_t rows = 1; rows <= 2 * kMaximumDecodeTileRows; ++rows) {
         const MoeConfig c = plans.moe(shape, QuantizedSegment::kFloat32, rows, StepKind::Decode).configuration();
-        const bool chains = rows <= kMaximumDecodeTileRows && (c.expertTile != MoeExpertTile::M8 || rows <= 32);
+        const bool chains = family != 9 && rows <= kMaximumDecodeTileRows &&
+                            (c.expertTile != MoeExpertTile::M8 || rows <= 32);
         test::require(c.chainedPasses == chains && (!chains || c.gateUpPartitions == c.downPartitions),
                       std::to_string(family) + "," + std::to_string(cores) + " " + std::string(f.family) +
                           ": a decode step of " + std::to_string(rows) + " rows on " +

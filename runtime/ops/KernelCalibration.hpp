@@ -262,6 +262,11 @@ struct MoeCalibration final {
   // this many an expert runs 64-row expert tiles (MoeExpertTile::M64); kNever
   // never.
   uint32_t wideTileRoutes;
+  // Whether a decode step may chain its passes (MoeConfig::chainedPasses):
+  // its down tiles read the gate/up tiles' intermediate through a plain
+  // pointer after a device-scope fence (moe_gguf.metal), which not every GPU
+  // keeps in order (KernelCalibration::of).
+  bool chainedPasses = true;
 };
 
 // The DFlash2 draft's decode kernels: the threadgroups every four cores keep
@@ -858,6 +863,12 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
                                                          : kApple10ProMoe;
   if (gpu == GpuClass::Apple10) moe.partitions = pro ? kApple10ProMoePartitions : kApple10MoePartitions;
   moe.narrowRows = gpu == GpuClass::Apple9 ? kApple9MoeNarrowRows : kApple10MoeNarrowRows;
+  // Apple9 runs a decode step's passes apart: on 60- and 80-core M3 Ultras a
+  // chained down tile read a stale intermediate even when the tile's last
+  // gate/up threadgroup ran it after split_arrive_last's fences (gguf-moe's
+  // chained cases at 4096 and at 0 polls), and every MoE model's decode
+  // logits came out NaN; an M4 and an M3 of one core count are one class.
+  moe.chainedPasses = gpu != GpuClass::Apple9;
   if (gpu != GpuClass::Apple9)
     return {cores,
             gpu == GpuClass::Apple11            ? kApple11Projection

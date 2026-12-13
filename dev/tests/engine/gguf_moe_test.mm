@@ -1446,6 +1446,9 @@ void sharedOutputScatter(MetalBackend &backend) {
 
 int moe(MetalBackend &backend) {
   int failures = 0;
+  // The chained passes against the passes apart, on a device that chains them
+  // (MoeCalibration::chainedPasses); chained-stress runs them on any.
+  const bool chains = splash::ops::KernelCalibration::of(backend.capabilities()).moe.chainedPasses;
   if (!kWideTiles) printf("64-row tiles: not compiled for the routing's two shared slices\n");
   Buffers b;
   b.input = activations(uint64_t{kMaximumRows} * kHidden);
@@ -1480,7 +1483,7 @@ int moe(MetalBackend &backend) {
         const std::string label = formats + " prefill rows=" + std::to_string(rows) +
                                   (router == FloatTile::NeuralAccelerator ? " (accelerator router)" : "");
         const MoeRun result = runPlan(backend, m, b, plan, products, stats, label);
-        if (router == FloatTile::Simdgroup && rows <= splash::ops::kMaximumDecodeTileRows) {
+        if (chains && router == FloatTile::Simdgroup && rows <= splash::ops::kMaximumDecodeTileRows) {
           MoeConfig chain = config;
           chain.chainedPasses = true;
           for (const uint32_t polls : {MOE_CHAINED_POLLS, 0u}) {
@@ -1564,6 +1567,7 @@ int moe(MetalBackend &backend) {
     // to the tile's last gate/up threadgroup.
     uint32_t chainedRuns = 0;
     const auto compareChained = [&](uint32_t rows, MoeConfig config, const MoeRun &apart, const std::string &label) {
+      if (!chains) return;
       config.chainedPasses = true;
       const MoePlan plan = MoE::plan(shape, rows, config);
       for (const uint32_t polls : {MOE_CHAINED_POLLS, 0u}) {
