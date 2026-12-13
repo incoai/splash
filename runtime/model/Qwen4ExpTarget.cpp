@@ -14,7 +14,6 @@
 #include "ops/RowCopy.hpp"
 
 #include <algorithm>
-#include <cstdlib>
 #include <stdexcept>
 #include <utility>
 #include <variant>
@@ -25,22 +24,6 @@ namespace {
 ops::HyperShape hyperShape(const QwenTargetGeometry &g) { return {g.hiddenSize, g.hyperConnections, g.hyperRank}; }
 ops::NgramShape ngramShape(const QwenTargetGeometry &g) {
   return {g.hiddenSize, g.hyperConnections, g.pleConvolutionTaps, g.pleNgram};
-}
-
-// The tile union cap a validation run asks for (SPLASH_ATTENTION_UNION_CAP),
-// 0 when unset: a prefill-only pruning of each eight-row tile's selected
-// blocks to its highest-scoring ones (block_indexer_union_cap). It is an
-// experiment's knob, not a serving option: nothing documents it and the
-// default path never emits the kernel.
-uint32_t prefillUnionCap() {
-  static const uint32_t cap = [] {
-    const char *text = std::getenv("SPLASH_ATTENTION_UNION_CAP");
-    if (!text || !*text) return 0u;
-    char *end = nullptr;
-    const unsigned long value = std::strtoul(text, &end, 10);
-    return end && *end == '\0' && value && value <= (1u << 20) ? static_cast<uint32_t>(value) : 0u;
-  }();
-  return cap;
 }
 
 // The QSA indexer's fp32 query and key projections of `rows` rows, one float
@@ -431,9 +414,10 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addPrefillQsa(PrefillStep &ste
                                 topBlocks,
                                 h.maskWords,
                                 h.scoreStride,
-                                sequence.chunk.committed_tokens > ops::BlockIndexer::kUnionCapHistoryTokens
-                                    ? prefillUnionCap()
-                                    : 0u};
+                                // No tile union cap in serving: it prunes by scores
+                                // and so changes selections. The benchmark sets a
+                                // sequence's cap itself (attention_sweep.mm).
+                                0u};
   };
   bool sparse = false;
   for (const QwenTargetPrefillSequence &sequence : step.sequences)

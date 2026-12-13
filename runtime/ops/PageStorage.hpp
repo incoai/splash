@@ -88,10 +88,6 @@ public:
   // Zeroes everything each page holds (spans()). std::out_of_range for a
   // page past the pool.
   void clearPages(std::span<const uint32_t> pages) override;
-  // Copied from or to spans(page) in order; std::invalid_argument for a
-  // caller's buffer of another size than the page's.
-  void readPage(uint32_t page, std::span<std::byte> out) const override;
-  void writePage(uint32_t page, std::span<const std::byte> in) override;
   // Where each attention layer's K/V region sits in every extent, its slot's
   // region, by layer: a kernel reaches it through the table of the block
   // page that holds the layer (Layout::blockPage).

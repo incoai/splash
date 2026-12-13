@@ -1417,7 +1417,9 @@ QsaTreeResult qsaTreeStep(MetalBackend &backend, std::span<const QsaTreeLane> la
   const MetalBuffer laneRows = upload(backend, result.lanes), treeRows = upload(backend, tree);
   const MetalBuffer cosT = scratch(backend, uint64_t{rows} * 32 * 4), sinT = scratch(backend, uint64_t{rows} * 32 * 4),
                     draftRope = scratch(backend, SPLASH_DRAFT_ROPE_PAIRS * 4);
-  result.queries = scratch(backend, uint64_t{rows} * H * D * 2);
+  // Whole eight-row score tiles behind the view, as addTreeSelect requires:
+  // the last tile reads its eight rows, discarding the rows past the step's.
+  result.queries = scratch(backend, uint64_t{rows + 8} * H * D * 2);
   result.keys = scratch(backend, uint64_t{rows} * D * 2);
   // A row that completes no block keeps no block key: poison, read by none.
   result.blockKeys = upload(backend, std::vector<uint16_t>(uint64_t{rows} * D, 0x7FC1));
@@ -2540,8 +2542,10 @@ struct QsaSelectLane final {
   uint32_t first = 0, rows = 0;
 };
 template <class Fill>
-void qsaShardedSelect(MetalBackend &backend, const std::string &name, QsaSelectLane lane, uint32_t top, Fill fill) {
+void qsaShardedSelect(MetalBackend &backend, const std::string &name, QsaSelectLane lane, uint32_t top, Fill fill,
+                      uint32_t scoreRows = 0) {
   const uint32_t rows = lane.rows;
+  const uint32_t batchRows = scoreRows ? scoreRows : rows;
   const uint32_t words = ((lane.first + rows) / 4 + BLOCK_INDEXER_TILE_SLACK + 31) / 32 + 1, stride = words * 32;
   std::vector<float> scores(uint64_t{rows} * stride);
   std::vector<uint32_t> complete(rows);
@@ -2560,7 +2564,7 @@ void qsaShardedSelect(MetalBackend &backend, const std::string &name, QsaSelectL
   const auto rank = [&](bool sharded) {
     const MetalBuffer mask = upload(backend, std::vector<uint32_t>(uint64_t{rows} * words, kQsaPoison));
     CommandGraph graph;
-    ops::BlockIndexer::addRank(graph, scoreBuffer, rows, mask, sequence,
+    ops::BlockIndexer::addRank(graph, scoreBuffer, batchRows, mask, sequence,
                                sharded ? scratch(backend, uint64_t{rows} * ops::BlockIndexer::selectScratchRowBytes())
                                        : MetalBuffer{});
     const size_t dispatches = graph.dispatches().size();
@@ -2568,7 +2572,9 @@ void qsaShardedSelect(MetalBackend &backend, const std::string &name, QsaSelectL
     return Ranked{download<uint32_t>(mask, uint64_t{rows} * words), dispatches};
   };
   const Ranked single = rank(false), sharded = rank(true);
-  check(single.dispatches == 1 && sharded.dispatches == 4, "QSA sharded select " + name + ": runs sharded");
+  const size_t batches = (rows + batchRows - 1) / batchRows;
+  check(single.dispatches == batches && sharded.dispatches == 4 * batches,
+        "QSA sharded select " + name + ": runs sharded");
   check(sharded.mask == single.mask, "QSA sharded select " + name + ": every bitmap word is the single pass's");
   bool reference = true;
   for (uint32_t row = 0; row < rows; ++row) {
@@ -2619,6 +2625,14 @@ void qsaShardedSelectTest(MetalBackend &backend) {
   qsaShardedSelect(backend, "16 rows", {4 * 150'000 + 2, 16}, top, [&](uint32_t, std::vector<float> &v) {
     for (float &x : v) x = low(rng);
   });
+  // Twenty-four rows in three score batches of eight, as production's
+  // eighty-row score batches over its chunks run.
+  qsaShardedSelect(backend, "multi-batch", {4 * 40'003 + 1, 24}, top,
+                   [&](uint32_t, std::vector<float> &v) {
+                     for (float &x : v) x = low(rng);
+                     for (uint32_t i = 0; i < 200; ++i) v[(i * 389u + 11) % v.size()] = 4.0f;
+                   },
+                   8);
 }
 
 // A tile's union cap clears the blocks the tile's rows need least: every
@@ -2641,12 +2655,14 @@ void qsaUnionCapTest(MetalBackend &backend) {
   }
   const MetalBuffer scoreBuffer = upload(backend, scores), table = scratch(backend, 16);
   const ops::IndexerSequence sequence{rows, first, table, 0, top, words, stride, 0};
-  const auto selectWith = [&](uint32_t unionCap) {
+  const auto selectWith = [&](uint32_t unionCap, bool sharded = false) {
     const MetalBuffer mask = upload(backend, std::vector<uint32_t>(uint64_t{rows} * words, kQsaPoison));
     CommandGraph graph;
     ops::IndexerSequence capped = sequence;
     capped.unionCap = unionCap;
-    ops::BlockIndexer::addRank(graph, scoreBuffer, rows, mask, capped);
+    ops::BlockIndexer::addRank(graph, scoreBuffer, rows, mask, capped,
+                               sharded ? scratch(backend, uint64_t{rows} * ops::BlockIndexer::selectScratchRowBytes())
+                                       : MetalBuffer{});
     const size_t dispatches = graph.dispatches().size();
     run(backend, graph);
     return std::pair{download<uint32_t>(mask, uint64_t{rows} * words), dispatches};
@@ -2711,6 +2727,11 @@ void qsaUnionCapTest(MetalBackend &backend) {
   check(unionAfter <= cap + rows, "QSA union cap: the union comes within its tail blocks of the cap");
   const auto again = selectWith(cap);
   check(again.first == pruned.first, "QSA union cap: the same scores prune the same blocks");
+  // The production path prunes over the sharded select's candidate lists:
+  // the same scores prune to the same blocks there as over the re-read pass.
+  const auto shardedPruned = selectWith(cap, true);
+  check(shardedPruned.first == pruned.first,
+        "QSA union cap: the sharded candidate path prunes the same blocks as the re-read pass");
 }
 
 void streamMeanTest(MetalBackend &backend) {

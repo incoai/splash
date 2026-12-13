@@ -149,7 +149,11 @@ struct BlockIndexer final {
   // scoreRows rows. Above kShardedSelectBlocks blocks of history, and with
   // `selectScratch` (rows * selectScratchRowBytes()), each row's radix
   // selection shards across threadgroups as a verify's does; the bitmaps are
-  // the ones the one-threadgroup select writes.
+  // the ones the one-threadgroup select writes. The queries allocation
+  // behind a view must hold whole eight-row score tiles: a batch's last
+  // tile reads its eight rows from the device buffer, discarding the rows
+  // past the batch's, so a caller whose buffer ends at its row count pads
+  // it by a tile (as the runtime's query scratch does).
   static void addSelect(metal::CommandGraph &graph, metal::MetalBuffer queries, metal::MetalBuffer scores,
                         uint32_t scoreRows, metal::MetalBuffer mask, const IndexerSequence &sequence,
                         metal::MetalBuffer selectScratch = {});
@@ -174,7 +178,9 @@ struct BlockIndexer final {
                                  const IndexerTreeRows &rows);
   // Tree selection shards its radix passes across GPU cores once the largest
   // lane's anchor has more than this many complete blocks (128K tokens), with
-  // selectScratchRowBytes() of scratch a row of the step.
+  // selectScratchRowBytes() of scratch a row of the step. The queries
+  // allocation behind addTreeSelect's view holds whole eight-row score
+  // tiles, as addSelect's does.
   static constexpr uint32_t kShardedSelectBlocks = 32768;
   [[nodiscard]] static constexpr uint64_t selectScratchRowBytes() noexcept {
     return BLOCK_INDEXER_SELECT_SCRATCH_ROW_BYTES;
