@@ -1617,6 +1617,7 @@ class ConversationScenarioTests(unittest.TestCase):
                 ],
             },
         )
+        self.assertEqual(clients.agent_call(stream, 3), "correct")
         self.assertEqual(stream.chunks, [])
         self.assertTrue(stream.sent <= stream.began <= stream.ended)
         with StreamingServer(lambda body: [content_event("OK")]) as fake:
@@ -1683,6 +1684,24 @@ class ConversationScenarioTests(unittest.TestCase):
         self.assertTrue(all(r["calls"] == 1 and r["reasoning"] == 5 for r in requests))
         self.assertTrue(all(r["deduplicated"] == 32 for r in requests))
 
+    def test_agent_read_outcomes(self):
+        stream = mock.Mock(finish_reason="tool_calls")
+        call = {"id": "a", "function": {"name": "read_file", "arguments": '{"part":0}'}}
+        stream.calls = [call]
+        self.assertEqual(clients.agent_call(stream, 0), "correct")
+        self.assertEqual(clients.agent_call(stream, 1), "wrong_part")
+        stream.finish_reason = "length"
+        self.assertEqual(clients.agent_call(stream, 0), "truncated")
+        stream.finish_reason = "tool_calls"
+        stream.calls = [call, call]
+        self.assertEqual(clients.agent_call(stream, 0), "multiple")
+        stream.calls = [call]
+        for args in ('{"part":false}', '{"part":"0"}', "{}", "[]", '{"part":'):
+            call["function"]["arguments"] = args
+            self.assertEqual(clients.agent_call(stream, 0), "invalid_arguments")
+        call["function"]["name"] = "other"
+        self.assertEqual(clients.agent_call(stream, 0), "invalid_call")
+
     def test_a_reply_without_a_call_gets_its_part_as_the_users_message(self):
         fake = FakeCachingServer(calls=False)
         self.run_scenario(clients.run_agent, fake, "a", conversations=1, turns=2)
@@ -1699,6 +1718,7 @@ class ConversationScenarioTests(unittest.TestCase):
         self.assertEqual(part["role"], "user")
         self.assertTrue(part["content"].startswith("# module 0, part 0\n"))
         self.assertEqual(self.events("a", "request")[0]["calls"], 0)
+        self.assertEqual(self.events("a", "summary")[0]["tool_results"], {"missing": 2})
 
     def test_each_turn_reports_what_the_cache_wrote_and_the_summary_sums_it(self):
         # Two conversations of three turns: each request writes 10 MiB, two
@@ -1707,6 +1727,15 @@ class ConversationScenarioTests(unittest.TestCase):
         fake = FakeCachingServer(requests=6, late=2)
         summary = self.run_scenario(
             clients.run_agent, fake, "a", conversations=2, turns=3
+        )
+        self.assertEqual(summary["tool_results"], {"wrong_part": 6})
+        replay = mock.Mock(events=self.events("a", "summary"))
+        self.assertIn(
+            "agent reads: 0/6 correct, 6 wrong_part", check.write_notes(replay)
+        )
+        del replay.events[0]["tool_results"]
+        self.assertFalse(
+            any("agent reads" in note for note in check.write_notes(replay))
         )
         turns = self.events("a", "turn")
         self.assertEqual([t["requests"] for t in turns], [2, 2, 2])
@@ -1780,6 +1809,7 @@ class ConversationScenarioTests(unittest.TestCase):
     def test_an_edit_run_branches_from_the_middle_and_returns(self):
         fake = FakeCachingServer()
         self.run_scenario(clients.run_edit, fake, "e", conversations=2, turns=4)
+        self.assertNotIn("tool_results", self.events("e", "summary")[0])
         kinds = [r["turn_kind"] for r in self.events("e", "request")]
         after_build = ["regenerate", "edit", "follow", "return"]
         self.assertEqual(

@@ -160,6 +160,7 @@ class Stream:
         self.reasoning: list[str] = []
         self.calls: list[dict] = []
         self.began: float | None = None
+        self.finish_reason = None
         self.usage: dict = {}
         self.metrics: dict = {}
         self.error_body = ""
@@ -193,6 +194,9 @@ class Stream:
                 self.usage = event.get("usage") or self.usage
                 self.metrics = event.get("metrics") or self.metrics
                 for choice in event.get("choices", []):
+                    self.finish_reason = (
+                        choice.get("finish_reason") or self.finish_reason
+                    )
                     delta = choice.get("delta") or {}
                     piece, thought = (
                         delta.get("content"),
@@ -1238,6 +1242,7 @@ class Turns:
         timeout: float,
         **parameters,
     ):
+        self.agent = scenario == "agent"
         self.port, self.gap, self.timeout = port, gap, timeout
         self.model = served_model(port)
         self.recorder = Recorder(directory, label)
@@ -1286,6 +1291,7 @@ class Turns:
                 "turn_kind": kind,
                 "conv": conversation,
                 **turn_request_record(stream, self.recorder),
+                **({"tool_result": agent_call(stream, index)} if self.agent else {}),
             }
             for (conversation, _), stream in zip(requests, streams)
         ]
@@ -1333,6 +1339,12 @@ class Turns:
             **write_summary(self.requests, self.turns, tail, self.page_bytes),
             "material_sha256": self.digest.hexdigest()[:16],
         }
+        if self.agent:
+            outcomes = {}
+            for request in self.requests:
+                result = request["tool_result"]
+                outcomes[result] = outcomes.get(result, 0) + 1
+            summary["tool_results"] = outcomes
         self.recorder.emit("summary", **summary)
         self.recorder.emit("end")
         return summary
@@ -1355,6 +1367,27 @@ def turn_request_record(stream: Stream, recorder: Recorder) -> dict:
         "reasoning": dig(stream.usage, "completion_tokens_details.reasoning_tokens"),
         "calls": len(stream.calls),
     }
+
+
+def agent_call(stream: Stream, turn: int) -> str:
+    """Check the single expected read before the replay supplies the part anyway."""
+    if stream.finish_reason == "length":
+        return "truncated"
+    if not stream.calls:
+        return "missing"
+    if len(stream.calls) != 1:
+        return "multiple"
+    call = stream.calls[0]
+    function = call["function"]
+    if not call.get("id") or function["name"] != "read_file":
+        return "invalid_call"
+    try:
+        args = json.loads(function["arguments"])
+    except (ValueError, RecursionError):
+        return "invalid_arguments"
+    if not isinstance(args, dict) or type(args.get("part")) is not int:
+        return "invalid_arguments"
+    return "correct" if args["part"] == turn else "wrong_part"
 
 
 def agent_conversation(guide: str, conversation: int) -> list[dict]:

@@ -534,6 +534,46 @@ writes them, which requires every field; an optional field written after a
 later one cannot be placed. A Responses tool that omits `strict` is not
 strict.
 
+For example, a coding client that needs a file path on every edit can send
+this Chat Completions tool. Put `strict` inside `function` and `required` on
+both the argument object and each edit. Requiring a call with
+`tool_choice` alone leaves its arguments free.
+
+```json
+{
+  "type": "function",
+  "function": {
+    "name": "apply_patch",
+    "strict": true,
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "edits": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "properties": {
+              "path": {"type": "string"},
+              "old": {"type": "string"},
+              "new": {"type": "string"}
+            },
+            "required": ["path", "old", "new"],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": ["edits"],
+      "additionalProperties": false
+    }
+  }
+}
+```
+
+Wait for the complete call before using its arguments. The client still
+needs to check that the path is allowed and the original text matches
+exactly once. A schema cannot check either against the working tree.
+
 The model writes each argument as text, which converts by the JSON types the
 tool declares for that parameter. A type name reads whatever its case and the
 space around it, as `STRING` reads as `string`, and the common aliases count as

@@ -616,6 +616,12 @@ def write_notes(run: Run) -> list[str]:
         f"{times['max']:g} ms over {times['n']} requests"
         for kind, times in summary["ttft_ms"].items()
     ]
+    if "tool_results" in summary:
+        counts = summary["tool_results"]
+        notes.append(
+            f"agent reads: {counts.get('correct', 0)}/{summary['requests']} correct"
+            + "".join(f", {counts[k]} {k}" for k in sorted(counts) if k != "correct")
+        )
     return notes
 
 

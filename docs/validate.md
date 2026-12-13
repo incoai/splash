@@ -495,6 +495,14 @@ schema, and the client times what a user sees.
 | `agent` | `--conversations` (4) coding-agent tool loops of `--turns` (12) turns that only grow: every turn all of them send, at the same instant, their conversation with the model's own last reply as an OpenAI client sends it back (its reasoning, its text and its tool call) and the tool's result after it, about `--turn-tokens` (1,000) tokens of source; they share their system prompt, with a guide of as many tokens, and their tool. The next turn starts `--gap` (0.5) seconds after the last reply, a tool that returns at once; `/status` at each turn's start and after the last turn's writes |
 | `edit` | `--conversations` (2) chats, one request at a time, each a turn, the chats taking turns, `--gap` (8) seconds after each reply, a user's pace: built over `--turns` (8) turns of a user message of about `--turn-tokens` tokens and the model's reply (`build`); then, at the turns a quarter, half and three quarters in, the conversation up to that turn's message sent again (`regenerate`), sent with another message in its place (`edit`), the edited branch taken a turn further (`follow`) and the original conversation, whole, a turn further (`return`); `/status` as `agent` |
 
+The agent scenario records each request's `tool_result` and counts the
+outcomes in `tool_results` in the summary. A correct read is one
+`read_file` call with an ID and the expected zero-based integer `part`.
+The check reports missing, multiple, truncated, invalid and wrong-part
+reads separately. The replay supplies the next part regardless, keeping
+the workload comparable. Check the counts alongside timings when comparing
+runs. They do not change the latency gates or measure code quality.
+
 Every request timestamps each content chunk of its stream; its gaps are the
 intervals between consecutive chunks after the first. Each request may take
 `--request-seconds` from its send (by default twice the longest request
