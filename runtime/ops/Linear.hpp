@@ -377,8 +377,8 @@ struct LinearBuffers final {
 // about a quarter off Qwen3.8-27B MLX 4-bit prefill.
 enum class Int8Activations : uint8_t { Off, On };
 // The work a plan computes: a prefill chunk's rows, or a decode step's, the
-// verify blocks of its lanes, which take no int8 prefill path whatever their
-// rows (int8PrefillPaths, KernelSelection.cpp).
+// verify blocks of its lanes, which take the int8 prefill tile past 64 rows
+// on wide projections only (int8PrefillTile, KernelSelection.cpp).
 enum class StepKind : uint8_t { Prefill, Decode };
 
 // What selection reads of a unit's formats (KernelSelection.hpp).
@@ -386,10 +386,11 @@ struct UnitFormats;
 
 // The int8-activation paths a runtime's plans have selected so far, which each
 // plan that selects one marks (ExecutionPlans::activationsDescription): the
-// int8 prefill tile or expert passes, and the int8 decode tiles in a prefill
+// int8 prefill tile or expert passes in a prefill chunk's plans, the same
+// tile in a wide decode step's plans, and the int8 decode tiles in a prefill
 // chunk's plans and in a decode step's.
 struct Int8PathsTaken final {
-  std::atomic<bool> prefillTile{false}, prefillDecodeTiles{false}, decodeTiles{false};
+  std::atomic<bool> prefillTile{false}, decodePrefillTile{false}, prefillDecodeTiles{false}, decodeTiles{false};
   // Marks `path`, a load where it is marked already.
   static void mark(std::atomic<bool> &path) noexcept {
     if (!path.load(std::memory_order_relaxed)) path.store(true, std::memory_order_relaxed);

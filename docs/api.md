@@ -344,7 +344,10 @@ model but Inkling-2, whose default is `bf16`, attention
 over INT8 KV scores INT8 queries where its splits read 8 pages or more, which
 follows the chunk's rows and history and, in verify, the batch's longest lane;
 a target's MLX 4-, 5- or 8-bit or Q8_0 projection rounds its prefill rows to int8
-when their chunk, with the rows prefilled beside them, has more than 64 rows;
+when their chunk, with the rows prefilled beside them, has more than 64 rows,
+and a wide one of at least 2048 columns rounds its decode rows the same way
+when the step's packed rows, with the verify rows of the lanes beside them,
+pass 64;
 and a rotated PQ2_0 projection decodes in int8 activations on plans of 16 rows
 or more, though not on a lone lane's split plans of 8 rows, which keep bf16.
 Concurrent requests change the batch and the chunking, and chunk boundaries also

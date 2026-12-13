@@ -39,8 +39,8 @@ struct DecodeRowKernels final {
 class ExecutionPlans final {
 public:
   explicit ExecutionPlans(const DeviceCapabilities &device, Int8Activations int8Activations);
-  // A prefill chunk's plans, and a decode step's, which take no int8 prefill
-  // path whatever its rows (StepKind).
+  // A prefill chunk's plans, and a decode step's, which take the int8 prefill
+  // tile past 64 rows on wide projections only (StepKind).
   [[nodiscard]] const Linear &linear() const noexcept { return linear_; }
   [[nodiscard]] const Linear &decodeLinear() const noexcept { return decodeLinear_; }
   // A DFlash2 draft's plans: linear()'s in bf16 activations

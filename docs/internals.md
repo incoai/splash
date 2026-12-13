@@ -670,7 +670,8 @@ over a chunk whose `decode` names the step's own buffers,
 `QwenTargetDecodeBuffers`): its lanes are the chunk's sequences, each of the
 cycle's lane cap of rows at most, which the layout places, its rows the
 step's, through the same layer loop (`addPrefillLayers`), plans by its rows
-(a decode step's, which take no int8 prefill path: kernel selection, rule 1),
+(a decode step's, which take the int8 prefill path only past 64 rows on wide
+projections: kernel selection, rule 1),
 attention, dense FFN and MoE load and passes (a decode step's load serves a
 group of one step). It differs where the work does: its GDN layers run the
 decode scan from each lane's state along its tree into its tape, where a
@@ -800,12 +801,18 @@ The rules:
    int8 activations on, a prefill chunk's plan of more than 64 rows on a row
    with `prefillInt8` (Apple10 and Apple11) runs the
    [int8-activation tile](#int8-activation-prefill) where it takes every
-   quantized segment. A decode step's plans take no int8 prefill path, the tile nor rule
-   4's int8 passes, whatever its rows (`ops::StepKind`,
-   `ExecutionPlans::decodeLinear`): a request's decode does not round its
-   activations because other requests share its step. A decode step rounds
-   only on the int8 decode tiles, a rotated PQ2_0 unit's plans of 16 rows or
-   more (rule 2). A gate/up pair of more than 64 rows runs as
+   quantized segment. A decode step's plans past 64 rows (five to eight
+   lanes) run it too on a row with `prefillInt8`, where it takes every
+   quantized segment and the projection is wide, of at least
+   `kDecodeInt8PrefillColumns` (2048) columns (`ops::StepKind`,
+   `ExecutionPlans::decodeLinear`): the measurement above, where the int8
+   tile beat the matrix tile's row groups from 2048 columns at 65-128 rows
+   and lost to them on narrower ones, whose steps keep the matrix tile in
+   bf16 activations; rule 4's int8 passes take a decode step's experts past
+   64 rows under their routes rule. A decode step also rounds on the int8
+   decode tiles, a rotated PQ2_0 unit's plans of 16 rows or more (rule 2).
+   A wide projection's decode rows therefore round where the step's packed
+   rows pass 64, as a prefill chunk's do past 64. A gate/up pair of more than 64 rows runs as
    a gate plan and an up plan that applies silu(gate) (`Linear::addSwiGlu`).
    A projection of several segments and no epilogue runs those of each format
    in one dispatch on the 128-row prefill tile; the int8 tile runs a GEMM
@@ -900,16 +907,17 @@ The rules:
    (`ops::moeRouterFormat`). Every tile's grouped rows are the step's
    routes', packed (`ops::MoeScratch`). With int8 activations
    on, a prefill chunk whose dense projections run the
-   [int8-activation tile](#int8-activation-prefill) runs its experts on int8
-   passes too where every block's experts are resident, its routing is one
+   [int8-activation tile](#int8-activation-prefill), and a decode step past
+   64 rows (rule 1), runs its experts on int8 passes too where every block's
+   experts are resident, its routing is one
    the passes compile (one or two shared slices, SiLU) and each projection's
    routed and shared experts share af4g64 or af5g64 (`ops::moeInt8Experts`;
    not Q8_0, which the tile takes for dense projections alone), once its
    routes average six or more an expert
    (`ops::selectMoe`, `MoeConfig::int8Passes`): from 192 rows on
    Qwen3.6-35B-A3B and Qwen3.5-122B-A10B, 256 on Flint's shape and 308 on
-   Qwen3.8-Flash-Next's. Smaller chunks and every decode step (rule 1) keep
-   the staged passes.
+   Qwen3.8-Flash-Next's. Smaller chunks and decode steps at or under 64 rows
+   (rule 1) keep the staged passes.
 5. *Attention.* The kernels follow how a layout reads its pages
    (`kv::Layout::reads`, below). A sequence of one tile, a decode lane's of
    up to 8 rows, takes one history split per 16 pages its rows read, between
@@ -1596,8 +1604,10 @@ Qwen3.5-122B-A10B (8 of 256 experts), 256 on Flint's shape (6 of 256) and 308 on
 Qwen3.8-Flash-Next's (10 of 512). Below that the int8 passes are not shorter in every run, since
 the int8 tile runs both 16-row fragments of an expert's tile whatever its live rows; from six on
 they are (`gguf-moe-benchmark int8` on a 32-core M5 Max and a 20-core M5 Pro, measured on Apple10
-alone). Decode steps, smaller chunks, streamed experts, GGUF experts and other formats keep the
-staged passes, and Apple9 runs none of the int8 tiles. On the 35B MLX the passes take a 2,048-row
+alone). Decode steps at or under 64 rows, smaller chunks, streamed experts, GGUF experts and other
+formats keep the staged passes, and Apple9 runs none of the int8 tiles; a decode step past 64 rows
+takes them under the same routes rule, which no served family's step of at most 128 rows reaches
+except a shape of few experts (eight of 128 from 96 rows). On the 35B MLX the passes take a 2,048-row
 chunk 9% less time on a 32-core M5 Max and 11% on a 20-core M5 Pro, 32K tokens of context 5% and
 8%. With `--activations bf16` every chunk's experts run the staged passes, bit for bit. Against 1.7.0, whose dense
 projections already round, the next-token KL over 96 prefixes of six greedy transcripts is 1.3e-3

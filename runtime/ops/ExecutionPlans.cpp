@@ -49,6 +49,8 @@ std::string ExecutionPlans::activationsDescription(kv::Layout layout, uint32_t q
   std::vector<std::string> paths;
   if (taken_->prefillTile.load(std::memory_order_relaxed))
     paths.push_back("prefill chunks of more than " + std::to_string(kMaximumDecodeTileRows) + " rows");
+  if (taken_->decodePrefillTile.load(std::memory_order_relaxed))
+    paths.push_back("decode steps of more than " + std::to_string(kMaximumDecodeTileRows) + " rows");
   const bool decode = taken_->decodeTiles.load(std::memory_order_relaxed),
              prefill = taken_->prefillDecodeTiles.load(std::memory_order_relaxed);
   const std::string shortChunks = "prefill chunks of up to " + std::to_string(kMaximumInt8Rows) + " rows";
@@ -234,7 +236,8 @@ uint32_t ExecutionPlans::hyperNormGroupRows(uint32_t rows) const {
 
 MoePlan ExecutionPlans::moe(MoeShape shape, uint32_t routerFormat, uint32_t rows, StepKind step) const {
   const MoeConfig config = selectMoe(calibration(), linear_.int8Activations(), step, shape, routerFormat, rows);
-  if (config.int8Passes) Int8PathsTaken::mark(taken_->prefillTile);
+  if (config.int8Passes)
+    Int8PathsTaken::mark(step == StepKind::Decode ? taken_->decodePrefillTile : taken_->prefillTile);
   return MoE::plan(shape, rows, config);
 }
 

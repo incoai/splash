@@ -270,19 +270,21 @@ LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step,
   return stagedProjection(calibration, step, w, unit, pairTensors);
 }
 
-// Whether `step`'s plans take the int8 prefill paths, the int8 prefill tile
-// (selectProjection) and the int8 expert passes (selectMoe), where their rows
-// and formats do: a prefill chunk's, with int8 activations on, on a device
-// whose row has prefillInt8 (Apple10, Apple11). A decode step's never,
-// whatever its rows: a request's decode keeps bf16 activations however many
-// requests share its step, and its rows past one decode tile's 64 (five to
-// eight lanes) run the staged tile's two row groups (decodeTileRows) and the
-// staged expert passes. A decode step rounds where its units take the int8
-// decode tiles at any of its rows: a rotated PQ2_0 (Ternary-Bonsai) unit at
-// every plan of 16 rows or more (decodeInt8).
-bool int8PrefillPaths(const KernelCalibration &calibration, Int8Activations int8Activations,
-                      StepKind step) noexcept {
-  return int8Activations == Int8Activations::On && calibration.projection.prefillInt8 && step == StepKind::Prefill;
+// Whether a plan of `w` on a device whose row has prefillInt8 (Apple10,
+// Apple11) takes the int8 prefill tile, with int8 activations on (the caller
+// checks the setting): a prefill chunk's past its decode tiles' rows, at
+// every width; a decode step's past one decode tile's 64 rows (five to eight
+// lanes) on a wide projection only (kDecodeInt8PrefillColumns: there the
+// int8 tile beat the decode tiles' row groups at 65-128 rows on the 12-core
+// M6, and lost to them on narrow ones, whose steps keep the matrix tile).
+// A decode step also rounds where its units take the int8 decode tiles at
+// any of its rows: a rotated PQ2_0 (Ternary-Bonsai) unit at every plan of 16
+// rows or more (decodeInt8). The int8 expert passes (selectMoe) take a
+// decode step's rows past 64 under their routes rule, which no width gates.
+bool int8PrefillTile(const KernelCalibration &calibration, StepKind step, const LinearWorkload &w) noexcept {
+  if (!calibration.projection.prefillInt8) return false;
+  if (step == StepKind::Prefill) return w.rows > decodeTileRows(calibration.projection, step);
+  return w.rows > kMaximumDecodeTileRows && w.matrix.outputSize >= kDecodeInt8PrefillColumns;
 }
 
 // Whether a staged `config` of `w` runs the int8 decode tiles, for a unit they
@@ -357,21 +359,19 @@ SplitChoice splitsFor(const SplitLaw &law, uint32_t n, uint32_t k, uint32_t rows
 }
 
 // The configuration in bf16 activations (bf16Projection), then with int8
-// activations on the plan's last choice: a plan of more rows than one tile
-// holds runs the int8 prefill tile, unsplit, where its work takes the int8
-// prefill paths and the tile takes the unit (1.13-2.4x less time than the bf16
-// tiles over the 27B's shapes at 65-2048 rows on a 32-core M5 Max, a 16-core
-// M5 Pro and a 12-core M6; with Q8_0 units on it, Inkling-2-Mini's and
-// Qwen3.6-35B-A3B's GGUF prefills 0.4-4.1% less on a 20-core M5 Pro), and a staged
-// plan runs the int8 decode tiles where they take the unit and its plan
-// (decodeInt8), at the plan's storage rows, splits and passes.
+// activations on the plan's last choice: a plan whose rows and width take it
+// (int8PrefillTile) runs the int8 prefill tile, unsplit, where the tile takes
+// the unit (1.13-2.4x less time than the bf16 tiles over the 27B's shapes at
+// 65-2048 rows on a 32-core M5 Max, a 16-core M5 Pro and a 12-core M6; with
+// Q8_0 units on it, Inkling-2-Mini's and Qwen3.6-35B-A3B's GGUF prefills
+// 0.4-4.1% less on a 20-core M5 Pro), and a staged plan runs the int8 decode
+// tiles where they take the unit and its plan (decodeInt8), at the plan's
+// storage rows, splits and passes.
 LinearConfig selectProjection(const KernelCalibration &calibration, Int8Activations int8Activations, StepKind step,
                               LinearWorkload w, const UnitFormats &unit, std::span<const UnitFormats> pairTensors) {
   LinearConfig config = bf16Projection(calibration, step, w, unit, pairTensors);
   if (int8Activations == Int8Activations::Off) return config;
-  if (w.rows > decodeTileRows(calibration.projection, step) && int8PrefillPaths(calibration, int8Activations, step) &&
-      unit.prefillInt8Takes)
-    return {.tile = LinearTile::GgufPrefillInt8};
+  if (int8PrefillTile(calibration, step, w) && unit.prefillInt8Takes) return {.tile = LinearTile::GgufPrefillInt8};
   config.decodeInt8 = unit.decodeInt8Takes && decodeInt8(calibration.projection, step, w, config);
   return config;
 }
@@ -488,12 +488,12 @@ bool moeInt8Experts(const MoeShape &shape, std::span<const BlockMoeWeights *cons
 // refuses them). The int8 passes, whose tile holds 32 rows
 // (GGUF_PREFILL_INT8_ROWS), keep 32-row tiles.
 //
-// A chunk's experts run the int8 passes where its dense projections run the
-// int8 prefill tile (int8PrefillPaths: a prefill chunk's, int8 activations
-// on, Apple10 and Apple11; more rows than the decode tiles' 64) and the
-// blocks' experts take the passes (MoeShape::int8Experts: af4g64 or af5g64,
-// not Q8_0, which the dense tile alone takes), once its routes average
-// kInt8PassRoutesPerExpert (6) or more an expert: the quantity that drives
+// A chunk's or a decode step's experts run the int8 passes where they take
+// them (int8 activations on, Apple10 and Apple11; more rows than the decode
+// tiles' 64) and the blocks' experts take the passes (MoeShape::int8Experts:
+// af4g64 or af5g64, not Q8_0, which the dense tile alone takes), once its
+// routes average kInt8PassRoutesPerExpert (6) or more an expert: the quantity
+// that drives
 // the passes' cost, not the chunk's rows. Below it the int8 passes are not
 // shorter in every run, as the int8 tile runs both 16-row fragments of an
 // expert's tile whatever its live rows, where the staged passes run 8-, 16-
@@ -512,8 +512,9 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
   const uint64_t routes = uint64_t{rows} * shape.expertsPerToken;
   MoeConfig config;
   config.ggufRouterTile = selectFloatTile(calibration, rows, shape.experts, routerFormat);
-  config.int8Passes = shape.int8Experts && int8PrefillPaths(calibration, int8Activations, step) &&
-                      rows > kMaximumDecodeTileRows && routes >= uint64_t{kInt8PassRoutesPerExpert} * shape.experts;
+  config.int8Passes = shape.int8Experts && int8Activations == Int8Activations::On &&
+                      calibration.projection.prefillInt8 && rows > kMaximumDecodeTileRows &&
+                      routes >= uint64_t{kInt8PassRoutesPerExpert} * shape.experts;
   // A step of at most the device's narrow rows reads its rows in place
   // (MoeCalibration::narrowRows, MoePlan::narrow), and a decode step of more
   // rows than an 8-row tile holds, up to them (a verify block on Apple10 and

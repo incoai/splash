@@ -231,17 +231,20 @@ void draftPlans() {
     }
 }
 
-// A decode step's plans take no int8 prefill path whatever its rows
-// (StepKind): at 65, 96 and 128 rows, five to eight lanes, a 27B-shaped
-// af4g64 projection runs the matrix tile's row groups in bf16 activations in
-// each epilogue where a prefill chunk of those rows runs the int8 prefill tile
-// on Apple10 and Apple11, and a
-// block of top 8 of 128 experts, six routes an expert from 96 rows, the
-// staged passes where a chunk runs the int8 passes. A rotated PQ2_0 unit's
-// decode plans take the int8 decode tiles as a chunk's of their rows do.
-void decodeStepsRoundNoActivations() {
+// A decode step's plans take the int8 prefill tile past 64 rows on wide
+// projections only (StepKind, kDecodeInt8PrefillColumns): at 65, 96 and 128
+// rows, five to eight lanes, a 27B-shaped af4g64 projection of 5120 columns
+// runs it in each epilogue as a prefill chunk of those rows does on Apple10
+// and Apple11, and a narrow one of 512 columns keeps the matrix tile in bf16
+// activations. A block of top 8 of 128 experts, six routes an expert from 96
+// rows, runs the int8 passes in a decode step as in a chunk. A rotated PQ2_0
+// unit's decode plans take the int8 decode tiles as a chunk's of their rows
+// do.
+void decodeStepsTakeInt8TileOnWideProjections() {
   const Projection af4(5120, 17408,
                        BlockWeights{{QuantizedSegment::planes(GGUF_FMT_AF4G64, 5120, 17408, {}, {}, {})}});
+  const Projection narrow(512, 17408,
+                          BlockWeights{{QuantizedSegment::planes(GGUF_FMT_AF4G64, 512, 17408, {}, {}, {})}});
   MoeShape shape{2048, 128, 8, 768};
   shape.int8Experts = true;
   const UnitFormats rotated{.registerTakes = false, .weightBits16 = 34, .decodeInt8Takes = true};
@@ -250,11 +253,14 @@ void decodeStepsRoundNoActivations() {
     for (const uint32_t rows : {65U, 96U, 128U}) {
       for (const auto epilogue : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::UpWithGate})
         require(plans.linear().plan(af4, rows, epilogue).configuration().tile == LinearTile::GgufPrefillInt8 &&
-                    plans.decodeLinear().plan(af4, rows, epilogue).configuration().tile == LinearTile::GgufMatrix,
-                "a decode step's projection took the int8 prefill tile, or a chunk's did not");
+                    plans.decodeLinear().plan(af4, rows, epilogue).configuration().tile == LinearTile::GgufPrefillInt8 &&
+                    plans.linear().plan(narrow, rows, epilogue).configuration().tile == LinearTile::GgufPrefillInt8 &&
+                    plans.decodeLinear().plan(narrow, rows, epilogue).configuration().tile == LinearTile::GgufMatrix,
+                "a decode step's wide projection missed the int8 prefill tile, a chunk's or a narrow "
+                "decode step's took it, or a narrow chunk's did not");
       require(plans.moe(shape, kRouterFormat, rows, StepKind::Prefill).configuration().int8Passes == (rows >= 96) &&
-                  !plans.moe(shape, kRouterFormat, rows, StepKind::Decode).configuration().int8Passes,
-              "a decode step's MoE plan took the int8 passes, or a chunk's did not");
+                  plans.moe(shape, kRouterFormat, rows, StepKind::Decode).configuration().int8Passes == (rows >= 96),
+              "a decode step's MoE plan missed the int8 passes, or a chunk's plan changed");
     }
     bool decodeInt8 = false;
     for (const uint32_t rows : {16U, 32U}) {
@@ -670,7 +676,7 @@ int main() {
     precisionLineNamesWhatThePlansSelect();
     draftPlans();
     ggufMoePlans();
-    decodeStepsRoundNoActivations();
+    decodeStepsTakeInt8TileOnWideProjections();
     unknownCoreCount();
     memoryRates();
     prefillSplitsFollowTheDeviceRow();
