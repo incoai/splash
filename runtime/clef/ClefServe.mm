@@ -24,7 +24,11 @@
 #include "ops/RoPE.hpp"
 #include "ops/RowCopy.hpp"
 
+#ifndef ACCELERATE_NEW_LAPACK
+#define ACCELERATE_NEW_LAPACK
+#endif
 #import <Foundation/Foundation.h>
+#include <Accelerate/Accelerate.h>
 #include <mach-o/dyld.h>
 #include <sys/sysctl.h>
 
@@ -288,6 +292,96 @@ std::vector<ClefImage> encodeImages(NSArray *records, std::span<const uint32_t> 
   return result;
 }
 
+// Frozen attention features for an extractive head. Each field contributes
+// four query positions; the source tokens supply the keys exactly once.
+// No candidate values, hidden-state dump or vocabulary projection.
+struct PointerReadout final {
+  static constexpr auto layout = model::kQwen4_35BLayout;
+  static constexpr uint32_t dim = layout.attentionHeadDimension, heads = layout.attentionQueryHeads;
+  static constexpr uint32_t groups = layout.attentionKvHeads, taps = 4;
+  static constexpr uint32_t layers = layout.layers / layout.fullAttentionPeriod;
+  static constexpr uint32_t qWidth = 2 * heads * dim, kWidth = groups * dim;
+  static_assert(qWidth + 2 * kWidth == layout.packedFullWidth);
+  Span source;
+  std::span<const Span> queries;
+  uint32_t n, m;
+  metal::MetalBuffer keys, probes;
+
+  PointerReadout(metal::MetalBackend &backend, uint32_t length, std::span<const Span> spans)
+      : source(spans.front()), queries(spans.subspan(1)), n(source.end - source.begin), m(taps * queries.size()) {
+    if (source.end <= source.begin || source.end > length || length > kMaxContextTokens ||
+        queries.empty() || queries.size() > 32 || uint64_t{n} * queries.size() > 32768)
+      throw std::invalid_argument("invalid Clef pointer dimensions");
+    for (Span q : queries)
+      if (q.begin < source.end || q.end > length || q.begin >= q.end || q.end - q.begin != taps)
+        throw std::invalid_argument("invalid Clef pointer query");
+    keys = backend.allocateBuffer(uint64_t{layers} * n * kWidth * 2, metal::BufferStorage::Shared, "pointer-keys");
+    probes = backend.allocateBuffer(uint64_t{layers} * m * qWidth * 2, metal::BufferStorage::Shared, "pointer-queries");
+  }
+
+  void capture(metal::CommandGraph &graph, uint32_t layer, const metal::MetalBuffer &packed,
+               uint32_t pos, uint32_t rows) const {
+    auto copy = [&](Span range, uint32_t offset, metal::MetalBuffer target, uint32_t to, uint32_t width) {
+      const uint32_t lo = std::max(range.begin, pos), hi = std::min(range.end, pos + rows);
+      if (lo < hi)
+        ops::RowCopy::add(graph, packed, {lo - pos, layout.packedFullWidth, offset}, target,
+                          {to + lo - range.begin, width, 0}, hi - lo, width);
+    };
+    copy(source, qWidth, keys, layer * n, kWidth);
+    for (uint32_t i = 0; i < queries.size(); ++i)
+      copy(queries[i], 0, probes, layer * m + i * taps, qWidth);
+  }
+
+  // Match the checkpoint's per-head RMS weights and text RoPE. Keep
+  // pre-softmax affinities: absolute evidence strength matters for abstention.
+  std::vector<float> project(const model::Qwen4ExpWeights &weights) const {
+    constexpr uint32_t pairs = layout.rotaryPairs;
+    std::vector<float> rope((n + m) * 2 * pairs);
+    for (uint32_t r = 0; r < n + m; ++r) {
+      const uint32_t pos = r < n ? source.begin + r : queries[(r - n) / taps].begin + (r - n) % taps;
+      for (uint32_t i = 0; i < pairs; ++i) {
+        const float angle = pos * std::pow(layout.rotaryTheta, -float(i) / pairs);
+        rope[2 * (r * pairs + i)] = std::cos(angle);
+        rope[2 * (r * pairs + i) + 1] = std::sin(angle);
+      }
+    }
+    auto prepare = [&](float *dst, const uint16_t *src, const ops::NormWeights &norm, uint32_t row) {
+      const auto *scale = static_cast<const float *>(norm.buffer.contents());
+      float sum = 0;
+      for (uint32_t d = 0; d < dim; ++d) {
+        const float x = model::widenBfloat16(src[d]);
+        sum += x * x;
+        dst[d] = x * scale[d];
+      }
+      const float inv = 1.0F / std::sqrt(sum / dim + 1e-6F);
+      for (uint32_t d = 0; d < dim; ++d) dst[d] *= inv;
+      for (uint32_t i = 0; i < pairs; ++i) {
+        const float c = rope[2 * (row * pairs + i)], s = rope[2 * (row * pairs + i) + 1];
+        const float x = dst[i], y = dst[i + pairs];
+        dst[i] = x * c - y * s;
+        dst[i + pairs] = y * c + x * s;
+      }
+    };
+    const auto *k = static_cast<const uint16_t *>(keys.contents());
+    const auto *q = static_cast<const uint16_t *>(probes.contents());
+    std::vector<float> key(n * dim), query(m * dim), scores(layers * heads * m * n);
+    for (uint32_t l = 0; l < layers; ++l) {
+      const auto &mix = std::get<model::QwenAttentionWeights>(weights.layers[(l + 1) * layout.fullAttentionPeriod - 1].mixer);
+      if (!mix.keyNorm.float32 || !mix.queryNorm.float32) throw std::runtime_error("expected Clef F32 attention norms");
+      for (uint32_t h = 0; h < heads; ++h) {
+        if (h % (heads / groups) == 0)
+          for (uint32_t r = 0; r < n; ++r)
+            prepare(key.data() + r * dim, k + (l * n + r) * kWidth + h / (heads / groups) * dim, mix.keyNorm, r);
+        for (uint32_t r = 0; r < m; ++r)
+          prepare(query.data() + r * dim, q + (l * m + r) * qWidth + 2 * h * dim, mix.queryNorm, n + r);
+        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, m, n, dim, 1.0F / std::sqrt(float(dim)),
+                    query.data(), dim, key.data(), dim, 0.0F, scores.data() + (l * heads + h) * m * n, n);
+      }
+    }
+    return scores;
+  }
+};
+
 struct ClefEngine final {
   metal::MetalBackend backend;
   model::WeightImages images;
@@ -364,7 +458,7 @@ struct ClefEngine final {
   }
 
   model::QwenTargetGeometry buildTargetGeometry() {
-    static constexpr std::array<uint32_t, 1> kCapture{0};
+    static constexpr std::array<uint32_t, 2> kCapture{15, 27};
     model::QwenTargetGeometry g = model::qwenTargetGeometry(weights, kCapture);
     g.kvLayout = layout.kvLayout();
     g.kvLayout.format = kv::Format::BFloat16;
@@ -387,7 +481,7 @@ struct ClefEngine final {
     g.draft.attentionSize = 64;
     g.draft.qkvSize = 192;
     g.draft.rotaryTheta = layout.rotaryTheta;
-    g.draft.targetLayerCount = 1;
+    g.draft.targetLayerCount = 2;
     g.prefillChunks = 1;
     g.prefillChunkRows = model::kPrefillRows;
     g.streamedExperts = weights.experts != nullptr;
@@ -408,7 +502,8 @@ struct ClefEngine final {
     }
   }
 
-  std::vector<float> runBackbone(std::span<const uint32_t> ids, NSArray *records) {
+  std::vector<float> runBackbone(std::span<const uint32_t> ids, NSArray *records, PointerReadout *pointer = nullptr,
+                                 std::vector<uint16_t> *taps = nullptr, int layer = -1) {
     if (ids.empty()) throw std::invalid_argument("Clef input is empty");
     if (ids.size() > kMaxContextTokens) throw std::invalid_argument("Clef input exceeds 16384 tokens");
     const uint32_t seqLen = static_cast<uint32_t>(ids.size());
@@ -430,7 +525,7 @@ struct ClefEngine final {
     const uint32_t hiddenSize = layout.hiddenSize;
     std::vector<float> hidden(static_cast<size_t>(seqLen) * hiddenSize);
 
-    const model::QwenTargetPrefillBuffers buffers = makePrefillBuffers(prefillArena);
+    model::QwenTargetPrefillBuffers buffers = makePrefillBuffers(prefillArena);
     const metal::MetalBuffer inputTokensBuf = prefillArena.get(model::PrefillTensor::InputTokens, 0);
     const metal::MetalBuffer targetPosBuf = prefillArena.get(model::PrefillTensor::TargetPositions, 0);
     const metal::MetalBuffer draftPosBuf = prefillArena.get(model::PrefillTensor::DraftPositions, 0);
@@ -478,6 +573,14 @@ struct ClefEngine final {
       sequence.auxiliaryIn = inState.auxiliary;
       sequence.auxiliaryOut = outState.auxiliary;
 
+      if (taps && layer != 2) {
+        sequence.captureCount = 1;
+        sequence.captures[0] = {0, 0, rows};
+      }
+      if (pointer)
+        buffers.observeQkv = [=](metal::CommandGraph &graph, uint32_t layer, const metal::MetalBuffer &packed) {
+          pointer->capture(graph, layer, packed, pos, rows);
+        };
       const model::QwenTargetPrefillChunk chunk{buffers, std::span(&sequence, 1), rows, nullptr};
       metal::CommandGraph graph;
       ops::RoPE::addTables(graph, targetPosBuf, draftPosBuf, targetInvFreq, draftInvFreq, buffers.ropeCos,
@@ -506,6 +609,19 @@ struct ClefEngine final {
       float *dst = hidden.data() + static_cast<size_t>(pos) * hiddenSize;
       const size_t elems = static_cast<size_t>(rows) * hiddenSize;
       for (size_t i = 0; i < elems; ++i) dst[i] = model::widenBfloat16(bf16Out[i]);
+      if (taps) {
+        // The first two taps are the next mix after blocks 16 and 28.
+        // Layer index 2 selects the final mix instead.
+        const auto *mid = static_cast<const uint16_t *>(buffers.captured.contents());
+        for (uint32_t row = 0; row < rows; ++row) {
+          if (layer == 0)
+            taps->insert(taps->end(), mid + 2 * row * hiddenSize, mid + (2 * row + 1) * hiddenSize);
+          else if (layer == 1)
+            taps->insert(taps->end(), mid + (2 * row + 1) * hiddenSize, mid + 2 * (row + 1) * hiddenSize);
+          else
+            taps->insert(taps->end(), bf16Out + row * hiddenSize, bf16Out + (row + 1) * hiddenSize);
+        }
+      }
 
       pos += rows;
       ++chunkIdx;
@@ -607,7 +723,8 @@ int serve(int argc, char **argv) {
       const Options options = parseOptions(argc, argv);
       validateCheckpoint(options.checkpoint);
       engine = std::make_unique<ClefEngine>(options);
-      emitJson(@{@"ready" : @YES, @"backend" : @"metal", @"vision" : @YES});
+      emitJson(@{@"ready" : @YES, @"backend" : @"metal", @"vision" : @YES, @"pointer" : @1,
+                 @"pointer_layers" : @[@16, @28, @40]});
     } catch (const std::exception &error) {
       emitJson(@{@"error" : [NSString stringWithUTF8String:error.what()]});
       return 1;
@@ -625,6 +742,31 @@ int serve(int argc, char **argv) {
             throw std::invalid_argument("Clef request must be a JSON object");
           NSDictionary *req = static_cast<NSDictionary *>(parsed);
           const std::vector<uint32_t> ids = parseUintArray(req, @"ids");
+          if (req[@"pointer"]) {
+            const auto spans = parseSpanArray(req, @"pointer");
+            if (spans.empty()) throw std::invalid_argument("missing Clef pointer source");
+            PointerReadout pointer(engine->backend, ids.size(), spans);
+            const bool capture = req[@"pointer_layer"] != nil;
+            const int layer = [req[@"pointer_layer"] intValue];
+            std::vector<uint16_t> taps;
+            if (capture) {
+              if (layer < 0 || layer > 2) throw std::invalid_argument("invalid pointer layer");
+              taps.reserve(ids.size() * engine->layout.hiddenSize);
+            }
+            engine->runBackbone(ids, nil, &pointer, capture ? &taps : nullptr, layer);
+            auto scores = pointer.project(engine->weights);
+            NSData *bytes = [NSData dataWithBytesNoCopy:scores.data()
+                                                 length:scores.size() * sizeof(float) freeWhenDone:NO];
+            NSMutableDictionary *reply = [@{@"affinities" : [bytes base64EncodedStringWithOptions:0],
+                                            @"tokens" : @(ids.size())} mutableCopy];
+            if (capture) {
+              NSData *states = [NSData dataWithBytesNoCopy:taps.data()
+                                                    length:taps.size() * sizeof(uint16_t) freeWhenDone:NO];
+              reply[@"pointer_hidden"] = [states base64EncodedStringWithOptions:0];
+            }
+            emitJson(reply);
+            continue;
+          }
           const std::vector<Span> questions = parseSpanArray(req, @"questions");
           const std::vector<Span> options = parseSpanArray(req, @"options");
           const std::vector<uint32_t> counts = parseUintArray(req, @"counts");

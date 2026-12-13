@@ -3,6 +3,7 @@
 import json
 import math
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -10,6 +11,7 @@ from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
 from .clef_encode import Qwen4Tokenizer, encode_clef_record
 from .clef_images import MAX_CLEF_IMAGES, ClefImageError, prepare_clef_images
@@ -21,6 +23,10 @@ from .errors import (
     remaining_request_time,
 )
 from .latency import LatencyMetrics
+
+if TYPE_CHECKING:
+    from .clef_joint import JointHead
+    from .clef_pointer import PointerHead
 
 
 def _native_artifacts():
@@ -66,6 +72,10 @@ def _memory_arg(value):
 def open_worker(args):
     """Launch the native Metal runner or fallback Python worker over a socketpair."""
     backend, binary, metallib = _select_backend(args)
+    if backend != "metal" and os.environ.get("SPLASH_CLEF_POINTER_HEAD"):
+        raise OSError(
+            "SPLASH_CLEF_POINTER_HEAD requires the native Metal worker (--device metal)"
+        )
     tokenizer = None
     if backend == "metal":
         tokenizer = Qwen4Tokenizer(Path(args.checkpoint))
@@ -117,7 +127,14 @@ def open_worker(args):
                         raise OSError(
                             "rebuild Splash: this Clef worker cannot read images"
                         )
-                    yield NativeClefWorker(process, channel, replies, tokenizer)
+                    worker = NativeClefWorker(process, channel, replies, tokenizer)
+                    if path := os.environ.get("SPLASH_CLEF_POINTER_HEAD"):
+                        if message.get("pointer") != 1:
+                            raise OSError("rebuild Splash for Clef pointer support")
+                        from .clef_joint import load_pointer
+
+                        worker.pointer = load_pointer(path, message)
+                    yield worker
                 else:
                     yield ClefWorker(process, channel, replies)
         finally:
@@ -175,6 +192,7 @@ class NativeClefWorker(ClefWorker):
     def __init__(self, process, channel, replies, tokenizer):
         super().__init__(process, channel, replies)
         self.tokenizer = tokenizer
+        self.pointer: PointerHead | JointHead | None = None
 
     def score(self, record, deadline):
         specs = [(qid, SimpleNamespace(**spec)) for qid, spec in record["specs"]]
@@ -218,6 +236,7 @@ class ClefApp:
 
     def __init__(self, worker):
         self.worker = worker
+        self.pointer = getattr(worker, "pointer", None)
         self.vision = bool(getattr(worker, "vision", False))
         self.max_images = MAX_CLEF_IMAGES if self.vision else 0
         self.input_modalities = ["text", "image"] if self.vision else ["text"]
@@ -234,6 +253,76 @@ class ClefApp:
 
     def request_deadline(self, body, started_at):
         return started_at + self.request_timeout
+
+
+def post_pointer(exchange, body, deadline):
+    app = exchange.app
+    if body.get("model", "clairic") not in ("clairic", app.response_model):
+        raise APIError(404, "model not found", "model_not_found")
+    state, fields = body.get("state"), body.get("fields")
+    if not isinstance(state, str) or not state.strip() or len(state) > 131072:
+        raise APIError(
+            400, "expected nonblank source text of at most 131072 characters"
+        )
+    if not isinstance(fields, dict) or not 1 <= len(fields) <= 32:
+        raise APIError(400, "expected 1 to 32 named fields")
+    if body.get("images", []) != [] or set(body) - {
+        "state",
+        "fields",
+        "options",
+        "model",
+        "images",
+    }:
+        raise APIError(400, "pointer extraction supports only literal values in text")
+    options = body.get("options", {})
+    if (
+        not isinstance(options, dict)
+        or set(options) - {"return_state_text"}
+        or not isinstance(options.get("return_state_text", False), bool)
+    ):
+        raise APIError(400, "only return_state_text is supported")
+    from .clef_pointer import KINDS
+
+    for name, spec in fields.items():
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{0,63}", name) or not isinstance(
+            spec, dict
+        ):
+            raise APIError(400, "invalid named field")
+        if spec.get("type") not in KINDS or set(spec) - {
+            "type",
+            "instructions",
+            "null_threshold",
+        }:
+            raise APIError(
+                400, "supported field types: text, number, date, time; no conversions"
+            )
+        prompt, threshold = (
+            spec.get("instructions", ""),
+            spec.get("null_threshold", 0.5),
+        )
+        if not isinstance(prompt, str) or len(prompt) > 4096:
+            raise APIError(400, "expected instructions of at most 4096 characters")
+        if type(threshold) not in (float, int) or not 0 <= threshold <= 1:
+            raise APIError(400, "expected null_threshold in [0,1]")
+    if exchange.client_disconnected():
+        raise ConnectionResetError
+    try:
+        answers, count = app.pointer.extract(app.worker, state, fields, deadline)
+    except ValueError as error:
+        raise APIError(400, str(error)) from error
+    except RuntimeError as error:
+        raise APIError(
+            500, "invalid Clef pointer features", "internal_server_error"
+        ) from error
+    result = {
+        "model": app.response_model,
+        "head": app.pointer.name,
+        "answers": answers,
+        "usage": {"input_tokens": count, "output_tokens": 0, "passes": 1},
+    }
+    if options.get("return_state_text"):
+        result["state_text"] = state
+    exchange.send_json(200, result)
 
 
 def post_clef(exchange, body, deadline):

@@ -36,7 +36,7 @@ from .backend import (
     thinking_end_tokens,
 )
 from .chat_templates import ChatTemplateError, ChatTemplates, read_template_file
-from .clef import ClefApp, open_worker, post_clef
+from .clef import ClefApp, open_worker, post_clef, post_pointer
 from .connections import ConnectionSlots, HttpAdmission, RequestBodyReservation
 from .constraints import (
     ConstraintFactory,
@@ -602,6 +602,18 @@ class FrontendHandler(BaseHTTPRequestHandler):
                 "input_modalities": self.app.input_modalities,
                 "limits": self._limits(),
                 "reasoning": self.app.reasoning,
+                **(
+                    {
+                        "extraction": {
+                            "head": self.app.pointer.name,
+                            "types": ["text", "number", "date", "time"],
+                            "max_fields": 32,
+                            "max_source_tokens_times_fields": 32768,
+                        }
+                    }
+                    if isinstance(self.app, ClefApp) and self.app.pointer is not None
+                    else {}
+                ),
                 **(
                     {"root": self.app.response_model}
                     if name != self.app.response_model
@@ -1209,6 +1221,13 @@ class FrontendServer(HTTPServer):
         self.routes = CLEF_ROUTES if isinstance(app, ClefApp) else ROUTES
         if isinstance(app, ClefApp):
             request_capacity = 1
+            if app.pointer is not None:
+                self.routes = dict(CLEF_ROUTES)
+                self.routes["POST", "/v1/clairic"] = Route(
+                    post_pointer,
+                    dialects.scoring.ERRORS,
+                    request_id_header=dialects.scoring.REQUEST_ID_HEADER,
+                )
         self.requests = HttpAdmission(request_capacity)
         self.token_counts = HttpAdmission(request_capacity)
         self.connections = ConnectionSlots(

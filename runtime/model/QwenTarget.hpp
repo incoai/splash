@@ -324,6 +324,8 @@ struct QwenTargetPrefillBuffers final {
   metal::MetalBuffer denseGateScratch;
   metal::MetalBuffer denseIntermediate;
   metal::MetalBuffer fullPacked;
+  // Optional observer for the packed projection, before its scratch is reused.
+  std::function<void(metal::CommandGraph &, uint32_t, const metal::MetalBuffer &)> observeQkv{};
   metal::MetalBuffer fullQueries;
   metal::MetalBuffer attentionPartials;
   metal::MetalBuffer attentionStatistics;
