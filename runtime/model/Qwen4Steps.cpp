@@ -68,18 +68,10 @@ uint32_t prefillScoreRows(const QwenTargetGeometry &g) {
 }
 
 // The attention's parts of tiles of rows, whose block masks become a block
-// list each (ops::PagedAttention::addBlockLists). A prompt row attends at
-// most its top blocks and the block of its tail; a verify row its top blocks
-// before its lane's anchor's block and, from it on, blocks of its lane's K/V
-// slots, which a verify block's rows span (kSlotBlocks, five at 16 rows), so
-// a list holds at most its rows' top blocks and the more of a row each and
-// those, though a tree row alone may list more than its top blocks and one
-// (512 and three slot blocks at depth 4 on Qwen3.8-Flash-Next).
+// list each (ops::PagedAttention::addBlockLists), of kv::attentionListStride
+// entries.
 constexpr uint32_t kListRows = SPLASH_ATTENTION_LIST_ROWS;
-constexpr uint32_t kSlotBlocks = (SPLASH_TARGET_VERIFY_ROWS + 2 * BLOCK_INDEXER_BLOCK - 2) / BLOCK_INDEXER_BLOCK;
-uint32_t listStride(const QwenTargetGeometry &g) {
-  return kListRows * g.indexerTopBlocks + std::max(kListRows, kSlotBlocks);
-}
+uint32_t listStride(const QwenTargetGeometry &g) { return kv::attentionListStride(g.indexerTopBlocks); }
 
 // The tokens before a lane's verify rows that its rows' n-grams reach.
 uint32_t priorCount(const QwenTargetGeometry &g) { return g.pleNgram - 1; }

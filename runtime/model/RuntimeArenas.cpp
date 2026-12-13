@@ -1,6 +1,7 @@
 #include "model/RuntimeArenas.hpp"
 
 #include "metal/abi/DraftAttention.h"
+#include "ops/PagedAttention.hpp"
 #include "ops/DraftSelector.hpp"
 #include "ops/Sampling.hpp"
 
@@ -315,13 +316,12 @@ decodeTensorBytes(const RuntimeGeometry &geometry,
       bytesFor<SplashKvPage>(uint64_t{kMaximumPageTableEntries} * geometry.target.kvLayout.blockPages()));
   if (geometry.target.kvLayout.indexDimension)
     put(DecodeTensor::IndexTable, bytesFor<SplashKvPage>(kMaximumPageTableEntries));
-  // A verify lane's list of a tile of its rows holds each row's selected
-  // blocks before the anchor's block and, from it on, the blocks of the K/V
-  // slots of the path rows it attends, no more of those than the tile has
-  // rows: at most selectedBlocks + 1 entries a row of the tile
-  // (Qwen4Steps.cpp, listStride), though a tree row alone may hold more.
+  // A location for every entry of a verify lane's lists: a list a part of
+  // each tile of its rows (kv::attentionLists), each of
+  // kv::attentionListStride entries.
   if (const auto &shape = geometry.spilledKv)
-    put(DecodeTensor::Locations, bytesFor<uint32_t>(uint64_t{shape->verifyRows} * (shape->selectedBlocks + 1)));
+    put(DecodeTensor::Locations, bytesFor<uint32_t>(uint64_t{kv::attentionLists(shape->verifyRows)} *
+                                                    kv::attentionListStride(shape->selectedBlocks)));
   put(DecodeTensor::PenaltyState,
       bytesFor<uint32_t>(geometry.target.vocabularySize));
   put(DecodeTensor::GdnTape, 2 * gdnTapeSlotBytes(geometry));

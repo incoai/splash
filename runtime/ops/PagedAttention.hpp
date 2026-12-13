@@ -54,6 +54,17 @@ inline constexpr uint32_t kAttentionListRows = SPLASH_ATTENTION_LIST_ROWS;
 [[nodiscard]] constexpr uint32_t attentionLists(uint32_t rows) noexcept {
   return attentionTiles(rows) * SPLASH_SPARSE_PARTS;
 }
+// The most entries a list holds when each of its rows selects topBlocks
+// blocks: a prompt row attends those and the block of its tail; a verify row
+// those before its lane's anchor's block and, from it on, the blocks its
+// lane's K/V slots span (kVerifySlotBlocks, five at 16 rows), which a list's
+// rows share. A tree row alone may list more than its top blocks and one
+// (512 and three slot blocks at depth 4 on Qwen3.8-Flash-Next).
+inline constexpr uint32_t kVerifySlotBlocks =
+    (SPLASH_TARGET_VERIFY_ROWS + 2 * SPLASH_ATTENTION_BLOCK_TOKENS - 2) / SPLASH_ATTENTION_BLOCK_TOKENS;
+[[nodiscard]] constexpr uint32_t attentionListStride(uint32_t topBlocks) noexcept {
+  return kAttentionListRows * topBlocks + std::max(kAttentionListRows, kVerifySlotBlocks);
+}
 
 // The most pages a tile reads with a window of windowTokens keys before each
 // row: its keys span windowTokens + kAttentionTileRows tokens, which may
