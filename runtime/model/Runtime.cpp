@@ -16,6 +16,7 @@
 #include "model/RuntimeArenas.hpp"
 #include "model/SpilledKvReads.hpp"
 #include "model/StepCosts.hpp"
+#include "model/StepScratch.hpp"
 #include "model/VerifyBudget.hpp"
 #include "model/WorkFormulas.hpp"
 
@@ -553,6 +554,9 @@ struct Runtime::Impl {
   QwenStateStorage &states;
   std::unique_ptr<PrefillArena> prefillArena;
   std::unique_ptr<DecodeArena> decodeArena;
+  // The arenas' buffers and the target's own scratch, which the engine gives
+  // back with the weights while it holds no request (StepScratch).
+  StepScratch scratch{backend};
   // Each lane's page tables (LaneTables::pages), views of its PageTable.
   std::vector<std::vector<MetalBuffer>> laneTableViews;
   // Every state lane's penalty words, bound whole: a batch lane reads the row
@@ -851,6 +855,9 @@ struct Runtime::Impl {
     }
     prefillArena = std::make_unique<PrefillArena>(backend, geometry, operators);
     decodeArena = std::make_unique<DecodeArena>(backend, geometry, operators);
+    scratch.add(prefillArena->buffers(), [this] { prefillArena->writeConstants(); });
+    scratch.add(decodeArena->buffers(), [this] { decodeArena->writeConstants(); });
+    scratch.add(targetModel->scratchBuffers(), [this] { targetModel->writeScratchConstants(); });
     constexpr uint64_t tableBytes = uint64_t{kMaximumPageTableEntries} * sizeof(SplashKvPage);
     for (uint32_t lane = 0; lane < geometry.target.lanes; ++lane) {
       const MetalBuffer tables = decodeArena->get(lane, DecodeTensor::PageTable);
@@ -4715,6 +4722,8 @@ CommandWork Runtime::prefillWork(std::span<const PrefillLane> lanes, uint32_t fi
 }
 
 std::span<ElasticPool *const> Runtime::pools() noexcept { return impl_->pools; }
+
+WeightMemory *Runtime::stepScratch() noexcept { return &impl_->scratch; }
 
 std::optional<uint32_t> Runtime::statesToActivate() const noexcept {
   return impl_->states.statesToActivate();

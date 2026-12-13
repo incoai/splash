@@ -7,6 +7,7 @@
 #include "model/CommandCost.hpp"
 #include "model/ElasticPool.hpp"
 #include "model/StateTransfer.hpp"
+#include "model/WeightMemory.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1115,6 +1116,11 @@ public:
   [[nodiscard]] virtual uint64_t releaseIdleBuffer(bool keepLane) noexcept = 0;
   // The model's elastic memories, stable for its lifetime; none by default.
   [[nodiscard]] virtual std::span<ElasticPool *const> pools() noexcept { return {}; }
+  // The scratch its steps compute in, which holds nothing between requests:
+  // the engine gives it back with the weights while it holds no request and
+  // takes it again before the next one runs (WeightMemory); null for a model
+  // that keeps its own.
+  [[nodiscard]] virtual WeightMemory *stepScratch() noexcept { return nullptr; }
   // Why this request's mask is unusable, or nothing when the model took it:
   // its rows' words, and pairs of a mask row and a token its grammar forces
   // after the row's path, the rows ascending and each row's tokens in order.

@@ -597,7 +597,7 @@ class PrefillArena final {
 public:
   PrefillArena(metal::MetalBackend &backend, const RuntimeGeometry &geometry,
                 const ops::ExecutionPlans &operators)
-      : layout_(prefillArenaLayout(geometry, operators)), chunks_(geometry.prefillChunks),
+      : geometry_(geometry), layout_(prefillArenaLayout(geometry, operators)), chunks_(geometry.prefillChunks),
         base_(backend.allocateBuffer(layout_.bytes, metal::BufferStorage::Shared, "qwen-shared-prefill")),
         target_(backend, base_, 0, geometry.target, prefillTargetRows(geometry, operators)) {
     for (uint32_t index = 0; index < prefillTensorCount; ++index) {
@@ -609,19 +609,28 @@ public:
       }
     }
     if (chunks_ > 1) groupCell_ = groupCellBuffers(backend, get(PrefillTensor::GroupCell), geometry.target.stateLayout);
+    writeConstants();
+  }
+
+  // The arena's whole buffer, which the runtime's step scratch gives back
+  // and takes again (StepScratch).
+  [[nodiscard]] std::vector<metal::MetalBuffer> buffers() const { return {base_}; }
+  // What a prompt's steps find in the arena before any writes there: at
+  // construction, and again once its memory came back (StepScratch).
+  void writeConstants() const {
     // A target without RoPE has no table of its pairs; its draft's rotates.
     auto *target = static_cast<float *>(
         get(PrefillTensor::TargetInverseFrequencies).contents());
     auto *draft = static_cast<float *>(
         get(PrefillTensor::DraftInverseFrequencies).contents());
-    if ((geometry.target.rotaryPairs && !target) || !draft)
+    if ((geometry_.target.rotaryPairs && !target) || !draft)
       throw std::logic_error("RoPE frequencies are not CPU-visible");
-    if (geometry.target.rotaryPairs)
-      rotaryInverseFrequencies(geometry.target.rotaryTheta, geometry.target.rotaryPairs,
-                               geometry.target.ropeScaling, {target, geometry.target.rotaryPairs});
-    for (uint32_t dim = 0; dim < geometry.draftRotaryPairs(); ++dim) {
-      draft[dim] = std::pow(geometry.draft.rotaryTheta,
-                            -static_cast<float>(dim) / geometry.draftRotaryPairs());
+    if (geometry_.target.rotaryPairs)
+      rotaryInverseFrequencies(geometry_.target.rotaryTheta, geometry_.target.rotaryPairs,
+                               geometry_.target.ropeScaling, {target, geometry_.target.rotaryPairs});
+    for (uint32_t dim = 0; dim < geometry_.draftRotaryPairs(); ++dim) {
+      draft[dim] = std::pow(geometry_.draft.rotaryTheta,
+                            -static_cast<float>(dim) / geometry_.draftRotaryPairs());
     }
     // Split projections return their counters to zero; they start there.
     if (const metal::MetalBuffer counters = get(PrefillTensor::LinearCounters))
@@ -666,6 +675,7 @@ public:
   [[nodiscard]] uint64_t bytes() const noexcept { return layout_.bytes; }
 
 private:
+  RuntimeGeometry geometry_;
   PrefillArenaLayout layout_;
   uint32_t chunks_ = 1;
   metal::MetalBuffer base_;
@@ -893,12 +903,6 @@ public:
     }
     if (cursor != decodeArenaBaseBytes(geometry_, operators))
       throw std::logic_error("decode arena mismatch");
-    // Sampled rows' draws return their arrival counts to zero; they start
-    // there.
-    const metal::MetalBuffer arrivals =
-        all(DecodeTensor::TargetVocabularyArrivals);
-    std::memset(arrivals.contents(), 0, arrivals.sizeBytes());
-
     // Each scratch buffer takes whole host pages (decodeArenaBytes).
     const auto allocate = [&](uint64_t bytes, metal::BufferStorage storage, const char *label) {
       return bytes ? backend_.allocateBuffer(alignUp(bytes), storage, label) : metal::MetalBuffer{};
@@ -917,9 +921,36 @@ public:
     linearScratch_.rotated = allocate(linearSize.rotated, metal::BufferStorage::Private, "linear-rotated");
     linearScratch_.loraDown = allocate(linearSize.loraDown, metal::BufferStorage::Private, "linear-lora-down");
     linearScratch_.loraRows = allocate(linearSize.loraRows, metal::BufferStorage::Private, "linear-lora-rows");
-    if (linearSize.counters)
-      std::memset(linearScratch_.counters.contents(), 0, linearSize.counters);
+    linearCounterBytes_ = linearSize.counters;
     bytes_ = decodeArenaBytes(geometry_, operators);
+    writeConstants();
+  }
+
+  // The arena's whole buffers, which the runtime's step scratch gives back
+  // and takes again (StepScratch): its base and its gate and linear scratch,
+  // a field no plan uses empty.
+  [[nodiscard]] std::vector<metal::MetalBuffer> buffers() const {
+    return {base_,
+            gateScratch_,
+            linearScratch_.input,
+            linearScratch_.sums,
+            linearScratch_.partials,
+            linearScratch_.counters,
+            linearScratch_.rotated,
+            linearScratch_.loraDown,
+            linearScratch_.loraRows};
+  }
+  // What a decode step finds in the arena before any writes there: at
+  // construction, and again once its memory came back (StepScratch).
+  void writeConstants() const {
+    // Sampled rows' draws return their arrival counts to zero; they start
+    // there.
+    const metal::MetalBuffer arrivals =
+        all(DecodeTensor::TargetVocabularyArrivals);
+    std::memset(arrivals.contents(), 0, arrivals.sizeBytes());
+    // Split projections return their counters to zero; they start there.
+    if (linearCounterBytes_)
+      std::memset(linearScratch_.counters.contents(), 0, linearCounterBytes_);
   }
 
   // The lanes the arena holds (QwenTargetGeometry::lanes).
@@ -1024,6 +1055,8 @@ private:
   std::array<uint64_t, decodeTensorCount> sizes_{};
   metal::MetalBuffer gateScratch_;
   ops::LinearScratch linearScratch_;
+  // The bytes of the linear scratch's counters some plan uses, none without.
+  uint64_t linearCounterBytes_ = 0;
   uint64_t bytes_ = 0;
 };
 

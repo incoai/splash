@@ -516,6 +516,12 @@ public:
 
   // The step scratch the target allocated itself (qwenTargetScratchBytes).
   [[nodiscard]] virtual QwenTargetScratchBytes allocatedScratchBytes() const noexcept;
+  // That scratch's whole buffers, none for a target without any, and what
+  // its steps find in them before any writes there: written at construction,
+  // and again once the runtime's step scratch took their memory back
+  // (StepScratch).
+  [[nodiscard]] virtual std::vector<metal::MetalBuffer> scratchBuffers() const;
+  virtual void writeScratchConstants() const;
 
   [[nodiscard]] const ops::Projection &
   vocabularyProjection() const noexcept;

@@ -215,6 +215,33 @@ void testAnImageWrittenOnItsThreadEndsBeforeTheNextPart() {
           "the restore did not follow each image's write before the next part");
 }
 
+// A part that joins after the weights loaded, as the runtime's step scratch
+// does (model::StepScratch), goes with them and comes back last, in an
+// admission of its own; no part joins while any is released, where it would
+// never come back.
+void testAPartThatJoinsLaterGoesAndComesBackWithTheWeights() {
+  Weights weights;
+  Store scratch;
+  ReleasableMemory memory({&weights}, std::nullopt);
+  memory.add(nullptr);
+  memory.add(&scratch);
+  Admission admission;
+  WeightResidency residency({.weights = &memory, .admit = admission.admit()});
+  require(residency.release(0.0, true, false) && weights.released() && scratch.released(),
+          "the release kept the images or the part that joined");
+  Store late;
+  rejects([&] { memory.add(&late); }, "joined releasable memory while released",
+          "a part joined released memory");
+  std::vector<Kind> steps;
+  while (!residency.held())
+    steps.push_back(residency.restore(1.0).kind);
+  require(steps == std::vector<Kind>{Kind::Progress, Kind::Progress, Kind::Progress, Kind::Restored} &&
+              admission.granted == std::vector<uint64_t>{Weights::kImageBytes, Weights::kImageBytes,
+                                                         Weights::kImageBytes, Store::kFloorBytes} &&
+              scratch.held,
+          "the part that joined did not come back in one admission after the images");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -226,6 +253,8 @@ int main(int argc, char **argv) {
       {"testTheStorePartComesBackInOneAdmissionAfterTheImages",
        testTheStorePartComesBackInOneAdmissionAfterTheImages},
       {"testAnImageWrittenOnItsThreadEndsBeforeTheNextPart", testAnImageWrittenOnItsThreadEndsBeforeTheNextPart},
+      {"testAPartThatJoinsLaterGoesAndComesBackWithTheWeights",
+       testAPartThatJoinsLaterGoesAndComesBackWithTheWeights},
   };
   const test::TestGroup groups[] = {{"residency", kTests}};
   return test::runTests("weight-residency", groups, argc, argv);
