@@ -1467,6 +1467,70 @@ void testCheckpointsSkipNearResumeAndReplayBoundaries() {
           "a request checkpointed within a chunk of the state it resumed from");
 }
 
+// A prompt-end checkpoint restores only under the capture's own selection:
+// a greedy replay of a greedy capture, at equal penalties; a sampled replay
+// of a sampled capture, at equal penalties, reselects from the stored
+// logits. A sampled replay of a greedy capture and any replay at other
+// penalties run the ordinary tail instead. A page-aligned prompt keeps no
+// checkpoint.
+void testEndCheckpointReplayGate() {
+  test::EngineHarness h({.pages = 512, .pageBytes = 16, .extentPages = 4});
+  h.model.firstTokens = true;
+  const std::vector<uint32_t> prompt(100, 7);
+  h.engine.submit(h.request(1, prompt));
+  h.runUntilIdle();
+  require(h.cache.endTailCount() == 1 && h.model.endSnapshots >= 1,
+          "a greedy prompt published no end checkpoint");
+  const uint32_t anchor = h.events.outputs.at(1).front();
+  h.engine.submit(h.request(2, prompt));
+  h.runUntilIdle();
+  require(h.model.restoredEndTokens[2] == anchor, "a greedy replay did not restore the greedy capture");
+  engine::EngineRequest sampled = h.request(3, prompt);
+  sampled.sampling.temperature = 0.7F;
+  sampled.sampling.seed = 5;
+  h.engine.submit(sampled);
+  h.runUntilIdle();
+  require(!h.model.restoredEndTokens.contains(3),
+          "a sampled replay restored a greedy capture, which kept no logits to select from");
+  engine::EngineRequest penalized = h.request(4, prompt);
+  penalized.sampling.repetitionPenalty = 1.5F;
+  h.engine.submit(penalized);
+  h.runUntilIdle();
+  require(!h.model.restoredEndTokens.contains(4),
+          "a replay at other penalties restored a checkpoint captured at the defaults");
+  // A sampled capture keeps its logits: a sampled replay at equal penalties
+  // reselects from them, and one at other penalties does not restore. (A
+  // capture happens on a cold prefill, so the sampled prompt is a new one.)
+  h.model.endSampleLogits = std::vector<float>(8, 0.0F);
+  const std::vector<uint32_t> sampledPrompt(100, 9);
+  engine::EngineRequest sampledCapture = h.request(5, sampledPrompt);
+  sampledCapture.sampling.temperature = 0.7F;
+  sampledCapture.sampling.seed = 5;
+  h.engine.submit(sampledCapture);
+  h.runUntilIdle();
+  require(h.model.sampledAnchors == 0 && h.cache.endTailCount() == 1,
+          "a sampled prompt did not replace the checkpoint with its sampled capture");
+  engine::EngineRequest sampledReplay = h.request(6, sampledPrompt);
+  sampledReplay.sampling.temperature = 0.7F;
+  sampledReplay.sampling.seed = 5;
+  h.engine.submit(sampledReplay);
+  h.runUntilIdle();
+  require(h.model.restoredEndTokens[6] == h.model.endAnchorToken && h.model.sampledAnchors == 1,
+          "a sampled replay at equal penalties did not reselect from the stored logits");
+  engine::EngineRequest sampledPenalized = h.request(7, sampledPrompt);
+  sampledPenalized.sampling.temperature = 0.7F;
+  sampledPenalized.sampling.seed = 5;
+  sampledPenalized.sampling.repetitionPenalty = 1.5F;
+  h.engine.submit(sampledPenalized);
+  h.runUntilIdle();
+  require(!h.model.restoredEndTokens.contains(7) && h.model.sampledAnchors == 1,
+          "a sampled replay at other penalties restored the sampled capture");
+  // A page-aligned prompt (96 tokens) publishes no checkpoint.
+  h.engine.submit(h.request(8, std::vector<uint32_t>(96, 7)));
+  h.runUntilIdle();
+  require(h.cache.endTailCount() == 1, "a page-aligned prompt published an unmatchable checkpoint");
+}
+
 } // namespace
 
 std::span<const test::TestCase> checkpointsTests() {
@@ -1474,6 +1538,7 @@ std::span<const test::TestCase> checkpointsTests() {
       {"testIdleReplyYieldsToTheNextRequestAndToReclaim", testIdleReplyYieldsToTheNextRequestAndToReclaim},
       {"testBorrowedReplyHandoff", testBorrowedReplyHandoff},
       {"testReplyCaptureUnderPressure", testReplyCaptureUnderPressure},
+      {"testEndCheckpointReplayGate", testEndCheckpointReplayGate},
       {"testConcurrentProgressRetainsAtMostOnePointPerLane", testConcurrentProgressRetainsAtMostOnePointPerLane},
       {"testSharedCheckpointSurvivesPeerRollingReplacement", testSharedCheckpointSurvivesPeerRollingReplacement},
       {"testRepeatedRetriesRollTheRestoredCheckpoint", testRepeatedRetriesRollTheRestoredCheckpoint},

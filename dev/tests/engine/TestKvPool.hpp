@@ -101,6 +101,24 @@ public:
             copies.push_back(copy);
         }
     }
+    // A prompt-end checkpoint's page copy: the page's word repeated, and a
+    // write hashes its bytes back into the word.
+    void readPage(uint32_t page, std::span<std::byte> out) const override {
+        if (out.size() != bytesPerPage(form(page)))
+            throw std::invalid_argument("a KV page's copy is another size");
+        const uint64_t word = content.at(page);
+        for (size_t at = 0; at < out.size(); at += sizeof(uint64_t)) {
+            uint64_t chunk = word;
+            std::memcpy(out.data() + at, &chunk, std::min(sizeof(uint64_t), out.size() - at));
+        }
+    }
+    void writePage(uint32_t page, std::span<const std::byte> in) override {
+        if (in.size() != bytesPerPage(form(page)))
+            throw std::invalid_argument("a KV page's copy is another size");
+        uint64_t hash = 1469598103934665603ULL;
+        for (const std::byte byte : in) hash = (hash ^ static_cast<uint64_t>(byte)) * 1099511628211ULL;
+        content.at(page) = hash;
+    }
     void clearPages(std::span<const uint32_t> pages) override {
         for (uint32_t page : pages) {
             if (!forms_.at(page / extentPages_)) {
