@@ -289,9 +289,11 @@ StreamedStart requireAToolsStoresAreTheStarts(const RuntimeResourcesConfig &conf
   const ops::ExecutionPlans operators(backend.capabilities(),
                                       config.int8Activations.value_or(config.model.activations()));
   model::ModelLoadOptions options{.readers = std::make_shared<model::SsdReaders>(model::kSsdReaders),
-                                  .weights = config.weights};
+                                  .weights = config.weights,
+                                  .expertWeights = config.expertWeights};
   tools::planStreamedParts(backend, config.modelRoot, config.model, operators, config.kvFormat, config.stateFormat,
-                           config.lanes, config.maximumMemoryBytes, {config.expertMemory, config.pleMemory}, options);
+                           config.lanes, config.maximumMemoryBytes, {config.expertMemory, config.pleMemory}, options,
+                           start.reserve);
   const model::LoadedModel loaded = model::loadModel(backend, config.modelRoot, config.model, options);
   const model::ExpertStore *experts = loaded.expertStore();
   const uint64_t table = loaded.streamedTable() ? loaded.streamedTable()->committedBytes() : 0;
@@ -316,6 +318,9 @@ StreamedStart requireAToolsStoresAreTheStarts(const RuntimeResourcesConfig &conf
 void testAToolsStoresAreTheStarts(RuntimeResourcesConfig moe, const char *metallibPath) {
   const StreamedStart whole = requireAToolsStoresAreTheStarts(moe, "no limit");
   require(!whole.experts, "the MoE model's experts did not load whole under a roomy budget");
+  // Later starts keep the reserve `whole` measured, so the budgets below
+  // hold against the same basis the sizing plan charges.
+  moe.relaunchUntrackedReserveBytes = whole.reserve;
   const uint64_t holdsEvery = whole.minimumRequired + residentAllowanceBytes(moe);
   for (const uint64_t limit : {holdsEvery - 1, holdsEvery - whole.arenaBytes - 1}) {
     moe.maximumMemoryBytes = limit;
@@ -328,6 +333,7 @@ void testAToolsStoresAreTheStarts(RuntimeResourcesConfig moe, const char *metall
       model::streamableWeights(flash.modelRoot, flash.model, {.streamExperts = true, .streamTable = true});
   const StreamedStart roomy = requireAToolsStoresAreTheStarts(flash, "no limit");
   require(!roomy.table, "Flash-Next's table did not load whole under a roomy budget");
+  flash.relaunchUntrackedReserveBytes = roomy.reserve;
   flash.maximumMemoryBytes = roomy.minimumRequired + residentAllowanceBytes(flash) -
                              (weights.tableBytes - weights.tableMinimumBytes) / 2;
   require(requireAToolsStoresAreTheStarts(flash, std::to_string(flash.maximumMemoryBytes) + " bytes").table != 0,

@@ -143,19 +143,24 @@ struct StreamedSettings final {
 // holds (takeLoadOption). A part the plan holds whole loads with the weights,
 // and one it streams streams through the store it gives the part, the
 // routed experts' all of it its floor from the load on, as a SIZE's is:
-// serve's grows to it as memory allows. Throws std::runtime_error where the
-// plan cannot hold the model, with why.
+// serve's grows to it as memory allows. `untrackedReserveBytes`, when
+// given, is the reserve a start measured, charged in place of the
+// compile-time reserves so the tool plans beside the same floors. Throws
+// std::runtime_error where the plan cannot hold the model, with why.
 inline void planStreamedParts(metal::MetalBackend &backend, const std::filesystem::path &root,
                               const model::ModelDescriptor &descriptor, const ops::ExecutionPlans &operators,
                               kv::Format kvFormat, ops::GdnStateFormat stateFormat, uint32_t lanes,
                               uint64_t maximumMemoryBytes, const StreamedSettings &settings,
-                              model::ModelLoadOptions &options) {
+                              model::ModelLoadOptions &options, uint64_t untrackedReserveBytes = 0) {
   using Mode = engine::StreamedSetting::Mode;
   if (settings.experts.mode != Mode::Auto && settings.table.mode != Mode::Auto)
     return;
   const model::StreamableWeights streamable = model::streamableWeights(
       root, descriptor,
-      {.streamExperts = true, .streamTable = settings.table.mode != Mode::Off, .weights = options.weights});
+      {.streamExperts = true,
+       .streamTable = settings.table.mode != Mode::Off,
+       .weights = options.weights,
+       .expertWeights = options.expertWeights});
   if ((settings.experts.mode != Mode::Auto || !streamable.expertBytes) &&
       (settings.table.mode != Mode::Auto || !streamable.tableBytes))
     return;
@@ -184,7 +189,9 @@ inline void planStreamedParts(metal::MetalBackend &backend, const std::filesyste
   const engine::StreamedMemoryResult planned = engine::planStreamedMemory(
       {.hardBudgetBytes = engine::EngineMemoryPolicy::hardBudgetBytes(device.recommendedMaxWorkingSetBytes,
                                                                       maximumMemoryBytes, device.physicalMemoryBytes),
-       .fixedBytes = streamable.loadedBytes + model::kPipelineReserveBytes + model::kRuntimeOverheadReserveBytes,
+       .fixedBytes = streamable.loadedBytes +
+                     (untrackedReserveBytes ? untrackedReserveBytes
+                                            : model::kPipelineReserveBytes + model::kRuntimeOverheadReserveBytes),
        .arenaBytes = arenaBytes,
        .laneStateBytes = states.laneBytes(),
        .kvLayout = kvLayout,
