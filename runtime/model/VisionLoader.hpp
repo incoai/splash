@@ -15,11 +15,14 @@ namespace splash::model {
 // Source adapter for the vision tower: the tower's tensors of a safetensors
 // checkpoint or a GGUF mmproj, Qwen's or Inkling's (model/InklingVision.hpp),
 // written into the tower's image (model/VisionPreparation.hpp). Construction
-// validates the source's metadata and plans the image; tensor values are
-// converted only when it is written.
+// validates the source's metadata and plans the image, binding each tensor
+// it reads by its name, type and shape, which its headers alone hold
+// (SourceContents::Headers, as the installer copies them before any
+// download); tensor values are converted only when it is written.
 class VisionLoader final {
 public:
-  VisionLoader(const std::filesystem::path &directory, VisionSource source, const ops::VisionLayout &layout);
+  VisionLoader(const std::filesystem::path &directory, VisionSource source, const ops::VisionLayout &layout,
+               SourceContents contents = SourceContents::Files);
   ~VisionLoader();
   VisionLoader(const VisionLoader &) = delete;
   VisionLoader &operator=(const VisionLoader &) = delete;
@@ -30,9 +33,9 @@ public:
   // The image of vision/model.bin.
   [[nodiscard]] ImagePlan image() const;
   // Writes the image once with its writer (image), into memory it frees
-  // after: what preparation refuses of the source, a weight that is not
-  // exactly a BF16 say, is refused here (the engine's vision-check, at
-  // installation).
+  // after: what preparation refuses of the source's values, a weight that is
+  // not exactly a BF16 say, is refused here (the engine's vision-check, at
+  // installation, once the tower downloaded).
   void check() const;
 
 private:

@@ -16,10 +16,33 @@
 #include <cstdint>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
+namespace splash::model {
+class SafetensorsCheckpoint;
+}
+
 namespace splash::model::vision {
+
+// The prefixes a safetensors checkpoint gives a vision tower's tensors, any
+// family's: MLX's vision_tower.*, transformers' model.visual.* (as Model
+// Optimizer keeps a Qwen tower, and Inkling 2's release its own),
+// transformers' model.vision_tower.* (mlx-community's Qwen4-35B-A3B
+// conversions, Inkling 2's MLX conversions) and MLX-LM's visual.*
+// (ukisai/Swift-1.5-4bit-MLX). No target's tensor has one: the installer
+// asks for them (the engine's model-check) to tell the tower's shards from
+// the target's.
+inline constexpr std::string_view kCheckpointPrefixes[] = {"vision_tower.", "model.visual.", "model.vision_tower.",
+                                                          "visual."};
+
+// The checkpoint's tower tensor `name`, which preparation reads: refused
+// where its module is quantized, which keeps its scales beside its packed
+// weight (MLX's .scales, as GPTQ's and AWQ's; Model Optimizer's
+// .weight_scale, as compressed-tensors'; a fine-grained FP8 checkpoint's
+// block scales' inverses, .weight_scale_inv), or where it is missing.
+[[nodiscard]] const SourceTensor &checkpointTensor(const SafetensorsCheckpoint &checkpoint, const std::string &name);
 
 // A source tensor and the name it has in its file.
 struct Input {

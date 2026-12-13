@@ -2,6 +2,7 @@
 #include "model/DraftCheckpoint.hpp"
 #include "model/ExpertStore.hpp"
 #include "model/GgufTarget.hpp"
+#include "model/LoraAdapter.hpp"
 #include "model/QwenState.hpp"
 #include "model/QwenTargetLoader.hpp"
 #include "model/SafetensorsTarget.hpp"
@@ -102,7 +103,7 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
                                    .floorBytes = options.expertFloorBytes,
                                    .floorShare = options.expertFloorShare,
                                    .readers = options.readers};
-  return std::visit(
+  TargetWeights target = std::visit(
       [&](const auto &layout) -> TargetWeights {
         const std::filesystem::path directory = root / "target";
         // A streamed table's store: its memory and readers here, the rows a
@@ -113,8 +114,8 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
         table.fileCache = options.tableFileCache;
         switch (descriptor.targetSource) {
         case TargetSource::Safetensors: {
-          SafetensorsTargetLoader loader(backend, images, directory, safetensorsTargetPlan(layout), table, experts,
-                                         options.weights);
+          const auto plan = safetensorsTargetPlan(layout, descriptor.integerSchemes);
+          SafetensorsTargetLoader loader(backend, images, directory, plan, table, experts, options.weights);
           return readTarget(backend, images, descriptor, layout, std::ref(loader));
         }
         case TargetSource::Gguf: {
@@ -126,6 +127,10 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
         throw std::invalid_argument("unknown target source");
       },
       descriptor.target);
+  // The root's LoRA adapter updates the projections it names (model/LoraAdapter.hpp).
+  if (descriptor.lora)
+    std::visit([&](auto &weights) { attachLoraAdapter(backend, weights, root / "lora", *descriptor.lora); }, target);
+  return target;
 }
 
 } // namespace
@@ -155,9 +160,14 @@ LoadedModel loadModel(metal::MetalBackend &backend,
   result.images = std::make_shared<WeightImages>(backend, result.descriptor.sourceIdentity);
   WeightImages &images = *result.images;
   // Every source's metadata is checked before the first image is written:
-  // the vision tower's and the draft's here, the target's by its loader.
+  // the vision tower's, the draft's and the LoRA adapter's here, the target's
+  // by its loader.
   const auto vision = planVisionLoader(root, result.descriptor);
   DraftCheckpointLoader draft(backend, images, root / "draft", result.descriptor.draft);
+  if (result.descriptor.lora)
+    static_cast<void>(loraAdapterBytes(root / "lora", *result.descriptor.lora,
+                                       std::visit([](const auto &layout) { return loraTargetShapes(layout); },
+                                                  result.descriptor.target)));
   result.target = loadTarget(backend, images, root, result.descriptor, options);
   result.draft = loadDFlashDraftWeights(backend, draft, result.descriptor.draft);
   result.vision = loadVisionWeights(backend, images, vision.get());
@@ -169,6 +179,9 @@ LoadedModel loadModel(metal::MetalBackend &backend,
   records.insert(records.end(), result.vision.files.begin(),
                  result.vision.files.end());
   result.manifestFingerprintSha256 = weightManifestFingerprint(records);
+  if (result.descriptor.lora)
+    result.manifestFingerprintSha256 =
+        weightDigest(result.manifestFingerprintSha256 + " target " + result.targetManifestFingerprint());
   requireCompatibleModel(result);
   return result;
 }

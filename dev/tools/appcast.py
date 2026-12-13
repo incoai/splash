@@ -17,8 +17,9 @@ from dev.tools import package_app
 
 ROOT = Path(__file__).resolve().parents[2]
 # The release key's item in the login keychain, apart from any other key
-# Sparkle's tools keep there.
+# Sparkle's tools keep there under their service.
 ACCOUNT = package_app.BUNDLE_ID
+SERVICE = "https://sparkle-project.org"
 # Sparkle's tools, which SwiftPM unpacks, as the app's build does, with the
 # package app/Package.swift pins.
 TOOLS = ROOT / "app/.build/artifacts/sparkle/Sparkle/bin"
@@ -46,6 +47,17 @@ def generate(image, notes, version, key_file):
             check=True,
         )
         return (folder / "appcast.xml").read_bytes()
+
+
+def keychain_holds_key():
+    """Whether a keychain holds the release key's item, which generate signs
+    with unless given a key file. security finds it by its attributes,
+    without reading the key."""
+    found = subprocess.run(
+        ["security", "find-generic-password", "-s", SERVICE, "-a", ACCOUNT],
+        capture_output=True,
+    )
+    return found.returncode == 0
 
 
 def check(appcast, image, version, macos_min, build, previous):

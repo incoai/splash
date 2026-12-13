@@ -89,6 +89,12 @@ protected:
     return index < images_->size() ? &(*images_)[index] : nullptr;
   }
   [[nodiscard]] const SparseRowStoreOptions &tableOptions() const noexcept { return table_; }
+  // How the streamed table's rows read as --ple-file-cache asks on this Mac
+  // (tableFileCacheOf): `planes`, whether every row is built from a
+  // quantized tensor's planes.
+  [[nodiscard]] TableFileCache tableFileCache(bool planes) const {
+    return tableFileCacheOf(table_.fileCache, planes, backend_.capabilities().physicalMemoryBytes);
+  }
   // The record of a streamed table's image (StreamedTable::record).
   [[nodiscard]] WeightFileRecord tableRecord(const gguf::Image &plan) const {
     return imageRecord(weightImages_, "target/", plan);

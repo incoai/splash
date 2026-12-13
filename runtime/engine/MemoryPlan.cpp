@@ -190,18 +190,6 @@ uint64_t kvCapacityPagesFor(const kv::Layout &layout, uint64_t pages) noexcept {
   return extentPages ? pages - pages % extentPages : 0;
 }
 
-uint32_t kvWindowFloorBlocks(const kv::Layout &layout, uint32_t commandPages) noexcept {
-  if (!layout.windowUnitPages())
-    return 0;
-  const uint32_t command =
-      commandPages ? commandPages : model::ExecutionLimits::prefillTokenBudget / kv::kPageTokens;
-  return layout.windowPages() + command + 1;
-}
-
-uint64_t kvBlockPages(const kv::Layout &layout, uint64_t blocks, uint32_t floorBlocks) noexcept {
-  return blocks + uint64_t{layout.windowUnitPages()} * std::min<uint64_t>(blocks, floorBlocks);
-}
-
 uint64_t kvPageBlocks(const kv::Layout &layout, uint64_t pages, uint32_t floorBlocks) noexcept {
   const uint64_t unit = layout.windowUnitPages();
   const uint64_t floor = uint64_t{floorBlocks} * (1 + unit);
@@ -374,15 +362,26 @@ SpillGeometry EngineMemoryPlan::spillGeometry() const noexcept {
           .groupPages = spill.groupPages};
 }
 
-uint64_t EngineMemoryPlan::residentTokensBeside(uint64_t besideBytes) const noexcept {
+uint64_t EngineMemoryPlan::residentTokensBeside(uint64_t besideBytes, bool lone) const noexcept {
   const kv::Layout &layout = model_.targetKvLayout;
-  const uint64_t beside = breakdown_.laneStateBytes + (model_.spill.enabled ? model_.spill.heldBytes() : 0);
+  const uint64_t beside = breakdown_.laneStateBytes + model_.spill.heldBytes();
   const uint32_t floorBlocks = kvWindowFloorBlocks(layout, model_.commandPages);
-  const uint64_t pages = std::min<uint64_t>(
-      kvPagesWithin(layout, saturatingSubtract(breakdown_.dynamicBudgetBytes, beside + besideBytes), floorBlocks, 1),
-      std::numeric_limits<uint32_t>::max());
-  return saturatingSubtract(uint64_t{kv::kPageTokens} * kvPageBlocks(layout, kvCapacityPagesFor(layout, pages), floorBlocks),
+  const uint64_t room = saturatingSubtract(breakdown_.dynamicBudgetBytes + (lone ? breakdown_.hostHeldBackBytes : 0),
+                                           beside + besideBytes);
+  const uint64_t pages =
+      std::min<uint64_t>(kvPagesWithin(layout, room, floorBlocks, 1), std::numeric_limits<uint32_t>::max());
+  const uint64_t held = pages - pages % breakdown_.kvExtentPages;
+  return saturatingSubtract(uint64_t{kv::kPageTokens} * kvPageBlocks(layout, held, floorBlocks),
                             model::ExecutionLimits::speculativeScratchTokens);
+}
+
+EngineMemoryPlan::Warmup EngineMemoryPlan::warmup(uint32_t runwayPages) const noexcept {
+  const uint64_t lane = breakdown_.laneStateBytes, restore = model_.footprint.restoreStateBytes;
+  const uint64_t room = saturatingSubtract(breakdown_.dynamicBudgetBytes,
+                                           uint64_t{runwayPages} * breakdown_.kvPageBytes + model_.spill.heldBytes());
+  const bool restores = room >= lane + restore;
+  const uint64_t widths = (room - (restores ? restore : 0)) / lane;
+  return {static_cast<uint32_t>(std::min<uint64_t>(breakdown_.maximumBatchWidth, widths)), restores};
 }
 
 uint32_t EngineMemoryPlan::noteConcurrentRequests(uint32_t servedTokens) noexcept {
@@ -540,7 +539,7 @@ evaluateEngineMemoryPlan(const DeviceCapabilities &device,
   // stays theirs: the K/V reaches its capacity with them held.
   const uint64_t availableForOneRequestKv =
       saturatingSubtract(breakdown.dynamicBudgetBytes, breakdown.laneStateBytes + breakdown.cachedStatesBytes +
-                                                           (model.spill.enabled ? model.spill.heldBytes() : 0));
+                                                           model.spill.heldBytes());
   // A windowed layout's request holds whole only its lane's window and the
   // blocks its command writes; past them its blocks' base pages.
   const uint32_t floorBlocks = kvWindowFloorBlocks(kvLayout, model.commandPages);
@@ -561,12 +560,14 @@ evaluateEngineMemoryPlan(const DeviceCapabilities &device,
                                   std::move(breakdown))};
   }
   const KvSpillPlan &spill = model.spill;
+  // Arenas that gave sharded selection's scratch back serve 128K: memory bounds it (ContextBounds), not the window.
+  const uint32_t cap = model.footprint.runtime.contextCapTokens;
   breakdown.contextBounds = {
       .window = model.maximumContextTokens,
       .resident = static_cast<uint32_t>(std::min<uint64_t>(
-          model.maximumContextTokens,
+          std::min(model.maximumContextTokens, cap),
           saturatingSubtract(breakdown.kvCapacityTokens, model::ExecutionLimits::speculativeScratchTokens))),
-      .spilled = spill.memoryTokens,
+      .spilled = std::min(spill.memoryTokens, cap),
       .disk = spill.diskTokens};
   if (!breakdown.kvExtentPages ||
       breakdown.dynamicBudgetBytes < breakdown.minimumDynamicBytes) {

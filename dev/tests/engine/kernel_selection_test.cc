@@ -1,6 +1,7 @@
 // The kernel selection golden: every plan the device policy picks for the
-// projections, float tiles, MoE blocks and attention of the families Splash
-// serves, on each device class and core count, over their formats and loads,
+// projections, float tiles, MoE blocks, attention and hyper-connection mix
+// norms of the families Splash serves, on each device class and core count,
+// over their formats and loads,
 // with int8 activations on. Each (device, section, group) holds the
 // FNV-1a-64 of its plan lines; the golden file holds one line per group. A
 // plain prefill plan's line also names the formats whose dispatch runs the
@@ -35,6 +36,7 @@
 #include "ops/BlockIndexer.hpp"
 #include "ops/DenseLinear.hpp"
 #include "ops/ExecutionPlans.hpp"
+#include "ops/HyperConnection.hpp"
 #include "ops/KernelSelection.hpp"
 #include "ops/LaneRows.hpp"
 #include "ops/MessageGate.hpp"
@@ -549,6 +551,30 @@ void floatTiles(Golden &golden, const std::string &name, const Linear &linear) {
   }
 }
 
+// ---- Hyper-connection mix norms -----------------------------------------------
+
+// The rows each threadgroup of a hyper-connected target's mix norm of 1 to 65
+// rows takes (ExecutionPlans::hyperNormGroupRows): a stream of one or two
+// rows, or past 64 rows the whole row (0); with a library, the kernels of
+// those of each width the norms are compiled for, combining or not.
+void hyperNorms(Golden &golden, const std::string &name, const ExecutionPlans &plans, Pipelines *library) {
+  std::string line = "group rows:";
+  std::set<uint32_t> groups;
+  for (uint32_t rows = 1; rows <= HYPER_CONNECTION_NORM_STREAM_ROWS + 1; ++rows) {
+    const uint32_t group = plans.hyperNormGroupRows(rows);
+    line += std::to_string(group);
+    groups.insert(group);
+  }
+  golden.group(name, "hyper-norm", "group-rows").add(line);
+  if (!library) return;
+#define SPLASH_TEST_NORM_WIDTH(width) width,
+  for (const uint32_t width : {HYPER_CONNECTION_NORM_WIDTHS(SPLASH_TEST_NORM_WIDTH)})
+#undef SPLASH_TEST_NORM_WIDTH
+    for (const uint32_t group : groups)
+      for (const bool combines : {false, true})
+        library->kernel(name + " hyper norm", hyperNormKernel(group, width, combines));
+}
+
 // ---- Dense projections -------------------------------------------------------
 
 // The kernel of each projection of Inkling 2's vision tower (ops::DenseLinear),
@@ -704,12 +730,37 @@ void narrowMoeSteps() {
   }
 }
 
+// A MoE decode step of up to the decode tiles' 64 rows chains its expert
+// passes in one dispatch (MoeConfig::chainedPasses), both in one K partition
+// count, the down pass's where the partition law splits them differently: on
+// 16- and 32-row tiles, and on 8-row ones up to 32 rows. Other steps run them
+// apart.
+void chainedMoeSteps() {
+  for (const auto [family, cores] : kDevices) {
+    const ExecutionPlans plans(device(family, cores), Int8Activations::On);
+    model::forEachFamily([&](const auto &f) {
+      if (f.ffnKind != model::QwenFfnKind::SparseMoe) return;
+      const MoeShape shape = f.moeBlockShape();
+      for (uint32_t rows = 1; rows <= 2 * kMaximumDecodeTileRows; ++rows) {
+        const MoeConfig c = plans.moe(shape, QuantizedSegment::kFloat32, rows, StepKind::Decode).configuration();
+        const bool chains = rows <= kMaximumDecodeTileRows && (c.expertTile != MoeExpertTile::M8 || rows <= 32);
+        test::require(c.chainedPasses == chains && (!chains || c.gateUpPartitions == c.downPartitions),
+                      std::to_string(family) + "," + std::to_string(cores) + " " + std::string(f.family) +
+                          ": a decode step of " + std::to_string(rows) + " rows on " +
+                          std::to_string(unsigned(c.expertTile)) + "-row tiles in " +
+                          std::to_string(c.gateUpPartitions) + "/" + std::to_string(c.downPartitions) +
+                          " K partitions runs its passes " + (c.chainedPasses ? "chained" : "apart"));
+      }
+    });
+  }
+}
+
 std::string describe(const MoePlan &plan) {
   const MoeConfig c = plan.configuration();
   std::ostringstream line;
   line << "tile " << unsigned(c.expertTile) << " router " << unsigned(c.ggufRouterTile) << " int8 " << c.int8Passes
        << " partitions " << unsigned(c.gateUpPartitions) << "/" << unsigned(c.downPartitions) << " narrow "
-       << plan.narrow() << " tiles "
+       << plan.narrow() << " chained " << c.chainedPasses << " tiles "
        << plan.maximumTiles() << " workspace";
   for (const auto field : kMoeWorkspaceFields) line << " " << plan.workspace().*field;
   return line.str();
@@ -1197,12 +1248,13 @@ std::optional<std::pair<uint32_t, uint32_t>> unwarmed(std::span<const uint32_t> 
 // direct or split and reduce, of its own classes) and whether its block
 // indexer selects its rows' blocks (BlockIndexer::sparse: Flash-Next's
 // prompt past 2,048 tokens, whose kernels a verify does not run). No class's
-// chunk repeats the most rows'. Adds each that is not to `misses`. It
+// chunk repeats the most rows'. A hyper-connected target's warmup chunks,
+// its own classes', select each kernel of its mix norms a chunk selects
+// (ExecutionPlans::hyperNormGroupRows). Adds each that is not to `misses`. It
 // checks one matrix shape and the columns of kFloatColumns; the other kernels
-// a chunk's rows pick, the staged norm and the hyper-connection norm's
-// quarters (single thresholds today, whose sides the chunks of one row and of
-// the most take) and those of GDN, the draft and vision, only the backend's
-// count of pipelines created while serving checks.
+// a chunk's rows pick, the staged norm (a single threshold today, whose sides
+// the chunks of one row and of the most take) and those of GDN, the draft and
+// vision, only the backend's count of pipelines created while serving checks.
 void warmupCovers(const std::string &name, const ExecutionPlans &plans, std::vector<std::string> &misses) {
   // Warmup's chunks: each class's and the most rows', which no class's
   // repeats.
@@ -1265,6 +1317,8 @@ void warmupCovers(const std::string &name, const ExecutionPlans &plans, std::vec
     for (const uint32_t columns : kFloatColumns)
       check("float tile " + formatName(format) + " columns " + std::to_string(columns), noHistory,
             [&](uint32_t rows, uint32_t) { return linear.ggufFloatTile(rows, columns, format); });
+  check("hyper norm", noHistory, [&](uint32_t rows, uint32_t) { return plans.hyperNormGroupRows(rows); }, 0,
+        warmed(plans.prefillRowClasses(std::nullopt, {}, {}, true)));
   model::forEachFamily([&](const auto &family) {
     const std::string f(family.family);
     if (family.ffnKind == model::QwenFfnKind::SparseMoe) {
@@ -1272,13 +1326,17 @@ void warmupCovers(const std::string &name, const ExecutionPlans &plans, std::vec
         MoeShape shape = family.moeBlockShape();
         const auto [routerFormat, int8Experts] = routerFormatOf(shape, moeBlocks(shape, set));
         shape.int8Experts = int8Experts;
-        const std::vector<uint32_t> chunks = warmed(plans.prefillRowClasses(std::pair{shape, routerFormat}));
+        const std::vector<uint32_t> chunks =
+            warmed(plans.prefillRowClasses(std::pair{shape, routerFormat}, {}, {}, family.hyperConnected()));
         const auto config = [&](uint32_t rows) { return plans.moe(shape, routerFormat, rows, StepKind::Prefill).configuration(); };
         check("moe experts " + f + " " + set.name, noHistory,
               [&](uint32_t rows, uint32_t) { return std::pair{config(rows).expertTile, config(rows).int8Passes}; },
               0, chunks);
         check("moe router " + f + " " + set.name, noHistory,
               [&](uint32_t rows, uint32_t) { return config(rows).ggufRouterTile; }, 0, chunks);
+        if (family.hyperConnected())
+          check("hyper norm " + f + " " + set.name, noHistory,
+                [&](uint32_t rows, uint32_t) { return plans.hyperNormGroupRows(rows); }, 0, chunks);
       }
     }
     for (const kv::FormatFacts &facts : kv::kFormatFacts) {
@@ -1358,8 +1416,9 @@ void warmupCovers(const std::string &name, const ExecutionPlans &plans, std::vec
 // height in each set of formats the plans tell apart, its float tiles, a
 // MoE target's plan (MoeConfig) and whether it is narrow (MoePlan::narrow),
 // and a target's message gates' group of rows (MessageGate::groupRows),
-// block residual mixes' launch (BlockResidualMix::rowKernels) and relative
-// attention's tile (RelativeAttention::decodeTileRows), each width's classes;
+// block residual mixes' launch (BlockResidualMix::rowKernels), relative
+// attention's tile (RelativeAttention::decodeTileRows) and hyper-connection
+// mix norms' kernel (ExecutionPlans::hyperNormGroupRows), each width's classes;
 // and a MoE target's classes, its tables the most points, fit the startup
 // runway its start measures them on. Adds each class that holds a change,
 // and each start whose runway does not hold them, to `misses`.
@@ -1408,6 +1467,8 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
   const std::vector<uint32_t> looped = plans.decodeRowClasses(most, std::nullopt, {true, true});
   check("message gates", looped, gateGroup);
   check("block residual mixes", looped, mixLaunch);
+  const auto normGroup = [&](uint32_t rows) { return plans.hyperNormGroupRows(rows); };
+  check("hyper norms", plans.decodeRowClasses(most, std::nullopt, {.hyperNorms = true}), normGroup);
   // Relative attention's tile at each lane cap a step of `lanes` lanes runs
   // at its rows: the wide cap at any rows, the narrow cap up to a draft's
   // block a lane (verifyLaneCap), where the start prepares the class's last
@@ -1436,8 +1497,11 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
       std::array<std::vector<uint32_t>, SPLASH_MAXIMUM_BATCH_WIDTH> widths;
       for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes) {
         const bool attends = !family.relativeAttention().empty();
-        const std::vector<uint32_t> &classes = widths[lanes - 1] = plans.decodeRowClasses(
-            most, std::pair{shape, routerFormat}, {family.messageGates(), family.blockResidualMixes(), attends}, lanes);
+        const std::vector<uint32_t> &classes = widths[lanes - 1] =
+            plans.decodeRowClasses(most, std::pair{shape, routerFormat},
+                                   {family.messageGates(), family.blockResidualMixes(), attends,
+                                    family.hyperConnected()},
+                                   lanes);
         const std::string at = " " + f + " " + set.name + " B" + std::to_string(lanes);
         check("moe plan" + at, classes, [&](uint32_t rows) {
           const MoePlan plan = plans.moe(shape, routerFormat, rows, StepKind::Decode);
@@ -1445,6 +1509,7 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
         });
         if (family.messageGates()) check("message gates" + at, classes, gateGroup);
         if (family.blockResidualMixes()) check("block residual mixes" + at, classes, mixLaunch);
+        if (family.hyperConnected()) check("hyper norms" + at, classes, normGroup);
         if (attends) attentionTilesHold(at, classes, lanes);
       }
       // A start of any lanes measures its lane counts' steps of these
@@ -1532,6 +1597,7 @@ Golden selections(bool dump, Pipelines *library) {
     moePlans(golden, name, plans);
     attentionPlans(golden, name, plans, library);
     relativeAttentionPlans(golden, name, plans, library);
+    hyperNorms(golden, name, plans, library);
     // The pipelines of the plans in bf16 activations, which the golden holds
     // as these plans (int8ActivationsOff).
     if (library) {
@@ -1637,6 +1703,10 @@ int main(int argc, char **argv) {
     narrowMoeSteps();
     std::cout << "PASS kernel selection: a MoE decode step of 9 to 16 rows reads them in place on 16-row tiles on "
                  "Apple10 and Apple11 and gathers them onto 8-row tiles on Apple9, on "
+              << std::size(kDevices) << " devices\n";
+    chainedMoeSteps();
+    std::cout << "PASS kernel selection: a MoE decode step of up to 64 rows chains its passes in one K partition "
+                 "count, the down pass's where the law splits them differently, on 8-row tiles up to 32 rows, on "
               << std::size(kDevices) << " devices\n";
     std::vector<std::string> misses;
     for (const auto [family, cores] : kDevices)

@@ -18,6 +18,7 @@ from pathlib import Path
 from unittest import mock
 
 from install import hub
+from server import serve_options
 
 REPO = "owner/model"
 COMMIT = "c" * 40
@@ -256,12 +257,17 @@ class DownloadTest(unittest.TestCase):
     def test_the_console_counts_a_download_in_bytes(self):
         """Not huggingface_hub's bar, which counts files (0/2 for a minute
         of an 8 GB download): a log gets a line at each tenth of the bytes,
-        a terminal one line rewritten."""
+        a terminal one line rewritten. The 8 GB are the listing's alone, so
+        the room check is given a volume with room for them, whatever the
+        disk the test runs on has free."""
         listed = {name: 4 * 10**9 for name in WEIGHTS}
         for terminal in (False, True):
             self.stdout = Stdout()
             self.stdout.isatty = lambda terminal=terminal: terminal
-            with self.subTest(terminal=terminal):
+            with (
+                self.subTest(terminal=terminal),
+                mock.patch.object(hub, "_available_bytes", lambda path: 10**12),
+            ):
                 shutil.rmtree(self.snapshot, ignore_errors=True)
                 for name in WEIGHTS:
                     self.blobs.joinpath(blob(name)).unlink(missing_ok=True)
@@ -611,7 +617,88 @@ class FailureKindTest(unittest.TestCase):
                 self.assertTrue(str(caught.exception).startswith("cannot install"))
 
 
+class LoopAdapterTest(unittest.TestCase):
+    def test_a_hub_loop_adapter_serves_from_its_files_in_the_hub_cache(self):
+        names = [f"mlx/default_t2/{name}" for name in serve_options.LOOP_ADAPTER_FILES]
+        cached = Path("/cache/snapshots/abc")
+        with mock.patch("install.hub.Repository.resolve") as resolve:
+            resolve.return_value.download.return_value = {
+                name: cached / name for name in names
+            }
+            folder = hub.loop_adapter_folder(
+                serve_options.HubLoopAdapter("owner/looped", "mlx/default_t2")
+            )
+        resolve.assert_called_once_with("owner/looped")
+        resolve.return_value.download.assert_called_once_with(names)
+        self.assertEqual(folder, cached / "mlx/default_t2")
+        # A local folder serves as it is.
+        local = Path("/adapters/looped")
+        self.assertEqual(hub.loop_adapter_folder(local), local)
+        self.assertEqual(hub.loop_adapter_folder(local, cached=True), local)
+        self.assertIsNone(hub.loop_adapter_folder(None))
+
+    def test_a_hub_loop_adapter_whose_download_fails_is_refused_by_its_kind(self):
+        """`splash serve --loop-adapter` fetches the adapter itself, as
+        `install/models.py prepare` does: a connection that drops mid-download
+        is the same refusal on both, worded and classed by its kind, not an
+        internal error with a traceback."""
+        import httpx
+
+        request = httpx.Request("GET", "https://huggingface.co/owner/looped")
+        with mock.patch("install.hub.Repository.resolve") as resolve:
+            resolve.return_value.unreachable_reason = None
+            resolve.return_value.download.side_effect = httpx.RemoteProtocolError(
+                "peer closed connection", request=request
+            )
+            with self.assertRaises(hub.models.ModelError) as caught:
+                hub.loop_adapter_folder(
+                    serve_options.HubLoopAdapter("owner/looped", "mlx/default_t2")
+                )
+        self.assertEqual(caught.exception.kind, "interrupted")
+        self.assertTrue(
+            str(caught.exception).startswith("cannot fetch owner/looped:mlx/default_t2")
+        )
+
+
 class SystemProxyTest(unittest.TestCase):
+    def test_http_client_initializes_with_a_socks_fallback(self):
+        import httpx
+
+        proxies = {
+            "http_proxy": "http://127.0.0.1:8080",
+            "https_proxy": "http://127.0.0.1:8080",
+            "all_proxy": "socks5://127.0.0.1:1080",
+        }
+        # HTTPX builds the fallback transport before making any request.
+        with mock.patch.dict(os.environ, proxies, clear=True), httpx.Client():
+            pass
+
+    def test_a_socks_proxy_that_cannot_reach_the_hub_leaves_the_installed_commit(
+        self,
+    ):
+        """ssh -D whose far end cannot reach the Hub closes the channel it was
+        asked for without a SOCKS reply, which httpx raises as it is, as
+        socksio's malformed reply: the Hub is unreachable, as through a proxy
+        that refuses the connection, and the installed commit stands in."""
+        from socksio.exceptions import ProtocolError
+
+        error = ProtocolError("Malformed reply")
+        with self.assertRaises(hub.models.ModelError) as refused:
+            with hub.as_model_errors(f"cannot install {REPO}"):
+                raise error
+        self.assertEqual(refused.exception.kind, "offline")
+        installed = "a" * 40
+        with (
+            mock.patch.object(hub, "take_system_proxy"),
+            mock.patch("huggingface_hub.constants.HF_HUB_OFFLINE", False),
+            mock.patch("huggingface_hub.HfApi.model_info", side_effect=error),
+        ):
+            repository = hub.Repository.resolve(REPO, installed=installed)
+        self.assertEqual(
+            (repository.revision, repository.unreachable_kind), (installed, "offline")
+        )
+        self.assertEqual(repository.unreachable_reason, "Malformed reply")
+
     def test_the_hub_s_clients_take_the_system_proxy_where_the_environment_names_none(
         self,
     ):

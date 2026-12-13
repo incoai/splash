@@ -46,6 +46,18 @@ def _text_content(content, apart=False):
     raise APIError(400, "message content must be text")
 
 
+def image_urls(messages):
+    """The data URLs of the images in template render order: content parts
+    in message order, images in document order."""
+    return [
+        part["image_url"]["url"]
+        for message in messages
+        if isinstance(message.get("content"), list)
+        for part in message["content"]
+        if part.get("type") == "image_url"
+    ]
+
+
 def image_part(url):
     if not isinstance(url, str):
         raise APIError(400, "invalid image content part")

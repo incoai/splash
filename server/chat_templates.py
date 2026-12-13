@@ -196,9 +196,7 @@ def render_chat_template(tokenizer, messages, options):
     A template source that has rejected an effort renders its alias first
     after that: Jinja keeps a template's error in reference cycles with the
     frames of its traceback, which hold their callers', so each rejection
-    would keep the request that met it, with its prepared images and their
-    charge against the in-flight image budget, until the cycle collector
-    ran. The startup probe renders every effort as reasoning_effort passes
+    would keep the request that met it until the cycle collector ran. The startup probe renders every effort as reasoning_effort passes
     it, so only an effort set in chat_template_kwargs meets a rejection,
     once."""
     effort = options.get("reasoning_effort")

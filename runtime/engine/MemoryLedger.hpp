@@ -75,6 +75,9 @@ struct ClaimRank final {
 // Everything the caller knows about why it allocates, passed down explicitly.
 struct ClaimSpec final {
   ClaimClass cls = ClaimClass::InService;
+  // A finishing lane gives up its own cell for an independent copy of a
+  // staged reply (MemoryGovernor::returningLane).
+  bool finishingLane = false;
   uint64_t requestId = 0;                       // 0: the engine's own, a pool's growth, the host
   ClaimRank rank;
   // A Host claim's reach and timing follow macOS's pressure (takeRights),
@@ -149,6 +152,16 @@ struct Need final {
   friend bool operator==(const Need &, const Need &) = default;
 };
 
+// Beside a lane's allocation, the cache has to cover the whole projection.
+// Only the new lane's share must be freed now, before its first prefill.
+struct StartExchange final {
+  Need projected;
+  uint64_t prepayBytes = 0;  // already included in projected.bytes
+  enum class Reuse : uint8_t { None, RestoredPrompt, FullProjection };
+  Reuse pooled = Reuse::None;
+};
+
+enum class FreeMode : uint8_t { Normal, AllowHostExemption, ImmediateExchange };
 enum class FreeOutcome : uint8_t { Met, Pending, Short };
 struct FreeResult final {
   FreeOutcome outcome = FreeOutcome::Short;
@@ -236,6 +249,7 @@ struct TakeRights final {
   bool inUse = false;             // units other requests use
   CertainReuse certainReuse = CertainReuse::None;
   Reserves reserves = Reserves::None;
+  bool dropCold = false;         // an immediate start may give up unreferenced temporary history
   bool rebuiltPools = false;      // pool units that cost only their rebuild (PoolState::rebuildOnly)
   bool storeAboveFloor = false;   // the other pools' units above their floors
   bool passCommand = false;       // the command between passes its work supersedes
@@ -530,7 +544,7 @@ public:
   // Whether a claim waits; the bytes the host refused the claims that wait
   // or whose requests wait to retry.
   [[nodiscard]] bool claimWaiting() const noexcept;
-  [[nodiscard]] uint64_t hostRefusedWaitingBytes() const noexcept;
+  [[nodiscard]] uint64_t hostRefusedWaitingBytes(ClaimId except = {}) const noexcept;
   // The units the pools gave back since the engine started.
   [[nodiscard]] uint64_t poolReleases() const noexcept;
   // How free()'s takes kept to its counts since the engine started, which
@@ -566,10 +580,10 @@ public:
 
   // The rule: what is taken for a claim, what is there for one, what grows.
   // `pressure`: macOS's memory pressure; `kept`: the chains a walk for what
-  // is there keeps (VictimQuery::kept). `exempts`: a need the host refused
-  // that is short is met by the host exemption (hostExempt).
+  // is there keeps (VictimQuery::kept). A host refusal can be met by an
+  // exemption for work in service or by an immediate exchange for a start.
   [[nodiscard]] FreeResult free(ClaimId claim, const Need &need, uint64_t freeBytes, MemoryPressure pressure,
-                                bool exempts = false);
+                                FreeMode mode = FreeMode::Normal);
   [[nodiscard]] uint64_t available(const ClaimSpec &spec, const Need &need, uint64_t freeBytes,
                                    MemoryPressure pressure, const RestoredChains *kept = nullptr) const;
   // An allocation of the claim was granted, of KV pages (`kv`) or of its

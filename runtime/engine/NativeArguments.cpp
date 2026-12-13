@@ -143,8 +143,7 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       if (!format) throw UsageError("--kv-format requires " + kv::formatChoices());
       result.kvFormat = *format;
     } else if (option == "--state-format") {
-      result.stateFormat =
-          chooseFirst("fp32", "bf16") ? ops::GdnStateFormat::Float32 : ops::GdnStateFormat::BFloat16;
+      result.stateFormat = chooseFirst("fp32", "bf16") ? ops::GdnStateFormat::Float32 : ops::GdnStateFormat::BFloat16;
     } else if (option == "--cached-states") {
       result.exactCachedStates = !chooseFirst("int8", "exact");
     } else if (option == "--decode-share") {
@@ -172,7 +171,10 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     } else if (option == "--ple-memory") {
       result.pleMemory = parseStreamedSetting(option, value);
     } else if (option == "--ple-file-cache") {
-      result.pleFileCache = chooseFirst("on", "off");
+      using enum model::TableFileCache;
+      if (value != "on" && value != "off" && value != "auto")
+        throw UsageError("--ple-file-cache requires on, off or auto");
+      result.pleFileCache = value == "on" ? On : value == "auto" ? Auto : Off;
     } else if (option == "--expert-memory") {
       result.expertMemory = parseStreamedSetting(option, value);
     } else if (option == "--sparse-kv-memory") {
@@ -199,6 +201,10 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       result.verifyRows = chooseFirst("auto", "all") ? model::VerifyRows::Auto : model::VerifyRows::All;
     } else if (option == "--burst-edit") {
       result.burstEdit = chooseFirst("on", "off");
+    } else if (option == "--gpu-share") {
+      if (!parsePositive(value, result.gpuSharePercent) || result.gpuSharePercent < kLeastGpuSharePercent ||
+          result.gpuSharePercent > 100)
+        throw UsageError("--gpu-share requires a percent in [" + std::to_string(kLeastGpuSharePercent) + ", 100]");
     } else if (option == "--max-concurrent-requests") {
       if (!parsePositive(value, result.lanes) || result.lanes > model::ExecutionLimits::maximumBatchWidth)
         throw UsageError("--max-concurrent-requests requires an integer in [1, " +

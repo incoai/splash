@@ -13,8 +13,12 @@ namespace splash::test {
 modelMemoryFootprint(uint64_t targetWeightsBytes,
                      uint64_t draftWeightsBytes,
                      uint64_t visionWeightsBytes) {
-  return {targetWeightsBytes, draftWeightsBytes, visionWeightsBytes,
-          {350'224'384, 734'396'416, 160'669'696}, 0};
+  // Qwen3.8-27B's cached state: its cached cell's int8 codes and its window.
+  return {.targetWeightsBytes = targetWeightsBytes,
+          .draftWeightsBytes = draftWeightsBytes,
+          .visionWeightsBytes = visionWeightsBytes,
+          .runtime = {350'224'384, 734'396'416, 160'669'696},
+          .restoreStateBytes = 43'253'760 + 5'898'240};
 }
 
 [[nodiscard]] inline engine::ModelMemoryProfile

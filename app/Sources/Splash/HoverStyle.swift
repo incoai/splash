@@ -133,6 +133,8 @@ struct DisclosureRow: View {
     let title: String
     @Binding var open: Bool
     var detail: String?
+    var hint: String?
+    var count = 0
 
     var body: some View {
         Button {
@@ -149,6 +151,16 @@ struct DisclosureRow: View {
                     Text(detail).font(.callout).foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
                 }
                 Spacer()
+                if count > 0 {
+                    Text("\(count) modified")
+                        .font(.callout).monospacedDigit()
+                        .foregroundStyle(.tint)
+                        .contentTransition(.identity)
+                } else if !open, let hint {
+                    Text(hint)
+                        .font(.callout.weight(.regular)).foregroundStyle(.secondary)
+                        .lineLimit(1).transition(.identity)
+                }
             }
         }
         .buttonStyle(.hoverRow)

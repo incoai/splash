@@ -67,8 +67,9 @@ constexpr uint64_t kMaxHeaderBytes = 100'000'000, kMaxMetadataBytes = uint64_t{2
 constexpr size_t kMaxTensors = size_t{1} << 20;
 
 // Adds the tensors of a shard's header to tensors, whose count and the
-// checkpoint's metadataBytes are bounded, and sets where its data starts.
-void indexShard(WeightSource &file, TensorIndex &tensors, uint64_t &metadataBytes) {
+// checkpoint's metadataBytes are bounded, and sets where its data starts. Of
+// a header alone, its tensors' data lies past it.
+void indexShard(WeightSource &file, TensorIndex &tensors, uint64_t &metadataBytes, SourceContents contents) {
   if (file.bytes() < 8) throw WeightStoreError("truncated safetensors file");
   uint64_t headerBytes = 0;
   readWeightBytes(file.descriptor(), 0, {reinterpret_cast<uint8_t *>(&headerBytes), 8});
@@ -86,7 +87,9 @@ void indexShard(WeightSource &file, TensorIndex &tensors, uint64_t &metadataByte
       throw WeightStoreError("invalid tensor name");
     if ([key isEqualToString:@"__metadata__"]) continue;
     if (tensors.size() == kMaxTensors) throw WeightStoreError("source tensor metadata exceeds bounds");
-    SourceTensor tensor = tensorRecord(index[key], file, file.bytes() - file.dataOffset());
+    SourceTensor tensor = tensorRecord(index[key], file,
+                                       contents == SourceContents::Headers ? std::numeric_limits<uint64_t>::max()
+                                                                           : file.bytes() - file.dataOffset());
     if (tensor.bytes) ranges.emplace_back(tensor.offset, tensor.offset + tensor.bytes);
     const std::string name = [key UTF8String];
     if (!tensors.emplace(name, std::move(tensor)).second)
@@ -121,22 +124,26 @@ std::vector<std::filesystem::path> shardPaths(const std::filesystem::path &direc
 struct SafetensorsCheckpoint::Impl {
   std::vector<std::unique_ptr<WeightSource>> files;
   TensorIndex tensors;
+  SourceContents contents = SourceContents::Files;
 };
 
-SafetensorsCheckpoint::SafetensorsCheckpoint(const std::filesystem::path &directory)
+SafetensorsCheckpoint::SafetensorsCheckpoint(const std::filesystem::path &directory, SourceContents contents)
     : impl_(std::make_unique<Impl>()) {
+  impl_->contents = contents;
   @autoreleasepool {
     uint64_t metadataBytes = 0;
     for (const auto &path : shardPaths(directory)) {
       @autoreleasepool {
         auto file = std::make_unique<WeightSource>(path);
-        indexShard(*file, impl_->tensors, metadataBytes);
+        indexShard(*file, impl_->tensors, metadataBytes, contents);
         impl_->files.push_back(std::move(file));
       }
     }
   }
 }
 SafetensorsCheckpoint::~SafetensorsCheckpoint() = default;
+
+bool SafetensorsCheckpoint::holdsValues() const noexcept { return impl_->contents == SourceContents::Files; }
 
 const SourceTensor *SafetensorsCheckpoint::find(std::string_view name) const noexcept {
   const auto found = impl_->tensors.find(name);
