@@ -17,7 +17,8 @@ using splash::test::require;
 
 EngineMemoryPlan plan(uint64_t visionBytes = kGiB,
                       uint64_t stateStagingBytes = 0, uint64_t aneFfnBytes = 0,
-                      uint64_t streamedTableBytes = 0, uint64_t hostHeldBackBytes = 0) {
+                      uint64_t streamedTableBytes = 0, uint64_t hostHeldBackBytes = 0,
+                      bool tableOutsideMetal = false) {
   DeviceCapabilities device;
   device.deviceName = "test";
   device.appleGpuFamily = 9;
@@ -35,6 +36,7 @@ EngineMemoryPlan plan(uint64_t visionBytes = kGiB,
   model.footprint.aneFfnBytes = aneFfnBytes;
   model.footprint.streamedTableBytes = streamedTableBytes;
   model.footprint.hostHeldBackBytes = hostHeldBackBytes;
+  model.footprint.tableOutsideMetal = tableOutsideMetal;
   return test::requireMemoryPlan(device, model);
 }
 
@@ -249,6 +251,24 @@ void testStreamedTableHasItsOwnBound() {
           "a Metal peak that leaves the streamed table no room was accepted");
 }
 
+// A streamed table the plan priced outside the Metal budget (the host rule
+// keeps it) takes no part of the hard budget at audit either: a Metal peak
+// the plan's hard budget holds passes beside the whole table.
+void testStreamedTableOutsideMetalTakesNoHardBudget() {
+  const uint64_t table = 2 * kGiB;
+  const auto memoryPlan = plan(kGiB, 0, 0, table, 0, true);
+  const auto &budget = memoryPlan.breakdown();
+  require(budget.tableOutsideMetal, "the plan did not price the table outside Metal");
+  ActualMemoryReport actual = report(memoryPlan);
+  actual.streamedTableBytes = table;
+  actual.devicePeakAllocatedBytes = budget.hardBudgetBytes - table + 1;
+  actual.backendPeakAllocatedBytes = actual.devicePeakAllocatedBytes;
+  const auto audit = auditActualMemory(memoryPlan, actual);
+  require(audit.valid &&
+              audit.actualHeadroomBytes == budget.hardBudgetBytes - actual.devicePeakAllocatedBytes,
+          "a table priced outside Metal was charged against the hard budget at audit");
+}
+
 // A spill-capable target's readers of spilled KV, the hot block cache and a
 // prefill's history staging, are KV memory the plan bounds: each by its own
 // plan, together within the dynamic budget.
@@ -375,6 +395,7 @@ int main() {
     testStateStagingHasItsOwnBound();
     testNeuralEngineSplitHasItsOwnBound();
     testStreamedTableHasItsOwnBound();
+    testStreamedTableOutsideMetalTakesNoHardBudget();
     testSpilledKvReadersHaveTheirBounds();
     testFixedCategoryAndPeakFailures();
     testDevicePeakDeviationExcludesReserves();

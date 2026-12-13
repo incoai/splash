@@ -24,6 +24,7 @@ constexpr auto kMemoryReleasePoll = std::chrono::milliseconds(100);
 RuntimeBootstrapReport reportForPlan(const EngineMemoryPlan &plan) {
   RuntimeBootstrapReport report;
   report.budgetDescription = plan.breakdown().describe();
+  report.untrackedReserveBytes = plan.breakdown().untrackedReserveBytes;
   return report;
 }
 
@@ -37,6 +38,7 @@ reportForResourceFailure(const RuntimeResourcesError &error) {
   report.shortfall = error.shortfall();
   report.commandFailed = error.commandFailed();
   report.commandOutOfMemory = error.commandOutOfMemory();
+  report.untrackedReserveBytes = error.untrackedReserveBytes();
   return report;
 }
 

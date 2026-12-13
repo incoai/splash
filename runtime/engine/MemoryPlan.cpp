@@ -132,6 +132,8 @@ void writeBudget(json::Writer &w, const EngineMemoryBreakdown &budget) {
         .field("shared_decode_bytes", budget.sharedDecodeBytes)
         .field("pipeline_reserve_bytes", budget.pipelineReserveBytes)
         .field("runtime_overhead_reserve_bytes", budget.runtimeOverheadReserveBytes)
+        .field("untracked_reserve_bytes", budget.untrackedReserveBytes)
+        .field("table_outside_metal", budget.tableOutsideMetal)
         .field("streamed_table_bytes", budget.streamedTableBytes)
         .field("ane_ffn_bytes", budget.aneFfnBytes)
         .field("state_staging_bytes", budget.stateStagingBytes)

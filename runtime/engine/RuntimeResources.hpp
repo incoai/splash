@@ -252,10 +252,11 @@ public:
                         RuntimeResourceFailure failure =
                             RuntimeResourceFailure::Other,
                         std::optional<protocol::StartShortfall> shortfall =
-                            std::nullopt);
+                            std::nullopt,
+                        uint64_t untrackedReserveBytes = 0);
   // A step whose Metal command failed, with whether for want of GPU memory.
   RuntimeResourcesError(RuntimeResourceStage stage, const metal::MetalBackendError &error,
-                        std::string budgetDescription = {});
+                        std::string budgetDescription = {}, uint64_t untrackedReserveBytes = 0);
 
   [[nodiscard]] RuntimeResourceStage stage() const noexcept { return stage_; }
   [[nodiscard]] RuntimeResourceFailure failure() const noexcept {
@@ -277,12 +278,18 @@ public:
   // (metal::MetalBackendError::outOfMemory).
   [[nodiscard]] bool commandFailed() const noexcept { return commandFailed_; }
   [[nodiscard]] bool commandOutOfMemory() const noexcept { return commandOutOfMemory_; }
+  // The untracked reserve the failed start measured (0 before it measured
+  // one): a retry in the same process keeps it (see
+  // RuntimeResourcesConfig::relaunchUntrackedReserveBytes) rather than
+  // measuring a host heap the failed attempt left behind.
+  [[nodiscard]] uint64_t untrackedReserveBytes() const noexcept { return untrackedReserveBytes_; }
 
 private:
   RuntimeResourceStage stage_;
   RuntimeResourceFailure failure_;
   std::string budgetDescription_;
   std::optional<protocol::StartShortfall> shortfall_;
+  uint64_t untrackedReserveBytes_ = 0;
   bool commandFailed_ = false;
   bool commandOutOfMemory_ = false;
 };

@@ -1368,6 +1368,47 @@ void testARelaunchKeepsTheLanesNote(const char *metallibPath) {
           "a relaunch of eight lanes did not carry four lanes' context");
 }
 
+// --max-concurrent-requests auto starts from the most lanes and keeps the
+// widest whose plan holds the context, never below the default's width: at a
+// budget a byte short of four lanes' minimum the start refuses, as it would
+// without auto, rather than narrowing below the default to fit its stores;
+// asked for the whole window for every lane at once, where no width holds
+// it, it keeps the default's width and serves what its plan holds.
+void testAutomaticLanes(const char *metallibPath) {
+  const test::TemporaryDirectory root("splash-lanes-auto");
+  RuntimeResourcesConfig config = loadableConfig(metallibPath, root.path(), "lanes-auto");
+  config.lanes = 8;
+  config.lanesAutomatic = true;
+  const auto start = [&](uint32_t asked) {
+    std::unique_ptr<RuntimeResources> resources;
+    static_cast<void>(test::capturedStderr([&] { resources = RuntimeResources::create(config, asked); }));
+    return std::pair(resources->memoryPlan().maximumContextTokens(), resources->memoryPlan().breakdown());
+  };
+  const EngineMemoryBreakdown roomy = start(0).second;
+  require(roomy.maximumBatchWidth == 8 && roomy.lanesAutomatic,
+          "automatic lanes did not keep the widest width its plan holds");
+  // Later starts keep the reserve the first measured.
+  config.relaunchUntrackedReserveBytes = roomy.untrackedReserveBytes;
+  RuntimeResourcesConfig four = config;
+  four.lanes = model::ExecutionLimits::defaultLanes;
+  four.lanesAutomatic = false;
+  four.maximumMemoryBytes = 0;
+  const EngineMemoryBreakdown fourBreakdown = [&] {
+    std::unique_ptr<RuntimeResources> resources;
+    static_cast<void>(test::capturedStderr([&] { resources = RuntimeResources::create(four, 0); }));
+    return resources->memoryPlan().breakdown();
+  }();
+  config.maximumMemoryBytes = fourBreakdown.minimumRequiredBytes - 1;
+  require(test::rejects([&] { static_cast<void>(start(0)); }),
+          "automatic lanes narrowed below the default width to fit a budget four lanes cannot hold");
+  config.maximumMemoryBytes = fourBreakdown.minimumRequiredBytes + 64 * kMiB;
+  const uint32_t window = config.model.capabilities.maximumContextTokens;
+  const auto [servedContext, fallback] = start(window);
+  require(fallback.maximumBatchWidth == model::ExecutionLimits::defaultLanes && fallback.lanesAutomatic &&
+              fallback.lanesAutoContextTokens == 0 && servedContext < window,
+          "automatic lanes did not keep the default width where no width holds the asked context");
+}
+
 // A verify's kernels follow its lanes' history, which the decode warmups'
 // is short of: past 7.2K tokens Apple10's INT8 attention scores INT8 queries
 // (attention_q8q_split; no Apple9 GPU does). They follow its step's lane cap
@@ -2818,6 +2859,7 @@ int main(int argc, char **argv) {
       testAPreparedWidthCreatesNothingWhileServing(argv[1]);
       testANarrowCausalDraftServes(argv[1]);
       testARelaunchKeepsTheLanesNote(argv[1]);
+      testAutomaticLanes(argv[1]);
       testSpilledRuntimeBoundary(argv[1]);
       testThePlanCountsTheSpilledKvReadersTables(argv[1]);
       {

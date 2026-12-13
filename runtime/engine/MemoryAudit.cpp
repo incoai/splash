@@ -100,8 +100,10 @@ MemoryAuditResult auditActualMemory(const EngineMemoryPlan &plan,
     }
   }
   // The streamed table's row cache is host memory: bounded by its plan like
-  // the categories, but outside Metal's footprint, beside which it takes its
-  // part of the hard budget.
+  // the categories, but outside Metal's footprint. Where the plan priced it
+  // outside the Metal budget (the host rule keeps it), it takes no part of
+  // the hard budget here; where the plan charged it among the fixed runtime,
+  // it takes its part beside Metal's footprint.
   if (actual.streamedTableBytes > budget.streamedTableBytes) {
     std::ostringstream message;
     message << "streamed table actual bytes " << actual.streamedTableBytes
@@ -109,8 +111,10 @@ MemoryAuditResult auditActualMemory(const EngineMemoryPlan &plan,
     return fail(MemoryAuditError::CategoryExceedsPlan, message.str(), actual);
   }
   const uint64_t metalBudget =
-      budget.hardBudgetBytes -
-      std::min(budget.hardBudgetBytes, actual.streamedTableBytes);
+      budget.tableOutsideMetal
+          ? budget.hardBudgetBytes
+          : budget.hardBudgetBytes -
+                std::min(budget.hardBudgetBytes, actual.streamedTableBytes);
   uint64_t dynamic = 0;
   for (const uint64_t bytes : {actual.stateAllocatedBytes, actual.kvAllocatedBytes, actual.spilledKvHotBytes,
                                actual.spilledKvStagingBytes, actual.spilledKvTableBytes})

@@ -637,15 +637,18 @@ RuntimeResourcesError::RuntimeResourcesError(RuntimeResourceStage stage,
                                              std::string message,
                                              std::string budgetDescription,
                                              RuntimeResourceFailure failure,
-                                             std::optional<protocol::StartShortfall> shortfall)
+                                             std::optional<protocol::StartShortfall> shortfall,
+                                             uint64_t untrackedReserveBytes)
     : std::runtime_error(std::move(message)), stage_(stage), failure_(failure),
       budgetDescription_(std::move(budgetDescription)),
-      shortfall_(std::move(shortfall)) {}
+      shortfall_(std::move(shortfall)), untrackedReserveBytes_(untrackedReserveBytes) {}
 
 RuntimeResourcesError::RuntimeResourcesError(RuntimeResourceStage stage,
                                              const metal::MetalBackendError &error,
-                                             std::string budgetDescription)
-    : RuntimeResourcesError(stage, error.what(), std::move(budgetDescription)) {
+                                             std::string budgetDescription,
+                                             uint64_t untrackedReserveBytes)
+    : RuntimeResourcesError(stage, error.what(), std::move(budgetDescription),
+                            RuntimeResourceFailure::Other, std::nullopt, untrackedReserveBytes) {
   commandFailed_ = true;
   commandOutOfMemory_ = error.outOfMemory();
 }
@@ -994,13 +997,17 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                                                  config.weights, config.expertWeights);
     planArenas(plannedTarget);
     // --max-concurrent-requests auto asks for the most lanes: a store plan
-    // that cannot hold the widest gives way to the next, before the weights
-    // load and size their stores.
-    if (config.lanesAutomatic)
-      while (lanes > 1 && !sizingPlan(stateStagingBytes).plan) {
+    // that cannot hold the widest gives way to the next, never below the
+    // default's width, before the weights load and size their stores; a plan
+    // that cannot hold the default's refuses the start below, as it would
+    // without auto.
+    if (config.lanesAutomatic) {
+      const uint32_t floorLanes = std::min(model::ExecutionLimits::defaultLanes, lanes);
+      while (lanes > floorLanes && !sizingPlan(stateStagingBytes).plan) {
         --lanes;
         planArenas(plannedTarget);
       }
+    }
     // Refuse a model that cannot fit before loading its weights: beside them
     // the plan needs at least their arenas, the runtime reserves, one lane's
     // state, the KV runway, the streamed stores at their smallest or at the
@@ -1310,14 +1317,17 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
       if (planResult.status.code != BudgetErrorCode::KvPoolDoesNotFit)
         throw RuntimeResourcesError(RuntimeResourceStage::MemoryPlanning,
                                     planResult.status.message,
-                                    planResult.status.describe());
+                                    planResult.status.describe(),
+                                    RuntimeResourceFailure::Other, std::nullopt,
+                                    breakdown.untrackedReserveBytes);
       throw RuntimeResourcesError(
           RuntimeResourceStage::MemoryPlanning, planResult.status.message,
           planResult.status.describe(), RuntimeResourceFailure::EngineCapacity,
           protocol::StartShortfall{
               .bound = memoryBound(breakdown.configuredMemoryLimitBytes, breakdown.hardBudgetBytes),
               .requiredBytes = breakdown.minimumRequiredBytes,
-              .budgetBytes = breakdown.hardBudgetBytes});
+              .budgetBytes = breakdown.hardBudgetBytes},
+          breakdown.untrackedReserveBytes);
     }
     return std::move(*planResult.plan);
   };
@@ -1332,7 +1342,9 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     cacheIdentity.cachedStates = !states.target.layers ? "none" : states.target.cachedCodes ? "int8" : "exact";
     cacheIdentity.activations = operators.linear().int8Activations();
   } catch (const std::exception &error) {
-    throw RuntimeResourcesError(RuntimeResourceStage::ModelLoading, error.what(), memoryPlan.breakdown().describe());
+    throw RuntimeResourcesError(RuntimeResourceStage::ModelLoading, error.what(), memoryPlan.breakdown().describe(),
+                                RuntimeResourceFailure::Other, std::nullopt,
+                                memoryPlan.breakdown().untrackedReserveBytes);
   }
 
   try {
@@ -1578,16 +1590,20 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     throw RuntimeResourcesError(RuntimeResourceStage::StorageAllocation,
                                 error.what(),
                                 memoryPlan.breakdown().describe(),
-                                resourceAllocationFailure(error.failure()));
+                                resourceAllocationFailure(error.failure()), std::nullopt,
+                                memoryPlan.breakdown().untrackedReserveBytes);
   } catch (const metal::MetalBackendError &error) {
     // A command before any warmup: the Neural Engine split's setup and
     // calibration.
     throw RuntimeResourcesError(RuntimeResourceStage::StorageAllocation, error,
-                                memoryPlan.breakdown().describe());
+                                memoryPlan.breakdown().describe(),
+                                memoryPlan.breakdown().untrackedReserveBytes);
   } catch (const std::exception &error) {
     throw RuntimeResourcesError(RuntimeResourceStage::StorageAllocation,
                                 error.what(),
-                                memoryPlan.breakdown().describe());
+                                memoryPlan.breakdown().describe(),
+                                RuntimeResourceFailure::Other, std::nullopt,
+                                memoryPlan.breakdown().untrackedReserveBytes);
   }
 }
 

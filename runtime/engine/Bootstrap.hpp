@@ -53,6 +53,10 @@ struct RuntimeBootstrapReport {
     // memory (metal::MetalBackendError::outOfMemory).
     bool commandFailed = false;
     bool commandOutOfMemory = false;
+    // The untracked reserve the failed start measured (0 before it measured
+    // one): a retry in the same process keeps it rather than measuring a
+    // host heap the failed attempt left behind.
+    uint64_t untrackedReserveBytes = 0;
 
     [[nodiscard]] std::string describe() const;
 };
