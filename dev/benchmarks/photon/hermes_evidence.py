@@ -1,11 +1,14 @@
 """Extract unchanged source spans for a cold Hermes prompt."""
+
 import math
 import re
 from collections import Counter
 from dataclasses import dataclass
 
 WORDS = re.compile(r"[A-Za-z_][A-Za-z_0-9]{1,}")
-COMMON = frozenset("the a an is it of to and in for on this that with be from add return keep".split())
+COMMON = frozenset(
+    "the a an is it of to and in for on this that with be from add return keep".split()
+)
 
 
 @dataclass(frozen=True)
@@ -19,15 +22,19 @@ class Span:
 
 
 def terms(text):
-    return Counter(word.lower() for word in WORDS.findall(text) if word.lower() not in COMMON)
+    return Counter(
+        word.lower() for word in WORDS.findall(text) if word.lower() not in COMMON
+    )
 
 
 def source_spans(files, lines=48):
     spans = []
     for path, text in sorted(files.items()):
         contents = text.splitlines()
-        spans.extend(Span(path, i + 1, "\n".join(contents[i:i + lines]))
-                     for i in range(0, len(contents), lines))
+        spans.extend(
+            Span(path, i + 1, "\n".join(contents[i : i + lines]))
+            for i in range(0, len(contents), lines)
+        )
     return spans
 
 
@@ -35,10 +42,15 @@ def select(query, spans, max_tokens, count_tokens):
     """Fit rank-ordered exact spans under an enforced token cap."""
     query_terms = terms(query)
     documents = [terms(f"{span.path} {span.text}") for span in spans]
-    frequency = Counter(word for document in documents for word in query_terms if word in document)
+    frequency = Counter(
+        word for document in documents for word in query_terms if word in document
+    )
     relevance = [
-        sum((1 + math.log(len(spans) / frequency[word])) * min(hit, 3)
-            for word in query_terms if (hit := document.get(word)))
+        sum(
+            (1 + math.log(len(spans) / frequency[word])) * min(hit, 3)
+            for word in query_terms
+            if (hit := document.get(word))
+        )
         for document in documents
     ]
     selected = []

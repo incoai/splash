@@ -1,4 +1,5 @@
 """Only for the immutable two-module server fixture. Never read a model-supplied path."""
+
 import ast
 import json
 
@@ -25,7 +26,7 @@ def absolute(fragment, allowed, before="", after=""):
         if pos >= 0 and fragment.startswith(prefix, pos):
             changes.append((pos + 5, "server." if node.module else "server"))
     for pos, replacement in sorted(changes, reverse=True):
-        fragment = fragment[:pos] + replacement + fragment[pos+1:]
+        fragment = fragment[:pos] + replacement + fragment[pos + 1 :]
     return fragment
 
 
@@ -51,11 +52,18 @@ def repair(turn, files):
             return
         if "path" not in e:
             hits = [p for p, body in files.items() if e["old"] in body]
-            if len(hits) != 1 or files[hits[0]].find(e["old"], files[hits[0]].find(e["old"])+1) >= 0:
+            if (
+                len(hits) != 1
+                or files[hits[0]].find(e["old"], files[hits[0]].find(e["old"]) + 1) >= 0
+            ):
                 return
             e["path"] = hits[0]
             paths += 1
-        if not isinstance(e["path"], str) or e["path"] not in files or not isinstance(e.get("new"), str):
+        if (
+            not isinstance(e["path"], str)
+            or e["path"] not in files
+            or not isinstance(e.get("new"), str)
+        ):
             return
         body = current[e["path"]]
         if body.count(e["old"]) != 1:
@@ -99,7 +107,13 @@ def assertion_feedback(text):
     pos = text.find("AssertionError:")
     if pos < 0:
         return text[:470] + "\n[excerpt shortened]\n" + text[-190:]
-    return text[:100] + "\n[...]\n" + text[max(100, pos-90):pos+320] + "\n[...]\n" + text[-120:]
+    return (
+        text[:100]
+        + "\n[...]\n"
+        + text[max(100, pos - 90) : pos + 320]
+        + "\n[...]\n"
+        + text[-120:]
+    )
 
 
 def recovery_choice(tail, choice):
@@ -109,7 +123,10 @@ def recovery_choice(tail, choice):
         data = json.loads(tail[-1]["content"])
     except (KeyError, TypeError, ValueError):
         return choice
-    if isinstance(data, dict) and data.get("recovery") and (
-            data.get("smoke_pass") is False or data.get("own_tests_pass") is False):
+    if (
+        isinstance(data, dict)
+        and data.get("recovery")
+        and (data.get("smoke_pass") is False or data.get("own_tests_pass") is False)
+    ):
         return {"type": "function", "function": {"name": "apply_and_test"}}
     return choice

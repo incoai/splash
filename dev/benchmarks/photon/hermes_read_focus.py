@@ -1,19 +1,32 @@
 """Select bounded, verbatim code ranges from a read already present in full."""
+
 import re
 
 
 def focus(path, body, task):
     if len(body) <= 3200:
         return path + "\n" + body
-    terms = set(re.findall(r"[a-zA-Z_]\w{4,}", task.partition("\nRepository files:")[0]))
+    terms = set(
+        re.findall(r"[a-zA-Z_]\w{4,}", task.partition("\nRepository files:")[0])
+    )
     lines = body.splitlines(keepends=True)
-    matches = [(len(set(re.findall(r"[a-zA-Z_]\w+", line)) & terms), i)
-               for i, line in enumerate(lines)]
+    matches = [
+        (len(set(re.findall(r"[a-zA-Z_]\w+", line)) & terms), i)
+        for i, line in enumerate(lines)
+    ]
     candidates = sorted(((-score, i) for score, i in matches if score))
     keep = set()
     size = 0
     for _, center in candidates[:12]:
-        for i in (center, center+1, center-1, center+2, center-2, center+3, center+4):
+        for i in (
+            center,
+            center + 1,
+            center - 1,
+            center + 2,
+            center - 2,
+            center + 3,
+            center + 4,
+        ):
             if i < 0 or i >= len(lines) or i in keep or size + len(lines[i]) > 2400:
                 continue
             keep.add(i)

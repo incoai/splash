@@ -15,7 +15,11 @@ class RecoveryTests(unittest.TestCase):
         return self.head + exchange("apply_and_test", self.patch, json.dumps(kw))
 
     def test_only_visible_failure(self):
-        for kw in (dict(smoke_pass=False), dict(own_tests_pass=False), dict(patch_error="bad")):
+        for kw in (
+            dict(smoke_pass=False),
+            dict(own_tests_pass=False),
+            dict(patch_error="bad"),
+        ):
             m = self.history(**kw)
             out, choice, i = recover(m, m, self.files, "required")
             self.assertEqual((choice, i), ("required", 3))
@@ -33,8 +37,13 @@ class RecoveryTests(unittest.TestCase):
         m = self.history(own_tests_pass=False)
         out = recover(m, m, self.files, "required")[0]
         later = m + exchange("read", {}, "raw")
-        self.assertEqual(recover(later, later[:-1]+[{}], self.files, "required")[0], out + later[-2:])
+        self.assertEqual(
+            recover(later, later[:-1] + [{}], self.files, "required")[0],
+            out + later[-2:],
+        )
 
     def test_scope(self):
         for old, path in (("hello", "../a"), ("l", "a"), ("", "a")):
-            self.assertFalse(source_context(self.files, {"edits": [dict(old=old, path=path)]}))
+            self.assertFalse(
+                source_context(self.files, {"edits": [dict(old=old, path=path)]})
+            )

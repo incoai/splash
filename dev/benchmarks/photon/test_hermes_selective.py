@@ -7,21 +7,41 @@ from hermes_selective import Guard, compact, excerpt
 
 def exchange(name, args, content):
     fn = {"name": name, "arguments": json.dumps(args)}
-    return [{"role": "assistant", "tool_calls": [{"id": "x", "function": fn}]},
-            {"role": "tool", "tool_call_id": "x", "content": content}]
+    return [
+        {"role": "assistant", "tool_calls": [{"id": "x", "function": fn}]},
+        {"role": "tool", "tool_call_id": "x", "content": content},
+    ]
 
 
 class SelectiveTests(unittest.TestCase):
     def setUp(self):
         self.a, self.b = "A" * 3400, "B" * 3000
-        self.head = [{"role": "system"}, {"role": "user", "content":
-                     f"## first\n{self.a}\n\n## second\n{self.b}\n\nTask: fix"}]
-        self.patch = exchange("apply_and_test", {"tests": "x"}, json.dumps({
-            "patch_error": None, "own_tests_pass": False, "smoke_pass": True,
-            "own_tests_detail": "assertion " + self.a + " FAILED"}))
+        self.head = [
+            {"role": "system"},
+            {
+                "role": "user",
+                "content": f"## first\n{self.a}\n\n## second\n{self.b}\n\nTask: fix",
+            },
+        ]
+        self.patch = exchange(
+            "apply_and_test",
+            {"tests": "x"},
+            json.dumps(
+                {
+                    "patch_error": None,
+                    "own_tests_pass": False,
+                    "smoke_pass": True,
+                    "own_tests_detail": "assertion " + self.a + " FAILED",
+                }
+            ),
+        )
 
     def test_read_both_exact_and_unchanged_history(self):
-        read = exchange("read", {"paths": ["first", "second"]}, f"first\n{self.a}\n\nsecond\n{self.b}")
+        read = exchange(
+            "read",
+            {"paths": ["first", "second"]},
+            f"first\n{self.a}\n\nsecond\n{self.b}",
+        )
         result, saved, _ = compact(self.head + read)
         self.assertGreater(saved, 6000)
         self.assertEqual(result[:3], self.head + read[:1])
@@ -46,7 +66,9 @@ class SelectiveTests(unittest.TestCase):
         self.assertIsNone(excerpt(None))
 
     def test_detect_nonadjacent_repetition(self):
-        result, _, n = compact(self.head + self.patch + exchange("search", {}, "hit") + self.patch)
+        result, _, n = compact(
+            self.head + self.patch + exchange("search", {}, "hit") + self.patch
+        )
         self.assertEqual(n, 1)
         self.assertIn("recovery", json.loads(result[-1]["content"]))
 
@@ -55,9 +77,13 @@ class SelectiveTests(unittest.TestCase):
         grader.grade.return_value = {"trusted_pass": True, "generated_tests_pass": True}
         guard = Guard(grader)
         for _ in range(2):
-            guard.grade({}, '{}')
+            guard.grade({}, "{}")
         grader.grade.return_value = {"trusted_pass": False}
-        for raw in ['{"tests":"x","edits":[]}', '{"edits":[], "tests":"x"}', '{"tests":"y"}']:
+        for raw in [
+            '{"tests":"x","edits":[]}',
+            '{"edits":[], "tests":"x"}',
+            '{"tests":"y"}',
+        ]:
             guard.grade({}, raw)
         self.assertEqual(guard.skips, 1)
         self.assertEqual(grader.grade.call_count, 4)
@@ -65,7 +91,12 @@ class SelectiveTests(unittest.TestCase):
 
     def test_focus_retains_anchor_and_does_not_invent_matches(self):
         from hermes_read_focus import focus
-        text = "other = 1\n"*500 + "def target_name():\n    return 12\n" + "other = 2\n"*600
+
+        text = (
+            "other = 1\n" * 500
+            + "def target_name():\n    return 12\n"
+            + "other = 2\n" * 600
+        )
         focused = focus("a", text, "fix target_name")
         self.assertLess(len(focused), 3000)
         self.assertIn("def target_name():\n    return 12", focused)
@@ -73,13 +104,22 @@ class SelectiveTests(unittest.TestCase):
 
     def test_discovery_resets_after_edit(self):
         from hermes_read_focus import repeated_discovery
+
         search = exchange("search", {"query": "x"}, "hit")
         self.assertTrue(repeated_discovery(self.head + search * 4))
-        self.assertFalse(repeated_discovery(self.head + search * 4 + self.patch + search))
+        self.assertFalse(
+            repeated_discovery(self.head + search * 4 + self.patch + search)
+        )
 
     def test_focused_retry_preserves_first_excerpt(self):
         body = "def find_anchor():\n    return 1\n" + "pass\n" * 2000
-        head = [self.head[0], {"role": "user", "content": "## module\n" + body + "\n\nTask: fix find_anchor"}]
+        head = [
+            self.head[0],
+            {
+                "role": "user",
+                "content": "## module\n" + body + "\n\nTask: fix find_anchor",
+            },
+        ]
         read = exchange("read", {"paths": ["module"]}, "module\n" + body)
         first, saved, _ = compact(head + read, focused=True)
         self.assertGreater(saved, 8000)
@@ -108,13 +148,24 @@ class ReplayTests(unittest.TestCase):
             replay.count = lambda s: 9000 if s.startswith("###") else 4
             prompt = guide("update modules", "assert check()")
             suffix = "\nRepository files: a, b\nAllowed edits: a, b"
-            history = [{"role": "system"}, {"role": "user", "content":
-                       "snapshot\n\nTask: " + prompt + suffix}]
-            with patch("hermes_selective.cold_history", return_value={"a": "old"}) as cold, \
-                    patch("hermes_selective.select", return_value="selection") as select, \
-                    patch("hermes_selective.scoped_tools", return_value=[]):
-                for turns in (history, history + exchange("search", {"query": "a"}, "hit")):
-                    replay.complete("private", {}, "local", turns, 1, [], False, "required")
+            history = [
+                {"role": "system"},
+                {"role": "user", "content": "snapshot\n\nTask: " + prompt + suffix},
+            ]
+            with (
+                patch(
+                    "hermes_selective.cold_history", return_value={"a": "old"}
+                ) as cold,
+                patch("hermes_selective.select", return_value="selection") as select,
+                patch("hermes_selective.scoped_tools", return_value=[]),
+            ):
+                for turns in (
+                    history,
+                    history + exchange("search", {"query": "a"}, "hit"),
+                ):
+                    replay.complete(
+                        "private", {}, "local", turns, 1, [], False, "required"
+                    )
             self.assertEqual(select.call_args.args[0], "update modules" + suffix)
             self.assertEqual(cold.call_count, 1)
             first = send.call_args_list[0].args[3]
@@ -127,6 +178,7 @@ class ReplayTests(unittest.TestCase):
         from tempfile import TemporaryDirectory
 
         from multifile_report import paired
+
         with TemporaryDirectory() as tmp:
             for name in ("1-hermes", "2-guided", "2-focused"):
                 (Path(tmp) / (name + ".json")).touch()

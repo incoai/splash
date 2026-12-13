@@ -1,11 +1,22 @@
 """Inject a pinned repository archive for the full vs selected evidence pilot."""
+
 import json
 
 from hermes_evidence import source_spans
 
 
 class Replay:
-    def __init__(self, archive, budget, endpoint, key, complete, reliable=False, scoped=False, adaptive=False):
+    def __init__(
+        self,
+        archive,
+        budget,
+        endpoint,
+        key,
+        complete,
+        reliable=False,
+        scoped=False,
+        adaptive=False,
+    ):
         self.adaptive = adaptive
         self.scoped = scoped
         self.reliable = reliable
@@ -19,4 +30,6 @@ class Replay:
         self.measurements = []
 
     def count(self, text):
-        raise NotImplementedError("Bind replay.count to the target tokenizer before use")
+        raise NotImplementedError(
+            "Bind replay.count to the target tokenizer before use"
+        )

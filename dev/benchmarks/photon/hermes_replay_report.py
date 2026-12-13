@@ -1,4 +1,5 @@
 """Summarize paired replay receipts without exposing prompts or generated code."""
+
 import argparse
 import hashlib
 import json
@@ -22,7 +23,10 @@ def summarize(waves):
             if not (t["done"] and t["finish"] == "tool_calls" and len(calls) == 1):
                 errors += 1
             elif result is None:
-                errors += not (calls[0]["function"]["name"] == "finish" and row["status"] == "finished")
+                errors += not (
+                    calls[0]["function"]["name"] == "finish"
+                    and row["status"] == "finished"
+                )
             elif result.startswith("Tool error:"):
                 errors += 1
             elif calls[0]["function"]["name"] == "apply_and_test":
@@ -35,34 +39,67 @@ def summarize(waves):
                 warm.append(t["ttft_s"])
             if not i:
                 first.append(t["finished_at_s"])
-    return dict(tasks=len(rows), clean=clean, wall_s=wall, clean_per_min=60*clean/wall,
-                valid=turns-errors, turns=turns, truncated=truncated, patches=patches,
-                rejected=rejected, warm_samples=len(warm),
-                warm_p95_s=sorted(warm)[math.ceil(.95*len(warm))-1] if warm else None,
-                median_first_turn_s=statistics.median(first) if first else None,
-                failed=[r["task"] for r in rows if r["status"] != "finished" or not r["heldback"]["pass"]])
+    return dict(
+        tasks=len(rows),
+        clean=clean,
+        wall_s=wall,
+        clean_per_min=60 * clean / wall,
+        valid=turns - errors,
+        turns=turns,
+        truncated=truncated,
+        patches=patches,
+        rejected=rejected,
+        warm_samples=len(warm),
+        warm_p95_s=sorted(warm)[math.ceil(0.95 * len(warm)) - 1] if warm else None,
+        median_first_turn_s=statistics.median(first) if first else None,
+        failed=[
+            r["task"]
+            for r in rows
+            if r["status"] != "finished" or not r["heldback"]["pass"]
+        ],
+    )
 
 
 def report(folder, first=None):
     names = ("selected", "reliable", "reliable", "selected")
     if first is not None:
+
         def digest(path):
             return hashlib.sha256((path / "archive.json").read_bytes()).digest()
 
         if digest(first) != digest(folder) or (folder / "1-selected.json").exists():
-            raise ValueError("Resume requires identical archives and a missing first wave")
+            raise ValueError(
+                "Resume requires identical archives and a missing first wave"
+            )
     waves = []
     for i, name in enumerate(names, 1):
         root = first if first is not None and i == 1 else folder
         wave = json.loads((root / f"{i}-{name}.json").read_text())
-        if wave["score"]["tasks"] != len(wave["rows"]) or len(wave["rows"]) not in (4, 8):
+        if wave["score"]["tasks"] != len(wave["rows"]) or len(wave["rows"]) not in (
+            4,
+            8,
+        ):
             raise ValueError("Expected a complete four- or eight-task replay")
         waves.append(wave)
-    if len({(w["source_revision"], w["suite"], w["arm"],
-             tuple(r["task"] for r in w["rows"])) for w in waves}) != 1:
+    if (
+        len(
+            {
+                (
+                    w["source_revision"],
+                    w["suite"],
+                    w["arm"],
+                    tuple(r["task"] for r in w["rows"]),
+                )
+                for w in waves
+            }
+        )
+        != 1
+    ):
         raise ValueError("Unmatched task sets or source revisions")
-    return {arm: summarize([w for name, w in zip(names, waves) if name == arm])
-            for arm in dict.fromkeys(names)}
+    return {
+        arm: summarize([w for name, w in zip(names, waves) if name == arm])
+        for arm in dict.fromkeys(names)
+    }
 
 
 if __name__ == "__main__":
