@@ -420,7 +420,11 @@ When the idle release passes without a request, the memory control between
 commands has the engine release the images' memory (`Engine::releaseIdleWeights`,
 `WeightResidency`, `WeightImages::release`): their buffers are freed, the
 weights' views stay the same handles, and a command that binds released memory
-fails (`MetalBackend::releaseMemory`). While it then holds no request, the
+fails (`MetalBackend::releaseMemory`). The runtime's step scratch goes with
+them (`model::StepScratch`): the prefill and decode arenas and a target's own
+scratch, which hold nothing between requests but what their owners wrote
+before any step ran, 1,571 of the 1,818 MiB an idle Qwen4-35B-A3B kept at four
+lanes and a 256K context. While it then holds no request, the
 engine gives back its prefix cache as well, written to the SSD cache first
 where that cache takes the writes ([memory rules](#memory-rules)). The next
 request waits while the same
@@ -445,6 +449,10 @@ staging in one part, which fits as the images do, since they were live when it
 was released. Its elastic chunks stay released, and the control pass takes them
 back as it does any chunk given back. A refused image, or one the driver or its
 writer cannot allocate, stays released, and the images before it stay. The
+step scratch comes back after the store, in one part: Metal allocates each of
+its buffers zeroed and its owner writes again what it wrote at construction
+(the RoPE frequencies, the counters and rows that steps leave zero), so the
+next request finds what a start's first request does. The
 requests wait for memory as a start refused memory does, each on its own clock,
 counted in `admission.waiting_memory`: the image is tried again at every tick,
 at least every 0.1 s, and a request fails with `resource_timeout` once the try

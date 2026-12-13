@@ -119,6 +119,11 @@ public:
                                                            uint32_t prefillChunks, bool looped);
   // What the constructor allocated, scratchBytes' of its geometry.
   [[nodiscard]] QwenTargetScratchBytes allocatedBytes() const noexcept;
+  // Its whole buffers, and what a step finds in them before any writes
+  // there: at construction, and again once their memory came back
+  // (QwenTarget::scratchBuffers, writeScratchConstants).
+  [[nodiscard]] std::vector<metal::MetalBuffer> buffers() const;
+  void writeConstants() const;
 
   // Chunk `index`'s scratch of a prefill command.
   [[nodiscard]] Qwen4Scratch prefillScratch(uint32_t index) const;

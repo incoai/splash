@@ -217,10 +217,31 @@ public:
 
   // Each prompt on its own lane, their rows in one prefill command (a chunk of
   // several sequences), then one decode step of every lane: each lane's
-  // logits after its prompt and after the token its prompt selected.
-  std::vector<std::array<std::vector<float>, 2>> runLanes(const std::vector<std::vector<uint32_t>> &prompts) {
+  // logits after its prompt and after the token its prompt selected. With
+  // `restoredScratch`, of a runtime that ran them once already, gave its step
+  // scratch back and took it again, as an idle engine does between requests
+  // (model::StepScratch).
+  std::vector<std::array<std::vector<float>, 2>> runLanes(const std::vector<std::vector<uint32_t>> &prompts,
+                                                          bool restoredScratch = false) {
     model::RuntimeContext context{backend_, model_, *pages_, *states_, operators_};
     model::Runtime executor(context);
+    if (restoredScratch) {
+      static_cast<void>(runLanes(executor, prompts));
+      model::WeightMemory *scratch = executor.stepScratch();
+      require(scratch && !scratch->released(), "the runtime names no step scratch to give back");
+      const uint64_t held = backend_.memoryStats().allocatedBytes;
+      scratch->release();
+      require(scratch->released() && backend_.memoryStats().allocatedBytes < held,
+              "the step scratch's release freed no memory");
+      require(scratch->restore(metal::admittedWithin) && !scratch->released(),
+              "the step scratch did not come back in one part");
+      require(backend_.memoryStats().allocatedBytes == held, "the step scratch came back at another size");
+    }
+    return runLanes(executor, prompts);
+  }
+
+  std::vector<std::array<std::vector<float>, 2>> runLanes(model::Runtime &executor,
+                                                          const std::vector<std::vector<uint32_t>> &prompts) {
     const auto lanes = static_cast<uint32_t>(prompts.size());
     std::vector<std::vector<uint32_t>> tables(lanes);
     BatchPlan prefill{.kind = WorkKind::Prefill, .decodeStage = DecodeStage::Regular};
@@ -1207,6 +1228,11 @@ int runBitwise(Loaded &loaded) {
   check(streamed.run(ids, whole, 1).logits == harness.run(ids, whole, 1).logits,
         "streamed experts, the prompt: the resident experts' bits");
   check(streamed.runLanes(prompts) == lanes, "streamed experts, four lanes: the resident experts' bits");
+  // A runtime's step scratch given back and taken again between requests
+  // holds what a constructed one's does: the same bits from the next prompt
+  // and decode step.
+  check(harness.runLanes(prompts, true) == lanes,
+        "four lanes after the step scratch went and came back: the same bits");
   // A decode capture's fold of a lane's first `taken` retained rows: the
   // convolution state the lane's commit writes where it retained exactly
   // those, bit for bit, whether its cycle retained them alone or a longer
