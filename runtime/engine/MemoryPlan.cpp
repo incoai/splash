@@ -125,11 +125,15 @@ void writeBudget(json::Writer &w, const EngineMemoryBreakdown &budget) {
         .field("vision_weights_bytes", budget.visionWeightsBytes)
         .field("maximum_batch_width", budget.maximumBatchWidth)
         .field("default_lanes_context_tokens", budget.defaultLanesContextTokens)
+        .field("lanes_automatic", budget.lanesAutomatic)
+        .field("lanes_auto_context_tokens", budget.lanesAutoContextTokens)
         .field("lane_state_bytes", budget.laneStateBytes)
         .field("shared_prefill_bytes", budget.sharedPrefillBytes)
         .field("shared_decode_bytes", budget.sharedDecodeBytes)
         .field("pipeline_reserve_bytes", budget.pipelineReserveBytes)
         .field("runtime_overhead_reserve_bytes", budget.runtimeOverheadReserveBytes)
+        .field("untracked_reserve_bytes", budget.untrackedReserveBytes)
+        .field("table_outside_metal", budget.tableOutsideMetal)
         .field("streamed_table_bytes", budget.streamedTableBytes)
         .field("ane_ffn_bytes", budget.aneFfnBytes)
         .field("state_staging_bytes", budget.stateStagingBytes)
@@ -269,12 +273,18 @@ uint64_t ModelMemoryProfile::fixedRuntimeBytes() const {
            footprint.visionWeightsBytes,
            footprint.runtime.sharedPrefillPlannedAllocatedBytes,
            footprint.runtime.sharedDecodePlannedAllocatedBytes,
-           model::kPipelineReserveBytes, model::kRuntimeOverheadReserveBytes,
-           footprint.streamedTableBytes, footprint.aneFfnBytes, footprint.stateStagingBytes,
-           footprint.hostHeldBackBytes}) {
+           footprint.untrackedReserveBytes, footprint.aneFfnBytes,
+           footprint.stateStagingBytes, footprint.hostHeldBackBytes}) {
     if (!checkedAdd(result, value, result)) {
       throw std::overflow_error("fixed runtime cost overflow");
     }
+  }
+  // A streamed table's host cache is charged like the weights it stands in
+  // for, unless the model planned it outside the Metal budget (the host rule
+  // keeps it, and the governor then does not charge it too).
+  if (!footprint.tableOutsideMetal &&
+      !checkedAdd(result, footprint.streamedTableBytes, result)) {
+    throw std::overflow_error("fixed runtime cost overflow");
   }
   return result;
 }
@@ -446,6 +456,11 @@ uint32_t EngineMemoryPlan::compareDefaultLanes(const EngineMemoryPlan &defaultLa
   return breakdown_.defaultLanesContextTokens = tokens > servedTokens ? tokens : 0;
 }
 
+void EngineMemoryPlan::noteAutomaticLanes(bool automatic, uint32_t contextTokens) noexcept {
+  breakdown_.lanesAutomatic = automatic;
+  breakdown_.lanesAutoContextTokens = automatic ? contextTokens : 0;
+}
+
 void writeJson(json::Writer &w, const EngineMemoryPlan &plan) {
   w.object([&] {
     w.field("valid", true).field("maximum_context_tokens", plan.maximumContextTokens()).key("device");
@@ -482,6 +497,8 @@ evaluateEngineMemoryPlan(const DeviceCapabilities &device,
   breakdown.streamedTableBytes = model.footprint.streamedTableBytes;
   breakdown.hostHeldBackBytes = model.footprint.hostHeldBackBytes;
   breakdown.cachedStatesBytes = model.footprint.cachedStatesBytes;
+  breakdown.untrackedReserveBytes = model.footprint.untrackedReserveBytes;
+  breakdown.tableOutsideMetal = model.footprint.tableOutsideMetal;
   breakdown.kvPageTokens = kv::kPageTokens;
 
   if (auto error = device.validationError()) {

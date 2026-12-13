@@ -100,8 +100,10 @@ MemoryAuditResult auditActualMemory(const EngineMemoryPlan &plan,
     }
   }
   // The streamed table's row cache is host memory: bounded by its plan like
-  // the categories, but outside Metal's footprint, beside which it takes its
-  // part of the hard budget.
+  // the categories, but outside Metal's footprint. Where the plan priced it
+  // outside the Metal budget (the host rule keeps it), it takes no part of
+  // the hard budget here; where the plan charged it among the fixed runtime,
+  // it takes its part beside Metal's footprint.
   if (actual.streamedTableBytes > budget.streamedTableBytes) {
     std::ostringstream message;
     message << "streamed table actual bytes " << actual.streamedTableBytes
@@ -109,8 +111,10 @@ MemoryAuditResult auditActualMemory(const EngineMemoryPlan &plan,
     return fail(MemoryAuditError::CategoryExceedsPlan, message.str(), actual);
   }
   const uint64_t metalBudget =
-      budget.hardBudgetBytes -
-      std::min(budget.hardBudgetBytes, actual.streamedTableBytes);
+      budget.tableOutsideMetal
+          ? budget.hardBudgetBytes
+          : budget.hardBudgetBytes -
+                std::min(budget.hardBudgetBytes, actual.streamedTableBytes);
   uint64_t dynamic = 0;
   for (const uint64_t bytes : {actual.stateAllocatedBytes, actual.kvAllocatedBytes, actual.spilledKvHotBytes,
                                actual.spilledKvStagingBytes, actual.spilledKvTableBytes})
@@ -146,8 +150,12 @@ MemoryAuditResult auditActualMemory(const EngineMemoryPlan &plan,
   uint64_t backendUnclassified = actual.backendAllocatedBytes - categorized;
   uint64_t deviceUntracked =
       actual.deviceCurrentAllocatedBytes - actual.backendAllocatedBytes;
-  const uint64_t reserves =
-      budget.pipelineReserveBytes + budget.runtimeOverheadReserveBytes;
+  // The reserve the plan charged: a loaded start's measured untracked memory
+  // (RuntimeResources), a plan made before its model loads the compile-time
+  // bound the footprint defaults to. The audit bounds the unclassified memory
+  // and the peak beside it by that reserve, the one the plan's fixed runtime
+  // and the governor charge, so that a budget holding the plan holds its audit.
+  const uint64_t reserves = budget.untrackedReserveBytes;
   uint64_t backendPeakWithReserves = 0;
   if (!checkedAdd(actual.backendPeakAllocatedBytes, reserves,
                   backendPeakWithReserves)) {

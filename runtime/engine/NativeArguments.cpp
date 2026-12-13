@@ -204,9 +204,22 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
         throw UsageError("--activations requires auto or bf16");
       result.int8Activations = value == "auto" ? ops::Int8Activations::On : ops::Int8Activations::Off;
     } else if (option == "--weights") {
-      if (value != "auto" && value != "original")
-        throw UsageError("--weights requires original or auto");
-      result.weights = value == "auto" ? model::gguf::Float16Weights::Q8_0 : model::gguf::Float16Weights::Published;
+      // original | auto | q6k | q5k-dense | q5k | q4k-dense | q4k
+      // (model/GgufImage.hpp).
+      if (value == "original") result.weights = model::gguf::Float16Weights::Published;
+      else if (value == "auto") result.weights = model::gguf::Float16Weights::Q8_0;
+      else if (value == "q6k") result.weights = model::gguf::Float16Weights::Q6_K;
+      else if (value == "q5k-dense") result.weights = model::gguf::Float16Weights::Q5_K_Dense;
+      else if (value == "q5k") result.weights = model::gguf::Float16Weights::Q5_K;
+      else if (value == "q4k-dense") result.weights = model::gguf::Float16Weights::Q4_K_Dense;
+      else if (value == "q4k") result.weights = model::gguf::Float16Weights::Q4_K;
+      else throw UsageError("--weights requires original, auto, q6k, q5k-dense, q5k, q4k-dense or q4k");
+    } else if (option == "--expert-weights") {
+      if (value != "original" && value != "q4k" && value != "q3k")
+        throw UsageError("--expert-weights requires original, q4k or q3k");
+      result.expertWeights = value == "q4k"   ? model::gguf::ExpertWeights::Q4_K
+                             : value == "q3k" ? model::gguf::ExpertWeights::Q3_K
+                                              : model::gguf::ExpertWeights::Published;
     } else if (option == "--verify-rows") {
       if (value != "auto" && value != "all")
         throw UsageError("--verify-rows requires auto or all");
@@ -216,9 +229,16 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
           result.gpuSharePercent > 100)
         throw UsageError("--gpu-share requires a percent in [" + std::to_string(kLeastGpuSharePercent) + ", 100]");
     } else if (option == "--max-concurrent-requests") {
-      if (!parsePositive(value, result.lanes) || result.lanes > model::ExecutionLimits::maximumBatchWidth)
-        throw UsageError("--max-concurrent-requests requires an integer in [1, " +
+      if (value == "auto") {
+        result.lanesAutomatic = true;
+        result.lanes = model::ExecutionLimits::maximumBatchWidth;
+      } else if (!parsePositive(value, result.lanes) ||
+                 result.lanes > model::ExecutionLimits::maximumBatchWidth) {
+        throw UsageError("--max-concurrent-requests requires auto or an integer in [1, " +
                          std::to_string(model::ExecutionLimits::maximumBatchWidth) + "]");
+      }
+      if (value != "auto")
+        result.lanesAutomatic = false;
     } else if (option == "--relaunch-context") {
       relaunchContext = value;
     } else if (option == "--loop-adapter") {

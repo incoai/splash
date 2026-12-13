@@ -92,7 +92,13 @@ static_assert(sizeof(BlockIndexerProjectParams) == 8,
 // (RopeTableParams::target_scale). The selection scores a long sequence's
 // rows in batches of the score scratch's rows: the batch from row
 // `row_offset` of its queries and bitmaps, scored into the scratch's first
-// rows.
+// rows. `select_shards` splits a batch row's radix selection across that
+// many threadgroups of the selection scratch (above kShardedSelectBlocks
+// blocks of history), 1 for the one-threadgroup-per-row select. `union_cap`,
+// 0 when off, keeps at most that many of a tile's selected blocks, the
+// highest-scoring (block_indexer_union_cap); `union_candidates`, when the
+// caller has the selection scratch, is the candidates a tile may rank from it
+// once, 0 to have the cap re-read the mask and scores.
 struct BlockIndexerSequenceParams {
   uint32_t first_position;
   uint32_t rows;
@@ -103,9 +109,12 @@ struct BlockIndexerSequenceParams {
   uint32_t score_stride; // scores per row of the score scratch
   uint32_t index_offset; // the layer's index in every index entry's plane, in bytes
   float rope_scale;
+  uint32_t select_shards;
+  uint32_t union_cap;
+  uint32_t union_candidates;
 };
 
-static_assert(sizeof(BlockIndexerSequenceParams) == 36,
+static_assert(sizeof(BlockIndexerSequenceParams) == 48,
               "block indexer sequence parameters are the same size on both sides");
 
 // A verify step's dispatch (block_indexer_pool_tree, block_indexer_score_tree,

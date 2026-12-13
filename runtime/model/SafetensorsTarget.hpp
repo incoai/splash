@@ -78,7 +78,8 @@ public:
   // layers. 16-bit projections load as `weights` says (gguf::float16Planes).
   SafetensorsTargetLoader(metal::MetalBackend &backend, WeightImages &images, const std::filesystem::path &directory,
                           const SafetensorsTargetPlan &plan, SparseRowStoreOptions table = {},
-                          ExpertStoreOptions experts = {}, gguf::Float16Weights weights = gguf::Float16Weights::Published);
+                          ExpertStoreOptions experts = {}, gguf::Float16Weights weights = gguf::Float16Weights::Published,
+                          gguf::ExpertWeights expertWeights = gguf::ExpertWeights::Published);
 
   // The streamed table, its store reading the table's native rows from the
   // checkpoint's open files (readRepackRows over its shards); none when the
@@ -99,7 +100,7 @@ private:
   };
   SafetensorsTargetLoader(metal::MetalBackend &backend, WeightImages &images, std::shared_ptr<Planned> planned,
                           const SafetensorsTargetPlan &plan, SparseRowStoreOptions table, ExpertStoreOptions experts,
-                          gguf::Float16Weights weights);
+                          gguf::Float16Weights weights, gguf::ExpertWeights expertWeights);
 
   std::shared_ptr<Planned> planned_;
   bool float32Norms_ = false;

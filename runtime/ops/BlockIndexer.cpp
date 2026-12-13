@@ -32,7 +32,75 @@ BlockIndexerSequenceParams sequenceParams(const IndexerSequence &sequence) {
           .mask_words = sequence.maskWords,
           .score_stride = sequence.scoreStride,
           .index_offset = sequence.indexOffset,
-          .rope_scale = 0.0F};
+          .rope_scale = 0.0F,
+          .select_shards = 1,
+          .union_cap = sequence.unionCap,
+          .union_candidates = 0};
+}
+
+// The parameters of a selection over `sequence`, whose rows shard across
+// threadgroups past kShardedSelectBlocks blocks of history where the caller
+// supplies the sharded scratch.
+BlockIndexerSequenceParams selectParams(const IndexerSequence &sequence, uint32_t scoreRows,
+                                        const metal::MetalBuffer &selectScratch) {
+  BlockIndexerSequenceParams params = sequenceParams(sequence);
+  if (!scoreRows || !sequence.topBlocks || !sequence.maskWords)
+    throw std::invalid_argument("invalid indexer selection");
+  const auto blocks =
+      static_cast<uint32_t>(BlockIndexer::completeBlocks(sequence.firstPosition, sequence.rows));
+  // A row's scores hold each complete block before it, and its bitmap those
+  // and its tail block: the kernels write no further.
+  if (sequence.scoreStride < blocks || uint64_t{sequence.maskWords} * 32 <= blocks)
+    throw std::invalid_argument("indexer scores or bitmaps narrower than the rows' history");
+  const uint64_t history = sequence.firstPosition / BLOCK_INDEXER_BLOCK;
+  if (selectScratch && history > BlockIndexer::kShardedSelectBlocks) {
+    requireBytes(selectScratch,
+                 uint64_t{std::min(scoreRows, sequence.rows)} * BlockIndexer::selectScratchRowBytes(),
+                 "indexer select scratch");
+    const uint64_t words = (blocks + BLOCK_INDEXER_TILE_SLACK) / 32 + 1;
+    const uint32_t byBlocks = static_cast<uint32_t>(history / 1024);
+    const uint32_t byWords = static_cast<uint32_t>(words / 4);
+    params.select_shards = std::clamp(std::min<uint32_t>(byBlocks, BLOCK_INDEXER_SELECT_MAX_SHARDS), 1U,
+                                      std::max<uint32_t>(byWords, 1U));
+  }
+  return params;
+}
+
+// A batch's selection: one threadgroup a row, or the four sharded passes,
+// and then, with a union cap, the tile's pruning. A graph that prepares
+// pipelines creates both selection forms, as a chunk's history picks one or
+// the other.
+void addSelection(metal::CommandGraph &graph, const metal::MetalBuffer &scores, const metal::MetalBuffer &mask,
+                  const BlockIndexerSequenceParams &params, const metal::MetalBuffer &selectScratch) {
+  if (params.select_shards > 1) {
+    const metal::DispatchSize shards{params.select_shards, params.rows, 1};
+    const metal::DispatchSize threads{BLOCK_INDEXER_SELECT_SHARD_THREADS, 1, 1};
+    graph.add("block_indexer_select_hist", {scores, selectScratch}, params, shards, threads);
+    graph.add("block_indexer_select_thresh", {selectScratch}, params, {params.rows, 1, 1}, threads);
+    graph.add("block_indexer_select_gather", {scores, mask, selectScratch}, params, shards, threads);
+    graph.add("block_indexer_select_rank", {scores, mask, selectScratch}, params, {params.rows, 1, 1}, threads);
+    graph.alternate("block_indexer_select");
+  } else {
+    graph.add("block_indexer_select", {scores, mask}, params, {params.rows, 1, 1},
+              {BLOCK_INDEXER_SELECT_THREADS, 1, 1});
+    graph.alternate("block_indexer_select_hist");
+    graph.alternate("block_indexer_select_thresh");
+    graph.alternate("block_indexer_select_gather");
+    graph.alternate("block_indexer_select_rank");
+  }
+  // The tile's union cap, after the rows the batch selected, while the
+  // scores that rank them are still live. The selection scratch, when the
+  // batch has one, holds each tile's candidates (block, value) so that the
+  // cap ranks them once instead of re-reading the mask and scores.
+  if (params.union_cap) {
+    BlockIndexerSequenceParams cap = params;
+    if (selectScratch && selectScratch.sizeBytes() >= uint64_t{params.rows} * BlockIndexer::selectScratchRowBytes())
+      cap.union_candidates = BLOCK_INDEXER_SELECT_MAX_CANDIDATES;
+    const metal::MetalBuffer &ranking = cap.union_candidates ? selectScratch : scores;
+    graph.add("block_indexer_union_cap", {scores, mask, ranking}, cap,
+              {(params.rows + SPLASH_ATTENTION_TILE_ROWS - 1) / SPLASH_ATTENTION_TILE_ROWS, 1, 1},
+              {BLOCK_INDEXER_SELECT_SHARD_THREADS, 1, 1});
+  }
 }
 
 // The parameters a verify step's dispatches share: its lanes' anchors, and
@@ -117,14 +185,10 @@ void BlockIndexer::addPool(metal::CommandGraph &graph, const IndexerSequenceBloc
 }
 
 void BlockIndexer::addSelect(metal::CommandGraph &graph, metal::MetalBuffer queries, metal::MetalBuffer scores,
-                             uint32_t scoreRows, metal::MetalBuffer mask, const IndexerSequence &sequence) {
-  BlockIndexerSequenceParams params = sequenceParams(sequence);
-  if (!scoreRows || !sequence.topBlocks || !sequence.maskWords) throw std::invalid_argument("invalid indexer selection");
+                             uint32_t scoreRows, metal::MetalBuffer mask, const IndexerSequence &sequence,
+                             metal::MetalBuffer selectScratch) {
+  const BlockIndexerSequenceParams params = selectParams(sequence, scoreRows, selectScratch);
   const auto blocks = static_cast<uint32_t>(completeBlocks(sequence.firstPosition, sequence.rows));
-  // A row's scores hold each complete block before it, and its bitmap those
-  // and its tail block: the kernels write no further.
-  if (sequence.scoreStride < blocks || uint64_t{sequence.maskWords} * 32 <= blocks)
-    throw std::invalid_argument("indexer scores or bitmaps narrower than the rows' history");
   requireBytes(queries, uint64_t{sequence.rows} * BLOCK_INDEXER_HEADS * BLOCK_INDEXER_DIMENSION * sizeof(uint16_t),
                "indexer queries");
   requireBytes(scores, uint64_t{std::min(scoreRows, sequence.rows)} * sequence.scoreStride * sizeof(float),
@@ -132,14 +196,30 @@ void BlockIndexer::addSelect(metal::CommandGraph &graph, metal::MetalBuffer quer
   requireBytes(mask, uint64_t{sequence.rows} * sequence.maskWords * sizeof(uint32_t), "indexer bitmap");
   // The rows in batches of the scratch's rows.
   for (uint32_t offset = 0; offset < sequence.rows; offset += scoreRows) {
-    params.row_offset = offset;
-    params.rows = std::min(scoreRows, sequence.rows - offset);
-    graph.add("block_indexer_score", {queries, sequence.indexTable, scores}, params,
+    const uint32_t rows = std::min(scoreRows, sequence.rows - offset);
+    BlockIndexerSequenceParams batch = params;
+    batch.row_offset = offset;
+    batch.rows = rows;
+    graph.add("block_indexer_score", {queries, sequence.indexTable, scores}, batch,
               {(blocks + BLOCK_INDEXER_SCORE_BLOCKS - 1) / BLOCK_INDEXER_SCORE_BLOCKS,
-               (params.rows + BLOCK_INDEXER_SCORE_ROWS - 1) / BLOCK_INDEXER_SCORE_ROWS, 1},
+               (rows + BLOCK_INDEXER_SCORE_ROWS - 1) / BLOCK_INDEXER_SCORE_ROWS, 1},
               {BLOCK_INDEXER_SCORE_THREADS, 1, 1});
-    graph.add("block_indexer_select", {scores, mask}, params, {params.rows, 1, 1},
-              {BLOCK_INDEXER_SELECT_THREADS, 1, 1});
+    addSelection(graph, scores, mask, batch, selectScratch);
+  }
+}
+
+void BlockIndexer::addRank(metal::CommandGraph &graph, metal::MetalBuffer scores, uint32_t scoreRows,
+                           metal::MetalBuffer mask, const IndexerSequence &sequence,
+                           metal::MetalBuffer selectScratch) {
+  const BlockIndexerSequenceParams params = selectParams(sequence, scoreRows, selectScratch);
+  requireBytes(scores, uint64_t{std::min(scoreRows, sequence.rows)} * sequence.scoreStride * sizeof(float),
+               "indexer score");
+  requireBytes(mask, uint64_t{sequence.rows} * sequence.maskWords * sizeof(uint32_t), "indexer bitmap");
+  for (uint32_t offset = 0; offset < sequence.rows; offset += scoreRows) {
+    BlockIndexerSequenceParams batch = params;
+    batch.row_offset = offset;
+    batch.rows = std::min(scoreRows, sequence.rows - offset);
+    addSelection(graph, scores, mask, batch, selectScratch);
   }
 }
 

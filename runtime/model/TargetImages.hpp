@@ -72,16 +72,20 @@ protected:
   // `firstMoeLayer`.
   TargetImages(metal::MetalBackend &backend, WeightImages &images, std::shared_ptr<std::vector<gguf::Image>> planned,
                std::function<void()> checkUnchanged, uint32_t layerImages, uint32_t firstMoeLayer,
-               SparseRowStoreOptions table, ExpertStoreOptions experts, gguf::Float16Weights weights)
+               SparseRowStoreOptions table, ExpertStoreOptions experts, gguf::Float16Weights weights,
+               gguf::ExpertWeights expertWeights = gguf::ExpertWeights::Published)
       : backend_(backend), weightImages_(images), images_(std::move(planned)),
         checkUnchanged_(std::move(checkUnchanged)), layers_(layerImages), firstMoeLayer_(firstMoeLayer),
-        table_(std::move(table)), experts_(experts), weights_(weights) {}
+        table_(std::move(table)), experts_(experts), weights_(weights), expertWeights_(expertWeights) {}
   ~TargetImages() = default;
 
-  // What the planner takes: whether experts and a table stream, and how
-  // 16-bit projections load.
+  // What the planner takes: whether experts and a table stream, how 16-bit
+  // projections load and how routed experts' blocks above Q4_K load.
   [[nodiscard]] gguf::PlanOptions planOptions() const noexcept {
-    return {.streamExperts = experts_.memoryBytes != 0, .streamTable = table_.cacheBytes != 0, .weights = weights_};
+    return {.streamExperts = experts_.memoryBytes != 0,
+            .streamTable = table_.cacheBytes != 0,
+            .weights = weights_,
+            .expertWeights = expertWeights_};
   }
   // The plan of the table's image, or null for a family without one.
   [[nodiscard]] const gguf::Image *tablePlan() const noexcept {
@@ -113,6 +117,7 @@ private:
   SparseRowStoreOptions table_;
   ExpertStoreOptions experts_;
   gguf::Float16Weights weights_;
+  gguf::ExpertWeights expertWeights_;
 };
 
 } // namespace splash::model
