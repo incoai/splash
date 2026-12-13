@@ -3352,8 +3352,9 @@ states stay cached (`Engine::kReplyTailStates`), as opportunistic as the last
 (`Engine::publishStateBoundary`), and a next prompt that renders the reply
 back to a token within them resumes at the last page it shares, not at its
 prompt's replay point. A start that goes on from one of them retires the
-others but the reply's last (`Engine::retireReplyTail`), and of 16 ended
-replies' tails the oldest goes the same way: every state kept costs each
+others but the reply's last (`Engine::retireReplyTail`), and beyond 16
+replies' tails, live or ended, the oldest state behind a reply's last
+retires (`Engine::kReplyTails`): every state kept costs each
 count of the cache a search, and a state a page of every reply held the
 engine's loop for a host claim past the server's status wait. A retry or an
 edit of an earlier turn, and a next prompt that leaves the reply more than
