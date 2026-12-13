@@ -821,8 +821,9 @@ class GlimmerImageTests(unittest.TestCase):
         # 64 x 64 pixels resize to 3 x 3 merge units of 28: 6 x 6 patches.
         (span,) = job.image_spans
         self.assertEqual((span.grid_height, span.grid_width, span.tokens), (6, 6, 9))
-        self.assertEqual(len(job.image_pixels), 84 * 84 * 3)
-        self.assertEqual(span.pixel_bytes, len(job.image_pixels))
+        pixels = job.pixel_provider(0)
+        self.assertEqual(len(pixels), 84 * 84 * 3)
+        self.assertEqual(span.pixel_bytes, len(pixels))
         tokens = list(job.prompt_tokens)
         self.assertEqual(tokens[span.offset - 1], ids("<|image_start|>"))
         self.assertEqual(tokens[span.offset : span.offset + 9], [ids("<|patch|>")] * 9)

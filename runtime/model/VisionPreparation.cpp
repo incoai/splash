@@ -2,6 +2,7 @@
 #include "model/Bfloat16.hpp"
 #include "model/GgufFile.hpp"
 #include "model/GgufImageLayout.hpp"
+#include "model/SafetensorsCheckpoint.hpp"
 #include "model/WeightImages.hpp"
 #include "model/WeightLayout.hpp"
 #include "model/WeightStore.hpp"
@@ -278,6 +279,15 @@ void dequantizeGgmlRow(std::string_view dtype, const uint8_t *source, uint16_t *
   const uint64_t bytes = q4 ? kQ4KBlockBytes : kQ6KBlockBytes;
   for (uint64_t block = 0; block < count / kSuperBlock; ++block)
     (q4 ? dequantizeQ4K : dequantizeQ6K)(source + block * bytes, destination + block * kSuperBlock);
+}
+
+const SourceTensor &checkpointTensor(const SafetensorsCheckpoint &checkpoint, const std::string &name) {
+  const std::string stem = name.substr(0, name.rfind('.'));
+  for (const char *suffix : {".scales", ".weight_scale", ".weight_scale_inv"})
+    if (const SourceTensor *quantized = checkpoint.find(stem + suffix))
+      throw WeightStoreError("the vision tower is quantized (" + stem + suffix + " in " +
+                             quantized->file->path().string() + "); preparation needs BF16, F16 or F32 vision weights");
+  return checkpoint.require(name);
 }
 
 uint64_t sectionBytes(const Section &s) {

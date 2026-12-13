@@ -143,9 +143,11 @@ void BlockIndexer::addSelect(metal::CommandGraph &graph, metal::MetalBuffer quer
   }
 }
 
-void BlockIndexer::addTreePool(metal::CommandGraph &graph, const IndexerBlocks &blocks, metal::MetalBuffer blockKeys,
-                               const NormWeights &keyNorm, metal::MetalBuffer inverseFrequencies, float ropeScale,
-                               const IndexerTreeRows &rows) {
+namespace {
+// A verify step's pool parameters (addTreePool's), its blocks' records
+// checked against its rows.
+BlockIndexerTreeParams treePoolParams(const IndexerBlocks &blocks, metal::MetalBuffer blockKeys, float ropeScale,
+                                      const IndexerTreeRows &rows) {
   BlockIndexerTreeParams params = treeParams(rows);
   if (blocks.counts.size() != params.lanes || blocks.pending.size() != params.lanes || !blocks.laneRecords)
     throw std::invalid_argument("invalid indexer blocks");
@@ -156,7 +158,8 @@ void BlockIndexer::addTreePool(metal::CommandGraph &graph, const IndexerBlocks &
     // A lane's records hold every block a path of its most rows may
     // complete, from its anchor's block on.
     const uint32_t anchor = rows.anchors[lane], count = blocks.counts[lane];
-    if (count > blocks.laneRecords || count < completeBlocks(anchor, rows.laneCap) - anchor / BLOCK_INDEXER_BLOCK)
+    if (count > blocks.laneRecords ||
+        count < BlockIndexer::completeBlocks(anchor, rows.laneCap) - anchor / BLOCK_INDEXER_BLOCK)
       throw std::invalid_argument("an indexer lane's blocks are not its rows'");
     requireBytes(blocks.records, (uint64_t{blocks.laneRecords} * lane + count) * sizeof(BlockIndexerBlock),
                  "indexer block");
@@ -165,12 +168,46 @@ void BlockIndexer::addTreePool(metal::CommandGraph &graph, const IndexerBlocks &
   }
   requireBytes(blocks.keys, uint64_t{rows.rows} * kKeyBytes, "indexer keys");
   requireBytes(blockKeys, uint64_t{rows.rows} * kKeyBytes, "indexer block keys");
+  return params;
+}
+} // namespace
+
+void BlockIndexer::addTreePool(metal::CommandGraph &graph, const IndexerBlocks &blocks, metal::MetalBuffer blockKeys,
+                               const NormWeights &keyNorm, metal::MetalBuffer inverseFrequencies, float ropeScale,
+                               const IndexerTreeRows &rows) {
+  const BlockIndexerTreeParams params = treePoolParams(blocks, blockKeys, ropeScale, rows);
   const auto pending = laneBindings(blocks.pending);
   graph.add("block_indexer_pool_tree",
             {blocks.records, blocks.keys, rows.tree, rows.laneRows, pending[0], pending[1], pending[2], pending[3],
              pending[4], pending[5], pending[6], pending[7], keyNorm.buffer, std::move(inverseFrequencies),
              std::move(blockKeys)},
             params, {rows.laneCap, params.lanes, 1}, {BLOCK_INDEXER_DIMENSION, 1, 1});
+}
+
+void BlockIndexer::addTreeProjectPool(metal::CommandGraph &graph, metal::MetalBuffer query, metal::MetalBuffer key,
+                                      const NormWeights &queryNorm, metal::MetalBuffer ropeCos,
+                                      metal::MetalBuffer ropeSin, metal::MetalBuffer queries,
+                                      const IndexerBlocks &blocks, metal::MetalBuffer blockKeys,
+                                      const NormWeights &keyNorm, metal::MetalBuffer inverseFrequencies,
+                                      float ropeScale, const IndexerTreeRows &rows) {
+  const BlockIndexerTreeParams tree = treePoolParams(blocks, blockKeys, ropeScale, rows);
+  if (!queryNorm.float32) throw std::invalid_argument("the indexer query norm is not F32");
+  const uint64_t count = rows.rows;
+  requireBytes(query, count * BLOCK_INDEXER_HEADS * BLOCK_INDEXER_DIMENSION * sizeof(float), "indexer query");
+  requireBytes(key, count * BLOCK_INDEXER_DIMENSION * sizeof(float), "indexer key");
+  requireBytes(queryNorm.buffer, BLOCK_INDEXER_DIMENSION * sizeof(float), "indexer query norm");
+  requireBytes(ropeCos, count * SPLASH_TARGET_ROPE_PAIRS * sizeof(float), "indexer RoPE cosine");
+  requireBytes(ropeSin, count * SPLASH_TARGET_ROPE_PAIRS * sizeof(float), "indexer RoPE sine");
+  requireBytes(queries, count * BLOCK_INDEXER_HEADS * BLOCK_INDEXER_DIMENSION * sizeof(uint16_t), "indexer queries");
+  const auto pending = laneBindings(blocks.pending);
+  // Heads past the key's pool: the queries' heads, the key's, then the pool.
+  graph.add("block_indexer_project_pool_tree",
+            {std::move(query), std::move(key), queryNorm.buffer, std::move(ropeCos), std::move(ropeSin),
+             std::move(queries), blocks.keys, rows.laneRows, blocks.records, rows.tree, pending[0], pending[1],
+             pending[2], pending[3], pending[4], pending[5], pending[6], pending[7], keyNorm.buffer,
+             std::move(inverseFrequencies), std::move(blockKeys)},
+            BlockIndexerTreeProjectParams{.tree = tree, .rows = rows.rows},
+            {rows.laneCap, BLOCK_INDEXER_HEADS + 2, tree.lanes}, {BLOCK_INDEXER_DIMENSION, 1, 1});
 }
 
 namespace {

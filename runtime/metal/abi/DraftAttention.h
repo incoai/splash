@@ -93,6 +93,25 @@ struct DraftAttentionBatchParams {
 static_assert(sizeof(DraftAttentionBatchParams) == 12 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
               "Draft attention parameters are the same size on both sides");
 
+// The draft's inputs of the step after a verify (draft_ahead,
+// ops::DraftAttention::addAhead), from what the verify left: lane l's step
+// starts at position[l] plus the rows it retained (its retained count), its
+// anchor the last token it retained (of `output_rows` output rows, at its
+// lane rows' first row plus its count less one), the rest of its draft block
+// `mask_token`; the attention's parameters (DraftAttentionBatchParams) take
+// value_stride, the first `lanes` lanes and splits.
+struct DraftAheadParams {
+  uint32_t lanes;
+  uint32_t mask_token;
+  uint32_t value_stride;
+  uint32_t splits;
+  uint32_t output_rows;
+  uint32_t position[SPLASH_MAXIMUM_BATCH_WIDTH];
+};
+
+static_assert(sizeof(DraftAheadParams) == 20 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
+              "Draft ahead parameters are the same size on both sides");
+
 struct DraftContextParams {
   uint32_t tokens;
   uint32_t start_position;

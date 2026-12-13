@@ -55,7 +55,7 @@ from server.chat_templates import (
     ChatTemplates,
 )
 from server.dialects import scoring
-from server.errors import APIError, FrameSizeError
+from server.errors import APIError
 from server.tokenization import PromptTokenizer
 
 TEMPLATE = (
@@ -526,12 +526,14 @@ class ModelOpenedReasoningTests(unittest.TestCase):
         chat_format = replace(
             FLINT, think_start_ids=(6,), think_end_id=7, call_open_id=10
         )
-        for token_ids, expected in (
-            ([6, 1, 2, 7, 1], 2),
-            ([6, 1, 10, 2, 7], 3),
-            ([6, 1, 2], 2),
-            ([1, 6, 2, 7], 0),
-            ([], 0),
+        # The last item: whether the output ends inside the block
+        # (reasoning_open).
+        for token_ids, expected, inside in (
+            ([6, 1, 2, 7, 1], 2, False),
+            ([6, 1, 10, 2, 7], 3, False),
+            ([6, 1, 2], 2, True),
+            ([1, 6, 2, 7], 0, False),
+            ([], 0, False),
         ):
             with self.subTest(token_ids=token_ids):
                 streamer = backend_api.CallbackStreamer(tokenizer, lambda *_: None)
@@ -539,7 +541,11 @@ class ModelOpenedReasoningTests(unittest.TestCase):
                 self.assertEqual(
                     streamer.count_reasoning_tokens(chat_format, False, True), expected
                 )
+                self.assertEqual(
+                    streamer.reasoning_open(chat_format, False, True), inside
+                )
                 self.assertEqual(streamer.count_reasoning_tokens(None, False, True), 0)
+                self.assertFalse(streamer.reasoning_open(None, False, True))
 
 
 class GlmGrammarTests(unittest.TestCase):
@@ -1297,12 +1303,18 @@ class InklingReadingTests(unittest.TestCase):
         model, thinking, text, end, name = 200001, 200008, 200004, 200010, 4
         texts = {model: MODEL, thinking: THINKING, text: TEXT, end: END}
         texts |= {1: "a", 2: "b", 3: "c", name: "weather"}
-        for token_ids, expected in (
-            ([model, thinking, 1, 2, end, model, text, 3, end], 2),
-            ([model, text, 3, end, model, thinking, 1, end, model, thinking, 2], 2),
-            ([model, text, 1, 2, end], 0),
-            ([model, name, thinking, 1, 2, end, model, name, text, 3, end], 2),
-            ([], 0),
+        # The last item: whether the output ends inside a reasoning block
+        # (reasoning_open).
+        for token_ids, expected, inside in (
+            ([model, thinking, 1, 2, end, model, text, 3, end], 2, False),
+            (
+                [model, text, 3, end, model, thinking, 1, end, model, thinking, 2],
+                2,
+                True,
+            ),
+            ([model, text, 1, 2, end], 0, False),
+            ([model, name, thinking, 1, 2, end, model, name, text, 3, end], 2, False),
+            ([], 0, False),
         ):
             with self.subTest(token_ids=token_ids):
                 streamer = backend_api.CallbackStreamer(
@@ -1315,6 +1327,9 @@ class InklingReadingTests(unittest.TestCase):
                 streamer.token_ids = token_ids
                 self.assertEqual(
                     streamer.count_reasoning_tokens(INKLING2, False, False), expected
+                )
+                self.assertEqual(
+                    streamer.reasoning_open(INKLING2, False, False), inside
                 )
 
     def test_its_tags_decode_as_text_and_its_stop_token_does_not(self):
@@ -2092,21 +2107,6 @@ class InklingServingTests(fixtures.HarnessTestCase):
             [bool(frame.flags & wire.RequestFlag.THINKING_RETURNS) for frame in frames],
             [False, True],
         )
-
-    def test_the_request_size_limit_counts_the_opening_tokens(self):
-        # A frame holds the prompt, the longest thinking end and the two
-        # tokens the model opens its reasoning with.
-        frontend = self.harness().app
-        limit = (
-            wire.REQUEST_FIXED_BYTES + 4 * 10 + 4 * (wire.MAX_THINKING_END_TOKENS + 2)
-        )
-        with mock.patch.object(wire, "MAX_FRAME_PAYLOAD_BYTES", limit):
-            frontend._check_image_request_size(10, 0, 0)
-        with (
-            mock.patch.object(wire, "MAX_FRAME_PAYLOAD_BYTES", limit - 1),
-            self.assertRaises(FrameSizeError),
-        ):
-            frontend._check_image_request_size(10, 0, 0)
 
     def test_chat_completions_read_the_reasoning_and_the_answer(self):
         harness = self.harness(

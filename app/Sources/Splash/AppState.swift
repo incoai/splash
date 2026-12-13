@@ -84,7 +84,11 @@ final class AppState {
     /// The launch options the next start uses; their API key reaches the Keychain once typed
     /// (`keepKey`).
     var options: ServeSettings {
-        didSet { options.save(defaults) }
+        didSet {
+            options.save(defaults)
+            if options.textOnly != oldValue.textOnly && !localModels.isEmpty { refresh() }
+            shareGpu()
+        }
     }
     /// The API key the Keychain holds, as last read or written.
     @ObservationIgnored private var keptKey: String?
@@ -114,6 +118,9 @@ final class AppState {
         showsSidebar = defaults.object(forKey: Preference.sidebar) as? Bool ?? true
         options = ServeSettings.current(defaults)
         modelFiles = Self.keptModelFiles(defaults)
+        downloaded = defaults.data(forKey: Preference.components).flatMap {
+            try? PropertyListDecoder().decode([InstalledComponent].self, from: $0)
+        } ?? []
         drawer = Drawer(shell: shell)
         chats = ChatStore(folder: folders.chats)
         draft = Draft(files: chats.attachments, kept: chats.drafts) { [chats] in chats.selection }
@@ -122,7 +129,13 @@ final class AppState {
         catalog = Catalog(contentsOf: runtime.suggestedModels)
         transcript = Transcript(runtime: runtime, attachments: chats.attachments)
         installer.installed = { [weak self] in self?.didInstall($0) }
-        installer.changed = { [weak self] in self?.refresh() }
+        installer.componentInstalled = { [weak self] model, component in
+            self?.didDownload(component, for: model)
+        }
+        installer.changed = { [weak self] removed in
+            if let removed { self?.modelFiles[removed] = nil }
+            self?.refresh()
+        }
         // The last terminal closed, the drawer showing terminals closes too.
         drawer.emptied = { [weak self] in
             guard let self, drawer.part == .terminal else { return }
@@ -130,7 +143,12 @@ final class AppState {
         }
         // A start prepares model files on this Mac, which then have a family, and the model that
         // runs stays listed only while it runs.
-        server.phaseChanged = { [weak self] in self?.refresh() }
+        server.phaseChanged = { [weak self] in
+            self?.refresh()
+            self?.shareGpu()
+        }
+        // The GPU use set while the engine recovered, which the server could not give it then.
+        server.recovered = { [weak self] in self?.shareGpu() }
         // Asked from the page, which then has the keyboard: the composer takes it back.
         transcript.askAgain = { [weak self] in
             self?.retry()
@@ -199,11 +217,18 @@ final class AppState {
         }
     }
 
-    /// What runs, in a sentence: VoiceOver announces it, and the Chat's composer says it while a
-    /// model starts, stops or fails.
-    var status: String {
+    /// What runs, in a sentence: the Chat's composer says it while a model starts, stops or fails.
+    var status: String { sentence(serverStatus.phrase) }
+
+    /// `status` as VoiceOver announces it, at each change (`MainView`): a start's step as
+    /// `Server.announcedStep` words it.
+    var announcement: String {
+        sentence(server.phase == .starting ? server.announcedStep : serverStatus.phrase)
+    }
+
+    private func sentence(_ phrase: String) -> String {
         guard server.phase != .stopped, let model = server.model else { return "No model running" }
-        return "\(displayName(of: model)) · \(serverStatus.phrase)"
+        return "\(displayName(of: model)) · \(phrase)"
     }
 
     /// What the installer does, a download, a check or a deletion, in the words the menus use.
@@ -231,14 +256,24 @@ final class AppState {
         return server.settings.differs(from: settings(for: model), model: model, family: family(of: model))
     }
 
+    /// Gives the model running the GPU use set where it runs with another: the one option it takes at
+    /// once, set while it runs or while it started.
+    private func shareGpu() {
+        guard server.phase == .ready, let model = server.model else { return }
+        let set = settings(for: model)["--gpu-share"]
+        if set != server.settings["--gpu-share"] { server.share(set) }
+    }
+
     /// What the family of `model`, a listed one, makes of the launch options; unknown for model
     /// files on this Mac not prepared yet, or before the runtime has reported its families. Only a
     /// model whose record says Weights set to Auto would load some of its weights otherwise can use
     /// that option, and Thinking offers what its record says its chat template renders.
     func family(of model: String?) -> ModelFamily {
         let listed = installed.first { $0.id == model }
+        // The assembly describes the original template only.
+        let custom = model.flatMap { modelFiles[$0]?.chatTemplate } != nil
         return (listed?.family.flatMap { families[$0] } ?? .unknown)
-            .weights(quantizable: listed?.quantizableWeights).thinking(listed?.reasoning)
+            .weights(quantizable: listed?.quantizableWeights).thinking(custom ? nil : listed?.reasoning)
     }
 
     /// The name to show for model `id`; its variant tells installed variants of a model apart.
@@ -281,6 +316,7 @@ final class AppState {
         await installer.stopLeftover { self.launchWait = "Stopping the download Splash left running…" }
         await server.stopLeftover { self.launchWait = "Stopping the model Splash left running…" }
         families = await served.value
+        server.families = families
         launchWait = nil
         installCached()
     }
@@ -353,7 +389,9 @@ final class AppState {
         guard canStart(model) else { return }
         selection = model
         chats.stop()
-        server.start(model, settings: settings(for: model))
+        // A local file can have changed since the last listing. Filter the original choices
+        // against the preparation actually used for the start.
+        server.start(model, settings: model.hasPrefix("/") ? requestedSettings(for: model) : settings(for: model))
     }
 
     func stop() {
@@ -439,7 +477,7 @@ final class AppState {
         // A download, or a check's update, stops, its finished files kept in the Hub cache for the
         // next ask to go on from; a check that has found nothing loses nothing,
         // and a deletion, quick, ends first.
-        let downloading = installer.running && (installer.work == .download || installer.progress != nil)
+        let downloading = installer.running && (installer.work.isDownload || installer.progress != nil)
         return QuitCost(model: server.model.map(displayName(of:)), requests: requests,
                         download: downloading ? installer.model.map(displayName(of:)) : nil, programs: drawer.runningPrograms)
     }
@@ -513,9 +551,10 @@ final class AppState {
         let pdfs = attachments.filter { $0.kind == .pdf }
         guard vision else { return pdfs.isEmpty ? "This model can’t see images" : "This model can’t read PDFs" }
         guard let limits else { return nil }
-        // What a request takes of attachments together: their PDFs' bytes; images, each of a PDF's
-        // pages one; and their bytes, sent as base64, a third larger.
+        // What a request takes of attachments together: their PDFs' bytes and pages; images, each of
+        // a PDF's pages one; and their bytes, sent as base64, a third larger.
         let pdfBytes = { (all: [Attachment]) in all.reduce(0) { $0 + ($1.kind == .pdf ? $1.bytes : 0) } }
+        let pdfPages = { (all: [Attachment]) in all.reduce(0) { $0 + ($1.kind == .pdf ? $1.pages ?? 1 : 0) } }
         let images = { (all: [Attachment]) in all.reduce(0) { $0 + ($1.kind == .pdf ? $1.pages ?? 1 : 1) } }
         let encoded = { (all: [Attachment]) in (all.reduce(0) { $0 + $1.bytes } + 2) / 3 * 4 }
         if let pdf = pdfs.first(where: { $0.bytes > limits.pdf_bytes }) {
@@ -533,6 +572,9 @@ final class AppState {
         if images(attachments) > limits.images {
             return "The images and PDF pages are more than the model’s \(limits.images)"
         }
+        if pdfPages(attachments) > limits.pdf_pages {
+            return "These PDFs have more pages together than the model’s \(limits.pdf_pages)"
+        }
         if encoded(attachments) > limits.request_bytes {
             return "The attachments are larger than one message to the model takes"
         }
@@ -543,6 +585,9 @@ final class AppState {
         }
         if images(carried) > limits.images {
             return "This chat’s images and PDF pages are more than the model’s \(limits.images). Start a new chat to attach more."
+        }
+        if pdfPages(carried) > limits.pdf_pages {
+            return "This chat’s PDFs have more pages together than the model’s \(limits.pdf_pages). Start a new chat to attach more."
         }
         if encoded(carried) > limits.request_bytes {
             return "This chat’s attachments are larger than one message to the model takes. Start a new chat to attach more."
@@ -684,19 +729,30 @@ final class AppState {
     func refresh(picking model: String? = nil) -> Task<Void, Never> {
         let runtime = runtime
         let paths = localModels
+        let files = modelFiles
+        let downloads = downloaded
+        let textOnly = options["--language-only"]
         if let model { picking = model }
         listings += 1
         let count = listings
         let task = Task {
-            let (models, prepared, local) = await Task.detached {
-                (runtime.installedModels(), runtime.preparedFamilies(), paths.map(InstalledModel.local))
+            let (found, cached) = await Task.detached {
+                let models = runtime.installedModels() + paths.map { path in
+                    var local = InstalledModel.local(path)
+                    var settings = ServeSettings(projector: files[path]?.projector, draft: files[path]?.draft, lora: files[path]?.lora)
+                    settings["--language-only"] = textOnly
+                    if !local.missing, let prepared = runtime.preparedLocal(path, settings: settings) {
+                        local.family = prepared.family
+                        local.quantizableWeights = prepared.quantizableWeights
+                        local.reasoning = prepared.reasoning
+                    }
+                    return local
+                }
+                return (models, downloads.filter { FileManager.default.fileExists(atPath: $0.path) })
             }.value
             guard count == listings else { return }
-            let found = models + local.map { model in
-                var model = model
-                model.family = prepared[model.id]
-                return model
-            }
+            // A download can finish while this listing is still looking at the old folders.
+            if downloaded == downloads && cached != downloads { downloaded = cached }
             let all = found + listedModels.filter { model in
                 server.running && server.model == model.id && !found.contains { $0.id == model.id }
             }
@@ -736,41 +792,96 @@ final class AppState {
 
     /// Takes model files off the list, and what they started with; the files stay where they are.
     func removeLocal(_ path: String) {
+        if case .component(_, let target) = installer.work, target == path {
+            installer.cancel()
+            installer.dismissFailure()
+        }
         localModels.removeAll { $0 == path }
         modelFiles[path] = nil
         refresh()
     }
 
-    /// What model files on this Mac start with besides: a GGUF's vision projector, without which
-    /// it serves text alone, and a draft in place of its family's released one.
+    /// File overrides belong to one model. Only a local GGUF can supply its own projector.
     struct ModelFiles: Equatable {
         var projector: String?
         var draft: String?
+        var lora: String?
+        var chatTemplate: String?
     }
 
-    /// What each of the model files on this Mac starts with besides, by its path, kept as they
-    /// are set; read once, as the rows that show them render often.
     var modelFiles: [String: ModelFiles] = [:] {
         didSet {
-            let kept = modelFiles.filter { $0.value != ModelFiles() }
-                .mapValues { ["projector": $0.projector, "draft": $0.draft].compactMapValues { $0 } }
+            guard oldValue != modelFiles else { return }
+            let kept = modelFiles.filter { $0.value != ModelFiles() }.mapValues {
+                ["projector": $0.projector, "draft": $0.draft, "lora": $0.lora,
+                 "chatTemplate": $0.chatTemplate].compactMapValues { $0 }
+            }
             defaults.set(kept, forKey: Preference.localModelFiles)
+            if localModels.contains(where: { oldValue[$0] != modelFiles[$0] }) { refresh() }
         }
     }
 
-    /// The model files' projector and draft `defaults` keep.
     private static func keptModelFiles(_ defaults: UserDefaults) -> [String: ModelFiles] {
         let kept = defaults.dictionary(forKey: Preference.localModelFiles) as? [String: [String: String]] ?? [:]
-        return kept.mapValues { ModelFiles(projector: $0["projector"], draft: $0["draft"]) }
+        return kept.mapValues {
+            ModelFiles(projector: $0["projector"], draft: $0["draft"], lora: $0["lora"], chatTemplate: $0["chatTemplate"])
+        }
     }
 
-    /// The settings `model` starts with: the launch options it takes, and, for model files on this
-    /// Mac, their own projector and draft.
+    /// The download history is independent of any model's current override.
+    private var downloaded: [InstalledComponent]
+
+    func components(_ kind: ModelComponent) -> [InstalledComponent] {
+        downloaded.filter { $0.kind == kind }
+    }
+
+    func componentPath(_ kind: ModelComponent, for model: String) -> String? {
+        switch kind {
+        case .draft: modelFiles[model]?.draft
+        case .lora: modelFiles[model]?.lora
+        }
+    }
+
+    func setComponent(_ kind: ModelComponent, path: String?, for model: String) {
+        guard componentPath(kind, for: model) != path else { return }
+        switch kind {
+        case .draft: modelFiles[model, default: ModelFiles()].draft = path
+        case .lora: modelFiles[model, default: ModelFiles()].lora = path
+        }
+    }
+
+    func downloadComponent(_ kind: ModelComponent, repo: String, for model: String) {
+        guard ready, !installer.running, isInstalled(model) else { return }
+        installer.install(repo, .component(kind, model: model))
+    }
+
+    private func didDownload(_ component: InstalledComponent, for model: String) {
+        guard ready, isInstalled(model) else { return }
+        let latest = [component] + downloaded.filter {
+            $0.kind != component.kind || ($0.repo != component.repo && $0.path != component.path)
+        }
+        downloaded = latest
+        if let data = try? PropertyListEncoder().encode(latest) {
+            defaults.set(data, forKey: Preference.components)
+        }
+        setComponent(component.kind, path: component.path, for: model)
+    }
+
+    /// Combine the model’s own files with the launch options its family supports.
     func settings(for model: String) -> ServeSettings {
-        var settings = options.usable(by: family(of: model))
+        let family = family(of: model)
+        var settings = requestedSettings(for: model).usable(by: family)
+        settings.takesWeights = family.uses("--weights")
+        return settings
+    }
+
+    private func requestedSettings(for model: String) -> ServeSettings {
+        var settings = options
         let files = modelFiles[model]
-        settings.projector = files?.projector
+        if model.hasPrefix("/") { settings.projector = files?.projector }
         settings.draft = files?.draft
+        settings.lora = files?.lora
+        settings.chatTemplate = files?.chatTemplate
         return settings
     }
 
@@ -800,7 +911,7 @@ final class AppState {
     /// The models installed text only, Text only off, whose family serves images: installations
     /// made before Splash served them (Inkling-2-Mini's before 1.7.3). A check for updates takes
     /// the vision tower in, as a start that reaches the Hub does (`_lacks_tower` in
-    /// `install/upstream.py`); the app's starts ask the Hub nothing (`--offline`).
+    /// `install/upstream.py`); the app's starts ask the Hub nothing about the model (`--offline`).
     var awaitingVision: [InstalledModel] {
         installed.filter { model in
             model.towerless && !model.textOnly && !settings(for: model.id).textOnly
@@ -812,9 +923,10 @@ final class AppState {
     /// named before its own (`former_drafts` in `install/families.py`), as Splash before 1.8.0
     /// installed Qwen4-35B-A3B's. A check for updates, which names that option as set, installs the
     /// family's own there, as a start that reaches the Hub does (`_resolve_draft` in
-    /// `install/upstream.py`); the app's starts ask the Hub nothing (`--offline`).
+    /// `install/upstream.py`); the app's starts ask the Hub nothing about the model (`--offline`).
     var awaitingDraft: [InstalledModel] {
         installed.filter { model in
+            guard modelFiles[model.id]?.draft == nil else { return false }
             let textOnly = settings(for: model.id).textOnly
             guard let draft = textOnly == model.textOnly ? model.draft : textOnly ? model.textOnlyDraft : nil,
                   let family = model.family.flatMap({ families[$0] })

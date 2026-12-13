@@ -73,8 +73,8 @@ The combined Python suite ran 766 tests: 764 passed and two opt-in external CLI
 routing tests were skipped. Production/CPU/sanitizers and Python 3.12–3.14 CI
 passed, as did the full Metal gate with shader validation on M5 Pro 20.
 
-The real HTTP smoke and ABBA tools accept `--kv-format int8|bf16` and check
-the running format and its quantization/scale identity. M5 Pro 20 HTTP ABBA
+These HTTP smoke and ABBA runs checked the running INT8 and BF16 formats
+and their quantization and scale types. M5 Pro 20 HTTP ABBA
 against main passed transcript/usage equality and the unchanged 2% regression
 limit for both models (three samples per build, 2K/8K cold and cached requests,
 plus 64-token decode). Native 256K runs establish completion and cache/resource
@@ -108,6 +108,10 @@ focused reproducer check, not a general task-quality or long-generation bound.
 Diagnostic capture code and model tensors are not part of production sources.
 
 ## Qwen4-35B-A3B's NVFP4 KV
+
+The HTTP smoke test takes `--kv-format nvfp4`. It checks that
+`/status` reports `identity.kv.format` as `nvfp4`, `quantization` as
+`e2m1_block16` and `scale_type` as `float8_e4m3`.
 
 `--kv-format nvfp4` stores Qwen4-35B-A3B's target KV as the model was trained
 to read it (vLLM's `_store_qat_row`, SGLang's `fp4_quant_blocks` with

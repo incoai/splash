@@ -32,19 +32,31 @@ from __future__ import annotations
 import functools
 import json
 import os
+import socket
 import sys
 import tempfile
 from contextlib import redirect_stdout
 from pathlib import Path
 
-from . import hub, models, paths, upstream
+if __name__ == "__main__" and not __package__:
+    # The desktop app invokes the same helper by script path under -I.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    __package__ = "install"
+
+from . import assembly, families, hub, models, paths, upstream
 from .models import ModelError
 
 __all__ = ["ModelError", "prepare_local_model"]
 
 
 def prepare_local_model(
-    target, draft=None, *, mmproj=None, language_only=False, models_dir=paths.MODELS
+    target,
+    draft=None,
+    *,
+    mmproj=None,
+    lora=None,
+    language_only=False,
+    models_dir=paths.MODELS,
 ):
     """Prepare the target and its DFlash2 draft for the server, and return
     the directory the server loads, an absolute pathlib.Path.
@@ -68,6 +80,11 @@ def prepare_local_model(
     vision tower is in its checkpoint, and it serves images unless
     language_only, or unless the engine refuses its tower and its family
     serves text instead (Inkling-2-Mini), which a printed line says.
+    lora: the directory of a PEFT LoRA adapter trained for the target
+    (adapter_config.json and adapter_model.safetensors), which the engine
+    applies to the target's projections as it runs, the quantized weights
+    unchanged. For the modules it accepts and their ranks and scales, see
+    docs/models.md, LoRA adapters.
     language_only: serve text only.
     models_dir: where prepared models are kept, Splash's own models
     directory by default. Preparations there run one at a time, beside the
@@ -93,21 +110,22 @@ def prepare_local_model(
     """
     target = _path(target)
     try:
-        return _prepare_paths(target, draft, mmproj, language_only, models_dir)
+        return _prepare_paths(target, draft, mmproj, lora, language_only, models_dir)
     except ModelError as error:
         raise type(error)(f"cannot prepare {target}: {error}") from None
 
 
-def _prepare_paths(target, draft, mmproj, language_only, models_dir):
+def _prepare_paths(target, draft, mmproj, lora, language_only, models_dir):
     """prepare_local_model of an absolute target, whose ModelError gives the
     reason alone."""
     draft = None if draft is None else _path(draft)
     mmproj = None if mmproj is None else _path(mmproj)
+    lora = None if lora is None else _path(lora)
     models_root = Path(models_dir).expanduser().resolve()
-    return _prepare(target, draft, mmproj, language_only, models_root)
+    return _prepare(target, draft, mmproj, lora, language_only, models_root)
 
 
-def _prepare(target, draft, mmproj, language_only, models_root):
+def _prepare(target, draft, mmproj, lora, language_only, models_root):
     """prepare_local_model, of its paths made absolute."""
     if mmproj and language_only:
         raise ModelError(
@@ -123,16 +141,25 @@ def _prepare(target, draft, mmproj, language_only, models_root):
         raise ModelError(
             f"mmproj {mmproj} is not a file: a vision projector is a GGUF file"
         )
+    adapter = _lora_files(lora) if lora else {}
     link = models.local_selection_link(
-        models_root, target, draft, mmproj, language_only
+        models_root, target, draft, mmproj, language_only, lora
     )
     with tempfile.TemporaryDirectory(prefix="splash-target-") as scratch:
         source, inspected = _inspect(target, mmproj, language_only, Path(scratch))
         inspected = _prepared_tower(target, mmproj, source, inspected, Path(scratch))
+        tokenizer, files = None, {}
+        if inspected.tokenizer is not None:
+            tokenizer, files = upstream.borrowed_tokenizer(
+                source, inspected.tokenizer, lambda: _release(inspected.tokenizer)
+            )
         repo = _draft(inspected.family, draft)
-        files = upstream.draft_files(repo, inspected)
+        files |= upstream.draft_files(repo, inspected)
     files |= {path: source.paths[name] for path, name in inspected.files.items()}
-    record = upstream.assembly_record(str(target), inspected, source, repo)
+    files |= adapter
+    record = upstream.assembly_record(
+        str(target), inspected, source, repo, tokenizer=tokenizer
+    )
     return upstream.publish(models_root, link, record, files)
 
 
@@ -149,7 +176,7 @@ def _prepared_tower(target, mmproj, source, inspected, scratch):
             inspected,
             source.paths,
             scratch,
-            lambda: upstream.mlx_target(source, True),
+            lambda: upstream.mlx_target(source, True, scratch),
         )
     except models.VisionError as error:
         fix = "omit mmproj" if mmproj else "pass language_only=True"
@@ -157,6 +184,87 @@ def _prepared_tower(target, mmproj, source, inspected, scratch):
     if checked is not inspected:
         print(f"{target} serves text only: {checked.vision_note}.", flush=True)
     return checked
+
+
+def _lora_files(lora):
+    """The assembly's files of the PEFT LoRA adapter in the directory lora
+    (assembly.LORA_FILES), which the engine checks as it loads them."""
+    files = {"lora/" + name: lora / name for name in assembly.LORA_FILES}
+    missing = [path.name for path in files.values() if not path.is_file()]
+    if missing:
+        raise ModelError(
+            f"lora {lora} is not a PEFT LoRA adapter's directory: it holds no "
+            + " and no ".join(missing)
+        )
+    return files
+
+
+def _from_installation(args):
+    """Serve the exact installed target with this start's local components.
+
+    Keep its tokenizer (including borrowed files), target shards and chosen
+    vision projector. Do not re-select a target from a cache that might now
+    contain different variants, or fall back to a draft the user replaced.
+    """
+    root = args.models.resolve()
+    link = Path(args.target)
+    resolved = link.resolve(strict=True)
+    record = assembly.recorded(resolved)
+    if (
+        not record
+        or not assembly.matches_hub_model(record, args.installed)
+        or resolved.parent != root / ".resolved"
+    ):
+        raise ModelError(f"{link} is not an installation of {args.installed}")
+    selected = {
+        name: entry
+        for name, entry in record["files"].items()
+        if not (args.language_only and name.startswith("vision/"))
+        and not (args.draft_model and name.startswith("draft/"))
+        and not name.startswith("lora/")
+    }
+    component = upstream.component_link(root, link)
+    previous = assembly.recorded(component)
+    # Only target shards always came from the verified base. A local draft
+    # can name the very same path as an installed draft without checking it.
+    cached = {}
+    if previous and previous["sources"]["target"] == record["sources"]["target"]:
+        cached = {n: e for n, e in previous["files"].items() if n.startswith("target/")}
+    checked = assembly.verify_files(resolved, selected, previous=cached)
+    files = {name: Path(entry["path"]) for name, entry in selected.items()}
+    if args.language_only:
+        record["vision_format"] = "none"
+    if args.lora:
+        files.update(_lora_files(_path(args.lora)))
+    if args.draft_model:
+        draft = hub.Repository.local_directory(args.draft_model)
+        family = families.named(record["family"])
+        if family is None:
+            raise ModelError(f"unknown installed family {record['family']}")
+        # model-check reads only headers, also from the installed shards.
+        target = upstream.Target(
+            record["target_format"],
+            record["vision_format"],
+            resolved / "config.json",
+            resolved / "target",
+            family,
+            {},
+        )
+        files.update(upstream.draft_files(draft, target))
+        record["sources"]["draft"] = draft.identity()
+
+    def handoff(held):
+        with socket.socket(fileno=args.handoff) as sender:
+            socket.send_fds(sender, [b"H"], [held.fileno()])
+
+    return upstream.publish(
+        root,
+        component,
+        record,
+        files,
+        base=(link, resolved, checked),
+        handoff=handoff if args.handoff is not None else None,
+    )
 
 
 def _path(value) -> Path:
@@ -181,7 +289,7 @@ def _inspect(target, mmproj, language_only, scratch):
                 )
             try:
                 inspected = upstream.with_text_fallback(
-                    lambda text_only: upstream.mlx_target(repo, text_only),
+                    lambda text_only: upstream.mlx_target(repo, text_only, scratch),
                     language_only,
                 )
             except models.VisionError as error:
@@ -289,6 +397,28 @@ def _projector(mmproj, repo, family):
     return mmproj.name, header
 
 
+def _release(release):
+    """The repository of release (families.TokenizerRelease), whose tokenizer
+    serves a target that holds only its tiktoken tokenizer, at its commit,
+    from the Hugging Face cache, with no request to the Hub: its snapshot must
+    hold the tokenizer files (upstream.release_tokenizer)."""
+    compat = upstream.TOKENIZER_COMPAT
+    try:
+        source = hub.Repository.resolve(
+            release.repo,
+            release.revision,
+            unreachable="preparing local files asks no Hub",
+        )
+        upstream.release_tokenizer(source)
+    except ModelError as error:
+        raise ModelError(
+            f"it holds only a tiktoken tokenizer, which Splash does not load, and "
+            f"its tokenizer is {release.repo}'s {compat}: {error}; run 'hf download "
+            f'{release.repo} --revision {release.revision} --include "{compat}*"\''
+        ) from None
+    return source
+
+
 def _draft(family, draft):
     """The draft's files: the directory draft, or else, without one, the
     draft released for family at the commit the Hugging Face cache records
@@ -297,6 +427,11 @@ def _draft(family, draft):
     with no request to the Hub (hub.Repository.resolve)."""
     if draft:
         return hub.Repository.local_directory(draft)
+    # Splash ships no hf command: Hugging Face's own package installs it.
+    download = (
+        f"run 'hf download {family.draft_repo}' "
+        "(hf comes with 'pip install -U huggingface_hub')"
+    )
     try:
         return upstream.family_draft(
             family,
@@ -304,13 +439,12 @@ def _draft(family, draft):
                 name,
                 unreachable="no draft was given, and preparing local files asks no Hub",
             ),
-            f"run 'hf download {family.draft_repo}' to draft with it",
+            f"{download} to draft with it",
         )
     except ModelError as error:
         raise ModelError(
-            f"{error}; run 'hf download {family.draft_repo}', or pass a local "
-            f"{family.name} DFlash2 draft directory with --draft-model on the "
-            "command line or draft= in Python"
+            f"{error}; {download}, or pass a local {family.name} DFlash2 draft "
+            "directory with --draft-model on the command line or draft= in Python"
         ) from None
 
 
@@ -325,21 +459,28 @@ def _main(argv=None):
 
     parser = argparse.ArgumentParser(description="Prepare local Splash model files")
     parser.add_argument("target")
+    parser.add_argument("--installed", metavar="MODEL")
+    parser.add_argument("--handoff", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--models", type=Path, default=paths.MODELS)
     parser.add_argument("--draft-model")
     parser.add_argument("--mmproj")
+    parser.add_argument("--lora")
     parser.add_argument("--language-only", action="store_true")
     args = parser.parse_args(argv)
     try:
         models.take_stop_signals()
         with redirect_stdout(sys.stderr):
-            prepared = _prepare_paths(
-                _path(args.target),
-                args.draft_model,
-                args.mmproj,
-                args.language_only,
-                args.models,
-            )
+            if args.installed:
+                prepared = _from_installation(args)
+            else:
+                prepared = _prepare_paths(
+                    _path(args.target),
+                    args.draft_model,
+                    args.mmproj,
+                    args.lora,
+                    args.language_only,
+                    args.models,
+                )
         print(prepared)
     except ModelError as error:
         print(json.dumps(serve_record.failure(serve_record.MODEL, str(error))))

@@ -26,6 +26,7 @@ from dev.tests.installer_fixtures import (
     fixture,
     ista_qwen4,
     linked_table,
+    mlx_shards,
     mlx_target,
     prepared_towers,
     selection,
@@ -45,12 +46,7 @@ def vision_target(root):
         "language_model.lm_head.weight": "model-00002-of-00002.safetensors",
     }
     mlx_target(root, DENSE)
-    (root / "model.safetensors").unlink()
-    (root / "model.safetensors.index.json").write_text(
-        json.dumps({"weight_map": shards})
-    )
-    for name in set(shards.values()):
-        (root / name).write_text(name)
+    mlx_shards(root, DENSE, shards, "model-00002-of-00002.safetensors")
     (root / "preprocessor_config.json").write_text(json.dumps(PROCESSOR))
 
 
