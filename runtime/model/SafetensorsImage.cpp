@@ -601,8 +601,12 @@ private:
       repack.sources.push_back(std::move(part));
       image_.expertRepack(std::move(repack));
       std::vector<float> values = expertScaleValues(source.name, experts);
-      if (!source.expertScale.empty()) {
-        const SourceTensor &tensor = require(source.expertScale, {"F32", "BF16"}, {experts});
+      // Its expertScale tensor's values are read where the checkpoint holds
+      // them: a checkpoint of headers alone has it checked, its 1s kept.
+      const SourceTensor *expertScale =
+          source.expertScale.empty() ? nullptr : &require(source.expertScale, {"F32", "BF16"}, {experts});
+      if (expertScale && checkpoint_.holdsValues()) {
+        const SourceTensor &tensor = *expertScale;
         std::vector<uint8_t> stored(tensor.bytes);
         tensor.read(0, stored);
         for (uint64_t expert = 0; expert < experts; ++expert) {

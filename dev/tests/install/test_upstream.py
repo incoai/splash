@@ -250,12 +250,20 @@ class UpstreamTest(unittest.TestCase):
 
     def test_family_is_identified_by_architecture_not_name(self):
         # The engine's check (its model-check command), with and without the
-        # draft, of each family's MLX checkpoint (Inkling 2's release's).
+        # draft, of each family's MLX checkpoint (Inkling 2's release's), and
+        # with its shard's headers alone, which it plans without their data,
+        # as the installer checks them before any download.
         for family in families.FAMILIES:
-            config = mlx_target(self.root / family.name, family) / "config.json"
+            target = mlx_target(self.root / family.name, family)
+            config = target / "config.json"
             draft = draft_dir(self.root / family.name / "draft", family)
             vision = "safetensors" if family.vision else "none"
-            for arguments in ({}, {"draft": draft / "config.json"}):
+            for arguments in (
+                {},
+                {"draft": draft / "config.json"},
+                {"headers": target},
+                {"headers": target, "draft": draft / "config.json"},
+            ):
                 self.assertIs(
                     upstream.check_model("mlx-affine", vision, config, **arguments),
                     family,
