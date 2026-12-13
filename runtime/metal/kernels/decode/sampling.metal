@@ -1993,37 +1993,39 @@ inline void argmax_shard(TargetRow row, uint shard, device float &partial_value,
     }
   }
 
-  device const float4 *vector_logits =
-      reinterpret_cast<device const float4 *>(row.logits + vector_begin);
-  if (unconstrained) {
-    for (uint v = thread_index; v < vectors; v += 256u) {
-      const float4 vec = vector_logits[v];
-      const uint base_tok = vector_begin + (v << 2);
-      for (uint k = 0; k < 4u; ++k) {
-        const float value = vec[k];
-        if (unselectable_logit(value))
-          continue;
-        const uint token = base_tok + k;
-        if (value > best || (value == best && token < best_index)) {
-          best = value;
-          best_index = token;
+  if (vectors > 0u) {
+    device const float4 *vector_logits =
+        reinterpret_cast<device const float4 *>(row.logits + vector_begin);
+    if (unconstrained) {
+      for (uint v = thread_index; v < vectors; v += 256u) {
+        const float4 vec = vector_logits[v];
+        const uint base_tok = vector_begin + (v << 2);
+        for (uint k = 0; k < 4u; ++k) {
+          const float value = vec[k];
+          if (unselectable_logit(value))
+            continue;
+          const uint token = base_tok + k;
+          if (value > best || (value == best && token < best_index)) {
+            best = value;
+            best_index = token;
+          }
         }
       }
-    }
-  } else {
-    for (uint v = thread_index; v < vectors; v += 256u) {
-      const float4 vec = vector_logits[v];
-      const uint base_tok = vector_begin + (v << 2);
-      for (uint k = 0; k < 4u; ++k) {
-        const uint token = base_tok + k;
-        if (!row.admits(token))
-          continue;
-        const float value = vec[k];
-        if (unselectable_logit(value))
-          continue;
-        if (value > best || (value == best && token < best_index)) {
-          best = value;
-          best_index = token;
+    } else {
+      for (uint v = thread_index; v < vectors; v += 256u) {
+        const float4 vec = vector_logits[v];
+        const uint base_tok = vector_begin + (v << 2);
+        for (uint k = 0; k < 4u; ++k) {
+          const uint token = base_tok + k;
+          if (!row.admits(token))
+            continue;
+          const float value = vec[k];
+          if (unselectable_logit(value))
+            continue;
+          if (value > best || (value == best && token < best_index)) {
+            best = value;
+            best_index = token;
+          }
         }
       }
     }
