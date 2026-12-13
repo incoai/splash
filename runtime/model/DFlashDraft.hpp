@@ -21,10 +21,11 @@
 namespace splash::model {
 
 struct DFlashDraftRingLayer final {
-  // K is [head][ring_position][dimension].
+  // K is [head][slot][dimension]; sliding layers wrap modulo window, full layers are linear.
   metal::MetalBuffer keys;
-  // V is [head][dimension][ring_position].
+  // V is [head][dimension][slot]; stride between dimensions is kvSlots.
   metal::MetalBuffer values;
+  uint32_t kvSlots = SPLASH_DRAFT_SLIDING_WINDOW;
 };
 
 // A lane's draft rings: every draft layer's keys and values of the last
@@ -91,6 +92,10 @@ struct DFlashDraftLayout final {
   // (is_causal), as Qwen4-35B-A3B's drafts were trained, or all of them, as
   // the other families' drafts were.
   bool causalAttention = false;
+  // Bitmask of full_attention layers (bit l set => window == 0, linear KV of
+  // fullKvSlots slots, bidirectional over the block). Default 0 = all sliding.
+  uint64_t fullLayerMask = 0;
+  uint32_t fullKvSlots = SPLASH_DRAFT_SLIDING_WINDOW;
   // The target layer ids whose rows the draft reads, ascending, as its
   // target's family names them (QwenTargetDimensions::draftReadsLayerInputs,
   // draftReadsNextMix):
@@ -103,17 +108,31 @@ struct DFlashDraftLayout final {
   // from a root without draft/ decodes with plain steps, a row a lane.
   [[nodiscard]] constexpr bool absent() const noexcept { return layers == 0; }
   [[nodiscard]] constexpr DraftStateLayout stateLayout() const noexcept {
-    return {layers, kvHeads, attentionHeadDimension, hiddenSize};
+    return {layers, kvHeads, attentionHeadDimension, hiddenSize, fullLayerMask,
+            fullLayerMask ? fullKvSlots : uint32_t{SPLASH_DRAFT_SLIDING_WINDOW}};
   }
   [[nodiscard]] constexpr std::span<const uint32_t> targetLayerIds() const noexcept {
     return {targetLayers.data(), targetLayerCount};
   }
   // A row of the target rows it reads: one of hiddenSize values per layer.
   [[nodiscard]] constexpr uint32_t targetHiddenSize() const noexcept { return hiddenSize * targetLayerCount; }
+  [[nodiscard]] constexpr bool isFullLayer(uint32_t layer) const noexcept {
+    return layer < 64 && ((fullLayerMask >> layer) & 1ULL) != 0;
+  }
+  [[nodiscard]] constexpr DraftLayerWindowParams layerWindowParams(uint32_t layer) const noexcept {
+    return isFullLayer(layer)
+               ? DraftLayerWindowParams{0u, fullKvSlots}
+               : DraftLayerWindowParams{SPLASH_DRAFT_SLIDING_WINDOW, SPLASH_DRAFT_SLIDING_WINDOW};
+  }
   [[nodiscard]] constexpr ops::DraftAttentionShape attentionShape() const noexcept {
     return {hiddenSize, dynamicSize, qkvSize, attentionSize,
             attentionSize / attentionHeadDimension, kvHeads,
             attentionHeadDimension, causalAttention};
+  }
+  [[nodiscard]] constexpr ops::DraftAttentionShape fullAttentionShape() const noexcept {
+    return {hiddenSize, dynamicSize, qkvSize, attentionSize,
+            attentionSize / attentionHeadDimension, kvHeads,
+            attentionHeadDimension, false};
   }
   // The key and value columns of the fused QKV projection, all the context
   // writers read.
