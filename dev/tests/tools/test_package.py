@@ -174,6 +174,7 @@ class PackageTests(unittest.TestCase):
                     (root / "server/chat-assets" / name).read_bytes(),
                 )
             self.assertTrue((stage / "server/clef.py").is_file())
+            self.assertTrue((stage / "server/clef_images.py").is_file())
             self.assertEqual(
                 {p.name for p in (stage / "runtime").iterdir()},
                 {"clef"},

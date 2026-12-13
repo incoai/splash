@@ -3,6 +3,7 @@
 import base64
 import json
 from pathlib import Path
+from typing import NotRequired, TypedDict
 
 import regex
 
@@ -181,13 +182,29 @@ def _render(value) -> str:
     )
 
 
+VISION_START = 248053
+VISION_END = 248054
+IMAGE_PAD = 248056
+
+
+class EncodedRecord(TypedDict):
+    ids: list[int]
+    questions: list[list[int]]
+    options: list[list[int]]
+    counts: list[int]
+    types: list[int]
+    labels: list[list[str]]
+    images: NotRequired[list[dict[str, str | int]]]
+
+
 def encode_clef_record(
-    tokenizer: Qwen4Tokenizer, body: dict, specs, limit: int = 16384
-):
+    tokenizer: Qwen4Tokenizer, body, specs, limit: int = 16384, images=()
+) -> EncodedRecord:
     ids: list[int] = []
     questions: list[list[int]] = []
     options: list[list[int]] = []
     labels: list[list[str]] = []
+    wire_images: list[dict[str, str | int]] = []
 
     def append(text: str) -> list[int]:
         start = len(ids)
@@ -196,12 +213,30 @@ def encode_clef_record(
             raise ValueError(f"Clef input exceeds {limit} tokens")
         return [start, len(ids)]
 
+    def append_ids(new_ids) -> None:
+        ids.extend(new_ids)
+        if len(ids) > limit:
+            raise ValueError(f"Clef input exceeds {limit} tokens")
+
     append(
         "<|im_start|>system\nRead the complete state and schema. Decide every field jointly. "
         "Each answer must be exactly one of that field's allowed options.<|im_end|>\n"
         "<|im_start|>user\nSTATE:\n"
     )
     append(_render(body["state"]))
+    for image in images:
+        append_ids([VISION_START])
+        start = len(ids)
+        append_ids([IMAGE_PAD] * image.tokens)
+        append_ids([VISION_END])
+        wire_images.append(
+            {
+                "start": start,
+                "grid_height": image.grid_height,
+                "grid_width": image.grid_width,
+                "pixels": base64.b64encode(image.pixels).decode("ascii"),
+            }
+        )
     append("\n\nSCHEMA FIELDS:\n")
     for index, (qid, spec) in enumerate(specs, 1):
         append(f"\nFIELD {index}\nID: {qid}\nTYPE: {spec.kind}\nINSTRUCTION: ")
@@ -240,7 +275,7 @@ def encode_clef_record(
     )
     types = [("noul", "choice", "score").index(spec.kind) for _, spec in specs]
     counts = [len(group) for group in labels]
-    return {
+    encoded: EncodedRecord = {
         "ids": ids,
         "questions": questions,
         "options": options,
@@ -248,3 +283,6 @@ def encode_clef_record(
         "types": types,
         "labels": labels,
     }
+    if wire_images:
+        encoded["images"] = wire_images
+    return encoded

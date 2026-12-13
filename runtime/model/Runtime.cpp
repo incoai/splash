@@ -7,6 +7,7 @@
 #include "Checked.hpp"
 #include "StderrLine.hpp"
 #include "model/ExpertStore.hpp"
+#include "model/ImagePositions.hpp"
 #include "model/KvBlockCache.hpp"
 #include "model/KvHistoryStream.hpp"
 #include "model/LookupProposals.hpp"
@@ -929,33 +930,6 @@ struct Runtime::Impl {
 
   static bool samplingEnabled(const Request &entry) noexcept {
     return samplingPolicy(entry).samples();
-  }
-
-  // Qwen3.5 M-RoPE: text rows advance one counter shared by all three axes;
-  // an image's rows spread over (t, h, w) from the counter at the image start
-  // and the counter then advances by max(merged height, merged width).
-  static std::array<uint32_t, 3> ropePosition(const Request &entry,
-                                              uint64_t logical) {
-    int64_t delta = 0;
-    for (const ImageState &image : entry.images) {
-      const ImageSpan &span = image.span;
-      if (logical < span.offset)
-        break;
-      const uint32_t mergedHeight = span.gridHeight / 2;
-      const uint32_t mergedWidth = span.gridWidth / 2;
-      const uint32_t start =
-          static_cast<uint32_t>(static_cast<int64_t>(span.offset) + delta);
-      if (logical < span.end()) {
-        const uint32_t local = static_cast<uint32_t>(logical - span.offset);
-        return {start, start + local / mergedWidth,
-                start + local % mergedWidth};
-      }
-      delta += static_cast<int64_t>(std::max(mergedHeight, mergedWidth)) -
-               static_cast<int64_t>(span.tokens);
-    }
-    const uint32_t position =
-        static_cast<uint32_t>(static_cast<int64_t>(logical) + delta);
-    return {position, position, position};
   }
 
   uint64_t embeddingBytes(const ImageSpan &span) const {
@@ -2041,7 +2015,7 @@ struct Runtime::Impl {
       const uint32_t token = item.inputTokens[index];
       if (token >= geometry.target.vocabularySize) throw std::invalid_argument("prompt token is out of vocabulary");
       tokens[row + index] = token;
-      const std::array<uint32_t, 3> rotary = ropePosition(entry, item.logicalPosition + index);
+      const std::array<uint32_t, 3> rotary = imageRopePosition(entry.images, item.logicalPosition + index);
       std::copy(rotary.begin(), rotary.end(), positions + (uint64_t{row} + index) * 3);
     }
   }
@@ -2049,7 +2023,7 @@ struct Runtime::Impl {
   // A request as the target reads it beyond a step's rows: its tokens, a
   // prefill's its prompt, and their RoPE positions.
   static QwenTargetRequest targetRequest(const Request &entry) {
-    return {entry.tokens, [&entry](uint64_t logical) { return ropePosition(entry, logical); }};
+    return {entry.tokens, [&entry](uint64_t logical) { return imageRopePosition(entry.images, logical); }};
   }
 
   // The states a sequence of `rows` rows captures inside them, in their
@@ -2638,7 +2612,7 @@ struct Runtime::Impl {
                                                          std::span<const ModelBatchItem> items) {
     std::array<uint32_t, kLaneCount> anchors{};
     for (size_t lane = 0; lane < entries.size(); ++lane)
-      anchors[lane] = ropePosition(*entries[lane], items[lane].logicalPosition)[0];
+      anchors[lane] = imageRopePosition(entries[lane]->images, items[lane].logicalPosition)[0];
     return anchors;
   }
 

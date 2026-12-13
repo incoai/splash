@@ -1,8 +1,8 @@
 # Clef-2 decision API
 
-`./splash serve-clef` serves Cloudflare's original Clef-2 text model with its
+`./splash serve-clef` serves Cloudflare's original Clef-2 model with its
 matching joint head. It is a decision-only `/v1/systemone` server, not a chat
-or text-generation server. Use the original text checkpoint and matching head
+or text-generation server. Use the original multimodal checkpoint and matching head
 from the same revision; do not use an adapter or a chat checkpoint.
 
 ## Prepare the environment and checkpoint
@@ -63,6 +63,18 @@ Portable CPU fallback:
 The server binds to `127.0.0.1` only; there is no host override. `--api-key`
 adds bearer-token or `x-api-key` authentication without changing that
 loopback-only binding. A System One record accepts at most 16,384 input tokens.
+
+## Images
+
+The native Metal backend uses the checkpoint's Qwen vision tower. Add an
+`images` array of base64 data URLs (`data:image/png;base64,...`) or objects
+with `mediaType` and `base64` to the same request as `state` and `questions`.
+Images appear in array order after the state. Each resized 32 by 32 pixel
+region contributes one token, plus two boundary tokens per image. Images,
+state and schema must fit together in 16,384 tokens. The server rejects
+oversized records instead of removing images. Check `vision` and
+`input_modalities` in `/v1/models` before using images. The portable Python
+worker accepts only text and JSON. Neither backend accepts video.
 
 ## Health
 

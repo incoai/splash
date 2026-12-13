@@ -6,6 +6,7 @@
 #include "model/Bfloat16.hpp"
 #include "model/DFlashDraft.hpp"
 #include "model/ExpertStore.hpp"
+#include "model/ImagePositions.hpp"
 #include "model/Qwen4Exp.hpp"
 #include "model/QwenState.hpp"
 #include "model/QwenTarget.hpp"
@@ -14,12 +15,14 @@
 #include "model/SafetensorsTarget.hpp"
 #include "model/SparseRowStore.hpp"
 #include "model/SsdReaders.hpp"
+#include "model/VisionLoader.hpp"
 #include "model/WeightImages.hpp"
 #include "ops/ExecutionPlans.hpp"
 #include "ops/PageStorage.hpp"
 #include "ops/PagedAttention.hpp"
 #include "ops/PagedKv.hpp"
 #include "ops/RoPE.hpp"
+#include "ops/RowCopy.hpp"
 
 #import <Foundation/Foundation.h>
 #include <mach-o/dyld.h>
@@ -230,6 +233,61 @@ model::QwenTargetPrefillBuffers makePrefillBuffers(const model::PrefillArena &ar
   return buffers;
 }
 
+struct ClefImage final {
+  ImageSpan span;
+  metal::MetalBuffer embeddings;
+};
+
+// Each image is encoded once. Its embedding rows can straddle prefill chunks.
+std::vector<ClefImage> encodeImages(NSArray *records, std::span<const uint32_t> ids,
+                                    metal::MetalBackend &backend, const ops::VisionWeights &vision) {
+  if (!records) return {};
+  if (![records isKindOfClass:[NSArray class]]) throw std::invalid_argument("expected an array of Clef images");
+  if (!records.count) return {};
+  std::vector<ImageSpan> spans;
+  NSMutableArray<NSData *> *payloads = [NSMutableArray arrayWithCapacity:records.count];
+  uint32_t maxPatches = 0;
+  uint64_t totalBytes = 0;
+  for (NSDictionary *record in records) {
+    if (![record isKindOfClass:[NSDictionary class]]) throw std::invalid_argument("invalid Clef image");
+    const auto field = [&](NSString *name) {
+      const auto value = requireJsonInt(record, name, "Clef image");
+      if (value > kMaxContextTokens) throw std::invalid_argument("image field out of range");
+      return static_cast<uint32_t>(value);
+    };
+    const ops::ImageGrid grid{field(@"grid_height"), field(@"grid_width")};
+    spans.push_back({field(@"start"), grid.mergedTokens(), grid.height, grid.width});
+    maxPatches = std::max(maxPatches, static_cast<uint32_t>(grid.patches()));
+    NSString *encoded = record[@"pixels"];
+    if (![encoded isKindOfClass:[NSString class]]) throw std::invalid_argument("expected base64 RGB pixels");
+    NSData *data = [[NSData alloc] initWithBase64EncodedString:encoded options:0];
+    if (!data || data.length != grid.pixelBytes(vision.layout.patchSize))
+      throw std::invalid_argument("image pixels do not match the patch grid");
+    [payloads addObject:data];
+    totalBytes += data.length;
+  }
+  if (auto error = imageSpansValidationError(spans, ids.size(), totalBytes, vision.layout.patchSize))
+    throw std::invalid_argument(std::string(*error));
+
+  const auto encoder = ops::ImageEncoder::make(backend, vision, maxPatches);
+  std::vector<ClefImage> result;
+  for (const auto &span : spans) {
+    if (!std::all_of(ids.begin() + span.offset, ids.begin() + span.end(),
+                     [](uint32_t token) { return token == model::kQwen4_35BLayout.pleImageToken; }))
+      throw std::invalid_argument("image span must cover image placeholder tokens");
+    NSData *data = payloads[result.size()];
+    auto pixels = backend.allocateBuffer(data.length, metal::BufferStorage::Shared, "clef-image-pixels");
+    std::memcpy(pixels.contents(), data.bytes, data.length);
+    const uint64_t bytes = uint64_t{span.tokens} * vision.layout.outputHiddenSize * sizeof(uint16_t);
+    auto embeddings = backend.allocateBuffer(bytes, metal::BufferStorage::Private, "clef-image-embeddings");
+    metal::CommandGraph graph;
+    encoder->encode(graph, span.grid(), pixels, embeddings);
+    static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+    result.push_back({span, std::move(embeddings)});
+  }
+  return result;
+}
+
 struct ClefEngine final {
   metal::MetalBackend backend;
   model::WeightImages images;
@@ -239,6 +297,7 @@ struct ClefEngine final {
   ClefHead head;
   model::Qwen4ExpLayout layout;
   model::Qwen4ExpWeights weights;
+  model::VisionTowerWeights vision;
   model::QwenTargetGeometry targetGeom;
   ops::ExecutionPlans operators;
   model::RuntimeGeometry runtimeGeom;
@@ -262,6 +321,9 @@ struct ClefEngine final {
         head(checkpoint),
         layout(model::kQwen4_35BLayout),
         weights(loadWeights(options)),
+        vision(model::loadVisionTowerWeights(backend, images,
+            model::VisionLoader(options.checkpoint, model::VisionSource::Safetensors,
+                                ops::visionLayout(ops::VisionTower::Qwen, layout.hiddenSize)))),
         targetGeom(buildTargetGeometry()),
         operators(backend.capabilities(), ops::Int8Activations::Off),
         runtimeGeom(buildRuntimeGeometry()),
@@ -347,7 +409,7 @@ struct ClefEngine final {
     }
   }
 
-  std::vector<float> runBackbone(std::span<const uint32_t> ids) {
+  std::vector<float> runBackbone(std::span<const uint32_t> ids, NSArray *records) {
     if (ids.empty()) throw std::invalid_argument("Clef input is empty");
     if (ids.size() > kMaxContextTokens) throw std::invalid_argument("Clef input exceeds 16384 tokens");
     const uint32_t seqLen = static_cast<uint32_t>(ids.size());
@@ -355,6 +417,7 @@ struct ClefEngine final {
       if (id >= layout.vocabularySize)
         throw std::invalid_argument("Clef token id out of range");
 
+    const auto pictures = encodeImages(records, ids, backend, vision.tensors);
     const uint32_t pageCount = (seqLen + kv::kPageTokens - 1) / kv::kPageTokens;
     ensurePagesAllocated(pageCount);
 
@@ -379,10 +442,7 @@ struct ClefEngine final {
 
     model::QwenTargetRequest request;
     request.tokens = ids;
-    request.rotary = [](uint64_t p) -> std::array<uint32_t, 3> {
-      const uint32_t u = static_cast<uint32_t>(p);
-      return {u, u, u};
-    };
+    request.rotary = [&pictures](uint64_t p) { return model::imageRopePosition(pictures, p); };
 
     const uint32_t chunkCap = model::kPrefillRows;
     uint32_t pos = 0;
@@ -394,10 +454,8 @@ struct ClefEngine final {
       std::memcpy(tokPtr, ids.data() + pos, rows * sizeof(uint32_t));
       auto *posPtr = static_cast<uint32_t *>(targetPosBuf.contents());
       for (uint32_t r = 0; r < rows; ++r) {
-        const uint32_t p = pos + r;
-        posPtr[3 * r] = p;
-        posPtr[3 * r + 1] = p;
-        posPtr[3 * r + 2] = p;
+        const auto rotary = request.rotary(pos + r);
+        std::copy(rotary.begin(), rotary.end(), posPtr + 3 * r);
       }
 
       const uint32_t chunkPages = (pos + rows + kv::kPageTokens - 1) / kv::kPageTokens;
@@ -430,6 +488,16 @@ struct ClefEngine final {
                             .target_scale = targetGeom.ropeScaling.attentionFactor()},
                            chunkCap, targetGeom.rotaryPairs);
       target->addEmbedding(graph, inputTokensBuf, buffers.hidden[0], rows);
+      std::vector<model::QwenTargetImageRows> imageRows;
+      for (const auto &picture : pictures) {
+        const uint32_t begin = std::max(pos, picture.span.offset);
+        const uint32_t end = std::min(pos + rows, picture.span.end());
+        if (begin >= end) continue;
+        ops::RowCopy::add(graph, picture.embeddings, {begin - picture.span.offset, hiddenSize, 0},
+                          buffers.hidden[0], {begin - pos, hiddenSize, 0}, end - begin, hiddenSize);
+        imageRows.push_back({begin - pos, end - begin});
+      }
+      sequence.imageRows = imageRows;
       model::SpilledKvReads spilled;
       const std::vector<metal::MetalBuffer> outputs =
           target->addPrefill(graph, std::span(&chunk, 1), kvPages, spilled, {0, layout.layers}, nullptr);
@@ -473,8 +541,8 @@ struct ClefEngine final {
 
   std::vector<std::vector<float>> score(std::span<const uint32_t> ids, std::span<const Span> questions,
                                         std::span<const Span> options, std::span<const uint32_t> counts,
-                                        std::span<const uint32_t> types) {
-    const std::vector<float> hidden = runBackbone(ids);
+                                        std::span<const uint32_t> types, NSArray *records) {
+    const std::vector<float> hidden = runBackbone(ids, records);
     const std::vector<float> lexical = gatherLexical(ids, options);
     return head.score(HeadRequest{
         .hidden = hidden,
@@ -540,7 +608,7 @@ int serve(int argc, char **argv) {
       const Options options = parseOptions(argc, argv);
       validateCheckpoint(options.checkpoint);
       engine = std::make_unique<ClefEngine>(options);
-      emitJson(@{@"ready" : @YES, @"backend" : @"metal"});
+      emitJson(@{@"ready" : @YES, @"backend" : @"metal", @"vision" : @YES});
     } catch (const std::exception &error) {
       emitJson(@{@"error" : [NSString stringWithUTF8String:error.what()]});
       return 1;
@@ -563,7 +631,7 @@ int serve(int argc, char **argv) {
           const std::vector<uint32_t> counts = parseUintArray(req, @"counts");
           const std::vector<uint32_t> types = parseUintArray(req, @"types");
 
-          const std::vector<std::vector<float>> probs = engine->score(ids, questions, options, counts, types);
+          const auto probs = engine->score(ids, questions, options, counts, types, req[@"images"]);
           NSMutableArray *rows = [NSMutableArray arrayWithCapacity:probs.size()];
           for (const std::vector<float> &row : probs) {
             NSMutableArray *vals = [NSMutableArray arrayWithCapacity:row.size()];

@@ -47,6 +47,7 @@ SERVER_FILES = (
     "server.py",
     "clef.py",
     "clef_encode.py",
+    "clef_images.py",
     "backend.py",
     "constraints.py",
     "output.py",

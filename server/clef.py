@@ -12,6 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from .clef_encode import Qwen4Tokenizer, encode_clef_record
+from .clef_images import ClefImageError, prepare_clef_images
 from .dialects import scoring
 from .errors import (
     APIError,
@@ -97,8 +98,8 @@ def open_worker(args):
         process = subprocess.Popen(
             command,
             cwd=Path(__file__).resolve().parents[1],
-            stdin=peer,
-            stdout=peer,
+            stdin=peer.fileno(),
+            stdout=peer.fileno(),
             env={**os.environ, "HF_HUB_OFFLINE": "1", "PYTHONUTF8": "1"},
         )
         peer.close()
@@ -112,6 +113,10 @@ def open_worker(args):
                 if message.get("ready") is not True:
                     raise OSError(message.get("error", "Clef worker did not start"))
                 if backend == "metal":
+                    if message.get("vision") is not True:
+                        raise OSError(
+                            "rebuild Splash: this Clef worker cannot read images"
+                        )
                     yield NativeClefWorker(process, channel, replies, tokenizer)
                 else:
                     yield ClefWorker(process, channel, replies)
@@ -126,6 +131,8 @@ def open_worker(args):
 
 
 class ClefWorker:
+    vision = False
+
     def __init__(self, process, channel, replies):
         self.process = process
         self.channel = channel
@@ -155,11 +162,16 @@ class ClefWorker:
         return response
 
     def score(self, record, deadline):
+        body = record.get("body") or {}
+        if record.get("images") or body.get("images"):
+            raise APIError(400, "images require the native Metal Clef worker")
         response = self._exchange(record, deadline)
         return response["probabilities"], response["tokens"]
 
 
 class NativeClefWorker(ClefWorker):
+    vision = True
+
     def __init__(self, process, channel, replies, tokenizer):
         super().__init__(process, channel, replies)
         self.tokenizer = tokenizer
@@ -167,18 +179,21 @@ class NativeClefWorker(ClefWorker):
     def score(self, record, deadline):
         specs = [(qid, SimpleNamespace(**spec)) for qid, spec in record["specs"]]
         try:
+            prepared = record.get("images")
+            if prepared is None and record["body"].get("images"):
+                prepared = prepare_clef_images(
+                    record["body"]["images"], limit=ClefApp.max_context
+                )
             encoded = encode_clef_record(
-                self.tokenizer, record["body"], specs, ClefApp.max_context
+                self.tokenizer,
+                record["body"],
+                specs,
+                ClefApp.max_context,
+                images=prepared or (),
             )
         except ValueError as error:
             raise APIError(400, str(error)) from error
-        payload = {
-            "ids": encoded["ids"],
-            "questions": encoded["questions"],
-            "options": encoded["options"],
-            "counts": encoded["counts"],
-            "types": encoded["types"],
-        }
+        payload = {key: value for key, value in encoded.items() if key != "labels"}
         response = self._exchange(payload, deadline)
         rows = response["probabilities"]
         if len(rows) != len(specs):
@@ -198,13 +213,13 @@ class ClefApp:
     response_model = "Cloudflare/clef-2"
     model_names = (response_model,)
     max_context = 16384
-    vision = False
     reasoning = False
-    input_modalities = ["text"]
     request_timeout = 900
 
     def __init__(self, worker):
         self.worker = worker
+        self.vision = bool(getattr(worker, "vision", False))
+        self.input_modalities = ["text", "image"] if self.vision else ["text"]
         self.latencies = LatencyMetrics()
         self.backend = self
 
@@ -225,9 +240,22 @@ def post_clef(exchange, body, deadline):
     if body.get("model", app.response_model) != app.response_model:
         raise APIError(404, "model not found", "model_not_found")
     _, specs, details = scoring.validate_systemone(body)
-    for key in ("images", "videos"):
-        if body.get(key):
-            details.append(field_error([key], "Clef serves text and JSON only"))
+    if body.get("videos"):
+        details.append(field_error(["videos"], "Clef does not support video"))
+    prepared_images = []
+    if "images" in body and body["images"] != []:
+        if not app.vision:
+            details.append(
+                field_error(["images"], "images require the native Metal Clef worker")
+            )
+        else:
+            try:
+                prepared_images = prepare_clef_images(
+                    body["images"], limit=app.max_context
+                )
+            except ClefImageError as error:
+                loc = ["images"] if error.index is None else ["images", error.index]
+                details.append(field_error(loc, str(error)))
     if body.get("debias", "none") != "none":
         details.append(field_error(["debias"], "Clef scores all options jointly"))
     if details:
@@ -240,7 +268,10 @@ def post_clef(exchange, body, deadline):
         fields.append((qid, field))
     if exchange.client_disconnected():
         raise ConnectionResetError
-    probabilities, tokens = app.worker.score({"body": body, "specs": fields}, deadline)
+    record = {"body": body, "specs": fields}
+    if prepared_images:
+        record["images"] = prepared_images
+    probabilities, tokens = app.worker.score(record, deadline)
     answers = {}
     for qid, spec in specs:
         row = probabilities[qid]
