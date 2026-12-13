@@ -109,8 +109,9 @@ coding agents with `splash AGENT --port PORT`, typed into a new terminal of the
 window's drawer in the folder the agents work in, the last one chosen, whose
 environment holds the running server's API key. The app keeps the launch options in
 \`LaunchOption.all\`. It sets the model and offline mode itself. The command
-line also offers \`--revision\`, \`--draft-revision\`, \`--reasoning-effort\`
-and \`--ple-file-cache\`.
+line also offers \`--revision\`, \`--draft-revision\`, \`--reasoning-effort\`,
+\`--ple-file-cache\`, Gemma 4's \`--mtp-depth\`, \`--mtp-precision\`,
+\`--mtp-keep-list\` and \`--output-keep-list\`, and \`--log-reuse-divergence\`.
 
 On the Server screen, open a model’s **…** menu or right-click the row.
 For both downloaded and local models, **LoRA Adapter** and **Draft Model**
