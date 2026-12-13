@@ -139,13 +139,14 @@ SafetensorsTargetPlan safetensorsTargetPlan(const Gemma4Layout &layout) {
               throw WeightStoreError(
                   "the checkpoint holds no Gemma 4 token table: " + std::string(kMlxTable) + " (mlx-vlm's)" +
                   (checkpoint.find("model.embed_tokens.weight") ? "; a text-only mlx-lm conversion (model.*) is not read" : ""));
-            return SafetensorsTargetPlan::Images{
-                safetensors::planTargetImages(
-                    checkpoint, layout, layout.layers, options,
-                    [&](uint32_t index) { return mlxLayerSections(layout, index); },
-                    {{gguf::Section::Kind::Norm, std::string(kMlxModel) + "norm.weight", layout.hiddenSize}},
-                    mlxSources),
-                true};
+            std::vector<gguf::Image> images = safetensors::planTargetImages(
+                checkpoint, layout, layout.layers, options,
+                [&](uint32_t index) { return mlxLayerSections(layout, index); },
+                {{gguf::Section::Kind::Norm, std::string(kMlxModel) + "norm.weight", layout.hiddenSize}}, mlxSources);
+            // The head image (TargetImages::head) computes logits alone, of
+            // whichever rows an output keep-list gathers.
+            images[layout.layers].cacheFree = true;
+            return SafetensorsTargetPlan::Images{std::move(images), true};
           }};
 }
 

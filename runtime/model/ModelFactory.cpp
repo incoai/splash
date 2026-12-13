@@ -210,7 +210,7 @@ LoadedModel loadModel(metal::MetalBackend &backend,
   records.insert(records.end(), result.vision.files.begin(),
                  result.vision.files.end());
   result.manifestFingerprintSha256 = weightManifestFingerprint(records);
-  result.cacheFingerprintSha256 = cacheFingerprint(result.descriptor, std::move(records));
+  result.cacheFingerprintSha256 = cacheFingerprint(std::move(records));
   // A model with a LoRA adapter keeps its namespace whole, the adapter's
   // modules in it: no keep-list shares it.
   if (result.descriptor.lora)
@@ -220,11 +220,8 @@ LoadedModel loadModel(metal::MetalBackend &backend,
   return result;
 }
 
-std::string cacheFingerprint(const ModelDescriptor &descriptor, std::vector<WeightFileRecord> records) {
-  if (std::holds_alternative<Gemma4Layout>(descriptor.target) && descriptor.targetSource == TargetSource::Safetensors)
-    std::erase_if(records, [](const WeightFileRecord &record) {
-      return record.relativePath == "target/head.bin" || record.relativePath == "target/mtp.bin";
-    });
+std::string cacheFingerprint(std::vector<WeightFileRecord> records) {
+  std::erase_if(records, [](const WeightFileRecord &record) { return record.cacheFree; });
   return weightManifestFingerprint(records);
 }
 

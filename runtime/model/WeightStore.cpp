@@ -67,7 +67,8 @@ WeightFile::WeightFile(metal::MetalBackend &backend, metal::MetalBuffer image,
                        std::string relativePath, std::string_view expectedMagic,
                        uint32_t expectedLayer, uint32_t expectedType,
                        uint64_t declaredBytes, std::string contentIdentity,
-                       std::shared_ptr<const std::vector<gguf::Fill>> planned, std::string formats)
+                       std::shared_ptr<const std::vector<gguf::Fill>> planned, std::string formats,
+                       bool cacheFree)
     : impl_(std::make_unique<Impl>()) {
     impl_->base = std::move(image);
     impl_->planned = std::move(planned);
@@ -76,7 +77,7 @@ WeightFile::WeightFile(metal::MetalBackend &backend, metal::MetalBuffer image,
     checkWeightHeader(header, impl_->base.sizeBytes(), expectedMagic, expectedLayer, expectedType, relativePath);
     impl_->backend = &backend;
     impl_->record = {std::move(relativePath), std::string(expectedMagic), expectedLayer, expectedType,
-                     declaredBytes, std::move(contentIdentity), std::move(formats)};
+                     declaredBytes, std::move(contentIdentity), std::move(formats), cacheFree};
 }
 
 WeightFile::WeightFile(WeightFile &&) noexcept = default;

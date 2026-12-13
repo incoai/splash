@@ -271,6 +271,11 @@ struct Image {
   // image does not load, and stands in the weights' records as when it does,
   // as the rows read are its rows.
   std::optional<StreamedRows> streamedRows;
+  // Its tensors compute nothing a restore point holds (K/V, states): a head
+  // or a drafter that only reads them. The persistent cache's namespace
+  // leaves its record out (model::cacheFingerprint), so a start that loads
+  // it otherwise (a keep-list's rows, a drafter's precision) shares the cache.
+  bool cacheFree = false;
 };
 
 // How the BF16 and F16 matrices the projection kernels read load (splash

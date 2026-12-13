@@ -126,6 +126,8 @@ std::vector<gguf::Image> planImages(const SafetensorsCheckpoint &checkpoint, con
   b.projection(std::string(kPrefix) + "model.embed_tokens", target.vocabularySize, hidden, headRows);
   b.projection(std::string(kPrefix) + "post_projection", target.hiddenSize, hidden);
   images.push_back(b.finish());
+  // The drafter reads the target's K/V and writes none.
+  for (gguf::Image &image : images) image.cacheFree = true;
   return images;
 }
 

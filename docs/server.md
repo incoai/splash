@@ -1157,9 +1157,11 @@ its own). The manifest names each image's path, declared size and
 header, the format each of its tensors loads in (so a model's 16-bit projections loaded
 under `--weights auto` and under `--weights original` keep two caches, and a model without them one), and the SHA-256 of the assembly's `model.json`, which records the
 resolved sources and each linked file's path, size, times and digest
-([Installation](internals.md#installation)). A Gemma 4 MLX checkpoint's manifest leaves out
-its output head's image and its MTP drafter's head image, which compute no K/V: a start with
-`--output-keep-list` or `--mtp-keep-list` reads the cache of one without them. One engine holds a directory at a time;
+([Installation](internals.md#installation)). The manifest leaves out the images
+whose plan marks them as computing nothing a restore point holds (`gguf::Image::cacheFree`): a
+Gemma 4 MLX checkpoint's output head and its MTP drafter's images, so a start with
+`--output-keep-list`, `--mtp-keep-list`, another `--mtp-precision` or `--mtp-depth off` reads the
+cache of one without them. One engine holds a directory at a time;
 another waits 20 s, then uses temporary files, as
 `auto` does when the root's volume is not local or leaves the cache too little
 room.

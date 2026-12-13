@@ -1168,13 +1168,13 @@ WeightFile loadImage(metal::MetalBackend &backend, WeightImages &images, std::st
                     checkUnchanged();
                   },
                   plan->residentBytes, std::shared_ptr<const std::vector<gguf::Fill>>(plan, &plan->fills),
-                  gguf::imageFormats(*plan)};
+                  gguf::imageFormats(*plan), plan->cacheFree};
   return images.load(std::move(image));
 }
 
 WeightFileRecord imageRecord(const WeightImages &images, std::string_view prefix, const gguf::Image &plan) {
   return {std::string(prefix) + plan.name, plan.magic, plan.layer, plan.type, plan.residentBytes,
-          images.contentIdentity(), gguf::imageFormats(plan)};
+          images.contentIdentity(), gguf::imageFormats(plan), plan.cacheFree};
 }
 
 } // namespace splash::model

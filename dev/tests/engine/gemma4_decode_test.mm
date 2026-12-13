@@ -774,6 +774,7 @@ int runMtp(const char *metallib) {
         return std::nullopt;
       },
       0.5);
+  std::vector<std::string> namespaces;
   for (const bool bfloat16 : {true, false}) {
     Harness harness(metallib, tensors(seededDrafter), bfloat16, bfloat16 ? "-mtp-bf16" : "-mtp-4bit");
     const auto &gemma = std::get<model::Gemma4Weights>(harness.model().target);
@@ -876,7 +877,12 @@ int runMtp(const char *metallib) {
       static_cast<void>(name);
       static_cast<void>(harness.decode(*runtime, std::vector<Request>{{prompt}}, Rows::Anchors, 8, check));
     }
+    namespaces.push_back(harness.cacheNamespace());
   }
+  // The drafter writes no K/V (gguf::Image::cacheFree): its images in either
+  // form, other weights' manifests, leave the cache namespace one.
+  std::printf("MTP cache namespace bf16 %s, 4-bit %s\n", namespaces[0].c_str(), namespaces.back().c_str());
+  if (namespaces.size() != 2 || namespaces[0] != namespaces[1]) fail("a drafter's precision moves the cache namespace");
 
   // Loader: a drafter of a tensor out of shape, or without one, is refused by
   // that tensor's name.
@@ -1263,7 +1269,7 @@ int runOutputKeep(const char *metallib) {
               "the target has no image " + std::string(path));
       for (model::WeightFileRecord &record : other)
         if (record.relativePath == path) record.formats += " changed";
-      return model::cacheFingerprint(listed.model().descriptor, other);
+      return model::cacheFingerprint(other);
     };
     const std::string &cache = listed.model().cacheFingerprintSha256;
     std::printf("output keep-list cache namespace %s, the full head's %s, int8 KV's %s\n",
@@ -1273,7 +1279,7 @@ int runOutputKeep(const char *metallib) {
         listed.model().manifestFingerprintSha256 == full.model().manifestFingerprintSha256)
       fail("a list keeps a cache of its own, or loads the full head's weights");
     if (full.cacheNamespace(kv::Format::Int8) == full.cacheNamespace() ||
-        model::cacheFingerprint(listed.model().descriptor, records) != cache ||
+        model::cacheFingerprint(records) != cache ||
         changed("target/layer-0.bin") == cache || changed("target/head.bin") != cache)
       fail("the cache namespace does not follow what computes K/V alone");
 

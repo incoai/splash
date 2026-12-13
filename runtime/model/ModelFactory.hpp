@@ -182,12 +182,13 @@ struct RuntimeContext final {
                                        const QwenStateStorage &stateStorage, const ops::ExecutionPlans &operators,
                                        const metal::MetalBackend &backend, std::string_view buildId);
 
-// The weight manifest's fingerprint of `records` without the images that
-// compute no K/V and that a keep-list changes: a Gemma 4 MLX target's head
-// (its final norm and logits' rows) and its MTP drafter's. A restore point
-// holds K/V and states alone and a restore prefills the prompt's last token,
-// whose logits the head computes anew, so the lists share one cache.
-[[nodiscard]] std::string cacheFingerprint(const ModelDescriptor &descriptor, std::vector<WeightFileRecord> records);
+// The weight manifest's fingerprint of `records` without those of images
+// whose plan marks them cacheFree (gguf::Image::cacheFree): a Gemma 4 MLX
+// target's head (its final norm and logits' rows) and its MTP drafter's
+// images. A restore point holds K/V and states alone and a restore prefills
+// the prompt's last token, whose logits the head computes anew, so keep-lists
+// and drafter options share one cache. Every other image counts.
+[[nodiscard]] std::string cacheFingerprint(std::vector<WeightFileRecord> records);
 
 // Validates only the interface between independently defined target and draft
 // architectures. Each architecture validates its own tensor and state layout.
