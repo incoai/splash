@@ -1559,6 +1559,9 @@ ModelDescriptor withLoopAdapter(ModelDescriptor model, const std::filesystem::pa
 std::vector<FamilyFacts> familyFacts() {
   std::vector<FamilyFacts> facts;
   forEachFamily([&](const auto &layout) {
+    using Layout = std::remove_cvref_t<decltype(layout)>;
+    bool mtpDrafter = false;
+    if constexpr (requires { Layout::kTargetDrafter; }) mtpDrafter = Layout::kTargetDrafter;
     facts.push_back({.family = layout.family,
                      .experts = layout.ffnKind == QwenFfnKind::SparseMoe,
                      .recurrentState = layout.gdnStateLayout().layers > 0,
@@ -1567,6 +1570,7 @@ std::vector<FamilyFacts> familyFacts() {
                      .denseFfn = layout.ffnKind == QwenFfnKind::Dense,
                      .contextTokens = layout.nativeContextTokens,
                      .maximumContextTokens = layout.maximumContextTokens(),
+                     .mtpDrafter = mtpDrafter,
                      .activations = layout.activations == ops::Int8Activations::On ? "auto" : "bf16",
                      .kvFormats = layout.kvFormats});
   });

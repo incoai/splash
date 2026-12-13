@@ -512,6 +512,7 @@ int printFamilies(int argc) {
             .field("dense_ffn", facts.denseFfn)
             .field("context_tokens", facts.contextTokens)
             .field("max_context_tokens", facts.maximumContextTokens)
+            .field("mtp_drafter", facts.mtpDrafter)
             .field("activations", facts.activations)
             .array("kv_formats", [&] {
               for (const kv::FormatFacts &format : kv::kFormatFacts)

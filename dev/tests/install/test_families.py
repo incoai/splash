@@ -86,6 +86,10 @@ UNUSABLE = {
         "--loop-adapter",
     },
 }
+# The MTP drafter's options act on Gemma 4's checkpoints alone (mtp_drafter).
+for name, flags in UNUSABLE.items():
+    if name != "Gemma-4-26B-A4B":
+        flags |= {"--mtp-depth", "--mtp-precision", "--mtp-keep-list"}
 # The context each family's models serve: their native window, and the most
 # past it, with YaRN, which stretches only the Qwen families'. Inkling 2's own
 # window, 1048576 tokens, is served up to the 1010000 it was validated at;

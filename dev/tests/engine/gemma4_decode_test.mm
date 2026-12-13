@@ -759,7 +759,8 @@ int runMtp(const char *metallib) {
   const model::Gemma4Layout target = base.layoutOf();
   const uint32_t vocabulary = base.vocabulary();
   // Loader: the target's unread language_model.mtp.* tensors are no drafter.
-  if (std::get<model::Gemma4Weights>(base.model().target).mtp) fail("drafter loaded from no drafter's tensors");
+  if (std::get<model::Gemma4Weights>(base.model().target).mtp || base.model().descriptor.targetDrafter)
+    fail("drafter loaded from no drafter's tensors");
 
   // Numerics: the GPU chain of a seeded drafter at the end of a decode past
   // the window against referenceChain, each step's token the reference's best
@@ -778,7 +779,8 @@ int runMtp(const char *metallib) {
   for (const bool bfloat16 : {true, false}) {
     Harness harness(metallib, tensors(seededDrafter), bfloat16, bfloat16 ? "-mtp-bf16" : "-mtp-4bit");
     const auto &gemma = std::get<model::Gemma4Weights>(harness.model().target);
-    if (!gemma.mtp || gemma.mtp->hiddenSize != kDrafterHidden || gemma.mtp->depth != 4) {
+    if (!gemma.mtp || gemma.mtp->hiddenSize != kDrafterHidden || gemma.mtp->depth != 4 ||
+        !harness.model().descriptor.targetDrafter || !harness.model().descriptor.draft.absent()) {
       fail("drafter not loaded");
       continue;
     }

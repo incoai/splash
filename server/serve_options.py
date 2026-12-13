@@ -598,7 +598,7 @@ class ServeOption:
     # What a model's family must have for the option to act on it, one of
     # the facts install/families.py reports: a fact of its layout, as the
     # engine gives it (experts, recurrent_state, ple_table, sparse_kv,
-    # dense_ffn), or of its release (vision; reasoning_switch, its chat
+    # dense_ffn, mtp_drafter), or of its release (vision; reasoning_switch, its chat
     # format's effort reaching the model; prompt_switches_reasoning, the
     # effort turning its reasoning on and off; and thinking_budget, whether
     # the prompt or the model opens the reasoning a budget caps). None:
@@ -1250,6 +1250,7 @@ SERVE_OPTIONS = (
         ),
         text=lambda depth: "off" if depth == 0 else str(depth),
         engine=EngineArgument("--mtp-depth"),
+        needs="mtp_drafter",
     ),
     ServeOption(
         "--mtp-precision",
@@ -1263,6 +1264,7 @@ SERVE_OPTIONS = (
             "4bit)",
         ),
         engine=EngineArgument("--mtp-precision"),
+        needs="mtp_drafter",
     ),
     ServeOption(
         "--mtp-keep-list",
@@ -1279,6 +1281,7 @@ SERVE_OPTIONS = (
             "(default: every token)",
         ),
         engine=EngineArgument("--mtp-keep-list"),
+        needs="mtp_drafter",
     ),
     ServeOption(
         "--output-keep-list",

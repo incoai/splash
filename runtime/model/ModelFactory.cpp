@@ -197,6 +197,7 @@ LoadedModel loadModel(metal::MetalBackend &backend,
                                        std::visit([](const auto &layout) { return loraTargetShapes(layout); },
                                                   result.descriptor.target)));
   result.target = loadTarget(backend, images, root, result.descriptor, options);
+  if (const auto *gemma = std::get_if<Gemma4Weights>(&result.target)) result.descriptor.targetDrafter = gemma->mtp.has_value();
   if (draft)
     result.draft = loadDFlashDraftWeights(backend, *draft, result.descriptor.draft);
   else

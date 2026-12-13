@@ -102,6 +102,12 @@ struct ModelDescriptor final {
   std::optional<std::filesystem::path> loopAdapter;
   // The target's LoRA adapter, if its root holds one.
   std::optional<LoraAdapterLayout> lora;
+  // Whether the load attached an MTP drafter of the target's own checkpoint
+  // (a family whose layout has kTargetDrafter: Gemma 4's language_model.mtp.*,
+  // loadGemma4Mtp), so that a model whose draft is absent() still drafts.
+  // loadModel sets it; inspectModelRoot, which reads no tensor, leaves it
+  // false.
+  bool targetDrafter = false;
 
   // A model installed with --language-only has no vision tower: it loads no
   // vision weights and serves no image requests.
@@ -187,6 +193,9 @@ struct FamilyFacts final {
   bool denseFfn = false;
   uint32_t contextTokens = 0;
   uint32_t maximumContextTokens = 0;
+  // Its checkpoints may hold an MTP drafter of the target's own
+  // (ModelDescriptor::targetDrafter), which --mtp-* options act on.
+  bool mtpDrafter = false;
   // Its default --activations (QwenTargetDimensions::activations), as the option spells it.
   std::string_view activations = "auto";
   // The --kv-format values it takes (QwenTargetDimensions::kvFormats).
