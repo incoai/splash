@@ -71,7 +71,7 @@ struct SplitChoice final {
 [[nodiscard]] bool decodeInt8TakesSplits(uint32_t k, uint32_t splits) noexcept;
 // A dense GGUF projection's configuration: the tile, its splits, spread, one
 // pass and sixteen rows, then, with `int8Activations` on, whether it runs in
-// int8 activations, as `step`'s work takes them (int8PrefillPaths). A gate/up
+// int8 activations, as `step`'s work takes them (int8PrefillTile). A gate/up
 // decode's `pairTensors` are its up's and gate's own formats, whose plans
 // decide its 16-row tile; none, it runs none.
 [[nodiscard]] LinearConfig selectProjection(const KernelCalibration &calibration, Int8Activations int8Activations,

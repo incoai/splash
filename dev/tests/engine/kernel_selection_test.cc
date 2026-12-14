@@ -787,7 +787,8 @@ void moePlans(Golden &golden, const std::string &name, const ExecutionPlans &pla
         decode.add(set.name + " lanes " + std::to_string(lanes) + ": " +
                    attempt([&] { return describe(plans.moe(shape, routerFormat, lanes * 8, StepKind::Decode)); }));
       // A decode step of a verify block a lane, up to eight lanes' 128 rows,
-      // planned as a decode step: no int8 passes.
+      // planned as a decode step: the int8 passes where their routes rule
+      // takes them past 64 rows (selectMoe).
       Group &step = golden.group(name, "moe-decode-step", f);
       for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes)
         step.add(set.name + " lanes " + std::to_string(lanes) + ": " +

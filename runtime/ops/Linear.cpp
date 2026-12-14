@@ -274,7 +274,7 @@ LinearPlan Linear::plan(LinearWorkload w, const Projection &p, const Projection 
                   p.destination);
   plan.rotated_ = static_cast<bool>(p.rotation);
   if (const LinearConfig &config = plan.configuration(); taken_ && config.tile == LinearTile::GgufPrefillInt8)
-    Int8PathsTaken::mark(taken_->prefillTile);
+    Int8PathsTaken::mark(step_ == StepKind::Decode ? taken_->decodePrefillTile : taken_->prefillTile);
   else if (taken_ && config.decodeInt8)
     Int8PathsTaken::mark(step_ == StepKind::Decode ? taken_->decodeTiles : taken_->prefillDecodeTiles);
   return plan;

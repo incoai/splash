@@ -480,6 +480,13 @@ inline constexpr uint32_t kApple9PrefillDecodeTileRows = GGUF_STAGED_ROWS;
 // tile from 2048 columns 1.1-1.6x, K-quants on the bf16 one from 1.3x faster
 // to 1.4x as long; 12-core M6), so no one row count holds there.
 inline constexpr uint32_t kApple10PrefillDecodeTileRows = GGUF_ROW_GROUP_ROWS;
+// The columns from which a decode step's plan of more than 64 rows runs the
+// int8 prefill tile where it takes the unit (KernelSelection.cpp): the
+// measurement above, in decode steps of 65-128 rows on the 12-core M6 -- the
+// matrix tile faster at 640 columns or fewer, the int8 tile 1.1-1.6x faster
+// (Q8_0) from 2048. Between them is unmeasured, so decode keeps the matrix
+// tile there; a prefill chunk takes the int8 tile at every width past 64 rows.
+inline constexpr uint32_t kDecodeInt8PrefillColumns = 2048;
 
 inline constexpr ProjectionCalibration kApple9Projection{
     .columnSplits = kColumnLaw,

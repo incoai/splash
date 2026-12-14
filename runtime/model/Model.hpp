@@ -750,14 +750,16 @@ struct ExecutionLimits final {
   // 64 at four lanes and 128 at eight. A step of 64 rows bound five
   // to eight lanes of predictable text (2K-token code prompts on a 64 GB M5
   // Pro: 53-100% of the steps of Qwen3.6-35B-A3B and Qwen3.8-27B took all 64,
-  // chat at most 48). Past 64 rows a step's projections run two row groups of
-  // the staged decode tile (ops::stagedRowGroups) and its head passes of at
-  // most 64 rows, every one on a decode step's plans (ops::StepKind), which
-  // take no int8 prefill path at any rows: a lane's logits keep their
-  // precision whatever the other lanes' load, but where a rotated PQ2_0
-  // unit's plan stores fewer than 16 rows (one or two rows on the column
-  // tile, three to eight split: a lone lane's short step, a head's short last
-  // pass), which keeps bf16 activations.
+  // chat at most 48). With int8 activations on, on Apple10 and Apple11,
+  // past 64 rows a step's wide projections (of at least
+  // ops::kDecodeInt8PrefillColumns columns, in a format the int8 tile takes)
+  // run the int8 prefill tile; the others keep two row groups of the decode
+  // tile (ops::stagedRowGroups). Its head runs passes of at most 64 rows,
+  // every one on a decode step's plans (ops::StepKind). A lane's wide
+  // projections therefore round as the lanes sharing its step take its
+  // packed rows past 64. A rotated PQ2_0 unit also rounds on plans of at
+  // least 16 rows; shorter plans (a lone lane's short step, a head's short
+  // last pass) keep bf16 activations.
   [[nodiscard]] static constexpr uint32_t stepRows(uint32_t lanes) noexcept { return lanes * targetVerifyRows; }
   static constexpr uint32_t draftQueryRows = SPLASH_DRAFT_QUERY_ROWS;
   static constexpr uint32_t draftProposalTokens = SPLASH_DRAFT_PROPOSAL_TOKENS;
