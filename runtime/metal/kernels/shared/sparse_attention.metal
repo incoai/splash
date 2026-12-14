@@ -264,7 +264,7 @@ SPARSE_SPLITS(nvfp4, _kv2_g8_vt, 2, 8, 256, SplashKvNvfp4)
       uint3 group [[threadgroup_position_in_grid]],                            \
       uint thread_index [[thread_index_in_threadgroup]]) {                     \
     constexpr uint Rows = SPLASH_ATTENTION_TILE_ROWS;                          \
-    threadgroup float weights[SplashAttentionMaximumSplits];                   \
+    threadgroup float2 weights[SplashAttentionMaximumSplits];                  \
     threadgroup float group_values[HeadDim / 32];                              \
     threadgroup bfloat pairs[HeadDim];                                         \
     const uint s = splash_attention_sequence_of_tile(params, group.z);         \
