@@ -450,10 +450,63 @@ void outcomesOfCycles() {
           "verify rows past the tree were accepted");
 }
 
+// The output repeatedly changes a two-token separator into a single
+// token. Match across cycle boundaries and only after the second edit.
+void rewrittenSeparators() {
+  const std::vector<uint32_t> source{1, 2, 3, 4, 60, 61, 5, 6, 7, 8, 60, 61, 9, 10, 11, 12, 60, 61, 13, 14, 15};
+  LookupIndex index;
+  index.append(source);
+  splash::model::LookupRewrite rewrite;
+  std::array<uint32_t, 4> storage{};
+  auto step = [&](std::vector<uint32_t> added) {
+    index.append(added);
+    auto chain = rewrite.propose(index, static_cast<uint32_t>(source.size()), storage);
+    return std::vector<uint32_t>(chain.begin(), chain.end());
+  };
+  require(step({1, 2, 3, 4}).empty(), "a copy taught an edit");
+  require(step({80, 5, 6, 7, 8}).empty(), "one edit was sufficient");
+  auto afterOne = rewrite;
+  auto before = index;
+  require(step({80, 9}).empty(), "an unfinished example taught an edit");
+  require(step({10, 11, 12}) == std::vector<uint32_t>{80, 13, 14, 15}, "missed the repeated separator");
+  require(step({80}) == std::vector<uint32_t>{13, 14, 15}, "repeated a committed token");
+  require(step({13, 14, 15}).empty(), "continued past the end of the prompt");
+  index = before;
+  rewrite = afterOne;
+  require(step({81, 9, 10, 11, 12}).empty(), "conflicting edits counted together");
+  index = before;
+  rewrite = afterOne;
+  require(!step({80, 9, 10, 11, 12}).empty(), "a multi-token commit lost a repeated edit");
+  require(step({81}).empty(), "ignored a committed token that disagreed");
+  require(step(std::vector<uint32_t>(30, 90)).empty(), "continued an expired match");
+}
+
+void ambiguousAndDeletedSeparators() {
+  for (bool ambiguous : {true, false}) {
+    std::vector<uint32_t> prompt{1, 2, 3, 4, 80, 5, 6, 7, 80, 8, 9, 10, 80, 11, 12, 13};
+    if (ambiguous)
+      prompt.insert(prompt.end(), {8, 9, 10});
+    LookupIndex index;
+    index.append(prompt);
+    splash::model::LookupRewrite rewrite;
+    std::array<uint32_t, 2> scratch{};
+    for (const std::vector<uint32_t> &part : {std::vector<uint32_t>{1, 2, 3, 4}, {5, 6, 7}, {8, 9, 10}}) {
+      index.append(part);
+      auto proposal = rewrite.propose(index, static_cast<uint32_t>(prompt.size()), scratch);
+      if (ambiguous || part.front() != 8)
+        require(proposal.empty(), "ambiguous resumption or premature deletion");
+      else
+        require(std::ranges::equal(proposal, std::array<uint32_t, 2>{11, 12}), "missed a repeated deletion");
+    }
+  }
+}
+
 int main(int argc, char **argv) {
   try {
     if (argc != 2)
       throw std::runtime_error("usage: lookup-proposals FIXTURE");
+    rewrittenSeparators();
+    ambiguousAndDeletedSeparators();
     searchedSequences();
     longestThenMostRecent();
     countedUpToTheLongest();
