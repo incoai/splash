@@ -123,7 +123,7 @@ splash::model::ImagePlan fileImage(const std::filesystem::path &path, std::strin
             [source](std::span<uint8_t> destination, const MetalBuffer &) {
                 source->readData(0, destination);
                 source->checkUnchanged();
-            }};
+            }, 0, {}, {}, [source] { source->checkUnchanged(); }};
 }
 
 void testStartupCapabilities() {
@@ -202,9 +202,18 @@ void testWeightImages(MetalBackend &backend, const std::filesystem::path &root) 
         return std::memcmp(output.contents(), expected.data(), sizeof(expected)) == 0;
     };
     {
-        splash::model::WeightImages images(backend, "fixture");
-        WeightFile file = images.load(
-            fileImage(validPath, "test/valid.bin", "TEST0001", 7, 9));
+        splash::model::WeightImages images(backend, "fixture", true);
+        auto plan = fileImage(validPath, "test/valid.bin", "TEST0001", 7, 9);
+        unsigned writes = 0, checks = 0;
+        plan.write = [&writes, write = std::move(plan.write)](auto bytes, const MetalBuffer &buffer) {
+            ++writes;
+            write(bytes, buffer);
+        };
+        plan.validateSource = [&checks, check = std::move(plan.validateSource)] {
+            ++checks;
+            check();
+        };
+        WeightFile file = images.load(std::move(plan));
         retained = file.section(sizeof(expected), "payload");
         require(retained.contents() != nullptr &&
                     reinterpret_cast<uintptr_t>(retained.contents()) % kWeightFileAlignment == 0,
@@ -220,7 +229,27 @@ void testWeightImages(MetalBackend &backend, const std::filesystem::path &root) 
         splash::test::restoreWeights(images);
         require(!images.released() && backend.memoryStats().allocatedBytes >= baseline + fileBytes && readBack(),
                 "GPU read of a restored image section was incorrect");
+        images.release(splash::model::WeightRelease::Idle);
+        require(!retained.contents() && backend.memoryStats().allocatedBytes == baseline,
+                "idle image is still attached");
+        rejects([&] { (void)readBack(); }, "binds released memory", "a command bound an idle image");
+        splash::test::restoreWeights(images);
+        require(readBack() && writes + checks == 3, "idle restore neither validated nor rebuilt the payload");
+        images.release(splash::model::WeightRelease::Idle);
         images.release();
+        const unsigned before = writes;
+        splash::test::restoreWeights(images);
+        require(writes == before + 1 && readBack(), "explicitly discarded image was not rebuilt");
+        images.release(splash::model::WeightRelease::Idle);
+        rejects([&] {
+            (void)images.restore([](uint64_t, const std::function<void()> &) -> splash::metal::AllocationResult {
+                return splash::metal::AllocationFailure::HostPressure;
+            });
+        }, "unable to restore", "idle images bypassed admission");
+        const unsigned beforeRetry = writes;
+        splash::test::restoreWeights(images);
+        require(writes == beforeRetry + 1 && readBack(), "retry kept copies after a refused admission");
+        images.release(splash::model::WeightRelease::Idle);
         descriptor = open(validPath.c_str(), O_WRONLY | O_CLOEXEC);
         const uint32_t edit = 1;
         require(descriptor >= 0 &&

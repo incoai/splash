@@ -49,7 +49,7 @@ public:
   [[nodiscard]] bool released() const noexcept override {
     return restored_ < kImages || taken_.load(std::memory_order_acquire);
   }
-  void release() override {
+  void release(splash::model::WeightRelease = splash::model::WeightRelease::Discard) override {
     require(!writing(), "weights were released while an image was written");
     if (memory)
       memory->release("weights", uint64_t{restored_} * kImageBytes);

@@ -6,6 +6,8 @@
 
 namespace splash::model {
 
+enum class WeightRelease { Discard, Idle };
+
 // Memory the engine gives back while idle and takes again before it runs the
 // next request: a model's weights, which can be written again from their
 // sources (WeightImages), with whatever else the engine gives back with them,
@@ -17,8 +19,9 @@ public:
   [[nodiscard]] virtual bool released() const noexcept = 0;
   // Gives the memory back while no command is in flight. During a restore it
   // gives back the parts restore() took back, which the next restore() starts
-  // over from.
-  virtual void release() = 0;
+  // over from. Idle may offer complete images to Metal. Discard drops any
+  // previously offered copies, even if the memory is already released.
+  virtual void release(WeightRelease = WeightRelease::Discard) = 0;
   // Takes back the next part released, such as an image whose memory `admit`
   // admits and which it writes again, in one admission; true once none is
   // left. A part whose memory admission or the driver refuses stays released

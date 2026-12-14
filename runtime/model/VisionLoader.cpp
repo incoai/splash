@@ -225,7 +225,7 @@ ImagePlan VisionLoader::image() const {
             vision::writeVision(bytes, planned->plan);
             planned->checkUnchanged();
           },
-          0, {}, vision::imageFormats(planned_->plan)};
+          0, {}, vision::imageFormats(planned_->plan), [planned = planned_] { planned->checkUnchanged(); }};
 }
 
 void VisionLoader::check() const {
