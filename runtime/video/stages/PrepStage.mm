@@ -3,6 +3,7 @@
 #include "StderrLine.hpp"
 #include "video/model/FastH3.hpp"
 #include "video/model/TextEncoder.hpp"
+#include "video/stages/RequestProfile.hpp"
 
 #include <format>
 
@@ -10,7 +11,7 @@ namespace splash::video {
 
 void PrepStage::forward(VideoBatch &batch, StageEvents &) {
   auto keyframe = [](const std::vector<uint8_t> &rgb) { return rgb.empty() ? nullptr : rgb.data(); };
-  const device::Profile &profile = device::selectProfile(backend_.capabilities(), batch.shape());
+  const device::Profile &profile = requestProfile(backend_, batch);
   splash::logLine(device::cellLine(profile));
   model::PrepInputs inputs;
   inputs.hidden = batch.hidden.data();

@@ -2,7 +2,6 @@
 
 // One request as it passes through the video runtime's stages (SGLang Diffusion's Req): what the client asked for,
 // and what each stage leaves for the next.
-#include "video/metal/DeviceProfile.hpp"
 #include "video/model/Prep.hpp"
 #include "video/model/References.hpp"
 #include "video/ops/Geometry.hpp"
@@ -52,11 +51,6 @@ struct VideoBatch {
   std::vector<uint8_t> frames;                    // DecodingStage: uint8 RGB [frames][height][width][3]
   std::vector<float> wav;                         // AudioDecodingStage: [2][samples] at 32 kHz, or empty
   std::vector<uint8_t> mp4;                       // MuxStage
-
-  // What of the request keys the device table (video/metal/DeviceProfile.hpp).
-  [[nodiscard]] device::RequestShape shape() const {
-    return {ops::canvasTier(geometry.width, geometry.height), geometry.latentFrames, options.dit};
-  }
 
   // The references as the engine's encoders take them: views into references.
   [[nodiscard]] std::vector<model::RequestReference> requestReferences() const {
