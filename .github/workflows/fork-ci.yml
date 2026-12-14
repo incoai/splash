@@ -41,11 +41,11 @@ jobs:
       - name: Build and run C++ protocol & model-boundary ASan/UBSan tests
         run: |
           mkdir -p build/sanitizers
-          g++ -std=c++20 -O1 -g -fno-omit-frame-pointer -Wall -Wextra -Werror \
+          clang++ -std=c++20 -O1 -g -fno-omit-frame-pointer -Wall -Wextra -Werror \
             -Iruntime -Idev -fsanitize=address,undefined \
             runtime/engine/Protocol.cpp dev/tests/engine/ProtocolPeer.cpp \
             dev/tests/engine/protocol_test.cpp -o build/sanitizers/protocol-asan-ubsan
-          g++ -std=c++20 -O1 -g -fno-omit-frame-pointer -Wall -Wextra -Werror \
+          clang++ -std=c++20 -O1 -g -fno-omit-frame-pointer -Wall -Wextra -Werror \
             -Iruntime -Idev -fsanitize=address,undefined \
             dev/tests/engine/model_boundary_test.cpp -o build/sanitizers/model-boundary-asan-ubsan
           ./build/sanitizers/protocol-asan-ubsan dev/tests/engine/protocol_golden.txt
