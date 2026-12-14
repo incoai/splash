@@ -1349,7 +1349,8 @@ void warmupCovers(const std::string &name, const ExecutionPlans &plans, std::vec
               kAttentionHistories, [&](uint32_t rows, uint32_t history) {
                 const AttentionPlan plan = chunkPlan(plans, rows, history, family.attentionQueryHeads, layout, v);
                 return plan.splitPipeline() + " " + plan.reducePipeline();
-              });
+              },
+              family.nativeContextTokens);
     }
     // Relative attention's kernels as a chunk runs them, a dispatch's direct
     // kernel, which writes plain rows alone, or its split and reduce, the

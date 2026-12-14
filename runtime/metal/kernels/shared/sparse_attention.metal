@@ -139,7 +139,7 @@ inline SplashSparseList splash_sparse_list(device const uint *lists, device cons
 // word per row of the command at the tree rows' places); the reduce binds the
 // layout after its output.
 #define SPARSE_SPLIT_BODY(Heads, Group, HeadDim, CacheElement, Parts, Located, \
-                          Locations, LocationPages, Places)                    \
+                          Int8Queries, Locations, LocationPages, Places)       \
     constexpr uint Rows = SPLASH_ATTENTION_TILE_ROWS / Parts;                  \
     threadgroup SplashSparseScratch<CacheElement, Rows * Group, HeadDim>       \
         scratch;                                                               \
@@ -159,7 +159,7 @@ inline SplashSparseList splash_sparse_list(device const uint *lists, device cons
         tile.first_position, tile.active_rows, Locations);                     \
     const uint first_position = tile.first_position + first_row;               \
     splash_sparse_attention_tile<Heads, Group, Rows, HeadDim, CacheElement,    \
-                                 Located>(                                     \
+                                 Located, Int8Queries>(                        \
         queries + tile.offset + ulong(first_row) * Group * HeadDim,            \
         SPLASH_LANE_BINDING(s, page_table0, page_table1, page_table2,          \
                             page_table3, page_table4, page_table5, page_table6, page_table7),                                      \
@@ -175,7 +175,8 @@ inline SplashSparseList splash_sparse_list(device const uint *lists, device cons
             : nullptr,                                                         \
         thread_index);
 
-#define SPARSE_SPLIT(Name, Heads, Group, HeadDim, CacheElement, Parts)         \
+#define SPARSE_SPLIT(Name, Heads, Group, HeadDim, CacheElement, Parts,         \
+                     Int8Queries)                                              \
   kernel void Name(                                                            \
       device bfloat *queries [[buffer(0)]],                                    \
       device float *partials [[buffer(1)]],                                    \
@@ -193,13 +194,14 @@ inline SplashSparseList splash_sparse_list(device const uint *lists, device cons
       uint3 group [[threadgroup_position_in_grid]],                            \
       uint thread_index [[thread_index_in_threadgroup]]) {                     \
     SPARSE_SPLIT_BODY(Heads, Group, HeadDim, CacheElement, Parts, false,       \
-                      nullptr, nullptr, nullptr)                               \
+                      Int8Queries, nullptr, nullptr, nullptr)                  \
   }
 
 // The located split binds the lists' locations and their pages after the
 // row masks. The places of a step's blocks take threadgroup memory of their
 // own.
-#define SPARSE_LOCATED_SPLIT(Name, Heads, Group, HeadDim, CacheElement, Parts) \
+#define SPARSE_LOCATED_SPLIT(Name, Heads, Group, HeadDim, CacheElement, Parts, \
+                             Int8Queries)                                      \
   kernel void Name(                                                            \
       device bfloat *queries [[buffer(0)]],                                    \
       device float *partials [[buffer(1)]],                                    \
@@ -220,24 +222,28 @@ inline SplashSparseList splash_sparse_list(device const uint *lists, device cons
       uint thread_index [[thread_index_in_threadgroup]]) {                     \
     threadgroup uint places[SplashSparseStep<CacheElement>::Blocks];           \
     SPARSE_SPLIT_BODY(Heads, Group, HeadDim, CacheElement, Parts, true,        \
-                      locations, location_pages, places)                       \
+                      Int8Queries, locations, location_pages, places)          \
   }
 // Each geometry's splits of one part and of a verify step's parts (_halves).
-#define SPARSE_SPLITS(Format, Suffix, Heads, Group, HeadDim, CacheElement)                            \
-  SPARSE_SPLIT(attention_##Format##_sparse##Suffix, Heads, Group, HeadDim, CacheElement, 1)            \
+#define SPARSE_SPLITS(Format, Suffix, Heads, Group, HeadDim, CacheElement, Int8Queries)                 \
+  SPARSE_SPLIT(attention_##Format##_sparse##Suffix, Heads, Group, HeadDim, CacheElement, 1,             \
+               Int8Queries)                                                                             \
   SPARSE_SPLIT(attention_##Format##_sparse_halves##Suffix, Heads, Group, HeadDim, CacheElement,         \
-               SPLASH_SPARSE_VERIFY_PARTS)                                                            \
-  SPARSE_LOCATED_SPLIT(attention_##Format##_sparse_located##Suffix, Heads, Group, HeadDim, CacheElement, 1) \
-  SPARSE_LOCATED_SPLIT(attention_##Format##_sparse_located_halves##Suffix, Heads, Group, HeadDim,      \
-                       CacheElement, SPLASH_SPARSE_VERIFY_PARTS)
-SPARSE_SPLITS(q8, _kv2_g12_vt, 2, 12, 256, int8_t)
-SPARSE_SPLITS(bf16, _kv2_g12_vt, 2, 12, 256, bfloat)
+               SPLASH_SPARSE_VERIFY_PARTS, Int8Queries)                                                 \
+  SPARSE_LOCATED_SPLIT(attention_##Format##_sparse_located##Suffix, Heads, Group, HeadDim,              \
+                       CacheElement, 1, Int8Queries)                                                    \
+  SPARSE_LOCATED_SPLIT(attention_##Format##_sparse_located_halves##Suffix, Heads, Group, HeadDim,       \
+                       CacheElement, SPLASH_SPARSE_VERIFY_PARTS, Int8Queries)
+SPARSE_SPLITS(q8, _kv2_g12_vt, 2, 12, 256, int8_t, false)
+SPARSE_SPLITS(q8q, _kv2_g12_vt, 2, 12, 256, int8_t, true)
+SPARSE_SPLITS(bf16, _kv2_g12_vt, 2, 12, 256, bfloat, false)
 // Qwen4-35B-A3B's group of eight over the same two KV heads (_kv2_g8_vt).
-SPARSE_SPLITS(q8, _kv2_g8_vt, 2, 8, 256, int8_t)
-SPARSE_SPLITS(bf16, _kv2_g8_vt, 2, 8, 256, bfloat)
+SPARSE_SPLITS(q8, _kv2_g8_vt, 2, 8, 256, int8_t, false)
+SPARSE_SPLITS(q8q, _kv2_g8_vt, 2, 8, 256, int8_t, true)
+SPARSE_SPLITS(bf16, _kv2_g8_vt, 2, 8, 256, bfloat, false)
 // NVFP4, the KV format Qwen4-35B-A3B was trained with (kv_nvfp4.h), its
 // alone.
-SPARSE_SPLITS(nvfp4, _kv2_g8_vt, 2, 8, 256, SplashKvNvfp4)
+SPARSE_SPLITS(nvfp4, _kv2_g8_vt, 2, 8, 256, SplashKvNvfp4, false)
 #undef SPARSE_SPLITS
 #undef SPARSE_LOCATED_SPLIT
 #undef SPARSE_SPLIT
