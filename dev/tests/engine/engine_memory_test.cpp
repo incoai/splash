@@ -3146,6 +3146,25 @@ void testPressureRetryIsBackedOffWithoutProgress() {
           "backed-off resource requests did not recover cleanly");
 }
 
+// Both requests need their first KV page. Critical pressure refuses even
+// an exempt retry. Neither attempt freed anything for the other request.
+void testHostExemptionDoesNotWakeAnotherWaiter() {
+  test::EngineHarness h({.memory = test::FakeMemory::Config{}});
+  h.governor->setPressure(MemoryPressure::Critical);
+  h.engine.submit(h.request(1, {1}));
+  h.engine.submit(h.request(2, {2}));
+  h.runUntil([&] { return h.model.suspensions == 2; }, "the two requests did not suspend");
+  const double retry = h.now() + kResourceRetryBackoffMilliseconds;
+  require(h.engine.nextWakeupMilliseconds() == retry && !h.tick() && h.model.resumeAttempts == 0,
+          "an exemption without a release woke another suspended request");
+
+  h.governor->setPressure(MemoryPressure::Normal);
+  h.advanceTo(retry);
+  h.runUntilIdle();
+  require(h.events.completedCount == 2 && h.model.resumptions == 2,
+          "requests did not resume once each after pressure cleared");
+}
+
 // A waiting request's retry time wakes the native loop only when tick() can retry it; otherwise the loop polls
 // without blocking.
 void testAdmissionRetryWakesOnlyWhenTickCanRetry() {
@@ -6886,6 +6905,7 @@ std::span<const test::TestCase> memoryTests() {
       {"testPrefixWaiterTakesNoLaneUntilThePrefixLands", testPrefixWaiterTakesNoLaneUntilThePrefixLands},
       {"testRequestBelowARunningPriorityTakesNoLane", testRequestBelowARunningPriorityTakesNoLane},
       {"testPressureRetryIsBackedOffWithoutProgress", testPressureRetryIsBackedOffWithoutProgress},
+      {"testHostExemptionDoesNotWakeAnotherWaiter", testHostExemptionDoesNotWakeAnotherWaiter},
       {"testAdmissionRetryWakesOnlyWhenTickCanRetry", testAdmissionRetryWakesOnlyWhenTickCanRetry},
       {"testDecodePreemptionReplaysCommittedHistoryWithoutRepeatingOutput",
        testDecodePreemptionReplaysCommittedHistoryWithoutRepeatingOutput},

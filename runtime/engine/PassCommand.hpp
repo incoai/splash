@@ -36,9 +36,9 @@ public:
   // to the model's pool.
   [[nodiscard]] uint32_t captureBuffers() const noexcept;
 
-  // Its first pass, `plan`, was submitted with these items and captures;
-  // only without a command. It keeps the items without their page tables,
-  // which moves between its passes rewrite.
+  // Its first pass, `plan`, at its leader's priority, was submitted with these
+  // items and captures; only without a command. It keeps the items without
+  // their page tables, which moves between its passes rewrite.
   void start(const BatchPlan &plan, std::vector<ModelBatchItem> items,
              std::vector<std::vector<LaneCapture>> captures);
   // Its items, without page tables, and captures for its next pass; the
@@ -51,10 +51,11 @@ public:
   // A lane of it ended: where every lane has and no pass of it is in flight,
   // it is given up; otherwise the lane ends at its last pass.
   [[nodiscard]] std::vector<uint64_t> laneEnded(uint64_t requestId, bool passInFlight);
-  // Gives it up: its lanes count its passes' time as waited and run its rows
-  // again later, nothing of them committed (Scheduler::abandoned, which
-  // throws while a pass of it is in flight). Nothing without a command.
-  [[nodiscard]] std::vector<uint64_t> yield();
+  // Gives it up: its lanes run its rows again later, nothing of them
+  // committed, and count its passes' time as waited where a prefill of a
+  // higher priority `superseded` it (Scheduler::abandoned, which throws
+  // while a pass of it is in flight). Nothing without a command.
+  [[nodiscard]] std::vector<uint64_t> yield(bool superseded = false);
 
 private:
   struct Command final {
