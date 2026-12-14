@@ -277,7 +277,7 @@ class BackendRegressionTests(unittest.TestCase):
         def fails(document):
             document["performance_pass"] = False
             document["performance_failures"] = [
-                "B3 aggregate decode throughput fell below B2"
+                "B3 decode lane-steps a second fell below B2's"
             ]
 
         summary = regression.summarize(rounds({2: fails}), False)

@@ -71,9 +71,10 @@ struct PopupList: View {
         .fixedSize()
         .background(Self.ground, in: .rect(cornerRadius: 12))
         .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(.separator) }
-        .onChange(of: highlighted, initial: true) { _, id in
-            if let id { focused = id }
-        }
+        .onChange(of: highlighted, initial: true) { _, id in focused = id }
+        // Focus moved by anything else, VoiceOver's cursor for one, takes the highlight along, which
+        // Return picks.
+        .onChange(of: focused) { _, id in if let id { highlighted = id } }
     }
 
     private var rows: some View {
@@ -91,6 +92,7 @@ struct PopupList: View {
                     Divider().padding(.horizontal, 8).padding(.vertical, 4)
                 }
                 PopupRow(item: item, chosen: item.id == chosen, highlighted: $highlighted) { choose(item.id) }
+                    .focusable(!item.disabled)
                     .focused($focused, equals: item.id)
                     .focusEffectDisabled()
                     .id(item.id)
@@ -149,9 +151,14 @@ private struct PopupRow: View {
     }
 }
 
-/// A borderless window must opt in to receiving keyboard focus.
+/// A borderless window must opt in to receiving keyboard focus. Without an initial first responder,
+/// it gives the first row no focus as it shows: the highlight places the focus.
 private final class PopupPanel: NSPanel {
     override var canBecomeKey: Bool { true }
+    override var initialFirstResponder: NSView? {
+        get { nil }
+        set {}
+    }
 }
 
 /// The open panel of a `PopupMenu`: a borderless child window of the control's, at its trailing
@@ -160,7 +167,7 @@ private final class PopupPanel: NSPanel {
 @MainActor @Observable
 final class Popup {
     @ObservationIgnored weak var anchor: NSView?
-    /// The item the pointer or the arrow keys are on.
+    /// The item the pointer, the arrow keys or the keyboard focus are on.
     var highlighted: String?
     private(set) var isOpen = false
     @ObservationIgnored private var panel: NSPanel?
@@ -177,7 +184,8 @@ final class Popup {
         Self.open?.close()
         guard let anchor, let window = anchor.window else { return }
         (self.items, self.chosen, self.choose) = (items, chosen, choose)
-        highlighted = items.first { !$0.disabled && $0.id == chosen }?.id ?? items.first { !$0.disabled }?.id
+        // Only a choice opens highlighted: with none, Return and Space close the menu, picking nothing.
+        highlighted = items.first { !$0.disabled && $0.id == chosen }?.id
         var list = PopupList(header: header, items: items, chosen: chosen,
                              highlighted: Binding { self.highlighted } set: { self.highlighted = $0 }) { [weak self] in self?.pick($0) }
         var host = NSHostingView(rootView: list)
@@ -208,7 +216,7 @@ final class Popup {
         panel.hasShadow = false
         panel.contentView = host
         window.addChildWindow(panel, ordered: .above)
-        panel.makeKey()
+        if window.isKeyWindow { panel.makeKey() }
         self.panel = panel
         isOpen = true
         Self.open = self
@@ -220,6 +228,13 @@ final class Popup {
             },
             NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
                 guard let self else { return event }
+                // A sheet or another window can take the keyboard without a click.
+                // Arrow and keypad events can carry .function and .numericPad.
+                guard event.window === panel,
+                      event.modifierFlags.isDisjoint(with: [.command, .control, .option, .shift]) else {
+                    close()
+                    return event
+                }
                 switch event.keyCode {
                 case 125: move(1)
                 case 126: move(-1)
@@ -264,6 +279,7 @@ final class Popup {
 
     /// Takes the choice at once, under the panel fading out with it highlighted.
     private func pick(_ id: String) {
+        guard panel != nil else { return } // Ignore a button action delivered during the fade.
         highlighted = id
         let choose = choose
         close()

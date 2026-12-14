@@ -763,7 +763,8 @@ engine or the models branches on the GPU:
 One setting sits beside the measured row: `Int8Activations`
 (`runtime/ops/Linear.hpp`; `splash serve --activations`, on at `auto`, off at `bf16`; where a start gives neither,
 its model's family's default, `QwenTargetDimensions::activations`: `auto` for every family but Inkling-2, whose
-prefill gains little from it and whose default is `bf16`),
+prefill gains little from it, and Qwen4-35B-A3B, whose GGUFs' int8 paths take nothing off its prompts while moving
+its logits most of any precision option; their default is `bf16`),
 whether a plan may round activations to int8 where an int8-activation path of
 rules 1, 2 and 5 takes them. The engine decides it once for `ExecutionPlans`,
 whose `Linear` holds it beside the calibration for `selectProjection` and

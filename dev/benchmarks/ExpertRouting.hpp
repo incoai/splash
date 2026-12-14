@@ -24,23 +24,29 @@ struct Routing final {
   std::array<double, kRouteBins.size() + 1> byRoutes{};
 };
 
-// Every moe_route_select variant starts its parameters with MoeRouteParams.
-inline Routing routingOf(std::span<const metal::DispatchSnapshot> snapshots, uint32_t routesPerToken) {
+// Decode groupings consume real selections. The extra route selections for
+// streaming prefetch never reach them.
+inline Routing routingOf(std::span<const metal::DispatchSnapshot> snapshots, uint32_t routesPerToken,
+                         uint32_t verifiedRows) {
   Routing routing;
   double distinct = 0.0;
   for (const metal::DispatchSnapshot &snapshot : snapshots) {
-    MoeRouteParams params{};
+    MoeGroupParams params{};
     if (snapshot.parameters.size() < sizeof(params)) throw std::runtime_error("short MoE routing parameters");
     std::memcpy(&params, snapshot.parameters.data(), sizeof(params));
-    routing.rows = params.rows;
+    if (!verifiedRows || verifiedRows > params.rows || !params.top_k || params.top_k > params.experts)
+      throw std::runtime_error("invalid MoE routing dimensions");
+    routing.rows = verifiedRows;
     routing.topK = params.top_k;
     // A row holds the routed ids followed by the shared slices. Qwen4-35B
     // selects 8 routed experts but the next row starts 9 ids later.
     const uint64_t ids = uint64_t{params.rows} * routesPerToken;
     if (routesPerToken < params.top_k || snapshot.buffer.size() / sizeof(uint32_t) < ids)
       throw std::runtime_error("short MoE selection");
-    std::vector<uint32_t> selected(uint64_t{params.rows} * params.top_k);
-    for (uint64_t row = 0; row < params.rows; ++row) {
+    // The selector packs lanes consecutively. The grouping ignores the
+    // unused tail of a step when the draft did not fill its row budget.
+    std::vector<uint32_t> selected(uint64_t{verifiedRows} * params.top_k);
+    for (uint64_t row = 0; row < verifiedRows; ++row) {
       const auto *source = snapshot.buffer.data() + row * routesPerToken * sizeof(uint32_t);
       std::memcpy(selected.data() + row * params.top_k, source, params.top_k * sizeof(uint32_t));
     }
