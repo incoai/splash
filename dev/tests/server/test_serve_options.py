@@ -170,6 +170,9 @@ OPTIONS = {
         {"auto": "auto", "all": "all"},
         ("", "budget", "every", "ALL"),
     ),
+    "--burst-edit": values(
+        "--burst-edit", {"off": "off", "on": "on"}, ("", "auto", "true", "ON")
+    ),
     "--ple-memory": values(
         "--ple-memory",
         {

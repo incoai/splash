@@ -2961,6 +2961,296 @@ decodeTogether(model::Runtime &executor, std::span<const uint64_t> ids,
   }
 }
 
+// Correct and incorrect lookup buffers must preserve the same-shaped target
+// computation and draft context. A sampled burst draws the full target
+// distribution with its row's uniform, never the copied token by fiat.
+void requireBurstLookupIsVerified(model::Runtime &executor, model::QwenStateStorage &states,
+                                    const model::LoadedModel &model, std::span<const uint32_t> seed,
+                                    bool crossScheduleBitEquality = false) {
+  const uint32_t vocabulary = model.descriptor.capabilities.vocabularySize;
+  const ops::StopTokens stops = std::visit([](const auto &weights) { return weights.layout.stopTokens; }, model.target);
+  const std::vector<uint32_t> pages = pageRange(0, 8);
+  std::vector<uint32_t> prompt(128);
+  for (uint32_t at = 0; at < prompt.size(); ++at)
+    prompt[at] = seed[at % seed.size()];
+  const bool original = executor.telemetry().burstEdit;
+  uint32_t sampledRows = 0;
+  struct BurstCycleTrace final {
+    size_t begin = 0, end = 0;
+    std::string detail;
+  };
+  std::unordered_map<uint64_t, std::vector<BurstCycleTrace>> traces;
+  struct BurstExactState final {
+    CommittedState state;
+    std::vector<uint8_t> window;
+    std::vector<float> logits;
+  };
+  std::optional<BurstExactState> firstBurstState, finalBurstState;
+  std::unordered_map<uint64_t, std::vector<float>> firstNormalLogits;
+  const auto activeWindow = [&] {
+    const auto bytes = bytesOf(states.window(0));
+    // The window is packed 4-bit codes followed by group parameters, not
+    // BF16 hidden rows. Reuse the oracle's production-layout row extractor.
+    const auto &layout = states.layout().draft;
+    const auto &lengths = states.metadata(0).lengths;
+    require(layout.valid() && layout.contextWidth == model.draft.layout.hiddenSize &&
+                bytes.size() >= layout.windowBytes() && lengths.windowEnd <= lengths.targetTokens,
+            "Burst window geometry/bounds invalid width=" + std::to_string(layout.contextWidth) +
+                " bytes=" + std::to_string(bytes.size()) + " required=" + std::to_string(layout.windowBytes()) +
+                " window_end=" + std::to_string(lengths.windowEnd) +
+                " target=" + std::to_string(lengths.targetTokens));
+    return windowRows(bytes, layout.contextWidth, lengths.windowEnd);
+  };
+  const auto compareExact = [&](const BurstExactState &actual, const BurstExactState &expected,
+                                 const std::string &label) {
+    require(actual.logits.size() == expected.logits.size(), label + ": logits shapes differ");
+    for (size_t at = 0; at < actual.logits.size(); ++at)
+      if (std::bit_cast<uint32_t>(actual.logits[at]) != std::bit_cast<uint32_t>(expected.logits[at]))
+        fail(label + ": logits differ row=" + std::to_string(at / vocabulary) + " token=" +
+             std::to_string(at % vocabulary) + " actual=" + std::to_string(actual.logits[at]) +
+             " expected=" + std::to_string(expected.logits[at]));
+    requireSameCommittedState(actual.state, expected.state, label);
+    require(actual.window.size() == expected.window.size(), label + ": active window shapes differ");
+    const uint64_t width = states.layout().draft.contextWidth;
+    const uint64_t codeBytes = width / 2, rowBytes = codeBytes + width / SPLASH_DRAFT_CONTEXT_GROUP * 4;
+    const uint64_t end = actual.state.lengths.windowEnd;
+    const uint64_t begin = end - std::min<uint64_t>(end, model::ExecutionLimits::draftContextTokens);
+    for (size_t at = 0; at < actual.window.size(); ++at)
+      if (actual.window[at] != expected.window[at])
+        fail(label + ": packed draft context window differs logical_position=" + std::to_string(begin + at / rowBytes) +
+             " row_byte=" + std::to_string(at % rowBytes) + " section=" +
+             (at % rowBytes < codeBytes ? "codes" : "parameters") +
+             " actual=" + std::to_string(actual.window[at]) + " expected=" + std::to_string(expected.window[at]));
+  };
+  const auto run = [&](uint64_t id, bool enabled, const std::vector<uint32_t> &chain, bool sampled,
+                         std::optional<uint32_t> expectedAccepted, bool clearRope = false,
+                         bool firstOnly = false, bool draftControl = false, bool exactState = false,
+                         bool exerciseBackoff = false) {
+    const uint32_t count = exerciseBackoff ? 80 : 48;
+    model::RuntimeInstrumentation::setBurstEdit(executor, enabled);
+    model::RuntimeInstrumentation::setBurstDraftControl(executor, draftControl);
+    EngineRequest request = makeRequest(id, prompt, count);
+    request.flags = RequestIgnoreEndOfSequence;
+    if (sampled)
+      request.sampling = {.temperature = 0.8F, .topP = 1.0F, .topK = 0, .seed = 473};
+    beginCold(executor, request, 0);
+    requireOpen(prefillChunk(executor, id, 0, prompt, pages), "burst fixture prefill");
+    if (!chain.empty())
+      model::RuntimeInstrumentation::replaceLookupChain(executor, id, chain);
+    if (clearRope)
+      model::RuntimeInstrumentation::clearDraftRope(executor);
+    model::RuntimeInstrumentation::captureTargetLogits(executor, true);
+    const auto initial = executor.telemetry();
+    std::vector<uint32_t> output;
+    uint32_t lastWithoutKv = 0;
+    unsigned cycle = 0;
+    while (output.size() < count) {
+      if (enabled && (sampled || (exerciseBackoff && cycle > 0 && cycle <= 4)) &&
+          count - output.size() >= model::ExecutionLimits::targetVerifyRows)
+        model::RuntimeInstrumentation::replaceLookupChain(executor, id, chain);
+      const auto before = executor.telemetry();
+      const ModelStepResult result = decodeOne(executor, id, prompt.size() + output.size(), pages);
+      const auto after = executor.telemetry();
+      require(result.failure.empty() && !result.outputTokens.empty(), "burst fixture decode failed");
+      if (exerciseBackoff && cycle <= 4)
+        require(after.burstCycles == initial.burstCycles + (cycle == 4 ? 2 : 1),
+                "a complete rejection must yield three steps to the draft before retrying");
+      ++cycle;
+      if (output.empty()) {
+        if (enabled && !chain.empty()) {
+          require(after.burstCycles == initial.burstCycles + 1 &&
+                      after.burstProposedTokens == initial.burstProposedTokens + 15 &&
+                      after.burstAcceptedTokens == initial.burstAcceptedTokens + result.acceptedDraftTokens,
+                  "burst did not report its measured copied-token acceptance");
+          if (expectedAccepted)
+            require(result.acceptedDraftTokens == *expectedAccepted &&
+                        after.burstRejectedCycles == initial.burstRejectedCycles + (*expectedAccepted < 15),
+                    "burst failed to accept the correct buffer or reject the wrong buffer");
+        } else {
+          require(after.burstCycles == initial.burstCycles, "disabled work ran a lookup-only burst");
+        }
+      }
+      const auto captured = model::RuntimeInstrumentation::takeTargetLogits(executor);
+      if (output.size() == 16 && captured.size() == 1)
+        firstNormalLogits[id] = {captured[0].begin(), captured[0].begin() + vocabulary};
+      if (output.empty() && exactState) {
+        require(captured.size() == 1 && expectedAccepted.has_value(),
+                "matched Burst fixture did not capture its verified target block");
+        BurstExactState current{committedState(executor, states, 0), activeWindow(), captured[0]};
+        require(!current.state.rings.empty(), "burst ring fixture has no draft context keys");
+        if (!firstBurstState) firstBurstState = std::move(current);
+        else compareExact(current, *firstBurstState, "same-16-row Burst first commit id=" + std::to_string(id));
+      }
+      {
+        const auto &metadata = states.metadata(0);
+        const uint32_t path = model::RuntimeInstrumentation::lastRetainedRows(executor, 0);
+        const auto pending = model::RuntimeInstrumentation::pendingToken(executor, id);
+        std::ostringstream detail;
+        detail << "id=" << id << " output=[" << output.size() << ',' << output.size() + result.outputTokens.size()
+               << ") burst=" << (after.burstCycles != before.burstCycles)
+               << " drafted=" << result.draftedTokens << " accepted=" << result.acceptedDraftTokens
+               << " retained_mask=0x" << std::hex << path << " pending_path=0x" << metadata.pendingPath << std::dec
+               << " target=" << metadata.lengths.targetTokens << " draft_base=" << metadata.lengths.draftBase
+               << " draft_end=" << metadata.lengths.draftEnd() << " pending="
+               << (pending ? std::to_string(*pending) : "none") << " predictions={";
+        if (captured.size() == 1) {
+          uint32_t index = 0;
+          for (uint32_t mask = path; mask; mask &= mask - 1, ++index) {
+            const uint32_t row = std::countr_zero(mask);
+            const auto logits = std::span(captured[0]).subspan(uint64_t{row} * vocabulary, vocabulary);
+            uint32_t best = 0, second = 0;
+            float bestValue = -std::numeric_limits<float>::infinity(), secondValue = bestValue;
+            for (uint32_t token = 0; token < vocabulary; ++token) {
+              if (std::ranges::find(stops.tokens(), token) != stops.tokens().end()) continue;
+              if (logits[token] > bestValue) {
+                second = best; secondValue = bestValue; best = token; bestValue = logits[token];
+              } else if (logits[token] > secondValue) { second = token; secondValue = logits[token]; }
+            }
+            detail << " [at=" << output.size() + index + 1 << " row=" << row << " top=" << best << ':' << bestValue
+                   << " second=" << second << ':' << secondValue << " gap=" << bestValue - secondValue << ']';
+          }
+        }
+        detail << " }";
+        traces[id].push_back({output.size(), output.size() + result.outputTokens.size(), detail.str()});
+      }
+      if (sampled) {
+        if (after.burstCycles != before.burstCycles) {
+          require(captured.size() == 1, "sampled burst did not expose its target forward");
+          const auto uniforms = model::RuntimeInstrumentation::samplingUniforms(executor, id);
+          const uint32_t retained = static_cast<uint32_t>(result.outputTokens.size()) - result.outputTokensWithoutKv;
+          const uint32_t path = model::RuntimeInstrumentation::lastRetainedRows(executor, 0);
+          const auto pending = model::RuntimeInstrumentation::pendingToken(executor, id);
+          require(pending.has_value() && std::popcount(path) == static_cast<int>(retained),
+                  "sampled burst did not retain a target path");
+          uint32_t index = 0;
+          for (uint32_t mask = path; mask; mask &= mask - 1, ++index) {
+            const uint32_t row = std::countr_zero(mask);
+            const uint32_t selected = index + 1 < retained ? result.outputTokens[index + 1] : *pending;
+            const auto logits = std::span(captured[0]).subspan(uint64_t{row} * vocabulary, vocabulary);
+            double maximum = -std::numeric_limits<double>::infinity();
+            for (uint32_t token = 0; token < vocabulary; ++token)
+              if (std::ranges::find(stops.tokens(), token) == stops.tokens().end())
+                maximum = std::max(maximum, double(logits[token]));
+            double total = 0.0, lower = 0.0, own = 0.0;
+            for (uint32_t token = 0; token < vocabulary; ++token) {
+              if (std::ranges::find(stops.tokens(), token) != stops.tokens().end())
+                continue;
+              const double weight = std::exp((double(logits[token]) - maximum) / request.sampling.temperature);
+              total += weight;
+              if (token < selected) lower += weight;
+              if (token == selected) own = weight;
+            }
+            const double point = uniforms[row] * total;
+            require(own > 0.0 && point >= lower - 1e-4 * total && point <= lower + own + 1e-4 * total,
+                    "sampled burst selected outside the full target distribution's draw interval");
+            ++sampledRows;
+          }
+        }
+      }
+      if (output.empty() && firstOnly)
+        model::RuntimeInstrumentation::setBurstEdit(executor, false);
+      output.insert(output.end(), result.outputTokens.begin(), result.outputTokens.end());
+      lastWithoutKv = result.outputTokensWithoutKv;
+      require(!result.finished, "ignore-EOS burst fixture stopped early");
+    }
+    const auto lengths = states.metadata(0).lengths;
+    const uint64_t expected = prompt.size() + output.size() - lastWithoutKv;
+    require(output.size() == count && lengths.targetTokens == expected &&
+                lengths.hasCompleteDraftWindow(model::ExecutionLimits::draftContextTokens),
+            "burst boundary id=" + std::to_string(id) + " enabled=" + std::to_string(enabled) +
+                " sampled=" + std::to_string(sampled) + " output=" + std::to_string(output.size()) +
+                " without_kv=" + std::to_string(lastWithoutKv) + " target=" + std::to_string(lengths.targetTokens) +
+                " expected=" + std::to_string(expected) + " draft_base=" + std::to_string(lengths.draftBase) +
+                " draft_length=" + std::to_string(lengths.draftLength) +
+                " draft_end=" + std::to_string(lengths.draftEnd()));
+    if (exactState) {
+      BurstExactState current{committedState(executor, states, 0), activeWindow(), {}};
+      if (!finalBurstState) finalBurstState = std::move(current);
+      else compareExact(current, *finalBurstState, "same-schedule Burst-to-neural final commit id=" + std::to_string(id));
+    }
+    model::RuntimeInstrumentation::captureTargetLogits(executor, false);
+    model::RuntimeInstrumentation::setBurstDraftControl(executor, false);
+    executor.end(id);
+    return output;
+  };
+  const std::vector<uint32_t> baseline = run(791, false, {}, false, std::nullopt);
+  const std::vector<uint32_t> correct(baseline.begin() + 1, baseline.begin() + 16);
+  const auto requireSameOutput = [&](const std::vector<uint32_t> &actual, const std::vector<uint32_t> &expected,
+                                      uint64_t actualId, uint64_t expectedId, std::string_view label) {
+    const auto difference = std::mismatch(actual.begin(), actual.end(), expected.begin(), expected.end());
+    if (difference.first == actual.end() && difference.second == expected.end()) return;
+    const size_t at = static_cast<size_t>(difference.first - actual.begin());
+    std::ostringstream detail;
+    detail << label << " first_difference=" << at << " logical_position=" << prompt.size() + at
+           << " expected=" << (difference.second == expected.end() ? "end" : std::to_string(*difference.second))
+           << " actual=" << (difference.first == actual.end() ? "end" : std::to_string(*difference.first));
+    for (const uint64_t id : {expectedId, actualId})
+      for (const auto &trace : traces.at(id))
+        if (trace.begin <= at && trace.end >= at) detail << "\n" << trace.detail;
+    fail(detail.str());
+  };
+  requireSameOutput(run(790, false, {}, false, std::nullopt), baseline, 790, 791,
+                    "the unchanged neural-draft baseline did not repeat its own continuation");
+  // These controls share the exact 16-row target arithmetic and every
+  // later neural-draft schedule. They must match every state/logit bit,
+  // regardless of rounding differences between an 8-row and 16-row target.
+  const auto once = run(797, true, correct, false, 15, false, true, false, true);
+  requireSameOutput(run(798, true, correct, false, 15, false, true, true, true), once, 798, 797,
+                    "running the draft before the same-16-row target changed its continuation");
+  requireSameOutput(run(796, true, correct, false, 15, true, true, false, true), once, 796, 797,
+                    "cleared rotation tables changed the same-schedule Burst-to-neural continuation");
+  std::cout << "burst_matched_shape=PASS logits_bits=equal GDN_bits=equal rings_bits=equal "
+               "normal_draft_continuation=equal poisoned_rope=equal\n";
+  // Report the first normal cycle after a single Burst against the normal
+  // baseline. Different matrix shapes need not round identically; retain
+  // cross-schedule bit equality as an explicitly requested diagnostic below.
+  if (firstNormalLogits.contains(791) && firstNormalLogits.contains(797)) {
+    const auto &left = firstNormalLogits.at(791), &right = firstNormalLogits.at(797);
+    size_t differences = 0;
+    double maximum = 0.0;
+    const size_t compared = std::min(left.size(), right.size());
+    for (size_t at = 0; at < compared; ++at) {
+      differences += std::bit_cast<uint32_t>(left[at]) != std::bit_cast<uint32_t>(right[at]);
+      maximum = std::max(maximum, std::abs(double(left[at]) - right[at]));
+    }
+    std::cout << "burst_first_normal_probe scope=root common_output_prefix=16 different_values=" << differences
+              << " compared=" << compared << " max_abs_difference=" << maximum << '\n';
+  }
+  const auto automatic = run(792, true, correct, false, 15);
+  std::vector<uint32_t> wrong = correct;
+  wrong.front() = (wrong.front() + 1) % targetTokens->vocabulary;
+  firstBurstState.reset();
+  finalBurstState.reset();
+  const auto rejectedOnce = run(801, true, wrong, false, 0, false, true, false, true);
+  requireSameOutput(run(802, true, wrong, false, 0, false, true, true, true), rejectedOnce, 802, 801,
+                    "running the draft before the same-16-row rejected target changed its continuation");
+  std::cout << "burst_matched_rejection=PASS logits_bits=equal GDN_bits=equal rings_bits=equal continuation=equal\n";
+  const auto rejected = run(793, true, wrong, false, 0);
+  (void)run(803, true, wrong, false, 0, false, false, false, false, true);
+  std::cout << "burst_backoff=PASS rejected=1 draft_steps=3 retried=1\n";
+  const std::vector<uint32_t> sampled = run(794, true, wrong, true, std::nullopt);
+  requireSameOutput(run(795, true, wrong, true, std::nullopt), sampled, 795, 794,
+                    "sampled burst did not repeat its own seeded schedule");
+  require(sampledRows > 1, "sampled burst checked no target draws");
+  std::cout << "burst_verification_controls=PASS accepted=15 rejected=0 sampled_target_draws="
+            << sampledRows << '\n';
+  const bool equal = once == baseline && automatic == baseline && rejected == baseline;
+  std::cout << "cross_schedule_bit_equality=" << (equal ? "equal" : "DIFFERENT")
+            << " scope=8-vs-16-row-target diagnostic=" << (crossScheduleBitEquality ? "strict" : "reported") << '\n';
+  // An explicit diagnostic retains the original strict assertions and traces.
+  // Correctness above always requires bit equality for identical target shapes.
+  if (crossScheduleBitEquality) {
+    requireSameOutput(once, baseline, 797, 791,
+                    "a single accepted Burst changed the subsequent normal-draft continuation");
+    requireSameOutput(automatic, baseline, 792, 791,
+                    "an accepted automatic lookup-only burst changed the target's continuation");
+    requireSameOutput(rejected, baseline, 793, 791,
+                    "a rejected lookup-only burst changed the target's continuation");
+  }
+  model::RuntimeInstrumentation::setBurstEdit(executor, original);
+  std::cout << "burst_lookup=PASS accepted=15 rejected=0 sampled_target_draws=" << sampledRows << "\n";
+}
+
 // A thinking budget ends thinking with its end tokens whatever the model's
 // logits: from the first generated token for a budget of 0, else from the
 // one after that many thinking tokens, greedy and sampled, while the draft
@@ -7443,6 +7733,7 @@ void warmupEos(model::RuntimeContext context, model::LoadedModel &model) {
 int main(int argc, char **argv) {
   try {
     bool imagesOnly = false, warmupEosOnly = false, prefillGroupsOnly = false, spillOnly = false, siblingsOnly = false;
+    bool burstOnly = false, burstCrossScheduleBitEquality = false;
     SpillOptions spill;
     kv::Format format = kv::Format::Int8;
     ops::GdnStateFormat stateFormat = ops::GdnStateFormat::Float32;
@@ -7483,7 +7774,7 @@ int main(int argc, char **argv) {
            "[--ane-ffn-share SHARE] [--ane-ffn-fault EVALUATION] [--weights original|auto] [--ple-memory SIZE] "
            "[--expert-memory SIZE] [--max-context TOKENS] [--lanes N] [--spill-tokens N] [--spill-window PAGES] "
            "[--spill-buffers 1|2] [--images-only | --warmup-eos-only | --prefill-groups-only | --spill-only | "
-           "--siblings-only]");
+           "--siblings-only | --burst-only] [--burst-cross-schedule-bit-equality]");
     for (int i = 3; i < argc; ++i) {
       const std::string_view option(argv[i]);
       if (option == "--images-only") imagesOnly = true;
@@ -7491,6 +7782,8 @@ int main(int argc, char **argv) {
       else if (option == "--prefill-groups-only") prefillGroupsOnly = true;
       else if (option == "--spill-only") spillOnly = true;
       else if (option == "--siblings-only") siblingsOnly = true;
+      else if (option == "--burst-only") burstOnly = true;
+      else if (option == "--burst-cross-schedule-bit-equality") burstCrossScheduleBitEquality = true;
       else if ((option == "--spill-tokens" || option == "--spill-window" || option == "--spill-buffers") &&
                i + 1 < argc) {
         const char *value = argv[++i];
@@ -7633,7 +7926,7 @@ int main(int argc, char **argv) {
     // a pool and a runtime of its own that the context the oracle asks the
     // split to leave does not count.
     if (model.descriptor.capabilities.sparseKv &&
-        (spillOnly || !(imagesOnly || warmupEosOnly || prefillGroupsOnly || siblingsOnly)))
+        (spillOnly || !(imagesOnly || warmupEosOnly || prefillGroupsOnly || siblingsOnly || burstOnly)))
       requireSpilledKvMatchesResident(backend, model, modelRoot, operators, governed, governor, format, stateFormat,
                                       spill);
     if (spillOnly) {
@@ -7852,6 +8145,12 @@ int main(int argc, char **argv) {
                    "expert tile on the staged tile)\n";
       return 0;
     }
+    if (burstOnly) {
+      requireWeightReadsAreTheStoresAlone(executor, model, targetTokens->productionSeed);
+      requireBurstLookupIsVerified(executor, states, model, targetTokens->samplingSeed, burstCrossScheduleBitEquality);
+      std::cout << "PASS model-runtime-oracle scope=burst-only model=" << model.name() << '\n';
+      return 0;
+    }
     // The engine refuses image requests to a model without vision before they
     // reach the runtime, which treats one as a broken invariant.
     if (model.descriptor.hasVision()) {
@@ -7996,6 +8295,7 @@ int main(int argc, char **argv) {
               "decode request has no current anchor", "score request allowed a decode step");
       executor.end(99);
     }
+    requireBurstLookupIsVerified(executor, states, model, samplingSeedTokens, burstCrossScheduleBitEquality);
     requireNonFiniteRowFailsOnlyItsLane(executor, pages, states, backend,
                                         samplingSeedTokens, prompt128);
     requireConstrainedLaneTakesTheMasksItAskedFor(executor, model.descriptor, samplingSeedTokens);

@@ -275,6 +275,10 @@ void testVerifyRows() {
   require(parse(model, {"auto", "auto"}).verifyRows == model::VerifyRows::Auto &&
               parse(model, {"auto", "auto", "--verify-rows", "auto"}).verifyRows == model::VerifyRows::Auto,
           "--verify-rows auto was not the engine's rule");
+  require(!parse(model, {"auto", "auto"}).burstEdit &&
+              parse(model, {"auto", "auto", "--burst-edit", "on"}).burstEdit &&
+              !parse(model, {"auto", "auto", "--burst-edit", "off"}).burstEdit,
+          "--burst-edit did not preserve its opt-in rule");
 }
 
 // --ple-file-cache is auto unless given, the engine's as the server's: an
@@ -357,6 +361,8 @@ void testRefusals() {
             "--max-concurrent-requests requires an integer in [1, 8]");
   for (const char *rows : {"budget", "every", "ALL", ""})
     refuses({"auto", "auto", "--verify-rows", rows}, "--verify-rows requires auto or all");
+  for (const char *value : {"auto", "true", "ON", ""})
+    refuses({"auto", "auto", "--burst-edit", value}, "--burst-edit requires on or off");
   // The server passes bytes, auto or off.
   for (const char *size : {"0", "2G", "OFF", ""})
     refuses({"auto", "auto", "--ple-memory", size}, "--ple-memory requires a positive byte count, auto or off");

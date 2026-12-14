@@ -244,6 +244,7 @@ bootstrapConfig(const engine::NativeArguments &arguments) {
   config.resources.sparseKvMemory = arguments.sparseKvMemory;
   config.resources.kvSpillAlways = arguments.kvSpillAlways;
   config.resources.verifyRows = arguments.verifyRows;
+  config.resources.burstEdit = arguments.burstEdit;
   config.resources.lanes = arguments.lanes;
   config.resources.int8Activations = arguments.int8Activations;
   config.resources.weights = arguments.weights;

@@ -154,6 +154,8 @@ struct RuntimeContext final {
   // Whether its context may reach sharded selection, as its start's plan
   // holds it (QwenTargetGeometry::shardedSelection).
   bool shardedSelection = true;
+  // Verify copied spans without running the draft model.
+  bool burstEdit = false;
 };
 
 // What the step costs a start's decode warmups measure follow
