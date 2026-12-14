@@ -40,8 +40,8 @@ public:
   explicit VideoRuntime(Stages stages) : stages_(std::move(stages)) {}
 
   // The model's stages, of the assembly at modelRoot: encoder/ and weights/; adapters: the runtime adapters in place
-  // of each DiT manifest's (model/Adapter.hpp; the golden engine's --adapter). Selects the device's profile row
-  // (video/metal/DeviceProfile.hpp selectProfile), logs it, and gives it to the stages.
+  // of each DiT manifest's (model/Adapter.hpp; the golden engine's --adapter). Logs the device's family row
+  // (video/metal/DeviceProfile.hpp); the stages select each request's cell.
   [[nodiscard]] static Stages stages(metal::MetalBackend &backend, const std::filesystem::path &modelRoot,
                                      const std::optional<std::vector<model::AdapterSpec>> &adapters = std::nullopt);
 

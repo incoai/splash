@@ -326,18 +326,17 @@ private:
 Stages VideoRuntime::stages(metal::MetalBackend &backend, const std::filesystem::path &modelRoot,
                             const std::optional<std::vector<model::AdapterSpec>> &adapters) {
   const std::filesystem::path weights = modelRoot / "weights";
-  // the device's profile row (video/metal/DeviceProfile.hpp, the type of the stages' interface), once: the stages
-  // keep a reference to it, a row of the static table
+  // the device's family row (video/metal/DeviceProfile.hpp), logged once; each stage selects its request's cell
   const DeviceCapabilities &caps = backend.capabilities();
   const device::Profile &profile = device::selectProfile(caps);
   if (device::untunedFamily(caps)) logLine(device::untunedFamilyLine(profile, caps));
   logLine(device::profileLine(profile, caps));
   Stages stages;
   stages.push_back(std::make_unique<TextEncodingStage>(backend, modelRoot / "encoder"));
-  stages.push_back(std::make_unique<PrepStage>(backend, profile, weights, adapters));
-  stages.push_back(std::make_unique<DenoisingStage>(backend, profile, weights, adapters));
-  stages.push_back(std::make_unique<PreviewStage>(backend, profile, weights));
-  stages.push_back(std::make_unique<DecodingStage>(backend, profile, weights));
+  stages.push_back(std::make_unique<PrepStage>(backend, weights, adapters));
+  stages.push_back(std::make_unique<DenoisingStage>(backend, weights, adapters));
+  stages.push_back(std::make_unique<PreviewStage>(backend, weights));
+  stages.push_back(std::make_unique<DecodingStage>(backend, weights));
   stages.push_back(std::make_unique<AudioDecodingStage>(backend, weights));
   stages.push_back(std::make_unique<MuxStage>());
   return stages;

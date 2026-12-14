@@ -15,18 +15,16 @@ namespace splash::video {
 
 class PrepStage final : public PipelineStage {
 public:
-  // weights: the converted weights' root; adapters: in place of the DiT manifest's (model::adapterSpecs); profile:
-  // the device's row, which must outlive the stage.
-  PrepStage(metal::MetalBackend &backend, const device::Profile &profile, std::filesystem::path weights,
+  // weights: the converted weights' root; adapters: in place of the DiT manifest's (model::adapterSpecs).
+  PrepStage(metal::MetalBackend &backend, std::filesystem::path weights,
             std::optional<std::vector<model::AdapterSpec>> adapters = std::nullopt)
-      : backend_(backend), profile_(&profile), weights_(std::move(weights)), adapters_(std::move(adapters)) {}
+      : backend_(backend), weights_(std::move(weights)), adapters_(std::move(adapters)) {}
 
   [[nodiscard]] wire::VideoPhase phase() const override { return wire::VideoPhase::Prepare; }
   void forward(VideoBatch &batch, StageEvents &events) override;
 
 private:
   metal::MetalBackend &backend_;
-  const device::Profile *profile_;
   std::filesystem::path weights_;
   std::optional<std::vector<model::AdapterSpec>> adapters_;
 };

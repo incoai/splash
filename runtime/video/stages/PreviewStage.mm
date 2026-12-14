@@ -12,8 +12,9 @@ namespace splash::video {
 
 void PreviewStage::forward(VideoBatch &batch, StageEvents &events) {
   const ops::VideoGeometry &g = batch.geometry;
-  ops::PreviewDecoder decoder(backend_, *profile_, model::loadPreviewDecoder(backend_, (weights_ / "preview").string()),
-                              g.latentHeight, g.latentWidth);
+  ops::PreviewDecoder decoder(backend_, device::selectProfile(backend_.capabilities(), batch.shape()),
+                              model::loadPreviewDecoder(backend_, (weights_ / "preview").string()), g.latentHeight,
+                              g.latentWidth);
   std::vector<float> z(size_t(g.latentFrames) * g.latentHeight * g.latentWidth * H3_VAE_LATENT);
   model::unpatchifyVideo(batch.videoLatents.data(), g, nullptr, nullptr, z.data());
   const int32_t count = ops::previewFrames(g.latentFrames);

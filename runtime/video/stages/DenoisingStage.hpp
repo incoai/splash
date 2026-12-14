@@ -129,10 +129,10 @@ private:
 class DenoisingStage final : public PipelineStage {
 public:
   // weights: the converted weights' root, of dit-<name>/ (video/model/FastH3.hpp ditDirectory); adapters: in place of the
-  // DiT manifest's (model::adapterSpecs); profile: the device's row, which must outlive the stage.
-  DenoisingStage(metal::MetalBackend &backend, const device::Profile &profile, std::filesystem::path weights,
+  // DiT manifest's (model::adapterSpecs).
+  DenoisingStage(metal::MetalBackend &backend, std::filesystem::path weights,
                  std::optional<std::vector<model::AdapterSpec>> adapters = std::nullopt)
-      : backend_(backend), profile_(&profile), weights_(std::move(weights)), adapters_(std::move(adapters)) {}
+      : backend_(backend), weights_(std::move(weights)), adapters_(std::move(adapters)) {}
 
   [[nodiscard]] wire::VideoPhase phase() const override { return wire::VideoPhase::Denoise; }
   [[nodiscard]] uint32_t steps(const VideoBatch &batch) const override {
@@ -142,7 +142,6 @@ public:
 
 private:
   metal::MetalBackend &backend_;
-  const device::Profile *profile_;
   std::filesystem::path weights_;
   std::optional<std::vector<model::AdapterSpec>> adapters_;
 };

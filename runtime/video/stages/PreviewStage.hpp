@@ -12,9 +12,8 @@ namespace splash::video {
 class PreviewStage final : public PipelineStage {
 public:
   // weights: the converted weights' root.
-  // profile: the device's row, which must outlive the stage.
-  PreviewStage(metal::MetalBackend &backend, const device::Profile &profile, std::filesystem::path weights)
-      : backend_(backend), profile_(&profile), weights_(std::move(weights)) {}
+  PreviewStage(metal::MetalBackend &backend, std::filesystem::path weights)
+      : backend_(backend), weights_(std::move(weights)) {}
 
   [[nodiscard]] wire::VideoPhase phase() const override { return wire::VideoPhase::Preview; }
   [[nodiscard]] bool runs(const VideoBatch &batch) const override { return batch.preview; }
@@ -22,7 +21,6 @@ public:
 
 private:
   metal::MetalBackend &backend_;
-  const device::Profile *profile_;
   std::filesystem::path weights_;
 };
 

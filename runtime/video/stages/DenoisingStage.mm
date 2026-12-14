@@ -462,10 +462,11 @@ void DenoisingStage::forward(VideoBatch &batch, StageEvents &events) {
       inputs.segments = &p.sequence.engineSegments;
     }
     std::unique_ptr<model::DitWeights> weights = model::DitWeights::load(backend_, dir);
+    const device::Profile &profile = device::selectProfile(backend_.capabilities(), batch.shape());
     std::unique_ptr<model::Adapter> adapter =
         specs.empty() ? nullptr
-                      : model::Adapter::load(backend_, specs[0], weights->qkfixBlocks(), profile_->fc1LoraRun);
-    Dit dit(backend_, *profile_, g, inputs, std::move(weights), vsa, std::move(adapter));
+                      : model::Adapter::load(backend_, specs[0], weights->qkfixBlocks(), profile.fc1LoraRun);
+    Dit dit(backend_, profile, g, inputs, std::move(weights), vsa, std::move(adapter));
     const size_t videoCount = size_t(g.videoRows()) * H3_DIT_VIDEO_CHANNELS;
     const size_t audioCount = size_t(g.audioRows) * H3_DIT_AUDIO_CHANNELS;
     std::vector<float> video(p.videoNoise.begin(), p.videoNoise.begin() + videoCount);

@@ -13,7 +13,8 @@ namespace splash::video {
 void DecodingStage::forward(VideoBatch &batch, StageEvents &events) {
   const ops::VideoGeometry &g = batch.geometry;
   const ops::VaePlan plan = ops::planVaeDecode(g);
-  ops::VaeDecoder decoder(backend_, *profile_, model::loadVaeDecoder(backend_, (weights_ / "vae").string()));
+  ops::VaeDecoder decoder(backend_, device::selectProfile(backend_.capabilities(), batch.shape()),
+                          model::loadVaeDecoder(backend_, (weights_ / "vae").string()));
   // de-normalised channels-last latents, the last frame repeated over the plan's pad tokens
   const size_t frameFloats = size_t(g.latentHeight) * g.latentWidth * H3_VAE_LATENT;
   std::vector<float> z(frameFloats * (g.latentFrames + plan.padTokens), 0.0f);

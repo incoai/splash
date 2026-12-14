@@ -10,6 +10,8 @@ namespace splash::video {
 
 void PrepStage::forward(VideoBatch &batch, StageEvents &) {
   auto keyframe = [](const std::vector<uint8_t> &rgb) { return rgb.empty() ? nullptr : rgb.data(); };
+  const device::Profile &profile = device::selectProfile(backend_.capabilities(), batch.shape());
+  splash::logLine(device::cellLine(profile));
   model::PrepInputs inputs;
   inputs.hidden = batch.hidden.data();
   inputs.textRows = static_cast<int32_t>(batch.hidden.size() / model::TextEncoder::kHiddenSize);
@@ -23,7 +25,7 @@ void PrepStage::forward(VideoBatch &batch, StageEvents &) {
   // KEYFRAME_ENCODE_SEED), whose weights are released before the DiT's load; their pixels go once encoded.
   model::EncodedReferences references;
   if (!batch.references.empty()) {
-    model::encodeReferences(backend_, *profile_, weights_.string(), batch.requestReferences(), references, 42);
+    model::encodeReferences(backend_, profile, weights_.string(), batch.requestReferences(), references, 42);
     inputs.references = references.inputs;
     splash::logLine(std::format("H3 references: {} encoded in {:.1f}s (video {:.1f}s, images {:.1f}s, audio {:.1f}s, "
                                 "weights {:.1f}s)",
@@ -31,7 +33,7 @@ void PrepStage::forward(VideoBatch &batch, StageEvents &) {
                                 references.audioS, references.loadS));
   }
   model::Prepared &out = batch.prepared;
-  model::Prep::run(backend_, *profile_, weights_.string(), batch.options.dit, batch.geometry, inputs, out);
+  model::Prep::run(backend_, profile, weights_.string(), batch.options.dit, batch.geometry, inputs, out);
   std::vector<ClipReference>().swap(batch.references);
   splash::logLine(std::format("H3 prep M={} L={} C={} steps={} distinct_t={} total {:.1f}s (layout {:.2f}s, keyframe "
                               "encode {:.2f}s, text+noise {:.2f}s, adaLN tables {:.1f}s reading {:.1f} GB) "

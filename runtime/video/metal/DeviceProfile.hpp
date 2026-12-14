@@ -3,14 +3,19 @@
 // The video engine's execution constants per GPU family, in one place; they are not request options. A Profile row
 // holds every per-chip host constant the operators and stages read at run time (dispatch limits, swizzles, tiles,
 // batch and chunk sizes, row-count thresholds) and the kernel each tunable operator dispatches (host names in
-// splash.metallib). VideoRuntime selects one row at start (selectProfile) and passes it down; nothing reads a row
+// splash.metallib). Each stage selects the request's row (selectProfile) and passes it down; nothing reads a row
 // through a global. Tile shapes the kernels are compiled with live in the ABI headers (metal/abi/video/*.h) and are
 // re-exported here. The values were tuned on 768p clips (1,008 rows per latent frame); none is a shape: every dispatch
 // takes its counts from the request's rows, tiles and frames, so a 480p canvas (390 or 405 rows per latent frame)
 // runs on them as they are. The ones a 480p tuning pass should revisit are marked "768p-tuned".
 //
-// Selection at start: the row of the device's Apple GPU family, or the highest one at or below it. A family above
-// every row takes the highest and is logged untuned; a family below every row throws.
+// The table is keyed GPU family x request shape (canvas tier, then length tier) x DiT. A row with no canvas is its
+// family's row; below it a row may name a canvas, then a length tier of that canvas, then a DiT of that tier. An
+// empty cell falls back one level up: (canvas, length, DiT), (canvas, length), (canvas), the family's row.
+//
+// Selection: the family at start, the highest at or below the device's (a family above every row takes the highest
+// and is logged untuned; a family below every row throws); the cell per request, by the stages as they run it
+// (selectProfile with the request's shape).
 //
 // Not in the row (compile-time below): the constants that size a buffer in the activation plan or the weight stream
 // (video/model/MemoryPlan.mm, video/model/WeightStream.mm) or that are kernel formats, and the numerical epsilons,
@@ -24,6 +29,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 namespace splash::video::device {
 
@@ -31,9 +37,32 @@ struct Tile {
   int32_t tm, tn, nsg;
 };
 
+// Length tiers of a canvas, by the clip's latent frames (5 n + 2): up to 5 s (37), up to 10 s (72), longer. Length
+// changes a request's rows, not its operators, so the tiers are few; the bounds are a first cut for the 480p tuning.
+inline constexpr int32_t kLengthTierFrames[] = {37, 72};
+inline constexpr int32_t kLengthTiers = 3;
+inline constexpr int32_t kAnyLength = -1;
+[[nodiscard]] constexpr int32_t lengthTier(int32_t latentFrames) {
+  int32_t tier = 0;
+  for (int32_t bound : kLengthTierFrames)
+    if (latentFrames > bound) ++tier;
+  return tier;
+}
+
+// What of a request keys the table.
+struct RequestShape {
+  int32_t canvas = 0;        // ops::canvasTier (768 or 480); 0: no request, the family's row
+  int32_t latentFrames = 0;
+  std::string_view dit;      // the DiT's name
+};
+
 struct Profile {
-  const char *name;         // "m5"
+  const char *name;         // "m5"; a cell's is "m5/480p", "m5/480p/10s", "m5/480p/10s/pika-6"
   uint32_t appleGpuFamily;  // MTLGPUFamilyAppleN of the row
+  // The cell's key below its family: each needs the one before it.
+  int32_t canvas = 0;               // ops::canvasTier, or 0: the family's row
+  int32_t lengthTier = kAnyLength;  // lengthTier() of the canvas's requests, or every length
+  const char *dit = nullptr;        // a DiT's name, or every DiT
 
   // ---- DiT --------------------------------------------------------------------------------------------------------
   // Rows per GEMM / producer dispatch: larger M is split so every in-kernel element offset stays below 2^31.
@@ -190,8 +219,29 @@ inline constexpr Profile kM6 = [] {
   row.vaeAttentionRows = 32;
   return row;
 }();
-// Every row, by family ascending.
+// Every row, by family ascending; a family's own row before its cells.
 inline constexpr const Profile *kProfiles[] = {&kM5, &kM6};
+[[nodiscard]] constexpr bool sameCell(const Profile &a, const Profile &b) {
+  return a.appleGpuFamily == b.appleGpuFamily && a.canvas == b.canvas && a.lengthTier == b.lengthTier &&
+         std::string_view(a.dit ? a.dit : "") == std::string_view(b.dit ? b.dit : "");
+}
+// Keys are nested (a DiT under a length tier under a canvas), no cell is listed twice, families ascend and each
+// starts with its own row.
+static_assert([] {
+  const Profile *previous = nullptr;
+  for (const Profile *p : kProfiles) {
+    const bool familyRow = p->canvas == 0 && p->lengthTier == kAnyLength && !p->dit;
+    if (p->lengthTier != kAnyLength && (p->canvas == 0 || p->lengthTier < 0 || p->lengthTier >= kLengthTiers))
+      return false;
+    if (p->dit && p->lengthTier == kAnyLength) return false;
+    if (previous ? p->appleGpuFamily < previous->appleGpuFamily : false) return false;
+    if ((!previous || p->appleGpuFamily != previous->appleGpuFamily) != familyRow) return false;
+    for (const Profile *q : kProfiles)
+      if (q != p && sameCell(*p, *q)) return false;
+    previous = p;
+  }
+  return true;
+}());
 // fc1Lora's LoRA tile reads T rows [m0, m0 + tm) of T, whose rows are padded to 64 (ops::loraUp); its tn hidden
 // channels per tile, which the grid follows, and its row order are compiled into the kernel together: H3_LINEAR_TN
 // over [gate | value] (dit_fc1_swiglu_lora_post), or one run of H3_FC1_RUN_TN (dit_fc1_swiglu_lora_run).
@@ -204,9 +254,10 @@ static_assert([] {
   return true;
 }());
 
-// The row of a device: the highest at or below its Apple GPU family. Throws std::invalid_argument for a family below
-// every row's.
-[[nodiscard]] const Profile &selectProfile(const DeviceCapabilities &caps);
+// The row of a request on a device: in the highest family at or below the device's, the request's cell or the
+// nearest one above it (the header's fallback order); without a request, the family's row. Throws
+// std::invalid_argument for a family below every row's.
+[[nodiscard]] const Profile &selectProfile(const DeviceCapabilities &caps, const RequestShape &shape = {});
 // Whether a device's family is above every row's (it runs the highest one untuned).
 [[nodiscard]] bool untunedFamily(const DeviceCapabilities &caps);
 // "H3 video profile <name> device <device name> family <N> cores <C>": the line the engine logs at start
@@ -214,6 +265,8 @@ static_assert([] {
 [[nodiscard]] std::string profileLine(const Profile &profile, const DeviceCapabilities &caps);
 // "untuned GPU family N: video profile <name>", logged before profileLine for a family above every row.
 [[nodiscard]] std::string untunedFamilyLine(const Profile &profile, const DeviceCapabilities &caps);
+// "H3 video cell <name>": the line a request logs as it starts (PrepStage).
+[[nodiscard]] std::string cellLine(const Profile &profile);
 
 // ---- Compile-time: not in the row ----------------------------------------------------------------------------------
 // Numerical constants of the model, not chip tuning.
