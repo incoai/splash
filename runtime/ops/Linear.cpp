@@ -78,7 +78,7 @@ std::optional<Projection> Projection::sideBySide(std::span<const Projection *con
     const QuantizedSegment &tensor = p->blocks().segments.front();
     if (p->outputSize != first.outputSize || p->inputSize != first.inputSize || tensor.outputSize != p->outputSize ||
         tensor.kernelFormat() != lead.kernelFormat() || tensor.layout != lead.layout || p->destination != first.destination ||
-        p->rotation || p->planeInputs_ || p->planOutputs_)
+        p->rotation || p->lora || p->planeInputs_ || p->planOutputs_)
       return std::nullopt;
     QuantizedSegment segment = tensor;
     segment.columnOffset = columns;

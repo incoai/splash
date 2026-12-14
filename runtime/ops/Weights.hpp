@@ -320,15 +320,15 @@ public:
             destination == FloatOutput::Float32};
   }
 
-  // Two or three projections of one input, each one unrotated tensor of one
-  // shape and format, as one projection of their outputs side by side in
+  // Two or three projections of one input, each one unrotated, unadapted tensor
+  // of one shape and format, as one projection of their outputs side by side in
   // order, whose plans are those of one of them alone (planOutputs,
   // Linear::plan): every tile runs a fused projection's segments at one
   // configuration, each the bits of its own projection's on it
   // (gguf-projection), so each segment computes the bits of its tensor's own
   // plan, in one dispatch where the tiles fuse them. None for tensors of
-  // other shapes or formats. Inkling-2-Mini's key and value projections of
-  // one row run so (Inkling2LoopTarget).
+  // other shapes or formats, or with a LoRA update. Inkling-2-Mini's key and
+  // value projections of one row run so (Inkling2LoopTarget).
   [[nodiscard]] static std::optional<Projection> sideBySide(std::span<const Projection *const> projections);
   // The output columns its plans are selected for: one tensor's of a
   // projection side by side, a wider view's of one planned as it, 0 for its
