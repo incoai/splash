@@ -11,7 +11,7 @@ namespace splash::video {
 
 void PrepStage::forward(VideoBatch &batch, StageEvents &) {
   auto keyframe = [](const std::vector<uint8_t> &rgb) { return rgb.empty() ? nullptr : rgb.data(); };
-  const device::Profile &profile = requestProfile(backend_, batch);
+  const device::Profile &profile = requestProfile(backend_.capabilities(), batch);
   splash::logLine(device::cellLine(profile));
   model::PrepInputs inputs;
   inputs.hidden = batch.hidden.data();

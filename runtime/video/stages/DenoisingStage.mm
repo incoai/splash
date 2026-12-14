@@ -463,7 +463,7 @@ void DenoisingStage::forward(VideoBatch &batch, StageEvents &events) {
       inputs.segments = &p.sequence.engineSegments;
     }
     std::unique_ptr<model::DitWeights> weights = model::DitWeights::load(backend_, dir);
-    const device::Profile &profile = requestProfile(backend_, batch);
+    const device::Profile &profile = requestProfile(backend_.capabilities(), batch);
     std::unique_ptr<model::Adapter> adapter =
         specs.empty() ? nullptr
                       : model::Adapter::load(backend_, specs[0], weights->qkfixBlocks(), profile.fc1LoraRun);
