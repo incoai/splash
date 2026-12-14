@@ -1,6 +1,6 @@
 """Prompt tokenization: a rendered prompt's tokens, in which only the text
 the chat template wrote reads as a token the tokenizer adds, and bounded token
-reuse at literal chat-message boundaries."""
+reuse at chat-message and proven line boundaries."""
 
 import json
 import re
@@ -8,8 +8,11 @@ import secrets
 import sys
 import threading
 from array import array
+from bisect import bisect_right
 
 from tokenizers import Tokenizer
+
+from install.gguf import QWEN35_PATTERN
 
 from .lru import LRUCache
 
@@ -128,6 +131,38 @@ def _rest_pattern(rests):
     return pattern(shared)
 
 
+def _line_splits(backend, added):
+    """Whether LF followed by an ASCII letter or digit always ends a piece.
+    The isolated split may consume LF after punctuation or whitespace. None
+    of its alternatives can also take the letter or digit that follows LF.
+    No added token may span that boundary, or normalization move it."""
+    if backend.normalizer is not None or any("\n" in token for token in added):
+        return False
+    if backend.pre_tokenizer is None:
+        return False
+    pre = json.loads(backend.pre_tokenizer.__getstate__())
+    return pre == {
+        "type": "Sequence",
+        "pretokenizers": [
+            {
+                "type": "Split",
+                "pattern": {"Regex": QWEN35_PATTERN},
+                "behavior": "Isolated",
+                "invert": False,
+            },
+            {
+                "type": "ByteLevel",
+                "add_prefix_space": False,
+                "trim_offsets": False,
+                "use_regex": False,
+            },
+        ],
+    }
+
+
+_LINE_START = re.compile(r"\n[A-Za-z0-9]")
+
+
 class PromptTokenizer:
     """Encodes rendered prompts so that only the chat template's own text
     reads as a token the tokenizer adds (added_tokens). A tokenizer finds an
@@ -159,6 +194,9 @@ class PromptTokenizer:
     another salt's conversation holds the messages it sends."""
 
     MIN_PREFIX_CHARS = 4096
+    # Probe one 4K window near the end of a long edited prompt. At most
+    # 16K characters then need encoding on either side of the edit.
+    LINE_WINDOW = 4096
     # A conversation keeps one prompt, its newest, and each branch of it its
     # own, so the count bounds the conversations whose next turn reuses it,
     # and agents interleave more of them than there are lanes: with 4, eight
@@ -189,6 +227,7 @@ class PromptTokenizer:
         # The marker is a boundary where it is one added token and no other
         # holds it.
         self.enabled = [text for text in self.added if marker in text] == [marker]
+        self.line_splits = self.enabled and _line_splits(backend, self.added)
         self.marker_id = self.added[marker] if self.enabled else None
         # Where an added token begins in a text, to mark it there: for each
         # first character of one, that character before the rest of any, or
@@ -285,6 +324,7 @@ class PromptTokenizer:
         if boundary < self.MIN_PREFIX_CHARS:
             return self.tokens(text)
         prefix = text[:boundary]
+        tail = None
         with self.lock:
             # An extension, an agent's ordinary request, reuses the longest
             # cached prompt it extends, whole: one comparison a prompt, which
@@ -319,15 +359,41 @@ class PromptTokenizer:
                         count, start = count + 1, end
                     if start > reused_chars:
                         key, shared, reused_chars = kept, count, start
+            # A long message may change only in its last few lines. Reuse
+            # through a line boundary in the shared part, even when the
+            # message itself did not match. Bound both suffix encodings.
+            window = self.LINE_WINDOW
+            if self.line_splits and boundary - reused_chars >= 16 * window:
+                for owner, kept in reversed(list(self.entries)):
+                    if owner != salt or abs(len(kept) - boundary) > 2 * window:
+                        continue
+                    end = min(boundary, len(kept))
+                    match = _LINE_START.search(kept, end - 2 * window, end - window)
+                    if match and prefix.startswith(kept[: match.end()]):
+                        cut = match.start() + 1
+                        key, reused_chars = kept, cut
+                        tail = kept[cut:]
+                        break
             if key is None:
                 self.misses += 1
                 reused, char_ends, token_ends = array("I"), array("Q"), array("Q")
             else:
                 cached_tokens, char_ends, token_ends = self.entries.get((salt, key))
+                if tail is not None:
+                    shared = bisect_right(char_ends, reused_chars)
                 char_ends, token_ends = char_ends[:shared], token_ends[:shared]
-                reused = cached_tokens[: token_ends[-1]]
                 self.hits += 1
-                self.reused_tokens += len(reused)
+                if tail is None:
+                    reused = cached_tokens[: token_ends[-1]]
+                    self.reused_tokens += len(reused)
+        if tail is not None:
+            # The suffix encodes on its own on both sides of the edit.
+            # Subtract the old suffix outside the cache lock, without
+            # storing token offsets for every line of a large file.
+            count = len(cached_tokens) - len(self.tokens(tail))
+            reused = cached_tokens[:count]
+            with self.lock:
+                self.reused_tokens += count
         tokens = reused.tolist()
         if reused_chars < boundary:
             # The rest of the prefix encodes in one call: one call per message
