@@ -56,7 +56,7 @@ template <uint KVHeads, uint QueryHeadsPerKVHead, uint HeadDim, uint Window, boo
 inline void splash_attention_reduce_phase(
     device const float *partials, device const float *statistics, device const bfloat *packed_qkv,
     device bfloat *hidden, device bfloat *table, device float *sums, device const SplashLaneRows *layout,
-    constant SplashAttentionParams &params, uint3 group, uint thread_index, threadgroup float *weights,
+    constant SplashAttentionParams &params, uint3 group, uint thread_index, threadgroup float2 *weights,
     threadgroup float *group_values, threadgroup bfloat *pairs, Sinks... sinks) {
   constexpr ushort M = SPLASH_ATTENTION_TILE_ROWS * QueryHeadsPerKVHead;
   constexpr ushort D = HeadDim;
@@ -147,7 +147,7 @@ PAGED_ATTENTION_SPLIT(attention_bf16_split_kv4_g8_d128_w512, 4, 8, 128, 512, bfl
       constant SplashAttentionParams &params [[buffer(7)]],                                                   \
       uint3 group [[threadgroup_position_in_grid]],                                                           \
       uint thread_index [[thread_index_in_threadgroup]]) {                                                    \
-    threadgroup float weights[SplashAttentionMaximumSplits];                                                  \
+    threadgroup float2 weights[SplashAttentionMaximumSplits];                                                 \
     threadgroup float group_values[HeadDim / 32];                                                             \
     threadgroup bfloat pairs[HeadDim];                                                                        \
     splash_attention_reduce_phase<Heads, Group, HeadDim, Window, Gated, Table>(                               \
@@ -167,7 +167,7 @@ PAGED_ATTENTION_SPLIT(attention_bf16_split_kv4_g8_d128_w512, 4, 8, 128, 512, bfl
       constant SplashAttentionParams &params [[buffer(8)]],                                                   \
       uint3 group [[threadgroup_position_in_grid]],                                                           \
       uint thread_index [[thread_index_in_threadgroup]]) {                                                    \
-    threadgroup float weights[SplashAttentionMaximumSplits];                                                  \
+    threadgroup float2 weights[SplashAttentionMaximumSplits];                                                 \
     threadgroup float group_values[HeadDim / 32];                                                             \
     threadgroup bfloat pairs[HeadDim];                                                                        \
     splash_attention_reduce_phase<Heads, Group, HeadDim, Window, Gated, Table>(                               \
