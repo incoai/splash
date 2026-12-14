@@ -365,6 +365,12 @@ void Dit::startOriginal(const model::OriginalRecipe &recipe, int32_t forwards) {
     throw std::invalid_argument(recipe.folder.string() + ": steps on the original weights run FastH3 dense blocks "
                                 "(pika-6) only");
   if (adapter_) {
+    // The 16-bit fc1 kernels read [gate | value] rows; a row whose fc1 LoRA reads runs (fc1LoraRun, the M6) holds the
+    // adapter's fc1 B in the run order (Adapter::load).
+    if (profile_->fc1LoraRun != 0)
+      throw std::invalid_argument(recipe.folder.string() + ": steps on the original weights with an adapter need fc1 "
+                                  "rows in [gate | value] order; this device's row reads runs of " +
+                                  std::to_string(profile_->fc1LoraRun));
     if (!recipe.adapterSource)
       throw std::invalid_argument(recipe.folder.string() + ": the DiT has an adapter and its recipe no adapter_source");
     adapter_->loadPlain(backend_, *recipe.adapterSource);
