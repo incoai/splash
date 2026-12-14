@@ -1091,7 +1091,42 @@ DFlashDraftLayout absentDraftLayout(const QwenTargetDimensions &target) {
   return layout;
 }
 
-DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimensions &target) {
+// Parses a draft checkpoint's layer_types array into a bitmask of
+// full_attention layers (bit l set => full_attention, clear => sliding_attention).
+uint64_t readDraftFullLayerMask(NSArray *types, uint32_t layers,
+                                std::string_view source, std::string_view label) {
+  if (types.count != layers)
+    throw std::invalid_argument(std::string(label) + " count mismatch: " + std::string(source) + " " +
+                                std::to_string(types.count) + ", runtime " + std::to_string(layers));
+  uint64_t mask = 0;
+  for (uint32_t layer = 0; layer < layers; ++layer) {
+    id entry = types[layer];
+    if ([entry isEqual:@"sliding_attention"])
+      continue;
+    if ([entry isEqual:@"full_attention"]) {
+      if (layer >= 64)
+        throw std::invalid_argument(std::string(label) + " " + std::to_string(layer) +
+                                    " full_attention exceeds 64-layer bitmask");
+      mask |= uint64_t{1} << layer;
+      continue;
+    }
+    throw std::invalid_argument(std::string(label) + " " + std::to_string(layer) +
+                                " must be sliding_attention or full_attention");
+  }
+  return mask;
+}
+
+// Full-attention draft KV slots sized to the served context: tile-aligned and
+// at least SPLASH_DRAFT_SLIDING_WINDOW (DFlashDraftRing).
+uint32_t draftFullKvSlots(uint32_t contextTokens) {
+  constexpr uint32_t tile = SPLASH_DRAFT_ATTENTION_TILE;
+  const uint32_t clamped = std::min<uint32_t>(contextTokens, SPLASH_MAXIMUM_CONTEXT_TOKENS);
+  const uint32_t aligned = ((clamped + tile - 1u) / tile) * tile;
+  return std::max<uint32_t>(SPLASH_DRAFT_SLIDING_WINDOW, aligned);
+}
+
+DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimensions &target,
+                                  uint32_t contextTokens) {
   NSArray *architectures =
       requireArray(draft, @"architectures", "draft architectures");
   if (architectures.count != 1 ||
@@ -1233,17 +1268,20 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
   const bool finalNorm = !targetLayers.empty() && targetLayers.back() == target.layers;
   if (stated(flash, @"capture_final_norm"))
     requireBooleans(flash, "draft config dflash_config", {{"capture_final_norm", finalNorm}});
-  const DFlashDraftLayout layout =
+  DFlashDraftLayout layout =
       draftLayout(target.hiddenSize, target.vocabularySize,
                   requireWhole(draft[@"num_hidden_layers"], "draft config num_hidden_layers"),
                   requireWhole(draft[@"intermediate_size"], "draft config intermediate_size"),
                   requireNumber(rope[@"rope_theta"], "draft config rope_parameters rope_theta").floatValue,
                   targetLayers, heads);
-  // Every layer slides (layer_types), as the draft kernels attend each
-  // layer's window (sliding_window) alone: a full layer read as sliding
-  // drafts from keys it was not trained on, and decodes slower.
-  requireLayerTypes(requireArray(draft, @"layer_types", "draft config layer_types"), layout.layers,
-                    [](uint32_t) { return @"sliding_attention"; }, "checkpoint", "draft config layer_types");
+  // Per-layer attention kind (layer_types): sliding_attention layers keep the
+  // compiled sliding ring (window = SPLASH_DRAFT_SLIDING_WINDOW); full_attention
+  // layers set their bit in fullLayerMask and size fullKvSlots to the context.
+  layout.fullLayerMask = readDraftFullLayerMask(
+      requireArray(draft, @"layer_types", "draft config layer_types"), layout.layers,
+      "checkpoint", "draft config layer_types");
+  if (layout.fullLayerMask)
+    layout.fullKvSlots = draftFullKvSlots(contextTokens);
   return layout;
 }
 
@@ -1391,7 +1429,7 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
     if (targetSource == TargetSource::Gguf && layout.ffnKind == QwenFfnKind::SparseMoe)
       layout.experts = ggufRoutedExperts(text, layout);
     if (draft && layout.draftChoosesMaskToken()) layout.maskToken = draftMaskToken(draft, layout);
-    if (draft) dflashLayout = readDraftLayout(draft, layout);
+    if (draft) dflashLayout = readDraftLayout(draft, layout, layout.nativeContextTokens);
     else if constexpr (requires { std::remove_cvref_t<decltype(layout)>::kDraftOptional; })
       if (std::remove_cvref_t<decltype(layout)>::kDraftOptional) dflashLayout = absentDraftLayout(layout);
   }, *target);
@@ -1475,6 +1513,9 @@ bool ModelDescriptor::valid() const noexcept {
                vision.tower == layout.visionTower && vision.outputHiddenSize == layout.hiddenSize &&
                capabilities.imagePatchPixels == vision.patchSize &&
                layout.hiddenSize == draft.hiddenSize &&
+               (!draft.fullLayerMask ||
+                (draft.fullKvSlots >= SPLASH_DRAFT_SLIDING_WINDOW &&
+                 draft.fullKvSlots % SPLASH_DRAFT_ATTENTION_TILE == 0)) &&
                draft.targetLayerCount && draft.targetLayerCount <= ExecutionLimits::maximumDraftTargetLayers &&
                draft.targetLayers[draft.targetLayerCount - 1] < layout.draftReadableLayers() &&
                // A family whose drafts choose the mask token holds its draft's.
@@ -1502,6 +1543,15 @@ ModelDescriptor servedFor(ModelDescriptor model, uint32_t contextTokens) {
         model.capabilities.maximumContextTokens = layout.servedContextTokens(model.ropeScaling);
       },
       model.target);
+  if (model.draft.fullLayerMask) {
+    // Sized to the context this server serves (--max-context), not the
+    // family's maximum: a 262,144-slot full layer costs 1 GiB per lane.
+    model.draft.fullKvSlots = draftFullKvSlots(
+        contextTokens ? std::min(contextTokens, model.capabilities.maximumContextTokens)
+                      : model.capabilities.maximumContextTokens);
+    // The lane state's draft rings follow the full layers' slots.
+    model.stateLayout.draft = model.draft.stateLayout();
+  }
   return model;
 }
 

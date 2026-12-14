@@ -1263,6 +1263,36 @@ void clearAfterTail(metal::MetalBackend &backend, model::QwenStateStorage &stora
   word(destination) = 0;
 }
 
+// A draft whose config names full_attention layers (Gemma 4's z-lab draft:
+// four sliding layers and a full one) keeps a linear key and value tensor of
+// fullKvSlots slots for each full layer: the lane state counts those bytes
+// and the rings hand that many slots to the attention bound checks.
+void testFullAttentionDraftRing(metal::MetalBackend &backend) {
+  constexpr model::DraftStateLayout full{5, 8, 128, 5120, uint64_t{1} << 4, 4096};
+  static_assert(full.valid());
+  require(full.layerTensorBytes(0) == kDraftState.tensorBytes() &&
+              full.layerTensorBytes(4) == uint64_t{8} * 4096 * 128 * 2,
+          "full-attention draft tensor formula is wrong");
+  require(full.ringBytes() == 2 * (4 * kDraftState.tensorBytes() + uint64_t{8} * 4096 * 128 * 2),
+          "full-attention draft state formula is wrong");
+  require(!model::DraftStateLayout{5, 8, 128, 5120, uint64_t{1} << 4, 4000}.valid(),
+          "untiled full-attention slots were accepted");
+  const auto tracker = std::make_shared<model::StateAllocationTracker>();
+  {
+    const model::DFlashDraftRing ring(backend, tracker, full, "full-draft-ring");
+    const auto &layers = ring.layers();
+    require(layers.size() == 5 && layers[0].kvSlots == SPLASH_DRAFT_SLIDING_WINDOW &&
+                layers[4].kvSlots == 4096 &&
+                layers[4].keys.sizeBytes() == full.layerTensorBytes(4) &&
+                layers[4].values.sizeBytes() == full.layerTensorBytes(4) &&
+                layers[3].keys.sizeBytes() == kDraftState.tensorBytes(),
+            "the full-attention draft ring holds the wrong slots");
+    require(tracker->bytes.load() >= full.ringBytes(),
+            "the full-attention draft ring was not counted");
+  }
+  require(tracker->bytes.load() == 0, "the full-attention draft ring was not released");
+}
+
 void run(const std::string &metallib) {
   using model::QwenCompositeState;
   using model::QwenLogicalLengths;
@@ -1270,6 +1300,7 @@ void run(const std::string &metallib) {
 
   testLayoutFormulas();
   metal::MetalBackend backend(metallib);
+  testFullAttentionDraftRing(backend);
   testOffloadAllocationFailure(backend);
   testDiskRestore(backend);
   testExactCachedStatesRestoreEveryByte(backend);

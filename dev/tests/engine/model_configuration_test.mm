@@ -338,9 +338,9 @@ void testOneRulePerValue(const std::filesystem::path &fixtures) {
             "draft config dflash_config output_multiplier mismatch: checkpoint 2, runtime 1"},
            {&SourceModel::draft, R"("selector_top_k": 16)", R"("selector_top_k": 16, "input_embedding_scale": 0.5)",
             "draft config dflash_config input_embedding_scale mismatch: checkpoint 0.5, runtime 1"},
-           // A draft layer of full attention, which the kernels would slide.
-           {&SourceModel::draft, "\"sliding_attention\"\n  ]", "\"full_attention\"\n  ]",
-            "draft config layer_types 4 must be sliding_attention"},
+           // A draft layer of an attention kind the draft kernels do not run.
+           {&SourceModel::draft, "\"sliding_attention\"\n  ]", "\"chunked_attention\"\n  ]",
+            "draft config layer_types 4 must be sliding_attention or full_attention"},
            {&SourceModel::draft, "\"sliding_attention\",\n    \"sliding_attention\"\n  ]", "\"sliding_attention\"\n  ]",
             "draft config layer_types count mismatch: checkpoint 4, runtime 5"},
            {&SourceModel::draft, R"("layer_types")", R"("layer_kinds")", "draft config layer_types must be an array"},
