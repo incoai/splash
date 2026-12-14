@@ -16,28 +16,18 @@ permissions:
   contents: read
 
 jobs:
-  source-and-python:
-    name: Source checks & Python suite
+  fork-ci:
+    name: C++ & Python CI (macOS)
     if: github.repository == '4l0ne4ever/splashLogprob'
     runs-on: macos-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - name: Install Python 3.13 and fish
-        run: HOMEBREW_NO_AUTO_UPDATE=1 brew install python@3.13 fish
-      - name: Run source checks and full Python test suite
-        run: |
-          PY="$(brew --prefix python@3.13)/bin/python3.13"
-          make -j"$(sysctl -n hw.ncpu)" check-source check-python \
-            PYTHON_TEST_JOBS=4 PYTHON_CANDIDATES="$PY"
-
-  native-cpp-tests:
-    name: Native C++ protocol, boundary & engine tests
-    if: github.repository == '4l0ne4ever/splashLogprob'
-    runs-on: macos-latest
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install fish for shell completion tests
+        run: HOMEBREW_NO_AUTO_UPDATE=1 brew install fish
       - name: Build and run C++ protocol, model-boundary & engine suites
         run: |
           SDK_VER="$(xcrun --sdk macosx --show-sdk-version | cut -d. -f1).0"
@@ -48,3 +38,7 @@ jobs:
           ./build/sanitizers/protocol-asan-ubsan dev/tests/engine/protocol_golden.txt
           ./build/sanitizers/model-boundary-asan-ubsan
           ./build/engine-tests/engine
+      - name: Run source checks and full Python test suite
+        run: |
+          make -j"$(sysctl -n hw.ncpu)" check-source check-python \
+            PYTHON_TEST_JOBS=4 PYTHON_CANDIDATES="$(which python3)"
