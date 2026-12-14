@@ -16,11 +16,11 @@ permissions:
   contents: read
 
 jobs:
-  fork-ci:
-    name: Source, C++ protocol & Python CI
+  lint-and-protocol:
+    name: Source, lint & C++ protocol (Ubuntu)
     if: github.repository == '4l0ne4ever/splashLogprob'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -50,19 +50,38 @@ jobs:
             dev/tests/engine/model_boundary_test.cpp -o build/sanitizers/model-boundary-asan-ubsan
           ./build/sanitizers/protocol-asan-ubsan dev/tests/engine/protocol_golden.txt
           ./build/sanitizers/model-boundary-asan-ubsan
-      - name: Run Python server unit tests
+      - name: Run Python protocol & serve-options tests
         run: |
-          .venv/bin/python -c '
-          import socket, sys, unittest
-          if not hasattr(socket, "TCP_KEEPALIVE"):
-              socket.TCP_KEEPALIVE = socket.TCP_KEEPIDLE
-          unittest.main(module=None, argv=["unittest"] + sys.argv[1:])
-          ' \
+          .venv/bin/python -m unittest \
+            dev.tests.server.test_protocol_python \
+            dev.tests.server.test_serve_options
+
+  macos-engine-and-server:
+    name: Engine C++ & HTTP server tests (macOS)
+    if: github.repository == '4l0ne4ever/splashLogprob'
+    runs-on: macos-15-intel
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install Python test dependencies
+        run: |
+          python3 -m venv .venv
+          .venv/bin/python -m pip install -q --upgrade pip
+          .venv/bin/python -m pip install -q -r install/requirements.txt -r dev/requirements.txt
+      - name: Build and run C++ engine test suite (561 tests)
+        run: |
+          SDK_VER="$(xcrun --sdk macosx --show-sdk-version | cut -d. -f1).0"
+          make -j"$(sysctl -n hw.ncpu)" MACOS_MIN_VERSION="$SDK_VER" build/engine-tests/engine
+          ./build/engine-tests/engine
+      - name: Run Python HTTP server unit tests
+        run: |
+          .venv/bin/python -m unittest \
             dev.tests.server.test_logprobs \
             dev.tests.server.test_thinking_token_budget \
-            dev.tests.server.test_protocol_python \
             dev.tests.server.test_text_completions \
             dev.tests.server.test_chat_formats \
-            dev.tests.server.test_serve_options \
             dev.tests.server.test_request_contract \
             dev.tests.server.test_quoted_tokens
