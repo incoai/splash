@@ -1,0 +1,43 @@
+Local validation on Apple M4 (GPU family 9, 10 cores), macOS 27.0.1, Xcode 26.6.
+Runtime and kernels: 9075511356aaa9e16cd5efcc52b75aff50b16e06.
+Numerical variants ran concurrently after the sequential timing sweep; their elapsed times are not performance results.
+Benchmark measurement source: 6073bfaae53a10dcd41eeeb68c7c3966a5ccd9e9 plus comments only.
+
+PASS: clean benchmark build and three MoE test binaries plus kernel-selection build.
+PASS: check_architecture.py (runtime/engine budget 35611/35611).
+PASS: all 6 supported tiles/partitions commands, all 3 unsupported INT8 diagnostics, 20 rounds each.
+PASS: tiles and partitions Flash-Next default-format rejection each exited 2.
+PASS: supported-output device/rounds, positive timing values and ratio arithmetic checks.
+
+$ MTL_SHADER_VALIDATION=1 ./build/engine-tests/gguf-moe-sigmoid build/engine-tests/production-and-test.metallib
+Exit status: 0; duration: 1530.28s
+int8 passes: not run here (the device's family does not run the int8 prefill tile); every plan keeps the staged passes
+gguf_moe_test: PASS
+Full local log SHA-256: 0905475bc362e6d51834b1196b2524a0321b2699c4422fd84bf93c45d37b544b
+
+$ MTL_SHADER_VALIDATION=1 ./build/engine-tests/kernel-selection --library build/splash.metallib dev/tests/engine/kernel_selection_golden.txt
+Exit status: 0; duration: 29.58s
+PASS kernel selection: the 1478 pipelines that 6219526 plans of 15 devices name, int8 activations on and off, are in build/splash.metallib (255432 plans of format mixes the encoder refuses)
+PASS kernel selection: 5550 groups of 15 devices match the golden; with int8 activations off every plan is its plan in bf16 activations
+PASS kernel selection: the int8 expert passes take af4g64 experts under the routings they compile alone, Q8_0 ones under none
+PASS kernel selection: a MoE decode step of 9 to 16 rows reads them in place on 16-row tiles on Apple10 and Apple11 and gathers them onto 8-row tiles on Apple9, on 15 devices
+PASS kernel selection: warmup's prefill chunks select every plan of 15 devices, int8 activations on and off
+PASS kernel selection: every decode step selects its class's last step's plans on 15 devices, int8 activations on and off
+PASS kernel selection: a rotated PQ2_0 unit's decode plans of 16 to 128 rows run int8 activations on Apple10 and Apple11 alone, within the decode arena's bound, on 15 devices
+Full local log SHA-256: 6f99843e64b48ffd4721c6794ec329c99cd3178e8f53dcd47a966fc8aeaec076
+
+$ MTL_SHADER_VALIDATION=1 ./build/engine-tests/gguf-moe build/engine-tests/production-and-test.metallib
+Exit status: 0; duration: 1789.78s
+int8 passes: not run here (the device's family does not run the int8 prefill tile); every plan keeps the staged passes
+gguf_moe_test: PASS
+Full local log SHA-256: 9e918762fbbc75b4e32cfb27b2a397186e0f32a572529dfd3e65c9fe8961c488
+
+$ MTL_SHADER_VALIDATION=1 ./build/engine-tests/gguf-moe-e512 build/engine-tests/production-and-test.metallib
+Exit status: 0; duration: 2196.21s
+int8 passes: not run here (the device's family does not run the int8 prefill tile); every plan keeps the staged passes
+gguf_moe_test: PASS
+Full local log SHA-256: aaf7fdf4c5c5e00750e76fb12688c34193734a40b8cacfdb0014d156331c1b70
+
+INT8 diagnostics on Apple9 are unsupported: exit 0 does not establish numerical correctness.
+The numerical suites verify that this device keeps the staged policy; INT8 numerical execution is excluded on Apple9.
+No full make check, sanitizers, application suite, real-model serving, throughput or acceptance run was performed.
