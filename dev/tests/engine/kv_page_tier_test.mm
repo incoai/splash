@@ -110,9 +110,11 @@ bool holdsPage(const std::vector<std::byte> &slot, const std::vector<std::byte> 
 // Drives the tier the way the engine does: restores asked for go out
 // together, and polls retire what the worker and the readers did.
 void runUntilReady(KvPageTier &tier, KvTransfer &transfer) {
-  tier.submitRestores();
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
   while (std::chrono::steady_clock::now() < deadline) {
+    // As the engine: submit on every poll (whole restores past the tier's
+    // concurrent cap stay queued until the next call).
+    tier.submitRestores();
     tier.poll();
     if (transfer.ready()) return;
     std::this_thread::yield();
@@ -419,6 +421,91 @@ void closedFileRefusesDemotion(metal::MetalBackend &backend, engine::MemoryGover
               tier.demote(std::array<uint32_t, 1>{2}, tier.acquireSlot(kBase, cached, nullptr), kBase, WriteClass::Reclaim, {}) == nullptr,
           "a closed file took a demotion");
   std::cout << "closed file tests passed\n";
+}
+
+// An incremental table write (from the first changed entry, with the
+// previous write's reached extents) names the same reach and writes the
+// same tail entries as a full write, and leaves the kept prefix untouched.
+void incrementalPageTable(metal::MetalBackend &backend, engine::MemoryGovernor &governor, kv::Format format) {
+  const kv::Layout layout{10, 2, 256, format};
+  const uint32_t extent = layout.minimumExtentPages();
+  kv::PageStorage pages(backend, governor.allocationAdmission(), layout, 2 * extent, extent);
+  {
+    const test::ClaimScope start(governor, engine::ClaimClass::Floor);
+    require(static_cast<bool>(pages.allocateExtent(0)) && static_cast<bool>(pages.allocateExtent(1)),
+            "the test extents were not allocated");
+  }
+  const std::array<uint32_t, 3> prefix{0, 1, extent};
+  const std::array<uint32_t, 6> all{0, 1, extent, 2, extent + 1, kv::kAbsentPage};
+  metal::MetalBuffer full = test::sharedBuffer(backend, all.size() * sizeof(SplashKvPage));
+  const kv::PageStorage::TableReach reachedFull = pages.writeEntries(all, 0, full, {});
+
+  metal::MetalBuffer incremental = test::sharedBuffer(backend, all.size() * sizeof(SplashKvPage));
+  const kv::PageStorage::TableReach reachedPrefix = pages.writeEntries(prefix, 0, incremental, {});
+  // Scribble the kept prefix: the incremental write must not rewrite it.
+  auto *entries = static_cast<SplashKvPage *>(incremental.contents());
+  for (uint32_t index = 0; index < prefix.size(); ++index)
+    entries[index] = 0x5a5a;
+  const kv::PageStorage::TableReach reachedIncremental =
+      pages.writeEntries(all, static_cast<uint32_t>(prefix.size()), incremental, reachedPrefix);
+  const auto *expected = static_cast<const SplashKvPage *>(full.contents());
+  require(reachedIncremental.entries == all.size() && reachedIncremental.extents == reachedFull.extents,
+          "an incremental write reached other extents than a full one");
+  require(entries[0] == 0x5a5a && entries[1] == 0x5a5a && entries[2] == 0x5a5a,
+          "an incremental write rewrote the kept prefix");
+  for (size_t index = prefix.size(); index < all.size(); ++index)
+    require(entries[index] == expected[index], "an incremental write's tail entry differs from a full write's");
+  std::cout << "incremental page table passed\n";
+}
+
+// Replacing a tail drops its extents, even if reclaim released them before
+// the table was synchronized. The following append must reuse only the new
+// reach. Cover both K/V and index tables, including a move to Index form.
+void changedPageTableReach(metal::MetalBackend &backend, engine::MemoryGovernor &governor, kv::Format format) {
+  const kv::Layout layout{10, 2, 256, format, 128, true, 0, 0, kv::Reads::SelectedBlocks};
+  const uint32_t extent = layout.minimumExtentPages();
+  for (const bool index : {false, true}) {
+    kv::PageStorage pages(backend, governor.allocationAdmission(), layout, 3 * extent, extent);
+    {
+      const test::ClaimScope start(governor, engine::ClaimClass::Floor);
+      require(pages.allocateExtent(0) && pages.allocateExtent(1) &&
+                  pages.allocateExtent(2, kv::PageForm::Index),
+              "the changed-table test extents were not allocated");
+    }
+    const auto table = test::sharedBuffer(backend, 3 * sizeof(SplashKvPage));
+    const auto full = test::sharedBuffer(backend, table.sizeBytes());
+    const auto write = [&](std::span<const uint32_t> ids, uint32_t first, const metal::MetalBuffer &into,
+                            const kv::PageStorage::TableReach &before) {
+      return index ? pages.writeIndexEntries(ids, first, into, before) : pages.writeEntries(ids, first, into, before);
+    };
+    const auto check = [&](std::span<const uint32_t> ids, const kv::PageStorage::TableReach &reach) {
+      const auto expected = write(ids, 0, full, {});
+      require(reach.entries == ids.size() && reach.extents == expected.extents,
+              "a changed table kept an extent from its old tail");
+      const auto *actual = static_cast<const SplashKvPage *>(table.contents());
+      const auto *entries = static_cast<const SplashKvPage *>(full.contents());
+      require(std::equal(actual + 1, actual + ids.size(), entries + 1),
+              "a changed table's tail differs from a full write");
+      require(actual[0] == 0x5a5a, "recomputing reach rewrote the unchanged prefix");
+    };
+    auto reach = write(std::array<uint32_t, 2>{0, extent}, 0, table, {});
+    static_cast<SplashKvPage *>(table.contents())[0] = 0x5a5a;
+    pages.releaseExtent(1);
+    const std::array<uint32_t, 2> moved{0, 2 * extent};
+    reach = write(moved, 1, table, reach);
+    check(moved, reach);
+    const std::array<uint32_t, 3> appended{0, 2 * extent, 1};
+    reach = write(appended, 2, table, reach);
+    check(appended, reach);
+    pages.releaseExtent(2);
+    const std::array<uint32_t, 3> absent{0, kv::kAbsentPage, 1};
+    reach = write(absent, 1, table, reach);
+    check(absent, reach);
+    // Without a cache, even an empty tail must retain the prefix's reach.
+    reach = write(absent, absent.size(), table, {});
+    check(absent, reach);
+  }
+  std::cout << "changed page table reach passed\n";
 }
 
 // The worker and readers move a page while a command writes the pages around it in the same extent;
@@ -782,6 +869,8 @@ void run(const std::string &metallib) {
     demotionsDrawOnTheWriteBudget(backend, governor, readers, format);
     closedFileRefusesDemotion(backend, governor, readers, format);
     besideACommand(backend, governor, readers, format);
+    incrementalPageTable(backend, governor, format);
+    changedPageTableReach(backend, governor, format);
     teardown(backend, governor, readers, format);
     windowReadBesideARelease(backend, governor, readers, format);
   }
