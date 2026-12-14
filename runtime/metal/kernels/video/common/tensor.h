@@ -23,12 +23,12 @@ inline dmat<T> mk(device T *p, int k, int rows) {
 template <class E>
 struct gemm_element {
   using acc = float;
-  enum { quantized = 0 };
+  static constexpr bool quantized = false;
 };
 template <>
 struct gemm_element<int8_t> {
   using acc = int;
-  enum { quantized = 1 };
+  static constexpr bool quantized = true;
 };
 
 inline float4 ld4(device const bfloat *p) { return float4(*(device const vec<bfloat, 4> *)p); }
