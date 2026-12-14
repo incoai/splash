@@ -39,7 +39,7 @@ struct ShortConvolutionCaptured {
   device bfloat *state[kCaptures];
 };
 
-template <class Out, class Residual>
+template <class Out, class Residual, uint RowBlock = 1>
 inline void short_convolution_row(device const bfloat *input, uint state_column, device const bfloat *state_in,
                                   device bfloat *state_out, device const float *taps,
                                   device const bfloat *dynamic_taps, device const Residual *residual,
@@ -47,7 +47,7 @@ inline void short_convolution_row(device const bfloat *input, uint state_column,
                                   device const SplashTreeRow *tree, device bfloat *tape,
                                   ShortConvolutionCaptured captured, constant ShortConvolutionParams &p,
                                   uint3 group, uint tid) {
-  const uint c = group.y * kConvolutionThreads + tid, row = group.x, s = group.z;
+  const uint c = group.y * kConvolutionThreads + tid, block = group.x, s = group.z;
   if (c >= p.channels || s >= min(p.sequences, SPLASH_MAXIMUM_BATCH_WIDTH)) return;
   const SplashLaneRows rows = layout[s];
   if (ulong(rows.first) + rows.rows > p.rows) return;
@@ -57,6 +57,56 @@ inline void short_convolution_row(device const bfloat *input, uint state_column,
     return t >= 0 ? sequence[ulong(t) * p.input_stride + c]
                   : state_in[ulong(kStateRows + t) * p.state_stride + column];
   };
+  if constexpr (RowBlock > 1) {
+#pragma clang fp reassociate(off)
+    const uint seq_blocks = (rows.rows + RowBlock - 1) / RowBlock;
+    if (block < seq_blocks) {
+      if (p.captures_only) return;
+      const uint r0 = block * RowBlock;
+      const uint r_end = min(r0 + RowBlock, rows.rows);
+      const float4 st = reinterpret_cast<device const float4 *>(taps)[c];
+      const uint head_off = p.heads ? (c / (p.channels / p.heads)) * kTaps : 0u;
+      float x3 = float(at(int(r0) - 3));
+      float x2 = float(at(int(r0) - 2));
+      float x1 = float(at(int(r0) - 1));
+      for (uint r = r0; r < r_end; ++r) {
+        const uint packed = rows.first + r;
+        const bfloat own = sequence[ulong(r) * p.input_stride + c];
+        const float x0 = float(own);
+        float sum = 0.0f;
+        if (p.heads) {
+          device const bfloat *dyn = dynamic_taps + ulong(packed) * p.dynamic_stride + head_off;
+          sum = fma(st.w + float(dyn[0]), x0, sum);
+          sum = fma(st.z + float(dyn[1]), x1, sum);
+          sum = fma(st.y + float(dyn[2]), x2, sum);
+          sum = fma(st.x + float(dyn[3]), x3, sum);
+        } else {
+          sum = fma(st.w, x0, sum);
+          sum = fma(st.z, x1, sum);
+          sum = fma(st.y, x2, sum);
+          sum = fma(st.x, x3, sum);
+        }
+        const float y = float(bfloat((sum + x0) / p.divisor));
+        const ulong i = ulong(packed) * p.channels + c;
+        output[i] = Out((p.residual ? float(residual[i]) : 0.0f) + y);
+        x3 = x2;
+        x2 = x1;
+        x1 = x0;
+      }
+      return;
+    }
+    const uint past = block - seq_blocks, j = past % uint(kStateRows), slot = past / uint(kStateRows);
+    if (slot == 0) {
+      if (p.write_state && !p.captures_only)
+        state_out[ulong(j) * p.state_stride + column] = at(int(rows.rows) - kStateRows + int(j));
+      return;
+    }
+    const uint q = slot - 1;
+    if (q < p.captures && p.capture_sequences[q] == s)
+      captured.state[q][ulong(j) * p.state_stride + column] = at(int(p.capture_rows[q]) - kStateRows + int(j));
+    return;
+  }
+  const uint row = block;
   if (row < rows.rows) {
     if (p.captures_only) return;
     // The row's path and depth: a prompt's rows are a chain.
@@ -84,7 +134,7 @@ inline void short_convolution_row(device const bfloat *input, uint state_column,
     captured.state[q][ulong(j) * p.state_stride + column] = at(int(p.capture_rows[q]) - kStateRows + int(j));
 }
 
-#define SHORT_CONVOLUTION(Name, Out, Residual)                                                                 \
+#define SHORT_CONVOLUTION(Name, Out, Residual, RowBlock)                                                       \
   kernel void Name(device const bfloat *input [[buffer(0)]], device const bfloat *state_in0 [[buffer(1)]],     \
                    device const bfloat *state_in1 [[buffer(2)]], device const bfloat *state_in2 [[buffer(3)]], \
                    device const bfloat *state_in3 [[buffer(4)]], device const bfloat *state_in4 [[buffer(5)]], \
@@ -104,16 +154,19 @@ inline void short_convolution_row(device const bfloat *input, uint state_column,
                    uint3 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {    \
     const uint s = group.z;                                                                                    \
     const ShortConvolutionCaptured captured{{capture0, capture1, capture2, capture3}};                        \
-    short_convolution_row(input + p.input_column, p.state_column,                                              \
-                          SPLASH_LANE_BINDING(s, state_in0, state_in1, state_in2, state_in3, state_in4,        \
-                                              state_in5, state_in6, state_in7),                                \
-                          SPLASH_LANE_BINDING(s, state_out0, state_out1, state_out2, state_out3, state_out4,   \
-                                              state_out5, state_out6, state_out7),                             \
-                          taps, dynamic_taps, residual, output, layout, tree, tape, captured, p, group, tid);  \
+    short_convolution_row<Out, Residual, RowBlock>(                                                            \
+        input + p.input_column, p.state_column,                                                                \
+        SPLASH_LANE_BINDING(s, state_in0, state_in1, state_in2, state_in3, state_in4, state_in5, state_in6,    \
+                            state_in7),                                                                        \
+        SPLASH_LANE_BINDING(s, state_out0, state_out1, state_out2, state_out3, state_out4, state_out5,         \
+                            state_out6, state_out7),                                                           \
+        taps, dynamic_taps, residual, output, layout, tree, tape, captured, p, group, tid);                    \
   }
 static_assert(SHORT_CONVOLUTION_CAPTURES == 4, "the kernels bind four captures");
-SHORT_CONVOLUTION(short_convolution, bfloat, float)
-SHORT_CONVOLUTION(short_convolution_sum, float, bfloat)
+SHORT_CONVOLUTION(short_convolution, bfloat, float, 1)
+SHORT_CONVOLUTION(short_convolution_sum, float, bfloat, 1)
+SHORT_CONVOLUTION(short_convolution_r8, bfloat, float, 8)
+SHORT_CONVOLUTION(short_convolution_sum_r8, float, bfloat, 8)
 #undef SHORT_CONVOLUTION
 
 // A verify step's two convolutions of one shape in one dispatch, plain
