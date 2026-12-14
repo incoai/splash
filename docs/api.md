@@ -425,6 +425,26 @@ completions empty-text chunks, Responses `response.in_progress`, and Messages
 `ping`. Queueing and prompt preparation do not advance this counter.
 Non-streaming requests cannot enable it.
 
+To watch prefill before the first output token, replace `local/qwen4` with your
+served model ID. The `-N` flag makes curl print each Chat event as it arrives.
+
+```sh
+curl -N http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "local/qwen4",
+    "messages": [{"role": "user", "content": "Explain speculative decoding."}],
+    "stream": true,
+    "return_progress": true
+  }'
+```
+
+Read `prompt_progress.processed` and `prompt_progress.total` from the top
+level of the event, even when `choices[0].delta` is empty. A client monitoring
+an existing request can also poll [`/status`](#status-readiness-and-metrics)
+and compare `prompt_processed` with `prompt_tokens` for the same `active_requests`
+entry across snapshots, using its `id`.
+
 Usage counts cached prompt tokens and the output tokens spent reasoning in each
 API's own fields: Chat `prompt_tokens_details.cached_tokens` and
 `completion_tokens_details.reasoning_tokens`, Responses
