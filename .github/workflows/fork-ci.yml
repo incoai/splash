@@ -52,7 +52,12 @@ jobs:
           ./build/sanitizers/model-boundary-asan-ubsan
       - name: Run Python server unit tests
         run: |
-          .venv/bin/python -m unittest \
+          .venv/bin/python -c '
+          import socket, sys, unittest
+          if not hasattr(socket, "TCP_KEEPALIVE"):
+              socket.TCP_KEEPALIVE = socket.TCP_KEEPIDLE
+          unittest.main(module=None, argv=["unittest"] + sys.argv[1:])
+          ' \
             dev.tests.server.test_logprobs \
             dev.tests.server.test_thinking_token_budget \
             dev.tests.server.test_protocol_python \
