@@ -30,6 +30,9 @@ struct AneFfnSetting final {
   // Engine (ops::AneFfn::Shares::whole) in prefill chunks of ROWS or more,
   // set up and verified at the start, no calibration, breaker or record.
   uint32_t wholeRows = 0;
+  // --ane-dense-ffn-precision fp16: that FFN's weights, inputs and
+  // intermediate rows in fp16 instead of int8 (ops::AneFfn::Shares::fp16).
+  bool wholeFp16 = false;
   // Whether the start leaves this Mac's record of the split unread and
   // calibrates as a start without one does (splash serve --recalibrate-ane):
   // the record it then keeps counts refusals from none.

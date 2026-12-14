@@ -1941,9 +1941,10 @@ int run(const char *metallib) {
 
 // --ane-dense-ffn (ops::AneFfn::Shares::whole, runAneDense) on a sibling of Gemma 4 26B-A4B's dense FFN shapes,
 // hidden 2816 and intermediate 2112 (padded to 2560 on the Neural Engine), gate and up af6g64 and down af8g64 as the
-// live checkpoint's 6/8-bit planes, which the split stages as W8A8 at its start:
-// - verify() passes: the Neural Engine's GELU-tanh dense FFN against Gemma4Ffn::addDense on the GPU within
-//   AneFfn's bound (10% relative RMS), the error printed;
+// live checkpoint's 6/8-bit planes, which the split stages as W8A8 or fp16 (--ane-dense-ffn-precision) at its
+// start, each run in turn:
+// - verify() passes: the Neural Engine's GELU-tanh dense FFN against Gemma4Ffn::addDense on the GPU within 10%
+//   relative RMS for W8A8 (AneFfn's bound) and kAneFp16Error for fp16, the error and planned bytes printed;
 // - a cold prompt, its dense FFN on the Neural Engine beside the experts on the GPU and joined before the layer's
 //   output norms (Gemma4Target addPrefillLayer / addPrefillExperts), for chunks of 128 (the least), 300, 1100 and
 //   1536 rows, each command split: layer 1's K/V, projections of layer 0's normed output, lies within kAneKvError
@@ -1959,10 +1960,14 @@ std::pair<uint32_t, uint32_t> aneDenseBits(const std::string &module) {
   if (module.ends_with("mlp.gate_proj") || module.ends_with("mlp.up_proj")) return {6, 64};
   return {4, 64};
 }
-int runAneDense(const char *metallib) {
+// The most --ane-dense-ffn-precision fp16's dense FFN may differ from the GPU's in verify(): int8 leaves 2.17% on
+// these shapes, fp16's rounding alone far less.
+constexpr double kAneFp16Error = 0.01;
+int runAneDense(const char *metallib, bool fp16) {
   int failures = 0;
+  const char *precision = fp16 ? "fp16" : "w8a8";
   const auto fail = [&](const std::string &message) {
-    std::printf("FAILED: ane dense ffn %s\n", message.c_str());
+    std::printf("FAILED: ane dense ffn %s %s\n", precision, message.c_str());
     ++failures;
   };
   model::Gemma4Layout shaped = Harness::layout();
@@ -1971,16 +1976,20 @@ int runAneDense(const char *metallib) {
   Harness harness(metallib, {}, false, "-ane-dense", {}, {}, shaped, 0, false, aneDenseBits);
   // As a start with the flag sets it up: the engine's model of the split, prepared and verified.
   const engine::AneFfnModel whole = engine::aneFfnModel(harness.backend(), harness.model(), harness.operators(),
-                                                        kv::Format::BFloat16, "test", {}, true);
+                                                        kv::Format::BFloat16, "test", {}, true, fp16);
   if (!whole.unsupported.empty()) {
     fail("a whole split refuses the layers: " + whole.unsupported);
     return failures;
   }
-  const ops::AneFfn::Shares shares{whole.units, 0, true};
+  const ops::AneFfn::Shares shares{whole.units, 0, true, fp16};
   engine::AneFfnPrepared prepared = whole.prepare(shares, {ops::AneFfn::kLeastWholeRows, 0}, false);
   const std::unique_ptr<ops::AneFfn> split = std::move(prepared.split);
-  std::printf("gemma4-decode ane: verify %.2f%% relative RMS of the dense FFN against the GPU's (bound 10%%), %u units\n",
-              100.0 * prepared.error, shares.oneStep);
+  const double bound = fp16 ? kAneFp16Error : 0.10;
+  std::printf("gemma4-decode ane %s: verify %.3f%% relative RMS of the dense FFN against the GPU's (bound %.0f%%), "
+              "%u units, %llu planned bytes\n",
+              precision, 100.0 * prepared.error, 100.0 * bound, shares.oneStep,
+              static_cast<unsigned long long>(whole.plannedBytes(whole.units)));
+  if (!(prepared.error <= bound)) fail("verify " + std::to_string(prepared.error) + " past its bound");
 
   const std::unique_ptr<model::Runtime> gpu = harness.runtime(), ane = harness.runtime();
   ane->setAneFfn(split.get());
@@ -2000,8 +2009,8 @@ int runAneDense(const char *metallib) {
     }
     const double relative = std::sqrt(difference / magnitude);
     const bool argmax = std::ranges::max_element(got) - got.begin() == std::ranges::max_element(expected) - expected.begin();
-    std::printf("gemma4-decode ane: %s %.3f%% relative RMS from the GPU alone's (bound %s), argmax %s\n",
-                what.c_str(), 100.0 * relative, bound ? (std::to_string(100.0 * bound) + "%").c_str() : "none",
+    std::printf("gemma4-decode ane %s: %s %.3f%% relative RMS from the GPU alone's (bound %s), argmax %s\n",
+                precision, what.c_str(), 100.0 * relative, bound ? (std::to_string(100.0 * bound) + "%").c_str() : "none",
                 argmax ? "same" : "differs");
     if (!finite) fail(what + ": not finite");
     if (bound && !(relative <= bound)) fail(what + ": " + std::to_string(relative) + " from the GPU's");
@@ -2044,7 +2053,7 @@ int runAneDense(const char *metallib) {
       fail(std::string("300 rows below the least 512") + (twoChunks ? ", in two chunks" : "") +
            ": not the GPU alone's bits");
   if (split->served().commands != before) fail("the Neural Engine ran a chunk below its least rows");
-  std::printf("gemma4-decode ane: %llu commands, %llu evaluations on the Neural Engine\n",
+  std::printf("gemma4-decode ane %s: %llu commands, %llu evaluations on the Neural Engine\n", precision,
               static_cast<unsigned long long>(split->served().commands),
               static_cast<unsigned long long>(split->served().evaluations));
   return failures;
@@ -2054,7 +2063,8 @@ int runAneDense(const char *metallib) {
 // layers (full attention every sixth from 5), hidden 2816, dense intermediate 2112, gate and up af6g64 and down
 // af8g64 (the oQ3e checkpoint's config.json), through the engine's model of the split (engine::aneFfnModel) as a
 // start with the flag builds it:
-// - whole: supported, 5 units of 512 channels (2112 padded to 2560), 30 layers, planned bytes, no calibration;
+// - whole, W8A8 and fp16: supported, 5 units of 512 channels (2112 padded to 2560), 30 layers, no calibration, planned
+//   bytes printed, fp16's more than W8A8's and less than twice;
 // - not whole: refused with a reason, not thrown (a split's GPU part runs SiLU FFNs alone).
 // No command runs on the GPU or the Neural Engine.
 int runAneDenseStartup(const char *metallib) {
@@ -2071,16 +2081,26 @@ int runAneDenseStartup(const char *metallib) {
   real.intermediateSize = gemma.intermediateSize;
   Harness harness(metallib, {}, false, "-ane-dense-startup", {}, {}, real, 0, false, aneDenseBits);
   try {
-    const engine::AneFfnModel whole = engine::aneFfnModel(harness.backend(), harness.model(), harness.operators(),
-                                                          kv::Format::BFloat16, "test", {}, true);
-    if (!whole.dense || !whole.unsupported.empty())
-      fail("whole: refused: " + whole.unsupported);
-    else if (whole.units != 5 || whole.layers != 30 || !whole.plannedBytes(whole.units) || whole.recall ||
-             whole.remember || !whole.prepare)
-      fail("whole: units " + std::to_string(whole.units) + ", layers " + std::to_string(whole.layers));
-    else
-      std::printf("gemma4-decode ane startup: whole split of %u units over %u layers, %llu planned bytes\n",
-                  whole.units, whole.layers, static_cast<unsigned long long>(whole.plannedBytes(whole.units)));
+    std::array<uint64_t, 2> planned{};
+    for (const bool fp16 : {false, true}) {
+      const char *precision = fp16 ? "fp16" : "w8a8";
+      const engine::AneFfnModel whole = engine::aneFfnModel(harness.backend(), harness.model(), harness.operators(),
+                                                            kv::Format::BFloat16, "test", {}, true, fp16);
+      if (!whole.dense || !whole.unsupported.empty()) {
+        fail(std::string(precision) + " whole: refused: " + whole.unsupported);
+        continue;
+      }
+      planned[fp16] = whole.plannedBytes(whole.units);
+      if (whole.units != 5 || whole.layers != 30 || !planned[fp16] || whole.recall || whole.remember ||
+          !whole.prepare)
+        fail(std::string(precision) + " whole: units " + std::to_string(whole.units) + ", layers " +
+             std::to_string(whole.layers));
+      std::printf("gemma4-decode ane startup %s: whole split of %u units over %u layers, %llu planned bytes\n",
+                  precision, whole.units, whole.layers, static_cast<unsigned long long>(planned[fp16]));
+    }
+    // fp16 doubles the value surfaces; the scales and the partial output stay.
+    if (!(planned[1] > planned[0] && planned[1] < 2 * planned[0]))
+      fail("fp16's planned bytes " + std::to_string(planned[1]) + " against w8a8's " + std::to_string(planned[0]));
     const engine::AneFfnModel split = engine::aneFfnModel(harness.backend(), harness.model(), harness.operators(),
                                                           kv::Format::BFloat16, "test", {}, false);
     if (split.unsupported.empty()) fail("not whole: a split by units took the GELU dense FFN");
@@ -2106,7 +2126,7 @@ int main(int argc, char **argv) {
       }
       // The Neural Engine's dense FFN runs only when asked: the full run stays on the GPU.
       if (only == "ane") {
-        const int ane = runAneDense(argv[1]);
+        const int ane = runAneDense(argv[1], false) + runAneDense(argv[1], true);
         std::printf("gemma4-decode ane dense FFN: %d failures\n", ane);
         return ane ? 1 : 0;
       }

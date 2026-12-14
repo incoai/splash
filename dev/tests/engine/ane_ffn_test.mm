@@ -141,6 +141,9 @@ int8_t toInt8(float value) {
 }
 bool near(int8_t got, int8_t expected) { return std::abs(int(got) - int(expected)) <= 1; }
 bool near(float got, float expected) { return std::fabs(got - expected) <= 0x1p-9f * std::fabs(expected); }
+// An fp16 value of the ANE's +-127 span: within two fp16 units of the CPU's (the GPU rotates in another order), or
+// 2^-8 near zero.
+bool closeHalf(float got, float expected) { return std::fabs(got - expected) <= 0x1p-9f * std::fabs(expected) + 0x1p-8f; }
 
 // v -> sign (H v) / sqrt(n) on each block of n values, H the Sylvester Hadamard matrix: the kernels' fp32 butterflies
 // in their order.
@@ -169,8 +172,11 @@ float peak(std::span<const float> values) {
 // 0, as the ANE's two int8 input segments, each channel's rows at a stride past them.
 // Of `kHidden` values a row: 5,120 (two whole segments, five input blocks a simdgroup of ane_ffn_rotate) or
 // Gemma 4's 2,816 (a segment and 256 more; 22 blocks over 8 simdgroups, three or two each).
-void inputs(MetalBackend &backend, const MetalBuffer &signs, const std::vector<float> &sign, uint32_t kHidden) {
-  constexpr uint32_t kRows = 64, kStride = 96, kZeroRow = 7;
+// With fp16 (ane_ffn_pack_fp16), the segments hold the scaled values as fp16, unrounded.
+void inputs(MetalBackend &backend, const MetalBuffer &signs, const std::vector<float> &sign, uint32_t kHidden,
+            bool fp16 = false) {
+  constexpr uint32_t kRows = 64, kZeroRow = 7;
+  const uint32_t element = fp16 ? 2 : 1, kStride = 96 * element;
   std::normal_distribution<float> normal;
   std::vector<uint16_t> x(uint64_t{kRows} * kHidden);
   for (uint64_t i = 0; i < x.size(); ++i)
@@ -184,7 +190,8 @@ void inputs(MetalBackend &backend, const MetalBuffer &signs, const std::vector<f
   for (uint32_t segment = 0; segment * kSegment < kHidden; ++segment) {
     const uint32_t width = std::min(kSegment, kHidden - segment * kSegment);
     packed.push_back(filled(backend, uint64_t{kSegment} * kStride, kUntouched));
-    graph.add("ane_ffn_pack", {rotated, packed.back()}, AneFfnPackParams{kHidden, segment * kSegment, kStride},
+    graph.add(fp16 ? "ane_ffn_pack_fp16" : "ane_ffn_pack", {rotated, packed.back()},
+              AneFfnPackParams{kHidden, segment * kSegment, kStride},
               {kRows / ANE_FFN_TILE, width / ANE_FFN_TILE, 1}, {ANE_FFN_TILE, ANE_FFN_TILE_ROWS, 1});
   }
   run(backend, graph);
@@ -199,23 +206,25 @@ void inputs(MetalBackend &backend, const MetalBuffer &signs, const std::vector<f
       fail("row " + std::to_string(row) + ": scale " + std::to_string(fromHalf(contents<uint16_t>(scales)[row])) +
            ", not " + std::to_string(toHalf(scale * ANE_FFN_INT8_UNIT)));
     for (uint32_t channel = 0; channel < kHidden; ++channel) {
-      const int8_t got = contents<int8_t>(packed[channel / kSegment])[uint64_t{channel % kSegment} * kStride + row];
-      const int8_t expected = toInt8(toHalf(v[channel] * inverse));
-      if (!near(got, expected))
-        fail("row " + std::to_string(row) + " channel " + std::to_string(channel) + ": " + std::to_string(got) +
-             ", not " + std::to_string(expected));
+      const uint8_t *at = contents<uint8_t>(packed[channel / kSegment]) + uint64_t{channel % kSegment} * kStride;
+      const float expected = toHalf(v[channel] * inverse);
+      const bool ok = fp16 ? closeHalf(fromHalf(reinterpret_cast<const uint16_t *>(at)[row]), expected)
+                           : near(int8_t(at[row]), toInt8(expected));
+      if (!ok)
+        fail("row " + std::to_string(row) + " channel " + std::to_string(channel) + ": not " +
+             std::to_string(expected));
     }
   }
   for (const MetalBuffer &segment : packed)
     for (uint32_t channel = 0; channel < std::min(kSegment, kHidden - uint32_t(&segment - packed.data()) * kSegment);
          ++channel)
-      for (uint32_t byte = kRows; byte < kStride; ++byte)
+      for (uint32_t byte = kRows * element; byte < kStride; ++byte)
         if (contents<uint8_t>(segment)[uint64_t{channel} * kStride + byte] != kUntouched)
           fail("channel " + std::to_string(channel) + ": packed past the rows");
   if (!(fromHalf(contents<uint16_t>(scales)[kZeroRow]) >= 0x1p-14f))
     fail("a row of zeros took a scale that is not a normal half");
-  section("inputs: 64 rows of " + std::to_string(kHidden) +
-          " bf16 values, one of zeros, as two int8 segments and the rows' scales");
+  section("inputs: 64 rows of " + std::to_string(kHidden) + " bf16 values, one of zeros, as two " +
+          (fp16 ? "fp16" : "int8") + " segments and the rows' scales");
 }
 
 // ---------------------------------------------------------------- weights
@@ -258,9 +267,11 @@ uint32_t descending(uint32_t index, uint32_t span) {
   return span - (index / block + 1) * block + index % block;
 }
 void weights(MetalBackend &backend, const MetalBuffer &signs, const std::vector<float> &sign, const Source &source,
-             uint32_t block, uint32_t row, uint32_t scaled, uint32_t input, uint32_t limit = 0) {
-  const uint32_t rows = kWeightRows - row, width = kWeightInputs - input, stride = width + 64, scaleStride = 3;
-  const std::string variant = block == ANE_FFN_INPUT_BLOCK ? "_inputs" : "_intermediate";
+             uint32_t block, uint32_t row, uint32_t scaled, uint32_t input, uint32_t limit = 0, bool fp16 = false) {
+  const uint32_t element = fp16 ? 2 : 1, rows = kWeightRows - row, width = kWeightInputs - input,
+                 stride = (width + 64) * element, scaleStride = 3;
+  const std::string variant = block == ANE_FFN_INPUT_BLOCK ? "_inputs" : "_intermediate",
+                    suffix = fp16 ? "_fp16" : "";
   const MetalBuffer rowScales = test::sharedBuffer(backend, rows * sizeof(uint16_t));
   const MetalBuffer output = filled(backend, uint64_t{rows} * stride, kUntouched);
   const MetalBuffer scales = filled(backend, uint64_t{rows} * scaleStride * sizeof(uint16_t), kUntouched);
@@ -269,12 +280,17 @@ void weights(MetalBackend &backend, const MetalBuffer &signs, const std::vector<
   graph.add("ane_ffn_row_scale_gguf" + variant, {a, b, c, rowScales, signs},
             AneFfnWeightParams{source.groups, row, scaled, kWeightInputs - scaled, 0, 0, source.format, rows, limit},
             {rows / ANE_FFN_WEIGHT_ROWS, 1, 1}, {ANE_FFN_WEIGHT_THREADS, 1, 1});
-  graph.add("ane_ffn_weights_gguf" + variant, {a, b, c, rowScales, output, scales, signs},
+  graph.add("ane_ffn_weights_gguf" + variant + suffix, {a, b, c, rowScales, output, scales, signs},
             AneFfnWeightParams{source.groups, row, input, width, stride, scaleStride, source.format, rows, limit},
             {rows / ANE_FFN_WEIGHT_ROWS, width / block, 1}, {ANE_FFN_WEIGHT_THREADS, 1, 1});
   run(backend, graph);
 
-  const std::string label = source.name + variant;
+  const std::string label = source.name + variant + suffix;
+  // Value i of row r: an int8 code, or an fp16 value.
+  const auto at = [&](uint32_t r, uint32_t i) {
+    const uint8_t *bytes = contents<uint8_t>(output) + uint64_t{r} * stride;
+    return fp16 ? fromHalf(reinterpret_cast<const uint16_t *>(bytes)[i]) : float(int8_t(bytes[i]));
+  };
   const bool rowsDescend = block == ANE_FFN_INPUT_BLOCK;
   for (uint32_t r = 0; r < rows; ++r) {
     const uint32_t sourceRow = row + (rowsDescend ? descending(r, rows) : r);
@@ -287,9 +303,9 @@ void weights(MetalBackend &backend, const MetalBuffer &signs, const std::vector<
     const uint16_t bits = contents<uint16_t>(rowScales)[r];
     const float rowScale = fromHalf(bits);
     const float expected = toHalf(std::max(peak(v), ANE_FFN_PEAK_FLOOR) / ANE_FFN_INT8_PEAK * ANE_FFN_INT8_UNIT);
-    if (peak(v) == 0.0f && (!(rowScale >= 0x1p-14f) ||
-                            std::ranges::any_of(std::span(contents<int8_t>(output) + uint64_t{r} * stride, width),
-                                                [](int8_t value) { return value != 0; })))
+    bool zeros = true;
+    for (uint32_t i = 0; i < width; ++i) zeros &= at(r, i) == 0.0f;
+    if (peak(v) == 0.0f && (!(rowScale >= 0x1p-14f) || !zeros))
       fail(label + " row " + std::to_string(r) + ": a row of zeros took a scale that is not a normal half or codes "
                    "other than 0");
     if (!near(rowScale, expected))
@@ -299,15 +315,15 @@ void weights(MetalBackend &backend, const MetalBuffer &signs, const std::vector<
     if (copy[0] != bits || copy[1] != kUntouchedHalf || copy[2] != kUntouchedHalf)
       fail(label + " row " + std::to_string(r) + ": scale copy");
     const float inverse = ANE_FFN_INT8_UNIT / rowScale;
-    const int8_t *values = contents<int8_t>(output) + uint64_t{r} * stride;
     for (uint32_t i = 0; i < width; ++i) {
-      const int8_t value = toInt8(v[input - scaled + (rowsDescend ? i : descending(i, width))] * inverse);
-      if (!near(values[i], value))
+      const float value = v[input - scaled + (rowsDescend ? i : descending(i, width))] * inverse;
+      if (fp16 ? !closeHalf(at(r, i), value) : !near(int8_t(at(r, i)), toInt8(value)))
         fail(label + " row " + std::to_string(r) + " input " + std::to_string(input + i) + ": " +
-             std::to_string(values[i]) + ", not " + std::to_string(value));
+             std::to_string(at(r, i)) + ", not " + std::to_string(value));
     }
-    for (uint32_t byte = width; byte < stride; ++byte)
-      if (uint8_t(values[byte]) != kUntouched) fail(label + " row " + std::to_string(r) + ": written past its values");
+    const uint8_t *bytes = contents<uint8_t>(output) + uint64_t{r} * stride;
+    for (uint32_t byte = width * element; byte < stride; ++byte)
+      if (bytes[byte] != kUntouched) fail(label + " row " + std::to_string(r) + ": written past its values");
   }
 }
 
@@ -319,10 +335,13 @@ void weights(MetalBackend &backend, const MetalBuffer &signs, const std::vector<
     // A whole split's padding: rows past 1,056 and inputs past 1,824 read as zeros.
     weights(backend, signs, sign, source, ANE_FFN_INPUT_BLOCK, 0, 0, 0, 1056);
     weights(backend, signs, sign, source, ANE_FFN_INTERMEDIATE_BLOCK, 0, 0, 0, 1824);
+    // fp16 (a whole split's Shares::fp16): the same scaled values unrounded, padded too.
+    weights(backend, signs, sign, source, ANE_FFN_INPUT_BLOCK, 0, 0, 0, 1056, true);
+    weights(backend, signs, sign, source, ANE_FFN_INTERMEDIATE_BLOCK, 0, 0, 0, 1824, true);
   }
   section("weights: " + std::to_string(gguf_reference::FMT_COUNT) +
           " image formats as int8 rows and scales, rotated in blocks of 128 and 512, the ANE's channels in descending "
-          "units; a row of zeros as codes of 0; rows and inputs past a whole split's limit as zeros");
+          "units; a row of zeros as codes of 0; rows and inputs past a whole split's limit as zeros; fp16 rows alike");
 }
 
 // ---------------------------------------------------------------- join
@@ -1401,6 +1420,7 @@ int main(int argc, char **argv) {
       const MetalBuffer signs = upload(backend, sign);
       inputs(backend, signs, sign, kHidden);
       inputs(backend, signs, sign, 2816);
+      inputs(backend, signs, sign, 2816, true);
       weights(backend, signs, sign);
       join(backend);
     } else if (mode == "split") {

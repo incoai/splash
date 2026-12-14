@@ -262,9 +262,11 @@ AneFfn::Planes::Planes(const Projection &projection) {
   buffers = {segment.plane0, segment.plane1Slot(), segment.meta};
 }
 
-AneFfn::Shape AneFfn::shapeOf(std::span<const SwiGluProjections> layers, uint32_t aneUnits, bool whole) {
+AneFfn::Shape AneFfn::shapeOf(std::span<const SwiGluProjections> layers, uint32_t aneUnits, bool whole, bool fp16) {
   if (const char *reason = unsupported(layers, whole)) throw std::invalid_argument(reason);
+  if (fp16 && !whole) throw std::invalid_argument("ANE FFN fp16 runs a whole split alone");
   Shape shape;
+  shape.fp16 = fp16;
   shape.hidden = layers.front().gate->inputSize;
   shape.intermediate = layers.front().gate->outputSize;
   shape.layers = static_cast<uint32_t>(layers.size());
@@ -288,15 +290,16 @@ AneFfn::Memory AneFfn::allocate(const Shape &shape, MakeBuffer &&buffer, MakeSur
   memory.signs = buffer(ANE_FFN_INTERMEDIATE_BLOCK * sizeof(float), "ane ffn signs");
   memory.rotated = buffer(uint64_t{kMaximumRows} * shape.hidden * sizeof(_Float16), "ane ffn rotated input");
   memory.status = buffer(sizeof(uint32_t), "ane ffn status");
-  for (const uint32_t width : shape.inputSegments) memory.inputs.push_back(surface(width, kMaximumRows, Element::Int8));
+  const Element values = shape.fp16 ? Element::Float16 : Element::Int8;
+  for (const uint32_t width : shape.inputSegments) memory.inputs.push_back(surface(width, kMaximumRows, values));
   memory.tokenScale = surface(1, kMaximumRows, Element::Float16);
   memory.partial = surface(shape.hidden + 1, kMaximumRows, Element::Float16);
   for (Weights &set : memory.sets) {
     for (const uint32_t width : shape.inputSegments) {
-      set.gate.push_back(surface(shape.ane, width, Element::Int8));
-      set.up.push_back(surface(shape.ane, width, Element::Int8));
+      set.gate.push_back(surface(shape.ane, width, values));
+      set.up.push_back(surface(shape.ane, width, values));
     }
-    for (const uint32_t width : shape.downSegments) set.down.push_back(surface(shape.hidden, width, Element::Int8));
+    for (const uint32_t width : shape.downSegments) set.down.push_back(surface(shape.hidden, width, values));
     set.gateScale = surface(shape.ane, 1, Element::Float16);
     set.upScale = surface(shape.ane, 1, Element::Float16);
     set.downScale = surface(shape.hidden, 1, Element::Float16);
@@ -307,9 +310,9 @@ AneFfn::Memory AneFfn::allocate(const Shape &shape, MakeBuffer &&buffer, MakeSur
 uint64_t AneFfn::plannedBytes(std::span<const SwiGluProjections> layers, Shares shares) {
   uint64_t bytes = 0;
   for (const uint32_t units : {shares.oneStep, shares.twoSteps})
-    if (units) bytes += alignUp(rowScaleBytes(shapeOf(layers, units, shares.whole)));
+    if (units) bytes += alignUp(rowScaleBytes(shapeOf(layers, units, shares.whole, shares.fp16)));
   static_cast<void>(allocate(
-      shapeOf(layers, shares.most(), shares.whole),
+      shapeOf(layers, shares.most(), shares.whole, shares.fp16),
       [&](uint64_t size, const char *) {
         bytes += alignUp(size);
         return metal::MetalBuffer{};
@@ -360,6 +363,13 @@ std::string AneFfn::function(const Shape &shape, std::span<const Input> inputs, 
   const auto segmentCount = static_cast<uint32_t>(shape.inputSegments.size());
   const uint32_t channels = shape.ane;
   const std::string unit = fp16(1.0 / ANE_FFN_INT8_UNIT);
+  // A value surface's tensor at the ANE's scale: int8 dequantized, or fp16's
+  // same values multiplied (Shape::fp16).
+  const char *valueType = shape.fp16 ? "fp16" : "int8";
+  const auto dequantized = [&](const std::string &source) {
+    return shape.fp16 ? "mul(x = " + source + ", y = " + unit + ")"
+                      : "dequantize(input = " + source + ", scale = " + unit + ")";
+  };
   std::string parameters, body;
   const auto line = [&](const std::string &text) { body += "        " + text + ";\n"; };
   const auto f16 = [&](const std::string &name, uint64_t height, uint64_t width, const std::string &expression) {
@@ -374,7 +384,7 @@ std::string AneFfn::function(const Shape &shape, std::span<const Input> inputs, 
   }
   const auto matmul = [&](const std::string &name, const std::string &weights, const std::string &values,
                           uint64_t height, uint64_t width) {
-    f16(weights + "_d", height, width, "dequantize(input = " + weights + "_t, scale = " + unit + ")");
+    f16(weights + "_d", height, width, dequantized(weights + "_t"));
     line(tensor("fp16", height, rows) + " " + name +
          " = matmul(transpose_x = bool(false), transpose_y = bool(false), x = " + weights + "_d, y = " + values + ")");
   };
@@ -408,9 +418,8 @@ std::string AneFfn::function(const Shape &shape, std::span<const Input> inputs, 
     for (size_t term = 0; term < matmuls.size(); ++term) {
       const auto &[weights, values, width] = matmuls[term];
       const std::string product = name + "_m" + std::to_string(term);
-      if (!whole) slice("int8", product + "_w", weights + "_t", begin, count, width);
-      f16(product + "_wd", count, width,
-          "dequantize(input = " + (whole ? weights + "_t" : product + "_w") + ", scale = " + unit + ")");
+      if (!whole) slice(valueType, product + "_w", weights + "_t", begin, count, width);
+      f16(product + "_wd", count, width, dequantized(whole ? weights + "_t" : product + "_w"));
       f16(product, count, rows,
           "matmul(transpose_x = bool(false), transpose_y = bool(false), x = " + product + "_wd, y = " + values +
               ")");
@@ -453,7 +462,7 @@ std::string AneFfn::function(const Shape &shape, std::span<const Input> inputs, 
     std::vector<Matmul> gate, up;
     for (uint32_t k = 0; k < segmentCount; ++k) {
       const std::string index = std::to_string(k), x = "x" + index;
-      f16(x + "_d", shape.inputSegments[k], rows, "dequantize(input = " + x + "_t, scale = " + unit + ")");
+      f16(x + "_d", shape.inputSegments[k], rows, dequantized(x + "_t"));
       gate.push_back({"wg" + index, x + "_d", shape.inputSegments[k]});
       up.push_back({"wu" + index, x + "_d", shape.inputSegments[k]});
     }
@@ -478,7 +487,7 @@ std::string AneFfn::function(const Shape &shape, std::span<const Input> inputs, 
   } else {
     for (uint32_t k = 0; k < segmentCount; ++k) {
       const std::string x = "x" + std::to_string(k);
-      f16(x + "_d", shape.inputSegments[k], rows, "dequantize(input = " + x + "_t, scale = " + unit + ")");
+      f16(x + "_d", shape.inputSegments[k], rows, dequantized(x + "_t"));
     }
     for (const char *projection : {"g", "u"}) {
       const std::string p = projection;
@@ -508,8 +517,10 @@ std::string AneFfn::function(const Shape &shape, std::span<const Input> inputs, 
   f16("floor", 1, rows, "maximum(x = peak, y = " + fp16(kIntermediateFloor) + ")");
   f16("inverse", 1, rows, "real_div(x = " + fp16(ANE_FFN_INT8_PEAK) + ", y = floor)");
   f16("hs", channels, rows, "mul(x = hr, y = inverse)");
-  line(tensor("int8", channels, rows) + " hq = quantize(input = hs, scale = fp16(1), output_dtype = string(\"int8\"))");
-  f16("hd", channels, rows, "dequantize(input = hq, scale = " + unit + ")");
+  // fp16 keeps the scaled rows unrounded.
+  if (!shape.fp16)
+    line(tensor("int8", channels, rows) + " hq = quantize(input = hs, scale = fp16(1), output_dtype = string(\"int8\"))");
+  f16("hd", channels, rows, dequantized(shape.fp16 ? "hs" : "hq"));
   f16("hscale", 1, rows, "mul(x = floor, y = " + fp16(double(ANE_FFN_INT8_UNIT) / ANE_FFN_INT8_PEAK) + ")");
   if (blocks) {
     std::vector<Matmul> down;
@@ -589,7 +600,7 @@ void AneFfn::setRows(Rows rows) {
 AneFfn::AneFfn(metal::MetalBackend &backend, const Linear &linear, std::span<const SwiGluProjections> layers,
                Shares shares, std::function<bool()> interrupted,
                const std::array<std::vector<uint32_t>, 2> &functionRows, std::optional<bool> blocks)
-    : backend_(backend), linear_(linear), shape_(shapeOf(layers, shares.most(), shares.whole)),
+    : backend_(backend), linear_(linear), shape_(shapeOf(layers, shares.most(), shares.whole, shares.fp16)),
       rows_{shares.oneStep ? kMinimumRows : 0, shares.twoSteps ? 2 * kMinimumRows : 0},
       steps_(shares.oneStep ? Steps::One : Steps::Two), handoff_(backend, kHandoffBound) {
   if (shares.twoSteps && !fits(static_cast<uint32_t>(layers.size()), Steps::Two))
@@ -622,7 +633,7 @@ AneFfn::AneFfn(metal::MetalBackend &backend, const Linear &linear, std::span<con
       throw std::invalid_argument("ANE FFN split has a kind of command without its share or its functions");
     if (!units) continue;
     Share &share = shares_[kind].emplace();
-    share.shape = shapeOf(layers, units, shares.whole);
+    share.shape = shapeOf(layers, units, shares.whole, shares.fp16);
     share.rowScales = buffer(rowScaleBytes(share.shape), "ane ffn row scales");
     for (const SwiGluProjections &source : layers)
       if (!shares.whole) share.layers.push_back({source.gate->rows(backend_, {{0, share.shape.gpu}}),
@@ -727,7 +738,7 @@ void AneFfn::addWeights(metal::CommandGraph &graph, uint32_t layer, uint32_t set
     const uint32_t scaleStride = scale.strideBytes / uint32_t{sizeof(_Float16)};
     requireBytes(output.buffer, rowBytes(rows, output.strideBytes, width, 1), "ANE FFN weight surface");
     requireBytes(scale.buffer, rowBytes(rows, scaleStride, 1, sizeof(_Float16)), "ANE FFN weight scale surface");
-    graph.add(kernel("ane_ffn_weights_gguf", rotation),
+    graph.add(kernel("ane_ffn_weights_gguf", rotation) + (channels.fp16 ? "_fp16" : ""),
               {planes.buffers[0], planes.buffers[1], planes.buffers[2], rowScales(current, layer, matrix),
                output.buffer, scale.buffer, memory_.signs},
               AneFfnWeightParams{planes.groups, row, input, width, output.strideBytes, scaleStride, planes.format,
@@ -802,7 +813,7 @@ void AneFfn::encode(metal::CommandGraph &graph, uint32_t layer, const PrefillFfn
   uint32_t channel = 0;
   for (size_t k = 0; k < shape_.inputSegments.size(); ++k) {
     const uint32_t width = shape_.inputSegments[k];
-    graph.add("ane_ffn_pack", {memory_.rotated, memory_.inputs[k].buffer},
+    graph.add(shape_.fp16 ? "ane_ffn_pack_fp16" : "ane_ffn_pack", {memory_.rotated, memory_.inputs[k].buffer},
               AneFfnPackParams{shape_.hidden, channel, memory_.inputs[k].strideBytes},
               {tiles, width / ANE_FFN_TILE, 1}, {ANE_FFN_TILE, ANE_FFN_TILE_ROWS, 1});
     channel += width;

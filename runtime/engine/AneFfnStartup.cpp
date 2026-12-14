@@ -256,9 +256,10 @@ AneFfnStart decide(const AneFfnModel &model, const AneFfnSetting &setting, Reque
   // A whole split (--ane-dense-ffn): all of its units in one step from the
   // rows given, set up and verified now.
   if (setting.wholeRows) {
-    logLine("Setting up the Neural Engine dense FFN (--ane-dense-ffn ", setting.wholeRows, " rows).");
+    logLine("Setting up the Neural Engine dense FFN (--ane-dense-ffn ", setting.wholeRows, " rows, ",
+            setting.wholeFp16 ? "fp16" : "w8a8", ").");
     const auto started = AwakeClock::now();
-    const ops::AneFfn::Shares shares{model.units, 0, true};
+    const ops::AneFfn::Shares shares{model.units, 0, true, setting.wholeFp16};
     const ops::AneFfn::Rows rows{setting.wholeRows, 0};
     AneFfnPrepared prepared;
     bool refused = false;

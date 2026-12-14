@@ -93,9 +93,11 @@ public:
   // oneStep = wholeUnits; there is no GPU part and add()'s output is the
   // FFN alone, which join() writes, while the GPU runs other work (the
   // experts beside it). Its least rows go down to kLeastWholeRows.
+  // fp16 (whole alone): the ANE reads its weights, inputs and intermediate
+  // rows as fp16 instead of int8: the same rotated, scaled values unrounded.
   struct Shares final {
     uint32_t oneStep = 0, twoSteps = 0;
-    bool whole = false;
+    bool whole = false, fp16 = false;
     [[nodiscard]] uint32_t most() const noexcept { return oneStep > twoSteps ? oneStep : twoSteps; }
   };
   // The least rows of a command the split takes in one step, and of one it
@@ -277,7 +279,7 @@ private:
   struct Shape final {
     uint32_t hidden = 0, intermediate = 0, layers = 0, gpu = 0, ane = 0;
     std::vector<uint32_t> inputSegments, downSegments;
-    bool whole = false;
+    bool whole = false, fp16 = false;
   };
   // A staging set of the ANE's int8 weights: gate's and up's rows over each
   // segment of the hidden inputs, down's rows over each segment of its ANE
@@ -364,7 +366,7 @@ private:
          Shares shares, std::function<bool()> interrupted, const std::array<std::vector<uint32_t>, 2> &functionRows,
          std::optional<bool> blocks = std::nullopt);
   [[nodiscard]] static Shape shapeOf(std::span<const SwiGluProjections> layers, uint32_t aneUnits,
-                                     bool whole = false);
+                                     bool whole = false, bool fp16 = false);
   // Every allocation of the split, which `buffer` and `surface` make:
   // plannedBytes() counts them and the constructor allocates them: the
   // surfaces of the most units, and each share's row scales.

@@ -1374,6 +1374,18 @@ SERVE_OPTIONS = (
         engine=EngineArgument("--ane-dense-ffn"),
     ),
     ServeOption(
+        "--ane-dense-ffn-precision",
+        "requests",
+        dict(
+            choices=("w8a8", "fp16"),
+            default="w8a8",
+            help="the values --ane-dense-ffn's Neural Engine FFN reads: "
+            "w8a8, int8 weights and activations; fp16, fp16 weights and "
+            "activations from the same planes (default: w8a8)",
+        ),
+        engine=EngineArgument("--ane-dense-ffn-precision"),
+    ),
+    ServeOption(
         "--allow-idle-sleep",
         "requests",
         dict(

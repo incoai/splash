@@ -1153,7 +1153,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     if (model::SparseRowStore *table = loaded.streamedTable())
       table->commit();
     splitModel = aneFfnModel(*backend, loaded, operators, config.kvFormat, config.buildId, {config.cancelled, {}},
-                             config.aneFfn.wholeRows != 0);
+                             config.aneFfn.wholeRows != 0, config.aneFfn.wholeFp16);
   };
 
   ready();
@@ -1690,7 +1690,7 @@ ActualMemoryReport RuntimeResources::actualMemoryReport(
 
 AneFfnModel aneFfnModel(metal::MetalBackend &backend, const model::LoadedModel &loaded,
                         const ops::ExecutionPlans &operators, kv::Format format, std::string_view buildId,
-                        AneFfnTiming timing, bool whole) {
+                        AneFfnTiming timing, bool whole, bool fp16) {
   auto layers = std::make_shared<const std::vector<ops::SwiGluProjections>>(model::aneFfnLayers(loaded));
   AneFfnModel model;
   model.dense = !layers->empty();
@@ -1707,8 +1707,8 @@ AneFfnModel aneFfnModel(metal::MetalBackend &backend, const model::LoadedModel &
   model.unavailable = [] { return ane::unavailable(); };
   model.units = whole ? ops::AneFfn::wholeUnits(*layers) : ops::AneFfn::units(*layers);
   model.layers = static_cast<uint32_t>(layers->size());
-  model.plannedBytes = [layers, whole](uint32_t aneUnits) {
-    return ops::AneFfn::plannedBytes(*layers, {aneUnits, whole ? 0 : aneUnits, whole});
+  model.plannedBytes = [layers, whole, fp16 = whole && fp16](uint32_t aneUnits) {
+    return ops::AneFfn::plannedBytes(*layers, {aneUnits, whole ? 0 : aneUnits, whole, fp16});
   };
   const auto on = [&backend, &loaded, &operators, format, buffers = timing.buffers](const AneFfnTiming::Use &use) {
     if (buffers)
