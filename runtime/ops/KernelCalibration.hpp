@@ -407,6 +407,9 @@ struct KernelCalibration final {
   // second, by GPU family and core count), which the laws take per core over `cores`; 0 for a device that reports
   // no core count.
   uint64_t memoryBytesPerSecond = 0;
+  // Apple8's fast cos/sin are off by up to 4e-2 at long-context RoPE angles,
+  // where the tables must stay within 1e-6: its RoPE takes precise trig.
+  bool preciseRope = false;
 
   [[nodiscard]] static KernelCalibration of(const DeviceCapabilities &device) noexcept;
 };
@@ -935,6 +938,20 @@ inline constexpr AttentionCalibration kApple9SmallAttention = [] {
   return row;
 }();
 
+// Apple8 (M2) scores INT8 queries faster than BF16 ones: measured on a
+// 38-core M2 Max, one 27B attention layer, 8 verify rows: 9.30 -> 6.58 ms at
+// 131,072 tokens and 18.41 -> 11.98 at 249,935 (repeat 5, fused graphs); its
+// history reads a split every 128 pages: 6.45 ms against 9.05 for 32 on the
+// same case (29% less), 16 rows 13.18 against 13.70, a 512-row prefill
+// command at 131,072 390.5 against 415.4 (6% less). INT8 queries stay from 8
+// pages: 4, 16 and 32 measured within 4% of it at 131,072.
+inline constexpr AttentionCalibration kApple8Attention = [] {
+  AttentionCalibration row = kApple9Attention;
+  row.pagesPerSplit = 128;
+  row.int8QueriesFromPages = 8;
+  return row;
+}();
+
 // ---- MoE experts ------------------------------------------------------------
 
 // The most rows of a step that chains its two passes on the matrix tile
@@ -1064,10 +1081,15 @@ inline constexpr MessageGateCalibration kApple9MessageGate = [] {
 inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device) noexcept {
   const uint32_t cores = device.plannedGpuCores();
   const GpuClass gpu = device.gpuClass();
-  const MatmulLanes lanes = gpu == GpuClass::Apple9 ? MatmulLanes::Pairs : MatmulLanes::Quads;
+  // Apple8 multiplies on the FP32 pipe as Apple9 does: it takes the Apple9
+  // rows at every core count.
+  const bool apple9Rows = gpu == GpuClass::Apple8 || gpu == GpuClass::Apple9;
+  const MatmulLanes lanes = apple9Rows ? MatmulLanes::Pairs : MatmulLanes::Quads;
   AttentionCalibration attention =
-      gpu != GpuClass::Apple9 ? kApple10Attention
-                              : cores <= kApple9SmallGpuCores ? kApple9SmallAttention : kApple9Attention;
+      gpu == GpuClass::Apple8         ? kApple8Attention
+      : gpu != GpuClass::Apple9       ? kApple10Attention
+      : cores <= kApple9SmallGpuCores ? kApple9SmallAttention
+                                      : kApple9Attention;
   attention.cores = cores;
   attention.matmulLanes = lanes;
   MoeCalibration moe;
@@ -1076,16 +1098,16 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
     moe.gridChainedRows = gpu == GpuClass::Apple11 ? kApple11GridChainedRows : kApple10GridChainedRows;
     if (gpu == GpuClass::Apple11) moe.trellisWideRows = kApple11TrellisWideRows;
   }
-  if (gpu != GpuClass::Apple9)
+  if (!apple9Rows)
     return {cores, lanes,
             gpu == GpuClass::Apple11            ? kApple11Projection
             : cores >= kApple10LargeGpuCores ? kApple10LargeProjection
                                               : kApple10Projection,
             kApple10FloatTile, kApple10DenseTile, attention, moe, kApple10Draft, kApple10Gdn, kHyperNorm,
-            kApple10MessageGate, device.memoryBytesPerSecond};
+            kApple10MessageGate, device.memoryBytesPerSecond, false};
   return {cores, lanes, kApple9Projection, cores <= kApple9SmallGpuCores ? kApple9SmallFloatTile : kApple9FloatTile,
           kApple9DenseTile, attention, moe, kApple10Draft, kApple9Gdn, kHyperNorm, kApple9MessageGate,
-          device.memoryBytesPerSecond};
+          device.memoryBytesPerSecond, gpu == GpuClass::Apple8};
 }
 
 } // namespace splash::ops

@@ -17,7 +17,7 @@ memory pressure.
 ## Quick start
 
 [Download the Splash desktop app](https://github.com/incoai/splash/releases/latest/download/Splash.dmg)
-for an Apple M3 or newer on macOS 26.4 or later, open the disk image and drag
+for an Apple M2 or newer on macOS 26.4 or later, open the disk image and drag
 Splash into Applications.
 
 Install the CLI with [Homebrew](https://brew.sh) and start a model:

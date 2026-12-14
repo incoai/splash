@@ -1076,6 +1076,12 @@ std::vector<BlockIndexerBlock> qsaRecords(uint32_t from, uint32_t rows) {
   return records;
 }
 
+// Apple8's fast cos/sin lose precision at long-context RoPE angles: its tables
+// and the block indexer's pools take the precise kernels (KernelCalibration::preciseRope).
+bool preciseRopeKernels(MetalBackend &backend) {
+  return backend.capabilities().gpuClass() == splash::GpuClass::Apple8;
+}
+
 // Pools a lane's tokens [from, from + rows) as a prefill step of one lane
 // does from the step's keys and the lane's pending keys, which it then
 // replaces with the step's.
@@ -1085,7 +1091,7 @@ void qsaPrefillStep(MetalBackend &backend, CommandGraph &graph, QsaLane &lane, u
   const std::vector<BlockIndexerBlock> records = qsaRecords(from, rows);
   ops::BlockIndexer::addPool(
       graph, {upload(backend, records), static_cast<uint32_t>(records.size()), keys, lane.pending[0]}, keyNorm,
-      invFreq, ropeScale, {rows, from, lane.tableBuffer, indexOffset, 512, 0, 0});
+      invFreq, ropeScale, {rows, from, lane.tableBuffer, indexOffset, 512, 0, 0}, preciseRopeKernels(backend));
   ops::BlockIndexer::addPending(graph, keys, lane.pending[0], lane.pending[1], from, rows);
   std::swap(lane.pending[0], lane.pending[1]);
 }
@@ -1194,7 +1200,7 @@ void qsaTest(MetalBackend &backend, QsaCase c) {
   for (uint32_t l = 0; l < lanes; ++l) blocks.push_back({l * rows, rows});
   CommandGraph graph;
   ops::RoPE::addTables(graph, upload(backend, ropePositions), draftRope, invFreqBuffer, draftRope, cosT, sinT,
-                       draftRope, draftRope, {laneRows, 0, ropeScale}, laneRows);
+                       draftRope, draftRope, {laneRows, 0, ropeScale}, laneRows, preciseRopeKernels(backend));
   ops::BlockIndexer::addProject(graph, upload(backend, query), upload(backend, stepKeys), {upload(backend, qnP), true},
                                 cosT, sinT, queries, keys, laneRowsOf(backend, blocks), {lanes, laneRows, rows});
   const uint32_t scoreRows = c.scoreRows;
@@ -1210,7 +1216,7 @@ void qsaTest(MetalBackend &backend, QsaCase c) {
     ops::BlockIndexer::addPool(graph,
                                {upload(backend, records), static_cast<uint32_t>(records.size()),
                                 rowsOfLane(keys, D * 2), lane[l].pending[0]},
-                               keyNorm, invFreqBuffer, ropeScale, sequence);
+                               keyNorm, invFreqBuffer, ropeScale, sequence, preciseRopeKernels(backend));
     ops::BlockIndexer::addSelect(graph, rowsOfLane(queries, H * D * 2), scores, scoreRows,
                                  rowsOfLane(mask, uint64_t{words} * 4), sequence);
   }
@@ -1475,13 +1481,13 @@ QsaTreeResult qsaTreeStep(MetalBackend &backend, std::span<const QsaTreeLane> la
                     blockRecords = upload(backend, records);
   CommandGraph graph;
   ops::RoPE::addTables(graph, upload(backend, ropePositions), draftRope, weights.invFreq, draftRope, cosT, sinT,
-                       draftRope, draftRope, {rows, 0, 1.0F}, rows);
+                       draftRope, draftRope, {rows, 0, 1.0F}, rows, preciseRopeKernels(backend));
   // The step's projection and pool in one dispatch, as a decode step runs
   // them, which the two dispatches apart match bit for bit (below).
   ops::BlockIndexer::addTreeProjectPool(
       graph, queryRows, keyRows, weights.queryNorm, cosT, sinT, result.queries,
       {blockRecords, counts, kLaneRecords, result.keys, stateTable, kQsaPendingOffset}, result.blockKeys,
-      weights.keyNorm, weights.invFreq, 1.0F, treeRowsOf);
+      weights.keyNorm, weights.invFreq, 1.0F, treeRowsOf, preciseRopeKernels(backend));
   ops::BlockIndexer::addTreeSelect(graph, result.queries, result.blockKeys, result.scores, result.mask,
                                    result.rowMasks, treeRowsOf);
   if (!paths.empty()) {
@@ -1509,7 +1515,8 @@ QsaTreeResult qsaTreeStep(MetalBackend &backend, std::span<const QsaTreeLane> la
   ops::BlockIndexer::addProject(apart, queryRows, keyRows, weights.queryNorm, cosT, sinT, queries, keys, laneRows,
                                 {static_cast<uint32_t>(lanes.size()), rows, laneCap});
   ops::BlockIndexer::addTreePool(apart, {blockRecords, counts, kLaneRecords, keys, stateTable, kQsaPendingOffset},
-                                 blockKeys, weights.keyNorm, weights.invFreq, 1.0F, treeRowsOf);
+                                 blockKeys, weights.keyNorm, weights.invFreq, 1.0F, treeRowsOf,
+                                 preciseRopeKernels(backend));
   run(backend, apart);
   check(download<uint16_t>(queries, uint64_t{rows} * H * D) == download<uint16_t>(result.queries, uint64_t{rows} * H * D) &&
             download<uint16_t>(keys, uint64_t{rows} * D) == download<uint16_t>(result.keys, uint64_t{rows} * D) &&

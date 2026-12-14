@@ -53,6 +53,10 @@ struct SchedulerConfig final {
   // count no table prices, or a forced step's (warmup's, a measurement's or a
   // test's). Finite and positive.
   double decodeGapMilliseconds = kDefaultDecodeGapMilliseconds;
+  // The longest a lone lane's prefill command may take, in milliseconds: macOS
+  // aborts one that holds the display and the engine restarts. Infinite leaves
+  // whole chunks. Finite and positive.
+  double isolatedPrefillMilliseconds = std::numeric_limits<double>::infinity();
   // The most of prefill time, above none and at most all of it, that overdue
   // long prompts may take leading lanes that would lead them otherwise,
   // however many wait. No option sets it: every start keeps it, and only
@@ -532,6 +536,12 @@ private:
   // second of no fewer than the split takes; and with the unit where that
   // would leave fewer than the split's least rows of it.
   [[nodiscard]] std::pair<uint32_t, UnitCause> cutRows(const Lane &leader, uint32_t most) const;
+  // The rows of a lone lane's command that keep its time within
+  // isolatedPrefillMilliseconds: at most `most`, at most a chunk, and never
+  // fewer than kMinimumPrefillRows once a command was measured
+  // (kIsolatedPrefillFirstRows before one was); a rest below that floor runs
+  // with the unit. Infinite leaves the lane's whole command.
+  [[nodiscard]] uint32_t isolatedRows(const Lane &leader, uint32_t most) const;
   // The resident prefill lanes a plan may serve: those it is not made
   // without, that did not end and that no command between its passes holds,
   // whose next pass is their next work.
