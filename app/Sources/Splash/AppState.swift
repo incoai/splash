@@ -52,10 +52,9 @@ final class AppState {
     /// applied while a model starts or runs and given back to macOS when it stops, so choosing
     /// Max never leaves a quiet Mac with its fans pinned.
     private(set) var fanMode: FanMode
-    /// Whether this Mac has no fans: its only modes are Default and Smart, as MTPLX offers.
+    /// Whether this Mac has no fans: its only modes are Default and Smart.
     let fanless: Bool
-    /// The fan controller. ThermalForge is the native helper MTPLX uses; a test can ask for one
-    /// that only records commands.
+    /// The fan controller. ThermalForge in the app; tests inject a recorder.
     let fanControl: any FanControlBackend
     /// Whether a helper answered when last asked; nil until the launch's check is done.
     private(set) var fanControlAvailable: Bool?
@@ -68,7 +67,7 @@ final class AppState {
     /// Whether the fans are being held away from macOS's curve, so that a stop or a quit returns
     /// them even when the user's chosen mode stays Max for the next start.
     @ObservationIgnored private var fanEngaged = false
-    /// Set before a maximum request is sent, not after it succeeds: a lost reply must not make
+    /// Set before any hold request is sent, not after it succeeds: a lost reply must not make
     /// Splash believe it never touched the fans, or a stop or quit would leave them pinned.
     @ObservationIgnored private var fanHoldRequested = false
     @ObservationIgnored private var fanRequest = 0
@@ -138,7 +137,7 @@ final class AppState {
     /// The app on `runtime`, writing in `folders`, its API key in `keychain`, its settings in
     /// `defaults`, its terminals running `shell`: none has a default, so that the app names the
     /// user's at its one call site (`AppDelegate`) and no test reaches them by leaving one out.
-    /// `fanControl` is ThermalForge unless a test asks for a recorder of its own.
+    /// `fanControl` is ThermalForge unless a test passes a recorder of its own.
     init(runtime: Runtime, folders: Folders, keychain: Keychain, defaults: UserDefaults,
          shell: @escaping () -> Shell, fanControl: any FanControlBackend = ThermalForge()) {
         self.runtime = runtime
@@ -504,7 +503,7 @@ final class AppState {
             applyModeWhileStarting()
         case .ready:
             switch fanMode {
-            case .default: applyFanAction(.automatic)
+            case .default: if fanNeedsRestore { applyFanAction(.automatic) }
             case .smart:
                 smartPolicy = SmartFanPolicy()
                 if server.activity.running > 0 { fanStatusChanged() }
@@ -512,9 +511,9 @@ final class AppState {
             case .max: applyFanAction(.maximum)
             }
         case .stopped, .failed, .stopping:
-            // The next start applies it. A model that was stopped has already put the fans back,
-            // but a reset that failed must still be retryable without starting it again.
-            if fanMode == .default, fanNeedsRestore { applyFanAction(.automatic) }
+            // No model is active, so return any hold from the previous one whichever mode is
+            // selected for the next start. A failed release stays retryable without starting it.
+            if fanNeedsRestore { applyFanAction(.automatic) }
         }
     }
 
@@ -563,7 +562,9 @@ final class AppState {
                 self.fanEngaged = action.isHold
                 self.fanHoldRequested = action.isHold
                 self.fanProblem = nil
-                self.fanControlAvailable = true
+                // Only a held target proves the daemon is there: an automatic release can
+                // succeed through ThermalForge's CLI while its daemon is not answering.
+                if action.isHold { self.fanControlAvailable = true }
                 self.fanRetry?.cancel()
                 self.fanRetry = nil
             } else {

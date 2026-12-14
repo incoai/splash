@@ -317,6 +317,7 @@ final class Server {
         cacheOff = nil
         lanesCost = nil
         activity = Activity()
+        thermalState = nil
         requests = []
         acceptsImages = false
         limits = nil

@@ -42,9 +42,7 @@ enum FanMode: String, CaseIterable, Codable, Equatable, Sendable, Identifiable {
         fanless && self == .max ? .default : self
     }
 
-    /// Lenient reading of a saved or older name. Splash has never shipped a fan mode, so the
-    /// names are the ones MTPLX and ThermalForge use, making settings portable between the two
-    /// apps.
+    /// Lenient reading of a saved or older name; unknown names fall back to Default.
     static func normalized(_ name: String?) -> FanMode {
         switch name?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "max", "performance", "sustained-max", "overdrive", "auto-max":
@@ -77,14 +75,14 @@ struct FanControlResult: Equatable, Sendable {
     static func failed(_ message: String) -> FanControlResult { .init(ok: false, message: message) }
 }
 
-/// Whether a fan controller is present, and how to say what is missing.
+/// Whether fan commands can reach a live fan controller, and how to say what is missing.
 struct FanControlAvailability: Equatable, Sendable {
     var available: Bool
     var detail: String
 }
 
-/// The fan control Splash asks for. A live ThermalForge daemon is preferred; its supervision-free
-/// socket holds a Max setting without a heartbeat, as MTPLX's does.
+/// The fan control Splash asks for. ThermalForge is the only implementation; tests provide their
+/// own recorder.
 protocol FanControlBackend: Sendable {
     func availability() async -> FanControlAvailability
     func apply(_ action: FanAction) async -> FanControlResult
@@ -136,7 +134,7 @@ enum FanHardware {
     }
 
     // The AppleSMC user client takes one 80-byte request and answers with one of the same shape.
-    // These are the fields Splash reads, the same offsets MTPLX uses.
+    // These are the fields Splash reads from it.
     private static let requestSize = 80
     private static let keyOffset = 0
     private static let dataSizeOffset = 28
@@ -180,9 +178,15 @@ enum FanHardware {
             let actual = readNumber(connection, key: "F\(index)Ac")
             let minimum = readNumber(connection, key: "F\(index)Mn")
             let maximum = readNumber(connection, key: "F\(index)Mx")
-            return FanReading(index: index, rpm: actual.map { Int($0.rounded()) },
-                              minimum: minimum.map { Int($0.rounded()) }, maximum: maximum.map { Int($0.rounded()) })
+            return FanReading(index: index, rpm: rpm(actual), minimum: rpm(minimum), maximum: rpm(maximum))
         }
+    }
+
+    /// An RPM value fit to show, or nil for a sensor reading that is missing, negative, non-finite
+    /// or far outside any fan's range.
+    private static func rpm(_ value: Double?) -> Int? {
+        guard let value, value.isFinite, value >= 0, value <= 1_000_000 else { return nil }
+        return Int(value.rounded())
     }
 
     private static func readNumber(_ connection: io_connect_t, key: String) -> Double? {
@@ -201,8 +205,7 @@ enum FanHardware {
 
     /// The SMC's fixed-point and integer formats, enough for the fan keys this Mac reports.
     static func decode(_ bytes: [UInt8], type: String) -> Double? {
-        // SMC type codes are four bytes, often space- or NUL-padded. A NUL that survives
-        // trimming used to make every `flt` fan key look like an unknown type.
+        // SMC type codes are four bytes, often space- or NUL-padded.
         let type = type.filter { $0 != "\0" && !$0.isWhitespace }
         switch type {
         case "sp78":
@@ -221,10 +224,11 @@ enum FanHardware {
             return Double(UInt32(bytes[0]) << 24 | UInt32(bytes[1]) << 16 | UInt32(bytes[2]) << 8 | UInt32(bytes[3]))
         case "flt":
             guard bytes.count >= 4 else { return nil }
-            // SMC floats are IEEE 754 little-endian, the same as ThermalForge's reader.
+            // SMC floats are IEEE 754 little-endian, four bytes.
             let bits = UInt32(bytes[0]) | UInt32(bytes[1]) << 8
                 | UInt32(bytes[2]) << 16 | UInt32(bytes[3]) << 24
-            return Double(Float(bitPattern: bits))
+            let value = Double(Float(bitPattern: bits))
+            return value.isFinite ? value : nil
         default:
             return nil
         }
@@ -291,7 +295,7 @@ struct SmartFanPolicy: Equatable, Sendable {
     /// but never slow fans that are already higher because the Mac is warm.
     mutating func anticipate(at now: Date) -> FanAction? {
         holdUntil = now.addingTimeInterval(Self.coolDown)
-        if !engaged {
+        if !engaged || speed == nil {
             engaged = true
             speed = Self.warmupSpeed
             return .speed(Self.warmupSpeed)
@@ -303,8 +307,8 @@ struct SmartFanPolicy: Equatable, Sendable {
         return nil
     }
 
-    /// A command did not reach the hardware. Forget the last target so the next status tries again
-    /// instead of assuming the fans are already where the policy wanted them.
+    /// A command did not reach the hardware. Forget the last target so the next status or
+    /// anticipated request tries again instead of assuming the fans are already at the target.
     mutating func failed() {
         speed = nil
     }
@@ -321,9 +325,9 @@ struct SmartFanPolicy: Equatable, Sendable {
     }
 }
 
-/// Talks to ThermalForge, the privileged fan helper MTPLX uses. Its v0.2+ daemon socket accepts a
-/// length-prefixed JSON `max` request that it holds until told `auto`; the command-line helper is
-/// the fallback, through `sudo -n` first so it never prompts from inside Splash.
+/// Talks to ThermalForge's daemon over its length-prefixed JSON socket. Holds are supervised by
+/// a heartbeat, so the daemon returns the fans to macOS if Splash stops checking in. Automatic
+/// can fall back to the CLI, through `sudo -n` first so it never prompts from inside Splash.
 actor ThermalForge: FanControlBackend {
     static let defaultSocket = "/var/run/thermalforge.sock"
     static let protocolVersion = 1
@@ -337,6 +341,7 @@ actor ThermalForge: FanControlBackend {
     /// Keeps a supervised ThermalForge hold alive. Its daemon hands the fans back to macOS
     /// within 15 seconds if this stops, which is our crash protection.
     private var heartbeat: Task<Void, Never>?
+    private var heartbeatSocket: String?
 
     init(environment: [String: String] = ProcessInfo.processInfo.environment,
          socketPaths: [String] = [ThermalForge.defaultSocket],
@@ -349,11 +354,15 @@ actor ThermalForge: FanControlBackend {
     }
 
     func availability() async -> FanControlAvailability {
-        if let executable = executable() {
-            return .init(available: true, detail: "ThermalForge is ready at \(executable).")
-        }
         if liveSocket() != nil {
             return .init(available: true, detail: "The ThermalForge daemon is ready.")
+        }
+        if let executable = executable() {
+            return .init(
+                available: false,
+                detail: "ThermalForge is installed at \(executable), but its daemon isn’t answering. "
+                    + "Run `sudo thermalforge install`, then choose Check Again."
+            )
         }
         return .init(available: false,
                      detail: "Fan control needs ThermalForge. Default uses the Mac’s own fan curve.")
@@ -374,7 +383,7 @@ actor ThermalForge: FanControlBackend {
     }
 
     func readings() async -> [FanReading] {
-        if let fans = daemonReadings() { return fans }
+        if let fans = daemonReadings(), !fans.isEmpty { return fans }
         return FanHardware.fans()
     }
 
@@ -382,7 +391,7 @@ actor ThermalForge: FanControlBackend {
     /// connection is refused. Its `statusJSON` payload is the same shape as `thermalforge status`.
     private func daemonReadings() -> [FanReading]? {
         for path in socketPaths where validSocket(path) {
-            guard let response = sendFramed(path, verb: "status", oneshot: false),
+            guard let response = sendFramed(path, verb: "status"),
                   let payload = (response["statusJSON"] as? String)
                     ?? (response["status_json"] as? String),
                   let data = payload.data(using: .utf8),
@@ -412,33 +421,37 @@ actor ThermalForge: FanControlBackend {
     /// Send the target to ThermalForge in one command. Automatic releases the fans to macOS;
     /// a fraction is converted to an RPM between the fans' minimum and maximum.
     private func applyTarget(_ target: FanTarget) -> FanControlResult {
-        let missing = "ThermalForge isn’t installed, so Splash can’t change the fans."
         switch target {
         case .automatic:
-            return command("auto", rpm: nil, oneshot: false) ?? .failed(missing)
+            return command("auto", rpm: nil)
         case .maximum:
-            return command("max", rpm: nil, oneshot: false) ?? .failed(missing)
+            return command("max", rpm: nil)
         case .fraction(let fraction):
             // Never trust a bad SMC reading: a floor of zero would be permission to stop both
             // fans, and a range that runs backwards is no range at all. Without a usable one,
             // full speed is the safe fallback for a held target.
-            let fans = daemonReadings() ?? FanHardware.fans()
+            let fans = daemonReadings().flatMap { $0.isEmpty ? nil : $0 } ?? FanHardware.fans()
             guard let upper = fans.compactMap(\.maximum).min(),
                   let reportedLower = fans.compactMap(\.minimum).max(),
                   upper > max(reportedLower, 1_000) else {
-                return command("max", rpm: nil, oneshot: false) ?? .failed(missing)
+                return command("max", rpm: nil)
             }
             let lower = max(reportedLower, 1_000)
             let clamped = min(1, max(0, fraction))
             let rpm = Int((Double(lower) + clamped * Double(upper - lower)).rounded())
-            return command("set", rpm: rpm, oneshot: false) ?? .failed(missing)
+            return command("set", rpm: rpm)
         }
     }
 
-    /// One command through the live daemon, then through the CLI as a fallback.
-    private func command(_ verb: String, rpm: Int?, oneshot: Bool) -> FanControlResult? {
+    /// One command through the live daemon. A hold never falls back to the CLI: ThermalForge's
+    /// CLI creates an unsupervised hold that cannot be heartbeated. Automatic may use the CLI,
+    /// since it only releases the fans, and is the path an emergency reset must always reach.
+    private func command(_ verb: String, rpm: Int?) -> FanControlResult {
         if let socket = liveSocket() {
-            guard let response = sendFramed(socket, verb: verb, rpm: rpm, oneshot: oneshot) else {
+            guard let response = sendFramed(socket, verb: verb, rpm: rpm) else {
+                if verb == "auto", let executable = executable() {
+                    return runCLI(executable, ["auto"])
+                }
                 return .failed("ThermalForge stopped answering while changing the fans.")
             }
             if response["ok"] as? Bool == true {
@@ -448,12 +461,21 @@ actor ThermalForge: FanControlBackend {
             let detail = (response["message"] as? String) ?? (response["error"] as? String) ?? "The daemon refused."
             return .failed("ThermalForge could not change the fans: \(detail)")
         }
-        guard let executable = executable() else { return nil }
-        var arguments = [verb]
-        if let rpm { arguments.append(String(rpm)) }
-        // `sudo -n` succeeds only if a passwordless rule is already configured (for example by
-        // MTPLX). The direct call is the normal path: ThermalForge routes it through its daemon
-        // socket, so it needs no root once the daemon is installed.
+        if verb == "auto", let executable = executable() {
+            return runCLI(executable, ["auto"])
+        }
+        if executable() != nil {
+            return .failed(
+                "ThermalForge is installed, but its daemon isn’t answering. "
+                    + "Run `sudo thermalforge install`, then choose Check Again."
+            )
+        }
+        return .failed("ThermalForge isn’t installed, so Splash can’t change the fans.")
+    }
+
+    /// Run ThermalForge's CLI for a release: `sudo -n` only where a passwordless rule already
+    /// allows it, then as the user, where the daemon or direct SMC access can still handle it.
+    private func runCLI(_ executable: String, _ arguments: [String]) -> FanControlResult {
         if let result = run("/usr/bin/sudo", ["-n", executable] + arguments), result.code == 0 {
             return .done("Fans updated.")
         }
@@ -464,14 +486,16 @@ actor ThermalForge: FanControlBackend {
     }
 
     private func beat(_ socket: String) {
-        _ = sendFramed(socket, verb: "heartbeat", oneshot: false)
+        _ = sendFramed(socket, verb: "heartbeat")
     }
 
     /// ThermalForge treats a non-oneshot hold as supervised: if the app stops checking in for 15
     /// seconds, the daemon resets the fans to Apple's curve. Keep that lease fresh while a hold is
     /// active; a crash or force-quit simply stops the heartbeat.
     private func startHeartbeat(_ socket: String) {
-        guard heartbeat == nil else { return }
+        if heartbeat != nil, heartbeatSocket == socket { return }
+        stopHeartbeat()
+        heartbeatSocket = socket
         heartbeat = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(5))
@@ -484,18 +508,17 @@ actor ThermalForge: FanControlBackend {
     private func stopHeartbeat() {
         heartbeat?.cancel()
         heartbeat = nil
+        heartbeatSocket = nil
     }
 
-    /// The helper beside MTPLX's install, then on the app's expanded PATH. A user who has MTPLX
-    /// already therefore needs to install nothing for Splash.
+    /// The CLI named by `SPLASH_THERMALFORGE`, else the usual Homebrew and system locations, then
+    /// the app's expanded PATH.
     private func executable() -> String? {
         if let named = environment["SPLASH_THERMALFORGE"], !named.isEmpty {
             let path = (named as NSString).expandingTildeInPath
             if FileManager.default.isExecutableFile(atPath: path) { return path }
         }
-        let home = environment["HOME"] ?? NSHomeDirectory()
         var candidates = [
-            "\(home)/.mtplx/bin/thermalforge",
             "/opt/homebrew/bin/thermalforge",
             "/usr/local/bin/thermalforge",
         ]
@@ -508,7 +531,7 @@ actor ThermalForge: FanControlBackend {
     private func liveSocket() -> String? {
         for path in socketPaths where validSocket(path) {
             for verb in ["version", "status"] {
-                if let response = sendFramed(path, verb: verb, oneshot: false),
+                if let response = sendFramed(path, verb: verb),
                    response["ok"] as? Bool == true {
                     return path
                 }
@@ -530,8 +553,9 @@ actor ThermalForge: FanControlBackend {
     }
 
     /// One framed request, as ThermalForge v0.2+ reads it: a big-endian byte count, then JSON.
-    private func sendFramed(_ path: String, verb: String, rpm: Int? = nil, oneshot: Bool) -> [String: Any]? {
-        var request: [String: Any] = ["v": Self.protocolVersion, "verb": verb, "oneshot": oneshot]
+    /// Splash never sets `oneshot`: every hold must stay supervised.
+    private func sendFramed(_ path: String, verb: String, rpm: Int? = nil) -> [String: Any]? {
+        var request: [String: Any] = ["v": Self.protocolVersion, "verb": verb, "oneshot": false]
         if let rpm { request["rpm"] = rpm }
         guard let body = try? JSONSerialization.data(withJSONObject: request),
               !body.isEmpty, body.count <= Self.maximumRequestBytes
@@ -539,6 +563,10 @@ actor ThermalForge: FanControlBackend {
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { return nil }
         defer { Darwin.close(fd) }
+        // A daemon that closes before replying must fail the write with EPIPE, not raise
+        // SIGPIPE and terminate Splash.
+        var noSignal: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, socklen_t(MemoryLayout<Int32>.size))
         var limit = timeval(tv_sec: Int(timeout),
                            tv_usec: Int32((timeout - floor(timeout)) * 1_000_000))
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &limit, socklen_t(MemoryLayout<timeval>.size))
@@ -549,12 +577,7 @@ actor ThermalForge: FanControlBackend {
         let bytes = Array(path.utf8)
         guard bytes.count < MemoryLayout.size(ofValue: address.sun_path) else { return nil }
         withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: bytes) }
-        let connected = withUnsafePointer(to: &address) { pointer in
-            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
-            }
-        }
-        guard connected == 0 else { return nil }
+        guard connectSocket(fd, to: &address) else { return nil }
         var length = UInt32(body.count).bigEndian
         let header = withUnsafeBytes(of: &length) { Data($0) }
         guard write(header, to: fd), write(body, to: fd),
@@ -568,11 +591,50 @@ actor ThermalForge: FanControlBackend {
         return (try? JSONSerialization.jsonObject(with: response)) as? [String: Any]
     }
 
+    /// Connect without blocking for longer than `timeout`: a wedged daemon whose listen backlog is
+    /// full must not stall the app, especially while quitting and waiting for a fan release.
+    private func connectSocket(_ fd: Int32, to address: inout sockaddr_un) -> Bool {
+        let flags = fcntl(fd, F_GETFL, 0)
+        guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else { return false }
+        let result = withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        if result != 0 {
+            guard errno == EINPROGRESS else { return false }
+            let deadline = Date().addingTimeInterval(timeout)
+            var ready = false
+            while true {
+                let remaining = deadline.timeIntervalSinceNow
+                guard remaining > 0 else { break }
+                var descriptor = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                let milliseconds = Int32(max(1, min(remaining * 1_000, Double(Int32.max - 1))))
+                let polled = Darwin.poll(&descriptor, 1, milliseconds)
+                if polled < 0 {
+                    if errno == EINTR { continue }
+                    break
+                }
+                if polled == 0 { break }
+                var error: Int32 = 0
+                var length = socklen_t(MemoryLayout<Int32>.size)
+                guard getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) == 0, error == 0 else {
+                    return false
+                }
+                ready = true
+                break
+            }
+            guard ready else { return false }
+        }
+        return fcntl(fd, F_SETFL, flags) == 0
+    }
+
     private func write(_ data: Data, to fd: Int32) -> Bool {
         data.withUnsafeBytes { raw in
             var offset = 0
             while offset < raw.count {
                 let wrote = Darwin.write(fd, raw.baseAddress!.advanced(by: offset), raw.count - offset)
+                if wrote < 0, errno == EINTR { continue }
                 if wrote <= 0 { return false }
                 offset += wrote
             }
@@ -587,6 +649,7 @@ actor ThermalForge: FanControlBackend {
             let read = data.withUnsafeMutableBytes { raw in
                 Darwin.read(fd, raw.baseAddress!.advanced(by: offset), count - offset)
             }
+            if read < 0, errno == EINTR { continue }
             if read <= 0 { return nil }
             offset += read
         }

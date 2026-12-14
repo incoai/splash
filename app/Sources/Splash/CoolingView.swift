@@ -2,8 +2,7 @@ import AppKit
 import SwiftUI
 
 /// The Server screen's Cooling card: one fan mode for every start, and what the fans are doing
-/// now. It follows MTPLX's single segmented control rather than putting fan settings in a separate
-/// window, so the choice sits beside the model it cools.
+/// now. The choice sits beside the model it cools rather than in a separate window.
 struct CoolingSection: View {
     @Environment(AppState.self) private var state
     @State private var fans: [FanReading] = []
@@ -47,7 +46,7 @@ struct CoolingSection: View {
                 } else if state.fanless {
                     Text("This Mac has no fans, so its cooling stays with macOS.")
                 } else if state.fanMode == .default {
-                    Text("Uses the Mac’s own fan curve. Smart and Max need ThermalForge.")
+                    Text("\(state.fanMode.help) Smart and Max need ThermalForge.")
                 } else if state.fanControlAvailable == false {
                     Text(state.fanControlDetail ?? "Fan control needs ThermalForge.")
                 } else {
