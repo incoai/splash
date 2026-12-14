@@ -32,12 +32,13 @@ BlockIndexerSequenceParams sequenceParams(const IndexerSequence &sequence) {
           .mask_words = sequence.maskWords,
           .score_stride = sequence.scoreStride,
           .index_offset = sequence.indexOffset,
+          .precise = 0,
           .rope_scale = 0.0F};
 }
 
 // The parameters a verify step's dispatches share: its lanes' anchors, and
 // its rows' lanes and places on the device.
-BlockIndexerTreeParams treeParams(const IndexerTreeRows &rows) {
+BlockIndexerTreeParams treeParams(const IndexerTreeRows &rows, bool precise = false) {
   const auto lanes = static_cast<uint32_t>(rows.anchors.size());
   if (!lanes || lanes > SPLASH_MAXIMUM_BATCH_WIDTH || rows.index.tables.size() != lanes || !rows.laneCap ||
       rows.laneCap > SPLASH_TARGET_VERIFY_ROWS || rows.rows < lanes || rows.rows > uint64_t{lanes} * rows.laneCap)
@@ -52,6 +53,7 @@ BlockIndexerTreeParams treeParams(const IndexerTreeRows &rows) {
                                 .mask_words = rows.maskWords,
                                 .score_stride = rows.scoreStride,
                                 .index_offset = rows.index.offset,
+                                .precise = precise ? 1u : 0u,
                                 .rope_scale = 0.0F,
                                 .select_shards = 1};
   std::ranges::copy(rows.anchors, std::begin(params.first_position));
@@ -96,7 +98,7 @@ void BlockIndexer::addProjectKeys(metal::CommandGraph &graph, metal::MetalBuffer
 
 void BlockIndexer::addPool(metal::CommandGraph &graph, const IndexerSequenceBlocks &blocks,
                            const NormWeights &keyNorm, metal::MetalBuffer inverseFrequencies, float ropeScale,
-                           const IndexerSequence &sequence) {
+                           const IndexerSequence &sequence, bool precise) {
   BlockIndexerSequenceParams params = sequenceParams(sequence);
   if (!(ropeScale > 0.0F)) throw std::invalid_argument("invalid indexer RoPE scale");
   // A sequence's rows complete at most the blocks its last row ends, the
@@ -109,6 +111,7 @@ void BlockIndexer::addPool(metal::CommandGraph &graph, const IndexerSequenceBloc
   requireBytes(blocks.pending, kPendingBytes, "indexer pending keys");
   requireBytes(blocks.keys, uint64_t{sequence.rows} * kKeyBytes, "indexer keys");
   params.blocks = blocks.count;
+  params.precise = precise ? 1u : 0u;
   params.rope_scale = ropeScale;
   graph.add("block_indexer_pool",
             {blocks.records, blocks.keys, blocks.pending, keyNorm.buffer, std::move(inverseFrequencies),
@@ -147,8 +150,8 @@ namespace {
 // A verify step's pool parameters (addTreePool's), its blocks' records
 // checked against its rows.
 BlockIndexerTreeParams treePoolParams(const IndexerBlocks &blocks, metal::MetalBuffer blockKeys, float ropeScale,
-                                      const IndexerTreeRows &rows) {
-  BlockIndexerTreeParams params = treeParams(rows);
+                                      const IndexerTreeRows &rows, bool precise) {
+  BlockIndexerTreeParams params = treeParams(rows, precise);
   if (blocks.counts.size() != params.lanes || blocks.pending.size() != params.lanes || !blocks.laneRecords)
     throw std::invalid_argument("invalid indexer blocks");
   if (!(ropeScale > 0.0F)) throw std::invalid_argument("invalid indexer RoPE scale");
@@ -174,8 +177,8 @@ BlockIndexerTreeParams treePoolParams(const IndexerBlocks &blocks, metal::MetalB
 
 void BlockIndexer::addTreePool(metal::CommandGraph &graph, const IndexerBlocks &blocks, metal::MetalBuffer blockKeys,
                                const NormWeights &keyNorm, metal::MetalBuffer inverseFrequencies, float ropeScale,
-                               const IndexerTreeRows &rows) {
-  const BlockIndexerTreeParams params = treePoolParams(blocks, blockKeys, ropeScale, rows);
+                               const IndexerTreeRows &rows, bool precise) {
+  const BlockIndexerTreeParams params = treePoolParams(blocks, blockKeys, ropeScale, rows, precise);
   const auto pending = laneBindings(blocks.pending);
   graph.add("block_indexer_pool_tree",
             {blocks.records, blocks.keys, rows.tree, rows.laneRows, pending[0], pending[1], pending[2], pending[3],
@@ -189,8 +192,8 @@ void BlockIndexer::addTreeProjectPool(metal::CommandGraph &graph, metal::MetalBu
                                       metal::MetalBuffer ropeSin, metal::MetalBuffer queries,
                                       const IndexerBlocks &blocks, metal::MetalBuffer blockKeys,
                                       const NormWeights &keyNorm, metal::MetalBuffer inverseFrequencies,
-                                      float ropeScale, const IndexerTreeRows &rows) {
-  const BlockIndexerTreeParams tree = treePoolParams(blocks, blockKeys, ropeScale, rows);
+                                      float ropeScale, const IndexerTreeRows &rows, bool precise) {
+  const BlockIndexerTreeParams tree = treePoolParams(blocks, blockKeys, ropeScale, rows, precise);
   if (!queryNorm.float32) throw std::invalid_argument("the indexer query norm is not F32");
   const uint64_t count = rows.rows;
   requireBytes(query, count * BLOCK_INDEXER_HEADS * BLOCK_INDEXER_DIMENSION * sizeof(float), "indexer query");

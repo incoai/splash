@@ -102,10 +102,12 @@ struct BlockIndexerSequenceParams {
   uint32_t mask_words;   // 32-bit words of a row's block bitmap
   uint32_t score_stride; // scores per row of the score scratch
   uint32_t index_offset; // the layer's index in every index entry's plane, in bytes
+  // Nonzero runs the precise trig Apple8's long-context angles need.
+  uint32_t precise;
   float rope_scale;
 };
 
-static_assert(sizeof(BlockIndexerSequenceParams) == 36,
+static_assert(sizeof(BlockIndexerSequenceParams) == 40,
               "block indexer sequence parameters are the same size on both sides");
 
 // A verify step's dispatch (block_indexer_pool_tree, block_indexer_score_tree,
@@ -125,11 +127,13 @@ struct BlockIndexerTreeParams {
   uint32_t mask_words;
   uint32_t score_stride;
   uint32_t index_offset;
+  // Nonzero runs the precise trig Apple8's long-context angles need.
+  uint32_t precise;
   float rope_scale;
   uint32_t select_shards;
 };
 
-static_assert(sizeof(BlockIndexerTreeParams) == 32 + 8 * SPLASH_MAXIMUM_BATCH_WIDTH,
+static_assert(sizeof(BlockIndexerTreeParams) == 36 + 8 * SPLASH_MAXIMUM_BATCH_WIDTH,
               "block indexer tree parameters are the same size on both sides");
 
 // A verify step's projection and pool in one dispatch

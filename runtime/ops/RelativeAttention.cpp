@@ -44,7 +44,7 @@ constexpr bool compiledShapes(const AttentionCalibration &row) {
          matmulRows(row.directRows * kGroup) > row.boundedRescaleRows &&
          kv::kAttentionTileRows * kGroup <= row.boundedRescaleRows;
 }
-static_assert(compiledShapes(kApple10Attention) && compiledShapes(kApple9Attention) &&
+static_assert(compiledShapes(kApple10Attention) && compiledShapes(kApple8Attention) && compiledShapes(kApple9Attention) &&
                   compiledShapes(kApple9SmallAttention),
               "a family's row chooses relative attention tiles the kernels compile");
 

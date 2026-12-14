@@ -619,8 +619,8 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
   // in one, 0.08 less (0.10 in two). gguf-moe-benchmark chained, the passes
   // chained against the law's apart, Flash-Next's 8-row step on a 16-core M5
   // Pro: 0.67 and 0.80 ms less (pooled and random routes).
-  const bool chainable = chaining == MoeChaining::On && step == StepKind::Decode && rows <= kMaximumDecodeTileRows &&
-                         !config.int8Passes &&
+  const bool chainable = calibration.moe.chaining && chaining == MoeChaining::On && step == StepKind::Decode &&
+                         rows <= kMaximumDecodeTileRows && !config.int8Passes &&
                          (config.expertTile == MoeExpertTile::M16 || config.expertTile == MoeExpertTile::M32 ||
                           (config.expertTile == MoeExpertTile::M8 && rows <= uint32_t(MoeExpertTile::M32))) &&
                          shape.hiddenSize / GGUF_TILE_COLUMNS <= MOE_CHAINED_MAX_DOWN_COLUMNS;
