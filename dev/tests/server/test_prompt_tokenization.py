@@ -65,6 +65,39 @@ class PromptTokenizationTests(unittest.TestCase):
         self.assertEqual(actual, expected)
         return actual
 
+    def test_line_reuse_in_a_long_edited_message(self):
+        from tokenizers import Regex
+
+        from install.gguf import QWEN35_PATTERN
+
+        self.tokenizer.backend_tokenizer.normalizer = None
+        self.tokenizer.backend_tokenizer.pre_tokenizer = pre_tokenizers.Sequence(
+            [
+                pre_tokenizers.Split(Regex(QWEN35_PATTERN), behavior="isolated"),
+                pre_tokenizers.ByteLevel(
+                    add_prefix_space=False, use_regex=False, trim_offsets=False
+                ),
+            ]
+        )
+        marker = QWEN.message_boundary
+        cache = PromptTokenizer(self.tokenizer, marker, NATIVE_CONTEXT)
+        head = "export x = 1;\r\n0中文 e\u0301\n" * 3500
+        last = head + "old" + marker
+        self.assert_encoding(last, cache, 1)
+        self.assert_encoding(head + "different salt" + marker, cache, 2)
+        self.assertEqual(cache.stats()["reused_tokens"], 0)
+        edited = head + "new🦊" + marker
+        first = self.assert_encoding(edited, cache, 1)
+        self.assertGreater(cache.stats()["reused_tokens"], len(first) // 2)
+        self.assert_encoding(edited + "a new turn" + marker, cache, 1)
+        self.assert_encoding("edit near start" + last, cache, 1)
+        self.assert_encoding(head + "end" + marker + "x" + marker, cache, 1)
+        self.assert_encoding(head + "change" + marker + "y" + marker, cache, 1)
+        self.assert_encoding("a" * len(head) + "old" + marker, cache, 3)
+        before = cache.stats()["reused_tokens"]
+        self.assert_encoding("a" * len(head) + "new" + marker, cache, 3)
+        self.assertEqual(cache.stats()["reused_tokens"], before)
+
     def test_extensions_unicode_and_changed_history_match_full_encoding(self):
         randomizer = random.Random(4321)
         fragments = [
