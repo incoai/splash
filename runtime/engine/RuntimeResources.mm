@@ -1749,6 +1749,10 @@ AneFfnModel aneFfnModel(metal::MetalBackend &backend, const model::LoadedModel &
     });
     return prepared;
   };
+  model.healthy = [&backend] { return backend.healthy(); };
+  // A whole split is not calibrated: nothing recalled or remembered (and
+  // calibrationKey takes a split by units alone).
+  if (whole) return model;
   const std::string key = ops::AneFfn::calibrationKey(*layers, linear) + " device " +
                           backend.capabilities().deviceName + " macos " +
                           [[NSProcessInfo processInfo] operatingSystemVersionString].UTF8String + " build " +
@@ -1760,7 +1764,6 @@ AneFfnModel aneFfnModel(metal::MetalBackend &backend, const model::LoadedModel &
   model.remember = [key](uint32_t maxAneUnits, const ops::ane_ffn::Calibration &calibration) {
     return ane::remember(key + std::to_string(maxAneUnits), calibration.text());
   };
-  model.healthy = [&backend] { return backend.healthy(); };
   return model;
 }
 
