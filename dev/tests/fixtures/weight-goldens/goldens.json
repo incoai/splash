@@ -32,13 +32,13 @@
   "gguf_images": {
     "dense": {
       "target/layer-0.bin": "c03f94f50978577a794cb120ae56594317e4c276400e79da7814ac76ee5feace",
-      "target/layer-1.bin": "e67034a0f0faf58c95b4387293ec9718b29b57545ee213b8a24392479c3d72f4",
-      "target/head.bin": "208fff3c19817727793b769680ceed0a35f549ed78d37abc866dd18c2276ef9f",
+      "target/layer-1.bin": "6f5d71f22882e5e6ac3ad7c8615d843c6d9a95c10aa22f80481cc24b63b79cd4",
+      "target/head.bin": "76c66156488208d2b836f357eeae168928340ac1f0dbd0bcf411a4e0e8861693",
       "target/embedding.bin": "6d17df18962f4941a0ce6538aa0092dba1073c78848a62f577a666b81a89e159"
     },
     "moe": {
-      "target/layer-0.bin": "68965c070d9ad0cc6b214628e3864a6b9dbb427633c48da51d939ddb1ccd2eee",
-      "target/head.bin": "cee4659abb8e830f64dc34ad7ecff5b7627ff3bdc81a299d3dd91ff90a7ebaa1",
+      "target/layer-0.bin": "5fdc64ecad07f96a18a85bf8650bda453d8160d14374f69eadffe8136a2954cc",
+      "target/head.bin": "c2fa2da2c8d954389e0d4181d1446879542c906f2f0303b1ba02d9e2040fbff7",
       "target/embedding.bin": "86a749f41cab45849eb9a2753025779ef1c58e74842b65290534eff4e29403e9"
     }
   },
