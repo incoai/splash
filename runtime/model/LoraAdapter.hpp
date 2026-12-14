@@ -18,20 +18,25 @@ namespace splash::model {
 // of merged into the quantized weights. Each module, "...layers.<n>.<module>
 // .lora_A.weight" of [rank][in] and ".lora_B.weight" of [out][rank], updates
 // the projection of that name: y = W x + scale B (A x)
-// (ops::ProjectionLora). The modules are those of the Qwen layers' attention
+// (ops::ProjectionLora). On Qwen/Flint targets the modules are attention
 // (self_attn.q_proj, k_proj, v_proj, o_proj), GDN mixer (linear_attn
 // .in_proj_qkv, in_proj_z, in_proj_b, in_proj_a, out_proj), dense FFN
-// (mlp.gate_proj, up_proj, down_proj) and shared expert, and lm_head. An
-// adapter applies whole or not at all: a tensor of any other name, of
-// another rank than its module's, or of another shape than its projection's,
-// and a module of a layer that has no such projection, refuse the adapter
-// before the target's weights load (loraAdapterBytes, which ModelSizing
-// reads from the target's layout), and attach checks the same against the
-// projections it updates.
+// (mlp.gate_proj, up_proj, down_proj), shared expert and lm_head. On Inkling 2
+// targets the modules are its weight layers' attention projections
+// (self_attn.{q,k,v,o,gate,r}_proj[.linear] or release attn.{wq_du,wk_dv,
+// wv_dv,wo_ud,o_proj,gate_attn,wr_du}) and head (lm_head,
+// language_model.lm_head or model.llm.unembed). An adapter applies whole or
+// not at all: a tensor of any other name, of another rank than its module's,
+// or of another shape than its projection's, and a module of a layer that has
+// no such projection, refuse the adapter before the target's weights load
+// (loraAdapterBytes, which ModelSizing reads from the target's layout), and
+// attach checks the same against the projections it updates.
 
 // A layer's projections a module may update; null where the layer has none.
 struct LoraLayerTargets final {
-  // The attention's packed q, k and v, and its output.
+  // The attention's packed q, k and v (Qwen), or packed q, gate, relative and
+  // sinks beside separate key and value projections below (Inkling 2), and its
+  // output.
   ops::Projection *attentionInput = nullptr, *attentionOutput = nullptr;
   ops::Projection *gate = nullptr, *up = nullptr, *down = nullptr;
   // A GDN mixer's packed input (its qkv segment 0, z segment 1) and output,
@@ -44,6 +49,9 @@ struct LoraLayerTargets final {
   // projections that carry its updates (see BlockMoeWeights::sharedLora);
   // null without one.
   ops::BlockMoeWeights *moe = nullptr;
+  // Separate key and value projections for targets that keep them out of
+  // attentionInput (Inkling 2).
+  ops::Projection *attentionKey = nullptr, *attentionValue = nullptr;
 };
 
 // A target's GDN value heads: of each key head valueHeads / keyHeads, of
@@ -76,17 +84,23 @@ struct LoraSegment final {
 struct LoraTargetShapes final {
   struct Layer final {
     LoraSegment query, key, value, attentionOutput, gate, up, down, gdnQkv, gdnZ, gdnBeta, gdnAlpha, gdnOutput,
-        sharedGate, sharedUp, sharedDown;
+        sharedGate, sharedUp, sharedDown, attentionGate, attentionRelative;
     bool operator==(const Layer &) const = default;
   };
   std::vector<Layer> layers;
   LoraSegment head;
+  // Inkling 2 holds key and value as separate projections and packs gate and
+  // relative scores beside query; adapters may also use its checkpoint names
+  // (.linear wrappers, model.llm.*, language_model.model.*, attn.w* and unembed).
+  bool separateAttentionKv = false;
   bool operator==(const LoraTargetShapes &) const = default;
 };
 // A target's, from its layout before its weights load: the projections the
 // loaders build of `dimensions` (GgufImage's and SafetensorsImage's), the
 // shared expert's where `sharedExpert` (loraSharedExpert).
 [[nodiscard]] LoraTargetShapes loraTargetShapes(const QwenTargetDimensions &dimensions, bool sharedExpert);
+// Inkling 2's, of its weight layers (which its loop shares across passes).
+[[nodiscard]] LoraTargetShapes loraTargetShapes(const Inkling2LoopLayout &layout);
 // A target's of `layout` so: of the layers its weights load as, which attach
 // updates (a looped Qwen4's weightLayout(), not its layer applications), the
 // shared expert's where loraSharedExpert(layout).
@@ -119,13 +133,18 @@ void attachLoraAdapter(metal::MetalBackend &backend, std::span<const LoraLayerTa
 // FFN's, by the members the families name them with.
 template <class Layer> [[nodiscard]] LoraLayerTargets loraLayerTargets(Layer &layer) {
   LoraLayerTargets targets;
-  // A family whose layers are not Qwen's has none (inspectModelRoot refuses
-  // its adapter).
-  if constexpr (requires { std::get_if<QwenAttentionWeights>(&layer.mixer); })
+  if constexpr (requires { std::get_if<QwenAttentionWeights>(&layer.mixer); }) {
     if (auto *attention = std::get_if<QwenAttentionWeights>(&layer.mixer)) {
       targets.attentionInput = &attention->inputProjection;
       targets.attentionOutput = &attention->outputProjection;
     }
+  } else if constexpr (requires { layer.mixer.inputProjection; layer.mixer.key; layer.mixer.value;
+                                  layer.mixer.outputProjection; }) {
+    targets.attentionInput = &layer.mixer.inputProjection;
+    targets.attentionKey = &layer.mixer.key;
+    targets.attentionValue = &layer.mixer.value;
+    targets.attentionOutput = &layer.mixer.outputProjection;
+  }
   const auto gdn = [&](auto &mixer) {
     if constexpr (requires { mixer.convolutionWeights; }) {
       targets.gdnInput = &mixer.inputProjection;
