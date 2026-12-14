@@ -23,6 +23,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -92,6 +93,17 @@ class VisionError(ModelError):
 def warn(message):
     """Report something the user may need to act on, on stderr."""
     print(f"Warning: {message}", file=sys.stderr, flush=True)
+
+
+def remove_tree(path):
+    """Keep the failing path when rmtree calls unlink relative to a directory fd."""
+
+    def raise_with_path(_function, failed_path, error):
+        if isinstance(error, OSError) and error.filename is not None:
+            error.filename = failed_path
+        raise error
+
+    shutil.rmtree(path, onexc=raise_with_path)
 
 
 @contextmanager
