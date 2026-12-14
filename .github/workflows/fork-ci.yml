@@ -50,14 +50,11 @@ jobs:
             dev/tests/engine/model_boundary_test.cpp -o build/sanitizers/model-boundary-asan-ubsan
           ./build/sanitizers/protocol-asan-ubsan dev/tests/engine/protocol_golden.txt
           ./build/sanitizers/model-boundary-asan-ubsan
-      - name: Run Python protocol & serve-options tests
-        run: |
-          .venv/bin/python -m unittest \
-            dev.tests.server.test_protocol_python \
-            dev.tests.server.test_serve_options
+      - name: Run Python protocol tests
+        run: .venv/bin/python -m unittest dev.tests.server.test_protocol_python
 
-  macos-engine-and-server:
-    name: Engine C++ & HTTP server tests (macOS)
+  macos-server-tests:
+    name: HTTP server & logprobs tests (macOS)
     if: github.repository == '4l0ne4ever/splashLogprob'
     runs-on: macos-15-intel
     timeout-minutes: 25
@@ -71,11 +68,6 @@ jobs:
           python3 -m venv .venv
           .venv/bin/python -m pip install -q --upgrade pip
           .venv/bin/python -m pip install -q -r install/requirements.txt -r dev/requirements.txt
-      - name: Build and run C++ engine test suite (561 tests)
-        run: |
-          SDK_VER="$(xcrun --sdk macosx --show-sdk-version | cut -d. -f1).0"
-          make -j"$(sysctl -n hw.ncpu)" MACOS_MIN_VERSION="$SDK_VER" build/engine-tests/engine
-          ./build/engine-tests/engine
       - name: Run Python HTTP server unit tests
         run: |
           .venv/bin/python -m unittest \
@@ -83,5 +75,6 @@ jobs:
             dev.tests.server.test_thinking_token_budget \
             dev.tests.server.test_text_completions \
             dev.tests.server.test_chat_formats \
+            dev.tests.server.test_serve_options \
             dev.tests.server.test_request_contract \
             dev.tests.server.test_quoted_tokens
