@@ -100,6 +100,32 @@ private:
   Match match_;
 };
 
+// Source and destination runs in a rewrite often have the same keys and
+// values with different separators. Learn a separator after 2 matching
+// examples. Only committed tokens supply examples, and only the prompt
+// supplies source tokens. The target still verifies every proposed token.
+class LookupRewrite final {
+public:
+  // A repeated edit bridges short matches. Use the 32-63 token prior for
+  // its chain without teaching the exact-match table from edited tokens.
+  static constexpr uint32_t kPriorLength = 32;
+  std::span<const uint32_t> propose(const LookupIndex &index, uint32_t prompt,
+                                   std::span<uint32_t> scratch) noexcept;
+
+private:
+  using Tokens = std::span<const uint32_t>;
+  static constexpr uint32_t kGap = 12;
+  struct Rule {
+    uint32_t source, length, output, size;
+    bool repeated;
+  };
+  void learn(Tokens text, uint32_t from, uint32_t to) noexcept;
+  void align(Tokens text, uint32_t prompt, uint32_t end) noexcept;
+  // Offsets survive reallocation of the lookup index's tokens.
+  std::array<Rule, 8> rules_{};
+  uint32_t count_ = 0, source_ = 0, output_ = 0, seen_ = 0;
+};
+
 // How a lookup token compares with the draft's candidates at its depth (the
 // selector's most likely tokens at that proposal position).
 enum class LookupAgreement : uint8_t {
