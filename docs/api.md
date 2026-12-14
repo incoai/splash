@@ -86,7 +86,9 @@ Completions, text completions, Responses and Messages share these fields:
   without one only with others without one. A salt no other request uses
   makes it compute its whole prompt itself, except its images' encoded rows,
   which it may take from one cache the runtime keeps for every request, keyed
-  by the image and not the salt.
+  by the image and not the salt. A unique salt still allows cache writes.
+  Splash has no per-request cache opt-out. Sending `"cache_prompt":false`
+  does not disable caching.
 
 Chat Completions also takes `messages`, whose system and developer messages may
 carry `tools` of their own, `tools`, `tool_choice` and `parallel_tool_calls`
@@ -339,8 +341,8 @@ A lane's arithmetic can depend on the batch it decodes in and on how its prompt
 is chunked. On a GGUF MoE target, an expert that a step routes at most two rows
 to runs them on the column tile, which sums in another order than the staged
 matmul, so a row's result also depends on the rows decoded or prefilled beside
-it. On M5 and later Macs with `--activations auto`, the default of every
-model but Inkling-2, whose default is `bf16`, attention
+it. Inkling-2 and Qwen4-35B-A3B default to `--activations bf16`. Other models
+default to `--activations auto`. On M5 and later Macs with `auto`, attention
 over INT8 KV scores INT8 queries where its splits read 8 pages or more, which
 follows the chunk's rows and history and, in verify, the batch's longest lane;
 a target's MLX 4-, 5- or 8-bit or Q8_0 projection rounds its prefill rows to int8
@@ -424,6 +426,19 @@ recovery; they are not a time estimate. Chat uses empty-delta chunks, text
 completions empty-text chunks, Responses `response.in_progress`, and Messages
 `ping`. Queueing and prompt preparation do not advance this counter.
 Non-streaming requests cannot enable it.
+
+While waiting for engine events, an idle stream sends a keepalive about every
+two seconds. Some are SSE comments that clients skip. A keepalive shows the
+connection is open. To see whether prefill is advancing, enable
+`return_progress` or compare `active_requests[].prompt_processed` across
+[fresh status snapshots](#status-readiness-and-metrics). A long command can
+leave that count unchanged until it finishes.
+
+If you close a stream through a proxy, cancellation depends on the proxy
+closing its connection to Splash. Check `requests.cancelled` and
+`active_requests` in `/status`. A command already running can finish before
+the request disappears. An increase in `transport.restarts` indicates an
+engine restart. Check `/ready` before sending new work.
 
 Usage counts cached prompt tokens and the output tokens spent reasoning in each
 API's own fields: Chat `prompt_tokens_details.cached_tokens` and
@@ -1023,7 +1038,8 @@ fields; additional fields may be added:
 | `strict_thinking` | The `--strict-thinking` mode, `auto`, `on` or `off`, and since the server started: the `requests` it ran under (however each ended), and, of every request, those the output limit ended inside their thinking (`thinking_open_at_length`). A model that returns to thinking may have already emitted text ([strict thinking](server.md#strict-thinking)) |
 | `chat_template.later_system` | `native`, `patched` or `unsupported`: how system messages after the first render (per name for named templates) |
 | `chat_template.later_tools` | `in_place` or `top_level`: where the tools a system message after the first carries are declared, where it occurs or with the top-level tools ([tool calls](#tool-calls); per name for named templates) |
-| `transport.recovering`, `transport.stopped`, `transport.error` | The engine is restarting, or Splash stopped restarting it after a failure a restart would meet again, or after 6 failures in a row, and the server is exiting ([engine restarts](server.md#engine-restarts-and-sleep)); `error` names its failure, the last failed restart, or why restarts stopped |
+| `transport.status_stale`, `transport.restarts` | Whether the engine snapshot is stale, and the number of engine restarts since the server started |
+| `transport.recovering`, `transport.stopped`, `transport.error` | Recovery is pending (including a wait for the old process to exit), or Splash stopped restarting the engine after a failure a restart would meet again, or after 6 failures in a row, and the server is exiting ([engine restarts](server.md#engine-restarts-and-sleep)); `error` names its failure, the last failed restart, or why restarts stopped |
 | `capabilities.max_context_tokens` | The context the server serves now: the latest engine's, which a restart whose plan holds less may lower until a later one regains it |
 | `console.dropped_lines` | The console lines, the server's and its engine's, dropped since the server started because stdout or stderr stopped draining with 1024 lines waiting; the log marks each gap with a `Warning · N console lines dropped …` line ([console](server.md#console)) |
 
@@ -1146,7 +1162,7 @@ its path, `/v1/systemone`'s included: OpenAI's `server_error` with code
 | 500 | `model_result_invalid` | The model produced a non-finite result for this request; others continue ([failures](internals.md#failures-and-crash-traces)). |
 | 500 | `internal_server_error` | A fault in the server, not in the request; the console names the error's type and the server line it arose at. |
 | 501 | `not_implemented` | The request's method is not one the server has. |
-| 503 | `engine_recovering`, `runtime_unavailable` | The engine is recovering. Splash can retry once before output begins, unless the old process is overdue to exit ([engine restarts](server.md#engine-restarts-and-sleep)). |
+| 503 | `engine_recovering`, `runtime_unavailable` | The engine is recovering. Splash can retry once before output begins, unless the old process is overdue to exit ([engine restarts](server.md#engine-restarts-and-sleep)). `engine_recovering` refuses a new request (`engine is recovering; retry shortly (last failure: …)`), and `runtime_unavailable` ends one whose engine stopped under it (`the inference engine stopped unexpectedly. Retry the request`). While the old process is overdue to exit, both say instead that `engine recovery is blocked because the previous engine has not exited. Check /health and retry when /ready returns 200`. |
 | 503 | `server_shutdown` | The server is stopping: requests that arrive or are still running get it. |
 | 503 | `frontend_overloaded` | The server holds `--queue-size` requests, every connection slot holds a request ([request limits](#request-limits-and-timeouts)), or a shared input budget or request preparation is full; retry. |
 | 503 | `image_staging_busy` | Other requests hold the space needed to receive the [images](#images-and-pdfs). Retry after the indicated delay. |

@@ -89,6 +89,11 @@ def dig(document, path: str):
     return document
 
 
+def token_count(value) -> int | None:
+    """Keep missing or malformed usage distinct from a known zero."""
+    return value if type(value) is int and value >= 0 else None
+
+
 def get_json(port: int, path: str, timeout: float = 60):
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
@@ -421,7 +426,7 @@ def run_churn(
                 "http_error", tag=tag, code=stream.status, body=stream.error_body
             )
             return None
-        out = stream.usage.get("completion_tokens") or 0
+        out = token_count(stream.usage.get("completion_tokens"))
         first = stream.first or stream.ended
         recorder.emit(
             "done",
@@ -431,7 +436,7 @@ def run_churn(
             out=out,
             ttft=round(first - stream.sent, 2),
             decode_tps=round((out - 1) / max(1e-3, stream.ended - first), 1)
-            if out > 1
+            if out is not None and out > 1
             else None,
             start=round(stream.sent - recorder.start, 1),
             gap=gap_summary(stream.chunks, recorder.start),
@@ -931,10 +936,10 @@ def run_serve1(
                     raise RequestFailed(
                         f"serve1 {size}: {stream.status} {stream.error_body}"
                     )
-                out = stream.usage.get("completion_tokens") or 0
+                out = token_count(stream.usage.get("completion_tokens"))
                 decode = (
                     (stream.chunks[-1] - stream.chunks[0]) * 1000 / (out - 1)
-                    if out > 1
+                    if out is not None and out > 1
                     else None
                 )
                 recorder.emit(

@@ -638,8 +638,8 @@ extension ServerScreenTests {
         state.options["--port"] = String(fake.port)
         let window = await Self.serverWindow(state, picked: "mlx-community/Qwen3.8-27B-4bit")
         defer { window.orderOut(nil) }
-        let limit = try #require(ServeSettings.memoryLimits(memory: Catalog.memory).first)
-        for value in ["\(limit)G", nil] {
+        // A custom limit works even on Macs with no presets below their memory size.
+        for value in ["4G", nil] {
             let change = try await Self.pictures(of: window) { state.options["--max-memory"] = value }
             let before = Self.page(change.before, of: window), after = Self.page(change.after, of: window)
             #expect(before != after)
@@ -662,10 +662,14 @@ extension ServerScreenTests {
         // Past the window of 256K, short of the most, 1M.
         let coming = try await Self.pictures(of: window) { state.options["--max-context"] = "524288" }
         #expect(Self.showsWarning(coming.after, of: window), "the caution shows once the rows have moved")
-        // Drawn within the rows' move, `settle` (0.24 s).
-        let moving = coming.drawn.filter { $0.at < .milliseconds(200) }
-        let early = moving.filter { Self.showsWarning($0.picture, of: window) }.count
-        #expect(!moving.isEmpty && early == 0, "the caution showed in \(early) of \(moving.count) frames as the rows moved down")
+        if Motion.reduced {
+            #expect(coming.drawn.allSatisfy { Self.showsWarning($0.picture, of: window) }, "the caution should appear immediately")
+        } else {
+            // Drawn within the rows' move, `settle` (0.24 s).
+            let moving = coming.drawn.filter { $0.at < .milliseconds(200) }
+            let early = moving.filter { Self.showsWarning($0.picture, of: window) }.count
+            #expect(!moving.isEmpty && early == 0, "the caution showed in \(early) of \(moving.count) frames as the rows moved down")
+        }
         let going = try await Self.pictures(of: window) { state.options["--max-context"] = nil }
         let shown = going.drawn.filter { Self.showsWarning($0.picture, of: window) }.count
         #expect(shown == 0, "the caution showed in \(shown) of \(going.drawn.count) frames after it went")
@@ -757,8 +761,7 @@ extension ServerScreenTests {
 
         // A visible setting also gains a six-point dot. It must be the only change on the
         // left, and clearing the setting must restore the original pixels.
-        let limit = try #require(ServeSettings.memoryLimits(memory: Catalog.memory).first)
-        let change = try await Self.pictures(of: window) { state.options["--max-memory"] = "\(limit)G" }
+        let change = try await Self.pictures(of: window) { state.options["--max-memory"] = "4G" }
         let before = Self.page(change.before, of: window, right: 400)
         let after = Self.page(change.after, of: window, right: 400)
         let scale = CGFloat(change.after.pixelsHigh) / window.frame.height
@@ -878,9 +881,13 @@ extension ServerScreenTests {
         }
         let change = try await Self.pictures(of: window) { sample.card = true }
         #expect(Self.shows(channel: 0, in: change.after, of: window))
-        let moving = change.drawn.filter { $0.at < .milliseconds(200) }
-        let early = moving.filter { Self.shows(channel: 0, in: $0.picture, of: window) }.count
-        #expect(!moving.isEmpty && early == 0, "the card showed in \(early) of \(moving.count) frames as the rows moved")
+        if Motion.reduced {
+            #expect(change.drawn.allSatisfy { Self.shows(channel: 0, in: $0.picture, of: window) }, "the card should appear immediately")
+        } else {
+            let moving = change.drawn.filter { $0.at < .milliseconds(200) }
+            let early = moving.filter { Self.shows(channel: 0, in: $0.picture, of: window) }.count
+            #expect(!moving.isEmpty && early == 0, "the card showed in \(early) of \(moving.count) frames as the rows moved")
+        }
     }
 }
 
@@ -891,7 +898,11 @@ extension ServerScreenTests {
     @Test func theFirstDownloadsSuggestionGoesAtOnce() async throws {
         let fake = try FakeRuntime("splash-first-download", launcher: "stepped_server")
         defer { try? FileManager.default.removeItem(at: fake.root) }
-        try FileManager.default.copyItem(at: Showcase.runtime.suggestedModels, to: Runtime(root: fake.root).suggestedModels)
+        // Keep a second suggestion on the page when the first starts downloading.
+        try """
+        a/First-GGUF:Q4\tFirst model\t1\t1\tSmall download
+        a/Second-GGUF:Q4\tSecond model\t1\t1\tAnother model
+        """.write(to: Runtime(root: fake.root).suggestedModels, atomically: true, encoding: .utf8)
         try "print('\(Self.realisticFamilies)')".write(to: fake.root.appending(path: "install/families.py"), atomically: true, encoding: .utf8)
         // An installer that downloads until the test ends.
         try "import time\nwhile True:\n    time.sleep(0.05)\n".write(to: fake.root.appending(path: "install/models.py"), atomically: true, encoding: .utf8)

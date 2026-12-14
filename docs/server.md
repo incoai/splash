@@ -69,8 +69,11 @@ stopped. While the engine restarts, the [serve record](#serve-record) says
 `Retry-After` the time until the next bound on the restart's start: when it
 should be ready, as long after its spawn as the start before took, then up to
 30 s more while it waits for memory the Mac refused ([errors](api.md#errors)).
-A replacement waits for the previous engine to exit. If the old process
-outlives both stop periods, [`/health`](api.md) reports 503 until it exits.
+A replacement waits for the previous engine to exit, including one whose
+launch had not returned when its start timed out. If the old process
+outlives both stop periods, [`/health`](api.md) reports 503 until it exits,
+and the 503 `engine_recovering` and `runtime_unavailable` messages say that
+recovery is blocked, without naming the last failure.
 Waiting for that process to exit does not count as a failed start or use
 the replacement's startup timeout.
 
