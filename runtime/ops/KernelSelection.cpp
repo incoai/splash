@@ -619,7 +619,11 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
   // in one, 0.08 less (0.10 in two). gguf-moe-benchmark chained, the passes
   // chained against the law's apart, Flash-Next's 8-row step on a 16-core M5
   // Pro: 0.67 and 0.80 ms less (pooled and random routes).
-  const bool chainable = chaining == MoeChaining::On && step == StepKind::Decode && rows <= kMaximumDecodeTileRows &&
+  // Short prompt tails use the same 8-row passes in one K partition. On
+  // an 80-core M5 Ultra a 32-row Qwen4 restore took 1 to 2 ms less to
+  // first token with them chained. Keep wider prefill tiles on their plan.
+  const bool chainable = chaining == MoeChaining::On && rows <= kMaximumDecodeTileRows &&
+                         (step == StepKind::Decode || config.expertTile == MoeExpertTile::M8) &&
                          !config.int8Passes &&
                          (config.expertTile == MoeExpertTile::M16 || config.expertTile == MoeExpertTile::M32 ||
                           (config.expertTile == MoeExpertTile::M8 && rows <= uint32_t(MoeExpertTile::M32))) &&

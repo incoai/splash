@@ -1194,6 +1194,24 @@ void qsaTest(MetalBackend &backend, QsaCase c) {
   for (const uint16_t value : download<uint16_t>(extent, extents * extentBytes / 2)) gotP.push_back(f32(value));
   const auto gotKeys = download<uint16_t>(keys, uint64_t{laneRows} * D);
   const auto gotMask = download<uint32_t>(mask, uint64_t{laneRows} * words);
+  if (rows > scoreRows) {
+    // At a quarter of the served window the same scores can be batched
+    // four rows to one. The bitmaps must match even across a partial tile.
+    const uint32_t wideStride = 4 * stride;
+    const auto wideScores = scratch(backend, uint64_t{scoreRows} * wideStride * sizeof(float));
+    const auto wideMask = upload(backend, std::vector<uint32_t>(uint64_t{laneRows} * words, ~0u));
+    CommandGraph packed;
+    for (uint32_t l = 0; l < lanes; ++l) {
+      const uint64_t queryBytes = uint64_t{rows} * H * D * sizeof(uint16_t);
+      const uint64_t maskBytes = uint64_t{rows} * words * sizeof(uint32_t);
+      ops::BlockIndexer::addSelect(packed, backend.view(queries, l * queryBytes, queryBytes), wideScores, scoreRows,
+                                   backend.view(wideMask, l * maskBytes, maskBytes),
+                                   {rows, lane[l].first, tables[l], indexOffset, top, words, wideStride});
+    }
+    run(backend, packed);
+    check(download<uint32_t>(wideMask, uint64_t{laneRows} * words) == gotMask,
+          "QSA prefill bitmaps changed with the score scratch width");
+  }
   bool okQ = true, okKeys = true, okP = true, okMask = true;
   for (uint32_t l = 0; l < lanes; ++l) {
     const QsaLane &x = lane[l];
@@ -2932,6 +2950,8 @@ int main(int argc, const char *argv[]) {
         // A threshold inside a run of equal scores: fewer other blocks than
         // the budget.
         qsaTest(backend, {4100, 20, 600, 700, 1, 2048});
+        // A full compacted score batch followed by a partial tile.
+        qsaTest(backend, {4100, 37, 512, 0, 2, 1024});
         // Sequences of 8 rows on a full batch of lanes and on three, sparse
         // and causal rows among them.
         qsaTest(backend, {2050, 8, 512, 0, SPLASH_MAXIMUM_BATCH_WIDTH, 1021});

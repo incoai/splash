@@ -1668,10 +1668,24 @@ rows and at each state it captures, and a verify's commit after the path the
 lane accepted. No page holds a raw key. Queries and
 pooled keys rotate by the same target RoPE row (`target_rope_pair`, the
 queries' from the step's tables, a pooled key's at its block's first token),
-with YaRN's frequencies and attention factor when YaRN is on. A row's
-scores and bitmap cover every block of the window the model serves; a prefill
-chunk scores its rows in batches that keep the native window's score scratch,
-256 rows at 256K, 64 at 1,010,000.
+with YaRN's frequencies and attention factor when YaRN is on. The bitmap
+covers the served window. The prefill score buffer holds 256 rows at 256K
+or 64 at 1,010,000.
+Only the bitmap survives selection, so `BlockIndexer::addSelect` packs
+scores up to the last visible block tile and batches as many whole row
+tiles as fit. At 128K of a 1M window this lets eight times as many rows
+share a dispatch, without increasing the workspace.
+
+For one prompt sequence, a final attention layer of `Qwen4ExpTarget`
+whose output the draft does not capture only needs the final hidden row.
+It still projects all rows, writes every KV entry, pools index keys and
+updates the pending keys and state captures. Selection and block list
+construction run for the last attention tile at its original offsets.
+The output projection writes one row. The FFN and final hyper-connection
+mix use views of that row's residual streams and injection weights. The
+mix projections keep the chunk's linear configuration at one row and
+write back to the original row of the output. Packed prompt sequences and
+decode keep their full row layout.
 
 A prompt's rows are committed as they run, so the blocks they complete go
 into the index. A verify lane is a block of rows from its anchor, a chain or a
@@ -3350,6 +3364,20 @@ groups of 64 values with each group's fp16 scale and minimum
 the rings take 40 and 48 MiB). Prefill keeps a lane's window beside its rings;
 a restore that continues the rings computes them from the window again at the
 start of the request's first prefill chunk (`DFlashDraft::addContextRebuild`).
+
+On a full hit the replay point already bounds any prefill state a peer
+could share. The engine can skip the pairwise token comparison at that
+boundary. Each request that uses speculative proposals still builds its
+own prompt lookup index. For a bulk restore, `LookupIndex::append` sizes
+the state, transition and hash tables for the incoming prefix before
+inserting tokens. A state with at most one edge answers a transition
+lookup directly. Other states use the hash table on a first-edge miss.
+
+Short prefill tails of up to 32 rows that use 8-row expert tiles can run
+the resident experts' gate/up and down passes together. They keep the same
+single partition and intermediate values. The prefill warmup includes
+both kernels when the same tile shape spans the chaining limit.
+
 A prefill chunk captures each state at a row of its rows
 (`ModelBatchItem::stateCaptures`) into buffers reserved before it runs: every
 GDN layer's dispatches stop at a state inside the rows, store its convolution

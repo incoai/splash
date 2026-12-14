@@ -210,6 +210,17 @@ void appendsAtOnceOrApart() {
   const LookupIndex once = indexOf(tokens);
   require(once.match() == apart.match() && proposalsOf(once, kChain) == proposalsOf(apart, kChain),
           "appending at once and in chunks disagreed");
+  // Continue a restored prompt past both sides of the first table growth
+  // and a power of two. Later transitions and clones must still agree.
+  for (const size_t restored : {512, 513, 1024, 1025}) {
+    LookupIndex resumed;
+    const auto prompt = std::span(tokens);
+    resumed.append(prompt.first(restored));
+    for (size_t end = restored; end < tokens.size(); ++end)
+      resumed.append(prompt.subspan(end, 1));
+    require(resumed.match() == once.match() && proposalsOf(resumed, kChain) == proposalsOf(once, kChain),
+            "lookup proposals changed after continuing a bulk restore");
+  }
 }
 
 // The fixture: requests of a decode trace with the offline replay's match

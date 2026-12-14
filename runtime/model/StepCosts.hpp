@@ -53,11 +53,8 @@ public:
   // The narrow lane cap, a draft's block, and the wide one, a verify block.
   static constexpr uint32_t kNarrowCap = ops::kNarrowLaneRows;
   static constexpr uint32_t kWideCap = SPLASH_TARGET_VERIFY_ROWS;
-  // A point's cost is the median of three replays of its step, each from the
-  // lanes' prompts anew: one replay that another app's rendering slowed
-  // cannot move it. Qwen3.6-35B-A3B's consecutive cycles at one step differ
-  // by a median of 2-6% and a p90 of 5-10%, as routing varies; Qwen3.8-27B's
-  // by 0.5% and 1.1%.
+  // A suspect sweep and a recalled table's level check use three passes:
+  // their median rejects one slow replay. A smooth sweep needs only one.
   static constexpr uint32_t kReplays = 3;
   // Work that slows a whole measurement, another app's or model's on the
   // GPU, slows every replay alike, which no spread between replays shows: on
@@ -73,9 +70,8 @@ public:
   // busier Mac, or this Mac changed: the start measures them as a first
   // start does and replaces them. At or below it they stay, since other work
   // only slows a step. A table whose shape intermittent work distorted while
-  // it spared the checked step stays too: it needs that work in two of a
-  // point's three replays, which run in separate passes, and costs that
-  // model and build a worse step choice, not a wrong output.
+  // it spared the checked step stays too: an undetected slowdown can cost a
+  // worse step choice, but cannot change the sampling rule.
   static constexpr double kStale = 0.2;
   // A step costs its price plus k times its passes over history: the sum
   // over its lanes of each lane's history, in thousands of tokens, times the
@@ -144,6 +140,9 @@ public:
   // Throws where the measurement of a lane count up to `lanes`, its lanes laid
   // from page `first`, runs past the `runway` pages it is measured on.
   void requireRunway(uint32_t first, uint32_t runway, uint32_t lanes) const;
+  // Whether one sweep needs the remaining passes to distinguish a kernel
+  // boundary from a stall. With only one point there is no comparison.
+  [[nodiscard]] static bool needsReplay(std::span<const double> sweep) noexcept;
   // A lane count's points' costs from its steps' replays: `replays[r][p]`
   // the wall milliseconds of replay r of point p's step.
   void measure(uint32_t lanes, std::span<const std::vector<double>> replays);

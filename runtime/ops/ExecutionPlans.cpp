@@ -97,7 +97,7 @@ std::set<std::string> relativeKernels(const ExecutionPlans &plans, std::span<con
 // kernels (gguf_decode_<format>_m<rows>_*, the register tile's _l<tiles>), so
 // each tile and height a chunk takes is a class, and the prefill tile one
 // more; and a MoE target's expert passes (selectMoe: the 8-, 32- or 64-row
-// staged passes, or the int8 passes), each a class. A relative-attention
+// staged passes, chained or apart, or the int8 passes), each a class. A relative-attention
 // target's chunk picks its attention's kernels by its rows too: after no
 // history a split and a reduce up to 128 rows, and from 129 the direct
 // kernel, its one split reading the chunk's pages (RelativeAttention::plan),
@@ -129,7 +129,7 @@ std::vector<uint32_t> ExecutionPlans::prefillRowClasses(std::optional<std::pair<
                                                         std::span<const RelativeAttentionVariant> relativeAttention,
                                                         kv::Layout kvLayout, bool hyperNorms) const {
   std::vector<uint32_t> first;
-  std::tuple<LinearTile, uint32_t, MoeExpertTile, bool, uint32_t> last{};
+  std::tuple<LinearTile, uint32_t, MoeExpertTile, bool, bool, uint32_t> last{};
   // The relative attention's kernels warmup's chunks run after no history:
   // the most rows' and those of the classes so far.
   std::set<std::string> warmed = relativeKernels(*this, relativeAttention, kvLayout, SPLASH_PREFILL_TOKEN_BUDGET);
@@ -142,8 +142,9 @@ std::vector<uint32_t> ExecutionPlans::prefillRowClasses(std::optional<std::pair<
     MoeConfig config{};
     if (moe)
       config = selectMoe(calibration(), linear_.int8Activations(), StepKind::Prefill, moe->first, moe->second, rows);
+    // An 8-row expert tile can outlive the chained kernel's row limit.
     const std::tuple key{tile, named ? plan.storageRows() : 0, config.expertTile, config.int8Passes,
-                         hyperNorms ? hyperNormGroupRows(rows) : 0u};
+                         config.chainedPasses, hyperNorms ? hyperNormGroupRows(rows) : 0u};
     const std::set<std::string> kernels = relativeKernels(*this, relativeAttention, kvLayout, rows);
     if (first.empty() || key != last || !std::ranges::includes(warmed, kernels)) {
       first.push_back(rows);

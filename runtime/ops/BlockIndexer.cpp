@@ -127,10 +127,20 @@ void BlockIndexer::addSelect(metal::CommandGraph &graph, metal::MetalBuffer quer
     throw std::invalid_argument("indexer scores or bitmaps narrower than the rows' history");
   requireBytes(queries, uint64_t{sequence.rows} * BLOCK_INDEXER_HEADS * BLOCK_INDEXER_DIMENSION * sizeof(uint16_t),
                "indexer queries");
-  requireBytes(scores, uint64_t{std::min(scoreRows, sequence.rows)} * sequence.scoreStride * sizeof(float),
-               "indexer score");
+  const uint64_t capacity = uint64_t{std::min(scoreRows, sequence.rows)} * sequence.scoreStride;
+  requireBytes(scores, capacity * sizeof(float), "indexer score");
   requireBytes(mask, uint64_t{sequence.rows} * sequence.maskWords * sizeof(uint32_t), "indexer bitmap");
-  // The rows in batches of the scratch's rows.
+  // Only the bitmap outlives selection. Pack scores to the last visible
+  // block tile so the same scratch holds more rows early in a long window:
+  // at 128K of 1M tokens one batch can score eight times as many rows.
+  const uint32_t tile = BLOCK_INDEXER_SCORE_BLOCKS;
+  const uint32_t stride = (blocks + tile - 1) / tile * tile;
+  if (stride && stride < sequence.scoreStride) {
+    const uint64_t tiles = capacity / stride / BLOCK_INDEXER_SCORE_ROWS;
+    const uint64_t batch = std::min<uint64_t>(sequence.rows, tiles * BLOCK_INDEXER_SCORE_ROWS);
+    scoreRows = std::max(scoreRows, static_cast<uint32_t>(batch));
+    params.score_stride = stride;
+  }
   for (uint32_t offset = 0; offset < sequence.rows; offset += scoreRows) {
     params.row_offset = offset;
     params.rows = std::min(scoreRows, sequence.rows - offset);

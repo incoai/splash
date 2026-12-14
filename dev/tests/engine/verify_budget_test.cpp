@@ -413,6 +413,13 @@ void risingPoints() {
 // where it costs that or less (now slower: other work only slows a step);
 // forgetting leaves every lane count unmeasured.
 void replaysMedian() {
+  require(!StepCosts::needsReplay(std::array{10.0, 12.0, 11.0}), "smooth sweep needed a replay");
+  require(StepCosts::needsReplay(std::array{10.0}), "a single cost went unchecked");
+  for (size_t slow = 0; slow < 3; ++slow) {
+    std::array sweep{10.0, 10.0, 10.0};
+    sweep[slow] = 12.1;
+    require(StepCosts::needsReplay(sweep), "a stalled step went unchecked");
+  }
   StepCosts costs(kClasses, 64, false);
   for (uint32_t lanes = 1; lanes <= StepCosts::kLanes; ++lanes) {
     require(!costs.measured(lanes), "a table measured nothing and was measured");

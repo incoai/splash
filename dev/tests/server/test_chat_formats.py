@@ -1065,7 +1065,7 @@ class FlintPromptTests(unittest.TestCase):
         first = "<|user|>" + "Paris 12345 " * 400 + "<|assistant|>"
         later = first + "Sunny.<|user|>And Rome?<|assistant|>"
         for text in (first, later):
-            self.assertEqual(
+            self.assertSequenceEqual(
                 cache.encode(text),
                 tokenizer(text, add_special_tokens=False)["input_ids"],
             )
@@ -1952,7 +1952,7 @@ class InklingPromptTests(unittest.TestCase):
         first = "<|message_user|>" + TEXT + "Paris 12345 " * 400 + END
         later = first + block(TEXT, "Sunny.")
         for text in (first, later):
-            self.assertEqual(
+            self.assertSequenceEqual(
                 cache.encode(text),
                 tokenizer(text, add_special_tokens=False)["input_ids"],
             )

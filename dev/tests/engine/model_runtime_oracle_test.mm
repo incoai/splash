@@ -1426,6 +1426,37 @@ void requireFullWindowRestore(model::Runtime &executor,
   prefillChunk(executor, request.id, boundary, tokens.subspan(boundary), pages);
   compareCommittedSamples(expected, sampleCommittedState(backend, states, 0, boundary), true);
   executor.end(request.id);
+
+  // Two lanes restore the same 2112 tokens but write different tails.
+  // Each lookup history must contain its own tail and pending anchor.
+  EngineRequest first = makeRequest(106, prompt, 2);
+  EngineRequest second = makeRequest(107, prompt, 2);
+  second.prompt[boundary] = 17;
+  auto otherPages = pages;
+  for (size_t page = boundary / kv::kPageTokens; page < pages.size(); ++page)
+    otherPages[page] += pages.size() - boundary / kv::kPageTokens;
+  beginCold(executor, first, 0);
+  beginCold(executor, second, 1);
+  restoreActivePrefix(executor, first.id, prompt.size(), boundary, checkpoint);
+  restoreActivePrefix(executor, second.id, prompt.size(), boundary, checkpoint);
+  BatchPlan plan{.kind = WorkKind::Prefill,
+                 .items = {{first.id, 64}, {second.id, 64}},
+                 .decodeStage = DecodeStage::Regular};
+  std::array items{
+      withRevision({.requestId = first.id, .logicalPosition = boundary, .tokenCount = 64,
+                    .pageTable = pages}),
+      withRevision({.requestId = second.id, .logicalPosition = boundary, .tokenCount = 64,
+                    .pageTable = otherPages})};
+  items[0].inputTokens = std::span(first.prompt).subspan(boundary);
+  items[1].inputTokens = std::span(second.prompt).subspan(boundary);
+  const auto results = executor.prefill(plan, items);
+  require(results.size() == 2 && results[0].failure.empty() && results[1].failure.empty(),
+          "concurrent restored prefill failed");
+  for (const auto *lane : {&first, &second}) {
+    requireLookupIndex(executor, lane->id, withAnchor(executor, lane->id, lane->prompt),
+                       "concurrent restored prefill");
+    executor.end(lane->id);
+  }
   std::cout << "full_window_restore=PASS\n";
 }
 

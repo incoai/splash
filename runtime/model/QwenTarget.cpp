@@ -321,10 +321,6 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
   const ops::AttentionVariant variant = geometry_.attentionVariant(layer);
   if (!blocks.empty() && blocks.size() != step.sequences.size())
     throw std::invalid_argument("Qwen attention blocks do not match its sequences");
-  // A layer that outputs its read rows alone adds its output to their
-  // residual rows, which it gathers.
-  if (!step.readRows.empty() && !output.residual)
-    throw std::logic_error("a Qwen prefill layer that outputs its read rows alone has no residual rows");
   const std::span<const kv::ChunkedPrefillParams> sequences = step.attentionSequences();
   const ops::AttentionRows rows{b.laneRows, step.rows, step.decode ? step.decode->tree : metal::MetalBuffer{}};
   const std::span<const metal::MetalBuffer> pageTables =
@@ -385,10 +381,10 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
       {b.fullPacked, b.attentionHidden, lastRows ? ops::AttentionOutput::Last : ops::AttentionOutput::Every,
        b.linearScratch, lastRows ? ops::LinearInput::Plain : outputPlan.input()},
       mixer.sinks);
-  // The read rows' residual rows, gathered into the normalized rows the
-  // input projection has read.
+  // Gather a residual into the normalized rows the input projection has
+  // read. A hyper-connection instead combines the branch with its streams.
   metal::MetalBuffer residual = std::move(output.residual);
-  if (lastRows) {
+  if (lastRows && residual) {
     for (uint32_t row = 0; row < step.readRows.size(); ++row)
       ops::RowCopy::add(step.graph, residual, {step.readRows[row], geometry_.hiddenSize, 0}, b.normalized,
                         {row, geometry_.hiddenSize, 0}, 1, geometry_.hiddenSize);

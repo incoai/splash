@@ -119,7 +119,7 @@ struct SplitChoice final {
 // The routes an expert takes on average from which a chunk's experts run the
 // int8 passes (selectMoe).
 inline constexpr uint32_t kInt8PassRoutesPerExpert = 6;
-// Whether a decode step's expert passes chain in one dispatch where a kernel
+// Whether a step's expert passes chain in one dispatch where a kernel
 // runs their tiles (MoeConfig::chainedPasses): On serves; Off runs every
 // step's passes apart, each in the partition law's own partitions, as
 // gguf-moe-benchmark chained times them against the chained.

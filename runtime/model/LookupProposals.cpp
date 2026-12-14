@@ -10,8 +10,7 @@ namespace {
 
 // The transition table's first size in slots, 4 KB a request, which holds
 // the transitions of a prompt of a few hundred tokens before it first
-// doubles; a 100K-token prompt doubles it 9 times, which took 2 of the 6 ms
-// its append took.
+// doubles. A long first append sizes it directly in LookupIndex::append.
 constexpr uint32_t kInitialSlots = 1024;
 
 uint64_t slotHash(uint32_t from, uint32_t token) noexcept {
@@ -26,6 +25,16 @@ uint64_t slotHash(uint32_t from, uint32_t token) noexcept {
 LookupIndex::LookupIndex() : states_(1), slots_(kInitialSlots, 0) {}
 
 void LookupIndex::append(std::span<const uint32_t> tokens) {
+  // Every token adds a new state and a transition to it. On a long
+  // restore, allocate for those known additions before extending the first
+  // token. Leave small and incremental appends to geometric growth.
+  if (tokens_.empty() && tokens.size() > kInitialSlots / 2) {
+    const size_t capacity = std::bit_ceil(tokens.size() + 1);
+    tokens_.reserve(capacity);
+    states_.reserve(capacity);
+    edges_.reserve(capacity);
+    slots_.assign(2 * capacity, 0);
+  }
   for (const uint32_t token : tokens)
     extend(token);
 }
@@ -38,6 +47,11 @@ std::span<const uint32_t> LookupIndex::proposals(uint32_t count) const noexcept 
 }
 
 uint32_t LookupIndex::find(uint32_t state, uint32_t token) const noexcept {
+  // Most new states have zero or one transition. Check the first edge
+  // before probing the hash table, without scanning any list.
+  const uint32_t first = states_[state].edges;
+  if (first == kNone || edges_[first].token == token) return first;
+  if (edges_[first].next == kNone) return kNone;
   const uint64_t mask = slots_.size() - 1;
   for (uint64_t slot = slotHash(state, token) & mask;; slot = (slot + 1) & mask) {
     const uint32_t entry = slots_[slot];

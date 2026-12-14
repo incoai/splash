@@ -3,6 +3,7 @@ import random
 import struct
 import tracemalloc
 import unittest
+from array import array
 from dataclasses import astuple, replace
 from pathlib import Path
 from unittest import mock
@@ -687,6 +688,27 @@ class ProtocolPythonTests(unittest.TestCase):
             len(payload),
         )
         self.assertEqual(frame, header + payload)
+
+    def test_packed_prompt_is_an_immutable_wire_equivalent_snapshot(self):
+        for request in (example_request(), example_score_request()):
+            source = array("I", request.prompt_tokens)
+            packed = replace(request, prompt_tokens=p.freeze_prompt(source))
+            source[0] ^= 1
+            self.assertEqual(
+                p.request_fingerprint(packed), p.request_fingerprint(request)
+            )
+            self.assertEqual(p.serialize_message(packed), p.serialize_message(request))
+
+    def test_only_contiguous_immutable_uint32_prompt_views_are_accepted(self):
+        words = memoryview(bytes(64)).cast("I")
+        for view in (
+            memoryview(bytearray(64)).cast("I").toreadonly(),
+            words[::2],
+            words.cast("B"),
+            words.cast("B").cast("I", (4, 4)),
+        ):
+            with self.subTest(view=view), self.assertRaises(p.ProtocolError):
+                p.serialize_message(replace(example_request(), prompt_tokens=view))
 
     def test_request_validation_runs_once(self):
         labels = []
