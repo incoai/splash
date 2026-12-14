@@ -57,6 +57,7 @@
 #include "model/QwenState.hpp"
 #include "model/Runtime.hpp"
 #include "model/RuntimeInstrumentation.hpp"
+#include "ops/AneFfn.hpp"
 #include "ops/PageStorage.hpp"
 #include "ops/PagedAttention.hpp"
 
@@ -114,8 +115,11 @@ void require(bool condition, const std::string &message) {
 // The checkpoint's tensors with seeded values in place of zeros: each
 // quantized module's codes any bits, its weights so spread evenly over
 // [-1/8, 1/8] (4-bit codes c: c / 60 - 1/8), the router's rows over
-// [-1/2, 1/2], and every norm's and scale's multiplier 1.
-std::vector<test::SyntheticTensor> seeded(std::vector<test::SyntheticTensor> tensors) {
+// [-1/2, 1/2], and every norm's and scale's multiplier 1. A module of other
+// bits (`bits` of its name) spans the same range: c / (4 (2^b - 1)) - 1/8.
+using Bits = std::function<std::pair<uint32_t, uint32_t>(const std::string &)>;
+std::pair<uint32_t, uint32_t> fourBits(const std::string &) { return {4, 64}; }
+std::vector<test::SyntheticTensor> seeded(std::vector<test::SyntheticTensor> tensors, const Bits &bits = fourBits) {
   uint64_t state = 2612;
   const auto next = [&] {
     state = state * 6364136223846793005ULL + 1442695040888963407ULL;
@@ -132,7 +136,10 @@ std::vector<test::SyntheticTensor> seeded(std::vector<test::SyntheticTensor> ten
       continue;
     }
     const bool router = tensor.name.ends_with("router.proj.weight");
-    const float fixed = tensor.name.ends_with(".scales") ? 1.0F / 60.0F : tensor.name.ends_with(".biases") ? -0.125F : 1.0F;
+    const std::string module = tensor.name.substr(0, tensor.name.rfind('.'));
+    const float fixed = tensor.name.ends_with(".scales")
+                            ? 0.25F / static_cast<float>((1U << bits(module).first) - 1U)
+                            : tensor.name.ends_with(".biases") ? -0.125F : 1.0F;
     for (uint64_t index = 0; index < count; ++index) {
       const uint16_t bits = bf16(router ? static_cast<float>(next() % 1024) / 1024.0F - 0.5F : fixed);
       tensor.data.insert(tensor.data.end(), {static_cast<uint8_t>(bits), static_cast<uint8_t>(bits >> 8)});
@@ -226,8 +233,8 @@ public:
   explicit Harness(const char *metallib, std::vector<test::SyntheticTensor> drafter = {}, bool bfloat16 = false,
                    const std::string &name = "", std::filesystem::path keepList = {},
                    std::filesystem::path outputKeepList = {}, const model::Gemma4Layout &target = Harness::layout(),
-                   uint32_t experts = 0, bool mass = false)
-      : drafter_(std::move(drafter)), bfloat16_(bfloat16), keepList_(std::move(keepList)),
+                   uint32_t experts = 0, bool mass = false, Bits bits = fourBits)
+      : bits_(std::move(bits)), drafter_(std::move(drafter)), bfloat16_(bfloat16), keepList_(std::move(keepList)),
         outputKeepList_(std::move(outputKeepList)), experts_(experts), mass_(mass), layout_(target),
         root_(std::filesystem::temp_directory_path() /
               ("gemma4-decode-test-" + std::to_string(getpid()) + name)),
@@ -465,8 +472,7 @@ public:
 private:
   model::LoadedModel load() {
     std::filesystem::remove_all(root_);
-    const auto bits = [](const std::string &) { return std::pair<uint32_t, uint32_t>{4, 64}; };
-    std::vector<test::SyntheticTensor> tensors = seeded(test::gemma4MlxTensors(layout_, bits));
+    std::vector<test::SyntheticTensor> tensors = seeded(test::gemma4MlxTensors(layout_, bits_), bits_);
     for (const test::SyntheticTensor &tensor : tensors)
       if (tensor.name == "language_model.model.embed_tokens.weight") embeddingCodes_ = tensor.data;
     // A drafter's shard holds the drafter's tensors in place of the target's unread ones.
@@ -523,6 +529,8 @@ public:
   }
 
 private:
+  // Declared first: load() reads it in the constructor's initializers.
+  Bits bits_;
   std::vector<test::SyntheticTensor> drafter_;
   bool bfloat16_ = false;
   std::filesystem::path keepList_, outputKeepList_;
@@ -1931,13 +1939,137 @@ int run(const char *metallib) {
 
 } // namespace
 
+// --ane-dense-ffn (ops::AneFfn::Shares::whole, runAneDense) on a sibling of Gemma 4 26B-A4B's dense FFN shapes,
+// hidden 2816 and intermediate 2112 (padded to 2560 on the Neural Engine), gate and up af6g64 and down af8g64 as the
+// live checkpoint's 6/8-bit planes, which the split stages as W8A8 at its start:
+// - verify() passes: the Neural Engine's GELU-tanh dense FFN against Gemma4Ffn::addDense on the GPU within
+//   AneFfn's bound (10% relative RMS), the error printed;
+// - a cold prompt, its dense FFN on the Neural Engine beside the experts on the GPU and joined before the layer's
+//   output norms (Gemma4Target addPrefillLayer / addPrefillExperts), for chunks of 128 (the least), 300, 1100 and
+//   1536 rows, each command split: layer 1's K/V, projections of layer 0's normed output, lies within kAneKvError
+//   relative RMS of the GPU alone's and not at the GPU's bits; layer 2's K/V and the last row's logits, past
+//   attention over perturbed rows, are finite, their distance printed, not bounded: the seeded model's attention
+//   moves them by rounding alone (kNearTie);
+// - below the least rows (setRows 512, a chunk of 300) and for a chunk of one row the GPU alone runs: bit for bit.
+// Runs on the Neural Engine. No timing is taken.
+constexpr double kAneKvError = 0.05;
+int runAneDense(const char *metallib) {
+  int failures = 0;
+  const auto fail = [&](const std::string &message) {
+    std::printf("FAILED: ane dense ffn %s\n", message.c_str());
+    ++failures;
+  };
+  model::Gemma4Layout shaped = Harness::layout();
+  shaped.hiddenSize = 2816;
+  shaped.intermediateSize = 2112;
+  const Bits bits = [](const std::string &module) -> std::pair<uint32_t, uint32_t> {
+    if (module.ends_with("mlp.down_proj")) return {8, 64};
+    if (module.ends_with("mlp.gate_proj") || module.ends_with("mlp.up_proj")) return {6, 64};
+    return {4, 64};
+  };
+  Harness harness(metallib, {}, false, "-ane-dense", {}, {}, shaped, 0, false, bits);
+  const std::vector<ops::SwiGluProjections> layers = model::aneFfnLayers(harness.model());
+  require(layers.size() == shaped.layers, "the small Gemma 4's dense FFN layers");
+  if (const char *reason = ops::AneFfn::unsupported(layers, true)) {
+    fail(std::string("a whole split refuses the layers: ") + reason);
+    return failures;
+  }
+  const ops::AneFfn::Shares shares{ops::AneFfn::wholeUnits(layers), 0, true};
+  std::unique_ptr<ops::AneFfn> split;
+  double error = 0.0;
+  model::withPrefillArena(harness.backend(), harness.model(), harness.operators(), kv::Format::BFloat16,
+                          [&](const ops::PrefillFfnBuffers &ffn, const std::array<metal::MetalBuffer, 2> &hidden) {
+                            split = std::make_unique<ops::AneFfn>(harness.backend(), harness.operators().linear(),
+                                                                  layers, shares,
+                                                                  ops::AneFfn::Rows{ops::AneFfn::kLeastWholeRows, 0},
+                                                                  nullptr);
+                            error = split->verify(layers, ffn, hidden);
+                          });
+  std::printf("gemma4-decode ane: verify %.2f%% relative RMS of the dense FFN against the GPU's (bound 10%%), %u units\n",
+              100.0 * error, shares.oneStep);
+
+  const std::unique_ptr<model::Runtime> gpu = harness.runtime(), ane = harness.runtime();
+  ane->setAneFfn(split.get());
+  // The relative RMS of `got` from `expected`, printed; a failure past `bound`, none checked at 0.
+  const auto compare = [&](const std::string &what, const std::vector<float> &expected, const std::vector<float> &got,
+                           double bound) {
+    if (got.size() != expected.size()) {
+      fail(what + ": sizes differ");
+      return 1.0;
+    }
+    double difference = 0.0, magnitude = 0.0;
+    bool finite = true;
+    for (size_t i = 0; i < got.size(); ++i) {
+      finite &= std::isfinite(got[i]);
+      difference += (double(got[i]) - expected[i]) * (double(got[i]) - expected[i]);
+      magnitude += double(expected[i]) * expected[i];
+    }
+    const double relative = std::sqrt(difference / magnitude);
+    const bool argmax = std::ranges::max_element(got) - got.begin() == std::ranges::max_element(expected) - expected.begin();
+    std::printf("gemma4-decode ane: %s %.3f%% relative RMS from the GPU alone's (bound %s), argmax %s\n",
+                what.c_str(), 100.0 * relative, bound ? (std::to_string(100.0 * bound) + "%").c_str() : "none",
+                argmax ? "same" : "differs");
+    if (!finite) fail(what + ": not finite");
+    if (bound && !(relative <= bound)) fail(what + ": " + std::to_string(relative) + " from the GPU's");
+    return relative;
+  };
+  // Lane 0's keys and values of layer `layer` over the prompt's last window (its sliding pages wrap), as bf16
+  // values. Layer 1's are projections of layer 0's normed output, whose dense FFN ran on the Neural Engine, past its
+  // output norms, with no attention over a perturbed row between; layer 2's come after layer 1's attention over them,
+  // as the logits come after more.
+  const auto kv = [&](uint32_t rows, uint32_t layer) {
+    std::vector<float> values;
+    for (uint32_t position = rows > kWindow ? rows - kWindow : 0; position < rows; position += kv::kPageTokens) {
+      const auto spans = harness.pages().layerSpans(harness.lanePage(layer, position), layer);
+      for (const std::span<std::byte> bytes : {spans[0], spans[1]})
+        for (size_t i = 0; i + 1 < bytes.size(); i += 2)
+          values.push_back(std::bit_cast<float>((uint32_t(bytes[i]) | uint32_t(bytes[i + 1]) << 8) << 16));
+    }
+    return values;
+  };
+  for (const uint32_t rows : {128U, 300U, 1100U, 1536U}) {
+    const std::vector<uint32_t> prompt = novel(rows, harness.vocabulary(), rows);
+    const uint64_t before = split->served().commands;
+    const std::vector<float> gpuLogits = harness.promptLogits(*gpu, prompt, false), gpuKv1 = kv(rows, 1),
+                             gpuKv2 = kv(rows, 2);
+    const std::vector<float> aneLogits = harness.promptLogits(*ane, prompt, false), aneKv1 = kv(rows, 1),
+                             aneKv2 = kv(rows, 2);
+    const double kvError = compare(std::to_string(rows) + " rows layer 1 K/V", gpuKv1, aneKv1, kAneKvError);
+    if (kvError == 0.0) fail(std::to_string(rows) + " rows: K/V the GPU alone's bits, so no dense FFN ran on the ANE");
+    compare(std::to_string(rows) + " rows layer 2 K/V", gpuKv2, aneKv2, 0.0);
+    compare(std::to_string(rows) + " rows logits", gpuLogits, aneLogits, 0.0);
+    if (split->served().commands == before) fail(std::to_string(rows) + " rows: the Neural Engine ran no command");
+    if (split->retired()) fail(std::to_string(rows) + " rows: the split stopped: " + split->reason());
+  }
+  // Below the least rows, and a one-row chunk: the GPU alone, bit for bit.
+  split->setRows({512, 0});
+  const uint64_t before = split->served().commands;
+  const std::vector<uint32_t> prompt = novel(300, harness.vocabulary(), 7);
+  for (const bool twoChunks : {false, true})
+    if (harness.promptLogits(*gpu, prompt, twoChunks) != harness.promptLogits(*ane, prompt, twoChunks))
+      fail(std::string("300 rows below the least 512") + (twoChunks ? ", in two chunks" : "") +
+           ": not the GPU alone's bits");
+  if (split->served().commands != before) fail("the Neural Engine ran a chunk below its least rows");
+  std::printf("gemma4-decode ane: %llu commands, %llu evaluations on the Neural Engine\n",
+              static_cast<unsigned long long>(split->served().commands),
+              static_cast<unsigned long long>(split->served().evaluations));
+  return failures;
+}
+
 int main(int argc, char **argv) {
   @autoreleasepool {
     try {
       const std::string_view only = argc == 3 ? argv[2] : "";
-      if (argc != 2 && only != "mtp" && only != "keep" && only != "rows" && only != "experts" && only != "digest") {
-        std::cerr << "usage: gemma4-decode METALLIB [mtp|keep|rows|experts|digest]\n";
+      if (argc != 2 && only != "mtp" && only != "keep" && only != "rows" && only != "experts" && only != "digest" &&
+          only != "ane") {
+        std::cerr << "usage: gemma4-decode METALLIB [mtp|keep|rows|experts|digest|ane]\n";
         return 2;
+      }
+      // The Neural Engine's dense FFN runs only when asked: the full run stays on the GPU.
+      if (only == "ane") {
+        const int ane = runAneDense(argv[1]);
+        std::printf("gemma4-decode ane dense FFN: %d failures\n", ane);
+        return ane ? 1 : 0;
       }
       if (only == "digest") {
         Harness harness(argv[1]);

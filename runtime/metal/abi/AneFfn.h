@@ -54,7 +54,10 @@ struct AneFfnPackParams {
 // [input, input + width), where groups is its input count / 32 (an image
 // tensor of GGUF_FMT_* format), into rows of stride bytes and their scales
 // scale_stride halves apart; the ANE's channels, gate's and up's rows or
-// down's inputs, in descending units (ane_ffn_descending).
+// down's inputs, in descending units (ane_ffn_descending). A limit other
+// than 0 is the projection's intermediate channels, past which the ANE's
+// channels, padded to whole units, read zeros: gate's and up's rows (the
+// _inputs kernels), down's inputs (the _intermediate kernels).
 struct AneFfnWeightParams {
   uint32_t groups;
   uint32_t row;
@@ -64,18 +67,21 @@ struct AneFfnWeightParams {
   uint32_t scale_stride;
   uint32_t format;
   uint32_t rows;
+  uint32_t limit;
 };
 
 // output[t][c] += partial[c][t] * partial[hidden][t] * token_scale[t], in
 // fp32, for rows t < rows, setting a status word if one of those values is
-// not finite; stride halves per channel of the partial.
+// not finite; stride halves per channel of the partial. With assign, the
+// output is that product alone (the ANE takes the whole FFN).
 struct AneFfnJoinParams {
   uint32_t hidden;
   uint32_t stride;
   uint32_t rows;
+  uint32_t assign;
 };
 
 static_assert(sizeof(AneFfnRotateParams) == 4, "ANE FFN rotate parameters are 4 bytes");
 static_assert(sizeof(AneFfnPackParams) == 12, "ANE FFN pack parameters are 12 bytes");
-static_assert(sizeof(AneFfnWeightParams) == 32, "ANE FFN weight parameters are 32 bytes");
-static_assert(sizeof(AneFfnJoinParams) == 12, "ANE FFN join parameters are 12 bytes");
+static_assert(sizeof(AneFfnWeightParams) == 36, "ANE FFN weight parameters are 36 bytes");
+static_assert(sizeof(AneFfnJoinParams) == 16, "ANE FFN join parameters are 16 bytes");

@@ -763,9 +763,10 @@ protected:
       // The last step's split FFN joins once the first step's next mixer is
       // encoded, so that the Neural Engine runs it beside that mixer
       // (AneFfn); here where no other step's mixer comes next, or where the
-      // layer's output rows are read before it.
-      if (auto *split = steps.front().aneFfn;
-          split && (steps.size() == 1 || index + 1 == range.end || geometry_.captureSlot(index)))
+      // layer's output rows are read before it. A dense FFN beside the experts (Gemma 4's) joins after them
+      // (addPrefillExperts), so that the Neural Engine runs it beside the experts.
+      if (auto *split = steps.front().aneFfn; split && !geometry_.parallelDenseFfn &&
+                                              (steps.size() == 1 || index + 1 == range.end || geometry_.captureSlot(index)))
         split->join(steps.front().graph);
       if (steps.front().attentionLayer != attentionLayer)
         steps.front().spilled.layerEnd(steps.front().graph, attentionLayer);

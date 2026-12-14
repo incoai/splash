@@ -249,6 +249,29 @@ ServedExperts takeServedExperts(int &argc, char **argv) {
   argc = kept;
   return served;
 }
+// serve-native's --ane-dense-ffn ROWS, taken out of argv as
+// takeServedExperts takes its options: a GELU dense FFN beside the experts
+// (Gemma 4's) whole on the Neural Engine in prefill chunks of ROWS or more,
+// 128 to the prefill budget (engine::AneFfnSetting::wholeRows); 0: off.
+uint32_t takeAneDenseFfn(int &argc, char **argv) {
+  uint32_t rows = 0;
+  int kept = 0;
+  for (int index = 0; index < argc; ++index) {
+    if (std::string_view(argv[index]) != "--ane-dense-ffn") {
+      argv[kept++] = argv[index];
+      continue;
+    }
+    const std::string_view value = index + 1 < argc ? argv[++index] : "";
+    if (const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), rows);
+        error != std::errc() || end != value.data() + value.size() || rows < ops::AneFfn::kLeastWholeRows ||
+        rows > ops::AneFfn::kMaximumRows)
+      throw engine::UsageError("--ane-dense-ffn requires rows in [" + std::to_string(ops::AneFfn::kLeastWholeRows) +
+                               ", " + std::to_string(ops::AneFfn::kMaximumRows) + "]");
+  }
+  argc = kept;
+  return rows;
+}
+
 // `model` served with `served`'s routing, whose start logs a MoE target's
 // experts a token and their weights' scale (model::routedExpertsLine).
 model::ModelDescriptor serveExperts(const model::ModelDescriptor &model, ServedExperts served) {
@@ -377,6 +400,7 @@ int serveNative(int argc, char **argv) {
   std::unique_ptr<engine::ServingRuntime> runtime;
   try {
     const ServedExperts experts = takeServedExperts(argc, argv);
+    const uint32_t aneDenseRows = takeAneDenseFfn(argc, argv);
     engine::NativeArguments arguments = engine::parseNativeArguments(argc, argv);
     arguments.model = serveExperts(arguments.model, experts);
     pressureMonitor.emplace(transport.controlNotifier());
@@ -386,6 +410,7 @@ int serveNative(int argc, char **argv) {
       if (transport.shutdownRequested())
         return static_cast<int>(engine::NativeProcessExit::CleanEof);
       engine::RuntimeBootstrapConfig config = bootstrapConfig(arguments);
+      config.resources.aneFfn.wholeRows = aneDenseRows;
       config.resources.memoryPressure = [&] { return pressureMonitor->pressure(); };
       config.resources.cancelled = [&] { return transport.shutdownRequested(); };
       if (arguments.preventIdleSleep)
