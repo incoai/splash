@@ -541,7 +541,7 @@ template <uint QueryHeadsPerKVHead, uint RowsPerTile, uint HeadDim, class... Gro
 inline bfloat splash_attention_combine_splits(
     device const float *partials, device const float *statistics, uint active_rows, uint written,
     ulong head_slot, uint fused_row, uint thread_index,
-    threadgroup float *weights, threadgroup float *group_values,
+    threadgroup float2 *weights, threadgroup float *group_values,
     GroupSinks... group_sinks) {
   constexpr bool Sinks = sizeof...(GroupSinks) != 0;
   constexpr uint M = RowsPerTile * QueryHeadsPerKVHead;
@@ -549,9 +549,17 @@ inline bfloat splash_attention_combine_splits(
   static_assert(D >= SPLASH_ATTENTION_MAXIMUM_SPLITS, "a thread per split");
   if (fused_row / QueryHeadsPerKVHead >= active_rows)
     return bfloat(0.0f);
+  if (written == 1 && !Sinks) {
+    const ulong base = head_slot * M + fused_row;
+    const float denom = statistics[base * 2 + 1];
+    return bfloat(denom > 0.0f ? partials[base * D + thread_index] / denom : 0.0f);
+  }
   const uint lane = thread_index % 32, sg = thread_index / 32;
-  const ulong stat = ((head_slot + thread_index) * M + fused_row) * 2;
-  const float maximum = thread_index < written ? statistics[stat] : -INFINITY;
+  const float2 stat_pair = thread_index < written
+                               ? reinterpret_cast<device const float2 *>(statistics)[(head_slot + thread_index) * M + fused_row]
+                               : float2(-INFINITY, 0.0f);
+  const float maximum = stat_pair.x;
+  const float split_sum = stat_pair.y;
   const float group_maximum = simd_max(maximum);
   if (lane == 0) group_values[sg] = group_maximum;
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -559,17 +567,16 @@ inline bfloat splash_attention_combine_splits(
   const float sink = splash_row_sink<QueryHeadsPerKVHead>(fused_row, group_sinks...);
   const float row_maximum = Sinks ? max(split_maximum, sink) : split_maximum;
   if (thread_index < written)
-    weights[thread_index] = fast::exp(maximum - row_maximum);
+    weights[thread_index] = float2(fast::exp(maximum - row_maximum), split_sum);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   float numerator = 0.0f, denominator = 0.0f;
   // Keep both accumulations in the original split order. A parallel sum of
   // the denominator changes speculative acceptance on real model prompts.
   for (uint split = 0; split < written; ++split) {
-    const float weight = weights[split];
-    const ulong stat = ((head_slot + split) * M + fused_row) * 2;
-    numerator += weight *
+    const float2 ws = weights[split];
+    numerator += ws.x *
         partials[((head_slot + split) * M + fused_row) * D + thread_index];
-    denominator += weight * statistics[stat + 1];
+    denominator += ws.x * ws.y;
   }
   if constexpr (Sinks)
     denominator += fast::exp(sink - row_maximum);
@@ -593,7 +600,7 @@ template <uint QueryHeadsPerKVHead, uint RowsPerTile, uint Parts, uint HeadDim,
           uint Window, class... GroupSinks>
 inline bfloat splash_attention_reduce_row(
     device const float *partials, device const float *statistics, SplashAttentionTile whole, uint slot_stride,
-    bool tree, uint anchor, uint fused_row, uint thread_index, threadgroup float *weights,
+    bool tree, uint anchor, uint fused_row, uint thread_index, threadgroup float2 *weights,
     threadgroup float *group_values, GroupSinks... group_sinks) {
   constexpr uint PartRows = RowsPerTile / Parts;
   constexpr uint PartM = PartRows * QueryHeadsPerKVHead;
