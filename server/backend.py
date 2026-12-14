@@ -226,6 +226,7 @@ class Job:
     retained_input: list | None = None
     # Option token ids for score-only jobs; empty means ordinary generation.
     score_tokens: tuple = ()
+    lookup_tokens: tuple = ()
     # Trailing prompt tokens of the chat template's generation prompt; zero
     # when unknown.
     generation_prompt_tokens: int = 0
@@ -1274,6 +1275,7 @@ class NativeBackend:
             constraint=constraint,
             image_spans=job.image_spans,
             score_tokens=job.score_tokens,
+            lookup_tokens=job.lookup_tokens,
             generation_prompt_tokens=job.generation_prompt_tokens,
             flags=flags,
             cache_salt=job.cache_salt,

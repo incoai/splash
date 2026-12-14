@@ -58,6 +58,15 @@ public:
   // Empty without a match.
   [[nodiscard]] std::span<const uint32_t> proposals(uint32_t count) const noexcept;
 
+  struct Proposal final {
+    std::span<const uint32_t> tokens;
+    uint32_t length;
+    bool shadow;
+  };
+  // Prefer the native history on ties. A shadow holds alternative spellings
+  // of the prompt separated by UINT32_MAX, never a token the target sees.
+  [[nodiscard]] Proposal propose(uint32_t count, const LookupIndex *shadow) const noexcept;
+
 private:
   static constexpr uint32_t kNone = UINT32_MAX;
 

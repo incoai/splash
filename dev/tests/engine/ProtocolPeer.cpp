@@ -108,6 +108,7 @@ FrameType write(Writer &out, const RequestFrame &request) {
   out.u32(thinking.alsoEnds);
   out.u32(request.headTokens);
   out.u32(static_cast<uint32_t>(thinking.start.size()));
+  out.u32(static_cast<uint32_t>(request.lookupTokens.size()));
   out.words(request.promptTokens);
   for (const ImageSpan &span : request.imageSpans) {
     out.u32(span.offset);
@@ -122,6 +123,7 @@ FrameType write(Writer &out, const RequestFrame &request) {
   out.words(request.scoreTokens);
   out.words(thinking.end);
   out.words(thinking.start);
+  out.words(request.lookupTokens);
   return FrameType::Request;
 }
 

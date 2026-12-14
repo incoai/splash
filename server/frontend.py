@@ -212,6 +212,7 @@ class Frontend:
         default_thinking_token_budget=None,
         sampling_defaults=None,
         strict_thinking="off",
+        verify_rows="auto",
     ):
         # What the engine serves, from its Ready (backend.runtime.capabilities):
         # the context follows the latest engine (max_context); its lanes are
@@ -273,6 +274,7 @@ class Frontend:
         if strict_thinking not in STRICT_THINKING_MODES:
             raise ValueError("invalid strict_thinking")
         self.strict_thinking = strict_thinking
+        self.adaptive_verification = verify_rows == "auto"
         # The served family's published sampling, by field: what a request
         # gets for each of these it leaves out. Each is a value a request may
         # send, so a request that leaves it out is never refused for it.
@@ -1066,6 +1068,16 @@ class Frontend:
             ),
             image_source_bytes=sum(map(len, rendered.image_urls)),
             tools_signature=tools_signature,
+            lookup_tokens=(
+                self.prompt_tokenizer.lookup_tokens(
+                    rendered.text, wire.MAX_LOOKUP_WORDS
+                )
+                if self.adaptive_verification
+                and not constrained
+                and not image_spans
+                and max_new > 1
+                else ()
+            ),
             generation_prompt_tokens=rendered.generation_prompt_tokens,
             head_tokens=rendered.head_tokens,
             requested_max_new_tokens=requested,

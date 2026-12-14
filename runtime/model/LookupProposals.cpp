@@ -37,6 +37,34 @@ std::span<const uint32_t> LookupIndex::proposals(uint32_t count) const noexcept 
   return std::span(tokens_).subspan(begin, std::min<size_t>(count, tokens_.size() - begin));
 }
 
+LookupIndex::Proposal LookupIndex::propose(uint32_t count, const LookupIndex *shadow) const noexcept {
+  const Proposal raw{proposals(count), match_.length, false};
+  if (!shadow || !count || raw.length == kLongestMatch)
+    return raw;
+
+  // Walk at most 64 tokens through the other automaton. Each suffix link
+  // drops at least one token, so the work does not grow with the prompt.
+  uint32_t state = 0, length = 0;
+  for (uint32_t token : tokens().last(std::min<size_t>(tokens_.size(), kLongestMatch))) {
+    uint32_t edge = shadow->find(state, token);
+    while (state && edge == kNone) {
+      state = shadow->states_[state].link;
+      length = shadow->states_[state].length;
+      edge = shadow->find(state, token);
+    }
+    if (edge != kNone) {
+      state = shadow->edges_[edge].to;
+      ++length;
+    }
+  }
+  if (length < kMinimumMatch || length <= raw.length)
+    return raw;
+  const auto rest = shadow->tokens().subspan(shadow->states_[state].recent + 1);
+  const auto tail = rest.first(std::min<size_t>(count, rest.size()));
+  const auto chain = tail.first(std::ranges::find(tail, kNone) - tail.begin());
+  return chain.empty() ? raw : Proposal{chain, length, true};
+}
+
 uint32_t LookupIndex::find(uint32_t state, uint32_t token) const noexcept {
   const uint64_t mask = slots_.size() - 1;
   for (uint64_t slot = slotHash(state, token) & mask;; slot = (slot + 1) & mask) {

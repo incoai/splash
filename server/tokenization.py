@@ -275,6 +275,29 @@ class PromptTokenizer:
             tokens.extend(following.ids)
         return tokens
 
+    def lookup_tokens(self, text, limit):
+        """Code copied into a JSON string or a patch has different tokens
+        at every line break. Encode its alternative spellings as plain text
+        only. Bound both the extra tokenization and the request's index."""
+        # An indented line is the cue. A 4096-character tail keeps the
+        # work independent of the length of an agent's conversation.
+        tail = text[-4096:]
+        if not self.added or not re.search(r"\n(?:  |\t)", tail):
+            return ()
+        tail = tokenizable(tail)
+        views = [json.dumps(tail, ensure_ascii=False)[1:-1]]
+        for prefix in (" ", "-", "+"):
+            views.append("\n" + prefix + tail.replace("\n", "\n" + prefix))
+        words = []
+        per_view = (limit + 1) // len(views) - 1
+        if per_view < 1:
+            return ()
+        for encoded in self._plain.encode_batch(views, add_special_tokens=False):
+            if words:
+                words.append(0xFFFFFFFF)
+            words.extend(encoded.ids[-per_view:])
+        return tuple(words)
+
     def encode(self, text, salt=0):
         """The tokens of the rendered prompt `text` (tokens), reusing a
         cached prompt of its request's cache salt `salt`, zero for none."""

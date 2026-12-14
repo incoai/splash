@@ -92,6 +92,7 @@ struct EngineRequest final {
   // generated, and the raw final-position logits at these ids are returned in
   // the completion callback. maxNewTokens must be zero.
   std::vector<uint32_t> scoreTokens{};
+  std::vector<uint32_t> lookupTokens{};
   // RequestFlag bits.
   uint32_t flags = 0;
   // Set only for a request whose thinking a budget caps.
@@ -101,7 +102,7 @@ struct EngineRequest final {
   [[nodiscard]] ModelRequest modelView() const noexcept {
     return {id,           prompt,   images,     imagePixels,
             maxNewTokens, sampling, constraint, scoreTokens,
-            flags,        thinkingBudget ? &*thinkingBudget : nullptr};
+            flags,        thinkingBudget ? &*thinkingBudget : nullptr, 0, lookupTokens};
   }
 };
 

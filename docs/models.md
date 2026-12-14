@@ -1111,8 +1111,19 @@ depth and whether the draft's candidates there hold it
 unconstrained cycle's outcome under `--verify-rows auto`, greedy and sampled
 lanes apart: a sampled lane accepts a copied token only as often as it draws
 it); a lookup token that is
-a draft row's joins that row. A
-constrained lane whose grammar forces the tokens after its anchor proposes
+a draft row's joins that row.
+
+With `--verify-rows auto`, unconstrained text chats can also copy code into
+JSON strings and unified diffs. When the last 4,096 characters of the rendered
+prompt contain an indented line, the server tokenizes that tail with JSON
+escaping and with the three diff line prefixes. The four views share a budget
+of 8,192 words including separators. A second request-local suffix automaton
+proposes a continuation only on a longer match than the original history.
+The target verifies the proposed tokens as usual. These views have separate
+acceptance counts and never enter the prompt, KV cache or context length.
+Fixed verification (`--verify-rows all`) skips them.
+
+A constrained lane whose grammar forces the tokens after its anchor proposes
 those instead, each estimated at 1: the server finds, with a cycle's masks,
 the tokens the grammar forces after each row's path, and the next cycle takes
 those of the path the lane retained where its anchor begins them (on 15

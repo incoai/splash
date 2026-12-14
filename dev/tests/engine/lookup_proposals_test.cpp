@@ -450,10 +450,57 @@ void outcomesOfCycles() {
           "verify rows past the tree were accepted");
 }
 
+void shadowProposals() {
+  LookupIndex shadow, history;
+  shadow.append(std::array{2U, 3U, 4U, 5U, 6U, UINT32_MAX, 8U, 9U, 10U, 11U});
+  history.append(std::array{1U, 3U, 4U, 5U, 7U, 2U, 3U, 4U, 5U});
+  const auto alternative = history.propose(8, &shadow);
+  require(alternative.shadow && alternative.length == 4 &&
+              std::ranges::equal(alternative.tokens, std::array{6U}),
+          "longer shadow did not stop at its separator");
+  const auto ordinary = history.propose(8, nullptr);
+  require(!ordinary.shadow && !ordinary.tokens.empty() && ordinary.tokens.front() == 7,
+          "lookup modified the ordinary history");
+  history.append(std::array{2U, 3U, 4U, 5U});
+  require(!history.propose(8, &shadow).shadow, "a tied shadow displaced an ordinary match");
+  history.append(std::array{8U, 9U, 10U});
+  require(std::ranges::equal(history.propose(1, &shadow).tokens, std::array{11U}), "second view was not searched");
+  history.append(std::array{11U});
+  require(!history.propose(8, &shadow).shadow, "end of shadow supplied a continuation");
+  require(!history.propose(0, &shadow).shadow, "empty budget proposed a token");
+
+  std::mt19937 random(42);
+  for (uint32_t test = 0; test < 250; ++test) {
+    LookupIndex view, query;
+    std::vector<uint32_t> source(160), suffix(100);
+    for (auto &token : source) token = random() % 5;
+    for (auto &token : suffix) token = random() % 5;
+    const uint32_t copied = random() % 90;
+    std::copy_n(source.begin(), copied, suffix.end() - copied);
+    view.append(source);
+    query.append(suffix);
+    auto joined = source;
+    joined.push_back(UINT32_MAX);
+    joined.insert(joined.end(), suffix.begin(), suffix.end());
+    const Match expected = searched(joined);
+    const auto result = query.propose(7, &view);
+    const bool use = expected.length && expected.end + 1 < source.size();
+    require(result.shadow == use, "shadow choice disagrees with direct search");
+    if (use) {
+      const auto tail = std::span(source).subspan(expected.end + 1);
+      require(result.length == expected.length && std::ranges::equal(result.tokens, tail.first(std::min<size_t>(7, tail.size()))),
+              "shadow continuation disagrees with direct search");
+    } else {
+      require(std::ranges::equal(result.tokens, query.proposals(7)), "shadow changed an ordinary continuation");
+    }
+  }
+}
+
 int main(int argc, char **argv) {
   try {
     if (argc != 2)
       throw std::runtime_error("usage: lookup-proposals FIXTURE");
+    shadowProposals();
     searchedSequences();
     longestThenMostRecent();
     countedUpToTheLongest();
