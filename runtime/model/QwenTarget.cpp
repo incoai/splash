@@ -356,7 +356,7 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
       ops::AttentionBlocks command = blocks.front();
       command.list = 0;
       const ops::AttentionBlocks located =
-          step.spilled.verify(step.graph, layer, command, step.attention->sequences().front().tiles());
+          step.spilled.verify(step.graph, layer, command, step.attention->sequences().front().lists());
       for (size_t index = 0; index < blocks.size(); ++index) {
         attended[index] = located;
         attended[index].list = blocks[index].list;

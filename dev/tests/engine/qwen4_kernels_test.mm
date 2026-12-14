@@ -2271,7 +2271,7 @@ void qsaScratchCoversWindow(MetalBackend &backend) {
       for (uint32_t lane = 0, list = 0; lane < firsts.size(); ++lane) {
         blocks.push_back({lane * rows, rows});
         sequences.push_back({lane, rows, firsts[lane], list});
-        list += splash::kv::attentionTiles(rows);
+        list += splash::kv::attentionLists(rows);
       }
       CommandGraph graph;
       try {

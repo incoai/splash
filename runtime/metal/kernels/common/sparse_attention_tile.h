@@ -165,8 +165,7 @@ inline void splash_sparse_gather(
 // One softmax lane of a step: eight consecutive tokens (two blocks) of one
 // fused row, whose key-scaled scores become value-scaled bf16 probabilities
 // as in splash_attention_page_softmax. A token counts when the row's
-// bit of its block's entry (its row of the tile, first_row past the part's
-// first) is set and it is not past the row's causal end,
+// bit of its block's entry (its row of the part) is set and it is not past the row's causal end,
 // nor, for a tree's row (SplashAttentionTree), a row of its block off its
 // path or, through a list, one its row mask (`attended`, the indexer's of
 // the tile's rows) leaves out; rows past the tile's active ones mirror the
@@ -177,7 +176,7 @@ inline void splash_sparse_softmax_lane(
     threadgroup float *row_max, threadgroup float *row_sum,
     threadgroup float *previous_scale, threadgroup atomic_uint *rescale,
     threadgroup const float *key_scales, threadgroup const float *value_scales,
-    threadgroup const uint *entries, uint first_position, uint first_row, uint active_rows,
+    threadgroup const uint *entries, uint first_position, uint active_rows,
     SplashAttentionTree tree, device const uint *attended, uint lane_index) {
   constexpr uint TokensPerLane = 8;
   constexpr uint LanesPerRow = Tokens / TokensPerLane;
@@ -196,7 +195,7 @@ inline void splash_sparse_softmax_lane(
 #pragma unroll
   for (uint slot = 0; slot < 2; ++slot) {
     const uint entry = entries[column / SplashSparseBlockTokens + slot];
-    if (entry == SplashSparseNoEntry || !((entry >> (first_row + row)) & 1u))
+    if (entry == SplashSparseNoEntry || !((entry >> row) & 1u))
       continue;
     const uint first = (entry >> SPLASH_ATTENTION_BLOCK_ROW_BITS) * SplashSparseBlockTokens;
 #pragma unroll
@@ -255,7 +254,7 @@ inline void splash_sparse_softmax_lane(
 // `count` entries), or with a null list over its history's blocks, writing
 // its rows of the split's partials and statistics as the page loop does: the
 // part's RowsPerTile rows, first_row of the tile's SPLASH_ATTENTION_TILE_ROWS
-// on, whose bits of the entries they read, at first_position on, a tree's
+// on, its list's rows, at first_position on, a tree's
 // (`tree`) each masked to its path's rows of its block and,
 // through a list, to those of them its row mask holds (`attended`, a word
 // per row of the tile, null without a list); queries are its fused rows
@@ -398,7 +397,7 @@ inline void splash_sparse_attention_tile(
       splash_sparse_softmax_lane<QueryHeadsPerKVHead, N, HeadDim, Quantized>(
           scratch.scores, scratch.probabilities, scratch.row_max, scratch.row_sum,
           scratch.previous_scale, &scratch.rescale, scratch.key_scales,
-          scratch.value_scales, scratch.entries, first_position, first_row, active_rows, tree, attended, lane);
+          scratch.value_scales, scratch.entries, first_position, active_rows, tree, attended, lane);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const bool has_next = step + Blocks < end;
     if (has_next)
