@@ -399,6 +399,47 @@ void greedyAndSampledLanesCountApart() {
 // (23 after 5), in the order the selector took them. The draft's candidates:
 // 10 its likeliest at position 0, 21 another of its candidates at 1, 22
 // none of them at 2, 23 another at 3.
+void followsIsolatedEdits() {
+  std::vector<uint32_t> source(80);
+  for (uint32_t i = 0; i < source.size(); ++i)
+    source[i] = 100 + i;
+  source[24] = source[16];
+  const auto original = std::span<const uint32_t>(source);
+  LookupIndex index;
+  splash::model::LookupEdits edits;
+  std::array<uint32_t, 8> next{};
+  require(!edits.propose(index, 80, next), "an empty index proposed an edit");
+  index.append(original);
+  index.append(original.first(16));
+  require(!edits.propose(index, 80, next), "an exact copy displaced exact lookup");
+  const uint32_t replacement = 900;
+  index.append({&replacement, 1});
+  require(!index.match().length && edits.propose(index, 80, next) && std::ranges::equal(next, original.subspan(17, 8)),
+          "an isolated edit lost its continuation or replaced a token too early");
+  index.append(original.subspan(17, 4));
+  require(!edits.propose(index, 28, next), "an edited proposal crossed the prompt boundary");
+  const auto before = index.match();
+  require(edits.propose(index, 80, next) && next[3] == replacement && next[4] == source[25],
+          "a repeated edit did not predict the replacement");
+  require(index.match() == before && std::ranges::equal(index.proposals(8), original.subspan(21, 8)),
+          "a speculative edit changed exact lookup");
+  std::array<uint32_t, 2> unrelated{801, 802};
+  index.append(unrelated);
+  require(!edits.propose(index, 80, next), "a divergent continuation kept copying");
+  index.append(original.subspan(43, 22));
+  require(!edits.propose(index, 80, next), "a new exact copy kept the old source");
+  index.append({&replacement, 1});
+  require(edits.propose(index, 80, next) && std::ranges::equal(next, original.subspan(66, 8)),
+          "a new copy did not regain its source");
+
+  LookupIndex shortPeriod;
+  shortPeriod.append(original.first(16));
+  shortPeriod.append(original.first(16));
+  require(!edits.propose(shortPeriod, 16, next), "a short period established an edit");
+  shortPeriod.append({&replacement, 1});
+  require(!edits.propose(shortPeriod, 16, next), "a short period predicted a replacement");
+}
+
 void outcomesOfCycles() {
   using splash::model::lookupAgreement;
   using splash::model::lookupOutcome;
@@ -463,6 +504,7 @@ int main(int argc, char **argv) {
     priorTable();
     learnsFromOutcomes();
     greedyAndSampledLanesCountApart();
+    followsIsolatedEdits();
     outcomesOfCycles();
   } catch (const std::exception &error) {
     std::cerr << "lookup_proposals_test: FAIL: " << error.what() << '\n';

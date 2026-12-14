@@ -453,6 +453,8 @@ struct Runtime::Impl {
     // its first cycle's encode spent while every lane waited). A suspension
     // drops it with the lane, and a resume's replay builds it again.
     LookupIndex lookup;
+    LookupEdits lookupEdits;
+    bool editedLookup = false;
     // The lookup chain its current cycle verifies beside its draft's tree:
     // the match's length and the chain's tokens, none without.
     uint32_t lookupLength = 0;
@@ -3070,10 +3072,16 @@ struct Runtime::Impl {
     const LookupIndex &index = entry.lookup;
     if (index.tokens().size() != entry.tokens.size() + 1 || index.tokens().back() != *entry.pendingToken)
       throw std::logic_error("a lookup index does not hold its request's tokens");
-    const std::span<const uint32_t> chain = index.proposals(std::min(depth, SPLASH_TREE_CHAIN_TOKENS));
+    const uint32_t count = std::min(depth, SPLASH_TREE_CHAIN_TOKENS);
+    std::array<uint32_t, SPLASH_TREE_CHAIN_TOKENS> scratch;
+    auto edits = std::span(scratch).first(count);
+    entry.editedLookup = entry.lookupEdits.propose(index, entry.promptTokens, edits);
+    const std::span<const uint32_t> chain = entry.editedLookup ? edits : index.proposals(count);
     if (chain.empty())
       return {};
-    const uint32_t length = index.match().length;
+    // Price a bridged proposal like a short run. Keep its outcomes apart
+    // from the exact matches that teach these rates.
+    const uint32_t length = entry.editedLookup ? LookupEdits::kMinimumRun : index.match().length;
     const bool samples = samplingEnabled(entry);
     auto *tokens = contents<uint32_t>(decodeArena->get(lane, DecodeTensor::ChainTokens), "chain tokens");
     auto *rates = contents<float>(decodeArena->get(lane, DecodeTensor::ChainRates), "chain rates");
@@ -3537,7 +3545,7 @@ struct Runtime::Impl {
     for (uint32_t lane = 0; lane < items.size() && commits && verifyBudget && !forcedStep; ++lane) {
       const DecodeLaneResult &laneResult = lanes[lane];
       Request &entry = *laneResult.request;
-      if (entry.lookupChain.empty() || entry.constraint == ConstraintMode::TokenMask)
+      if (entry.lookupChain.empty() || entry.editedLookup || entry.constraint == ConstraintMode::TokenMask)
         continue;
       const uint32_t size =
           std::min(*contents<uint32_t>(decodeArena->get(lane, DecodeTensor::DraftTreeSizes), "draft tree size"),
@@ -3971,6 +3979,7 @@ void Runtime::suspend(uint64_t requestId) {
   // 128K-token prompt, which a resume's replay indexes again
   // (Request::lookup).
   entry.lookup = LookupIndex();
+  entry.lookupEdits = {};
   entry.replayingGeneration |= entry.promptComplete;
   entry.promptComplete = false;
   entry.resident = false;
@@ -4899,6 +4908,7 @@ void Runtime::prepareWarmupDecode(uint64_t requestId, uint32_t anchor) {
   // In its lookup index too, the forced anchor replaces the one its prompt
   // selected.
   entry.lookup = LookupIndex();
+  entry.lookupEdits = {};
   entry.lookup.append(entry.tokens);
   entry.lookup.append({&anchor, 1});
 }

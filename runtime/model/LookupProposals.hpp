@@ -100,6 +100,18 @@ private:
   Match match_;
 };
 
+// Follow a previously exact source through sparse single-token edits. The
+// source distance belongs to this request and is dropped with its index.
+// A successful proposal fills the scratch span without changing the match.
+class LookupEdits final {
+public:
+  static constexpr uint32_t kMinimumRun = 12;
+  [[nodiscard]] bool propose(const LookupIndex &index, uint32_t prompt, std::span<uint32_t> scratch) noexcept;
+
+private:
+  uint32_t distance_ = 0;
+};
+
 // How a lookup token compares with the draft's candidates at its depth (the
 // selector's most likely tokens at that proposal position).
 enum class LookupAgreement : uint8_t {
