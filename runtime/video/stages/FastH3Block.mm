@@ -91,4 +91,48 @@ void Dit::encodeVsaBlock(int block, const BlockBinding &bind, Encoder &e) const 
                      ab ? lora(ab->fc2) : none);
 }
 
+// A dense FastH3 block (pika-6) on the original bf16 weights: norm1 -> bf16 q / k / v GEMM with the QKFIX epilogue
+// (split dims of the QKFIX blocks; none elsewhere, with zero QS / KS) -> the QKFIX dense attention -> out on the bf16
+// attention output (dense: no gate, as dit_producer_vsa's mode 2 reads O alone) -> norm2 -> fc1 + SwiGLU -> fc2 on
+// the bf16 h. The LoRA reads the unrotated A (Adapter::loadPlain). Slab use as the QKFIX dense block's: the bf16 x in
+// QkFixInput (LinearIn, dead once the GEMM read it), O in AttentionOutQkFix (LinearIn), h in Hidden (QkHidden, whose
+// fp16 Q / K the attention has read by then).
+void Dit::encode16Block(int block, const model::OriginalStream::Slot &slot, Encoder &e) const {
+  if (!vsa_ || !vsa_->spec().dense)
+    throw std::logic_error("steps on the original weights run FastH3 dense blocks (pika-6) only");
+  const model::DitBlockWeights &w = weights_->block(block);
+  const bool qkfix = weights_->qkfixBlocks().count(block) != 0;
+  const ops::VsaTable &t = *vsa_;
+  const int32_t M = layout_.rows();
+  const BufferView x = plan_.view(Tensor::Residual), tags = plan_.view(Tensor::Tags);
+  const BufferView rope = plan_.view(Tensor::Rope);
+  const size_t adaBlockBytes = size_t(layout_.adaModalities()) * H3_ADA_ROWS * D * 2;
+  const BufferView ada = plan_.view(Tensor::AdaBlocks) + size_t(block) * adaBlockBytes;
+  const BufferView x16 = plan_.view(Tensor::QkFixInput), attentionOut = plan_.view(Tensor::AttentionOutQkFix);
+  const BufferView hidden = plan_.view(Tensor::Hidden);
+  const ops::AttentionBuffers attention = attentionBuffers();
+  ops::QkvTargets qkv = qkvTargets();
+  qkv.rawRows = 0;
+  const ops::QkFixTargets targets = qkfix ? ops::QkFixTargets{qkv, plan_.view(Tensor::QkFixQueryExact),
+                                                              plan_.view(Tensor::QkFixKeyExact)}
+                                          : ops::QkFixTargets{qkv, zeroQs_, zeroKs_};
+  const BufferView split = qkfix ? weights_->qkfix(block).splitDims : BufferView(noSplit_);
+  const ops::VsaBuffers v = vsaBuffers();
+  const model::AdapterBlock *ab = adapterBlock(block);
+  const ops::LoraBinding none;
+  const device::Profile &pr = *profile_;
+
+  ops::norm16(e, x, M, w.norm1, ada, AdaRow::Shift1, AdaRow::Scale1, tags, x16);
+  ops::qkv16(e, pr, x16, M, slot.tensor[model::OriginalStream::Qkv], 3, split, w.qNorm, w.kNorm, rope, targets, {}, 0,
+             ab ? lora(ab->qkv, &ab->qkvPlainAll) : none);
+  ops::vsaAttention(e, pr, t, attention, targets.qExact, targets.kExact, v, attentionOut);
+  ops::gatedResidual16(e, pr, attentionOut, M, C, slot.tensor[model::OriginalStream::Out], x, tags, ada,
+                       AdaRow::Gate1, ab ? lora(ab->out, &ab->outPlain) : none);
+  ops::norm16(e, x, M, w.norm2, ada, AdaRow::Shift2, AdaRow::Scale2, tags, x16);
+  ops::fc1SwiGlu16(e, pr, x16, M, slot.tensor[model::OriginalStream::Fc1], hidden,
+                   ab ? lora(ab->fc1, &ab->fc1Plain) : none);
+  ops::gatedResidual16(e, pr, hidden, M, F, slot.tensor[model::OriginalStream::Fc2], x, tags, ada, AdaRow::Gate2,
+                       ab ? lora(ab->fc2, &ab->fc2Plain) : none);
+}
+
 } // namespace splash::video

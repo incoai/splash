@@ -4,6 +4,7 @@
 #include "video/model/DitWeights.hpp"
 
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 
 namespace splash::video::model {
@@ -101,6 +102,57 @@ std::unique_ptr<Adapter> Adapter::load(metal::MetalBackend &backend, const Adapt
     if (qkfixBlocks.count(i)) b.qkvPlain = resident(p + "qkv.a_plain", {3 * r, D});
   }
   return out;
+}
+
+namespace {
+
+// F32 -> bf16 bits, round to nearest even (torch's .to(torch.bfloat16)); NaN kept quiet.
+uint16_t bfloat16Bits(float value) {
+  uint32_t bits;
+  std::memcpy(&bits, &value, 4);
+  if ((bits & 0x7FFFFFFFu) > 0x7F800000u) return static_cast<uint16_t>((bits >> 16) | 0x40);
+  bits += 0x7FFFu + ((bits >> 16) & 1u);
+  return static_cast<uint16_t>(bits >> 16);
+}
+
+} // namespace
+
+void Adapter::loadPlain(metal::MetalBackend &backend, const std::filesystem::path &vendorFile) {
+  const SafetensorsCheckpoint checkpoint(vendorFile.parent_path());
+  const int64_t r = rank_;
+  std::vector<float> values;
+  auto plain = [&](const std::vector<std::string> &names, int64_t K) {
+    metal::MetalBuffer buffer = allocate(backend, uint64_t(names.size()) * r * K * 2, "lora A plain");
+    auto *out = static_cast<uint16_t *>(buffer.contents());
+    for (size_t s = 0; s < names.size(); ++s) {
+      const SourceTensor &source = tensor(checkpoint, names[s], "F32", {r, K});
+      values.resize(size_t(r * K));
+      read(source, values.data());
+      for (size_t i = 0; i < values.size(); ++i) out[s * size_t(r * K) + i] = bfloat16Bits(values[i]);
+    }
+    residentBytes_ += buffer.sizeBytes();
+    return buffer;
+  };
+  for (int i = 0; i < H3_DIT_BLOCKS; ++i) {
+    AdapterBlock &b = blocks_.at(i);
+    const std::string p = "transformer_blocks." + std::to_string(i) + ".", a = ".lora_A.default.weight";
+    b.qkvPlainAll = plain({p + "attn.to_q" + a, p + "attn.to_k" + a, p + "attn.to_v" + a}, D);
+    b.outPlain = plain({p + "attn.to_out.0" + a}, C);
+    b.fc1Plain = plain({p + "ff.net.0.proj" + a}, D);
+    b.fc2Plain = plain({p + "ff.net.2" + a}, F);
+    if (b.qkvPlain && std::memcmp(b.qkvPlain.contents(), b.qkvPlainAll.contents(), size_t(3 * r * D * 2)) != 0)
+      throw std::runtime_error("the vendor LoRA's q / k / v A of block " + std::to_string(i) +
+                               " differs from the adapter's qkv.a_plain: not the same adapter");
+  }
+}
+
+void Adapter::freePlain() {
+  for (AdapterBlock &b : blocks_)
+    for (metal::MetalBuffer *buffer : {&b.qkvPlainAll, &b.outPlain, &b.fc1Plain, &b.fc2Plain})
+      if (*buffer) {
+        residentBytes_ -= buffer->sizeBytes();
+        *buffer = metal::MetalBuffer{};
+      }
 }
 
 std::vector<Adapter::RefinerBlock> Adapter::refiner(const AdapterSpec &spec, int blocks, float *scale) {

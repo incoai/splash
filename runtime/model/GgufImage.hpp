@@ -97,6 +97,15 @@ struct TensorScale {
 // window * imageRowBytes() on (a shared expert's down projection split into
 // slices of the routed experts' width, ops::MoeShape::sharedSlices). One
 // window is the whole row.
+// A decoder, when set, stands for the file: the rows' stored bytes, rowBytes a
+// row, are what decoder->read gives at byte offset + row * rowBytes + column
+// (MiniMax-H3's text encoder, its bf16 weights held in the lossless 12-bit
+// form of runtime/video/model/Bf16Planes.hpp, decoded as they are read; reads
+// start and end on 4-byte units).
+struct RowDecoder {
+  virtual ~RowDecoder() = default;
+  virtual void read(uint64_t at, std::span<uint8_t> bytes) const = 0;
+};
 struct TensorRows {
   std::string name;
   uint32_t type = 0;   // ggml type, or a loader's (metal/abi/QuantFormat.h)
@@ -114,6 +123,7 @@ struct TensorRows {
   uint64_t first = 0; // the source row of image row 0
   uint32_t windows = 1;
   uint32_t window = 0;
+  const RowDecoder *decoder = nullptr;
 
   [[nodiscard]] uint64_t imageRowBytes() const noexcept { return rowBytes / windows; }
 };

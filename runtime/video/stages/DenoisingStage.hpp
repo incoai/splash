@@ -16,6 +16,7 @@
 #include "video/model/Adapter.hpp"
 #include "video/model/DitWeights.hpp"
 #include "video/model/MemoryPlan.hpp"
+#include "video/model/OriginalWeights.hpp"
 #include "video/model/WeightStream.hpp"
 #include "video/ops/Geometry.hpp"
 #include "video/ops/LinearBranch.hpp"
@@ -78,7 +79,13 @@ public:
   // one block rather than one step. The weight stream is then mid-sequence: the Dit runs no forward after it.
   void forward(const uint16_t *adaBlocks, const uint16_t *adaFinal, const float *videoIn, const float *audioIn,
                float *videoOut, float *audioOut, ForwardStats &stats,
-               const std::function<bool()> &cancelled = {});
+               const std::function<bool()> &cancelled = {}, bool original = false);
+  // Steps on the original bf16 weights (video/model/OriginalWeights.hpp): startOriginal opens the recipe's 12-bit
+  // blocks and starts their stream for `forwards` forwards (and, with an adapter, loads its unrotated A from the
+  // recipe's adapter_source); forward(..., original = true) then runs a forward on them with the 16-bit kernels;
+  // endOriginal frees the stream and the unrotated A after the last one. FastH3 dense blocks (pika-6) only for now.
+  void startOriginal(const model::OriginalRecipe &recipe, int32_t forwards);
+  void endOriginal();
   // Blocks per forward: all 50, or the first ones only (the quick synthetic check of dev/tests runs 1).
   void setBlocks(int blocks) { blocks_ = blocks; }
   [[nodiscard]] const ops::SequenceLayout &layout() const { return layout_; }
@@ -96,6 +103,9 @@ private:
   // Encodes block `block`, its kernels in order.
   void encodeBlock(int block, const BlockBinding &weights, Encoder &e) const;
   void encodeVsaBlock(int block, const BlockBinding &weights, Encoder &e) const;  // stages/FastH3Block.mm
+  // A block on the original weights (bf16 q / k / v, out, fc1, fc2 of the original stream's slot): 16-bit kernels,
+  // its attention the QKFIX kernels' (stages/FastH3Block.mm).
+  void encode16Block(int block, const model::OriginalStream::Slot &slot, Encoder &e) const;
   [[nodiscard]] ops::VsaBuffers vsaBuffers() const;
   [[nodiscard]] ops::AttentionBuffers attentionBuffers() const;
   [[nodiscard]] ops::BranchBuffers branchBuffers() const;
@@ -124,6 +134,10 @@ private:
   std::vector<float> cond_, condAudio_;
   std::unique_ptr<model::Adapter> adapter_;
   metal::MetalBuffer loraT_;  // the LoRA down-projection's output, fp16 [rows rounded up to 64, + 64][3 x 128]
+  // Steps on the original weights: their stream, the split dims "none" (-1 x 4) of the blocks that are not QKFIX
+  // blocks, and zero QS / KS for those blocks' attention (the QKFIX blocks' own QS / KS views hold their split dims).
+  std::unique_ptr<model::OriginalStream> originalStream_;
+  metal::MetalBuffer noSplit_, zeroQs_, zeroKs_;
 };
 
 class DenoisingStage final : public PipelineStage {

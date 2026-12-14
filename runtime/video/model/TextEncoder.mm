@@ -13,6 +13,7 @@
 #include "ops/Normalization.hpp"
 #include "metal/abi/video/TextEncoderABI.h"
 #include "metal/abi/video/VisionTowerABI.h"
+#include "video/model/Bf16Planes.hpp"
 #include "video/model/VisionTowerWeights.hpp"
 #include "video/ops/VisionTower.hpp"
 #include "AwakeClock.hpp"
@@ -62,14 +63,19 @@ double number(NSDictionary *object, NSString *key) {
 }
 
 // The checkpoint's config.json must describe Qwen3-VL-32B's language model,
-// quantized as the images read it.
-void requireConfiguration(const std::filesystem::path &path) {
+// quantized as the images read it, or (planes12) its bf16 weights in the
+// lossless 12-bit form ("splash_storage": "bf16-planes12", no quantization).
+// Returns whether it is the latter.
+bool requireConfiguration(const std::filesystem::path &path) {
   @autoreleasepool {
     NSData *data = [NSData dataWithContentsOfFile:@(path.c_str())];
     NSDictionary *config = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
     NSDictionary *text = [config isKindOfClass:[NSDictionary class]] ? config[@"text_config"] : nil;
     NSDictionary *quantization = [config isKindOfClass:[NSDictionary class]] ? config[@"quantization"] : nil;
-    if (![text isKindOfClass:[NSDictionary class]] || ![quantization isKindOfClass:[NSDictionary class]])
+    const bool planes12 = [config isKindOfClass:[NSDictionary class]] &&
+                          [config[@"splash_storage"] isEqual:@"bf16-planes12"];
+    if (![text isKindOfClass:[NSDictionary class]] ||
+        (!planes12 && ![quantization isKindOfClass:[NSDictionary class]]))
       throw std::invalid_argument("text encoder config " + path.string() +
                                   " holds no text_config and quantization");
     const std::pair<NSString *, double> text_fields[] = {
@@ -85,10 +91,78 @@ void requireConfiguration(const std::filesystem::path &path) {
     // The default width and group; a module the config names apart (MLX's
     // mixed recipes) may differ, and affineRows reads each module's from its
     // tensors' shapes.
-    if (!affineFormat(static_cast<uint32_t>(number(quantization, @"bits")),
-                      static_cast<uint32_t>(number(quantization, @"group_size"))))
+    if (!planes12 && !affineFormat(static_cast<uint32_t>(number(quantization, @"bits")),
+                                   static_cast<uint32_t>(number(quantization, @"group_size"))))
       throw std::invalid_argument("text encoder quantization is not an MLX affine format the engine reads");
+    return planes12;
   }
+}
+
+// A bf16 tensor held in the lossless 12-bit form (video/model/Bf16Planes.hpp):
+// tensors <name>.{e, l, c, pi, pe} of the checkpoint (planes12_convert.py), its
+// table and patches read here, its planes decoded as the image's repack reads
+// its rows (bit for bit the original bf16).
+class Planes12Rows final : public splash::model::gguf::RowDecoder {
+public:
+  Planes12Rows(const splash::model::SafetensorsCheckpoint &checkpoint, const std::string &name, uint64_t weights)
+      : weights_(weights) {
+    l_ = &checkpoint.require(name + ".l");
+    c_ = &checkpoint.require(name + ".c");
+    const splash::model::SourceTensor &e = checkpoint.require(name + ".e");
+    const splash::model::SourceTensor &pi = checkpoint.require(name + ".pi");
+    const splash::model::SourceTensor &pe = checkpoint.require(name + ".pe");
+    if (l_->dtype != "U8" || l_->bytes != weights || c_->dtype != "U8" || c_->bytes != weights / 2 ||
+        e.dtype != "U8" || e.bytes != 15 || pi.dtype != "U32" || pe.dtype != "U8" || pi.bytes != 4 * pe.bytes ||
+        pe.bytes < 1)
+      throw std::invalid_argument("text encoder 12-bit tensor type or shape does not match: " + name);
+    uint8_t exponents[15];
+    e.read(0, std::span<uint8_t>(exponents, 15));
+    table_ = bf16planes::tableOf(exponents);
+    index_.resize(pe.bytes);
+    exponent_.resize(pe.bytes);
+    pi.read(0, std::span<uint8_t>(reinterpret_cast<uint8_t *>(index_.data()), pi.bytes));
+    pe.read(0, std::span<uint8_t>(exponent_.data(), pe.bytes));
+    if (index_.back() != 0xFFFFFFFFu)
+      throw std::invalid_argument("text encoder 12-bit tensor without its patch sentinel: " + name);
+  }
+
+  void read(uint64_t at, std::span<uint8_t> bytes) const override {
+    if (at % 4 || bytes.size() % 4 || at / 2 + bytes.size() / 2 > weights_)
+      throw std::invalid_argument("text encoder 12-bit read out of its units or bounds");
+    const uint64_t first = at / 2, count = bytes.size() / 2;
+    thread_local std::vector<uint8_t> staging;
+    staging.resize(count + count / 2);
+    l_->read(first, std::span<uint8_t>(staging.data(), count));
+    c_->read(first / 2, std::span<uint8_t>(staging.data() + count, count / 2));
+    auto *out = reinterpret_cast<uint16_t *>(bytes.data());
+    const uint8_t *l = staging.data(), *c = staging.data() + count;
+    bf16planes::decode(l - first, c - first / 2, table_, first, count, out);
+    bf16planes::patch(index_.data(), exponent_.data(), index_.size() - 1, first, count, out);
+  }
+
+private:
+  const splash::model::SourceTensor *l_ = nullptr, *c_ = nullptr;
+  bf16planes::Table table_{};
+  std::vector<uint32_t> index_;
+  std::vector<uint8_t> exponent_;
+  uint64_t weights_ = 0;
+};
+
+// The decoders of a 12-bit checkpoint's tensors, which its images' repacks
+// point to (null: the MLX affine checkpoint).
+using Planes12Store = std::vector<std::unique_ptr<Planes12Rows>>;
+
+splash::model::gguf::TensorRows planes12Rows(const splash::model::SafetensorsCheckpoint &checkpoint,
+                                             Planes12Store &store, const std::string &name, uint64_t rows,
+                                             uint64_t columns) {
+  store.push_back(std::make_unique<Planes12Rows>(checkpoint, name + ".weight", rows * columns));
+  splash::model::gguf::TensorRows source;
+  source.name = name;
+  source.type = splash::model::ggml::kBF16;
+  source.rows = rows;
+  source.rowBytes = columns * 2;
+  source.decoder = store.back().get();
+  return source;
 }
 
 // An MLX affine module's codes, scales and biases as rows of its format.
@@ -128,36 +202,40 @@ void norm(splash::model::gguf::ImageBuilder &image, const splash::model::Safeten
 }
 
 void projection(splash::model::gguf::ImageBuilder &image, const splash::model::SafetensorsCheckpoint &checkpoint,
-                const std::string &module, uint64_t rows, uint64_t columns) {
-  const splash::model::gguf::TensorRows source = affineRows(checkpoint, module, rows, columns);
+                const std::string &module, uint64_t rows, uint64_t columns, Planes12Store *planes12) {
+  const splash::model::gguf::TensorRows source = planes12 ? planes12Rows(checkpoint, *planes12, module, rows, columns)
+                                                          : affineRows(checkpoint, module, rows, columns);
   splash::model::gguf::Repack repack = image.planes(gguf_format_of(source.type), rows, columns, module);
   repack.sources.push_back(source);
   image.repack(std::move(repack));
 }
 
 // A layer's image: its norms and projections in the order Layer reads them.
-splash::model::gguf::Image layerImage(const splash::model::SafetensorsCheckpoint &checkpoint, uint32_t layer) {
+splash::model::gguf::Image layerImage(const splash::model::SafetensorsCheckpoint &checkpoint, uint32_t layer,
+                                      Planes12Store *planes12) {
   splash::model::gguf::ImageBuilder image("layer-" + std::to_string(layer) + ".bin", layer, 0);
   const std::string prefix = kPrefix + "layers." + std::to_string(layer) + ".";
   const std::string attention = prefix + "self_attn.", mlp = prefix + "mlp.";
   norm(image, checkpoint, prefix + "input_layernorm", kHidden);
-  projection(image, checkpoint, attention + "q_proj", kQueryWidth, kHidden);
-  projection(image, checkpoint, attention + "k_proj", kKvWidth, kHidden);
-  projection(image, checkpoint, attention + "v_proj", kKvWidth, kHidden);
+  projection(image, checkpoint, attention + "q_proj", kQueryWidth, kHidden, planes12);
+  projection(image, checkpoint, attention + "k_proj", kKvWidth, kHidden, planes12);
+  projection(image, checkpoint, attention + "v_proj", kKvWidth, kHidden, planes12);
   norm(image, checkpoint, attention + "q_norm", kHead);
   norm(image, checkpoint, attention + "k_norm", kHead);
-  projection(image, checkpoint, attention + "o_proj", kHidden, kQueryWidth);
+  projection(image, checkpoint, attention + "o_proj", kHidden, kQueryWidth, planes12);
   norm(image, checkpoint, prefix + "post_attention_layernorm", kHidden);
-  projection(image, checkpoint, mlp + "gate_proj", kIntermediate, kHidden);
-  projection(image, checkpoint, mlp + "up_proj", kIntermediate, kHidden);
-  projection(image, checkpoint, mlp + "down_proj", kHidden, kIntermediate);
+  projection(image, checkpoint, mlp + "gate_proj", kIntermediate, kHidden, planes12);
+  projection(image, checkpoint, mlp + "up_proj", kIntermediate, kHidden, planes12);
+  projection(image, checkpoint, mlp + "down_proj", kHidden, kIntermediate, planes12);
   return image.finish();
 }
 
 // The token table's native rows, which the token gather reads.
-splash::model::gguf::Image embeddingImage(const splash::model::SafetensorsCheckpoint &checkpoint) {
+splash::model::gguf::Image embeddingImage(const splash::model::SafetensorsCheckpoint &checkpoint, Planes12Store *planes12) {
   splash::model::gguf::ImageBuilder image("embedding.bin", kVocabulary, kHidden);
-  const splash::model::gguf::TensorRows rows = affineRows(checkpoint, kPrefix + "embed_tokens", kVocabulary, kHidden);
+  const splash::model::gguf::TensorRows rows =
+      planes12 ? planes12Rows(checkpoint, *planes12, kPrefix + "embed_tokens", kVocabulary, kHidden)
+               : affineRows(checkpoint, kPrefix + "embed_tokens", kVocabulary, kHidden);
   image.descriptor(rows.type, kVocabulary, kHidden, {}, {kVocabulary * rows.rowBytes, 0, 0}, rows.name);
   image.copy(rows);
   return image.finish();
@@ -198,12 +276,14 @@ Layer readLayer(splash::model::WeightFile &file) {
 } // namespace
 
 struct TextEncoder::Impl {
-  Impl(metal::MetalBackend &backend, const std::filesystem::path &directory)
+  Impl(metal::MetalBackend &backend, const std::filesystem::path &directory,
+       const std::optional<std::filesystem::path> &visionDirectory)
       : backend(backend), checkpoint(directory),
         linear(backend.capabilities(), splash::ops::Int8Activations::Off, splash::ops::StepKind::Prefill) {
-    requireConfiguration(directory / "config.json");
-    for (uint32_t layer = 0; layer < kLayers; ++layer) images.push_back(layerImage(checkpoint, layer));
-    images.push_back(embeddingImage(checkpoint));
+    Planes12Store *store = requireConfiguration(directory / "config.json") ? &planes12 : nullptr;
+    for (uint32_t layer = 0; layer < kLayers; ++layer) images.push_back(layerImage(checkpoint, layer, store));
+    images.push_back(embeddingImage(checkpoint, store));
+    if (visionDirectory) visionCheckpoint.emplace(*visionDirectory);
   }
 
   splash::model::WeightFile load(splash::model::WeightImages &memory, size_t index) {
@@ -233,7 +313,7 @@ struct TextEncoder::Impl {
       loading += splash::millisecondsSince(t0) / 1000.0;
       return value;
     };
-    const VisionTowerWeights weights(backend, checkpoint);
+    const VisionTowerWeights weights(backend, visionCheckpoint ? *visionCheckpoint : checkpoint);
     std::vector<ops::VisionGrid> grids;
     uint32_t patches = 0;
     for (const TextEncoder::Image &image : images) {
@@ -287,12 +367,15 @@ struct TextEncoder::Impl {
   metal::MetalBackend &backend;
   splash::model::SafetensorsCheckpoint checkpoint;
   splash::ops::Linear linear;
+  std::optional<splash::model::SafetensorsCheckpoint> visionCheckpoint;  // the vision tower's, when not checkpoint
+  Planes12Store planes12;  // a 12-bit checkpoint's decoders, which the images point to (before images: outlives them)
   std::vector<splash::model::gguf::Image> images; // layers, then the embedding
   TextEncoder::VisionTiming vision;
 };
 
-TextEncoder::TextEncoder(metal::MetalBackend &backend, const std::filesystem::path &directory)
-    : impl_(std::make_unique<Impl>(backend, directory)) {}
+TextEncoder::TextEncoder(metal::MetalBackend &backend, const std::filesystem::path &directory,
+                         const std::optional<std::filesystem::path> &visionDirectory)
+    : impl_(std::make_unique<Impl>(backend, directory, visionDirectory)) {}
 
 TextEncoder::~TextEncoder() = default;
 

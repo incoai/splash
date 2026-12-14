@@ -62,8 +62,9 @@ void requireRange(uint64_t offset, uint64_t bytes, uint64_t available) {
 // from a tensor of BF16 or F16 values, a GGUF's or a checkpoint's (into
 // Q8_0, or exactly into MXFP8), or from E4M3 values and their tensor scale
 // (into BF16's form of 64-element blocks).
-enum class RowReader : uint8_t { Stored, Safetensors, GgufNvfp4, QuantizedBfloat16, QuantizedFloat16, ScaledFloat8 };
+enum class RowReader : uint8_t { Stored, Safetensors, GgufNvfp4, QuantizedBfloat16, QuantizedFloat16, ScaledFloat8, Decoded };
 RowReader rowReader(const gguf::TensorRows &rows) {
+  if (rows.decoder) return RowReader::Decoded;
   if (rows.safetensors.codes) return RowReader::Safetensors;
   if (rows.ggufNvfp4RowBytes) return RowReader::GgufNvfp4;
   if (rows.safetensors.bfloat16) return RowReader::QuantizedBfloat16;
@@ -394,6 +395,7 @@ void readSourceRows(const gguf::TensorRows &rows, uint64_t start, uint64_t run, 
   case RowReader::QuantizedBfloat16: quantizeRows(rows, start, run, column, span, out); break;
   case RowReader::QuantizedFloat16: quantizeFloat16Rows(rows, start, run, column, span, out); break;
   case RowReader::ScaledFloat8: scaleFloat8Rows(rows, start, run, column, span, out); break;
+  case RowReader::Decoded: rows.decoder->read(rows.offset + start * rows.rowBytes + column, {out, run * span}); break;
   }
 }
 
@@ -515,7 +517,8 @@ void addCopyTasks(uint8_t *image, const gguf::Copy &copy, std::vector<std::funct
     });
     return;
   }
-  const uint64_t unit = rowReader(rows) == RowReader::Stored ? 4 : nativeFormat(rows).block_bytes;
+  const RowReader reader = rowReader(rows);
+  const uint64_t unit = reader == RowReader::Stored || reader == RowReader::Decoded ? 4 : nativeFormat(rows).block_bytes;
   const uint64_t span = std::min<uint64_t>(rows.rowBytes, kLoadStepBytes / unit * unit);
   const uint64_t batch = span == rows.rowBytes ? kLoadStepBytes / rows.rowBytes : 1;
   for (uint64_t first = 0; first < rows.rows; first += batch) {

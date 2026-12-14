@@ -48,6 +48,9 @@ struct LoraLinear {
 struct AdapterBlock {
   LoraLinear qkv, out, fc1, fc2;
   metal::MetalBuffer qkvPlain;  // QKFIX blocks: A of q / k / v, unrotated (the fp16 GEMM's input)
+  // Steps on the original weights (Adapter::loadPlain): every linear's A unrotated, bf16 as the vendor's pipeline
+  // casts its F32 LoRA: q / k / v [3 rank][5376], out [rank][7168], fc1 [rank][5376], fc2 [rank][14336].
+  metal::MetalBuffer qkvPlainAll, outPlain, fc1Plain, fc2Plain;
 };
 
 class Adapter {
@@ -59,6 +62,13 @@ public:
                                        const std::set<int> &qkfixBlocks, int32_t fc1Run);
 
   [[nodiscard]] const AdapterBlock &block(int b) const { return blocks_.at(b); }
+  // The unrotated A of every block's four linears from the vendor's LoRA file (diffusers names
+  // transformer_blocks.N.{attn.to_q, attn.to_k, attn.to_v, attn.to_out.0, ff.net.0.proj, ff.net.2}.lora_A.default.weight,
+  // F32), rounded to bf16 to nearest even; where a QKFIX block has qkv.a_plain, the result must equal it bit for bit
+  // (throws otherwise). freePlain releases them after the last step on the original weights.
+  void loadPlain(metal::MetalBackend &backend, const std::filesystem::path &vendorFile);
+  void freePlain();
+  [[nodiscard]] bool hasPlain() const { return !blocks_.empty() && static_cast<bool>(blocks_[0].outPlain); }
   [[nodiscard]] int32_t rank() const { return rank_; }
   [[nodiscard]] float scale() const { return scale_; }  // alpha / rank x the spec's scale
   [[nodiscard]] size_t residentBytes() const { return residentBytes_; }

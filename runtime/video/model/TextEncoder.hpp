@@ -22,6 +22,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <memory>
 #include <span>
 #include <vector>
@@ -43,8 +44,13 @@ public:
 
   // Plans the checkpoint in `directory` (its config.json and safetensors
   // shards) and checks its configuration; loads no weight. Throws
-  // std::invalid_argument for a checkpoint of another model.
-  TextEncoder(metal::MetalBackend &backend, const std::filesystem::path &directory);
+  // std::invalid_argument for a checkpoint of another model. The checkpoint
+  // is the MLX affine one, or the vendor's bf16 weights in the lossless 12-bit
+  // form (config "splash_storage": "bf16-planes12", which holds no vision
+  // tower): visionDirectory, when given, is the checkpoint the vision tower is
+  // read from instead (the MLX one beside it).
+  TextEncoder(metal::MetalBackend &backend, const std::filesystem::path &directory,
+              const std::optional<std::filesystem::path> &visionDirectory = std::nullopt);
   ~TextEncoder();
   TextEncoder(const TextEncoder &) = delete;
   TextEncoder &operator=(const TextEncoder &) = delete;

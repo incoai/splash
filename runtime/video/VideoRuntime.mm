@@ -332,7 +332,7 @@ Stages VideoRuntime::stages(metal::MetalBackend &backend, const std::filesystem:
   if (device::untunedFamily(caps)) logLine(device::untunedFamilyLine(profile, caps));
   logLine(device::profileLine(profile, caps));
   Stages stages;
-  stages.push_back(std::make_unique<TextEncodingStage>(backend, modelRoot / "encoder"));
+  stages.push_back(std::make_unique<TextEncodingStage>(backend, modelRoot / "encoder", weights));
   stages.push_back(std::make_unique<PrepStage>(backend, weights, adapters));
   stages.push_back(std::make_unique<DenoisingStage>(backend, weights, adapters));
   stages.push_back(std::make_unique<PreviewStage>(backend, weights));

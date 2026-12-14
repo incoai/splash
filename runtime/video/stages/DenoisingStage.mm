@@ -15,6 +15,7 @@
 #include "video/stages/RequestProfile.hpp"
 
 #include <cmath>
+#include <set>
 #include <string>
 #include <cstring>
 #include <format>
@@ -359,9 +360,39 @@ void Dit::encodeBlock(int block, const BlockBinding &bind, Encoder &e) const {
                      ab ? lora(ab->fc2) : none);
 }
 
+void Dit::startOriginal(const model::OriginalRecipe &recipe, int32_t forwards) {
+  if (!vsa_ || !vsa_->spec().dense)
+    throw std::invalid_argument(recipe.folder.string() + ": steps on the original weights run FastH3 dense blocks "
+                                "(pika-6) only");
+  if (adapter_) {
+    if (!recipe.adapterSource)
+      throw std::invalid_argument(recipe.folder.string() + ": the DiT has an adapter and its recipe no adapter_source");
+    adapter_->loadPlain(backend_, *recipe.adapterSource);
+  }
+  const int32_t none[4] = {-1, -1, -1, -1};
+  noSplit_ = upload(backend_, none, sizeof(none), "split dims none");
+  const uint64_t exactBytes = uint64_t(H3_DIT_HEADS) * uint64_t(layout_.paddedRows()) * 4 * 4;
+  zeroQs_ = allocate(backend_, exactBytes, "zero QS");
+  zeroKs_ = allocate(backend_, exactBytes, "zero KS");
+  std::memset(zeroQs_.contents(), 0, exactBytes);
+  std::memset(zeroKs_.contents(), 0, exactBytes);
+  originalStream_ = std::make_unique<model::OriginalStream>(backend_, recipe, forwards);
+  splash::logLine(std::format("H3 DiT original weights {} forwards={} stream_MB={:.0f} adapter_resident_MB={:.0f} "
+                              "device_MB={:.0f}",
+                              recipe.folder.string(), forwards, originalStream_->slotBytes() / 1048576.0,
+                              adapter_ ? adapter_->residentBytes() / 1048576.0 : 0.0, deviceMb(backend_)));
+}
+
+void Dit::endOriginal() {
+  originalStream_.reset();
+  if (adapter_) adapter_->freePlain();
+  noSplit_ = zeroQs_ = zeroKs_ = metal::MetalBuffer{};
+}
+
 void Dit::forward(const uint16_t *adaBlocks, const uint16_t *adaFinal, const float *videoIn, const float *audioIn,
                   float *videoOut, float *audioOut, ForwardStats &stats,
-                  const std::function<bool()> &cancelled) {
+                  const std::function<bool()> &cancelled, bool original) {
+  if (original && !originalStream_) throw std::logic_error("a forward on the original weights before startOriginal");
   const auto t0 = splash::AwakeClock::now();
   stats = ForwardStats{};
   const size_t videoBytes = static_cast<size_t>(layout_.frames) * layout_.tokensPerFrame * H3_DIT_VIDEO_CHANNELS * 4;
@@ -394,12 +425,42 @@ void Dit::forward(const uint16_t *adaBlocks, const uint16_t *adaFinal, const flo
     (void)run(backend_, e);
   }
 
-  if (stream_) stream_->resetStats();
+  if (original) {  // the original weights' stream and the 16-bit blocks; the int8 stream is not advanced
+    const double wait0 = originalStream_->waitMs(), read0 = originalStream_->readGb();
+    const auto start = splash::AwakeClock::now();
+    metal::CommandTicket ticket;
+    bool inFlight = false;
+    model::OriginalStream::Slot *previous = nullptr;
+    for (int block = 0; block < H3_DIT_BLOCKS; ++block) {
+      if (cancelled && cancelled()) {
+        if (inFlight) (void)wait(ticket);
+        throw Cancelled{};
+      }
+      model::OriginalStream::Slot &slot = originalStream_->next();
+      Encoder e(backend_);
+      encode16Block(block, slot, e);
+      if (inFlight) {
+        stats.blocksGpuMs += wait(ticket) * 1e3;
+        originalStream_->release(*previous);
+      }
+      originalStream_->waitRead(slot);
+      ticket = submit(backend_, e);
+      inFlight = true;
+      previous = &slot;
+    }
+    if (inFlight) {
+      stats.blocksGpuMs += wait(ticket) * 1e3;
+      originalStream_->release(*previous);
+    }
+    stats.blocksSpanMs = splash::millisecondsSince(start);
+    stats.stream = {originalStream_->waitMs() - wait0, 0, originalStream_->readGb() - read0};
+  }
+  if (stream_ && !original) stream_->resetStats();
   const auto blocksStart = splash::AwakeClock::now();
   metal::CommandTicket running;
   bool pending = false;
   model::WeightStream::Slot *runningSlot = nullptr, *runningQkFix = nullptr;
-  for (int block = 0; block < blocks_; ++block) {
+  for (int block = 0; block < (original ? 0 : blocks_); ++block) {
     if (cancelled && cancelled()) {
       // Wait for the block in flight here, so that a GPU fault in it ends the engine as it does without a Cancel:
       // the ticket's destructor would wait for it too, and swallow the fault.
@@ -431,7 +492,7 @@ void Dit::forward(const uint16_t *adaBlocks, const uint16_t *adaFinal, const flo
   }
   if (pending) stats.blocksGpuMs += wait(running) * 1e3;
   if (pending && runningSlot) stream_->release(*runningSlot, runningQkFix);
-  stats.blocksSpanMs = splash::millisecondsSince(blocksStart);
+  if (!original) stats.blocksSpanMs = splash::millisecondsSince(blocksStart);
 
   {
     Encoder e(backend_);
@@ -441,7 +502,7 @@ void Dit::forward(const uint16_t *adaBlocks, const uint16_t *adaFinal, const flo
   }
   std::memcpy(videoOut, plan_.view(Tensor::VideoOut).contents(), videoBytes);
   if (audioBytes) std::memcpy(audioOut, audioOutRows(), audioBytes);
-  if (stream_) stats.stream = stream_->stats();
+  if (stream_ && !original) stats.stream = stream_->stats();
   stats.deviceMb = deviceMb(backend_);
   stats.wallMs = splash::millisecondsSince(t0);
 }
@@ -475,11 +536,23 @@ void DenoisingStage::forward(VideoBatch &batch, StageEvents &events) {
     std::vector<float> videoV(videoCount), audioV(audioCount);
     const size_t adaStepBlocks = size_t(H3_DIT_BLOCKS) * dit.layout().adaModalities() * H3_ADA_ROWS * H3_DIT_HIDDEN;
     const size_t adaStepFinal = size_t(dit.layout().finalSlots()) * 2 * H3_DIT_HIDDEN;
+    // The recipe's steps on the original weights (dit-<name>.original/, video/model/OriginalWeights.hpp); none
+    // without that folder.
+    std::set<int32_t> originalSteps;
+    if (const std::optional<model::OriginalRecipe> recipe = model::originalRecipe(dir)) {
+      originalSteps = recipe->originalSteps;
+      if (*originalSteps.rbegin() >= p.steps)
+        throw std::invalid_argument(recipe->folder.string() + ": original_steps names a step past the request's " +
+                                    std::to_string(p.steps));
+      dit.startOriginal(*recipe, static_cast<int32_t>(originalSteps.size()));
+    }
     for (int32_t step = 0; step < p.steps; ++step) {
       ForwardStats stats;
+      const bool original = originalSteps.count(step) != 0;
       dit.forward(p.adaBlocks.data() + size_t(step) * adaStepBlocks, p.adaFinal.data() + size_t(step) * adaStepFinal,
                   video.data(), audio.data(), videoV.data(), audioV.data(), stats,
-                  [&events] { return events.cancelled(); });
+                  [&events] { return events.cancelled(); }, original);
+      if (original && step == *originalSteps.rbegin()) dit.endOriginal();
       if (!allFinite(videoV) || !allFinite(audioV)) splash::logWarning("H3 non-finite velocity at step ", step);
       if (step == 0) {
         batch.step0Video = videoV;
@@ -495,9 +568,9 @@ void DenoisingStage::forward(VideoBatch &batch, StageEvents &events) {
         euler(video, videoV, p.vT[step], p.vSigmas[step], p.vSigmas[step + 1]);
         euler(audio, audioV, p.aT[step], p.aSigmas[step], p.aSigmas[step + 1]);
       }
-      splash::logLine(std::format("H3 step {}/{} wall {:.1f}s blocks {:.1f}s (GPU {:.1f}s) stream wait {:.2f}s "
+      splash::logLine(std::format("H3 step {}/{}{} wall {:.1f}s blocks {:.1f}s (GPU {:.1f}s) stream wait {:.2f}s "
                                   "({} waits) read {:.1f} GB device_MB={:.0f}",
-                                  step + 1, p.steps, stats.wallMs / 1e3, stats.blocksSpanMs / 1e3,
+                                  step + 1, p.steps, original ? " original" : "", stats.wallMs / 1e3, stats.blocksSpanMs / 1e3,
                                   stats.blocksGpuMs / 1e3, stats.stream.waitMs / 1e3, stats.stream.waits,
                                   stats.stream.readGb, stats.deviceMb));
       events.progress(static_cast<uint32_t>(step + 1));
