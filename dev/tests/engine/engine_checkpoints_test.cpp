@@ -1468,9 +1468,10 @@ void testCheckpointsSkipNearResumeAndReplayBoundaries() {
 }
 
 // A prompt-end checkpoint restores only under the capture's own selection:
-// a greedy replay of a greedy capture, at equal penalties. A sampled replay
-// and any replay at other penalties run the ordinary tail instead, a
-// sampled prompt is never captured, and a page-aligned prompt keeps no
+// a greedy replay of a greedy capture, at equal penalties; a sampled replay
+// of a sampled capture, at equal penalties, reselects from the stored
+// logits. A sampled replay of a greedy capture and any replay at other
+// penalties run the ordinary tail instead. A page-aligned prompt keeps no
 // checkpoint.
 void testEndCheckpointReplayGate() {
   test::EngineHarness h({.pages = 512, .pageBytes = 16, .extentPages = 4});
@@ -1497,24 +1498,33 @@ void testEndCheckpointReplayGate() {
   h.runUntilIdle();
   require(!h.model.restoredEndTokens.contains(4),
           "a replay at other penalties restored a checkpoint captured at the defaults");
-  // A sampled prompt is never captured: its draw is no later replay's to
-  // stand in for, so the greedy checkpoint for another prompt is untouched
-  // and a sampled resend of that prompt runs the ordinary tail.
-  const uint32_t snapshotsBefore = h.model.endSnapshots;
-  engine::EngineRequest sampledCold = h.request(5, std::vector<uint32_t>(100, 9));
-  sampledCold.sampling.temperature = 0.7F;
-  sampledCold.sampling.seed = 5;
-  h.engine.submit(sampledCold);
+  // A sampled capture keeps its logits: a sampled replay at equal penalties
+  // reselects from them, and one at other penalties does not restore. (A
+  // capture happens on a cold prefill, so the sampled prompt is a new one.)
+  h.model.endSampleLogits = std::vector<float>(8, 0.0F);
+  const std::vector<uint32_t> sampledPrompt(100, 9);
+  engine::EngineRequest sampledCapture = h.request(5, sampledPrompt);
+  sampledCapture.sampling.temperature = 0.7F;
+  sampledCapture.sampling.seed = 5;
+  h.engine.submit(sampledCapture);
   h.runUntilIdle();
-  require(h.model.endSnapshots == snapshotsBefore && h.cache.endTailCount() == 1,
-          "a sampled prompt captured an end checkpoint");
-  engine::EngineRequest sampledReplay = h.request(6, prompt);
+  require(h.model.sampledAnchors == 0 && h.cache.endTailCount() == 1,
+          "a sampled prompt did not replace the checkpoint with its sampled capture");
+  engine::EngineRequest sampledReplay = h.request(6, sampledPrompt);
   sampledReplay.sampling.temperature = 0.7F;
   sampledReplay.sampling.seed = 5;
   h.engine.submit(sampledReplay);
   h.runUntilIdle();
-  require(!h.model.restoredEndTokens.contains(6),
-          "a sampled replay restored a greedy capture, which kept no logits to select from");
+  require(h.model.restoredEndTokens[6] == h.model.endAnchorToken && h.model.sampledAnchors == 1,
+          "a sampled replay at equal penalties did not reselect from the stored logits");
+  engine::EngineRequest sampledPenalized = h.request(7, sampledPrompt);
+  sampledPenalized.sampling.temperature = 0.7F;
+  sampledPenalized.sampling.seed = 5;
+  sampledPenalized.sampling.repetitionPenalty = 1.5F;
+  h.engine.submit(sampledPenalized);
+  h.runUntilIdle();
+  require(!h.model.restoredEndTokens.contains(7) && h.model.sampledAnchors == 1,
+          "a sampled replay at other penalties restored the sampled capture");
   // A page-aligned prompt (96 tokens) publishes no checkpoint.
   h.engine.submit(h.request(8, std::vector<uint32_t>(96, 7)));
   h.runUntilIdle();

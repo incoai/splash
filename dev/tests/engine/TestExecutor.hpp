@@ -719,12 +719,23 @@ public:
     return seal(static_cast<Reservation &>(*buffers));
   }
   // A prompt-end checkpoint's state is the lane's state at its position, as
-  // snapshot() takes it at a page boundary; this one seals a state at the
-  // prompt's exact length, as the production snapshotEnd copies it.
+  // snapshot() takes it; its sample is what endSampleLogits holds, when set.
   std::shared_ptr<const CompositeState> snapshotEnd(uint64_t id) override {
     ++endSnapshots;
     // At the prompt's exact length, not a page boundary: no reservation.
     return requests.contains(id) ? std::shared_ptr<const CompositeState>(std::make_shared<State>()) : nullptr;
+  }
+  std::shared_ptr<const EndSample> snapshotEndSample(uint64_t) override {
+    if (!endSampleLogits)
+      return nullptr;
+    auto sample = std::make_shared<EndSample>();
+    sample->logits = *endSampleLogits;
+    sample->seed = endSampleSeed;
+    return sample;
+  }
+  std::optional<uint32_t> sampleEndAnchor(uint64_t, const EndSample &) override {
+    ++sampledAnchors;
+    return endAnchorToken;
   }
   void restoreEndToken(uint64_t id, uint32_t anchor) override { restoredEndTokens[id] = anchor; }
   // Without a cache slot the production model writes the lane's state to
@@ -944,8 +955,12 @@ public:
   // States taken from a lane after its command (snapshot).
   uint32_t snapshots = 0;
   uint32_t diskSnapshots = 0;
-  // Prompt-end checkpoint hooks.
+  // Prompt-end checkpoint hooks: endSampleLogits set makes a capture sampled.
   uint32_t endSnapshots = 0;
+  uint32_t sampledAnchors = 0;
+  uint32_t endAnchorToken = 42;  // the fake's first token, as firstTokens selects it
+  uint64_t endSampleSeed = 0;
+  std::optional<std::vector<float>> endSampleLogits;
   std::unordered_map<uint64_t, uint32_t> restoredEndTokens;
   std::shared_ptr<OffloadControl> stateTier;
   // With it, captured states are KeptStates whose copies land when it says

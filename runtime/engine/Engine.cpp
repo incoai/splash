@@ -1241,8 +1241,15 @@ bool Engine::admit(Request &active, double now) {
                                    endRestore ? true : draft.restoresDraftState,
                                    completionNotifier_);
   }
-  if (endRestore && !transfer)
-    model_.restoreEndToken(requestId, lookup.endAnchor);
+  if (endRestore && !transfer) {
+    uint32_t anchor = lookup.endAnchor;
+    if (lookup.endSample) {
+      if (const std::optional<uint32_t> sampled = model_.sampleEndAnchor(requestId, *lookup.endSample))
+        anchor = *sampled;
+    }
+    lookup.endAnchor = anchor;
+    model_.restoreEndToken(requestId, anchor);
+  }
   if (transfer || cache_.kvRestoreStatus(requestId) == KvRestoreStatus::Pending) {
     active.restore.emplace(Request::Restore{
         std::move(lookup), std::move(draft), std::move(transfer)});
@@ -1517,24 +1524,22 @@ bool Engine::endReplayMatches(const Request &active, const CacheLookup &lookup) 
       replay.presencePenalty != capture.presencePenalty ||
       replay.frequencyPenalty != capture.frequencyPenalty)
     return false;
-  // Only a greedy replay selects the capture's anchor: a sampled replay
-  // draws its own token, which no stored anchor can stand in for.
+  // A greedy capture kept no logits: only a greedy replay selects its anchor.
   const bool replaySamples =
       replay.temperature > 0.0F && replay.minP < 1.0F && replay.topK != 1;
-  return !replaySamples;
+  return lookup.endSample || !replaySamples;
 }
 
 bool Engine::endCheckpointEligible(const Request &active) const noexcept {
   // The draft window must be complete for this prompt's length, not the full
   // 2,048-token window: snapshotEnd validates that. Two pages is the
   // shortest prompt publishEndTail can key (one full block), and a
-  // page-aligned length keys none (its chain state is the replay's). Only a
-  // greedy prompt is captured: its anchor is the token a greedy replay
-  // selects, which a sampled replay's draw cannot stand in for.
+  // page-aligned length keys none (its chain state is the replay's). A
+  // sampled prompt is allowed: its final-row logits and pre-draw RNG state
+  // are kept, and a request whose sample the model cannot take falls back
+  // to the tail at the capture below.
   return active.promptTokens >= 2 * kv::kPageTokens &&
          active.promptTokens % kv::kPageTokens != 0 &&
-         !(active.request.sampling.temperature > 0.0F && active.request.sampling.minP < 1.0F &&
-           active.request.sampling.topK != 1) &&
          active.request.constraint == ConstraintMode::None &&
          active.request.images.empty() && active.request.scoreTokens.empty() &&
          !active.request.thinkingBudget && !active.replaying;
@@ -2121,9 +2126,17 @@ void Engine::apply(const Pending &command, std::span<const ModelStepResult> resu
                 return StateBuffers{.ok = state != nullptr};
               },
               stateClaim(active, StateClass::Ordinary, false), Refusal::Settled));
-          if (state)
-            cache_.publishEndTail(active.request.id, active.exactTokens, active.promptTokens,
-                                  *result.firstToken, std::move(state), active.request.sampling);
+          if (state) {
+            std::shared_ptr<const EndSample> sample = model_.snapshotEndSample(active.request.id);
+            const bool sampled = !(active.request.sampling.temperature == 0.0F) &&
+                                  active.request.sampling.minP < 1.0F &&
+                                  active.request.sampling.topK != 1;
+            if (!sampled || sample) {
+              cache_.publishEndTail(active.request.id, active.exactTokens, active.promptTokens,
+                                    *result.firstToken, std::move(state), std::move(sample),
+                                    active.request.sampling);
+            }
+          }
         } catch (const std::exception &) {
           // A state the model cannot keep (a short draft window) costs the
           // request nothing: its replay runs the tail as before.
