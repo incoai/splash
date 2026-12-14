@@ -226,7 +226,7 @@ inline void gated_residual_epi(thread C &c, int m0, int n0, device const float *
   const ushort cap = c.get_capacity();
   auto deq = [&](ushort i, int row, int col) {
     float v = float(c[i]);
-    if constexpr (gemm_element<E>::quantized) v *= sa[row] * sw[col];
+    if constexpr ((gemm_element<E>::quantized != 0)) v *= sa[row] * sw[col];
     if constexpr (LORA) v += float(cl[i]);
     return v;
   };
@@ -244,7 +244,7 @@ inline void gated_residual_epi(thread C &c, int m0, int n0, device const float *
     }
     if (run4) {
       float4 v = float4(float(c[i0]), float(c[i0 + 1]), float(c[i0 + 2]), float(c[i0 + 3]));
-      if constexpr (gemm_element<E>::quantized) v *= sa[row] * *(device const float4 *)(sw + col);
+      if constexpr ((gemm_element<E>::quantized != 0)) v *= sa[row] * *(device const float4 *)(sw + col);
       if constexpr (LORA) v += float4(cl[i0], cl[i0 + 1], cl[i0 + 2], cl[i0 + 3]);
       device const bfloat *g = ada + int(mod[row]) * p.ada_stride + p.gate_off;
       device bfloat *y = Y + ulong(row) * p.ldo + col;
@@ -413,7 +413,7 @@ inline void swiglu_tile(thread Op &op, thread TA &a, thread TB &bg, thread TB &b
     float h = 0.0f;
     if (row < p.M && col < p.F) {
       float g = float(cg[i]), v = float(cv[i]);
-      if constexpr (gemm_element<E>::quantized) {
+      if constexpr ((gemm_element<E>::quantized != 0)) {
         float s = sa[row];
         g *= s * sw[col];
         v *= s * sw[p.F + col];
@@ -445,7 +445,7 @@ inline void swiglu_tile(thread Op &op, thread TA &a, thread TB &bg, thread TB &b
     }
     float4 g = float4(float(cg[i0]), float(cg[i0 + 1]), float(cg[i0 + 2]), float(cg[i0 + 3]));
     float4 v = float4(float(cv[i0]), float(cv[i0 + 1]), float(cv[i0 + 2]), float(cv[i0 + 3]));
-    if constexpr (gemm_element<E>::quantized) {
+    if constexpr ((gemm_element<E>::quantized != 0)) {
       float s = sa[row];
       g *= s * *(device const float4 *)(sw + col);
       v *= s * *(device const float4 *)(sw + p.F + col);
@@ -486,10 +486,10 @@ inline void swiglu_tile_post(thread Op &op, thread TA &a, thread TB &bg, thread 
       float g = 0.0f;
       if (row < p.M && col < p.F) {
         g = float(cg[i]);
-        if constexpr (gemm_element<E>::quantized) g *= sa[row] * sw[col];
+        if constexpr ((gemm_element<E>::quantized != 0)) g *= sa[row] * sw[col];
         g += float(clg[i]);
       }
-      if constexpr (gemm_element<E>::quantized) cg[i] = as_type<int>(g);
+      if constexpr ((gemm_element<E>::quantized != 0)) cg[i] = as_type<int>(g);
       else cg[i] = g;
     }
   }
@@ -501,10 +501,10 @@ inline void swiglu_tile_post(thread Op &op, thread TA &a, thread TB &bg, thread 
     const int row = m0 + idx[1], col = n0 + idx[0];
     if (row >= p.M || col >= p.F) continue;
     float g;
-    if constexpr (gemm_element<E>::quantized) g = as_type<float>(int(cg[i]));
+    if constexpr ((gemm_element<E>::quantized != 0)) g = as_type<float>(int(cg[i]));
     else g = float(cg[i]);
     float v = float(cv[i]);
-    if constexpr (gemm_element<E>::quantized) v *= sa[row] * sw[p.F + col];
+    if constexpr ((gemm_element<E>::quantized != 0)) v *= sa[row] * sw[p.F + col];
     v += float(clv[i]);
     Hb[ulong(row) * p.F + col] = bfloat(g * v / (1.0f + precise::exp(-g)));
   }
