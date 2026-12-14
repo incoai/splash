@@ -6,6 +6,10 @@
 //                               zeroed, the split dims in fp32 to QS / KS [H][Spad][4], raw q / k (as dit_qkv), fp16 V
 //   dit_qkfix_qkv_lora          the same with the runtime LoRA's T B^T (common/lora.h) added to the fp32 output tile
 //                               before the epilogue (each element by its own index)
+// The 16-bit family's attention half (a step on the original bf16 weights) is the same path on bf16 operands:
+//   dit16_producer_norm         the producer with a bf16 x (the value as the model has it, no clamp)
+//   dit16_qkv, dit16_qkv_lora   bf16 x bf16 -> fp32 with the same epilogue; with the VSA compression gate's rows
+//                               after v in W (N = 4 parts), the gate's bf16-rounded output fp16 row-major to G [M][ldg]
 //   dit_qkfix_window_attention  dit_window_attention with fp16 QK^T (fp32 accumulation) plus the exact fp32 dot of
 //                               the split dims: s = a (Q16.K16) + (a QS).KS; partials merged by dit_window_combine
 #include "metal/abi/video/ImageDitABI.h"
@@ -17,9 +21,14 @@ using namespace h3;
 
 static inline float comp(float4 v, int i) { return i == 0 ? v.x : (i == 1 ? v.y : (i == 2 ? v.z : v.w)); }
 
+// Four values of x as the producer stores them: fp16 clamped to its range, bf16 as it rounds.
+static inline void store4(device half *y, float4 m) { *(device half4 *)y = half4(clamp(m, -65504.0f, 65504.0f)); }
+static inline void store4(device bfloat *y, float4 m) { *(device vec<bfloat, 4> *)y = vec<bfloat, 4>(m); }
+
 // ---------------------------------------------------------------------------------------------------- producer
 // grid M threadgroups x 256 threads; K <= 256 * 4 * 6
-kernel void dit_qkfix_producer(device const bfloat *X [[buffer(0)]], device half *Y [[buffer(1)]],
+template <class TY>
+kernel void dit_qkfix_producer(device const bfloat *X [[buffer(0)]], device TY *Y [[buffer(1)]],
                                device const uchar *mod [[buffer(2)]], device const bfloat *normw [[buffer(3)]],
                                device const bfloat *ada [[buffer(4)]], constant QkFixProducerParams &p [[buffer(5)]],
                                uint row [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
@@ -44,23 +53,28 @@ kernel void dit_qkfix_producer(device const bfloat *X [[buffer(0)]], device half
   const float rinv = rsqrt(tot / float(p.K) + p.eps);
   device const bfloat *ad = ada + int(mod[row]) * p.ada_stride;
   device const bfloat *sh = ad + p.shift_off, *sc = ad + p.scale_off;
-  device half *y = Y + ulong(row) * p.K;
+  device TY *y = Y + ulong(row) * p.K;
 #pragma unroll
   for (int i = 0; i < NV; ++i) {
     const int c = (tid + i * 256) * 4;
     if (c >= p.K) break;
     float4 m = v[i] * rinv * ld4(normw + c) * (1.0f + ld4(sc + c)) + ld4(sh + c);
-    *(device half4 *)(y + c) = half4(clamp(m, -65504.0f, 65504.0f));
+    store4(y + c, m);
   }
 }
+#define QKFIX_PRODUCER_ARGS(TY)                                                                                \
+  device const bfloat *, device TY *, device const uchar *, device const bfloat *, device const bfloat *,     \
+      constant QkFixProducerParams &, uint, ushort, ushort, ushort
+template [[host_name("dit_qkfix_producer")]] [[kernel]] void dit_qkfix_producer<half>(QKFIX_PRODUCER_ARGS(half));
+template [[host_name("dit16_producer_norm")]] [[kernel]] void dit_qkfix_producer<bfloat>(QKFIX_PRODUCER_ARGS(bfloat));
 
 // ---------------------------------------------------------------------------------------------------- fp16 QKV
-template <bool LORA, int TM, int TN, class Op, class TA, class TB, class CL>
+template <bool LORA, bool GATE, int TM, int TN, class Op, class TA, class TB, class CL>
 inline void qkfix_tile(thread Op &op, thread TA &a, thread TB &b, int m0, int n0, device const bfloat *rope,
                        device const bfloat *qnw, device const bfloat *knw, device half *Qh, device half *Kh,
                        device half *Rq, device half *Rk, device float *QS, device float *KS, device const int *sdims,
                        device half *Vh, constant QkFixQkvParams &p, threadgroup float *tile, ushort sg, ushort lane,
-                       ushort nsg, thread CL &cl) {
+                       ushort nsg, thread CL &cl, device half *G) {
   constexpr int NS = H3_QKFIX_SPLIT;
   auto c = op.template get_destination_cooperative_tensor<TA, TB, float>();
 #pragma unroll
@@ -80,11 +94,21 @@ inline void qkfix_tile(thread Op &op, thread TA &a, thread TB &b, int m0, int n0
     for (ushort i = 0; i < cl.get_capacity(); ++i) {
       if (!cl.is_valid_element(i)) continue;
       auto idx = cl.get_multidimensional_index(i);
-      if (m0 + idx[1] < p.M) tile[idx[1] * 128 + idx[0]] += float(cl[i]);
+      if (m0 + idx[1] < p.M && (!GATE || n0 / 128 / p.H < 3)) tile[idx[1] * 128 + idx[0]] += float(cl[i]);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
   const int head = n0 / 128, part = head / p.H, hh = head - part * p.H;
+  if constexpr (GATE) if (part == 3) {  // the VSA compression gate (N of 4 parts): bf16-rounded, as dit_qkv's
+    for (int r = sg; r < TM; r += nsg) {
+      const int row = m0 + r;
+      if (row >= p.M) break;
+      const float4 y = float4(vec<bfloat, 4>(*(threadgroup float4 *)(tile + r * 128 + 4 * lane)));
+      *(device vec<half, 4> *)(G + ulong(p.row0 + row) * p.ldg + hh * 128 + 4 * lane) =
+          vec<half, 4>(clamp(y, -65504.0f, 65504.0f));
+    }
+    return;
+  }
   if (part == 2) {  // v: plain fp16 store
     for (int r = sg; r < TM; r += nsg) {
       const int row = m0 + r;
@@ -139,19 +163,21 @@ inline void qkfix_tile(thread Op &op, thread TA &a, thread TB &b, int m0, int n0
   }
 }
 
-template <int TM, int TN, int NSG>
-kernel void dit_qkfix_qkv(device half *A [[buffer(0)]], device half *W [[buffer(1)]], device const bfloat *rope [[buffer(2)]],
+// E: the operands' element, fp16 (the QKFIX blocks' converted weights and clamped x) or bf16 (the 16-bit family,
+// GATE: W may carry the gate's rows as a fourth part, and G is bound).
+template <class E, bool GATE, int TM, int TN, int NSG>
+kernel void dit_qkfix_qkv(device E *A [[buffer(0)]], device E *W [[buffer(1)]], device const bfloat *rope [[buffer(2)]],
                           device const bfloat *qnw [[buffer(3)]], device const bfloat *knw [[buffer(4)]],
                           device half *Qh [[buffer(5)]], device half *Kh [[buffer(6)]], device half *Rq [[buffer(7)]],
                           device half *Rk [[buffer(8)]], device float *QS [[buffer(9)]], device float *KS [[buffer(10)]],
                           device const int *sdims [[buffer(11)]], constant QkFixQkvParams &p [[buffer(12)]],
-                          device half *Vh [[buffer(13)]], uint2 tg0 [[threadgroup_position_in_grid]],
-                          uint2 ng [[threadgroups_per_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
-                          ushort lane [[thread_index_in_simdgroup]]) {
+                          device half *Vh [[buffer(13)]], device half *G [[buffer(17)]],
+                          uint2 tg0 [[threadgroup_position_in_grid]], uint2 ng [[threadgroups_per_grid]],
+                          ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
   const uint2 tg = swz(tg0, ng, p.swizzle);
   threadgroup float tile[TM * 128];
-  auto tA = mk<half>(A, p.K, p.M);
-  auto tW = mk<half>(W, p.K, p.N);
+  auto tA = mk<E>(A, p.K, p.M);
+  auto tW = mk<E>(W, p.K, p.N);
   constexpr auto desc = matmul2d_descriptor(TM, TN, static_cast<int>(dynamic_extent), false, true, false);
   matmul2d<desc, execution_simdgroups<NSG>> op;
   const int m0 = tg.y * TM, n0 = tg.x * TN;
@@ -159,29 +185,29 @@ kernel void dit_qkfix_qkv(device half *A [[buffer(0)]], device half *W [[buffer(
   if (m0 + TM <= p.M) {
     auto a = tA.template slice<dynamic_extent, TM>(0, m0);
     auto b = tW.template slice<dynamic_extent, TN>(0, n0);
-    qkfix_tile<false, TM, TN>(op, a, b, m0, n0, rope, qnw, knw, Qh, Kh, Rq, Rk, QS, KS, sdims, Vh, p, tile, sg, lane,
-                              NSG, none);
+    qkfix_tile<false, GATE, TM, TN>(op, a, b, m0, n0, rope, qnw, knw, Qh, Kh, Rq, Rk, QS, KS, sdims, Vh, p, tile, sg, lane,
+                              NSG, none, G);
   } else {
     auto a = tA.slice(0, m0);
     auto b = tW.slice(0, n0);
-    qkfix_tile<false, TM, TN>(op, a, b, m0, n0, rope, qnw, knw, Qh, Kh, Rq, Rk, QS, KS, sdims, Vh, p, tile, sg, lane,
-                              NSG, none);
+    qkfix_tile<false, GATE, TM, TN>(op, a, b, m0, n0, rope, qnw, knw, Qh, Kh, Rq, Rk, QS, KS, sdims, Vh, p, tile, sg, lane,
+                              NSG, none, G);
   }
 }
-template [[host_name("dit_qkfix_qkv")]] [[kernel]] void dit_qkfix_qkv<H3_QKFIX_TM, 128, 4>(
-    device half *, device half *, device const bfloat *, device const bfloat *, device const bfloat *, device half *,
-    device half *, device half *, device half *, device float *, device float *, device const int *,
-    constant QkFixQkvParams &, device half *, uint2, uint2, ushort, ushort);
+#define QKFIX_QKV_ARGS(E)                                                                                          \
+  device E *, device E *, device const bfloat *, device const bfloat *, device const bfloat *, device half *,      \
+      device half *, device half *, device half *, device float *, device float *, device const int *,            \
+      constant QkFixQkvParams &, device half *, device half *, uint2, uint2, ushort, ushort
+template [[host_name("dit_qkfix_qkv")]] [[kernel]] void dit_qkfix_qkv<half, false, H3_QKFIX_TM, 128, 4>(QKFIX_QKV_ARGS(half));
+template [[host_name("dit16_qkv")]] [[kernel]] void dit_qkfix_qkv<bfloat, true, H3_QKFIX_TM, 128, 4>(QKFIX_QKV_ARGS(bfloat));
 // The image DiT's instance at 64 tile rows (metal/abi/video/ImageDitABI.h), dispatched only by the image DiT when
 // its profile row names it; the instance above keeps H3_QKFIX_TM.
-template [[host_name("image_dit_qkfix_qkv_tm64")]] [[kernel]] void dit_qkfix_qkv<H3_IMAGE_QKFIX_TM, 128, 4>(
-    device half *, device half *, device const bfloat *, device const bfloat *, device const bfloat *, device half *,
-    device half *, device half *, device half *, device float *, device float *, device const int *,
-    constant QkFixQkvParams &, device half *, uint2, uint2, ushort, ushort);
+template [[host_name("image_dit_qkfix_qkv_tm64")]] [[kernel]] void
+dit_qkfix_qkv<half, false, H3_IMAGE_QKFIX_TM, 128, 4>(QKFIX_QKV_ARGS(half));
 
 // LT fp16 [Mpad][ldt] (T = scale A_plain x, segments q | k | v), LB bf16 [21504][128].
-template <int TM, int TN, int NSG>
-kernel void dit_qkfix_qkv_lora(device half *A [[buffer(0)]], device half *W [[buffer(1)]],
+template <class E, bool GATE, int TM, int TN, int NSG>
+kernel void dit_qkfix_qkv_lora(device E *A [[buffer(0)]], device E *W [[buffer(1)]],
                                device const bfloat *rope [[buffer(2)]], device const bfloat *qnw [[buffer(3)]],
                                device const bfloat *knw [[buffer(4)]], device half *Qh [[buffer(5)]],
                                device half *Kh [[buffer(6)]], device half *Rq [[buffer(7)]],
@@ -189,35 +215,41 @@ kernel void dit_qkfix_qkv_lora(device half *A [[buffer(0)]], device half *W [[bu
                                device float *KS [[buffer(10)]], device const int *sdims [[buffer(11)]],
                                constant QkFixQkvParams &p [[buffer(12)]], device half *Vh [[buffer(13)]],
                                device const half *LT [[buffer(14)]], device const bfloat *LB [[buffer(15)]],
-                               constant LoraUpParams &lp [[buffer(16)]], uint2 tg0 [[threadgroup_position_in_grid]],
-                               uint2 ng [[threadgroups_per_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                               constant LoraUpParams &lp [[buffer(16)]], device half *G [[buffer(17)]],
+                               uint2 tg0 [[threadgroup_position_in_grid]], uint2 ng [[threadgroups_per_grid]],
+                               ushort sg [[simdgroup_index_in_threadgroup]],
                                ushort lane [[thread_index_in_simdgroup]]) {
   const uint2 tg = swz(tg0, ng, p.swizzle);
   threadgroup float tile[TM * 128];
-  auto tA = mk<half>(A, p.K, p.M);
-  auto tW = mk<half>(W, p.K, p.N);
+  auto tA = mk<E>(A, p.K, p.M);
+  auto tW = mk<E>(W, p.K, p.N);
   constexpr auto desc = matmul2d_descriptor(TM, TN, static_cast<int>(dynamic_extent), false, true, false);
   matmul2d<desc, execution_simdgroups<NSG>> op;
   const int m0 = tg.y * TM, n0 = tg.x * TN;
-  const int part = n0 / 128 / p.H;  // q, k, v: the LoRA segment
-  auto cl = lora_up<TM, TN, NSG>(LT, LB, lp, m0, part * H3_LORA_RANK, n0);
+  // q, k, v: the LoRA segment; a gate tile (GATE, past v) computes v's last and does not add it
+  const int part = min(n0 / 128 / p.H, 2);
+  auto cl = lora_up<TM, TN, NSG>(LT, LB, lp, m0, part * H3_LORA_RANK, min(n0, 3 * p.H * 128 - TN));
   if (m0 + TM <= p.M) {
     auto a = tA.template slice<dynamic_extent, TM>(0, m0);
     auto b = tW.template slice<dynamic_extent, TN>(0, n0);
-    qkfix_tile<true, TM, TN>(op, a, b, m0, n0, rope, qnw, knw, Qh, Kh, Rq, Rk, QS, KS, sdims, Vh, p, tile, sg, lane,
-                             NSG, cl);
+    qkfix_tile<true, GATE, TM, TN>(op, a, b, m0, n0, rope, qnw, knw, Qh, Kh, Rq, Rk, QS, KS, sdims, Vh, p, tile, sg, lane,
+                             NSG, cl, G);
   } else {
     auto a = tA.slice(0, m0);
     auto b = tW.slice(0, n0);
-    qkfix_tile<true, TM, TN>(op, a, b, m0, n0, rope, qnw, knw, Qh, Kh, Rq, Rk, QS, KS, sdims, Vh, p, tile, sg, lane,
-                             NSG, cl);
+    qkfix_tile<true, GATE, TM, TN>(op, a, b, m0, n0, rope, qnw, knw, Qh, Kh, Rq, Rk, QS, KS, sdims, Vh, p, tile, sg, lane,
+                             NSG, cl, G);
   }
 }
-template [[host_name("dit_qkfix_qkv_lora")]] [[kernel]] void dit_qkfix_qkv_lora<H3_QKFIX_TM, 128, 4>(
-    device half *, device half *, device const bfloat *, device const bfloat *, device const bfloat *, device half *,
-    device half *, device half *, device half *, device float *, device float *, device const int *,
-    constant QkFixQkvParams &, device half *, device const half *, device const bfloat *, constant LoraUpParams &,
-    uint2, uint2, ushort, ushort);
+#define QKFIX_QKV_LORA_ARGS(E)                                                                                     \
+  device E *, device E *, device const bfloat *, device const bfloat *, device const bfloat *, device half *,      \
+      device half *, device half *, device half *, device float *, device float *, device const int *,            \
+      constant QkFixQkvParams &, device half *, device const half *, device const bfloat *,                        \
+      constant LoraUpParams &, device half *, uint2, uint2, ushort, ushort
+template [[host_name("dit_qkfix_qkv_lora")]] [[kernel]] void
+dit_qkfix_qkv_lora<half, false, H3_QKFIX_TM, 128, 4>(QKFIX_QKV_LORA_ARGS(half));
+template [[host_name("dit16_qkv_lora")]] [[kernel]] void
+dit_qkfix_qkv_lora<bfloat, true, H3_QKFIX_TM, 128, 4>(QKFIX_QKV_LORA_ARGS(bfloat));
 
 // ---------------------------------------------------------------------------------------------------- attention
 // grid: nitems * hb threadgroups (head-major), 128 threads; Q / K fp16 [H][Spad][128], QS / KS fp32 [H][Spad][4].

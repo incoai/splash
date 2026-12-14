@@ -25,18 +25,19 @@ void qkfixNormalize(Encoder &e, BufferView x, int32_t rows, BufferView normWeigh
   e.dispatch(size3(rows, 1, 1), size3(256, 1, 1));
 }
 
-void qkfixQkv(Encoder &e, const device::Profile &profile, BufferView in, int32_t rows, BufferView weight,
-              BufferView splitDims, BufferView qNorm, BufferView kNorm, BufferView rope, const QkFixTargets &out,
-              const LoraBinding &lora) {
-  const int32_t N = H3_DIT_QKV, TM = profile.qkFixTileRows;
-  if (lora) loraDownHalf(e, profile, in, rows, D, lora);
-  e.pipeline(lora ? profile.qkfixQkvLora : profile.qkfixQkv);
+namespace {
+
+// The q / k / v GEMM of 16-bit rows (fp16 or bf16 by the kernel) and its epilogue; N: the weight's rows.
+void qkvRows(Encoder &e, const device::Profile &profile, const char *kernel, int32_t TM, BufferView in, int32_t rows,
+             BufferView weight, int32_t N, BufferView splitDims, BufferView qNorm, BufferView kNorm, BufferView rope,
+             const QkFixTargets &out, BufferView gate, int32_t gateStride, const LoraBinding &lora) {
+  e.pipeline(kernel);
   for (int32_t r0 = 0; r0 < rows; r0 += profile.maxRowsPerDispatch) {
     const int32_t m = std::min(profile.maxRowsPerDispatch, rows - r0);
     const QkFixQkvParams p{m,         N,  D,           H,
                            out.qkv.paddedRows, r0, out.qkv.rawRows > 0 ? (1 | 2) : 0, out.qkv.rawRows,
                            out.qkv.text, out.qkv.innerRow0, out.qkv.innerRowEnd, profile.qkvSwizzle,
-                           device::kNormEps};
+                           device::kNormEps, gateStride};
     e.bind(in + size_t(r0) * D * 2, 0);
     e.bind(weight, 1);
     e.bind(rope + size_t(r0) * H3_DIT_ROPE * 2, 2);
@@ -56,8 +57,28 @@ void qkfixQkv(Encoder &e, const device::Profile &profile, BufferView in, int32_t
       e.bind(lora.b, 15);
       e.bytes(LoraUpParams{lora.ldt, (m + 63) / 64 * 64, H3_DIT_INNER, lora.segments}, 16);
     }
+    if (gate) e.bind(gate, 17);
     e.dispatch(size3(N / 128, (m + TM - 1) / TM, 1), size3(128, 1, 1));
   }
+}
+
+} // namespace
+
+void qkfixQkv(Encoder &e, const device::Profile &profile, BufferView in, int32_t rows, BufferView weight,
+              BufferView splitDims, BufferView qNorm, BufferView kNorm, BufferView rope, const QkFixTargets &out,
+              const LoraBinding &lora) {
+  if (lora) loraDownHalf(e, profile, in, rows, D, lora);
+  qkvRows(e, profile, lora ? profile.qkfixQkvLora : profile.qkfixQkv, profile.qkFixTileRows, in, rows, weight,
+          H3_DIT_QKV, splitDims, qNorm, kNorm, rope, out, {}, 0, lora);
+}
+
+void qkv16(Encoder &e, const device::Profile &profile, BufferView in, int32_t rows, BufferView weight, int32_t parts,
+           BufferView splitDims, BufferView qNorm, BufferView kNorm, BufferView rope, const QkFixTargets &out,
+           BufferView gate, int32_t gateStride, const LoraBinding &lora) {
+  if (lora) loraDown16(e, profile, in, rows, D, lora);
+  // without gate rows the kernel never writes its gate target; v stands in for the binding
+  qkvRows(e, profile, lora ? profile.qkv16Lora : profile.qkv16, profile.qkv16TileRows, in, rows, weight,
+          parts * H3_DIT_INNER, splitDims, qNorm, kNorm, rope, out, gate ? gate : out.qkv.v, gateStride, lora);
 }
 
 } // namespace splash::video::ops

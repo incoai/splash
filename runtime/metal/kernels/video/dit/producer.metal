@@ -4,6 +4,10 @@
 //   dit_producer_gated   softmax gate (.) attention output -> Hadamard + int8 (out-projection input), K = 7168
 //   dit_producer_branch  linear-branch readout of the inner video rows -> Hadamard + int8 (to_out_linear input),
 //                        signs 7168..14335 of the 14336-wide sign sequence
+// The 16-bit family's out-projection input (a step on the original bf16 weights) is the value itself:
+//   dit16_producer_gated softmax gate (.) attention output -> bf16 [row][7168], no Hadamard, no int8
+// (its norm producer is dit/qkfix.metal's dit16_producer_norm; the SwiGLU output and the branch readout are bf16
+// already and feed their GEMMs as they are).
 // One threadgroup per row; a thread holds 8 consecutive channels of NGP 128-groups (threads = 16 K / 128 / NGP),
 // single read of the input row. Output: int8 [row][K] and the row scale amax / 127 / sqrt(128).
 #include "metal/abi/video/LinearABI.h"
@@ -155,3 +159,19 @@ template [[host_name("dit_producer_gated")]] [[kernel]] void
 dit_producer_inner<1, H3_PRODUCER_GROUPS_INNER>(INNER_ARGS);
 template [[host_name("dit_producer_branch")]] [[kernel]] void
 dit_producer_inner<2, H3_PRODUCER_GROUPS_INNER>(INNER_ARGS);
+
+// grid M threadgroups x 224 threads: a thread holds 4 channels of each of 8 heads (head = tid / 32 + 7 i).
+kernel void dit16_producer_gated(device const bfloat *attn [[buffer(0)]], device const float *sgate [[buffer(2)]],
+                                 device bfloat *Y [[buffer(3)]], constant GatedProducerParams &p [[buffer(6)]],
+                                 uint row [[threadgroup_position_in_grid]],
+                                 ushort tid [[thread_index_in_threadgroup]]) {
+  if (int(row) >= p.M) return;
+  device const bfloat *x = attn + ulong(row) * H3_DIT_INNER;
+  device bfloat *y = Y + ulong(row) * p.K;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const int g = tid / 32 + 7 * i, c = g * 128 + 4 * (tid & 31);
+    const float s = sgate[ulong(row) * H3_DIT_HEADS + g];
+    *(device vec<bfloat, 4> *)(y + c) = vec<bfloat, 4>(ld4(x + c) * s);
+  }
+}

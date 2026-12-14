@@ -18,6 +18,19 @@ inline dmat<T> mk(device T *p, int k, int rows) {
   return dmat<T>(p, dextents<int, 2>(k, rows), array<int, 2>{1, k});
 }
 
+// A GEMM's accumulator by its operands' element: int8 x int8 -> int (dequantized by the row and column scales after
+// the product), bf16 x bf16 and fp16 x fp16 -> float (the product is the value).
+template <class E>
+struct gemm_element {
+  using acc = float;
+  enum { quantized = 0 };
+};
+template <>
+struct gemm_element<int8_t> {
+  using acc = int;
+  enum { quantized = 1 };
+};
+
 inline float4 ld4(device const bfloat *p) { return float4(*(device const vec<bfloat, 4> *)p); }
 inline float4 ld4(device const float *p) { return *(device const float4 *)p; }
 inline float4 ld4(device const half *p) { return float4(*(device const half4 *)p); }

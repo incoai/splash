@@ -12,6 +12,10 @@
 // runtime LoRA's up-projection T B^T (common/lora.h), computed after the K loop, element i of its destination added to
 // element i of the GEMM's dequantized output before the epilogue; the plain kernels are the same templates without it.
 // dit_fc1_swiglu_lora_run computes fc1 + SwiGLU with a LoRA as one matmul over gate / value interleaved weight rows.
+// The 16-bit family (a step on the original bf16 weights): the gated residual and fc1 + SwiGLU on bf16 x and W
+// (bf16 x bf16 -> fp32, no row or column scales), the same templates by their operands' element E:
+//   dit16_gated_residual(_lora), dit16_fc1_swiglu(_lora)   at 64 x 128 x 4, and _32x128x4 instances
+// Their q / k / v GEMM is the QKFIX path's (dit/qkfix.metal dit16_qkv).
 #include "metal/abi/video/ImageDitABI.h"
 #include "metal/abi/video/LinearABI.h"
 #include "metal/kernels/video/common/lora.h"
@@ -215,14 +219,14 @@ template [[host_name("dit_qkv_lora_post")]] [[kernel]] void dit_qkv_lora_post<H3
     constant LoraUpParams &, uint2, uint2, ushort, ushort);
 
 // ---------------------------------------------------------------------------------------------------- gated residual
-template <bool LORA, int TM, int TN, class C, class CL>
+template <bool LORA, class E, int TM, int TN, class C, class CL>
 inline void gated_residual_epi(thread C &c, int m0, int n0, device const float *sa, device const float *sw,
                                device bfloat *Y, device const uchar *mod, device const bfloat *ada,
                                constant GatedResidualParams &p, thread CL &cl) {
   const ushort cap = c.get_capacity();
   auto deq = [&](ushort i, int row, int col) {
     float v = float(c[i]);
-    v *= sa[row] * sw[col];
+    if constexpr (gemm_element<E>::quantized) v *= sa[row] * sw[col];
     if constexpr (LORA) v += float(cl[i]);
     return v;
   };
@@ -240,7 +244,7 @@ inline void gated_residual_epi(thread C &c, int m0, int n0, device const float *
     }
     if (run4) {
       float4 v = float4(float(c[i0]), float(c[i0 + 1]), float(c[i0 + 2]), float(c[i0 + 3]));
-      v *= sa[row] * *(device const float4 *)(sw + col);
+      if constexpr (gemm_element<E>::quantized) v *= sa[row] * *(device const float4 *)(sw + col);
       if constexpr (LORA) v += float4(cl[i0], cl[i0 + 1], cl[i0 + 2], cl[i0 + 3]);
       device const bfloat *g = ada + int(mod[row]) * p.ada_stride + p.gate_off;
       device bfloat *y = Y + ulong(row) * p.ldo + col;
@@ -262,41 +266,42 @@ inline void gated_residual_epi(thread C &c, int m0, int n0, device const float *
 }
 
 // The GEMM tile, then its epilogue; POST: the LoRA tile after the K loop.
-template <bool LORA, bool POST, int TM, int TN, int NSG, class Op, class TA, class TB, class CL>
+template <bool LORA, bool POST, class E, int TM, int TN, int NSG, class Op, class TA, class TB, class CL>
 inline void gated_residual_tile(thread Op &op, thread TA &a, thread TB &b, int m0, int n0, device const float *sa,
                                 device const float *sw, device bfloat *Y, device const uchar *mod,
                                 device const bfloat *ada, constant GatedResidualParams &p, thread CL &cl,
                                 LoraArgs la) {
-  auto c = op.template get_destination_cooperative_tensor<TA, TB, int>();
+  using Acc = typename gemm_element<E>::acc;
+  auto c = op.template get_destination_cooperative_tensor<TA, TB, Acc>();
 #pragma unroll
   for (ushort i = 0; i < c.get_capacity(); ++i)
-    if (c.is_valid_element(i)) c[i] = 0;
+    if (c.is_valid_element(i)) c[i] = Acc(0);
   op.run(a, b, c);
   if constexpr (POST) {
     auto cp = lora_up<TM, TN, NSG>(la.LT, la.LB, la.lp, m0, la.col0, la.brow);
-    gated_residual_epi<true, TM, TN>(c, m0, n0, sa, sw, Y, mod, ada, p, cp);
+    gated_residual_epi<true, E, TM, TN>(c, m0, n0, sa, sw, Y, mod, ada, p, cp);
   } else {
-    gated_residual_epi<LORA, TM, TN>(c, m0, n0, sa, sw, Y, mod, ada, p, cl);
+    gated_residual_epi<LORA, E, TM, TN>(c, m0, n0, sa, sw, Y, mod, ada, p, cl);
   }
 }
 
-template <bool LORA, int TM, int TN, int NSG, class CL, bool POST = false>
-inline void gated_residual_kernel(device int8_t *A, device int8_t *W, device const float *sa, device const float *sw,
+template <bool LORA, int TM, int TN, int NSG, class CL, bool POST = false, class E = int8_t>
+inline void gated_residual_kernel(device E *A, device E *W, device const float *sa, device const float *sw,
                                   device bfloat *Y, device const uchar *mod, device const bfloat *ada,
                                   constant GatedResidualParams &p, uint2 tg, thread CL &cl, LoraArgs la = {}) {
-  auto tA = mk<int8_t>(A, p.K, p.M);
-  auto tW = mk<int8_t>(W, p.K, p.N);
+  auto tA = mk<E>(A, p.K, p.M);
+  auto tW = mk<E>(W, p.K, p.N);
   constexpr auto desc = matmul2d_descriptor(TM, TN, static_cast<int>(dynamic_extent), false, true, false);
   matmul2d<desc, execution_simdgroups<NSG>> op;
   int m0 = tg.y * TM, n0 = tg.x * TN;
   if (m0 + TM <= p.M && n0 + TN <= p.N) {
     auto a = tA.template slice<dynamic_extent, TM>(0, m0);
     auto b = tW.template slice<dynamic_extent, TN>(0, n0);
-    gated_residual_tile<LORA, POST, TM, TN, NSG>(op, a, b, m0, n0, sa, sw, Y, mod, ada, p, cl, la);
+    gated_residual_tile<LORA, POST, E, TM, TN, NSG>(op, a, b, m0, n0, sa, sw, Y, mod, ada, p, cl, la);
   } else {
     auto a = tA.slice(0, m0);
     auto b = tW.slice(0, n0);
-    gated_residual_tile<LORA, POST, TM, TN, NSG>(op, a, b, m0, n0, sa, sw, Y, mod, ada, p, cl, la);
+    gated_residual_tile<LORA, POST, E, TM, TN, NSG>(op, a, b, m0, n0, sa, sw, Y, mod, ada, p, cl, la);
   }
 }
 
@@ -341,18 +346,63 @@ dit_gated_residual_lora_post<H3_LINEAR_TM, H3_LINEAR_TN, H3_LINEAR_NSG>(device i
                                                                         device const half *, device const bfloat *,
                                                                         constant LoraUpParams &, uint2, uint2);
 
+// The 16-bit gated residual: A bf16 [M][K] (the producer's x, the SwiGLU output h or the branch readout as they
+// are), W bf16 [N][K]; X[row] += gate (A W^T), with the LoRA's T LB^T added before the gate. Bindings as the int8
+// kernels', without the scales (2, 3).
+template <int TM, int TN, int NSG>
+kernel void dit16_gated_residual(device bfloat *A [[buffer(0)]], device bfloat *W [[buffer(1)]],
+                                 device bfloat *Y [[buffer(4)]], device const uchar *mod [[buffer(5)]],
+                                 device const bfloat *ada [[buffer(6)]], constant GatedResidualParams &p [[buffer(7)]],
+                                 uint2 tg0 [[threadgroup_position_in_grid]], uint2 ng [[threadgroups_per_grid]]) {
+  const uint2 tg = swz(tg0, ng, p.swizzle);
+  int none = 0;
+  device const float *unused = (device const float *)ada;
+  gated_residual_kernel<false, TM, TN, NSG, int, false, bfloat>(A, W, unused, unused, Y, mod, ada, p, tg, none);
+}
+template <int TM, int TN, int NSG>
+kernel void dit16_gated_residual_lora(device bfloat *A [[buffer(0)]], device bfloat *W [[buffer(1)]],
+                                      device bfloat *Y [[buffer(4)]], device const uchar *mod [[buffer(5)]],
+                                      device const bfloat *ada [[buffer(6)]],
+                                      constant GatedResidualParams &p [[buffer(7)]],
+                                      device const half *LT [[buffer(8)]], device const bfloat *LB [[buffer(9)]],
+                                      constant LoraUpParams &lp [[buffer(10)]],
+                                      uint2 tg0 [[threadgroup_position_in_grid]],
+                                      uint2 ng [[threadgroups_per_grid]]) {
+  const uint2 tg = swz(tg0, ng, p.swizzle);
+  int none = 0;
+  device const float *unused = (device const float *)ada;
+  gated_residual_kernel<true, TM, TN, NSG, int, true, bfloat>(A, W, unused, unused, Y, mod, ada, p, tg, none,
+                                                              LoraArgs{LT, LB, lp, 0, int(tg.x) * TN});
+}
+#define RESIDUAL16_ARGS                                                                                            \
+  device bfloat *, device bfloat *, device bfloat *, device const uchar *, device const bfloat *,                 \
+      constant GatedResidualParams &, uint2, uint2
+#define RESIDUAL16_LORA_ARGS                                                                                       \
+  device bfloat *, device bfloat *, device bfloat *, device const uchar *, device const bfloat *,                 \
+      constant GatedResidualParams &, device const half *, device const bfloat *, constant LoraUpParams &, uint2,  \
+      uint2
+template [[host_name("dit16_gated_residual")]] [[kernel]] void
+dit16_gated_residual<H3_LINEAR_TM, H3_LINEAR_TN, H3_LINEAR_NSG>(RESIDUAL16_ARGS);
+template [[host_name("dit16_gated_residual_32x128x4")]] [[kernel]] void
+dit16_gated_residual<32, H3_LINEAR_TN, 4>(RESIDUAL16_ARGS);
+template [[host_name("dit16_gated_residual_lora")]] [[kernel]] void
+dit16_gated_residual_lora<H3_LINEAR_TM, H3_LINEAR_TN, H3_LINEAR_NSG>(RESIDUAL16_LORA_ARGS);
+template [[host_name("dit16_gated_residual_lora_32x128x4")]] [[kernel]] void
+dit16_gated_residual_lora<32, H3_LINEAR_TN, 4>(RESIDUAL16_LORA_ARGS);
+
 // ---------------------------------------------------------------------------------------------------- fc1 + SwiGLU
 // A threadgroup owns TM rows x TNH hidden channels: two matmuls with the same descriptor, element i of both
 // destinations has the same (row, col), so silu(g) * v is thread-local.
-template <bool LORA, int TM, class Op, class TA, class TB, class CL>
+template <bool LORA, class E, int TM, class Op, class TA, class TB, class CL>
 inline void swiglu_tile(thread Op &op, thread TA &a, thread TB &bg, thread TB &bv, int m0, int n0,
                         device const float *sa, device const float *sw, device bfloat *Hb, constant SwiGluParams &p,
                         thread CL &clg, thread CL &clv) {
-  auto cg = op.template get_destination_cooperative_tensor<TA, TB, int>();
-  auto cv = op.template get_destination_cooperative_tensor<TA, TB, int>();
+  using Acc = typename gemm_element<E>::acc;
+  auto cg = op.template get_destination_cooperative_tensor<TA, TB, Acc>();
+  auto cv = op.template get_destination_cooperative_tensor<TA, TB, Acc>();
 #pragma unroll
   for (ushort i = 0; i < cg.get_capacity(); ++i)
-    if (cg.is_valid_element(i)) { cg[i] = 0; cv[i] = 0; }
+    if (cg.is_valid_element(i)) { cg[i] = Acc(0); cv[i] = Acc(0); }
   op.run(a, bg, cg);
   op.run(a, bv, cv);
   auto scalar = [&](ushort i) {
@@ -363,9 +413,11 @@ inline void swiglu_tile(thread Op &op, thread TA &a, thread TB &bg, thread TB &b
     float h = 0.0f;
     if (row < p.M && col < p.F) {
       float g = float(cg[i]), v = float(cv[i]);
-      float s = sa[row];
-      g *= s * sw[col];
-      v *= s * sw[p.F + col];
+      if constexpr (gemm_element<E>::quantized) {
+        float s = sa[row];
+        g *= s * sw[col];
+        v *= s * sw[p.F + col];
+      }
       if constexpr (LORA) {
         g += float(clg[i]);
         v += float(clv[i]);
@@ -393,9 +445,11 @@ inline void swiglu_tile(thread Op &op, thread TA &a, thread TB &bg, thread TB &b
     }
     float4 g = float4(float(cg[i0]), float(cg[i0 + 1]), float(cg[i0 + 2]), float(cg[i0 + 3]));
     float4 v = float4(float(cv[i0]), float(cv[i0 + 1]), float(cv[i0 + 2]), float(cv[i0 + 3]));
-    float s = sa[row];
-    g *= s * *(device const float4 *)(sw + col);
-    v *= s * *(device const float4 *)(sw + p.F + col);
+    if constexpr (gemm_element<E>::quantized) {
+      float s = sa[row];
+      g *= s * *(device const float4 *)(sw + col);
+      v *= s * *(device const float4 *)(sw + p.F + col);
+    }
     if constexpr (LORA) {
       g += float4(clg[i0], clg[i0 + 1], clg[i0 + 2], clg[i0 + 3]);
       v += float4(clv[i0], clv[i0 + 1], clv[i0 + 2], clv[i0 + 3]);
@@ -406,18 +460,19 @@ inline void swiglu_tile(thread Op &op, thread TA &a, thread TB &bg, thread TB &b
   }
 }
 
-// POST: after the K loops, the gate half's LoRA tile, g = dequant + LoRA kept in cg's registers (bit-cast), then the
-// value half's, so at most one LoRA tile is live with the two int32 accumulators.
-template <int TM, int NSG, class Op, class TA, class TB>
+// POST: after the K loops, the gate half's LoRA tile, g = dequant + LoRA kept in cg's registers (bit-cast into the
+// int32 accumulators), then the value half's, so at most one LoRA tile is live with the two accumulators.
+template <class E, int TM, int NSG, class Op, class TA, class TB>
 inline void swiglu_tile_post(thread Op &op, thread TA &a, thread TB &bg, thread TB &bv, int m0, int n0,
                              device const float *sa, device const float *sw, device bfloat *Hb,
                              constant SwiGluParams &p, LoraArgs la) {
   constexpr int TNH = H3_LINEAR_TN;
-  auto cg = op.template get_destination_cooperative_tensor<TA, TB, int>();
-  auto cv = op.template get_destination_cooperative_tensor<TA, TB, int>();
+  using Acc = typename gemm_element<E>::acc;
+  auto cg = op.template get_destination_cooperative_tensor<TA, TB, Acc>();
+  auto cv = op.template get_destination_cooperative_tensor<TA, TB, Acc>();
 #pragma unroll
   for (ushort i = 0; i < cg.get_capacity(); ++i)
-    if (cg.is_valid_element(i)) { cg[i] = 0; cv[i] = 0; }
+    if (cg.is_valid_element(i)) { cg[i] = Acc(0); cv[i] = Acc(0); }
   op.run(a, bg, cg);
   op.run(a, bv, cv);
   const ushort cap = cg.get_capacity();
@@ -428,8 +483,14 @@ inline void swiglu_tile_post(thread Op &op, thread TA &a, thread TB &bg, thread 
       if (!cg.is_valid_element(i)) continue;
       auto idx = cg.get_multidimensional_index(i);
       const int row = m0 + idx[1], col = n0 + idx[0];
-      const float g = (row < p.M && col < p.F) ? float(cg[i]) * sa[row] * sw[col] + float(clg[i]) : 0.0f;
-      cg[i] = as_type<int>(g);
+      float g = 0.0f;
+      if (row < p.M && col < p.F) {
+        g = float(cg[i]);
+        if constexpr (gemm_element<E>::quantized) g *= sa[row] * sw[col];
+        g += float(clg[i]);
+      }
+      if constexpr (gemm_element<E>::quantized) cg[i] = as_type<int>(g);
+      else cg[i] = g;
     }
   }
   auto clv = lora_up<TM, TNH, NSG>(la.LT, la.LB, la.lp, m0, 0, p.F + n0);
@@ -439,18 +500,22 @@ inline void swiglu_tile_post(thread Op &op, thread TA &a, thread TB &bg, thread 
     auto idx = cg.get_multidimensional_index(i);
     const int row = m0 + idx[1], col = n0 + idx[0];
     if (row >= p.M || col >= p.F) continue;
-    const float g = as_type<float>(int(cg[i]));
-    const float v = float(cv[i]) * sa[row] * sw[p.F + col] + float(clv[i]);
+    float g;
+    if constexpr (gemm_element<E>::quantized) g = as_type<float>(int(cg[i]));
+    else g = float(cg[i]);
+    float v = float(cv[i]);
+    if constexpr (gemm_element<E>::quantized) v *= sa[row] * sw[p.F + col];
+    v += float(clv[i]);
     Hb[ulong(row) * p.F + col] = bfloat(g * v / (1.0f + precise::exp(-g)));
   }
 }
 
-template <int TM, int NSG>
-inline void fc1_swiglu_kernel_post(device int8_t *A, device int8_t *W, device const float *sa, device const float *sw,
+template <int TM, int NSG, class E = int8_t>
+inline void fc1_swiglu_kernel_post(device E *A, device E *W, device const float *sa, device const float *sw,
                                    device bfloat *Hb, constant SwiGluParams &p, uint2 tg, LoraArgs la) {
   constexpr int TNH = H3_LINEAR_TN;
-  auto tA = mk<int8_t>(A, p.K, p.M);
-  auto tW = mk<int8_t>(W, p.K, 2 * p.F);
+  auto tA = mk<E>(A, p.K, p.M);
+  auto tW = mk<E>(W, p.K, 2 * p.F);
   constexpr auto desc = matmul2d_descriptor(TM, TNH, static_cast<int>(dynamic_extent), false, true, false);
   matmul2d<desc, execution_simdgroups<NSG>> op;
   int m0 = tg.y * TM, n0 = tg.x * TNH;
@@ -458,19 +523,19 @@ inline void fc1_swiglu_kernel_post(device int8_t *A, device int8_t *W, device co
   auto bv = tW.template slice<dynamic_extent, TNH>(0, p.F + n0);
   if (m0 + TM <= p.M) {
     auto a = tA.template slice<dynamic_extent, TM>(0, m0);
-    swiglu_tile_post<TM, NSG>(op, a, bg, bv, m0, n0, sa, sw, Hb, p, la);
+    swiglu_tile_post<E, TM, NSG>(op, a, bg, bv, m0, n0, sa, sw, Hb, p, la);
   } else {
     auto a = tA.slice(0, m0);
-    swiglu_tile_post<TM, NSG>(op, a, bg, bv, m0, n0, sa, sw, Hb, p, la);
+    swiglu_tile_post<E, TM, NSG>(op, a, bg, bv, m0, n0, sa, sw, Hb, p, la);
   }
 }
 
-template <bool LORA, int TM, int TNH, int NSG, class CL>
-inline void fc1_swiglu_kernel(device int8_t *A, device int8_t *W, device const float *sa, device const float *sw,
+template <bool LORA, int TM, int TNH, int NSG, class CL, class E = int8_t>
+inline void fc1_swiglu_kernel(device E *A, device E *W, device const float *sa, device const float *sw,
                               device bfloat *Hb, constant SwiGluParams &p, uint2 tg, thread CL &clg,
                               thread CL &clv) {
-  auto tA = mk<int8_t>(A, p.K, p.M);
-  auto tW = mk<int8_t>(W, p.K, 2 * p.F);
+  auto tA = mk<E>(A, p.K, p.M);
+  auto tW = mk<E>(W, p.K, 2 * p.F);
   constexpr auto desc = matmul2d_descriptor(TM, TNH, static_cast<int>(dynamic_extent), false, true, false);
   matmul2d<desc, execution_simdgroups<NSG>> op;
   int m0 = tg.y * TM, n0 = tg.x * TNH;
@@ -478,10 +543,10 @@ inline void fc1_swiglu_kernel(device int8_t *A, device int8_t *W, device const f
   auto bv = tW.template slice<dynamic_extent, TNH>(0, p.F + n0);
   if (m0 + TM <= p.M) {
     auto a = tA.template slice<dynamic_extent, TM>(0, m0);
-    swiglu_tile<LORA, TM, decltype(op), decltype(a), decltype(bg)>(op, a, bg, bv, m0, n0, sa, sw, Hb, p, clg, clv);
+    swiglu_tile<LORA, E, TM, decltype(op), decltype(a), decltype(bg)>(op, a, bg, bv, m0, n0, sa, sw, Hb, p, clg, clv);
   } else {
     auto a = tA.slice(0, m0);
-    swiglu_tile<LORA, TM, decltype(op), decltype(a), decltype(bg)>(op, a, bg, bv, m0, n0, sa, sw, Hb, p, clg, clv);
+    swiglu_tile<LORA, E, TM, decltype(op), decltype(a), decltype(bg)>(op, a, bg, bv, m0, n0, sa, sw, Hb, p, clg, clv);
   }
 }
 
@@ -626,10 +691,10 @@ inline void gated_residual_tile_kloop(dmat<int8_t> tA, dmat<int8_t> tW, int m0, 
   }
   if constexpr (POST) {
     auto cp = lora_up<TM, TN, NSG>(la.LT, la.LB, la.lp, m0, la.col0, la.brow);
-    gated_residual_epi<true, TM, TN>(c, m0, n0, sa, sw, Y, mod, ada, p, cp);
+    gated_residual_epi<true, int8_t, TM, TN>(c, m0, n0, sa, sw, Y, mod, ada, p, cp);
   } else {
     int none = 0;
-    gated_residual_epi<false, TM, TN>(c, m0, n0, sa, sw, Y, mod, ada, p, none);
+    gated_residual_epi<false, int8_t, TM, TN>(c, m0, n0, sa, sw, Y, mod, ada, p, none);
   }
 }
 
@@ -783,3 +848,38 @@ template [[host_name("image_dit_fc1_swiglu_kloop")]] [[kernel]] void
 dit_fc1_swiglu_kloop<H3_IMAGE_FC1_TM, H3_IMAGE_FC1_TN, H3_IMAGE_FC1_NSG, H3_IMAGE_FC1_GM, H3_IMAGE_FC1_BK>(
     device int8_t *, device int8_t *, device const float *, device const float *, device bfloat *,
     constant SwiGluParams &, uint2, uint2);
+
+// The 16-bit fc1 + SwiGLU: A bf16 [M][K] (the producer's x), W bf16 [2F][K]; bindings as the int8 kernels', without
+// the scales (2, 3). GM: the tile swizzle, compiled in as the int8 kernels'.
+template <int TM, int TNH, int NSG, int GM>
+kernel void dit16_fc1_swiglu(device bfloat *A [[buffer(0)]], device bfloat *W [[buffer(1)]],
+                             device bfloat *Hb [[buffer(4)]], constant SwiGluParams &p [[buffer(5)]],
+                             uint2 tg0 [[threadgroup_position_in_grid]], uint2 ng [[threadgroups_per_grid]]) {
+  threadgroup_barrier(mem_flags::mem_threadgroup);  // simdgroups start the K loop together
+  const uint2 tg = swz(tg0, ng, GM);
+  int none = 0;
+  device const float *unused = (device const float *)Hb;
+  fc1_swiglu_kernel<false, TM, TNH, NSG, int, bfloat>(A, W, unused, unused, Hb, p, tg, none, none);
+}
+template <int TM, int TNH, int NSG, int GM>
+kernel void dit16_fc1_swiglu_lora(device bfloat *A [[buffer(0)]], device bfloat *W [[buffer(1)]],
+                                  device bfloat *Hb [[buffer(4)]], constant SwiGluParams &p [[buffer(5)]],
+                                  device const half *LT [[buffer(6)]], device const bfloat *LB [[buffer(7)]],
+                                  constant LoraUpParams &lp [[buffer(8)]],
+                                  uint2 tg0 [[threadgroup_position_in_grid]], uint2 ng [[threadgroups_per_grid]]) {
+  threadgroup_barrier(mem_flags::mem_threadgroup);  // simdgroups start the K loop together
+  const uint2 tg = swz(tg0, ng, GM);
+  device const float *unused = (device const float *)Hb;
+  fc1_swiglu_kernel_post<TM, NSG, bfloat>(A, W, unused, unused, Hb, p, tg, LoraArgs{LT, LB, lp, 0, 0});
+}
+#define FC116_ARGS device bfloat *, device bfloat *, device bfloat *, constant SwiGluParams &, uint2, uint2
+#define FC116_LORA_ARGS                                                                                      \
+  device bfloat *, device bfloat *, device bfloat *, constant SwiGluParams &, device const half *,           \
+      device const bfloat *, constant LoraUpParams &, uint2, uint2
+template [[host_name("dit16_fc1_swiglu")]] [[kernel]] void
+dit16_fc1_swiglu<H3_LINEAR_TM, H3_LINEAR_TN, H3_LINEAR_NSG, 4>(FC116_ARGS);
+template [[host_name("dit16_fc1_swiglu_32x128x4")]] [[kernel]] void dit16_fc1_swiglu<32, H3_LINEAR_TN, 4, 4>(FC116_ARGS);
+template [[host_name("dit16_fc1_swiglu_lora")]] [[kernel]] void
+dit16_fc1_swiglu_lora<H3_LINEAR_TM, H3_LINEAR_TN, H3_LINEAR_NSG, 4>(FC116_LORA_ARGS);
+template [[host_name("dit16_fc1_swiglu_lora_32x128x4")]] [[kernel]] void
+dit16_fc1_swiglu_lora<32, H3_LINEAR_TN, 4, 4>(FC116_LORA_ARGS);

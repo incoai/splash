@@ -14,10 +14,12 @@ struct QkFixProducerParams {
   float eps;
 };
 
-// dit_qkfix_qkv: fp16 q / k / v GEMM with an fp32 QK-norm / RoPE epilogue (raw q / k rows as QkvParams)
+// dit_qkfix_qkv: fp16 q / k / v GEMM with an fp32 QK-norm / RoPE epilogue (raw q / k rows as QkvParams); dit16_qkv:
+// the same on bf16 x and W, N = 3 parts or 4 with the VSA compression gate's rows
 struct QkFixQkvParams {
   int32_t M, N, K, H;
   int32_t Spad, row0, flags, rspad;
   int32_t rtext, rv0, rv1, swizzle;
   float eps;
+  int32_t ldg;  // the 16-bit kernels' gate target's row stride (N of 4 parts); 0 without gate rows
 };

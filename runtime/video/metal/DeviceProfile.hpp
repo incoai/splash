@@ -90,6 +90,14 @@ struct Profile {
   const char *loraDown, *loraDownHalf;  // ops::loraDown (int8 rows), ops::loraDownHalf (fp16 rows)
   // ... with qkFixTileRows
   const char *qkfixQkv, *qkfixQkvLora;  // ops::qkfixQkv
+  // The 16-bit family (a step on the original bf16 weights; bf16 x bf16 -> fp32): its GEMMs' tile and kernels, the
+  // q / k / v GEMM's tile rows (x 128 columns, 4 simdgroups). Its attention is the QKFIX kernels'.
+  Tile linear16Tile;
+  int32_t qkv16TileRows;
+  const char *qkv16, *qkv16Lora;            // ops::qkv16
+  const char *residual16, *residual16Lora;  // ops::gatedResidual16
+  const char *fc116, *fc116Lora;            // ops::fc1SwiGlu16
+  const char *loraDown16;                   // ops::loraDown16 (bf16 rows)
   // ... and the attention kernels
   const char *windowAttention, *windowAttentionQkFix;  // ops::window, ops::windowQkFix
   const char *vsaAttention, *vsaAttentionDense, *vsaAttentionQkFix, *vsaAttentionQkFixDense;  // ops::vsaAttention
@@ -157,6 +165,15 @@ inline constexpr Profile kM5{
     .loraDownHalf = "dit_lora_down_f16",
     .qkfixQkv = "dit_qkfix_qkv",
     .qkfixQkvLora = "dit_qkfix_qkv_lora",
+    .linear16Tile = {H3_LINEAR_TM, H3_LINEAR_TN, H3_LINEAR_NSG},
+    .qkv16TileRows = H3_QKFIX_TM,
+    .qkv16 = "dit16_qkv",
+    .qkv16Lora = "dit16_qkv_lora",
+    .residual16 = "dit16_gated_residual",
+    .residual16Lora = "dit16_gated_residual_lora",
+    .fc116 = "dit16_fc1_swiglu",
+    .fc116Lora = "dit16_fc1_swiglu_lora",
+    .loraDown16 = "dit16_lora_down",
     .windowAttention = "dit_window_attention",
     .windowAttentionQkFix = "dit_qkfix_window_attention",
     .vsaAttention = "dit_vsa_attention",
@@ -249,7 +266,8 @@ static_assert([] {
   for (const Profile *p : kProfiles)
     if (64 % p->fc1LoraTile.tm != 0 ||
         p->fc1LoraTile.tn != (p->fc1LoraRun ? H3_FC1_RUN_TN : H3_LINEAR_TN) ||
-        (p->fc1LoraRun != 0 && p->fc1LoraRun != H3_FC1_RUN_TN))
+        (p->fc1LoraRun != 0 && p->fc1LoraRun != H3_FC1_RUN_TN) || 64 % p->linear16Tile.tm != 0 ||
+        p->linear16Tile.tn != H3_LINEAR_TN)
       return false;
   return true;
 }());

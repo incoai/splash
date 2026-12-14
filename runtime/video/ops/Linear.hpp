@@ -67,4 +67,23 @@ void gatedResidual(Encoder &e, const device::Profile &profile, ProducerOut in, i
 void fc1SwiGlu(Encoder &e, const device::Profile &profile, ProducerOut in, int32_t rows, BufferView weight,
                BufferView weightScale, BufferView hidden, const LoraBinding &lora = {});
 
+// ---- The 16-bit family: a step on the original bf16 weights. x and W are bf16 as the model has them (no Hadamard,
+// no int8, no scales); the epilogues are the int8 GEMMs'. The q / k / v GEMM is ops::qkv16 (video/ops/QkFix.hpp).
+// RMSNorm(X) * w * (1 + scale[mod]) + shift[mod] -> bf16 [rows][5376].
+void norm16(Encoder &e, BufferView x, int32_t rows, BufferView normWeight, BufferView ada, AdaRow shift, AdaRow scale,
+            BufferView tags, BufferView out);
+// softmax gate (.) attention output -> bf16 [rows][7168].
+void gated16(Encoder &e, BufferView attention, BufferView softmaxGate, int32_t rows, BufferView out);
+// T = scale (A x) of bf16 rows x [rows][K]; A unrotated.
+void loraDown16(Encoder &e, const device::Profile &profile, BufferView x, int32_t rows, int32_t K,
+                const LoraBinding &lora);
+// X[row] += gate[mod[row]] * (in W^T (+ LoRA)): in bf16 [rows][K] (gated16's output, the SwiGLU output h, or the
+// branch readout), W bf16 [5376][K].
+void gatedResidual16(Encoder &e, const device::Profile &profile, BufferView in, int32_t rows, int32_t K,
+                     BufferView weight, BufferView x, BufferView tags, BufferView ada, AdaRow gate,
+                     const LoraBinding &lora = {});
+// h = silu(g) * v of in bf16 [rows][5376] (norm16's output) and W bf16 [2 x 14336][5376] -> bf16 [rows][14336].
+void fc1SwiGlu16(Encoder &e, const device::Profile &profile, BufferView in, int32_t rows, BufferView weight,
+                 BufferView hidden, const LoraBinding &lora = {});
+
 } // namespace splash::video::ops

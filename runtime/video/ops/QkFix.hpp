@@ -24,4 +24,11 @@ void qkfixQkv(Encoder &e, const device::Profile &profile, BufferView in, int32_t
               BufferView splitDims, BufferView qNorm, BufferView kNorm, BufferView rope, const QkFixTargets &out,
               const LoraBinding &lora = {});
 
+// The 16-bit family's q / k / v GEMM (a step on the original bf16 weights): in bf16 [rows][5376] (ops::norm16),
+// weight bf16 [parts x 7168][5376], parts 3 (q, k, v) or 4 with the VSA compression gate's rows, whose output goes
+// fp16 row-major to gate [rows][gateStride]. The epilogue and targets are qkfixQkv's; splitDims as its (-1: none).
+void qkv16(Encoder &e, const device::Profile &profile, BufferView in, int32_t rows, BufferView weight, int32_t parts,
+           BufferView splitDims, BufferView qNorm, BufferView kNorm, BufferView rope, const QkFixTargets &out,
+           BufferView gate = {}, int32_t gateStride = 0, const LoraBinding &lora = {});
+
 } // namespace splash::video::ops

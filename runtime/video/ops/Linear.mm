@@ -2,6 +2,7 @@
 
 #include "video/metal/DeviceProfile.hpp"
 #include "metal/abi/video/LinearABI.h"
+#include "metal/abi/video/QkFixABI.h"
 
 #include <algorithm>
 
@@ -189,6 +190,77 @@ void fc1SwiGlu(Encoder &e, const device::Profile &profile, ProducerOut in, int32
       e.bytes(loraUp(lora, m, 2 * F), 8);
     }
     e.dispatch(gemmGrid(tile, F, m), gemmThreads(tile));
+  });
+}
+
+// ---- the 16-bit family
+void norm16(Encoder &e, BufferView x, int32_t rows, BufferView normWeight, BufferView ada, AdaRow shift, AdaRow scale,
+            BufferView tags, BufferView out) {
+  const QkFixProducerParams p{rows, D, kAdaStride, static_cast<int32_t>(shift) * D, static_cast<int32_t>(scale) * D,
+                              device::kNormEps};
+  e.pipeline("dit16_producer_norm");
+  e.bind(x, 0);
+  e.bind(out, 1);
+  e.bind(tags, 2);
+  e.bind(normWeight, 3);
+  e.bind(ada, 4);
+  e.bytes(p, 5);
+  e.dispatch(size3(rows, 1, 1), size3(256, 1, 1));
+}
+
+void gated16(Encoder &e, BufferView attention, BufferView softmaxGate, int32_t rows, BufferView out) {
+  const GatedProducerParams p{rows, C, 0, C, H};
+  e.pipeline("dit16_producer_gated");
+  e.bind(attention, 0);
+  e.bind(softmaxGate, 2);
+  e.bind(out, 3);
+  e.bytes(p, 6);
+  e.dispatch(size3(rows, 1, 1), size3(224, 1, 1));
+}
+
+void loraDown16(Encoder &e, const device::Profile &profile, BufferView x, int32_t rows, int32_t K,
+                const LoraBinding &lora) {
+  loraDownRows(e, profile, profile.loraDown16, x, 2, {}, rows, K, lora);
+}
+
+void gatedResidual16(Encoder &e, const device::Profile &profile, BufferView in, int32_t rows, int32_t K,
+                     BufferView weight, BufferView x, BufferView tags, BufferView ada, AdaRow gate,
+                     const LoraBinding &lora) {
+  if (lora) loraDown16(e, profile, in, rows, K, lora);
+  e.pipeline(lora ? profile.residual16Lora : profile.residual16);
+  rowChunks(profile, rows, [&](int32_t r0, int32_t m) {
+    const GatedResidualParams p{m, D, K, D, kAdaStride, static_cast<int32_t>(gate) * D, profile.residualSwizzle};
+    e.bind(in + size_t(r0) * K * 2, 0);
+    e.bind(weight, 1);
+    e.bind(x + size_t(r0) * D * 2, 4);
+    e.bind(tags + size_t(r0), 5);
+    e.bind(ada, 6);
+    e.bytes(p, 7);
+    if (lora) {
+      e.bind(loraRows(lora, r0), 8);
+      e.bind(lora.b, 9);
+      e.bytes(loraUp(lora, m, D), 10);
+    }
+    e.dispatch(gemmGrid(profile.linear16Tile, D, m), gemmThreads(profile.linear16Tile));
+  });
+}
+
+void fc1SwiGlu16(Encoder &e, const device::Profile &profile, BufferView in, int32_t rows, BufferView weight,
+                 BufferView hidden, const LoraBinding &lora) {
+  if (lora) loraDown16(e, profile, in, rows, D, lora);
+  e.pipeline(lora ? profile.fc116Lora : profile.fc116);
+  rowChunks(profile, rows, [&](int32_t r0, int32_t m) {
+    const SwiGluParams p{m, D, F};
+    e.bind(in + size_t(r0) * D * 2, 0);
+    e.bind(weight, 1);
+    e.bind(hidden + size_t(r0) * F * 2, 4);
+    e.bytes(p, 5);
+    if (lora) {
+      e.bind(loraRows(lora, r0), 6);
+      e.bind(lora.b, 7);
+      e.bytes(loraUp(lora, m, 2 * F), 8);
+    }
+    e.dispatch(gemmGrid(profile.linear16Tile, F, m), gemmThreads(profile.linear16Tile));
   });
 }
 

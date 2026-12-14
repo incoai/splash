@@ -3,6 +3,7 @@
 //   dit_lora_down      x the int8 rows of a DiT GEMM's input (Hadamard-rotated, one fp32 scale per row) x A bf16
 //                      (rotated as the int8 weights): int8 x bfloat -> float, times the row's scale
 //   dit_lora_down_f16  x fp16 rows (the QKFIX blocks' unrotated q / k / v GEMM input) x A bf16: half x bfloat -> float
+//   dit16_lora_down    x bf16 rows (the 16-bit GEMMs' unrotated input) x A bf16: bfloat x bfloat -> float
 // Rows past M are not written (the up-projection's rows past M are discarded).
 #include "metal/abi/video/LinearABI.h"
 #include "metal/kernels/video/common/tensor.h"
@@ -55,3 +56,7 @@ template [[host_name("dit_lora_down_f16")]] [[kernel]] void
 dit_lora_down<H3_LINEAR_TM, H3_LORA_RANK, H3_LINEAR_NSG, half, false>(device half *, device bfloat *,
                                                                       device const float *, device half *,
                                                                       constant LoraDownParams &, uint2);
+template [[host_name("dit16_lora_down")]] [[kernel]] void
+dit_lora_down<H3_LINEAR_TM, H3_LORA_RANK, H3_LINEAR_NSG, bfloat, false>(device bfloat *, device bfloat *,
+                                                                        device const float *, device half *,
+                                                                        constant LoraDownParams &, uint2);
