@@ -264,6 +264,10 @@ struct MoeCalibration final {
   // this many an expert runs 64-row expert tiles (MoeExpertTile::M64); kNever
   // never.
   uint32_t wideTileRoutes;
+  // Whether a decode step runs its gate/up and down passes in one dispatch
+  // (MoeConfig::chainedPasses). Chaining helps Apple9-11; on Apple8 it took
+  // 21.0 ms a 40-layer cycle against 17.4 ms apart.
+  bool chaining = true;
 };
 
 // The DFlash2 draft's decode kernels: the threadgroups every four cores keep
@@ -694,8 +698,16 @@ inline constexpr AttentionCalibration kApple10Attention{.pagesPerSplit = 32,
 // history reads a split every 128 pages: 6.45 ms against 9.05 for 32 on the
 // same case (29% less), 16 rows 13.18 against 13.70, a 512-row prefill
 // command at 131,072 390.5 against 415.4 (6% less). INT8 queries stay from 8
-// pages: 4, 16 and 32 measured within 4% of it at 131,072.
-inline constexpr AttentionCalibration kApple8Attention{.pagesPerSplit = 128, .int8QueriesFromPages = 8};
+// pages: 4, 16 and 32 measured within 4% of it at 131,072. Relative
+// attention takes Apple9's tiles (it shares that pipe) and sparse verify
+// lanes fill four threadgroups a core, as Apple9 and Apple10 do.
+inline constexpr AttentionCalibration kApple8Attention{.pagesPerSplit = 128,
+                                                       .int8QueriesFromPages = 8,
+                                                       .directRows = 16,
+                                                       .boundedRescaleRows = 24,
+                                                       .decodeThreadgroupsPerFourCores = kNever,
+                                                       .decodeWideThreadgroupsPerFourCores = kNever,
+                                                       .sparseVerifyThreadgroupsPerCore = 4};
 
 inline constexpr AttentionCalibration kApple9Attention = [] {
   AttentionCalibration row = kApple10Attention;
@@ -878,6 +890,10 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
   // rows at every core count.
   const bool apple9Rows = gpu == GpuClass::Apple8 || gpu == GpuClass::Apple9;
   moe.narrowRows = apple9Rows ? kApple9MoeNarrowRows : kApple10MoeNarrowRows;
+  if (gpu == GpuClass::Apple8) {
+    moe.wideTileRoutes = 64;
+    moe.chaining = false;
+  }
   if (!apple9Rows)
     return {cores,
             gpu == GpuClass::Apple11            ? kApple11Projection
