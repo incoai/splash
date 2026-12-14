@@ -2319,7 +2319,16 @@ kernel may follow an address to the entries of the table it names.
 KV pages live in extents: ordinary shared Metal buffers of one size per pool,
 between half and one and a half times 128 MiB, in which every tensor region of
 each attention layer starts 64 KiB-aligned, sized to leave the fewest of the
-budget's pages unused (`Layout::extentPagesFor`). A page has a region for
+budget's pages unused, nearest the target on a tie, and never a multiple of a
+smaller size, which would leave no fewer over (`Layout::extentPagesFor`). What
+one request holds beside other memory, its images or other lanes' states, is
+the whole extents of its pool in the rest, and no more than the pool of any
+larger budget holds in its own extents beside the same memory
+(`EngineMemoryPlan::residentTokensBeside`): a larger budget may take a size that
+leaves more of that rest over, yet must never hold less beside an image than a
+smaller one. The comparison is among budgets whose plans keep the same parts
+in memory: it does not extend across the budget at which routed experts go
+from streamed to loaded whole. A page has a region for
 each of its slots (`Layout::pageSlots`): every layer's without a window. A
 layout with a sliding window (`Layout::windowTokens`, over the layers
 `windowedLayers` names) gives a page a slot for each layer no window bounds,
@@ -2542,8 +2551,11 @@ take is skipped, not a stop:
    resource wait's pace with a count afresh, and fails with
    `capacity_exhausted` only once nothing else holds memory it could get: no
    other request's KV or state in memory, no cached unit it may take, no write
-   in flight, and the store at its floor (`Engine::judge`). The resource wait
-   bounds the retries (`resource_timeout`).
+   in flight, and the store at its floor (`Engine::judge`). A request with
+   its KV in memory whose cached prefix holds its images fails so with the
+   prefix left cached where the images would not fit beside its KV without
+   it (`Engine::imagesFit`), since letting the prefix go would not let it
+   start. The resource wait bounds the retries (`resource_timeout`).
 
 Once a unit the claim reached waits for a transfer, it takes nothing past
 step 4.
@@ -3809,9 +3821,10 @@ write started, `Cache::owesCopies`; otherwise even a release down to its floor
 does not cover what it lacks). Beside its sentence the failure says what the
 request lacked and the prompt tokens that holds it now (`CapacityShortfall`
 on the Error frame: for a Resident lane its KV and the free blocks beside,
-less the rows its decode step verifies; for an image refused at its start
-the plan's KV beside its vision memory; for a start refused at the SSD cache
-what memory or the quota holds), by which the server answers 400
+less the rows its decode step verifies; for images refused before their
+request takes a lane the plan's KV beside their vision memory; for a start
+refused at the SSD cache what memory or the quota holds), by which the server
+answers 400
 `context_length_exceeded` with that limit's advice; retrying it fails the
 same way.
 
@@ -4204,7 +4217,9 @@ queued start does, its prefix kept, and can end at the resource wait's limit
 rather than start cold; a lone start gives its state's lease up only when
 nothing else can free memory (`Engine::judge` fails), and its start then
 restores what the cache still holds and reports a state its claim took as
-lost. Matched KV restores start from the root toward
+lost; one whose images would not fit without that state fails instead, the
+state left cached ([memory rules](#memory-rules), 9). Matched KV restores
+start from the root toward
 the selected state, in that order as the tier takes them, with the state read
 alongside. Cancellation drops unsubmitted, unshared reads; submitted transfers
 drain before their buffers can be reused. Restored states remain usable even

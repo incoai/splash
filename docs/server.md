@@ -532,11 +532,22 @@ prompt through the command that writes the images' last rows cannot fit
 together in what a lone request's claims take, the plan's whole KV extents
 with a [streamed expert store](#streamed-experts) at its floor: building the
 scratch would otherwise reclaim every cached prefix before the request failed
-for its KV. Past that command the images' memory can be reclaimed, so an image
+for its KV. The KV counted is no more than a larger `--max-memory` whose plan
+keeps the same parts in memory would hold beside the images, so that among
+such budgets more memory never refuses an image prompt less memory takes.
+The comparison does not extend across the budget at which routed experts go
+from streamed to loaded whole: above it a lone request no longer has the
+store's memory above its floor to take.
+Past that command the images' memory can be reclaimed, so an image
 early in a long prompt does not count against the rest of it. Where its KV can go to the [SSD cache](#kv-on-the-ssd) in
 less memory, it goes there instead, and is refused only where that cache
-cannot take it. Its message names the tokens of KV that fit beside its
-images. The client is told the prompt tokens memory holds the request now,
+cannot take it. The images a cached prefix holds are not encoded again and
+take none of that memory. Where memory has no room for the request beside
+that prefix and nothing else can free any, it would let the prefix go and
+encode them too: where they cannot fit then, it is refused the same way
+instead, as it starts or resumes, and the prefix stays cached. Its message
+names the tokens of KV that fit beside its images. The client is told the
+prompt tokens memory holds the request now,
 where the engine can say it and the prompt is what does not fit, and what
 helps, which the log line names too: a shorter conversation, or a larger
 `--max-memory` where one was set below the Mac's memory; for an image a
