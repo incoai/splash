@@ -306,6 +306,9 @@ struct KernelCalibration final {
   // second, by GPU family and core count), which the laws take per core over `cores`; 0 for a device that reports
   // no core count.
   uint64_t memoryBytesPerSecond = 0;
+  // Apple8's fast cos/sin are off by up to 4e-2 at long-context RoPE angles,
+  // where the tables must stay within 1e-6: its RoPE takes precise trig.
+  bool preciseRope = false;
 
   [[nodiscard]] static KernelCalibration of(const DeviceCapabilities &device) noexcept;
 };
@@ -684,6 +687,16 @@ inline constexpr AttentionCalibration kApple10Attention{.pagesPerSplit = 32,
 // 2.46-2.58; the old 4 of 16 rows took 3.07), four lanes over 8K tokens 7-8%
 // faster at 8 splits each than at 2 (8 rows 1.81 ms against 1.95, 16 rows
 // 2.47 against 2.64; 10-core M4).
+
+// Apple8 (M2) scores INT8 queries faster than BF16 ones: measured on a
+// 38-core M2 Max, one 27B attention layer, 8 verify rows: 9.30 -> 6.58 ms at
+// 131,072 tokens and 18.41 -> 11.98 at 249,935 (repeat 5, fused graphs); its
+// history reads a split every 128 pages: 6.45 ms against 9.05 for 32 on the
+// same case (29% less), 16 rows 13.18 against 13.70, a 512-row prefill
+// command at 131,072 390.5 against 415.4 (6% less). INT8 queries stay from 8
+// pages: 4, 16 and 32 measured within 4% of it at 131,072.
+inline constexpr AttentionCalibration kApple8Attention{.pagesPerSplit = 128, .int8QueriesFromPages = 8};
+
 inline constexpr AttentionCalibration kApple9Attention = [] {
   AttentionCalibration row = kApple10Attention;
   row.int8QueriesFromPages = kNever;
@@ -850,8 +863,10 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
   const uint32_t cores = device.plannedGpuCores();
   const GpuClass gpu = device.gpuClass();
   AttentionCalibration attention =
-      gpu != GpuClass::Apple9 ? kApple10Attention
-                              : cores <= kApple9SmallGpuCores ? kApple9SmallAttention : kApple9Attention;
+      gpu == GpuClass::Apple8         ? kApple8Attention
+      : gpu != GpuClass::Apple9       ? kApple10Attention
+      : cores <= kApple9SmallGpuCores ? kApple9SmallAttention
+                                      : kApple9Attention;
   attention.cores = cores;
   attention.memoryBytesPerSecond = device.memoryBytesPerSecond;
   const bool pro = gpu == GpuClass::Apple10 && cores >= kApple10ProGpuCores && cores < kApple10LargeGpuCores;
@@ -859,16 +874,20 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
                        : cores < kApple10ProMoeFromCores ? kApple10SixteenCoreMoe
                                                          : kApple10ProMoe;
   if (gpu == GpuClass::Apple10) moe.partitions = pro ? kApple10ProMoePartitions : kApple10MoePartitions;
-  moe.narrowRows = gpu == GpuClass::Apple9 ? kApple9MoeNarrowRows : kApple10MoeNarrowRows;
-  if (gpu != GpuClass::Apple9)
+  // Apple8 multiplies on the FP32 pipe as Apple9 does: it takes the Apple9
+  // rows at every core count.
+  const bool apple9Rows = gpu == GpuClass::Apple8 || gpu == GpuClass::Apple9;
+  moe.narrowRows = apple9Rows ? kApple9MoeNarrowRows : kApple10MoeNarrowRows;
+  if (!apple9Rows)
     return {cores,
             gpu == GpuClass::Apple11            ? kApple11Projection
             : cores >= kApple10LargeGpuCores ? kApple10LargeProjection
                                               : kApple10Projection,
             kApple10FloatTile, kApple10DenseTile, attention, moe, kApple10Draft, kApple10Gdn, kHyperNorm,
-            device.memoryBytesPerSecond};
+            device.memoryBytesPerSecond, gpu == GpuClass::Apple8};
   return {cores, cores > kApple9ProGpuCores ? kApple9LargeProjection : kApple9Projection, kApple9FloatTile,
-          kApple9DenseTile, attention, moe, kApple10Draft, kApple9Gdn, kHyperNorm, device.memoryBytesPerSecond};
+          kApple9DenseTile, attention, moe, kApple10Draft, kApple9Gdn, kHyperNorm, device.memoryBytesPerSecond,
+          gpu == GpuClass::Apple8};
 }
 
 } // namespace splash::ops

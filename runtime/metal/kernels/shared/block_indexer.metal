@@ -147,11 +147,11 @@ kernel void block_indexer_project_keys(device const float *key [[buffer(0)]],
 inline void indexer_pool_store(float sum, BlockIndexerBlock block, device const float *key_norm,
                                device const float *inverse_frequencies, float rope_scale, device bfloat *out,
                                threadgroup float *scratch, threadgroup float *rotated, threadgroup float *cosine,
-                               threadgroup float *sine, uint tid, uint lane, uint sg) {
+                               threadgroup float *sine, uint tid, uint lane, uint sg, bool precise) {
   // The block's row of the target's RoPE table, scaled as the queries' are.
   if (tid < kPairs) {
-    const float2 rope =
-        target_rope_pair(uint3(block.rope[0], block.rope[1], block.rope[2]), inverse_frequencies, tid, rope_scale);
+    const float2 rope = target_rope_pair_for(precise, uint3(block.rope[0], block.rope[1], block.rope[2]),
+                                             inverse_frequencies, tid, rope_scale);
     cosine[tid] = rope.x;
     sine[tid] = rope.y;
   }
@@ -190,7 +190,7 @@ kernel void block_indexer_pool(device const BlockIndexerBlock *blocks [[buffer(0
   }
   indexer_pool_store(sum, block, key_norm, inverse_frequencies, p.rope_scale,
                      indexer_block_key(index_table, p.index_offset, block.position / kBlock), scratch, rotated,
-                     cosine, sine, tid, lane, sg);
+                     cosine, sine, tid, lane, sg, p.precise != 0u);
 }
 
 // Threadgroup (row, lane) of 128 threads over a verify step's lanes' rows on
@@ -209,7 +209,7 @@ inline void indexer_pool_tree_row(device const BlockIndexerBlock *blocks, device
                                   device const float *inverse_frequencies, device bfloat *block_keys,
                                   constant BlockIndexerTreeParams &p, uint row, uint batch, threadgroup float *scratch,
                                   threadgroup float *rotated, threadgroup float *cosine, threadgroup float *sine,
-                                  uint tid, uint lane, uint sg) {
+                                  uint tid, uint lane, uint sg, bool precise) {
   if (!indexer_lane(batch, p.lanes)) return;
   const SplashLaneRows rows = lane_rows[batch];
   if (row >= rows.rows) return;
@@ -231,7 +231,7 @@ inline void indexer_pool_tree_row(device const BlockIndexerBlock *blocks, device
                                               : pending[t * kDimension + tid]);
   indexer_pool_store(sum, block, key_norm, inverse_frequencies, p.rope_scale,
                      block_keys + (ulong(rows.first) + row) * kDimension, scratch, rotated, cosine, sine, tid, lane,
-                     sg);
+                     sg, precise);
 }
 
 kernel void block_indexer_pool_tree(device const BlockIndexerBlock *blocks [[buffer(0)]],
@@ -256,7 +256,7 @@ kernel void block_indexer_pool_tree(device const BlockIndexerBlock *blocks [[buf
   indexer_pool_tree_row(blocks, keys, tree, lane_rows,
                         SPLASH_LANE_BINDING(group.y, pending0, pending1, pending2, pending3, pending4, pending5, pending6, pending7),
                         key_norm, inverse_frequencies, block_keys, p, group.x, group.y, scratch, rotated, cosine,
-                        sine, tid, lane, sg);
+                        sine, tid, lane, sg, p.precise != 0u);
 }
 
 // A verify step's projection and pool in one dispatch: threadgroup (row,
@@ -298,7 +298,7 @@ kernel void block_indexer_project_pool_tree(device const float *query [[buffer(0
   indexer_pool_tree_row(blocks, key, tree, lane_rows,
                         SPLASH_LANE_BINDING(group.z, pending0, pending1, pending2, pending3, pending4, pending5, pending6, pending7),
                         key_norm, inverse_frequencies, block_keys, p.tree, group.x, group.z, scratch, rotated,
-                        cosine, sine, tid, lane, sg);
+                        cosine, sine, tid, lane, sg, p.tree.precise != 0u);
 }
 
 // One layer's pending keys of a lane after its tokens before `end` (a thread
