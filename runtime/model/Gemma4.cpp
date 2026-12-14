@@ -59,8 +59,9 @@ Gemma4Weights loadGemma4Weights(metal::MetalBackend &backend, Gemma4Layout layou
           if (gguf)
             result.ropeFactors =
                 file.section(uint64_t{layout.fullAttentionRotaryPairs} * kFloat32Bytes, "rope-factors");
-          // Under an output keep-list the rows of its tokens alone, and of
-          // each vocabulary token its row, the first that holds it.
+          // Under an output keep-list the rows of its tokens alone, of each
+          // vocabulary token its row, the first that holds it, and of each
+          // row but the padding its token (a DFlash2 draft's columns).
           const std::span<const uint32_t> kept =
               gguf ? std::span<const uint32_t>{}
                    : std::get<std::reference_wrapper<SafetensorsTargetLoader>>(files).get().headRows();
@@ -72,6 +73,11 @@ Gemma4Weights loadGemma4Weights(metal::MetalBackend &backend, Gemma4Layout layou
             const std::span tokenRows(static_cast<uint32_t *>(result.headTokenRows.contents()), layout.vocabularySize);
             std::ranges::fill(tokenRows, ~0u);
             for (uint32_t row = rows; row-- > 0;) tokenRows[kept[row]] = row;
+            const uint32_t tokens = tokenRows[kept.back()] + 1;
+            result.headColumnTokens = {backend.allocateBuffer(tokens * sizeof(uint32_t),
+                                                              metal::BufferStorage::Shared, "head column tokens"),
+                                       tokens};
+            std::ranges::copy(kept.first(tokens), static_cast<uint32_t *>(result.headColumnTokens.tokens.contents()));
           }
           // bf16 logits would round near-ties together (readQwenTargetHead).
           result.logitsProjection.destination = ops::FloatOutput::Float32;

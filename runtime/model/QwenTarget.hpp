@@ -7,6 +7,7 @@
 #include "StateLayout.hpp"
 #include "WeightStore.hpp"
 #include "ops/GDN.hpp"
+#include "ops/DraftSelector.hpp"
 #include "ops/ExecutionPlans.hpp"
 #include "ops/LaneRows.hpp"
 #include "ops/Linear.hpp"
@@ -73,8 +74,10 @@ struct QwenTargetWeightsBase {
   ops::Projection logitsProjection;
   // Under an output keep-list, whose tokens' rows alone logitsProjection
   // holds, the row of each vocabulary token (U32), ~0 for a token it holds
-  // no row of; none without one.
+  // no row of; none without one. And the token of each of its rows, but for
+  // the padding that repeats its last (a DFlash2 draft's selector's columns).
   metal::MetalBuffer headTokenRows;
+  ops::DraftColumnTokens headColumnTokens;
   ops::EmbeddingWeights tokenEmbedding;
   std::vector<WeightFileRecord> files;
   uint64_t actualAllocatedBytes = 0;
@@ -548,6 +551,10 @@ public:
 
   [[nodiscard]] const ops::Projection &
   vocabularyProjection() const noexcept;
+  // Its head's tokens under an output keep-list (QwenTargetWeightsBase).
+  [[nodiscard]] const ops::DraftColumnTokens &headColumnTokens() const noexcept {
+    return weightsBase_.headColumnTokens;
+  }
   // A prefill command of one or more chunks (a prefill group), run layer by
   // layer: a layer of each chunk in turn, then the next layer, so that a
   // layer whose experts stream loads the union of the chunks' experts once.

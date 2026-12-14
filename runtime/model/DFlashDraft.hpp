@@ -306,12 +306,16 @@ struct DFlashDraftStep final {
 // vocabulary to leave out, and its softcap on each candidate's score after
 // the selector's edge, as DFlash2 trains a draft of a softcapped head. Its
 // trees end at its target's stop tokens, `stopTokens` (ops::DraftSelector).
+// A head of an output keep-list's rows alone, whose tokens `kept` names, it
+// proposes those tokens from, its columns mapped to them as the selector
+// writes its candidates: the target's head finishes every other token to
+// -infinity, so a draft of one would be refused.
 class DFlashDraft final {
 public:
   DFlashDraft(const DFlashDraftWeights &weights, metal::MetalBackend &backend,
                const ops::ExecutionPlans &operators, const ops::Projection &head,
                ops::DraftVocabulary subset, ops::LogitFinishValues finish, ops::StopTokens stopTokens,
-               ops::DraftVocabulary narrowSubset = {});
+               ops::DraftVocabulary narrowSubset = {}, ops::DraftColumnTokens kept = {});
 
   // A lane's tokens that choose the vocabulary of its steps: the last of the
   // tokens it read and its anchor (vocabulary).

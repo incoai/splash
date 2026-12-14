@@ -165,15 +165,21 @@ DFlashDraft::DFlashDraft(const DFlashDraftWeights &weights,
                          const ops::ExecutionPlans &operators,
                          const ops::Projection &head, ops::DraftVocabulary subset,
                          ops::LogitFinishValues finish, ops::StopTokens stopTokens,
-                         ops::DraftVocabulary narrowSubset)
+                         ops::DraftVocabulary narrowSubset, ops::DraftColumnTokens kept)
     : weights_(weights), backend_(backend), operators_(operators),
-      selector_(finish.tokens, stopTokens), head_(head), subset_(subset), narrowSubset_(narrowSubset),
+      selector_(finish.tokens, stopTokens, kept), head_(head), subset_(subset), narrowSubset_(narrowSubset),
       finish_(finish), subsetHead_(subsetRows(backend, head, subset)),
       narrowSubsetHead_(subsetRows(backend, head, narrowSubset).plannedAs(subsetHead_.outputSize)),
       contextKvProjections_(contextKvRows(backend, weights)) {
   // A model loaded without a draft keeps one that is never encoded.
   if (weights.layout.absent())
     return;
+  if (kept.columns) {
+    if (kept.columns > head.outputSize || finish.tokens != weights.layout.vocabularySize || !(finish.softcap >= 0.0F) ||
+        subset != ops::DraftVocabulary{} || narrowSubset != ops::DraftVocabulary{})
+      throw std::invalid_argument("a draft over a head's kept rows proposes their tokens, of no subset");
+    return;
+  }
   if (head.outputSize != weights.layout.vocabularySize)
     throw std::invalid_argument("a draft's head is its vocabulary's");
   if (!finish.tokens || finish.tokens > head.outputSize || !(finish.softcap >= 0.0F) ||

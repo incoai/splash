@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
+#include <utility>
 
 namespace splash::ops {
 namespace {
@@ -20,10 +21,13 @@ constexpr uint32_t kEdgeThreads = 256;
 
 } // namespace
 
-DraftSelector::DraftSelector(uint32_t vocabulary, StopTokens stopTokens)
-    : vocabulary_(vocabulary), stopTokens_(stopTokens) {
+DraftSelector::DraftSelector(uint32_t vocabulary, StopTokens stopTokens, DraftColumnTokens kept)
+    : vocabulary_(vocabulary), stopTokens_(stopTokens), kept_(std::move(kept)) {
   if (!vocabulary)
     throw std::invalid_argument("invalid draft selector vocabulary");
+  if (kept_.columns > vocabulary || !kept_.columns != !kept_.tokens)
+    throw std::invalid_argument("a draft head's kept tokens are some of its vocabulary's");
+  if (kept_.columns) requireBytes(kept_.tokens, uint64_t{kept_.columns} * sizeof(uint32_t), "draft column token");
 }
 
 DraftSelectorWorkspace DraftSelector::workspace(uint32_t positions) {
@@ -65,8 +69,10 @@ void DraftSelector::add(metal::CommandGraph &graph, const DraftSelectorBuffers &
     throw std::invalid_argument("invalid draft selector softcap");
   if (vocabulary.leading > vocabulary.trailing || vocabulary.trailing > vocabulary_ || !vocabulary.columns(vocabulary_))
     throw std::invalid_argument("a draft's tokens lie in its vocabulary");
+  if (kept_.columns && vocabulary != DraftVocabulary{})
+    throw std::invalid_argument("a draft over a head's kept tokens proposes from no subset");
   const uint32_t count = static_cast<uint32_t>(lanes.size());
-  const uint32_t columns = vocabulary.columns(vocabulary_);
+  const uint32_t columns = kept_.columns ? kept_.columns : vocabulary.columns(vocabulary_);
   if (stride < columns)
     throw std::invalid_argument("a draft's logits rows hold its tokens' columns");
   SelectorBatchParams params{};
@@ -77,6 +83,7 @@ void DraftSelector::add(metal::CommandGraph &graph, const DraftSelectorBuffers &
   params.leading = vocabulary.leading;
   params.trailing = vocabulary.trailing;
   params.shards = shards;
+  params.mapped = kept_.columns != 0;
   DraftTreeParams tree{};
   tree.lanes = count;
   tree.softcap = softcap;
@@ -129,8 +136,10 @@ void DraftSelector::add(metal::CommandGraph &graph, const DraftSelectorBuffers &
   requireBytes(buffers.treeDraws, treeRows * SPLASH_TREE_CHILDREN, "draft tree draw");
   requireBytes(buffers.treeNext, treeRows * SPLASH_DRAFT_CANDIDATES * sizeof(float), "draft tree next");
   requireBytes(buffers.treeCaps, treeRows * sizeof(float), "draft tree cap");
+  // Without kept tokens the kernel reads no column tokens: any buffer binds.
   graph.add("draft_select_top16_sharded",
-            {buffers.logits, buffers.partialIds, buffers.partialValues},
+            {buffers.logits, buffers.partialIds, buffers.partialValues,
+             kept_.columns ? kept_.tokens : buffers.partialIds},
             params, {uint64_t{count} * kPositions * shards, 1, 1});
   graph.add("draft_select_edges",
             {buffers.partialIds, buffers.partialValues, buffers.candidates,

@@ -194,7 +194,9 @@ static_assert(sizeof(ExcludedTokenParams) == 4 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
 // tokens of the vocabulary's (ops::DraftVocabulary) first: column c is token
 // c below `leading` and token c - leading + trailing from there. A row's
 // columns past them are a padded head's rows of no token, which the selector
-// never reads. The codebooks hold a row of each of the `vocabulary` tokens.
+// never reads. Where `mapped` is not 0 column c is instead token
+// column_tokens[c] (a head of an output keep-list's rows, leading and
+// trailing 0). The codebooks hold a row of each of the `vocabulary` tokens.
 // Each proposal row's top-16 takes `shards` shards of its columns, a power of
 // two from 2 to SPLASH_DRAFT_SAMPLING_MOST_SHARDS; their partials fill the
 // first of the partial values, and the edge tables follow the most shards'.
@@ -207,9 +209,10 @@ struct SelectorBatchParams {
   uint32_t leading;
   uint32_t trailing;
   uint32_t shards;
+  uint32_t mapped;
 };
 
-static_assert(sizeof(SelectorBatchParams) == 28 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
+static_assert(sizeof(SelectorBatchParams) == 32 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
               "Draft selector parameters are the same size on both sides");
 
 // The most tokens a host chain proposes: a verify block's rows after its

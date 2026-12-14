@@ -109,14 +109,14 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
                                    .floorBytes = options.expertFloorBytes,
                                    .floorShare = options.expertFloorShare,
                                    .readers = options.readers};
-  // An output keep-list's rows of the head, which a draftless Gemma 4 MLX
-  // checkpoint alone loads so (loadGemma4Weights): a DFlash2 draft views the
-  // whole head's rows.
+  // An output keep-list's rows of the head, which a Gemma 4 MLX checkpoint
+  // alone loads so (loadGemma4Weights); a DFlash2 draft proposes from the
+  // same rows (DFlashDraft).
   std::vector<uint32_t> headRows;
   if (!options.outputKeepList.empty()) {
     const Gemma4Layout *gemma = std::get_if<Gemma4Layout>(&descriptor.target);
-    if (!gemma || descriptor.targetSource != TargetSource::Safetensors || !descriptor.draft.absent())
-      throw WeightStoreError("--output-keep-list takes a Gemma 4 MLX checkpoint served without a draft");
+    if (!gemma || descriptor.targetSource != TargetSource::Safetensors)
+      throw WeightStoreError("--output-keep-list takes a Gemma 4 MLX checkpoint");
     headRows = readGemma4OutputKeepList(options.outputKeepList, *gemma);
   }
   TargetWeights target = std::visit(

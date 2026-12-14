@@ -7,8 +7,9 @@
 // thread; over a subset of the vocabulary (DraftVocabulary), its logits rows
 // hold the subset's tokens in order and the candidates are those tokens,
 // whose codebook rows the edges read, the anchor's whether or not the subset
-// holds it. The logits are fp32, and their order is decided below the bf16
-// spacing.
+// holds it; over a head of an output keep-list's rows (DraftColumnTokens),
+// column c is the c-th kept token. The logits are fp32, and their order is
+// decided below the bf16 spacing.
 //
 // The tree each lane grows from the candidates (draft_select_tree) must be a
 // brute-force reference's, row for row: every path that takes one of a
@@ -235,12 +236,12 @@ struct Fixture final {
 // selector must never read.
 Fixture makeFixture(MetalBackend &backend, uint32_t vocabulary, uint32_t lanes, Random &random,
                     std::span<const Pattern> patterns, float edgeScale, DraftVocabulary subset = {},
-                    uint32_t pad = 0) {
+                    uint32_t pad = 0, uint32_t keptColumns = 0) {
   Fixture f;
   f.vocabulary = vocabulary;
   f.lanes = lanes;
   f.subset = subset;
-  const uint32_t rows = lanes * kRows, columns = subset.columns(vocabulary);
+  const uint32_t rows = lanes * kRows, columns = keptColumns ? keptColumns : subset.columns(vocabulary);
   f.stride = columns + pad;
   const auto workspace = DraftSelector::workspace(lanes * kPositions);
   f.logits = allocate(backend, uint64_t{rows} * f.stride * sizeof(float));
@@ -608,15 +609,24 @@ void requireTree(const Fixture &f, uint32_t lane, uint32_t anchor, const std::ve
 // the previous one's, the lowest index among equal ones, and each row's draft
 // probability the largest of its candidates', the chain's confidence. Over
 // `tokens` of the vocabulary the candidates are the tokens of the rows'
-// largest columns.
+// largest columns; over a head of `kept` tokens' rows (an output keep-list,
+// DraftColumnTokens), those columns' kept tokens.
 void chainCase(MetalBackend &backend, uint32_t vocabulary, uint32_t lanes, uint32_t shards, DraftVocabulary tokens = {},
-               uint32_t pad = 0) {
-  Random random(0x5e1ec7 + uint64_t{vocabulary} * 8 + lanes * 2 + uint64_t{tokens.leading} * 16 + shards * 64);
-  const uint32_t columns = tokens.columns(vocabulary);
+               uint32_t pad = 0, std::span<const uint32_t> kept = {}) {
+  Random random(0x5e1ec7 + uint64_t{vocabulary} * 8 + lanes * 2 + uint64_t{tokens.leading} * 16 + shards * 64 +
+                kept.size() * 512);
+  const uint32_t keptColumns = static_cast<uint32_t>(kept.size());
+  const uint32_t columns = keptColumns ? keptColumns : tokens.columns(vocabulary);
   const std::array patterns{Pattern::Peaked, Pattern::Uniform, Pattern::Ties, Pattern::Sparse};
-  Fixture f = makeFixture(backend, vocabulary, lanes, random, patterns, 0.1F, tokens, pad);
+  Fixture f = makeFixture(backend, vocabulary, lanes, random, patterns, 0.1F, tokens, pad, keptColumns);
   f.shards = shards;
-  const DraftSelector selector(vocabulary);
+  DraftColumnTokens columnTokens;
+  if (keptColumns) {
+    columnTokens = {allocate(backend, kept.size_bytes()), keptColumns};
+    std::ranges::copy(kept, static_cast<uint32_t *>(columnTokens.tokens.contents()));
+  }
+  const DraftSelector selector(vocabulary, {}, columnTokens);
+  const auto tokenOf = [&](uint32_t column) { return keptColumns ? kept[column] : tokens.token(column); };
   std::vector<DraftTreeLane> trees;
   for (uint32_t lane = 0; lane < lanes; ++lane)
     trees.push_back({random.next() % vocabulary, kBlock - 1, 0, 1});
@@ -636,7 +646,7 @@ void chainCase(MetalBackend &backend, uint32_t vocabulary, uint32_t lanes, uint3
         const uint32_t id = f.candidates(lane)[position * kCandidates + rank];
         const float value = f.unary(lane)[position * kCandidates + rank];
         if (rank < expected.size())
-          require(id == tokens.token(expected[rank]) && value == row[expected[rank]],
+          require(id == tokenOf(expected[rank]) && value == row[expected[rank]],
                   "draft top-16 candidates differ from the exact sorted order of their tokens");
         else
           require(id == 0xFFFFFFFFU && value == -INFINITY, "draft top-16 padding lost the empty sentinel");
@@ -1649,6 +1659,17 @@ int main(int argc, char **argv) {
       for (const auto &[vocabulary, pad] : {std::pair{200058U, 6U}, std::pair{1003U, 21U}})
         for (const uint32_t lanes : {1U, kLanes})
           chainCase(backend, vocabulary, lanes, shards, {}, pad);
+    // Heads of an output keep-list's rows: the selector's columns are the
+    // kept tokens, ascending with gaps, the padding past them (the last
+    // token repeated to whole rows) at +infinity and never read; Gemma 4's
+    // 262,144 tokens, every third kept, and every other of 1,003 but runs.
+    std::vector<uint32_t> everyThird, someRuns;
+    for (uint32_t token = 0; token < 262'144; token += 3) everyThird.push_back(token);
+    for (uint32_t token = 0; token < 1003; token += token % 64 < 8 ? 1 : 2) someRuns.push_back(token);
+    for (const uint32_t shards : {2U, kMostShards})
+      for (const auto &[vocabulary, kept] : {std::pair{262'144U, &everyThird}, std::pair{1003U, &someRuns}})
+        for (const uint32_t lanes : {1U, kLanes})
+          chainCase(backend, vocabulary, lanes, shards, {}, static_cast<uint32_t>(512 - kept->size() % 512), *kept);
     treesMatchTheReference(backend, 0.0F);
     treesMatchTheReference(backend, 30.0F);
     stopTokensEndTrees(backend);

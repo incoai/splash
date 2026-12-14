@@ -1113,12 +1113,13 @@ inline void simd_best_head(float value, uint token, thread float &best,
 // pops its best sixteen in rank order. The (value desc, id asc) order is
 // total, so the partial is the same set in the same order whatever the
 // thread partition; it ranks the row's columns and writes their tokens
-// (SelectorBatchParams), whose order is theirs.
+// (SelectorBatchParams, column_tokens where mapped), whose order is theirs.
 kernel void draft_select_top16_sharded(
     device const float *logits [[buffer(0)]],
     device uint *partial_ids [[buffer(1)]],
     device float *partial_values [[buffer(2)]],
-    constant SelectorBatchParams &params [[buffer(3)]],
+    device const uint *column_tokens [[buffer(3)]],
+    constant SelectorBatchParams &params [[buffer(4)]],
     uint group [[threadgroup_position_in_grid]],
     uint thread_index [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
@@ -1233,7 +1234,9 @@ kernel void draft_select_top16_sharded(
     }
     if (thread_index == rank) {
       // The empty sentinel stays one.
-      partial_ids[group * K + rank] = best_id < params.leading || best_id == 0xffffffffu
+      partial_ids[group * K + rank] = best_id == 0xffffffffu ? best_id
+                                      : params.mapped        ? column_tokens[best_id]
+                                      : best_id < params.leading
                                           ? best_id
                                           : best_id - params.leading + params.trailing;
       partial_values[group * K + rank] = best;
