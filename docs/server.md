@@ -735,8 +735,8 @@ off` loads every expert, as a SIZE that holds them all does.
   read ahead. The kernels find every routed expert through a table of its slot
   and the chunks that hold its slots, so resident experts, one chunk of every
   expert, and streamed experts run the same kernels.
-- The grouping puts the tiles of the experts already resident first and those
-  a load brings last (their slot-table entry is marked absent). Every
+- For ordinary block weights, grouping puts the tiles of resident experts
+  first and those a load brings last (their slot-table entry is marked absent). Every
   command's expert passes over the resident ones and the shared expert, each
   of its chunks', run while its load's first host step reads from the SSD, on
   the grouping's copy of the slot table; the passes over the experts it
@@ -744,6 +744,11 @@ off` loads every expert, as a SIZE that holds them all does.
   slots the load routed, which the host step writes and the GPU reads no
   earlier. Outputs are bitwise the same: each expert's tiles, their kinds and
   the combine order do not change.
+- [oQh v2](models.md#oqh-v2) uses the same store and slot tables. The store
+  keeps signs and row scales in memory and counts them against its budget.
+  Each miss reads gate and up together, then the down weights. The GPU
+  reorders the packed tiles into the same layout as resident experts.
+  Each layer runs one group of selected experts after the load finishes.
 - An expert's rows a GGUF stores as they are are read straight into the
   staging (`F_NOCACHE`, widened to whole 16 KiB pages, which the kernel reads
   without the buffer cache: an M5 Pro reads 460 KiB pieces from four threads
