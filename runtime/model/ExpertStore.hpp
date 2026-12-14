@@ -50,7 +50,8 @@
 //
 // Once a round has staged its experts, the next experts are read ahead while
 // the GPU runs, into the places the round left free, an expert at a time in
-// pieces of at most kAheadPieceBytes, most likely first: the load's experts
+// pieces of at most kAheadPieceBytes (whole, where reading any of its rows
+// reads all of its codes: GPTQ's, AWQ's), most likely first: the load's experts
 // of its next round, or after a cycle's load's round the next block's experts
 // that are likely routed and not resident, those the next block's router
 // picks from the rows this block's input routes (the rows change little from

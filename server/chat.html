@@ -151,6 +151,11 @@
     body.sidebar-collapsed #sidebar-open { display: grid }
   }
 
+  /* Keep touch fields at 16px in either orientation so iOS does not zoom on focus. */
+  @media (max-width: 720px), (any-pointer: coarse) {
+    textarea, input, select { font-size: 16px }
+  }
+
   @media (max-width: 720px) {
     :root { --sidebar: 0px }
     aside { transform: translateX(-100%) }

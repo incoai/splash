@@ -36,6 +36,7 @@ REQUIRED_EXPORTS = (
     ("scheduler", "index_page_conflicts"),
     ("scheduler", "replans"),
     ("requests", "timed_out"),
+    ("images", "pixels_requested"),
     ("memory_governor", "owed", "bytes"),
     ("memory_governor", "claims", "waiting"),
     ("streamed_experts", "shrinks"),
@@ -43,6 +44,8 @@ REQUIRED_EXPORTS = (
     ("kv_spill", "requests", "converted"),
     ("loop", "tick_host_ms", "p99"),
     ("loop", "tick_host_ms", "max"),
+    ("gpu_share", "percent"),
+    ("gpu_share", "paused_ms"),
 )
 
 
@@ -63,6 +66,8 @@ class StatusContractTests(unittest.TestCase):
         self.assertIn('splash_memory_pressure{state="normal"} 1', lines)
         self.assertIn('splash_thermal_state{state="fair"} 1', lines)
         self.assertIn('splash_thermal_state{state="nominal"} 0', lines)
+        self.assertIn("splash_gpu_share_percent 60", lines)
+        self.assertIn("splash_gpu_share_paused_milliseconds_total 1234.5", lines)
         self.assertIn('splash_disk_writes_gated{state="budget"} 1', lines)
         self.assertIn('splash_disk_writes_gated{state="no"} 0', lines)
         self.assertIn("splash_disk_read_bytes_total 12345", lines)
@@ -472,8 +477,10 @@ class StatusRouteTests(HarnessTestCase):
                         model["limits"],
                         {
                             "request_bytes": serve_options.DEFAULT_MAX_REQUEST_BYTES,
-                            "images": 64,
+                            "images": 1024,
                             "image_bytes": 32 * 1024 * 1024,
+                            "image_source_pixels": 33_554_432,
+                            "image_jpeg_source_pixels": 67_108_864,
                             "image_aspect": 200,
                             "pdf_bytes": 64 * 1024 * 1024,
                             "pdf_pages": 64,

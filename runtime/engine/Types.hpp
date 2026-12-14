@@ -76,6 +76,10 @@ struct EngineRequest final {
   // share: a state is kept there on first use (Engine::configureDraftStatePlan). Zero when there is none.
   uint32_t headTokens = 0;
   std::vector<ImageSpan> images;
+  // The pixels of the images it holds (those not ImageSpan::pixelsOmitted),
+  // concatenated in span order, until a start stages them. A request from the
+  // protocol holds none at first: the engine asks for those each start or
+  // resume needs (Engine::providePixels).
   std::vector<uint8_t> imagePixels;
   uint32_t maxNewTokens = 0;
   SamplingParameters sampling;
@@ -88,7 +92,7 @@ struct EngineRequest final {
   std::vector<uint32_t> scoreTokens{};
   // RequestFlag bits.
   uint32_t flags = 0;
-  // Set only for a request that generates inside a thinking block.
+  // Set only for a request whose thinking a budget caps.
   std::optional<ThinkingBudget> thinkingBudget;
   CacheSalt cacheSalt;
   bool returnLogprobs = false;
@@ -133,6 +137,11 @@ enum class LaneOutcome : uint8_t {
   // prompt's, without any other request's: retrying the same request fails
   // the same way.
   KvDiskQuota,
+  // The pixels sent for one of its images are not the ones it asked for:
+  // of no span it awaits, or not its grid's size (Engine::providePixels).
+  InvalidPixels,
+  PixelLimit,
+  PixelStagingBusy,
 };
 
 struct LaneOutcomeWire final {
@@ -165,6 +174,12 @@ laneOutcomeWire(LaneOutcome outcome) noexcept {
     return {"kv_write_budget", true};
   case LaneOutcome::KvDiskQuota:
     return {"kv_disk_quota", false};
+  case LaneOutcome::InvalidPixels:
+    return {"invalid_image_pixels", false};
+  case LaneOutcome::PixelLimit:
+    return {"limit_exceeded", false};
+  case LaneOutcome::PixelStagingBusy:
+    return {"image_staging_busy", true};
   }
 }
 
@@ -186,6 +201,10 @@ struct CapacityShortfall {
 
 inline constexpr std::string_view kDeadlineExceededMessage =
     "request deadline exceeded";
+
+// The least share of the time the engine keeps the GPU at work, in percent
+// (Engine::setGpuShare): at 50 each command waits as long as it ran.
+inline constexpr uint32_t kLeastGpuSharePercent = 50;
 
 // What held a request before its first token, in
 // milliseconds, each interval counted once by precedence: a command in
@@ -245,6 +264,9 @@ public:
                       std::span<const TokenLogprob> logprobs = {}) = 0;
   virtual void promptLogprobs(uint64_t, uint32_t, std::span<const TokenLogprob>) {}
   virtual void maskRequested(const ModelMaskRequest &request) = 0;
+  // The request starts once the pixels of the images of these spans, by
+  // their index in it, ascending, are there (Engine::providePixels).
+  virtual void pixelsRequested(uint64_t requestId, std::span<const uint32_t> spans) = 0;
   // bounded: a Length end short of the request's maxNewTokens, at a bound
   // of the engine's own (the SSD cache's quota, or the memory a lone lane
   // could not grow past), which ends the response as its context would.

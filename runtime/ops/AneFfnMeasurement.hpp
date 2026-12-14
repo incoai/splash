@@ -28,7 +28,8 @@ public:
               std::function<bool()> interrupted);
 
   // The split's GPU part alone and its split layer of full chunks with the
-  // ANE taking the channel units nearest two shares, at the higher one also
+  // ANE taking the channel units nearest two shares, within the most every
+  // Mac compiles (ane_ffn::time, AneFfn::limitedUnits), at the higher one also
   // of a step of half a full chunk's rows, and the GPU's FFN alone, on the
   // same four layers spread over the model, whose formats can differ with
   // depth: a program of one function of a full chunk's rows, and of a half's

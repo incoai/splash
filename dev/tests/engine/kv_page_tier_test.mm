@@ -785,6 +785,12 @@ void run(const std::string &metallib) {
     teardown(backend, governor, readers, format);
     windowReadBesideARelease(backend, governor, readers, format);
   }
+  // Qwen4-35B-A3B's NVFP4 pages (kv::Format::Nvfp4): records of its blocks'
+  // codes and scales beside the index.
+  const kv::Layout qwen4{10, 2, 256, kv::Format::Nvfp4, 128, true, 0, 0, kv::Reads::SelectedBlocks};
+  roundTrip(backend, governor, readers, qwen4);
+  blockRecords(backend, governor, readers, qwen4);
+  persistentRoundTrip(backend, governor, readers, qwen4);
   std::cout << "kv page tier tests passed\n";
 }
 

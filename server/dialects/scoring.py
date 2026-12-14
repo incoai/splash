@@ -218,7 +218,7 @@ def encode_prompt(
     the model reads, without them.
     """
     tokenizer = prompt_tokenizer.tokenizer
-    rendered = render_chat_template(
+    rendered, _ = render_chat_template(
         tokenizer,
         prompt_tokenizer.quote(messages),
         {

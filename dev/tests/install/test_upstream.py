@@ -1,3 +1,4 @@
+import _thread
 import contextlib
 import dataclasses
 import errno
@@ -8,10 +9,13 @@ import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -19,7 +23,8 @@ from unittest import mock
 import httpx
 from huggingface_hub.errors import IncompleteSnapshotError, RepositoryNotFoundError
 
-from dev.tests.install.test_cached import vision_target
+from dev.tests import fixture_files
+from dev.tests.install.test_cached import cached_main, qwen4_gguf, vision_target
 from dev.tests.installer_fixtures import (
     CONFIGS,
     DENSE,
@@ -27,30 +32,47 @@ from dev.tests.installer_fixtures import (
     FLINT,
     GGUF_CONFIGS,
     INKLING,
+    ISTA,
+    ISTA_FIRST,
+    ISTA_TABLES,
     MODEL,
     MOE,
     PROCESSOR,
+    QWEN4,
+    RADIXARK_DRAFT,
+    RELEASE,
+    RELEASE_TEMPLATE,
+    TIKTOKEN_FILES,
     FakeHub,
     blob_bytes,
+    borrowing,
     cached_snapshot,
     draft_dir,
     fake_hub,
     family_config,
     fixture,
     http_error,
+    ista_qwen4,
+    linked_table,
     listing,
     missing_repository,
     missing_revision,
+    mlx_shards,
     mlx_target,
     pin_owners,
     pins,
     prepared_towers,
+    qwen_tower,
+    safetensors_tensors,
     selection,
     tensor_table,
+    tiktoken_target,
+    tokenizer_release,
     write_target,
 )
 from install import assembly, families, hub, models, paths, upstream
 
+CHECK_VISION = upstream.check_vision  # the engine's, which tests stand in for
 # The engine's refusal of a model of no family Splash serves, naming what
 # tells it apart.
 UNSUPPORTED = (
@@ -86,10 +108,64 @@ class UpstreamTest(unittest.TestCase):
 
     def test_every_family_names_its_own_draft_repository(self):
         repos = [family.draft_repo for family in families.FAMILIES]
+        # The drafts a family named before are no family's now.
+        repos += [repo for family in families.FAMILIES for repo in family.former_drafts]
         for repo in repos:
             with self.subTest(repo=repo):
                 self.assertEqual(models.validate_repo_id(repo), repo)
         self.assertEqual(len(set(repos)), len(repos))
+
+    def test_a_former_draft_stands_in_until_a_start_reaches_the_hub(self):
+        """Without the Hub, a Qwen4-35B-A3B model installs from a Hub cache
+        that holds RadixArk's draft, the family's before 1.8.0, and not
+        incoai's, its draft now, with RadixArk's, in a line that names it
+        and says how incoai's is had: a start pinned to a target commit
+        never asks for the draft again, and is told only which it takes; a
+        draft the selection names is refused, as before. Its next start that
+        reaches the Hub moves it to incoai's, fetching it, as the app's check
+        for updates does."""
+        fake = FakeHub(self, self.cache)
+        repo, own, former = (
+            "someone/Qwen4-35B-A3B-GGUF",
+            QWEN4.draft_repo,
+            RADIXARK_DRAFT,
+        )
+        fake.publish(repo, "a" * 40, qwen4_gguf)
+        fake.publish(own, DRAFT_COMMIT, lambda p: draft_dir(p, QWEN4))
+        cached_main(self.cache, repo, "a" * 40, qwen4_gguf)
+        cached_main(self.cache, former, "b" * 40, lambda p: draft_dir(p, QWEN4))
+        chosen = selection(self.root, repo + ":Q2_0")
+        pinned = selection(self.root, repo + ":Q2_0", revision="a" * 40)
+        lacks = (
+            f"Drafting with {former}@{'b' * 12}, Qwen4-35B-A3B's former draft: "
+            f"the Hub cache lacks its draft, {own}"
+        )
+        with mock.patch("huggingface_hub.constants.HF_HUB_OFFLINE", True):
+            output, _ = self.prepare(chosen)
+            self.assertIn(
+                f"{lacks}; a later start that reaches the Hub installs it.\n", output
+            )
+            output, _ = self.prepare(pinned)
+            self.assertIn(f"{lacks}.\n", output)
+            with self.assertRaisesRegex(models.ModelError, f"cannot resolve {own}: "):
+                self.prepare(selection(self.root, repo + ":Q2_0", draft_model=own))
+        for installed in (chosen, pinned):
+            self.assertEqual(
+                assembly.verify(installed.link)["sources"]["draft"],
+                {"repo": former, "revision": "b" * 40},
+            )
+        self.assertEqual((fake.requests, fake.downloads), ([], []))
+        output, _ = self.prepare(chosen)
+        self.assertIn(
+            f"Updating {repo}:Q2_0: its draft is now {own}@{DRAFT_COMMIT[:12]}.", output
+        )
+        self.assertEqual(
+            assembly.verify(chosen.link)["sources"]["draft"],
+            {"repo": own, "revision": DRAFT_COMMIT},
+        )
+        self.assertEqual(
+            sorted(fake.downloads), [f"{own}/config.json", f"{own}/model.safetensors"]
+        )
 
     def test_the_engine_says_what_weights_auto_changes_of_an_assemblys_target(self):
         # What the app offers --weights by is the engine's answer, asked of
@@ -192,7 +268,7 @@ class UpstreamTest(unittest.TestCase):
             write_target(
                 directory / "model.gguf", fixture(family=family), tensor_table(family)
             )
-            return {"gguf_headers": directory}
+            return {"headers": directory}
 
         for family in GGUF_CONFIGS:
             configs = CONFIGS / family.name.lower()
@@ -223,7 +299,7 @@ class UpstreamTest(unittest.TestCase):
                 "gguf",
                 "none",
                 configs / "config.json",
-                gguf_headers=unsloth,
+                headers=unsloth,
                 draft=configs / "draft" / "config.json",
             ),
             INKLING,
@@ -310,8 +386,7 @@ class UpstreamTest(unittest.TestCase):
     def test_gguf_selection_passes_over_mtp_heads_and_importance_matrices(self):
         # ggml-org/Qwen4-35B-A3B-GGUF's files: an MTP head beside each quant
         # and an importance matrix at the root are no targets, so each
-        # quant's name selects it; its BF16 file is selected too, which the
-        # installer's header check then refuses as unquantized.
+        # quant's name selects it; so is its BF16 file.
         files = {
             "Qwen4-35B-A3B-BF16.gguf",
             "Qwen4-35B-A3B-Q4_K_M.gguf",
@@ -668,20 +743,20 @@ class UpstreamTest(unittest.TestCase):
         for build in builds:
             with self.subTest(build=build):
                 self.assertEqual(
-                    upstream.select_gguf(files, build), ([first[build], q8_0], False)
+                    upstream.select_gguf(files, build), ([first[build], bf16], False)
                 )
         # Only one table, whatever its type, serves every build; several
-        # without a Q8_0 one name none.
+        # without a BF16 or a Q8_0 one name none.
         self.assertEqual(
-            upstream.select_gguf(files - {q8_0}, "IQ3_XXS"),
-            ([first["IQ3_XXS"], bf16], False),
+            upstream.select_gguf(files - {bf16}, "IQ3_XXS"),
+            ([first["IQ3_XXS"], q8_0], False),
         )
-        f16 = "ngram/Qwen4-35B-A3B-ngram-F16.gguf"
+        f16, q4_0 = (f"ngram/Qwen4-35B-A3B-ngram-{t}.gguf" for t in ("F16", "Q4_0"))
         with self.assertRaisesRegex(
             models.ModelError,
             "the split GGUF Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS is incomplete",
         ):
-            upstream.select_gguf(files - {q8_0} | {f16}, "IQ3_XXS")
+            upstream.select_gguf(files - {q8_0, bf16} | {f16, q4_0}, "IQ3_XXS")
         # A prefix of several builds names none of them, and the listing
         # counts each build's table among its parts.
         with self.assertRaisesRegex(
@@ -706,10 +781,136 @@ class UpstreamTest(unittest.TestCase):
             )
         # The native loader finds the table under its build's last part's name.
         self.assertEqual(
-            upstream.part_names([first["IQ3_XXS"], q8_0]),
+            upstream.part_names([first["IQ3_XXS"], bf16]),
             [first["IQ3_XXS"], "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf"],
         )
         self.assertEqual(upstream.part_names(sorted(whole)), sorted(whole))
+
+    def test_a_split_gguf_takes_the_bf16_table_unless_its_variant_names_another(self):
+        # ISTA-DASLab's Qwen4-35B-A3B GSQ-RCO repository at 5ad37d06, of the
+        # sizes the Hub lists: they quantized each build against the BF16
+        # table and keep the Q8_0 one for small disks.
+        builds = {"IQ2_S": 13386391840, "IQ3_XXS": 15537914144}
+        first = {b: f"Qwen4-35B-A3B-GSQ-RCO-{b}-00001-of-00002.gguf" for b in builds}
+        q8_0, bf16 = (f"ngram/Qwen4-35B-A3B-ngram-{t}.gguf" for t in ("Q8_0", "BF16"))
+        sizes = {first[b]: size for b, size in builds.items()}
+        sizes |= {q8_0: 21760487616, bf16: 40960917696}
+        files = set(sizes) | {"mmproj-Qwen4-35B-A3B-BF16.gguf", "README.md"}
+        build = first["IQ3_XXS"]
+        for variant, table in (
+            ("IQ3_XXS", bf16),
+            ("IQ3_XXS-ngram-BF16", bf16),
+            ("IQ3_XXS-ngram-Q8_0", q8_0),
+            ("iq3_xxs-NGRAM-q8_0", q8_0),
+        ):
+            with self.subTest(variant=variant):
+                self.assertEqual(
+                    upstream.select_gguf(files, variant), ([build, table], False)
+                )
+        # Without a BF16 table Q8_0 is taken, and a variant names any other.
+        f16 = "ngram/Qwen4-35B-A3B-ngram-F16.gguf"
+        for variant, table in (("IQ3_XXS", q8_0), ("IQ3_XXS-ngram-F16", f16)):
+            with self.subTest(variant=variant, tables="Q8_0 and F16"):
+                self.assertEqual(
+                    upstream.select_gguf(files - {bf16} | {f16}, variant),
+                    ([build, table], False),
+                )
+        # A repository of one table takes it, by its type or without one;
+        # another type names no target.
+        for variant in ("IQ3_XXS", "IQ3_XXS-ngram-Q8_0"):
+            with self.subTest(variant=variant, tables="Q8_0"):
+                self.assertEqual(
+                    upstream.select_gguf(files - {bf16}, variant),
+                    ([build, q8_0], False),
+                )
+        with self.assertRaisesRegex(
+            models.ModelError, r"^no single GGUF matches :IQ3_XXS-ngram-BF16 "
+        ):
+            upstream.select_gguf(files - {bf16}, "IQ3_XXS-ngram-BF16")
+        # The tables' folder holds no target, though it holds one GGUF.
+        with self.assertRaisesRegex(
+            models.ModelError,
+            r"^no single GGUF matches :ngram \(GGUF targets: [^;]*-IQ3_XXS "
+            r"\(split, 2 parts\)\)$",
+        ):
+            upstream.select_gguf(files - {bf16}, "ngram")
+        # The listing names each target's size with the table it takes, and
+        # the tables, with how a variant takes the other.
+        with self.assertRaisesRegex(
+            models.ModelError,
+            re.escape(
+                "select a GGUF with OWNER/REPO:VARIANT (GGUF targets: "
+                "Qwen4-35B-A3B-GSQ-RCO-IQ2_S (split, 2 parts, 54.35 GB), "
+                "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS (split, 2 parts, 56.50 GB); a "
+                f"split GGUF's last part: {bf16} (40.96 GB) by default, "
+                f"{q8_0} (21.76 GB) by :VARIANT-ngram-Q8_0)"
+            ),
+        ):
+            upstream.select_gguf(files, None, sizes)
+        with self.assertRaisesRegex(
+            models.ModelError,
+            re.escape(
+                "no single GGUF matches :IQ-ngram-Q8_0 (GGUF targets: "
+                "Qwen4-35B-A3B-GSQ-RCO-IQ2_S (split, 2 parts, 35.15 GB), "
+                "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS (split, 2 parts, 37.30 GB))"
+            ),
+        ):
+            upstream.select_gguf(files, "IQ-ngram-Q8_0", sizes)
+
+    def test_an_installation_keeps_its_n_gram_table_through_an_update(self):
+        fake = fake_hub(self, self.cache)
+        fake.publish(ISTA, "a" * 40, ista_qwen4)
+        chosen = selection(self.root, ISTA + ":IQ3_XXS")
+        # 1.7.8 took the Q8_0 table.
+        with mock.patch.object(upstream, "TABLE_TYPES", ("Q8_0",)):
+            self.prepare(chosen)
+        self.assertEqual(linked_table(chosen.link), ISTA_TABLES["Q8_0"])
+        # A start of the commit, and one of a new commit, keep it and fetch
+        # no other table.
+        output, _ = self.prepare(chosen)
+        self.assertIn("is already installed", output)
+        fake.publish(ISTA, "b" * 40, ista_qwen4)
+        fake.downloads.clear()
+        output, _ = self.prepare(chosen)
+        self.assertIn(f"{ISTA} moved from {'a' * 12} to {'b' * 12}.", output)
+        # The fixture's table is of a few bytes; no other table is named.
+        self.assertIn(f"its last part {ISTA_TABLES['Q8_0']} (0.00 GB).\n", output)
+        record = assembly.verify(chosen.link)
+        self.assertEqual(record["sources"]["target"]["revision"], "b" * 40)
+        self.assertEqual(linked_table(chosen.link), ISTA_TABLES["Q8_0"])
+        self.assertNotIn(f"{ISTA}/{ISTA_TABLES['BF16']}", fake.downloads)
+        # So does one that no longer verifies, its files' times changed, as
+        # a copy to another Mac or disk changes them: its record names it.
+        record = assembly.verify(chosen.link)
+        first = Path(record["files"]["target/" + ISTA_FIRST]["path"]).resolve()
+        os.chmod(first, first.stat().st_mode)
+        fake.downloads.clear()
+        output, _ = self.prepare(chosen)
+        self.assertIn(f"Reinstalling {ISTA}:IQ3_XXS: resolved model file", output)
+        self.assertEqual(linked_table(chosen.link), ISTA_TABLES["Q8_0"])
+        self.assertEqual(fake.downloads, [])
+        # A new installation takes the BF16 table, naming how :VARIANT takes
+        # the Q8_0 one, and :VARIANT-ngram-Q8_0 the Q8_0 one, which the cache
+        # holds.
+        fresh = selection(self.root / "fresh", ISTA + ":IQ3_XXS")
+        output, _ = self.prepare(fresh)
+        self.assertRegex(
+            output,
+            re.escape(
+                f"Selected 2 split files {ISTA_FIRST} ... from {ISTA}, its last "
+                f"part {ISTA_TABLES['BF16']} ("
+            )
+            + r"\d+\.\d\d GB\); "
+            + re.escape(f":IQ3_XXS-ngram-Q8_0 takes {ISTA_TABLES['Q8_0']} (")
+            + r"\d+\.\d\d GB\)\.\n",
+        )
+        self.assertEqual(linked_table(fresh.link), ISTA_TABLES["BF16"])
+        self.assertIn(f"{ISTA}/{ISTA_TABLES['BF16']}", fake.downloads)
+        fake.downloads.clear()
+        small = selection(self.root / "fresh", ISTA + ":IQ3_XXS-ngram-Q8_0")
+        self.prepare(small)
+        self.assertEqual(linked_table(small.link), ISTA_TABLES["Q8_0"])
+        self.assertEqual(fake.downloads, [])
 
     def test_bonsai_25_pq2_0_is_its_plain_file(self):
         files = {
@@ -897,38 +1098,40 @@ class UpstreamTest(unittest.TestCase):
             return build
 
         fake = fake_hub(self, self.cache)
-        required = (
-            r"this model requires an MLX checkpoint \(affine 2, 3, 4, 5, 6 or 8 bits "
-            r"in groups of 32, 64 or 128, mxfp4, mxfp8 or nvfp4\), an NVFP4 or FP8 "
-            r"checkpoint of Model Optimizer or compressed-tensors, or a supported GGUF"
-        )
+
+        def unloaded(method):
+            return (
+                f"quantization_config quant_method {method} is no method Splash "
+                "loads: it loads checkpoints of quant_method modelopt"
+            )
+
         formats = (
             r"; MLX weights load as affine 2, 3, 4, 5, 6 or 8 bits in groups of 32, "
             "64 or 128, or as mxfp4, mxfp8 or nvfp4"
         )
         for name, quantization, refusal in (
-            # A transformers quantization_config alone is another method.
+            # A transformers quantization_config of a method the images do
+            # not load is refused by its name.
             (
-                "gptq",
+                "bitsandbytes",
                 {
                     "quantization_config": {
-                        "quant_method": "gptq",
-                        "bits": 4,
-                        "group_size": 64,
+                        "quant_method": "bitsandbytes",
+                        "load_in_4bit": True,
                     }
                 },
-                required,
+                unloaded("bitsandbytes"),
             ),
             (
-                "awq",
+                "hqq",
                 {
                     "quantization_config": {
-                        "quant_method": "awq",
-                        "bits": 4,
+                        "quant_method": "hqq",
+                        "nbits": 4,
                         "group_size": 64,
                     }
                 },
-                required,
+                unloaded("hqq"),
             ),
             (
                 "nvfp4-g32",
@@ -945,7 +1148,7 @@ class UpstreamTest(unittest.TestCase):
                     }
                 },
                 "quantization_config is W4A8_AWQ; Model Optimizer weights load as "
-                "NVFP4, W4A16_NVFP4 or FP8",
+                "NVFP4, W4A16_NVFP4, FP8, FP8_PB_WO or MXFP8",
             ),
             (
                 "mxfp4-g64",
@@ -981,7 +1184,8 @@ class UpstreamTest(unittest.TestCase):
                 self.assertEqual(fake.downloads, [f"someone/{name}/config.json"])
         # MLX writes both keys, and states the mode only in newer versions; a
         # module's entry gives it its own format, affine unless it says. Model
-        # Optimizer and compressed-tensors write a quantization_config alone.
+        # Optimizer and compressed-tensors write a quantization_config alone,
+        # and a checkpoint of unquantized weights neither.
         modelopt = {
             "quant_method": "modelopt",
             "quant_algo": "NVFP4",
@@ -1008,6 +1212,7 @@ class UpstreamTest(unittest.TestCase):
         for name, quantization in (
             ("modelopt", {"quantization_config": modelopt}),
             ("compressed-tensors", {"quantization_config": compressed_tensors}),
+            ("bf16", {}),
         ):
             fake.publish(f"someone/{name}", "c" * 40, target(quantization))
             self.prepare(selection(self.root, f"someone/{name}"))
@@ -1051,11 +1256,111 @@ class UpstreamTest(unittest.TestCase):
             self.prepare(selection(self.root, f"someone/{name}"))
             assembly.verify(selection(self.root, f"someone/{name}").link)
 
+    def test_a_target_s_weights_are_told_where_weights_auto_loads_them_otherwise(self):
+        # As the engine's check of its headers planned them, against the most
+        # its automatic budget lets the GPU hold of a start on this Mac
+        # (MemoryPlan.hpp's hardBudgetBytes of its recommended working set):
+        # said only where they take more than it as stored, naming the option
+        # where auto's fit it and saying where they fit it under neither.
+        gib = 2**30
+        # Qwen4-35B-A3B's BF16 GGUF, as the engine plans it; Qwen3.8-27B's
+        # BF16 release as its headers plan (37561816e66b).
+        moe = {
+            "family": MOE.name,
+            "quantizable_weights": True,
+            "weight_bytes": {"original": 70_684_000_000, "auto": 37_810_000_000},
+        }
+        dense = {
+            "family": DENSE.name,
+            "quantizable_weights": True,
+            "weight_bytes": {"original": 54_251_257_856, "auto": 29_852_811_264},
+        }
+        # The budgets of a 64, 48 and 36 GB Mac: their recommended working
+        # sets, 79, 76 and 75% of their memory, less a margin of 2% or 1 GiB.
+        on_64, on_48, on_36 = int(49.5 * gib), int(35.5 * gib), 26 * gib
+        fits_auto = (
+            "Its weights take 50.5 GiB as stored (--weights original, the "
+            "default) and 27.8 GiB under --weights auto, which loads its BF16 and "
+            "F16 projections, experts and head as Q8_0; this Mac's GPU holds at "
+            "most 49.5 GiB of a start: start it with --weights auto (Weights: "
+            "Auto in the app), or as stored a MoE model's routed experts stream "
+            "from the SSD and a dense model does not load."
+        )
+        self.assertEqual(
+            upstream.weights_note(dense | {"memory_budget_bytes": on_64}), fits_auto
+        )
+        self.assertEqual(
+            upstream.weights_note(dense | {"memory_budget_bytes": on_36}),
+            "Its weights take 50.5 GiB as stored (--weights original, the "
+            "default) and 27.8 GiB under --weights auto, which loads its BF16 and "
+            "F16 projections, experts and head as Q8_0; this Mac's GPU holds at "
+            "most 26.0 GiB of a start, less than its weights take either way: a "
+            "MoE model's routed experts stream from the SSD under either, and a "
+            "dense model does not load.",
+        )
+        self.assertEqual(
+            upstream.weights_note(moe | {"memory_budget_bytes": on_36}),
+            "Its weights take 65.8 GiB as stored (--weights original, the "
+            "default) and 35.2 GiB under --weights auto, which loads its BF16 and "
+            "F16 projections, experts and head as Q8_0; this Mac's GPU holds at "
+            "most 26.0 GiB of a start, less than its weights take either way: a "
+            "MoE model's routed experts stream from the SSD under either, and a "
+            "dense model does not load.",
+        )
+        for budget in (on_64, on_48):
+            self.assertIn(
+                "start it with --weights auto",
+                upstream.weights_note(moe | {"memory_budget_bytes": budget}),
+            )
+        for checked in (
+            moe | {"memory_budget_bytes": 128 * gib},
+            dense | {"memory_budget_bytes": 51 * gib},
+            moe | {"quantizable_weights": False, "memory_budget_bytes": on_36},
+            moe,
+            {"family": DENSE.name, "memory_budget_bytes": on_36},
+        ):
+            self.assertIsNone(upstream.weights_note(checked))
+
+    def test_a_stop_ends_the_reads_of_a_checkpoint_s_headers_at_once(self):
+        # Ctrl+C, or the app's SIGINT, while the range reads of a target's
+        # shard headers stall, as where the network is gone: raised at once,
+        # as during a download (hub._interruptible), not once each read in
+        # flight ends, which the app's SIGKILL 5 s on would cut short.
+        started, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        text = json.dumps(
+            {"x": {"dtype": "BF16", "shape": [1], "data_offsets": [0, 2]}}
+        )
+        header = len(text).to_bytes(8, "little") + text.encode()
+
+        class Stalled:
+            files = {f"model-{i:05d}-of-00040.safetensors" for i in range(1, 41)}
+
+            def open(self, name, *, block_size):
+                started.set()
+                release.wait(10)
+                return io.BytesIO(header)
+
+        def interrupt():
+            started.wait()
+            _thread.interrupt_main()
+
+        # A test run as a background job inherits SIGINT ignored, which
+        # interrupt_main would not raise.
+        self.addCleanup(signal.signal, signal.SIGINT, signal.getsignal(signal.SIGINT))
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        interrupter = threading.Thread(target=interrupt)
+        interrupter.start()
+        begun = time.monotonic()
+        with self.assertRaises(KeyboardInterrupt):
+            upstream.safetensors_headers(Stalled(), Stalled.files, self.root)
+        self.assertLess(time.monotonic() - begun, 2)
+        interrupter.join()
+
     def test_a_model_splash_cannot_serve_is_refused_before_its_vision_tower(self):
-        # With vision or without, a BF16 release as transformers saves it,
-        # its tower named model.visual.*, and a model of another size with an
-        # MLX tower, as Qwen3.5-4B is, are refused for what they are, before
-        # anything but config.json is fetched.
+        # With vision or without, a model of another size with an MLX tower,
+        # as Qwen3.5-4B is, is refused for what it is, before anything but
+        # config.json is fetched.
         def tower(root, prefix):
             (root / "model.safetensors").unlink()
             shards = {
@@ -1069,27 +1374,12 @@ class UpstreamTest(unittest.TestCase):
                 (root / name).write_text(name)
             (root / "preprocessor_config.json").write_text(json.dumps(PROCESSOR))
 
-        def transformers_release(root):
-            mlx_target(root, DENSE)
-            config = json.loads((root / "config.json").read_text())
-            del config["quantization"], config["quantization_config"]
-            (root / "config.json").write_text(json.dumps(config))
-            tower(root, "model.visual.")
-
         def other_size(root):
             mlx_target(root, DENSE, changes={"hidden_size": 2560})
             tower(root, "vision_tower.")
 
         fake = FakeHub(self, self.cache)
         for model, build, refusal in (
-            (
-                "Qwen/Qwen3.8-27B",
-                transformers_release,
-                r"this model requires an MLX checkpoint \(affine 2, 3, 4, 5, 6 or 8 "
-                r"bits in groups of 32, 64 or 128, mxfp4, mxfp8 or nvfp4\), an NVFP4 or "
-                r"FP8 checkpoint of Model Optimizer or compressed-tensors, or a "
-                r"supported GGUF",
-            ),
             (
                 "mlx-community/Qwen3.5-4B-MLX-4bit",
                 other_size,
@@ -1245,9 +1535,10 @@ class UpstreamTest(unittest.TestCase):
         )
         record = assembly.verify(chosen.link)
         self.assertEqual(record["family"], MOE.name)
-        # Its shard's header is not one: what --weights auto does to its
-        # weights is recorded as unsaid, and the app does not offer the option.
-        self.assertIsNone(record["quantizable_weights"])
+        # The engine planned its shard's header: --weights auto loads its
+        # quantized weights as the default does, and the app does not offer
+        # the option.
+        self.assertIs(record["quantizable_weights"], False)
         self.assertEqual(
             record["sources"],
             {
@@ -1284,12 +1575,7 @@ class UpstreamTest(unittest.TestCase):
 
         def target(root):
             mlx_target(root, DENSE)
-            (root / "model.safetensors").unlink()
-            (root / "model.safetensors.index.json").write_text(
-                json.dumps({"weight_map": shards})
-            )
-            for name in set(shards.values()):
-                (root / name).write_text(name)
+            mlx_shards(root, DENSE, shards, "model-00002-of-00002.safetensors")
             (root / "preprocessor_config.json").write_text(json.dumps(PROCESSOR))
 
         fake = fake_hub(self, self.cache)
@@ -1335,16 +1621,11 @@ class UpstreamTest(unittest.TestCase):
         def target(processor):
             def build(root):
                 mlx_target(root, DENSE)
-                (root / "model.safetensors").unlink()
                 shards = {
                     "vision_tower.blocks.0.attn.qkv.weight": "model-00001-of-00002.safetensors",
                     "language_model.lm_head.weight": "model-00002-of-00002.safetensors",
                 }
-                (root / "model.safetensors.index.json").write_text(
-                    json.dumps({"weight_map": shards})
-                )
-                for name in set(shards.values()):
-                    (root / name).write_text(name)
+                mlx_shards(root, DENSE, shards, "model-00002-of-00002.safetensors")
                 (root / "processor_config.json").write_text(json.dumps(processor))
 
             return build
@@ -1393,13 +1674,7 @@ class UpstreamTest(unittest.TestCase):
 
         def target(root):
             mlx_target(root, DENSE)
-            (root / "model.safetensors").unlink()
-            (root / "model.safetensors.index.json").write_text(
-                json.dumps({"weight_map": shards})
-            )
-            for name in set(shards.values()):
-                (root / name).parent.mkdir(parents=True, exist_ok=True)
-                (root / name).write_text(name)
+            mlx_shards(root, DENSE, shards, "model-00002-of-00002.safetensors")
             (root / "preprocessor_config.json").write_text(json.dumps(PROCESSOR))
 
         fake = fake_hub(self, self.cache)
@@ -1440,6 +1715,108 @@ class UpstreamTest(unittest.TestCase):
             "someone/no-tower-shard/model-00001-of-00002.safetensors", fake.downloads
         )
 
+    def test_a_quantized_tower_is_refused_as_such_before_any_download(self):
+        # The engine binds the tower from its shards' headers as every start
+        # binds it (check_vision). ukisai/Swift-1.5-4bit-MLX keeps its tower
+        # under MLX-LM's names, visual.*, its modules quantized, in a shard of
+        # its own; an MLX-VLM conversion may quantize one under
+        # vision_tower.*, and Model Optimizer under model.visual.*, as a
+        # fine-grained FP8 checkpoint with its block scales' inverses. Each is
+        # refused as quantized, naming its first quantized module's scales,
+        # not as missing, before any download, and serving text leaves the
+        # tower's shard out. The fixtures' files are headers alone, which the
+        # engine's check of the downloaded files would refuse.
+        def headers_checked(target, paths, scratch, *, headers=False):
+            if headers:
+                CHECK_VISION(target, paths, scratch, headers=True)
+
+        self.enterContext(mock.patch.object(upstream, "check_vision", headers_checked))
+
+        def indexed(prefix, scales):
+            tower = qwen_tower(DENSE, prefix, scales)
+            shards = dict.fromkeys(tower, "model-00002-of-00002.safetensors")
+
+            def build(root):
+                mlx_target(root, DENSE)
+                mlx_shards(
+                    root, DENSE, shards, "model-00001-of-00002.safetensors", tower
+                )
+                (root / "preprocessor_config.json").write_text(json.dumps(PROCESSOR))
+
+            return build
+
+        def single(root):
+            mlx_target(root, DENSE)
+            tensors = safetensors_tensors(DENSE) | qwen_tower(
+                DENSE, "visual.", ".scales"
+            )
+            fixture_files.write_safetensors_header(root / "model.safetensors", tensors)
+            (root / "preprocessor_config.json").write_text(json.dumps(PROCESSOR))
+
+        fake = fake_hub(self, self.cache)
+        for model, build, tensor, shard in (
+            (
+                "someone/mlx-lm",
+                indexed("visual.", ".scales"),
+                "visual.blocks.0.attn.qkv.scales",
+                "model-00002-of-00002.safetensors",
+            ),
+            (
+                "someone/mlx-vlm",
+                indexed("vision_tower.", ".scales"),
+                "vision_tower.blocks.0.attn.qkv.scales",
+                "model-00002-of-00002.safetensors",
+            ),
+            (
+                "someone/model-optimizer",
+                indexed("model.visual.", ".weight_scale"),
+                "model.visual.blocks.0.attn.qkv.weight_scale",
+                "model-00002-of-00002.safetensors",
+            ),
+            (
+                "someone/fine-grained-fp8",
+                indexed("model.visual.", ".weight_scale_inv"),
+                "model.visual.blocks.0.attn.qkv.weight_scale_inv",
+                "model-00002-of-00002.safetensors",
+            ),
+            (
+                "someone/single",
+                single,
+                "visual.blocks.0.attn.qkv.scales",
+                "model.safetensors",
+            ),
+        ):
+            with self.subTest(model=model):
+                fake.publish(model, "a" * 40, build)
+                with self.assertRaisesRegex(
+                    models.VisionError,
+                    f"^its vision tower: the vision tower is quantized "
+                    f"\\({re.escape(tensor)} in {re.escape(shard)}\\); preparation "
+                    "needs BF16, F16 or F32 vision weights; use --language-only "
+                    "to serve text only$",
+                ):
+                    self.prepare(selection(self.root, model, language_only=False))
+                weights = [d for d in fake.downloads if d.endswith(".safetensors")]
+                self.assertFalse([d for d in weights if d.startswith(model)])
+        chosen = selection(self.root, "someone/mlx-lm", language_only=True)
+        self.prepare(chosen)
+        self.assertEqual(
+            sorted(p.name for p in (chosen.link / "target").iterdir()),
+            ["model-00001-of-00002.safetensors"],
+        )
+        self.assertNotIn(
+            "someone/mlx-lm/model-00002-of-00002.safetensors", fake.downloads
+        )
+        # Unquantized, a tower under visual.* binds from its headers
+        # (VisionLoader.cpp), and its shard is linked as the tower's.
+        fake.publish("someone/mlx-lm-bf16", "a" * 40, indexed("visual.", None))
+        chosen = selection(self.root, "someone/mlx-lm-bf16", language_only=False)
+        self.prepare(chosen)
+        self.assertEqual(
+            sorted(p.name for p in (chosen.link / "vision").iterdir()),
+            ["model-00002-of-00002.safetensors"],
+        )
+
     def test_a_shard_name_read_as_a_glob_is_never_downloaded(self):
         def target(root):
             mlx_target(root, DENSE)
@@ -1456,40 +1833,28 @@ class UpstreamTest(unittest.TestCase):
         self.assertNotIn(f"{MODEL}/model-*.safetensors", fake.downloads)
 
     def test_a_single_checkpoint_file_is_searched_for_the_tower_by_header(self):
-        def checkpoint(tensors):
+        def checkpoint(tower):
             def build(root):
                 mlx_target(root, DENSE)
-                header = json.dumps(
-                    {
-                        t: {"dtype": "U8", "shape": [1], "data_offsets": [0, 1]}
-                        for t in tensors
-                    }
-                    | {"__metadata__": {"format": "mlx"}}
-                ).encode()
-                (root / "model.safetensors").write_bytes(
-                    len(header).to_bytes(8, "little") + header + b"\0"
+                tensors = safetensors_tensors(DENSE)
+                if tower:
+                    tensors["vision_tower.patch_embed.weight"] = ("BF16", [1])
+                fixture_files.write_safetensors_header(
+                    root / "model.safetensors", tensors
                 )
                 (root / "preprocessor_config.json").write_text(json.dumps(PROCESSOR))
 
             return build
 
         fake = fake_hub(self, self.cache)
-        fake.publish(
-            MODEL,
-            "b" * 40,
-            checkpoint(
-                ["vision_tower.patch_embed.weight", "language_model.lm_head.weight"]
-            ),
-        )
+        fake.publish(MODEL, "b" * 40, checkpoint(True))
         chosen = selection(self.root, language_only=False)
         self.prepare(chosen)
         self.assertEqual(
             sorted(p.name for p in (chosen.link / "vision").iterdir()),
             ["model.safetensors"],
         )
-        fake.publish(
-            "someone/text", "c" * 40, checkpoint(["language_model.lm_head.weight"])
-        )
+        fake.publish("someone/text", "c" * 40, checkpoint(False))
         with self.assertRaisesRegex(models.ModelError, "no vision tower"):
             self.prepare(selection(self.root, "someone/text", language_only=False))
         # Its header was read by range requests, not a download.
@@ -1547,6 +1912,237 @@ class UpstreamTest(unittest.TestCase):
         )
         self.assertNotIn(f"{MODEL}/tiktoken.model", fake.downloads)
         self.assertNotIn(f"{MODEL}/tokenizer_config.json", fake.downloads)
+
+    def test_an_mlx_target_with_only_a_tiktoken_tokenizer_takes_its_releases(self):
+        # A checkpoint of Qwen4's release may keep only its tiktoken tokenizer,
+        # leaving out tokenizer-compat/ (dsif2012/Qwen4-35B-A3B-Uncensored-
+        # oQ4e-mtp): its family's release serves its tokenizer, every file of
+        # the release's tokenizer-compat/, once each file of its tiktoken
+        # tokenizer is the release's, checked before any of its draft's
+        # downloads. The record names the release as a third source, whose
+        # snapshot the installation pins.
+        borrowing(self)
+        fake = FakeHub(self, self.cache)
+        fake.publish(MODEL, "a" * 40, lambda p: tiktoken_target(p, DENSE))
+        fake.publish(DENSE.draft_repo, DRAFT_COMMIT, lambda p: draft_dir(p, DENSE))
+        fake.publish(RELEASE.repo, RELEASE.revision, tokenizer_release)
+        chosen = selection(self.root)
+        self.prepare(chosen)
+        release = fake.snapshot(RELEASE.repo, RELEASE.revision)
+        tokenizer = {
+            "config.json": fake.snapshot(MODEL, "a" * 40) / "config.json",
+            "tokenizer.json": release / "tokenizer-compat/tokenizer.json",
+            "tokenizer_config.json": release / "tokenizer-compat/tokenizer_config.json",
+            "chat_template.jinja": release / "tokenizer-compat/chat_template.jinja",
+        }
+        self.assertEqual(
+            {p.name: p.readlink() for p in (chosen.link / "tokenizer").iterdir()},
+            tokenizer,
+        )
+        record = assembly.verify(chosen.link)
+        self.assertEqual(record["sources"]["tokenizer"], RELEASE.identity())
+        self.assertIn((release, RELEASE.repo), assembly.pins(record))
+        self.assertIn((RELEASE.repo, RELEASE.revision), fake.requests)
+        self.assertNotIn(f"{RELEASE.repo}/tiktoken.model", fake.downloads)
+        drafts = [d for d in fake.downloads if d.startswith(DENSE.draft_repo)]
+        checked = [f"{MODEL}/{n}" for n in TIKTOKEN_FILES] + [
+            f"{RELEASE.repo}/tokenizer-compat/tokenizer.json"
+        ]
+        self.assertLess(
+            max(fake.downloads.index(d) for d in checked),
+            min(fake.downloads.index(d) for d in drafts),
+        )
+        self.assertLess(
+            fake.requests.index((RELEASE.repo, RELEASE.revision)),
+            fake.requests.index((DENSE.draft_repo, None)),
+        )
+        # A start asks the Hub for the target and its draft alone: the
+        # release's commit never moves.
+        fake.requests.clear(), fake.downloads.clear()
+        output, _ = self.prepare(chosen)
+        self.assertEqual(fake.requests, [(MODEL, None), (DENSE.draft_repo, None)])
+        self.assertIn("is already installed", output)
+        # Assembled again for a moved draft, it links the release's files from
+        # their snapshot, without the Hub or the check made again.
+        fake.publish(DENSE.draft_repo, "e" * 40, lambda p: draft_dir(p, DENSE))
+        fake.requests.clear(), fake.downloads.clear()
+        self.prepare(chosen)
+        self.assertEqual(fake.requests, [(MODEL, None), (DENSE.draft_repo, None)])
+        self.assertTrue(all(d.startswith(DENSE.draft_repo) for d in fake.downloads))
+        self.assertEqual(
+            {p.name: p.readlink() for p in (chosen.link / "tokenizer").iterdir()},
+            tokenizer,
+        )
+
+    def test_a_tiktoken_target_takes_the_tokenizer_its_family_names_now(self):
+        # A release whose family names another commit of its tokenizer
+        # assembles the installed commit again, from its snapshot, with that
+        # commit's tokenizer files, its own tiktoken tokenizer checked again
+        # against it.
+        borrowing(self)
+        fake = FakeHub(self, self.cache)
+        fake.publish(MODEL, "a" * 40, lambda p: tiktoken_target(p, DENSE))
+        fake.publish(DENSE.draft_repo, DRAFT_COMMIT, lambda p: draft_dir(p, DENSE))
+        fake.publish(RELEASE.repo, RELEASE.revision, tokenizer_release)
+        chosen = selection(self.root)
+        self.prepare(chosen)
+        moved = dataclasses.replace(RELEASE, revision="d" * 40)
+        fake.publish(RELEASE.repo, moved.revision, tokenizer_release)
+        borrowing(self, release=moved)
+        fake.requests.clear(), fake.downloads.clear()
+        output, _ = self.prepare(chosen)
+        self.assertIn(
+            f"Updating {MODEL}: its tokenizer is now {RELEASE.repo}@dddddddddddd's.",
+            output,
+        )
+        self.assertEqual(
+            fake.requests,
+            [(MODEL, None), (DENSE.draft_repo, None), (RELEASE.repo, moved.revision)],
+        )
+        self.assertTrue(all(d.startswith(RELEASE.repo) for d in fake.downloads))
+        record = assembly.verify(chosen.link)
+        self.assertEqual(record["sources"]["tokenizer"], moved.identity())
+        release = fake.snapshot(RELEASE.repo, moved.revision)
+        self.assertEqual(
+            (chosen.link / "tokenizer/tokenizer.json").readlink(),
+            release / "tokenizer-compat/tokenizer.json",
+        )
+        self.assertIn((release, RELEASE.repo), assembly.pins(record))
+
+    def test_a_tiktoken_tokenizer_other_than_its_releases_is_refused(self):
+        # Another vocabulary, another configuration of the same added tokens
+        # (one that splits text otherwise, or names a chat template), or
+        # other remote code that renders a chat, is not the release's
+        # tokenizer, nor is one missing a file of it: refused before the
+        # release or the draft is asked for.
+        borrowing(self)
+        fake = FakeHub(self, self.cache)
+        fake.publish(DENSE.draft_repo, DRAFT_COMMIT, lambda p: draft_dir(p, DENSE))
+        fake.publish(RELEASE.repo, RELEASE.revision, tokenizer_release)
+        config = json.loads(TIKTOKEN_FILES["tokenizer_config.json"])
+        for name, files, refusal in (
+            (
+                "someone/vocabulary",
+                {"tiktoken.model": b"other"},
+                "someone/vocabulary's tiktoken.model is not someone/release's",
+            ),
+            (
+                "someone/split",
+                {
+                    "tokenizer_config.json": json.dumps(
+                        config | {"pretokenize_regex": "\\s+"}
+                    ).encode()
+                },
+                "someone/split's tokenizer_config.json is not someone/release's",
+            ),
+            (
+                "someone/template",
+                {
+                    "tokenizer_config.json": json.dumps(
+                        config | {"chat_template": "{{ other }}"}
+                    ).encode(),
+                    "encoding_release.py": b"# renders another chat",
+                },
+                "someone/template's encoding_release.py, tokenizer_config.json are "
+                "not someone/release's",
+            ),
+            (
+                "someone/no-encoding",
+                {"encoding_release.py": None},
+                "someone/no-encoding holds no encoding_release.py of "
+                "someone/release's tiktoken tokenizer",
+            ),
+        ):
+            with self.subTest(name=name):
+                fake.publish(
+                    name, "a" * 40, lambda p, f=files: tiktoken_target(p, DENSE, f)
+                )
+                with self.assertRaisesRegex(
+                    models.ModelError,
+                    f"{refusal}.*; Splash does not load a tiktoken tokenizer",
+                ):
+                    self.prepare(selection(self.root, name))
+        self.assertNotIn((RELEASE.repo, RELEASE.revision), fake.requests)
+        self.assertNotIn((DENSE.draft_repo, None), fake.requests)
+        self.assertFalse([d for d in fake.downloads if d.startswith(DENSE.draft_repo)])
+
+    def test_a_tiktoken_target_keeps_its_own_chat_template(self):
+        # A chat template the checkpoint keeps beside its tiktoken tokenizer
+        # renders its chats, the release's tokenizer files the rest; one that
+        # is not the release's is said.
+        borrowing(self)
+        fake = FakeHub(self, self.cache)
+        fake.publish(DENSE.draft_repo, DRAFT_COMMIT, lambda p: draft_dir(p, DENSE))
+        fake.publish(RELEASE.repo, RELEASE.revision, tokenizer_release)
+        for name, template, said in (
+            ("someone/own-template", b"{{ own }}", True),
+            ("someone/same-template", RELEASE_TEMPLATE.encode(), False),
+        ):
+            with self.subTest(name=name):
+                files = {"chat_template.jinja": template}
+                fake.publish(
+                    name, "a" * 40, lambda p, f=files: tiktoken_target(p, DENSE, f)
+                )
+                chosen = selection(self.root, name)
+                output, _ = self.prepare(chosen)
+                link = chosen.link / "tokenizer"
+                self.assertEqual(
+                    (link / "chat_template.jinja").readlink(),
+                    fake.snapshot(name, "a" * 40) / "chat_template.jinja",
+                )
+                self.assertEqual(
+                    (link / "tokenizer.json").readlink(),
+                    fake.snapshot(RELEASE.repo, RELEASE.revision)
+                    / "tokenizer-compat/tokenizer.json",
+                )
+                message = (
+                    f"{name} renders chats with its own chat_template.jinja, not "
+                    "someone/release's."
+                )
+                (self.assertIn if said else self.assertNotIn)(message, output)
+
+    def test_a_tiktoken_tokenizer_of_a_family_without_a_release_is_refused(self):
+        fake = FakeHub(self, self.cache)
+        fake.publish(MODEL, "a" * 40, lambda p: tiktoken_target(p, DENSE))
+        fake.publish(DENSE.draft_repo, DRAFT_COMMIT, lambda p: draft_dir(p, DENSE))
+        with self.assertRaisesRegex(
+            models.ModelError,
+            f"target repository {MODEL} holds only a tiktoken tokenizer "
+            r"\(tiktoken.model\), which Splash does not load, and no "
+            "tokenizer.json at its root or in tokenizer-compat/",
+        ):
+            self.prepare(selection(self.root))
+
+    def test_qwen4s_tokenizer_release_is_its_own(self):
+        # The release Qwen4-35B-A3B's checkpoints take a tokenizer from is
+        # Qwen's, at a commit, whose tiktoken.model has this SHA-256.
+        self.assertEqual(
+            QWEN4.tokenizer_release,
+            families.TokenizerRelease(
+                "Qwen/Qwen4-35B-A3B",
+                "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+                (
+                    (
+                        "tiktoken.model",
+                        "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
+                    ),
+                    (
+                        "tokenizer_config.json",
+                        "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15",
+                    ),
+                    (
+                        "tokenization_qwen4.py",
+                        "ce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18",
+                    ),
+                    (
+                        "encoding_qwen4.py",
+                        "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7",
+                    ),
+                ),
+            ),
+        )
+        others = [f for f in families.FAMILIES if f is not QWEN4]
+        self.assertTrue(all(f.tokenizer_release is None for f in others))
 
     def test_a_cached_file_is_read_from_the_cache(self):
         fake = FakeHub(self, self.cache)
@@ -1949,6 +2545,49 @@ class UpstreamTest(unittest.TestCase):
             },
         )
 
+    def test_a_draft_revision_may_name_a_commit_of_a_former_draft(self):
+        """1.7.8's --draft-revision of Qwen4-35B-A3B named a commit of
+        RadixArk's draft, the family's then: a commit incoai's lacks is
+        looked for in RadixArk's, without the Hub from the cache, and an
+        installation that records it is asked for no draft again, as one
+        pinned to a commit of the family's own."""
+        fake = FakeHub(self, self.cache)
+        repo, own, former = (
+            "someone/Qwen4-35B-A3B-GGUF",
+            QWEN4.draft_repo,
+            RADIXARK_DRAFT,
+        )
+        fake.publish(repo, "a" * 40, qwen4_gguf)
+        fake.publish(own, DRAFT_COMMIT, lambda p: draft_dir(p, QWEN4))
+        fake.publish(former, "b" * 40, lambda p: draft_dir(p, QWEN4))
+        cached_main(self.cache, repo, "a" * 40, qwen4_gguf)
+        cached_main(self.cache, former, "b" * 40, lambda p: draft_dir(p, QWEN4))
+        offline = selection(self.root, repo + ":Q2_0", draft_revision="b" * 40)
+        with mock.patch("huggingface_hub.constants.HF_HUB_OFFLINE", True):
+            self.prepare(offline)
+        self.assertEqual((fake.requests, fake.downloads), ([], []))
+        online = selection(
+            self.root, repo + ":Q2_0", language_only=False, draft_revision="b" * 40
+        )
+        self.prepare(online)
+        self.assertEqual(
+            fake.requests, [(repo, None), (own, "b" * 40), (former, "b" * 40)]
+        )
+        for chosen in (offline, online):
+            self.assertEqual(
+                assembly.verify(chosen.link)["sources"]["draft"],
+                {"repo": former, "revision": "b" * 40},
+            )
+        fake.requests.clear()
+        output, _ = self.prepare(offline)
+        self.assertEqual(fake.requests, [(repo, None)])
+        self.assertNotIn("Could not reach the Hub", output)
+        # A commit that neither holds is refused as one the family's lacks.
+        with self.assertRaisesRegex(
+            models.ModelError, f"cannot resolve {own}: .*Revision Not Found"
+        ):
+            self.prepare(selection(self.root, repo + ":Q2_0", draft_revision="c" * 40))
+
     def test_a_draft_revision_names_a_branch_of_a_chosen_draft_repository(self):
         # A branch is followed as the target's is, in --draft-model's
         # repository as in the family's.
@@ -2020,10 +2659,10 @@ class UpstreamTest(unittest.TestCase):
         fake.publish(DENSE.draft_repo, "e" * 40, build_draft)
         fetch = fake.fetch
 
-        def fetch_or_fail(repo_id, name, revision):
+        def fetch_or_fail(repo_id, name, revision, cache=None):
             if revision == failing_revision:
                 raise OSError(errno.ECONNRESET, "connection reset by peer")
-            return fetch(repo_id, name, revision)
+            return fetch(repo_id, name, revision, cache)
 
         with mock.patch.object(fake, "fetch", side_effect=fetch_or_fail):
             _, warnings = self.prepare(chosen)
@@ -3163,6 +3802,35 @@ class UpstreamTest(unittest.TestCase):
         self.assertEqual(
             assembly.verify(pinned.link)["sources"]["draft"],
             {"repo": DENSE.draft_repo, "revision": DRAFT_COMMIT},
+        )
+
+    def test_a_tiktoken_target_s_tokenizer_check_is_not_its_branch_s_record(self):
+        """The tokenizer files a tiktoken target's check reads of a new commit
+        of its branch, refused here, are no download of its weights: the Hub
+        cache's record of the branch keeps naming the commit it holds whole,
+        which a new selection installs without the Hub."""
+        borrowing(self)
+        fake = FakeHub(self, self.cache)
+        fake.publish(MODEL, "a" * 40, lambda p: tiktoken_target(p, DENSE))
+        fake.publish(DENSE.draft_repo, DRAFT_COMMIT, lambda p: draft_dir(p, DENSE))
+        fake.publish(RELEASE.repo, RELEASE.revision, tokenizer_release)
+        self.prepare(selection(self.root / "one"))
+        fake.publish(
+            MODEL,
+            "b" * 40,
+            lambda p: tiktoken_target(p, DENSE, {"tiktoken.model": b"other"}),
+        )
+        with self.assertRaisesRegex(models.ModelError, "tiktoken.model is not"):
+            self.prepare(selection(self.root / "two"))
+        self.assertIn("tiktoken.model", listing(fake.snapshot(MODEL, "b" * 40)))
+        refs = self.cache / hub.folder_name(MODEL) / "refs"
+        self.assertEqual((refs / "main").read_text(), "a" * 40)
+        offline = selection(self.root / "three")
+        with mock.patch("huggingface_hub.constants.HF_HUB_OFFLINE", True):
+            self.prepare(offline)
+        self.assertEqual(
+            assembly.verify(offline.link)["sources"]["target"],
+            {"repo": MODEL, "revision": "a" * 40},
         )
 
     def test_offline_rebuild_uses_the_recorded_or_pinned_snapshot(self):

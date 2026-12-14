@@ -134,9 +134,9 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     const std::string_view option(argv[next]);
     const std::string_view value(next + 1 < argc ? argv[next + 1] : "");
     if (option == "--kv-format") {
-      if (value != "int8" && value != "bf16")
-        throw UsageError("--kv-format requires int8 or bf16");
-      result.kvFormat = value == "int8" ? kv::Format::Int8 : kv::Format::BFloat16;
+      const std::optional<kv::Format> format = kv::parseFormat(value);
+      if (!format) throw UsageError("--kv-format requires " + kv::formatChoices());
+      result.kvFormat = *format;
     } else if (option == "--state-format") {
       if (value != "fp32" && value != "bf16")
         throw UsageError("--state-format requires fp32 or bf16");
@@ -174,6 +174,12 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       result.preventIdleSleep = value == "prevent";
     } else if (option == "--ple-memory") {
       result.pleMemory = parseStreamedSetting(option, value);
+    } else if (option == "--ple-file-cache") {
+      if (value != "on" && value != "off" && value != "auto")
+        throw UsageError("--ple-file-cache requires on, off or auto");
+      result.pleFileCache = value == "on"     ? model::TableFileCache::On
+                            : value == "auto" ? model::TableFileCache::Auto
+                                              : model::TableFileCache::Off;
     } else if (option == "--expert-memory") {
       result.expertMemory = parseStreamedSetting(option, value);
     } else if (option == "--sparse-kv-memory") {
@@ -205,6 +211,10 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       if (value != "auto" && value != "all")
         throw UsageError("--verify-rows requires auto or all");
       result.verifyRows = value == "all" ? model::VerifyRows::All : model::VerifyRows::Auto;
+    } else if (option == "--gpu-share") {
+      if (!parsePositive(value, result.gpuSharePercent) || result.gpuSharePercent < kLeastGpuSharePercent ||
+          result.gpuSharePercent > 100)
+        throw UsageError("--gpu-share requires a percent in [" + std::to_string(kLeastGpuSharePercent) + ", 100]");
     } else if (option == "--max-concurrent-requests") {
       if (!parsePositive(value, result.lanes) || result.lanes > model::ExecutionLimits::maximumBatchWidth)
         throw UsageError("--max-concurrent-requests requires an integer in [1, " +

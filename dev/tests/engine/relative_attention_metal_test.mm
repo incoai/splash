@@ -395,7 +395,7 @@ void run(metal::MetalBackend &backend, const Case &data, const Step &step, const
   const metal::MetalBuffer statistics = poisoned(backend, plan.workspace().statisticsBytes);
   const metal::CommandGraph graph = encode(data, step, plan, partials, statistics);
   const auto &dispatches = graph.dispatches();
-  const std::string format = data.layout.format == kv::Format::Int8 ? "q8" : "bf16";
+  const std::string format(kv::formatFacts(data.layout.format)->kernelPrefix);
   require(dispatches[0].pipelineName ==
               "relative_attention_" + format + "_prepare" + (data.variant.positionScaled ? "_scaled" : ""),
           "the prepare names another variant's kernel");
@@ -921,7 +921,7 @@ std::vector<std::byte> blockKv(const Case &data, const Step &step, bool poison) 
       if (poison) at[i] = i % 2 && data.layout.format == kv::Format::BFloat16 ? std::byte{0x7f} : std::byte{0xff};
     }
   };
-  const size_t element = data.layout.format == kv::Format::BFloat16 ? 2 : 1;
+  const size_t element = data.layout.dataBytesPerTokenHead() / data.layout.headDimension;
   for (uint32_t lane = 0; lane < data.lanes; ++lane)
     for (uint32_t row = 0; row < step.laneRows[lane]; ++row) {
       const uint32_t token = data.histories[lane] + step.first + row, page = data.page(lane, token);
@@ -1134,7 +1134,7 @@ void checkPlans() {
   const std::array lane{ops::PagedAttention::chunkParams(5000, kLaneRows, kPageTokens, (5008 + 31) / 32)};
   for (const kv::Format format : {kv::Format::Int8, kv::Format::BFloat16}) {
     const kv::Layout layout = layoutOf(format);
-    const std::string name = format == kv::Format::Int8 ? "q8" : "bf16";
+    const std::string name(kv::formatFacts(format)->kernelPrefix);
     const ops::AttentionWorkspace chunk = RelativeAttention::workspace(ops::kAttentionSequenceSplits, layout);
     for (const auto variant : {kSliding, kFull}) {
       const std::string window = variant.windowTokens ? "_w1023" : "";

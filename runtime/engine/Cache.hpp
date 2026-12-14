@@ -740,10 +740,12 @@ public:
   // memory in a form its start takes in place (restoreRequest): any but the
   // Index form, which a Resident start moves to Full pages.
   [[nodiscard]] uint32_t residentChainPages(std::span<const uint64_t> chain) const;
-  // The need `blocks` more blocks of the lanes make, their pages as
+  // The need for `blocks` more base pages with at most `windowBlocks` window units,
+  // all blocks by default. Price the pages as
   // ensureTokens takes them (KvPool::takeFreePages): the free pages first,
   // which a walk for it keeps (Need::keptPages), then whole extents.
-  [[nodiscard]] Need growthNeed(uint32_t blocks) const;
+  [[nodiscard]] Need growthNeed(uint32_t blocks, uint32_t windowBlocks = std::numeric_limits<uint32_t>::max()) const;
+  [[nodiscard]] const std::optional<CacheWindowPolicy> &windowPolicy() const noexcept { return window_; }
   // The most blocks whose growthNeed `bytes` meets: of the free pages, then
   // those of the whole extents the bytes allocate.
   [[nodiscard]] uint64_t growthPages(uint64_t bytes) const;
@@ -809,7 +811,9 @@ public:
   // pages of the form waiting claims ranked above the request hold, stay
   // free (KvPool::acquirePages): a request refused the pages waits
   // (Pending) only while those on their way back cover what the free pages
-  // beyond them do not.
+  // beyond them do not. With a window, it first lets go of the units its
+  // window passed, as a cut does, and holds the plan's floor at most
+  // (kvWindowFloorBlocks): its window's, its open page's and its new blocks'.
   [[nodiscard]] TokenAdmission
   ensureTokens(uint64_t requestId, uint64_t tokenCount,
                uint64_t writtenTokens = std::numeric_limits<uint64_t>::max(),
@@ -823,8 +827,8 @@ public:
   // sources cut from there. A command reads only a cut list: another change
   // before the next cut stays in the same revision. With a window, the
   // lane first lets go of the units of the blocks its window has passed
-  // since the last cut, one step a block (windowStart), each table entry
-  // made absent before its pages go.
+  // since it last did (leavePassedUnits), each table entry made absent
+  // before its pages go.
   [[nodiscard]] PageTableView cutPageTable(uint64_t requestId);
 
   // Canonicalizes every newly complete Page32 block. A block whose parent,
@@ -1010,6 +1014,10 @@ public:
   // the request resumes from (CacheProbe::restoredChain), are of certain
   // reuse until the next call.
   void setWantedChains(std::vector<std::span<const uint64_t>> chains);
+  // The alternative to the newest ordinary state, without a lease on either.
+  struct IdleReply { uint64_t block, publication, bytes; };
+  [[nodiscard]] std::optional<IdleReply> idleAlternative(uint64_t prompt, uint64_t reply) const;
+  [[nodiscard]] bool wantIdleReply(IdleReply point);
 
   // Releases every empty extent, but one with keepRunway, and returns the
   // bytes released.
@@ -1128,10 +1136,15 @@ private:
   static void pagesChanged(Request &active, uint32_t first) noexcept;
   // The window unit of the request's logical page `index`.
   [[nodiscard]] static std::vector<uint32_t> windowAt(const Request &active, uint32_t index);
+  // windowAt into a caller-owned buffer, cleared first: a publish loop
+  // refills one buffer per block instead of allocating per block.
+  static void windowAtInto(const Request &active, uint32_t index, std::vector<uint32_t> &window);
   // The first logical page a command of the request reads its window from:
   // windowPages pages before its published blocks end, as its rows lie at
   // or past them.
   [[nodiscard]] uint32_t windowStart(const Request &active) const noexcept;
+  // The units of the blocks the request's window passed leave it (windowStart).
+  void leavePassedUnits(Request &active);
   // The units the blocks of a state's tail that hold none take from the
   // lane that publishes it (stateTailPresent); none when the lane does not
   // hold one of them.
@@ -1327,6 +1340,7 @@ private:
     WalkScope scope;
     ReclaimTiming timing = ReclaimTiming::CanWait;
     bool writes = true;
+    bool dropCold = false;
     bool keepResumePoint = false;
     // The chains it keeps: those queued requests restore (wanted_), or none,
     // and the chain a start's placement reuses (VictimQuery::kept).
@@ -2251,6 +2265,10 @@ private:
   // free memory a reclaim waits for (pendingPages); the other copies
   // persist() keeps hold only their blocks.
   std::vector<Write> writes_;
+  // Writes in flight by class (writes()), kept at the two push sites and
+  // the one erase in pollTransfers, so counting a class is O(1) rather
+  // than a scan of every write in flight.
+  std::array<uint32_t, 3> writeCounts_{};
   PersistCursor persisting_;
   // Write-through waits after a write found the volume full, until the
   // active limit holds another slot beside the copies of the KV requests

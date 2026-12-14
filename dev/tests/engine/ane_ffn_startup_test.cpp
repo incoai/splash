@@ -103,6 +103,9 @@ Timings refitting(double highHalf = 70.0) {
 }
 // An M5 Pro's timings, which choose 15 units.
 Timings m5Pro() { return {{14.0 / 34, 24.244, 26.277}, {27.0 / 34, 10.147, 45.679}, 38.829, 22.8395}; }
+// The M6's timings, which choose 26 units of one step (ane_ffn_calibration_test), with a half step of 15 ms, whose two
+// steps beside a mixer of 30 ms choose 33, as the M6 on macOS 27.0 serves Qwen3.8-27B's two steps.
+Timings m6() { return {{14.0 / 34, 40.527, 45.481}, {27.0 / 34, 17.917, 31.079}, 64.007, 15.0}; }
 
 // The chunks of a split timed over its one-step functions of `top` rows down to 512, as Measurement::chunks times
 // them: of 2048 rows for a split of one share (13), of 1024 for one of both shares (5), whose function of 1024 rows
@@ -1603,6 +1606,186 @@ void testRecalibrate() {
   }
 }
 
+// A Neural Engine whose compiler takes no function of more than AneFfn::kMostAneChannels, 32 of Qwen3.8-27B's units
+// of 512 channels (an M3 Max's on macOS 27.2.1, #1062): it refuses to time or prepare a split of more, and times or
+// prepares the rest as `fake` does.
+void limitCompiler(Fake &fake) {
+  const auto refuses = [](uint32_t aneUnits) { return aneUnits * 512 > AneFfn::kMostAneChannels; };
+  fake.prepare = [refuses, prepare = fake.prepare](AneFfn::Shares shares, bool timed) {
+    if (refuses(shares.most())) throw ane::Refused("ANE compilation failed: CompilationFailure");
+    return prepare(shares, timed);
+  };
+  fake.timeAt = [refuses, timeAt = fake.timeAt](uint32_t aneUnits) {
+    if (refuses(aneUnits)) throw ane::Refused("ANE compilation failed: CompilationFailure");
+    return timeAt(aneUnits);
+  };
+}
+
+// The line a start logs once the Neural Engine refused more of Qwen3.8-27B's units than every Mac compiles.
+constexpr std::string_view kLimited =
+    "The Neural Engine refused the FFN split's functions of more than 16,384 channels; the split takes 32 of its 34 "
+    "units at most.";
+
+// The units the ANE takes within the most channels every Mac's Neural Engine compiles a function of: 32 of
+// Qwen3.8-27B's 34 units of 512 channels, 16,384, and all but one of fewer.
+void testLimitedUnits() {
+  require(AneFfn::limitedUnits(34) == 32 && AneFfn::kMostAneChannels == 32 * 512 && AneFfn::limitedUnits(33) == 32 &&
+              AneFfn::limitedUnits(32) == 31 && AneFfn::limitedUnits(2) == 1 && AneFfn::limitedUnits(100) == 32,
+          "the units within the limit");
+}
+
+// The M6's timings choose 33 units for two steps, which its Neural Engine compiles and serves; a Neural Engine that
+// compiles no function of more than 16,384 channels refuses them (#1062). There the calibration prepares the split of
+// 32 units instead, the most within them, logs why, serves and remembers it and counts no refusal, and the start that
+// takes the record prepares it at once; every split it serves gives the ANE 16,384 channels at most. The M6 prepares,
+// serves and remembers its 33 units as before. A refusal within the limit counts as any refusal does: the split of 32
+// refused too leaves the GPU alone and the record of one refusal, and so does a refusal of a split of 32 or fewer from
+// the first, which is not prepared again.
+void testASplitPastTheLimitTakesTheUnitsWithin() {
+  const auto mac = [](bool limited) {
+    Fake fake;
+    fake.unitBytes = 16 * kMiB;
+    fake.time = m6;
+    fake.mixer = 30.0;
+    if (limited) limitCompiler(fake);
+    return fake;
+  };
+  Fake m6Mac = mac(false);
+  require(m6Mac.largestUnits() == 33, "the plan does not hold 33 units");
+  Ran ran = run(m6Mac);
+  require(ran.outcome().kind == Kind::Split &&
+              m6Mac.preparations == std::vector<Preparation>{{26, 33, 512, 1024, true}} && m6Mac.remembered &&
+              m6Mac.remembered->aneUnits == 26 && m6Mac.remembered->twoStepUnits == 33 && !has(ran.log, "refused") &&
+              has(ran.log, "at share 0.76 for chunks of 553 rows or more and 0.97 in two steps from 1024 rows: "),
+          "the M6 did not serve the 33 units of two steps its timings choose: " + text(m6Mac.preparations) + ran.log);
+  Fake limited = mac(true);
+  ran = run(limited);
+  const Preparation served = limited.preparations.back();
+  require(ran.outcome().kind == Kind::Split &&
+              limited.preparations ==
+                  std::vector<Preparation>{{26, 33, 512, 1024, true}, {26, 32, 512, 1024, true}} &&
+              limited.remembered && limited.remembered->aneUnits == 26 && limited.remembered->twoStepUnits == 32 &&
+              !limited.remembered->refusals && has(ran.log, kLimited) &&
+              ran.log.find(kLimited) == ran.log.rfind(kLimited) &&
+              has(ran.log, "at share 0.76 for chunks of 553 rows or more and 0.94 in two steps from 1024 rows: "),
+          "a split refused past the limit did not serve the units within it: " + text(limited.preparations) + ran.log);
+  // A later start whose prefill reads the record's mixer.
+  limited.preparations.clear();
+  limited.mixer = limited.remembered->mixer;
+  ran = run(limited);
+  require(ran.outcome().kind == Kind::Split && limited.timings == 1 &&
+              limited.preparations == std::vector<Preparation>{{26, 32, 553, 1024, false}} && !has(ran.log, "refused"),
+          "the start after it did not prepare the remembered units within the limit: " + text(limited.preparations) +
+              ran.log);
+  for (const Preparation &preparation : {served, limited.preparations.back()})
+    require(std::max(preparation.oneStep, preparation.twoSteps) * 512 <= AneFfn::kMostAneChannels,
+            "a split served functions of more channels than every Mac compiles");
+  // The split within the limit refused too, and one refused within it from the first.
+  for (const bool past : {true, false}) {
+    Fake refusing = mac(true);
+    refusing.prepare = [](AneFfn::Shares shares, bool) -> AneFfnPrepared {
+      throw ane::Refused("ANE compilation failed: the program of " + std::to_string(shares.twoSteps) + " units");
+    };
+    if (!past) refusing.time = [] { return Timings{m6().low, m6().high, m6().gpuAlone, 35.0}; };
+    ran = run(refusing);
+    const uint32_t two = refusing.preparations.empty() ? 0 : refusing.preparations.front().twoSteps;
+    require(ran.outcome().kind == Kind::Unavailable && refusing.stored && !refusing.stored->aneUnits &&
+                refusing.stored->refusals == 1 && has(ran.log, "the next start calibrates again") &&
+                (past ? refusing.preparations ==
+                            std::vector<Preparation>{{26, 33, 512, 1024, true}, {26, 32, 512, 1024, true}} &&
+                            has(ran.log, kLimited)
+                      : refusing.preparations.size() == 1 && two <= 32 && !has(ran.log, kLimited)),
+            "a split refused within the limit did not count as a refusal: " + text(refusing.preparations) + ran.log);
+  }
+}
+
+// A calibration whose one step chooses 33 units, here of a model of 65 layers, which runs no two steps, times the
+// full chunk of 33 for its refit where its Neural Engine compiles it, and of 32 where it refuses 33: it prepares the
+// split of 32 at once and serves it, the limit logged once.
+void testARefitPastTheLimitTakesTheUnitsWithin() {
+  for (const bool limited : {false, true}) {
+    Fake fake;
+    fake.unitBytes = 16 * kMiB;
+    fake.layers = 65;
+    fake.time = [] { return Timings{{14.0 / 34, 30.0, 31.0}, {27.0 / 34, 20.0, 8.0}, 40.0, 70.0}; };
+    if (limited) limitCompiler(fake);
+    const Ran ran = run(fake);
+    const uint32_t units = limited ? 32 : 33;
+    require(ran.outcome().kind == Kind::Split &&
+                fake.timedUnits == (limited ? std::vector<uint32_t>{33, 32} : std::vector<uint32_t>{33}) &&
+                fake.preparations == std::vector<Preparation>{{units, 0, 512, 0, true}} && fake.remembered &&
+                fake.remembered->aneUnits == units && !fake.remembered->refusals &&
+                has(ran.log, kLimited) == limited && ran.log.find(kLimited) == ran.log.rfind(kLimited),
+            std::string("a one-step choice of 33 units was not served at ") + std::to_string(units) + ": " +
+                text(fake.preparations) + ran.log);
+  }
+}
+
+// A given share of 0.99, 33 units, runs at 33 where the Neural Engine compiles them, and at 32 where it refuses them,
+// on the plan of 33 either way.
+void testAGivenSharePastTheLimitTakesTheUnitsWithin() {
+  for (const bool limited : {false, true}) {
+    Fake fake;
+    fake.unitBytes = 16 * kMiB;
+    if (limited) limitCompiler(fake);
+    const Started started = start(fake, {.given = AneFfnSetting::Given{0.99}});
+    const std::vector<Preparation> expected =
+        limited ? std::vector<Preparation>{{33, 33, 512, 1024, false}, {32, 32, 512, 1024, false}}
+                : std::vector<Preparation>{{33, 33, 512, 1024, false}};
+    const std::string share = limited ? "0.94" : "0.97";
+    require(started.start.outcome.kind == Kind::Split && fake.preparations == expected && started.start.plan &&
+                started.start.plan->breakdown().aneFfnBytes == fake.bytes(33) &&
+                has(started.log, kLimited) == limited &&
+                has(started.log, "at the given share " + share + " for chunks of 512 rows or more and " + share +
+                                     " in two steps from 1024 rows"),
+            "a given share of 33 units did not run within the limit: " + text(fake.preparations) + started.log);
+  }
+}
+
+// Where the split the timings choose stays within the limit, a Neural Engine that refuses more changes nothing: over
+// four Macs' timings, each with five half steps and three mixers, which choose 8 to 26 units of one step and up to 33
+// of two, it prepares, serves and remembers what one that compiles them does, and past the limit the same units within
+// it, counting no refusal. Of these 60 calibrations 52 stay within the limit and 8 pass it.
+void testSharesWithinTheLimitAreUnchanged() {
+  uint32_t within = 0, past = 0;
+  for (const auto &timed : {measured, pipelined, m5Pro, m6})
+    for (const double highHalf : {10.0, 15.0, 22.3415, 35.0, 70.0})
+      for (const double mixer : {2.0, 10.0, 30.0}) {
+        const auto mac = [&](bool limited) {
+          Fake fake;
+          fake.unitBytes = 16 * kMiB;
+          fake.time = [timed, highHalf] {
+            Timings timings = timed();
+            timings.highHalf = highHalf;
+            return timings;
+          };
+          fake.mixer = mixer;
+          if (limited) limitCompiler(fake);
+          return fake;
+        };
+        Fake compiles = mac(false), refuses = mac(true);
+        const Ran all = run(compiles), some = run(refuses);
+        const std::string at = "highHalf " + std::to_string(highHalf) + ", mixer " + std::to_string(mixer) + ": ";
+        require(all.outcome().kind == Kind::Split && some.outcome().kind == Kind::Split && compiles.remembered &&
+                    refuses.remembered && !refuses.remembered->refusals,
+                "a calibration did not serve: " + at + all.log + some.log);
+        const uint32_t one = compiles.remembered->aneUnits, two = compiles.remembered->twoStepUnits;
+        if (std::max(one, two) <= 32) {
+          ++within;
+          require(refuses.preparations == compiles.preparations &&
+                      refuses.remembered->text() == compiles.remembered->text() && !has(some.log, "refused"),
+                  "a split within the limit changed: " + at + text(compiles.preparations) + text(refuses.preparations));
+        } else {
+          ++past;
+          require(refuses.remembered->aneUnits == std::min(one, 32u) &&
+                      refuses.remembered->twoStepUnits == std::min(two, 32u) && has(some.log, kLimited),
+                  "a split past the limit did not take the units within it: " + at + text(refuses.preparations));
+        }
+      }
+  require(within >= 40 && past >= 5, "the timings did not reach both sides of the limit: " + std::to_string(within) +
+                                          " within, " + std::to_string(past) + " past");
+}
+
 } // namespace
 
 int main() {
@@ -1636,6 +1819,11 @@ int main() {
     testABusierCalibrationIsTakenAgain();
     testRecalibrate();
     testGivenShare();
+    testLimitedUnits();
+    testASplitPastTheLimitTakesTheUnitsWithin();
+    testARefitPastTheLimitTakesTheUnitsWithin();
+    testAGivenSharePastTheLimitTakesTheUnitsWithin();
+    testSharesWithinTheLimitAreUnchanged();
     std::cout << "ane ffn startup tests passed\n";
     return EXIT_SUCCESS;
   } catch (const std::exception &error) {

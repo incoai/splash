@@ -77,7 +77,7 @@ class PreparationTests(HarnessTestCase):
         # request whose PDF fails to render ends without one.
         app = make_frontend(
             ImagePadTokenizer(),
-            SimpleNamespace(status=lambda: {}),
+            SimpleNamespace(status=lambda: {}, strict_thinking_stats=lambda: {}),
             "test-model",
             65536,
             10,
@@ -135,7 +135,7 @@ class PreparationTests(HarnessTestCase):
         tokenizer = BlockingTokenizer()
         app = make_frontend(
             tokenizer,
-            SimpleNamespace(status=lambda: {}),
+            SimpleNamespace(status=lambda: {}, strict_thinking_stats=lambda: {}),
             "test-model",
             32768,
             2.0,

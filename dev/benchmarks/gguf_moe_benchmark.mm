@@ -29,6 +29,13 @@
 //   downPartitions), timed in the order 1/1, 2/1, 1/2, 2/2, 2/2, 1/2, 2/1, 1/1, with the threadgroups a core each
 //   pass launches on one partition (its column tiles times the tiles the step fills, over the cores), the share of
 //   tiles on the column tile and the plan's partitions: the numbers behind MoeCalibration's law.
+//   gguf-moe-benchmark <metallib> chained [35b|flash-next|flint|HxIxExK] [rounds] [gate/up format] [down format]
+//                      [shared format]
+// - decode steps of 1, 2, 3, 8, 12, 16, 24, 32, 48 and 64 rows in lanes of up to 16, pooled and random, on the
+//   device's partition law's plan with its passes apart, each in its own K partitions, and chained in one dispatch
+//   (MoeConfig::chainedPasses) in the down pass's, each round timing both in turn: the median of each and the mean
+//   and SE of their paired difference over the rounds, per layer and per 40 layers (a 35B decode cycle), and the
+//   passes the plan picks.
 //   gguf-moe-benchmark <metallib> int8 [35b|flash-next|flint] [rounds] [gate/up format] [down format] [shared format]
 // - prefill chunks of 64 to 2048 rows routed at random, on the staged expert passes and on the int8 passes
 //   (MoeConfig::int8Passes, MLX affine 4- and 5-bit formats, af4g64 throughout by default), with the routes per
@@ -98,7 +105,7 @@ void allocate(MetalBackend &backend, MoeBuffers &m, const MoePlan &plan) {
 enum class Routing { Random, Pooled };
 
 int timing(MetalBackend &backend, const MoeShape &shape, uint32_t rounds, bool int8, Fmt gateUpFormat, Fmt downFormat,
-           Fmt sharedFormat, bool tiles, bool partitions) {
+           Fmt sharedFormat, bool tiles, bool partitions, bool chained) {
   const uint32_t H = shape.hiddenSize, I = shape.expertIntermediateSize, E = shape.experts,
                  topK = shape.expertsPerToken;
   std::mt19937 local(9);
@@ -149,7 +156,7 @@ int timing(MetalBackend &backend, const MoeShape &shape, uint32_t rounds, bool i
   };
   const auto layers = [&](const MoePlan &plan, Routing routing, uint32_t laneRows = kLaneRows) {
     Layers l;
-    l.buffers.resize(plan.rows() <= (tiles ? 8 : 4) * kLaneRows ? kDecodeLayers : kPrefillLayers);
+    l.buffers.resize(plan.rows() <= (tiles || chained ? 8 : 4) * kLaneRows ? kDecodeLayers : kPrefillLayers);
     for (MoeBuffers &b : l.buffers) {
       // The rows a narrow step's passes read in place (MoePlan::inputRows), past its own unrouted.
       b.input = bfloatBuffer(backend, input(plan.inputRows(), routing, laneRows), "input");
@@ -187,6 +194,62 @@ int timing(MetalBackend &backend, const MoeShape &shape, uint32_t rounds, bool i
          backend.capabilities().gpuCoreCount, H, I, E, topK,
          shape.router == splash::ops::MoeRouter::Softmax ? "softmax" : "sigmoid", shape.sharedSlices,
          shape.sharedGate ? " gated" : "", fmtName(gateUpFormat), fmtName(downFormat), fmtName(sharedFormat), rounds);
+  if (chained) {
+    // The law's passes apart in their own partitions (no chaining), and chained in the down pass's.
+    const splash::ops::KernelCalibration law = splash::ops::KernelCalibration::of(backend.capabilities());
+    const auto planOf = [&](uint32_t rows, bool chain) {
+      splash::ops::MoeConfig config =
+          splash::ops::selectMoe(law, splash::ops::Int8Activations::On, splash::ops::StepKind::Decode, shape,
+                                 routerFormat, rows, splash::ops::MoeChaining::Off);
+      if (chain) config.gateUpPartitions = config.downPartitions;
+      config.chainedPasses = chain;
+      return MoE::plan(shape, rows, config);
+    };
+    static_cast<void>(time(layers(plans.moe(shape, routerFormat, 2048, splash::ops::StepKind::Prefill), Routing::Random)));
+    printf("  rows | routing | tiles | partitions | apart us | chained us | chained - apart us a layer | x40 ms | plan\n");
+    for (const uint32_t rows : {1u, 2u, 3u, 8u, 12u, 16u, 24u, 32u, 48u, 64u})
+      for (const Routing routing : {Routing::Pooled, Routing::Random}) {
+        const splash::ops::MoeConfig plan = planOf(rows, false).configuration();
+        // Pair each layer with the same rows and expert routes. Otherwise
+        // both plans repeat a fixed difference in work on every round.
+        const auto seed = local;
+        const Layers apart = layers(planOf(rows, false), routing, 16);
+        local = seed;
+        const Layers chain = layers(planOf(rows, true), routing, 16);
+        std::array<std::vector<double>, 2> us;
+        std::vector<double> differences;
+        for (uint32_t round = 0; round < rounds + 1; ++round) {
+          std::array<double, 2> sample{};
+          for (uint32_t k = 0; k < 2; ++k) {
+            const uint32_t v = (round + k) % 2;
+            sample[v] = backend.submitCommandAsync((v ? chain : apart).graph.dispatches()).wait().gpuSeconds * 1e6 /
+                        apart.buffers.size();
+          }
+          if (!round) continue;   // the first round warms the pipelines
+          us[0].push_back(sample[0]);
+          us[1].push_back(sample[1]);
+          differences.push_back(sample[1] - sample[0]);
+        }
+        for (std::vector<double> &v : us) std::sort(v.begin(), v.end());
+        // The live tiles the layers' groupings wrote.
+        double live = 0.0;
+        for (const MoeBuffers &b : apart.buffers)
+          live += *static_cast<const uint32_t *>(b.scratch.tileCount.contents());
+        live /= apart.buffers.size();
+        double mean = 0.0, variance = 0.0;
+        for (const double d : differences) mean += d / differences.size();
+        for (const double d : differences) variance += (d - mean) * (d - mean) / (differences.size() - 1);
+        const double se = std::sqrt(variance / differences.size());
+        printf("  %4u | %s | %5.1f | %u/%u | %7.2f | %7.2f | %+6.2f +- %4.2f | %+6.3f +- %5.3f | %s\n", rows,
+               routing == Routing::Random ? "random" : "pooled", live, unsigned(plan.gateUpPartitions),
+               unsigned(plan.downPartitions), us[0][us[0].size() / 2], us[1][us[1].size() / 2], mean, se,
+               mean * 40 / 1e3, se * 40 / 1e3,
+               plans.moe(shape, routerFormat, rows, splash::ops::StepKind::Decode).configuration().chainedPasses
+                   ? "chained"
+                   : "apart");
+      }
+    return 0;
+  }
   if (partitions) {
     const auto partitioned = [&](uint32_t rows, uint8_t gateUp, uint8_t down) {
       splash::ops::MoeConfig config = plans.moe(shape, routerFormat, rows, splash::ops::StepKind::Decode).configuration();
@@ -542,7 +605,8 @@ int main(int argc, const char *argv[]) {
     const bool tiles = args.size() > 2 && std::string(args[2]) == "tiles";
     const bool int8 = args.size() > 2 && std::string(args[2]) == "int8";
     const bool partitions = args.size() > 2 && std::string(args[2]) == "partitions";
-    if (tiles || int8 || partitions) args.erase(args.begin() + 2);
+    const bool chained = args.size() > 2 && std::string(args[2]) == "chained";
+    if (tiles || int8 || partitions || chained) args.erase(args.begin() + 2);
     const size_t count = args.size();
     const std::string shapeName = count > 2 ? args[2] : "35b";
     // The int8 passes take MLX affine 4- and 5-bit experts alone (quant_moe_int8_format): int8 runs af4g64
@@ -556,7 +620,7 @@ int main(int argc, const char *argv[]) {
     const bool sized = std::sscanf(shapeName.c_str(), "%ux%ux%ux%u", &custom[0], &custom[1], &custom[2], &custom[3]) == 4;
     if (count < 2 || count > 7 || (shapeName != "35b" && shapeName != "flash-next" && shapeName != "flint" && !sized) ||
         gateUp == FMT_COUNT || down == FMT_COUNT || shared == FMT_COUNT) {
-      std::cerr << "usage: gguf-moe-benchmark <metallib> [tiles|int8|partitions] [35b|flash-next|flint|HxIxExK] [rounds] "
+      std::cerr << "usage: gguf-moe-benchmark <metallib> [tiles|int8|partitions|chained] [35b|flash-next|flint|HxIxExK] [rounds] "
                    "[gate/up format] [down format] [shared format]\n";
       return 2;
     }
@@ -578,9 +642,14 @@ int main(int argc, const char *argv[]) {
       return 2;
     }
     try {
+      const unsigned long rounds = count > 3 ? std::stoul(args[3]) : 20;
+      // Chained reports the standard error of paired differences. Every
+      // timing includes an extra round for warmup.
+      if (rounds < (chained ? 2u : 1u) || rounds >= UINT32_MAX)
+        throw std::invalid_argument(chained ? "chained needs at least two timing rounds below UINT32_MAX"
+                                            : "expected a positive round count below UINT32_MAX");
       MetalBackend backend(args[1]);
-      return timing(backend, shape, count > 3 ? std::stoul(args[3]) : 20, int8, gateUp, down, shared, tiles,
-                    partitions);
+      return timing(backend, shape, rounds, int8, gateUp, down, shared, tiles, partitions, chained);
     } catch (const std::exception &error) {
       std::cerr << "gguf-moe-benchmark: " << error.what() << '\n';
       return 1;

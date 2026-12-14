@@ -170,13 +170,14 @@ template <class Layout> void requireQwenLayout(const Layout &layout) {
   const auto attentionMask = [&](uint64_t mask) {
     return layout.attentionLayerCount() >= 64 || !(mask >> layout.attentionLayerCount());
   };
-  const ops::DraftVocabulary &subset = layout.draftVocabulary;
-  const bool draftRowsOutside =
-      subset != ops::DraftVocabulary{} &&
-      (subset.leading > subset.trailing || subset.trailing > layout.vocabularySize ||
-       std::ranges::any_of(subset.rows(layout.vocabularySize), [](ops::Projection::RowRange range) {
-         return range.first % QUANT_TILE_ROWS || range.count % QUANT_TILE_ROWS;
-       }));
+  const auto invalidSubset = [&](const ops::DraftVocabulary &subset) {
+    return subset != ops::DraftVocabulary{} &&
+           (subset.leading > subset.trailing || subset.trailing > layout.vocabularySize ||
+            std::ranges::any_of(subset.rows(layout.vocabularySize), [](ops::Projection::RowRange range) {
+              return range.first % QUANT_TILE_ROWS || range.count % QUANT_TILE_ROWS;
+            }));
+  };
+  const bool draftRowsOutside = invalidSubset(layout.draftVocabulary) || invalidSubset(layout.narrowDraftVocabulary);
   if (routingInconsistent ||
       (gdn ? layout.gdnValueHeads % layout.gdnKeyHeads ||
                  layout.convolutionDimension !=

@@ -16,7 +16,7 @@ from dataclasses import dataclass, fields
 from enum import IntEnum, IntFlag
 from typing import TypeAlias
 
-PROTOCOL_VERSION = 19
+PROTOCOL_VERSION = 21
 # A frame is its header, the magic, the protocol version, the frame type and
 # the payload length, then the payload.
 FRAME_HEADER_BYTES = 16
@@ -28,15 +28,19 @@ MIN_SCORE_TOKENS = 2
 MAX_SCORE_TOKENS = 255
 # Maximum alternative logprobs per emitted token (OpenAI's top_logprobs cap).
 MAX_TOP_LOGPROBS = 20
-# A thinking budget's end holds 1 to this many tokens; its optional start
-# sequence (for self-opened thinking like Inkling 2) holds up to 8 tokens.
+# A thinking budget's end holds 1 to this many tokens, and its start, where
+# the model opens the reasoning itself, at most this many.
 MAX_THINKING_END_TOKENS = 64
 MAX_THINKING_START_TOKENS = 8
+# The least share of the time the engine keeps the GPU at work, in percent
+# (Types.hpp's kLeastGpuSharePercent): at 50 each command waits as long as it
+# ran.
+LEAST_GPU_SHARE_PERCENT = 50
 # Patches per image, the most the vision encoder takes; the server's pixel
 # cap may allow fewer.
 MAX_IMAGE_PATCHES = 16384
-# Image pixels travel inside the request frame; a multi-image agent turn can
-# carry well over 64 MiB of resized RGB bytes.
+# A frame carries at most one image's pixels (ImagePixelsFrame), which the
+# patch limit bounds far below this.
 MAX_FRAME_PAYLOAD_BYTES = 256 * 1024 * 1024
 MAX_STATUS_JSON_BYTES = 32 * 1024 * 1024
 MAX_ERROR_STRING_BYTES = 1024 * 1024
@@ -49,14 +53,17 @@ NO_PARENT = 0xFFFFFFFF
 # The most words of a mask response's forced tokens: a row and a token for as
 # many tokens as a request simulates, after each of its rows.
 MAX_FORCED_WORDS = 2 * (MAX_SIMULATION_TOKENS + 1) * MAX_SIMULATION_TOKENS
-MAX_IMAGE_SPANS = 64
+# Images a request carries, PDF pages among them, as the engine checks them
+# (ProtocolLimits::maxImageSpans): nothing is sized by the count, and the
+# context bounds what the images take.
+MAX_IMAGE_SPANS = 1024
 MAX_MASK_WORDS = 1 << 20
 
 _MAGIC = b"SPLH"
 _HEADER = struct.Struct("<4sHHQ")
 # Replay can update the integer deadlines without decoding sampling floats.
 _REQUEST_HEAD = struct.Struct("<QBBQQ")
-_REQUEST = struct.Struct(_REQUEST_HEAD.format + "IIIffIffffQIIIQQIIIIBBBI")
+_REQUEST = struct.Struct(_REQUEST_HEAD.format + "IIIffIffffQIIIQQIIIIIBBB")
 _IMAGE_SPAN = struct.Struct("<IIIIIIQQ")
 # Cancel and Stop: one request id.
 _REQUEST_END = struct.Struct("<Q")
@@ -64,6 +71,10 @@ _REQUEST_END = struct.Struct("<Q")
 _MASK_RESPONSE = struct.Struct("<QQII")
 _STATUS_REQUEST = struct.Struct("<Q")
 _RELEASE_REQUEST = struct.Struct("<Q")
+# Correlation id, percent.
+_GPU_SHARE = struct.Struct("<QI")
+# Request id, span index; the pixels follow.
+_IMAGE_PIXELS = struct.Struct("<QI")
 # Concurrent requests, context, vision, vocabulary, mask rows, stop count.
 _READY = struct.Struct("<IIBIII")
 # Request, lane, matched prompt tokens, prefix tokens, state source, lost
@@ -75,6 +86,8 @@ _PROMPT_LOGPROBS = struct.Struct("<QII")
 _TOKEN_LOGPROB_HEAD = struct.Struct("<fB")
 _TOP_LOGPROB = struct.Struct("<If")
 _MASK_REQUEST = struct.Struct("<QQII")
+# Request id, span count; the span indices follow.
+_PIXELS_REQUEST = struct.Struct("<QI")
 _DONE = struct.Struct("<QBBIIQQQIIIII")
 # Failure class, retryable, retry after, request, capacity limit, fits tokens,
 # code bytes, message bytes.
@@ -113,6 +126,8 @@ class FrameType(IntEnum):
     STATUS_REQUEST = 0x0004
     RELEASE_REQUEST = 0x0005
     STOP = 0x0006
+    GPU_SHARE = 0x0007
+    IMAGE_PIXELS = 0x0008
 
     READY = 0x0100
     START = 0x0101
@@ -124,7 +139,8 @@ class FrameType(IntEnum):
     PROMPT_PROGRESS = 0x0108
     START_FAILED = 0x0109
     WARMING = 0x010A
-    PROMPT_LOGPROBS = 0x010B
+    PIXELS_REQUEST = 0x010B
+    PROMPT_LOGPROBS = 0x010C
 
 
 # The frame types the engine sends; the others are the server's.
@@ -140,6 +156,7 @@ _EVENT_TYPES = frozenset(
         FrameType.PROMPT_PROGRESS,
         FrameType.START_FAILED,
         FrameType.WARMING,
+        FrameType.PIXELS_REQUEST,
         FrameType.PROMPT_LOGPROBS,
     }
 )
@@ -229,6 +246,12 @@ class RequestFlag(IntFlag):
     # ends only at the thinking budget's close or also_ends. Only
     # unconstrained generation with a thinking budget can carry it.
     STRICT_THINKING = 1 << 2
+    # The model opens its thinking again after text (ChatFormat's
+    # reasoning_returns): its thinking budget counts every block it opens
+    # with the budget's start. Without it, only the block the output begins
+    # in or with. Only a request whose thinking budget has a start can carry
+    # it.
+    THINKING_RETURNS = 1 << 3
 
 
 # A request with any other bit set is a request error.
@@ -236,6 +259,7 @@ _REQUEST_FLAG_BITS = int(
     RequestFlag.IGNORE_END_OF_SEQUENCE
     | RequestFlag.RETURN_PROGRESS
     | RequestFlag.STRICT_THINKING
+    | RequestFlag.THINKING_RETURNS
 )
 
 
@@ -268,7 +292,10 @@ class ImageSpan:
     padding to that grid (zero: the whole grid), and a 128-bit digest of that
     content. Placeholder token ids are identical for every image, so cache
     identity keys on spans. patch, the side of a grid patch in pixels, is the
-    served tower's, which the engine knows: it is not part of the frame.
+    served tower's, which the engine knows: it is not part of the frame. A
+    request carries no pixels: the engine asks for those of the images it
+    encodes (PixelsRequestEvent), each sent in a frame of its own
+    (ImagePixelsFrame).
     """
 
     offset: int
@@ -288,13 +315,17 @@ class ImageSpan:
 
 @dataclass(slots=True, frozen=True)
 class ThinkingBudget:
-    """A request that generates inside a thinking block may select at most
-    `tokens` thinking tokens; the engine then selects the `end` tokens in
-    order, closing the block (and, for self-opened thinking such as Inkling 2,
-    optionally opening the answer channel immediately after). Thinking also
-    ends where the request selects that close or `also_ends` first. When
-    `start` is non-empty, thinking begins only after the model emits `start`
-    in order rather than starting inside thinking at token 0."""
+    """A request whose thinking a budget caps may select at most `tokens`
+    thinking tokens; the engine then selects the `end` tokens in order, the
+    last of which closes the block. Thinking also ends where the request
+    selects that close or `also_ends` first, such as a tool call's opening
+    that follows thinking directly; no other end token is either. `start`,
+    where not empty, is the tokens the model opens its reasoning with itself:
+    the output thinks under the budget from the last of them, or from its
+    start where the prompt ends with that token, and the budget ends with the
+    block, as its output opens no other (RequestFlag.THINKING_RETURNS), or
+    counts the thinking of every block the output opens together; once it
+    has run out, the model opens no other block."""
 
     tokens: int
     end: tuple[int, ...]
@@ -317,13 +348,12 @@ class RequestFrame:
     sampling: SamplingParameters
     seed: int
     constraint: ConstraintMode
-    # Sorted, non-overlapping image spans and their resized uint8 RGB pixels
-    # concatenated in span order; both empty for text-only requests.
+    # Sorted, non-overlapping image spans, empty for text-only requests;
+    # their pixels follow as the engine asks for them (ImagePixelsFrame).
     image_spans: tuple[ImageSpan, ...]
-    image_pixels: bytes
     # Option token ids for score-only requests; empty means ordinary
-    # generation. Score tokens serialize after the image pixel bytes, and a
-    # thinking budget's end tokens after them.
+    # generation. Score tokens serialize after the image spans, and a
+    # thinking budget's end tokens and start tokens after them.
     score_tokens: tuple[int, ...]
     # Trailing prompt tokens of the chat template's generation prompt; zero
     # when unknown. It must leave at least one prompt token.
@@ -332,7 +362,8 @@ class RequestFrame:
     # The request's cache_salt hashed to 128 bits (request_fields.cache_salt);
     # zero without one.
     cache_salt: int
-    # Only a request that generates inside a thinking block has one; a score
+    # Only a request whose thinking a budget caps has one, whether the
+    # generation prompt opened it or the model opens it itself; a score
     # request never does.
     thinking_budget: ThinkingBudget | None = None
     # Where the prompt's head (its system prompt and tools) ends; zero
@@ -385,6 +416,27 @@ class ReleaseRequestFrame:
     answered by a status JSON with the same correlation id."""
 
     correlation_id: int
+
+
+@dataclass(slots=True, frozen=True)
+class ImagePixelsFrame:
+    """The resized uint8 RGB pixels of the image of a request's span, by its
+    index in the request (ImageSpan.pixel_bytes of them), which the engine
+    asked for (PixelsRequestEvent)."""
+
+    request_id: int
+    span: int
+    pixels: bytes
+
+
+@dataclass(slots=True, frozen=True)
+class GpuShareFrame:
+    """Set the share of the time the engine keeps the GPU at work, in
+    percent, LEAST_GPU_SHARE_PERCENT to 100, as --gpu-share does at the
+    start; answered by a status JSON with the same correlation id."""
+
+    correlation_id: int
+    percent: int
 
 
 # Sent before Ready once the engine holds its weights, as its warm-up begins
@@ -508,6 +560,17 @@ class MaskRequestEvent:
         return len(self.simulation_tokens) + 1
 
 
+@dataclass(slots=True, frozen=True)
+class PixelsRequestEvent:
+    """The engine asks for the pixels of the images of a request's spans, by
+    their index in the request, ascending: those its start or resume encodes,
+    past the prefix it restores, which it does not hold. It starts once each
+    is there (ImagePixelsFrame)."""
+
+    request_id: int
+    spans: tuple[int, ...]
+
+
 class FinishReason(IntEnum):
     STOP = 0
     LENGTH = 1
@@ -619,6 +682,8 @@ ClientMessage: TypeAlias = (
     | StatusRequestFrame
     | ReleaseRequestFrame
     | StopFrame
+    | GpuShareFrame
+    | ImagePixelsFrame
 )
 EngineEvent: TypeAlias = (
     ReadyEvent
@@ -631,6 +696,7 @@ EngineEvent: TypeAlias = (
     | StatusJsonEvent
     | StartFailedEvent
     | WarmingEvent
+    | PixelsRequestEvent
     | PromptLogprobsEvent
 )
 
@@ -785,7 +851,6 @@ def _words(values: object, label: str) -> array.array:
 def _payload_bounds(frame_type: FrameType) -> tuple[int, int]:
     match frame_type:
         case FrameType.REQUEST:
-            # Image pixels dominate prompt tokens; the frame limit is the bound.
             bounds = (_REQUEST.size, MAX_FRAME_PAYLOAD_BYTES)
         case FrameType.CANCEL | FrameType.STOP:
             bounds = (_REQUEST_END.size, _REQUEST_END.size)
@@ -798,6 +863,12 @@ def _payload_bounds(frame_type: FrameType) -> tuple[int, int]:
             bounds = (_STATUS_REQUEST.size, _STATUS_REQUEST.size)
         case FrameType.RELEASE_REQUEST:
             bounds = (_RELEASE_REQUEST.size, _RELEASE_REQUEST.size)
+        case FrameType.GPU_SHARE:
+            bounds = (_GPU_SHARE.size, _GPU_SHARE.size)
+        case FrameType.IMAGE_PIXELS:
+            # An image of the most patches, the engine checks, of the tower's
+            # side, which the frame does not name.
+            bounds = (_IMAGE_PIXELS.size + 1, MAX_FRAME_PAYLOAD_BYTES)
         case FrameType.READY:
             # The stop tokens are the target's, inside its vocabulary; the
             # frame limit is the bound.
@@ -829,6 +900,11 @@ def _payload_bounds(frame_type: FrameType) -> tuple[int, int]:
             bounds = (_START_FAILED.size, _START_FAILED.size + MAX_ERROR_STRING_BYTES)
         case FrameType.WARMING:
             bounds = (_WARMING.size, _WARMING.size)
+        case FrameType.PIXELS_REQUEST:
+            bounds = (
+                _PIXELS_REQUEST.size + 4,
+                _PIXELS_REQUEST.size + MAX_IMAGE_SPANS * 4,
+            )
         case FrameType.PROMPT_LOGPROBS:
             bounds = (
                 _PROMPT_LOGPROBS.size,
@@ -862,7 +938,6 @@ def _payload_length_issue(
 
 def _image_spans_check(request: RequestFrame, prompt_tokens: int) -> None:
     previous_end = 0
-    pixel_bytes = 0
     for span in request.image_spans:
         offset = _u32(span.offset, "image span offset")
         tokens = _u32(span.tokens, "image span tokens")
@@ -892,9 +967,6 @@ def _image_spans_check(request: RequestFrame, prompt_tokens: int) -> None:
                 "image spans must be sorted, non-overlapping runs inside the prompt"
             )
         previous_end = offset + tokens
-        pixel_bytes += span.pixel_bytes
-    if len(_bytes(request.image_pixels, "image pixels")) != pixel_bytes:
-        raise ValueError("image pixels do not match the image grids")
 
 
 def _validated_request(
@@ -955,7 +1027,7 @@ def _validated_request(
             raise ValueError("generation prompt must leave a prompt token")
         if _u32(request.head_tokens, "head tokens") >= len(prompt):
             raise ValueError("head must leave a prompt token")
-        if scores and (request.image_spans or request.image_pixels):
+        if scores and request.image_spans:
             raise ValueError("score requests are text-only")
         if scores and (
             len(scores) < MIN_SCORE_TOKENS
@@ -1012,28 +1084,12 @@ def _validated_request(
                 )
             if len(start) > MAX_THINKING_START_TOKENS:
                 raise ValueError(
-                    f"thinking start token count must be at most "
+                    "thinking start token count must be at most "
                     f"{MAX_THINKING_START_TOKENS}"
                 )
-            if not start:
-                # Thinking ends where its end does, and nowhere inside it.
-                if end[-1] in end[:-1] or also_ends in end[:-1]:
-                    raise ValueError(
-                        "only the last thinking end token may end thinking"
-                    )
-            else:
-                if also_ends in start:
-                    raise ValueError(
-                        "thinking start tokens cannot include the thinking close token"
-                    )
-                if end[-1] in end[:-1]:
-                    raise ValueError(
-                        "only the last thinking end token may end thinking"
-                    )
-                if also_ends not in end:
-                    raise ValueError(
-                        "self-opened thinking end must include the thinking close token"
-                    )
+            # Thinking ends where its end does, and nowhere inside it.
+            if end[-1] in end[:-1] or also_ends in end[:-1]:
+                raise ValueError("only the last thinking end token may end thinking")
         except (AttributeError, ValueError) as error:
             _fail_request(IssueCode.INVALID_COUNT, str(error), request_id)
     if scores and constraint is not ConstraintMode.NONE:
@@ -1058,6 +1114,13 @@ def _validated_request(
         _fail_request(
             IssueCode.INVALID_CONSTRAINT,
             "only unconstrained generation with a thinking budget can think strictly",
+            request_id,
+        )
+    # Thinking opens again where the budget's start does.
+    if flags & RequestFlag.THINKING_RETURNS and not start:
+        _fail_request(
+            IssueCode.INVALID_COUNT,
+            "only a thinking budget with a start can open thinking again",
             request_id,
         )
     try:
@@ -1123,12 +1186,11 @@ def _frame(frame_type: FrameType, payload_bytes: int) -> bytearray:
 
 def _request_frame(request: RequestFrame) -> bytearray:
     """The whole request frame, header included, in one buffer that each part
-    is copied into once: image pixels run to hundreds of MiB."""
+    is copied into once: a prompt runs to a million tokens."""
     prompt, scores, sampling, end, start = _validated_request(request)
     prompt_offset = FRAME_HEADER_BYTES + _REQUEST.size
     spans_offset = prompt_offset + 4 * len(prompt)
-    pixels_offset = spans_offset + _IMAGE_SPAN.size * len(request.image_spans)
-    scores_offset = pixels_offset + len(request.image_pixels)
+    scores_offset = spans_offset + _IMAGE_SPAN.size * len(request.image_spans)
     end_offset = scores_offset + 4 * len(scores)
     start_offset = end_offset + 4 * len(end)
     payload_bytes = start_offset + 4 * len(start) - FRAME_HEADER_BYTES
@@ -1163,10 +1225,10 @@ def _request_frame(request: RequestFrame) -> bytearray:
             )
         ),
         request.head_tokens,
+        len(start),
         1 if request.return_logprobs else 0,
         request.top_logprobs,
         1 if request.echo_prompt_logprobs else 0,
-        len(start),
     )
     for index, span in enumerate(request.image_spans):
         _IMAGE_SPAN.pack_into(
@@ -1184,7 +1246,6 @@ def _request_frame(request: RequestFrame) -> bytearray:
     # A bytearray copies a slice assignment's source first; its view does not.
     with memoryview(frame) as view:
         view[prompt_offset:spans_offset] = memoryview(prompt).cast("B")
-        view[pixels_offset:scores_offset] = request.image_pixels
         view[scores_offset:end_offset] = memoryview(scores).cast("B")
         view[end_offset:start_offset] = memoryview(end).cast("B")
         view[start_offset:] = memoryview(start).cast("B")
@@ -1261,9 +1322,48 @@ def _release_request_frame(request: ReleaseRequestFrame) -> bytearray:
     return frame
 
 
+def _image_pixels_frame(pixels: ImagePixelsFrame) -> bytearray:
+    """An image's pixels, copied once into the frame's buffer."""
+    request_id = 0
+    try:
+        request_id = _u64(pixels.request_id, "image pixels request id")
+        if not request_id:
+            raise ValueError("image pixels request id must be non-zero")
+        span = _u32(pixels.span, "image pixels span")
+    except ValueError as error:
+        _fail_request(IssueCode.INVALID_REQUEST_ID, str(error), request_id)
+    payload_bytes = _IMAGE_PIXELS.size + len(_bytes(pixels.pixels, "image pixels"))
+    if issue := _payload_length_issue(FrameType.IMAGE_PIXELS, payload_bytes):
+        _fail_request(issue.code, issue.message, request_id)
+    frame = _frame(FrameType.IMAGE_PIXELS, payload_bytes)
+    _IMAGE_PIXELS.pack_into(frame, FRAME_HEADER_BYTES, request_id, span)
+    with memoryview(frame) as view:
+        view[FRAME_HEADER_BYTES + _IMAGE_PIXELS.size :] = pixels.pixels
+    return frame
+
+
+def _gpu_share_frame(share: GpuShareFrame) -> bytearray:
+    try:
+        correlation_id = _u64(share.correlation_id, "GPU share correlation id")
+    except ValueError as error:
+        _fail_request(IssueCode.INTEGER_OVERFLOW, str(error))
+    if (
+        not isinstance(share.percent, int)
+        or isinstance(share.percent, bool)
+        or not LEAST_GPU_SHARE_PERCENT <= share.percent <= 100
+    ):
+        _fail_request(
+            IssueCode.LIMIT_EXCEEDED,
+            f"GPU share must be from {LEAST_GPU_SHARE_PERCENT} to 100 percent",
+        )
+    frame = _frame(FrameType.GPU_SHARE, _GPU_SHARE.size)
+    _GPU_SHARE.pack_into(frame, FRAME_HEADER_BYTES, correlation_id, share.percent)
+    return frame
+
+
 # What a request's fingerprint leaves out: what differs between a request and
 # its retry (its id, priority, deadlines and seed, random per request unless
-# the client sets it), and the pixels its image spans' digests name.
+# the client sets it).
 _UNFINGERPRINTED = frozenset(
     {
         "request_id",
@@ -1271,7 +1371,6 @@ _UNFINGERPRINTED = frozenset(
         "absolute_deadline_unix_micros",
         "remaining_deadline_micros",
         "seed",
-        "image_pixels",
     }
 )
 _TOKEN_FIELDS = frozenset({"prompt_tokens", "score_tokens"})
@@ -1295,7 +1394,7 @@ def request_fingerprint(request: RequestFrame) -> bytes:
 
 def serialize_message(message: ClientMessage) -> bytearray:
     """Validate and serialize one client message as a whole frame, built in
-    one buffer: a request's image pixels are copied once."""
+    one buffer: an image's pixels are copied once."""
     try:
         if isinstance(message, RequestFrame):
             return _request_frame(message)
@@ -1309,6 +1408,10 @@ def serialize_message(message: ClientMessage) -> bytearray:
             return _release_request_frame(message)
         if isinstance(message, StopFrame):
             return _request_end_frame(FrameType.STOP, message.request_id)
+        if isinstance(message, GpuShareFrame):
+            return _gpu_share_frame(message)
+        if isinstance(message, ImagePixelsFrame):
+            return _image_pixels_frame(message)
     except MemoryError as error:
         raise ProtocolError(
             _allocation_issue("allocation failed while serializing a client frame")
@@ -1672,6 +1775,20 @@ def _decode_event(frame: Frame) -> EngineEvent:
         return MaskRequestEvent(
             request_id, mask_request_id, words_per_mask, tokens, parents
         )
+    if frame_type is FrameType.PIXELS_REQUEST:
+        request_id, count = _PIXELS_REQUEST.unpack_from(payload)
+        spans = _tail(
+            payload, _PIXELS_REQUEST.size, count, "I", "pixels request span", request_id
+        )
+        if not request_id:
+            _fatal(IssueCode.INVALID_REQUEST_ID, "pixels request id must be non-zero")
+        if any(later <= earlier for earlier, later in zip(spans, spans[1:])):
+            _fatal(
+                IssueCode.INVALID_COUNT,
+                "pixels request spans must be ascending and distinct",
+                request_id,
+            )
+        return PixelsRequestEvent(request_id, spans)
     if frame_type is FrameType.DONE:
         (
             request_id,

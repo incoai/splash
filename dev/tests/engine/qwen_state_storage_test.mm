@@ -7,6 +7,8 @@
 #include "model/QwenState.hpp"
 #include "tests/engine/StateCodecReference.hpp"
 #include "tests/engine/TestChecks.hpp"
+#include "tests/engine/TestMethodReplacement.hpp"
+#include "ops/RowCopy.hpp"
 
 #include <unistd.h>
 
@@ -1150,6 +1152,51 @@ void testAccountingAcrossCapturesAndRestores(metal::MetalBackend &backend) {
   }
 }
 
+// Let the command end, holding its tail behind an event until the host
+// tries to clear a failed lane. The tail must still read the old ring.
+id<MTLSharedEvent> ringGate = nil;
+IMP makeRingBuffer = nullptr;
+id holdRingRead(id queue, SEL selector) {
+  id<MTLCommandBuffer> command = reinterpret_cast<id (*)(id, SEL)>(makeRingBuffer)(queue, selector);
+  [command encodeWaitForEvent:ringGate value:1];
+  return command;
+}
+
+void clearAfterTail(metal::MetalBackend &backend, model::QwenStateStorage &storage) {
+  const auto &ring = storage.draft(0).front();
+  const auto destination = storage.current(0).stateBase;
+  const uint32_t before = word(ring.keys);
+  metal::CommandGraph part, tail;
+  ops::RowCopy::add(part, ring.values, {0, 2}, destination, {0, 2}, 1, 2);
+  ops::RowCopy::add(tail, ring.keys, {0, 2}, destination, {0, 2}, 1, 2);
+  id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+  id<MTLCommandQueue> queue = [device newCommandQueue];
+  ringGate = [device newSharedEvent];
+  {
+    std::optional<test::MethodReplacement> gate;
+    (void)backend.submitCommandPartsAsync(part.command(), [&] { return part.command(); }, {}, [&] {
+      // The event precedes the copy, even if the GPU starts immediately.
+      gate.emplace(queue, @selector(commandBuffer), reinterpret_cast<IMP>(holdRingRead));
+      makeRingBuffer = gate->original;
+      return tail.command();
+    }).wait();
+  }
+  require(backend.tailFollows() != 0, "no draft tail to read the ring");
+  auto open = std::async(std::launch::async, [] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    ringGate.signaledValue = 1;
+  });
+  storage.clearDraftRings(0);
+  const bool settled = backend.tailFollows() == 0 && ringGate.signaledValue == 1;
+  open.get();
+  backend.settleTail();
+  ringGate = nil;
+  require(settled && word(destination) == before,
+          "the host cleared a ring before its tail read it: read " + std::to_string(word(destination)) +
+              ", expected " + std::to_string(before));
+  word(destination) = 0;
+}
+
 void run(const std::string &metallib) {
   using model::QwenCompositeState;
   using model::QwenLogicalLengths;
@@ -1387,7 +1434,7 @@ void run(const std::string &metallib) {
     word(storage.draft(0)[0].values) = 0xe2e2e2e2;
     word(lastRing.keys) = 0xe3e3e3e3;
     word(lastRing.values, ringTail) = 0xe4e4e4e4;
-    storage.clearDraftRings(0);
+    clearAfterTail(backend, storage);
     require(word(storage.draft(0)[0].keys) == 0 && word(storage.draft(0)[0].values) == 0 &&
                 word(lastRing.keys) == 0 && word(lastRing.values, ringTail) == 0,
             "the lane's draft rings were not cleared");

@@ -9,10 +9,14 @@ from dataclasses import replace
 from server import protocol as wire
 
 _HEADER = struct.Struct("<4sHHQ")
-_REQUEST = struct.Struct("<QBBQQIIIffIffffQIIIQQIIIIBBBI")
+_REQUEST = struct.Struct("<QBBQQIIIffIffffQIIIQQIIIIIBBB")
 _IMAGE_SPAN = struct.Struct("<IIIIIIQQ")
 _MASK_RESPONSE = struct.Struct("<QQII")
 _ID = struct.Struct("<Q")
+# Correlation id, percent.
+_GPU_SHARE = struct.Struct("<QI")
+# Request id, span index; the pixels follow.
+_IMAGE_PIXELS = struct.Struct("<QI")
 
 
 def request_frame(**overrides) -> wire.RequestFrame:
@@ -29,7 +33,6 @@ def request_frame(**overrides) -> wire.RequestFrame:
         seed=0,
         constraint=wire.ConstraintMode.NONE,
         image_spans=(),
-        image_pixels=b"",
         score_tokens=(),
         generation_prompt_tokens=0,
         flags=wire.RequestFlag(0),
@@ -144,6 +147,13 @@ def _event_payload(event: wire.EngineEvent) -> tuple[wire.FrameType, bytes]:
                 *event.simulation_tokens,
                 *event.parents,
             )
+        case wire.PixelsRequestEvent():
+            return wire.FrameType.PIXELS_REQUEST, struct.pack(
+                f"<QI{len(event.spans)}I",
+                event.request_id,
+                len(event.spans),
+                *event.spans,
+            )
         case wire.DoneEvent():
             return wire.FrameType.DONE, struct.pack(
                 f"<QBBIIQQQIIIII{len(event.option_logits)}f",
@@ -217,10 +227,10 @@ def _decode_request(payload: bytes, patch: int) -> wire.RequestFrame:
         thinking_end_count,
         thinking_also_ends,
         head_tokens,
+        thinking_start_count,
         return_logprobs,
         top_logprobs,
         echo_prompt_logprobs,
-        thinking_start_count,
     ) = _REQUEST.unpack_from(payload)
     offset = _REQUEST.size
     prompt = _words(payload, offset, prompt_count)
@@ -252,14 +262,12 @@ def _decode_request(payload: bytes, patch: int) -> wire.RequestFrame:
         )
     spans = tuple(spans)
     offset += _IMAGE_SPAN.size * span_count
-    pixel_bytes = sum(span.pixel_bytes for span in spans)
-    pixels = bytes(payload[offset : offset + pixel_bytes])
-    offset += pixel_bytes
     scores = _words(payload, offset, score_count)
-    end_offset = offset + 4 * score_count
-    thinking_end = _words(payload, end_offset, thinking_end_count)
+    thinking_end = _words(payload, offset + 4 * score_count, thinking_end_count)
     thinking_start = _words(
-        payload, end_offset + 4 * thinking_end_count, thinking_start_count
+        payload,
+        offset + 4 * (score_count + thinking_end_count),
+        thinking_start_count,
     )
     return wire.RequestFrame(
         request_id,
@@ -272,7 +280,6 @@ def _decode_request(payload: bytes, patch: int) -> wire.RequestFrame:
         seed,
         wire.ConstraintMode(constraint),
         spans,
-        pixels,
         scores,
         generation_prompt_tokens,
         wire.RequestFlag(flags),
@@ -319,6 +326,13 @@ def decode_client_frame(
             return wire.ReleaseRequestFrame(*_ID.unpack(payload))
         case wire.FrameType.STOP:
             return wire.StopFrame(*_ID.unpack(payload))
+        case wire.FrameType.GPU_SHARE:
+            return wire.GpuShareFrame(*_GPU_SHARE.unpack(payload))
+        case wire.FrameType.IMAGE_PIXELS:
+            request_id, span = _IMAGE_PIXELS.unpack_from(payload)
+            return wire.ImagePixelsFrame(
+                request_id, span, bytes(payload[_IMAGE_PIXELS.size :])
+            )
     raise ValueError(f"frame type {frame_type:#06x} is not a client frame")
 
 

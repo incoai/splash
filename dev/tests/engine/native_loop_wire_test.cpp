@@ -849,7 +849,6 @@ void testImageRequestBeyondVisionStaysRequestScoped() {
     loop.announceReady(protocol::peer::kTestReady);
     auto image = request(9);
     image.imageSpans = {{8, 16, 8, 8, 1, 2}};
-    image.imagePixels.assign(image.imageSpans[0].pixelBytes(splash::ops::kImagePatchPixels), 1);
     for (const protocol::RequestFrame &frame : {image, request(1)}) {
       require(loop.receive(protocol::peer::serialize(frame)),
               "image request closed the native connection");
@@ -871,6 +870,64 @@ void testImageRequestBeyondVisionStaysRequestScoped() {
                 loop.statusSnapshot().submitted == 1,
             "image request reached admission or stopped the engine");
   }
+}
+
+// An image request arrives without pixels: the loop asks for those of the
+// image its start encodes and starts once they come, one frame an image.
+// Pixels of another size fail the request alone; those of a request that
+// ended are let go, and the stream goes on.
+void testTheLoopAsksForAnImagesPixels() {
+  engine::NativeLoopConfig config;
+  config.engine.maxContext = 1024;
+  LoopFixture fixture(config);
+  engine::NativeRuntime &loop = fixture.loop;
+  loop.announceReady(protocol::peer::kTestReady);
+  auto image = request(9);
+  image.imageSpans = {{8, 16, 8, 8, 1, 2}};
+  const std::vector<uint8_t> pixels(image.imageSpans[0].pixelBytes(splash::ops::kImagePatchPixels), 1);
+  const auto asked = [&](uint64_t id) {
+    for (uint32_t step = 0; step < 32; ++step)
+      static_cast<void>(loop.tick());
+    std::vector<protocol::PixelsRequestEvent> requests;
+    for (const auto &message : fixture.events())
+      if (const auto *pixelsRequest = std::get_if<protocol::PixelsRequestEvent>(&message))
+        requests.push_back(*pixelsRequest);
+    return requests.size() == 1 && requests[0] == protocol::PixelsRequestEvent{id, {0}} &&
+           loop.statusSnapshot().scheduler.prefilling == 0 && loop.statusSnapshot().scheduler.decoding == 0;
+  };
+  require(loop.receive(protocol::peer::serialize(image)), "the image request closed the connection");
+  require(asked(9), "the loop did not ask for the image's pixels once, before it started the request");
+  require(loop.receive(protocol::peer::serialize(protocol::ImagePixelsFrame{9, 0, pixels})),
+          "the image's pixels closed the connection");
+  runUntilIdle(loop);
+  const auto ended = [&](uint64_t id) {
+    std::optional<protocol::EngineEvent> end;
+    for (const auto &message : fixture.events())
+      if (const auto *done = std::get_if<protocol::DoneEvent>(&message); done && done->requestId == id)
+        end = message;
+      else if (const auto *error = std::get_if<protocol::ErrorEvent>(&message); error && error->requestId == id)
+        end = message;
+    return end;
+  };
+  require(ended(9) && std::holds_alternative<protocol::DoneEvent>(*ended(9)),
+          "the image request did not complete once its pixels came");
+
+  fixture.output.clear();
+  image.requestId = 10;
+  image.imageSpans[0].digestLo = 3;
+  require(loop.receive(protocol::peer::serialize(image)), "the image request closed the connection");
+  require(asked(10), "the loop did not ask for another image's pixels");
+  std::vector<uint8_t> shortPixels = pixels;
+  shortPixels.pop_back();
+  require(loop.receive(protocol::peer::serialize(protocol::ImagePixelsFrame{10, 0, shortPixels})) &&
+              loop.receive(protocol::peer::serialize(protocol::ImagePixelsFrame{10, 0, pixels})),
+          "the request's pixels closed the connection");
+  runUntilIdle(loop);
+  const std::optional<protocol::EngineEvent> refused = ended(10);
+  require(refused && std::holds_alternative<protocol::ErrorEvent>(*refused) &&
+              std::get<protocol::ErrorEvent>(*refused).code == "invalid_image_pixels" &&
+              loop.engineHealthy() && loop.statusSnapshot().submitted == 2,
+          "pixels of another size did not fail their request alone");
 }
 
 // A verify step can retain every row and add the terminal anchor; the wire
@@ -1376,6 +1433,42 @@ void testConstrainedMaskExchange() {
 
 } // namespace
 
+// The GPU share serve-native's --gpu-share sets takes effect at Ready, after
+// the warmup that measures the decode steps' costs at a whole share, and so
+// does one a GpuShare frame sets before Ready, in its place; a frame after
+// Ready sets another at once, answered with the status as a status request
+// is, a command in flight or not.
+void testTheGpuShareTakesEffectAtReadyAndByItsFrame() {
+  for (const bool frameBeforeReady : {false, true}) {
+    engine::NativeLoopConfig config;
+    config.engine.maxContext = 1024;
+    config.gpuSharePercent = 60;
+    LoopFixture fixture(config);
+    engine::NativeRuntime &loop = fixture.loop;
+    if (frameBeforeReady)
+      require(loop.receive(protocol::peer::serialize(protocol::GpuShareFrame{76, 50})),
+              "the GPU share frame before Ready failed");
+    require(loop.statusSnapshot().gpuSharePercent == 100, "the GPU share took effect before Ready");
+    loop.announceReady(protocol::peer::kTestReady);
+    require(loop.statusSnapshot().gpuSharePercent == (frameBeforeReady ? 50U : 60U),
+            "the GPU share did not take effect at Ready");
+    if (frameBeforeReady)
+      continue;
+    require(loop.receive(protocol::peer::serialize(request(1))) && loop.tick() && loop.commandInFlight(),
+            "the request did not start a command");
+    require(loop.receive(protocol::peer::serialize(protocol::GpuShareFrame{77, 100})), "the GPU share frame failed");
+    const auto messages = fixture.events();
+    require(std::ranges::any_of(messages,
+                                [](const auto &message) {
+                                  const auto *event = std::get_if<protocol::StatusJsonEvent>(&message);
+                                  return event && event->correlationId == 77;
+                                }) &&
+                loop.statusSnapshot().gpuSharePercent == 100,
+            "the GPU share frame was not applied and answered");
+    runUntilIdle(loop);
+  }
+}
+
 std::span<const test::TestCase> wireTests() {
   static constexpr test::TestCase kTests[] = {
       {"testWireLifecycleAndCacheHit", testWireLifecycleAndCacheHit},
@@ -1403,6 +1496,7 @@ std::span<const test::TestCase> wireTests() {
       {"testOutOfVocabularyTokensStayRequestScoped", testOutOfVocabularyTokensStayRequestScoped},
       {"testAnnounceReadySendsTheReadyItIsGiven", testAnnounceReadySendsTheReadyItIsGiven},
       {"testImageRequestBeyondVisionStaysRequestScoped", testImageRequestBeyondVisionStaysRequestScoped},
+      {"testTheLoopAsksForAnImagesPixels", testTheLoopAsksForAnImagesPixels},
       {"testStepTokensFitTheWire", testStepTokensFitTheWire},
       {"testScoreRequestCompletesAfterFullPrompt", testScoreRequestCompletesAfterFullPrompt},
       {"testCancelledScoreReturnsEmptyLogits", testCancelledScoreReturnsEmptyLogits},
@@ -1412,6 +1506,7 @@ std::span<const test::TestCase> wireTests() {
       {"testPrefillTimeCountsFromTheStart", testPrefillTimeCountsFromTheStart},
       {"testInvalidScoreFailsOneRequestAndKeepsTheBatch", testInvalidScoreFailsOneRequestAndKeepsTheBatch},
       {"testConstrainedMaskExchange", testConstrainedMaskExchange},
+      {"testTheGpuShareTakesEffectAtReadyAndByItsFrame", testTheGpuShareTakesEffectAtReadyAndByItsFrame},
   };
   return kTests;
 }

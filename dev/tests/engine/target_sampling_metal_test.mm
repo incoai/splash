@@ -1717,6 +1717,92 @@ void excludedStopTokens(MetalBackend &backend, uint32_t vocabulary) {
     require(tokens[row] == 0, "the padding of two stop tokens excluded another token");
 }
 
+// A lane's excluded token (SamplingPolicy::excludedToken), the opening of a
+// block its thinking budget has no token left for, is never selected,
+// greedy or sampled, as the first token after a prompt or in verify rows,
+// alone or batched beside lanes that keep it, which select as before. The
+// token leads every row far ahead, so a greedy lane that keeps it selects it
+// and an excluding one the row's next best. Only a selection with an
+// excluding lane dispatches the exclusion, which rewrites the logits, so
+// each selection's rows are filled again.
+void excludedTokens(MetalBackend &backend, uint32_t vocabulary) {
+  const auto stops = shardEdgeStopTokens(vocabulary);
+  Sampling sampling(vocabulary);
+  const Batch batch = makeBatch(backend, vocabulary, kLanes);
+  const uint32_t excluded = vocabulary - 7;
+  const auto best = [&](uint32_t row) { return 5 + row * 7919 % (vocabulary - 16); };
+  const auto fill = [&] {
+    for (uint32_t row = 0; row < batch.rows; ++row) {
+      float *values = batch.row(row);
+      for (uint32_t token = 0; token < vocabulary; ++token)
+        values[token] = -4.0F + float(token % 7) * 0.01F;
+      values[best(row)] = 8.0F;
+      values[excluded] = 12.0F;
+    }
+  };
+  const auto exclusions = [](const CommandGraph &graph) {
+    return std::ranges::count(graph.dispatches(), std::string("decode_sample_exclude"),
+                              &splash::metal::ComputeDispatch::pipelineName);
+  };
+  float *uniforms = batch.uniforms();
+  const uint32_t *tokens = batch.outputTokens();
+
+  for (const bool excludes : {false, true}) {
+    for (const float temperature : {0.0F, 0.8F}) {
+      for (const float uniform : {0.0F, 0.5F, 0.999F}) {
+        fill();
+        batch.poison();
+        uniforms[0] = uniform;
+        SamplingPolicy policy{32, temperature};
+        if (excludes)
+          policy.excludedToken = excluded;
+        CommandGraph initial;
+        sampling.addInitial(initial, {&policy, 1}, batch.buffers, initialRows(1, kRows - 1), stops, {});
+        require(exclusions(initial) == (excludes ? 1 : 0), "the first token's exclusion dispatch is wrong");
+        static_cast<void>(backend.submitCommandAsync(initial.dispatches()).wait());
+        const uint32_t token = tokens[kRows - 1];
+        if (excludes)
+          require(temperature > 0.0F ? token < vocabulary && token != excluded : token == best(kRows - 1),
+                  "an excluding lane selected its excluded token after prefill");
+        else if (temperature == 0.0F)
+          require(token == excluded, "a greedy lane that keeps the leading token skipped it after prefill");
+      }
+    }
+  }
+
+  std::fill(uniforms, uniforms + kLanes * kUniforms, 0.5F);
+  for (const uint32_t lanes : kLaneCounts) {
+    for (const uint32_t excludeMask : laneMasks(lanes)) {
+      for (const uint32_t samplingMask : {0U, 0x55U, 0xFFU}) {
+        std::vector<SamplingPolicy> policies;
+        for (uint32_t lane = 0; lane < lanes; ++lane) {
+          SamplingPolicy &policy = policies.emplace_back();
+          policy.topK = 32;
+          policy.temperature = (samplingMask >> lane & 1U) ? 0.8F : 0.0F;
+          if (excludeMask >> lane & 1U)
+            policy.excludedToken = excluded;
+        }
+        fill();
+        batch.poison();
+        CommandGraph verify;
+        sampling.addVerify(verify, policies, batch.buffers, layOut(batch.buffers, blocks(policies.size())), stops, {});
+        require(exclusions(verify) == (excludeMask ? 1 : 0), "a verify's exclusion dispatch is wrong");
+        static_cast<void>(backend.submitCommandAsync(verify.dispatches()).wait());
+        for (uint32_t row = 0; row < lanes * kRows; ++row) {
+          const SamplingPolicy &policy = policies[row / kRows];
+          const bool excluding = policy.excludedToken != SPLASH_NO_TOKEN;
+          if (!policy.samples())
+            require(tokens[row] == (excluding ? best(row) : excluded),
+                    "a greedy verify row mishandled the excluded token");
+          else
+            require(!excluding || (tokens[row] < vocabulary && tokens[row] != excluded),
+                    "an excluding verify row drew its excluded token");
+        }
+      }
+    }
+  }
+}
+
 // A lane's thinking cutoff (SamplingPolicy::thinkingCutoff) takes the end of
 // thinking from its row on whatever the rows' logits, as many of the end's
 // tokens as the selection's rows hold: the first token after a prompt at row
@@ -3728,6 +3814,8 @@ int main(int argc, char **argv) {
               "the penalties changed no greedy selection");
       stage = "excluded stop tokens, vocabulary " + std::to_string(vocabulary);
       excludedStopTokens(backend, vocabulary);
+      stage = "excluded tokens, vocabulary " + std::to_string(vocabulary);
+      excludedTokens(backend, vocabulary);
       stage = "thinking cutoffs, vocabulary " + std::to_string(vocabulary);
       thinkingCutoffs(backend, vocabulary);
     }

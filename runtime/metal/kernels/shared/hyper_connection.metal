@@ -4,6 +4,7 @@
 #include "metal/kernels/common/gguf_sgmatrix.h"
 #include "metal/kernels/common/hyper_streams.h"
 #include "metal/kernels/common/rms_inverse.h"
+#include "metal/kernels/common/split_reduce.h"
 
 #include <metal_stdlib>
 
@@ -30,17 +31,16 @@ inline void hyper_table16_write(device bfloat *table, device float *sums, uint w
 // streams of kNormHidden values, a kernel pair for each width of
 // HYPER_CONNECTION_NORM_WIDTHS, as a thread holds kNormValues of each stream.
 // Each takes every load of a pass before the pass's arithmetic: at decode's few
-// rows, a threadgroup per row that waits on each load in turn runs
-// latency-bound. The two sum alike, so a row's output and weights are bit for
-// bit the same whichever of them runs it. They write no table: a register-tile
-// down projection prepares its own (decode_linear_gguf_prepare, a simdgroup per
-// span and row over the whole GPU). A threadgroup per row writing its row's
+// rows, a threadgroup that waits on each load in turn runs latency-bound. They
+// write no table: a register-tile down projection prepares its own
+// (decode_linear_gguf_prepare, a simdgroup per span and row over the whole
+// GPU). A threadgroup per row writing its row's
 // table stores two bytes at a time into a lane's eight-row tiles from one core,
 // which costs 1.5 to 5.2 us per mix more than the plain norm and that
 // preparation.
 //
-// A combining pair (kCombines, hyper_connection_combine_norm_*) first adds the
-// block output before the mix into the streams, as hyper_connection_combine
+// A combining kernel (kCombines, hyper_connection_combine_norm_*) first adds
+// the block output before the mix into the streams, as hyper_connection_combine
 // does, by the injection weights the mix before wrote, and stores the streams
 // it then normalizes: a combine of its own took 2.2 us a mix at 16 rows on a
 // 16-core M5 Pro, nearly all of it its dispatch. A row's threads read those
@@ -50,8 +50,9 @@ inline void hyper_table16_write(device bfloat *table, device float *sums, uint w
 // stream's injection weight.
 inline float hyper_combined(float x, float branch, float weight) { return x + branch * weight; }
 
-// Prefill's rows, and a mix that injects nothing: a threadgroup of
-// kRowThreads threads per row; each thread holds its values of every stream.
+// A mix of more than HYPER_CONNECTION_NORM_STREAM_ROWS rows (prefill's), one
+// that injects nothing as well: a threadgroup of kRowThreads threads per row;
+// each thread holds its values of every stream.
 template <uint kNormHidden, bool kCombines>
 inline void hyper_norm_loaded_row(device float *streams, device const float *norm, device const float *inject,
                                   device bfloat *normalized, device float *weights, device const bfloat *branch,
@@ -99,93 +100,125 @@ inline void hyper_norm_loaded_row(device float *streams, device const float *nor
   if (tid < kStreams) weights[row * kStreams + tid] = 2.0f * splash_sigmoid(dots[tid] / kStreams);
 }
 
-// Decode's rows of an injecting mix: a threadgroup of
-// HYPER_CONNECTION_NORM_QUARTER_THREADS threads per row, whose quarter q stands for the
-// loaded row's threadgroup in stream q's sum and in injection weight q's dot:
-// each of its threads sums its values of stream q, then runs injection dot q
-// over every stream's values in order, and writes stream q's normalized
-// values. Combining, each thread stores its values of stream q, which the
-// dots of every quarter read once the threadgroup's stores are in memory.
-template <uint kNormHidden, bool kCombines>
-inline void hyper_norm_quarter_row(device float *streams, device const float *norm, device const float *inject,
+// Decode's rows (at most HYPER_CONNECTION_NORM_STREAM_ROWS): a threadgroup of
+// kRowThreads threads per stream and group of kRows rows, so that a row's
+// streams load on kStreams cores where one threadgroup a row loads all of them
+// on one (5.7 us a mix to 3.1 at one row on a 32-core M5 Max); two rows a
+// threadgroup read the stream's norm and injection weights once for both,
+// where the rows outnumber the GPU's cores (HyperConnection::normGroupRows). Each threadgroup combines, sums and
+// normalizes its stream of each row as the loaded kernel's threadgroup does.
+// Injecting, it stores its stream's part of each of its rows' injection dots
+// to `partials` [row][stream][dot] and arrives at its group's counter
+// (kernels/common/split_reduce.h, zero before and after); the group's last to
+// arrive adds the streams' parts in stream order into the weights, after every
+// threadgroup of the group read the weights before the mix. The loaded kernel
+// adds each thread's values of every stream before the threadgroup's sum, so
+// the weights differ from its by rounding. Both groups keep the source order of
+// a row's float operations, and their rounding, which Metal's default fast math
+// lets the compiler change (reassociating sums, fusing a product into a sum), so
+// a row's values are the same bits in groups of one and two.
+template <uint kNormHidden, bool kCombines, uint kRows>
+inline void hyper_norm_stream_rows(device float *streams, device const float *norm, device const float *inject,
                                    device bfloat *normalized, device float *weights, device const bfloat *branch,
-                                   constant HyperConnectionParams &p, uint row, uint thread_id, uint lane,
-                                   uint simdgroup, threadgroup float *scratch, threadgroup float *scales) {
-  constexpr uint kNormValues = kNormHidden / kRowThreads; // per thread and stream
+                                   device coherent(device) float *partials, device atomic_uint *counters,
+                                   constant HyperConnectionParams &p, uint s, uint group, uint tid, uint lane,
+                                   uint sg, threadgroup float *scratch, threadgroup uint *arrival) {
+#pragma clang fp reassociate(off) contract(off)
+  constexpr uint kNormValues = kNormHidden / kRowThreads; // per thread, stream and row
   static_assert(kNormHidden % kRowThreads == 0, "a thread's values per stream are whole");
-  if (row >= p.rows) return;
-  const uint q = thread_id / kRowThreads, tid = thread_id % kRowThreads;
-  const uint width = kStreams * kNormHidden;
-  device float *x = streams + ulong(row) * width;
-  float mine[kNormValues];
-  for (uint i = 0; i < kNormValues; ++i) mine[i] = x[q * kNormHidden + tid + i * kRowThreads];
-  if (kCombines) {
-    float b[kNormValues];
-    for (uint i = 0; i < kNormValues; ++i) b[i] = float(branch[ulong(row) * kNormHidden + tid + i * kRowThreads]);
-    const float w = weights[row * kStreams + q];
-    for (uint i = 0; i < kNormValues; ++i) {
-      mine[i] = hyper_combined(mine[i], b[i], w);
-      x[q * kNormHidden + tid + i * kRowThreads] = mine[i];
+  const uint first_row = group * kRows;
+  if (first_row >= p.rows) return;
+  const uint rows = min(kRows, p.rows - first_row);
+  const uint width = kStreams * kNormHidden, first = s * kNormHidden + tid;
+  device float *x = streams + ulong(first_row) * width;
+  float xs[kRows][kNormValues], ns[kNormValues], ws[kStreams][kNormValues];
+  for (uint r = 0; r < rows; ++r)
+    for (uint i = 0; i < kNormValues; ++i) xs[r][i] = x[ulong(r) * width + first + i * kRowThreads];
+  for (uint i = 0; i < kNormValues; ++i) ns[i] = norm[first + i * kRowThreads];
+  if (p.inject)
+    for (uint j = 0; j < kStreams; ++j)
+      for (uint i = 0; i < kNormValues; ++i) ws[j][i] = inject[ulong(j) * width + first + i * kRowThreads];
+  if (kCombines)
+    for (uint r = 0; r < rows; ++r) {
+      float b[kNormValues];
+      for (uint i = 0; i < kNormValues; ++i)
+        b[i] = float(branch[ulong(first_row + r) * kNormHidden + tid + i * kRowThreads]);
+      const float w = weights[(first_row + r) * kStreams + s];
+      for (uint i = 0; i < kNormValues; ++i) {
+        xs[r][i] = hyper_combined(xs[r][i], b[i], w);
+        x[ulong(r) * width + first + i * kRowThreads] = xs[r][i];
+      }
     }
-  }
-  float sum = 0.0f;
-  for (uint i = 0; i < kNormValues; ++i) sum += mine[i] * mine[i];
-  // The threadgroup's simdgroup `simdgroup` is quarter q's simdgroup
-  // simdgroup % kSimdgroups.
-  sum = simd_sum(sum);
-  if (lane == 0) scratch[simdgroup] = sum;
-  if (kCombines) threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
-  else threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (tid == 0) {
-    float total = 0.0f;
-    for (uint g = 0; g < kSimdgroups; ++g) total += scratch[q * kSimdgroups + g];
-    scales[q] = rsqrt(total / kNormHidden + kRmsEpsilon);
+  for (uint r = 0; r < kRows; ++r) {
+    float sum = 0.0f;
+    if (r < rows)
+      for (uint i = 0; i < kNormValues; ++i) sum += xs[r][i] * xs[r][i];
+    sum = simd_sum(sum);
+    if (lane == 0) scratch[sg * kRows + r] = sum;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  device bfloat *out = normalized + ulong(row) * width;
-  float dot = 0.0f;
-  if (!p.inject) {
+  float dots[kRows][kStreams];
+  for (uint r = 0; r < kRows; ++r) {
+    for (uint j = 0; j < kStreams; ++j) dots[r][j] = 0.0f;
+    if (r >= rows) continue;
+    float total = 0.0f;
+    for (uint g = 0; g < kSimdgroups; ++g) total += scratch[g * kRows + r];
+    const float scale = rsqrt(total / kNormHidden + kRmsEpsilon);
+    device bfloat *out = normalized + ulong(first_row + r) * width;
     for (uint i = 0; i < kNormValues; ++i) {
-      const uint c = q * kNormHidden + tid + i * kRowThreads;
-      out[c] = bfloat(mine[i] * scales[q] * norm[c]);
-    }
-  } else {
-    device const float *w = inject + ulong(q) * width;
-    for (uint s = 0; s < kStreams; ++s) {
-      const float scale = scales[s];
-      float xv[kNormValues], ns[kNormValues], ws[kNormValues];
-      for (uint i = 0; i < kNormValues; ++i) {
-        const uint c = s * kNormHidden + tid + i * kRowThreads;
-        xv[i] = x[c];
-        ns[i] = norm[c];
-        ws[i] = w[c];
-      }
-      for (uint i = 0; i < kNormValues; ++i) {
-        const uint c = s * kNormHidden + tid + i * kRowThreads;
-        const float v = xv[i] * scale * ns[i];
-        if (s == q) out[c] = bfloat(v);
-        dot += ws[i] * v;
-      }
+      const float v = xs[r][i] * scale * ns[i];
+      out[first + i * kRowThreads] = bfloat(v);
+      if (p.inject)
+        for (uint j = 0; j < kStreams; ++j) dots[r][j] += ws[j][i] * v;
     }
   }
   if (!p.inject) return;
-  dot = simd_sum(dot);
+  // Every thread has read the sums: the dots' sums reuse their scratch, and
+  // thread t below kRows * kStreams holds dot t % kStreams of the group's row
+  // t / kStreams.
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (lane == 0) scratch[simdgroup] = dot;
+  for (uint r = 0; r < kRows; ++r)
+    for (uint j = 0; j < kStreams; ++j) {
+      const float d = simd_sum(dots[r][j]);
+      if (lane == 0) scratch[(sg * kRows + r) * kStreams + j] = d;
+    }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (tid != 0) return;
-  float total = 0.0f;
-  for (uint g = 0; g < kSimdgroups; ++g) total += scratch[q * kSimdgroups + g];
-  weights[row * kStreams + q] = 2.0f * splash_sigmoid(total / kStreams);
+  const uint r = tid / kStreams, j = tid % kStreams;
+  float own = 0.0f;
+  if (tid < kRows * kStreams)
+    for (uint g = 0; g < kSimdgroups; ++g) own += scratch[(g * kRows + r) * kStreams + j];
+  device coherent(device) float *parts = partials + ulong(first_row) * kStreams * kStreams;
+  if (tid < rows * kStreams) parts[(r * kStreams + s) * kStreams + j] = own;
+  if (!split_arrive_last(counters + group, kStreams, tid, arrival)) return;
+  if (tid < rows * kStreams) {
+    const float dot = split_sum(own, s, kStreams, [&](uint t) { return parts[(r * kStreams + t) * kStreams + j]; });
+    weights[(first_row + r) * kStreams + j] = 2.0f * splash_sigmoid(dot / kStreams);
+  }
+  split_release(counters + group, tid);
 }
 
 // Bindings: the streams, the norm, the injection weights, the normalized
 // rows, the mix's weights (combining, the mix before's until it writes its
-// own) and the branch a combining pair adds (any buffer for the rest).
+// own) and the branch a combining kernel adds (any buffer for the rest).
 #define HYPER_NORM_ARGUMENTS                                                                                     \
   device float *streams [[buffer(0)]], device const float *norm [[buffer(1)]],                                  \
       device const float *inject [[buffer(2)]], device bfloat *normalized [[buffer(3)]],                        \
       device float *weights [[buffer(4)]], device const bfloat *branch [[buffer(5)]]
+
+// A pair's kernel of a threadgroup per stream and group of `rows` rows, which
+// binds the dots' parts and the groups' counters after the six.
+#define HYPER_NORM_STREAMS_KERNEL(name, hidden, combines, rows)                                                 \
+  kernel void name##_streams##rows##_##hidden(                                                                  \
+      HYPER_NORM_ARGUMENTS, device coherent(device) float *partials [[buffer(6)]],                                \
+      device atomic_uint *counters [[buffer(7)]], constant HyperConnectionParams &p [[buffer(8)]],                \
+      uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],                     \
+      uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {                      \
+    threadgroup float scratch[kSimdgroups * kStreams * rows];                                                     \
+    threadgroup uint arrival[1];                                                                                  \
+    hyper_norm_stream_rows<hidden, combines, rows>(streams, norm, inject, normalized, weights, branch, partials,  \
+                                                   counters, p, group.x, group.y, tid, lane, sg, scratch,         \
+                                                   arrival);                                                      \
+  }
 
 #define HYPER_NORM_KERNEL_PAIR(name, hidden, combines)                                                          \
   kernel void name##_loaded_##hidden(                                                                             \
@@ -196,15 +229,8 @@ inline void hyper_norm_quarter_row(device float *streams, device const float *no
     hyper_norm_loaded_row<hidden, combines>(streams, norm, inject, normalized, weights, branch, p, row, tid,      \
                                             lane, sg, scratch);                                                   \
   }                                                                                                               \
-  kernel void name##_quarters_##hidden(                                                                           \
-      HYPER_NORM_ARGUMENTS, constant HyperConnectionParams &p [[buffer(6)]],                                      \
-      uint row [[threadgroup_position_in_grid]], uint thread_id [[thread_index_in_threadgroup]],                  \
-      uint lane [[thread_index_in_simdgroup]], uint simdgroup [[simdgroup_index_in_threadgroup]]) {               \
-    threadgroup float scratch[kStreams * kSimdgroups];                                                            \
-    threadgroup float scales[kStreams];                                                                           \
-    hyper_norm_quarter_row<hidden, combines>(streams, norm, inject, normalized, weights, branch, p, row,          \
-                                             thread_id, lane, simdgroup, scratch, scales);                        \
-  }
+  HYPER_NORM_STREAMS_KERNEL(name, hidden, combines, 1)                                                          \
+  HYPER_NORM_STREAMS_KERNEL(name, hidden, combines, 2)
 #define HYPER_NORM_KERNELS(hidden)                                                                              \
   HYPER_NORM_KERNEL_PAIR(hyper_connection_norm, hidden, false)                                                  \
   HYPER_NORM_KERNEL_PAIR(hyper_connection_combine_norm, hidden, true)
@@ -213,6 +239,7 @@ HYPER_CONNECTION_NORM_WIDTHS(HYPER_NORM_KERNELS)
 
 #undef HYPER_NORM_KERNELS
 #undef HYPER_NORM_KERNEL_PAIR
+#undef HYPER_NORM_STREAMS_KERNEL
 #undef HYPER_NORM_ARGUMENTS
 
 // silu(low / streams) of the mix's low-rank projection, in place, where its
