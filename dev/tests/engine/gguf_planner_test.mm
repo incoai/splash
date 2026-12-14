@@ -3126,6 +3126,12 @@ void checkSafetensorsHeaders(const std::filesystem::path &directory) {
           "a checkpoint of headers alone holds no values to read: " + name);
     check(images(header, layout) == images(whole, layout),
           "a checkpoint of headers alone plans the images its files plan: " + name);
+    // Some MLX checkpoints keep the transformers tap axis under MLX module names.
+    for (auto &tensor : tensors)
+      if (tensor.name.ends_with(".conv1d.weight")) std::swap(tensor.shape[1], tensor.shape[2]);
+    splash::test::writeSyntheticHeader(headers / "model.safetensors", tensors);
+    const model::SafetensorsCheckpoint tapsLast(headers, model::SourceContents::Headers);
+    check(images(tapsLast, layout) == images(whole, layout), "the depthwise tap axis changed the image plan: " + name);
     std::string refused;
     try {
       const model::SafetensorsCheckpoint asFiles(headers);
