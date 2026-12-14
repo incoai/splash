@@ -349,6 +349,15 @@ OPTIONS = {
         ],
         [["--strict-thinking=yes"], ["--strict-thinking="], ["--strict-thinking=2"]],
     ),
+    "--web-search": ([(["--web-search"], True)], []),
+    "--web-search-engine": (
+        [
+            (["--web-search-engine=auto"], "auto"),
+            (["--web-search-engine=bing"], "bing"),
+            (["--web-search-engine", "google"], "google"),
+        ],
+        [["--web-search-engine=yahoo"], ["--web-search-engine="]],
+    ),
 }
 
 
@@ -377,6 +386,8 @@ class ServeOptionsTests(unittest.TestCase):
             "SPLASH_THINKING_TOKEN_BUDGET",
             "SPLASH_THINKING_END_TEXT",
             "SPLASH_STRICT_THINKING",
+            "SPLASH_WEB_SEARCH",
+            "SPLASH_WEB_SEARCH_ENGINE",
         ):
             os.environ.pop(name, None)
 
@@ -454,6 +465,12 @@ class ServeOptionsTests(unittest.TestCase):
             ("SPLASH_STRICT_THINKING", "0", "off", "--strict-thinking"),
             ("SPLASH_STRICT_THINKING", "1", "on", "--strict-thinking"),
             ("SPLASH_STRICT_THINKING", "auto", "auto", "--strict-thinking"),
+            (
+                "SPLASH_WEB_SEARCH_ENGINE",
+                "bing",
+                "bing",
+                "--web-search-engine",
+            ),
         ):
             for parse, required in PARSERS:
                 with (

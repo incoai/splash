@@ -9,6 +9,7 @@ from functools import partial
 
 from .. import json_codec, request_fields
 from .. import protocol as wire
+from .. import web_search
 from ..chat_messages import field_value, image_part, image_urls, media_content
 from ..errors import APIError, oldest_image_named
 from ..lru import LRUCache
@@ -20,16 +21,32 @@ RESPONSE_PATH = re.compile(r"/v1/responses/(resp_[A-Za-z0-9_]+)")
 
 
 def post(exchange, body, deadline):
+    app = exchange.app
     streamed, flags = request_fields.generation(body)
-    job, conversation = prepare(
-        exchange.app,
+    # The request asks for the search Splash runs when it offers the hosted
+    # web_search tool and the server's switch is on; the tool itself is the
+    # built-in's and never reaches the model as a function of it.
+    search = app.web_search and _declares_hosted_web_search(body.get("tools"))
+    engines = web_search.resolve_engines(app.web_search_engine) if search else ()
+    job, conversation, chat = prepare(
+        app,
         body,
         deadline=deadline,
         flags=flags,
         reserve_input=exchange.reserve_input,
+        web_search=search,
     )
     respond = stream if streamed else complete
-    return job, partial(respond, exchange, conversation=conversation)
+    return job, partial(
+        respond,
+        exchange,
+        conversation=conversation,
+        search=search,
+        body=chat,
+        deadline=deadline,
+        flags=flags,
+        engines=engines,
+    )
 
 
 def get(exchange, response_id):
@@ -62,7 +79,8 @@ class Conversation:
     items: list | None
 
 
-def prepare(app, body, *, deadline, reserve_input, flags=wire.RequestFlag(0)):
+def prepare(app, body, *, deadline, reserve_input, flags=wire.RequestFlag(0),
+            web_search=False):
     """The generation job of a Responses request, after the input of the
     stored response it continues, and its Conversation. `reserve_input(size)`
     reserves request body budget for that input; flags are the request's own
@@ -92,7 +110,7 @@ def prepare(app, body, *, deadline, reserve_input, flags=wire.RequestFlag(0)):
             reserve_input(len(previous.history_json))
             previous_items = json_codec.loads(previous.history_json)
         items = [*previous_items, *canonical_input(body.get("input"))]
-        chat, namespaces = to_chat_body(body, items)
+        chat, namespaces = to_chat_body(body, items, web_search=web_search)
         with oldest_image_named(_image_paths(body.get("input"))):
             job = app.chat_job(
                 chat,
@@ -110,7 +128,7 @@ def prepare(app, body, *, deadline, reserve_input, flags=wire.RequestFlag(0)):
             # These URLs belong to the original input or its history. A PDF
             # is still a file here. Only the provider holds its page URLs.
             job.retained_image_bytes = sum(map(len, image_urls(chat["messages"])))
-        return job, conversation
+        return job, conversation, chat
 
 
 def persist(app, conversation, response, output):
@@ -460,11 +478,30 @@ def _custom_function(tool):
     }
 
 
+# OpenAI names the hosted web search tool web_search, preview and dated
+# versions included; a request offering one asks for the search Splash runs
+# itself, the way Chat's and Messages' web_search does.
+_HOSTED_WEB_SEARCH = re.compile(r"web_search(_preview)?(_\d{4}_\d{2}_\d{2})?")
+
+
+def _declares_hosted_web_search(tools):
+    """Whether a Responses request offers the hosted web_search tool."""
+    if not isinstance(tools, list):
+        return False
+    return any(
+        isinstance(tool, dict)
+        and isinstance(tool.get("type"), str)
+        and _HOSTED_WEB_SEARCH.fullmatch(tool["type"])
+        for tool in tools
+    )
+
+
 def to_chat_tools(tools):
     """The Chat function tools of a Responses request's tools, and how the
     request names each one the model sees under another name or shape: a
     namespaced function's alias maps to its namespace and name, and a custom
-    tool's name to CUSTOM_TOOL and that name."""
+    tool's name to CUSTOM_TOOL and that name. The hosted web_search stands
+    aside: the built-in search is the search, never a function of it."""
     if not isinstance(tools, list):
         raise APIError(400, "tools must be an array")
     output, namespaces = [], {}
@@ -487,14 +524,19 @@ def to_chat_tools(tools):
                 namespaces[alias] = (namespace, name)
                 output.append(_response_function(child, alias))
             continue
+        if (
+            isinstance(tool, dict)
+            and isinstance(tool.get("type"), str)
+            and _HOSTED_WEB_SEARCH.fullmatch(tool["type"])
+        ):
+            continue
         if not isinstance(tool, dict) or tool.get("type") != "function":
             kind = tool.get("type") if isinstance(tool, dict) else type(tool).__name__
             refusal = f"only function and custom tools are supported, not {kind!r}"
             if isinstance(kind, str) and HOSTED_TOOL.fullmatch(kind):
                 refusal += (
-                    f": OpenAI's servers run {kind!r} tools, and Splash runs no "
-                    "tool itself; offer it as a function tool your client "
-                    "runs, or leave it out"
+                    f": OpenAI's servers run {kind!r} tools; offer it as a "
+                    "function tool your client runs, or leave it out"
                 )
             raise APIError(400, refusal)
         output.append(_response_function(tool))
@@ -525,7 +567,7 @@ def _response_format(text):
     }
 
 
-def to_chat_body(body, items):
+def to_chat_body(body, items, web_search=False):
     """A Responses request as a Chat body, and how the request names each
     tool the model sees under another name or shape (to_chat_tools).
     `items` are the request's canonical input items after those of the
@@ -543,6 +585,10 @@ def to_chat_body(body, items):
     namespaces = {}
     if body.get("tools") is not None:
         chat["tools"], namespaces = to_chat_tools(body["tools"])
+    if web_search:
+        # _prepare_prompt injects the built-in tool against this flag, and
+        # the responder's loop runs its searches between rounds.
+        chat["web_search"] = True
     choice = body.get("tool_choice")
     if isinstance(choice, dict):
         if choice.get("type") not in ("function", "custom") or not isinstance(
@@ -586,14 +632,39 @@ def to_chat_body(body, items):
     return chat, namespaces
 
 
-def complete(exchange, job, *, conversation):
+def complete(exchange, job, *, conversation, search=False, body=None,
+             deadline=None, flags=None, engines=()):
     app = exchange.app
     sequencer = BlockSequencer()
-    collected = exchange.collect(
-        job,
-        on_text=sequencer.text,
-        on_tool_delta=sequencer.tool,
-    )
+    # The built-in call is the server's: where the request declares no tools
+    # of its own, its deltas never reach the response.
+    suppress = search and not (body or {}).get("tools")
+
+    def on_tool(delta):
+        if not suppress:
+            sequencer.tool(delta)
+
+    def collect_round(round_job, *, first):
+        return exchange.collect(
+            round_job,
+            on_text=sequencer.text,
+            on_tool_delta=on_tool,
+        )
+
+    if search:
+        # The built-in search's rounds run here; the response is the last
+        # round's, with the turns the searches added behind it.
+        collected, _ = web_search.run_rounds(
+            exchange,
+            body,
+            deadline=deadline,
+            flags=flags,
+            job=job,
+            engines=engines,
+            collect=collect_round,
+        )
+    else:
+        collected = collect_round(job, first=True)
     result = collected.result
     incomplete = result.reason == "length"
     output = output_items(
@@ -612,7 +683,8 @@ def complete(exchange, job, *, conversation):
     exchange.send_json(200, response)
 
 
-def stream(exchange, job, *, conversation):
+def stream(exchange, job, *, conversation, search=False, body=None,
+           deadline=None, flags=None, engines=()):
     app = exchange.app
 
     def snapshot(status, items, **fields):
@@ -739,6 +811,13 @@ def stream(exchange, job, *, conversation):
         output.append(item)
 
     sequencer = BlockSequencer(open_item, item_delta, close_item)
+    # The built-in call is the server's: where the request declares no tools
+    # of its own, its deltas never reach the stream.
+    suppress = search and not (body or {}).get("tools")
+
+    def on_tool(delta):
+        if not suppress:
+            sequencer.tool(delta)
 
     def keepalive():
         begin()
@@ -751,13 +830,13 @@ def stream(exchange, job, *, conversation):
             # though clients that time out on missing data events ignore it.
             exchange.sse_keepalive()
 
-    def run():
-        collected = exchange.collect(
-            job,
-            on_start=begin,
+    def collect_round(round_job, *, first):
+        return exchange.collect(
+            round_job,
+            on_start=begin if first else None,
             streaming=True,
             on_text=sequencer.text,
-            on_tool_delta=sequencer.tool,
+            on_tool_delta=on_tool,
             on_idle=keepalive,
             on_progress=lambda progress: send(
                 "response.in_progress",
@@ -765,6 +844,20 @@ def stream(exchange, job, *, conversation):
                 prompt_progress=progress,
             ),
         )
+
+    def run():
+        if search:
+            collected, _ = web_search.run_rounds(
+                exchange,
+                body,
+                deadline=deadline,
+                flags=flags,
+                job=job,
+                engines=engines,
+                collect=collect_round,
+            )
+        else:
+            collected = collect_round(job, first=True)
         result = collected.result
         incomplete = result.reason == "length"
         sequencer.finish(collected.cut, collected.reasoning_open)
