@@ -491,6 +491,37 @@ class LogprobsServerTests(unittest.TestCase):
         self.assertTrue(res_str.choices[0].text.startswith("hello"))
         self.assertIsNone(res_str.choices[0].logprobs.token_logprobs[0])
 
+    def test_mid_token_stop_sequence_preserves_emitted_prefix_logprob(self):
+        # Token 14 = "first ", token 15 = "second\n"; stop="\n" cuts inside token 15,
+        # emitting "first second". Token 15's logprob must be preserved, not dropped.
+        harness, _runtime = self.make_harness(
+            Plan(
+                [[14], [15], [14]],
+                logprobs=[
+                    [wire.TokenLogprob(-0.1, (wire.TopLogprob(14, -0.1),))],
+                    [wire.TokenLogprob(-0.2, (wire.TopLogprob(15, -0.2),))],
+                    [wire.TokenLogprob(-0.3, (wire.TopLogprob(14, -0.3),))],
+                ],
+            )
+        )
+        host, port = harness.server.server_address
+        client = OpenAI(base_url=f"http://{host}:{port}/v1", api_key="test")
+
+        res = client.completions.create(
+            model="test-model",
+            prompt="hi",
+            logprobs=1,
+            stop=["\n"],
+            max_tokens=4,
+        )
+        self.assertEqual(res.choices[0].text, "first second")
+        self.assertEqual(res.choices[0].finish_reason, "stop")
+        lp = res.choices[0].logprobs
+        self.assertEqual(lp.tokens, ["first ", "second\n"])
+        self.assertEqual(lp.text_offset, [0, 6])
+        self.assertAlmostEqual(lp.token_logprobs[0], -0.1, places=5)
+        self.assertAlmostEqual(lp.token_logprobs[1], -0.2, places=5)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -384,7 +384,7 @@ class CallbackStreamer:
                 text = text[: self._whole_tags(text, length)]
                 self.pending.clear()
                 self.pending_length = 0
-                self._send(text, tag)
+                self._send(text, tag, stopped=True)
                 return
             if len(text) > length:
                 self.pending[0] = (text[length:], tag)
@@ -392,8 +392,8 @@ class CallbackStreamer:
             else:
                 self.pending.popleft()
             self.pending_length -= len(text)
-            self._send(text, tag)
             length -= len(text)
+            self._send(text, tag, stopped=stop and (length == 0 or not self.pending))
 
     def _whole_tags(self, text, length):
         """The length of the whole tags `text`, a run of tags, begins with

@@ -4371,7 +4371,7 @@ lane out of a block has spent its budget, dispatches nothing more.
 
 Requests carry the score-token IDs and Done events the selected f32 logits; the
 server and the engine must speak the same native wire version (protocol
-version 19). Scoring requires
+version 21). Scoring requires
 2–255 distinct, in-vocabulary tokens, no images or generation constraints, and a
 zero output budget. It may use the full context window because no generated
 token needs a reserved position. The final prefill chunk runs the target head
@@ -4390,7 +4390,7 @@ finite FP32 `DecodeTensor::Logits` (excluding `-inf` padding) across prefill,
 pipeline and preserved across mid-generation suspension/replay), and
 `echoPromptLogprobs` prefill hidden spans (which bypass prefix cache reuse so
 all prompt rows `0..N-2` project through `addHeadBatch` in bounded slices of
-`DecodeTensor::Logits` and emit `PromptLogprobs` events `0x010B`). When
+`DecodeTensor::Logits` and emit `PromptLogprobs` events `0x010C`). When
 disabled, no logit readout runs. `Tokens` events carry a `hasLogprobs` byte and,
 when set, one `(f32 logprob, u8 topCount, (u32 token, f32 logprob)*)` entry per
 emitted token, stripped in lockstep with `sentFirstToken` in `Engine`.
