@@ -321,6 +321,7 @@ final class Server {
         lanesCost = nil
         concurrency = nil
         activity = Activity()
+        thermalState = nil
         requests = []
         acceptsImages = false
         limits = nil
