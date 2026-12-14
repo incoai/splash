@@ -637,15 +637,18 @@ RuntimeResourcesError::RuntimeResourcesError(RuntimeResourceStage stage,
                                              std::string message,
                                              std::string budgetDescription,
                                              RuntimeResourceFailure failure,
-                                             std::optional<protocol::StartShortfall> shortfall)
+                                             std::optional<protocol::StartShortfall> shortfall,
+                                             uint64_t untrackedReserveBytes)
     : std::runtime_error(std::move(message)), stage_(stage), failure_(failure),
       budgetDescription_(std::move(budgetDescription)),
-      shortfall_(std::move(shortfall)) {}
+      shortfall_(std::move(shortfall)), untrackedReserveBytes_(untrackedReserveBytes) {}
 
 RuntimeResourcesError::RuntimeResourcesError(RuntimeResourceStage stage,
                                              const metal::MetalBackendError &error,
-                                             std::string budgetDescription)
-    : RuntimeResourcesError(stage, error.what(), std::move(budgetDescription)) {
+                                             std::string budgetDescription,
+                                             uint64_t untrackedReserveBytes)
+    : RuntimeResourcesError(stage, error.what(), std::move(budgetDescription),
+                            RuntimeResourceFailure::Other, std::nullopt, untrackedReserveBytes) {
   commandFailed_ = true;
   commandOutOfMemory_ = error.outOfMemory();
 }
@@ -857,15 +860,26 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   // The pages of a prefill group's rows (model::kPrefillGroupChunks chunks).
   constexpr uint32_t groupPages =
       model::kPrefillGroupChunks * model::ExecutionLimits::prefillTokenBudget / kv::kPageTokens;
+  // The untracked reserve the stores' sizing plan charges before the weights
+  // load, when a fresh start cannot measure its host heap yet: the one a start
+  // after an earlier start keeps, or the compile-time bound the runtime
+  // reserves allow. The plan made once they load charges what the start
+  // measured (below).
+  const uint64_t storeReserveBytes =
+      config.relaunchUntrackedReserveBytes
+          ? config.relaunchUntrackedReserveBytes
+          : model::kPipelineReserveBytes + model::kRuntimeOverheadReserveBytes;
   // The plan with the parts set as `experts` and `table`, `stagingBytes` set
-  // aside for the disk tier's state staging and `aneFfnBytes` for the
-  // prefill FFN's Neural Engine split.
+  // aside for the disk tier's state staging, `aneFfnBytes` for the prefill
+  // FFN's Neural Engine split and `reserveBytes` for the untracked memory
+  // outside the backend's buffers, as the floors charge it: the compile-time
+  // bound before the weights load, and the reserve the start measured (or a
+  // relaunch kept) once it has.
   const auto streamedPlan = [&](const StreamedSetting &experts, const StreamedSetting &table,
-                                uint64_t stagingBytes, uint64_t aneFfnBytes) {
+                                uint64_t stagingBytes, uint64_t aneFfnBytes, uint64_t reserveBytes) {
     return planStreamedMemory(
         {.hardBudgetBytes = hardBudgetBytes,
-         .fixedBytes = streamable.loadedBytes + model::kPipelineReserveBytes + model::kRuntimeOverheadReserveBytes +
-                       stagingBytes + aneFfnBytes,
+         .fixedBytes = streamable.loadedBytes + reserveBytes + stagingBytes + aneFfnBytes,
          .arenaBytes = arenaBytes,
          .spillArenaBytes = spillArenaBytes,
          .laneStateBytes = stateLayout.laneBytes(),
@@ -888,7 +902,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   };
   // The plan of the parts as configured, which sizes their stores.
   const auto sizingPlan = [&](uint64_t stagingBytes) {
-    return streamedPlan(config.expertMemory, config.pleMemory, stagingBytes, 0);
+    return streamedPlan(config.expertMemory, config.pleMemory, stagingBytes, 0, storeReserveBytes);
   };
   // The sizing plan with the staging the tier keeps. The automatic tier gives
   // it up where the plan cannot hold the model beside it, and, unless the
@@ -943,6 +957,9 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
           std::string("model allocated-size plan is invalid: ") + error.what());
     }
   };
+  // The routed experts' load mode, which the plan below may give up (see
+  // there): the stores and the load take it as it stands when they are sized.
+  model::gguf::ExpertWeights expertWeights = config.expertWeights;
   // The stores the plan gives the parts: the routed experts' store at its
   // cap, which starts at its floor.
   const auto storesOf = [&](const StreamedMemoryPlan &plan) {
@@ -952,7 +969,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                                    .expertFloorBytes = plan.expertFloorBytes,
                                    .expertFloorShare = plan.expertFloorShare,
                                    .readers = readers,
-                                   .weights = config.weights};
+                                   .weights = config.weights,
+                                   .expertWeights = expertWeights};
   };
   model::ModelLoadOptions loadOptions;
   // The room the stores' plan leaves cached states beside the K/V.
@@ -963,7 +981,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     streamable = model::streamableWeights(config.modelRoot, config.model,
                                           {.streamExperts = true,
                                            .streamTable = config.pleMemory.mode != StreamedSetting::Mode::Off,
-                                           .weights = config.weights});
+                                           .weights = config.weights,
+                                           .expertWeights = expertWeights});
     if (!streamable.tableRefusal.empty()) {
       if (config.pleMemory.mode == StreamedSetting::Mode::Size)
         throw RuntimeResourcesError(RuntimeResourceStage::Configuration,
@@ -978,16 +997,50 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     // the target's files give its geometry.
     plannedTarget = model::plannedTargetGeometry(*backend, config.modelRoot, config.model,
                                                  streamable.tableBytes ? streamable.tableMinimumBytes : 0, readers,
-                                                 config.weights);
+                                                 config.weights, expertWeights);
     planArenas(plannedTarget);
+    // --max-concurrent-requests auto asks for the most lanes: a store plan
+    // that cannot hold the widest gives way to the next, never below the
+    // default's width, before the weights load and size their stores; a plan
+    // that cannot hold the default's refuses the start below, as it would
+    // without auto.
+    if (config.lanesAutomatic) {
+      const uint32_t floorLanes = std::min(model::ExecutionLimits::defaultLanes, lanes);
+      while (lanes > floorLanes && !sizingPlan(stateStagingBytes).plan) {
+        --lanes;
+        planArenas(plannedTarget);
+      }
+    }
     // Refuse a model that cannot fit before loading its weights: beside them
     // the plan needs at least their arenas, the runtime reserves, one lane's
     // state, the KV runway, the streamed stores at their smallest or at the
     // size --expert-memory or --ple-memory sets, the floors of KV on the SSD
     // cache and any SSD cache state staging.
-    const StreamedMemoryResult planned = storesPlan();
+    StreamedMemoryResult planned = storesPlan();
     if (!planned.plan)
       throw planRefusal(planned, config.maximumMemoryBytes, hardBudgetBytes, streamable, config.model, lanes);
+    if (expertWeights != model::gguf::ExpertWeights::Published && planned.plan->expertBytes) {
+      // The plan streams the routed experts: a requantized expert would be
+      // rebuilt by the store's readers on every read that misses (the CPU
+      // row builder, at several milliseconds an expert), far more than the
+      // bytes it saves. They load as stored instead, sized and planned
+      // again at their stored sizes; the start line reports the mode loaded.
+      logLine("Routed experts stream from their files, so --expert-weights does not requantize them: "
+              "they load as stored.");
+      expertWeights = model::gguf::ExpertWeights::Published;
+      streamable = model::streamableWeights(config.modelRoot, config.model,
+                                            {.streamExperts = true,
+                                             .streamTable = config.pleMemory.mode != StreamedSetting::Mode::Off,
+                                             .weights = config.weights,
+                                             .expertWeights = expertWeights});
+      plannedTarget = model::plannedTargetGeometry(*backend, config.modelRoot, config.model,
+                                                   streamable.tableBytes ? streamable.tableMinimumBytes : 0, readers,
+                                                   config.weights, expertWeights);
+      planArenas(plannedTarget);
+      planned = storesPlan();
+      if (!planned.plan)
+        throw planRefusal(planned, config.maximumMemoryBytes, hardBudgetBytes, streamable, config.model, lanes);
+    }
     loadOptions = storesOf(*planned.plan);
     cachedStatesBytes = planned.plan->cachedStatesBytes;
     // Fail before loading the model when the machine has no headroom at
@@ -1089,9 +1142,36 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
       return storeBytes ? StreamedSetting{StreamedSetting::Mode::Loaded, storeBytes}
                         : StreamedSetting{StreamedSetting::Mode::Off, 0};
     };
+    // The untracked memory this start carries: Metal outside the backend's
+    // buffers (the device's count less the backend's) and the host heap
+    // outside the streamed table's row cache (the process footprint less the
+    // device's count), plus a margin. The table, where it is priced outside
+    // Metal below, is not counted here: fixedRuntimeBytes charges it alone.
+    const metal::MetalMemoryStats memory = backend->refreshMemoryStats();
+    const uint64_t deviceUntracked =
+        saturatingSubtract(memory.deviceCurrentAllocatedBytes, memory.allocatedBytes);
+    const std::optional<HostTelemetry> host = queryHostTelemetry();
+    const uint64_t hostHeap = host
+        ? saturatingSubtract(host->physFootprintBytes, memory.deviceCurrentAllocatedBytes)
+        : 0;
+    const uint64_t tableBytes = loaded.streamedTable() ? loaded.streamedTable()->committedBytes() : 0;
+    const uint64_t measuredReserve = std::max(
+        kMeasuredUntrackedFloorBytes,
+        saturatingAdd(saturatingAdd(deviceUntracked, saturatingSubtract(hostHeap, tableBytes)),
+                      kMeasuredUntrackedMarginBytes));
+    const uint64_t untrackedReserve = config.relaunchUntrackedReserveBytes
+        ? config.relaunchUntrackedReserveBytes
+        : measuredReserve;
+    // The plan's floors charge the reserve it measured (or a relaunch kept),
+    // the one the model's footprint below charges, so that a budget that holds
+    // the plan holds its floors too.
     const StreamedMemoryResult streamed = streamedPlan(
         asLoaded(loadOptions.expertMemoryBytes), asLoaded(loadOptions.streamedTableBytes),
-        stagingBytes, aneFfnBytes);
+        stagingBytes, aneFfnBytes, untrackedReserve);
+    // The table is host memory: price it outside the Metal budget where the
+    // rest of the reserve and the staging still cover it, so the governor
+    // leaves it to the host rule and the plan does not charge it twice.
+    const bool tableOutsideMetal = tableBytes && saturatingAdd(untrackedReserve, stagingBytes) >= tableBytes;
     ModelMemoryFootprint footprint{
         loaded.targetActualAllocatedBytes(),
         loaded.draft.actualAllocatedBytes,
@@ -1099,10 +1179,12 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         streamed.plan && streamed.plan->spill.enabled ? spillModelMemoryPlan : modelMemoryPlan,
         stagingBytes,
         aneFfnBytes,
-        loaded.streamedTable() ? loaded.streamedTable()->committedBytes() : 0,
+        tableBytes,
         hostHeldBackBytes,
         cachedStatesBytes,
         stateBytes,
+        untrackedReserve,
+        tableOutsideMetal,
     };
     // A lane's prefill command writes a group of chunks where the routed
     // experts stream (model::RuntimeGeometry::prefillChunks).
@@ -1149,6 +1231,74 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   ready();
   reportVerifyRows(config.verifyRows, loaded.expertStore() != nullptr);
 
+  // --max-concurrent-requests auto: the widest width whose plan holds the
+  // context asked for, every lane at once, from the widest down to the
+  // default's, which a start without auto runs: auto never narrows below it.
+  // A width that cannot hold it gives way to the next; where none can, the
+  // default's lanes start as they would without auto and the plan reports the
+  // shortfall. The arenas are planned for the width chosen, before anything
+  // allocates them. Every page counts Full, which a spilling target's pages
+  // past its floor need not be, so the choice is conservative.
+  bool lanesFellBack = false;
+  uint32_t lanesAutoContextTokens = 0;
+  uint32_t lanesRejected = 0;
+  uint64_t lanesRejectedBytes = 0;
+  uint64_t lanesRejectedBudget = 0;
+  if (config.lanesAutomatic) {
+    // A relaunch without --max-context holds the context its first engine
+    // served, which that engine may have served at its width with requests
+    // sharing the KV dynamically: only an asked --max-context makes every
+    // lane's own copy of the context the target.
+    const bool everyLaneAtOnce = requestedContextTokens != 0;
+    const auto planAutomaticLanes = [&](uint32_t count) {
+      lanes = count;
+      planArenas(plannedTarget);
+      planRuntime();
+      return planWith(stateStagingBytes, 0);
+    };
+    // Whether `count` requests of `tokens` each keep their KV and states in
+    // the dynamic budget.
+    const auto holdsAtOnce = [](const EngineMemoryPlan &plan, uint32_t count, uint32_t tokens) {
+      const EngineMemoryBreakdown &budget = plan.breakdown();
+      const uint64_t pages = (uint64_t{count} * tokens + budget.kvPageTokens - 1) / budget.kvPageTokens;
+      return uint64_t{count} * budget.laneStateBytes + budget.cachedStatesBytes + pages * budget.kvPageBytes <=
+             budget.dynamicBudgetBytes;
+    };
+    // The widest width that even sized its stores, and the default's, below
+    // which auto never goes.
+    const uint32_t widest = lanes;
+    const uint32_t floor = std::min(model::ExecutionLimits::defaultLanes, widest);
+    uint32_t chosen = 0;
+    for (uint32_t count = widest; count >= floor; --count) {
+      EngineMemoryPlanResult result = planAutomaticLanes(count);
+      if (!result.plan)
+        continue;
+      if (asked && (result.plan->maximumContextTokens() < asked ||
+                    (everyLaneAtOnce && !holdsAtOnce(*result.plan, count, asked)))) {
+        if (!lanesRejected) {
+          const EngineMemoryBreakdown &budget = result.plan->breakdown();
+          const uint64_t pages = (uint64_t{count} * asked + budget.kvPageTokens - 1) / budget.kvPageTokens;
+          lanesRejected = count;
+          lanesRejectedBytes =
+              uint64_t{count} * budget.laneStateBytes + budget.cachedStatesBytes + pages * budget.kvPageBytes;
+          lanesRejectedBudget = budget.dynamicBudgetBytes;
+        }
+        continue;
+      }
+      chosen = count;
+      lanesAutoContextTokens = everyLaneAtOnce ? asked : 0;
+      break;
+    }
+    if (!chosen) {
+      // No width held it: the default's lanes, as a start without auto, whose
+      // plan then reports what it serves.
+      chosen = floor;
+      lanesFellBack = true;
+      static_cast<void>(planAutomaticLanes(chosen));
+    }
+    lanes = chosen;
+  }
+
   // The automatic tier keeps its staging only where the plan holds the model
   // and the requested context beside it, the parts as they load, or where
   // turning it off would not help: a spilling plan's context is the tier's
@@ -1192,14 +1342,17 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
       if (planResult.status.code != BudgetErrorCode::KvPoolDoesNotFit)
         throw RuntimeResourcesError(RuntimeResourceStage::MemoryPlanning,
                                     planResult.status.message,
-                                    planResult.status.describe());
+                                    planResult.status.describe(),
+                                    RuntimeResourceFailure::Other, std::nullopt,
+                                    breakdown.untrackedReserveBytes);
       throw RuntimeResourcesError(
           RuntimeResourceStage::MemoryPlanning, planResult.status.message,
           planResult.status.describe(), RuntimeResourceFailure::EngineCapacity,
           protocol::StartShortfall{
               .bound = memoryBound(breakdown.configuredMemoryLimitBytes, breakdown.hardBudgetBytes),
               .requiredBytes = breakdown.minimumRequiredBytes,
-              .budgetBytes = breakdown.hardBudgetBytes});
+              .budgetBytes = breakdown.hardBudgetBytes},
+          breakdown.untrackedReserveBytes);
     }
     return std::move(*planResult.plan);
   };
@@ -1214,7 +1367,9 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     cacheIdentity.cachedStates = !states.target.layers ? "none" : states.target.cachedCodes ? "int8" : "exact";
     cacheIdentity.activations = operators.linear().int8Activations();
   } catch (const std::exception &error) {
-    throw RuntimeResourcesError(RuntimeResourceStage::ModelLoading, error.what(), memoryPlan.breakdown().describe());
+    throw RuntimeResourcesError(RuntimeResourceStage::ModelLoading, error.what(), memoryPlan.breakdown().describe(),
+                                RuntimeResourceFailure::Other, std::nullopt,
+                                memoryPlan.breakdown().untrackedReserveBytes);
   }
 
   try {
@@ -1296,7 +1451,9 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     // lanes with the same staging and split: the stores the parts stream
     // through where those differ, else the context this start serves and the
     // one a first start of four would, capped by --max-context.
-    if (lanes > model::ExecutionLimits::defaultLanes) {
+    const uint32_t plannedLanes = lanes;
+    const std::string lanesOption = config.lanesAutomatic ? "auto" : std::to_string(config.lanes);
+    if (plannedLanes > model::ExecutionLimits::defaultLanes) {
       const uint64_t staging = memoryPlan.breakdown().stateStagingBytes;
       // The split the context served rests on: the one that runs where a
       // context is asked for, else the automatic context's.
@@ -1309,12 +1466,13 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         return std::pair(sizingPlan(staging).plan, planWith(staging, split).plan);
       };
       const auto [fewerStores, fewer] = planLanes(model::ExecutionLimits::defaultLanes);
-      const std::optional<StreamedMemoryPlan> stores = planLanes(config.lanes).first;
+      const std::optional<StreamedMemoryPlan> stores = planLanes(plannedLanes).first;
       const auto storeCosts = [&](const char *part, uint64_t StreamedMemoryPlan::*bytes) {
         const uint64_t these = (*stores).*bytes, fewerBytes = (*fewerStores).*bytes;
         if (these != fewerBytes)
-          logLine("A concurrency limit of ", config.lanes, " (--max-concurrent-requests) streams the ", part, " through ",
-                  gibibytes(these), "; ", model::ExecutionLimits::defaultLanes, " would ",
+          logLine("A concurrency limit of ", plannedLanes, " (--max-concurrent-requests ", lanesOption,
+                  ") streams the ", part, " through ", gibibytes(these), "; ",
+                  model::ExecutionLimits::defaultLanes, " would ",
                   fewerBytes ? "stream it through " + gibibytes(fewerBytes) : std::string("load it whole"), ".");
         return these != fewerBytes;
       };
@@ -1322,9 +1480,31 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
       const bool tableCosts = stores && fewerStores && storeCosts("PLE table", &StreamedMemoryPlan::tableBytes);
       if (!expertsCost && !tableCosts && fewer)
         if (const uint32_t more = memoryPlan.compareDefaultLanes(*fewer, served, requestedContextTokens))
-          logLine("A concurrency limit of ", config.lanes, " (--max-concurrent-requests) leaves ", served,
-                  " tokens of context; ", model::ExecutionLimits::defaultLanes, " would leave ", more, ".");
+          logLine("A concurrency limit of ", plannedLanes, " (--max-concurrent-requests ", lanesOption,
+                  ") leaves ", served, " tokens of context; ", model::ExecutionLimits::defaultLanes,
+                  " would leave ", more, ".");
     }
+    if (config.lanesAutomatic) {
+      const std::string rejected = lanesRejectedBytes
+          ? " (" + std::to_string(lanesRejected) + " lanes need " +
+                std::to_string(mebibytes(lanesRejectedBytes)) +
+                " MiB of KV and states; the budget holds " +
+                std::to_string(mebibytes(lanesRejectedBudget)) + " MiB)"
+          : std::string();
+      if (lanesFellBack)
+        logLine("Lanes auto: keeping ", lanes, " of ", config.lanes,
+                " (--max-concurrent-requests auto): no width held ", asked,
+                " tokens of context for every lane at once", rejected, ".");
+      else if (lanesAutoContextTokens)
+        logLine("Lanes auto: ", lanes, " of ", config.lanes,
+                " (--max-concurrent-requests auto), the widest that holds ", lanesAutoContextTokens,
+                " tokens of context for every lane at once; this start serves ", served, ".");
+      else
+        logLine("Lanes auto: ", lanes, " of ", config.lanes,
+                " (--max-concurrent-requests auto), the widest the plan holds; this start serves ", served,
+                " tokens of context.");
+    }
+    memoryPlan.noteAutomaticLanes(config.lanesAutomatic, lanesAutoContextTokens);
     memoryPlan.noteConcurrentRequests(served);
     reportConcurrentRequests(memoryPlan.breakdown(), served, loaded.expertStore());
     const EngineMemoryBreakdown &budget = memoryPlan.breakdown();
@@ -1427,6 +1607,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         std::move(kvTier), std::move(disk.space), std::move(kvPool), std::move(cache),
         std::move(aneFfn), config.kvFormat, config.buildId, config.cancelled, std::move(blockCache),
         std::move(historyStream), config.kvSpillAlways, config.verifyRows));
+    result->expertWeights_ = expertWeights;
     result->adoptPersistentCache();
     return result;
   } catch (const RuntimeResourcesError &) {
@@ -1435,16 +1616,20 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     throw RuntimeResourcesError(RuntimeResourceStage::StorageAllocation,
                                 error.what(),
                                 memoryPlan.breakdown().describe(),
-                                resourceAllocationFailure(error.failure()));
+                                resourceAllocationFailure(error.failure()), std::nullopt,
+                                memoryPlan.breakdown().untrackedReserveBytes);
   } catch (const metal::MetalBackendError &error) {
     // A command before any warmup: the Neural Engine split's setup and
     // calibration.
     throw RuntimeResourcesError(RuntimeResourceStage::StorageAllocation, error,
-                                memoryPlan.breakdown().describe());
+                                memoryPlan.breakdown().describe(),
+                                memoryPlan.breakdown().untrackedReserveBytes);
   } catch (const std::exception &error) {
     throw RuntimeResourcesError(RuntimeResourceStage::StorageAllocation,
                                 error.what(),
-                                memoryPlan.breakdown().describe());
+                                memoryPlan.breakdown().describe(),
+                                RuntimeResourceFailure::Other, std::nullopt,
+                                memoryPlan.breakdown().untrackedReserveBytes);
   }
 }
 

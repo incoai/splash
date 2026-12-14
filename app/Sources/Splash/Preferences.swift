@@ -488,7 +488,7 @@ extension LaunchOption {
             flag: "--max-concurrent-requests", title: "Max concurrent requests",
             help: "How many requests can run at once. Higher limits use more memory and can leave less room for context.",
             section: .main,
-            kind: .choice(standard: "4", choices: [1, 2, 3, 5, 6, 7, 8].map { (String($0), String($0)) }, custom: nil)),
+            kind: .choice(standard: "4", choices: [1, 2, 3, 5, 6, 7, 8].map { (String($0), String($0)) } + [("auto", "Auto")], custom: nil)),
         LaunchOption(
             flag: "--gpu-share", title: "Energy Mode",
             help: "Balanced and Power Saver use less GPU time to save power, but replies take longer. Changes apply immediately.",
@@ -515,6 +515,10 @@ extension LaunchOption {
             flag: "--weights", title: "Weights",
             help: "Original loads every weight as the model’s files store it. Auto loads a model’s BF16 and F16 projections and head in 8 bits: about half their memory and faster answers, at a small cost in precision.",
             section: .memory, kind: .choice(standard: "Original", choices: [("auto", "Auto")], custom: nil)),
+        LaunchOption(
+            flag: "--expert-weights", title: "Expert weights",
+            help: "How a GGUF’s routed experts load. Q4_K loads experts stored above Q4_K as Q4_K, in about six tenths to five sixths of their bytes, for a little quality. Q3_K also loads routed down projections as Q3_K, for more.",
+            section: .memory, kind: .choice(standard: "Original", choices: [("q4k", "Q4_K"), ("q3k", "Q3_K")], custom: nil)),
         LaunchOption(
             flag: "--kv-format", title: "KV cache",
             help: "How the model keeps what it has read in memory. 16-bit takes twice the memory. 4-bit is for Qwen4-35B-A3B, which was trained with it, and takes a little over half.",

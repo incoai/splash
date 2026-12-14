@@ -92,6 +92,13 @@ stream from the SSD (`--expert-memory` and `--ple-memory` auto), so it decodes
 more slowly than on a Mac of 36 GB or more.
 It has no row above, as it has not been measured on a 24 GB Mac; measured under
 a 24 GB Mac's memory budget on an M5 Max, it loaded and passed every check.
+Measured on an M5 Pro (20-core GPU, 48 GB), greedy, it decodes short code
+prompts (384 tokens out) at about 340 tokens a second, and prefills a
+322K-token prompt at about 2,180 tokens a second. Under a 24 GiB
+`--max-memory` budget on the same Mac — its routed experts and PLE table
+streaming from the SSD as they would on a 24 GB Mac, though this Mac's SSD is
+faster than an M6's — it decodes the same prompt at about 220 tokens a second
+and advertises 212,977 tokens of context.
 
 The context column reports capacity, not the prompt length of the decode
 measurement. The SSD cache, on by default, sets its state staging aside within

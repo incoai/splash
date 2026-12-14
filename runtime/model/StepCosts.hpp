@@ -67,16 +67,19 @@ public:
   // The kept tables are one start's, measured together, so they are quiet or
   // busy together (Runtime::warmupDecodeBatch): a start that recalls them
   // checks their level once, on its first lane count's, on the GPU as cool
-  // as when it was measured: its largest step, whose median repeated within
-  // 0.6% over those quiet starts, timed kReplays times now. Where the table
-  // is more than kStale above that median, the tables were measured on a
-  // busier Mac, or this Mac changed: the start measures them as a first
-  // start does and replaces them. At or below it they stay, since other work
-  // only slows a step. A table whose shape intermittent work distorted while
-  // it spared the checked step stays too: it needs that work in two of a
-  // point's three replays, which run in separate passes, and costs that
-  // model and build a worse step choice, not a wrong output.
-  static constexpr double kStale = 0.2;
+  // as when it was measured: its narrow cap's last step and its largest, a
+  // step a choice of rows turns on, timed kReplays times now. A single point
+  // is not enough: a q4k start measured under load kept 24.0 ms at eight rows
+  // against 19.9 clean while its 16-row point was only 8% high, and the
+  // largest's sample alone passed. Where either point is more than kStale
+  // above its fresh median, the tables were measured on a busier Mac, or this
+  // Mac changed: the start measures them as a first start does and replaces
+  // them. At or below it they stay, since other work only slows a step. A
+  // table whose shape intermittent work distorted while it spared the checked
+  // points stays too: it needs that work in two of a point's three replays,
+  // which run in separate passes, and costs that model and build a worse step
+  // choice, not a wrong output.
+  static constexpr double kStale = 0.08;
   // A step costs its price plus k times its passes over history: the sum
   // over its lanes of each lane's history, in thousands of tokens, times the
   // attention passes its rows take, a pass a draft's block of rows. The start
@@ -151,7 +154,22 @@ public:
   // steps(lanes).back(), over the median of `replays`, that step's wall
   // milliseconds now. A table of a level more than kStale past 1 is stale.
   [[nodiscard]] double level(uint32_t lanes, std::span<const double> replays) const;
+  // The points a start checks a table at: its narrow cap's last step and its
+  // largest, the two a step's 8-against-16-row choice turns on. A poisoned
+  // table can pass at the largest alone (Runtime::warmupDecodeBatch).
+  [[nodiscard]] std::vector<size_t> checkPoints(uint32_t lanes) const;
+  // A point's level: its cost over the median of `replays` of its step.
+  [[nodiscard]] double level(uint32_t lanes, size_t point, std::span<const double> replays) const;
   [[nodiscard]] static bool stale(double level) noexcept { return level > 1.0 + kStale; }
+  // Whether a lane count's table is provisional: measured by a start that has
+  // not yet sampled it against a clean one (a start under load). A start that
+  // recalls a provisional table samples it; where it passes, the table is
+  // confirmed, and where it fails, measured again. Only a confirmed table is
+  // trusted as another start's; a provisional one is still kept until a start
+  // can judge it, so that a busy first start's costs do not have to be
+  // measured again on every later start.
+  [[nodiscard]] bool provisional(uint32_t lanes) const;
+  void confirm(uint32_t lanes);
   // Every lane count unmeasured, as before a first start.
   void forget();
   // Whether a lane count's points are measured.
@@ -209,6 +227,8 @@ private:
   [[nodiscard]] const std::vector<Point> &table(uint32_t lanes) const;
 
   std::array<std::vector<Point>, kLanes> tables_;
+  // Whether each lane count's table is provisional (provisional()).
+  std::array<bool, kLanes> provisional_{};
   // The table's price of a step of `rows` rows at `cap` over `lanes` lanes,
   // as choose weighs it: its class's point, or a rising class's line, plus
   // what the wide cap adds at a draft's block a lane where a narrow class's

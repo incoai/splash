@@ -619,7 +619,11 @@ void writeCache(json::Writer &w, const engine::EngineSnapshot &core) {
         .field("resource_suspensions", core.resourceSuspensions)
         .field("priority_suspensions", core.prioritySuspensions)
         .field("resource_resumptions", core.resourceResumptions)
-        .field("resource_replay_tokens", core.resourceReplayTokens);
+        .field("resource_replay_tokens", core.resourceReplayTokens)
+        .field("end_checkpoint", core.resources.endCheckpoint)
+        .field("end_checkpoint_tokens", core.resources.endCheckpointTokens)
+        .field("end_checkpoint_bytes", core.resources.endCheckpointBytes)
+        .field("end_checkpoint_slots", core.resources.endCheckpointSlots);
     // Starts by why their reuse stopped (ReuseEnd).
     w.object("reuse_ends", [&] {
       w.field("nothing_matched", core.reuseEnds[size_t(ReuseEnd::NothingMatched)])

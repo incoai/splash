@@ -5,6 +5,8 @@
 
 #include <cstring>
 #include <algorithm>
+#include <thread>
+#include <vector>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -24,15 +26,53 @@ void *writableContents(const MetalBuffer &buffer, const char *name) {
 }
 
 // The buffer of a cell of no bytes is empty (QwenGdnCell): nothing to copy
-// or clear.
+// or clear. A large state (the 61.4 MiB cell, the 10 MiB rings) is split
+// across a few engine threads: the copy is the same bytes, and one core's
+// memcpy does not reach the machine's memory bandwidth. Small buffers stay
+// on the caller's thread.
 void copyExact(const MetalBuffer &destination, const MetalBuffer &source,
                const char *name) {
   if (destination.sizeBytes() != source.sizeBytes()) {
     throw std::logic_error(std::string(name) + " shape mismatch");
   }
-  if (destination)
-    std::memcpy(writableContents(destination, name),
-                writableContents(source, name), destination.sizeBytes());
+  if (!destination)
+    return;
+  std::byte *to = static_cast<std::byte *>(writableContents(destination, name));
+  const std::byte *from = static_cast<const std::byte *>(writableContents(source, name));
+  const uint64_t bytes = destination.sizeBytes();
+  constexpr uint64_t kParallelBytes = 8ull << 20;
+  if (bytes < kParallelBytes) {
+    std::memcpy(to, from, bytes);
+    return;
+  }
+  // At most six: the destination is one buffer, and its pages are already
+  // faulted by the state's allocation.
+  constexpr uint32_t kThreads = 6;
+  const uint64_t chunk = (bytes + kThreads - 1) / kThreads;
+  std::array<std::thread, kThreads - 1> workers;
+  uint32_t started = 0;
+  try {
+    for (uint32_t index = 1; index < kThreads; ++index) {
+      const uint64_t begin = std::min(bytes, uint64_t{index} * chunk);
+      const uint64_t end = std::min(bytes, begin + chunk);
+      if (begin >= end)
+        break;
+      workers[started++] = std::thread([to, from, begin, end] { std::memcpy(to + begin, from + begin, end - begin); });
+    }
+  } catch (...) {
+    // A thread the system would not start: finish its ranges here, then
+    // join those that started below.
+    for (uint32_t index = started + 1; index < kThreads; ++index) {
+      const uint64_t begin = std::min(bytes, uint64_t{index} * chunk);
+      const uint64_t end = std::min(bytes, begin + chunk);
+      if (begin >= end)
+        break;
+      std::memcpy(to + begin, from + begin, end - begin);
+    }
+  }
+  std::memcpy(to, from, std::min(bytes, chunk));
+  for (uint32_t index = 0; index < started; ++index)
+    workers[index].join();
 }
 
 void clear(const MetalBuffer &buffer, const char *name) {
@@ -568,6 +608,42 @@ void QwenStateStorage::swapDecodeParity(uint32_t index, uint32_t path) {
   current.metadata.pendingPath = path;
 }
 
+// A prompt-end checkpoint's state: the lane's running cell and context
+// window, copied, so it keeps a length the page-aligned cached form refuses.
+// It is private to the storage that made it; the cache holds it as an
+// opaque CompositeState and drops it with the checkpoint.
+class QwenEndState final : public CompositeState {
+public:
+  QwenEndState(std::shared_ptr<QwenBufferPool> pool, std::shared_ptr<QwenGdnCell> cell,
+               std::shared_ptr<DFlashDraftRing> rings, std::shared_ptr<DFlashContextWindow> window,
+               CompositeStateLayout layout, QwenLogicalLengths lengths)
+      : pool_(std::move(pool)), cell_(std::move(cell)), rings_(std::move(rings)),
+        window_(std::move(window)), layout_(layout), lengths_(lengths),
+        bytes_(layout.target.cellBytes() + layout.draft.ringBytes() + layout.draft.windowBytes()) {}
+  ~QwenEndState() override {
+    if (!pool_ || !pool_->open)
+      return;
+    if (cell_)
+      pool_->cells.push_back(std::move(cell_));
+    if (rings_)
+      pool_->rings.push_back(std::move(rings_));
+    if (window_)
+      pool_->windows.push_back(std::move(window_));
+  }
+  [[nodiscard]] uint64_t bytes() const noexcept override { return bytes_; }
+  [[nodiscard]] bool carriesDraftRings() const noexcept override { return true; }
+
+private:
+  std::shared_ptr<QwenBufferPool> pool_;
+  std::shared_ptr<QwenGdnCell> cell_;
+  std::shared_ptr<DFlashDraftRing> rings_;
+  std::shared_ptr<DFlashContextWindow> window_;
+  CompositeStateLayout layout_;
+  QwenLogicalLengths lengths_;
+  uint64_t bytes_ = 0;
+  friend class QwenStateStorage;
+};
+
 std::shared_ptr<const QwenCompositeState>
 QwenStateStorage::snapshot(uint32_t index) {
   return snapshot(index, lane(index).metadata.lengths);
@@ -576,6 +652,31 @@ QwenStateStorage::snapshot(uint32_t index) {
 std::shared_ptr<const QwenCompositeState>
 QwenStateStorage::snapshot(uint32_t index, QwenLogicalLengths lengths) {
   return keep(index, lengths, [&](QwenStateReservation &reservation) { storeState(index, reservation); });
+}
+
+std::shared_ptr<const CompositeState>
+QwenStateStorage::snapshotEnd(uint32_t index) {
+  const Lane &source = lane(index);
+  requireCommitted(source);
+  const QwenLogicalLengths lengths = source.metadata.lengths;
+  validateEndLengths(lengths);
+  Buffers buffers;
+  const metal::AllocationResult admitted =
+      acquire(BufferCounts{.cells = 1, .rings = 1, .windows = 1}, "qwen-end-state", buffers);
+  if (!admitted)
+    return nullptr;
+  const GdnParityBuffers &from = current(index);
+  copyExact(buffers.gdn[0]->buffers().stateBase, from.stateBase, "end GDN state");
+  const std::vector<DFlashDraftRingLayer> &fromRings = draft(index);
+  const std::vector<DFlashDraftRingLayer> &toRings = buffers.draft->layers();
+  for (size_t layer = 0; layer < fromRings.size(); ++layer) {
+    copyExact(toRings[layer].keys, fromRings[layer].keys, "end draft ring keys");
+    copyExact(toRings[layer].values, fromRings[layer].values, "end draft ring values");
+  }
+  copyExact(buffers.window->buffer(), window(index), "end context window");
+  return std::shared_ptr<const CompositeState>(new QwenEndState(
+      pool_, std::move(buffers.gdn[0]), std::move(buffers.draft), std::move(buffers.window),
+      layout_, lengths));
 }
 
 std::shared_ptr<const QwenCompositeState>
@@ -799,6 +900,23 @@ void QwenStateStorage::restoreLengths(uint32_t index, QwenLogicalLengths lengths
 std::unique_ptr<StateRestore> QwenStateStorage::beginRestore(
     uint32_t index, const CompositeState &state, bool restoreDraftState,
     std::function<void()> completion, std::function<void()> committed) {
+  if (const auto *end = dynamic_cast<const QwenEndState *>(&state)) {
+    if (end->layout_ != layout_)
+      throw std::invalid_argument("incompatible Qwen end state");
+    validateEndLengths(end->lengths_);
+    requireCommitted(lane(index));
+    copyExact(current(index).stateBase, end->cell_->buffers().stateBase, "end GDN state");
+    const std::vector<DFlashDraftRingLayer> &fromRings = end->rings_->layers();
+    const std::vector<DFlashDraftRingLayer> &toRings = draft(index);
+    for (size_t layer = 0; layer < fromRings.size(); ++layer) {
+      copyExact(toRings[layer].keys, fromRings[layer].keys, "end draft ring keys");
+      copyExact(toRings[layer].values, fromRings[layer].values, "end draft ring values");
+    }
+    copyExact(window(index), end->window_->buffer(), "end context window");
+    restoreLengths(index, end->lengths_, restoreDraftState);
+    committed();
+    return {};
+  }
   const auto *typed = dynamic_cast<const QwenCompositeState *>(&state);
   if (!typed || typed->layout_ != layout_)
     throw std::invalid_argument("incompatible Qwen composite state");
@@ -888,6 +1006,19 @@ void QwenStateStorage::validateLengths(const QwenLogicalLengths &lengths,
   // captures states.
   if (cacheSnapshot && !lengths.hasCurrentContextWindow())
     throw std::logic_error("a composite snapshot needs the context window of its draft rings");
+}
+
+void QwenStateStorage::validateEndLengths(const QwenLogicalLengths &lengths) const {
+  if (lengths.draftLength > ExecutionLimits::draftContextTokens ||
+      lengths.draftEnd() > lengths.targetTokens ||
+      lengths.windowEnd > lengths.draftEnd()) {
+    throw std::invalid_argument("invalid draft ring metadata");
+  }
+  if (!lengths.targetTokens ||
+      !lengths.hasCompleteDraftWindow(ExecutionLimits::draftContextTokens) ||
+      !lengths.hasCurrentContextWindow()) {
+    throw std::invalid_argument("an end snapshot needs a complete draft window");
+  }
 }
 
 void QwenStateStorage::requireAssigned(const Lane &current) {

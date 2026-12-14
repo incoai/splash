@@ -24,6 +24,7 @@ constexpr auto kMemoryReleasePoll = std::chrono::milliseconds(100);
 RuntimeBootstrapReport reportForPlan(const EngineMemoryPlan &plan) {
   RuntimeBootstrapReport report;
   report.budgetDescription = plan.breakdown().describe();
+  report.untrackedReserveBytes = plan.breakdown().untrackedReserveBytes;
   return report;
 }
 
@@ -37,6 +38,7 @@ reportForResourceFailure(const RuntimeResourcesError &error) {
   report.shortfall = error.shortfall();
   report.commandFailed = error.commandFailed();
   report.commandOutOfMemory = error.commandOutOfMemory();
+  report.untrackedReserveBytes = error.untrackedReserveBytes();
   return report;
 }
 
@@ -45,6 +47,31 @@ reportForResourceFailure(const RuntimeResourcesError &error) {
   report.stage = stage;
   report.message = report.commandOutOfMemory ? startMemoryRefusal(message) : std::move(message);
   throw RuntimeBootstrapError(std::move(report));
+}
+
+// The --weights mode as the runtime precision line names it, and the
+// --expert-weights mode after it: a start that loads q6k dense projections and
+// Q4_K experts must not report "original", and the line has to name the mode
+// the engine actually loaded (Bootstrap's precision line).
+const char *weightsModeDescription(model::gguf::Float16Weights weights) noexcept {
+  using Weights = model::gguf::Float16Weights;
+  switch (weights) {
+  case Weights::Published:
+    return "original, as their files store them";
+  case Weights::Q8_0:
+    return "auto, 16-bit projections as Q8_0";
+  case Weights::Q6_K:
+    return "q6k, projection planes and the head as Q6_K";
+  case Weights::Q5_K_Dense:
+    return "q5k-dense, dense projections as Q5_K, the head Q6_K";
+  case Weights::Q5_K:
+    return "q5k, projection planes and the head as Q5_K";
+  case Weights::Q4_K_Dense:
+    return "q4k-dense, dense projections as Q4_K, the head Q6_K";
+  case Weights::Q4_K:
+    return "q4k, projection planes and the head as Q4_K";
+  }
+  return "unknown";
 }
 
 } // namespace
@@ -587,13 +614,17 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
   // cache, cached states and activations.
   const DeviceCapabilities &device = resources->backend().capabilities();
   logLine("Runtime precision on GPU family ", device.appleGpuFamily, " with ", device.gpuCoreCount, " cores: weights ",
-          config.resources.weights == model::gguf::Float16Weights::Q8_0 ? "auto, 16-bit projections as Q8_0"
-                                                                        : "original, as their files store them",
-          " (--weights), KV cache ", kv::formatName(resources->cacheIdentity().kvLayout.format),
-          " (--kv-format), cached states ",
+          weightsModeDescription(config.resources.weights), " (--weights), KV cache ",
+          kv::formatName(resources->cacheIdentity().kvLayout.format), " (--kv-format), cached states ",
           resources->cacheIdentity().cachedStates, " (--cached-states), activations ",
           modelRuntime->activationsDescription(config.nativeLoop.engine.maxContext), " (--activations)",
-          resources->aneFfnMinimumRows() ? "; the Neural Engine FFN split multiplies its share in int8" : "", ".");
+          resources->aneFfnMinimumRows() ? "; the Neural Engine FFN split multiplies its share in int8" : "",
+          resources->expertWeights() == model::gguf::ExpertWeights::Q4_K
+              ? ", routed experts above Q4_K as Q4_K (--expert-weights)"
+          : resources->expertWeights() == model::gguf::ExpertWeights::Q3_K
+              ? ", routed down experts above Q3_K as Q3_K, gate/up above Q4_K as Q4_K (--expert-weights)"
+              : "",
+          ".");
   // The pools start at their floors and grow before Ready into the room the
   // host's rule for growth leaves (MemoryGovernor::growToTargets), which
   // serving's control passes keep to, at macOS's pressure now: a warning that

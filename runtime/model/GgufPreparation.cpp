@@ -61,10 +61,11 @@ void requireRange(uint64_t offset, uint64_t bytes, uint64_t available) {
 // integer one's, into a zero-point format, as its layout stores them), from
 // a GGUF's NVFP4 rows, by quantizing a draft's BF16 weight (into af4g64),
 // from a tensor of BF16 or F16 values, a GGUF's or a checkpoint's (into
-// Q8_0, or exactly into MXFP8), or from E4M3 values and their tensor scale
-// (into BF16 rows as stored).
+// Q8_0, Q6_K, Q5_K, Q4_K, or exactly into MXFP8), or from E4M3 values and
+// their tensor scale (into BF16 rows as stored).
 enum class RowReader : uint8_t {
-  Stored, Safetensors, Integer, GgufNvfp4, QuantizedBfloat16, QuantizedFloat16, ScaledFloat8
+  Stored, Safetensors, Integer, GgufNvfp4, QuantizedBfloat16, QuantizedFloat16, QuantizedQ8_0, QuantizedQ4K,
+  QuantizedQ5K, ScaledFloat8
 };
 RowReader rowReader(const gguf::TensorRows &rows) {
   if (rows.safetensors.codes)
@@ -72,6 +73,9 @@ RowReader rowReader(const gguf::TensorRows &rows) {
   if (rows.ggufNvfp4RowBytes) return RowReader::GgufNvfp4;
   if (rows.safetensors.bfloat16) return RowReader::QuantizedBfloat16;
   if (rows.float16RowBytes) return RowReader::QuantizedFloat16;
+  if (rows.q8_0RowBytes) return RowReader::QuantizedQ8_0;
+  if (rows.requantRowBytes)
+    return gguf_format_of(rows.type) == GGUF_FMT_Q5K ? RowReader::QuantizedQ5K : RowReader::QuantizedQ4K;
   if (rows.float8RowBytes) return RowReader::ScaledFloat8;
   return RowReader::Stored;
 }
@@ -448,18 +452,115 @@ void quantizeMxfp8Block(const float *values, uint8_t *block, const std::string &
   requireMxfp8Scales({block, 1}, name);
 }
 
-// Native Q8_0 or MXFP8 bytes (the format of rows.type)
+// One 256-value block of `format`'s native blocks, `bytes`, as their values:
+// Q4_K (fp16 d, fp16 dmin, 12 scale bytes, 128 codes), Q5_K (as Q4_K with 32
+// fifth-bit bytes), Q6_K (128 codes, 64 high bits, 16 int8 scales, fp16 d) or
+// Q8_0 (8 blocks of an fp16 scale and 32 int8 codes). The decode is the CPU
+// reference's (dev/tests/engine/GgufFormatReference.hpp).
+void dequantize256(uint32_t format, const uint8_t *bytes, float *values) noexcept {
+  constexpr uint32_t kGroups = 8, kGroup = 32;
+  const auto half = [](const uint8_t *at) {
+    uint16_t bits;
+    std::memcpy(&bits, at, 2);
+    return float(std::bit_cast<__fp16>(bits));
+  };
+  if (format == GGUF_FMT_Q4K || format == GGUF_FMT_Q5K) {
+    const bool fifth = format == GGUF_FMT_Q5K;
+    const float d = half(bytes), dmin = half(bytes + 2);
+    for (uint32_t j = 0; j < kGroups; ++j) {
+      const uint8_t *qh = bytes + 16, *ql = bytes + (fifth ? 48 : 16) + (j / 2) * 32;
+      const uint32_t shift = 4 * (j % 2);
+      // get_scale_min_k4's group j: its 6-bit scale and minimum.
+      const uint8_t scale = j < 4 ? uint8_t(bytes[4 + j] & 63)
+                                  : uint8_t((bytes[4 + j + 4] & 0xF) | ((bytes[4 + j - 4] >> 6) << 4)),
+                    minimum = j < 4 ? uint8_t(bytes[4 + j + 4] & 63)
+                                    : uint8_t((bytes[4 + j + 4] >> 4) | ((bytes[4 + j - 0] >> 6) << 4));
+      for (uint32_t l = 0; l < kGroup; ++l) {
+        const uint32_t l4 = (ql[l] >> shift) & 15, h1 = fifth ? (qh[l] >> j) & 1 : 0;
+        values[j * kGroup + l] = d * scale * float(l4 + 16 * h1) - dmin * minimum;
+      }
+    }
+    return;
+  }
+  if (format == GGUF_FMT_Q6K) {
+    const float d = half(bytes + 208);
+    for (uint32_t j = 0; j < kGroups; ++j) {
+      const uint32_t n = j / 4, r = j % 4;
+      const uint8_t *ql = bytes + 64 * n, *qh = bytes + 128 + 32 * n;
+      // The half's own 8 int8 scales (the reference's sc = blk + 192 + 8n).
+      const int8_t *scales = reinterpret_cast<const int8_t *>(bytes + 192) + 8 * n;
+      for (uint32_t l = 0; l < kGroup; ++l) {
+        const uint32_t l4 = (ql[l + 32 * (r & 1)] >> (4 * (r >> 1))) & 15, h2 = (qh[l] >> (2 * r)) & 3;
+        const int q6 = int(l4 | (h2 << 4)) - 32;
+        values[j * kGroup + l] = d * float(scales[2 * r + l / 16]) * float(q6);
+      }
+    }
+    return;
+  }
+  // Q8_0: eight 34-byte blocks of the 256 values.
+  for (uint32_t b = 0; b < kGroups; ++b) {
+    const float d = half(bytes + b * 34);
+    for (uint32_t l = 0; l < 32; ++l)
+      values[b * 32 + l] = d * float(static_cast<int8_t>(bytes[b * 34 + 2 + l]));
+  }
+}
+
+// Native Q4_K, Q5_K or Q3_K bytes (the format of rows.type) [column, column +
+// span) of `count` rows of a dense projection or a routed expert the file
+// stores as `rows.requantFormat`'s blocks (Q4_K, Q5_K, Q6_K or Q8_0), from
+// source row `start` on, back to back: each 256 values decoded and built again
+// as quantizeQ4KBlock, quantizeQ5KBlock or quantizeQ3KBlock rounds them. One
+// read per run of rows when they are read whole, else per row.
+void requantizeRows(const gguf::TensorRows &rows, uint64_t start, uint64_t count, uint64_t column,
+                    uint64_t span, uint8_t *to) {
+  constexpr uint32_t kValues = kQuantFormats[GGUF_FMT_Q4K].block_elements;
+  const uint32_t target = gguf_format_of(rows.type);
+  if (target != GGUF_FMT_Q4K && target != GGUF_FMT_Q5K && target != GGUF_FMT_Q3K)
+    throw GgufError("rows are built into Q4_K, Q5_K or Q3_K rows alone: " + rows.name);
+  const char *const name = kQuantFormats[target].name;
+  const uint32_t kBytes = kQuantFormats[target].block_bytes;
+  const uint32_t source = rows.requantFormat;
+  const uint32_t sourceBytes = source == GGUF_FMT_Q4K   ? kQuantFormats[GGUF_FMT_Q4K].block_bytes
+                               : source == GGUF_FMT_Q5K ? kQuantFormats[GGUF_FMT_Q5K].block_bytes
+                               : source == GGUF_FMT_Q6K ? kQuantFormats[GGUF_FMT_Q6K].block_bytes
+                               : source == GGUF_FMT_Q80 ? kValues / 32 * kQuantFormats[GGUF_FMT_Q80].block_bytes
+                                                        : 0;
+  if (!sourceBytes) throw GgufError(std::string("only Q4_K, Q5_K, Q6_K or Q8_0 blocks requantize to ") + name + ": " + rows.name);
+  if (column % kBytes || span % kBytes)
+    throw GgufError(std::string(name) + " rows are built by whole blocks: " + rows.name);
+  const uint64_t perRead = span == rows.rowBytes ? count : 1, blocks = span / kBytes;
+  std::vector<uint8_t> packed(perRead * blocks * sourceBytes);
+  std::vector<float> values(perRead * blocks * kValues);
+  for (uint64_t row = 0; row < count; row += perRead) {
+    rows.file->readData(rows.offset + (start + row) * rows.requantRowBytes + column / kBytes * sourceBytes, packed);
+    for (size_t b = 0; b < packed.size() / sourceBytes; ++b)
+      dequantize256(source, packed.data() + b * sourceBytes, values.data() + b * kValues);
+    for (uint64_t b = 0; b < perRead * blocks; ++b) {
+      uint8_t *out = to + row * span + b * kBytes;
+      const std::span<const float, 256> block(values.data() + b * kValues, kValues);
+      const bool held = target == GGUF_FMT_Q4K   ? gguf::quantizeQ4KBlock(block, std::span<uint8_t, 144>(out, 144))
+                        : target == GGUF_FMT_Q5K ? gguf::quantizeQ5KBlock(block, std::span<uint8_t, 176>(out, 176))
+                                                 : gguf::quantizeQ3KBlock(block, std::span<uint8_t, 110>(out, 110));
+      if (!held) throw GgufError(rows.name + " holds a value " + name + " cannot hold");
+    }
+  }
+}
+
+// Native Q8_0, Q6_K, Q5_K, Q4_K or MXFP8 bytes (the format of rows.type)
 // [column, column + span) of `count` rows of a tensor of BF16 or F16 values,
 // a GGUF's or a checkpoint's, from source row `start` on, back to back, each
-// 32 values built as quantizeQ8_0Block rounds them or as quantizeMxfp8Block
-// holds them. One read per run of rows when they are read whole, else per
-// row.
+// 32 values built as quantizeQ8_0Block rounds them, each 256 as
+// quantizeQ6KBlock, quantizeQ5KBlock or quantizeQ4KBlock does, or as
+// quantizeMxfp8Block holds them. One read per run of rows when they are read
+// whole, else per row.
 void quantizeFloat16Rows(const gguf::TensorRows &rows, uint64_t start, uint64_t count, uint64_t column,
                          uint64_t span, uint8_t *to) {
   const uint32_t id = gguf_format_of(rows.type);
-  if (id != GGUF_FMT_Q80 && id != GGUF_FMT_MXFP8)
-    throw GgufError("16-bit values are built into Q8_0 or MXFP8 rows alone: " + rows.name);
-  const bool mxfp8 = id == GGUF_FMT_MXFP8;
+  if (id != GGUF_FMT_Q80 && id != GGUF_FMT_Q6K && id != GGUF_FMT_Q5K && id != GGUF_FMT_Q4K &&
+      id != GGUF_FMT_MXFP8)
+    throw GgufError("16-bit values are built into Q8_0, Q6_K, Q5_K, Q4_K or MXFP8 rows alone: " + rows.name);
+  const bool mxfp8 = id == GGUF_FMT_MXFP8, q6k = id == GGUF_FMT_Q6K, q5k = id == GGUF_FMT_Q5K,
+             q4k = id == GGUF_FMT_Q4K;
   const QuantFormat &format = kQuantFormats[id];
   if (column % format.block_bytes || span % format.block_bytes)
     throw GgufError(std::string(format.name) + " rows are built by whole blocks: " + rows.name);
@@ -476,9 +577,65 @@ void quantizeFloat16Rows(const gguf::TensorRows &rows, uint64_t start, uint64_t 
       std::memcpy(&bits, source.data() + 2 * i, 2);
       values[i] = widenFloat16(bits, float16);
     }
-    for (uint64_t b = 0; b < perRead * blocks; ++b)
-      (mxfp8 ? quantizeMxfp8Block : quantizeQ8_0Block)(values.data() + b * format.block_elements,
-                                                        to + row * span + b * format.block_bytes, rows.name);
+    for (uint64_t b = 0; b < perRead * blocks; ++b) {
+      const float *block = values.data() + b * format.block_elements;
+      uint8_t *out = to + row * span + b * format.block_bytes;
+      if (q4k) {
+        if (!gguf::quantizeQ4KBlock(std::span<const float, 256>(block, 256),
+                                    std::span<uint8_t, 144>(out, format.block_bytes)))
+          throw GgufError(rows.name + " holds a value Q4_K cannot hold");
+      } else if (q6k) {
+        if (!gguf::quantizeQ6KBlock(std::span<const float, 256>(block, 256),
+                                    std::span<uint8_t, 210>(out, format.block_bytes)))
+          throw GgufError(rows.name + " holds a value Q6_K cannot hold");
+      } else if (q5k) {
+        if (!gguf::quantizeQ5KBlock(std::span<const float, 256>(block, 256),
+                                    std::span<uint8_t, 176>(out, format.block_bytes)))
+          throw GgufError(rows.name + " holds a value Q5_K cannot hold");
+      } else {
+        (mxfp8 ? quantizeMxfp8Block : quantizeQ8_0Block)(block, out, rows.name);
+      }
+    }
+  }
+}
+
+// Native Q6_K bytes (the format of rows.type) [column, column + span) of
+// `count` rows of a tensor the file stores as Q8_0 blocks, from source row
+// `start` on, back to back: each 256 values read as the block_q8_0 rows keep
+// them (d * q, d an fp16) and built again as quantizeQ6KBlock rounds them.
+// One read per run of rows when they are read whole, else per row.
+void requantizeQ8_0Rows(const gguf::TensorRows &rows, uint64_t start, uint64_t count, uint64_t column,
+                        uint64_t span, uint8_t *to) {
+  constexpr uint32_t kSourceValues = kQuantFormats[GGUF_FMT_Q80].block_elements,
+                     kSourceBytes = kQuantFormats[GGUF_FMT_Q80].block_bytes,
+                     kTargetValues = kQuantFormats[GGUF_FMT_Q6K].block_elements,
+                     kTargetBytes = kQuantFormats[GGUF_FMT_Q6K].block_bytes;
+  static_assert(kTargetValues % kSourceValues == 0, "a Q6_K block is whole Q8_0 blocks");
+  if (gguf_format_of(rows.type) != GGUF_FMT_Q6K)
+    throw GgufError("Q8_0 rows are built into Q6_K rows alone: " + rows.name);
+  if (column % kTargetBytes || span % kTargetBytes)
+    throw GgufError("Q6_K rows are built by whole blocks: " + rows.name);
+  const uint64_t perRead = span == rows.rowBytes ? count : 1, blocks = span / kTargetBytes,
+                 sourcePerBlock = kTargetValues / kSourceValues * kSourceBytes;
+  std::vector<uint8_t> source(perRead * blocks * sourcePerBlock);
+  std::vector<float> values(perRead * blocks * kTargetValues);
+  for (uint64_t row = 0; row < count; row += perRead) {
+    rows.file->readData(rows.offset + (start + row) * rows.q8_0RowBytes + column / kTargetBytes * sourcePerBlock,
+                        source);
+    for (size_t b = 0; b < source.size() / kSourceBytes; ++b) {
+      uint16_t scale;
+      std::memcpy(&scale, source.data() + b * kSourceBytes, 2);
+      const float d = static_cast<float>(std::bit_cast<__fp16>(scale));
+      for (uint32_t i = 0; i < kSourceValues; ++i) {
+        const auto q = static_cast<int8_t>(source[b * kSourceBytes + 2 + i]);
+        values[b * kSourceValues + i] = d * static_cast<float>(q);
+      }
+    }
+    for (uint64_t b = 0; b < perRead * blocks; ++b) {
+      if (!gguf::quantizeQ6KBlock(std::span<const float, 256>(values.data() + b * kTargetValues, kTargetValues),
+                                  std::span<uint8_t, 210>(to + row * span + b * kTargetBytes, kTargetBytes)))
+        throw GgufError(rows.name + " holds a value Q6_K cannot hold");
+    }
   }
 }
 
@@ -573,6 +730,9 @@ void readSourceRows(const gguf::TensorRows &rows, uint64_t start, uint64_t run, 
   case RowReader::GgufNvfp4: readGgufNvfp4Rows(rows, start, run, column, span, out); break;
   case RowReader::QuantizedBfloat16: quantizeRows(rows, start, run, column, span, out); break;
   case RowReader::QuantizedFloat16: quantizeFloat16Rows(rows, start, run, column, span, out); break;
+  case RowReader::QuantizedQ8_0: requantizeQ8_0Rows(rows, start, run, column, span, out); break;
+  case RowReader::QuantizedQ4K: requantizeRows(rows, start, run, column, span, out); break;
+  case RowReader::QuantizedQ5K: requantizeRows(rows, start, run, column, span, out); break;
   case RowReader::ScaledFloat8: scaleFloat8Rows(rows, start, run, column, span, out, read); break;
   }
 }

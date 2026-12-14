@@ -176,8 +176,11 @@ struct RuntimeResourcesConfig {
   // benchmark round verifies every row of a draft's block a lane (all) so
   // that rounds repeat one another.
   model::VerifyRows verifyRows = model::VerifyRows::Auto;
-  // --max-concurrent-requests: the lanes the runtime runs and plans for.
+  // --max-concurrent-requests: the lanes the runtime runs and plans for, or
+  // with `auto` the widest whose plan holds the context asked for, from
+  // lanes down (RuntimeResources::create).
   uint32_t lanes = model::ExecutionLimits::defaultLanes;
+  bool lanesAutomatic = false;
   // --activations: whether the plans may round activations to int8 where
   // an int8-activation path takes them (ops::Int8Activations), for the
   // engine's life; none, not given, is ModelDescriptor::activations.
@@ -187,6 +190,10 @@ struct RuntimeResourcesConfig {
   // the planned geometry and the load all take, and so the weights' manifest
   // and the persistent cache's namespace.
   model::gguf::Float16Weights weights = model::gguf::Float16Weights::Published;
+  // --expert-weights: whether a GGUF's routed experts stored above Q4_K load
+  // as Q4_K (model::gguf::ExpertWeights), which the sizing, the planned
+  // geometry and the load all take.
+  model::gguf::ExpertWeights expertWeights = model::gguf::ExpertWeights::Published;
   // The prefill FFN's Neural Engine split (startAneFfn): off with
   // --disable-ane, and a benchmark round runs the split of the first so that
   // rounds repeat one another.
@@ -202,6 +209,12 @@ struct RuntimeResourcesConfig {
   // does (startAneFfn); and it serves this context where its plan holds it
   // (ServingRuntime::start). Zero for none.
   uint32_t relaunchContext = 0;
+  // A start in the same process after an earlier one keeps that start's
+  // untracked reserve (MemoryPlan's untrackedReserveBytes) instead of
+  // measuring the host heap again: the heap the earlier start left behind
+  // is in the measurement, and counting it again plans less context than
+  // the first start held. Zero measures.
+  uint64_t relaunchUntrackedReserveBytes = 0;
   // The process's existing pressure observer runs before resource assembly;
   // it only publishes a level. Bootstrap checks it at Metal operation
   // boundaries; after Ready the transport control handler keeps it current.
@@ -239,10 +252,11 @@ public:
                         RuntimeResourceFailure failure =
                             RuntimeResourceFailure::Other,
                         std::optional<protocol::StartShortfall> shortfall =
-                            std::nullopt);
+                            std::nullopt,
+                        uint64_t untrackedReserveBytes = 0);
   // A step whose Metal command failed, with whether for want of GPU memory.
   RuntimeResourcesError(RuntimeResourceStage stage, const metal::MetalBackendError &error,
-                        std::string budgetDescription = {});
+                        std::string budgetDescription = {}, uint64_t untrackedReserveBytes = 0);
 
   [[nodiscard]] RuntimeResourceStage stage() const noexcept { return stage_; }
   [[nodiscard]] RuntimeResourceFailure failure() const noexcept {
@@ -264,12 +278,18 @@ public:
   // (metal::MetalBackendError::outOfMemory).
   [[nodiscard]] bool commandFailed() const noexcept { return commandFailed_; }
   [[nodiscard]] bool commandOutOfMemory() const noexcept { return commandOutOfMemory_; }
+  // The untracked reserve the failed start measured (0 before it measured
+  // one): a retry in the same process keeps it (see
+  // RuntimeResourcesConfig::relaunchUntrackedReserveBytes) rather than
+  // measuring a host heap the failed attempt left behind.
+  [[nodiscard]] uint64_t untrackedReserveBytes() const noexcept { return untrackedReserveBytes_; }
 
 private:
   RuntimeResourceStage stage_;
   RuntimeResourceFailure failure_;
   std::string budgetDescription_;
   std::optional<protocol::StartShortfall> shortfall_;
+  uint64_t untrackedReserveBytes_ = 0;
   bool commandFailed_ = false;
   bool commandOutOfMemory_ = false;
 };
@@ -341,6 +361,9 @@ public:
   [[nodiscard]] const RuntimeCacheIdentity &cacheIdentity() const noexcept {
     return cacheIdentity_;
   }
+  // The routed experts' load mode as loaded: where the plan streamed them,
+  // --expert-weights gives way to the stored formats (RuntimeResources::create).
+  [[nodiscard]] model::gguf::ExpertWeights expertWeights() const noexcept { return expertWeights_; }
   // The larger share the prefill FFN's Neural Engine split runs at, of one
   // step or two, and the least rows of a command it takes; 0 for none.
   [[nodiscard]] double aneFfnShare() const noexcept {
@@ -414,6 +437,7 @@ private:
   ops::ExecutionPlans operators_;
   EngineMemoryPlan memoryPlan_;
   RuntimeCacheIdentity cacheIdentity_;
+  model::gguf::ExpertWeights expertWeights_ = model::gguf::ExpertWeights::Published;
   std::unique_ptr<MemoryGovernor> memoryGovernor_;
   // The start's Floor claim and its scope, from the governor's construction
   // until serving begins; the scope goes before the governor.

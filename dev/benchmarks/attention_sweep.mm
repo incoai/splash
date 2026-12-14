@@ -129,6 +129,13 @@ constexpr uint32_t kQsaTopBlocks = 512, kQsaBlockTokens = SPLASH_ATTENTION_BLOCK
 // a row's, which makes unions of about 1,500 blocks, those Flash-Next's
 // verify steps make at 126K-252K tokens of real text and code.
 constexpr uint32_t kQsaOverlapBlocks = 3 * kQsaTopBlocks;
+// --union-cap: the tile union cap a case's indexer selection prunes to
+// (ops::IndexerSequence::unionCap), 0 for every block the rows chose.
+uint32_t unionCap = 0;
+// --scores-out: a file of the indexer case's last score batch, for pricing a
+// page-level first pass offline: 4 uint32 (rows, stride, first position, row
+// offset) then rows*stride fp32.
+std::string scoresOut;
 
 // The shapes that attend sparsely, through QSA lists where --qsa makes them.
 bool isSparse(const std::string &shape) { return shape == "fn" || shape == "q4"; }
@@ -262,8 +269,10 @@ struct QsaIndexer final {
   uint32_t laneRecords = 0;
   // A prefill chunk's rows score in batches of model/Qwen4Steps.cpp's
   // kPrefillScoreRows, a verify's all at once.
-  uint32_t scoreRows = 0;
+  uint32_t scoreRows = 0, stride = 0;
   metal::MetalBuffer records, query, key, norm, ropeCos, ropeSin, inverseFrequencies, queries, keys, scores;
+  // A prefill batch's sharded selection scratch, where the history reaches it.
+  metal::MetalBuffer selectScratch;
   // Each lane's rows on the device (a prefill chunk's one sequence), which
   // the projection reads; a verify's tree rows (each lane's chain), and its
   // rows' block keys and row masks.
@@ -348,11 +357,23 @@ QsaIndexer qsaIndexer(metal::MetalBackend &backend, const AttentionFixturePlan &
       static_cast<float *>(result.ropeCos.contents())[row * SPLASH_TARGET_ROPE_PAIRS + pair] = std::cos(angle);
       static_cast<float *>(result.ropeSin.contents())[row * SPLASH_TARGET_ROPE_PAIRS + pair] = std::sin(angle);
     }
-  result.queries = sharedBuffer<uint16_t>(backend, uint64_t{laneRows} * H * D, "attention-sweep-indexer-queries");
+  // The score tile reads whole kScoreRows query rows; a case's last partial
+  // tile reads the slack past its rows (their products are discarded).
+  result.queries = sharedBuffer<uint16_t>(backend, uint64_t{laneRows + BLOCK_INDEXER_SCORE_ROWS} * H * D,
+                                          "attention-sweep-indexer-queries");
   result.keys = sharedBuffer<uint16_t>(backend, uint64_t{laneRows} * D, "attention-sweep-indexer-keys");
   result.scoreRows = prefill ? 256 : laneRows;
   result.scores = backend.allocateBuffer(uint64_t{result.scoreRows} * stride * sizeof(float),
-                                         metal::BufferStorage::Private, "attention-sweep-scores");
+                                         scoresOut.empty() ? metal::BufferStorage::Private
+                                                           : metal::BufferStorage::Shared,
+                                         "attention-sweep-scores");
+  result.stride = stride;
+  // model/Qwen4Steps.cpp reserves the sharded selection's scratch where the
+  // context reaches kShardedSelectBlocks blocks of history.
+  if (prefill && BlockIndexer::shardsSelection(uint64_t{plan.histories[0]} + rows))
+    result.selectScratch = backend.allocateBuffer(
+        uint64_t{result.scoreRows} * BlockIndexer::selectScratchRowBytes(), metal::BufferStorage::Private,
+        "attention-sweep-select-scratch");
   result.laneRows = sharedBuffer<ops::LaneRows>(backend, lanes, "attention-sweep-lane-rows");
   for (uint32_t lane = 0; lane < lanes; ++lane)
     static_cast<ops::LaneRows *>(result.laneRows.contents())[lane] = {lane * rows, rows};
@@ -481,11 +502,14 @@ metal::CommandGraph caseGraph(const AttentionFixture &fixture, const QsaBlocks &
       BlockIndexer::addProject(graph, indexer->query, indexer->key, {indexer->norm, true}, indexer->ropeCos,
                                indexer->ropeSin, indexer->queries, indexer->keys, indexer->laneRows,
                                {plan.lanes, plan.lanes * plan.rows, plan.rows});
+      // As a runtime does: the cap applies to a history past the threshold.
+      const uint32_t cap = indexer->firstPositions[0] > BlockIndexer::kUnionCapHistoryTokens ? unionCap : 0;
       const ops::IndexerSequence sequence{plan.rows, indexer->firstPositions[0], indexer->tables[0], 0,
-                                          kQsaTopBlocks, qsa.words, qsa.words * 32};
+                                          kQsaTopBlocks, qsa.words, qsa.words * 32, cap};
       BlockIndexer::addPool(graph, {indexer->records, indexer->counts[0], indexer->keys, indexer->pending[0]},
                             {indexer->norm, true}, indexer->inverseFrequencies, 1.0F, sequence);
-      BlockIndexer::addSelect(graph, indexer->queries, indexer->scores, indexer->scoreRows, qsa.bitmaps, sequence);
+      BlockIndexer::addSelect(graph, indexer->queries, indexer->scores, indexer->scoreRows, qsa.bitmaps, sequence,
+                              indexer->selectScratch);
     }
   }
   if (qsa.words) {
@@ -679,6 +703,21 @@ std::vector<Case> measure(std::span<metal::MetalBackend *> backends,
   while (warmup < warmupSeconds)
     for (size_t i = 0; i < backends.size(); ++i)
       warmup += backends[i]->submitCommandAsync(graphs[i].dispatches()).wait().gpuSeconds;
+  // The indexer's last score batch, for a page-level first pass's recall and
+  // cost (the select reuses its scratch after this).
+  if (!scoresOut.empty() && !blocks.empty() && blocks.front().indexer && blocks.front().indexer->scoreRows) {
+    const QsaIndexer &indexer = *blocks.front().indexer;
+    const uint32_t batch = (plan.rows / indexer.scoreRows) * indexer.scoreRows;
+    std::FILE *file = std::fopen(scoresOut.c_str(), "wb");
+    if (!file) throw std::runtime_error("cannot write " + scoresOut);
+    const uint32_t header[4] = {indexer.scoreRows, indexer.stride, indexer.firstPositions.front(), batch};
+    std::fwrite(header, sizeof(header), 1, file);
+    std::fwrite(indexer.scores.contents(), sizeof(float),
+                uint64_t{indexer.scoreRows} * indexer.stride, file);
+    std::fclose(file);
+    std::fprintf(stderr, "attention-sweep: wrote %s (%u rows, stride %u)\n", scoresOut.c_str(),
+                 indexer.scoreRows, indexer.stride);
+  }
   for (size_t i = 1; i < fixtures.size(); ++i)
     if (!std::ranges::equal(output(0), output(i)))
       throw std::runtime_error("comparison metallib changed attention output bits");
@@ -838,7 +877,11 @@ int main(int argc, const char *argv[]) {
           if (comma == std::string::npos) break;
           start = comma + 1;
         }
-      } else throw std::invalid_argument("unknown option " + option);
+      } else if (option == "--scores-out")
+        scoresOut = value;
+      else if (option == "--union-cap")
+        unionCap = parseCount(value, 0, 1u << 20, option);
+      else throw std::invalid_argument("unknown option " + option);
     }
     if (!qsa.empty() && std::ranges::none_of(shapes, isSparse))
       throw std::invalid_argument("--qsa needs --shapes with fn or q4");

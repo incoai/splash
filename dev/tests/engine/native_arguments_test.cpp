@@ -167,6 +167,11 @@ void testServerCommandLines(const char *path) {
       {"verify_rows_auto", [](NativeArguments &read) { read.verifyRows = model::VerifyRows::Auto; }},
       {"activations_auto", [](NativeArguments &read) { read.int8Activations = ops::Int8Activations::On; }},
       {"max_concurrent_requests", [](NativeArguments &read) { read.lanes = 8; }},
+      {"max_concurrent_requests_auto",
+       [](NativeArguments &read) {
+         read.lanes = model::ExecutionLimits::maximumBatchWidth;
+         read.lanesAutomatic = true;
+       }},
       {"max_concurrent_requests_default", [](NativeArguments &read) { read.lanes = 4; }},
       {"kv_format_default", [](NativeArguments &read) { read.kvFormat = kv::Format::Int8; }},
       {"state_format_default",
@@ -174,8 +179,21 @@ void testServerCommandLines(const char *path) {
       {"cached_states_exact", [](NativeArguments &read) { read.exactCachedStates = true; }},
       {"cached_states_default", [](NativeArguments &read) { read.exactCachedStates = false; }},
       {"weights_auto", [](NativeArguments &read) { read.weights = model::gguf::Float16Weights::Q8_0; }},
+      {"weights_q6k", [](NativeArguments &read) { read.weights = model::gguf::Float16Weights::Q6_K; }},
+      {"weights_q5k_dense",
+       [](NativeArguments &read) { read.weights = model::gguf::Float16Weights::Q5_K_Dense; }},
+      {"weights_q5k", [](NativeArguments &read) { read.weights = model::gguf::Float16Weights::Q5_K; }},
+      {"weights_q4k_dense",
+       [](NativeArguments &read) { read.weights = model::gguf::Float16Weights::Q4_K_Dense; }},
+      {"weights_q4k", [](NativeArguments &read) { read.weights = model::gguf::Float16Weights::Q4_K; }},
       {"weights_default",
        [](NativeArguments &read) { read.weights = model::gguf::Float16Weights::Published; }},
+      {"expert_weights_q4k",
+       [](NativeArguments &read) { read.expertWeights = model::gguf::ExpertWeights::Q4_K; }},
+      {"expert_weights_q3k",
+       [](NativeArguments &read) { read.expertWeights = model::gguf::ExpertWeights::Q3_K; }},
+      {"expert_weights_default",
+       [](NativeArguments &read) { read.expertWeights = model::gguf::ExpertWeights::Published; }},
       // A relaunch asks for the first engine's context beside that engine's
       // MAX_CONTEXT: it is planned as that engine was, and serves what its
       // plan holds of the context.
@@ -351,10 +369,20 @@ void testRefusals() {
   for (const char *value : {"on", "off", "BF16", ""})
     refuses({"auto", "auto", "--activations", value}, "--activations requires auto or bf16");
   for (const char *value : {"q8", "published", "16", "AUTO", "bf16", ""})
-    refuses({"auto", "auto", "--weights", value}, "--weights requires original or auto");
+    refuses({"auto", "auto", "--weights", value},
+            "--weights requires original, auto, q6k, q5k-dense, q5k, q4k-dense or q4k");
+  for (const char *value : {"q5k", "auto", "Q4K", "4", ""})
+    refuses({"auto", "auto", "--expert-weights", value}, "--expert-weights requires original, q4k or q3k");
   for (const char *requests : {"0", "9", "-1", "eight", ""})
     refuses({"auto", "auto", "--max-concurrent-requests", requests},
-            "--max-concurrent-requests requires an integer in [1, 8]");
+            "--max-concurrent-requests requires auto or an integer in [1, 8]");
+  require(parse(model, {"auto", "auto", "--max-concurrent-requests", "auto"}).lanesAutomatic,
+          "--max-concurrent-requests auto did not ask for the widest lanes");
+  require(parse(model, {"auto", "auto", "--max-concurrent-requests", "auto"}).lanes ==
+              model::ExecutionLimits::maximumBatchWidth,
+          "--max-concurrent-requests auto did not start from the widest lanes");
+  require(!parse(model, {"auto", "auto", "--max-concurrent-requests", "6"}).lanesAutomatic,
+          "--max-concurrent-requests 6 chose its own width");
   for (const char *rows : {"budget", "every", "ALL", ""})
     refuses({"auto", "auto", "--verify-rows", rows}, "--verify-rows requires auto or all");
   // The server passes bytes, auto or off.

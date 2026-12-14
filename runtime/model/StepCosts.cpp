@@ -179,18 +179,45 @@ void StepCosts::measure(uint32_t lanes, std::span<const std::vector<double>> rep
       times.push_back(replay[point]);
     points[point].milliseconds = median(std::move(times));
   }
+  // A start measures a table without a clean sample of it: only a later
+  // start's check confirms it (provisional()).
+  provisional_[lanes - 1] = true;
 }
 
 double StepCosts::level(uint32_t lanes, std::span<const double> replays) const {
-  if (!measured(lanes) || replays.empty() || !std::ranges::all_of(replays, timed))
+  if (!measured(lanes)) throw std::invalid_argument("invalid level check");
+  return level(lanes, table(lanes).size() - 1, replays);
+}
+
+double StepCosts::level(uint32_t lanes, size_t point, std::span<const double> replays) const {
+  if (!measured(lanes) || point >= table(lanes).size() || replays.empty() ||
+      !std::ranges::all_of(replays, timed))
     throw std::invalid_argument("invalid level check");
-  return table(lanes).back().milliseconds / median({replays.begin(), replays.end()});
+  return table(lanes)[point].milliseconds / median({replays.begin(), replays.end()});
+}
+
+std::vector<size_t> StepCosts::checkPoints(uint32_t lanes) const {
+  const std::vector<Point> &points = table(lanes);
+  const uint32_t narrow = std::min(lanes * kNarrowCap, points.back().last);
+  std::vector<size_t> checks;
+  for (size_t point = 0; point < points.size(); ++point)
+    if (points[point].last == narrow && points[point].cap == kNarrowCap) {
+      checks.push_back(point);
+      break;
+    }
+  if (checks.empty() || checks.back() + 1 != points.size()) checks.push_back(points.size() - 1);
+  return checks;
 }
 
 void StepCosts::forget() {
   for (std::vector<Point> &points : tables_)
     for (Point &point : points) point.milliseconds = 0.0;
+  provisional_.fill(false);
 }
+
+bool StepCosts::provisional(uint32_t lanes) const { return provisional_[lanes - 1]; }
+
+void StepCosts::confirm(uint32_t lanes) { provisional_[lanes - 1] = false; }
 
 std::string StepCosts::text(uint32_t lanes) const {
   if (!measured(lanes))
@@ -202,6 +229,7 @@ std::string StepCosts::text(uint32_t lanes) const {
     line << separator << point.last << ':' << point.cap << ':' << point.milliseconds;
     separator = " ";
   }
+  if (provisional_[lanes - 1]) line << " provisional";
   return line.str();
 }
 
@@ -218,10 +246,18 @@ void StepCosts::recall(uint32_t lanes, std::string_view line) {
       return;
     costs.push_back(milliseconds);
   }
+  text >> std::ws;
+  bool provisional = false;
+  if (!text.eof()) {
+    std::string marker;
+    if (!(text >> marker) || marker != "provisional") return;
+    provisional = true;
+  }
   if (!(text >> std::ws).eof())
     return;
   for (size_t point = 0; point < points.size(); ++point)
     points[point].milliseconds = costs[point];
+  provisional_[lanes - 1] = provisional;
 }
 
 ops::StepRows StepCosts::block(std::span<const uint32_t> holds) {

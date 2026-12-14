@@ -153,7 +153,8 @@ void printUsage(std::string_view executable) {
       " [--max-image-patches PATCHES] [--persistent-cache on|off] [--cache-dir DIRECTORY]"
       " [--max-cache-disk-writes BYTES] [--cache-history-spacing TOKENS]"
       " [--idle-release SECONDS|off] [--idle-sleep prevent|allow] [--ane on|off]"
-      " [--activations auto|bf16] [--weights original|auto] [--relaunch-context TOKENS]"
+      " [--activations auto|bf16] [--weights original|auto|q6k|q5k-dense|q5k|q4k-dense|q4k]"
+      " [--expert-weights original|q4k|q3k] [--relaunch-context TOKENS]"
       " [--ple-memory BYTES|auto|off] [--ple-file-cache on|off|auto]"
       " [--expert-memory BYTES|auto|off] [--sparse-kv-memory BYTES|auto]"
       " [--kv-spill always] [--verify-rows auto|all]"
@@ -245,8 +246,10 @@ bootstrapConfig(const engine::NativeArguments &arguments) {
   config.resources.kvSpillAlways = arguments.kvSpillAlways;
   config.resources.verifyRows = arguments.verifyRows;
   config.resources.lanes = arguments.lanes;
+  config.resources.lanesAutomatic = arguments.lanesAutomatic;
   config.resources.int8Activations = arguments.int8Activations;
   config.resources.weights = arguments.weights;
+  config.resources.expertWeights = arguments.expertWeights;
   config.nativeLoop.engine.maxContext = arguments.maxContext;
   config.nativeLoop.engine.decodeShare = arguments.decodeShare;
   config.nativeLoop.gpuSharePercent = arguments.gpuSharePercent;
@@ -327,10 +330,15 @@ int serveNative(int argc, char **argv) {
     pressureMonitor.emplace(transport.controlNotifier());
     engine::StartupRetryWindow recovery(supervision::kStartRetryWindow);
     bool reportedRecoveryWait = false;
+    // A retry keeps the reserve the failed attempt measured: its host heap
+    // holds what it left, and only the first measurement is the start's.
+    uint64_t keptReserve = 0;
     while (!runtime) {
       if (transport.shutdownRequested())
         return static_cast<int>(engine::NativeProcessExit::CleanEof);
       engine::RuntimeBootstrapConfig config = bootstrapConfig(arguments);
+      if (keptReserve)
+        config.resources.relaunchUntrackedReserveBytes = keptReserve;
       config.resources.memoryPressure = [&] { return pressureMonitor->pressure(); };
       config.resources.cancelled = [&] { return transport.shutdownRequested(); };
       if (arguments.preventIdleSleep)
@@ -339,6 +347,7 @@ int serveNative(int argc, char **argv) {
         runtime = engine::ServingRuntime::start(std::move(config), transport.outputSink(),
                                                 [&transport] { return transport.maxTickMilliseconds(); });
       } catch (const engine::RuntimeBootstrapError &error) {
+        keptReserve = std::max(keptReserve, error.report().untrackedReserveBytes);
         if (transport.shutdownRequested())
           return static_cast<int>(engine::NativeProcessExit::CleanEof);
         const auto now = AwakeClock::now();

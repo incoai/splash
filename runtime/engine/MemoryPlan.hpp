@@ -133,6 +133,15 @@ struct ModelMemoryFootprint final {
   // restore warmup caches beside the lanes its decodes warmed
   // (EngineMemoryPlan::warmup).
   uint64_t restoreStateBytes = 0;
+  // The untracked memory the plan carries beside the arenas: Metal memory
+  // outside the backend's buffers and the process's host heap, measured for
+  // this start with a floor and a margin (RuntimeResources), or the
+  // compile-time bound when a footprint is planned before its model loads.
+  uint64_t untrackedReserveBytes = model::kPipelineReserveBytes + model::kRuntimeOverheadReserveBytes;
+  // Whether the streamed table's host row cache is priced outside the Metal
+  // budget (the host rule keeps it), rather than in fixedRuntimeBytes. The
+  // governor then does not charge it too.
+  bool tableOutsideMetal = false;
 };
 
 // What a spill-capable target plans for long requests' K/V on the SSD cache
@@ -265,6 +274,13 @@ struct EngineMemoryPolicy {
   }
 };
 
+// The floor and margin of the measured untracked reserve: the host heap and
+// Metal memory outside the backend's buffers, as the start measures them
+// (RuntimeResources). A model planned before it loads keeps the compile-time
+// reserves above, which the audit also bounds.
+inline constexpr uint64_t kMeasuredUntrackedFloorBytes = 384ULL << 20;
+inline constexpr uint64_t kMeasuredUntrackedMarginBytes = 64ULL << 20;
+
 enum class BudgetErrorCode {
   None,
   InvalidDeviceCapabilities,
@@ -306,6 +322,12 @@ struct EngineMemoryBreakdown {
   // The lanes and the default's context (EngineMemoryPlan::compareDefaultLanes).
   uint32_t maximumBatchWidth = model::ExecutionLimits::defaultLanes;
   uint32_t defaultLanesContextTokens = 0;
+  // --max-concurrent-requests auto: whether this start chose its width, and
+  // the context it had to hold for every lane at once (0 for none, or where
+  // it kept the default's lanes because none held it)
+  // (EngineMemoryPlan::noteAutomaticLanes).
+  bool lanesAutomatic = false;
+  uint32_t lanesAutoContextTokens = 0;
   uint64_t laneStateBytes = 0;
   uint64_t sharedPrefillBytes = 0;
   uint64_t sharedDecodeBytes = 0;
@@ -315,6 +337,12 @@ struct EngineMemoryBreakdown {
   uint64_t stateStagingBytes = 0;
   uint64_t streamedTableBytes = 0;
   uint64_t hostHeldBackBytes = 0;
+  // The untracked reserve actually charged (ModelMemoryFootprint), which the
+  // memory audit bounds the unclassified memory by; the pipeline and runtime
+  // fields above remain the compile-time constants reported beside it.
+  uint64_t untrackedReserveBytes = model::kPipelineReserveBytes + model::kRuntimeOverheadReserveBytes;
+  // Whether streamedTableBytes is priced outside the Metal budget.
+  bool tableOutsideMetal = false;
   uint64_t fixedRuntimeBytes = 0;
 
   // All lanes' state, cached composite states, and KV extents grow from this
@@ -474,6 +502,11 @@ public:
   // and, short of every lane, what one more needs
   // (EngineMemoryBreakdown::concurrentRequests), and returns them.
   uint32_t noteConcurrentRequests(uint32_t servedTokens) noexcept;
+  // Records a start that chose its width (--max-concurrent-requests auto):
+  // the context it had to hold for every lane at once, 0 for none
+  // (EngineMemoryBreakdown::lanesAutomatic, lanesAutoContextTokens), for
+  // /status and the start's line.
+  void noteAutomaticLanes(bool automatic, uint32_t contextTokens) noexcept;
 
   // The plan as /status reports it (memory_plan): the device, the model and
   // the budget.

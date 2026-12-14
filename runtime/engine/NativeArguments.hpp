@@ -96,16 +96,25 @@ struct NativeArguments final {
   // --verify-rows auto|all: the rows of the draft's block a decode
   // cycle verifies (RuntimeResourcesConfig::verifyRows).
   model::VerifyRows verifyRows = model::VerifyRows::Auto;
-  // --max-concurrent-requests REQUESTS: the lanes the runtime runs, 1 to
-  // ExecutionLimits::maximumBatchWidth (RuntimeResourcesConfig::lanes).
+  // --max-concurrent-requests REQUESTS|auto: the lanes the runtime runs, 1 to
+  // ExecutionLimits::maximumBatchWidth, or with auto the widest whose plan
+  // holds the context asked for (RuntimeResourcesConfig::lanes,
+  // lanesAutomatic). Auto starts from the most and narrows before the weights
+  // load.
   uint32_t lanes = model::ExecutionLimits::defaultLanes;
+  bool lanesAutomatic = false;
   // --activations auto|bf16: whether activations may round to int8 where
   // an int8-activation path takes them; none where it is not given
   // (RuntimeResourcesConfig::int8Activations).
   std::optional<ops::Int8Activations> int8Activations;
-  // --weights original|auto: whether the target's 16-bit projections load as
-  // Q8_0 or as their files store them (RuntimeResourcesConfig::weights).
+  // --weights original|auto|q6k|q5k-dense|q5k|q4k-dense|q4k: whether the
+  // target's projection planes load as Q8_0, Q6_K, Q5_K, Q4_K, or as their
+  // files store them (RuntimeResourcesConfig::weights).
   model::gguf::Float16Weights weights = model::gguf::Float16Weights::Published;
+  // --expert-weights original|q4k|q3k: whether a GGUF's routed experts stored
+  // above Q4_K load as Q4_K, and its routed down projections past that
+  // (RuntimeResourcesConfig::expertWeights).
+  model::gguf::ExpertWeights expertWeights = model::gguf::ExpertWeights::Published;
 };
 
 // Reads `serve-native MODEL_DIRECTORY MAX_CONTEXT|auto MAX_MEMORY_BYTES|auto

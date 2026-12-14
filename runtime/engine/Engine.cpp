@@ -1,4 +1,8 @@
 #include "engine/Engine.hpp"
+
+#include <cstdlib>
+
+#include <cstdio>
 #include "AwakeClock.hpp"
 #include "Supervision.hpp"
 #include "engine/EngineAllocate.hpp"
@@ -1171,19 +1175,24 @@ bool Engine::admit(Request &active, double now) {
     return false;
   }
   const uint32_t resumeBoundary = lookup.resumeBoundary();
+  const bool endRestore = static_cast<bool>(lookup.endState) && endReplayMatches(active, lookup);
   active.diskRestoredTokens = cache_.diskOnlyTokens(chainEnd(lookup));
   // The matched chain first, then the first work's pages for a lane that
   // will not go through ordinary prefill admission before it runs: one
   // that resumes, or one that waits for a restore. As for its lane, beside
   // a resident request its pages wait for the host.
   Allocation<TokenAdmission> kv;
-  if (lookup.state)
-    kv = allocate([&] { return cache_.restoreRequest(requestId, lookup, heldPages(active)); }, spec,
-                  Refusal::Waits);
+  if (lookup.state || endRestore)
+    kv = allocate([&] {
+        return cache_.restoreRequest(requestId, lookup, heldPages(active),
+                                     endRestore ? lookup.endTip : 0);
+      }, spec, Refusal::Waits);
+  const std::shared_ptr<const CompositeState> restoredState =
+      endRestore ? lookup.endState : lookup.state ? lookup.state->state() : nullptr;
   const bool restoring =
-      lookup.state && (!lookup.state->state()->residentBytes() ||
-                       cache_.kvRestoreStatus(requestId) == KvRestoreStatus::Pending);
-  if (kv.admission.granted() && (resuming || restoring)) {
+      restoredState && (!restoredState->residentBytes() ||
+                        cache_.kvRestoreStatus(requestId) == KvRestoreStatus::Pending);
+  if (kv.admission.granted() && (resuming || restoring || endRestore)) {
     // Its new pages past the chain it restored come cleared: a resume's
     // replay writes them in chunks that may end inside any of them. A
     // Resident lane that resumes takes the KV target it was suspended with
@@ -1191,11 +1200,14 @@ bool Engine::admit(Request &active, double now) {
     // waits for its restore does: its replay takes Full pages a command at a
     // time (prepare), written through as its output's were.
     const auto workEnd = [&] {
-      return resuming && active.kvMode == KvMode::Resident ? active.resumeKvTargetTokens
-                                                           : uint64_t{resumeBoundary} + 1;
+      return endRestore ? uint64_t{resumeBoundary} + 1
+             : resuming && active.kvMode == KvMode::Resident ? active.resumeKvTargetTokens
+                                                             : uint64_t{resumeBoundary} + 1;
     };
     kv = allocate([&] { return cache_.ensureTokens(requestId, workEnd(), resumeBoundary, heldPages(active)); },
                   spec, Refusal::Waits);
+    if (kv.admission.granted() && endRestore)
+      cache_.applyEndTail(requestId, lookup);
   }
   if (!kv.admission.granted()) {
     // The host continuation survives this failed admission. No recurrent
@@ -1223,10 +1235,20 @@ bool Engine::admit(Request &active, double now) {
   DraftContextPlan draft = configureDraftStatePlan(
       active, resumeBoundary, lookup.junctionBoundary);
   std::unique_ptr<StateRestore> transfer;
-  if (lookup.state) {
-    transfer = model_.beginRestore(requestId, resumeBoundary, lookup.state->state(),
-                                   draft.restoresDraftState,
+  if (lookup.state || endRestore) {
+    transfer = model_.beginRestore(requestId, resumeBoundary,
+                                   endRestore ? lookup.endState : lookup.state->state(),
+                                   endRestore ? true : draft.restoresDraftState,
                                    completionNotifier_);
+  }
+  if (endRestore && !transfer) {
+    uint32_t anchor = lookup.endAnchor;
+    if (lookup.endSample) {
+      if (const std::optional<uint32_t> sampled = model_.sampleEndAnchor(requestId, *lookup.endSample))
+        anchor = *sampled;
+    }
+    lookup.endAnchor = anchor;
+    model_.restoreEndToken(requestId, anchor);
   }
   if (transfer || cache_.kvRestoreStatus(requestId) == KvRestoreStatus::Pending) {
     active.restore.emplace(Request::Restore{
@@ -1292,13 +1314,21 @@ void Engine::completeAdmission(Request &active, CacheLookup &lookup,
   scheduler_.resourcesReady(active.request.id, resumeBoundary);
   cache_.recordLookup(lookup);
   // A state no RAM holds is the SSD cache's copy (Cache::recordLookup).
-  const StateSource source = !lookup.state ? StateSource::None
+  const StateSource source = lookup.endState ? StateSource::Memory
+                             : !lookup.state ? StateSource::None
                              : lookup.state->state()->residentBytes() ? StateSource::Memory
                                                                        : StateSource::Disk;
   const auto [reuseEnd, reuseEndTokens] = endOfReuse(lookup, std::exchange(active.failedRestoreTokens, 0));
   events_.started(active.request.id,
                   {resumeBoundary, lookup.kvBoundary, source, lookup.lostState, reuseEnd, reuseEndTokens},
                   *active.lane);
+  if (lookup.endState) {
+    // The prompt's own first token, kept with the checkpoint: the replay
+    // sends it now and its first decode cycle commits its row.
+    active.sentFirstToken = lookup.endAnchor;
+    firstTokens(active);
+    events_.tokens(active.request.id, {&lookup.endAnchor, 1});
+  }
   if (active.request.returnProgress) {
     active.reportedPromptTokens = resumeBoundary;
     events_.promptProgress(active.request.id, resumeBoundary);
@@ -1482,6 +1512,37 @@ bool Engine::checkpointReclaimable(const Request &active) const {
 
 bool Engine::checkpointPinned(const Request &active) const {
   return !checkpointShared(active) && cache_.checkpointPinned(active.latestCheckpoint);
+}
+
+bool Engine::endReplayMatches(const Request &active, const CacheLookup &lookup) const noexcept {
+  const SamplingParameters &replay = active.request.sampling;
+  const SamplingParameters &capture = lookup.endSampling;
+  if (active.request.constraint != ConstraintMode::None || !active.request.scoreTokens.empty() ||
+      active.request.thinkingBudget)
+    return false;
+  if (replay.repetitionPenalty != capture.repetitionPenalty ||
+      replay.presencePenalty != capture.presencePenalty ||
+      replay.frequencyPenalty != capture.frequencyPenalty)
+    return false;
+  // A greedy capture kept no logits: only a greedy replay selects its anchor.
+  const bool replaySamples =
+      replay.temperature > 0.0F && replay.minP < 1.0F && replay.topK != 1;
+  return lookup.endSample || !replaySamples;
+}
+
+bool Engine::endCheckpointEligible(const Request &active) const noexcept {
+  // The draft window must be complete for this prompt's length, not the full
+  // 2,048-token window: snapshotEnd validates that. Two pages is the
+  // shortest prompt publishEndTail can key (one full block), and a
+  // page-aligned length keys none (its chain state is the replay's). A
+  // sampled prompt is allowed: its final-row logits and pre-draw RNG state
+  // are kept, and a request whose sample the model cannot take falls back
+  // to the tail at the capture below.
+  return active.promptTokens >= 2 * kv::kPageTokens &&
+         active.promptTokens % kv::kPageTokens != 0 &&
+         active.request.constraint == ConstraintMode::None &&
+         active.request.images.empty() && active.request.scoreTokens.empty() &&
+         !active.request.thinkingBudget && !active.replaying;
 }
 
 bool Engine::retireCheckpoint(Request &active) {
@@ -2051,6 +2112,36 @@ void Engine::apply(const Pending &command, std::span<const ModelStepResult> resu
       publishCommittedBlocks(active, promptProcessed);
       publishReachedStateBoundaries(active, promptProcessed, captures[index],
                                     result.capturedStates, now);
+      if (promptProcessed == active.promptTokens && result.firstToken &&
+          endCheckpointEligible(active)) {
+        // A prompt-end checkpoint: the state at the exact prompt length and
+        // the open page's rows, so an exact replay starts at decode. One is
+        // kept; the old state's buffers return before the new one allocates.
+        try {
+          cache_.makeEndTailRoom();
+          std::shared_ptr<const CompositeState> state;
+          static_cast<void>(allocate(
+              [&] {
+                state = model_.snapshotEnd(active.request.id);
+                return StateBuffers{.ok = state != nullptr};
+              },
+              stateClaim(active, StateClass::Ordinary, false), Refusal::Settled));
+          if (state) {
+            std::shared_ptr<const EndSample> sample = model_.snapshotEndSample(active.request.id);
+            const bool sampled = !(active.request.sampling.temperature == 0.0F) &&
+                                  active.request.sampling.minP < 1.0F &&
+                                  active.request.sampling.topK != 1;
+            if (!sampled || sample) {
+              cache_.publishEndTail(active.request.id, active.exactTokens, active.promptTokens,
+                                    *result.firstToken, std::move(state), std::move(sample),
+                                    active.request.sampling);
+            }
+          }
+        } catch (const std::exception &) {
+          // A state the model cannot keep (a short draft window) costs the
+          // request nothing: its replay runs the tail as before.
+        }
+      }
       // Recovery may replay an already reported prefix, including generated
       // history.
       const uint32_t processed = std::min(promptProcessed, active.promptTokens);

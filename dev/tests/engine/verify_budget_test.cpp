@@ -408,10 +408,10 @@ void risingPoints() {
 // A point's cost is the median of its replays: a replay five times as slow
 // moves no point; an even count's is the mean of its middle two; and a lane
 // count is measured once every point has a cost. A measured table is stale
-// where its largest step costs more than StepCosts::kStale past the median
-// of that step's replays now (a table measured on a busy Mac), and stays
-// where it costs that or less (now slower: other work only slows a step);
-// forgetting leaves every lane count unmeasured.
+// where its largest or narrow-cap point costs more than StepCosts::kStale past
+// the median of that point's replays now (a table measured on a busy Mac),
+// and stays where it costs that or less (now slower: other work only slows a
+// step); forgetting leaves every lane count unmeasured.
 void replaysMedian() {
   StepCosts costs(kClasses, 64, false);
   for (uint32_t lanes = 1; lanes <= StepCosts::kLanes; ++lanes) {
@@ -428,13 +428,25 @@ void replaysMedian() {
               "a slow replay moved the cost of a point of " + std::to_string(lanes) + " lanes");
     const double largest = 10.0 + double(points - 1);
     for (const auto &[now, stale] : std::initializer_list<std::pair<double, bool>>{
-             {largest, false}, {largest / 1.19, false}, {largest / 1.21, true}, {largest * 3.0, false}}) {
+             {largest, false}, {largest / 1.07, false}, {largest / 1.09, true}, {largest * 3.0, false}}) {
       // One fast replay and one five times as slow leave the median at `now`.
       const std::array<double, StepCosts::kReplays> check{now * 5.0, now, now / 2.0};
       require(StepCosts::stale(costs.level(lanes, check)) == stale, "a table " + std::to_string(largest / now) +
                                                                        " times its largest step now was judged " +
                                                                        (stale ? "current" : "stale"));
     }
+    // A table is checked at its narrow cap's last step and its largest, so a
+    // narrow point inflated alone fails where the largest's sample passes.
+    const std::vector<size_t> checks = costs.checkPoints(lanes);
+    require(!checks.empty() && costs.points(lanes)[checks.front()].cap == StepCosts::kNarrowCap,
+            "a table is not checked at its narrow cap's point");
+    require(checks.back() + 1 == costs.points(lanes).size(), "a table is not checked at its largest point");
+    const double narrow = costs.points(lanes)[checks.front()].milliseconds;
+    const std::array<double, StepCosts::kReplays> narrowNow{narrow / 1.3, narrow / 1.3, narrow / 1.3};
+    const std::array<double, StepCosts::kReplays> largestNow{largest, largest, largest};
+    require(StepCosts::stale(costs.level(lanes, checks.front(), narrowNow)) &&
+                !StepCosts::stale(costs.level(lanes, checks.back(), largestNow)),
+            "a narrow point inflated 30% passed a check whose largest point was current");
     costs.measure(lanes,
                   std::vector<std::vector<double>>{std::vector<double>(points, 4.0), std::vector<double>(points, 6.0)});
     require(costs.points(lanes).front().milliseconds == 5.0, "two replays' median is not their mean");
@@ -627,16 +639,23 @@ void recallsTheTable() {
   for (uint32_t lanes = 1; lanes <= StepCosts::kLanes; ++lanes) {
     recalled.recall(lanes, measured.text(lanes));
     require(recalled.measured(lanes), "a measured line did not recall its costs");
+    require(recalled.provisional(lanes), "a measured line did not recall its provisional mark");
     for (size_t point = 0; point < measured.points(lanes).size(); ++point)
       require(recalled.points(lanes)[point].milliseconds == measured.points(lanes)[point].milliseconds,
               "a recalled line gave other costs than its measurement's");
   }
   StepCosts other(kClasses, 64, false);
   const std::string line = measured.text(2);
+  // The costs alone, without the provisional mark, are a confirmed line.
+  const std::string costs = line.substr(0, line.rfind(' '));
+  StepCosts confirmed(kClasses, 64, false);
+  confirmed.recall(2, costs);
+  require(confirmed.measured(2) && !confirmed.provisional(2),
+          "a confirmed line was not recalled as confirmed");
   const std::string shifted = "2:8:5" + line.substr(line.find(' '));
-  for (const std::string &bad : {std::string(), std::string("8:8:x"), shifted, line + " 64:16:9",
-                                 line.substr(0, line.rfind(' ')), line.substr(0, line.rfind(':')) + ":-1",
-                                 line.substr(0, line.rfind(':')) + ":nan"}) {
+  for (const std::string &bad : {std::string(), std::string("8:8:x"), shifted, costs + " 64:16:9",
+                                 costs.substr(0, costs.rfind(' ')), costs.substr(0, costs.rfind(':')) + ":-1",
+                                 costs.substr(0, costs.rfind(':')) + ":nan", line + " more"}) {
     other.recall(2, bad);
     require(!other.measured(2), "a line of no table's costs was recalled: " + bad);
   }

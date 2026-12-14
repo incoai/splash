@@ -62,16 +62,31 @@ struct StreamedSettings final {
 // SIZE as parseBytes reads it, without the fraction (7.5G) and the
 // spellings (7GB, 7g) splash serve also takes. Unlike splash serve, which loads a part whole
 // where SIZE holds all of it, any SIZE streams. The expert store is SIZE
-// from the load on, all of it its floor, as splash serve's is. --weights
-// original|auto loads the target's 16-bit projections as splash serve's does,
-// and --ple-file-cache on|off|auto reads a streamed table as its does.
+// from the load on, all of it its floor, as splash serve's is. --weights and
+// --expert-weights load the target's projections and routed experts as
+// splash serve's modes do, and --ple-file-cache on|off|auto reads a streamed
+// table as its does.
 // Throws std::invalid_argument for a value that is not a size, or of
 // --weights or --ple-file-cache, none of its values.
 [[nodiscard]] inline bool takeLoadOption(std::string_view option, std::string_view value,
                                          model::ModelLoadOptions &options, StreamedSettings *planned = nullptr) {
   if (option == "--weights") {
-    if (value != "auto" && value != "original") throw std::invalid_argument("--weights takes original or auto");
-    options.weights = value == "auto" ? model::gguf::Float16Weights::Q8_0 : model::gguf::Float16Weights::Published;
+    if (value == "original") options.weights = model::gguf::Float16Weights::Published;
+    else if (value == "auto") options.weights = model::gguf::Float16Weights::Q8_0;
+    else if (value == "q6k") options.weights = model::gguf::Float16Weights::Q6_K;
+    else if (value == "q5k-dense") options.weights = model::gguf::Float16Weights::Q5_K_Dense;
+    else if (value == "q5k") options.weights = model::gguf::Float16Weights::Q5_K;
+    else if (value == "q4k-dense") options.weights = model::gguf::Float16Weights::Q4_K_Dense;
+    else if (value == "q4k") options.weights = model::gguf::Float16Weights::Q4_K;
+    else throw std::invalid_argument("--weights takes original, auto, q6k, q5k-dense, q5k, q4k-dense or q4k");
+    return true;
+  }
+  if (option == "--expert-weights") {
+    if (value != "original" && value != "q4k" && value != "q3k")
+      throw std::invalid_argument("--expert-weights takes original, q4k or q3k");
+    options.expertWeights = value == "q4k"   ? model::gguf::ExpertWeights::Q4_K
+                            : value == "q3k" ? model::gguf::ExpertWeights::Q3_K
+                                             : model::gguf::ExpertWeights::Published;
     return true;
   }
   if (option == "--ple-file-cache") {
@@ -112,7 +127,8 @@ struct StreamedSettings final {
       model::streamableWeights(root, descriptor,
                                {.streamExperts = options.expertMemoryBytes != 0,
                                 .streamTable = options.streamedTableBytes != 0,
-                                .weights = options.weights});
+                                .weights = options.weights,
+                                .expertWeights = options.expertWeights});
   return streamable.loadedBytes + std::min(options.expertMemoryBytes, streamable.expertBytes) +
          std::min(options.streamedTableBytes, streamable.tableBytes);
 }
@@ -127,19 +143,24 @@ struct StreamedSettings final {
 // holds (takeLoadOption). A part the plan holds whole loads with the weights,
 // and one it streams streams through the store it gives the part, the
 // routed experts' all of it its floor from the load on, as a SIZE's is:
-// serve's grows to it as memory allows. Throws std::runtime_error where the
-// plan cannot hold the model, with why.
+// serve's grows to it as memory allows. `untrackedReserveBytes`, when
+// given, is the reserve a start measured, charged in place of the
+// compile-time reserves so the tool plans beside the same floors. Throws
+// std::runtime_error where the plan cannot hold the model, with why.
 inline void planStreamedParts(metal::MetalBackend &backend, const std::filesystem::path &root,
                               const model::ModelDescriptor &descriptor, const ops::ExecutionPlans &operators,
                               kv::Format kvFormat, ops::GdnStateFormat stateFormat, uint32_t lanes,
                               uint64_t maximumMemoryBytes, const StreamedSettings &settings,
-                              model::ModelLoadOptions &options) {
+                              model::ModelLoadOptions &options, uint64_t untrackedReserveBytes = 0) {
   using Mode = engine::StreamedSetting::Mode;
   if (settings.experts.mode != Mode::Auto && settings.table.mode != Mode::Auto)
     return;
   const model::StreamableWeights streamable = model::streamableWeights(
       root, descriptor,
-      {.streamExperts = true, .streamTable = settings.table.mode != Mode::Off, .weights = options.weights});
+      {.streamExperts = true,
+       .streamTable = settings.table.mode != Mode::Off,
+       .weights = options.weights,
+       .expertWeights = options.expertWeights});
   if ((settings.experts.mode != Mode::Auto || !streamable.expertBytes) &&
       (settings.table.mode != Mode::Auto || !streamable.tableBytes))
     return;
@@ -168,7 +189,9 @@ inline void planStreamedParts(metal::MetalBackend &backend, const std::filesyste
   const engine::StreamedMemoryResult planned = engine::planStreamedMemory(
       {.hardBudgetBytes = engine::EngineMemoryPolicy::hardBudgetBytes(device.recommendedMaxWorkingSetBytes,
                                                                       maximumMemoryBytes, device.physicalMemoryBytes),
-       .fixedBytes = streamable.loadedBytes + model::kPipelineReserveBytes + model::kRuntimeOverheadReserveBytes,
+       .fixedBytes = streamable.loadedBytes +
+                     (untrackedReserveBytes ? untrackedReserveBytes
+                                            : model::kPipelineReserveBytes + model::kRuntimeOverheadReserveBytes),
        .arenaBytes = arenaBytes,
        .laneStateBytes = states.laneBytes(),
        .kvLayout = kvLayout,

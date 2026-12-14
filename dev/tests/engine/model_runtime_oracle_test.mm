@@ -10016,11 +10016,17 @@ int main(int argc, char **argv) {
         const std::optional<double> level = model::RuntimeInstrumentation::levelRatio(*runtime);
         require(level.has_value(), what + " did not check their level");
         const bool stale = model::StepCosts::stale(*level);
-        for (uint32_t lanes = 1; lanes <= kWidths; ++lanes)
-          require(measured(lanes) && remembers[lanes] == (stale ? 1U : 0U) &&
-                      (remembered.at(lanes) != recalled.at(lanes)) == stale,
-                  what + (stale ? " found them stale and did not measure " : " found them level and measured ") +
+        for (uint32_t lanes = 1; lanes <= kWidths; ++lanes) {
+          // A level check confirms the first width's provisional table and
+          // remembers it without the mark; other widths keep theirs.
+          const bool confirms = !stale && lanes == 1 && recalled.at(lanes).ends_with(" provisional");
+          require(measured(lanes) && remembers[lanes] == ((stale || confirms) ? 1U : 0U) &&
+                      (remembered.at(lanes) != recalled.at(lanes)) == (stale || confirms),
+                  what + (stale ? " found them stale and did not measure "
+                                : confirms ? " did not confirm its provisional table or measured "
+                                           : " found them level and measured ") +
                       std::to_string(lanes) + " lanes again");
+        }
         return *level;
       };
       const auto recalledStarted = std::chrono::steady_clock::now();
@@ -10037,11 +10043,16 @@ int main(int argc, char **argv) {
         std::istringstream text(first.at(lanes));
         std::ostringstream doubled;
         doubled << std::setprecision(9);
+        std::string provisional;
         for (std::string point; text >> point;) {
+          if (point == "provisional") {
+            provisional = " provisional";
+            continue;
+          }
           const size_t colon = point.rfind(':');
           doubled << (doubled.tellp() > 0 ? " " : "") << point.substr(0, colon + 1) << 2.0 * std::stod(point.substr(colon + 1));
         }
-        line = doubled.str();
+        line = doubled.str() + provisional;
       }
       const std::unordered_map<uint32_t, std::string> slowed = remembered;
       warmups();

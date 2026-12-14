@@ -909,6 +909,15 @@ private:
   // cannot retire (retireCheckpoint), so no checkpoint after it is published
   // meanwhile.
   [[nodiscard]] bool checkpointPinned(const Request &request) const;
+  // Whether a prompt that just completed may keep an end checkpoint: greedy,
+  // text only, with no constraint or thinking budget, and long enough for a
+  // complete draft window.
+  [[nodiscard]] bool endCheckpointEligible(const Request &request) const noexcept;
+  // Whether `active` may restore the end checkpoint `lookup` matched: the
+  // anchor it would select cold is the capture's, so its penalties equal the
+  // capture's, it is unconstrained and unscored like the capture was, and
+  // where the capture was greedy (no sampled logits kept) it is greedy too.
+  [[nodiscard]] bool endReplayMatches(const Request &active, const CacheLookup &lookup) const noexcept;
   [[nodiscard]] bool retireCheckpoint(Request &request);
   // Publishes the request's complete blocks up to committedTokens and keeps
   // the tokens of those found cached for its next command to read.

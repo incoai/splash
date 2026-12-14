@@ -1023,6 +1023,7 @@ def main_args(**overrides):
             "expert_memory": None,
             "sparse_kv_memory": None,
             "weights": "original",
+            "expert_weights": "original",
             "kv_format": "int8",
             "state_format": "fp32",
             "cached_states": "int8",

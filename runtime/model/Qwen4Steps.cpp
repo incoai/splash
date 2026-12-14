@@ -126,7 +126,8 @@ std::vector<Tensor> tensors(const QwenTargetGeometry &g, uint64_t pleRowBytes, b
       {&Qwen4Scratch::pleConvolution, bytesFor<uint16_t>(g.streamWidth()), 0, false},
       {&Qwen4Scratch::indexerQuery, bytesFor<float>(kIndexWidth), 0, false},
       {&Qwen4Scratch::indexerKey, bytesFor<float>(BLOCK_INDEXER_DIMENSION), 0, false},
-      {&Qwen4Scratch::qsaQueries, bytesFor<uint16_t>(kIndexWidth), 0, false},
+      {&Qwen4Scratch::qsaQueries, bytesFor<uint16_t>(kIndexWidth),
+       bytesFor<uint16_t>(uint64_t{BLOCK_INDEXER_SCORE_ROWS} * kIndexWidth), false},
       {&Qwen4Scratch::qsaKeys, keyRowBytes(decode), keyFixedBytes(g, decode), false},
       {&Qwen4Scratch::qsaScores, 0, bytesFor<float>(uint64_t{scoreRows} * scoreStride(g)), false},
       {&Qwen4Scratch::qsaMask, bytesFor<uint32_t>(maskWords(g)), 0, false},
@@ -146,6 +147,14 @@ std::vector<Tensor> tensors(const QwenTargetGeometry &g, uint64_t pleRowBytes, b
     // serves reaches it.
     if (g.shardedSelection && ops::BlockIndexer::shardsSelection(g.contextTokens()))
       result.push_back({&Qwen4Scratch::qsaSelectScratch, ops::BlockIndexer::selectScratchRowBytes(), 0, false});
+  } else if (ops::BlockIndexer::shardsSelection(g.contextTokens())) {
+    // A prefill chunk's sharded selection holds a row's histograms and
+    // candidates for each row of a score batch (ops::BlockIndexer::addSelect).
+    // The chunk's arena is one allocation made before a request's window is
+    // known, so it takes the window a prefill could serve rather than
+    // `shardedSelection`, which a runtime lowers when its plan cannot hold it.
+    result.push_back({&Qwen4Scratch::qsaSelectScratch, 0,
+                      uint64_t{scoreRows} * ops::BlockIndexer::selectScratchRowBytes(), false});
   }
   // A streamed table's step stages up to every row id's row, each distinct
   // one once, and each id's slot.

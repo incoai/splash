@@ -413,7 +413,11 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addPrefillQsa(PrefillStep &ste
                                 step.indexOffsets[layer],
                                 topBlocks,
                                 h.maskWords,
-                                h.scoreStride};
+                                h.scoreStride,
+                                // No tile union cap in serving: it prunes by scores
+                                // and so changes selections. The benchmark sets a
+                                // sequence's cap itself (attention_sweep.mm).
+                                0u};
   };
   bool sparse = false;
   for (const QwenTargetPrefillSequence &sequence : step.sequences)
@@ -450,7 +454,8 @@ std::vector<ops::AttentionBlocks> Qwen4ExpTarget::addPrefillQsa(PrefillStep &ste
                                     rows.firstPosition, capture.row);
     if (!ops::BlockIndexer::sparse(rows.firstPosition, sequence.rows, topBlocks)) continue;
     ops::BlockIndexer::addSelect(step.graph, u16Rows(h.qsaQueries, sequence, queryWidth), h.qsaScores, h.scoreRows,
-                                 rowsOf<uint32_t>(h.qsaMask, sequence.rowBegin, sequence.rows, h.maskWords), rows);
+                                 rowsOf<uint32_t>(h.qsaMask, sequence.rowBegin, sequence.rows, h.maskWords), rows,
+                                 h.qsaSelectScratch);
     blocks[index] = {h.qsaLists, h.qsaListCounts, h.listStride, lists};
     sparseRows.push_back({static_cast<uint32_t>(index), sequence.rows, rows.firstPosition, lists});
     lists += step.attention->sequences()[index].tiles();
