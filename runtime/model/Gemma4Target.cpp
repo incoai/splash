@@ -180,9 +180,10 @@ public:
 
   std::vector<metal::MetalBuffer> addPrefill(metal::CommandGraph &graph, std::span<const QwenTargetPrefillChunk> chunks,
                                              const kv::PageStorage &kv, SpilledKvReads &spilled,
-                                             QwenPrefillLayers layers, ops::AneFfn *) override {
-    // Its FFNs run on the GPU alone: no Neural Engine split.
-    std::vector<PrefillStep> steps = prefillSteps(graph, chunks, kv, spilled, layers, nullptr);
+                                             QwenPrefillLayers layers, ops::AneFfn *aneFfn) override {
+    // A whole split (ops::AneFfn::Shares::whole, --ane-dense-ffn) runs the dense FFN on the Neural Engine
+    // beside the experts on the GPU (addPrefillLayer, addPrefillExperts); none: the GPU alone.
+    std::vector<PrefillStep> steps = prefillSteps(graph, chunks, kv, spilled, layers, aneFfn);
     for (PrefillStep &step : steps) planAttention(step);
     return addPrefillLayers(std::span(steps), *this, layers);
   }
@@ -244,7 +245,13 @@ private:
       step.ffn.laneRows = b.laneRows;
     }
     ops::MoE::addRouting(step.graph, step.ffn, layer.moe, *step.moe);
-    // 4. The dense FFN into attentionOutput, whose o_proj rows step 2 read.
+    // 4. The dense FFN into attentionOutput, whose o_proj rows step 2 read. Split, the Neural Engine runs it from the
+    // rows packed here, beside the experts the GPU runs next, and joins in step 5; the read rows on the GPU alone.
+    if (step.aneFfn && step.readRows.empty()) {
+      step.aneFfn->add(step.graph, index, {.normalized = denseInput, .scratch = b.linearScratch}, {},
+                       b.attentionOutput, rows);
+      return;
+    }
     const uint32_t intermediate = geometry_.intermediateSize;
     const std::optional<ops::Projection> &gateUp = gateUps_[index];
     const ops::Gemma4DenseProjections dense{.gate = &layer.dense.gate,
@@ -280,6 +287,8 @@ private:
     const bool compact = !step.readRows.empty();
     // 5. The routes' outputs, then the layer's output from them, the dense FFN's and h.
     ops::MoE::addExpertOutputs(step.graph, step.ffn, layer.moe, *step.moe);
+    // The Neural Engine's dense FFN into attentionOutput, after the experts it ran beside.
+    if (step.aneFfn) step.aneFfn->join(step.graph);
     ops::Gemma4Ffn::addOutput(step.graph, b.attentionOutput, step.ffn, *step.moe, compact ? output : input,
                               {layer.denseOutputNorm, layer.moeOutputNorm, layer.ffnOutputNorm,
                                layer.layerOutputScale},

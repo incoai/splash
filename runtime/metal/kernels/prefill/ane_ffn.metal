@@ -57,11 +57,14 @@ kernel void ane_ffn_rotate(device const bfloat *input [[buffer(0)]],
                            uint lane [[thread_index_in_simdgroup]],
                            uint simd_groups [[simdgroups_per_threadgroup]]) {
   threadgroup float peaks[32];
-  const uint blocks = params.hidden / ANE_FFN_INPUT_BLOCK / simd_groups;
+  // Block simd_group + k * simd_groups: a hidden size of any whole input
+  // blocks, Gemma 4's 22 among 8 simdgroups too.
+  const uint total = params.hidden / ANE_FFN_INPUT_BLOCK,
+             blocks = simd_group < total ? (total - simd_group + simd_groups - 1) / simd_groups : 0;
   float value[ANE_FFN_ROTATE_BLOCKS][1][4];
   float peak = 0.0f;
   for (uint block = 0; block < blocks; ++block) {
-    const uint origin = row * params.hidden + (simd_group * blocks + block) * ANE_FFN_INPUT_BLOCK + lane * 4;
+    const uint origin = row * params.hidden + (simd_group + block * simd_groups) * ANE_FFN_INPUT_BLOCK + lane * 4;
     for (uint e = 0; e < 4; ++e) value[block][0][e] = float(input[origin + e]);
     ane_ffn_rotate_block<1>(value[block], lane, sign);
     for (uint e = 0; e < 4; ++e) peak = max(peak, fabs(value[block][0][e]));
@@ -73,28 +76,41 @@ kernel void ane_ffn_rotate(device const bfloat *input [[buffer(0)]],
   for (uint group = 0; group < simd_groups; ++group) peak = max(peak, peaks[group]);
   const float scale = max(peak, ANE_FFN_PEAK_FLOOR) / ANE_FFN_INT8_PEAK, inverse = 1.0f / scale;
   for (uint block = 0; block < blocks; ++block) {
-    const uint origin = row * params.hidden + (simd_group * blocks + block) * ANE_FFN_INPUT_BLOCK + lane * 4;
+    const uint origin = row * params.hidden + (simd_group + block * simd_groups) * ANE_FFN_INPUT_BLOCK + lane * 4;
     for (uint e = 0; e < 4; ++e) rotated[origin + e] = half(value[block][0][e] * inverse);
   }
   if (simd_group == 0 && lane == 0) token_scale[row] = half(scale * ANE_FFN_INT8_UNIT);
 }
 
+// A value the ANE reads, scaled to +-ANE_FFN_INT8_PEAK: an int8 code, or the
+// fp16 value itself (ops::AneFfn::Shares::fp16).
+inline char ane_ffn_code(float value, char) { return char(clamp(rint(value), -ANE_FFN_INT8_PEAK, ANE_FFN_INT8_PEAK)); }
+inline half ane_ffn_code(float value, half) { return half(value); }
+inline char4 ane_ffn_codes(float4 value, char) {
+  return char4(clamp(rint(value), -ANE_FFN_INT8_PEAK, ANE_FFN_INT8_PEAK));
+}
+inline half4 ane_ffn_codes(float4 value, half) { return half4(value); }
+
 // ANE_FFN_TILE x ANE_FFN_TILE tiles of rows x channels, ANE_FFN_TILE x
 // ANE_FFN_TILE_ROWS threads.
+template <class T>
 kernel void ane_ffn_pack(device const half *rotated [[buffer(0)]],
-                         device char *packed [[buffer(1)]],
+                         device T *packed [[buffer(1)]],
                          constant AneFfnPackParams &params [[buffer(2)]],
                          uint2 tile [[threadgroup_position_in_grid]],
                          uint2 position [[thread_position_in_threadgroup]]) {
   threadgroup half staged[ANE_FFN_TILE][ANE_FFN_TILE + 1];
-  const uint row = tile.x * ANE_FFN_TILE, channel = tile.y * ANE_FFN_TILE;
+  const uint row = tile.x * ANE_FFN_TILE, channel = tile.y * ANE_FFN_TILE, stride = params.stride / sizeof(T);
   for (uint j = position.y; j < ANE_FFN_TILE; j += ANE_FFN_TILE_ROWS)
     staged[j][position.x] = rotated[(row + j) * params.hidden + params.channel + channel + position.x];
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint j = position.y; j < ANE_FFN_TILE; j += ANE_FFN_TILE_ROWS)
-    packed[(channel + j) * params.stride + row + position.x] =
-        char(clamp(rint(float(staged[position.x][j])), -ANE_FFN_INT8_PEAK, ANE_FFN_INT8_PEAK));
+    packed[(channel + j) * stride + row + position.x] = ane_ffn_code(float(staged[position.x][j]), T());
 }
+using AneFfnPackKernel = void(device const half *, device char *, constant AneFfnPackParams &, uint2, uint2);
+using AneFfnPackFp16Kernel = void(device const half *, device half *, constant AneFfnPackParams &, uint2, uint2);
+template [[host_name("ane_ffn_pack")]] kernel AneFfnPackKernel ane_ffn_pack<char>;
+template [[host_name("ane_ffn_pack_fp16")]] kernel AneFfnPackFp16Kernel ane_ffn_pack<half>;
 
 // The four values of `row` at inputs [input, input + 4) of a GGUF image
 // tensor of format F with `groups` groups of 32 inputs per row: pairs 2h and
@@ -165,22 +181,34 @@ constexpr bool ane_ffn_rows_descend() {
   return K * ANE_FFN_ROTATION_UNIT == ANE_FFN_INPUT_BLOCK;
 }
 
+// The four values of `row` at `input`, or zeros past params.limit: a padded
+// row of gate or up (rows descend), a padded input of down.
 template <uint K, class F>
+inline void ane_ffn_values(thread float (&value)[4], device uchar *a, device uchar *b, device uchar *c,
+                           constant AneFfnWeightParams &params, uint row, uint input) {
+  if (params.limit && (ane_ffn_rows_descend<K>() ? row : input) >= params.limit) {
+    for (uint e = 0; e < 4; ++e) value[e] = 0.0f;
+    return;
+  }
+  ane_ffn_gguf_values<F>(value, a, b, c, params.groups, row, input);
+}
+
+template <uint K, class F, class T>
 inline void ane_ffn_weight_rows(device uchar *a, device uchar *b, device uchar *c, device const half *row_scale,
-                                device char *output, device half *scale, device const float *sign,
+                                device T *output, device half *scale, device const float *sign,
                                 constant AneFfnWeightParams &params, uint2 tile, uint simd_group, uint lane) {
   const uint row = tile.x * ANE_FFN_WEIGHT_ROWS + simd_group, block = tile.y * K * ANE_FFN_ROTATION_UNIT;
   const uint source = params.row + (ane_ffn_rows_descend<K>() ? ane_ffn_descending(row, params.rows) : row),
              inputs = params.input + (ane_ffn_rows_descend<K>() ? block : ane_ffn_descending(block, params.width));
   float value[K][4];
   for (uint k = 0; k < K; ++k)
-    ane_ffn_gguf_values<F>(value[k], a, b, c, params.groups, source, inputs + k * ANE_FFN_ROTATION_UNIT + lane * 4);
+    ane_ffn_values<K, F>(value[k], a, b, c, params, source, inputs + k * ANE_FFN_ROTATION_UNIT + lane * 4);
   ane_ffn_rotate_block<K>(value, lane, sign);
   const float inverse = ANE_FFN_INT8_UNIT / float(row_scale[row]);
+  const ulong stride = params.stride / sizeof(T);
   for (uint k = 0; k < K; ++k)
-    *(device char4 *)(output + ulong(row) * params.stride + block + k * ANE_FFN_ROTATION_UNIT + lane * 4) =
-        char4(clamp(rint(float4(value[k][0], value[k][1], value[k][2], value[k][3]) * inverse), -ANE_FFN_INT8_PEAK,
-                    ANE_FFN_INT8_PEAK));
+    *(device vec<T, 4> *)(output + ulong(row) * stride + block + k * ANE_FFN_ROTATION_UNIT + lane * 4) =
+        ane_ffn_codes(float4(value[k][0], value[k][1], value[k][2], value[k][3]) * inverse, T());
   if (tile.y == 0 && lane == 0) scale[row * params.scale_stride] = row_scale[row];
 }
 
@@ -197,8 +225,8 @@ inline void ane_ffn_row_scales(device uchar *a, device uchar *b, device uchar *c
   for (uint block = 0; block < params.width; block += K * ANE_FFN_ROTATION_UNIT) {
     float value[K][4];
     for (uint k = 0; k < K; ++k)
-      ane_ffn_gguf_values<F>(value[k], a, b, c, params.groups, source,
-                             params.input + block + k * ANE_FFN_ROTATION_UNIT + lane * 4);
+      ane_ffn_values<K, F>(value[k], a, b, c, params, source,
+                           params.input + block + k * ANE_FFN_ROTATION_UNIT + lane * 4);
     ane_ffn_rotate_block<K>(value, lane, sign);
     for (uint k = 0; k < K; ++k)
       for (uint e = 0; e < 4; ++e) peak = max(peak, fabs(value[k][e]));
@@ -209,15 +237,16 @@ inline void ane_ffn_row_scales(device uchar *a, device uchar *b, device uchar *c
 
 // A projection's planes a, b, c: an image tensor's plane0, plane1 and meta
 // (groups = inputs / 32). Each kernel runs the body of the dispatch's format.
-template <uint K>
+template <uint K, class T>
 kernel void ane_ffn_weights_gguf(device uchar *a [[buffer(0)]], device uchar *b [[buffer(1)]],
-    device uchar *c [[buffer(2)]], device const half *row_scale [[buffer(3)]], device char *output [[buffer(4)]],
+    device uchar *c [[buffer(2)]], device const half *row_scale [[buffer(3)]], device T *output [[buffer(4)]],
     device half *scale [[buffer(5)]], device const float *sign [[buffer(6)]],
     constant AneFfnWeightParams &params [[buffer(7)]],
     uint2 tile [[threadgroup_position_in_grid]], uint simd_group [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
   quant_format_switch(params.format, [&](auto format) {
-    ane_ffn_weight_rows<K, decltype(format)>(a, b, c, row_scale, output, scale, sign, params, tile, simd_group, lane);
+    ane_ffn_weight_rows<K, decltype(format), T>(a, b, c, row_scale, output, scale, sign, params, tile, simd_group,
+                                                lane);
   });
 }
 template <uint K>
@@ -238,9 +267,17 @@ using AneFfnRowScaleKernel = void(device uchar *, device uchar *, device uchar *
 // rows over the ANE's intermediate channels.
 constant constexpr uint kInputUnits = ANE_FFN_INPUT_BLOCK / ANE_FFN_ROTATION_UNIT;
 constant constexpr uint kIntermediateUnits = ANE_FFN_INTERMEDIATE_BLOCK / ANE_FFN_ROTATION_UNIT;
-template [[host_name("ane_ffn_weights_gguf_inputs")]] kernel AneFfnWeightsKernel ane_ffn_weights_gguf<kInputUnits>;
+using AneFfnWeightsFp16Kernel = void(device uchar *, device uchar *, device uchar *, device const half *, device half *,
+                                     device half *, device const float *, constant AneFfnWeightParams &, uint2, uint,
+                                     uint);
+template [[host_name("ane_ffn_weights_gguf_inputs")]] kernel AneFfnWeightsKernel
+    ane_ffn_weights_gguf<kInputUnits, char>;
 template [[host_name("ane_ffn_weights_gguf_intermediate")]] kernel AneFfnWeightsKernel
-    ane_ffn_weights_gguf<kIntermediateUnits>;
+    ane_ffn_weights_gguf<kIntermediateUnits, char>;
+template [[host_name("ane_ffn_weights_gguf_inputs_fp16")]] kernel AneFfnWeightsFp16Kernel
+    ane_ffn_weights_gguf<kInputUnits, half>;
+template [[host_name("ane_ffn_weights_gguf_intermediate_fp16")]] kernel AneFfnWeightsFp16Kernel
+    ane_ffn_weights_gguf<kIntermediateUnits, half>;
 template [[host_name("ane_ffn_row_scale_gguf_inputs")]] kernel AneFfnRowScaleKernel ane_ffn_row_scale_gguf<kInputUnits>;
 template [[host_name("ane_ffn_row_scale_gguf_intermediate")]] kernel AneFfnRowScaleKernel
     ane_ffn_row_scale_gguf<kIntermediateUnits>;
@@ -284,6 +321,7 @@ kernel void ane_ffn_join(device bfloat *output [[buffer(0)]],
   for (uint j = position.y; j < ANE_FFN_TILE; j += ANE_FFN_TILE_ROWS) {
     if (row + j >= params.rows) continue;
     const uint index = (row + j) * params.hidden + channel + position.x;
-    output[index] = bfloat(float(output[index]) + staged[position.x][j] * scale[j]);
+    const float part = staged[position.x][j] * scale[j];
+    output[index] = bfloat(params.assign ? part : float(output[index]) + part);
   }
 }

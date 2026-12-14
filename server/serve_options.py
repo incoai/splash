@@ -47,6 +47,10 @@ MAX_MTP_DEPTH = 15
 # The most routed experts a Gemma 4 token takes as served
 # (model::kMaximumServedExpertsPerToken).
 MAX_EXPERTS_PER_TOKEN = 16
+# The rows from which --ane-dense-ffn runs a prefill chunk's dense FFN on the
+# Neural Engine (ops::AneFfn::kLeastWholeRows, kMaximumRows).
+MIN_ANE_DENSE_FFN_ROWS = 128
+MAX_ANE_DENSE_FFN_ROWS = 2048
 # The port both commands serve on unless --port names another, or for the
 # launcher SPLASH_PORT does.
 DEFAULT_PORT = 8000
@@ -397,6 +401,19 @@ def parse_mtp_keep_list(value):
     if not value.strip():
         raise argparse.ArgumentTypeError("must name a keep-list file")
     return Path(value).expanduser().absolute()
+
+
+def parse_ane_dense_ffn(value):
+    try:
+        rows = int(value)
+    except ValueError:
+        rows = 0
+    if not MIN_ANE_DENSE_FFN_ROWS <= rows <= MAX_ANE_DENSE_FFN_ROWS:
+        raise argparse.ArgumentTypeError(
+            f"must be rows from {MIN_ANE_DENSE_FFN_ROWS} to "
+            f"{MAX_ANE_DENSE_FFN_ROWS}"
+        )
+    return rows
 
 
 def parse_experts_per_token(value):
@@ -1341,6 +1358,32 @@ SERVE_OPTIONS = (
             "model's own count's softmax mass (default: raw)",
         ),
         engine=EngineArgument("--expert-weight-scale"),
+    ),
+    ServeOption(
+        "--ane-dense-ffn",
+        "requests",
+        dict(
+            type=parse_ane_dense_ffn,
+            default=None,
+            metavar="ROWS",
+            help="run a Gemma 4 target's dense FFN whole on the Neural "
+            "Engine, beside the experts on the GPU, in prefill chunks of "
+            f"ROWS or more ({MIN_ANE_DENSE_FFN_ROWS} to "
+            f"{MAX_ANE_DENSE_FFN_ROWS}); off by default",
+        ),
+        engine=EngineArgument("--ane-dense-ffn"),
+    ),
+    ServeOption(
+        "--ane-dense-ffn-precision",
+        "requests",
+        dict(
+            choices=("w8a8", "fp16"),
+            default="w8a8",
+            help="the values --ane-dense-ffn's Neural Engine FFN reads: "
+            "w8a8, int8 weights and activations; fp16, fp16 weights and "
+            "activations from the same planes (default: w8a8)",
+        ),
+        engine=EngineArgument("--ane-dense-ffn-precision"),
     ),
     ServeOption(
         "--allow-idle-sleep",

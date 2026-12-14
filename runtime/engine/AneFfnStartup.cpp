@@ -51,8 +51,9 @@ std::optional<std::pair<Kind, std::string>> notRunning(const AneFfnModel &model,
 }
 
 // The units of the least split `setting` lets `model` take: the given share's,
-// else one.
+// else one; a whole split's all.
 uint32_t leastUnits(const AneFfnModel &model, const AneFfnSetting &setting) {
+  if (setting.wholeRows) return model.units;
   return setting.given ? ane_ffn::nearestUnits(setting.given->share, model.units) : 1;
 }
 
@@ -252,6 +253,25 @@ AneFfnStart decide(const AneFfnModel &model, const AneFfnSetting &setting, Reque
     return start;
   };
 
+  // A whole split (--ane-dense-ffn): all of its units in one step from the
+  // rows given, set up and verified now.
+  if (setting.wholeRows) {
+    logLine("Setting up the Neural Engine dense FFN (--ane-dense-ffn ", setting.wholeRows, " rows, ",
+            setting.wholeFp16 ? "fp16" : "w8a8", ").");
+    const auto started = AwakeClock::now();
+    const ops::AneFfn::Shares shares{model.units, 0, true, setting.wholeFp16};
+    const ops::AneFfn::Rows rows{setting.wholeRows, 0};
+    AneFfnPrepared prepared;
+    bool refused = false;
+    if (const std::optional<std::string> reason =
+            failed(model, cancelled, [&] { prepared = model.prepare(shares, rows, false); }, refused))
+      return gpuAlone(Kind::Unavailable, *reason, contextWith(model.units), model.plannedBytes(model.units));
+    AneFfnStart start = planned(model.units, Kind::Split,
+                                splitReason(prepared, shares, rows, model.units, true, "",
+                                            "set up in " + secondsSince(started)));
+    start.split = std::move(prepared.split);
+    return start;
+  }
   // A given share takes commands of one step from the given rows and of two,
   // at the same share, from kTwoStepRows, as a calibrated split does: its
   // units, or those within the limit where the Neural Engine refuses them.

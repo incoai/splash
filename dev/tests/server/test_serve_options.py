@@ -196,6 +196,16 @@ OPTIONS = {
         {"1": 1, "4": 4, "16": 16},
         ("", "0", "17", "-1", "four"),
     ),
+    "--ane-dense-ffn": values(
+        "--ane-dense-ffn",
+        {"128": 128, "512": 512, "2048": 2048},
+        ("", "0", "127", "2049", "all"),
+    ),
+    "--ane-dense-ffn-precision": values(
+        "--ane-dense-ffn-precision",
+        {"w8a8": "w8a8", "fp16": "fp16"},
+        ("", "int8", "FP16"),
+    ),
     "--expert-weight-scale": values(
         "--expert-weight-scale",
         {"raw": "raw", "mass": "mass"},

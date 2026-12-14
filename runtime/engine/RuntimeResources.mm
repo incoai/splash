@@ -1152,7 +1152,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     }
     if (model::SparseRowStore *table = loaded.streamedTable())
       table->commit();
-    splitModel = aneFfnModel(*backend, loaded, operators, config.kvFormat, config.buildId, {config.cancelled, {}});
+    splitModel = aneFfnModel(*backend, loaded, operators, config.kvFormat, config.buildId, {config.cancelled, {}},
+                             config.aneFfn.wholeRows != 0, config.aneFfn.wholeFp16);
   };
 
   ready();
@@ -1689,20 +1690,25 @@ ActualMemoryReport RuntimeResources::actualMemoryReport(
 
 AneFfnModel aneFfnModel(metal::MetalBackend &backend, const model::LoadedModel &loaded,
                         const ops::ExecutionPlans &operators, kv::Format format, std::string_view buildId,
-                        AneFfnTiming timing) {
+                        AneFfnTiming timing, bool whole, bool fp16) {
   auto layers = std::make_shared<const std::vector<ops::SwiGluProjections>>(model::aneFfnLayers(loaded));
   AneFfnModel model;
   model.dense = !layers->empty();
   if (!model.dense) return model;
-  if (const char *reason = ops::AneFfn::unsupported(*layers)) {
+  const bool geluBeside = std::visit([](const auto &layout) { return layout.geluFfn && layout.parallelDenseFfn; },
+                                     loaded.descriptor.target);
+  if (const char *reason = whole != geluBeside ? (whole ? "--ane-dense-ffn runs a GELU dense FFN beside experts alone"
+                                                        : "a split's GPU part runs SiLU FFNs alone (--ane-dense-ffn "
+                                                          "runs this one whole)")
+                                               : ops::AneFfn::unsupported(*layers, whole)) {
     model.unsupported = reason;
     return model;
   }
   model.unavailable = [] { return ane::unavailable(); };
-  model.units = ops::AneFfn::units(*layers);
+  model.units = whole ? ops::AneFfn::wholeUnits(*layers) : ops::AneFfn::units(*layers);
   model.layers = static_cast<uint32_t>(layers->size());
-  model.plannedBytes = [layers](uint32_t aneUnits) {
-    return ops::AneFfn::plannedBytes(*layers, {aneUnits, aneUnits});
+  model.plannedBytes = [layers, whole, fp16 = whole && fp16](uint32_t aneUnits) {
+    return ops::AneFfn::plannedBytes(*layers, {aneUnits, whole ? 0 : aneUnits, whole, fp16});
   };
   const auto on = [&backend, &loaded, &operators, format, buffers = timing.buffers](const AneFfnTiming::Use &use) {
     if (buffers)
@@ -1743,6 +1749,10 @@ AneFfnModel aneFfnModel(metal::MetalBackend &backend, const model::LoadedModel &
     });
     return prepared;
   };
+  model.healthy = [&backend] { return backend.healthy(); };
+  // A whole split is not calibrated: nothing recalled or remembered (and
+  // calibrationKey takes a split by units alone).
+  if (whole) return model;
   const std::string key = ops::AneFfn::calibrationKey(*layers, linear) + " device " +
                           backend.capabilities().deviceName + " macos " +
                           [[NSProcessInfo processInfo] operatingSystemVersionString].UTF8String + " build " +
@@ -1754,7 +1764,6 @@ AneFfnModel aneFfnModel(metal::MetalBackend &backend, const model::LoadedModel &
   model.remember = [key](uint32_t maxAneUnits, const ops::ane_ffn::Calibration &calibration) {
     return ane::remember(key + std::to_string(maxAneUnits), calibration.text());
   };
-  model.healthy = [&backend] { return backend.healthy(); };
   return model;
 }
 
