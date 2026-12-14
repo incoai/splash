@@ -41,4 +41,4 @@ jobs:
       - name: Run source checks and full Python test suite
         run: |
           make -j"$(sysctl -n hw.ncpu)" check-source check-python \
-            PYTHON_TEST_JOBS=4 PYTHON_CANDIDATES="$(which python3)"
+            PYTHON_TEST_JOBS=2 PYTHON_CANDIDATES="$(which python3)"
