@@ -339,6 +339,10 @@ struct MoeCalibration final {
   // The rows from which a target's oQh experts run strips of 32 columns on
   // 32-row tiles (MoeConfig::trellisWide): the family's (KernelCalibration::of).
   uint32_t trellisWideRows = kNever;
+  // Whether a decode step runs its gate/up and down passes in one dispatch
+  // (MoeConfig::chainedPasses). Chaining helps Apple9-11; on Apple8 it took
+  // 21.0 ms a 40-layer cycle against 17.4 ms apart.
+  bool chaining = true;
 };
 
 // The DFlash2 draft's decode kernels: the threadgroups every four cores keep
@@ -1098,6 +1102,7 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
     moe.gridChainedRows = gpu == GpuClass::Apple11 ? kApple11GridChainedRows : kApple10GridChainedRows;
     if (gpu == GpuClass::Apple11) moe.trellisWideRows = kApple11TrellisWideRows;
   }
+  if (gpu == GpuClass::Apple8) moe.chaining = false;
   if (!apple9Rows)
     return {cores, lanes,
             gpu == GpuClass::Apple11            ? kApple11Projection

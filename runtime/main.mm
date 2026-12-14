@@ -257,10 +257,11 @@ bootstrapConfig(const engine::NativeArguments &arguments) {
   config.nativeLoop.engine.maxContext = arguments.maxContext;
   config.nativeLoop.engine.scheduling.decodeShare = arguments.decodeShare;
   config.nativeLoop.engine.scheduling.decodeGapMilliseconds = arguments.decodeGapMilliseconds;
-  // A lone prefill command keeps to three seconds: macOS aborts one that holds
+  // A lone prefill command keeps to six seconds: macOS aborts one that holds
   // the GPU past the display's window (ImpactingInteractivity) and the engine
-  // restarts; eight seconds aborted here, three has not.
-  config.nativeLoop.engine.scheduling.isolatedPrefillMilliseconds = 3000.0;
+  // restarts; eight seconds aborted here, six has not. Six let a 109K prefill
+  // keep its full 2,048-row chunks where three cut them, 193 s against 215 s.
+  config.nativeLoop.engine.scheduling.isolatedPrefillMilliseconds = 6000.0;
   config.nativeLoop.gpuSharePercent = arguments.gpuSharePercent;
   return config;
 }

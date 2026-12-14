@@ -794,7 +794,8 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
   // them (Qwen3.8-Flash-Next's 33 to 51, 10 routes a row of 512 experts) the
   // passes chained took 0.19-0.97 ms more a cycle at 48 rows on a 12-core M6 and
   // a 16-core M5 Pro, which then ran them; Apple9 is unmeasured there.
-  config.chainedPasses = chaining == MoeChaining::On && step == StepKind::Decode && rows <= kMaximumDecodeTileRows &&
+  config.chainedPasses = calibration.moe.chaining && chaining == MoeChaining::On && step == StepKind::Decode &&
+                         rows <= kMaximumDecodeTileRows &&
                          (config.expertTile == MoeExpertTile::M32 || rows <= uint32_t(MoeExpertTile::M32)) &&
                          shape.hiddenSize / GGUF_TILE_COLUMNS <= MOE_CHAINED_MAX_DOWN_COLUMNS;
   // A trellis block's passes (ops/MoE.cpp addTrellisExperts) gather every step, apart, on the tiles of whole 16-row
