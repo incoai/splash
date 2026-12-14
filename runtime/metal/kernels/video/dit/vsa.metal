@@ -21,6 +21,8 @@
 //                            dit_vsa_attention_dense with two chunks per threadgroup sharing each K / V block through
 //                            threadgroup memory (the M6's)
 //   dit_producer_vsa         out-projection input: O + out_c[tile(row)] (.) gate -> Hadamard + int8 (K = 7168)
+//   dit16_producer_vsa       the 16-bit family's (a step on the original bf16 weights): O + out_c[tile(row)] (.) gate
+//                            -> bf16 [M][7168], the out projection's bf16 input (no Hadamard, no int8)
 #include "metal/abi/video/LinearABI.h"
 #include "metal/abi/video/QkFixABI.h"
 #include "metal/abi/video/VsaABI.h"
@@ -847,4 +849,22 @@ kernel void dit_producer_vsa(device const bfloat *attn [[buffer(0)]], device con
     *(device uint2 *)(q + c) = uint2(q4pack(va[i], inv), q4pack(vb[i], inv));
   }
   if (tid == 0) S[row] = am / kQMax * kRs128;
+}
+
+// grid M threadgroups x 224 threads (dit16_producer_gated's): a thread holds 4 channels of each of 8 heads (head =
+// tid / 32 + 7 i). x = O + out_c[head][tile(row)] (.) gate, dit_producer_vsa's sum before its Hadamard, rounded to
+// bf16. Y may be attn (each element is read and written by the same thread).
+kernel void dit16_producer_vsa(device const bfloat *attn [[buffer(0)]], device const half *gate [[buffer(1)]],
+                               device const float *oc [[buffer(2)]], device const int *rowTile [[buffer(3)]],
+                               device bfloat *Y [[buffer(4)]], constant VsaParams &p [[buffer(7)]],
+                               uint row [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+  if (int(row) >= p.M) return;
+  const int tile = rowTile[row];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const int g = tid / 32 + 7 * i, c = g * 128 + 4 * (tid & 31);
+    const ulong at = ulong(row) * H3_DIT_INNER + c;
+    const float4 x = ld4(attn + at) + ld4(oc + (ulong(g) * p.Tp + tile) * 128 + 4 * (tid & 31)) * ld4(gate + at);
+    *(device vec<bfloat, 4> *)(Y + at) = vec<bfloat, 4>(x);
+  }
 }

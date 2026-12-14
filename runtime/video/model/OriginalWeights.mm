@@ -16,7 +16,7 @@ using splash::AwakeClock;
 using splash::millisecondsSince;
 
 constexpr int64_t D = H3_DIT_HIDDEN, C = H3_DIT_INNER, F = H3_DIT_FFN;
-constexpr int64_t kRows[OriginalStream::kTensors] = {3 * C, D, 2 * F, D};
+constexpr int64_t kRows[OriginalStream::kTensors] = {3 * C, D, 2 * F, D};  // qkv: 3 of its parts
 constexpr int64_t kColumns[OriginalStream::kTensors] = {D, C, D, F};
 constexpr const char *kNames[OriginalStream::kTensors] = {"qkv", "out", "fc1", "fc2"};
 // Slots of the ring: a bf16 block is 771 MB (2 x the int8 one); two keep the reader one block ahead of the GPU,
@@ -53,15 +53,18 @@ std::optional<OriginalRecipe> originalRecipe(const std::filesystem::path &ditDir
   return r;
 }
 
-OriginalStream::OriginalStream(metal::MetalBackend &backend, const OriginalRecipe &recipe, int32_t forwards)
+OriginalStream::OriginalStream(metal::MetalBackend &backend, const OriginalRecipe &recipe, int32_t forwards,
+                               int32_t qkvParts)
     : checkpoint_(recipe.folder), readers_(splash::model::kSsdReaders) {
+  if (qkvParts != 3 && qkvParts != 4) throw std::invalid_argument("original stream: qkv of 3 or 4 parts");
+  const auto rows = [qkvParts](int t) { return t == Qkv ? int64_t(qkvParts) * C : kRows[t]; };
   tensors_.resize(size_t(H3_DIT_BLOCKS) * kTensors);
   pieces_.resize(H3_DIT_BLOCKS);
   for (int b = 0; b < H3_DIT_BLOCKS; ++b)
     for (int t = 0; t < kTensors; ++t) {
       const std::string name = "blocks." + std::to_string(b) + ".orig." + kNames[t];
       PlanesTensor &p = tensors_[size_t(b) * kTensors + t];
-      p.weights = uint64_t(kRows[t]) * uint64_t(kColumns[t]);
+      p.weights = uint64_t(rows(t)) * uint64_t(kColumns[t]);
       p.l = &tensor(checkpoint_, name + ".l", "U8", {int64_t(p.weights)});
       p.c = &tensor(checkpoint_, name + ".c", "U8", {int64_t(p.weights / 2)});
       uint8_t exponents[15];
@@ -83,7 +86,7 @@ OriginalStream::OriginalStream(metal::MetalBackend &backend, const OriginalRecip
   slots_.resize(kSlots);
   for (Slot &slot : slots_)
     for (int t = 0; t < kTensors; ++t)
-      slot.tensor[t] = allocate(backend, uint64_t(kRows[t]) * uint64_t(kColumns[t]) * 2, "original stream slot");
+      slot.tensor[t] = allocate(backend, uint64_t(rows(t)) * uint64_t(kColumns[t]) * 2, "original stream slot");
   end_ = int64_t(H3_DIT_BLOCKS) * forwards;
   for (size_t i = 0; i < slots_.size() && int64_t(i) < end_; ++i) fill(slots_[i], int64_t(i));
 }

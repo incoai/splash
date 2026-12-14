@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <cmath>
 
+#include <stdexcept>
+
 namespace splash::video::ops {
 namespace {
 
@@ -167,6 +169,20 @@ void vsaQuantize(Encoder &e, const VsaTable &t, BufferView attention, BufferView
   e.bytes(p, 7);
   // dit_producer_gated's geometry: 16 K / 128 / G threads per row
   e.dispatch(size3(rows, 1, 1), size3(16 * (C / 128) / H3_PRODUCER_GROUPS_INNER, 1, 1));
+}
+
+void vsaCombine16(Encoder &e, const VsaTable &t, BufferView attention, BufferView gate, const VsaBuffers &v,
+                  int32_t rows, int32_t paddedRows, BufferView out) {
+  if (t.spec().dense) throw std::logic_error("vsaCombine16: a dense table has no gate term");
+  const VsaParams p = params(t, rows, paddedRows, 0);
+  e.pipeline("dit16_producer_vsa");
+  e.bind(attention, 0);
+  e.bind(gate, 1);
+  e.bind(v.outC, 2);
+  e.bind(t.rowTileBuffer(), 3);
+  e.bind(out, 4);
+  e.bytes(p, 7);
+  e.dispatch(size3(rows, 1, 1), size3(224, 1, 1));
 }
 
 } // namespace splash::video::ops

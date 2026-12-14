@@ -91,15 +91,17 @@ void Dit::encodeVsaBlock(int block, const BlockBinding &bind, Encoder &e) const 
                      ab ? lora(ab->fc2) : none);
 }
 
-// A dense FastH3 block (pika-6) on the original bf16 weights: norm1 -> bf16 q / k / v GEMM with the QKFIX epilogue
-// (split dims of the QKFIX blocks; none elsewhere, with zero QS / KS) -> the QKFIX dense attention -> out on the bf16
-// attention output (dense: no gate, as dit_producer_vsa's mode 2 reads O alone) -> norm2 -> fc1 + SwiGLU -> fc2 on
-// the bf16 h. The LoRA reads the unrotated A (Adapter::loadPlain). Slab use as the QKFIX dense block's: the bf16 x in
-// QkFixInput (LinearIn, dead once the GEMM read it), O in AttentionOutQkFix (LinearIn), h in Hidden (QkHidden, whose
-// fp16 Q / K the attention has read by then).
+// A FastH3 block on the original bf16 weights: norm1 -> bf16 q / k / v GEMM with the QKFIX epilogue (split dims of
+// the QKFIX blocks; none elsewhere, with zero QS / KS) -> the QKFIX attention -> out on the bf16 attention output ->
+// norm2 -> fc1 + SwiGLU -> fc2 on the bf16 h. The LoRA reads the unrotated A (Adapter::loadPlain). Slab use as the
+// QKFIX block's: the bf16 x in QkFixInput (LinearIn, dead once the GEMM read it), O in AttentionOutQkFix (LinearIn), h
+// in Hidden (QkHidden, whose fp16 Q / K the attention has read by then).
+// Dense (pika-6): no gate rows, coarse stage or selection; out reads O alone, as dit_producer_vsa's mode 2. Sparse
+// (fasth3-8): the GEMM's fourth part, the compression gate, to Gate as qkvGate writes it; the coarse stage on the fp16
+// Q / K / V as encodeVsaBlock's (with the exact split term of the QKFIX blocks only); the fine stage; then O +
+// out_c[tile] (.) gate in bf16 (dit16_producer_vsa, in place in O) is out's input.
 void Dit::encode16Block(int block, const model::OriginalStream::Slot &slot, Encoder &e) const {
-  if (!vsa_ || !vsa_->spec().dense)
-    throw std::logic_error("steps on the original weights run FastH3 dense blocks (pika-6) only");
+  if (!vsa_) throw std::logic_error("steps on the original weights run FastH3 blocks only");
   const model::DitBlockWeights &w = weights_->block(block);
   const bool qkfix = weights_->qkfixBlocks().count(block) != 0;
   const ops::VsaTable &t = *vsa_;
@@ -123,9 +125,16 @@ void Dit::encode16Block(int block, const model::OriginalStream::Slot &slot, Enco
   const device::Profile &pr = *profile_;
 
   ops::norm16(e, x, M, w.norm1, ada, AdaRow::Shift1, AdaRow::Scale1, tags, x16);
-  ops::qkv16(e, pr, x16, M, slot.tensor[model::OriginalStream::Qkv], 3, split, w.qNorm, w.kNorm, rope, targets, {}, 0,
-             ab ? lora(ab->qkv, &ab->qkvPlainAll) : none);
+  const bool dense = t.spec().dense;
+  const BufferView gate = dense ? BufferView() : plan_.view(Tensor::Gate);
+  ops::qkv16(e, pr, x16, M, slot.tensor[model::OriginalStream::Qkv], dense ? 3 : 4, split, w.qNorm, w.kNorm, rope,
+             targets, gate, dense ? 0 : C, ab ? lora(ab->qkv, &ab->qkvPlainAll) : none);
+  if (!dense) {
+    ops::vsaPool(e, t, attention, targets.qExact, targets.kExact, qkfix ? split : BufferView(), v);
+    ops::vsaRoute(e, t, attention, v);
+  }
   ops::vsaAttention(e, pr, t, attention, targets.qExact, targets.kExact, v, attentionOut);
+  if (!dense) ops::vsaCombine16(e, t, attentionOut, gate, v, M, layout_.paddedRows(), attentionOut);
   ops::gatedResidual16(e, pr, attentionOut, M, C, slot.tensor[model::OriginalStream::Out], x, tags, ada,
                        AdaRow::Gate1, ab ? lora(ab->out, &ab->outPlain) : none);
   ops::norm16(e, x, M, w.norm2, ada, AdaRow::Shift2, AdaRow::Scale2, tags, x16);

@@ -361,9 +361,8 @@ void Dit::encodeBlock(int block, const BlockBinding &bind, Encoder &e) const {
 }
 
 void Dit::startOriginal(const model::OriginalRecipe &recipe, int32_t forwards) {
-  if (!vsa_ || !vsa_->spec().dense)
-    throw std::invalid_argument(recipe.folder.string() + ": steps on the original weights run FastH3 dense blocks "
-                                "(pika-6) only");
+  if (!vsa_)
+    throw std::invalid_argument(recipe.folder.string() + ": steps on the original weights run FastH3 blocks only");
   if (adapter_) {
     // The 16-bit fc1 kernels read [gate | value] rows; a row whose fc1 LoRA reads runs (fc1LoraRun, the M6) holds the
     // adapter's fc1 B in the run order (Adapter::load).
@@ -382,7 +381,7 @@ void Dit::startOriginal(const model::OriginalRecipe &recipe, int32_t forwards) {
   zeroKs_ = allocate(backend_, exactBytes, "zero KS");
   std::memset(zeroQs_.contents(), 0, exactBytes);
   std::memset(zeroKs_.contents(), 0, exactBytes);
-  originalStream_ = std::make_unique<model::OriginalStream>(backend_, recipe, forwards);
+  originalStream_ = std::make_unique<model::OriginalStream>(backend_, recipe, forwards, vsa_->spec().dense ? 3 : 4);
   splash::logLine(std::format("H3 DiT original weights {} forwards={} stream_MB={:.0f} adapter_resident_MB={:.0f} "
                               "device_MB={:.0f}",
                               recipe.folder.string(), forwards, originalStream_->slotBytes() / 1048576.0,

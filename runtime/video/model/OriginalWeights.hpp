@@ -5,7 +5,8 @@
 //   recipe.json                 {"format": "h3-orig12-recipe-v1", "original_steps": [0, ...],
 //                                "adapter_source": "<the vendor's LoRA file, F32>" (optional),
 //                                "text_encoder": "<a folder of the model root, beside encoder/>" (optional)}
-//   orig12-blockNN.safetensors  per block, the four linears of the int8 path (qkv [q | k | v], out, fc1 [gate |
+//   orig12-blockNN.safetensors  per block, the four linears of the int8 path (qkv [q | k | v], with a sparse VSA
+//                                DiT [q | k | v | compression gate], each part head-major; out, fc1 [gate |
 //                                value], fc2), unrotated and unquantized, in the lossless 12-bit form of
 //                                video/model/Bf16Planes.hpp: tensors blocks.N.orig.<t>.{e, l, c, pi, pe}
 // Without that folder nothing changes: no step runs on the original weights.
@@ -60,8 +61,8 @@ public:
   };
 
   // Opens the folder's 50 block files and starts reading the first blocks of `forwards` forwards on the original
-  // weights.
-  OriginalStream(metal::MetalBackend &backend, const OriginalRecipe &recipe, int32_t forwards);
+  // weights. qkvParts: 3, or 4 with the compression gate's rows (a sparse VSA DiT).
+  OriginalStream(metal::MetalBackend &backend, const OriginalRecipe &recipe, int32_t forwards, int32_t qkvParts);
   ~OriginalStream();
   OriginalStream(const OriginalStream &) = delete;
   OriginalStream &operator=(const OriginalStream &) = delete;

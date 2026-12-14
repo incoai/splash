@@ -41,5 +41,9 @@ void vsaAttention(Encoder &e, const device::Profile &profile, const VsaTable &t,
 // O + out_c[tile(row)] (.) gate -> Hadamard -> int8, K = 7168 (the out-projection input); dense: O alone.
 void vsaQuantize(Encoder &e, const VsaTable &t, BufferView attention, BufferView gate, const VsaBuffers &v,
                  int32_t rows, int32_t paddedRows, BufferView signs, ProducerOut out);
+// The 16-bit family's (a step on the original bf16 weights; sparse tables only): O + out_c[tile(row)] (.) gate ->
+// bf16 [rows][7168] to `out`, which may be `attention`.
+void vsaCombine16(Encoder &e, const VsaTable &t, BufferView attention, BufferView gate, const VsaBuffers &v,
+                  int32_t rows, int32_t paddedRows, BufferView out);
 
 } // namespace splash::video::ops
