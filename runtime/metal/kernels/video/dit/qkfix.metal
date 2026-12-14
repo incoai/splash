@@ -199,9 +199,10 @@ kernel void dit_qkfix_qkv(device E *A [[buffer(0)]], device E *W [[buffer(1)]], 
       device half *, device half *, device half *, device float *, device float *, device const int *,            \
       constant QkFixQkvParams &, device half *, device half *, uint2, uint2, ushort, ushort
 template [[host_name("dit_qkfix_qkv")]] [[kernel]] void dit_qkfix_qkv<half, false, H3_QKFIX_TM, 128, 4>(QKFIX_QKV_ARGS(half));
-template [[host_name("dit16_qkv")]] [[kernel]] void dit_qkfix_qkv<bfloat, true, H3_QKFIX_TM, 128, 4>(QKFIX_QKV_ARGS(bfloat));
+// The bf16 instances run 64-row tiles (the M5's rate at 32 x 128 x 4 is under half of 64 x 128 x 4's for this shape).
+template [[host_name("dit16_qkv")]] [[kernel]] void dit_qkfix_qkv<bfloat, true, H3_QKV16_TM, 128, 4>(QKFIX_QKV_ARGS(bfloat));
 // The image DiT's instance at 64 tile rows (metal/abi/video/ImageDitABI.h), dispatched only by the image DiT when
-// its profile row names it; the instance above keeps H3_QKFIX_TM.
+// its profile row names it; dit_qkfix_qkv keeps H3_QKFIX_TM.
 template [[host_name("image_dit_qkfix_qkv_tm64")]] [[kernel]] void
 dit_qkfix_qkv<half, false, H3_IMAGE_QKFIX_TM, 128, 4>(QKFIX_QKV_ARGS(half));
 
@@ -249,7 +250,7 @@ kernel void dit_qkfix_qkv_lora(device E *A [[buffer(0)]], device E *W [[buffer(1
 template [[host_name("dit_qkfix_qkv_lora")]] [[kernel]] void
 dit_qkfix_qkv_lora<half, false, H3_QKFIX_TM, 128, 4>(QKFIX_QKV_LORA_ARGS(half));
 template [[host_name("dit16_qkv_lora")]] [[kernel]] void
-dit_qkfix_qkv_lora<bfloat, true, H3_QKFIX_TM, 128, 4>(QKFIX_QKV_LORA_ARGS(bfloat));
+dit_qkfix_qkv_lora<bfloat, true, H3_QKV16_TM, 128, 4>(QKFIX_QKV_LORA_ARGS(bfloat));
 
 // ---------------------------------------------------------------------------------------------------- attention
 // grid: nitems * hb threadgroups (head-major), 128 threads; Q / K fp16 [H][Spad][128], QS / KS fp32 [H][Spad][4].

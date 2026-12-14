@@ -166,7 +166,7 @@ inline constexpr Profile kM5{
     .qkfixQkv = "dit_qkfix_qkv",
     .qkfixQkvLora = "dit_qkfix_qkv_lora",
     .linear16Tile = {H3_LINEAR_TM, H3_LINEAR_TN, H3_LINEAR_NSG},
-    .qkv16TileRows = H3_QKFIX_TM,
+    .qkv16TileRows = H3_QKV16_TM,
     .qkv16 = "dit16_qkv",
     .qkv16Lora = "dit16_qkv_lora",
     .residual16 = "dit16_gated_residual",

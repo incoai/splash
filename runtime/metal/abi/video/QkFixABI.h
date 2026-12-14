@@ -5,6 +5,7 @@
 #include "metal/abi/video/AttentionABI.h"
 
 #define H3_QKFIX_TM 32       // fp16 QKV GEMM tile rows (x 128 columns, 4 simdgroups)
+#define H3_QKV16_TM 64       // the 16-bit family's bf16 QKV GEMM tile rows (x 128 columns, 4 simdgroups)
 #define H3_QKFIX_SPLIT 4     // post-RoPE dimensions per head kept in fp32 (int32 [4], -1 = unused)
 
 // dit_qkfix_producer: RMSNorm + adaLN modulate -> fp16 x [M][5376]
