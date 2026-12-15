@@ -17,7 +17,12 @@ from . import protocol as wire
 from . import request_fields
 from .backend import Job, ReasoningRequest
 from .chat_format import REASONING_EFFORTS, named_effort
-from .chat_messages import image_urls, normalize_messages, template_messages
+from .chat_messages import (
+    image_soft_tokens,
+    image_urls,
+    normalize_messages,
+    template_messages,
+)
 from .chat_templates import (
     LATER_SYSTEM_UNSUPPORTED,
     NO_REASONING,
@@ -209,6 +214,7 @@ class Frontend:
         response_store,
         max_image_pixels=image_input.MAX_PIXELS,
         image_format=image_input.QWEN_IMAGES,
+        image_soft_tokens=image_input.GEMMA4_SOFT_TOKENS,
         served_model_names=(),
         announce_served_name=False,
         reasoning_effort=None,
@@ -287,7 +293,10 @@ class Frontend:
         self.request_timeout = request_timeout
         self.constraint_factory = constraint_factory
         self.max_image_pixels = max_image_pixels
-        # The served family's: how its tower takes an image.
+        # The served family's: how its tower takes an image, and the token
+        # budget of an image whose request names none, where it takes one.
+        self.image_format = image_format
+        self.image_soft_tokens = image_soft_tokens
         self.images = image_input.ImageCache(image_format.prepare)
         self.ids = count(1)
         self.preparation_capacity = preparation_capacity
@@ -397,15 +406,16 @@ class Frontend:
         urls = image_urls(messages)
         if len(urls) > wire.MAX_IMAGE_SPANS:
             raise ImageCountError()
+        budgets = self._image_budgets(messages)
         described = []
         tokens = 0
-        for url in urls:
+        for url, budget in zip(urls, budgets):
             # An image can take a few hundred milliseconds to decode; an
             # expired request starts no more of them.
             remaining_request_time(deadline)
             try:
                 image = self.images.describe(
-                    image_input.decode_data_url(url), self.max_image_pixels
+                    image_input.decode_data_url(url), self.max_image_pixels, budget
                 )
             except image_input.ImageError as error:
                 raise APIError(400, str(error)) from error
@@ -417,20 +427,53 @@ class Frontend:
             described.append(image)
         return described
 
-    def _image_pixels(self, urls, index):
+    def _image_budgets(self, messages):
+        """Each image's token budget (image_soft_tokens), for a tower that
+        takes one (ImageFormat.soft_tokens): its request's, else the
+        server's; 0 for every image of a tower that takes none, whose
+        request's detail changes nothing."""
+        choices = self.image_format.soft_tokens
+        budgets = []
+        for requested in image_soft_tokens(messages):
+            if not choices:
+                budgets.append(0)
+                continue
+            budget = requested or self.image_soft_tokens
+            if budget not in choices:
+                raise APIError(
+                    400,
+                    "image max_soft_tokens must be one of "
+                    + ", ".join(map(str, choices)),
+                )
+            budgets.append(budget)
+        return budgets
+
+    def _image_pixels(self, urls, budgets, index):
         """The pixels of a request's image `index`, whose data URL urls
-        holds, which the engine asked for (runtime.PixelProvider): from the
-        image cache, which decodes again only an image it let go of."""
+        holds and its budget budgets (_image_budgets), which the engine
+        asked for (runtime.PixelProvider): from the image cache, which
+        decodes again only an image it let go of."""
         try:
             payload = image_input.decode_data_url(urls[index])
-            return self.images.prepare(payload, self.max_image_pixels).pixels
+            return self.images.prepare(
+                payload, self.max_image_pixels, soft_tokens=budgets[index]
+            ).pixels
         except image_input.ImageError as error:
             raise APIError(400, str(error)) from error
 
-    @staticmethod
-    def _image_token_count(prompt_tokens, prepared):
+    def _image_brackets(self):
+        """The tokens before and after each image's run (ChatFormat.image_open
+        and image_close), none where the template writes its own."""
+        convert = self.tokenizer.convert_tokens_to_ids
+        open_, close = self.chat_format.image_open, self.chat_format.image_close
+        return [convert(open_)] if open_ else [], [convert(close)] if close else []
+
+    def _image_token_count(self, prompt_tokens, prepared):
         """The prompt's length once each image's placeholder is widened."""
-        return len(prompt_tokens) + sum(image.tokens - 1 for image in prepared)
+        brackets = sum(map(len, self._image_brackets()))
+        return len(prompt_tokens) + sum(
+            image.tokens - 1 + brackets for image in prepared
+        )
 
     def _expand_image_pads(self, prompt_tokens, prepared, positions):
         """Widens the template's single placeholder per image to the image's
@@ -440,8 +483,10 @@ class Frontend:
             raise ContextLengthError(token_count, self.max_context - 1)
         expanded, spans, cursor = [], [], 0
         pad_id = self.tokenizer.convert_tokens_to_ids(self.chat_format.image_pad)
+        opening, closing = self._image_brackets()
         for position, image in zip(positions, prepared):
             expanded.extend(prompt_tokens[cursor:position])
+            expanded.extend(opening)
             spans.append(
                 wire.ImageSpan(
                     len(expanded),
@@ -453,9 +498,11 @@ class Frontend:
                     content_height=image.content_height,
                     content_width=image.content_width,
                     patch=image.patch,
+                    merge=image.merge,
                 )
             )
             expanded.extend([pad_id] * image.tokens)
+            expanded.extend(closing)
             cursor = position + 1
         expanded.extend(prompt_tokens[cursor:])
         return expanded, tuple(spans)
@@ -1092,7 +1139,11 @@ class Frontend:
             # frame in reference cycles until the cycle collector runs, and
             # what gives the pixels holds their charged sources.
             pixel_provider=(
-                partial(self._image_pixels, rendered.image_urls)
+                partial(
+                    self._image_pixels,
+                    rendered.image_urls,
+                    [image.soft_tokens for image in rendered.images],
+                )
                 if image_spans
                 else None
             ),

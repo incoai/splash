@@ -362,6 +362,11 @@ OPTIONS = {
         {str(images.MIN_PIXELS): images.MIN_PIXELS, "1048576": 1048576},
         (str(images.MIN_PIXELS - 1), str(images.MAX_PIXELS + 1), "-1", "many"),
     ),
+    "--image-soft-tokens": values(
+        "--image-soft-tokens",
+        {"70": 70, "1120": 1120},
+        ("0", "280.0", "300", "2240", "many"),
+    ),
     "--request-timeout": values(
         "--request-timeout",
         {"3600": 3600.0, "0.5": 0.5, "90s": 90.0, "30M": 1800.0, "1.5h": 5400.0},

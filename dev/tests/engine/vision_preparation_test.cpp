@@ -67,10 +67,13 @@ int main(int argc, char **argv) {
     }
     if (argc != 4)
       throw std::runtime_error(
-          "usage: vision-preparation [inkling-]safetensors|[inkling-]gguf DIRECTORY EXPECTED | padding DIRECTORY");
+          "usage: vision-preparation [inkling-|gemma4-]safetensors|[inkling-]gguf DIRECTORY EXPECTED | padding "
+          "DIRECTORY");
     std::string_view format = argv[1];
     const bool inkling = format.starts_with("inkling-");
     if (inkling) format.remove_prefix(std::string_view("inkling-").size());
+    const bool gemma4 = format.starts_with("gemma4-");
+    if (gemma4) format.remove_prefix(std::string_view("gemma4-").size());
     if (format != "safetensors" && format != "gguf")
       throw std::runtime_error("invalid vision-preparation arguments");
     const auto source = format == "safetensors" ? model::VisionSource::Safetensors
@@ -105,6 +108,24 @@ int main(int argc, char **argv) {
                 .positionGridSide = 2,
                 .patchSize = 2,
                 .spatialMerge = 2};
+    // Gemma 4's tower of width 64, so its projector's rows are whole MLX
+    // groups of 64: 2x2 patches of 12 values, pooled 3x3 into one row of 64,
+    // projected into 16.
+    if (gemma4)
+      layout = {.tower = ops::VisionTower::Gemma4,
+                .depth = 2,
+                .hiddenSize = 64,
+                .patchDimension = 12,
+                .paddedPatchDimension = 12,
+                .intermediateSize = 96,
+                .paddedIntermediateSize = 128,
+                .mergedHiddenSize = 64,
+                .outputHiddenSize = 16,
+                .heads = 2,
+                .headDimension = 32,
+                .positionGridSide = 4,
+                .patchSize = 2,
+                .spatialMerge = 3};
     // The installer's check of the tower's headers, before any download,
     // binds it as a start does: it refuses the same names, types and shapes,
     // in the same words, and plans the same image of what only its values

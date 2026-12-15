@@ -27,7 +27,7 @@ if __name__ == "__main__" and not __package__:
 
 from server import serve_options
 from server.chat_format import FLINT, GEMMA4, INKLING2, QWEN, ChatFormat
-from server.images import INKLING_IMAGES, QWEN_IMAGES, ImageFormat
+from server.images import GEMMA4_IMAGES, INKLING_IMAGES, QWEN_IMAGES, ImageFormat
 
 from . import models
 
@@ -219,7 +219,8 @@ FAMILIES = (
         text_fallback=True,
     ),
     # Gemma 4 26B-A4B (runtime/model/Gemma4.hpp), from its GGUF or an MLX
-    # conversion, text only.
+    # conversion. Its vision tower is an MLX conversion's (vision_tower.* and
+    # embed_vision.*); no GGUF projector is loaded, so a GGUF serves text.
     # No DFlash2 draft is released for it: its models run in plain steps
     # without one (draft_optional), or take one with --draft-model
     # (prepare_local_model draft=).
@@ -228,7 +229,9 @@ FAMILIES = (
         None,
         GEMMA4,
         GEMMA4_SAMPLING,
-        vision=False,
+        image_format=GEMMA4_IMAGES,
+        projectors=(),
+        text_fallback=True,
         draft_optional=True,
     ),
 )

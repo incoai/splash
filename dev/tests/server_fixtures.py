@@ -1013,6 +1013,7 @@ def main_args(**overrides):
             "loop_adapter": None,
             "verify_rows": "auto",
             "max_image_pixels": images.MAX_PIXELS,
+            "image_soft_tokens": images.GEMMA4_SOFT_TOKENS,
             "request_timeout": None,
             "shutdown_timeout": serve_options.DEFAULT_SHUTDOWN_TIMEOUT,
             "queue_size": 1,

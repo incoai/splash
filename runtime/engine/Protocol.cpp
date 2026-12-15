@@ -347,7 +347,7 @@ std::optional<ProtocolIssue> validateRequest(const RequestFrame &request,
                    "image span count exceeds its limit");
   }
   if (auto error = imageSpansValidationError(request.imageSpans, request.promptTokens.size(), 0,
-                                             limits.imagePatchPixels)) {
+                                             limits.imagePatchPixels, limits.imageMerge)) {
     return invalid(IssueCode::InvalidCount, std::string(*error));
   }
   if (request.generationPromptTokens >= request.promptTokens.size()) {
@@ -1130,7 +1130,7 @@ std::optional<ProtocolIssue> validateLimits(const ProtocolLimits &limits) {
   }
   if (!limits.maxPromptTokens || !limits.maxLogicalOutputTokens ||
       !limits.maxTokenBatch || !limits.maxSimulationTokens ||
-      !limits.maxMaskWords || !limits.maxImageSpans || !limits.imagePatchPixels) {
+      !limits.maxMaskWords || !limits.maxImageSpans || !limits.imagePatchPixels || !limits.imageMerge) {
     return makeIssue(FailureClass::ProtocolFatal, IssueCode::LimitExceeded, 0,
                      "all configured token, mask, and image limits must be "
                      "non-zero");

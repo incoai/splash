@@ -119,6 +119,7 @@ struct ProtocolLimits {
   uint32_t maxMaskWords = 1U << 20;
   uint32_t maxImageSpans = 1024; // server/protocol.py's MAX_IMAGE_SPANS; checked, sizes nothing
   uint32_t imagePatchPixels = ops::kImagePatchPixels; // the side of a grid's patch (ImageSpan)
+  uint32_t imageMerge = 2; // the side in patches of one image token's unit
 };
 
 [[nodiscard]] std::optional<ProtocolIssue>

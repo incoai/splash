@@ -1086,7 +1086,25 @@ def _validate_processor(config, family):
     it. Inkling's processor (transformers' Inkling2ImageProcessor) states a
     token's side instead, its patches' merged 2x2, and a value it leaves out
     is its class's default, which a checkpoint without one keeps throughout
-    (ImageFormat.defaulted)."""
+    (ImageFormat.defaulted). Gemma 4's processor (Gemma4ImageProcessor)
+    resizes bicubic to whole 3x3 pooling windows of 16-pixel patches within
+    its max_soft_tokens, one of the budgets Splash takes per request, and
+    rescales by 1/255 without normalizing: its tower normalizes."""
+    if family.image_format.name == "gemma4":
+        expected = {
+            "patch_size": family.image_format.patch,
+            "pooling_kernel_size": 3,
+            "rescale_factor": 1 / 255,
+            "do_rescale": True,
+            "do_normalize": False,
+            "do_convert_rgb": True,
+            "resample": 3,
+        }
+        if any(config.get(key, value) != value for key, value in expected.items()) or (
+            config.get("max_soft_tokens", 280) not in family.image_format.soft_tokens
+        ):
+            raise models.ModelError("unsupported vision preprocessing configuration")
+        return
     if family.image_format.name == "inkling":
         # Its class's values, and a GGUF projector's patch and merge (as
         # gguf.processor_config states them); a value left out is the
