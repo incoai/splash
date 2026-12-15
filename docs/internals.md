@@ -4057,7 +4057,12 @@ on the tier, and each request's commitment checks the room
 
 The volume sizes the tier only once its files are open, before a persistent
 tier takes anything back, and again at every control pass and whenever a write
-finds the volume full. `DiskSpace` reads it through
+finds the volume full. From the second measure on a thread of the tier's own
+reads the volume, so that the loop keeps answering status while a volume does
+not answer: a measure waits 100 ms for it (`supervision::kDiskMeasureWait`),
+then leaves the limits as they are, and a later measure sets them from the
+answer. A network share held these calls for over 2 s while the tier's readers
+were busy on it. `DiskSpace` reads it through
 `RuntimeResourcesConfig::diskVolume`, the probe the automatic quota reads
 volumes with before the files open, for the folder they opened in, a
 persistent tier's root, else the temporary files' directory, its links

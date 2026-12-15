@@ -2,7 +2,9 @@
 // they behave as space comes and goes, the automatic tier's start, a measure
 // of real files, and the other caches in a persistent cache's root.
 
+#include "AwakeClock.hpp"
 #include "Checked.hpp"
+#include "Supervision.hpp"
 #include "TestChecks.hpp"
 #include "TestFiles.hpp"
 #include "engine/CacheDirectory.hpp"
@@ -14,15 +16,18 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace splash;
@@ -455,6 +460,87 @@ void testCachesTakenBackCountAgain() {
           "a cache someone took back and let go did not count again, or the root kept more than its limit");
 }
 
+// A volume that stops answering, as a network share does while its link or
+// its server is busy: its read returns only once the test lets it go.
+class StalledVolume final {
+public:
+  [[nodiscard]] std::function<std::optional<DiskVolume>()> reader() const {
+    return [state = state_] {
+      std::unique_lock lock(state->mutex);
+      state->changed.wait(lock, [&] { return !state->stalled; });
+      return std::optional(state->volume);
+    };
+  }
+  void stall(const DiskVolume &volume) const {
+    const std::lock_guard lock(state_->mutex);
+    state_->volume = volume;
+    state_->stalled = true;
+  }
+  void answer() const {
+    {
+      const std::lock_guard lock(state_->mutex);
+      state_->stalled = false;
+    }
+    state_->changed.notify_all();
+  }
+
+private:
+  struct State final {
+    std::mutex mutex;
+    std::condition_variable changed;
+    DiskVolume volume = localVolume(100 * kGiB);
+    bool stalled = false;
+  };
+  std::shared_ptr<State> state_ = std::make_shared<State>();
+};
+
+// The engine's loop measures the volume at every control pass and answers
+// the server's status requests between passes, so a measure returns while
+// the volume does not answer, with the limits it had, and a later one sets
+// them from the answer.
+void testAStalledVolumeDoesNotHoldTheMeasure() {
+  using namespace std::chrono;
+  auto budget = std::make_shared<model::DiskBudget>(kQuota);
+  auto file = std::make_shared<model::SlotFile>(kHostPageBytes, budget);
+  const StalledVolume volume;
+  DiskSpace space(budget, kAutomatic, {file}, volume.reader());
+  const uint64_t before = budget->limitBytes();
+  require(before == diskLimitBytes(kQuota, 100 * kGiB, space.heldBytes(), diskFloorBytes(1000 * kGiB)),
+          "the tier did not start with the limit of the volume it read");
+
+  // The volume fills and stops answering. It answers again after six waits
+  // of a measure, whoever waits for it, so that a measure that holds the
+  // loop fails its bound here instead of hanging the suite.
+  volume.stall(localVolume(kGiB));
+  const milliseconds wait = supervision::kDiskMeasureWait;
+  std::thread answers([&] {
+    std::this_thread::sleep_for(6 * wait);
+    volume.answer();
+  });
+  const auto started = AwakeClock::now();
+  space.measure();
+  const double held = millisecondsSince(started);
+  space.measure();
+  const double heldTwice = millisecondsSince(started);
+  const uint64_t meanwhile = budget->limitBytes();
+  answers.join();
+  require(held < 3.0 * static_cast<double>(wait.count()),
+          "a measure held the engine's loop while the volume did not answer");
+  require(heldTwice < 3.0 * static_cast<double>(wait.count()),
+          "a measure waited again for a read of the volume already under way");
+  require(meanwhile == before, "a measure set a limit from a volume that had not answered");
+
+  // The answer lands on the tier's reader; the measure after it sets the
+  // limit of the full volume.
+  const auto deadline = AwakeClock::now() + seconds(10);
+  while (budget->limitBytes() && AwakeClock::now() < deadline) {
+    std::this_thread::sleep_for(milliseconds(1));
+    space.measure();
+  }
+  require(!budget->limitBytes() && space.volume() && space.volume()->availableBytes == kGiB,
+          "the volume's answer never set the limit");
+}
+
 } // namespace
 
 int main() {
@@ -472,6 +558,7 @@ int main() {
     testOtherCachesGoAsTheTierGrows();
     testCachesLeftLaterCount();
     testCachesTakenBackCountAgain();
+    testAStalledVolumeDoesNotHoldTheMeasure();
     std::cout << "Disk space tests passed\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';

@@ -1,7 +1,7 @@
 #include "engine/DiskSpace.hpp"
 
 #include "StderrLine.hpp"
-#include "engine/CacheDirectory.hpp"
+#include "Supervision.hpp"
 
 #include <fcntl.h>
 #include <sys/mount.h>
@@ -98,19 +98,38 @@ DiskSpace::DiskSpace(std::shared_ptr<model::DiskBudget> budget, bool automatic,
       readVolume_(std::move(readVolume)), cacheRoot_(std::move(cacheRoot)) {
   if (!budget_ || files_.empty() || !readVolume_)
     throw std::invalid_argument("a disk tier's space needs its budget, a file and its volume's reader");
-  measure();
+  // The first measure waits for the volume: the tier takes nothing before.
+  const bool full = budget_->takeFullReport();
+  apply(read(), full);
+}
+
+DiskSpace::Reading DiskSpace::read() const {
+  Reading reading{.volume = readVolume_()};
+  for (const std::shared_ptr<model::SlotFile> &file : files_)
+    reading.ownBytes += file->allocatedBytes();
+  // The root's other caches as they are now: one its server left since the
+  // last measure counts, and one someone removed or took since does not.
+  if (!cacheRoot_.empty())
+    reading.others = CacheDirectory::idle(cacheRoot_);
+  return reading;
 }
 
 void DiskSpace::measure() {
-  const bool full = budget_->takeFullReport();
-  volume_ = readVolume_();
-  uint64_t own = 0;
-  for (const std::shared_ptr<model::SlotFile> &file : files_)
-    own += file->allocatedBytes();
-  // The root's other caches as they are now: one its server left since the
-  // last measure counts, and one someone removed or took since does not.
-  const std::vector<CacheDirectory::Idle> others =
-      cacheRoot_.empty() ? std::vector<CacheDirectory::Idle>{} : CacheDirectory::idle(cacheRoot_);
+  // A write's report of a full volume goes with the read asked for after it.
+  const bool asks = reader_.idle();
+  if (asks) {
+    fullAsked_ = budget_->takeFullReport();
+    reader_.ask([this] { return read(); });
+  }
+  const supervision::milliseconds wait = asks ? supervision::kDiskMeasureWait : supervision::milliseconds{};
+  if (const std::optional<Reading> reading = reader_.take(wait))
+    apply(*reading, std::exchange(fullAsked_, false));
+}
+
+void DiskSpace::apply(const Reading &reading, bool full) {
+  volume_ = reading.volume;
+  const uint64_t own = reading.ownBytes;
+  const std::vector<CacheDirectory::Idle> &others = reading.others;
   othersBytes_ = 0;
   for (const CacheDirectory::Idle &cache : others)
     othersBytes_ += cache.bytes;

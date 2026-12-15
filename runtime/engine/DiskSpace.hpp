@@ -1,5 +1,7 @@
 #pragma once
 
+#include "BackgroundRead.hpp"
+#include "engine/CacheDirectory.hpp"
 #include "model/SlotFile.hpp"
 
 #include <cstdint>
@@ -87,7 +89,10 @@ automaticDiskRefusal(const std::optional<DiskVolume> &volume, uint64_t heldBytes
 // files live on, adds the blocks the tier's files hold, and sets the
 // budget's active limit (diskActiveLimitBytes) and limit, the active one for
 // a size and a quarter of the room for the automatic quota (diskLimitBytes);
-// off a local volume the quota is both. In a persistent cache's root one
+// off a local volume the quota is both. After the first, a thread of the
+// tier's own reads the volume (BackgroundRead): a measure waits for it at most
+// supervision::kDiskMeasureWait, then leaves the limits as they are, and a
+// later measure sets them from what it read. In a persistent cache's root one
 // limit bounds every namespace together, and the tier may use all of it: the
 // others nobody holds as it measures count among what the tier holds, and
 // while the root holds more than its limit they go, oldest first, before the
@@ -116,7 +121,8 @@ public:
   DiskSpace(const DiskSpace &) = delete;
   DiskSpace &operator=(const DiskSpace &) = delete;
 
-  // Reads the volume and sets the limit from it. Engine thread.
+  // Has the volume read and sets the limit from what a read returned, this
+  // one or an earlier one; none by then leaves the limit. Engine thread.
   void measure();
   // As of the last measure: the volume, empty when it could not be measured;
   // what the tier's files and the other namespaces held then; and what the
@@ -130,6 +136,17 @@ public:
   [[nodiscard]] bool automatic() const noexcept { return automatic_; }
 
 private:
+  // What a measure reads: the volume, the blocks the tier's files hold, and
+  // the root's other namespaces nobody holds.
+  struct Reading final {
+    std::optional<DiskVolume> volume;
+    uint64_t ownBytes = 0;
+    std::vector<CacheDirectory::Idle> others;
+  };
+  [[nodiscard]] Reading read() const;
+  // `full`: a write found the volume full before `reading` was asked for.
+  void apply(const Reading &reading, bool full);
+
   std::shared_ptr<model::DiskBudget> budget_;
   bool automatic_;
   std::vector<std::shared_ptr<model::SlotFile>> files_;
@@ -144,6 +161,8 @@ private:
   // none until one did.
   static constexpr uint64_t kNoCap = std::numeric_limits<uint64_t>::max();
   uint64_t heldCapBytes_ = kNoCap;
+  bool fullAsked_ = false;
+  BackgroundRead<Reading> reader_;
 };
 
 } // namespace splash::engine
