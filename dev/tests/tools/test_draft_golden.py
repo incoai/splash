@@ -100,6 +100,7 @@ class MainTests(unittest.TestCase):
             "selector_margin": np.full((1, self.P), 2.0, np.float32),
             "proposals": proposals[None],
         }
+        tensors["af4g64.proposals"] = tensors["proposals"]
         write_safetensors(directory / "prompt.safetensors", tensors)
         return {
             "candidates": ids.ravel().tolist(),
@@ -107,7 +108,9 @@ class MainTests(unittest.TestCase):
             "edges": [0.0] * (self.P * self.C * self.C),
         }
 
-    def run_main(self, lattice: dict, *, prompts=("prompt",)) -> tuple[int, str]:
+    def run_main(
+        self, lattice: dict, *, prompts=("prompt",), golden_set=""
+    ) -> tuple[int, str]:
         directory = Path(tempfile.mkdtemp())
         root, golden, work = (
             directory / "root",
@@ -161,7 +164,7 @@ class MainTests(unittest.TestCase):
             str(golden),
             str(work),
             "--set",
-            "",
+            golden_set,
             "--teacher-logits",
             str(teacher),
         ]
@@ -169,6 +172,17 @@ class MainTests(unittest.TestCase):
         with mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(output):
             status = draft_golden.main()
         return status, output.getvalue()
+
+    def test_only_a_present_named_set_can_be_graded(self):
+        status, output = self.run_main({}, golden_set="af4g46")
+        self.assertEqual(status, 1, output)
+        self.assertIn("af4g46", output)
+
+        status, output = self.run_main(
+            {}, prompts=("short", "prompt"), golden_set="af4g64"
+        )
+        self.assertEqual(status, 0, output)
+        self.assertIn("prompt block 0", output)
 
     def test_an_empty_manifest_has_no_blocks_to_grade(self):
         status, output = self.run_main({}, prompts=())

@@ -206,8 +206,12 @@ def main() -> int:
             for key, value in golden.items()
             if key.startswith(prefix)
         }
+        anchors = golden["block_anchor_position"].tolist()
+        if anchors and prefix and not ref:
+            print(f"FAIL {name}: no reference tensors for set {args.set!r}")
+            return 1
         ref = {**golden, **ref} if prefix else golden
-        for block, anchor in enumerate(golden["block_anchor_position"].tolist()):
+        for block, anchor in enumerate(anchors):
             blocks += 1
             rows_file = args.work / f"{name}-{anchor}.rows.f32"
             golden["captures"][:anchor].astype("<f4").tofile(rows_file)
