@@ -2879,7 +2879,8 @@ void checkPleTableFormats(const std::filesystem::path &directory) {
 // as their F32 1 + w, the convolution and time bias as the bf16 values they
 // equal, the router, gate and indexer as F32 rows and the token table as
 // stored.
-void checkQwen4Transformers(const std::filesystem::path &directory, uint32_t tableWidth, bool float16 = false) {
+void checkQwen4Transformers(const std::filesystem::path &directory, uint32_t tableWidth, bool float16 = false,
+                            bool mlxPleTaps = false) {
   model::QwenTargetDimensions g = qwen4TransformersGeometry();
   g.pleHeadDimension = tableWidth;
   const bool blocks = tableWidth % 64 == 0;
@@ -2895,7 +2896,7 @@ void checkQwen4Transformers(const std::filesystem::path &directory, uint32_t tab
     value = static_cast<uint8_t>(rng());
     if ((value & 0x7F) == 0x7F) value ^= 1;
   }
-  const std::vector<splash::test::SyntheticTensor> tensors =
+  std::vector<splash::test::SyntheticTensor> tensors =
       qwen4TransformersTensors(g, [&](std::vector<splash::test::SyntheticTensor> &out, const std::string &stem) {
         for (uint64_t shard = 0; shard < kShards; ++shard) {
           const auto rows = table.begin() + shard * kShardRows * columns;
@@ -2907,8 +2908,12 @@ void checkQwen4Transformers(const std::filesystem::path &directory, uint32_t tab
         out.push_back({stem + "weight_scale", "F32", {1}, std::move(scale)});
       },
       float16);
-  const std::filesystem::path root =
-      directory / ("qwen4-transformers-" + std::to_string(tableWidth) + (float16 ? "-f16" : ""));
+  if (mlxPleTaps) {
+    for (auto &tensor : tensors)
+      if (tensor.name.ends_with(".ple.conv1d.weight")) std::swap(tensor.shape[1], tensor.shape[2]);
+  }
+  const std::filesystem::path root = directory / ("qwen4-transformers-" + std::to_string(tableWidth) +
+                                                  (float16 ? "-f16" : "") + (mlxPleTaps ? "-mlx-ple" : ""));
   splash::test::writeSyntheticShard(root / "model.safetensors", tensors);
   const model::SafetensorsCheckpoint checkpoint(root);
   check(model::safetensors::normStorage(checkpoint, g) == model::safetensors::NormStorage::BelowMultipliers,
@@ -2935,7 +2940,7 @@ void checkQwen4Transformers(const std::filesystem::path &directory, uint32_t tab
               gdn->source.rowBytes == g.convolutionDimension * model::kGdnConvolutionTaps * 2 && ple &&
               ple->conversion == model::gguf::Conversion::WidenToFloat32 &&
               ple->source.rowBytes == streams * g.pleConvolutionTaps * 2,
-          "planner copies Qwen4's transformers convolutions [channels, 1, taps] as their bytes" + mode);
+          "planner copies Qwen4's GDN and PLE taps in channel order" + mode);
     const std::string qk = language + "layers.1.self_attn.indexer.index_qk_proj";
     const uint64_t queries = uint64_t{g.indexerHeads} * g.indexerHeadDimension;
     std::vector<std::pair<uint64_t, uint64_t>> indexer;
@@ -3819,6 +3824,9 @@ int main() {
     });
     guarded("planner on Qwen4's transformers layout in F16", [&] {
       checkQwen4Transformers(directory.path(), qwen4TransformersGeometry().pleHeadDimension, true);
+    });
+    guarded("Qwen4 GDN and PLE with different tap axes", [&] {
+      checkQwen4Transformers(directory.path(), qwen4TransformersGeometry().pleHeadDimension, false, true);
     });
     guarded("PLE table formats", [&] { checkPleTableFormats(directory.path() / "table-formats"); });
     guarded("planner on a safetensors checkpoint's headers", [&] { checkSafetensorsHeaders(directory.path()); });
