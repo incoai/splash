@@ -198,20 +198,31 @@ any other.
 
 ### oQh v2
 
-Splash reads Qwen4-35B-A3B checkpoints that declare `omlx_oqh` version 2.
-Use the Hugging Face repository directly, without converting the weights.
+Splash reads Qwen4-35B-A3B and Inkling-2-Mini checkpoints that declare
+`omlx_oqh` version 2. Use the Hugging Face repository directly, without
+converting the weights.
 
 ```sh
 splash serve --model Jundot/Qwen4-35B-A3B-oQ3h-mtp
+splash serve --model Jundot/Inkling-2-Mini-oQ3h-mtp
 ```
 
 Splash uses its usual DFlash2 draft. Its Metal kernels read the packed
-trellis weights alongside ordinary MLX layers. Routed experts can
-[stream from disk](server.md#streamed-experts) under the usual
+trellis weights alongside ordinary MLX layers. On Qwen4-35B-A3B, routed
+experts can [stream from disk](server.md#streamed-experts) under the usual
 `--expert-memory` settings. The shared expert stays in memory. PLE table
 streaming is independent. Splash does not support LoRA on an oQh base,
 oQh v1 checkpoints, or oQh tensors whose input width is not a multiple of 64
 of at least 128.
+
+An Inkling-2-Mini checkpoint converts its routed experts: oMLX's oQh
+conversions hold them under `mlp.experts.gate_up_proj` and `down_proj`, the
+gate and up split out of the interleaved w13 gate-first when the trellis
+codes are written, each layer at its own code. Its attention, message gates
+and head keep the ordinary MLX declaration, as oMLX leaves them. The trellis
+expert passes run its block's biased sigmoid router and scale of 8, and its
+SwiGLU softcapped at 4 (gate) and 25 (up); the block has no shared expert,
+and its experts stream as any MoE target's do.
 
 An oQh projection rotates its input, and Splash rounds the rotated
 activations to BF16, keeping a BF16 low part as well where the output is
