@@ -43,6 +43,7 @@ int main(int argc, char **argv) {
     try {
       MetalBackend backend(argv[1]);
       for (int fi = 0; fi < FMT_COUNT; ++fi) {
+        if (!testedFormat(fi)) continue;
         const Fmt f = Fmt(fi);
         std::vector<float> values;
         const Packed planes = repack(f, makeNative(f, N, K, rng), N, K, &values);

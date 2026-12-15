@@ -222,9 +222,10 @@ enum class HostStepGpu : uint8_t {
 // follows the runner's. The work reads what the GPU wrote before it and
 // writes Shared buffers the GPU reads after it. With HostStepGpu::Awake, one
 // GPU thread spins from the end of the work before the step until the step
-// returned, so the GPU stays awake and starts the work after it at once and
-// at full clocks: for steps about as short as the GPU's wake-up (a streamed
-// decode load), not for long ones, where the spin saves little. The spin,
+// returned, so the GPU stays awake and starts the work after it without
+// waking, at full clocks, once the buffer after the step starts: for steps
+// about as short as the GPU's wake-up (a streamed decode load), not for long
+// ones, where the spin saves little. The spin,
 // host_step_wait of host-step.metallib beside the backend's metallib, sees the
 // CPU end it through a memory scope Metal's public headers leave out, so the
 // backend checks, before the first command with an awake step, that it does;
@@ -294,7 +295,9 @@ struct Command {
 struct CommandTiming {
   // From the GPU start of a command's first Metal command buffer to the end
   // of its last: a command split at event signals (EventStep) also counts the
-  // time its later buffers wait for the other agent or its host steps.
+  // time its later buffers wait for the other agent or its host steps. A
+  // command that continues a tail (submitCommandPartsAsync) adds the tail's
+  // run, not the GPU's idle time between the two.
   double gpuSeconds = 0.0;
   double wallSeconds = 0.0;
   // Of gpuSeconds, the image encodes' a prefill command ran after
@@ -384,7 +387,8 @@ inline constexpr double kCommandTimeoutSeconds =
 inline constexpr double kResidencyKeepAliveSeconds = 600.0;
 static_assert(kCommandTimeoutSeconds > 0.0 && kResidencyKeepAliveSeconds > 0.0);
 
-// Permits exactly one submitted-but-not-applied command on its command queue.
+// Permits exactly one submitted-but-not-applied command on its command queue,
+// and behind it at most one command's tail (submitCommandPartsAsync).
 // One thread submits, allocates, names tables' reach (setTableReach) and
 // looks up pipelines; checkHealth(), healthy(), unhealthyReason(),
 // memoryStats() and commandInFlight() may be called from any thread.
@@ -400,10 +404,10 @@ public:
   ~MetalBackend();
   // Invoked before allocations and submissions; may throw to stop bootstrap.
   void setOperationGuard(std::function<void()> guard);
-  // Asked between the slices of a ticket's wait(); true gives up the wait as
-  // the watchdog does and marks the backend unhealthy: the process is
-  // shutting down. Destroying or replacing a ticket still waits for its
-  // command.
+  // Asked between the slices of a ticket's wait() and of settleTail; true
+  // gives up the wait as the watchdog does and marks the backend unhealthy:
+  // the process is shutting down. Destroying or replacing a ticket still
+  // waits for its command.
   void setWaitInterrupt(std::function<bool()> shuttingDown);
   void checkOperation() const;
   // Stop new submissions before teardown. Commands already committed to the
@@ -515,9 +519,34 @@ public:
   // mistake in the second part costs the backend no more than in a command
   // built whole. An encoding that fails later is any command's (the backend
   // is then unhealthy).
+  //
+  // `tail`, where given, runs once after `rest`, on the submitting thread
+  // like it, and gives the command's tail: dispatches without event steps
+  // that the backend encodes into a buffer of their own and commits after
+  // the command's last one, outside the command: the ticket completes before
+  // the tail, which the GPU runs while the host takes the command's results.
+  // The next command continues it (`continuesTail`), taking the tail's buffer
+  // as its first, whose run and failure count as the command's, or the
+  // backend waits for the tail before that command, as before releasing
+  // memory (settleTail). So the tail may read and write what the command
+  // after it would, but nothing the host writes or reads between the two:
+  // whoever writes a buffer the tail uses between them settles it first.
+  // Where `tail` throws, or its command is refused as `rest`'s would be, this
+  // throws the reason once the command, which went whole, ended, and leaves
+  // no tail; a tail Metal gives no buffer or encoder (a backend short of
+  // memory) is left out (tailFollows).
   [[nodiscard]] CommandTicket
   submitCommandPartsAsync(const Command &first, const std::function<Command()> &rest,
-                          CommandCompletion completion = {});
+                          CommandCompletion completion = {}, const std::function<Command()> &tail = {},
+                          bool continuesTail = false);
+  // The submission the tail in flight follows, which a command may continue
+  // while no other was submitted since, or 0 without one.
+  [[nodiscard]] uint64_t tailFollows() const noexcept;
+  // Waits for the tail in flight, if any (submitCommandPartsAsync), as long
+  // as the watchdog lets a command go without progress and the process does
+  // not shut down (setWaitInterrupt), as a command's wait does. A tail that
+  // failed or never ended leaves the backend unhealthy, and this throws.
+  void settleTail();
 
   // Startup: compiles now the pipelines a later submission of these
   // dispatches would compile. Validates them as submission does and throws

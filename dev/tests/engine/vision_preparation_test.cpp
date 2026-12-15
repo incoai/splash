@@ -6,7 +6,8 @@
 //   vision-preparation padding DIRECTORY
 //
 // EXPECTED is an independently serialized file the image must equal; the
-// installer's check of the source
+// installer's check of the source's headers (SourceContents::Headers) binds
+// it as a start does, and its check of the source
 // (VisionLoader::check) refuses what the image's writer refuses, and nothing
 // else. padding writes a padded section after an unpadded one and checks its
 // padding is zero.
@@ -104,7 +105,14 @@ int main(int argc, char **argv) {
                 .positionGridSide = 2,
                 .patchSize = 2,
                 .spatialMerge = 2};
+    // The installer's check of the tower's headers, before any download,
+    // binds it as a start does: it refuses the same names, types and shapes,
+    // in the same words, and plans the same image of what only its values
+    // refuse.
+    const model::VisionLoader headers(argv[2], source, layout, model::SourceContents::Headers);
     const model::VisionLoader loader(argv[2], source, layout);
+    if (headers.image().bytes != loader.image().bytes || headers.image().formats != loader.image().formats)
+      throw std::runtime_error("the tower bound to its headers plans another image");
     // The installer's check (VisionLoader::check) prepares the image as a
     // start does: it refuses what the writer refuses, in the writer's words,
     // and nothing the writer writes.

@@ -9,8 +9,8 @@ from functools import partial
 
 from .. import json_codec, request_fields
 from .. import protocol as wire
-from ..chat_messages import field_value, image_part, media_content
-from ..errors import APIError
+from ..chat_messages import field_value, image_part, image_urls, media_content
+from ..errors import APIError, oldest_image_named
 from ..lru import LRUCache
 from ..metrics import timings_dict
 from ..output import BlockSequencer
@@ -93,18 +93,23 @@ def prepare(app, body, *, deadline, reserve_input, flags=wire.RequestFlag(0)):
             previous_items = json_codec.loads(previous.history_json)
         items = [*previous_items, *canonical_input(body.get("input"))]
         chat, namespaces = to_chat_body(body, items)
-        job = app.chat_job(
-            chat,
-            deadline=deadline,
-            without_slot=without_slot,
-            flags=flags,
-            output_field="max_output_tokens",
-            tool_namespaces=namespaces,
-        )
+        with oldest_image_named(_image_paths(body.get("input"))):
+            job = app.chat_job(
+                chat,
+                deadline=deadline,
+                without_slot=without_slot,
+                flags=flags,
+                output_field="max_output_tokens",
+                tool_namespaces=namespaces,
+            )
         conversation = Conversation(previous_id, store, items if store else None)
         # The items stay charged to the request body budget until the job is
         # released.
         job.retained_input = conversation.items
+        if store and job.pixel_provider is not None:
+            # These URLs belong to the original input or its history. A PDF
+            # is still a file here. Only the provider holds its page URLs.
+            job.retained_image_bytes = sum(map(len, image_urls(chat["messages"])))
         return job, conversation
 
 
@@ -346,6 +351,24 @@ def normalize_input(instructions, items):
             )
     flush()
     return messages
+
+
+def _image_paths(items):
+    """Only the current input has client-editable paths, not stored history."""
+    for i, item in enumerate(items if isinstance(items, list) else ()):
+        kind = field_value(item, "type", "message")
+        if kind == "message" and item.get("role") == "user":
+            field, parts = "content", item.get("content")
+        elif kind in ("function_call_output", "custom_tool_call_output"):
+            field, parts = "output", item.get("output")
+            if isinstance(parts, dict):
+                field, parts = "output.content", parts.get("content")
+        else:
+            continue
+        if isinstance(parts, list):
+            for j, part in enumerate(parts):
+                if part.get("type") == "input_image":
+                    yield f"input[{i}].{field}[{j}].input_image"
 
 
 def canonical_input(items):

@@ -30,7 +30,14 @@ from dev.tests.server_fixtures import (
     reserve_unbounded,
     responses_body,
 )
-from server import documents, json_codec, runtime, schema_validation, tool_schema
+from server import (
+    documents,
+    json_codec,
+    runtime,
+    schema_validation,
+    supervision,
+    tool_schema,
+)
 from server import frontend as request_frontend
 from server import protocol as wire
 from server import server as api
@@ -419,6 +426,49 @@ class RequestContractTests(HarnessTestCase):
             + option(socket.TCP_KEEPINTVL) * option(socket.TCP_KEEPCNT),
             60,
         )
+
+    def stream_handler(self, connection):
+        handler = object.__new__(api.FrontendHandler)
+        handler.request = connection
+        handler.client_address = ("127.0.0.1", 0)
+        handler.request_version = handler.protocol_version
+        handler.requestline = "POST /v1/chat/completions HTTP/1.1"
+        handler.command = "POST"
+        handler.setup()
+        self.addCleanup(handler.rfile.close)
+        self.addCleanup(handler.wfile.close)
+        return handler
+
+    def test_a_stream_sends_each_event_as_it_is_written(self):
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
+        client = socket.create_connection(listener.getsockname())
+        self.addCleanup(client.close)
+        accepted, _ = listener.accept()
+        self.addCleanup(accepted.close)
+        handler = self.stream_handler(accepted)
+        nagle_off = partial(accepted.getsockopt, socket.IPPROTO_TCP, socket.TCP_NODELAY)
+        # A response written whole leaves at once as its connection closes.
+        self.assertFalse(nagle_off())
+        # A stream's events are written apart, as the engine produces them:
+        # none waits for the client to acknowledge the one before.
+        handler.start_event_stream()
+        handler.sse({"n": 1})
+        self.assertTrue(nagle_off())
+        client.settimeout(2)
+        received = b""
+        while not received.endswith(b'data: {"n":1}\n\n'):
+            received += client.recv(4096)
+        self.assertTrue(received.startswith(b"HTTP/1.1 200 OK\r\n"))
+
+    def test_a_stream_on_a_unix_socket_takes_no_tcp_options(self):
+        local, peer = socket.socketpair()
+        self.addCleanup(local.close)
+        self.addCleanup(peer.close)
+        handler = self.stream_handler(local)
+        handler.start_event_stream()
+        peer.settimeout(2)
+        self.assertTrue(peer.recv(4096).startswith(b"HTTP/1.1 200 OK\r\n"))
 
     def test_a_client_reset_before_it_is_served_ends_as_a_reset(self):
         listener = socket.create_server(("127.0.0.1", 0))
@@ -857,16 +907,22 @@ class RequestContractTests(HarnessTestCase):
         self.assertEqual(decoded, response)
 
     def test_unacknowledged_cancel_fails_generation_and_releases_calls(self):
-        factory = FakeFactory()
+        def answer_status(process, message):
+            if isinstance(message, wire.StatusRequestFrame):
+                process.send(native_peer.status_event(message.correlation_id))
+
+        factory = FakeFactory(answer_status)
         engine = runtime.MultiplexedRuntime(process_factory=factory, eager_start=True)
         self.addCleanup(engine.close)
         engine._thresholds = dataclasses.replace(
             engine._thresholds, end_acknowledgement=0.02
         )
-        call = engine.submit(request(10))
-        call.cancel()
-        with self.assertRaises(runtime.EngineUnhealthy):
-            call.result(1)
+        # The liveness probe of the pending call checks the end's deadline.
+        with mock.patch.object(supervision, "LIVENESS_INTERVAL_SECONDS", 0.01):
+            call = engine.submit(request(10))
+            call.cancel()
+            with self.assertRaisesRegex(runtime.EngineUnhealthy, "acknowledge"):
+                call.result(1)
         self.assertTrue(call.done)
 
     def test_priority_validation_and_responses_forwarding(self):

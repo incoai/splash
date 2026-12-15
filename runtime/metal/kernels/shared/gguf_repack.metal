@@ -60,7 +60,7 @@ static inline void gguf_repack_k_words(device const uchar *blk, uint qs_at, bool
   device const uint *head = (device const uint *)blk;
   if (j == 0) *(device uint4 *)meta = uint4(head[0], head[1], head[2], head[3]);
 }
-// Group j of an MLX affine block's codes, from `codes` on, into its planes: element e of group j is code 32 j + e
+// Group j of an MLX affine (or zero-point) block's codes, from `codes` on, into its planes: element e of group j is code 32 j + e
 // of the codes' bit string. The planes keep its low 2 (2, 3 bits) or 4 bits (4, 5, 6) and the rest as Q2_K, Q3_K,
 // Q4_K, Q5_K and Q6_K do; 8 bits as Q8_0.
 static inline void gguf_repack_affine_codes(device const uchar *codes, uint fmt, uint j, device uchar *out0,
@@ -108,7 +108,7 @@ static inline void gguf_repack_group(device const uchar *row, uint fmt, uint G, 
   const GgufRepackOutput o = gguf_repack_output(f, G, n, g, plane0, plane1, meta_plane);
   device uchar *out0 = o.out0, *out1 = o.out1, *meta = o.meta;
   uchar lo[32], hi[32];   // per slot: the (low) code and its high bits
-  if (quant_affine_format(fmt)) {   // MLX affine {s, z, codes}
+  if (quant_affine_format(fmt) || quant_zero_point_format(fmt)) {   // MLX affine {s, z, codes}, zero-point {meta, codes}
     gguf_repack_affine_codes(blk + 4, fmt, j, out0, out1);
     if (j == 0) for (uint i = 0; i < 4; ++i) meta[i] = blk[i];
     return;
@@ -190,7 +190,8 @@ static inline void gguf_repack_group(device const uchar *row, uint fmt, uint G, 
       if (j == 0) for (uint i = 0; i < f.meta_bytes; ++i) meta[i] = blk[i];   // the scales and g
       break;
     }
-    case GGUF_FMT_FP8: case GGUF_FMT_MXFP8: {   // the meta unit (FP8's g, MXFP8's e), then E4M3 values[256 or 32]
+    case GGUF_FMT_FP8: case GGUF_FMT_FP8128: case GGUF_FMT_MXFP8: {
+      // the meta unit (FP8's g, MXFP8's e), then E4M3 values[256, 128 or 32]
       for (uint e = 0; e < 32; ++e) lo[quant_slot(e)] = blk[f.meta_bytes + 32 * j + e];
       gguf_store_bits(lo, 8, out0);
       if (j == 0) for (uint i = 0; i < f.meta_bytes; ++i) meta[i] = blk[i];

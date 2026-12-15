@@ -52,12 +52,14 @@ def main(argv=None):
             repo_id=args.repo,
         )
         print(f"latest -> {args.version}")
+    # Without `latest` naming it, the installer is told the version.
+    pinned = f" SPLASH_VERSION={args.version}" if args.no_latest else ""
     print(
         "testers set SPLASH_TOKEN to the supplied read token, then run:\n"
         "export SPLASH_TOKEN\n"
         "curl -qfsSL --config - "
         f"https://huggingface.co/{args.repo}/resolve/main/install.sh <<EOF"
-        f" | SPLASH_REPO={args.repo} sh\n"
+        f" | SPLASH_REPO={args.repo}{pinned} sh\n"
         'header = "Authorization: Bearer $SPLASH_TOKEN"\n'
         "EOF"
     )

@@ -24,7 +24,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import unquote
 
-from install import assembly
+from install import assembly, hub
 from install.models import ModelError
 
 from . import dialects, json_codec, serve_options, serve_record, unix_socket
@@ -62,7 +62,12 @@ from .http_security import (
     socket_hosts,
     validate_headers,
 )
-from .images import MAX_ASPECT, MAX_IMAGE_BYTES
+from .images import (
+    MAX_ASPECT,
+    MAX_IMAGE_BYTES,
+    MAX_JPEG_SOURCE_PIXELS,
+    MAX_SOURCE_PIXELS,
+)
 from .latency import RequestLatency
 from .metrics import prometheus_metrics
 from .origins import ANY_ORIGIN
@@ -73,7 +78,7 @@ from .output import (
     unmark,
     validate_response_content,
 )
-from .protocol import MAX_IMAGE_SPANS
+from .protocol import LEAST_GPU_SHARE_PERCENT, MAX_IMAGE_SPANS
 from .thinking import ThinkingCodec, ThinkingKeyError, load_thinking_key
 
 # Request bodies held at once, from upload through preparation and, for what
@@ -107,6 +112,12 @@ TCP_KEEPALIVE_OPTIONS = (
     (socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 10),
     (socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3),
 )
+# A stream writes each event as the engine produces it, and Nagle's algorithm
+# holds a small write until the client has acknowledged the one before, a
+# round trip or longer: a stream's connection sends each write as it is made.
+# A response written whole leaves at once without it, as its connection
+# closes after it.
+STREAM_TCP_OPTIONS = ((socket.IPPROTO_TCP, socket.TCP_NODELAY, 1),)
 ROOT = Path(__file__).parents[1]
 CHAT_HTML = Path(__file__).with_name("chat.html").read_bytes()
 CHAT_ASSETS = {
@@ -241,23 +252,25 @@ class FrontendHandler(BaseHTTPRequestHandler):
         # The native job submitted last, which a failure cancels.
         self._submitted = None
         self._last_sse_write = time.monotonic()
+        self._set_tcp_options(TCP_KEEPALIVE_OPTIONS)
+        super().setup()
+        self.connection.settimeout(HTTP_IO_TIMEOUT)
+
+    def _set_tcp_options(self, options):
         # A UNIX socket's peer is a process on this Mac, whose end closes the
         # connection, and macOS refuses the TCP options on one.
-        keepalive = (
-            () if self.request.family == socket.AF_UNIX else TCP_KEEPALIVE_OPTIONS
-        )
+        if self.request.family == socket.AF_UNIX:
+            return
         try:
-            for level, option, value in keepalive:
+            for level, option, value in options:
                 self.request.setsockopt(level, option, value)
         except OSError as error:
-            # macOS refuses options on a connection its client reset before
-            # it was served (EINVAL): it ends as any reset does. Any other
-            # refusal is the server's to report.
+            # macOS refuses options on a connection its client reset (EINVAL):
+            # it ends as any reset does. Any other refusal is the server's to
+            # report.
             if error.errno != errno.EINVAL:
                 raise
             raise ConnectionResetError from error
-        super().setup()
-        self.connection.settimeout(HTTP_IO_TIMEOUT)
 
     def finish(self):
         if self._unread_body:
@@ -550,7 +563,10 @@ class FrontendHandler(BaseHTTPRequestHandler):
             self._send(200, CHAT_HTML, "text/html; charset=utf-8")
 
     def _get_health(self):
-        self.send_json(200, {"status": "ok"})
+        if self.app.backend.runtime.exit_overdue:
+            self.send_json(503, {"status": "engine_exit_overdue"})
+        else:
+            self.send_json(200, {"status": "ok"})
 
     def _get_ready(self):
         ready = self.app.backend.is_ready()
@@ -593,13 +609,15 @@ class FrontendHandler(BaseHTTPRequestHandler):
     def _limits(self):
         """What a request may carry, which a client can check an attachment
         against before it sends: its bytes (--max-request-size); its images,
-        a PDF's pages counted among them; an image's bytes and its longer
-        side over its shorter; a PDF's bytes, which the request's PDFs share,
-        and its pages."""
+        a PDF's pages counted among them; an image's bytes, source pixels (a
+        JPEG's apart, as it decodes reduced) and longer side over its shorter;
+        a PDF's bytes and pages, which the request's PDFs share."""
         return {
             "request_bytes": self.server.max_request_bytes,
             "images": MAX_IMAGE_SPANS,
             "image_bytes": MAX_IMAGE_BYTES,
+            "image_source_pixels": MAX_SOURCE_PIXELS,
+            "image_jpeg_source_pixels": MAX_JPEG_SOURCE_PIXELS,
             "image_aspect": MAX_ASPECT,
             "pdf_bytes": MAX_PDF_BYTES,
             "pdf_pages": MAX_PAGES,
@@ -749,6 +767,24 @@ class FrontendHandler(BaseHTTPRequestHandler):
             ),
             log=False,
         )
+
+    def _post_gpu_share(self, body, deadline):
+        for field in body:
+            if field != "percent":
+                raise APIError(400, f"{field} is not supported")
+        # A whole number, as --gpu-share takes.
+        percent = body.get("percent")
+        if type(percent) is not int or not LEAST_GPU_SHARE_PERCENT <= percent <= 100:
+            raise APIError(
+                400,
+                f"percent must be a whole number from {LEAST_GPU_SHARE_PERCENT} to 100",
+            )
+        snapshot = self.app.backend.set_gpu_share(percent)
+        if snapshot is None:
+            # The engine has it and takes it once its command ends.
+            self.send_json(202, {"gpu_share": {"percent": percent}})
+            return
+        self.send_json(200, {"gpu_share": snapshot.get("gpu_share") or {}})
 
     def next_event(self, job, on_idle=None):
         while True:
@@ -936,6 +972,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
     def start_event_stream(self):
         if self.response_started:
             return
+        self._set_tcp_options(STREAM_TCP_OPTIONS)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
@@ -1050,6 +1087,7 @@ ROUTES = {
     ("POST", "/v1/memory/release"): Route(
         FrontendHandler._post_memory_release, fieldless=True
     ),
+    ("POST", "/v1/gpu-share"): Route(FrontendHandler._post_gpu_share),
 }
 
 
@@ -1286,16 +1324,16 @@ def parse_args(argv=None):
     return args
 
 
-def _loop_adapter_folder(adapter):
-    """The local folder --loop-adapter names: a Hub repository's
-    (serve_options.HubLoopAdapter) once its files are in the Hub cache,
-    fetched unless HF_HUB_OFFLINE is set; a local one as it is."""
-    if not isinstance(adapter, serve_options.HubLoopAdapter):
-        return adapter
-    from install import hub
-
-    names = [f"{adapter.folder}/{name}" for name in serve_options.LOOP_ADAPTER_FILES]
-    return hub.Repository.resolve(adapter.repo).download(names)[names[0]].parent
+def _loop_passes(folder):
+    """How many times a token runs the middle layers, as the manifest in the
+    loop adapter's folder names it; None where it names no count, which the
+    engine refuses, saying why."""
+    try:
+        manifest = folder / serve_options.LOOP_ADAPTER_FILES[0]
+        passes = json.loads(manifest.read_bytes())["num_passes"]
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+    return passes if type(passes) is int else None
 
 
 def _sampling_defaults(family, args):
@@ -1305,13 +1343,15 @@ def _sampling_defaults(family, args):
     return {**asdict(family.sampling), **dict(args.sampling_default)}
 
 
-def _native_command(args, model_root, relaunch_context=None):
+def _native_command(args, model_root, relaunch_context=None, gpu_share=None):
     """The engine's command line serving model_root, a relaunch's with
-    `relaunch_context`, the context the first engine served. A relaunch is
-    planned as the first engine was, for --max-context or the automatic
-    context, and serves what its plan holds of the first engine's context,
-    where its own automatic one would follow a Neural Engine split calibrated
-    anew."""
+    `relaunch_context`, the context the first engine served, and `gpu_share`,
+    the GPU share POST /v1/gpu-share set last, if any. A relaunch is planned
+    as the first engine was, for --max-context or the automatic context, and
+    serves what its plan holds of the first engine's context, where its own
+    automatic one would follow a Neural Engine split calibrated anew."""
+    if gpu_share is not None:
+        args = argparse.Namespace(**{**vars(args), "gpu_share": gpu_share})
     command = [
         args.binary,
         "serve-native",
@@ -1498,7 +1538,13 @@ def main():
             )
         # Its vocabulary, which the grammars' table covers (ConstraintFactory).
         vocabulary = assembly.vocabulary(model_root)
-        args.loop_adapter = _loop_adapter_folder(args.loop_adapter)
+        if args.loop_adapter is not None:
+            named = args.loop_adapter
+            args.loop_adapter = hub.loop_adapter_folder(named)
+            passes = _loop_passes(args.loop_adapter)
+            print_status(
+                f"Loop adapter · {named}" + (f", {passes} passes" if passes else "")
+            )
         if args.reasoning_effort is not None and not (
             family.chat_format.reasoning_switch
         ):
@@ -1536,7 +1582,7 @@ def main():
         runtime = engine_runtime.MultiplexedRuntime(
             _native_command(args, model_root),
             relaunch_command=lambda first: _native_command(
-                args, model_root, first.max_context_tokens
+                args, model_root, first.max_context_tokens, runtime.gpu_share
             ),
             pending_limit=args.queue_size,
         )

@@ -1998,6 +1998,73 @@ void testInvalidatedStateUnderALookup() {
   }
 }
 
+// A lookup can keep an invalid entry alive across a new publication at
+// the same block. Only the new handle can retire the replacement.
+void testCheckpointReplacedUnderALookup() {
+  for (bool failedWrite : {false, true}) {
+    CacheFixture fixture;
+    auto &cache = fixture.cache;
+    const auto block = fixture.blocks[1];
+    auto control = std::make_shared<TransferControl>();
+    if (failedWrite) {
+      const StateWriter write = [&](std::function<void()>) { return writeState(control); };
+      require(cache.publishStateToDisk(block, write, true), "disk checkpoint was refused");
+    } else {
+      cache.publishCompositeState(block, std::make_shared<TestState>(100), true);
+    }
+    const StateCheckpoint previous = cache.checkpointState(block);
+    cache.markReply(previous);
+    auto reader = fixture.lookup(65);
+    require(reader.resumeBoundary() == 64 && !cache.retireCheckpointState(previous), "lookup did not pin its source");
+    if (failedWrite) {
+      control->ready = true;
+      control->success = false;
+      require(cache.pollTransfers(), "the failing write did not run");
+    } else {
+      cache.invalidateState(block);
+    }
+    require(!cache.checkpointState(block) && !fixture.lookup(65).state, "invalid checkpoint was still visible");
+    cache.publishCompositeState(block, std::make_shared<TieredState>(control), true);
+    reader = {};
+    const StateCheckpoint next = cache.checkpointState(block);
+    require(next && next.publication != previous.publication && cache.retireCheckpointState(previous) &&
+                fixture.lookup(65).resumeBoundary() == 64,
+            "retiring an invalidated checkpoint removed its replacement");
+    control->success = true;
+    control->ready = true;
+    require(test::stateStep(cache).gave() && cache.pollTransfers() && fixture.lookup(65).resumeBoundary() == 64,
+            "a replacement inherited the invalidated reply's no-write policy");
+    require(cache.retireCheckpointState(next) && !fixture.lookup(65).state, "replacement did not retire");
+  }
+}
+
+// A restart adopts a disk checkpoint without counting it as newly
+// published. Even the first publication after startup needs a new identity.
+void testAdoptedCheckpointReplacedUnderALookup() {
+  test::TestKvStorage storage(4, 100, 1);
+  KvPool pool(storage, 4);
+  CacheRecency recency;
+  KvCache kv(pool, recency);
+  StateCache states(kv, recency, {}, false);
+  auto pages = pool.acquirePages(1);
+  require(pages.granted(), "fixture KV was refused");
+  const std::array<uint32_t, KvCache::pageTokens> tokens{};
+  const uint64_t block = kv.insert(0, tokens, pages.pages.front(), {}).id;
+  pool.releasePage(pages.pages.front(), false);
+  auto control = std::make_shared<TransferControl>();
+  states.adoptDisk(block, std::make_shared<TieredState>(control, true), recency.next(), true);
+  const StateCheckpoint before = states.checkpointState(block);
+  auto reader = states.acquireDeepest(std::span(&block, 1));
+  require(before && reader && !states.snapshot().publications, "adoption counted as a publication");
+  states.invalidate(block);
+  states.publishCompositeState(block, std::make_shared<TestState>(100), true);
+  reader.reset();
+  const StateCheckpoint after = states.checkpointState(block);
+  require(states.retireCheckpointState(before) && states.contains(block) && after.publication != before.publication &&
+              states.snapshot().publications == 1 && states.retireCheckpointState(after),
+          "the adopted checkpoint retired its replacement");
+}
+
 // A failed write is counted even when its entry left before it landed: a retired checkpoint,
 // or a condemned state a new publication replaced.
 void testFailedWriteIsCountedAfterItsEntryLeft() {
@@ -5713,6 +5780,41 @@ struct Windowed final {
     return static_cast<uint32_t>(std::ranges::count_if(blocks, [&](uint64_t block) { return cache.newestPoint(block); }));
   }
 };
+
+void testAnEvictedStopNoLongerEndsTheHistorySearch() {
+  Windowed w;
+  auto &cache = w.cache;
+  cache.checkKeptAnswers(true);
+  const auto prompt = Windowed::prompt(2000, 14);
+  cache.beginRequest(1);
+  for (uint32_t page = 2; page <= 14; page += 2) {
+    w.step(1, prompt, page);
+    w.publish(1, page, page == 8);
+  }
+  cache.endRequest(1);
+  cache.beginRequest(2);
+  auto lookup = cache.lookup(std::span(prompt).first(4 * KvCache::pageTokens + 1), {});
+  require(lookup.state && admitRestore(cache, 2, lookup).granted(), "the second point did not restore");
+  auto use = cache.useState(lookup.state->kvBlock());
+  lookup = {};
+  // Refresh the first point and queue a request that needs it.
+  const auto first = std::span(prompt).first(2 * KvCache::pageTokens + 1);
+  static_cast<void>(cache.lookup(first, {}));
+  const auto probe = cache.probe(first, {});
+  cache.setWantedChains({probe.restoredChain()});
+  const ClaimSpec start{.cls = ClaimClass::Start, .requestId = 3, .timing = NeedTiming::Immediate};
+  MemoryLedger ledger;
+  ledger.addSource(cache);
+  // The checkpoint at eight saw stops at six and four. Once six is
+  // gone, a walk through eight must also revisit the answer at two.
+  constexpr uint64_t need = 2400;
+  require(ledger.available(start, {.bytes = need, .afterStart = true}, 0, MemoryPressure::Warning) == need,
+          "the windowed history could not supply the start");
+  cache.setWantedChains({});
+  use.reset();
+  cache.endRequest(2);
+  cache.checkInvariants();
+}
 
 // A publication to the SSD makes room for its write before it pins its tail (KvCache::DeferredReleases): the state
 // it gives up for that room leaves the last pin of a block the new state pins a moment later, and the block keeps
@@ -9864,6 +9966,78 @@ void testAnInPlaceTakeCreditsNoLandingPastItsFirstStep() {
   spill.cache.checkInvariants();
 }
 
+// One unrelated page may go. A claim for two must leave it alone when
+// the other pages lead to a point somebody reads, writes or will write.
+void testAnImmediateExchangeKeepsTheAncestorsOfABusyPoint() {
+  enum class Point { Cold, Read, Writing, Closed, Copied, Staged };
+  for (const Point point : {Point::Cold, Point::Read, Point::Writing, Point::Closed, Point::Copied, Point::Staged}) {
+    test::TestKvTier tier;
+    test::TestKvStorage storage{6, 100, 1};
+    KvPool pool(storage, 5);
+    engine::Cache cache(pool, &tier, nullptr);
+    uint64_t root = 0;
+    const auto publish = [&](uint64_t id, const std::vector<uint32_t> &prompt) {
+      const uint32_t tokens = static_cast<uint32_t>(prompt.size() - 1);
+      cache.beginRequest(id);
+      require(cache.ensureTokens(id, tokens).granted(), "prefix pages missing");
+      const uint64_t block = test::publishBlocks(cache, id, prompt, tokens);
+      if (id == 1)
+        root = cache.blockAt(id, KvCache::pageTokens);
+      cache.endRequest(id);
+      return block;
+    };
+    const std::vector<uint32_t> prompt(129, 41);
+    const uint64_t leaf = publish(1, prompt);
+    auto control = std::make_shared<TransferControl>();
+    const bool closed = point == Point::Closed || point == Point::Copied;
+    control->ready = point != Point::Writing && !closed;
+    cache.publishCompositeState(leaf, std::make_shared<TieredState>(control), false);
+    if (point != Point::Staged) {
+      require(reclaimStateBytes(cache) == 100, "state did not start writing");
+      static_cast<void>(cache.pollTransfers());
+      if (point == Point::Copied) {
+        tier.transferLimit = 4;
+        static_cast<void>(cache.persist(leaf));
+        tier.complete();
+        static_cast<void>(cache.pollTransfers());
+        require(cache.snapshot().kvTier.diskBlocks == 4 && test::evictStep(cache).gave(),
+                "the copied leaf did not leave its ancestors in memory");
+      } else {
+        demoteLeaves(cache, tier, 1);
+      }
+    }
+    publish(2, std::vector<uint32_t>(33, 42));
+    if (point == Point::Staged)
+      cache.publishCompositeState(root, std::make_shared<TestState>(100), false);
+    CacheLookup read;
+    if (point == Point::Read)
+      read = cache.lookup(prompt, {});
+
+    // The KV file can stop taking writes while a separate state write is pending.
+    if (closed)
+      tier.writableFile = false;
+    MemoryLedger ledger;
+    ledger.addSource(cache);
+    const ClaimSpec spec{.cls = ClaimClass::Start, .requestId = 3, .timing = NeedTiming::Immediate};
+    const Need need{.bytes = 200, .unheldStateBuffer = true,
+                    .keptPages = {pool.freePageCount(kv::PageForm::Full)}, .afterStart = true};
+    const ClaimId id = ledger.open(spec);
+    const auto before = cache.snapshot();
+    const uint64_t offer = ledger.available(spec, need, 0, MemoryPressure::Warning);
+    const FreeResult taken = ledger.free(id, need, 0, MemoryPressure::Warning, FreeMode::ImmediateExchange);
+    ledger.close(id);
+    cache.checkInvariants();
+    if (point == Point::Cold || point == Point::Copied) {
+      require(offer == need.bytes && taken.nowBytes == need.bytes && taken.outcome == FreeOutcome::Met,
+              "the exchange missed an idle chain");
+    } else {
+      require(offer == 100 && !taken.nowBytes && taken.outcome == FreeOutcome::Short &&
+                  cache.snapshot().pool.pagesPrefix == before.pool.pagesPrefix && cache.probe(prompt, {}).cachedTokens() == 128,
+              "a busy chain paid for an exchange or cost an unrelated page");
+    }
+  }
+}
+
 // A leaf a disk subtree depends on, which a tier that takes no writes lets go with that subtree, goes
 // while a state's write is in flight elsewhere, as the count reaches its page; it stays while the state
 // being written lies in that subtree, until that write lands (take-used tight seed 60576: a claim waited
@@ -10235,6 +10409,8 @@ int main() {
     testDiskPublicationFailure();
     testFailedWriteUnderALookup();
     testInvalidatedStateUnderALookup();
+    testCheckpointReplacedUnderALookup();
+    testAdoptedCheckpointReplacedUnderALookup();
     testFailedWriteIsCountedAfterItsEntryLeft();
     testDiskPublicationMakesRoom();
     testRollingCheckpointsUseTheTier();
@@ -10341,6 +10517,7 @@ int main() {
     testFullShortfallsTakeTheTailsBeforeAnyLeafGoes();
     testFullShortfallsTakeTheHistoryTheSsdKeeps();
     testAKeptPointsLandedPartsCostNoNewerPoint();
+    testAnEvictedStopNoLongerEndsTheHistorySearch();
     testARoomMadeForAWriteKeepsTheUnitsTheNewTailPins();
     testRefusedLanesTakeTheTailsBehindThem();
     testALaneTakesBackTheTailsOfTurnsThatLeftItsChain();
@@ -10377,6 +10554,7 @@ int main() {
     testATakeCountsTheLandingItLetsFree();
     testAReleaseNetsTheLandingAnEarlierTakeCredited();
     testAnInPlaceTakeCreditsNoLandingPastItsFirstStep();
+    testAnImmediateExchangeKeepsTheAncestorsOfABusyPoint();
     testADiskSubtreeGoesBesideAStateWriteElsewhere();
     testADemotionStartedBeforeItsChildsCountsNoLanding();
     testAPointTheQuotaLeftHistoryCountsWithTheQuota();

@@ -7,7 +7,9 @@
 // grouped, as all keep them. Every quantized tensor keeps the format its
 // tensors hold: MLX affine (metal/abi/QuantFormat.h), mxfp4, mxfp8 or nvfp4
 // as MLX infers it, or NVFP4 or FP8 as the other two store them: projections
-// and experts as planes, a quantized token table as native rows. A projection
+// and experts as planes, a quantized token table as native rows; an oQh
+// module keeps its 16 x 16 FITQ tiles, its signs and its row scales
+// (SafetensorsCheckpoint::oqh, gguf::ImageBuilder::trellis). A projection
 // or expert of BF16 or F16 weights takes the planes gguf::float16Planes gives
 // it: Q8_0's, quantized from its values as the reference GGUF quantization of
 // Q8_0 rounds them, or with --weights original its own format's, its values
@@ -20,7 +22,8 @@
 // in, as native rows when quantized, which the float projection decodes; the
 // shared-expert gate, which the MoE selection reads in F32, becomes the F32
 // values of its quantization (or of its bf16 weights), and so do GDN alpha
-// and beta unless both are quantized in one format.
+// and beta unless both are quantized in one format beside qkv and z
+// projections that are not oQh.
 
 #include "model/GgufImage.hpp"
 #include "model/QwenHybridLayout.hpp"
@@ -99,7 +102,9 @@ enum class NormStorage : uint8_t { Multipliers, BelowMultipliers };
 // Qwen3.8-Flash-Next 1.454 (mlx-community/Qwen3.8-Flash-Next-OptiQ-2bit;
 // mlx-community/Qwen3.8-Flash-Next-4bit 0.454 below); Flint 1.707
 // (mlx-community/flint-mixed-3-4bit). Reads two tensors a full-attention
-// layer: a loader decides it once and plans with the answer.
+// layer: a loader decides it once and plans with the answer. A checkpoint of
+// headers alone (SafetensorsCheckpoint::holdsValues) has its norms checked
+// and is taken as one of multipliers.
 [[nodiscard]] NormStorage normStorage(const SafetensorsCheckpoint &checkpoint, const QwenTargetDimensions &geometry);
 
 // Whether the images hold the norms as F32 rather than bf16 as stored: those

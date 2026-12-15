@@ -53,8 +53,6 @@ def update(repo, name, reserve=0) -> bool:
     a Hub, network or disk failure, or a file whose SHA-256 is not the Hub's.
     Ctrl+C stops the wait for it at once (hub._interruptible); its partial
     file then goes as a killed download's does (hub._remove_partial_files)."""
-    import httpx
-
     size, digest = repo.sizes.get(name, (None, None))
     blobs = hub.folder(repo.name) / "blobs"
     if not models.is_hex_digest(digest, 64) or (blobs / digest).exists():
@@ -67,7 +65,7 @@ def update(repo, name, reserve=0) -> bool:
         return hub._interruptible(
             _update, repo, name, size, digest, path, commit, blobs, reserve
         )
-    except (models.ModelError, OSError, httpx.HTTPError) as error:
+    except (models.ModelError, *hub.network_errors()) as error:
         print(
             f"Could not update {name} from {commit[:12]}'s copy "
             f"({hub.reason(error)}); downloading it whole.",
