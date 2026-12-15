@@ -299,6 +299,9 @@ class ImageSpan:
     content_height: int = 0
     content_width: int = 0
     patch: int = 16
+    # The side, in patches, of the square one token covers (2, or Gemma 4's
+    # 3), the served tower's as patch is; not part of the frame either.
+    merge: int = 2
 
     @property
     def pixel_bytes(self) -> int:
@@ -901,15 +904,18 @@ def _image_spans_check(request: RequestFrame, prompt_tokens: int) -> None:
         _u64(span.digest_hi, "image digest")
         content_height = _u32(span.content_height, "image content height")
         content_width = _u32(span.content_width, "image content width")
+        merge = span.merge
         if (
-            grid_height < 2
-            or grid_width < 2
-            or grid_height % 2
-            or grid_width % 2
+            grid_height < merge
+            or grid_width < merge
+            or grid_height % merge
+            or grid_width % merge
             or grid_height * grid_width > MAX_IMAGE_PATCHES
         ):
-            raise ValueError("image grid must be even-sided and within the patch limit")
-        if tokens != (grid_height // 2) * (grid_width // 2):
+            raise ValueError(
+                "image grid must be whole merge units and within the patch limit"
+            )
+        if tokens != (grid_height // merge) * (grid_width // merge):
             raise ValueError("image span tokens must equal the merged grid size")
         if (
             content_height > grid_height * span.patch

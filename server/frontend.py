@@ -427,10 +427,19 @@ class Frontend:
         except image_input.ImageError as error:
             raise APIError(400, str(error)) from error
 
-    @staticmethod
-    def _image_token_count(prompt_tokens, prepared):
+    def _image_brackets(self):
+        """The tokens before and after each image's run (ChatFormat.image_open
+        and image_close), none where the template writes its own."""
+        convert = self.tokenizer.convert_tokens_to_ids
+        open_, close = self.chat_format.image_open, self.chat_format.image_close
+        return [convert(open_)] if open_ else [], [convert(close)] if close else []
+
+    def _image_token_count(self, prompt_tokens, prepared):
         """The prompt's length once each image's placeholder is widened."""
-        return len(prompt_tokens) + sum(image.tokens - 1 for image in prepared)
+        brackets = sum(map(len, self._image_brackets()))
+        return len(prompt_tokens) + sum(
+            image.tokens - 1 + brackets for image in prepared
+        )
 
     def _expand_image_pads(self, prompt_tokens, prepared, positions):
         """Widens the template's single placeholder per image to the image's
@@ -440,8 +449,10 @@ class Frontend:
             raise ContextLengthError(token_count, self.max_context - 1)
         expanded, spans, cursor = [], [], 0
         pad_id = self.tokenizer.convert_tokens_to_ids(self.chat_format.image_pad)
+        opening, closing = self._image_brackets()
         for position, image in zip(positions, prepared):
             expanded.extend(prompt_tokens[cursor:position])
+            expanded.extend(opening)
             spans.append(
                 wire.ImageSpan(
                     len(expanded),
@@ -453,9 +464,11 @@ class Frontend:
                     content_height=image.content_height,
                     content_width=image.content_width,
                     patch=image.patch,
+                    merge=image.merge,
                 )
             )
             expanded.extend([pad_id] * image.tokens)
+            expanded.extend(closing)
             cursor = position + 1
         expanded.extend(prompt_tokens[cursor:])
         return expanded, tuple(spans)

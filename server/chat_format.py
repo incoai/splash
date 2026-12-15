@@ -283,6 +283,11 @@ class ChatFormat:
     # The template's placeholder for one image, one token, which the server
     # widens to the image's tokens; None for a template without one.
     image_pad: str | None
+    # The tokens the server writes before and after an image's widened
+    # placeholder, where the template writes the placeholder alone and its
+    # processor brackets the image: Gemma 4's <|image> and <image|>.
+    image_open: str | None = None
+    image_close: str | None = None
     # The close the chat template writes after a reply's reasoning, by which
     # the startup probe finds the thinking end a budget writes
     # (chat_templates._thinking_end): Qwen's </think> unless a format states
@@ -466,8 +471,9 @@ INKLING2 = ChatFormat(
 # without it the generation prompt writes an empty one, which closes it. The
 # canonical template (the GGUF's) opens the channel itself after a tool
 # result when thinking is on. A call is GEMMA4_CALL. Every tag is a special
-# token, which decoding keeps as text (visible_tags). Images are not served
-# yet (text-only port).
+# token, which decoding keeps as text (visible_tags). Its template writes an
+# image as <|image|>, which the server widens to the image's soft tokens
+# between <|image> and <image|>, as its processor does.
 GEMMA4 = ChatFormat(
     stop_tokens=("<eos>", "<turn|>", "<|tool_response>"),
     think_open="<|channel>thought\n",
@@ -488,7 +494,9 @@ GEMMA4 = ChatFormat(
     message_boundary="<turn|>",
     # A tool result is the calling model turn's own.
     turn_openings=("<|turn>user", "<|turn>model"),
-    image_pad=None,
+    image_pad="<|image|>",
+    image_open="<|image>",
+    image_close="<image|>",
     template_think_close="<channel|>",
     template_think_separator="\n",
     generation_prompt_varies=True,

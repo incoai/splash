@@ -81,11 +81,14 @@ class PreparedImage:
     # whole tokens; zero, the whole grid.
     content_height: int = 0
     content_width: int = 0
+    # The side, in patches, of the square of patches one token covers: 2
+    # (Qwen's and Inkling's merge), 3 (Gemma 4's pooling).
+    merge: int = MERGE
 
     @property
     def tokens(self) -> int:
         """Merged language tokens the image occupies."""
-        return (self.grid_height // MERGE) * (self.grid_width // MERGE)
+        return (self.grid_height // self.merge) * (self.grid_width // self.merge)
 
 
 # What standard base64 decoding is lenient about (decode_base64): ASCII
@@ -412,6 +415,69 @@ def prepare_inkling(payload: bytes, max_pixels: int = MAX_PIXELS) -> PreparedIma
     )
 
 
+# Gemma 4's tower: 16-pixel patches pooled 3x3 into one soft token, at most
+# 280 tokens an image (its processor's max_soft_tokens).
+GEMMA4_POOL = 3
+GEMMA4_SOFT_TOKENS = 280
+
+
+def gemma4_size(height: int, width: int, max_patches: int) -> tuple[int, int]:
+    """The size Gemma 4's processor resizes an image to (mlx-vlm's and
+    transformers' get_aspect_ratio_preserving_size): the largest of its
+    aspect ratio whose sides are whole 48-pixel pooling windows and whose
+    patches number at most max_patches; a side that rounds to none takes one
+    window, the other its ratio's whole windows up to the budget's side."""
+    if height <= 0 or width <= 0:
+        raise ImageError("image dimensions must be positive")
+    side = PATCH * GEMMA4_POOL
+    factor = math.sqrt(max_patches * PATCH * PATCH / (height * width))
+    target_height = math.floor(factor * height / side) * side
+    target_width = math.floor(factor * width / side) * side
+    if target_height == 0 and target_width == 0:
+        raise ImageError(UNPROCESSABLE)
+    longest = max_patches // (GEMMA4_POOL * GEMMA4_POOL) * side
+    if target_height == 0:
+        target_height = side
+        target_width = min(math.floor(width / height) * side, longest)
+    elif target_width == 0:
+        target_width = side
+        target_height = min(math.floor(height / width) * side, longest)
+    return target_height, target_width
+
+
+def prepare_gemma4(
+    payload: bytes, max_pixels: int = MAX_PIXELS, soft_tokens: int = GEMMA4_SOFT_TOKENS
+) -> PreparedImage:
+    """Decode an image as mlx-vlm prepares it for Gemma 4 (load_image and
+    Gemma4ImageProcessor): upright, RGB (its alpha dropped), resized
+    (bicubic) to gemma4_size within soft_tokens tokens, or fewer where the
+    serving cap allows fewer patches, and digest the pixels."""
+    from PIL import Image
+
+    budget = min(soft_tokens, max_patches(max_pixels) // (GEMMA4_POOL * GEMMA4_POOL))
+    patches = budget * GEMMA4_POOL * GEMMA4_POOL
+    try:
+        decoded, (height, width) = _open(
+            payload, lambda height, width: gemma4_size(height, width, patches)
+        )
+        with decoded:
+            if _upright(decoded):
+                height, width = width, height
+            image = decoded.convert("RGB")
+            if (image.height, image.width) != (height, width):
+                image = image.resize((width, height), Image.Resampling.BICUBIC)
+            pixels = image.tobytes()
+    except ImageError:
+        raise
+    except Exception as error:
+        raise ImageError(UNPROCESSABLE) from error
+    grid_height, grid_width = height // PATCH, width // PATCH
+    digest_lo, digest_hi = _digest(grid_height, grid_width, pixels)
+    return PreparedImage(
+        grid_height, grid_width, pixels, digest_lo, digest_hi, merge=GEMMA4_POOL
+    )
+
+
 @dataclass(frozen=True)
 class ImageFormat:
     """How a family's vision tower takes an image: the side of its grid's
@@ -429,6 +495,7 @@ class ImageFormat:
 
 QWEN_IMAGES = ImageFormat("qwen", PATCH, prepare)
 INKLING_IMAGES = ImageFormat("inkling", INKLING_PATCH, prepare_inkling, defaulted=True)
+GEMMA4_IMAGES = ImageFormat("gemma4", PATCH, prepare_gemma4)
 
 
 class ImageCache:
