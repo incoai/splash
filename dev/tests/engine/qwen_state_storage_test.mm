@@ -333,6 +333,9 @@ void testDiskRestore(metal::MetalBackend &backend) {
   const auto images = restoredImage(storage, 0);
   storage.updateLengths(0, published(4096));
   auto source = storage.snapshot(0);
+  // The lane goes on from the state as cached, its codes decoded, as a
+  // restore from it does.
+  require(stateImage(storage, 0) == images, "a snapshot left the lane's state apart from its codes");
   auto write = source->offload({});
   require(write != nullptr, "disk offload not admitted");
   auto disk = write->state();
@@ -460,6 +463,7 @@ void testDirectDiskSnapshot(metal::MetalBackend &backend) {
   const uint64_t before = storage.actualAllocatedBytes();
   auto write = storage.snapshotToDisk(0, {});
   require(write != nullptr, "direct disk snapshot was not admitted");
+  require(stateImage(storage, 0) == images, "a disk snapshot left the lane's state apart from its codes");
   require(storage.actualAllocatedBytes() == before && storage.idleCells() == 0 &&
               storage.idleWindows() == 0,
           "direct disk snapshot took a cache slot");

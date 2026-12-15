@@ -687,6 +687,8 @@ class LauncherTests(unittest.TestCase):
             "--log-reuse-divergence",
             # Gemma 4's alone, as its MTP options are.
             "--image-soft-tokens",
+            "--ane-dense-ffn",
+            "--ane-dense-ffn-precision",
         }
         self.assertIn("--max-memory", flags)
         table = Path(launcher.__file__).resolve().parents[1] / (

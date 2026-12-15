@@ -47,6 +47,7 @@ struct PopupList: View {
     let items: [PopupItem]
     let chosen: String?
     @Binding var highlighted: String?
+    @FocusState private var focused: String?
     /// The height its items scroll in, where they take more room than the panel has; nil where they
     /// all show.
     var height: CGFloat?
@@ -59,7 +60,7 @@ struct PopupList: View {
                 ScrollViewReader { proxy in
                     ScrollView { rows }
                         .frame(height: height)
-                        .onChange(of: highlighted) { _, item in if let item { proxy.scrollTo(item) } }
+                        .onChange(of: highlighted, initial: true) { _, item in if let item { proxy.scrollTo(item) } }
                 }
             } else {
                 rows
@@ -70,6 +71,10 @@ struct PopupList: View {
         .fixedSize()
         .background(Self.ground, in: .rect(cornerRadius: 12))
         .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(.separator) }
+        .onChange(of: highlighted, initial: true) { _, id in focused = id }
+        // Focus moved by anything else, VoiceOver's cursor for one, takes the highlight along, which
+        // Return picks.
+        .onChange(of: focused) { _, id in if let id { highlighted = id } }
     }
 
     private var rows: some View {
@@ -87,6 +92,9 @@ struct PopupList: View {
                     Divider().padding(.horizontal, 8).padding(.vertical, 4)
                 }
                 PopupRow(item: item, chosen: item.id == chosen, highlighted: $highlighted) { choose(item.id) }
+                    .focusable(!item.disabled)
+                    .focused($focused, equals: item.id)
+                    .focusEffectDisabled()
                     .id(item.id)
             }
         }
@@ -143,13 +151,23 @@ private struct PopupRow: View {
     }
 }
 
+/// A borderless window must opt in to receiving keyboard focus. Without an initial first responder,
+/// it gives the first row no focus as it shows: the highlight places the focus.
+private final class PopupPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var initialFirstResponder: NSView? {
+        get { nil }
+        set {}
+    }
+}
+
 /// The open panel of a `PopupMenu`: a borderless child window of the control's, at its trailing
 /// edge, under it or over it as asked where the screen has room, else the other way. One is open at
 /// a time.
 @MainActor @Observable
 final class Popup {
     @ObservationIgnored weak var anchor: NSView?
-    /// The item the pointer or the arrow keys are on.
+    /// The item the pointer, the arrow keys or the keyboard focus are on.
     var highlighted: String?
     private(set) var isOpen = false
     @ObservationIgnored private var panel: NSPanel?
@@ -165,7 +183,9 @@ final class Popup {
         if panel != nil { return close() }
         Self.open?.close()
         guard let anchor, let window = anchor.window else { return }
-        (self.items, self.chosen, self.choose, highlighted) = (items, chosen, choose, nil)
+        (self.items, self.chosen, self.choose) = (items, chosen, choose)
+        // Only a choice opens highlighted: with none, Return and Space close the menu, picking nothing.
+        highlighted = items.first { !$0.disabled && $0.id == chosen }?.id
         var list = PopupList(header: header, items: items, chosen: chosen,
                              highlighted: Binding { self.highlighted } set: { self.highlighted = $0 }) { [weak self] in self?.pick($0) }
         var host = NSHostingView(rootView: list)
@@ -188,14 +208,15 @@ final class Popup {
         let x = control.midX < window.frame.midX ? control.minX : control.maxX - size.width
         let origin = NSPoint(x: min(max(x, screen.minX + 8), screen.maxX - size.width - 8),
                              y: min(max(y, screen.minY + 8), screen.maxY - size.height - 8))
-        let panel = NSPanel(contentRect: NSRect(origin: origin, size: size), styleMask: [.borderless, .nonactivatingPanel],
-                            backing: .buffered, defer: false)
+        let panel = PopupPanel(contentRect: NSRect(origin: origin, size: size), styleMask: .borderless,
+                               backing: .buffered, defer: false)
         panel.isOpaque = false
         panel.backgroundColor = .clear
         // A hairline sets it off, no shadow.
         panel.hasShadow = false
         panel.contentView = host
         window.addChildWindow(panel, ordered: .above)
+        if window.isKeyWindow { panel.makeKey() }
         self.panel = panel
         isOpen = true
         Self.open = self
@@ -207,6 +228,13 @@ final class Popup {
             },
             NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
                 guard let self else { return event }
+                // A sheet or another window can take the keyboard without a click.
+                // Arrow and keypad events can carry .function and .numericPad.
+                guard event.window === panel,
+                      event.modifierFlags.isDisjoint(with: [.command, .control, .option, .shift]) else {
+                    close()
+                    return event
+                }
                 switch event.keyCode {
                 case 125: move(1)
                 case 126: move(-1)
@@ -237,6 +265,7 @@ final class Popup {
         self.panel = nil
         isOpen = false
         panel.ignoresMouseEvents = true
+        if panel.isKeyWindow { panel.parent?.makeKey() }
         Task {
             await NSAnimationContext.runAnimationGroup { context in
                 context.duration = 0.12
@@ -250,6 +279,7 @@ final class Popup {
 
     /// Takes the choice at once, under the panel fading out with it highlighted.
     private func pick(_ id: String) {
+        guard panel != nil else { return } // Ignore a button action delivered during the fade.
         highlighted = id
         let choose = choose
         close()

@@ -14,6 +14,9 @@
 // dev/tests/fixtures/mlx-quantization/fixture.json.
 #include "GgufFixtures.hpp"
 #include "Inkling2Fixtures.hpp"
+#include "MoeFixture.hpp"
+#include "MoeStep.hpp"
+#include "OqhFixture.hpp"
 #include "TestAdmission.hpp"
 #include "TestCheckpoint.hpp"
 #include "model/GgufPreparation.hpp"
@@ -27,6 +30,7 @@
 #include "model/QwenTargetLoader.hpp"
 #include "model/WeightImages.hpp"
 #include "model/WeightLayout.hpp"
+#include "ops/ExecutionPlans.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1161,6 +1165,188 @@ void checkFailedLoad(MetalBackend &backend, const std::filesystem::path &directo
   check(error.find("truncated") != std::string::npos, "a source truncated inside the second chunk fails the load");
   check(images.contents().empty(), "a load that failed keeps no image");
   check(backend.memoryStats().allocatedBytes == before, "a load that failed gives back its image and stagings");
+}
+
+// Two layers compete for exactly one layer's slots. Different words and
+// metadata make a stale hit observable even at the same slot.
+void checkOqhStreaming(MetalBackend &backend, ops::MoeShape shape, ops::BlockMoeWeights a,
+                       const model::gguf::StreamedExperts &source, ops::BlockMoeWeights b,
+                       const model::gguf::StreamedExperts &secondSource) {
+  using splash::test::require;
+  const uint32_t h = shape.hiddenSize, count = shape.experts;
+  // Each row selects its own expert and its neighbor, visiting every slot.
+  std::vector<float> router(count * h);
+  for (uint32_t i = 0; i < count; ++i) {
+    router[i * h + i] = 2;
+    router[i * h + (i + 1) % count] = 1;
+  }
+  shape.trellisExperts = true;
+  const ops::ExecutionPlans plans(backend.capabilities(), ops::Int8Activations::Off);
+  a.router = moe_fixture::floatSegment(backend, router, count, h);
+  b.router = a.router;
+  const auto run = [&](const ops::BlockMoeWeights &w, bool decode, bool partial = false) {
+    const uint32_t rows = decode ? count : 33;
+    const auto plan = plans.moe(shape, ops::QuantizedSegment::kFloat32, rows,
+                                decode ? ops::StepKind::Decode : ops::StepKind::Prefill);
+    moe_fixture::Buffers buffers;
+    moe_fixture::allocate(backend, buffers, plan);
+    auto &m = buffers.moe;
+    std::vector<float> x(plan.inputRows() * h);
+    for (uint32_t row = 0; row < rows; ++row) x[row * h + row % count] = 1;
+    m.input = moe_fixture::bfloatBuffer(backend, x, "input");
+    m.residual = moe_fixture::zeros(backend, rows * h * 2, "residual");
+    m.output = moe_fixture::zeros(backend, rows * h * 2, "output");
+    if (decode) {
+      const SplashLaneRows lanes[]{{0, partial ? 2u : rows / 2}, {rows / 2, partial ? 1u : rows / 2}};
+      m.lanes = 2;
+      m.laneRows = moe_fixture::upload(backend, lanes, sizeof(lanes), "lanes");
+    }
+    splash::metal::CommandGraph graph;
+    splash::test::addMoeStep(graph, m, w, plan);
+    static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+    const auto *bits = static_cast<const uint16_t *>(m.output.contents());
+    for (uint32_t i = 0; i < rows * h; ++i) require((bits[i] & 0x7f80) != 0x7f80, "nonfinite oQh expert");
+    return std::vector<uint16_t>(bits, bits + rows * h);
+  };
+  const auto verify = [&](const ops::BlockMoeWeights &w, const ops::BlockMoeWeights &reference) {
+    const auto *table = static_cast<const uint32_t *>(w.slotTable.contents());
+    const auto &planes = *w.chunks.planes();
+    require(planes.size() == MOE_EXPERT_CHUNK_ADDRESSES, "expected a single oQh chunk");
+    for (uint32_t e = 0; e < count; ++e) {
+      require(table[e] < count, "missing routed oQh expert");
+      size_t index = 0;
+      for (const auto *p : {&reference.gate.routed, &reference.up.routed, &reference.down.routed})
+        for (const auto *plane : {&p->plane0, &p->plane1, &p->meta}) {
+          const auto bytes = plane->sizeBytes() / count;
+          const auto *got = static_cast<const uint8_t *>(planes[index++].contents()) + table[e] * bytes;
+          const auto *want = static_cast<const uint8_t *>(plane->contents()) + e * bytes;
+          require(!std::memcmp(got, want, bytes), "wrong oQh slot words, signs or scales");
+        }
+    }
+  };
+  model::StreamedBlocks blocks;
+  blocks.blocks = {source};
+  const auto readers = std::make_shared<model::SsdReaders>(2);
+  const auto options = [&] {
+    return model::ExpertStoreOptions{.memoryBytes = model::ExpertStore::minimumBytes(blocks, shape), .readers = readers};
+  };
+  const auto expected = run(a, true);
+  require(expected != run(b, true), "oQh fixture cannot distinguish layers");
+  {
+    model::ExpertStore fixed(backend, blocks, shape, options());
+    auto lone = a;
+    fixed.bind(0, lone);
+    require(!lone.stream && run(lone, true) == expected, "fixed oQh slots differ from resident experts");
+    verify(lone, a);
+  }
+  blocks.blocks.push_back(secondSource);
+  model::ExpertStore store(backend, blocks, shape, options());
+  auto first = a, second = b;
+  store.bind(0, first);
+  store.bind(1, second);
+  require(first.stream && second.stream && store.stats().slots == count, "oQh fixture must recycle slots");
+  const auto step = [&](bool layerB, bool decode, bool cold) {
+    const auto &w = layerB ? second : first, &ref = layerB ? b : a;
+    const auto before = store.stats().uses[decode];
+    require(run(w, decode) == run(ref, decode), "streamed oQh differs from resident experts");
+    verify(w, ref);
+    const auto after = store.stats().uses[decode];
+    require(after.routed - before.routed == count && after.read - before.read == (cold ? count : 0),
+            "wrong oQh expert cache hits");
+  };
+  // Rows 0, 1 and 4 route experts 7, 0, 1, 3 and 4. The full batch
+  // must reuse those slots and fetch the remaining three.
+  require(run(first, true, true) == run(a, true, true) && store.stats().uses[1].read == 5, "partial oQh decode");
+  require(run(first, true) == expected && store.stats().uses[1].read == count, "mixed hits and misses");
+  step(false, true, false);
+  step(true, false, true);
+  step(true, true, false);
+  step(false, false, true);
+  store.release();
+  splash::test::restoreWeights(store);
+  step(false, true, true);
+}
+
+// Split a fused projection for every expert and a QSA projection for the
+// float path. Ordinal source words distinguish stripes, matrices and slices.
+void checkOqhImage(MetalBackend &backend, const std::filesystem::path &directory) {
+  auto [g, root, manifest] = splash::test::oqhTarget(directory, 8);
+  const auto planner = model::safetensorsTargetPlan(g);
+  model::WeightImages images(backend, "fixture");
+  model::SafetensorsTargetLoader loader(backend, images, root, planner, {}, {},
+                                        model::gguf::Float16Weights::Published, manifest);
+  const model::BlockTargetFormat format{.float32Norms = loader.float32Norms()};
+  const model::MoeExperts experts{.resident = model::residentExpertSlots(backend, g.experts), .experts = g.experts};
+  auto firstLayer = loader.layer(0);
+  static_cast<void>(format.norm(firstLayer, g.hiddenSize, "input-norm"));
+  const auto mixer = model::readQwenMixer(firstLayer, format, g, false);
+  const auto &input = std::get<model::QwenGdnWeights>(mixer).inputProjection;
+  const auto &segments = input.blocks().segments;
+  check(segments.size() == 3 && segments[0].isTrellis() && segments[1].isTrellis() &&
+            segments[2].isFloat() && segments[2].formatId == ops::QuantizedSegment::kFloat32 &&
+            segments[2].columnOffset == 1536 && segments[2].outputSize == 16,
+        "a trellis GDN keeps matching affine beta and alpha as one float segment");
+  static_cast<void>(format.norm(firstLayer, g.hiddenSize, "post-attention-norm"));
+  check(!model::readMoeBlock(firstLayer, g, experts, 0).chunks.empty(), "ordinary MLX experts keep GGUF chunks");
+  firstLayer.finish();
+  const auto readLayer = [&](model::SafetensorsTargetLoader &target) {
+    auto file = target.layer(1);
+    static_cast<void>(format.norm(file, g.hiddenSize, "input-norm"));
+    static_cast<void>(model::readQwenAttention(file, format, g));
+    const auto query = model::readFloatSegment(file, "query"), key = model::readFloatSegment(file, "key");
+    for (const char *norm : {"q-norm", "k-norm"}) static_cast<void>(format.norm(file, 128, norm));
+    static_cast<void>(format.norm(file, g.hiddenSize, "post-attention-norm"));
+    const auto ffn = model::readMoeBlock(file, g, experts, 1);
+    file.finish();
+    check(!ffn.chunks.empty() && file.record().formats.find("oqh3/24") != std::string::npos,
+          "oQh binds resident expert chunks and identifies the code in the weight manifest");
+    return std::tuple{query, key, ffn};
+  };
+  const auto [query, key, ffn] = readLayer(loader);
+  const auto verify = [](const ops::QuantizedSegment &s, uint32_t count, uint32_t rows, uint32_t first,
+                         uint32_t n, uint32_t k, TrellisCode code, uint32_t firstWord, bool shared) {
+    check(s.isTrellis() && s.trellisCode == code && s.inputSize == k && s.outputSize == count * rows &&
+              s.rotIn == k && s.rotOut == 128 && s.plane0.sizeBytes() == count * rows * k / 256 * code * 4 &&
+              s.plane1.sizeBytes() == count * (k + rows) / 8 && s.meta.sizeBytes() == count * rows * 4,
+          "oQh descriptor and compact plane sizes");
+    const auto *words = static_cast<const uint32_t *>(s.plane0.contents());
+    const auto *signs = static_cast<const uint32_t *>(s.plane1.contents());
+    const auto *scales = static_cast<const float *>(s.meta.contents());
+    for (uint32_t i = 0; i < count; ++i) {
+      const uint32_t at = i * n + first, base = i * (k + rows) / 32;
+      // The first two FITQ words of each tile are adjacent in the source
+      // uint4 and four words apart in the prepared image for both widths.
+      for (uint32_t tile = 0; tile < k / 16; ++tile) {
+        const auto *group = words + i * rows * k / 256 * code + tile / 4 * 4 * code;
+        const uint32_t word = at * k / 256 * code + firstWord * (k / 16) + tile * 4;
+        check(group[tile % 4] == word && group[4 + tile % 4] == word + 1, "oQh interleaved K tiles");
+      }
+      check(signs[base] == (shared ? 0 : i * k / 32) && signs[base + k / 32] == at / 32 &&
+              scales[i * rows] == at + 1 && scales[(i + 1) * rows - 1] == at + rows,
+            "oQh per-matrix signs and folded scales");
+    }
+  };
+  verify(query, 1, 512, 0, 640, 512, TrellisT6, 20, true);
+  verify(key, 1, 128, 512, 640, 512, TrellisT6, 20, true);
+  verify(ffn.gate.routed, g.experts, 256, 0, 512, 512, TrellisT3, 0, true);
+  verify(ffn.up.routed, g.experts, 256, 256, 512, 512, TrellisT3, 0, true);
+  verify(ffn.down.routed, g.experts, 512, 0, 512, 256, TrellisT4, 16, false);
+  verify(ffn.up.shared, 1, 256, 256, 512, 512, TrellisT6, 20, true);
+  const auto loaded = bytesOf(images);
+  images.release();
+  splash::test::restoreWeights(images);
+  check(loaded == bytesOf(images), "oQh image restore reproduces compact bytes");
+  const auto streamed = planner.images(loader.checkpoint(), {.streamExperts = true});
+  auto [other, secondRoot, codes] = splash::test::oqhTarget(directory / "second", g.experts, 17);
+  model::WeightImages secondImages(backend, "second");
+  model::SafetensorsTargetLoader second(backend, secondImages, secondRoot, planner, {}, {},
+                                       model::gguf::Float16Weights::Published, codes);
+  const auto next = planner.images(second.checkpoint(), {.streamExperts = true});
+  checkOqhStreaming(backend, g.moeBlockShape(), ffn, streamed.images.at(1).experts.value(),
+                    std::get<2>(readLayer(second)), next.images.at(1).experts.value());
+  g.indexerHeads = 3;
+  splash::test::rejects([&] { model::safetensorsTargetPlan(g).images(loader.checkpoint(), {}); },
+                        "model geometry", "oQh indexer with a different number of heads");
 }
 
 // Each MLX fixture tensor through the production writer, read from a
@@ -2406,6 +2592,7 @@ int main(int argc, char **argv) {
     guarded("preparation of quantized alpha/beta", [&] { checkQuantizedAlphaBeta(backend, directory.path()); });
     guarded("llama.cpp NVFP4", [&] { checkGgufNvfp4(backend, directory.path()); });
     guarded("the target loader", [&] { checkDenseTarget(backend, directory.path()); });
+    guarded("oQh compact images", [&] { checkOqhImage(backend, directory.path()); });
     guarded("MLX sources", [&] { checkMlxSources(backend, directory.path(), argv[3]); });
     guarded("NVFP4 and FP8 sources", [&] { checkFloatSources(backend, directory.path()); });
     guarded("block-scaled FP8 sources", [&] { checkBlockFp8Sources(backend, directory.path()); });

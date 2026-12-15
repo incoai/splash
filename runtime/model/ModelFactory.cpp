@@ -132,7 +132,8 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
         case TargetSource::Safetensors: {
           SafetensorsTargetPlan plan = safetensorsTargetPlan(layout, descriptor.integerSchemes);
           plan.headRows = headRows;
-          SafetensorsTargetLoader loader(backend, images, directory, plan, table, experts, options.weights);
+          SafetensorsTargetLoader loader(backend, images, directory, plan, table, experts, options.weights,
+                                         descriptor.oqh);
           TargetWeights weights = readTarget(backend, images, descriptor, layout, std::ref(loader));
           if (auto *gemma = std::get_if<Gemma4Weights>(&weights))
             gemma->mtp = loadGemma4Mtp(backend, images, directory, gemma->layout,
