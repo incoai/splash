@@ -6,7 +6,8 @@
 //                  [--dispatch-list FILE] [--verify-rows auto|all] [--step-rows T] [--attribute on|off]
 //                  [--census on|off] [--census-cycles N] [--plain R] [--experts on|off] [--chat-tokens FILE]
 //                  [--warmups on|off] [--warmup-widths N] [--serving-check on|off]
-//   decode-profile METALLIB MODEL_ROOT --images HxW[,HxW...] [--cycles K]
+//                  [--max-memory SIZE] [--step-cap 8|16]
+//   decode-profile METALLIB MODEL_ROOT --images HxW[,HxW...] [--cycles K] [--max-memory SIZE]
 //
 // Drives the real model runtime with Metal dispatch profiling enabled, so
 // every dispatch of a prefill command and B1 through B4 DFlash cycles
@@ -16,13 +17,16 @@
 // cycle pays in dispatch boundaries rather than kernel work. --dispatch-list
 // writes the attributed cycles' dispatches in order, one line each: index,
 // pipeline and GPU microseconds, B1's to FILE and Bn's to FILE.Bn. A lane
-// whose answer ends begins it again between cycles, untimed. --prompt FILE[,FILE...] takes each lane's prompt
+// whose answer ends begins it again between cycles, untimed and unattributed.
+// --prompt FILE[,FILE...] takes each lane's prompt
 // from a file of token ids, lane i the (i mod n)th of n files, as a served
 // width's lanes read different text; --widths N profiles B1 through BN.
 // --step-rows has every decode step take T
 // rows (at most 16 and at least one a lane: RuntimeInstrumentation::
 // forceStepRows), for the cost of a step by its rows; --lane-rows R has
-// every width's steps take R rows a lane; --attribute off times
+// every width's steps take R rows a lane, and --step-cap C has those forced
+// steps take lane cap C (8 or 16, StepCosts) in place of the one their rows
+// need, as the start's measured points take theirs; --attribute off times
 // the fused cycles alone and the prompt's fused prefill. --answer-tokens
 // takes at least two tokens and sizes each lane's pages too. --census on adds each width's fused census:
 // --census-cycles N (8) cycles are captured, with their routed experts, and
@@ -56,6 +60,11 @@
 // experts and a PLE table as splash serve's do (tools/LoadOptions.hpp):
 // auto, the default, as serve's memory plan holds them on this Mac
 // (tools::planStreamedParts), off whole, a SIZE through a store of SIZE.
+// --max-memory SIZE holds the memory governor to SIZE, as serve's limit
+// holds the engine's, and the automatic plan of those parts under it, and
+// refuses any allocation past SIZE in all
+// (BackendInstrumentation::capAllocations), so that a run fails as a Mac
+// with less memory would rather than pressing on the host's.
 // Its chat and counting requests are built in in the Qwen families' tokens and Flint's; --chat-tokens FILE gives
 // them in a model's own, as `python -m dev.benchmarks.chat_prompts decode-profile MODEL_ROOT FILE` renders them
 // with its tokenizer and chat template (make benchmark-decode-profile passes it where they are not the built-in
@@ -69,6 +78,7 @@
 #include "engine/Types.hpp"
 #include "model/Runtime.hpp"
 #include "model/RuntimeInstrumentation.hpp"
+#include "model/StepCosts.hpp"
 #include "ops/PageStorage.hpp"
 #include "ops/Vision.hpp"
 #include "metal/BackendInstrumentation.hpp"
@@ -658,12 +668,13 @@ int main(int argc, char **argv) {
                      "[--dispatch-list FILE] [--verify-rows auto|all] [--step-rows T] [--lane-rows R] [--activations auto|bf16] [--attribute on|off] [--census on|off] [--census-cycles N] [--plain R] [--experts on|off] "
                      "[--widths N] "
                      "[--warmups on|off] [--warmup-widths N] [--serving-check on|off] "
+                     "[--max-memory SIZE] [--step-cap 8|16] "
                      "[--prompt chat|counting|FILE[,FILE...]] [--chat-tokens FILE] "
                      "[--step-log on|off] "
                      "[--block-plans on|off] "
                      "[--temperature T [--seed S]] [--thinking-budget TOKENS] [--answer-tokens N]\n"
                      "       decode-profile METALLIB MODEL_ROOT "
-                     "--images HxW[,HxW...] [--cycles K]\n";
+                     "--images HxW[,HxW...] [--cycles K] [--max-memory SIZE]\n";
         return 2;
       }
       uint32_t promptTokens = 512;
@@ -678,11 +689,17 @@ int main(int argc, char **argv) {
       tools::StreamedSettings streamed;
       bool textOptions = false;
       std::string dispatchList;
+      // The most bytes the backend's buffers hold (--max-memory), zero for
+      // what the device holds.
+      uint64_t maxMemory = 0;
       model::VerifyRows verifyRows = model::VerifyRows::Auto;
       std::optional<uint32_t> stepRows;
       // Rows a lane every step takes at every width (--lane-rows), in place
       // of one count of rows for every width (--step-rows).
       std::optional<uint32_t> laneRows;
+      // The lane cap of the steps --step-rows or --lane-rows force
+      // (--step-cap), else the cap their rows need.
+      std::optional<uint32_t> stepCap;
       // The engine's --activations: auto (int8 where the plans take it) or bf16 (none: a decode step's attention
       // queries stay bf16); not given, the model's default (ModelDescriptor::activations).
       std::optional<ops::Int8Activations> int8Activations;
@@ -735,6 +752,9 @@ int main(int argc, char **argv) {
             throw std::invalid_argument("--state-format takes fp32 or bf16");
           stateFormat = value == "fp32" ? ops::GdnStateFormat::Float32 : ops::GdnStateFormat::BFloat16;
           textOptions = true;
+        } else if (option == "--max-memory") {
+          maxMemory = tools::parseBytes(argv[index + 1]);
+          if (!maxMemory) throw std::invalid_argument("--max-memory takes a size such as 24G");
         } else if (tools::takeLoadOption(option, argv[index + 1], loadOptions, &streamed)) {
           textOptions = true;
         } else if (option == "--verify-rows") {
@@ -819,6 +839,12 @@ int main(int argc, char **argv) {
         } else if (option == "--step-rows") {
           stepRows = parseCount(argv[index + 1], "--step-rows");
           textOptions = true;
+        } else if (option == "--step-cap") {
+          stepCap = parseCount(argv[index + 1], "--step-cap");
+          if (*stepCap != model::StepCosts::kNarrowCap && *stepCap != model::StepCosts::kWideCap)
+            throw std::invalid_argument("--step-cap takes " + std::to_string(model::StepCosts::kNarrowCap) + " or " +
+                                        std::to_string(model::StepCosts::kWideCap));
+          textOptions = true;
         } else if (option == "--activations") {
           const std::string_view value(argv[index + 1]);
           if (value != "auto" && value != "bf16")
@@ -840,13 +866,18 @@ int main(int argc, char **argv) {
           throw std::invalid_argument("unknown option");
       }
       if (!grids.empty() && textOptions)
-        throw std::invalid_argument("--images takes no other option than --cycles");
+        throw std::invalid_argument("--images takes no other option than --cycles and --max-memory");
       if (servingCheck && (!warmups || plainRows || stepRows || laneRows))
         throw std::invalid_argument("--serving-check takes --warmups on and forces its own steps");
+      if (stepCap && !stepRows && !laneRows)
+        throw std::invalid_argument("--step-cap needs --step-rows or --lane-rows");
+      if (plainRows && (stepRows || laneRows))
+        throw std::invalid_argument("--plain forces its own steps: it takes no --step-rows or --lane-rows");
 
       const std::filesystem::path root(argv[2]);
       if (!grids.empty()) {
         metal::MetalBackend backend(argv[1]);
+        if (maxMemory) BackendInstrumentation::capAllocations(backend, maxMemory);
         std::printf("device %s, %u encodes per image\n",
                     backend.capabilities().deviceName.c_str(), cycles);
         profileImages(backend, root, grids, cycles);
@@ -859,6 +890,7 @@ int main(int argc, char **argv) {
       std::vector<std::vector<uint32_t>> prompts =
           profilePrompts(descriptor, chatTokens, counting, promptTokens, promptFiles);
       metal::MetalBackend backend(argv[1]);
+      if (maxMemory) BackendInstrumentation::capAllocations(backend, maxMemory);
       // Streamed weights read on a pool of SSD readers, as the engine's do.
       loadOptions.readers = std::make_shared<model::SsdReaders>(model::kSsdReaders);
       ops::ExecutionPlans operators(backend.capabilities(), int8Activations.value_or(descriptor.activations()));
@@ -867,8 +899,8 @@ int main(int argc, char **argv) {
       const uint32_t runtimeLanes = std::max(widths, model::ExecutionLimits::defaultLanes);
       // The routed experts and the PLE table as splash serve's plan holds
       // them, unless --expert-memory or --ple-memory says otherwise.
-      tools::planStreamedParts(backend, root, descriptor, operators, format, stateFormat, runtimeLanes, 0, streamed,
-                               loadOptions);
+      tools::planStreamedParts(backend, root, descriptor, operators, format, stateFormat, runtimeLanes, maxMemory,
+                               streamed, loadOptions);
       model::LoadedModel model =
           model::loadModel(backend, root, descriptor, loadOptions);
       const uint32_t routesPerToken =
@@ -890,8 +922,9 @@ int main(int argc, char **argv) {
       const uint32_t pageCount =
           std::max((pagesPerLane * kvLayout.blockPages() * widths + extentPages - 1) / extentPages * extentPages,
                    model::ExecutionLimits::runwayPages(extentPages, runtimeLanes, kvLayout.blockPages()));
+      const uint64_t workingSet = backend.capabilities().recommendedMaxWorkingSetBytes;
       MemoryGovernor governor(
-          backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1, 1,
+          backend, maxMemory ? std::min(maxMemory, workingSet) : workingSet, 1, 1,
           queryHostMemory, 0);
       // Every allocation through the governor is for a claim: the profile's
       // are a start's, one Floor claim for its whole run.
@@ -947,7 +980,7 @@ int main(int argc, char **argv) {
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - prefillStarted).count());
         static_cast<void>(model::RuntimeInstrumentation::takeStepChoices(executor));
       }
-      model::RuntimeInstrumentation::forceStepRows(executor, stepRows);
+      model::RuntimeInstrumentation::forceStepRows(executor, stepRows, 0.0F, stepCap);
       if (plainRows) model::RuntimeInstrumentation::skipDraft(executor, plainRows);
       model::RuntimeInstrumentation::planBlocks(executor, blockPlans);
 
@@ -1045,7 +1078,8 @@ int main(int argc, char **argv) {
       const model::ExpertStore *experts = model.expertStore();
       auto profileWidth = [&](const char *title, std::span<Lane> active) {
         if (laneRows)
-          model::RuntimeInstrumentation::forceStepRows(executor, *laneRows * static_cast<uint32_t>(active.size()));
+          model::RuntimeInstrumentation::forceStepRows(executor, *laneRows * static_cast<uint32_t>(active.size()), 0.0F,
+                                                       stepCap);
         std::vector<CycleTiming> fused;
         static_cast<void>(model::RuntimeInstrumentation::takeStepChoices(executor));
         answerCycles.clear();

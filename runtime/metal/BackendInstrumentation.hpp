@@ -79,6 +79,12 @@ public:
   // them. decode-profile's census times parts of a captured cycle with them.
   static void captureCommands(MetalBackend &backend, bool enabled);
   [[nodiscard]] static std::vector<CapturedCommand> takeCapturedCommands(MetalBackend &backend);
+  // From now on an allocation (allocateBuffer, restoreMemory,
+  // wrapSharedMemory) that would take the bytes the backend's buffers hold
+  // (MetalMemoryStats::allocatedBytes, Metal's allocatedSize) past `bytes`
+  // throws MetalAllocationError with the accounting as it was, as a Mac with
+  // less memory would refuse it; zero lifts the cap.
+  static void capAllocations(MetalBackend &backend, uint64_t bytes);
   // Whether awake host steps spin (HostStepGpu::Awake): the backend's check
   // that a GPU spin sees the CPU end it, run now unless one decided; nothing
   // while no check decided (every spin started after its release, the GPU

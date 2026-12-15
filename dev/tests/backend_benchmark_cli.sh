@@ -56,4 +56,17 @@ for output in "$work/reference" "$work/alias"; do
     fi
     test ! -s "$work/out"
 done
+
+# --max-memory takes a size as serve's does; anything else is refused before a
+# device or metallib is opened.
+for value in 0 -1 1x 1.5G 24GB ''; do
+    status=0
+    "$binary" "$work/missing.metallib" "$model" --max-memory "$value" >"$work/out" 2>"$work/err" || status=$?
+    if [ "$status" -ne 1 ] || ! grep -Fqx 'backend-benchmark: --max-memory takes a size such as 24G' "$work/err" ||
+        [ -s "$work/out" ]; then
+        echo "backend-benchmark did not refuse --max-memory '$value'" >&2
+        cat "$work/err" >&2
+        exit 1
+    fi
+done
 echo 'backend-benchmark CLI validation: PASS'
