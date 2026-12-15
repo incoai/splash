@@ -232,8 +232,10 @@ uint32_t ExecutionPlans::hyperNormGroupRows(uint32_t rows) const {
   return HyperConnection::normGroupRows(rows, calibration().cores, calibration().hyperNorm.rowThreadgroupsPerCore);
 }
 
-MoePlan ExecutionPlans::moe(MoeShape shape, uint32_t routerFormat, uint32_t rows, StepKind step) const {
-  const MoeConfig config = selectMoe(calibration(), linear_.int8Activations(), step, shape, routerFormat, rows);
+MoePlan ExecutionPlans::moe(MoeShape shape, uint32_t routerFormat, uint32_t rows, StepKind step,
+                            MoeChaining chaining) const {
+  const MoeConfig config =
+      selectMoe(calibration(), linear_.int8Activations(), step, shape, routerFormat, rows, chaining);
   if (config.int8Passes) Int8PathsTaken::mark(taken_->prefillTile);
   return MoE::plan(shape, rows, config);
 }

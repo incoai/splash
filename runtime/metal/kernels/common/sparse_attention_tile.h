@@ -1,6 +1,7 @@
 #pragma once
 
 #include "metal/kernels/common/kv_nvfp4.h"
+#include "metal/kernels/common/kv_packed.h"
 #include "metal/kernels/common/paged_attention_tile.h"
 
 // Sparse paged attention: a tile of RowsPerTile query rows of one KV head
@@ -15,7 +16,9 @@
 // blocks it does not attend and past its causal end; the step's values then
 // take the keys' place for PV. A format whose stage is not its pages'
 // element (NVFP4's, staged BF16) expands each block of a token's values into
-// the stage as it gathers it, and the tile is then its staged format's.
+// the stage as it gathers it, and the tile is then its staged format's; a
+// rotated format stages INT8's codes as they are and its 4-bit codes
+// expanded to their int8 levels (kv_packed.h), and runs INT8's arithmetic.
 // Splits share the list out in equal runs of whole partition units.
 
 // The list entry of a step's slot past the list's end.
@@ -109,6 +112,48 @@ inline uint splash_sparse_place(threadgroup const uint *entries, threadgroup con
     return (entries[slot] >> SPLASH_ATTENTION_BLOCK_ROW_BITS) % (SplashKvPageTokens / SplashSparseBlockTokens);
 }
 
+// A rotated format's gather of one plane (keys or, Values, values, both
+// token-major) into its INT8 stage, 16 bytes of a page a thread at a time: a
+// row of 4-bit codes (two a byte) becomes 32 int8 levels for each 16
+// bytes, one group of the row (kv_packed.h). Tokens of a slot past the
+// list's end are zero, so that their products are too.
+template <uint KVHeads, uint HeadDim, typename CacheElement, uint Tokens, bool Located, bool Values>
+inline void splash_sparse_gather_rotated(threadgroup int8_t *stage, threadgroup const uint *entries,
+                                         threadgroup const SplashKvPage *pages, threadgroup const uint *places,
+                                         const SplashKvAddressing<KVHeads, HeadDim, CacheElement> addressing,
+                                         uint thread_index) {
+  using Planes = SplashKvPlanes<CacheElement>;
+  constexpr uint D = HeadDim;
+  constexpr uint Bits = Values ? Planes::ValueBits : Planes::KeyBits;
+  constexpr uint Packing = Bits < 8 ? 2 : 1;
+  constexpr uint RowChunks = D / Packing / 16;
+  for (uint chunk = thread_index; chunk < Tokens * RowChunks; chunk += 256) {
+    const uint token = chunk / RowChunks;
+    const uint slot = token / SplashSparseBlockTokens;
+    const bool listed = entries[slot] != SplashSparseNoEntry;
+    uint4 data = 0;
+    device const uchar *slab = nullptr;
+    uint row_chunk = 0;
+    if (listed) {
+      const uint page_token = splash_sparse_place<Located>(entries, places, slot) * SplashSparseBlockTokens +
+                              token % SplashSparseBlockTokens;
+      const SplashKvPageTensors<CacheElement> tensors = addressing.page(pages[slot]);
+      slab = Values ? reinterpret_cast<device const uchar *>(tensors.values)
+                    : reinterpret_cast<device const uchar *>(tensors.keys);
+      row_chunk = page_token * RowChunks + chunk % RowChunks;
+      data = reinterpret_cast<device const uint4 *>(slab)[row_chunk];
+    }
+    threadgroup uint4 *target = reinterpret_cast<threadgroup uint4 *>(stage + token * D) + chunk % RowChunks * Packing;
+    if constexpr (Packing == 1)
+      target[0] = data;
+    else if (listed)
+      splash_kv_expand_token_chunk<HeadDim, Bits>(slab, row_chunk, data, reinterpret_cast<threadgroup char4 *>(target));
+    else
+      for (uint i = 0; i < 8; ++i)
+        reinterpret_cast<threadgroup char4 *>(target)[i] = char4(0);
+  }
+}
+
 // Copies one tensor's rows of the step's tokens (keys or values, both
 // token-major) into the stage, 16 bytes a thread at a time, or for NVFP4 a
 // block of 16 dimensions, its 8 code bytes and scale byte, as 16 BF16s;
@@ -142,6 +187,13 @@ inline void splash_sparse_gather(
       target[0] = low;
       target[1] = high;
     }
+  } else if constexpr (SplashKvPlanes<CacheElement>::Rotated) {
+    if (values)
+      splash_sparse_gather_rotated<KVHeads, HeadDim, CacheElement, Tokens, Located, true>(
+          stage, entries, pages, places, addressing, thread_index);
+    else
+      splash_sparse_gather_rotated<KVHeads, HeadDim, CacheElement, Tokens, Located, false>(
+          stage, entries, pages, places, addressing, thread_index);
   } else {
     static_assert(splash_kv_element_per_dimension<CacheElement>(), "a format of one element a dimension");
     constexpr uint RowChunks = D * sizeof(CacheElement) / 16;

@@ -8,9 +8,11 @@
 #endif
 
 // The epsilon of each vision tower's LayerNorms, which its GGUF must state:
-// Qwen3.5's and Inkling 2's; unsuffixed, as SPLASH_RMS_EPSILON.
+// Qwen3.5's, Inkling 2's and Hy4's (for its LayerNorms and the RMSNorm before
+// its merger); unsuffixed, as SPLASH_RMS_EPSILON.
 #define SPLASH_VISION_NORM_EPSILON 1e-6
 #define SPLASH_INKLING_VISION_NORM_EPSILON 1e-5
+#define SPLASH_HY4_VISION_NORM_EPSILON 1e-5
 // The base of Inkling 2's axial RoPE, transformers' default, which a
 // config states only as rope_parameters.rope_theta.
 #define SPLASH_INKLING_VISION_ROPE_THETA 10000.0
@@ -35,6 +37,15 @@ struct InklingPatchifyParams {
 
 static_assert(sizeof(InklingPatchifyParams) == 16,
               "Inkling patchify parameters are 16 bytes on both sides");
+// Hy4's newline rows: merged_width tokens of each of the merged rows, then
+// the newline embedding, width values each.
+struct VisionNewlineParams {
+  uint32_t merged_width;
+  uint32_t width;
+};
+
+static_assert(sizeof(VisionNewlineParams) == 8,
+              "Vision newline parameters are 8 bytes on both sides");
 
 struct VisionQkvParams {
   uint32_t tokens;

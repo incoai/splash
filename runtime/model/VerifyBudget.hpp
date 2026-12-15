@@ -11,7 +11,7 @@
 // of 1, and a row's chance its own times its parent's (DraftTreeParams):
 // greedy lanes fit theirs to the last kLabels labels of their trees' rows,
 // sampled lanes, whose drawn children their verify rows' rejection sampling
-// accepts, apart.
+// accepts, apart, each under a prior (kPrior, or a draft's own).
 #include "metal/abi/ExecutionGeometry.h"
 #include "ops/LaneRows.hpp"
 
@@ -51,6 +51,22 @@ public:
   // accepts them at (over tenths of the chance), where a fit of those rows
   // pooled over both targets gives 0.016 and 0.008.
   static constexpr Acceptance kPrior{0.7F, {0.0F, -0.35F, -0.8F, -0.75F, -0.75F, -0.85F, -0.45F}};
+  // Hy4-flash's MTP chain: match rates 0.60, 0.55 and 0.50 of its three
+  // drafts, each given the last. Its lanes learn their own.
+  static constexpr Acceptance kMtpPrior{0.0F, {0.405465F, 0.200671F, 0.0F}};
+  // Hy4-flash's DFly2 block: its causal chain of eight slots on greedy text
+  // kept its rows at 0.69, 0.49, 0.36, 0.22, 0.13, 0.10 and 0.07, here the
+  // logits of each row given the last (the last two taken as the fifth's
+  // 0.67). A property of the drafter's outputs, not of the Mac.
+  static constexpr Acceptance kDflyPrior{0.0F, {0.78F, 0.95F, 0.98F, 0.51F, 0.41F, 0.69F, 0.69F}};
+  // DFly2's drafts by the confidence its block gives each, the feature the
+  // confidence's logit (Hy4Draft::readConfidence): fitted to what the target
+  // kept, the slope is 1.2 to 1.35 and the intercepts within 0.45 of none at
+  // every position.
+  static constexpr Acceptance kDflyConfidencePrior{1.25F, {}};
+
+  // Cycles whose acceptance model starts from `prior`, and is held to it.
+  explicit VerifyBudget(const Acceptance &prior = kPrior) : prior_(prior), acceptance_{prior, prior} {}
 
   // A label: a draft row at proposal position `position` (its depth less
   // one), whose draft probability had logit `feature`, under a parent its
@@ -94,9 +110,10 @@ public:
   // The labels kept of the lanes that sample, or of the greedy ones, oldest
   // first.
   [[nodiscard]] std::vector<Label> labels(bool samples) const;
-  // The maximum a posteriori model of `labels` under the prior, by damped
+  // The maximum a posteriori model of `labels` under `prior`, by damped
   // Newton steps from `start`.
-  [[nodiscard]] static Acceptance fit(std::span<const Label> labels, const Acceptance &start);
+  [[nodiscard]] static Acceptance fit(std::span<const Label> labels, const Acceptance &start,
+                                      const Acceptance &prior = kPrior);
   // A lane's chances for a cycle's choice of rows (StepCosts): the estimates
   // that the target accepts each row its tree would add past its anchor,
   // best first, no more of them than its tree's `depth` (its output left
@@ -114,6 +131,7 @@ public:
                                                       uint32_t depth);
 
 private:
+  Acceptance prior_ = kPrior;
   // The greedy lanes', then the sampled ones'.
   std::array<Acceptance, 2> acceptance_{kPrior, kPrior};
   std::array<std::vector<Label>, 2> labels_;

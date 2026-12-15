@@ -13,9 +13,12 @@
 namespace splash::ops {
 
 StoredRows::StoredRows(metal::MetalBuffer rows, uint32_t formatId) : rows(std::move(rows)), formatId(formatId) {
-  if (formatId >= GGUF_FMT_COUNT) throw std::invalid_argument("unsupported embedding format");
+  if (formatId >= GGUF_FMT_COUNT && formatId != GGUF_ROW_F8_E4M3) throw std::invalid_argument("unsupported embedding format");
 }
-const QuantFormat &StoredRows::format() const noexcept { return kQuantFormats[formatId]; }
+const QuantFormat &StoredRows::format() const noexcept {
+  static constexpr QuantFormat e4m3{43, 1, 1, 0, 0, 0, 0, "e4m3"};
+  return formatId == GGUF_ROW_F8_E4M3 ? e4m3 : kQuantFormats[formatId];
+}
 
 void Embedding::add(metal::CommandGraph &graph, metal::MetalBuffer tokens,
                     const EmbeddingWeights &table, metal::MetalBuffer output,
@@ -28,7 +31,7 @@ void Embedding::add(metal::CommandGraph &graph, metal::MetalBuffer tokens,
   const StoredRows &stored = table.rows();
   const QuantFormat &format = stored.format();
   // Every token's row as stored, which the gather reads (kernels/shared/embedding.metal).
-  const uint64_t rowBytes = quant_stored_row_bytes(stored.formatId, table.inputSize);
+  const uint64_t rowBytes = gguf_stored_row_bytes(stored.formatId, table.inputSize);
   if (!rowBytes) throw std::invalid_argument("token rows take whole blocks of their format");
   requireBytes(stored.rows, uint64_t{table.outputSize} * rowBytes, "token table");
   const GgufEmbedParams params{rows, table.outputSize, table.inputSize};

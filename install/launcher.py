@@ -242,13 +242,19 @@ def _ensure_installed(selection):
     ]
     for flag, value in (
         ("--revision", selection.revision),
-        ("--draft-model", selection.draft_model),
+        *(
+            ("--draft-model", draft)
+            for draft in model_artifacts.draft_models(selection.draft_model)
+        ),
         ("--draft-revision", selection.draft_revision),
     ):
         if value is not None:
             command[-1:-1] = [flag, value]
     if selection.language_only:
         command.insert(-1, "--language-only")
+    # Refused before any download for a model whose family serves less.
+    if selection.max_context is not None:
+        command += ["--max-context", str(selection.max_context)]
     # Its messages go on to the terminal; its failure, an error event
     # (install/models.py main), is what the launcher records. The installer
     # prints that failure on stderr itself, so only one it ended without is
@@ -299,9 +305,13 @@ def _prepare_local_model(args, locks, *, installed=None):
         if not model_artifacts.local_draft(draft):
             draft = None
     for flag, value in (
-        ("--draft-model", draft),
+        *(("--draft-model", draft) for draft in model_artifacts.draft_models(draft)),
         ("--mmproj", args.mmproj),
         ("--lora", args.lora),
+        (
+            "--max-context",
+            None if args.max_context is None else str(args.max_context),
+        ),
     ):
         if value is not None:
             command = [*command, flag, value]
@@ -499,6 +509,7 @@ def _prepare_start(args, locks):
         language_only=args.language_only,
         draft_model=args.draft_model,
         draft_revision=args.draft_revision,
+        max_context=args.max_context,
     )
     local_draft = model_artifacts.local_draft(args.draft_model)
     offline = args.offline or os.environ.get("HF_HUB_OFFLINE", "").upper() in {
@@ -881,9 +892,13 @@ def parse_args(argv=None):
     model.add_argument(
         "--draft-model",
         type=model_artifacts.parse_draft_model,
+        action="append",
         metavar="DRAFT",
         help="override the family's default DFlash2 draft with a repository or local "
-        "directory containing BF16 draft weights (a local directory with --model-dir)",
+        "directory containing BF16 draft weights (a local directory with --model-dir); "
+        "for Hy4-flash, its DFly2 GGUF, the Hy4-flash GGUF a target without an MTP "
+        "block borrows one from, or none to decode without a draft (repeatable "
+        "for Hy4-flash, to name its DFly2 draft and that GGUF)",
     )
     model.add_argument(
         "--draft-revision",
@@ -932,6 +947,10 @@ def parse_args(argv=None):
         except argparse.ArgumentTypeError as error:
             parser.error(f"SPLASH_PORT: {error}")
     if args.command == "serve":
+        try:
+            args.draft_model = model_artifacts.draft_selection(args.draft_model)
+        except model_artifacts.ModelError as error:
+            parser.error(f"argument --draft-model: {error}")
         if args.model_dir is not None:
             for flag, value in (
                 ("--revision", args.revision),
@@ -939,9 +958,19 @@ def parse_args(argv=None):
             ):
                 if value is not None:
                     parser.error(f"{flag} cannot be used with --model-dir")
-            if args.draft_model is not None and not Path(args.draft_model).is_dir():
+            # A GGUF file is Hy4-flash's DFly2, or the Hy4-flash GGUF it
+            # borrows an MTP block from, which the installer tells apart and
+            # checks against the target.
+            if any(
+                draft != model_artifacts.NO_DRAFT
+                and not Path(draft).is_dir()
+                and not model_artifacts.is_gguf_file(draft)
+                for draft in model_artifacts.draft_models(args.draft_model)
+            ):
                 parser.error(
-                    "--draft-model must be a local DFlash2 draft directory with --model-dir"
+                    "--draft-model must be a local DFlash2 draft directory, a "
+                    "Hy4-flash DFly2 GGUF or GGUF holding an MTP block, or "
+                    f"{model_artifacts.NO_DRAFT} with --model-dir"
                 )
         elif args.mmproj is not None:
             parser.error("--mmproj requires --model-dir")

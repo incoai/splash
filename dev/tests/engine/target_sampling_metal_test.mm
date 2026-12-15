@@ -3615,6 +3615,397 @@ void childTestsOfTheSelectorsDraws(MetalBackend &backend, const SamplingPolicy &
   require(children >= 2, variant + "too few children were walked to check their selections");
 }
 
+// draft_chain_draw's proposal from a draft row under `policy` (ChainDrawParams),
+// in double: the row's kCandidates largest selectable logits, the larger first
+// and the lower id among equal ones (SPLASH_NO_TOKEN past them), the prefix of
+// them the policy keeps, and the draft's probabilities of them. Close where a
+// cut lies within float rounding of its threshold.
+struct ChainProposal final {
+  std::array<uint32_t, kCandidates> ids{};
+  std::array<double, kCandidates> q{};
+  uint32_t kept = 0;
+  bool close = false;
+};
+
+ChainProposal referenceChain(const float *row, uint32_t vocabulary, const SamplingPolicy &policy) {
+  ChainProposal result;
+  result.ids.fill(SPLASH_NO_TOKEN);
+  std::vector<uint32_t> order;
+  for (uint32_t token = 0; token < vocabulary; ++token)
+    if (const uint32_t bits = std::bit_cast<uint32_t>(row[token]);
+        (bits & 0x7fffffffU) <= 0x7f800000U && bits != 0xff800000U)
+      order.push_back(token);
+  std::sort(order.begin(), order.end(),
+            [&](uint32_t a, uint32_t b) { return row[a] > row[b] || (row[a] == row[b] && a < b); });
+  const auto count = static_cast<uint32_t>(std::min<size_t>(kCandidates, order.size()));
+  std::copy_n(order.begin(), count, result.ids.begin());
+  if (!count)
+    return result;
+  std::array<double, kCandidates> weights{};
+  for (uint32_t i = 0; i < count; ++i) {
+    weights[i] = std::exp((double(row[result.ids[i]]) - double(row[result.ids[0]])) / policy.temperature);
+    result.close = result.close || weights[i] < 1e-30 ||
+                   (policy.minP > 0.0F && std::fabs(weights[i] - policy.minP) < 1e-5);
+    if (result.kept == i && weights[i] >= policy.minP && weights[i] > 0.0)
+      result.kept = i + 1;
+  }
+  if (policy.topK && policy.topK < result.kept)
+    result.kept = policy.topK;
+  double total = std::accumulate(weights.begin(), weights.begin() + result.kept, 0.0);
+  if (policy.topP < 1.0F) {
+    const double nucleus = double(policy.topP) * total;
+    double cumulative = 0.0;
+    for (uint32_t i = 0; i < result.kept; ++i) {
+      cumulative += weights[i];
+      result.close = result.close || std::fabs(cumulative - nucleus) < 1e-5 * total;
+      if (cumulative >= nucleus) {
+        result.kept = i + 1;
+        break;
+      }
+    }
+    total = std::accumulate(weights.begin(), weights.begin() + result.kept, 0.0);
+  }
+  for (uint32_t i = 0; i < result.kept; ++i)
+    result.q[i] = weights[i] / total;
+  return result;
+}
+
+// The candidate index a chain row's uniform draws from q by its cumulative
+// sums; close where the point lies within float rounding of an interval's end.
+uint32_t referenceChainDraw(const ChainProposal &proposal, double uniform, bool &close) {
+  double cumulative = 0.0;
+  for (uint32_t i = 0; i < proposal.kept; ++i) {
+    close = close || std::fabs(uniform - cumulative) < 1e-5;
+    cumulative += proposal.q[i];
+    if (uniform < cumulative)
+      return i;
+  }
+  close = true;
+  return proposal.kept ? proposal.kept - 1 : 0;
+}
+
+// One step of draft_chain_draw against the reference: rows of production and
+// other policies, of ties, of fewer than 16 selectable logits (-inf and NaN
+// elsewhere) and of none, drawn to lanes out of order, at two positions:
+// each sampled row's candidates exactly, its probabilities within 1e-5, its
+// draw, and its token; a greedy row's token and its lane's candidates,
+// probabilities and draws as they were, and a row of no selectable logit's
+// token as it was, with no candidate, no probability and no draw.
+void chainDrawsMatchTheReference(MetalBackend &backend) {
+  constexpr uint32_t vocabulary = 1003, kChainRows = kLanes;
+  constexpr float kInfinity = std::numeric_limits<float>::infinity();
+  Random random(0x63686e31);
+  DraftSelectorBuffers buffers{};
+  buffers.candidates = allocate(backend, uint64_t{kLanes} * kPositions * kCandidates * sizeof(uint32_t));
+  buffers.treeNext = allocate(backend, uint64_t{kLanes} * kBlock * kCandidates * sizeof(float));
+  buffers.treeDraws = allocate(backend, uint64_t{kLanes} * kBlock * kChildren);
+  buffers.partialIds = allocate(backend, uint64_t{kLanes} * SPLASH_CHAIN_DRAW_SHARDS * kCandidates * sizeof(uint32_t));
+  buffers.partialValues = allocate(backend, uint64_t{kLanes} * SPLASH_CHAIN_DRAW_SHARDS * kCandidates * sizeof(float));
+  const MetalBuffer logits = allocate(backend, uint64_t{kChainRows} * vocabulary * sizeof(float));
+  const MetalBuffer tokens = allocate(backend, uint64_t{kChainRows} * sizeof(uint32_t));
+  auto *rows = static_cast<float *>(logits.contents());
+  auto *out = static_cast<uint32_t *>(tokens.contents());
+  const auto *candidates = static_cast<const uint32_t *>(buffers.candidates.contents());
+  const auto *next = static_cast<const float *>(buffers.treeNext.contents());
+  const auto *draws = static_cast<const uint8_t *>(buffers.treeDraws.contents());
+  const auto policy = [](uint32_t topK, float temperature, float topP, float minP) {
+    SamplingPolicy result{topK, temperature, topP};
+    result.minP = minP;
+    return result;
+  };
+  struct Config final {
+    uint32_t position;
+    std::array<uint32_t, kChainRows> lanes;
+    std::array<SamplingPolicy, kChainRows> policies;
+  };
+  // Row 0 spikes, row 1 spikes with the best tied four ways, row 2 seven
+  // selectable logits, row 3 greedy, rows 4-7 (the lanes past four) spike
+  // with one more greedy row; then row 2 has none.
+  static_assert(kChainRows == 8, "the configs name eight lanes");
+  const std::array<Config, 2> configs{
+      Config{0,
+             {2, 0, 3, 1, 6, 4, 7, 5},
+             {policy(20, 0.9F, 0.95F, 0.0F), policy(0, 1.0F, 1.0F, 0.0F), policy(5, 0.7F, 1.0F, 0.0F),
+              SamplingPolicy{}, policy(20, 0.9F, 0.95F, 0.0F), SamplingPolicy{}, policy(0, 1.0F, 1.0F, 0.0F),
+              policy(5, 0.7F, 1.0F, 0.0F)}},
+      Config{5,
+             {0, 1, 2, 3, 4, 5, 6, 7},
+             {policy(0, 1.2F, 0.8F, 0.05F), policy(3, 1.0F, 0.5F, 0.0F), policy(20, 1.0F, 0.95F, 0.0F),
+              SamplingPolicy{}, policy(3, 1.0F, 0.5F, 0.0F), SamplingPolicy{}, policy(0, 1.2F, 0.8F, 0.05F),
+              policy(20, 1.0F, 0.95F, 0.0F)}}};
+  uint32_t checked = 0;
+  for (uint32_t c = 0; c < configs.size(); ++c) {
+    const Config &config = configs[c];
+    for (uint32_t trial = 0; trial < 8; ++trial) {
+      const std::string label = "chain draw config " + std::to_string(c) + " trial " + std::to_string(trial);
+      for (uint32_t row = 0; row < kChainRows; ++row)
+        fillRow(rows + uint64_t{row} * vocabulary, vocabulary, random);
+      float *tied = rows + vocabulary;
+      const std::vector<uint32_t> best = referenceBest(tied, vocabulary, 4);
+      for (const uint32_t token : best)
+        tied[token] = tied[best[0]];
+      float *sparse = rows + 2 * uint64_t{vocabulary};
+      if (c == 0) {
+        std::vector<float> kept(7);
+        std::vector<uint32_t> ids(7);
+        for (uint32_t i = 0; i < 7; ++i) {
+          ids[i] = 3 + random.next() % (vocabulary - 3);
+          kept[i] = 2.0F * random.unit();
+        }
+        std::fill_n(sparse, vocabulary, -kInfinity);
+        sparse[random.next() % vocabulary] = std::numeric_limits<float>::quiet_NaN();
+        for (uint32_t i = 0; i < 7; ++i)
+          sparse[ids[i]] = kept[i];
+      } else {
+        std::fill_n(sparse, vocabulary, -kInfinity);
+        sparse[7] = std::numeric_limits<float>::quiet_NaN();
+      }
+      std::memset(buffers.candidates.contents(), 0x5a, buffers.candidates.sizeBytes());
+      std::memset(buffers.treeNext.contents(), 0x5a, buffers.treeNext.sizeBytes());
+      std::memset(buffers.treeDraws.contents(), 0x5a, buffers.treeDraws.sizeBytes());
+      std::array<ChainDrawRow, kChainRows> chain{};
+      for (uint32_t row = 0; row < kChainRows; ++row) {
+        const SamplingPolicy &p = config.policies[row];
+        out[row] = 900 + row;
+        chain[row] = {config.lanes[row], p.samples(), p.temperature, p.topK, p.topP, p.minP,
+                      0.5F * (random.unit() + 1.0F)};
+      }
+      CommandGraph graph;
+      DraftSelector::addChainDraw(graph, vocabulary, logits, tokens, buffers, config.position, chain);
+      static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+      for (uint32_t row = 0; row < kChainRows; ++row) {
+        const uint32_t lane = config.lanes[row];
+        const std::string where = label + " row " + std::to_string(row);
+        const uint32_t *ids = candidates + (uint64_t{lane} * kPositions + config.position) * kCandidates;
+        const float *q = next + (uint64_t{lane} * kBlock + config.position) * kCandidates;
+        const uint8_t *drawn = draws + (uint64_t{lane} * kBlock + config.position) * kChildren;
+        if (!chain[row].samples) {
+          require(out[row] == 900 + row, where + ": a greedy row's token changed");
+          for (uint32_t i = 0; i < kCandidates; ++i) {
+            uint32_t bits = 0;
+            std::memcpy(&bits, q + i, sizeof(bits));
+            require(ids[i] == 0x5a5a5a5aU && bits == 0x5a5a5a5aU, where + ": a greedy row's lane was written");
+          }
+          for (uint32_t child = 0; child < kChildren; ++child)
+            require(drawn[child] == 0x5a, where + ": a greedy row's lane drew");
+          continue;
+        }
+        const ChainProposal reference =
+            referenceChain(rows + uint64_t{row} * vocabulary, vocabulary, config.policies[row]);
+        require(!reference.close, where + ": the test's policy cut is ambiguous");
+        for (uint32_t i = 0; i < kCandidates; ++i) {
+          require(ids[i] == reference.ids[i], where + ": candidate " + std::to_string(i) + " is " +
+                                                  std::to_string(ids[i]) + ", not " +
+                                                  std::to_string(reference.ids[i]));
+          require(std::fabs(q[i] - reference.q[i]) < 1e-5,
+                  where + ": candidate " + std::to_string(i) + "'s probability is " + std::to_string(q[i]) +
+                      ", not " + std::to_string(reference.q[i]));
+        }
+        for (uint32_t child = 1; child < kChildren; ++child)
+          require(drawn[child] == 0xff, where + ": a chain row drew more than one child");
+        if (!reference.kept) {
+          require(drawn[0] == 0xff && out[row] == 900 + row, where + ": a row of no selectable logit drew");
+          ++checked;
+          continue;
+        }
+        bool close = false;
+        const uint32_t index = referenceChainDraw(reference, chain[row].uniform, close);
+        if (!close)
+          require(drawn[0] == index, where + ": drew candidate " + std::to_string(drawn[0]) + ", not " +
+                                         std::to_string(index));
+        require(drawn[0] < reference.kept && out[row] == reference.ids[drawn[0]],
+                where + ": the token is not the drawn candidate");
+        ++checked;
+      }
+    }
+  }
+  require(checked == 2 * 8 * 6, "the chain draws checked too few rows");
+}
+
+// Speculative sampling of a chain draft_chain_draw draws selects from the
+// target, Monte Carlo: each of four lanes drafts two tokens, each a draw from
+// its draft row under the lane's policy, the second from a row that depends
+// on the first; the target verifies anchor, first draft and second draft as
+// a chain. Three lanes' first rows put draft mass on a token the target
+// excludes and leave most of the target's mass outside their 16 candidates;
+// the fourth's has five selectable logits (-inf and a NaN elsewhere). Over
+// 1500 runs the anchor's selection follows the target's distribution, the
+// first draft's, where acceptance walked to it, the target's at that draft
+// (chi-squares as childTestsOnTrees', for two drafts walked 300 times or
+// more), and the drafts are accepted at the rate speculative sampling gives,
+// sum min(p, q) at each step, within five standard deviations.
+void chainDraws(MetalBackend &backend, const SamplingPolicy &policy) {
+  constexpr uint32_t vocabulary = 1003, kRuns = 1500, kTreeRows = 3;
+  constexpr float kInfinity = std::numeric_limits<float>::infinity();
+  Sampling sampling(vocabulary);
+  const Batch batch = makeBatch(backend, vocabulary, kLanes);
+  const MetalBuffer table = penaltyTable(backend, vocabulary);
+  const std::array<uint32_t, kLanes> tableRows{};
+  const std::vector<SamplingPolicy> policies(kLanes, policy);
+  const std::string variant = "chain draws at temperature " + std::to_string(policy.temperature) + ", top-k " +
+                              std::to_string(policy.topK) + ", top-p " + std::to_string(policy.topP) + ", min-p " +
+                              std::to_string(policy.minP) + ": ";
+  Random random(0x63686e32);
+  const TreeTargets t = treeTargets(vocabulary, policy, false, random);
+  DraftSelectorBuffers buffers{};
+  buffers.candidates = batch.buffers.candidates;
+  buffers.treeNext = batch.buffers.treeNext;
+  buffers.treeDraws = batch.buffers.treeDraws;
+  buffers.partialIds = allocate(backend, uint64_t{kLanes} * SPLASH_CHAIN_DRAW_SHARDS * kCandidates * sizeof(uint32_t));
+  buffers.partialValues = allocate(backend, uint64_t{kLanes} * SPLASH_CHAIN_DRAW_SHARDS * kCandidates * sizeof(float));
+  const MetalBuffer first = allocate(backend, uint64_t{kLanes} * vocabulary * sizeof(float));
+  const MetalBuffer second = allocate(backend, uint64_t{kLanes} * vocabulary * sizeof(float));
+  const MetalBuffer firstTokens = allocate(backend, kLanes * sizeof(uint32_t));
+  const MetalBuffer secondTokens = allocate(backend, kLanes * sizeof(uint32_t));
+  auto *firstRows = static_cast<float *>(first.contents());
+  auto *secondRows = static_cast<float *>(second.contents());
+  auto *drafted = static_cast<uint32_t *>(firstTokens.contents());
+  auto *redrafted = static_cast<uint32_t *>(secondTokens.contents());
+  // The first draft rows: the target's six likeliest tokens and ten others,
+  // the heaviest of them one the target never selects; the fourth lane's of
+  // five of those tokens alone.
+  for (uint32_t lane = 0; lane < kLanes; ++lane) {
+    float *row = firstRows + uint64_t{lane} * vocabulary;
+    if (lane + 1 < kLanes) {
+      std::fill_n(row, vocabulary, -30.0F);
+      for (uint32_t i = 0; i < kCandidates; ++i)
+        row[t.first.ids[i]] = i < 6 ? 1.0F + 0.3F * float(i) : i == 6 ? 2.0F : 0.05F * float(i);
+    } else {
+      std::fill_n(row, vocabulary, -kInfinity);
+      row[t.first.ids[7] == 0 ? 1 : 0] = std::numeric_limits<float>::quiet_NaN();
+      const std::array<uint32_t, 5> picks{0, 2, 6, 9, 12};
+      const std::array<float, 5> values{1.0F, 0.5F, 1.5F, 0.2F, -0.5F};
+      for (uint32_t i = 0; i < picks.size(); ++i)
+        row[t.first.ids[picks[i]]] = values[i];
+    }
+  }
+  require(t.root.probability(t.first.ids[6]) == 0.0, variant + "the test's draft favors no excluded token");
+  std::array<ChainProposal, kLanes> proposals{};
+  for (uint32_t lane = 0; lane < kLanes; ++lane) {
+    proposals[lane] = referenceChain(firstRows + uint64_t{lane} * vocabulary, vocabulary, policy);
+    require(!proposals[lane].close, variant + "the test's first draft is ambiguous");
+  }
+  const auto indexOf = [&](uint32_t token) {
+    return static_cast<uint32_t>(std::find(t.first.ids.begin(), t.first.ids.end(), token) - t.first.ids.begin());
+  };
+  // A first draft's second draft row: the children's candidates at the
+  // drafted candidate's probabilities, every other token far below.
+  const auto secondRow = [&](uint32_t lane, uint32_t index) {
+    float *row = secondRows + uint64_t{lane} * vocabulary;
+    std::fill_n(row, vocabulary, -30.0F);
+    for (uint32_t j = 0; j < kCandidates; ++j)
+      row[t.second[index].ids[j]] = std::log(float(t.second[index].q[j]));
+  };
+  std::vector<LaneRows> laneRows = blocks(kLanes);
+  for (LaneRows &rows : laneRows)
+    rows.rows = kTreeRows;
+  std::array<uint32_t, kLanes> limits{};
+  limits.fill(kRows);
+  const AcceptanceBuffers acceptance = acceptanceBuffers(backend, batch, kLanes);
+  auto *sources = static_cast<uint32_t *>(batch.buffers.verifySources.contents());
+  std::vector<uint32_t> anchorCounts(vocabulary, 0);
+  std::vector<std::vector<uint32_t>> childCounts(kCandidates, std::vector<uint32_t>(vocabulary, 0));
+  std::array<double, 2> firstExpected{}, firstVariance{}, firstSeen{};
+  double secondExpected = 0.0, secondVariance = 0.0, secondSeen = 0.0;
+  std::array<double, kCandidates> secondRate{};
+  std::array<bool, kCandidates> secondRateKnown{};
+  for (uint32_t run = 0; run < kRuns; ++run) {
+    std::array<ChainDrawRow, kLanes> chain{};
+    for (uint32_t lane = 0; lane < kLanes; ++lane) {
+      drafted[lane] = SPLASH_NO_TOKEN;
+      chain[lane] = {lane, true, policy.temperature, policy.topK, policy.topP, policy.minP,
+                     0.5F * (random.unit() + 1.0F)};
+    }
+    CommandGraph draft;
+    DraftSelector::addChainDraw(draft, vocabulary, first, firstTokens, buffers, 0, chain);
+    static_cast<void>(backend.submitCommandAsync(draft.dispatches()).wait());
+    std::array<uint32_t, kLanes> index{};
+    for (uint32_t lane = 0; lane < kLanes; ++lane) {
+      index[lane] = indexOf(drafted[lane]);
+      require(index[lane] < kCandidates, variant + "a first draft is none of the draft row's candidates");
+      secondRow(lane, index[lane]);
+      redrafted[lane] = SPLASH_NO_TOKEN;
+      chain[lane].uniform = 0.5F * (random.unit() + 1.0F);
+    }
+    CommandGraph redraft;
+    DraftSelector::addChainDraw(redraft, vocabulary, second, secondTokens, buffers, 1, chain);
+    static_cast<void>(backend.submitCommandAsync(redraft.dispatches()).wait());
+    for (uint32_t lane = 0; lane < kLanes; ++lane) {
+      uint32_t *inputs = batch.inputTokens() + lane * kRows;
+      inputs[0] = 1;
+      inputs[1] = drafted[lane];
+      inputs[2] = redrafted[lane];
+      require(redrafted[lane] < vocabulary, variant + "a second draft drew no token");
+      std::copy(t.anchor.begin(), t.anchor.end(), batch.row(lane * kRows));
+      std::copy(t.childLogits[index[lane]].begin(), t.childLogits[index[lane]].end(), batch.row(lane * kRows + 1));
+      std::copy(t.leaf.begin(), t.leaf.end(), batch.row(lane * kRows + 2));
+      sources[lane * kRows] = 0;
+      sources[lane * kRows + 1] = 1;
+      sources[lane * kRows + 2] = SPLASH_NO_TOKEN;
+    }
+    for (uint32_t uniform = 0; uniform < kLanes * kUniforms; ++uniform)
+      batch.uniforms()[uniform] = 0.5F * (random.unit() + 1.0F);
+    batch.poison();
+    CommandGraph graph;
+    const StepRows step = layOut(batch.buffers, laneRows);
+    sampling.addVerify(graph, policies, batch.buffers, step, kStopTokens, {table, tableRows});
+    sampling.addAcceptance(graph, acceptance, step, limits, kStopTokens);
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    const auto *retained = static_cast<const uint32_t *>(acceptance.retainedCounts.contents());
+    for (uint32_t lane = 0; lane < kLanes; ++lane) {
+      const uint32_t *kept = static_cast<const uint32_t *>(acceptance.outputTokens.contents()) + lane * kRows;
+      ++anchorCounts[kept[0]];
+      const uint32_t group = lane + 1 < kLanes ? 0 : 1;
+      double rate = 0.0;
+      for (uint32_t i = 0; i < proposals[lane].kept; ++i)
+        rate += std::min(t.root.probability(proposals[lane].ids[i]), proposals[lane].q[i]);
+      firstExpected[group] += rate;
+      firstVariance[group] += rate * (1.0 - rate);
+      firstSeen[group] += retained[lane] >= 2 ? 1.0 : 0.0;
+      if (retained[lane] < 2)
+        continue;
+      require(kept[0] == drafted[lane], variant + "a lane kept a first draft it did not accept");
+      ++childCounts[index[lane]][kept[1]];
+      const uint32_t i = index[lane];
+      if (!secondRateKnown[i]) {
+        secondRow(lane, i);
+        const ChainProposal p = referenceChain(secondRows + uint64_t{lane} * vocabulary, vocabulary, policy);
+        require(!p.close, variant + "the test's second draft is ambiguous");
+        for (uint32_t j = 0; j < p.kept; ++j)
+          secondRate[i] += std::min(t.childTargets[i].probability(p.ids[j]), p.q[j]);
+        secondRateKnown[i] = true;
+      }
+      secondExpected += secondRate[i];
+      secondVariance += secondRate[i] * (1.0 - secondRate[i]);
+      secondSeen += retained[lane] >= 3 ? 1.0 : 0.0;
+    }
+  }
+  std::string text;
+  require(followsDistribution(anchorCounts, t.root.probabilities, variant + "the anchor's selections", text),
+          variant + "the anchor's selections: " + text);
+  uint32_t children = 0;
+  for (uint32_t i = 0; i < kCandidates; ++i) {
+    if (std::accumulate(childCounts[i].begin(), childCounts[i].end(), 0U) < 300)
+      continue;
+    const std::string label = variant + "draft " + std::to_string(i) + "'s selections";
+    require(followsDistribution(childCounts[i], t.childTargets[i].probabilities, label, text), label + ": " + text);
+    ++children;
+  }
+  require(children >= 2, variant + "too few first drafts were walked to check their selections");
+  const auto rate = [&](double seen, double expected, double variance, const std::string &label) {
+    require(variance > 0.0 && std::fabs(seen - expected) < 5.0 * std::sqrt(variance),
+            variant + label + " accepted " + std::to_string(seen) + " times, expected " + std::to_string(expected) +
+                " +- " + std::to_string(std::sqrt(variance)));
+  };
+  rate(firstSeen[0], firstExpected[0], firstVariance[0], "the first drafts of 16 candidates");
+  rate(firstSeen[1], firstExpected[1], firstVariance[1], "the first drafts of five selectable logits");
+  rate(secondSeen, secondExpected, secondVariance, "the second drafts");
+  std::cout << variant << "first drafts accepted " << firstSeen[0] / (kRuns * 3.0) << " (expected "
+            << firstExpected[0] / (kRuns * 3.0) << ") and " << firstSeen[1] / kRuns << " (" << firstExpected[1] / kRuns
+            << "), second " << secondSeen / std::max(1.0, firstSeen[0] + firstSeen[1]) << " ("
+            << secondExpected / std::max(1.0, firstSeen[0] + firstSeen[1]) << ")\n";
+}
+
 // The host words: prompt bits only when repetition reads them, counts of
 // every selected token (the generated history and the pending anchor), and
 // no token outside the vocabulary or history without a prompt.
@@ -3794,6 +4185,16 @@ int main(int argc, char **argv) {
     childTestsUnderAFloor(backend, SamplingPolicy{20, 1.0F, 0.95F}, true);
     stage = "child tests of the selector's own draws";
     childTestsOfTheSelectorsDraws(backend, SamplingPolicy{20, 0.7F, 0.95F});
+    stage = "chain draws against the reference";
+    chainDrawsMatchTheReference(backend);
+    stage = "chain draws";
+    chainDraws(backend, SamplingPolicy{20, 0.7F, 0.95F});
+    stage = "chain draws under min-p and top-p";
+    {
+      SamplingPolicy policy{0, 1.0F, 0.9F};
+      policy.minP = 0.05F;
+      chainDraws(backend, policy);
+    }
     for (const uint32_t vocabulary : {1003U, 248320U}) {
       uint32_t changedSelections = 0;
       for (const uint32_t lanes : kLaneCounts) {

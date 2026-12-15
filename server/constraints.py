@@ -164,7 +164,8 @@ def validate_tokenizer(tokenizer, chat_format):
     tags chat_format reads the model's output by as that format has them:
     the close of thinking, the model's own opening of it where the model
     opens it, and a call's opening must each be the format's tokens, and
-    each stop text and each visible tag one token (check_capabilities checks
+    each stop text, each visible tag and each tag around a block of calls one
+    token (check_capabilities checks
     which stop tokens, once the engine names them). Refuse too one whose
     added tokens the server could not keep out of the text a client sent
     (tokenization.added_tokens), which would serve a prompt that quotes a tag
@@ -191,7 +192,7 @@ def validate_tokenizer(tokenizer, chat_format):
                 else f"native tokens {list(token_ids)}"
             )
             raise TokenizerContractError(f"tokenizer must encode {text!r} as {native}")
-    for tag in chat_format.visible_tags:
+    for tag in chat_format.visible_tags + chat_format.call_syntax.block_tags:
         if len(tokenizer.encode(tag, add_special_tokens=False)) != 1:
             raise TokenizerContractError(
                 f"tokenizer must encode the tag {tag!r} as one token"

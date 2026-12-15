@@ -26,6 +26,7 @@ __attribute__((always_inline)) inline void gguf_embedding(device const uint *tok
 // into bf16 and gguf_embed_f32_<token> into fp32.
 #define GGUF_EMBEDDING_FORMAT(f, F) GGUF_GATHER(gguf_embed_##f, F, bfloat) GGUF_GATHER(gguf_embed_f32_##f, F, float)
 GGUF_EMBEDDING_FORMATS(GGUF_EMBEDDING_FORMAT)
+GGUF_STORED_ONLY_EMBEDDING_FORMATS(GGUF_EMBEDDING_FORMAT)
 #undef GGUF_EMBEDDING_FORMAT
 #undef GGUF_GATHER
 

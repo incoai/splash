@@ -1036,7 +1036,8 @@ uint64_t allocationBytes(metal::MetalBackend &backend, uint64_t bytes, metal::Bu
 uint64_t embeddingAllocationBytes(metal::MetalBackend &backend, const model::LoadedModel &model,
                                   const ImageSpan &span) {
   return allocationBytes(backend,
-                         uint64_t{span.grid().mergedTokens()} * model.vision.tensors.layout.outputHiddenSize *
+                         uint64_t{ops::ImageEncoder::embeddingRows(model.vision.tensors.layout, span.grid())} *
+                             model.vision.tensors.layout.outputHiddenSize *
                              sizeof(uint16_t),
                          metal::BufferStorage::Private);
 }
@@ -1053,7 +1054,8 @@ uint64_t imageAllocationBytes(metal::MetalBackend &backend, const model::LoadedM
 // (16 KiB), so that a budget one byte under a start's claims refuses it.
 uint64_t imageClaimBytes(const model::LoadedModel &model, const ImageSpan &span) {
   return alignUp(span.pixelBytes(imagePatchPixels)) +
-         alignUp(uint64_t{span.grid().mergedTokens()} * model.vision.tensors.layout.outputHiddenSize *
+         alignUp(uint64_t{ops::ImageEncoder::embeddingRows(model.vision.tensors.layout, span.grid())} *
+                             model.vision.tensors.layout.outputHiddenSize *
                  sizeof(uint16_t));
 }
 

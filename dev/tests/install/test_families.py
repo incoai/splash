@@ -69,15 +69,29 @@ UNUSABLE = {
         "--strict-thinking",
         "--loop-adapter",
     },
+    # It has no recurrent state, no sparse KV and no Neural Engine prefill.
+    "Hy4-flash": {
+        "--state-format",
+        "--cached-states",
+        "--sparse-kv-memory",
+        "--disable-ane",
+        "--recalibrate-ane",
+        "--loop-adapter",
+    },
 }
+# The KV format each family's models take without --kv-format: INT8, and
+# BF16 for Hy4-flash.
+KV_FORMATS = {"Hy4-flash": "bf16"}
 # The context each family's models serve: their native window, and the most
 # past it, with YaRN, which stretches only the Qwen families'. Inkling 2's own
 # window, 1048576 tokens, is served up to the 1010000 it was validated at;
-# Qwen4-35B-A3B's native window is the runtime's KV ceiling, without YaRN.
+# Qwen4-35B-A3B's and Hy4-flash's native windows are the runtime's KV ceiling,
+# without YaRN.
 CONTEXT = {
     "Flint": (262144, 262144),
     "Inkling-2-Mini": (1010000, 1010000),
     "Qwen4-35B-A3B": (1048576, 1048576),
+    "Hy4-flash": (1048576, 1048576),
 }
 
 
@@ -118,13 +132,18 @@ class OptionReportTests(unittest.TestCase):
             },
         )
         # The --kv-format values each family's models take, which the app's
-        # menu offers: NVFP4 only for the family trained with it.
+        # menu offers: NVFP4 only for the family trained with it, and the
+        # rotated formats for every family, of one width for keys and values
+        # alone for Hy4-flash's latent rows.
+        rotated = ["rot8", "rot-k8v4", "rot4"]
         self.assertEqual(
             {name: family["kv_formats"] for name, family in report.items()},
             {
-                name: ["int8", "bf16", "nvfp4"]
+                name: ["int8", "bf16", "nvfp4", *rotated]
                 if name == "Qwen4-35B-A3B"
-                else ["int8", "bf16"]
+                else ["int8", "bf16", "rot8", "rot4"]
+                if name == "Hy4-flash"
+                else ["int8", "bf16", *rotated]
                 for name in UNUSABLE
             },
         )
@@ -137,6 +156,11 @@ class OptionReportTests(unittest.TestCase):
         self.assertEqual(
             report["Qwen3.6-35B-A3B"]["sampling"],
             {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
+        )
+        # Each family's default --kv-format, which the app's menu names.
+        self.assertEqual(
+            {name: family["kv_format"] for name, family in report.items()},
+            {name: KV_FORMATS.get(name, "int8") for name in UNUSABLE},
         )
         self.assertEqual(
             report["Qwen3.5-122B-A10B"]["sampling"],

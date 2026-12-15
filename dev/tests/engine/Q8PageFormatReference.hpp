@@ -8,10 +8,12 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <vector>
 
 namespace splash::kv {
 
@@ -30,7 +32,7 @@ inline constexpr uint64_t kKeyDataBytesPerLayerPage =
 inline constexpr uint64_t kKeyScaleBytesPerLayerPage =
     kOracleLayout.scaleBytesPerLayerPage();
 inline constexpr uint64_t kValueDataBytesPerLayerPage =
-    kOracleLayout.dataBytesPerLayerPage();
+    kOracleLayout.valueBytesPerLayerPage();
 inline constexpr uint64_t kValueScaleBytesPerLayerPage =
     kOracleLayout.scaleBytesPerLayerPage();
 inline constexpr uint64_t kBytesPerLayerPage =
@@ -196,6 +198,44 @@ inline void dequantizeLayerPage(const Q8LayerPage &source,
       }
     }
   }
+}
+
+// An INT8 latent row of a keys-only page (KvExtent.h SPLASH_KV_LATENT_ROW_BYTES)
+// from a key's bf16 values, as Hy4's cache kernel writes it, and the bf16
+// values the latent attention reads back from it: a code times its group's
+// scale, rounded to bf16; the RoPE part's bits as they are.
+inline std::vector<uint8_t> encodeLatentRow(std::span<const BFloat16Bits> key) {
+  if (key.size() <= SPLASH_KV_LATENT_ROPE || (key.size() - SPLASH_KV_LATENT_ROPE) % SPLASH_KV_LATENT_GROUP)
+    throw std::invalid_argument("a latent row's key has no whole groups and RoPE part");
+  const size_t codes = key.size() - SPLASH_KV_LATENT_ROPE;
+  std::vector<uint8_t> row(SPLASH_KV_LATENT_ROW_BYTES(key.size(), 8));
+  for (size_t group = 0; group < codes / SPLASH_KV_LATENT_GROUP; ++group) {
+    float maximum = 0.0F;
+    for (size_t i = 0; i < SPLASH_KV_LATENT_GROUP; ++i)
+      maximum = std::max(maximum, std::abs(bfloat16ToFloat(key[group * SPLASH_KV_LATENT_GROUP + i])));
+    for (size_t i = 0; i < SPLASH_KV_LATENT_GROUP; ++i) {
+      const size_t at = group * SPLASH_KV_LATENT_GROUP + i;
+      row[at] = std::bit_cast<uint8_t>(reference_detail::quantize(bfloat16ToFloat(key[at]), maximum));
+    }
+    const float scale = reference_detail::storedScale(maximum);
+    std::memcpy(row.data() + codes + 2 * SPLASH_KV_LATENT_ROPE + group * sizeof(float), &scale, sizeof(float));
+  }
+  std::memcpy(row.data() + codes, key.data() + codes, 2 * SPLASH_KV_LATENT_ROPE);
+  return row;
+}
+
+inline std::vector<BFloat16Bits> decodeLatentRow(std::span<const uint8_t> row, size_t width) {
+  const size_t codes = width - SPLASH_KV_LATENT_ROPE;
+  if (row.size() != SPLASH_KV_LATENT_ROW_BYTES(width, 8)) throw std::invalid_argument("a latent row of another width");
+  std::vector<BFloat16Bits> key(width);
+  for (size_t at = 0; at < codes; ++at) {
+    float scale;
+    std::memcpy(&scale, row.data() + codes + 2 * SPLASH_KV_LATENT_ROPE + at / SPLASH_KV_LATENT_GROUP * sizeof(float),
+                sizeof(float));
+    key[at] = floatToBFloat16(float(std::bit_cast<int8_t>(row[at])) * scale);
+  }
+  std::memcpy(key.data() + codes, row.data() + codes, 2 * SPLASH_KV_LATENT_ROPE);
+  return key;
 }
 
 } // namespace splash::kv
