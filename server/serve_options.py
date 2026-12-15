@@ -1061,6 +1061,7 @@ SERVE_OPTIONS = (
             f"{MAX_SHUTDOWN_TIMEOUT:g}; 0 or off ends them at once (default: "
             f"{DEFAULT_SHUTDOWN_TIMEOUT:g})",
         ),
+        text=lambda seconds: "off" if seconds == 0 else str(seconds),
     ),
     ServeOption(
         "--queue-size",

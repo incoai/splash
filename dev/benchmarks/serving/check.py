@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import sys
 from pathlib import Path
 
@@ -151,7 +152,7 @@ class Run:
         self.meta = json.loads(meta.read_text()) if meta.exists() else {}
         out = self.directory / f"{label}.out"
         text = out.read_text() if out.exists() else ""
-        self.complete = text.rstrip().endswith("DONE")
+        self.complete = text.rstrip().rpartition("\n")[2] == "DONE"
         # A run killed before it wrote its meta named its build in its .out.
         self.build = self.meta.get("build_id") or next(
             (
@@ -226,8 +227,10 @@ def app_assertion(holder: str, ours: set[int]) -> bool:
 def invalid(run: Run, build: str | None, streamed: bool) -> list[str]:
     """Why a run measured nothing and is to be repeated: it did not end with
     DONE for a reason that is not the server's (G8 judges those), it served
-    another build, or the experts did not stream from the start when they
-    were to."""
+    another build, the experts did not stream from the start when they
+    were to, or a decode measurement lacks its output token count. check_run
+    adds an agent or edit run without consistent prompt usage, which its
+    conversation gate reads."""
     reasons = []
     if not run.complete and run.meta.get("failure") not in SERVER_FAILURES:
         reasons.append(
@@ -240,6 +243,15 @@ def invalid(run: Run, build: str | None, streamed: bool) -> list[str]:
         run.samples[0]["status"] if run.samples else {}, "streamed_experts.cap_bytes"
     ):
         reasons.append("the routed experts did not stream from the start")
+    scenario = run.meta.get("scenario", "churn")
+    if scenario in ("churn", "serve1"):
+        requests = (
+            run.done
+            if scenario == "churn"
+            else (e for e in run.events if e.get("kind") == "request")
+        )
+        if any(clients.token_count(r.get("out")) is None for r in requests):
+            reasons.append(f"{scenario}: missing or invalid output token count")
     return reasons
 
 
@@ -513,17 +525,14 @@ def growing_turns(run: Run) -> dict[int, dict]:
     """Each growing turn after a conversation's first, by its index: its
     requests, each with its conversation's previous prompt (`previous`), the
     tokens the turn's requests added to their conversations (`new`) and its
-    last first token's milliseconds (`ttft_ms`). A request whose answer
-    carried no usage counts nothing it could be judged by, so neither it nor
-    its conversation's next request is judged."""
+    last first token's milliseconds (`ttft_ms`). The run check requires
+    complete usage before evaluating these turns."""
     previous: dict[int, int] = {}
     turns: dict[int, dict] = {}
     for record in run.events:
         if record.get("kind") != "request" or record["turn_kind"] not in GROWING_TURNS:
             continue
-        before = previous.pop(record["conv"], None)
-        if record.get("prompt") is None or record.get("cached") is None:
-            continue
+        before = previous.get(record["conv"])
         previous[record["conv"]] = record["prompt"]
         if before is None:
             continue
@@ -630,7 +639,9 @@ def check_run(
     run also on its load window, every client served, G4, G9, the store
     line and its first tokens' waits (FIRST_TOKEN_MARGIN). An agent or edit
     run also on its conversations (conversation_failures), and notes what it
-    measured (write_notes)."""
+    measured (write_notes); one with no request, or with an answer that
+    lacks its prompt length or a cached token count of at most that length,
+    is invalid instead."""
     result = {
         "invalid": invalid(run, build, streamed),
         "failures": g8_failures(run),
@@ -638,11 +649,25 @@ def check_run(
     }
     scenario = run.meta.get("scenario", "churn")
     if scenario in CONVERSATION_SCENARIOS:
+        requests = [e for e in run.events if e.get("kind") == "request"]
+        if not requests or any(
+            type(e.get("prompt")) is not int
+            or type(e.get("cached")) is not int
+            or not 0 <= e["cached"] <= e["prompt"]
+            or not e["prompt"]
+            for e in requests
+        ):
+            result["invalid"].append(
+                "conversation: missing or inconsistent prompt usage"
+            )
+            return result
         result["failures"] += conversation_failures(run)
         result["notes"] += write_notes(run)
     if scenario != "churn":
         return result
     failures, notes = result["failures"], result["notes"]
+    if minutes is None:
+        minutes = run.meta.get("minutes")
     if minutes is not None and (run.end is None or run.end["t"] < minutes * 60):
         failures.append(f"the run ended before its {minutes:g} min load window")
     workers = {record["tag"].split("-")[0] for record in run.done}
@@ -690,23 +715,24 @@ def metrics(run: Run) -> dict[str, list[float]]:
     scenario = run.meta.get("scenario", "churn")
 
     def add(name, sample):
-        if sample:
-            found.setdefault(name, []).append(sample)
+        # Keep a missing required measurement visible to the comparison.
+        found.setdefault(name, []).append(sample)
 
     for record in run.done:
         add("churn_ttft_s", record.get("ttft"))
         add("churn_latency_s", record["t"] - record["start"])
-        if record.get("decode_tps"):
-            add("churn_decode_ms_per_token", 1000 / record["decode_tps"])
+        # With fewer than two output tokens there is no decode interval.
+        tps = record.get("decode_tps")
+        if tps is not None or record.get("out") not in (0, 1):
+            add("churn_decode_ms_per_token", 1000 / tps if abba.positive(tps) else None)
     for record in run.events:
         if record.get("kind") == "request" and scenario == "ttft":
             add(f"ttft_n{record['n']}_ttft_ms", record.get("ttft_ms"))
         elif record.get("kind") == "request" and scenario == "serve1":
             add(f"serve1_{record['size']}_ttft_ms", record.get("ttft_ms"))
-            add(
-                f"serve1_{record['size']}_decode_ms_per_token",
-                record.get("decode_ms_per_token"),
-            )
+            decode = record.get("decode_ms_per_token")
+            if decode is not None or record.get("out") not in (0, 1):
+                add(f"serve1_{record['size']}_decode_ms_per_token", decode)
         elif record.get("kind") == "request" and scenario in CONVERSATION_SCENARIOS:
             add(f"{scenario}_{record['turn_kind']}_ttft_ms", record.get("ttft_ms"))
         elif record.get("kind") == "warm" and not record.get("discarded"):
@@ -714,10 +740,60 @@ def metrics(run: Run) -> dict[str, list[float]]:
     return found
 
 
+def server_options(arguments: str) -> tuple[str, ...]:
+    """Allow an independent cache directory for each otherwise identical run."""
+    tokens = iter(shlex.split(arguments))
+    options = []
+    for token in tokens:
+        key, equals, _ = token.partition("=")
+        if key == "--cache-dir":
+            if not equals:
+                next(tokens, None)
+            token = key
+        options.append(token)
+    return tuple(options)
+
+
+def workload(run: Run) -> tuple:
+    """The client inputs, excluding generated replies and timings. Churn
+    runs for a fixed duration, so its request count is an outcome."""
+    scenario = run.meta.get("scenario", "churn")
+    options = {
+        key: run.meta.get(key) for key in ("machine", "model", "revision", "draft")
+    }
+    options["server"] = server_options(run.meta.get("server_args") or "")
+    if scenario == "churn":
+        env = run.meta.get("env") or {}
+        options.update(
+            minutes=run.meta.get("minutes"),
+            order=run.meta.get("order"),
+            base=env.get("CHURN_BASE", clients.CHURN_DEFAULT_BASE),
+            step=env.get("CHURN_STEP", clients.CHURN_DEFAULT_STEP),
+        )
+    # TTFT and conversation summaries identify the input corpus. A warm
+    # trial picks the texts. Compare the actual requests, not just counts.
+    conversation = ("turn", "turn_kind", "conv", "material_sha256")
+    fields = {
+        "ttft": ("n", "round", "conv", "prompts_sha256"),
+        "serve1": ("size", "sample"),
+        "warm": ("depth", "trial", "index", "discarded"),
+        "agent": conversation,
+        "edit": conversation,
+    }
+    keys = fields.get(scenario)
+    cases = []
+    for event in run.events:
+        if event.get("kind") == "start" and scenario in CONVERSATION_SCENARIOS:
+            options.update(gap=event["gap"], turn_tokens=event["turn_tokens"])
+        if keys and event.get("kind") in ("request", "warm", "summary"):
+            cases.append(tuple(event.get(k) for k in keys))
+    return scenario, options, cases
+
+
 def compare(runs: list[Run]) -> tuple[list[str], list[str]]:
     """Two builds on four runs in ABBA order: each run must pass its own
     check on a quiet machine, the two A runs and the two B runs must each
-    be one build, the builds two, and every metric the four share must pass
+    be one build, the builds two, and every metric of the same work must pass
     abba.compare. Returns the problems and one line per metric."""
     problems, lines = [], []
     for run in runs:
@@ -727,16 +803,30 @@ def compare(runs: list[Run]) -> tuple[list[str], list[str]]:
             for reason in checked["invalid"] + checked["failures"] + not_quiet(run)
         ]
     a1, b1, b2, a2 = (run.build for run in runs)
-    if a1 != a2 or b1 != b2:
+    if not all((a1, b1, b2, a2)) or a1 != a2 or b1 != b2:
         problems.append(f"the rounds are not A B B A of two builds: {[a1, b1, b2, a2]}")
     elif a1 == b1:
         problems.append(f"both builds are {a1}")
+    if len({(r.directory / f"{r.label}.out").resolve() for r in runs}) != 4:
+        problems.append("ABBA requires four distinct runs")
+    expected = workload(runs[0])
+    for run in runs[1:]:
+        if workload(run) != expected:
+            problems.append(f"{run.label}: workload differs from {runs[0].label}")
     rounds = [metrics(run) for run in runs]
-    shared = sorted(set.intersection(*(set(r) for r in rounds)))
-    if not shared:
+    names = sorted(set().union(*rounds))
+    if not names:
         problems.append("the four runs share no metric")
-    for name in shared:
-        result = abba.compare_samples([r[name] for r in rounds])
+    for name in names:
+        samples = [r.get(name, []) for r in rounds]
+        counts = list(map(len, samples))
+        if not all(counts) or (not name.startswith("churn_") and len(set(counts)) != 1):
+            problems.append(f"{name}: incomplete samples across rounds {counts}")
+            continue
+        if not all(abba.positive(value) for sample in samples for value in sample):
+            problems.append(f"{name}: invalid timing sample")
+            continue
+        result = abba.compare_samples(samples)
         lines.append(f"{name}: {abba.describe(result)}")
         if not result["pass"]:
             problems.append(f"{name}: {result['verdict']}")
