@@ -147,7 +147,8 @@ below, `seed`, `stop`, `priority`, `timeout` and `stream` with
 `echo`, `logprobs`, `best_of` and `n` other than 1 are rejected.
 
 Responses takes `input` and `instructions`, function `tools` and `namespace`
-groups of them, custom (freeform) `tools`, `tool_choice`,
+groups of them, custom (freeform) `tools`, `additional_tools` input items,
+`tool_choice`,
 `parallel_tool_calls`, `reasoning.effort` (Chat's `reasoning_effort` values),
 `thinking_token_budget`,
 `text.format` for structured output, `max_output_tokens`, the sampling fields,
@@ -159,6 +160,10 @@ comes back as `reasoning` output items. `conversation`, `background: true` and
 (`web_search`, `file_search`, `code_interpreter`, `image_generation` or a remote
 `mcp` server) returns 400 saying so: Splash runs no tool itself, so offer it as
 a function tool your client runs, or leave it out.
+
+An `additional_tools` input item, as Codex sends in place of top-level
+`tools`, offers its `tools`, which are what the top-level `tools` takes, from
+where it occurs, as a Chat system message's `tools` do.
 
 A custom tool, such as Codex's `apply_patch`, reaches the model as a function
 of one string parameter, `input`, whose description carries the tool's
@@ -721,7 +726,8 @@ holds 1 to 256 characters in Unicode NFC, which a tokenizer such as Qwen's
 keeps text in, other than `<`, `>`, line breaks and lone surrogates, and does
 not start or end with whitespace; a `tool_reference` names a tool the same way.
 A Chat tool or named `tool_choice` that gives no `type` is a function. A
-Responses `namespace` function goes by `namespace__name`.
+Responses `namespace` function or custom tool goes by `namespace__name`, and
+its calls come back with the `namespace`.
 
 A Chat system or developer message may carry `tools`, function tools as the
 top-level `tools` takes them, to offer them from where it occurs, as a client

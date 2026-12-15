@@ -464,7 +464,7 @@ class HttpBodyBudgetTests(unittest.TestCase):
         job = SimpleJob()
         schema = {"type": "string", "description": "x" * 300}
         job.tool_policy = SimpleNamespace(
-            schemas={"tool": schema}, namespaces={"tool": ("ns", "tool")}
+            schemas={"tool": schema}, namespaces={"tool": ("ns", "tool", False)}
         )
         job.response_format = {"type": "json_schema", "json_schema": {"schema": schema}}
         reservation = api.RequestBodyReservation(admission, 2048)
