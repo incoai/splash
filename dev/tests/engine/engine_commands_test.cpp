@@ -45,6 +45,8 @@ using splash::test::require;
 class PassesOfTwo final {
 public:
   PassesOfTwo() {
+    for (const uint64_t id : {1, 2})
+      scheduler.submit({.id = id, .prefillTokens = 1});
     BatchPlan first{.kind = WorkKind::Prefill, .items = {{.requestId = 1}, {.requestId = 2}}};
     first.passes = 3;
     std::vector<ModelBatchItem> items(2);
@@ -1043,6 +1045,43 @@ void testAnEndedLaneLeavesAStartResident() {
           "a start counted a lane that had ended between its command's passes");
 }
 
+// Short turns arrive while a long streamed prompt's first group is in
+// flight. They should finish together at the next command, without waiting
+// for the long lane's nearly full group. The long lane keeps its groups.
+void testShortTurnsBetweenStreamedGroups() {
+  constexpr uint32_t group = 4 * model::ExecutionLimits::prefillTokenBudget;
+  const auto &profile = test::kM6FlashNextQ2;
+  test::EngineHarness harness({.pages = 2048,
+                               .engine = {.maxContext = 131072},
+                               .timing = &profile,
+                               .shape = test::commandShape(group, profile.layers, true)});
+  harness.model.firstTokens = true;
+  auto submit = [&](uint64_t id, uint32_t rows) {
+    auto prompt = harness.request(id, std::vector<uint32_t>(rows, id));
+    prompt.deadlineMilliseconds = 120'000;
+    harness.engine.submit(std::move(prompt));
+  };
+  submit(1, 3 * group - 512);
+  harness.runUntil([&] { return !harness.commands().empty(); }, "no first group");
+  submit(2, 64);
+  submit(3, 300);
+  submit(4, 24);
+  harness.runUntilIdle();
+  const auto &events = harness.events;
+  require(events.completedCount == 4 && harness.model.prefillRows == 3 * group - 512 + 64 + 300 + 24,
+          "the mixed prompts did not finish with each row run once");
+  const auto &times = events.tokenTimes;
+  require(times.at(4).front() == times.at(2).front() && times.at(2).front() == times.at(3).front() &&
+              times.at(3).front() < times.at(1).front(),
+          "the turns did not answer together before the long prompt");
+  std::vector<std::vector<uint32_t>> groups;
+  for (const auto &command : harness.commands())
+    if (command.kind == WorkKind::Prefill && !command.pass)
+      groups.push_back(command.rows);
+  require(groups == std::vector<std::vector<uint32_t>>{{group}, {24, 64, 300}, {group}, {group - 512}},
+          "a group of the long prompt delayed the short turns or was split");
+}
+
 // A lane joins a command with the rows that spare it a command of its own,
 // never to fill the leader's chunk, which delays the leader and advances no
 // one's completion: beside a prompt of 30 rows, one of 2060 takes 12, and its
@@ -1593,6 +1632,7 @@ std::span<const test::TestCase> commandsTests() {
       {"testASupersedingPromptTakesACommandsMemoryBeforeSpilling",
        testASupersedingPromptTakesACommandsMemoryBeforeSpilling},
       {"testAnEndedLaneLeavesAStartResident", testAnEndedLaneLeavesAStartResident},
+      {"testShortTurnsBetweenStreamedGroups", testShortTurnsBetweenStreamedGroups},
       {"testALaneJoinsWithTheRowsThatSpareItACommand", testALaneJoinsWithTheRowsThatSpareItACommand},
       {"testACaptureCutReplansWithARowCap", testACaptureCutReplansWithARowCap},
       {"testARowCapEndsWithItsTick", testARowCapEndsWithItsTick},

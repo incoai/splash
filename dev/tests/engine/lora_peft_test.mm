@@ -1108,6 +1108,22 @@ void zero(MetalBackend &backend) {
     if (!c.values) fail("B = 0 compares no values of " + what);
     note(what + ": " + std::to_string(c.values) + " values bit for bit in " + std::to_string(c.compared) + " runs");
   }
+  // GDN beta and alpha share a slot. A zero beta update cannot overflow in
+  // packing (A = 0) or poison alpha through a non-finite intermediate (B = 0).
+  for (bool zeroA : {false, true}) {
+    auto layer = makeLayer(backend, Q4K, false);
+    Adapter a = randomAdapter(*layer, 16, 32, false, Dtype::F32, 0.7);
+    std::fill(a.beta.a.begin(), a.beta.a.end(), zeroA ? 0.f : 1e38f);
+    std::fill(a.beta.b.begin(), a.beta.b.end(), zeroA ? 1e38f : 0.f);
+    if (zeroA) a.betaAlpha = 1e38;
+    const std::string name = zeroA ? "zero-beta-A" : "zero-beta-B";
+    const Updated base = withoutUpdates(*layer);
+    const Updated lora = attach(backend, *layer, a, root.path() / name, name);
+    std::map<std::string, Tally> tallies;
+    std::vector<std::string> paths;
+    checkRows(backend, decode, *layer, lora, base, a, 4, 0, name, tallies, paths);
+    checkRows(backend, prefill, *layer, lora, base, a, 37, 0, name, tallies, paths);
+  }
   section("B = 0: identical dispatches and outputs for every projection and the FFN");
 }
 
@@ -1412,6 +1428,7 @@ void refusals(MetalBackend &backend) {
   attached(randomModule("lm_head", kHidden, kVocabulary / 2, 16, 2, 0.5, Dtype::F32), "lm_head", "a head of other rows");
   {
     Module nan = randomModule("model.layers.0.self_attn.v_proj", kHidden, kKv, 16, 2, 0.5, Dtype::F32);
+    std::fill(nan.a.begin(), nan.a.end(), 0.f);
     nan.b[5] = std::nanf("");
     attached(nan, "not finite", "a NaN in B", true);
   }
