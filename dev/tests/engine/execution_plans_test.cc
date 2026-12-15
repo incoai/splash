@@ -338,10 +338,11 @@ void ggufMoePlans() {
     DeviceCapabilities capabilities = device(family);
     capabilities.gpuCoreCount = cores;
     const ExecutionPlans plans(capabilities, Int8Activations::On);
-    const bool pro = family == 10 && cores >= 16 && cores < 32, sixtyFour = pro && cores >= 20;
+    const bool pro = family == 10 && cores >= 16 && cores < 32, max40 = family == 10 && cores == 40,
+               sixtyFour = pro && cores >= 20;
     for (const uint32_t rows : {33U, 1024U, 2047U, 2048U})
       for (const auto &[block, wide] : {std::pair{shape, sixtyFour && rows == 2048},
-                                        {eightOf128, (sixtyFour && rows >= 1024) || (pro && rows == 2048)}})
+                                        {eightOf128, (sixtyFour && rows >= 1024) || ((pro || max40) && rows == 2048)}})
         require(plans.moe(block, kRouterFormat, rows, StepKind::Prefill).tileRows() == (wide ? 64U : 32U),
                 "GGUF MoE prefill plan of " + std::to_string(block.experts) + " experts on Apple" +
                     std::to_string(family) + ", " + std::to_string(cores) + " cores, at " + std::to_string(rows) +
