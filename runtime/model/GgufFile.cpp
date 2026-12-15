@@ -160,7 +160,7 @@ uint64_t GgufTensor::elements() const {
 
 GgufFile::GgufFile(WeightSource &source) : GgufFile(std::array<WeightSource *, 1>{&source}) {}
 
-GgufFile::GgufFile(std::span<WeightSource *const> sources, GgufContents contents)
+GgufFile::GgufFile(std::span<WeightSource *const> sources, SourceContents contents)
     : sources_(sources.begin(), sources.end()) {
   if (sources_.empty()) throw GgufError("a GGUF needs at least one file");
   for (uint32_t file = 0; file < sources_.size(); ++file) parse(*sources_[file], file, contents);
@@ -175,7 +175,7 @@ GgufFile::GgufFile(std::span<WeightSource *const> sources, GgufContents contents
   rotation_ = readRotation();
 }
 
-void GgufFile::parse(WeightSource &source, uint32_t file, GgufContents contents) {
+void GgufFile::parse(WeightSource &source, uint32_t file, SourceContents contents) {
   // Only the first file's metadata is kept: a later split file repeats
   // split.* alone, whose split.no must be its place.
   const bool first = file == 0;
@@ -282,7 +282,7 @@ void GgufFile::parse(WeightSource &source, uint32_t file, GgufContents contents)
     tensors_.push_back(std::move(tensor));
   }
   // A header alone ends at its tensor table.
-  if (contents == GgufContents::Headers) return;
+  if (contents == SourceContents::Headers) return;
   const uint64_t headerEnd = reader.position();
   // A part of no tensors may end at its header, as the first part of a split
   // GGUF that holds the metadata alone does: its data section is empty, and
@@ -402,7 +402,7 @@ const GgufTensor &GgufFile::require(std::string_view name) const {
   return *tensor;
 }
 
-OpenGguf::OpenGguf(const std::vector<std::filesystem::path> &paths, GgufContents contents)
+OpenGguf::OpenGguf(const std::vector<std::filesystem::path> &paths, SourceContents contents)
     : file_(openSources(sources_, paths), contents) {}
 
 void OpenGguf::checkUnchanged() const {

@@ -113,7 +113,7 @@ public:
   AneFfn &operator=(const AneFfn &) = delete;
 
   // Why the split does not take `layers`, or null when it does: unrotated
-  // quantized projections of one shape (AneFfn.cpp).
+  // quantized projections of one shape without FFN LoRA updates (AneFfn.cpp).
   [[nodiscard]] static const char *unsupported(std::span<const SwiGluProjections> layers);
   // The units the split moves intermediate channels in, of `layers`, which
   // it takes: the ANE takes from one to all but one of them.

@@ -323,6 +323,11 @@ final class AppFlowTests {
         let snapshots = cache.appending(path: "models--\(parts[0].replacing("/", with: "--"))/snapshots")
         let files = FileManager.default.enumerator(at: snapshots, includingPropertiesForKeys: nil)?.allObjects as? [URL] ?? []
         return files.first { $0.lastPathComponent.hasSuffix("\(parts[1]).gguf") }
+            ?? files.first {
+                let name = $0.lastPathComponent
+                guard let split = name.firstMatch(of: #/-00001-of-[0-9]{5}\.gguf$/#) else { return false }
+                return name[..<split.range.lowerBound].hasSuffix(parts[1])
+            }
     }
 
     /// Sends `prompt` as the app's composer does and waits for the reply to end.

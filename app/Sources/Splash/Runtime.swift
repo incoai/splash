@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 import Synchronization
 
@@ -89,12 +90,46 @@ struct Runtime: Sendable {
                       ["--model", model] + sourceFlags(textOnly) + ["prepare", "--json-progress"])
     }
 
+    func componentCommand(_ kind: ModelComponent, repo: String) -> [String] {
+        scriptCommand("install/models.py", ["component", "--kind", kind.rawValue, "--repo", repo])
+    }
+
+    /// The same offline helper as the launcher's, to identify new local files before
+    /// choosing family-specific options or fetching an adapter.
+    func localCommand(_ path: String, settings: ServeSettings) -> [String] {
+        scriptCommand("install/local.py", ["--models", models.path] + settings.localFiles
+                      + sourceFlags(settings.textOnly) + ["--", path])
+    }
+
+    /// The command line that fetches the loop adapter `adapter`, `OWNER/REPO:FOLDER`, into the
+    /// Hugging Face cache for a start to serve it offline, reporting download progress as JSON
+    /// lines; one the cache holds is taken without asking Hugging Face.
+    func loopAdapterCommand(_ adapter: String) -> [String] {
+        scriptCommand("install/models.py", ["prepare", "--json-progress", "--loop-adapter", adapter])
+    }
+
     /// The command line of the installer removing `model`, an installed one. Named alone, the model
     /// takes every installation of it, Text only's included (`install/upstream.py` `_selections_of`);
     /// `textOnly` names the one a model installed with Text only alone has (`InstalledModel.textOnly`),
     /// as the model alone names no installation then.
     func removeCommand(_ model: String, textOnly: Bool = false) -> [String] {
         scriptCommand("install/models.py", ["--model", model] + sourceFlags(textOnly) + ["remove"])
+    }
+
+    /// Removal unlinks the requested selection last. Hold the link itself, not its assembly:
+    /// a missing file, a scan error or a temporarily moved link must not erase the model's choices.
+    func trackRemoval(_ model: String, textOnly: Bool) -> (() -> Bool)? {
+        let name = textOnly ? ".selections/" + Self.textOnlySelection(model) : model
+        let path = models.appending(path: name).path
+        let descriptor = open(path, O_SYMLINK | O_EVTONLY | O_CLOEXEC)
+        guard descriptor >= 0 else { return nil }
+        let link = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        return {
+            var info = stat()
+            guard fstat(link.fileDescriptor, &info) == 0, info.st_nlink == 0 else { return false }
+            // A replacement at the same path is still an installation.
+            return lstat(path, &info) != 0 && errno == ENOENT
+        }
     }
 
     private func sourceFlags(_ textOnly: Bool) -> [String] {
@@ -237,6 +272,44 @@ struct Runtime: Sendable {
         return environment
     }
 
+    private struct Record: Decodable {
+        struct File: Decodable {
+            let path: String
+            let bytes: Int64
+            let mtime_ns, ctime_ns: Int?
+
+            /// Match the identity install/assembly.py checks before reusing a digest.
+            var current: Bool {
+                var info = stat()
+                return stat(path, &info) == 0 && info.st_size == bytes
+                    && mtime_ns == info.st_mtimespec.tv_sec * 1_000_000_000 + info.st_mtimespec.tv_nsec
+                    && ctime_ns == info.st_ctimespec.tv_sec * 1_000_000_000 + info.st_ctimespec.tv_nsec
+            }
+        }
+        struct Sources: Decodable {
+            struct Source: Decodable { let repo: String? }
+            let draft: Source?
+        }
+        let model: String
+        let family: String?
+        let files: [String: File]
+        let sources: Sources?
+        let visionFormat: String?
+        let visionUnavailable: String?
+        let quantizableWeights: Bool?
+        let reasoning: ModelReasoning?
+
+        enum CodingKeys: String, CodingKey {
+            case model, family, files, sources, visionFormat = "vision_format", visionUnavailable = "vision_unavailable"
+            case quantizableWeights = "quantizable_weights", reasoning
+        }
+    }
+
+    private func assembly(_ link: URL) -> Record? {
+        guard let data = try? Data(contentsOf: link.appending(path: "model.json")) else { return nil }
+        return try? JSONDecoder().decode(Record.self, from: data)
+    }
+
     /// The models installed here: each selection link's assembly record names its model and its
     /// family; the model is on this Mac while every file the record names is, its links followed
     /// (as `present` in `install/cached.py` has it): a model whose files were deleted, as from the
@@ -246,30 +319,9 @@ struct Runtime: Sendable {
     /// (`textOnlySelection`): a GGUF without a vision projector of a family with a vision tower
     /// installs no other way. A selection with other options than the app's is not listed.
     func installedModels() -> [InstalledModel] {
-        struct Record: Decodable {
-            struct File: Decodable { let path: String; let bytes: Int64 }
-            struct Sources: Decodable {
-                struct Source: Decodable { let repo: String? }
-                let draft: Source?
-            }
-            let model: String
-            let family: String?
-            let files: [String: File]
-            let sources: Sources?
-            let visionFormat: String?
-            let visionUnavailable: String?
-            let quantizableWeights: Bool?
-            let reasoning: ModelReasoning?
-
-            enum CodingKeys: String, CodingKey {
-                case model, family, files, sources, visionFormat = "vision_format", visionUnavailable = "vision_unavailable"
-                case quantizableWeights = "quantizable_weights", reasoning
-            }
-        }
         let manager = FileManager.default
         let installed = { (link: URL) -> InstalledModel? in
-            guard let data = try? Data(contentsOf: link.appending(path: "model.json")),
-                  let record = try? JSONDecoder().decode(Record.self, from: data),
+            guard let record = assembly(link),
                   record.files.values.allSatisfy({ manager.fileExists(atPath: $0.path) })
             else { return nil }
             // An assembly can link one file under two names (a checkpoint's vision tower).
@@ -306,20 +358,38 @@ struct Runtime: Sendable {
         SHA256.hash(data: Data(#"["\#(model)",null,true,null]"#.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
-    /// The family of each model prepared here under a selection link of its options' hash
-    /// (`.selections`), by the model its assembly record names: model files on this Mac, by their
-    /// path (`install/local.py`), and a model installed with other options than the app's.
-    func preparedFamilies() -> [String: String] {
-        struct Record: Decodable {
-            let model: String
-            let family: String
+    /// Resolve only the parent, as a GGUF's own name can be a link to a cache blob.
+    /// Foundation shortens /private/var to /var, whereas install/local.py keeps the real path.
+    static func localPath(_ path: String) -> String {
+        let url = URL(filePath: path)
+        guard let parent = realpath(url.deletingLastPathComponent().path, nil) else { return path }
+        defer { free(parent) }
+        return (String(cString: parent) as NSString).appendingPathComponent(url.lastPathComponent)
+    }
+
+    /// Match install/models.py local_selection_link, including Python's ASCII escapes.
+    func localSelection(_ path: String, settings: ServeSettings) -> URL {
+        func quoted(_ path: String?) -> String {
+            guard let path else { return "null" }
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .withoutEscapingSlashes
+            let json = String(decoding: try! encoder.encode(Self.localPath(path)), as: UTF8.self)
+            return json.utf16.map { $0 < 127 ? String(UnicodeScalar($0)!) : String(format: "\\u%04x", $0) }.joined()
         }
-        let links = (try? FileManager.default.contentsOfDirectory(at: models.appending(path: ".selections"),
-                                                                   includingPropertiesForKeys: nil)) ?? []
-        let records = links.compactMap { link in
-            (try? Data(contentsOf: link.appending(path: "model.json"))).flatMap { try? JSONDecoder().decode(Record.self, from: $0) }
-        }
-        return Dictionary(records.map { ($0.model, $0.family) }) { first, _ in first }
+        let adapter = settings.lora.map { #","lora":\#(quoted($0))"# } ?? ""
+        let json = #"{"target":\#(quoted(path)),"draft":\#(quoted(settings.draft)),"mmproj":\#(quoted(settings.passedProjector)),"language_only":\#(settings.textOnly)\#(adapter)}"#
+        let key = SHA256.hash(data: Data(json.utf8)).map { String(format: "%02x", $0) }.joined()
+        return models.appending(path: ".selections/\(key)")
+    }
+
+    /// A different draft, projector, LoRA or text-only setting can have its own preparation under
+    /// the same target path. A replaced file must not inherit the previous model's options.
+    func preparedLocal(_ path: String, settings: ServeSettings) -> InstalledModel? {
+        guard let record = assembly(localSelection(path, settings: settings)),
+              record.model == Self.localPath(path), !record.files.isEmpty,
+              record.files.values.allSatisfy(\.current) else { return nil }
+        return InstalledModel(id: path, family: record.family, quantizableWeights: record.quantizableWeights,
+                              reasoning: record.reasoning)
     }
 
     /// What each model family makes of the launch options, by its name, as `install/families.py`

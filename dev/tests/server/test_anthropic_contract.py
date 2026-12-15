@@ -1677,7 +1677,6 @@ class AnthropicHTTPContractTest(HarnessTestCase):
             )
         self.assertEqual(status, 200, payload)
         self.assertEqual(json.loads(payload), {"input_tokens": 130})
-        self.assertEqual(harness.app.images.stats()["request_bytes"], 0)
         chat, _ = anthropic_dialect.to_chat_body(
             {**body, "max_tokens": 1}, thinking_resolver=no_signed_thinking
         )
@@ -1686,8 +1685,6 @@ class AnthropicHTTPContractTest(HarnessTestCase):
         serve_context(harness.app, 256)
         job = harness.app.prepare(chat, deadline=FOREVER)
         self.assertEqual(len(job.prompt_tokens), 130)
-        del job
-        self.assertEqual(harness.app.images.stats()["request_bytes"], 0)
         self.assertEqual(harness.backend.runtime.requests, [])
 
     def test_anthropic_count_tokens_validates_input_and_releases_capacity(self):

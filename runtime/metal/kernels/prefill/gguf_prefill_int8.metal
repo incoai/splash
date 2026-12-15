@@ -80,11 +80,13 @@ inline uint2 prefill_int8_walk(uint at, uint2 grid) {
 // x is so one column tile's row tiles of a block, whatever the column count; a grid of (column tiles, row tiles)
 // kept them together only where the column tiles were a multiple of 16 (M6: 260 column tiles took 29% longer than
 // 256 at 2048 rows). aux (buffer 6) is the residual or the gate, the output for the plain epilogue, which reads none.
-#define GGUF_PREFILL_INT8_KERNEL(F, f, ep, Ep)                                                                         \
+// The plain kernel's _f32 instance writes the fp32 sums of a projection whose LoRA update a kernel after it adds
+// (ops::Linear::add, lora_tile).
+#define GGUF_PREFILL_INT8_KERNEL(F, f, ep, Ep, Out)                                                                    \
   kernel void gguf_prefill_int8_##f##_##ep(                                                                            \
       device const char *codes [[buffer(0)]], device const float2 *scales [[buffer(1)]],                               \
       device const uchar *w0 [[buffer(2)]], device const uchar *w1 [[buffer(3)]],                                      \
-      device const uchar *meta [[buffer(4)]], device bfloat *output [[buffer(5)]],                                     \
+      device const uchar *meta [[buffer(4)]], device Out *output [[buffer(5)]],                                        \
       device const bfloat *aux [[buffer(6)]], constant GgufPrefillInt8Params &p [[buffer(7)]],                         \
       uint2 tid [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]],                           \
       ushort simd_group [[simdgroup_index_in_threadgroup]]) {                                                          \
@@ -96,8 +98,8 @@ inline uint2 prefill_int8_walk(uint at, uint2 grid) {
                              prefill_int8_walk(at, uint2(p.column_tiles, rows)), lane, simd_group);                    \
   }
 #define GGUF_PREFILL_INT8_FORMAT(F, f)                                                                                 \
-  GGUF_PREFILL_INT8_KERNEL(F, f, a, EpNone) GGUF_PREFILL_INT8_KERNEL(F, f, r, EpResidual)                              \
-  GGUF_PREFILL_INT8_KERNEL(F, f, g, EpUpWithGate)
+  GGUF_PREFILL_INT8_KERNEL(F, f, a, EpNone, bfloat) GGUF_PREFILL_INT8_KERNEL(F, f, a_f32, EpNone, float)               \
+  GGUF_PREFILL_INT8_KERNEL(F, f, r, EpResidual, bfloat) GGUF_PREFILL_INT8_KERNEL(F, f, g, EpUpWithGate, bfloat)
 QUANT_PREFILL_INT8_FORMATS(GGUF_PREFILL_INT8_FORMAT)
 #undef GGUF_PREFILL_INT8_FORMAT
 #undef GGUF_PREFILL_INT8_KERNEL

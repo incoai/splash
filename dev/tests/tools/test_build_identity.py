@@ -471,6 +471,53 @@ class CompileConfigurationTests(unittest.TestCase):
             self.assertEqual(self.query(*options, *targets), 0)
             self.assertEqual(rebuild(*targets), set())
 
+    def test_a_removed_kernel_header_recompiles_every_test_air_over_the_headers(self):
+        # Every test AIR whose own rule lists the kernel headers, as the make
+        # database names it; the Q8 and residency AIRs, which the kernels'
+        # pattern rule builds, are the test above's.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.build_files(root)
+            header = Path("runtime/metal/kernels/common/removed.h")
+            (root / header).parent.mkdir(parents=True)
+            (root / header).write_text("// fixture\n")
+            build = root / "build"
+            compiler, log = self.recording_compiler(root)
+            options = ["-C", str(root), f"BUILD={build}"] + [
+                f"{name}={sys.executable} {compiler}"
+                for name in ("CXX", "METAL", "METALLIB", "AR")
+            ]
+            database = self.make("-pn", *options, "platform-check")
+            self.assertEqual(database.returncode, 0, database.stderr)
+            outputs = set()
+            for target, prerequisites in re.findall(
+                r"^(\S+): (.*)$", database.stdout, re.MULTILINE
+            ):
+                prerequisites = prerequisites.split("|")[0].split()
+                if (
+                    target.startswith(str(build / "engine-tests"))
+                    and target.endswith(".air")
+                    and "%" not in target
+                    and str(header) in prerequisites
+                ):
+                    outputs.add(target)
+                    for source in prerequisites:
+                        if source.startswith("dev/"):
+                            path = root / source
+                            path.parent.mkdir(parents=True, exist_ok=True)
+                            path.write_text("// fixture\n")
+            self.assertTrue(outputs)
+
+            def rebuild():
+                before = log.read_text().splitlines() if log.exists() else []
+                self.build(*options, *sorted(outputs))
+                return set(log.read_text().splitlines()[len(before) :])
+
+            self.assertEqual(rebuild(), outputs)
+            self.assertEqual(rebuild(), set())
+            (root / header).unlink()
+            self.assertEqual(rebuild(), outputs)
+
     def test_refused_host_step_kernel_leaves_the_build_a_warning(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

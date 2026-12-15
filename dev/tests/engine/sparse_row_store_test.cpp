@@ -5,8 +5,9 @@
 // read or of a written source, and fails every later stage once poisoned;
 // and reads a prefetch's rows ahead, below stages, within its bound,
 // skipping rows an earlier prefetch still reads and dropping a row it fails
-// to read; a store that goes while a prefetch reads waits for it; and a
-// committed store's cache holds its host memory before rows fill it.
+// to read; a store that goes while a prefetch reads waits for it; a
+// committed store's cache holds its host memory before rows fill it; and it
+// counts the rows read through the file cache.
 #include "TestChecks.hpp"
 #include "TestFiles.hpp"
 #include "model/SparseRowStore.hpp"
@@ -52,23 +53,28 @@ std::vector<uint8_t> randomBytes(size_t count, uint32_t seed) {
 }
 
 // Rows held in memory; a hook runs before every read and may fail or block.
+// Its reads say they went through the file cache while `cached`, and it
+// keeps `spans` in the file cache, if any.
 class MemoryReader final : public RowReader {
 public:
   explicit MemoryReader(std::vector<uint8_t> bytes) : bytes_(std::move(bytes)) {}
-  void read(uint64_t offset, std::span<uint8_t> out) override {
+  WeightReads read(uint64_t offset, std::span<uint8_t> out) override {
     reads.fetch_add(1);
     if (hook) hook((offset - kOffset) / rowBytes);
     if (offset + out.size() > bytes_.size()) throw SparseRowError("truncated streamed table: memory");
     std::memcpy(out.data(), bytes_.data() + offset, out.size());
+    return cached ? WeightReads::Cached : WeightReads::Uncached;
   }
   void checkUnchanged() override {
     if (changed) throw SparseRowError("streamed table source was written while the model is loaded: memory");
   }
   [[nodiscard]] uint64_t size() const override { return bytes_.size(); }
+  [[nodiscard]] CachedSpans *cachedSpans() noexcept override { return spans; }
 
   std::function<void(uint64_t row)> hook;
-  std::atomic<bool> changed{false};
+  std::atomic<bool> changed{false}, cached{false};
   std::atomic<uint64_t> reads{0};
+  CachedSpans *spans = nullptr;
 
 private:
   std::vector<uint8_t> bytes_;
@@ -399,6 +405,37 @@ void dropsAFailedPrefetch() {
   require(f.stage({20, 21, 22}).readRows == 1, "a stage did not read the row its prefetch failed to");
 }
 
+// A stage counts the rows its reader read through the file cache, and the
+// stages that read rows and those that read any so; the store reports the
+// spans its reader keeps in the file cache, if any.
+void countsReadsThroughTheFileCache(const std::filesystem::path &directory) {
+  Fixture f(1000, 1000);
+  require(!f.store->stats().fileCache, "a reader that keeps no page in the file cache reported pages");
+  f.stage({1, 2, 3});
+  f.reader->cached = true;
+  require(f.stage({4, 5, 1}).cachedRows == 2, "a stage miscounted the rows read through the file cache");
+  require(f.stage({4, 5}).cachedRows == 0, "a stage of cached rows counted reads");
+  f.stage({6}, false, SparseRowUse::Prefill);
+  const SparseRowStats stats = f.store->stats();
+  const SparseRowStats::Use &decode = stats.uses[1], &prefill = stats.uses[0];
+  require(decode.stages == 3 && decode.readStages == 2 && decode.cachedStages == 1 && decode.cachedReadRows == 2 &&
+              prefill.readStages == 1 && prefill.cachedStages == 1 && prefill.cachedReadRows == 1,
+          "the stages and rows read through the file cache are miscounted");
+
+  const auto path = directory / "kept.bin";
+  splash::test::writeFile(path, randomBytes(4 * 16384, 41));
+  const WeightSource uncached(path);
+  const std::shared_ptr<const WeightSource> source = reopenWeightSource(uncached, WeightReads::Cached);
+  require(source != nullptr, "the kept fixture was not opened again");
+  CachedSpans spans({{source.get(), 16384, 2 * 16384}}, TableFileCache::On,
+                    [] { return std::optional<FileCacheSample>{}; });
+  f.reader->spans = &spans;
+  const std::optional<CachedSpansStats> kept = f.store->stats().fileCache;
+  require(kept && kept->bytes == 2 * 16384 && !kept->cached && !kept->samples && !kept->drops,
+          "the spans a reader keeps in the file cache were not reported");
+  f.reader->spans = nullptr;
+}
+
 // Stages, prefetches and statistics from several threads (also under TSan).
 void concurrentUse() {
   Fixture f(200'000, 30'000, 6, 20'000);
@@ -485,6 +522,8 @@ void readsAnOpenFile(const std::filesystem::path &directory) {
               "the file's row was staged wrong");
   };
   check({0, 4095, 17, 17, 2048});
+  require(!store.stats().uses[1].cachedReadRows && !store.stats().fileCache,
+          "an uncached file's rows were read through the file cache");
   const auto replacement = directory / "replacement.bin";
   splash::test::writeFile(replacement, randomBytes(bytes.size(), 6));
   std::filesystem::rename(replacement, path);
@@ -518,6 +557,54 @@ void readsAnOpenFile(const std::filesystem::path &directory) {
   require(truncated.stats().poisoned, "a truncated file did not poison its store");
 }
 
+// With the file cache on or auto, the production reader reads the same rows
+// through it, on the file opened again, from several threads at once, as the
+// host allows, and reports the table's span of the file. The host is judged as
+// the reader sampled it and as the test did before and after the reads, so that
+// it changing after them (pressure, the file cache crossing its floor) fails
+// nothing.
+void readsThroughTheFileCache(const std::filesystem::path &directory) {
+  const auto path = directory / "cached.bin";
+  const uint64_t rows = 3 * 4096 / 64 + 5;
+  const std::vector<uint8_t> bytes = randomBytes(kOffset + rows * rowBytes, 13);
+  splash::test::writeFile(path, bytes);
+  for (const TableFileCache mode : {TableFileCache::On, TableFileCache::Auto}) {
+    const std::unique_ptr<RowReader> reader =
+        openRowReader(std::make_shared<WeightSource>(path), mode, tableOf(rows));
+    require(reader->cachedSpans() && reader->cachedSpans()->bytes() == rows * rowBytes,
+            "a reader of the file cache reported other bytes than its table's");
+    const auto allows = [mode](const std::optional<FileCacheSample> &host) {
+      return host && host->normalPressure && (mode == TableFileCache::On || fileCacheRoom(*host));
+    };
+    std::atomic<uint64_t> wrong{0}, cached{0};
+    std::vector<std::thread> threads;
+    const std::optional<FileCacheSample> before = sampleFileCache();
+    for (uint32_t t = 0; t < 4; ++t)
+      threads.emplace_back([&, t] {
+        std::vector<uint8_t> row(rowBytes);
+        for (uint64_t id = t; id < rows; id += 4) {
+          if (reader->read(kOffset + id * rowBytes, row) == WeightReads::Cached) cached.fetch_add(1);
+          if (std::memcmp(row.data(), bytes.data() + kOffset + id * rowBytes, rowBytes)) wrong.fetch_add(1);
+        }
+      });
+    for (std::thread &thread : threads) thread.join();
+    const std::optional<FileCacheSample> after = sampleFileCache();
+    require(!wrong.load(), "a row read through the file cache differs from the file's");
+    // Reads within one sampling interval follow its sample: none through the
+    // file cache where it said no, some where it said yes (the sampling read
+    // and those after it).
+    const CachedSpansStats spans = reader->cachedSpans()->stats();
+    require(spans.samples > 0, "a reader of the file cache never sampled the host");
+    if (spans.samples == 1)
+      require(spans.cached ? cached.load() > 0 : !cached.load(),
+              "a reader of the file cache read other than its one sample of the host allowed");
+    if (allows(before) && allows(after))
+      require(cached.load() > 0, "a reader of the file cache read no row through it on a host with room");
+    if (!before && !after)
+      require(!cached.load(), "a reader of the file cache read through it on a host it cannot sample");
+  }
+}
+
 // The production reader reads a row as the aligned blocks it lies in: every
 // row of a file whose rows straddle block boundaries and whose last block is
 // short reads back exactly, from several threads at once.
@@ -533,7 +620,7 @@ void readsRowsAcrossBlocks(const std::filesystem::path &directory) {
     threads.emplace_back([&, t] {
       std::vector<uint8_t> row(rowBytes);
       for (uint64_t id = t; id < rows; id += 4) {
-        reader->read(kOffset + id * rowBytes, row);
+        if (reader->read(kOffset + id * rowBytes, row) != WeightReads::Uncached) wrong.fetch_add(1);
         if (std::memcmp(row.data(), bytes.data() + kOffset + id * rowBytes, rowBytes)) wrong.fetch_add(1);
       }
     });
@@ -567,8 +654,10 @@ int main() {
       tearsDownWithAPrefetchInFlight();
       dropsAFailedPrefetch();
       concurrentUse();
+      countsReadsThroughTheFileCache(directory.path());
       readsAnOpenFile(directory.path());
       readsRowsAcrossBlocks(directory.path());
+      readsThroughTheFileCache(directory.path());
       keepsTheSourceIdentity(directory.path());
     }
   } catch (const std::exception &error) {
