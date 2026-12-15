@@ -231,7 +231,11 @@ def _content(content):
     return media_content(parts, apart=True)
 
 
-def normalize_input(instructions, items):
+def normalize_input(instructions, items, namespaces=None):
+    """The Chat messages of a Responses input. An additional_tools item
+    declares its tools where it occurs, as a system message's tools do in
+    Chat, and adds how they are named to `namespaces` (to_chat_tools)."""
+    namespaces = {} if namespaces is None else namespaces
     instructions = "" if instructions is None else instructions
     if not isinstance(instructions, str):
         raise APIError(400, "instructions must be a string")
@@ -321,6 +325,9 @@ def normalize_input(instructions, items):
                 raise APIError(400, "custom_tool_call requires call_id and name")
             if not isinstance(text, str):
                 raise APIError(400, "custom_tool_call input must be a string")
+            namespace = item.get("namespace")
+            if namespace is not None:
+                name = _namespace_alias(namespace, name)
             # The call as the function the model made it (_custom_function).
             assistant().setdefault("tool_calls", []).append(
                 {
@@ -342,12 +349,18 @@ def normalize_input(instructions, items):
                     "content": _content(output),
                 }
             )
+        elif kind == "additional_tools":
+            tools, named = to_chat_tools(item.get("tools"))
+            if tools:
+                namespaces.update(named)
+                flush()
+                messages.append({"role": "system", "tools": tools})
         else:
             raise APIError(
                 400,
                 "only message, reasoning, function_call, function_call_output, "
-                "custom_tool_call and custom_tool_call_output input items are "
-                "supported",
+                "custom_tool_call, custom_tool_call_output and additional_tools "
+                "input items are supported",
             )
     flush()
     return messages
@@ -381,9 +394,9 @@ def canonical_input(items):
 
 
 # A custom (freeform) Responses tool is the function of one string parameter
-# the model calls (_custom_function); the request's tool names map it to
-# CUSTOM_TOOL, where a namespaced function's alias maps to its namespace.
-CUSTOM_TOOL = None
+# the model calls (_custom_function). The request's tool names map each tool
+# the model sees under another name or shape, namespaced or custom, to its
+# namespace (None at the top level), its name and whether it is custom.
 CUSTOM_INPUT = "input"
 
 # The tools OpenAI's servers run for a response, by type, dated versions too
@@ -463,32 +476,16 @@ def _custom_function(tool):
 def to_chat_tools(tools):
     """The Chat function tools of a Responses request's tools, and how the
     request names each one the model sees under another name or shape: a
-    namespaced function's alias maps to its namespace and name, and a custom
-    tool's name to CUSTOM_TOOL and that name."""
+    namespaced tool's alias, or a custom tool's name, maps to its namespace,
+    its name and whether it is custom. A namespace holds the function and
+    custom tools the top level takes."""
     if not isinstance(tools, list):
         raise APIError(400, "tools must be an array")
     output, namespaces = [], {}
-    for tool in tools:
-        if isinstance(tool, dict) and tool.get("type") == "custom":
-            function = _custom_function(tool)
-            name = function["function"]["name"]
-            namespaces[name] = (CUSTOM_TOOL, name)
-            output.append(function)
-            continue
-        if isinstance(tool, dict) and tool.get("type") == "namespace":
-            namespace, children = tool.get("name"), tool.get("tools")
-            if not isinstance(children, list):
-                raise APIError(400, "namespace tools must be an array")
-            for child in children:
-                if not isinstance(child, dict) or child.get("type") != "function":
-                    raise APIError(400, "only function namespace tools are supported")
-                name = child.get("name")
-                alias = _namespace_alias(namespace, name)
-                namespaces[alias] = (namespace, name)
-                output.append(_response_function(child, alias))
-            continue
-        if not isinstance(tool, dict) or tool.get("type") != "function":
-            kind = tool.get("type") if isinstance(tool, dict) else type(tool).__name__
+
+    def offer(tool, namespace=None):
+        kind = tool.get("type") if isinstance(tool, dict) else type(tool).__name__
+        if kind not in ("function", "custom"):
             refusal = f"only function and custom tools are supported, not {kind!r}"
             if isinstance(kind, str) and HOSTED_TOOL.fullmatch(kind):
                 refusal += (
@@ -497,7 +494,25 @@ def to_chat_tools(tools):
                     "runs, or leave it out"
                 )
             raise APIError(400, refusal)
-        output.append(_response_function(tool))
+        name = tool.get("name")
+        alias = name if namespace is None else _namespace_alias(namespace, name)
+        custom = kind == "custom"
+        function = _custom_function(tool) if custom else _response_function(tool)
+        if namespace is not None:
+            function["function"]["name"] = alias
+        if namespace is not None or custom:
+            namespaces[alias] = (namespace, name, custom)
+        output.append(function)
+
+    for tool in tools:
+        if isinstance(tool, dict) and tool.get("type") == "namespace":
+            namespace, children = tool.get("name"), tool.get("tools")
+            if not isinstance(children, list):
+                raise APIError(400, "namespace tools must be an array")
+            for child in children:
+                offer(child, namespace)
+        else:
+            offer(tool)
     return output or None, namespaces
 
 
@@ -536,13 +551,14 @@ def to_chat_body(body, items):
         raise APIError(400, "background responses are not supported")
     if body.get("truncation") not in (None, "disabled"):
         raise APIError(400, "only disabled truncation is supported")
+    namespaces = {}
     chat = {
-        "messages": normalize_input(body.get("instructions"), items),
+        "messages": normalize_input(body.get("instructions"), items, namespaces),
         "parallel_tool_calls": body.get("parallel_tool_calls"),
     }
-    namespaces = {}
     if body.get("tools") is not None:
-        chat["tools"], namespaces = to_chat_tools(body["tools"])
+        chat["tools"], named = to_chat_tools(body["tools"])
+        namespaces.update(named)
     choice = body.get("tool_choice")
     if isinstance(choice, dict):
         if choice.get("type") not in ("function", "custom") or not isinstance(
@@ -551,13 +567,12 @@ def to_chat_body(body, items):
             raise APIError(400, "invalid named tool_choice")
         name = choice["name"]
         namespace = choice.get("namespace")
-        if choice["type"] == "custom":
-            if namespace is not None or namespaces.get(name) != (CUSTOM_TOOL, name):
-                raise APIError(400, "invalid named tool_choice")
-        elif namespace is not None:
+        custom = choice["type"] == "custom"
+        if namespace is not None:
             name = _namespace_alias(namespace, name)
-            if namespaces.get(name) != (namespace, choice["name"]):
-                raise APIError(400, "invalid named tool_choice")
+        named = (namespace, choice["name"], custom)
+        if (namespace is not None or custom) and namespaces.get(name) != named:
+            raise APIError(400, "invalid named tool_choice")
         choice = {"type": "function", "function": {"name": name}}
     if choice is not None:
         chat["tool_choice"] = choice
@@ -855,7 +870,7 @@ def is_custom_call(job, block):
     return (
         block.kind == "tool"
         and policy is not None
-        and policy.namespaces.get(block.name) == (CUSTOM_TOOL, block.name)
+        and policy.namespaces.get(block.name, (None, None, False))[2]
     )
 
 
@@ -877,15 +892,19 @@ def output_item(job, block, index):
     carries no text or arguments yet."""
     status = block.status
     text = "" if status == "in_progress" else block.text
+    namespaced = job.tool_policy.namespaces.get(block.name) if job.tool_policy else None
     if is_custom_call(job, block):
-        return {
+        item = {
             "id": output_item_id(job, "custom", index),
             "type": "custom_tool_call",
             "status": status,
             "call_id": block.call_id,
-            "name": block.name,
+            "name": namespaced[1],
             "input": custom_input(text),
         }
+        if namespaced[0] is not None:
+            item["namespace"] = namespaced[0]
+        return item
     item_id = output_item_id(job, block.kind, index)
     if block.kind == "reasoning":
         return {
@@ -908,7 +927,6 @@ def output_item(job, block, index):
                 else [{"type": "output_text", "text": text, "annotations": []}]
             ),
         }
-    namespaced = job.tool_policy.namespaces.get(block.name) if job.tool_policy else None
     item = {
         "id": item_id,
         "type": "function_call",
