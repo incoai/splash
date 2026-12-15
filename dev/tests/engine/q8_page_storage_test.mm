@@ -73,9 +73,13 @@ void requireSpansTileExtent(const kv::PageStorage &storage, uint32_t firstPage) 
         require(spans.size() == kvSpans + (layout.indexDimension ? layout.attentionLayers : 0),
                 "a page does not have one span per tensor of every layer");
         for (uint32_t span = 0; span < spans.size(); ++span) {
-            const uint64_t bytes = span >= kvSpans                ? layout.indexBytesPerLayerPage()
-                                   : scaled && span % 2 ? layout.scaleBytesPerLayerPage()
-                                                        : layout.dataBytesPerLayerPage();
+            const uint32_t tensor = scaled ? span % 4 : span % 2 * 2;
+            const uint64_t bytes = span >= kvSpans
+                                       ? layout.indexBytesPerLayerPage()
+                                       : splash_kv_page_bytes(static_cast<uint32_t>(layout.dataBytesPerLayerPage()),
+                                                              static_cast<uint32_t>(layout.valueBytesPerLayerPage()),
+                                                              static_cast<uint32_t>(layout.scaleBytesPerLayerPage()),
+                                                              tensor);
             require(spans[span].size() == bytes, "a page's span holds another tensor's bytes");
         }
         for (uint32_t layer = 0; layer < layout.attentionLayers; ++layer) {
@@ -347,10 +351,12 @@ void windowedLayersTakeTheirBlocksPages(metal::MetalBackend &backend, MemoryGove
         require(layout.pageSlots() == 14 && layout.blockPages() == 4 &&
                     storage.extentBytes() == uint64_t{extent} * 14 * layout.bytesPerLayerPage(),
                 "a windowed layout's page does not hold its 14 base layers' slots");
-        const auto data = static_cast<uint32_t>(layout.dataBytesPerLayerPage());
+        const auto keys = static_cast<uint32_t>(layout.dataBytesPerLayerPage());
+        const auto values = static_cast<uint32_t>(layout.valueBytesPerLayerPage());
         const auto scale = static_cast<uint32_t>(layout.scaleBytesPerLayerPage());
         for (uint32_t layer = 0; layer < layout.attentionLayers; ++layer)
-            require(storage.layers()[layer].offset == splash_kv_layer(extent, data, scale, layout.slot(layer)).offset,
+            require(storage.layers()[layer].offset ==
+                        splash_kv_layer(extent, keys, values, scale, layout.slot(layer)).offset,
                     "a windowed layout's layer is not where its slot places it");
         requireSpansTileExtent(storage, 0);
         require(storage.spans(3).size() == 14 * (layout.scaleBytesPerLayerPage() ? 4u : 2u),
@@ -622,8 +628,8 @@ void run(const std::string &metallib) {
         kv::PageStorage bf16(backend, governor.allocationAdmission(), layout,
                              2 * extent, extent);
         const SplashKvLayer bf16Layer = bf16.layers()[layout.attentionLayers - 1];
-        require(bf16Layer.offset == (layout.attentionLayers - 1) * extent * 2 *
-                                               layout.dataBytesPerLayerPage(),
+        require(bf16Layer.offset == (layout.attentionLayers - 1) * extent *
+                                               (layout.dataBytesPerLayerPage() + layout.valueBytesPerLayerPage()),
                 "BF16 regions hold quantization scales or misplace a layer");
         require(bf16.allocateExtent(0) && !bf16.isAllocated(extent) &&
                     bf16.actualAllocatedBytes() == extent * layout.bytesPerModelPage(),

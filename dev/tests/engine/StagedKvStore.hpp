@@ -1,6 +1,7 @@
 #pragma once
 
 #include "metal/CommandGraph.hpp"
+#include "ops/AttentionPlanning.hpp"
 #include "ops/LaneBindings.hpp"
 #include "ops/PagedAttention.hpp"
 
