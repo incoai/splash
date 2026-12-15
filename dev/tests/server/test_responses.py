@@ -944,7 +944,7 @@ class ResponsesTests(HarnessTestCase):
         )
         self.assertEqual(
             namespaces,
-            {alias: (namespace, name) for alias, name in zip(aliases, names)},
+            {alias: (namespace, name, False) for alias, name in zip(aliases, names)},
         )
         # The name a call carries follows the tools' name rule.
         tools[0]["tools"][1]["name"] = "a" * 200
