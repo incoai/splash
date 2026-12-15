@@ -60,9 +60,9 @@ public:
   // `norms` is how the image holds the norms (normConversion): None as
   // stored (bf16), or the F32 values WidenToFloat32 or CenteredNorm makes of
   // them.
-  Builder(const SafetensorsCheckpoint &checkpoint, const QwenTargetDimensions &geometry, ModuleNames names,
-          Conversion norms, std::string name, uint32_t layer, uint32_t type, gguf::PlanOptions options = {})
-      : checkpoint_(checkpoint), geometry_(geometry), names_(names), norms_(norms), options_(std::move(options)),
+  Builder(const SafetensorsCheckpoint &checkpoint, const QwenTargetDimensions &geometry, Conversion norms,
+          std::string name, uint32_t layer, uint32_t type, gguf::PlanOptions options = {})
+      : checkpoint_(checkpoint), geometry_(geometry), norms_(norms), options_(std::move(options)),
         image_(std::move(name), layer, type, options_.streamExperts) {}
 
   // The rows a section takes of a module: the module whole, or, where
@@ -105,19 +105,20 @@ public:
     normWeight(name, elements, norms_ == Conversion::None ? Conversion::None : Conversion::WidenToFloat32);
   }
 
-  // The shape of a depthwise convolution's weight of `taps` taps a channel:
-  // MLX's [channels, taps, 1] or transformers' [channels, 1, taps], which
-  // hold the same bytes.
-  std::vector<uint64_t> depthwise(uint64_t channels, uint64_t taps) const {
-    return names_ != ModuleNames::Transformers ? std::vector<uint64_t>{channels, taps, 1}
-                                               : std::vector<uint64_t>{channels, 1, taps};
+  // Both depthwise layouts store each channel's taps contiguously. A checkpoint
+  // can retain either layout regardless of how it names its modules.
+  std::vector<uint64_t> depthwise(const std::string &name, uint64_t channels, uint64_t taps) const {
+    const auto &shape = checkpoint_.require(name).shape;
+    if (shape.size() == 3 && shape[1] == 1) return {channels, 1, taps};
+    return {channels, taps, 1};
   }
 
   // The GDN convolution's taps of every channel, as bf16 values
   // (bfloat16Values): q and k channels, then the value channels grouped by
   // key head.
-  void convolution(const std::string &name) {
-    bfloat16Values(name + ".weight", depthwise(geometry_.convolutionDimension, kGdnConvolutionTaps));
+  void convolution(const std::string &module) {
+    const std::string name = module + ".weight";
+    bfloat16Values(name, depthwise(name, geometry_.convolutionDimension, kGdnConvolutionTaps));
   }
 
   // The GDN time-step bias of every value head, as bf16 values.
@@ -1096,7 +1097,6 @@ private:
 
   const SafetensorsCheckpoint &checkpoint_;
   const QwenTargetDimensions &geometry_;
-  const ModuleNames names_;
   const Conversion norms_;
   const gguf::PlanOptions options_;
   gguf::ImageBuilder image_;
@@ -1216,7 +1216,8 @@ template <class Walk> void layer(Walk &b, const QwenTargetDimensions &g, const s
   b.norm(ple + "norm_key", streams);
   b.norm(ple + "norm_query", streams);
   b.norm(ple + "norm_conv", streams);
-  b.floatVector(ple + "conv1d.weight", b.depthwise(streams, g.pleConvolutionTaps));
+  const std::string conv = ple + "conv1d.weight";
+  b.floatVector(conv, b.depthwise(conv, streams, g.pleConvolutionTaps));
 }
 
 // Walks every image, each through the walker `make(name, layer, type)` makes,
@@ -1330,7 +1331,7 @@ std::vector<gguf::Image> planImages(const SafetensorsCheckpoint &checkpoint, con
                                            : std::vector<std::string>{},
       options.streamTable,
       [&](std::string name, uint32_t layer, uint32_t type) {
-        return Builder(checkpoint, geometry, names, norms, std::move(name), layer, type, options);
+        return Builder(checkpoint, geometry, norms, std::move(name), layer, type, options);
       },
       [&](Builder &b) { images.push_back(b.finish()); });
   return images;
@@ -1341,11 +1342,9 @@ std::vector<gguf::Image> planTargetImages(const SafetensorsCheckpoint &checkpoin
                                          const std::function<std::vector<gguf::Section>(uint32_t)> &layer,
                                          const std::vector<gguf::Section> &head, const SectionSources &sources) {
   using Kind = gguf::Section::Kind;
-  // Its norms the F32 values its GGUF's hold; the convolution's form, which
-  // only a Qwen walk reads, is mlx-vlm's.
+  // Store norms as F32, as in the GGUF images.
   const auto builder = [&](std::string name, uint32_t index, uint32_t type) {
-    return Builder(checkpoint, geometry, ModuleNames::Mlx, Conversion::WidenToFloat32, std::move(name), index, type,
-                   options);
+    return Builder(checkpoint, geometry, Conversion::WidenToFloat32, std::move(name), index, type, options);
   };
   const auto plan = [&](Builder &b, const std::vector<gguf::Section> &sections) {
     for (const gguf::Section &section : sections) b.section(section, sources(section));
