@@ -127,7 +127,40 @@ void testOqhConfig(const std::filesystem::path &fixtures) {
   refuses(source.with(&SourceModel::config, "{", R"({"omlx_oqh":{"version":2,"tensors":{}},)"),
           "omlx_oqh tensors must not be empty", "empty oQh manifest accepted");
   refuses(mlxModel(fixtures, "qwen3.8-27b").with(&SourceModel::config, "{", declaration),
-          "oQh version 2 requires Qwen4-35B-A3B", "oQh on another target accepted");
+          "oQh version 2 requires Qwen4-35B-A3B or Inkling-2-Mini", "oQh on another target accepted");
+
+  // Inkling-2-Mini's: its routed experts take oQh modules as oMLX's oQh
+  // conversions hold them; its attention, the w13/w2 naming and the layers
+  // past its weight layers take none.
+  SourceModel inkling = mlxModel(fixtures, "inkling-2-mini");
+  const auto inklingWith = [&](std::string_view tensors) {
+    const std::string decl = R"({"omlx_oqh":{"version":2,"tensors":)" + std::string(tensors) + "},";
+    return inkling.with(&SourceModel::config, "{", decl);
+  };
+  const std::string expertsTensors =
+      R"({"model.layers.0.mlp.experts.gate_up_proj":{"code":"t3p5"},)"
+      R"("model.layers.23.mlp.experts.down_proj":{"code":"t4"}})";
+  const auto inklingManifest = inspect(inklingWith(expertsTensors)).oqh;
+  require(inklingManifest.size() == 2 &&
+              inklingManifest.at("model.layers.0.mlp.experts.gate_up_proj") == TrellisT3p5 &&
+              inklingManifest.at("model.layers.23.mlp.experts.down_proj") == TrellisT4,
+          "Inkling-2-Mini's oQh experts did not survive its configuration");
+  const auto inklingAdapter = R"({"peft_type":"LORA","r":8,"lora_alpha":16,"target_modules":["gate_proj"]})";
+  rejects([&] { static_cast<void>(inspect(inklingWith(expertsTensors), inklingAdapter)); },
+          "LoRA adapters are not supported with oQh", "oQh with a runtime LoRA adapter passed model inspection");
+  refuses(inklingWith(expertsTensors).with(&SourceModel::config, R"("version":2)", R"("version":1)"),
+          "unsupported oQh version", "oQh v1 loaded Inkling-2-Mini as trellis");
+  refuses(inklingWith(expertsTensors).with(&SourceModel::config, "t3p5", "t7"), "unsupported oQh trellis code",
+          "unknown oQh code accepted");
+  refuses(inklingWith(R"({"model.layers.0.mlp.experts.w13":{"code":"t3"}})"), "names Inkling-2-Mini's routed "
+          "experts gate_up_proj",
+          "the w13 naming was accepted as oQh");
+  refuses(inklingWith(R"({"model.layers.0.attn.in_proj":{"code":"t3"}})"), "unsupported oQh module",
+          "an ordinary attention projection was accepted as oQh");
+  refuses(inklingWith(R"({"model.layers.24.mlp.experts.gate_up_proj":{"code":"t3"}})"),
+          "names Inkling-2-Mini's routed experts gate_up_proj", "a layer past the weight layers was accepted");
+  refuses(inklingWith(R"({"language_model.model.layers.0.mlp.switch_mlp.gate_up_proj":{"code":"t3"}})"),
+          "unsupported oQh module", "another family's naming was accepted");
 }
 
 // Each family's MLX config and draft config make its descriptor, with the

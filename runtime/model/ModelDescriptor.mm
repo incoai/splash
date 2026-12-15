@@ -977,6 +977,12 @@ constexpr QuantizationMethod kQuantizationMethods[]{
     {"auto-round", requireAutoRoundQuantization},
 };
 
+// A family whose layers take no oQh module: the manifest names none of theirs.
+template <class Layout>
+bool oqhModule(std::string_view, const Layout &) {
+  return false;
+}
+
 // The oQh manifest covers only the converted projections. The rest still
 // use the ordinary MLX declaration, even when its default is affine.
 bool oqhModule(std::string_view path, const Qwen4ExpLayout &layout) {
@@ -997,21 +1003,47 @@ bool oqhModule(std::string_view path, const Qwen4ExpLayout &layout) {
   return path == ".linear_attn.in_proj_qkv" || path == ".linear_attn.in_proj_z" || path == ".linear_attn.out_proj";
 }
 
+// Inkling 2's oQh modules: its routed experts, as oMLX's oQh conversions hold
+// them (model.layers.N.mlp.experts.gate_up_proj and down_proj). Gate and up
+// are split out of the interleaved w13 when the trellis codes are written, so
+// the module's gate rows come first (oMLX's oq writer; the loader reads them
+// as the gate and up of ops::MoeShape's fused gate_up). Its attention stays
+// the ordinary affine declaration, under 1% of the weights as oMLX leaves it.
+bool oqhModule(std::string_view path, const Inkling2LoopLayout &layout) {
+  if (!path.starts_with("model.layers.")) return false;
+  path.remove_prefix(sizeof("model.layers.") - 1);
+  uint32_t layer = 0;
+  const auto [end, error] = std::from_chars(path.data(), path.data() + path.size(), layer);
+  if (error != std::errc{} || layer >= layout.weightLayers || (end - path.data() > 1 && path.front() == '0'))
+    return false;
+  path.remove_prefix(end - path.data());
+  return path == ".mlp.experts.gate_up_proj" || path == ".mlp.experts.down_proj";
+}
+
 OqhManifest readOqh(NSDictionary *config, const TargetLayout &target) {
   if (!config[@"omlx_oqh"]) return {};
   NSDictionary *block = requireObject(config, @"omlx_oqh", "omlx_oqh");
   if (requireWhole(block[@"version"], "omlx_oqh version") != 2)
     throw std::invalid_argument("unsupported oQh version; Splash reads omlx_oqh version 2");
-  const auto *layout = std::get_if<Qwen4ExpLayout>(&target);
-  if (!layout || *layout != kQwen4_35BLayout)
-    throw std::invalid_argument("oQh version 2 requires Qwen4-35B-A3B");
+  // The two families whose converted projections the trellis paths run: the
+  // Qwen4-35B-A3B's, and Inkling-2-Mini's routed experts.
+  const bool inkling2 = std::holds_alternative<Inkling2LoopLayout>(target);
+  const auto *qwen4 = std::get_if<Qwen4ExpLayout>(&target);
+  if ((!qwen4 || *qwen4 != kQwen4_35BLayout) && !inkling2)
+    throw std::invalid_argument("oQh version 2 requires Qwen4-35B-A3B or Inkling-2-Mini");
   NSDictionary *tensors = requireObject(block, @"tensors", "omlx_oqh tensors");
   if (!tensors.count) throw std::invalid_argument("omlx_oqh tensors must not be empty");
   OqhManifest result;
   for (NSString *key in tensors) {
     const std::string path = key.UTF8String;
-    if (path.size() != [key lengthOfBytesUsingEncoding:NSUTF8StringEncoding] || !oqhModule(path, *layout))
+    const bool known = std::visit([&](const auto &layout) { return oqhModule(path, layout); }, target);
+    if (path.size() != [key lengthOfBytesUsingEncoding:NSUTF8StringEncoding] || !known) {
+      if (inkling2 && path.find(".mlp.experts.") != std::string::npos)
+        throw std::invalid_argument("oQh version 2 names Inkling-2-Mini's routed experts gate_up_proj and "
+                                    "down_proj, split out of the interleaved w13 when the trellis codes are "
+                                    "written");
       throw std::invalid_argument("unsupported oQh module: " + path);
+    }
     NSDictionary *entry = requireObject(tensors, key, path);
     const auto code = requireString(entry, @"code", path + " oQh code");
     if (code.size() != [entry[@"code"] lengthOfBytesUsingEncoding:NSUTF8StringEncoding])
