@@ -248,6 +248,8 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
     const Qwen4PleWeights &ple = *layer.ple;
     const ops::NgramShape ps = ngramShape(geometry_);
     const ops::Linear &linear = this->linear(step);
+    // A decode step staged its rows beside its input (addVerifyInput).
+    if (!step.decode) steps_.addPrefillStage(step.graph, h, rows * geometry_.pleHeads());
     addPleGather(step.graph, h, rows * geometry_.pleHeads());
     linear.addProjection(step.graph, h.pleRows, ple.key, h.gate, rows, b.linearScratch);
     linear.addProjection(step.graph, h.pleRows, ple.value, h.pleValue, rows, b.linearScratch);

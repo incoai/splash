@@ -299,10 +299,16 @@ std::vector<Qwen4Blocks> Qwen4Steps::preparePrefill(uint32_t index, const QwenTa
     if (blocks[at].count)
       writeBlocks(position, sequence.rows, sequence.request, contents<BlockIndexerBlock>(blocks[at].records));
   }
-  // A chunk's rows at once, so that its lanes share their rows.
-  if (weights_.streamedTable)
-    stage(*weights_.streamedTable, pleRowBytes_, scratch, chunk.rows * geometry_.pleHeads(), true);
   return blocks;
+}
+
+void Qwen4Steps::addPrefillStage(metal::CommandGraph &graph, const Qwen4Scratch &scratch, uint32_t count) const {
+  if (!weights_.streamedTable) return;
+  // A chunk's rows at once, so that its lanes share their rows. The step is
+  // as long as its reads, so the GPU idles through it.
+  graph.host([store = weights_.streamedTable, rowBytes = pleRowBytes_, scratch,
+              count] { stage(*store, rowBytes, scratch, count, true); },
+             {}, metal::HostStepGpu::Idle, {}, {}, {scratch.pleSlots, scratch.pleStaging});
 }
 
 void Qwen4Steps::readAhead(std::span<const QwenTargetPrefillChunk> chunks) {
