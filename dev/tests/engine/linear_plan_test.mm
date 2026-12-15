@@ -298,6 +298,55 @@ void loraSums() {
     }
 }
 
+// A trellis projection's LoRA shape and scratch: loraValues in its shape, rows t and fp32 sums
+// in its scratch, and base sums that keep the bf16 rotation (no low parts) while a plain fp32
+// trellis plan (the QSA indexer) still stores low parts.
+void trellisLoraPlans() {
+  const Linear linear = gpu(10, 20);
+  for (const uint32_t k : {512U, 2048U}) {
+    const uint32_t n = 256, rotation = std::min(TRELLIS_ROTATION_MAX, k & -k);
+    const auto make = [&] {
+      QuantizedSegment s;
+      s.outputSize = n;
+      s.inputSize = k;
+      s.formatId = GGUF_FMT_COUNT;
+      s.layout = QuantizedSegment::Layout::Trellis;
+      s.trellisCode = TrellisT6;
+      s.rotIn = rotation;
+      s.rotOut = TRELLIS_OUTPUT_BLOCK;
+      return Projection(n, k, BlockWeights{{s}});
+    };
+    for (const uint32_t rows : {1U, 16U, 64U, 65U, 200U}) {
+      Projection p = make();
+      p.lora.rank = 32;
+      p.lora.slots = 1;
+      const ProjectionShape shape = p.shape();
+      require(shape.trellis && shape.loraValues == 32 && !shape.float32Output,
+              "a trellis projection with a LoRA update lost its shape fields");
+      const LinearScratchSize size = linear.scratchSize(shape, rows);
+      const uint32_t storage = linear.storageRows(rows, shape);
+      require(size.loraDown == lora::rowsBytes(storage, 32) &&
+                  size.loraRows == uint64_t{storage} * n * sizeof(float) &&
+                  size.rotated == trellisRotatedBytes(storage, k, rotation, 2),
+              "a trellis LoRA shape does not size its rows t, sums and bf16 rotation scratch");
+      for (const auto epilogue : {LinearEpilogue::None, LinearEpilogue::Residual}) {
+        const LinearPlan plan = linear.plan(p, rows, epilogue), sums = plan.sums();
+        require(sums.configuration() == plan.configuration() && sums.destination() == FloatOutput::Float32 &&
+                    sums.workload() == LinearWorkload{{n, k}, rows, LinearEpilogue::None} &&
+                    sums.scratchSize().rotated == size.rotated && size.partials >= sums.scratchSize().partials &&
+                    size.counters >= sums.scratchSize().counters,
+                "an oQh LoRA plan lost its trellis tile or wrote low-part sums scratch");
+      }
+      Projection plain = p;
+      plain.lora = {};
+      plain.destination = FloatOutput::Float32;
+      require(linear.scratchSize(plain.shape(), rows).rotated ==
+                  trellisRotatedBytes(storage, k, rotation, 4),
+              "a plain fp32 oQh plan lost its rotation low parts");
+    }
+  }
+}
+
 // Projections side by side (Projection::sideBySide): two or three tensors of
 // one shape and format as one projection, its plan at every row count of a
 // decode step and a prompt chunk on every family and core count the
@@ -1790,6 +1839,7 @@ int main(int argc, char **argv) {
     prefillInt8Rule();
     loraShapes();
     loraSums();
+    trellisLoraPlans();
     if (std::string_view(argv[1]) == "--cpu") {
       std::cout << "Linear CPU plans: PASS\n";
       return 0;

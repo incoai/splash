@@ -1679,11 +1679,6 @@ ModelDescriptor inspectModelRoot(const std::filesystem::path &root) {
     result.sourceIdentity = std::move(sourceIdentity);
     if (!result.valid()) throw std::invalid_argument("incompatible target and draft model");
     if (std::filesystem::exists(root / "lora")) {
-      // An adapted shared expert needs the dense SwiGLU path, which
-      // cannot run trellis projections.
-      if (!result.oqh.empty())
-        throw std::invalid_argument("LoRA adapters are not supported with oQh models. Remove the adapter or "
-                                    "choose a different base model.");
       // The modules are the Qwen layers' (model/LoraAdapter.hpp).
       if (std::holds_alternative<Inkling2LoopLayout>(result.target))
         throw std::invalid_argument("Splash applies no LoRA adapter to " + std::string(result.family()));

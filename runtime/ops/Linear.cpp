@@ -201,7 +201,8 @@ LinearPlan::LinearPlan(LinearWorkload w, LinearConfig config, FloatOutput destin
 }
 
 LinearPlan::LinearPlan(LinearWorkload w, LinearConfig config, FloatOutput destination, uint32_t block)
-    : workload_(w), config_(config), destination_(destination), rotated_(true), trellis_(true), block_(block) {
+    : workload_(w), config_(config), destination_(destination), rotated_(true), trellis_(true), block_(block),
+      trellisLowParts_(destination == FloatOutput::Float32) {
   validate(w);
   if (destination == FloatOutput::Float32 && w.epilogue != LinearEpilogue::None)
     throw std::invalid_argument("an fp32 destination takes a plain projection");
@@ -210,8 +211,10 @@ LinearPlan::LinearPlan(LinearWorkload w, LinearConfig config, FloatOutput destin
 
 LinearPlan LinearPlan::sums() const {
   const LinearWorkload w{workload_.matrix, workload_.rows, LinearEpilogue::None};
-  LinearPlan plan(w, config_, FloatOutput::Float32);
+  LinearPlan plan = trellis_ ? LinearPlan(w, config_, FloatOutput::Float32, block_)
+                             : LinearPlan(w, config_, FloatOutput::Float32);
   plan.rotated_ = rotated_;
+  if (trellis_) plan.trellisLowParts_ = false;
   return plan;
 }
 
@@ -297,13 +300,23 @@ LinearScratchSize Linear::scratchSize(ProjectionShape shape, uint32_t rows) cons
   if (shape.trellis) {
     // The rotated rows of `rows` rows on their plan's tile, as many as any fewer rows' (trellisStorageRows), and the
     // matrix tile's plans of up to a decode tile's rows (their split partials and counters), each epilogue its
-    // destination takes.
+    // destination takes. An updated projection's base plan runs low-parts-free fp32 sums, and its scratch adds the
+    // update's rows t and sums.
     const FloatOutput destination = shape.float32Output ? FloatOutput::Float32 : FloatOutput::BFloat16;
     const LinearMatrix matrix{shape.outputSize, shape.inputSize};
+    const uint32_t storage = storageRows(rows, shape);
+    const bool lowParts = destination == FloatOutput::Float32 && !shape.loraValues;
     LinearScratchSize bound;
-    bound.rotated =
-        trellisRotatedBytes(storageRows(rows, shape), shape.inputSize, shape.rotationBlock, elementBytes(destination));
-    for (uint32_t count = 1; count <= std::min(rows, kMaximumDecodeTileRows); ++count)
+    bound.rotated = trellisRotatedBytes(storage, shape.inputSize, shape.rotationBlock,
+                                        elementBytes(lowParts ? FloatOutput::Float32 : FloatOutput::BFloat16));
+    for (uint32_t count = 1; count <= std::min(rows, kMaximumDecodeTileRows); ++count) {
+      if (shape.loraValues) {
+        const LinearWorkload w{matrix, count, LinearEpilogue::None};
+        const LinearPlan base(w, trellisProjection(calibration_, w, shape.weightBits16), FloatOutput::Float32,
+                              shape.rotationBlock);
+        bound.include(base.sums().scratchSize());
+        continue;
+      }
       for (const auto epilogue : {LinearEpilogue::None, LinearEpilogue::Residual}) {
         if (epilogue == LinearEpilogue::Residual && shape.float32Output) continue;
         const LinearWorkload w{matrix, count, epilogue};
@@ -311,6 +324,11 @@ LinearScratchSize Linear::scratchSize(ProjectionShape shape, uint32_t rows) cons
             LinearPlan(w, trellisProjection(calibration_, w, shape.weightBits16), destination, shape.rotationBlock)
                 .scratchSize());
       }
+    }
+    if (shape.loraValues) {
+      bound.loraDown = lora::rowsBytes(storage, shape.loraValues);
+      if (!shape.float32Output) bound.loraRows = uint64_t{storage} * shape.outputSize * sizeof(float);
+    }
     return bound;
   }
   LinearScratchSize bound;
