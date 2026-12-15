@@ -9,6 +9,7 @@
 #include "Qwen3_8.hpp"
 #include "Qwen4Exp.hpp"
 #include "RopeScaling.hpp"
+#include "SafetensorsCheckpoint.hpp"
 #include "ops/Vision.hpp"
 
 #include <cstdint>
@@ -86,6 +87,8 @@ struct ModelDescriptor final {
   VisionSource visionSource{};
   // Integer group boundaries and zero conventions are not determined by tensor shapes.
   std::vector<gguf::IntegerScheme> integerSchemes;
+  // The trellis modules in an otherwise ordinary MLX checkpoint.
+  OqhManifest oqh;
   // The SHA-256 of the record that names the digest of every source file,
   // an assembly's model.json, which the installer verifies at every start
   // (inspectModelRoot): what every image is written from

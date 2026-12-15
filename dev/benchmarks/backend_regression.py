@@ -170,9 +170,16 @@ def parse_document(stdout: str, returncode: int) -> dict:
         document = json.loads(stdout)
     except json.JSONDecodeError as error:
         raise RegressionError(f"benchmark exited {returncode} without JSON") from error
-    if not isinstance(document, dict) or "performance_pass" not in document:
+    if not isinstance(document, dict) or not isinstance(
+        document.get("performance_failures"), list
+    ):
         raise RegressionError(f"benchmark exited {returncode} with incomplete JSON")
-    if returncode not in (0, 1) or (returncode == 1) == document["performance_pass"]:
+    passed = not document["performance_failures"]
+    if document.get("performance_pass") is not passed:
+        raise RegressionError(
+            "benchmark performance result disagrees with its failures"
+        )
+    if returncode != (0 if passed else 1):
         raise RegressionError(
             f"benchmark exit status {returncode} disagrees with its document"
         )
@@ -257,7 +264,7 @@ def run_round(tree: Path, model_root: Path, round_index: int, version: str, args
     return document
 
 
-def round_record(version: str, document: dict) -> dict:
+def round_record(version: str, document: dict, samples: int) -> dict:
     """What one round measured: decode samples per width, partial and
     transcript requests per scenario and short requests per chunk, with the
     identity and memory plan its load reported."""
@@ -300,10 +307,14 @@ def round_record(version: str, document: dict) -> dict:
         "short": short,
         "transcripts": transcripts,
     }
-    if lacking := [name for name, found in measured.items() if not all(found.values())]:
-        raise RegressionError(
-            f"a {version} round lacks {' and '.join(lacking)} samples"
-        )
+    expected = list(range(samples))
+    for scenario, groups in measured.items():
+        for key, records in groups.items():
+            ids = [record["sample"] for record in records]
+            if any(type(i) is not int for i in ids) or sorted(ids) != expected:
+                raise RegressionError(
+                    f"{version} {scenario} {key}: expected samples {expected}, got {ids}"
+                )
     return {
         "version": version,
         "identity": {**document["identity"], "build_id": document["build_id"]},
@@ -589,6 +600,11 @@ def parse_args(argv=None):
 def main(argv=None) -> int:
     args = parse_args(argv)
     smoke.hold_model_root(args)
+    with args.held_record:
+        return compare_builds(args)
+
+
+def compare_builds(args) -> int:
     args.output_dir.mkdir(parents=True, exist_ok=True)
     trees = {"baseline": args.baseline.resolve(), "candidate": args.candidate.resolve()}
     args.ane_ffn_minimum_rows = None
@@ -618,6 +634,7 @@ def main(argv=None) -> int:
             round_record(
                 version,
                 run_round(trees[version], args.model_root, index, version, args),
+                args.samples,
             )
             for index, version in enumerate(ROUNDS)
         ]

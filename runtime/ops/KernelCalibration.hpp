@@ -99,7 +99,9 @@ struct ColumnLaw final {
 // (matrixBytesInFlight). A grid of g threadgroups splits while g times those
 // bytes fall short of what the device's DRAM delivers in latencyNanoseconds
 // (KernelCalibration::memoryBytesPerSecond), into partitions of at least
-// partitionInputs inputs, maximumSplits at most; a device that reports no
+// partitionInputs inputs, maximumSplits at most; the oQh tile's threadgroups
+// each keep a unit of 64 inputs of 16 columns in flight a simdgroup
+// (KernelSelection.cpp trellisBytesInFlight); a device that reports no
 // core count, which has no rate (DeviceCapabilities::classMemoryBytesPerSecond),
 // runs unsplit.
 struct MatrixLaw final {
