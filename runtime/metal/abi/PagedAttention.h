@@ -37,13 +37,24 @@ static_assert(SPLASH_ATTENTION_TILE_ROWS == 8, "a tile's parts divide its eight 
 // ops::AttentionBlocks): a query row attends only to the blocks of
 // SPLASH_ATTENTION_BLOCK_TOKENS tokens its block mask names, within its causal
 // history; the mask is per row a bitmap over the history's blocks, block b at
-// bit b % 32 of word b / 32. A tile's rows' masks become its block list: in
-// ascending order each block of the tile's history that some row attends, as
-// block << SPLASH_ATTENTION_BLOCK_ROW_BITS | a bit per row of the tile that
+// bit b % 32 of word b / 32. A sparse split runs each tile in
+// SPLASH_SPARSE_PARTS parts, a threadgroup each over its own
+// SPLASH_ATTENTION_LIST_ROWS rows' block list: in ascending order each block
+// of the part's history that some row of it attends, as
+// block << SPLASH_ATTENTION_BLOCK_ROW_BITS | a bit per row of the part that
 // attends it, in lists of block_stride entries with their counts apart. A
-// sequence's sparse tile t reads list block_list + t; without a stride a tile
-// attends to every block of its history.
+// sequence's tile t's part p reads list block_list + t * SPLASH_SPARSE_PARTS
+// + p; without a stride a tile attends to every block of its history. A list
+// of a whole tile's rows held, on prompt text, 2.4-2.9x the blocks of one
+// row's, most of what its tile computed masked away (Qwen3.8-Flash-Next's
+// sparse prefill split ran 41-44% faster on lists of half a tile's rows, an
+// 80-core M3 Ultra at 32K-128K tokens); each part's rows' sums are those of
+// their tile, and the smaller threadgroup memory and accumulator keep more
+// parts resident.
 #define SPLASH_ATTENTION_BLOCK_TOKENS 4u
+#define SPLASH_SPARSE_PARTS 2u
+#define SPLASH_ATTENTION_LIST_ROWS (SPLASH_ATTENTION_TILE_ROWS / SPLASH_SPARSE_PARTS)
+static_assert(SPLASH_ATTENTION_TILE_ROWS % SPLASH_SPARSE_PARTS == 0, "a sparse tile's parts are whole rows");
 #define SPLASH_ATTENTION_BLOCK_ROW_BITS SPLASH_ATTENTION_TILE_ROWS
 // A sparse split takes at least SPLASH_SPARSE_SPLIT_BLOCKS entries of its
 // tile's list, and a list spreads over at least SPLASH_SPARSE_MINIMUM_SPLITS
@@ -53,15 +64,6 @@ static_assert(SPLASH_ATTENTION_TILE_ROWS == 8, "a tile's parts divide its eight 
 #define SPLASH_SPARSE_PARTITION_BLOCKS 8u
 #define SPLASH_SPARSE_SPLIT_BLOCKS 48u
 #define SPLASH_SPARSE_MINIMUM_SPLITS 32u
-// A verify step's sparse split (the _halves kernels) runs its tile in
-// SPLASH_SPARSE_VERIFY_PARTS parts, a threadgroup each of its rows' share
-// over the split's same entries, which writes its rows of the split's
-// partial slot: each row's sums are those of the whole tile, and the smaller
-// threadgroup memory and accumulator keep more of them resident (verify
-// steps ran 6-17% faster on 12-, 16- and 32-core GPUs at their splits, a
-// prompt chunk's tiles 6-15% slower on a 16-core M5 Pro, which keep one).
-#define SPLASH_SPARSE_VERIFY_PARTS 2u
-static_assert(SPLASH_ATTENTION_TILE_ROWS % SPLASH_SPARSE_VERIFY_PARTS == 0, "a sparse tile's parts are whole rows");
 
 static_assert(SPLASH_MAXIMUM_PHYSICAL_KV_TOKENS / SPLASH_ATTENTION_BLOCK_TOKENS <
                   1u << (32 - SPLASH_ATTENTION_BLOCK_ROW_BITS),

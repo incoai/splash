@@ -25,6 +25,7 @@
 #include <functional>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <numeric>
 #include <optional>
 #include <random>
@@ -99,9 +100,8 @@ ops::AttentionPlan planOf(kv::ChunkedPrefillParams sequence, uint32_t queryHeads
 // A layout's format as its kernels' names hold it.
 std::string kernelPrefix(kv::Layout layout) { return std::string(kv::formatFacts(layout.format)->kernelPrefix); }
 
-// A layout's split or reduce pipeline; a sparse split of verify lanes
-// (`halves`: each at most two tiles) runs in parts, the _halves kernels.
-std::string pipelineName(bool split, uint32_t queryHeads, kv::Layout layout, bool halves = false) {
+// A layout's split or reduce pipeline.
+std::string pipelineName(bool split, uint32_t queryHeads, kv::Layout layout) {
   const bool sparse = selectsBlocks(layout);
   // The kernels of four KV heads, the first compiled, have no suffix; a
   // sparse geometry's, which reads token-major values, end in _vt.
@@ -110,15 +110,15 @@ std::string pipelineName(bool split, uint32_t queryHeads, kv::Layout layout, boo
                                                             (sparse ? "_vt" : "");
   const std::string format = kernelPrefix(layout) + "_";
   return "attention_" +
-         (split ? format + (sparse ? (halves ? "sparse_halves" : "sparse") : "split")
+         (split ? format + (sparse ? "sparse" : "split")
                 : std::string(sparse ? "sparse_reduce" : "reduce")) +
          suffix;
 }
 
 // The split that reads a sparse layout's listed blocks where their locations
-// name (ops::AttentionBlocks::locations), of verify lanes or not.
-std::string locatedSplitName(uint32_t queryHeads, kv::Layout layout, bool halves) {
-  return "attention_" + kernelPrefix(layout) + (halves ? "_sparse_located_halves_kv" : "_sparse_located_kv") +
+// name (ops::AttentionBlocks::locations).
+std::string locatedSplitName(uint32_t queryHeads, kv::Layout layout) {
+  return "attention_" + kernelPrefix(layout) + "_sparse_located_kv" +
          std::to_string(layout.kvHeads) + "_g" + std::to_string(queryHeads / layout.kvHeads) + "_vt";
 }
 
@@ -136,8 +136,7 @@ void checkSplitRule(uint32_t queryHeads, kv::Layout layout) {
     for (const uint32_t history : {0U, 4000U, 8192U, 32768U, 131072U, 1'000'000U}) {
       const auto plan = planOf(sequenceOf(history, rows), queryHeads, layout);
       const uint32_t tiles = kv::attentionTiles(rows), splits = test::attentionSplits(rows, history, sparse);
-      const bool halves = sparse && rows <= SPLASH_TARGET_VERIFY_ROWS;
-      const std::string split = pipelineName(true, queryHeads, layout, halves);
+      const std::string split = pipelineName(true, queryHeads, layout);
       require(plan.sequences().size() == 1 && plan.sequences()[0].rows == rows &&
                   plan.sequences()[0].historyTokens == history && plan.sequences()[0].firstTile == 0 &&
                   plan.sequences()[0].splits == splits,
@@ -148,7 +147,7 @@ void checkSplitRule(uint32_t queryHeads, kv::Layout layout) {
       const auto groups = plan.splitGroups(dispatch), reduceGroups = plan.reduceGroups(dispatch);
       require(dispatch.sequences == 1 && dispatch.tiles == tiles && dispatch.splits == splits &&
                   dispatch.slots == tiles * splits &&
-                  plan.sparseParts() == (halves ? SPLASH_SPARSE_VERIFY_PARTS : 1) &&
+                  plan.sparseParts() == (sparse ? SPLASH_SPARSE_PARTS : 1) &&
                   (sparse ? groups.x == layout.kvHeads * plan.sparseParts() * splits && groups.y == tiles &&
                                 groups.z == 1
                           : groups.x == layout.kvHeads * tileParts(queryHeads, layout) && groups.y == tiles &&
@@ -313,7 +312,7 @@ void checkGrouping(uint32_t queryHeads, kv::Layout layout) {
 void checkInt8Queries(uint32_t queryHeads, kv::Layout layout) {
   // Verify lanes alone run a sparse split in parts.
   const bool sparse = selectsBlocks(layout);
-  const std::string split = pipelineName(true, queryHeads, layout), lanes = pipelineName(true, queryHeads, layout, sparse);
+  const std::string split = pipelineName(true, queryHeads, layout), lanes = split;
   std::string int8Split = split, int8Lanes = lanes;
   if (layout.format == kv::Format::Int8 && !sparse) {
     int8Split.replace(int8Split.find("q8_"), 3, "q8q_");
@@ -855,12 +854,12 @@ std::vector<uint16_t> run(metal::MetalBackend &backend, Case &data, const Run &h
     const uint32_t stride = visible / SPLASH_ATTENTION_BLOCK_TOKENS + 1;
     const metal::MetalBuffer masks = allocate(backend, data.mask.size() * sizeof(uint32_t));
     std::memcpy(masks.contents(), data.mask.data(), masks.sizeBytes());
-    blocks = {allocate(backend, uint64_t{data.lists()} * stride * sizeof(uint32_t)),
-              allocate(backend, data.lists() * sizeof(uint32_t)), stride, 0};
+    blocks = {allocate(backend, uint64_t{data.lists()} * SPLASH_SPARSE_PARTS * stride * sizeof(uint32_t)),
+              allocate(backend, data.lists() * SPLASH_SPARSE_PARTS * sizeof(uint32_t)), stride, 0};
     std::vector<ops::BlockListRows> sequences;
     for (uint32_t lane = 0; lane < data.lanes; ++lane)
       sequences.push_back(
-          {lane, data.stores[lane].chunk_tokens, data.stores[lane].committed_tokens, data.firstList(lane)});
+          {lane, data.stores[lane].chunk_tokens, data.stores[lane].committed_tokens, data.firstList(lane) * SPLASH_SPARSE_PARTS});
     ops::PagedAttention::addBlockLists(graph, masks, data.maskWords, sequences, command, blocks);
   }
   if (how.locate) {
@@ -873,7 +872,7 @@ std::vector<uint16_t> run(metal::MetalBackend &backend, Case &data, const Run &h
   if (how.stage) std::tie(histories[0].pageTable, histories[0].kv) = how.stage(graph);
   for (uint32_t lane = 0; lane < data.lanes; ++lane) {
     histories[lane].blocks = blocks;
-    if (blocks.stride) histories[lane].blocks.list += data.firstList(lane);
+    if (blocks.stride) histories[lane].blocks.list += data.firstList(lane) * SPLASH_SPARSE_PARTS;
   }
   const size_t attention = graph.dispatches().size();
   (void)ops::PagedAttention::addAttention(graph, plan, data.queries, partials, statistics, data.sequences(), histories,
@@ -923,7 +922,7 @@ std::vector<uint16_t> run(metal::MetalBackend &backend, Case &data, const Run &h
                       sequence.split_count == plan.sequences()[lane].splits && sequence.first_tile == tile &&
                       sequence.first_slot == next && sequence.block_stride == blocks.stride &&
                       sequence.block_list ==
-                          (blocks.stride ? data.firstList(lane) + plan.sequences()[lane].firstTile : 0),
+                          (blocks.stride ? (data.firstList(lane) + plan.sequences()[lane].firstTile) * SPLASH_SPARSE_PARTS : 0),
                   "recorded attention ABI does not describe the actual plan");
           const uint32_t tiles = kv::attentionTiles(sequence.row_bound);
           tile += tiles;
@@ -1105,14 +1104,16 @@ void checkLocations(metal::MetalBackend &backend, uint32_t heads, kv::Layout lay
   std::vector<uint32_t> slots;
   uint32_t placed = 0, paged = 0;
   const std::vector<uint16_t> output = run(backend, data, {.locate = [&](ops::AttentionBlocks &blocks) {
-    const auto *lists = static_cast<const uint32_t *>(blocks.lists.contents());
+    const auto *lists_ = static_cast<const uint32_t *>(blocks.lists.contents());
     const auto *counts = static_cast<const uint32_t *>(blocks.counts.contents());
     // The cache holds the pool's layers where the pool's extents do: the
     // located split reaches its pages through the pool's layer placement.
     kv::Layout cacheLayout = layout;
     cacheLayout.attentionLayers = kLayer + 1;
     const uint32_t extentPages = data.pool.extentPages();
-    const uint32_t pages = (std::accumulate(counts, counts + data.lanes, 0U) + kPageBlocks - 1) / kPageBlocks;
+    // Each lane's one tile reads a list a part (SPLASH_SPARSE_PARTS).
+    const uint32_t lists = data.lanes * SPLASH_SPARSE_PARTS;
+    const uint32_t pages = (std::accumulate(counts, counts + lists, 0U) + kPageBlocks - 1) / kPageBlocks;
     cache.emplace(backend, cacheLayout, extentPages, std::max(2U, (pages + extentPages - 1) / extentPages));
     std::vector<uint32_t> cachePages(cache->pageCount());
     std::iota(cachePages.begin(), cachePages.end(), 0U);
@@ -1121,21 +1122,24 @@ void checkLocations(metal::MetalBackend &backend, uint32_t heads, kv::Layout lay
     slots.resize(cachePages.size() * kPageBlocks);
     std::iota(slots.begin(), slots.end(), 0U);
     std::shuffle(slots.begin(), slots.end(), std::mt19937(7));
-    locations = allocate(backend, uint64_t{data.lanes} * blocks.stride * sizeof(uint32_t));
+    locations = allocate(backend, uint64_t{lists} * blocks.stride * sizeof(uint32_t));
     std::memset(locations.contents(), 0xfe, locations.sizeBytes());
     auto *located = static_cast<uint32_t *>(locations.contents());
-    for (uint32_t lane = 0; lane < data.lanes; ++lane)
-      for (uint32_t entry = 0; entry < counts[lane]; ++entry) {
-        const uint32_t block = lists[lane * blocks.stride + entry] >> SPLASH_ATTENTION_BLOCK_ROW_BITS;
-        uint32_t &location = located[lane * blocks.stride + entry];
-        if (entry % 3 == 0 || (block + 1) * kBlockTokens > data.stores[lane].committed_tokens) {
-          location = SPLASH_ATTENTION_PAGED;
-          ++paged;
-          continue;
+    // A block both parts of a lane list moves once, to one place; one left
+    // to the page table stays there for both.
+    std::map<std::pair<uint32_t, uint32_t>, uint32_t> moved;
+    for (uint32_t list = 0; list < lists; ++list)
+      for (uint32_t entry = 0, lane = list / SPLASH_SPARSE_PARTS; entry < counts[list]; ++entry) {
+        const uint32_t block = lists_[uint64_t{list} * blocks.stride + entry] >> SPLASH_ATTENTION_BLOCK_ROW_BITS;
+        uint32_t &location = located[uint64_t{list} * blocks.stride + entry];
+        const auto [place, first] = moved.try_emplace({lane, block}, SPLASH_ATTENTION_PAGED);
+        if (first && entry % 3 != 0 && (block + 1) * kBlockTokens <= data.stores[lane].committed_tokens) {
+          place->second = slots[placed++];
+          moveBlock(cacheLayout, kLayer, data.pool, data.page(lane, block * kBlockTokens), block % kPageBlocks,
+                    *cache, place->second / kPageBlocks, place->second % kPageBlocks);
         }
-        location = slots[placed++];
-        moveBlock(cacheLayout, kLayer, data.pool, data.page(lane, block * kBlockTokens), block % kPageBlocks, *cache,
-                  location / kPageBlocks, location % kPageBlocks);
+        location = place->second;
+        paged += location == SPLASH_ATTENTION_PAGED;
       }
     blocks.locations = locations;
     blocks.locationPages = cacheTable;
@@ -1784,7 +1788,7 @@ void attentionBlocks(metal::MetalBackend &backend) {
                            packed = buffer(uint64_t{53} * (2 * 24 + 2 * 2) * 256 * 2);
   for (uint32_t s = 0, row = 0; s < sequences.size(); row += sequences[s++].chunk_tokens)
     static_cast<SplashLaneRows *>(laneRows.contents())[s] = {row, sequences[s].chunk_tokens};
-  const uint32_t lists = first + tiles;
+  const uint32_t lists = first + tiles * SPLASH_SPARSE_PARTS;
   const metal::MetalBuffer listBuffer = buffer(uint64_t{lists} * entries * 4), counts = buffer(lists * 4);
   // Locations of every list the dispatches read, and a page table for them.
   const metal::MetalBuffer locations = buffer(uint64_t{lists} * entries * 4), locationPages = buffer(64);
@@ -1803,7 +1807,7 @@ void attentionBlocks(metal::MetalBackend &backend) {
         histories[s] = {{1, 0}, table, blocks};
         histories[s].blocks.list = list;
         if (alone && s == 1) histories[s].blocks = {};
-        list += kv::attentionTiles(sequences[s].chunk_tokens);
+        list += plan.sparse ? kv::attentionLists(sequences[s].chunk_tokens) : kv::attentionTiles(sequences[s].chunk_tokens);
       }
       (void)ops::PagedAttention::addAttention(graph, plan, staging, partials, statistics, sequences, histories,
                                               {laneRows, 37 + 8 + 8}, {packed, hidden});
@@ -1848,7 +1852,7 @@ void attentionBlocks(metal::MetalBackend &backend) {
       std::memcpy(&params, graph.dispatches()[0].bytes[0].data, sizeof(params));
       std::memcpy(&partlyParams, partly.dispatches()[0].bytes[0].data, sizeof(partlyParams));
       bool listed = true;
-      for (uint32_t s = 0, list = first; s < sequences.size(); list += kv::attentionTiles(sequences[s++].chunk_tokens)) {
+      for (uint32_t s = 0, list = first; s < sequences.size(); list += kv::attentionLists(sequences[s++].chunk_tokens)) {
         listed &= params.sequence[s].block_stride == listStride &&
                   params.sequence[s].block_list == (listStride ? list : 0);
         listed &= s == 1 ? partlyParams.sequence[s].block_stride == 0
@@ -1861,7 +1865,7 @@ void attentionBlocks(metal::MetalBackend &backend) {
         attend(located, {listBuffer, counts, listStride, first, locations, locationPages});
         const metal::ComputeDispatch &split = located.dispatches()[0];
         require(bindsLists(split, located.dispatches()[1], 2) && split.buffers[8 + SPLASH_MAXIMUM_BATCH_WIDTH].buffer.sameView(locations) &&
-                    split.buffers[9 + SPLASH_MAXIMUM_BATCH_WIDTH].buffer.sameView(locationPages) && split.pipelineName == locatedSplitName(queryHeads, layout, plan.sparseParts() > 1),
+                    split.buffers[9 + SPLASH_MAXIMUM_BATCH_WIDTH].buffer.sameView(locationPages) && split.pipelineName == locatedSplitName(queryHeads, layout),
                 "a located split does not bind its lists' locations and their pages before its parameters");
         rejects([&] { attend(refused, {listBuffer, counts, listStride, first, locations, {}}); },
                 "attention block locations need their pages", "block locations without pages were taken");
@@ -1901,15 +1905,15 @@ void attentionBlocks(metal::MetalBackend &backend) {
     rejects([&] { attendTree(unmasked, {listBuffer, counts, entries, first}); },
             "attention row masks buffer holds 0 bytes, needs 64", "tree rows took lists without row masks");
     require(unmasked.empty(), "tree rows' lists without row masks encoded a dispatch");
-    test::requireExtent(backend, listBuffer, uint64_t{first + tiles} * entries * 4, 4, "attention block lists",
+    test::requireExtent(backend, listBuffer, uint64_t{first + tiles * SPLASH_SPARSE_PARTS} * entries * 4, 4, "attention block lists",
                         [&](metal::CommandGraph &graph, const metal::MetalBuffer &view) {
                           attend(graph, {view, counts, entries, first});
                         });
-    test::requireExtent(backend, counts, uint64_t{first + tiles} * 4, 4, "attention block list counts",
+    test::requireExtent(backend, counts, uint64_t{first + tiles * SPLASH_SPARSE_PARTS} * 4, 4, "attention block list counts",
                         [&](metal::CommandGraph &graph, const metal::MetalBuffer &view) {
                           attend(graph, {listBuffer, view, entries, first});
                         });
-    test::requireExtent(backend, locations, uint64_t{first + tiles} * entries * 4, 4, "attention block locations",
+    test::requireExtent(backend, locations, uint64_t{first + tiles * SPLASH_SPARSE_PARTS} * entries * 4, 4, "attention block locations",
                         [&](metal::CommandGraph &graph, const metal::MetalBuffer &view) {
                           attend(graph, {listBuffer, counts, entries, first, view, locationPages});
                         });
@@ -1920,7 +1924,7 @@ void attentionBlocks(metal::MetalBackend &backend) {
 // tile's history that one of its rows' masks names, with the bits of those
 // rows; mask bits past the tile's history and words past its last block stay
 // unlisted. One dispatch lists the tiles of several sequences, each from its
-// own mask row, history and list, in tiles of eight rows, the last partial,
+// own mask row, history and list, in lists of four rows, the last partial,
 // up to the end of the 1,010,000 tokens YaRN serves; a list keeps to its
 // stride, and the dispatch refuses a mask shorter than its sequences' rows.
 // A sequence of fewer rows than its bound, a decode lane's under the step's
@@ -1928,7 +1932,7 @@ void attentionBlocks(metal::MetalBackend &backend) {
 // lists.
 void blockListsMatchMasks(metal::MetalBackend &backend) {
   constexpr uint32_t rowBits = SPLASH_ATTENTION_BLOCK_ROW_BITS, blockTokens = SPLASH_ATTENTION_BLOCK_TOKENS;
-  constexpr uint32_t tileRows = kv::kAttentionTileRows;
+  constexpr uint32_t tileRows = kv::kAttentionListRows;
   // The dispatch's lists start past list `first`.
   constexpr uint32_t first = 2;
   // A sequence's first row of the command (its mask row), rows and first
@@ -2015,11 +2019,11 @@ void blockListsMatchMasks(metal::MetalBackend &backend) {
   }
   {
     // Five rows from 40 of a bound of sixteen, row r naming block r: the
-    // second tile's count goes from no list's to zero, and its entries stay
-    // unwritten.
+    // lists of the bound's rows past them go from no list's counts to zero,
+    // and their entries stay unwritten.
     constexpr uint32_t stride = 64, words = 1;
     const metal::MetalBuffer laneRows = buffer(sizeof(SplashLaneRows)), mask = buffer(uint64_t{5} * words * 4),
-                             listBuffer = buffer(uint64_t{2} * stride * 4), counts = buffer(2 * 4);
+                             listBuffer = buffer(uint64_t{4} * stride * 4), counts = buffer(4 * 4);
     *static_cast<SplashLaneRows *>(laneRows.contents()) = {0, 5};
     std::memset(mask.contents(), 0, mask.sizeBytes());
     for (uint32_t row = 0; row < 5; ++row) static_cast<uint32_t *>(mask.contents())[row * words] = 1U << row;
@@ -2031,8 +2035,8 @@ void blockListsMatchMasks(metal::MetalBackend &backend) {
     static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
     const auto *listed = static_cast<const uint32_t *>(listBuffer.contents());
     const auto *listCounts = static_cast<const uint32_t *>(counts.contents());
-    require(listCounts[0] == 5 && listCounts[1] == 0 &&
-                std::all_of(listed + stride, listed + 2 * stride, [](uint32_t entry) { return entry == ~0U; }),
+    require(listCounts[0] == 4 && listCounts[1] == 1 && listCounts[2] == 0 && listCounts[3] == 0 &&
+                std::all_of(listed + 2 * stride, listed + 4 * stride, [](uint32_t entry) { return entry == ~0U; }),
             "a sequence's tile of its bound past its rows did not list nothing");
   }
   const metal::MetalBuffer any = buffer(4096);
