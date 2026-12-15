@@ -102,6 +102,34 @@ void refuses(const SourceModel &model, std::string_view error, const std::string
   rejects([&] { static_cast<void>(inspect(model)); }, error, message);
 }
 
+void testOqhConfig(const std::filesystem::path &fixtures) {
+  SourceModel source = mlxModel(fixtures, "qwen4-35b-a3b");
+  source.config = text(fixtures / "qwen4-35b-a3b" / "mlx-config.json");
+  require(inspect(source).oqh.empty(), "ordinary MLX acquired a trellis projection");
+  const std::string declaration =
+      R"({"omlx_oqh":{"version":2,"tensors":{"language_model.model.layers.0.mlp.switch_mlp.gate_up_proj":{"code":"t3p5"},)"
+      R"("language_model.model.layers.3.self_attn.k_proj":{"code":"t6"}}},)";
+  const auto with = source.with(&SourceModel::config, "{", declaration);
+  const auto manifest = inspect(with).oqh;
+  require(manifest.size() == 2 &&
+              manifest.at("language_model.model.layers.0.mlp.switch_mlp.gate_up_proj") == TrellisT3p5 &&
+              manifest.at("language_model.model.layers.3.self_attn.k_proj") == TrellisT6,
+          "oQh projections did not survive an MLX affine declaration");
+  const auto adapter = R"({"peft_type":"LORA","r":8,"lora_alpha":16,"target_modules":["gate_proj"]})";
+  require(inspect(source, adapter).lora.has_value(), "ordinary Qwen4 lost LoRA support");
+  rejects([&] { static_cast<void>(inspect(with, adapter)); }, "LoRA adapters are not supported with oQh",
+          "oQh with a runtime LoRA adapter passed model inspection");
+  refuses(with.with(&SourceModel::config, R"("version":2)", R"("version":1)"), "unsupported oQh version",
+          "oQh v1 loaded as trellis");
+  refuses(with.with(&SourceModel::config, "t3p5", "t7"), "unsupported oQh trellis code", "unknown oQh code accepted");
+  refuses(with.with(&SourceModel::config, "layers.3.", "layers.0."), "unsupported oQh module",
+          "an attention projection on a GDN layer was accepted");
+  refuses(source.with(&SourceModel::config, "{", R"({"omlx_oqh":{"version":2,"tensors":{}},)"),
+          "omlx_oqh tensors must not be empty", "empty oQh manifest accepted");
+  refuses(mlxModel(fixtures, "qwen3.8-27b").with(&SourceModel::config, "{", declaration),
+          "oQh version 2 requires Qwen4-35B-A3B", "oQh on another target accepted");
+}
+
 // Each family's MLX config and draft config make its descriptor, with the
 // vision tower when the record names one.
 void testFamilies(const std::filesystem::path &fixtures) {
@@ -1928,6 +1956,7 @@ int main(int argc, char **argv) {
   try {
     if (argc != 2) throw std::invalid_argument("usage: model-configuration FIXTURES");
     testFamilies(argv[1]);
+    testOqhConfig(argv[1]);
     testLoraAdapter(argv[1]);
     testSources();
     testOneRulePerValue(argv[1]);

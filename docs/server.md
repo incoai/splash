@@ -69,8 +69,11 @@ stopped. While the engine restarts, the [serve record](#serve-record) says
 `Retry-After` the time until the next bound on the restart's start: when it
 should be ready, as long after its spawn as the start before took, then up to
 30 s more while it waits for memory the Mac refused ([errors](api.md#errors)).
-A replacement waits for the previous engine to exit. If the old process
-outlives both stop periods, [`/health`](api.md) reports 503 until it exits.
+A replacement waits for the previous engine to exit, including one whose
+launch had not returned when its start timed out. If the old process
+outlives both stop periods, [`/health`](api.md) reports 503 until it exits,
+and the 503 `engine_recovering` and `runtime_unavailable` messages say that
+recovery is blocked, without naming the last failure.
 Waiting for that process to exit does not count as a failed start or use
 the replacement's startup timeout.
 
@@ -192,7 +195,8 @@ Zsh after `compinit`, or `install/completions/splash.fish` for fish.
 Completion suggests commands, the models in `install/suggested-models.tsv`
 (the list the desktop app offers too) and installed models, a GGUF's
 `OWNER/REPO:VARIANT` included, without network access. It also completes local
-paths for `--model-dir`, `--draft-model`, `--mmproj` and `--lora`.
+paths for `--model-dir`, `--draft-model`, `--mmproj`, `--lora` and
+`--chat-template-file`.
 
 ## Server configuration
 
@@ -529,11 +533,22 @@ prompt through the command that writes the images' last rows cannot fit
 together in what a lone request's claims take, the plan's whole KV extents
 with a [streamed expert store](#streamed-experts) at its floor: building the
 scratch would otherwise reclaim every cached prefix before the request failed
-for its KV. Past that command the images' memory can be reclaimed, so an image
+for its KV. The KV counted is no more than a larger `--max-memory` whose plan
+keeps the same parts in memory would hold beside the images, so that among
+such budgets more memory never refuses an image prompt less memory takes.
+The comparison does not extend across the budget at which routed experts go
+from streamed to loaded whole: above it a lone request no longer has the
+store's memory above its floor to take.
+Past that command the images' memory can be reclaimed, so an image
 early in a long prompt does not count against the rest of it. Where its KV can go to the [SSD cache](#kv-on-the-ssd) in
 less memory, it goes there instead, and is refused only where that cache
-cannot take it. Its message names the tokens of KV that fit beside its
-images. The client is told the prompt tokens memory holds the request now,
+cannot take it. The images a cached prefix holds are not encoded again and
+take none of that memory. Where memory has no room for the request beside
+that prefix and nothing else can free any, it would let the prefix go and
+encode them too: where they cannot fit then, it is refused the same way
+instead, as it starts or resumes, and the prefix stays cached. Its message
+names the tokens of KV that fit beside its images. The client is told the
+prompt tokens memory holds the request now,
 where the engine can say it and the prompt is what does not fit, and what
 helps, which the log line names too: a shorter conversation, or a larger
 `--max-memory` where one was set below the Mac's memory; for an image a
@@ -721,8 +736,8 @@ off` loads every expert, as a SIZE that holds them all does.
   read ahead. The kernels find every routed expert through a table of its slot
   and the chunks that hold its slots, so resident experts, one chunk of every
   expert, and streamed experts run the same kernels.
-- The grouping puts the tiles of the experts already resident first and those
-  a load brings last (their slot-table entry is marked absent). Every
+- For ordinary block weights, grouping puts the tiles of resident experts
+  first and those a load brings last (their slot-table entry is marked absent). Every
   command's expert passes over the resident ones and the shared expert, each
   of its chunks', run while its load's first host step reads from the SSD, on
   the grouping's copy of the slot table; the passes over the experts it
@@ -730,6 +745,11 @@ off` loads every expert, as a SIZE that holds them all does.
   slots the load routed, which the host step writes and the GPU reads no
   earlier. Outputs are bitwise the same: each expert's tiles, their kinds and
   the combine order do not change.
+- [oQh v2](models.md#oqh-v2) uses the same store and slot tables. The store
+  keeps signs and row scales in memory and counts them against its budget.
+  Each miss reads gate and up together, then the down weights. The GPU
+  reorders the packed tiles into the same layout as resident experts.
+  Each layer runs one group of selected experts after the load finishes.
 - An expert's rows a GGUF stores as they are are read straight into the
   staging (`F_NOCACHE`, widened to whole 16 KiB pages, which the kernel reads
   without the buffer cache: an M5 Pro reads 460 KiB pieces from four threads

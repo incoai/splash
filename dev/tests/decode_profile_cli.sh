@@ -31,6 +31,7 @@ refuses() {
         exit 1
     fi
 }
+refuses "--answer-tokens must be at least 2 to profile decoding" --answer-tokens 1
 refuses "the built-in prompts are the Qwen families' and Flint's tokens, not thinkingmachines/Inkling-2-Mini's: \
 --chat-tokens FILE gives its own, as \`python -m dev.benchmarks.chat_prompts decode-profile MODEL_ROOT FILE\` renders them"
 refuses "the built-in prompts are the Qwen families' and Flint's tokens, not thinkingmachines/Inkling-2-Mini's: \

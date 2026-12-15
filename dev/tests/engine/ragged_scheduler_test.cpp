@@ -145,10 +145,10 @@ public:
     // A plan that supersedes the command between its passes abandons it
     // first (Engine::tick).
     if (scheduler.abandonsPasses(plan, in()))
-      abandon();
+      abandon(true);
     scheduler.commit(plan, in());
     if (plan.kind == WorkKind::Prefill && plan.passes > 1 && !plan.pass)
-      passes = PassProgress{.plan = plan};
+      passes = PassProgress{.plan = plan, .priority = scheduler.priority(plan.items.front().requestId)};
     test::CommandTimes times;
     std::vector<StepResult> results;
     const bool last = plan.pass + 1 == plan.passes;
@@ -179,8 +179,8 @@ public:
   double step(double scale = 1.0) { return run(plan(), scale); }
   std::function<void(model::CommandSample &, const BatchPlan &)> sampled;
   // Abandons the command between its passes, as PassCommand::yield does.
-  void abandon() {
-    scheduler.abandoned();
+  void abandon(bool superseded = false) {
+    scheduler.abandoned(*passes, superseded);
     passes.reset();
   }
 };
@@ -1371,6 +1371,41 @@ void testALongLaneSparesACommandWithTheRowsPastItsWholeCommands() {
   }
 }
 
+// A cached turn should not carry several chunks for a prompt that will
+// still be waiting. The older prompt still leads once it is overdue.
+void testATurnDoesNotWaitForAPartialGroup() {
+  Sim sim(test::kM6FlashNextQ2, limits(8192, 48));
+  sim.lane(1, 0, 8192 + 7000);
+  for (uint32_t turn = 0; turn < kOvertakes; ++turn) {
+    const uint64_t id = 10 + turn;
+    sim.lane(id, 32768, 24);
+    require(sim.plan().items == std::vector<BatchItem>{{id, 24, 32768}}, "a turn took on a partial group");
+    while (sim.scheduler.phase(id) == Phase::Prefill)
+      sim.step();
+    sim.scheduler.cancel(id);
+  }
+  sim.lane(20, 0, 24);
+  require(sim.plan().items.front() == BatchItem{1, 8192, 0}, "the older group did not lead once overdue");
+}
+
+// Keep the shared weight reads where both prompts finish or a capture
+// boundary leaves the leader short of its first token anyway.
+void testFinishingPeersAndACutStillShareAGroup() {
+  for (auto [first, second] : {std::pair{24u, 7000u}, std::pair{kChunk, kChunk + 1}}) {
+    Sim sim(test::kM6FlashNextQ2, limits(8192, 48));
+    sim.lane(1, 0, first);
+    sim.lane(2, 0, second);
+    require(sim.plan().items == std::vector<BatchItem>{{1, first, 0}, {2, second, 0}},
+            "two finishing prompts did not share their weight reads");
+  }
+  Sim cut(test::kM6FlashNextQ2, limits(8192, 48));
+  cut.lane(1, 0, 1024);
+  cut.lane(2, 0, 8192 + 7000);
+  cut.shapes.push_back({.requestId = 1, .rowCap = 512});
+  require(cut.plan().items == std::vector<BatchItem>{{1, 512, 0}, {2, 7000, 0}},
+          "a leader cut before its prompt's end held back a joiner");
+}
+
 // A lane that streams its history shares a command: a Spill lane's last
 // rows join a short turn's command, which runs in passes.
 void testAStreamingLaneSharesACommand() {
@@ -1751,14 +1786,14 @@ void testCommandBetweenPassesHoldsItsLanes() {
   require(first.width() == 2 && first.passes > 1, "two turns did not share a command in passes");
   sim.scheduler.commit(first, sim.in());
   PassProgress progress{.plan = first};
-  test::rejects([&] { sim.scheduler.abandoned(); }, "cannot be abandoned",
+  test::rejects([&] { sim.scheduler.abandoned(progress, false); }, "cannot be abandoned",
                 "a command was abandoned while a pass of it ran");
   const std::array results{StepResult{1, 0, false, DecodeStage::Regular},
                            StepResult{2, 0, false, DecodeStage::Regular}};
   sim.scheduler.complete(first, results, {.wallMilliseconds = 500.0}, sim.now);
   require(sim.scheduler.phase(1) == Phase::Prefill && sim.scheduler.promptProcessed(1) == 20'000,
           "a pass before a command's last consumed its rows");
-  sim.scheduler.abandoned();
+  sim.scheduler.abandoned(progress, false);
   BatchPlan plan = sim.plan();
   require(plan.pass == 0 && plan.passes == first.passes && plan.items == first.items,
           "an abandoned command's lanes did not run its rows again from a first pass");
@@ -1919,16 +1954,26 @@ void testPassesYieldToAHigherPriority() {
 // own priority after its first pass, the command would be abandoned for that
 // prompt and run its passes again from the first at its next promotion.
 void testAPromotedCommandKeepsItsPriorityThroughItsPasses() {
+  {
+    Sim joined(test::kM6FlashNextQ2, limits(8192, 48));
+    joined.lane(1, 0, kChunk / 2, RequestPriority::Foreground);
+    joined.lane(2, 0, 3 * kChunk + kChunk / 4);
+    joined.scheduler.promoteStarved(0, nullptr);
+    joined.scheduler.promoteStarved(10'001.0, nullptr);
+    const auto plan = joined.plan();
+    require(plan.width() == 1 && plan.items.front().requestId == 1,
+            "a promoted joiner held a short prompt behind a multi-chunk group");
+  }
   Sim sim(test::kM6FlashNextQ2, limits(8192, 48));
   sim.decoder(1, RequestPriority::Foreground);
   sim.lane(2, 0, 4096);
   // A tick: the promotions, then the next command.
   const auto tick = [&] {
-    sim.scheduler.promoteStarved(sim.now);
+    sim.scheduler.promoteStarved(sim.now, sim.in().passes);
     return sim.step();
   };
   while (sim.now < 10'000.0) {
-    sim.scheduler.promoteStarved(sim.now);
+    sim.scheduler.promoteStarved(sim.now, sim.in().passes);
     require(sim.plan().kind == WorkKind::Decode, "the Normal lane ran before it had starved 10 s");
     sim.step();
   }
@@ -1946,6 +1991,139 @@ void testAPromotedCommandKeepsItsPriorityThroughItsPasses() {
               sim.scheduler.priority(2) == RequestPriority::Normal,
           "a prompt of the priority the lane was promoted to abandoned its command, or the lane kept its "
           "promotion past its rows");
+}
+
+// A promotion runs at most a chunk while a request of a higher own priority
+// waits to prefill behind it; beside a Foreground decoder alone it runs the
+// group an unpromoted turn runs. A group interrupted between passes retries
+// at the same rows: fewer would take nearly as many passes.
+void testPromotionBoundsLongGroups() {
+  for (const bool waiting : {false, true}) {
+    for (const auto &[rows, interrupted] :
+         {std::pair{kChunk, false}, {kChunk + 1, false}, {8 * kChunk, false}, {8 * kChunk, true}}) {
+      Sim sim(test::kM6FlashNextQ2, limits(8192, 48));
+      sim.lane(1, 0, rows);
+      const uint32_t ordinary = sim.plan().items.front().tokenCount;
+      if (rows > kChunk)
+        require(ordinary > kChunk, "the unpromoted lane did not use a group");
+      if (interrupted) {
+        sim.step();
+        require(sim.passes && !sim.scheduler.promptProcessed(1), "the first pass committed rows");
+        sim.abandon();
+      }
+      sim.decoder(2, RequestPriority::Foreground);
+      sim.scheduler.promoteStarved(sim.now, nullptr);
+      sim.now += 10'001.0;
+      sim.scheduler.promoteStarved(sim.now, nullptr);
+      sim.excluded = {2};
+      if (waiting)
+        sim.scheduler.submit(request(3, 24, RequestPriority::Foreground));
+      const auto plan = sim.plan();
+      const auto count = plan.items.front().tokenCount;
+      require(sim.scheduler.priority(1) == RequestPriority::Foreground && plan.passes > 1 &&
+                  count == (waiting ? std::min(rows, kChunk) : ordinary),
+              "a promotion did not bound its command beside a waiting Foreground prompt, or bounded it alone");
+      while (!sim.scheduler.promptProcessed(1))
+        sim.step();
+      require(sim.scheduler.promptProcessed(1) == count && sim.scheduler.priority(1) == RequestPriority::Normal,
+              "the promotion lasted past its first committed command");
+      if (rows == 8 * kChunk)
+        require(sim.plan().items.front().tokenCount > kChunk, "ordinary prefill stayed cut after the promotion");
+    }
+  }
+}
+
+// A command its lanes' promotion carries on beside a higher priority's
+// decode keeps the priority it was planned at: a prompt of that higher
+// priority still abandons it, as before the promotion. The lane keeps its
+// promotion, and a prompt of that priority waits for the command it starts
+// at it.
+void testAPromotionBetweenPassesYieldsToAHigherPriority() {
+  Sim sim(test::kM6FlashNextQ2, limits(8192, 48));
+  const auto tick = [&] { sim.scheduler.promoteStarved(sim.now, sim.in().passes); };
+  sim.lane(1, 0, 8192);
+  sim.decoder(2, RequestPriority::Foreground);
+  tick();
+  sim.now += 9'999.0;
+  tick();
+  completeDecode(sim, true);
+  const BatchPlan first = sim.plan();
+  require(first.items.front().requestId == 1 && first.passes > 1 &&
+              sim.scheduler.priority(1) == RequestPriority::Normal,
+          "the Normal prompt did not start a command in passes at its own priority");
+  sim.run(first);
+  tick();
+  require(sim.scheduler.priority(1) == RequestPriority::Normal, "the lane was promoted before it starved 10 s");
+  sim.decoder(3, RequestPriority::Foreground);
+  tick();
+  sim.now += 1.0;
+  tick();
+  while (sim.plan().kind == WorkKind::Decode)
+    sim.step();
+  require(sim.scheduler.priority(1) == RequestPriority::Foreground && sim.plan().pass == 1 &&
+              sim.plan().items == first.items,
+          "the promoted command did not go on from its next pass beside the Foreground decoder");
+  sim.lane(4, 0, 24, RequestPriority::Foreground);
+  const BatchPlan prompt = sim.plan();
+  require(prompt.items.front().requestId == 4 && sim.scheduler.abandonsPasses(prompt, sim.in()),
+          "a Foreground prompt waited for the passes of a command promoted after it was planned");
+  sim.run(prompt);
+  while (sim.scheduler.phase(4) == Phase::Prefill)
+    sim.step();
+  sim.scheduler.finish(4);
+  while (sim.plan().kind == WorkKind::Decode)
+    sim.step();
+  const BatchPlan again = sim.plan();
+  require(again.items.front().requestId == 1 && !again.pass && sim.scheduler.priority(1) == RequestPriority::Foreground,
+          "the lane did not keep its promotion for its next command");
+  sim.run(again);
+  sim.lane(5, 0, 24, RequestPriority::Foreground);
+  while (sim.plan().kind == WorkKind::Decode)
+    sim.step();
+  require(sim.passes && !sim.scheduler.yieldsTo(5, sim.in()) && sim.plan().items == again.items,
+          "a prompt of the priority a command was planned at abandoned it");
+}
+
+// A pass before the last commits no rows. A prompt one millisecond short
+// of promotion keeps that wait, whether a higher priority takes its work
+// away or decodes between its passes beside a newer prompt in its command.
+void testAFirstPassDoesNotEndStarvation() {
+  for (bool preempt : {false, true}) {
+    Sim sim(test::kM6FlashNextQ2, limits(8192, 48));
+    const auto tick = [&] { sim.scheduler.promoteStarved(sim.now, sim.in().passes); };
+    sim.lane(1, 0, 7000);
+    sim.decoder(2, RequestPriority::Foreground);
+    tick();
+    sim.now += 9999;
+    tick();
+    completeDecode(sim, true);
+    sim.lane(3, 0, 24);
+    const BatchPlan first = sim.plan();
+    require(first.width() == 2 && first.items.front().requestId == 3 && first.passes > 1,
+            "the newer prompt did not lead a shared command in passes");
+    require(sim.run(first) > 1, "the first pass did not take a millisecond");
+    tick();
+    require(sim.scheduler.priority(1) == RequestPriority::Normal, "a pass counted as lost before preemption");
+    if (preempt) {
+      sim.lane(4, 0, 24, RequestPriority::Foreground);
+      require(sim.scheduler.abandonsPasses(sim.plan(), sim.in()), "the Foreground prompt did not preempt");
+      // No extra time behind the preempting prompt, just the lost pass.
+      sim.step(0.0);
+      tick();
+      require(sim.scheduler.priority(1) == RequestPriority::Foreground &&
+                  sim.scheduler.priority(3) == RequestPriority::Normal,
+              "the preempted prompts did not keep their own waits plus the work lost");
+    } else {
+      sim.decoder(4, RequestPriority::Foreground);
+      tick();
+      sim.now += 1;
+      tick();
+      completeDecode(sim, true);
+      require(sim.scheduler.priority(1) == RequestPriority::Foreground &&
+                  sim.scheduler.priority(3) == RequestPriority::Foreground && sim.plan().pass == 1,
+              "a member promoted alone could abandon its own command");
+    }
+  }
 }
 
 constexpr test::TestCase kTests[] = {
@@ -1996,6 +2174,8 @@ constexpr test::TestCase kTests[] = {
     {"testTurnsTtftAloneTogetherAndApart", testTurnsTtftAloneTogetherAndApart},
     {"testALongLaneSparesACommandWithTheRowsPastItsWholeCommands",
      testALongLaneSparesACommandWithTheRowsPastItsWholeCommands},
+    {"testATurnDoesNotWaitForAPartialGroup", testATurnDoesNotWaitForAPartialGroup},
+    {"testFinishingPeersAndACutStillShareAGroup", testFinishingPeersAndACutStillShareAGroup},
     {"testAStreamingLaneSharesACommand", testAStreamingLaneSharesACommand},
     {"testTwoSpillLanesNeverShareAMultiPassCommand", testTwoSpillLanesNeverShareAMultiPassCommand},
     {"testTheCountersAreThoseOfThePlanCommitted", testTheCountersAreThoseOfThePlanCommitted},
@@ -2013,6 +2193,9 @@ constexpr test::TestCase kTests[] = {
     {"testCommandBetweenPassesHoldsItsLanes", testCommandBetweenPassesHoldsItsLanes},
     {"testAnAbandonedCommandsRowsCountOnce", testAnAbandonedCommandsRowsCountOnce},
     {"testPassesYieldToAHigherPriority", testPassesYieldToAHigherPriority},
+    {"testAFirstPassDoesNotEndStarvation", testAFirstPassDoesNotEndStarvation},
+    {"testPromotionBoundsLongGroups", testPromotionBoundsLongGroups},
+    {"testAPromotionBetweenPassesYieldsToAHigherPriority", testAPromotionBetweenPassesYieldsToAHigherPriority},
     {"testAPromotedCommandKeepsItsPriorityThroughItsPasses", testAPromotedCommandKeepsItsPriorityThroughItsPasses},
 };
 

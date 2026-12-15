@@ -96,7 +96,7 @@ StreamableWeights streamableWeights(const std::filesystem::path &root, const Mod
               [&](gguf::PlanOptions options) { return plan.images(target.file(), readingValues(options)); },
               streams, plan.layerImages, plan.firstMoeLayer);
         }
-        const SafetensorsCheckpoint checkpoint(directory);
+        const SafetensorsCheckpoint checkpoint(directory, SourceContents::Files, &descriptor.oqh);
         const SafetensorsTargetPlan plan = safetensorsTargetPlan(layout, descriptor.integerSchemes);
         return targetWeights(
             layout,

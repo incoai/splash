@@ -7,8 +7,8 @@
 // the run-time format `format` among those `formats` switches to. Out of line, as the gate/up pass's moe_gate_up_column
 // is: inlined beside the staged tile, a 10-core M4 (Apple9) under shader validation summed one element of the down
 // pass's staged accumulator wrongly once the pass decoded its formats alone (moe_gguf.metal's moe_formats).
-template <class Formats>
-__attribute__((noinline)) void moe_expert_column(uint format, device bfloat *x, uint rows, uint input_size,
+template <class Formats, class Input>
+__attribute__((noinline)) void moe_expert_column(uint format, Input x, uint rows, uint input_size,
                                                  device uchar *w0, device uchar *w1, device uchar *meta, uint column,
                                                  uint g_begin, uint g_end, threadgroup half2 *tl, uint thread_index,
                                                  uint threads, thread float (&sums)[GGUF_COLUMN_ROWS],
@@ -36,8 +36,7 @@ inline float moe_partition_total(threadgroup half *stage, uint half_index, uint 
 }
 
 // A chained down tile can read only its own live rows: the next expert
-// may still be writing its rows. A static Rows-row slice would read them
-// even if the source tensor declared a shorter height.
+// may still be writing its rows. Pass that limit to the staging loads.
 template <ushort Rows, bool Chained>
 inline auto moe_tile_input_rows(uint live) {
   if constexpr (Chained) return dextents<int, 1>{int(live)};
@@ -63,13 +62,14 @@ inline auto moe_tile_input_rows(uint live) {
 // runs the staged tile (moe_gguf.metal's kMoeColumnTiles). Each sum is its expert's scale of the projection
 // (moe_expert_scale) times the products'.
 template <ushort Rows, uint Shared, uint Projection, ushort Partitions, bool Chained = false, class Store,
-          class Formats = any_quant_format>
-inline void moe_gguf_expert_tile(device bfloat *input, device const MoeTileDescriptor *tiles,
+          class Formats = any_quant_format, class Input>
+inline void moe_gguf_expert_tile(Input input, device const MoeTileDescriptor *tiles,
                                  device const uint *tile_count, device uchar *sw0, device uchar *sw1,
                                  device uchar *smeta, device const uint *slots, device const float *expert_scales,
                                  constant MoeGgufExpertParams &p, constant ulong *chunks, uint2 group,
                                  uint simd_lane, uint simd_group, threadgroup half *stage, threadgroup half2 *tl,
                                  Store store, Formats formats = Formats(), bool column_tiles = true) {
+  static_assert(Chained == kCoherentInput<Input>, "a chained down pass must read coherent intermediates");
   const uint t = moe_first_tile(tile_count, p.tiles) + group.y;
   if (t >= moe_end_tile(tile_count, p.tiles)) return;
   const MoeTileDescriptor tile = tiles[t];
@@ -77,7 +77,7 @@ inline void moe_gguf_expert_tile(device bfloat *input, device const MoeTileDescr
       moe_gguf_segment<Shared>(tile.expert, p.experts, p.input_size, p.output_size, p.routed_format, p.shared_format,
                                slots, chunks, p.floor_slots, p.chunk_slots, Projection, sw0, sw1, smeta);
   const float scale = moe_expert_scale(expert_scales, tile.expert, p.experts, Projection);
-  device bfloat *x = input + ulong(tile.first_row) * p.input_size;
+  auto x = input + ulong(tile.first_row) * p.input_size;
   const ulong out = ulong(tile.first_row) * p.output_size;
   const uint half_index = simd_group % 2, partition = simd_group / 2;
   const uint origin = group.x * GGUF_TILE_COLUMNS + half_index * GGUF_STAGED_COLUMNS;
@@ -106,7 +106,7 @@ inline void moe_gguf_expert_tile(device bfloat *input, device const MoeTileDescr
     constexpr ushort R = decltype(rows)::value;
     auto acc = staged_accumulator<R, GGUF_STAGED_COLUMNS, GGUF_STAGED_STEP>(x, p.input_size, my);
     gguf_zero(acc);
-    staged_accumulate_any<R, GGUF_STAGED_COLUMNS, GGUF_STAGED_STEP>(
+    staged_accumulate_any<R, GGUF_STAGED_COLUMNS, GGUF_STAGED_STEP, Partitions>(
         s.format, x, s.w0, s.w1, s.meta, p.input_size, origin, my, tl, simd_group * 32 + simd_lane, simd_lane,
         first, last, first, acc, formats, moe_tile_input_rows<R, Chained>(tile.rows));
     if constexpr (Partitions > 1) {
