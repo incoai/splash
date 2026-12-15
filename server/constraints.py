@@ -174,10 +174,10 @@ def validate_tokenizer(tokenizer, chat_format):
     except ValueError as error:
         raise TokenizerContractError(str(error)) from None
     vocabulary = tokenizer.get_vocab()
-    expected = {
-        chat_format.think_close: (chat_format.think_end_id,),
-        chat_format.call_syntax.call_tag: (chat_format.call_open_id,),
-    }
+    expected = {chat_format.think_close: (chat_format.think_end_id,)}
+    if chat_format.call_open_id is not None:
+        # A call's tag of one token; Muse Glimmer's is a header of several.
+        expected[chat_format.call_syntax.call_tag] = (chat_format.call_open_id,)
     if chat_format.think_start_ids:
         expected[chat_format.think_open] = chat_format.think_start_ids
     for text, token_ids in expected.items():
@@ -242,10 +242,14 @@ def check_capabilities(tokenizer, chat_format, ready):
                 "the native model serves images, but its chat template has no "
                 "image placeholder"
             )
-        if len(tokenizer.encode(pad, add_special_tokens=False)) != 1:
-            raise TokenizerContractError(
-                f"tokenizer must encode the image placeholder {pad!r} as one token"
-            )
+        for text in (pad, chat_format.image_open, chat_format.image_close):
+            if (
+                text is not None
+                and len(tokenizer.encode(text, add_special_tokens=False)) != 1
+            ):
+                raise TokenizerContractError(
+                    f"tokenizer must encode the image placeholder {text!r} as one token"
+                )
 
 
 def _grammar_error(error):

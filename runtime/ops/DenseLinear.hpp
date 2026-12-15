@@ -28,8 +28,10 @@ struct DenseWeights final {
 // What a projection does with each sum plus its bias: stores it, or its
 // GELU in the tanh or erf form, as bf16; or adds it, as it is or times its
 // output's scale (ScaledResidual), to the fp32 rows it stores into, a
-// residual stream updated in place.
-enum class DenseEpilogue : uint8_t { None, GeluTanh, GeluErf, Residual, ScaledResidual };
+// residual stream updated in place; or stores it as fp32 (Float32: Muse
+// Glimmer's projection into the language width, whose rows an RMS norm
+// reads unrounded).
+enum class DenseEpilogue : uint8_t { None, GeluTanh, GeluErf, Residual, ScaledResidual, Float32 };
 
 // Dense projections on the tile the device's KernelCalibration picks for
 // each one's grid (DenseLinear.cpp); a quantized one on the GGUF bf16

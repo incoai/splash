@@ -107,7 +107,9 @@ kernel void name(                                                             \
 // dense_linear_m<TileM>n<TileN>s<Simdgroups> and its epilogues, on the tiles
 // ops/DenseLinear.cpp picks. The residual rows, a tower's residual stream,
 // stay fp32: rounded to bf16 at each of Qwen3.5's vision tower's 55 updates,
-// they carried most of its drift from the fp32 reference.
+// they carried most of its drift from the fp32 reference. _f32 stores the
+// sum plus its bias as fp32 (Muse Glimmer's projection into the language
+// width).
 #define DENSE_LINEAR_TILE(tile, tile_m, tile_n, simdgroups)                   \
 DENSE_LINEAR_KERNEL(dense_linear_##tile, tile_m, tile_n, simdgroups,          \
                     DenseNone, bfloat)                                        \
@@ -118,7 +120,9 @@ DENSE_LINEAR_KERNEL(dense_linear_##tile##_gelu_erf, tile_m, tile_n,           \
 DENSE_LINEAR_KERNEL(dense_linear_##tile##_residual, tile_m, tile_n,           \
                     simdgroups, DenseResidual, float)                         \
 DENSE_LINEAR_SCALED_KERNEL(dense_linear_##tile##_scaled_residual, tile_m,     \
-                           tile_n, simdgroups)
+                           tile_n, simdgroups)                                \
+DENSE_LINEAR_KERNEL(dense_linear_##tile##_f32, tile_m, tile_n, simdgroups,    \
+                    DenseNone, float)
 
 DENSE_LINEAR_TILE(m64n64s8, 64, 64, 8)
 DENSE_LINEAR_TILE(m64n64s4, 64, 64, 4)

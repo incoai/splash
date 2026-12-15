@@ -2,15 +2,16 @@
 #include "Checked.hpp"
 
 #include <utility>
+#include <vector>
 
 namespace splash::model {
+namespace {
 
-ops::Projection BlockTargetFormat::fused(WeightFile &file, uint32_t outputSize, uint32_t inputSize,
-                                         std::initializer_list<std::string_view> tensors) const {
+// A projection of `segments` in output column order.
+ops::Projection tiled(uint32_t outputSize, uint32_t inputSize, std::vector<ops::QuantizedSegment> segments) {
   ops::BlockWeights weights;
   uint32_t offset = 0;
-  for (std::string_view tensor : tensors) {
-    ops::QuantizedSegment s = readQuantizedSegment(file, tensor);
+  for (ops::QuantizedSegment &s : segments) {
     s.columnOffset = offset;
     offset += s.outputSize;
     weights.segments.push_back(std::move(s));
@@ -18,11 +19,28 @@ ops::Projection BlockTargetFormat::fused(WeightFile &file, uint32_t outputSize, 
   return {outputSize, inputSize, std::move(weights)};
 }
 
+} // namespace
+
+ops::Projection BlockTargetFormat::fused(WeightFile &file, uint32_t outputSize, uint32_t inputSize,
+                                         std::initializer_list<std::string_view> tensors) const {
+  std::vector<ops::QuantizedSegment> segments;
+  for (std::string_view tensor : tensors) segments.push_back(readQuantizedSegment(file, tensor));
+  return tiled(outputSize, inputSize, std::move(segments));
+}
+
 QwenAttentionWeights readQwenAttention(WeightFile &file, const BlockTargetFormat &format,
                                        const QwenTargetDimensions &target) {
   QwenAttentionWeights attention;
-  attention.inputProjection =
-      format.fused(file, target.packedFullWidth, target.hiddenSize, {"attn-q", "attn-k", "attn-v"});
+  // Gates after every head's queries (gatesAfterQueries) are rows of the
+  // queries' segment where both are of one format, else a segment of their
+  // own after the queries' attentionWidth rows (GgufImage.cpp
+  // Builder::rotaryHeads).
+  std::vector<ops::QuantizedSegment> segments;
+  segments.push_back(readQuantizedSegment(file, "attn-q"));
+  if (target.gatesAfterQueries && segments.front().outputSize == target.attentionWidth)
+    segments.push_back(readQuantizedSegment(file, "attn-gate"));
+  for (std::string_view tensor : {"attn-k", "attn-v"}) segments.push_back(readQuantizedSegment(file, tensor));
+  attention.inputProjection = tiled(target.packedFullWidth, target.hiddenSize, std::move(segments));
   attention.queryNorm = format.norm(file, target.attentionHeadDimension, "query-norm");
   attention.keyNorm = format.norm(file, target.attentionHeadDimension, "key-norm");
   attention.outputProjection = format.projection(file, target.hiddenSize, target.attentionWidth, "attention-output");
