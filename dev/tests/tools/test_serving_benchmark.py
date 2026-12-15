@@ -111,10 +111,8 @@ class ClientRequestTests(unittest.TestCase):
                 self.usage = {"completion_tokens": 3, "prompt_tokens": 300}
 
         def sampled(directory, label):
-            return [
-                json.loads(line)["status"]["n"]
-                for line in (Path(directory) / f"{label}.status.jsonl").open()
-            ]
+            with (Path(directory) / f"{label}.status.jsonl").open() as records:
+                return [json.loads(line)["status"]["n"] for line in records]
 
         with (
             tempfile.TemporaryDirectory() as directory,
@@ -943,8 +941,11 @@ class CheckTests(unittest.TestCase):
         other = self.served("build", meta={"build_id": "b2"})
         self.assertTrue(check.check_run(other, build="b1")["invalid"])
         self.served("cut")
-        (self.directory / "cut.out").write_text("")
-        self.assertTrue(check.check_run(check.Run(self.directory, "cut"))["invalid"])
+        for incomplete in ("", "not DONE\n"):
+            (self.directory / "cut.out").write_text(incomplete)
+            self.assertTrue(
+                check.check_run(check.Run(self.directory, "cut"))["invalid"]
+            )
         self.assertTrue(
             check.check_run(self.served("resident"), streamed=True)["invalid"]
         )
@@ -1054,6 +1055,202 @@ class CheckTests(unittest.TestCase):
         self.assertTrue(any(line.startswith("ttft_n2_ttft_ms") for line in lines))
         problems, _ = check.compare(list(ttft_rounds("ttftslow", 1.2)))
         self.assertIn("ttft_n2_ttft_ms: fail", problems)
+
+    def test_compare_requires_the_same_work_in_all_four_rounds(self):
+        def rounds():
+            result = []
+            for i, build in enumerate("abba"):
+                run = self.served(
+                    f"round{i}", meta={"build_id": build, "scenario": "ttft"}
+                )
+                run.done = []
+                run.events = [
+                    dict(kind="request", n=n, round=0, conv=c, ttft_ms=120)
+                    for n in (1, 2)
+                    for c in range(n)
+                ]
+                run.events.append(dict(kind="summary", n=2, prompts_sha256="abc"))
+                result.append(run)
+            return result
+
+        for issue in (
+            "level",
+            "duplicate",
+            "corpus",
+            "metric",
+            "nan",
+            "machine",
+            "build",
+        ):
+            with self.subTest(issue=issue):
+                runs = rounds()
+                target = runs[1]
+                if issue == "level":
+                    target.events = target.events[:1]
+                elif issue == "duplicate":
+                    target.events[2] = target.events[1]
+                elif issue == "corpus":
+                    target.events[-1]["prompts_sha256"] = "other"
+                elif issue == "metric":
+                    target.events[2]["ttft_ms"] = None
+                elif issue == "nan":
+                    target.events[2]["ttft_ms"] = float("nan")
+                elif issue == "machine":
+                    target.meta["machine"] = "studio"
+                else:
+                    runs[1].build = runs[2].build = None
+                problems, _ = check.compare(runs)
+                self.assertTrue(problems)
+
+    def test_compare_allows_different_counts_for_a_timed_run(self):
+        runs = [
+            self.served(f"round{i}", meta={"build_id": build})
+            for i, build in enumerate("abba")
+        ]
+        runs[1].done.append(dict(runs[1].done[-1], tag="w2-r2"))
+        self.assertEqual(check.compare(runs)[0], [])
+        runs[1].meta["minutes"] = 5
+        self.assertTrue(check.compare(runs)[0])
+        runs[1].meta["minutes"] = 30
+        self.assertTrue(check.check_run(runs[1])["failures"])
+
+    def test_compare_requires_decode_for_multi_token_answers(self):
+        runs = [
+            self.served(f"round{i}", meta={"build_id": build})
+            for i, build in enumerate("abba")
+        ]
+        request = runs[1].done[0]
+        for tps in (None, 0, True):
+            request["decode_tps"] = tps
+            self.assertIn(
+                "churn_decode_ms_per_token: invalid timing sample",
+                check.compare(runs)[0],
+            )
+        for out in (0, 1):
+            request.update(out=out, decode_tps=None)
+            self.assertEqual(check.compare(runs)[0], [])
+        # A timed run may have fewer samples, but no request can lose its
+        # count, even if a decode timing was recorded.
+        for tps in (None, 20.0):
+            request["decode_tps"] = tps
+            del request["out"]
+            self.assertTrue(check.compare(runs)[0])
+            for out in (None, False, True, 0.0, 1.0, -1, "2"):
+                request["out"] = out
+                self.assertTrue(check.compare(runs)[0], (tps, out))
+
+        for sample in runs:
+            sample.meta["scenario"] = "serve1"
+            sample.done = []
+            sample.events = [
+                dict(kind="request", size=2048, sample=0, out=100, ttft_ms=120)
+            ]
+        problems, _ = check.compare(runs)
+        self.assertIn(
+            "serve1_2048_decode_ms_per_token: invalid timing sample", problems
+        )
+        for sample in runs:
+            sample.events[0]["out"] = 1
+        self.assertEqual(check.compare(runs)[0], [])
+
+    def test_serve1_workload_leaves_out_how_long_replies_were(self):
+        runs = [
+            self.served(f"round{i}", meta={"build_id": build, "scenario": "serve1"})
+            for i, build in enumerate("abba")
+        ]
+        for served in runs:
+            served.done = []
+            served.events = [
+                dict(
+                    kind="request",
+                    size=2048,
+                    sample=sample,
+                    out=100,
+                    ttft_ms=120,
+                    decode_ms_per_token=20.0,
+                )
+                for sample in range(2)
+            ]
+        # A one-token reply has no decode interval: the same request, but one
+        # decode sample fewer.
+        runs[1].events[0].update(out=1, decode_ms_per_token=None)
+        self.assertEqual(check.workload(runs[1]), check.workload(runs[0]))
+        self.assertEqual(
+            check.compare(runs)[0],
+            [
+                "serve1_2048_decode_ms_per_token: incomplete samples across "
+                "rounds [2, 1, 2, 2]"
+            ],
+        )
+
+    def test_serve1_records_unknown_usage_and_rejects_it_in_comparison(self):
+        stream = mock.Mock(ok=True, sent=0.8, chunks=[1.0, 1.1, 1.2])
+        with mock.patch.multiple(
+            clients,
+            served_model=lambda port: "m",
+            wait_idle=lambda port, settle: status(0)["status"],
+            Stream=lambda *args: stream,
+        ):
+            for out in (0, 1, 32, None, False, True, -1, 1.0, "2"):
+                stream.usage = {} if out is None else {"completion_tokens": out}
+                runs = []
+                for i, build in enumerate("abba"):
+                    label = f"round{i}"
+                    clients.run_serve1(
+                        1, self.directory, label, samples=1, sizes=(300,)
+                    )
+                    (self.directory / f"{label}.out").write_text("DONE\n")
+                    (self.directory / f"{label}.meta.json").write_text(
+                        json.dumps({"scenario": "serve1", "build_id": build})
+                    )
+                    runs.append(check.Run(self.directory, label))
+                problems, lines = check.compare(runs)
+                recorded = runs[0].events[0]["out"]
+                if type(out) is int and out >= 0:
+                    self.assertEqual(recorded, out)
+                    self.assertEqual(problems, [])
+                    self.assertEqual(len(lines), 2 if out > 1 else 1)
+                else:
+                    self.assertIsNone(recorded)
+                    self.assertTrue(problems, out)
+
+    def test_compare_uses_actual_settings_and_distinct_runs(self):
+        runs = [
+            self.served(
+                f"round{i}",
+                meta={
+                    "build_id": build,
+                    "server_args": f"--persistent-cache --cache-dir /tmp/run{i}",
+                },
+            )
+            for i, build in enumerate("abba")
+        ]
+        runs[1].meta.update(
+            server_args="--persistent-cache  --cache-dir='another cache'",
+            env={"CHURN_BASE": clients.CHURN_DEFAULT_BASE},
+        )
+        self.assertEqual(check.compare(runs)[0], [])
+        self.assertTrue(check.compare([runs[0], runs[1], runs[1], runs[0]])[0])
+        runs[1].meta["server_args"] += " --max-memory 15G"
+        self.assertTrue(check.compare(runs)[0])
+
+    def test_missing_times_cannot_cancel_out_across_rounds(self):
+        runs = []
+        for i, build in enumerate("abba"):
+            run = self.served(f"round{i}", meta={"build_id": build, "scenario": "ttft"})
+            run.done = []
+            run.events = [
+                dict(
+                    kind="request",
+                    n=2,
+                    round=0,
+                    conv=c,
+                    ttft_ms=5 if c == i % 2 else None,
+                )
+                for c in range(2)
+            ]
+            runs.append(run)
+        self.assertTrue(check.compare(runs)[0])
 
 
 class RunTests(unittest.TestCase):
@@ -1875,8 +2072,8 @@ class ConversationScenarioTests(unittest.TestCase):
                     yield request(turn, conv, prompt, cached, ttft_ms)
             yield {"kind": "end", "t": 100}
 
-        # An answer without usage leaves its request, and its conversation's
-        # next, unjudged.
+        # A request answered without usage makes the run invalid: neither it
+        # nor its conversation's next turn can be judged.
         unmeasured = [
             {**record, "prompt": None, "cached": None}
             if (record.get("turn"), record.get("conv")) == (1, 0)
@@ -1889,9 +2086,9 @@ class ConversationScenarioTests(unittest.TestCase):
         (directory / "nousage.meta.json").write_text(
             json.dumps({"scenario": "agent", "build_id": "b1"})
         )
-        self.assertEqual(
-            check.check_run(check.Run(directory, "nousage"))["failures"], []
-        )
+        result = check.check_run(check.Run(directory, "nousage"))
+        self.assertEqual(result["failures"], [])
+        self.assertTrue(any("usage" in reason for reason in result["invalid"]))
         for lost in (False, True):
             label = f"lost{int(lost)}"
             write_jsonl(directory / f"{label}.events.jsonl", list(events(lost)))

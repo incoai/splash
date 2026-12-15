@@ -25,6 +25,32 @@ BudgetValidationStatus failure(BudgetErrorCode code, std::string message,
   return {false, code, std::move(message), std::move(breakdown)};
 }
 
+// The bytes one request's KV capacity is planned in: the budget less a
+// lane's state, the cached states' room and a spill-capable target's hold.
+uint64_t oneRequestKvBytes(const EngineMemoryBreakdown &budget, const KvSpillPlan &spill) noexcept {
+  return saturatingSubtract(budget.dynamicBudgetBytes,
+                            budget.laneStateBytes + budget.cachedStatesBytes + spill.heldBytes());
+}
+
+// The pages `roomBytes` hold one request in whole extents of the pool a plan
+// of `budgetBytes` takes, and no more than the pool of any larger budget, of
+// extents that may leave more of the room over, holds with as many bytes
+// more: each page more of budget at its fewest bytes, until the room passes
+// the fewest held by the largest extent. The plan's pool holds an extent.
+uint64_t kvPagesHeld(const kv::Layout &layout, uint64_t budgetBytes, uint64_t roomBytes,
+                     uint32_t floorBlocks) noexcept {
+  constexpr uint64_t most = std::numeric_limits<uint32_t>::max();
+  const auto pagesIn = [&](uint64_t bytes) { return std::min(kvPagesWithin(layout, bytes, floorBlocks, 1), most); };
+  uint64_t held = std::numeric_limits<uint64_t>::max();
+  for (uint64_t budget = pagesIn(budgetBytes);; ++budget) {
+    const uint64_t more = saturatingSubtract(kvPagesCost(layout, budget, floorBlocks), budgetBytes);
+    const uint64_t pages = pagesIn(roomBytes + more);
+    held = std::min(held, layout.capacityPages(pages, layout.extentPagesFor(budget)));
+    if (!held || budget == most || pages >= held + layout.maximumExtentPages())
+      return held;
+  }
+}
+
 std::string_view budgetErrorCodeName(BudgetErrorCode code) {
   switch (code) {
   case BudgetErrorCode::None:
@@ -186,8 +212,7 @@ std::optional<uint64_t> minimumRequiredBytes(uint64_t fixedBytes,
 }
 
 uint64_t kvCapacityPagesFor(const kv::Layout &layout, uint64_t pages) noexcept {
-  const uint32_t extentPages = layout.extentPagesFor(pages);
-  return extentPages ? pages - pages % extentPages : 0;
+  return layout.capacityPages(pages);
 }
 
 uint64_t kvPageBlocks(const kv::Layout &layout, uint64_t pages, uint32_t floorBlocks) noexcept {
@@ -368,9 +393,7 @@ uint64_t EngineMemoryPlan::residentTokensBeside(uint64_t besideBytes, bool lone)
   const uint32_t floorBlocks = kvWindowFloorBlocks(layout, model_.commandPages);
   const uint64_t room = saturatingSubtract(breakdown_.dynamicBudgetBytes + (lone ? breakdown_.hostHeldBackBytes : 0),
                                            beside + besideBytes);
-  const uint64_t pages =
-      std::min<uint64_t>(kvPagesWithin(layout, room, floorBlocks, 1), std::numeric_limits<uint32_t>::max());
-  const uint64_t held = pages - pages % breakdown_.kvExtentPages;
+  const uint64_t held = kvPagesHeld(layout, oneRequestKvBytes(breakdown_, model_.spill), room, floorBlocks);
   return saturatingSubtract(uint64_t{kv::kPageTokens} * kvPageBlocks(layout, held, floorBlocks),
                             model::ExecutionLimits::speculativeScratchTokens);
 }
@@ -537,9 +560,7 @@ evaluateEngineMemoryPlan(const DeviceCapabilities &device,
   // the room past its last extent was less than its 6,881,280 bytes of Index
   // runway and tables. The room a streamed plan sets aside for cached states
   // stays theirs: the K/V reaches its capacity with them held.
-  const uint64_t availableForOneRequestKv =
-      saturatingSubtract(breakdown.dynamicBudgetBytes, breakdown.laneStateBytes + breakdown.cachedStatesBytes +
-                                                           model.spill.heldBytes());
+  const uint64_t availableForOneRequestKv = oneRequestKvBytes(breakdown, model.spill);
   // A windowed layout's request holds whole only its lane's window and the
   // blocks its command writes; past them its blocks' base pages.
   const uint32_t floorBlocks = kvWindowFloorBlocks(kvLayout, model.commandPages);

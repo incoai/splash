@@ -1,5 +1,6 @@
 import dataclasses
 import errno
+import gc
 import math
 import os
 import select
@@ -26,6 +27,7 @@ from dev.tests.server_fixtures import (
     request,
     send_success,
     starts_read_late,
+    thread_start_refused,
 )
 from server import crash_trace, supervision
 from server import protocol as wire
@@ -148,6 +150,107 @@ class RuntimeTests(unittest.TestCase):
         environment = popen.call_args.kwargs["env"]
         self.assertEqual(environment["SPLASH_ENGINE_STOPPED_BY_PARENT"], "1")
         self.assertEqual(environment.get("PATH"), os.environ.get("PATH"))
+
+    def test_failed_startup_thread_does_not_block_the_next_launch(self):
+        # The startup thread fails before it spawns an engine; the reader
+        # fails with its engine spawned, which exits before the next launch.
+        for name, spawned in (
+            ("splash-native-startup", 0),
+            ("splash-native-reader-1", 1),
+        ):
+            with self.subTest(name=name):
+                factory = FakeFactory()
+                runtime = engine_runtime.MultiplexedRuntime(
+                    process_factory=factory, startup_timeout=1
+                )
+                self.addCleanup(runtime.close)
+                with thread_start_refused(name):
+                    with self.assertRaisesRegex(
+                        engine_runtime.EngineUnhealthy, "cannot start thread"
+                    ):
+                        runtime.wait_ready(timeout=0.5)
+                self.assertTrue(runtime.wait_ready(timeout=0.5))
+                self.assertEqual(
+                    [p.poll() is None for p in factory.processes],
+                    [False] * spawned + [True],
+                )
+                runtime.close()
+
+    @thresholds(stop_grace=0.01)
+    def test_a_failed_console_relay_still_owns_the_engine_until_exit(self):
+        old = StuckEngine()
+        factory = engine_factory(old)
+        runtime = engine_runtime.MultiplexedRuntime(("splash",), startup_timeout=0.2)
+        self.addCleanup(runtime.close)
+        self.addCleanup(old.release)
+        with mock.patch.object(runtime, "_spawn", lambda command: factory()):
+            with thread_start_refused("splash-engine-console"):
+                with self.assertRaisesRegex(
+                    engine_runtime.EngineUnhealthy, "cannot start thread"
+                ):
+                    runtime.wait_ready()
+            self.assertFalse(runtime.wait_for_failed_exit())
+            self.assertTrue(runtime.exit_overdue)
+            with self.assertRaisesRegex(
+                engine_runtime.EngineUnhealthy, "has not exited"
+            ):
+                runtime.wait_ready()
+            self.assertEqual(factory.made, [old])
+            old.release()
+            self.assertTrue(runtime.wait_ready())
+            self.assertFalse(runtime.exit_overdue)
+            self.assertEqual(len(factory.made), 2)
+
+    @thresholds(stop_grace=0.01)
+    def test_an_expired_spawn_cannot_overlap_its_replacement(self):
+        old = StuckEngine()
+        factory = engine_factory(old)
+        release = threading.Event()
+        started = threading.Event()
+
+        def launch():
+            process = factory()
+            if process is old:
+                started.set()
+                release.wait()
+            return process
+
+        runtime = engine_runtime.MultiplexedRuntime(
+            process_factory=launch, startup_timeout=0.3
+        )
+        self.addCleanup(runtime.close)
+        self.addCleanup(old.release)
+        self.addCleanup(release.set)
+
+        def launches_done():
+            # Every launch so far has published its engine or given up.
+            self.assertTrue(runtime._launch_lock.acquire(timeout=5))
+            runtime._launch_lock.release()
+
+        runtime.start()
+        self.assertTrue(started.wait(1))
+        with self.assertRaisesRegex(engine_runtime.EngineUnhealthy, "timed out"):
+            runtime.wait_ready()
+        # The engine still being spawned holds up the next start as one that
+        # has not exited would, and so does not count as a failed start.
+        with self.assertRaisesRegex(engine_runtime.EngineUnhealthy, "has not exited"):
+            runtime.wait_ready()
+        self.assertFalse(runtime.wait_for_failed_exit())
+        self.assertTrue(runtime.exit_overdue)
+        self.assertEqual(factory.made, [old])
+        release.set()
+        launches_done()
+        # The late engine is the one the next start waits for.
+        with self.assertRaisesRegex(
+            engine_runtime.EngineUnhealthy, rf"\(pid {old.pid}\) has not exited"
+        ):
+            runtime.wait_ready()
+        self.assertEqual(factory.made, [old])
+        old.release()
+        launches_done()
+        self.assertTrue(runtime.wait_ready())
+        self.assertFalse(runtime.exit_overdue)
+        self.assertEqual(len(factory.made), 2)
 
     def test_start_spawns_the_engine_and_returns_before_its_ready(self):
         """The server starts the engine and loads its tokenizer meanwhile:
@@ -1230,6 +1333,62 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(process.stdin.messages(wire.MaskResponseFrame), [])
         self.assertTrue(runtime.ready)
 
+    def test_failed_first_worker_releases_its_request_and_can_retry(self):
+        runtime = engine_runtime.MultiplexedRuntime(
+            process_factory=FakeFactory(), pending_limit=1
+        )
+        self.addCleanup(runtime.close)
+        job = self.image_request(
+            lambda _: b"",
+            constraint=wire.ConstraintMode.TOKEN_MASK,
+            mask_provider=lambda _: (b"", ()),
+        )
+        for pool, submit, event in (
+            (
+                runtime._mask_executor,
+                runtime._submit_mask,
+                wire.MaskRequestEvent(1, 1, 1, (), ()),
+            ),
+            (
+                runtime._pixel_executor,
+                runtime._submit_pixels,
+                wire.PixelsRequestEvent(1, (0,)),
+            ),
+        ):
+            with self.subTest(event=event):
+                call = engine_runtime.RuntimeCall(runtime, 1, 1, job, None, None)
+                ref = weakref.ref(call)
+                with mock.patch.object(
+                    threading.Thread, "start", side_effect=RuntimeError
+                ):
+                    submit(call, event)
+                self.assertTrue(call.end_requested)
+                del call
+                gc.collect()
+                self.assertIsNone(ref())
+                self.assertEqual(pool.submit(lambda: 42).result(1), 42)
+
+    def test_failed_pool_growth_releases_rejected_work(self):
+        runtime = engine_runtime.MultiplexedRuntime(
+            process_factory=FakeFactory(), mask_workers=2
+        )
+        self.addCleanup(runtime.close)
+        pool = runtime._mask_executor
+        release = threading.Event()
+        self.addCleanup(release.set)
+        busy = pool.submit(release.wait)
+        rejected = mock.Mock()
+        ref = weakref.ref(rejected)
+        with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError):
+            with self.assertRaises(RuntimeError):
+                pool.submit(rejected)
+        del rejected
+        gc.collect()
+        self.assertIsNone(ref())
+        release.set()
+        self.assertTrue(busy.result(1))
+        self.assertEqual(pool.submit(lambda: 42).result(1), 42)
+
     def test_cancel_churn_bounds_mask_queue_and_skips_cancelled_work(self):
         started, release = threading.Event(), threading.Event()
         calls_to_provider = []
@@ -1532,6 +1691,88 @@ class RuntimeTests(unittest.TestCase):
                 runtime.set_gpu_share(50, timeout=0.5)
         self.assertEqual(runtime.gpu_share, 60)
         self.check_relaunched_share(runtime, factory, launches, 60)
+
+    @fast_liveness_probe
+    def test_liveness_start_failure_leaves_the_next_submission_monitored(self):
+        factory = FakeFactory()
+        runtime = engine_runtime.MultiplexedRuntime(
+            process_factory=factory, pending_limit=1, eager_start=True
+        )
+        self.addCleanup(runtime.close)
+        with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError):
+            with self.assertRaisesRegex(engine_runtime.EngineUnhealthy, "monitor"):
+                runtime.submit(request(1))
+        self.assertEqual(factory.processes[0].stdin.messages(wire.RequestFrame), [])
+        self.assertEqual(runtime.pending_count, 0)
+        self.assertTrue(runtime.ready)
+
+        # One thread must cover the next probe too, even if no more start.
+        call = runtime.submit(request(2))
+        stream = factory.processes[0].stdin
+        first = stream.wait_for(wire.StatusRequestFrame)[0]
+        with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError):
+            answer_status(factory.processes[0], first)
+            stream.wait_for(wire.StatusRequestFrame, count=2, timeout=1)
+        with self.assertRaisesRegex(engine_runtime.EngineUnhealthy, "did not answer"):
+            call.result(2)
+        self.assertTrue(runtime.wait_ready(2))
+        replacement = runtime.submit(request(3))
+        with self.assertRaisesRegex(engine_runtime.EngineUnhealthy, "did not answer"):
+            replacement.result(2)
+
+    @fast_liveness_probe
+    def test_the_probe_holds_each_end_to_its_acknowledgement_deadline(self):
+        answering = threading.Event()
+        answering.set()
+
+        def handler(process, message):
+            if isinstance(message, wire.StatusRequestFrame) and answering.is_set():
+                answer_status(process, message)
+
+        factory = FakeFactory(handler)
+        # The status answer the test holds back below is not overdue.
+        with thresholds(end_acknowledgement=0.2, status_answer=2.0):
+            runtime = engine_runtime.MultiplexedRuntime(
+                process_factory=factory, eager_start=True
+            )
+        self.addCleanup(runtime.close)
+        process = factory.processes[0]
+        first, second = runtime.submit(request(1)), runtime.submit(request(2))
+        # An end starts no thread: the probe of the pending calls watches it.
+        with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError):
+            self.assertTrue(first.cancel())
+        process.send(
+            wire.DoneEvent(
+                first.request_id, wire.FinishReason.CANCELLED, 2, 0, 0, 0, 10, ()
+            )
+        )
+        self.assertEqual(first.result(1).reason, wire.FinishReason.CANCELLED)
+        send_success(process, second)
+        self.assertEqual(second.result(1).completion_tokens, 3)
+
+        # Even a loop still answering status must acknowledge the stop, and
+        # by its deadline: the probe's next round would come 30 s later.
+        lost = runtime.submit(request(3))
+        self.assertTrue(lost.stop())
+        with mock.patch.object(supervision, "LIVENESS_INTERVAL_SECONDS", 30.0):
+            with self.assertRaisesRegex(engine_runtime.EngineUnhealthy, "acknowledge"):
+                lost.result(2)
+        self.assertEqual(runtime.pending_count, 0)
+
+        # A deadline that passes while the probe waits for a status answer
+        # fails the engine when the answer comes, not a round later.
+        self.assertTrue(runtime.wait_ready(2))
+        process = factory.processes[1]
+        answering.clear()
+        lost = runtime.submit(request(4))
+        status = process.stdin.wait_for(wire.StatusRequestFrame)[0]
+        self.assertTrue(lost.stop())
+        with mock.patch.object(supervision, "LIVENESS_INTERVAL_SECONDS", 30.0):
+            with self.assertRaises(TimeoutError):
+                lost.result(0.25)
+            answer_status(process, status)
+            with self.assertRaisesRegex(engine_runtime.EngineUnhealthy, "acknowledge"):
+                lost.result(1)
 
     @fast_liveness_probe
     def test_liveness_probe_fails_a_generation_whose_loop_stops_answering(self):

@@ -366,6 +366,8 @@ public:
   // nothing runs.
   void addCodecPreparation(metal::CommandGraph &graph, uint32_t lane) const;
   void storeState(uint32_t lane, QwenStateReservation &reservation);
+  // Decodes a state's codes just stored from a lane back into the lane.
+  void roundToCodes(const GdnParityBuffers &cell, const GdnParityBuffers &cached);
   void copyBeside(uint32_t lane, QwenStateReservation &reservation) const;
   void copyWindow(uint32_t lane, QwenStateReservation &reservation) const;
   [[nodiscard]] std::shared_ptr<const QwenCompositeState>

@@ -1399,16 +1399,23 @@ void testAStartPaysForThePrefixItActuallyRestoresAndWholeExtents() {
 // settle, another lane ends. The next request can reuse its buffers, but
 // must not become in-service merely to grow its prompt past the host.
 void testAPooledLaneNeedsItsOwnKvWhileTheHostIsShort() {
-  for (const bool fits : {true, false}) {
+  // A cached checkpoint on an unrelated prompt must not block reclaim
+  // for the running lane's reply and leave the next lane waiting.
+  enum class Case { Short, NeedsGrowth, UnrelatedCheckpoint };
+  for (const auto scenario : {Case::Short, Case::NeedsGrowth, Case::UnrelatedCheckpoint}) {
+    const bool fits = scenario == Case::Short;
+    const bool unrelated = scenario == Case::UnrelatedCheckpoint;
     test::EngineHarness h({.pages = 4096, .pageBytes = 16, .extentPages = 16, .memory = test::FakeMemory::Config{},
                            .limits = {.limitBytes = 32768}, .shape = [](Executor &m) { m.maximumLanes = m.lanes = 2; }});
     h.model.restoreControl->ready = true;
     h.model.decodeFinishes = false;
     h.model.laneFootprintBytes = 384;
     h.model.statesLacked = [] { return std::nullopt; };
-    h.engine.submit(waitRequest(100, 2304, 10, 1));
+    h.engine.submit(waitRequest(100, unrelated ? 8199 : 2304, 10, 1));
     h.runUntilIdle();
-    h.engine.submit(waitRequest(1, 60, 1, 240));
+    if (unrelated)
+      require(h.cache.snapshot().stateCache.checkpointEntries == 1, "the unrelated checkpoint is missing");
+    h.engine.submit(waitRequest(1, unrelated ? 47 : 60, 1, 240));
     h.runUntil([&] { return h.events.outputs.contains(1); }, "the first lane did not start");
     h.engine.submit(waitRequest(99, 32, 99, 4));
     h.runUntil([&] { return h.events.outputs[99].size() >= 2 && !h.engine.commandInFlight(); },
@@ -1416,7 +1423,8 @@ void testAPooledLaneNeedsItsOwnKvWhileTheHostIsShort() {
     auto &memory = *h.memory;
     const uint64_t before = memory.total();
     const uint64_t other = memory.otherBytes();
-    memory.setHost(memory.hostBytes() - test::GovernorLimits{}.hostSpareReserveBytes - kHostMarginBytes - before + 1024,
+    const uint64_t debt = unrelated ? 512 : 1024;
+    memory.setHost(memory.hostBytes() - test::GovernorLimits{}.hostSpareReserveBytes - kHostMarginBytes - before + debt,
                    MemoryPressure::Warning);
     h.governor->setPressure(MemoryPressure::Warning);
     const double deadline = h.now() + kHostSettleMilliseconds;
@@ -1430,7 +1438,9 @@ void testAPooledLaneNeedsItsOwnKvWhileTheHostIsShort() {
     };
     while (!h.events.usage.contains(99) && h.now() < deadline)
       advance();
-    require(memory.total() < before && !h.model.startStateBytes() && h.now() < deadline,
+    if (!unrelated)
+      require(memory.total() < before, "the host did not reclaim memory before settling");
+    require(!h.model.startStateBytes() && h.now() < deadline,
             "fixture did not leave a pooled lane during the host's settling interval");
     const uint64_t held = memory.total();
     const size_t mark = memory.changes().size(), progress = h.events.outputs.at(1).size();
@@ -1438,7 +1448,7 @@ void testAPooledLaneNeedsItsOwnKvWhileTheHostIsShort() {
     while (h.now() < deadline)
       advance();
     require(h.events.outputs.at(1).size() > progress, "the pooled request stopped in-service work");
-    require(h.events.outputs.contains(2) == fits, "the host deficit blocked in-place work or admitted growth");
+    require(h.events.outputs.contains(2) == (fits || unrelated), "the host deficit blocked in-place work or admitted growth");
     for (size_t i = mark; i < memory.changes().size(); ++i)
       require(memory.changes()[i].totalAfter <= held, "a pooled start enlarged the host deficit");
     memory.setHost(other, MemoryPressure::Normal);

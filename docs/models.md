@@ -196,6 +196,28 @@ verbatim thinking loops 7 times against none (#1050); on the GGUF Splash
 loops no more than llama.cpp. The MLX conversion is supported and serves as
 any other.
 
+### oQh v2
+
+Splash reads Qwen4-35B-A3B checkpoints that declare `omlx_oqh` version 2.
+Use the Hugging Face repository directly, without converting the weights.
+
+```sh
+splash serve --model Jundot/Qwen4-35B-A3B-oQ3h-mtp
+```
+
+Splash uses its usual DFlash2 draft. Its Metal kernels read the packed
+trellis weights alongside ordinary MLX layers. Routed experts can
+[stream from disk](server.md#streamed-experts) under the usual
+`--expert-memory` settings. The shared expert stays in memory. PLE table
+streaming is independent. Splash does not support LoRA on an oQh base,
+oQh v1 checkpoints, or oQh tensors whose input width is not a multiple of 64
+of at least 128.
+
+An oQh projection rotates its input, and Splash rounds the rotated
+activations to BF16, keeping a BF16 low part as well where the output is
+fp32. In our measurement that rounding raised perplexity by 0.15% over 5,136
+positions.
+
 ## Model Optimizer targets
 
 NVIDIA's Model Optimizer checkpoints (`quantization_config` with
