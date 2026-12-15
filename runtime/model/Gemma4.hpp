@@ -65,6 +65,8 @@ struct Gemma4Layout final : QwenHybridLayout {
   // No DFlash2 draft exists for Gemma 4: a root without draft/ serves it
   // with plain steps (ModelDescriptor::draftOptional).
   static constexpr bool kDraftOptional = true;
+  // Its vision tower (ops::kGemma4VisionLayout), from an MLX checkpoint.
+  static constexpr ops::VisionTower visionTower = ops::VisionTower::Gemma4;
   // Its MLX checkpoints may hold an MTP drafter (language_model.mtp.*),
   // which a start loads beside the target (loadGemma4Mtp).
   static constexpr bool kTargetDrafter = true;

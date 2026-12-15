@@ -1257,6 +1257,30 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
 // without biases, of the exact GELU transformers' default activation is.
 void validateVisionConfig(NSDictionary *vision, const ops::VisionLayout &layout,
                           TargetSource source) {
+  if (layout.tower == ops::VisionTower::Gemma4) {
+    // mlx-vlm's gemma4_vision (models/gemma4/vision.py): its geometry, its
+    // RoPE's base, standardized pooled rows and no clipped linears.
+    requireEqual(requireString(vision, @"model_type", "vision config model_type"), "gemma4_vision",
+                 sourceName(source), "vision config model_type");
+    requireNumbers(vision, sourceName(source), "vision config",
+                   {{"num_hidden_layers", layout.depth},
+                    {"hidden_size", layout.hiddenSize},
+                    {"intermediate_size", layout.intermediateSize},
+                    {"num_attention_heads", layout.heads},
+                    {"num_key_value_heads", layout.heads},
+                    {"head_dim", layout.headDimension},
+                    {"patch_size", layout.patchSize},
+                    {"pooling_kernel_size", layout.spatialMerge},
+                    {"position_embedding_size", layout.positionGridSide},
+                    {"rms_norm_eps", SPLASH_GEMMA4_VISION_NORM_EPSILON}});
+    requireBooleans(vision, "vision config", {{"standardize", true}, {"use_clipped_linears", false}});
+    requireEqual(requireString(vision, @"hidden_activation", "vision config hidden_activation"), "gelu_pytorch_tanh",
+                 sourceName(source), "vision config hidden_activation");
+    NSDictionary *rope = requireObject(vision, @"rope_parameters", "vision config rope_parameters");
+    requireNumbers(rope, sourceName(source), "vision config rope_parameters",
+                   {{"rope_theta", SPLASH_GEMMA4_VISION_ROPE_THETA}});
+    return;
+  }
   if (layout.tower == ops::VisionTower::Inkling) {
     // Its model type and the width it projects into, its text model's, where
     // it states them: a vision config that names neither is its checkpoint's

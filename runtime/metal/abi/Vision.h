@@ -14,6 +14,12 @@
 // The base of Inkling 2's axial RoPE, transformers' default, which a
 // config states only as rope_parameters.rope_theta.
 #define SPLASH_INKLING_VISION_ROPE_THETA 10000.0
+// Gemma 4's tower (vision_config): its RMS norms' epsilon, its 2D RoPE's
+// base, its pooling window's side and its position tables' rows per axis.
+#define SPLASH_GEMMA4_VISION_NORM_EPSILON 1e-6
+#define SPLASH_GEMMA4_VISION_ROPE_THETA 100.0
+#define SPLASH_GEMMA4_VISION_POOL 3
+#define SPLASH_GEMMA4_VISION_TABLE_ROWS 10240
 
 struct VisionGridParams {
   uint32_t grid_height;

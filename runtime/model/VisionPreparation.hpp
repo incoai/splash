@@ -31,11 +31,12 @@ namespace splash::model::vision {
 // Optimizer keeps a Qwen tower, and Inkling 2's release its own),
 // transformers' model.vision_tower.* (mlx-community's Qwen4-35B-A3B
 // conversions, Inkling 2's MLX conversions) and MLX-LM's visual.*
-// (ukisai/Swift-1.5-4bit-MLX). No target's tensor has one: the installer
+// (ukisai/Swift-1.5-4bit-MLX), and Gemma 4's projector, embed_vision.*. No
+// target's tensor has one: the installer
 // asks for them (the engine's model-check) to tell the tower's shards from
 // the target's.
 inline constexpr std::string_view kCheckpointPrefixes[] = {"vision_tower.", "model.visual.", "model.vision_tower.",
-                                                          "visual."};
+                                                          "visual.", "embed_vision."};
 
 // The checkpoint's tower tensor `name`, which preparation reads: refused
 // where its module is quantized, which keeps its scales beside its packed
@@ -69,6 +70,10 @@ struct Section {
   // Q8_0, of whole 64-row plane tiles and unpadded columns of whole blocks.
   bool projection = false;
   bool q8Planes = false;
+  // An MLX affine matrix's code width (Gemma 4's projector): its inputs are
+  // its U32 codes, BF16 scales and BF16 biases, which the writer dequantizes
+  // (scale x code + bias in fp32) and rounds to the nearest BF16.
+  uint32_t affineBits = 0;
 };
 
 // The header (magic, block count, file kind 0) in a 16 KiB block, then
