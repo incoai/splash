@@ -446,7 +446,8 @@ public:
   [[nodiscard]] SpillGeometry spillGeometry() const noexcept;
   // The tokens of context the budget holds one request with `besideBytes`
   // more beside its lane's state, in whole extents of the pool's size
-  // (kvExtentPages) as its KV capacity is, less the speculative scratch:
+  // (kvExtentPages) as its KV capacity is, and no more than a larger budget
+  // holds in the extents of its own pool, less the speculative scratch:
   // ContextBounds::resident, uncapped by the window, beside nothing. `lone`:
   // what a lone request's claims take beside its images (Engine::imagesFit),
   // which evict cached states and shrink a store of streamed experts to its

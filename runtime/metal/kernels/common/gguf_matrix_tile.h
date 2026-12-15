@@ -1,6 +1,7 @@
 #pragma once
 #include "metal/abi/Gguf.h"
 #include "metal/kernels/common/gguf_staged.h"
+#include "metal/kernels/common/trellis.h"
 
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include <metal_stdlib>
@@ -105,6 +106,118 @@ inline void matrix_sums(device const bfloat *x, uint input_size, device uchar *w
 #pragma unroll
       for (ushort e = 0; e < 16; ++e)
         write(uint(coord.y + 8 * ((e >> 2) & 1)), uint(coord.x + 16 * (e >> 3) + (e & 3)), float(sums[e]));
+    });
+  });
+}
+
+// A simdgroup's sums of one 16-column strip of an oQh tensor of `code` (metal/abi/Trellis.h) for Fragments fragments
+// of 16 rows of x, the rotated rows: the strip's 16 x 16 tiles (FITQ order, kernels/common/trellis.h) hold corresponding
+// words of four adjacent tiles side by side (K a multiple of 64), and the simdgroup walks units u of 64 inputs from
+// u_begin by `stride`, each unit decoded once for every fragment (q - centre in half, or q - 126 for the codes up to
+// T3, trellis_staged_centre) into the right operand of matmul2d(16, 16, 64): a lane's two (column, quad) pairs decode
+// their quad of the unit's four tiles at once (trellis_bytes over uint4 words). In registers (!Staged, Apple10 and
+// Apple11), lane (x, y) = matrix_coord decodes columns y + 8 j (j < 2) at quad x / 4, which are its operand elements
+// 4 (2 t + j) + i, column y + 8 j and input 16 t + x + i; elsewhere a family's operand holds no runs of four inputs
+// (Apple9's, inputs 8 apart) and the lanes decode into the simdgroup's `stage` ([column][input], 16 x 64 half), which
+// the matmul reads (Staged), lane l columns l % 16 at quads 2 (l / 16) and the next. fold(fi, elements) as
+// matrix_sums, columns within the strip. Split, x's rows have low parts at `low` (trellis_rotate_block), each unit's
+// matmuls run on both.
+template <ushort Fragments, bool Staged, bool Split, class Fold>
+inline void trellis_strip_sums(device const bfloat *x, device const bfloat *low, uint input_size,
+                               device const uint *strip, uint code, uint u_begin, uint u_end, uint stride, ushort lane,
+                               threadgroup half *stage, Fold fold) {
+  constexpr ushort kUnit = 64, kColumns = 16;
+  constexpr auto descriptor = matmul2d_descriptor(kMatrixFragmentRows, kColumns, kUnit, false, true, false,
+                                                  matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<descriptor, execution_simdgroup> op;
+  device bfloat *rows = const_cast<device bfloat *>(x), *lows = const_cast<device bfloat *>(low);
+  const array<int, 2> strides{1, int(input_size)};
+  const auto unit_rows = [&](uint input, ushort fi) __attribute__((always_inline)) {
+    return tensor(rows + input + ulong(fi) * kMatrixFragmentRows * input_size,
+                  extents<int, kUnit, kMatrixFragmentRows>(), strides);
+  };
+  const auto unit_lows = [&](uint input, ushort fi) __attribute__((always_inline)) {
+    return tensor(lows + input + ulong(fi) * kMatrixFragmentRows * input_size,
+                  extents<int, kUnit, kMatrixFragmentRows>(), strides);
+  };
+  auto right = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
+  tensor<threadgroup half, dextents<int, 2>, tensor_inline> staged(stage, dextents<int, 2>{kUnit, kColumns},
+                                                                   array<int, 2>{1, kUnit});
+  auto staged_right = staged.template slice<kUnit, kColumns>(0, 0);
+  auto slice = unit_rows(0, 0);
+  using Right = conditional_t<Staged, decltype(staged_right), decltype(right)>;
+  using Acc = decltype(op.template get_destination_cooperative_tensor<decltype(slice), Right, float>());
+  // A fragment's sums (no array of cooperative tensors); those past Fragments unused.
+#define TRELLIS_ACC op.template get_destination_cooperative_tensor<decltype(slice), Right, float>()
+  Acc s0 = TRELLIS_ACC, s1 = TRELLIS_ACC, s2 = TRELLIS_ACC, s3 = TRELLIS_ACC;
+#undef TRELLIS_ACC
+  const auto each = [&](auto fn) __attribute__((always_inline)) {
+    fn(ushort(0), s0);
+    if constexpr (Fragments > 1) fn(ushort(1), s1);
+    if constexpr (Fragments > 2) fn(ushort(2), s2);
+    if constexpr (Fragments > 3) fn(ushort(3), s3);
+  };
+  each([&](ushort, thread Acc &sums) __attribute__((always_inline)) {
+#pragma unroll
+    for (ushort e = 0; e < sums.get_capacity(); ++e) sums[e] = 0.0f;
+  });
+  const uint words = trellis_words(code);
+  const half centre = trellis_staged_centre(code);
+  for (uint u = u_begin; u < u_end; u += stride) {
+    const auto unit = reinterpret_cast<device const uint4 *>(strip + ulong(u) * 4 * words);
+    if constexpr (Staged) {
+      const ushort column = lane % kColumns;
+#pragma unroll
+      for (ushort h = 0; h < 2; ++h) {
+        const ushort quad = 2 * (lane / kColumns) + h;
+        const uint4 bytes = trellis_bytes(unit, code, column, quad);
+#pragma unroll
+        for (ushort t = 0; t < 4; ++t)
+          *reinterpret_cast<threadgroup half4 *>(stage + column * kUnit + 16 * t + 4 * quad) =
+              trellis_half4(bytes[t], centre);
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      each([&](ushort fi, thread Acc &sums) __attribute__((always_inline)) {
+        auto a = unit_rows(u * kUnit, fi);
+        op.run(a, staged_right, sums);
+        if constexpr (Split) {
+          auto b = unit_lows(u * kUnit, fi);
+          op.run(b, staged_right, sums);
+        }
+      });
+      // The next unit's decode overwrites the stage the matmuls read.
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+    } else {
+      const ushort2 coord = matrix_coord(lane);
+      const ushort quad = coord.x / 4;
+#pragma unroll
+      for (ushort j = 0; j < 2; ++j) {
+        const uint4 bytes = trellis_bytes(unit, code, coord.y + 8 * j, quad);
+#pragma unroll
+        for (ushort t = 0; t < 4; ++t) {
+          const half4 values = trellis_half4(bytes[t], centre);
+#pragma unroll
+          for (ushort i = 0; i < 4; ++i) right[4 * (2 * t + j) + i] = values[i];
+        }
+      }
+      each([&](ushort fi, thread Acc &sums) __attribute__((always_inline)) {
+        auto a = unit_rows(u * kUnit, fi);
+        op.run(a, right, sums);
+        if constexpr (Split) {
+          auto b = unit_lows(u * kUnit, fi);
+          op.run(b, right, sums);
+        }
+      });
+    }
+  }
+  each([&](ushort fi, thread Acc &sums) __attribute__((always_inline)) {
+    fold(fi, [&](auto write) __attribute__((always_inline)) {
+#pragma unroll
+      for (ushort e = 0; e < sums.get_capacity(); ++e) {
+        if (!sums.is_valid_element(e)) continue;
+        const auto index = sums.get_multidimensional_index(e);
+        write(uint(index[1]), uint(index[0]), float(sums[e]));
+      }
     });
   });
 }

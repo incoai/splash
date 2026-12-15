@@ -119,7 +119,11 @@
   #scroll-bottom { position: absolute; right: 8px; bottom: calc(100% + 12px); padding: 7px 13px; border: 1px solid var(--border); border-radius: 20px; background: var(--composer); box-shadow: var(--shadow); font-size: 13px }
   #scroll-bottom[hidden] { display: none }
   #scroll-bottom:hover { background: var(--hover) }
-  body.empty form { top: 50%; bottom: auto }
+  /* On a new chat, let long text scroll before it pushes Send below the viewport. */
+  body.empty form { top: 50%; bottom: auto; max-height: calc(50% - max(8px, env(safe-area-inset-bottom))) }
+  body.empty .composer { align-self: stretch; display: flex; flex-direction: column }
+  /* Reserve one button height for typing, even when attachments need to scroll. */
+  body.empty #attachments { flex: none; max-height: calc(100% - 34px) }
   .composer { min-width: 0; flex: 1 }
   #attachments { display: flex; gap: 8px; overflow-x: auto; padding: 2px 0 8px }
   #attachments:empty { display: none }

@@ -734,7 +734,10 @@ public:
   // What a start with images builds for them (Model::imageStartBytes).
   uint64_t imageBytes = 0;
   uint64_t imageStartBytes(const ModelRequest &request) const override {
-    return request.images.empty() ? 0 : imageBytes;
+    for (const auto &span : request.images)
+      if (span.end() > request.restoredTokens)
+        return imageBytes;
+    return 0;
   }
   // The production model's pool releases the buffers beyond a lane's with
   // keepLane, else all of them (QwenStateStorage::idleBytes); the fake's are
