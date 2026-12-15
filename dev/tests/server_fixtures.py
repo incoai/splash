@@ -1036,7 +1036,7 @@ def main_args(**overrides):
             "expert_memory": None,
             "sparse_kv_memory": None,
             "weights": "original",
-            "kv_format": "int8",
+            "kv_format": None,
             "state_format": "fp32",
             "cached_states": "int8",
             "serve_record": None,
@@ -1097,7 +1097,7 @@ def make_frontend(
     # with thinking or without.
     options.setdefault("sampling_defaults", dataclasses.asdict(families.QWEN_SAMPLING))
     if chat_templates is None:
-        chat_templates = ChatTemplates(tokenizer)
+        chat_templates = ChatTemplates(tokenizer, chat_format=chat_format)
     return request_frontend.Frontend(
         tokenizer,
         backend,

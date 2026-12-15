@@ -14,6 +14,8 @@
 
 namespace splash::model {
 
+struct SparseRowStoreOptions;
+
 struct StreamableWeights final {
   // The images the model loads while every part below streams: the
   // target's without its routed experts or table, the draft's and the
@@ -39,7 +41,15 @@ struct StreamableWeights final {
   // Why the table cannot stream (gguf::tableRows), which then loads with
   // the weights: among loadedBytes, with no part of its own.
   std::string tableRefusal;
+  // Whether the table only streams (Hy4's Engram tables, which its
+  // target reads through their store alone): never loaded whole.
+  bool tableStreamsOnly = false;
 };
+
+// Sizes the stores of a streamed table of rows of `rowBytes` a step stages
+// as `rows` says: its smallest, which holds one row beside its working
+// memory, and the share an automatic row cache takes at most.
+void sizeTableStores(StreamableWeights &weights, uint64_t rowBytes, const SparseRowStoreOptions &rows);
 
 // The model's weights in `root`, planned from its files' metadata as its
 // loaders plan them, without loading them, with the parts `streams` lets

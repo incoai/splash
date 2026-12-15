@@ -1,6 +1,6 @@
 // Real-model parity gate for the native vision encoder.
 //
-//   vision-encoder METALLIB MODEL_ROOT FIXTURE_DIR
+//   vision-encoder METALLIB MODEL_ROOT FIXTURE_DIR [OUTPUT]
 //
 // Loads the vision role, written from the model's upstream source, encodes
 // the pinned fixture pixels
@@ -22,6 +22,8 @@
 // Apple9 rounds the same kernels otherwise and has pins of its own, taken on
 // a 10-core M4 for Qwen3.6-35B-A3B, the one family whose tower a Mac of that
 // family here holds.
+// With OUTPUT it also writes the fixture's embeddings, fp32, for comparison
+// with another engine's.
 
 #include "LinearNumerics.hpp"
 #include "TestChecks.hpp"
@@ -78,7 +80,7 @@ std::vector<float> encodeOnce(MetalBackend &backend,
                               ImageGrid grid, const MetalBuffer &pixels,
                               double *gpuSeconds) {
   const uint32_t hiddenSize = layout.outputHiddenSize;
-  const uint64_t rows = grid.mergedTokens();
+  const uint64_t rows = ImageEncoder::embeddingRows(layout, grid);
   MetalBuffer embeddings = backend.allocateBuffer(
       rows * hiddenSize * sizeof(uint16_t), BufferStorage::Shared,
       "embeddings");
@@ -89,7 +91,7 @@ std::vector<float> encodeOnce(MetalBackend &backend,
   if (gpuSeconds)
     *gpuSeconds = timing.gpuSeconds;
   const auto *words = static_cast<const uint16_t *>(embeddings.contents());
-  std::vector<float> result(uint64_t{grid.mergedTokens()} * hiddenSize);
+  std::vector<float> result(rows * hiddenSize);
   for (uint64_t index = 0; index < result.size(); ++index)
     result[index] = splash::test::bf16ToFloat(words[index]);
   return result;
@@ -198,8 +200,8 @@ std::vector<uint8_t> syntheticPixels(ImageGrid grid, uint32_t patch) {
 } // namespace
 
 int main(int argc, char **argv) {
-  if (argc != 4) {
-    std::cerr << "usage: vision-encoder METALLIB MODEL_ROOT FIXTURE_DIR\n";
+  if (argc != 4 && argc != 5) {
+    std::cerr << "usage: vision-encoder METALLIB MODEL_ROOT FIXTURE_DIR [OUTPUT]\n";
     return 2;
   }
   @autoreleasepool {
@@ -229,7 +231,7 @@ int main(int argc, char **argv) {
         throw std::runtime_error("fixture pixels do not match the grid");
       const std::vector<uint8_t> expectedBytes =
           readFile(fixture + "/expected_fp32.bin");
-      if (expectedBytes.size() != uint64_t{grid.mergedTokens()} *
+      if (expectedBytes.size() != uint64_t{ImageEncoder::embeddingRows(descriptor.vision, grid)} *
                                       descriptor.vision.outputHiddenSize *
                                       sizeof(float))
         throw std::runtime_error("fixture projection does not match the model");
@@ -253,6 +255,11 @@ int main(int argc, char **argv) {
             upload(backend, syntheticPixels(synthetic, layout.patchSize), "synthetic pixels");
         digests[std::to_string(synthetic.height) + "x" + std::to_string(synthetic.width)] =
             embeddingDigest(encodeOnce(backend, *encoder, layout, synthetic, syntheticBuffer, nullptr));
+      }
+      if (argc == 5) {
+        std::ofstream output(argv[4], std::ios::binary);
+        output.write(reinterpret_cast<const char *>(first.data()), std::streamsize(first.size() * sizeof(float)));
+        if (!output) throw std::runtime_error("cannot write the embeddings");
       }
       const Parity parity =
           compare(first, expected, descriptor.vision.outputHiddenSize);
@@ -305,8 +312,8 @@ int main(int argc, char **argv) {
         }
       }
       std::sort(samples.begin(), samples.end());
-      std::printf("grid 64x64 (4096 patches -> 1024 tokens): median gpu %.2f "
-                  "ms\n",
+      std::printf("grid 64x64 (4096 patches -> %u tokens): median gpu %.2f "
+                  "ms\n", ImageEncoder::embeddingRows(model.tensors.layout, large),
                   samples[samples.size() / 2] * 1e3);
 
       // Exercise the full serving ceiling, then reuse the arena for the
@@ -328,8 +335,8 @@ int main(int argc, char **argv) {
         std::printf("FAIL: maximum-grid encode is not finite and deterministic\n");
         pass = false;
       }
-      std::printf("maximum grid 128x128 (16384 patches -> 4096 tokens): %s\n",
-                  maximumPass ? "passed" : "failed");
+      std::printf("maximum grid 128x128 (16384 patches -> %u tokens): %s\n",
+                  ImageEncoder::embeddingRows(model.tensors.layout, maximum), maximumPass ? "passed" : "failed");
 
       const std::vector<float> third =
           encodeOnce(backend, *encoder, layout, grid, pixels, nullptr);

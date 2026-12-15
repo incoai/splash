@@ -289,6 +289,21 @@ void testForcedTokensFollowTheSelectionThatBeginsThem() {
   require(model::forcedAfter({}, 0, 7).empty(), "a mask without forced tokens kept a token");
 }
 
+// The image rows a pass copies into a chunk's input rows: the trunk's and
+// Hy4's MTP block's read the same runs of an image's rows.
+void testImageRowRunsAreTheChunksShareOfAnImage() {
+  const ImageSpan span{.offset = 10, .tokens = 6, .gridHeight = 4, .gridWidth = 4};
+  const auto same = [](std::optional<ImageRowRun> run, ImageRowRun expected) {
+    return run && run->source == expected.source && run->destination == expected.destination &&
+           run->count == expected.count;
+  };
+  require(same(imageRowRun(span, 0, 32, 0), {0, 10, 6}), "a chunk holding an image took other rows");
+  require(same(imageRowRun(span, 12, 8, 3), {2, 3, 4}), "a chunk starting inside an image skipped rows");
+  require(same(imageRowRun(span, 8, 4, 100), {0, 102, 2}), "a chunk ending inside an image took rows past it");
+  require(same(imageRowRun(span, 11, 1, 0), {1, 0, 1}), "a one-row tile inside an image missed it");
+  require(!imageRowRun(span, 0, 10, 0) && !imageRowRun(span, 16, 4, 0), "a chunk beside an image took its rows");
+}
+
 } // namespace
 
 int main() {
@@ -308,6 +323,7 @@ int main() {
     testABlockSparseLayerSaturatesAtTheSelectionAndTail();
     testTheDefaultLayerPairsIgnoreThePass();
     testForcedTokensFollowTheSelectionThatBeginsThem();
+    testImageRowRunsAreTheChunksShareOfAnImage();
     std::cout << "model boundary tests passed\n";
     return EXIT_SUCCESS;
   } catch (const std::exception &error) {

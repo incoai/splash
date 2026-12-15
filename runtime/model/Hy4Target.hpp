@@ -1,0 +1,180 @@
+#pragma once
+
+#include "model/Hy4.hpp"
+
+namespace splash::model {
+
+class Hy4Target final : public QwenTarget {
+public:
+  Hy4Target(const Hy4Weights &weights, const QwenTargetGeometry &geometry, metal::MetalBackend &backend,
+            const ops::ExecutionPlans &operators, uint32_t prefillChunks = 1);
+  ~Hy4Target() override;
+  [[nodiscard]] QwenTargetScratchBytes allocatedScratchBytes() const noexcept override;
+  [[nodiscard]] static QwenTargetScratchBytes scratchBytes(const Hy4Layout &layout, uint32_t chunks, uint64_t tableRowBytes,
+                                                           uint32_t contextTokens);
+
+  [[nodiscard]] std::vector<metal::MetalBuffer> addPrefill(metal::CommandGraph &,
+                                                         std::span<const QwenTargetPrefillChunk>,
+                                                         const kv::PageStorage &, SpilledKvReads &,
+                                                         QwenPrefillLayers, ops::AneFfn *) override;
+  void addHeadBatch(metal::CommandGraph &, metal::MetalBuffer, metal::MetalBuffer, metal::MetalBuffer,
+                    uint32_t, ops::LinearScratch) const override;
+
+  // A sequence's chunk or one decode token. A sliding layer uses its ring;
+  // a full layer uses the keys in its page-table region.
+  struct LayerStep final {
+    uint32_t position = 0;
+    uint32_t rows = 0;
+    uint32_t rowBegin = 0;
+    metal::MetalBuffer ring;
+    metal::MetalBuffer pageTable;
+    SplashKvLayer kvRegion{};
+    metal::MetalBuffer ringOut;
+    std::span<const QwenTargetStateCapture> captures{};
+    metal::MetalBuffer indexTable, pendingIn, pendingOut;
+    uint32_t indexOffset = 0;
+    // The format of the region's pages: bf16 keys, or latent rows
+    // (kv::Layout::latentRows).
+    kv::Format format = kv::Format::BFloat16;
+  };
+  void addAttentionHalf(metal::CommandGraph &graph, uint32_t layer, std::span<const LayerStep> steps,
+                        uint32_t rows,
+                        metal::MetalBuffer input, metal::MetalBuffer output, metal::MetalBuffer latents,
+                        const ops::LinearScratch &linear);
+  void addDenseFfnHalf(metal::CommandGraph &graph, uint32_t layer, uint32_t rows,
+                       metal::MetalBuffer input, metal::MetalBuffer output, const ops::LinearScratch &linear);
+
+  void addMoeFfnHalf(metal::CommandGraph &graph, uint32_t layer, uint32_t rows,
+                     metal::MetalBuffer input, metal::MetalBuffer output, const ops::LinearScratch &linear,
+                     const ops::MoeScratch &moe);
+
+  // Processes one packed tile of (last target hidden, next token) rows.
+  // Draft pages and pending keys belong to the supplied draft sequences.
+  // The MTP block over `rows` (token, hidden row) pairs; a request's image
+  // rows among the tokens' positions, from `first` on, take their
+  // embeddings' place (addMtpInput).
+  void addMtp(metal::CommandGraph &graph, std::span<const LayerStep> steps, uint32_t rows,
+              metal::MetalBuffer tokens, metal::MetalBuffer hidden, metal::MetalBuffer draftHidden,
+              const ops::LinearScratch &linear, const ops::MoeScratch &moe,
+              const QwenTargetRequest *request = nullptr, uint64_t first = 0);
+
+  [[nodiscard]] metal::MetalBuffer mtpHidden(const metal::MetalBuffer &state) const;
+  [[nodiscard]] LayerStep mtpStep(std::span<const metal::MetalBuffer> pages, const metal::MetalBuffer &index,
+                                 const kv::PageStorage &kv, uint32_t position, uint32_t rows, uint32_t row,
+                                 const metal::MetalBuffer &in, const metal::MetalBuffer &out,
+                                 uint32_t draftDepth = 0);
+  void addMtpCommit(metal::CommandGraph &graph, const ops::StepRows &step,
+                    const QwenTargetCommitBuffers &commit, std::span<const LayerStep> sequences,
+                    metal::MetalBuffer tokens, metal::MetalBuffer hidden, const ops::LinearScratch &linear);
+
+  // The DFly2 drafter (Hy4DflyLayout), when its weights loaded; the MTP
+  // block, when the GGUF holds one (DFly2 drafts alone otherwise).
+  [[nodiscard]] bool dfly() const noexcept { return weights_.dfly.has_value(); }
+  [[nodiscard]] bool mtp() const noexcept { return weights_.mtp.has_value(); }
+  // A lane of a DFly block: its anchor's position (the tokens its cache
+  // holds), its state lane, whose kept indexer picks its layers read, and its
+  // page table, every layer's (a keys-only layout's block is its base page
+  // alone, kv::Layout::valid).
+  struct DflyLane final {
+    uint32_t position = 0;
+    uint32_t stateLane = 0;
+    metal::MetalBuffer pageTable;
+  };
+  // Each lane's block (its anchor of `anchors`, uint32 [lanes], and mask
+  // tokens) through the drafter's layers to its final norm, from `hidden`
+  // (bf16 [lanes][hiddenSize], the trunk's normed hidden of the lane's last
+  // accepted token): dflyBlock() after it.
+  void addDfly(metal::CommandGraph &graph, std::span<const DflyLane> lanes, const kv::PageStorage &kv,
+               metal::MetalBuffer anchors, metal::MetalBuffer hidden, const ops::LinearScratch &linear);
+  // Slot `slot`'s corrected hidden of every lane (bf16 [lanes][hiddenSize])
+  // into `out`, from the token before it (`previous`, uint32 [lanes]).
+  void addDflyCorrection(metal::CommandGraph &graph, uint32_t lanes, uint32_t slot, metal::MetalBuffer previous,
+                         metal::MetalBuffer out, const ops::LinearScratch &linear);
+  // The drafter's confidence that the target keeps block lane `lane`'s draft
+  // of slot `slot`, a logit: its head over the block's row, read on the host
+  // once addDfly's command has run.
+  [[nodiscard]] float dflyConfidence(uint32_t lane, uint32_t slot) const;
+  // Keeps each lane's indexer picks at its last retained row of the verify
+  // whose layers kept them, for its state lane.
+  void addDflyKeep(metal::CommandGraph &graph, const QwenTargetCommitBuffers &commit, uint32_t lanes,
+                   std::span<const uint32_t> stateLanes) const;
+
+  void prepareVerifyLane(uint32_t lane, uint64_t position, const QwenTargetRequest &request,
+                         std::span<const uint32_t> path) override;
+  void addVerifyInput(metal::CommandGraph &graph, const QwenVerifyInput &input) const override;
+  void stageEngram(uint32_t batch, std::span<const uint32_t> ids, SparseRowUse use);
+  void addEngram(metal::CommandGraph &graph, uint32_t layer, uint32_t rows, metal::MetalBuffer streams,
+                  const ops::LinearScratch &linear, uint32_t batch, metal::MetalBuffer gathered = {});
+  void addStateCommit(metal::CommandGraph &graph, QwenTargetCommitBuffers buffers,
+                      const ops::StepRows &step) const override;
+
+private:
+  struct Scratch;
+  struct EngramBatch {
+    metal::MetalBuffer rows, slots;
+    uint32_t count = 0;
+    // The runs [begin, end) of the batch's rows that are an image's, whose
+    // Engram contribution is masked.
+    std::vector<std::pair<uint32_t, uint32_t>> masked{};
+  };
+  void addVerifyEngramStage(metal::CommandGraph &graph, uint32_t batch) const;
+  void stageEngramChunk(uint32_t batch, const QwenTargetPrefillChunk &chunk);
+  void readAhead(std::span<const QwenTargetPrefillChunk> chunks) const;
+
+  // The parts of an attention tile, in their order: the read of the streams
+  // and its norm, the projections of the normalized rows (q_a, kv_a, gate),
+  // the query rank's norm and the KV latents, q_b, the attention itself (k_b
+  // to v_b, with the tile's cache and indexer state), the output projection
+  // and the write into the streams. A chunk of several tiles runs each
+  // projection once over all its rows (addAttentionHalf): the tiles run the
+  // parts between them on their rows of the chunk's scratch, from row `first`.
+  enum AttentionPart : uint32_t {
+    kAttentionRead = 1, kAttentionProjectInput = 2, kAttentionQueryNorm = 4, kAttentionProjectQuery = 8,
+    kAttentionCore = 16, kAttentionProjectOutput = 32, kAttentionWrite = 64, kAttentionAll = 127
+  };
+  struct AttentionTileParts final {
+    constexpr AttentionTileParts() noexcept : first(0), parts(kAttentionAll) {}
+    constexpr AttentionTileParts(uint32_t first, uint32_t parts) noexcept : first(first), parts(parts) {}
+    uint32_t first;
+    uint32_t parts;
+  };
+  void addAttentionTile(metal::CommandGraph &graph, uint32_t layer, std::span<const LayerStep> steps,
+                        uint32_t rows, metal::MetalBuffer input, metal::MetalBuffer output,
+                        metal::MetalBuffer latents, const ops::LinearScratch &linear, metal::MetalBuffer laneRows = {},
+                        metal::MetalBuffer retained = {}, AttentionTileParts tile = AttentionTileParts());
+  // The MTP block's projected input of `rows` tokens and the hidden rows
+  // before them; a request's image rows among positions from `first` take
+  // their embeddings' place.
+  void addMtpInput(metal::CommandGraph &graph, uint32_t rows, metal::MetalBuffer tokens,
+                   metal::MetalBuffer hidden, const ops::LinearScratch &linear,
+                   const QwenTargetRequest *request = nullptr, uint64_t first = 0);
+  void addHiddenPrefill(metal::CommandGraph &graph, const QwenTargetPrefillChunk &chunk, metal::MetalBuffer hidden);
+  void addMtpPrefill(metal::CommandGraph &graph, uint32_t batch, const QwenTargetPrefillChunk &chunk,
+                     const kv::PageStorage &kv, metal::MetalBuffer hidden);
+  void addHeadInput(metal::CommandGraph &graph, metal::MetalBuffer streams, metal::MetalBuffer hidden,
+                     uint32_t rows) const;
+  [[nodiscard]] metal::MetalBuffer ring(const metal::MetalBuffer &state, uint32_t layer) const;
+  [[nodiscard]] metal::MetalBuffer pending(const metal::MetalBuffer &state, uint32_t layer) const;
+  const Hy4Weights &weights_;
+  std::unique_ptr<Scratch> scratch_;
+  metal::MetalBuffer decodeLatents_, decodeIndexValues_, decodeIndexGates_;
+  metal::MetalBuffer verifyPrior_, verifyEngram_;
+  // Decode has its own streams and staged Engram rows when it can run between prefill passes.
+  const uint32_t prefillChunks_;
+  std::vector<metal::MetalBuffer> streams_, mtpPrefillTokens_;
+  std::vector<EngramBatch> engramBatches_;
+  std::array<std::vector<uint32_t>, ExecutionLimits::maximumBatchWidth> verifyEngramIds_;
+
+  std::array<uint32_t, ExecutionLimits::maximumBatchWidth> decodePositions_{};
+  // DFly: a verify's key lists of the drafter's target layers ([layer]
+  // [kDecodeStepRows][top-k] and counts), each state lane's kept ones, and the
+  // block's tokens, positions and hidden rows.
+  metal::MetalBuffer dflyKept_, dflyKeptCounts_, dflyLaneKeys_, dflyLaneCounts_;
+  metal::MetalBuffer dflyTokens_, dflyPositions_, dflyHidden_;
+  // Set while a verify's layers run, whose drafter target layers keep their lists.
+  bool dflyCapture_ = false;
+  uint32_t dflyLanes_ = 0;
+  QwenTargetScratchBytes allocated_{};
+};
+
+} // namespace splash::model

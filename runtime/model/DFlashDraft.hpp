@@ -70,12 +70,19 @@ private:
   uint64_t actualAllocatedBytes_ = 0;
 };
 
+// The drafts a model decodes with: DFlash2 drafts, and Hy4-flash's own MTP
+// block, beside which its DFly2 block drafter may draft (model/Hy4.hpp).
+enum class DraftKind : uint8_t { DFlash2, Mtp };
+
 // The dimensions of a DFlash2 draft, as its checkpoint's config.json gives
 // them (ModelDescriptor.mm readDraftLayout): its attention heads one of the
 // pairs the kernels are built for, causal or not, and its selector theirs;
 // its layers, intermediate size, rotary base and the target layers it reads
-// are its own, and its hidden size and vocabulary its target's.
+// are its own, and its hidden size and vocabulary its target's. An MTP
+// draft's states what the runtime sizes it by alone: its layers, the target's
+// widths and vocabulary and its block; its DFlash2 sizes are zero.
 struct DFlashDraftLayout final {
+  DraftKind kind = DraftKind::DFlash2;
   uint32_t layers = 0;
   uint32_t hiddenSize = 0;
   uint32_t vocabularySize = 0;
@@ -98,9 +105,17 @@ struct DFlashDraftLayout final {
   // row.
   std::array<uint32_t, ExecutionLimits::maximumDraftTargetLayers> targetLayers{};
   uint32_t targetLayerCount = 0;
+  // An MTP draft's block: its anchor's row and the rows after it, a
+  // proposal each.
+  uint32_t blockSize = 0;
 
+  // Whether the model has a draft. One installed without (--draft-model none)
+  // has no layers and every size zero, and decodes one token a cycle.
+  [[nodiscard]] constexpr bool present() const noexcept { return layers != 0; }
+  [[nodiscard]] constexpr bool dflash() const noexcept { return present() && kind == DraftKind::DFlash2; }
+  [[nodiscard]] constexpr bool mtp() const noexcept { return present() && kind == DraftKind::Mtp; }
   [[nodiscard]] constexpr DraftStateLayout stateLayout() const noexcept {
-    return {layers, kvHeads, attentionHeadDimension, hiddenSize};
+    return mtp() ? DraftStateLayout{} : DraftStateLayout{layers, kvHeads, attentionHeadDimension, hiddenSize};
   }
   [[nodiscard]] constexpr std::span<const uint32_t> targetLayerIds() const noexcept {
     return {targetLayers.data(), targetLayerCount};

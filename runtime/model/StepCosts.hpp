@@ -31,7 +31,9 @@
 //
 // A cycle's rows come from the lanes' chances of the last cycle, before this
 // cycle's draws, and from the table: no row is admitted by its own draws, so
-// a sampled lane stays exact.
+// a sampled lane stays exact. A Hy4 DFly cycle's come from its block's
+// confidences, read before any of the cycle's drafts is drawn (Runtime's
+// decode cycle), which no draw moves either.
 
 #include "metal/abi/ExecutionGeometry.h"
 #include "ops/LaneRows.hpp"
@@ -114,10 +116,12 @@ public:
   // (ops::ExecutionPlans::decodeRowClasses), of up to `mostRows` rows, the
   // rows a step runs in one pass, a verify block a lane (a streamed-expert
   // store's cycles take no table: CostLine); `rising` where a class's cost
-  // rises with its rows (a MoE target's). The second form gives every lane
-  // count the same classes.
-  StepCosts(std::span<const std::vector<uint32_t>, kLanes> classes, uint32_t mostRows, bool rising);
-  StepCosts(std::span<const uint32_t> classes, uint32_t mostRows, bool rising);
+  // rises with its rows (a MoE target's); `padded` where a step may take
+  // rows past those the lanes' chances fill (choose). The second form gives
+  // every lane count the same classes.
+  StepCosts(std::span<const std::vector<uint32_t>, kLanes> classes, uint32_t mostRows, bool rising,
+            bool padded = false);
+  StepCosts(std::span<const uint32_t> classes, uint32_t mostRows, bool rising, bool padded = false);
 
   // A class of a lane count's steps, or of a rising class the rows past its
   // first: its rows from `first` to `last`, at the lane cap `cap` its last
@@ -174,6 +178,13 @@ public:
     double expected = 0.0;
     double milliseconds = 0.0;
     float floor = 0.0F;
+    // The most rows a lane of the step holds by the chances the choice
+    // weighed, its anchor among them; 0 where the choice weighed none (a
+    // forced step, a block a lane, a cost line's). A drafter whose lanes
+    // draft in step drafts no deeper than it (Runtime's Hy4 drafts): the
+    // step's rows past its lanes' anchors are every lane's together, and two
+    // lanes of three rows each need two drafts a lane, not four.
+    uint32_t widest = 0;
   };
   // The step of a cycle of `chances.size()` lanes, each lane's chances best
   // first (VerifyBudget::laneChances): of the steps that fill a class as far
@@ -182,9 +193,19 @@ public:
   // measured, a draft's block a lane at the narrow cap, --verify-rows all's
   // step, as far as the lanes' chances fill it. `contexts`, each lane's
   // history in tokens, where given, adds each step's passes over history at
-  // k (contextCost).
+  // k (contextCost). A padded table (a Hy4 target's, whose drafts a lane holds
+  // no more of than its chances) also weighs each step of more rows than the
+  // chances fill, up to its most: it verifies the same rows, the rest rows of
+  // no lane, which route no expert, at the cap its rows need (at least the
+  // one the chances' step takes), every lane's attention over history
+  // spanning the step's rows past the other lanes' anchors (Hy4Target's
+  // chainRows). So a step takes a class the table measured cheaper than the
+  // one the chances end in: one lane's 9 rows measured 6% under its 8.
+  // `drafted`: the milliseconds the cycle's draft has taken before its step
+  // is chosen (a DFly block that ran in a command of its own), which a step
+  // of the anchors alone does not save: its points' costs hold the draft's.
   [[nodiscard]] Choice choose(std::span<const std::span<const float>> chances,
-                              std::span<const uint64_t> contexts = {}) const;
+                              std::span<const uint64_t> contexts = {}, double drafted = 0.0) const;
   // A cycle of `step` that could give a sample, in `milliseconds` from its
   // plan to its results, its lanes' rows `laneRows` and histories `contexts`:
   // where its lane count is measured, its wall, at most twice its predicted
@@ -219,6 +240,7 @@ private:
   double passesTimesExcess_ = 0.0;
   double passesSquared_ = 0.0;
   double perPass_ = 0.0;
+  bool padded_ = false;
 };
 
 // The cycles of a target whose experts stream from a store (ExpertStore),

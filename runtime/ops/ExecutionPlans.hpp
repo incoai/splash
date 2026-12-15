@@ -126,9 +126,10 @@ public:
   // takes (HyperConnection::normGroupRows).
   [[nodiscard]] uint32_t hyperNormGroupRows(uint32_t rows) const;
   // The plan of `rows` rows of `step`'s work through a MoE target's blocks,
-  // whose routers are in `routerFormat` (moeRouterFormat).
+  // whose routers are in `routerFormat` (moeRouterFormat); `chaining` Off
+  // runs a decode step's expert passes apart (selectMoe).
   [[nodiscard]] MoePlan moe(MoeShape shape, uint32_t routerFormat, uint32_t rows,
-                            StepKind step) const;
+                            StepKind step, MoeChaining chaining = MoeChaining::On) const;
 
   // The attention workspace that holds any one sequence's partials, a
   // prompt chunk's; and a decode lane's, the most split slots a lane of up to

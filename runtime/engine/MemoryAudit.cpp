@@ -47,8 +47,10 @@ MemoryAuditResult auditActualMemory(const EngineMemoryPlan &plan,
                                     ActualMemoryReport actual) {
   const EngineMemoryBreakdown &budget = plan.breakdown();
   // Vision weights are absent without a vision tower. Loading already
-  // requires them for a model with vision.
-  if (!actual.targetWeightsBytes || !actual.draftWeightsBytes ||
+  // requires them for a model with vision. Draft weights are absent only
+  // where the plan holds none (ModelMemoryProfile::draftWeights: a Hy4-flash
+  // without a drafter).
+  if (!actual.targetWeightsBytes || (!actual.draftWeightsBytes && budget.draftWeightsBytes) ||
       !actual.stateAllocatedBytes || !actual.sharedPrefillBytes ||
       !actual.sharedDecodeBytes || !actual.kvAllocatedBytes ||
       !actual.backendAllocatedBytes || !actual.deviceCurrentAllocatedBytes ||

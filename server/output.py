@@ -433,7 +433,9 @@ class StreamingToolCallProjector:
     as string alone, or untyped, streams as written; any other converts at
     its end (convert_value). Text outside calls streams as it arrives, and the
     reasoning's close there (think_close) is dropped: a model may write one
-    again after its reasoning has ended, or with thinking off.
+    again after its reasoning has ended, or with thinking off. So are the
+    tags around a block of calls (Hy4's), and the whitespace after them frames
+    the calls as the whitespace after a call does.
 
     Without a tool policy the output has no calls: a call's opening is text,
     and the projector only drops the reasoning's closes, so that every
@@ -481,7 +483,9 @@ class StreamingToolCallProjector:
         # The close of the chat format's reasoning, dropped where text holds it.
         self.think_close = think_close
         self.text_tags = (
-            (syntax.call_open, think_close) if policy is not None else (think_close,)
+            (syntax.call_open, think_close, *syntax.block_tags)
+            if policy is not None
+            else (think_close,)
         )
         self.pending = ""
         self.state = "output" if structured else "content"
@@ -795,10 +799,14 @@ class StreamingToolCallProjector:
                     self._emit_content(ready, events)
                     break
                 self._emit_content(self.pending[:start], events)
-                if tag != self.think_close:
-                    # A call's opening, the other tag.
+                if tag == self.think_close:
+                    pass
+                elif tag == syntax.call_open:
                     self.call_start = self._consumed() + start
                     self.state = "name"
+                else:
+                    # The opening or close of a block of calls (Hy4's).
+                    self.text_visible = False
                 self.pending = self.pending[start + len(tag) :]
                 continue
             if self.state == "name":

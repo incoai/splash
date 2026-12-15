@@ -4,6 +4,7 @@
 #include "model/ExpertStore.hpp"
 #include "model/GgufPreparation.hpp"
 #include "model/GgufTarget.hpp"
+#include "model/Hy4Gguf.hpp"
 #include "model/LoraAdapter.hpp"
 #include "model/ModelFactory.hpp"
 #include "model/SafetensorsTarget.hpp"
@@ -58,16 +59,8 @@ StreamableWeights targetWeights(const Layout &layout, const Plan &plan, gguf::Pl
     if (image.streamedRows) {
       result.tableBytes =
           loadedBytes(plan({.streamExperts = streams.streamExperts, .weights = streams.weights})) - result.loadedBytes;
-      const SparseRowStoreOptions rows = streamedTableRows(layout);
       result.tableRowBytes = image.streamedRows->rowBytes;
-      const uint64_t working =
-          SparseRowStore::workingBytes(image.streamedRows->rowBytes, rows.prefetchRows, rows.stageRows);
-      result.tableMinimumBytes = working + SparseRowStore::cacheBytesFor(1, image.streamedRows->rowBytes);
-      // A stage takes a prefill chunk's ids (SparseRowStoreOptions::stageRows).
-      result.tableShareBytes =
-          working + SparseRowStore::cacheBytesFor(
-                        kTableShareTokens / ExecutionLimits::prefillTokenBudget * rows.stageRows,
-                        image.streamedRows->rowBytes);
+      sizeTableStores(result, image.streamedRows->rowBytes, streamedTableRows(layout));
     }
   if (streams.streamExperts) {
     result.expertBytes =
@@ -81,6 +74,13 @@ StreamableWeights targetWeights(const Layout &layout, const Plan &plan, gguf::Pl
   return result;
 }
 
+// The parts a family's GGUF target loads beside its images: Hy4's Engram
+// tables, MTP block and DFly2 draft (model/Hy4Gguf.hpp), none of another
+// family's.
+template <class Layout>
+void addGgufParts(StreamableWeights &, const std::filesystem::path &, const GgufFile &, const Layout &,
+                  gguf::PlanOptions) {}
+
 } // namespace
 
 StreamableWeights streamableWeights(const std::filesystem::path &root, const ModelDescriptor &descriptor,
@@ -91,10 +91,12 @@ StreamableWeights streamableWeights(const std::filesystem::path &root, const Mod
         if (descriptor.targetSource == TargetSource::Gguf) {
           const OpenGguf target(findTargetGgufs(directory));
           const GgufTargetPlan plan = ggufTargetPlan(layout);
-          return targetWeights(
+          StreamableWeights weights = targetWeights(
               layout,
               [&](gguf::PlanOptions options) { return plan.images(target.file(), readingValues(options)); },
               streams, plan.layerImages, plan.firstMoeLayer);
+          addGgufParts(weights, root, target.file(), layout, streams);
+          return weights;
         }
         const SafetensorsCheckpoint checkpoint(directory, SourceContents::Files, &descriptor.oqh);
         const SafetensorsTargetPlan plan = safetensorsTargetPlan(layout, descriptor.integerSchemes);
@@ -104,7 +106,7 @@ StreamableWeights streamableWeights(const std::filesystem::path &root, const Mod
             streams, plan.layerImages, plan.firstMoeLayer);
       },
       descriptor.target);
-  result.loadedBytes += draftImageBytes(root / "draft", descriptor.draft);
+  if (descriptor.draft.dflash()) result.loadedBytes += draftImageBytes(root / "draft", descriptor.draft);
   if (descriptor.loopAdapter)
     result.loadedBytes += qwen4LoopImageBytes(*descriptor.loopAdapter, std::get<Qwen4ExpLayout>(descriptor.target));
   if (descriptor.lora)
@@ -115,6 +117,15 @@ StreamableWeights streamableWeights(const std::filesystem::path &root, const Mod
   // projections make its image 329 MiB against the BF16 one's 610.
   if (const auto vision = planVisionLoader(root, descriptor)) result.loadedBytes += vision->image().bytes;
   return result;
+}
+
+void sizeTableStores(StreamableWeights &weights, uint64_t rowBytes, const SparseRowStoreOptions &rows) {
+  const uint64_t working = SparseRowStore::workingBytes(rowBytes, rows.prefetchRows, rows.stageRows);
+  weights.tableMinimumBytes = working + SparseRowStore::cacheBytesFor(1, rowBytes);
+  // A stage takes a prefill chunk's ids (SparseRowStoreOptions::stageRows).
+  weights.tableShareBytes =
+      working + SparseRowStore::cacheBytesFor(kTableShareTokens / ExecutionLimits::prefillTokenBudget * rows.stageRows,
+                                              rowBytes);
 }
 
 } // namespace splash::model

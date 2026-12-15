@@ -169,4 +169,52 @@ void DraftSelector::addVerifyRows(metal::CommandGraph &graph, const DraftSelecto
             params, {1, 1, 1}, {SPLASH_VERIFY_ROWS_THREADS, 1, 1});
 }
 
+void DraftSelector::addChainDraw(metal::CommandGraph &graph, uint32_t vocabulary, metal::MetalBuffer logits,
+                                 metal::MetalBuffer tokens, const DraftSelectorBuffers &buffers, uint32_t position,
+                                 std::span<const ChainDrawRow> rows) {
+  if (!vocabulary || rows.empty() || rows.size() > SPLASH_MAXIMUM_BATCH_WIDTH || position >= kPositions)
+    throw std::invalid_argument("invalid chain draw");
+  ChainDrawParams params{};
+  params.vocabulary = vocabulary;
+  params.rows = static_cast<uint32_t>(rows.size());
+  params.position = position;
+  uint32_t lanes = 0;
+  for (uint32_t row = 0; row < rows.size(); ++row) {
+    const ChainDrawRow &r = rows[row];
+    if (r.lane >= SPLASH_MAXIMUM_BATCH_WIDTH)
+      throw std::invalid_argument("invalid chain draw lane");
+    params.lane[row] = r.lane;
+    lanes = std::max(lanes, r.lane + 1);
+    if (!r.samples)
+      continue;
+    if (!(r.temperature > 0.0F && std::isfinite(r.temperature)) || !(r.topP > 0.0F && r.topP <= 1.0F) ||
+        !(r.minP >= 0.0F && r.minP < 1.0F) || !(r.uniform >= 0.0F && r.uniform < 1.0F))
+      throw std::invalid_argument("invalid chain draw policy");
+    params.sampling_mask |= 1U << row;
+    params.temperature[row] = r.temperature;
+    params.top_k[row] = r.topK;
+    params.top_p[row] = r.topP;
+    params.min_p[row] = r.minP;
+    params.uniform[row] = r.uniform;
+  }
+  if (!params.sampling_mask)
+    return;
+  const uint64_t treeRows = uint64_t{lanes} * SPLASH_TARGET_VERIFY_ROWS;
+  requireBytes(logits, uint64_t{params.rows} * vocabulary * sizeof(float), "chain draw logits");
+  requireBytes(tokens, uint64_t{params.rows} * sizeof(uint32_t), "chain draw token");
+  requireBytes(buffers.candidates, uint64_t{lanes} * kPositions * SPLASH_DRAFT_CANDIDATES * sizeof(uint32_t),
+               "draft candidate");
+  requireBytes(buffers.treeNext, treeRows * SPLASH_DRAFT_CANDIDATES * sizeof(float), "draft tree next");
+  requireBytes(buffers.treeDraws, treeRows * SPLASH_TREE_CHILDREN, "draft tree draw");
+  const uint64_t partials = uint64_t{params.rows} * SPLASH_CHAIN_DRAW_SHARDS * SPLASH_DRAFT_CANDIDATES;
+  requireBytes(buffers.partialIds, partials * sizeof(uint32_t), "chain draw partial id");
+  requireBytes(buffers.partialValues, partials * sizeof(float), "chain draw partial value");
+  graph.add("draft_chain_top16_sharded", {std::move(logits), buffers.partialIds, buffers.partialValues}, params,
+            {uint64_t{params.rows} * SPLASH_CHAIN_DRAW_SHARDS, 1, 1}, {256, 1, 1});
+  graph.add("draft_chain_draw",
+            {buffers.partialIds, buffers.partialValues, std::move(tokens), buffers.candidates, buffers.treeNext,
+             buffers.treeDraws},
+            params, {params.rows, 1, 1}, {32, 1, 1});
+}
+
 } // namespace splash::ops

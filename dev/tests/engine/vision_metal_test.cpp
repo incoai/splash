@@ -51,7 +51,7 @@ void run(metal::MetalBackend &backend) {
   model.mergerDownProjection = affine(layout.outputHiddenSize, merged);
   const metal::MetalBuffer pixels = test::sharedBuffer(backend, kGrid.pixelBytes(layout.patchSize));
   const metal::MetalBuffer embeddings = test::sharedBuffer(
-      backend, uint64_t{kGrid.mergedTokens()} * layout.outputHiddenSize * kBf16Bytes);
+      backend, uint64_t{ops::ImageEncoder::embeddingRows(layout, kGrid)} * layout.outputHiddenSize * kBf16Bytes);
   const auto encode = [&](metal::CommandGraph &graph, const VisionWeights &weights, const metal::MetalBuffer &image,
                           const metal::MetalBuffer &output) {
     const ops::Vision vision(backend, weights, kGrid.patches());

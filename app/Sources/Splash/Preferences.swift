@@ -365,6 +365,9 @@ struct ModelFamily: Decodable, Equatable, Sendable {
     /// The sampling a request of its models gets where it names none, by setting (`temperature`,
     /// `top_p`, `top_k`): its publisher's; nil for a family not known.
     var sampling: [String: Double]?
+    /// Its models' default `--kv-format`, as the engine gives its family; nil for a family not
+    /// known, whose is the engine's, 8-bit.
+    var kvFormat: String?
     /// The `--kv-format` values its models take: int8 and bf16, and a format the family was trained
     /// with; nil for a family not known, whose models take int8 and bf16.
     var kvFormats: [String]?
@@ -375,6 +378,7 @@ struct ModelFamily: Decodable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey {
         case formerDrafts = "former_drafts"
         case unusable, contextTokens = "context_tokens", maxContextTokens = "max_context_tokens", activations, sampling
+        case kvFormat = "kv_format"
         case kvFormats = "kv_formats"
     }
 
@@ -394,11 +398,12 @@ struct ModelFamily: Decodable, Equatable, Sendable {
     }
 
     /// The value its models start with where the option `flag` is not set, for an option whose
-    /// default is the family's or the model's: `--activations`, and Thinking where the model's
-    /// template renders a request that sends no effort like one of its efforts, or doesn't think.
-    /// nil for any other.
+    /// default is the family's or the model's: `--activations`, `--kv-format`, and Thinking where
+    /// the model's template renders a request that sends no effort like one of its efforts, or
+    /// doesn't think. nil for any other.
     func standard(_ flag: String) -> String? {
         if flag == "--activations" { return activations ?? "auto" }
+        if flag == "--kv-format" { return kvFormat ?? "int8" }
         guard flag == Self.effort, let reasoning else { return nil }
         return reasoning.standard ?? (reasoning.thinks == false ? "none" : nil)
     }
@@ -448,7 +453,7 @@ struct ModelFamily: Decodable, Equatable, Sendable {
     func refusal(_ flag: String, _ value: String) -> String? {
         if flag == "--kv-format" {
             guard !(kvFormats ?? ["int8", "bf16"]).contains(value) else { return nil }
-            return "The model picked was not trained with this KV cache; it starts on 8-bit."
+            return "The model picked was not trained with this KV cache; it starts on \(standard(flag) == "bf16" ? "16-bit" : "8-bit")."
         }
         guard flag == "--max-context", let tokens = Int(value), let most = maxContextTokens, tokens > most else { return nil }
         return "The model picked serves at most \(ContextLength.title(most)); it starts on Auto."
@@ -519,7 +524,7 @@ extension LaunchOption {
             flag: "--kv-format", title: "KV cache",
             help: "How the model keeps what it has read in memory. 16-bit takes twice the memory. 4-bit is for Qwen4-35B-A3B, which was trained with it, and takes a little over half.",
             section: .memory,
-            kind: .choice(standard: "8-bit", choices: [("bf16", "16-bit"), ("nvfp4", "4-bit")], custom: nil)),
+            kind: .choice(standard: "8-bit", choices: [("int8", "8-bit"), ("bf16", "16-bit"), ("nvfp4", "4-bit")], custom: nil)),
         LaunchOption(
             flag: "--state-format", title: "Active state precision",
             help: "Precision of recurrent states for requests in progress. Using 16 bits halves their memory use.",

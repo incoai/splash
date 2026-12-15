@@ -121,6 +121,20 @@ struct DraftCodebooks final {
   metal::MetalBuffer successor;
 };
 
+// A row of one step of a chain a draft's head proposes token by token from
+// logits over the whole vocabulary (ChainDrawParams): the lane of the decode
+// step it drafts for, and how the lane draws, with a uniform of its own in
+// [0, 1), where it samples; a greedy lane's row keeps the step's greedy token.
+struct ChainDrawRow final {
+  uint32_t lane = 0;
+  bool samples = false;
+  float temperature = 0.0F;
+  uint32_t topK = 0;
+  float topP = 1.0F;
+  float minP = 0.0F;
+  float uniform = 0.0F;
+};
+
 // The DFlash draft's proposal policy (draft_select_* in
 // metal/kernels/decode/sampling.metal): each lane keeps the
 // SPLASH_DRAFT_CANDIDATES most likely draft tokens of every proposal
@@ -161,6 +175,20 @@ public:
   // numbered in preorder, and the step's rows past them of no lane.
   static void addVerifyRows(metal::CommandGraph &graph, const DraftSelectorBuffers &buffers, const StepRows &step,
                             float floor = 0.0F);
+  // One step of a chain drawn from a head's logits (draft_chain_draw), Hy4-flash's sampled MTP chain's alone:
+  // `logits` holds a row of `vocabulary` fp32 logits for each of `rows`, the
+  // step's proposals after each lane's tree row `position`. A sampled row
+  // draws its token from its candidates' probabilities under its policy and
+  // writes it to `tokens` (uint32 [rows], which hold the step's greedy tokens
+  // and keep them for the other rows), with the candidates, their
+  // probabilities and the draw in `buffers` (candidates, treeNext and
+  // treeDraws, by the row's lane), which the lane's sampled verify row at
+  // that tree row tests; partialIds and partialValues hold each row's shards'
+  // best (SPLASH_CHAIN_DRAW_SHARDS x SPLASH_DRAFT_CANDIDATES a row) between
+  // its two dispatches. Encodes nothing where no row samples.
+  static void addChainDraw(metal::CommandGraph &graph, uint32_t vocabulary, metal::MetalBuffer logits,
+                           metal::MetalBuffer tokens, const DraftSelectorBuffers &buffers, uint32_t position,
+                           std::span<const ChainDrawRow> rows);
 
 private:
   uint32_t vocabulary_ = 0;
