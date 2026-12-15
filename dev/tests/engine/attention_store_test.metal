@@ -54,7 +54,20 @@ TEST_STAGED_KV_STORE(test_staged_kv_store_bf16, 4, 256, bfloat, false)
 TEST_STAGED_KV_STORE(test_staged_kv_store_bf16_kv2_g8, 2, 256, bfloat, false)
 TEST_STAGED_KV_STORE(test_staged_kv_store_q8_kv4_d128, 4, 128, int8_t, false)
 TEST_STAGED_KV_STORE(test_staged_kv_store_bf16_kv4_d128, 4, 128, bfloat, false)
+TEST_STAGED_KV_STORE(test_staged_kv_store_q8_kv2_d128, 2, 128, int8_t, false)
+TEST_STAGED_KV_STORE(test_staged_kv_store_bf16_kv2_d128, 2, 128, bfloat, false)
 TEST_STAGED_KV_STORE(test_staged_kv_store_q8_kv2_vt, 2, 256, int8_t, true)
 TEST_STAGED_KV_STORE(test_staged_kv_store_bf16_kv2_vt, 2, 256, bfloat, true)
 TEST_STAGED_KV_STORE(test_staged_kv_store_nvfp4_kv2_vt, 2, 256, SplashKvNvfp4, true)
+// The rotated formats', of every layout above.
+#define TEST_STAGED_ROTATED_KV_STORES(Format, CacheElement)                                                     \
+  TEST_STAGED_KV_STORE(test_staged_kv_store_##Format, 4, 256, CacheElement, false)                              \
+  TEST_STAGED_KV_STORE(test_staged_kv_store_##Format##_kv2_g8, 2, 256, CacheElement, false)                     \
+  TEST_STAGED_KV_STORE(test_staged_kv_store_##Format##_kv4_d128, 4, 128, CacheElement, false)                   \
+  TEST_STAGED_KV_STORE(test_staged_kv_store_##Format##_kv2_d128, 2, 128, CacheElement, false)                   \
+  TEST_STAGED_KV_STORE(test_staged_kv_store_##Format##_kv2_vt, 2, 256, CacheElement, true)
+TEST_STAGED_ROTATED_KV_STORES(r8, SplashKvR8)
+TEST_STAGED_ROTATED_KV_STORES(r4, SplashKvR4)
+TEST_STAGED_ROTATED_KV_STORES(rk8v4, SplashKvRK8V4)
+#undef TEST_STAGED_ROTATED_KV_STORES
 #undef TEST_STAGED_KV_STORE

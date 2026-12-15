@@ -34,7 +34,9 @@ uint64_t pitchFor(uint64_t base, uint64_t record, uint32_t records) noexcept {
 // Whether `layer` holds the layout's tensors of one page.
 bool holdsLayer(const Layout &layout, const SlotFormat::LayerSpans &layer) noexcept {
   for (uint32_t tensor = SPLASH_KV_KEYS; tensor <= SPLASH_KV_VALUE_SCALES; ++tensor)
-    if (layer[tensor].size() != (tensor % 2 ? layout.scaleBytesPerLayerPage() : layout.dataBytesPerLayerPage()))
+    if (layer[tensor].size() != splash_kv_page_bytes(static_cast<uint32_t>(layout.dataBytesPerLayerPage()),
+                                                     static_cast<uint32_t>(layout.valueBytesPerLayerPage()),
+                                                     static_cast<uint32_t>(layout.scaleBytesPerLayerPage()), tensor))
       return false;
   return true;
 }
@@ -42,14 +44,23 @@ bool holdsLayer(const Layout &layout, const SlotFormat::LayerSpans &layer) noexc
 // Visits block `place`'s pieces of a page's layer in record order. Each
 // tensor's slab holds every head's tokens of the page in turn ([head][token]
 // [...], values token-major as a spillable layout's are), so a head's block
-// is one run of 1/(heads x blocks) of the slab.
+// is one run of 1/(heads x blocks) of the slab; a 4-bit tensor's head
+// holds its parts one after another, each [token][...] (Layout::tokenParts),
+// so its block is a run of each.
 template <class Visit>
 void visitRecord(const Layout &layout, const SlotFormat::LayerSpans &layer, uint32_t place, Visit visit) {
-  for (const std::span<std::byte> slab : layer) {
+  for (uint32_t tensor = SPLASH_KV_KEYS; tensor <= SPLASH_KV_VALUE_SCALES; ++tensor) {
+    const std::span<std::byte> slab = layer[tensor];
     if (slab.empty()) continue;
-    const uint64_t run = slab.size() / (uint64_t{layout.kvHeads} * SlotFormat::kBlocksPerPage);
-    for (uint32_t head = 0; head < layout.kvHeads; ++head)
-      visit(slab.subspan((uint64_t{head} * SlotFormat::kBlocksPerPage + place) * run, run));
+    const uint64_t head = slab.size() / layout.kvHeads;
+    const std::array<uint64_t, 2> parts =
+        tensor % 2 ? std::array<uint64_t, 2>{head / kPageTokens, 0} : layout.tokenParts(tensor == SPLASH_KV_VALUES);
+    for (uint32_t index = 0; index < layout.kvHeads; ++index)
+      for (uint64_t offset = index * head; const uint64_t part : parts) {
+        const uint64_t run = part * kPageTokens / SlotFormat::kBlocksPerPage;
+        if (run) visit(slab.subspan(offset + place * run, run));
+        offset += part * kPageTokens;
+      }
   }
 }
 

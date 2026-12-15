@@ -1,36 +1,124 @@
 # kernel_selection_test.cc: FNV-1a-64 of each group's plan lines
 10,10 attention-prefill Flint ca495b8a1ac122ff
+10,10 attention-prefill Flint-rot-k8v4 7bd074d343331cb0
+10,10 attention-prefill Flint-rot4 2347c29b9fc5c33a
+10,10 attention-prefill Flint-rot8 7a24d579eb05a422
 10,10 attention-prefill Inkling-2-Mini 4d6989750038aec7
+10,10 attention-prefill Muse Glimmer 75dc533d84982523
+10,10 attention-prefill Muse Glimmer-rot-k8v4 b83653643006497d
+10,10 attention-prefill Muse Glimmer-rot4 b018c06614889835
+10,10 attention-prefill Muse Glimmer-rot8 10e3dff5ea1f5415
 10,10 attention-prefill Qwen3.5-122B-A10B afd8650d75b6daf5
+10,10 attention-prefill Qwen3.5-122B-A10B-rot-k8v4 1cfbe086a80a901c
+10,10 attention-prefill Qwen3.5-122B-A10B-rot4 13c61d4ec39fe2c4
+10,10 attention-prefill Qwen3.5-122B-A10B-rot8 b2427b2716b07a5c
 10,10 attention-prefill Qwen3.6-35B-A3B 2862b9f69accecbf
+10,10 attention-prefill Qwen3.6-35B-A3B-rot-k8v4 f8512254df28021a
+10,10 attention-prefill Qwen3.6-35B-A3B-rot4 6f953a9f2d444862
+10,10 attention-prefill Qwen3.6-35B-A3B-rot8 9ff2d0773fbe79ea
 10,10 attention-prefill Qwen3.8-27B 3f1b4558a33a7a59
+10,10 attention-prefill Qwen3.8-27B-rot-k8v4 7d6e97d7322c151b
+10,10 attention-prefill Qwen3.8-27B-rot4 7a95cd07b2fd7ecd
+10,10 attention-prefill Qwen3.8-27B-rot8 8259899f058d064d
 10,10 attention-prefill Qwen3.8-Flash-Next 7ce630e5f799df45
+10,10 attention-prefill Qwen3.8-Flash-Next-rot-k8v4 ee07de84fddbd8ff
+10,10 attention-prefill Qwen3.8-Flash-Next-rot4 f8f050e7431b9695
+10,10 attention-prefill Qwen3.8-Flash-Next-rot8 c9f04fa4d16d1f2d
 10,10 attention-prefill Qwen4-35B-A3B ab99786b76f3eea9
 10,10 attention-prefill Qwen4-35B-A3B-nvfp4 1c69110e681ccf94
+10,10 attention-prefill Qwen4-35B-A3B-rot-k8v4 035faa2f7bdba06c
+10,10 attention-prefill Qwen4-35B-A3B-rot4 b6be5037621c8f8a
+10,10 attention-prefill Qwen4-35B-A3B-rot8 f565e4ac62e2ebba
 10,10 attention-verify Flint bee1d33d4ead2e19
+10,10 attention-verify Flint-rot-k8v4 45a5e2a4f314a296
+10,10 attention-verify Flint-rot4 5a6f0a4c71dc2d9a
+10,10 attention-verify Flint-rot8 4127b504aeca339a
 10,10 attention-verify Inkling-2-Mini f9735be4078527cf
+10,10 attention-verify Muse Glimmer 0f7ea14112472313
+10,10 attention-verify Muse Glimmer-rot-k8v4 abc537a4c49979c5
+10,10 attention-verify Muse Glimmer-rot4 60e66ed99c57fa5f
+10,10 attention-verify Muse Glimmer-rot8 062c1d9c0a0387b7
 10,10 attention-verify Qwen3.5-122B-A10B c21cc0fbe167e64b
+10,10 attention-verify Qwen3.5-122B-A10B-rot-k8v4 b07abf1d72faf227
+10,10 attention-verify Qwen3.5-122B-A10B-rot4 8e1f313dfc64f8fb
+10,10 attention-verify Qwen3.5-122B-A10B-rot8 84d74d6fa4e665fb
 10,10 attention-verify Qwen3.6-35B-A3B 8dd7c776ebe7605b
+10,10 attention-verify Qwen3.6-35B-A3B-rot-k8v4 f811aa6489411211
+10,10 attention-verify Qwen3.6-35B-A3B-rot4 dafdf7a13a0cdc61
+10,10 attention-verify Qwen3.6-35B-A3B-rot8 581c265332c0aa81
 10,10 attention-verify Qwen3.8-27B 67783780289e815f
+10,10 attention-verify Qwen3.8-27B-rot-k8v4 5bc918fff8a89357
+10,10 attention-verify Qwen3.8-27B-rot4 7b46b360ea56ec1d
+10,10 attention-verify Qwen3.8-27B-rot8 de8d25c3a3bb6e0d
 10,10 attention-verify Qwen3.8-Flash-Next c40ada61ec096241
+10,10 attention-verify Qwen3.8-Flash-Next-rot-k8v4 079f148349caabc8
+10,10 attention-verify Qwen3.8-Flash-Next-rot4 6ba03a2a6c7026b2
+10,10 attention-verify Qwen3.8-Flash-Next-rot8 72b064e7f44d39d2
 10,10 attention-verify Qwen4-35B-A3B b5134ea04e18b075
 10,10 attention-verify Qwen4-35B-A3B-nvfp4 812b7d5e0445bd4f
+10,10 attention-verify Qwen4-35B-A3B-rot-k8v4 7fcd5c03921a5d0f
+10,10 attention-verify Qwen4-35B-A3B-rot4 3414e0fd72ed2357
+10,10 attention-verify Qwen4-35B-A3B-rot8 26d01b3700856357
 10,10 attention-verify-wide Flint 5393d267b36f1795
+10,10 attention-verify-wide Flint-rot-k8v4 06f136addd30da44
+10,10 attention-verify-wide Flint-rot4 11f2be9b5fc5ed00
+10,10 attention-verify-wide Flint-rot8 46d7f1229b3c5ad8
 10,10 attention-verify-wide Inkling-2-Mini b28392a99e626229
+10,10 attention-verify-wide Muse Glimmer a7f23007126fb37d
+10,10 attention-verify-wide Muse Glimmer-rot-k8v4 2fac504298456af1
+10,10 attention-verify-wide Muse Glimmer-rot4 2183adb6e1c00465
+10,10 attention-verify-wide Muse Glimmer-rot8 becd0a9e5b9cae8d
 10,10 attention-verify-wide Qwen3.5-122B-A10B 064cef08099f3fd5
+10,10 attention-verify-wide Qwen3.5-122B-A10B-rot-k8v4 734f6c052a5317fe
+10,10 attention-verify-wide Qwen3.5-122B-A10B-rot4 fbb6b12b6133482e
+10,10 attention-verify-wide Qwen3.5-122B-A10B-rot8 697af0ef5cd2837e
 10,10 attention-verify-wide Qwen3.6-35B-A3B 78e6767c5ba6fb5d
+10,10 attention-verify-wide Qwen3.6-35B-A3B-rot-k8v4 c96811ea4d74c705
+10,10 attention-verify-wide Qwen3.6-35B-A3B-rot4 16710f28d39db339
+10,10 attention-verify-wide Qwen3.6-35B-A3B-rot8 5b267f1ddccbe1d9
 10,10 attention-verify-wide Qwen3.8-27B 0d1138e68d45b595
+10,10 attention-verify-wide Qwen3.8-27B-rot-k8v4 7d9f99646c0b3368
+10,10 attention-verify-wide Qwen3.8-27B-rot4 cce43c2de86c1bc2
+10,10 attention-verify-wide Qwen3.8-27B-rot8 19313f7bc2f1878a
 10,10 attention-verify-wide Qwen3.8-Flash-Next 1816232e55553687
+10,10 attention-verify-wide Qwen3.8-Flash-Next-rot-k8v4 877e5ceab6539310
+10,10 attention-verify-wide Qwen3.8-Flash-Next-rot4 d1211e099bc6204e
+10,10 attention-verify-wide Qwen3.8-Flash-Next-rot8 0ac5a0df259f9796
 10,10 attention-verify-wide Qwen4-35B-A3B ad4a67062954b139
 10,10 attention-verify-wide Qwen4-35B-A3B-nvfp4 dc69237ce885e0ed
+10,10 attention-verify-wide Qwen4-35B-A3B-rot-k8v4 05453a35cf20473d
+10,10 attention-verify-wide Qwen4-35B-A3B-rot4 d53d571e2a8f62f5
+10,10 attention-verify-wide Qwen4-35B-A3B-rot8 eb01417a71b27e55
 10,10 attention-workspace Flint 647741642204c52d
+10,10 attention-workspace Flint-rot-k8v4 e1337adb937ea7c7
+10,10 attention-workspace Flint-rot4 312954abc7b37167
+10,10 attention-workspace Flint-rot8 0ea28a3e7f230ef7
 10,10 attention-workspace Inkling-2-Mini 30da2f0b4bba8225
+10,10 attention-workspace Muse Glimmer 647741642204c52d
+10,10 attention-workspace Muse Glimmer-rot-k8v4 e1337adb937ea7c7
+10,10 attention-workspace Muse Glimmer-rot4 312954abc7b37167
+10,10 attention-workspace Muse Glimmer-rot8 0ea28a3e7f230ef7
 10,10 attention-workspace Qwen3.5-122B-A10B 7abd50f3c1de6071
+10,10 attention-workspace Qwen3.5-122B-A10B-rot-k8v4 2b2b26cfa3dd5adc
+10,10 attention-workspace Qwen3.5-122B-A10B-rot4 087310db724857dc
+10,10 attention-workspace Qwen3.5-122B-A10B-rot8 215c52e681ff998c
 10,10 attention-workspace Qwen3.6-35B-A3B 0a04a4ae1d819fbd
+10,10 attention-workspace Qwen3.6-35B-A3B-rot-k8v4 2b42c5a263a22778
+10,10 attention-workspace Qwen3.6-35B-A3B-rot4 6c1afe9076712904
+10,10 attention-workspace Qwen3.6-35B-A3B-rot8 be284fecd47f17b4
 10,10 attention-workspace Qwen3.8-27B 834354cd338a8401
+10,10 attention-workspace Qwen3.8-27B-rot-k8v4 54fc9b66086ed148
+10,10 attention-workspace Qwen3.8-27B-rot4 ed378ba39c11457c
+10,10 attention-workspace Qwen3.8-27B-rot8 702512cc53b1d164
 10,10 attention-workspace Qwen3.8-Flash-Next 834354cd338a8401
+10,10 attention-workspace Qwen3.8-Flash-Next-rot-k8v4 54fc9b66086ed148
+10,10 attention-workspace Qwen3.8-Flash-Next-rot4 ed378ba39c11457c
+10,10 attention-workspace Qwen3.8-Flash-Next-rot8 702512cc53b1d164
 10,10 attention-workspace Qwen4-35B-A3B 0a04a4ae1d819fbd
 10,10 attention-workspace Qwen4-35B-A3B-nvfp4 c2ae96942eb9d8ac
+10,10 attention-workspace Qwen4-35B-A3B-rot-k8v4 2b42c5a263a22778
+10,10 attention-workspace Qwen4-35B-A3B-rot4 6c1afe9076712904
+10,10 attention-workspace Qwen4-35B-A3B-rot8 be284fecd47f17b4
 10,10 dense-projection bf16 b6b2e637dbc7c607
 10,10 dense-projection q80 49c5828f2d7976e1
 10,10 float-tile af4g64 a5de18a15d7a95db
@@ -86,6 +174,12 @@
 10,10 projection-decode Inkling-2-Mini-attention-input-fused 58deca696d6b4f52
 10,10 projection-decode Inkling-2-Mini-attention-output 9220176a166a0ee2
 10,10 projection-decode Inkling-2-Mini-head de4367e26574aa00
+10,10 projection-decode Muse Glimmer-attention-input 155a91194becdaf0
+10,10 projection-decode Muse Glimmer-attention-input-fused 155a91194becdaf0
+10,10 projection-decode Muse Glimmer-attention-output f42722fbf1f9e1f2
+10,10 projection-decode Muse Glimmer-ffn-down f42722fbf1f9e1f2
+10,10 projection-decode Muse Glimmer-ffn-gate-up 895eecc65d469c9a
+10,10 projection-decode Muse Glimmer-head a4185c7d85a6b1c2
 10,10 projection-decode Qwen3.5-122B-A10B-attention-input 36e78f48fa5ff19e
 10,10 projection-decode Qwen3.5-122B-A10B-attention-input-fused 36e78f48fa5ff19e
 10,10 projection-decode Qwen3.5-122B-A10B-gdn-input 0e3bb9573df1d642
@@ -135,6 +229,7 @@
 10,10 projection-decode-int8 Flint-shared-down 93889f0655086aa9
 10,10 projection-decode-int8 Flint-shared-gate-up 092b05827bf8e351
 10,10 projection-decode-int8 Inkling-2-Mini-attention-output 202f518ed5a3ea3c
+10,10 projection-decode-int8 Muse Glimmer-attention-output 7f0b8a3e04b14b3f
 10,10 projection-decode-int8 Qwen3.5-122B-A10B-attention-input 9aad6fe7c393d67f
 10,10 projection-decode-int8 Qwen3.5-122B-A10B-attention-input-fused 9aad6fe7c393d67f
 10,10 projection-decode-int8 Qwen3.5-122B-A10B-gdn-input f0084c0fe13e67eb
@@ -178,6 +273,12 @@
 10,10 projection-decode-step Inkling-2-Mini-attention-input-fused 172cb2fb36cc938b
 10,10 projection-decode-step Inkling-2-Mini-attention-output 01118f2d6b97ae6b
 10,10 projection-decode-step Inkling-2-Mini-head 510a114992693b05
+10,10 projection-decode-step Muse Glimmer-attention-input ad178cccdb69a463
+10,10 projection-decode-step Muse Glimmer-attention-input-fused ad178cccdb69a463
+10,10 projection-decode-step Muse Glimmer-attention-output e7ba8cfd9c6aeaad
+10,10 projection-decode-step Muse Glimmer-ffn-down e7ba8cfd9c6aeaad
+10,10 projection-decode-step Muse Glimmer-ffn-gate-up 9958096e4a66d727
+10,10 projection-decode-step Muse Glimmer-head df59315e28bac669
 10,10 projection-decode-step Qwen3.5-122B-A10B-attention-input 000aabb9cd689ea7
 10,10 projection-decode-step Qwen3.5-122B-A10B-attention-input-fused 000aabb9cd689ea7
 10,10 projection-decode-step Qwen3.5-122B-A10B-gdn-input b84f45b697a22011
@@ -233,6 +334,12 @@
 10,10 projection-matrix Inkling-2-Mini-attention-input-fused e13e3d0420b9455a
 10,10 projection-matrix Inkling-2-Mini-attention-output a854a282db079d50
 10,10 projection-matrix Inkling-2-Mini-head ca5e5e2d72b6557c
+10,10 projection-matrix Muse Glimmer-attention-input 108e36d033d5de0b
+10,10 projection-matrix Muse Glimmer-attention-input-fused 108e36d033d5de0b
+10,10 projection-matrix Muse Glimmer-attention-output 2aa2982813de8825
+10,10 projection-matrix Muse Glimmer-ffn-down 2aa2982813de8825
+10,10 projection-matrix Muse Glimmer-ffn-gate-up 9721f1380fec6d60
+10,10 projection-matrix Muse Glimmer-head 33b55762b2531b8f
 10,10 projection-matrix Qwen3.5-122B-A10B-attention-input d6e36da96a0e024d
 10,10 projection-matrix Qwen3.5-122B-A10B-attention-input-fused d6e36da96a0e024d
 10,10 projection-matrix Qwen3.5-122B-A10B-gdn-input b775fa193ace4581
@@ -286,6 +393,12 @@
 10,10 projection-prefill Inkling-2-Mini-attention-input-fused b9666271759e874e
 10,10 projection-prefill Inkling-2-Mini-attention-output 7788f952e37849ac
 10,10 projection-prefill Inkling-2-Mini-head c7fa08c0fa6df5a2
+10,10 projection-prefill Muse Glimmer-attention-input 3eab3aa2184fb3d7
+10,10 projection-prefill Muse Glimmer-attention-input-fused 3eab3aa2184fb3d7
+10,10 projection-prefill Muse Glimmer-attention-output bdfc50316b65bb2d
+10,10 projection-prefill Muse Glimmer-ffn-down 0d5c6be561f678a9
+10,10 projection-prefill Muse Glimmer-ffn-gate-up 16ebc685e9f126e2
+10,10 projection-prefill Muse Glimmer-head bf6c78d4e6536e09
 10,10 projection-prefill Qwen3.5-122B-A10B-attention-input 8dbbcfb69238e025
 10,10 projection-prefill Qwen3.5-122B-A10B-attention-input-fused 8dbbcfb69238e025
 10,10 projection-prefill Qwen3.5-122B-A10B-gdn-input 14f01941901fc12b
@@ -339,6 +452,12 @@
 10,10 projection-shape Inkling-2-Mini-attention-input-fused b3cd26e5585d72c3
 10,10 projection-shape Inkling-2-Mini-attention-output 70ae3df7fb6647d5
 10,10 projection-shape Inkling-2-Mini-head 3c843a1a4c710fdd
+10,10 projection-shape Muse Glimmer-attention-input c44e68e1cbd9cc7a
+10,10 projection-shape Muse Glimmer-attention-input-fused c44e68e1cbd9cc7a
+10,10 projection-shape Muse Glimmer-attention-output fae8e3c51ce1708c
+10,10 projection-shape Muse Glimmer-ffn-down 61135cccda174c28
+10,10 projection-shape Muse Glimmer-ffn-gate-up d4580e354cf404f6
+10,10 projection-shape Muse Glimmer-head 2b249aa5e0c69a4e
 10,10 projection-shape Qwen3.5-122B-A10B-attention-input df9f1081a7845100
 10,10 projection-shape Qwen3.5-122B-A10B-attention-input-fused df9f1081a7845100
 10,10 projection-shape Qwen3.5-122B-A10B-gdn-input 0165a84d0e517e6e
@@ -371,37 +490,125 @@
 10,10 projection-shape narrow-1024x5120 9a1833b082086432
 10,10 projection-shape narrow-512x5120 3229071368ff0b8c
 10,16 attention-prefill Flint ca495b8a1ac122ff
+10,16 attention-prefill Flint-rot-k8v4 7bd074d343331cb0
+10,16 attention-prefill Flint-rot4 2347c29b9fc5c33a
+10,16 attention-prefill Flint-rot8 7a24d579eb05a422
 10,16 attention-prefill Inkling-2-Mini 4d6989750038aec7
+10,16 attention-prefill Muse Glimmer 75dc533d84982523
+10,16 attention-prefill Muse Glimmer-rot-k8v4 b83653643006497d
+10,16 attention-prefill Muse Glimmer-rot4 b018c06614889835
+10,16 attention-prefill Muse Glimmer-rot8 10e3dff5ea1f5415
 10,16 attention-prefill Qwen3.5-122B-A10B afd8650d75b6daf5
+10,16 attention-prefill Qwen3.5-122B-A10B-rot-k8v4 1cfbe086a80a901c
+10,16 attention-prefill Qwen3.5-122B-A10B-rot4 13c61d4ec39fe2c4
+10,16 attention-prefill Qwen3.5-122B-A10B-rot8 b2427b2716b07a5c
 10,16 attention-prefill Qwen3.6-35B-A3B 2862b9f69accecbf
+10,16 attention-prefill Qwen3.6-35B-A3B-rot-k8v4 f8512254df28021a
+10,16 attention-prefill Qwen3.6-35B-A3B-rot4 6f953a9f2d444862
+10,16 attention-prefill Qwen3.6-35B-A3B-rot8 9ff2d0773fbe79ea
 10,16 attention-prefill Qwen3.8-27B 3f1b4558a33a7a59
+10,16 attention-prefill Qwen3.8-27B-rot-k8v4 7d6e97d7322c151b
+10,16 attention-prefill Qwen3.8-27B-rot4 7a95cd07b2fd7ecd
+10,16 attention-prefill Qwen3.8-27B-rot8 8259899f058d064d
 10,16 attention-prefill Qwen3.8-Flash-Next 1561356231716d4f
+10,16 attention-prefill Qwen3.8-Flash-Next-rot-k8v4 b35c1019c6313044
+10,16 attention-prefill Qwen3.8-Flash-Next-rot4 c6989d57e490b6da
+10,16 attention-prefill Qwen3.8-Flash-Next-rot8 4ed57d56d2bd7c72
 10,16 attention-prefill Qwen4-35B-A3B 642f9d9cf4165915
 10,16 attention-prefill Qwen4-35B-A3B-nvfp4 319c41116a15f7d3
+10,16 attention-prefill Qwen4-35B-A3B-rot-k8v4 b0ea21b869a1d4bf
+10,16 attention-prefill Qwen4-35B-A3B-rot4 9d5b270df1f66565
+10,16 attention-prefill Qwen4-35B-A3B-rot8 6c6767b261708ae5
 10,16 attention-verify Flint bee1d33d4ead2e19
+10,16 attention-verify Flint-rot-k8v4 45a5e2a4f314a296
+10,16 attention-verify Flint-rot4 5a6f0a4c71dc2d9a
+10,16 attention-verify Flint-rot8 4127b504aeca339a
 10,16 attention-verify Inkling-2-Mini 8f4b621a120b6ea4
+10,16 attention-verify Muse Glimmer 0f7ea14112472313
+10,16 attention-verify Muse Glimmer-rot-k8v4 abc537a4c49979c5
+10,16 attention-verify Muse Glimmer-rot4 60e66ed99c57fa5f
+10,16 attention-verify Muse Glimmer-rot8 062c1d9c0a0387b7
 10,16 attention-verify Qwen3.5-122B-A10B c21cc0fbe167e64b
+10,16 attention-verify Qwen3.5-122B-A10B-rot-k8v4 b07abf1d72faf227
+10,16 attention-verify Qwen3.5-122B-A10B-rot4 8e1f313dfc64f8fb
+10,16 attention-verify Qwen3.5-122B-A10B-rot8 84d74d6fa4e665fb
 10,16 attention-verify Qwen3.6-35B-A3B 8dd7c776ebe7605b
+10,16 attention-verify Qwen3.6-35B-A3B-rot-k8v4 f811aa6489411211
+10,16 attention-verify Qwen3.6-35B-A3B-rot4 dafdf7a13a0cdc61
+10,16 attention-verify Qwen3.6-35B-A3B-rot8 581c265332c0aa81
 10,16 attention-verify Qwen3.8-27B 67783780289e815f
+10,16 attention-verify Qwen3.8-27B-rot-k8v4 5bc918fff8a89357
+10,16 attention-verify Qwen3.8-27B-rot4 7b46b360ea56ec1d
+10,16 attention-verify Qwen3.8-27B-rot8 de8d25c3a3bb6e0d
 10,16 attention-verify Qwen3.8-Flash-Next 53293c1d3857f5d9
+10,16 attention-verify Qwen3.8-Flash-Next-rot-k8v4 603758b14237e7ff
+10,16 attention-verify Qwen3.8-Flash-Next-rot4 251a19b510da7c69
+10,16 attention-verify Qwen3.8-Flash-Next-rot8 333aaf631ba52b21
 10,16 attention-verify Qwen4-35B-A3B 947b5dfc6b53dcb7
 10,16 attention-verify Qwen4-35B-A3B-nvfp4 a0046db06f6f3c7a
+10,16 attention-verify Qwen4-35B-A3B-rot-k8v4 00072e878387e0a4
+10,16 attention-verify Qwen4-35B-A3B-rot4 74b4f40b5cdd878c
+10,16 attention-verify Qwen4-35B-A3B-rot8 c4cc7cc387cee1bc
 10,16 attention-verify-wide Flint 5393d267b36f1795
+10,16 attention-verify-wide Flint-rot-k8v4 06f136addd30da44
+10,16 attention-verify-wide Flint-rot4 11f2be9b5fc5ed00
+10,16 attention-verify-wide Flint-rot8 46d7f1229b3c5ad8
 10,16 attention-verify-wide Inkling-2-Mini 32a311e539384819
+10,16 attention-verify-wide Muse Glimmer a7f23007126fb37d
+10,16 attention-verify-wide Muse Glimmer-rot-k8v4 2fac504298456af1
+10,16 attention-verify-wide Muse Glimmer-rot4 2183adb6e1c00465
+10,16 attention-verify-wide Muse Glimmer-rot8 becd0a9e5b9cae8d
 10,16 attention-verify-wide Qwen3.5-122B-A10B 064cef08099f3fd5
+10,16 attention-verify-wide Qwen3.5-122B-A10B-rot-k8v4 734f6c052a5317fe
+10,16 attention-verify-wide Qwen3.5-122B-A10B-rot4 fbb6b12b6133482e
+10,16 attention-verify-wide Qwen3.5-122B-A10B-rot8 697af0ef5cd2837e
 10,16 attention-verify-wide Qwen3.6-35B-A3B 78e6767c5ba6fb5d
+10,16 attention-verify-wide Qwen3.6-35B-A3B-rot-k8v4 c96811ea4d74c705
+10,16 attention-verify-wide Qwen3.6-35B-A3B-rot4 16710f28d39db339
+10,16 attention-verify-wide Qwen3.6-35B-A3B-rot8 5b267f1ddccbe1d9
 10,16 attention-verify-wide Qwen3.8-27B 0d1138e68d45b595
+10,16 attention-verify-wide Qwen3.8-27B-rot-k8v4 7d9f99646c0b3368
+10,16 attention-verify-wide Qwen3.8-27B-rot4 cce43c2de86c1bc2
+10,16 attention-verify-wide Qwen3.8-27B-rot8 19313f7bc2f1878a
 10,16 attention-verify-wide Qwen3.8-Flash-Next b15f6f4ca1613f19
+10,16 attention-verify-wide Qwen3.8-Flash-Next-rot-k8v4 4148109f2dea210f
+10,16 attention-verify-wide Qwen3.8-Flash-Next-rot4 10317645021a1c9d
+10,16 attention-verify-wide Qwen3.8-Flash-Next-rot8 5be8fa6aa613c1b5
 10,16 attention-verify-wide Qwen4-35B-A3B 4fd766c50f51acdf
 10,16 attention-verify-wide Qwen4-35B-A3B-nvfp4 d02b71030a8cc77c
+10,16 attention-verify-wide Qwen4-35B-A3B-rot-k8v4 f27644220f20f1a6
+10,16 attention-verify-wide Qwen4-35B-A3B-rot4 72b886421e16c1ca
+10,16 attention-verify-wide Qwen4-35B-A3B-rot8 4579ff71c29c7fb2
 10,16 attention-workspace Flint 647741642204c52d
+10,16 attention-workspace Flint-rot-k8v4 e1337adb937ea7c7
+10,16 attention-workspace Flint-rot4 312954abc7b37167
+10,16 attention-workspace Flint-rot8 0ea28a3e7f230ef7
 10,16 attention-workspace Inkling-2-Mini 30da2f0b4bba8225
+10,16 attention-workspace Muse Glimmer 647741642204c52d
+10,16 attention-workspace Muse Glimmer-rot-k8v4 e1337adb937ea7c7
+10,16 attention-workspace Muse Glimmer-rot4 312954abc7b37167
+10,16 attention-workspace Muse Glimmer-rot8 0ea28a3e7f230ef7
 10,16 attention-workspace Qwen3.5-122B-A10B 7abd50f3c1de6071
+10,16 attention-workspace Qwen3.5-122B-A10B-rot-k8v4 2b2b26cfa3dd5adc
+10,16 attention-workspace Qwen3.5-122B-A10B-rot4 087310db724857dc
+10,16 attention-workspace Qwen3.5-122B-A10B-rot8 215c52e681ff998c
 10,16 attention-workspace Qwen3.6-35B-A3B 0a04a4ae1d819fbd
+10,16 attention-workspace Qwen3.6-35B-A3B-rot-k8v4 2b42c5a263a22778
+10,16 attention-workspace Qwen3.6-35B-A3B-rot4 6c1afe9076712904
+10,16 attention-workspace Qwen3.6-35B-A3B-rot8 be284fecd47f17b4
 10,16 attention-workspace Qwen3.8-27B 834354cd338a8401
+10,16 attention-workspace Qwen3.8-27B-rot-k8v4 54fc9b66086ed148
+10,16 attention-workspace Qwen3.8-27B-rot4 ed378ba39c11457c
+10,16 attention-workspace Qwen3.8-27B-rot8 702512cc53b1d164
 10,16 attention-workspace Qwen3.8-Flash-Next 834354cd338a8401
+10,16 attention-workspace Qwen3.8-Flash-Next-rot-k8v4 54fc9b66086ed148
+10,16 attention-workspace Qwen3.8-Flash-Next-rot4 ed378ba39c11457c
+10,16 attention-workspace Qwen3.8-Flash-Next-rot8 702512cc53b1d164
 10,16 attention-workspace Qwen4-35B-A3B 0a04a4ae1d819fbd
 10,16 attention-workspace Qwen4-35B-A3B-nvfp4 c2ae96942eb9d8ac
+10,16 attention-workspace Qwen4-35B-A3B-rot-k8v4 2b42c5a263a22778
+10,16 attention-workspace Qwen4-35B-A3B-rot4 6c1afe9076712904
+10,16 attention-workspace Qwen4-35B-A3B-rot8 be284fecd47f17b4
 10,16 dense-projection bf16 fc594ee8d9bffffa
 10,16 dense-projection q80 49c5828f2d7976e1
 10,16 float-tile af4g64 ca748d3bb859b519
@@ -457,6 +664,12 @@
 10,16 projection-decode Inkling-2-Mini-attention-input-fused 58deca696d6b4f52
 10,16 projection-decode Inkling-2-Mini-attention-output c554af1f2519dbae
 10,16 projection-decode Inkling-2-Mini-head de4367e26574aa00
+10,16 projection-decode Muse Glimmer-attention-input 155a91194becdaf0
+10,16 projection-decode Muse Glimmer-attention-input-fused 155a91194becdaf0
+10,16 projection-decode Muse Glimmer-attention-output f42722fbf1f9e1f2
+10,16 projection-decode Muse Glimmer-ffn-down f42722fbf1f9e1f2
+10,16 projection-decode Muse Glimmer-ffn-gate-up 895eecc65d469c9a
+10,16 projection-decode Muse Glimmer-head a4185c7d85a6b1c2
 10,16 projection-decode Qwen3.5-122B-A10B-attention-input 36e78f48fa5ff19e
 10,16 projection-decode Qwen3.5-122B-A10B-attention-input-fused 36e78f48fa5ff19e
 10,16 projection-decode Qwen3.5-122B-A10B-gdn-input 0e3bb9573df1d642
@@ -506,6 +719,7 @@
 10,16 projection-decode-int8 Flint-shared-down d96c063cde1a1d98
 10,16 projection-decode-int8 Flint-shared-gate-up 8f75c04ea39aa962
 10,16 projection-decode-int8 Inkling-2-Mini-attention-output 4df89dbd51e43fbd
+10,16 projection-decode-int8 Muse Glimmer-attention-output 575e9d22b3a1283b
 10,16 projection-decode-int8 Qwen3.5-122B-A10B-attention-input 8c2cd1c6c5d7e545
 10,16 projection-decode-int8 Qwen3.5-122B-A10B-attention-input-fused 8c2cd1c6c5d7e545
 10,16 projection-decode-int8 Qwen3.5-122B-A10B-gdn-input ec667d6945900c39
@@ -549,6 +763,12 @@
 10,16 projection-decode-step Inkling-2-Mini-attention-input-fused 172cb2fb36cc938b
 10,16 projection-decode-step Inkling-2-Mini-attention-output c38a72e5345444af
 10,16 projection-decode-step Inkling-2-Mini-head 510a114992693b05
+10,16 projection-decode-step Muse Glimmer-attention-input ad178cccdb69a463
+10,16 projection-decode-step Muse Glimmer-attention-input-fused ad178cccdb69a463
+10,16 projection-decode-step Muse Glimmer-attention-output e7ba8cfd9c6aeaad
+10,16 projection-decode-step Muse Glimmer-ffn-down e7ba8cfd9c6aeaad
+10,16 projection-decode-step Muse Glimmer-ffn-gate-up 9958096e4a66d727
+10,16 projection-decode-step Muse Glimmer-head df59315e28bac669
 10,16 projection-decode-step Qwen3.5-122B-A10B-attention-input 000aabb9cd689ea7
 10,16 projection-decode-step Qwen3.5-122B-A10B-attention-input-fused 000aabb9cd689ea7
 10,16 projection-decode-step Qwen3.5-122B-A10B-gdn-input b84f45b697a22011
@@ -604,6 +824,12 @@
 10,16 projection-matrix Inkling-2-Mini-attention-input-fused e13e3d0420b9455a
 10,16 projection-matrix Inkling-2-Mini-attention-output a854a282db079d50
 10,16 projection-matrix Inkling-2-Mini-head ca5e5e2d72b6557c
+10,16 projection-matrix Muse Glimmer-attention-input 108e36d033d5de0b
+10,16 projection-matrix Muse Glimmer-attention-input-fused 108e36d033d5de0b
+10,16 projection-matrix Muse Glimmer-attention-output 2aa2982813de8825
+10,16 projection-matrix Muse Glimmer-ffn-down 2aa2982813de8825
+10,16 projection-matrix Muse Glimmer-ffn-gate-up 9721f1380fec6d60
+10,16 projection-matrix Muse Glimmer-head 33b55762b2531b8f
 10,16 projection-matrix Qwen3.5-122B-A10B-attention-input d6e36da96a0e024d
 10,16 projection-matrix Qwen3.5-122B-A10B-attention-input-fused d6e36da96a0e024d
 10,16 projection-matrix Qwen3.5-122B-A10B-gdn-input b775fa193ace4581
@@ -657,6 +883,12 @@
 10,16 projection-prefill Inkling-2-Mini-attention-input-fused b9666271759e874e
 10,16 projection-prefill Inkling-2-Mini-attention-output 6a07d2f194da2114
 10,16 projection-prefill Inkling-2-Mini-head c7fa08c0fa6df5a2
+10,16 projection-prefill Muse Glimmer-attention-input 3eab3aa2184fb3d7
+10,16 projection-prefill Muse Glimmer-attention-input-fused 3eab3aa2184fb3d7
+10,16 projection-prefill Muse Glimmer-attention-output bdfc50316b65bb2d
+10,16 projection-prefill Muse Glimmer-ffn-down 0d5c6be561f678a9
+10,16 projection-prefill Muse Glimmer-ffn-gate-up 16ebc685e9f126e2
+10,16 projection-prefill Muse Glimmer-head bf6c78d4e6536e09
 10,16 projection-prefill Qwen3.5-122B-A10B-attention-input 8dbbcfb69238e025
 10,16 projection-prefill Qwen3.5-122B-A10B-attention-input-fused 8dbbcfb69238e025
 10,16 projection-prefill Qwen3.5-122B-A10B-gdn-input 14f01941901fc12b
@@ -710,6 +942,12 @@
 10,16 projection-shape Inkling-2-Mini-attention-input-fused d8a71a38c6c0872d
 10,16 projection-shape Inkling-2-Mini-attention-output a93ca4eb6beedd13
 10,16 projection-shape Inkling-2-Mini-head 3c843a1a4c710fdd
+10,16 projection-shape Muse Glimmer-attention-input e425536d04d098d4
+10,16 projection-shape Muse Glimmer-attention-input-fused e425536d04d098d4
+10,16 projection-shape Muse Glimmer-attention-output 8f5f853449d8ecaa
+10,16 projection-shape Muse Glimmer-ffn-down 67eb692ea2c103fb
+10,16 projection-shape Muse Glimmer-ffn-gate-up d46d4c1d6c60d0a0
+10,16 projection-shape Muse Glimmer-head 2b249aa5e0c69a4e
 10,16 projection-shape Qwen3.5-122B-A10B-attention-input b7fdb7e5098934e4
 10,16 projection-shape Qwen3.5-122B-A10B-attention-input-fused b7fdb7e5098934e4
 10,16 projection-shape Qwen3.5-122B-A10B-gdn-input ed35c10b1ec120c6
@@ -742,37 +980,125 @@
 10,16 projection-shape narrow-1024x5120 3616d5fb4786934c
 10,16 projection-shape narrow-512x5120 e140dfd680a2a29a
 10,20 attention-prefill Flint ca495b8a1ac122ff
+10,20 attention-prefill Flint-rot-k8v4 7bd074d343331cb0
+10,20 attention-prefill Flint-rot4 2347c29b9fc5c33a
+10,20 attention-prefill Flint-rot8 7a24d579eb05a422
 10,20 attention-prefill Inkling-2-Mini 4d6989750038aec7
+10,20 attention-prefill Muse Glimmer 75dc533d84982523
+10,20 attention-prefill Muse Glimmer-rot-k8v4 b83653643006497d
+10,20 attention-prefill Muse Glimmer-rot4 b018c06614889835
+10,20 attention-prefill Muse Glimmer-rot8 10e3dff5ea1f5415
 10,20 attention-prefill Qwen3.5-122B-A10B afd8650d75b6daf5
+10,20 attention-prefill Qwen3.5-122B-A10B-rot-k8v4 1cfbe086a80a901c
+10,20 attention-prefill Qwen3.5-122B-A10B-rot4 13c61d4ec39fe2c4
+10,20 attention-prefill Qwen3.5-122B-A10B-rot8 b2427b2716b07a5c
 10,20 attention-prefill Qwen3.6-35B-A3B 2862b9f69accecbf
+10,20 attention-prefill Qwen3.6-35B-A3B-rot-k8v4 f8512254df28021a
+10,20 attention-prefill Qwen3.6-35B-A3B-rot4 6f953a9f2d444862
+10,20 attention-prefill Qwen3.6-35B-A3B-rot8 9ff2d0773fbe79ea
 10,20 attention-prefill Qwen3.8-27B 3f1b4558a33a7a59
+10,20 attention-prefill Qwen3.8-27B-rot-k8v4 7d6e97d7322c151b
+10,20 attention-prefill Qwen3.8-27B-rot4 7a95cd07b2fd7ecd
+10,20 attention-prefill Qwen3.8-27B-rot8 8259899f058d064d
 10,20 attention-prefill Qwen3.8-Flash-Next 73754a0324972141
+10,20 attention-prefill Qwen3.8-Flash-Next-rot-k8v4 c035f9da782fd6d1
+10,20 attention-prefill Qwen3.8-Flash-Next-rot4 88cfea5a5358447f
+10,20 attention-prefill Qwen3.8-Flash-Next-rot8 094670ab5d09ca27
 10,20 attention-prefill Qwen4-35B-A3B aeddd9148141512d
 10,20 attention-prefill Qwen4-35B-A3B-nvfp4 15c1ad338d5fb415
+10,20 attention-prefill Qwen4-35B-A3B-rot-k8v4 246ea6b831939129
+10,20 attention-prefill Qwen4-35B-A3B-rot4 af8444c67112d417
+10,20 attention-prefill Qwen4-35B-A3B-rot8 ae6f541e082b3e4f
 10,20 attention-verify Flint bee1d33d4ead2e19
+10,20 attention-verify Flint-rot-k8v4 45a5e2a4f314a296
+10,20 attention-verify Flint-rot4 5a6f0a4c71dc2d9a
+10,20 attention-verify Flint-rot8 4127b504aeca339a
 10,20 attention-verify Inkling-2-Mini 8faa19f5de886702
+10,20 attention-verify Muse Glimmer 0f7ea14112472313
+10,20 attention-verify Muse Glimmer-rot-k8v4 abc537a4c49979c5
+10,20 attention-verify Muse Glimmer-rot4 60e66ed99c57fa5f
+10,20 attention-verify Muse Glimmer-rot8 062c1d9c0a0387b7
 10,20 attention-verify Qwen3.5-122B-A10B c21cc0fbe167e64b
+10,20 attention-verify Qwen3.5-122B-A10B-rot-k8v4 b07abf1d72faf227
+10,20 attention-verify Qwen3.5-122B-A10B-rot4 8e1f313dfc64f8fb
+10,20 attention-verify Qwen3.5-122B-A10B-rot8 84d74d6fa4e665fb
 10,20 attention-verify Qwen3.6-35B-A3B 8dd7c776ebe7605b
+10,20 attention-verify Qwen3.6-35B-A3B-rot-k8v4 f811aa6489411211
+10,20 attention-verify Qwen3.6-35B-A3B-rot4 dafdf7a13a0cdc61
+10,20 attention-verify Qwen3.6-35B-A3B-rot8 581c265332c0aa81
 10,20 attention-verify Qwen3.8-27B 67783780289e815f
+10,20 attention-verify Qwen3.8-27B-rot-k8v4 5bc918fff8a89357
+10,20 attention-verify Qwen3.8-27B-rot4 7b46b360ea56ec1d
+10,20 attention-verify Qwen3.8-27B-rot8 de8d25c3a3bb6e0d
 10,20 attention-verify Qwen3.8-Flash-Next fa940cb55a397dcb
+10,20 attention-verify Qwen3.8-Flash-Next-rot-k8v4 aff539587307a124
+10,20 attention-verify Qwen3.8-Flash-Next-rot4 4bd4d9c7c9be5d90
+10,20 attention-verify Qwen3.8-Flash-Next-rot8 129e77ec2744d7b8
 10,20 attention-verify Qwen4-35B-A3B 237a8659e2179e17
 10,20 attention-verify Qwen4-35B-A3B-nvfp4 5c1df7f46a4a815a
+10,20 attention-verify Qwen4-35B-A3B-rot-k8v4 0db4634ca8baa2dc
+10,20 attention-verify Qwen4-35B-A3B-rot4 a201e810ca39249c
+10,20 attention-verify Qwen4-35B-A3B-rot8 c4914d717022e6a4
 10,20 attention-verify-wide Flint 5393d267b36f1795
+10,20 attention-verify-wide Flint-rot-k8v4 06f136addd30da44
+10,20 attention-verify-wide Flint-rot4 11f2be9b5fc5ed00
+10,20 attention-verify-wide Flint-rot8 46d7f1229b3c5ad8
 10,20 attention-verify-wide Inkling-2-Mini 1b489641513fed49
+10,20 attention-verify-wide Muse Glimmer a7f23007126fb37d
+10,20 attention-verify-wide Muse Glimmer-rot-k8v4 2fac504298456af1
+10,20 attention-verify-wide Muse Glimmer-rot4 2183adb6e1c00465
+10,20 attention-verify-wide Muse Glimmer-rot8 becd0a9e5b9cae8d
 10,20 attention-verify-wide Qwen3.5-122B-A10B 064cef08099f3fd5
+10,20 attention-verify-wide Qwen3.5-122B-A10B-rot-k8v4 734f6c052a5317fe
+10,20 attention-verify-wide Qwen3.5-122B-A10B-rot4 fbb6b12b6133482e
+10,20 attention-verify-wide Qwen3.5-122B-A10B-rot8 697af0ef5cd2837e
 10,20 attention-verify-wide Qwen3.6-35B-A3B 78e6767c5ba6fb5d
+10,20 attention-verify-wide Qwen3.6-35B-A3B-rot-k8v4 c96811ea4d74c705
+10,20 attention-verify-wide Qwen3.6-35B-A3B-rot4 16710f28d39db339
+10,20 attention-verify-wide Qwen3.6-35B-A3B-rot8 5b267f1ddccbe1d9
 10,20 attention-verify-wide Qwen3.8-27B 0d1138e68d45b595
+10,20 attention-verify-wide Qwen3.8-27B-rot-k8v4 7d9f99646c0b3368
+10,20 attention-verify-wide Qwen3.8-27B-rot4 cce43c2de86c1bc2
+10,20 attention-verify-wide Qwen3.8-27B-rot8 19313f7bc2f1878a
 10,20 attention-verify-wide Qwen3.8-Flash-Next 9bd7a1402daf7385
+10,20 attention-verify-wide Qwen3.8-Flash-Next-rot-k8v4 9e5bf1ac7fa26702
+10,20 attention-verify-wide Qwen3.8-Flash-Next-rot4 1ff2ee401010e7be
+10,20 attention-verify-wide Qwen3.8-Flash-Next-rot8 5f6309e8b513ea46
 10,20 attention-verify-wide Qwen4-35B-A3B 47ba80963c208025
 10,20 attention-verify-wide Qwen4-35B-A3B-nvfp4 91fd78f669d9defa
+10,20 attention-verify-wide Qwen4-35B-A3B-rot-k8v4 c4f53ebe82373b46
+10,20 attention-verify-wide Qwen4-35B-A3B-rot4 e028096230e39fa0
+10,20 attention-verify-wide Qwen4-35B-A3B-rot8 84063470daba8070
 10,20 attention-workspace Flint 647741642204c52d
+10,20 attention-workspace Flint-rot-k8v4 e1337adb937ea7c7
+10,20 attention-workspace Flint-rot4 312954abc7b37167
+10,20 attention-workspace Flint-rot8 0ea28a3e7f230ef7
 10,20 attention-workspace Inkling-2-Mini 30da2f0b4bba8225
+10,20 attention-workspace Muse Glimmer 647741642204c52d
+10,20 attention-workspace Muse Glimmer-rot-k8v4 e1337adb937ea7c7
+10,20 attention-workspace Muse Glimmer-rot4 312954abc7b37167
+10,20 attention-workspace Muse Glimmer-rot8 0ea28a3e7f230ef7
 10,20 attention-workspace Qwen3.5-122B-A10B 7abd50f3c1de6071
+10,20 attention-workspace Qwen3.5-122B-A10B-rot-k8v4 2b2b26cfa3dd5adc
+10,20 attention-workspace Qwen3.5-122B-A10B-rot4 087310db724857dc
+10,20 attention-workspace Qwen3.5-122B-A10B-rot8 215c52e681ff998c
 10,20 attention-workspace Qwen3.6-35B-A3B 0a04a4ae1d819fbd
+10,20 attention-workspace Qwen3.6-35B-A3B-rot-k8v4 2b42c5a263a22778
+10,20 attention-workspace Qwen3.6-35B-A3B-rot4 6c1afe9076712904
+10,20 attention-workspace Qwen3.6-35B-A3B-rot8 be284fecd47f17b4
 10,20 attention-workspace Qwen3.8-27B 834354cd338a8401
+10,20 attention-workspace Qwen3.8-27B-rot-k8v4 54fc9b66086ed148
+10,20 attention-workspace Qwen3.8-27B-rot4 ed378ba39c11457c
+10,20 attention-workspace Qwen3.8-27B-rot8 702512cc53b1d164
 10,20 attention-workspace Qwen3.8-Flash-Next 834354cd338a8401
+10,20 attention-workspace Qwen3.8-Flash-Next-rot-k8v4 54fc9b66086ed148
+10,20 attention-workspace Qwen3.8-Flash-Next-rot4 ed378ba39c11457c
+10,20 attention-workspace Qwen3.8-Flash-Next-rot8 702512cc53b1d164
 10,20 attention-workspace Qwen4-35B-A3B 0a04a4ae1d819fbd
 10,20 attention-workspace Qwen4-35B-A3B-nvfp4 c2ae96942eb9d8ac
+10,20 attention-workspace Qwen4-35B-A3B-rot-k8v4 2b42c5a263a22778
+10,20 attention-workspace Qwen4-35B-A3B-rot4 6c1afe9076712904
+10,20 attention-workspace Qwen4-35B-A3B-rot8 be284fecd47f17b4
 10,20 dense-projection bf16 b6e5630c482d6eba
 10,20 dense-projection q80 49c5828f2d7976e1
 10,20 float-tile af4g64 76847f4d7a6445d9
@@ -828,6 +1154,12 @@
 10,20 projection-decode Inkling-2-Mini-attention-input-fused 58deca696d6b4f52
 10,20 projection-decode Inkling-2-Mini-attention-output 884133e9aeb5fee2
 10,20 projection-decode Inkling-2-Mini-head de4367e26574aa00
+10,20 projection-decode Muse Glimmer-attention-input 155a91194becdaf0
+10,20 projection-decode Muse Glimmer-attention-input-fused 155a91194becdaf0
+10,20 projection-decode Muse Glimmer-attention-output f42722fbf1f9e1f2
+10,20 projection-decode Muse Glimmer-ffn-down f42722fbf1f9e1f2
+10,20 projection-decode Muse Glimmer-ffn-gate-up 895eecc65d469c9a
+10,20 projection-decode Muse Glimmer-head a4185c7d85a6b1c2
 10,20 projection-decode Qwen3.5-122B-A10B-attention-input 36e78f48fa5ff19e
 10,20 projection-decode Qwen3.5-122B-A10B-attention-input-fused 36e78f48fa5ff19e
 10,20 projection-decode Qwen3.5-122B-A10B-gdn-input 0e3bb9573df1d642
@@ -877,6 +1209,7 @@
 10,20 projection-decode-int8 Flint-shared-down d96c063cde1a1d98
 10,20 projection-decode-int8 Flint-shared-gate-up 8f75c04ea39aa962
 10,20 projection-decode-int8 Inkling-2-Mini-attention-output 1824bedf38bde76a
+10,20 projection-decode-int8 Muse Glimmer-attention-output 575e9d22b3a1283b
 10,20 projection-decode-int8 Qwen3.5-122B-A10B-attention-input 2b75f543dc643cc7
 10,20 projection-decode-int8 Qwen3.5-122B-A10B-attention-input-fused 8c2cd1c6c5d7e545
 10,20 projection-decode-int8 Qwen3.5-122B-A10B-gdn-input 01210fc44a2b46a1
@@ -920,6 +1253,12 @@
 10,20 projection-decode-step Inkling-2-Mini-attention-input-fused 172cb2fb36cc938b
 10,20 projection-decode-step Inkling-2-Mini-attention-output 418c00c4b76cd0ff
 10,20 projection-decode-step Inkling-2-Mini-head 510a114992693b05
+10,20 projection-decode-step Muse Glimmer-attention-input ad178cccdb69a463
+10,20 projection-decode-step Muse Glimmer-attention-input-fused ad178cccdb69a463
+10,20 projection-decode-step Muse Glimmer-attention-output e7ba8cfd9c6aeaad
+10,20 projection-decode-step Muse Glimmer-ffn-down e7ba8cfd9c6aeaad
+10,20 projection-decode-step Muse Glimmer-ffn-gate-up 9958096e4a66d727
+10,20 projection-decode-step Muse Glimmer-head df59315e28bac669
 10,20 projection-decode-step Qwen3.5-122B-A10B-attention-input 000aabb9cd689ea7
 10,20 projection-decode-step Qwen3.5-122B-A10B-attention-input-fused 000aabb9cd689ea7
 10,20 projection-decode-step Qwen3.5-122B-A10B-gdn-input b84f45b697a22011
@@ -975,6 +1314,12 @@
 10,20 projection-matrix Inkling-2-Mini-attention-input-fused e13e3d0420b9455a
 10,20 projection-matrix Inkling-2-Mini-attention-output a854a282db079d50
 10,20 projection-matrix Inkling-2-Mini-head ca5e5e2d72b6557c
+10,20 projection-matrix Muse Glimmer-attention-input 108e36d033d5de0b
+10,20 projection-matrix Muse Glimmer-attention-input-fused 108e36d033d5de0b
+10,20 projection-matrix Muse Glimmer-attention-output 2aa2982813de8825
+10,20 projection-matrix Muse Glimmer-ffn-down 2aa2982813de8825
+10,20 projection-matrix Muse Glimmer-ffn-gate-up 9721f1380fec6d60
+10,20 projection-matrix Muse Glimmer-head 33b55762b2531b8f
 10,20 projection-matrix Qwen3.5-122B-A10B-attention-input d6e36da96a0e024d
 10,20 projection-matrix Qwen3.5-122B-A10B-attention-input-fused d6e36da96a0e024d
 10,20 projection-matrix Qwen3.5-122B-A10B-gdn-input b775fa193ace4581
@@ -1028,6 +1373,12 @@
 10,20 projection-prefill Inkling-2-Mini-attention-input-fused b9666271759e874e
 10,20 projection-prefill Inkling-2-Mini-attention-output f4937f5978b59c00
 10,20 projection-prefill Inkling-2-Mini-head c7fa08c0fa6df5a2
+10,20 projection-prefill Muse Glimmer-attention-input 3eab3aa2184fb3d7
+10,20 projection-prefill Muse Glimmer-attention-input-fused 3eab3aa2184fb3d7
+10,20 projection-prefill Muse Glimmer-attention-output bdfc50316b65bb2d
+10,20 projection-prefill Muse Glimmer-ffn-down 0d5c6be561f678a9
+10,20 projection-prefill Muse Glimmer-ffn-gate-up 16ebc685e9f126e2
+10,20 projection-prefill Muse Glimmer-head bf6c78d4e6536e09
 10,20 projection-prefill Qwen3.5-122B-A10B-attention-input 8dbbcfb69238e025
 10,20 projection-prefill Qwen3.5-122B-A10B-attention-input-fused 8dbbcfb69238e025
 10,20 projection-prefill Qwen3.5-122B-A10B-gdn-input 14f01941901fc12b
@@ -1081,6 +1432,12 @@
 10,20 projection-shape Inkling-2-Mini-attention-input-fused b3cd26e5585d72c3
 10,20 projection-shape Inkling-2-Mini-attention-output a93ca4eb6beedd13
 10,20 projection-shape Inkling-2-Mini-head 3c843a1a4c710fdd
+10,20 projection-shape Muse Glimmer-attention-input c44e68e1cbd9cc7a
+10,20 projection-shape Muse Glimmer-attention-input-fused c44e68e1cbd9cc7a
+10,20 projection-shape Muse Glimmer-attention-output b89acb3fc101e0ce
+10,20 projection-shape Muse Glimmer-ffn-down 3145e1b10a486518
+10,20 projection-shape Muse Glimmer-ffn-gate-up d46d4c1d6c60d0a0
+10,20 projection-shape Muse Glimmer-head 2b249aa5e0c69a4e
 10,20 projection-shape Qwen3.5-122B-A10B-attention-input df9f1081a7845100
 10,20 projection-shape Qwen3.5-122B-A10B-attention-input-fused df9f1081a7845100
 10,20 projection-shape Qwen3.5-122B-A10B-gdn-input 16670777a4df32f2
@@ -1113,37 +1470,125 @@
 10,20 projection-shape narrow-1024x5120 3616d5fb4786934c
 10,20 projection-shape narrow-512x5120 f19a09c911b19b26
 10,32 attention-prefill Flint ca495b8a1ac122ff
+10,32 attention-prefill Flint-rot-k8v4 7bd074d343331cb0
+10,32 attention-prefill Flint-rot4 2347c29b9fc5c33a
+10,32 attention-prefill Flint-rot8 7a24d579eb05a422
 10,32 attention-prefill Inkling-2-Mini 4d6989750038aec7
+10,32 attention-prefill Muse Glimmer 75dc533d84982523
+10,32 attention-prefill Muse Glimmer-rot-k8v4 b83653643006497d
+10,32 attention-prefill Muse Glimmer-rot4 b018c06614889835
+10,32 attention-prefill Muse Glimmer-rot8 10e3dff5ea1f5415
 10,32 attention-prefill Qwen3.5-122B-A10B afd8650d75b6daf5
+10,32 attention-prefill Qwen3.5-122B-A10B-rot-k8v4 1cfbe086a80a901c
+10,32 attention-prefill Qwen3.5-122B-A10B-rot4 13c61d4ec39fe2c4
+10,32 attention-prefill Qwen3.5-122B-A10B-rot8 b2427b2716b07a5c
 10,32 attention-prefill Qwen3.6-35B-A3B 2862b9f69accecbf
+10,32 attention-prefill Qwen3.6-35B-A3B-rot-k8v4 f8512254df28021a
+10,32 attention-prefill Qwen3.6-35B-A3B-rot4 6f953a9f2d444862
+10,32 attention-prefill Qwen3.6-35B-A3B-rot8 9ff2d0773fbe79ea
 10,32 attention-prefill Qwen3.8-27B 3f1b4558a33a7a59
+10,32 attention-prefill Qwen3.8-27B-rot-k8v4 7d6e97d7322c151b
+10,32 attention-prefill Qwen3.8-27B-rot4 7a95cd07b2fd7ecd
+10,32 attention-prefill Qwen3.8-27B-rot8 8259899f058d064d
 10,32 attention-prefill Qwen3.8-Flash-Next 1ae57ebede2accc5
+10,32 attention-prefill Qwen3.8-Flash-Next-rot-k8v4 714b2c1aeb9b78bb
+10,32 attention-prefill Qwen3.8-Flash-Next-rot4 a0e3d59d46f66431
+10,32 attention-prefill Qwen3.8-Flash-Next-rot8 5c4cbac11b444109
 10,32 attention-prefill Qwen4-35B-A3B b9fc19611cba5155
 10,32 attention-prefill Qwen4-35B-A3B-nvfp4 6812c1252cf254ad
+10,32 attention-prefill Qwen4-35B-A3B-rot-k8v4 8fa265255bb16649
+10,32 attention-prefill Qwen4-35B-A3B-rot4 b4f39bf2fb07cf97
+10,32 attention-prefill Qwen4-35B-A3B-rot8 25b09c818e44391f
 10,32 attention-verify Flint bee1d33d4ead2e19
+10,32 attention-verify Flint-rot-k8v4 45a5e2a4f314a296
+10,32 attention-verify Flint-rot4 5a6f0a4c71dc2d9a
+10,32 attention-verify Flint-rot8 4127b504aeca339a
 10,32 attention-verify Inkling-2-Mini de1aea666eaec95a
+10,32 attention-verify Muse Glimmer 0f7ea14112472313
+10,32 attention-verify Muse Glimmer-rot-k8v4 abc537a4c49979c5
+10,32 attention-verify Muse Glimmer-rot4 60e66ed99c57fa5f
+10,32 attention-verify Muse Glimmer-rot8 062c1d9c0a0387b7
 10,32 attention-verify Qwen3.5-122B-A10B c21cc0fbe167e64b
+10,32 attention-verify Qwen3.5-122B-A10B-rot-k8v4 b07abf1d72faf227
+10,32 attention-verify Qwen3.5-122B-A10B-rot4 8e1f313dfc64f8fb
+10,32 attention-verify Qwen3.5-122B-A10B-rot8 84d74d6fa4e665fb
 10,32 attention-verify Qwen3.6-35B-A3B 8dd7c776ebe7605b
+10,32 attention-verify Qwen3.6-35B-A3B-rot-k8v4 f811aa6489411211
+10,32 attention-verify Qwen3.6-35B-A3B-rot4 dafdf7a13a0cdc61
+10,32 attention-verify Qwen3.6-35B-A3B-rot8 581c265332c0aa81
 10,32 attention-verify Qwen3.8-27B 67783780289e815f
+10,32 attention-verify Qwen3.8-27B-rot-k8v4 5bc918fff8a89357
+10,32 attention-verify Qwen3.8-27B-rot4 7b46b360ea56ec1d
+10,32 attention-verify Qwen3.8-27B-rot8 de8d25c3a3bb6e0d
 10,32 attention-verify Qwen3.8-Flash-Next 1ea6080a9bc75c89
+10,32 attention-verify Qwen3.8-Flash-Next-rot-k8v4 9c0a0db5cd1ce8c9
+10,32 attention-verify Qwen3.8-Flash-Next-rot4 1c54ce9bdff335c9
+10,32 attention-verify Qwen3.8-Flash-Next-rot8 38ae20a02fe6bb11
 10,32 attention-verify Qwen4-35B-A3B c77244b7339feef3
 10,32 attention-verify Qwen4-35B-A3B-nvfp4 44b78aa2baa03c88
+10,32 attention-verify Qwen4-35B-A3B-rot-k8v4 63fe01012bd7ea90
+10,32 attention-verify Qwen4-35B-A3B-rot4 93566a6fe2996822
+10,32 attention-verify Qwen4-35B-A3B-rot8 75c26d20533318ca
 10,32 attention-verify-wide Flint 5393d267b36f1795
+10,32 attention-verify-wide Flint-rot-k8v4 06f136addd30da44
+10,32 attention-verify-wide Flint-rot4 11f2be9b5fc5ed00
+10,32 attention-verify-wide Flint-rot8 46d7f1229b3c5ad8
 10,32 attention-verify-wide Inkling-2-Mini e131c71056d00183
+10,32 attention-verify-wide Muse Glimmer a7f23007126fb37d
+10,32 attention-verify-wide Muse Glimmer-rot-k8v4 2fac504298456af1
+10,32 attention-verify-wide Muse Glimmer-rot4 2183adb6e1c00465
+10,32 attention-verify-wide Muse Glimmer-rot8 becd0a9e5b9cae8d
 10,32 attention-verify-wide Qwen3.5-122B-A10B 064cef08099f3fd5
+10,32 attention-verify-wide Qwen3.5-122B-A10B-rot-k8v4 734f6c052a5317fe
+10,32 attention-verify-wide Qwen3.5-122B-A10B-rot4 fbb6b12b6133482e
+10,32 attention-verify-wide Qwen3.5-122B-A10B-rot8 697af0ef5cd2837e
 10,32 attention-verify-wide Qwen3.6-35B-A3B 78e6767c5ba6fb5d
+10,32 attention-verify-wide Qwen3.6-35B-A3B-rot-k8v4 c96811ea4d74c705
+10,32 attention-verify-wide Qwen3.6-35B-A3B-rot4 16710f28d39db339
+10,32 attention-verify-wide Qwen3.6-35B-A3B-rot8 5b267f1ddccbe1d9
 10,32 attention-verify-wide Qwen3.8-27B 0d1138e68d45b595
+10,32 attention-verify-wide Qwen3.8-27B-rot-k8v4 7d9f99646c0b3368
+10,32 attention-verify-wide Qwen3.8-27B-rot4 cce43c2de86c1bc2
+10,32 attention-verify-wide Qwen3.8-27B-rot8 19313f7bc2f1878a
 10,32 attention-verify-wide Qwen3.8-Flash-Next b6fe3275d8270f65
+10,32 attention-verify-wide Qwen3.8-Flash-Next-rot-k8v4 d1c1ebf8e1179d9b
+10,32 attention-verify-wide Qwen3.8-Flash-Next-rot4 15773272d3bce7b9
+10,32 attention-verify-wide Qwen3.8-Flash-Next-rot8 acaacf12ea648c59
 10,32 attention-verify-wide Qwen4-35B-A3B 7a9bdf1253f58501
 10,32 attention-verify-wide Qwen4-35B-A3B-nvfp4 cded7eb0a1d740ec
+10,32 attention-verify-wide Qwen4-35B-A3B-rot-k8v4 a02d1255c4ca6dd2
+10,32 attention-verify-wide Qwen4-35B-A3B-rot4 9c54001f593e9210
+10,32 attention-verify-wide Qwen4-35B-A3B-rot8 e83dd7b0526f7020
 10,32 attention-workspace Flint 647741642204c52d
+10,32 attention-workspace Flint-rot-k8v4 e1337adb937ea7c7
+10,32 attention-workspace Flint-rot4 312954abc7b37167
+10,32 attention-workspace Flint-rot8 0ea28a3e7f230ef7
 10,32 attention-workspace Inkling-2-Mini 30da2f0b4bba8225
+10,32 attention-workspace Muse Glimmer 647741642204c52d
+10,32 attention-workspace Muse Glimmer-rot-k8v4 e1337adb937ea7c7
+10,32 attention-workspace Muse Glimmer-rot4 312954abc7b37167
+10,32 attention-workspace Muse Glimmer-rot8 0ea28a3e7f230ef7
 10,32 attention-workspace Qwen3.5-122B-A10B 7abd50f3c1de6071
+10,32 attention-workspace Qwen3.5-122B-A10B-rot-k8v4 2b2b26cfa3dd5adc
+10,32 attention-workspace Qwen3.5-122B-A10B-rot4 087310db724857dc
+10,32 attention-workspace Qwen3.5-122B-A10B-rot8 215c52e681ff998c
 10,32 attention-workspace Qwen3.6-35B-A3B 0a04a4ae1d819fbd
+10,32 attention-workspace Qwen3.6-35B-A3B-rot-k8v4 2b42c5a263a22778
+10,32 attention-workspace Qwen3.6-35B-A3B-rot4 6c1afe9076712904
+10,32 attention-workspace Qwen3.6-35B-A3B-rot8 be284fecd47f17b4
 10,32 attention-workspace Qwen3.8-27B 834354cd338a8401
+10,32 attention-workspace Qwen3.8-27B-rot-k8v4 54fc9b66086ed148
+10,32 attention-workspace Qwen3.8-27B-rot4 ed378ba39c11457c
+10,32 attention-workspace Qwen3.8-27B-rot8 702512cc53b1d164
 10,32 attention-workspace Qwen3.8-Flash-Next 834354cd338a8401
+10,32 attention-workspace Qwen3.8-Flash-Next-rot-k8v4 54fc9b66086ed148
+10,32 attention-workspace Qwen3.8-Flash-Next-rot4 ed378ba39c11457c
+10,32 attention-workspace Qwen3.8-Flash-Next-rot8 702512cc53b1d164
 10,32 attention-workspace Qwen4-35B-A3B 0a04a4ae1d819fbd
 10,32 attention-workspace Qwen4-35B-A3B-nvfp4 c2ae96942eb9d8ac
+10,32 attention-workspace Qwen4-35B-A3B-rot-k8v4 2b42c5a263a22778
+10,32 attention-workspace Qwen4-35B-A3B-rot4 6c1afe9076712904
+10,32 attention-workspace Qwen4-35B-A3B-rot8 be284fecd47f17b4
 10,32 dense-projection bf16 86eb55a3b66cd0e1
 10,32 dense-projection q80 49c5828f2d7976e1
 10,32 float-tile af4g64 62ba4338db3e77bb
@@ -1199,6 +1644,12 @@
 10,32 projection-decode Inkling-2-Mini-attention-input-fused 58deca696d6b4f52
 10,32 projection-decode Inkling-2-Mini-attention-output c90cfe5f3c1ef01a
 10,32 projection-decode Inkling-2-Mini-head de4367e26574aa00
+10,32 projection-decode Muse Glimmer-attention-input 155a91194becdaf0
+10,32 projection-decode Muse Glimmer-attention-input-fused 155a91194becdaf0
+10,32 projection-decode Muse Glimmer-attention-output f42722fbf1f9e1f2
+10,32 projection-decode Muse Glimmer-ffn-down f42722fbf1f9e1f2
+10,32 projection-decode Muse Glimmer-ffn-gate-up 895eecc65d469c9a
+10,32 projection-decode Muse Glimmer-head a4185c7d85a6b1c2
 10,32 projection-decode Qwen3.5-122B-A10B-attention-input 36e78f48fa5ff19e
 10,32 projection-decode Qwen3.5-122B-A10B-attention-input-fused 36e78f48fa5ff19e
 10,32 projection-decode Qwen3.5-122B-A10B-gdn-input 0e3bb9573df1d642
@@ -1248,6 +1699,7 @@
 10,32 projection-decode-int8 Flint-shared-down 197ab17c39011432
 10,32 projection-decode-int8 Flint-shared-gate-up 20b5050ff74ec55a
 10,32 projection-decode-int8 Inkling-2-Mini-attention-output 9436e342dd1cd430
+10,32 projection-decode-int8 Muse Glimmer-attention-output 8b25c7c0a1bd10de
 10,32 projection-decode-int8 Qwen3.5-122B-A10B-attention-input 8c2cd1c6c5d7e545
 10,32 projection-decode-int8 Qwen3.5-122B-A10B-attention-input-fused 8c2cd1c6c5d7e545
 10,32 projection-decode-int8 Qwen3.5-122B-A10B-gdn-input ec667d6945900c39
@@ -1291,6 +1743,12 @@
 10,32 projection-decode-step Inkling-2-Mini-attention-input-fused 172cb2fb36cc938b
 10,32 projection-decode-step Inkling-2-Mini-attention-output f10c64a664bbcf1b
 10,32 projection-decode-step Inkling-2-Mini-head 510a114992693b05
+10,32 projection-decode-step Muse Glimmer-attention-input ad178cccdb69a463
+10,32 projection-decode-step Muse Glimmer-attention-input-fused ad178cccdb69a463
+10,32 projection-decode-step Muse Glimmer-attention-output e7ba8cfd9c6aeaad
+10,32 projection-decode-step Muse Glimmer-ffn-down e7ba8cfd9c6aeaad
+10,32 projection-decode-step Muse Glimmer-ffn-gate-up 9958096e4a66d727
+10,32 projection-decode-step Muse Glimmer-head df59315e28bac669
 10,32 projection-decode-step Qwen3.5-122B-A10B-attention-input 000aabb9cd689ea7
 10,32 projection-decode-step Qwen3.5-122B-A10B-attention-input-fused 000aabb9cd689ea7
 10,32 projection-decode-step Qwen3.5-122B-A10B-gdn-input b84f45b697a22011
@@ -1346,6 +1804,12 @@
 10,32 projection-matrix Inkling-2-Mini-attention-input-fused e13e3d0420b9455a
 10,32 projection-matrix Inkling-2-Mini-attention-output a854a282db079d50
 10,32 projection-matrix Inkling-2-Mini-head ca5e5e2d72b6557c
+10,32 projection-matrix Muse Glimmer-attention-input 108e36d033d5de0b
+10,32 projection-matrix Muse Glimmer-attention-input-fused 108e36d033d5de0b
+10,32 projection-matrix Muse Glimmer-attention-output 2aa2982813de8825
+10,32 projection-matrix Muse Glimmer-ffn-down 2aa2982813de8825
+10,32 projection-matrix Muse Glimmer-ffn-gate-up 9721f1380fec6d60
+10,32 projection-matrix Muse Glimmer-head 33b55762b2531b8f
 10,32 projection-matrix Qwen3.5-122B-A10B-attention-input d6e36da96a0e024d
 10,32 projection-matrix Qwen3.5-122B-A10B-attention-input-fused d6e36da96a0e024d
 10,32 projection-matrix Qwen3.5-122B-A10B-gdn-input b775fa193ace4581
@@ -1399,6 +1863,12 @@
 10,32 projection-prefill Inkling-2-Mini-attention-input-fused c0086088a985879e
 10,32 projection-prefill Inkling-2-Mini-attention-output e363a5f6d67bbc78
 10,32 projection-prefill Inkling-2-Mini-head c7fa08c0fa6df5a2
+10,32 projection-prefill Muse Glimmer-attention-input 3eab3aa2184fb3d7
+10,32 projection-prefill Muse Glimmer-attention-input-fused f7cc2b03b9cb0553
+10,32 projection-prefill Muse Glimmer-attention-output bdfc50316b65bb2d
+10,32 projection-prefill Muse Glimmer-ffn-down 0d5c6be561f678a9
+10,32 projection-prefill Muse Glimmer-ffn-gate-up 16ebc685e9f126e2
+10,32 projection-prefill Muse Glimmer-head bf6c78d4e6536e09
 10,32 projection-prefill Qwen3.5-122B-A10B-attention-input 8dbbcfb69238e025
 10,32 projection-prefill Qwen3.5-122B-A10B-attention-input-fused 8dbbcfb69238e025
 10,32 projection-prefill Qwen3.5-122B-A10B-gdn-input 14f01941901fc12b
@@ -1452,6 +1922,12 @@
 10,32 projection-shape Inkling-2-Mini-attention-input-fused db75fafc6f3aed04
 10,32 projection-shape Inkling-2-Mini-attention-output b8a6dd58b0236237
 10,32 projection-shape Inkling-2-Mini-head 3c843a1a4c710fdd
+10,32 projection-shape Muse Glimmer-attention-input f16fefc98fac196f
+10,32 projection-shape Muse Glimmer-attention-input-fused f16fefc98fac196f
+10,32 projection-shape Muse Glimmer-attention-output ac337028020f1427
+10,32 projection-shape Muse Glimmer-ffn-down 064cfcdcfd3c83b8
+10,32 projection-shape Muse Glimmer-ffn-gate-up d46d4c1d6c60d0a0
+10,32 projection-shape Muse Glimmer-head 2b249aa5e0c69a4e
 10,32 projection-shape Qwen3.5-122B-A10B-attention-input ca4c30a59b395608
 10,32 projection-shape Qwen3.5-122B-A10B-attention-input-fused ca4c30a59b395608
 10,32 projection-shape Qwen3.5-122B-A10B-gdn-input 2796fb21b441e756
@@ -1484,37 +1960,125 @@
 10,32 projection-shape narrow-1024x5120 cf267cf4336d647e
 10,32 projection-shape narrow-512x5120 613780746c2c228c
 10,40 attention-prefill Flint ca495b8a1ac122ff
+10,40 attention-prefill Flint-rot-k8v4 7bd074d343331cb0
+10,40 attention-prefill Flint-rot4 2347c29b9fc5c33a
+10,40 attention-prefill Flint-rot8 7a24d579eb05a422
 10,40 attention-prefill Inkling-2-Mini 4d6989750038aec7
+10,40 attention-prefill Muse Glimmer 75dc533d84982523
+10,40 attention-prefill Muse Glimmer-rot-k8v4 b83653643006497d
+10,40 attention-prefill Muse Glimmer-rot4 b018c06614889835
+10,40 attention-prefill Muse Glimmer-rot8 10e3dff5ea1f5415
 10,40 attention-prefill Qwen3.5-122B-A10B afd8650d75b6daf5
+10,40 attention-prefill Qwen3.5-122B-A10B-rot-k8v4 1cfbe086a80a901c
+10,40 attention-prefill Qwen3.5-122B-A10B-rot4 13c61d4ec39fe2c4
+10,40 attention-prefill Qwen3.5-122B-A10B-rot8 b2427b2716b07a5c
 10,40 attention-prefill Qwen3.6-35B-A3B 2862b9f69accecbf
+10,40 attention-prefill Qwen3.6-35B-A3B-rot-k8v4 f8512254df28021a
+10,40 attention-prefill Qwen3.6-35B-A3B-rot4 6f953a9f2d444862
+10,40 attention-prefill Qwen3.6-35B-A3B-rot8 9ff2d0773fbe79ea
 10,40 attention-prefill Qwen3.8-27B 3f1b4558a33a7a59
+10,40 attention-prefill Qwen3.8-27B-rot-k8v4 7d6e97d7322c151b
+10,40 attention-prefill Qwen3.8-27B-rot4 7a95cd07b2fd7ecd
+10,40 attention-prefill Qwen3.8-27B-rot8 8259899f058d064d
 10,40 attention-prefill Qwen3.8-Flash-Next 77120a20fb9693dd
+10,40 attention-prefill Qwen3.8-Flash-Next-rot-k8v4 7f6fc84e7ff65a2b
+10,40 attention-prefill Qwen3.8-Flash-Next-rot4 efced35b434f5409
+10,40 attention-prefill Qwen3.8-Flash-Next-rot8 a006a7d0eaa51181
 10,40 attention-prefill Qwen4-35B-A3B bd6ee3d1d6611fdd
 10,40 attention-prefill Qwen4-35B-A3B-nvfp4 d3523732b0aa57a5
+10,40 attention-prefill Qwen4-35B-A3B-rot-k8v4 9fc6e23b14c5a0a9
+10,40 attention-prefill Qwen4-35B-A3B-rot4 35bb4a5dcde84bdf
+10,40 attention-prefill Qwen4-35B-A3B-rot8 24e73fe3b8564267
 10,40 attention-verify Flint bee1d33d4ead2e19
+10,40 attention-verify Flint-rot-k8v4 45a5e2a4f314a296
+10,40 attention-verify Flint-rot4 5a6f0a4c71dc2d9a
+10,40 attention-verify Flint-rot8 4127b504aeca339a
 10,40 attention-verify Inkling-2-Mini 7f19c75c22d804a2
+10,40 attention-verify Muse Glimmer 0f7ea14112472313
+10,40 attention-verify Muse Glimmer-rot-k8v4 abc537a4c49979c5
+10,40 attention-verify Muse Glimmer-rot4 60e66ed99c57fa5f
+10,40 attention-verify Muse Glimmer-rot8 062c1d9c0a0387b7
 10,40 attention-verify Qwen3.5-122B-A10B c21cc0fbe167e64b
+10,40 attention-verify Qwen3.5-122B-A10B-rot-k8v4 b07abf1d72faf227
+10,40 attention-verify Qwen3.5-122B-A10B-rot4 8e1f313dfc64f8fb
+10,40 attention-verify Qwen3.5-122B-A10B-rot8 84d74d6fa4e665fb
 10,40 attention-verify Qwen3.6-35B-A3B 8dd7c776ebe7605b
+10,40 attention-verify Qwen3.6-35B-A3B-rot-k8v4 f811aa6489411211
+10,40 attention-verify Qwen3.6-35B-A3B-rot4 dafdf7a13a0cdc61
+10,40 attention-verify Qwen3.6-35B-A3B-rot8 581c265332c0aa81
 10,40 attention-verify Qwen3.8-27B 67783780289e815f
+10,40 attention-verify Qwen3.8-27B-rot-k8v4 5bc918fff8a89357
+10,40 attention-verify Qwen3.8-27B-rot4 7b46b360ea56ec1d
+10,40 attention-verify Qwen3.8-27B-rot8 de8d25c3a3bb6e0d
 10,40 attention-verify Qwen3.8-Flash-Next e3d6e3c69c65c379
+10,40 attention-verify Qwen3.8-Flash-Next-rot-k8v4 8fba64161cd9348f
+10,40 attention-verify Qwen3.8-Flash-Next-rot4 cd322d660b637bf1
+10,40 attention-verify Qwen3.8-Flash-Next-rot8 ec433bf6118a2209
 10,40 attention-verify Qwen4-35B-A3B 12b6fcc2cf155121
 10,40 attention-verify Qwen4-35B-A3B-nvfp4 80679ed53945682f
+10,40 attention-verify Qwen4-35B-A3B-rot-k8v4 013f126623caa053
+10,40 attention-verify Qwen4-35B-A3B-rot4 4589321dd7d8c7b5
+10,40 attention-verify Qwen4-35B-A3B-rot8 ab636512660cd71d
 10,40 attention-verify-wide Flint 5393d267b36f1795
+10,40 attention-verify-wide Flint-rot-k8v4 06f136addd30da44
+10,40 attention-verify-wide Flint-rot4 11f2be9b5fc5ed00
+10,40 attention-verify-wide Flint-rot8 46d7f1229b3c5ad8
 10,40 attention-verify-wide Inkling-2-Mini d1339653d4581661
+10,40 attention-verify-wide Muse Glimmer a7f23007126fb37d
+10,40 attention-verify-wide Muse Glimmer-rot-k8v4 2fac504298456af1
+10,40 attention-verify-wide Muse Glimmer-rot4 2183adb6e1c00465
+10,40 attention-verify-wide Muse Glimmer-rot8 becd0a9e5b9cae8d
 10,40 attention-verify-wide Qwen3.5-122B-A10B 064cef08099f3fd5
+10,40 attention-verify-wide Qwen3.5-122B-A10B-rot-k8v4 734f6c052a5317fe
+10,40 attention-verify-wide Qwen3.5-122B-A10B-rot4 fbb6b12b6133482e
+10,40 attention-verify-wide Qwen3.5-122B-A10B-rot8 697af0ef5cd2837e
 10,40 attention-verify-wide Qwen3.6-35B-A3B 78e6767c5ba6fb5d
+10,40 attention-verify-wide Qwen3.6-35B-A3B-rot-k8v4 c96811ea4d74c705
+10,40 attention-verify-wide Qwen3.6-35B-A3B-rot4 16710f28d39db339
+10,40 attention-verify-wide Qwen3.6-35B-A3B-rot8 5b267f1ddccbe1d9
 10,40 attention-verify-wide Qwen3.8-27B 0d1138e68d45b595
+10,40 attention-verify-wide Qwen3.8-27B-rot-k8v4 7d9f99646c0b3368
+10,40 attention-verify-wide Qwen3.8-27B-rot4 cce43c2de86c1bc2
+10,40 attention-verify-wide Qwen3.8-27B-rot8 19313f7bc2f1878a
 10,40 attention-verify-wide Qwen3.8-Flash-Next 3b8aefd0fcf13c31
+10,40 attention-verify-wide Qwen3.8-Flash-Next-rot-k8v4 69764ac4eea433a7
+10,40 attention-verify-wide Qwen3.8-Flash-Next-rot4 cc55be2e38216b9d
+10,40 attention-verify-wide Qwen3.8-Flash-Next-rot8 b63302278d9ce0d5
 10,40 attention-verify-wide Qwen4-35B-A3B e27ad553aabc6f39
 10,40 attention-verify-wide Qwen4-35B-A3B-nvfp4 0007e7b9b9cd5835
+10,40 attention-verify-wide Qwen4-35B-A3B-rot-k8v4 62d5180d29bd1b5f
+10,40 attention-verify-wide Qwen4-35B-A3B-rot4 bbb24595a7d51e15
+10,40 attention-verify-wide Qwen4-35B-A3B-rot8 4af0ac8e828dff3d
 10,40 attention-workspace Flint 647741642204c52d
+10,40 attention-workspace Flint-rot-k8v4 e1337adb937ea7c7
+10,40 attention-workspace Flint-rot4 312954abc7b37167
+10,40 attention-workspace Flint-rot8 0ea28a3e7f230ef7
 10,40 attention-workspace Inkling-2-Mini 30da2f0b4bba8225
+10,40 attention-workspace Muse Glimmer 647741642204c52d
+10,40 attention-workspace Muse Glimmer-rot-k8v4 e1337adb937ea7c7
+10,40 attention-workspace Muse Glimmer-rot4 312954abc7b37167
+10,40 attention-workspace Muse Glimmer-rot8 0ea28a3e7f230ef7
 10,40 attention-workspace Qwen3.5-122B-A10B 7abd50f3c1de6071
+10,40 attention-workspace Qwen3.5-122B-A10B-rot-k8v4 2b2b26cfa3dd5adc
+10,40 attention-workspace Qwen3.5-122B-A10B-rot4 087310db724857dc
+10,40 attention-workspace Qwen3.5-122B-A10B-rot8 215c52e681ff998c
 10,40 attention-workspace Qwen3.6-35B-A3B 0a04a4ae1d819fbd
+10,40 attention-workspace Qwen3.6-35B-A3B-rot-k8v4 2b42c5a263a22778
+10,40 attention-workspace Qwen3.6-35B-A3B-rot4 6c1afe9076712904
+10,40 attention-workspace Qwen3.6-35B-A3B-rot8 be284fecd47f17b4
 10,40 attention-workspace Qwen3.8-27B 834354cd338a8401
+10,40 attention-workspace Qwen3.8-27B-rot-k8v4 54fc9b66086ed148
+10,40 attention-workspace Qwen3.8-27B-rot4 ed378ba39c11457c
+10,40 attention-workspace Qwen3.8-27B-rot8 702512cc53b1d164
 10,40 attention-workspace Qwen3.8-Flash-Next 834354cd338a8401
+10,40 attention-workspace Qwen3.8-Flash-Next-rot-k8v4 54fc9b66086ed148
+10,40 attention-workspace Qwen3.8-Flash-Next-rot4 ed378ba39c11457c
+10,40 attention-workspace Qwen3.8-Flash-Next-rot8 702512cc53b1d164
 10,40 attention-workspace Qwen4-35B-A3B 0a04a4ae1d819fbd
 10,40 attention-workspace Qwen4-35B-A3B-nvfp4 c2ae96942eb9d8ac
+10,40 attention-workspace Qwen4-35B-A3B-rot-k8v4 2b42c5a263a22778
+10,40 attention-workspace Qwen4-35B-A3B-rot4 6c1afe9076712904
+10,40 attention-workspace Qwen4-35B-A3B-rot8 be284fecd47f17b4
 10,40 dense-projection bf16 78a3906f2c2d7ff1
 10,40 dense-projection q80 49c5828f2d7976e1
 10,40 float-tile af4g64 f9e5c680422899bb
@@ -1570,6 +2134,12 @@
 10,40 projection-decode Inkling-2-Mini-attention-input-fused 58deca696d6b4f52
 10,40 projection-decode Inkling-2-Mini-attention-output 3130449a1ebdcd14
 10,40 projection-decode Inkling-2-Mini-head de4367e26574aa00
+10,40 projection-decode Muse Glimmer-attention-input 155a91194becdaf0
+10,40 projection-decode Muse Glimmer-attention-input-fused 155a91194becdaf0
+10,40 projection-decode Muse Glimmer-attention-output f42722fbf1f9e1f2
+10,40 projection-decode Muse Glimmer-ffn-down f42722fbf1f9e1f2
+10,40 projection-decode Muse Glimmer-ffn-gate-up 895eecc65d469c9a
+10,40 projection-decode Muse Glimmer-head a4185c7d85a6b1c2
 10,40 projection-decode Qwen3.5-122B-A10B-attention-input 36e78f48fa5ff19e
 10,40 projection-decode Qwen3.5-122B-A10B-attention-input-fused 36e78f48fa5ff19e
 10,40 projection-decode Qwen3.5-122B-A10B-gdn-input 0e3bb9573df1d642
@@ -1619,6 +2189,7 @@
 10,40 projection-decode-int8 Flint-shared-down 197ab17c39011432
 10,40 projection-decode-int8 Flint-shared-gate-up 7de7a5c67774d138
 10,40 projection-decode-int8 Inkling-2-Mini-attention-output 9436e342dd1cd430
+10,40 projection-decode-int8 Muse Glimmer-attention-output 267532642217a512
 10,40 projection-decode-int8 Qwen3.5-122B-A10B-attention-input 2b75f543dc643cc7
 10,40 projection-decode-int8 Qwen3.5-122B-A10B-attention-input-fused 8c2cd1c6c5d7e545
 10,40 projection-decode-int8 Qwen3.5-122B-A10B-gdn-input 01210fc44a2b46a1
@@ -1662,6 +2233,12 @@
 10,40 projection-decode-step Inkling-2-Mini-attention-input-fused 172cb2fb36cc938b
 10,40 projection-decode-step Inkling-2-Mini-attention-output 69618b6ce736e4b7
 10,40 projection-decode-step Inkling-2-Mini-head 510a114992693b05
+10,40 projection-decode-step Muse Glimmer-attention-input ad178cccdb69a463
+10,40 projection-decode-step Muse Glimmer-attention-input-fused ad178cccdb69a463
+10,40 projection-decode-step Muse Glimmer-attention-output e7ba8cfd9c6aeaad
+10,40 projection-decode-step Muse Glimmer-ffn-down e7ba8cfd9c6aeaad
+10,40 projection-decode-step Muse Glimmer-ffn-gate-up 9958096e4a66d727
+10,40 projection-decode-step Muse Glimmer-head df59315e28bac669
 10,40 projection-decode-step Qwen3.5-122B-A10B-attention-input 000aabb9cd689ea7
 10,40 projection-decode-step Qwen3.5-122B-A10B-attention-input-fused 000aabb9cd689ea7
 10,40 projection-decode-step Qwen3.5-122B-A10B-gdn-input b84f45b697a22011
@@ -1717,6 +2294,12 @@
 10,40 projection-matrix Inkling-2-Mini-attention-input-fused e13e3d0420b9455a
 10,40 projection-matrix Inkling-2-Mini-attention-output a854a282db079d50
 10,40 projection-matrix Inkling-2-Mini-head ca5e5e2d72b6557c
+10,40 projection-matrix Muse Glimmer-attention-input 108e36d033d5de0b
+10,40 projection-matrix Muse Glimmer-attention-input-fused 108e36d033d5de0b
+10,40 projection-matrix Muse Glimmer-attention-output 2aa2982813de8825
+10,40 projection-matrix Muse Glimmer-ffn-down 2aa2982813de8825
+10,40 projection-matrix Muse Glimmer-ffn-gate-up 9721f1380fec6d60
+10,40 projection-matrix Muse Glimmer-head 33b55762b2531b8f
 10,40 projection-matrix Qwen3.5-122B-A10B-attention-input d6e36da96a0e024d
 10,40 projection-matrix Qwen3.5-122B-A10B-attention-input-fused d6e36da96a0e024d
 10,40 projection-matrix Qwen3.5-122B-A10B-gdn-input b775fa193ace4581
@@ -1770,6 +2353,12 @@
 10,40 projection-prefill Inkling-2-Mini-attention-input-fused 8fd55835971301e6
 10,40 projection-prefill Inkling-2-Mini-attention-output 39c94cc4fc6fbf9c
 10,40 projection-prefill Inkling-2-Mini-head c7fa08c0fa6df5a2
+10,40 projection-prefill Muse Glimmer-attention-input 3eab3aa2184fb3d7
+10,40 projection-prefill Muse Glimmer-attention-input-fused f7cc2b03b9cb0553
+10,40 projection-prefill Muse Glimmer-attention-output bdfc50316b65bb2d
+10,40 projection-prefill Muse Glimmer-ffn-down 0d5c6be561f678a9
+10,40 projection-prefill Muse Glimmer-ffn-gate-up 16ebc685e9f126e2
+10,40 projection-prefill Muse Glimmer-head bf6c78d4e6536e09
 10,40 projection-prefill Qwen3.5-122B-A10B-attention-input 8dbbcfb69238e025
 10,40 projection-prefill Qwen3.5-122B-A10B-attention-input-fused 8dbbcfb69238e025
 10,40 projection-prefill Qwen3.5-122B-A10B-gdn-input 14f01941901fc12b
@@ -1823,6 +2412,12 @@
 10,40 projection-shape Inkling-2-Mini-attention-input-fused db75fafc6f3aed04
 10,40 projection-shape Inkling-2-Mini-attention-output b8a6dd58b0236237
 10,40 projection-shape Inkling-2-Mini-head 3c843a1a4c710fdd
+10,40 projection-shape Muse Glimmer-attention-input 48c267b1f2c71f4f
+10,40 projection-shape Muse Glimmer-attention-input-fused 48c267b1f2c71f4f
+10,40 projection-shape Muse Glimmer-attention-output ac337028020f1427
+10,40 projection-shape Muse Glimmer-ffn-down f3eab2f45996e77a
+10,40 projection-shape Muse Glimmer-ffn-gate-up d46d4c1d6c60d0a0
+10,40 projection-shape Muse Glimmer-head 2b249aa5e0c69a4e
 10,40 projection-shape Qwen3.5-122B-A10B-attention-input df9f1081a7845100
 10,40 projection-shape Qwen3.5-122B-A10B-attention-input-fused df9f1081a7845100
 10,40 projection-shape Qwen3.5-122B-A10B-gdn-input 52025760d9845588
@@ -1855,37 +2450,125 @@
 10,40 projection-shape narrow-1024x5120 31a94ad5f9c062a6
 10,40 projection-shape narrow-512x5120 613780746c2c228c
 11,12 attention-prefill Flint ca495b8a1ac122ff
+11,12 attention-prefill Flint-rot-k8v4 7bd074d343331cb0
+11,12 attention-prefill Flint-rot4 2347c29b9fc5c33a
+11,12 attention-prefill Flint-rot8 7a24d579eb05a422
 11,12 attention-prefill Inkling-2-Mini 4d6989750038aec7
+11,12 attention-prefill Muse Glimmer 75dc533d84982523
+11,12 attention-prefill Muse Glimmer-rot-k8v4 b83653643006497d
+11,12 attention-prefill Muse Glimmer-rot4 b018c06614889835
+11,12 attention-prefill Muse Glimmer-rot8 10e3dff5ea1f5415
 11,12 attention-prefill Qwen3.5-122B-A10B afd8650d75b6daf5
+11,12 attention-prefill Qwen3.5-122B-A10B-rot-k8v4 1cfbe086a80a901c
+11,12 attention-prefill Qwen3.5-122B-A10B-rot4 13c61d4ec39fe2c4
+11,12 attention-prefill Qwen3.5-122B-A10B-rot8 b2427b2716b07a5c
 11,12 attention-prefill Qwen3.6-35B-A3B 2862b9f69accecbf
+11,12 attention-prefill Qwen3.6-35B-A3B-rot-k8v4 f8512254df28021a
+11,12 attention-prefill Qwen3.6-35B-A3B-rot4 6f953a9f2d444862
+11,12 attention-prefill Qwen3.6-35B-A3B-rot8 9ff2d0773fbe79ea
 11,12 attention-prefill Qwen3.8-27B 3f1b4558a33a7a59
+11,12 attention-prefill Qwen3.8-27B-rot-k8v4 7d6e97d7322c151b
+11,12 attention-prefill Qwen3.8-27B-rot4 7a95cd07b2fd7ecd
+11,12 attention-prefill Qwen3.8-27B-rot8 8259899f058d064d
 11,12 attention-prefill Qwen3.8-Flash-Next bdb7972ee3e72c9b
+11,12 attention-prefill Qwen3.8-Flash-Next-rot-k8v4 191d0b759f66c434
+11,12 attention-prefill Qwen3.8-Flash-Next-rot4 f835d6fad332bd12
+11,12 attention-prefill Qwen3.8-Flash-Next-rot8 f5ea8c55e2509baa
 11,12 attention-prefill Qwen4-35B-A3B 66aafcf07e415639
 11,12 attention-prefill Qwen4-35B-A3B-nvfp4 ec3ca0cc6c9b6d37
+11,12 attention-prefill Qwen4-35B-A3B-rot-k8v4 3ea0820c90e13c67
+11,12 attention-prefill Qwen4-35B-A3B-rot4 c68d7de99bf2cead
+11,12 attention-prefill Qwen4-35B-A3B-rot8 92e3fbb66e419a6d
 11,12 attention-verify Flint bee1d33d4ead2e19
+11,12 attention-verify Flint-rot-k8v4 45a5e2a4f314a296
+11,12 attention-verify Flint-rot4 5a6f0a4c71dc2d9a
+11,12 attention-verify Flint-rot8 4127b504aeca339a
 11,12 attention-verify Inkling-2-Mini 114c88b484e7709b
+11,12 attention-verify Muse Glimmer 0f7ea14112472313
+11,12 attention-verify Muse Glimmer-rot-k8v4 abc537a4c49979c5
+11,12 attention-verify Muse Glimmer-rot4 60e66ed99c57fa5f
+11,12 attention-verify Muse Glimmer-rot8 062c1d9c0a0387b7
 11,12 attention-verify Qwen3.5-122B-A10B c21cc0fbe167e64b
+11,12 attention-verify Qwen3.5-122B-A10B-rot-k8v4 b07abf1d72faf227
+11,12 attention-verify Qwen3.5-122B-A10B-rot4 8e1f313dfc64f8fb
+11,12 attention-verify Qwen3.5-122B-A10B-rot8 84d74d6fa4e665fb
 11,12 attention-verify Qwen3.6-35B-A3B 8dd7c776ebe7605b
+11,12 attention-verify Qwen3.6-35B-A3B-rot-k8v4 f811aa6489411211
+11,12 attention-verify Qwen3.6-35B-A3B-rot4 dafdf7a13a0cdc61
+11,12 attention-verify Qwen3.6-35B-A3B-rot8 581c265332c0aa81
 11,12 attention-verify Qwen3.8-27B 67783780289e815f
+11,12 attention-verify Qwen3.8-27B-rot-k8v4 5bc918fff8a89357
+11,12 attention-verify Qwen3.8-27B-rot4 7b46b360ea56ec1d
+11,12 attention-verify Qwen3.8-27B-rot8 de8d25c3a3bb6e0d
 11,12 attention-verify Qwen3.8-Flash-Next b126b03d043a4e07
+11,12 attention-verify Qwen3.8-Flash-Next-rot-k8v4 ba2cd0250ed2e04e
+11,12 attention-verify Qwen3.8-Flash-Next-rot4 ff5bdc1515eafcf0
+11,12 attention-verify Qwen3.8-Flash-Next-rot8 cb083f629f2ae6d8
 11,12 attention-verify Qwen4-35B-A3B ee4c77a3fc68407f
 11,12 attention-verify Qwen4-35B-A3B-nvfp4 55fafe38be219d12
+11,12 attention-verify Qwen4-35B-A3B-rot-k8v4 c12f38bd0d248e36
+11,12 attention-verify Qwen4-35B-A3B-rot4 b17256347b2ab508
+11,12 attention-verify Qwen4-35B-A3B-rot8 3a86aca63bf246a8
 11,12 attention-verify-wide Flint 5393d267b36f1795
+11,12 attention-verify-wide Flint-rot-k8v4 06f136addd30da44
+11,12 attention-verify-wide Flint-rot4 11f2be9b5fc5ed00
+11,12 attention-verify-wide Flint-rot8 46d7f1229b3c5ad8
 11,12 attention-verify-wide Inkling-2-Mini b28392a99e626229
+11,12 attention-verify-wide Muse Glimmer a7f23007126fb37d
+11,12 attention-verify-wide Muse Glimmer-rot-k8v4 2fac504298456af1
+11,12 attention-verify-wide Muse Glimmer-rot4 2183adb6e1c00465
+11,12 attention-verify-wide Muse Glimmer-rot8 becd0a9e5b9cae8d
 11,12 attention-verify-wide Qwen3.5-122B-A10B 064cef08099f3fd5
+11,12 attention-verify-wide Qwen3.5-122B-A10B-rot-k8v4 734f6c052a5317fe
+11,12 attention-verify-wide Qwen3.5-122B-A10B-rot4 fbb6b12b6133482e
+11,12 attention-verify-wide Qwen3.5-122B-A10B-rot8 697af0ef5cd2837e
 11,12 attention-verify-wide Qwen3.6-35B-A3B 78e6767c5ba6fb5d
+11,12 attention-verify-wide Qwen3.6-35B-A3B-rot-k8v4 c96811ea4d74c705
+11,12 attention-verify-wide Qwen3.6-35B-A3B-rot4 16710f28d39db339
+11,12 attention-verify-wide Qwen3.6-35B-A3B-rot8 5b267f1ddccbe1d9
 11,12 attention-verify-wide Qwen3.8-27B 0d1138e68d45b595
+11,12 attention-verify-wide Qwen3.8-27B-rot-k8v4 7d9f99646c0b3368
+11,12 attention-verify-wide Qwen3.8-27B-rot4 cce43c2de86c1bc2
+11,12 attention-verify-wide Qwen3.8-27B-rot8 19313f7bc2f1878a
 11,12 attention-verify-wide Qwen3.8-Flash-Next 5f62add94b4380ed
+11,12 attention-verify-wide Qwen3.8-Flash-Next-rot-k8v4 bd37ba4bb05a8e94
+11,12 attention-verify-wide Qwen3.8-Flash-Next-rot4 9a20a12a7258392e
+11,12 attention-verify-wide Qwen3.8-Flash-Next-rot8 fa3137999c69e7be
 11,12 attention-verify-wide Qwen4-35B-A3B 753ae2bd73bb7527
 11,12 attention-verify-wide Qwen4-35B-A3B-nvfp4 ffa9186de2eabe14
+11,12 attention-verify-wide Qwen4-35B-A3B-rot-k8v4 7a6084f51b903618
+11,12 attention-verify-wide Qwen4-35B-A3B-rot4 179e1cb22e351d14
+11,12 attention-verify-wide Qwen4-35B-A3B-rot8 0f5d05609bfd750c
 11,12 attention-workspace Flint 647741642204c52d
+11,12 attention-workspace Flint-rot-k8v4 e1337adb937ea7c7
+11,12 attention-workspace Flint-rot4 312954abc7b37167
+11,12 attention-workspace Flint-rot8 0ea28a3e7f230ef7
 11,12 attention-workspace Inkling-2-Mini 30da2f0b4bba8225
+11,12 attention-workspace Muse Glimmer 647741642204c52d
+11,12 attention-workspace Muse Glimmer-rot-k8v4 e1337adb937ea7c7
+11,12 attention-workspace Muse Glimmer-rot4 312954abc7b37167
+11,12 attention-workspace Muse Glimmer-rot8 0ea28a3e7f230ef7
 11,12 attention-workspace Qwen3.5-122B-A10B 7abd50f3c1de6071
+11,12 attention-workspace Qwen3.5-122B-A10B-rot-k8v4 2b2b26cfa3dd5adc
+11,12 attention-workspace Qwen3.5-122B-A10B-rot4 087310db724857dc
+11,12 attention-workspace Qwen3.5-122B-A10B-rot8 215c52e681ff998c
 11,12 attention-workspace Qwen3.6-35B-A3B 0a04a4ae1d819fbd
+11,12 attention-workspace Qwen3.6-35B-A3B-rot-k8v4 2b42c5a263a22778
+11,12 attention-workspace Qwen3.6-35B-A3B-rot4 6c1afe9076712904
+11,12 attention-workspace Qwen3.6-35B-A3B-rot8 be284fecd47f17b4
 11,12 attention-workspace Qwen3.8-27B 834354cd338a8401
+11,12 attention-workspace Qwen3.8-27B-rot-k8v4 54fc9b66086ed148
+11,12 attention-workspace Qwen3.8-27B-rot4 ed378ba39c11457c
+11,12 attention-workspace Qwen3.8-27B-rot8 702512cc53b1d164
 11,12 attention-workspace Qwen3.8-Flash-Next 834354cd338a8401
+11,12 attention-workspace Qwen3.8-Flash-Next-rot-k8v4 54fc9b66086ed148
+11,12 attention-workspace Qwen3.8-Flash-Next-rot4 ed378ba39c11457c
+11,12 attention-workspace Qwen3.8-Flash-Next-rot8 702512cc53b1d164
 11,12 attention-workspace Qwen4-35B-A3B 0a04a4ae1d819fbd
 11,12 attention-workspace Qwen4-35B-A3B-nvfp4 c2ae96942eb9d8ac
+11,12 attention-workspace Qwen4-35B-A3B-rot-k8v4 2b42c5a263a22778
+11,12 attention-workspace Qwen4-35B-A3B-rot4 6c1afe9076712904
+11,12 attention-workspace Qwen4-35B-A3B-rot8 be284fecd47f17b4
 11,12 dense-projection bf16 c7fb06ba4d9885d3
 11,12 dense-projection q80 49c5828f2d7976e1
 11,12 float-tile af4g64 517e7c9ad68bb459
@@ -1941,6 +2624,12 @@
 11,12 projection-decode Inkling-2-Mini-attention-input-fused 58deca696d6b4f52
 11,12 projection-decode Inkling-2-Mini-attention-output 9220176a166a0ee2
 11,12 projection-decode Inkling-2-Mini-head de4367e26574aa00
+11,12 projection-decode Muse Glimmer-attention-input 155a91194becdaf0
+11,12 projection-decode Muse Glimmer-attention-input-fused 155a91194becdaf0
+11,12 projection-decode Muse Glimmer-attention-output f42722fbf1f9e1f2
+11,12 projection-decode Muse Glimmer-ffn-down f42722fbf1f9e1f2
+11,12 projection-decode Muse Glimmer-ffn-gate-up 895eecc65d469c9a
+11,12 projection-decode Muse Glimmer-head a4185c7d85a6b1c2
 11,12 projection-decode Qwen3.5-122B-A10B-attention-input 36e78f48fa5ff19e
 11,12 projection-decode Qwen3.5-122B-A10B-attention-input-fused 36e78f48fa5ff19e
 11,12 projection-decode Qwen3.5-122B-A10B-gdn-input 0e3bb9573df1d642
@@ -1990,6 +2679,7 @@
 11,12 projection-decode-int8 Flint-shared-down d190b97ed05a5412
 11,12 projection-decode-int8 Flint-shared-gate-up 5805502b046c48c9
 11,12 projection-decode-int8 Inkling-2-Mini-attention-output 1d31a73f0b0c32ec
+11,12 projection-decode-int8 Muse Glimmer-attention-output 7f0b8a3e04b14b3f
 11,12 projection-decode-int8 Qwen3.5-122B-A10B-attention-input 9aad6fe7c393d67f
 11,12 projection-decode-int8 Qwen3.5-122B-A10B-attention-input-fused 9aad6fe7c393d67f
 11,12 projection-decode-int8 Qwen3.5-122B-A10B-gdn-input f0084c0fe13e67eb
@@ -2033,6 +2723,12 @@
 11,12 projection-decode-step Inkling-2-Mini-attention-input-fused 172cb2fb36cc938b
 11,12 projection-decode-step Inkling-2-Mini-attention-output 01118f2d6b97ae6b
 11,12 projection-decode-step Inkling-2-Mini-head 510a114992693b05
+11,12 projection-decode-step Muse Glimmer-attention-input ad178cccdb69a463
+11,12 projection-decode-step Muse Glimmer-attention-input-fused ad178cccdb69a463
+11,12 projection-decode-step Muse Glimmer-attention-output e7ba8cfd9c6aeaad
+11,12 projection-decode-step Muse Glimmer-ffn-down e7ba8cfd9c6aeaad
+11,12 projection-decode-step Muse Glimmer-ffn-gate-up 9958096e4a66d727
+11,12 projection-decode-step Muse Glimmer-head df59315e28bac669
 11,12 projection-decode-step Qwen3.5-122B-A10B-attention-input 000aabb9cd689ea7
 11,12 projection-decode-step Qwen3.5-122B-A10B-attention-input-fused 000aabb9cd689ea7
 11,12 projection-decode-step Qwen3.5-122B-A10B-gdn-input b84f45b697a22011
@@ -2088,6 +2784,12 @@
 11,12 projection-matrix Inkling-2-Mini-attention-input-fused e13e3d0420b9455a
 11,12 projection-matrix Inkling-2-Mini-attention-output a854a282db079d50
 11,12 projection-matrix Inkling-2-Mini-head ca5e5e2d72b6557c
+11,12 projection-matrix Muse Glimmer-attention-input 108e36d033d5de0b
+11,12 projection-matrix Muse Glimmer-attention-input-fused 108e36d033d5de0b
+11,12 projection-matrix Muse Glimmer-attention-output 2aa2982813de8825
+11,12 projection-matrix Muse Glimmer-ffn-down 2aa2982813de8825
+11,12 projection-matrix Muse Glimmer-ffn-gate-up 9721f1380fec6d60
+11,12 projection-matrix Muse Glimmer-head 33b55762b2531b8f
 11,12 projection-matrix Qwen3.5-122B-A10B-attention-input d6e36da96a0e024d
 11,12 projection-matrix Qwen3.5-122B-A10B-attention-input-fused d6e36da96a0e024d
 11,12 projection-matrix Qwen3.5-122B-A10B-gdn-input b775fa193ace4581
@@ -2141,6 +2843,12 @@
 11,12 projection-prefill Inkling-2-Mini-attention-input-fused b9666271759e874e
 11,12 projection-prefill Inkling-2-Mini-attention-output 7788f952e37849ac
 11,12 projection-prefill Inkling-2-Mini-head c7fa08c0fa6df5a2
+11,12 projection-prefill Muse Glimmer-attention-input 3eab3aa2184fb3d7
+11,12 projection-prefill Muse Glimmer-attention-input-fused 3eab3aa2184fb3d7
+11,12 projection-prefill Muse Glimmer-attention-output bdfc50316b65bb2d
+11,12 projection-prefill Muse Glimmer-ffn-down 0d5c6be561f678a9
+11,12 projection-prefill Muse Glimmer-ffn-gate-up 16ebc685e9f126e2
+11,12 projection-prefill Muse Glimmer-head bf6c78d4e6536e09
 11,12 projection-prefill Qwen3.5-122B-A10B-attention-input 8dbbcfb69238e025
 11,12 projection-prefill Qwen3.5-122B-A10B-attention-input-fused 8dbbcfb69238e025
 11,12 projection-prefill Qwen3.5-122B-A10B-gdn-input 14f01941901fc12b
@@ -2194,6 +2902,12 @@
 11,12 projection-shape Inkling-2-Mini-attention-input-fused d8a71a38c6c0872d
 11,12 projection-shape Inkling-2-Mini-attention-output 70ae3df7fb6647d5
 11,12 projection-shape Inkling-2-Mini-head 3c843a1a4c710fdd
+11,12 projection-shape Muse Glimmer-attention-input d86241eabce636ec
+11,12 projection-shape Muse Glimmer-attention-input-fused d86241eabce636ec
+11,12 projection-shape Muse Glimmer-attention-output 8f5f853449d8ecaa
+11,12 projection-shape Muse Glimmer-ffn-down 67eb692ea2c103fb
+11,12 projection-shape Muse Glimmer-ffn-gate-up d46d4c1d6c60d0a0
+11,12 projection-shape Muse Glimmer-head 2b249aa5e0c69a4e
 11,12 projection-shape Qwen3.5-122B-A10B-attention-input df9f1081a7845100
 11,12 projection-shape Qwen3.5-122B-A10B-attention-input-fused df9f1081a7845100
 11,12 projection-shape Qwen3.5-122B-A10B-gdn-input 0165a84d0e517e6e
@@ -2226,37 +2940,125 @@
 11,12 projection-shape narrow-1024x5120 af62da391c6a9d56
 11,12 projection-shape narrow-512x5120 751865c9ca2c8e1c
 11,20 attention-prefill Flint ca495b8a1ac122ff
+11,20 attention-prefill Flint-rot-k8v4 7bd074d343331cb0
+11,20 attention-prefill Flint-rot4 2347c29b9fc5c33a
+11,20 attention-prefill Flint-rot8 7a24d579eb05a422
 11,20 attention-prefill Inkling-2-Mini 4d6989750038aec7
+11,20 attention-prefill Muse Glimmer 75dc533d84982523
+11,20 attention-prefill Muse Glimmer-rot-k8v4 b83653643006497d
+11,20 attention-prefill Muse Glimmer-rot4 b018c06614889835
+11,20 attention-prefill Muse Glimmer-rot8 10e3dff5ea1f5415
 11,20 attention-prefill Qwen3.5-122B-A10B afd8650d75b6daf5
+11,20 attention-prefill Qwen3.5-122B-A10B-rot-k8v4 1cfbe086a80a901c
+11,20 attention-prefill Qwen3.5-122B-A10B-rot4 13c61d4ec39fe2c4
+11,20 attention-prefill Qwen3.5-122B-A10B-rot8 b2427b2716b07a5c
 11,20 attention-prefill Qwen3.6-35B-A3B 2862b9f69accecbf
+11,20 attention-prefill Qwen3.6-35B-A3B-rot-k8v4 f8512254df28021a
+11,20 attention-prefill Qwen3.6-35B-A3B-rot4 6f953a9f2d444862
+11,20 attention-prefill Qwen3.6-35B-A3B-rot8 9ff2d0773fbe79ea
 11,20 attention-prefill Qwen3.8-27B 3f1b4558a33a7a59
+11,20 attention-prefill Qwen3.8-27B-rot-k8v4 7d6e97d7322c151b
+11,20 attention-prefill Qwen3.8-27B-rot4 7a95cd07b2fd7ecd
+11,20 attention-prefill Qwen3.8-27B-rot8 8259899f058d064d
 11,20 attention-prefill Qwen3.8-Flash-Next 73754a0324972141
+11,20 attention-prefill Qwen3.8-Flash-Next-rot-k8v4 c035f9da782fd6d1
+11,20 attention-prefill Qwen3.8-Flash-Next-rot4 88cfea5a5358447f
+11,20 attention-prefill Qwen3.8-Flash-Next-rot8 094670ab5d09ca27
 11,20 attention-prefill Qwen4-35B-A3B aeddd9148141512d
 11,20 attention-prefill Qwen4-35B-A3B-nvfp4 15c1ad338d5fb415
+11,20 attention-prefill Qwen4-35B-A3B-rot-k8v4 246ea6b831939129
+11,20 attention-prefill Qwen4-35B-A3B-rot4 af8444c67112d417
+11,20 attention-prefill Qwen4-35B-A3B-rot8 ae6f541e082b3e4f
 11,20 attention-verify Flint bee1d33d4ead2e19
+11,20 attention-verify Flint-rot-k8v4 45a5e2a4f314a296
+11,20 attention-verify Flint-rot4 5a6f0a4c71dc2d9a
+11,20 attention-verify Flint-rot8 4127b504aeca339a
 11,20 attention-verify Inkling-2-Mini 8faa19f5de886702
+11,20 attention-verify Muse Glimmer 0f7ea14112472313
+11,20 attention-verify Muse Glimmer-rot-k8v4 abc537a4c49979c5
+11,20 attention-verify Muse Glimmer-rot4 60e66ed99c57fa5f
+11,20 attention-verify Muse Glimmer-rot8 062c1d9c0a0387b7
 11,20 attention-verify Qwen3.5-122B-A10B c21cc0fbe167e64b
+11,20 attention-verify Qwen3.5-122B-A10B-rot-k8v4 b07abf1d72faf227
+11,20 attention-verify Qwen3.5-122B-A10B-rot4 8e1f313dfc64f8fb
+11,20 attention-verify Qwen3.5-122B-A10B-rot8 84d74d6fa4e665fb
 11,20 attention-verify Qwen3.6-35B-A3B 8dd7c776ebe7605b
+11,20 attention-verify Qwen3.6-35B-A3B-rot-k8v4 f811aa6489411211
+11,20 attention-verify Qwen3.6-35B-A3B-rot4 dafdf7a13a0cdc61
+11,20 attention-verify Qwen3.6-35B-A3B-rot8 581c265332c0aa81
 11,20 attention-verify Qwen3.8-27B 67783780289e815f
+11,20 attention-verify Qwen3.8-27B-rot-k8v4 5bc918fff8a89357
+11,20 attention-verify Qwen3.8-27B-rot4 7b46b360ea56ec1d
+11,20 attention-verify Qwen3.8-27B-rot8 de8d25c3a3bb6e0d
 11,20 attention-verify Qwen3.8-Flash-Next fa940cb55a397dcb
+11,20 attention-verify Qwen3.8-Flash-Next-rot-k8v4 aff539587307a124
+11,20 attention-verify Qwen3.8-Flash-Next-rot4 4bd4d9c7c9be5d90
+11,20 attention-verify Qwen3.8-Flash-Next-rot8 129e77ec2744d7b8
 11,20 attention-verify Qwen4-35B-A3B 237a8659e2179e17
 11,20 attention-verify Qwen4-35B-A3B-nvfp4 5c1df7f46a4a815a
+11,20 attention-verify Qwen4-35B-A3B-rot-k8v4 0db4634ca8baa2dc
+11,20 attention-verify Qwen4-35B-A3B-rot4 a201e810ca39249c
+11,20 attention-verify Qwen4-35B-A3B-rot8 c4914d717022e6a4
 11,20 attention-verify-wide Flint 5393d267b36f1795
+11,20 attention-verify-wide Flint-rot-k8v4 06f136addd30da44
+11,20 attention-verify-wide Flint-rot4 11f2be9b5fc5ed00
+11,20 attention-verify-wide Flint-rot8 46d7f1229b3c5ad8
 11,20 attention-verify-wide Inkling-2-Mini 1b489641513fed49
+11,20 attention-verify-wide Muse Glimmer a7f23007126fb37d
+11,20 attention-verify-wide Muse Glimmer-rot-k8v4 2fac504298456af1
+11,20 attention-verify-wide Muse Glimmer-rot4 2183adb6e1c00465
+11,20 attention-verify-wide Muse Glimmer-rot8 becd0a9e5b9cae8d
 11,20 attention-verify-wide Qwen3.5-122B-A10B 064cef08099f3fd5
+11,20 attention-verify-wide Qwen3.5-122B-A10B-rot-k8v4 734f6c052a5317fe
+11,20 attention-verify-wide Qwen3.5-122B-A10B-rot4 fbb6b12b6133482e
+11,20 attention-verify-wide Qwen3.5-122B-A10B-rot8 697af0ef5cd2837e
 11,20 attention-verify-wide Qwen3.6-35B-A3B 78e6767c5ba6fb5d
+11,20 attention-verify-wide Qwen3.6-35B-A3B-rot-k8v4 c96811ea4d74c705
+11,20 attention-verify-wide Qwen3.6-35B-A3B-rot4 16710f28d39db339
+11,20 attention-verify-wide Qwen3.6-35B-A3B-rot8 5b267f1ddccbe1d9
 11,20 attention-verify-wide Qwen3.8-27B 0d1138e68d45b595
+11,20 attention-verify-wide Qwen3.8-27B-rot-k8v4 7d9f99646c0b3368
+11,20 attention-verify-wide Qwen3.8-27B-rot4 cce43c2de86c1bc2
+11,20 attention-verify-wide Qwen3.8-27B-rot8 19313f7bc2f1878a
 11,20 attention-verify-wide Qwen3.8-Flash-Next 9bd7a1402daf7385
+11,20 attention-verify-wide Qwen3.8-Flash-Next-rot-k8v4 9e5bf1ac7fa26702
+11,20 attention-verify-wide Qwen3.8-Flash-Next-rot4 1ff2ee401010e7be
+11,20 attention-verify-wide Qwen3.8-Flash-Next-rot8 5f6309e8b513ea46
 11,20 attention-verify-wide Qwen4-35B-A3B 47ba80963c208025
 11,20 attention-verify-wide Qwen4-35B-A3B-nvfp4 91fd78f669d9defa
+11,20 attention-verify-wide Qwen4-35B-A3B-rot-k8v4 c4f53ebe82373b46
+11,20 attention-verify-wide Qwen4-35B-A3B-rot4 e028096230e39fa0
+11,20 attention-verify-wide Qwen4-35B-A3B-rot8 84063470daba8070
 11,20 attention-workspace Flint 647741642204c52d
+11,20 attention-workspace Flint-rot-k8v4 e1337adb937ea7c7
+11,20 attention-workspace Flint-rot4 312954abc7b37167
+11,20 attention-workspace Flint-rot8 0ea28a3e7f230ef7
 11,20 attention-workspace Inkling-2-Mini 30da2f0b4bba8225
+11,20 attention-workspace Muse Glimmer 647741642204c52d
+11,20 attention-workspace Muse Glimmer-rot-k8v4 e1337adb937ea7c7
+11,20 attention-workspace Muse Glimmer-rot4 312954abc7b37167
+11,20 attention-workspace Muse Glimmer-rot8 0ea28a3e7f230ef7
 11,20 attention-workspace Qwen3.5-122B-A10B 7abd50f3c1de6071
+11,20 attention-workspace Qwen3.5-122B-A10B-rot-k8v4 2b2b26cfa3dd5adc
+11,20 attention-workspace Qwen3.5-122B-A10B-rot4 087310db724857dc
+11,20 attention-workspace Qwen3.5-122B-A10B-rot8 215c52e681ff998c
 11,20 attention-workspace Qwen3.6-35B-A3B 0a04a4ae1d819fbd
+11,20 attention-workspace Qwen3.6-35B-A3B-rot-k8v4 2b42c5a263a22778
+11,20 attention-workspace Qwen3.6-35B-A3B-rot4 6c1afe9076712904
+11,20 attention-workspace Qwen3.6-35B-A3B-rot8 be284fecd47f17b4
 11,20 attention-workspace Qwen3.8-27B 834354cd338a8401
+11,20 attention-workspace Qwen3.8-27B-rot-k8v4 54fc9b66086ed148
+11,20 attention-workspace Qwen3.8-27B-rot4 ed378ba39c11457c
+11,20 attention-workspace Qwen3.8-27B-rot8 702512cc53b1d164
 11,20 attention-workspace Qwen3.8-Flash-Next 834354cd338a8401
+11,20 attention-workspace Qwen3.8-Flash-Next-rot-k8v4 54fc9b66086ed148
+11,20 attention-workspace Qwen3.8-Flash-Next-rot4 ed378ba39c11457c
+11,20 attention-workspace Qwen3.8-Flash-Next-rot8 702512cc53b1d164
 11,20 attention-workspace Qwen4-35B-A3B 0a04a4ae1d819fbd
 11,20 attention-workspace Qwen4-35B-A3B-nvfp4 c2ae96942eb9d8ac
+11,20 attention-workspace Qwen4-35B-A3B-rot-k8v4 2b42c5a263a22778
+11,20 attention-workspace Qwen4-35B-A3B-rot4 6c1afe9076712904
+11,20 attention-workspace Qwen4-35B-A3B-rot8 be284fecd47f17b4
 11,20 dense-projection bf16 b6e5630c482d6eba
 11,20 dense-projection q80 49c5828f2d7976e1
 11,20 float-tile af4g64 76847f4d7a6445d9
@@ -2312,6 +3114,12 @@
 11,20 projection-decode Inkling-2-Mini-attention-input-fused 58deca696d6b4f52
 11,20 projection-decode Inkling-2-Mini-attention-output 884133e9aeb5fee2
 11,20 projection-decode Inkling-2-Mini-head de4367e26574aa00
+11,20 projection-decode Muse Glimmer-attention-input 155a91194becdaf0
+11,20 projection-decode Muse Glimmer-attention-input-fused 155a91194becdaf0
+11,20 projection-decode Muse Glimmer-attention-output f42722fbf1f9e1f2
+11,20 projection-decode Muse Glimmer-ffn-down f42722fbf1f9e1f2
+11,20 projection-decode Muse Glimmer-ffn-gate-up 895eecc65d469c9a
+11,20 projection-decode Muse Glimmer-head a4185c7d85a6b1c2
 11,20 projection-decode Qwen3.5-122B-A10B-attention-input 36e78f48fa5ff19e
 11,20 projection-decode Qwen3.5-122B-A10B-attention-input-fused 36e78f48fa5ff19e
 11,20 projection-decode Qwen3.5-122B-A10B-gdn-input 0e3bb9573df1d642
@@ -2361,6 +3169,7 @@
 11,20 projection-decode-int8 Flint-shared-down d96c063cde1a1d98
 11,20 projection-decode-int8 Flint-shared-gate-up 8f75c04ea39aa962
 11,20 projection-decode-int8 Inkling-2-Mini-attention-output 1824bedf38bde76a
+11,20 projection-decode-int8 Muse Glimmer-attention-output 575e9d22b3a1283b
 11,20 projection-decode-int8 Qwen3.5-122B-A10B-attention-input 2b75f543dc643cc7
 11,20 projection-decode-int8 Qwen3.5-122B-A10B-attention-input-fused 8c2cd1c6c5d7e545
 11,20 projection-decode-int8 Qwen3.5-122B-A10B-gdn-input 01210fc44a2b46a1
@@ -2404,6 +3213,12 @@
 11,20 projection-decode-step Inkling-2-Mini-attention-input-fused 172cb2fb36cc938b
 11,20 projection-decode-step Inkling-2-Mini-attention-output 418c00c4b76cd0ff
 11,20 projection-decode-step Inkling-2-Mini-head 510a114992693b05
+11,20 projection-decode-step Muse Glimmer-attention-input ad178cccdb69a463
+11,20 projection-decode-step Muse Glimmer-attention-input-fused ad178cccdb69a463
+11,20 projection-decode-step Muse Glimmer-attention-output e7ba8cfd9c6aeaad
+11,20 projection-decode-step Muse Glimmer-ffn-down e7ba8cfd9c6aeaad
+11,20 projection-decode-step Muse Glimmer-ffn-gate-up 9958096e4a66d727
+11,20 projection-decode-step Muse Glimmer-head df59315e28bac669
 11,20 projection-decode-step Qwen3.5-122B-A10B-attention-input 000aabb9cd689ea7
 11,20 projection-decode-step Qwen3.5-122B-A10B-attention-input-fused 000aabb9cd689ea7
 11,20 projection-decode-step Qwen3.5-122B-A10B-gdn-input b84f45b697a22011
@@ -2459,6 +3274,12 @@
 11,20 projection-matrix Inkling-2-Mini-attention-input-fused e13e3d0420b9455a
 11,20 projection-matrix Inkling-2-Mini-attention-output a854a282db079d50
 11,20 projection-matrix Inkling-2-Mini-head ca5e5e2d72b6557c
+11,20 projection-matrix Muse Glimmer-attention-input 108e36d033d5de0b
+11,20 projection-matrix Muse Glimmer-attention-input-fused 108e36d033d5de0b
+11,20 projection-matrix Muse Glimmer-attention-output 2aa2982813de8825
+11,20 projection-matrix Muse Glimmer-ffn-down 2aa2982813de8825
+11,20 projection-matrix Muse Glimmer-ffn-gate-up 9721f1380fec6d60
+11,20 projection-matrix Muse Glimmer-head 33b55762b2531b8f
 11,20 projection-matrix Qwen3.5-122B-A10B-attention-input d6e36da96a0e024d
 11,20 projection-matrix Qwen3.5-122B-A10B-attention-input-fused d6e36da96a0e024d
 11,20 projection-matrix Qwen3.5-122B-A10B-gdn-input b775fa193ace4581
@@ -2512,6 +3333,12 @@
 11,20 projection-prefill Inkling-2-Mini-attention-input-fused b9666271759e874e
 11,20 projection-prefill Inkling-2-Mini-attention-output f4937f5978b59c00
 11,20 projection-prefill Inkling-2-Mini-head c7fa08c0fa6df5a2
+11,20 projection-prefill Muse Glimmer-attention-input 3eab3aa2184fb3d7
+11,20 projection-prefill Muse Glimmer-attention-input-fused 3eab3aa2184fb3d7
+11,20 projection-prefill Muse Glimmer-attention-output bdfc50316b65bb2d
+11,20 projection-prefill Muse Glimmer-ffn-down 0d5c6be561f678a9
+11,20 projection-prefill Muse Glimmer-ffn-gate-up 16ebc685e9f126e2
+11,20 projection-prefill Muse Glimmer-head bf6c78d4e6536e09
 11,20 projection-prefill Qwen3.5-122B-A10B-attention-input 8dbbcfb69238e025
 11,20 projection-prefill Qwen3.5-122B-A10B-attention-input-fused 8dbbcfb69238e025
 11,20 projection-prefill Qwen3.5-122B-A10B-gdn-input 14f01941901fc12b
@@ -2565,6 +3392,12 @@
 11,20 projection-shape Inkling-2-Mini-attention-input-fused b3cd26e5585d72c3
 11,20 projection-shape Inkling-2-Mini-attention-output a93ca4eb6beedd13
 11,20 projection-shape Inkling-2-Mini-head 3c843a1a4c710fdd
+11,20 projection-shape Muse Glimmer-attention-input c44e68e1cbd9cc7a
+11,20 projection-shape Muse Glimmer-attention-input-fused c44e68e1cbd9cc7a
+11,20 projection-shape Muse Glimmer-attention-output b89acb3fc101e0ce
+11,20 projection-shape Muse Glimmer-ffn-down 3145e1b10a486518
+11,20 projection-shape Muse Glimmer-ffn-gate-up d46d4c1d6c60d0a0
+11,20 projection-shape Muse Glimmer-head 2b249aa5e0c69a4e
 11,20 projection-shape Qwen3.5-122B-A10B-attention-input df9f1081a7845100
 11,20 projection-shape Qwen3.5-122B-A10B-attention-input-fused df9f1081a7845100
 11,20 projection-shape Qwen3.5-122B-A10B-gdn-input 16670777a4df32f2
@@ -2597,37 +3430,125 @@
 11,20 projection-shape narrow-1024x5120 3616d5fb4786934c
 11,20 projection-shape narrow-512x5120 f19a09c911b19b26
 9,0 attention-prefill Flint 700248d29d4cac6d
+9,0 attention-prefill Flint-rot-k8v4 ac35a278f925adc4
+9,0 attention-prefill Flint-rot4 82a9607110642022
+9,0 attention-prefill Flint-rot8 05bf5a234ce97a02
 9,0 attention-prefill Inkling-2-Mini 592ac018e44fdad3
+9,0 attention-prefill Muse Glimmer 1a22f6a7e0b0c181
+9,0 attention-prefill Muse Glimmer-rot-k8v4 72d4e9d72fc271d3
+9,0 attention-prefill Muse Glimmer-rot4 f0c402199c5727fb
+9,0 attention-prefill Muse Glimmer-rot8 ee69710c7375d71b
 9,0 attention-prefill Qwen3.5-122B-A10B 5d8486ba103d23ef
+9,0 attention-prefill Qwen3.5-122B-A10B-rot-k8v4 b8cfbddd818e6062
+9,0 attention-prefill Qwen3.5-122B-A10B-rot4 80512d137e16832e
+9,0 attention-prefill Qwen3.5-122B-A10B-rot8 589a044b2804ad66
 9,0 attention-prefill Qwen3.6-35B-A3B 25c2ecb63e0aa80b
+9,0 attention-prefill Qwen3.6-35B-A3B-rot-k8v4 c84e4610e4f9cefa
+9,0 attention-prefill Qwen3.6-35B-A3B-rot4 cd44709c63c3ed56
+9,0 attention-prefill Qwen3.6-35B-A3B-rot8 9a84dbb1093a89ee
 9,0 attention-prefill Qwen3.8-27B 400756a680143151
+9,0 attention-prefill Qwen3.8-27B-rot-k8v4 c2d6fbc7476e4c0f
+9,0 attention-prefill Qwen3.8-27B-rot4 a5560fe08866aa3d
+9,0 attention-prefill Qwen3.8-27B-rot8 3cc266c4ffa396b5
 9,0 attention-prefill Qwen3.8-Flash-Next 1ae57ebede2accc5
+9,0 attention-prefill Qwen3.8-Flash-Next-rot-k8v4 714b2c1aeb9b78bb
+9,0 attention-prefill Qwen3.8-Flash-Next-rot4 a0e3d59d46f66431
+9,0 attention-prefill Qwen3.8-Flash-Next-rot8 5c4cbac11b444109
 9,0 attention-prefill Qwen4-35B-A3B b9fc19611cba5155
 9,0 attention-prefill Qwen4-35B-A3B-nvfp4 6812c1252cf254ad
+9,0 attention-prefill Qwen4-35B-A3B-rot-k8v4 8fa265255bb16649
+9,0 attention-prefill Qwen4-35B-A3B-rot4 b4f39bf2fb07cf97
+9,0 attention-prefill Qwen4-35B-A3B-rot8 25b09c818e44391f
 9,0 attention-verify Flint bd3164e6f8c1af27
+9,0 attention-verify Flint-rot-k8v4 311c17287924a2b4
+9,0 attention-verify Flint-rot4 ee26efa0e4032cb4
+9,0 attention-verify Flint-rot8 0bb53098d28b6a14
 9,0 attention-verify Inkling-2-Mini ce47a44653a1b171
+9,0 attention-verify Muse Glimmer 7e3418872b42749d
+9,0 attention-verify Muse Glimmer-rot-k8v4 ad2dc890fc4dee23
+9,0 attention-verify Muse Glimmer-rot4 64598c04c59a7eb1
+9,0 attention-verify Muse Glimmer-rot8 aab491f2d9372371
 9,0 attention-verify Qwen3.5-122B-A10B 2d4f166faad7be85
+9,0 attention-verify Qwen3.5-122B-A10B-rot-k8v4 e56c5720e219a3cd
+9,0 attention-verify Qwen3.5-122B-A10B-rot4 9594091693501fbd
+9,0 attention-verify Qwen3.5-122B-A10B-rot8 eac6e31cbed6d6bd
 9,0 attention-verify Qwen3.6-35B-A3B 7939d3ddfc95ad4d
+9,0 attention-verify Qwen3.6-35B-A3B-rot-k8v4 07bc188a67954c03
+9,0 attention-verify Qwen3.6-35B-A3B-rot4 bf5b17deca2eb24f
+9,0 attention-verify Qwen3.6-35B-A3B-rot8 0814d2437dab1e6f
 9,0 attention-verify Qwen3.8-27B c839fed6b49ccee9
+9,0 attention-verify Qwen3.8-27B-rot-k8v4 36c2c9165d404075
+9,0 attention-verify Qwen3.8-27B-rot4 16f693f75e9a0ebb
+9,0 attention-verify Qwen3.8-27B-rot8 0a004f46a615ee0b
 9,0 attention-verify Qwen3.8-Flash-Next 1ea6080a9bc75c89
+9,0 attention-verify Qwen3.8-Flash-Next-rot-k8v4 9c0a0db5cd1ce8c9
+9,0 attention-verify Qwen3.8-Flash-Next-rot4 1c54ce9bdff335c9
+9,0 attention-verify Qwen3.8-Flash-Next-rot8 38ae20a02fe6bb11
 9,0 attention-verify Qwen4-35B-A3B c77244b7339feef3
 9,0 attention-verify Qwen4-35B-A3B-nvfp4 44b78aa2baa03c88
+9,0 attention-verify Qwen4-35B-A3B-rot-k8v4 63fe01012bd7ea90
+9,0 attention-verify Qwen4-35B-A3B-rot4 93566a6fe2996822
+9,0 attention-verify Qwen4-35B-A3B-rot8 75c26d20533318ca
 9,0 attention-verify-wide Flint 0aff96cf3d66fba1
+9,0 attention-verify-wide Flint-rot-k8v4 9b8dd913a1ac49c8
+9,0 attention-verify-wide Flint-rot4 b46bf5bef6686164
+9,0 attention-verify-wide Flint-rot8 06e07338d1b7dabc
 9,0 attention-verify-wide Inkling-2-Mini f815075b209c6a5d
+9,0 attention-verify-wide Muse Glimmer 9375c5f899786875
+9,0 attention-verify-wide Muse Glimmer-rot-k8v4 a9f68ad2e12cde89
+9,0 attention-verify-wide Muse Glimmer-rot4 10d5dfd4b7c8d185
+9,0 attention-verify-wide Muse Glimmer-rot8 e946d49a947db965
 9,0 attention-verify-wide Qwen3.5-122B-A10B 7c1de2371f40c3a1
+9,0 attention-verify-wide Qwen3.5-122B-A10B-rot-k8v4 a940db1bbde02faa
+9,0 attention-verify-wide Qwen3.5-122B-A10B-rot4 fa8741c051b31cd6
+9,0 attention-verify-wide Qwen3.5-122B-A10B-rot8 77fb5c9829c5c1c6
 9,0 attention-verify-wide Qwen3.6-35B-A3B 087218b1a64bfe3d
+9,0 attention-verify-wide Qwen3.6-35B-A3B-rot-k8v4 4d6118419f7a2475
+9,0 attention-verify-wide Qwen3.6-35B-A3B-rot4 a67ac7a606a124d1
+9,0 attention-verify-wide Qwen3.6-35B-A3B-rot8 157a15b82b03e459
 9,0 attention-verify-wide Qwen3.8-27B d9219ba5695f651f
+9,0 attention-verify-wide Qwen3.8-27B-rot-k8v4 0ea52fc9a29f8e5a
+9,0 attention-verify-wide Qwen3.8-27B-rot4 c980b9d50d206ee0
+9,0 attention-verify-wide Qwen3.8-27B-rot8 8081e724a8088dc0
 9,0 attention-verify-wide Qwen3.8-Flash-Next b6fe3275d8270f65
+9,0 attention-verify-wide Qwen3.8-Flash-Next-rot-k8v4 d1c1ebf8e1179d9b
+9,0 attention-verify-wide Qwen3.8-Flash-Next-rot4 15773272d3bce7b9
+9,0 attention-verify-wide Qwen3.8-Flash-Next-rot8 acaacf12ea648c59
 9,0 attention-verify-wide Qwen4-35B-A3B 7a9bdf1253f58501
 9,0 attention-verify-wide Qwen4-35B-A3B-nvfp4 cded7eb0a1d740ec
+9,0 attention-verify-wide Qwen4-35B-A3B-rot-k8v4 a02d1255c4ca6dd2
+9,0 attention-verify-wide Qwen4-35B-A3B-rot4 9c54001f593e9210
+9,0 attention-verify-wide Qwen4-35B-A3B-rot8 e83dd7b0526f7020
 9,0 attention-workspace Flint 647741642204c52d
+9,0 attention-workspace Flint-rot-k8v4 e1337adb937ea7c7
+9,0 attention-workspace Flint-rot4 312954abc7b37167
+9,0 attention-workspace Flint-rot8 0ea28a3e7f230ef7
 9,0 attention-workspace Inkling-2-Mini 30da2f0b4bba8225
+9,0 attention-workspace Muse Glimmer 647741642204c52d
+9,0 attention-workspace Muse Glimmer-rot-k8v4 e1337adb937ea7c7
+9,0 attention-workspace Muse Glimmer-rot4 312954abc7b37167
+9,0 attention-workspace Muse Glimmer-rot8 0ea28a3e7f230ef7
 9,0 attention-workspace Qwen3.5-122B-A10B 7abd50f3c1de6071
+9,0 attention-workspace Qwen3.5-122B-A10B-rot-k8v4 2b2b26cfa3dd5adc
+9,0 attention-workspace Qwen3.5-122B-A10B-rot4 087310db724857dc
+9,0 attention-workspace Qwen3.5-122B-A10B-rot8 215c52e681ff998c
 9,0 attention-workspace Qwen3.6-35B-A3B 0a04a4ae1d819fbd
+9,0 attention-workspace Qwen3.6-35B-A3B-rot-k8v4 2b42c5a263a22778
+9,0 attention-workspace Qwen3.6-35B-A3B-rot4 6c1afe9076712904
+9,0 attention-workspace Qwen3.6-35B-A3B-rot8 be284fecd47f17b4
 9,0 attention-workspace Qwen3.8-27B 834354cd338a8401
+9,0 attention-workspace Qwen3.8-27B-rot-k8v4 54fc9b66086ed148
+9,0 attention-workspace Qwen3.8-27B-rot4 ed378ba39c11457c
+9,0 attention-workspace Qwen3.8-27B-rot8 702512cc53b1d164
 9,0 attention-workspace Qwen3.8-Flash-Next 834354cd338a8401
+9,0 attention-workspace Qwen3.8-Flash-Next-rot-k8v4 54fc9b66086ed148
+9,0 attention-workspace Qwen3.8-Flash-Next-rot4 ed378ba39c11457c
+9,0 attention-workspace Qwen3.8-Flash-Next-rot8 702512cc53b1d164
 9,0 attention-workspace Qwen4-35B-A3B 0a04a4ae1d819fbd
 9,0 attention-workspace Qwen4-35B-A3B-nvfp4 c2ae96942eb9d8ac
+9,0 attention-workspace Qwen4-35B-A3B-rot-k8v4 2b42c5a263a22778
+9,0 attention-workspace Qwen4-35B-A3B-rot4 6c1afe9076712904
+9,0 attention-workspace Qwen4-35B-A3B-rot8 be284fecd47f17b4
 9,0 dense-projection bf16 e7eaffdecebfc2eb
 9,0 dense-projection q80 49c5828f2d7976e1
 9,0 float-tile af4g64 a79c1aa5a6591399
@@ -2683,6 +3604,12 @@
 9,0 projection-decode Inkling-2-Mini-attention-input-fused c73af1488c928df4
 9,0 projection-decode Inkling-2-Mini-attention-output 7b8c4fd7a1642633
 9,0 projection-decode Inkling-2-Mini-head abc3a51a99cee7e6
+9,0 projection-decode Muse Glimmer-attention-input 2c27e0c0e8fa5a78
+9,0 projection-decode Muse Glimmer-attention-input-fused 2c27e0c0e8fa5a78
+9,0 projection-decode Muse Glimmer-attention-output 2659dc72931f73ef
+9,0 projection-decode Muse Glimmer-ffn-down f07266d957004c57
+9,0 projection-decode Muse Glimmer-ffn-gate-up c3d37995cf2ff605
+9,0 projection-decode Muse Glimmer-head 541bc733dcdff295
 9,0 projection-decode Qwen3.5-122B-A10B-attention-input 64c7a221d4e5eb17
 9,0 projection-decode Qwen3.5-122B-A10B-attention-input-fused 64c7a221d4e5eb17
 9,0 projection-decode Qwen3.5-122B-A10B-gdn-input e6977f6bd417316e
@@ -2732,6 +3659,7 @@
 9,0 projection-decode-int8 Flint-shared-down 3495d5a466313b92
 9,0 projection-decode-int8 Flint-shared-gate-up a910d6a417e8bd48
 9,0 projection-decode-int8 Inkling-2-Mini-attention-output abda84de4d8b0492
+9,0 projection-decode-int8 Muse Glimmer-attention-output 50ba0a40923298ca
 9,0 projection-decode-int8 Qwen3.5-122B-A10B-attention-input 7ea4f80e36add4fc
 9,0 projection-decode-int8 Qwen3.5-122B-A10B-attention-input-fused 7ea4f80e36add4fc
 9,0 projection-decode-int8 Qwen3.5-122B-A10B-gdn-input cab376d6d28fb0f9
@@ -2775,6 +3703,12 @@
 9,0 projection-decode-step Inkling-2-Mini-attention-input-fused 83c4fcd27795c463
 9,0 projection-decode-step Inkling-2-Mini-attention-output c91e803ba3729d37
 9,0 projection-decode-step Inkling-2-Mini-head b8a7472a75bf99bf
+9,0 projection-decode-step Muse Glimmer-attention-input a97bac2a6c3e7faf
+9,0 projection-decode-step Muse Glimmer-attention-input-fused a97bac2a6c3e7faf
+9,0 projection-decode-step Muse Glimmer-attention-output 82eb7f0b4ab3a6bf
+9,0 projection-decode-step Muse Glimmer-ffn-down 221146982b7f9fb1
+9,0 projection-decode-step Muse Glimmer-ffn-gate-up 7a5e11da72100b2f
+9,0 projection-decode-step Muse Glimmer-head ce8dc87043a8f1d3
 9,0 projection-decode-step Qwen3.5-122B-A10B-attention-input 44e24b07a62ec465
 9,0 projection-decode-step Qwen3.5-122B-A10B-attention-input-fused 44e24b07a62ec465
 9,0 projection-decode-step Qwen3.5-122B-A10B-gdn-input 007e2801df390129
@@ -2830,6 +3764,12 @@
 9,0 projection-matrix Inkling-2-Mini-attention-input-fused 9887aa982be8a92d
 9,0 projection-matrix Inkling-2-Mini-attention-output e01fca473df21075
 9,0 projection-matrix Inkling-2-Mini-head d2ba88d955a27b2a
+9,0 projection-matrix Muse Glimmer-attention-input bada02b381d86295
+9,0 projection-matrix Muse Glimmer-attention-input-fused bada02b381d86295
+9,0 projection-matrix Muse Glimmer-attention-output 8239f0f7e4fc4fe7
+9,0 projection-matrix Muse Glimmer-ffn-down 69d0e76462dfc57e
+9,0 projection-matrix Muse Glimmer-ffn-gate-up 028b78d4e0e8b685
+9,0 projection-matrix Muse Glimmer-head 2ed7477cf18e94a8
 9,0 projection-matrix Qwen3.5-122B-A10B-attention-input 3acfd7faaf6341de
 9,0 projection-matrix Qwen3.5-122B-A10B-attention-input-fused 3acfd7faaf6341de
 9,0 projection-matrix Qwen3.5-122B-A10B-gdn-input 7ed4e77da2bbb5d5
@@ -2883,6 +3823,12 @@
 9,0 projection-prefill Inkling-2-Mini-attention-input-fused 096b1b938754df79
 9,0 projection-prefill Inkling-2-Mini-attention-output f581cc72c9383c21
 9,0 projection-prefill Inkling-2-Mini-head efcf663de8366cd0
+9,0 projection-prefill Muse Glimmer-attention-input 05d5a90357947127
+9,0 projection-prefill Muse Glimmer-attention-input-fused 05d5a90357947127
+9,0 projection-prefill Muse Glimmer-attention-output 393f7f2ac3455066
+9,0 projection-prefill Muse Glimmer-ffn-down 02e67fa7c514c697
+9,0 projection-prefill Muse Glimmer-ffn-gate-up 1eb865cfcb66d9ac
+9,0 projection-prefill Muse Glimmer-head e86616f4f5385cc7
 9,0 projection-prefill Qwen3.5-122B-A10B-attention-input 86a7e12dcf4edbde
 9,0 projection-prefill Qwen3.5-122B-A10B-attention-input-fused 86a7e12dcf4edbde
 9,0 projection-prefill Qwen3.5-122B-A10B-gdn-input ade280a57a5bc088
@@ -2936,6 +3882,12 @@
 9,0 projection-shape Inkling-2-Mini-attention-input-fused 361eff8389339ef3
 9,0 projection-shape Inkling-2-Mini-attention-output 439baa67b887beca
 9,0 projection-shape Inkling-2-Mini-head bc831da5e781669b
+9,0 projection-shape Muse Glimmer-attention-input ce0e29c91c450fa8
+9,0 projection-shape Muse Glimmer-attention-input-fused ce0e29c91c450fa8
+9,0 projection-shape Muse Glimmer-attention-output 100637ca08a02ca0
+9,0 projection-shape Muse Glimmer-ffn-down 3076c8a335473ef7
+9,0 projection-shape Muse Glimmer-ffn-gate-up b5b167504fa8b156
+9,0 projection-shape Muse Glimmer-head c0bf8d61417dec76
 9,0 projection-shape Qwen3.5-122B-A10B-attention-input 682c1e51c9483950
 9,0 projection-shape Qwen3.5-122B-A10B-attention-input-fused 682c1e51c9483950
 9,0 projection-shape Qwen3.5-122B-A10B-gdn-input 86d317d7b6d097c4
@@ -2968,37 +3920,125 @@
 9,0 projection-shape narrow-1024x5120 993074706da327f9
 9,0 projection-shape narrow-512x5120 80b3c3cd15d04515
 9,1 attention-prefill Flint 5fe76599c807ee1b
+9,1 attention-prefill Flint-rot-k8v4 a5f39e0272c241c2
+9,1 attention-prefill Flint-rot4 554a4e37dc373f88
+9,1 attention-prefill Flint-rot8 d8e28178123badf0
 9,1 attention-prefill Inkling-2-Mini e0580f0f44f47b1b
+9,1 attention-prefill Muse Glimmer 594264879cc20525
+9,1 attention-prefill Muse Glimmer-rot-k8v4 f290d66f01002265
+9,1 attention-prefill Muse Glimmer-rot4 20da8e3da31511a7
+9,1 attention-prefill Muse Glimmer-rot8 c2cd257d9de56af7
 9,1 attention-prefill Qwen3.5-122B-A10B 1d6f03df5764d255
+9,1 attention-prefill Qwen3.5-122B-A10B-rot-k8v4 c1cddd260a0aa529
+9,1 attention-prefill Qwen3.5-122B-A10B-rot4 cf1c05b45138a22d
+9,1 attention-prefill Qwen3.5-122B-A10B-rot8 44bed5be1a6e210d
 9,1 attention-prefill Qwen3.6-35B-A3B 0c2586812b136bb5
+9,1 attention-prefill Qwen3.6-35B-A3B-rot-k8v4 9ce98cbd1f9e002f
+9,1 attention-prefill Qwen3.6-35B-A3B-rot4 4f6ea8832a807ff9
+9,1 attention-prefill Qwen3.6-35B-A3B-rot8 0ea621392e278a19
 9,1 attention-prefill Qwen3.8-27B 06736a31fd4b50e1
+9,1 attention-prefill Qwen3.8-27B-rot-k8v4 ae2c1ff43f64d0cc
+9,1 attention-prefill Qwen3.8-27B-rot4 a0cb3156550895e4
+9,1 attention-prefill Qwen3.8-27B-rot8 9ae04c98d2de43fc
 9,1 attention-prefill Qwen3.8-Flash-Next d64a62da723238c5
+9,1 attention-prefill Qwen3.8-Flash-Next-rot-k8v4 4279f9870b423e4b
+9,1 attention-prefill Qwen3.8-Flash-Next-rot4 7402e6ebabe96e99
+9,1 attention-prefill Qwen3.8-Flash-Next-rot8 d94bfc76994a43f1
 9,1 attention-prefill Qwen4-35B-A3B 40611ce40b762551
 9,1 attention-prefill Qwen4-35B-A3B-nvfp4 6ac9302a22abe0f4
+9,1 attention-prefill Qwen4-35B-A3B-rot-k8v4 c038c873bee62a34
+9,1 attention-prefill Qwen4-35B-A3B-rot4 6b776fa445cd27a2
+9,1 attention-prefill Qwen4-35B-A3B-rot8 844996ec22e25f72
 9,1 attention-verify Flint bd3164e6f8c1af27
+9,1 attention-verify Flint-rot-k8v4 311c17287924a2b4
+9,1 attention-verify Flint-rot4 ee26efa0e4032cb4
+9,1 attention-verify Flint-rot8 0bb53098d28b6a14
 9,1 attention-verify Inkling-2-Mini 798a38198571a3c1
+9,1 attention-verify Muse Glimmer 7e3418872b42749d
+9,1 attention-verify Muse Glimmer-rot-k8v4 ad2dc890fc4dee23
+9,1 attention-verify Muse Glimmer-rot4 64598c04c59a7eb1
+9,1 attention-verify Muse Glimmer-rot8 aab491f2d9372371
 9,1 attention-verify Qwen3.5-122B-A10B 2d4f166faad7be85
+9,1 attention-verify Qwen3.5-122B-A10B-rot-k8v4 e56c5720e219a3cd
+9,1 attention-verify Qwen3.5-122B-A10B-rot4 9594091693501fbd
+9,1 attention-verify Qwen3.5-122B-A10B-rot8 eac6e31cbed6d6bd
 9,1 attention-verify Qwen3.6-35B-A3B 7939d3ddfc95ad4d
+9,1 attention-verify Qwen3.6-35B-A3B-rot-k8v4 07bc188a67954c03
+9,1 attention-verify Qwen3.6-35B-A3B-rot4 bf5b17deca2eb24f
+9,1 attention-verify Qwen3.6-35B-A3B-rot8 0814d2437dab1e6f
 9,1 attention-verify Qwen3.8-27B c839fed6b49ccee9
+9,1 attention-verify Qwen3.8-27B-rot-k8v4 36c2c9165d404075
+9,1 attention-verify Qwen3.8-27B-rot4 16f693f75e9a0ebb
+9,1 attention-verify Qwen3.8-27B-rot8 0a004f46a615ee0b
 9,1 attention-verify Qwen3.8-Flash-Next 6409f86449022db9
+9,1 attention-verify Qwen3.8-Flash-Next-rot-k8v4 0e4a4b0988699695
+9,1 attention-verify Qwen3.8-Flash-Next-rot4 ad00dc5a5b0ca51f
+9,1 attention-verify Qwen3.8-Flash-Next-rot8 2526b060098a6967
 9,1 attention-verify Qwen4-35B-A3B 8d51df447f062459
 9,1 attention-verify Qwen4-35B-A3B-nvfp4 f9840a1c23048e0d
+9,1 attention-verify Qwen4-35B-A3B-rot-k8v4 eebf5b7b497d53d7
+9,1 attention-verify Qwen4-35B-A3B-rot4 9d7f72cd23e5a691
+9,1 attention-verify Qwen4-35B-A3B-rot8 895a65ed6434f9c9
 9,1 attention-verify-wide Flint 0aff96cf3d66fba1
+9,1 attention-verify-wide Flint-rot-k8v4 9b8dd913a1ac49c8
+9,1 attention-verify-wide Flint-rot4 b46bf5bef6686164
+9,1 attention-verify-wide Flint-rot8 06e07338d1b7dabc
 9,1 attention-verify-wide Inkling-2-Mini eaa98d8ba3b94e2d
+9,1 attention-verify-wide Muse Glimmer 9375c5f899786875
+9,1 attention-verify-wide Muse Glimmer-rot-k8v4 a9f68ad2e12cde89
+9,1 attention-verify-wide Muse Glimmer-rot4 10d5dfd4b7c8d185
+9,1 attention-verify-wide Muse Glimmer-rot8 e946d49a947db965
 9,1 attention-verify-wide Qwen3.5-122B-A10B 7c1de2371f40c3a1
+9,1 attention-verify-wide Qwen3.5-122B-A10B-rot-k8v4 a940db1bbde02faa
+9,1 attention-verify-wide Qwen3.5-122B-A10B-rot4 fa8741c051b31cd6
+9,1 attention-verify-wide Qwen3.5-122B-A10B-rot8 77fb5c9829c5c1c6
 9,1 attention-verify-wide Qwen3.6-35B-A3B 087218b1a64bfe3d
+9,1 attention-verify-wide Qwen3.6-35B-A3B-rot-k8v4 4d6118419f7a2475
+9,1 attention-verify-wide Qwen3.6-35B-A3B-rot4 a67ac7a606a124d1
+9,1 attention-verify-wide Qwen3.6-35B-A3B-rot8 157a15b82b03e459
 9,1 attention-verify-wide Qwen3.8-27B d9219ba5695f651f
+9,1 attention-verify-wide Qwen3.8-27B-rot-k8v4 0ea52fc9a29f8e5a
+9,1 attention-verify-wide Qwen3.8-27B-rot4 c980b9d50d206ee0
+9,1 attention-verify-wide Qwen3.8-27B-rot8 8081e724a8088dc0
 9,1 attention-verify-wide Qwen3.8-Flash-Next 1ba24e920b424ac9
+9,1 attention-verify-wide Qwen3.8-Flash-Next-rot-k8v4 e91216cf8abf1e09
+9,1 attention-verify-wide Qwen3.8-Flash-Next-rot4 3bda145d42811271
+9,1 attention-verify-wide Qwen3.8-Flash-Next-rot8 0bf2010746732cd1
 9,1 attention-verify-wide Qwen4-35B-A3B b5b73d984f0c6e43
 9,1 attention-verify-wide Qwen4-35B-A3B-nvfp4 d121d5ef896fb1fe
+9,1 attention-verify-wide Qwen4-35B-A3B-rot-k8v4 a48fdaffa3adb68c
+9,1 attention-verify-wide Qwen4-35B-A3B-rot4 9f684ccd53d8eeaa
+9,1 attention-verify-wide Qwen4-35B-A3B-rot8 7e0f664228466fc2
 9,1 attention-workspace Flint 647741642204c52d
+9,1 attention-workspace Flint-rot-k8v4 e1337adb937ea7c7
+9,1 attention-workspace Flint-rot4 312954abc7b37167
+9,1 attention-workspace Flint-rot8 0ea28a3e7f230ef7
 9,1 attention-workspace Inkling-2-Mini 30da2f0b4bba8225
+9,1 attention-workspace Muse Glimmer 647741642204c52d
+9,1 attention-workspace Muse Glimmer-rot-k8v4 e1337adb937ea7c7
+9,1 attention-workspace Muse Glimmer-rot4 312954abc7b37167
+9,1 attention-workspace Muse Glimmer-rot8 0ea28a3e7f230ef7
 9,1 attention-workspace Qwen3.5-122B-A10B 7abd50f3c1de6071
+9,1 attention-workspace Qwen3.5-122B-A10B-rot-k8v4 2b2b26cfa3dd5adc
+9,1 attention-workspace Qwen3.5-122B-A10B-rot4 087310db724857dc
+9,1 attention-workspace Qwen3.5-122B-A10B-rot8 215c52e681ff998c
 9,1 attention-workspace Qwen3.6-35B-A3B 0a04a4ae1d819fbd
+9,1 attention-workspace Qwen3.6-35B-A3B-rot-k8v4 2b42c5a263a22778
+9,1 attention-workspace Qwen3.6-35B-A3B-rot4 6c1afe9076712904
+9,1 attention-workspace Qwen3.6-35B-A3B-rot8 be284fecd47f17b4
 9,1 attention-workspace Qwen3.8-27B 834354cd338a8401
+9,1 attention-workspace Qwen3.8-27B-rot-k8v4 54fc9b66086ed148
+9,1 attention-workspace Qwen3.8-27B-rot4 ed378ba39c11457c
+9,1 attention-workspace Qwen3.8-27B-rot8 702512cc53b1d164
 9,1 attention-workspace Qwen3.8-Flash-Next 834354cd338a8401
+9,1 attention-workspace Qwen3.8-Flash-Next-rot-k8v4 54fc9b66086ed148
+9,1 attention-workspace Qwen3.8-Flash-Next-rot4 ed378ba39c11457c
+9,1 attention-workspace Qwen3.8-Flash-Next-rot8 702512cc53b1d164
 9,1 attention-workspace Qwen4-35B-A3B 0a04a4ae1d819fbd
 9,1 attention-workspace Qwen4-35B-A3B-nvfp4 c2ae96942eb9d8ac
+9,1 attention-workspace Qwen4-35B-A3B-rot-k8v4 2b42c5a263a22778
+9,1 attention-workspace Qwen4-35B-A3B-rot4 6c1afe9076712904
+9,1 attention-workspace Qwen4-35B-A3B-rot8 be284fecd47f17b4
 9,1 dense-projection bf16 e7eaffdecebfc2eb
 9,1 dense-projection q80 49c5828f2d7976e1
 9,1 float-tile af4g64 a79c1aa5a6591399
@@ -3054,6 +4094,12 @@
 9,1 projection-decode Inkling-2-Mini-attention-input-fused a210106e4b5ed53e
 9,1 projection-decode Inkling-2-Mini-attention-output 43d34142b61d1ce0
 9,1 projection-decode Inkling-2-Mini-head abc3a51a99cee7e6
+9,1 projection-decode Muse Glimmer-attention-input 03fff63ce00d4116
+9,1 projection-decode Muse Glimmer-attention-input-fused 03fff63ce00d4116
+9,1 projection-decode Muse Glimmer-attention-output aae300a536a157b0
+9,1 projection-decode Muse Glimmer-ffn-down f864412f44712dde
+9,1 projection-decode Muse Glimmer-ffn-gate-up e7923af1540b5df6
+9,1 projection-decode Muse Glimmer-head 541bc733dcdff295
 9,1 projection-decode Qwen3.5-122B-A10B-attention-input 5271943fd2d7715f
 9,1 projection-decode Qwen3.5-122B-A10B-attention-input-fused 5271943fd2d7715f
 9,1 projection-decode Qwen3.5-122B-A10B-gdn-input 3c99813c7e91e2cf
@@ -3103,6 +4149,7 @@
 9,1 projection-decode-int8 Flint-shared-down 818eb3052aaa760f
 9,1 projection-decode-int8 Flint-shared-gate-up 8a7a28d548e7e095
 9,1 projection-decode-int8 Inkling-2-Mini-attention-output 6a2044e8e80f1359
+9,1 projection-decode-int8 Muse Glimmer-attention-output cf7a2cdefb594c51
 9,1 projection-decode-int8 Qwen3.5-122B-A10B-attention-input 4d667302bb9697f0
 9,1 projection-decode-int8 Qwen3.5-122B-A10B-attention-input-fused 4d667302bb9697f0
 9,1 projection-decode-int8 Qwen3.5-122B-A10B-gdn-input a99d1681c7c4be36
@@ -3146,6 +4193,12 @@
 9,1 projection-decode-step Inkling-2-Mini-attention-input-fused 88620e20289ed129
 9,1 projection-decode-step Inkling-2-Mini-attention-output 94ea7c90bcf227e9
 9,1 projection-decode-step Inkling-2-Mini-head b8a7472a75bf99bf
+9,1 projection-decode-step Muse Glimmer-attention-input 6bd1ddce94b379ed
+9,1 projection-decode-step Muse Glimmer-attention-input-fused 6bd1ddce94b379ed
+9,1 projection-decode-step Muse Glimmer-attention-output ad3d76c943580d8b
+9,1 projection-decode-step Muse Glimmer-ffn-down ad3d76c943580d8b
+9,1 projection-decode-step Muse Glimmer-ffn-gate-up 16b548d09c661065
+9,1 projection-decode-step Muse Glimmer-head ce8dc87043a8f1d3
 9,1 projection-decode-step Qwen3.5-122B-A10B-attention-input 3db977a7d84b3779
 9,1 projection-decode-step Qwen3.5-122B-A10B-attention-input-fused 3db977a7d84b3779
 9,1 projection-decode-step Qwen3.5-122B-A10B-gdn-input 52204ec8bab3cfdb
@@ -3201,6 +4254,12 @@
 9,1 projection-matrix Inkling-2-Mini-attention-input-fused 08b95f752843d336
 9,1 projection-matrix Inkling-2-Mini-attention-output a10da32d935d4a0e
 9,1 projection-matrix Inkling-2-Mini-head d2ba88d955a27b2a
+9,1 projection-matrix Muse Glimmer-attention-input fd77d822c8f3a2f1
+9,1 projection-matrix Muse Glimmer-attention-input-fused fd77d822c8f3a2f1
+9,1 projection-matrix Muse Glimmer-attention-output 432cd64a4fcd4c3d
+9,1 projection-matrix Muse Glimmer-ffn-down 5601214b2c4ad817
+9,1 projection-matrix Muse Glimmer-ffn-gate-up 3ed6c798e39bee1e
+9,1 projection-matrix Muse Glimmer-head 2ed7477cf18e94a8
 9,1 projection-matrix Qwen3.5-122B-A10B-attention-input 7436bf6f5fbcb192
 9,1 projection-matrix Qwen3.5-122B-A10B-attention-input-fused 7436bf6f5fbcb192
 9,1 projection-matrix Qwen3.5-122B-A10B-gdn-input 75a91a37779523a7
@@ -3254,6 +4313,12 @@
 9,1 projection-prefill Inkling-2-Mini-attention-input-fused 81645df24f4313be
 9,1 projection-prefill Inkling-2-Mini-attention-output 855b76bbcadeba51
 9,1 projection-prefill Inkling-2-Mini-head efcf663de8366cd0
+9,1 projection-prefill Muse Glimmer-attention-input aa906ecafe56ae9b
+9,1 projection-prefill Muse Glimmer-attention-input-fused aa906ecafe56ae9b
+9,1 projection-prefill Muse Glimmer-attention-output 033bf1ba07d635f7
+9,1 projection-prefill Muse Glimmer-ffn-down 79c3f55dcd5c3263
+9,1 projection-prefill Muse Glimmer-ffn-gate-up db920f1a69a352bc
+9,1 projection-prefill Muse Glimmer-head e86616f4f5385cc7
 9,1 projection-prefill Qwen3.5-122B-A10B-attention-input 5fc35f58fa7ecc04
 9,1 projection-prefill Qwen3.5-122B-A10B-attention-input-fused 5fc35f58fa7ecc04
 9,1 projection-prefill Qwen3.5-122B-A10B-gdn-input 56c7670865fbc451
@@ -3307,6 +4372,12 @@
 9,1 projection-shape Inkling-2-Mini-attention-input-fused 3df0757e6df887b3
 9,1 projection-shape Inkling-2-Mini-attention-output b2abdde1c53ef21e
 9,1 projection-shape Inkling-2-Mini-head bc831da5e781669b
+9,1 projection-shape Muse Glimmer-attention-input be9d16026d111464
+9,1 projection-shape Muse Glimmer-attention-input-fused be9d16026d111464
+9,1 projection-shape Muse Glimmer-attention-output d5ceaa6b03680438
+9,1 projection-shape Muse Glimmer-ffn-down a302d948a77dcc49
+9,1 projection-shape Muse Glimmer-ffn-gate-up a30ef811ea6acc2c
+9,1 projection-shape Muse Glimmer-head c0bf8d61417dec76
 9,1 projection-shape Qwen3.5-122B-A10B-attention-input a88a813c723b088a
 9,1 projection-shape Qwen3.5-122B-A10B-attention-input-fused a88a813c723b088a
 9,1 projection-shape Qwen3.5-122B-A10B-gdn-input ffd57ac315d5ff3e
@@ -3339,37 +4410,125 @@
 9,1 projection-shape narrow-1024x5120 115520a0b447ddc9
 9,1 projection-shape narrow-512x5120 2af411c364def299
 9,10 attention-prefill Flint 5fe76599c807ee1b
+9,10 attention-prefill Flint-rot-k8v4 a5f39e0272c241c2
+9,10 attention-prefill Flint-rot4 554a4e37dc373f88
+9,10 attention-prefill Flint-rot8 d8e28178123badf0
 9,10 attention-prefill Inkling-2-Mini e0580f0f44f47b1b
+9,10 attention-prefill Muse Glimmer 594264879cc20525
+9,10 attention-prefill Muse Glimmer-rot-k8v4 f290d66f01002265
+9,10 attention-prefill Muse Glimmer-rot4 20da8e3da31511a7
+9,10 attention-prefill Muse Glimmer-rot8 c2cd257d9de56af7
 9,10 attention-prefill Qwen3.5-122B-A10B 1d6f03df5764d255
+9,10 attention-prefill Qwen3.5-122B-A10B-rot-k8v4 c1cddd260a0aa529
+9,10 attention-prefill Qwen3.5-122B-A10B-rot4 cf1c05b45138a22d
+9,10 attention-prefill Qwen3.5-122B-A10B-rot8 44bed5be1a6e210d
 9,10 attention-prefill Qwen3.6-35B-A3B 0c2586812b136bb5
+9,10 attention-prefill Qwen3.6-35B-A3B-rot-k8v4 9ce98cbd1f9e002f
+9,10 attention-prefill Qwen3.6-35B-A3B-rot4 4f6ea8832a807ff9
+9,10 attention-prefill Qwen3.6-35B-A3B-rot8 0ea621392e278a19
 9,10 attention-prefill Qwen3.8-27B 06736a31fd4b50e1
+9,10 attention-prefill Qwen3.8-27B-rot-k8v4 ae2c1ff43f64d0cc
+9,10 attention-prefill Qwen3.8-27B-rot4 a0cb3156550895e4
+9,10 attention-prefill Qwen3.8-27B-rot8 9ae04c98d2de43fc
 9,10 attention-prefill Qwen3.8-Flash-Next 7ce630e5f799df45
+9,10 attention-prefill Qwen3.8-Flash-Next-rot-k8v4 ee07de84fddbd8ff
+9,10 attention-prefill Qwen3.8-Flash-Next-rot4 f8f050e7431b9695
+9,10 attention-prefill Qwen3.8-Flash-Next-rot8 c9f04fa4d16d1f2d
 9,10 attention-prefill Qwen4-35B-A3B ab99786b76f3eea9
 9,10 attention-prefill Qwen4-35B-A3B-nvfp4 1c69110e681ccf94
+9,10 attention-prefill Qwen4-35B-A3B-rot-k8v4 035faa2f7bdba06c
+9,10 attention-prefill Qwen4-35B-A3B-rot4 b6be5037621c8f8a
+9,10 attention-prefill Qwen4-35B-A3B-rot8 f565e4ac62e2ebba
 9,10 attention-verify Flint bd3164e6f8c1af27
+9,10 attention-verify Flint-rot-k8v4 311c17287924a2b4
+9,10 attention-verify Flint-rot4 ee26efa0e4032cb4
+9,10 attention-verify Flint-rot8 0bb53098d28b6a14
 9,10 attention-verify Inkling-2-Mini 08ac0a01d346206d
+9,10 attention-verify Muse Glimmer 7e3418872b42749d
+9,10 attention-verify Muse Glimmer-rot-k8v4 ad2dc890fc4dee23
+9,10 attention-verify Muse Glimmer-rot4 64598c04c59a7eb1
+9,10 attention-verify Muse Glimmer-rot8 aab491f2d9372371
 9,10 attention-verify Qwen3.5-122B-A10B 2d4f166faad7be85
+9,10 attention-verify Qwen3.5-122B-A10B-rot-k8v4 e56c5720e219a3cd
+9,10 attention-verify Qwen3.5-122B-A10B-rot4 9594091693501fbd
+9,10 attention-verify Qwen3.5-122B-A10B-rot8 eac6e31cbed6d6bd
 9,10 attention-verify Qwen3.6-35B-A3B 7939d3ddfc95ad4d
+9,10 attention-verify Qwen3.6-35B-A3B-rot-k8v4 07bc188a67954c03
+9,10 attention-verify Qwen3.6-35B-A3B-rot4 bf5b17deca2eb24f
+9,10 attention-verify Qwen3.6-35B-A3B-rot8 0814d2437dab1e6f
 9,10 attention-verify Qwen3.8-27B c839fed6b49ccee9
+9,10 attention-verify Qwen3.8-27B-rot-k8v4 36c2c9165d404075
+9,10 attention-verify Qwen3.8-27B-rot4 16f693f75e9a0ebb
+9,10 attention-verify Qwen3.8-27B-rot8 0a004f46a615ee0b
 9,10 attention-verify Qwen3.8-Flash-Next c40ada61ec096241
+9,10 attention-verify Qwen3.8-Flash-Next-rot-k8v4 079f148349caabc8
+9,10 attention-verify Qwen3.8-Flash-Next-rot4 6ba03a2a6c7026b2
+9,10 attention-verify Qwen3.8-Flash-Next-rot8 72b064e7f44d39d2
 9,10 attention-verify Qwen4-35B-A3B b5134ea04e18b075
 9,10 attention-verify Qwen4-35B-A3B-nvfp4 812b7d5e0445bd4f
+9,10 attention-verify Qwen4-35B-A3B-rot-k8v4 7fcd5c03921a5d0f
+9,10 attention-verify Qwen4-35B-A3B-rot4 3414e0fd72ed2357
+9,10 attention-verify Qwen4-35B-A3B-rot8 26d01b3700856357
 9,10 attention-verify-wide Flint 0aff96cf3d66fba1
+9,10 attention-verify-wide Flint-rot-k8v4 9b8dd913a1ac49c8
+9,10 attention-verify-wide Flint-rot4 b46bf5bef6686164
+9,10 attention-verify-wide Flint-rot8 06e07338d1b7dabc
 9,10 attention-verify-wide Inkling-2-Mini bccb247c0d7bbb95
+9,10 attention-verify-wide Muse Glimmer 9375c5f899786875
+9,10 attention-verify-wide Muse Glimmer-rot-k8v4 a9f68ad2e12cde89
+9,10 attention-verify-wide Muse Glimmer-rot4 10d5dfd4b7c8d185
+9,10 attention-verify-wide Muse Glimmer-rot8 e946d49a947db965
 9,10 attention-verify-wide Qwen3.5-122B-A10B 7c1de2371f40c3a1
+9,10 attention-verify-wide Qwen3.5-122B-A10B-rot-k8v4 a940db1bbde02faa
+9,10 attention-verify-wide Qwen3.5-122B-A10B-rot4 fa8741c051b31cd6
+9,10 attention-verify-wide Qwen3.5-122B-A10B-rot8 77fb5c9829c5c1c6
 9,10 attention-verify-wide Qwen3.6-35B-A3B 087218b1a64bfe3d
+9,10 attention-verify-wide Qwen3.6-35B-A3B-rot-k8v4 4d6118419f7a2475
+9,10 attention-verify-wide Qwen3.6-35B-A3B-rot4 a67ac7a606a124d1
+9,10 attention-verify-wide Qwen3.6-35B-A3B-rot8 157a15b82b03e459
 9,10 attention-verify-wide Qwen3.8-27B d9219ba5695f651f
+9,10 attention-verify-wide Qwen3.8-27B-rot-k8v4 0ea52fc9a29f8e5a
+9,10 attention-verify-wide Qwen3.8-27B-rot4 c980b9d50d206ee0
+9,10 attention-verify-wide Qwen3.8-27B-rot8 8081e724a8088dc0
 9,10 attention-verify-wide Qwen3.8-Flash-Next 1816232e55553687
+9,10 attention-verify-wide Qwen3.8-Flash-Next-rot-k8v4 877e5ceab6539310
+9,10 attention-verify-wide Qwen3.8-Flash-Next-rot4 d1211e099bc6204e
+9,10 attention-verify-wide Qwen3.8-Flash-Next-rot8 0ac5a0df259f9796
 9,10 attention-verify-wide Qwen4-35B-A3B ad4a67062954b139
 9,10 attention-verify-wide Qwen4-35B-A3B-nvfp4 dc69237ce885e0ed
+9,10 attention-verify-wide Qwen4-35B-A3B-rot-k8v4 05453a35cf20473d
+9,10 attention-verify-wide Qwen4-35B-A3B-rot4 d53d571e2a8f62f5
+9,10 attention-verify-wide Qwen4-35B-A3B-rot8 eb01417a71b27e55
 9,10 attention-workspace Flint 647741642204c52d
+9,10 attention-workspace Flint-rot-k8v4 e1337adb937ea7c7
+9,10 attention-workspace Flint-rot4 312954abc7b37167
+9,10 attention-workspace Flint-rot8 0ea28a3e7f230ef7
 9,10 attention-workspace Inkling-2-Mini 30da2f0b4bba8225
+9,10 attention-workspace Muse Glimmer 647741642204c52d
+9,10 attention-workspace Muse Glimmer-rot-k8v4 e1337adb937ea7c7
+9,10 attention-workspace Muse Glimmer-rot4 312954abc7b37167
+9,10 attention-workspace Muse Glimmer-rot8 0ea28a3e7f230ef7
 9,10 attention-workspace Qwen3.5-122B-A10B 7abd50f3c1de6071
+9,10 attention-workspace Qwen3.5-122B-A10B-rot-k8v4 2b2b26cfa3dd5adc
+9,10 attention-workspace Qwen3.5-122B-A10B-rot4 087310db724857dc
+9,10 attention-workspace Qwen3.5-122B-A10B-rot8 215c52e681ff998c
 9,10 attention-workspace Qwen3.6-35B-A3B 0a04a4ae1d819fbd
+9,10 attention-workspace Qwen3.6-35B-A3B-rot-k8v4 2b42c5a263a22778
+9,10 attention-workspace Qwen3.6-35B-A3B-rot4 6c1afe9076712904
+9,10 attention-workspace Qwen3.6-35B-A3B-rot8 be284fecd47f17b4
 9,10 attention-workspace Qwen3.8-27B 834354cd338a8401
+9,10 attention-workspace Qwen3.8-27B-rot-k8v4 54fc9b66086ed148
+9,10 attention-workspace Qwen3.8-27B-rot4 ed378ba39c11457c
+9,10 attention-workspace Qwen3.8-27B-rot8 702512cc53b1d164
 9,10 attention-workspace Qwen3.8-Flash-Next 834354cd338a8401
+9,10 attention-workspace Qwen3.8-Flash-Next-rot-k8v4 54fc9b66086ed148
+9,10 attention-workspace Qwen3.8-Flash-Next-rot4 ed378ba39c11457c
+9,10 attention-workspace Qwen3.8-Flash-Next-rot8 702512cc53b1d164
 9,10 attention-workspace Qwen4-35B-A3B 0a04a4ae1d819fbd
 9,10 attention-workspace Qwen4-35B-A3B-nvfp4 c2ae96942eb9d8ac
+9,10 attention-workspace Qwen4-35B-A3B-rot-k8v4 2b42c5a263a22778
+9,10 attention-workspace Qwen4-35B-A3B-rot4 6c1afe9076712904
+9,10 attention-workspace Qwen4-35B-A3B-rot8 be284fecd47f17b4
 9,10 dense-projection bf16 e7eaffdecebfc2eb
 9,10 dense-projection q80 49c5828f2d7976e1
 9,10 float-tile af4g64 a79c1aa5a6591399
@@ -3425,6 +4584,12 @@
 9,10 projection-decode Inkling-2-Mini-attention-input-fused c73af1488c928df4
 9,10 projection-decode Inkling-2-Mini-attention-output 60af5f04793c4463
 9,10 projection-decode Inkling-2-Mini-head abc3a51a99cee7e6
+9,10 projection-decode Muse Glimmer-attention-input 2c27e0c0e8fa5a78
+9,10 projection-decode Muse Glimmer-attention-input-fused 2c27e0c0e8fa5a78
+9,10 projection-decode Muse Glimmer-attention-output 2659dc72931f73ef
+9,10 projection-decode Muse Glimmer-ffn-down 39027898087ab1cd
+9,10 projection-decode Muse Glimmer-ffn-gate-up cb56b803b421be85
+9,10 projection-decode Muse Glimmer-head 541bc733dcdff295
 9,10 projection-decode Qwen3.5-122B-A10B-attention-input 64c7a221d4e5eb17
 9,10 projection-decode Qwen3.5-122B-A10B-attention-input-fused 64c7a221d4e5eb17
 9,10 projection-decode Qwen3.5-122B-A10B-gdn-input 3c99813c7e91e2cf
@@ -3474,6 +4639,7 @@
 9,10 projection-decode-int8 Flint-shared-down 0ab79c6fe3a33c79
 9,10 projection-decode-int8 Flint-shared-gate-up fe0826cd290d9f63
 9,10 projection-decode-int8 Inkling-2-Mini-attention-output 40e0c596e15eb9be
+9,10 projection-decode-int8 Muse Glimmer-attention-output 50ba0a40923298ca
 9,10 projection-decode-int8 Qwen3.5-122B-A10B-attention-input 7ea4f80e36add4fc
 9,10 projection-decode-int8 Qwen3.5-122B-A10B-attention-input-fused 7ea4f80e36add4fc
 9,10 projection-decode-int8 Qwen3.5-122B-A10B-gdn-input a99d1681c7c4be36
@@ -3517,6 +4683,12 @@
 9,10 projection-decode-step Inkling-2-Mini-attention-input-fused 83c4fcd27795c463
 9,10 projection-decode-step Inkling-2-Mini-attention-output c91e803ba3729d37
 9,10 projection-decode-step Inkling-2-Mini-head b8a7472a75bf99bf
+9,10 projection-decode-step Muse Glimmer-attention-input 3e6e105690698483
+9,10 projection-decode-step Muse Glimmer-attention-input-fused 3e6e105690698483
+9,10 projection-decode-step Muse Glimmer-attention-output 7b4c4dbe4e0aed23
+9,10 projection-decode-step Muse Glimmer-ffn-down 7b4c4dbe4e0aed23
+9,10 projection-decode-step Muse Glimmer-ffn-gate-up 16b548d09c661065
+9,10 projection-decode-step Muse Glimmer-head ce8dc87043a8f1d3
 9,10 projection-decode-step Qwen3.5-122B-A10B-attention-input 3db977a7d84b3779
 9,10 projection-decode-step Qwen3.5-122B-A10B-attention-input-fused 3db977a7d84b3779
 9,10 projection-decode-step Qwen3.5-122B-A10B-gdn-input 52204ec8bab3cfdb
@@ -3572,6 +4744,12 @@
 9,10 projection-matrix Inkling-2-Mini-attention-input-fused 9887aa982be8a92d
 9,10 projection-matrix Inkling-2-Mini-attention-output 8b342cf5c4c39f2f
 9,10 projection-matrix Inkling-2-Mini-head d2ba88d955a27b2a
+9,10 projection-matrix Muse Glimmer-attention-input fffb7296115cff3d
+9,10 projection-matrix Muse Glimmer-attention-input-fused fffb7296115cff3d
+9,10 projection-matrix Muse Glimmer-attention-output 2b70ee50e32e0df7
+9,10 projection-matrix Muse Glimmer-ffn-down a34cd2a79013665b
+9,10 projection-matrix Muse Glimmer-ffn-gate-up 8749b546f75a6984
+9,10 projection-matrix Muse Glimmer-head 2ed7477cf18e94a8
 9,10 projection-matrix Qwen3.5-122B-A10B-attention-input e31dbb1e4f36409c
 9,10 projection-matrix Qwen3.5-122B-A10B-attention-input-fused e31dbb1e4f36409c
 9,10 projection-matrix Qwen3.5-122B-A10B-gdn-input 75a91a37779523a7
@@ -3625,6 +4803,12 @@
 9,10 projection-prefill Inkling-2-Mini-attention-input-fused 096b1b938754df79
 9,10 projection-prefill Inkling-2-Mini-attention-output 9436b998703e00fd
 9,10 projection-prefill Inkling-2-Mini-head efcf663de8366cd0
+9,10 projection-prefill Muse Glimmer-attention-input ccd02ab289eddfd9
+9,10 projection-prefill Muse Glimmer-attention-input-fused ccd02ab289eddfd9
+9,10 projection-prefill Muse Glimmer-attention-output e37a336bee07ab7a
+9,10 projection-prefill Muse Glimmer-ffn-down 21a42c423ba9256a
+9,10 projection-prefill Muse Glimmer-ffn-gate-up 95e99bd7fd9061cb
+9,10 projection-prefill Muse Glimmer-head e86616f4f5385cc7
 9,10 projection-prefill Qwen3.5-122B-A10B-attention-input 11d726841909e5cc
 9,10 projection-prefill Qwen3.5-122B-A10B-attention-input-fused 11d726841909e5cc
 9,10 projection-prefill Qwen3.5-122B-A10B-gdn-input 56c7670865fbc451
@@ -3678,6 +4862,12 @@
 9,10 projection-shape Inkling-2-Mini-attention-input-fused 361eff8389339ef3
 9,10 projection-shape Inkling-2-Mini-attention-output 96a6aa067c8425f0
 9,10 projection-shape Inkling-2-Mini-head bc831da5e781669b
+9,10 projection-shape Muse Glimmer-attention-input 53cb2543d86cf92a
+9,10 projection-shape Muse Glimmer-attention-input-fused 53cb2543d86cf92a
+9,10 projection-shape Muse Glimmer-attention-output 3d898b3a1f837808
+9,10 projection-shape Muse Glimmer-ffn-down 8b71674feaf3ddf5
+9,10 projection-shape Muse Glimmer-ffn-gate-up 69752c04b74211dc
+9,10 projection-shape Muse Glimmer-head c0bf8d61417dec76
 9,10 projection-shape Qwen3.5-122B-A10B-attention-input 12b1972df370da5e
 9,10 projection-shape Qwen3.5-122B-A10B-attention-input-fused 12b1972df370da5e
 9,10 projection-shape Qwen3.5-122B-A10B-gdn-input ffd57ac315d5ff3e
@@ -3710,37 +4900,125 @@
 9,10 projection-shape narrow-1024x5120 bab12c2a1864617b
 9,10 projection-shape narrow-512x5120 c0459dcea3ed15ab
 9,11 attention-prefill Flint 700248d29d4cac6d
+9,11 attention-prefill Flint-rot-k8v4 ac35a278f925adc4
+9,11 attention-prefill Flint-rot4 82a9607110642022
+9,11 attention-prefill Flint-rot8 05bf5a234ce97a02
 9,11 attention-prefill Inkling-2-Mini 592ac018e44fdad3
+9,11 attention-prefill Muse Glimmer 1a22f6a7e0b0c181
+9,11 attention-prefill Muse Glimmer-rot-k8v4 72d4e9d72fc271d3
+9,11 attention-prefill Muse Glimmer-rot4 f0c402199c5727fb
+9,11 attention-prefill Muse Glimmer-rot8 ee69710c7375d71b
 9,11 attention-prefill Qwen3.5-122B-A10B 5d8486ba103d23ef
+9,11 attention-prefill Qwen3.5-122B-A10B-rot-k8v4 b8cfbddd818e6062
+9,11 attention-prefill Qwen3.5-122B-A10B-rot4 80512d137e16832e
+9,11 attention-prefill Qwen3.5-122B-A10B-rot8 589a044b2804ad66
 9,11 attention-prefill Qwen3.6-35B-A3B 25c2ecb63e0aa80b
+9,11 attention-prefill Qwen3.6-35B-A3B-rot-k8v4 c84e4610e4f9cefa
+9,11 attention-prefill Qwen3.6-35B-A3B-rot4 cd44709c63c3ed56
+9,11 attention-prefill Qwen3.6-35B-A3B-rot8 9a84dbb1093a89ee
 9,11 attention-prefill Qwen3.8-27B 400756a680143151
+9,11 attention-prefill Qwen3.8-27B-rot-k8v4 c2d6fbc7476e4c0f
+9,11 attention-prefill Qwen3.8-27B-rot4 a5560fe08866aa3d
+9,11 attention-prefill Qwen3.8-27B-rot8 3cc266c4ffa396b5
 9,11 attention-prefill Qwen3.8-Flash-Next 022c82f26b17ee4f
+9,11 attention-prefill Qwen3.8-Flash-Next-rot-k8v4 72ef6027ddb5b758
+9,11 attention-prefill Qwen3.8-Flash-Next-rot4 aa34cb5acf41c2ee
+9,11 attention-prefill Qwen3.8-Flash-Next-rot8 60d7c0f0e4bf3406
 9,11 attention-prefill Qwen4-35B-A3B 476fa4cb1f35cbdd
 9,11 attention-prefill Qwen4-35B-A3B-nvfp4 db9750bb596c6ada
+9,11 attention-prefill Qwen4-35B-A3B-rot-k8v4 e4c4486d4f6f942a
+9,11 attention-prefill Qwen4-35B-A3B-rot4 3f5c45bf43243748
+9,11 attention-prefill Qwen4-35B-A3B-rot8 0e350f2aba00d2a8
 9,11 attention-verify Flint bd3164e6f8c1af27
+9,11 attention-verify Flint-rot-k8v4 311c17287924a2b4
+9,11 attention-verify Flint-rot4 ee26efa0e4032cb4
+9,11 attention-verify Flint-rot8 0bb53098d28b6a14
 9,11 attention-verify Inkling-2-Mini 381b50f187f138db
+9,11 attention-verify Muse Glimmer 7e3418872b42749d
+9,11 attention-verify Muse Glimmer-rot-k8v4 ad2dc890fc4dee23
+9,11 attention-verify Muse Glimmer-rot4 64598c04c59a7eb1
+9,11 attention-verify Muse Glimmer-rot8 aab491f2d9372371
 9,11 attention-verify Qwen3.5-122B-A10B 2d4f166faad7be85
+9,11 attention-verify Qwen3.5-122B-A10B-rot-k8v4 e56c5720e219a3cd
+9,11 attention-verify Qwen3.5-122B-A10B-rot4 9594091693501fbd
+9,11 attention-verify Qwen3.5-122B-A10B-rot8 eac6e31cbed6d6bd
 9,11 attention-verify Qwen3.6-35B-A3B 7939d3ddfc95ad4d
+9,11 attention-verify Qwen3.6-35B-A3B-rot-k8v4 07bc188a67954c03
+9,11 attention-verify Qwen3.6-35B-A3B-rot4 bf5b17deca2eb24f
+9,11 attention-verify Qwen3.6-35B-A3B-rot8 0814d2437dab1e6f
 9,11 attention-verify Qwen3.8-27B c839fed6b49ccee9
+9,11 attention-verify Qwen3.8-27B-rot-k8v4 36c2c9165d404075
+9,11 attention-verify Qwen3.8-27B-rot4 16f693f75e9a0ebb
+9,11 attention-verify Qwen3.8-27B-rot8 0a004f46a615ee0b
 9,11 attention-verify Qwen3.8-Flash-Next fd1538265ac15a39
+9,11 attention-verify Qwen3.8-Flash-Next-rot-k8v4 2a0f8090f9e41f61
+9,11 attention-verify Qwen3.8-Flash-Next-rot4 8130f23ec6dbbc5d
+9,11 attention-verify Qwen3.8-Flash-Next-rot8 28351b7fd91d4a25
 9,11 attention-verify Qwen4-35B-A3B d7cc702113c4ae05
 9,11 attention-verify Qwen4-35B-A3B-nvfp4 62d07087629e6065
+9,11 attention-verify Qwen4-35B-A3B-rot-k8v4 e373924112d24b59
+9,11 attention-verify Qwen4-35B-A3B-rot4 d46425228098e125
+9,11 attention-verify Qwen4-35B-A3B-rot8 7596c5e835cd0a9d
 9,11 attention-verify-wide Flint 0aff96cf3d66fba1
+9,11 attention-verify-wide Flint-rot-k8v4 9b8dd913a1ac49c8
+9,11 attention-verify-wide Flint-rot4 b46bf5bef6686164
+9,11 attention-verify-wide Flint-rot8 06e07338d1b7dabc
 9,11 attention-verify-wide Inkling-2-Mini e303b8699f34e03b
+9,11 attention-verify-wide Muse Glimmer 9375c5f899786875
+9,11 attention-verify-wide Muse Glimmer-rot-k8v4 a9f68ad2e12cde89
+9,11 attention-verify-wide Muse Glimmer-rot4 10d5dfd4b7c8d185
+9,11 attention-verify-wide Muse Glimmer-rot8 e946d49a947db965
 9,11 attention-verify-wide Qwen3.5-122B-A10B 7c1de2371f40c3a1
+9,11 attention-verify-wide Qwen3.5-122B-A10B-rot-k8v4 a940db1bbde02faa
+9,11 attention-verify-wide Qwen3.5-122B-A10B-rot4 fa8741c051b31cd6
+9,11 attention-verify-wide Qwen3.5-122B-A10B-rot8 77fb5c9829c5c1c6
 9,11 attention-verify-wide Qwen3.6-35B-A3B 087218b1a64bfe3d
+9,11 attention-verify-wide Qwen3.6-35B-A3B-rot-k8v4 4d6118419f7a2475
+9,11 attention-verify-wide Qwen3.6-35B-A3B-rot4 a67ac7a606a124d1
+9,11 attention-verify-wide Qwen3.6-35B-A3B-rot8 157a15b82b03e459
 9,11 attention-verify-wide Qwen3.8-27B d9219ba5695f651f
+9,11 attention-verify-wide Qwen3.8-27B-rot-k8v4 0ea52fc9a29f8e5a
+9,11 attention-verify-wide Qwen3.8-27B-rot4 c980b9d50d206ee0
+9,11 attention-verify-wide Qwen3.8-27B-rot8 8081e724a8088dc0
 9,11 attention-verify-wide Qwen3.8-Flash-Next 1816232e55553687
+9,11 attention-verify-wide Qwen3.8-Flash-Next-rot-k8v4 877e5ceab6539310
+9,11 attention-verify-wide Qwen3.8-Flash-Next-rot4 d1211e099bc6204e
+9,11 attention-verify-wide Qwen3.8-Flash-Next-rot8 0ac5a0df259f9796
 9,11 attention-verify-wide Qwen4-35B-A3B ad4a67062954b139
 9,11 attention-verify-wide Qwen4-35B-A3B-nvfp4 dc69237ce885e0ed
+9,11 attention-verify-wide Qwen4-35B-A3B-rot-k8v4 05453a35cf20473d
+9,11 attention-verify-wide Qwen4-35B-A3B-rot4 d53d571e2a8f62f5
+9,11 attention-verify-wide Qwen4-35B-A3B-rot8 eb01417a71b27e55
 9,11 attention-workspace Flint 647741642204c52d
+9,11 attention-workspace Flint-rot-k8v4 e1337adb937ea7c7
+9,11 attention-workspace Flint-rot4 312954abc7b37167
+9,11 attention-workspace Flint-rot8 0ea28a3e7f230ef7
 9,11 attention-workspace Inkling-2-Mini 30da2f0b4bba8225
+9,11 attention-workspace Muse Glimmer 647741642204c52d
+9,11 attention-workspace Muse Glimmer-rot-k8v4 e1337adb937ea7c7
+9,11 attention-workspace Muse Glimmer-rot4 312954abc7b37167
+9,11 attention-workspace Muse Glimmer-rot8 0ea28a3e7f230ef7
 9,11 attention-workspace Qwen3.5-122B-A10B 7abd50f3c1de6071
+9,11 attention-workspace Qwen3.5-122B-A10B-rot-k8v4 2b2b26cfa3dd5adc
+9,11 attention-workspace Qwen3.5-122B-A10B-rot4 087310db724857dc
+9,11 attention-workspace Qwen3.5-122B-A10B-rot8 215c52e681ff998c
 9,11 attention-workspace Qwen3.6-35B-A3B 0a04a4ae1d819fbd
+9,11 attention-workspace Qwen3.6-35B-A3B-rot-k8v4 2b42c5a263a22778
+9,11 attention-workspace Qwen3.6-35B-A3B-rot4 6c1afe9076712904
+9,11 attention-workspace Qwen3.6-35B-A3B-rot8 be284fecd47f17b4
 9,11 attention-workspace Qwen3.8-27B 834354cd338a8401
+9,11 attention-workspace Qwen3.8-27B-rot-k8v4 54fc9b66086ed148
+9,11 attention-workspace Qwen3.8-27B-rot4 ed378ba39c11457c
+9,11 attention-workspace Qwen3.8-27B-rot8 702512cc53b1d164
 9,11 attention-workspace Qwen3.8-Flash-Next 834354cd338a8401
+9,11 attention-workspace Qwen3.8-Flash-Next-rot-k8v4 54fc9b66086ed148
+9,11 attention-workspace Qwen3.8-Flash-Next-rot4 ed378ba39c11457c
+9,11 attention-workspace Qwen3.8-Flash-Next-rot8 702512cc53b1d164
 9,11 attention-workspace Qwen4-35B-A3B 0a04a4ae1d819fbd
 9,11 attention-workspace Qwen4-35B-A3B-nvfp4 c2ae96942eb9d8ac
+9,11 attention-workspace Qwen4-35B-A3B-rot-k8v4 2b42c5a263a22778
+9,11 attention-workspace Qwen4-35B-A3B-rot4 6c1afe9076712904
+9,11 attention-workspace Qwen4-35B-A3B-rot8 be284fecd47f17b4
 9,11 dense-projection bf16 e7eaffdecebfc2eb
 9,11 dense-projection q80 49c5828f2d7976e1
 9,11 float-tile af4g64 a79c1aa5a6591399
@@ -3796,6 +5074,12 @@
 9,11 projection-decode Inkling-2-Mini-attention-input-fused c73af1488c928df4
 9,11 projection-decode Inkling-2-Mini-attention-output 60af5f04793c4463
 9,11 projection-decode Inkling-2-Mini-head abc3a51a99cee7e6
+9,11 projection-decode Muse Glimmer-attention-input 2c27e0c0e8fa5a78
+9,11 projection-decode Muse Glimmer-attention-input-fused 2c27e0c0e8fa5a78
+9,11 projection-decode Muse Glimmer-attention-output 2659dc72931f73ef
+9,11 projection-decode Muse Glimmer-ffn-down 39027898087ab1cd
+9,11 projection-decode Muse Glimmer-ffn-gate-up cb56b803b421be85
+9,11 projection-decode Muse Glimmer-head 541bc733dcdff295
 9,11 projection-decode Qwen3.5-122B-A10B-attention-input 64c7a221d4e5eb17
 9,11 projection-decode Qwen3.5-122B-A10B-attention-input-fused 64c7a221d4e5eb17
 9,11 projection-decode Qwen3.5-122B-A10B-gdn-input e6977f6bd417316e
@@ -3845,6 +5129,7 @@
 9,11 projection-decode-int8 Flint-shared-down 0ab79c6fe3a33c79
 9,11 projection-decode-int8 Flint-shared-gate-up fe0826cd290d9f63
 9,11 projection-decode-int8 Inkling-2-Mini-attention-output 40e0c596e15eb9be
+9,11 projection-decode-int8 Muse Glimmer-attention-output 50ba0a40923298ca
 9,11 projection-decode-int8 Qwen3.5-122B-A10B-attention-input 7ea4f80e36add4fc
 9,11 projection-decode-int8 Qwen3.5-122B-A10B-attention-input-fused 7ea4f80e36add4fc
 9,11 projection-decode-int8 Qwen3.5-122B-A10B-gdn-input cab376d6d28fb0f9
@@ -3888,6 +5173,12 @@
 9,11 projection-decode-step Inkling-2-Mini-attention-input-fused 83c4fcd27795c463
 9,11 projection-decode-step Inkling-2-Mini-attention-output c91e803ba3729d37
 9,11 projection-decode-step Inkling-2-Mini-head b8a7472a75bf99bf
+9,11 projection-decode-step Muse Glimmer-attention-input 3e6e105690698483
+9,11 projection-decode-step Muse Glimmer-attention-input-fused 3e6e105690698483
+9,11 projection-decode-step Muse Glimmer-attention-output 7b4c4dbe4e0aed23
+9,11 projection-decode-step Muse Glimmer-ffn-down 7b4c4dbe4e0aed23
+9,11 projection-decode-step Muse Glimmer-ffn-gate-up 16b548d09c661065
+9,11 projection-decode-step Muse Glimmer-head ce8dc87043a8f1d3
 9,11 projection-decode-step Qwen3.5-122B-A10B-attention-input 3db977a7d84b3779
 9,11 projection-decode-step Qwen3.5-122B-A10B-attention-input-fused 3db977a7d84b3779
 9,11 projection-decode-step Qwen3.5-122B-A10B-gdn-input 52204ec8bab3cfdb
@@ -3943,6 +5234,12 @@
 9,11 projection-matrix Inkling-2-Mini-attention-input-fused 9887aa982be8a92d
 9,11 projection-matrix Inkling-2-Mini-attention-output 8b342cf5c4c39f2f
 9,11 projection-matrix Inkling-2-Mini-head d2ba88d955a27b2a
+9,11 projection-matrix Muse Glimmer-attention-input fffb7296115cff3d
+9,11 projection-matrix Muse Glimmer-attention-input-fused fffb7296115cff3d
+9,11 projection-matrix Muse Glimmer-attention-output 2b70ee50e32e0df7
+9,11 projection-matrix Muse Glimmer-ffn-down a34cd2a79013665b
+9,11 projection-matrix Muse Glimmer-ffn-gate-up 8749b546f75a6984
+9,11 projection-matrix Muse Glimmer-head 2ed7477cf18e94a8
 9,11 projection-matrix Qwen3.5-122B-A10B-attention-input e31dbb1e4f36409c
 9,11 projection-matrix Qwen3.5-122B-A10B-attention-input-fused e31dbb1e4f36409c
 9,11 projection-matrix Qwen3.5-122B-A10B-gdn-input f73768fe7b6b19e6
@@ -3996,6 +5293,12 @@
 9,11 projection-prefill Inkling-2-Mini-attention-input-fused 096b1b938754df79
 9,11 projection-prefill Inkling-2-Mini-attention-output 9436b998703e00fd
 9,11 projection-prefill Inkling-2-Mini-head efcf663de8366cd0
+9,11 projection-prefill Muse Glimmer-attention-input ccd02ab289eddfd9
+9,11 projection-prefill Muse Glimmer-attention-input-fused ccd02ab289eddfd9
+9,11 projection-prefill Muse Glimmer-attention-output e37a336bee07ab7a
+9,11 projection-prefill Muse Glimmer-ffn-down 21a42c423ba9256a
+9,11 projection-prefill Muse Glimmer-ffn-gate-up 95e99bd7fd9061cb
+9,11 projection-prefill Muse Glimmer-head e86616f4f5385cc7
 9,11 projection-prefill Qwen3.5-122B-A10B-attention-input 11d726841909e5cc
 9,11 projection-prefill Qwen3.5-122B-A10B-attention-input-fused 11d726841909e5cc
 9,11 projection-prefill Qwen3.5-122B-A10B-gdn-input cb3b1f3d081d7f79
@@ -4049,6 +5352,12 @@
 9,11 projection-shape Inkling-2-Mini-attention-input-fused 361eff8389339ef3
 9,11 projection-shape Inkling-2-Mini-attention-output 96a6aa067c8425f0
 9,11 projection-shape Inkling-2-Mini-head bc831da5e781669b
+9,11 projection-shape Muse Glimmer-attention-input 53cb2543d86cf92a
+9,11 projection-shape Muse Glimmer-attention-input-fused 53cb2543d86cf92a
+9,11 projection-shape Muse Glimmer-attention-output 3d898b3a1f837808
+9,11 projection-shape Muse Glimmer-ffn-down 8b71674feaf3ddf5
+9,11 projection-shape Muse Glimmer-ffn-gate-up 69752c04b74211dc
+9,11 projection-shape Muse Glimmer-head c0bf8d61417dec76
 9,11 projection-shape Qwen3.5-122B-A10B-attention-input 12b1972df370da5e
 9,11 projection-shape Qwen3.5-122B-A10B-attention-input-fused 12b1972df370da5e
 9,11 projection-shape Qwen3.5-122B-A10B-gdn-input 4fad2d9d06d15eec
@@ -4081,37 +5390,125 @@
 9,11 projection-shape narrow-1024x5120 bab12c2a1864617b
 9,11 projection-shape narrow-512x5120 c0459dcea3ed15ab
 9,14 attention-prefill Flint 700248d29d4cac6d
+9,14 attention-prefill Flint-rot-k8v4 ac35a278f925adc4
+9,14 attention-prefill Flint-rot4 82a9607110642022
+9,14 attention-prefill Flint-rot8 05bf5a234ce97a02
 9,14 attention-prefill Inkling-2-Mini 592ac018e44fdad3
+9,14 attention-prefill Muse Glimmer 1a22f6a7e0b0c181
+9,14 attention-prefill Muse Glimmer-rot-k8v4 72d4e9d72fc271d3
+9,14 attention-prefill Muse Glimmer-rot4 f0c402199c5727fb
+9,14 attention-prefill Muse Glimmer-rot8 ee69710c7375d71b
 9,14 attention-prefill Qwen3.5-122B-A10B 5d8486ba103d23ef
+9,14 attention-prefill Qwen3.5-122B-A10B-rot-k8v4 b8cfbddd818e6062
+9,14 attention-prefill Qwen3.5-122B-A10B-rot4 80512d137e16832e
+9,14 attention-prefill Qwen3.5-122B-A10B-rot8 589a044b2804ad66
 9,14 attention-prefill Qwen3.6-35B-A3B 25c2ecb63e0aa80b
+9,14 attention-prefill Qwen3.6-35B-A3B-rot-k8v4 c84e4610e4f9cefa
+9,14 attention-prefill Qwen3.6-35B-A3B-rot4 cd44709c63c3ed56
+9,14 attention-prefill Qwen3.6-35B-A3B-rot8 9a84dbb1093a89ee
 9,14 attention-prefill Qwen3.8-27B 400756a680143151
+9,14 attention-prefill Qwen3.8-27B-rot-k8v4 c2d6fbc7476e4c0f
+9,14 attention-prefill Qwen3.8-27B-rot4 a5560fe08866aa3d
+9,14 attention-prefill Qwen3.8-27B-rot8 3cc266c4ffa396b5
 9,14 attention-prefill Qwen3.8-Flash-Next 330228d8b87f0b45
+9,14 attention-prefill Qwen3.8-Flash-Next-rot-k8v4 d8a1db4716ae926f
+9,14 attention-prefill Qwen3.8-Flash-Next-rot4 7d1e7c1340499f55
+9,14 attention-prefill Qwen3.8-Flash-Next-rot8 42308f84ded3d98d
 9,14 attention-prefill Qwen4-35B-A3B 54b3e950b54d3c51
 9,14 attention-prefill Qwen4-35B-A3B-nvfp4 9caaf78f00de0056
+9,14 attention-prefill Qwen4-35B-A3B-rot-k8v4 7924a11625e98032
+9,14 attention-prefill Qwen4-35B-A3B-rot4 b4b6015ae5c36ae0
+9,14 attention-prefill Qwen4-35B-A3B-rot8 619af6babadd9200
 9,14 attention-verify Flint bd3164e6f8c1af27
+9,14 attention-verify Flint-rot-k8v4 311c17287924a2b4
+9,14 attention-verify Flint-rot4 ee26efa0e4032cb4
+9,14 attention-verify Flint-rot8 0bb53098d28b6a14
 9,14 attention-verify Inkling-2-Mini 37b13ef3bb13ea21
+9,14 attention-verify Muse Glimmer 7e3418872b42749d
+9,14 attention-verify Muse Glimmer-rot-k8v4 ad2dc890fc4dee23
+9,14 attention-verify Muse Glimmer-rot4 64598c04c59a7eb1
+9,14 attention-verify Muse Glimmer-rot8 aab491f2d9372371
 9,14 attention-verify Qwen3.5-122B-A10B 2d4f166faad7be85
+9,14 attention-verify Qwen3.5-122B-A10B-rot-k8v4 e56c5720e219a3cd
+9,14 attention-verify Qwen3.5-122B-A10B-rot4 9594091693501fbd
+9,14 attention-verify Qwen3.5-122B-A10B-rot8 eac6e31cbed6d6bd
 9,14 attention-verify Qwen3.6-35B-A3B 7939d3ddfc95ad4d
+9,14 attention-verify Qwen3.6-35B-A3B-rot-k8v4 07bc188a67954c03
+9,14 attention-verify Qwen3.6-35B-A3B-rot4 bf5b17deca2eb24f
+9,14 attention-verify Qwen3.6-35B-A3B-rot8 0814d2437dab1e6f
 9,14 attention-verify Qwen3.8-27B c839fed6b49ccee9
+9,14 attention-verify Qwen3.8-27B-rot-k8v4 36c2c9165d404075
+9,14 attention-verify Qwen3.8-27B-rot4 16f693f75e9a0ebb
+9,14 attention-verify Qwen3.8-27B-rot8 0a004f46a615ee0b
 9,14 attention-verify Qwen3.8-Flash-Next 0ea3810956a89af9
+9,14 attention-verify Qwen3.8-Flash-Next-rot-k8v4 215abc36bb3fd4a5
+9,14 attention-verify Qwen3.8-Flash-Next-rot4 e64095deffebe4a1
+9,14 attention-verify Qwen3.8-Flash-Next-rot8 cd860abe3da83a01
 9,14 attention-verify Qwen4-35B-A3B 0a49be40b86ea969
 9,14 attention-verify Qwen4-35B-A3B-nvfp4 e46e84a3d8a8a88b
+9,14 attention-verify Qwen4-35B-A3B-rot-k8v4 9efe4242bd00346d
+9,14 attention-verify Qwen4-35B-A3B-rot4 320c7df9fdc746d5
+9,14 attention-verify Qwen4-35B-A3B-rot8 a0d979aa1dea7acd
 9,14 attention-verify-wide Flint 0aff96cf3d66fba1
+9,14 attention-verify-wide Flint-rot-k8v4 9b8dd913a1ac49c8
+9,14 attention-verify-wide Flint-rot4 b46bf5bef6686164
+9,14 attention-verify-wide Flint-rot8 06e07338d1b7dabc
 9,14 attention-verify-wide Inkling-2-Mini e8fc2c3c51e45815
+9,14 attention-verify-wide Muse Glimmer 9375c5f899786875
+9,14 attention-verify-wide Muse Glimmer-rot-k8v4 a9f68ad2e12cde89
+9,14 attention-verify-wide Muse Glimmer-rot4 10d5dfd4b7c8d185
+9,14 attention-verify-wide Muse Glimmer-rot8 e946d49a947db965
 9,14 attention-verify-wide Qwen3.5-122B-A10B 7c1de2371f40c3a1
+9,14 attention-verify-wide Qwen3.5-122B-A10B-rot-k8v4 a940db1bbde02faa
+9,14 attention-verify-wide Qwen3.5-122B-A10B-rot4 fa8741c051b31cd6
+9,14 attention-verify-wide Qwen3.5-122B-A10B-rot8 77fb5c9829c5c1c6
 9,14 attention-verify-wide Qwen3.6-35B-A3B 087218b1a64bfe3d
+9,14 attention-verify-wide Qwen3.6-35B-A3B-rot-k8v4 4d6118419f7a2475
+9,14 attention-verify-wide Qwen3.6-35B-A3B-rot4 a67ac7a606a124d1
+9,14 attention-verify-wide Qwen3.6-35B-A3B-rot8 157a15b82b03e459
 9,14 attention-verify-wide Qwen3.8-27B d9219ba5695f651f
+9,14 attention-verify-wide Qwen3.8-27B-rot-k8v4 0ea52fc9a29f8e5a
+9,14 attention-verify-wide Qwen3.8-27B-rot4 c980b9d50d206ee0
+9,14 attention-verify-wide Qwen3.8-27B-rot8 8081e724a8088dc0
 9,14 attention-verify-wide Qwen3.8-Flash-Next 8d214459a33ac3cd
+9,14 attention-verify-wide Qwen3.8-Flash-Next-rot-k8v4 94abf42f67f46812
+9,14 attention-verify-wide Qwen3.8-Flash-Next-rot4 44bd9421172bc0ec
+9,14 attention-verify-wide Qwen3.8-Flash-Next-rot8 8bdd65c5dbb15f94
 9,14 attention-verify-wide Qwen4-35B-A3B dcea6bcd395f5df5
 9,14 attention-verify-wide Qwen4-35B-A3B-nvfp4 fe599a8398e57c97
+9,14 attention-verify-wide Qwen4-35B-A3B-rot-k8v4 d8135cfb9b76ce41
+9,14 attention-verify-wide Qwen4-35B-A3B-rot4 8c8acba970ccff03
+9,14 attention-verify-wide Qwen4-35B-A3B-rot8 74ec2a99ee3c370b
 9,14 attention-workspace Flint 647741642204c52d
+9,14 attention-workspace Flint-rot-k8v4 e1337adb937ea7c7
+9,14 attention-workspace Flint-rot4 312954abc7b37167
+9,14 attention-workspace Flint-rot8 0ea28a3e7f230ef7
 9,14 attention-workspace Inkling-2-Mini 30da2f0b4bba8225
+9,14 attention-workspace Muse Glimmer 647741642204c52d
+9,14 attention-workspace Muse Glimmer-rot-k8v4 e1337adb937ea7c7
+9,14 attention-workspace Muse Glimmer-rot4 312954abc7b37167
+9,14 attention-workspace Muse Glimmer-rot8 0ea28a3e7f230ef7
 9,14 attention-workspace Qwen3.5-122B-A10B 7abd50f3c1de6071
+9,14 attention-workspace Qwen3.5-122B-A10B-rot-k8v4 2b2b26cfa3dd5adc
+9,14 attention-workspace Qwen3.5-122B-A10B-rot4 087310db724857dc
+9,14 attention-workspace Qwen3.5-122B-A10B-rot8 215c52e681ff998c
 9,14 attention-workspace Qwen3.6-35B-A3B 0a04a4ae1d819fbd
+9,14 attention-workspace Qwen3.6-35B-A3B-rot-k8v4 2b42c5a263a22778
+9,14 attention-workspace Qwen3.6-35B-A3B-rot4 6c1afe9076712904
+9,14 attention-workspace Qwen3.6-35B-A3B-rot8 be284fecd47f17b4
 9,14 attention-workspace Qwen3.8-27B 834354cd338a8401
+9,14 attention-workspace Qwen3.8-27B-rot-k8v4 54fc9b66086ed148
+9,14 attention-workspace Qwen3.8-27B-rot4 ed378ba39c11457c
+9,14 attention-workspace Qwen3.8-27B-rot8 702512cc53b1d164
 9,14 attention-workspace Qwen3.8-Flash-Next 834354cd338a8401
+9,14 attention-workspace Qwen3.8-Flash-Next-rot-k8v4 54fc9b66086ed148
+9,14 attention-workspace Qwen3.8-Flash-Next-rot4 ed378ba39c11457c
+9,14 attention-workspace Qwen3.8-Flash-Next-rot8 702512cc53b1d164
 9,14 attention-workspace Qwen4-35B-A3B 0a04a4ae1d819fbd
 9,14 attention-workspace Qwen4-35B-A3B-nvfp4 c2ae96942eb9d8ac
+9,14 attention-workspace Qwen4-35B-A3B-rot-k8v4 2b42c5a263a22778
+9,14 attention-workspace Qwen4-35B-A3B-rot4 6c1afe9076712904
+9,14 attention-workspace Qwen4-35B-A3B-rot8 be284fecd47f17b4
 9,14 dense-projection bf16 e7eaffdecebfc2eb
 9,14 dense-projection q80 49c5828f2d7976e1
 9,14 float-tile af4g64 a79c1aa5a6591399
@@ -4167,6 +5564,12 @@
 9,14 projection-decode Inkling-2-Mini-attention-input-fused c73af1488c928df4
 9,14 projection-decode Inkling-2-Mini-attention-output 60af5f04793c4463
 9,14 projection-decode Inkling-2-Mini-head abc3a51a99cee7e6
+9,14 projection-decode Muse Glimmer-attention-input 2c27e0c0e8fa5a78
+9,14 projection-decode Muse Glimmer-attention-input-fused 2c27e0c0e8fa5a78
+9,14 projection-decode Muse Glimmer-attention-output 2659dc72931f73ef
+9,14 projection-decode Muse Glimmer-ffn-down f07266d957004c57
+9,14 projection-decode Muse Glimmer-ffn-gate-up cb56b803b421be85
+9,14 projection-decode Muse Glimmer-head 541bc733dcdff295
 9,14 projection-decode Qwen3.5-122B-A10B-attention-input 64c7a221d4e5eb17
 9,14 projection-decode Qwen3.5-122B-A10B-attention-input-fused 64c7a221d4e5eb17
 9,14 projection-decode Qwen3.5-122B-A10B-gdn-input e6977f6bd417316e
@@ -4216,6 +5619,7 @@
 9,14 projection-decode-int8 Flint-shared-down 0ab79c6fe3a33c79
 9,14 projection-decode-int8 Flint-shared-gate-up fe0826cd290d9f63
 9,14 projection-decode-int8 Inkling-2-Mini-attention-output 40e0c596e15eb9be
+9,14 projection-decode-int8 Muse Glimmer-attention-output 50ba0a40923298ca
 9,14 projection-decode-int8 Qwen3.5-122B-A10B-attention-input 7ea4f80e36add4fc
 9,14 projection-decode-int8 Qwen3.5-122B-A10B-attention-input-fused 7ea4f80e36add4fc
 9,14 projection-decode-int8 Qwen3.5-122B-A10B-gdn-input cab376d6d28fb0f9
@@ -4259,6 +5663,12 @@
 9,14 projection-decode-step Inkling-2-Mini-attention-input-fused 83c4fcd27795c463
 9,14 projection-decode-step Inkling-2-Mini-attention-output c91e803ba3729d37
 9,14 projection-decode-step Inkling-2-Mini-head b8a7472a75bf99bf
+9,14 projection-decode-step Muse Glimmer-attention-input 3e6e105690698483
+9,14 projection-decode-step Muse Glimmer-attention-input-fused 3e6e105690698483
+9,14 projection-decode-step Muse Glimmer-attention-output 82eb7f0b4ab3a6bf
+9,14 projection-decode-step Muse Glimmer-ffn-down 82eb7f0b4ab3a6bf
+9,14 projection-decode-step Muse Glimmer-ffn-gate-up 16b548d09c661065
+9,14 projection-decode-step Muse Glimmer-head ce8dc87043a8f1d3
 9,14 projection-decode-step Qwen3.5-122B-A10B-attention-input 3db977a7d84b3779
 9,14 projection-decode-step Qwen3.5-122B-A10B-attention-input-fused 3db977a7d84b3779
 9,14 projection-decode-step Qwen3.5-122B-A10B-gdn-input 52204ec8bab3cfdb
@@ -4314,6 +5724,12 @@
 9,14 projection-matrix Inkling-2-Mini-attention-input-fused 9887aa982be8a92d
 9,14 projection-matrix Inkling-2-Mini-attention-output 8b342cf5c4c39f2f
 9,14 projection-matrix Inkling-2-Mini-head d2ba88d955a27b2a
+9,14 projection-matrix Muse Glimmer-attention-input fffb7296115cff3d
+9,14 projection-matrix Muse Glimmer-attention-input-fused fffb7296115cff3d
+9,14 projection-matrix Muse Glimmer-attention-output 8239f0f7e4fc4fe7
+9,14 projection-matrix Muse Glimmer-ffn-down 0dc8a902125fb7ec
+9,14 projection-matrix Muse Glimmer-ffn-gate-up 8749b546f75a6984
+9,14 projection-matrix Muse Glimmer-head 2ed7477cf18e94a8
 9,14 projection-matrix Qwen3.5-122B-A10B-attention-input e31dbb1e4f36409c
 9,14 projection-matrix Qwen3.5-122B-A10B-attention-input-fused e31dbb1e4f36409c
 9,14 projection-matrix Qwen3.5-122B-A10B-gdn-input f73768fe7b6b19e6
@@ -4367,6 +5783,12 @@
 9,14 projection-prefill Inkling-2-Mini-attention-input-fused 096b1b938754df79
 9,14 projection-prefill Inkling-2-Mini-attention-output 9436b998703e00fd
 9,14 projection-prefill Inkling-2-Mini-head efcf663de8366cd0
+9,14 projection-prefill Muse Glimmer-attention-input ccd02ab289eddfd9
+9,14 projection-prefill Muse Glimmer-attention-input-fused ccd02ab289eddfd9
+9,14 projection-prefill Muse Glimmer-attention-output 393f7f2ac3455066
+9,14 projection-prefill Muse Glimmer-ffn-down 253a59cfacc9b0a7
+9,14 projection-prefill Muse Glimmer-ffn-gate-up 95e99bd7fd9061cb
+9,14 projection-prefill Muse Glimmer-head e86616f4f5385cc7
 9,14 projection-prefill Qwen3.5-122B-A10B-attention-input 11d726841909e5cc
 9,14 projection-prefill Qwen3.5-122B-A10B-attention-input-fused 11d726841909e5cc
 9,14 projection-prefill Qwen3.5-122B-A10B-gdn-input cb3b1f3d081d7f79
@@ -4420,6 +5842,12 @@
 9,14 projection-shape Inkling-2-Mini-attention-input-fused 361eff8389339ef3
 9,14 projection-shape Inkling-2-Mini-attention-output 96a6aa067c8425f0
 9,14 projection-shape Inkling-2-Mini-head bc831da5e781669b
+9,14 projection-shape Muse Glimmer-attention-input 53cb2543d86cf92a
+9,14 projection-shape Muse Glimmer-attention-input-fused 53cb2543d86cf92a
+9,14 projection-shape Muse Glimmer-attention-output 100637ca08a02ca0
+9,14 projection-shape Muse Glimmer-ffn-down 5d9ca4b1babf0389
+9,14 projection-shape Muse Glimmer-ffn-gate-up 69752c04b74211dc
+9,14 projection-shape Muse Glimmer-head c0bf8d61417dec76
 9,14 projection-shape Qwen3.5-122B-A10B-attention-input 12b1972df370da5e
 9,14 projection-shape Qwen3.5-122B-A10B-attention-input-fused 12b1972df370da5e
 9,14 projection-shape Qwen3.5-122B-A10B-gdn-input 4fad2d9d06d15eec
@@ -4452,37 +5880,125 @@
 9,14 projection-shape narrow-1024x5120 d12aa35a3e7463cf
 9,14 projection-shape narrow-512x5120 c0459dcea3ed15ab
 9,16 attention-prefill Flint 700248d29d4cac6d
+9,16 attention-prefill Flint-rot-k8v4 ac35a278f925adc4
+9,16 attention-prefill Flint-rot4 82a9607110642022
+9,16 attention-prefill Flint-rot8 05bf5a234ce97a02
 9,16 attention-prefill Inkling-2-Mini 592ac018e44fdad3
+9,16 attention-prefill Muse Glimmer 1a22f6a7e0b0c181
+9,16 attention-prefill Muse Glimmer-rot-k8v4 72d4e9d72fc271d3
+9,16 attention-prefill Muse Glimmer-rot4 f0c402199c5727fb
+9,16 attention-prefill Muse Glimmer-rot8 ee69710c7375d71b
 9,16 attention-prefill Qwen3.5-122B-A10B 5d8486ba103d23ef
+9,16 attention-prefill Qwen3.5-122B-A10B-rot-k8v4 b8cfbddd818e6062
+9,16 attention-prefill Qwen3.5-122B-A10B-rot4 80512d137e16832e
+9,16 attention-prefill Qwen3.5-122B-A10B-rot8 589a044b2804ad66
 9,16 attention-prefill Qwen3.6-35B-A3B 25c2ecb63e0aa80b
+9,16 attention-prefill Qwen3.6-35B-A3B-rot-k8v4 c84e4610e4f9cefa
+9,16 attention-prefill Qwen3.6-35B-A3B-rot4 cd44709c63c3ed56
+9,16 attention-prefill Qwen3.6-35B-A3B-rot8 9a84dbb1093a89ee
 9,16 attention-prefill Qwen3.8-27B 400756a680143151
+9,16 attention-prefill Qwen3.8-27B-rot-k8v4 c2d6fbc7476e4c0f
+9,16 attention-prefill Qwen3.8-27B-rot4 a5560fe08866aa3d
+9,16 attention-prefill Qwen3.8-27B-rot8 3cc266c4ffa396b5
 9,16 attention-prefill Qwen3.8-Flash-Next 1561356231716d4f
+9,16 attention-prefill Qwen3.8-Flash-Next-rot-k8v4 b35c1019c6313044
+9,16 attention-prefill Qwen3.8-Flash-Next-rot4 c6989d57e490b6da
+9,16 attention-prefill Qwen3.8-Flash-Next-rot8 4ed57d56d2bd7c72
 9,16 attention-prefill Qwen4-35B-A3B 642f9d9cf4165915
 9,16 attention-prefill Qwen4-35B-A3B-nvfp4 319c41116a15f7d3
+9,16 attention-prefill Qwen4-35B-A3B-rot-k8v4 b0ea21b869a1d4bf
+9,16 attention-prefill Qwen4-35B-A3B-rot4 9d5b270df1f66565
+9,16 attention-prefill Qwen4-35B-A3B-rot8 6c6767b261708ae5
 9,16 attention-verify Flint bd3164e6f8c1af27
+9,16 attention-verify Flint-rot-k8v4 311c17287924a2b4
+9,16 attention-verify Flint-rot4 ee26efa0e4032cb4
+9,16 attention-verify Flint-rot8 0bb53098d28b6a14
 9,16 attention-verify Inkling-2-Mini aad1a13f4197d1cb
+9,16 attention-verify Muse Glimmer 7e3418872b42749d
+9,16 attention-verify Muse Glimmer-rot-k8v4 ad2dc890fc4dee23
+9,16 attention-verify Muse Glimmer-rot4 64598c04c59a7eb1
+9,16 attention-verify Muse Glimmer-rot8 aab491f2d9372371
 9,16 attention-verify Qwen3.5-122B-A10B 2d4f166faad7be85
+9,16 attention-verify Qwen3.5-122B-A10B-rot-k8v4 e56c5720e219a3cd
+9,16 attention-verify Qwen3.5-122B-A10B-rot4 9594091693501fbd
+9,16 attention-verify Qwen3.5-122B-A10B-rot8 eac6e31cbed6d6bd
 9,16 attention-verify Qwen3.6-35B-A3B 7939d3ddfc95ad4d
+9,16 attention-verify Qwen3.6-35B-A3B-rot-k8v4 07bc188a67954c03
+9,16 attention-verify Qwen3.6-35B-A3B-rot4 bf5b17deca2eb24f
+9,16 attention-verify Qwen3.6-35B-A3B-rot8 0814d2437dab1e6f
 9,16 attention-verify Qwen3.8-27B c839fed6b49ccee9
+9,16 attention-verify Qwen3.8-27B-rot-k8v4 36c2c9165d404075
+9,16 attention-verify Qwen3.8-27B-rot4 16f693f75e9a0ebb
+9,16 attention-verify Qwen3.8-27B-rot8 0a004f46a615ee0b
 9,16 attention-verify Qwen3.8-Flash-Next 53293c1d3857f5d9
+9,16 attention-verify Qwen3.8-Flash-Next-rot-k8v4 603758b14237e7ff
+9,16 attention-verify Qwen3.8-Flash-Next-rot4 251a19b510da7c69
+9,16 attention-verify Qwen3.8-Flash-Next-rot8 333aaf631ba52b21
 9,16 attention-verify Qwen4-35B-A3B 947b5dfc6b53dcb7
 9,16 attention-verify Qwen4-35B-A3B-nvfp4 a0046db06f6f3c7a
+9,16 attention-verify Qwen4-35B-A3B-rot-k8v4 00072e878387e0a4
+9,16 attention-verify Qwen4-35B-A3B-rot4 74b4f40b5cdd878c
+9,16 attention-verify Qwen4-35B-A3B-rot8 c4cc7cc387cee1bc
 9,16 attention-verify-wide Flint 0aff96cf3d66fba1
+9,16 attention-verify-wide Flint-rot-k8v4 9b8dd913a1ac49c8
+9,16 attention-verify-wide Flint-rot4 b46bf5bef6686164
+9,16 attention-verify-wide Flint-rot8 06e07338d1b7dabc
 9,16 attention-verify-wide Inkling-2-Mini b20a497d8904fe91
+9,16 attention-verify-wide Muse Glimmer 9375c5f899786875
+9,16 attention-verify-wide Muse Glimmer-rot-k8v4 a9f68ad2e12cde89
+9,16 attention-verify-wide Muse Glimmer-rot4 10d5dfd4b7c8d185
+9,16 attention-verify-wide Muse Glimmer-rot8 e946d49a947db965
 9,16 attention-verify-wide Qwen3.5-122B-A10B 7c1de2371f40c3a1
+9,16 attention-verify-wide Qwen3.5-122B-A10B-rot-k8v4 a940db1bbde02faa
+9,16 attention-verify-wide Qwen3.5-122B-A10B-rot4 fa8741c051b31cd6
+9,16 attention-verify-wide Qwen3.5-122B-A10B-rot8 77fb5c9829c5c1c6
 9,16 attention-verify-wide Qwen3.6-35B-A3B 087218b1a64bfe3d
+9,16 attention-verify-wide Qwen3.6-35B-A3B-rot-k8v4 4d6118419f7a2475
+9,16 attention-verify-wide Qwen3.6-35B-A3B-rot4 a67ac7a606a124d1
+9,16 attention-verify-wide Qwen3.6-35B-A3B-rot8 157a15b82b03e459
 9,16 attention-verify-wide Qwen3.8-27B d9219ba5695f651f
+9,16 attention-verify-wide Qwen3.8-27B-rot-k8v4 0ea52fc9a29f8e5a
+9,16 attention-verify-wide Qwen3.8-27B-rot4 c980b9d50d206ee0
+9,16 attention-verify-wide Qwen3.8-27B-rot8 8081e724a8088dc0
 9,16 attention-verify-wide Qwen3.8-Flash-Next b15f6f4ca1613f19
+9,16 attention-verify-wide Qwen3.8-Flash-Next-rot-k8v4 4148109f2dea210f
+9,16 attention-verify-wide Qwen3.8-Flash-Next-rot4 10317645021a1c9d
+9,16 attention-verify-wide Qwen3.8-Flash-Next-rot8 5be8fa6aa613c1b5
 9,16 attention-verify-wide Qwen4-35B-A3B 4fd766c50f51acdf
 9,16 attention-verify-wide Qwen4-35B-A3B-nvfp4 d02b71030a8cc77c
+9,16 attention-verify-wide Qwen4-35B-A3B-rot-k8v4 f27644220f20f1a6
+9,16 attention-verify-wide Qwen4-35B-A3B-rot4 72b886421e16c1ca
+9,16 attention-verify-wide Qwen4-35B-A3B-rot8 4579ff71c29c7fb2
 9,16 attention-workspace Flint 647741642204c52d
+9,16 attention-workspace Flint-rot-k8v4 e1337adb937ea7c7
+9,16 attention-workspace Flint-rot4 312954abc7b37167
+9,16 attention-workspace Flint-rot8 0ea28a3e7f230ef7
 9,16 attention-workspace Inkling-2-Mini 30da2f0b4bba8225
+9,16 attention-workspace Muse Glimmer 647741642204c52d
+9,16 attention-workspace Muse Glimmer-rot-k8v4 e1337adb937ea7c7
+9,16 attention-workspace Muse Glimmer-rot4 312954abc7b37167
+9,16 attention-workspace Muse Glimmer-rot8 0ea28a3e7f230ef7
 9,16 attention-workspace Qwen3.5-122B-A10B 7abd50f3c1de6071
+9,16 attention-workspace Qwen3.5-122B-A10B-rot-k8v4 2b2b26cfa3dd5adc
+9,16 attention-workspace Qwen3.5-122B-A10B-rot4 087310db724857dc
+9,16 attention-workspace Qwen3.5-122B-A10B-rot8 215c52e681ff998c
 9,16 attention-workspace Qwen3.6-35B-A3B 0a04a4ae1d819fbd
+9,16 attention-workspace Qwen3.6-35B-A3B-rot-k8v4 2b42c5a263a22778
+9,16 attention-workspace Qwen3.6-35B-A3B-rot4 6c1afe9076712904
+9,16 attention-workspace Qwen3.6-35B-A3B-rot8 be284fecd47f17b4
 9,16 attention-workspace Qwen3.8-27B 834354cd338a8401
+9,16 attention-workspace Qwen3.8-27B-rot-k8v4 54fc9b66086ed148
+9,16 attention-workspace Qwen3.8-27B-rot4 ed378ba39c11457c
+9,16 attention-workspace Qwen3.8-27B-rot8 702512cc53b1d164
 9,16 attention-workspace Qwen3.8-Flash-Next 834354cd338a8401
+9,16 attention-workspace Qwen3.8-Flash-Next-rot-k8v4 54fc9b66086ed148
+9,16 attention-workspace Qwen3.8-Flash-Next-rot4 ed378ba39c11457c
+9,16 attention-workspace Qwen3.8-Flash-Next-rot8 702512cc53b1d164
 9,16 attention-workspace Qwen4-35B-A3B 0a04a4ae1d819fbd
 9,16 attention-workspace Qwen4-35B-A3B-nvfp4 c2ae96942eb9d8ac
+9,16 attention-workspace Qwen4-35B-A3B-rot-k8v4 2b42c5a263a22778
+9,16 attention-workspace Qwen4-35B-A3B-rot4 6c1afe9076712904
+9,16 attention-workspace Qwen4-35B-A3B-rot8 be284fecd47f17b4
 9,16 dense-projection bf16 e7eaffdecebfc2eb
 9,16 dense-projection q80 49c5828f2d7976e1
 9,16 float-tile af4g64 a79c1aa5a6591399
@@ -4538,6 +6054,12 @@
 9,16 projection-decode Inkling-2-Mini-attention-input-fused c73af1488c928df4
 9,16 projection-decode Inkling-2-Mini-attention-output 60af5f04793c4463
 9,16 projection-decode Inkling-2-Mini-head abc3a51a99cee7e6
+9,16 projection-decode Muse Glimmer-attention-input 2c27e0c0e8fa5a78
+9,16 projection-decode Muse Glimmer-attention-input-fused 2c27e0c0e8fa5a78
+9,16 projection-decode Muse Glimmer-attention-output 2659dc72931f73ef
+9,16 projection-decode Muse Glimmer-ffn-down f07266d957004c57
+9,16 projection-decode Muse Glimmer-ffn-gate-up cb56b803b421be85
+9,16 projection-decode Muse Glimmer-head 541bc733dcdff295
 9,16 projection-decode Qwen3.5-122B-A10B-attention-input 64c7a221d4e5eb17
 9,16 projection-decode Qwen3.5-122B-A10B-attention-input-fused 64c7a221d4e5eb17
 9,16 projection-decode Qwen3.5-122B-A10B-gdn-input e6977f6bd417316e
@@ -4587,6 +6109,7 @@
 9,16 projection-decode-int8 Flint-shared-down 0ab79c6fe3a33c79
 9,16 projection-decode-int8 Flint-shared-gate-up fe0826cd290d9f63
 9,16 projection-decode-int8 Inkling-2-Mini-attention-output 40e0c596e15eb9be
+9,16 projection-decode-int8 Muse Glimmer-attention-output 50ba0a40923298ca
 9,16 projection-decode-int8 Qwen3.5-122B-A10B-attention-input 7ea4f80e36add4fc
 9,16 projection-decode-int8 Qwen3.5-122B-A10B-attention-input-fused 7ea4f80e36add4fc
 9,16 projection-decode-int8 Qwen3.5-122B-A10B-gdn-input cab376d6d28fb0f9
@@ -4630,6 +6153,12 @@
 9,16 projection-decode-step Inkling-2-Mini-attention-input-fused 83c4fcd27795c463
 9,16 projection-decode-step Inkling-2-Mini-attention-output c91e803ba3729d37
 9,16 projection-decode-step Inkling-2-Mini-head b8a7472a75bf99bf
+9,16 projection-decode-step Muse Glimmer-attention-input 3e6e105690698483
+9,16 projection-decode-step Muse Glimmer-attention-input-fused 3e6e105690698483
+9,16 projection-decode-step Muse Glimmer-attention-output 82eb7f0b4ab3a6bf
+9,16 projection-decode-step Muse Glimmer-ffn-down 82eb7f0b4ab3a6bf
+9,16 projection-decode-step Muse Glimmer-ffn-gate-up 16b548d09c661065
+9,16 projection-decode-step Muse Glimmer-head ce8dc87043a8f1d3
 9,16 projection-decode-step Qwen3.5-122B-A10B-attention-input 3db977a7d84b3779
 9,16 projection-decode-step Qwen3.5-122B-A10B-attention-input-fused 3db977a7d84b3779
 9,16 projection-decode-step Qwen3.5-122B-A10B-gdn-input 52204ec8bab3cfdb
@@ -4685,6 +6214,12 @@
 9,16 projection-matrix Inkling-2-Mini-attention-input-fused 9887aa982be8a92d
 9,16 projection-matrix Inkling-2-Mini-attention-output 8b342cf5c4c39f2f
 9,16 projection-matrix Inkling-2-Mini-head d2ba88d955a27b2a
+9,16 projection-matrix Muse Glimmer-attention-input fffb7296115cff3d
+9,16 projection-matrix Muse Glimmer-attention-input-fused fffb7296115cff3d
+9,16 projection-matrix Muse Glimmer-attention-output 8239f0f7e4fc4fe7
+9,16 projection-matrix Muse Glimmer-ffn-down 0dc8a902125fb7ec
+9,16 projection-matrix Muse Glimmer-ffn-gate-up 8749b546f75a6984
+9,16 projection-matrix Muse Glimmer-head 2ed7477cf18e94a8
 9,16 projection-matrix Qwen3.5-122B-A10B-attention-input e31dbb1e4f36409c
 9,16 projection-matrix Qwen3.5-122B-A10B-attention-input-fused e31dbb1e4f36409c
 9,16 projection-matrix Qwen3.5-122B-A10B-gdn-input f73768fe7b6b19e6
@@ -4738,6 +6273,12 @@
 9,16 projection-prefill Inkling-2-Mini-attention-input-fused 096b1b938754df79
 9,16 projection-prefill Inkling-2-Mini-attention-output 9436b998703e00fd
 9,16 projection-prefill Inkling-2-Mini-head efcf663de8366cd0
+9,16 projection-prefill Muse Glimmer-attention-input ccd02ab289eddfd9
+9,16 projection-prefill Muse Glimmer-attention-input-fused ccd02ab289eddfd9
+9,16 projection-prefill Muse Glimmer-attention-output 393f7f2ac3455066
+9,16 projection-prefill Muse Glimmer-ffn-down 253a59cfacc9b0a7
+9,16 projection-prefill Muse Glimmer-ffn-gate-up 95e99bd7fd9061cb
+9,16 projection-prefill Muse Glimmer-head e86616f4f5385cc7
 9,16 projection-prefill Qwen3.5-122B-A10B-attention-input 11d726841909e5cc
 9,16 projection-prefill Qwen3.5-122B-A10B-attention-input-fused 11d726841909e5cc
 9,16 projection-prefill Qwen3.5-122B-A10B-gdn-input cb3b1f3d081d7f79
@@ -4791,6 +6332,12 @@
 9,16 projection-shape Inkling-2-Mini-attention-input-fused 361eff8389339ef3
 9,16 projection-shape Inkling-2-Mini-attention-output 96a6aa067c8425f0
 9,16 projection-shape Inkling-2-Mini-head bc831da5e781669b
+9,16 projection-shape Muse Glimmer-attention-input 53cb2543d86cf92a
+9,16 projection-shape Muse Glimmer-attention-input-fused 53cb2543d86cf92a
+9,16 projection-shape Muse Glimmer-attention-output 100637ca08a02ca0
+9,16 projection-shape Muse Glimmer-ffn-down 5d9ca4b1babf0389
+9,16 projection-shape Muse Glimmer-ffn-gate-up 69752c04b74211dc
+9,16 projection-shape Muse Glimmer-head c0bf8d61417dec76
 9,16 projection-shape Qwen3.5-122B-A10B-attention-input 12b1972df370da5e
 9,16 projection-shape Qwen3.5-122B-A10B-attention-input-fused 12b1972df370da5e
 9,16 projection-shape Qwen3.5-122B-A10B-gdn-input 4fad2d9d06d15eec
@@ -4823,37 +6370,125 @@
 9,16 projection-shape narrow-1024x5120 d12aa35a3e7463cf
 9,16 projection-shape narrow-512x5120 c0459dcea3ed15ab
 9,20 attention-prefill Flint 700248d29d4cac6d
+9,20 attention-prefill Flint-rot-k8v4 ac35a278f925adc4
+9,20 attention-prefill Flint-rot4 82a9607110642022
+9,20 attention-prefill Flint-rot8 05bf5a234ce97a02
 9,20 attention-prefill Inkling-2-Mini 592ac018e44fdad3
+9,20 attention-prefill Muse Glimmer 1a22f6a7e0b0c181
+9,20 attention-prefill Muse Glimmer-rot-k8v4 72d4e9d72fc271d3
+9,20 attention-prefill Muse Glimmer-rot4 f0c402199c5727fb
+9,20 attention-prefill Muse Glimmer-rot8 ee69710c7375d71b
 9,20 attention-prefill Qwen3.5-122B-A10B 5d8486ba103d23ef
+9,20 attention-prefill Qwen3.5-122B-A10B-rot-k8v4 b8cfbddd818e6062
+9,20 attention-prefill Qwen3.5-122B-A10B-rot4 80512d137e16832e
+9,20 attention-prefill Qwen3.5-122B-A10B-rot8 589a044b2804ad66
 9,20 attention-prefill Qwen3.6-35B-A3B 25c2ecb63e0aa80b
+9,20 attention-prefill Qwen3.6-35B-A3B-rot-k8v4 c84e4610e4f9cefa
+9,20 attention-prefill Qwen3.6-35B-A3B-rot4 cd44709c63c3ed56
+9,20 attention-prefill Qwen3.6-35B-A3B-rot8 9a84dbb1093a89ee
 9,20 attention-prefill Qwen3.8-27B 400756a680143151
+9,20 attention-prefill Qwen3.8-27B-rot-k8v4 c2d6fbc7476e4c0f
+9,20 attention-prefill Qwen3.8-27B-rot4 a5560fe08866aa3d
+9,20 attention-prefill Qwen3.8-27B-rot8 3cc266c4ffa396b5
 9,20 attention-prefill Qwen3.8-Flash-Next 73754a0324972141
+9,20 attention-prefill Qwen3.8-Flash-Next-rot-k8v4 c035f9da782fd6d1
+9,20 attention-prefill Qwen3.8-Flash-Next-rot4 88cfea5a5358447f
+9,20 attention-prefill Qwen3.8-Flash-Next-rot8 094670ab5d09ca27
 9,20 attention-prefill Qwen4-35B-A3B aeddd9148141512d
 9,20 attention-prefill Qwen4-35B-A3B-nvfp4 15c1ad338d5fb415
+9,20 attention-prefill Qwen4-35B-A3B-rot-k8v4 246ea6b831939129
+9,20 attention-prefill Qwen4-35B-A3B-rot4 af8444c67112d417
+9,20 attention-prefill Qwen4-35B-A3B-rot8 ae6f541e082b3e4f
 9,20 attention-verify Flint bd3164e6f8c1af27
+9,20 attention-verify Flint-rot-k8v4 311c17287924a2b4
+9,20 attention-verify Flint-rot4 ee26efa0e4032cb4
+9,20 attention-verify Flint-rot8 0bb53098d28b6a14
 9,20 attention-verify Inkling-2-Mini e7f0387b13a4597d
+9,20 attention-verify Muse Glimmer 7e3418872b42749d
+9,20 attention-verify Muse Glimmer-rot-k8v4 ad2dc890fc4dee23
+9,20 attention-verify Muse Glimmer-rot4 64598c04c59a7eb1
+9,20 attention-verify Muse Glimmer-rot8 aab491f2d9372371
 9,20 attention-verify Qwen3.5-122B-A10B 2d4f166faad7be85
+9,20 attention-verify Qwen3.5-122B-A10B-rot-k8v4 e56c5720e219a3cd
+9,20 attention-verify Qwen3.5-122B-A10B-rot4 9594091693501fbd
+9,20 attention-verify Qwen3.5-122B-A10B-rot8 eac6e31cbed6d6bd
 9,20 attention-verify Qwen3.6-35B-A3B 7939d3ddfc95ad4d
+9,20 attention-verify Qwen3.6-35B-A3B-rot-k8v4 07bc188a67954c03
+9,20 attention-verify Qwen3.6-35B-A3B-rot4 bf5b17deca2eb24f
+9,20 attention-verify Qwen3.6-35B-A3B-rot8 0814d2437dab1e6f
 9,20 attention-verify Qwen3.8-27B c839fed6b49ccee9
+9,20 attention-verify Qwen3.8-27B-rot-k8v4 36c2c9165d404075
+9,20 attention-verify Qwen3.8-27B-rot4 16f693f75e9a0ebb
+9,20 attention-verify Qwen3.8-27B-rot8 0a004f46a615ee0b
 9,20 attention-verify Qwen3.8-Flash-Next fa940cb55a397dcb
+9,20 attention-verify Qwen3.8-Flash-Next-rot-k8v4 aff539587307a124
+9,20 attention-verify Qwen3.8-Flash-Next-rot4 4bd4d9c7c9be5d90
+9,20 attention-verify Qwen3.8-Flash-Next-rot8 129e77ec2744d7b8
 9,20 attention-verify Qwen4-35B-A3B 237a8659e2179e17
 9,20 attention-verify Qwen4-35B-A3B-nvfp4 5c1df7f46a4a815a
+9,20 attention-verify Qwen4-35B-A3B-rot-k8v4 0db4634ca8baa2dc
+9,20 attention-verify Qwen4-35B-A3B-rot4 a201e810ca39249c
+9,20 attention-verify Qwen4-35B-A3B-rot8 c4914d717022e6a4
 9,20 attention-verify-wide Flint 0aff96cf3d66fba1
+9,20 attention-verify-wide Flint-rot-k8v4 9b8dd913a1ac49c8
+9,20 attention-verify-wide Flint-rot4 b46bf5bef6686164
+9,20 attention-verify-wide Flint-rot8 06e07338d1b7dabc
 9,20 attention-verify-wide Inkling-2-Mini 02d3ef11cfdd21bd
+9,20 attention-verify-wide Muse Glimmer 9375c5f899786875
+9,20 attention-verify-wide Muse Glimmer-rot-k8v4 a9f68ad2e12cde89
+9,20 attention-verify-wide Muse Glimmer-rot4 10d5dfd4b7c8d185
+9,20 attention-verify-wide Muse Glimmer-rot8 e946d49a947db965
 9,20 attention-verify-wide Qwen3.5-122B-A10B 7c1de2371f40c3a1
+9,20 attention-verify-wide Qwen3.5-122B-A10B-rot-k8v4 a940db1bbde02faa
+9,20 attention-verify-wide Qwen3.5-122B-A10B-rot4 fa8741c051b31cd6
+9,20 attention-verify-wide Qwen3.5-122B-A10B-rot8 77fb5c9829c5c1c6
 9,20 attention-verify-wide Qwen3.6-35B-A3B 087218b1a64bfe3d
+9,20 attention-verify-wide Qwen3.6-35B-A3B-rot-k8v4 4d6118419f7a2475
+9,20 attention-verify-wide Qwen3.6-35B-A3B-rot4 a67ac7a606a124d1
+9,20 attention-verify-wide Qwen3.6-35B-A3B-rot8 157a15b82b03e459
 9,20 attention-verify-wide Qwen3.8-27B d9219ba5695f651f
+9,20 attention-verify-wide Qwen3.8-27B-rot-k8v4 0ea52fc9a29f8e5a
+9,20 attention-verify-wide Qwen3.8-27B-rot4 c980b9d50d206ee0
+9,20 attention-verify-wide Qwen3.8-27B-rot8 8081e724a8088dc0
 9,20 attention-verify-wide Qwen3.8-Flash-Next 9bd7a1402daf7385
+9,20 attention-verify-wide Qwen3.8-Flash-Next-rot-k8v4 9e5bf1ac7fa26702
+9,20 attention-verify-wide Qwen3.8-Flash-Next-rot4 1ff2ee401010e7be
+9,20 attention-verify-wide Qwen3.8-Flash-Next-rot8 5f6309e8b513ea46
 9,20 attention-verify-wide Qwen4-35B-A3B 47ba80963c208025
 9,20 attention-verify-wide Qwen4-35B-A3B-nvfp4 91fd78f669d9defa
+9,20 attention-verify-wide Qwen4-35B-A3B-rot-k8v4 c4f53ebe82373b46
+9,20 attention-verify-wide Qwen4-35B-A3B-rot4 e028096230e39fa0
+9,20 attention-verify-wide Qwen4-35B-A3B-rot8 84063470daba8070
 9,20 attention-workspace Flint 647741642204c52d
+9,20 attention-workspace Flint-rot-k8v4 e1337adb937ea7c7
+9,20 attention-workspace Flint-rot4 312954abc7b37167
+9,20 attention-workspace Flint-rot8 0ea28a3e7f230ef7
 9,20 attention-workspace Inkling-2-Mini 30da2f0b4bba8225
+9,20 attention-workspace Muse Glimmer 647741642204c52d
+9,20 attention-workspace Muse Glimmer-rot-k8v4 e1337adb937ea7c7
+9,20 attention-workspace Muse Glimmer-rot4 312954abc7b37167
+9,20 attention-workspace Muse Glimmer-rot8 0ea28a3e7f230ef7
 9,20 attention-workspace Qwen3.5-122B-A10B 7abd50f3c1de6071
+9,20 attention-workspace Qwen3.5-122B-A10B-rot-k8v4 2b2b26cfa3dd5adc
+9,20 attention-workspace Qwen3.5-122B-A10B-rot4 087310db724857dc
+9,20 attention-workspace Qwen3.5-122B-A10B-rot8 215c52e681ff998c
 9,20 attention-workspace Qwen3.6-35B-A3B 0a04a4ae1d819fbd
+9,20 attention-workspace Qwen3.6-35B-A3B-rot-k8v4 2b42c5a263a22778
+9,20 attention-workspace Qwen3.6-35B-A3B-rot4 6c1afe9076712904
+9,20 attention-workspace Qwen3.6-35B-A3B-rot8 be284fecd47f17b4
 9,20 attention-workspace Qwen3.8-27B 834354cd338a8401
+9,20 attention-workspace Qwen3.8-27B-rot-k8v4 54fc9b66086ed148
+9,20 attention-workspace Qwen3.8-27B-rot4 ed378ba39c11457c
+9,20 attention-workspace Qwen3.8-27B-rot8 702512cc53b1d164
 9,20 attention-workspace Qwen3.8-Flash-Next 834354cd338a8401
+9,20 attention-workspace Qwen3.8-Flash-Next-rot-k8v4 54fc9b66086ed148
+9,20 attention-workspace Qwen3.8-Flash-Next-rot4 ed378ba39c11457c
+9,20 attention-workspace Qwen3.8-Flash-Next-rot8 702512cc53b1d164
 9,20 attention-workspace Qwen4-35B-A3B 0a04a4ae1d819fbd
 9,20 attention-workspace Qwen4-35B-A3B-nvfp4 c2ae96942eb9d8ac
+9,20 attention-workspace Qwen4-35B-A3B-rot-k8v4 2b42c5a263a22778
+9,20 attention-workspace Qwen4-35B-A3B-rot4 6c1afe9076712904
+9,20 attention-workspace Qwen4-35B-A3B-rot8 be284fecd47f17b4
 9,20 dense-projection bf16 e7eaffdecebfc2eb
 9,20 dense-projection q80 49c5828f2d7976e1
 9,20 float-tile af4g64 a79c1aa5a6591399
@@ -4909,6 +6544,12 @@
 9,20 projection-decode Inkling-2-Mini-attention-input-fused c73af1488c928df4
 9,20 projection-decode Inkling-2-Mini-attention-output 7b8c4fd7a1642633
 9,20 projection-decode Inkling-2-Mini-head abc3a51a99cee7e6
+9,20 projection-decode Muse Glimmer-attention-input 2c27e0c0e8fa5a78
+9,20 projection-decode Muse Glimmer-attention-input-fused 2c27e0c0e8fa5a78
+9,20 projection-decode Muse Glimmer-attention-output 2659dc72931f73ef
+9,20 projection-decode Muse Glimmer-ffn-down f07266d957004c57
+9,20 projection-decode Muse Glimmer-ffn-gate-up c3d37995cf2ff605
+9,20 projection-decode Muse Glimmer-head 541bc733dcdff295
 9,20 projection-decode Qwen3.5-122B-A10B-attention-input 64c7a221d4e5eb17
 9,20 projection-decode Qwen3.5-122B-A10B-attention-input-fused 64c7a221d4e5eb17
 9,20 projection-decode Qwen3.5-122B-A10B-gdn-input e6977f6bd417316e
@@ -4958,6 +6599,7 @@
 9,20 projection-decode-int8 Flint-shared-down 3495d5a466313b92
 9,20 projection-decode-int8 Flint-shared-gate-up a910d6a417e8bd48
 9,20 projection-decode-int8 Inkling-2-Mini-attention-output abda84de4d8b0492
+9,20 projection-decode-int8 Muse Glimmer-attention-output 50ba0a40923298ca
 9,20 projection-decode-int8 Qwen3.5-122B-A10B-attention-input 7ea4f80e36add4fc
 9,20 projection-decode-int8 Qwen3.5-122B-A10B-attention-input-fused 7ea4f80e36add4fc
 9,20 projection-decode-int8 Qwen3.5-122B-A10B-gdn-input cab376d6d28fb0f9
@@ -5001,6 +6643,12 @@
 9,20 projection-decode-step Inkling-2-Mini-attention-input-fused 83c4fcd27795c463
 9,20 projection-decode-step Inkling-2-Mini-attention-output c91e803ba3729d37
 9,20 projection-decode-step Inkling-2-Mini-head b8a7472a75bf99bf
+9,20 projection-decode-step Muse Glimmer-attention-input a97bac2a6c3e7faf
+9,20 projection-decode-step Muse Glimmer-attention-input-fused a97bac2a6c3e7faf
+9,20 projection-decode-step Muse Glimmer-attention-output 82eb7f0b4ab3a6bf
+9,20 projection-decode-step Muse Glimmer-ffn-down 82eb7f0b4ab3a6bf
+9,20 projection-decode-step Muse Glimmer-ffn-gate-up 7a5e11da72100b2f
+9,20 projection-decode-step Muse Glimmer-head ce8dc87043a8f1d3
 9,20 projection-decode-step Qwen3.5-122B-A10B-attention-input 44e24b07a62ec465
 9,20 projection-decode-step Qwen3.5-122B-A10B-attention-input-fused 44e24b07a62ec465
 9,20 projection-decode-step Qwen3.5-122B-A10B-gdn-input 52204ec8bab3cfdb
@@ -5056,6 +6704,12 @@
 9,20 projection-matrix Inkling-2-Mini-attention-input-fused 9887aa982be8a92d
 9,20 projection-matrix Inkling-2-Mini-attention-output e01fca473df21075
 9,20 projection-matrix Inkling-2-Mini-head d2ba88d955a27b2a
+9,20 projection-matrix Muse Glimmer-attention-input bada02b381d86295
+9,20 projection-matrix Muse Glimmer-attention-input-fused bada02b381d86295
+9,20 projection-matrix Muse Glimmer-attention-output 8239f0f7e4fc4fe7
+9,20 projection-matrix Muse Glimmer-ffn-down 0dc8a902125fb7ec
+9,20 projection-matrix Muse Glimmer-ffn-gate-up 028b78d4e0e8b685
+9,20 projection-matrix Muse Glimmer-head 2ed7477cf18e94a8
 9,20 projection-matrix Qwen3.5-122B-A10B-attention-input 3acfd7faaf6341de
 9,20 projection-matrix Qwen3.5-122B-A10B-attention-input-fused 3acfd7faaf6341de
 9,20 projection-matrix Qwen3.5-122B-A10B-gdn-input f73768fe7b6b19e6
@@ -5109,6 +6763,12 @@
 9,20 projection-prefill Inkling-2-Mini-attention-input-fused 096b1b938754df79
 9,20 projection-prefill Inkling-2-Mini-attention-output 36a6fe814ffce261
 9,20 projection-prefill Inkling-2-Mini-head efcf663de8366cd0
+9,20 projection-prefill Muse Glimmer-attention-input 05d5a90357947127
+9,20 projection-prefill Muse Glimmer-attention-input-fused 05d5a90357947127
+9,20 projection-prefill Muse Glimmer-attention-output 393f7f2ac3455066
+9,20 projection-prefill Muse Glimmer-ffn-down 253a59cfacc9b0a7
+9,20 projection-prefill Muse Glimmer-ffn-gate-up 1eb865cfcb66d9ac
+9,20 projection-prefill Muse Glimmer-head e86616f4f5385cc7
 9,20 projection-prefill Qwen3.5-122B-A10B-attention-input 86a7e12dcf4edbde
 9,20 projection-prefill Qwen3.5-122B-A10B-attention-input-fused 86a7e12dcf4edbde
 9,20 projection-prefill Qwen3.5-122B-A10B-gdn-input cb3b1f3d081d7f79
@@ -5162,6 +6822,12 @@
 9,20 projection-shape Inkling-2-Mini-attention-input-fused 361eff8389339ef3
 9,20 projection-shape Inkling-2-Mini-attention-output 5509d39f64bf6df0
 9,20 projection-shape Inkling-2-Mini-head bc831da5e781669b
+9,20 projection-shape Muse Glimmer-attention-input ce0e29c91c450fa8
+9,20 projection-shape Muse Glimmer-attention-input-fused ce0e29c91c450fa8
+9,20 projection-shape Muse Glimmer-attention-output 100637ca08a02ca0
+9,20 projection-shape Muse Glimmer-ffn-down 5d9ca4b1babf0389
+9,20 projection-shape Muse Glimmer-ffn-gate-up b5b167504fa8b156
+9,20 projection-shape Muse Glimmer-head c0bf8d61417dec76
 9,20 projection-shape Qwen3.5-122B-A10B-attention-input 682c1e51c9483950
 9,20 projection-shape Qwen3.5-122B-A10B-attention-input-fused 682c1e51c9483950
 9,20 projection-shape Qwen3.5-122B-A10B-gdn-input 4fad2d9d06d15eec
@@ -5194,37 +6860,125 @@
 9,20 projection-shape narrow-1024x5120 993074706da327f9
 9,20 projection-shape narrow-512x5120 80b3c3cd15d04515
 9,40 attention-prefill Flint 700248d29d4cac6d
+9,40 attention-prefill Flint-rot-k8v4 ac35a278f925adc4
+9,40 attention-prefill Flint-rot4 82a9607110642022
+9,40 attention-prefill Flint-rot8 05bf5a234ce97a02
 9,40 attention-prefill Inkling-2-Mini 592ac018e44fdad3
+9,40 attention-prefill Muse Glimmer 1a22f6a7e0b0c181
+9,40 attention-prefill Muse Glimmer-rot-k8v4 72d4e9d72fc271d3
+9,40 attention-prefill Muse Glimmer-rot4 f0c402199c5727fb
+9,40 attention-prefill Muse Glimmer-rot8 ee69710c7375d71b
 9,40 attention-prefill Qwen3.5-122B-A10B 5d8486ba103d23ef
+9,40 attention-prefill Qwen3.5-122B-A10B-rot-k8v4 b8cfbddd818e6062
+9,40 attention-prefill Qwen3.5-122B-A10B-rot4 80512d137e16832e
+9,40 attention-prefill Qwen3.5-122B-A10B-rot8 589a044b2804ad66
 9,40 attention-prefill Qwen3.6-35B-A3B 25c2ecb63e0aa80b
+9,40 attention-prefill Qwen3.6-35B-A3B-rot-k8v4 c84e4610e4f9cefa
+9,40 attention-prefill Qwen3.6-35B-A3B-rot4 cd44709c63c3ed56
+9,40 attention-prefill Qwen3.6-35B-A3B-rot8 9a84dbb1093a89ee
 9,40 attention-prefill Qwen3.8-27B 400756a680143151
+9,40 attention-prefill Qwen3.8-27B-rot-k8v4 c2d6fbc7476e4c0f
+9,40 attention-prefill Qwen3.8-27B-rot4 a5560fe08866aa3d
+9,40 attention-prefill Qwen3.8-27B-rot8 3cc266c4ffa396b5
 9,40 attention-prefill Qwen3.8-Flash-Next 77120a20fb9693dd
+9,40 attention-prefill Qwen3.8-Flash-Next-rot-k8v4 7f6fc84e7ff65a2b
+9,40 attention-prefill Qwen3.8-Flash-Next-rot4 efced35b434f5409
+9,40 attention-prefill Qwen3.8-Flash-Next-rot8 a006a7d0eaa51181
 9,40 attention-prefill Qwen4-35B-A3B bd6ee3d1d6611fdd
 9,40 attention-prefill Qwen4-35B-A3B-nvfp4 d3523732b0aa57a5
+9,40 attention-prefill Qwen4-35B-A3B-rot-k8v4 9fc6e23b14c5a0a9
+9,40 attention-prefill Qwen4-35B-A3B-rot4 35bb4a5dcde84bdf
+9,40 attention-prefill Qwen4-35B-A3B-rot8 24e73fe3b8564267
 9,40 attention-verify Flint bd3164e6f8c1af27
+9,40 attention-verify Flint-rot-k8v4 311c17287924a2b4
+9,40 attention-verify Flint-rot4 ee26efa0e4032cb4
+9,40 attention-verify Flint-rot8 0bb53098d28b6a14
 9,40 attention-verify Inkling-2-Mini 1dc9e6ae270f6415
+9,40 attention-verify Muse Glimmer 7e3418872b42749d
+9,40 attention-verify Muse Glimmer-rot-k8v4 ad2dc890fc4dee23
+9,40 attention-verify Muse Glimmer-rot4 64598c04c59a7eb1
+9,40 attention-verify Muse Glimmer-rot8 aab491f2d9372371
 9,40 attention-verify Qwen3.5-122B-A10B 2d4f166faad7be85
+9,40 attention-verify Qwen3.5-122B-A10B-rot-k8v4 e56c5720e219a3cd
+9,40 attention-verify Qwen3.5-122B-A10B-rot4 9594091693501fbd
+9,40 attention-verify Qwen3.5-122B-A10B-rot8 eac6e31cbed6d6bd
 9,40 attention-verify Qwen3.6-35B-A3B 7939d3ddfc95ad4d
+9,40 attention-verify Qwen3.6-35B-A3B-rot-k8v4 07bc188a67954c03
+9,40 attention-verify Qwen3.6-35B-A3B-rot4 bf5b17deca2eb24f
+9,40 attention-verify Qwen3.6-35B-A3B-rot8 0814d2437dab1e6f
 9,40 attention-verify Qwen3.8-27B c839fed6b49ccee9
+9,40 attention-verify Qwen3.8-27B-rot-k8v4 36c2c9165d404075
+9,40 attention-verify Qwen3.8-27B-rot4 16f693f75e9a0ebb
+9,40 attention-verify Qwen3.8-27B-rot8 0a004f46a615ee0b
 9,40 attention-verify Qwen3.8-Flash-Next e3d6e3c69c65c379
+9,40 attention-verify Qwen3.8-Flash-Next-rot-k8v4 8fba64161cd9348f
+9,40 attention-verify Qwen3.8-Flash-Next-rot4 cd322d660b637bf1
+9,40 attention-verify Qwen3.8-Flash-Next-rot8 ec433bf6118a2209
 9,40 attention-verify Qwen4-35B-A3B 12b6fcc2cf155121
 9,40 attention-verify Qwen4-35B-A3B-nvfp4 80679ed53945682f
+9,40 attention-verify Qwen4-35B-A3B-rot-k8v4 013f126623caa053
+9,40 attention-verify Qwen4-35B-A3B-rot4 4589321dd7d8c7b5
+9,40 attention-verify Qwen4-35B-A3B-rot8 ab636512660cd71d
 9,40 attention-verify-wide Flint 0aff96cf3d66fba1
+9,40 attention-verify-wide Flint-rot-k8v4 9b8dd913a1ac49c8
+9,40 attention-verify-wide Flint-rot4 b46bf5bef6686164
+9,40 attention-verify-wide Flint-rot8 06e07338d1b7dabc
 9,40 attention-verify-wide Inkling-2-Mini 0961c2aaae79d5a5
+9,40 attention-verify-wide Muse Glimmer 9375c5f899786875
+9,40 attention-verify-wide Muse Glimmer-rot-k8v4 a9f68ad2e12cde89
+9,40 attention-verify-wide Muse Glimmer-rot4 10d5dfd4b7c8d185
+9,40 attention-verify-wide Muse Glimmer-rot8 e946d49a947db965
 9,40 attention-verify-wide Qwen3.5-122B-A10B 7c1de2371f40c3a1
+9,40 attention-verify-wide Qwen3.5-122B-A10B-rot-k8v4 a940db1bbde02faa
+9,40 attention-verify-wide Qwen3.5-122B-A10B-rot4 fa8741c051b31cd6
+9,40 attention-verify-wide Qwen3.5-122B-A10B-rot8 77fb5c9829c5c1c6
 9,40 attention-verify-wide Qwen3.6-35B-A3B 087218b1a64bfe3d
+9,40 attention-verify-wide Qwen3.6-35B-A3B-rot-k8v4 4d6118419f7a2475
+9,40 attention-verify-wide Qwen3.6-35B-A3B-rot4 a67ac7a606a124d1
+9,40 attention-verify-wide Qwen3.6-35B-A3B-rot8 157a15b82b03e459
 9,40 attention-verify-wide Qwen3.8-27B d9219ba5695f651f
+9,40 attention-verify-wide Qwen3.8-27B-rot-k8v4 0ea52fc9a29f8e5a
+9,40 attention-verify-wide Qwen3.8-27B-rot4 c980b9d50d206ee0
+9,40 attention-verify-wide Qwen3.8-27B-rot8 8081e724a8088dc0
 9,40 attention-verify-wide Qwen3.8-Flash-Next 3b8aefd0fcf13c31
+9,40 attention-verify-wide Qwen3.8-Flash-Next-rot-k8v4 69764ac4eea433a7
+9,40 attention-verify-wide Qwen3.8-Flash-Next-rot4 cc55be2e38216b9d
+9,40 attention-verify-wide Qwen3.8-Flash-Next-rot8 b63302278d9ce0d5
 9,40 attention-verify-wide Qwen4-35B-A3B e27ad553aabc6f39
 9,40 attention-verify-wide Qwen4-35B-A3B-nvfp4 0007e7b9b9cd5835
+9,40 attention-verify-wide Qwen4-35B-A3B-rot-k8v4 62d5180d29bd1b5f
+9,40 attention-verify-wide Qwen4-35B-A3B-rot4 bbb24595a7d51e15
+9,40 attention-verify-wide Qwen4-35B-A3B-rot8 4af0ac8e828dff3d
 9,40 attention-workspace Flint 647741642204c52d
+9,40 attention-workspace Flint-rot-k8v4 e1337adb937ea7c7
+9,40 attention-workspace Flint-rot4 312954abc7b37167
+9,40 attention-workspace Flint-rot8 0ea28a3e7f230ef7
 9,40 attention-workspace Inkling-2-Mini 30da2f0b4bba8225
+9,40 attention-workspace Muse Glimmer 647741642204c52d
+9,40 attention-workspace Muse Glimmer-rot-k8v4 e1337adb937ea7c7
+9,40 attention-workspace Muse Glimmer-rot4 312954abc7b37167
+9,40 attention-workspace Muse Glimmer-rot8 0ea28a3e7f230ef7
 9,40 attention-workspace Qwen3.5-122B-A10B 7abd50f3c1de6071
+9,40 attention-workspace Qwen3.5-122B-A10B-rot-k8v4 2b2b26cfa3dd5adc
+9,40 attention-workspace Qwen3.5-122B-A10B-rot4 087310db724857dc
+9,40 attention-workspace Qwen3.5-122B-A10B-rot8 215c52e681ff998c
 9,40 attention-workspace Qwen3.6-35B-A3B 0a04a4ae1d819fbd
+9,40 attention-workspace Qwen3.6-35B-A3B-rot-k8v4 2b42c5a263a22778
+9,40 attention-workspace Qwen3.6-35B-A3B-rot4 6c1afe9076712904
+9,40 attention-workspace Qwen3.6-35B-A3B-rot8 be284fecd47f17b4
 9,40 attention-workspace Qwen3.8-27B 834354cd338a8401
+9,40 attention-workspace Qwen3.8-27B-rot-k8v4 54fc9b66086ed148
+9,40 attention-workspace Qwen3.8-27B-rot4 ed378ba39c11457c
+9,40 attention-workspace Qwen3.8-27B-rot8 702512cc53b1d164
 9,40 attention-workspace Qwen3.8-Flash-Next 834354cd338a8401
+9,40 attention-workspace Qwen3.8-Flash-Next-rot-k8v4 54fc9b66086ed148
+9,40 attention-workspace Qwen3.8-Flash-Next-rot4 ed378ba39c11457c
+9,40 attention-workspace Qwen3.8-Flash-Next-rot8 702512cc53b1d164
 9,40 attention-workspace Qwen4-35B-A3B 0a04a4ae1d819fbd
 9,40 attention-workspace Qwen4-35B-A3B-nvfp4 c2ae96942eb9d8ac
+9,40 attention-workspace Qwen4-35B-A3B-rot-k8v4 2b42c5a263a22778
+9,40 attention-workspace Qwen4-35B-A3B-rot4 6c1afe9076712904
+9,40 attention-workspace Qwen4-35B-A3B-rot8 be284fecd47f17b4
 9,40 dense-projection bf16 e7eaffdecebfc2eb
 9,40 dense-projection q80 49c5828f2d7976e1
 9,40 float-tile af4g64 a79c1aa5a6591399
@@ -5280,6 +7034,12 @@
 9,40 projection-decode Inkling-2-Mini-attention-input-fused c73af1488c928df4
 9,40 projection-decode Inkling-2-Mini-attention-output 1970c6d1d869e676
 9,40 projection-decode Inkling-2-Mini-head abc3a51a99cee7e6
+9,40 projection-decode Muse Glimmer-attention-input 2c27e0c0e8fa5a78
+9,40 projection-decode Muse Glimmer-attention-input-fused 2c27e0c0e8fa5a78
+9,40 projection-decode Muse Glimmer-attention-output 2659dc72931f73ef
+9,40 projection-decode Muse Glimmer-ffn-down f07266d957004c57
+9,40 projection-decode Muse Glimmer-ffn-gate-up c3d37995cf2ff605
+9,40 projection-decode Muse Glimmer-head 541bc733dcdff295
 9,40 projection-decode Qwen3.5-122B-A10B-attention-input 64c7a221d4e5eb17
 9,40 projection-decode Qwen3.5-122B-A10B-attention-input-fused 64c7a221d4e5eb17
 9,40 projection-decode Qwen3.5-122B-A10B-gdn-input e6977f6bd417316e
@@ -5329,6 +7089,7 @@
 9,40 projection-decode-int8 Flint-shared-down 3495d5a466313b92
 9,40 projection-decode-int8 Flint-shared-gate-up a910d6a417e8bd48
 9,40 projection-decode-int8 Inkling-2-Mini-attention-output dad0f781796b61a7
+9,40 projection-decode-int8 Muse Glimmer-attention-output 50ba0a40923298ca
 9,40 projection-decode-int8 Qwen3.5-122B-A10B-attention-input 7ea4f80e36add4fc
 9,40 projection-decode-int8 Qwen3.5-122B-A10B-attention-input-fused 7ea4f80e36add4fc
 9,40 projection-decode-int8 Qwen3.5-122B-A10B-gdn-input cab376d6d28fb0f9
@@ -5372,6 +7133,12 @@
 9,40 projection-decode-step Inkling-2-Mini-attention-input-fused 83c4fcd27795c463
 9,40 projection-decode-step Inkling-2-Mini-attention-output f21afda887c1ede7
 9,40 projection-decode-step Inkling-2-Mini-head b8a7472a75bf99bf
+9,40 projection-decode-step Muse Glimmer-attention-input a97bac2a6c3e7faf
+9,40 projection-decode-step Muse Glimmer-attention-input-fused a97bac2a6c3e7faf
+9,40 projection-decode-step Muse Glimmer-attention-output 82eb7f0b4ab3a6bf
+9,40 projection-decode-step Muse Glimmer-ffn-down 221146982b7f9fb1
+9,40 projection-decode-step Muse Glimmer-ffn-gate-up dae0052b960cef95
+9,40 projection-decode-step Muse Glimmer-head ce8dc87043a8f1d3
 9,40 projection-decode-step Qwen3.5-122B-A10B-attention-input 44e24b07a62ec465
 9,40 projection-decode-step Qwen3.5-122B-A10B-attention-input-fused 44e24b07a62ec465
 9,40 projection-decode-step Qwen3.5-122B-A10B-gdn-input 007e2801df390129
@@ -5427,6 +7194,12 @@
 9,40 projection-matrix Inkling-2-Mini-attention-input-fused 9887aa982be8a92d
 9,40 projection-matrix Inkling-2-Mini-attention-output 0ad59b318345736c
 9,40 projection-matrix Inkling-2-Mini-head d2ba88d955a27b2a
+9,40 projection-matrix Muse Glimmer-attention-input bada02b381d86295
+9,40 projection-matrix Muse Glimmer-attention-input-fused bada02b381d86295
+9,40 projection-matrix Muse Glimmer-attention-output 8239f0f7e4fc4fe7
+9,40 projection-matrix Muse Glimmer-ffn-down 69d0e76462dfc57e
+9,40 projection-matrix Muse Glimmer-ffn-gate-up 70295b24f5e775a5
+9,40 projection-matrix Muse Glimmer-head 2ed7477cf18e94a8
 9,40 projection-matrix Qwen3.5-122B-A10B-attention-input 3acfd7faaf6341de
 9,40 projection-matrix Qwen3.5-122B-A10B-attention-input-fused 3acfd7faaf6341de
 9,40 projection-matrix Qwen3.5-122B-A10B-gdn-input 7ed4e77da2bbb5d5
@@ -5480,6 +7253,12 @@
 9,40 projection-prefill Inkling-2-Mini-attention-input-fused 096b1b938754df79
 9,40 projection-prefill Inkling-2-Mini-attention-output bd48a926885c73c1
 9,40 projection-prefill Inkling-2-Mini-head efcf663de8366cd0
+9,40 projection-prefill Muse Glimmer-attention-input 05d5a90357947127
+9,40 projection-prefill Muse Glimmer-attention-input-fused 05d5a90357947127
+9,40 projection-prefill Muse Glimmer-attention-output 393f7f2ac3455066
+9,40 projection-prefill Muse Glimmer-ffn-down 02e67fa7c514c697
+9,40 projection-prefill Muse Glimmer-ffn-gate-up 495d8321de915f8e
+9,40 projection-prefill Muse Glimmer-head e86616f4f5385cc7
 9,40 projection-prefill Qwen3.5-122B-A10B-attention-input 86a7e12dcf4edbde
 9,40 projection-prefill Qwen3.5-122B-A10B-attention-input-fused 86a7e12dcf4edbde
 9,40 projection-prefill Qwen3.5-122B-A10B-gdn-input ade280a57a5bc088
@@ -5533,6 +7312,12 @@
 9,40 projection-shape Inkling-2-Mini-attention-input-fused 361eff8389339ef3
 9,40 projection-shape Inkling-2-Mini-attention-output 6d60624a02a7c2ce
 9,40 projection-shape Inkling-2-Mini-head bc831da5e781669b
+9,40 projection-shape Muse Glimmer-attention-input ce0e29c91c450fa8
+9,40 projection-shape Muse Glimmer-attention-input-fused ce0e29c91c450fa8
+9,40 projection-shape Muse Glimmer-attention-output 100637ca08a02ca0
+9,40 projection-shape Muse Glimmer-ffn-down 3076c8a335473ef7
+9,40 projection-shape Muse Glimmer-ffn-gate-up 6c879e69ab34cae4
+9,40 projection-shape Muse Glimmer-head c0bf8d61417dec76
 9,40 projection-shape Qwen3.5-122B-A10B-attention-input 682c1e51c9483950
 9,40 projection-shape Qwen3.5-122B-A10B-attention-input-fused 682c1e51c9483950
 9,40 projection-shape Qwen3.5-122B-A10B-gdn-input 86d317d7b6d097c4

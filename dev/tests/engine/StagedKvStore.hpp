@@ -1,6 +1,7 @@
 #pragma once
 
 #include "metal/CommandGraph.hpp"
+#include "ops/AttentionPlanning.hpp"
 #include "ops/LaneBindings.hpp"
 #include "ops/PagedAttention.hpp"
 
@@ -28,10 +29,11 @@ inline void addStagedStore(metal::CommandGraph &graph, SplashKvLayer layer, cons
     throw std::invalid_argument("a staged store takes a page table per sequence");
   // The kernel's suffix of the layout's KV heads, head dimension and value
   // order, as the path commit's (ops::PagedAttention).
-  const std::string suffix = layout.valuesTokenMajor        ? "_kv2_vt"
-                             : layout.headDimension == 128 ? "_kv4_d128"
-                             : layout.kvHeads == 2         ? "_kv2_g8"
-                                                           : "";
+  const std::string suffix = layout.valuesTokenMajor ? "_kv2_vt"
+                             : layout.headDimension == 128
+                                 ? (layout.kvHeads == 2 ? "_kv2_d128" : "_kv4_d128")
+                             : layout.kvHeads == 2 ? "_kv2_g8"
+                                                   : "";
   kv::AttentionParams params{.sequences = static_cast<uint32_t>(sequences.size()),
                              .first_sequence = 0,
                              .rows = rows.rows,

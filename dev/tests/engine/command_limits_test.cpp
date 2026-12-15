@@ -1,23 +1,26 @@
 // What one prefill command of a runtime may hold (model::commandLimits) and
 // what a command or a pass of it computes (model::prefillCommandWork), at the
 // layouts of the families the runtime serves: Qwen3.8-27B, Qwen3.6-35B-A3B,
-// Qwen3.5-122B-A10B, Flint and Qwen3.8-Flash-Next. Every family's bound of
-// one attention layer's pairs is a full chunk's at the end of its native
-// window of 262,144 tokens, as Bootstrap set it, not that times its
-// attention layers; a streamed 35B's group of 8192 rows fits it up to
-// position 61,183, half the rows up to 128,511; a 122B's group past it
-// exceeds it in every pass, one that runs no attention layer too, as passes
-// never lower a layer's pairs; Flint past its native window exceeds it as a
-// dense target does, its full-history layers being the heaviest; Flash-Next
-// keeps its group within 3.2 % of it at any depth. A
-// command holds its chunks' rows, passes over the target's layers at a pass
-// a layer (one with the Neural Engine's FFN split, whose least chunk is the
-// fewest rows of a command at its rate), one lane past a chunk, and one
-// lane's streamed history where K/V spills. A pass counts the pairs of its
-// own layers, and the heaviest layer's pairs of the target whatever the
-// pass.
+// Qwen3.5-122B-A10B, Flint, Qwen3.8-Flash-Next and Muse Glimmer. Every
+// family's bound of one attention layer's pairs is a full chunk's at the end
+// of its native window, 262,144 tokens but Muse Glimmer's 131,072, as
+// Bootstrap set it, not that times its attention layers; a streamed 35B's
+// group of 8192 rows fits it up to position 61,183, half the rows up to
+// 128,511; a 122B's group past it exceeds it in every pass, one that runs no
+// attention layer too, as passes never lower a layer's pairs; Flint past its
+// native window exceeds it as a dense target does, its full-history layers
+// being the heaviest; Muse Glimmer's group of 8192 rows fits its bound up to
+// position 28,415, half the rows up to 62,975, by its 13 full-history
+// layers, however few of its 39 sliding ones a pass runs; Flash-Next keeps
+// its group within 3.2 % of it at any depth. A command holds its chunks'
+// rows, passes over the target's layers at a pass a layer (one with the
+// Neural Engine's FFN split, whose least chunk is the fewest rows of a
+// command at its rate), one lane past a chunk, and one lane's streamed
+// history where K/V spills. A pass counts the pairs of its own layers, and
+// the heaviest layer's pairs of the target whatever the pass.
 #include "TestChecks.hpp"
 #include "model/Flint.hpp"
+#include "model/MuseGlimmer.hpp"
 #include "model/Qwen3_6Moe.hpp"
 #include "model/Qwen3_8.hpp"
 #include "model/Qwen4Exp.hpp"
@@ -38,6 +41,8 @@ using splash::test::require;
 
 constexpr uint32_t kChunk = model::ExecutionLimits::prefillTokenBudget;
 constexpr uint64_t kLayerPairs = 534'774'784;
+// Muse Glimmer's, a full chunk's at the end of its native window of 131,072.
+constexpr uint64_t kGlimmerLayerPairs = 266'339'328;
 
 // A runtime's geometry of `layout`: its commands a prefill group's chunks
 // (`groups`) or one, its K/V spilling (`spills`, a block-sparse target's) or
@@ -121,6 +126,23 @@ void testFlintHalvesPastNativeLikeDense() {
             "a Flint pass of one layer lowered the heaviest layer's pairs");
 }
 
+void testGlimmerGroupCountsItsFullLayers() {
+  const model::RuntimeGeometry geometry = geometryOf<model::MuseGlimmerLayout>(true);
+  require(uint64_t{kChunk} * (131'072 - kChunk) + uint64_t{kChunk} * (kChunk + 1) / 2 == kGlimmerLayerPairs &&
+              model::commandLimits(geometry, 0).attentionPairs == kGlimmerLayerPairs,
+          "Muse Glimmer's bound is not a full chunk's at the end of its native window");
+  require(layerPairs(geometry, 28'415, 4 * kChunk) <= kGlimmerLayerPairs &&
+              layerPairs(geometry, 28'416, 4 * kChunk) > kGlimmerLayerPairs &&
+              layerPairs(geometry, 62'975, 2 * kChunk) <= kGlimmerLayerPairs &&
+              layerPairs(geometry, 62'976, 2 * kChunk) > kGlimmerLayerPairs,
+          "a Muse Glimmer group of 8192 rows, or half of one, does not fit its bound up to the position its "
+          "full-history layers allow");
+  // A pass of sliding layers alone counts the full-history layers' pairs.
+  for (uint32_t pass = 0; pass < geometry.target.layers; ++pass)
+    require(layerPairs(geometry, 28'416, 4 * kChunk, pass, geometry.target.layers - pass) > kGlimmerLayerPairs,
+            "a Muse Glimmer pass of one layer lowered the heaviest layer's pairs");
+}
+
 void testFlashNextKeepsItsGroupAtAnyDepth() {
   const model::RuntimeGeometry geometry = geometryOf<model::Qwen4ExpLayout>(true, true);
   for (const uint32_t position : {0u, 131'072u, 1'048'576u})
@@ -132,12 +154,14 @@ void testLimitsAreTheRuntimes() {
   const struct {
     model::RuntimeGeometry geometry;
     uint32_t rows, streams;
+    uint64_t pairs = kLayerPairs;
   } runtimes[] = {{geometryOf<model::Qwen3_8Layout>(), kChunk, 0},
                   {geometryOf<model::Qwen3_6MoeLayout>(), kChunk, 0},
                   {geometryOf<model::Qwen3_6MoeLayout>(true), 4 * kChunk, 0},
                   {geometryOf<model::FlintLayout>(true), 4 * kChunk, 0},
                   {geometryOf<model::Qwen4ExpLayout>(true), 4 * kChunk, 0},
-                  {geometryOf<model::Qwen4ExpLayout>(true, true), 4 * kChunk, 1}};
+                  {geometryOf<model::Qwen4ExpLayout>(true, true), 4 * kChunk, 1},
+                  {geometryOf<model::MuseGlimmerLayout>(true), 4 * kChunk, 0, kGlimmerLayerPairs}};
   for (const auto &runtime : runtimes) {
     const model::CommandLimits limits = model::commandLimits(runtime.geometry, 0);
     require(limits == model::CommandLimits{.commandRows = runtime.rows,
@@ -145,7 +169,7 @@ void testLimitsAreTheRuntimes() {
                                            .maximumPasses = runtime.geometry.target.layers,
                                            .lanesPastChunk = 1,
                                            .indexPageLanes = runtime.streams,
-                                           .attentionPairs = kLayerPairs},
+                                           .attentionPairs = runtime.pairs},
             "a runtime's limits are not its chunks' rows in a pass a layer, one lane past a chunk and its "
             "streamed history");
     // The split's least chunk (ops::AneFfn::minimumRows: kMinimumRows to the
@@ -164,7 +188,7 @@ void testLimitsAreTheRuntimes() {
 void testPassesCountTheirOwnLayers() {
   for (const model::RuntimeGeometry &geometry :
        {geometryOf<model::Qwen3_6MoeLayout>(true), geometryOf<model::FlintLayout>(true),
-        geometryOf<model::Qwen4ExpLayout>(true, true)}) {
+        geometryOf<model::Qwen4ExpLayout>(true, true), geometryOf<model::MuseGlimmerLayout>(true)}) {
     const std::array<model::PrefillLane, 2> lanes{
         {{.position = 300, .rows = 1500}, {.position = 140'000, .rows = 3000}}};
     const model::CommandWork whole = model::prefillCommandWork(geometry.target, lanes, 0, 1);
@@ -190,6 +214,7 @@ int main() {
     testStreamedGroupHalvesPast61K();
     testLayerPairsIgnorePasses();
     testFlintHalvesPastNativeLikeDense();
+    testGlimmerGroupCountsItsFullLayers();
     testFlashNextKeepsItsGroupAtAnyDepth();
     testLimitsAreTheRuntimes();
     testPassesCountTheirOwnLayers();

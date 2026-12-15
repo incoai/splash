@@ -2,6 +2,7 @@
 
 #include "metal/abi/PagedAttention.h"
 #include "metal/kernels/common/kv_extent.h"
+#include "metal/kernels/common/kv_packed.h"
 #include "metal/kernels/common/lane_bindings.h"
 
 // A decode step's q/k projection writes every row it holds into its page
@@ -17,7 +18,9 @@
 // head, lane): each thread one dimension of every row it moves and thread 0
 // an INT8 page's scales, or for NVFP4's token-major rows each of the first
 // HeadDim / 2 threads a byte of codes and of the first HeadDim / 16 a scale
-// byte. Rows move in order of depth: a row's target is a slot only an earlier
+// byte, or for a rotated format's each thread an element of each plane (a
+// dimension, or a 4-bit plane's two), the first HeadDim / 32 such a
+// plane's group factors, and thread 0 the scales. Rows move in order of depth: a row's target is a slot only an earlier
 // row read (rows 0, 2, 3 move 2 to 1, then 3 to 2), as every later row sits
 // past it. A row at its depth stays: a chain's path moves nothing.
 template <uint KVHeads, uint HeadDim, typename CacheElement, bool ValuesTokenMajor>
@@ -46,6 +49,40 @@ inline void splash_path_commit_phase(device const SplashKvPage *page_table, uint
             source.key_scales[ulong(source_place) * Bytes::TokenScale + dimension];
         target.value_scales[ulong(target_place) * Bytes::TokenScale + dimension] =
             source.value_scales[ulong(source_place) * Bytes::TokenScale + dimension];
+      }
+    } else if constexpr (SplashKvPlanes<CacheElement>::Rotated) {
+      using Planes = SplashKvPlanes<CacheElement>;
+      // A plane's elements a token, two dimensions a byte at 4 bits.
+      constexpr uint KeyDim = Planes::KeyBits < 8 ? HeadDim / 2 : HeadDim;
+      constexpr uint ValueDim = Planes::ValueBits < 8 ? HeadDim / 2 : HeadDim;
+      if (dimension < KeyDim)
+        target.keys[splash_kv_key_index<KVHeads, KeyDim>(0, 0, target_place, dimension)] =
+            source.keys[splash_kv_key_index<KVHeads, KeyDim>(0, 0, source_place, dimension)];
+      if (dimension < ValueDim)
+        target.values[splash_kv_value_index<KVHeads, ValueDim, ValuesTokenMajor>(0, 0, target_place, dimension)] =
+            source.values[splash_kv_value_index<KVHeads, ValueDim, ValuesTokenMajor>(0, 0, source_place, dimension)];
+      // A grouped plane's factors of the row's groups (kv_packed.h): a
+      // thread a group.
+      if (dimension < HeadDim / SplashKvCodeGroup) {
+        const uint group = dimension * SplashKvCodeGroup;
+        if constexpr (splash_kv_grouped<CacheElement, false>()) {
+          const uint to = splash_kv_packed_factor_index<HeadDim, true>(target_place, group);
+          const uint from = splash_kv_packed_factor_index<HeadDim, true>(source_place, group);
+          splash_kv_factors<HeadDim, Planes::KeyBits>(target.keys)[to] =
+              splash_kv_factors<HeadDim, Planes::KeyBits>(source.keys)[from];
+        }
+        if constexpr (splash_kv_grouped<CacheElement, true>())
+          splash_kv_factors<HeadDim, Planes::ValueBits>(target.values)[splash_kv_packed_factor_index<HeadDim,
+                                                                                                     ValuesTokenMajor>(
+              target_place, group)] =
+              splash_kv_factors<HeadDim, Planes::ValueBits>(source.values)[splash_kv_packed_factor_index<
+                  HeadDim, ValuesTokenMajor>(source_place, group)];
+      }
+      if (dimension == 0) {
+        target.key_scales[splash_q8_scale_index<KVHeads>(0, 0, target_place)] =
+            source.key_scales[splash_q8_scale_index<KVHeads>(0, 0, source_place)];
+        target.value_scales[splash_q8_scale_index<KVHeads>(0, 0, target_place)] =
+            source.value_scales[splash_q8_scale_index<KVHeads>(0, 0, source_place)];
       }
     } else {
       static_assert(splash_kv_element_per_dimension<CacheElement>(), "a format of one element a dimension");
@@ -81,6 +118,6 @@ inline void splash_path_commit_phase(device const SplashKvPage *page_table, uint
     splash_path_commit_phase<Heads, HeadDim, CacheElement, ValuesTokenMajor>(                                    \
         SPLASH_LANE_BINDING(lane, page_table0, page_table1, page_table2, page_table3, page_table4, page_table5, page_table6, page_table7), paths[lane],              \
         params.committed_tokens[lane],                                                                           \
-        splash_kv_layer(params.extent_pages, Bytes::Data, Bytes::Scale, group.x / Heads), group.x % Heads,       \
+        splash_kv_layer_of<Bytes>(params.extent_pages, group.x / Heads), group.x % Heads,                         \
         thread_index);                                                                                           \
   }
