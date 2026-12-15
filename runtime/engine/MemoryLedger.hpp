@@ -78,6 +78,10 @@ struct ClaimSpec final {
   // A finishing lane gives up its own cell for an independent copy of a
   // staged reply (MemoryGovernor::returningLane).
   bool finishingLane = false;
+  // Another request or a command between passes (Engine::uncontended): no
+  // idle state goes for its lane's checkpoint (Cache::cheaperIdlePoint), as a
+  // request just queued may restore from it before the wanted chains name it.
+  bool contended = false;
   uint64_t requestId = 0;                       // 0: the engine's own, a pool's growth, the host
   ClaimRank rank;
   // A Host claim's reach and timing follow macOS's pressure (takeRights),
@@ -314,9 +318,10 @@ struct VictimQuery final {
   // those the need's attempt takes (Cache::walkFor).
   std::array<uint32_t, kv::kPageForms> movedInto{};
   // The claimant: its request (0 for none) and priority, which the lanes it
-  // releases follow (TakeRights::lanes).
+  // releases follow (TakeRights::lanes), and ClaimSpec::contended.
   uint64_t requestId = 0;
   RequestPriority priority = RequestPriority::Foreground;
+  bool contended = false;
   // What the claim lacks still as take() reaches a unit, past what the units
   // taken before it freed: bytes, and pages of the need's form. A source
   // that frees a unit in part, a lane's release, frees that much.

@@ -30,7 +30,14 @@ from dev.tests.server_fixtures import (
     reserve_unbounded,
     responses_body,
 )
-from server import documents, json_codec, runtime, schema_validation, tool_schema
+from server import (
+    documents,
+    json_codec,
+    runtime,
+    schema_validation,
+    supervision,
+    tool_schema,
+)
 from server import frontend as request_frontend
 from server import protocol as wire
 from server import server as api
@@ -900,16 +907,22 @@ class RequestContractTests(HarnessTestCase):
         self.assertEqual(decoded, response)
 
     def test_unacknowledged_cancel_fails_generation_and_releases_calls(self):
-        factory = FakeFactory()
+        def answer_status(process, message):
+            if isinstance(message, wire.StatusRequestFrame):
+                process.send(native_peer.status_event(message.correlation_id))
+
+        factory = FakeFactory(answer_status)
         engine = runtime.MultiplexedRuntime(process_factory=factory, eager_start=True)
         self.addCleanup(engine.close)
         engine._thresholds = dataclasses.replace(
             engine._thresholds, end_acknowledgement=0.02
         )
-        call = engine.submit(request(10))
-        call.cancel()
-        with self.assertRaises(runtime.EngineUnhealthy):
-            call.result(1)
+        # The liveness probe of the pending call checks the end's deadline.
+        with mock.patch.object(supervision, "LIVENESS_INTERVAL_SECONDS", 0.01):
+            call = engine.submit(request(10))
+            call.cancel()
+            with self.assertRaisesRegex(runtime.EngineUnhealthy, "acknowledge"):
+                call.result(1)
         self.assertTrue(call.done)
 
     def test_priority_validation_and_responses_forwarding(self):

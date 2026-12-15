@@ -490,7 +490,8 @@ void attachLoraAdapter(metal::MetalBackend &backend, std::span<const LoraLayerTa
              uint64_t{gdnHeads.valueHeads} * gdnHeads.headDimension != plan.inputs))
           throw WeightStoreError("LoRA adapter module's GDN heads do not tile its projection's inputs: " +
                                  label(part.layer, part.module));
-  // Pack and hash every module, including inactive ones, for cache isolation.
+  // The fingerprint includes the modules and ranks dividing the buffer, even for zero updates.
+  std::string modules;
   metal::MetalBuffer buffer = backend.allocateBuffer(adapterBytes(plans), metal::BufferStorage::Shared, "lora adapter");
   auto *base = static_cast<uint8_t *>(buffer.contents());
   std::memset(base, 0, buffer.sizeBytes());
@@ -547,20 +548,26 @@ void attachLoraAdapter(metal::MetalBackend &backend, std::span<const LoraLayerTa
         const ModuleTensors &tensors = part.tensors;
         const uint32_t moduleRank = tensors.rank, outputSize = static_cast<uint32_t>(tensors.b->shape[0]);
         std::vector<float> a = values(*tensors.a), b = values(*tensors.b);
+        modules += label(part.layer, part.module) + ":" + std::to_string(moduleRank) + ";";
+        // A GDN's b and a can share a slot. Keep both sides of a zero update
+        // zero there: a large unused A x could overflow before its zero B is applied.
+        const bool zeroA = std::ranges::all_of(a, [](float v) { return v == 0; });
+        if (zeroA || std::ranges::all_of(b, [](float v) { return v == 0; })) {
+          const auto &other = zeroA ? b : a;
+          modules += zeroA ? "A0:" : "B0:";
+          modules += weightDigest({reinterpret_cast<const uint8_t *>(other.data()), other.size() * sizeof(float)});
+          continue;
+        }
+        active = true;
         if (part.module == Module::GdnOut && layers[part.layer].gdnOutputOrder == ops::GdnHeadOrder::Tiled)
           a = tiledColumns(a, moduleRank, gdnHeads);
         // Split the scale using a power of two to keep B normalized.
         // Compute in double and bound the exponent for extreme scales.
         double peak = 0.0;
         for (const float value : b) peak = std::max(peak, std::abs(double(value) * double(tensors.scale)));
-        // A zero factor makes the entire module a no-op. Leave the base
-        // projection and its execution plan intact, including shared experts.
-        active |= peak > 0.0 && std::ranges::any_of(a, [](float v) { return v != 0; });
         int exponent = 0;
-        if (peak > 0.0) {
-          static_cast<void>(std::frexp(peak, &exponent));
-          exponent = std::clamp(exponent, -120, 120);
-        }
+        static_cast<void>(std::frexp(peak, &exponent));
+        exponent = std::clamp(exponent, -120, 120);
         const double bScale = std::ldexp(double(tensors.scale), -exponent), aScale = std::ldexp(1.0, exponent);
         for (uint64_t i = 0; i < uint64_t{moduleRank} * inputSize; ++i)
           aRows[uint64_t{part.rankOffset} * inputSize + i] = bf16(static_cast<float>(double(a[i]) * aScale));
@@ -582,13 +589,6 @@ void attachLoraAdapter(metal::MetalBackend &backend, std::span<const LoraLayerTa
                                            backend.view(buffer, aOffset, slots * aBytes));
     projection->lora = std::move(update);
   }
-  // Equal bytes can describe different updates if their modules or the
-  // ranks that divide the buffer between them differ.
-  std::string modules;
-  for (const UpdatePlan &plan : plans)
-    for (const SlotPlan &slot : plan.slots)
-      for (const Part &part : slot.parts)
-        modules += label(part.layer, part.module) + ":" + std::to_string(part.tensors.rank) + ";";
   weights.manifestFingerprintSha256 =
       weightDigest(weights.manifestFingerprintSha256 + " lora " + weightDigest(modules) + " " +
                    weightDigest(std::span(static_cast<const uint8_t *>(base), buffer.sizeBytes())));

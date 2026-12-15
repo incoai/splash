@@ -58,6 +58,186 @@ void runUntilCheckpoint(test::EngineHarness &h, uint64_t publications) {
              "engine did not publish the expected checkpoint");
 }
 
+// The cost of losing a checkpoint is only the work since the nearest
+// earlier point. A waiting request's prefix is not idle, nor is any while
+// another request is in the engine, which the wanted chains may not name yet.
+void testRecoveryCostUsesOnlyUncoveredPages() {
+  enum class Case { Cold, Nearby, Wanted, Contended };
+  for (const auto which : {Case::Cold, Case::Nearby, Case::Wanted, Case::Contended}) {
+    test::EngineHarness h({.pages = 64, .extentPages = 32});
+    auto &cache = h.cache;
+    const auto add = [&](uint64_t id, uint32_t pages, bool checkpoint) {
+      cache.beginRequest(id);
+      const std::vector<uint32_t> tokens(pages * KvCache::pageTokens, static_cast<uint32_t>(id));
+      require(cache.ensureTokens(id, tokens.size()).granted(), "fixture could not allocate KV");
+      const auto block = test::publishBlocks(cache, id, tokens, static_cast<uint32_t>(tokens.size()));
+      cache.publishCompositeState(block, std::make_shared<State>(), checkpoint, id);
+      if (!checkpoint)
+        cache.endRequest(id);
+      return block;
+    };
+    const auto cold = add(1, 2, false);
+    add(2, 2, false);  // The newest ordinary point stays available.
+    const auto point = add(3, 8, true);
+    if (which == Case::Nearby)
+      cache.publishCompositeState(cache.blockAt(3, 7 * KvCache::pageTokens), std::make_shared<State>(), false, 3);
+    const auto waiting = cache.probe(std::vector<uint32_t>(65, 1), {});
+    if (which == Case::Wanted)
+      cache.setWantedChains({waiting.restoredChain()});
+    const ClaimSpec claim{.cls = ClaimClass::InService,
+                          .contended = which == Case::Contended,
+                          .requestId = 3,
+                          .reach = ReclaimClass::InUse};
+    require(test::freeFromCache(cache, claim, {.bytes = 1, .stateBuffers = 1}).gave(), "no state released");
+    const bool keep = which == Case::Cold;
+    require(cache.stateResident(point) == keep && cache.stateResident(cold) != keep,
+            "a state was chosen by its full depth, or a waiting prefix or one beside another request was traded");
+    cache.setWantedChains({});
+    cache.endRequest(3);
+    cache.checkInvariants();
+  }
+}
+
+// A 15,975-token prompt beside eight idle 513-token conversations, one lane
+// and room for its KV but not its checkpoints too.
+struct PromptGrowth final {
+  PromptGrowth()
+      : h({.pages = 2048, .pageBytes = 1, .extentPages = 64, .memory = test::FakeMemory::Config{},
+           .limits = {.limitBytes = 1408}, .shape = [](Executor &e) { e.maximumLanes = 1; }}) {
+    h.model.laneFootprintBytes = 256;
+    h.model.decodeFinishes = false;
+    h.model.firstTokens = true;
+    for (uint32_t id = 1; id <= 8; ++id) {
+      submit(id, std::vector<uint32_t>(513, id), 1);
+      h.runUntilIdle();
+    }
+  }
+  void submit(uint64_t id, std::vector<uint32_t> text, uint32_t output) {
+    auto turn = h.request(id, std::move(text));
+    turn.generationPromptTokens = 7;
+    turn.maxNewTokens = output;
+    h.engine.submit(std::move(turn));
+  }
+  test::EngineHarness h;
+  const std::vector<uint32_t> prompt = std::vector<uint32_t>(15975, 9);
+};
+
+// A state that saves the last 32 reply tokens must not displace 12K
+// of prefill. The oldest cold point can pay for the replay state, but
+// an arrival during that command needs its own point before control
+// can refresh the waiting chains.
+void testPromptGrowthKeepsProgressWithoutTakingAWaitingPrefix() {
+  for (bool waiting : {false, true}) {
+    PromptGrowth growth;
+    test::EngineHarness &h = growth.h;
+    std::vector<uint32_t> prompt = growth.prompt;
+    const auto start = h.model.prefillRows;
+    growth.submit(9, prompt, 35);
+    if (waiting) {
+      h.runUntil([&] { return h.engine.commandInFlight() && h.model.prefillRows >= start + 15968; },
+                 "the replay command was not submitted");
+      growth.submit(10, std::vector<uint32_t>(513, 5), 1);
+      h.runUntil([&] {
+        if (!h.engine.commandInFlight()) {
+          h.engine.collectLandings(h.now());
+          static_cast<void>(h.governor->controlPass(h.now()));
+        }
+        return idle(h.engine);
+      }, "the waiting request stalled");
+      require(h.events.starts.back() == 480, "a replay state displaced a just-arrived request's prefix");
+    } else {
+      h.runUntilIdle();
+      growth.submit(11, prompt, 35);
+      h.runUntilIdle();
+      require(h.events.starts.back() == 15968, "the replay state was not retained");
+      std::fill(prompt.end() - 64, prompt.end(), 10);
+      growth.submit(12, prompt, 1);
+      h.runUntilIdle();
+      require(h.events.starts.back() == 12288, "an edited prompt lost its intermediate state");
+    }
+    require(h.events.failedCount == 0 && h.memory->peak() <= 1408, "the memory limit was not respected");
+  }
+}
+
+// The replay point's claim lets the ledger take a cheaper idle state for it
+// first. Where the ledger waits for a landing instead, the lane's checkpoint
+// gives the replay point its buffers, as where nothing cheaper is idle.
+void testAReplayPointWaitingForALandingTakesTheCheckpoint() {
+  PromptGrowth growth;
+  test::EngineHarness &h = growth.h;
+  // A state's buffers landing, as a write in flight would return them, while
+  // the replay command's completion publishes its replay point: a tick the
+  // harness's checks of what is in flight do not follow.
+  bool landing = false;
+  h.governor->ledger().setReturning(
+      [&] {
+        Returning all = h.cache.returning();
+        all.landingBytes += landing ? State().bytes() : 0;
+        return all;
+      },
+      [&](std::span<const uint64_t> ids) { return h.cache.returningFor(ids); });
+  const auto start = h.model.prefillRows;
+  growth.submit(9, growth.prompt, 35);
+  h.runUntil([&] { return h.engine.commandInFlight() && h.model.prefillRows >= start + 15968; },
+             "the replay command was not submitted");
+  landing = true;
+  static_cast<void>(h.engine.tick(h.now()));
+  landing = false;
+  require(!h.engine.commandInFlight(), "the replay command did not complete");
+  h.runUntilIdle();
+  require(h.engine.snapshot().replayStatePublicationFailures == 0,
+          "the replay point waited for a landing and was lost");
+  growth.submit(11, growth.prompt, 1);
+  h.runUntilIdle();
+  require(h.events.starts.back() == 15968 && h.events.failedCount == 0 && h.memory->peak() <= 1408,
+          "the repeat did not resume from the replay point");
+}
+
+// At the memory limit the first reply page competes with the only state
+// before a prompt edit. A continuation already has the preceding page.
+void testFirstReplyPageLeavesRoomForPromptEdits() {
+  for (const bool spare : {false, true}) {
+    for (const uint32_t output : {35u, 96u}) {
+      // Four unrelated states, a checkpoint and the prompt state, a 256-byte
+      // lane and 272 bytes of KV. With room for one more state, keep both.
+      const uint64_t limit = 256 + 272 + (6 + spare) * State().bytes();
+      test::EngineHarness h({.pages = 512, .pageBytes = 1, .extentPages = 16,
+                             .memory = test::FakeMemory::Config{}, .limits = {.limitBytes = limit}});
+      h.model.laneFootprintBytes = 256;
+      h.model.decodeFinishes = false;
+      h.model.firstTokens = true;
+      for (uint32_t id = 1; id <= 4; ++id) {
+        h.engine.submit(h.request(id, std::vector<uint32_t>(65, id)));
+        h.runUntilIdle();
+      }
+      // The first 25 output tokens finish the page shared with the prompt.
+      std::vector<uint32_t> prompt(8199, 9);
+      for (uint32_t id : {5u, 6u}) {
+        auto turn = h.request(id, prompt);
+        turn.generationPromptTokens = 7;
+        turn.maxNewTokens = output;
+        h.engine.submit(std::move(turn));
+        h.runUntilIdle();
+      }
+      require(h.events.starts.back() == 8192, "the repeat lost the prompt state");
+      auto reply = prompt;
+      reply.insert(reply.end(), output, 42);
+      reply.push_back(10);
+      const uint32_t next = output == 96 ? 8288 : spare ? 8224 : 8192;
+      require(h.cache.lookup(reply, {}).resumeBoundary() >= next,
+              "a reply failed to use available space or to advance beyond its first page");
+      if (output == 35) {
+        std::fill(prompt.end() - 64, prompt.end(), 11);
+        h.engine.submit(h.request(7, prompt));
+        h.runUntilIdle();
+        require(h.events.startsFound.back().prefixTokens == 8128 && h.events.starts.back() == 4096,
+                "the first reply page displaced the last checkpoint before a prompt edit");
+      }
+      require(!h.events.failedCount && h.memory->peak() <= limit, "a turn failed or exceeded its budget");
+    }
+  }
+}
+
 // With or without cold KV, the host can refuse growth from the start
 // or after one token. The reply takes no KV just to create a state. It
 // can borrow prefill space. Without that space the lane still finishes.
@@ -1471,8 +1651,15 @@ void testCheckpointsSkipNearResumeAndReplayBoundaries() {
 
 std::span<const test::TestCase> checkpointsTests() {
   static constexpr test::TestCase kTests[] = {
+      {"testPromptGrowthKeepsProgressWithoutTakingAWaitingPrefix",
+       testPromptGrowthKeepsProgressWithoutTakingAWaitingPrefix},
+      {"testRecoveryCostUsesOnlyUncoveredPages",
+       testRecoveryCostUsesOnlyUncoveredPages},
+      {"testAReplayPointWaitingForALandingTakesTheCheckpoint",
+       testAReplayPointWaitingForALandingTakesTheCheckpoint},
       {"testIdleReplyYieldsToTheNextRequestAndToReclaim", testIdleReplyYieldsToTheNextRequestAndToReclaim},
       {"testBorrowedReplyHandoff", testBorrowedReplyHandoff},
+      {"testFirstReplyPageLeavesRoomForPromptEdits", testFirstReplyPageLeavesRoomForPromptEdits},
       {"testReplyCaptureUnderPressure", testReplyCaptureUnderPressure},
       {"testConcurrentProgressRetainsAtMostOnePointPerLane", testConcurrentProgressRetainsAtMostOnePointPerLane},
       {"testSharedCheckpointSurvivesPeerRollingReplacement", testSharedCheckpointSurvivesPeerRollingReplacement},

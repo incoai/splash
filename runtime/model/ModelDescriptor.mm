@@ -14,6 +14,7 @@
 #import <Foundation/Foundation.h>
 
 #include <algorithm>
+#include <charconv>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
@@ -976,6 +977,50 @@ constexpr QuantizationMethod kQuantizationMethods[]{
     {"auto-round", requireAutoRoundQuantization},
 };
 
+// The oQh manifest covers only the converted projections. The rest still
+// use the ordinary MLX declaration, even when its default is affine.
+bool oqhModule(std::string_view path, const Qwen4ExpLayout &layout) {
+  if (path.starts_with("language_model.")) path.remove_prefix(sizeof("language_model.") - 1);
+  if (!path.starts_with("model.layers.")) return false;
+  path.remove_prefix(sizeof("model.layers.") - 1);
+  uint32_t layer = 0;
+  const auto [end, error] = std::from_chars(path.data(), path.data() + path.size(), layer);
+  if (error != std::errc{} || layer >= layout.layers || (end - path.data() > 1 && path.front() == '0')) return false;
+  path.remove_prefix(end - path.data());
+  if (path == ".mlp.switch_mlp.gate_up_proj" || path == ".mlp.switch_mlp.down_proj" ||
+      path == ".mlp.shared_expert.gate_up_proj" || path == ".mlp.shared_expert.down_proj")
+    return true;
+  if (layer == layout.pleLayer && (path == ".ple.key_proj" || path == ".ple.value_proj")) return true;
+  if (layout.isFullAttentionLayer(layer))
+    return path == ".self_attn.q_proj" || path == ".self_attn.k_proj" || path == ".self_attn.v_proj" ||
+           path == ".self_attn.o_proj" || path == ".self_attn.indexer.index_qk_proj";
+  return path == ".linear_attn.in_proj_qkv" || path == ".linear_attn.in_proj_z" || path == ".linear_attn.out_proj";
+}
+
+OqhManifest readOqh(NSDictionary *config, const TargetLayout &target) {
+  if (!config[@"omlx_oqh"]) return {};
+  NSDictionary *block = requireObject(config, @"omlx_oqh", "omlx_oqh");
+  if (requireWhole(block[@"version"], "omlx_oqh version") != 2)
+    throw std::invalid_argument("unsupported oQh version; Splash reads omlx_oqh version 2");
+  const auto *layout = std::get_if<Qwen4ExpLayout>(&target);
+  if (!layout || *layout != kQwen4_35BLayout)
+    throw std::invalid_argument("oQh version 2 requires Qwen4-35B-A3B");
+  NSDictionary *tensors = requireObject(block, @"tensors", "omlx_oqh tensors");
+  if (!tensors.count) throw std::invalid_argument("omlx_oqh tensors must not be empty");
+  OqhManifest result;
+  for (NSString *key in tensors) {
+    const std::string path = key.UTF8String;
+    if (path.size() != [key lengthOfBytesUsingEncoding:NSUTF8StringEncoding] || !oqhModule(path, *layout))
+      throw std::invalid_argument("unsupported oQh module: " + path);
+    NSDictionary *entry = requireObject(tensors, key, path);
+    const auto code = requireString(entry, @"code", path + " oQh code");
+    if (code.size() != [entry[@"code"] lengthOfBytesUsingEncoding:NSUTF8StringEncoding])
+      throw std::invalid_argument("invalid oQh code: " + path);
+    result.emplace(path, oqhCode(code));
+  }
+  return result;
+}
+
 // A safetensors target's quantization: MLX's "quantization" object, or a
 // transformers quantization_config of a method the images load
 // (kQuantizationMethods). A checkpoint that states neither (or states null,
@@ -1327,6 +1372,7 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
   // An AutoRound export can have thousands of per-module overrides.
   std::ranges::sort(schemes, {}, &gguf::IntegerScheme::module);
   result.integerSchemes = std::move(schemes);
+  if (targetSource == TargetSource::Safetensors) result.oqh = readOqh(config, *target);
   if (result.hasVision())
     validateVisionConfig(requireObject(config, @"vision_config", "vision config"), result.vision,
                          result.targetSource);
@@ -1633,6 +1679,11 @@ ModelDescriptor inspectModelRoot(const std::filesystem::path &root) {
     result.sourceIdentity = std::move(sourceIdentity);
     if (!result.valid()) throw std::invalid_argument("incompatible target and draft model");
     if (std::filesystem::exists(root / "lora")) {
+      // An adapted shared expert needs the dense SwiGLU path, which
+      // cannot run trellis projections.
+      if (!result.oqh.empty())
+        throw std::invalid_argument("LoRA adapters are not supported with oQh models. Remove the adapter or "
+                                    "choose a different base model.");
       // The modules are the Qwen layers' (model/LoraAdapter.hpp).
       if (std::holds_alternative<Inkling2LoopLayout>(result.target))
         throw std::invalid_argument("Splash applies no LoRA adapter to " + std::string(result.family()));
@@ -1675,7 +1726,7 @@ std::string_view inspectSourceConfiguration(std::string_view targetFormat, std::
       // it, which refuses it where a start would: a tensor missing, or of a
       // type or shape the images do not read.
       try {
-        const SafetensorsCheckpoint checkpoint(*targetHeaders, SourceContents::Headers);
+        const SafetensorsCheckpoint checkpoint(*targetHeaders, SourceContents::Headers, &descriptor.oqh);
         const gguf::WeightModes modes = std::visit(
             [&](const auto &layout) {
               return weightModes(safetensorsTargetPlan(layout, descriptor.integerSchemes), checkpoint);

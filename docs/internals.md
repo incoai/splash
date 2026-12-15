@@ -763,7 +763,8 @@ engine or the models branches on the GPU:
 One setting sits beside the measured row: `Int8Activations`
 (`runtime/ops/Linear.hpp`; `splash serve --activations`, on at `auto`, off at `bf16`; where a start gives neither,
 its model's family's default, `QwenTargetDimensions::activations`: `auto` for every family but Inkling-2, whose
-prefill gains little from it and whose default is `bf16`),
+prefill gains little from it, and Qwen4-35B-A3B, whose GGUFs' int8 paths take nothing off its prompts while moving
+its logits most of any precision option; their default is `bf16`),
 whether a plan may round activations to int8 where an int8-activation path of
 rules 1, 2 and 5 takes them. The engine decides it once for `ExecutionPlans`,
 whose `Linear` holds it beside the calibration for `selectProjection` and
@@ -2319,7 +2320,16 @@ kernel may follow an address to the entries of the table it names.
 KV pages live in extents: ordinary shared Metal buffers of one size per pool,
 between half and one and a half times 128 MiB, in which every tensor region of
 each attention layer starts 64 KiB-aligned, sized to leave the fewest of the
-budget's pages unused (`Layout::extentPagesFor`). A page has a region for
+budget's pages unused, nearest the target on a tie, and never a multiple of a
+smaller size, which would leave no fewer over (`Layout::extentPagesFor`). What
+one request holds beside other memory, its images or other lanes' states, is
+the whole extents of its pool in the rest, and no more than the pool of any
+larger budget holds in its own extents beside the same memory
+(`EngineMemoryPlan::residentTokensBeside`): a larger budget may take a size that
+leaves more of that rest over, yet must never hold less beside an image than a
+smaller one. The comparison is among budgets whose plans keep the same parts
+in memory: it does not extend across the budget at which routed experts go
+from streamed to loaded whole. A page has a region for
 each of its slots (`Layout::pageSlots`): every layer's without a window. A
 layout with a sliding window (`Layout::windowTokens`, over the layers
 `windowedLayers` names) gives a page a slot for each layer no window bounds,
@@ -2542,8 +2552,11 @@ take is skipped, not a stop:
    resource wait's pace with a count afresh, and fails with
    `capacity_exhausted` only once nothing else holds memory it could get: no
    other request's KV or state in memory, no cached unit it may take, no write
-   in flight, and the store at its floor (`Engine::judge`). The resource wait
-   bounds the retries (`resource_timeout`).
+   in flight, and the store at its floor (`Engine::judge`). A request with
+   its KV in memory whose cached prefix holds its images fails so with the
+   prefix left cached where the images would not fit beside its KV without
+   it (`Engine::imagesFit`), since letting the prefix go would not let it
+   start. The resource wait bounds the retries (`resource_timeout`).
 
 Once a unit the claim reached waits for a transfer, it takes nothing past
 step 4.
@@ -2985,11 +2998,12 @@ or below, one at a time, higher priority first and then in the order they
 arrived; the suspended requests a refused one holds back keep their resource
 waits from running out. An unstarted request of a higher priority than every
 suspended one starts first, by the same rule as outside recovery; while one is
-refused, or waits for scheduling, no suspended request resumes. When every
-lane is taken, or a new request's start is refused memory that no copy being
-written to disk is about to free, the resident of the lowest priority below it
-is suspended for it (`cache.priority_suspensions` in `/status`) and resumes
-once a lane and its memory are free. A request that takes a lane starts in it
+refused, or waits for scheduling, no suspended request resumes. When all lanes are taken, the lowest-ranked resident can yield to
+a new request of higher priority (`cache.priority_suspensions` in
+`/status`). A promotion can let that resident keep its turn, as described
+below. If memory is refused and no pending disk write can help, the
+lowest-ranked resident can still be suspended at its original priority.
+It resumes once a lane and memory are free. A request that takes a lane starts in it
 at once: the next command is its prompt's, before any more work of the lanes
 that remain, and a command between its passes that the suspension gave up runs
 again only after it (on a 32-core M5 Max a Foreground prompt under four
@@ -2998,47 +3012,86 @@ the 35B's). A new request below the priority of a running lane neither
 starts nor takes a lane until no lane of that priority runs or it is promoted
 to it (below), since it could not run before.
 
-At each tick a request gains the time since the last one where the tick finds
-a lane of a higher priority than the one it is scheduled at in service:
-prefilling, decoding or waiting for its token mask, as each constrained
-prompt does for its first. One that has gained 10 s since a command last
-served it, a decode step, a prefill command or a pass of one, is scheduled
-one priority up (`Scheduler::promoteStarved`), and one more after each
-further 10 s, until a command commits its prompt rows or a decode step for
-it. Strict priority starved Normal and Background requests behind steady
-Foreground traffic for minutes with lanes free; beside it a Normal request now
-takes a step at least every 10 s and the command under way, a Background one
-every 20 s and that command. A tick that finds no such lane adds nothing and
-takes nothing away. A wait among its equals, for a lane, memory, a mask or a
-prefix, is no starvation: counted, it would promote a request that had waited
-so the moment work above it arrived, to run beside that work at once. The tick
-between two requests above it costs it nothing either: a count begun again
-there, or at each constrained request's wait for its first mask, would let
-back-to-back Foreground requests starve it for good. A request that
-progresses is never promoted, so long Background runs leave a new Background
-request its turn. A command in passes keeps the priority it started at to its
-last pass: back at its own priority after a pass, a prompt of the priority it
-was promoted to would abandon it, and it would run its passes again from the
-first at every promotion. A promotion orders admission, prefill and decode;
-memory, lanes and waits for a shared prefix go by the request's own priority:
-its claims take and rank as it, a start of a higher one refused memory or a
-lane suspends it, suspended or refused it holds back no start above it, a
-start above it that waits for a lane takes one from a resident below its own
-priority though admission orders it after the promoted one, and it waits for
-a producer of its own priority or above rather than prefill their prefix
-twice. Each promotion buys one command of the work above, the time it takes:
-a lane more in its decode, a prefill unit cut to G or the 512-row floor, or a
-command in passes whole. Beside a Foreground lane that decodes without end
+At each tick, a request outside the command in flight gains the elapsed
+time since the previous tick if a higher-priority lane is prefilling,
+decoding or waiting for its token mask. Waiting among peers preserves the
+accumulated wait. Each 10 s of accumulated wait raises the scheduling
+priority by one level, up to Foreground (`Scheduler::promoteStarved`), until
+a command commits the request's prompt rows or a decode step for it. The
+threshold does not bound first-token time. Strict priority starved Normal and
+Background requests behind steady Foreground traffic for minutes with lanes
+free; beside steady Foreground work that leaves it a lane and memory, a
+Normal request now commits prompt rows or a token at least every 10 s plus
+two commands, the one under way and its own, and a Background one every 20 s
+plus two (engine-sim with prompts of 1,024 tokens, which counts new prompt
+positions and tokens: a dispatched pass can be discarded or repeat old rows).
+A promotion does not put a request at the head of its new tier: it starts
+again the request's count of the commands that passed it over
+(`Scheduler::promoteStarved`), and the tier still orders its prompts by the
+overdue ones and then the fewest remaining rows (`Scheduler::leadsBefore`).
+A long promoted prompt can therefore wait longer than that bound behind
+Foreground prompts with fewer rows left.
+
+When a higher-priority prefill directly replaces a command between passes,
+whether the prefill's memory claims took the command or it was abandoned as
+the prefill ran,
+`Scheduler::abandoned` adds the measured time spent computing the discarded
+rows to each interrupted request's wait. If all lanes are busy and a member
+of that command gives up its lane to admit another request, the engine
+abandons the command before scheduling the new prefill: the requests keep
+their prior wait and continue to accrue time behind higher-priority work,
+without the extra time for discarded rows.
+
+A promotion normally ends when a command commits prompt rows or runs a
+decode step. While a command is between passes, the lanes still sharing it
+rise together, so that it goes on beside the higher priority's decode that
+held it back, but it keeps the priority it was planned at
+(`PassProgress::priority`): a prompt above that priority replaces it only if
+it holds a lane (`Scheduler::yieldsTo`), where a command planned at a
+promoted priority holds off prompts of that priority to its last pass.
+Admission weighs the command's lanes at their promoted priority, past the
+command's rows (`Scheduler::prefillAdmissionOrder`): a queued prompt can
+wait behind such a lane with fewer rows left for the command's last pass,
+which returns its lanes to their own priority.
+Once the command has been abandoned each request accumulates its own wait
+independently, and one promoted keeps the promotion for its next command.
+
+When all lanes are occupied, the engine selects a resident by its original
+rank. A new start waits if that resident's turn was scheduled at or above
+the start's original priority: at its scheduled priority, or for a lane of
+the command between its passes, the priority that command was planned at.
+A command holding an ended lane can still yield to release it. A promotion
+changes neither memory reclamation nor which producer a request waits for
+to reuse a shared prefix.
+
+While a request of a higher original priority waits to prefill, queued,
+waiting for memory or a prefix, or in prefill, a promoted leader gets at
+most one chunk, including any joiners, and a promoted joiner cannot bring
+multiple chunks into another command (`Scheduler::bounded`): that request
+would wait for the whole command. Otherwise a promoted command has the size
+an unpromoted one would, a group where it runs in passes, and a group
+interrupted between passes runs again at that size: its passes are as many
+at fewer rows (`Scheduler::passesFor`), so a cut would cost their fixed part
+for a fraction of the rows. A command already in flight keeps its shape. If
+a prefill only rebuilds old rows and hands the lane back to decode, it keeps
+its turn for one decode step. It has to compete again for another prefill.
+
+Each promotion buys one command of the work above, the time it takes: a lane
+more in its decode, a prefill unit cut to G or the 512-row floor, or a
+command in passes whole, a chunk of it while a request of a higher own
+priority waits. Beside a Foreground lane that decodes without end
 and a Foreground prompt every 8 s, a starved Normal and Background request
-cost the Foreground lane 0.4% of its decode on Flint, 6% on the Studio's
-Flash-Next, 10% on the M6's 27B and 16% on the M6's Flash-Next, whose
-commands in passes take seconds (engine-sim). Where memory does not hold the
-requests together, a promoted lane, or a lane of its priority or lower that it
-ranks above, is the one that yields as it runs short (`Engine::laneToYield`):
-over 16 of engine-sim's random schedules at a 17G limit, lanes yielded 61
-times outside critical pressure, 59 of them promoted lanes and 2 Normal lanes
-a promoted Normal lane ranked above, and their replays took 348K prefill rows,
-against 2.7K at twice the limit.
+cost the Foreground lane 0.4% of its decode on Flint, 1.1% on the Studio's
+35B at 18G, 6% on the Studio's Flash-Next, 10% on the M6's 27B and 17% on
+the M6's Flash-Next, whose commands in passes take seconds (engine-sim).
+Under sustained load a request can still wait for a free lane, and a
+foreground request can wait through several passes of a slower command.
+Where memory does not hold the requests together, a promoted lane, or a
+lane of its priority or lower that it ranks above, is the one that yields
+as it runs short (`Engine::laneToYield`): over 16 of engine-sim's random
+schedules at a 17G limit, lanes of a promotion's priority yielded 92 times
+outside critical pressure, and the replays after yields took 186K prefill
+rows, against 4.0K at twice the limit.
 
 ### Expert store and regrowth
 
@@ -3086,11 +3139,21 @@ walk and its count both read:
 5. the units of points on the SSD alone, which a reclaim writes;
 6. by use, ordinary states and KV leaves in one recency order, in three
    passes: what leaves at no loss (an SSD copy stays, or a write makes one),
-   the running lanes' recovery points, then what is lost. With nothing
-   written a lane's rolling checkpoint, which its next one supersedes, goes
-   before an idle conversation's newest state; where the tier writes the
-   ordinary class, that leaves first, at no loss, and a decoding lane no
-   longer evicts each reply checkpoint it has just captured;
+   the running lanes' recovery points, then what is lost. At the device
+   limit, a running lane's claim in service that can wait and reaches what
+   is in use, for its KV's pages or its replay point's buffers, can evict
+   the oldest idle state to keep the lane's own checkpoint
+   (`Cache::cheaperIdlePoint`), while it is uncontended: the lane's request
+   is the engine's only one and no command is between its passes
+   (`ClaimSpec::contended`), as for the replay point's own publication: a
+   request that just queued may resume from that state, and the wanted
+   chains name it only from the next control pass. An optional claim, a
+   junction's or a checkpoint's buffers among them, makes no such trade.
+   The idle state must have no state below it and no
+   waiting request may need it. Its whole prefix must be shorter than the
+   work saved by the checkpoint since the preceding state. Each choice
+   compares the two oldest candidates again. Revisiting several old
+   conversations can therefore cost more prefill.
 7. what is in use, at no loss before lost, which only the claims
    [above](#memory-rules) may take.
 
@@ -3164,7 +3227,11 @@ reclaim could make of it, before its command. Refused the pool and an admission
 while its lane holds a checkpoint no reader pins, a state ends its command at
 its boundary and is taken from the lane once the command has completed: a
 junction or a checkpoint in that checkpoint's buffers, which it takes first,
-the replay point and the head's state in them only when refused again. A
+the replay point and the head's state in them only when refused again; an
+uncontended replay point at the engine's limit first lets the ledger take an
+idle state cheaper to rebuild (`Cache::cheaperIdlePoint`), and takes the
+checkpoint's buffers once that falls short, refused again or with nothing
+freed at once. A
 checkpoint only on disk gives no buffers, and stays until the state is
 published. A checkpoint whose predecessor a reader pins ends its command too,
 and is published only once the pin has gone. Refused, the replay point, a claim of its request in service that
@@ -3308,6 +3375,12 @@ optional claim, but no running lane's recovery point, which each lane's next
 capture replaces only once published: those are pinned while the claim runs.
 After a refusal, later cycles at that page try the lane's pool and the room
 alone, so a reply walks the take order once a page.
+There is one case where the first attempt also uses only available space.
+If the next page is just one page beyond a resident prompt state and the
+first checkpoint up for eviction covers an earlier part of this same
+prompt, keep that checkpoint. The new state would save at most one page
+on a continuation, while an edit near the end could otherwise force a
+full prefill. Later pages can still claim memory as usual.
 No claim of a Spill lane's request, its capture's included, takes the free
 Index pages its own next page moves into (`EngineVictims::movesInto`). A decode step leaves the rows it retains on the lane's tape
 for the lane's next step to fold into the GDN state, so the cycle folds the rows
@@ -3519,7 +3592,9 @@ stay. Any other command
 runs whole in one pass: a chunk, or, while a lane of its priority or a higher
 one decodes, the rows the last completed command ran in G at its measured time
 a row, fewer where the lane's layers reach more attention pairs than that
-command's heaviest did (`scheduler.bound_cuts`). A cut never goes below
+command's heaviest did. `scheduler.bound_cuts` counts the plans whose leader
+such a cut, or a promotion's bound to one chunk, gave fewer rows than it
+would run alone. A cut never goes below
 max(512, the model's least rows), the floor before any command is measured,
 nor past a chunk; a rest below the floor runs with the unit, up to a chunk. A
 command whose time was not measured, or whose completion added work, sizes
@@ -3531,7 +3606,12 @@ of its own, all of a short prompt's, where the command's rows (a cut's, a
 group's or a chunk), its lanes past a chunk and its attention pairs allow, and
 a command holds at most `CommandLimits::indexPageLanes` lanes whose history
 may hold Index pages (`scheduler.index_page_conflicts` counts the plans that
-left one out for it). A lane whose history holds Index pages reads that
+left one out for it). When the leader will finish its prompt in this
+command, a joining lane can take more than one chunk only if it will
+finish too. This lets short turns share the weight reads of a finishing
+prompt without waiting for several chunks of an unfinished one. The rule
+applies when planning the next command. It never interrupts a pass.
+A lane whose history holds Index pages reads that
 history in each command, whatever its rows, and holds the history's staging
 while it does. Every pass runs all its lanes, decode commands of any priority
 run between passes as priority and the decode share order them, and only the
@@ -3558,10 +3638,10 @@ another's waits for scheduling, and takes no lower resident's lane, until it
 leads; the requests one admission pass tries are judged together, in recovery
 as in ordinary admission, and while one waits so, no suspended lane below it
 resumes into the lane it will take. A command between its passes is abandoned, nothing of it committed, for a
-prompt of a higher priority once that prompt's command runs, the command's
-lanes losing the passes they ran; a prompt of its priority waits for its end
-and batches in the next command, so no rows the command started are run
-again. The command yields so, whole, to the suspension of any of its lanes
+prompt of a higher priority than it was planned at once that prompt's command
+runs, the command's lanes losing the passes they ran; a prompt of that
+priority waits for its end and batches in the next command, so no rows the
+command started are run again. The command yields so, whole, to the suspension of any of its lanes
 too, whose others run their rows again in a later command, and a lane of it
 that would yield beside one of it that ended gives the command up in its
 place, which gives back the ended lanes' lanes and memory and its captured
@@ -3742,9 +3822,10 @@ write started, `Cache::owesCopies`; otherwise even a release down to its floor
 does not cover what it lacks). Beside its sentence the failure says what the
 request lacked and the prompt tokens that holds it now (`CapacityShortfall`
 on the Error frame: for a Resident lane its KV and the free blocks beside,
-less the rows its decode step verifies; for an image refused at its start
-the plan's KV beside its vision memory; for a start refused at the SSD cache
-what memory or the quota holds), by which the server answers 400
+less the rows its decode step verifies; for images refused before their
+request takes a lane the plan's KV beside their vision memory; for a start
+refused at the SSD cache what memory or the quota holds), by which the server
+answers 400
 `context_length_exceeded` with that limit's advice; retrying it fails the
 same way.
 
@@ -4137,7 +4218,9 @@ queued start does, its prefix kept, and can end at the resource wait's limit
 rather than start cold; a lone start gives its state's lease up only when
 nothing else can free memory (`Engine::judge` fails), and its start then
 restores what the cache still holds and reports a state its claim took as
-lost. Matched KV restores start from the root toward
+lost; one whose images would not fit without that state fails instead, the
+state left cached ([memory rules](#memory-rules), 9). Matched KV restores
+start from the root toward
 the selected state, in that order as the tier takes them, with the state read
 alongside. Cancellation drops unsubmitted, unshared reads; submitted transfers
 drain before their buffers can be reused. Restored states remain usable even
