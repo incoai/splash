@@ -14,7 +14,6 @@ reports that the adapter changed and derives its metadata again.
 from __future__ import annotations
 
 import contextlib
-import math
 import struct
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -803,36 +802,6 @@ TENSOR_TYPES = {
     42: "Q2_0",
     142: "PQ2_0",
 }
-
-
-def tensor_values(header):
-    """How many values a file's tensors hold in float types (BF16, F16 or
-    F32) and in quantized ones, by its header: the counts require_quantized
-    weighs."""
-    floats = quantized = 0
-    for name, kind in header.tensors.items():
-        values = math.prod(header.extents[name])
-        if TENSOR_TYPES.get(kind) in ("BF16", "F16", "F32"):
-            floats += values
-        else:
-            quantized += values
-    return floats, quantized
-
-
-def require_quantized(counts):
-    """Splash serves quantized GGUFs: a target whose files hold more of its
-    values in float tensors than in quantized ones, by counts, the
-    tensor_values of each file's header, is a whole-BF16, F16 or F32 model,
-    refused before any download, even with its token table or a few small
-    tensors quantized. A quantized release that keeps some projections in
-    BF16, as UD-Q8_K_XL's do, quantizes most of its values."""
-    floats, quantized = map(sum, zip(*counts))
-    if floats > quantized:
-        raise ModelError(
-            "this GGUF stores its weights unquantized (BF16, F16 or F32): Splash "
-            "loads quantized GGUFs, not whole-BF16 or F16 models; choose a "
-            "quantized variant of the repository"
-        )
 
 
 @dataclass(frozen=True)

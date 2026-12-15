@@ -48,7 +48,7 @@ void PassCommand::start(const BatchPlan &plan, std::vector<ModelBatchItem> items
     item.pageTableFirstChanged = 0;
     item.pageSources.reset();
   }
-  command_ = Command{.progress = {.plan = plan},
+  command_ = Command{.progress = {.plan = plan, .priority = scheduler_.priority(plan.items.front().requestId)},
                      .items = std::move(items),
                      .captures = std::move(captures)};
 }
@@ -79,10 +79,10 @@ std::vector<uint64_t> PassCommand::laneEnded(uint64_t requestId, bool passInFlig
   return yield();
 }
 
-std::vector<uint64_t> PassCommand::yield() {
+std::vector<uint64_t> PassCommand::yield(bool superseded) {
   if (!command_)
     return {};
-  scheduler_.abandoned();
+  scheduler_.abandoned(command_->progress, superseded);
   std::vector<uint64_t> ended;
   for (const ModelBatchItem &item : command_->items)
     if (ended_(item.requestId))

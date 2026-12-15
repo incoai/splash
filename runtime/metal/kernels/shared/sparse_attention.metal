@@ -123,12 +123,14 @@ inline SplashSparseList splash_sparse_list(device const uint *lists, device cons
           splash_sparse_list_count(counts, stride, index, first_position, active_rows)};
 }
 
-// Split: group.x is the KV head and split, KV head first (x = split * Heads
-// + head), and group.y the dispatch's tile, whose sequence's tile t attends
-// through list block_list + t; the reduce takes the KV head in group.x and
-// the tile in group.z. A sparse sequence's list fills only the first of the
-// dispatch's splits: an M5 Max spread this one-dimensional order better than
-// a two-dimensional one (x the KV head, y the split), which ran up to 1.7x
+// Split: group.x is the KV head, part and split, KV head first (x = (split *
+// Parts + part) * Heads + head), and group.y the dispatch's tile, whose
+// sequence's tile t attends through list block_list + t; the reduce takes the
+// KV head in group.x and the tile in group.z. A part runs its rows of the
+// tile (one part, or a verify step's SPLASH_SPARSE_VERIFY_PARTS: the _halves
+// kernels) over the split's entries of the tile's list. A sparse sequence's list fills only the first of the dispatch's
+// splits: an M5 Max spread this one-dimensional order better than a
+// two-dimensional one (x the KV head, y the split), which ran up to 1.7x
 // slower on most grids of more than 32 splits. The located split reads each
 // entry's block where the list's locations name. Every split binds the
 // step's tree rows after the page tables and the command's layout after
@@ -136,41 +138,44 @@ inline SplashSparseList splash_sparse_list(device const uint *lists, device cons
 // a tree's rows that attend through them (ops::AttentionBlocks::rowMasks, a
 // word per row of the command at the tree rows' places); the reduce binds the
 // layout after its output.
-#define SPARSE_SPLIT_BODY(Heads, Group, HeadDim, CacheElement, Located,       \
+#define SPARSE_SPLIT_BODY(Heads, Group, HeadDim, CacheElement, Parts, Located, \
                           Locations, LocationPages, Places)                    \
-    constexpr uint Rows = SPLASH_ATTENTION_TILE_ROWS;                          \
+    constexpr uint Rows = SPLASH_ATTENTION_TILE_ROWS / Parts;                  \
     threadgroup SplashSparseScratch<CacheElement, Rows * Group, HeadDim>       \
         scratch;                                                               \
     const uint s = splash_attention_sequence_of_tile(params, group.y);         \
     constant SplashAttentionSequence &sequence = params.sequence[s];           \
     const SplashAttentionRows rows = splash_attention_rows(layout, params, s); \
-    const uint kv_head = group.x % Heads, split = group.x / Heads;             \
+    const uint kv_head = group.x % Heads, split = group.x / Heads / Parts;     \
+    const uint first_row = group.x / Heads % Parts * Rows;                     \
     const uint tile_index = group.y - sequence.first_tile;                     \
     const SplashAttentionTile tile =                                           \
         splash_attention_tile<Heads, Group, HeadDim>(params, sequence, rows,   \
                                                      kv_head, tile_index);     \
-    if (!tile.active || split >= tile.splits)                                  \
+    if (!tile.active || split >= tile.splits || first_row >= tile.active_rows) \
       return;                                                                  \
     const SplashSparseList list = splash_sparse_list(                          \
         lists, counts, sequence.block_stride, sequence.block_list + tile_index, \
         tile.first_position, tile.active_rows, Locations);                     \
+    const uint first_position = tile.first_position + first_row;               \
     splash_sparse_attention_tile<Heads, Group, Rows, HeadDim, CacheElement,    \
                                  Located>(                                     \
-        queries + tile.offset,                                                 \
+        queries + tile.offset + ulong(first_row) * Group * HeadDim,            \
         SPLASH_LANE_BINDING(s, page_table0, page_table1, page_table2,          \
                             page_table3, page_table4, page_table5, page_table6, page_table7),                                      \
-        params.kv, kv_head, tile.first_position, tile.active_rows,             \
+        params.kv, kv_head, first_position, first_row,                         \
+        min(Rows, tile.active_rows - first_row),                               \
         list.entries, list.count, list.locations, LocationPages, Places,       \
         tile.splits, split, partials, statistics, tile.first_slot + split,     \
         scratch, splash_attention_tree(params, sequence, rows, tree,           \
-                                       tile.first_position),                   \
+                                       first_position),                        \
         params.trees && list.entries                                           \
             ? row_masks + rows.first +                                         \
-                  (tile.first_position - sequence.committed_tokens)            \
+                  (first_position - sequence.committed_tokens)                 \
             : nullptr,                                                         \
         thread_index);
 
-#define SPARSE_SPLIT(Name, Heads, Group, HeadDim, CacheElement)                \
+#define SPARSE_SPLIT(Name, Heads, Group, HeadDim, CacheElement, Parts)         \
   kernel void Name(                                                            \
       device bfloat *queries [[buffer(0)]],                                    \
       device float *partials [[buffer(1)]],                                    \
@@ -187,14 +192,14 @@ inline SplashSparseList splash_sparse_list(device const uint *lists, device cons
       constant SplashAttentionParams &params [[buffer(16)]],                   \
       uint3 group [[threadgroup_position_in_grid]],                            \
       uint thread_index [[thread_index_in_threadgroup]]) {                     \
-    SPARSE_SPLIT_BODY(Heads, Group, HeadDim, CacheElement, false, nullptr,     \
-                      nullptr, nullptr)                                        \
+    SPARSE_SPLIT_BODY(Heads, Group, HeadDim, CacheElement, Parts, false,       \
+                      nullptr, nullptr, nullptr)                               \
   }
 
 // The located split binds the lists' locations and their pages after the
 // row masks. The places of a step's blocks take threadgroup memory of their
 // own.
-#define SPARSE_LOCATED_SPLIT(Name, Heads, Group, HeadDim, CacheElement)        \
+#define SPARSE_LOCATED_SPLIT(Name, Heads, Group, HeadDim, CacheElement, Parts) \
   kernel void Name(                                                            \
       device bfloat *queries [[buffer(0)]],                                    \
       device float *partials [[buffer(1)]],                                    \
@@ -214,22 +219,26 @@ inline SplashSparseList splash_sparse_list(device const uint *lists, device cons
       uint3 group [[threadgroup_position_in_grid]],                            \
       uint thread_index [[thread_index_in_threadgroup]]) {                     \
     threadgroup uint places[SplashSparseStep<CacheElement>::Blocks];           \
-    SPARSE_SPLIT_BODY(Heads, Group, HeadDim, CacheElement, true, locations,    \
-                      location_pages, places)                                  \
+    SPARSE_SPLIT_BODY(Heads, Group, HeadDim, CacheElement, Parts, true,        \
+                      locations, location_pages, places)                       \
   }
-SPARSE_SPLIT(attention_q8_sparse_kv2_g12_vt, 2, 12, 256, int8_t)
-SPARSE_SPLIT(attention_bf16_sparse_kv2_g12_vt, 2, 12, 256, bfloat)
-SPARSE_LOCATED_SPLIT(attention_q8_sparse_located_kv2_g12_vt, 2, 12, 256, int8_t)
-SPARSE_LOCATED_SPLIT(attention_bf16_sparse_located_kv2_g12_vt, 2, 12, 256, bfloat)
+// Each geometry's splits of one part and of a verify step's parts (_halves).
+#define SPARSE_SPLITS(Format, Suffix, Heads, Group, HeadDim, CacheElement)                            \
+  SPARSE_SPLIT(attention_##Format##_sparse##Suffix, Heads, Group, HeadDim, CacheElement, 1)            \
+  SPARSE_SPLIT(attention_##Format##_sparse_halves##Suffix, Heads, Group, HeadDim, CacheElement,         \
+               SPLASH_SPARSE_VERIFY_PARTS)                                                            \
+  SPARSE_LOCATED_SPLIT(attention_##Format##_sparse_located##Suffix, Heads, Group, HeadDim, CacheElement, 1) \
+  SPARSE_LOCATED_SPLIT(attention_##Format##_sparse_located_halves##Suffix, Heads, Group, HeadDim,      \
+                       CacheElement, SPLASH_SPARSE_VERIFY_PARTS)
+SPARSE_SPLITS(q8, _kv2_g12_vt, 2, 12, 256, int8_t)
+SPARSE_SPLITS(bf16, _kv2_g12_vt, 2, 12, 256, bfloat)
 // Qwen4-35B-A3B's group of eight over the same two KV heads (_kv2_g8_vt).
-SPARSE_SPLIT(attention_q8_sparse_kv2_g8_vt, 2, 8, 256, int8_t)
-SPARSE_SPLIT(attention_bf16_sparse_kv2_g8_vt, 2, 8, 256, bfloat)
-SPARSE_LOCATED_SPLIT(attention_q8_sparse_located_kv2_g8_vt, 2, 8, 256, int8_t)
-SPARSE_LOCATED_SPLIT(attention_bf16_sparse_located_kv2_g8_vt, 2, 8, 256, bfloat)
+SPARSE_SPLITS(q8, _kv2_g8_vt, 2, 8, 256, int8_t)
+SPARSE_SPLITS(bf16, _kv2_g8_vt, 2, 8, 256, bfloat)
 // NVFP4, the KV format Qwen4-35B-A3B was trained with (kv_nvfp4.h), its
 // alone.
-SPARSE_SPLIT(attention_nvfp4_sparse_kv2_g8_vt, 2, 8, 256, SplashKvNvfp4)
-SPARSE_LOCATED_SPLIT(attention_nvfp4_sparse_located_kv2_g8_vt, 2, 8, 256, SplashKvNvfp4)
+SPARSE_SPLITS(nvfp4, _kv2_g8_vt, 2, 8, 256, SplashKvNvfp4)
+#undef SPARSE_SPLITS
 #undef SPARSE_LOCATED_SPLIT
 #undef SPARSE_SPLIT
 #undef SPARSE_SPLIT_BODY

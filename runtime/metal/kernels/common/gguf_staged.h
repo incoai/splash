@@ -77,3 +77,8 @@ inline void dequant32(typename F::Payload w, typename F::Meta meta, ushort j, th
     *((threadgroup half4 *)(dst + 4 * c)) = lo; *((threadgroup half4 *)(dst + 16 + 4 * c)) = hi;
   });
 }
+
+// Whether a tile's input comes through a coherent(device) pointer: rows that other threadgroups of its dispatch write,
+// the chained MoE passes' intermediate (kernels/shared/moe_gguf.metal). The column and staged tiles then load the rows
+// through coherent(device) pointers alone, never as an MPP tensor, whose sources exclude coherent(device).
+template <class Input> constant constexpr bool kCoherentInput = is_same_v<Input, device coherent(device) bfloat *>;

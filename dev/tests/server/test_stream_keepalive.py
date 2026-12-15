@@ -1,5 +1,6 @@
 import io
 import json
+import socket
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -141,6 +142,7 @@ class StreamKeepaliveTests(HarnessTestCase):
 
     def test_responses_stream_heartbeats_after_start_until_first_output(self):
         handler = object.__new__(api.FrontendHandler)
+        handler.request = mock.Mock(family=socket.AF_INET)
         handler.wfile = io.BytesIO()
         handler._last_sse_write = 0.0
         handler.response_started = False

@@ -55,6 +55,13 @@ struct SplitChoice final {
 [[nodiscard]] SplitChoice splitsFor(const SplitLaw &law, uint32_t n, uint32_t k, uint32_t rows, uint32_t bits16,
                                     uint32_t cores, Passes passes = Passes::Two) noexcept;
 
+// Whether the oQh tiles stage their decoded weights in threadgroup memory
+// (trellis_strip_sums Staged): on a family without the matrix tile, whose
+// matmul2d operand holds no runs of four inputs (Apple9's, inputs 8 apart).
+[[nodiscard]] inline bool trellisStaged(const KernelCalibration &calibration) noexcept {
+  return !calibration.projection.matrixSplits;
+}
+
 // The most rows `step`'s plans run on the decode tiles on the device row `p`
 // (ProjectionCalibration::prefillDecodeTileRows); a plan of more runs the
 // prefill tiles.
@@ -70,6 +77,10 @@ struct SplitChoice final {
 [[nodiscard]] LinearConfig selectProjection(const KernelCalibration &calibration, Int8Activations int8Activations,
                                             StepKind step, LinearWorkload workload, const UnitFormats &unit,
                                             std::span<const UnitFormats> pairTensors = {});
+// An oQh projection's configuration (Linear::plan): the matrix tile, split by
+// its law at `bits16` up to a decode tile's rows.
+[[nodiscard]] LinearConfig trellisProjection(const KernelCalibration &calibration, LinearWorkload workload,
+                                             uint32_t bits16) noexcept;
 // Every configuration a decode plan of the workload may take on the device
 // when only a shape's formats are known (arena bounds): whether the register
 // tile takes them, and whether the int8 decode tiles do, which run a staged
@@ -108,10 +119,15 @@ struct SplitChoice final {
 // The routes an expert takes on average from which a chunk's experts run the
 // int8 passes (selectMoe).
 inline constexpr uint32_t kInt8PassRoutesPerExpert = 6;
+// Whether a decode step's expert passes chain in one dispatch where a kernel
+// runs their tiles (MoeConfig::chainedPasses): On serves; Off runs every
+// step's passes apart, each in the partition law's own partitions, as
+// gguf-moe-benchmark chained times them against the chained.
+enum class MoeChaining : uint8_t { Off, On };
 // A MoE plan's configuration of `rows` rows of `step`'s work, its routers in
 // `routerFormat`, with int8 activations `int8Activations`.
 [[nodiscard]] MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Activations,
-                                  StepKind step, const MoeShape &shape, uint32_t routerFormat,
-                                  uint32_t rows) noexcept;
+                                  StepKind step, const MoeShape &shape, uint32_t routerFormat, uint32_t rows,
+                                  MoeChaining chaining = MoeChaining::On) noexcept;
 
 } // namespace splash::ops

@@ -35,3 +35,12 @@ struct fused_formats {
     else quant_format_switch(kFusedFormat0, body);
   }
 };
+// The oQh codes (metal/abi/Trellis.h) a pipeline decodes, in the same constants: body(code) with the constant
+// `code` equals, a code the pipeline does not decode as its first.
+struct trellis_codes {
+  template <class Body> void operator()(uint code, Body body) const {
+    if (kFusedFormat2 != kFusedFormat1 && code == kFusedFormat2) body(kFusedFormat2);
+    else if (kFusedFormat1 != kFusedFormat0 && code == kFusedFormat1) body(kFusedFormat1);
+    else body(kFusedFormat0);
+  }
+};

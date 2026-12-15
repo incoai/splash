@@ -13,6 +13,22 @@ template <class F> struct gguf_moe_test_format {
   template <class Body> void operator()(uint, Body body) const { body(F()); }
 };
 
+// A three-row expert followed immediately by a different one, read as the
+// chained down pass reads its coherent intermediate. Write even the
+// discarded rows of the 8-row matmul to expose any neighbor it read.
+kernel void gguf_moe_test_partial(device coherent(device) bfloat *input [[buffer(0)]],
+                                  device uchar *weights [[buffer(1)]], device uchar *meta [[buffer(2)]],
+                                  device float *output [[buffer(3)]], uint lane [[thread_index_in_simdgroup]]) {
+  alignas(16) threadgroup half stage[kStagedSimdgroupStage];
+  threadgroup half2 table[kQuantPairTableEntries];
+  auto acc = staged_accumulator<8, 32, 32>(input, 64, stage);
+  gguf_zero(acc);
+  staged_accumulate_any<8, 32, 32>(GGUF_FMT_BF1664, input, weights, weights, meta, 64, 0, stage, table,
+                                   lane, lane, 0, 2, 0, acc, gguf_moe_test_format<FmtBF1664>(),
+                                   moe_tile_input_rows<8, true>(3));
+  gguf_elements(acc, [&](uint r, uint c, float v) { output[r * 32 + c] = v; });
+}
+
 // A reference pass's tile in format F, out of line, as the production gate/up pass's tiles are
 // (kernels/shared/moe_gguf.metal's moe_gate_up_staged): inlined, every format's tiles grew the 32-row passes until a
 // 10-core M4 (Apple9) under shader validation computed them wrongly once MXFP8 joined the formats, the same passes
@@ -47,7 +63,7 @@ kernel void gguf_moe_test_pass(device bfloat *input [[buffer(0)]], device const 
                                uint2 group [[threadgroup_position_in_grid]],
                                uint simd_lane [[thread_index_in_simdgroup]],
                                uint simd_group [[simdgroup_index_in_threadgroup]]) {
-  threadgroup half stage[Partitions * kStagedStages]; threadgroup half2 tl[kQuantPairTableEntries];
+  alignas(16) threadgroup half stage[Partitions * kStagedStages]; threadgroup half2 tl[kQuantPairTableEntries];
   const uint t = moe_first_tile(tile_count, p.tiles) + group.y;
   if (t >= moe_end_tile(tile_count, p.tiles)) return;
   const uint format = moe_shared_slice(tiles[t].expert, p.experts) < Shared ? p.shared_format : p.routed_format;

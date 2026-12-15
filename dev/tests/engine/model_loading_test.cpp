@@ -1118,6 +1118,129 @@ void testSyntheticFloatMoeModel(MetalBackend &backend, const std::filesystem::pa
             "streamableWeights is not what a " + name + " MoE target loads");
 }
 
+// The planned rows of `module` among the repacks of images.
+splash::model::gguf::TensorRows plannedRows(const std::vector<splash::model::gguf::Image> &images,
+                                            const std::string &module) {
+    for (const splash::model::gguf::Image &image : images)
+        for (const splash::model::gguf::Repack &repack : image.repacks)
+            for (const splash::model::gguf::TensorRows &rows : repack.sources)
+                if (rows.name == module) return rows;
+    throw std::runtime_error("no planned rows of " + module);
+}
+
+// A target of transformers names in fine-grained FP8, as Qwen's FP8 releases
+// store it (E4M3 values beside a BF16 weight_scale_inv per 128 x 128 block),
+// loads every quantized module, the routed and shared experts' too, as
+// FP8_128 under its block scales: row r's block b scaled by value (r / 128,
+// b), a grid of ceil(rows / 128) rows of columns / 128 values. F32 scales
+// (Qwen4-35B-A3B-FP8's experts') and Model Optimizer's FP8_PB_WO export,
+// [ceil(rows / 128), 1, columns / 128, 1], plan alike; a grid of another
+// shape is refused. streamableWeights plans the bytes it loads.
+void testSyntheticFineGrainedFp8(MetalBackend &backend, const std::filesystem::path &root) {
+    using splash::test::FloatCheckpoint;
+    const auto fp8128 = [](const std::string &) -> uint32_t { return GGUF_FMT_FP8128; };
+    const std::vector<uint32_t> blocks{GGUF_FMT_FP8128};
+    const Qwen3_8Layout dense = syntheticTarget();
+    std::vector<SyntheticTensor> tensors = splash::test::floatTargetTensors(dense, fp8128, FloatCheckpoint::FineGrainedFp8);
+    const ModelDescriptor descriptor = writeBlockModel(root / "dense", dense, tensors);
+    const uint64_t planned = streamableWeights(root / "dense", descriptor, {}).loadedBytes;
+    {
+        const auto model = loadModel(backend, root / "dense", descriptor);
+        const auto &weights = std::get<Qwen3_8Weights>(model.target);
+        const auto &gdn = std::get<QwenGdnWeights>(weights.layers[0].mixer);
+        const auto &attention = std::get<QwenAttentionWeights>(weights.layers[3].mixer);
+        require(segmentFormats(gdn.inputProjection) ==
+                        std::vector<uint32_t>{GGUF_FMT_FP8128, GGUF_FMT_FP8128,
+                                              splash::ops::QuantizedSegment::kFloat32} &&
+                    segmentFormats(gdn.outputProjection) == blocks &&
+                    segmentFormats(attention.inputProjection) ==
+                        std::vector<uint32_t>{GGUF_FMT_FP8128, GGUF_FMT_FP8128, GGUF_FMT_FP8128} &&
+                    segmentFormats(attention.outputProjection) == blocks &&
+                    segmentFormats(weights.layers[1].gateProjection) == blocks &&
+                    segmentFormats(weights.layers[1].upProjection) == blocks &&
+                    segmentFormats(weights.layers[1].downProjection) == blocks &&
+                    segmentFormats(weights.logitsProjection) == blocks &&
+                    weights.tokenEmbedding.rows().formatId == GGUF_FMT_BF16,
+                "a fine-grained FP8 target did not load its modules as FP8_128");
+        require(declaredBytes(weights.files) + declaredBytes(model.draft.files) == planned,
+                "streamableWeights is not what a fine-grained FP8 target loads");
+    }
+    // Each scale's grid, as each convention stores it.
+    const auto scaleOf = [&](std::vector<SyntheticTensor> shard) {
+        splash::test::writeSyntheticShard(root / "dense" / "target" / "model.safetensors", shard);
+        const splash::model::SafetensorsCheckpoint safetensors(root / "dense" / "target");
+        return plannedRows(splash::model::safetensors::planImages(
+                               safetensors, dense, splash::model::safetensors::normStorage(safetensors, dense)),
+                           "lm_head");
+    };
+    const auto withScale = [&](std::string dtype, std::vector<uint64_t> shape) {
+        std::vector<SyntheticTensor> shard = tensors;
+        for (SyntheticTensor &tensor : shard)
+            if (tensor.name == "lm_head.weight_scale_inv") tensor.dtype = dtype, tensor.shape = shape;
+        return shard;
+    };
+    const uint64_t hidden = dense.hiddenSize, vocabulary = dense.vocabularySize;
+    for (const auto &[dtype, shape] : std::initializer_list<std::pair<std::string, std::vector<uint64_t>>>{
+             {"BF16", {vocabulary / 128, hidden / 128}},
+             {"F32", {vocabulary / 128, hidden / 128}},
+             {"F32", {vocabulary / 128, 1, hidden / 128, 1}}}) {
+        const splash::model::gguf::TensorRows head = scaleOf(withScale(dtype, shape));
+        require(head.type == kQuantFormats[GGUF_FMT_FP8128].ggml_type && head.scale.rowsPerValue == 128 &&
+                    head.scale.blocks == hidden / 128 && head.scale.bfloat16 == (dtype == "BF16") &&
+                    !head.scale.reciprocal && head.scale.bytes == vocabulary / 128 * hidden / 128 * (dtype == "BF16" ? 2 : 4),
+                "a fine-grained FP8 head's " + dtype + " block scales are not read as its grid");
+    }
+    rejects([&] { scaleOf(withScale("BF16", {vocabulary / 64, hidden / 64})); },
+            "source tensor type or shape does not match: lm_head.weight_scale_inv",
+            "a grid of 64 x 64 blocks was read as 128 x 128 blocks");
+    rejects([&] { scaleOf(withScale("F8_E4M3", {vocabulary / 128, hidden / 128})); },
+            "source tensor type or shape does not match: lm_head.weight_scale_inv",
+            "an F8_E4M3 grid of scales was read");
+
+    const auto moe = syntheticTarget<Qwen3_6MoeLayout>();
+    const ModelDescriptor moeDescriptor = writeBlockModel(
+        root / "moe", moe, splash::test::floatTargetTensors(moe, fp8128, FloatCheckpoint::FineGrainedFp8));
+    const uint64_t moePlanned = streamableWeights(root / "moe", moeDescriptor, {}).loadedBytes;
+    const auto model = loadModel(backend, root / "moe", moeDescriptor);
+    const auto &weights = std::get<Qwen3_6MoeWeights>(model.target);
+    for (const auto &layer : weights.layers)
+        for (const splash::ops::BlockExpertProjection *projection : {&layer.ffn.gate, &layer.ffn.up, &layer.ffn.down})
+            require(projection->routed.formatId == GGUF_FMT_FP8128 && projection->shared.formatId == GGUF_FMT_FP8128,
+                    "a fine-grained FP8 MoE did not load its experts as FP8_128");
+    require(declaredBytes(weights.files) + declaredBytes(model.draft.files) == moePlanned,
+            "streamableWeights is not what a fine-grained FP8 MoE target loads");
+}
+
+// FP8 rows under one g per tensor (Model Optimizer's) or per row
+// (compressed-tensors') that are not whole 256-value blocks, as a down
+// projection of 640 inputs (Qwen3.8-Flash-Next's experts'), plan as FP8_128
+// under that g; rows of whole 256-value blocks keep FP8's.
+void testFp8RowsOf128(const std::filesystem::path &root) {
+    using splash::test::FloatCheckpoint;
+    Qwen3_8Layout target = syntheticTarget();
+    target.intermediateSize = 640;
+    const auto fp8 = [](const std::string &) -> uint32_t { return GGUF_FMT_FP8; };
+    for (const FloatCheckpoint checkpoint : {FloatCheckpoint::ModelOptimizer, FloatCheckpoint::CompressedTensors}) {
+        const std::string name = checkpointName(checkpoint);
+        const std::filesystem::path directory = root / name;
+        splash::test::writeSyntheticShard(directory / "model.safetensors",
+                                          splash::test::floatTargetTensors(target, fp8, checkpoint));
+        const splash::model::SafetensorsCheckpoint safetensors(directory);
+        const std::vector<splash::model::gguf::Image> images = splash::model::safetensors::planImages(
+            safetensors, target, splash::model::safetensors::normStorage(safetensors, target));
+        const std::string mlp = "model.language_model.layers.1.mlp.";
+        const splash::model::gguf::TensorRows down = plannedRows(images, mlp + "down_proj"),
+                                              up = plannedRows(images, mlp + "up_proj");
+        const uint64_t perValue = checkpoint == FloatCheckpoint::CompressedTensors ? 1 : 0;
+        require(down.type == kQuantFormats[GGUF_FMT_FP8128].ggml_type &&
+                    down.rowBytes == 640 / 128 * kQuantFormats[GGUF_FMT_FP8128].block_bytes &&
+                    down.scale.rowsPerValue == (perValue ? perValue : down.rows) && !down.scale.blocks &&
+                    up.type == kQuantFormats[GGUF_FMT_FP8].ggml_type &&
+                    up.scale.rowsPerValue == (perValue ? perValue : up.rows),
+                "a " + name + " FP8 projection of 640 inputs did not plan as FP8_128 under its g");
+    }
+}
+
 // An MLX MoE target loads as block images: the experts in mixed formats, the
 // routed gate projection nvfp4 with each expert's global_scale, which divided
 // by 6 * 448 is its expert scale, the routed up projection BF16 values MXFP8
@@ -1547,11 +1670,13 @@ void testSyntheticFlashNext(MetalBackend &backend, const std::filesystem::path &
             "an MLX Flash-Next's PLE hash or table is not its checkpoint's");
 
     // Streamed, rows across the shards' boundaries, the same with
-    // --ple-file-cache off, the default, and on. Off, the reader never opens
-    // the shards again (nor samples the host, which only the files opened
-    // again read by): the descriptors open on the file while the table
+    // --ple-file-cache off, on and auto, the default, which reads an MLX
+    // table as on on a Mac of 48 GiB or more and as off on a smaller one
+    // (tableFileCacheOf), this Mac's memory deciding. Off, the reader never
+    // opens the shards again (nor samples the host, which only the files
+    // opened again read by): the descriptors open on the file while the table
     // streams are the checkpoint's alone; on, one more for each file of the
-    // table's scales and biases.
+    // table, whose codes, scales and biases all read through it.
     const std::filesystem::path shard = std::filesystem::canonical(root / "target" / "model.safetensors");
     const auto openDescriptors = [&] {
         uint32_t count = 0;
@@ -1560,7 +1685,16 @@ void testSyntheticFlashNext(MetalBackend &backend, const std::filesystem::path &
             if (fcntl(descriptor, F_GETPATH, path) == 0 && std::filesystem::path(path) == shard) ++count;
         return count;
     };
-    const auto streamRows = [&](bool fileCache) {
+    using splash::model::TableFileCache;
+    const auto readsCached = [&](TableFileCache fileCache) {
+        return splash::model::tableFileCacheOf(fileCache, true, backend.capabilities().physicalMemoryBytes) !=
+               TableFileCache::Off;
+    };
+    const auto streamRows = [&](TableFileCache fileCache) {
+        const std::string named = fileCache == TableFileCache::On     ? "on"
+                                  : fileCache == TableFileCache::Auto ? "auto"
+                                                                      : "off";
+        const bool reopened = readsCached(fileCache);
         splash::model::WeightImages streamedImages(backend, "sources");
         splash::model::SafetensorsTargetLoader streaming(
             backend, streamedImages, root / "target", splash::model::safetensorsTargetPlan(target),
@@ -1584,16 +1718,177 @@ void testSyntheticFlashNext(MetalBackend &backend, const std::filesystem::path &
             require(expected.size() == rowBytes &&
                         std::equal(expected.begin(), expected.end(), rows.begin() + uint64_t{slots[index]} * rowBytes),
                     "an MLX Flash-Next's streamed PLE row " + std::to_string(ids[index]) +
-                        " is not its shard's group scales, biases and codes, with --ple-file-cache " +
-                        (fileCache ? "on" : "off"));
+                        " is not its shard's group scales, biases and codes, with --ple-file-cache " + named);
         }
+        // Off, no row reads through the file cache and nothing is sampled;
+        // on or auto, the spans are the whole table's, the first read sampled
+        // the host, and the rows read through the file cache are those read
+        // once the sample allowed it (rows read beside the sample read
+        // uncached), so the stage read through it if any did.
+        const splash::model::SparseRowStats stats = streamed.streamedTable->stats();
+        const splash::model::SparseRowStats::Use &decode = stats.uses[1];
+        require(decode.readStages == 1 && stats.fileCache.has_value() == reopened &&
+                    (reopened ? stats.fileCache->bytes == streamed.streamedTable->table().rows * rowBytes &&
+                                    stats.fileCache->samples >= 1 && decode.cachedReadRows <= decode.readRows &&
+                                    decode.cachedStages == (decode.cachedReadRows != 0)
+                              : !decode.cachedReadRows && !decode.cachedStages),
+                "an MLX Flash-Next's streamed table miscounted its reads through the file cache, with "
+                "--ple-file-cache " + named);
         return openDescriptors();
     };
     const uint32_t before = openDescriptors();
-    const uint32_t uncached = streamRows(false), cached = streamRows(true);
+    const uint32_t uncached = streamRows(TableFileCache::Off), cached = streamRows(TableFileCache::On),
+                   automatic = streamRows(TableFileCache::Auto);
     require(uncached == before + 1, "with --ple-file-cache off a streamed MLX table opened its file again");
-    require(cached == before + 2, "with --ple-file-cache on a streamed MLX table did not open its file again");
+    require(cached == before + 2 && automatic == before + (readsCached(TableFileCache::Auto) ? 2 : 1),
+            "with --ple-file-cache on, or auto on a Mac of 48 GiB or more, a streamed MLX table did not open its "
+            "file again, or auto on a smaller Mac did");
     require(openDescriptors() == before, "a streamed MLX table left its file open");
+}
+
+// A 16-bit Qwen3.8-Flash-Next (syntheticFlashNext, its table 128 and then
+// 160 values wide as Qwen4-35B-A3B's and Flash-Next's releases hold theirs)
+// of BF16 routed experts and a BF16 PLE table: its experts as MLX stacks
+// them (switch_mlp), as transformers fuses them (experts.gate_up_proj, each
+// expert's gate rows then its up rows, and experts.down_proj) and a module of
+// each expert's write the same images, as stored and under --weights auto;
+// its table loads, and streams, as its shards' rows as stored.
+void testSyntheticFlashNextSixteenBit(MetalBackend &backend, const std::filesystem::path &root) {
+    for (const uint32_t width : {128u, 160u}) {
+        Qwen4ExpLayout target = syntheticFlashNext();
+        target.pleHeadDimension = width;
+        const uint64_t experts = target.experts, rows = target.expertIntermediateSize, hidden = target.hiddenSize;
+        uint32_t seed = 5000 + width;
+        const auto random = [&](uint64_t bytes) {
+            std::vector<uint8_t> data(bytes);
+            for (size_t at = 0; at < bytes; at += 2) {
+                seed = seed * 1664525u + 1013904223u;
+                // A bf16 of exponent 2^-31 to 2^0 (magnitude below 2), any sign and mantissa.
+                data[at] = static_cast<uint8_t>(seed >> 24);
+                data[at + 1] = static_cast<uint8_t>(0x30 | (seed >> 31 << 7) | (seed >> 20 & 0xF));
+            }
+            return data;
+        };
+        const std::string table = "language_model.model.layers.0.ple.ple_embedding.ngram_embedding.shards.";
+        std::vector<SyntheticTensor> base;
+        std::map<std::string, std::vector<uint8_t>> shards;
+        for (SyntheticTensor &tensor : flashNextTensors(target)) {
+            if (tensor.name.find(".switch_mlp.") != std::string::npos) continue;
+            if (tensor.name.starts_with(table)) {
+                if (!tensor.name.ends_with(".weight")) continue;
+                const std::string module = tensor.name.substr(0, tensor.name.size() - 7);
+                shards[module] = random(uint64_t{kPleShardRows} * width * 2);
+                base.push_back({tensor.name, "BF16", {kPleShardRows, width}, shards[module]});
+                continue;
+            }
+            base.push_back(std::move(tensor));
+        }
+        // Each layer's gate, up [experts, rows, hidden] and down [experts, hidden, rows].
+        const uint64_t matrix = rows * hidden * 2;
+        std::vector<std::array<std::vector<uint8_t>, 3>> values(target.layers);
+        for (auto &layer : values)
+            for (auto &projection : layer) projection = random(experts * matrix);
+        const std::array<std::string, 3> projections{"gate_proj", "up_proj", "down_proj"};
+        const auto checkpoint = [&](const std::string &layout) {
+            std::vector<SyntheticTensor> tensors = base;
+            for (uint32_t layer = 0; layer < target.layers; ++layer) {
+                const std::string m = "language_model.model.layers." + std::to_string(layer) + ".mlp.";
+                const auto &bits = values[layer];
+                if (layout == "fused") {
+                    std::vector<uint8_t> gateUp;
+                    for (uint64_t e = 0; e < experts; ++e)
+                        for (size_t p = 0; p < 2; ++p)
+                            gateUp.insert(gateUp.end(), bits[p].begin() + e * matrix, bits[p].begin() + (e + 1) * matrix);
+                    tensors.push_back({m + "experts.gate_up_proj", "BF16", {experts, 2 * rows, hidden}, gateUp});
+                    tensors.push_back({m + "experts.down_proj", "BF16", {experts, hidden, rows}, bits[2]});
+                    continue;
+                }
+                for (size_t p = 0; p < 3; ++p) {
+                    const std::vector<uint64_t> shape = p == 2 ? std::vector<uint64_t>{hidden, rows}
+                                                               : std::vector<uint64_t>{rows, hidden};
+                    if (layout == "stacked")
+                        tensors.push_back({m + "switch_mlp." + projections[p] + ".weight", "BF16",
+                                           {experts, shape[0], shape[1]}, bits[p]});
+                    else
+                        for (uint64_t e = 0; e < experts; ++e)
+                            tensors.push_back({m + "experts." + std::to_string(e) + "." + projections[p] + ".weight",
+                                               "BF16", shape,
+                                               {bits[p].begin() + e * matrix, bits[p].begin() + (e + 1) * matrix}});
+                }
+            }
+            const std::filesystem::path directory = root / (std::to_string(width) + "-" + layout);
+            splash::test::writeSyntheticShard(directory / "model.safetensors", tensors);
+            return directory;
+        };
+        // Every image's bytes, the table loaded and its weights.
+        const auto load = [&](const std::filesystem::path &directory, splash::model::gguf::Float16Weights weights) {
+            splash::model::WeightImages images(backend, "sources");
+            splash::model::SafetensorsTargetLoader loader(backend, images, directory,
+                                                          splash::model::safetensorsTargetPlan(target), {}, {}, weights);
+            const Qwen4ExpWeights loaded =
+                splash::model::loadQwen4ExpWeights(backend, target, splash::model::QwenTargetFiles{std::ref(loader)});
+            std::vector<std::vector<uint8_t>> bytes;
+            for (const auto &image : images.contents()) bytes.emplace_back(image.bytes.begin(), image.bytes.end());
+            std::vector<uint8_t> tableRows;
+            const splash::ops::StoredRows &stored = loaded.pleTable.rows();
+            if (stored.formatId == GGUF_FMT_BF16 && stored.rows.contents())
+                tableRows.assign(static_cast<const uint8_t *>(stored.rows.contents()),
+                                 static_cast<const uint8_t *>(stored.rows.contents()) +
+                                     uint64_t{kPleShards} * kPleShardRows * width * 2);
+            return std::pair{bytes, tableRows};
+        };
+        std::vector<uint8_t> expectedTable;
+        for (const auto &[module, bytes] : shards) expectedTable.insert(expectedTable.end(), bytes.begin(), bytes.end());
+        const std::string wide = " (table " + std::to_string(width) + " wide)";
+        for (const auto weights : {splash::model::gguf::Float16Weights::Published, splash::model::gguf::Float16Weights::Q8_0}) {
+            const std::string mode = weights == splash::model::gguf::Float16Weights::Q8_0 ? " under q8" : " as stored";
+            const auto [stacked, stackedTable] = load(checkpoint("stacked"), weights);
+            const auto [fused, fusedTable] = load(checkpoint("fused"), weights);
+            const auto [perExpert, perExpertTable] = load(checkpoint("per-expert"), weights);
+            require(!stacked.empty() && stacked == fused && stacked == perExpert,
+                    "a 16-bit Flash-Next's experts did not write the same images stacked, fused and per expert" + mode +
+                        wide);
+            require(stackedTable == expectedTable && fusedTable == expectedTable,
+                    "a 16-bit Flash-Next's BF16 table did not load as its shards' rows as stored" + mode + wide);
+        }
+        // Streamed: rows across the shards' boundaries, each its shard's as
+        // stored, with --ple-file-cache off, auto and on. A BF16 row is one
+        // read, as a GGUF's: auto reads it as off, uncached, with no span of
+        // the file cache; on reads the table's spans through it.
+        using splash::model::TableFileCache;
+        for (const TableFileCache fileCache : {TableFileCache::Off, TableFileCache::Auto, TableFileCache::On}) {
+            const std::string named = fileCache == TableFileCache::On     ? ", --ple-file-cache on"
+                                      : fileCache == TableFileCache::Auto ? ", --ple-file-cache auto"
+                                                                          : ", --ple-file-cache off";
+            splash::model::WeightImages streamedImages(backend, "sources");
+            splash::model::SafetensorsTargetLoader streaming(
+                backend, streamedImages, checkpoint("fused"), splash::model::safetensorsTargetPlan(target),
+                {.cacheBytes = 1 << 20,
+                 .readers = std::make_shared<splash::model::SsdReaders>(splash::model::kSsdReaders),
+                 .fileCache = fileCache});
+            const Qwen4ExpWeights streamed = splash::model::loadQwen4ExpWeights(
+                backend, target, splash::model::QwenTargetFiles{std::ref(streaming)});
+            require(streamed.streamedTable && streamed.pleFormat == GGUF_FMT_BF16 &&
+                        streamed.streamedTable->table().rowBytes == width * 2,
+                    "a 16-bit Flash-Next's BF16 table did not stream as BF16 rows" + wide + named);
+            const uint32_t rowBytes = width * 2;
+            const std::vector<uint32_t> ids{0, 63, 64, 191, 130};
+            std::vector<uint8_t> read(ids.size() * rowBytes);
+            std::vector<uint32_t> slots(ids.size());
+            streamed.streamedTable->stage(ids, read, slots, splash::model::SparseRowUse::Decode);
+            for (size_t index = 0; index < ids.size(); ++index)
+                require(std::equal(expectedTable.begin() + uint64_t{ids[index]} * rowBytes,
+                                   expectedTable.begin() + uint64_t{ids[index] + 1} * rowBytes,
+                                   read.begin() + uint64_t{slots[index]} * rowBytes),
+                        "a 16-bit Flash-Next's streamed BF16 row " + std::to_string(ids[index]) +
+                            " is not its shard's as stored" + wide + named);
+            const splash::model::SparseRowStats stats = streamed.streamedTable->stats();
+            require(stats.fileCache.has_value() == (fileCache == TableFileCache::On) &&
+                        (fileCache == TableFileCache::On || !stats.uses[1].cachedReadRows),
+                    "a 16-bit Flash-Next's streamed BF16 table read through the file cache other than its one read a "
+                    "row allows" + wide + named);
+        }
+    }
 }
 
 // The tensors of an MLX Qwen3.8-Flash-Next (flashNextTensors) whose
@@ -1919,6 +2214,7 @@ int main(int argc, const char *argv[]) {
         testSyntheticBlockMoeModel(production, temporary.path() / "block-moe-model");
         testSyntheticFlintModel(production, temporary.path() / "flint-model");
         testSyntheticFlashNext(production, temporary.path() / "flash-next");
+        testSyntheticFlashNextSixteenBit(production, temporary.path() / "flash-next-16-bit");
         testSyntheticQwen4MlxCommunity(production, temporary.path() / "qwen4-mlx-community");
         testSyntheticLoopAdapter(production, temporary.path() / "loop-adapter");
         for (const auto checkpoint : {splash::test::FloatCheckpoint::ModelOptimizer,
@@ -1928,6 +2224,8 @@ int main(int argc, const char *argv[]) {
             testSyntheticFloatModel(production, temporary.path() / (at + "-model"), checkpoint);
             testSyntheticFloatMoeModel(production, temporary.path() / (at + "-moe-model"), checkpoint);
         }
+        testSyntheticFineGrainedFp8(production, temporary.path() / "fine-grained-fp8");
+        testFp8RowsOf128(temporary.path() / "fp8-rows-of-128");
         std::cout << "PASS model-loading\n";
     } catch (const std::exception &error) {
         std::cerr << "FAIL: unexpected exception: " << error.what() << '\n';
