@@ -44,6 +44,38 @@ class PatchTokenizer(FakeTokenizer):
         )
 
 
+class NamespacedPatchTokenizer(FakeTokenizer):
+    """Its token CALL_TOKEN calls functions__apply_patch with PATCH."""
+
+    def __init__(self):
+        super().__init__()
+        self.fragments[CALL_TOKEN] = (
+            "<tool_call>\n<function=functions__apply_patch>\n<parameter=input>\n"
+            f"{PATCH}\n</parameter>\n</function>\n</tool_call>\n"
+        )
+
+
+def declared(*tools):
+    """A Responses input whose additional_tools item declares `tools` in the
+    functions namespace before the user's message, as Codex sends it."""
+    return [
+        {
+            "type": "additional_tools",
+            "id": "at_1",
+            "role": "developer",
+            "tools": [
+                {
+                    "type": "namespace",
+                    "name": "functions",
+                    "description": "Tools in the functions namespace.",
+                    "tools": list(tools),
+                }
+            ],
+        },
+        *responses_body()["input"],
+    ]
+
+
 class CustomToolTests(HarnessTestCase):
     def patching(self, *plans):
         return self.harness(
@@ -63,9 +95,7 @@ class CustomToolTests(HarnessTestCase):
         self.assertEqual(described["type"], "string")
         self.assertIn("lark grammar", described["description"])
         self.assertIn(GRAMMAR, described["description"])
-        self.assertEqual(
-            names, {"apply_patch": (responses_dialect.CUSTOM_TOOL, "apply_patch")}
-        )
+        self.assertEqual(names, {"apply_patch": (None, "apply_patch", True)})
         # A text format, or none, is described as raw text.
         body = responses_body(tools=[{"type": "custom", "name": "note"}])
         chat, _ = responses_dialect.to_chat_body(body, body["input"])
@@ -209,6 +239,73 @@ class CustomToolTests(HarnessTestCase):
         self.assertEqual(
             stored["function"], {"name": "apply_patch", "arguments": {"input": PATCH}}
         )
+
+    def test_an_additional_tools_item_offers_its_tools(self):
+        harness = self.harness(
+            FakeRuntime(Plan([[CALL_TOKEN]]), Plan([[4]])),
+            tokenizer=NamespacedPatchTokenizer(),
+        )
+        body = responses_body(
+            tools=[], input=declared(EXEC, APPLY_PATCH), reasoning={"effort": "none"}
+        )
+        status, _, payload = harness.request("POST", "/v1/responses", body)
+        self.assertEqual(status, 200, payload)
+        messages, template = harness.tokenizer.templates[-1]
+        self.assertEqual(
+            [tool["function"]["name"] for tool in template["tools"]],
+            ["functions__exec_command", "functions__apply_patch"],
+        )
+        self.assertEqual(messages[-1]["role"], "user")
+        [call] = json.loads(payload)["output"]
+        self.assertEqual(
+            (call["type"], call["namespace"], call["name"], call["input"]),
+            ("custom_tool_call", "functions", "apply_patch", PATCH),
+        )
+        # The call and its output come back with the declaration as history.
+        body["input"] = [
+            *body["input"],
+            call,
+            {
+                "type": "custom_tool_call_output",
+                "call_id": call["call_id"],
+                "output": "Done",
+            },
+        ]
+        status, _, payload = harness.request("POST", "/v1/responses", body)
+        self.assertEqual(status, 200, payload)
+        messages, _ = harness.tokenizer.templates[-1]
+        self.assertEqual(
+            messages[-2]["tool_calls"][0]["function"],
+            {"name": "functions__apply_patch", "arguments": {"input": PATCH}},
+        )
+        self.assertEqual(messages[-1]["role"], "tool")
+        # An empty additional_tools item declares nothing and adds no system message.
+        empty_messages = responses_dialect.normalize_input(
+            None,
+            [
+                {"type": "additional_tools", "role": "developer", "tools": []},
+                {"type": "message", "role": "user", "content": "Hi"},
+            ],
+        )
+        self.assertEqual(empty_messages, [{"role": "user", "content": "Hi"}])
+
+    def test_an_additional_tools_item_refuses_what_top_level_tools_refuse(self):
+        harness = self.patching()
+        for tools in (
+            [{"type": "web_search"}],
+            [{"type": "namespace", "name": "functions", "tools": [{"type": "mcp"}]}],
+            "exec_command",
+        ):
+            with self.subTest(tools=tools):
+                body = responses_body(input=declared(EXEC))
+                body["input"][0]["tools"] = tools
+                status, _, payload = harness.request("POST", "/v1/responses", body)
+                self.assertEqual(status, 400, payload)
+        # A name declared twice is refused, as in Chat.
+        body = responses_body(input=declared(EXEC), tools=[])
+        body["input"].insert(1, body["input"][0])
+        status, _, payload = harness.request("POST", "/v1/responses", body)
+        self.assertEqual(status, 400, payload)
 
     def test_a_named_custom_tool_choice_names_its_function(self):
         body = responses_body(
