@@ -1007,7 +1007,7 @@ extension ServerScreenTests {
         let tops = change.drawn.map { Self.redTop($0.picture, of: window) }
         let growth = scroll.documentView!.frame.height - closed
         let groups = LaunchOptions.groups(for: .unknown, settings: state.options).count
-        #expect(groups == 6)
+        #expect(groups == 7)
         #expect(abs(growth - CGFloat(groups) * (Grouped.line + 2 * Grouped.rowPadding + 1)) <= 2,
                 "Advanced should reveal only the group headings, grew by \(growth) points")
         #expect(scroll.contentView.bounds.minY == start, "the headings fit without scrolling")

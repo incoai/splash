@@ -676,9 +676,6 @@ class LauncherTests(unittest.TestCase):
             "--draft-revision",
             "--mmproj",
             "--lora",
-            "--chat-template-file",
-            "--reasoning-effort",
-            "--ple-file-cache",
         }
         self.assertIn("--max-memory", flags)
         table = Path(launcher.__file__).resolve().parents[1] / (
@@ -1164,7 +1161,7 @@ class LauncherTests(unittest.TestCase):
 
         class Redirecting(BaseHTTPRequestHandler):
             def do_GET(self):
-                port = self.server.server_port
+                port = cast(ThreadingHTTPServer, self.server).server_port
                 requests.append((port, self.headers.get("Authorization")))
                 if port == elsewhere.server_port:
                     body = b'{"data": []}'
@@ -1180,7 +1177,7 @@ class LauncherTests(unittest.TestCase):
                 self.send_header("Content-Length", "0")
                 self.end_headers()
 
-            def log_message(self, *args):
+            def log_message(self, format, *args):
                 pass
 
         with (
@@ -1559,7 +1556,10 @@ class LauncherTests(unittest.TestCase):
         ):
             self.assertIs(launcher._prepare_start(args, locks), attach.return_value)
         selection = launcher.model_artifacts.Selection.of(
-            launcher.paths.MODELS, MODEL_ID, **options
+            launcher.paths.MODELS,
+            MODEL_ID,
+            draft_model=options["draft_model"],
+            draft_revision=options["draft_revision"],
         )
         prepare.assert_called_once_with(selection)
         attach.assert_called_once_with(args, locks, installed=selection.link)
@@ -1671,7 +1671,7 @@ class LauncherTests(unittest.TestCase):
                 self.send_response(200)
                 self.end_headers()
 
-            def log_message(self, *args):
+            def log_message(self, format, *args):
                 pass
 
         with (

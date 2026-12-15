@@ -482,16 +482,16 @@ class ServeOptionsTests(unittest.TestCase):
             with self.subTest(
                 parser=parse.__module__, name="SPLASH_STRICT_THINKING", set=False
             ):
-                self.assertIsNone(parse(required).strict_thinking)
+                self.assertEqual(parse(required).strict_thinking, "off")
             with (
                 self.subTest(
                     parser=parse.__module__, name="SPLASH_STRICT_THINKING", set=True
                 ),
                 mock.patch.dict(os.environ, {"SPLASH_STRICT_THINKING": "1"}),
             ):
-                self.assertEqual(parse(required).strict_thinking, "1")
-                self.assertIs(
-                    parse([*required, "--strict-thinking"]).strict_thinking, True
+                self.assertEqual(parse(required).strict_thinking, "on")
+                self.assertEqual(
+                    parse([*required, "--strict-thinking"]).strict_thinking, "on"
                 )
 
     def test_both_parsers_take_the_thinking_end_text_from_the_environment(self):

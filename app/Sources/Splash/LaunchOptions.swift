@@ -93,6 +93,7 @@ struct LaunchOptions: View {
             case .network: "Port · API key"
             case .api: options.contains { $0.flag == "--default-reasoning-effort" } ? "Thinking · Sampling" : "Aliases · Sampling"
             case .requests: "Queue · Timeouts"
+            case .debug: "Thinking · Template"
             }
         }
     }
