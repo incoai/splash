@@ -26,6 +26,7 @@ footprint near 15 GB (measured, /usr/bin/time -l) for about 25 s.
 
 import argparse
 import io
+import json
 import sys
 import time
 from pathlib import Path
@@ -37,7 +38,7 @@ sys.path.insert(0, str(ROOT))
 
 from dev.tools import vision_reference as ref  # noqa: E402
 
-TOOL_REV = 3
+TOOL_REV = 4
 # Fp32 against fp32: far above summation-order noise, far below a wrong
 # weight's effect (the controls).
 MAX_ABS_RATIO = 1e-4
@@ -176,11 +177,130 @@ def image_bytes(height: int, width: int) -> bytes:
     return out.getvalue()
 
 
+def floor(args, stream) -> int:
+    """mlx-vlm's own BF16 drift on a real checkpoint: its tower and projector
+    with the checkpoint's BF16 weights on the GPU (as oMLX would serve them)
+    against the same weights in fp32 on the CPU. The engine's error against
+    the fp32 reference (gemma4_vision_gpu_window --checkpoint) is judged by
+    this floor. Control: the fp32 path against itself must be exact. Runs
+    Metal, so only with the queues paused."""
+    import mlx.core as mx
+    import mlx.nn as nn
+    from mlx.utils import tree_flatten, tree_unflatten
+    from mlx_vlm.models.gemma4.config import VisionConfig
+    from mlx_vlm.models.gemma4.gemma4 import MultimodalEmbedder
+    from mlx_vlm.models.gemma4.processing_gemma4 import Gemma4ImageProcessor
+    from mlx_vlm.models.gemma4.vision import VisionModel
+    from PIL import Image
+
+    config = json.loads((args.checkpoint / "config.json").read_text())
+    vision = {
+        k: v
+        for k, v in config["vision_config"].items()
+        if k in VisionConfig.__dataclass_fields__
+    }
+    index = json.loads((args.checkpoint / "model.safetensors.index.json").read_text())
+    stored = {}
+    for shard in sorted(
+        {s for n, s in index["weight_map"].items() if n.startswith(("vision_tower.", "embed_vision."))}
+    ):
+        loaded = mx.load(str(args.checkpoint / shard))
+        stored.update(
+            {n: v for n, v in loaded.items() if n.startswith(("vision_tower.", "embed_vision."))}
+        )
+
+    def build(dtype):
+        tower = VisionModel(VisionConfig(**vision))
+        embedder = MultimodalEmbedder(
+            vision["hidden_size"],
+            config["text_config"]["hidden_size"],
+            vision["rms_norm_eps"],
+        )
+        nn.quantize(embedder, group_size=64, bits=6)
+        for module, prefix in ((tower, "vision_tower."), (embedder, "embed_vision.")):
+            names = [name for name, _ in tree_flatten(module.parameters())]
+            missing = [n for n in names if prefix + n not in stored]
+            if missing:
+                raise SystemExit(f"checkpoint lacks {missing[:3]}")
+            module.update(
+                tree_unflatten(
+                    [
+                        (
+                            n,
+                            stored[prefix + n]
+                            if stored[prefix + n].dtype == mx.uint32
+                            else stored[prefix + n].astype(dtype),
+                        )
+                        for n in names
+                    ]
+                )
+            )
+        return tower, embedder
+
+    failures = 0
+    log(stream, "phase_start", tool="gemma4_vision_parity", tool_rev=TOOL_REV, mode="floor")
+    for budget in args.budget or [280]:
+        for path in args.image:
+            processor = Gemma4ImageProcessor(max_soft_tokens=budget)
+            data, _ = processor(Image.open(path))
+            values = np.asarray(data["pixel_values"], np.float32)[0]
+            runs = {}
+            for label, device, dtype in (
+                ("fp32_cpu", mx.cpu, mx.float32),
+                ("fp32_cpu_again", mx.cpu, mx.float32),
+                ("bf16_gpu", mx.gpu, mx.bfloat16),
+            ):
+                mx.set_default_device(device)
+                tower, embedder = build(dtype)
+                out = embedder(tower(mx.array(values[None]).astype(dtype)))[0]
+                runs[label] = np.array(out.astype(mx.float32), np.float32)
+            control = compare(runs["fp32_cpu"], runs["fp32_cpu_again"])
+            measured = compare(runs["fp32_cpu"], runs["bf16_gpu"])
+            rel_rms = float(
+                np.sqrt(((runs["fp32_cpu"] - runs["bf16_gpu"]) ** 2).mean())
+                / np.sqrt((runs["fp32_cpu"] ** 2).mean())
+            )
+            passed = control["min_cos"] >= MIN_COSINE
+            log(
+                stream,
+                "result",
+                tool_rev=TOOL_REV,
+                mode="floor",
+                budget=budget,
+                image=path.name,
+                control_passed=passed,
+                control_min_cos=f"{control['min_cos']:.9f}",
+                rel_rms=f"{rel_rms:.6f}",
+                **fields(measured),
+            )
+            failures += not passed
+    log(stream, "phase_end", tool_rev=TOOL_REV, failures=failures)
+    return 1 if failures else 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--log", type=Path)
     parser.add_argument("--seed", type=int, default=7)
+    parser.add_argument(
+        "--floor",
+        action="store_true",
+        help="mlx-vlm's BF16-on-GPU drift on --checkpoint and --image (runs Metal)",
+    )
+    parser.add_argument("--paused", action="store_true")
+    parser.add_argument("--checkpoint", type=Path)
+    parser.add_argument("--image", type=Path, action="append")
+    parser.add_argument("--budget", type=int, action="append")
     args = parser.parse_args()
+    if args.floor:
+        if not (args.paused and args.checkpoint and args.image):
+            parser.error("--floor needs --paused, --checkpoint and --image")
+        stream = args.log.open("a") if args.log else None
+        try:
+            return floor(args, stream)
+        finally:
+            if stream:
+                stream.close()
     import mlx.core as mx
 
     mx.set_default_device(mx.cpu)

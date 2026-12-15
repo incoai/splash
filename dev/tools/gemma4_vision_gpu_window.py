@@ -19,7 +19,9 @@ What it does, in order:
     encoded on the GPU, and its embeddings compared with the reference's:
     every token's cosine at least --min-cosine and the relative RMS at most
     --max-relative-rms; the control must fall outside them.
-It loads no real checkpoint. Its log is logfmt, to stderr and --log.
+With --checkpoint it copies a real conversion's tower and projector (about
+1.2 GB, never the text model) and with --image encodes real images instead.
+Its log is logfmt, to stderr and --log.
 
     .venv/bin/python dev/tools/gemma4_vision_gpu_window.py --paused [--log FILE]
 
@@ -44,7 +46,7 @@ sys.path.insert(0, str(ROOT))
 from dev.tests.fixture_files import write_safetensors  # noqa: E402
 from dev.tools import vision_reference as ref  # noqa: E402
 
-TOOL_REV = 1
+TOOL_REV = 2
 BINARY = ROOT / "build/engine-tests/gemma4-vision-metal"
 METALLIB = ROOT / "build/splash.metallib"
 BITS, GROUP = 6, 64
@@ -131,6 +133,38 @@ def checkpoint(directory: Path, layout: ref.Gemma4Layout, seed: int):
     write_safetensors(directory / "model.safetensors", tensors)
 
 
+def real_checkpoint(directory: Path, model: Path) -> ref.Gemma4Layout:
+    """The tower and projector of a real MLX conversion, their bytes copied
+    from its shards into one shard; its layout from config.json."""
+    index = json.loads((model / "model.safetensors.index.json").read_text())
+    names = [
+        name
+        for name in index["weight_map"]
+        if name.startswith(("vision_tower.", ref.GEMMA4_PROJECTOR + "."))
+    ]
+    tensors = {}
+    for shard in sorted({index["weight_map"][name] for name in names}):
+        with (model / shard).open("rb") as handle:
+            size = int.from_bytes(handle.read(8), "little")
+            header = json.loads(handle.read(size))
+            for name in names:
+                if name not in header:
+                    continue
+                start, end = header[name]["data_offsets"]
+                handle.seek(8 + size + start)
+                tensors[name] = (
+                    header[name]["shape"],
+                    header[name]["dtype"],
+                    handle.read(end - start),
+                )
+    write_safetensors(directory / "model.safetensors", tensors)
+    config = json.loads((model / "config.json").read_text())
+    return ref.Gemma4Layout(
+        depth=config["vision_config"]["num_hidden_layers"],
+        out_hidden=config["text_config"]["hidden_size"],
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -146,6 +180,17 @@ def main() -> int:
     parser.add_argument("--min-cosine", type=float, default=0.999)
     parser.add_argument("--max-relative-rms", type=float, default=2e-2)
     parser.add_argument("--no-build", action="store_true")
+    parser.add_argument(
+        "--checkpoint",
+        type=Path,
+        help="a real MLX model directory: its tower and projector, not random ones",
+    )
+    parser.add_argument(
+        "--image",
+        type=Path,
+        action="append",
+        help="an image file to encode (repeatable); default a 517x211 fixture",
+    )
     args = parser.parse_args()
     if not args.paused:
         parser.error("runs Metal: pause the queues, then pass --paused")
@@ -170,18 +215,26 @@ def main() -> int:
                 cwd=ROOT,
                 check=True,
             )
-        layout = ref.Gemma4Layout(depth=args.depth, out_hidden=args.text_hidden)
-        checkpoint(scratch, layout, args.seed)
+        if args.checkpoint:
+            layout = real_checkpoint(scratch, args.checkpoint)
+        else:
+            layout = ref.Gemma4Layout(depth=args.depth, out_hidden=args.text_hidden)
+            checkpoint(scratch, layout, args.seed)
         weights = ref.gemma4_weights(scratch, layout)
         table = "vision_tower.patch_embedder.position_embedding_table"
         swapped = {**weights, table: weights[table][::-1]}
-        for budget in args.budget or [70, 280]:
-            fixture = scratch / f"budget-{budget}"
-            fixture.mkdir()
-            (fixture / "model.safetensors").symlink_to(scratch / "model.safetensors")
+        if args.image:
+            sources = [(path.name, path.read_bytes()) for path in args.image]
+        else:
             buffer = io.BytesIO()
             Image.fromarray(ref.fixture_image(517, 211)).save(buffer, "PNG")
-            prepared = images.prepare_gemma4(buffer.getvalue(), soft_tokens=budget)
+            sources = [("fixture-517x211", buffer.getvalue())]
+        cases = [(b, n, d) for b in args.budget or [70, 280] for n, d in sources]
+        for case, (budget, image_name, data) in enumerate(cases):
+            fixture = scratch / f"case-{case}"
+            fixture.mkdir()
+            (fixture / "model.safetensors").symlink_to(scratch / "model.safetensors")
+            prepared = images.prepare_gemma4(data, soft_tokens=budget)
             pixels = np.frombuffer(prepared.pixels, np.uint8).reshape(
                 prepared.grid_height * ref.PATCH, prepared.grid_width * ref.PATCH, 3
             )
@@ -226,6 +279,7 @@ def main() -> int:
                 "result",
                 tool_rev=TOOL_REV,
                 budget=budget,
+                image=image_name,
                 passed=passed,
                 **measured,
                 stderr=json.dumps(result.stderr.strip()[-300:]),
