@@ -117,6 +117,12 @@ private:
   // The application's attention of its normalized inputs into
   // buffers.attentionOutput, its output projection's rows.
   void addAttention(PrefillStep &step, uint32_t application, const std::array<metal::MetalBuffer, 3> &inputs) const;
+  // `projection` of `input` and the taps projections of it in one dispatch,
+  // or false where the column tile does not take them
+  // (Linear::addColumnFloats).
+  bool addTapped(PrefillStep &step, const metal::MetalBuffer &input, const ops::Projection &projection,
+                 const metal::MetalBuffer &output, std::span<const ops::Projection *const> taps,
+                 std::span<const metal::MetalBuffer> tapOutputs) const;
   // One of an application's message gates: `message` (0 to 3: q, k, v, FFN)
   // of its fp32 mix rows, query `column`'s, by its message, into `output`
   // through `norm`.
