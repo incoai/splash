@@ -25,8 +25,12 @@ struct MoeTrellisRotateParams {
   uint32_t routes_per_row; // routes a row of the step takes
   uint32_t source;         // MOE_TRELLIS_*
   uint32_t sums_offset;    // bytes from the output rows to their block sums
+  // The SwiGLU's softcaps of the down rotation's source (kernels/common/softcapped_swiglu.h): a block's
+  // gate and up caps (MoeShape), 0 for SiLU's.
+  float gate_cap;
+  float up_cap;
 };
-static_assert(sizeof(MoeTrellisRotateParams) == 40, "MoE trellis rotation parameters are 40 bytes on both sides");
+static_assert(sizeof(MoeTrellisRotateParams) == 48, "MoE trellis rotation parameters are 48 bytes on both sides");
 
 // moe_trellis_pass_m<rows> (moe_trellis_pass_sm<rows> staged): the pass's tiles' experts' tensors of projection `projection` over their rotated grouped
 // rows (moe_trellis_rotate's): the gate's and up's (0) into [grouped row][gate, then up], or the down's (2).

@@ -252,8 +252,9 @@ MoeBuffers buffersFor(metal::MetalBackend &backend, const MoePlan &plan, uint32_
 // - the gate and up: each output is the reference's of that stored row within half a bf16 step and the rounding of
 //   its fp32 accumulation, eight standard deviations of K partial sums that each round by up to half an ulp (a
 //   single chain, the longest order any tile takes): 8 eps sqrt(K / 24) of the root sum of squares of its terms;
-// - the down rotation: the rotated row is that of bf16(silu(gate) * up) of the stored gate and up, within half a bf16
-//   step and a step of each product that the kernel's exponential, taken to 14 bits, may round the other way;
+// - the down rotation: the rotated row is that of the block's SwiGLU of the stored gate and up — silu(gate) * up,
+//   or softcapped where the shape caps it (kernels/common/softcapped_swiglu.h) — within half a bf16 step and a
+//   step of each product that the kernel's exponential, taken to 14 bits, may round the other way;
 // - the down: as the gate and up, of the stored down rotation.
 // Then each row of the step is its residual plus its routes' stored down rows times their weights, within half a
 // bf16 step and the rounding of that fp32 sum. A verify lane's first and last rows route their shared expert alone.
@@ -261,7 +262,11 @@ void checkStages(const Block &block, const MoeBuffers &b, const MoePlan &plan, c
                  const std::string &label) {
   const MoeShape shape = plan.shape();
   const BlockMoeWeights &w = block.weights;
-  const uint32_t hidden = shape.hiddenSize, width = w.gate.shared.outputSize, routes = shape.routesPerToken();
+  // The per-expert outputs of the gate and up: the shared expert's when the block has one, the routed's own when
+  // it does not (addTrellisExperts takes them from the routed's then).
+  const uint32_t hidden = shape.hiddenSize,
+                 width = shape.sharedSlices ? w.gate.shared.outputSize : w.gate.routed.outputSize / w.slots,
+                 routes = shape.routesPerToken();
   const auto *input = static_cast<const uint16_t *>(b.input.contents());
   const auto *residual = static_cast<const uint16_t *>(b.residual.contents());
   const auto *selected = static_cast<const uint32_t *>(b.scratch.selectedExperts.contents());
@@ -280,7 +285,7 @@ void checkStages(const Block &block, const MoeBuffers &b, const MoePlan &plan, c
   uint32_t grouped = 0;
   for (uint32_t t = 0; t < count[0]; ++t) {
     const MoeTileDescriptor tile = tiles[t];
-    const bool shared = tile.expert == shape.experts;
+    const bool shared = shape.sharedSlices && tile.expert == shape.experts;
     require(shared || tile.expert < shape.experts, label + ": invalid expert of a tile");
     const uint32_t slot = shared ? 0 : slots[tile.expert];
     const auto tensor = [&](const BlockExpertProjection &p) -> const QuantizedSegment & {
@@ -307,12 +312,18 @@ void checkStages(const Block &block, const MoeBuffers &b, const MoePlan &plan, c
                                  [&](size_t i) { return accumulation(hidden) * rss[i] + kEpsilon * std::abs(want[i]); },
                                  row + (part ? "'s up" : "'s gate")));
       }
-      // silu(gate) * up of the stored outputs, and what its bf16 rounding may differ by.
+      // The block's SwiGLU of the stored outputs — softcapped where the shape caps it — and what its bf16
+      // rounding may differ by.
       std::vector<double> product(width);
       double either = 0;
       for (uint32_t i = 0; i < width; ++i) {
         const double gate = test::bf16ToFloat(gateUp[size_t{g} * 2 * width + i]);
-        const double exact = gate / (1 + std::exp(-gate)) * test::bf16ToFloat(gateUp[(size_t{g} * 2 + 1) * width + i]);
+        const double up = test::bf16ToFloat(gateUp[(size_t{g} * 2 + 1) * width + i]);
+        const double sigmoid = 1.0 / (1.0 + std::exp(-gate));
+        const double exact =
+            shape.gateSoftcap ? double(shape.gateSoftcap) * std::tanh(gate / shape.gateSoftcap) * sigmoid *
+                                   (double(shape.upSoftcap) * std::tanh(up / shape.upSoftcap))
+                              : gate * sigmoid * up;
         const uint16_t low = test::floatToBf16(float(exact - std::abs(exact) * 0x1p-14)),
                        high = test::floatToBf16(float(exact + std::abs(exact) * 0x1p-14));
         product[i] = test::bf16ToFloat(test::floatToBf16(float(exact)));
@@ -581,6 +592,127 @@ void checkRefusals(metal::MetalBackend &backend) {
   small.down.shared.rotIn = 256;
   refuses(small, "one rotation block a pass", "routed and shared downs of other rotation blocks");
 }
+
+// Inkling-2-Mini's shape — a biased sigmoid router, no shared expert, SwiGLU softcapped at 4 and 25, the real
+// checkpoint's dimensions (hidden 2304, 128 experts of 1152, top 8) — on the plans selectMoe gives, every stage
+// against the reference (checkStages): the gate/up gather in blocks of hidden's rotation (256), the softcapped
+// SwiGLU's down rotation in blocks of width's (128), the passes' outputs and the combine, in registers and staged.
+void checkInkling2(metal::MetalBackend &backend) {
+  constexpr uint32_t hidden = 2304, experts = 128, width = 1152;
+  Block block;
+  block.shape = MoeShape{hidden, experts, 8, width};
+  block.shape.router = MoeRouter::SigmoidNormalized;
+  block.shape.sharedSlices = 0;
+  block.shape.sharedGate = false;
+  block.shape.selectionBias = true;
+  block.shape.routedScale = 8.0F;
+  block.shape.gateSoftcap = 4;
+  block.shape.upSoftcap = 25;
+  block.shape.trellisExperts = true;
+  require(block.shape.valid() && block.shape.compiledRouting() != nullptr,
+          "Inkling-2-Mini's shape has no compiled routing");
+  const auto buffer = [&](uint64_t bytes) { return test::sharedBuffer(backend, bytes); };
+  const auto segment = [&](uint32_t n, uint32_t k, uint32_t rotIn, TrellisCode code) {
+    return QuantizedSegment::trellis(code, rotIn, TRELLIS_OUTPUT_BLOCK, experts * n, k,
+                                     buffer(uint64_t{experts} * (n / 16) * (k / 16) * trellis_words(code) * 4),
+                                     buffer(uint64_t{experts} * (n + k) / 8), buffer(uint64_t{experts} * n * 4));
+  };
+  BlockMoeWeights &w = block.weights;
+  w.slots = experts;
+  w.router = QuantizedSegment::floats(experts, hidden, buffer(uint64_t{experts} * hidden * 4));
+  w.selectionBias = buffer(experts * 4);
+  w.slotTable = buffer(experts * 4);
+  w.expertScales = buffer(3 * experts * 4);
+  // The fused gate_up's halves share one input rotation, the largest power of two in hidden; the down's is the
+  // largest power of two in width, as the checkpoint's are.
+  w.gate = {segment(width, hidden, 256, TrellisT3), {}};
+  w.up = {segment(width, hidden, 256, TrellisT3), {}};
+  w.down = {segment(hidden, width, 128, TrellisT3), {}};
+  w.fusedTrellisGateUp = true;
+  std::mt19937 random(3);
+  const auto number = [&] { return (int(random() % 201) - 100) * .005f; };
+  const auto fill = [](const metal::MetalBuffer &buffer, auto value) {
+    auto *p = static_cast<decltype(value()) *>(buffer.contents());
+    for (uint64_t i = 0; i < buffer.sizeBytes() / sizeof(*p); ++i) p[i] = value();
+  };
+  fill(w.router.plane0, number);
+  fill(w.selectionBias, number);
+  fill(w.expertScales, [] { return 1.0f; });
+  auto *slots = static_cast<uint32_t *>(w.slotTable.contents());
+  for (uint32_t i = 0; i < experts; ++i) slots[i] = experts - 1 - i;
+  for (const auto *projection : {&w.gate, &w.up, &w.down}) {
+    fill(projection->routed.plane0, [&] { return uint32_t(random()); });
+    fill(projection->routed.plane1, [&] { return uint32_t(random()); });
+    fill(projection->routed.meta, [&] { return (1.0f + number()) * .001f; });
+  }
+  // The fused gate_up: the up's input signs are the gate's, in every slot.
+  const uint64_t inputBytes = hidden / 8, stride = inputBytes + width / 8;
+  for (uint32_t i = 0; i < experts; ++i)
+    std::memcpy(static_cast<uint8_t *>(w.up.routed.plane1.contents()) + i * stride,
+                static_cast<const uint8_t *>(w.gate.routed.plane1.contents()) + i * stride, inputBytes);
+  w.chunks = residentExpertChunks(w);
+  const auto calibration = KernelCalibration::of(backend.capabilities());
+  for (const auto &[rows, step, staged] : {std::tuple{1u, StepKind::Decode, false},
+                                           std::tuple{8u, StepKind::Decode, false},
+                                           std::tuple{16u, StepKind::Decode, false},
+                                           std::tuple{129u, StepKind::Prefill, false},
+                                           std::tuple{8u, StepKind::Decode, true},
+                                           std::tuple{129u, StepKind::Prefill, true}}) {
+    MoeConfig config = selectMoe(calibration, Int8Activations::On, step, block.shape, w.router.formatId, rows);
+    if (staged) config.trellisStaged = true;
+    const MoePlan plan = MoE::plan(block.shape, rows, config);
+    require(plan.tileRows() >= 16 && !config.narrowRows && !config.int8Passes && !config.chainedPasses &&
+                config.gateUpPartitions == 1 && config.downPartitions == 1,
+            "a trellis block's plan gathers onto 16-row tiles in one partition");
+    MoeBuffers b = buffersFor(backend, plan, 0);
+    const std::string label = std::to_string(rows) + (staged ? " staged" : "") + " rows";
+    metal::CommandGraph graph;
+    test::addMoeStep(graph, b, w, plan);
+    const auto steps = graph.dispatches();
+    const auto named = [&](const std::string &name) {
+      const auto at = std::find_if(steps.begin(), steps.end(),
+                                   [&](const auto &d) { return d.pipelineName == name; });
+      require(at != steps.end(), label + ": no " + name);
+      return *at;
+    };
+    // The rotations: the gate/up gather from the step's rows, the down's swiglu from the gate/up outputs, the
+    // block's softcaps in both.
+    const auto gather = named("moe_trellis_rotate_b256"), rotateDown = named("moe_trellis_rotate_b128");
+    const auto g = paramsOf<MoeTrellisRotateParams>(gather), d = paramsOf<MoeTrellisRotateParams>(rotateDown);
+    require(g.source == MOE_TRELLIS_GATHER && d.source == MOE_TRELLIS_SWIGLU && g.width == hidden &&
+                d.width == width && g.gate_cap == 4.0F && g.up_cap == 25.0F && d.gate_cap == 4.0F &&
+                d.up_cap == 25.0F && g.experts == experts && d.experts == experts,
+            label + ": wrong trellis rotations");
+    // The passes: the gate and up beside each other, then the down, on the plan's tiles.
+    const std::string tile = std::string("_") + (config.trellisStaged ? "s" : "") + "m" + std::to_string(plan.tileRows());
+    std::vector<metal::ComputeDispatch> passes;
+    std::ranges::copy_if(steps, std::back_inserter(passes),
+                         [&](const auto &dispatch) { return dispatch.pipelineName == "moe_trellis_pass" + tile; });
+    require(passes.size() == 2, label + ": a gate/up pass and a down pass");
+    const auto p = paramsOf<MoeTrellisPassParams>(passes[0]), q = paramsOf<MoeTrellisPassParams>(passes[1]);
+    require(p.projection == 0 && p.input_size == hidden && p.output_size == width && p.routed_code == TrellisT3 &&
+                p.shared_code == TrellisT3 && q.projection == 2 && q.input_size == width &&
+                q.output_size == hidden && q.routed_code == TrellisT3,
+            label + ": wrong trellis passes");
+    for (const MoeScratchField &field : kMoeScratchFields) {
+      const auto &scratch = b.scratch.*field.buffer;
+      if (scratch) std::memset(scratch.contents(), 0xff, scratch.sizeBytes());
+    }
+    std::memset(b.output.contents(), 0xff, b.output.sizeBytes());
+    // The down rotation writes over the gate/up pass's rotated rows: keep them from a first command.
+    const size_t first =
+        std::find_if(steps.begin(), steps.end(), [&](const auto &dispatch) {
+          return dispatch.pipelineName == "moe_trellis_rotate_b128";
+        }) - steps.begin();
+    static_cast<void>(backend.submitCommandAsync(std::span(steps).first(first)).wait());
+    const std::vector<uint16_t> gathered(
+        static_cast<const uint16_t *>(b.scratch.groupedInput.contents()),
+        static_cast<const uint16_t *>(b.scratch.groupedInput.contents()) + b.scratch.groupedInput.sizeBytes() / 2);
+    static_cast<void>(backend.submitCommandAsync(std::span(steps).subspan(first)).wait());
+    checkStages(block, b, plan, gathered, label);
+    std::cout << "Inkling-2-Mini's trellis block: " << label << " ok\n";
+  }
+}
 } // namespace
 
 int main(int argc, char **argv) {
@@ -605,6 +737,7 @@ int main(int argc, char **argv) {
     for (const auto &[rows, tile] : {std::pair{129u, MoeExpertTile::M32}, std::pair{420u, MoeExpertTile::M64}})
       for (const uint32_t live : check(backend, small, rows, false, false, tile)) ++fragments[(live + 15) / 16];
     require(fragments[1] && fragments[2] && fragments[3] && fragments[4], "the steps ran tiles of one to four fragments");
+    checkInkling2(backend);
     // Every tile on the staged instances, as a device without the matrix tile runs them.
     for (const auto &[block, rows, verified] :
          {std::tuple{&small, 3u, false}, std::tuple{&small, 64u, true}, std::tuple{&small, 129u, false},

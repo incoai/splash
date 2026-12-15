@@ -102,6 +102,29 @@ void testOqh() {
     rejects([&] { SafetensorsCheckpoint invalid(root, SourceContents::Headers, &experts); },
             "ambiguous oQh source", "second spelling of an oQh projection accepted");
   }
+
+  // Inkling-2-Mini's routed experts (oMLX's oQh conversions): the gate and up
+  // fused in gate_up_proj with the input signs shared across the experts, the
+  // down's its own; read as routed as switch_mlp's are.
+  const std::string inkling2 =
+      R"({"a.mlp.experts.gate_up_proj.tq_words":{"dtype":"U32","shape":[2,256,24],"data_offsets":[0,49152]},)"
+      R"("a.mlp.experts.gate_up_proj.tq_rscale":{"dtype":"F32","shape":[2,256],"data_offsets":[49152,51200]},)"
+      R"("a.mlp.experts.gate_up_proj.tq_isign":{"dtype":"U32","shape":[1,8],"data_offsets":[51200,51232]},)"
+      R"("a.mlp.experts.gate_up_proj.tq_osign":{"dtype":"U32","shape":[2,2,4],"data_offsets":[51232,51296]},)"
+      R"("a.mlp.experts.down_proj.tq_words":{"dtype":"U32","shape":[2,256,12],"data_offsets":[51296,75872]},)"
+      R"("a.mlp.experts.down_proj.tq_rscale":{"dtype":"F32","shape":[2,256],"data_offsets":[75872,77920]},)"
+      R"("a.mlp.experts.down_proj.tq_isign":{"dtype":"U32","shape":[2,1,4],"data_offsets":[77920,77952]},)"
+      R"("a.mlp.experts.down_proj.tq_osign":{"dtype":"U32","shape":[2,2,4],"data_offsets":[77952,78016]}})";
+  shard(file, inkling2, 0);
+  const OqhManifest inkling2Manifest{{"a.mlp.experts.gate_up_proj", TrellisT3},
+                                     {"a.mlp.experts.down_proj", TrellisT3}};
+  SafetensorsCheckpoint inklingSource(root, SourceContents::Headers, &inkling2Manifest);
+  const auto *fused = inklingSource.oqh("a.mlp.experts.gate_up_proj");
+  const auto *sunk = inklingSource.oqh("a.mlp.experts.down_proj");
+  require(fused && sunk && fused->experts == 2 && fused->rows == 256 && fused->columns == 256 &&
+              fused->rotIn == 256 && fused->inputSigns->shape.size() == 2 && sunk->columns == 128 &&
+              sunk->rotIn == 128 && sunk->inputSigns->shape.size() == 3,
+          "Inkling-2-Mini's oQh routed experts differ");
 }
 }
 int main() {

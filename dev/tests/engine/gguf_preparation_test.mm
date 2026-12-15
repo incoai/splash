@@ -2562,6 +2562,51 @@ void checkInkling2Checkpoints(MetalBackend &backend, const std::filesystem::path
         "its other calls as BF16 rows");
 }
 
+// An oQh Inkling-2-Mini checkpoint (OqhFixture.hpp inkling2OqhTarget) loads:
+// layers 0 to 5's routed experts are trellis segments — gate and up whole row
+// slices of the fused gate_up, gate's rows first — alongside the ordinary MLX
+// layers', their expert scales 1 and the fused gate_up's halves one input
+// rotation; its attention and message gates load as the ordinary oMLX
+// checkpoint's do.
+void checkInkling2OqhImage(MetalBackend &backend, const std::filesystem::path &directory) {
+  using splash::test::require;
+  const auto [g, root, manifest, tensors] = splash::test::inkling2OqhTarget(directory);
+  const model::SafetensorsTargetPlan plan = model::safetensorsTargetPlan(g);
+  model::WeightImages images(backend, "inkling2-oqh");
+  model::SafetensorsTargetLoader loader(backend, images, root, plan, {}, {},
+                                        model::gguf::Float16Weights::Published, manifest);
+  const model::Inkling2LoopWeights weights =
+      model::loadInkling2LoopWeights(backend, g, model::QwenTargetFiles{std::ref(loader)});
+  const uint64_t hidden = g.hiddenSize, expert = g.expertIntermediateSize, experts = g.experts;
+  for (uint32_t layer = 0; layer < 6; ++layer) {
+    const ops::BlockMoeWeights &ffn = weights.layers[layer].ffn;
+    const auto &gate = ffn.gate.routed;
+    require(gate.isTrellis() && ffn.up.routed.isTrellis() && ffn.down.routed.isTrellis() &&
+                ffn.fusedTrellisGateUp && !ffn.chunks.empty() && gate.trellisCode == TrellisT3 &&
+                gate.outputSize == expert * experts && gate.inputSize == hidden && gate.rotIn == hidden &&
+                gate.rotOut == 128 &&
+                gate.plane0.sizeBytes() == experts * expert * hidden / 256 * 24 * 4 &&
+                gate.plane1.sizeBytes() == (experts * hidden + expert * experts) / 8 &&
+                gate.meta.sizeBytes() == experts * expert * 4 && ffn.down.routed.outputSize == hidden * experts &&
+                ffn.down.routed.inputSize == expert,
+            "an oQh layer's routed experts are not the checkpoint's trellis planes");
+    const auto *scales = static_cast<const float *>(ffn.expertScales.contents());
+    require(std::all_of(scales, scales + 3 * experts, [](float scale) { return scale == 1.0F; }),
+            "an oQh block's expert scales are not 1");
+    require(!weights.layers[layer].mixer.inputProjection.isTrellis(), "oQh touched an ordinary attention layer");
+  }
+  for (uint32_t layer = 6; layer < g.weightLayers; ++layer) {
+    const ops::BlockMoeWeights &ffn = weights.layers[layer].ffn;
+    require(!ffn.gate.routed.isTrellis() && !ffn.up.routed.isTrellis() && !ffn.down.routed.isTrellis() &&
+                !ffn.fusedTrellisGateUp,
+            "an ordinary layer's experts are trellis");
+  }
+  require(weights.files.front().formats.find("oqh3/24") != std::string::npos &&
+              model::gguf::imageFormats(plan.images(loader.checkpoint(), {}).images.at(0)).find("oqh3/24") !=
+                  std::string::npos,
+          "the oQh images do not name their code in the weight manifest");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -2599,6 +2644,7 @@ int main(int argc, char **argv) {
     guarded("an FP8 PLE table", [&] { checkFloat8Table(backend, directory.path()); });
     guarded("integer sources", [&] { checkIntegerSources(backend, directory.path()); });
     guarded("Inkling-2-Mini's checkpoints", [&] { checkInkling2Checkpoints(backend, directory.path()); });
+    guarded("Inkling-2-Mini's oQh checkpoint", [&] { checkInkling2OqhImage(backend, directory.path()); });
     std::printf("%s (%d failures)\n", failures ? "GGUF preparation tests FAILED" : "GGUF preparation tests passed",
                 failures);
     return failures ? 1 : 0;

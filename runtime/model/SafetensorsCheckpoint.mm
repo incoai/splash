@@ -48,7 +48,11 @@ OqhProjection projection(const SafetensorsCheckpoint &checkpoint, const std::str
   const auto &scales = checkpoint.require(name + ".tq_rscale");
   const auto &input = checkpoint.require(name + ".tq_isign");
   const auto &output = checkpoint.require(name + ".tq_osign");
-  const bool routed = name.find(".mlp.switch_mlp.") != std::string::npos;
+  // Routed experts: Qwen4's stacked switch_mlp modules and Inkling-2-Mini's
+  // mlp.experts modules (oMLX's oQh conversions); both hold the gate and up
+  // fused in gate_up_proj with the input signs shared across the experts.
+  const bool routed =
+      name.find(".mlp.switch_mlp.") != std::string::npos || name.find(".mlp.experts.") != std::string::npos;
   const bool sharedInput = routed && name.ends_with(".gate_up_proj");
   const auto invalid = [&] { return WeightStoreError("inconsistent oQh tensor type or shape: " + name); };
   if (words.dtype != "U32" || scales.dtype != "F32" || input.dtype != "U32" || output.dtype != "U32" ||

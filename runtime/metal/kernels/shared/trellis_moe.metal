@@ -12,6 +12,7 @@
 #include "metal/kernels/common/gguf_segments.h"
 #include "metal/kernels/common/moe_expert_chunk.h"
 #include "metal/kernels/common/moe_expert_slab.h"
+#include "metal/kernels/common/softcapped_swiglu.h"
 #include "metal/kernels/common/trellis_tile.h"
 
 // Tensor file offsets need not be word aligned.
@@ -69,8 +70,8 @@ inline TrellisExpertTensor trellis_expert(uint expert, uint z, constant MoeTrell
 }
 
 // Each grouped row of the pass's tiles: H (D x) / sqrt(Block) of its input (MoeTrellisRotateParams: its route's row of
-// the step, or silu(gate) * up of its gate/up outputs, `input` then holding two rows of `width` a grouped row) in the
-// input signs of its tile's expert's projection, into the grouped row of `output` and its block sums
+// the step, or the block's SwiGLU of its gate/up outputs, `input` then holding two rows of `width` a grouped row) in
+// the input signs of its tile's expert's projection, into the grouped row of `output` and its block sums
 // (trellis_rotate_block). Grid (width / Block, the pass's tiles, tile rows), trellis_rotation_threads(Block) threads.
 template <uint Block>
 kernel void moe_trellis_rotate(device const bfloat *input [[buffer(0)]],
@@ -101,9 +102,11 @@ kernel void moe_trellis_rotate(device const bfloat *input [[buffer(0)]],
                                              values, partial);
   } else {
     device const bfloat *gate = input + ulong(row) * 2 * p.width + column, *up = gate + p.width;
+    // The block's SwiGLU, softcapped where its routing caps it (MoeTrellisRotateParams), as the GGUF gate/up
+    // passes run it; the product rounds to bf16 as they do.
     sum = trellis_rotate_block<Block, false>(
-        [&](uint j) { return float(bfloat(splash_silu(float(gate[j])) * float(up[j]))); }, signs, column, rotated,
-        rotated, tid, values, partial);
+            [&](uint j) { return float(bfloat(softcappedSwiglu(float(up[j]), float(gate[j]), p.gate_cap, p.up_cap))); },
+            signs, column, rotated, rotated, tid, values, partial);
   }
   if (tid == 0) reinterpret_cast<device float *>(output + p.sums_offset)[ulong(row) * (p.width / Block) + group.x] = sum;
 }
