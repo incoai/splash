@@ -2,6 +2,7 @@
 A completion answers whole, or as chunks in server-sent events. Text
 completions have no tools."""
 
+import codecs
 from functools import partial
 
 from .. import request_fields
@@ -105,7 +106,7 @@ def _text_logprobs(tokenizer, records, include_top, base_offset=0):
             alts = {}
             for alt in lp.top:
                 alt_str, _ = token_piece_bytes(tokenizer, alt.token)
-                alts[alt_str] = alt.logprob
+                alts.setdefault(alt_str, alt.logprob)
             if token_str not in alts:
                 alts[token_str] = lp.logprob
             top_logprobs.append(alts)
@@ -118,19 +119,40 @@ def _text_logprobs(tokenizer, records, include_top, base_offset=0):
 
 
 def _echo_prompt_records(tokenizer, job, prompt_logprobs_map):
+    pieces_and_bytes = [token_piece_bytes(tokenizer, tid) for tid in job.prompt_tokens]
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    decoded_parts = []
     records = []
     offset = 0
-    pieces = []
-    for index, token_id in enumerate(job.prompt_tokens):
-        piece, _ = token_piece_bytes(tokenizer, token_id)
+    for index, (token_id, (piece, raw_bytes)) in enumerate(
+        zip(job.prompt_tokens, pieces_and_bytes, strict=True)
+    ):
         lp = None if index == 0 else prompt_logprobs_map.get(index)
         records.append((token_id, lp, offset))
-        pieces.append(piece)
-        offset += len(piece)
+        # A BOS token added by encode(add_special_tokens=True) is absent from
+        # the raw prompt string; do not advance offset or feed it to the decoder.
+        if (
+            index == 0
+            and job.echo_prompt_text is not None
+            and piece
+            and not job.echo_prompt_text.startswith(piece)
+        ):
+            continue
+        chunk = decoder.decode(bytes(raw_bytes), final=False)
+        decoded_parts.append(chunk)
+        offset += len(chunk)
+    tail = decoder.decode(b"", final=True)
+    if tail:
+        decoded_parts.append(tail)
     echo_text = (
-        job.echo_prompt_text if job.echo_prompt_text is not None else "".join(pieces)
+        job.echo_prompt_text
+        if job.echo_prompt_text is not None
+        else "".join(decoded_parts)
     )
-    return echo_text, records, len(echo_text)
+    echo_len = len(echo_text)
+    if offset > echo_len:
+        records = [(tid, lp, min(off, echo_len)) for tid, lp, off in records]
+    return echo_text, records, echo_len
 
 
 def complete(exchange, job, *, chat):

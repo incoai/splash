@@ -2574,8 +2574,16 @@ struct Runtime::Impl {
         const uint32_t slice = std::min(maxRows, span.count - offset);
         const MetalBuffer sliceHidden =
             prefillU16(span.hidden, offset, slice, geometry.target.hiddenSize);
+        // Stage into Hidden0 (padded to decodeStorageRows) so targets whose
+        // addHeadBatch reads input directly (Qwen4ExpTarget, Inkling2LoopTarget)
+        // meet Linear::addPlan's padded storage-row requirement for any slice.
+        const MetalBuffer headInput =
+            decodeArena->lanesRows(TargetTensor::Hidden0, decodeArena->lanes());
         CommandGraph echoGraph;
-        targetModel->addHeadBatch(echoGraph, sliceHidden,
+        ops::RowCopy::add(echoGraph, sliceHidden, {0, geometry.target.hiddenSize, 0},
+                          headInput, {0, geometry.target.hiddenSize, 0}, slice,
+                          geometry.target.hiddenSize);
+        targetModel->addHeadBatch(echoGraph, headInput,
                                   decodeArena->all(DecodeTensor::FinalHidden),
                                   decodeArena->all(DecodeTensor::Logits), slice,
                                   decodeArena->linearScratch());

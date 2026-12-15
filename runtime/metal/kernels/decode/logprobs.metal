@@ -167,7 +167,10 @@ kernel void decode_logprobs_rows(
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  // Reduce 128 -> 4 simdgroup leaders in parallel, then 4 -> 1 on thread 0.
+  // Reduce 128 -> 4 simdgroup leaders into separate staging buffers so
+  // simdgroups 1..3 cannot overwrite stage[1..3] while simdgroup 0 reads them.
+  threadgroup LogprobCandidate sg_stage[kLogprobsSimdGroups * SPLASH_LOGPROBS_MAX_TOP];
+  threadgroup uint sg_stage_counts[kLogprobsSimdGroups];
   if (top_k > 0u && simd_lane == 0u) {
     LogprobCandidate sg_top[SPLASH_LOGPROBS_MAX_TOP];
     uint sg_count = 0u;
@@ -181,8 +184,8 @@ kernel void decode_logprobs_rows(
     }
     const uint dst_base = simd_group * SPLASH_LOGPROBS_MAX_TOP;
     for (uint i = 0u; i < sg_count; ++i)
-      stage[dst_base + i] = sg_top[i];
-    stage_counts[simd_group] = sg_count;
+      sg_stage[dst_base + i] = sg_top[i];
+    sg_stage_counts[simd_group] = sg_count;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -215,11 +218,11 @@ kernel void decode_logprobs_rows(
       LogprobCandidate final_top[SPLASH_LOGPROBS_MAX_TOP];
       uint final_count = 0u;
       for (uint g = 0u; g < kLogprobsSimdGroups; ++g) {
-        const uint cnt = stage_counts[g];
+        const uint cnt = sg_stage_counts[g];
         const uint g_base = g * SPLASH_LOGPROBS_MAX_TOP;
         for (uint i = 0u; i < cnt; ++i)
-          insert_top_k(final_top, final_count, top_k, stage[g_base + i].value,
-                       stage[g_base + i].token);
+          insert_top_k(final_top, final_count, top_k, sg_stage[g_base + i].value,
+                       sg_stage[g_base + i].token);
       }
       outputs[group_id].top_count = final_count;
       for (uint i = 0u; i < final_count; ++i) {

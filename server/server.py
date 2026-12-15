@@ -72,6 +72,7 @@ from .latency import RequestLatency
 from .metrics import prometheus_metrics
 from .origins import ANY_ORIGIN
 from .output import (
+    SPELLED_TAG_MARK,
     ReasoningSplitter,
     StreamingToolCallProjector,
     rejected_calls_line,
@@ -252,8 +253,11 @@ class _ContentLogprobAligner:
         self._records = []
         self._index = 0
 
-    def add(self, text, records):
-        self._raw += text
+    def add(self, text, records, tag_len=0):
+        clean = unmark(text)
+        if tag_len > 0 and tag_len <= len(clean):
+            clean = clean[:-tag_len] + SPELLED_TAG_MARK * tag_len
+        self._raw += clean
         self._records.extend(records)
 
     def _advance_records(self, limit):
@@ -263,6 +267,18 @@ class _ContentLogprobAligner:
                 self._index += 1
             else:
                 break
+
+    def _skip_structural(self, *, strip_newlines=False):
+        raw = self._raw
+        cursor = self._cursor
+        n = len(raw)
+        while cursor < n and (
+            raw[cursor] == SPELLED_TAG_MARK or (strip_newlines and raw[cursor] == "\n")
+        ):
+            cursor += 1
+        if cursor > self._cursor:
+            self._cursor = cursor
+            self._advance_records(self._cursor)
 
     def skip(self, text):
         if not text:
@@ -278,9 +294,10 @@ class _ContentLogprobAligner:
             self._cursor = target
             self._advance_records(self._cursor)
 
-    def take(self, text):
+    def take(self, text, *, strip_newlines=False):
         if not text:
             return []
+        self._skip_structural(strip_newlines=strip_newlines)
         pos = self._raw.find(text, self._cursor)
         if pos < 0:
             return []
@@ -294,6 +311,17 @@ class _ContentLogprobAligner:
             matched.append((tid, lp, start))
             self._index += 1
         self._cursor = span_end
+        return matched
+
+    def take_pending(self):
+        matched = []
+        while self._index < len(self._records):
+            tid, lp, start, end = self._records[self._index]
+            if start < self._cursor or (start == self._cursor and end == self._cursor):
+                matched.append((tid, lp, start))
+                self._index += 1
+            else:
+                break
         return matched
 
 
@@ -954,11 +982,13 @@ class FrontendHandler(BaseHTTPRequestHandler):
         )
         content_logprobs = []
         prompt_logprobs = {}
+        strip_leading_newlines = False
 
         # The text the splitter and the projector read keeps the marks of the
         # tags the model spelled (CallbackStreamer), and nothing they return
         # does (unmark).
         def publish(events):
+            nonlocal strip_leading_newlines
             for kind, value in events:
                 if kind == "tool":
                     if aligner is not None and projector is not None:
@@ -973,7 +1003,12 @@ class FrontendHandler(BaseHTTPRequestHandler):
                         on_text(kind, text)
                 else:
                     text = unmark(value)
-                    matched = aligner.take(text) if aligner is not None else []
+                    matched = (
+                        aligner.take(text, strip_newlines=strip_leading_newlines)
+                        if aligner is not None
+                        else []
+                    )
+                    strip_leading_newlines = False
                     if matched:
                         content_logprobs.extend(matched)
                     if on_content_logprobs is not None:
@@ -996,12 +1031,27 @@ class FrontendHandler(BaseHTTPRequestHandler):
                 for field, text in splitter.put(value):
                     append(field, text)
             elif kind == "text_logprobs":
-                raw_text, records = value
+                raw_text, records, tag_len = value
                 if aligner is not None:
-                    aligner.add(raw_text, records)
+                    aligner.add(raw_text, records, tag_len=tag_len)
                 if raw_text:
-                    for field, text in splitter.put(raw_text):
+                    had_separator = splitter.separator or splitter.reasoning
+                    events = splitter.put(raw_text)
+                    if had_separator and not splitter.reasoning:
+                        strip_leading_newlines = True
+                    for field, text in events:
                         append(field, text)
+                elif (
+                    records
+                    and aligner is not None
+                    and not splitter.reasoning
+                    and (projector is None or not projector.in_call)
+                ):
+                    matched = aligner.take_pending()
+                    if matched:
+                        content_logprobs.extend(matched)
+                        if on_content_logprobs is not None:
+                            on_content_logprobs("", matched)
             elif kind == "progress" and on_progress is not None:
                 on_progress(value)
             elif kind == "prompt_logprobs":

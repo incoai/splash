@@ -522,6 +522,102 @@ class LogprobsServerTests(unittest.TestCase):
         self.assertAlmostEqual(lp.token_logprobs[0], -0.1, places=5)
         self.assertAlmostEqual(lp.token_logprobs[1], -0.2, places=5)
 
+    def test_multi_token_stop_preserves_partially_emitted_prefix_logprob(self):
+        # stop=["d\nf"] spans across token 15 ("second\n") and token 14 ("first ").
+        # On token 15, "secon" is emitted while "d\n" is held; on token 14, the stop
+        # matches with 0 new characters to emit. Token 15's logprob must be kept.
+        harness, _runtime = self.make_harness(
+            Plan(
+                [[15], [14]],
+                logprobs=[
+                    [wire.TokenLogprob(-0.25, (wire.TopLogprob(15, -0.25),))],
+                    [wire.TokenLogprob(-0.5, (wire.TopLogprob(14, -0.5),))],
+                ],
+            )
+        )
+        host, port = harness.server.server_address
+        client = OpenAI(base_url=f"http://{host}:{port}/v1", api_key="test")
+
+        res = client.completions.create(
+            model="test-model",
+            prompt="hi",
+            logprobs=1,
+            stop=["d\nf"],
+            max_tokens=4,
+        )
+        self.assertEqual(res.choices[0].text, "secon")
+        self.assertEqual(res.choices[0].finish_reason, "stop")
+        lp = res.choices[0].logprobs
+        self.assertEqual(lp.tokens, ["second\n"])
+        self.assertAlmostEqual(lp.token_logprobs[0], -0.25, places=5)
+
+    def test_content_starting_with_think_close_substring_and_spelled_tag(self):
+        from server.output import SPELLED_TAG_MARK
+        from server.server import _ContentLogprobAligner
+
+        aligner = _ContentLogprobAligner()
+        lp_think = wire.TokenLogprob(-0.9, ())
+        lp_close = wire.TokenLogprob(-0.8, ())
+        lp_nl = wire.TokenLogprob(-0.7, ())
+        lp_t = wire.TokenLogprob(-0.1, ())
+        lp_spelled = wire.TokenLogprob(-0.2, ())
+        # Reasoning "ok" (0..2), structural "</think>" (2..10, tag_len=8), "\n\n" (10..12),
+        # content "t" (12..13), spelled tag "<" + MARK + "/think>" (13..21 unmarked).
+        aligner.add("ok", [(1, lp_think, 0, 2)])
+        aligner.skip("ok")
+        aligner.add("</think>", [(2, lp_close, 2, 10)], tag_len=8)
+        aligner.add("\n\n", [(3, lp_nl, 10, 12)])
+        aligner.add("t", [(4, lp_t, 12, 13)])
+        aligner.add(f"<{SPELLED_TAG_MARK}/think>", [(5, lp_spelled, 13, 21)])
+
+        m1 = aligner.take("t", strip_newlines=True)
+        self.assertEqual(m1, [(4, lp_t, 12)])
+        m2 = aligner.take("</think>")
+        self.assertEqual(m2, [(5, lp_spelled, 13)])
+
+    def test_echo_prompt_records_split_utf8_emoji_and_bos_offsets(self):
+        from types import SimpleNamespace
+
+        from server.dialects.openai import _echo_prompt_records
+
+        # Simulate a ByteLevel BPE tokenizer where BOS=1 ("<|bos|>"),
+        # 2="hi", 3=b"\xf0\x9f" (first 2 bytes of 😀), 4=b"\x98\x80" (last 2 bytes), 5="!"
+        byte_enc = {}
+        from server.tokenization import _BYTE_DECODER
+
+        for ch, b in _BYTE_DECODER.items():
+            byte_enc[b] = ch
+
+        def to_bpe(raw: bytes) -> str:
+            return "".join(byte_enc[b] for b in raw)
+
+        class SplitUtf8Backend:
+            class Decoder:
+                def __getstate__(self):
+                    return '{"type": "ByteLevel"}'
+
+            decoder = Decoder()
+
+            def get_added_tokens_decoder(self):
+                return {1: SimpleNamespace(content="<|bos|>")}
+
+            def id_to_token(self, tid):
+                return {
+                    2: to_bpe(b"hi"),
+                    3: to_bpe(b"\xf0\x9f"),
+                    4: to_bpe(b"\x98\x80"),
+                    5: to_bpe(b"!"),
+                }[tid]
+
+        tok = SimpleNamespace(backend_tokenizer=SplitUtf8Backend())
+        lp_map = {i: wire.TokenLogprob(-0.1 * i, ()) for i in range(1, 5)}
+        job = SimpleNamespace(prompt_tokens=(1, 2, 3, 4, 5), echo_prompt_text="hi😀!")
+        echo_text, records, echo_len = _echo_prompt_records(tok, job, lp_map)
+        self.assertEqual(echo_text, "hi😀!")
+        self.assertEqual(echo_len, 4)
+        # BOS=0, "hi"=0, half1=2, half2=2, "!"=3 (exact char index in "hi😀!")
+        self.assertEqual([off for _, _, off in records], [0, 0, 2, 2, 3])
+
 
 if __name__ == "__main__":
     unittest.main()

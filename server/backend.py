@@ -340,7 +340,9 @@ class CallbackStreamer:
     def _send(self, text, tag=False, *, stopped=False):
         if not text:
             if stopped and self.on_emit_logprobs is not None:
-                self._drain_logprobs(self._emitted_len, stopped=True)
+                released = self._drain_logprobs(self._emitted_len, stopped=True)
+                if released:
+                    self.on_emit_logprobs("", released, 0)
             return
         self.emitted.append(text)
         raw_len = len(text)
@@ -359,7 +361,7 @@ class CallbackStreamer:
             self._emitted_len += raw_len
             released = self._drain_logprobs(self._emitted_len, stopped=stopped)
             if text or released:
-                self.on_emit_logprobs(text, released)
+                self.on_emit_logprobs(text, released, raw_len if tag else 0)
         elif text:
             self.callback(text)
 
@@ -368,7 +370,7 @@ class CallbackStreamer:
         text, self.unmarked = self.unmarked, ""
         if self.on_emit_logprobs is not None:
             if text:
-                self.on_emit_logprobs(text, [])
+                self.on_emit_logprobs(text, [], 0)
         elif text:
             self.callback(text)
 
@@ -426,7 +428,9 @@ class CallbackStreamer:
             self.stop_sequence, back = found
             self._send_pending(self.pending_length - back, stop=True)
             if self.on_emit_logprobs is not None:
-                self._drain_logprobs(self._emitted_len, stopped=True)
+                released = self._drain_logprobs(self._emitted_len, stopped=True)
+                if released:
+                    self.on_emit_logprobs("", released, 0)
             self.pending.clear()
             self.pending_length = 0
             self._flush()
@@ -520,7 +524,7 @@ class CallbackStreamer:
             self._flush()
             if self.on_emit_logprobs is not None and self._pending_logprobs:
                 released = self._drain_logprobs(self._emitted_len, flush_all=True)
-                self.on_emit_logprobs("", released)
+                self.on_emit_logprobs("", released, 0)
 
     def _decode(self, token_ids):
         """The text of token_ids, each visible tag as its text between the
@@ -1473,8 +1477,8 @@ class NativeBackend:
         def emit(text):
             job.events.put(("text", text))
 
-        def emit_logprobs(text, records):
-            job.events.put(("text_logprobs", (text, records)))
+        def emit_logprobs(text, records, tag_len=0):
+            job.events.put(("text_logprobs", (text, records, tag_len)))
 
         streamer_args = (
             self.tokenizer,
