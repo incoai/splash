@@ -42,8 +42,10 @@ class SamplingDefaults:
     top_k: int
 
 
-# What Qwen publishes with its models (generation_config.json): temperature
-# 1.0, top_p 0.95, top_k 20.
+# What Qwen publishes with every model of its families here but
+# Qwen3.5-122B-A10B (generation_config.json): temperature 1.0, top_p 0.95,
+# top_k 20. Each family's values hold with thinking or without, as vLLM's
+# and SGLang's do (docs/api.md, Sampling).
 QWEN_SAMPLING = SamplingDefaults(temperature=1.0, top_p=0.95, top_k=20)
 # What Qwen3.5-122B-A10B's generation_config.json gives, and Ornith-1.5-122B's
 # the same: Qwen's with temperature 0.6.
@@ -54,6 +56,59 @@ FLINT_SAMPLING = SamplingDefaults(temperature=1.0, top_p=0.95, top_k=20)
 # What Inkling 2's GGUF release states (general.sampling.temp, top_p, top_k):
 # temperature 1.0 over every token.
 INKLING2_SAMPLING = SamplingDefaults(temperature=1.0, top_p=1.0, top_k=0)
+
+
+@dataclass(frozen=True)
+class TokenizerRelease:
+    """A release whose transformers tokenizer, whole in its tokenizer-compat/,
+    serves the checkpoints made of it that keep only its tiktoken tokenizer
+    (tiktoken.model and its remote code, which Splash does not run): one
+    whose tiktoken tokenizer files are the release's, byte for byte
+    (upstream.borrowed_tokenizer)."""
+
+    # The release's repository, and the commit whose tokenizer-compat/ files
+    # an installation links.
+    repo: str
+    revision: str
+    # The files of the release's tiktoken tokenizer at that commit, each with
+    # its SHA-256: the vocabulary, the configuration that adds its tokens and
+    # splits text before it, and the remote code that tokenizes and renders
+    # a chat with them. A checkpoint that holds the same bytes has the
+    # release's tokenizer, whose transformers form tokenizer-compat/ is; one
+    # that changes any of them may not.
+    files: tuple[tuple[str, str], ...]
+
+    def identity(self):
+        """The source an assembly's record names it by."""
+        return {"repo": self.repo, "revision": self.revision}
+
+
+# Qwen4-35B-A3B's release, whose tokenizer-compat/ its MLX conversions may
+# leave out (dsif2012/Qwen4-35B-A3B-Uncensored-oQ4e-mtp and
+# mlx-community/Qwen4-35B-A3B-oQ4e-mtp, whose four files are these, read
+# 12-10). Its tokenizer files have not changed since 419177ea (12-03).
+QWEN4_TOKENIZER = TokenizerRelease(
+    "Qwen/Qwen4-35B-A3B",
+    "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+    (
+        (
+            "tiktoken.model",
+            "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
+        ),
+        (
+            "tokenizer_config.json",
+            "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15",
+        ),
+        (
+            "tokenization_qwen4.py",
+            "ce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18",
+        ),
+        (
+            "encoding_qwen4.py",
+            "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7",
+        ),
+    ),
+)
 
 
 @dataclass(frozen=True)
@@ -98,6 +153,10 @@ class ModelFamily:
     # draft moves an installation of one to draft_repo, as from any other
     # draft.
     former_drafts: tuple[str, ...] = ()
+    # The release whose tokenizer serves an MLX target that keeps only its
+    # tiktoken tokenizer (TokenizerRelease); None where a target must hold a
+    # tokenizer.json.
+    tokenizer_release: TokenizerRelease | None = None
 
 
 FAMILIES = (
@@ -130,6 +189,7 @@ FAMILIES = (
         QWEN_SAMPLING,
         loops=True,
         former_drafts=("RadixArk/Qwen4-35B-A3B-Dflash2",),
+        tokenizer_release=QWEN4_TOKENIZER,
     ),
     # It has no vision tower.
     ModelFamily("Flint", "incoai/Flint-DFlash2", FLINT, FLINT_SAMPLING, vision=False),

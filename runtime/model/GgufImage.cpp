@@ -3,6 +3,7 @@
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/QuantFormat.h"
 #include "model/GgufImageLayout.hpp"
+#include "model/SafetensorsCheckpoint.hpp"
 #include "model/StateLayout.hpp"
 #include "model/WeightLayout.hpp"
 
@@ -147,6 +148,16 @@ public:
     entry->second += layered;
   }
   [[nodiscard]] bool empty() const noexcept { return faults_.empty(); }
+  // Whether a projection, routed experts or head it holds is F32, as a
+  // whole-F32 GGUF's are, which its refusal tells apart (refusal).
+  bool float32Planes = false;
+  // The refusal of a plan of these faults.
+  [[nodiscard]] std::string refusal() const {
+    return "GGUF tensors this build cannot load: " + text() +
+           (float32Planes ? "; projections, experts and heads load quantized or as BF16 or F16, not F32: take the "
+                            "repository's BF16 variant"
+                          : "");
+  }
   [[nodiscard]] std::string text() const {
     std::string result;
     for (const auto &entry : faults_) {
@@ -523,6 +534,7 @@ private:
     const GgufTensor *tensor = file_.find(name);
     if (tensor) problems_.read(*tensor);
     if (tensor && accepted(tensor->type)) return tensor;
+    if (tensor && accepted == quantizedType && floatType(tensor->type)) problems_.float32Planes = true;
     reject(name, tensor);
     return nullptr;
   }
@@ -894,7 +906,7 @@ std::vector<Image> targetImages(const GgufFile &file, const QwenTargetDimensions
   const GgufMetadata &metadata = file.metadata();
   problems.addUnread(file, layerImages,
                      metadata.unsignedValue(metadata.architecture() + ".nextn_predict_layers").value_or(0));
-  if (!problems.empty()) throw GgufError("GGUF tensors this build cannot load: " + problems.text());
+  if (!problems.empty()) throw GgufError(problems.refusal());
   return images;
 }
 
@@ -1006,8 +1018,20 @@ std::string imageFormats(const Image &image) {
                     std::to_string(r.columns));
   };
   for (const Repack &r : image.repacks) repack(r);
-  if (image.experts)
-    for (const Repack &r : image.experts->projections) repack(r);
+  const auto trellis = [&](const OqhSection &part) {
+    const OqhProjection &source = *part.source;
+    lines.push_back(part.name + " oqh3/" + std::to_string(source.code) + " " + std::to_string(part.first) +
+                    "+" + std::to_string(part.rows) + "x" + std::to_string(source.columns) + "x" +
+                    std::to_string(source.experts) + " rot=" + std::to_string(source.rotIn) + "/" +
+                    std::to_string(source.rotOut));
+  };
+  for (const OqhSection &part : image.trellis) trellis(part);
+  if (image.experts) {
+    if (image.experts->trellis.front().source)
+      for (const auto &part : image.experts->trellis) trellis(part);
+    else
+      for (const Repack &r : image.experts->projections) repack(r);
+  }
   for (const Copy &copy : image.copies) {
     const std::string written = copy.conversion == Conversion::None              ? typeName(copy.source.type)
                                 : copy.conversion == Conversion::NarrowToBfloat16 ? std::string("bf16")
@@ -1063,10 +1087,10 @@ bool mxfp8Block(std::span<const float, 32> values, std::span<uint8_t, 33> block)
 
 uint64_t convertedBytes(const TensorRows &source, Conversion conversion, uint64_t sourceBytes) {
   switch (conversion) {
-  case Conversion::NarrowToBfloat16: return sourceBytes / 2;
+  case Conversion::NarrowToBfloat16: return source.type == ggml::kF16 ? sourceBytes : sourceBytes / 2;
   case Conversion::WidenToFloat32: return sourceBytes * 2;
   case Conversion::CenteredNorm: case Conversion::TransposeToFloat32: case Conversion::Decay:
-    return source.type == ggml::kBF16 ? sourceBytes * 2 : sourceBytes;
+    return source.type == ggml::kBF16 || source.type == ggml::kF16 ? sourceBytes * 2 : sourceBytes;
   case Conversion::DequantizeToFloat32: {
     const uint64_t columns = decodedColumns(source);
     if (sourceBytes % source.rowBytes) throw GgufError("decoded bytes are not whole rows: " + source.name);
@@ -1157,6 +1181,30 @@ Repack ImageBuilder::planes(uint32_t format, uint64_t rows, uint64_t columns, co
 }
 
 void ImageBuilder::repack(Repack repack) { image_.repacks.push_back(std::move(repack)); }
+
+void ImageBuilder::trellis(const std::string &name, const OqhProjection &source, uint32_t first, uint32_t rows,
+                           bool routed) {
+  if (!rows || first > source.rows || rows > source.rows - first || source.experts > UINT32_MAX / rows)
+    throw GgufError("invalid oQh projection slice: " + name);
+  const auto d = oqhDescriptor(source.code, rows * source.experts, source.columns, source.experts, source.rotIn,
+                               source.rotOut);
+  if (!d || first % source.rotOut)
+    throw GgufError("oQh projection must contain whole rotation blocks: " + name);
+  const auto bytes = d->encode();
+  if (routed && streamExperts_) {
+    if (!image_.experts) image_.experts.emplace();
+    auto &parts = image_.experts->trellis;
+    if (expertProjections_ == parts.size())
+      throw GgufError("a layer has more than three routed expert tensors: " + image_.name);
+    for (const uint64_t size : {uint64_t{bytes.size()}, d->plane0Bytes, d->plane1Bytes, d->metaTotalBytes})
+      residentCursor_ = alignWeightOffset(residentCursor_) + size;
+    parts[expertProjections_++] = {name, &source, first, rows, *d, 0, 0, 0};
+    return;
+  }
+  image_.fills.push_back({section(bytes.size()), {bytes.begin(), bytes.end()}});
+  image_.trellis.push_back({name, &source, first, rows, *d,
+                            section(d->plane0Bytes), section(d->plane1Bytes), section(d->metaTotalBytes)});
+}
 
 Repack ImageBuilder::expertPlanes(uint32_t format, uint64_t rows, uint64_t columns, const std::string &name) {
   if (!streamExperts_) return planes(format, rows, columns, name);
@@ -1335,6 +1383,7 @@ StreamedRows tableRows(const GgufFile &file, const std::string &name, uint64_t c
   rows.rows = tensor.rows();
   rows.rowBytes = static_cast<uint32_t>(rowBytes);
   rows.format = format;
+  rows.columns = columns;
   return rows;
 }
 

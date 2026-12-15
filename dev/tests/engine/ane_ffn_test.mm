@@ -458,6 +458,17 @@ void takes(const Model &mlx, const Model &gguf) {
   if (!AneFfn::unsupported(uneven)) fail("the split takes a hidden size of 4608, which ane_ffn_rotate does not");
   if (!AneFfn::unsupported(mixed)) fail("the split takes layers of two shapes");
   if (AneFfn::units(mlx.layers) != kIntermediate / 512) fail("the split moves other units than 512 channels");
+  // A partial update and a uniform adapter both need the full GPU FFN.
+  for (unsigned mask = 1; mask < 8; ++mask) {
+    Projection g = gate, u = gate, d = down;
+    if (mask & 1) g.lora.rank = 32;
+    if (mask & 2) u.lora.rank = 32;
+    if (mask & 4) d.lora.rank = 32;
+    const SwiGluProjections updated{&g, &u, &d};
+    const std::array layers{mask == 7 ? updated : narrow[0], updated};
+    test::rejects([&] { static_cast<void>(AneFfn::plannedBytes(layers, {1, 1})); }, "FFN LoRA updates",
+                  "the split planned an FFN with LoRA updates");
+  }
   // Units that leave the GPU or the ANE no channels.
   for (const uint32_t aneUnits : {0u, AneFfn::units(mlx.layers)})
     test::rejects([&] { static_cast<void>(AneFfn::plannedBytes(mlx.layers, {aneUnits, aneUnits})); }, "no channels",

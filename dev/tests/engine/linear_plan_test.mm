@@ -4,6 +4,7 @@
 #include "ops/GDN.hpp"
 #include "ops/LaneRows.hpp"
 #include "ops/Linear.hpp"
+#include "ops/Lora.hpp"
 #include "ops/Normalization.hpp"
 #include "ops/PagedAttention.hpp"
 #include "metal/abi/ExecutionGeometry.h"
@@ -88,8 +89,10 @@ Projection blockProjection(uint32_t n, uint32_t k, uint32_t segments, uint32_t f
 
 // fp32 destinations (the logits): the plan of a projection with an fp32
 // destination keeps the configuration, input table and scratch of its bf16
-// plan on every family and core count, and only plain plans on the decode
-// tiles take one. ggufProjectionMatrix checks the fp32 kernel it encodes.
+// plan on every family and core count, and only plain plans take one, a
+// prefill chunk's too (the fp32 sums a kernel after the plan adds a LoRA
+// update to, LinearPlan::sums). ggufProjectionMatrix checks the fp32 kernel it
+// encodes.
 void floatOutputPlans() {
   const auto fp32 = [](Projection p) {
     p.destination = FloatOutput::Float32;
@@ -111,17 +114,21 @@ void floatOutputPlans() {
           }
         }
     }
-  std::vector<LinearWorkload> others{{{5120, 2048}, 8, LinearEpilogue::Residual},
-                                     {{5120, 2048}, 8, LinearEpilogue::GateUp},
-                                     {{5120, 2048}, 8, LinearEpilogue::UpWithGate}};
-  for (const auto epilogue : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::UpWithGate})
-    others.push_back({{5120, 2048}, 2048, epilogue});
   const Linear linear = gpu(10, 20);
   const Projection p = blockProjection(5120, 2048, 1);
+  const LinearWorkload chunk{{5120, 2048}, 2048, LinearEpilogue::None};
+  const LinearPlan chunkHead = linear.plan(chunk, fp32(p));
+  if (chunkHead.configuration() != linear.plan(chunk, p).configuration() ||
+      chunkHead.destination() != FloatOutput::Float32)
+    broke("a chunk's fp32 plan differs from its bf16 plan", 10, 20, chunk);
+  const std::initializer_list<LinearWorkload> others{
+      {{5120, 2048}, 8, LinearEpilogue::Residual},      {{5120, 2048}, 8, LinearEpilogue::GateUp},
+      {{5120, 2048}, 8, LinearEpilogue::UpWithGate},    {{5120, 2048}, 2048, LinearEpilogue::Residual},
+      {{5120, 2048}, 2048, LinearEpilogue::UpWithGate}};
   for (const LinearWorkload &w : others) {
     (void)linear.plan(w, p);
-    rejects([&] { (void)linear.plan(w, fp32(p)); }, "an fp32 destination takes a plain projection on the decode tiles",
-            "an fp32 plan of other than a plain projection on the decode tiles was accepted");
+    rejects([&] { (void)linear.plan(w, fp32(p)); }, "an fp32 destination takes a plain projection",
+            "an fp32 plan of other than a plain projection was accepted");
   }
 }
 
@@ -239,6 +246,55 @@ void chunkRowPlans() {
             }
       rejects([&] { (void)linear.plan(q4k, 9, LinearEpilogue::None, nullptr, 8); },
               "a plan of a chunk's rows takes rows of its chunk", "a plan of more rows than its chunk was accepted");
+    }
+}
+
+// A projection's LoRA update in its shape and scratch (ProjectionLora): without one its shape holds no update and its
+// scratch none of LoRA's, at a bf16 destination and at an fp32 one (the vocabulary head); with one its rows t take
+// loraDown, and a bf16 destination's sums loraRows, which an fp32 destination's in-place update takes none of.
+void loraShapes() {
+  const Linear linear = gpu(10, 20);
+  for (const FloatOutput destination : {FloatOutput::BFloat16, FloatOutput::Float32}) {
+    Projection p = blockProjection(248320, 2048, 1);
+    p.destination = destination;
+    const ProjectionShape plain = p.shape();
+    if (plain.loraValues || plain.float32Output != (destination == FloatOutput::Float32))
+      throw std::runtime_error("a projection without a LoRA update has a shape of one, or not its destination");
+    for (const uint32_t rows : {1U, 16U, 512U}) {
+      const LinearScratchSize size = linear.scratchSize(plain, rows);
+      if (size.loraDown || size.loraRows) throw std::runtime_error("a projection without an update holds LoRA scratch");
+    }
+    p.lora.rank = 32;
+    p.lora.slots = 1;
+    const ProjectionShape updated = p.shape();
+    if (updated.loraValues != 32 || updated.float32Output != (destination == FloatOutput::Float32))
+      throw std::runtime_error("a LoRA update's shape does not hold its rows t and its destination");
+    // Gate and up run in turn and reuse t, on a decode tile and on a whole prefill tile.
+    for (const uint32_t rows : {16U, GGUF_PREFILL_ROWS}) {
+      const LinearScratchSize size = linear.scratchSize(updated, rows);
+      const uint64_t sums = destination == FloatOutput::Float32 ? 0 : uint64_t{rows} * p.outputSize * sizeof(float);
+      require(size.loraDown == lora::rowsBytes(rows, updated.loraValues) && size.loraRows == sums,
+              "a LoRA update needs one set of rows t and only a bf16 destination needs scratch for its sums");
+    }
+  }
+}
+
+// The correction applies the epilogue after adding B t. The base plan must keep its tile and rows, and write
+// plain fp32 sums for both decode and prefill.
+void loraSums() {
+  const Projection one = blockProjection(2048, 2048, 1);
+  for (const uint32_t family : {9U, 10U, 11U})
+    for (const StepKind step : {StepKind::Decode, StepKind::Prefill}) {
+      const Linear linear = gpu(family, 16, step);
+      for (const uint32_t rows : {1U, 8U, 24U, 32U, 33U, 64U, 65U, 128U, 200U, 2048U}) {
+        if (step == StepKind::Decode && rows > kMaximumStagedRows) continue;
+        for (const auto epilogue : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::UpWithGate}) {
+          const LinearPlan plan = linear.plan(one, rows, epilogue), sums = plan.sums();
+          if (sums.configuration() != plan.configuration() || sums.destination() != FloatOutput::Float32 ||
+              sums.workload() != LinearWorkload{plan.workload().matrix, rows, LinearEpilogue::None})
+            broke("a LoRA plan changed its tile or kept its epilogue for the sums", family, 16, plan.workload());
+        }
+      }
     }
 }
 
@@ -1732,6 +1788,8 @@ int main(int argc, char **argv) {
     chunkRowPlans();
     sideBySidePlans();
     prefillInt8Rule();
+    loraShapes();
+    loraSums();
     if (std::string_view(argv[1]) == "--cpu") {
       std::cout << "Linear CPU plans: PASS\n";
       return 0;

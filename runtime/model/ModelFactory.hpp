@@ -50,13 +50,13 @@ using TargetWeights =
 // says (gguf::float16Planes, --weights). A streamed table no larger than
 // streamedTableWarmBytes, the room the file cache has for it, is read once
 // into the file cache in the background (SparseRowStoreOptions::warmBytes).
-// With tableFileCache, a streamed MLX table reads its scales and biases
-// through the file cache while the host has room for them
-// (SparseRowStoreOptions::fileCache, --ple-file-cache).
+// A streamed table reads its rows as tableFileCache asks of its format on
+// this Mac (tableFileCacheOf, SparseRowStoreOptions::fileCache,
+// --ple-file-cache).
 struct ModelLoadOptions final {
   uint64_t streamedTableBytes = 0;
   uint64_t streamedTableWarmBytes = 0;
-  bool tableFileCache = false;
+  TableFileCache tableFileCache = TableFileCache::Auto;
   uint64_t expertMemoryBytes = 0;
   uint64_t expertFloorBytes = 0;
   double expertFloorShare = kExpertFloorShare;
