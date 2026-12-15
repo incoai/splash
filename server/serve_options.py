@@ -1149,14 +1149,13 @@ SERVE_OPTIONS = (
         "requests",
         dict(
             choices=("auto", "bf16"),
-            help="auto rounds activations to 8 bits where the GPU multiplies "
-            "them twice as fast (M5 and later) and leaves the others bf16: "
-            "long prompts through MLX 4- and 5-bit weights (about a quarter "
-            "less time to the first token) and Q8_0 ones, rotated PQ2_0 decode "
-            "and attention over the INT8 KV cache; bf16 keeps every activation "
-            "bf16, for evaluations and bf16 parity (default: the model's: bf16 "
-            "for Inkling-2 and Qwen4-35B-A3B, and auto for "
-            "every other model)",
+            help="on M5 and later, auto can use int8 for prefill chunks over 64 "
+            "rows with Q8_0 projections or MLX affine projections of 4, 5 or 8 "
+            "bits in groups of 64. The routed-expert int8 prefill path takes "
+            "4- or 5-bit affine weights in groups of 64. Auto also enables int8 "
+            "paths for rotated PQ2_0 decode and attention over the INT8 KV cache. "
+            "Use bf16 for bf16 parity. Inkling-2 and Qwen4-35B-A3B default to "
+            "bf16 and other models default to auto",
         ),
         engine=EngineArgument("--activations"),
     ),
