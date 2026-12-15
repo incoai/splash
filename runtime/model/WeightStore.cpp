@@ -155,10 +155,23 @@ ops::QuantizedSegment readFloatRows(WeightFile &file, const GgufTensorDescriptor
                                std::to_string(d.inputSize) + " values: " + std::string(label));
     return ops::QuantizedSegment::rows(format, d.outputSize, d.inputSize, readRows(file, d, rowBytes, label));
 }
+
+ops::QuantizedSegment readTrellis(WeightFile &file, const GgufTensorDescriptor &d, uint32_t experts,
+                                  std::string_view label) {
+    const auto expected = oqhDescriptor(d.p0, d.outputSize, d.inputSize, experts, d.metaBytes, d.metaGroups);
+    if (!expected || expected->encode() != d.encode())
+        throw WeightStoreError("inconsistent oQh descriptor: " + std::string(label));
+    auto words = file.section(d.plane0Bytes, std::string(label) + "-words");
+    auto signs = file.section(d.plane1Bytes, std::string(label) + "-signs");
+    auto scales = file.section(d.metaTotalBytes, std::string(label) + "-scales");
+    return ops::QuantizedSegment::trellis(d.p0, d.metaBytes, d.metaGroups, d.outputSize, d.inputSize,
+                                          std::move(words), std::move(signs), std::move(scales));
+}
 } // namespace
 
-ops::QuantizedSegment readQuantizedSegment(WeightFile &file, std::string_view label) {
+ops::QuantizedSegment readQuantizedSegment(WeightFile &file, std::string_view label, uint32_t experts) {
     const GgufTensorDescriptor d = readGgufDescriptor(file, label);
+    if (d.type == kOqhImageType) return readTrellis(file, d, experts, label);
     // F32 or BF16 values as stored, which no meta unit describes (a GGUF's F32
     // alpha/beta, its QSA indexer); a repacked BF16 tensor has planes.
     if (d.type == ggml::kF32 || (d.type == ggml::kBF16 && !d.metaGroups)) return readFloatRows(file, d, label);
@@ -184,6 +197,7 @@ ops::QuantizedSegment readQuantizedSegment(WeightFile &file, std::string_view la
 
 ops::QuantizedSegment readFloatSegment(WeightFile &file, std::string_view label) {
     const GgufTensorDescriptor d = readGgufDescriptor(file, label);
+    if (d.type == kOqhImageType) return readTrellis(file, d, 1, label);
     return readFloatRows(file, d, label);
 }
 

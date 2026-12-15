@@ -1417,8 +1417,10 @@ void warmupCovers(const std::string &name, const ExecutionPlans &plans, std::vec
 // MoE target's plan (MoeConfig) and whether it is narrow (MoePlan::narrow),
 // and a target's message gates' group of rows (MessageGate::groupRows),
 // block residual mixes' launch (BlockResidualMix::rowKernels), relative
-// attention's tile (RelativeAttention::decodeTileRows) and hyper-connection
-// mix norms' kernel (ExecutionPlans::hyperNormGroupRows), each width's classes;
+// attention's tile (RelativeAttention::decodeTileRows), hyper-connection mix
+// norms' kernel (ExecutionPlans::hyperNormGroupRows) and, of the family whose
+// checkpoints may be oQh, an oQh projection's kernel rows (trellisKernelRows),
+// each width's classes;
 // and a MoE target's classes, its tables the most points, fit the startup
 // runway its start measures them on. Adds each class that holds a change,
 // and each start whose runway does not hold them, to `misses`.
@@ -1511,6 +1513,10 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
         if (family.blockResidualMixes()) check("block residual mixes" + at, classes, mixLaunch);
         if (family.hyperConnected()) check("hyper norms" + at, classes, normGroup);
         if (attends) attentionTilesHold(at, classes, lanes);
+        // The family whose checkpoints may be oQh: a class holds one kernel of
+        // an oQh projection, which its tile's rows name.
+        if (f == "Qwen4-35B-A3B")
+          check("trellis kernels" + at, classes, [](uint32_t rows) { return trellisKernelRows(rows); });
       }
       // A start of any lanes measures its lane counts' steps of these
       // classes on the least startup runway its extents give it, from page 5

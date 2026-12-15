@@ -129,11 +129,47 @@ public:
     image_.copy(rows(name, tensor, floatType(tensor), 1, tensor.bytes), Conversion::Decay);
   }
 
+  // A checkpoint may fuse rows, but never rotation blocks. Slice on the
+  // original matrix shape before stacking experts. Its words remain packed.
+  bool trellis(const Source &module, uint64_t rows, uint64_t columns, uint64_t routedExperts = 0) {
+    const OqhProjection *source = checkpoint_.oqh(module.module);
+    if (!source) return false;
+    if (source->experts != (routedExperts ? routedExperts : 1) || source->columns != columns ||
+        source->rows != (module.moduleRows ? module.moduleRows : rows) ||
+        module.first > source->rows || rows > source->rows - module.first)
+      throw WeightStoreError("oQh projection does not match model geometry: " + module.module);
+    image_.trellis(module.module, *source, static_cast<uint32_t>(module.first), static_cast<uint32_t>(rows),
+                   routedExperts != 0);
+    return true;
+  }
+
+  // The kernels of a fused projection take trellis tiles or ordinary
+  // planes. A small F32 segment can follow either (GDN alpha and beta).
+  bool trellisGroup(const std::string &prefix, std::initializer_list<const char *> modules) const {
+    const bool selected = checkpoint_.oqh(prefix + *modules.begin()) != nullptr;
+    for (const char *module : modules)
+      if ((checkpoint_.oqh(prefix + module) != nullptr) != selected)
+        throw WeightStoreError("incomplete oQh projection group: " + prefix + module);
+    return selected;
+  }
+
+  // Routed and shared experts use the same pass. A trellis block has both
+  // gate/up stacks and both down projections. The router,
+  // shared scalar gate and scales still use their ordinary sections.
+  bool trellisExperts(const std::string &mlp) const {
+    const bool selected = trellisGroup(mlp, {"switch_mlp.gate_up_proj", "switch_mlp.down_proj",
+                                             "shared_expert.gate_up_proj", "shared_expert.down_proj"});
+    if (selected && geometry_.sharedExpertSlices != 1)
+      throw WeightStoreError("oQh v2 requires one shared expert: " + mlp);
+    return selected;
+  }
+
   // A quantized [rows, windows * columns] tensor, its planes: of windows
   // column windows of `columns` inputs, window w's rows after window w - 1's
   // (gguf::TensorRows::windows; a shared expert's down projection as slices
   // of the routed experts' width, ops::MoeShape::sharedSlices).
   void projection(const Source &module, uint64_t rows, uint64_t columns, uint32_t windows = 1) {
+    if (windows == 1 && trellis(module, rows, columns)) return;
     const TensorRows source =
         sliced(projectionRows(module.module, module.moduleRows ? module.moduleRows : rows, windows * columns, 1, columns),
                module, rows);
@@ -164,6 +200,10 @@ public:
     const std::string stacked = mlp + "switch_mlp." + projection;
     const bool down = projection == "down_proj";
     const std::string fused = mlp + (down ? "experts.down_proj" : "experts.gate_up_proj");
+    if (trellis(down ? Source(stacked)
+                     : Source(mlp + "switch_mlp.gate_up_proj", projection == "up_proj" ? rows : 0, 2 * rows),
+                 rows, columns, count))
+      return;
     std::vector<TensorRows> sources;
     std::string name = stacked;
     if (checkpoint_.find(stacked + ".weight")) {
@@ -243,15 +283,18 @@ public:
 
   // beta (value heads rows) | alpha (value heads rows): one tensor of their
   // shared format padded with zero rows to whole plane tiles, or else one F32
-  // tensor.
-  void alphaBeta(const std::string &beta, const std::string &alpha) {
+  // tensor. Beside trellis QKV and Z, always use the float segment path
+  // for these few rows, even when both affine modules have the same format.
+  void alphaBeta(const std::string &beta, const std::string &alpha, bool trellis) {
     const uint32_t heads = geometry_.gdnValueHeads, hidden = geometry_.hiddenSize;
-    const std::optional<TensorRows> b = quantized(beta, heads, hidden), a = quantized(alpha, heads, hidden);
-    if (b && a && b->type == a->type) {
-      Repack repack = image_.planes(gguf_format_of(b->type), gguf::tiledRows(2ull * heads), hidden, alpha);
-      repack.sources = {*b, *a};
-      image_.repack(std::move(repack));
-      return;
+    if (!trellis) {
+      const std::optional<TensorRows> b = quantized(beta, heads, hidden), a = quantized(alpha, heads, hidden);
+      if (b && a && b->type == a->type) {
+        Repack repack = image_.planes(gguf_format_of(b->type), gguf::tiledRows(2ull * heads), hidden, alpha);
+        repack.sources = {*b, *a};
+        image_.repack(std::move(repack));
+        return;
+      }
     }
     const uint64_t rowBytes = uint64_t{hidden} * sizeof(float);
     image_.descriptor(ggml::kF32, 2ull * heads, hidden, {}, {2 * heads * rowBytes, 0, 0}, beta);
@@ -268,6 +311,7 @@ public:
   // queries and key, whose rows one module index_qk_proj holds (quantized in
   // MLX's conversions, bf16 in transformers' checkpoints).
   void floatSegment(const std::string &module, uint64_t allRows, uint64_t first, uint64_t rows, uint64_t columns) {
+    if (trellis(Source(module, first, allRows), rows, columns)) return;
     if (std::optional<TensorRows> source = quantized(module, allRows, columns)) {
       source->first = first;
       source->rows = rows;
@@ -1069,6 +1113,7 @@ private:
 template <class Walk> void mixer(Walk &b, const QwenTargetDimensions &g, const std::string &prefix, bool full) {
   if (full) {
     const std::string attention = prefix + "self_attn.";
+    b.trellisGroup(attention, {"q_proj", "k_proj", "v_proj"});
     const uint64_t kvRows = uint64_t{g.attentionKvHeads} * g.attentionHeadDimension;
     b.projection(attention + "q_proj", (g.attentionGate ? 2ull : 1ull) * g.attentionWidth, g.hiddenSize);
     b.projection(attention + "k_proj", kvRows, g.hiddenSize);
@@ -1078,9 +1123,10 @@ template <class Walk> void mixer(Walk &b, const QwenTargetDimensions &g, const s
     b.projection(attention + "o_proj", g.hiddenSize, g.attentionWidth);
   } else {
     const std::string gdn = prefix + "linear_attn.";
+    const bool trellis = b.trellisGroup(gdn, {"in_proj_qkv", "in_proj_z"});
     b.projection(gdn + "in_proj_qkv", g.convolutionDimension, g.hiddenSize);
     b.projection(gdn + "in_proj_z", g.attentionWidth, g.hiddenSize);
-    b.alphaBeta(gdn + "in_proj_b", gdn + "in_proj_a");
+    b.alphaBeta(gdn + "in_proj_b", gdn + "in_proj_a", trellis);
     b.convolution(gdn + "conv1d");
     b.decay(gdn + "A_log");
     b.timeBias(gdn + "dt_bias");
@@ -1098,13 +1144,20 @@ template <class Walk> void ffn(Walk &b, const QwenTargetDimensions &g, const std
   const std::string mlp = prefix + "mlp.";
   if (g.isMoeLayer(index)) {
     const uint64_t width = g.expertIntermediateSize, shared = uint64_t{g.sharedExpertSlices} * width;
+    const bool trellis = b.trellisExperts(mlp);
     b.floatSegment(mlp + "gate", g.experts, 0, g.experts, g.hiddenSize);
     b.experts(mlp, "gate_proj", width, g.hiddenSize);
     b.experts(mlp, "up_proj", width, g.hiddenSize);
     b.experts(mlp, "down_proj", g.hiddenSize, width);
     b.expertScales(mlp);
-    b.projection(mlp + "shared_expert.gate_proj", shared, g.hiddenSize);
-    b.projection(mlp + "shared_expert.up_proj", shared, g.hiddenSize);
+    if (trellis) {
+      const std::string fused = mlp + "shared_expert.gate_up_proj";
+      b.projection({fused, 0, 2 * shared}, shared, g.hiddenSize);
+      b.projection({fused, shared, 2 * shared}, shared, g.hiddenSize);
+    } else {
+      b.projection(mlp + "shared_expert.gate_proj", shared, g.hiddenSize);
+      b.projection(mlp + "shared_expert.up_proj", shared, g.hiddenSize);
+    }
     b.projection(mlp + "shared_expert.down_proj", g.hiddenSize, width, g.sharedExpertSlices);
     if (g.sharedExpertGate) b.floatTensor(mlp + "shared_expert_gate", 1, g.hiddenSize);
   } else {

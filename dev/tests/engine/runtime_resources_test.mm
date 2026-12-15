@@ -1590,6 +1590,7 @@ void testActivationsKeepCachesApart(const char *metallibPath) {
   config.cacheDisk = {.bytes = kGiB};
   config.persistentCache = true;
   config.cacheRoot = caches.path() / "prefix-cache";
+  config.diskVolume = reading(localVolume(500 * kGiB));
   const auto start = [&](ops::Int8Activations activations) {
     config.int8Activations = activations;
     std::unique_ptr<RuntimeResources> resources;

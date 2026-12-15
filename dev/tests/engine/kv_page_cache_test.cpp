@@ -431,6 +431,59 @@ struct FakeSlot final : engine::KvDiskSlot {
   }
 };
 
+// An active page already holds its prefix. Changes at and below it
+// must survive until its last holder lets go, in either release order.
+void testActivePageRestoresTheLatestReasons() {
+  using Keep = KvCache::Keep;
+  constexpr auto busy = KvCache::keepBit(Keep::Busy), writer = KvCache::keepBit(Keep::Writer),
+                 uncopied = KvCache::keepBit(Keep::Uncopied);
+  for (const bool rootFirst : {false, true}) {
+    test::TestKvStorage storage(3, 100, 1);
+    KvPool pool(storage, 3);
+    CacheRecency recency;
+    KvCache cache(pool, recency);
+    cache.checkReaches(true);
+    const auto acquired = pool.acquirePages(3);
+    require(acquired.granted(), "test pages were not acquired");
+    const auto &pages = acquired.pages;
+    const auto root = cache.insert(0, page(1), pages[0], {}).id;
+    const auto branch = cache.insert(root, page(2), pages[1], {}).id;
+    const auto leaf = cache.insert(branch, page(3), pages[2], {}).id;
+    cache.unholdPage(pages[2]);
+    cache.holdPage(pages[1]);
+    if (rootFirst)
+      cache.unholdPage(pages[0]);
+    cache.setStateMarks(branch, {.needed = true}, true);
+    cache.setStateMarks(leaf, {.keeps = writer, .candidate = true}, true);
+    cache.unholdPage(pages[1]);
+    const auto reach = [&] {
+      cache.checkInvariants();
+      return cache.pageReach(busy | writer | uncopied, {}, {}, leaf);
+    };
+    require(cache.keeps(root) == busy && cache.keeps(branch) == busy && reach().reachable[0] == 1,
+            "an active page propagated temporary state marks or let its prefix go");
+    // Drop the local pin while the branch is active. The child's writer
+    // and the missing copy on the branch still hold the prefix after it.
+    cache.setStateMarks(branch, {}, false);
+    cache.setSlot(leaf, std::make_shared<FakeSlot>());
+    require(reach().written[0] == 1, "a write reached through a held page");
+    cache.unholdPage(pages[1]);
+    if (!rootFirst)
+      cache.unholdPage(pages[0]);
+    require(cache.keeps(root) == writer && !reach().now[0] && reach().written[0] == 1,
+            "a child's writer was lost when its parent became idle");
+    cache.holdPage(pages[0]);
+    cache.setStateMarks(leaf, {.needed = true}, true);
+    cache.unholdPage(pages[0]);
+    require(cache.keeps(root) == uncopied && cache.keeps(branch) == uncopied,
+            "a needed chain was not restored on release");
+    cache.setStateMarks(leaf, {}, false);
+    require(cache.pageReach(busy | writer | uncopied, {}, {}, 0).now[0] == 3,
+            "the retired state left a permanent keep on an idle prefix");
+    cache.checkInvariants();
+  }
+}
+
 // On random trees, as blocks, states, holders, transfers, waiting chains and the resume point change, the counts the
 // cache keeps give what its rule names (pageReach): for a walk's reasons `mask`, a resident block frees now unless
 // one of the reasons sits at it or below it (it or a resident block below is used, has a page a request holds, a
@@ -1177,6 +1230,7 @@ int main() {
     testCandidateOrderThroughChurn();
     testSubtreeThroughChurn();
     testDiskTierTransitions();
+    testActivePageRestoresTheLatestReasons();
     testPageReachFollowsItsRule();
     testDiskOnlyAdoptionAndPoison();
     testMatchableExcludesPoisonedBlocks();
