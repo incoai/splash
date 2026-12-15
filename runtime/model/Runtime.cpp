@@ -376,6 +376,11 @@ struct Runtime::Impl {
     // passes before the last could not read, which fail the command at its
     // last pass (BatchPlan::passes).
     std::vector<uint64_t> unreadableBlocks;
+    // Its images' token units in patches (the tower's spatialMerge), and
+    // whether their rows advance the RoPE counter one each (Gemma 4's 1D
+    // positions) rather than spreading over M-RoPE's axes (ropePosition).
+    uint32_t imageMerge = 2;
+    bool imageRowsAdvance = false;
     uint32_t promptTokens = 0;
     uint32_t maxNewTokens = 0;
     uint32_t generatedTokens = 0;
@@ -1028,16 +1033,18 @@ struct Runtime::Impl {
 
   // Qwen3.5 M-RoPE: text rows advance one counter shared by all three axes;
   // an image's rows spread over (t, h, w) from the counter at the image start
-  // and the counter then advances by max(merged height, merged width).
+  // and the counter then advances by max(merged height, merged width). A
+  // model whose image rows advance it one each (Request::imageRowsAdvance)
+  // reads every row at its logical position.
   static std::array<uint32_t, 3> ropePosition(const Request &entry,
                                               uint64_t logical) {
     int64_t delta = 0;
     for (const ImageState &image : entry.images) {
       const ImageSpan &span = image.span;
-      if (logical < span.offset)
+      if (entry.imageRowsAdvance || logical < span.offset)
         break;
-      const uint32_t mergedHeight = span.gridHeight / 2;
-      const uint32_t mergedWidth = span.gridWidth / 2;
+      const uint32_t mergedHeight = span.gridHeight / entry.imageMerge;
+      const uint32_t mergedWidth = span.gridWidth / entry.imageMerge;
       const uint32_t start =
           static_cast<uint32_t>(static_cast<int64_t>(span.offset) + delta);
       if (logical < span.end()) {
@@ -1054,7 +1061,7 @@ struct Runtime::Impl {
   }
 
   uint64_t embeddingBytes(const ImageSpan &span) const {
-    return uint64_t{span.grid().mergedTokens()} *
+    return uint64_t{span.grid().mergedTokens(model.descriptor.vision.spatialMerge)} *
            geometry.target.hiddenSize * sizeof(uint16_t);
   }
 
@@ -4338,6 +4345,8 @@ StateAdmission Runtime::beginAt(const ModelRequest &request, uint32_t stateLane)
   }
   Impl::Request entry;
   entry.id = request.id;
+  entry.imageMerge = impl_->model.descriptor.vision.spatialMerge;
+  entry.imageRowsAdvance = impl_->model.descriptor.vision.tower == ops::VisionTower::Gemma4;
   entry.promptTokens = static_cast<uint32_t>(request.prompt.size());
   entry.tokens.assign(request.prompt.begin(), request.prompt.end());
   entry.maxNewTokens = request.maxNewTokens;

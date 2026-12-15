@@ -924,6 +924,19 @@ void testPromptAndImageSpanRejections() {
   ProtocolLimits none = inkling;
   none.imagePatchPixels = 0;
   CHECK(test, validateLimits(none).has_value());
+  // A tower that pools 3x3 patches into a token (Gemma 4's) takes a grid of
+  // whole 3x3 units, a token each, which a 2x2 tower refuses, and refuses a
+  // 2x2 grid.
+  ProtocolLimits gemma4;
+  gemma4.imageMerge = 3;
+  const RequestFrame pooled = withSpan([](ImageSpan &span) { span.gridHeight = span.gridWidth = 3; });
+  auto pooledDecoded = decodeClient(peer::serialize(pooled), gemma4);
+  CHECK(test, pooledDecoded && std::get<RequestFrame>(std::move(*pooledDecoded.value)) == pooled);
+  expectRequestIssue(test, pooled, IssueCode::InvalidCount);
+  expectRequestIssue(test, image, IssueCode::InvalidCount, gemma4);
+  ProtocolLimits unmerged = gemma4;
+  unmerged.imageMerge = 0;
+  CHECK(test, validateLimits(unmerged).has_value());
 }
 
 // The sampling parameters are one block after the image span count:

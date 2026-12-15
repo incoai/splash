@@ -15,8 +15,10 @@ namespace splash::ops {
 // (ImageEncoder): Qwen3.5's (ops::Vision), a ViT over 16-pixel patches of two
 // frames whose merger has a LayerNorm of its own; and Inkling 2's
 // (ops::InklingVision), a ViT with a class token and LayerScale over
-// 20-pixel patches of one frame, merged into a projector without biases.
-enum class VisionTower : uint8_t { Qwen, Inkling };
+// 20-pixel patches of one frame, merged into a projector without biases; and
+// Gemma 4's (ops::Gemma4Vision), a ViT of sandwich blocks with a 2D RoPE whose
+// 3x3 windows of 16-pixel patches are pooled into one soft token each.
+enum class VisionTower : uint8_t { Qwen, Inkling, Gemma4 };
 
 // A vision tower's geometry. The defaults are Qwen3.5's 27 blocks;
 // outputHiddenSize, the width of the text model its merger projects into, is
@@ -61,10 +63,31 @@ inline constexpr VisionLayout kInklingVisionLayout{.tower = VisionTower::Inkling
                                                    .patchSize = 20,
                                                    .spatialMerge = 2};
 
+// Gemma 4's tower (google/gemma-4-26B-A4B-it's vision_config): 27 blocks of
+// 1152 over 16-pixel patches whose 768 values the patch embedding reads as
+// they are, a learned position table per axis of 10240 rows
+// (positionGridSide), and pooling of 3x3 windows (spatialMerge) that
+// averages, so the projector reads the tower's width (mergedHiddenSize).
+inline constexpr VisionLayout kGemma4VisionLayout{.tower = VisionTower::Gemma4,
+                                                  .depth = 27,
+                                                  .hiddenSize = 1152,
+                                                  .patchDimension = 768,
+                                                  .paddedPatchDimension = 768,
+                                                  .intermediateSize = 4304,
+                                                  .paddedIntermediateSize = 4352,
+                                                  .mergedHiddenSize = 1152,
+                                                  .heads = 16,
+                                                  .headDimension = 72,
+                                                  .positionGridSide = 10240,
+                                                  .patchSize = 16,
+                                                  .spatialMerge = 3};
+
 // The layout of `tower` whose merger projects into a text model of
 // `outputHiddenSize`.
 [[nodiscard]] constexpr VisionLayout visionLayout(VisionTower tower, uint32_t outputHiddenSize) noexcept {
-  VisionLayout layout = tower == VisionTower::Inkling ? kInklingVisionLayout : VisionLayout{};
+  VisionLayout layout = tower == VisionTower::Inkling  ? kInklingVisionLayout
+                        : tower == VisionTower::Gemma4 ? kGemma4VisionLayout
+                                                       : VisionLayout{};
   layout.outputHiddenSize = outputHiddenSize;
   return layout;
 }
@@ -73,6 +96,9 @@ inline constexpr VisionLayout kInklingVisionLayout{.tower = VisionTower::Inkling
 // (DenseWeights::quantized). Inkling's tower scales its attention's
 // and MLP's outputs per channel before each residual add (LayerScale, its
 // output projections' DenseWeights::scale); Qwen's has no scales.
+// Gemma 4's blocks are RMS-normed (norm1 and norm2's weight alone) with norms
+// of their own: per head on q and k, after the attention and after the MLP,
+// whose gate is gateProjection.
 struct VisionBlock final {
   LayerNormWeights norm1;
   DenseWeights qkv;
@@ -80,6 +106,11 @@ struct VisionBlock final {
   LayerNormWeights norm2;
   DenseWeights upProjection;
   DenseWeights downProjection;
+  metal::MetalBuffer queryNorm{};
+  metal::MetalBuffer keyNorm{};
+  metal::MetalBuffer postAttentionNorm{};
+  DenseWeights gateProjection{};
+  metal::MetalBuffer postFeedForwardNorm{};
 };
 
 // A tower's weights, bf16 but for an Inkling projector's Q8_0 projections.
@@ -87,7 +118,10 @@ struct VisionBlock final {
 // (mergerNorm). Inkling's prepends a class token, its embedding and its
 // position as two rows (classToken), and norms the embeddings before the
 // blocks (inputNorm); its merger projections have zero biases, as its patch
-// embedding has, and its image stores them so.
+// embedding has, and its image stores them so. Gemma 4's holds a position
+// table per axis (positionTable, the two stacked), standardizes its pooled
+// rows (standardBias, standardScale) and projects them with
+// mergerDownProjection alone.
 struct VisionWeights final {
   VisionLayout layout;
   DenseWeights patchEmbedding;
@@ -98,6 +132,8 @@ struct VisionWeights final {
   DenseWeights mergerDownProjection;
   metal::MetalBuffer classToken{};
   LayerNormWeights inputNorm{};
+  metal::MetalBuffer standardBias{};
+  metal::MetalBuffer standardScale{};
 };
 
 // Input geometry shared by the frontend and runtime: RGB pixels in square
@@ -121,15 +157,16 @@ struct ImageGrid final {
   uint32_t contentHeight = 0;
   uint32_t contentWidth = 0;
 
-  [[nodiscard]] bool valid() const noexcept {
-    return height >= 2 && width >= 2 && height % 2 == 0 && width % 2 == 0;
+  // Whole merge units (its tower's spatialMerge) a side.
+  [[nodiscard]] bool valid(uint32_t merge = 2) const noexcept {
+    return merge && height >= merge && width >= merge && height % merge == 0 && width % merge == 0;
   }
   // Exact for any sides, so a grid past a patch limit cannot wrap under it.
   [[nodiscard]] uint64_t patches() const noexcept {
     return uint64_t{height} * width;
   }
-  [[nodiscard]] uint32_t mergedTokens() const noexcept {
-    return (height / 2) * (width / 2);
+  [[nodiscard]] uint32_t mergedTokens(uint32_t merge = 2) const noexcept {
+    return (height / merge) * (width / merge);
   }
   // The bytes of its pixels in patches of `patchPixels` a side.
   [[nodiscard]] uint64_t pixelBytes(uint32_t patchPixels) const noexcept {

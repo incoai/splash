@@ -1438,7 +1438,8 @@ ModelDescriptor makeModelDescriptor(std::string name, TargetLayout target,
   std::visit(
       [&](const auto &layout) {
         result.capabilities = {layout.vocabularySize,
-                               layout.nativeContextTokens, sparseKvShape(layout), vision.patchSize};
+                               layout.nativeContextTokens, sparseKvShape(layout), vision.patchSize,
+                               vision.spatialMerge};
         result.targetKvLayout = layout.kvLayout();
         result.stateLayout = {layout.gdnStateLayout(), draft.stateLayout()};
       },
@@ -1473,7 +1474,7 @@ bool ModelDescriptor::valid() const noexcept {
                capabilities.sparseKv == sparseKvShape(layout) &&
                (!capabilities.sparseKv || capabilities.sparseKv->blockTokens == SPLASH_ATTENTION_BLOCK_TOKENS) &&
                vision.tower == layout.visionTower && vision.outputHiddenSize == layout.hiddenSize &&
-               capabilities.imagePatchPixels == vision.patchSize &&
+               capabilities.imagePatchPixels == vision.patchSize && capabilities.imageMerge == vision.spatialMerge &&
                layout.hiddenSize == draft.hiddenSize &&
                draft.targetLayerCount && draft.targetLayerCount <= ExecutionLimits::maximumDraftTargetLayers &&
                draft.targetLayers[draft.targetLayerCount - 1] < layout.draftReadableLayers() &&
