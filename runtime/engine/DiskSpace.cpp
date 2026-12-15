@@ -1,6 +1,7 @@
 #include "engine/DiskSpace.hpp"
 
 #include "StderrLine.hpp"
+#include "Supervision.hpp"
 
 #include <fcntl.h>
 #include <sys/mount.h>
@@ -99,20 +100,47 @@ DiskSpace::DiskSpace(std::shared_ptr<model::DiskBudget> budget, bool automatic,
       others_(std::make_move_iterator(others.begin()), std::make_move_iterator(others.end())) {
   if (!budget_ || files_.empty() || !readVolume_)
     throw std::invalid_argument("a disk tier's space needs its budget, a file and its volume's reader");
-  measure();
+  // The first measure waits for the volume: the tier takes nothing before.
+  const bool full = budget_->takeFullReport();
+  apply(read(otherPaths()), full);
+}
+
+std::vector<std::filesystem::path> DiskSpace::otherPaths() const {
+  std::vector<std::filesystem::path> paths;
+  for (const CacheDirectory::Idle &cache : others_)
+    paths.push_back(cache.path);
+  return paths;
+}
+
+DiskSpace::Reading DiskSpace::read(const std::vector<std::filesystem::path> &others) const {
+  Reading reading{.volume = readVolume_()};
+  for (const std::shared_ptr<model::SlotFile> &file : files_)
+    reading.ownBytes += file->allocatedBytes();
+  // Another cache someone removed meanwhile, its owner or the user, holds
+  // nothing any more: counted, it would keep the limit low by its bytes.
+  for (const std::filesystem::path &path : others)
+    if (std::error_code error; !std::filesystem::exists(path, error) && !error)
+      reading.gone.push_back(path);
+  return reading;
 }
 
 void DiskSpace::measure() {
-  const bool full = budget_->takeFullReport();
-  volume_ = readVolume_();
-  uint64_t own = 0;
-  for (const std::shared_ptr<model::SlotFile> &file : files_)
-    own += file->allocatedBytes();
-  // Another cache someone removed meanwhile, its owner or the user, holds
-  // nothing any more: counted, it would keep the limit low by its bytes.
-  std::erase_if(others_, [](const CacheDirectory::Idle &cache) {
-    std::error_code error;
-    return !std::filesystem::exists(cache.path, error) && !error;
+  // A write's report of a full volume goes with the read asked for after it.
+  const bool asks = reader_.idle();
+  if (asks) {
+    fullAsked_ = budget_->takeFullReport();
+    reader_.ask([this, others = otherPaths()] { return read(others); });
+  }
+  const supervision::milliseconds wait = asks ? supervision::kDiskMeasureWait : supervision::milliseconds{};
+  if (const std::optional<Reading> reading = reader_.take(wait))
+    apply(*reading, std::exchange(fullAsked_, false));
+}
+
+void DiskSpace::apply(const Reading &reading, bool full) {
+  volume_ = reading.volume;
+  const uint64_t own = reading.ownBytes;
+  std::erase_if(others_, [&](const CacheDirectory::Idle &cache) {
+    return std::ranges::find(reading.gone, cache.path) != reading.gone.end();
   });
   othersBytes_ = 0;
   for (const CacheDirectory::Idle &cache : others_)
