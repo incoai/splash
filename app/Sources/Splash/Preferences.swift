@@ -191,9 +191,8 @@ struct ServeSettings: Equatable {
 
 /// A `splash serve` option the Server screen offers: its flag, its words, its part of the screen,
 /// and how its value is chosen. `all` holds every option `splash serve` takes but those the app
-/// sets itself (`--model`, `--model-dir`, `--offline`), those of one model rather than every
-/// start (`--revision`, `--draft-model`, `--draft-revision`, `--mmproj`, `--lora`, `--chat-template-file`)
-/// and `--reasoning-effort` and `--ple-file-cache`, left to the command line. `--loop-adapter`
+/// sets itself (`--model`, `--model-dir`, `--offline`) and those of one model rather than every
+/// start (`--revision`, `--draft-model`, `--draft-revision`, `--mmproj`, `--lora`). `--loop-adapter`
 /// takes the adapters of Looped-Qwen4-35B-A3B's repository, which only Qwen4-35B-A3B runs and a
 /// start fetches before the server starts offline (`Server`).
 struct LaunchOption: Identifiable, Sendable {
@@ -742,16 +741,17 @@ extension LaunchOption {
             section: .requests, kind: .toggle(on: false)),
     ]
 
-    /// Knobs the Server screen doesn’t offer: they steer the same engine the options above do,
-    /// for testing a build.
+    /// Whole-server engine knobs: they steer the same engine the options above do,
+    /// at whole-server scope rather than per-model; a few are diagnostic or for testing a build.
     private static let debug: [LaunchOption] = [
         LaunchOption(
             flag: "--ple-file-cache", title: "PLE file cache",
-            help: "Reads the scales and biases of an MLX checkpoint’s streamed PLE table through the macOS file cache "
-                + "while the Mac has room for their pages (1.28 GB of Qwen4-35B-A3B’s), so a row the row cache lacks "
-                + "is one SSD read instead of three. The pages sit outside Memory limit and are dropped under memory "
-                + "pressure. Off by default; a GGUF’s rows read uncached either way.",
-            section: .debug, kind: .choice(standard: "Off", choices: [("on", "On")], custom: nil)),
+            help: "Reads the scales and biases of a streamed PLE table (an MLX or GGUF checkpoint’s) through the "
+                + "macOS file cache while the Mac has room for their pages (1.28 GB of Qwen4-35B-A3B’s), so a row "
+                + "the row cache lacks is a copy of kept pages instead of SSD reads. The pages sit outside Memory "
+                + "limit and are dropped under memory pressure. Auto by default: on a Mac of 48 GB or more a table "
+                + "with separate code, scale and bias planes reads through it; off reads every row uncached.",
+            section: .debug, kind: .choice(standard: "Auto", choices: [("on", "On"), ("auto", "Auto"), ("off", "Off")], custom: nil)),
         LaunchOption(
             flag: "--reasoning-effort", title: "Thinking for every request",
             help: "The effort of every Chat, Responses and Messages request, whatever the request asks; none turns "
