@@ -97,11 +97,15 @@ struct EngineRequest final {
   // Set only for a request whose thinking a budget caps.
   std::optional<ThinkingBudget> thinkingBudget;
   CacheSalt cacheSalt;
+  bool returnLogprobs = false;
+  uint8_t topLogprobs = 0;
+  bool echoPromptLogprobs = false;
 
   [[nodiscard]] ModelRequest modelView() const noexcept {
     return {id,           prompt,   images,     imagePixels,
             maxNewTokens, sampling, constraint, scoreTokens,
-            flags,        thinkingBudget ? &*thinkingBudget : nullptr};
+            flags,        thinkingBudget ? &*thinkingBudget : nullptr,
+            0,            returnLogprobs, topLogprobs, echoPromptLogprobs};
   }
 };
 
@@ -258,7 +262,9 @@ public:
   // Before a request's first tokens: what held it until then, the rest not
   // counted (TtftPart::Rest is 0).
   virtual void firstTokenParts(uint64_t, const TtftParts &) {}
-  virtual void tokens(uint64_t requestId, std::span<const uint32_t> tokens) = 0;
+  virtual void tokens(uint64_t requestId, std::span<const uint32_t> tokens,
+                      std::span<const TokenLogprob> logprobs = {}) = 0;
+  virtual void promptLogprobs(uint64_t, uint32_t, std::span<const TokenLogprob>) {}
   virtual void maskRequested(const ModelMaskRequest &request) = 0;
   // The request starts once the pixels of the images of these spans, by
   // their index in it, ascending, are there (Engine::providePixels).

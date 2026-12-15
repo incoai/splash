@@ -18,7 +18,7 @@
 // pins the bytes both sides agree on.
 namespace splash::protocol {
 
-inline constexpr uint16_t kProtocolVersion = 20;
+inline constexpr uint16_t kProtocolVersion = 21;
 // A frame is its header, the magic "SPLH", the u16 protocol version, the
 // u16 FrameType and the u64 payload length, then the payload.
 inline constexpr size_t kFrameHeaderBytes = 16;
@@ -51,6 +51,7 @@ enum class FrameType : uint16_t {
   StartFailed = 0x0109,
   Warming = 0x010A,
   PixelsRequest = 0x010B,
+  PromptLogprobs = 0x010C,
 };
 
 // Request errors reject one request while preserving the stream.  An
@@ -144,13 +145,16 @@ validateLimits(const ProtocolLimits &limits);
 //      without a budget
 //  114 u32 headTokens
 //  118 u32 thinking start token count, zero without a self-opening budget
+//  122 u8  returnLogprobs (0 or 1)
+//  123 u8  topLogprobs (0..20, 0 without returnLogprobs)
+//  124 u8  echoPromptLogprobs (0 or 1, 0 without returnLogprobs)
 // then the prompt tokens, the 40-byte image spans (u32 offset, tokens, grid
 // height and width in patches, content height and width in pixels, u64 digest
 // low and high halves), the score tokens, the thinking end tokens and the
 // thinking start tokens. A request carries no pixels: the engine asks for the
 // pixels of the images its start encodes (PixelsRequestEvent), which the
 // client sends one image a frame (ImagePixelsFrame).
-inline constexpr uint64_t kRequestFixedBytes = 122;
+inline constexpr uint64_t kRequestFixedBytes = 125;
 inline constexpr uint32_t kNoThinkingBudget = 0xFFFFFFFFU;
 // A thinking budget's end holds 1 to kMaximumThinkingEndTokens tokens, and
 // its start, where the model opens its thinking itself, at most
@@ -200,6 +204,11 @@ struct RequestFrame {
   // generation prompt opened it or the model opens it itself; a score
   // request never does.
   std::optional<ThinkingBudget> thinkingBudget;
+  // Output token logprobs (score requests leave both false/0).
+  bool returnLogprobs = false;
+  uint8_t topLogprobs = 0;
+  // Echo prompt token logprobs (requires returnLogprobs and non-scoring).
+  bool echoPromptLogprobs = false;
 
   bool operator==(const RequestFrame &) const = default;
 };
@@ -221,7 +230,9 @@ struct RequestFrame {
 //                  u32 prefixTokens, u8 stateSource, u8 lostState, u8 reuseEnd,
 //                  u32 reuseEndTokens
 //   PromptProgress u64 requestId, u32 processedTokens, u64 elapsedMicros
-//   Tokens         u64 requestId, u32 sequenceOffset, u32 count, u32 tokens
+//   Tokens         u64 requestId, u32 sequenceOffset, u32 count,
+//                  u8 hasLogprobs, u32 tokens, [for each token when
+//                  hasLogprobs: f32 logprob, u8 topCount, (u32 token, f32 lp)*]
 //   MaskRequest    u64 requestId, u64 maskRequestId, u32 wordsPerMask,
 //                  u32 count, u32 simulation tokens, u32 their parents
 //   PixelsRequest  u64 requestId, u32 count, u32 span indices
@@ -358,8 +369,19 @@ struct TokensEvent {
   uint64_t requestId = 0;
   uint32_t sequenceOffset = 0;
   std::vector<uint32_t> tokens;
+  // Parallel to tokens when returnLogprobs was requested; empty otherwise.
+  std::vector<TokenLogprob> logprobs{};
 
   bool operator==(const TokensEvent &) const = default;
+};
+
+struct PromptLogprobsEvent {
+  uint64_t requestId = 0;
+  // 1-based prompt token index of logprobs[0] (prompt token 0 has no prior context).
+  uint32_t startPosition = 0;
+  std::vector<TokenLogprob> logprobs{};
+
+  bool operator==(const PromptLogprobsEvent &) const = default;
 };
 
 struct MaskRequestEvent {
@@ -502,7 +524,8 @@ using ClientMessage = std::variant<RequestFrame, CancelFrame, MaskResponseFrame,
 using EngineEvent =
     std::variant<ReadyEvent, StartEvent, PromptProgressEvent, TokensEvent,
                  MaskRequestEvent, DoneEvent, ErrorEvent, StatusJsonEvent,
-                 StartFailedEvent, WarmingEvent, PixelsRequestEvent>;
+                 StartFailedEvent, WarmingEvent, PixelsRequestEvent,
+                 PromptLogprobsEvent>;
 
 struct Frame {
   FrameType type = FrameType::Request;

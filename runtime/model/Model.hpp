@@ -158,7 +158,7 @@ struct ThinkingBudget final {
   std::vector<uint32_t> start;
 
   // Why the target cannot end thinking with this budget: no end tokens, or
-  // one before the last that would end thinking itself. Null when it can.
+  // one before the last that would end thinking itself. Null when usable.
   [[nodiscard]] const char *unusable() const noexcept {
     if (end.empty())
       return "a thinking budget needs end tokens";
@@ -169,6 +169,25 @@ struct ThinkingBudget final {
   }
 
   bool operator==(const ThinkingBudget &) const = default;
+};
+
+// Maximum alternative tokens reported per emitted token (OpenAI's top_logprobs cap).
+inline constexpr uint8_t kMaximumTopLogprobs = 20;
+
+struct TopLogprob final {
+  uint32_t token = 0;
+  float logprob = 0.0F;
+
+  bool operator==(const TopLogprob &) const = default;
+};
+
+struct TokenLogprob final {
+  float logprob = 0.0F;
+  // Most likely tokens at this position, descending by logprob (ascending by
+  // token id on ties). Empty when top_logprobs is 0.
+  std::vector<TopLogprob> top{};
+
+  bool operator==(const TokenLogprob &) const = default;
 };
 
 // Immutable view of the fields a model needs to activate a sequence.  Engine
@@ -194,6 +213,13 @@ struct ModelRequest final {
   // rotary positions. Every image whose pixels the request omits ends there
   // (Engine::admit).
   uint32_t restoredTokens = 0;
+  // When true, extract log_softmax(logits) (at temperature 1.0) and up to
+  // topLogprobs alternatives for every emitted output token.
+  bool returnLogprobs = false;
+  uint8_t topLogprobs = 0;
+  // When true (with returnLogprobs), also extract logprobs for prompt tokens
+  // 1..prompt.size()-1 from prefill hidden rows 0..prompt.size()-2.
+  bool echoPromptLogprobs = false;
 };
 
 // One image in the prompt: the run of placeholder tokens it occupies (one per
@@ -515,6 +541,15 @@ struct ModelStepResult final {
   // and emits it first. Reported so that the engine can send it to the client
   // now rather than with that cycle.
   std::optional<uint32_t> firstToken{};
+  // Logprobs parallel to outputTokens (empty unless returnLogprobs is set).
+  std::vector<TokenLogprob> outputLogprobs{};
+  // Logprob of firstToken (present iff returnLogprobs && firstToken).
+  std::optional<TokenLogprob> firstTokenLogprob{};
+  // Prompt-token logprobs emitted during prefill when echoPromptLogprobs is
+  // true: promptLogprobs[i] is the logprob of prompt[promptLogprobsStart + i]
+  // (1-based prompt token index, since token 0 has no prior context).
+  uint32_t promptLogprobsStart = 0;
+  std::vector<TokenLogprob> promptLogprobs{};
 
   bool operator==(const ModelStepResult &) const = default;
 };
