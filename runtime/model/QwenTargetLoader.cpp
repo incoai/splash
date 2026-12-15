@@ -86,6 +86,9 @@ ops::BlockMoeWeights readMoeBlock(WeightFile &file, const QwenTargetDimensions &
     const bool trellis = ffn.gate.routed.isTrellis();
     if (trellis != ffn.up.routed.isTrellis() || trellis != ffn.down.routed.isTrellis())
       throw WeightStoreError("mixed trellis and GGUF routed experts");
+    // The two halves of each oQh gate_up_proj share the same input signs, a
+    // block with or without a shared expert.
+    ffn.fusedTrellisGateUp = trellis;
     ffn.chunks = ops::residentExpertChunks(ffn);
   }
   ffn.expertScales = file.section(

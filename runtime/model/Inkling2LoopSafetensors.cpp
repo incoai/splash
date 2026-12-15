@@ -173,6 +173,16 @@ std::vector<SectionSource> layerSources(const SafetensorsCheckpoint &checkpoint,
     if (names == MlxLm)
       return {{p + "mlp.switch_mlp.gate_proj"}, {p + "mlp.switch_mlp.up_proj"}, {p + "mlp.switch_mlp.down_proj"}};
     const std::string experts = p + "mlp.experts.";
+    // oMLX's oQh conversions hold the routed experts under gate_up_proj and
+    // down_proj, the gate and up split out of the interleaved w13 when the
+    // trellis codes are written, gate's rows first; the sections take each as
+    // whole row slices of the module (the loader reads them as the block's
+    // gate, up and down). The older oMLX conversions keep w13 and w2.
+    if (checkpoint.oqh(experts + "gate_up_proj"))
+      return {{.name = experts + "gate_up_proj", .first = 0, .rows = layout.expertIntermediateSize},
+              {.name = experts + "gate_up_proj", .first = layout.expertIntermediateSize,
+               .rows = layout.expertIntermediateSize},
+              {experts + "down_proj"}};
     const std::string gateUp = experts + (names == MlxVlm ? "gate_up_proj" : "w13");
     return {{.name = gateUp, .windows = 2, .window = 0},
             {.name = gateUp, .windows = 2, .window = 1},

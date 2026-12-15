@@ -4,6 +4,7 @@
 // the one-projection checkpoint alone.
 #ifdef __OBJC__
 #include "GgufFixtures.hpp"
+#include "Inkling2Fixtures.hpp"
 #endif
 #include "TestCheckpoint.hpp"
 #include "model/SafetensorsCheckpoint.hpp"
@@ -238,6 +239,112 @@ inline auto oqhTarget(const std::filesystem::path &directory, uint32_t experts =
   const auto root = directory / "oqh";
   splash::test::writeSyntheticShard(root / "model.safetensors", shard);
   return std::tuple{g, root, std::move(manifest)};
+}
+
+// An Inkling-2-Mini checkpoint in oMLX's namings (model/Inkling2LoopSafetensors.cpp) of the engine test's
+// layout (gguf_fixtures::inkling2EngineLayout), as oMLX's oQh conversions hold it: layers 0 to 5's routed
+// experts oQh (gate_up_proj and down_proj, the gate and up split out of the interleaved w13 gate-first, as
+// oMLX's oq writer does), the rest's ordinary BF16 w13 and w2; its attention and message gates the ordinary
+// oMLX tensors. The oQh experts carry ordinal words, signs and scales, so a test tells the image's planes
+// apart from the checkpoint's.
+inline std::tuple<model::Inkling2LoopLayout, std::filesystem::path, model::OqhManifest, std::vector<splash::test::SyntheticTensor>>
+inkling2OqhTarget(const std::filesystem::path &directory) {
+  model::Inkling2LoopLayout g = gguf_fixtures::inkling2EngineLayout();
+  // The oQh gate and up slices take whole 128-row output blocks: an expert width that fills them.
+  g.expertIntermediateSize = 256;
+  const uint64_t hidden = g.hiddenSize, width = g.attentionWidth, kv = g.kvWidth(), rel = g.relativeWidth(),
+                 heads = g.attentionQueryHeads, taps = g.convolutionTaps, tapRows = g.convolutionTapsWidth(),
+                 experts = g.experts, expert = g.expertIntermediateSize, rank = g.loopGateRank;
+  const std::string model = "model.";
+  std::vector<splash::test::SyntheticTensor> shard;
+  model::OqhManifest manifest;
+  // Ordinal bytes: `count` values, value i the bytes of i + 1.
+  const auto ordinals = [](uint64_t count) {
+    std::vector<uint8_t> data(count * 4);
+    for (uint32_t i = 0; i < count; ++i) {
+      const uint32_t value = i + 1;
+      std::memcpy(data.data() + i * 4, &value, 4);
+    }
+    return data;
+  };
+  const auto put = [&](std::string name, std::string dtype, std::vector<uint64_t> shape) {
+    shard.push_back({std::move(name), std::move(dtype), std::move(shape), {}});
+  };
+  // An oQh routed expert projection of `rows` outputs over `columns` inputs per expert: its words in FITQ
+  // order's place (ordinal), the input signs shared across the experts of a fused gate_up or each expert's own,
+  // the output signs in blocks of 128 and the row scales.
+  const auto oqh = [&](const std::string &name, uint64_t rows, uint64_t columns, bool sharedSigns) {
+    constexpr TrellisCode code = TrellisT3;
+    manifest.emplace(name, code);
+    const uint64_t rotation = std::min(uint64_t(TRELLIS_ROTATION_MAX), columns & -columns);
+    shard.push_back({name + ".tq_words", "U32", {experts, rows, columns * code / 256},
+                     ordinals(experts * rows * columns * code / 256)});
+    shard.push_back({name + ".tq_isign", "U32",
+                     sharedSigns ? std::vector<uint64_t>{columns / rotation, rotation / 32}
+                                 : std::vector<uint64_t>{experts, columns / rotation, rotation / 32},
+                     ordinals((sharedSigns ? 1 : experts) * columns / 32)});
+    shard.push_back({name + ".tq_osign", "U32", {experts, rows / 128, 4}, ordinals(experts * rows / 32)});
+    std::vector<uint8_t> scales(experts * rows * 4);
+    for (uint64_t at = 0; at < experts * rows; ++at) {
+      const float value = float(at + 1) / 64.f;
+      std::memcpy(scales.data() + at * 4, &value, 4);
+    }
+    shard.push_back({name + ".tq_rscale", "F32", {experts, rows}, std::move(scales)});
+  };
+  for (uint32_t layer = 0; layer < g.weightLayers; ++layer) {
+    const std::string p = model + "layers." + std::to_string(layer) + ".";
+    const bool full = !g.slides(layer), oqhLayer = layer < 6;
+    if (const uint32_t queries = g.mixerQueries(layer))
+      shard.push_back({p + "attn_input.query", "F32", {queries, hidden}, {}});
+    if (!full)
+      put(p + "attn_norm.weight", "BF16", {hidden});
+    else
+      for (const char *input : {"q", "k", "v"})
+        put(p + std::string(input) + "_input_norm.weight", "BF16", {hidden});
+    // oMLX's fused attention projections: a sliding layer's in_proj (queries,
+    // keys, values, relative scores, gate, sinks) and its convolutions'; a
+    // full layer's q_proj (queries, relative scores, gate, sinks) with its
+    // k_proj and v_proj and their taps' projections, and its static taps.
+    if (!full) {
+      put(p + "attn.in_proj.weight", "BF16", {2 * width + 2 * kv + rel + heads, hidden});
+      for (const std::string input : {"k", "v"}) put(p + "attn." + input + "_conv", "BF16", {kv, taps});
+    } else {
+      put(p + "attn.q_proj.weight", "BF16", {2 * width + rel + heads, hidden});
+      put(p + "attn.k_proj.weight", "BF16", {kv + tapRows, hidden});
+      put(p + "attn.v_proj.weight", "BF16", {kv + tapRows, hidden});
+      for (const std::string input : {"k", "v"}) put(p + "attn." + input + "_static", "BF16", {taps, kv});
+    }
+    put(p + "attn.o_proj.weight", "BF16", {hidden, width});
+    put(p + "attn_conv", "BF16", {hidden, taps});
+    put(p + "attn.q_scale", "BF16", {heads, g.attentionHeadDimension});
+    put(p + "attn.r_scale", "BF16", {heads, g.relativeRank});
+    put(p + "attn.rel_proj", "BF16", {g.relativeRank, g.relativeExtent});
+    put(p + "mlp_input.query", "F32", {hidden});
+    put(p + "mlp_norm.weight", "BF16", {hidden});
+    put(p + "mlp.router_weight", "BF16", {experts, hidden});
+    put(p + "mlp.router_bias", "F32", {experts});
+    put(p + "mlp_conv", "BF16", {hidden, taps});
+    const std::string exp = p + "mlp.experts.";
+    if (oqhLayer) {
+      oqh(exp + "gate_up_proj", 2 * expert, hidden, true);
+      oqh(exp + "down_proj", hidden, expert, false);
+    } else {
+      put(exp + "w13.weight", "BF16", {experts, 2 * expert, hidden});
+      put(exp + "w2.weight", "BF16", {experts, hidden, expert});
+    }
+    if (!g.schedule().isLoopLayer(layer)) continue;
+    shard.push_back({p + "loop_message.query", "F32", {4, hidden}, {}});
+    shard.push_back({p + "loop_down", "F32", {4, 2, hidden, rank}, {}});
+    shard.push_back({p + "loop_gain_forget", "F32", {4, rank, 2 * hidden}, {}});
+  }
+  put(model + "embed_norm.weight", "BF16", {hidden});
+  put(model + "final_input.query", "F32", {hidden});
+  put(model + "norm.weight", "BF16", {hidden});
+  put("lm_head.weight", "BF16", {g.vocabularySize, hidden});
+  put(model + "embed.weight", "BF16", {g.vocabularySize, hidden});
+  const auto root = directory / "oqh-inkling2";
+  splash::test::writeSyntheticShard(root / "model.safetensors", shard);
+  return std::tuple{g, root, std::move(manifest), std::move(shard)};
 }
 #endif
 

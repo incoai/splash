@@ -620,13 +620,28 @@ private:
   // its sources' gate, up and down rows of their modules' experts
   // (projectionRows), each of a source's column window of its rows (the
   // window of a row pair Inkling 2's release interleaves gate and up in), and
-  // their expert scales (expertScaleValues).
+  // their expert scales (expertScaleValues). A source the checkpoint declares
+  // oQh holds its rows packed (gguf::ImageBuilder::trellis): whole row slices
+  // of the module, gate's rows first of the fused gate_up, as oMLX's oQh
+  // conversions split them at the trellis codes' writing.
   void sectionExperts(const std::vector<SectionSource> &sources, uint64_t experts, uint64_t width) {
     const uint64_t hidden = geometry_.hiddenSize;
     std::array<gguf::ImageBuilder::ExpertScales, 3> scales;
     for (size_t projection = 0; projection < sources.size(); ++projection) {
       const SectionSource &source = sources[projection];
       const uint64_t rows = projection == 2 ? hidden : width, columns = projection == 2 ? width : hidden;
+      if (const OqhProjection *oqh = checkpoint_.oqh(source.name)) {
+        const uint64_t take = source.rows ? source.rows : rows;
+        if (source.windows != 1 || oqh->experts != experts || oqh->columns != columns || take != rows ||
+            source.first % TRELLIS_OUTPUT_BLOCK || source.first + take > oqh->rows ||
+            oqh->rows != (projection == 2 ? hidden : 2 * width))
+          throw WeightStoreError("oQh experts do not match the MoE block: " + source.name);
+        image_.trellis(source.name, *oqh, static_cast<uint32_t>(source.first), static_cast<uint32_t>(take), true);
+        // The trellis planes hold each expert's scales in their image; the
+        // block's expert scales stay 1, as a Qwen4 oQh block's do.
+        scales[projection] = std::vector<float>(experts, 1.0F);
+        continue;
+      }
       TensorRows part = projectionRows(source.name, source.windows * rows, columns, experts, 0, true);
       if (part.scale.rowsPerValue % source.windows || !source.windows || source.window >= source.windows)
         throw WeightStoreError("source tensor type or shape does not match: " + source.name);
