@@ -70,11 +70,10 @@ UNUSABLE = {
         "--strict-thinking",
         "--loop-adapter",
     },
-    # Text only, from its GGUF; no recurrent state, no ANE FFN. The model
-    # opens its reasoning channel itself, so a thinking budget caps it, but
-    # no generation prompt opens it for --strict-thinking.
+    # A vision tower from its MLX conversions; no recurrent state, no ANE
+    # FFN. The model opens its reasoning channel itself, so a thinking budget
+    # caps it, but no generation prompt opens it for --strict-thinking.
     "Gemma-4-26B-A4B": {
-        "--language-only",
         "--state-format",
         "--cached-states",
         "--ple-memory",
@@ -82,8 +81,6 @@ UNUSABLE = {
         "--sparse-kv-memory",
         "--disable-ane",
         "--recalibrate-ane",
-        "--max-image-pixels",
-        "--image-soft-tokens",
         "--strict-thinking",
         "--loop-adapter",
     },
