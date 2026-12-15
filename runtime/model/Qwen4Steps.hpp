@@ -127,10 +127,16 @@ public:
 
   // Chunk `index`'s scratch of a prefill command.
   [[nodiscard]] Qwen4Scratch prefillScratch(uint32_t index) const;
-  // Writes the PLE rows and QSA blocks of chunk `index`'s sequences and,
-  // when the table streams, stages the chunk's PLE rows. Returns each
-  // sequence's blocks.
+  // Writes the PLE rows and QSA blocks of chunk `index`'s sequences. Returns
+  // each sequence's blocks.
   [[nodiscard]] std::vector<Qwen4Blocks> preparePrefill(uint32_t index, const QwenTargetPrefillChunk &chunk);
+  // When the table streams, a host step that stages the `count` PLE rows
+  // preparePrefill wrote for the chunk of `scratch`, before the work added
+  // after it gathers them: on the backend's host-step thread, so that the
+  // engine's loop goes on answering the server while a slow volume reads
+  // them, and the command watchdog bounds the reads, not the loop's 30 s
+  // (supervision::kLoopStall).
+  void addPrefillStage(metal::CommandGraph &graph, const Qwen4Scratch &scratch, uint32_t count) const;
   // Each sequence's blocks preparePrefill wrote, which the chunk's later
   // passes over the layers read on (QwenPrefillLayers).
   [[nodiscard]] std::vector<Qwen4Blocks> prefillBlocks(uint32_t index, const QwenTargetPrefillChunk &chunk) const;

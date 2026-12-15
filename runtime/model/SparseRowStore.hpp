@@ -59,8 +59,9 @@ struct SparseRowTable final {
 inline constexpr uint32_t kSparseRowMaximumBytes = 64 << 10;
 // The threads that read a store's rows, each holding a buffer it reads them
 // into as blocks (WeightSource::readFile): the engine's readers, and the two
-// that stage, which read beside them (SsdReaders::run): the engine thread
-// that stages a prefill's rows and the host step that stages a verify's.
+// that stage, which read beside them (SsdReaders::run): the host steps that
+// stage a prefill's and a verify's rows (Qwen4Steps), and a margin for a
+// stage on another thread. Stages are serialized (stage()).
 inline constexpr uint32_t kSparseRowReadingThreads = kSsdReaders + 2;
 
 // How a store reads its source. Production stores read a WeightSource
