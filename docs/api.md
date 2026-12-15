@@ -438,6 +438,23 @@ completions empty-text chunks, Responses `response.in_progress`, and Messages
 `ping`. Queueing and prompt preparation do not advance this counter.
 Non-streaming requests cannot enable it.
 
+To watch prefill before the first output token, replace `local/qwen4` with your
+served model ID. The `-N` flag makes curl print each Chat event as it arrives.
+
+```sh
+curl -N http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "local/qwen4",
+    "messages": [{"role": "user", "content": "Explain speculative decoding."}],
+    "stream": true,
+    "return_progress": true
+  }'
+```
+
+Read `prompt_progress.processed` and `prompt_progress.total` from the top
+level of the event, even when `choices[0].delta` is empty.
+
 While waiting for engine events, an idle stream sends a keepalive about every
 two seconds. Some are SSE comments that clients skip. A keepalive shows the
 connection is open. To see whether prefill is advancing, enable
