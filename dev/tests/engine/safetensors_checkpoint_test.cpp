@@ -27,9 +27,86 @@ void shard(const std::filesystem::path &path, std::string_view header, size_t by
   splash::test::writeFile(path, file);
 }
 constexpr auto valid = R"({"a":{"dtype":"U32","shape":[2,2],"data_offsets":[0,16]}})";
+
+void testOqh() {
+  require(oqhCode("t2") == TrellisT2 && oqhCode("t2p5") == TrellisT2p5 && oqhCode("t3") == TrellisT3 &&
+              oqhCode("t3p5") == TrellisT3p5 && oqhCode("t4") == TrellisT4 && oqhCode("t5") == TrellisT5 &&
+              oqhCode("t6") == TrellisT6, "oQh code differs from the tile ABI");
+  const splash::test::TemporaryDirectory directory("splash-oqh-checkpoint");
+  const auto &root = directory.path();
+  const auto file = root / "model.safetensors";
+  // 128 x 576 at 3.5 bits, nine input rotations of 64 columns.
+  const std::string dense =
+      R"({"x.tq_words":{"dtype":"U32","shape":[128,63],"data_offsets":[0,32256]},)"
+      R"("x.tq_rscale":{"dtype":"F32","shape":[128],"data_offsets":[32256,32768]},)"
+      R"("x.tq_isign":{"dtype":"U32","shape":[9,2],"data_offsets":[32768,32840]},)"
+      R"("x.tq_osign":{"dtype":"U32","shape":[1,4],"data_offsets":[32840,32856]}})";
+  const OqhManifest manifest{{"x", TrellisT3p5}}, empty;
+  shard(file, dense, 32856);
+  for (auto contents : {SourceContents::Headers, SourceContents::Files}) {
+    SafetensorsCheckpoint source(root, contents, &manifest);
+    const auto *x = source.oqh("x");
+    require(x && !source.oqh("y") && x->code == TrellisT3p5 &&
+                x->rotIn == 64 && x->rotOut == 128 &&
+                x->rows == 128 && x->columns == 576 && x->experts == 1 &&
+                x->words == source.find("x.tq_words") && x->rowScales == source.find("x.tq_rscale") &&
+                x->inputSigns == source.find("x.tq_isign") && x->outputSigns == source.find("x.tq_osign"),
+            "oQh projection metadata differs");
+  }
+  rejects([&] { SafetensorsCheckpoint invalid(root, SourceContents::Headers, &empty); },
+          "undeclared oQh tensor", "unlisted trellis data accepted");
+  const OqhManifest wrong{{"x", TrellisT4}};
+  rejects([&] { SafetensorsCheckpoint invalid(root, SourceContents::Headers, &wrong); },
+          "inconsistent oQh", "wrong trellis code accepted");
+  const auto bad = [&](std::string_view from, std::string_view to, std::string_view error) {
+    auto header = dense;
+    header.replace(header.find(from), from.size(), to);
+    shard(file, header, 0);
+    rejects([&] { SafetensorsCheckpoint invalid(root, SourceContents::Headers, &manifest); },
+            error, "bad oQh projection accepted");
+  };
+  bad("F32", "U32", "inconsistent oQh");
+  bad("[1,4]", "[2,2]", "inconsistent oQh");
+  bad("[9,2]", "[6,3]", "inconsistent oQh");
+  bad("tq_rscale", "scales", "missing source tensor: x.tq_rscale");
+  bad("{", R"({"x.weight":{"dtype":"U32","shape":[1],"data_offsets":[32856,32860]},)", "unexpected tensor");
+
+  // Gate and up share a single input sign vector across experts.
+  const std::string stack =
+      R"({"a.mlp.switch_mlp.gate_up_proj.tq_words":{"dtype":"U32","shape":[2,128,64],"data_offsets":[0,65536]},)"
+      R"("a.mlp.switch_mlp.gate_up_proj.tq_rscale":{"dtype":"F32","shape":[2,128],"data_offsets":[65536,66560]},)"
+      R"("a.mlp.switch_mlp.gate_up_proj.tq_isign":{"dtype":"U32","shape":[1,16],"data_offsets":[66560,66624]},)"
+      R"("a.mlp.switch_mlp.gate_up_proj.tq_osign":{"dtype":"U32","shape":[2,1,4],"data_offsets":[66624,66656]}})";
+  shard(file, stack, 0);
+  const OqhManifest experts{{"a.mlp.switch_mlp.gate_up_proj", TrellisT4}};
+  SafetensorsCheckpoint source(root, SourceContents::Headers, &experts);
+  const auto *pair = source.oqh(experts.begin()->first);
+  require(pair && pair->experts == 2 && pair->columns == 512 &&
+              pair->rotIn == 512 && pair->inputSigns->shape.size() == 2,
+          "stacked oQh projection metadata differs");
+  auto down = stack;
+  for (size_t at; (at = down.find("gate_up_proj")) != down.npos;)
+    down.replace(at, 12, "down_proj");
+  shard(file, down, 0);
+  const OqhManifest perExpert{{"a.mlp.switch_mlp.down_proj", TrellisT4}};
+  rejects([&] { SafetensorsCheckpoint invalid(root, SourceContents::Headers, &perExpert); },
+          "inconsistent oQh", "shared input signs on a routed down projection accepted");
+  for (const std::string alias : {"a.mlp.switch_mlp.gate_proj.weight", "a.mlp.switch_mlp.up_proj.scales",
+                                  "a.mlp.switch_mlp.gate_proj_weight_amax",
+                                  "a.mlp.switch_mlp.up_proj_weight_outer_scale_denominator",
+                                  "a.mlp.switch_mlp.gate_up_proj_weight_amax",
+                                  "a.mlp.experts.0.gate_proj.weight", "language_model.model.embed_tokens.weight"}) {
+    const std::string duplicate = "{\"" + alias +
+        R"(":{"dtype":"U32","shape":[1],"data_offsets":[66656,66660]},)" + stack.substr(1);
+    shard(file, duplicate, 0);
+    rejects([&] { SafetensorsCheckpoint invalid(root, SourceContents::Headers, &experts); },
+            "ambiguous oQh source", "second spelling of an oQh projection accepted");
+  }
+}
 }
 int main() {
   try {
+    testOqh();
     const splash::test::TemporaryDirectory directory("splash-safetensors-checkpoint");
     const std::filesystem::path &root = directory.path();
     shard(root / "model.safetensors", valid);
@@ -50,6 +127,8 @@ int main() {
             "duplicate tensor accepted");
     std::filesystem::remove(root / "extra.safetensors");
     for (const auto &[header, error] : std::initializer_list<std::pair<std::string_view, std::string_view>>{
+             {R"({"a\u0000b":{"dtype":"U32","shape":[4],"data_offsets":[0,16]}})", "invalid tensor name"},
+             {R"({"a":{"dtype":"U32\u0000b","shape":[4],"data_offsets":[0,16]}})", "invalid safetensors record"},
              {R"({"a":{"dtype":"U32","shape":[2,2],"data_offsets":[0,15]}})", "safetensors data range is invalid"},
              {R"({"a":{"dtype":"U32","shape":[2,2],"data_offsets":[1,17]}})", "safetensors data range is invalid"},
              {R"({"a":{"dtype":"U32","shape":[true,4],"data_offsets":[0,16]}})",

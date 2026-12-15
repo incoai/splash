@@ -10,9 +10,10 @@ memory cannot hold them, and their bytes are not among the images.
 
 from __future__ import annotations
 
-import json
 import subprocess
 from pathlib import Path
+
+from dev.tools import release_weights
 
 WEIGHT_DIGESTS = Path("engine-tests/weight-digests")
 
@@ -35,7 +36,10 @@ def digests(build: Path, model_root: Path, options=()) -> dict:
         raise RuntimeError(
             f"{tool} exited {result.returncode}: {result.stderr.strip()}"
         )
-    return {image["component"]: image["sha256"] for image in json.loads(result.stdout)}
+    try:
+        return release_weights.parse_digests(result.stdout)
+    except ValueError as error:
+        raise ValueError(f"{tool}: {error}") from error
 
 
 def compare(baseline: dict, candidate: dict) -> dict:

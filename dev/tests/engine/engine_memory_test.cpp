@@ -1873,6 +1873,57 @@ void testActivationReceivesTheRestoreBoundary() {
           "the retry without its prefix activated with the dropped restore boundary");
 }
 
+// A 65-token prompt fits with its image. Its 160-token extension fits
+// only while the restored prefix covers the image: refused memory beside
+// that prefix with nothing else to free, it fails as a start whose image
+// does not fit, which a retry does not change, and the prefix stays cached
+// for a request memory has room for beside it.
+void testColdRetryRechecksImageCapacity() {
+  test::TestKvStorage storage(64, 4096, 4);
+  KvPool pool(storage, 0);
+  engine::Cache resources(pool, nullptr, nullptr);
+  Executor executor(1);
+  executor.imageBytes = 4096;
+  Events events;
+  auto config = test::engineConfig();
+  config.residentTokensBeside = [](uint64_t bytes) { return bytes ? 128 : 1024; };
+  engine::Engine engine(config, resources, executor, events);
+  guardReleases(storage, engine);
+  const auto withImage = [](uint64_t id, uint32_t tokens) {
+    auto value = request(id, std::vector<uint32_t>(tokens, 247));
+    value.images = {{8, 16, 8, 8, 0x1111, 0x2222}};
+    value.imagePixels.assign(value.images.front().pixelBytes(splash::ops::kImagePatchPixels), 1);
+    return value;
+  };
+  engine.submit(withImage(1, 65));
+  runUntilIdle(engine);
+  std::vector<uint32_t> attempts;
+  executor.beginObserver = [&] { attempts.push_back(executor.lastRestoredTokens); };
+  executor.statesLacked = [&] { return resources.snapshot().stateCache.entries != 0 ? 1U : 0U; };
+  executor.beginGrowthBlocked = [&] { return executor.statesLacked() != 0; };
+  engine.submit(withImage(2, 160));
+  runUntilIdle(engine);
+  const CapacityShortfall shortfall{CapacityLimit::ImageMemory, 127};
+  require(attempts == std::vector<uint32_t>{64} && executor.requests.empty() &&
+              events.failures == std::vector<std::string>{"capacity_exhausted"} &&
+              !events.failureDetails.front().second && events.capacities.front() == shortfall,
+          "a retry activated without pricing the image its prefix had covered, or was told to retry");
+  // The same request under the same shortage ends the same way.
+  engine.submit(withImage(3, 160));
+  runUntilIdle(engine);
+  require(attempts == std::vector<uint32_t>{64, 64} && executor.requests.empty() &&
+              events.failures == std::vector<std::string>(2, "capacity_exhausted") &&
+              !events.failureDetails.back().second && events.capacities.back() == shortfall &&
+              resources.snapshot().stateCache.entries == 1,
+          "the same request under the same shortage was told to retry, or lost its prefix");
+  executor.beginGrowthBlocked = {};
+  executor.statesLacked = {};
+  engine.submit(withImage(4, 160));
+  runUntilIdle(engine);
+  require(events.completedCount == 2 && events.starts.back() == 64,
+          "refusing the cold retry evicted a usable image prefix");
+}
+
 // A start without the pixels of an image its prefix holds, which lets that prefix go for memory, asks for them
 // first and never activates without its prefix and them: the state stays cached, the lane and the KV free, until
 // they are there; it then lets the prefix go and starts from none, as one holding them does.
@@ -3146,6 +3197,25 @@ void testPressureRetryIsBackedOffWithoutProgress() {
           "backed-off resource requests did not recover cleanly");
 }
 
+// Both requests need their first KV page. Critical pressure refuses even
+// an exempt retry. Neither attempt freed anything for the other request.
+void testHostExemptionDoesNotWakeAnotherWaiter() {
+  test::EngineHarness h({.memory = test::FakeMemory::Config{}});
+  h.governor->setPressure(MemoryPressure::Critical);
+  h.engine.submit(h.request(1, {1}));
+  h.engine.submit(h.request(2, {2}));
+  h.runUntil([&] { return h.model.suspensions == 2; }, "the two requests did not suspend");
+  const double retry = h.now() + kResourceRetryBackoffMilliseconds;
+  require(h.engine.nextWakeupMilliseconds() == retry && !h.tick() && h.model.resumeAttempts == 0,
+          "an exemption without a release woke another suspended request");
+
+  h.governor->setPressure(MemoryPressure::Normal);
+  h.advanceTo(retry);
+  h.runUntilIdle();
+  require(h.events.completedCount == 2 && h.model.resumptions == 2,
+          "requests did not resume once each after pressure cleared");
+}
+
 // A waiting request's retry time wakes the native loop only when tick() can retry it; otherwise the loop polls
 // without blocking.
 void testAdmissionRetryWakesOnlyWhenTickCanRetry() {
@@ -3738,6 +3808,68 @@ void testAResumeLettingItsPrefixGoAsksForItsPixels() {
                 " attempts " + std::to_string(executor.resumeAttempts) + " suspensions " +
                 std::to_string(executor.suspensions));
   }
+}
+
+// A suspended request alone whose resume is refused memory while its prefix is cached would let that prefix go
+// (judge Fail) and encode its image again. Where the image no longer fits beside its KV, it fails as a start whose
+// image does not fit, before it asks for the pixels or takes a lane or a page, and the prefix stays cached.
+void testAResumeWhoseImageNoLongerFitsKeepsItsPrefix() {
+  test::TestKvStorage storage{1024, 4096, 4};
+  KvPool pool{storage, 0};
+  engine::Cache resources{pool, nullptr, nullptr};
+  Executor executor{1};
+  executor.imageBytes = 4096;
+  Events events;
+  GovernedHost host;
+  uint64_t fits = uint64_t{1} << 20;
+  engine::EngineConfig config = host.connect({.prefillCheckpointTokens = 8192});
+  config.residentTokensBeside = [&fits](uint64_t bytes) { return bytes ? fits : uint64_t{1} << 20; };
+  engine::Engine engine{config, resources, executor, events};
+  guardReleases(storage, engine);
+  const auto withImage = [](uint64_t id) {
+    EngineRequest value = request(id, std::vector<uint32_t>(4097, 5));
+    value.images = {{8, 16, 8, 8, 0x1111, 0x2222}};
+    value.imagePixels.assign(value.images[0].pixelBytes(splash::ops::kImagePatchPixels), 1);
+    return value;
+  };
+  double now = 1;
+  engine.submit(withImage(1));
+  for (; now < 1000 && !idle(engine); ++now)
+    static_cast<void>(engine.tick(now));
+  executor.decodeFinishes = false;
+  executor.deniedReservations = std::numeric_limits<uint32_t>::max();
+  EngineRequest next = withImage(2);
+  next.maxNewTokens = 10'000;
+  next.deadlineMilliseconds = 100'000;
+  engine.submit(std::move(next));
+  for (; now < 20'000 && executor.suspensions == 0; ++now) {
+    if (events.emitted >= 200) {
+      storage.growthBlocked = true;
+      storage.allocationFailure = metal::AllocationFailure::HostPressure;
+      host.setPressure(MemoryPressure::Warning);
+    }
+    static_cast<void>(engine.tick(now));
+  }
+  require(events.completedCount == 1 && events.starts.back() == 4096 && executor.suspensions == 1 &&
+              !engine.commandInFlight(),
+          "the second turn did not start from its prefix and suspend");
+  storage.growthBlocked = false;
+  host.setPressure(MemoryPressure::Normal);
+  executor.deniedReservations = 0;
+  executor.decodeFinishes = true;
+  executor.statesLacked = [&] { return resources.snapshot().stateCache.entries != 0 ? 1U : 0U; };
+  executor.resumeGrowthBlocked = [&] { return executor.statesLacked() != 0; };
+  // Beside the image's memory 64 tokens of KV fit now, fewer than the prompt's through it.
+  fits = 64;
+  now += 101;
+  for (const double end = now + 5000; now < end && !idle(engine); ++now)
+    static_cast<void>(engine.tick(now));
+  require(idle(engine) && events.failures == std::vector<std::string>{"capacity_exhausted"} &&
+              !events.failureDetails.front().second &&
+              events.capacities.front() == CapacityShortfall{CapacityLimit::ImageMemory, 63} &&
+              events.pixelRequests.empty() && executor.resumptions == 0 &&
+              resources.snapshot().stateCache.entries == 1 && resources.snapshot().pool.pagesActive == 0,
+          "a resume whose image no longer fits let its prefix go, asked for its pixels or was told to retry");
 }
 
 // Buffers that extents cannot fit stop taking extents once one state's worth is released; neither point is
@@ -6843,6 +6975,7 @@ std::span<const test::TestCase> memoryTests() {
       {"testAdmissionPinsDesiredStateAndCountsOnlySuccess", testAdmissionPinsDesiredStateAndCountsOnlySuccess},
       {"testAdmissionCanDropItsOwnCachePinToMakeProgress", testAdmissionCanDropItsOwnCachePinToMakeProgress},
       {"testActivationReceivesTheRestoreBoundary", testActivationReceivesTheRestoreBoundary},
+      {"testColdRetryRechecksImageCapacity", testColdRetryRechecksImageCapacity},
       {"testADroppedLeaseAsksForTheOmittedImagesPixels", testADroppedLeaseAsksForTheOmittedImagesPixels},
       {"testRefusedStartKeepsItsLeaseBesideAResidentLane", testRefusedStartKeepsItsLeaseBesideAResidentLane},
       {"testRefusedStartKeepsItsLeaseWhileMemoryIsPending", testRefusedStartKeepsItsLeaseWhileMemoryIsPending},
@@ -6886,6 +7019,7 @@ std::span<const test::TestCase> memoryTests() {
       {"testPrefixWaiterTakesNoLaneUntilThePrefixLands", testPrefixWaiterTakesNoLaneUntilThePrefixLands},
       {"testRequestBelowARunningPriorityTakesNoLane", testRequestBelowARunningPriorityTakesNoLane},
       {"testPressureRetryIsBackedOffWithoutProgress", testPressureRetryIsBackedOffWithoutProgress},
+      {"testHostExemptionDoesNotWakeAnotherWaiter", testHostExemptionDoesNotWakeAnotherWaiter},
       {"testAdmissionRetryWakesOnlyWhenTickCanRetry", testAdmissionRetryWakesOnlyWhenTickCanRetry},
       {"testDecodePreemptionReplaysCommittedHistoryWithoutRepeatingOutput",
        testDecodePreemptionReplaysCommittedHistoryWithoutRepeatingOutput},
@@ -6895,6 +7029,7 @@ std::span<const test::TestCase> memoryTests() {
       {"testResumedLaneRebuildsItsPointFromCachedKv(2)", [] { testResumedLaneRebuildsItsPointFromCachedKv(2); }},
       {"testAResumeWithoutTheImagesPrefixAsksForItsPixels", testAResumeWithoutTheImagesPrefixAsksForItsPixels},
       {"testAResumeLettingItsPrefixGoAsksForItsPixels", testAResumeLettingItsPrefixGoAsksForItsPixels},
+      {"testAResumeWhoseImageNoLongerFitsKeepsItsPrefix", testAResumeWhoseImageNoLongerFitsKeepsItsPrefix},
       {"testRefusedBuffersTakeAtMostOneStateOfExtents", testRefusedBuffersTakeAtMostOneStateOfExtents},
       {"testRefusedStateAsksAgainOnceAnExtentLeft", testRefusedStateAsksAgainOnceAnExtentLeft},
       {"testPausedPublicationInUseTakesNoKv", testPausedPublicationInUseTakesNoKv},

@@ -81,6 +81,17 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
+FITQ 1.0 format specification (https://github.com/Morrowmake/fitq)
+Copyright 2026 Morrowmake
+Creative Commons Attribution 4.0 International (CC BY 4.0)
+https://creativecommons.org/licenses/by/4.0/
+
+The phase constants and code parameters in runtime/metal/kernels/common/trellis.h
+and dev/tests/engine/OqhFixture.hpp come from sections 6.1-6.3 of the
+specification, and the tile checks in dev/tests/engine/trellis_test.mm from its
+section 6.8, adapted to C++ and Metal for Splash.
+https://github.com/Morrowmake/fitq/blob/794c838a678cc720d5cd69ebc80cf7ae52c1b2d7/FORMAT.md
+
 HumanEvalPack (https://huggingface.co/datasets/bigcode/humanevalpack)
 
 The prompts in dev/benchmarks/speed_prompts.json are prompts of HumanEvalPack

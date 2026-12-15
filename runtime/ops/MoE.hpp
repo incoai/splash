@@ -3,6 +3,7 @@
 #include "metal/CommandGraph.hpp"
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/MoE.h"
+#include "metal/abi/Trellis.h"
 #include "ops/LaneRows.hpp"
 #include "ops/Linear.hpp"
 #include "ops/ShortConvolution.hpp"
@@ -97,6 +98,8 @@ struct MoeShape final {
   // (kernels/common/softcapped_swiglu.h); 0 for silu(gate) * up.
   uint32_t gateSoftcap = 0;
   uint32_t upSoftcap = 0;
+  // At least one layer uses trellis experts (ops/MoE.cpp addTrellisExperts).
+  bool trellisExperts = false;
 
   [[nodiscard]] constexpr bool valid() const noexcept {
     // Experts of an intermediate width that fills 64-column tiles, and a
@@ -162,7 +165,7 @@ public:
   ExpertChunks() = default;
   // The chunks `planes`, a floor chunk of floorSlots slots and elastic
   // chunks of chunkSlots slots each, which hold `slots` slots of the routed
-  // segments gate, up and down: each planes of a GGUF_FMT_* format, slots * N
+  // segments gate, up and down: GGUF or trellis planes, slots * N
   // rows of K inputs. Throws unless there are 1 to MOE_EXPERT_MAX_CHUNKS
   // chunks, together `slots` slots or more, and each view of a chunk holds
   // its slots' planes (the floor chunk min(floorSlots, slots) slots, each
@@ -200,15 +203,17 @@ public:
                                 const QuantizedSegment &down) const noexcept;
 
 private:
+  friend struct MoE;
   // A routed segment's format and size, which a check of the views reads.
   struct Routed final {
     uint32_t formatId = 0;
     uint32_t outputSize = 0;
     uint32_t inputSize = 0;
+    uint32_t trellisCode = 0, rotIn = 0, rotOut = 0;
     bool operator==(const Routed &) const = default;
   };
   [[nodiscard]] static Routed routedOf(const QuantizedSegment &segment) noexcept {
-    return {segment.formatId, segment.outputSize, segment.inputSize};
+    return {segment.formatId, segment.outputSize, segment.inputSize, segment.trellisCode, segment.rotIn, segment.rotOut};
   }
 
   // The views of the first k chunks (planes[k - 1]), and k of the live
@@ -267,6 +272,8 @@ struct BlockMoeWeights final {
   // Views of the shared expert for a layer whose adapter updates it.
   Projection sharedGateProjection = {}, sharedUpProjection = {}, sharedDownProjection = {};
   bool sharedLora = false;
+  // Both halves of an oQh gate_up_proj share the input transform.
+  bool fusedTrellisGateUp = false;
 };
 // The one chunk of a block whose routed segments hold all its `slots`
 // experts, slot e expert e: its floor chunk, of floorSlots = chunkSlots =
@@ -309,6 +316,20 @@ public:
          shape.sharedSlices * ((rows + tileRows - 1) / tileRows);
 }
 
+// A trellis block's expert passes (ops/MoE.cpp addTrellisExperts, kernels/shared/trellis_moe.metal): the grouped
+// rows they rotate (a row per route, and a tile's rows less one more, which hold the rows a tile's last 16-row
+// fragment may read past its live rows) and the grouped input those take: the rows of the wider pass
+// input, 16-byte aligned, then their block sums, a sum per TRELLIS_ROTATION_MIN inputs at most.
+[[nodiscard]] constexpr uint64_t trellisGroupedRows(MoeShape shape, uint32_t rows, uint32_t tileRows) noexcept {
+  return uint64_t{rows} * shape.routesPerToken() + tileRows - 1;
+}
+[[nodiscard]] constexpr uint64_t trellisGroupedBytes(MoeShape shape, uint32_t rows, uint32_t tileRows) noexcept {
+  const uint64_t grouped = trellisGroupedRows(shape, rows, tileRows);
+  const uint32_t widest =
+      shape.hiddenSize > shape.expertIntermediateSize ? shape.hiddenSize : shape.expertIntermediateSize;
+  return (grouped * widest * 2 + 15) / 16 * 16 + grouped * (widest / TRELLIS_ROTATION_MIN) * sizeof(float);
+}
+
 struct MoeWorkspace final {
   uint64_t selectedExpertsBytes = 0;
   uint64_t routingWeightsBytes = 0;
@@ -338,9 +359,11 @@ struct MoeScratch final {
   // the route at each grouped row, each route's grouped row, and the grouped
   // rows' inputs, intermediates and outputs, whatever the tile; the inputs
   // and intermediates hold tileRows - 1 rows more, which a last tile's matmul
-  // may read past its live rows (moe_expert_slab.h). The router parks its
-  // fp32 scores in groupedInput until the gather claims it; a narrow step's
-  // holds the scores alone, its gate/up pass reading its rows in place.
+  // may read past its live rows (moe_expert_slab.h). An oQh block's passes
+  // rotate each pass's grouped rows into the grouped input, which holds them
+  // with their block sums (trellisGroupedBytes).
+  // The router parks its fp32 scores in groupedInput until the gather
+  // claims it. A narrow step stores only scores and reads inputs in place.
   metal::MetalBuffer tileDescriptors;
   metal::MetalBuffer tileCount;
   metal::MetalBuffer groupedRoutes;
@@ -427,6 +450,9 @@ struct MoeConfig final {
   // one K partition count for both passes and at most
   // MOE_CHAINED_MAX_DOWN_COLUMNS down column tiles (selectMoe).
   bool chainedPasses = false;
+  // A trellis block's passes stage their decoded weights in threadgroup
+  // memory (kernels/shared/trellis_moe.metal's `s` instances, ops::trellisStaged).
+  bool trellisStaged = false;
   bool operator==(const MoeConfig &) const = default;
 };
 

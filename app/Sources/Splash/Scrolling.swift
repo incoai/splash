@@ -98,12 +98,10 @@ private struct Scroller<Content: View>: NSViewRepresentable {
             content
                 .fixedSize(horizontal: false, vertical: true)
                 // The sections animate their own changes, so the page's outer edge can jump
-                // to its new height. Give its marker the same SwiftUI motion as the rows.
+                // to its new height. Move its end with the same SwiftUI motion as the rows.
                 .background {
                     GeometryReader { size in
-                        ViewAnchor { coordinator.foot = $0 }
-                            .frame(width: 1, height: 1)
-                            .offset(y: size.size.height - 1)
+                        PageEnd(height: size.size.height, coordinator: coordinator)
                             .animation(Motion.settle, value: size.size.height)
                     }
                 }
@@ -112,20 +110,28 @@ private struct Scroller<Content: View>: NSViewRepresentable {
         }
     }
 
-    @MainActor
-    final class Coordinator: NSObject {
-        weak var scroll: NSScrollView?
-        weak var foot: NSView?
+    /// SwiftUI moves the page in its own layout pass. Follow that frame's height
+    /// directly so the scroll never waits another display tick to catch up.
+    private struct PageEnd: View, Animatable {
+        var height: CGFloat
+        let coordinator: Coordinator
 
-        private var drawnHeight: CGFloat? {
-            guard let document = scroll?.documentView, let foot else { return nil }
-            return foot.convert(foot.bounds, to: document).maxY
+        nonisolated var animatableData: CGFloat {
+            get { height }
+            set { height = newValue }
         }
 
-        /// The scroll to the content's new end under way (`measured`): from where, to where, the
-        /// final and drawn heights, when it began and where the clip was last placed.
-        private var glide: (from: CGFloat, to: CGFloat, height: CGFloat, startHeight: CGFloat, began: CFTimeInterval, placed: CGFloat)?
-        private var link: CADisplayLink?
+        var body: some View {
+            Color.clear.onChange(of: height.rounded(), initial: true) { _, at in coordinator.drew(at) }
+        }
+    }
+
+    @MainActor
+    final class Coordinator {
+        weak var scroll: NSScrollView?
+        private var drawnHeight: CGFloat?
+        /// Starting and final scroll positions, target and initial heights and where we last scrolled.
+        private var glide: (from: CGFloat, to: CGFloat, height: CGFloat, startHeight: CGFloat, placed: CGFloat)?
 
         /// Makes the document as tall as its content. A content that gets shorter than where the
         /// page is scrolled to, as a notice going above while the page shows its end, moves up
@@ -136,48 +142,36 @@ private struct Scroller<Content: View>: NSViewRepresentable {
         func measured(_ height: CGFloat) {
             guard let scroll, let document = scroll.documentView else { return }
             let size = NSSize(width: scroll.contentView.bounds.width, height: max(1, height.rounded(.up)))
-            guard document.frame.size != size else { return stop() }
+            glide = nil
+            guard document.frame.size != size else { return }
             let clip = scroll.contentView
             let end = max(size.height - clip.bounds.height + scroll.contentInsets.bottom, -scroll.contentInsets.top)
             if !Motion.reduced, size.width == document.frame.width, clip.bounds.minY > end + 0.5,
                let start = drawnHeight, start > size.height {
-                glide = (clip.bounds.minY, end, size.height, start, CACurrentMediaTime(), clip.bounds.minY)
-                if link == nil {
-                    link = scroll.displayLink(target: self, selector: #selector(step))
-                    link?.add(to: .main, forMode: .common)
-                }
+                glide = (clip.bounds.minY, end, size.height, start, clip.bounds.minY)
                 return
             }
-            stop()
             document.setFrameSize(size)
         }
 
-        @objc private func step(_ link: CADisplayLink) {
-            guard let scroll, let document = scroll.documentView, let glide else { return stop() }
+        func drew(_ at: CGFloat) {
+            drawnHeight = at
+            guard let scroll, let document = scroll.documentView, let glide else { return }
             let clip = scroll.contentView
             // Scrolled by the reader since: the content takes its height, as far as it goes.
             if abs(clip.bounds.minY - glide.placed) > 0.5 {
                 document.setFrameSize(NSSize(width: document.frame.width, height: glide.height))
-                return stop()
+                self.glide = nil
+                return
             }
-            // The content can start moving a frame after the click, later on a busy main
-            // thread. Move the same share of the way as the end of the content.
-            let at = drawnHeight ?? glide.height
             let visible = clip.bounds.height - scroll.contentInsets.bottom
-            let done = at <= glide.height || link.targetTimestamp - glide.began >= Motion.settleSeconds * 2
+            let done = at <= glide.height
             let share = max(0, (glide.startHeight - at) / (glide.startHeight - glide.height))
             let y = done ? glide.to : glide.from + (glide.to - glide.from) * share
             document.setFrameSize(NSSize(width: document.frame.width, height: done ? glide.height : max(glide.height, (y + visible).rounded(.up))))
             clip.setBoundsOrigin(NSPoint(x: clip.bounds.minX, y: y))
             scroll.reflectScrolledClipView(clip)
-            self.glide?.placed = clip.bounds.minY
-            if done { stop() }
-        }
-
-        private func stop() {
-            link?.invalidate()
-            link = nil
-            glide = nil
+            if done { self.glide = nil } else { self.glide?.placed = clip.bounds.minY }
         }
 
         /// Ends the content `bottom` above the scroll view's bottom edge.
