@@ -53,9 +53,9 @@ struct FakeRuntime {
     var chats: URL { root.appending(path: "chats") }
 
     /// An app's state on this runtime, its logs and defaults in the runtime's folder, its API key in
-    /// a Keychain service of its own (`Keychain.forTests`).
-    @MainActor func state() -> AppState {
+    /// a Keychain service of its own (`Keychain.forTests`), and its fans on `fanControl`.
+    @MainActor func state(fanControl: any FanControlBackend = FanControlRecorder()) -> AppState {
         AppState(runtime: Runtime(root: root), folders: .init(logs: root, chats: chats), keychain: .forTests(),
-                 defaults: .kept(in: root), shell: { .bare })
+                 defaults: .kept(in: root), shell: { .bare }, fanControl: fanControl)
     }
 }

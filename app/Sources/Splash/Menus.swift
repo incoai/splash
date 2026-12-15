@@ -10,6 +10,7 @@ struct MenuBarPanel: View {
     /// The height of the Model rows, all of them, which the panel shows up to its limit.
     @State private var modelRows: CGFloat = 0
     @State private var agents = false
+    @State private var fanModes = false
 
     var body: some View {
         let server = state.server
@@ -68,6 +69,16 @@ struct MenuBarPanel: View {
                     }
                     .frame(height: min(modelRows, 280))
                     .scrollBounceBehavior(.basedOnSize)
+                }
+            }
+            if !state.fanless {
+                PanelRow(title: "Fan Mode", shortcut: state.fanMode.title, open: fanModes) { fanModes.toggle() }
+                if fanModes {
+                    ForEach(FanMode.offered(fanless: false)) { mode in
+                        PanelRow(title: mode.title, indent: true, check: mode == state.fanMode) {
+                            state.setFanMode(mode)
+                        }
+                    }
                 }
             }
             if let stop = state.stopItem {
