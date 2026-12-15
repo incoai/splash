@@ -7,27 +7,26 @@ import re
 from pathlib import Path
 
 
-def read(path):
-    """A nonempty weight-digests record with one entry per component."""
-    data = path.read_bytes().decode("utf-8")
+def parse_digests(data):
+    """Validate a weight-digests record before indexing by component."""
     images = json.loads(data)
     if not isinstance(images, list) or not images:
         raise ValueError("expected a nonempty list of weight images")
-    seen = set()
+    digests = {}
     for image in images:
         if not (
             isinstance(image, dict)
             and isinstance(image.get("component"), str)
             and image["component"]
-            and image["component"] not in seen
+            and image["component"] not in digests
             and type(image.get("bytes")) is int
             and image["bytes"] > 0
             and isinstance(image.get("sha256"), str)
             and re.fullmatch("[0-9a-f]{64}", image["sha256"])
         ):
             raise ValueError("invalid or repeated weight image")
-        seen.add(image["component"])
-    return data
+        digests[image["component"]] = image["sha256"]
+    return digests
 
 
 def check(root, models, runners):
@@ -52,7 +51,8 @@ def check(root, models, runners):
             if not runners and not path.exists():
                 continue
             try:
-                data = read(path)
+                data = path.read_bytes().decode("utf-8")
+                parse_digests(data)
             except (OSError, ValueError) as error:
                 print(f"{path}: {error}")
                 failed = True

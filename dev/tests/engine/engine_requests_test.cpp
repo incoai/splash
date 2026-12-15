@@ -99,6 +99,30 @@ void testColdRequestReportsTheBlocksItReadFromTheCache() {
           "a cold request did not report the cached blocks it read");
 }
 
+// The initial mask can itself end a request. It selects from the saved
+// prompt row without reading the pages swapped in after prefill.
+void testInitialMaskDefersCountingSwappedPagesUntilDecode() {
+  test::EngineHarness h({.pages = 64});
+  std::vector<uint32_t> prompt(100, 7);
+  h.engine.submit(request(1, prompt));
+  h.runUntilIdle();
+  auto next = constrainedRequest(2);
+  std::fill(prompt.begin() + 69, prompt.end(), 9);
+  next.prompt = prompt;
+  h.engine.submit(std::move(next));
+  h.runUntil([&] { return h.events.maskRequests.size() == 1; }, "missing initial mask");
+  const std::array<uint32_t, 1> mask{1};
+  h.engine.provideMask(2, mask, {});
+  require(h.tick() && h.engine.commandInFlight() && !h.engine.snapshot().deduplicatedKvTokens,
+          "initial selection counted pages before reading them");
+  h.runUntil([&] { return h.events.maskRequests.size() == 2; }, "missing verify mask");
+  h.engine.provideMask(2, mask, {});
+  h.runUntilIdle();
+  require(h.events.deduplicatedTokens.at(2) == 2 * KvCache::pageTokens &&
+              h.engine.snapshot().deduplicatedKvTokens == 2 * KvCache::pageTokens,
+          "the first forward did not count the swapped pages exactly once");
+}
+
 // Requests of different cache salts share nothing: concurrent ones each
 // compute their prefix instead of waiting for another's state, and a later
 // one restores only a state of its own salt and swaps no other salt's
@@ -3402,8 +3426,8 @@ void testReplayFindsItsOwnBlocks() {
 // cached past the blocks it published: it reads the KV of the blocks it
 // restores there, which the other request computed, and counts it though it
 // started cold.
-void testResumePastItsBlocksCountsAnotherRequestsKv() {
-  test::EngineHarness h({.pages = 1024});
+void checkResumePastItsBlocks(uint32_t firstRows) {
+  test::EngineHarness h({.pages = 1024, .shape = test::commandShape(firstRows)});
   Executor &executor = h.model;
   Events &events = h.events;
   engine::Engine &engine = h.engine;
@@ -3418,7 +3442,7 @@ void testResumePastItsBlocksCountsAnotherRequestsKv() {
   engine.submit(std::move(background));
   double now = 1;
   tickUntil(h, now,
-            [&] { return !engine.commandInFlight() && executor.prefillRows == 2048; },
+            [&] { return !engine.commandInFlight() && executor.prefillRows == firstRows; },
             "the lane did not prefill its first chunk");
   // A Normal request of the same prompt suspends the lane, which resumes
   // only once that request has computed the prompt and completed.
@@ -3434,13 +3458,19 @@ void testResumePastItsBlocksCountsAnotherRequestsKv() {
               events.starts == std::vector<uint32_t>{0, 0} && events.completedCount == 2 &&
               events.failedCount == 0,
           "the lane did not resume from the Normal request's replay point");
-  // The Normal request read the lane's first chunk. The lane read the blocks
+  // The Normal request read only whole pages of the first chunk. The lane read the blocks
   // the Normal request computed past it: those it restored, and the last
   // one, which it computed and then found cached.
-  require(events.deduplicatedTokens.at(2) == 2048 &&
-              events.deduplicatedTokens.at(1) == prompt.size() - 2048 &&
+  const uint32_t published = firstRows / KvCache::pageTokens * KvCache::pageTokens;
+  require(events.deduplicatedTokens.at(2) == published &&
+              events.deduplicatedTokens.at(1) == prompt.size() - published &&
               engine.snapshot().deduplicatedKvTokens == prompt.size(),
           "a resume did not count the blocks another request computed");
+}
+
+void testResumePastItsBlocksCountsAnotherRequestsKv() {
+  checkResumePastItsBlocks(2048);
+  checkResumePastItsBlocks(2047);
 }
 
 void testPrefillCanCompleteTheRequest() {
@@ -3728,6 +3758,8 @@ std::span<const test::TestCase> requestsTests() {
       {"testColdRequestReportsTheBlocksItReadFromTheCache", testColdRequestReportsTheBlocksItReadFromTheCache},
       {"testBlocksFoundCachedAfterTheLastCommandAreNotReported",
        testBlocksFoundCachedAfterTheLastCommandAreNotReported},
+      {"testInitialMaskDefersCountingSwappedPagesUntilDecode",
+       testInitialMaskDefersCountingSwappedPagesUntilDecode},
       {"testCacheSaltsShareNothing", testCacheSaltsShareNothing},
       {"testSharedPrefillRebuildsTheMissingJunctionOnce", testSharedPrefillRebuildsTheMissingJunctionOnce},
       {"testSharedPrefillReleasesDifferentJunctionsIndependently",

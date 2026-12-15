@@ -1243,8 +1243,9 @@ class NativeBackendContractTests(unittest.TestCase):
         with mock.patch.object(
             threading.Thread, "start", side_effect=RuntimeError("cannot start thread")
         ):
-            with self.assertRaisesRegex(RuntimeError, "cannot start thread"):
-                transport.status(timeout=0.01)
+            status = transport.status(timeout=0.01)
+            self.assertFalse(status["ready"])
+            self.assertTrue(status["transport"]["status_stale"])
         self.assertIsNone(transport.recovery)
         self.assertTrue(transport.refresh_due)
 

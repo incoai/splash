@@ -98,7 +98,7 @@ StreamableWeights streamableWeights(const std::filesystem::path &root, const Mod
           addGgufParts(weights, root, target.file(), layout, streams);
           return weights;
         }
-        const SafetensorsCheckpoint checkpoint(directory);
+        const SafetensorsCheckpoint checkpoint(directory, SourceContents::Files, &descriptor.oqh);
         const SafetensorsTargetPlan plan = safetensorsTargetPlan(layout, descriptor.integerSchemes);
         return targetWeights(
             layout,

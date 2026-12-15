@@ -27,6 +27,8 @@ struct StepResult final {
   // The output tokens the command committed for the lane
   // (ModelStepResult::outputTokens).
   uint32_t committedTokens = 0;
+  // A resumed prefill that reached only rows completed before suspension.
+  bool replayOnly = false;
 };
 
 // Where a request's committed KV lives, chosen at admission and kept across
