@@ -12,6 +12,8 @@ import numpy as np
 
 from server import frontend, images, protocol
 from server.chat_format import GEMMA4
+from server.chat_messages import normalize_messages
+from server.errors import APIError
 
 
 def reference_size(height, width, patch=16, max_patches=2520, pool=3):
@@ -64,6 +66,20 @@ class Gemma4SizeTest(unittest.TestCase):
                     reference_size(height, width),
                 )
 
+    def test_every_supported_budget_sizes_as_the_processor(self):
+        for budget in images.GEMMA4_SOFT_TOKEN_CHOICES:
+            for height, width in ((1080, 1920), (517, 211), (3000, 20)):
+                with self.subTest(budget=budget, height=height, width=width):
+                    self.assertEqual(
+                        images.gemma4_size(height, width, budget * 9),
+                        reference_size(height, width, max_patches=budget * 9),
+                    )
+        # The largest budget's grid fits its position tables' 10240 rows a side
+        # and the engine's patch limit.
+        prepared = images.prepare_gemma4(png(1080, 1920), soft_tokens=1120)
+        self.assertLessEqual(prepared.tokens, 1120)
+        self.assertLessEqual(prepared.grid_height * prepared.grid_width, 16384)
+
     def test_prepared_grid_is_whole_pooling_windows_within_the_budget(self):
         prepared = images.prepare_gemma4(png(1080, 1920))
         self.assertEqual(prepared.grid_height % 3, 0)
@@ -107,6 +123,65 @@ class Gemma4PlaceholderTest(unittest.TestCase):
         request = protocol.RequestFrame.__new__(protocol.RequestFrame)
         object.__setattr__(request, "image_spans", spans)
         protocol._image_spans_check(request, len(tokens))
+
+
+class Gemma4BudgetTest(unittest.TestCase):
+    """A request's image budget: image_url.max_soft_tokens, else its detail,
+    else the server's (--image-soft-tokens), checked against the tower's
+    choices; a tower without a budget ignores it."""
+
+    @staticmethod
+    def messages(*image_urls):
+        content = [{"type": "image_url", "image_url": url} for url in image_urls]
+        return normalize_messages([{"role": "user", "content": content}], vision=True)
+
+    def budgets(self, image_format, *image_urls, default=280):
+        app = frontend.Frontend.__new__(frontend.Frontend)
+        app.image_format = image_format
+        app.image_soft_tokens = default
+        return app._image_budgets(self.messages(*image_urls))
+
+    def test_budget_of_each_image(self):
+        url = "data:image/png;base64,"
+        self.assertEqual(
+            self.budgets(
+                images.GEMMA4_IMAGES,
+                {"url": url},
+                {"url": url, "detail": "low"},
+                {"url": url, "detail": "high"},
+                {"url": url, "detail": "auto"},
+                {"url": url, "max_soft_tokens": 560, "detail": "low"},
+                url,
+                default=140,
+            ),
+            [140, 70, 1120, 140, 560, 140],
+        )
+        self.assertEqual(
+            self.budgets(images.QWEN_IMAGES, {"url": url, "detail": "low"}), [0]
+        )
+        for refused in ({"url": url, "max_soft_tokens": 300},):
+            with self.assertRaises(APIError):
+                self.budgets(images.GEMMA4_IMAGES, refused)
+        for malformed in (
+            {"url": url, "detail": "medium"},
+            {"url": url, "max_soft_tokens": "70"},
+        ):
+            with self.assertRaises(APIError):
+                self.messages(malformed)
+
+    def test_cache_keeps_each_budget_apart(self):
+        cache = images.ImageCache(images.prepare_gemma4)
+        payload = png(517, 211)
+        small = cache.describe(payload, images.MAX_PIXELS, 70)
+        large = cache.describe(payload, images.MAX_PIXELS, 1120)
+        self.assertEqual((small.soft_tokens, large.soft_tokens), (70, 1120))
+        self.assertLessEqual(small.tokens, 70)
+        self.assertGreater(large.tokens, 280)
+        self.assertNotEqual(small.digest_lo, large.digest_lo)
+        self.assertEqual(
+            len(cache.prepare(payload, images.MAX_PIXELS, soft_tokens=70).pixels),
+            small.grid_height * small.grid_width * 768,
+        )
 
 
 if __name__ == "__main__":

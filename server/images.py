@@ -84,6 +84,8 @@ class PreparedImage:
     # The side, in patches, of the square of patches one token covers: 2
     # (Qwen's and Inkling's merge), 3 (Gemma 4's pooling).
     merge: int = MERGE
+    # The token budget it was prepared within (ImageCache.prepare); 0, none.
+    soft_tokens: int = 0
 
     @property
     def tokens(self) -> int:
@@ -416,9 +418,12 @@ def prepare_inkling(payload: bytes, max_pixels: int = MAX_PIXELS) -> PreparedIma
 
 
 # Gemma 4's tower: 16-pixel patches pooled 3x3 into one soft token, at most
-# 280 tokens an image (its processor's max_soft_tokens).
+# max_soft_tokens an image: one of its processor's supported budgets
+# (mlx-vlm's _SUPPORTED_SOFT_TOKENS), 280 its processor_config's default. Its
+# position tables' 10240 rows cover the largest's 1120 x 9 patches.
 GEMMA4_POOL = 3
 GEMMA4_SOFT_TOKENS = 280
+GEMMA4_SOFT_TOKEN_CHOICES = (70, 140, 280, 560, 1120)
 
 
 def gemma4_size(height: int, width: int, max_patches: int) -> tuple[int, int]:
@@ -485,17 +490,22 @@ class ImageFormat:
     of a payload within a pixel cap, and whether a checkpoint may leave its
     processor's configuration out (defaulted): Inkling2ImageProcessor's is its
     class's defaults alone, which an MLX conversion does not save, while a
-    Qwen processor's sizes are its checkpoint's."""
+    Qwen processor's sizes are its checkpoint's. A tower that takes a
+    per-image token budget lists its choices (soft_tokens), which its
+    preparation takes as its soft_tokens argument."""
 
     name: str
     patch: int
     prepare: Callable[[bytes, int], PreparedImage]
     defaulted: bool = False
+    soft_tokens: tuple[int, ...] = ()
 
 
 QWEN_IMAGES = ImageFormat("qwen", PATCH, prepare)
 INKLING_IMAGES = ImageFormat("inkling", INKLING_PATCH, prepare_inkling, defaulted=True)
-GEMMA4_IMAGES = ImageFormat("gemma4", PATCH, prepare_gemma4)
+GEMMA4_IMAGES = ImageFormat(
+    "gemma4", PATCH, prepare_gemma4, soft_tokens=GEMMA4_SOFT_TOKEN_CHOICES
+)
 
 
 class ImageCache:
@@ -516,19 +526,27 @@ class ImageCache:
         self._descriptions = LRUCache(self.DESCRIPTIONS, self.DESCRIPTIONS)
 
     @staticmethod
-    def key(payload: bytes, max_pixels: int) -> bytes:
+    def key(payload: bytes, max_pixels: int, soft_tokens: int = 0) -> bytes:
         """What the cache keeps the image of `payload` prepared within
-        `max_pixels` by."""
-        return hashlib.sha256(struct.pack("<I", max_pixels) + payload).digest()
+        `max_pixels` and a token budget (none: 0) by."""
+        return hashlib.sha256(
+            struct.pack("<II", max_pixels, soft_tokens) + payload
+        ).digest()
 
-    def prepare(self, payload: bytes, max_pixels: int, key=None) -> PreparedImage:
-        """The image of `payload` prepared within `max_pixels`; `key` is its
-        key, where the caller has it."""
-        key = key or self.key(payload, max_pixels)
+    def prepare(
+        self, payload: bytes, max_pixels: int, key=None, soft_tokens: int = 0
+    ) -> PreparedImage:
+        """The image of `payload` prepared within `max_pixels` and, for a
+        tower that takes one (ImageFormat.soft_tokens), `soft_tokens`; `key`
+        is its key, where the caller has it."""
+        key = key or self.key(payload, max_pixels, soft_tokens)
         with self._lock:
             prepared = self._entries.get(key)
         if prepared is None:
-            prepared = self._prepare(payload, max_pixels)
+            budget = {"soft_tokens": soft_tokens} if soft_tokens else {}
+            prepared = replace(
+                self._prepare(payload, max_pixels, **budget), soft_tokens=soft_tokens
+            )
             with self._lock:
                 self._entries.put(key, prepared, len(prepared.pixels))
         with self._lock:
@@ -536,14 +554,19 @@ class ImageCache:
                 self._descriptions.put(key, replace(prepared, pixels=b""), 1)
         return prepared
 
-    def describe(self, payload: bytes, max_pixels: int) -> PreparedImage:
-        """The image of `payload` prepared within `max_pixels`, without its
-        pixels (empty): prepared only where the cache does not remember it,
-        which it does longer than its pixels."""
-        key = self.key(payload, max_pixels)
+    def describe(
+        self, payload: bytes, max_pixels: int, soft_tokens: int = 0
+    ) -> PreparedImage:
+        """The image of `payload` prepared within `max_pixels` (and
+        `soft_tokens`, as prepare), without its pixels (empty): prepared only
+        where the cache does not remember it, which it does longer than its
+        pixels."""
+        key = self.key(payload, max_pixels, soft_tokens)
         with self._lock:
             described = self._descriptions.get(key)
-        return described or replace(self.prepare(payload, max_pixels, key), pixels=b"")
+        return described or replace(
+            self.prepare(payload, max_pixels, key, soft_tokens), pixels=b""
+        )
 
     def stats(self) -> dict:
         with self._lock:

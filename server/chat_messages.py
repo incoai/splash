@@ -58,10 +58,43 @@ def image_urls(messages):
     ]
 
 
-def image_part(url):
+def image_soft_tokens(messages):
+    """Each image's requested token budget, as image_urls orders them, or
+    None for the server's (image_part)."""
+    return [
+        part["image_url"].get("max_soft_tokens")
+        for message in messages
+        if isinstance(message.get("content"), list)
+        for part in message["content"]
+        if part.get("type") == "image_url"
+    ]
+
+
+# OpenAI's image detail as a token budget for a tower that takes one: low its
+# fewest, high its most, auto the server's.
+DETAIL_SOFT_TOKENS = {"low": 70, "high": 1120, "auto": None}
+
+
+def image_part(url, image_url=None):
+    """The canonical part of an image at `url`; its budget, where the
+    request's image_url object asks for one: max_soft_tokens, else its
+    detail (DETAIL_SOFT_TOKENS). The frontend checks it against the served
+    tower's choices."""
     if not isinstance(url, str):
         raise APIError(400, "invalid image content part")
-    return {"type": "image_url", "image_url": {"url": url}}
+    options = image_url if isinstance(image_url, dict) else {}
+    budget = options.get("max_soft_tokens")
+    if budget is None:
+        detail = options.get("detail")
+        if detail is not None and detail not in DETAIL_SOFT_TOKENS:
+            raise APIError(400, "image detail must be low, high or auto")
+        budget = DETAIL_SOFT_TOKENS.get(detail)
+    elif isinstance(budget, bool) or not isinstance(budget, int):
+        raise APIError(400, "image max_soft_tokens must be an integer")
+    part = {"url": url}
+    if budget is not None:
+        part["max_soft_tokens"] = budget
+    return {"type": "image_url", "image_url": part}
 
 
 def media_content(parts, *, apart):
@@ -101,7 +134,7 @@ def _user_content(content, vision, apart):
             _require_vision("image", vision)
             image_url = part.get("image_url")
             url = image_url.get("url") if isinstance(image_url, dict) else image_url
-            parts.append(image_part(url))
+            parts.append(image_part(url, image_url))
         elif kind in TEXT_PARTS:
             parts.append({"type": "text", "text": _part_text(part)})
         elif kind == "file":

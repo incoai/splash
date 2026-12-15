@@ -410,8 +410,7 @@ def parse_ane_dense_ffn(value):
         rows = 0
     if not MIN_ANE_DENSE_FFN_ROWS <= rows <= MAX_ANE_DENSE_FFN_ROWS:
         raise argparse.ArgumentTypeError(
-            f"must be rows from {MIN_ANE_DENSE_FFN_ROWS} to "
-            f"{MAX_ANE_DENSE_FFN_ROWS}"
+            f"must be rows from {MIN_ANE_DENSE_FFN_ROWS} to {MAX_ANE_DENSE_FFN_ROWS}"
         )
     return rows
 
@@ -1105,6 +1104,22 @@ SERVE_OPTIONS = (
         ),
         engine=EngineArgument(
             "--max-image-patches", text=lambda pixels: str(images.max_patches(pixels))
+        ),
+        needs="vision",
+    ),
+    ServeOption(
+        "--image-soft-tokens",
+        "requests",
+        dict(
+            type=int,
+            choices=images.GEMMA4_SOFT_TOKEN_CHOICES,
+            default=images.GEMMA4_SOFT_TOKENS,
+            metavar="TOKENS",
+            help="for Gemma 4, the soft tokens an image takes when its request "
+            "names no budget (image_url.max_soft_tokens, or detail: low 70, "
+            "high 1120), one of "
+            + ", ".join(map(str, images.GEMMA4_SOFT_TOKEN_CHOICES))
+            + f" (default: {images.GEMMA4_SOFT_TOKENS})",
         ),
         needs="vision",
     ),

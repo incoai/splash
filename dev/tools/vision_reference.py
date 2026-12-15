@@ -784,14 +784,17 @@ def encode_gemma4(
         values = rms(project(normalized, "self_attn.v_proj").reshape(heads), eps)
         queries = gemma4_rope(queries, cols, rows, layout.rope_theta)
         keys = gemma4_rope(keys, cols, rows, layout.rope_theta)
-        # Its attention is unscaled: the q/k norms set the logits' size.
-        scores = np.einsum("qhd,khd->hqk", queries, keys)
-        scores -= scores.max(axis=-1, keepdims=True)
-        probabilities = np.exp(scores)
-        probabilities /= probabilities.sum(axis=-1, keepdims=True)
-        context = np.einsum("hqk,khd->qhd", probabilities, values).reshape(
-            tokens, layout.hidden
-        )
+        # Its attention is unscaled: the q/k norms set the logits' size. A
+        # head at a time, so the largest budget's 10080 patches hold one
+        # head's scores (400 MB) at once.
+        context = np.empty_like(queries)
+        for head in range(queries.shape[1]):
+            scores = queries[:, head] @ keys[:, head].T
+            scores -= scores.max(axis=-1, keepdims=True)
+            np.exp(scores, out=scores)
+            scores /= scores.sum(axis=-1, keepdims=True)
+            context[:, head] = scores @ values[:, head]
+        context = context.reshape(tokens, layout.hidden)
         attention = project(context, "self_attn.o_proj")
         x = x + rms(attention, eps, weights[p + "post_attention_layernorm.weight"])
         normalized = rms(x, eps, weights[p + "pre_feedforward_layernorm.weight"])

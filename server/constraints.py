@@ -278,10 +278,14 @@ def check_capabilities(tokenizer, chat_format, ready):
                 "the native model serves images, but its chat template has no "
                 "image placeholder"
             )
-        for text in (pad, chat_format.image_open, chat_format.image_close):
+        for role, text in (
+            ("placeholder", pad),
+            ("opening", chat_format.image_open),
+            ("closing", chat_format.image_close),
+        ):
             if text and len(tokenizer.encode(text, add_special_tokens=False)) != 1:
                 raise TokenizerContractError(
-                    f"tokenizer must encode the image token {text!r} as one token"
+                    f"tokenizer must encode the image {role} {text!r} as one token"
                 )
 
 

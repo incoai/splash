@@ -2,7 +2,8 @@
 """Gemma 4's vision tower: Splash's fp32 reference (vision_reference.py
 encode_gemma4, the specification its Metal encoder is graded against) against
 mlx-vlm's (models/gemma4 VisionModel and embed_vision), both on the CPU, on a
-tiny random-weight config and images both prepare: mlx-vlm's
+tiny random-weight config (the checkpoint's 10240-row position tables) and
+images both prepare at the budgets 70, 280 and 1120 soft tokens: mlx-vlm's
 Gemma4ImageProcessor and Splash's server/images.py prepare_gemma4, whose pixels
 must be the same bytes.
 
@@ -19,6 +20,8 @@ Runs under a Python with mlx and mlx_vlm (oMLX's):
         dev/tools/gemma4_vision_parity.py [--log FILE]
 
 It loads no checkpoint, and runs no Metal: mlx's default device is the CPU.
+The 1120 budget's 10080 patches take mlx-vlm's CPU attention to a peak
+footprint near 15 GB (measured, /usr/bin/time -l) for about 25 s.
 """
 
 import argparse
@@ -34,7 +37,7 @@ sys.path.insert(0, str(ROOT))
 
 from dev.tools import vision_reference as ref  # noqa: E402
 
-TOOL_REV = 2
+TOOL_REV = 3
 # Fp32 against fp32: far above summation-order noise, far below a wrong
 # weight's effect (the controls).
 MAX_ABS_RATIO = 1e-4
@@ -54,14 +57,18 @@ TINY = {
     "rms_norm_eps": 1e-6,
     "patch_size": 16,
     "pooling_kernel_size": 3,
-    "position_embedding_size": 64,
-    "default_output_length": 70,
+    # The checkpoint's table rows, which the largest budget's sides need.
+    "position_embedding_size": 10240,
+    "default_output_length": 280,
     "standardize": True,
     "rope_parameters": {"rope_theta": 100.0, "rope_type": "default"},
 }
 TEXT_HIDDEN = 256
-SOFT_TOKENS = 70
+# Soft-token budgets (images.GEMMA4_SOFT_TOKEN_CHOICES): the fewest, the
+# default and the most; each image is scaled to fill its budget.
+BUDGETS = (70, 280, 1120)
 IMAGES = ((200, 300), (517, 211), (64, 64))
+CONTROL = (280, "200x300")
 
 
 def log(stream, event, **fields):
@@ -198,11 +205,13 @@ def main() -> int:
         layout = ref.Gemma4Layout.of(
             {"vision_config": TINY, "text_config": {"hidden_size": TEXT_HIDDEN}}
         )
-        processor = Gemma4ImageProcessor(max_soft_tokens=SOFT_TOKENS)
-        for height, width in IMAGES:
+        for budget, (height, width) in (
+            (budget, size) for budget in BUDGETS for size in IMAGES
+        ):
             name = f"{height}x{width}"
+            processor = Gemma4ImageProcessor(max_soft_tokens=budget)
             payload = image_bytes(height, width)
-            prepared = images.prepare_gemma4(payload, soft_tokens=SOFT_TOKENS)
+            prepared = images.prepare_gemma4(payload, soft_tokens=budget)
             data, soft = processor(Image.open(io.BytesIO(payload)))
             values = np.asarray(data["pixel_values"], np.float32)[0]
             pixels = np.frombuffer(prepared.pixels, np.uint8).reshape(
@@ -214,6 +223,7 @@ def main() -> int:
             log(
                 stream,
                 "preprocessing",
+                budget=budget,
                 image=name,
                 grid=f"{prepared.grid_height}x{prepared.grid_width}",
                 tokens=prepared.tokens,
@@ -228,6 +238,7 @@ def main() -> int:
                 stream,
                 "result",
                 tool_rev=TOOL_REV,
+                budget=budget,
                 image=name,
                 comparison="exact",
                 passed=passed,
@@ -240,13 +251,14 @@ def main() -> int:
                 stream,
                 "result",
                 tool_rev=TOOL_REV,
+                budget=budget,
                 image=name,
                 comparison="bf16_projector",
                 passed=passed,
                 **fields(metrics),
             )
             failures += not passed
-            if name != "200x300":
+            if (budget, name) != CONTROL:
                 continue
             # Controls: mistakes the encoder could make, which must fail.
             table = "vision_tower.patch_embedder.position_embedding_table"
