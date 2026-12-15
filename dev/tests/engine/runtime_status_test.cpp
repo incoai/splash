@@ -328,6 +328,8 @@ StatusInputs representativeStatus() {
   executorTelemetry.idleCachedCells = 4;
   executorTelemetry.idleDraftRings = 2;
   executorTelemetry.idleContextWindows = 3;
+  executorTelemetry.sealedBlocks = 7;
+  executorTelemetry.sealPayloadBits = 2;
   executorTelemetry.targetPrefillRows = 10000;
   executorTelemetry.draftContextRowsActive = 2048;
   executorTelemetry.draftContextRowsMaterialization = 31;

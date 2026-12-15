@@ -924,6 +924,9 @@ struct ModelTelemetry final {
   // Blocks the state lanes' SealKV seal walks have stored (ops::SealKvStore):
   // completed context blocks this runtime sealed from the pool's pages.
   uint64_t sealedBlocks = 0;
+  // The payload bits (--seal-payload-bits) each sealed code's K and V carry,
+  // as configured whether or not a seal walk has stored anything yet.
+  uint32_t sealPayloadBits = 0;
   // Whether decode cycles' rows follow the step costs and the verify
   // budget's acceptance (--verify-rows auto): the rows of the steps they
   // choose, rather than every row of a draft's block a lane.

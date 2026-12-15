@@ -849,7 +849,7 @@ std::string runtimeStatusJson(const StatusStart &start, const StatusSample &samp
     w.key("kv");
     writeKv(w, core.resources);
     w.key("seal_kv");
-    w.object([&] { w.field("sealed_blocks", executorTelemetry.sealedBlocks); });
+    w.object([&] { w.field("sealed_blocks", executorTelemetry.sealedBlocks).field("payload_bits", executorTelemetry.sealPayloadBits); });
     w.key("state");
     writeState(w, core.resources, executorTelemetry);
     w.key("disk");
