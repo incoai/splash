@@ -154,6 +154,7 @@ public:
   void holdPage(uint32_t page);
   void unholdPage(uint32_t page);
   [[nodiscard]] bool held(uint64_t blockId) const;
+  [[nodiscard]] uint32_t activeUsers(uint64_t blockId) const { return block(blockId).activeUsers; }
   // What the copies of held blocks' K/V (kvCopied) take of the quota
   // (KvDiskSlot::bytes): the copies of active KV (model::DiskBudget::commit),
   // each once however many requests hold its block. A copy of another
@@ -204,6 +205,10 @@ public:
   [[nodiscard]] bool matchable(uint64_t blockId) const noexcept;
   [[nodiscard]] uint32_t chainLength(uint64_t blockId) const;
   [[nodiscard]] uint64_t generation() const noexcept { return generation_; }
+  // Bumped whenever a block's page or window changes (placeOnPage,
+  // followPages, erase): answers read through page()/residentLeaf() over
+  // many blocks (Cache::freeingDemotions) stand while it stands.
+  [[nodiscard]] uint64_t topology() const noexcept { return topology_; }
 
   // Tiers. A block in transfer is moving between them and is neither
   // evicted nor dropped until the transfer is cleared.
@@ -877,6 +882,7 @@ private:
   // block hides those below it, so after a change a probe's chain stays
   // valid up to its first block that is no longer matchable.
   uint64_t generation_ = 1;
+  uint64_t topology_ = 1;
   // The resident leaves by kind (leafOrder).
   std::array<RecencyOrder, kLeafOrders> leaves_;
   RecencyOrder duplicates_;

@@ -841,12 +841,45 @@ bool Cache::freesOnLanding(uint64_t block, const std::unordered_set<uint64_t> &f
           }));
 }
 
+std::array<uint64_t, 4> Cache::freeingKey() const noexcept {
+  // Everything freeingDemotions reads, sampled O(writes): the KV topology
+  // (pages, windows, resident children -- KvCache::topology, bumped on
+  // every placeOnPage/followPages/erase) and generation (poison), each
+  // write's block, class, unit flag, page, active state and holders
+  // (freesOnLanding reads pageActive and the leaf predicates), and the
+  // state counters (stateResident flips arrive with them).
+  uint64_t writesHash = writes_.size();
+  for (const Write &write : writes_) {
+    const uint32_t page = kv_.page(write.block);
+    writesHash ^= write.block * 1315423911ull + uint64_t{static_cast<size_t>(write.write)} * 17 +
+                  (write.unit ? 1 : 0) + uint64_t{page} * 257 +
+                  (page != KvCache::noPage && pool_.pageActive(page) ? 4096 : 0) +
+                  (kv_.activeUsers(write.block) ? 65536 : 0) + (kv_.held(write.block) ? 1048576 : 0);
+  }
+  const StateCacheSnapshot states = states_.snapshot();
+  return {kv_.topology(), kv_.generation(), writesHash,
+          states.publications * 1315423911ull + states.evictions * 17 + states.invalidations * 257 +
+              states.offloads * 65537 + states.diskBytes * 3 + states.bytes * 5};
+}
+
 std::unordered_set<uint64_t> Cache::freeingDemotions() const {
-  std::unordered_set<uint64_t> freeing;
-  for (const Write &write : writes_)
-    if (write.write == WriteClass::Reclaim && !write.unit && freesOnLanding(write.block, freeing))
-      freeing.insert(write.block);
-  return freeing;
+  const auto computed = [&] {
+    std::unordered_set<uint64_t> freeing;
+    for (const Write &write : writes_)
+      if (write.write == WriteClass::Reclaim && !write.unit && freesOnLanding(write.block, freeing))
+        freeing.insert(write.block);
+    return freeing;
+  };
+  const std::array<uint64_t, 4> key = freeingKey();
+  if (freeingValid_ && freeingKey_ == key) {
+    if (checkFreeing_ && computed() != freeingCache_)
+      throw std::logic_error("a cached freeingDemotions differs from a fresh count");
+    return freeingCache_;
+  }
+  freeingCache_ = computed();
+  freeingKey_ = key;
+  freeingValid_ = true;
+  return freeingCache_;
 }
 
 uint32_t Cache::writePages(const Write &write) const {

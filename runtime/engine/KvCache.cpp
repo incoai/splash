@@ -1150,6 +1150,7 @@ void KvCache::setForeignCopy(Block &entry, bool foreign) noexcept {
 }
 
 void KvCache::placeOnPage(Block &entry, uint32_t page, std::span<const uint32_t> window) {
+  ++topology_;
   if (entry.page != noPage) {
     blockOnPage_[entry.page] = 0;
     for (const uint32_t each : entry.window)
@@ -1200,6 +1201,8 @@ void KvCache::upgrade(Block &entry, uint32_t page, std::span<const uint32_t> win
 }
 
 void KvCache::followPages(const KvPageMoves &moves) noexcept {
+  if (!moves.moved.empty())
+    ++topology_;
   // Destinations lie in other extents and were free, so no block is on one.
   // References moved with the pages, and so do the holders' marks.
   for (const kv::PageCopy &move : moves.moved) {
@@ -1402,6 +1405,7 @@ void KvCache::erase(uint64_t blockId) {
   index_.erase(indexed);
   blocks_.erase(blockId);
   ++generation_;
+  ++topology_;
   // Its own answer goes, and its parent has a child less.
   historyChanged(blockId);
   if (parentId)

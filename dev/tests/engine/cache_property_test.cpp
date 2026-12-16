@@ -123,6 +123,8 @@ public:
     cache_.checkKeptAnswers(true);
     cache_.checkResumes(true);
     cache_.checkTails(true);
+    // And each freeingDemotions served from its cache is also computed afresh.
+    cache_.checkFreeingDemotions(true);
     if (sparse)
       cache_.sparseHistory((4 + seed % 5) * KvCache::pageTokens);
     for (uint32_t base = 0; base < bases_.size(); ++base) {

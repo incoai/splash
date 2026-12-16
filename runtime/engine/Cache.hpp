@@ -1071,6 +1071,9 @@ public:
   // judged by the states within a window below it walked afresh
   // (unitPoints), std::logic_error where the two differ.
   void checkTails(bool check) noexcept { checkTails_ = check; }
+  // Tests: each freeingDemotions() served from its cache is also computed
+  // afresh and throws std::logic_error where the two differ.
+  void checkFreeingDemotions(bool check) noexcept { checkFreeing_ = check; }
   // The resident leaves the takes' walks were given (KvCache::leafVisits):
   // the leaves they tried, never the cache.
   [[nodiscard]] uint64_t leafVisits() const noexcept { return kv_.leafVisits(); }
@@ -2232,6 +2235,13 @@ private:
   mutable std::unordered_map<uint64_t, bool> history_;
   // Kept the same way: whether a state's tail holds a unit (tailHoldsUnit).
   mutable std::unordered_map<uint64_t, bool> tailUnits_;
+  // freeingDemotions()'s last computation, under its fingerprint
+  // (freeingKey): the set is recomputed per take step otherwise.
+  mutable std::unordered_set<uint64_t> freeingCache_;
+  mutable std::array<uint64_t, 4> freeingKey_{};
+  mutable bool freeingValid_ = false;
+  bool checkFreeing_ = false;
+  [[nodiscard]] std::array<uint64_t, 4> freeingKey() const noexcept;
   // The nearest point of the block's chain below it, within sparse
   // history's spacing of it, whose copy stays (copyStays), through those
   // that leave without one (0 for none): what sparse history spaces its
