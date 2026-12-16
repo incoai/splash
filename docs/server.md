@@ -239,6 +239,7 @@ paths for `--model-dir`, `--draft-model`, `--mmproj`, `--lora` and
 | `--cache-dir` | `~/Library/Caches/Splash/prefix-cache` | Where `--persistent-cache` keeps its files; needs `--persistent-cache`. |
 | `--served-model-name` | None | Additional model name the API accepts; repeatable. See [API model aliases](#api-model-aliases). |
 | `--announce-served-name` | Off | Report the first `--served-model-name` in responses; needs `--served-model-name`. |
+| `--steer-alias` | None | `NAME=ALPHA`: another model name the API accepts, whose requests take that GLP strength unless they set `steer`, `0` for the model without its vector; repeatable. See [GLP steering](#glp-steering). |
 | `--sampling-default` | None (the served family's published `temperature`, `top_p` and `top_k`; the neutral value for the rest) | Value of a sampling field that a request leaves out; repeatable, e.g. `temperature=0.6`. See [sampling](api.md#sampling). |
 | `--reasoning-effort` | `SPLASH_REASONING_EFFORT` or each request's own | Effort of every Chat, Responses and Messages request, whatever the request asks; `none` (or `off`) turns thinking off. See [default reasoning effort](#default-reasoning-effort). |
 | `--default-reasoning-effort` | `SPLASH_DEFAULT_REASONING_EFFORT` or the template's | Effort of Chat and Responses requests that set none. See [default reasoning effort](#default-reasoning-effort). The desktop app's Thinking menu offers the efforts the installed model's own chat template tells apart, with its default named, as its installation recorded them (`reasoning` in its `model.json`, what `/v1/models` reports). |
@@ -357,7 +358,25 @@ naming the rule and the value:
 
 A project file is never merged with another control vector: two projections
 do not compose into a projection along the sum of their directions, so name
-one file. The format and its reader contract are specified in
+one file.
+
+Each request sets its own strength (`steer`, [API](api.md#request-fields)):
+the vector's own by default, `false` or `0` for the model without it, a number
+for that strength in place of `glp.alpha_default` (per-direction and per-layer
+scales still multiply it). `--steer-alias NAME=ALPHA` names a strength as a
+model, so a client that picks models by name can ask for either:
+
+```sh
+splash serve --model mlx-community/Qwen4-35B-A3B-oQ4e-mtp --steer-path glp.gguf --steer-alias plain=0
+```
+
+Requests of different strengths share a batch. A layer the vector steers runs
+the same path for every request of the start, steered or not, and once any
+row of a step is steered every row takes its own share of the strength
+through the same kernel (0 leaves a row as it is), so a request's rows do not
+depend on the strengths of the requests beside it. With a vector loaded every
+request's cache keys carry its strength, so a start never reuses KV that
+another start, or another strength, computed. The format and its reader contract are specified in
 [GLP.md](https://github.com/msuiche/weightless/blob/main/docs/spec/GLP.md),
 and the producer is the [weightless](https://github.com/msuiche/weightless)
 repository.

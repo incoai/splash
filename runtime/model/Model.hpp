@@ -194,6 +194,8 @@ struct ModelRequest final {
   // rotary positions. Every image whose pixels the request omits ends there
   // (Engine::admit).
   uint32_t restoredTokens = 0;
+  // The GLP projection's strength for this request, 0 for none.
+  float steerAlpha = 0.0F;
 };
 
 // One image in the prompt: the run of placeholder tokens it occupies (one per

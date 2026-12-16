@@ -404,6 +404,22 @@ def parse_max_image_pixels(value):
     return pixels
 
 
+def parse_steer_alias(value):
+    """NAME=ALPHA: a model name whose requests take that GLP strength unless
+    they name one (0: unsteered)."""
+    name, sep, alpha = value.partition("=")
+    if not sep:
+        raise argparse.ArgumentTypeError("--steer-alias takes NAME=ALPHA")
+    name = parse_served_model_name(name)
+    try:
+        strength = float(alpha)
+    except ValueError:
+        raise argparse.ArgumentTypeError("--steer-alias: ALPHA must be a number") from None
+    if not math.isfinite(strength):
+        raise argparse.ArgumentTypeError("--steer-alias: ALPHA must be finite")
+    return name, strength
+
+
 def parse_served_model_name(value):
     if (
         not isinstance(value, str)
@@ -908,6 +924,20 @@ SERVE_OPTIONS = (
             help="additional API model name (repeatable); responses report the "
             "loaded model ID unless --announce-served-name",
         ),
+    ),
+    ServeOption(
+        "--steer-alias",
+        "api",
+        dict(
+            action="append",
+            default=[],
+            type=parse_steer_alias,
+            metavar="NAME=ALPHA",
+            help="a model name (repeatable) whose requests take that GLP "
+            "strength unless they set steer (0: unsteered; needs --steer-path "
+            "for a nonzero one)",
+        ),
+        text=lambda alias: f"{alias[0]}={alias[1]!r}",
     ),
     ServeOption(
         "--announce-served-name",

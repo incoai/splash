@@ -97,11 +97,15 @@ struct EngineRequest final {
   // Set only for a request whose thinking a budget caps.
   std::optional<ThinkingBudget> thinkingBudget;
   CacheSalt cacheSalt;
+  // The GLP projection's strength for this request, 0 for none (resolved from
+  // the protocol's NaN to the start's vector's own alpha).
+  float steerAlpha = 0.0F;
 
   [[nodiscard]] ModelRequest modelView() const noexcept {
     return {id,           prompt,   images,     imagePixels,
             maxNewTokens, sampling, constraint, scoreTokens,
-            flags,        thinkingBudget ? &*thinkingBudget : nullptr};
+            flags,        thinkingBudget ? &*thinkingBudget : nullptr,
+            0,            steerAlpha};
   }
 };
 

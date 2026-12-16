@@ -1621,6 +1621,10 @@ EngineSpillConfig RuntimeResources::spillConfig() const noexcept {
           .geometry = memoryPlan_.spillGeometry()};
 }
 
+std::optional<float> RuntimeResources::steeringAlpha() const {
+  return steering_ ? std::optional<float>(steering_->alpha) : std::nullopt;
+}
+
 std::optional<KvSpillSnapshot> RuntimeResources::kvSpillSnapshot() const {
   if (!memoryPlan_.breakdown().kvSpill.enabled)
     return std::nullopt;

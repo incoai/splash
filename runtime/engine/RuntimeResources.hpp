@@ -375,6 +375,8 @@ public:
   [[nodiscard]] EngineSpillConfig spillConfig() const noexcept;
   // What the SSD cache holds and did of spilled KV (Cache::spillSnapshot), for
   // /status, none for a target that keeps its KV in memory; engine thread.
+  // --steer-path's vector's alpha, empty without one.
+  [[nodiscard]] std::optional<float> steeringAlpha() const;
   [[nodiscard]] std::optional<KvSpillSnapshot> kvSpillSnapshot() const;
   // The readers of spilled KV, which only a target whose KV spills has: the
   // hot block cache and the history stream.

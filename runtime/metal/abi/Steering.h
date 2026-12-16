@@ -34,3 +34,11 @@ struct SteerFoldParams {
 };
 
 static_assert(sizeof(SteerFoldParams) == 16, "Steer fold parameters are 16 bytes on both sides");
+
+// A decode step's row shares from its lanes' (steer_lane_scales): a thread a row.
+struct SteerLaneScaleParams {
+  uint32_t lanes;
+  uint32_t rows;
+};
+
+static_assert(sizeof(SteerLaneScaleParams) == 8, "Steer lane scale parameters are 8 bytes on both sides");

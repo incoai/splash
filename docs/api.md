@@ -100,6 +100,14 @@ Completions, text completions, Responses and Messages share these fields:
   by the image and not the salt. A unique salt still allows cache writes.
   Splash has no per-request cache opt-out. Sending `"cache_prompt":false`
   does not disable caching.
+- `steer`: the strength of the server's GLP control vector for this request
+  ([GLP steering](server.md#glp-steering)): `true` or absent takes the vector's
+  own (`--steer-alpha`, else the file's), `false` or `0` runs the model without
+  it, a number is that strength. Requests of different strengths run in the
+  same batch, each on its own rows, and share cached prompts only with requests
+  of the same strength. A nonzero strength on a server without a vector
+  returns 400. An absent `steer` takes the strength a `--steer-alias` model
+  name sets.
 
 Chat Completions also takes `messages`, whose system and developer messages may
 carry `tools` of their own, `tools`, `tool_choice` and `parallel_tool_calls`

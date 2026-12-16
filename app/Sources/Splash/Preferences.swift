@@ -590,6 +590,32 @@ extension LaunchOption {
                                     ("\(LaunchOption.loopedQwen4):mlx/default_t3", "3 Passes")],
                           custom: nil)),
         LaunchOption(
+            flag: "--steer-path", title: "Steering vector",
+            help: "A GLP control vector file (.gguf) the model applies to every request that does not turn it off.",
+            section: .inference,
+            kind: .text(Value(prompt: "None", message: "The file's full path.", parse: { $0.hasPrefix("/") ? $0 : nil }), list: false)),
+        LaunchOption(
+            flag: "--steer-alpha", title: "Steering strength",
+            help: "How strongly the steering vector applies, in place of the file's own strength.",
+            section: .inference,
+            kind: .text(Value(prompt: "The File's", message: "A number, such as 0.5.",
+                              parse: { text in Double(text).map(\.isFinite) == true ? text : nil }), list: false),
+            requires: [Requirement("Choose a steering vector first.") { $0["--steer-path"] != nil }]),
+        LaunchOption(
+            flag: "--steer-alias", title: "Steering aliases",
+            help: "Model names, each with the steering strength its requests take, such as plain=0 for the model without steering.",
+            section: .api,
+            kind: .text(Value(prompt: "None", message: "NAME=STRENGTH, separated by commas.",
+                              parse: { text in
+                                  let aliases = items(text)
+                                  let valid = aliases.allSatisfy { alias in
+                                      let parts = alias.split(separator: "=", maxSplits: 1)
+                                      return parts.count == 2 && !parts[0].isEmpty && Double(parts[1]).map(\.isFinite) == true
+                                  }
+                                  return aliases.isEmpty || !valid ? nil : aliases.joined(separator: ", ")
+                              }),
+                        list: true)),
+        LaunchOption(
             flag: "--verify-rows", title: "Prefer repeatable output",
             help: "Verify the full draft at each step. This can slow replies. Changes in cache or workload can still affect output.",
             section: .inference, kind: .choice(standard: "Off", choices: [("all", "On")], custom: nil)),
