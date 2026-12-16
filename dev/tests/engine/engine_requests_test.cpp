@@ -3664,9 +3664,10 @@ void testSpeculativeCountsStayWithEachConcurrentRequest() {
           "score-only request inherited speculative generation activity");
 }
 
-// A request that asks for no output tokens only reads its prompt: it ends
-// at the prompt's end with no output tokens and no readout, and the state it
-// leaves in the cache is found by a later request sharing its prompt.
+// A read (RequestReadPrompt, no output tokens, no score tokens) only reads
+// its prompt: it ends at the prompt's end with no output tokens and no
+// readout, and the state it leaves in the cache is found by a later request
+// sharing its prompt.
 void testZeroOutputReadEndsAtItsPromptEndAndStaysCached() {
   test::EngineHarness h({.pages = 32});
   Events &events = h.events;
@@ -3676,6 +3677,7 @@ void testZeroOutputReadEndsAtItsPromptEndAndStaysCached() {
 
   EngineRequest read = request(1, prompt);
   read.maxNewTokens = 0;
+  read.flags = RequestReadPrompt;
   engine.submit(std::move(read));
   h.runUntilIdle();
   require(events.completedCount == 1 && events.failedCount == 0 &&
