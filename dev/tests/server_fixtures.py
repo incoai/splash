@@ -997,6 +997,7 @@ def main_args(**overrides):
             "steer_alias": [],
             "steer_path": None,
             "steer_alpha": None,
+            "steer_layers": None,
             "announce_served_name": False,
             "reasoning_effort": None,
             "sampling_default": [],

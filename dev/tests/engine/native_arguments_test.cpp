@@ -359,6 +359,8 @@ void testRefusals() {
     refuses({"auto", "auto", "--verify-rows", rows}, "--verify-rows requires auto or all");
   for (const char *alpha : {"nan", "inf", "half", ""})
     refuses({"auto", "auto", "--steer-alpha", alpha}, "--steer-alpha requires a finite number");
+  for (const char *window : {"20-10", "10", "a-b", "10-", "-1-3"})
+    refuses({"auto", "auto", "--steer-layers", window}, "--steer-layers requires FIRST-LAST");
   refuses({"auto", "auto", "--steer-path", ""}, "--steer-path requires a file");
   refuses({"auto", "auto", "--steer-path", "/a.gguf", "--steer-path", "/b.gguf"},
           "--steer-path names one control vector");
@@ -469,6 +471,9 @@ void testSteering() {
   unsetenv("WEIGHTLESS_STEER_PATH");
   unsetenv("WEIGHTLESS_STEER_ALPHA");
   require(!parse(model, {"auto", "auto"}).steerAlpha, "an unset GLP environment set an alpha");
+  const auto layers = parse(model, {"auto", "auto", "--steer-layers", "10-20"}).steerLayers;
+  require(layers && layers->first == 10 && layers->second == 20, "--steer-layers did not reach the arguments as given");
+  require(!parse(model, {"auto", "auto"}).steerLayers, "an absent --steer-layers set a window");
 }
 
 } // namespace

@@ -34,6 +34,9 @@ struct NativeLoopConfig {
   // The start's GLP vector's alpha (--steer-path), empty without one: a
   // request's NaN strength resolves to it.
   std::optional<float> steerAlpha;
+  // A digest of the vector the start applies (its layers, directions, scales
+  // and alpha), which every request's cache keys carry with a vector loaded.
+  uint64_t steerIdentity = 0;
   // Told true when the engine takes a request while it holds none, and false
   // when its last request ends; the process keeps the Mac from idle sleep in
   // between (main.mm). It must not throw. Empty where nothing needs to know.

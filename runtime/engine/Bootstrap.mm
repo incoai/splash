@@ -529,6 +529,7 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
         .idleReleaseMilliseconds = 1000.0 * config.resources.idleReleaseSeconds};
     config.nativeLoop.engineFailed = [owner = resources.get()] { owner->engineFailed(); };
     config.nativeLoop.steerAlpha = resources->steeringAlpha();
+    config.nativeLoop.steerIdentity = resources->steeringIdentity();
     nativeLoop = std::make_unique<NativeRuntime>(
         config.nativeLoop, resources->cache(),
         *modelRuntime, std::move(output), limits);

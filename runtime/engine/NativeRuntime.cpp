@@ -266,8 +266,8 @@ bool NativeRuntime::handleRequest(protocol::RequestFrame &request) {
         return x ^ (x >> 31);
       };
       const uint64_t bits = std::bit_cast<uint32_t>(steer == 0.0F ? 0.0F : steer);  // -0 is 0
-      engineRequest.cacheSalt.lo ^= mix64(bits ^ 0x474C505354454552ULL);
-      engineRequest.cacheSalt.hi ^= mix64(bits ^ 0x73746565722D676CULL);
+      engineRequest.cacheSalt.lo ^= mix64(bits ^ mix64(config_.steerIdentity ^ 0x474C505354454552ULL));
+      engineRequest.cacheSalt.hi ^= mix64(bits ^ mix64(config_.steerIdentity ^ 0x73746565722D676CULL));
     }
     engineRequest.returnProgress =
         request.flags & protocol::kReturnProgressFlag;

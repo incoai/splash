@@ -532,6 +532,14 @@ def parse_steer_path(value):
     return Path(value).expanduser()
 
 
+def parse_steer_layers(value):
+    """--steer-layers FIRST-LAST: the GLP vector's layers the start applies."""
+    first, sep, last = value.partition("-")
+    if not sep or not first.isdigit() or not last.isdigit() or int(first) > int(last):
+        raise argparse.ArgumentTypeError("must be FIRST-LAST, two layers with FIRST <= LAST")
+    return int(first), int(last)
+
+
 def parse_steer_alpha(value):
     """--steer-alpha: a finite projection strength."""
     try:
@@ -1238,6 +1246,20 @@ SERVE_OPTIONS = (
         ),
         environment="WEIGHTLESS_STEER_ALPHA",
         engine=EngineArgument("--steer-alpha"),
+    ),
+    ServeOption(
+        "--steer-layers",
+        "requests",
+        dict(
+            type=parse_steer_layers,
+            default=None,
+            metavar="FIRST-LAST",
+            help="apply the GLP vector at these of its layers only, inclusive; "
+            "the file is still read and checked whole (default: every layer "
+            "the file steers)",
+        ),
+        text=lambda layers: f"{layers[0]}-{layers[1]}",
+        engine=EngineArgument("--steer-layers", text=lambda layers: f"{layers[0]}-{layers[1]}"),
     ),
     ServeOption(
         "--loop-adapter",

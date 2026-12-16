@@ -231,7 +231,7 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # them; why each raise was made is in the git log of this line. GLP steering
 # (--steer-path, --steer-alpha, the vector's validation against the model as
 # it loaded) adds 60 over 36,500.
-ENGINE_LINE_BUDGET = 36_608
+ENGINE_LINE_BUDGET = 36_646
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

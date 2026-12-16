@@ -239,6 +239,7 @@ paths for `--model-dir`, `--draft-model`, `--mmproj`, `--lora` and
 | `--cache-dir` | `~/Library/Caches/Splash/prefix-cache` | Where `--persistent-cache` keeps its files; needs `--persistent-cache`. |
 | `--served-model-name` | None | Additional model name the API accepts; repeatable. See [API model aliases](#api-model-aliases). |
 | `--announce-served-name` | Off | Report the first `--served-model-name` in responses; needs `--served-model-name`. |
+| `--steer-layers` | All | `FIRST-LAST`: apply the GLP vector at these of its layers only, inclusive; the file is still read and checked whole. See [GLP steering](#glp-steering). |
 | `--steer-alias` | None | `NAME=ALPHA`: another model name the API accepts, whose requests take that GLP strength unless they set `steer`, `0` for the model without its vector; repeatable. See [GLP steering](#glp-steering). |
 | `--sampling-default` | None (the served family's published `temperature`, `top_p` and `top_k`; the neutral value for the rest) | Value of a sampling field that a request leaves out; repeatable, e.g. `temperature=0.6`. See [sampling](api.md#sampling). |
 | `--reasoning-effort` | `SPLASH_REASONING_EFFORT` or each request's own | Effort of every Chat, Responses and Messages request, whatever the request asks; `none` (or `off`) turns thinking off. See [default reasoning effort](#default-reasoning-effort). |
@@ -360,6 +361,12 @@ A project file is never merged with another control vector: two projections
 do not compose into a projection along the sum of their directions, so name
 one file.
 
+`--steer-layers FIRST-LAST` applies the vector at those of its layers only:
+the file is still read and checked whole (its layer list and
+`glp.content_sha256` as published), and its other layers are left out, so a
+window is chosen without cutting a copy of the file. A range past the model,
+or one the file steers no layer of, is refused at start.
+
 Each request sets its own strength (`steer`, [API](api.md#request-fields)):
 the vector's own by default, `false` or `0` for the model without it, a number
 for that strength in place of `glp.alpha_default` (per-direction and per-layer
@@ -375,8 +382,9 @@ the same path for every request of the start, steered or not, and once any
 row of a step is steered every row takes its own share of the strength
 through the same kernel (0 leaves a row as it is), so a request's rows do not
 depend on the strengths of the requests beside it. With a vector loaded every
-request's cache keys carry its strength, so a start never reuses KV that
-another start, or another strength, computed. The format and its reader contract are specified in
+request's cache keys carry its strength and a digest of what the start
+applies (layers, directions, scales, alpha), so a start never reuses KV that
+another vector, window or strength computed. The format and its reader contract are specified in
 [GLP.md](https://github.com/msuiche/weightless/blob/main/docs/spec/GLP.md),
 and the producer is the [weightless](https://github.com/msuiche/weightless)
 repository.

@@ -602,6 +602,18 @@ extension LaunchOption {
                               parse: { text in Double(text).map(\.isFinite) == true ? text : nil }), list: false),
             requires: [Requirement("Choose a steering vector first.") { $0["--steer-path"] != nil }]),
         LaunchOption(
+            flag: "--steer-layers", title: "Steering layers",
+            help: "Apply the steering vector at these of its layers only, such as 10-20; the file itself is not changed.",
+            section: .inference,
+            kind: .text(Value(prompt: "All", message: "FIRST-LAST, such as 10-20.",
+                              parse: { text in
+                                  let parts = text.split(separator: "-", omittingEmptySubsequences: false)
+                                  guard parts.count == 2, let first = Int(parts[0]), let last = Int(parts[1]),
+                                        first >= 0, first <= last else { return nil }
+                                  return text
+                              }), list: false),
+            requires: [Requirement("Choose a steering vector first.") { $0["--steer-path"] != nil }]),
+        LaunchOption(
             flag: "--steer-alias", title: "Steering aliases",
             help: "Model names, each with the steering strength its requests take, such as plain=0 for the model without steering.",
             section: .api,

@@ -105,6 +105,14 @@ struct GlpVector final {
 
   // The layers the file steers, ascending.
   [[nodiscard]] std::vector<uint32_t> steeredLayers() const;
+  // The same vector applied at layers first..last only (--steer-layers),
+  // the file still read and checked whole: its other layers' directions are
+  // left out. Throws GlpError for a range past the model or one the file
+  // steers no layer of.
+  [[nodiscard]] GlpVector withLayers(uint32_t first, uint32_t last) const;
+  // A digest of what the start applies: every steered layer's directions,
+  // scales and alpha, which a request's cache keys carry.
+  [[nodiscard]] uint64_t identity() const;
   // alpha_{layer,index} = alpha * dir_scales[index] * layer_scales[layer].
   // Throws std::out_of_range for a layer or index the vector does not hold.
   [[nodiscard]] float alphaFor(uint32_t layer, uint32_t index) const;
