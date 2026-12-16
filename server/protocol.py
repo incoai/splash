@@ -248,6 +248,10 @@ class RequestFlag(IntFlag):
     # in or with. Only a request whose thinking budget has a start can carry
     # it.
     THINKING_RETURNS = 1 << 3
+    # The request only reads its prompt and generates nothing: a score
+    # request without its score tokens, the warm-up a read-ahead sends.
+    # Only a zero-budget request with no score tokens can carry it.
+    READ_PROMPT = 1 << 4
 
 
 # A request with any other bit set is a request error.
@@ -256,6 +260,7 @@ _REQUEST_FLAG_BITS = int(
     | RequestFlag.RETURN_PROGRESS
     | RequestFlag.STRICT_THINKING
     | RequestFlag.THINKING_RETURNS
+    | RequestFlag.READ_PROMPT
 )
 
 
@@ -979,10 +984,17 @@ def _validated_request(
                     "score requests must not generate output tokens",
                     request_id,
                 )
-        # A request that asks for no output tokens only reads its prompt:
-        # valid with or without score tokens, which add its readout.
         elif output_tokens > MAX_LOGICAL_OUTPUT_TOKENS:
             raise ValueError("logical max output token count exceeds its limit")
+        elif not output_tokens and not flags & RequestFlag.READ_PROMPT:
+            raise ValueError("a request that generates nothing must read marked")
+        if flags & RequestFlag.READ_PROMPT and (scores or output_tokens):
+            _fail_request(
+                IssueCode.INVALID_COUNT,
+                "only a request without score tokens and without an output"
+                " budget can read its prompt",
+                request_id,
+            )
         if not prompt or len(prompt) > MAX_PROMPT_TOKENS:
             raise ValueError("prompt token count exceeds its limit")
         if len(request.image_spans) > MAX_IMAGE_SPANS:

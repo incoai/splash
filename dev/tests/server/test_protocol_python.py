@@ -718,6 +718,14 @@ class ProtocolPythonTests(unittest.TestCase):
         base = example_score_request()
         cases = (
             (replace(base, logical_max_output_tokens=8), p.IssueCode.INVALID_COUNT),
+            (
+                replace(base, flags=p.RequestFlag.READ_PROMPT),
+                p.IssueCode.INVALID_COUNT,
+            ),
+            (
+                replace(example_request(), flags=p.RequestFlag.READ_PROMPT),
+                p.IssueCode.INVALID_COUNT,
+            ),
             (replace(base, score_tokens=(101,)), p.IssueCode.INVALID_COUNT),
             (replace(base, score_tokens=(101, 101)), p.IssueCode.INVALID_COUNT),
             (replace(base, score_tokens=tuple(range(256))), p.IssueCode.INVALID_COUNT),
@@ -746,9 +754,30 @@ class ProtocolPythonTests(unittest.TestCase):
                     lambda request=request: p.serialize_message(request),
                 )
                 self.assertEqual(issue.request_id, request.request_id)
-        # A request that asks for no output tokens only reads its prompt: a
-        # score request without its score tokens is valid and round-trips.
-        read = replace(example_score_request(), score_tokens=())
+        # Ordinary generation still requires a positive output budget.
+        self.assert_protocol_error(
+            p.FailureClass.REQUEST_ERROR,
+            p.IssueCode.LIMIT_EXCEEDED,
+            lambda: p.serialize_message(
+                replace(example_request(), logical_max_output_tokens=0)
+            ),
+        )
+        # An unmarked zero-budget request fails the same way: a read says so.
+        self.assert_protocol_error(
+            p.FailureClass.REQUEST_ERROR,
+            p.IssueCode.LIMIT_EXCEEDED,
+            lambda: p.serialize_message(
+                replace(example_score_request(), score_tokens=())
+            ),
+        )
+        # The mark is RequestFlag.READ_PROMPT: a score request without its
+        # score tokens is valid and round-trips, so a read-ahead's request
+        # arrives at the server unchanged.
+        read = replace(
+            example_score_request(),
+            score_tokens=(),
+            flags=p.RequestFlag.READ_PROMPT,
+        )
         self.assertEqual(decode_client(p.serialize_message(read)), read)
         # Score requests may carry images: prefill encodes them as for
         # generation, and the engine asks for their pixels.
@@ -1086,7 +1115,7 @@ class ProtocolPythonTests(unittest.TestCase):
         cases = (
             [
                 (replace(request, flags=flags), p.IssueCode.INVALID_ENUM_VALUE)
-                for flags in (1 << 4, 1 << 31, 0xFFFFFFFF, True, -1, 1 << 32, 1.0)
+                for flags in (1 << 5, 1 << 31, 0xFFFFFFFF, True, -1, 1 << 32, 1.0)
             ]
             + [
                 (replace(base, flags=flag), p.IssueCode.INVALID_CONSTRAINT)

@@ -1265,6 +1265,9 @@ class NativeBackend:
         )
         budget = self._thinking_budget(job)
         flags = job.flags
+        # READ_PROMPT is the server's to interpret: the engine's read stays
+        # the plain zero-budget request without score tokens it already is.
+        flags &= ~int(wire.RequestFlag.READ_PROMPT)
         # The budget counts every block a model whose reasoning returns after
         # text opens.
         if budget is not None and job.chat_format.reasoning_returns:
