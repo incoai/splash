@@ -1083,10 +1083,16 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
       const auto [hidden, streamWidth, layers] = std::visit(
           [](const auto &layout) { return std::array<uint32_t, 3>{layout.hiddenSize, layout.streamWidth(), layout.layers}; },
           loaded.descriptor.target);
-      steering = std::make_shared<const model::GlpVector>(
-          model::GlpVector::load(config.steerPath, hidden, layers, config.steerAlpha, streamWidth));
-      logLine("GLP vector ", config.steerPath.string(), ": ", steering->steeredLayers().size(), " layers, alpha ",
-              steering->alpha, ".");
+      model::GlpVector vector = model::GlpVector::load(config.steerPath, hidden, layers, config.steerAlpha, streamWidth);
+      const size_t fileLayers = vector.steeredLayers().size();
+      if (config.steerLayers) vector = vector.withLayers(config.steerLayers->first, config.steerLayers->second);
+      steering = std::make_shared<const model::GlpVector>(std::move(vector));
+      logLine("GLP vector ", config.steerPath.string(), ": ", steering->steeredLayers().size(), " layers",
+              config.steerLayers ? " (" + std::to_string(config.steerLayers->first) + "-" +
+                                       std::to_string(config.steerLayers->second) + " of the file's " +
+                                       std::to_string(fileLayers) + ")"
+                                 : std::string(),
+              ", alpha ", steering->alpha, ".");
     } catch (const std::exception &error) {
       throw RuntimeResourcesError(RuntimeResourceStage::Configuration,
                                   std::string("--steer-path: ") + error.what());
@@ -1619,6 +1625,12 @@ EngineSpillConfig RuntimeResources::spillConfig() const noexcept {
           .always = spillAlways_,
           .denseTokens = spill.densePages * kv::kPageTokens,
           .geometry = memoryPlan_.spillGeometry()};
+}
+
+uint64_t RuntimeResources::steeringIdentity() const { return steering_ ? steering_->identity() : 0; }
+
+std::optional<float> RuntimeResources::steeringAlpha() const {
+  return steering_ ? std::optional<float>(steering_->alpha) : std::nullopt;
 }
 
 std::optional<KvSpillSnapshot> RuntimeResources::kvSpillSnapshot() const {

@@ -12,6 +12,7 @@
 
 #include <CommonCrypto/CommonDigest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <filesystem>
 #include <iostream>
@@ -327,6 +328,22 @@ void checkHashes(const std::filesystem::path &directory) {
 }
 
 // Every file this build refuses, with the rule its error names.
+// --steer-layers: a window of the file's layers keeps theirs and leaves out
+// the rest, the file read whole; the identity follows what is applied.
+void checkLayerWindow(const std::filesystem::path &directory) {
+  const auto path = write(directory, "window", keys(), {direction("direction.1", 0), direction("direction.3", 1)});
+  const GlpVector whole = GlpVector::load(path, kHidden, kLayers);
+  const GlpVector window = whole.withLayers(2, 3);
+  require(window.steeredLayers() == std::vector<uint32_t>{3} && std::ranges::equal(window.direction(3, 0), whole.direction(3, 0)) &&
+              window.alpha == whole.alpha,
+          "a layer window did not keep its layers' directions alone");
+  require(whole.withLayers(0, kLayers - 1).identity() == whole.identity(),
+          "a window of every layer changed what the start applies");
+  require(window.identity() != whole.identity(), "a narrower window kept the whole vector's identity");
+  rejects([&] { (void)whole.withLayers(2, 2); }, "none of the layers the file steers", "a window the file steers nothing in");
+  rejects([&] { (void)whole.withLayers(1, kLayers); }, "is not a range of the model's layers", "a window past the model");
+}
+
 void checkRefusals(const std::filesystem::path &directory) {
   const auto refuse = [&](const std::string &name, const std::vector<gguf::Key> &fileKeys,
                           const std::vector<gguf::Tensor> &tensors, std::string_view expected) {
@@ -504,6 +521,7 @@ int main(int argc, char **argv) {
     checkStreamWidth(directory.path());
     checkHashes(directory.path());
     checkRefusals(directory.path());
+    checkLayerWindow(directory.path());
     checkFixture(argv[1]);
     std::cout << "GLP reader tests passed\n";
     return 0;

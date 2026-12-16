@@ -263,6 +263,9 @@ struct QwenTargetStateCapture final {
 struct QwenTargetRequest final {
   std::span<const uint32_t> tokens;
   std::function<std::array<uint32_t, 3>(uint64_t)> rotary;
+  // The GLP strength for its rows, 0 for none (the start's vector's own
+  // alpha unless the request named another).
+  float steerAlpha = 0.0F;
 };
 
 // A run of a prompt chunk's rows, from chunk row `begin`, whose embedding
@@ -680,6 +683,9 @@ protected:
     [[nodiscard]] std::span<const kv::ChunkedPrefillParams> attentionSequences() const noexcept {
       return std::span(chunks).first(sequences.size());
     }
+    // Each row's share of the GLP strength when the step's sequences differ
+    // (steerScales), made once a step.
+    std::optional<metal::MetalBuffer> steerRowScales{};
   };
 
   // Where a mixer's output projection writes: `rows`, adding the projection
@@ -888,6 +894,8 @@ protected:
     metal::MetalBuffer directions;
     std::vector<bool> steered;
     std::vector<float> alphas;
+    // The vector's own alpha, which a request's strength is a share of.
+    float alpha = 1.0F;
     uint32_t rank = 1;
     uint32_t width = 0;
     GlpHookPoint hookPoint = GlpHookPoint::ResidualStreamPostLayer;
@@ -898,6 +906,16 @@ protected:
   // a target that cannot arm a hook's full site refuses before calling this.
   void installSteering(const GlpVector &vector, GlpHookPoint requiredHook);
   [[nodiscard]] bool steers(uint32_t layer) const noexcept;
+  // The step's GLP strengths as shares of the vector's alpha, each row's in
+  // `rowScales` (a prompt's sequences' rows as the host lays them out, a
+  // decode step's lanes' as the device does); none when no row is steered. A
+  // layer the vector steers keeps its path for every request either way
+  // (defersCombine), and every steered row runs the same kernel, so a
+  // request's rows never depend on what else its step holds.
+  struct StepSteer final {
+    std::optional<metal::MetalBuffer> rowScales;
+  };
+  [[nodiscard]] StepSteer steerScales(PrefillStep &step) const;
   [[nodiscard]] bool steersPostLayer(uint32_t layer) const noexcept;
   [[nodiscard]] bool steersFold(uint32_t layer) const noexcept;
   [[nodiscard]] metal::MetalBuffer steeringDirection(uint32_t layer, uint32_t index) const;

@@ -29,6 +29,7 @@ CHAT_GENERATION_FIELDS = (
     "seed",
     "priority",
     "cache_salt",
+    "steer",
 )
 
 
@@ -106,6 +107,23 @@ def priority(body):
     if not isinstance(priority_name, str) or priority_name not in _PRIORITIES:
         raise APIError(400, "priority must be foreground, normal, or background")
     return _PRIORITIES[priority_name]
+
+
+def steer(body, preset=None):
+    """The GLP projection's strength for the request (--steer-path): ``true``
+    or absent takes the loaded vector's own alpha (None), ``false`` or 0 runs
+    the model unsteered, a number is that strength. An absent field takes
+    `preset`, a --steer-alias model name's, when there is one."""
+    value = body.get("steer")
+    if value is None:
+        return preset
+    if value is True:
+        return None
+    if value is False:
+        return 0.0
+    if not is_finite_number(value) or abs(value) > FLOAT32_MAX:
+        raise APIError(400, "steer must be true, false or a finite number")
+    return float(value)
 
 
 def cache_salt(body):

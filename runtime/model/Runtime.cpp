@@ -381,6 +381,8 @@ struct Runtime::Impl {
     ConstraintMode constraint = ConstraintMode::None;
     // RequestFlag bits.
     uint32_t flags = 0;
+    // The GLP projection's strength, 0 for none.
+    float steerAlpha = 0.0F;
     std::optional<uint32_t> pendingToken;
     // While the request thinks under a budget (ModelRequest::thinkingBudget),
     // that budget with the thinking tokens it may still select and, once
@@ -2107,7 +2109,7 @@ struct Runtime::Impl {
   // A request as the target reads it beyond a step's rows: its tokens, a
   // prefill's its prompt, and their RoPE positions.
   static QwenTargetRequest targetRequest(const Request &entry) {
-    return {entry.tokens, [&entry](uint64_t logical) { return ropePosition(entry, logical); }};
+    return {entry.tokens, [&entry](uint64_t logical) { return ropePosition(entry, logical); }, entry.steerAlpha};
   }
 
   // The states a sequence of `rows` rows captures inside them, in their
@@ -3231,6 +3233,7 @@ struct Runtime::Impl {
                                    decodeArena->gdnTapeSlot(tapeLane, metadata.activeParity ^ 1),
                                    metadata.pendingPath};
       sequences[lane] = {.lane = lane,
+                         .request = {.steerAlpha = entry.steerAlpha},
                          .chunk = chunkParams(items[lane].logicalPosition, step.laneCap, items[lane].pageTable),
                          .pageTables = tables.pages,
                          .indexTable = tables.index,
@@ -4026,6 +4029,7 @@ StateAdmission Runtime::beginAt(const ModelRequest &request, uint32_t stateLane)
   entry.sampling = request.sampling;
   entry.constraint = request.constraint;
   entry.flags = request.flags;
+  entry.steerAlpha = request.steerAlpha;
   // A prompt that ends with the opening opened the block its output starts
   // in.
   if (request.thinkingBudget) {

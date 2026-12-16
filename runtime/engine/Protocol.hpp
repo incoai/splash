@@ -6,6 +6,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -18,7 +19,7 @@
 // pins the bytes both sides agree on.
 namespace splash::protocol {
 
-inline constexpr uint16_t kProtocolVersion = 20;
+inline constexpr uint16_t kProtocolVersion = 21;
 // A frame is its header, the magic "SPLH", the u16 protocol version, the
 // u16 FrameType and the u64 payload length, then the payload.
 inline constexpr size_t kFrameHeaderBytes = 16;
@@ -144,13 +145,15 @@ validateLimits(const ProtocolLimits &limits);
 //      without a budget
 //  114 u32 headTokens
 //  118 u32 thinking start token count, zero without a self-opening budget
+//  122 f32 steerAlpha: the GLP projection's strength for this request, NaN for
+//      the start's vector's own, 0 for none
 // then the prompt tokens, the 40-byte image spans (u32 offset, tokens, grid
 // height and width in patches, content height and width in pixels, u64 digest
 // low and high halves), the score tokens, the thinking end tokens and the
 // thinking start tokens. A request carries no pixels: the engine asks for the
 // pixels of the images its start encodes (PixelsRequestEvent), which the
 // client sends one image a frame (ImagePixelsFrame).
-inline constexpr uint64_t kRequestFixedBytes = 122;
+inline constexpr uint64_t kRequestFixedBytes = 126;
 inline constexpr uint32_t kNoThinkingBudget = 0xFFFFFFFFU;
 // A thinking budget's end holds 1 to kMaximumThinkingEndTokens tokens, and
 // its start, where the model opens its thinking itself, at most
@@ -194,6 +197,9 @@ struct RequestFrame {
   uint32_t headTokens = 0;
   // RequestFlag bits and kReturnProgressFlag.
   uint32_t flags = 0;
+  // The GLP projection's strength (--steer-path): empty for the vector's own
+  // alpha (NaN on the wire), 0 for none.
+  std::optional<float> steerAlpha;
   // The request's cache_salt as the server hashed it; zero without one.
   engine::CacheSalt cacheSalt;
   // Only a request whose thinking a budget caps has one, whether the

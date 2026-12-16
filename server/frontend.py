@@ -188,6 +188,9 @@ class GenerationOptions:
     # The thinking tokens of a request that thinks, after which its thinking
     # closes; None for no cap.
     thinking_token_budget: int | None
+    # The GLP projection's strength, None for the loaded vector's own, 0 for
+    # none (request_fields.steer).
+    steer_alpha: float | None = None
 
 
 class Frontend:
@@ -207,6 +210,7 @@ class Frontend:
         image_format=image_input.QWEN_IMAGES,
         served_model_names=(),
         announce_served_name=False,
+        steer_aliases=None,
         reasoning_effort=None,
         default_reasoning_effort=None,
         default_thinking_token_budget=None,
@@ -249,7 +253,12 @@ class Frontend:
         # /v1/models order: the name responses report first, so a client
         # configured from data[0] (splash <client>) requests the name it gets
         # back. Every name stays accepted.
-        self.model_names = tuple(dict.fromkeys((self.response_model, model, *names)))
+        # --steer-alias: more model names, each a GLP strength its requests
+        # take unless they name one (request_fields.steer).
+        self.steer_aliases = dict(steer_aliases or {})
+        self.model_names = tuple(
+            dict.fromkeys((self.response_model, model, *names, *self.steer_aliases))
+        )
         # The effort the server gives every chat request in place of whatever
         # the request says of reasoning (--reasoning-effort); None where each
         # request's own, or the default below, decides.
@@ -1166,6 +1175,12 @@ class Frontend:
             request_fields.priority(body),
             request_fields.cache_salt(body),
             budget,
+            request_fields.steer(
+                body,
+                self.steer_aliases.get(body.get("model"))
+                if isinstance(body.get("model"), str)
+                else None,
+            ),
         )
 
     def _output_budget(self, requested, prompt_tokens, field):
@@ -1197,6 +1212,7 @@ class Frontend:
             deadline=deadline,
             priority=options.priority,
             cache_salt=options.cache_salt,
+            steer_alpha=options.steer_alpha,
             stop_sequences=options.stop_sequences,
             flags=flags,
             public_id=secrets.token_hex(16),

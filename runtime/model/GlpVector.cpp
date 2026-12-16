@@ -450,6 +450,41 @@ GlpVector GlpVector::load(const std::filesystem::path &path, uint32_t hidden, ui
   }
 }
 
+GlpVector GlpVector::withLayers(uint32_t first, uint32_t last) const {
+  if (first > last || last >= layers)
+    throw GlpError("--steer-layers " + std::to_string(first) + "-" + std::to_string(last) +
+                   " is not a range of the model's layers 0-" + std::to_string(layers - 1));
+  GlpVector kept = *this;
+  for (uint32_t layer = 0; layer < kept.directions.size(); ++layer)
+    if (layer < first || layer > last) kept.directions[layer].clear();
+  if (kept.steeredLayers().empty())
+    throw GlpError("--steer-layers " + std::to_string(first) + "-" + std::to_string(last) +
+                   " holds none of the layers the file steers");
+  return kept;
+}
+
+uint64_t GlpVector::identity() const {
+  // FNV-1a over the bytes the start applies: alpha, the scales, and each
+  // steered layer's number and directions.
+  uint64_t hash = 0xcbf29ce484222325ULL;
+  const auto add = [&hash](const void *bytes, size_t size) {
+    const auto *values = static_cast<const unsigned char *>(bytes);
+    for (size_t index = 0; index < size; ++index) {
+      hash ^= values[index];
+      hash *= 0x100000001b3ULL;
+    }
+  };
+  add(&alpha, sizeof alpha);
+  add(dirScales.data(), dirScales.size() * sizeof(float));
+  add(layerScales.data(), layerScales.size() * sizeof(float));
+  for (uint32_t layer = 0; layer < directions.size(); ++layer) {
+    if (directions[layer].empty()) continue;
+    add(&layer, sizeof layer);
+    add(directions[layer].data(), directions[layer].size() * sizeof(float));
+  }
+  return hash;
+}
+
 std::vector<uint32_t> GlpVector::steeredLayers() const {
   std::vector<uint32_t> steered;
   for (uint32_t layer = 0; layer < directions.size(); ++layer)

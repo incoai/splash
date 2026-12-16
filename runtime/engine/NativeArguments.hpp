@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <utility>
 #include <stdexcept>
 
 namespace splash::engine {
@@ -111,7 +112,10 @@ struct NativeArguments final {
   std::filesystem::path steerPath;
   // --steer-alpha ALPHA: the projection strength, over the file's
   // glp.alpha_default, or WEIGHTLESS_STEER_ALPHA when the flag is absent.
-  std::optional<float> steerAlpha;};
+  std::optional<float> steerAlpha;
+  // --steer-layers FIRST-LAST: the layers of the GLP vector the start applies,
+  // inclusive; the file is still read and checked whole. Empty for all.
+  std::optional<std::pair<uint32_t, uint32_t>> steerLayers;};
 
 // Reads `serve-native MODEL_DIRECTORY MAX_CONTEXT|auto MAX_MEMORY_BYTES|auto
 // [MAX_CACHE_DISK_BYTES] [--name value]...`, whose command main has matched,

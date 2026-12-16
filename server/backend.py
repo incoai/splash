@@ -239,6 +239,9 @@ class Job:
     requested_max_new_tokens: int | None = None
     # The request's cache_salt hashed to 128 bits; zero without one.
     cache_salt: int = 0
+    # The GLP projection's strength, None for the loaded vector's own, 0 for
+    # none (request_fields.steer).
+    steer_alpha: float | None = None
     latency: RequestLatency | None = None
 
     @property
@@ -1279,6 +1282,7 @@ class NativeBackend:
             cache_salt=job.cache_salt,
             thinking_budget=budget,
             head_tokens=job.head_tokens,
+            steer_alpha=job.steer_alpha,
         )
         return engine_runtime.GenerationRequest(
             frame,

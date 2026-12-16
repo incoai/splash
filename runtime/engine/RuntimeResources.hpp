@@ -195,7 +195,11 @@ struct RuntimeResourcesConfig {
   // rather than apply it at another site.
   std::filesystem::path steerPath;
   // --steer-alpha: the projection strength, over the file's glp.alpha_default.
-  std::optional<float> steerAlpha;  // The prefill FFN's Neural Engine split (startAneFfn): off with
+  std::optional<float> steerAlpha;
+  // --steer-layers: the vector's layers the start applies, inclusive; empty
+  // for all of them.
+  std::optional<std::pair<uint32_t, uint32_t>> steerLayers;
+  // The prefill FFN's Neural Engine split (startAneFfn): off with
   // --disable-ane, and a benchmark round runs the split of the first so that
   // rounds repeat one another.
   AneFfnSetting aneFfn;
@@ -375,6 +379,10 @@ public:
   [[nodiscard]] EngineSpillConfig spillConfig() const noexcept;
   // What the SSD cache holds and did of spilled KV (Cache::spillSnapshot), for
   // /status, none for a target that keeps its KV in memory; engine thread.
+  // --steer-path's vector's alpha, empty without one.
+  [[nodiscard]] std::optional<float> steeringAlpha() const;
+  // A digest of the vector the start applies (GlpVector::identity), 0 without one.
+  [[nodiscard]] uint64_t steeringIdentity() const;
   [[nodiscard]] std::optional<KvSpillSnapshot> kvSpillSnapshot() const;
   // The readers of spilled KV, which only a target whose KV spills has: the
   // hot block cache and the history stream.
