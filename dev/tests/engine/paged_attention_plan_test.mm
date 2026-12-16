@@ -366,10 +366,6 @@ struct Case final {
   // gates from: +inf (whose sigmoid is 1) unless a check sets them, so a
   // row's output is its attention row.
   metal::MetalBuffer packed{};
-  // The queries as staged for the oracle: an INT8-queries dispatch
-  // requantizes the staging in place, so checkReference reads this copy,
-  // taken before the graph submits, not the buffer after.
-  std::vector<uint16_t> queriesSnapshot{};
 
   [[nodiscard]] std::span<const kv::ChunkedPrefillParams> sequences() const { return std::span(stores).first(lanes); }
   // The command's rows: each lane's after the lanes before it.
@@ -665,11 +661,9 @@ void checkReference(const Case &data, const std::vector<uint16_t> &actual) {
         float maximum = -std::numeric_limits<float>::infinity();
         for (uint32_t token = 0; token < tokens; ++token) {
           float score = 0;
-          const uint16_t *queries = data.queriesSnapshot.empty()
-                                        ? static_cast<const uint16_t *>(data.queries.contents())
-                                        : data.queriesSnapshot.data();
           for (uint32_t dimension = 0; dimension < 256; ++dimension)
-            score += bf16ToFloat(queries[data.queryIndex(lane, head, row, dimension)]) *
+            score += bf16ToFloat(static_cast<const uint16_t *>(
+                         data.queries.contents())[data.queryIndex(lane, head, row, dimension)]) *
                      data.key(lane, kvHead, token, dimension);
           scores[token] =
               data.attends(lane, row, token) ? score * 0.0625f : -std::numeric_limits<float>::infinity();
@@ -813,13 +807,15 @@ struct Run final {
   ops::LinearScratch scratch{};
   std::function<void(ops::AttentionBlocks &)> locate{};
   std::function<AttendedKv(metal::CommandGraph &)> stage{};
+  ops::AttentionCalibration calibration = kApple10Row;
 };
 
 // The store and attention of a case's lanes as the runtime encodes a
 // command's sequences, each dispatch checked against its plan; its output,
 // the out-projection's input rows (Case::outputIndex).
 std::vector<uint16_t> run(metal::MetalBackend &backend, Case &data, const Run &how = {}) {
-  const ops::AttentionPlan whole = planOf(data.sequences(), data.queryHeads, data.layout, how.int8, how.slots);
+  const ops::AttentionPlan whole =
+      planOf(data.sequences(), data.queryHeads, data.layout, how.int8, how.slots, how.calibration);
   const ops::AttentionPlan plan = how.lastTiles ? ops::PagedAttention::lastTiles(whole) : whole;
   constexpr uint64_t guardBytes = 256;
   const uint64_t written = how.lastTiles ? data.lanes : data.rowBegin(data.lanes);
@@ -958,19 +954,16 @@ std::vector<uint16_t> run(metal::MetalBackend &backend, Case &data, const Run &h
   require(dispatches.size() == encoded, "production attention encoded other dispatches than its runs'");
   const auto expected =
       data.layout.format == kv::Format::BFloat16 ? expectedBf16Store(data) : std::vector<std::vector<std::byte>>{};
-  // Snapshot the staged bf16 queries for checkReference, and restore them
-  // on a replay: the attention above requantizes them in place (an
-  // INT8-queries plan's codes dispatch), after which the buffer no longer
-  // holds them. (In production the projection rewrites the staging every
-  // step; a replayed run here must restore it first.)
-  if (data.queriesSnapshot.empty())
-    data.queriesSnapshot.assign(static_cast<const uint16_t *>(data.queries.contents()),
-                                static_cast<const uint16_t *>(data.queries.contents()) +
-                                    data.queries.sizeBytes() / sizeof(uint16_t));
-  else
-    std::memcpy(data.queries.contents(), data.queriesSnapshot.data(),
-                data.queriesSnapshot.size() * sizeof(uint16_t));
+  // Restore this run's inputs after in-place quantization, so the oracle,
+  // a replay, and callers that change the next run's inputs see bf16 data.
+  std::vector<uint16_t> stagedQueries;
+  if (plan.int8Queries()) {
+    const auto *begin = static_cast<const uint16_t *>(data.queries.contents());
+    stagedQueries.assign(begin, begin + data.queries.sizeBytes() / sizeof(uint16_t));
+  }
   (void)backend.submitCommandAsync(graph.dispatches()).wait();
+  if (!stagedQueries.empty())
+    std::memcpy(data.queries.contents(), stagedQueries.data(), data.queries.sizeBytes());
   if (data.layout.format == kv::Format::BFloat16) checkBf16Store(data, expected);
   for (size_t i = 0; i < sizes.size(); ++i) {
     const auto *bytes = static_cast<const uint8_t *>(backing[i].contents());
@@ -980,6 +973,29 @@ std::vector<uint16_t> run(metal::MetalBackend &backend, Case &data, const Run &h
   }
   const auto *values = static_cast<const uint16_t *>(output.contents());
   return {values, values + output.sizeBytes() / 2};
+}
+
+// Exercise the codes path on every GPU without changing production calibration,
+// including partial tiles, split tile parts, replay and changed bf16 inputs.
+void checkQuantizedQueries(metal::MetalBackend &backend) {
+  for (const Geometry geometry : kGeometries) {
+    const kv::Layout layout = geometry.layout(kv::Format::Int8);
+    if (selectsBlocks(layout)) continue;
+    auto data = makeCase(backend, geometry.queryHeads, layout, std::array{Lane{13, 33, 0}, Lane{3, 7, 0}});
+    const Run how{.testBounds = true, .calibration = attentionRow(1)};
+    require(planOf(data.sequences(), geometry.queryHeads, layout, kInt8, how.slots, how.calibration).int8Queries(),
+            "forced calibration did not select INT8 query codes");
+    const auto first = run(backend, data, how);
+    checkReference(data, first);
+    require(run(backend, data, how) == first, "replaying quantized queries changed attention output");
+    auto *queries = static_cast<uint16_t *>(data.queries.contents());
+    for (uint64_t i = 0; i < data.queries.sizeBytes() / sizeof(uint16_t); ++i)
+      queries[i] = floatToBf16(-bf16ToFloat(queries[i]));
+    const auto changed = run(backend, data, how);
+    checkReference(data, changed);
+    require(changed != first, "quantized attention ignored changed query inputs");
+    std::cout << "INT8 query codes q=" << geometry.queryHeads << " replay and changed inputs PASS\n";
+  }
 }
 
 void checkPrefill(metal::MetalBackend &backend, uint32_t heads, kv::Layout layout, uint32_t history, uint32_t rows) {
@@ -2557,6 +2573,7 @@ int main(int argc, char **argv) {
       return 0;
     }
     metal::MetalBackend backend(argv[1]);
+    checkQuantizedQueries(backend);
     checkBf16StoreEdges(backend);
     checkNvfp4Codec(backend);
     for (const Geometry geometry : kGeometries)

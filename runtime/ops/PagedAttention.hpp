@@ -338,6 +338,8 @@ public:
   // each sequence is a decode lane's block of at most 32 rows whose rows
   // attend their paths (SplashAttentionParams::trees). An output of each
   // sequence's last row takes the plan of its last tiles (lastTiles).
+  // An INT8-query plan consumes queries in place. Refill their bf16 staging
+  // before another attention execution, including a replay of the graph.
   static PreparedInput addAttention(metal::CommandGraph &graph, const AttentionPlan &plan,
                                     metal::MetalBuffer queries, const metal::MetalBuffer &partials,
                                     const metal::MetalBuffer &statistics,

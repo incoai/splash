@@ -485,16 +485,34 @@ void checkPlan(const Case &data, const Staging &staging, const ops::AttentionPla
               plan.reducePipeline() == "attention_reduce_kv4_g8_d128" + window + "_sinks",
           "the plan names another variant's kernels");
   const auto &dispatches = graph.dispatches();
-  require(dispatches.size() == 3 && dispatches[0].pipelineName == "test_staged_kv_store_" + format + "_kv4_d128" &&
+  const size_t reduce = plan.int8Queries() ? 3 : 2;
+  require(dispatches.size() == reduce + 1 &&
+              dispatches[0].pipelineName == "test_staged_kv_store_" + format + "_kv4_d128" &&
               dispatches[0].threadsPerThreadgroup.x == kHeadDimension &&
-              dispatches[2].threadsPerThreadgroup.x == kHeadDimension && dispatches[2].buffers.size() == 8 &&
-              dispatches[2].buffers[3].buffer.sameView(staging.output) &&
-              dispatches[2].buffers[7].buffer.sameView(data.sinks),
+              dispatches[reduce].threadsPerThreadgroup.x == kHeadDimension && dispatches[reduce].buffers.size() == 8 &&
+              dispatches[reduce].buffers[3].buffer.sameView(staging.output) &&
+              dispatches[reduce].buffers[7].buffer.sameView(data.sinks),
           "the store and reduce run a thread per dimension, the reduce with the sinks");
+  if (plan.int8Queries())
+    require(dispatches[1].pipelineName == plan.codesPipeline() && dispatches[1].threadgroups.z == 1,
+            "INT8 queries were not quantized once before their splits");
   for (uint32_t lane = 0; lane < data.lanes; ++lane)
     require(plan.sequences()[lane].splits == test::attentionSplits(staging.rows, data.histories[lane] + staging.first,
                                                                    false, data.variant.windowTokens),
             "a lane's splits are not its rows' and window's");
+}
+
+// Attention consumes quantized queries in place; preserve the current run's
+// bf16 inputs for further runs and the non-finite-input checks.
+void submitAttention(metal::MetalBackend &backend, const Staging &staging, const metal::CommandGraph &graph,
+                     bool int8Queries) {
+  std::vector<uint16_t> queries;
+  if (int8Queries) {
+    const auto *begin = contents<uint16_t>(staging.queries);
+    queries.assign(begin, begin + staging.queries.sizeBytes() / sizeof(uint16_t));
+  }
+  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+  if (!queries.empty()) std::memcpy(staging.queries.contents(), queries.data(), staging.queries.sizeBytes());
 }
 
 void run(metal::MetalBackend &backend, const Case &data, const Staging &staging, const ops::AttentionPlan &plan,
@@ -503,7 +521,7 @@ void run(metal::MetalBackend &backend, const Case &data, const Staging &staging,
   const metal::MetalBuffer statistics = poisoned(backend, plan.workspace().statisticsBytes);
   const metal::CommandGraph graph = encode(data, staging, plan, partials, statistics, tree).first;
   checkPlan(data, staging, plan, graph);
-  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+  submitAttention(backend, staging, graph, plan.int8Queries());
 }
 
 // A case's KV format, and its queries where they are INT8.
@@ -784,6 +802,8 @@ void checkSplitCounts(metal::MetalBackend &backend, kv::Format format, bool int8
       std::vector<metal::MetalBuffer> split{staging.queries, partials, statistics};
       split.insert(split.end(), data.tables.begin(), data.tables.end());
       split.insert(split.end(), {partials, staging.layout});
+      if (plan.int8Queries())
+        graph.add(plan.codesPipeline(), {staging.queries, staging.layout}, params, {kKvHeads, data.lanes, 1});
       graph.add(plan.splitPipeline(), std::move(split), params, {kKvHeads, data.lanes, splits});
       // The ungated plain reduce reads no packed row and writes no table, so
       // the output rows take those bindings too.
@@ -791,7 +811,7 @@ void checkSplitCounts(metal::MetalBackend &backend, kv::Format format, bool int8
                 {partials, statistics, staging.output, staging.output, staging.output, staging.output, staging.layout,
                  data.sinks},
                 params, {kKvHeads, kLaneRows * kGroup, data.lanes}, {kHeadDimension, 1, 1});
-      static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+      submitAttention(backend, staging, graph, plan.int8Queries());
       checkOutput(data, staging, describe(data, "lanes") + " of " + std::to_string(splits) + " splits");
     }
   };

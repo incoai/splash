@@ -73,6 +73,9 @@ inline void attention_q8q_codes_phase(device bfloat *queries, device const Splas
     return;
   constexpr uint LanesPerRow = SplashAttentionLanesPerRow;
   constexpr uint Quarter = HeadDim / LanesPerRow;
+  static_assert(LanesPerRow == 4, "two xor shuffles reduce each row's four lanes");
+  static_assert(HeadDim >= sizeof(float) && Quarter % 4 == 0,
+                "codes and a scale fit the bf16 tile, with whole float4 quarters");
   device bfloat *tile_queries = queries + tile.offset;
   const uint first =
       thread_index < LanesPerRow * M ? thread_index / LanesPerRow * HeadDim + thread_index % LanesPerRow * Quarter : 0;
@@ -96,7 +99,9 @@ inline void attention_q8q_codes_phase(device bfloat *queries, device const Splas
     finite &= simd_shuffle_xor(finite, 2);
     block = int8_activation_block(maximum);
   }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  // The aliased input is device memory: complete every lane's loads before
+  // another lane overwrites those bytes with codes or scales.
+  threadgroup_barrier(mem_flags::mem_device);
   if (thread_index < LanesPerRow * M) {
     device char4 *target =
         reinterpret_cast<device char4 *>(reinterpret_cast<device int8_t *>(tile_queries) + first);
