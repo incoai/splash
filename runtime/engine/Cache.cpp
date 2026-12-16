@@ -5180,23 +5180,47 @@ kv::Components Cache::pointParts(size_t index, size_t blocks) const noexcept {
                                      (persistent_ && tail ? kv::componentBit(kv::Component::Window) : 0));
 }
 
+std::array<uint64_t, 4> Cache::pointFitsKey() const noexcept {
+  // Everything the lacking sum reads, sampled O(1): the KV graph generation
+  // (blocks come and go), the copies' bytes and count (slot parts change
+  // only with them), writes in flight, and the state counters (a state's
+  // disk copy or a window unit taken/given up changes onDisk/bytes and on
+  // heldParts, always with a publication, eviction, invalidation or offload).
+  const StateCacheSnapshot states = states_.snapshot();
+  return {kv_.generation(), kv_.diskBytes() * 1315423911ull + kv_.diskBlocks(),
+          uint64_t{writes_.size()},
+          states.publications * 1315423911ull + states.evictions * 17 + states.invalidations * 257 +
+              states.offloads * 65537 + states.diskBytes * 3 + states.bytes * 5};
+}
+
 bool Cache::pointFits(const PersistCursor &point) const {
   if (!diskBudget_)
     return true;
   const uint64_t limit = diskBudget_->limitBytes();
   if (persistent_)
     return point.bytes + states_.bytes(point.block) <= limit;
-  uint64_t lacking = states_.onDisk(point.block) ? 0 : states_.bytes(point.block);
-  // The parts each block's copy lacks.
-  for (size_t index = 0; index < point.blocks.size(); ++index) {
-    const uint64_t id = point.blocks[index];
-    const kv::Components needed = kv_.heldParts(id) & parts_ & pointParts(index, point.blocks.size());
-    const CopyParts lacks = copyParts(id, pointParts(index, point.blocks.size()));
-    if (!kv_.slot(id) || (kv_.slot(id)->parts() & needed) != needed)
-      lacking += copyBytes(id, pointParts(index, point.blocks.size())) - (lacks.into ? kv_.slot(id)->bytes() : 0);
+  const auto lackingOf = [&] {
+    uint64_t lacking = states_.onDisk(point.block) ? 0 : states_.bytes(point.block);
+    // The parts each block's copy lacks.
+    for (size_t index = 0; index < point.blocks.size(); ++index) {
+      const uint64_t id = point.blocks[index];
+      const kv::Components needed = kv_.heldParts(id) & parts_ & pointParts(index, point.blocks.size());
+      const CopyParts lacks = copyParts(id, pointParts(index, point.blocks.size()));
+      if (!kv_.slot(id) || (kv_.slot(id)->parts() & needed) != needed)
+        lacking += copyBytes(id, pointParts(index, point.blocks.size())) - (lacks.into ? kv_.slot(id)->bytes() : 0);
+    }
+    return lacking;
+  };
+  const std::array<uint64_t, 4> key = pointFitsKey();
+  if (!point.lackingValid || point.lackingKey != key) {
+    point.lacking = lackingOf();
+    point.lackingKey = key;
+    point.lackingValid = true;
+  } else if (checkPointFits_ && lackingOf() != point.lacking) {
+    throw std::logic_error("a cached pointFits lacking sum differs from a fresh count");
   }
   const uint64_t taken = diskBudget_->usedBytes() + diskBudget_->committedBytes();
-  return taken <= limit && lacking <= limit - taken;
+  return taken <= limit && point.lacking <= limit - taken;
 }
 
 CacheSnapshot Cache::snapshot() const {

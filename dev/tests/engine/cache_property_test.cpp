@@ -123,6 +123,8 @@ public:
     cache_.checkKeptAnswers(true);
     cache_.checkResumes(true);
     cache_.checkTails(true);
+    // And each pointFits served from its lacking cache is also counted afresh.
+    cache_.checkPointFits(true);
     if (sparse)
       cache_.sparseHistory((4 + seed % 5) * KvCache::pageTokens);
     for (uint32_t base = 0; base < bases_.size(); ++base) {

@@ -1067,6 +1067,9 @@ public:
   // Tests: a walk that resumes within a take (takeOldest) also walks from
   // the head and throws std::logic_error where the two give different units.
   void checkResumes(bool check) noexcept { checkResumes_ = check; }
+  // Tests: each pointFits served from its lacking cache is also counted
+  // afresh and throws std::logic_error where the two differ.
+  void checkPointFits(bool check) noexcept { checkPointFits_ = check; }
   // Tests: each block a tail release's search asks (nextTailRelease) is also
   // judged by the states within a window below it walked afresh
   // (unitPoints), std::logic_error where the two differ.
@@ -1947,6 +1950,11 @@ private:
     std::vector<uint64_t> blocks;
     size_t landed = 0;
     uint64_t bytes = 0;
+    // pointFits' temporary-tier lacking sum, cached under its fingerprint
+    // (Cache::pointFitsKey): mutable because pointFits reads it const.
+    mutable uint64_t lacking = 0;
+    mutable std::array<uint64_t, 4> lackingKey{};
+    mutable bool lackingValid = false;
   };
   // Whether the restore point persist() copies fits the room it may take.
   // A persistent tier gives up older points for it as a full quota does
@@ -1960,6 +1968,8 @@ private:
   // full quota gives those up as well. Without a disk budget the tier's
   // slots bound it.
   [[nodiscard]] bool pointFits(const PersistCursor &point) const;
+  // The fingerprint pointFits' lacking cache stands under (see PersistCursor).
+  [[nodiscard]] std::array<uint64_t, 4> pointFitsKey() const noexcept;
   void startRestore(uint64_t block);
   // Starts a read of the block's window part into `pages`, the unit of the
   // request that waits for it (UnitRead).
@@ -2181,6 +2191,7 @@ private:
   // (std::logic_error otherwise).
   void checkKept() const;
   bool checkResumes_ = false;
+  bool checkPointFits_ = false;
   bool checkTails_ = false;
   bool checkReleases_ = false;
   // Where the next walk of the take in hand may start (takeOldest): the
