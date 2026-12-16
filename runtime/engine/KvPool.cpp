@@ -392,7 +392,7 @@ KvPoolFormSnapshot KvPool::formSnapshot(kv::PageForm form) const noexcept {
 }
 
 uint32_t KvPool::unallocatedExtent() const noexcept {
-  for (uint32_t extent = 0; extent < extents_.size(); ++extent) {
+  for (uint32_t extent = firstUnallocated_; extent < extents_.size(); ++extent) {
     if (!extents_[extent].allocated)
       return extent;
   }
@@ -559,6 +559,8 @@ void KvPool::setExtentAllocated(uint32_t extentIndex, bool allocated) noexcept {
     for (uint32_t page = first + extentPages_; page > first;)
       insertFree(--page);
     setExtentReclaimable(extentIndex, true);
+    while (firstUnallocated_ < extents_.size() && extents_[firstUnallocated_].allocated)
+      ++firstUnallocated_;
     return;
   }
   setExtentReclaimable(extentIndex, false);
@@ -568,6 +570,8 @@ void KvPool::setExtentAllocated(uint32_t extentIndex, bool allocated) noexcept {
     std::terminate();
   extent.allocated = false;
   --form.allocatedExtents;
+  if (extentIndex < firstUnallocated_)
+    firstUnallocated_ = extentIndex;
 }
 
 void KvPool::setExtentReclaimable(uint32_t extentIndex,
