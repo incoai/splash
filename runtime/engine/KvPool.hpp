@@ -252,6 +252,10 @@ private:
     uint32_t activeReferences = 0;
     uint32_t previousFree = noIndex;
     uint32_t nextFree = noIndex;
+    // The page's extent, set at construction: a page's extent never changes
+    // (pages move between extents by content copy, never by renumbering),
+    // so extentOf() reads this instead of dividing per page reference.
+    uint32_t extent = 0;
     bool prefixOwned = false;
     bool onFreeList = false;
   };
@@ -299,7 +303,7 @@ private:
     return forms_[static_cast<size_t>(form)];
   }
   [[nodiscard]] uint32_t extentOf(uint32_t page) const noexcept {
-    return page / extentPages_;
+    return pages_[page].extent;
   }
   [[nodiscard]] uint32_t firstPage(uint32_t extent) const noexcept {
     return extent * extentPages_;
