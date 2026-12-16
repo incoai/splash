@@ -1604,6 +1604,10 @@ private:
   };
   [[nodiscard]] StateReclaim stateReclaim(const Walk &walk, uint64_t block, uint64_t staged = 0,
                                           const std::unordered_set<uint64_t> &gone = {}) const;
+  // stateReclaim with its releaseMode's evict already computed (by a caller
+  // that reads the mode itself for the same candidate, as releasedUnits
+  // does): the rest of the judgement is identical.
+  [[nodiscard]] StateReclaim stateReclaimMode(const Walk &walk, uint64_t block, uint64_t staged, bool evict) const;
   // The states a walk keeps beside those in use, which it passes over: the
   // resume point while it keeps it and the states the chains it keeps
   // restore from.
@@ -2158,6 +2162,13 @@ private:
     // Of each block asked, the point sparse history spaces its writes from
     // (copiedBelow).
     std::unordered_map<uint64_t, uint64_t> copied;
+    // releaseMode's answers within one releasedUnits simulation, keyed by
+    // the simulation's version: the sizes of its evicted and demoted sets,
+    // both of which only grow, so a change in either retires every answer.
+    // Cleared with the other fields at a count's entry.
+    std::unordered_map<uint64_t, ReleaseMode> modes;
+    size_t modesEvicted = std::numeric_limits<size_t>::max();
+    size_t modesDemoted = std::numeric_limits<size_t>::max();
   };
   // A release of the count in hand took the state's RAM copy and kept its
   // disk copy (SupersededMemo::demoted).

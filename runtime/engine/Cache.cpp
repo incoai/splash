@@ -1333,10 +1333,13 @@ bool Cache::certainReuse(uint64_t block) const {
 
 Cache::StateReclaim Cache::stateReclaim(const Walk &walk, uint64_t block, uint64_t staged,
                                         const std::unordered_set<uint64_t> &gone) const {
-  using When = StateReclaim::When;
   // The staging buffer writes it where it leaves through its write, not
   // unwritten (releaseMode).
-  const bool evict = releaseMode(block, gone).evict;
+  return stateReclaimMode(walk, block, staged, releaseMode(block, gone).evict);
+}
+
+Cache::StateReclaim Cache::stateReclaimMode(const Walk &walk, uint64_t block, uint64_t staged, bool evict) const {
+  using When = StateReclaim::When;
   const bool write = states_.reclaimWrites(block) && !evict;
   const bool busy = states_.writing() || (staged && staged != block);
   if (write && (!walk.writes || (walk.timing == ReclaimTiming::Immediate && busy)))
@@ -1812,6 +1815,9 @@ Cache::ReleasedUnits Cache::releasedUnits(const Walk &walk, ReclaimClass upTo, u
   memo.passed.clear();
   memo.demoted.clear();
   memo.copied.clear();
+  memo.modes.clear();
+  memo.modesEvicted = std::numeric_limits<size_t>::max();
+  memo.modesDemoted = std::numeric_limits<size_t>::max();
   struct GoneEnd final {
     SupersededMemo &memo;
     ~GoneEnd() {
@@ -1855,21 +1861,40 @@ Cache::ReleasedUnits Cache::releasedUnits(const Walk &walk, ReclaimClass upTo, u
   // goes: one that leaves now and is history, which goes with its copy
   // where keeping it would wait for a write, or has none, which its reclaim
   // drops (StateCache::reclaim).
-  const auto drops = [&](uint64_t block) {
-    const StateReclaim reclaim = stateReclaim(now, block, 0, evicted);
+  // The candidate's mode, memoized for this count: within a simulation
+  // releaseMode reads the cache only through the evicted and demoted sets
+  // (insert-only, so their sizes version it) and the memoised answers
+  // against them, and countDemoted(block) through demoted itself. A
+  // candidate revisited in a later phase, or by drops() and evicts() here,
+  // reads the one computation.
+  const auto modeOf = [&](uint64_t block) {
+    if (memo.modesEvicted != evicted.size() || memo.modesDemoted != memo.demoted.size()) {
+      memo.modes.clear();
+      memo.modesEvicted = evicted.size();
+      memo.modesDemoted = memo.demoted.size();
+    }
+    const auto [at, added] = memo.modes.try_emplace(block);
+    if (added)
+      at->second = releaseMode(block, evicted);
+    return at->second;
+  };
+  const auto drops = [&](uint64_t block, const ReleaseMode &mode) {
+    const StateReclaim reclaim = stateReclaimMode(now, block, 0, mode.evict);
     return reclaim.when == StateReclaim::When::Now && !reclaim.write;
   };
-  const auto evicts = [&](uint64_t block) {
-    return releaseMode(block, evicted).evict || !states_.onDisk(block);
+  const auto evicts = [&](uint64_t block, const ReleaseMode &mode) {
+    return mode.evict || !states_.onDisk(block);
   };
   const auto leftOver = [&](uint64_t block) { return !released.contains(block); };
   // The checkpoints no lane recovers from.
   const auto checkpoints = [&] {
     for (auto state = states_.checkpointCandidate(); state && !stop;
          state = states_.checkpointCandidate(state), ++searchVisits_)
-      if (leftOver(state->id) && drops(state->id) && !kept({Unit::Checkpoint, *state}, now) &&
-          !recoveryPoint(state->id))
-        release(state->id, evicts(state->id));
+      if (leftOver(state->id)) {
+        const ReleaseMode mode = modeOf(state->id);
+        if (drops(state->id, mode) && !kept({Unit::Checkpoint, *state}, now) && !recoveryPoint(state->id))
+          release(state->id, evicts(state->id, mode));
+      }
   };
   // A phase of states by use, as the walk goes over it (ordinaryTakes): the
   // history that serves the need; the states by use, those whose leaving
@@ -1885,14 +1910,18 @@ Cache::ReleasedUnits Cache::releasedUnits(const Walk &walk, ReclaimClass upTo, u
       if (lost && !inUse)
         for (auto state = states_.checkpointCandidate(); state && !stop;
              state = states_.checkpointCandidate(state), ++searchVisits_)
-          if (leftOver(state->id) && recoveryPoint(state->id) && drops(state->id) &&
-              !kept({Unit::Checkpoint, *state}, now))
-            release(state->id, evicts(state->id));
+          if (leftOver(state->id) && recoveryPoint(state->id)) {
+            const ReleaseMode mode = modeOf(state->id);
+            if (drops(state->id, mode) && !kept({Unit::Checkpoint, *state}, now))
+              release(state->id, evicts(state->id, mode));
+          }
       for (auto state = next(std::nullopt); state && !stop; state = next(state), ++searchVisits_)
-        if (leftOver(state->id) && (history || lostOnLeaving(state->id) == lost) && drops(state->id) &&
-            !kept({inUse ? Unit::UsedState : Unit::State, *state}, now) &&
-            (inUse || ordinaryTakes(now, state->id, history, released, gone, evicted)))
-          release(state->id, evicts(state->id));
+        if (leftOver(state->id) && (history || lostOnLeaving(state->id) == lost)) {
+          const ReleaseMode mode = modeOf(state->id);
+          if (drops(state->id, mode) && !kept({inUse ? Unit::UsedState : Unit::State, *state}, now) &&
+              (inUse || ordinaryTakes(now, state->id, history, released, gone, evicted)))
+            release(state->id, evicts(state->id, mode));
+        }
     }
   };
   // The tails' releases a stage at a time, each past the one before in the
@@ -1923,7 +1952,7 @@ Cache::ReleasedUnits Cache::releasedUnits(const Walk &walk, ReclaimClass upTo, u
       break;
     case Phase::Tails:
       for (const TailRelease stage : {TailRelease::History, TailRelease::BehindLanes})
-        stageReleases(now, stage, [&](uint64_t block) { release(block, releaseMode(block, evicted).evict); });
+        stageReleases(now, stage, [&](uint64_t block) { release(block, modeOf(block).evict); });
       break;
     default:
       break;
