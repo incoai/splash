@@ -520,14 +520,17 @@ public:
       static_cast<void>(freeDiskSpace(false, false));
     states_.relabel();
   }
-  // Measures the volume the disk tier lives on and sets the budget's limit
-  // (DiskSpace::measure), for keepDiskLimit(); none without such a tier.
-  void setDiskMeasure(std::function<void()> measure) { diskMeasure_ = std::move(measure); }
+  // DiskSpace::measure, for keepDiskLimit(), and DiskSpace::fullReportWaits,
+  // for pollTransfers(); none without a disk tier.
+  void setDiskMeasure(std::function<void()> measure, std::function<bool()> fullReportWaits) {
+    diskMeasure_ = std::move(measure);
+    diskFullReportWaits_ = std::move(fullReportWaits);
+  }
   void setDiskOff(std::string reason) { kvTier_.offReason = std::move(reason); }
-  // At a control pass, and when a write found the volume full: measures it
-  // again, then gives up copies while the tier holds more than the limit,
-  // in the order a full quota replaces them (freeDiskSpace), never a copy in
-  // transfer or the only copy of a state in use.
+  // At a control pass, and for a write that found the volume full: applies
+  // the reading that landed (DiskSpace::measure), then gives up copies while
+  // the tier holds more than the limit, in the order a full quota replaces
+  // them (freeDiskSpace), never a copy in transfer or a state's only one in use.
   void keepDiskLimit();
   // When the write budget admits cache writes again, on its clock; empty
   // while it does now or without a budget.
@@ -2273,6 +2276,7 @@ private:
   // takeBrokenCopies().
   std::vector<uint64_t> brokenCopies_;
   std::function<void()> diskMeasure_;
+  std::function<bool()> diskFullReportWaits_;
   CacheRecency recency_;
   KvCache kv_;
   StateCache states_;

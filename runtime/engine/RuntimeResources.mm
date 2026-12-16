@@ -207,7 +207,8 @@ struct DiskTier final {
 // (Engine::admitSpill). Every start removes the root's stale caches.
 DiskTier openDiskTier(const RuntimeResourcesConfig &config, const std::string &cacheNamespace,
                       uint64_t quotaBytes, const std::vector<KvFile> &kvFiles, uint32_t kvLabelBytes,
-                      uint64_t stateBytes, const model::SlotFile::Options &stateOptions, bool relaunchSpills) {
+                      uint64_t stateBytes, const model::SlotFile::Options &stateOptions, bool relaunchSpills,
+                      const std::shared_ptr<model::SsdReaders> &readers) {
   DiskTier tier;
   // The cache root's caches nobody holds as this start begins, its own
   // included: they are room an automatic persistent tier may take, and the
@@ -294,7 +295,7 @@ DiskTier openDiskTier(const RuntimeResourcesConfig &config, const std::string &c
     resolved = directory;
   tier.space = std::make_unique<DiskSpace>(
       tier.budget, config.cacheDisk.automatic, std::move(files),
-      [diskVolume = config.diskVolume, resolved] { return diskVolume(resolved); },
+      [diskVolume = config.diskVolume, resolved] { return diskVolume(resolved); }, readers,
       tier.persistent.directory ? resolved : std::filesystem::path{});
   reportDiskTier(*tier.space, *tier.budget, config.cacheDiskWritesPerDay,
                  tier.persistent.directory
@@ -790,9 +791,9 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     stateStagingBytes = stateBytes;
   else if (cacheDiskBytes)
     diskOff("its quota holds no state of " + std::to_string(mebibytes(stateBytes)) + " MiB");
-  // The one pool of SSD readers, which the model's streamed weights and the
-  // reads of the KV the tier holds share. It goes after the model and the
-  // tier, which read on it.
+  // The one pool of SSD readers, which the model's streamed weights, the
+  // reads of the KV the tier holds and the readings of the tier's volume
+  // share. It goes after the model and the tier, which read on it.
   auto readers = std::make_shared<model::SsdReaders>(model::kSsdReaders);
 
   // One plan (planStreamedMemory) sizes the parts of the weights that may
@@ -1235,7 +1236,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     const model::SlotFile::Options stateFileOptions{.deferWrites = readers->criticalBusyProbe()};
     DiskTier disk = openDiskTier(config, cacheNamespace, stateStagingBytes ? cacheDiskBytes : 0, kvFiles,
                                  kvSlotLabelBytes(kvFiles.size() > 1), stateBytes,
-                                 stateFileOptions, config.relaunchContext && memoryPlan.breakdown().kvSpill.enabled);
+                                 stateFileOptions, config.relaunchContext && memoryPlan.breakdown().kvSpill.enabled,
+                                 readers);
     if (memoryPlan.breakdown().kvSpill.enabled) {
       kvFileOpen = !disk.kv.empty();
       if (disk.budget)
@@ -1367,8 +1369,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
       windowPolicy = CacheWindowPolicy{.windowPages = kvLayout.windowPages(), .unitPages = kvLayout.windowUnitPages()};
     auto cache = std::make_unique<engine::Cache>(*kvPool, kvTier.get(), disk.budget, spillPolicy, windowPolicy);
     cache->sparseHistory(config.cacheHistorySpacingTokens);
-    if (disk.space)
-      cache->setDiskMeasure([space = disk.space.get()] { space->measure(); });
+    if (DiskSpace *space = disk.space.get())
+      cache->setDiskMeasure([space] { space->measure(); }, [space] { return space->fullReportWaits(); });
     if (!disk.budget && cacheDiskBytes)
       cache->setDiskOff(disk.offReason.empty() ? diskOffReason : disk.offReason);
     // A target that can spill holds one empty Index extent from the start

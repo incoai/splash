@@ -363,10 +363,11 @@ it. Inkling-2 and Qwen4-35B-A3B default to `--activations bf16`. Other models
 default to `--activations auto`. On M5 and later Macs with `auto`, attention
 over INT8 KV scores INT8 queries where its splits read 8 pages or more, which
 follows the chunk's rows and history and, in verify, the batch's longest lane;
-a target's MLX 4-, 5- or 8-bit or Q8_0 projection rounds its prefill rows to int8
-when their chunk, with the rows prefilled beside them, has more than 64 rows;
-and a rotated PQ2_0 projection decodes in int8 activations on plans of 16 rows
-or more, though not on a lone lane's split plans of 8 rows, which keep bf16.
+a target's Q8_0 projection or MLX one of 4, 5 or 8 bits in groups of 64 rounds
+its prefill rows to int8 when their chunk, with the rows prefilled beside them,
+has more than 64 rows; and a rotated PQ2_0 projection decodes in int8
+activations on plans of 16 rows or more, though not on a lone lane's split plans
+of 8 rows, which keep bf16.
 Concurrent requests change the batch and the chunking, and chunk boundaries also
 come from the cached boundary a request resumes from, from a boundary another
 request waits to resume from, and from one whose state, or the KV past it,

@@ -1,7 +1,7 @@
 #include "engine/DiskSpace.hpp"
 
 #include "StderrLine.hpp"
-#include "Supervision.hpp"
+#include "engine/CacheDirectory.hpp"
 
 #include <fcntl.h>
 #include <sys/mount.h>
@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <exception>
 #include <filesystem>
 #include <stdexcept>
 #include <utility>
@@ -93,47 +94,78 @@ std::string gibibytes(uint64_t bytes) {
 DiskSpace::DiskSpace(std::shared_ptr<model::DiskBudget> budget, bool automatic,
                      std::vector<std::shared_ptr<model::SlotFile>> files,
                      std::function<std::optional<DiskVolume>()> readVolume,
-                     std::filesystem::path cacheRoot)
+                     std::shared_ptr<model::SsdReaders> readers, std::filesystem::path cacheRoot)
     : budget_(std::move(budget)), automatic_(automatic), files_(std::move(files)),
-      readVolume_(std::move(readVolume)), cacheRoot_(std::move(cacheRoot)) {
+      readVolume_(std::move(readVolume)), readers_(std::move(readers)), cacheRoot_(std::move(cacheRoot)) {
   if (!budget_ || files_.empty() || !readVolume_)
     throw std::invalid_argument("a disk tier's space needs its budget, a file and its volume's reader");
-  // The first measure waits for the volume: the tier takes nothing before.
-  const bool full = budget_->takeFullReport();
-  apply(read(), full);
+  measure();
+  finishReading();
+}
+
+DiskSpace::~DiskSpace() {
+  if (reading_)
+    readers_->stop(*reading_);
 }
 
 DiskSpace::Reading DiskSpace::read() const {
   Reading reading{.volume = readVolume_()};
+  uint64_t own = 0;
   for (const std::shared_ptr<model::SlotFile> &file : files_)
-    reading.ownBytes += file->allocatedBytes();
+    own += file->allocatedBytes();
   // The root's other caches as they are now: one its server left since the
-  // last measure counts, and one someone removed or took since does not.
-  if (!cacheRoot_.empty())
-    reading.others = CacheDirectory::idle(cacheRoot_);
+  // last reading counts, and one someone removed or took since does not.
+  const std::vector<CacheDirectory::Idle> others =
+      cacheRoot_.empty() ? std::vector<CacheDirectory::Idle>{} : CacheDirectory::idle(cacheRoot_);
+  for (const CacheDirectory::Idle &cache : others)
+    reading.othersBytes += cache.bytes;
+  reading.heldBytes = own + reading.othersBytes;
+  const std::optional<DiskVolume> &volume = reading.volume;
+  const uint64_t quota = budget_->capacityBytes();
+  reading.activeLimitBytes = volumeActiveLimitBytes(quota, volume, reading.heldBytes);
+  // The automatic quota's copies keep a quarter of the room; a size's may
+  // take all of it, as active KV may.
+  reading.limitBytes = automatic_ && volume && volume->local
+                           ? diskLimitBytes(quota, volume->availableBytes, reading.heldBytes,
+                                            diskFloorBytes(volume->sizeBytes))
+                           : reading.activeLimitBytes;
+  // The root holds more than its limit: another model's cache nobody holds
+  // goes, the oldest first, before a copy of this one's. One someone took or
+  // used since it was listed stays, and counts again at the reading that
+  // next finds nobody holds it.
+  for (auto oldest = others.begin();
+       oldest != others.end() && own + reading.othersBytes > reading.limitBytes; ++oldest) {
+    reading.othersBytes -= oldest->bytes;
+    if (CacheDirectory::remove(*oldest))
+      logLine("Persistent cache: removed ", oldest->path.string(), " (", gibibytes(oldest->bytes),
+              "), the oldest cache nobody holds, to keep the cache root within ",
+              gibibytes(reading.limitBytes), ".");
+  }
   return reading;
 }
 
 void DiskSpace::measure() {
-  // A write's report of a full volume goes with the read asked for after it.
-  const bool asks = reader_.idle();
-  if (asks) {
-    fullAsked_ = budget_->takeFullReport();
-    reader_.ask([this] { return read(); });
+  if (reading_) {
+    if (!reading_->ended(0))
+      return;
+    apply();
   }
-  const supervision::milliseconds wait = asks ? supervision::kDiskMeasureWait : supervision::milliseconds{};
-  if (const std::optional<Reading> reading = reader_.take(wait))
-    apply(*reading, std::exchange(fullAsked_, false));
+  // A write's report of a full volume goes with the reading asked for after it.
+  fullAsked_ = budget_->takeFullReport();
+  reading_ = readers_->start(1, [this](size_t) { landed_ = read(); }, 1);
 }
 
-void DiskSpace::apply(const Reading &reading, bool full) {
-  volume_ = reading.volume;
-  const uint64_t own = reading.ownBytes;
-  const std::vector<CacheDirectory::Idle> &others = reading.others;
-  othersBytes_ = 0;
-  for (const CacheDirectory::Idle &cache : others)
-    othersBytes_ += cache.bytes;
-  heldBytes_ = own + othersBytes_;
+void DiskSpace::finishReading() {
+  readers_->finish(*reading_);
+  apply();
+}
+
+void DiskSpace::apply() {
+  if (const std::exception_ptr failure = std::exchange(reading_, nullptr)->failure())
+    std::rethrow_exception(failure);
+  volume_ = landed_.volume;
+  heldBytes_ = landed_.heldBytes;
+  othersBytes_ = landed_.othersBytes;
   if (volume_)
     budget_->setVolumeAvailableBytes(volume_->availableBytes);
   const uint64_t floor = volume_ ? diskFloorBytes(volume_->sizeBytes) : 0;
@@ -141,7 +173,7 @@ void DiskSpace::apply(const Reading &reading, bool full) {
   // a volume the tier does not follow. The first such write may have met a
   // volume that filled and freed again before this measure; from the second
   // on, each met a limit the measure cannot see.
-  if (full && (!followed() || volume_->availableBytes > floor) &&
+  if (std::exchange(fullAsked_, false) && (!followed() || volume_->availableBytes > floor) &&
       std::exchange(fullWithRoom_, true) && budget_->usedBytes() < heldCapBytes_) {
     const bool first = heldCapBytes_ == kNoCap;
     heldCapBytes_ = budget_->usedBytes();
@@ -154,28 +186,10 @@ void DiskSpace::apply(const Reading &reading, bool full) {
       logLine("SSD cache: a second write found ", seen, "; the cache keeps within the ",
               gibibytes(heldCapBytes_), " it holds while this server runs.");
   }
-  const uint64_t quota = budget_->capacityBytes();
-  const uint64_t activeLimit = volumeActiveLimitBytes(quota, volume_, heldBytes_);
-  // The automatic quota's copies keep a quarter of the room; a size's may
-  // take all of it, as active KV may.
-  const uint64_t rootLimit = automatic_ && followed()
-                                 ? diskLimitBytes(quota, volume_->availableBytes, heldBytes_, floor)
-                                 : activeLimit;
-  // The root holds more than its limit: another model's cache nobody holds
-  // goes, the oldest first, before a copy of this one's. One someone took or
-  // used since it was listed stays, and counts again at the measure that
-  // next finds nobody holds it.
-  for (auto oldest = others.begin(); oldest != others.end() && own + othersBytes_ > rootLimit; ++oldest) {
-    othersBytes_ -= oldest->bytes;
-    if (CacheDirectory::remove(*oldest))
-      logLine("Persistent cache: removed ", oldest->path.string(), " (", gibibytes(oldest->bytes),
-              "), the oldest cache nobody holds, to keep the cache root within ",
-              gibibytes(rootLimit), ".");
-  }
   // The tier may use the whole root: the others go as it grows, before
   // active KV takes the room beyond the root's limit.
-  budget_->setLimitBytes(std::min(rootLimit, heldCapBytes_));
-  budget_->setActiveLimitBytes(std::min(activeLimit, heldCapBytes_));
+  budget_->setLimitBytes(std::min(landed_.limitBytes, heldCapBytes_));
+  budget_->setActiveLimitBytes(std::min(landed_.activeLimitBytes, heldCapBytes_));
 }
 
 } // namespace splash::engine

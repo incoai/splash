@@ -1056,11 +1056,13 @@ void testLowerLimitKeepsCopiesInUse() {
   adoptStates(next, file, kv);
   uint32_t measures = 0;
   uint64_t volumeLeaves = 2 * kHostPageBytes;
-  next.cache.setDiskMeasure([&] {
-    ++measures;
-    static_cast<void>(budget->takeFullReport());
-    budget->setLimitBytes(volumeLeaves);
-  });
+  next.cache.setDiskMeasure(
+      [&] {
+        ++measures;
+        static_cast<void>(budget->takeFullReport());
+        budget->setLimitBytes(volumeLeaves);
+      },
+      [&] { return budget->fullReported(); });
   uint64_t oldest = 0;
   {
     const CacheLookup found = next.cache.lookup(promptOfState(1), {});

@@ -4057,12 +4057,15 @@ on the tier, and each request's commitment checks the room
 
 The volume sizes the tier only once its files are open, before a persistent
 tier takes anything back, and again at every control pass and whenever a write
-finds the volume full. From the second measure on a thread of the tier's own
-reads the volume, so that the loop keeps answering status while a volume does
-not answer: a measure waits 100 ms for it (`supervision::kDiskMeasureWait`),
-then leaves the limits as they are, and a later measure sets them from the
-answer. A network share held these calls for over 2 s while the tier's readers
-were busy on it. `DiskSpace` reads it through
+finds the volume full. From the second measure on the volume is read in the
+background on the engine's SSD readers, while no step waits for reads
+(`SsdReaders::start`), so that the loop keeps answering status while a volume
+does not answer: a measure sets the limits from the reading that landed since
+the last one, if any, and asks for the next unless one is under way. A network
+share held these calls for over 2 s while the tier's readers were busy on it.
+The engine's exit still waits for a reading under way, so a volume that holds
+one holds the exit until the server kills the engine (`supervision::kStop`).
+`DiskSpace` reads the volume through
 `RuntimeResourcesConfig::diskVolume`, the probe the automatic quota reads
 volumes with before the files open, for the folder they opened in, a
 persistent tier's root, else the temporary files' directory, its links
@@ -4091,17 +4094,20 @@ in use, and a limit below what a copy takes makes no room for it at all. Off a
 local volume, or
 one that cannot be measured, the quota is the limit. A persistent tier's limit
 bounds its whole root, and the tier may use all of it: the other caches nobody
-holds, listed again at each measure (`CacheDirectory::idle`), count among what
+holds, listed again at each reading (`CacheDirectory::idle`), count among what
 it holds, and while the root holds more than the limit, as the tier grows or
-the volume shrinks, they go, oldest first, before any copy of the tier's. One
-another process holds is that process's to count, so tiers on one root at once
-each keep their own limit. Listing takes each cache's lock shared, and removal
-takes it alone, so that tiers listing one root at once each count every cache
-nobody holds: a listing that took the lock alone would hide the cache from the
-other tier's measure, and lower that measure's limit wherever the volume sets
-it. A write that finds the volume full (`ENOSPC`, `EDQUOT`) only reports it,
-and the engine measures the volume at its next poll of transfers, once the
-writes that landed or failed are collected. A volume that shows room above the
+the volume shrinks, the reading removes them on the SSD readers, oldest first,
+before any copy of the tier's goes. One another process holds is that
+process's to count, so tiers on one root at once each keep their own limit.
+Listing takes each cache's lock shared, and removal takes it alone, so that
+tiers listing one root at once each count every cache nobody holds: a listing
+that took the lock alone would hide the cache from the other tier's reading,
+and lower that reading's limit wherever the volume sets it. A write that finds
+the volume full (`ENOSPC`, `EDQUOT`) only reports it.
+At its next poll of transfers with no reading under way, once the writes that
+landed or failed are collected, the engine asks for one, and it sets the limits
+from that reading at the first poll after it lands
+(`DiskSpace::fullReportWaits`). A volume that shows room above the
 floor, or one the tier does not follow, met a limit the measure cannot see, or
 filled and freed again before the measure. The first such write changes
 nothing; from the second on, the limit is capped at what the tier holds then,
@@ -4387,8 +4393,8 @@ the punch the other file can take that quota, so
 allocated blocks can briefly exceed the limit by the slots freed but not yet
 punched, bounded by the transfer each file's worker is in: about 2% of a 10G
 tier in a 25-minute churn run on an M5 Max. A write that finds the volume full
-anyway only reports it: its file goes on, and the engine measures the volume at
-once and shrinks to the new limit. If the volume still shows room above the
+anyway only reports it: its file goes on, and the engine shrinks to the limit
+of the volume's reading asked after it. If the volume still shows room above the
 floor, the write met a limit the measure cannot see, such as a volume quota or a
 disk image whose host is full, or the volume filled and freed again; after a
 second such write the tier keeps within what it holds, with one log line, while

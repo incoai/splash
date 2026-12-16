@@ -1,8 +1,7 @@
 #pragma once
 
-#include "BackgroundRead.hpp"
-#include "engine/CacheDirectory.hpp"
 #include "model/SlotFile.hpp"
+#include "model/SsdReaders.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -84,19 +83,21 @@ automaticDiskRefusal(const std::optional<DiskVolume> &volume, uint64_t heldBytes
 // "12.3 GiB".
 [[nodiscard]] std::string gibibytes(uint64_t bytes);
 
-// Keeps a disk tier within what its volume leaves it. Each measure, at every
-// control pass and when a write found the volume full, reads the volume its
-// files live on, adds the blocks the tier's files hold, and sets the
-// budget's active limit (diskActiveLimitBytes) and limit, the active one for
-// a size and a quarter of the room for the automatic quota (diskLimitBytes);
-// off a local volume the quota is both. After the first, a thread of the
-// tier's own reads the volume (BackgroundRead): a measure waits for it at most
-// supervision::kDiskMeasureWait, then leaves the limits as they are, and a
-// later measure sets them from what it read. In a persistent cache's root one
-// limit bounds every namespace together, and the tier may use all of it: the
-// others nobody holds as it measures count among what the tier holds, and
-// while the root holds more than its limit they go, oldest first, before the
-// tier gives up a copy of its own. One another process holds is that
+// Keeps a disk tier within what its volume leaves it. A reading of the
+// volume its files live on adds the blocks the tier's files hold and gives
+// the budget's active limit (diskActiveLimitBytes) and limit, the active one
+// for a size and a quarter of the room for the automatic quota
+// (diskLimitBytes); off a local volume the quota is both. Each measure, at
+// every control pass and for a write that found the volume full, sets them
+// from the reading that landed since the last one, if any, and asks for the
+// next unless one is under way. Readings run in the background on the engine's
+// SSD readers while no step waits for reads (model::SsdReaders::start), so a
+// volume that holds its calls never holds the engine thread; the tier waits
+// only for the first. In a persistent cache's root one limit bounds every
+// namespace together, and the tier may use all of it: the others nobody
+// holds as it reads count among what the tier holds, and while the root
+// holds more than its limit the reading removes them, oldest first, before
+// the tier gives up a copy of its own. One another process holds is that
 // process's to count, so tiers on one root at once each keep their own
 // limit. A write that found the volume full while the volume shows room
 // above the floor, or on a volume whose free space the tier does not follow,
@@ -110,20 +111,32 @@ class DiskSpace final {
 public:
   // The budget's quota is the automatic one (--max-cache-disk auto) or, not
   // `automatic`, a size. The files live on one volume, which `readVolume`
-  // reads, empty when it cannot be measured. A persistent tier's are in a
-  // namespace it holds under `cacheRoot`, whose other namespaces nobody
-  // holds (CacheDirectory::idle) each measure counts; temporary files are
-  // under none (empty). Measures the volume.
+  // reads on `readers`, empty when it cannot be measured. A persistent
+  // tier's are in a namespace it holds under `cacheRoot`, whose other
+  // namespaces nobody holds (CacheDirectory::idle) each reading counts;
+  // temporary files are under none (empty). Measures the volume, waiting for
+  // it: the tier takes nothing before its limit is set.
   DiskSpace(std::shared_ptr<model::DiskBudget> budget, bool automatic,
             std::vector<std::shared_ptr<model::SlotFile>> files,
             std::function<std::optional<DiskVolume>()> readVolume,
-            std::filesystem::path cacheRoot = {});
+            std::shared_ptr<model::SsdReaders> readers, std::filesystem::path cacheRoot = {});
+  // Stops the reading under way, waiting for it once a reader took it.
+  ~DiskSpace();
   DiskSpace(const DiskSpace &) = delete;
   DiskSpace &operator=(const DiskSpace &) = delete;
 
-  // Has the volume read and sets the limit from what a read returned, this
-  // one or an earlier one; none by then leaves the limit. Engine thread.
+  // Sets the limits from the reading that landed since the last measure, if
+  // one did, and asks for the next unless one is under way. Engine thread.
   void measure();
+  // A write's report of a full volume waits for a measure: no reading is
+  // under way, or the one asked for after the report landed. Engine thread.
+  [[nodiscard]] bool fullReportWaits() const noexcept {
+    return (fullAsked_ || budget_->fullReported()) && (!reading_ || reading_->ended(0));
+  }
+  // Finishes the reading the last measure asked for, reading here too, and
+  // sets the limits from it: the constructor waits for its reading so, and
+  // tests wait for theirs. Engine thread.
+  void finishReading();
   // As of the last measure: the volume, empty when it could not be measured;
   // what the tier's files and the other namespaces held then; and what the
   // other namespaces held.
@@ -136,33 +149,41 @@ public:
   [[nodiscard]] bool automatic() const noexcept { return automatic_; }
 
 private:
-  // What a measure reads: the volume, the blocks the tier's files hold, and
-  // the root's other namespaces nobody holds.
+  // What a reading found: the volume, what the tier's files and the other
+  // namespaces held, what those it left held, and the limits they give
+  // before a limit the measure cannot see caps them.
   struct Reading final {
     std::optional<DiskVolume> volume;
-    uint64_t ownBytes = 0;
-    std::vector<CacheDirectory::Idle> others;
+    uint64_t heldBytes = 0, othersBytes = 0;
+    uint64_t limitBytes = 0, activeLimitBytes = 0;
   };
+  // Reads the volume, the blocks the tier's files hold and the root's other
+  // namespaces, and removes those its limit no longer holds. On a reader.
   [[nodiscard]] Reading read() const;
-  // `full`: a write found the volume full before `reading` was asked for.
-  void apply(const Reading &reading, bool full);
+  // Sets the limits from the reading that landed; rethrows its failure.
+  void apply();
 
   std::shared_ptr<model::DiskBudget> budget_;
   bool automatic_;
   std::vector<std::shared_ptr<model::SlotFile>> files_;
   std::function<std::optional<DiskVolume>()> readVolume_;
+  std::shared_ptr<model::SsdReaders> readers_;
   std::filesystem::path cacheRoot_;
   uint64_t othersBytes_ = 0;
   std::optional<DiskVolume> volume_;
   uint64_t heldBytes_ = 0;
+  // The reading under way, none once applied; what it found, its readers'
+  // until it landed; and whether a write had found the volume full when it
+  // was asked for.
+  std::shared_ptr<model::SsdReaders::Batch> reading_;
+  Reading landed_;
+  bool fullAsked_ = false;
   // A write found the volume full while the measure showed room.
   bool fullWithRoom_ = false;
   // What the tier held when a write met a limit the measure cannot see;
   // none until one did.
   static constexpr uint64_t kNoCap = std::numeric_limits<uint64_t>::max();
   uint64_t heldCapBytes_ = kNoCap;
-  bool fullAsked_ = false;
-  BackgroundRead<Reading> reader_;
 };
 
 } // namespace splash::engine
