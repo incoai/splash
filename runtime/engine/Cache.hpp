@@ -1071,6 +1071,9 @@ public:
   // judged by the states within a window below it walked afresh
   // (unitPoints), std::logic_error where the two differ.
   void checkTails(bool check) noexcept { checkTails_ = check; }
+  // Tests: each unitPoints served from its cache is also walked afresh and
+  // throws std::logic_error where the two differ.
+  void checkUnitPoints(bool check) noexcept { checkUnitPoints_ = check; }
   // The resident leaves the takes' walks were given (KvCache::leafVisits):
   // the leaves they tried, never the cache.
   [[nodiscard]] uint64_t leafVisits() const noexcept { return kv_.leafVisits(); }
@@ -1583,6 +1586,11 @@ private:
   // class short of InUse, pinned or kept); the unwritten units it does not
   // take, which its reach leaves out.
   [[nodiscard]] std::vector<uint64_t> unitPoints(uint64_t block) const;
+  // unitPoints' memo: its results under one fingerprint (KV generation and
+  // the state counters its contains() reads move with), cleared when the
+  // fingerprint moves. Mutable: unitPoints reads it const.
+  mutable std::unordered_map<uint64_t, std::vector<uint64_t>> unitPointsCache_;
+  mutable std::array<uint64_t, 3> unitPointsKey_{};
   [[nodiscard]] bool unitTakes(const Walk &walk, uint64_t block) const;
   [[nodiscard]] std::vector<uint64_t> unitsKept(const Walk &walk) const;
   // What a walk does with the RAM copy of a state it reaches, the one rule
@@ -2182,6 +2190,7 @@ private:
   void checkKept() const;
   bool checkResumes_ = false;
   bool checkTails_ = false;
+  bool checkUnitPoints_ = false;
   bool checkReleases_ = false;
   // Where the next walk of the take in hand may start (takeOldest): the
   // cursor of the leaf the last walk took, for the same walk and forms in

@@ -1977,18 +1977,40 @@ Cache::ReleasedUnits Cache::releasedUnits(const Walk &walk, ReclaimClass upTo, u
 }
 
 std::vector<uint64_t> Cache::unitPoints(uint64_t block) const {
-  std::vector<uint64_t> points;
-  for (std::vector<std::pair<uint64_t, uint32_t>> pending{{block, 0}}; !pending.empty();) {
-    const auto [id, depth] = pending.back();
-    pending.pop_back();
-    ++searchVisits_;
-    if (states_.contains(id))
-      points.push_back(id);
-    if (depth + 1 < window_->windowPages)
-      for (const uint64_t child : kv_.children(id))
-        pending.emplace_back(child, depth + 1);
+  const auto computed = [&] {
+    std::vector<uint64_t> points;
+    for (std::vector<std::pair<uint64_t, uint32_t>> pending{{block, 0}}; !pending.empty();) {
+      const auto [id, depth] = pending.back();
+      pending.pop_back();
+      ++searchVisits_;
+      if (states_.contains(id))
+        points.push_back(id);
+      if (depth + 1 < window_->windowPages)
+        for (const uint64_t child : kv_.children(id))
+          pending.emplace_back(child, depth + 1);
+    }
+    return points;
+  };
+  // The walk's inputs: the KV graph's shape (its generation) and which
+  // blocks hold a state (contains(), whose every flip -- a publication, an
+  // eviction, an invalidation, an adopted disk copy -- moves one of the
+  // snapshot counters sampled here). While the key stands, the cached
+  // points stand; a move clears the whole cache at once.
+  const StateCacheSnapshot states = states_.snapshot();
+  const std::array<uint64_t, 3> key{kv_.generation(),
+                                    states.publications * 1315423911ull + states.evictions * 17 +
+                                        states.invalidations * 257 + states.offloads * 65537,
+                                    states.diskBytes * 3 + states.bytes * 5 + states.checkpointEntries * 7};
+  if (unitPointsKey_ != key) {
+    unitPointsCache_.clear();
+    unitPointsKey_ = key;
   }
-  return points;
+  const auto [at, added] = unitPointsCache_.try_emplace(block);
+  if (added)
+    at->second = computed();
+  else if (checkUnitPoints_ && computed() != at->second)
+    throw std::logic_error("a cached unitPoints differs from a fresh walk");
+  return at->second;
 }
 
 bool Cache::unitTakes(const Walk &walk, uint64_t block) const {
