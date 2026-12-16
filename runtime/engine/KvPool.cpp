@@ -556,14 +556,56 @@ void KvPool::setExtentAllocated(uint32_t extentIndex, bool allocated) noexcept {
   if (allocated) {
     extent.allocated = true;
     ++form.allocatedExtents;
-    for (uint32_t page = first + extentPages_; page > first;)
-      insertFree(--page);
+    // The extent's pages join its free list in one chain build instead of
+    // extentPages_ head insertions: head first, each page linked to the
+    // next, the last onto the list's previous head -- the list sequential
+    // insertFree calls (descending) left, with the same counts. The filling
+    // cache is judged once, as insertFree judges it per page: an empty,
+    // inactive extent beats the cached filling extent only on a rank tie
+    // from a lower index (its own index cannot be the cached one: it was
+    // unallocated).
+    IndexList &list = extent.freePages;
+    const uint32_t previousHead = list.head;
+    for (uint32_t offset = 0; offset < extentPages_; ++offset) {
+      PageRecord &record = pages_[first + offset];
+      if (record.onFreeList)
+        std::terminate();
+      record.previousFree = offset ? first + offset - 1 : noIndex;
+      record.nextFree = offset + 1 < extentPages_ ? first + offset + 1 : previousHead;
+      record.onFreeList = true;
+    }
+    list.head = first;
+    list.count += extentPages_;
+    if (previousHead != noIndex)
+      pages_[previousHead].previousFree = first + extentPages_ - 1;
+    form.freePages += extentPages_;
+    if (form.fillingExtent != noIndex && form.fillingExtent < extents_.size()) {
+      const ExtentRecord &cached = extents_[form.fillingExtent];
+      const std::pair cachedRank{cached.activePages != 0, cached.usedPages};
+      if (std::pair{false, 0u} > cachedRank ||
+          (std::pair{false, 0u} == cachedRank && extentIndex < form.fillingExtent))
+        form.fillingExtent = noIndex;
+    }
     setExtentReclaimable(extentIndex, true);
     return;
   }
   setExtentReclaimable(extentIndex, false);
-  for (uint32_t page = first; page < first + extentPages_; ++page)
-    removeFree(page);
+  // Every page is free (usedPages is zero, checked above), so the extent's
+  // whole free list is its pages: detach it in one pass instead of
+  // extentPages_ unlink surgeries.
+  if (extent.freePages.count != extentPages_)
+    std::terminate();
+  for (uint32_t page = first; page < first + extentPages_; ++page) {
+    PageRecord &record = pages_[page];
+    if (!record.onFreeList)
+      std::terminate();
+    record.previousFree = noIndex;
+    record.nextFree = noIndex;
+    record.onFreeList = false;
+  }
+  extent.freePages.head = noIndex;
+  extent.freePages.count = 0;
+  form.freePages -= extentPages_;
   if (!form.allocatedExtents)
     std::terminate();
   extent.allocated = false;
