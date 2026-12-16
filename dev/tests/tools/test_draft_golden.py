@@ -89,6 +89,7 @@ class MainTests(unittest.TestCase):
             "block_anchor_position": np.array([4], np.int32),
             "logits_topk_ids": ids[None],
             "logits_topk_values": values[None],
+            "af4g64.logits_topk_values": values[None] + np.float32(0.25),
             "logits_top24_ids": top24[None],
             "logits_top24_values": top24_values[None],
             "selector_predecessor_ids": np.concatenate([[0], proposals[:-1]]).astype(
@@ -100,7 +101,6 @@ class MainTests(unittest.TestCase):
             "selector_margin": np.full((1, self.P), 2.0, np.float32),
             "proposals": proposals[None],
         }
-        tensors["af4g64.proposals"] = tensors["proposals"]
         write_safetensors(directory / "prompt.safetensors", tensors)
         return {
             "candidates": ids.ravel().tolist(),
@@ -176,13 +176,13 @@ class MainTests(unittest.TestCase):
     def test_only_a_present_named_set_can_be_graded(self):
         status, output = self.run_main({}, golden_set="af4g46")
         self.assertEqual(status, 1, output)
-        self.assertIn("af4g46", output)
+        self.assertIn("no reference tensors for set 'af4g46'", output)
 
         status, output = self.run_main(
             {}, prompts=("short", "prompt"), golden_set="af4g64"
         )
         self.assertEqual(status, 0, output)
-        self.assertIn("prompt block 0", output)
+        self.assertIn("unary max |d| 0.250", output)
 
     def test_an_empty_manifest_has_no_blocks_to_grade(self):
         status, output = self.run_main({}, prompts=())
@@ -202,6 +202,7 @@ class MainTests(unittest.TestCase):
         status, output = self.run_main({})
         self.assertEqual(status, 0, output)
         self.assertIn("draft golden: passed", output)
+        self.assertIn("unary max |d| 0.000", output)
 
     def test_a_close_candidate_at_the_cutoff_must_still_be_distinct(self):
         with tempfile.TemporaryDirectory() as directory:
