@@ -1,0 +1,31 @@
+Local Apple M4 validation (GPU family 9, 10 GPU cores), macOS 27.0.1, Xcode 26.6.
+Source: PR 011e62e3ffbea4d42c5f99970e8ec8e083f4b5b0 vs base 9075511356aaa9e16cd5efcc52b75aff50b16e06; further source edits are comments only.
+PASS: relevant clean native/Metal builds, architecture check, attention-sweep CLI validation, CPU paged-attention-plan.
+PASS: 13 completed sweeps: 282 PR/base pairs plus 3 A/A controls, matching output bytes/digests in every completed pair.
+PASS: all 10 sparse pipelines compile, support 256 threads, add exactly 512 or 768 static threadgroup bytes, and fit the 32768-byte device limit.
+Timing sweeps were sequential with shader validation disabled; numerical suites ran concurrently afterwards. Numerical-suite durations are not performance results.
+
+$ MTL_SHADER_VALIDATION=1 ./build/engine-tests/paged-attention-plan build/engine-tests/production-and-test.metallib
+Exit status: 0; duration: 267.72s
+Full local log SHA-256: 94a3c3da8fb875c1246c7dd5f359f1d278503ac7612af5306965620bacc14b67
+paged sparse attention: format=int8 PASS
+paged sparse lanes through locations: format=int8 located=551 paged=284 PASS
+paged sparse attention: format=bf16 PASS
+paged sparse lanes through locations: format=bf16 located=551 paged=284 PASS
+paged sparse attention: format=int8 PASS
+paged sparse lanes through locations: format=int8 located=551 paged=284 PASS
+paged sparse attention: format=bf16 PASS
+paged sparse lanes through locations: format=bf16 located=551 paged=284 PASS
+paged sparse attention: format=nvfp4 PASS
+paged sparse lanes through locations: format=nvfp4 located=551 paged=284 PASS
+paged attention plans: PASS
+
+$ MTL_SHADER_VALIDATION=1 ./build/engine-tests/q8-flash-attention build/engine-tests/q8-attention.metallib
+Exit status: 0; duration: 1176.19s
+Full local log SHA-256: 35440897c3b30962fa1c24b742301665d062c2ccd8f2a575c0f2b10c3b478c3d
+q8_flash_attention_metal_test: ok
+
+KNOWN BASELINE FAILURE (not counted as PASS): --shapes fn --kv-format int8 --qsa overlapping --histories 2048 --lanes 1 --verify-rows 9 --repeat 3 --phases verify --located.
+Both a base/base and a PR/PR comparison exit 70: the located verify split changed attention output bits.
+This was found in extra multi-tile relocation coverage. It is reproduced in the unchanged base; its cause is not established here. See the two known-baseline-failure text files.
+No local whole-model serving/decode-profile or speculative-acceptance run, M5/M6 measurement, full make check, application suite or sanitizer run was performed.

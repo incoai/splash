@@ -1,0 +1,6 @@
+$ ./build/engine-tests/attention-sweep build/splash.metallib --compare-metallib build/splash.metallib --shapes fn --kv-format int8 --qsa overlapping --histories 2048 --lanes 1 --verify-rows 9 --repeat 3 --phases verify --located
+device Apple M4, one attention layer, Page32 int8 KV, median of 3 fused graphs (ms)
+
+qwen3.8-flash-next  (24 query heads, 2 KV heads, d=256, extents of 256 pages, QSA overlapping)
+attention-sweep: the located verify split changed attention output bits
+Exit status: 70

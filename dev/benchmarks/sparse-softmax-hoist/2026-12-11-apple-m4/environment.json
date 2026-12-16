@@ -1,0 +1,201 @@
+{
+  "base_revision": "9075511356aaa9e16cd5efcc52b75aff50b16e06",
+  "pr_revision": "011e62e3ffbea4d42c5f99970e8ec8e083f4b5b0",
+  "working_changes": "Explanatory comments only in the reviewed sparse header.",
+  "device": "MacBook Air, Apple M4, GPU family 9, 10 GPU cores, 24 GB unified memory",
+  "os": "ProductName:\t\tmacOS\nProductVersion:\t\t27.0.1\nBuildVersion:\t\t26A434",
+  "xcode": "Xcode 26.6\nBuild version 17F113",
+  "power_before": "Now drawing from 'Battery Power'",
+  "shader_validation": "Disabled for timings; all MTL_* environment variables removed.",
+  "baseline_provenance": "Reused freshly compiled library from the preceding PR #1133 review. Its runtime, Metal source, Makefile and dev/native.mk are identical to base 90755113; the base library SHA-256 matches that review manifest. No PR #1133 runtime changes exist.",
+  "sha256": {
+    "baseline_metallib": "3ecf02973be815638a6288545e9663a33a15266321f4197eacc79687613a7347",
+    "pr_metallib": "c9501ad1adc7e534c38251041bccf846125710bf3f0b5e6f90c4b4dbd17419c9",
+    "attention_sweep": "a8ba2209715f8f5f3641391bb1306fb40ca3376de3c3d6588e6ef782b13a88b6"
+  },
+  "runs": [
+    {
+      "name": "fn-int8-indexer-a",
+      "command": "./build/engine-tests/attention-sweep build/splash.metallib --compare-metallib \"$BASE_METALLIB\" --shapes fn --kv-format int8 --qsa indexer --histories 2048,8192,32768,131072 --lanes 1,4 --repeat 11 --phases both",
+      "started_utc": "2026-12-10T19:05:11.352691+00:00",
+      "exit_status": 0,
+      "duration_seconds": 29.18,
+      "pr_variant": 0,
+      "comparison": "pr vs base",
+      "purpose": "paired kernel timing",
+      "case_pairs": 12
+    },
+    {
+      "name": "fn-int8-indexer-reverse",
+      "command": "./build/engine-tests/attention-sweep \"$BASE_METALLIB\" --compare-metallib build/splash.metallib --shapes fn --kv-format int8 --qsa indexer --histories 2048,8192,32768 --lanes 1,4 --repeat 11 --phases both",
+      "started_utc": "2026-12-10T19:05:40.533229+00:00",
+      "exit_status": 0,
+      "duration_seconds": 17.34,
+      "pr_variant": 1,
+      "comparison": "pr vs base",
+      "purpose": "paired kernel timing",
+      "case_pairs": 9
+    },
+    {
+      "name": "fn-int8-indexer-b",
+      "command": "./build/engine-tests/attention-sweep build/splash.metallib --compare-metallib \"$BASE_METALLIB\" --shapes fn --kv-format int8 --qsa indexer --histories 2048,8192,32768 --lanes 1,4 --repeat 11 --phases both",
+      "started_utc": "2026-12-10T19:05:57.874160+00:00",
+      "exit_status": 0,
+      "duration_seconds": 17.4,
+      "pr_variant": 0,
+      "comparison": "pr vs base",
+      "purpose": "paired kernel timing",
+      "case_pairs": 9
+    },
+    {
+      "name": "fn-bf16-indexer",
+      "command": "./build/engine-tests/attention-sweep build/splash.metallib --compare-metallib \"$BASE_METALLIB\" --shapes fn --kv-format bf16 --qsa indexer --histories 2048,8192,32768,131072 --lanes 1,4 --repeat 11 --phases both",
+      "started_utc": "2026-12-10T19:06:15.269975+00:00",
+      "exit_status": 0,
+      "duration_seconds": 33.57,
+      "pr_variant": 0,
+      "comparison": "pr vs base",
+      "purpose": "paired kernel timing",
+      "case_pairs": 12
+    },
+    {
+      "name": "q4-nvfp4-indexer",
+      "command": "./build/engine-tests/attention-sweep build/splash.metallib --compare-metallib \"$BASE_METALLIB\" --shapes q4 --kv-format nvfp4 --qsa indexer --histories 2048,8192,32768,131072 --lanes 1,4 --repeat 11 --phases both",
+      "started_utc": "2026-12-10T19:06:48.839428+00:00",
+      "exit_status": 0,
+      "duration_seconds": 153.56,
+      "pr_variant": 0,
+      "comparison": "pr vs base",
+      "purpose": "paired kernel timing",
+      "case_pairs": 12
+    },
+    {
+      "name": "fn-int8-shared",
+      "command": "./build/engine-tests/attention-sweep build/splash.metallib --compare-metallib \"$BASE_METALLIB\" --shapes fn --kv-format int8 --qsa shared --histories 2048,8192,32768,131072 --lanes 1,4 --repeat 11 --phases both",
+      "started_utc": "2026-12-10T19:09:22.400138+00:00",
+      "exit_status": 0,
+      "duration_seconds": 17.25,
+      "pr_variant": 0,
+      "comparison": "pr vs base",
+      "purpose": "paired kernel timing",
+      "case_pairs": 12
+    },
+    {
+      "name": "aa-control",
+      "command": "./build/engine-tests/attention-sweep build/splash.metallib --compare-metallib build/splash.metallib --shapes fn --kv-format int8 --qsa indexer --histories 8192 --lanes 1,4 --repeat 11 --phases both",
+      "started_utc": "2026-12-10T19:09:39.654787+00:00",
+      "exit_status": 0,
+      "duration_seconds": 6.46,
+      "pr_variant": 0,
+      "comparison": "pr vs pr",
+      "purpose": "A/A timing control",
+      "case_pairs": 3
+    },
+    {
+      "name": "fn-int8-ragged-paged",
+      "command": "./build/engine-tests/attention-sweep build/splash.metallib --compare-metallib \"$BASE_METALLIB\" --shapes fn --kv-format int8 --qsa overlapping --histories 0,2048,8192 --lanes 1,4 --repeat 3 --phases both --verify-rows 1,3,7,8,9,16 --rows 1,7,77,130",
+      "started_utc": "2026-12-10T19:11:58.082577+00:00",
+      "exit_status": 0,
+      "duration_seconds": 20.62,
+      "pr_variant": 0,
+      "comparison": "pr vs base",
+      "purpose": "edge-case byte identity",
+      "case_pairs": 48
+    },
+    {
+      "name": "fn-int8-single-tile-located",
+      "command": "./build/engine-tests/attention-sweep build/splash.metallib --compare-metallib \"$BASE_METALLIB\" --shapes fn --kv-format int8 --qsa overlapping --histories 0,2048,8192 --lanes 1,4 --repeat 3 --phases verify --verify-rows 1,3,7,8 --located",
+      "started_utc": "2026-12-10T19:12:18.702776+00:00",
+      "exit_status": 0,
+      "duration_seconds": 17.47,
+      "pr_variant": 0,
+      "comparison": "pr vs base",
+      "purpose": "edge-case byte identity",
+      "case_pairs": 24
+    },
+    {
+      "name": "fn-bf16-ragged-paged",
+      "command": "./build/engine-tests/attention-sweep build/splash.metallib --compare-metallib \"$BASE_METALLIB\" --shapes fn --kv-format bf16 --qsa overlapping --histories 0,2048,8192 --lanes 1,4 --repeat 3 --phases both --verify-rows 1,3,7,8,9,16 --rows 1,7,77,130",
+      "started_utc": "2026-12-10T19:12:36.177317+00:00",
+      "exit_status": 0,
+      "duration_seconds": 27.93,
+      "pr_variant": 0,
+      "comparison": "pr vs base",
+      "purpose": "edge-case byte identity",
+      "case_pairs": 48
+    },
+    {
+      "name": "fn-bf16-single-tile-located",
+      "command": "./build/engine-tests/attention-sweep build/splash.metallib --compare-metallib \"$BASE_METALLIB\" --shapes fn --kv-format bf16 --qsa overlapping --histories 0,2048,8192 --lanes 1,4 --repeat 3 --phases verify --verify-rows 1,3,7,8 --located",
+      "started_utc": "2026-12-10T19:13:04.112054+00:00",
+      "exit_status": 0,
+      "duration_seconds": 15.83,
+      "pr_variant": 0,
+      "comparison": "pr vs base",
+      "purpose": "edge-case byte identity",
+      "case_pairs": 24
+    },
+    {
+      "name": "q4-nvfp4-ragged-paged",
+      "command": "./build/engine-tests/attention-sweep build/splash.metallib --compare-metallib \"$BASE_METALLIB\" --shapes q4 --kv-format nvfp4 --qsa overlapping --histories 0,2048,8192 --lanes 1,4 --repeat 3 --phases both --verify-rows 1,3,7,8,9,16 --rows 1,7,77,130",
+      "started_utc": "2026-12-10T19:13:19.943292+00:00",
+      "exit_status": 0,
+      "duration_seconds": 68.79,
+      "pr_variant": 0,
+      "comparison": "pr vs base",
+      "purpose": "edge-case byte identity",
+      "case_pairs": 48
+    },
+    {
+      "name": "q4-nvfp4-single-tile-located",
+      "command": "./build/engine-tests/attention-sweep build/splash.metallib --compare-metallib \"$BASE_METALLIB\" --shapes q4 --kv-format nvfp4 --qsa overlapping --histories 0,2048,8192 --lanes 1,4 --repeat 3 --phases verify --verify-rows 1,3,7,8 --located",
+      "started_utc": "2026-12-10T19:14:28.734107+00:00",
+      "exit_status": 0,
+      "duration_seconds": 48.9,
+      "pr_variant": 0,
+      "comparison": "pr vs base",
+      "purpose": "edge-case byte identity",
+      "case_pairs": 24
+    }
+  ],
+  "known_baseline_failures": [
+    {
+      "description": "Relocated INT8 fn verification at history 2048, one lane of 9 rows fails the benchmark own located-vs-paged bit-identity check on base/base and PR/PR; not a new base-vs-PR mismatch. Not counted as a passed case.",
+      "base_exit_status": 70,
+      "pr_exit_status": 70,
+      "base_reproducer_log": "known-baseline-failure-base.txt",
+      "pr_reproducer_log": "known-baseline-failure-pr.txt",
+      "initial_run": {
+        "name": "fn-int8-ragged-located",
+        "command": "./build/engine-tests/attention-sweep build/splash.metallib --compare-metallib \"$BASE_METALLIB\" --shapes fn --kv-format int8 --qsa overlapping --histories 0,2048,8192 --lanes 1,4 --repeat 3 --phases both --rows 1,7,77,130 --verify-rows 1,3,7,8,9,16 --located",
+        "started_utc": "2026-12-10T19:09:46.111839+00:00",
+        "exit_status": 70,
+        "duration_seconds": 13.1,
+        "pr_variant": 0,
+        "comparison": "pr vs base",
+        "purpose": "edge-case byte identity"
+      }
+    }
+  ],
+  "edge_coverage": "Rows 1,3,7,8,9,16 without relocation; rows 1,3,7,8 with relocation. Multi-tile located rows are recorded separately as an existing baseline failure.",
+  "power_after": "Now drawing from 'Battery Power'",
+  "comparison_file": "comparisons.jsonl",
+  "case_pairs": 285,
+  "raw_output_sha256": {
+    "fn-int8-indexer-a": "b50b3b3e23a094cccaa311486bb37bcdff4bd71566088df28d1e7c73572e994a",
+    "fn-int8-indexer-reverse": "bcffbe43f2733e04604449de177f91869a5bb4b9d6d290ab3303fb7a321edc88",
+    "fn-int8-indexer-b": "043c5edfd7cf87402c2fcad5664fd44c87daedb2b95de8533481157733cce9bf",
+    "fn-bf16-indexer": "8fc3d445daef5e17e9beb389e251a89048a5c4749d70a31a64f10d9ee0a48239",
+    "q4-nvfp4-indexer": "f154cd2bccda21136f2b0b6925ab3cc91c6fc96d390cffd406f1d64e02601f68",
+    "fn-int8-shared": "fe7f0bbcb2da2fcd0a3f547fab1e7736f9df845ad8ed5e7bc4980b201273cab2",
+    "aa-control": "fd74d9b8e9204ffce4842b286cfb7adac53ff1fade65cff17dfe64d047550fc8",
+    "fn-int8-ragged-paged": "6c641b955b9aca25c760b2a833b7d9aad6246841a9e5c39881b121f4fc8c6960",
+    "fn-int8-single-tile-located": "0943da5dfa51ade8718088d518addc943c6d6c70d7a6f4fc158928d771cac89f",
+    "fn-bf16-ragged-paged": "36f54883cbf977e8c4e2e36a2fe50d3aa2f0da44c62622dafecc929fcfe4363a",
+    "fn-bf16-single-tile-located": "822c8297cfb89f8ee79a240d68b8974b16e6de242f8470bfb4c65be1bd95d0e5",
+    "q4-nvfp4-ragged-paged": "ccbef0087c66193142e2f4dfae4328c347411769578df9221b8bb301cba5e61b",
+    "q4-nvfp4-single-tile-located": "e4e0a9d847c683a9aeb530b7223caf957a13f19e04ed764adfa35f60f97eac85"
+  },
+  "raw_output_note": "The committed JSONL preserves all paired fused times and output digests. Full raw JSON (including dispatch timings) and stderr logs are retained in the author local review artifacts; SHA-256s identify the original outputs.",
+  "reproduce_build_command": "make -j4 build/engine-tests/attention-sweep build/engine-tests/paged-attention-plan build/engine-tests/q8-flash-attention METAL=\"xcrun -sdk macosx metal -fmodules-cache-path=$PWD/build/module-cache\""
+}

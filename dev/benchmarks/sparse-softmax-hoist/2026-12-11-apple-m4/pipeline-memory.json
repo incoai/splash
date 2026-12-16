@@ -1,0 +1,132 @@
+{
+  "pipelines": [
+    {
+      "max_threads": 1024,
+      "name": "attention_q8_sparse_kv2_g12_vt",
+      "variant": 0,
+      "static_threadgroup_bytes": 28144
+    },
+    {
+      "max_threads": 1024,
+      "name": "attention_bf16_sparse_kv2_g12_vt",
+      "variant": 0,
+      "static_threadgroup_bytes": 18752
+    },
+    {
+      "max_threads": 1024,
+      "name": "attention_q8_sparse_located_kv2_g12_vt",
+      "variant": 0,
+      "static_threadgroup_bytes": 28176
+    },
+    {
+      "max_threads": 1024,
+      "name": "attention_bf16_sparse_located_kv2_g12_vt",
+      "variant": 0,
+      "static_threadgroup_bytes": 18768
+    },
+    {
+      "max_threads": 1024,
+      "name": "attention_q8_sparse_kv2_g8_vt",
+      "variant": 0,
+      "static_threadgroup_bytes": 21616
+    },
+    {
+      "max_threads": 1024,
+      "name": "attention_bf16_sparse_kv2_g8_vt",
+      "variant": 0,
+      "static_threadgroup_bytes": 15296
+    },
+    {
+      "max_threads": 1024,
+      "name": "attention_q8_sparse_located_kv2_g8_vt",
+      "variant": 0,
+      "static_threadgroup_bytes": 21648
+    },
+    {
+      "max_threads": 1024,
+      "name": "attention_bf16_sparse_located_kv2_g8_vt",
+      "variant": 0,
+      "static_threadgroup_bytes": 15312
+    },
+    {
+      "max_threads": 1024,
+      "name": "attention_nvfp4_sparse_kv2_g8_vt",
+      "variant": 0,
+      "static_threadgroup_bytes": 15296
+    },
+    {
+      "max_threads": 1024,
+      "name": "attention_nvfp4_sparse_located_kv2_g8_vt",
+      "variant": 0,
+      "static_threadgroup_bytes": 15312
+    },
+    {
+      "max_threads": 1024,
+      "name": "attention_q8_sparse_kv2_g12_vt",
+      "variant": 1,
+      "static_threadgroup_bytes": 28912
+    },
+    {
+      "max_threads": 1024,
+      "name": "attention_bf16_sparse_kv2_g12_vt",
+      "variant": 1,
+      "static_threadgroup_bytes": 19520
+    },
+    {
+      "max_threads": 1024,
+      "name": "attention_q8_sparse_located_kv2_g12_vt",
+      "variant": 1,
+      "static_threadgroup_bytes": 28944
+    },
+    {
+      "max_threads": 1024,
+      "name": "attention_bf16_sparse_located_kv2_g12_vt",
+      "variant": 1,
+      "static_threadgroup_bytes": 19536
+    },
+    {
+      "max_threads": 1024,
+      "name": "attention_q8_sparse_kv2_g8_vt",
+      "variant": 1,
+      "static_threadgroup_bytes": 22128
+    },
+    {
+      "max_threads": 1024,
+      "name": "attention_bf16_sparse_kv2_g8_vt",
+      "variant": 1,
+      "static_threadgroup_bytes": 15808
+    },
+    {
+      "max_threads": 1024,
+      "name": "attention_q8_sparse_located_kv2_g8_vt",
+      "variant": 1,
+      "static_threadgroup_bytes": 22160
+    },
+    {
+      "max_threads": 1024,
+      "name": "attention_bf16_sparse_located_kv2_g8_vt",
+      "variant": 1,
+      "static_threadgroup_bytes": 15824
+    },
+    {
+      "max_threads": 1024,
+      "name": "attention_nvfp4_sparse_kv2_g8_vt",
+      "variant": 1,
+      "static_threadgroup_bytes": 15808
+    },
+    {
+      "max_threads": 1024,
+      "name": "attention_nvfp4_sparse_located_kv2_g8_vt",
+      "variant": 1,
+      "static_threadgroup_bytes": 15824
+    }
+  ],
+  "device": "Apple M4",
+  "thermal_state": 0,
+  "low_power_mode": false,
+  "device_max_threadgroup_bytes": 32768,
+  "variants": {
+    "0": "base 9075511356aaa9e16cd5efcc52b75aff50b16e06",
+    "1": "PR 011e62e3ffbea4d42c5f99970e8ec8e083f4b5b0 plus comments only"
+  }
+}
