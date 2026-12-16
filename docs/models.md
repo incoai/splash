@@ -1860,17 +1860,19 @@ Each module has one `.lora_A.weight` and one `.lora_B.weight`, F32, F16 or
 BF16, of the shapes its projection and rank require. After the optional
 `base_model.model.` prefix, both tensors must name the same module. A
 decoder module follows `layers.N.`, `model.layers.N.` or
-`model.language_model.layers.N.`, where `N` is the layer number. The head's
-whole name is `lm_head`.
+`model.language_model.layers.N.`, where `N` is the weight layer number; on
+Inkling 2 targets `language_model.model.layers.N.` and `model.llm.layers.N.`
+also match. The head's whole name is `lm_head` (on Inkling 2 also
+`language_model.lm_head` or `model.llm.unembed`).
 
 In `adapter_config.json`, `rank_pattern` overrides `r` and `alpha_pattern`
 overrides `lora_alpha` independently for each module. Ranks are integers
 from 1 to 256. Alpha and the scale (`alpha / r`, or `alpha / sqrt(r)` for
 rsLoRA) must be positive and finite. Each pattern key matches the module
 name after the optional prefix or a suffix starting after a dot, such as
-`linear_attn.out_proj`. A key must contain one or more letters, digits,
-underscores or dots. As in PEFT, each dot in the key matches any one
-character. If two keys in the same pattern give one module different
+`linear_attn.out_proj` or `q_proj.linear`. A key must contain one or more
+letters, digits, underscores or dots. As in PEFT, each dot in the key matches
+any one character. If two keys in the same pattern give one module different
 values, Splash refuses the adapter.
 
 Splash accepts the following modules. For example, the query projection
@@ -1878,24 +1880,28 @@ on layer 3 is `layers.3.self_attn.q_proj`.
 
 | Component | Module prefix | Projection names |
 |---|---|---|
-| Attention | `self_attn.` | `q_proj`, `k_proj`, `v_proj`, `o_proj` |
+| Attention (Qwen, Flint) | `self_attn.` | `q_proj`, `k_proj`, `v_proj`, `o_proj` |
+| Attention (Inkling 2, HF / PEFT) | `self_attn.` | `q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `r_proj` (each with optional `.linear`) |
+| Attention (Inkling 2, release / vLLM) | `attn.` | `wq_du`, `wk_dv`, `wv_dv`, `wo_ud`, `o_proj`, `gate_attn`, `wr_du` |
 | GDN | `linear_attn.` | `in_proj_qkv`, `in_proj_z`, `in_proj_b`, `in_proj_a`, `out_proj` |
 | Dense FFN | `mlp.` | `gate_proj`, `up_proj`, `down_proj` |
 | MoE shared expert | `mlp.shared_expert.` | `gate_proj`, `up_proj`, `down_proj` |
-| Vocabulary head | None | `lm_head` |
+| Vocabulary head | None | `lm_head` (Inkling 2 also `language_model.lm_head`, `model.llm.unembed`) |
 
 Shared expert updates require Qwen4-35B-A3B or Qwen3.8-Flash-Next with
 looping off. An adapted shared expert runs separately on the GPU, which
-can increase the time per token.
+can increase the time per token. On looped targets (Inkling-2-Mini's 24
+weight layers, or Qwen4 with a loop adapter), layer indices name weight
+layers and the update applies on every pass of the loop.
 
 Routed experts (`target_parameters`), other families' shared experts,
-Inkling 2's layers, vision towers and multi-token prediction heads take no
-updates. Splash checks the configuration before the tensors. It refuses
-the whole adapter for settings such as DoRA, a bias, `modules_to_save` or
-`fan_in_fan_out`, for an unrecognized tensor path, a missing or duplicate
-matrix or a mismatch with the target's projections. For selected
-layers (`layers_to_transform`, with or without `layers_pattern`), Splash
-applies the modules the checkpoint holds.
+Inkling 2's sink, convolution and message-gate projections, vision towers and multi-token
+prediction heads take no updates. Splash checks the configuration before the
+tensors. It refuses the whole adapter for settings such as DoRA, a bias,
+`modules_to_save` or `fan_in_fan_out`, for an unrecognized tensor path, a
+missing or duplicate matrix or a mismatch with the target's projections. For
+selected layers (`layers_to_transform`, with or without `layers_pattern`),
+Splash applies the modules the checkpoint holds.
 
 Splash applies the saved A and B matrices to the original base weights.
 It accepts boolean `init_lora_weights` values and the `gaussian`, `eva`,

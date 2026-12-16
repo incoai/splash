@@ -1684,9 +1684,6 @@ ModelDescriptor inspectModelRoot(const std::filesystem::path &root) {
       if (!result.oqh.empty())
         throw std::invalid_argument("LoRA adapters are not supported with oQh models. Remove the adapter or "
                                     "choose a different base model.");
-      // The modules are the Qwen layers' (model/LoraAdapter.hpp).
-      if (std::holds_alternative<Inkling2LoopLayout>(result.target))
-        throw std::invalid_argument("Splash applies no LoRA adapter to " + std::string(result.family()));
       result.lora = loraAdapterLayout(root / "lora");
     }
     return result;
