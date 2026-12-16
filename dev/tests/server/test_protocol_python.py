@@ -782,7 +782,9 @@ class ProtocolPythonTests(unittest.TestCase):
         # Score requests may carry images: prefill encodes them as for
         # generation, and the engine asks for their pixels.
         p.serialize_message(
-            replace(example_score_request(), image_spans=(p.ImageSpan(0, 1, 2, 2, 1, 2),))
+            replace(
+                example_score_request(), image_spans=(p.ImageSpan(0, 1, 2, 2, 1, 2),)
+            )
         )
 
     def test_done_option_logits_wire_layout_and_roundtrip(self):
