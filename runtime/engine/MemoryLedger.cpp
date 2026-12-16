@@ -663,7 +663,8 @@ VictimQuery MemoryLedger::claimQuery(const ClaimSpec &spec, const Need &need, Me
                     .need = need,
                     .kept = kept,
                     .requestId = spec.requestId,
-                    .priority = spec.priority};
+                    .priority = spec.priority,
+                    .contended = spec.contended};
   for (const VictimSource *source : sources_) {
     const std::array<uint32_t, kv::kPageForms> into = source->movesInto(query);
     for (size_t form = 0; form < into.size(); ++form)

@@ -539,12 +539,8 @@ struct TranscriptTests {
 
     /// With Reduce Motion a reply shows all that came at once, and the page follows it at once.
     @Test func withReduceMotionAReplyShowsAtOnceAndThePageFollowsAtOnce() async throws {
-        let (transcript, webView, window) = try await shownPage()
+        let (transcript, webView, window) = try await shownPage(reduceMotion: true)
         defer { window.orderOut(nil) }
-        // The system's setting as the page reads it, which it reads each time.
-        _ = try await webView.callAsyncJavaScript("""
-            Object.defineProperty(MediaQueryList.prototype, 'matches', {configurable: true, get() { return this.media.includes('reduced-motion') }})
-            """, contentWorld: .page)
         let paragraph = String(repeating: "A sentence that goes on for a while. ", count: 12).trimmingCharacters(in: .whitespaces)
         let earlier = (0..<8).flatMap { _ in [ChatMessage(role: .user, text: "Tell me more."), ChatMessage(role: .assistant, text: paragraph)] }
         var reply = ChatMessage(role: .assistant, text: paragraph)
@@ -769,7 +765,7 @@ struct TranscriptTests {
 
     /// The transcript's page, loaded in a window off the screen, drawn as on screen, as WebKit
     /// holds back the animation frames of a page it can't see.
-    func shownPage() async throws -> (Transcript, WKWebView, NSWindow) {
+    func shownPage(reduceMotion: Bool = false) async throws -> (Transcript, WKWebView, NSWindow) {
         try Showcase.requireScripts()
         let transcript = Transcript(runtime: Showcase.runtime, attachments: Showcase.attachments)
         transcript.page.load()
@@ -782,6 +778,13 @@ struct TranscriptTests {
         Snapshot.drawsOffScreen(webView)
         window.orderFrontRegardless()
         try await waitFor(transcript.page.loaded)
+        // Set the preference in this page only, including queries the page already holds.
+        _ = try await webView.callAsyncJavaScript("""
+            const {get} = Object.getOwnPropertyDescriptor(MediaQueryList.prototype, 'matches')
+            Object.defineProperty(MediaQueryList.prototype, 'matches', {configurable: true, get() {
+                return this.media.includes('reduced-motion') ? reduced : get.call(this)
+            }})
+            """, arguments: ["reduced": reduceMotion], contentWorld: .page)
         return (transcript, webView, window)
     }
 

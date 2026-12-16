@@ -327,8 +327,10 @@ plan holds; `backend-benchmark --context-lengths` sets those contexts, and
 its first tokens are those of a next turn after that pause. The second
 compares this build with a retained checkout's in ABBA
 order, as the release check does ([Release check](#release-check)), and writes
-`backend-regression.json` there. Neither is a comparison with another engine
-or a test of agent task quality.
+`backend-regression.json` there. Each round must report every requested sample
+exactly once per decode width, partial request, short prompt size and
+transcript, even with `EXPECT_OUTPUT_CHANGE=1`. Neither command compares
+engines or tests agent task quality.
 
 A change of arithmetic that moves outputs (`EXPECT_OUTPUT_CHANGE=1`) is
 measured by its next-token distributions instead. The benchmark's `logits`
@@ -353,6 +355,9 @@ prefilled four at a time.
 
 A change of the weight images' layout (`EXPECT_IMAGE_CHANGE=1`) makes
 `backend_regression` report the images it changed instead of failing on them.
+Both builds must still report at least one image, each with a distinct
+component name, a positive byte count and a valid SHA-256 digest.
+
 `decode-profile --dispatch-list FILE` writes the profiled B1 cycles'
 dispatches in order with their GPU time. Its `--verify-rows all` verifies
 every row of a draft's block a lane, as `backend-benchmark` does, so two
@@ -575,15 +580,31 @@ directory.
 - `compare A1 B1 B2 A2`, each run as `RESULTS/LABEL`, compares two builds on
   four runs in ABBA order on one Mac: each run must pass its own check on a
   quiet machine, the two A runs and the two B runs must each be one build,
-  and every per-request metric the four share (churn's TTFT, completion latency and
+  and every measured metric (churn's TTFT, completion latency and
   decode milliseconds per token, ttft's TTFT per concurrency, serve1's TTFT
   and decode per size, warm's prompt time per depth, agent's and edit's TTFT
   per kind of turn) must pass the release check's speed rule
   (`dev/benchmarks/abba.py`).
 
+Use four distinct run labels or directories with the same machine, model
+revision, draft, server arguments and client settings. Each run may use
+its own empty `--cache-dir`. Keep the same `--trial` for warm runs and
+the same `--order` for churn. The comparison checks the recorded workload,
+including the prompt or source digest where available. Fixed workloads
+must cover the same cases and sample counts in each run. Churn runs for a
+fixed time, so a faster server may complete more requests. A metric missing
+from one round invalidates the comparison.
+
+For `churn` and `serve1`, each completed request must report a nonnegative
+integer `completion_tokens` count or the run is invalid. Only counts of zero
+or one allow the comparison to omit that request's decode time.
+
 A run measured nothing and is to be repeated when it did not end with `DONE`
-for a reason other than the server's, served a build other than `--build`,
-or, with `--streamed`, did not start with its routed experts streamed. Only a
+for a reason other than the server's; served a build other than `--build`;
+with `--streamed`, did not start with its routed experts streamed; as a
+`churn` or `serve1` run, lacks an output token count as above; or, as an
+`agent` or `edit` run, made no request or has an answer that lacks its prompt
+length or a cached token count of at most that length. Only a
 timed comparison needs a quiet machine: `compare` also fails a run that saw a
 `serious` or `critical` thermal sample, found the GPU still busy after its wait
 for idle (`--gpu-idle-percent`), on the M5 Pro was touched within a 10 s
@@ -597,7 +618,7 @@ these do not excuse, notes them.
 | G4 | the client gaps between token events (chunks less than half the shortest decode command apart are one event's; an unanswered request counts its open gap, up to when the client stopped waiting): the largest at most 10 s, the p99 at most 5 s; every gap past 2.5 s is listed |
 | G8 | no engine restart, failed request (an HTTP error but `context_length_exceeded`, an error event in a stream the server had begun, a request of a failed TTFT round, or one `/status` counts in `requests.failed`), unanswered request, Metal failure or loop tick of 5 s or more, no exit, late start or failed request that ended the run, and every server stopped by SIGINT alone with exit 0, the engine it started gone within SIGINT's grace too |
 | G9 | the memory accounts sum to `charged_bytes` in every sample, no request waits 30 s for memory while nothing ahead of it makes progress (`admission.stalled_wait_ms`: how far into the engine's resource wait limit, which restarts while a lane ahead of the request works, the request furthest into it is), nothing is owed at the end; the longest wait for memory, whatever refused it and behind progress or not (`memory_governor.claims.oldest_ms`), is reported, and fails only a server that does not report `stalled_wait_ms`: a request that has waited is served in arrival order behind the work sent before it ([memory claims](internals.md#memory-claims)), as long as that work runs |
-| Conversation | each request of a turn that grows its conversation (an `agent` turn after the first, an `edit` build turn after a conversation's first) finds at least 90 % of the conversation's previous prompt cached, and each such turn's first tokens come within 3 times its new tokens' prefill at the run's median time per new token of such a turn, or within 10 s; a request answered without usage, and its conversation's next, is not judged |
+| Conversation | Every answer must report the prompt length and the cached token count, or the run is invalid. Each growing turn after the first (`agent` or the build phase of `edit`) must reuse at least 90% of the previous prompt. Its first tokens must arrive within 10 s or three times the prefill time for its new tokens at the run's median pace, whichever is longer. |
 | Store | a regrown expert unit taken back within 60 s of its regrow is counted; a second such take back within 60 s of the one before is an oscillation and fails |
 | Churn | the run lasted its load window (`--minutes`) and every client completed a request |
 | First token | no answered request (G8 judges unanswered ones) waited for its first token more than twice the prefill time, at the run's own rate (the tokens its answered requests prefilled over the time from the first send to the last answer), of the work the scheduler may put ahead of it: the requests in flight at its send, 24,576 rows of later arrivals (three prefill commands of at most 8,192 rows, the most that may pass over it in a row) and its own prompt, each less its cached tokens; a starvation guard, not a speed check |

@@ -311,7 +311,7 @@ struct MoeExpertLoadProjection {
   uint32_t columns;
   uint32_t row_bytes;
   uint32_t stored_bytes[3];
-  uint32_t reserved;
+  uint32_t trellis_code; // Nonzero for oQh words, packed signs and FP32 scales.
   uint64_t slot_bytes[3];
 };
 
