@@ -73,11 +73,16 @@ public:
 
   private:
     friend class SsdReaders;
-    Batch(size_t count, Task task, unsigned readers, std::function<void(const Batch &)> ended)
-        : count_(count), task_(std::move(task)), readers_(readers), ended_(std::move(ended)),
-          ends_(std::make_unique<std::atomic<bool>[]>(count)), limit_(count) {}
-    // Takes the next task; false once none is left.
-    bool claim(size_t &index) noexcept;
+    Batch(size_t count, Task task, unsigned readers, std::function<void(const Batch &)> ended, size_t chunk)
+        : count_(count), task_(std::move(task)), readers_(readers), chunk_(chunk),
+          ended_(std::move(ended)), ends_(std::make_unique<std::atomic<bool>[]>(count)), limit_(count) {}
+    // Takes the next `chunk_` tasks as [begin, end), false once none is
+    // left: one atomic claim per chunk instead of per task, for batches of
+    // many small tasks (index restores). A chunk a reader holds runs whole,
+    // so taken() after stop() includes it, and a background batch checked
+    // per chunk runs at most chunk_-1 small tasks past a critical batch's
+    // start.
+    bool claimRange(size_t &begin, size_t &end) noexcept;
     // Task `index` ended, `failure` if it failed.
     void end(size_t index, std::exception_ptr failure);
     // The tasks no thread took yet.
@@ -93,6 +98,9 @@ public:
     // The most readers on it at once while it runs in the background, and
     // those on it (under SsdReaders::mutex_).
     const unsigned readers_;
+    // Tasks claimed per claim (claimRange): 1 unless the batch's tasks are
+    // small enough that claiming costs more than running them one by one.
+    const size_t chunk_;
     unsigned working_ = 0;
     // Runs on the thread that ended its last task, when every task ran;
     // wait() returns once it has (endedReturned_, under mutex_).
@@ -128,9 +136,10 @@ public:
   // at most `readers` readers at once; `ended`, if any, runs with the batch
   // on the thread that ends its last task once every task ran (never when
   // readers were stopped before taking them all), and stop() and finish()
-  // return once it has.
+  // return once it has. `chunk` tasks are claimed per atomic claim (Batch):
+  // above 1 only where a task costs less than its claim.
   [[nodiscard]] std::shared_ptr<Batch> start(size_t count, Task task, unsigned readers,
-                                             std::function<void(const Batch &)> ended = {});
+                                             std::function<void(const Batch &)> ended = {}, size_t chunk = 1);
   // Readers take no more of the batch's tasks; returns once those they took
   // ended (Batch::taken).
   void stop(Batch &batch);
