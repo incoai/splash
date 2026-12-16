@@ -363,8 +363,9 @@ inline float splash_attention_query_codes(device const bfloat *queries, device i
 // probability reads of PV.
 // Int8Queries (INT8 K/V only) scores the tile's queries as INT8 codes
 // against the INT8 keys, exact in int32 (|sum| < 2^22 at 256 dimensions);
-// the codes live in the threadgroup's own partials slot, which it writes
-// only after its last page.
+// the codes and their per-row scales were quantized once into the tile's
+// own staging region before the dispatch (attention_q8q_codes), so every
+// split reads them instead of re-quantizing.
 // A tree's tile (SplashAttentionTree) masks each row to its path's rows of
 // the block; its K/V, the store's, sit at the slots of their rows before
 // any tile runs, so a row of a later tile reads its ancestors' from them.
@@ -401,8 +402,11 @@ inline void splash_paged_attention_tile(
   device QueryElement *queries;
   float score_scale = splash_attention_scale<HeadDim>();
   if constexpr (Int8Queries) {
-    queries = reinterpret_cast<device int8_t *>(partials + slot * M * D);
-    score_scale *= splash_attention_query_codes<M, HeadDim>(tile_queries, queries, thread_index);
+    queries = reinterpret_cast<device int8_t *>(tile_queries);
+    if (thread_index < SplashAttentionLanesPerRow * M)
+      score_scale *= reinterpret_cast<device const float *>(
+          reinterpret_cast<device const uchar *>(tile_queries) + uint64_t{M} * D)[thread_index /
+                                                                                    SplashAttentionLanesPerRow];
   } else {
     queries = tile_queries;
   }
@@ -418,9 +422,10 @@ inline void splash_paged_attention_tile(
     ancestors = place.ancestors;
     depth = place.depth;
   }
-  // The query codes are device writes the whole threadgroup reads.
-  threadgroup_barrier(Int8Queries ? mem_flags::mem_threadgroup | mem_flags::mem_device
-                                  : mem_flags::mem_threadgroup);
+  // Orders the row statistics' init before the page loop reads them. (The
+  // Int8Queries codes were device writes of a still earlier dispatch, whose
+  // completion the command order already provides.)
+  threadgroup_barrier(mem_flags::mem_threadgroup);
 
   threadgroup Score *page_score_tile = reinterpret_cast<threadgroup Score *>(scores);
   auto qt = tensor(queries, dextents<int, 2>{D, M}, array<int, 2>{1, D});

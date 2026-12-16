@@ -645,6 +645,14 @@ std::vector<Case> measure(std::span<metal::MetalBackend *> backends,
   std::vector<QsaBlocks> blocks;
   std::vector<metal::CommandGraph> graphs;
   std::vector<RelativeCase> relatives;
+  std::vector<std::vector<std::byte>> stagedQueries(backends.size());
+  // An INT8-query graph consumes its input staging. Restore it outside GPU
+  // timing before every replay, including per-pipeline measurements.
+  const auto restoreQueries = [&](size_t i) {
+    if (!stagedQueries[i].empty())
+      std::memcpy(fixtures[i]->buffer(AttentionFixturePlan::Tensor::Queries).contents(),
+                  stagedQueries[i].data(), stagedQueries[i].size());
+  };
   // A relative case's output is its own rows, a paged one's the fixture's.
   const auto output = [&](size_t i) { return relative ? relatives[i].outputBytes() : outputBytes(*fixtures[i]); };
   std::vector<Case> results(backends.size());
@@ -656,6 +664,11 @@ std::vector<Case> measure(std::span<metal::MetalBackend *> backends,
     fixtures.push_back(
         std::make_unique<AttentionFixture>(*backends[i], plan, "attention-sweep-fixture"));
     fixtures.back()->fill();
+    if (!relative && fixtures.back()->attentionPlan(plans).int8Queries()) {
+      const auto queries = fixtures.back()->buffer(AttentionFixturePlan::Tensor::Queries);
+      const auto *begin = static_cast<const std::byte *>(queries.contents());
+      stagedQueries[i].assign(begin, begin + queries.sizeBytes());
+    }
     blocks.push_back(qsaBlocks(*backends[i], plan, prefill, bitmaps, words, qsa == "indexer", located));
     if (relative) {
       relatives.push_back(relativeCase(*backends[i], *fixtures.back(), prefill, *relative, plans));
@@ -664,26 +677,34 @@ std::vector<Case> measure(std::span<metal::MetalBackend *> backends,
       graphs.push_back(caseGraph(*fixtures.back(), blocks.back(), plans));
     }
     if (located) {
+      restoreQueries(i);
       (void)backends[i]->submitCommandAsync(graphs.back().dispatches()).wait();
       const uint64_t paged = outputDigest(*fixtures.back());
       locate(*backends[i], *fixtures.back(), blocks.back());
       graphs.back() = caseGraph(*fixtures.back(), blocks.back(), plans);
+      restoreQueries(i);
       (void)backends[i]->submitCommandAsync(graphs.back().dispatches()).wait();
       if (outputDigest(*fixtures.back()) != paged)
         throw std::runtime_error("the located verify split changed attention output bits");
     }
     results[i].kvBytes = historyBytes(plan);
+    restoreQueries(i);
+    (void)backends[i]->submitCommandAsync(graphs.back().dispatches()).wait();
+    results[i].outputDigest = outputDigest(output(i));
   }
   // Warm every variant, then alternate order to limit clock/thermal drift.
   double warmup = 0.0;
   while (warmup < warmupSeconds)
-    for (size_t i = 0; i < backends.size(); ++i)
+    for (size_t i = 0; i < backends.size(); ++i) {
+      restoreQueries(i);
       warmup += backends[i]->submitCommandAsync(graphs[i].dispatches()).wait().gpuSeconds;
+    }
   for (size_t i = 1; i < fixtures.size(); ++i)
     if (!std::ranges::equal(output(0), output(i)))
       throw std::runtime_error("comparison metallib changed attention output bits");
   for (size_t i = 0; i < fixtures.size(); ++i) {
-    results[i].outputDigest = outputDigest(output(i));
+    if (outputDigest(output(i)) != results[i].outputDigest)
+      throw std::runtime_error("attention warmup replay changed output bits");
     results[i].listEntries = listEntries(blocks[i]);
   }
   std::vector<std::vector<double>> fused(backends.size());
@@ -691,11 +712,18 @@ std::vector<Case> measure(std::span<metal::MetalBackend *> backends,
   for (uint32_t round = 0; round < repeat; ++round)
     for (size_t offset = 0; offset < backends.size(); ++offset) {
       const size_t i = (round + offset) % backends.size();
+      restoreQueries(i);
       fused[i].push_back(backends[i]->submitCommandAsync(graphs[i].dispatches()).wait().gpuSeconds * 1000.0);
     }
+  // Hash once per phase, outside the timing loops: hashing a large output
+  // between samples would leave the GPU idle and change its clock behavior.
+  for (size_t i = 0; i < backends.size(); ++i)
+    if (outputDigest(output(i)) != results[i].outputDigest)
+      throw std::runtime_error("attention graph replay changed output bits");
   for (uint64_t round = 0; round <= repeat; ++round)
     for (size_t offset = 0; offset < backends.size(); ++offset) {
       const size_t i = (round + offset) % backends.size();
+      restoreQueries(i);
       const auto run =
           benchmark::replayDispatches(*backends[i], graphs[i].dispatches());
       if (round)
@@ -703,6 +731,8 @@ std::vector<Case> measure(std::span<metal::MetalBackend *> backends,
           perPipeline[i][name].push_back(seconds * 1000.0);
     }
   for (size_t i = 0; i < backends.size(); ++i) {
+    if (outputDigest(output(i)) != results[i].outputDigest)
+      throw std::runtime_error("attention dispatch replay changed output bits");
     results[i].fusedMilliseconds = median(fused[i]);
     for (auto &[name, samples] : perPipeline[i])
       results[i].pipelineMilliseconds[name] = median(samples);

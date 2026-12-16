@@ -46,6 +46,75 @@ inline void splash_attention_split_phase(
       splash_attention_tree(params, sequence, rows, tree, tile.first_position), thread_index);
 }
 
+// Quantizes one tile part's bf16 queries to INT8 codes in place, once for
+// every split of the tile: the codes take the first half of the tile's
+// staging region and each fused row's scale the first M floats of its
+// second half, where splash_paged_attention_tile's Int8Queries path reads
+// them. A lane holds its quarter in registers across a barrier, so every
+// lane has read all bf16 before any lane writes codes over it (in place,
+// a lane's code bytes alias an earlier quarter's bf16 bytes). Same codes
+// and scales (splash_attention_query_codes' math) the splits computed per
+// split before, now computed once; their partials slots are untouched.
+template <uint KVHeads, uint QueryHeadsPerKVHead, uint HeadDim>
+inline void attention_q8q_codes_phase(device bfloat *queries, device const SplashLaneRows *layout,
+                                      constant SplashAttentionParams &params, uint3 group, uint thread_index) {
+  constexpr uint Parts = SPLASH_ATTENTION_TILE_PARTS(QueryHeadsPerKVHead);
+  constexpr uint M = SPLASH_ATTENTION_TILE_ROWS / Parts * QueryHeadsPerKVHead;
+  const uint kv_head = group.x / Parts;
+  const uint s = splash_attention_sequence_of_tile(params, group.y);
+  constant SplashAttentionSequence &sequence = params.sequence[s];
+  const SplashAttentionRows rows = splash_attention_rows(layout, params, s);
+  const SplashAttentionTile tile =
+      splash_attention_tile_part<QueryHeadsPerKVHead, SPLASH_ATTENTION_TILE_ROWS, Parts, HeadDim>(
+          splash_attention_tile<KVHeads, QueryHeadsPerKVHead, HeadDim>(params, sequence, rows, kv_head,
+                                                                      group.y - sequence.first_tile),
+          group.x % Parts, sequence.split_count);
+  if (!tile.active)
+    return;
+  constexpr uint LanesPerRow = SplashAttentionLanesPerRow;
+  constexpr uint Quarter = HeadDim / LanesPerRow;
+  static_assert(LanesPerRow == 4, "two xor shuffles reduce each row's four lanes");
+  static_assert(HeadDim >= sizeof(float) && Quarter % 4 == 0,
+                "codes and a scale fit the bf16 tile, with whole float4 quarters");
+  device bfloat *tile_queries = queries + tile.offset;
+  const uint first =
+      thread_index < LanesPerRow * M ? thread_index / LanesPerRow * HeadDim + thread_index % LanesPerRow * Quarter : 0;
+  float4 values[Quarter / 4];
+  float maximum = 0.0f;
+  uint finite = 1;
+  Int8Block block{};
+  if (thread_index < LanesPerRow * M) {
+    device const bfloat4 *source = reinterpret_cast<device const bfloat4 *>(tile_queries + first);
+#pragma unroll
+    for (uint i = 0; i < Quarter / 4; ++i) {
+      const bfloat4 query = source[i];
+      values[i] = float4(query);
+      finite &= !int8_activation_not_finite(query);
+      const float4 value = abs(values[i]);
+      maximum = max(maximum, max(max(value.x, value.y), max(value.z, value.w)));
+    }
+    maximum = max(maximum, simd_shuffle_xor(maximum, 1));
+    maximum = max(maximum, simd_shuffle_xor(maximum, 2));
+    finite &= simd_shuffle_xor(finite, 1);
+    finite &= simd_shuffle_xor(finite, 2);
+    block = int8_activation_block(maximum);
+  }
+  // The aliased input is device memory: complete every lane's loads before
+  // another lane overwrites those bytes with codes or scales.
+  threadgroup_barrier(mem_flags::mem_device);
+  if (thread_index < LanesPerRow * M) {
+    device char4 *target =
+        reinterpret_cast<device char4 *>(reinterpret_cast<device int8_t *>(tile_queries) + first);
+#pragma unroll
+    for (uint i = 0; i < Quarter / 4; ++i)
+      target[i] = char4(int8_activation_code(values[i], block.inverse));
+    if (thread_index % LanesPerRow == 0)
+      reinterpret_cast<device float *>(reinterpret_cast<device uchar *>(tile_queries) +
+                                       uint64_t{M} * HeadDim)[thread_index / LanesPerRow] =
+          as_type<float>(int8_activation_bits(block.scale, finite != 0));
+  }
+}
+
 // Reduce: a threadgroup of HeadDim threads per fused row of a tile, group.z
 // the dispatch's tile, which writes the row as the out-projection's input
 // (splash_attention_output_row): Gated by its query head's gate in its
@@ -120,6 +189,23 @@ PAGED_ATTENTION_SPLIT(attention_q8q_split_kv2_g8, 2, 8, 256, 0, int8_t, true)
 PAGED_ATTENTION_SPLIT(attention_q8q_split_kv2_g16, 2, 16, 256, 0, int8_t, true)
 PAGED_ATTENTION_SPLIT(attention_q8q_split_kv4_g8_d128, 4, 8, 128, 0, int8_t, true)
 PAGED_ATTENTION_SPLIT(attention_q8q_split_kv4_g8_d128_w512, 4, 8, 128, 512, int8_t, true)
+
+// The one-time quantization of a q8q split dispatch's queries (above):
+// threadgroup (kv head * parts + part, tile, sequence) like the split's,
+// without its split dimension.
+#define PAGED_ATTENTION_CODES(Name, Heads, Group, HeadDim)                                                     \
+  kernel void Name(                                                                                           \
+      device bfloat *queries [[buffer(0)]], device const SplashLaneRows *layout [[buffer(1)]],               \
+      constant SplashAttentionParams &params [[buffer(2)]], uint3 group [[threadgroup_position_in_grid]],     \
+      uint thread_index [[thread_index_in_threadgroup]]) {                                                    \
+    attention_q8q_codes_phase<Heads, Group, HeadDim>(queries, layout, params, group, thread_index);            \
+  }
+PAGED_ATTENTION_CODES(attention_q8q_codes, 4, 6, 256)
+PAGED_ATTENTION_CODES(attention_q8q_codes_kv2_g8, 2, 8, 256)
+PAGED_ATTENTION_CODES(attention_q8q_codes_kv2_g16, 2, 16, 256)
+PAGED_ATTENTION_CODES(attention_q8q_codes_kv4_g8_d128, 4, 8, 128)
+PAGED_ATTENTION_CODES(attention_q8q_codes_kv4_g8_d128_w512, 4, 8, 128)
+#undef PAGED_ATTENTION_CODES
 // BF16 shares the page loop and reduction, without quantization scales.
 PAGED_ATTENTION_SPLIT(attention_bf16_split, 4, 6, 256, 0, bfloat, false)
 PAGED_ATTENTION_SPLIT(attention_bf16_split_kv2_g8, 2, 8, 256, 0, bfloat, false)
