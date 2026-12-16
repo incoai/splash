@@ -3428,6 +3428,8 @@ void testReplayFindsItsOwnBlocks() {
 // started cold.
 void checkResumePastItsBlocks(uint32_t firstRows) {
   test::EngineHarness h({.pages = 1024, .shape = test::commandShape(firstRows)});
+  // ownRows cuts where an attention tile's rows end: 2047 runs as 2040.
+  const uint32_t firstChunk = firstRows / 8 * 8;
   Executor &executor = h.model;
   Events &events = h.events;
   engine::Engine &engine = h.engine;
@@ -3442,7 +3444,7 @@ void checkResumePastItsBlocks(uint32_t firstRows) {
   engine.submit(std::move(background));
   double now = 1;
   tickUntil(h, now,
-            [&] { return !engine.commandInFlight() && executor.prefillRows == firstRows; },
+            [&] { return !engine.commandInFlight() && executor.prefillRows == firstChunk; },
             "the lane did not prefill its first chunk");
   // A Normal request of the same prompt suspends the lane, which resumes
   // only once that request has computed the prompt and completed.
@@ -3461,7 +3463,7 @@ void checkResumePastItsBlocks(uint32_t firstRows) {
   // The Normal request read only whole pages of the first chunk. The lane read the blocks
   // the Normal request computed past it: those it restored, and the last
   // one, which it computed and then found cached.
-  const uint32_t published = firstRows / KvCache::pageTokens * KvCache::pageTokens;
+  const uint32_t published = firstChunk / KvCache::pageTokens * KvCache::pageTokens;
   require(events.deduplicatedTokens.at(2) == published &&
               events.deduplicatedTokens.at(1) == prompt.size() - published &&
               engine.snapshot().deduplicatedKvTokens == prompt.size(),

@@ -2772,19 +2772,19 @@ void testAHeldLaneEndsItsCommandAtItsCapacity() {
     static_cast<void>(spill.engine.tick(spill.now += 50));
   require(spill.events.outputs.contains(2) && !spill.cache.holdsIndexPages(2),
           "the Spill lane did not decode before its pages spilled");
-  // A prompt starts Resident: its first command runs 498 rows, inside the
-  // page that ends at its replay point, 512.
+  // A prompt starts Resident: its first command runs its 498 rows down to an
+  // attention tile's end, 496, inside the page that ends at its replay point, 512.
   spill.tier.writableFile = false;
   spill.engine.submit(prompt(4, 4, 524));
   for (uint32_t step = 0; step < 100 && processed(4) == 0; ++step)
     static_cast<void>(spill.engine.tick(spill.now += 50));
   spill.tier.writableFile = true;
-  require(processed(4) == 498 && spill.cache.pageTable(4).pages.size() == 16,
+  require(processed(4) == 496 && spill.cache.pageTable(4).pages.size() == 16,
           "the long prompt's first command did not end inside its replay point's page");
   // The Spill lane's pages spill; from its next decode command it waits for
   // its floor while a cached leaf's write, which does not land, is in flight.
   spill.tier.complete();
-  for (uint32_t step = 0; step < 100 && processed(4) == 498; ++step) {
+  for (uint32_t step = 0; step < 100 && processed(4) == 496; ++step) {
     static_cast<void>(spill.engine.tick(spill.now += 50));
     for (const auto &transfer : spill.tier.transfers)
       if (transfer->submitted && transfer->write != WriteClass::Reclaim)
