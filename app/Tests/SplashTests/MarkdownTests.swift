@@ -104,29 +104,61 @@ extension TranscriptTests {
         #expect(Array(counts.dropFirst(15)) == [0, 0, 1, 0, 1, 2], "\(counts)")
     }
 
-    /// A formula shows as the model wrote it, in code's type: \( \), \[ \] and $$ $$ keep their
-    /// backslashes, and their * and _ are no emphasis; a price's $ and a tier's $$$ stay text. A
-    /// block that streams is one from its first line, never a paragraph first; a line of prose
-    /// that only starts with $$ takes its paragraph, not the rest of the reply.
-    @Test func mathShowsAsTheModelWroteIt() async throws {
+    /// Completed equations use WebKit's MathML. A streamed block keeps its source until closed.
+    @Test func mathRendersAsItCloses() async throws {
         let checks = try await drawn(#"""
             const box = document.createElement('div')
-            const same = (selector, text) => [...box.querySelectorAll(selector)].map(element => element.textContent)
-              .join('|') === text ? 1 : 0
-            markdown.draw(box, 'So \\(a*b*c_d_e\\) and $$x_1 * y_1$$, for $5 and $10.\n\n\\[\n\\sum_i x_i * y_i\n\\]')
-            const whole = [same('code.math', '\\(a*b*c_d_e\\)|$$x_1 * y_1$$'), same('pre.math', '\\[\n\\sum_i x_i * y_i\n\\]'),
-                           box.querySelectorAll('em').length, box.textContent.includes('for $5 and $10.') ? 1 : 0]
+            document.body.append(box)
+            const count = selector => box.querySelectorAll(selector).length
+            const same = (selector, text) => box.querySelector(selector)?.textContent === text ? 1 : 0
+            markdown.draw(box, 'So \\(a*b*c_d+e_f\\) and $$x_1 * y_1$$, for $5 and $10.\n\n\\[\n\\sum_i x_i * y_i\n\\]')
+            const whole = [count('math'), count('math[display="block"]'), count('em'),
+                           box.textContent.includes('for $5 and $10.') ? 1 : 0]
             const frames = ['Then:\n\n$$', 'Then:\n\n$$\n\\frac{a*b}{c', 'Then:\n\n$$\n\\frac{a*b}{c}\n$$'].map(text => {
               markdown.draw(box, text, true)
-              return same('pre.math', text.slice('Then:\n\n'.length)) + box.querySelectorAll('em').length * 10
+              return same('pre.math', text.slice('Then:\n\n'.length)) + count('mfrac') * 2 + count('em') * 10
             })
             markdown.draw(box, '$$ is the shell process ID.\n\nAnother *paragraph*.')
-            const prose = [box.querySelectorAll('pre.math').length, box.querySelectorAll('em').length]
+            const prose = [count('pre.math'), count('em')]
             markdown.draw(box, "Joe's ($$) and Luigi's ($$$)")
-            const tiers = [box.querySelectorAll('.math').length, box.textContent.includes("Joe's ($$) and Luigi's ($$$)") ? 1 : 0]
+            const tiers = [count('math'), box.textContent.includes("Joe's ($$) and Luigi's ($$$)") ? 1 : 0]
             return [...whole, ...frames, ...prose, ...tiers]
             """#) ?? []
-        #expect(checks == [1, 1, 0, 1, 1, 1, 1, 1, 1, 0, 1], "\(checks)")
+        #expect(checks == [3, 2, 0, 1, 1, 1, 2, 1, 1, 0, 1], "\(checks)")
+    }
+
+    @Test func mathKeepsCodePricesAndInvalidInputLiteral() async throws {
+        let checks = try await drawn(#"""
+            const box = document.createElement('div')
+            markdown.draw(box, 'Pay $10 to $20 for $x^2$ or \\$5. ' + '`$a$`' + '\n\n```\n$$b$$\n```\n\n$\\badcommand{<img>}$')
+            return [box.querySelectorAll('math').length, box.querySelectorAll('msup').length,
+                    +box.textContent.includes('Pay $10 to $20'), +box.textContent.includes('$5'),
+                    +box.textContent.includes('$a$'), +box.textContent.includes('$$b$$'),
+                    +box.textContent.includes('$\\badcommand{<img>}$'), box.querySelectorAll('img').length]
+            """#) ?? []
+        #expect(checks == [1, 1, 1, 1, 1, 1, 1, 0], "\(checks)")
+    }
+
+    @Test func mathLayoutInLiveAndReopenedReplies() async throws {
+        let checks = try await drawn(#"""
+            const live = document.createElement('div'), reopened = document.createElement('div')
+            live.className = reopened.className = 'markdown'
+            document.body.append(live, reopened)
+            const start = 'Here is $\\frac{a}{b}'
+            markdown.draw(live, start, true)
+            const literal = live.textContent === start
+            markdown.draw(live, start + '$', true)
+            const fraction = live.querySelector('mfrac')
+            const stacked = fraction?.firstElementChild.getBoundingClientRect().top <
+                            fraction?.lastElementChild.getBoundingClientRect().top
+            const text = start + '$.\n\n\\[\\begin{pmatrix}1&2\\\\3&4\\end{pmatrix}\\]'
+            markdown.draw(live, text, true)
+            markdown.draw(reopened, text)
+            const rows = reopened.querySelectorAll('mtr')
+            return [+literal, +stacked, +(live.innerHTML === reopened.innerHTML), rows.length,
+                    +(rows[0]?.getBoundingClientRect().top < rows[1]?.getBoundingClientRect().top)]
+            """#) ?? []
+        #expect(checks == [1, 1, 1, 2, 1], "\(checks)")
     }
 
     /// A paragraph of a formula's open marks that never close, as a model caught repeating one
