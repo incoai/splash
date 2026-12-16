@@ -1315,6 +1315,93 @@ class NativeBackendContractTests(unittest.TestCase):
             {(504, "request_timeout", "request timed out")},
         )
 
+    def test_generation_silence_is_logged_then_ends_the_request(self):
+        # The xhigh+thinking hang: a started request the engine sends
+        # nothing at all for is a hang or a huge thinking block from
+        # outside, and the log shows neither while the engine runs. The
+        # watchdog logs the silence, then ends the request with an error of
+        # its own. The thresholds are module constants each pass reads, so
+        # this shortens them to seconds instead of minutes -- and does so
+        # before the backend is built, whose watchdog thread reads the
+        # check interval as it starts.
+        records = []
+        with (
+            mock.patch.object(backend_api, "GENERATION_SILENCE_S", 0.05),
+            mock.patch.object(backend_api, "GENERATION_SILENCE_LIMIT_S", 0.2),
+            mock.patch.object(backend_api, "GENERATION_SILENCE_CHECK_S", 0.01),
+        ):
+            runtime = DrivenRuntime()
+            transport = backend_api.NativeBackend(
+                runtime, DigitTokenizer(), records.append
+            )
+            self.addCleanup(transport.close)
+            job = make_job()
+            transport.submit(job)
+            call = runtime.calls[0]
+            # The engine admits it, then says nothing at all.
+            call.emit(wire.StartEvent(call.request_id, 0, 0))
+
+            deadline = time.monotonic() + 2.0
+            while not any(record["outcome"] == "silent" for record in records):
+                self.assertLess(time.monotonic(), deadline, "never logged")
+                time.sleep(0.005)
+            silent = next(record for record in records if record["outcome"] == "silent")
+            self.assertEqual(silent["request_id"], call.request_id)
+            self.assertEqual(silent["tokens_sent"], 0)
+            self.assertGreaterEqual(silent["idle_seconds"], 0.05)
+            self.assertIsNone(silent["effort"])
+
+            # The limit ends it: the watchdog cancels the request, which
+            # ends as the engine's cancel ends it, its one line naming the
+            # watchdog's error.
+            deadline = time.monotonic() + 2.0
+            while not job.cancelled.is_set():
+                self.assertLess(time.monotonic(), deadline, "never cancelled")
+                time.sleep(0.005)
+            call.complete(
+                result=success_result(call, reason=wire.FinishReason.CANCELLED)
+            )
+            kind, error = self.terminal(job)
+        self.assertEqual(kind, "error")
+        self.assertEqual((error.status, error.code), (504, "generation_silent"))
+        self.assertEqual(records[-1]["outcome"], "error")
+        self.assertEqual(records[-1]["error_code"], "generation_silent")
+        self.assertFalse(transport.active)
+
+    def test_the_engine_answering_ends_the_silence_the_watchdog_watches(self):
+        # The watchdog watches the engine's silence, not the request's
+        # length: a request the engine keeps answering writes no silence
+        # line, however long it runs.
+        records = []
+        with (
+            mock.patch.object(backend_api, "GENERATION_SILENCE_S", 0.1),
+            mock.patch.object(backend_api, "GENERATION_SILENCE_LIMIT_S", 0.4),
+            mock.patch.object(backend_api, "GENERATION_SILENCE_CHECK_S", 0.01),
+        ):
+            runtime = DrivenRuntime()
+            transport = backend_api.NativeBackend(
+                runtime, DigitTokenizer(), records.append
+            )
+            self.addCleanup(transport.close)
+            job = make_job()
+            transport.submit(job)
+            call = runtime.calls[0]
+            call.emit(wire.StartEvent(call.request_id, 0, 0))
+            # The engine answers every 10 ms, well inside the thresholds:
+            # the request runs past several silence windows and writes none
+            # of the watchdog's lines.
+            offset = 0
+            end = time.monotonic() + 0.5
+            while time.monotonic() < end:
+                call.emit(wire.TokensEvent(call.request_id, offset, (5,)))
+                offset += 1
+                time.sleep(0.01)
+            call.complete(result=success_result(call, tokens=(5,) * offset))
+            kind, _result = self.terminal(job)
+        self.assertEqual(kind, "done")
+        self.assertEqual([record["outcome"] for record in records], ["started", "stop"])
+        self.assertFalse(transport.active)
+
     def test_fakes_offer_the_interfaces_they_stand_in_for(self):
         for fake, real in (
             (DrivenRuntime(), runtime.MultiplexedRuntime),

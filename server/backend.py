@@ -32,6 +32,21 @@ _ENGINE_RESOURCE_CODES = frozenset(
     {"capacity_exhausted", "kv_disk_quota", "kv_write_budget", "resource_timeout"}
 )
 
+# The generation-silence watchdog: a started request the engine sends
+# nothing at all for is a hang or a huge thinking block from outside, and
+# the log shows neither while the engine runs. A request idle this long
+# gets a line in the request log naming its silence and what it has sent,
+# and one more each GENERATION_SILENCE_S while the silence holds; at the
+# limit it ends with an error of its own. Tokens normally arrive at least
+# every second and even a prefill reports its progress, so a normal
+# request writes none of these lines; the limit is past any prefill or
+# thinking burst Splash has seen, short of the app's hour-long deadline.
+GENERATION_SILENCE_S = 60.0
+GENERATION_SILENCE_LIMIT_S = 600.0
+# How often the watchdog wakes to read the requests' silence: a fraction
+# of the heartbeat, so a line lands within seconds of its threshold.
+GENERATION_SILENCE_CHECK_S = 15.0
+
 
 class ThinkingEndError(ValueError):
     """A thinking end, --thinking-end-text or the chat template's close, the
@@ -575,6 +590,12 @@ class _JobState:
     # as the reader takes them (_call_event), before the grammar or the
     # streamer does, either of which may fail or wait.
     output_began: bool = False
+    # When the engine last sent it anything (monotonic), and how long into
+    # its silence the watchdog last wrote a line about it. Every event of
+    # the request resets both (_call_event); the watchdog reads them
+    # (NativeBackend._watch_silence_once).
+    last_activity: float = field(default_factory=time.monotonic)
+    silence_logged: float = 0.0
 
     def detach(self):
         self.detached = True
@@ -689,6 +710,16 @@ class NativeBackend:
             daemon=True,
         )
         self.finalizer.start()
+        # The generation-silence watchdog: the started requests the engine
+        # sends nothing for get a line in the request log, and unbroken
+        # silence past GENERATION_SILENCE_LIMIT_S ends them with an error.
+        self.watchdog_stop = threading.Event()
+        self.watchdog = threading.Thread(
+            target=self._watch_silence,
+            name="splash-http-silence",
+            daemon=True,
+        )
+        self.watchdog.start()
         runtime.on_engine_failure = self._engine_failed
 
     def _engine_failed(self, error, served_seconds, started, exit_status):
@@ -1513,6 +1544,10 @@ class NativeBackend:
         type checks and a start's or a progress's publication, which never
         blocks."""
         with self.lock:
+            # Whatever the engine says about this request, its silence ends
+            # here: the watchdog counts from the last event of any kind.
+            state.last_activity = time.monotonic()
+            state.silence_logged = 0.0
             if (
                 state.detached
                 or rerun != state.retried
@@ -1583,6 +1618,10 @@ class NativeBackend:
                     "effort": job.reasoning.effort,
                     "enable_thinking": job.reasoning.enable_thinking,
                     "template_effort": job.reasoning.template,
+                    # The cap the request set on its thinking, None for no cap:
+                    # an uncapped request thinks as long as its model wants, and
+                    # the watchdog's silence lines are how that shows in the log.
+                    "budget": job.thinking_token_budget,
                     # Whether the generation prompt opened the reasoning, where
                     # the prompt decides it; None where the model opens its own
                     # (ChatFormat.prompt_switches_reasoning: Inkling 2's, Flint's).
@@ -1643,6 +1682,69 @@ class NativeBackend:
             self._end_parked([parked], error)
         if call is not None:
             call.cancel()
+
+    def _watch_silence(self):
+        """The generation-silence watchdog's loop: wakes through
+        GENERATION_SILENCE_CHECK_S and reads the started requests' silence
+        (_watch_silence_once), until close() stops it."""
+        while not self.watchdog_stop.wait(GENERATION_SILENCE_CHECK_S):
+            self._watch_silence_once()
+
+    def _watch_silence_once(self):
+        """One pass of the generation-silence watchdog.
+
+        A started request whose engine sends nothing at all -- no start, no
+        prompt progress, no tokens -- for GENERATION_SILENCE_S gets a line
+        in the request log naming its silence and what it has sent, and one
+        more each GENERATION_SILENCE_S while the silence holds: a hang and
+        a huge thinking block are then told apart from the log, which shows
+        neither while the engine runs. At GENERATION_SILENCE_LIMIT_S the
+        request ends with an error of its own, because tokens normally
+        arrive at least every second and even a prefill reports its
+        progress. Only started requests are watched: one still queued for
+        the engine has its own answers (/status, the engine's queue)."""
+        now = time.monotonic()
+        lines, ended = [], []
+        with self.lock:
+            for state in self.active.values():
+                if not state.started or state.detached:
+                    continue
+                idle = now - state.last_activity
+                if idle >= GENERATION_SILENCE_LIMIT_S:
+                    ended.append((state.job, idle))
+                elif idle - state.silence_logged >= GENERATION_SILENCE_S:
+                    state.silence_logged = idle
+                    job = state.job
+                    lines.append(
+                        {
+                            "outcome": "silent",
+                            "request_id": (
+                                state.call.request_id
+                                if state.call is not None
+                                else job.engine_request_id
+                            ),
+                            "idle_seconds": round(idle, 1),
+                            "tokens_sent": len(state.streamer.token_ids),
+                            "thinking": job.thinking,
+                            "effort": (
+                                job.reasoning.effort
+                                if job.reasoning is not None
+                                else None
+                            ),
+                            "thinking_budget": job.thinking_token_budget,
+                        }
+                    )
+        for line in lines:
+            self._log(line)
+        for job, idle in ended:
+            self.cancel(
+                job,
+                APIError(
+                    504,
+                    f"the engine sent no tokens for this request for {idle:g} s",
+                    "generation_silent",
+                ),
+            )
 
     def _finalize_loop(self):
         while True:
@@ -1876,6 +1978,14 @@ class NativeBackend:
                 "count": job.tools_signature[0],
                 "signature": job.tools_signature[1],
             }
+        if job.reasoning is not None:
+            # The request's effort and whether its thinking was capped, so an
+            # uncapped request's Done line says what its thinking was: None
+            # for no cap, the budget for the cap it set.
+            record["reasoning"] = {
+                "effort": job.reasoning.effort,
+                "budget": job.thinking_token_budget,
+            }
         strict = bool(job.flags & wire.RequestFlag.STRICT_THINKING)
         open_at_length = result is not None and job.thinking_open_at_length
         if strict:
@@ -1951,6 +2061,9 @@ class NativeBackend:
         with self.telling:
             pass
         self.wakeup.set()
+        # The watchdog ends before the runtime whose silence it watches.
+        self.watchdog_stop.set()
+        self.watchdog.join()
         try:
             # Fails every call and a relaunch in progress, and stops the
             # engine, which takes no more work. A cancel per call first could
