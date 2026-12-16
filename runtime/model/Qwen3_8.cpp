@@ -7,16 +7,20 @@
 namespace splash::model {
 namespace {
 
-// Attaches a Prism ML GGUF's input rotation, which gguf::planImages checked
-// names every quantized tensor of the target and its token table: every block
-// projection multiplies H (D x) (ops::InputRotation), the token table gathers
-// D (H r), and the GDN writes its value heads grouped, the order of the
-// rotated output projection's inputs. One signs buffer per input width; the
-// manifest fingerprint covers the signs.
+// Attaches a Prism ML GGUF's input rotation (ops::InputRotation) to the
+// projections the metadata names (GgufRotation::weights, checked by
+// gguf::planImages to name every repacked tensor but output.weight, which a
+// GGUF may leave unrotated), and to the token table only when the metadata
+// names it as a rotated table. A named projection multiplies H (D x), or
+// D (H x) of the explicit-post form; the token table gathers D (H r). The
+// GDN writes its value heads grouped, the order of its rotated output
+// projection's inputs. One signs buffer per input width; the manifest
+// fingerprint covers the signs and the form.
 void rotateInputs(metal::MetalBackend &backend, Qwen3_8Weights &weights, const GgufRotation &rotation) {
   const uint64_t allocationBaseline = backend.memoryStats().allocatedBytes;
   std::map<uint32_t, metal::MetalBuffer> signs;
-  std::string identity = weights.manifestFingerprintSha256 + " input rotation";
+  std::string identity = weights.manifestFingerprintSha256 + " input rotation" +
+                         (rotation.explicitPost ? " explicit-post" : " explicit");
   for (const auto &[width, values] : rotation.signs) {
     metal::MetalBuffer buffer = backend.allocateBuffer(width, metal::BufferStorage::Shared, "rotation-signs");
     std::memcpy(buffer.contents(), values.data(), width);
@@ -29,19 +33,39 @@ void rotateInputs(metal::MetalBackend &backend, Qwen3_8Weights &weights, const G
     if (found == signs.end()) throw WeightStoreError("the rotation has no signs of width " + std::to_string(width));
     return found->second;
   };
-  const auto rotate = [&](ops::Projection &projection) { projection.rotation.signs = signsOf(projection.inputSize); };
-  for (auto &layer : weights.layers) {
-    std::visit([&](auto &mixer) {
-      rotate(mixer.inputProjection);
-      rotate(mixer.outputProjection);
-    }, layer.mixer);
-    if (auto *gdn = std::get_if<QwenGdnWeights>(&layer.mixer)) gdn->outputHeadOrder = ops::GdnHeadOrder::Grouped;
-    rotate(layer.gateProjection);
-    rotate(layer.upProjection);
-    rotate(layer.downProjection);
+  const auto named = [&](const std::string &tensor) { return rotation.weights.contains(tensor); };
+  const auto rotate = [&](ops::Projection &projection, bool apply) {
+    if (!apply) return;
+    projection.rotation.signs = signsOf(projection.inputSize);
+    projection.rotation.explicitPost = rotation.explicitPost;
+  };
+  for (uint32_t index = 0; index < weights.layers.size(); ++index) {
+    auto &layer = weights.layers[index];
+    // The GGUF tensor names of this layer's projections, in the planner's
+    // (GgufImage.cpp mixerImage/ffnImage): a fused projection takes either
+    // its tensors' names or the fused tensor's.
+    const std::string prefix = "blk." + std::to_string(index) + ".";
+    if (auto *attention = std::get_if<QwenAttentionWeights>(&layer.mixer)) {
+      rotate(attention->inputProjection,
+             named(prefix + "attn_q.weight") || named(prefix + "attn_k.weight") ||
+                 named(prefix + "attn_v.weight"));
+      rotate(attention->outputProjection, named(prefix + "attn_output.weight"));
+    } else if (auto *gdn = std::get_if<QwenGdnWeights>(&layer.mixer)) {
+      rotate(gdn->inputProjection,
+             named(prefix + "attn_qkv.weight") || named(prefix + "attn_gate.weight") ||
+                 named(prefix + "attn_qkv_gate.weight"));
+      rotate(gdn->outputProjection, named(prefix + "ssm_out.weight"));
+      if (named(prefix + "ssm_out.weight")) gdn->outputHeadOrder = ops::GdnHeadOrder::Grouped;
+    }
+    rotate(layer.gateProjection, named(prefix + "ffn_gate.weight"));
+    rotate(layer.upProjection, named(prefix + "ffn_up.weight"));
+    rotate(layer.downProjection, named(prefix + "ffn_down.weight"));
   }
-  rotate(weights.logitsProjection);
-  weights.tokenEmbedding.rotation.signs = signsOf(weights.tokenEmbedding.inputSize);
+  rotate(weights.logitsProjection, named("output.weight"));
+  if (rotation.tables.contains("token_embd.weight")) {
+    weights.tokenEmbedding.rotation.signs = signsOf(weights.tokenEmbedding.inputSize);
+    weights.tokenEmbedding.rotation.explicitPost = rotation.explicitPost;
+  }
   weights.manifestFingerprintSha256 = weightDigest(identity);
   weights.actualAllocatedBytes += metal::allocationDelta(allocationBaseline, backend.memoryStats().allocatedBytes);
 }

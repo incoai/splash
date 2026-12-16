@@ -62,7 +62,8 @@ public:
   // PLE hash).
   [[nodiscard]] const GgufFile &file() const noexcept { return planned_->source.file(); }
   // The input rotation of a Prism ML GGUF, which planImages checked names
-  // every quantized tensor of the target and its token table.
+  // every repacked tensor but output.weight, and its token table if stored
+  // rotated.
   [[nodiscard]] const std::optional<GgufRotation> &rotation() const noexcept { return file().rotation(); }
 
 private:

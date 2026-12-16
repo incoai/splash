@@ -688,16 +688,17 @@ void checkRotation(const std::filesystem::path &directory) {
   // only when `namesAlphaBeta`, with `changes` in place of the rotation keys
   // they name or added.
   const auto planned = [&](const model::QwenTargetDimensions &t, TensorTypes types, bool namesAlphaBeta,
-                           const std::vector<test_gguf::Key> &changes = {}) {
+                           const std::vector<test_gguf::Key> &changes = {}, bool omitOutput = false,
+                           uint32_t tokenType = model::ggml::kPQ2_0) {
     for (const char *name : {"attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight", "attn_qkv.weight",
                              "attn_gate.weight", "ssm_out.weight", "ffn_gate.weight", "ffn_up.weight",
                              "ffn_down.weight", "output.weight", "token_embd.weight"})
-      types[name] = model::ggml::kPQ2_0;
+      types[name] = std::string_view(name) == "token_embd.weight" ? tokenType : model::ggml::kPQ2_0;
     const std::vector<Tensor> tensors = targetTensors(t, types);
     std::vector<std::string> weights;
     for (const Tensor &tensor : tensors)
       if (gguf_format_of(tensor.type) != GGUF_FMT_COUNT && tensor.name != "token_embd.weight" &&
-          tensor.dims.size() == 2 && tensor.dims[0] == GGUF_ROTATION_BLOCK &&
+          tensor.dims.size() == 2 && tensor.dims[0] == GGUF_ROTATION_BLOCK && !(omitOutput && tensor.name == "output.weight") &&
           (namesAlphaBeta || !(tensor.name.ends_with("_alpha.weight") || tensor.name.ends_with("_beta.weight"))))
         weights.push_back(tensor.name);
     std::vector<test_gguf::Key> keys = metadata(t);
@@ -735,6 +736,23 @@ void checkRotation(const std::filesystem::path &directory) {
            {test_gguf::boolKey(key("gdn_v_grouped"), false), "rotated GDN inputs must keep their value heads grouped"}})
     check(names(planned(g, alphaBeta(model::ggml::kF32), false, {change}), {refusal}),
           "planner refuses a rotation whose " + change.name + " the kernels do not run");
+  // The explicit-post form, an unrotated head and an unrotated token table:
+  // the output weight may be left out of the named weights and the token
+  // table out of the rotated tables (as stored, of a supported format), and
+  // an explicit-post rotation of the token table is refused.
+  const std::vector<test_gguf::Key> noTables{test_gguf::stringArrayKey(key("inverse_weight_names"), {})};
+  const Plan post = planned(g, alphaBeta(model::ggml::kF32), false,
+                            {test_gguf::stringKey(key("sign_mode"), "explicit-post"),
+                             test_gguf::stringArrayKey(key("inverse_weight_names"), {})},
+                            true);
+  check(!post.error, "planner plans an explicit-post rotation that leaves out output.weight" +
+                         (post.error ? ": " + *post.error : ""));
+  const Plan plain = planned(g, alphaBeta(model::ggml::kF32), false, noTables, true, kQ2_K);
+  check(!plain.error, "planner plans a rotation with an unrotated Q2_K token table and output weight" +
+                          (plain.error ? ": " + *plain.error : ""));
+  check(names(planned(g, alphaBeta(model::ggml::kF32), false, {test_gguf::stringKey(key("sign_mode"), "explicit-post")}),
+              {"cannot be gathered"}),
+        "planner refuses an explicit-post rotation of the token table");
   model::QwenTargetDimensions moe = g;
   moe.ffnKind = model::QwenFfnKind::SparseMoe;
   moe.experts = 4;

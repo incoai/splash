@@ -6,8 +6,9 @@
   rows of llama.cpp's NVFP4 (`ggml-nvfp4`, which the loader converts into
   NVFP4's native rows) (`gguf-reference`). They pin the CPU reference
   (`dev/tests/engine/GgufFormatReference.hpp`) to the reference GGUF
-  implementation at commit 7ab4ee7 (Q2_0 too), and PQ2_0, which it lacks, to
-  commit 01ae597 of a fork that adds it, so no Splash change touches them.
+  implementation at commit 7ab4ee7 (Q2_0 too), PQ2_0, which it lacks, to
+  commit 01ae597 of a fork that adds it, and TQ1_0 to a llama.cpp defining
+  GGML type 34 (`dequantize_row_tq1_0`), so no Splash change touches them.
 - `gguf_quantization`: the reference GGUF implementation's
   `quantize_row_q8_0_ref` of the reference's Q8_0 fixture values (`q8_0`,
   `gguf-reference`), which pins the reference's Q8_0 quantization, the

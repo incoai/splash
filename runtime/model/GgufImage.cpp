@@ -934,12 +934,15 @@ void addSection(Builder &b, const QwenTargetDimensions &g, const Section &sectio
   }
 }
 
-// A rotated GGUF (GgufRotation) must name exactly what the loader rotates:
-// every tensor the images of a dense target repack, whose segments read
-// H (D x) (ops::InputRotation) while float segments (alpha/beta as one float
-// tensor) read x as it is, and the token table, which the rotated gather
-// decodes from PQ2_0 rows, with the GDN value heads of the rotated inputs
-// grouped.
+// A rotated GGUF (GgufRotation) checks against what the loader rotates: it
+// names no tensor the images of a dense target do not repack, and every
+// repacked tensor but output.weight, which it may leave unrotated (its
+// loader then reads it plain), so the projections it names read the rotated
+// input (ops::InputRotation) while output.weight and float segments
+// (alpha/beta as one float tensor) read x as it is. The token table is
+// either named as the one rotated table, in PQ2_0, or unrotated, in a format
+// the embedding gather loads as stored; the GDN value heads of the rotated
+// inputs are grouped.
 void requireRotation(const GgufFile &file, const QwenTargetDimensions &g, const std::vector<Image> &images) {
   const GgufRotation &rotation = *file.rotation();
   if (g.ffnKind == QwenFfnKind::SparseMoe) throw GgufError("rotated weights are supported for dense targets only");
@@ -949,11 +952,26 @@ void requireRotation(const GgufFile &file, const QwenTargetDimensions &g, const 
   for (const Image &image : images)
     for (const Repack &repack : image.repacks)
       for (const TensorRows &source : repack.sources) repacked.insert(source.name);
-  if (rotation.weights != repacked)
-    throw GgufError("the rotation must name every quantized tensor of the target and nothing else");
-  if (rotation.tables != std::set<std::string, std::less<>>{"token_embd.weight"} ||
-      file.require("token_embd.weight").type != ggml::kPQ2_0)
-    throw GgufError("the rotation's one token table must be token_embd.weight in PQ2_0");
+  for (const std::string &name : rotation.weights)
+    if (!repacked.contains(name))
+      throw GgufError("the rotation names a tensor the planner does not repack: " + name);
+  for (const std::string &name : repacked)
+    if (name != "output.weight" && !rotation.weights.contains(name))
+      throw GgufError("the rotation must name every quantized tensor of the target but output.weight, which it "
+                      "may leave unrotated: " +
+                      name);
+  if (rotation.tables.empty()) {
+    const GgufTensor &table = file.require("token_embd.weight");
+    if (!quantizedType(table.type))
+      throw GgufError("an unrotated token table must be a supported stored format: token_embd.weight (" +
+                      ggmlTypeName(table.type) + ")");
+  } else {
+    if (rotation.tables != std::set<std::string, std::less<>>{"token_embd.weight"} ||
+        file.require("token_embd.weight").type != ggml::kPQ2_0)
+      throw GgufError("the rotation's one token table must be token_embd.weight in PQ2_0");
+    if (rotation.explicitPost)
+      throw GgufError("an explicit-post rotation's token table cannot be gathered: token_embd.weight");
+  }
 }
 
 } // namespace
@@ -1362,7 +1380,12 @@ std::vector<Image> planTargetImages(const GgufFile &file, const QwenTargetDimens
 
 StreamedRows tableRows(const GgufFile &file, const std::string &name, uint64_t columns) {
   const GgufTensor &tensor = file.require(name);
-  if (file.rotation()) throw GgufError("the tables of a rotated GGUF do not stream: " + name);
+  // A table stored rotated gathers through the rotation kernels, not as
+  // stored, so its rows do not stream; an unrotated table of a rotated GGUF
+  // (the token table left plain) streams as any other.
+  if (const std::optional<GgufRotation> &rotation = file.rotation();
+      rotation && rotation->tables.contains(name))
+    throw GgufError("the tables of a rotated GGUF do not stream: " + name);
   // A table's image holds its rows as stored (storedRowBytes), but for
   // NVFP4's, which the writer rebuilds.
   if (!quantizedType(tensor.type) || tensor.type == ggml::kNVFP4)

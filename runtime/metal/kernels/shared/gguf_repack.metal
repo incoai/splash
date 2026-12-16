@@ -219,6 +219,20 @@ static inline void gguf_repack_group(device const uchar *row, uint fmt, uint G, 
       if (j == 0) { meta[0] = blk[0]; meta[1] = blk[1]; }
       break;
     }
+    case GGUF_FMT_TQ10: {   // block_tq1_0 {qs[48], qh[4], d}: element 32 j + e's trit xi = ((byte * 3^n mod 256) * 3 >> 8)
+                            // of qs[e] (n = j, j < 5), qs[32 + (e % 16)] (n = e / 16, j = 5, 6) or qh[e % 4] (n = e / 4, j = 7)
+      for (uint e = 0; e < 32; ++e) {
+        const uint l = 32 * j + e, s = l >= 160 ? l - 160 : 0;
+        const uint byte = l < 160 ? blk[e] : l < 240 ? blk[32 + s % 16] : blk[48 + s % 4];
+        const uint n = l < 160 ? j : l < 240 ? s / 16 : (l - 240) / 4;
+        uint mul = 1;
+        for (uint i = 0; i < n; ++i) mul *= 3;
+        lo[quant_slot(e)] = uchar((((byte * mul) & 0xFF) * 3) >> 8);
+      }
+      gguf_store_bits(lo, 2, out0);
+      if (j == 0) { meta[0] = blk[52]; meta[1] = blk[53]; }
+      break;
+    }
     case GGUF_FMT_IQ3S:
     default: {  // IQ3_S: grid entry t covers elements 4t..4t+3 (qs[t], ninth bit t of qh); sign bit e negates element e
       device const uchar *qs = blk + 2 + 8 * j, *signs = blk + 74 + 4 * j;
