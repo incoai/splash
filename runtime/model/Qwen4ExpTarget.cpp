@@ -128,6 +128,16 @@ Qwen4ExpTarget::Qwen4ExpTarget(const Qwen4ExpWeights &weights, const QwenTargetG
 
 QwenTargetScratchBytes Qwen4ExpTarget::allocatedScratchBytes() const noexcept { return steps_.allocatedBytes(); }
 
+void Qwen4ExpTarget::setSteering(const GlpVector &vector) {
+  if (weights_.layout.looped())
+    throw std::invalid_argument(
+        "GLP steering: this build has no execution-step (L,p) addressing, so application-index steering is "
+        "invalid for a looped Qwen4 layout");
+  if (vector.hookPoint == GlpHookPoint::HcFoldPreEngram && geometry_.hyperConnections < 2)
+    throw std::invalid_argument("GLP hc_fold_pre_engram needs multiple hyper-connection stream copies");
+  installSteering(vector, vector.hookPoint);
+}
+
 std::vector<uint32_t> Qwen4ExpTarget::verifyTableRows(const ops::LaneRows &rows) const {
   return steps_.verifyPleRows(rows);
 }
@@ -220,6 +230,9 @@ bool Qwen4ExpTarget::attends(uint32_t index) const {
 }
 
 bool Qwen4ExpTarget::defersCombine(const PrefillStep &step, uint32_t index) const {
+  // A post-layer residual GLP projection reads the completed stream, so the
+  // layer's FFN output must combine here, before its projection.
+  if (steersPostLayer(index)) return false;
   if (!step.decode && (!step.singleStep || index < step.rangeFirst ||
                        (index + 1 >= step.rangeEnd && step.rangeEnd != applications_.size())))
     return false;
@@ -274,10 +287,20 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
       for (const QwenTargetStateCapture &capture : sequence.stateCaptures)
         addCaptureHistory(step.graph, h, sequence.rowBegin, sequence.auxiliaryIn, capture);
   }
+  // A deferred fold of layer index-1's FFN write happens at this layer's
+  // mixer mix. When that layer's stack is armed, fold into the streams first,
+  // project the post-fold streams, then run the mix's norm without the
+  // combine it would have fused.
+  const bool foldsPrevious = index && defersCombine(step, index - 1);
+  const bool steerPrevious = foldsPrevious && steersFold(index - 1);
+  if (steerPrevious) {
+    ops::HyperConnection::addCombine(step.graph, h.streams, h.branch, h.weights, hyperShape(geometry_), rows);
+    addSteerFold(step, index - 1, h.streams);
+  }
   std::visit(
       [&](const auto &mixer) {
         const ops::PreparedInput input = addMix(step, layer.mixerHyper, b.normalized,
-                                                index && defersCombine(step, index - 1), &mixer.inputProjection);
+                                                foldsPrevious && !steerPrevious, &mixer.inputProjection);
         // A family whose drafts read the next layer's mix (draftReadsNextMix)
         // captures the previous layer's id from the rows this mix wrote,
         // which its plain and table layouts both write.
@@ -289,6 +312,11 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
                           step.decode ? addDecodeQsa(step, *layer.indexer) : addPrefillQsa(step, *layer.indexer));
       },
       layer.mixer);
+  // The companion writer: project the mixer's output rows before the FFN mix
+  // folds them into the streams. Canonical vLLM/SGLang v3 numbers GLP-27
+  // writers 10..36 and folds 11..37, so layer position k (0-based) arms stack
+  // row k+1.
+  if (index + 1 < geometry_.layers) addSteerWriter(step, index + 1, h.branch);
   addMix(step, layer.ffnHyper, b.normalized, true);
   ops::MoE::addRouting(step.graph, step.ffn, layer.ffn, *step.moe);
 }
@@ -366,27 +394,53 @@ void Qwen4ExpTarget::addPrefillExperts(PrefillStep &step, uint32_t index) const 
     ops::lora::replaceSharedOutput(step.graph, step.ffn, *step.moe);
   }
   ops::MoE::addCombine(step.graph, step.ffn, *step.moe);
-  if (!defersCombine(step, index))
+  const bool folded = !defersCombine(step, index);
+  if (folded)
     ops::HyperConnection::addCombine(step.graph, h.streams, h.branch, h.weights, hyperShape(geometry_), step.rows);
-  // The draft reads a decode step's every row of the layers it captures: the
-  // mean of their streams, unless it reads the next layer's mix
-  // (addPrefillLayer).
-  if (geometry_.draftReadsNextMix) return;
+  const auto steer = [&] {
+    if (steersPostLayer(index)) {
+      addSteerRows(step, index, h.streams);
+      return;
+    }
+    if (folded) addSteerFold(step, index, h.streams);
+  };
+  if (geometry_.draftReadsNextMix) {
+    if (folded) steer();
+    return;
+  }
   if (step.decode) {
     if (const auto slot = geometry_.captureSlot(index))
       addStreamCapture(step.graph, geometry_, *slot, h.streams, step.decode->capturedTargetHidden, 0, step.rows);
+    if (folded) steer();
     return;
   }
   forEachPrefillCapture(step, index, [&](uint32_t slot, uint32_t source, uint32_t destination, uint32_t rows) {
     addStreamCapture(step.graph, geometry_, slot, rowsOf<float>(h.streams, source, rows, geometry_.streamWidth()),
                      step.buffers.captured, destination, rows);
   });
+  if (folded) steer();
 }
+
+// Qwen4's GLP projections run inside its layer and expert paths: an hc fold
+// at the fold consuming the layer's FFN write (addPrefillExperts,
+// addPrefillLayer, addPrefillEnd), and a residual-stream projection at the
+// completed post-layer stream in addPrefillExperts.
+void Qwen4ExpTarget::addSteer(PrefillStep &, uint32_t) const {}
 
 // A decode step's head reads every row of the final mix, which takes the
 // table the head's plan reads where it runs in one pass (addHead).
 metal::MetalBuffer Qwen4ExpTarget::addPrefillEnd(PrefillStep &step) const {
-  const bool combines = defersCombine(step, geometry_.layers - 1);
+  const uint32_t last = geometry_.layers - 1;
+  bool combines = defersCombine(step, last);
+  // The final fold consumes the last layer's FFN write after the decoder
+  // loop, and direction.(last) applies there: fold, project the post-fold
+  // streams, then run the final mix's norm without the fused combine.
+  if (combines && steersFold(last)) {
+    ops::HyperConnection::addCombine(step.graph, step.scratch.streams, step.scratch.branch, step.scratch.weights,
+                                     hyperShape(geometry_), step.rows);
+    addSteerFold(step, last, step.scratch.streams);
+    combines = false;
+  }
   if (const QwenTargetDecodeBuffers *d = step.decode) {
     const ops::Projection *head = step.rows <= ops::kMaximumDecodeTileRows ? &vocabularyProjection() : nullptr;
     addHead(step.graph, linear(step), d->finalHidden, d->logits, step.rows, step.buffers.linearScratch,

@@ -239,6 +239,8 @@ paths for `--model-dir`, `--draft-model`, `--mmproj`, `--lora` and
 | `--cache-dir` | `~/Library/Caches/Splash/prefix-cache` | Where `--persistent-cache` keeps its files; needs `--persistent-cache`. |
 | `--served-model-name` | None | Additional model name the API accepts; repeatable. See [API model aliases](#api-model-aliases). |
 | `--announce-served-name` | Off | Report the first `--served-model-name` in responses; needs `--served-model-name`. |
+| `--steer-layers` | All | `FIRST-LAST`: apply the GLP vector at these of its layers only, inclusive; the file is still read and checked whole. See [GLP steering](#glp-steering). |
+| `--steer-alias` | None | `NAME=ALPHA`: another model name the API accepts, whose requests take that GLP strength unless they set `steer`, `0` for the model without its vector; repeatable. See [GLP steering](#glp-steering). |
 | `--sampling-default` | None (the served family's published `temperature`, `top_p` and `top_k`; the neutral value for the rest) | Value of a sampling field that a request leaves out; repeatable, e.g. `temperature=0.6`. See [sampling](api.md#sampling). |
 | `--reasoning-effort` | `SPLASH_REASONING_EFFORT` or each request's own | Effort of every Chat, Responses and Messages request, whatever the request asks; `none` (or `off`) turns thinking off. See [default reasoning effort](#default-reasoning-effort). |
 | `--default-reasoning-effort` | `SPLASH_DEFAULT_REASONING_EFFORT` or the template's | Effort of Chat and Responses requests that set none. See [default reasoning effort](#default-reasoning-effort). The desktop app's Thinking menu offers the efforts the installed model's own chat template tells apart, with its default named, as its installation recorded them (`reasoning` in its `model.json`, what `/v1/models` reports). |
@@ -259,6 +261,8 @@ paths for `--model-dir`, `--draft-model`, `--mmproj`, `--lora` and
 | `--activations` | `auto`; Inkling-2 and Qwen4-35B-A3B: `bf16` | On M5 and later Macs, whose GPUs multiply int8 at twice their bf16 rate, `auto` rounds activations to int8 where that is faster and leaves the others bf16: prefill chunks of more than 64 rows through a target's MLX 4-, 5- and 8-bit weights in groups of 64 and its Q8_0 weights (a GGUF's attention and GDN projections), a resident MoE model's MLX 4- and 5-bit experts too in chunks of six or more routes an expert (192 rows on Qwen3.6-35B-A3B), rounded per row and 64 inputs, about a quarter less time to the first token on Qwen3.8-27B MLX 4-bit; a Ternary-Bonsai (rotated PQ2_0) model's decode, its vocabulary heads included, in every projection plan of 16 rows or more whatever its lanes, 13-16% less time a cycle on a 20-core M5 Pro; and attention over the INT8 KV cache where a split reads 8 pages or more, 4-7% sooner first tokens at 32K-64K (see [KV cache precision](#kv-cache-precision)). An image encode keeps every activation bf16 under either value, an Inkling 2 Q8_0 projector's too ([Vision](models.md#vision)). `bf16` is a precision opt-out for evaluations and bf16 parity: every activation stays bf16, and a [persistent cache](#persistent-cache) keeps what it computes apart from what an `auto` run computed, so neither restores the other's. What `auto` costs, as next-token KL against bf16: about 2.2e-3 for Qwen3.8-27B MLX 4-bit's prefill on the GPU alone, 2.8e-4 for Bonsai's decode, and with INT8 queries 1.37x the KL the INT8 KV cache alone gives Qwen3.8-27B. The Neural Engine split, which multiplies its part in int8 whatever this option, has its own switch, `--disable-ane`. Each start prints one line once its warmup has planned every class of chunk and step, `Runtime precision on GPU family N with C cores: …`, that names how the target's 16-bit projections loaded (`--weights`: `q8, 16-bit projections as Q8_0` or `published, as their files store them`), the KV format, the cached states' storage and the activations it runs at: under `auto`, the int8 paths this model's plans took on that GPU (prefill chunks of more than 64 rows, rotated PQ2_0 projections in decode and in prefill chunks of up to 32 rows) and whether its attention scores INT8 queries over long histories, none of them on a Mac before M5; and whether a Neural Engine split serves, which multiplies its share in int8; `/status` reports `--cached-states` and `--activations` as `identity.cache.cached_states` and `activations`, beside the KV format. See [kernel selection](internals.md#kernel-selection). Inkling-2's default is `bf16`, since `auto` takes only about 3 to 8% off its prompts, and Qwen4-35B-A3B's, since its GGUFs' int8 paths take nothing off its prompts (4K and 32K prefill within 2%) while moving its next tokens most of any precision option (median KL 7.7e-3 against bf16); `--activations auto` gives either `auto`. |
 | `--loop-adapter` | none | A looped Qwen4 adapter's folder, `loop_adapter_mlx.json` and `loop_adapter_mlx.safetensors` as [Looped-Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B) ships them (its `mlx/default_t2` or `mlx/default_t3`), local or as `OWNER/REPO:FOLDER`, fetched at start: the target runs the loop the manifest names, its middle layers two or three times a token. Qwen4-35B-A3B alone; see [loop adapters](models.md#loop-adapters). |
 | `--verify-rows` | `auto` | The rows decode cycles verify: `auto` gives each cycle the step of the most expected accepted tokens per cost, by the costs the Mac measured at a start and what its cycles show a long history adds to them (on a target whose experts stream, the rows whose chance of a token is worth their time by its cycles' cost line, within a step of the expert store's 32 rows), which is faster but makes greedy and seeded outputs vary from run to run; `all` verifies every row of a draft's block a lane, whatever output it has left, so those outputs repeat when a request runs alone with the same cached prefixes and memory to spare, though a repeat the prefix cache serves can differ from its first run (to compare cold runs, give each request a fresh `cache_salt`); on a target whose experts stream, its steps of five lanes or more pass the expert store's 32 rows and load their experts in two rounds. See [drafts](models.md#drafts) and [sampling](api.md#sampling). |
+| `--steer-path` | `WEIGHTLESS_STEER_PATH` or none | A GLP control vector (GGUF, `glp.mode=project`) applied at the layers it names at the post-layer residual stream (or an hc fold site with its companion attention writer), `h <- h - sum_j alpha_{L,j}(h . d_j)d_j`. A file this build cannot apply is refused at start, never approximated. See [GLP steering](#glp-steering). |
+| `--steer-alpha` | `WEIGHTLESS_STEER_ALPHA` or the file's `glp.alpha_default` | Projection strength, over the file's `glp.alpha_default` (per-direction and per-layer scales still multiply it). See [GLP steering](#glp-steering). |
 | `--allow-idle-sleep` | Off | Let the Mac sleep automatically while requests run; by default it stays awake until they finish (the display may still sleep). |
 
 Sizes (`--max-memory`, `--max-cache-disk`, `--max-cache-disk-writes`,
@@ -275,6 +279,115 @@ and `--max-cache-disk-writes 0`, its default, sets no write budget. Durations
 `m` or `h` suffix, such as `90s`, `30m` or `1.5h`; `--idle-release off` turns
 the timer off, and only `POST /v1/memory/release` then frees the weights and
 the cache.
+
+### GLP steering
+
+`--steer-path FILE` (or `WEIGHTLESS_STEER_PATH`) attaches a **GLP control
+vector**: a few hundred KB of per-layer directions that change a model's
+behaviour at inference time without touching its weights. The file is a GGUF
+v3 container whose `glp.*` metadata says which operation the data is for, and
+Splash applies the projective operation:
+
+```
+h <- h - sum_j alpha_{L,j} (h . d_{L,j}) d_{L,j}
+```
+
+with `alpha_{L,j} = glp.alpha_default * glp.dir_scales[j] * glp.layer_scales[L]`
+(default scales 1) and `direction.N` applying at layer `N`, no offset. For a
+rank-k file, `direction.N` is direction 0 and `direction.N.j` (j >= 1) are the
+rest of the layer's orthonormal basis; a rank-1 file is the k=1 case. `alpha`
+is `glp.alpha_default`, overridden by `--steer-alpha` (or
+`WEIGHTLESS_STEER_ALPHA`); the override replaces `alpha_default` only and the
+per-direction and per-layer scales still multiply it. The strength is never
+folded into the data: projection is quadratic in the direction's norm, so a
+baked-in strength would not mean what a caller expects. The operation travels
+with the data because an additive consumer loading a projective direction
+applies cleanly and is silently wrong.
+
+Splash implements `glp.mode project` at `glp.spec_version` 1, 2 and 3:
+
+- `1` and `2`, at `glp.hook_point residual_stream_post_layer`: the projection
+  applies at every named layer's post-layer residual stream. `direction.1`
+  applies at layer 1, and `direction.0`, when present, at layer 0's output.
+  On a hyper-connected target (Qwen4), the post-layer residual stream is the
+  concatenated stream-major row of `hyperConnections * hiddenSize` values, so
+  `direction.N` holds that width. Rank > 1 and `glp.dir_scales` /
+  `glp.layer_scales` require version 2.
+- `3`, at `glp.hook_point hc_fold_pre_engram` (hyper-connection targets only):
+  `direction.N` applies at the fold consuming layer `N`'s FFN write — the
+  next layer's fold, or the final fold after the decoder loop for the last
+  layer. The projection is computed on the mean over the stream copies and
+  subtracted from every copy, and the companion attention output writer
+  (`o_proj` / `wo_b`; the GDN mixer's output writer on Qwen4's hybrid layers)
+  is armed with the same directions and alpha. A target that cannot arm both
+  halves refuses the file rather than approximating with the fold alone.
+  Version-2 rank-k and scaling keys keep their meaning under version 3.
+  `direction.0` is invalid at a fold site.
+
+Qwen3.8-Flash-Next and Qwen4-35B-A3B have hyper-connection streams and accept
+both `residual_stream_post_layer` (directions over the concatenated post-layer
+stream, `hyperConnections * hiddenSize` wide) and `hc_fold_pre_engram`
+(spec_version 3; `hiddenSize`-wide directions over the mean of the streams,
+with the companion writer). Qwen3.8-27B, Qwen3.6-35B-A3B and Flint accept
+only `residual_stream_post_layer`; they refuse `hc_fold_pre_engram`.
+Inkling-2-Mini's residual is a block residual stack rather than multi-copy
+streams, so it cannot arm the fold and companion writer and refuses every GLP
+file. Version 4 is not implemented.
+
+The reader is fail-closed and refuses anything else at start with an error
+naming the rule and the value:
+
+- no `glp.mode` (a legacy llama.cpp additive control vector), `glp.mode add`,
+  or any mode other than `project`;
+- a missing `glp.spec_version`, a version other than 1, 2 or 3, or a key that
+  conflicts with it: `glp.rank > 1`, `glp.dir_scales` or `glp.layer_scales`
+  under version 1, or `hc_fold_pre_engram` under version 2 or 1;
+- a `glp.hook_point` this build does not apply, including the
+  `*_pre_residual` writer sites and unknown values;
+- a non-contiguous basis, a rank that disagrees with the `direction.N.j`
+  tensors, `direction.N.j` with `j >= rank`, `direction.N.0`, a `direction.0`
+  at a fold site, or a layer past the model's layer count;
+- rank > 1 without `glp.orthonormal=true`, a non-orthonormal basis, a
+  direction that is not unit norm (the reader verifies instead of
+  renormalizing), a non-finite value, a tensor that is not F32 or not 1-D, a
+  width other than the site's direction width (the model's hidden size, or
+  the residual stream's width for `residual_stream_post_layer`), an unexpected
+  tensor, or a malformed `glp.dir_scales` / `glp.layer_scales`;
+- a present `glp.content_sha256` that is malformed or does not match the
+  SHA-256 of the exact direction tensor bytes in canonical layer, direction
+  order, or a target whose site cannot be applied.
+
+A project file is never merged with another control vector: two projections
+do not compose into a projection along the sum of their directions, so name
+one file.
+
+`--steer-layers FIRST-LAST` applies the vector at those of its layers only:
+the file is still read and checked whole (its layer list and
+`glp.content_sha256` as published), and its other layers are left out, so a
+window is chosen without cutting a copy of the file. A range past the model,
+or one the file steers no layer of, is refused at start.
+
+Each request sets its own strength (`steer`, [API](api.md#request-fields)):
+the vector's own by default, `false` or `0` for the model without it, a number
+for that strength in place of `glp.alpha_default` (per-direction and per-layer
+scales still multiply it). `--steer-alias NAME=ALPHA` names a strength as a
+model, so a client that picks models by name can ask for either:
+
+```sh
+splash serve --model mlx-community/Qwen4-35B-A3B-oQ4e-mtp --steer-path glp.gguf --steer-alias plain=0
+```
+
+Requests of different strengths share a batch. A layer the vector steers runs
+the same path for every request of the start, steered or not, and once any
+row of a step is steered every row takes its own share of the strength
+through the same kernel (0 leaves a row as it is), so a request's rows do not
+depend on the strengths of the requests beside it. With a vector loaded every
+request's cache keys carry its strength and a digest of what the start
+applies (layers, directions, scales, alpha), so a start never reuses KV that
+another vector, window or strength computed. The format and its reader contract are specified in
+[GLP.md](https://github.com/msuiche/weightless/blob/main/docs/spec/GLP.md),
+and the producer is the [weightless](https://github.com/msuiche/weightless)
+repository.
 
 ### Network and authentication
 

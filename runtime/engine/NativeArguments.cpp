@@ -2,6 +2,7 @@
 
 #include <charconv>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <optional>
 #include <string>
@@ -50,6 +51,13 @@ uint32_t parseMaxImagePatches(std::string_view value) {
     throw UsageError("--max-image-patches requires a positive multiple of 4 "
                      "up to " + std::to_string(ops::kMaximumImagePatches));
   return result;
+}
+
+// A whole number, zero included, every character a digit.
+bool parseUnsigned(std::string_view value, uint64_t &result) {
+  const char *end = value.data() + value.size();
+  auto parsed = std::from_chars(value.data(), end, result);
+  return !value.empty() && parsed.ec == std::errc() && parsed.ptr == end;
 }
 
 bool parseFinite(std::string_view value, double &result) {
@@ -223,10 +231,41 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       relaunchContext = value;
     } else if (option == "--loop-adapter") {
       loopAdapter = std::filesystem::absolute(std::filesystem::path(value));
+    } else if (option == "--steer-path") {
+      if (value.empty()) throw UsageError("--steer-path requires a file");
+      if (!result.steerPath.empty())
+        throw UsageError("--steer-path names one control vector: a project file is never merged with another");
+      result.steerPath = std::filesystem::absolute(std::filesystem::path(value));
+    } else if (option == "--steer-alpha") {
+      double alpha = 0.0;
+      if (!parseFinite(value, alpha) || std::abs(alpha) > std::numeric_limits<float>::max())
+        throw UsageError("--steer-alpha requires a finite number");
+      result.steerAlpha = static_cast<float>(alpha);
+    } else if (option == "--steer-layers") {
+      const std::string text(value);
+      const size_t dash = text.find('-');
+      uint64_t first = 0, last = 0;
+      if (dash == std::string::npos || !parseUnsigned(std::string_view(text).substr(0, dash), first) ||
+          !parseUnsigned(std::string_view(text).substr(dash + 1), last) || first > last ||
+          last > std::numeric_limits<uint32_t>::max())
+        throw UsageError("--steer-layers requires FIRST-LAST, two layers with FIRST <= LAST");
+      result.steerLayers = std::pair<uint32_t, uint32_t>{static_cast<uint32_t>(first), static_cast<uint32_t>(last)};
     } else {
       throw UsageError("unexpected argument " + std::string(option));
     }
   }
+  // The GLP vector's environment, which the server's options read too: a flag
+  // outranks it, and an absent flag leaves it to the environment.
+  if (result.steerPath.empty())
+    if (const char *path = std::getenv("WEIGHTLESS_STEER_PATH"); path && *path)
+      result.steerPath = std::filesystem::absolute(std::filesystem::path(path));
+  if (!result.steerAlpha)
+    if (const char *text = std::getenv("WEIGHTLESS_STEER_ALPHA"); text && *text) {
+      double alpha = 0.0;
+      if (!parseFinite(text, alpha) || std::abs(alpha) > std::numeric_limits<float>::max())
+        throw UsageError("WEIGHTLESS_STEER_ALPHA requires a finite number");
+      result.steerAlpha = static_cast<float>(alpha);
+    }
   if (result.persistentCache && !result.maxCacheDisk.automatic && !result.maxCacheDisk.bytes)
     throw UsageError("--persistent-cache requires an SSD cache, which MAX_CACHE_DISK_BYTES 0 turns off");
   if (result.maxCacheDiskWritesBytes && !result.maxCacheDisk.automatic && !result.maxCacheDisk.bytes)

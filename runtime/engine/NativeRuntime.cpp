@@ -1,10 +1,13 @@
 #include "engine/NativeRuntime.hpp"
+
 #include "AwakeClock.hpp"
 #include "StderrLine.hpp"
 #include "metal/MetalBackend.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
+#include <cmath>
 #include <limits>
 #include <stdexcept>
 #include <type_traits>
@@ -244,6 +247,28 @@ bool NativeRuntime::handleRequest(protocol::RequestFrame &request) {
     engineRequest.flags = request.flags & kRequestFlagBits;
     engineRequest.thinkingBudget = request.thinkingBudget;
     engineRequest.cacheSalt = request.cacheSalt;
+    // A request's GLP strength: NaN takes the start's vector's own, a request
+    // with another strength asks for a vector the start must have loaded. With
+    // a vector loaded every request's KV comes from the steered layers' path
+    // (QwenTarget::steerScales), and a steered request's from its strength
+    // too, so both salt its cache keys, as cache_salt does: a persistent cache
+    // never hands one start's KV to a start of another kind.
+    const float steer = request.steerAlpha ? *request.steerAlpha : config_.steerAlpha.value_or(0.0F);
+    if (!std::isfinite(steer)) throw std::invalid_argument("steer must be a finite strength");
+    if (steer != 0.0F && !config_.steerAlpha)
+      throw std::invalid_argument("steer: this server loaded no GLP vector (--steer-path)");
+    engineRequest.steerAlpha = steer;
+    if (config_.steerAlpha) {
+      const auto mix64 = [](uint64_t x) {
+        x += 0x9E3779B97F4A7C15ULL;
+        x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+        return x ^ (x >> 31);
+      };
+      const uint64_t bits = std::bit_cast<uint32_t>(steer == 0.0F ? 0.0F : steer);  // -0 is 0
+      engineRequest.cacheSalt.lo ^= mix64(bits ^ mix64(config_.steerIdentity ^ 0x474C505354454552ULL));
+      engineRequest.cacheSalt.hi ^= mix64(bits ^ mix64(config_.steerIdentity ^ 0x73746565722D676CULL));
+    }
     engineRequest.returnProgress =
         request.flags & protocol::kReturnProgressFlag;
     engineRequest.deadlineMilliseconds =

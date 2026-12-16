@@ -4,6 +4,7 @@
 #include "DFlashDraft.hpp"
 #include "ExpertChunkLayout.hpp"
 #include "GgufImage.hpp"
+#include "GlpVector.hpp"
 #include "ModelDescriptor.hpp"
 #include "Qwen3_6Moe.hpp"
 #include "Qwen3_8.hpp"
@@ -154,6 +155,10 @@ struct RuntimeContext final {
   // Whether its context may reach sharded selection, as its start's plan
   // holds it (QwenTargetGeometry::shardedSelection).
   bool shardedSelection = true;
+  // The GLP control vector the start applies at its hook_point's site
+  // (--steer-path), or null. A target that cannot arm the file's hook site
+  // refuses it (QwenTarget::setSteering).
+  const GlpVector *steering = nullptr;
 };
 
 // What the step costs a start's decode warmups measure follow

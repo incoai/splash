@@ -186,7 +186,19 @@ struct RuntimeResourcesConfig {
   // their files store them (model::gguf::float16Planes), which the sizing,
   // the planned geometry and the load all take, and so the weights' manifest
   // and the persistent cache's namespace.
-  model::gguf::Float16Weights weights = model::gguf::Float16Weights::Published;
+  model::gguf::Float16Weights weights = model::gguf::Float16Weights::Published;  // --activations: whether the plans may round activations to int8
+  // where an int8-activation path takes them, or keep every activation bf16
+  // (ops::Int8Activations), for the life of the engine (ops::ExecutionPlans).
+  // --steer-path: a GLP control vector (model/GlpVector.hpp) applied at its
+  // hook site (the post-layer residual stream, or an hc fold with its writer);
+  // empty for none. A target that cannot arm the site refuses it at start
+  // rather than apply it at another site.
+  std::filesystem::path steerPath;
+  // --steer-alpha: the projection strength, over the file's glp.alpha_default.
+  std::optional<float> steerAlpha;
+  // --steer-layers: the vector's layers the start applies, inclusive; empty
+  // for all of them.
+  std::optional<std::pair<uint32_t, uint32_t>> steerLayers;
   // The prefill FFN's Neural Engine split (startAneFfn): off with
   // --disable-ane, and a benchmark round runs the split of the first so that
   // rounds repeat one another.
@@ -367,6 +379,10 @@ public:
   [[nodiscard]] EngineSpillConfig spillConfig() const noexcept;
   // What the SSD cache holds and did of spilled KV (Cache::spillSnapshot), for
   // /status, none for a target that keeps its KV in memory; engine thread.
+  // --steer-path's vector's alpha, empty without one.
+  [[nodiscard]] std::optional<float> steeringAlpha() const;
+  // A digest of the vector the start applies (GlpVector::identity), 0 without one.
+  [[nodiscard]] uint64_t steeringIdentity() const;
   [[nodiscard]] std::optional<KvSpillSnapshot> kvSpillSnapshot() const;
   // The readers of spilled KV, which only a target whose KV spills has: the
   // hot block cache and the history stream.
@@ -443,6 +459,9 @@ private:
   bool spillAlways_ = false;
   // --verify-rows, which modelContext() passes on.
   model::VerifyRows verifyRows_ = model::VerifyRows::Auto;
+  // --steer-path's vector, read and validated against the model as it loaded;
+  // modelContext() passes it on.
+  std::shared_ptr<const model::GlpVector> steering_;
   // Ends a probation once it has lasted, unless the process stops first.
   std::thread probation_;
   std::mutex probationMutex_;

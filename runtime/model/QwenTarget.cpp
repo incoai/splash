@@ -10,6 +10,7 @@
 #include "ops/Normalization.hpp"
 #include "ops/PageStorage.hpp"
 #include "ops/RowCopy.hpp"
+#include "ops/Steering.hpp"
 
 #include <algorithm>
 #include <optional>
@@ -113,6 +114,156 @@ void QwenTarget::prepareVerifyLane(uint32_t, uint64_t, const QwenTargetRequest &
 void QwenTarget::startVerifyReads() {}
 
 std::vector<uint32_t> QwenTarget::verifyTableRows(const ops::LaneRows &) const { return {}; }
+
+const char *glpHookName(GlpHookPoint hook) {
+  switch (hook) {
+  case GlpHookPoint::ResidualStreamPostLayer:
+    return "residual_stream_post_layer";
+  case GlpHookPoint::HcFoldPreEngram:
+    return "hc_fold_pre_engram";
+  }
+  return "unknown";
+}
+
+void QwenTarget::setSteering(const GlpVector &) {
+  throw std::invalid_argument(
+      "GLP steering: this target has neither a post-layer residual stream nor a multi-copy "
+      "hyper-connection fold with an attention output writer; the file is refused rather than applied at "
+      "another site");
+}
+
+void QwenTarget::installSteering(const GlpVector &vector, GlpHookPoint requiredHook) {
+  if (vector.hookPoint != requiredHook)
+    throw std::invalid_argument(std::string("GLP hook_point ") + glpHookName(vector.hookPoint) +
+                                " is not applied by this target, which applies " + glpHookName(requiredHook));
+  const uint32_t width = requiredHook == GlpHookPoint::ResidualStreamPostLayer
+                             ? geometry_.streamWidth()
+                             : geometry_.hiddenSize;
+  if (vector.hidden != width || vector.layers != geometry_.layers)
+    throw std::invalid_argument("GLP vector does not match the target's hidden size and layers");
+  if (!vector.rank) throw std::invalid_argument("GLP vector has rank 0");
+  Steering steering;
+  steering.rank = vector.rank;
+  steering.alpha = vector.alpha;
+  steering.width = width;
+  steering.hookPoint = requiredHook;
+  steering.steered.assign(geometry_.layers, false);
+  steering.alphas.assign(uint64_t{geometry_.layers} * vector.rank, 0.0F);
+  const uint64_t values = uint64_t{geometry_.layers} * vector.rank * width;
+  steering.directions = backend_.allocateBuffer(values * sizeof(float), metal::BufferStorage::Shared,
+                                                "glp/directions");
+  auto *destination = static_cast<float *>(steering.directions.contents());
+  if (!destination) throw std::logic_error("GLP directions buffer is not shared");
+  std::fill(destination, destination + values, 0.0F);
+  for (uint32_t layer = 0; layer < geometry_.layers; ++layer) {
+    const std::vector<float> &source = vector.directions[layer];
+    if (source.empty()) continue;
+    if (source.size() != uint64_t{vector.rank} * width)
+      throw std::invalid_argument("GLP vector directions do not match its rank and hidden size");
+    std::copy(source.begin(), source.end(), destination + uint64_t{layer} * vector.rank * width);
+    steering.steered[layer] = true;
+    for (uint32_t index = 0; index < vector.rank; ++index)
+      steering.alphas[uint64_t{layer} * vector.rank + index] = vector.alphaFor(layer, index);
+  }
+  steering_ = std::move(steering);
+}
+
+bool QwenTarget::steers(uint32_t layer) const noexcept {
+  return steering_ && layer < steering_->steered.size() && steering_->steered[layer];
+}
+
+bool QwenTarget::steersPostLayer(uint32_t layer) const noexcept {
+  return steers(layer) && steering_->hookPoint == GlpHookPoint::ResidualStreamPostLayer;
+}
+
+bool QwenTarget::steersFold(uint32_t layer) const noexcept {
+  return steers(layer) && steering_->hookPoint == GlpHookPoint::HcFoldPreEngram;
+}
+
+metal::MetalBuffer QwenTarget::steeringDirection(uint32_t layer, uint32_t index) const {
+  if (!steering_ || layer >= steering_->steered.size() || index >= steering_->rank)
+    throw std::out_of_range("GLP steering direction");
+  const uint64_t element = (uint64_t{layer} * steering_->rank + index) * steering_->width;
+  return backend_.view(steering_->directions, element * sizeof(float),
+                       uint64_t{steering_->width} * sizeof(float));
+}
+
+float QwenTarget::steeringAlpha(uint32_t layer, uint32_t index) const {
+  if (!steering_ || layer >= steering_->steered.size() || index >= steering_->rank)
+    throw std::out_of_range("GLP steering alpha");
+  return steering_->alphas[uint64_t{layer} * steering_->rank + index];
+}
+
+QwenTarget::StepSteer QwenTarget::steerScales(PrefillStep &step) const {
+  StepSteer result;
+  if (!steering_ || step.sequences.empty()) return result;
+  const float base = steering_->alpha;
+  const auto share = [base](const QwenTargetPrefillSequence &sequence) {
+    return base == 0.0F ? 0.0F : sequence.request.steerAlpha / base;
+  };
+  // No row steered: the step runs as it would without a vector's projection.
+  // Any row steered: every row takes its share through the same kernel, so a
+  // row's bits never depend on its neighbours' strengths.
+  if (std::all_of(step.sequences.begin(), step.sequences.end(),
+                  [&](const QwenTargetPrefillSequence &sequence) { return share(sequence) == 0.0F; }))
+    return result;
+  if (!step.steerRowScales) {
+    const uint64_t bytes = uint64_t{std::max<uint32_t>(step.rows, 1)} * sizeof(float);
+    metal::MetalBuffer scales = backend_.allocateBuffer(bytes, metal::BufferStorage::Shared, "glp/row-scales");
+    if (step.decode) {
+      // A decode step's lanes own rows the device lays out (laneRows): each
+      // lane's share goes to its rows there.
+      std::vector<float> lanes(step.sequences.size(), 0.0F);
+      for (const QwenTargetPrefillSequence &sequence : step.sequences)
+        if (sequence.lane < lanes.size()) lanes[sequence.lane] = share(sequence);
+      metal::MetalBuffer laneScales =
+          backend_.allocateBuffer(lanes.size() * sizeof(float), metal::BufferStorage::Shared, "glp/lane-scales");
+      std::copy(lanes.begin(), lanes.end(), static_cast<float *>(laneScales.contents()));
+      ops::Steering::addLaneScales(step.graph, step.buffers.laneRows, std::move(laneScales), scales,
+                                   static_cast<uint32_t>(lanes.size()), step.rows);
+    } else {
+      auto *values = static_cast<float *>(scales.contents());
+      std::fill(values, values + std::max<uint32_t>(step.rows, 1), 0.0F);
+      for (const QwenTargetPrefillSequence &sequence : step.sequences)
+        std::fill(values + sequence.rowBegin, values + sequence.rowBegin + sequence.rows, share(sequence));
+    }
+    step.steerRowScales = std::move(scales);
+  }
+  result.rowScales = step.steerRowScales;
+  return result;
+}
+
+void QwenTarget::addSteerRows(PrefillStep &step, uint32_t layer, metal::MetalBuffer rows) const {
+  if (!steersPostLayer(layer)) return;
+  const StepSteer steer = steerScales(step);
+  if (!steer.rowScales) return;
+  for (uint32_t index = 0; index < steering_->rank; ++index)
+    ops::Steering::addProject(step.graph, rows, steeringDirection(layer, index),
+                              steeringAlpha(layer, index), step.rows,
+                              steering_->width, steer.rowScales);
+}
+
+void QwenTarget::addSteerFold(PrefillStep &step, uint32_t layer, metal::MetalBuffer streams) const {
+  if (!steersFold(layer)) return;
+  if (geometry_.hyperConnections < 2)
+    throw std::logic_error("GLP hc fold needs multiple hyper-connection stream copies");
+  const StepSteer steer = steerScales(step);
+  if (!steer.rowScales) return;
+  for (uint32_t index = 0; index < steering_->rank; ++index)
+    ops::Steering::addProjectFold(step.graph, streams, steeringDirection(layer, index),
+                                  steeringAlpha(layer, index), step.rows,
+                                  geometry_.hyperConnections, geometry_.hiddenSize, steer.rowScales);
+}
+
+void QwenTarget::addSteerWriter(PrefillStep &step, uint32_t layer, metal::MetalBuffer rows) const {
+  if (!steersFold(layer)) return;
+  const StepSteer steer = steerScales(step);
+  if (!steer.rowScales) return;
+  for (uint32_t index = 0; index < steering_->rank; ++index)
+    ops::Steering::addProjectBf16(step.graph, rows, steeringDirection(layer, index),
+                                  steeringAlpha(layer, index), step.rows,
+                                  steering_->width, steer.rowScales);
+}
 
 void QwenTarget::addVerifyInput(metal::CommandGraph &, const QwenVerifyInput &) const {}
 
@@ -576,6 +727,20 @@ private:
     addReadRows(step, b.hidden[index & 1], b.hidden[(index & 1) ^ 1]);
     // The draft reads its layers' output rows.
     addDraftCapture(step, index, b.hidden[(index & 1) ^ 1]);
+  }
+  // The layer's output rows are the other hidden buffer (addPrefillLayer,
+  // addPrefillExperts), which a GLP projection steers in place. The draft's
+  // capture of those rows (addDraftCapture) ran before this, so the draft
+  // reads the unsteered stream.
+  void addSteer(PrefillStep &step, uint32_t index) const {
+    addSteerRows(step, index, step.buffers.hidden[(index & 1) ^ 1]);
+  }
+  // A GLP vector's directions, [layers][rank][hidden] fp32, zero for a layer
+  // the file does not steer, which the layer loop applies after its experts.
+  // Only the post-layer residual stream is applied here; an hc fold site is
+  // refused rather than approximated.
+  void setSteering(const GlpVector &vector) override {
+    installSteering(vector, GlpHookPoint::ResidualStreamPostLayer);
   }
   // A decode step's head reads every row's final norm.
   [[nodiscard]] metal::MetalBuffer addPrefillEnd(PrefillStep &step) const {

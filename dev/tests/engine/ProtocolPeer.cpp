@@ -1,5 +1,6 @@
 #include "ProtocolPeer.hpp"
 
+#include <limits>
 #include <algorithm>
 #include <bit>
 #include <stdexcept>
@@ -108,6 +109,7 @@ FrameType write(Writer &out, const RequestFrame &request) {
   out.u32(thinking.alsoEnds);
   out.u32(request.headTokens);
   out.u32(static_cast<uint32_t>(thinking.start.size()));
+  out.f32(request.steerAlpha.value_or(std::numeric_limits<float>::quiet_NaN()));
   out.words(request.promptTokens);
   for (const ImageSpan &span : request.imageSpans) {
     out.u32(span.offset);

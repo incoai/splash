@@ -1,5 +1,6 @@
 #pragma once
 
+#include "GlpVector.hpp"
 #include "Model.hpp"
 #include "QwenHybridLayout.hpp"
 #include "RopeScaling.hpp"
@@ -262,6 +263,9 @@ struct QwenTargetStateCapture final {
 struct QwenTargetRequest final {
   std::span<const uint32_t> tokens;
   std::function<std::array<uint32_t, 3>(uint64_t)> rotary;
+  // The GLP strength for its rows, 0 for none (the start's vector's own
+  // alpha unless the request named another).
+  float steerAlpha = 0.0F;
 };
 
 // A run of a prompt chunk's rows, from chunk row `begin`, whose embedding
@@ -627,6 +631,13 @@ public:
   // table.
   [[nodiscard]] virtual std::vector<uint32_t> verifyTableRows(const ops::LaneRows &rows) const;
 
+  // Applies `vector` (GLP project mode, model/GlpVector.hpp): the post-layer
+  // residual stream on a target that has one, or an hc fold site and its
+  // companion writer on a target that can arm both. A target that cannot
+  // apply the file's hook, rank and directions refuses it rather than
+  // approximating at another site.
+  virtual void setSteering(const GlpVector &vector);
+
 protected:
   QwenTarget(const QwenTargetWeightsBase &weights, const QwenTargetGeometry &geometry, metal::MetalBackend &backend,
              const ops::ExecutionPlans &operators);
@@ -672,6 +683,9 @@ protected:
     [[nodiscard]] std::span<const kv::ChunkedPrefillParams> attentionSequences() const noexcept {
       return std::span(chunks).first(sequences.size());
     }
+    // Each row's share of the GLP strength when the step's sequences differ
+    // (steerScales), made once a step.
+    std::optional<metal::MetalBuffer> steerRowScales{};
   };
 
   // Where a mixer's output projection writes: `rows`, adding the projection
@@ -742,6 +756,10 @@ protected:
       for (size_t at = 0; at < steps.size(); ++at) {
         if (streams && at) ops::MoE::addResident(steps[at].graph, steps[at].ffn, *ffn, *steps[at].moe);
         layers.addPrefillExperts(steps[at], index);
+        // The layer's residual stream is complete only after its routed work
+        // (addPrefillExperts), so a post-layer residual GLP projection applies
+        // here. A family that applies at an hc fold does so at the fold.
+        layers.addSteer(steps[at], index);
       }
     }
     std::vector<metal::MetalBuffer> outputs;
@@ -864,6 +882,58 @@ protected:
                                           uint32_t width) const {
     return backend_.view(buffer, uint64_t{begin} * width * sizeof(T), uint64_t{count} * width * sizeof(T));
   }
+
+  // The GLP vector a target applies (setSteering): every layer's rank-k
+  // orthonormal directions in one fp32 [layers][rank][width] buffer, zero
+  // for a layer the file does not steer, and each layer, direction's
+  // effective alpha (alpha_default * dir_scales[j] * layer_scales[layer]).
+  // `width` is the file's direction width: geometry_.hiddenSize for
+  // hc_fold_pre_engram, and geometry_.streamWidth() for a hyper-connected
+  // target's residual_stream_post_layer (hiddenSize otherwise).
+  struct Steering final {
+    metal::MetalBuffer directions;
+    std::vector<bool> steered;
+    std::vector<float> alphas;
+    // The vector's own alpha, which a request's strength is a share of.
+    float alpha = 1.0F;
+    uint32_t rank = 1;
+    uint32_t width = 0;
+    GlpHookPoint hookPoint = GlpHookPoint::ResidualStreamPostLayer;
+  };
+  // Fills steering_ from `vector`, requiring its hook_point to be
+  // `requiredHook` and its geometry to match this target. Shared code's
+  // projection helpers below apply only a semantic hook the target supports;
+  // a target that cannot arm a hook's full site refuses before calling this.
+  void installSteering(const GlpVector &vector, GlpHookPoint requiredHook);
+  [[nodiscard]] bool steers(uint32_t layer) const noexcept;
+  // The step's GLP strengths as shares of the vector's alpha, each row's in
+  // `rowScales` (a prompt's sequences' rows as the host lays them out, a
+  // decode step's lanes' as the device does); none when no row is steered. A
+  // layer the vector steers keeps its path for every request either way
+  // (defersCombine), and every steered row runs the same kernel, so a
+  // request's rows never depend on what else its step holds.
+  struct StepSteer final {
+    std::optional<metal::MetalBuffer> rowScales;
+  };
+  [[nodiscard]] StepSteer steerScales(PrefillStep &step) const;
+  [[nodiscard]] bool steersPostLayer(uint32_t layer) const noexcept;
+  [[nodiscard]] bool steersFold(uint32_t layer) const noexcept;
+  [[nodiscard]] metal::MetalBuffer steeringDirection(uint32_t layer, uint32_t index) const;
+  [[nodiscard]] float steeringAlpha(uint32_t layer, uint32_t index) const;
+  // Projects layer `layer`'s fp32 residual `rows` off every direction of the
+  // layer, when a residual_stream_post_layer vector steers it. A layer the
+  // file does not steer is untouched.
+  void addSteerRows(PrefillStep &step, uint32_t layer, metal::MetalBuffer rows) const;
+  // Applies the layer's stack at a hyper-connection fold: the projection of
+  // the streams' mean, subtracted from every copy of `streams`
+  // ([rows][streams][hidden] fp32), when an hc_fold_pre_engram vector steers
+  // it.
+  void addSteerFold(PrefillStep &step, uint32_t layer, metal::MetalBuffer streams) const;
+  // Arms the layer's bf16 block writer (attention o_proj / wo_b, or a GDN
+  // mixer's output) with the layer's stack before it deposits into streams,
+  // when an hc_fold_pre_engram vector steers it.
+  void addSteerWriter(PrefillStep &step, uint32_t layer, metal::MetalBuffer rows) const;
+  std::optional<Steering> steering_;
 
   const QwenTargetWeightsBase &weightsBase_;
   QwenTargetGeometry geometry_;

@@ -404,6 +404,22 @@ def parse_max_image_pixels(value):
     return pixels
 
 
+def parse_steer_alias(value):
+    """NAME=ALPHA: a model name whose requests take that GLP strength unless
+    they name one (0: unsteered)."""
+    name, sep, alpha = value.partition("=")
+    if not sep:
+        raise argparse.ArgumentTypeError("--steer-alias takes NAME=ALPHA")
+    name = parse_served_model_name(name)
+    try:
+        strength = float(alpha)
+    except ValueError:
+        raise argparse.ArgumentTypeError("--steer-alias: ALPHA must be a number") from None
+    if not math.isfinite(strength):
+        raise argparse.ArgumentTypeError("--steer-alias: ALPHA must be finite")
+    return name, strength
+
+
 def parse_served_model_name(value):
     if (
         not isinstance(value, str)
@@ -507,6 +523,32 @@ def parse_thinking_token_budget(value):
     if tokens < 0:
         raise argparse.ArgumentTypeError("must be a nonnegative integer")
     return tokens
+
+
+def parse_steer_path(value):
+    """--steer-path: a GLP file's path, ~ expanded."""
+    if not value.strip():
+        raise argparse.ArgumentTypeError("must name a file")
+    return Path(value).expanduser()
+
+
+def parse_steer_layers(value):
+    """--steer-layers FIRST-LAST: the GLP vector's layers the start applies."""
+    first, sep, last = value.partition("-")
+    if not sep or not first.isdigit() or not last.isdigit() or int(first) > int(last):
+        raise argparse.ArgumentTypeError("must be FIRST-LAST, two layers with FIRST <= LAST")
+    return int(first), int(last)
+
+
+def parse_steer_alpha(value):
+    """--steer-alpha: a finite projection strength."""
+    try:
+        alpha = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a finite number") from None
+    if not math.isfinite(alpha):
+        raise argparse.ArgumentTypeError("must be a finite number")
+    return alpha
 
 
 # The help's option groups, in the order `splash serve --help` lists them:
@@ -892,6 +934,20 @@ SERVE_OPTIONS = (
         ),
     ),
     ServeOption(
+        "--steer-alias",
+        "api",
+        dict(
+            action="append",
+            default=[],
+            type=parse_steer_alias,
+            metavar="NAME=ALPHA",
+            help="a model name (repeatable) whose requests take that GLP "
+            "strength unless they set steer (0: unsteered; needs --steer-path "
+            "for a nonzero one)",
+        ),
+        text=lambda alias: f"{alias[0]}={alias[1]!r}",
+    ),
+    ServeOption(
         "--announce-served-name",
         "api",
         dict(
@@ -1159,6 +1215,51 @@ SERVE_OPTIONS = (
             "every other model)",
         ),
         engine=EngineArgument("--activations"),
+    ),
+    ServeOption(
+        "--steer-path",
+        "requests",
+        dict(
+            type=parse_steer_path,
+            default=None,
+            metavar="FILE",
+            help="GLP control vector (GGUF, glp.mode=project, spec_version "
+            "1, 2 or 3) applied at the layers it names: the post-layer "
+            "residual stream (v1/v2), or an hc fold with its companion "
+            "writer (v3), h <- h - sum_j alpha (h . d_j) d_j; a file this "
+            "build cannot apply is refused at start, never approximated "
+            "(default: none; WEIGHTLESS_STEER_PATH)",
+        ),
+        environment="WEIGHTLESS_STEER_PATH",
+        engine=EngineArgument("--steer-path"),
+    ),
+    ServeOption(
+        "--steer-alpha",
+        "requests",
+        dict(
+            type=parse_steer_alpha,
+            default=None,
+            metavar="ALPHA",
+            help="projection strength, over the file's glp.alpha_default "
+            "(replaces alpha_default only; dir_scales and layer_scales still "
+            "multiply it) (default: the file's; WEIGHTLESS_STEER_ALPHA)",
+        ),
+        environment="WEIGHTLESS_STEER_ALPHA",
+        engine=EngineArgument("--steer-alpha"),
+    ),
+    ServeOption(
+        "--steer-layers",
+        "requests",
+        dict(
+            type=parse_steer_layers,
+            default=None,
+            metavar="FIRST-LAST",
+            help="apply the GLP vector at these of its layers only, inclusive; "
+            "the file is still read and checked whole (default: every layer "
+            "the file steers)",
+        ),
+        text=lambda layers: f"{layers[0]}-{layers[1]}",
+        engine=EngineArgument("--steer-layers", text=lambda layers: f"{layers[0]}-{layers[1]}"),
     ),
     ServeOption(
         "--loop-adapter",

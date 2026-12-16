@@ -36,6 +36,7 @@
 #include "../../../runtime/ops/PagedAttention.hpp"
 #include "../../../runtime/ops/RoPE.hpp"
 #include "../../../runtime/ops/Sampling.hpp"
+#include "../../../runtime/ops/Steering.hpp"
 #include "LinearInputReference.hpp"
 #include "TestBuffers.hpp"
 #include "metal/abi/BlockIndexer.h"
@@ -2552,6 +2553,107 @@ void streamMeanTest(MetalBackend &backend) {
   check(ok, "stream mean: each row's streams' mean, bf16, in its slot of wider rows");
 }
 
+// The GLP projections (ops::Steering): the hc fold operator computes the mean
+// over stream copies and subtracts sum_j alpha_j (mean . d_j) d_j from every
+// copy, and the companion writer projects bf16 rows in fp32. Two orthonormal
+// directions exercise rank-k as the target applies it (one dispatch a
+// direction).
+void steerTest(MetalBackend &backend) {
+  const uint32_t rows = 3, hidden = 256, streams = 4, width = hidden * streams;
+  std::mt19937 rng(29);
+  // Two orthonormal unit directions with non-axis values, so both the
+  // threadgroup reduction and every stream copy take part.
+  std::vector<float> d0(hidden), d1(hidden);
+  double s0 = 0.0, s1 = 0.0, d01 = 0.0;
+  for (uint32_t c = 0; c < hidden; ++c) {
+    d0[c] = float(int(c % 7) - 3) + 0.125F;
+    d1[c] = float(int((c * 5) % 11) - 5);
+    s0 += double{d0[c]} * d0[c];
+    d01 += double{d0[c]} * d1[c];
+  }
+  for (uint32_t c = 0; c < hidden; ++c) d0[c] = static_cast<float>(double{d0[c]} / std::sqrt(s0));
+  for (uint32_t c = 0; c < hidden; ++c)
+    d1[c] = static_cast<float>(double{d1[c]} - (d01 / std::sqrt(s0)) * double{d0[c]});
+  for (uint32_t c = 0; c < hidden; ++c) s1 += double{d1[c]} * d1[c];
+  for (uint32_t c = 0; c < hidden; ++c) d1[c] = static_cast<float>(double{d1[c]} / std::sqrt(s1));
+
+  const auto initial = randoms(rng, rows * width, 1.5f);
+  MetalBuffer streamBuffer = upload(backend, initial);
+  const MetalBuffer direction0 = upload(backend, d0), direction1 = upload(backend, d1);
+  constexpr float kAlpha0 = 1.5F, kAlpha1 = 0.5F;
+  CommandGraph graph;
+  ops::Steering::addProjectFold(graph, streamBuffer, direction0, kAlpha0, rows, streams, hidden);
+  ops::Steering::addProjectFold(graph, streamBuffer, direction1, kAlpha1, rows, streams, hidden);
+  run(backend, graph);
+  const auto got = download<float>(streamBuffer, initial.size());
+  std::vector<float> want = initial;
+  const std::array<std::pair<const std::vector<float> *, float>, 2> stack{{{&d0, kAlpha0}, {&d1, kAlpha1}}};
+  for (const auto &[direction, alpha] : stack)
+    for (uint32_t r = 0; r < rows; ++r) {
+      double dot = 0.0;
+      for (uint32_t c = 0; c < hidden; ++c) {
+        double mean = 0.0;
+        for (uint32_t s = 0; s < streams; ++s) mean += want[r * width + s * hidden + c];
+        dot += (mean / streams) * double{(*direction)[c]};
+      }
+      const double coefficient = double{alpha} * dot;
+      for (uint32_t s = 0; s < streams; ++s)
+        for (uint32_t c = 0; c < hidden; ++c)
+          want[r * width + s * hidden + c] -= static_cast<float>(coefficient * double{(*direction)[c]});
+    }
+  bool foldOk = true;
+  for (size_t i = 0; i < want.size(); ++i)
+    foldOk &= std::fabs(got[i] - want[i]) <= 1e-4f * (1.0f + std::fabs(want[i]));
+  check(foldOk, "steer fold: rank-2 projection of the stream mean, subtracted from every copy");
+
+  // The post-layer residual projection reads and writes the full stream-major
+  // row (rows x streams * hidden fp32) as one width, as Qwen4's residual GLP
+  // site applies it.
+  const auto residualInitial = randoms(rng, rows * width, 1.5f);
+  MetalBuffer residual = upload(backend, residualInitial);
+  std::vector<float> dFull(width);
+  for (uint32_t c = 0; c < width; ++c) dFull[c] = float(int((c * 3) % 17) - 8) + 0.0625F;
+  double fullSquares = 0.0;
+  for (const float value : dFull) fullSquares += double{value} * value;
+  for (float &value : dFull) value = static_cast<float>(double{value} / std::sqrt(fullSquares));
+  const MetalBuffer fullDirection = upload(backend, dFull);
+  CommandGraph residualGraph;
+  ops::Steering::addProject(residualGraph, residual, fullDirection, 0.75F, rows, width);
+  run(backend, residualGraph);
+  const auto gotResidual = download<float>(residual, residualInitial.size());
+  bool residualOk = true;
+  for (uint32_t r = 0; r < rows; ++r) {
+    double dot = 0.0;
+    for (uint32_t c = 0; c < width; ++c) dot += double{residualInitial[r * width + c]} * double{dFull[c]};
+    const double coefficient = 0.75 * dot;
+    for (uint32_t c = 0; c < width; ++c) {
+      const double want = double{residualInitial[r * width + c]} - coefficient * double{dFull[c]};
+      residualOk &= std::fabs(gotResidual[r * width + c] - want) <= 1e-4 * (1.0 + std::fabs(want));
+    }
+  }
+  check(residualOk, "steer residual: fp32 projection across the full stream-major row");
+
+  // The companion writer reads bf16, projects in fp32 and writes bf16.
+  const auto writerInitial = bf16s(randoms(rng, rows * hidden, 1.5f));
+  MetalBuffer writer = upload(backend, writerInitial);
+  CommandGraph writerGraph;
+  ops::Steering::addProjectBf16(writerGraph, writer, direction0, 2.0F, rows, hidden);
+  run(backend, writerGraph);
+  const auto gotWriter = download<uint16_t>(writer, writerInitial.size());
+  bool writerOk = true;
+  for (uint32_t r = 0; r < rows; ++r) {
+    double dot = 0.0;
+    for (uint32_t c = 0; c < hidden; ++c)
+      dot += double{f32(writerInitial[r * hidden + c])} * double{d0[c]};
+    const double coefficient = 2.0 * dot;
+    for (uint32_t c = 0; c < hidden; ++c) {
+      const double wantValue = double{f32(writerInitial[r * hidden + c])} - coefficient * double{d0[c]};
+      writerOk &= closeBf16(f32(gotWriter[r * hidden + c]), wantValue, 2e-2);
+    }
+  }
+  check(writerOk, "steer writer: bf16 attention output projected off the rank-1 direction");
+}
+
 // The PLE hash on the GPU against the same hash on the CPU, as
 // model/Qwen4Steps.cpp's qwen4PleRows computes it, of three lanes of
 // splash::ops::kNarrowLaneRows rows each.
@@ -2969,6 +3071,7 @@ int main(int argc, const char *argv[]) {
         qsaSelectRefusesNarrowScratch(backend);
         qsaShardedRankTest(backend);
         streamMeanTest(backend);
+        steerTest(backend);
         pleHashTest(backend);
         pleHashPackedLanes(backend);
         pleHashTreeRows(backend);

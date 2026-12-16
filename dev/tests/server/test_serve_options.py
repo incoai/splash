@@ -165,6 +165,28 @@ OPTIONS = {
     "--activations": values(
         "--activations", {"auto": "auto", "bf16": "bf16"}, ("", "on", "off", "BF16")
     ),
+    "--steer-path": values(
+        "--steer-path",
+        {
+            "/srv/glp.gguf": Path("/srv/glp.gguf"),
+            "~/glp.gguf": Path.home() / "glp.gguf",
+        },
+        ("", " "),
+    ),
+    "--steer-alpha": values(
+        "--steer-alpha", {"0": 0.0, "2.5": 2.5, "-1": -1.0}, ("nan", "inf", "many")
+    ),
+    "--steer-layers": values(
+        "--steer-layers",
+        {"10-20": (10, 20), "0-0": (0, 0)},
+        ("", "10", "20-10", "a-b", "-1-3", "10-"),
+    ),
+    "--steer-alias": values(
+        "--steer-alias",
+        {"plain=0": ("plain", 0.0), "half=0.5": ("half", 0.5)},
+        ("plain", "=1", "plain=x", "plain=nan", "has space=1"),
+        repeatable=True,
+    ),
     "--verify-rows": values(
         "--verify-rows",
         {"auto": "auto", "all": "all"},

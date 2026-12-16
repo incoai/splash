@@ -215,6 +215,7 @@ class SamplingTests(HarnessTestCase):
             "seed": 7,
             "priority": "background",
             "cache_salt": "salt",
+            "steer": 0.5,
         }
         self.assertEqual(set(fields), set(request_fields.CHAT_GENERATION_FIELDS))
         # A value of each field that Chat refuses.
@@ -230,6 +231,7 @@ class SamplingTests(HarnessTestCase):
                 "priority must be foreground, normal, or background",
             ),
             "cache_salt": ("", "cache_salt must be a non-empty string"),
+            "steer": ("on", "steer must be true, false or a finite number"),
             "presence_penalty": (3, "presence_penalty must be a number in [-2, 2]"),
             "frequency_penalty": (-3, "frequency_penalty must be a number in [-2, 2]"),
             "repetition_penalty": (0, "repetition_penalty must be a positive number"),
@@ -256,6 +258,7 @@ class SamplingTests(HarnessTestCase):
                         request_fields.cache_salt({"cache_salt": "salt"}),
                     ),
                 )
+                self.assertEqual(frame.steer_alpha, 0.5)
                 for name, (value, message) in refused.items():
                     with self.subTest(field=name):
                         runtime.requests.clear()

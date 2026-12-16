@@ -246,7 +246,9 @@ bootstrapConfig(const engine::NativeArguments &arguments) {
   config.resources.verifyRows = arguments.verifyRows;
   config.resources.lanes = arguments.lanes;
   config.resources.int8Activations = arguments.int8Activations;
-  config.resources.weights = arguments.weights;
+  config.resources.weights = arguments.weights;  config.resources.steerPath = arguments.steerPath;
+  config.resources.steerAlpha = arguments.steerAlpha;
+  config.resources.steerLayers = arguments.steerLayers;
   config.nativeLoop.engine.maxContext = arguments.maxContext;
   config.nativeLoop.engine.decodeShare = arguments.decodeShare;
   config.nativeLoop.gpuSharePercent = arguments.gpuSharePercent;

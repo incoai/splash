@@ -1073,6 +1073,32 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   };
   load(false);
 
+  // The GLP control vector, if the start names one: read and validated against
+  // the model as it loaded, before any request runs. A target that cannot arm
+  // the file's hook site refuses it when the runtime is made
+  // (QwenTarget::setSteering).
+  std::shared_ptr<const model::GlpVector> steering;
+  if (!config.steerPath.empty()) {
+    try {
+      const auto [hidden, streamWidth, layers] = std::visit(
+          [](const auto &layout) { return std::array<uint32_t, 3>{layout.hiddenSize, layout.streamWidth(), layout.layers}; },
+          loaded.descriptor.target);
+      model::GlpVector vector = model::GlpVector::load(config.steerPath, hidden, layers, config.steerAlpha, streamWidth);
+      const size_t fileLayers = vector.steeredLayers().size();
+      if (config.steerLayers) vector = vector.withLayers(config.steerLayers->first, config.steerLayers->second);
+      steering = std::make_shared<const model::GlpVector>(std::move(vector));
+      logLine("GLP vector ", config.steerPath.string(), ": ", steering->steeredLayers().size(), " layers",
+              config.steerLayers ? " (" + std::to_string(config.steerLayers->first) + "-" +
+                                       std::to_string(config.steerLayers->second) + " of the file's " +
+                                       std::to_string(fileLayers) + ")"
+                                 : std::string(),
+              ", alpha ", steering->alpha, ".");
+    } catch (const std::exception &error) {
+      throw RuntimeResourcesError(RuntimeResourceStage::Configuration,
+                                  std::string("--steer-path: ") + error.what());
+    }
+  }
+
   // The engine's memory plan, with `stagingBytes` set aside for the disk
   // tier's state staging and `aneFfnBytes` for the prefill FFN's Neural Engine
   // split, each part as it loaded, whole or through its store, and the spill
@@ -1427,6 +1453,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         std::move(kvTier), std::move(disk.space), std::move(kvPool), std::move(cache),
         std::move(aneFfn), config.kvFormat, config.buildId, config.cancelled, std::move(blockCache),
         std::move(historyStream), config.kvSpillAlways, config.verifyRows));
+    result->steering_ = std::move(steering);
     result->adoptPersistentCache();
     return result;
   } catch (const RuntimeResourcesError &) {
@@ -1588,7 +1615,8 @@ model::RuntimeContext RuntimeResources::modelContext() {
           historyStream_.get(), verifyRows_, [key](uint32_t lanes) { return ane::recall(key + std::to_string(lanes)); },
           [key](uint32_t lanes, std::string_view line) { ane::remember(key + std::to_string(lanes), line); },
           [key](uint32_t lanes) { ane::forget(key + std::to_string(lanes)); },
-          memoryPlan_.breakdown().maximumBatchWidth, memoryPlan_.model().footprint.runtime.shardedSelection};
+          memoryPlan_.breakdown().maximumBatchWidth, memoryPlan_.model().footprint.runtime.shardedSelection,
+          steering_.get()};
 }
 
 EngineSpillConfig RuntimeResources::spillConfig() const noexcept {
@@ -1597,6 +1625,12 @@ EngineSpillConfig RuntimeResources::spillConfig() const noexcept {
           .always = spillAlways_,
           .denseTokens = spill.densePages * kv::kPageTokens,
           .geometry = memoryPlan_.spillGeometry()};
+}
+
+uint64_t RuntimeResources::steeringIdentity() const { return steering_ ? steering_->identity() : 0; }
+
+std::optional<float> RuntimeResources::steeringAlpha() const {
+  return steering_ ? std::optional<float>(steering_->alpha) : std::nullopt;
 }
 
 std::optional<KvSpillSnapshot> RuntimeResources::kvSpillSnapshot() const {
