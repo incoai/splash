@@ -63,6 +63,10 @@ struct KvBlockCache::Impl {
     uint32_t place = 0;
     uint32_t slot = 0;
     uint32_t lanes = 0;
+    // The source copy's id, taken from the miss's key at claim time: the
+    // span sort and grouping read it per comparison instead of asking the
+    // copy (a virtual call and a shared_ptr dereference each time).
+    uint64_t copyId = 0;
   };
   // One read of a page's blocks a resolve misses in its layer, the reads
   // [first, end) of its blocks, in place order: from the first block's
@@ -273,17 +277,17 @@ void KvBlockCache::Impl::resolve(uint32_t layer, const Resolve &resolve, KvReadS
     }
     const uint32_t slot = slots.claim(miss.key, load, false);
     readOf[slot] = static_cast<uint32_t>(reads.size());
-    reads.push_back({miss.source, miss.place, slot, 1u << miss.lane});
+    reads.push_back({miss.source, miss.place, slot, 1u << miss.lane, miss.key >> kPlaceBits});
     *miss.location = slot;
   }
   stats.misses += reads.size();
   stats.ghostHits += slots.ghostHits() - ghostHits;
   if (!reads.empty()) {
     // A page's blocks, in place order, are one span.
-    std::ranges::sort(reads, {}, [](const Read &read) { return std::pair(read.source->copy->id(), read.place); });
+    std::ranges::sort(reads, {}, [](const Read &read) { return std::pair(read.copyId, read.place); });
     spans.clear();
     for (uint32_t index = 0; index < reads.size(); ++index)
-      if (!index || reads[index].source->copy->id() != reads[index - 1].source->copy->id())
+      if (!index || reads[index].copyId != reads[index - 1].copyId)
         spans.push_back({index, index + 1});
       else
         spans.back().end = index + 1;
