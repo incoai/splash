@@ -107,7 +107,11 @@ def main(argv=None) -> int:
     parser.add_argument("--min-top1", type=float, help="least top-1 agreement")
     parser.add_argument("--max-mean-kl", type=float, help="largest mean KL")
     parser.add_argument("--max-p99-kl", type=float, help="largest p99 KL")
-    parser.add_argument("--json", type=Path, help="also write the summary here")
+    parser.add_argument(
+        "--json",
+        type=Path,
+        help="also write the summary here, with null for non-finite metrics",
+    )
     args = parser.parse_args(argv)
     summary = compare(args.reference, args.candidate)
     failures = [
@@ -125,9 +129,12 @@ def main(argv=None) -> int:
         )
         if bound is not None and not passes(summary[key], bound)
     ]
-    summary["failures"] = failures
     if args.json:
-        args.json.write_text(json.dumps(summary, indent=2) + "\n")
+        report = {
+            key: value if np.isfinite(value) else None for key, value in summary.items()
+        }
+        report["failures"] = failures
+        args.json.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
     print(
         f"{summary['records']} prefixes: top-1 agreement {summary['top1_agreement']:.4f}, "
         f"KL mean {summary['kl_mean']:.3e} median {summary['kl_median']:.3e} "
