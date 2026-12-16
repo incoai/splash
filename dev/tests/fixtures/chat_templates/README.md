@@ -13,6 +13,14 @@ not templates distributed with the runtime.
 - `qwen38_gguf.jinja`: embedded `tokenizer.chat_template` of
   `Qwen3.8-27B-UD-Q4_K_M.gguf` in `unsloth/Qwen3.8-27B-GGUF`,
   file SHA-256 `322e194ff79741c7baa497c240f677f54b201b0efab44ca8e50f122b39123482`.
+- `qwen4.jinja`: [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/c06f0c19d9411aba77f8d5948f69ae825c7161cb/tokenizer-compat/chat_template.jinja)'s
+  `tokenizer-compat/chat_template.jinja`, revision `c06f0c19d9411aba77f8d5948f69ae825c7161cb`,
+  which [mlx-community/Qwen4-35B-A3B-4bit](https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit/blob/8f55c0174eea7d6ee46ccaefdc1b59b219800209/chat_template.jinja)
+  (revision `8f55c0174eea7d6ee46ccaefdc1b59b219800209`) holds with CRLF line ends.
+- `qwen4_gguf.jinja`: embedded `tokenizer.chat_template` of
+  `UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf` in `unsloth/Qwen4-35B-A3B-GGUF`
+  (revision `a1d33fca9a3f7cab8a959f600ff3afb9a02d3aa3`), file SHA-256
+  `e726deb276e49404c7f4c9f9b095755f658504fc7a2debd81c23f50be45f7d76`.
 - `flint.jinja`: [RecursiveSI/flint](https://huggingface.co/RecursiveSI/flint/blob/2a247be0c0aec895ccb0ac7ca92229ec6df37288/chat_template.jinja),
   revision `2a247be0c0aec895ccb0ac7ca92229ec6df37288`, which the
   `tokenizer.chat_template` of `flint-UD-Q4_K_XL.gguf` in `unsloth/flint-GGUF`

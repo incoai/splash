@@ -115,10 +115,16 @@ class ToolPolicy:
         them. The grammars are built together, so one budget bounds them."""
         budget = [MAX_FRAMED_SCHEMA_BYTES]
         return {
-            name: tool_argument_schema(_strict_schema(_json_type_names(schema)), budget)
+            name: tool_argument_schema(_strict_tool_schema(schema), budget)
             for name, schema in self.schemas.items()
             if name in self.strict
         }
+
+
+def offers_calls(policy):
+    """Whether output under `policy`, a request's (None without tools), may
+    call a tool: tools are offered under a choice other than none."""
+    return policy is not None and bool(policy.schemas)
 
 
 class ParameterTypes:
@@ -128,8 +134,10 @@ class ParameterTypes:
     any other; None where its schema constrains no type, as for a tool that
     was not offered. A strict tool's are those its grammar generates; any
     other's are read against its schema as framed within the non-strict
-    tools' budget, and one whose schema cannot be read or framed declares
-    none."""
+    tools' budget. A tool whose schema cannot be read or framed declares
+    none, as does one whose local references chain deeper than the
+    interpreter's stack can follow, which _check_depth does not see: a call
+    is read after its request was prepared, where nothing can be refused."""
 
     def __init__(self, policy):
         self._policy = policy
@@ -146,29 +154,29 @@ class ParameterTypes:
 
     def _read(self, name):
         policy = self._policy
-        if name in policy.strict:
-            shape = policy.argument_schemas[name]
+        try:
+            if name in policy.strict:
+                shape = policy.argument_schemas[name]
 
-            def read(value):
-                # A framed value is a schema of its own.
-                return schema_types(value, value)
+                def read(value):
+                    # A framed value is a schema of its own.
+                    return schema_types(value, value)
 
-        else:
-            schema = _json_type_names(policy.schemas.get(name))
-            if schema is None:
-                return {}, None
-            try:
+            else:
+                schema = _json_type_names(policy.schemas.get(name))
+                if schema is None:
+                    return {}, None
                 shape = _argument_shape(schema, self._budget)
-            except APIError:
-                return {}, None
-            read = _type_reader(schema)
-        return (
-            {
-                parameter: read(value)
-                for parameter, value in shape["properties"].items()
-            },
-            read(shape["additionalProperties"]),
-        )
+                read = _type_reader(schema)
+            return (
+                {
+                    parameter: read(value)
+                    for parameter, value in shape["properties"].items()
+                },
+                read(shape["additionalProperties"]),
+            )
+        except (APIError, RecursionError):
+            return {}, None
 
 
 def _check_depth(schema, invalid):
@@ -512,6 +520,45 @@ def _extended(node):
     return bool(unions and keys - unions - {"type"})
 
 
+def _applied(root):
+    """The schemas of `root` that apply to its instances: those subschemas()
+    visits outside its definitions ($defs, definitions), and the definitions
+    a local reference among them reaches by its pointer. A definition nothing
+    refers to applies to nothing; a reference by anchor is read as reaching
+    them all, and definitions below the root as applied."""
+    definitions = {
+        _pointer((key, name)): definition
+        for key in ("$defs", "definitions")
+        if isinstance(root, dict) and isinstance(root.get(key), dict)
+        for name, definition in root[key].items()
+    }
+    if definitions:
+        root = {
+            key: value
+            for key, value in root.items()
+            if key not in ("$defs", "definitions")
+        }
+    pending = [root]
+    while pending:
+        for node in subschemas(pending.pop()):
+            if not isinstance(node, dict):
+                continue
+            yield node
+            ref = node.get("$ref")
+            if not isinstance(ref, str) or not definitions:
+                continue
+            ref = "#" + unquote(ref[1:])
+            if ref.startswith("#/"):
+                # A pointer reaches at most one top-level definition, even
+                # when it continues into that definition's children.
+                pointer = "/".join(ref.split("/", 3)[:3])
+                if pointer in definitions:
+                    pending.append(definitions.pop(pointer))
+            else:
+                pending.extend(definitions.values())
+                definitions.clear()
+
+
 def _strict_schema(schema):
     """The schema a strict tool's arguments are generated to, as XGrammar's
     strict mode generates them: an object that does not
@@ -521,11 +568,21 @@ def _strict_schema(schema):
 
     A schema that other schemas of the same instance extend, as an allOf
     does, may declare only some of its properties, and closing it would
-    refuse the others; a schema composed that way is left as declared."""
-    if any(_extended(node) for node in subschemas(schema) if isinstance(node, dict)):
-        return schema
-    output = copy.deepcopy(schema)
-    for node in subschemas(output):
+    refuse the others. Leave those schemas as declared. Where composition
+    occurs only below the root, the root itself still closes unless it
+    could be reused by reference in another context."""
+    if any(_extended(node) for node in _applied(schema)):
+        if _extended(schema) or any(
+            node.keys() & {"$ref", "$dynamicRef", "$recursiveRef"}
+            for node in _applied(schema)
+        ):
+            return schema
+        output = schema.copy()
+        nodes = (output,)
+    else:
+        output = copy.deepcopy(schema)
+        nodes = subschemas(output)
+    for node in nodes:
         if not isinstance(node, dict):
             continue
         keys = set(node)
@@ -545,6 +602,55 @@ def _strict_schema(schema):
             elif not keys & {"items", "unevaluatedItems"}:
                 node["items"] = False
     return output
+
+
+def _parameter_target(root):
+    """Follow only pure root references. A sibling assertion can change
+    which arguments the target accepts."""
+    node = root
+    seen = set()
+    while isinstance(node, dict) and (
+        node.keys() - SCHEMA_ANNOTATIONS - SCHEMA_IDENTIFIERS == {"$ref"}
+    ):
+        if id(node) in seen:
+            return None
+        seen.add(id(node))
+        node = _referenced(node, root)
+    return node
+
+
+def _strict_tool_schema(schema):
+    """Close a strict tool's parameters as an argument object, including
+    empty parameters that do not declare an object type."""
+    schema = _json_type_names(schema)
+    target = _parameter_target(schema)
+    if target is True or (
+        isinstance(target, dict)
+        and not target.keys() - SCHEMA_ANNOTATIONS - SCHEMA_IDENTIFIERS
+    ):
+        return {"type": "object", "additionalProperties": False}
+    strict = _strict_schema(schema)
+    # Like direct properties, properties behind a pure reference describe
+    # an object. Add its type at the call site, leaving other uses alone.
+    if (
+        target is not schema
+        and isinstance(target, dict)
+        and "properties" in target
+        and "type" not in target
+        and not _extended(target)
+    ):
+        return {**strict, "type": "object"}
+    return strict
+
+
+def _object_root(schema):
+    """`schema` with its root an object where it names no type, as framing
+    reads a tool's parameters (_argument_shape): a call's arguments are an
+    object, and a JSON value of an untyped root is any value. A root `$ref`
+    keeps its target's type."""
+    if isinstance(schema, dict) and not schema.keys() & {"type", "$ref"}:
+        return {**schema, "type": "object"}
+    return schema
 
 
 def _lookup_tool_reference(ref, root):
@@ -1303,11 +1409,13 @@ def normalize_response_format(value):
     other is best effort, as OpenAI's strict false: the grammar enforces what
     it can, and the answer is checked against that alone
     (BestEffortValidator)."""
-    if value in (None, {"type": "text"}):
+    if value is None:
         return None, None
     if not isinstance(value, dict):
         raise APIError(400, "response_format must be an object")
     kind = value.get("type")
+    if kind == "text":
+        return None, None
     if kind == "json_object":
         schema = {"type": "object"}
     elif kind == "json_schema":
@@ -1483,15 +1591,22 @@ def tool_grammar(policy, thinking, response_schema=None, *, chat_format):
     if syntax.arguments == "json":
         strict_arguments = {
             name: _json_arguments(
-                _strict_schema(_json_type_names(policy.schemas[name]))
+                _object_root(_strict_tool_schema(policy.schemas[name]))
             )
             for name in policy.strict
         }
     else:
-        strict_arguments = {
-            name: _argument_grammar(policy.argument_schemas[name], syntax)
-            for name in policy.strict
-        }
+        try:
+            strict_arguments = {
+                name: _argument_grammar(policy.argument_schemas[name], syntax)
+                for name in policy.strict
+            }
+        except RecursionError:
+            # Local references chained deeper than the interpreter's stack
+            # can follow, which _check_depth does not see.
+            raise APIError(
+                400, "tool parameter schemas chain references too deep to read"
+            ) from None
     side_grammars = []
     if len(strict_arguments) < len(policy.schemas):
         side_grammars.append(

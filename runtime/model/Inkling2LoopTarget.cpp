@@ -79,6 +79,13 @@ Inkling2LoopTarget::Inkling2LoopTarget(const Inkling2LoopWeights &weights, const
 
 QwenTargetScratchBytes Inkling2LoopTarget::allocatedScratchBytes() const noexcept { return steps_.allocatedBytes(); }
 
+void Inkling2LoopTarget::setSteering(const GlpVector &) {
+  throw std::invalid_argument(
+      "GLP steering: Inkling-2-Mini's residual is a block residual stack, not multi-copy hyper-connection "
+      "streams; it cannot arm hc_fold_pre_engram's fold and companion attention writer, so the file is refused "
+      "rather than approximated");
+}
+
 std::vector<metal::MetalBuffer> Inkling2LoopTarget::addPrefill(metal::CommandGraph &graph,
                                                                std::span<const QwenTargetPrefillChunk> chunks,
                                                                const kv::PageStorage &kv, SpilledKvReads &spilled,

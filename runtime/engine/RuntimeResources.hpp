@@ -155,6 +155,10 @@ struct RuntimeResourcesConfig {
   // it to the memory plan (planStreamedMemory). Ignored, with a warning, for
   // a target without one, and a size that holds the whole table loads it.
   StreamedSetting pleMemory;
+  // --ple-file-cache on|auto, the default: a streamed table reads its rows
+  // through the file cache as the host allows (model::tableFileCacheOf,
+  // model::SparseRowStoreOptions::fileCache); off, uncached.
+  model::TableFileCache pleFileCache = model::TableFileCache::Auto;
   // --expert-memory: a MoE target's routed experts stream from their files
   // through a store of exactly a size (its slots, staging and tables), all
   // of it its floor, so it neither grows nor gives memory back; or load with
@@ -185,10 +189,10 @@ struct RuntimeResourcesConfig {
   model::gguf::Float16Weights weights = model::gguf::Float16Weights::Published;  // --activations: whether the plans may round activations to int8
   // where an int8-activation path takes them, or keep every activation bf16
   // (ops::Int8Activations), for the life of the engine (ops::ExecutionPlans).
-  // --steer-path: a GLP control vector (model/GlpVector.hpp) applied at every
-  // layer's post-layer residual stream, h <- h - alpha (h . d) d; empty for
-  // none. A target whose residual is hyper-connection streams refuses it at
-  // start rather than apply it at another site.
+  // --steer-path: a GLP control vector (model/GlpVector.hpp) applied at its
+  // hook site (the post-layer residual stream, or an hc fold with its writer);
+  // empty for none. A target that cannot arm the site refuses it at start
+  // rather than apply it at another site.
   std::filesystem::path steerPath;
   // --steer-alpha: the projection strength, over the file's glp.alpha_default.
   std::optional<float> steerAlpha;  // The prefill FFN's Neural Engine split (startAneFfn): off with

@@ -59,6 +59,9 @@ struct NativeArguments final {
   // --cached-states exact: cached states keep stateFormat, not codes.
   bool exactCachedStates = false;
   double decodeShare = EngineConfig{}.decodeShare;
+  // --gpu-share PERCENT: the share of the time the engine keeps the GPU at
+  // work from Ready on (NativeLoopConfig::gpuSharePercent).
+  uint32_t gpuSharePercent = 100;
   uint32_t maxImagePatches = ops::kMaximumImagePatches;
   // --idle-release SECONDS|off, infinite for off.
   double idleReleaseSeconds = RuntimeResourcesConfig{}.idleReleaseSeconds;
@@ -81,6 +84,8 @@ struct NativeArguments final {
   // (RuntimeResourcesConfig::pleMemory, expertMemory).
   StreamedSetting pleMemory;
   StreamedSetting expertMemory;
+  // --ple-file-cache on|off|auto (RuntimeResourcesConfig::pleFileCache).
+  model::TableFileCache pleFileCache = model::TableFileCache::Auto;
   // --sparse-kv-memory BYTES|auto: the target of a block-sparse target's hot
   // block cache; none, auto, its floor (RuntimeResourcesConfig::sparseKvMemory).
   std::optional<uint64_t> sparseKvMemory;
@@ -100,9 +105,9 @@ struct NativeArguments final {
   std::optional<ops::Int8Activations> int8Activations;
   // --weights original|auto: whether the target's 16-bit projections load as
   // Q8_0 or as their files store them (RuntimeResourcesConfig::weights).
-  model::gguf::Float16Weights weights = model::gguf::Float16Weights::Published;  // --steer-path FILE: a GLP control vector applied at every layer's
-  // post-layer residual stream (model/GlpVector.hpp), or WEIGHTLESS_STEER_PATH
-  // when the flag is absent; empty for none.
+  model::gguf::Float16Weights weights = model::gguf::Float16Weights::Published;  // --steer-path FILE: a GLP control vector applied at its hook site
+  // (model/GlpVector.hpp), or WEIGHTLESS_STEER_PATH when the flag is absent;
+  // empty for none.
   std::filesystem::path steerPath;
   // --steer-alpha ALPHA: the projection strength, over the file's
   // glp.alpha_default, or WEIGHTLESS_STEER_ALPHA when the flag is absent.

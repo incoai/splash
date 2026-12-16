@@ -1,0 +1,33 @@
+{
+  "format": "mlx_serve_looped_qwen4_exp_v1",
+  "source_ckpt": "ckpt_best.safetensors",
+  "source_schema": "looped_qwen4_exp_v1",
+  "sha256": "524a79685d138a227196895d7d5aa833886bf2ea7042409305940ad2115f220a",
+  "num_passes": 3,
+  "core_start": 12,
+  "core_end": 28,
+  "hc_count": 4,
+  "hidden_size": 2048,
+  "mixer_layers": [
+    15,
+    19,
+    23,
+    27
+  ],
+  "mixer_source": "core_exit",
+  "s_hat_mode": "rms_match",
+  "delta_rms_match": true,
+  "sushi_compat": false,
+  "strip_zero_loras": true,
+  "max_trained_passes": 3,
+  "coda_lora_layers": 0,
+  "gate_lora_rank": 16,
+  "coda_gate_lora_rank": 0,
+  "loop_cd_omega": 0.0,
+  "loop_cd_ref": "first",
+  "loop_cd_rms_mode": "per_stream",
+  "loop_cd_rms_match": true,
+  "has_dflash_bridges": false,
+  "dtype": "bfloat16",
+  "tensor_count": 54
+}

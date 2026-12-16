@@ -152,7 +152,11 @@ class PromptTokenizer:
     tokens, the served context. A cached prompt is its text
     with its marks, which say how it encodes, so a conversation that quotes
     a tag reuses its tokens as any other does: a later turn of a 66K-token
-    one tokenizes in 1.0 ms either way."""
+    one tokenizes in 1.0 ms either way. A prompt reuses and replaces only
+    the cached prompts of its own cache salt (request_fields.cache_salt), as
+    the engine shares cached KV only among requests of one salt: what a
+    request reuses, which /status counts, would otherwise tell it whether
+    another salt's conversation holds the messages it sends."""
 
     MIN_PREFIX_CHARS = 4096
     # A conversation keeps one prompt, its newest, and each branch of it its
@@ -271,9 +275,9 @@ class PromptTokenizer:
             tokens.extend(following.ids)
         return tokens
 
-    def encode(self, text):
+    def encode(self, text, salt=0):
         """The tokens of the rendered prompt `text` (tokens), reusing a
-        cached prompt's."""
+        cached prompt of its request's cache salt `salt`, zero for none."""
         boundary = text.rfind(self.marker)
         if not self.enabled or boundary < 0:
             return self.tokens(text)
@@ -291,9 +295,13 @@ class PromptTokenizer:
             # M5 Max. A shorter cached prompt the prompt extends is taken
             # even where another shares more of its messages: that needs a
             # stale entry beside a longer branch, and costs encode time,
-            # never a token.
+            # never a token. Either looks only at the prompts of its salt.
             key = max(
-                (kept for kept in self.entries if prefix.startswith(kept)),
+                (
+                    kept
+                    for owner, kept in self.entries
+                    if owner == salt and prefix.startswith(kept)
+                ),
                 key=len,
                 default=None,
             )
@@ -301,7 +309,9 @@ class PromptTokenizer:
             shared = None
             reused_chars = 0 if key is None else len(key)
             if key is None:
-                for kept, (_, ends, _) in self.entries.items():
+                for (owner, kept), (_, ends, _) in self.entries.items():
+                    if owner != salt:
+                        continue
                     count = start = 0
                     for end in ends:
                         if prefix[start:end] != kept[start:end]:
@@ -313,7 +323,7 @@ class PromptTokenizer:
                 self.misses += 1
                 reused, char_ends, token_ends = array("I"), array("Q"), array("Q")
             else:
-                cached_tokens, char_ends, token_ends = self.entries.get(key)
+                cached_tokens, char_ends, token_ends = self.entries.get((salt, key))
                 char_ends, token_ends = char_ends[:shared], token_ends[:shared]
                 reused = cached_tokens[: token_ends[-1]]
                 self.hits += 1
@@ -349,8 +359,8 @@ class PromptTokenizer:
                     # An extension replaces the prompt it extends, whose
                     # message ends it holds; a branch keeps its own.
                     if key is not None and prefix.startswith(key):
-                        self.entries.pop(key)
-                    self.entries.put(prefix, entry, size)
+                        self.entries.pop((salt, key))
+                    self.entries.put((salt, prefix), entry, size)
         return tokens + self.tokens(text[boundary:])
 
     def split(self, text):

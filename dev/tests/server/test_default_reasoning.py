@@ -8,6 +8,7 @@ from unittest import mock
 
 from dev.tests import server_fixtures as fixtures
 from install import launcher
+from server import frontend as request_frontend
 from server import server as api
 from server.dialects import responses as responses_dialect
 from server.dialects import scoring
@@ -125,6 +126,131 @@ class DefaultReasoningTests(unittest.TestCase):
             self.assertEqual(harness.tokenizer.templates[-1][1], template)
             self.assert_effort(harness, effort or "none")
 
+    def test_template_effort_with_a_server_default(self):
+        templates = Path(__file__).resolve().parents[1] / "fixtures/chat_templates"
+        for family, default, effort, thinks in (
+            ("qwen4", "low", "off", False),
+            ("qwen4", "none", "high", True),
+            ("qwen38", "none", "none", False),
+        ):
+            for name in (family, f"{family}_gguf"):
+                with self.subTest(template=name, default=default, effort=effort):
+                    harness = self.harness(
+                        default,
+                        tokenizer=fixtures.TemplateTokenizer(
+                            (templates / f"{name}.jinja").read_text()
+                        ),
+                    )
+                    body = fixtures.chat_body(
+                        chat_template_kwargs={"reasoning_effort": effort}
+                    )
+                    status, _, payload = harness.request(
+                        "POST", "/apply-template", body
+                    )
+                    self.assertEqual(status, 200, payload)
+                    job = harness.app.prepare(body, deadline=fixtures.FOREVER)
+                    self.assertEqual(job.thinking, thinks)
+        # A request that the template refuses without the default too reads
+        # that refusal, not the default's.
+        harness = self.harness(
+            "low",
+            tokenizer=fixtures.TemplateTokenizer(
+                (templates / "qwen4.jinja").read_text()
+            ),
+        )
+        body = fixtures.chat_body(
+            chat_template_kwargs={"reasoning_effort": "off", "preserve_thinking": "yes"}
+        )
+        status, _, payload = harness.request("POST", "/apply-template", body)
+        self.assertEqual(status, 400, payload)
+        self.assertIn(b"Unexpected preserve_thinking yes", payload)
+
+    def test_an_effort_the_template_rejects_is_served_as_its_alias_said_once(self):
+        # Qwen4's template takes low, high, xhigh and off alone: medium is
+        # served as high and max as xhigh, from any API or a request's
+        # chat_template_kwargs. The log says each once, and /status lists
+        # them.
+        templates = Path(__file__).resolve().parents[1] / "fixtures/chat_templates"
+        harness = self.harness(
+            tokenizer=fixtures.TemplateTokenizer(
+                (templates / "qwen4.jinja").read_text()
+            )
+        )
+        with mock.patch.object(request_frontend, "print_status") as log:
+            for body in (
+                fixtures.chat_body(reasoning_effort="medium"),
+                fixtures.chat_body(reasoning_effort="medium"),
+                fixtures.chat_body(chat_template_kwargs={"reasoning_effort": "max"}),
+            ):
+                harness.app.prepare(body, deadline=fixtures.FOREVER)
+            responses_dialect.prepare(
+                harness.app,
+                fixtures.responses_body(reasoning={"effort": "medium"}),
+                deadline=fixtures.FOREVER,
+                reserve_input=fixtures.reserve_unbounded,
+            )
+        self.assertEqual(harness.tokenizer.templates[-1][1]["reasoning_effort"], "high")
+        self.assertEqual(
+            [call.args for call in log.call_args_list],
+            [
+                (
+                    "Reasoning effort · medium is served as high: "
+                    "the chat template of test-model rejects medium",
+                ),
+                (
+                    "Reasoning effort · max is served as xhigh: "
+                    "the chat template of test-model rejects max",
+                ),
+            ],
+        )
+        _, _, payload = harness.request("GET", "/status")
+        self.assertEqual(
+            json.loads(payload)["reasoning_effort_aliases"],
+            {"medium": "high", "max": "xhigh"},
+        )
+        # The server's own effort, as --default-reasoning-effort sets it for
+        # a request that sends none, is said the same way.
+        harness = self.harness(
+            "medium",
+            tokenizer=fixtures.TemplateTokenizer(
+                (templates / "qwen4.jinja").read_text()
+            ),
+        )
+        with mock.patch.object(request_frontend, "print_status") as log:
+            harness.app.prepare(fixtures.chat_body(), deadline=fixtures.FOREVER)
+        log.assert_called_once_with(
+            "Reasoning effort · medium is served as high: "
+            "the chat template of test-model rejects medium"
+        )
+
+    def test_an_effort_the_template_takes_is_served_as_sent_unsaid(self):
+        # Qwen4's own efforts, none (its off, by enable_thinking alone) and
+        # Qwen3.8's medium render as sent: nothing to log or list.
+        templates = Path(__file__).resolve().parents[1] / "fixtures/chat_templates"
+        for name, efforts in (
+            ("qwen4", ("none", "low", "high", "xhigh")),
+            ("qwen38", ("low", "medium", "xhigh")),
+        ):
+            harness = self.harness(
+                tokenizer=fixtures.TemplateTokenizer(
+                    (templates / f"{name}.jinja").read_text()
+                )
+            )
+            with mock.patch.object(request_frontend, "print_status") as log:
+                for effort in efforts:
+                    with self.subTest(template=name, effort=effort):
+                        harness.app.prepare(
+                            fixtures.chat_body(reasoning_effort=effort),
+                            deadline=fixtures.FOREVER,
+                        )
+                        self.assertEqual(
+                            harness.tokenizer.templates[-1][1].get("reasoning_effort"),
+                            None if effort == "none" else effort,
+                        )
+            log.assert_not_called()
+            _, _, payload = harness.request("GET", "/status")
+            self.assertEqual(json.loads(payload)["reasoning_effort_aliases"], {})
+
     def test_unset_preserves_model_template_including_thinking_off(self):
         for default in (False, True):
             tokenizer = fixtures.TemplateTokenizer(
@@ -169,7 +295,7 @@ class DefaultReasoningTests(unittest.TestCase):
         self.assertEqual(jobs, [jobs[0]] * 3)
 
     def test_invalid_server_defaults_fail_before_startup(self):
-        for value in ("", "off", "None", "HIGH", " low"):
+        for value in ("", "OFF", "None", "HIGH", " low"):
             for parse, args in (
                 (api.parse_args, SERVER_ARGS),
                 (launcher.parse_args, ["serve", "--model", "owner/repo"]),

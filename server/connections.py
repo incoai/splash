@@ -518,10 +518,17 @@ class RequestBodyReservation:
             )
         self.size += size
 
+    def _release_retained(self, provider_ref, shared):
+        # An image decode can outlive a cancelled job. Pass the shared
+        # charge to its provider only when that provider is still alive.
+        if (owner := provider_ref()) is not None:
+            self.size -= shared
+            weakref.finalize(owner, self.admission.release, shared)
+        self.release()
+
     def retain_for(self, job):
-        # Generation retains schemas and the input its API keeps for its
-        # answer (Job.retained_input). Text/image prompts have otherwise
-        # become tokens and prepared pixels.
+        # Only the original image URLs can be shared between the API's
+        # retained input and the provider. Charge the rest independently.
         policy = job.tool_policy
         retained = (
             job.retained_input,
@@ -532,10 +539,19 @@ class RequestBodyReservation:
         )
         retained = [value for value in retained if value]
         size = json_codec.encoded_size(retained) if retained else 0
-        if size > self.size:
-            self.grow(size - self.size)
+        provider = job.pixel_provider
+        shared = sources = 0
+        if provider is not None:
+            shared = job.retained_image_bytes
+            sources = job.image_source_bytes - shared
+        if size + sources > self.size:
+            self.grow(size + sources - self.size)
         else:
-            self.admission.release(self.size - size)
+            self.admission.release(self.size - size - sources)
         self.size = size
-        if size:
+        if sources:
+            weakref.finalize(provider, self.admission.release, sources)
+        if shared:
+            weakref.finalize(job, self._release_retained, weakref.ref(provider), shared)
+        elif size:
             weakref.finalize(job, self.release)

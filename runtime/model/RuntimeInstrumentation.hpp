@@ -31,8 +31,9 @@ public:
   // The target rows the last prefill command captured for the draft in its
   // chunk `chunk`'s buffer, until the next prefill: bf16 rows of each target
   // layer id the draft reads (its target_layer_ids, hiddenSize values each,
-  // in their order; QwenTargetDimensions::draftReadsLayerInputs names which
-  // rows), the captured rows in the order the draft's context plan captured
+  // in their order; QwenTargetDimensions::draftReadsLayerInputs and
+  // draftReadsNextMix name which rows), the captured rows in the order the
+  // draft's context plan captured
   // them (a cold prompt's first command: its rows).
   [[nodiscard]] static std::span<const uint16_t> lastCapturedRows(const Runtime &runtime, uint32_t chunk);
   // Has every later prefill command's draft read `rows`, the captured rows of

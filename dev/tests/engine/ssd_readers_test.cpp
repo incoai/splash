@@ -7,7 +7,9 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <functional>
+#include <future>
 #include <iostream>
 #include <mutex>
 #include <stdexcept>
@@ -16,6 +18,7 @@
 
 using namespace splash::model;
 using splash::test::require;
+using splash::test::timeBound;
 
 namespace {
 
@@ -215,6 +218,41 @@ void haltLeavesTheTakenRunning() {
   require(batch->taken() == taken && runs.noneFrom(taken), "a halted batch ran more tasks, or stop() changed it");
 }
 
+// The finish() that runs a batch now, and one that waits while it runs,
+// return once stop() ended the batch, though the last task taken may end
+// before stop() lowers the count they wait for. Without readers, the thread
+// that runs the batch runs every task, each ending at once, so its last
+// usually ended first, and a halt that woke no one left the waiter waiting.
+void finishReturnsOnceStopped() {
+  SsdReaders pool(0);
+  for (int round = 0; round < 100; ++round) {
+    std::atomic<bool> began = false;
+    const auto batch = pool.start(1 << 20, [&](size_t) { began.store(true, std::memory_order_relaxed); }, 1);
+    std::promise<void> ran, waited;
+    std::thread runner([&] {
+      pool.finish(*batch);
+      ran.set_value();
+    });
+    while (!began.load()) std::this_thread::yield();
+    std::thread waiter([&] {
+      pool.finish(*batch);
+      waited.set_value();
+    });
+    // Time for the waiter to wait.
+    std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(timeBound(0.2)));
+    pool.stop(*batch);
+    const std::chrono::duration<double, std::milli> bound(timeBound(1000));
+    if (ran.get_future().wait_for(bound) != std::future_status::ready ||
+        waited.get_future().wait_for(bound) != std::future_status::ready) {
+      // The thread that still waits can be neither joined nor destroyed.
+      std::cerr << "ssd_readers_test: FAIL: a finish() still waited after stop() returned\n";
+      std::_Exit(EXIT_FAILURE);
+    }
+    runner.join();
+    waiter.join();
+  }
+}
+
 void runNowPassesTheBackground() {
   SsdReaders pool(4);
   Runs background(400), now(32);
@@ -339,6 +377,7 @@ int main() {
     finishWaitsForTheEnd();
     stopLeavesTheRestUnread();
     haltLeavesTheTakenRunning();
+    finishReturnsOnceStopped();
     runNowPassesTheBackground();
     backgroundRunsTheOldestFirst();
     criticalBusyWhileABatchRunsNow();

@@ -450,6 +450,10 @@ void QwenStateStorage::clearForColdStart(uint32_t index) {
 void QwenStateStorage::clearDraftRings(uint32_t index) {
   const Lane &target = lane(index);
   requireAssigned(target);
+  // A failed lane's verify ticket can end while its draft tail still
+  // reads the rings. Never write them after a wait was abandoned either.
+  backend_.checkHealth();
+  backend_.settleTail();
   for (const DFlashDraftRingLayer &layer : target.cells.draft->layers()) {
     clear(layer.keys, "draft ring keys");
     clear(layer.values, "draft ring values");
@@ -457,8 +461,20 @@ void QwenStateStorage::clearDraftRings(uint32_t index) {
 }
 
 uint64_t QwenStateStorage::releaseOneIdle(bool keepLane) noexcept {
-  const uint64_t before = backend_.memoryStats().allocatedBytes;
   const BufferCounts kept = keptForStart(keepLane, false);
+  // A pooled draft ring may be one that a decode cycle's tail still binds
+  // (Runtime::decodeAsync), which holds its memory until the tail ends: wait
+  // for the tail, as a release of memory does (MetalBackend::releaseMemory),
+  // so that the ring's bytes return now. A tail that failed left the backend
+  // unhealthy, which says why.
+  if (idleCells() <= kept.cells && !idleCachedCells() && idleRings() > kept.rings) {
+    try {
+      backend_.settleTail();
+    } catch (...) {
+      return 0;
+    }
+  }
+  const uint64_t before = backend_.memoryStats().allocatedBytes;
   if (idleCells() > kept.cells)
     pool_->cells.pop_back();
   else if (idleCachedCells())
@@ -586,6 +602,28 @@ QwenStateStorage::reserve(metal::AllocationFailure &refusal) {
       pool_, {std::move(buffers.cached), std::move(buffers.window)}));
 }
 
+std::shared_ptr<const QwenCompositeState>
+QwenStateStorage::saveReply(const MetalBuffer &cell, const MetalBuffer &window, QwenLogicalLengths lengths,
+                            const std::function<void(uint64_t)> &fund) {
+  if (!idleWindows())
+    return {};
+  if (!idleCachedCells() && !emptyCell_) {
+    if (!idleCells() || layout_.target.cachedCellBytes() > layout_.target.cellBytes())
+      return {};
+    const uint64_t released = releaseOneIdle(false);
+    if (released < layout_.target.cachedCellBytes())
+      return {};
+    fund(released);
+  }
+  metal::AllocationFailure refusal;
+  const auto destination = reserve(refusal);
+  if (!destination)
+    return {};
+  copyExact(destination->buffers().gdn->buffers().stateBase, cell, "reply cell");
+  copyExact(destination->buffers().window->buffer(), window, "reply window");
+  return seal(*destination, lengths);
+}
+
 void QwenStateStorage::addCode(metal::CommandGraph &graph, bool quantize, const GdnParityBuffers &cell,
                                const GdnParityBuffers &cached) const {
   const GdnStateLayout &gdn = layout_.target;
@@ -624,7 +662,19 @@ void QwenStateStorage::code(bool quantize, const GdnParityBuffers &cell, const G
 void QwenStateStorage::storeState(uint32_t index, QwenStateReservation &reservation) {
   requireCommitted(lane(index));
   code(true, current(index), reservation.buffers().gdn->buffers());
+  roundToCodes(current(index), reservation.buffers().gdn->buffers());
   copyWindow(index, reservation);
+}
+
+void QwenStateStorage::roundToCodes(const GdnParityBuffers &cell, const GdnParityBuffers &cached) {
+  // The lane continues from the state as cached, its codes decoded, as it
+  // does past a capture inside a command (ops::GDN): so a prompt's rows past
+  // a state taken from its lane read the same state cold as a request
+  // restored from it does. Taken from the lane under memory pressure, a cold
+  // score's label probabilities moved by up to 0.06 against the cached one
+  // (Qwen3.8-Flash-Next, routed experts streamed).
+  if (layout_.target.cachedCodes)
+    code(false, cell, cached);
 }
 
 void QwenStateStorage::copyBeside(uint32_t index, QwenStateReservation &reservation) const {
@@ -661,7 +711,9 @@ QwenStateStorage::snapshotToDisk(uint32_t index, std::function<void()> completio
   return QwenCompositeState::write(
       file_, staging_,
       [&](std::span<std::byte> staged) {
-        code(true, current(index), cachedCellBuffers(backend_, staging_->buffer, layout_.target));
+        const GdnParityBuffers cached = cachedCellBuffers(backend_, staging_->buffer, layout_.target);
+        code(true, current(index), cached);
+        roundToCodes(current(index), cached);
         const MetalBuffer &from = window(index);
         std::memcpy(staged.data() + layout_.target.cachedCellBytes(), writableContents(from, "context window"),
                     from.sizeBytes());

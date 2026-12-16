@@ -5,8 +5,9 @@ Inkling 2's.
 This is the executable specification the native Metal encoder is graded
 against. It reads the vision weights of an installed model from the source the
 engine loads (``config.json`` gives the language width): the
-``vision_tower.*`` tensors of an MLX checkpoint's ``vision/`` shards,
-a checkpoint's ``model.visual.*`` in the same place, or the ``v.*`` and
+``vision_tower.*`` tensors of an MLX checkpoint's ``vision/`` shards
+(``model.vision_tower.*`` in Qwen4-35B-A3B's MLX conversions), a
+checkpoint's ``model.visual.*`` in the same place, or the ``v.*`` and
 ``mm.*`` tensors of a GGUF projector, ``vision/mmproj.gguf``, bound as
 ``VisionLoader`` binds them. It encodes resized uint8 RGB pixels into
 language-space embeddings entirely in numpy fp32: patchify and normalize,
@@ -246,16 +247,20 @@ def load_model(root: Path) -> tuple[VisionLayout, dict]:
         )
     else:
         shards = root / "vision"
-        visual_names = "model.visual.patch_embed.proj.weight" in safetensors_names(
-            shards
-        )
-        names = dict(
-            tensor_names(layout, "model.visual." if visual_names else "vision_tower.")
-        )
+        present = safetensors_names(shards)
+        visual_names = "model.visual.patch_embed.proj.weight" in present
+        namespace = "model.visual." if visual_names else "vision_tower."
+        if "model.vision_tower.patch_embed.proj.weight" in present:
+            namespace = "model.vision_tower."
+        names = dict(tensor_names(layout, namespace))
         values = read_tensors(shards, list(names.values()))
         weights = {reference: values[name] for reference, name in names.items()}
         patch = weights["patch_embed.weight"]
-        if not visual_names:
+        if patch.ndim == 2:
+            # mlx-community's Qwen4-35B-A3B conversions store the Conv3d
+            # weight flattened, in the image's order (VisionLoader).
+            patch = patch.reshape(layout.hidden, 3, 2, PATCH, PATCH)
+        elif not visual_names:
             patch = patch.transpose(0, 4, 1, 2, 3)
     if patch.shape != (layout.hidden, 3, 2, PATCH, PATCH):
         raise ValueError(f"unexpected patch embedding shape {patch.shape}")

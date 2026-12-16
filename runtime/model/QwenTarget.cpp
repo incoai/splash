@@ -44,13 +44,28 @@ void QwenTargetGeometry::finish(std::span<const ops::BlockMoeWeights *const> moe
                                 const ops::Projection &logits) {
   moeRouterFormat = ops::moeRouterFormat(moeBlocks);
   moeInt8Experts = ops::moeInt8Experts(moeBlockShape(), moeBlocks);
+  // A single workspace serves every layer. Ordinary experts use their own
+  // gather and weight kernels with the same grouping.
+  moeTrellisExperts =
+      std::ranges::any_of(moeBlocks, [](const auto *block) { return block->gate.routed.isTrellis(); });
   prefillProjections = decodeProjections;
   include(logits);
   // The draft's head over its subset of the vocabulary: a view of the head's
-  // rows (DFlashDraft), the head's shape over fewer of them.
+  // rows (DFlashDraft), the head's shape over fewer of them; over its
+  // narrower subset, planned as the subset's view (Projection::plannedAs).
+  // The draft's head has no LoRA update (Runtime's draftHead): over the
+  // whole vocabulary it is the head's shape without one.
   ops::ProjectionShape subset = logits.shape();
+  subset.loraValues = 0;
+  if (logits.lora) decodeProjections.push_back(subset);
   subset.outputSize = draftVocabulary.columns(vocabularySize);
   decodeProjections.push_back(subset);
+  if (narrowDraftVocabulary != ops::DraftVocabulary{}) {
+    ops::ProjectionShape narrow = subset;
+    narrow.outputSize = narrowDraftVocabulary.columns(vocabularySize);
+    narrow.planOutputs = subset.outputSize;
+    decodeProjections.push_back(narrow);
+  }
   for (auto *shapes : {&prefillProjections, &decodeProjections, &gateUpProjections}) {
     std::sort(shapes->begin(), shapes->end());
     shapes->erase(std::unique(shapes->begin(), shapes->end()), shapes->end());
@@ -94,23 +109,100 @@ const ops::Projection &QwenTarget::vocabularyProjection() const noexcept {
 
 void QwenTarget::addInsideCapture(metal::CommandGraph &, metal::MetalBuffer, metal::MetalBuffer) const {}
 
-void QwenTarget::prepareVerifyLane(uint32_t, uint64_t, const QwenTargetRequest &) {}
+void QwenTarget::prepareVerifyLane(uint32_t, uint64_t, const QwenTargetRequest &, std::span<const uint32_t>) {}
+
+void QwenTarget::startVerifyReads() {}
 
 std::vector<uint32_t> QwenTarget::verifyTableRows(const ops::LaneRows &) const { return {}; }
 
-void QwenTarget::setSteering(const GlpVector &) {
-  throw std::invalid_argument(
-      "GLP steering: this target's residual is hyper-connection streams, where residual_stream_post_layer "
-      "does not exist; a v1 GLP project file is refused rather than applied at another site");
+const char *glpHookName(GlpHookPoint hook) {
+  switch (hook) {
+  case GlpHookPoint::ResidualStreamPostLayer:
+    return "residual_stream_post_layer";
+  case GlpHookPoint::HcFoldPreEngram:
+    return "hc_fold_pre_engram";
+  }
+  return "unknown";
 }
 
-void QwenTarget::addSteerRows(PrefillStep &step, uint32_t index, metal::MetalBuffer rows) const {
-  if (!steering_ || index >= steering_->steered.size() || !steering_->steered[index]) return;
-  const metal::MetalBuffer direction =
-      backend_.view(steering_->directions, uint64_t{index} * geometry_.hiddenSize * sizeof(float),
-                    uint64_t{geometry_.hiddenSize} * sizeof(float));
-  ops::Steering::addProject(step.graph, std::move(rows), direction, steering_->alpha, step.rows,
-                            geometry_.hiddenSize);
+void QwenTarget::setSteering(const GlpVector &) {
+  throw std::invalid_argument(
+      "GLP steering: this target has neither a post-layer residual stream nor a multi-copy "
+      "hyper-connection fold with an attention output writer; the file is refused rather than applied at "
+      "another site");
+}
+
+void QwenTarget::installSteering(const GlpVector &vector, GlpHookPoint requiredHook) {
+  if (vector.hookPoint != requiredHook)
+    throw std::invalid_argument(std::string("GLP hook_point ") + glpHookName(vector.hookPoint) +
+                                " is not applied by this target, which applies " + glpHookName(requiredHook));
+  if (vector.hidden != geometry_.hiddenSize || vector.layers != geometry_.layers)
+    throw std::invalid_argument("GLP vector does not match the target's hidden size and layers");
+  if (!vector.rank) throw std::invalid_argument("GLP vector has rank 0");
+  Steering steering;
+  steering.rank = vector.rank;
+  steering.steered.assign(geometry_.layers, false);
+  steering.alphas.assign(uint64_t{geometry_.layers} * vector.rank, 0.0F);
+  const uint64_t values = uint64_t{geometry_.layers} * vector.rank * geometry_.hiddenSize;
+  steering.directions = backend_.allocateBuffer(values * sizeof(float), metal::BufferStorage::Shared,
+                                                "glp/directions");
+  auto *destination = static_cast<float *>(steering.directions.contents());
+  if (!destination) throw std::logic_error("GLP directions buffer is not shared");
+  std::fill(destination, destination + values, 0.0F);
+  for (uint32_t layer = 0; layer < geometry_.layers; ++layer) {
+    const std::vector<float> &source = vector.directions[layer];
+    if (source.empty()) continue;
+    if (source.size() != uint64_t{vector.rank} * geometry_.hiddenSize)
+      throw std::invalid_argument("GLP vector directions do not match its rank and hidden size");
+    std::copy(source.begin(), source.end(),
+              destination + uint64_t{layer} * vector.rank * geometry_.hiddenSize);
+    steering.steered[layer] = true;
+    for (uint32_t index = 0; index < vector.rank; ++index)
+      steering.alphas[uint64_t{layer} * vector.rank + index] = vector.alphaFor(layer, index);
+  }
+  steering_ = std::move(steering);
+}
+
+bool QwenTarget::steers(uint32_t layer) const noexcept {
+  return steering_ && layer < steering_->steered.size() && steering_->steered[layer];
+}
+
+metal::MetalBuffer QwenTarget::steeringDirection(uint32_t layer, uint32_t index) const {
+  if (!steering_ || layer >= steering_->steered.size() || index >= steering_->rank)
+    throw std::out_of_range("GLP steering direction");
+  const uint64_t element = (uint64_t{layer} * steering_->rank + index) * geometry_.hiddenSize;
+  return backend_.view(steering_->directions, element * sizeof(float),
+                       uint64_t{geometry_.hiddenSize} * sizeof(float));
+}
+
+float QwenTarget::steeringAlpha(uint32_t layer, uint32_t index) const {
+  if (!steering_ || layer >= steering_->steered.size() || index >= steering_->rank)
+    throw std::out_of_range("GLP steering alpha");
+  return steering_->alphas[uint64_t{layer} * steering_->rank + index];
+}
+
+void QwenTarget::addSteerRows(PrefillStep &step, uint32_t layer, metal::MetalBuffer rows) const {
+  if (!steers(layer)) return;
+  for (uint32_t index = 0; index < steering_->rank; ++index)
+    ops::Steering::addProject(step.graph, rows, steeringDirection(layer, index), steeringAlpha(layer, index),
+                              step.rows, geometry_.hiddenSize);
+}
+
+void QwenTarget::addSteerFold(PrefillStep &step, uint32_t layer, metal::MetalBuffer streams) const {
+  if (!steers(layer)) return;
+  if (geometry_.hyperConnections < 2)
+    throw std::logic_error("GLP hc fold needs multiple hyper-connection stream copies");
+  for (uint32_t index = 0; index < steering_->rank; ++index)
+    ops::Steering::addProjectFold(step.graph, streams, steeringDirection(layer, index),
+                                  steeringAlpha(layer, index), step.rows, geometry_.hyperConnections,
+                                  geometry_.hiddenSize);
+}
+
+void QwenTarget::addSteerWriter(PrefillStep &step, uint32_t layer, metal::MetalBuffer rows) const {
+  if (!steers(layer)) return;
+  for (uint32_t index = 0; index < steering_->rank; ++index)
+    ops::Steering::addProjectBf16(step.graph, rows, steeringDirection(layer, index), steeringAlpha(layer, index),
+                                  step.rows, geometry_.hiddenSize);
 }
 
 void QwenTarget::addVerifyInput(metal::CommandGraph &, const QwenVerifyInput &) const {}
@@ -216,7 +308,8 @@ void QwenTarget::planAttention(PrefillStep &step) const {
   const ops::AttentionWorkspace workspace{step.buffers.attentionPartials.sizeBytes(),
                                           step.buffers.attentionStatistics.sizeBytes()};
   step.attention.emplace(operators_.attention(step.attentionSequences(), geometry_.attentionQueryHeads,
-                                              geometry_.kvLayout, workspace));
+                                              geometry_.kvLayout, workspace,
+                                              {.selectedBlocks = geometry_.indexerTopBlocks}));
   if (const uint32_t window = geometry_.kvLayout.windowTokens)
     step.windowedAttention.emplace(operators_.attention(step.attentionSequences(), geometry_.attentionQueryHeads,
                                                         geometry_.kvLayout, workspace, {.windowTokens = window}));
@@ -271,7 +364,8 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer,
         {b.gdnPacked, mixer.convolutionWeights, d->currentGdnStates, d->nextGdnStates, d->gdnTape,
          std::span(d->gdnTapeLanes).first(d->step.lanes), b.laneRows, step.rows, d->step.laneCap, mixer.decay,
          mixer.timeBias, mixer.mixerNorm, b.gdnHidden, d->tree, b.linearScratch},
-        geometry_.gdnShape(), layer, geometry_.stateLayout.strides(), mixer.outputHeadOrder, outputPlan.input());
+        geometry_.gdnShape(), layer, geometry_.stateLayout.strides(), mixer.outputHeadOrder, outputPlan.input(),
+        operators_.gdnDecodeSimdgroups(geometry_.gdnShape(), d->step.lanes));
   } else {
     for (const QwenTargetPrefillSequence &sequence : step.sequences) {
       const auto u16 = [&](const metal::MetalBuffer &buffer, uint32_t width) {
@@ -581,27 +675,12 @@ private:
   void addSteer(PrefillStep &step, uint32_t index) const {
     addSteerRows(step, index, step.buffers.hidden[(index & 1) ^ 1]);
   }
-  // A GLP vector's directions, one fp32 row a layer, zero for a layer the
-  // file does not steer, which the layer loop applies after its experts.
+  // A GLP vector's directions, [layers][rank][hidden] fp32, zero for a layer
+  // the file does not steer, which the layer loop applies after its experts.
+  // Only the post-layer residual stream is applied here; an hc fold site is
+  // refused rather than approximated.
   void setSteering(const GlpVector &vector) override {
-    if (vector.hidden != geometry_.hiddenSize || vector.layers != geometry_.layers)
-      throw std::invalid_argument("GLP vector does not match the target's hidden size and layers");
-    Steering steering;
-    steering.alpha = vector.alpha;
-    steering.steered.assign(geometry_.layers, false);
-    const uint64_t values = uint64_t{geometry_.layers} * geometry_.hiddenSize;
-    steering.directions = backend_.allocateBuffer(values * sizeof(float), metal::BufferStorage::Shared,
-                                                  "glp/directions");
-    auto *destination = static_cast<float *>(steering.directions.contents());
-    if (!destination) throw std::logic_error("GLP directions buffer is not shared");
-    std::fill(destination, destination + values, 0.0F);
-    for (uint32_t layer = 0; layer < geometry_.layers; ++layer) {
-      const std::vector<float> &direction = vector.directions[layer];
-      if (direction.empty()) continue;
-      std::copy(direction.begin(), direction.end(), destination + uint64_t{layer} * geometry_.hiddenSize);
-      steering.steered[layer] = true;
-    }
-    steering_ = std::move(steering);
+    installSteering(vector, GlpHookPoint::ResidualStreamPostLayer);
   }
   // A decode step's head reads every row's final norm.
   [[nodiscard]] metal::MetalBuffer addPrefillEnd(PrefillStep &step) const {

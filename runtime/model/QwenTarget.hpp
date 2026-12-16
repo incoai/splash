@@ -123,6 +123,12 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   // and a target's own scratch hold, as its start chose them
   // (RuntimeResourcesConfig::lanes).
   uint32_t lanes = ExecutionLimits::defaultLanes;
+  // Whether a lane's history may pass the QSA selection's sharding threshold
+  // in the context the runtime serves, where a decode step's scratch holds
+  // the sharded passes': its start's plan decides it from that context
+  // (ModelMemoryPlan::holdShardedSelection), and a runtime that cannot reach
+  // it reserves none and selects in one pass.
+  bool shardedSelection = true;
   // The most rows of its decode steps (ExecutionLimits::stepRows).
   [[nodiscard]] constexpr uint32_t stepRows() const noexcept { return ExecutionLimits::stepRows(lanes); }
   // The format of the sparse MoE blocks' routers, which their plans follow
@@ -131,10 +137,16 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   // Whether the blocks' experts take the int8 prefill passes: their routing
   // and formats (ops::moeInt8Experts), and resident (RuntimeGeometry::from).
   bool moeInt8Experts = false;
+  bool moeTrellisExperts = false;
+  // Whether a runtime LoRA adapter updates a block's shared expert, which the
+  // target then runs as a dense FFN beside the MoE passes on scratch rows of
+  // its own (Qwen4ExpTarget::addPrefillExperts, model/LoraAdapter.hpp).
+  bool sharedExpertLora = false;
   // The blocks' shape as their plans take it.
   [[nodiscard]] ops::MoeShape moeShape() const noexcept {
     ops::MoeShape shape = moeBlockShape();
     shape.int8Experts = moeInt8Experts;
+    shape.trellisExperts = moeTrellisExperts;
     return shape;
   }
   // The target layer ids whose rows the DFlash2 draft reads, ascending.
@@ -212,7 +224,7 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
       if (!captureLayerCount || captureLayerCount > ExecutionLimits::maximumDraftTargetLayers) return false;
       const auto ids = captureLayers();
       return std::ranges::adjacent_find(ids, std::ranges::greater_equal{}) == ids.end() &&
-             ids.back() < draftReadableLayers();
+             ids.back() < draftReadableLayers() && (!draftReadsNextMix || hyperConnected());
     };
     const bool dense = intermediateSize && sized(gateUpProjections);
     return captured() && stateLayout.layers + kvLayout.attentionLayers == layers &&
@@ -413,7 +425,8 @@ struct QwenTargetCommitBuffers final {
 // cell the verify wrote, which holds the state before its rows, the lanes'
 // decode tapes and the offset of the verify's slot in them; for a family's
 // auxiliary state, the lane's before the step, which its commit reads
-// (QwenTargetCommitBuffers::auxiliaryIn); and the cached cell, which takes
+// (QwenTargetCommitBuffers::auxiliaryIn), and the lane's position before
+// the step, its anchor's; and the cached cell, which takes
 // the GDN state's codes, and its auxiliary state.
 struct QwenTargetFoldBuffers final {
   metal::MetalBuffer retainedRows;
@@ -422,6 +435,7 @@ struct QwenTargetFoldBuffers final {
   metal::MetalBuffer gdnTape;
   uint64_t stepSlot = 0;
   metal::MetalBuffer auxiliaryIn;
+  uint32_t position = 0;
   metal::MetalBuffer fold;
   metal::MetalBuffer foldAuxiliary;
 };
@@ -457,8 +471,8 @@ inline void includeMixer(QwenTargetGeometry &geometry, const QwenMixerWeights &m
 void includeDenseFfn(QwenTargetGeometry &geometry, ops::SwiGluProjections ffn);
 
 // The projections a family's layers and head dispatch beyond their mixers',
-// dense FFNs' and MoE blocks' (qwenTargetGeometry): none, but
-// Qwen3.8-Flash-Next's (model/Qwen4Exp.hpp).
+// dense FFNs' and MoE blocks' (qwenTargetGeometry): none, but the Qwen4
+// architecture's (model/Qwen4Exp.hpp).
 template <class Weights> void includeFamilyProjections(QwenTargetGeometry &, const Weights &) {}
 
 // The geometry of a target of `weights` whose DFlash2 draft reads the output
@@ -488,8 +502,9 @@ template <class Weights>
 // residual of one row (a dense SwiGLU and a MoE block's routing and
 // experts), the draft's captures and the normed head; each family composes
 // them into its layers and residual: the Qwen3.5 architecture's
-// (Qwen3.8-27B, Qwen3.6-35B-A3B and Flint, model/QwenTarget.cpp) and
-// Qwen3.8-Flash-Next's (model/Qwen4ExpTarget.cpp).
+// (Qwen3.8-27B, Qwen3.6-35B-A3B and Flint, model/QwenTarget.cpp) and the Qwen4
+// architecture's (Qwen3.8-Flash-Next and Qwen4-35B-A3B,
+// model/Qwen4ExpTarget.cpp).
 // A family that needs more of a step than the buffers the runtime binds
 // keeps that scratch itself (qwenTargetScratchBytes) and makes its own
 // inputs of the step's tokens; the runtime calls the same functions for
@@ -544,8 +559,17 @@ public:
                                 metal::MetalBuffer captured) const;
   // Writes the inputs the target makes on the CPU of batch lane `lane`'s
   // verify rows, those from `position` on of `request`, before the cycle's
-  // commands are encoded.
-  virtual void prepareVerifyLane(uint32_t lane, uint64_t position, const QwenTargetRequest &request);
+  // commands are encoded. `path`, the tokens of the lane's verify path from
+  // its first row on that the CPU knows before the draft runs (a decode
+  // step's anchor and its host chain, of which the step verifies some
+  // prefix; none for a warmup), lets the target read what those rows read
+  // while the draft runs (startVerifyReads).
+  virtual void prepareVerifyLane(uint32_t lane, uint64_t position, const QwenTargetRequest &request,
+                                 std::span<const uint32_t> path);
+  // Starts the reads the cycle's prepareVerifyLane calls prepared, once its
+  // draft went to the GPU: waking the readers before, on the engine thread,
+  // delays the draft's part.
+  virtual void startVerifyReads();
   // The head over `rows` rows of the last layer's output: one sweep of the
   // vocabulary projection, over the rows of the first tokens after prompts
   // (Runtime's initial selections), not a decode step's, whose forward ends
@@ -576,10 +600,10 @@ public:
   // Whether addStateFold gives the whole state a lane holds at a boundary
   // inside a verify's retained rows, so that decode captures states
   // (Model::capturesInDecode): the GDN state's fold, and a family's own of
-  // its auxiliary state (Inkling-2-Mini's convolutions). A family whose
-  // commit alone writes its auxiliary state, after every retained row
-  // (Qwen3.8-Flash-Next's PLE history and its indexer's pending keys),
-  // folds none.
+  // its auxiliary state, its commit's dispatches over the path's first rows
+  // (Inkling-2-Mini's convolutions, the Qwen4 architecture's PLE history and
+  // its indexer's pending keys). A family with auxiliary state folds it only
+  // where it says so.
   [[nodiscard]] virtual bool foldsState() const noexcept;
   // After a verify's acceptance in a step of `step`, the state after its
   // first `rows` rows of one lane, which the lane's next step would hold had
@@ -604,10 +628,11 @@ public:
   // table.
   [[nodiscard]] virtual std::vector<uint32_t> verifyTableRows(const ops::LaneRows &rows) const;
 
-  // Applies `vector` at every layer's post-layer residual stream (GLP project
-  // mode, model/GlpVector.hpp): h <- h - alpha (h . d) d. A target whose
-  // residual is hyper-connection streams has no such stream between layers,
-  // so it refuses the file rather than apply it at another site.
+  // Applies `vector` (GLP project mode, model/GlpVector.hpp): the post-layer
+  // residual stream on a target that has one, or an hc fold site and its
+  // companion writer on a target that can arm both. A target that cannot
+  // apply the file's hook, rank and directions refuses it rather than
+  // approximating at another site.
   virtual void setSteering(const GlpVector &vector);
 
 protected:
@@ -726,8 +751,8 @@ protected:
         if (streams && at) ops::MoE::addResident(steps[at].graph, steps[at].ffn, *ffn, *steps[at].moe);
         layers.addPrefillExperts(steps[at], index);
         // The layer's residual stream is complete only after its routed work
-        // (addPrefillExperts), so a GLP projection applies here, at the
-        // post-layer stream.
+        // (addPrefillExperts), so a post-layer residual GLP projection applies
+        // here. A family that applies at an hc fold does so at the fold.
         layers.addSteer(steps[at], index);
       }
     }
@@ -829,8 +854,9 @@ protected:
   // their rows of `output`; nothing when it outputs every row.
   void addReadRows(const PrefillStep &step, const metal::MetalBuffer &compact, const metal::MetalBuffer &output) const;
   // The draft's capture of `rows`, a step's rows of target layer id `id`
-  // (the layer's output, or the rows passed into it where the family's
-  // drafts read layer inputs, QwenTargetDimensions::draftReadsLayerInputs),
+  // (the layer's output, the rows passed into it where the family's drafts
+  // read layer inputs, QwenTargetDimensions::draftReadsLayerInputs, or the
+  // next layer's mixer mix where they read that, draftReadsNextMix),
   // when the draft reads the id: a decode step's every row, a prompt chunk's
   // those its sequences' captures name (forEachPrefillCapture).
   void addDraftCapture(const PrefillStep &step, uint32_t id, metal::MetalBuffer rows) const;
@@ -851,17 +877,35 @@ protected:
     return backend_.view(buffer, uint64_t{begin} * width * sizeof(T), uint64_t{count} * width * sizeof(T));
   }
 
-  // The GLP vector a target applies (setSteering): every layer's unit
-  // direction in one fp32 [layers][hidden] buffer, zero for a layer the file
-  // does not steer, and the strength.
+  // The GLP vector a target applies (setSteering): every layer's rank-k
+  // orthonormal directions in one fp32 [layers][rank][hidden] buffer, zero
+  // for a layer the file does not steer, and each layer, direction's
+  // effective alpha (alpha_default * dir_scales[j] * layer_scales[layer]).
   struct Steering final {
     metal::MetalBuffer directions;
     std::vector<bool> steered;
-    float alpha = 1.0F;
+    std::vector<float> alphas;
+    uint32_t rank = 1;
   };
-  // Projects layer `index`'s residual `rows` off its direction, when the
-  // vector steers it. A layer the file does not steer is untouched.
-  void addSteerRows(PrefillStep &step, uint32_t index, metal::MetalBuffer rows) const;
+  // Fills steering_ from `vector`, requiring its hook_point to be
+  // `requiredHook` and its geometry to match this target. Shared code's
+  // projection helpers below apply only a semantic hook the target supports;
+  // a target that cannot arm a hook's full site refuses before calling this.
+  void installSteering(const GlpVector &vector, GlpHookPoint requiredHook);
+  [[nodiscard]] bool steers(uint32_t layer) const noexcept;
+  [[nodiscard]] metal::MetalBuffer steeringDirection(uint32_t layer, uint32_t index) const;
+  [[nodiscard]] float steeringAlpha(uint32_t layer, uint32_t index) const;
+  // Projects layer `layer`'s fp32 residual `rows` off every direction of the
+  // layer, when the vector steers it. A layer the file does not steer is
+  // untouched.
+  void addSteerRows(PrefillStep &step, uint32_t layer, metal::MetalBuffer rows) const;
+  // Applies the layer's stack at a hyper-connection fold: the projection of
+  // the streams' mean, subtracted from every copy of `streams`
+  // ([rows][streams][hidden] fp32).
+  void addSteerFold(PrefillStep &step, uint32_t layer, metal::MetalBuffer streams) const;
+  // Arms the layer's bf16 block writer (attention o_proj / wo_b, or a GDN
+  // mixer's output) with the layer's stack before it deposits into streams.
+  void addSteerWriter(PrefillStep &step, uint32_t layer, metal::MetalBuffer rows) const;
   std::optional<Steering> steering_;
 
   const QwenTargetWeightsBase &weightsBase_;

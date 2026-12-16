@@ -133,7 +133,7 @@ gdn_gate_phase(device const bfloat *recurrent, device const bfloat *packed,
       bfloat(value * inverse * float(norm_weight[thread_index]));
   float gate = float(packed[token * PackedWidth + ZOffset + head * HeadDim +
                             thread_index]);
-  // Qwen3.5 gates by silu(z), Qwen3.8-Flash-Next by sigmoid(z).
+  // Qwen3.5 gates by silu(z), the Qwen4 architecture by sigmoid(z).
   float gated = sigmoid_gate ? splash_sigmoid(gate) : splash_silu(gate);
   hidden[hidden_base + thread_index] = bfloat(float(normalized) * gated);
 }

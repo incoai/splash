@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import threading
 import time
+from contextlib import contextmanager
 
 from . import protocol as wire
 
@@ -34,6 +35,24 @@ class RequestValidationError(APIError):
     def __init__(self, details):
         super().__init__(400, details[0]["msg"])
         self.details = list(details)
+
+
+class ImageCountError(APIError):
+    """Too many images in a request, including rendered PDF pages."""
+
+    def __init__(self):
+        super().__init__(400, f"requests support at most {wire.MAX_IMAGE_SPANS} images")
+
+
+@contextmanager
+def oldest_image_named(paths):
+    """Only on a count refusal, locate the oldest image the client can remove."""
+    try:
+        yield
+    except ImageCountError as error:
+        if path := next(paths, None):
+            raise APIError(400, f"{path}: {error.message}") from error
+        raise
 
 
 def remaining_request_time(deadline):

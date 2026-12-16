@@ -39,6 +39,11 @@ public:
                      metal::MetalBackend &backend, const ops::ExecutionPlans &operators, uint32_t prefillChunks);
 
   [[nodiscard]] QwenTargetScratchBytes allocatedScratchBytes() const noexcept override;
+  // Inkling-2-Mini's residual is a block residual stack, not multi-copy
+  // hyper-connection streams, so it cannot arm hc_fold_pre_engram's fold and
+  // companion attention writer, nor residual_stream_post_layer. Every GLP file
+  // is refused rather than approximated.
+  void setSteering(const GlpVector &vector) override;
   [[nodiscard]] std::vector<metal::MetalBuffer> addPrefill(metal::CommandGraph &graph,
                                                            std::span<const QwenTargetPrefillChunk> chunks,
                                                            const kv::PageStorage &kv, SpilledKvReads &spilled,
@@ -97,9 +102,9 @@ private:
   // Its routed work and the FFN's convolution onto the residual into its
   // output rows, a decode step's run by the MoE combine.
   void addPrefillExperts(PrefillStep &step, uint32_t application) const;
-  // GLP steering is refused for this target (QwenTarget::setSteering): its
-  // residual is hyper-connection streams, where residual_stream_post_layer
-  // does not exist, so the layer loop applies nothing.
+  // GLP steering is refused for this target (setSteering): its residual is a
+  // block residual stack, not a stream between layers or multi-copy
+  // hyper-connection streams, so the layer loop applies nothing.
   void addSteer(PrefillStep &step, uint32_t application) const;
   // The final mix and output norm into buffers.hidden[1], a decode step's
   // into its final hidden rows, which the draft captures at id

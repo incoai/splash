@@ -17,7 +17,8 @@
 //   release;
 // - faults: each fault of the ANE's evaluations (ane/ProgramInstrumentation.hpp) at each layer of chunks of three
 //   sizes, and a program that does not load again after the idle release, stop the split without failing the Metal
-//   command or throwing, and the GPU alone then computes what it computes on its own; a Neural Engine slower than the
+//   command or throwing, and the GPU alone then computes what it computes on its own; a failed evaluation in
+//   calibration's timing throws the Neural Engine's refusal, as verify() does; a Neural Engine slower than the
 //   GPU alone pauses the split at its first command, whose results stay usable, and the probe after the pause stops
 //   it; a command whose submission throws starts no evaluation and stops the split; an evaluation that signals the
 //   shared event below its value leaves the value as it is;
@@ -44,6 +45,7 @@
 #include "metal/abi/AneFfn.h"
 #include "metal/abi/QuantFormat.h"
 #include "ops/AneFfn.hpp"
+#include "ops/AneFfnMeasurement.hpp"
 #include "ops/Linear.hpp"
 
 #include <algorithm>
@@ -456,6 +458,17 @@ void takes(const Model &mlx, const Model &gguf) {
   if (!AneFfn::unsupported(uneven)) fail("the split takes a hidden size of 4608, which ane_ffn_rotate does not");
   if (!AneFfn::unsupported(mixed)) fail("the split takes layers of two shapes");
   if (AneFfn::units(mlx.layers) != kIntermediate / 512) fail("the split moves other units than 512 channels");
+  // A partial update and a uniform adapter both need the full GPU FFN.
+  for (unsigned mask = 1; mask < 8; ++mask) {
+    Projection g = gate, u = gate, d = down;
+    if (mask & 1) g.lora.rank = 32;
+    if (mask & 2) u.lora.rank = 32;
+    if (mask & 4) d.lora.rank = 32;
+    const SwiGluProjections updated{&g, &u, &d};
+    const std::array layers{mask == 7 ? updated : narrow[0], updated};
+    test::rejects([&] { static_cast<void>(AneFfn::plannedBytes(layers, {1, 1})); }, "FFN LoRA updates",
+                  "the split planned an FFN with LoRA updates");
+  }
   // Units that leave the GPU or the ANE no channels.
   for (const uint32_t aneUnits : {0u, AneFfn::units(mlx.layers)})
     test::rejects([&] { static_cast<void>(AneFfn::plannedBytes(mlx.layers, {aneUnits, aneUnits})); }, "no channels",
@@ -1145,6 +1158,17 @@ void faults(MetalBackend &backend) {
       }
     section(std::string("faults: ") + kind.name + " at each layer of chunks of 512, 700 and 2048 rows");
   }
+
+  // Calibration's timing (ane_ffn::Measurement) of a split whose evaluation fails, on the program of a split of one
+  // step, throws the Neural Engine's refusal, as verify() does, which a start counts (engine::finishAneFfn).
+  ane::ProgramInstrumentation::arm({.failingEvaluation = 1});
+  const std::string timed = test::thrown<ane::Refused>([&] {
+    static_cast<void>(ane_ffn::Measurement(backend, linear, model.layers, buffers.ffn, buffers.hidden, nullptr)
+                          .chunks({kAneUnits, 0}));
+  });
+  if (timed != "ANE FFN split of 2048 rows failed (an evaluation failed)")
+    fail("a failed evaluation in calibration's timing threw " + timed);
+  section("faults: a failed evaluation in calibration's timing is the Neural Engine's refusal");
 
   // A program that does not load again after the idle release.
   ane::ProgramInstrumentation::arm({.failingLoad = true});

@@ -27,7 +27,9 @@ grew with load: 3.8× at four concurrent 32K requests on the 35B. The
 [launch post](https://inco.ai/blog/splash/) has the method and the full
 comparison against oMLX, Lily, uzu, and Ollama.
 
-For repeatable measurements on your Mac, see [local benchmarks](validate.md#local-benchmarks).
+For repeatable measurements on your Mac, see [local benchmarks](validate.md#local-benchmarks);
+to time other engines on it the same way, see
+[speed against other engines](validate.md#speed-against-other-engines).
 
 ## GGUF against llama.cpp
 
@@ -83,6 +85,13 @@ Inkling-2-Mini's row is four 256-token answers to a code prompt over two
 starts, with its vision tower loaded and its experts, 10.2 GiB, all in memory;
 prose answers decoded at 53 to 59 tokens a second, and a 2,890-token prompt
 prefilled in 2.6 s.
+
+`Qwen4-35B-A3B-GGUF:UD-Q4_K_M`, the desktop app's recommended model from 24 GB
+Macs up, serves on them too: its routed experts and its 11.5 GB PLE table
+stream from the SSD (`--expert-memory` and `--ple-memory` auto), so it decodes
+more slowly than on a Mac of 36 GB or more.
+It has no row above, as it has not been measured on a 24 GB Mac; measured under
+a 24 GB Mac's memory budget on an M5 Max, it loaded and passed every check.
 
 The context column reports capacity, not the prompt length of the decode
 measurement. The SSD cache, on by default, sets its state staging aside within

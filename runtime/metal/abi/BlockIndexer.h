@@ -50,8 +50,20 @@
 #define BLOCK_INDEXER_SCORE_ROWS 8u
 #define BLOCK_INDEXER_SCORE_BLOCKS 32u
 #define BLOCK_INDEXER_SCORE_THREADS 256u
-// The select kernel's threads, a threadgroup per row.
+// The select kernel's threads, a threadgroup per row, and its sharded long-
+// context scratch layout per row: up to BLOCK_INDEXER_SELECT_MAX_SHARDS
+// 2048-bin histograms, a 16-byte aligned candidate counter, and up to
+// BLOCK_INDEXER_SELECT_MAX_CANDIDATES (score, block) pairs.
 #define BLOCK_INDEXER_SELECT_THREADS 1024u
+#define BLOCK_INDEXER_SELECT_SHARD_THREADS 256u
+#define BLOCK_INDEXER_SELECT_HIST_BINS 2048u
+#define BLOCK_INDEXER_SELECT_MAX_SHARDS 8u
+#define BLOCK_INDEXER_SELECT_MAX_CANDIDATES 8192u
+#define BLOCK_INDEXER_SELECT_COUNT_OFFSET (BLOCK_INDEXER_SELECT_MAX_SHARDS * BLOCK_INDEXER_SELECT_HIST_BINS * 4u)
+#define BLOCK_INDEXER_SELECT_META_OFFSET (BLOCK_INDEXER_SELECT_COUNT_OFFSET + 16u)
+#define BLOCK_INDEXER_SELECT_CANDS_OFFSET (BLOCK_INDEXER_SELECT_COUNT_OFFSET + 32u)
+#define BLOCK_INDEXER_SELECT_SCRATCH_ROW_BYTES \
+  (BLOCK_INDEXER_SELECT_CANDS_OFFSET + BLOCK_INDEXER_SELECT_MAX_CANDIDATES * 8u)
 // How far past a row's own tail block the block lists of the tile that holds
 // it read its bitmap (attention_block_lists, metal/abi/PagedAttention.h): a
 // tile of at most SPLASH_ATTENTION_BLOCK_ROW_BITS rows lists up to its last
@@ -114,10 +126,22 @@ struct BlockIndexerTreeParams {
   uint32_t score_stride;
   uint32_t index_offset;
   float rope_scale;
+  uint32_t select_shards;
 };
 
-static_assert(sizeof(BlockIndexerTreeParams) == 28 + 8 * SPLASH_MAXIMUM_BATCH_WIDTH,
+static_assert(sizeof(BlockIndexerTreeParams) == 32 + 8 * SPLASH_MAXIMUM_BATCH_WIDTH,
               "block indexer tree parameters are the same size on both sides");
+
+// A verify step's projection and pool in one dispatch
+// (block_indexer_project_pool_tree): the pool's parameters, and the step's
+// rows the projection's layout reaches.
+struct BlockIndexerTreeProjectParams {
+  BlockIndexerTreeParams tree;
+  uint32_t rows;
+};
+
+static_assert(sizeof(BlockIndexerTreeProjectParams) == sizeof(BlockIndexerTreeParams) + 4,
+              "block indexer tree projection parameters are the same size on both sides");
 
 // A sequence's pending keys after its first `retained` rows from
 // first_position (block_indexer_pending): the keys of the rows' last block
@@ -136,15 +160,18 @@ static_assert(sizeof(BlockIndexerPendingParams) == 8,
 // first_position[l]; a layer's keys and block keys `layer_rows` rows after
 // the layer's before it, from the step's row 0; attention layer a's index
 // a * index_layer_bytes bytes into every index entry's plane
-// (kv::PageStorage::indexLayerBytes).
+// (kv::PageStorage::indexLayerBytes). With fold_rows set (a decode capture's
+// fold), the pending keys after each path's first fold_rows rows alone, and
+// none of the index.
 struct BlockIndexerCommitParams {
   uint32_t lanes;
   uint32_t layer_rows;
   uint32_t index_layer_bytes;
+  uint32_t fold_rows;
   uint32_t first_position[SPLASH_MAXIMUM_BATCH_WIDTH];
 };
 
-static_assert(sizeof(BlockIndexerCommitParams) == 12 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
+static_assert(sizeof(BlockIndexerCommitParams) == 16 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
               "block indexer commit parameters are the same size on both sides");
 
 // One block to pool: its first token's logical position and RoPE position

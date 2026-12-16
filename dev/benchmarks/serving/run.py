@@ -637,6 +637,7 @@ def main(argv=None) -> int:
         "server_args": args.server_args,
         "scenario": args.scenario,
         "order": args.order_list if args.scenario == "churn" else None,
+        "minutes": args.minutes if args.scenario == "churn" else None,
         "repeat": args.repeat,
         "env": args.environment,
         "conversation_options": args.conversation_options

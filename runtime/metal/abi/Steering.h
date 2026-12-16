@@ -1,8 +1,11 @@
 #pragma once
 
-// Parameters of the projective steer kernel (kernels/shared/steer_project.metal,
-// ops/Steering.cpp): a layer's residual rows, fp32, are projected off one
-// unit-norm direction, h <- h - alpha (h . d) d, a threadgroup a row.
+// Parameters of the projective steer kernels (kernels/shared/steer_project.metal,
+// ops/Steering.cpp): a layer's rows projected off unit-norm directions. fp32
+// residual rows and bf16 attention-writer rows use SteerParams, a threadgroup a
+// row. A hyper-connection fold uses SteerFoldParams over fp32 streams
+// [rows][streams][hidden]: the projection of the streams' mean is subtracted
+// from every stream copy.
 #ifdef __METAL_VERSION__
 #include <metal_stdlib>
 #else
@@ -22,3 +25,12 @@ struct SteerParams {
 };
 
 static_assert(sizeof(SteerParams) == 16, "Steer parameters are 16 bytes on both sides");
+
+struct SteerFoldParams {
+  uint32_t rows;
+  uint32_t hidden;
+  uint32_t streams;
+  float alpha;
+};
+
+static_assert(sizeof(SteerFoldParams) == 16, "Steer fold parameters are 16 bytes on both sides");

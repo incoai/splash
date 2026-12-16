@@ -1047,6 +1047,22 @@ kernel void decode_sample_penalize(
   }
 }
 
+// Each lane's excluded token (ExcludedTokenParams), one thread a lane: its
+// logit in every row of the lane becomes -inf, a logit no selection takes,
+// after the penalties rewrote the rows.
+kernel void decode_sample_exclude(
+    device float *logits [[buffer(0)]],
+    device const SplashLaneRows *lane_rows [[buffer(1)]],
+    constant ExcludedTokenParams &params [[buffer(2)]],
+    uint lane [[threadgroup_position_in_grid]]) {
+  const uint token = params.token[lane];
+  if (token >= params.vocabulary)
+    return;
+  const SplashLaneRows rows = lane_rows[lane];
+  for (uint row = 0; row < rows.rows; ++row)
+    logits[ulong(rows.first + row) * params.vocabulary + token] = -INFINITY;
+}
+
 inline bool top_beats(float value, uint token, float other, uint other_token) {
   return value > other || (value == other && token < other_token);
 }
@@ -2124,11 +2140,13 @@ kernel void decode_accept_tree(
   for (uint i = 0; i < kept; ++i) {
     const uint token = selected[path[i]];
     selected[i] = token;
-    if (stop_token(params.stop_tokens, token))
+    if (stop_token(params.stop_tokens, token) ||
+        (token != SPLASH_NO_TOKEN &&
+         (token == params.thinking_close[batch] || token == params.thinking_also_ends[batch])))
       kept = i + 1;
   }
-  // Where the lane's cap or a stop token cuts its path, every token it
-  // retains is a proposal it accepted.
+  // Where the lane's cap, a stop token or the end of strict thinking cuts its
+  // path, every token it retains is a proposal it accepted.
   accepted_count[batch] = min(accepted, kept);
   retained[batch] = kept;
   retained_rows[batch] = nodes[path[kept - 1]].ancestors;

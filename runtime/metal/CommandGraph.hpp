@@ -9,6 +9,7 @@
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -157,6 +158,7 @@ public:
   void host(std::function<void()> work, std::function<void(const HostStepTiming &)> timed = {},
             HostStepGpu gpu = HostStepGpu::Idle, std::function<void()> then = {},
             const std::function<void()> &beside = {}, std::vector<MetalBuffer> writes = {}) {
+    joinHost();
     const size_t step = events_.size(), before = dispatches_.size();
     events_.push_back({before, {}, 0, EventStep::Kind::Host, std::move(work), std::move(timed), gpu,
                        std::move(then), 0, std::move(writes)});
@@ -164,6 +166,22 @@ public:
     beside();
     if (events_.size() != step + 1) throw std::logic_error("a host step's beside work adds dispatches only");
     events_[step].beside = dispatches_.size() - before;
+  }
+  // A host step as host() adds one, whose beside dispatches are those added
+  // after it up to joinHost() or the next event step, whoever encodes them:
+  // a decode step stages its PLE rows beside its target's work up to their
+  // gather (model/Qwen4Steps.cpp).
+  void hostBeside(std::function<void()> work, HostStepGpu gpu, std::vector<MetalBuffer> writes) {
+    host(std::move(work), {}, gpu, {}, {}, std::move(writes));
+    openHost_ = events_.size() - 1;
+  }
+  // Ends the beside dispatches of the step hostBeside() added, if they are
+  // still open, at the dispatches added so far: the work added after them
+  // waits for the step.
+  void joinHost() {
+    if (!openHost_) return;
+    events_[*openHost_].beside = dispatches_.size() - events_[*openHost_].before;
+    openHost_.reset();
   }
 
   [[nodiscard]] bool empty() const noexcept { return dispatches_.empty(); }
@@ -235,6 +253,7 @@ private:
   }
 
   void step(SharedEvent event, uint64_t value, EventStep::Kind kind) {
+    joinHost();
     events_.push_back({dispatches_.size(), std::move(event), value, kind});
   }
 
@@ -243,6 +262,8 @@ private:
   size_t payloadUsed_ = 0;
   std::vector<ComputeDispatch> dispatches_;
   std::vector<EventStep> events_;
+  // The host step whose beside dispatches are open (hostBeside).
+  std::optional<size_t> openHost_;
   bool preparesAlternates_ = false;
 };
 

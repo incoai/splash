@@ -117,8 +117,8 @@ int main(int argc, char **argv) {
     constexpr uint32_t hidden = 2304;
     const DraftAttentionShape shape{hidden,
                                     draft_dynamic_width(hidden),
-                                    SPLASH_DRAFT_QKV_WIDTH,
-                                    SPLASH_DRAFT_ATTENTION_WIDTH,
+                                    draft_qkv_width(SPLASH_DRAFT_QUERY_HEADS, SPLASH_DRAFT_KV_HEADS),
+                                    draft_attention_width(SPLASH_DRAFT_QUERY_HEADS),
                                     SPLASH_DRAFT_QUERY_HEADS,
                                     SPLASH_DRAFT_KV_HEADS,
                                     SPLASH_DRAFT_HEAD_DIMENSION};
@@ -154,10 +154,12 @@ int main(int argc, char **argv) {
       std::vector<CommandGraph> graphs;
       for (const uint32_t splits : splitCounts) {
         const DraftAttentionPlan plan = DraftAttention::plan(shape, lanes, splits);
+        const MetalBuffer lengths =
+            backend.allocateBuffer(sizeof(DraftAttentionBatchParams), BufferStorage::Shared, "draft attention lengths");
+        DraftAttention::writeLengths(lengths, cacheLengths, plan);
         CommandGraph graph;
         for (const Layer &l : stream)
-          DraftAttention::addDecode(graph, {l.queries, l.keys, l.values, l.queryKeys, l.queryValues}, cacheLengths,
-                                    plan);
+          DraftAttention::addDecode(graph, {l.queries, l.keys, l.values, l.queryKeys, l.queryValues}, lengths, plan);
         graphs.push_back(std::move(graph));
       }
       // Every split count each round, after a warm-up of at least half a

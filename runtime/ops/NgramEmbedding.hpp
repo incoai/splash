@@ -1,7 +1,7 @@
 #pragma once
 
-// The n-gram embedding (kernels/shared/ngram_embedding.metal),
-// Qwen3.8-Flash-Next's PLE: the GPU's hash of a step's n-grams into table
+// The n-gram embedding (kernels/shared/ngram_embedding.metal), the Qwen4
+// architecture's PLE: the GPU's hash of a step's n-grams into table
 // rows, and the gate and dilated convolution through which the rows'
 // projections reach each stream of a hyper-connected residual
 // (ops/HyperConnection.hpp). Its table's gather is ops::Embedding's and its
@@ -76,8 +76,18 @@ struct NgramEmbedding final {
                         std::span<const metal::MetalBuffer> historyIn, std::span<const metal::MetalBuffer> historyOut,
                         metal::MetalBuffer paths, NgramShape shape, metal::MetalBuffer layout,
                         const LayoutRows &rows);
+  // A decode capture's fold of one lane (`path`, its accepted path, and
+  // `layout`, its SplashLaneRows of the step's `stepRows` rows in
+  // convolutionInput): the history after the path's first `pathRows` rows,
+  // from `historyIn`, the lane's history before the step, into `fold`, bit
+  // for bit the history addCommit writes where the lane retained exactly
+  // those rows, by the same kernel. A path of fewer rows leaves the fold as
+  // it was.
+  static void addFold(metal::CommandGraph &graph, metal::MetalBuffer convolutionInput, metal::MetalBuffer historyIn,
+                      metal::MetalBuffer fold, metal::MetalBuffer path, NgramShape shape, metal::MetalBuffer layout,
+                      uint32_t stepRows, uint32_t pathRows);
   // The table rows of each lane's rows of a verify step (`step`) by the hash
-  // `params` describes, whose lane count it sets.
+  // `params` describes, whose lane and row counts it sets.
   static void addHash(metal::CommandGraph &graph, NgramHashBuffers buffers, NgramHashParams params,
                       const StepRows &step, uint32_t heads);
 };

@@ -114,6 +114,12 @@ void DenseLinear::add(metal::CommandGraph &graph, const DenseWeights &weights, u
     graph.add(std::string(tile.name) + epilogueSuffix(epilogue), std::move(buffers),
               DenseLinearParams{rows, outputSize, inputSize, 0},
               {(rows + tile.rows - 1) / tile.rows, outputSize / tile.columns, 1}, {tile.simdgroups * 32, 1, 1});
+    // The tiles other rows take: either 64 x 64 one, and the 64 x 128 one
+    // where the projection has its inputs (tileOf).
+    if (graph.preparesAlternates())
+      for (const DenseTile *other : {&kEight, &kSquare, &kWide})
+        if (other != &tile && (other != &kWide || inputSize >= calibration_.denseTile.wideInputs))
+          graph.alternate(std::string(other->name) + epilogueSuffix(epilogue));
     return;
   }
   // The planes' tile: the output's bias, and its scale where the epilogue
@@ -136,6 +142,9 @@ void DenseLinear::add(metal::CommandGraph &graph, const DenseWeights &weights, u
   };
   if (whole) dispatch(name, 0, whole);
   if (whole < rows) dispatch(name + "_bounded", whole, rows);
+  // The instance other rows and outputs take.
+  if (graph.preparesAlternates())
+    graph.alternate(whole ? name + "_bounded" : name);
 }
 
 } // namespace splash::ops

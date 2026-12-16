@@ -31,7 +31,8 @@ static_assert(sizeof(GDNPrefillParams) == 4,
 // out_proj input columns: without it a key head's value heads stay adjacent
 // (head h at h); with it, the tiled order of GGUFs puts head h at
 // (h % heads per key) * key heads + h / heads per key. GDN_SIGMOID_GATE gates
-// the normalized output by sigmoid(z) (Qwen3.8-Flash-Next) instead of silu(z).
+// the normalized output by sigmoid(z) (the Qwen4 architecture) instead of
+// silu(z).
 #define GDN_TILED_HEADS 1u
 #define GDN_SIGMOID_GATE 2u
 struct GDNGatePrefillParams {
