@@ -162,6 +162,11 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
           result.cacheHistorySpacingTokens < Cache::kSparseHistoryFloorTokens)
         throw UsageError("--cache-history-spacing requires a token count of at least " +
                          std::to_string(Cache::kSparseHistoryFloorTokens));
+    } else if (option == "--cache-idle-seconds") {
+      if (!parsePositive(value, result.cacheIdleSeconds) ||
+          result.cacheIdleSeconds < Cache::kIdleHorizonFloorSeconds)
+        throw UsageError("--cache-idle-seconds requires a number of seconds of at least " +
+                         std::to_string(Cache::kIdleHorizonFloorSeconds));
     } else if (option == "--cache-dir") {
       if (value.empty())
         throw UsageError("--cache-dir requires a directory");
@@ -234,6 +239,8 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
   if (result.cacheHistorySpacingTokens != Cache::kSparseHistoryTokens && !result.maxCacheDisk.automatic &&
       !result.maxCacheDisk.bytes)
     throw UsageError("--cache-history-spacing requires an SSD cache, which MAX_CACHE_DISK_BYTES 0 turns off");
+  if (result.cacheIdleSeconds && !result.persistentCache)
+    throw UsageError("--cache-idle-seconds requires --persistent-cache on");
   if (!result.cacheRoot.empty() && !result.persistentCache)
     throw UsageError("--cache-dir requires --persistent-cache on");
   result.modelRoot = requireModelRoot(argv[2]);

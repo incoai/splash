@@ -48,6 +48,9 @@ struct NativeArguments final {
   // --cache-history-spacing TOKENS: how far apart sparse history writes a
   // conversation's earlier turns, from Cache::kSparseHistoryFloorTokens.
   uint32_t cacheHistorySpacingTokens = Cache::kSparseHistoryTokens;
+  // --cache-idle-seconds SECONDS: how long a point's only copy goes unused before a full SSD quota gives
+  // it up to a newer write (Cache::idleHorizon), from Cache::kIdleHorizonFloorSeconds; zero for never.
+  int64_t cacheIdleSeconds = 0;
   // --persistent-cache on|off: whether the cache tier keeps its files for the
   // next process, instead of temporary ones.
   bool persistentCache = false;

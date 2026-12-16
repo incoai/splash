@@ -254,6 +254,21 @@ OPTIONS = {
             ["--cache-history-spacing=auto"],
         ],
     ),
+    "--cache-idle": (
+        [
+            (["--cache-idle=off"], 0),
+            (["--cache-idle=60", "--persistent-cache"], 60),
+            (["--cache-idle=90m", "--persistent-cache"], 5400),
+            (["--cache-idle=6h", "--persistent-cache"], 21600),
+        ],
+        [
+            ["--cache-idle=6h"],
+            ["--cache-idle=59", "--persistent-cache"],
+            ["--cache-idle=0", "--persistent-cache"],
+            ["--cache-idle=-1h", "--persistent-cache"],
+            ["--cache-idle=auto", "--persistent-cache"],
+        ],
+    ),
     "--persistent-cache": (
         [
             (["--persistent-cache"], True),

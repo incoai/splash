@@ -33,6 +33,9 @@ _CONTEXT_UNITS = {"K": 1024, "M": 1000000}
 # (Cache::kSparseHistoryFloorTokens), as the engine reads it.
 DEFAULT_CACHE_HISTORY_SPACING = 8192
 MIN_CACHE_HISTORY_SPACING = 4096
+# The least --cache-idle takes, in seconds (Cache::kIdleHorizonFloorSeconds, as
+# the engine reads it); 0 is off, the engine's default.
+MIN_CACHE_IDLE_SECONDS = 60
 DEFAULT_MAX_REQUEST_BYTES = 128 * 1024 * 1024
 DEFAULT_QUEUE_SIZE = 32
 # The requests the engine decodes at once unless --max-concurrent-requests
@@ -126,6 +129,18 @@ def parse_cache_history_spacing(value):
             "such as 8K or 16K (K = 1024 tokens)"
         )
     return tokens
+
+
+def parse_cache_idle(value):
+    """--cache-idle in whole seconds, 0 for off."""
+    if value.strip().lower() == "off":
+        return 0
+    seconds = _duration_seconds(value)
+    if seconds is None or seconds < MIN_CACHE_IDLE_SECONDS:
+        raise argparse.ArgumentTypeError(
+            "must be off or a duration of at least 1m, such as 6h or 90m"
+        )
+    return int(seconds)
 
 
 def _token_count(text):
@@ -858,6 +873,23 @@ SERVE_OPTIONS = (
         engine=EngineArgument("--cache-history-spacing"),
     ),
     ServeOption(
+        "--cache-idle",
+        "cache",
+        dict(
+            type=parse_cache_idle,
+            default=0,
+            metavar="DURATION",
+            help="how long the only copy of a conversation's point on the SSD "
+            "cache goes unused before a full quota gives it up to a newer "
+            "write, the one unused longest first: seconds, or with an s, m or "
+            "h suffix, e.g. 6h; off never does, and a full quota then refuses "
+            "new points of conversations in memory (default: off); needs "
+            "--persistent-cache",
+        ),
+        text=lambda seconds: "off" if not seconds else str(seconds),
+        engine=EngineArgument("--cache-idle-seconds"),
+    ),
+    ServeOption(
         "--persistent-cache",
         "cache",
         dict(
@@ -1253,6 +1285,8 @@ def check_serve_arguments(parser, args):
         )
     if args.cache_dir is not None and not args.persistent_cache:
         parser.error("--cache-dir needs --persistent-cache")
+    if args.cache_idle and not args.persistent_cache:
+        parser.error("--cache-idle needs --persistent-cache")
     if args.recalibrate_ane and args.disable_ane:
         parser.error(
             "--recalibrate-ane needs the Neural Engine --disable-ane turns off"

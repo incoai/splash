@@ -117,6 +117,11 @@ void testServerCommandLines(const char *path) {
       {"disk", [](NativeArguments &read) { read.maxCacheDisk = {.bytes = 5 * kGiB}; }},
       {"disk_writes", [](NativeArguments &read) { read.maxCacheDiskWritesBytes = 200 * kGiB; }},
       {"history_spacing", [](NativeArguments &read) { read.cacheHistorySpacingTokens = 16384; }},
+      {"cache_idle",
+       [](NativeArguments &read) {
+         read.persistentCache = true;
+         read.cacheIdleSeconds = 21600;
+       }},
       {"persistent_auto", [](NativeArguments &read) { read.persistentCache = true; }},
       {"persistent",
        [](NativeArguments &read) {
@@ -220,6 +225,7 @@ void testServerCommandLines(const char *path) {
            read.maxCacheDisk.bytes == meant.maxCacheDisk.bytes &&
            read.maxCacheDiskWritesBytes == meant.maxCacheDiskWritesBytes &&
            read.cacheHistorySpacingTokens == meant.cacheHistorySpacingTokens &&
+           read.cacheIdleSeconds == meant.cacheIdleSeconds &&
            read.persistentCache == meant.persistentCache && read.cacheRoot == meant.cacheRoot &&
            read.kvFormat == meant.kvFormat && read.stateFormat == meant.stateFormat &&
            read.exactCachedStates == meant.exactCachedStates &&
@@ -394,6 +400,12 @@ void testRefusals() {
           "--cache-history-spacing requires an SSD cache, which MAX_CACHE_DISK_BYTES 0 turns off");
   require(parse(model, {"auto", "auto", "--cache-history-spacing", "4096"}).cacheHistorySpacingTokens == 4096,
           "--cache-history-spacing did not take its floor");
+  for (const char *idle : {"59", "0", "6h", "-1", ""})
+    refuses({"auto", "auto", "--persistent-cache", "on", "--cache-idle-seconds", idle},
+            "--cache-idle-seconds requires a number of seconds of at least 60");
+  refuses({"auto", "auto", "--cache-idle-seconds", "21600"}, "--cache-idle-seconds requires --persistent-cache on");
+  require(parse(model, {"auto", "auto", "--persistent-cache", "on", "--cache-idle-seconds", "60"}).cacheIdleSeconds == 60,
+          "--cache-idle-seconds did not take its floor");
   refuses({"auto", "auto", "--max-memory", "32G"},
           "unexpected argument --max-memory");
   for (const char *memory : {"0", "32G", "-1"})

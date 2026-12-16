@@ -941,11 +941,19 @@ public:
   // frees a fraction of its pages at thousands of visits a page
   // (testATailSearchCostsItsWindow holds the floor to its bounds).
   static constexpr uint32_t kSparseHistoryFloorTokens = 4096;
+  // The least idle horizon --cache-idle-seconds takes: CacheRecency samples its order once a minute, so a
+  // shorter one would measure nothing.
+  static constexpr int64_t kIdleHorizonFloorSeconds = 60;
   // Sparse history's spacing in tokens: --cache-history-spacing
   // (RuntimeResourcesConfig), and tests whose chains of a few dozen pages
   // reach it (cache-property runs it at 4 to 8 pages).
   void sparseHistory(uint32_t tokens) noexcept { sparseHistoryTokens_ = tokens; }
   [[nodiscard]] uint32_t sparseHistoryTokens() const noexcept { return sparseHistoryTokens_; }
+  // A full SSD quota gives up a point's only copy, the one used longest ago, to any write once that point
+  // has gone unused for `seconds`, as a least-recently-used cache turns over (0: it never does). Points
+  // used since then keep the room: a quota that holds nothing older refuses a new point as before.
+  void idleHorizon(int64_t seconds) noexcept { idleHorizonSeconds_ = seconds; }
+  void recencyClock(std::function<int64_t()> clock) { recency_.setClock(std::move(clock)); }
 
   // The cache as a source of the units the memory ledger takes, in the order
   // of its walk: free pages first (an empty extent, then compaction toward
@@ -2274,6 +2282,7 @@ private:
   std::vector<uint64_t> brokenCopies_;
   std::function<void()> diskMeasure_;
   CacheRecency recency_;
+  int64_t idleHorizonSeconds_ = 0;
   KvCache kv_;
   StateCache states_;
   std::unordered_map<uint64_t, Request> requests_;
