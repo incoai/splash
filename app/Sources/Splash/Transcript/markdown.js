@@ -64,36 +64,75 @@ const markdown = (() => {
     };
   }
 
-  // Math as the model wrote it, \( \), \[ \] or $$ $$ around it: the page draws no formulas, and
-  // Markdown takes their backslashes for escapes and their * and _ for emphasis, which breaks
-  // them. Each is its text whole, its marks with it, in code's type; a line that starts with one
-  // is a block of it to the line that ends it, or, while that has not come, to the end of its
-  // paragraph, so that a formula that streams draws as one from its first line. A single $ is
-  // left alone, as prices take it, and so is a $$ with another $ beside it, as a tier of price
-  // writes it ($$$).
-  const mathMarks = [['$$', '$$'], ['\\[', '\\]'], ['\\(', '\\)']];
+  // Protect TeX from Markdown's escapes and emphasis. Only the first two pairs
+  // start display blocks. Keep incomplete blocks together as they stream.
+  const formulas = bounded(400);
+  const mathMarks = [['$$', '$$'], ['\\[', '\\]'], ['\\(', '\\)'], ['$', '$']];
 
-  // Whether `src` holds `mark` at `at` as a mark: a $$ with no $ beside it, or another mark.
+  // Single dollars must touch their contents. A closing dollar before a digit
+  // usually starts another price. Skip escaped dollars inside the expression.
+  const dollars = /\$(?!\s)(?:[^$\\\n]|\\[^\n])+(?<!\s)\$(?![\d$])/y;
+
+  function formula(token) {
+    const source = token.content;
+    const tag = token.block ? 'pre' : 'code';
+    const literal = () => `<${tag} class="math">${escape(source)}</${tag}>`;
+    if (!token.markup) return literal();
+    let html = formulas.get(source);
+    if (html === undefined) {
+      const size = token.markup.length;
+      const tex = source.trim().slice(size, -size).trim();
+      if (!tex) return literal();
+      try {
+        html = window.katex.renderToString(tex, {
+          output: 'mathml', displayMode: token.markup === '$$' || token.markup === '\\[',
+          trust: false, maxSize: 20, maxExpand: 1000,
+        });
+      } catch {
+        return literal();
+      }
+      formulas.set(source, html);
+    }
+    return html;
+  }
+
+  // Match whole runs of dollars so price tiers like $$$ stay literal.
   const markAt = (src, at, mark) =>
-    src.startsWith(mark, at) && !(mark === '$$' && (src[at - 1] === '$' || src[at + 2] === '$'));
+    src.startsWith(mark, at) && !(mark.startsWith('$') && (src[at - 1] === '$' || src[at + mark.length] === '$'));
+
+  function inlineEnd(state, open, close) {
+    if (open === '$') {
+      dollars.lastIndex = state.pos;
+      return dollars.test(state.src) ? dollars.lastIndex : -1;
+    }
+    // Remember the last closer so repeated unmatched openers cost one search per paragraph.
+    const last = state.mathLast ??= {};
+    last[close] ??= state.src.lastIndexOf(close);
+    const from = state.pos + open.length;
+    if (from > last[close]) return -1;
+    const end = state.src.indexOf(close, from);
+    return end > from && markAt(state.src, end, close) ? end + close.length : -1;
+  }
 
   function math(parser) {
     parser.inline.ruler.before('escape', 'math', (state, silent) => {
       const marks = mathMarks.find(([open]) => markAt(state.src, state.pos, open));
       if (!marks) return false;
       const [open, close] = marks;
-      const from = state.pos + open.length;
-      // An open mark after the text's last close mark has none. Where that is, kept on the text's
-      // inline state, makes a paragraph of open marks that never close cost one search, not one
-      // through the rest of it from each.
-      const last = state.mathLast ??= {};
-      last[close] ??= state.src.lastIndexOf(close);
-      if (from > last[close]) return false;
-      const end = state.src.indexOf(close, from);
-      if (end <= from || end + close.length > state.posMax) return false;
-      if (!markAt(state.src, end, close)) return false;
-      if (!silent) state.push('math_inline', 'code', 0).content = state.src.slice(state.pos, end + close.length);
-      state.pos = end + close.length;
+      const end = inlineEnd(state, open, close);
+      if (end < 0 || end > state.posMax) {
+        // Markdown would drop the backslash of an unfinished \( or \[.
+        if (open.startsWith('$')) return false;
+        if (!silent) state.pending += open;
+        state.pos += open.length;
+        return true;
+      }
+      if (!silent) {
+        const token = state.push('math_inline', 'math', 0);
+        token.content = state.src.slice(state.pos, end);
+        token.markup = open;
+      }
+      state.pos = end;
       return true;
     });
     parser.block.ruler.before('fence', 'math', (state, start, end, silent) => {
@@ -103,9 +142,10 @@ const markdown = (() => {
       if (!marks) return false;
       const [open, close] = marks;
       const rest = first.slice(open.length).trimEnd();
-      let closed = rest.endsWith(close);
+      const firstClose = rest.indexOf(close);
+      let closed = firstClose >= 0;
       // A formula that ends within its first line, before more of it, is the line's.
-      if (!closed && rest.includes(close)) return false;
+      if (closed && firstClose + close.length !== rest.length) return false;
       if (silent) return true;
       let line = start;
       while (!closed && ++line < end) {
@@ -119,12 +159,13 @@ const markdown = (() => {
       state.line = closed ? line + 1 : line;
       const token = state.push('math_block', 'pre', 0);
       token.content = state.getLines(start, state.line, state.blkIndent, false);
+      if (closed) token.markup = open;
       token.map = [start, state.line];
       token.block = true;
       return true;
     }, {alt: ['paragraph', 'reference', 'blockquote', 'list']});
-    parser.renderer.rules.math_inline = (tokens, index) => `<code class="math">${escape(tokens[index].content)}</code>`;
-    parser.renderer.rules.math_block = (tokens, index) => `<pre class="math">${escape(tokens[index].content)}</pre>\n`;
+    parser.renderer.rules.math_inline = (tokens, index) => formula(tokens[index]);
+    parser.renderer.rules.math_block = (tokens, index) => formula(tokens[index]) + '\n';
   }
 
   function configured(parser) {

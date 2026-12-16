@@ -202,7 +202,16 @@ model or with the context length on Auto. Its chat is its own, not the chat page
 `/v1/chat/completions` and keeps each conversation as a JSON file in
 `~/Library/Application Support/Splash/Chats`, its attachments as files of their
 own in that folder's `Attachments`, so a conversation outlives a switch of
-models. A message attaches images and PDFs, a PDF shown by its name and pages,
+models.
+
+The Mac app renders LaTeX in assistant replies offline with KaTeX and WebKit’s
+native MathML. Use `\(…\)` or `$…$` for inline math and `\[…\]` or `$$…$$`
+for display math. Each equation appears as its closing mark arrives.
+Single dollars must touch the formula, and a closing dollar cannot precede
+a digit, so prices like $5 and $10 stay text. Code and invalid formulas
+stay literal. The app saves and copies the original reply.
+
+A message attaches images and PDFs, a PDF shown by its name and pages,
 where the model takes them, and is held back where the limits `/v1/models`
 gives leave them out. Each chat keeps its own draft, the new chat too, kept in
 that folder's `Drafts.plist` a second after the typing pauses and as the app
@@ -241,6 +250,14 @@ chat page's (`server/favicon.svg`). `make check-app` runs its tests, one at a
 time; with `SPLASH_RUNTIME` naming a packaged runtime and `SPLASH_APP_MODELS`
 installed models, they also drive the app end to end and, with
 `SPLASH_APP_SNAPSHOTS`, render its windows to that folder.
+
+If SwiftPM stops at SwiftTerm’s `Shaders.metal` because Xcode lacks the
+Metal Toolchain, you can run the transcript tests with SwiftPM’s native
+build system, which copies the shader as a resource:
+
+```sh
+swift test --package-path app --build-system native --no-parallel --filter TranscriptTests
+```
 
 ### Updates
 
