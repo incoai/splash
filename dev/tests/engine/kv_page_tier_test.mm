@@ -675,9 +675,9 @@ void persistentRoundTrip(metal::MetalBackend &backend, engine::MemoryGovernor &g
     std::vector<std::shared_ptr<engine::KvDiskSlot>> kept;
     for (uint32_t page = 0; page < 2; ++page) {
       kept.push_back(tier.acquireSlot(kBase, cached, nullptr));
-      auto demotion = tier.demote(std::array<uint32_t, 1>{page}, kept.back(), kBase, WriteClass::Spill, {});
+      auto demotion = tier.demote(std::array<uint32_t, 1>{page}, kept.back(), kBase, WriteClass::Spill, {},
+                                  std::vector<std::byte>(8, std::byte{static_cast<uint8_t>(page + 1)}));
       require(demotion != nullptr, "a demotion was refused");
-      tier.label(kept.back(), kBase, std::vector<std::byte>(8, std::byte{static_cast<uint8_t>(page + 1)}));
       runUntilReady(tier, *demotion);
       require(demotion->finish(), "a demotion failed");
     }
