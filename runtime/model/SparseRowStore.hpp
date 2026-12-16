@@ -149,6 +149,12 @@ struct SparseRowStoreOptions final {
   std::chrono::milliseconds warmWait{60'000};
   // How often the store looks whether a warmed table is still in memory.
   std::chrono::milliseconds warmCheck{10'000};
+  // The memory pressure level the warm loop obeys, as the system reports it
+  // (kern.memorystatus_vm_pressure_level: DISPATCH_MEMORYPRESSURE_NORMAL 1,
+  // _WARN 2, _CRITICAL 4). Empty reads the kernel's at every check. Tests
+  // inject a level, so that the loop's wait under critical and its re-reads
+  // under warning can be checked on any host.
+  std::optional<uint32_t> pressureLevel{};
   // --ple-file-cache as asked: the table's reader, a GGUF's (openRowReader)
   // or a checkpoint's (SafetensorsTarget's TableReader), reads its rows as
   // it takes on this Mac (tableFileCacheOf); off, every read is uncached.

@@ -13,6 +13,7 @@
 #include "model/SparseRowStore.hpp"
 #include "model/WeightSource.hpp"
 
+#include <dispatch/dispatch.h>
 #include <fcntl.h>
 #include <mach/mach.h>
 #include <sys/mman.h>
@@ -650,6 +651,76 @@ bool dropFromMemory(const std::filesystem::path &path, uint64_t bytes) {
   return std::ranges::any_of(states, [](char state) { return !(state & MINCORE_INCORE); });
 }
 
+// A reader whose table's pages are all out of memory: every check of the
+// warm loop finds them missing, and the store reads them again (or, under
+// critical pressure, waits). Counts its resident samples and re-reads.
+class DroppedReader final : public RowReader {
+public:
+  explicit DroppedReader(std::vector<uint8_t> bytes) : bytes_(std::move(bytes)) {}
+  WeightReads read(uint64_t offset, std::span<uint8_t> out) override {
+    std::memcpy(out.data(), bytes_.data() + offset, out.size());
+    return WeightReads::Uncached;
+  }
+  void checkUnchanged() override {}
+  [[nodiscard]] uint64_t size() const override { return bytes_.size(); }
+  bool warm(uint64_t, uint64_t) override { return true; }
+  [[nodiscard]] std::optional<bool> resident(uint64_t) override {
+    samples.fetch_add(1);
+    return false;
+  }
+  uint64_t warmMissing(uint64_t, uint64_t bytes, const std::function<uint64_t()> &room) override {
+    rewarms.fetch_add(1);
+    return std::min(bytes, room());
+  }
+  // The samples keepWarm takes of its table (512 pages per check) and the
+  // re-reads it made.
+  std::atomic<uint64_t> samples{0}, rewarms{0};
+
+private:
+  std::vector<uint8_t> bytes_;
+};
+
+// keepWarm under pressure: critical pressure waits for the re-reads (the Mac
+// has no room for the table's pages at all, and a re-read then only contends
+// with the engine's memory claims), while warning still reads them: pages
+// left cold every check leave the table's rows cold too, and a cold Qwen4
+// PLE stage takes 1.1-1.4 ms a decode cycle against 0.2 ms of resident ones.
+void warmsUnderMemoryPressure() {
+  const uint64_t rows = 4096;
+  const std::vector<uint8_t> bytes = randomBytes(kOffset + rows * rowBytes, 21);
+  const uint64_t tableBytes = rows * rowBytes;
+  constexpr uint32_t kSamplesPerCheck = 512; // keepWarm's kWarmSamples
+  const auto storeOf = [&](uint32_t level, DroppedReader **probe) {
+    auto reader = std::make_unique<DroppedReader>(bytes);
+    *probe = reader.get();
+    SparseRowStoreOptions options = optionsOf(bytesFor(64, 64), 2, 64);
+    options.warmBytes = tableBytes;
+    options.warmCheck = std::chrono::milliseconds(5);
+    options.pressureLevel = level;
+    return std::make_unique<SparseRowStore>(tableOf(rows), std::move(reader), std::move(options));
+  };
+  {
+    DroppedReader *probe = nullptr;
+    const std::unique_ptr<SparseRowStore> store = storeOf(DISPATCH_MEMORYPRESSURE_WARN, &probe);
+    store->commit();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (!store->stats().rewarms && std::chrono::steady_clock::now() < deadline)
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    require(store->stats().rewarms > 0, "a store under warning pressure never read its dropped pages again");
+    require(probe->rewarms.load() == store->stats().rewarms &&
+                probe->samples.load() >= kSamplesPerCheck * store->stats().rewarms,
+            "a store under warning pressure re-read its table other than by checking it");
+  }
+  {
+    DroppedReader *probe = nullptr;
+    const std::unique_ptr<SparseRowStore> store = storeOf(DISPATCH_MEMORYPRESSURE_CRITICAL, &probe);
+    store->commit();
+    std::this_thread::sleep_for(std::chrono::milliseconds(300)); // many checks at 5 ms
+    require(probe->samples.load() >= kSamplesPerCheck, "a store under critical pressure stopped checking its table");
+    require(!store->stats().rewarms, "a store under critical pressure read its dropped pages again");
+  }
+}
+
 // A store whose options hold room for its table reads the table once into
 // the file cache (SparseRowStoreOptions::warmBytes): all of its bytes from a
 // file, none from a reader that cannot, none when the table is larger than
@@ -797,6 +868,7 @@ int main() {
       readsAnOpenFile(directory.path());
       readsRowsAcrossBlocks(directory.path());
       warmsTheTable(directory.path());
+      warmsUnderMemoryPressure();
       readsThroughTheFileCache(directory.path());
       keepsTheSourceIdentity(directory.path());
     }

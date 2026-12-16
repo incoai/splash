@@ -21,6 +21,7 @@
 #include <utility>
 #include <vector>
 
+#include <dispatch/dispatch.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <sys/mman.h>
@@ -414,7 +415,12 @@ struct SparseRowStore::Impl {
   // warmCheck the store asks whether kWarmSamples pages of the table, chosen
   // at random, are in memory, and reads the missing ones again once one is
   // not. A re-read keeps clear of the steps' stages (warmRoom) and waits
-  // while the system reports memory pressure. A table dropped again
+  // while the system reports critical pressure: under critical the Mac has no
+  // room for the table's pages at all, and a re-read then only contends with
+  // the engine's memory claims. Warning does not wait: under it the pages
+  // would otherwise stay cold every check, and a cold Qwen4 PLE stage takes
+  // 1.1-1.4 ms a decode cycle against 0.2 ms of resident ones, so the table
+  // reads again at the re-read's own backoff. A table dropped again
   // soon after a re-read is one the Mac has no room for: each re-read then
   // waits twice as many checks as the last, up to kWarmRestChecks, and a
   // table that stayed in memory that long starts over.
@@ -437,7 +443,9 @@ struct SparseRowStore::Impl {
         continue;
       }
       warmResident.store(bytes / kWarmSamples * in, std::memory_order_relaxed);
-      if (checks <= rest || memoryPressed()) continue;
+      if (checks <= rest || options.pressureLevel.value_or(systemPressureLevel()) >=
+                                DISPATCH_MEMORYPRESSURE_CRITICAL)
+        continue;
       const uint64_t read = reader->warmMissing(table.offset, bytes, [this] { return warmRoom(); });
       rewarms.fetch_add(1, std::memory_order_relaxed);
       rewarmedBytes.fetch_add(read, std::memory_order_relaxed);
@@ -471,11 +479,15 @@ struct SparseRowStore::Impl {
     }
     return 0;
   }
-  // Whether the system reports memory pressure (kern.memorystatus_vm_pressure_level above normal, 1).
-  [[nodiscard]] static bool memoryPressed() {
-    int level = 1;
+  // The system's memory pressure level (kern.memorystatus_vm_pressure_level):
+  // DISPATCH_MEMORYPRESSURE_NORMAL (1), _WARN (2) or _CRITICAL (4); normal
+  // where the kernel will not say. keepWarm waits its re-reads under critical
+  // only (SparseRowStoreOptions::pressureLevel).
+  [[nodiscard]] static uint32_t systemPressureLevel() {
+    uint32_t level = DISPATCH_MEMORYPRESSURE_NORMAL;
     size_t size = sizeof level;
-    return !sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &size, nullptr, 0) && level > 1;
+    if (!sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &size, nullptr, 0)) return level;
+    return DISPATCH_MEMORYPRESSURE_NORMAL;
   }
 
   // Cache operations, under cacheMutex.
