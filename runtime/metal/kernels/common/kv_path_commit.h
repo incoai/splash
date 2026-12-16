@@ -25,10 +25,10 @@ inline void splash_path_commit_phase(device const SplashKvPage *page_table, uint
                                      SplashKvLayer kv, uint head, uint dimension) {
   using Bytes = SplashKvPageBytes<KVHeads, HeadDim, CacheElement>;
   const SplashKvAddressing<KVHeads, HeadDim, CacheElement> addressing(kv, head);
-  // The source and target page tensors, cached by page: depths move in
-  // rising order, so consecutive moves usually stay within one page pair,
-  // and the addressing (index-table load, extent walk, index multiply)
-  // runs once per page change instead of per depth, at identical bases.
+  // Rows and compacted depths increase monotonically. Reuse each page's
+  // tensor bases until its logical page changes; the page table and
+  // addressing stay fixed for this dispatch. Both keys are uniform within
+  // the threadgroup, but source and target can change independently.
   uint source_page = ~0u, target_page = ~0u;
   SplashKvPageTensors<CacheElement> source{}, target{};
   for (uint depth = 0, rows = path; rows; ++depth, rows &= rows - 1) {

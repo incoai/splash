@@ -3,6 +3,7 @@
 #include "TestChecks.hpp"
 #include "ops/AttentionPlanning.hpp"
 #include "ops/PagedAttention.hpp"
+#include "ops/RelativeAttention.hpp"
 #include "model/RopeScaling.hpp"
 #include "ops/RoPE.hpp"
 
@@ -2188,15 +2189,22 @@ void ropeTargetScaling(metal::MetalBackend &backend) {
 // leaves, lanes whose paths are chains (lane 0 the anchor alone, lane 3 every
 // row, lane 4 three rows) and the layers and heads around the moved ones. A
 // batch's lanes' blocks straddle pages of three extents, through tables of
-// scattered pages.
-void checkPathCommit(metal::MetalBackend &backend, kv::Layout layout) {
+// scattered pages. The boundary sweep moves alternating rows with starting
+// offsets 25 through 32: source and target cross pages on different moves,
+// so either cached tensor base can change while the other remains valid.
+void checkPathCommit(metal::MetalBackend &backend, kv::Layout layout, bool boundarySweep, bool relative = false) {
   layout.attentionLayers = 3;
-  const std::string what = std::string("KV path commit ") + std::string(kv::formatName(layout.format)) + " kv" +
+  const auto addPathCommit = relative ? ops::RelativeAttention::addPathCommit : ops::PagedAttention::addPathCommit;
+  const std::string what = std::string(relative ? "relative KV path commit " : "KV path commit ") +
+                           std::string(kv::formatName(layout.format)) + " kv" +
                            std::to_string(layout.kvHeads) + " d" + std::to_string(layout.headDimension) +
-                           (layout.valuesTokenMajor ? " token-major values" : "");
+                           (layout.valuesTokenMajor ? " token-major values" : "") +
+                           (boundarySweep ? " independent page transitions" : "");
   constexpr uint32_t kLanes = SPLASH_MAXIMUM_BATCH_WIDTH, kRows = SPLASH_TARGET_VERIFY_ROWS;
-  const std::array<uint32_t, kLanes> committed{0, 25, 63, 100, 7, 30, 130, 255};
-  const std::array<uint32_t, kLanes> paths{0b1,
+  const std::array<uint32_t, kLanes> committed = boundarySweep
+      ? std::array<uint32_t, kLanes>{25, 26, 27, 28, 29, 30, 31, 32}
+      : std::array<uint32_t, kLanes>{0, 25, 63, 100, 7, 30, 130, 255};
+  std::array<uint32_t, kLanes> paths{0b1,
                                            0b10001101,
                                            0b1000001000100001,
                                            test::chainPath(kRows),
@@ -2204,6 +2212,7 @@ void checkPathCommit(metal::MetalBackend &backend, kv::Layout layout) {
                                            0b1000000000000001,
                                            0b0101010101010101,
                                            0b0110000000000011};
+  if (boundarySweep) paths.fill(0b0101010101010101);
   std::array<std::vector<uint32_t>, kLanes> pages;
   uint32_t total = 0;
   for (uint32_t lane = 0; lane < kLanes; ++lane) total += (committed[lane] + kRows + kv::kPageTokens - 1) / kv::kPageTokens;
@@ -2250,7 +2259,7 @@ void checkPathCommit(metal::MetalBackend &backend, kv::Layout layout) {
   const metal::MetalBuffer pathBuffer = test::sharedBuffer(backend, sizeof(paths));
   std::memcpy(pathBuffer.contents(), paths.data(), sizeof(paths));
   metal::CommandGraph graph;
-  ops::PagedAttention::addPathCommit(graph, layout, layout.pageSlots(), pool.extentPages(), tables, committed, kRows, pathBuffer);
+  addPathCommit(graph, layout, layout.pageSlots(), pool.extentPages(), tables, committed, kRows, pathBuffer);
   (void)backend.submitCommandAsync(graph.dispatches()).wait();
   for (uint32_t extent = 0; extent < pool.extentCount(); ++extent)
     require(std::equal(expected[extent].begin(), expected[extent].end(), pool.bytes(extent).begin()),
@@ -2262,8 +2271,7 @@ void checkPathCommit(metal::MetalBackend &backend, kv::Layout layout) {
       [&] {
         metal::CommandGraph refused;
         const std::array<metal::MetalBuffer, 1> shorter{test::sharedBuffer(backend, sizeof(SplashKvPage))};
-        ops::PagedAttention::addPathCommit(refused, layout, layout.pageSlots(), pool.extentPages(), shorter, std::array{31U}, 2,
-                                           pathBuffer);
+        addPathCommit(refused, layout, layout.pageSlots(), pool.extentPages(), shorter, std::array{31U}, 2, pathBuffer);
       },
       "page table buffer holds", what + ": a table short of a block's slots was accepted");
   std::cout << what << ": PASS\n";
@@ -2549,8 +2557,15 @@ int main(int argc, char **argv) {
                        .reads = kv::Reads::SelectedBlocks}}) {
         kv::Layout formatted = layout;
         formatted.format = facts.format;
-        if (formatted.valid()) checkPathCommit(backend, formatted);
+        if (formatted.valid())
+          for (const bool boundarySweep : {false, true}) checkPathCommit(backend, formatted, boundarySweep);
       }
+    // Relative attention instantiates the same commit helper for 8 KV heads
+    // of 128 dimensions, a geometry the paged attention does not store.
+    for (const kv::Format format : {kv::Format::Int8, kv::Format::BFloat16})
+      for (const bool boundarySweep : {false, true})
+        checkPathCommit(backend, {.attentionLayers = 1, .kvHeads = 8, .headDimension = 128, .format = format},
+                        boundarySweep, true);
     ropeExtents(backend);
     ropeRangeMatchesPositions(backend);
     ropeTargetScaling(backend);
