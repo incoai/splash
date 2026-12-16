@@ -7,9 +7,12 @@
 
 namespace splash::model {
 
-bool SsdReaders::Batch::claim(size_t &index) noexcept {
-  index = next_.fetch_add(1, std::memory_order_acq_rel);
-  return index < count_;
+bool SsdReaders::Batch::claimRange(size_t &begin, size_t &end) noexcept {
+  begin = next_.fetch_add(chunk_, std::memory_order_acq_rel);
+  if (begin >= count_)
+    return false;
+  end = begin + std::min(chunk_, count_ - begin);
+  return true;
 }
 
 void SsdReaders::Batch::end(size_t index, std::exception_ptr failure) {
@@ -87,15 +90,18 @@ void SsdReaders::run(size_t count, const Task &task, Tally *tally) {
 }
 
 std::shared_ptr<SsdReaders::Batch> SsdReaders::runBatch(size_t count, Task task) {
-  const std::shared_ptr<Batch> batch(new Batch(count, std::move(task), readers(), {}));
+  const std::shared_ptr<Batch> batch(new Batch(count, std::move(task), readers(), {}, 1));
   if (count) runNow(batch);
   return batch;
 }
 
 std::shared_ptr<SsdReaders::Batch> SsdReaders::start(size_t count, Task task, unsigned readers,
-                                                           std::function<void(const Batch &)> ended) {
+                                                 std::function<void(const Batch &)> ended, size_t chunk) {
   if (!readers) throw std::invalid_argument("a background read without readers");
-  const std::shared_ptr<Batch> batch(new Batch(count, std::move(task), readers, std::move(ended)));
+  if (!chunk) throw std::invalid_argument("a background read without a claim chunk");
+  // Larger claims do no more work and can wrap next_ back into the batch.
+  chunk = std::min(chunk, std::max<size_t>(count, 1));
+  const std::shared_ptr<Batch> batch(new Batch(count, std::move(task), readers, std::move(ended), chunk));
   if (!count) {
     if (batch->ended_) batch->ended_(*batch);
     batch->endedReturned_ = true;
@@ -194,8 +200,12 @@ void SsdReaders::attempt(Batch &batch, size_t index) {
 }
 
 void SsdReaders::work(const std::shared_ptr<Batch> &batch, bool background) {
-  for (size_t index; !(background && running_->load(std::memory_order_acquire)) && batch->claim(index);)
-    attempt(*batch, index);
+  // Each background reader finishes its claimed chunk before yielding to
+  // a critical batch. This bounds extra tasks per reader, not their I/O time.
+  for (size_t begin, end; !(background && running_->load(std::memory_order_acquire)) &&
+                          batch->claimRange(begin, end);)
+    for (size_t index = begin; index < end; ++index)
+      attempt(*batch, index);
 }
 
 void SsdReaders::readerLoop() {

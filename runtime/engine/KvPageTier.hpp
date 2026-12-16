@@ -420,15 +420,16 @@ template <class Pages> void BasicKvPageTier<Pages>::submitRestores() {
     batch.restores->reserve(count);
     std::move(first, queued_.end(), std::back_inserter(*batch.restores));
     try {
-      // A failed read throws, and the readers try it once more. The batch
-      // wakes the engine once every restore in it has ended.
+      // Retry failed reads once and wake the engine when the batch ends.
+      // Chunk small index reads; claim whole-slot reads individually for balance.
       batch.batch = readers_->start(
           count, [this, restores = batch.restores](size_t task) { read((*restores)[task]); },
           index ? readers_->readers() : std::min(kWholeRestoreReaders, readers_->readers()),
           [restores = batch.restores](const model::SsdReaders::Batch &) {
             if (const std::function<void()> &completion = restores->front().completion)
               completion();
-          });
+          },
+          index ? 8 : 1);
     } catch (...) {
       std::move(batch.restores->begin(), batch.restores->end(), first);
       throw;
