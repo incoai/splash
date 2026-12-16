@@ -133,14 +133,38 @@ void PageStorage::copyPages(std::span<const PageCopy> copies) {
                 "cannot copy a KV page of an extent that is not allocated");
         }
     }
+    // Span-free: offset arithmetic per tensor (splash_kv_offset, as
+    // slotSpans computes) instead of materializing both pages' span vectors
+    // per copy -- same regions, same byte ranges, no allocation. The index
+    // plane copies per layer as indexSpans laid it out, each side at its own
+    // form's plane offset.
+    const auto data = static_cast<uint32_t>(layout_.dataBytesPerLayerPage());
+    const auto scale = static_cast<uint32_t>(layout_.scaleBytesPerLayerPage());
+    const uint64_t indexBytes = layout_.indexBytesPerLayerPage();
     for (const PageCopy &copy : copies) {
-        const uint32_t regions = std::min(layout_.regions(form(copy.from)),
-                                          layout_.regions(form(copy.to)));
-        const auto source = spans(copy.from, regions);
-        const auto destination = spans(copy.to, regions);
-        for (size_t tensor = 0; tensor < source.size(); ++tensor) {
-            std::memcpy(destination[tensor].data(), source[tensor].data(),
-                        source[tensor].size());
+        const Extent &from = extents_[extentIndex(copy.from)];
+        const Extent &to = extents_[extentIndex(copy.to)];
+        const uint32_t regions =
+            std::min(layout_.regions(from.form), layout_.regions(to.form));
+        auto *source = static_cast<std::byte *>(from.buffer.contents());
+        auto *destination = static_cast<std::byte *>(to.buffer.contents());
+        const uint32_t fromIndex = copy.from % extentPages_;
+        const uint32_t toIndex = copy.to % extentPages_;
+        for (uint32_t slot = 0; slot < regions; ++slot) {
+            for (uint32_t tensor = SPLASH_KV_KEYS; tensor <= SPLASH_KV_VALUE_SCALES; ++tensor) {
+                const uint32_t bytes = splash_kv_page_bytes(data, scale, tensor);
+                if (!bytes)
+                    continue;
+                std::memcpy(destination + splash_kv_offset(extentPages_, data, scale, slot, tensor, toIndex),
+                            source + splash_kv_offset(extentPages_, data, scale, slot, tensor, fromIndex), bytes);
+            }
+        }
+        if (layout_.indexDimension) {
+            std::byte *sourcePlane = source + indexPlaneOffset(from.form);
+            std::byte *destinationPlane = destination + indexPlaneOffset(to.form);
+            for (uint32_t layer = 0; layer < layout_.attentionLayers; ++layer)
+                std::memcpy(destinationPlane + indexOffset(layer) + uint64_t{toIndex} * indexBytes,
+                            sourcePlane + indexOffset(layer) + uint64_t{fromIndex} * indexBytes, indexBytes);
         }
     }
 }
@@ -152,9 +176,27 @@ void PageStorage::clearPages(std::span<const uint32_t> pages) {
                 "cannot clear a KV page of an extent that is not allocated");
         }
     }
+    // Span-free, as copyPages: offset arithmetic instead of spans(page).
+    const auto data = static_cast<uint32_t>(layout_.dataBytesPerLayerPage());
+    const auto scale = static_cast<uint32_t>(layout_.scaleBytesPerLayerPage());
+    const uint64_t indexBytes = layout_.indexBytesPerLayerPage();
     for (const uint32_t page : pages) {
-        for (const std::span<std::byte> tensor : spans(page))
-            std::memset(tensor.data(), 0, tensor.size());
+        const Extent &extent = extents_[extentIndex(page)];
+        auto *contents = static_cast<std::byte *>(extent.buffer.contents());
+        const uint32_t index = page % extentPages_;
+        for (uint32_t slot = 0; slot < layout_.regions(extent.form); ++slot) {
+            for (uint32_t tensor = SPLASH_KV_KEYS; tensor <= SPLASH_KV_VALUE_SCALES; ++tensor) {
+                const uint32_t bytes = splash_kv_page_bytes(data, scale, tensor);
+                if (bytes)
+                    std::memset(contents + splash_kv_offset(extentPages_, data, scale, slot, tensor, index), 0,
+                                bytes);
+            }
+        }
+        if (layout_.indexDimension) {
+            std::byte *plane = contents + indexPlaneOffset(extent.form);
+            for (uint32_t layer = 0; layer < layout_.attentionLayers; ++layer)
+                std::memset(plane + indexOffset(layer) + uint64_t{index} * indexBytes, 0, indexBytes);
+        }
     }
 }
 
