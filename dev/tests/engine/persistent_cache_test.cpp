@@ -2209,6 +2209,93 @@ void testASpentBudgetWritesNoPartOfACopy() {
           "once the write budget refilled, the point's copies were not written with both parts");
 }
 
+// The final KV write can spend the remaining budget. Keep the point
+// queued until its state can follow the KV after refill.
+void testLastKvWriteCanDelayTheState() {
+  test::WriteBudget budget;
+  Process process(true, budget.budget);
+  process.shelf->writeBudget = budget.budget;
+  WriteBehind writes(process.cache);
+  const auto prompt = promptOf(1000, 2);
+  const auto blocks = process.cachePrompt(1, prompt, {}, {1});
+  writes.published(blocks.back(), WriteBehind::kMinimumTokens, budget.now, true);
+  // Charge the shared budget as the tier submits the second KV page.
+  process.tier.bytesPerMillisecond = 1;
+  process.tier.clock = [&] {
+    if (process.tier.demotions == 2) budget.spend();
+    return budget.now;
+  };
+  land(process, writes, budget.now);
+  require(process.tier.demotions == 2 && !budget.budget->admits() && process.shelf->disk.empty() &&
+              writes.snapshot().waiting == 1 && writes.nextWakeup(),
+          "the last KV write spent the budget and dropped the queued state");
+  budget.refill();
+  land(process, writes, budget.now);
+  require(writes.snapshot().durable == 1 && process.tier.demotions == 2 &&
+              resumedAfterRestart(process, prompt) == prompt.size(),
+          "after refill the state did not complete its existing KV prefix");
+}
+
+// A stalled first point must not keep every evicted point behind it.
+// Older points on the same chain still cover a stride on restart.
+void testBudgetWaitDropsOnlyGonePoints() {
+  test::WriteBudget budget;
+  Process process(true, 6 * kStridePages, budget.budget);
+  process.shelf->writeBudget = budget.budget;
+  WriteBehind writes(process.cache);
+  budget.spend();
+  const auto prompt = promptOf(1000, 2 * kStridePages);
+  const auto blocks = process.cachePrompt(1, prompt, {}, {kStridePages - 1, kStridePages, 2 * kStridePages - 1});
+  const auto older = blocks[kStridePages - 1];
+  writes.published(older, WriteBehind::kMinimumTokens, budget.now);
+  writes.published(blocks.back(), 2 * WriteBehind::kMinimumTokens, budget.now);
+  require(!process.cache.newestPoint(older), "the old point was not superseded");
+  const uint64_t before = process.cache.reachVisits();
+  land(process, writes, budget.now);
+  require(process.cache.reachVisits() - before <= 1,
+          "a stalled write walked beyond the first missing KV copy");
+  for (uint32_t i = 0; i < 3; ++i) {
+    const auto other = promptOf(10000 + 5000 * i, kStridePages);
+    const auto stale = process.cachePrompt(i + 2, other, {}, {kStridePages - 1}).back();
+    writes.published(stale, WriteBehind::kMinimumTokens, budget.now);
+    process.cache.invalidateState(stale);
+  }
+  const auto live = process.cachePrompt(5, promptOf(30000, 1), {}, {0}).back();
+  writes.published(live, KvCache::pageTokens, budget.now, true);
+  require(writes.snapshot().waiting == 3 && writes.snapshot().unneeded == 3 && writes.nextWakeup(),
+          "a spent budget kept gone points or lost a live point");
+  budget.refill();
+  land(process, writes, budget.now);
+  require(writes.snapshot().durable == 3 && process.cache.pointLanded(older) &&
+              resumedAfterRestart(process, prompt) == prompt.size(),
+          "a live point was lost on refill");
+}
+
+void testGonePointSettlesItsPartialCopy() {
+  test::WriteBudget budget;
+  Process process(true, budget.budget);
+  process.shelf->writeBudget = budget.budget;
+  process.tier.transferLimit = 1;
+  WriteBehind writes(process.cache);
+  const auto first = process.cachePrompt(1, promptOf(1000, 2), {}, {1}).back();
+  writes.published(first, 2 * KvCache::pageTokens, budget.now, true);
+  require(!writes.run(budget.now, kCopiesDemanded, false) && process.tier.demotions == 1 &&
+              process.cache.stillTakenBack(first),
+          "the first point was not being copied");
+  budget.spend();
+  process.cache.invalidateState(first);
+  const auto prompt = promptOf(2000, 2);
+  const auto next = process.cachePrompt(2, prompt, {}, {1}).back();
+  writes.published(next, 2 * KvCache::pageTokens, budget.now, true);
+  land(process, writes, budget.now);
+  require(!process.cache.stillTakenBack(first) && writes.snapshot().waiting == 1 && writes.nextWakeup(),
+          "the partial copy did not settle before the next point");
+  budget.refill();
+  land(process, writes, budget.now);
+  require(writes.snapshot().durable == 1 && resumedAfterRestart(process, prompt) == prompt.size(),
+          "the next point did not complete on refill");
+}
+
 // A due point waits while the write budget is spent and wakes when it refills; a clean stop writes
 // nothing while it is spent, nor past the volume's limit.
 void testWritesKeepToTheWriteBudget() {
@@ -2789,6 +2876,9 @@ int main() {
     testAWindowedCrashLosesAtMostAStride();
     testAStateWhoseChainIsNotOnTheSsdIsNoBase();
     testPointsThatWaitedAreCopiedAStrideApart();
+    testLastKvWriteCanDelayTheState();
+    testBudgetWaitDropsOnlyGonePoints();
+    testGonePointSettlesItsPartialCopy();
     testWritesKeepToTheWriteBudget();
     testPointsWaitForTheTier();
     testRefusedDemotionTakesTheLeafBesideCopiesAhead();

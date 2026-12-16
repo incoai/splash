@@ -16,9 +16,11 @@ from unittest import mock
 import transformers
 
 from dev.tests import native_peer
+from dev.tests.server.test_runtime import StuckEngine, thresholds
 from dev.tests.server_fixtures import (
     READY,
     FakeFactory,
+    FakeProcess,
     FakeRuntime,
     FakeTokenizer,
     HarnessTestCase,
@@ -29,6 +31,7 @@ from dev.tests.server_fixtures import (
     make_frontend,
     make_job,
     starts_read_late,
+    thread_start_refused,
     unprepared_hold,
 )
 from server import backend as backend_api
@@ -103,6 +106,211 @@ class ServerRecoveryTests(HarnessTestCase):
             "reasoning_effort": "none",
         }
 
+    @thresholds(stop_grace=0.1)
+    def test_health_reports_a_failed_engine_that_does_not_exit(self):
+        # Exercise the real failure listener, reaper, and relaunch over HTTP.
+        # The failed process keeps ignoring both TERM and KILL until released.
+        old = StuckEngine()
+        old.input_handler = answer_status
+        factory = FakeFactory(handler=answer_status)
+        first = iter([old])
+        runtime = engine_runtime.MultiplexedRuntime(
+            process_factory=lambda: next(first, None) or factory(),
+            startup_timeout=0.4,
+            eager_start=True,
+            pending_limit=4,
+        )
+        harness = self.harness(runtime, vision=False)
+        self.addCleanup(old.release)
+        self.assertEqual(harness.request("GET", "/health")[0], 200)
+        backend = harness.backend
+        finalize = backend._finalize
+        entered = threading.Event()
+        release = threading.Event()
+
+        def finish(state, call):
+            if call.request_id == second.request_id:
+                entered.set()
+                release.wait()
+            finalize(state, call)
+
+        def refused(client, *, blocked):
+            status, _, body = client.result(timeout=1)
+            self.assertEqual(status, 503)
+            error = json.loads(body)["error"]
+            self.assertEqual(error["code"], "runtime_unavailable")
+            self.assertEqual("has not exited" in error["message"], blocked)
+            self.assertNotIn("is restarting", error["message"])
+
+        with (
+            mock.patch.object(backend_api, "print_status") as console,
+            mock.patch.object(backend.policy, "after", return_value=1.5),
+            mock.patch.object(backend, "_finalize", finish),
+            concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool,
+            contextlib.ExitStack() as cleanup,
+        ):
+            # Unblock the finalizer before the pool joins its clients on failure.
+            cleanup.callback(release.set)
+
+            def submit():
+                return pool.submit(
+                    harness.request, "POST", "/v1/chat/completions", self.body()
+                )
+
+            waiting = submit()
+            old.stdin.wait_for(wire.RequestFrame)
+            late = submit()
+            _, second = old.stdin.wait_for(wire.RequestFrame, count=2)
+            old.send(
+                wire.ErrorEvent(
+                    wire.FailureClass.ENGINE_UNHEALTHY,
+                    0,
+                    False,
+                    b"gpu_fault",
+                    b"Metal command completion timed out",
+                )
+            )
+            self.wait_until(lambda: not runtime.ready)
+            self.assertEqual(harness.request("GET", "/ready")[0], 503)
+            self.wait_until(lambda: harness.request("GET", "/health")[0] == 503)
+            status, _, payload = harness.request("GET", "/health")
+            self.assertEqual(
+                (status, json.loads(payload)), (503, {"status": "engine_exit_overdue"})
+            )
+            error = harness.backend.refusal()
+            self.assertEqual(error.code, "engine_recovering")
+            self.assertIn("has not exited", error.message)
+            self.assertIn("/ready", error.message)
+            # Backoff delays the next start, never the old requests' errors.
+            refused(waiting, blocked=True)
+            self.assertFalse(backend.parked)
+            self.assertEqual(factory.processes, [])
+            self.assertTrue(
+                any("has not exited" in c.args[0] for c in console.call_args_list)
+            )
+            self.assertTrue(entered.wait(timeout=1))
+            old.release()
+            self.wait_until(
+                lambda: runtime.ready and backend.recovery is None, timeout=3
+            )
+            # This terminal arrives after the replacement already serves.
+            self.assertFalse(late.done())
+            release.set()
+            refused(late, blocked=False)
+            self.assertFalse(backend.active)
+            self.assertEqual(harness.request("GET", "/health")[0], 200)
+            self.assertEqual(harness.request("GET", "/ready")[0], 200)
+            self.assertEqual(len(factory.processes), 1)
+            self.assertFalse(factory.processes[0].stdin.messages(wire.RequestFrame))
+
+    def check_a_late_spawn_is_waited_for(self, late):
+        """Fail an engine whose relaunch hangs in its spawn past both stop
+        graces and then returns `late`: the recovery waits for that spawn and
+        for that engine's exit, and counts neither as a failed start."""
+        factory = FakeFactory(handler=answer_status)
+        hung = threading.Event()
+        release = threading.Event()
+
+        def launch():
+            if len(factory.processes) != 1:
+                return factory()
+            factory.processes.append(late)
+            hung.set()
+            release.wait()
+            return late
+
+        runtime = engine_runtime.MultiplexedRuntime(
+            process_factory=launch, startup_timeout=0.3, eager_start=True
+        )
+        harness = self.harness(runtime, vision=False)
+        self.addCleanup(release.set)
+        backend = harness.backend
+        with (
+            mock.patch.object(backend_api, "print_status") as console,
+            mock.patch.object(backend.policy, "after", return_value=0.0) as policy,
+        ):
+            factory.processes[0].close_stdout()
+            self.assertTrue(hung.wait(timeout=1))
+            # The relaunch whose spawn outlived its start failed once. The
+            # next waits for that engine as for one that has not exited.
+            self.wait_until(
+                lambda: any(
+                    "has not exited" in c.args[0] for c in console.call_args_list
+                ),
+                timeout=3,
+            )
+            self.assertEqual(harness.request("GET", "/health")[0], 503)
+            release.set()
+            self.wait_until(lambda: runtime.ready, timeout=5)
+            self.assertEqual(harness.request("GET", "/health")[0], 200)
+            self.assertEqual(policy.call_count, 2)
+            self.assertEqual(len(factory.processes), 3)
+
+    @thresholds(stop_grace=0.05)
+    def test_a_relaunch_waits_for_a_late_spawn_without_counting_it(self):
+        self.check_a_late_spawn_is_waited_for(FakeProcess(answer_status))
+
+    @thresholds(stop_grace=0.8)
+    def test_a_relaunch_waits_for_a_late_engine_to_exit_without_counting_it(self):
+        # The late engine ignores SIGTERM and exits within its own stop
+        # budget, after the replacement's start would have timed out had its
+        # clock run meanwhile. That budget outlasts the second between the
+        # recovery's looks at a blocked exit, as the server's does.
+        self.check_a_late_spawn_is_waited_for(StuckEngine(exit_after=0.7))
+
+    def test_a_missing_recovery_worker_cannot_strand_a_request(self):
+        factory = FakeFactory(handler=answer_status)
+        runtime = engine_runtime.MultiplexedRuntime(
+            process_factory=factory, eager_start=True
+        )
+        harness = self.harness(runtime, vision=False)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            client = pool.submit(
+                harness.request, "POST", "/v1/chat/completions", self.body()
+            )
+            old = factory.processes[0]
+            old.stdin.wait_for(wire.RequestFrame)
+            try:
+                with thread_start_refused("splash-engine-recovery"):
+                    old.close_stdout()
+                    status, _, body = client.result(timeout=1)
+                    # Probes may arrive while the system still cannot start a worker.
+                    self.assertEqual(harness.request("GET", "/ready")[0], 503)
+                    self.assertEqual(harness.request("GET", "/status")[0], 200)
+                self.assertEqual(status, 503)
+                self.assertEqual(
+                    json.loads(body)["error"]["code"], "runtime_unavailable"
+                )
+                self.assertFalse(harness.backend.active)
+                self.assertFalse(harness.backend.parked)
+            finally:
+                # Once threads are available, a probe can start the owed relaunch.
+                harness.request("GET", "/ready")
+                if not client.done():
+                    harness.backend.close()
+        self.wait_until(lambda: runtime.ready)
+        self.assertEqual(harness.request("GET", "/ready")[0], 200)
+        self.assertEqual(len(factory.processes), 2)
+        self.assertFalse(factory.processes[1].stdin.messages(wire.RequestFrame))
+
+    def test_probes_still_answer_when_the_refresh_worker_cannot_start(self):
+        factory = FakeFactory()
+        runtime = engine_runtime.MultiplexedRuntime(
+            process_factory=factory, eager_start=True
+        )
+        harness = self.harness(runtime, vision=False)
+        with thread_start_refused("splash-engine-recovery"):
+            self.assertEqual(harness.request("GET", "/ready")[0], 503)
+            code, _, payload = harness.request("GET", "/status")
+            self.assertEqual(code, 200)
+            status = json.loads(payload)
+            self.assertFalse(status["ready"])
+            self.assertTrue(status["transport"]["status_stale"])
+            self.assertEqual(harness.request("GET", "/health")[0], 200)
+        factory.processes[0].input_handler = answer_status
+        self.assertEqual(harness.request("GET", "/ready")[0], 200)
+        self.assertEqual(runtime.restart_count, 0)
+
     def test_probes_share_one_relaunch_without_waiting_for_it(self):
         for first_path in ("/ready", "/status"):
             with self.subTest(first_path=first_path):
@@ -125,6 +333,7 @@ class ServerRecoveryTests(HarnessTestCase):
                         self.assertFalse(snapshot["ready"])
                         self.assertTrue(snapshot["transport"]["recovering"])
                 self.assertEqual(runtime.startup_calls, 1)
+                self.assertEqual(harness.request("GET", "/health")[0], 200)
                 self.relaunched(runtime, harness.backend)
                 self.assertEqual(harness.request("GET", "/ready")[0], 200)
                 snapshot = json.loads(harness.request("GET", "/status")[2])
@@ -877,6 +1086,41 @@ class ServerRecoveryTests(HarnessTestCase):
         self.assertEqual(self.outcome_of(backend, runtime, poison)[0], "done")
         self.assertEqual(len(factory.processes), 2)
 
+    def test_a_failed_run_the_finalizer_ends_after_the_relaunch_is_re_run(self):
+        """The relaunch a failure owes may take the parked requests before the
+        finalizer, a thread of its own, has ended a failed run (CI, 12-11, the
+        test above): that request is re-run on the relaunched engine all the
+        same."""
+        poison = (1, 2, 3)
+        crashes = [self.crash(b"engine_execution_failed")]
+        factory, runtime, backend = self.quarantine_server(
+            lambda process, frame: (
+                crashes.pop()
+                if frame.prompt_tokens == poison and crashes
+                else self.serve
+            )(process, frame)
+        )
+        finalize = backend._finalize
+        # Whether each finalization waited for the relaunch to take the
+        # parked requests, or gave up after 2 s.
+        behind = []
+
+        def behind_the_relaunch(state, call):
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline and not (
+                runtime.restart_count == 1 and backend.restart_due is None
+            ):
+                time.sleep(0.005)
+            behind.append(runtime.restart_count == 1 and backend.restart_due is None)
+            finalize(state, call)
+
+        self.enterContext(mock.patch.object(backend, "_finalize", behind_the_relaunch))
+        self.assertEqual(self.outcome_of(backend, runtime, poison)[0], "done")
+        self.assertEqual(len(factory.processes), 2)
+        # The failed run's finalization came after the relaunch, or this
+        # tested the order of the test above.
+        self.assertTrue(behind and behind[0], behind)
+
     def test_requests_started_at_two_kills_are_not_quarantined(self):
         """A kill (jetsam's, the user's, the server's own fence) says nothing
         about the requests in flight."""
@@ -1436,8 +1680,7 @@ class ServerRecoveryTests(HarnessTestCase):
                     (
                         503,
                         "runtime_unavailable",
-                        "the inference engine stopped unexpectedly and is "
-                        "restarting; retry the request",
+                        "the inference engine stopped unexpectedly. Retry the request",
                         30,
                     ),
                 )

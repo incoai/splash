@@ -4,6 +4,7 @@ Face Hub that the upstream and GGUF tests install from. The installer checks
 a model's configuration with the engine, build/splash, which make
 test-python builds."""
 
+import dataclasses
 import hashlib
 import json
 import os
@@ -64,18 +65,182 @@ def family_config(family, name="config.json"):
     return json.loads((CONFIGS / family.name.lower() / name).read_text())
 
 
+def safetensors_tensors(family):
+    """The language model's tensors of a real MLX checkpoint of family's,
+    name: (dtype, shape), as the fixture mlx-tensors.json keeps them: each
+    tensor of every layer of one name, dtype and shape once, the layer
+    number N, with the layers as [first, end, step] runs. Their headers alone
+    were read: Qwen3.8-27B's mlx-community/Qwen3.8-27B-4bit (revision
+    b935172e4bb5), Qwen3.6-35B-A3B's mlx-community/Qwen3.6-35B-A3B-4bit
+    (38740b847e4c), Qwen3.5-122B-A10B's ornith-ai/Ornith-1.5-122B-MLX-4bit
+    (06a57aba4fba), Qwen3.8-Flash-Next's mlx-community/Qwen3.8-Flash-Next-4bit
+    (07b5dc6c5460), Qwen4-35B-A3B's mlx-community/Qwen4-35B-A3B-4bit
+    (8f55c0174eea), Flint's mlx-community/flint-mixed-3-4bit (b1c305855ae7) and
+    Inkling-2-Mini's release, thinkingmachines/Inkling-2-Mini (fcd43a4241eb),
+    whose config.json the family's fixture is."""
+    tensors = {}
+    for name, dtype, shape, *runs in family_config(family, "mlx-tensors.json"):
+        layers = [n for run in runs[0] for n in range(*run)] if runs else [None]
+        for layer in layers:
+            tensors[name.replace(".layers.N.", f".layers.{layer}.")] = (dtype, shape)
+    return tensors
+
+
+def mlx_config(family):
+    """family's MLX config.json: its mlx-config.json where it keeps one."""
+    mlx = CONFIGS / family.name.lower() / "mlx-config.json"
+    return family_config(family, mlx.name if mlx.exists() else "config.json")
+
+
+def qwen_tower(family, prefix, quantized=None):
+    """The tensors of the Qwen vision tower of family's MLX configuration
+    (mlx_config), name: (dtype, shape), under prefix, each the engine binds
+    (VisionLoader.cpp qwenPlan) in BF16; with quantized, the suffix of the
+    scales a quantized module keeps beside its packed weight (.scales,
+    .weight_scale or .weight_scale_inv), every linear module's weight packed
+    beside them."""
+    vision = mlx_config(family)["vision_config"]
+    hidden, side = vision["hidden_size"], vision["patch_size"]
+    merged = hidden * vision["spatial_merge_size"] ** 2
+    tensors = {}
+
+    def linear(name, rows, columns):
+        tensors[prefix + name + ".weight"] = (
+            ("U32", [rows, columns // 8]) if quantized else ("BF16", [rows, columns])
+        )
+        if quantized:
+            tensors[prefix + name + quantized] = ("BF16", [rows, columns // 64])
+        tensors[prefix + name + ".bias"] = ("BF16", [rows])
+
+    def norm(name):
+        for part in (".weight", ".bias"):
+            tensors[prefix + name + part] = ("BF16", [hidden])
+
+    patch = [hidden, vision["temporal_patch_size"], side, side, 3]
+    tensors[prefix + "patch_embed.proj.weight"] = ("BF16", patch)
+    tensors[prefix + "patch_embed.proj.bias"] = ("BF16", [hidden])
+    tensors[prefix + "pos_embed.weight"] = (
+        "BF16",
+        [vision["num_position_embeddings"], hidden],
+    )
+    for block in range(vision["depth"]):
+        stem = f"blocks.{block}."
+        norm(stem + "norm1")
+        linear(stem + "attn.qkv", 3 * hidden, hidden)
+        linear(stem + "attn.proj", hidden, hidden)
+        norm(stem + "norm2")
+        linear(stem + "mlp.linear_fc1", vision["intermediate_size"], hidden)
+        linear(stem + "mlp.linear_fc2", hidden, vision["intermediate_size"])
+    norm("merger.norm")
+    linear("merger.linear_fc1", merged, merged)
+    linear("merger.linear_fc2", vision["out_hidden_size"], merged)
+    return tensors
+
+
 def mlx_target(root, family, *, changes=None):
     """An MLX repository of family's target: its MLX config.json, with
     changes to its text model's keys (text_config, or a flat config's own),
-    tokenizer files and weights."""
+    tokenizer files and weights: one shard's header of every tensor of the
+    language model of a real checkpoint of the family's
+    (safetensors_tensors), without their data."""
     root.mkdir(parents=True, exist_ok=True)
-    mlx = CONFIGS / family.name.lower() / "mlx-config.json"
-    target = family_config(family, mlx.name if mlx.exists() else "config.json")
+    target = mlx_config(family)
     (target["text_config"] if "text_config" in target else target).update(changes or {})
     (root / "config.json").write_text(json.dumps(target))
-    for name in ("tokenizer.json", "tokenizer_config.json", "model.safetensors"):
+    for name in ("tokenizer.json", "tokenizer_config.json"):
         (root / name).write_text("{}")
+    fixture_files.write_safetensors_header(
+        root / "model.safetensors", safetensors_tensors(family)
+    )
     return root
+
+
+def mlx_shards(root, family, shards, rest, tower=None):
+    """family's MLX target at root (mlx_target) split into an index's shards
+    in place of its one model.safetensors: each tensor shards names in the
+    shard it names (a tower's, of no language model tensor, as tower gives
+    its dtype and shape, else one BF16 value), and every other tensor of the
+    language model (safetensors_tensors) in the shard rest, each shard the
+    header of its tensors without their data."""
+    (root / "model.safetensors").unlink()
+    language = safetensors_tensors(family)
+    tensors = (tower or {}) | language
+    placed = dict.fromkeys(language, rest) | shards
+    (root / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": placed})
+    )
+    for shard in set(placed.values()):
+        (root / shard).parent.mkdir(parents=True, exist_ok=True)
+        fixture_files.write_safetensors_header(
+            root / shard,
+            {n: tensors.get(n, ("BF16", [1])) for n, s in placed.items() if s == shard},
+        )
+
+
+# A tokenizer release (families.TokenizerRelease) the tests give a family:
+# its repository at a commit, whose tiktoken tokenizer is TIKTOKEN_FILES, and
+# whose tokenizers add the tokens ADDED_TOKENS.
+ADDED_TOKENS = {"9": {"content": "<|im_end|>", "special": True}}
+TIKTOKEN_FILES = {
+    "tiktoken.model": b"tiktoken",
+    "tokenizer_config.json": json.dumps(
+        {
+            "added_tokens_decoder": ADDED_TOKENS,
+            "auto_map": {"AutoTokenizer": ["x", None]},
+        }
+    ).encode(),
+    "encoding_release.py": b"# renders a chat",
+}
+RELEASE = families.TokenizerRelease(
+    "someone/release",
+    "c" * 40,
+    tuple((name, hashlib.sha256(b).hexdigest()) for name, b in TIKTOKEN_FILES.items()),
+)
+RELEASE_TEMPLATE = "{{ messages }}"
+
+
+def tiktoken_target(root, family, files=None):
+    """An MLX repository of family's target that holds only a tiktoken
+    tokenizer, as a checkpoint of Qwen4's release that leaves out
+    tokenizer-compat/ does: TIKTOKEN_FILES, but for files (name -> bytes,
+    or None to leave one out)."""
+    mlx_target(root, family)
+    (root / "tokenizer.json").unlink()
+    (root / "tokenizer_config.json").unlink()
+    for name, content in (TIKTOKEN_FILES | (files or {})).items():
+        if content is not None:
+            (root / name).write_bytes(content)
+    return root
+
+
+def tokenizer_release(root):
+    """RELEASE's repository: its tiktoken tokenizer at its root, and a
+    transformers tokenizer, whole, in tokenizer-compat/."""
+    compat = root / "tokenizer-compat"
+    compat.mkdir(parents=True)
+    for name, content in TIKTOKEN_FILES.items():
+        (root / name).write_bytes(content)
+    (compat / "tokenizer.json").write_text('{"model": {}}')
+    config = {"added_tokens_decoder": ADDED_TOKENS}
+    (compat / "tokenizer_config.json").write_text(json.dumps(config))
+    (compat / "chat_template.jinja").write_text(RELEASE_TEMPLATE)
+    return root
+
+
+def borrowing(test, family=DENSE, release=RELEASE):
+    """Give family the tokenizer release release for the test's duration."""
+    patch = mock.patch.object(
+        families,
+        "FAMILIES",
+        tuple(
+            dataclasses.replace(f, tokenizer_release=release)
+            if f.name == family.name
+            else f
+            for f in families.FAMILIES
+        ),
+    )
+    patch.start()
+    test.addCleanup(patch.stop)
 
 
 def draft_dir(root, family, **changes):
@@ -338,14 +503,15 @@ class FakeHub:
             ],
         )
 
-    def fetch(self, repo_id, name, revision):
+    def fetch(self, repo_id, name, revision, cache=None):
         if self.download_failure:
             raise self.download_failure
-        path = self.snapshot(repo_id, revision) / name
+        root = (cache or self.cache) / hub.folder_name(repo_id)
+        path = root / "snapshots" / revision / name
         # As huggingface_hub does, a cached file is returned as it is.
         if not path.exists():
             source = self.remote / repo_id / revision / name
-            blobs = self.cache / hub.folder_name(repo_id) / "blobs"
+            blobs = root / "blobs"
             blob = blobs / blob_id(source)
             if not blob.exists():
                 blobs.mkdir(parents=True, exist_ok=True)
@@ -361,8 +527,11 @@ class FakeHub:
             self.fetch(repo_id, name, revision)
         return str(self.snapshot(repo_id, revision))
 
-    def hf_hub_download(self, repo_id, filename, *, revision):
-        return str(self.fetch(repo_id, filename, revision))
+    def hf_hub_download(
+        self, repo_id, filename, *, revision, cache_dir=None, tqdm_class=None
+    ):
+        cache = Path(cache_dir) if cache_dir is not None else None
+        return str(self.fetch(repo_id, filename, revision, cache))
 
     def try_to_load_from_cache(self, repo_id, filename, *, revision):
         path = self.snapshot(repo_id, revision) / filename

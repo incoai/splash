@@ -4,7 +4,6 @@
 
 #include <cstdint>
 #include <deque>
-#include <functional>
 #include <limits>
 #include <optional>
 #include <unordered_set>
@@ -66,9 +65,8 @@ public:
   WriteBehind &operator=(const WriteBehind &) = delete;
 
   // A point published or reused at this block, `tokens` deep. Nothing while
-  // the disk tier takes no writes. Whether copies wait for demand is asked
-  // now (copying), of the demand the last step was asked with, which a
-  // claim since changes at the next step. A `head`, the state at a prompt's
+  // the disk tier takes no writes. A temporary tier uses the demand
+  // of the last run. A `head`, the state at a prompt's
   // head (Engine::headBoundary), is copied by a persistent tier while it
   // stays an ordinary state, as new conversations start from it whether or
   // not its own went on.
@@ -115,12 +113,6 @@ private:
   // Counts a step that settled its point; false while it is in progress.
   bool settle(uint64_t block, PersistStatus status);
   static constexpr double kNever = std::numeric_limits<double>::infinity();
-  // Steps the due points not in use, while copies are made (copying_) and
-  // `copies` says the next one is.
-  [[nodiscard]] bool step(double now, bool claimWaiting, const std::function<bool()> &copies);
-  // Copies are made now: always in a persistent tier; in a temporary one
-  // on the demand last asked with.
-  [[nodiscard]] bool copying() const noexcept;
   // What the cache's units that go at once, waiting for no write to land
   // (the state the idle staging buffer writes among them), free at most
   // (Cache::peek), plus what the copies ahead in flight free once they
@@ -138,10 +130,8 @@ private:
   // budget.
   enum class Stop : uint8_t { None, ClaimWaiting, Covered, Stalled };
   Stop stopped_ = Stop::None;
-  // Copies are made, as last asked (copying).
+  // Always true on a persistent tier, else whether the last run had demand.
   bool copying_;
-  // The demand the last step was asked with.
-  uint64_t demandBytes_ = 0;
   WriteBehindSnapshot counters_;
 };
 

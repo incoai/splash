@@ -54,6 +54,9 @@ public:
   void maskRequested(const ModelMaskRequest &request) override {
     maskRequests.emplace_back(request.requestId, request.simulationTokens);
   }
+  void pixelsRequested(uint64_t id, std::span<const uint32_t> spans) override {
+    pixelRequests.emplace_back(id, std::vector<uint32_t>(spans.begin(), spans.end()));
+  }
   void completed(uint64_t id, engine::EngineFinishReason reason, bool bounded, uint32_t prompt,
                  uint32_t completion, uint32_t deduplicated,
                  std::span<const float>, const engine::SpeculativeCounts &speculation) override {
@@ -106,6 +109,8 @@ public:
   uint32_t failedCount = 0;
   uint32_t capacityExhaustedCount = 0;
   std::vector<std::pair<uint64_t, std::vector<uint32_t>>> maskRequests;
+  // Each request's asks for its images' pixels, by span index.
+  std::vector<std::pair<uint64_t, std::vector<uint32_t>>> pixelRequests;
   // Each completed command's kind and engine cycle.
   std::vector<std::pair<WorkKind, double>> cycles;
   // The draft tokens of every completed command, as /status sums them.
@@ -116,7 +121,8 @@ public:
 // Every submitted request has ended and no command is in flight.
 inline bool idle(const engine::Engine &engine) {
   const engine::EngineSnapshot counts = engine.snapshot();
-  return counts.submitted == counts.completed + counts.cancelled + counts.timedOut + counts.failed &&
+  return counts.submitted ==
+             counts.completed + counts.cancelled + counts.timedOut + counts.failed &&
          !engine.commandInFlight();
 }
 

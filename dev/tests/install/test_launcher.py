@@ -674,6 +674,7 @@ class LauncherTests(unittest.TestCase):
             "--draft-model",
             "--draft-revision",
             "--mmproj",
+            "--lora",
             "--chat-template-file",
             "--reasoning-effort",
             "--ple-file-cache",
@@ -1152,6 +1153,58 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(command.call_args.args[3:5], (MODEL_ID, 4096))
         execute.assert_called_once()
 
+    def test_the_server_s_key_never_follows_a_redirect(self):
+        """The server never redirects: a request of the launcher's to it takes
+        a redirect for the error it reports, so the server's key reaches no
+        address the redirect names."""
+        requests = []
+
+        class Redirecting(BaseHTTPRequestHandler):
+            def do_GET(self):
+                port = self.server.server_port
+                requests.append((port, self.headers.get("Authorization")))
+                if port == elsewhere.server_port:
+                    body = b'{"data": []}'
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(302)
+                self.send_header(
+                    "Location", f"http://127.0.0.1:{elsewhere.server_port}/v1/models"
+                )
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        with (
+            ThreadingHTTPServer(("127.0.0.1", 0), Redirecting) as server,
+            ThreadingHTTPServer(("127.0.0.1", 0), Redirecting) as elsewhere,
+            mock.patch.dict(os.environ, {"SPLASH_API_KEY": "test-key"}),
+        ):
+            workers = [
+                threading.Thread(target=listener.serve_forever)
+                for listener in (server, elsewhere)
+            ]
+            for worker in workers:
+                worker.start()
+            try:
+                port = server.server_port
+                self.assertIsNone(launcher._request_json("/v1/models", port=port))
+                with self.assertRaises(launcher.urllib.error.HTTPError) as refused:
+                    launcher._DIRECT.open(f"http://127.0.0.1:{port}/v1/models")
+                refused.exception.close()
+            finally:
+                for listener in (server, elsewhere):
+                    listener.shutdown()
+                for worker in workers:
+                    worker.join(timeout=5)
+        self.assertEqual(refused.exception.code, 302)
+        self.assertEqual(requests, [(port, "Bearer test-key"), (port, None)])
+
     def test_server_probe_never_goes_through_a_proxy(self):
         """The server is on loopback: the launcher reaches it directly, and a
         proxy the environment names never receives the server's key."""
@@ -1292,14 +1345,52 @@ class LauncherTests(unittest.TestCase):
                             launcher._ensure_installed(selection(runtime))
                     else:
                         launcher._ensure_installed(selection(runtime))
-                self.assertEqual(len(calls), 1 if fail else 4)
+                self.assertEqual(len(calls), 1 if fail else 5)
                 if not fail:
                     # The device check runs on the built binary, unlocked.
                     self.assertEqual(
-                        calls[2], [str(launcher.paths.BINARY), "device-check"]
+                        calls[3], [str(launcher.paths.BINARY), "device-check"]
                     )
                 with (runtime / "build.lock").open("a+") as probe:
                     fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_an_offline_source_build_says_its_packages_come_from_no_index(self):
+        # Under --offline (PIP_NO_INDEX) a source checkout's environment
+        # installs no package it lacks, as a new pin after an update: its
+        # failure says how to install them. A Mac without Xcode's Metal tools
+        # (platform-check), a compile's failure, or one online, is the
+        # build's alone.
+        for offline, failing, said in (
+            (True, "install-environment", "start it once without --offline"),
+            (True, "platform-check", None),
+            (True, "all", None),
+            (False, "install-environment", None),
+        ):
+            with (
+                tempfile.TemporaryDirectory() as temporary,
+                self.subTest(offline=offline, failing=failing),
+            ):
+                environment = {"PIP_NO_INDEX": "1"} if offline else {}
+
+                def run(command, **options):
+                    return subprocess.CompletedProcess(command, int(failing in command))
+
+                with (
+                    mock.patch.dict(os.environ, environment),
+                    mock.patch.object(launcher.paths, "PACKAGED", False),
+                    mock.patch.object(launcher, "RUNTIME_DIR", Path(temporary)),
+                    mock.patch.object(launcher.subprocess, "run", side_effect=run),
+                    self.assertRaises(launcher.LauncherError) as raised,
+                ):
+                    if not offline:
+                        os.environ.pop("PIP_NO_INDEX", None)
+                    launcher._ensure_runtime()
+                message = str(raised.exception)
+                self.assertTrue(message.startswith("source build failed"), message)
+                if said:
+                    self.assertIn(said, message)
+                else:
+                    self.assertEqual(message, "source build failed")
 
     def test_source_build_says_when_it_waits_for_another(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -1348,6 +1439,9 @@ class LauncherTests(unittest.TestCase):
                 "draft_revision": None,
             }
             with (
+                # Online, a local draft is part of the installer's source
+                # selection. Offline starts may reuse an installed target.
+                mock.patch.dict(os.environ, {"HF_HUB_OFFLINE": "0"}),
                 mock.patch.object(launcher, "RUNTIME_DIR", runtime),
                 mock.patch.object(launcher.socket, "socket"),
                 mock.patch.object(launcher, "_ensure_installed") as install,
@@ -1404,6 +1498,70 @@ class LauncherTests(unittest.TestCase):
                 ("prepare", MODEL_ID, "v2", True, options["draft_model"]),
             )
 
+    def test_offline_local_draft_reuses_the_exact_installed_revision(self):
+        root = launcher.paths.MODELS
+        base = launcher.model_artifacts.selection_link(root, MODEL_ID, revision="v2")
+        base.mkdir(parents=True)
+        (base / "model.json").touch()
+        with tempfile.TemporaryDirectory() as draft:
+            for flag, value in [(["--offline"], "0"), ([], "1")]:
+                with (
+                    self.subTest(flag=flag, offline=value),
+                    mock.patch.dict(os.environ, {"HF_HUB_OFFLINE": value}),
+                    mock.patch.object(launcher, "_check_port"),
+                    mock.patch.object(launcher, "_ensure_runtime"),
+                    mock.patch.object(launcher, "_ensure_installed") as install,
+                    mock.patch.object(launcher, "_prepare_local_model") as attach,
+                    contextlib.ExitStack() as locks,
+                ):
+                    args = launcher.parse_args(
+                        [
+                            "serve",
+                            "--model",
+                            MODEL_ID,
+                            "--revision",
+                            "v2",
+                            "--draft-model",
+                            draft,
+                            "--language-only",
+                            *flag,
+                        ]
+                    )
+                    self.assertIs(
+                        launcher._prepare_start(args, locks), attach.return_value
+                    )
+                    install.assert_not_called()
+                    attach.assert_called_once_with(args, locks, installed=base)
+
+    def test_hub_lora_keeps_the_requested_hub_draft_and_revision(self):
+        options = dict(draft_model="owner/draft", draft_revision="e" * 40)
+        args = launcher.parse_args(
+            [
+                "serve",
+                "--model",
+                MODEL_ID,
+                "--draft-model",
+                options["draft_model"],
+                "--draft-revision",
+                options["draft_revision"],
+                "--lora",
+                "my adapter",
+            ]
+        )
+        with (
+            mock.patch.object(launcher, "_check_port"),
+            mock.patch.object(launcher, "_ensure_installed") as prepare,
+            mock.patch.object(launcher, "_prepare_local_model") as attach,
+            contextlib.ExitStack() as locks,
+        ):
+            self.assertIs(launcher._prepare_start(args, locks), attach.return_value)
+        selection = launcher.model_artifacts.Selection.of(
+            launcher.paths.MODELS, MODEL_ID, **options
+        )
+        prepare.assert_called_once_with(selection)
+        attach.assert_called_once_with(args, locks, installed=selection.link)
+        self.assertEqual(args.lora, str(Path.cwd() / "my adapter"))
+
     def test_a_draft_revision_reaches_the_installer(self):
         with tempfile.TemporaryDirectory() as temporary:
             runtime = Path(temporary)
@@ -1451,6 +1609,107 @@ class LauncherTests(unittest.TestCase):
         self.assertIn(
             launcher.model_artifacts.DRAFT_REVISION_OF_A_DIRECTORY, error.getvalue()
         )
+
+    def test_an_offline_source_checkout_installs_its_environment_from_no_index(
+        self,
+    ):
+        """--offline reaches no network from a source checkout either: the
+        make that brings its environment up to date runs pip with no package
+        index (PIP_NO_INDEX), so a requirement it lacks fails the build."""
+        for offline in (False, True):
+            with (
+                self.subTest(offline=offline),
+                tempfile.TemporaryDirectory() as temporary,
+                mock.patch.dict(os.environ),
+            ):
+                runtime = Path(temporary)
+                for name in ("HF_HUB_OFFLINE", "PIP_NO_INDEX"):
+                    os.environ.pop(name, None)
+                built = []
+
+                def run(command, **options):
+                    built.append((command, os.environ.get("PIP_NO_INDEX")))
+                    return subprocess.CompletedProcess(command, 0)
+
+                with (
+                    mock.patch.object(launcher.paths, "PACKAGED", False),
+                    mock.patch.object(launcher, "RUNTIME_DIR", runtime),
+                    mock.patch.object(launcher.socket, "socket"),
+                    mock.patch.object(launcher.subprocess, "run", side_effect=run),
+                    mock.patch.object(launcher, "_run_held", return_value=0),
+                    mock.patch.object(
+                        launcher.model_artifacts,
+                        "selection_link",
+                        return_value=runtime / "selected",
+                    ),
+                    mock.patch.object(launcher.os, "execve"),
+                ):
+                    launcher.main(
+                        [
+                            "serve",
+                            "--model",
+                            MODEL_ID,
+                            *(["--offline"] if offline else []),
+                        ]
+                    )
+                self.assertEqual(
+                    built[1],
+                    (["make", "install-environment"], "1" if offline else None),
+                )
+
+    def test_offline_pip_does_not_follow_extra_sources(self):
+        # Neither pip configuration nor a URL among local wheel directories
+        # may turn a missing dependency into a network request.
+        requests = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                requests.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server,
+            mock.patch.dict(os.environ),
+        ):
+            remote = f"http://127.0.0.1:{server.server_port}/"
+            local = Path(tmp) / "wheels here"
+            local.mkdir()
+            config = Path(tmp) / "pip.conf"
+            config.write_text(f"[global]\nfind-links = {remote}\n")
+            os.environ.update(
+                PIP_CONFIG_FILE=str(config),
+                PIP_FIND_LINKS=f"{remote} {local.as_uri()}",
+                PIP_REQUIREMENT=remote + "extras.txt",
+            )
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                launcher._offline_pip()
+                result = subprocess.run(
+                    [
+                        sys.executable,
+                        "-m",
+                        "pip",
+                        "install",
+                        "--dry-run",
+                        "--only-binary=:all:",
+                        "splash-absent-test-package==0",
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+            finally:
+                server.shutdown()
+                thread.join()
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("No matching distribution", result.stderr)
+            self.assertEqual(requests, [])
+            self.assertEqual(os.environ["PIP_FIND_LINKS"], local.resolve().as_uri())
 
     def test_offline_serve_forbids_the_hub_to_installer_and_server(self):
         for offline in (False, True):

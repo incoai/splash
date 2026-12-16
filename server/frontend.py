@@ -6,6 +6,7 @@ import secrets
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import partial
 from itertools import count
 from pathlib import Path
 
@@ -16,7 +17,7 @@ from . import protocol as wire
 from . import request_fields
 from .backend import Job, ReasoningRequest
 from .chat_format import REASONING_EFFORTS, named_effort
-from .chat_messages import normalize_messages, template_messages
+from .chat_messages import image_urls, normalize_messages, template_messages
 from .chat_templates import (
     LATER_SYSTEM_UNSUPPORTED,
     NO_REASONING,
@@ -29,7 +30,7 @@ from .documents import render_files
 from .errors import (
     APIError,
     ContextLengthError,
-    FrameSizeError,
+    ImageCountError,
     RequestValidationError,
     field_error,
     remaining_request_time,
@@ -37,12 +38,14 @@ from .errors import (
 from .latency import LatencyMetrics
 from .metrics import is_finite_number
 from .output import MAX_STOP_CHARACTERS, KeywordCounts, RejectedCalls
+from .serve_options import STRICT_THINKING_MODES
 from .tokenization import PromptTokenizer, tokenizable, unquoted
 from .tool_schema import (
     ToolPolicy,
     json_grammar,
     normalize_response_format,
     normalize_tools,
+    offers_calls,
     tool_grammar,
 )
 
@@ -159,7 +162,10 @@ def _head_tokens(messages, tools, tokens, openings):
 class RenderedPrompt:
     text: str
     tokens: list[int]
+    # Described without their pixels (Frontend._prepare_images), and their
+    # data URLs.
     images: list
+    image_urls: list[str]
     image_positions: list[int]
     thinking: bool
     # Images precede the generation prompt; expanding them keeps this count.
@@ -205,7 +211,7 @@ class Frontend:
         default_reasoning_effort=None,
         default_thinking_token_budget=None,
         sampling_defaults=None,
-        strict_thinking=False,
+        strict_thinking="off",
     ):
         # What the engine serves, from its Ready (backend.runtime.capabilities):
         # the context follows the latest engine (max_context); its lanes are
@@ -261,8 +267,11 @@ class Frontend:
         ):
             raise ValueError("invalid default_thinking_token_budget")
         self.default_thinking_token_budget = default_thinking_token_budget
-        # Whether a thinking request's thinking ends only at its close, never
-        # at a stop token (--strict-thinking).
+        # Which thinking requests end their thinking only at its close, never
+        # at a stop token (--strict-thinking): auto, those that may call a
+        # tool; on, every one; off, none.
+        if strict_thinking not in STRICT_THINKING_MODES:
+            raise ValueError("invalid strict_thinking")
         self.strict_thinking = strict_thinking
         # The served family's published sampling, by field: what a request
         # gets for each of these it leaves out. Each is a value a request may
@@ -368,73 +377,51 @@ class Frontend:
         status["structured_output"] = {
             "keywords_not_enforced": self.unenforced_keywords.stats()
         }
+        status["strict_thinking"] = {
+            "mode": self.strict_thinking,
+            **self.backend.strict_thinking_stats(),
+        }
         status["image_cache"] = self.images.stats()
         status["tokenizer_cache"] = self.prompt_tokenizer.stats()
         status["latency"] = self.latencies.snapshot()
         return status
 
     def _prepare_images(self, messages, deadline, *, check_context=True):
-        """Prepared images in template render order: content parts in message
-        order, images in document order."""
-        parts = [
-            part
-            for message in messages
-            if isinstance(message.get("content"), list)
-            for part in message["content"]
-            if part.get("type") == "image_url"
-        ]
-        limit = wire.MAX_IMAGE_SPANS
-        if len(parts) > limit:
-            raise APIError(400, f"requests support at most {limit} images")
-        prepared = self.images.request_batch()
-        tokens = pixel_bytes = 0
-        for part in parts:
+        """The images in template render order (image_urls), described
+        without their pixels, which the engine asks for those it encodes
+        (_image_pixels): one the image cache remembers is not decoded."""
+        urls = image_urls(messages)
+        if len(urls) > wire.MAX_IMAGE_SPANS:
+            raise ImageCountError()
+        described = []
+        tokens = 0
+        for url in urls:
             # An image can take a few hundred milliseconds to decode; an
             # expired request starts no more of them.
             remaining_request_time(deadline)
             try:
-                payload = image_input.decode_data_url(part["image_url"]["url"])
-                image = self.images.prepare(payload, self.max_image_pixels)
-                tokens += image.tokens
-                pixel_bytes += len(image.pixels)
-                self._check_image_request_size(
-                    tokens,
-                    len(prepared) + 1,
-                    pixel_bytes,
-                    check_context=check_context,
-                    image_tokens_only=True,
+                image = self.images.describe(
+                    image_input.decode_data_url(url), self.max_image_pixels
                 )
-                prepared.append(image)
-            except image_input.ImageCapacityError as error:
-                raise APIError(503, str(error), "frontend_overloaded") from error
             except image_input.ImageError as error:
                 raise APIError(400, str(error)) from error
-        return prepared
+            tokens += image.tokens
+            if check_context and tokens >= self.max_context:
+                raise ContextLengthError(
+                    tokens, self.max_context - 1, image_tokens_only=True
+                )
+            described.append(image)
+        return described
 
-    def _check_image_request_size(
-        self,
-        tokens,
-        image_count,
-        pixel_bytes,
-        *,
-        check_context=True,
-        image_tokens_only=False,
-    ):
-        if check_context and tokens >= self.max_context:
-            raise ContextLengthError(
-                tokens, self.max_context - 1, image_tokens_only=image_tokens_only
-            )
-        # A thinking budget's end tokens follow, at most this many, and the
-        # tokens a model that opens its reasoning itself opens it with.
-        frame_bytes = (
-            wire.REQUEST_FIXED_BYTES
-            + 4 * tokens
-            + wire.IMAGE_SPAN_BYTES * image_count
-            + pixel_bytes
-            + 4 * (wire.MAX_THINKING_END_TOKENS + len(self.chat_format.think_start_ids))
-        )
-        if frame_bytes > wire.MAX_FRAME_PAYLOAD_BYTES:
-            raise FrameSizeError()
+    def _image_pixels(self, urls, index):
+        """The pixels of a request's image `index`, whose data URL urls
+        holds, which the engine asked for (runtime.PixelProvider): from the
+        image cache, which decodes again only an image it let go of."""
+        try:
+            payload = image_input.decode_data_url(urls[index])
+            return self.images.prepare(payload, self.max_image_pixels).pixels
+        except image_input.ImageError as error:
+            raise APIError(400, str(error)) from error
 
     @staticmethod
     def _image_token_count(prompt_tokens, prepared):
@@ -445,13 +432,8 @@ class Frontend:
         """Widens the template's single placeholder per image to the image's
         merged token count and returns the spans the engine injects into."""
         token_count = self._image_token_count(prompt_tokens, prepared)
-        # Validate lengths before expanding tokens or copying repeated pixels.
-        # HTTP body and image-cache limits do not bound decoded request size.
-        self._check_image_request_size(
-            token_count,
-            len(prepared),
-            sum(len(image.pixels) for image in prepared),
-        )
+        if token_count >= self.max_context:
+            raise ContextLengthError(token_count, self.max_context - 1)
         expanded, spans, cursor = [], [], 0
         pad_id = self.tokenizer.convert_tokens_to_ids(self.chat_format.image_pad)
         for position, image in zip(positions, prepared):
@@ -472,8 +454,7 @@ class Frontend:
             expanded.extend([pad_id] * image.tokens)
             cursor = position + 1
         expanded.extend(prompt_tokens[cursor:])
-        pixels = b"".join(image.pixels for image in prepared)
-        return expanded, tuple(spans), pixels
+        return expanded, tuple(spans)
 
     def request_deadline(self, body, started_at):
         timeout = body.get("timeout")
@@ -824,6 +805,8 @@ class Frontend:
         check_context=True,
         add_generation_prompt=True,
     ):
+        """The prompt rendered and tokenized, with its images described
+        (_prepare_images)."""
         chat_template = self.chat_templates.select(prompt.tools)
         messages, tools, source = prompt.messages, prompt.tools, chat_template.source
         # A later declaration is no system message the template must accept.
@@ -880,10 +863,6 @@ class Frontend:
         except APIError:
             raise
         except Exception as error:
-            # A failed template leaves Jinja's reference cycles holding this
-            # frame until the cycle collector runs: the images go no further,
-            # so their charge ends here.
-            images.release()
             frame = error.__traceback__
             template_frame = None
             while True:
@@ -932,6 +911,7 @@ class Frontend:
             rendered,
             tokens,
             images,
+            image_urls(messages),
             positions,
             thinking,
             generation_prompt_tokens,
@@ -1022,9 +1002,9 @@ class Frontend:
                 json.dumps(tools, sort_keys=True, separators=(",", ":")).encode()
             ).hexdigest()[:8]
             tools_signature = (len(tools), digest)
-        image_spans, image_pixels = (), b""
+        image_spans = ()
         if prepared_images:
-            prompt_tokens, image_spans, image_pixels = self._expand_image_pads(
+            prompt_tokens, image_spans = self._expand_image_pads(
                 prompt_tokens, prepared_images, image_positions
             )
         remaining_request_time(deadline)
@@ -1038,12 +1018,16 @@ class Frontend:
             )
         max_new = self._output_budget(requested, prompt_tokens, output_field)
         # Output a grammar ends, or that ignores its stop tokens, thinks as
-        # the model does.
+        # the model does; auto holds an agent's turns, the output of a
+        # request that may call a tool.
         if (
-            self.strict_thinking
-            and thinking
+            thinking
             and constraint is None
             and not options.ignore_eos
+            and (
+                self.strict_thinking == "on"
+                or (self.strict_thinking == "auto" and offers_calls(tool_policy))
+            )
         ):
             flags |= wire.RequestFlag.STRICT_THINKING
         return self._generation_job(
@@ -1072,8 +1056,15 @@ class Frontend:
             response_format=body.get("response_format"),
             constraint=constraint,
             image_spans=image_spans,
-            image_pixels=image_pixels,
-            image_owner=prepared_images if prepared_images else None,
+            # Made here, not held in a local: a template's error keeps this
+            # frame in reference cycles until the cycle collector runs, and
+            # what gives the pixels holds their charged sources.
+            pixel_provider=(
+                partial(self._image_pixels, rendered.image_urls)
+                if image_spans
+                else None
+            ),
+            image_source_bytes=sum(map(len, rendered.image_urls)),
             tools_signature=tools_signature,
             generation_prompt_tokens=rendered.generation_prompt_tokens,
             head_tokens=rendered.head_tokens,

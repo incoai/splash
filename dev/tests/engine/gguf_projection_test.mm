@@ -10,8 +10,8 @@
 // - fused: three segments of different formats in one projection equal the projections of each segment alone, on the
 //   register tile at K 4096, so that formats of 256-input units split sixteen ways too, and one lane of them on the
 //   16-row tile the 8-row tile's;
-// - both on the staged tile's spread walk too (LinearConfig::spread), over partitions from 72 steps down to 9, an odd
-//   count, whose tiles' walks wrap past the partition's end;
+// - both on the staged tile's spread walk too (LinearConfig::spread) where the family walks it, over partitions from
+//   72 steps down to 9, an odd count, whose tiles' walks wrap past the partition's end;
 // - side by side: two tensors of one format as one projection (Projection::sideBySide) on the production plans of a
 //   decode step's rows on Apple9's, Apple10's and Apple11's rows, each its tensors' own configuration and each
 //   tensor's columns bit for bit its own projection's;
@@ -31,13 +31,14 @@
 // - split visibility: two projections that share the split scratch, at every pair of K splits either tile's policy
 //   picks for 8-80 cores (the register tile's for Flash-Next's hyper-connection pair too), independent of poisoned
 //   partials;
-// - narrow inputs: Q8_0, MXFP4 and Q4_0 at K 320 and 640, whole 64-input spans but no multiple of 256 (the
+// - narrow inputs: Q8_0, MXFP4, Q4_0 and zp4g32 at K 320 and 640, whole 64-input spans but no multiple of 256 (the
 //   hyper-connection projections of Qwen3.8-Flash-Next take 320 inputs in Q8_0), decoded on both tiles and walks at
 //   every K split each tile takes there, and prefilled; and Q8_0 decoded at K 192, three of the register tile's
 //   64-input coefficient units, which two partitions split into one and two;
-// - groups of 128: the MLX affine groups of 128 and PQ2_0 at K 384, 640 and 896, an odd number of 128-input blocks
-//   (Qwen3.8-Flash-Next's MLX shared-expert down projection takes 640 in af8g128), and at 128, on the staged tile,
-//   its spread walk, the column tile and the prefill tile, and Apple9's policy never registering them.
+// - groups of 128: the MLX affine and zero-point groups of 128 and PQ2_0 at K 384, 640 and 896, an odd number of
+//   128-input blocks (Qwen3.8-Flash-Next's MLX shared-expert down projection takes 640 in af8g128), and at 128, on
+//   the staged tile, its spread walk, the column tile and the prefill tile, and Apple9's policy never registering
+//   them.
 // Every run leaves the padding columns past its segments, the guard bands past its buffers and its counters as they
 // were. The token gather (ops::Embedding) of every format's rows as stored is checked here too.
 #include "GgufFormatReference.hpp"
@@ -133,6 +134,13 @@ void section(const std::string &what) {
 // outputs lie outside their fp64 bounds (q4k, K 2048, one lane: -11.8125 where the bound is [12.0625, 12.5]), so it
 // must gain a law there only with these cases passing.
 bool matrixRuns(const Linear &linear) { return linear.calibration().projection.matrixSplits.has_value(); }
+// Whether this device's family walks the staged tile's K spread (ProjectionCalibration::spreadFromCores: Apple10's
+// and Apple11's rows). A family whose plans never walk it runs none of the walk's decode, fused and one-pass cases:
+// on an Apple9 GPU (10-core M4) under shader validation, zp4g32's 64-row residual tile summed one bf16 step off on
+// the spread walk alone (K 320, 640 and 2304, seven lanes: -11.5 where the bound is [-11.4375, -11.4375]), its
+// lockstep walk and every run without validation exact, so it must gain a spread law there only with these cases
+// passing.
+bool spreadRuns(const Linear &linear) { return linear.calibration().projection.spreadFromCores != kNever; }
 
 const char *tileName(LinearTile tile) {
   return tile == LinearTile::GgufRegister ? "register" : tile == LinearTile::GgufMatrix ? "matrix" : "staged";
@@ -512,7 +520,8 @@ LinearConfig config(LinearTile tile, uint32_t splits, bool spread = false) {
   return {.tile = tile, .splits = splits, .spread = spread};
 }
 // The formats whose weights `tile` takes, in id order: the register tile takes those of quant_register_format, the
-// int8 prefill tile those it decodes (quant_prefill_int8_format).
+// int8 prefill tile those it decodes (quant_prefill_int8_format). A run covers those testedFormat names, each with the
+// partners it takes in the whole list, so that a run of some formats runs the combinations a run of all does.
 std::vector<Fmt> tileFormats(LinearTile tile) {
   std::vector<Fmt> formats;
   for (int f = 0; f < FMT_COUNT; ++f)
@@ -520,6 +529,10 @@ std::vector<Fmt> tileFormats(LinearTile tile) {
         (tile != LinearTile::GgufPrefillInt8 || quant_prefill_int8_format(uint32_t(f))))
       formats.push_back(Fmt(f));
   return formats;
+}
+// How many of `formats` a run covers (formatCount).
+std::string coveredCount(const std::vector<Fmt> &formats) {
+  return formatCount(size_t(std::ranges::count_if(formats, [](Fmt f) { return testedFormat(f); })), formats.size());
 }
 // Whether `tile` splits K inputs in `format` `splits` ways: the register tile into whole coefficient units
 // (quant_register_unit), the staged tile into whole 32-input groups.
@@ -544,6 +557,11 @@ LinearWorkload decode(LinearMatrix matrix, uint32_t lanes, LinearEpilogue epilog
 // each lane's rows equal to a one-lane projection of them, on the staged tile's 16-row tile too.
 void decodeTile(MetalBackend &backend, const Linear &linear, LinearTile tile, bool spread, uint32_t K,
                 const std::vector<Fmt> &formats) {
+  if (spread && !spreadRuns(linear)) {
+    section(walkName(tile, spread) + " decode at K " + std::to_string(K) +
+            ": skipped, the family never walks the staged tile spread");
+    return;
+  }
   constexpr uint32_t N = 512, columns = N + kPadding;
   // The staged and matrix tiles round their weights to half; the staged tile holds the decode tiles' 64 rows, the
   // matrix tile a decode step's 128 in two row groups.
@@ -553,6 +571,7 @@ void decodeTile(MetalBackend &backend, const Linear &linear, LinearTile tile, bo
                  mostRows = mostLanes * kLaneRows;
   uint32_t mostSplits = 1;
   for (size_t i = 0; i < formats.size(); ++i) {
+    if (!testedFormat(formats[i])) continue;
     const Tensor w = tensor(backend, formats[i], N, K), g = tensor(backend, formats[(i + 3) % formats.size()], N, K);
     const Projection up = projection({&w}, columns), gate = projection({&g}, columns);
     for (const Inputs inputs : {Inputs::Dense, Inputs::Sparse}) {
@@ -622,7 +641,7 @@ void decodeTile(MetalBackend &backend, const Linear &linear, LinearTile tile, bo
         }
     }
   }
-  section(walkName(tile, spread) + " decode: " + std::to_string(formats.size()) + " formats, K " + std::to_string(K) +
+  section(walkName(tile, spread) + " decode: " + coveredCount(formats) + " formats, K " + std::to_string(K) +
           ", 1-" + std::to_string(mostLanes) + " lanes, S 1-" + std::to_string(mostSplits) +
           (matrix ? ", plain/residual/gate-up/hyper-low" : ", plain/residual/gate-up") +
           ", dense and sparse inputs within fp64, lanes equal to one-lane projections" +
@@ -646,7 +665,7 @@ void columnTile(MetalBackend &backend, const Linear &linear, const std::vector<u
   for (const uint32_t K : inputs)
     for (size_t i = 0; i < formats.size(); ++i) {
       const Fmt f = formats[i];
-      if (K % quant_column_unit(kQuantFormats[f].block_elements)) continue;
+      if (!testedFormat(f) || K % quant_column_unit(kQuantFormats[f].block_elements)) continue;
       const Tensor w = tensor(backend, f, N, K), g = tensor(backend, f, N, K);
       const Projection up = projection({&w}, columns), gate = projection({&g}, columns);
       for (const Inputs inputs : {Inputs::Dense, Inputs::Sparse}) {
@@ -747,7 +766,7 @@ void columnTile(MetalBackend &backend, const Linear &linear, const std::vector<u
     }
   std::string widths;
   for (const uint32_t K : inputs) widths += (widths.empty() ? "" : ", ") + std::to_string(K);
-  section("column decode: " + std::to_string(formats.size()) + " formats and fused triples, K " + widths +
+  section("column decode: " + coveredCount(formats) + " formats and fused triples, K " + widths +
           ", one and two live rows at every K split, plain/residual/gate-up/hyper-low and fp32 plain within fp64, "
           "fused segments equal to each one's projection at its splits, rows past the live ones unread and "
           "unwritten");
@@ -759,10 +778,15 @@ void columnTile(MetalBackend &backend, const Linear &linear, const std::vector<u
 // to the 8-row tile. The register tile's K holds a 256-input unit per partition at the most splits, so that every
 // triple takes every split.
 void fusedDecode(MetalBackend &backend, const Linear &linear, LinearTile tile, bool spread) {
+  if (spread && !spreadRuns(linear)) {
+    section(walkName(tile, spread) + " fused: skipped, the family never walks the staged tile spread");
+    return;
+  }
   const uint32_t K = tile == LinearTile::GgufRegister ? 256 * LinearConfig::kMaximumSplits : decodeInputs(spread);
   const std::vector<Fmt> formats = tileFormats(tile);
   uint32_t mostSplits = 1;
   for (size_t i = 0; i < formats.size(); ++i) {
+    if (!testedFormat(formats[i])) continue;
     const Tensor a = tensor(backend, formats[i], 512, K),
                  b = tensor(backend, formats[(i + 3) % formats.size()], 256, K),
                  c = tensor(backend, formats[(i + 5) % formats.size()], 256, K);
@@ -813,7 +837,7 @@ void fusedDecode(MetalBackend &backend, const Linear &linear, LinearTile tile, b
       }
     }
   }
-  section(walkName(tile, spread) + " fused: three segments in " + std::to_string(formats.size()) +
+  section(walkName(tile, spread) + " fused: three segments in " + coveredCount(formats) +
           " format triples, K " + std::to_string(K) + ", 1-4 lanes, S 1-" + std::to_string(mostSplits) +
           " within fp64 and equal to each segment's projection" +
           (tile == LinearTile::GgufStaged ? ", one lane on the 16-row tile equal to the 8-row tile" : ""));
@@ -897,11 +921,12 @@ void gateUpPairs(MetalBackend &backend, const Linear &linear, LinearTile tile) {
   };
   const std::vector<Fmt> formats = tileFormats(tile);
   for (size_t i = 0; i < formats.size(); ++i)
-    for (uint32_t lanes = 1; lanes <= kMaximumLanes; ++lanes)
-      pair(formats[i], formats[(i + 1) % formats.size()], 256, lanes);
+    if (testedFormat(formats[i]))
+      for (uint32_t lanes = 1; lanes <= kMaximumLanes; ++lanes)
+        pair(formats[i], formats[(i + 1) % formats.size()], 256, lanes);
   const std::array<std::array<Fmt, 2>, kMaximumLanes> wide{{{IQ4XS, Q4K}, {Q5K, Q5K}, {Q4K, IQ4XS}, {Q3K, Q6K}}};
   for (uint32_t lanes = 1; lanes <= kMaximumLanes; ++lanes) pair(wide[lanes - 1][0], wide[lanes - 1][1], 1024, lanes);
-  section(std::string(tileName(tile)) + " gate/up: " + std::to_string(formats.size()) +
+  section(std::string(tileName(tile)) + " gate/up: " + coveredCount(formats) +
           " gate and up format pairs at N 256 and 4 at N 1024, 1-4 lanes, within fp64");
 }
 
@@ -909,6 +934,11 @@ void gateUpPairs(MetalBackend &backend, const Linear &linear, LinearTile tile) {
 // Q4_K and MLX 4-bit at the 27B's [17408, 5120]: at every lane count, K split the tile takes and walk, and for one
 // lane on the 16-row tile too, bitwise the output of the gate and up passes, whatever the partials held before.
 void oneGateUpPass(MetalBackend &backend, const Linear &linear, bool spread) {
+  if (spread && !spreadRuns(linear)) {
+    section(walkName(LinearTile::GgufStaged, spread) +
+            " one-pass gate/up: skipped, the family never walks the staged tile spread");
+    return;
+  }
   uint32_t mostSplits = 1;
   const auto pairs = [&](Fmt f, uint32_t N, uint32_t K, uint32_t columns, std::span<const uint32_t> lanes) {
     const Tensor g = tensor(backend, f, N, K), u = tensor(backend, f, N, K);
@@ -942,9 +972,10 @@ void oneGateUpPass(MetalBackend &backend, const Linear &linear, bool spread) {
   };
   const uint32_t K = decodeInputs(spread);
   constexpr uint32_t kAllLanes[] = {1, 2, 3, 4}, kEndLanes[] = {1, kMaximumLanes};
-  for (int fi = 0; fi < FMT_COUNT; ++fi) pairs(Fmt(fi), 768, K, 768 + kPadding, kAllLanes);
+  for (int fi = 0; fi < FMT_COUNT; ++fi)
+    if (testedFormat(fi)) pairs(Fmt(fi), 768, K, 768 + kPadding, kAllLanes);
   for (const Fmt f : {Q4K, Fmt(GGUF_FMT_AF4G64)}) pairs(f, 17408, 5120, 17408, kEndLanes);
-  section(walkName(LinearTile::GgufStaged, spread) + " one-pass gate/up: " + std::to_string(FMT_COUNT) +
+  section(walkName(LinearTile::GgufStaged, spread) + " one-pass gate/up: " + formatCount() +
           " formats at 768x" + std::to_string(K) + ", 1-4 lanes, and Q4_K and MLX 4-bit at 17408x5120, 1 and 4 lanes, "
           "S 1-" + std::to_string(mostSplits) + ", one lane on the 16-row tile too, bitwise the two passes");
 }
@@ -1011,24 +1042,40 @@ void prefill(MetalBackend &backend, const Linear &linear, uint32_t K, const std:
                        [](uint16_t v) { return v == kUnwritten; }))
         fail(name + ": simdgroups past the chunk write their rows");
       if (tileOutput.empty()) tileOutput = whole.output;
-      // A plain chunk on the narrow prefill tile, as a 40-core Apple10 runs a grid of so few threadgroups
-      // (prefillColumns), and on the 64-column tile, as Apple9 runs every one: bitwise each other's, on any GPU.
+      // A plain chunk on the narrow prefill tile, as a 40-core Apple10 or Apple9 runs a grid of so few
+      // threadgroups (prefillColumns), and on the 64-column tile, as the 10-core Apple9 runs every one: bitwise
+      // each other's, on any GPU.
+      // A plain chunk's fp32 instance writes the sums its bf16 instance rounds (the sums a LoRA update's tile adds
+      // to, LinearPlan::sums), on the 64-column tile and the narrow one (a 40-core Apple10's).
+      if (epilogue == LinearEpilogue::None) {
+        const LinearPlan sums = Linear::plan(w, kTiles, FloatOutput::Float32);
+        floatOutput(backend, linear, sums, p, storageRows(x, K, chunk, storage), whole, within(dots, true), covered,
+                    name);
+        if (K % GGUF_PREFILL_NARROW_STEP == 0) {
+          DeviceCapabilities device;
+          device.appleGpuFamily = 10;
+          device.gpuCoreCount = 40;
+          floatOutput(backend, Linear(device, Int8Activations::Off, StepKind::Prefill), sums, p,
+                      storageRows(x, K, chunk, storage), whole, within(dots, true), covered, name + " narrow");
+        }
+      }
       if (epilogue == LinearEpilogue::None && K % GGUF_PREFILL_NARROW_STEP == 0) {
-        const auto on = [&](uint32_t family) {
+        const auto on = [&](uint32_t family, uint32_t cores) {
           DeviceCapabilities device;
           device.appleGpuFamily = family;
-          device.gpuCoreCount = 40;
+          device.gpuCoreCount = cores;
           return run(backend, Linear(device, Int8Activations::Off, StepKind::Prefill), tiles, p, nullptr,
                      storageRows(x, K, chunk, storage), aux, kPoisonNaN, covered,
-                     name + " on family " + std::to_string(family));
+                     name + " on family " + std::to_string(family) + " at " + std::to_string(cores) + " cores");
         };
-        const Outcome narrowTile = on(10), wideTile = on(9);
+        const Outcome narrowTile = on(10, 40), narrowApple9 = on(9, 40), wideTile = on(9, 10);
         const auto narrowed = [](const Outcome &out) {
           return std::ranges::any_of(out.pipelines, [](const std::string &s) { return s.ends_with("_n32"); });
         };
-        if (!narrowed(narrowTile) || narrowed(wideTile))
-          fail(name + ": a 40-core Apple10 does not run the narrow tile, or Apple9 does");
-        if (narrowTile.output != wideTile.output) fail(name + ": the narrow tile's rows differ from the 64-column tile's");
+        if (!narrowed(narrowTile) || !narrowed(narrowApple9) || narrowed(wideTile))
+          fail(name + ": a 40-core Apple10 or Apple9 does not run the narrow tile, or a 10-core Apple9 does");
+        if (narrowTile.output != wideTile.output || narrowApple9.output != wideTile.output)
+          fail(name + ": the narrow tile's rows differ from the 64-column tile's");
       }
     }
     for (const uint32_t rows : {8u, 16u, 24u, 32u, 33u, 40u, 48u, 57u, 64u, 65u, 96u, 97u, 128u})
@@ -1072,6 +1119,7 @@ void prefill(MetalBackend &backend, const Linear &linear, uint32_t K, const std:
       }
   };
   for (size_t i = 0; i < formats.size(); ++i) {
+    if (!testedFormat(formats[i])) continue;
     const Tensor w = tensor(backend, formats[i], 1024, K);
     const Projection p = projection({&w}, w.N);
     for (const LinearEpilogue e : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::UpWithGate})
@@ -1082,7 +1130,7 @@ void prefill(MetalBackend &backend, const Linear &linear, uint32_t K, const std:
     chunks(projection(parts, segmentColumns(parts) + kPadding), parts, LinearEpilogue::None,
            std::string(fmtName(w.format)) + "|" + fmtName(b.format) + "|" + fmtName(c.format));
   }
-  section("prefill: " + std::to_string(formats.size()) + " formats, K " + std::to_string(K) +
+  section("prefill: " + coveredCount(formats) + " formats, K " + std::to_string(K) +
           ", plain/residual/up-with-gate and fused segments, 128-row tiles over 168- and 136-row chunks and chunks of "
           "8-128 rows (S 1 and " + std::to_string(splitChunk) + (K / 32 % 8 ? "" : ", and 8 past 32 rows") +
           ") within fp64, equal to the 128-row tiles; a fused chunk in one dispatch up to 64 rows, bitwise its segments' own; a "
@@ -1456,6 +1504,11 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
                             covered, name);
     const Outcome base = run(backend, linear, Linear::plan(w, kTile, FloatOutput::BFloat16), p, nullptr,
                              storageRows(x, K, rows, storage), aux, kPoisonNaN, covered, name + " bf16 tile");
+    // A plain chunk's fp32 instance writes the sums its bf16 instance rounds (LinearPlan::sums), whose error the
+    // checks below bound.
+    if (epilogue == LinearEpilogue::None)
+      floatOutput(backend, linear, Linear::plan(w, kInt8, FloatOutput::Float32), p, storageRows(x, K, rows, storage),
+                  out, [](uint64_t) { return Interval{-INFINITY, INFINITY}; }, covered, name);
     // One quantization of the chunk's rows, then a GEMM dispatch per segment.
     const auto dispatches = [&](bool gemm) {
       return std::count_if(out.pipelines.begin(), out.pipelines.end(), [&](const std::string &pipeline) {
@@ -1513,6 +1566,7 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
     }
   };
   for (const Fmt f : tileFormats(LinearTile::GgufPrefillInt8)) {
+    if (!testedFormat(f)) continue;
     for (const uint32_t K : {1024u, 5120u}) {
       const Tensor t = tensor(backend, f, 1024, K);
       const Projection p = projection({&t}, t.N);
@@ -1624,6 +1678,7 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
   // A NaN in one row's inputs and an infinity in another's leave those rows' outputs not finite, on this tile as on
   // the bf16 tile, and every other row's as they were.
   for (const Fmt f : tileFormats(LinearTile::GgufPrefillInt8)) {
+    if (!testedFormat(f)) continue;
     constexpr uint32_t K = 1024, kRows = 136, kNaNRow = 3, kInfiniteRow = 70;
     const Tensor t = tensor(backend, f, 256, K);
     const Projection p = projection({&t}, t.N);
@@ -1862,6 +1917,7 @@ void prefillInt8Edges(MetalBackend &backend, const Linear &linear) {
 void leadingInputs(MetalBackend &backend, const Linear &linear) {
   constexpr uint32_t N = 512, K = 1024, kLeading = 512, kChunk = 168;
   for (int fi = 0; fi < FMT_COUNT; ++fi) {
+    if (!testedFormat(fi)) continue;
     const Fmt f = Fmt(fi);
     const Tensor whole = tensor(backend, f, N, K);
     std::vector<uint8_t> leading;
@@ -1888,7 +1944,7 @@ void leadingInputs(MetalBackend &backend, const Linear &linear) {
     const Outcome got = run(backend, linear, plan, view, nullptr, x, aux, kPoisonNaN, N, label);
     if (got.output != expected.output) fail(label + ": differs from the repacked leading inputs");
   }
-  section("leading inputs: " + std::to_string(FMT_COUNT) + " formats' residual prefill over a view of 512 of 1024 "
+  section("leading inputs: " + formatCount() + " formats' residual prefill over a view of 512 of 1024 "
           "inputs equal to them repacked");
 }
 
@@ -1946,6 +2002,7 @@ void rowViews(MetalBackend &backend, const Linear &linear) {
   for (const LinearTile tile : {LinearTile::GgufRegister, LinearTile::GgufStaged, LinearTile::GgufMatrix})
     for (const Fmt f : tileFormats(tile)) {
       if (tile == LinearTile::GgufMatrix && !matrixRuns(linear)) break;
+      if (!testedFormat(f)) continue;
       const Tensor t = tensor(backend, f, N, K);
       const uint32_t splits = takesSplits(tile, f, K, 2) ? 2 : 1;
       compare(projection({&t}, N), {.tile = tile, .splits = splits}, std::string(tileName(tile)) + " " + fmtName(f));
@@ -2115,6 +2172,7 @@ void tokenGather(MetalBackend &backend) {
   constexpr uint32_t kVocabulary = 64, kHidden = 1024;
   const std::vector<uint32_t> tokens{kVocabulary - 1, 0, 17, 17, 42, 3, kVocabulary - 1, 29, 8};
   for (int fi = 0; fi < FMT_COUNT; ++fi) {
+    if (!testedFormat(fi)) continue;
     const Fmt f = Fmt(fi);
     const std::vector<uint8_t> native = makeNative(f, kVocabulary, kHidden, rng);
     const EmbeddingWeights table(kVocabulary, kHidden, StoredRows(upload(backend, native), f));
@@ -2156,7 +2214,7 @@ void tokenGather(MetalBackend &backend) {
       }
     if (differ) fail(name + " gather: " + std::to_string(differ) + " values differ from bf16 of the table's");
   }
-  section("token gather: " + std::to_string(FMT_COUNT) +
+  section("token gather: " + formatCount() +
           " formats, each value bf16 of GGML's fp32 value, and bf16 and f16 rows of random bits at 1024 and 160 "
           "values, each value bf16 of the stored one");
 }
@@ -2175,8 +2233,9 @@ void stagedGather(MetalBackend &backend) {
   class MemoryRows final : public model::RowReader {
   public:
     explicit MemoryRows(const std::vector<uint8_t> &bytes) : bytes_(bytes) {}
-    void read(uint64_t offset, std::span<uint8_t> out) override {
+    model::WeightReads read(uint64_t offset, std::span<uint8_t> out) override {
       std::memcpy(out.data(), bytes_.data() + offset, out.size());
+      return model::WeightReads::Uncached;
     }
     void checkUnchanged() override {}
     [[nodiscard]] uint64_t size() const override { return bytes_.size(); }
@@ -2214,13 +2273,14 @@ void stagedGather(MetalBackend &backend) {
       if (resident.halves() != staged.halves()) fail(name + " staged gather differs from the table's");
     }
   };
-  for (int fi = 0; fi < FMT_COUNT; ++fi) check(Fmt(fi), 512);
+  for (int fi = 0; fi < FMT_COUNT; ++fi)
+    if (testedFormat(fi)) check(Fmt(fi), 512);
   for (const Fmt f : {IQ4NL, Q80, BF16, F16}) {
     if (rowBytes(f, 160) != (f == IQ4NL ? 90u : f == Q80 ? 170u : 320u))
       fail(std::string(fmtName(f)) + " PLE rows have another width");
     check(f, 160);
   }
-  section("staged gather: " + std::to_string(FMT_COUNT) +
+  section("staged gather: " + formatCount() +
           " formats, and IQ4_NL, Q8_0, BF16 and F16 PLE rows of 160 values, byte-equal to the table's gather of "
           "the same rows");
 }
@@ -2352,14 +2412,16 @@ int main(int argc, char **argv) {
                 "8-80 cores, independent of poisoned partials and within fp64");
       }
       // Narrow inputs, in formats of 32-input blocks: K 320 and 640, and on the decode tiles 192.
-      const std::vector<Fmt> narrow{Q80, MXFP4, Q40};
+      const std::vector<Fmt> narrow{Q80, MXFP4, Q40, fmtNamed("zp4g32")};
       // Rows of an odd number of 128-input blocks, no whole 256-input superblock, in formats of four groups per
-      // meta unit: the MLX affine groups of 128 and PQ2_0, K 384, 640 (Qwen3.8-Flash-Next's MLX shared-expert down
-      // projection, af8g128, issue #872) and 896, and on the decode tiles 128, one meta unit, on the staged tile,
-      // its spread walk, the column tile and the prefill tile. The register tile takes whole 256-input units of
-      // such a format (quant_register_tensor), so Apple9's policy stages them, which policyStagesGroups128 checks.
+      // meta unit: the MLX affine and zero-point groups of 128 and PQ2_0, K 384, 640 (Qwen3.8-Flash-Next's MLX
+      // shared-expert down projection, af8g128, issue #872) and 896, and on the decode tiles 128, one meta unit, on
+      // the staged tile, its spread walk, the column tile and the prefill tile. The register tile takes whole
+      // 256-input units of such a format (quant_register_tensor), so Apple9's policy stages them, which
+      // policyStagesGroups128 checks.
       const std::vector<Fmt> groups128{fmtNamed("af2g128"), fmtNamed("af3g128"), fmtNamed("af4g128"),
-                                       fmtNamed("af5g128"), fmtNamed("af6g128"), fmtNamed("af8g128"), PQ20};
+                                       fmtNamed("af5g128"), fmtNamed("af6g128"), fmtNamed("af8g128"),
+                                       fmtNamed("zp4g128"), fmtNamed("zp8g128"), PQ20};
       if (wants("narrow")) {
         for (const uint32_t K : {320u, 640u}) {
           for (const LinearTile tile : {LinearTile::GgufRegister, LinearTile::GgufStaged})

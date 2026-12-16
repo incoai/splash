@@ -31,6 +31,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <unordered_map>
 #include <vector>
 
@@ -103,6 +104,10 @@ public:
     throw std::logic_error("unconstrained benchmark requested a token mask");
   }
 
+  void pixelsRequested(uint64_t, std::span<const uint32_t>) override {
+    throw std::logic_error("text benchmark requested an image's pixels");
+  }
+
   void completed(uint64_t requestId, EngineFinishReason, bool, uint32_t,
                  uint32_t, uint32_t, std::span<const float> optionLogits,
                  const SpeculativeCounts &counts) override {
@@ -128,8 +133,10 @@ public:
   // A completed score-only request's logits, which no longer stay here.
   [[nodiscard]] std::vector<float> takeOptionLogits(uint64_t requestId) {
     auto found = observations_.find(requestId);
-    if (found == observations_.end() || !found->second.completed ||
-        !found->second.failure.empty())
+    if (found != observations_.end() && !found->second.failure.empty())
+      throw std::runtime_error("score request " + std::to_string(requestId) +
+                               " failed: " + found->second.failure);
+    if (found == observations_.end() || !found->second.completed)
       throw std::runtime_error("score request " + std::to_string(requestId) +
                                " did not complete");
     return std::move(found->second.optionLogits);
@@ -911,14 +918,17 @@ double median(std::vector<double> values) {
                            : (values[middle - 1] + values[middle]) / 2.0;
 }
 
-// The aggregate wall decode throughput of each sample at one width.
-std::vector<double> decodeWallThroughputs(
+// The lane-steps a second of each sample at one width: its lanes times its
+// decode steps over their wall time.
+std::vector<double> decodeLaneStepRates(
     std::span<const DecodeThroughputMeasurement> measurements,
     uint32_t width) {
   std::vector<double> values;
   for (const DecodeThroughputMeasurement &measurement : measurements) {
     if (measurement.width == width)
-      values.push_back(measurement.aggregateDecodeWallTokensPerSecond);
+      values.push_back(static_cast<double>(measurement.width) *
+                       static_cast<double>(measurement.decodeBatches) * 1000.0 /
+                       measurement.decodeWallMilliseconds);
   }
   if (values.empty())
     throw std::invalid_argument("no decode throughput samples at this width");
@@ -1149,6 +1159,10 @@ int main(int argc, char **argv) {
       throw std::invalid_argument("the logits scenario and --logits go together");
     if (logitsOptions && !logitsDirectory)
       throw std::invalid_argument("--logits-from, --logits-width and --logits-cache need --logits");
+    // A new output directory need not exist yet.
+    std::error_code pathError;
+    if (logitsFrom && std::filesystem::equivalent(*logitsFrom, *logitsDirectory, pathError))
+      throw std::invalid_argument("--logits and --logits-from must name different directories");
     if (progressPath)
       progress = std::make_unique<ProgressJournal>(*progressPath, samples);
 
@@ -1302,16 +1316,23 @@ int main(int argc, char **argv) {
               width, sample, decodeThroughputPrompt, config.verifyRows));
         }
       }
-      // A wider batch must not lose aggregate throughput. A dense model can
-      // fill the GPU by width 3, leaving B3 within B2's noise, so the gate
-      // fails only when every B3 sample falls below every B2 sample; how far
-      // widths scale is for a comparison with a baseline build.
-      const std::vector<double> b2 = decodeWallThroughputs(decodeThroughput, 2);
-      const std::vector<double> b3 = decodeWallThroughputs(decodeThroughput, 3);
+      // A wider batch must not lose aggregate throughput: it may not step its
+      // lanes more slowly, in lane-steps a second (its lanes times its decode
+      // steps over their wall time). Its tokens a second also follow how many
+      // of its drafts are accepted, which moves with its transcript, and the
+      // widths' transcripts may differ (above): Qwen4-35B-A3B's UD-Q4_K_M on a
+      // 16-core M5 Pro accepts 35% of its drafts at widths 3 and 4 against 47%
+      // at width 2, so its B3 decoded 5% fewer tokens a second than its B2
+      // while stepping its lanes 20% faster. A dense model can fill the GPU by
+      // width 3, leaving B3 within B2's noise, so the gate fails only when
+      // every B3 sample falls below every B2 sample; how far widths scale is
+      // for a comparison with a baseline build.
+      const std::vector<double> b2 = decodeLaneStepRates(decodeThroughput, 2);
+      const std::vector<double> b3 = decodeLaneStepRates(decodeThroughput, 3);
       if (*std::max_element(b3.begin(), b3.end()) <
           *std::min_element(b2.begin(), b2.end())) {
         performanceFailures.push_back(
-            "B3 aggregate decode throughput fell below B2");
+            "B3 decode lane-steps a second fell below B2's");
       }
       // Nor may a B3 step take longer than a B1 step and a B2 step, which
       // would decode the three lanes sooner apart. Every width is timed over
@@ -1624,10 +1645,10 @@ int main(int argc, char **argv) {
       }
     }
 
-    // The full-vocabulary logits after prefixes of greedy transcripts of the
-    // real requests (TranscriptPrompts.hpp), 256 answer tokens each, 16
+    // The logits of the model's tokens after prefixes of greedy transcripts of
+    // the real requests (TranscriptPrompts.hpp), 256 answer tokens each, 16
     // prefixes into each answer, or after the prefixes an earlier dump
-    // scored: score-only requests whose score tokens are the vocabulary, each
+    // scored: score-only requests whose score tokens are those tokens, each
     // cold (or after the earlier ones' KV, --logits-cache keep), logitsWidth
     // at once so that they prefill beside each other.
     if (selected.logits) {
@@ -1656,7 +1677,12 @@ int main(int argc, char **argv) {
       }
       std::filesystem::create_directories(*logitsDirectory);
       writeLogitDump(*logitsDirectory, dump);
-      std::vector<uint32_t> vocabulary(capabilities.vocabularySize);
+      // The model's tokens, not every row of its head: a head padded past its
+      // tokens (Inkling 2's) sets the rows past them to -inf (logit_finish),
+      // and the engine fails a score request whose logit is not finite.
+      const uint32_t scoreColumns = std::visit(
+          [](const auto &layout) { return layout.tokens(); }, config.model.target);
+      std::vector<uint32_t> vocabulary(scoreColumns);
       std::iota(vocabulary.begin(), vocabulary.end(), 0u);
       std::ofstream logits(*logitsDirectory / "logits.f32", std::ios::binary | std::ios::trunc);
       for (size_t first = 0; first < dump.records.size(); first += logitsWidth) {

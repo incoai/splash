@@ -248,9 +248,10 @@ inline bool moe_unverified_route(device const SplashLaneRows *lane_rows, constan
 // experts the slot table holds come first, then the shared slices', slice
 // after slice, each slice's holding every row in order, then those of
 // experts it marks MOE_SLOT_ABSENT. It writes the tile count with the expert
-// passes' grids (MoeTileCount) and a streamed block's slot table into
-// expert_slots (ops::MoeScratch::expertSlots). Slots threads, one per expert
-// slot. A Verified grouping routes its lanes' rows alone (MoeGroupParams).
+// passes' grids (MoeTileCount), for chained passes zeroes their counters, and
+// copies a streamed block's slot table into expert_slots
+// (ops::MoeScratch::expertSlots). Slots threads, one per expert slot. A
+// Verified grouping routes its lanes' rows alone (MoeGroupParams).
 template <uint Slots, uint Shared, bool Verified>
 inline void moe_group_routes_phase(
     device const uint *selected, device MoeTileDescriptor *tiles, device MoeTileCount *tile_count,
@@ -343,13 +344,19 @@ inline void moe_group_routes_phase(
       route_rows[route] = grouped;
     }
   }
+  const uint live = resident + total.y;
   if (thread_index == 0) {
-    const uint live = resident + total.y;
     *tile_count = MoeTileCount{live, resident,
                                {params.gate_up_columns, live, 1}, {params.down_columns, live, 1},
                                {params.gate_up_columns, resident, 1}, {params.down_columns, resident, 1},
                                {params.gate_up_columns, total.y, 1},
-                               {params.down_columns, total.y, 1}};
+                               {params.down_columns, total.y, 1},
+                               {live * (params.gate_up_columns + params.down_columns), 1, 1}};
+  }
+  if (params.chained) {
+    device uint *counters = reinterpret_cast<device uint *>(tile_count + 1);
+    for (uint word = thread_index; word < live * moe_chained_tile_words(params.down_columns); word += Slots)
+      counters[word] = 0;
   }
 }
 
