@@ -48,7 +48,8 @@ void MessageGate::requireWeights(std::span<const MessageGateWeights> gates, uint
 }
 
 PreparedInput MessageGate::add(metal::CommandGraph &graph, const MessageGateBuffers &buffers,
-                               std::span<const MessageGateInput> gates, uint32_t hidden, uint32_t rows) {
+                               std::span<const MessageGateInput> gates, uint32_t hidden, uint32_t rows,
+                               bool splitFree) {
   if (gates.empty() || !hidden || !rows || !gates.front().weights.down.outputSize)
     throw std::invalid_argument("invalid message gates");
   if (gates.size() > kMaximumGates)
@@ -91,7 +92,7 @@ PreparedInput MessageGate::add(metal::CommandGraph &graph, const MessageGateBuff
     p.x_columns[index] = gates[index].xColumn;
     p.message_columns[index] = gates[index].messageColumn;
   }
-  if (rows > kFusedRows) {
+  if (!readsNormalized(rows, splitFree)) {
     // Gate g's gated rows, fp32 [rows][hidden], in forget, gain and concat.
     const std::array<metal::MetalBuffer, kMaximumGates> gated{buffers.forget, buffers.gain, buffers.concat};
     for (uint32_t index = 0; index < count; ++index)

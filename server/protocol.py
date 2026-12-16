@@ -34,6 +34,10 @@ MAX_THINKING_START_TOKENS = 8
 # (Types.hpp's kLeastGpuSharePercent): at 50 each command waits as long as it
 # ran.
 LEAST_GPU_SHARE_PERCENT = 50
+
+# A score DoneEvent also carries the final position's log-sum-exp over the
+# whole vocabulary and its highest logits, at most this many.
+SCORE_TOP_TOKENS = 20
 # Patches per image, the most the vision encoder takes; the server's pixel
 # cap may allow fewer.
 MAX_IMAGE_PATCHES = 16384
@@ -244,6 +248,10 @@ class RequestFlag(IntFlag):
     # in or with. Only a request whose thinking budget has a start can carry
     # it.
     THINKING_RETURNS = 1 << 3
+    # The request only reads its prompt and generates nothing: a score
+    # request without its score tokens, the warm-up a read-ahead sends.
+    # Only a zero-budget request with no score tokens can carry it.
+    READ_PROMPT = 1 << 4
 
 
 # A request with any other bit set is a request error.
@@ -252,6 +260,7 @@ _REQUEST_FLAG_BITS = int(
     | RequestFlag.RETURN_PROGRESS
     | RequestFlag.STRICT_THINKING
     | RequestFlag.THINKING_RETURNS
+    | RequestFlag.READ_PROMPT
 )
 
 
@@ -343,9 +352,10 @@ class RequestFrame:
     # Sorted, non-overlapping image spans, empty for text-only requests;
     # their pixels follow as the engine asks for them (ImagePixelsFrame).
     image_spans: tuple[ImageSpan, ...]
-    # Option token ids for score-only requests; empty means ordinary
-    # generation. Score tokens serialize after the image spans, and a
-    # thinking budget's end tokens and start tokens after them.
+    # Option token ids of a /v1/score request's labels; empty means ordinary
+    # generation or a read, which produces no output tokens either. Score
+    # tokens serialize after the image spans, and a thinking budget's
+    # end tokens and start tokens after them.
     score_tokens: tuple[int, ...]
     # Trailing prompt tokens of the chat template's generation prompt; zero
     # when unknown. It must leave at least one prompt token.
@@ -566,6 +576,11 @@ class DoneEvent:
     # engine's own: the SSD cache's quota, or memory a lone lane could not
     # grow past. It ends the response as its context would.
     bounded: bool = False
+    # With option_logits only: log(sum(exp(logit))) over the whole vocabulary
+    # and the highest logits (ids and values, descending).
+    log_normalizer: float = 0.0
+    top_token_ids: tuple[int, ...] = ()
+    top_logits: tuple[float, ...] = ()
 
 
 class CapacityLimit(IntEnum):
@@ -852,7 +867,10 @@ def _payload_bounds(frame_type: FrameType) -> tuple[int, int]:
                 _MASK_REQUEST.size + MAX_SIMULATION_TOKENS * 8,
             )
         case FrameType.DONE:
-            bounds = (_DONE.size, _DONE.size + MAX_SCORE_TOKENS * 4)
+            bounds = (
+                _DONE.size,
+                _DONE.size + MAX_SCORE_TOKENS * 4 + 12 + SCORE_TOP_TOKENS * 8,
+            )
         case FrameType.ERROR:
             bounds = (_ERROR.size, _ERROR.size + MAX_ERROR_STRING_BYTES * 2)
         case FrameType.STATUS_JSON:
@@ -966,8 +984,17 @@ def _validated_request(
                     "score requests must not generate output tokens",
                     request_id,
                 )
-        elif not output_tokens or output_tokens > MAX_LOGICAL_OUTPUT_TOKENS:
+        elif output_tokens > MAX_LOGICAL_OUTPUT_TOKENS:
             raise ValueError("logical max output token count exceeds its limit")
+        elif not output_tokens and not flags & RequestFlag.READ_PROMPT:
+            raise ValueError("a request that generates nothing must read marked")
+        if flags & RequestFlag.READ_PROMPT and (scores or output_tokens):
+            _fail_request(
+                IssueCode.INVALID_COUNT,
+                "only a request without score tokens and without an output"
+                " budget can read its prompt",
+                request_id,
+            )
         if not prompt or len(prompt) > MAX_PROMPT_TOKENS:
             raise ValueError("prompt token count exceeds its limit")
         if len(request.image_spans) > MAX_IMAGE_SPANS:
@@ -981,8 +1008,6 @@ def _validated_request(
             raise ValueError("generation prompt must leave a prompt token")
         if _u32(request.head_tokens, "head tokens") >= len(prompt):
             raise ValueError("head must leave a prompt token")
-        if scores and request.image_spans:
-            raise ValueError("score requests are text-only")
         if scores and (
             len(scores) < MIN_SCORE_TOKENS
             or len(scores) > MAX_SCORE_TOKENS
@@ -1575,9 +1600,59 @@ def _decode_event(frame: Frame) -> EngineEvent:
             cycles,
             logit_count,
         ) = _DONE.unpack_from(payload)
-        logits = _tail(
-            payload, _DONE.size, logit_count, "f", "option logit", request_id
-        )
+        normalizer, top_ids, top_logits = 0.0, (), ()
+        if not logit_count:
+            logits = _tail(
+                payload, _DONE.size, logit_count, "f", "option logit", request_id
+            )
+        else:
+            # Option logits, then the f64 normalizer, the top count, the top
+            # ids and their logits.
+            end = _DONE.size + 4 * logit_count
+            if logit_count > MAX_SCORE_TOKENS:
+                _fatal(
+                    IssueCode.FRAME_TOO_LARGE,
+                    "done option logit count exceeds its limit",
+                    request_id,
+                )
+            if len(payload) < end + 12:
+                _fatal(
+                    IssueCode.INVALID_PAYLOAD_LENGTH,
+                    "option logit count does not match the binary event payload",
+                    request_id,
+                )
+            logits = _tail(
+                payload[:end], _DONE.size, logit_count, "f", "option logit", request_id
+            )
+            normalizer, top_count = struct.unpack_from("<dI", payload, end)
+            if top_count > SCORE_TOP_TOKENS or len(payload) != end + 12 + 8 * top_count:
+                _fatal(
+                    IssueCode.INVALID_PAYLOAD_LENGTH,
+                    "score readout does not match the binary event payload",
+                    request_id,
+                )
+            top_ids = _tail(
+                payload[: end + 12 + 4 * top_count],
+                end + 12,
+                top_count,
+                "I",
+                "top token",
+                request_id,
+            )
+            top_logits = _tail(
+                payload,
+                end + 12 + 4 * top_count,
+                top_count,
+                "f",
+                "top logit",
+                request_id,
+            )
+            if not math.isfinite(normalizer) or not all(map(math.isfinite, top_logits)):
+                _fatal(
+                    IssueCode.INVALID_COUNT,
+                    "score normalizer and top logits must be finite",
+                    request_id,
+                )
         try:
             reason = FinishReason(reason)
         except ValueError:
@@ -1606,6 +1681,9 @@ def _decode_event(frame: Frame) -> EngineEvent:
             accepted,
             cycles,
             bool(bounded),
+            normalizer,
+            top_ids,
+            top_logits,
         )
         # Each cycle verified at least one drafted token and accepted at most all.
         if accepted > drafted or cycles > drafted or (drafted and not cycles):

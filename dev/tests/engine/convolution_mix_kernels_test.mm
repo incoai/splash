@@ -1382,13 +1382,13 @@ void addNormalized(CommandGraph &graph, const MetalBuffer &rows, const MetalBuff
 void runGates(MetalBackend &backend, const GateCase &c, const MetalBuffer &x, const MetalBuffer &message,
               std::span<const ops::MessageGateWeights> weights, std::span<const MetalBuffer> norms,
               std::span<const MetalBuffer> outputs, const MetalBuffer &counters, uint32_t first, uint32_t count,
-              GatePath path = GatePath::Fused) {
+              GatePath path = GatePath::Fused, bool splitFree = false) {
   const uint32_t hidden = c.hidden, rank = c.rank;
   std::vector<ops::MessageGateInput> gates;
   for (uint32_t g = 0; g < c.gates; ++g)
     gates.push_back({weights[g], {norms[g], true}, c.column(g) * hidden, g * hidden,
                      backend.view(outputs[g], uint64_t{first} * hidden * 2, uint64_t{count} * hidden * 2)});
-  const bool normalized = path == GatePath::Fused && ops::MessageGate::readsNormalized(count);
+  const bool normalized = path == GatePath::Fused && ops::MessageGate::readsNormalized(count, splitFree);
   const ops::MessageGateBuffers buffers{
       backend.view(x, uint64_t{first} * 3 * hidden * 4, uint64_t{count} * 3 * hidden * 4),
       3 * hidden,
@@ -1407,7 +1407,7 @@ void runGates(MetalBackend &backend, const GateCase &c, const MetalBuffer &x, co
     addNormalized(graph, buffers.message, buffers.normalizedMessage, 4, hidden, count);
   }
   if (path == GatePath::Reference) addReferenceGates(graph, buffers, gates, hidden, count);
-  else ops::MessageGate::add(graph, buffers, gates, hidden, count);
+  else ops::MessageGate::add(graph, buffers, gates, hidden, count, splitFree);
   run(backend, graph);
 }
 
@@ -1504,6 +1504,72 @@ void gateGroupBitsTest(MetalBackend &backend, bool exact) {
   bool same = true;
   for (const auto &row : first) same &= row == first.front();
   check(same, "message gates of a decode step: a row's bits the same in a call of 1, 2, 3, 6, 13, 16 and 17 rows");
+}
+
+// A score request's chunk (split-free) runs the mixes' _rows kernels and the
+// gates' tiled kernel at any rows, so a row's bits are the same in a call of
+// 1, 12, 64, 129 or 200 rows: its cached tail and its cold chunk's, past and
+// short of BLOCK_RESIDUAL_MIX_QUERY_ROWS and MessageGate::kFusedRows. A mix of
+// four queries over three states, fp32 current rows; the same through one
+// query's norm; three gates. Uninstrumented alone (`exact`), as
+// gateGroupBitsTest.
+void splitFreeRowsBitsTest(MetalBackend &backend, bool exact) {
+  if (!exact) return;
+  std::mt19937 rng(47);
+  constexpr uint32_t most = 200, hidden = 2304, stack = 2, queries = 4;
+  constexpr std::array<uint32_t, 5> calls{1, 12, 64, 129, most};
+  const MetalBuffer planes = upload(backend, bf16s(bf16Values(randoms(rng, size_t{most} * stack * hidden, 1.0f)))),
+                    current = upload(backend, randoms(rng, size_t{most} * hidden, 3.0f)),
+                    queryValues = upload(backend, randoms(rng, size_t{queries} * hidden, 0.2f)),
+                    normWeights = upload(backend, randoms(rng, hidden, 0.5f));
+  const ops::BlockResidualStates states{planes, most, current, true};
+  const ops::BlockResidualShape shape{hidden, stack, queries}, one{hidden, stack, 1};
+  std::vector<std::vector<float>> mixed;
+  std::vector<std::vector<uint16_t>> normed;
+  for (const uint32_t rows : calls) {
+    const MetalBuffer output = scratch(backend, size_t{rows} * queries * hidden * 4),
+                      normOutput = scratch(backend, size_t{rows} * hidden * 2);
+    CommandGraph graph;
+    const ops::BlockResidualMixInput mix{states, queryValues, shape, output, {}};
+    ops::BlockResidualMix::addMix(graph, std::span(&mix, 1), rows, true);
+    const ops::NormWeights norm{normWeights, true};
+    ops::BlockResidualMix::addMixNorm(graph, states, queryValues, std::span(&norm, 1), std::span(&normOutput, 1), one,
+                                      rows, true);
+    run(backend, graph);
+    mixed.push_back(download<float>(output, size_t{queries} * hidden));
+    normed.push_back(download<uint16_t>(normOutput, hidden));
+  }
+  constexpr uint32_t gates = 3;
+  const GateCase c(rng, most, gates, false);
+  const MetalBuffer x = upload(backend, c.x), message = upload(backend, c.message);
+  std::vector<MetalBuffer> norms;
+  for (uint32_t g = 0; g < gates; ++g) norms.push_back(upload(backend, c.norm[g]));
+  const MetalBuffer counters = scratch(backend, ops::MessageGate::kCountersBytes);
+  std::memset(counters.contents(), 0, counters.sizeBytes());
+  std::vector<ops::MessageGateWeights> weights;
+  for (uint32_t g = 0; g < gates; ++g) weights.push_back(c.weights(backend, g, true));
+  std::vector<std::vector<uint16_t>> gated;
+  for (const uint32_t rows : calls) {
+    std::vector<MetalBuffer> outputs;
+    for (uint32_t g = 0; g < gates; ++g) outputs.push_back(scratch(backend, size_t{rows} * c.hidden * 2));
+    runGates(backend, c, x, message, weights, norms, outputs, counters, 0, rows, GatePath::Fused, true);
+    std::vector<uint16_t> row;
+    for (uint32_t g = 0; g < gates; ++g) {
+      const auto values = download<uint16_t>(outputs[g], c.hidden);
+      row.insert(row.end(), values.begin(), values.end());
+    }
+    gated.push_back(std::move(row));
+  }
+  bool mixSame = true, normSame = true, gateSame = true;
+  for (size_t i = 1; i < calls.size(); ++i) {
+    mixSame &= mixed[i] == mixed.front();
+    normSame &= normed[i] == normed.front();
+    gateSame &= gated[i] == gated.front();
+  }
+  const std::string of = ": a row's bits the same in a call of 1, 12, 64, 129 and 200 rows";
+  check(mixSame, "split-free block residual mix" + of);
+  check(normSame, "split-free block residual mix through its norm" + of);
+  check(gateSame, "split-free message gates" + of);
 }
 
 // The gates' three paths on the same rows: a call of three gates of more rows
@@ -1711,6 +1777,7 @@ int main(int argc, const char *argv[]) {
                GateCase::kHidden, 24);
       gatePathsTest(backend);
       gateGroupBitsTest(backend, !std::getenv("MTL_SHADER_VALIDATION"));
+      splitFreeRowsBitsTest(backend, !std::getenv("MTL_SHADER_VALIDATION"));
       gateRefusalTest(backend);
       logitFinishTest(backend);
     } catch (const std::exception &error) {

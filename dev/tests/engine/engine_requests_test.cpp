@@ -3664,6 +3664,37 @@ void testSpeculativeCountsStayWithEachConcurrentRequest() {
           "score-only request inherited speculative generation activity");
 }
 
+// A read (RequestReadPrompt, no output tokens, no score tokens) only reads
+// its prompt: it ends at the prompt's end with no output tokens and no
+// readout, and the state it leaves in the cache is found by a later request
+// sharing its prompt.
+void testZeroOutputReadEndsAtItsPromptEndAndStaysCached() {
+  test::EngineHarness h({.pages = 32});
+  Events &events = h.events;
+  engine::Engine &engine = h.engine;
+  std::vector<uint32_t> prompt(65);
+  std::iota(prompt.begin(), prompt.end(), 1u);
+
+  EngineRequest read = request(1, prompt);
+  read.maxNewTokens = 0;
+  read.flags = RequestReadPrompt;
+  engine.submit(std::move(read));
+  h.runUntilIdle();
+  require(events.completedCount == 1 && events.failedCount == 0 &&
+              events.reasons.at(1) == EngineFinishReason::Stop &&
+              events.emitted == 0 && events.outputs[1].empty() &&
+              events.usage.at(1) == std::pair<uint32_t, uint32_t>{65, 0} &&
+              events.scores.at(1) == ScoreReadout{},
+          "a read did not end at its prompt's end with nothing to read");
+
+  // The read's state sits at the prompt's page boundary, as a score request's
+  // does; a later request with the prompt resumes from it.
+  engine.submit(request(2, prompt));
+  h.runUntilIdle();
+  require(events.starts == std::vector<uint32_t>{0, 64} && events.completedCount == 2,
+          "a later request did not find the state the read left in the cache");
+}
+
 void testImpossibleSpeculativeCountsFailOnlyTheirOwnLane() {
   test::EngineHarness h({.pages = 128});
   Executor &executor = h.model;
@@ -3752,6 +3783,8 @@ std::span<const test::TestCase> requestsTests() {
       {"testAnImageWaitsForPixelsBeforePreempting", testAnImageWaitsForPixelsBeforePreempting},
       {"testWaitingForPixelsEndsTheLaneRetry", testWaitingForPixelsEndsTheLaneRetry},
       {"testSpeculativeCountsStayWithEachConcurrentRequest", testSpeculativeCountsStayWithEachConcurrentRequest},
+      {"testZeroOutputReadEndsAtItsPromptEndAndStaysCached",
+       testZeroOutputReadEndsAtItsPromptEndAndStaysCached},
       {"testImpossibleSpeculativeCountsFailOnlyTheirOwnLane", testImpossibleSpeculativeCountsFailOnlyTheirOwnLane},
       {"testUnusableThinkingBudgetIsRefused", testUnusableThinkingBudgetIsRefused},
       {"testConcurrentColdPrefixesComputeOnce", testConcurrentColdPrefixesComputeOnce},

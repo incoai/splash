@@ -242,12 +242,14 @@ public:
   // decodeLaneRows; 0: the cap): under the narrow cap they run the smallest
   // tile that holds them (decodeTileRows) with the cap's splits and rescale,
   // so that it writes the paged tile's bits; a verify block's lanes run its
-  // tile.
+  // tile. A `splitFree` chunk's (a score request's) sequences take one split
+  // each, the direct kernel, as PagedAttention::plan's do.
   [[nodiscard]] static RelativeAttentionPlan plan(std::span<const kv::ChunkedPrefillParams> sequences,
                                                   kv::Layout layout, const AttentionCalibration &calibration,
                                                   Int8Activations int8Activations, AttentionWorkspace capacity,
                                                   RelativeAttentionVariant variant = {},
-                                                  StepKind step = StepKind::Prefill, uint32_t laneRows = 0);
+                                                  StepKind step = StepKind::Prefill, uint32_t laneRows = 0,
+                                                  bool splitFree = false);
   // The history splits of each lane's tile of `laneCap` rows that reads
   // `pages` pages in a decode step of `lanes` lanes on the calibration's
   // GPU: one per kDecodeCorePages / cores pages, but at least one a page up

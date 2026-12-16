@@ -2138,28 +2138,29 @@ void Engine::apply(const Pending &command, std::span<const ModelStepResult> resu
     const uint64_t completionTokens =
         active.exactTokens.size() - active.promptTokens;
     const bool scoring = !active.request.scoreTokens.empty();
-    if (scoring && !result.outputTokens.empty()) {
-      throw std::logic_error("score request produced output tokens");
+    const bool promptOnly = scoring || (active.request.flags & RequestReadPrompt) != 0;
+    if (promptOnly && !result.outputTokens.empty()) {
+      throw std::logic_error("a prompt-only request produced output tokens");
     }
-    if (!result.scoreLogits.empty()) {
+    if (!result.score.optionLogits.empty()) {
       if (!scoring ||
-          result.scoreLogits.size() != active.request.scoreTokens.size()) {
+          result.score.optionLogits.size() != active.request.scoreTokens.size()) {
         throw std::logic_error("model returned mismatched score logits");
       }
-      active.scoreLogits = result.scoreLogits;
+      active.score = result.score;
     }
-    // Score requests carry maxNewTokens == 0; only the model's finished flag
-    // on the final prompt chunk completes them. A request whose output the
-    // SSD cache's quota or memory bounded ends at that bound.
+    // Score requests and reads carry maxNewTokens == 0; only the model's
+    // finished flag on the final prompt chunk completes them. A request whose
+    // output the SSD cache's quota or memory bounded ends at that bound.
     const bool complete =
-        result.finished || (!scoring && completionTokens >= active.outputLimit);
+        result.finished || (!promptOnly && completionTokens >= active.outputLimit);
     const bool boundEnd = complete && !result.finished && active.outputLimit < active.request.maxNewTokens;
     counters_.spill.lengthEnds += boundEnd;
     counters_.spill.convertedLengthEnds += boundEnd && active.converted;
-    if (scoring && complete &&
+    if (promptOnly && complete &&
         item.promptOffset + result.consumedPromptTokens !=
             active.promptTokens) {
-      throw std::logic_error("score request finished before the prompt ended");
+      throw std::logic_error("a prompt-only request finished before the prompt ended");
     }
     if (result.outputTokensWithoutKv && !complete) {
       throw std::logic_error("model emitted an uncommitted token and continued");
@@ -2207,7 +2208,7 @@ void Engine::apply(const Pending &command, std::span<const ModelStepResult> resu
     } else if (schedulerResults[index].finished) {
       finish(active, result.finished ? EngineFinishReason::Stop
                                      : EngineFinishReason::Length,
-             active.scoreLogits);
+             active.score);
     }
   }
 }
@@ -2467,7 +2468,7 @@ bool Engine::saveStagedReply(Request &active) {
 }
 
 void Engine::finish(Request &active, EngineFinishReason reason,
-                    std::span<const float> optionLogits) {
+                    const ScoreReadout &score) {
   if (reason == EngineFinishReason::Cancelled)
     scheduler_.cancel(active.request.id);
   else
@@ -2480,7 +2481,7 @@ void Engine::finish(Request &active, EngineFinishReason reason,
   const bool bounded =
       reason == EngineFinishReason::Length && completionTokens < active.request.maxNewTokens;
   events_.completed(active.request.id, reason, bounded, active.promptTokens,
-                    completionTokens, active.deduplicatedKvTokens, optionLogits,
+                    completionTokens, active.deduplicatedKvTokens, score,
                     active.speculation);
   if (reason != EngineFinishReason::Cancelled)
     ++counters_.completed;
