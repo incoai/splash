@@ -4314,6 +4314,12 @@ Cache::DiskChoice Cache::nextDiskReplacement(bool inUse, bool active, bool ahead
     consider(DiskVictim::StateCopy, states_.diskCandidate(true));
     consider(DiskVictim::KvCopy, kv_.diskCandidate(true));
   }
+  // The idle horizon (idleHorizon): the only copy of a point unused for that long is the oldest thing the
+  // quota holds, and a write takes it before a copy of what memory holds that was used later. A copy ahead
+  // takes it too, as the horizon is what makes it one nothing will resume from.
+  if (idleHorizonSeconds_ > 0 && !forHistory && point && point->lastUsed < recency_.valueAgo(idleHorizonSeconds_) &&
+      (!next || point->lastUsed < next->at.lastUsed))
+    next = DiskReplacement{DiskVictim::StateOnly, *point};
   if (next || ahead)
     return {next};
   if (forHistory)

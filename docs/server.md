@@ -235,6 +235,7 @@ paths for `--model-dir`, `--draft-model`, `--mmproj`, `--lora` and
 | `--max-cache-disk` | `auto` | SSD quota for cached KV pages and states: `auto` follows the volume, a quarter of its free space beyond a floor of 10 GiB (5% of a volume under 200 GiB), at most 32 GiB; a size such as `16G` is held as given while the volume keeps that floor; `0` turns the cache off. Kept for the session, or across restarts with `--persistent-cache`. See [SSD cache](#ssd-cache). |
 | `--max-cache-disk-writes` | `0` (no limit) | The most the SSD cache writes a day, e.g. `200G`. See [SSD cache](#ssd-cache). |
 | `--cache-history-spacing` | `8K` | How far apart, in tokens, the SSD cache writes the points of a conversation's earlier turns once it goes on, from `4K`. A turn regenerated or edited there recomputes from the nearest one: a smaller spacing recomputes less and writes more to the SSD. Needs the SSD cache. |
+| `--cache-idle` | Off | How long the only copy of a conversation's point on a full SSD cache may go unused before it gives its room to a newer write, e.g. `6h`; from `1m`. Off: a full quota refuses the new points of conversations in memory and keeps the old ones. A conversation idle for longer comes back with a prefill from its last older point, or from nothing, once the quota has needed its room. Needs `--persistent-cache`. See [persistent cache](#persistent-cache). |
 | `--persistent-cache` | Off | Keep the SSD cache across restarts. See [persistent cache](#persistent-cache). |
 | `--cache-dir` | `~/Library/Caches/Splash/prefix-cache` | Where `--persistent-cache` keeps its files; needs `--persistent-cache`. |
 | `--served-model-name` | None | Additional model name the API accepts; repeatable. See [API model aliases](#api-model-aliases). |
@@ -1231,9 +1232,20 @@ What a crash takes back depends on which of three states the cache is in:
   more than a stride, up to the whole conversation. The quota does not turn
   over by recency here: a conversation nobody has used for hours keeps its
   point's room while memory holds it, so a restart may take that conversation
-  back whole and the one in use only up to an older point. The log says so
-  when a copy ahead first finds the quota full, and again each time one does
-  after another found room.
+  back whole and the one in use only up to an older point. `--cache-idle`
+  changes that: a point whose only copy has gone unused for longer than it
+  gives its room to any write, the one unused longest first, so a long-running
+  server turns the quota over by recency (what a restart takes back counts as
+  unused since before the start). The horizon sets how far the quota turns over:
+  a long one (hours) keeps every point used within it and refuses a new one
+  when the quota holds nothing older, which stops a load larger than the
+  quota from rewriting it round and round; a short one, down to `1m`, takes
+  the point used longest ago once a minute has passed since its use, as a
+  least-recently-used cache does, and a load larger than the quota then
+  rotates it. Choose it well below the time the load takes to fill the quota:
+  on a small quota, such as the 32 GiB `auto` gives, an hour or less. The log
+  says so when a copy ahead first finds the quota full, and again each time
+  one does after another found room.
 - Once memory has let go more than the quota holds, the SSD holds what memory
   let go, which this process reads back as hits, and a crash may take back
   nothing: each demotion takes the room of the copies of the conversation used
@@ -1249,7 +1261,7 @@ writing only what its chain does not already hold. `/status` tells the three
 states apart: `disk.used_bytes` below `disk.limit_bytes` is the first;
 `disk.used_bytes` at the limit with `write_behind.refused` rising is the second;
 `disk.kv_demotions` growing as well, past what the quota holds since it filled,
-is the third. A larger `--max-cache-disk` cures the second and the third. A point
+is the third. A larger `--max-cache-disk` cures the second and the third, `--cache-idle` the second. A point
 larger than what the cache may hold now,
 its quota or what the volume leaves it, is not written. A request that computes
 blocks of a point's chain again leaves their copies to the point: they count as

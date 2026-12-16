@@ -125,6 +125,9 @@ struct RuntimeResourcesConfig {
   // How far apart sparse history writes a conversation's earlier turns
   // (--cache-history-spacing, Cache::sparseHistory).
   uint32_t cacheHistorySpacingTokens = Cache::kSparseHistoryTokens;
+  // How long a point's only copy goes unused before a full quota gives it up
+  // (--cache-idle-seconds, Cache::idleHorizon); zero for never.
+  int64_t cacheIdleSeconds = 0;
   // Where persistent caches live, one directory per persistentCacheNamespace():
   // every start removes those nobody used for two weeks. Empty for none.
   std::filesystem::path cacheRoot;

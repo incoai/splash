@@ -856,6 +856,89 @@ void testPointKeepsItsChainWhileItsStateIsWritten() {
   next.cache.checkInvariants();
 }
 
+// With an idle horizon a full quota turns over: the only copy of a point unused for longer than the
+// horizon gives its room to a newer point, the one used longest ago first, and without a horizon, or
+// while the points were used within it, the newer point is refused and nothing on the SSD is lost.
+void testIdleHorizonTurnsTheQuotaOver() {
+  for (const int64_t horizon : {int64_t{0}, int64_t{3600}, int64_t{86400}}) {
+    Process process(true);
+    process.tier.capacity = 6;
+    process.shelf->capacity = 2;
+    int64_t seconds = 0;
+    process.cache.recencyClock([&] { return seconds; });
+    process.cache.idleHorizon(horizon);
+    const auto keep = [&](uint64_t point) {
+      const PersistStatus status = process.cache.persist(point);
+      process.tier.complete();
+      static_cast<void>(process.cache.pollTransfers());
+      return status;
+    };
+    const std::vector<uint64_t> oldest = process.cachePrompt(1, promptOf(1000, 3));
+    process.publish(oldest[2]);
+    const uint64_t older = process.cachePrompt(2, promptOf(2000, 3))[2];
+    process.publish(older);
+    require(keep(oldest[2]) == PersistStatus::Started && keep(older) == PersistStatus::Started &&
+                process.tier.slots == 6 && process.shelf->disk.size() == 2,
+            "the two points did not fill the tier");
+    // Both conversations leave memory: their states on the SSD are the only copies.
+    for (int step = 0; step < 4 && (process.cache.stateResident(oldest[2]) || process.cache.stateResident(older));
+         ++step) {
+      static_cast<void>(test::stateStep(process.cache).gave());
+      process.tier.complete();
+      static_cast<void>(process.cache.pollTransfers());
+    }
+    require(!process.cache.stateResident(oldest[2]) && !process.cache.stateResident(older) &&
+                process.shelf->disk.size() == 2,
+            "the two points did not leave RAM");
+    // The order is sampled by what is used after a minute; the two points were last used before it.
+    seconds = 1000;
+    static_cast<void>(process.cachePrompt(4, promptOf(4000, 1)));
+    seconds = 7200;
+    const std::vector<uint64_t> newest = process.cachePrompt(3, promptOf(3000, 2));
+    process.publish(newest[1]);
+    PersistStatus status = PersistStatus::Busy;
+    for (int stride = 0; stride < 8 && status != PersistStatus::Durable && status != PersistStatus::Refused;
+         ++stride)
+      status = keep(newest[1]);
+    std::vector<uint32_t> first = promptOf(1000, 3), second = promptOf(2000, 3);
+    first.push_back(7);
+    second.push_back(7);
+    const bool firstKept = process.cache.lookup(first, {}).state.has_value();
+    const bool secondKept = process.cache.lookup(second, {}).state.has_value();
+    if (horizon == 3600) {
+      require(status == PersistStatus::Durable && !firstKept && secondKept,
+              "the point idle past the horizon did not give its room to the newer point");
+    } else if (horizon == 86400) {
+      // A crash now: what the next process takes back was last used at a time it does not know, and
+      // counts as idle from its start, so a newer point takes the oldest of it at once.
+      Process next(true);
+      next.tier.capacity = 6;
+      next.shelf->capacity = 2;
+      next.cache.idleHorizon(horizon);
+      const CacheAdoption adoption = next.adopt(process.kvLabels(), process.stateLabels());
+      require(adoption.states == 2 && adoption.blocks == 6 && adoption.dropped == 0,
+              "the next process did not take the two durable points back whole");
+      const std::vector<uint64_t> fresh = next.cachePrompt(3, promptOf(3000, 2));
+      next.publish(fresh[1]);
+      PersistStatus adopted = PersistStatus::Busy;
+      for (int stride = 0; stride < 8 && adopted != PersistStatus::Durable && adopted != PersistStatus::Refused;
+           ++stride) {
+        adopted = next.cache.persist(fresh[1]);
+        next.tier.complete();
+        static_cast<void>(next.cache.pollTransfers());
+      }
+      require(adopted == PersistStatus::Durable, "a new point did not take the room of what the restart took back");
+      next.cache.checkInvariants();
+      require(status == PersistStatus::Refused && firstKept && secondKept,
+              "a point took room from points used within the horizon, or without one");
+    } else {
+      require(status == PersistStatus::Refused && firstKept && secondKept,
+              "a point took room from points used within the horizon, or without one");
+    }
+    process.cache.checkInvariants();
+  }
+}
+
 // A point whose room only its own state could give is refused and keeps that state: a copy ahead
 // takes no only copy, its own included, and its chain is not touched.
 void testPointWithoutRoomIsRefused() {
@@ -2847,6 +2930,7 @@ int main() {
     testAPointAQueuedRequestRestoresStays();
     testAFullQuotaRefusesANewPointRatherThanRotate();
     testPointKeepsItsChainWhileItsStateIsWritten();
+    testIdleHorizonTurnsTheQuotaOver();
     testAdoptionTrimsToTheLimit();
     testLowerLimitKeepsCopiesInUse();
     testCleanStopRecordsRecency();
