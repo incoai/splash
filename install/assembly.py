@@ -12,7 +12,8 @@ The paths an assembly links, and what reads each:
                          the one derived from the GGUF (ModelDescriptor.mm
                          inspectSourceModel)
   target/<shard>         the MLX safetensors shards except those holding only
-                         vision_tower.* (SafetensorsCheckpoint.mm)
+                         a vision tower's tensors (SafetensorsCheckpoint.mm;
+                         the engine's model-check names a tower's prefixes)
   target/<name>.gguf     the GGUF target, or the parts of a split one
                          (GgufTarget.cpp findTargetGgufs)
   tokenizer/config.json  the same configuration again, from which the
@@ -20,15 +21,22 @@ The paths an assembly links, and what reads each:
                          tokenizer class
   tokenizer/<file>       the MLX tokenizer files, or tokenizer.json,
                          tokenizer_config.json and chat_template.jinja derived
-                         from the GGUF (server.py main)
+                         from the GGUF (server.py main), or, for an MLX
+                         target that holds only a tiktoken tokenizer, its
+                         family's release's tokenizer-compat/ files, a third
+                         source the record names ("tokenizer")
   draft/config.json, draft/<name>.safetensors
                          the DFlash2 checkpoint (ModelDescriptor.mm,
                          DraftCheckpoint.cpp), with the mask token's
                          embedding, draft/mask_embedding.safetensors, when
                          the release ships one
-  vision/<shard>         the MLX shards holding vision_tower.*
+  vision/<shard>         the MLX shards holding a vision tower's tensors
                          (VisionLoader.cpp, through SafetensorsCheckpoint.mm)
   vision/mmproj.gguf     the GGUF vision projector (VisionLoader.cpp)
+  lora/adapter_config.json, lora/adapter_model.safetensors
+                         a PEFT LoRA adapter the engine applies to the
+                         target as it runs (ModelDescriptor.mm,
+                         LoraAdapter.cpp)
 """
 
 from __future__ import annotations
@@ -43,6 +51,7 @@ from pathlib import Path
 from . import families, gguf, hub, models
 
 GGUF_VISION = "vision/mmproj.gguf"
+LORA_FILES = ("adapter_config.json", "adapter_model.safetensors")
 TARGET_FORMATS = ("mlx-affine", "gguf")
 VISION_FORMATS = ("none", "safetensors", "gguf")
 RECORD_KEYS = {
@@ -164,20 +173,31 @@ def verify(assembly: Path, *, full=False):
     record = models.read_json(assembly / "model.json")
     if not _well_formed(record):
         raise models.ModelError("invalid resolved model record")
-    for name, entry in record["files"].items():
+    verify_files(assembly, record["files"], full=full)
+    return record
+
+
+def verify_files(assembly, files, *, full=False, previous=None):
+    """Check the links a start uses. A derived assembly may accept retimed
+    sources after hashing them, or reuse its last verification of exactly
+    the same file and digest. Return the records checked for publication."""
+    verified = {}
+    for name, entry in files.items():
         path = assembly / name
         stat = path.stat()
+        current = entry | {"mtime_ns": stat.st_mtime_ns, "ctime_ns": stat.st_ctime_ns}
         if (
             not path.is_symlink()
             or str(path.readlink()) != entry["path"]
             or stat.st_size != entry["bytes"]
-            or stat.st_mtime_ns != entry["mtime_ns"]
-            or stat.st_ctime_ns != entry["ctime_ns"]
+            or (current != entry and previous is None)
         ):
             raise models.ModelError("resolved model file changed: " + name)
-        if full and _digest_of(path, entry["digest"]) != entry["digest"]:
-            raise models.ModelError("source content hash mismatch: " + name)
-    return record
+        if full or (current != entry and current != previous.get(name)):
+            if _digest_of(path, entry["digest"]) != entry["digest"]:
+                raise models.ModelError("source content hash mismatch: " + name)
+        verified[name] = current
+    return verified
 
 
 def _well_formed(record):
@@ -201,7 +221,7 @@ def _well_formed(record):
         and record["vision_format"] in VISION_FORMATS
         and (not gguf_target or models.is_hex_digest(record["metadata"], 64))
         and isinstance(sources, dict)
-        and set(sources) == {"target", "draft"}
+        and set(sources) - {"tokenizer"} == {"target", "draft"}
         and all(
             isinstance(source, dict)
             and set(source) == {"repo", "revision"}
@@ -230,6 +250,16 @@ def _well_formed(record):
     )
 
 
+def _source_files(record):
+    """Local components never become Hub-owned just because they are in
+    a subdirectory of a source's snapshot."""
+    local_draft = record["sources"]["draft"]["revision"] is None
+    for name, entry in record["files"].items():
+        if name.startswith("lora/") or (local_draft and name.startswith("draft/")):
+            continue
+        yield entry
+
+
 def _snapshots(record):
     """(repository ID, commit) of each Hub source an assembly links files
     from -> the snapshot its files lie in. Each is found from a linked file's
@@ -244,7 +274,7 @@ def _snapshots(record):
         if source["revision"] is not None
     }
     snapshots = {}
-    for entry in record["files"].values():
+    for entry in _source_files(record):
         path = hub.snapshot_of(entry["path"])
         key = path and (path.parent.parent.name, path.name)
         if key in sources:
@@ -260,7 +290,9 @@ def pins(record):
 
 
 def source(record, role):
-    """An assembly's source, "target" or "draft", read without the Hub from
+    """An assembly's source, "target", "draft" or "tokenizer" (the release
+    whose tokenizer serves a target that holds only a tiktoken one,
+    upstream.borrowed_tokenizer), read without the Hub from
     what the assembly links: its local directory, or the snapshot its files
     lie in (_snapshots), however the Hub cache is configured now."""
     named = record["sources"][role]
@@ -282,6 +314,15 @@ def recorded(link: Path):
     except models.ModelError:
         return None
     return record if _well_formed(record) else None
+
+
+def matches_hub_model(record, model):
+    """Compare Hub IDs, including the GGUF variant, without changing the
+    installed spelling used in the record, source paths or cache identity."""
+    return (
+        record["sources"]["target"]["revision"] is not None
+        and record["model"].lower() == model.lower()
+    )
 
 
 def family(path: Path):
@@ -380,6 +421,17 @@ def _check_metadata(entry):
             raise models.ModelError("prepared GGUF metadata changed: " + name)
 
 
+def hold_locked(assembly: Path):
+    """Hold an assembly under its models root's installation lock."""
+    record = (assembly / "model.json").open("rb")
+    try:
+        fcntl.flock(record, fcntl.LOCK_SH)
+        return record
+    except BaseException:
+        record.close()
+        raise
+
+
 def hold(path: Path):
     """The assembly path names, an assembly or a selection link to one, and
     what holds it: its model.json opened under a shared lock, which keeps
@@ -396,8 +448,7 @@ def hold(path: Path):
     try:
         with models.installation_lock(models_root):
             assembly = path.resolve(strict=True)
-            record = (assembly / "model.json").open("rb")
-            fcntl.flock(record, fcntl.LOCK_SH)
+            record = hold_locked(assembly)
     except (FileNotFoundError, NotADirectoryError) as error:
         raise models.ModelError(
             f"{path} names no model Splash prepared: prepare the model again"
@@ -501,7 +552,7 @@ def _hub_entries(record):
     snapshots = set(_snapshots(record).values())
     return {
         Path(entry["path"])
-        for entry in record["files"].values()
+        for entry in _source_files(record)
         if hub.snapshot_of(entry["path"]) in snapshots
         and _stays_in_its_snapshot(entry["path"])
     }

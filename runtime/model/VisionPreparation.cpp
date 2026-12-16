@@ -2,6 +2,7 @@
 #include "model/Bfloat16.hpp"
 #include "model/GgufFile.hpp"
 #include "model/GgufImageLayout.hpp"
+#include "model/SafetensorsCheckpoint.hpp"
 #include "model/WeightImages.hpp"
 #include "model/WeightLayout.hpp"
 #include "model/WeightStore.hpp"
@@ -145,6 +146,15 @@ void addSectionTasks(uint8_t *image, const Section &s, uint32_t pixels,
 }
 
 } // namespace
+
+const SourceTensor &checkpointTensor(const SafetensorsCheckpoint &checkpoint, const std::string &name) {
+  const std::string stem = name.substr(0, name.rfind('.'));
+  for (const char *suffix : {".scales", ".weight_scale", ".weight_scale_inv"})
+    if (const SourceTensor *quantized = checkpoint.find(stem + suffix))
+      throw WeightStoreError("the vision tower is quantized (" + stem + suffix + " in " +
+                             quantized->file->path().string() + "); preparation needs BF16, F16 or F32 vision weights");
+  return checkpoint.require(name);
+}
 
 uint64_t sectionBytes(const Section &s) {
   if (!s.q8Planes) return uint64_t(s.storedRows) * s.storedColumns * kBFloat16Bytes;

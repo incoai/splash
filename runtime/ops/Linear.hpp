@@ -4,6 +4,7 @@
 #include "metal/CommandGraph.hpp"
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/Gguf.h"
+#include "metal/abi/Trellis.h"
 #include "ops/KernelCalibration.hpp"
 #include "ops/Weights.hpp"
 
@@ -151,6 +152,22 @@ struct MatrixRowGroups final {
   const MatrixRowGroups groups = matrixRowGroups(rows);
   return groups.groups * groups.rows;
 }
+// The rows an oQh plan stores: its tile's fragments' whole rows, which it
+// reads and no more: 16-row fragments of the matrix tile's one row group
+// (gguf_matrix_trellis_*, up to a decode tile's rows), the prefill tile's
+// halves of TRELLIS_PREFILL_ROWS (gguf_prefill_trellis_*).
+[[nodiscard]] constexpr uint32_t trellisStorageRows(uint32_t rows, bool prefill) noexcept {
+  const uint32_t step = prefill ? TRELLIS_PREFILL_ROWS / 2 : kMatrixFragmentRows;
+  return (rows + step - 1) / step * step;
+}
+// The rows that name an oQh plan's kernel: its row group's on the matrix tile
+// (_m16 to _m64); none (0) past a decode tile's rows, on the prefill tile.
+// They change at 17, 33, 49 and 65 rows, where a class of a decode step's rows
+// starts on every device (ExecutionPlans::decodeRowClasses): the register and
+// staged tiles' stored rows change there too.
+[[nodiscard]] constexpr uint32_t trellisKernelRows(uint32_t rows) noexcept {
+  return rows <= kMaximumDecodeTileRows ? matrixRowGroups(rows).rows : 0;
+}
 // A one-pass gate/up pair's simdgroup holds both tensors' sums of every row:
 // up to 32 rows (kernels/shared/gguf_linear.metal); a plan of more runs the
 // pair in two passes.
@@ -263,9 +280,13 @@ struct LinearScratch final {
   metal::MetalBuffer sums;
   metal::MetalBuffer partials;
   metal::MetalBuffer counters;
-  // The bf16 input rows a rotated projection's quantized segments read
-  // (ProjectionShape::rotated), sized by scratchSize(shape, rows).rotated.
+  // Rotated BF16 rows for InputRotation, or an oQh projection's for its
+  // matrix or prefill tile, with their block sums and an fp32 destination's
+  // low parts (trellisRotatedBytes). Sized by scratchSize(shape, rows).rotated.
   metal::MetalBuffer rotated{};
+  // An updated projection's t = A x and base sums before the epilogue.
+  metal::MetalBuffer loraDown{};
+  metal::MetalBuffer loraRows{};
 };
 // One layer's SwiGLU projections: down(silu(gate x) * up x).
 struct SwiGluProjections final {
@@ -280,7 +301,7 @@ struct PrefillFfnBuffers final {
   LinearScratch scratch;
 };
 struct LinearScratchSize final {
-  uint64_t input = 0, sums = 0, partials = 0, counters = 0, rotated = 0;
+  uint64_t input = 0, sums = 0, partials = 0, counters = 0, rotated = 0, loraDown = 0, loraRows = 0;
   // Grows each field to hold `other`'s too.
   LinearScratchSize &include(const LinearScratchSize &other) noexcept {
     input = std::max(input, other.input);
@@ -288,6 +309,8 @@ struct LinearScratchSize final {
     partials = std::max(partials, other.partials);
     counters = std::max(counters, other.counters);
     rotated = std::max(rotated, other.rotated);
+    loraDown = std::max(loraDown, other.loraDown);
+    loraRows = std::max(loraRows, other.loraRows);
     return *this;
   }
 };
@@ -335,10 +358,16 @@ public:
   [[nodiscard]] LinearInput input() const noexcept;
   [[nodiscard]] LinearScratchSize scratchSize() const noexcept;
   [[nodiscard]] uint64_t gateScratchBytes() const noexcept;
+  // The plan's tile and configuration over its rows without its epilogue:
+  // the sums a kernel after it adds a LoRA update to (Linear::add). A tile
+  // takes the same rows whatever its epilogue.
+  [[nodiscard]] LinearPlan sums() const;
 
 private:
   friend class Linear;
   LinearPlan(LinearWorkload workload, LinearConfig config, FloatOutput destination = FloatOutput::BFloat16);
+  // An oQh projection's plan, rotated in blocks of `block` inputs.
+  LinearPlan(LinearWorkload workload, LinearConfig config, FloatOutput destination, uint32_t block);
   // Throws unless the tile takes the workload and the splits (LinearGguf.cpp).
   void requireConfiguration() const;
   LinearWorkload workload_;
@@ -346,7 +375,29 @@ private:
   FloatOutput destination_;
   // The plan's projection multiplies the rotated input (InputRotation).
   bool rotated_ = false;
+  // Its projection is oQh (Projection::isTrellis), rotated in blocks of block_
+  // inputs: its scratch holds the rotated rows and their block sums
+  // (trellisRotatedBytes) and, split on the matrix tile, partials and a
+  // counter per output block.
+  bool trellis_ = false;
+  uint32_t block_ = 0;
 };
+
+// An oQh plan's rotated scratch on the GGUF tiles: `rows` rotated bf16 rows of
+// k, for an fp32 destination's (elementBytes 4) followed by their low parts,
+// the rotated values less their bf16 rows (gguf_rotate_bits_f32_b*), then from
+// the 16-byte aligned offset each row's float sums of its k / block rotation
+// blocks.
+[[nodiscard]] constexpr uint64_t trellisLowOffset(uint64_t rows, uint32_t k, uint32_t elementBytes) noexcept {
+  return elementBytes == 4 ? rows * k * 2 : 0;
+}
+[[nodiscard]] constexpr uint64_t trellisSumsOffset(uint64_t rows, uint32_t k, uint32_t elementBytes) noexcept {
+  return (rows * k * elementBytes + 15) / 16 * 16;
+}
+[[nodiscard]] constexpr uint64_t trellisRotatedBytes(uint64_t rows, uint32_t k, uint32_t block,
+                                                     uint32_t elementBytes) noexcept {
+  return trellisSumsOffset(rows, k, elementBytes) + rows * (k / block) * sizeof(float);
+}
 
 // The plan defines which fields are used and how much scratch they require.
 struct LinearBuffers final {
@@ -413,7 +464,8 @@ public:
                                 LinearEpilogue epilogue = LinearEpilogue::None, const Projection *gate = nullptr,
                                 uint32_t chunkRows = 0) const;
   // Rows of storage a step of `rows` rows binds for a projection of `shape`:
-  // the most storageRows of its plans, a one-pass gate/up pair's among them.
+  // the most storageRows of its plans, a one-pass gate/up pair's among them,
+  // and with a LoRA update a pair's up plan of its own (addSwiGlu).
   [[nodiscard]] uint32_t storageRows(uint32_t rows, ProjectionShape shape) const;
   // The scratch of every plan of up to `rows` rows of a projection of
   // `shape`, every epilogue and every tile the device may run them on: the
@@ -431,6 +483,8 @@ public:
   // picks it.
   [[nodiscard]] static LinearPlan plan(LinearWorkload workload, LinearConfig config,
                                        FloatOutput destination);
+  // The plan of `config` for `workload` of the oQh `projection`, in its rotation's blocks, at its destination.
+  [[nodiscard]] static LinearPlan plan(LinearWorkload workload, LinearConfig config, const Projection &projection);
   // Whether a plain `plan` of `projection` takes the HyperLow epilogue: into
   // bf16 on the column or matrix tile, whose kernels decode every quantized
   // format at run time, of quantized segments alone. The policy plans a
@@ -444,7 +498,9 @@ public:
   // policy plans a HyperMix workload as it plans the plain one, so its gate
   // sums and stream average match the two dispatches bit for bit.
   [[nodiscard]] static bool takesHyperMix(const LinearPlan &plan, const Projection &projection) noexcept;
-  // Returns what the scratch table describes after the dispatch.
+  // Returns what the scratch table describes after the dispatch. For an
+  // updated projection, lora_tile adds B(Ax) to the base plan's FP32 sums
+  // before applying the epilogue and rounding once.
   PreparedInput add(metal::CommandGraph &graph, LinearBuffers buffers,
                     const Projection &projection, const LinearPlan &plan,
                     const Projection *gate = nullptr) const;
@@ -463,7 +519,7 @@ public:
   // one gate/up plan where the chunk's rows run the decode tiles, otherwise a
   // gate plan and an up plan that takes what gate's plan leaves of x in the
   // scratch table; `normalized` describes what its producer wrote of the
-  // first plan's input (swiGluInput).
+  // first plan's input (swiGluInput). An updated gate or up runs separately.
   void addSwiGlu(metal::CommandGraph &graph, const SwiGluProjections &ffn, const PrefillFfnBuffers &buffers,
                  metal::MetalBuffer residual, metal::MetalBuffer output, uint32_t rows, uint32_t chunkRows = 0,
                  PreparedInput normalized = {}) const;
@@ -472,6 +528,9 @@ public:
   [[nodiscard]] LinearInput swiGluInput(const SwiGluProjections &ffn, uint32_t rows, uint32_t chunkRows = 0) const;
 
 private:
+  PreparedInput addPlan(metal::CommandGraph &graph, LinearBuffers buffers, const Projection &projection,
+                        const LinearPlan &plan, const Projection *gate) const;
+  [[nodiscard]] bool pairs(const SwiGluProjections &ffn, uint32_t rows, uint32_t chunkRows) const;
   // The partials and counters a dispatch of `splits` K partitions binds: the
   // scratch's, or for one partition, which reads neither, the output.
   [[nodiscard]] static std::array<metal::MetalBuffer, 2> splitScratch(const LinearBuffers &buffers,
@@ -497,6 +556,11 @@ private:
                        const Projection *gate) const;
   void addGgufColumn(metal::CommandGraph &graph, const LinearBuffers &buffers, const Projection &projection,
                      const LinearPlan &plan, const Projection *gate) const;
+  // An oQh projection's segments in one dispatch on the matrix tile (linear_gguf_matrix.metal) or the prefill tile
+  // (gguf_prefill_trellis.metal), which ends in the output transform, its rotated rows and their block sums in
+  // buffers.input (Linear::addGguf).
+  void addTrellis(metal::CommandGraph &graph, const LinearBuffers &buffers, const Projection &projection,
+                  const LinearPlan &plan) const;
   void addGgufMatrix(metal::CommandGraph &graph, const LinearBuffers &buffers, const Projection &projection,
                      const LinearPlan &plan, const Projection *gate) const;
   void addGgufFloatSegments(metal::CommandGraph &graph, const LinearBuffers &buffers,

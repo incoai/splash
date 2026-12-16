@@ -153,10 +153,34 @@ class MaskComputationFailed(EngineRuntimeError):
         return MaskComputationFailed(*self.args, retryable=self.retryable)
 
 
+def _without_frames(error: BaseException) -> BaseException:
+    """Keep the error for diagnostics without retaining a request through
+    its traceback or a decoder's chained exception."""
+    error.__traceback__ = None
+    error.__context__ = None
+    error.__cause__ = None
+    return error
+
+
+class PixelsUnavailable(EngineRuntimeError):
+    """The pixels of an image the engine asked for could not be provided:
+    `cause` is the provider's error, which the request ends with."""
+
+    def __init__(self, cause: BaseException):
+        super().__init__(str(cause))
+        self.cause = _without_frames(cause)
+
+    def restate(self) -> PixelsUnavailable:
+        return PixelsUnavailable(self.cause)
+
+
 # A mask request's masks and its forced tokens (wire.MaskResponseFrame).
 MaskProvider: TypeAlias = Callable[
     [wire.MaskRequestEvent], tuple[bytes, tuple[int, ...]]
 ]
+# The pixels of the image of a request's span, by its index in the request
+# (wire.ImagePixelsFrame), which the engine asked for.
+PixelProvider: TypeAlias = Callable[[int], bytes]
 EventCallback: TypeAlias = Callable[["RuntimeCall", wire.EngineEvent], None]
 CompletionCallback: TypeAlias = Callable[["RuntimeCall"], None]
 # The failure, the seconds the engine served, the fingerprints of the requests
@@ -213,12 +237,16 @@ class GenerationRequest:
     mask_provider: MaskProvider | None
     # What identifies its content across retries (protocol.request_fingerprint).
     fingerprint: bytes
+    # What gives the pixels of its images; None for a text-only request.
+    pixel_provider: PixelProvider | None = None
 
     def __post_init__(self):
         if (self.frame.constraint is wire.ConstraintMode.TOKEN_MASK) != (
             self.mask_provider is not None
         ):
             raise ValueError("a token-mask request needs exactly one mask provider")
+        if bool(self.frame.image_spans) != (self.pixel_provider is not None):
+            raise ValueError("an image request needs exactly one pixel provider")
 
 
 class RuntimeCall:
@@ -236,15 +264,17 @@ class RuntimeCall:
         self._client = client
         self.request_id = request_id
         self.generation = generation
-        # The counts native events are checked against, not the request:
-        # its pixels must not outlive the written frame.
+        # The counts native events are checked against, not the request,
+        # whose prompt need not outlive the written frame.
         frame = request.frame
         self._prompt_tokens = len(frame.prompt_tokens)
         self._logical_max = frame.logical_max_output_tokens
         self._score_tokens = len(frame.score_tokens)
+        self._image_spans = len(frame.image_spans)
         self._return_progress = bool(frame.flags & wire.RequestFlag.RETURN_PROGRESS)
         self.fingerprint = request.fingerprint
         self.mask_provider = request.mask_provider
+        self.pixel_provider = request.pixel_provider
         self._on_event = on_event
         self._on_complete = on_complete
         self._event = threading.Event()
@@ -254,10 +284,15 @@ class RuntimeCall:
         self._start: wire.StartEvent | None = None
         self._progress: wire.PromptProgressEvent | None = None
         self._next_token_offset = 0
-        self._mask_error: MaskComputationFailed | None = None
+        # Why a mask or an image's pixels the engine asked for were not
+        # sent: the call ends with it.
+        self._provider_error: MaskComputationFailed | PixelsUnavailable | None = None
         self._callback_error: BaseException | None = None
         self._end_requested = False
-        self._end_timer = None
+        # When the engine must have acknowledged a cancel or stop
+        # (time.monotonic()). The liveness probe checks it under the
+        # runtime's state lock.
+        self._end_deadline = math.inf
 
     @property
     def done(self) -> bool:
@@ -329,10 +364,7 @@ class RuntimeCall:
             self.cancel()
 
     def _record_callback_error(self, error: BaseException) -> None:
-        # Keep diagnostics without retaining the callback's request frames.
-        error.__traceback__ = None
-        error.__context__ = None
-        error.__cause__ = None
+        _without_frames(error)
         with self._lock:
             if self._callback_error is None:
                 self._callback_error = error
@@ -392,10 +424,12 @@ class RuntimeCall:
         self._emit(event)
         return None
 
-    def _record_mask_error(self, error: MaskComputationFailed) -> None:
+    def _record_provider_error(
+        self, error: MaskComputationFailed | PixelsUnavailable
+    ) -> None:
         with self._lock:
-            if not self._event.is_set() and self._mask_error is None:
-                self._mask_error = error
+            if not self._event.is_set() and self._provider_error is None:
+                self._provider_error = error
 
     def _check_done(self, done: wire.DoneEvent) -> wire.DoneEvent:
         with self._lock:
@@ -462,9 +496,11 @@ class RuntimeCall:
                 )
             return done
 
-    def _terminal_mask_error(self) -> MaskComputationFailed | None:
+    def _terminal_provider_error(
+        self,
+    ) -> MaskComputationFailed | PixelsUnavailable | None:
         with self._lock:
-            return self._mask_error
+            return self._provider_error
 
     def _set_terminal(
         self,
@@ -478,11 +514,12 @@ class RuntimeCall:
             self._result = result
             self._error = error
             self._on_event = None
+            # Queued workers must let go of both the images and the job
+            # a mask provider can hold.
+            self.pixel_provider = None
+            self.mask_provider = None
             callback, self._on_complete = self._on_complete, None
             self._event.set()
-            if self._end_timer is not None:
-                self._end_timer.cancel()
-                self._end_timer = None
         if callback is not None:
             try:
                 callback(self)
@@ -509,6 +546,40 @@ class _StartupAttempt:
     # When it spawned its engine (time.monotonic()), once the engine before
     # had exited.
     spawned: float | None = None
+
+
+class _ProviderPool:
+    """A thread pool for provider work that lets go of work it rejects.
+
+    ThreadPoolExecutor queues work before it starts a worker for it. When
+    that worker cannot start, submit raises but the work stays queued,
+    holding its request and images, and runs once a later submission starts
+    a worker. Each submission retries the start."""
+
+    def __init__(self, name, workers=None):
+        self._executor = ThreadPoolExecutor(
+            max_workers=workers, thread_name_prefix=name
+        )
+        self._lock = threading.Lock()
+
+    def submit(self, task):
+        def run():
+            # A worker already running can take the work before submit
+            # returns: it waits for submit's outcome.
+            with self._lock:
+                accepted = task
+            if accepted is not None:
+                return accepted()
+
+        with self._lock:
+            try:
+                return self._executor.submit(run)
+            except RuntimeError:
+                task = None
+                raise
+
+    def close(self):
+        self._executor.shutdown(wait=True, cancel_futures=True)
 
 
 class MultiplexedRuntime:
@@ -547,13 +618,20 @@ class MultiplexedRuntime:
         # Native cancellation frees a request slot before its CPU mask job
         # necessarily finishes. Bound queued + running jobs independently.
         self._mask_slots = threading.BoundedSemaphore(pending_limit)
-        self._mask_executor = ThreadPoolExecutor(
-            max_workers=mask_workers,
-            thread_name_prefix="splash-mask",
-        )
+        self._mask_executor = _ProviderPool("splash-mask", mask_workers)
+        # A cancelled request can leave a decode running after it freed
+        # its admission slot. Bound such work without blocking the reader.
+        self._pixel_slots = threading.BoundedSemaphore(pending_limit)
+        self._pixel_executor = _ProviderPool("splash-image-pixels")
 
         self._state_lock = threading.RLock()
         self._write_lock = threading.Lock()
+        # Held by one attempt's launch at a time, from the stop of the engine
+        # before to its own engine's publication (_run_startup_attempt).
+        self._launch_lock = threading.Lock()
+        # The attempt whose launch holds it. One whose spawn outlives the
+        # attempt holds up the next start as an engine that has not exited.
+        self._launching: _StartupAttempt | None = None
         self._closed = False
         self._process: ProcessLike | None = None
         self._reader_thread: threading.Thread | None = None
@@ -572,19 +650,22 @@ class MultiplexedRuntime:
         self._ready_at: float | None = None
         # The first engine's Ready, whose context every relaunch asks for.
         self._first_ready: wire.ReadyEvent | None = None
+        # The GPU share set_gpu_share set last (gpu_share).
+        self._gpu_share: int | None = None
         # The latest engine's Ready, kept while a failed one is relaunched.
         self._latest_ready: wire.ReadyEvent | None = None
         # The seconds the latest engine took from its spawn to Ready, which a
         # relaunch is expected to take again from its own.
         self._last_start_seconds: float | None = None
         self._terminal_error: EngineRuntimeError | None = None
+        self._exit_deadline: float | None = None
         # Set once the current generation has its terminal error, replaced
         # with each generation: what a write that found the engine gone waits
         # for (_write_bytes).
         self._generation_failed = threading.Event()
         self._pending: dict[int, RuntimeCall] = {}
         self._status_waiters: dict[int, _StatusWaiter] = {}
-        self._liveness_timer: threading.Timer | None = None
+        self._probing = False
         self._last_status_id = 0
         self._last_status: wire.StatusJsonEvent | None = None
         self._request_ids = itertools.count(1)
@@ -651,6 +732,48 @@ class MultiplexedRuntime:
         None until an engine was Ready."""
         with self._state_lock:
             return self._latest_ready
+
+    def wait_for_failed_exit(self) -> bool:
+        """Wait out the failed engine's stop budget before starting a new
+        launch clock. The failure handler already sent TERM and armed KILL.
+        An engine still being launched is waited for first, by the same
+        budget: its launch publishes it, failed if its start has ended."""
+        with self._state_lock:
+            launch_deadline = self._launch_exit_deadline_locked()
+        if launch_deadline is not None:
+            if not self._launch_lock.acquire(
+                timeout=max(0.0, launch_deadline - time.monotonic())
+            ):
+                return False
+            self._launch_lock.release()
+        with self._state_lock:
+            process, deadline = self._process, self._exit_deadline
+        return process is None or deadline is None or self._wait_exit(process, deadline)
+
+    @property
+    def exit_overdue(self) -> bool:
+        """A failed engine still holds up its replacement past both stop
+        graces: one that has not exited, or one still being launched that
+        long after its start's deadline. Probe the process without waiting
+        on the engine or its I/O."""
+        with self._state_lock:
+            now = time.monotonic()
+            launch_deadline = self._launch_exit_deadline_locked()
+            return (launch_deadline is not None and now >= launch_deadline) or (
+                self._exit_deadline is not None
+                and now >= self._exit_deadline
+                and self._process is not None
+                and self._process.poll() is None
+            )
+
+    def _launch_exit_deadline_locked(self) -> float | None:
+        """The exit deadline of the engine a launch under way spawns: a
+        failed engine's stop budget (_begin_generation_failure) from its
+        start's deadline. None without a launch."""
+        launching = self._launching
+        if launching is None:
+            return None
+        return launching.deadline + 2 * self._thresholds.stop_grace
 
     @property
     def ready(self) -> bool:
@@ -752,6 +875,7 @@ class MultiplexedRuntime:
                 if not self.ready:
                     raise EngineUnhealthy("native process is not ready")
                 generation = self._generation
+                self._arm_liveness_probe_locked(generation)
                 # Created under the lock so that a call exists exactly when
                 # _pending owns its admission slot; the release below relies
                 # on that.
@@ -764,7 +888,6 @@ class MultiplexedRuntime:
                     on_complete,
                 )
                 self._pending[request_id] = call
-                self._arm_liveness_probe_locked(generation)
             self._write_bytes(encoded, generation, call=call, deadline=deadline)
             return call
         except BaseException:
@@ -791,17 +914,58 @@ class MultiplexedRuntime:
         `--idle-release off` too; the status JSON that answers shows which
         (`weights`: `released` and not `restoring`). The next request restores
         them, as after the idle release."""
-        return self._status(timeout, None, False, release=True)
+        return self._status(timeout, None, False, wire.ReleaseRequestFrame)
+
+    def set_gpu_share(
+        self, percent: int, timeout: float = 5.0
+    ) -> wire.StatusJsonEvent | None:
+        """Sets the share of the time the engine keeps the GPU at work, in
+        percent (wire.GpuShareFrame), from its next command on; the status
+        JSON that answers reports it (`gpu_share`). The engine takes its
+        frames in order, so the share is set once the frame is written: each
+        engine started after it starts with it (gpu_share), and where the
+        engine does not answer within `timeout` (a long command) this returns
+        None, and the engine takes it once that command ends."""
+        written = False
+
+        def take() -> None:
+            nonlocal written
+            written = True
+            with self._state_lock:
+                self._gpu_share = percent
+
+        try:
+            return self._status(
+                timeout,
+                None,
+                False,
+                lambda correlation_id: wire.GpuShareFrame(correlation_id, percent),
+                take,
+            )
+        except TimeoutError:
+            if written:
+                return None
+            raise
+
+    @property
+    def gpu_share(self) -> int | None:
+        """The GPU share set_gpu_share set last, which a relaunched engine
+        starts with; None while every engine starts with its command's."""
+        with self._state_lock:
+            return self._gpu_share
 
     def _status(
         self,
         timeout: float,
         generation: int | None,
         fail_unanswered: bool,
-        release: bool = False,
+        frame: Callable[[int], wire.ClientMessage] = wire.StatusRequestFrame,
+        written: Callable[[], None] | None = None,
     ) -> wire.StatusJsonEvent:
         """Asks the engine of ``generation``, or the current one when None, so
-        that a probe never measures a newer engine."""
+        that a probe never measures a newer engine, with the frame `frame`
+        makes of the correlation id, which a status JSON answers; `written`
+        runs once the frame is written, before another frame is."""
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("status timeout must be positive")
         deadline = time.monotonic() + timeout
@@ -816,12 +980,10 @@ class MultiplexedRuntime:
             waiter = _StatusWaiter()
             self._status_waiters[correlation_id] = waiter
         try:
-            encoded = wire.serialize_message(
-                wire.ReleaseRequestFrame(correlation_id)
-                if release
-                else wire.StatusRequestFrame(correlation_id)
+            encoded = wire.serialize_message(frame(correlation_id))
+            self._write_bytes(
+                encoded, generation, deadline=deadline, on_written=written
             )
-            self._write_bytes(encoded, generation, deadline=deadline)
         except BaseException:
             with self._state_lock:
                 self._status_waiters.pop(correlation_id, None)
@@ -865,7 +1027,8 @@ class MultiplexedRuntime:
             self._reader_thread = None
             self._stderr_relay = None
             self._ready_message = None
-        self._mask_executor.shutdown(wait=True, cancel_futures=True)
+        self._mask_executor.close()
+        self._pixel_executor.close()
 
     def kill(self) -> None:
         """SIGKILL the engine now, without waiting for its graceful exit.
@@ -923,8 +1086,6 @@ class MultiplexedRuntime:
                 else:
                     attempt = _StartupAttempt(time.monotonic() + self._startup_timeout)
                     self._startup_attempt = attempt
-                    old_process = process
-                    old_reader = self._reader_thread
                     owner = True
                     if not wait:
                         self._started = attempt
@@ -942,12 +1103,16 @@ class MultiplexedRuntime:
             if owner:
                 # A caller can leave without cancelling the shared startup.
                 # The control thread ends on Ready, failure or the startup deadline.
-                threading.Thread(
-                    target=self._run_startup_attempt,
-                    args=(attempt, old_process, old_reader),
-                    name="splash-native-startup",
-                    daemon=True,
-                ).start()
+                try:
+                    threading.Thread(
+                        target=self._run_startup_attempt,
+                        args=(attempt,),
+                        name="splash-native-startup",
+                        daemon=True,
+                    ).start()
+                except RuntimeError as error:
+                    # No thread owns this attempt. Wake every waiter now.
+                    self._complete_startup_attempt(attempt, EngineUnhealthy(str(error)))
             if not wait:
                 return
             deadline = min(attempt.deadline, caller_deadline or attempt.deadline)
@@ -966,8 +1131,22 @@ class MultiplexedRuntime:
             # since.
             return
 
-    def _run_startup_attempt(self, attempt, old_process, old_reader) -> None:
-        self._launch_startup_attempt(attempt, old_process, old_reader)
+    def _run_startup_attempt(self, attempt) -> None:
+        # A spawn may outlive its deadline. Let it publish the child before
+        # the next attempt checks which process must exit, without holding
+        # waiters, close or probes behind the spawn. The next attempt waits
+        # for it as for an engine that has not exited.
+        if self._launch_lock.acquire(
+            timeout=max(0.0, attempt.deadline - time.monotonic())
+        ):
+            with self._state_lock:
+                self._launching = attempt
+            try:
+                self._launch_startup_attempt(attempt)
+            finally:
+                with self._state_lock:
+                    self._launching = None
+                self._launch_lock.release()
         if not attempt.event.wait(max(0.0, attempt.deadline - time.monotonic())):
             self._expire_startup_attempt(attempt)
 
@@ -978,15 +1157,19 @@ class MultiplexedRuntime:
                 return
             generation = attempt.generation
             if generation is None:
+                # It may still wait for the engine before: to exit, or to
+                # come from an earlier launch still under way.
                 stopping = attempt.stopping
-                attempt.error = (
-                    EngineUnhealthy(
-                        f"previous native engine (pid {stopping.pid}) has not "
-                        "exited; not launching a second engine beside it"
+                launching = self._launching
+                if stopping is not None or (
+                    launching is not None and launching is not attempt
+                ):
+                    pid = "" if stopping is None else f" (pid {stopping.pid})"
+                    error = EngineUnhealthy(
+                        f"previous native engine{pid} has not exited; not "
+                        "launching a second engine beside it"
                     )
-                    if stopping is not None
-                    else error
-                )
+                attempt.error = error
                 attempt.event.set()
                 return
         # The engine's failure ends the attempt.
@@ -1002,23 +1185,30 @@ class MultiplexedRuntime:
                 attempt.error = error
                 attempt.event.set()
 
-    def _launch_startup_attempt(
-        self,
-        attempt: _StartupAttempt,
-        old_process: ProcessLike | None,
-        old_reader: threading.Thread | None,
-    ) -> None:
+    def _launch_startup_attempt(self, attempt: _StartupAttempt) -> None:
+        with self._state_lock:
+            if self._closed or attempt.event.is_set():
+                return
+            old_process = attempt.stopping = self._process
+            old_reader = self._reader_thread
         if old_process is not None:
             # A new engine loaded beside the old one holds two models at once,
             # which on a Mac sized for one exhausts memory: it spawns once the
             # old one has exited. One that has not by the attempt's deadline
             # stays the engine the next attempt waits for.
-            with self._state_lock:
-                attempt.stopping = old_process
             if not self._stop_process(old_process, old_reader, attempt.deadline):
                 return
             with self._state_lock:
                 attempt.stopping = None
+        # The previous generation is fenced. Its last writer can still be
+        # recording a fully written GPU share, even after the reply arrived.
+        # Wait outside the state lock, and never hold the write lock across
+        # a relaunch callback or a process spawn.
+        if not self._write_lock.acquire(
+            timeout=max(0.0, attempt.deadline - time.monotonic())
+        ):
+            return
+        self._write_lock.release()
         with self._state_lock:
             # close(), a newer attempt or the attempt's deadline may have won
             # while the old engine was being stopped; spawning now would
@@ -1032,26 +1222,14 @@ class MultiplexedRuntime:
                 return
             attempt.spawned = time.monotonic()
 
-        process = None
-        relay = None
         try:
             command = self._launch_command()
-            if self._process_factory is None:
-                process = self._spawn(command)
-                # The engine's lines reach the console as the server's do: one
-                # that stops draining never blocks the engine loop, which
-                # writes one at each request's first token.
-                relay = diagnostics.relay_engine_lines(process.stderr)
-            else:
-                process = self._process_factory()
-            if process.stdin is None or process.stdout is None:
-                raise EngineUnhealthy(
-                    "native process did not expose binary stdin/stdout"
-                )
-            os.set_blocking(process.stdin.fileno(), False)
+            process = (
+                self._spawn(command)
+                if self._process_factory is None
+                else self._process_factory()
+            )
         except BaseException as error:
-            if process is not None:
-                self._stop_process(process, None)
             # A missing executable stays missing; any other spawn error, as
             # fork's ENOMEM under pressure, may not.
             failure = (
@@ -1065,26 +1243,44 @@ class MultiplexedRuntime:
             )
             self._complete_startup_attempt(attempt, failure)
             return
-        if time.monotonic() >= attempt.deadline:
-            self._expire_startup_attempt(attempt)
-        reject = False
+        # Own every spawned process before setting up its pipes or threads.
+        # Even a late child must go through the same exit fence as a failed
+        # reader or an engine that stopped after Ready.
         with self._state_lock:
-            if (
-                self._closed
-                or self._startup_attempt is not attempt
-                or attempt.event.is_set()
-            ):
-                reject = True
-            else:
+            closed = self._closed
+            if not closed:
                 self._generation += 1
-                generation = self._generation
+                generation = attempt.generation = self._generation
                 self._process = process
-                self._stderr_relay = relay
+                self._reader_thread = self._stderr_relay = None
                 self._terminal_error = None
+                self._exit_deadline = None
                 self._generation_failed = threading.Event()
                 self._ready_message = None
                 self._last_status = None
-                attempt.generation = generation
+        if closed:
+            self._stop_process(process, None)
+            return
+        if attempt.event.is_set() or time.monotonic() >= attempt.deadline:
+            self._fail_generation(
+                generation, EngineUnhealthy("native ReadyEvent timed out")
+            )
+            return
+        try:
+            relay = (
+                diagnostics.relay_engine_lines(process.stderr)
+                if self._process_factory is None
+                else None
+            )
+            if process.stdin is None or process.stdout is None:
+                raise EngineUnhealthy(
+                    "native process did not expose binary stdin/stdout"
+                )
+            os.set_blocking(process.stdin.fileno(), False)
+            with self._state_lock:
+                if self._closed or self._terminal_error is not None:
+                    return
+                self._stderr_relay = relay
                 self._crash_trace.start_generation(generation, process.pid, command)
                 reader = threading.Thread(
                     target=self._reader_loop,
@@ -1092,15 +1288,12 @@ class MultiplexedRuntime:
                     name=f"splash-native-reader-{generation}",
                     daemon=True,
                 )
-                self._reader_thread = reader
                 reader.start()
-        if reject:
-            self._stop_process(process, None)
-            self._complete_startup_attempt(
-                attempt,
-                RuntimeClosed("runtime is closed"),
+                self._reader_thread = reader
+        except BaseException as error:
+            self._fail_generation(
+                generation, EngineUnhealthy(f"could not launch native engine: {error}")
             )
-            return
 
     def _require_generation_ready_locked(self, generation: int) -> None:
         if self._closed:
@@ -1119,10 +1312,12 @@ class MultiplexedRuntime:
         *,
         call: RuntimeCall | None = None,
         deadline: float | None = None,
+        on_written: Callable[[], None] | None = None,
     ) -> None:
         # The caller's deadline bounds only the start of a frame. A started
         # frame must be finished: then only the I/O timeout, counted from the
-        # last write that made progress, bounds it.
+        # last write that made progress, bounds it. `on_written` runs once the
+        # whole frame is written, under the write lock, in wire order.
         limit = time.monotonic() + self._thresholds.write_progress
         if deadline is not None:
             limit = min(deadline, limit)
@@ -1167,6 +1362,8 @@ class MultiplexedRuntime:
                     offset += written
                     limit = time.monotonic() + self._thresholds.write_progress
                 self._crash_trace.record_bytes(generation, "client_to_engine", encoded)
+                if on_written is not None:
+                    on_written()
             except TimeoutError:
                 if offset == 0:
                     raise
@@ -1233,16 +1430,12 @@ class MultiplexedRuntime:
         try:
             encoded = wire.serialize_message(frame)
             self._write_bytes(encoded, call.generation, call=call)
-            with call._lock:
-                if not call.done:
-                    timer = threading.Timer(
-                        self._thresholds.end_acknowledgement,
-                        self._end_unacknowledged,
-                        (call,),
-                    )
-                    timer.daemon = True
-                    call._end_timer = timer
-                    timer.start()
+            with self._state_lock:
+                # The liveness probe, which runs while any call is pending,
+                # fails the engine if the end is not acknowledged by then.
+                call._end_deadline = (
+                    time.monotonic() + self._thresholds.end_acknowledgement
+                )
         except TimeoutError:
             # Unlike a request that has not been sent, a cancel or stop cannot
             # be dropped while leaving the generation healthy and doing work.
@@ -1265,32 +1458,41 @@ class MultiplexedRuntime:
             finish()
 
     def _arm_liveness_probe_locked(self, generation: int) -> None:
-        if self._liveness_timer is None:
-            timer = threading.Timer(
-                supervision.LIVENESS_INTERVAL_SECONDS,
-                self._probe_liveness,
-                (generation,),
-            )
-            timer.daemon = True
-            self._liveness_timer = timer
-            timer.start()
+        if self._probing:
+            return
+        try:
+            threading.Thread(
+                target=self._probe_liveness,
+                args=(generation, self._generation_failed),
+                name="splash-native-liveness",
+                daemon=True,
+            ).start()
+        except RuntimeError as error:
+            # The request has not been sent. The next submit may retry.
+            raise EngineUnhealthy("could not monitor native engine") from error
+        self._probing = True
 
-    def _liveness_wanted_locked(self, generation: int) -> bool:
-        return (
-            not self._closed
-            and generation == self._generation
-            and self._terminal_error is None
-            and bool(self._pending)
-        )
-
-    def _probe_liveness(self, generation: int) -> None:
+    def _probe_liveness(self, generation: int, failed: threading.Event) -> None:
         """The engine's reader thread drains stdin even while its loop is
         stuck, so writes keep progressing; only an answer from the loop shows
-        it runs."""
-        try:
+        it runs. A loop that answers must still acknowledge each cancel or
+        stop by its deadline."""
+        while not failed.wait(self._liveness_wait()):
             with self._state_lock:
-                if not self._liveness_wanted_locked(generation):
+                if failed.is_set():
                     return
+                # Give up ownership under the same lock submit uses to
+                # decide whether to start a probe.
+                if not self._pending:
+                    self._probing = False
+                    return
+                now = time.monotonic()
+                overdue = next(
+                    (c for c in self._pending.values() if c._end_deadline <= now), None
+                )
+            if overdue is not None:
+                self._end_unacknowledged(overdue)
+                continue
             try:
                 self._status(
                     self._thresholds.status_answer, generation, fail_unanswered=True
@@ -1300,14 +1502,27 @@ class MultiplexedRuntime:
                 # failed meanwhile, or the write lock stayed taken;
                 # _write_bytes fences a started write that stalls.
                 pass
-        finally:
-            with self._state_lock:
-                # A failure cancels this timer, and the next generation may
-                # then arm its own: only the armed timer arms the next one.
-                if self._liveness_timer is threading.current_thread():
-                    self._liveness_timer = None
-                    if self._liveness_wanted_locked(generation):
-                        self._arm_liveness_probe_locked(generation)
+            except Exception as error:
+                # Do not leave pending calls with no probe.
+                self._fail_generation(
+                    generation,
+                    EngineUnhealthy(f"native liveness probe failed: {error}"),
+                )
+                return
+
+    def _liveness_wait(self) -> float:
+        """How long the liveness probe waits before its next round: the
+        interval, or until the first cancel or stop is due its
+        acknowledgement when that comes sooner. One that came due while the
+        probe waited for a status answer is due now."""
+        with self._state_lock:
+            due = min(
+                (call._end_deadline for call in self._pending.values()),
+                default=math.inf,
+            )
+        return max(
+            0.0, min(supervision.LIVENESS_INTERVAL_SECONDS, due - time.monotonic())
+        )
 
     def _reader_loop(self, process: ProcessLike, generation: int) -> None:
         parser = wire.FrameParser()
@@ -1448,10 +1663,18 @@ class MultiplexedRuntime:
                 )
             self._submit_mask(call, message)
             return
+        if isinstance(message, wire.PixelsRequestEvent):
+            call = self._require_call(generation, message.request_id)
+            if call.pixel_provider is None or message.spans[-1] >= call._image_spans:
+                raise ProtocolFatal(
+                    "native requested pixels of an image the request does not have"
+                )
+            self._submit_pixels(call, message)
+            return
         if isinstance(message, wire.DoneEvent):
             call = self._require_call(generation, message.request_id)
             result = call._check_done(message)
-            if error := call._terminal_mask_error():
+            if error := call._terminal_provider_error():
                 self._finish_call(call, error=error)
             else:
                 self._finish_call(call, result=result)
@@ -1509,7 +1732,6 @@ class MultiplexedRuntime:
     def _submit_mask(self, call: RuntimeCall, event: wire.MaskRequestEvent) -> None:
         if call.end_requested or call.done:
             return
-        provider = call.mask_provider
         if not self._mask_slots.acquire(blocking=False):
             self._mask_failed(
                 call, MaskComputationFailed("token-mask queue is full", retryable=True)
@@ -1517,7 +1739,8 @@ class MultiplexedRuntime:
             return
 
         def compute():
-            if call.end_requested or call.done:
+            provider = call.mask_provider
+            if provider is None or call.end_requested or call.done:
                 return b"", ()
             return provider(event)
 
@@ -1566,8 +1789,42 @@ class MultiplexedRuntime:
         future.add_done_callback(complete)
 
     def _mask_failed(self, call: RuntimeCall, error: MaskComputationFailed) -> None:
-        call._record_mask_error(error)
+        call._record_provider_error(error)
         call.cancel()
+
+    def _submit_pixels(self, call: RuntimeCall, event: wire.PixelsRequestEvent) -> None:
+        """Send the pixels of each image the engine asked for, a frame each,
+        off the reader thread; a failure ends the request with it."""
+
+        def send():
+            with self._pixel_slots:
+                # Queued work holds only the call. Cancellation clears its
+                # provider before a worker gets here.
+                provider = call.pixel_provider
+                if provider is not None:
+                    send_images(provider)
+
+        def send_images(provider):
+            try:
+                for span in event.spans:
+                    if call.end_requested or call.done:
+                        return
+                    frame = wire.ImagePixelsFrame(call.request_id, span, provider(span))
+                    encoded = wire.serialize_message(frame)
+                    del frame
+                    if call.end_requested or call.done:
+                        return
+                    self._write_bytes(encoded, call.generation, call=call)
+                    del encoded
+            except BaseException as error:
+                call._record_provider_error(PixelsUnavailable(error))
+                call.cancel()
+
+        try:
+            self._pixel_executor.submit(send)
+        except RuntimeError as error:
+            call._record_provider_error(PixelsUnavailable(error))
+            call.cancel()
 
     def _finish_call(
         self,
@@ -1598,6 +1855,9 @@ class MultiplexedRuntime:
             # kept, so its frames do not outlive the requests they ran for.
             failure = error.restate()
             self._terminal_error = failure
+            # The same budget as _stop_process: one grace for TERM, then one
+            # for KILL. A relaunch retry must not restart the failed engine's clock.
+            self._exit_deadline = time.monotonic() + 2 * self._thresholds.stop_grace
             self._generation_failed.set()
             served_seconds = (
                 None if self._ready_at is None else time.monotonic() - self._ready_at
@@ -1612,9 +1872,7 @@ class MultiplexedRuntime:
             # A queued request was in no command: only the started may have
             # caused the failure (supervision.Quarantine).
             started = frozenset(call.fingerprint for call in calls if call.started)
-            if self._liveness_timer is not None:
-                self._liveness_timer.cancel()
-                self._liveness_timer = None
+            self._probing = False
             waiters = tuple(self._status_waiters.values())
             self._status_waiters.clear()
             for waiter in waiters:
@@ -1693,9 +1951,14 @@ class MultiplexedRuntime:
                 except OSError:
                     pass
 
-        timer = threading.Timer(self._thresholds.stop_grace, kill_if_alive)
-        timer.daemon = True
-        timer.start()
+        try:
+            timer = threading.Timer(self._thresholds.stop_grace, kill_if_alive)
+            timer.daemon = True
+            timer.start()
+        except RuntimeError:
+            # Without a timer, stop now so the failure still reaches the
+            # listener and every pending call.
+            kill_if_alive()
 
     def _stop_process(
         self,

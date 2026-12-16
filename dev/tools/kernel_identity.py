@@ -9,16 +9,22 @@ id. Two functions are identical when their modules' text is, but for the
 module's offset in its library, which the disassembly prints before it, and
 the names of the other symbols a module defines, its internal functions and
 their threadgroup and constant variables, and the names a module's types are
-given: the numbers of its lambdas' anonymous classes (%class.anon.N), the
-mangled names of its classes in the type-based alias metadata (!"_ZTS..."),
-and the names of its structs (%struct.X). C++ names the symbols for their
-signatures and numbers the lambdas across the source file, so a template
-value added with its old value renames the symbols, the lambdas and the alias
-names without changing any code; and the library's linker gives each struct
-layout the name of the first module's struct of that layout, so a struct of
-an existing layout added anywhere in the library renames it in every kernel
-(GgufColumnParams renamed GgufDecodeParams, five uint32s, in 1,502 kernels).
-Each is compared in the order it first appears.
+given: the names of its structs, classes and unions (%struct.X, %class.X,
+%union.X, quoted or not) and the mangled names of its classes in the
+type-based alias metadata (!"_ZTS..."). C++ names the symbols for their
+signatures and numbers the lambdas' anonymous classes across the source file,
+so a template value added with its old value renames the symbols, the lambdas
+and the alias names without changing any code; and the library's linker gives
+each type layout the name of the first module's type of that layout, so a
+struct of an existing layout added anywhere in the library renames it in every
+kernel (GgufColumnParams renamed GgufDecodeParams, five uint32s, in 1,502
+kernels), and numbers the types of one name across the library, so a change
+anywhere renumbers them in kernels it did not touch (message_gate_rows_bf16's
+%union.anon.80 became %union.anon.96 with the LoRA kernels' matmul2d tensors
+in gguf_linear.metal, and 428 kernels' class names, such as
+%"class.metal::cooperative_tensor", took other numbers when the LoRA kernels
+came to share the plain ones' bodies). Each is compared in the order it first
+appears.
 
 By default it compares the kernels the decode path may run: every function
 but those named for prefill (prefill_*, gguf_prefill_*), the vision encoder
@@ -51,13 +57,13 @@ DEFINITION = re.compile(
 )
 SYMBOL = re.compile(r"@([-\w$.]+)")
 # The names a module's types are given, which the module's own definitions and
-# metadata spell out: a lambda's anonymous class, a class's mangled name in the
-# type-based alias metadata, and a struct's name, plain or quoted
-# (%"struct.FmtQ2K::Meta").
+# metadata spell out: a struct's, a class's or a union's name, plain or quoted
+# (%"struct.FmtQ2K::Meta", %"class.metal::cooperative_tensor.84"), and a
+# class's mangled name in the type-based alias metadata.
+TYPE = r"(?:struct|class|union)\."
 TYPE_NAMES = (
-    (re.compile(r"%class\.anon(?:\.\d+)*"), "%class.anon.defined.{}"),
+    (re.compile(rf'%(?:{TYPE}[-\w$.]+|"{TYPE}[^"]*")'), "%type.defined.{}"),
     (re.compile(r'!"_ZTS[^"]*"'), '!"_ZTS.defined.{}"'),
-    (re.compile(r'%(?:struct\.[-\w$.]+|"struct\.[^"]*")'), "%struct.defined.{}"),
 )
 
 
@@ -74,8 +80,8 @@ def library(path: Path) -> Path:
 
 def normalized(name: str, module: str) -> str:
     """Function `name`'s module with every other symbol it defines, and the
-    names of its anonymous classes, of its classes' alias metadata and of its
-    structs (TYPE_NAMES), renamed for the order in which each first appears."""
+    names of its types and of its classes' alias metadata (TYPE_NAMES),
+    renamed for the order in which each first appears."""
     defined = {
         function or variable for function, variable in DEFINITION.findall(module)
     } - {name}

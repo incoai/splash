@@ -43,12 +43,20 @@ void QwenTargetGeometry::finish(std::span<const ops::BlockMoeWeights *const> moe
                                 const ops::Projection &logits) {
   moeRouterFormat = ops::moeRouterFormat(moeBlocks);
   moeInt8Experts = ops::moeInt8Experts(moeBlockShape(), moeBlocks);
+  // A single workspace serves every layer. Ordinary experts use their own
+  // gather and weight kernels with the same grouping.
+  moeTrellisExperts =
+      std::ranges::any_of(moeBlocks, [](const auto *block) { return block->gate.routed.isTrellis(); });
   prefillProjections = decodeProjections;
   include(logits);
   // The draft's head over its subset of the vocabulary: a view of the head's
   // rows (DFlashDraft), the head's shape over fewer of them; over its
   // narrower subset, planned as the subset's view (Projection::plannedAs).
+  // The draft's head has no LoRA update (Runtime's draftHead): over the
+  // whole vocabulary it is the head's shape without one.
   ops::ProjectionShape subset = logits.shape();
+  subset.loraValues = 0;
+  if (logits.lora) decodeProjections.push_back(subset);
   subset.outputSize = draftVocabulary.columns(vocabularySize);
   decodeProjections.push_back(subset);
   if (narrowDraftVocabulary != ops::DraftVocabulary{}) {
@@ -265,7 +273,8 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer,
         {b.gdnPacked, mixer.convolutionWeights, d->currentGdnStates, d->nextGdnStates, d->gdnTape,
          std::span(d->gdnTapeLanes).first(d->step.lanes), b.laneRows, step.rows, d->step.laneCap, mixer.decay,
          mixer.timeBias, mixer.mixerNorm, b.gdnHidden, d->tree, b.linearScratch},
-        geometry_.gdnShape(), layer, geometry_.stateLayout.strides(), mixer.outputHeadOrder, outputPlan.input());
+        geometry_.gdnShape(), layer, geometry_.stateLayout.strides(), mixer.outputHeadOrder, outputPlan.input(),
+        operators_.gdnDecodeSimdgroups(geometry_.gdnShape(), d->step.lanes));
   } else {
     for (const QwenTargetPrefillSequence &sequence : step.sequences) {
       const auto u16 = [&](const metal::MetalBuffer &buffer, uint32_t width) {

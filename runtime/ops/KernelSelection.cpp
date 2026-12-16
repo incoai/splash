@@ -3,6 +3,7 @@
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/Gguf.h"
 #include "metal/abi/QuantFormat.h"
+#include "metal/abi/Trellis.h"
 
 #include <algorithm>
 #include <array>
@@ -90,17 +91,29 @@ constexpr uint64_t matrixBytesInFlight(uint32_t bits16) noexcept {
   return uint64_t{GGUF_COLUMN_THREADS} * 4 * 8 * bits16 / (16 * 8);
 }
 
-// The matrix tile's split of a unit of `bits16` sixteenths of a bit per
-// weight on a device of `bytesPerSecond` (MatrixLaw); a unit of no known bits
-// as the most a format stores.
-uint32_t matrixSplits(const MatrixLaw &law, uint32_t n, uint32_t k, uint32_t bits16, uint64_t bytesPerSecond) {
-  const uint64_t grid = n / GGUF_COLUMN_COLUMNS, inFlight = matrixBytesInFlight(bits16 ? bits16 : kMostWeightBits16),
-                 need = bytesPerSecond / 1'000'000 * law.latencyNanoseconds / 1'000;
+// The oQh matrix tile's (gguf_matrix_trellis_*): a 64-input unit of each
+// simdgroup's 16-column strip, its simdgroups' as the tile stages its weights
+// or not (trellis_tile_threads).
+constexpr uint64_t trellisBytesInFlight(uint32_t bits16, bool staged) noexcept {
+  return uint64_t{trellis_tile_threads(staged) / 32} * 16 * 64 * bits16 / (16 * 8);
+}
+
+// The split of a matrix tile's grid that keeps `bytes` in flight unsplit on a
+// device of `bytesPerSecond` (MatrixLaw).
+uint32_t lawSplits(const MatrixLaw &law, uint64_t bytes, uint32_t k, uint64_t bytesPerSecond) {
+  const uint64_t need = bytesPerSecond / 1'000'000 * law.latencyNanoseconds / 1'000;
   uint32_t splits = 1;
-  while (splits < law.maximumSplits && grid * splits * inFlight < need && k / (2 * splits) >= law.partitionInputs &&
+  while (splits < law.maximumSplits && bytes * splits < need && k / (2 * splits) >= law.partitionInputs &&
          (k / 32) % (2 * splits) == 0)
     splits *= 2;
   return splits;
+}
+
+// The matrix tile's split of a unit of `bits16` sixteenths of a bit per
+// weight (MatrixLaw); a unit of no known bits as the most a format stores.
+uint32_t matrixSplits(const MatrixLaw &law, uint32_t n, uint32_t k, uint32_t bits16, uint64_t bytesPerSecond) {
+  return lawSplits(law, n / GGUF_COLUMN_COLUMNS * matrixBytesInFlight(bits16 ? bits16 : kMostWeightBits16), k,
+                   bytesPerSecond);
 }
 
 // The waves of a dispatch of `groups` threadgroups of a staged tile on
@@ -376,6 +389,25 @@ LinearConfig selectProjection(const KernelCalibration &calibration, Int8Activati
   return config;
 }
 
+// An oQh projection runs the matrix tile (gguf_matrix_trellis_*), which
+// decodes its tiles, up to a decode tile's rows, K split by the matrix law at
+// the code's bits (the law of the family's own matrix tile, or kMatrixLaw on a
+// family whose oQh tile stages its weights, trellisStaged); a prompt chunk of
+// more rows runs the prefill tile (gguf_prefill_trellis_*) unsplit, which
+// decodes each weight once for a tile of TRELLIS_PREFILL_ROWS rows and reads
+// each row once for its output block. K holds a 64-input unit for each
+// simdgroup along it (requireTrellis checks a segment's, LinearPlan a split
+// plan's); the plan refuses an epilogue but the residual (LinearPlan).
+LinearConfig trellisProjection(const KernelCalibration &calibration, LinearWorkload w, uint32_t bits16) noexcept {
+  const ProjectionCalibration &p = calibration.projection;
+  const auto [n, k] = w.matrix;
+  if (w.rows > kMaximumDecodeTileRows) return {.tile = LinearTile::GgufPrefill, .splits = 1};
+  return {.tile = LinearTile::GgufMatrix,
+          .splits = lawSplits(p.matrixSplits.value_or(kMatrixLaw),
+                              n / TRELLIS_OUTPUT_BLOCK * trellisBytesInFlight(bits16, trellisStaged(calibration)), k,
+                              calibration.memoryBytesPerSecond)};
+}
+
 // The plan of the shape's flags; where the register tile may run (it runs a
 // unit of FourBitsOrMore), a unit of other formats or one it does not take
 // stages, of the most bits per weight, whose partials weigh least against the
@@ -508,7 +540,7 @@ bool moeInt8Experts(const MoeShape &shape, std::span<const BlockMoeWeights *cons
 // of 256) take them from 192 rows, Flint (6 of 256) from 256 and Flash-Next
 // (10 of 512) from 308.
 MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Activations, StepKind step,
-                    const MoeShape &shape, uint32_t routerFormat, uint32_t rows) noexcept {
+                    const MoeShape &shape, uint32_t routerFormat, uint32_t rows, MoeChaining chaining) noexcept {
   const uint64_t routes = uint64_t{rows} * shape.expertsPerToken;
   MoeConfig config;
   config.ggufRouterTile = selectFloatTile(calibration, rows, shape.experts, routerFormat);
@@ -549,6 +581,61 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
     };
     config.gateUpPartitions = partitions(shape.expertIntermediateSize / GGUF_STAGED_COLUMNS);
     config.downPartitions = partitions(shape.hiddenSize / GGUF_TILE_COLUMNS);
+  }
+  // A decode step of at most the decode tiles' rows (kMaximumDecodeTileRows,
+  // 64) chains its passes in one dispatch where a kernel runs
+  // its tiles: 8 rows in one or two K partitions, both passes alike, or 16 or
+  // 32 in one (MoeConfig::chainedPasses). The down pass's threadgroups then
+  // start beside the gate/up pass's tail. On the 35B
+  // UD-Q4_K_M's shape and formats, rows routed as a verify block's (pooled;
+  // gguf-moe-benchmark chained), 40 layers took 0.54, 0.87 and 1.48 ms less a
+  // cycle at 8, 12 and 16 rows on a 16-core M5 Pro, 0.58, 0.87 and 0.86 on a
+  // 20-core M5 Pro, 0.68, 0.69 and 1.00 on a 32-core M5 Max, 0.50, 0.51 and
+  // 0.69 on a 12-core M6 and 0.68, 0.50 and 0.24 on a 10-core M4 (whose steps
+  // past 8 rows gather onto 8-row tiles). Its decode cycles took 2.9-3.1%
+  // less wall time on the M5 Max at 8 and 16 rows a lane, 4K and 32K tokens
+  // of context, and on the 16-core M5 Pro 3.2% and 2.7% at 16 rows, 1.4% and
+  // about 1% at 8 (decode-profile, one lane, ABBA, the same output digests).
+  // Past a verify block's rows, lanes' steps gather onto 8-row tiles up to
+  // the routes an expert set holds (32 rows of the 35B) and onto 32-row ones
+  // past them, and chain as well: on the 35B's 40 layers, verify routes in
+  // lanes of 8 rows (gguf-moe-benchmark chainstream), 24 and 32 rows took
+  // 0.61 and 0.54 ms less a cycle on a 32-core M5 Max, 0.52 and 0.46 on a
+  // 16-core M5 Pro, 0.49 and 0.41 on a 12-core M6 and 0.47 and 0.09 +- 0.20
+  // on a 10-core M4; 48 and 64 rows 1.19 and 1.32, 1.01 and 1.03, 1.26 and
+  // 1.47, 2.88 and 1.77. An 8-row tile step chains up to 32 rows: past them
+  // (Qwen3.8-Flash-Next's 33 to 51, 10 routes a row of 512 experts) its
+  // passes chained took 0.19-0.97 ms more a cycle at 48 rows on the M6 and
+  // the 16-core M5 Pro, and on the M5 Max 0.23 more with random routes and
+  // 0.10 less pooled (gguf-moe-benchmark chained).
+  // Where the partition law splits the two passes differently (on Apple10:
+  // the 35B's gate/up in one partition and down in two at 2 rows, Flash-Next's
+  // and the 122B's in two and one at 8 rows on the M5 Pros), both take the
+  // down pass's partitions and chain, which beat the passes apart in their
+  // own: on the 35B UD-Q4_K_M's 40 layers, verify routes in lanes of 8 rows
+  // (gguf-moe-benchmark chainstream), a step of 2 rows took 0.19 ms less a
+  // cycle on a 32-core M5 Max (0.07 in one partition) and 0.40 on a 20-core
+  // M5 Pro (0.32 in one); the Max's step of one row, gate/up in two and down
+  // in one, 0.08 less (0.10 in two). gguf-moe-benchmark chained, the passes
+  // chained against the law's apart, Flash-Next's 8-row step on a 16-core M5
+  // Pro: 0.67 and 0.80 ms less (pooled and random routes).
+  const bool chainable = chaining == MoeChaining::On && step == StepKind::Decode && rows <= kMaximumDecodeTileRows &&
+                         !config.int8Passes &&
+                         (config.expertTile == MoeExpertTile::M16 || config.expertTile == MoeExpertTile::M32 ||
+                          (config.expertTile == MoeExpertTile::M8 && rows <= uint32_t(MoeExpertTile::M32))) &&
+                         shape.hiddenSize / GGUF_TILE_COLUMNS <= MOE_CHAINED_MAX_DOWN_COLUMNS;
+  if (chainable) config.gateUpPartitions = config.downPartitions;
+  config.chainedPasses = chainable;
+  // A trellis block's passes (ops/MoE.cpp addTrellisExperts) gather every step, in one K partition, apart, on the
+  // tiles of whole 16-row fragments: a decode step's 8-row tiles become 16-row ones, which hold each expert's routes
+  // of up to 16 rows as one tile.
+  if (shape.trellisExperts) {
+    config.trellisStaged = trellisStaged(calibration);
+    config.narrowRows = 0;
+    config.int8Passes = false;
+    config.chainedPasses = false;
+    config.gateUpPartitions = config.downPartitions = 1;
+    if (config.expertTile == MoeExpertTile::M8) config.expertTile = MoeExpertTile::M16;
   }
   return config;
 }

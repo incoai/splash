@@ -56,6 +56,58 @@ metal::AllocationAdmission refusing(const bool &refuse) {
   };
 }
 
+// The last command left a GPU pause. Releasing the weights must
+// neither cancel that pause nor leave a timer waking the idle loop.
+// After the pause ends or a change of share ends it, the idle time
+// is not part of the first command after restoring the weights.
+void testGpuPauseEndsWithWeightsReleased(bool changeShare) {
+  for (bool manual : {false, true}) {
+    for (uint32_t share : {50u, 75u}) {
+      NativeLoopConfig config;
+      config.gpuSharePercent = share;
+      LoopFixture fixture(config, {}, {}, 0.001);
+      auto &loop = fixture.loop;
+      loop.announceReady(protocol::peer::kTestReady);
+      require(loop.receive(protocol::peer::serialize(request(1))), "the loop refused a request");
+      for (int i = 0; i < 20 && !idle(loop); ++i) {
+        const bool ran = loop.tick();
+        if (loop.commandInFlight())
+          fixture.monotonic += share == 50 ? 75 : 30;
+        else if (!ran)
+          fixture.monotonic += loop.millisecondsUntilNextWakeup().value_or(0);
+      }
+      require(idle(loop) && loop.statusSnapshot().completed == 1, "the request never finished");
+      static_cast<void>(loop.tick());
+      const double pause = loop.millisecondsUntilNextWakeup().value_or(0);
+      const double paid = loop.statusSnapshot().pausedMilliseconds;
+      require(pause > 2, "the last command left no GPU pause");
+      fixture.monotonic += 2;
+      if (manual)
+        require(loop.receive(protocol::peer::serialize(protocol::ReleaseRequestFrame{22})), "release failed");
+      else
+        loop.releaseIdleWeights();
+      require(fixture.weights.released() && !loop.tick() && loop.millisecondsUntilNextWakeup() == pause - 2,
+              "releasing the weights lost the pause");
+      const double elapsed = changeShare ? 2 : pause;
+      if (changeShare) {
+        const uint32_t replacement = share == 50 ? 75 : 50;
+        require(loop.receive(protocol::peer::serialize(protocol::GpuShareFrame{23, replacement})),
+                "the GPU share frame failed");
+      } else {
+        fixture.monotonic += pause - 2;
+      }
+      require(!loop.tick() && !loop.millisecondsUntilNextWakeup() && fixture.weights.released(),
+              "a GPU pause woke the loop after its end");
+      require(loop.statusSnapshot().pausedMilliseconds == paid + elapsed, "the last pause was not accounted");
+      fixture.monotonic += 10'000;
+      require(loop.receive(protocol::peer::serialize(request(2))), "the loop refused the next request");
+      runUntilIdle(loop);
+      require(!fixture.weights.released() && loop.statusSnapshot().completed == 2, "the next request never ran");
+      require(!loop.tick() && !loop.millisecondsUntilNextWakeup(), "idle time was charged to the next command");
+    }
+  }
+}
+
 // The control pass between commands releases the weights once the engine has
 // held no request for the idle release, counted from Ready or from the end of
 // the last request however long it ran, never while one is there. A request
@@ -930,6 +982,8 @@ void testRestoreTakesTheFloorWhateverTheHostSpares() {
 
 std::span<const test::TestCase> weightsTests() {
   static constexpr test::TestCase kTests[] = {
+      {"testGpuPauseEndsWithWeightsReleased(false)", [] { testGpuPauseEndsWithWeightsReleased(false); }},
+      {"testGpuPauseEndsWithWeightsReleased(true)", [] { testGpuPauseEndsWithWeightsReleased(true); }},
       {"testIdleWeightsAreReleasedAndRestored(false)", [] { testIdleWeightsAreReleasedAndRestored(false); }},
       {"testIdleWeightsAreReleasedAndRestored(true)", [] { testIdleWeightsAreReleasedAndRestored(true); }},
       {"testReleasableMemoryRestoresTheExpertsAfterTheImages", testReleasableMemoryRestoresTheExpertsAfterTheImages},

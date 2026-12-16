@@ -25,6 +25,7 @@ INSTALL_FILES = (
     "clients.py",
     "paths.py",
     "models.py",
+    "components.py",
     "hub.py",
     "delta.py",
     "families.py",
@@ -152,9 +153,10 @@ def python_distribution():
     return cached
 
 
-def stage_runtime(destination, version):
+def stage_runtime(destination, version, checkout=None):
     """Copy the allowlisted files Splash ships into destination and write its
-    release.json."""
+    release.json: version and, for the command line's archive, checkout, the
+    commit and state of the checkout it is built from (main)."""
     for folder, names in (*SOURCE_FOLDERS, ("engine", ENGINE_FILES)):
         (destination / folder).mkdir()
         source = ROOT / ("build" if folder == "engine" else folder)
@@ -166,19 +168,19 @@ def stage_runtime(destination, version):
     for name in LICENSE_FILES:
         shutil.copy2(ROOT / name, destination / name)
     (destination / "release.json").write_text(
-        json.dumps({"version": version}, indent=2) + "\n"
+        json.dumps({"version": version, **(checkout or {})}, indent=2) + "\n"
     )
 
 
-def build_runtime(destination, version):
+def build_runtime(destination, version, checkout=None):
     """Build the complete runtime in destination, an empty directory: the
-    files stage_runtime copies and the standalone Python with
+    files stage_runtime copies, with checkout, and the standalone Python with
     install/requirements.txt, smoke-tested in place, and its bytecode. The
     release archive and Splash.app (package_app.py) ship this tree as it is:
     it holds no console script, and the runtime, which runs with
     PYTHONDONTWRITEBYTECODE=1, writes nothing into it."""
     distribution = python_distribution()
-    stage_runtime(destination, version)
+    stage_runtime(destination, version, checkout)
     with tarfile.open(distribution) as python:
         python.extractall(destination, filter="data")
     python = destination / "python/bin/python3"
@@ -339,16 +341,35 @@ def main(argv=None):
     archive = dist / f"{name}.tar.gz"
     if archive.exists():
         parser.error(f"release already exists: {archive}")
+
+    def git(*arguments):
+        return subprocess.run(
+            ["git", *arguments], cwd=ROOT, check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+    # The commit the archive is built from and whether its checkout was clean,
+    # untracked files included, which the Makefile's wildcards build, whatever
+    # status.showUntrackedFiles says: make release-app carries only an archive
+    # built from a clean checkout of the commit it makes the app of
+    # (release_app.command_line).
+    checkout = {
+        "commit": git("rev-parse", "HEAD"),
+        "clean": not git("status", "--porcelain", "--untracked-files=normal"),
+    }
     with tempfile.TemporaryDirectory(prefix=".package-", dir=dist) as temporary:
         stage = Path(temporary) / name
         stage.mkdir()
-        build_runtime(stage, args.version)
+        build_runtime(stage, args.version, checkout)
         temporary_archive = Path(temporary) / archive.name
         with tarfile.open(temporary_archive, "w:gz") as release:
             release.add(stage, arcname=name)
+        # An earlier release may still have a hard link to the checksum.
+        # Replace both files by name so that its copies keep their bytes.
+        checksum = digest(temporary_archive)
+        sidecar = Path(temporary) / f"{archive.name}.sha256"
+        sidecar.write_text(checksum + "\n")
         temporary_archive.replace(archive)
-    checksum = digest(archive)
-    archive.with_suffix(archive.suffix + ".sha256").write_text(checksum + "\n")
+        sidecar.replace(dist / sidecar.name)
     url = (
         args.url
         or f"https://github.com/{REPOSITORY}/releases/download/{args.version}/{archive.name}"

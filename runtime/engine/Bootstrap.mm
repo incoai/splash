@@ -318,16 +318,14 @@ RuntimeBootstrapReport ServingRuntime::requireWarmup(
       run(RuntimeBootstrapStage::PrefillRowClasses, report.warmup.prefillRowClasses,
           [&] { return modelRuntime.warmupPrefill(rows); });
     const auto &budget = memoryPlan.breakdown();
-    // Startup exercises only widths that fit this budget. This is not a
-    // serving concurrency limit: the engine still admits lanes dynamically.
-    const uint32_t affordableWidth = static_cast<uint32_t>(std::min<uint64_t>(
-        budget.maximumBatchWidth,
-        (budget.dynamicBudgetBytes -
-         uint64_t{kvPool.runwayPages()} * budget.kvPageBytes) /
-            budget.laneStateBytes));
+    // Startup exercises only the widths and the restore the plan holds beside
+    // what the start holds from its outset (EngineMemoryPlan::warmup); memory
+    // keeps the others from their warmup. This is not a serving concurrency
+    // limit: the engine still admits lanes dynamically.
+    const EngineMemoryPlan::Warmup fits = memoryPlan.warmup(kvPool.runwayPages());
     for (uint32_t width = 1; width <= budget.maximumBatchWidth; ++width) {
       WarmupStepStatus &status = report.warmup.decodeBatches[width - 1];
-      if (width > affordableWidth ||
+      if (width > fits.decodeWidth ||
           (width > 1 && report.warmup.decodeBatches[width - 2] ==
                             WarmupStepStatus::MemoryLimited)) {
         status = WarmupStepStatus::MemoryLimited;
@@ -350,9 +348,13 @@ RuntimeBootstrapReport ServingRuntime::requireWarmup(
         logWarning("The decode pipelines of ", width, " lanes were not created at the start: ", error.what());
       }
     }
-    run(RuntimeBootstrapStage::CompositeStateRestore,
-        report.warmup.compositeStateRestore,
-        [&] { return modelRuntime.warmupCompositeStateRestore(); }, true);
+    if (fits.restore) {
+      run(RuntimeBootstrapStage::CompositeStateRestore, report.warmup.compositeStateRestore,
+          [&] { return modelRuntime.warmupCompositeStateRestore(); }, true);
+    } else {
+      report.warmup.compositeStateRestore = WarmupStepStatus::MemoryLimited;
+      ended();
+    }
   }
 
   const auto audit = [&] {
@@ -460,11 +462,12 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
   config.nativeLoop.engine.maxImagePatches =
       config.resources.model.hasVision() ? config.resources.maximumImagePatches
                                          : 0;
+  config.nativeLoop.engine.imagePatchPixels = config.resources.model.capabilities.imagePatchPixels;
   // An image start whose vision memory and prompt cannot fit together spills,
   // or else is refused before it takes any (Engine::imagesFit).
   if (config.nativeLoop.engine.maxImagePatches)
     config.nativeLoop.engine.residentTokensBeside = [plan = resources->memoryPlan()](uint64_t bytes) {
-      return plan.residentTokensBeside(bytes);
+      return plan.residentTokensBeside(bytes, true);
     };
 
   std::unique_ptr<model::RuntimeModel> modelRuntime;
