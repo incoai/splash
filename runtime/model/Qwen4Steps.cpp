@@ -142,10 +142,12 @@ std::vector<Tensor> tensors(const QwenTargetGeometry &g, uint64_t pleRowBytes, b
       result.push_back({&Qwen4Scratch::qsaSelectScratch, ops::BlockIndexer::selectScratchRowBytes(), 0, false});
   }
   // A streamed table's step stages up to every row id's row, each distinct
-  // one once, and each id's slot.
+  // one once, and each id's slot, one for all of a prefill command's chunks,
+  // which stage in turn: a chunk's stage runs once the work before it, the
+  // gather of the chunk before it included, completed (addPrefillStage).
   if (pleRowBytes) {
-    result.push_back({&Qwen4Scratch::pleSlots, bytesFor<uint32_t>(g.pleHeads()), 0, true});
-    result.push_back({&Qwen4Scratch::pleStaging, uint64_t{g.pleHeads()} * pleRowBytes, 0, true});
+    result.push_back({&Qwen4Scratch::pleSlots, bytesFor<uint32_t>(g.pleHeads()), 0, false});
+    result.push_back({&Qwen4Scratch::pleStaging, uint64_t{g.pleHeads()} * pleRowBytes, 0, false});
   }
   // A runtime LoRA adapter's shared-expert FFN beside the MoE passes
   // (QwenTargetGeometry::sharedExpertLora), of a target that is not looped.
@@ -302,17 +304,23 @@ std::vector<Qwen4Blocks> Qwen4Steps::preparePrefill(uint32_t index, const QwenTa
   return blocks;
 }
 
-void Qwen4Steps::addPrefillStage(metal::CommandGraph &graph, const Qwen4Scratch &scratch, uint32_t count) const {
+void Qwen4Steps::addPrefillStage(metal::CommandGraph &graph, const Qwen4Scratch &scratch, uint32_t count,
+                                 std::vector<uint32_t> ahead) const {
   if (!weights_.streamedTable) return;
   // A chunk's rows at once, so that its lanes share their rows. The step is
-  // as long as its reads, so the GPU idles through it.
+  // as long as its reads, so the GPU idles through it. The read-ahead starts
+  // once the work after the step went, of ids the step holds: it may run
+  // after its command was given up (metal::EventStep).
   graph.host([store = weights_.streamedTable, rowBytes = pleRowBytes_, scratch,
               count] { stage(*store, rowBytes, scratch, count, true); },
-             {}, metal::HostStepGpu::Idle, {}, {}, {scratch.pleSlots, scratch.pleStaging});
+             {}, metal::HostStepGpu::Idle,
+             [store = weights_.streamedTable, ahead = std::move(ahead)] { store->prefetch(ahead); }, {},
+             {scratch.pleSlots, scratch.pleStaging});
 }
 
-void Qwen4Steps::readAhead(std::span<const QwenTargetPrefillChunk> chunks) {
-  if (!weights_.streamedTable) return;
+std::vector<uint32_t> Qwen4Steps::readAhead(std::span<const QwenTargetPrefillChunk> chunks) const {
+  std::vector<uint32_t> ahead;
+  if (!weights_.streamedTable) return ahead;
   // Each lane's last sequence of the command, which ends its rows there.
   std::array<const QwenTargetPrefillSequence *, kLanes> last{};
   for (const QwenTargetPrefillChunk &chunk : chunks)
@@ -321,7 +329,6 @@ void Qwen4Steps::readAhead(std::span<const QwenTargetPrefillChunk> chunks) {
       last[sequence.lane] = &sequence;
     }
   const uint32_t heads = geometry_.pleHeads();
-  ahead_.clear();
   // The next command's rows: a command's chunks of rows at most.
   uint64_t budget = uint64_t{prefillChunks_} * kChunkRows;
   for (const QwenTargetPrefillSequence *sequence : last) {
@@ -330,13 +337,13 @@ void Qwen4Steps::readAhead(std::span<const QwenTargetPrefillChunk> chunks) {
     const uint64_t from = sequence->chunk.committed_tokens + sequence->rows;
     const uint64_t end = std::min<uint64_t>(prompt.size(), from + budget);
     if (from >= end) continue;
-    const size_t base = ahead_.size();
-    ahead_.resize(base + (end - from) * heads);
-    qwen4PleRows(weights_, from, prompt.subspan(from, end - from), prompt, ahead_.data() + base);
+    const size_t base = ahead.size();
+    ahead.resize(base + (end - from) * heads);
+    qwen4PleRows(weights_, from, prompt.subspan(from, end - from), prompt, ahead.data() + base);
     budget -= end - from;
     if (!budget) break;
   }
-  if (!ahead_.empty()) weights_.streamedTable->prefetch(ahead_);
+  return ahead;
 }
 
 Qwen4Scratch Qwen4Steps::verifyScratch(uint32_t rows) const {
@@ -485,12 +492,11 @@ void qwen4PleRows(const Qwen4ExpWeights &weights, uint64_t position, std::span<c
   }
 }
 
-// The command that reads the staged rows waits for the stage: a prefill's is
-// submitted after it returns, a verify's continues past its host step. No
-// other command reading the scratch is in flight: the engine runs one command
-// at a time. A row that cannot be read throws, before a prefill's command is
-// submitted or as its host step's failure, which stops the engine. A
-// prefill's stage takes the rows its command's read-ahead brought in.
+// The command that reads the staged rows continues past the stage's host
+// step. No other command reading the scratch is in flight: the engine runs
+// one command at a time. A row that cannot be read throws, the host step's
+// failure, which stops the engine. A prefill's stage takes the rows the
+// prefill command before it read ahead.
 void Qwen4Steps::stage(SparseRowStore &store, uint64_t rowBytes, const Qwen4Scratch &scratch, uint32_t count,
                        bool prefill) {
   if (scratch.pleIndices.sizeBytes() < bytesFor<uint32_t>(count) ||

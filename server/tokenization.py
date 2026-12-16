@@ -275,17 +275,16 @@ class PromptTokenizer:
             tokens.extend(following.ids)
         return tokens
 
-    def encode(self, text, salt=0) -> list[int] | array:
-        """The tokens of the rendered prompt `text` (tokens), reusing a
-        cached prompt of its request's cache salt `salt`, zero for none.
-        The caller owns the result. Keep a reusable prompt in 4-byte words
-        through submission, including the suffix beyond its last marker."""
+    def encode(self, text, salt=0):
+        """The tokens of the rendered prompt `text` (tokens) as uint32 words,
+        the form its request carries them in, reusing a cached prompt of its
+        request's cache salt `salt`, zero for none. The caller owns them."""
         boundary = text.rfind(self.marker)
         if not self.enabled or boundary < 0:
-            return self.tokens(text)
+            return array("I", self.tokens(text))
         boundary += len(self.marker)
         if boundary < self.MIN_PREFIX_CHARS:
-            return self.tokens(text)
+            return array("I", self.tokens(text))
         prefix = text[:boundary]
         with self.lock:
             # An extension, an agent's ordinary request, reuses the longest
@@ -347,7 +346,7 @@ class PromptTokenizer:
                 try:
                     index = suffix.index(self.marker_id, index + 1)
                 except ValueError:
-                    return self.tokens(text)
+                    return array("I", self.tokens(text))
                 char_ends.append(end)
                 token_ends.append(len(tokens) + index + 1)
             tokens.extend(suffix)

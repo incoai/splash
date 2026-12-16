@@ -181,7 +181,7 @@ class PromptTokenizationTests(unittest.TestCase):
                 admit=lambda tokens: None,
                 checkpoint=lambda: None,
             )
-        self.assertEqual(
+        self.assertSequenceEqual(
             ids, self.tokenizer(prompt, add_special_tokens=False)["input_ids"]
         )
         self.assertEqual(

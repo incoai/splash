@@ -6,8 +6,17 @@
 #include <stdexcept>
 
 namespace splash::model {
+namespace {
 
-LookupIndex::LookupIndex() : nodes_(1), table_(256) {}
+// The table's first size in slots, 2 KB a request. A 128K-token prompt of
+// this repository's sources doubles it 9 times, in about 14% of the time
+// its append took on an M5 Pro; the 5 doublings from 4096 slots took as
+// long.
+constexpr size_t kInitialSlots = 256;
+
+} // namespace
+
+LookupIndex::LookupIndex() : nodes_(1), table_(kInitialSlots) {}
 
 // The root consumes the minimum match in one step. Verify every token
 // of the key at the child's latest end, including on a hash collision.
@@ -95,8 +104,6 @@ void LookupIndex::extend(uint32_t pos) {
 }
 
 void LookupIndex::append(std::span<const uint32_t> tokens) {
-  if (tokens.size() > kLeaf - tokens_.size())
-    throw std::length_error("lookup token capacity");
   const auto begin = static_cast<uint32_t>(tokens_.size());
   tokens_.insert(tokens_.end(), tokens.begin(), tokens.end());
   for (uint32_t pos = std::max(begin, kMinimumMatch - 1); pos < tokens_.size(); ++pos)

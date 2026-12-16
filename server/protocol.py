@@ -336,7 +336,10 @@ class RequestFrame:
     absolute_deadline_unix_micros: int
     remaining_deadline_micros: int
     logical_max_output_tokens: int
-    prompt_tokens: tuple[int, ...] | memoryview
+    # Its uint32 words ("I"), the form the server keeps a prompt in from its
+    # tokenization on, which the frame copies as they are: a prompt runs to a
+    # million tokens.
+    prompt_tokens: array.array
     sampling: SamplingParameters
     seed: int
     constraint: ConstraintMode
@@ -799,27 +802,10 @@ def _bytes(value: object, label: str) -> bytes:
     return value
 
 
-def freeze_prompt(tokens: list[int] | array.array) -> tuple[int, ...] | memoryview:
-    """Snapshot a job's prompt for fingerprinting and retries without unpacking
-    a cached prompt into one Python integer per token. The view counts 4-byte
-    words and owns immutable bytes, so later job edits cannot change a retry."""
-    if type(tokens) is array.array and tokens.typecode == "I":
-        return memoryview(tokens.tobytes()).cast("I")
-    return tuple(tokens)
-
-
 def _words(values: object, label: str) -> array.array:
     """A tuple of uint32 words as an array, laid out as the frame carries them."""
     if type(values) is not tuple:
         raise ValueError(f"{label} must be a tuple of uint32 values")
-    # Prompts run to a million words, so accept the common valid case in C:
-    # the array refuses an int outside uint32. Anything else falls through to
-    # the per-word check for its exact error.
-    if set(map(type, values)) == {int}:
-        try:
-            return array.array("I", values)
-        except OverflowError:
-            pass
     return array.array("I", (_u32(value, f"{label} element") for value in values))
 
 
@@ -934,8 +920,8 @@ def _image_spans_check(request: RequestFrame, prompt_tokens: int) -> None:
 
 def _validated_request(
     request: RequestFrame,
-) -> tuple[array.array | memoryview, array.array, tuple, array.array, array.array]:
-    """The request's prompt and score words as uint32 buffers, its float32
+) -> tuple[array.array, array.array, tuple, array.array, array.array]:
+    """The request's prompt and score words as uint32 arrays, its float32
     sampling block and its thinking end and start words, checked once; raises a
     ProtocolError with the first rule the request breaks."""
     try:
@@ -967,14 +953,8 @@ def _validated_request(
     try:
         output_tokens = _u32(request.logical_max_output_tokens, "logical max output")
         prompt = request.prompt_tokens
-        if not (
-            isinstance(prompt, memoryview)
-            and type(prompt.obj) is bytes
-            and prompt.format == "I"
-            and prompt.ndim == 1
-            and prompt.c_contiguous
-        ):
-            prompt = _words(prompt, "prompt tokens")
+        if type(prompt) is not array.array or prompt.typecode != "I":
+            raise ValueError("prompt tokens must be an array of uint32 values")
         scores = _words(request.score_tokens, "score tokens")
         if scores:
             if output_tokens:
@@ -1318,9 +1298,7 @@ def request_fingerprint(request: RequestFrame) -> bytes:
         value = getattr(request, field.name)
         if field.name in _TOKEN_FIELDS:
             digest.update(f"{field.name}:{len(value)}:".encode())
-            digest.update(
-                value if isinstance(value, memoryview) else array.array("I", value)
-            )
+            digest.update(array.array("I", value))
         else:
             digest.update(f"{field.name}:{value!r};".encode())
     return digest.digest()

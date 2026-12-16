@@ -4,6 +4,7 @@ module in dialects/."""
 
 import argparse
 import errno
+import ipaddress
 import json
 import math
 import os
@@ -1521,11 +1522,12 @@ def main():
                 "page open in a browser that reaches this server use it",
                 error=True,
             )
+        # The address --host resolves to, as the bind resolved it, decides: a
+        # name such as localhost that resolves to loopback listens there alone.
         if (
             args.api_key is None
             and unix_socket.path(args.host) is None
-            and args.host.lower().strip("[]") not in ("127.0.0.1", "localhost", "::1")
-            and not args.host.lower().startswith("127.")
+            and not ipaddress.ip_address(socket.gethostbyname(args.host)).is_loopback
         ):
             print_status(
                 f"Warning · --host {args.host} without --api-key lets any device "

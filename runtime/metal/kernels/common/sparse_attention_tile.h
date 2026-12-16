@@ -164,12 +164,12 @@ inline void splash_sparse_gather(
 
 // One softmax lane of a step: eight consecutive tokens (two blocks) of one
 // fused row, whose key-scaled scores become value-scaled bf16 probabilities
-// as in splash_attention_page_softmax. A token counts when the row's
-// bit of its block's entry (its row of the part) is set and it is not past the row's causal end,
-// nor, for a tree's row (SplashAttentionTree), a row of its block off its
-// path or, through a list, one its row mask (`attended`, the indexer's of
-// the tile's rows) leaves out; rows past the tile's active ones mirror the
-// last active row.
+// as in splash_attention_page_softmax. A token counts when the row's bit of
+// its block's entry (its row of the part) is set and it is not past the row's
+// causal end, nor, for a tree's row (SplashAttentionTree), a row of its block
+// off its path or, through a list, one its row mask (`attended`, the
+// indexer's of the part's rows) leaves out; rows past the part's active ones
+// mirror the last active row.
 template <uint QueryHeadsPerKVHead, uint Tokens, uint HeadDim, bool Quantized>
 inline void splash_sparse_softmax_lane(
     threadgroup const float *scores, threadgroup bfloat *probabilities,
@@ -250,15 +250,14 @@ inline void splash_sparse_softmax_lane(
   }
 }
 
-// One part of a tile over its split's run of the tile's block list (`list`,
+// One part of a tile over its split's run of the part's block list (`list`,
 // `count` entries), or with a null list over its history's blocks, writing
 // its rows of the split's partials and statistics as the page loop does: the
 // part's RowsPerTile rows, first_row of the tile's SPLASH_ATTENTION_TILE_ROWS
-// on, its list's rows, at first_position on, a tree's
-// (`tree`) each masked to its path's rows of its block and,
-// through a list, to those of them its row mask holds (`attended`, a word
-// per row of the tile, null without a list); queries are its fused rows
-// [row][query head][dimension] of one KV head.
+// on, its list's rows, at first_position on, a tree's (`tree`) each masked to
+// its path's rows of its block and, through a list, to those of them its row
+// mask holds (`attended`, a word per row of the part, null without a list);
+// queries are its fused rows [row][query head][dimension] of one KV head.
 // A Located tile reads an entry's block where the list's `locations`
 // (metal/abi/PagedAttention.h) name, a place in a page of location_pages,
 // unless the location is SPLASH_ATTENTION_PAGED, and keeps each step block's
@@ -286,10 +285,11 @@ inline void splash_sparse_attention_tile(
   constexpr ushort D = HeadDim;
   constexpr bool Quantized = SplashKvFormat<CacheElement>::TokenScales;
   using Staged = typename SplashKvFormat<CacheElement>::Staged;
-  // A slot holds the whole tile's fused rows, an entry a bit per tile row.
+  // A slot holds the whole tile's fused rows, an entry a bit per row of the
+  // part.
   constexpr uint SlotM = SPLASH_ATTENTION_TILE_ROWS * QueryHeadsPerKVHead;
-  constexpr uint AllRows = (1u << SPLASH_ATTENTION_TILE_ROWS) - 1u;
-  static_assert(SPLASH_ATTENTION_TILE_ROWS <= SPLASH_ATTENTION_BLOCK_ROW_BITS, "an entry has a bit per row");
+  constexpr uint AllRows = (1u << RowsPerTile) - 1u;
+  static_assert(RowsPerTile <= SPLASH_ATTENTION_BLOCK_ROW_BITS, "an entry has a bit per row");
   const uint per_split = splash_sparse_split_entries(count, splits);
   const uint begin = split * per_split;
   if (begin >= count)

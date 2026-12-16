@@ -42,11 +42,12 @@
 // experts' rows that a file stores as they are is read straight from it
 // (F_NOCACHE without the buffer cache): its bytes widened to whole pages, into
 // places that start on a page, and the repack starts from the rows' offset
-// in the first page. An MLX affine, mxfp4 or mxfp8 tensor's experts are read
-// so too, as three such runs, its codes', scales' and biases' planes as the
-// checkpoint stores them (storedPlanes), which the repack interleaves; rows a
-// loader builds (an NVFP4 or FP8 tensor's, or permuted ones) are built into
-// the places instead.
+// in the first page. An MLX affine tensor's experts of bf16 scales and
+// biases, or an mxfp4 or mxfp8 tensor's, are read so too, as three such runs,
+// its codes', scales' and biases' planes as the checkpoint stores them
+// (storedPlanes), which the repack interleaves; rows a loader builds (an
+// NVFP4 or FP8 tensor's, an affine tensor's of F16 scales and biases, which
+// load rounded to bf16, or permuted ones) are built into the places instead.
 //
 // Once a round has staged its experts, the next experts are read ahead while
 // the GPU runs, into the places the round left free, an expert at a time in

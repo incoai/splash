@@ -841,7 +841,7 @@ class ChatTemplateFrontendTests(unittest.TestCase):
                         {**body, "add_generation_prompt": False},
                         deadline=fixtures.FOREVER,
                     )
-                    self.assertEqual(
+                    self.assertSequenceEqual(
                         job.prompt_tokens[:-expected],
                         app.tokenizer(history, add_special_tokens=False)["input_ids"],
                     )
@@ -863,7 +863,7 @@ class ChatTemplateFrontendTests(unittest.TestCase):
             {**body, "add_generation_prompt": False}, deadline=fixtures.FOREVER
         )
         self.assertGreater(job.generation_prompt_tokens, 0)
-        self.assertEqual(
+        self.assertSequenceEqual(
             job.prompt_tokens[: -job.generation_prompt_tokens],
             app.tokenizer(history, add_special_tokens=False)["input_ids"],
         )
@@ -1175,12 +1175,12 @@ class ChatTemplateFrontendTests(unittest.TestCase):
                     # The template follows the reply's <|im_end|> with a line
                     # break the model did not write.
                     rendered = tokens(body(previous), reply=True)
-                    self.assertEqual(rendered[: len(cached)], cached)
+                    self.assertSequenceEqual(rendered[: len(cached)], cached)
                 for label, events in added.items():
                     with self.subTest(name=name, api=api, added=label):
                         following = tokens(body(previous + events))
                         self.assertGreater(len(following), len(cached))
-                        self.assertEqual(following[: len(cached)], cached)
+                        self.assertSequenceEqual(following[: len(cached)], cached)
 
     def test_generation_prompts_need_no_turn_marker(self):
         """Whatever a chat format's markers, the generation prompt is what its
@@ -1623,6 +1623,64 @@ class ChatTemplateFrontendTests(unittest.TestCase):
             prompt,
         )
 
+    def test_codex_shaped_responses_declare_a_changed_tool_once(self):
+        """Codex declares what changed in its catalog in a later
+        additional_tools item after a developer message, and names a removed
+        tool in another. Qwen4's template declares later tools with the
+        top-level ones: each once, by its last definition, the removed one
+        too, while the messages render in place."""
+        harness = self.harness(source("qwen4_gguf"), fixtures.FakeRuntime())
+        self.assertEqual(harness.app.chat_templates.select(None).later_tools, TOP_LEVEL)
+
+        def declared(*tools):
+            namespace = {"type": "namespace", "name": "functions", "tools": [*tools]}
+            return {
+                "type": "additional_tools",
+                "role": "developer",
+                "tools": [namespace],
+            }
+
+        def tool(name, description):
+            return {
+                "type": "function",
+                "name": name,
+                "description": description,
+                "parameters": {"type": "object"},
+            }
+
+        body = {
+            "input": [
+                declared(
+                    tool("exec_command", "Runs a command."),
+                    tool("view_image", "Shows an image."),
+                ),
+                {"type": "message", "role": "user", "content": "Start"},
+                {"type": "message", "role": "developer", "content": "Tools changed."},
+                declared(tool("exec_command", "Runs a command in a directory.")),
+                {"type": "message", "role": "developer", "content": "view_image left."},
+                {"type": "message", "role": "user", "content": "Continue"},
+            ],
+        }
+        chat, names = responses_dialect.to_chat_body(body, body["input"])
+        prompt = harness.app._render_prompt(
+            harness.app._prepare_prompt(
+                chat, names, deadline=fixtures.FOREVER, without_slot=nullcontext
+            ),
+            float("inf"),
+            0,
+            check_context=False,
+        ).text
+        self.assertEqual(prompt.count('"name": "functions__exec_command"'), 1)
+        self.assertIn("Runs a command in a directory.", prompt)
+        self.assertNotIn("Runs a command.", prompt)
+        self.assertIn('"name": "functions__view_image"', prompt)
+        self.assertLess(prompt.index("</tools>"), prompt.index("Start"))
+        self.assertLess(prompt.index("Start"), prompt.index("Tools changed."))
+        self.assertLess(
+            prompt.index("Tools changed."), prompt.index("view_image left.")
+        )
+        self.assertLess(prompt.index("view_image left."), prompt.index("Continue"))
+
     def test_unsupported_template_rejects_later_system_messages(self):
         text = source("qwen36").replace(
             "{{- raise_exception('System message must be at the beginning.') }}",
@@ -1984,6 +2042,82 @@ class LeadingSystemMergeTests(unittest.TestCase):
                     app.prepare(sent, deadline=fixtures.FOREVER).head_tokens,
                     app.prepare(top_level, deadline=fixtures.FOREVER).head_tokens,
                 )
+
+    def test_a_tool_declared_again_renders_its_last_definition(self):
+        """A later system message that declares a tool again, as a client
+        whose tool changed does, declares the new definition where it occurs
+        where the template declares tools in place, after the turns before
+        it, whose tokens stay the prompt's start. Elsewhere, and from a
+        leading system message, the new definition is declared with the
+        top-level tools, in the place of the first."""
+
+        def tool(name, parameters):
+            return {
+                "type": "function",
+                "function": {"name": name, "parameters": parameters},
+            }
+
+        read, weather = tool("read", {}), tool("weather", {"type": "object"})
+        changed = tool(
+            "read", {"type": "object", "properties": {"path": {"type": "string"}}}
+        )
+        first = [
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Hello"},
+        ]
+        declared = {"role": "system", "tools": [changed]}
+        ask = {"role": "user", "content": "Read it"}
+        for name, later_tools in (("qwen36", TOP_LEVEL), ("flint", IN_PLACE)):
+            app = chat_frontend(source(name))
+
+            def render(messages, tools, **options):
+                return app.apply_template(
+                    {"messages": messages, "tools": tools, **options},
+                    deadline=fixtures.FOREVER,
+                )
+
+            body = {"messages": [*first, declared, ask], "tools": [read, weather]}
+            with self.subTest(name=name):
+                self.assertEqual(
+                    app.chat_templates.select([read]).later_tools, later_tools
+                )
+                prompt = app.apply_template(body, deadline=fixtures.FOREVER)
+                job = app.prepare(body, deadline=fixtures.FOREVER)
+                self.assertEqual(
+                    job.tool_policy.schemas,
+                    {
+                        "read": changed["function"]["parameters"],
+                        "weather": weather["function"]["parameters"],
+                    },
+                )
+                top_level = render([*first, ask], [changed, weather])
+                self.assertEqual(
+                    render([declared, *first, ask], [read, weather]), top_level
+                )
+                if later_tools == TOP_LEVEL:
+                    self.assertEqual(prompt, top_level)
+                    continue
+                bare = render([ask], None, add_generation_prompt=False)
+                headed = render([ask], [changed], add_generation_prompt=False)
+                # Declared again from a leading system message too, read is
+                # declared once, its new definition in the place of its
+                # first, and the later declaration where it occurs.
+                for messages, head in (
+                    ([*first, declared, ask], [read, weather]),
+                    ([declared, *first, declared, ask], [changed, weather]),
+                ):
+                    history = render(first, head, add_generation_prompt=False)
+                    plain = render([*first, ask], head)
+                    self.assertEqual(
+                        render(messages, [read, weather]),
+                        history + headed[: -len(bare)] + plain[len(history) :],
+                    )
+                earlier = app.prepare(
+                    {"messages": first, "tools": [read, weather]},
+                    deadline=fixtures.FOREVER,
+                )
+                cached = earlier.prompt_tokens[: -earlier.generation_prompt_tokens]
+                self.assertEqual(job.prompt_tokens[: len(cached)], cached)
 
     def test_every_api_shape_leads_with_one_system_message(self):
         responses = responses_dialect.to_chat_body(

@@ -168,7 +168,9 @@ class NativeResult:
 @dataclass
 class Job:
     request_id: int
-    prompt_tokens: list | array
+    # Its uint32 words (protocol.RequestFrame.prompt_tokens), unchanged once
+    # it is prepared: its request frames hold them too.
+    prompt_tokens: array
     max_new_tokens: int
     seed: int
     sampling: wire.SamplingParameters
@@ -1269,7 +1271,7 @@ class NativeBackend:
             absolute_deadline_unix_micros=0,
             remaining_deadline_micros=0,
             logical_max_output_tokens=job.max_new_tokens,
-            prompt_tokens=wire.freeze_prompt(job.prompt_tokens),
+            prompt_tokens=job.prompt_tokens,
             sampling=job.sampling,
             seed=job.seed,
             constraint=constraint,

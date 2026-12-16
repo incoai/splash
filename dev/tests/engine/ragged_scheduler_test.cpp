@@ -35,11 +35,16 @@ using test::require;
 
 constexpr uint32_t kChunk = model::ExecutionLimits::prefillTokenBudget;
 constexpr uint32_t kPageTokens = SPLASH_TARGET_KV_BLOCK_TOKENS;
+// A command cuts a prompt after whole attention tiles of its rows, or at its
+// end (Scheduler.cpp's kTileRows).
+constexpr uint32_t kTileRows = SPLASH_ATTENTION_TILE_ROWS;
 // The prefill commands in a row that may serve later arrivals of a request's
 // priority and not it before it is overdue (Scheduler.cpp): a full batch's
 // other lanes, of a runtime of the default's lanes.
 constexpr uint32_t kOvertakes = model::ExecutionLimits::defaultLanes - 1;
 constexpr double kGap = 500.0;
+
+uint32_t wholeTiles(uint32_t rows) { return (rows + kTileRows - 1) / kTileRows * kTileRows; }
 
 model::CommandLimits limits(uint32_t commandRows = kChunk, uint32_t passes = 1, uint32_t indexPageLanes = 1,
                             uint64_t attentionPairs = std::numeric_limits<uint64_t>::max(),
@@ -823,8 +828,8 @@ void testContendedCutsApproachGFromTheFloor() {
     commandLimits.minimumUnitRows = least;
     Sim sim(*profile, commandLimits);
     const uint32_t floor = std::max(512u, least);
-    // A contended cut ends on an attention tile's rows (Scheduler's kTileRows).
-    const uint32_t tileFloor = (floor + 7) / 8 * 8;
+    // A contended cut ends on an attention tile's rows.
+    const uint32_t tileFloor = wholeTiles(floor);
     const std::string of = std::string(profile->name) + " of least rows " + std::to_string(least) + ": ";
     sim.decoder(1);
     sim.lane(2, 0, 40'000);
@@ -1103,8 +1108,8 @@ void testUntimedUnitsSizeNothing() {
 }
 
 // One lane of a command may run past a chunk (model::CommandLimits::
-// lanesPastChunk), and a command holds at most the model's command rows,
-// whatever its lanes' depths and lengths.
+// lanesPastChunk), and a command holds at most the model's command rows of
+// its chunks (model::ChunkFill), whatever its lanes' depths and lengths.
 void testACommandHoldsOneLanePastAChunk() {
   for (const uint32_t depth : {0u, 70'000u, 150'000u, 300'000u})
     for (const uint32_t remaining : {300u, 3000u, 9000u, 20'000u})
@@ -1116,13 +1121,12 @@ void testACommandHoldsOneLanePastAChunk() {
           sim.lane(3, peer, remaining + 2000);
           sim.lane(4, 0, remaining + 3000);
           const BatchPlan plan = sim.plan();
-          uint32_t past = 0, rows = 0;
-          for (const BatchItem &item : plan.items) {
-            past += rows / kChunk != (rows + item.tokenCount - 1) / kChunk;
-            rows += item.tokenCount;
-          }
-          require(past <= 1 && rows <= 8192, "a command held " + std::to_string(past) +
-                                                 " lanes past a chunk or " + std::to_string(rows) + " rows");
+          model::ChunkFill fill;
+          for (const BatchItem &item : plan.items)
+            fill.add(item.tokenCount);
+          require(fill.lanesPastChunk <= 1 && fill.rows <= 8192,
+                  "a command held " + std::to_string(fill.lanesPastChunk) + " lanes past a chunk or " +
+                      std::to_string(fill.rows) + " rows of its chunks");
         }
 }
 
@@ -1370,9 +1374,33 @@ void testCutsEndOnAnAttentionTile() {
   while (sim.scheduler.phase(2) == Phase::Prefill) {
     const BatchPlan next = sim.plan();
     for (const BatchItem &item : next.items)
-      require(item.requestId != 2 || item.promptOffset % 8 == 0,
+      require(item.requestId != 2 || item.promptOffset % kTileRows == 0,
               "a command started the lane at " + std::to_string(item.promptOffset));
     sim.run(next);
+  }
+}
+
+// A chunk ends after the whole tiles of a lane's rows that run past it, as a
+// command's end cuts a prompt (model::chunkPartRows), and the rows it leaves
+// empty count against the command's: behind a turn's last 300 rows a long
+// lane's 2000 sparing rows join, 1744 of them in the first chunk, whose last
+// 4 rows stay empty; behind a prompt of 25 rows a peer's 8167 that finish it
+// would hold the command's 8192 rows but for the first chunk's 7 empty ones,
+// and wait, where behind 24 rows 8168 join.
+void testAChunkEndsAfterALanesWholeTiles() {
+  Sim sim(test::kM6FlashNextQ2, limits(8192, 48));
+  sim.lane(1, 8192, 300);
+  sim.lane(2, 0, 8192 + 2000);
+  require(sim.plan().items == std::vector<BatchItem>{{1, 300, 8192}, {2, 2000, 0}},
+          "a long lane's sparing rows past the chunk did not join a turn");
+  for (const uint32_t first : {25u, 24u}) {
+    Sim peers(test::kM6FlashNextQ2, limits(8192, 48));
+    peers.lane(1, 0, first);
+    peers.lane(2, 0, 8192 - first);
+    const BatchPlan plan = peers.plan();
+    require(plan.width() == (first % kTileRows ? 1u : 2u),
+            "behind a prompt of " + std::to_string(first) + " rows a peer of the command's rest planned " +
+                std::to_string(plan.width()) + " lanes");
   }
 }
 
@@ -1387,7 +1415,7 @@ void testALongLaneSparesACommandWithTheRowsPastItsWholeCommands() {
     sim.lane(1, 8192, 300);
     sim.lane(2, 0, remaining);
     const BatchPlan plan = sim.plan();
-    require(plan.width() == 2 && plan.items[0].requestId == 1 && plan.items[1].tokenCount == (sparing + 7) / 8 * 8,
+    require(plan.width() == 2 && plan.items[0].requestId == 1 && plan.items[1].tokenCount == wholeTiles(sparing),
             "a lane of " + std::to_string(remaining) + " rows did not join a turn with its " +
                 std::to_string(sparing) + " sparing rows: " + std::to_string(plan.width()) + " lanes, " +
                 std::to_string(plan.items.back().tokenCount) + " rows last");
@@ -1411,10 +1439,11 @@ void testATurnDoesNotWaitForAPartialGroup() {
   require(sim.plan().items.front() == BatchItem{1, 8192, 0}, "the older group did not lead once overdue");
 }
 
-// Keep the shared weight reads where both prompts finish or a capture
-// boundary leaves the leader short of its first token anyway.
+// Keep the shared weight reads where both prompts finish, the first on a tile
+// or off one, or a capture boundary leaves the leader short of its first
+// token anyway.
 void testFinishingPeersAndACutStillShareAGroup() {
-  for (auto [first, second] : {std::pair{24u, 7000u}, std::pair{kChunk, kChunk + 1}}) {
+  for (auto [first, second] : {std::pair{24u, 7000u}, std::pair{25u, 7000u}, std::pair{kChunk, kChunk + 1}}) {
     Sim sim(test::kM6FlashNextQ2, limits(8192, 48));
     sim.lane(1, 0, first);
     sim.lane(2, 0, second);
@@ -2198,6 +2227,7 @@ constexpr test::TestCase kTests[] = {
     {"testALongLaneSparesACommandWithTheRowsPastItsWholeCommands",
      testALongLaneSparesACommandWithTheRowsPastItsWholeCommands},
     {"testCutsEndOnAnAttentionTile", testCutsEndOnAnAttentionTile},
+    {"testAChunkEndsAfterALanesWholeTiles", testAChunkEndsAfterALanesWholeTiles},
     {"testATurnDoesNotWaitForAPartialGroup", testATurnDoesNotWaitForAPartialGroup},
     {"testFinishingPeersAndACutStillShareAGroup", testFinishingPeersAndACutStillShareAGroup},
     {"testAStreamingLaneSharesACommand", testAStreamingLaneSharesACommand},

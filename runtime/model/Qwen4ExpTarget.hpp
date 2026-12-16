@@ -70,8 +70,9 @@ private:
 
   // A step's family state: the shared one, its scratch, the QSA blocks each
   // prompt sequence's rows complete or each decode lane's rows may complete,
-  // and where each attention layer's QSA index sits in the extents the index
-  // tables reach.
+  // where each attention layer's QSA index sits in the extents the index
+  // tables reach, and a prefill command's last step's PLE rows its stage
+  // reads ahead (Qwen4Steps::readAhead).
   struct PrefillStep : QwenTarget::PrefillStep {
     Qwen4Scratch scratch{};
     std::vector<Qwen4Blocks> blocks{};
@@ -80,6 +81,7 @@ private:
     bool singleStep = false;
     uint32_t rangeFirst = 0;
     uint32_t rangeEnd = 0;
+    std::vector<uint32_t> readAhead{};
   };
   // The family's prefill layers. The streams start as the embedding's rows;
   // every MoE adds its rows to zeros into the branch the next mix adds to the

@@ -144,6 +144,29 @@ void requireMxfp8Scales(std::span<const uint8_t> scales, const std::string &name
   if (largest > kMaxMxfp8Exponent) throw GgufError("non-finite MXFP8 coefficient of " + name);
 }
 
+// The float the bits of a BF16 or, with float16, an F16 value hold.
+float widenFloat16(uint16_t bits, bool float16) {
+  return float16 ? static_cast<float>(std::bit_cast<__fp16>(bits)) : widenBfloat16(bits);
+}
+
+// An MLX affine tensor's F16 scales or biases, which MLX writes where it
+// quantized F16 weights, rounded in place to the nearest bf16s (ties to
+// even), the type its native blocks hold: the values of the checkpoint with
+// them cast to BF16. F16's range lies within bf16's, so each moves by less
+// than 2^-8 of itself. A bias, its group's edge weight (quantizeGroup), is
+// exact where the F16 weights were cast from BF16 ones; a scale, that weight
+// over an integer of at least 2^(bits - 1), where the integer is a power of
+// two, mostly 2^(bits - 1) itself, and otherwise where the quotient happens
+// to be a bf16.
+void roundToBfloat16(std::span<uint8_t> values) {
+  for (uint64_t at = 0; at < values.size(); at += 2) {
+    uint16_t bits;
+    std::memcpy(&bits, values.data() + at, 2);
+    bits = roundBfloat16(widenFloat16(bits, true));
+    std::memcpy(values.data() + at, &bits, 2);
+  }
+}
+
 // Native bytes [column, column + span) of `count` source rows of a quantized
 // safetensors tensor from source row `start` on, back to back, read from its
 // tensors: per native block an affine tensor's scale, bias and codes; an
@@ -153,12 +176,13 @@ void requireMxfp8Scales(std::span<const uint8_t> scales, const std::string &name
 // (NVFP4_64's 4), its row's tensor scale and its codes as stored; an fp8
 // tensor's tensor scale of the block (its row's, or with scale.blocks the
 // block's own) and its E4M3 values; an mxfp8 tensor's exponent and its E4M3
-// values (metal/abi/QuantFormat.h). Each read as `read` reads.
+// values (metal/abi/QuantFormat.h). An affine tensor's F16 scales and biases
+// are rounded to bf16 (roundToBfloat16). Each read as `read` reads.
 void readSafetensorsRows(const gguf::TensorRows &rows, uint64_t start, uint64_t count, uint64_t column, uint64_t span,
                  uint8_t *to, SourceRead read) {
   const QuantFormat &format = nativeFormat(rows);
   const uint32_t id = gguf_format_of(rows.type);
-  const bool affine = quant_affine_format(id);
+  const bool affine = quant_affine_format(id), float16 = affine && rows.safetensors.scales->dtype == "F16";
   const uint64_t block = format.block_bytes, groups = rows.rowBytes / block;
   const auto [codes, scaleBytes] = storedBlock(id, format);
   if (column % block || span % block)
@@ -180,6 +204,10 @@ void readSafetensorsRows(const gguf::TensorRows &rows, uint64_t start, uint64_t 
     if (scaleBytes) rows.safetensors.scales->read(at * scaleBytes, scales, read);
     if (id == GGUF_FMT_MXFP8) requireMxfp8Scales(scales, rows.name);
     if (affine) rows.safetensors.biases->read(at * 2, biases, read);
+    if (float16) {
+      roundToBfloat16(scales);
+      roundToBfloat16(biases);
+    }
     for (uint64_t b = 0; b < perRead * spanBlocks; ++b) {
       uint8_t *out = to + row * span + b * block;
       const uint8_t *in = codeBytes.data() + b * codes;
@@ -274,11 +302,6 @@ void quantizeRows(const gguf::TensorRows &rows, uint64_t start, uint64_t count, 
 
 // The values of a block_q8_0.
 constexpr uint32_t kQ8_0BlockValues = kQuantFormats[GGUF_FMT_Q80].block_elements;
-
-// The float the bits of a BF16 or, with float16, an F16 value hold.
-float widenFloat16(uint16_t bits, bool float16) {
-  return float16 ? static_cast<float>(std::bit_cast<__fp16>(bits)) : widenBfloat16(bits);
-}
 
 // AWQ's order of a word's eight 4-bit codes: row 8 w + i of word w is at
 // bits 4 kAwqOrder[i] (AutoAWQ packs row order_map[j], order_map {0, 2, 4,
@@ -1047,7 +1070,8 @@ std::optional<std::array<PlaneRows, 3>> storedPlanes(const gguf::Repack &repack)
   const gguf::TensorRows &rows = repack.sources.front();
   const uint32_t id = gguf_format_of(rows.type);
   if (rowReader(rows) != RowReader::Safetensors ||
-      !(quant_affine_format(id) || id == GGUF_FMT_MXFP4 || id == GGUF_FMT_MXFP8) ||
+      !((quant_affine_format(id) && rows.safetensors.scales->dtype == "BF16") || id == GGUF_FMT_MXFP4 ||
+        id == GGUF_FMT_MXFP8) ||
       rows.order.from != UINT64_MAX ||
       rows.windows != 1 || rows.rows != repack.rows ||
       rows.rowBytes != ggufRowBytes(kQuantFormats[repack.format], repack.columns))

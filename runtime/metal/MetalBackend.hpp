@@ -355,9 +355,13 @@ struct MetalMemoryStats {
   // (MetalBackend::restartPeaks).
   uint64_t peakAllocatedBytes = 0;
 
-  // Most recently sampled Metal device-wide process counter. Allocation and
-  // command lifecycle boundaries refresh it; status reads never synchronize
-  // with an in-flight GPU command.
+  // Metal's count of the process's memory (device.currentAllocatedSize),
+  // which status reads without synchronizing with an in-flight GPU command:
+  // allocatedBytes as it is now, and the memory outside the backend's
+  // buffers as the last sample found it. Allocation and command lifecycle
+  // boundaries sample it, and refreshMemoryStats() reports the count it
+  // samples; a buffer freed by destruction, which samples nothing, leaves it
+  // at once.
   uint64_t deviceCurrentAllocatedBytes = 0;
   // Highest sampled device.currentAllocatedSize since then. Sampled after
   // allocations and pipeline creation, on host-side retirement and whenever
@@ -466,6 +470,12 @@ public:
   // contents undefined until written.
   void releaseMemory(const MetalBuffer &buffer);
   void restoreMemory(const MetalBuffer &buffer);
+  // Restores `buffers` in one admission of their bytes, all of them or none:
+  // a buffer the driver refuses leaves every one released and throws, and a
+  // refused admission throws MetalAllocationError with the cause, naming
+  // `what`.
+  void restoreMemory(std::span<const MetalBuffer> buffers, const AllocationAdmission &admit,
+                     std::string_view what);
   // Names the Addressed buffers whose GPU addresses the bytes of `table`, a
   // view of a Shared buffer, hold: each encoder that uses the table makes
   // them resident (useResources, for reading and writing) as the command is

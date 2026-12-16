@@ -134,7 +134,7 @@ struct RuntimeResourcesConfig {
   bool persistentCache = false;
   // The volume a directory lives on (volumeOf), which the automatic quota
   // reads for each place the tier may keep its files before it opens them,
-  // and the tier at each measure for the place they opened in (DiskSpace).
+  // and the tier at each reading for the place they opened in (DiskSpace).
   std::function<std::optional<DiskVolume>(const std::filesystem::path &directory)> diskVolume =
       volumeOf;
   // Patches per image, from --max-image-patches: the engine admits images up
@@ -408,7 +408,8 @@ private:
   PersistentCacheFiles persistentCache_;
   std::unique_ptr<metal::MetalBackend> backend_;
   // The engine's one pool of SSD readers: the model's streamed weights, the
-  // KV tier and the readers of spilled KV read on it.
+  // KV tier, the readers of spilled KV and the disk tier's readings of its
+  // volume (DiskSpace) read on it.
   std::shared_ptr<model::SsdReaders> readers_;
   model::LoadedModel model_;
   ops::ExecutionPlans operators_;

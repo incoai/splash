@@ -73,7 +73,10 @@ RECORD_KEYS = {
 # /v1/models reports it; null where its tokenizer does not load), by which
 # the app offers Thinking's choices; an assembly made before 1.7.4 does not.
 OPTIONAL_RECORD_KEYS = {"vision_unavailable", "quantizable_weights", "reasoning"}
-FILE_RECORD_KEYS = {"path", "bytes", "mtime_ns", "ctime_ns", "digest"}
+FILE_RECORD_KEYS = {"path", "bytes", "mtime_ns", "digest"}
+# An assembly an earlier release built also records each file's change time,
+# which its record is read without (_read).
+FORMER_FILE_KEYS = {"ctime_ns"}
 
 
 def build(models_root: Path, record, files) -> Path:
@@ -126,18 +129,20 @@ def _write_durably(path, data):
 
 
 def file_record(path: Path, recorded=None):
-    """What model.json records of a linked file: its path, size and times,
-    which verify compares on every start, and its content digest, which
-    verify(full=True) recomputes (_digest_of). recorded, the record an
+    """What model.json records of a linked file: its path, size and
+    modification time, which verify compares on every start, as the engine
+    does of a weight file it holds (WeightSource::checkUnchanged), and its
+    content digest, which verify(full=True) recomputes (_digest_of); not its
+    change time, which also moves when only its attributes change (an
+    extended attribute, a permission, another link). recorded, the record an
     earlier assembly keeps of the file, gives the digest without reading the
-    file while it keeps the path, size and times recorded, as verify trusts
-    them to."""
+    file while it keeps the path, size and modification time recorded, as
+    verify trusts them to."""
     stat = path.stat()
     record = {
         "path": str(path.absolute()),
         "bytes": stat.st_size,
         "mtime_ns": stat.st_mtime_ns,
-        "ctime_ns": stat.st_ctime_ns,
     }
     if recorded and all(recorded[key] == value for key, value in record.items()):
         return record | {"digest": recorded["digest"]}
@@ -168,10 +173,10 @@ def verify(assembly: Path, *, full=False):
     """The record of the assembly at assembly (an entry of .resolved, or a
     selection link to one) if it verifies: model.json has the shape build
     records, and each assembly path still links the file it records, with
-    the recorded size and times (with full, the recorded content). Needs no
-    Hub access."""
-    record = models.read_json(assembly / "model.json")
-    if not _well_formed(record):
+    the recorded size and modification time (with full, the recorded
+    content). Needs no Hub access."""
+    record = _read(assembly)
+    if record is None:
         raise models.ModelError("invalid resolved model record")
     verify_files(assembly, record["files"], full=full)
     return record
@@ -185,7 +190,7 @@ def verify_files(assembly, files, *, full=False, previous=None):
     for name, entry in files.items():
         path = assembly / name
         stat = path.stat()
-        current = entry | {"mtime_ns": stat.st_mtime_ns, "ctime_ns": stat.st_ctime_ns}
+        current = entry | {"mtime_ns": stat.st_mtime_ns}
         if (
             not path.is_symlink()
             or str(path.readlink()) != entry["path"]
@@ -198,6 +203,19 @@ def verify_files(assembly, files, *, full=False, previous=None):
                 raise models.ModelError("source content hash mismatch: " + name)
         verified[name] = current
     return verified
+
+
+def _read(assembly):
+    """The record in the assembly at assembly, each file's as this release
+    records it (FORMER_FILE_KEYS left out); None unless it has the shape
+    build writes."""
+    record = models.read_json(assembly / "model.json")
+    if not _well_formed(record):
+        return None
+    for entry in record["files"].values():
+        for key in FORMER_FILE_KEYS:
+            entry.pop(key, None)
+    return record
 
 
 def _well_formed(record):
@@ -236,11 +254,9 @@ def _well_formed(record):
         and all(
             models.is_safe_path(name)
             and isinstance(entry, dict)
-            and set(entry) == FILE_RECORD_KEYS
+            and set(entry) - FORMER_FILE_KEYS == FILE_RECORD_KEYS
             and isinstance(entry["path"], str)
-            and all(
-                type(entry[key]) is int for key in ("bytes", "mtime_ns", "ctime_ns")
-            )
+            and all(type(entry[key]) is int for key in ("bytes", "mtime_ns"))
             and (
                 models.is_hex_digest(entry["digest"], 40)
                 or models.is_hex_digest(entry["digest"], 64)
@@ -310,10 +326,9 @@ def recorded(link: Path):
     assembly still verifies; None without a record of the shape build
     writes."""
     try:
-        record = models.read_json(link / "model.json")
+        return _read(link)
     except models.ModelError:
         return None
-    return record if _well_formed(record) else None
 
 
 def matches_hub_model(record, model):

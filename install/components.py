@@ -34,7 +34,7 @@ def pinned_adapter(snapshot, folder):
 def _record(path, old=None):
     # Use the same timestamp fast path as installed models, without
     # recording an absolute path in a possibly shared Hub cache.
-    keys = {"digest", "bytes", "mtime_ns", "ctime_ns"}
+    keys = assembly.FILE_RECORD_KEYS - {"path"}
     previous = None
     if isinstance(old, dict) and old.keys() == keys:
         previous = dict(old, path=str(path.absolute()))

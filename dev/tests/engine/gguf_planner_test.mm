@@ -2879,6 +2879,9 @@ void checkPleTableFormats(const std::filesystem::path &directory) {
 // as their F32 1 + w, the convolution and time bias as the bf16 values they
 // equal, the router, gate and indexer as F32 rows and the token table as
 // stored.
+// With mlxPleTaps, the PLE convolution [channels, taps, 1], MLX's shape,
+// beside the GDN's [channels, 1, taps]: both plan as their bytes, each
+// channel's taps in order.
 void checkQwen4Transformers(const std::filesystem::path &directory, uint32_t tableWidth, bool float16 = false,
                             bool mlxPleTaps = false) {
   model::QwenTargetDimensions g = qwen4TransformersGeometry();
@@ -2919,13 +2922,14 @@ void checkQwen4Transformers(const std::filesystem::path &directory, uint32_t tab
   check(model::safetensors::normStorage(checkpoint, g) == model::safetensors::NormStorage::BelowMultipliers,
         "planner reads Qwen4's transformers norms as stored below their multipliers");
   for (const bool stream : {false, true}) {
-    const std::string mode = width + (stream ? " (table streamed)" : "") + (float16 ? " (F16)" : "");
+    const std::string mode = width + (stream ? " (table streamed)" : "") + (float16 ? " (F16)" : "") +
+                             (mlxPleTaps ? " (MLX PLE taps)" : "");
     std::vector<model::gguf::Image> images;
     try {
       images = model::safetensors::planImages(checkpoint, g, model::safetensors::NormStorage::BelowMultipliers,
                                               {.streamTable = stream});
     } catch (const std::exception &error) {
-      check(false, std::string("planner refused Qwen4's transformers layout: ") + error.what());
+      check(false, "planner refused Qwen4's transformers layout" + mode + ": " + error.what());
       return;
     }
     check(images.size() == g.layers + 3,
@@ -3060,7 +3064,7 @@ void checkQwen4Transformers(const std::filesystem::path &directory, uint32_t tab
       check(refused.empty() && !fromFiles.empty() && fromHeaders == fromFiles,
             "a Qwen4 checkpoint of transformers names and its " + std::string(table.name) +
                 " table plans from its headers alone the images its files plan" + width +
-                (float16 ? " (F16)" : "") + (stream ? " (streamed)" : "") +
+                (float16 ? " (F16)" : "") + (mlxPleTaps ? " (MLX PLE taps)" : "") + (stream ? " (streamed)" : "") +
                 (refused.empty() ? "" : ": " + refused));
     }
   }
@@ -3103,15 +3107,12 @@ withNvfp4Experts(const std::vector<splash::test::SyntheticTensor> &tensors) {
 // without reading a value: of an MLX target of each family's layout (4-bit in
 // groups of 64, a MoE's router and shared-expert gate 8-bit, as
 // mlx-community's releases keep them), whose q and k norms tell multipliers,
-// and of a MoE whose routed experts are NVFP4 beside the global scales its
-// files' plan reads (withNvfp4Experts). Its tensors' data lies past its
-// files, which a checkpoint of whole files refuses, and a tensor it lacks is
-// refused alike, by name.
+// of a MoE whose routed experts are NVFP4 beside the global scales its
+// files' plan reads (withNvfp4Experts), and of a MoE whose affine scales and
+// biases are F16, as MLX keeps them for F16 weights (issue #1172). Its
+// tensors' data lies past its files, which a checkpoint of whole files
+// refuses, and a tensor it lacks is refused alike, by name.
 void checkSafetensorsHeaders(const std::filesystem::path &directory) {
-  const auto releaseBits = [](const std::string &module) {
-    return module.ends_with(".gate") || module.ends_with("shared_expert_gate") ? std::pair{8u, 64u}
-                                                                                : std::pair{4u, 64u};
-  };
   const auto images = [](const model::SafetensorsCheckpoint &checkpoint, const auto &layout) {
     std::vector<std::string> result;
     for (const model::gguf::Image &image :
@@ -3122,7 +3123,8 @@ void checkSafetensorsHeaders(const std::filesystem::path &directory) {
   const auto planned = [&](const auto &layout, const std::string &name, auto made) {
     const std::filesystem::path files = directory / ("safetensors-files-" + name),
                                 headers = directory / ("safetensors-headers-" + name);
-    std::vector<splash::test::SyntheticTensor> tensors = made(splash::test::mlxTargetTensors(layout, releaseBits));
+    std::vector<splash::test::SyntheticTensor> tensors =
+        made(splash::test::mlxTargetTensors(layout, splash::test::releaseBits));
     splash::test::writeSyntheticShard(files / "model.safetensors", tensors);
     splash::test::writeSyntheticHeader(headers / "model.safetensors", tensors);
     const model::SafetensorsCheckpoint whole(files), header(headers, model::SourceContents::Headers);
@@ -3159,9 +3161,15 @@ void checkSafetensorsHeaders(const std::filesystem::path &directory) {
           "a checkpoint of headers alone lacking " + dropped + " was not refused by name: " + refused);
   };
   const auto asSaved = [](std::vector<splash::test::SyntheticTensor> tensors) { return tensors; };
+  const auto withFloat16Scales = [](std::vector<splash::test::SyntheticTensor> tensors) {
+    for (splash::test::SyntheticTensor &tensor : tensors)
+      if (tensor.name.ends_with(".scales") || tensor.name.ends_with(".biases")) tensor.dtype = "F16";
+    return tensors;
+  };
   planned(model::Qwen3_8Layout{}, "dense", asSaved);
   planned(model::Qwen3_6MoeLayout{}, "moe", asSaved);
   planned(model::Qwen3_6MoeLayout{}, "moe-nvfp4-experts", withNvfp4Experts);
+  planned(model::Qwen3_6MoeLayout{}, "moe-f16-scales", withFloat16Scales);
 }
 
 // A checkpoint of transformers' fine-grained FP8, as Qwen's FP8 releases store
@@ -3558,6 +3566,67 @@ void checkSafetensorsExpertLayouts(const std::filesystem::path &directory) {
   }
 }
 
+// An MLX checkpoint whose affine scales and biases are F16, as MLX writes
+// them where it quantized F16 weights (ukisai/Swift-Qwen4-35B-A3B-MLX-4bit's,
+// issue #1172), writes the images (written) of its BF16 twin, whose scales
+// and biases are its F16 ones rounded to the nearest bf16, most of these
+// drawn values moving: the small MoE target, its routed experts loaded and
+// streamed. The CPU builds its streamed experts' rows, where the GPU builds
+// the twin's from their planes as stored (storedPlanes).
+void checkSafetensorsFloat16Scales(const std::filesystem::path &directory) {
+  const model::QwenTargetDimensions g = smallTarget(true).geometry;
+  std::mt19937 rng(1172);
+  std::normal_distribution<float> draw(0.0f, 0.02f);
+  std::vector<splash::test::SyntheticTensor> float16 = splash::test::mlxTargetTensors(g, splash::test::releaseBits),
+                                             bfloat16;
+  uint64_t values = 0, rounded = 0;
+  for (splash::test::SyntheticTensor &tensor : float16) {
+    bfloat16.push_back(tensor);
+    if (!tensor.name.ends_with(".scales") && !tensor.name.ends_with(".biases")) continue;
+    uint64_t count = 1;
+    for (uint64_t dim : tensor.shape) count *= dim;
+    tensor.dtype = "F16";
+    tensor.data.resize(2 * count);
+    bfloat16.back().data.resize(2 * count);
+    for (uint64_t at = 0; at < count; ++at) {
+      const uint16_t half = gguf_reference::f2h(draw(rng));
+      const uint16_t twin = splash::test::floatToBf16(gguf_reference::h2f(half));
+      rounded += splash::test::bf16ToFloat(twin) != gguf_reference::h2f(half);
+      std::memcpy(tensor.data.data() + 2 * at, &half, 2);
+      std::memcpy(bfloat16.back().data.data() + 2 * at, &twin, 2);
+    }
+    values += count;
+  }
+  splash::test::writeSyntheticShard(directory / "f16-scales" / "model.safetensors", float16);
+  splash::test::writeSyntheticShard(directory / "bf16-scales" / "model.safetensors", bfloat16);
+  // Each image written, and of each streamed projection whether the GPU
+  // builds it from its planes as stored.
+  const auto planned = [&](const std::string &name, bool stream) {
+    const model::SafetensorsCheckpoint checkpoint(directory / name);
+    std::pair<std::vector<std::vector<uint8_t>>, std::vector<bool>> result;
+    for (const model::gguf::Image &image : model::safetensors::planImages(
+             checkpoint, g, model::safetensors::NormStorage::Multipliers, {.streamExperts = stream})) {
+      result.first.push_back(written(image));
+      if (image.experts)
+        for (const model::gguf::Repack &projection : image.experts->projections)
+          result.second.push_back(model::storedPlanes(projection).has_value());
+    }
+    return result;
+  };
+  for (const bool stream : {false, true}) {
+    const auto [ours, oursStored] = planned("f16-scales", stream);
+    const auto [twin, twinStored] = planned("bf16-scales", stream);
+    const std::string mode = stream ? " (experts streamed)" : "";
+    check(rounded && !ours.empty() && ours == twin,
+          "an MLX checkpoint of F16 scales and biases writes the images of its BF16 twin, " +
+              std::to_string(rounded) + " of its " + std::to_string(values) + " values rounded" + mode);
+    if (stream)
+      check(!twinStored.empty() && oursStored == std::vector<bool>(twinStored.size(), false) &&
+                twinStored == std::vector<bool>(twinStored.size(), true),
+            "the GPU builds streamed experts from their planes as stored where their scales are BF16 alone");
+  }
+}
+
 // A checkpoint's PLE n-gram table of BF16 or F16 shards loads as stored, at
 // any width, as a GGUF's table of those values does: Qwen's Qwen4-35B-A3B
 // release's 128 values a row (rows of BF16's 256-value blocks would be no
@@ -3834,6 +3903,7 @@ int main() {
     guarded("streamed oQh expert layout", [&] { checkOqhStreaming(directory.path()); });
     guarded("planner on a checkpoint of F16 norms", [&] { checkSixteenBitNorms(directory.path()); });
     guarded("planner on a checkpoint's expert layouts", [&] { checkSafetensorsExpertLayouts(directory.path()); });
+    guarded("planner on a checkpoint's F16 scales", [&] { checkSafetensorsFloat16Scales(directory.path()); });
     guarded("planner on a checkpoint's 16-bit tables", [&] { checkSafetensorsFloat16Tables(directory.path()); });
     guarded("planner on a checkpoint's F32 norms", [&] { checkSafetensorsFloat32Norms(directory.path()); });
     std::printf("%s (%d failures)\n", failures ? "GGUF planner tests FAILED" : "GGUF planner tests passed", failures);

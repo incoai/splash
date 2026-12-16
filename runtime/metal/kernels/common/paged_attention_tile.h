@@ -526,12 +526,18 @@ inline float splash_row_sink(uint fused_row, device const float *group_sinks) {
 // first_slot as [tile][KV head][part][split], a sparse tile being one part.
 // Combines the first `written` splits of one fused row in split order, a
 // threadgroup of HeadDim threads, one per output dimension. The statistics
-// are shared by all output dimensions: their weights are computed once per
-// row, the splits' maxima by the threads at their split's index (written
-// never exceeds HeadDim), then each lane streams one dimension of the
-// partials; the row's value comes back to each thread, its dimension's, and a
-// row past the tile's active rows is zero. A threadgroup owns one fused row,
-// so it returns uniformly.
+// are shared by all output dimensions: each split's {weight, sum} is staged
+// once per row in `weights` by the thread at its split's index (written never
+// exceeds HeadDim), so the loop over splits reads no statistics from device
+// memory while each lane streams one dimension of the partials; the row's
+// value comes back to each thread, its dimension's, and a row past the tile's
+// active rows is zero. A threadgroup owns one fused row, so it returns
+// uniformly.
+// A row of one split without sinks is that split's partial over its sum, as
+// the general path computes it: the split's weight, exp(0), is exactly one.
+// Such a row skips the reduction of the maxima and both barriers. With a sink
+// a lone split's weight is exp(maximum - max(maximum, sink)), so a row with
+// sinks takes the general path.
 // A layer's learned sinks come as group_sinks, a logit per query head of the
 // tile's KV head (its GQA group), and none without: the row's query head's
 // sink is one more key, with no value, of the softmax (the scores' scale
@@ -549,34 +555,32 @@ inline bfloat splash_attention_combine_splits(
   static_assert(D >= SPLASH_ATTENTION_MAXIMUM_SPLITS, "a thread per split");
   if (fused_row / QueryHeadsPerKVHead >= active_rows)
     return bfloat(0.0f);
+  device const float2 *split_statistics = reinterpret_cast<device const float2 *>(statistics);
   if (written == 1 && !Sinks) {
-    const ulong base = head_slot * M + fused_row;
-    const float denom = statistics[base * 2 + 1];
-    return bfloat(denom > 0.0f ? partials[base * D + thread_index] / denom : 0.0f);
+    const ulong row = head_slot * M + fused_row;
+    const float denominator = split_statistics[row].y;
+    return bfloat(denominator > 0.0f ? partials[row * D + thread_index] / denominator : 0.0f);
   }
   const uint lane = thread_index % 32, sg = thread_index / 32;
-  const float2 stat_pair = thread_index < written
-                               ? reinterpret_cast<device const float2 *>(statistics)[(head_slot + thread_index) * M + fused_row]
-                               : float2(-INFINITY, 0.0f);
-  const float maximum = stat_pair.x;
-  const float split_sum = stat_pair.y;
-  const float group_maximum = simd_max(maximum);
+  const float2 statistic =
+      thread_index < written ? split_statistics[(head_slot + thread_index) * M + fused_row] : float2(-INFINITY, 0.0f);
+  const float group_maximum = simd_max(statistic.x);
   if (lane == 0) group_values[sg] = group_maximum;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const float split_maximum = simd_max(lane < D / 32 ? group_values[lane] : -INFINITY);
   const float sink = splash_row_sink<QueryHeadsPerKVHead>(fused_row, group_sinks...);
   const float row_maximum = Sinks ? max(split_maximum, sink) : split_maximum;
   if (thread_index < written)
-    weights[thread_index] = float2(fast::exp(maximum - row_maximum), split_sum);
+    weights[thread_index] = float2(fast::exp(statistic.x - row_maximum), statistic.y);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   float numerator = 0.0f, denominator = 0.0f;
   // Keep both accumulations in the original split order. A parallel sum of
   // the denominator changes speculative acceptance on real model prompts.
   for (uint split = 0; split < written; ++split) {
-    const float2 ws = weights[split];
-    numerator += ws.x *
+    const float2 staged = weights[split];
+    numerator += staged.x *
         partials[((head_slot + split) * M + fused_row) * D + thread_index];
-    denominator += ws.x * ws.y;
+    denominator += staged.x * staged.y;
   }
   if constexpr (Sinks)
     denominator += fast::exp(sink - row_maximum);

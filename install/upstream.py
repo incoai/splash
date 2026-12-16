@@ -490,15 +490,12 @@ def split_order(names, split):
     if len(counts) != 1 or any(not 1 <= n <= count for n, (count, _) in parts.items()):
         raise models.ModelError(f"{split} is incomplete: " + ", ".join(sorted(names)))
     count = counts.pop()
-    ordered = []
-    for number in range(1, count + 1):
-        if number not in parts:
-            raise models.ModelError(
-                f"{split} is incomplete: missing part {number} of {count}; found "
-                + ", ".join(sorted(names))
-            )
-        ordered.append(parts[number][1])
-    return ordered
+    if missing := [str(n) for n in range(1, count + 1) if n not in parts]:
+        raise models.ModelError(
+            f"{split} is incomplete: of its {count} parts it lacks "
+            f"{', '.join(missing)}; found " + ", ".join(sorted(names))
+        )
+    return [parts[n][1] for n in range(1, count + 1)]
 
 
 def select_vision(repo, family):

@@ -4394,10 +4394,10 @@ bool Cache::pollTransfers() {
     writeWindowsAhead();
   if (tier_ && progressed)
     dropPoisoned();
-  // A write that found the volume full has the volume measured at once,
-  // once the writes that landed or failed are collected: what the tier holds
-  // then counts no failed write.
-  if (diskMeasure_ && diskBudget_->fullReported())
+  // A write that found the volume full has a reading asked for and its limits
+  // set at the polls DiskSpace::fullReportWaits names, after the writes that
+  // landed or failed are collected: what the tier holds counts no failed one.
+  if (diskMeasure_ && diskFullReportWaits_())
     keepDiskLimit();
   return progressed;
 }

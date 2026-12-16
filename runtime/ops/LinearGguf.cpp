@@ -79,19 +79,11 @@ const metal::MetalBuffer &epilogueInput(const LinearBuffers &b, LinearEpilogue e
   return epilogue == LinearEpilogue::None || epilogue == LinearEpilogue::HyperLow ? b.output : b.gateScratch;
 }
 
-// A fused projection's segments in dispatch order, inline for up to three
-// segments (kFusedSegments, the most one fused dispatch runs), so ordering
-// those allocates nothing.
+// The segments one fused dispatch runs, in dispatch order or the projection's.
+// Its bindings stay inline too: the widest, the register and oQh matrix tiles',
+// bind three planes a segment slot and five other buffers.
 using SegmentOrder = metal::InlineVector<const QuantizedSegment *, kFusedSegments>;
-
-// Dispatch bindings are metal::BufferLists, inline up to
-// kInlineBufferBindings, so building them allocates nothing. The widest is the
-// register tile's fused dispatch: the table and its sums, three planes a
-// segment slot, then the output, partials and counters.
-static_assert(2 + 3 * kFusedSegments + 3 <= metal::kInlineBufferBindings,
-              "a fused GGUF dispatch's bindings stay inline");
-static_assert(1 + 2 * GGUF_FLOAT_PROJECTIONS <= metal::kInlineBufferBindings,
-              "a float projection dispatch's bindings stay inline");
+static_assert(3 * kFusedSegments + 5 <= metal::kInlineBufferBindings, "a fused dispatch's bindings stay inline");
 
 // The segment slots of a fused dispatch's parameters (GgufDecodeFusedParams,
 // GgufColumnFusedParams), which run every segment of a fused projection
@@ -753,7 +745,7 @@ void Linear::addTrellis(metal::CommandGraph &graph, const LinearBuffers &b, cons
   const std::string kernel = prefill ? "gguf_prefill_trellis_" + epilogue
                                      : std::string("gguf_matrix_trellis_") + (staged ? "s" : "") + epilogue + "_m" +
                                            std::to_string(trellisKernelRows(w.rows));
-  std::vector<const QuantizedSegment *> order;
+  SegmentOrder order;
   for (const QuantizedSegment &s : p.blocks().segments) order.push_back(&s);
   if (order.empty() || order.size() > kFusedSegments)
     throw std::invalid_argument("an oQh projection takes one to three segments");
@@ -763,7 +755,7 @@ void Linear::addTrellis(metal::CommandGraph &graph, const LinearBuffers &b, cons
   GgufTrellisParams params{w.rows, k, n, {}, {}, {}, splits, p.rotation.block,
                            static_cast<uint32_t>(trellisSumsOffset(storage, k, elementBytes(plan.destination()))),
                            static_cast<uint32_t>(trellisLowOffset(storage, k, elementBytes(plan.destination())))};
-  std::vector<metal::MetalBuffer> bindings{b.input};
+  metal::BufferList bindings{b.input};
   std::array<uint32_t, kFusedSegments> codes{};
   uint32_t columns = 0;
   for (size_t i = 0; i < kFusedSegments; ++i) {

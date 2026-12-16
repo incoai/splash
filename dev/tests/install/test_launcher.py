@@ -802,6 +802,7 @@ class LauncherTests(unittest.TestCase):
 
     def test_clients_discover_and_connect_to_selected_http_port(self):
         requests = []
+        reasoning = {"thinks": True, "efforts": ["low", "xhigh"], "default": "xhigh"}
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
@@ -813,6 +814,7 @@ class LauncherTests(unittest.TestCase):
                             "owned_by": "splash",
                             "context_length": 102400,
                             "input_modalities": ["text", "image", "pdf"],
+                            "reasoning": reasoning,
                         }
                     ]
                 }
@@ -873,6 +875,9 @@ class LauncherTests(unittest.TestCase):
                                 self.assertEqual(
                                     command.call_args.kwargs["client_args"], []
                                 )
+                                self.assertEqual(
+                                    command.call_args.kwargs["reasoning"], reasoning
+                                )
                     self.assertEqual(
                         execute.call_count, 2 * len(launcher.clients.INSTALL_URLS)
                     )
@@ -890,69 +895,6 @@ class LauncherTests(unittest.TestCase):
                     + [("/status", "Bearer test-key")] * (name == "pi")
                 ],
             )
-
-    def test_launcher_passes_the_server_s_reasoning_to_the_client(self):
-        reasoning = {
-            "thinks": True,
-            "efforts": ["low", "medium", "xhigh"],
-            "default": "xhigh",
-        }
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                payload = {
-                    "data": [
-                        {
-                            "id": MODEL_ID,
-                            "owned_by": "splash",
-                            "context_length": 102400,
-                            "input_modalities": ["text", "image", "pdf"],
-                            "reasoning": reasoning,
-                        }
-                    ]
-                }
-                body = json.dumps(payload).encode()
-                self.send_response(200)
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-            def log_message(self, *args):
-                pass
-
-        with (
-            tempfile.TemporaryDirectory() as temporary,
-            ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server,
-        ):
-            port = server.server_port
-            worker = threading.Thread(target=server.serve_forever)
-            worker.start()
-            try:
-                with (
-                    mock.patch.dict(
-                        os.environ,
-                        {
-                            "SPLASH_PORT": str(port),
-                            "SPLASH_API_KEY": "test-key",
-                            "PI_CODING_AGENT_DIR": str(Path(temporary) / "pi"),
-                            "HOME": temporary,
-                        },
-                    ),
-                    mock.patch.object(
-                        launcher.clients, "find_executable", return_value="/bin/echo"
-                    ),
-                    mock.patch.object(
-                        launcher.clients, "command", wraps=launcher.clients.command
-                    ) as command,
-                    mock.patch.object(launcher.os, "execvpe"),
-                    mock.patch("sys.stdout", io.StringIO()),
-                ):
-                    os.environ.pop("HERMES_HOME", None)
-                    launcher.main(["pi"])
-                    self.assertEqual(command.call_args.kwargs["reasoning"], reasoning)
-            finally:
-                server.shutdown()
-                worker.join(timeout=5)
 
     def test_only_a_given_port_that_finds_no_server_mentions_the_agents_own(self):
         with (

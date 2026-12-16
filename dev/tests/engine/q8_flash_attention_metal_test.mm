@@ -42,9 +42,9 @@ static_assert(kRows == splash::ops::kNarrowLaneRows, "a lane of the narrow cap's
 // token-major values; a group of more than eight runs each tile in parts,
 // each a threadgroup of the split with partial slots of its own
 // (splash_attention_tile_part). A lane's tile is a verify step's, which the
-// sparse kernels run in the plan's parts, each a
-// threadgroup of its rows over the split's entries. A dense geometry also
-// runs its INT8-query entries (q8q).
+// sparse kernels run in SPLASH_SPARSE_PARTS parts, each a threadgroup of its
+// rows over the split's entries of its own list. A dense geometry also runs
+// its INT8-query entries (q8q).
 struct Shape {
   uint32_t kvHeads;
   uint32_t queryHeadsPerKvHead;
@@ -64,10 +64,8 @@ struct Shape {
     return {.attentionLayers = 1, .kvHeads = kvHeads, .headDimension = kHeadDimension,
             .valuesTokenMajor = splash::kv::valuesTokenMajorFor(reads), .reads = reads};
   }
-  // The split and reduce entries, as the plans name them, and the parts the
-  // sparse split runs each tile in.
+  // The split and reduce entries, as the plans name them.
   std::string split() const { return plan().splitPipeline(); }
-  uint32_t sparseParts() const { return plan().sparseParts(); }
   std::string reduce() const { return plan().reducePipeline(); }
 
 private:
@@ -688,7 +686,7 @@ Dispatch dispatch(id<MTLDevice> device, id<MTLCommandQueue> queue,
     [encoder useResource:extent usage:MTLResourceUsageRead];
   // The sparse split's grid is one-dimensional, each split's parts of each KV
   // head (AttentionPlan::splitGroups).
-  [encoder dispatchThreadgroups:shape.sparse() ? MTLSizeMake(shape.kvHeads * shape.sparseParts() * splits,
+  [encoder dispatchThreadgroups:shape.sparse() ? MTLSizeMake(shape.kvHeads * SPLASH_SPARSE_PARTS * splits,
                                                              width * laneTiles, 1)
                                                : MTLSizeMake(shape.kvHeads * shape.parts(), width * laneTiles, splits)
           threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];

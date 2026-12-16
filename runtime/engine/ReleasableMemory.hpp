@@ -12,9 +12,9 @@
 namespace splash::engine {
 
 // What the engine gives back while idle (EngineConfig::weights): the weight
-// memory's parts in the order they come back (the weights' images, then any
-// store of streamed weights, model::ExpertStore, then the runtime's step
-// scratch, model::StepScratch) and, when the prefill FFN splits with the
+// memory's parts in the order they come back (the weights' images, then the
+// runtime's step scratch, model::StepScratch, then any store of streamed
+// weights, model::ExpertStore) and, when the prefill FFN splits with the
 // Neural Engine, the split's program in the ANE service
 // (ops::AneFfn::release). release() releases every part, then the program.
 // restore() takes back the first part released, a call at a time as the part
@@ -41,13 +41,11 @@ public:
     if (parts_.empty()) throw std::invalid_argument("releasable memory without the weights' images");
   }
 
-  // A part made after the weights loaded, the runtime's step scratch, which
-  // comes back after the parts before it; a null one is left out. Before any
-  // release: a part that joined released weights would never come back.
+  // The runtime's step scratch, a null one left out. It comes back right
+  // after the images, before a store, whose elastic chunks the control pass
+  // grows once the store is back, into memory every step's scratch needs.
   void add(model::WeightMemory *part) {
-    if (!part) return;
-    if (released() || splitReleased_) throw std::logic_error("a part joined releasable memory while released");
-    parts_.push_back(part);
+    if (part) parts_.insert(parts_.begin() + 1, part);
   }
 
   // The parts': the program comes back after them.

@@ -49,11 +49,6 @@ constexpr unsigned kAheadReaders = 4;
 // at three and four lanes' steps of 32 rows; a step of more rows loads in
 // two rounds, 29% more GPU a step at 48 rows and 19% more at 64.
 constexpr uint32_t kCycleRows = 32;
-// The most places the staging allocates (ExpertStore::fixedBytes): 64 holds
-// a single-lane decode step's top-8 experts in one round and frees staging
-// memory for resident expert slots (508 MiB on Inkling-2-Mini-4bit, 113-141
-// more slots); loads that route more experts stage in multiple rounds.
-constexpr uint64_t kMaxStagingPlaces = 64;
 // A load's rows are a long chunk when they route at least this many times as
 // many experts as a block has: routed evenly, that many routes leave about
 // e^-3, 5%, of the experts unrouted, so it routes nearly every expert.
@@ -215,14 +210,13 @@ Geometry geometryOf(const StreamedBlocks &streamed, ops::MoeShape shape) {
   return g;
 }
 
-// The staging: the experts of a block kCycleRows rows may route, capped at
-// kMaxStagingPlaces and at least two places, of which a round of a load of
-// more than kCycleRows rows stages one half.
+// The staging: the experts of a block kCycleRows rows may route, and at
+// least two places, of which a round of a load of more rows than those
+// stages one half.
 Places stagingOf(const Geometry &g, ops::MoeShape shape) {
   return {g.placeBytes,
           static_cast<uint32_t>(std::max<uint64_t>(
-              2, std::min<uint64_t>({shape.experts, uint64_t{kCycleRows} * shape.expertsPerToken,
-                                     kMaxStagingPlaces})))};
+              2, std::min<uint64_t>(shape.experts, uint64_t{kCycleRows} * shape.expertsPerToken)))};
 }
 
 uint64_t fixedBytesOf(const Geometry &g, uint32_t blocks, ops::MoeShape shape) {
@@ -488,10 +482,10 @@ struct ExpertStore::Impl {
   std::vector<uint32_t> everyExpert, predictionOrder;
   // A read-ahead (startAhead) of block `block`'s experts, one a group, on the
   // readers (`batch`), until the next round halts it (stage takes what it
-  // read) and the next read-ahead retires it (retireAhead); its use counts
-  // each group once (`counted`). And the read-ahead a step plans
-  // (planAhead), which its `then` starts: block `block`'s experts, most
-  // likely first, counted in `use`.
+  // read) and the next read-ahead, or a round that needs its places, retires
+  // it (retireAhead); its use counts each group once (`counted`). And the
+  // read-ahead a step plans (planAhead), which its `then` starts: block
+  // `block`'s experts, most likely first, counted in `use`.
   struct Ahead final {
     uint32_t block = kNoSlot;
     Reads reads;
@@ -693,7 +687,7 @@ void ExpertStore::Impl::stage(uint32_t index, uint32_t capacity, ExpertStoreStat
   const std::vector<Piece> &aheadPieces = ahead.reads.pieces;
   const SsdReaders::Batch *batch = ahead.batch.get();
   const auto reading = [&](size_t piece) { return piece < batch->taken() && !batch->ended(piece); };
-  std::vector<uint32_t> heldPlaces;
+  uint32_t held = 0;
   for (size_t piece = 0, end = 0; batch && piece < aheadPieces.size(); piece = end) {
     const uint32_t at = aheadPieces[piece].group;
     const Group &group = ahead.reads.groups[at];
@@ -714,7 +708,7 @@ void ExpertStore::Impl::stage(uint32_t index, uint32_t capacity, ExpertStoreStat
     }
     if (!ended) {
       taken[group.place] = 1;
-      heldPlaces.push_back(group.place);
+      ++held;
       continue;
     }
     countAhead(at, piece, end);
@@ -734,11 +728,12 @@ void ExpertStore::Impl::stage(uint32_t index, uint32_t capacity, ExpertStoreStat
   }
   const uint64_t left = std::ranges::count_if(pending, [&](const auto &entry) { return waiting[entry.first]; });
   const uint64_t due = std::max<uint64_t>(staged.size(), std::min<uint64_t>(capacity, staged.size() + left));
-  if (places.count - heldPlaces.size() < due) {
-    // Wait for the halted read-ahead's remaining in-flight pieces (at most
-    // kAheadReaders of them) so this round can reuse their places.
+  // A round that needs the places of experts it does not route, whose reads
+  // run on, ends those reads (at most kAheadReaders pieces) and takes them.
+  if (places.count - held < due) {
     retireAhead();
-    for (const uint32_t held : heldPlaces) taken[held] = 0;
+    std::ranges::fill(taken, uint8_t{0});
+    for (const Group &group : now.groups) taken[group.place] = 1;
   }
   uint32_t place = 0;
   for (size_t at = 0; at < pending.size() && staged.size() < due;) {
@@ -1549,28 +1544,10 @@ bool ExpertStore::restore(const metal::AllocationAdmission &admit) {
   Impl &impl = *impl_;
   if (!impl.released) throw std::logic_error("expert memory is not released");
   // The floor chunks and the staging come back in one part, or none of them.
-  std::vector<const metal::MetalBuffer *> floor{&impl.staging};
+  std::vector<metal::MetalBuffer> floor{impl.staging};
   for (const Impl::Size &size : impl.sizes)
-    for (uint32_t chunk = 0; chunk < size.chunkLayout.floorChunks; ++chunk) floor.push_back(&size.buffers[chunk]);
-  uint64_t bytes = 0;
-  for (const metal::MetalBuffer *buffer : floor) bytes += buffer->sizeBytes();
-  std::vector<const metal::MetalBuffer *> restored;
-  const metal::AllocationResult admitted = admit(bytes, [&] {
-    try {
-      for (const metal::MetalBuffer *buffer : floor) {
-        impl.backend.restoreMemory(*buffer);
-        restored.push_back(buffer);
-      }
-    } catch (const metal::MetalAllocationError &) {
-      // A buffer the driver refused leaves them all released.
-      for (const metal::MetalBuffer *buffer : restored) impl.backend.releaseMemory(*buffer);
-      throw;
-    }
-  });
-  if (!admitted)
-    throw metal::MetalAllocationError(std::string("unable to restore the expert chunks: ") +
-                                          metal::allocationFailureName(admitted.failure),
-                                      admitted.failure);
+    for (uint32_t chunk = 0; chunk < size.chunkLayout.floorChunks; ++chunk) floor.push_back(size.buffers[chunk]);
+  impl.backend.restoreMemory(floor, admit, "the expert chunks");
   // The elastic chunks stay released: growTowardCap() takes them back, their
   // slots free, as memory allows.
   for (Impl::Size &size : impl.sizes) {

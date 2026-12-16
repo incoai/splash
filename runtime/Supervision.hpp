@@ -52,11 +52,6 @@ inline constexpr milliseconds kLoopStall{30'000};
 // How long the engine waits for the server's answer to a token-mask request
 // before it fails the request (Engine::tick).
 inline constexpr milliseconds kMaskWait{5'000};
-// How long a control pass waits for the disk tier's volume to answer before
-// it goes on with the limits it has (engine::DiskSpace::measure): a local SSD
-// answers in microseconds, and a network share whose readers were busy held
-// the calls for over 2 s.
-inline constexpr milliseconds kDiskMeasureWait{100};
 // What a clean stop gives the newest restore points of a persistent cache to
 // reach the disk (main.mm).
 inline constexpr milliseconds kFlush{6'000};
@@ -84,7 +79,6 @@ inline constexpr milliseconds kStartRetryWindow{30'000};
 static_assert(kGpuWaitLimit < kCommandTimeout);
 static_assert(kFlush + kDrain < kStop);
 static_assert(kLoopStall < kProbation);
-static_assert(kDiskMeasureWait < kLoopStall);
 static_assert(kStartRetryWindow < kProbation);
 
 } // namespace splash::supervision

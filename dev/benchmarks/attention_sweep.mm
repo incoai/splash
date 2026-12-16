@@ -36,11 +36,11 @@
 //
 // fn is Qwen3.8-Flash-Next's GQA-12 attention, whose rows attend past 512
 // complete blocks of four tokens only to the 512 blocks their QSA bitmap
-// names and their own (kernels/shared/block_indexer.metal); its tiles attend the
-// union of their rows' blocks, which the graph lists from the bitmaps first
-// (ops::PagedAttention::addBlockLists). --qsa makes such bitmaps: blocks
-// scattered alike for every row (shared), independently per row
-// (independent), independently per row of a set three times a row's alike
+// names and their own (kernels/shared/block_indexer.metal); its tiles' parts
+// attend the union of their rows' blocks, which the graph lists from the
+// bitmaps first (ops::PagedAttention::addBlockLists). --qsa makes such
+// bitmaps: blocks scattered alike for every row (shared), independently per
+// row (independent), independently per row of a set three times a row's alike
 // for every row (overlapping, the unions real selections make), or whole
 // pages alike for every row (pages). --qsa indexer
 // runs the QSA indexer itself before the attention, as a Flash-Next attention
@@ -55,7 +55,7 @@
 // q4 is Qwen4-35B-A3B's GQA-8 attention over the same sparse pages, which
 // --qsa and --located take as fn's; its kernels alone are compiled for
 // NVFP4 pages (--kv-format nvfp4), which every other shape refuses.
-// Every case with lists reports their mean entries (the union of a tile's
+// Every case with lists reports their mean entries (the union of a part's
 // rows' blocks, which its attention reads). Without --qsa the fn tiles attend
 // every block. --located moves each fn verify case's listed blocks of its
 // lanes' complete pages to a block cache of their own, at shuffled places,
@@ -368,8 +368,8 @@ QsaIndexer qsaIndexer(metal::MetalBackend &backend, const AttentionFixturePlan &
 }
 
 // A case's QSA bitmaps (qsaBitmaps, or the indexer's) and the block lists its
-// tiles attend through, one per tile of every lane; with --located, the block
-// cache that its lists' locations name.
+// tiles attend through, one per part of each lane's tiles; with --located,
+// the block cache that its lists' locations name.
 struct QsaBlocks final {
   metal::MetalBuffer bitmaps;
   uint32_t words = 0;
@@ -385,7 +385,7 @@ QsaBlocks qsaBlocks(metal::MetalBackend &backend, const AttentionFixturePlan &pl
   QsaBlocks result;
   if (!words) return result;
   result.lists = plan.lanes * kv::attentionLists(plan.rows);
-  const uint32_t stride = kv::kAttentionListRows * (kQsaTopBlocks + 1);
+  const uint32_t stride = kv::attentionListStride(kQsaTopBlocks);
   result.bitmaps = sharedBuffer<uint32_t>(backend, uint64_t{plan.lanes} * plan.rows * words, "attention-sweep-qsa");
   std::ranges::copy(bitmaps, static_cast<uint32_t *>(result.bitmaps.contents()));
   result.words = words;
@@ -401,17 +401,16 @@ QsaBlocks qsaBlocks(metal::MetalBackend &backend, const AttentionFixturePlan &pl
 // fixture's pool to a block cache of the pool's layout and extents, at a
 // shuffled place (moveBlock), where the attention reads it through its
 // location; a block of the page its rows write stays SPLASH_ATTENTION_PAGED.
-// A block that more than one of a lane's tiles lists (a verify of more than
-// SPLASH_ATTENTION_TILE_ROWS rows) moves once and every such tile reads it
-// there, as the hot block cache places a block once a resolve
-// (model::KvBlockCache::resolve): a second move would copy the complement the
-// first left in the pool.
+// A block that more than one of a lane's lists holds (its tiles' parts) moves
+// once and every such list reads it there, as the hot block cache places a
+// block once a resolve (model::KvBlockCache::resolve): a second move would
+// copy the complement the first left in the pool.
 // The lists are those the case's graph made last, which it makes again alike.
 void locate(metal::MetalBackend &backend, AttentionFixture &fixture, QsaBlocks &qsa) {
   constexpr uint32_t pageBlocks = kv::kPageTokens / kQsaBlockTokens;
   const AttentionFixturePlan &plan = fixture.plan();
   const uint32_t stride = qsa.blocks.stride, extentPages = plan.geometry.extentPages;
-  const uint32_t laneLists = kv::attentionTiles(plan.rows);
+  const uint32_t laneLists = kv::attentionLists(plan.rows);
   const auto *lists = static_cast<const uint32_t *>(qsa.blocks.lists.contents());
   const auto *counts = static_cast<const uint32_t *>(qsa.blocks.counts.contents());
   const uint32_t pages = (std::accumulate(counts, counts + qsa.lists, 0U) + pageBlocks - 1) / pageBlocks;

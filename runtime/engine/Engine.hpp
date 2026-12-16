@@ -588,6 +588,12 @@ private:
     // Its prompt rendered an earlier reply back (CacheLookup::rendersReply):
     // its end keeps its own reply's last state ordinary (Engine::finish).
     bool rendersReplies = false;
+    // Its use keeps its prompt's replay point ordinary once it ends
+    // (StateCache::useState): its start resumed from a state past its head,
+    // as a later turn does, the point is the head's state, or it lies
+    // WriteBehind::kMinimumTokens or more past the head, where recomputing
+    // it costs more than writing it.
+    bool keepsReplayPoint = false;
     // The block of the prompt's replay boundary, where the conversation's
     // next turn resumes: its state is in use from the moment the request
     // reaches, reuses or restores it until the request ends, suspended or not.
