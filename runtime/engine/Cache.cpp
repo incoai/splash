@@ -347,6 +347,7 @@ CacheProbe Cache::probe(std::span<const uint32_t> prompt, PromptIdentity identit
   result.kvGeneration_ = kv_.generation();
   lookup_.probeHashedBlocks += extendMatch(result.blocks_, prompt, identity);
   result.cachedTokens_ = stateTokens(result.blocks_);
+  result.stateGeneration_ = states_.generation();
   return result;
 }
 
@@ -359,9 +360,14 @@ void Cache::refresh(CacheProbe &probe, std::span<const uint32_t> prompt,
     probe.blocks_.resize(probe.matchableChain(probe.blocks_).size());
     lookup_.probeHashedBlocks += extendMatch(probe.blocks_, prompt, identity);
     probe.kvGeneration_ = kv_.generation();
+    probe.cachedTokens_ = stateTokens(probe.blocks_);
+    probe.stateGeneration_ = states_.generation();
+  } else if (probe.stateGeneration_ != states_.generation()) {
+    // States come and go without a change of the KV graph.
+    probe.cachedTokens_ = stateTokens(probe.blocks_);
+    probe.stateGeneration_ = states_.generation();
   }
-  // States come and go without a change of the KV graph.
-  probe.cachedTokens_ = stateTokens(probe.blocks_);
+  // Neither graph nor states changed: cachedTokens_ stands.
 }
 
 CacheLookup Cache::lookup(std::span<const uint32_t> prompt,

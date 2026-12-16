@@ -661,6 +661,7 @@ StateEviction StateCache::erase(uint64_t kvBlock, bool retirement) noexcept {
   RecencyOrder::unlink(target.diskNode);
   RecencyOrder::unlink(target.writeNode);
   const bool ram = target.ram != nullptr;
+  ++generation_;
   entries_.erase(found);
   kv_.setStateMarks(kvBlock, {}, false);
   kv_.historyChanged(kvBlock, KvCache::Change::State);
@@ -820,6 +821,7 @@ void StateCache::labelDisk(uint64_t kvBlock, const Entry &target) const {
 // or invalid entry, a copy being written, or a RAM copy a write reads, is in
 // no order.
 void StateCache::reindex(uint64_t kvBlock, Entry &target) noexcept {
+  ++generation_;
   RecencyOrder::unlink(target.ramNode);
   RecencyOrder::unlink(target.diskNode);
   RecencyOrder::unlink(target.writeNode);

@@ -207,6 +207,10 @@ public:
   }
 
   [[nodiscard]] bool contains(uint64_t kvBlock) const noexcept;
+  // Bumped at every entry change (reindex and erase, the funnel every
+  // change of an entry ends in): answers read through contains() (a
+  // probe's cachedTokens) stand while it stands.
+  [[nodiscard]] uint64_t generation() const noexcept { return generation_; }
   // An ordinary state, in either tier.
   [[nodiscard]] bool ordinary(uint64_t kvBlock) const noexcept;
   [[nodiscard]] size_t entryCount() const noexcept { return entries_.size(); }
@@ -482,6 +486,7 @@ private:
   uint64_t diskBytes_ = 0;
   uint32_t pinnedEntries_ = 0;
   uint64_t publications_ = 0;
+  uint64_t generation_ = 1;
   // Adopted disk entries need identities too, but do not count as publications.
   uint64_t publicationSerial_ = 0;
   mutable uint64_t reclaimVisits_ = 0;

@@ -81,6 +81,10 @@ private:
   const Cache *owner_ = nullptr;
   uint64_t kvGeneration_ = 0;
   uint32_t cachedTokens_ = 0;
+  // The state generation cachedTokens_ was computed under: refresh()
+  // rescans for the deepest state only when it has moved (the KV graph
+  // generation covers the blocks themselves).
+  uint64_t stateGeneration_ = 0;
 };
 
 struct CacheLookupSnapshot final {
