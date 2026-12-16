@@ -425,21 +425,32 @@ off_t recordOffset(uint64_t index, uint64_t recordBytes) {
   return kRecordsHeaderBytes + static_cast<off_t>(index * recordBytes);
 }
 
-std::vector<std::byte> encodeRecord(uint64_t recordBytes, uint64_t payloadBytes,
-                                    std::span<const uint32_t> checksums,
-                                    std::span<const std::byte> label) {
-  std::vector<std::byte> record(recordBytes);
+// A record in caller storage (`record` is recordBytes long, zeroed past
+// what the checksum covers, as encodeRecord's fresh vector was): the label
+// op encodes into the worker's own buffer instead of allocating per part.
+std::span<std::byte> encodeRecordInto(std::span<std::byte> record, uint64_t payloadBytes,
+                                      std::span<const uint32_t> checksums,
+                                      std::span<const std::byte> label) {
   const RecordHead head{kRecordMagic, checksums.front(), payloadBytes};
   size_t written = 0;
   const auto append = [&](std::span<const std::byte> bytes) {
-    std::ranges::copy(bytes, std::span(record).subspan(written).begin());
+    std::ranges::copy(bytes, record.subspan(written).begin());
     written += bytes.size();
   };
   append(std::as_bytes(std::span(&head, 1)));
   append(std::as_bytes(checksums.subspan(1)));
   append(label);
-  const uint32_t checksum = crc32c(std::span(record).first(written));
+  const uint32_t checksum = crc32c(record.first(written));
   append(std::as_bytes(std::span(&checksum, 1)));
+  std::memset(record.data() + written, 0, record.size() - written);
+  return record;
+}
+
+std::vector<std::byte> encodeRecord(uint64_t recordBytes, uint64_t payloadBytes,
+                                    std::span<const uint32_t> checksums,
+                                    std::span<const std::byte> label) {
+  std::vector<std::byte> record(recordBytes);
+  static_cast<void>(encodeRecordInto(record, payloadBytes, checksums, label));
   return record;
 }
 
@@ -866,12 +877,18 @@ void SlotFile::label(std::shared_ptr<Slot> slot, std::vector<std::byte> label) {
   if (label.size() != backing_->labelBytes)
     throw std::invalid_argument("slot label does not match the file's label size");
   static_cast<void>(submit(
-      [slot, label = std::move(label)](std::span<std::byte>, const std::atomic<bool> &) {
+      [slot, label = std::move(label)](std::span<std::byte> buffer, const std::atomic<bool> &) {
         const Backing &backing = *slot->backing_;
         if (!slot->written_.load(std::memory_order_relaxed)) return false;
+        // Into the worker's buffer when the record fits it (the usual case);
+        // an oversized record keeps the allocating encode.
+        if (buffer.size() >= backing.recordBytes)
+          return writeAll(backing.records,
+                          encodeRecordInto(buffer.first(backing.recordBytes), slot->payloadBytes_,
+                                           slot->checksums_, label),
+                          recordOffset(slot->index_, backing.recordBytes));
         return writeAll(backing.records,
-                        encodeRecord(backing.recordBytes, slot->payloadBytes_,
-                                     slot->checksums_, label),
+                        encodeRecord(backing.recordBytes, slot->payloadBytes_, slot->checksums_, label),
                         recordOffset(slot->index_, backing.recordBytes));
       },
       {}));
