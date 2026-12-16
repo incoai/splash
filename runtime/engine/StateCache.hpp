@@ -200,8 +200,10 @@ public:
   // else and only to running work or to a copy that is itself in use.
   // Requests sharing the block each hold a handle. A state in use is
   // reusable, so a checkpoint there becomes ordinary. Recency is set when
-  // the last use ends (unuse): the conversation resumes there next.
-  [[nodiscard]] StateUse useState(uint64_t kvBlock);
+  // the last use ends (unuse): the conversation resumes there next. Unless a
+  // use keeps it (Engine::Request::keepsReplayPoint), it then rests an
+  // opportunistic checkpoint, as a reply's state does (markReply).
+  [[nodiscard]] StateUse useState(uint64_t kvBlock, bool keep);
   [[nodiscard]] bool inUse(uint64_t kvBlock) const noexcept {
     return uses_.contains(kvBlock);
   }
@@ -278,7 +280,7 @@ public:
   // When the state at this block was last used; 0 without one.
   [[nodiscard]] uint64_t lastUsed(uint64_t kvBlock) const noexcept;
   // A reclaim of the state at this block writes it: it has no disk copy, is
-  // no opportunistic reply's (markReply), and the tier takes its write.
+  // not opportunistic (markReply, useState), and the tier takes its write.
   [[nodiscard]] bool reclaimWrites(uint64_t kvBlock) const noexcept;
   // Whether the tier takes the write of a writable RAM copy not in use, or
   // in use, now: CompositeState::canOffload, which answers alike for every
@@ -361,7 +363,7 @@ private:
   friend class CompositeStateLease;
   friend class StateUse;
 
-  // A reply's state (markReply), opportunistic until its request keeps it.
+  // Opportunistic: a reply's state (markReply) or replay point (unuse) not kept.
   enum class Reply : uint8_t { None, Opportunistic, Kept };
   struct Entry {
     std::shared_ptr<const CompositeState> ram;
@@ -393,7 +395,7 @@ private:
   [[nodiscard]] static std::optional<CacheEvictionCandidate>
   oldestOf(const RecencyOrder &order, const std::optional<CacheEvictionCandidate> &after) noexcept;
   // A RAM copy that leaves through a write while the tier takes one: a
-  // writable one without a disk copy, but an opportunistic reply's.
+  // writable one without a disk copy, but an opportunistic state's.
   [[nodiscard]] static bool writer(const Entry &entry) noexcept {
     return entry.ram && !entry.disk && entry.ram->writable() && entry.reply != Reply::Opportunistic;
   }
@@ -472,9 +474,14 @@ private:
   RecencyOrder duplicates_;
   RecencyOrder diskOnly_;
   RecencyOrder inUseOnDisk_;
-  // Unfinished requests per block they resume from. A block may leave
-  // before its last user; its ID is never reused.
-  std::unordered_map<uint64_t, uint32_t> uses_;
+  // Unfinished requests per block they resume from, and whether one of them
+  // keeps its state (useState). A block may leave before its last user; its
+  // ID is never reused.
+  struct Uses final {
+    uint32_t count = 0;
+    bool keep = false;
+  };
+  std::unordered_map<uint64_t, Uses> uses_;
   uint64_t inUseEvictions_ = 0;
   uint64_t promotions_ = 0;
   uint64_t promotionsSkipped_ = 0;

@@ -127,16 +127,18 @@ struct AttentionVariant final {
 
 // The block lists a sparse plan's tiles attend through (metal/abi/
 // PagedAttention.h, PagedAttention::addBlockLists): lists of `stride` entries,
-// each list's count in `counts`; a sequence's tile t reads list `list` + t.
-// Without a stride every tile attends to every block of its history. Only a
-// sparse plan takes lists. With `locations`, an array of the lists' shape,
-// each entry's block is read where its location names (SPLASH_ATTENTION_PAGED,
-// or a page of locationPages and the block's place in it), as the hot block
-// cache of a request whose K/V spilled gives them (model::KvBlockCache). A
-// decode step's tree rows (PagedAttention::addAttention's `tree`) attend,
-// of the rows of their block in the blocks their lists name, those their
-// row masks hold (`rowMasks`, a bit per row of the block, a word per row of
-// the command, ops::BlockIndexer::addTreeSelect's) and their ancestors.
+// each list's count in `counts`; a sequence's tile t's part p reads list
+// `list` + t x SPLASH_SPARSE_PARTS + p (kv::attentionLists of them a
+// sequence). Without a stride every tile attends to every block of its
+// history. Only a sparse plan takes lists. With `locations`, an array of the
+// lists' shape, each entry's block is read where its location names
+// (SPLASH_ATTENTION_PAGED, or a page of locationPages and the block's place
+// in it), as the hot block cache of a request whose K/V spilled gives them
+// (model::KvBlockCache). A decode step's tree rows (PagedAttention::
+// addAttention's `tree`) attend, of the rows of their block in the blocks
+// their lists name, those their row masks hold (`rowMasks`, a bit per row of
+// the block, a word per row of the command, ops::BlockIndexer::
+// addTreeSelect's) and their ancestors.
 struct AttentionBlocks final {
   metal::MetalBuffer lists;
   metal::MetalBuffer counts;
@@ -230,9 +232,6 @@ public:
   const bool sinks;
   // The tile splits the workspace holds, which each dispatch's fit.
   const uint32_t workspaceSlots;
-  // The threadgroups a sparse split runs each tile in, SPLASH_SPARSE_PARTS,
-  // and a dense one in one.
-  [[nodiscard]] uint32_t sparseParts() const noexcept { return sparseParts_; }
 
   [[nodiscard]] std::span<const Sequence> sequences() const noexcept { return {sequences_.data(), sequenceCount_}; }
   [[nodiscard]] std::span<const Dispatch> dispatches() const noexcept { return {dispatches_.data(), dispatchCount_}; }
@@ -255,7 +254,6 @@ private:
   uint32_t sequenceCount_ = 0;
   std::array<Dispatch, SPLASH_MAXIMUM_BATCH_WIDTH> dispatches_{};
   uint32_t dispatchCount_ = 0;
-  uint32_t sparseParts_ = 1;
   std::string splitPipeline_;
   std::string locatedSplitPipeline_;
   std::string reducePipeline_;
@@ -264,8 +262,8 @@ private:
 // A sequence whose rows' block masks become block lists
 // (PagedAttention::addBlockLists): entry `sequence` of the command's layout
 // (AttentionRows), at most `rows` rows (its bound), the first at position
-// `firstPosition`, whose tiles of its bound take the lists from `list` on, a
-// tile past its rows an empty one.
+// `firstPosition`, whose bound's tiles take kv::attentionLists(rows) lists
+// from `list` on, a part's each, a list past its rows an empty one.
 struct BlockListRows final {
   uint32_t sequence = 0;
   uint32_t rows = 0;
@@ -360,9 +358,9 @@ public:
   // command's rows (`rows`, whose tree it does not read), whose block masks
   // are rows of `mask`, one a packed row, `maskWords` words each
   // (metal/abi/PagedAttention.h) that cover each sequence's history: each
-  // sequence's tiles of kAttentionTileRows rows, its tile t's list into list
-  // blocks.list + its list + t. A list holds at most blocks.stride entries,
-  // which the masks' rows must keep to.
+  // sequence's lists of kAttentionListRows rows, a tile's part each, its list
+  // i into list blocks.list + its list + i. A list holds at most
+  // blocks.stride entries, which the masks' rows must keep to.
   static void addBlockLists(metal::CommandGraph &graph, const metal::MetalBuffer &mask, uint32_t maskWords,
                             std::span<const BlockListRows> sequences, const AttentionRows &rows,
                             const AttentionBlocks &blocks);

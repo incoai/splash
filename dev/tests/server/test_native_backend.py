@@ -206,7 +206,7 @@ class NativeBackendContractTests(unittest.TestCase):
         transport.submit(job)
         request = runtime.calls[0].request
         frame = request.frame
-        self.assertEqual(frame.prompt_tokens, (11, 12, 13, 14))
+        self.assertEqual(frame.prompt_tokens, array.array("I", (11, 12, 13, 14)))
         self.assertEqual(frame.logical_max_output_tokens, 37)
         self.assertEqual(frame.priority, wire.RequestPriority.FOREGROUND)
         self.assertEqual(frame.sampling, job.sampling)
@@ -284,7 +284,7 @@ class NativeBackendContractTests(unittest.TestCase):
 
         transport.submit(job)
         frame = runtime.calls[0].request.frame
-        self.assertEqual(frame.prompt_tokens, (31, 32, 33))
+        self.assertEqual(frame.prompt_tokens, array.array("I", (31, 32, 33)))
         self.assertEqual(frame.logical_max_output_tokens, 19)
         self.assertEqual(frame.priority, wire.RequestPriority.BACKGROUND)
         self.assertEqual(
@@ -310,7 +310,7 @@ class NativeBackendContractTests(unittest.TestCase):
         frame = process.stdin.wait_for(wire.RequestFrame)[0]
         self.assertEqual(frame.priority, wire.RequestPriority.FOREGROUND)
         self.assertEqual(frame.logical_max_output_tokens, 37)
-        self.assertEqual(frame.prompt_tokens, (11, 12, 13, 14))
+        self.assertEqual(frame.prompt_tokens, array.array("I", (11, 12, 13, 14)))
         self.assertEqual(frame.generation_prompt_tokens, 2)
         self.assertEqual(frame.flags, wire.RequestFlag.IGNORE_END_OF_SEQUENCE)
         self.assertAlmostEqual(frame.sampling.temperature, 0.6)
@@ -1487,9 +1487,15 @@ class NativeBackendRetryTests(unittest.TestCase):
             thinking_token_budget=32,
             requested_max_new_tokens=37,
         )
-        outgrown = dataclasses.replace(make_job(102), prompt_tokens=[11] * 20)
+        outgrown = dataclasses.replace(
+            make_job(102), prompt_tokens=array.array("I", [11] * 20)
+        )
         scoring = dataclasses.replace(
-            make_job(103), prompt_tokens=[12] * 20, max_new_tokens=0, score_tokens=(5,)
+            make_job(103),
+            prompt_tokens=array.array("I", [12] * 20),
+            max_new_tokens=0,
+            sampling=wire.SamplingParameters(),
+            score_tokens=(5, 6),
         )
         for job in (generation, outgrown, scoring):
             self.transport.submit(job)

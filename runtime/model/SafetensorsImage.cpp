@@ -806,13 +806,15 @@ private:
   // checkpoint holds the module's weight unquantized; a module without a
   // weight is a missing source tensor. MLX's format is the one
   // MLX infers from codes [experts, rows, columns * bits / 32] (U32) and
-  // scales [experts, rows, columns / group size]: bf16 with bf16 biases
-  // (affine), uint8 E8M0 exponents (mxfp4, 4 bits in groups of 32, or mxfp8,
-  // 8 bits in groups of 32) or uint8 E4M3 scales (nvfp4, 4 bits in groups of
-  // 16). Model Optimizer's, compressed-tensors' and transformers'
-  // fine-grained FP8 (floatQuantized) is the one their tensor types state;
-  // the integers of GPTQ, AWQ, AutoRound and compressed-tensors'
-  // pack-quantized (integerQuantized) a zero-point format.
+  // scales [experts, rows, columns / group size]: bf16 or f16, the type of
+  // the weights MLX quantized, with biases of that type (affine, whose
+  // native rows hold them as bf16: readRepackRows), uint8 E8M0 exponents
+  // (mxfp4, 4 bits in groups of 32, or mxfp8, 8 bits in groups of 32) or
+  // uint8 E4M3 scales (nvfp4, 4 bits in groups of 16). Model Optimizer's,
+  // compressed-tensors' and transformers' fine-grained FP8 (floatQuantized)
+  // is the one their tensor types state; the integers of GPTQ, AWQ,
+  // AutoRound and compressed-tensors' pack-quantized (integerQuantized) a
+  // zero-point format.
   std::optional<TensorRows> quantized(const std::string &module, uint64_t rows, uint64_t columns,
                                       uint64_t experts = 1) const {
     const SourceTensor *packed = checkpoint_.find(module + ".weight_packed");
@@ -834,9 +836,9 @@ private:
         codes.shape.back() * 32 % columns)
       throw WeightStoreError("source tensor type or shape does not match: " + module);
     const uint64_t group = columns / scales->shape.back(), bits = codes.shape.back() * 32 / columns;
-    // The mode MLX infers from the scales: bf16 affine's, uint8 nvfp4's in
-    // groups of 16, mxfp8's of 8 bits and mxfp4's otherwise.
-    const bool affine = scales->dtype == "BF16";
+    // The mode MLX infers from the scales: bf16 or f16 affine's, uint8
+    // nvfp4's in groups of 16, mxfp8's of 8 bits and mxfp4's otherwise.
+    const bool affine = scales->dtype == "BF16" || scales->dtype == "F16";
     const std::string_view mode = affine                  ? "affine"
                                   : scales->dtype != "U8" ? ""
                                   : group == 16           ? "nvfp4"
@@ -844,11 +846,11 @@ private:
                                                           : "mxfp4";
     uint32_t format = mlxFormat(mode, uint32_t(bits), uint32_t(group));
     if (format == GGUF_FMT_NVFP4) format = nvfp4Form(columns);
-    const SourceTensor *biases = affine ? &require(module + ".biases", {"BF16"}, scales->shape) : nullptr;
+    const SourceTensor *biases = affine ? &require(module + ".biases", {scales->dtype}, scales->shape) : nullptr;
     if (format == GGUF_FMT_COUNT)
       throw WeightStoreError(module + " is " + std::to_string(bits) + "-bit in groups of " + std::to_string(group) +
                              " with " + scales->dtype + " scales; MLX weights load as " +
-                             std::string(kMlxAffineFormats) + " with bf16 scales, or as " +
+                             std::string(kMlxAffineFormats) + " with bf16 or f16 scales, or as " +
                              std::string(kMlxFloatFormats));
     requireWholeBlocks(module, format, columns);
     TensorRows result{module, kQuantFormats[format].ggml_type, 0, experts * rows,

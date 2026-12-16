@@ -472,10 +472,13 @@ void testAStartTakesAQueuedChainItsRequestRestoresLater() {
         step();
       require(done(), what);
     };
-    // The chain the queued request restores: 32 pages, its replay point at 512.
+    // The chain the queued request restores: 32 pages, its replay point at 512, which its prompt asked twice keeps
+    // (Engine::Request::keepsReplayPoint).
     const std::vector<uint32_t> chain(513, 5);
-    engine.submit(request(10, chain));
-    run([&] { return idle(engine); }, "the chain's request did not finish");
+    for (const uint64_t ask : {10, 12}) {
+      engine.submit(request(ask, chain));
+      run([&] { return idle(engine); }, "the chain's request did not finish");
+    }
     // The lane in service, resident while it waits for its mask; then the pool's limit at what it holds.
     engine.submit(maskedForeground(1, std::vector<uint32_t>(64, 1)));
     run([&] { return events.maskRequests.size() == 1; }, "the lane did not wait for its mask");
@@ -545,11 +548,13 @@ void testAHostRefusedStartBesideALaneTakesAQueuedChain() {
         harness.tier->complete();
       harness.model.restoreControl->ready = true;
     };
-    // The chain the queued request restores, its replay point at 1,024, and the lane in service, resident while it
-    // waits for its mask.
+    // The chain the queued request restores, its replay point at 1,024, which its prompt asked twice keeps
+    // (Engine::Request::keepsReplayPoint), and the lane in service, resident while it waits for its mask.
     const std::vector<uint32_t> chain(1025, 5);
-    harness.engine.submit(harness.request(10, chain));
-    harness.runUntilIdle();
+    for (const uint64_t ask : {10, 11}) {
+      harness.engine.submit(harness.request(ask, chain));
+      harness.runUntilIdle();
+    }
     harness.engine.submit(maskedForeground(1, std::vector<uint32_t>(64, 1)));
     harness.runUntil([&] { return harness.events.maskRequests.size() == 1; }, "the lane did not wait for its mask");
     // The host's other memory leaves it 48 KiB past its margin, less than the start needs: the start it refuses, and
@@ -702,9 +707,12 @@ void testAReleasedEngineGivesBackItsCache() {
       harness.model.restoreControl->ready = true;
     };
     test::FakeMemory &memory = *harness.memory;
+    // Asked twice, the chain's prompt keeps its replay point (Engine::Request::keepsReplayPoint).
     const std::vector<uint32_t> chain(1025, 5);
-    harness.engine.submit(harness.request(1, chain));
-    harness.runUntilIdle();
+    for (const uint64_t ask : {1, 3}) {
+      harness.engine.submit(harness.request(ask, chain));
+      harness.runUntilIdle();
+    }
     for (const double end = harness.now() + 3000.0; harness.now() < end;)
       step();
     const uint32_t kept = harness.pool.snapshot().pagesPrefix;
@@ -1630,10 +1638,12 @@ void prepareWindowedStarts(test::EngineHarness &h, uint32_t histories) {
   h.model.decodeFinishes = false;
   h.model.laneFootprintBytes = 512;
   h.model.statesLacked = [] { return std::nullopt; };
-  for (uint32_t id = 10; id < 10 + histories; ++id) {
-    h.engine.submit(waitRequest(id, 513, id, 1));
-    h.runUntilIdle();
-  }
+  // Each history asked twice keeps its replay point (Engine::Request::keepsReplayPoint).
+  for (uint32_t id = 10; id < 10 + histories; ++id)
+    for (const uint64_t ask : {id, id + 1000}) {
+      h.engine.submit(waitRequest(ask, 513, id, 1));
+      h.runUntilIdle();
+    }
 }
 
 // Four cold requests can finish under warning without spending the entire
@@ -1747,11 +1757,13 @@ void startsBesideUnwrittenWindows(WindowStart scenario) {
   h.model.statesLacked = [] { return std::nullopt; };
   h.model.offloadTier = std::make_shared<test::OffloadControl>();
   h.model.offloadTier->ready = true;
+  // Each cold conversation asked twice keeps its replay point (Engine::Request::keepsReplayPoint).
   for (uint32_t id = 10; id < 22; ++id) {
-    const auto old = waitRequest(id, 513, id, 1);
-    h.engine.submit(old);
-    h.runUntilIdle();
-    const auto hit = h.cache.probe(old.prompt, {});
+    for (const uint64_t ask : {id, id + 1000}) {
+      h.engine.submit(waitRequest(ask, 513, id, 1));
+      h.runUntilIdle();
+    }
+    const auto hit = h.cache.probe(std::vector<uint32_t>(513, id), {});
     require(hit.cachedTokens() == 512, "the cold conversation has no checkpoint");
     const uint64_t point = hit.restoredChain().back();
     require(h.cache.persist(point) == PersistStatus::Started, "the cold copy did not start");

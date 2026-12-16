@@ -186,6 +186,7 @@ void writeBudget(json::Writer &w, const EngineMemoryBreakdown &budget) {
           .field("resident", bounds.resident)
           .field("spilled", bounds.spilled)
           .field("disk", bounds.disk)
+          .field("asked", bounds.asked)
           .field("bound", bounds.bound());
     });
     w.field("minimum_dynamic_bytes", budget.minimumDynamicBytes)
@@ -250,11 +251,12 @@ uint64_t kvPagesWithin(const kv::Layout &layout, uint64_t bytes, uint32_t floorB
 }
 
 uint32_t ContextBounds::maximum() const noexcept {
-  return std::min(window, std::max(resident, std::min(spilled, disk)));
+  return std::min(asked ? asked : window, std::max(resident, std::min(spilled, disk)));
 }
 
 std::string_view ContextBounds::bound() const noexcept {
   const uint32_t context = maximum();
+  if (asked && context == asked) return "asked";
   if (context == window) return "model";
   return context == resident || disk >= spilled ? "memory" : "disk";
 }
@@ -462,10 +464,8 @@ uint32_t EngineMemoryPlan::noteConcurrentRequests(uint32_t servedTokens) noexcep
   return requests;
 }
 
-uint32_t EngineMemoryPlan::compareDefaultLanes(const EngineMemoryPlan &defaultLanes, uint32_t servedTokens,
-                                               uint32_t askedTokens) noexcept {
-  const uint32_t most = defaultLanes.maximumContextTokens();
-  const uint32_t tokens = askedTokens ? std::min(askedTokens, most) : most;
+uint32_t EngineMemoryPlan::compareDefaultLanes(const EngineMemoryPlan &defaultLanes, uint32_t servedTokens) noexcept {
+  const uint32_t tokens = defaultLanes.maximumContextTokens();
   return breakdown_.defaultLanesContextTokens = tokens > servedTokens ? tokens : 0;
 }
 
@@ -589,7 +589,8 @@ evaluateEngineMemoryPlan(const DeviceCapabilities &device,
           std::min(model.maximumContextTokens, cap),
           saturatingSubtract(breakdown.kvCapacityTokens, model::ExecutionLimits::speculativeScratchTokens))),
       .spilled = std::min(spill.memoryTokens, cap),
-      .disk = spill.diskTokens};
+      .disk = spill.diskTokens,
+      .asked = model.requestedContextTokens};
   if (!breakdown.kvExtentPages ||
       breakdown.dynamicBudgetBytes < breakdown.minimumDynamicBytes) {
     if (breakdown.minimumRequiredBytes > breakdown.hardBudgetBytes) {

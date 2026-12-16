@@ -146,8 +146,11 @@ values are exactly MXFP8's load as MXFP8 instead, losslessly, as a GGUF's do. Th
 beta and the token table load unquantized as stored, an F32 router or message
 gate of BF16's values as BF16 ([GGUF targets](#gguf-targets)). An affine weight is
 `s * q + z` for its group's bf16 `.scales` and `.biases` and its code `q`,
-packed little-endian in `.weight`'s 32-bit words at every width; an mxfp4
-weight is an E2M1 code times
+packed little-endian in `.weight`'s 32-bit words at every width; F16 scales
+and biases, which MLX writes where it quantized F16 weights
+(`ukisai/Swift-Qwen4-35B-A3B-MLX-4bit`'s), load rounded to the nearest bf16,
+as the checkpoint with them cast to BF16 loads, each moved by less than 2^-8
+of itself; an mxfp4 weight is an E2M1 code times
 its group's power of two, a uint8 scale, which is GGUF's MXFP4; an mxfp8 weight
 is an E4M3 value, a byte of `.weight`, times its group's power of two, the
 same scale; an nvfp4 weight is an E2M1 code times its 16 elements' E4M3 scale,
@@ -1807,7 +1810,7 @@ download (a missing file or split part, an unsupported format, a draft of
 another model), a `ModelError` names the file and the reason. The directory
 returned is an assembly of links to the files ([Installation](internals.md#installation)),
 which never changes. Preparing the same files again returns it, reading only
-their metadata, sizes and times and a vision tower's weights, which the engine
+their metadata, sizes and modification times and a vision tower's weights, which the engine
 prepares at every preparation, in under a second; the first preparation reads
 each file outside the Hugging Face cache once, for its digest. Once a file
 changes, or a download moves the draft's default branch, preparing again

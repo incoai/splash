@@ -472,7 +472,14 @@ struct BackendAsyncState {
         : commandWatchdog(commandTimeoutSeconds) {}
 
     __strong id<MTLDevice> device = nil;
-    mutable std::atomic<uint64_t> deviceCurrentAllocatedBytes{0};
+    // The backend's own buffers, which Metal's count of the process's memory
+    // includes.
+    std::shared_ptr<const AllocationAccounting> accounting;
+    // Metal's count less the backend's own buffers at the last sample: the
+    // pipelines, command buffers and other memory Metal holds for the
+    // process. Signed, so that a sample reports Metal's count as it is, even
+    // below the backend's (the memory audit's accounting check).
+    mutable std::atomic<int64_t> deviceUntrackedBytes{0};
     mutable std::atomic<uint64_t> devicePeakAllocatedBytes{0};
     std::atomic<bool> healthy{true};
     mutable std::mutex healthMutex;
@@ -494,8 +501,10 @@ struct BackendAsyncState {
 
     void sampleDeviceMemory() const noexcept {
         if (!device) return;
-        uint64_t current = static_cast<uint64_t>(device.currentAllocatedSize);
-        deviceCurrentAllocatedBytes.store(current, std::memory_order_relaxed);
+        const uint64_t current = static_cast<uint64_t>(device.currentAllocatedSize);
+        const uint64_t own = accounting->allocatedBytes.load(std::memory_order_relaxed);
+        deviceUntrackedBytes.store(static_cast<int64_t>(current) - static_cast<int64_t>(own),
+                                   std::memory_order_relaxed);
         raisePeak(devicePeakAllocatedBytes, current);
     }
 
@@ -2662,6 +2671,7 @@ MetalBackend::MetalBackend(std::string metallibPath, double residencyKeepAliveSe
             throw MetalBackendError(*impl_->capabilities.validationMessage());
         }
         impl_->asyncState->device = impl_->device;
+        impl_->asyncState->accounting = impl_->accounting;
         // A command takes one Metal command buffer, and one more per buffer
         // its event steps add (addedBuffers), and creating one waits while
         // the queue's limit of them is outstanding. The buffers a command
@@ -2820,6 +2830,25 @@ void MetalBackend::restoreMemory(const MetalBuffer &buffer) {
     allocation.attach(impl_->newBuffer(allocation.length, allocation.storage,
                                        allocation.label));
     impl_->sampleDeviceMemory();
+}
+
+void MetalBackend::restoreMemory(std::span<const MetalBuffer> buffers, const AllocationAdmission &admit,
+                                 std::string_view what) {
+    uint64_t bytes = 0;
+    for (const MetalBuffer &buffer : buffers) bytes += buffer.sizeBytes();
+    size_t restored = 0;
+    const AllocationResult admitted = admit(bytes, [&] {
+        try {
+            for (; restored < buffers.size(); ++restored) restoreMemory(buffers[restored]);
+        } catch (const MetalAllocationError &) {
+            while (restored) releaseMemory(buffers[--restored]);
+            throw;
+        }
+    });
+    if (!admitted)
+        throw MetalAllocationError("unable to restore " + std::string(what) + ": " +
+                                       allocationFailureName(admitted.failure),
+                                   admitted.failure);
 }
 
 void MetalBackend::setTableReach(const MetalBuffer &table, std::span<const MetalBuffer> reached) {
@@ -2981,14 +3010,17 @@ uint64_t MetalBackend::pipelinesCreatedWhileServing() const noexcept {
 
 MetalMemoryStats MetalBackend::memoryStats() const noexcept {
     // Reading MTLDevice.currentAllocatedSize can synchronize with an active
-    // command on some Apple GPUs. Every allocation and command lifecycle
-    // boundary already samples it, so status must use the cached atomic value
-    // rather than turning a control-plane query into a GPU barrier.
+    // command on some Apple GPUs, so a control-plane query must not read it.
+    // The device count is the backend's own buffers as they are now, which a
+    // buffer freed by destruction leaves at once, and the rest as the last
+    // allocation or command lifecycle boundary sampled it.
+    const uint64_t allocated = impl_->accounting->allocatedBytes.load(std::memory_order_relaxed);
+    const int64_t device = static_cast<int64_t>(allocated) +
+                           impl_->asyncState->deviceUntrackedBytes.load(std::memory_order_relaxed);
     return {
-        impl_->accounting->allocatedBytes.load(std::memory_order_relaxed),
+        allocated,
         impl_->accounting->peakAllocatedBytes.load(std::memory_order_relaxed),
-        impl_->asyncState->deviceCurrentAllocatedBytes.load(
-            std::memory_order_relaxed),
+        static_cast<uint64_t>(std::max<int64_t>(device, 0)),
         impl_->asyncState->devicePeakAllocatedBytes.load(
             std::memory_order_relaxed),
     };

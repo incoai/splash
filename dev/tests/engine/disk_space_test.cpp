@@ -342,7 +342,7 @@ void testOtherCachesGoFirst() {
   auto budget = std::make_shared<model::DiskBudget>(kQuota);
   auto file = std::make_shared<model::SlotFile>(kHostPageBytes, budget);
   const TestVolume volume(localVolume(500 * kGiB));
-  DiskSpace space(budget, kAutomatic, {file}, volume.reader(), others);
+  DiskSpace space(budget, kAutomatic, {file}, volume.reader(), root.path());
   require(space.othersBytes() == others[0].bytes + others[1].bytes,
           "the other caches were not counted");
   // A volume that leaves the root a limit of what the others hold less half
@@ -365,7 +365,7 @@ void testRemovedCachesStopCounting() {
   auto budget = std::make_shared<model::DiskBudget>(kQuota);
   auto file = std::make_shared<model::SlotFile>(kHostPageBytes, budget);
   const DiskVolume volume{"/Volumes/Test", 500 * kGiB, 1000 * kGiB, true};
-  DiskSpace space(budget, kSize, {file}, reads(volume), others);
+  DiskSpace space(budget, kSize, {file}, reads(volume), root.path());
   std::filesystem::remove_all(others[1].path);
   space.measure();
   require(space.othersBytes() == others[0].bytes && space.heldBytes() == others[0].bytes,
@@ -382,7 +382,7 @@ void testOtherCachesGoAsTheTierGrows() {
     auto budget = std::make_shared<model::DiskBudget>(quota);
     auto file = std::make_shared<model::SlotFile>(kMiB, budget);
     const DiskVolume volume{"/Volumes/Test", 500 * kGiB, 1000 * kGiB, local};
-    DiskSpace space(budget, kSize, {file}, reads(volume), others);
+    DiskSpace space(budget, kSize, {file}, reads(volume), root.path());
     require(budget->limitBytes() == quota && space.othersBytes() == quota - kMiB - kMiB / 2,
             "the tier did not get the root's whole quota");
     const std::vector<std::byte> payload(kMiB, std::byte{1});
@@ -406,6 +406,55 @@ void testOtherCachesGoAsTheTierGrows() {
   }
 }
 
+// A cache another server holds as the tier starts is that server's to count;
+// once the server lets it go, it counts, and goes as the tier grows past the
+// root's limit.
+void testCachesLeftLaterCount() {
+  const test::TemporaryDirectory root("splash-disk-space-root");
+  auto server = CacheDirectory::open(root.path(), std::string(CacheDirectory::kNamespaceDigits, 'a'),
+                                     std::chrono::milliseconds(0));
+  const std::filesystem::path held = server->kvSlots();
+  std::ofstream(held) << std::string(kMiB, 'x');
+  auto budget = std::make_shared<model::DiskBudget>(kMiB + kMiB / 2);
+  auto file = std::make_shared<model::SlotFile>(kMiB, budget);
+  DiskSpace space(budget, kSize, {file}, reads(localVolume(500 * kGiB)), root.path());
+  require(!space.othersBytes(), "a cache another server holds counted");
+  server.reset();
+  space.measure();
+  require(space.othersBytes() >= kMiB && std::filesystem::exists(held),
+          "a cache its server left did not count, or went while the root held less than its limit");
+  const std::vector<std::byte> payload(kMiB, std::byte{1});
+  const std::shared_ptr<model::SlotFile::Slot> slot = file->acquire(payload.size());
+  require(slot && file->write(slot, {payload}, {})->wait(), "the tier could not write within its limit");
+  space.measure();
+  require(!std::filesystem::exists(held) && !space.othersBytes(),
+          "a cache its server left after the tier started stayed past the root's limit");
+}
+
+// A cache someone takes back is theirs to count while they hold it, as the
+// tier grows; once they let it go again, it counts, and the root keeps within
+// its limit, the cache used longest ago going first.
+void testCachesTakenBackCountAgain() {
+  const test::TemporaryDirectory root("splash-disk-space-root");
+  const std::vector<CacheDirectory::Idle> others = otherCaches(root.path());
+  auto budget = std::make_shared<model::DiskBudget>(others[0].bytes + others[1].bytes + kMiB / 2);
+  auto file = std::make_shared<model::SlotFile>(kMiB, budget);
+  DiskSpace space(budget, kSize, {file}, reads(localVolume(500 * kGiB)), root.path());
+  auto server =
+      CacheDirectory::open(root.path(), others[0].path.filename().string(), std::chrono::milliseconds(0));
+  const std::vector<std::byte> payload(kMiB, std::byte{1});
+  const std::shared_ptr<model::SlotFile::Slot> slot = file->acquire(payload.size());
+  require(slot && file->write(slot, {payload}, {})->wait(), "the tier could not write within its limit");
+  space.measure();
+  require(space.othersBytes() == others[1].bytes && std::filesystem::exists(others[1].path / "kv.slots"),
+          "a cache someone took back counted, or another went while the root held less than its limit");
+  server.reset();
+  space.measure();
+  require(std::filesystem::exists(others[0].path / "kv.slots") &&
+              !std::filesystem::exists(others[1].path / "kv.slots") && space.othersBytes() == others[0].bytes,
+          "a cache someone took back and let go did not count again, or the root kept more than its limit");
+}
+
 } // namespace
 
 int main() {
@@ -421,6 +470,8 @@ int main() {
     testOtherCachesGoFirst();
     testRemovedCachesStopCounting();
     testOtherCachesGoAsTheTierGrows();
+    testCachesLeftLaterCount();
+    testCachesTakenBackCountAgain();
     std::cout << "Disk space tests passed\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';

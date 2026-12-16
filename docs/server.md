@@ -231,7 +231,7 @@ paths for `--model-dir`, `--draft-model`, `--mmproj`, `--lora` and
 | `--ple-file-cache` | `auto` | A streamed PLE table (Qwen3.8-Flash-Next, Qwen4-35B-A3B), MLX or GGUF: `on` reads its rows through the macOS file cache while macOS reports normal memory pressure, `auto` only a table with separate code, scale and bias planes on a Mac of 48 GB or more, while its file cache is also above its floor, and as `off` otherwise, so that a row read before, by this server or an earlier one, is a copy of its kept pages instead of SSD reads (three a row of an MLX checkpoint, one of a GGUF); the pages are outside `--max-memory`, macOS takes them back as other file pages, and they are dropped under memory pressure. `off` reads every row uncached. See [PLE table streaming](#ple-table-streaming). |
 | `--expert-memory` | Auto | MoE targets: the memory routed experts keep, e.g. `16G`; they stream through a store of exactly this size, which neither grows nor gives memory back, and read the other experts from the SSD when a step routes them; a size that holds every expert, or `off`, loads them all. Auto loads them all where memory holds them, else gives them what the context leaves, given back down to their floor while requests need it. See [streamed experts](#streamed-experts). |
 | `--sparse-kv-memory` | Auto | Qwen3.8-Flash-Next and Qwen4-35B-A3B: memory for the KV blocks read back from the SSD for requests whose KV is there, e.g. `1200M`; never below its floor; auto takes the memory the history staging already sets aside. See [KV on the SSD](#kv-on-the-ssd). |
-| `--idle-release` | `10m` | Time without a request before the engine unwires its memory and frees the weights, its steps' scratch and the prefix cache's memory, writing the cache to the SSD cache first; the next request restores the weights and the scratch and reads back what it reuses. Without the SSD cache, or where it takes no more writes, the cache is dropped and the next turn prefills it again. `off` keeps all of it, though `POST /v1/memory/release` still frees the weights and the cache. See [weight loading](internals.md#weight-loading). |
+| `--idle-release` | `10m` | Time without a request before the engine unwires its memory and frees the weights, its steps' scratch and the prefix cache's memory, writing the cache to the SSD cache first; the next request restores the weights and the scratch and reads back what it reuses. Without the SSD cache, or where it takes no more writes, the cache is dropped and the next turn prefills it again. `off` keeps all of it, though `POST /v1/memory/release` still frees the weights, the scratch and the cache. See [weight loading](internals.md#weight-loading). |
 | `--max-cache-disk` | `auto` | SSD quota for cached KV pages and states: `auto` follows the volume, a quarter of its free space beyond a floor of 10 GiB (5% of a volume under 200 GiB), at most 32 GiB; a size such as `16G` is held as given while the volume keeps that floor; `0` turns the cache off. Kept for the session, or across restarts with `--persistent-cache`. See [SSD cache](#ssd-cache). |
 | `--max-cache-disk-writes` | `0` (no limit) | The most the SSD cache writes a day, e.g. `200G`. See [SSD cache](#ssd-cache). |
 | `--cache-history-spacing` | `8K` | How far apart, in tokens, the SSD cache writes the points of a conversation's earlier turns once it goes on, from `4K`. A turn regenerated or edited there recomputes from the nearest one: a smaller spacing recomputes less and writes more to the SSD. Needs the SSD cache. |
@@ -273,8 +273,8 @@ suffix of 1024 tokens or an `M` suffix of a million: `100K` is 102,400 tokens an
 and `--max-cache-disk-writes 0`, its default, sets no write budget. Durations
 (`--idle-release`, `--request-timeout`) are seconds, or a number with an `s`,
 `m` or `h` suffix, such as `90s`, `30m` or `1.5h`; `--idle-release off` turns
-the timer off, and only `POST /v1/memory/release` then frees the weights and
-the cache.
+the timer off, and only `POST /v1/memory/release` then frees the weights, the
+steps' scratch and the cache.
 
 ### Network and authentication
 
@@ -284,8 +284,9 @@ The default listener is `127.0.0.1:8000`. To accept LAN connections:
 splash serve --model mlx-community/Qwen3.8-27B-4bit --host 0.0.0.0 --api-key YOUR_KEY
 ```
 
-Connect to the server's LAN IP. Without `--api-key` the start warns that any device
-that can reach it can use it. `--host` selects the IPv4 bind address;
+Connect to the server's LAN IP. Without an API key any device that reaches the
+server can use it; the server warns at startup without one. `--host` selects the
+IPv4 bind address;
 `--allowed-host NAME` accepts an additional HTTP Host name, such as the Mac's
 `.local` name, a custom DNS name or a proxy hostname. It does not change the
 listener or allowlist client IPs. A request that names the server any other way
@@ -296,15 +297,15 @@ such as `https://example.com/splash/`, and strips the path from what it
 forwards: the page names its files and the API relative to its own address, so
 it is opened at the path with its trailing slash.
 
-From a phone on the same network, open the chat page at the server's address,
-such as `http://192.168.1.50:8000/`, and enter the API key when it asks; the
-Mac's `.local` name may not resolve on some Android networks, where its LAN
-address does. Plain HTTP leaves the key and the prompts readable on the network,
-so use it only on a network you trust, and keep the Mac awake: a sleeping Mac
-serves nothing. To reach the server from elsewhere, put it on a private network
-such as Tailscale — `--host 0.0.0.0` with an API key and `--allowed-host` for
-its name there — or behind the HTTPS proxy above. Do not forward its port to
-the internet.
+From a phone on the same network, open the chat page at the server's LAN IP,
+such as `http://192.168.1.50:8000/`, since some Android networks do not resolve
+the Mac's `.local` name; the page asks for the API key. Plain HTTP leaves the
+key and the prompts readable on the network, so use it only on a network you
+trust. The Mac may sleep between requests, and then answers nothing
+([engine restarts and sleep](#engine-restarts-and-sleep)). From elsewhere, reach
+the server over a private network such as Tailscale, with an API key and
+`--allowed-host` for its name there, or through the HTTPS proxy above, not a
+port forwarded from the internet.
 
 `--host unix:PATH` listens on a UNIX socket at `PATH` instead of a TCP port, so
 that the server listens on no IP address and file permissions decide who
@@ -468,9 +469,10 @@ that length and the SSD cache has room for its KV, and otherwise the longest
 context they hold, or the KV memory holds if that is more. `/status` reports
 the bounds under `memory_plan.budget.context_bounds`: the model's `window`,
 one request's KV in memory (`resident`), the longest context the floors hold
-(`spilled`) and the room the SSD cache has for active KV beside every lane's
-state (`disk`), and in `bound` which one sets the limit (`model`, `memory` or
-`disk`). Past 128K tokens a lane's block selection shards through a decode
+(`spilled`), the room the SSD cache has for active KV beside every lane's
+state (`disk`) and the `--max-context` asked for (`asked`, 0 for the automatic
+context), and in `bound` which one sets the limit (`asked`, `model`, `memory`
+or `disk`). Past 128K tokens a lane's block selection shards through a decode
 scratch (8.4 MB at four lanes, 16.8 MB at eight); a start holds it only where
 its context reaches that length, and a relaunch of a `--max-context` past it
 whose plan now holds less gives it back. Where the plan reaches past 128K
@@ -615,7 +617,7 @@ table whose rows the GGUF does not store as the gathers read them (NVFP4,
 which the loader rebuilds, or any table of a rotated GGUF) loads with the
 weights, and the engine refuses a SIZE for it.
 The reservation holds the buffer each thread that reads rows (the 32 readers
-and the two that stage) reads a row's blocks into, 16 KiB for rows up to
+and the one that stages) reads a row's blocks into, 16 KiB for rows up to
 8 KiB. It is not a strict bound on host allocations: prefetch scratch,
 excess vector capacity, job metadata, allocator overhead and reader stacks are
 additional, and oversized stages grow their scratch. Other models ignore a
@@ -663,24 +665,26 @@ size with a warning.
   is dropped. Either way the bytes read are the same, and the gather
   then reads the rows with the table's own kernel, so a row's values are
   computed exactly as from the table.
-- A prefill knows its rows on the CPU and stages them before its command is
-  submitted. A decode cycle's rows are those of the draft's proposals, which
-  only the GPU has: the verify hashes them on the GPU, and a host step of the
-  same command stages them between the hash and the gather while the GPU runs
-  the cycle's work before the PLE layer (its RoPE tables and embedding, the
+- A prefill knows its rows on the CPU, and a host step of its command
+  stages them before its PLE layer while the GPU waits, so that the engine
+  goes on answering the server while a slow volume reads them. A decode
+  cycle's rows are those of the draft's proposals, which only the GPU has:
+  the verify hashes them on the GPU, and a host step of the same command
+  stages them between the hash and the gather while the GPU runs the
+  cycle's work before the PLE layer (its RoPE tables and embedding, the
   streams' start and layer 0), keeping the GPU awake through the stage
   ([Streamed experts](#streamed-experts)).
 - A prefill command reads ahead the rows of the prompt tokens that follow its
-  rows, as many as a command holds, while it runs; the next command's first
-  stage finds them cached or finishes what is still in flight. A read ahead
-  runs only while no stage or expert load reads.
+  rows, as many as a command holds, from its last stage on; the next
+  command's first stage finds them cached or finishes what is still in
+  flight. A read ahead runs only while no stage or expert load reads.
 - A row enters the cache only after the file was found unchanged since it was
   read. The table is read from the source its metadata was parsed from, so a
   new file at its path changes nothing; a write to that file, a failed read
-  (after one retry) or a short file fails the step before the command that
-  requires those rows is submitted. The engine stops as it does for a weight
-  read error, and the server starts it again. A row a read-ahead fails to
-  read is dropped, and the stage that needs it reads it again.
+  (after one retry) or a short file fails the command that requires those
+  rows in its stage. The engine stops as it does for a weight read error, and
+  the server starts it again. A row a read-ahead fails to read is dropped,
+  and the stage that needs it reads it again.
 - The cache counts as fixed runtime memory in the plan
   (`streamed_table_bytes`): the governor charges it beside Metal's
   allocations, and the startup memory audit bounds it by the plan and counts
@@ -737,14 +741,14 @@ off` loads every expert, as a SIZE that holds them all does.
   slots for them, recycled by adaptive replacement (ARC: the experts decode
   steps route again stay while the others pass through, and a prompt's
   experts go first), and reads them from their
-  files into a staging buffer of up to 64 expert places on the engine's SSD
+  files into a staging of a decode cycle's experts on the engine's SSD
   readers, and a repack kernel writes them into their slots before the expert
-  passes over them run. A load of at most 32 rows that routes at most 64
-  experts (such as a single-lane decode step on an 8-active-expert model) is
-  one such round; a load of at most 32 rows that may route more than 64 experts
-  takes as many rounds as needed, and a longer command's loads (more than 32
-  rows) stage half of the staging per round while the other half is read ahead.
-  The kernels find every routed expert through a table of its slot
+  passes over them run. A load of at most 32 rows (a decode step's under
+  `--verify-rows auto`, which never takes more at any lanes, or a prompt
+  chunk's) is one such round; a longer command's loads, a `--verify-rows all`
+  step's of five lanes or more among them, take as many rounds as its rows may
+  route experts, each staging half of the staging while the other half is
+  read ahead. The kernels find every routed expert through a table of its slot
   and the chunks that hold its slots, so resident experts, one chunk of every
   expert, and streamed experts run the same kernels.
 - For ordinary block weights, grouping puts the tiles of resident experts
@@ -770,6 +774,7 @@ off` loads every expert, as a SIZE that holds them all does.
   and the repack kernel builds the slot's planes from them, bitwise those of
   the expert loaded whole. Experts a checkpoint stores otherwise (NVFP4 or FP8
   with a tensor scale, FP8 with block scales, integer codes with zero points,
+  affine codes with F16 scales and biases, which load rounded to bf16,
   16-bit rows loaded in another format, rows the image permutes) are
   built on the CPU. At the
   engine's 32 readers an SSD reads these ranges by their bytes: one range an
@@ -783,8 +788,8 @@ off` loads every expert, as a SIZE that holds them all does.
 - While the GPU repacks a round or runs a layer, the next round's experts or
   the next block's likely experts are read ahead: those the next block's
   router picks from this block's input in a load of a cycle's rows; after a
-  long prefill chunk's last repack, one more host step reads nearly all of the
-  next block's into the whole staging. A load takes the read-ahead over without
+  long prefill chunk's last repack, one more host step reads as many of the
+  next block's as the staging holds. A load takes the read-ahead over without
   waiting for its reads of experts it does not route unless the round needs
   their staging places, and a read ahead of an
   expert no load routes may fail without failing anything. A decode step
@@ -1178,7 +1183,7 @@ restores what one with `auto` computed, or the other way round (`auto` adds no l
 its own). The manifest names each image's path, declared size and
 header, the format each of its tensors loads in (so a model's 16-bit projections loaded
 under `--weights auto` and under `--weights original` keep two caches, and a model without them one), and the SHA-256 of the assembly's `model.json`, which records the
-resolved sources and each linked file's path, size, times and digest
+resolved sources and each linked file's path, size, modification time and digest
 ([Installation](internals.md#installation)). One engine holds a directory at a time;
 another waits 20 s, then uses temporary files, as
 `auto` does when the root's volume is not local or leaves the cache too little
@@ -1189,8 +1194,11 @@ and while the root holds more, as this cache grows or the volume fills, those
 caches are removed, the least recently used first, before this one gives up a
 copy of its own. So two namespaces of one model, such as an `auto` start's and a
 `--activations bf16` start's, share the root's one limit, and the one no running
-server holds goes, least recently used first, when the other needs its room. The
-caches a server may remove are those nobody held when it started. A cache nobody holds when a running server removes it may be
+server holds goes, least recently used first, when the other needs its room. A
+server counts the caches nobody holds each time it measures, so another
+server's cache counts as soon as that server stops. Servers running at once on
+one root each keep to their own limit: none counts or removes a cache another
+holds. A cache nobody holds when a running server removes it may be
 the one another server is starting to open; that start then begins cold.
 Every start, with `--persistent-cache` or without it, removes the namespaces
 under its root (`--cache-dir`, which needs `--persistent-cache`, else the

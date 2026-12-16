@@ -12,11 +12,11 @@
 // stage() copies every distinct row a command reads once into the command's
 // staging and, for each id, the index of its row there. It returns only once
 // every row is in place, so the staging needs no protocol with the GPU: the
-// caller stages before it submits the command that reads them, and no reader
-// writes into it after stage() returned. The calling thread reads rows too,
-// so a stage can finish while readers are blocked on unrelated rows; a stage
-// runs ahead of every read in the background, a prefetch's or a streamed
-// expert's read-ahead.
+// caller stages in a host step of the command, before the work that reads
+// them (metal::EventStep), and no reader writes into it after stage()
+// returned. The calling thread reads rows too, so a stage can finish while
+// readers are blocked on unrelated rows; a stage runs ahead of every read in
+// the background, a prefetch's or a streamed expert's read-ahead.
 //
 // A row enters the cache only after the source file was checked unchanged
 // after it was read. A read is tried once more when it fails (SsdReaders).
@@ -58,11 +58,11 @@ struct SparseRowTable final {
 // The widest row a store takes.
 inline constexpr uint32_t kSparseRowMaximumBytes = 64 << 10;
 // The threads that read a store's rows, each holding a buffer it reads them
-// into as blocks (WeightSource::readFile): the engine's readers, and the two
-// that stage, which read beside them (SsdReaders::run): the host steps that
-// stage a prefill's and a verify's rows (Qwen4Steps), and a margin for a
-// stage on another thread. Stages are serialized (stage()).
-inline constexpr uint32_t kSparseRowReadingThreads = kSsdReaders + 2;
+// into as blocks (WeightSource::readFile): the engine's readers, and the one
+// that stages, which reads beside them (SsdReaders::run): the backend's
+// thread that runs host steps in order (metal::EventStep), a prefill's and a
+// verify's stage among them (Qwen4Steps).
+inline constexpr uint32_t kSparseRowReadingThreads = kSsdReaders + 1;
 
 // How a store reads its source. Production stores read a WeightSource
 // (openRowReader); tests inject failures and delays.

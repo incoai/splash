@@ -4782,8 +4782,12 @@ void testPlacementCountsTheChainItRestoresInMemory() {
     auto states = std::make_shared<OffloadControl>();
     states->ready = true;
     spill.model.offloadTier = states;
-    spill.engine.submit(Spilling::prompt(1, 1, 32, 1));
-    spill.runUntilIdle();
+    // Asked twice, each time Resident, the chain's prompt keeps its replay point, which a copy
+    // ahead writes (Engine::Request::keepsReplayPoint).
+    for (const uint64_t ask : {1, 3}) {
+      spill.engine.submit(Spilling::prompt(ask, 1, 32, 1));
+      spill.runUntilIdle();
+    }
     const EngineRequest turn = Spilling::prompt(2, 1, 56, 1);
     const CacheProbe probe = spill.cache.probe(turn.prompt, {});
     require(probe.restoredChain().size() == 32, "the follow-up turn did not find its first 32 pages cached");
@@ -4800,7 +4804,7 @@ void testPlacementCountsTheChainItRestoresInMemory() {
     spill.runUntil([&] { return std::ranges::find(spill.events.startIds, 2) != spill.events.startIds.end(); },
                    "the turn did not start");
     const SpillRequestsSnapshot counts = spill.engine.snapshot().spill;
-    require(counts.resident == 1 && counts.spill == 1 && counts.converted == 0,
+    require(counts.resident == 2 && counts.spill == 1 && counts.converted == 0,
             "a follow-up turn started Resident on the room its own chain's copies would free");
     spill.engine.cancel(2, 0.0);
     spill.runUntilIdle();

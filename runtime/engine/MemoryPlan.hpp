@@ -204,6 +204,8 @@ struct ModelMemoryProfile final {
   // its routed experts stream (model::kPrefillGroupChunks chunks), zero for
   // a chunk's (kvWindowFloorBlocks).
   uint32_t commandPages = 0;
+  // --max-context, zero for the automatic context (ContextBounds::asked).
+  uint32_t requestedContextTokens = 0;
 
   [[nodiscard]] std::optional<std::string> validationError() const;
   [[nodiscard]] uint64_t fixedRuntimeBytes() const;
@@ -275,19 +277,22 @@ enum class BudgetErrorCode {
 };
 
 // The longest context a request may take, and what bounds it: the model's
-// window (model); the context one request's KV holds resident (memory); and
-// for a spill-capable target the longest one spilling serves, which memory
-// or the SSD cache's room bounds (KvSpillPlan::memoryTokens, diskTokens);
-// memory caps both at 128K once the arenas gave sharded selection's scratch back.
+// window (model); the context one request's KV holds resident (memory); for
+// a spill-capable target the longest one spilling serves, which memory or
+// the SSD cache's room bounds (KvSpillPlan::memoryTokens, diskTokens);
+// memory caps both at 128K once the arenas gave sharded selection's scratch
+// back; and the context the start asks for, none where zero (asked).
 struct ContextBounds final {
   uint32_t window = 0;
   uint32_t resident = 0;
   uint32_t spilled = 0;
   uint32_t disk = 0;
+  uint32_t asked = 0;
 
-  // The window, unless resident KV or spilling holds less of it.
+  // The context asked for, else the window, unless resident KV or spilling
+  // holds less of it.
   [[nodiscard]] uint32_t maximum() const noexcept;
-  // What the maximum is: model, memory or disk.
+  // What the maximum is: asked, model, memory or disk.
   [[nodiscard]] std::string_view bound() const noexcept;
 };
 
@@ -465,12 +470,10 @@ public:
   };
   [[nodiscard]] Warmup warmup(uint32_t runwayPages) const noexcept;
   // Takes the context a first start of `defaultLanes`, the plan of the
-  // default's lanes, would serve, its most capped by `askedTokens`
-  // (--max-context, none uncapped), where it is more than `servedTokens`,
-  // this start's (EngineMemoryBreakdown::defaultLanesContextTokens), and
-  // returns it.
-  uint32_t compareDefaultLanes(const EngineMemoryPlan &defaultLanes, uint32_t servedTokens,
-                               uint32_t askedTokens) noexcept;
+  // default's lanes, would serve, its most (ContextBounds::maximum), where
+  // it is more than `servedTokens`, this start's
+  // (EngineMemoryBreakdown::defaultLanesContextTokens), and returns it.
+  uint32_t compareDefaultLanes(const EngineMemoryPlan &defaultLanes, uint32_t servedTokens) noexcept;
   // Takes the requests the budget runs at once beside one of `servedTokens`
   // and, short of every lane, what one more needs
   // (EngineMemoryBreakdown::concurrentRequests), and returns them.

@@ -2067,6 +2067,9 @@ struct ModelFamilyTests {
         #expect(runtime.preparedLocal(file.path, settings: settings)?.family == "Other")
         settings.draft = nil
         #expect(runtime.preparedLocal(file.path, settings: settings) == nil)
+        // An extended attribute, which moves the file's change time alone, keeps its preparation.
+        try #require(setxattr(file.path, "com.example.splash", "1", 1, 0, 0) == 0)
+        #expect(runtime.preparedLocal(file.path, settings: ServeSettings())?.family == "Flint")
         // Replacing a file at the same path, even at the same size, invalidates both selections.
         try Data(repeating: 4, count: 10).write(to: file, options: .atomic)
         #expect(runtime.preparedLocal(file.path, settings: ServeSettings()) == nil)
@@ -2078,8 +2081,7 @@ struct ModelFamilyTests {
         var info = stat()
         try #require(stat(file.path, &info) == 0)
         func ns(_ time: timespec) -> Int { time.tv_sec * 1_000_000_000 + time.tv_nsec }
-        let source: [String: Any] = ["path": file.path, "bytes": info.st_size,
-                                     "mtime_ns": ns(info.st_mtimespec), "ctime_ns": ns(info.st_ctimespec)]
+        let source: [String: Any] = ["path": file.path, "bytes": info.st_size, "mtime_ns": ns(info.st_mtimespec)]
         let record: [String: Any] = [
             "model": Runtime.localPath(file.path),
             "family": family, "files": ["target": source], "quantizable_weights": true,
@@ -2107,7 +2109,7 @@ struct ModelFamilyTests {
         link = pathlib.Path(sys.argv[sys.argv.index('--models')+1]) / '.selections' / key
         link.mkdir(parents=True, exist_ok=True)
         info = target.stat()
-        source = dict(path=path, bytes=info.st_size, mtime_ns=info.st_mtime_ns, ctime_ns=info.st_ctime_ns)
+        source = dict(path=path, bytes=info.st_size, mtime_ns=info.st_mtime_ns)
         family = 'Qwen4' if target.read_bytes()[0] else 'Other'
         record = dict(model=path, family=family, files=dict(target=source), quantizable_weights=True,
                       reasoning=dict(efforts=['medium','high'], default='medium'))

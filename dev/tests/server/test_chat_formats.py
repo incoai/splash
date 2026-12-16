@@ -1929,19 +1929,66 @@ class InklingPromptTests(unittest.TestCase):
         frontend = self.frontend()
         ask = {"role": "user", "content": "hi"}
         weather = {"function": {"name": "weather"}}
-        for late, error in (
-            ({}, "array"),
-            ([3], "function tools"),
-            ([weather], "duplicate tool name"),
+        for top, late, error in (
+            ([weather], {}, "array"),
+            ([weather], [3], "function tools"),
+            ([weather], [weather, weather], "duplicate tool name"),
+            ([weather, weather], [], "duplicate tool name"),
         ):
-            with self.subTest(late=late), self.assertRaisesRegex(APIError, error):
-                frontend.apply_template(
-                    {
-                        "messages": [ask, {"role": "system", "tools": late}, ask],
-                        "tools": [weather],
-                    },
-                    deadline=fixtures.FOREVER,
-                )
+            with self.subTest(top=top, late=late):
+                with self.assertRaisesRegex(APIError, error):
+                    frontend.apply_template(
+                        {
+                            "messages": [ask, {"role": "system", "tools": late}, ask],
+                            "tools": top,
+                        },
+                        deadline=fixtures.FOREVER,
+                    )
+
+    def test_a_later_declaration_replaces_the_tool_of_its_name(self):
+        """A client whose tool changed declares it again: its calls follow
+        the last definition, strict or not, whichever the first was."""
+        frontend = self.frontend()
+        ask = {"role": "user", "content": "hi"}
+
+        def parameters(unit):
+            return {
+                "type": "object",
+                "properties": {unit: {"type": "string"}},
+                "required": [unit],
+            }
+
+        def weather(unit, strict):
+            return {
+                "function": {
+                    "name": "weather",
+                    "strict": strict,
+                    "parameters": parameters(unit),
+                }
+            }
+
+        named = {"type": "function", "function": {"name": "weather"}}
+        for strict in (True, False):
+            body = {
+                "messages": [
+                    ask,
+                    {"role": "system", "tools": [weather("celsius", not strict)]},
+                    ask,
+                    {"role": "system", "tools": [weather("kelvin", strict)]},
+                    ask,
+                ],
+                "tools": [weather("fahrenheit", not strict)],
+            }
+            for choice in ("auto", named):
+                with self.subTest(strict=strict, choice=choice):
+                    policy = frontend.prepare(
+                        {**body, "tool_choice": choice}, deadline=fixtures.FOREVER
+                    ).tool_policy
+                    self.assertEqual(policy.schemas, {"weather": parameters("kelvin")})
+                    self.assertEqual(
+                        policy.strict, frozenset({"weather"} if strict else ())
+                    )
+                    self.assertEqual(policy.declared, frozenset({"weather"}))
 
     def test_prompt_tokens_are_reused_after_the_last_message(self):
         tokenizer = inkling2_tokenizer()

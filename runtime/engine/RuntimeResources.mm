@@ -209,10 +209,9 @@ DiskTier openDiskTier(const RuntimeResourcesConfig &config, const std::string &c
                       uint64_t quotaBytes, const std::vector<KvFile> &kvFiles, uint32_t kvLabelBytes,
                       uint64_t stateBytes, const model::SlotFile::Options &stateOptions, bool relaunchSpills) {
   DiskTier tier;
-  // The cache root's caches nobody holds, this start's own included, looked
-  // at once: they are room an automatic persistent tier may take, the stale
-  // ones go once this start holds its own, and the rest share the root's
-  // limit with a persistent tier (DiskSpace).
+  // The cache root's caches nobody holds as this start begins, its own
+  // included: they are room an automatic persistent tier may take, and the
+  // stale ones go once this start holds its own.
   const std::vector<CacheDirectory::Idle> rootCaches =
       config.cacheRoot.empty() ? std::vector<CacheDirectory::Idle>{} : CacheDirectory::idle(config.cacheRoot);
   const uint64_t stateSlotBytes = model::SlotFile::slotBytesFor(stateBytes);
@@ -262,12 +261,9 @@ DiskTier openDiskTier(const RuntimeResourcesConfig &config, const std::string &c
       tier.budget.reset();
     }
   }
-  // After the open, which holds this start's own cache: a held one stays.
-  // The stale ones go, and the others share the root's limit with the
-  // tier.
-  std::vector<CacheDirectory::Idle> otherCaches = CacheDirectory::removeStale(rootCaches, kStaleCache);
-  std::erase_if(otherCaches,
-                [&](const CacheDirectory::Idle &cache) { return cache.path.filename() == cacheNamespace; });
+  // The stale ones go after the open, which holds this start's own cache: a
+  // held one stays.
+  CacheDirectory::removeStale(rootCaches, kStaleCache);
   if (!tier.budget)
     return tier;
   tier.kv = tier.persistent.kv;
@@ -284,10 +280,10 @@ DiskTier openDiskTier(const RuntimeResourcesConfig &config, const std::string &c
   }
   // The volume sizes the tier before it takes anything back, read through
   // diskVolume, the probe the automatic quota reads it with before the files
-  // open, for the folder they opened in: a persistent tier's root, which holds
-  // the other caches nobody holds too, else the temporary files' directory.
-  // Its links are resolved now, so that a measure after the folder went still
-  // reads the volume that holds the open files.
+  // open, for the folder they opened in: a persistent tier's root, whose
+  // other caches nobody holds each measure counts too, else the temporary
+  // files' directory. Its links are resolved now, so that a measure after the
+  // folder went still reads the volume that holds the open files.
   std::vector<std::shared_ptr<model::SlotFile>> files{tier.states};
   files.insert(files.end(), tier.kv.begin(), tier.kv.end());
   const std::filesystem::path directory =
@@ -299,7 +295,7 @@ DiskTier openDiskTier(const RuntimeResourcesConfig &config, const std::string &c
   tier.space = std::make_unique<DiskSpace>(
       tier.budget, config.cacheDisk.automatic, std::move(files),
       [diskVolume = config.diskVolume, resolved] { return diskVolume(resolved); },
-      tier.persistent.directory ? std::move(otherCaches) : std::vector<CacheDirectory::Idle>{});
+      tier.persistent.directory ? resolved : std::filesystem::path{});
   reportDiskTier(*tier.space, *tier.budget, config.cacheDiskWritesPerDay,
                  tier.persistent.directory
                      ? "persistent files in " + tier.persistent.directory->path().string()
@@ -1105,11 +1101,13 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         stateBytes,
     };
     // A lane's prefill command writes a group of chunks where the routed
-    // experts stream (model::RuntimeGeometry::prefillChunks).
+    // experts stream (model::RuntimeGeometry::prefillChunks). The plan holds
+    // at most --max-context (ContextBounds::asked), not a relaunch's context:
+    // the default lanes' plan a relaunch compares with is a first start's.
     const uint32_t commandPages = loadOptions.expertMemoryBytes ? groupPages : 0;
     ModelMemoryProfile modelProfile{
         loaded.name(), loaded.maximumContextTokens(), loaded.targetKvLayout(config.kvFormat), footprint,
-        config.stateFormat, streamed.plan ? streamed.plan->spill : KvSpillPlan{}, commandPages};
+        config.stateFormat, streamed.plan ? streamed.plan->spill : KvSpillPlan{}, commandPages, requestedContextTokens};
     EngineMemoryPlanResult result = evaluateEngineMemoryPlan(device, modelProfile, config.maximumMemoryBytes);
     while (result.plan && modelProfile.footprint.runtime.holdShardedSelection(asked, result.plan->maximumContextTokens()))
       result = evaluateEngineMemoryPlan(device, modelProfile, config.maximumMemoryBytes);
@@ -1321,7 +1319,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
       const bool expertsCost = stores && fewerStores && storeCosts("routed experts", &StreamedMemoryPlan::expertBytes);
       const bool tableCosts = stores && fewerStores && storeCosts("PLE table", &StreamedMemoryPlan::tableBytes);
       if (!expertsCost && !tableCosts && fewer)
-        if (const uint32_t more = memoryPlan.compareDefaultLanes(*fewer, served, requestedContextTokens))
+        if (const uint32_t more = memoryPlan.compareDefaultLanes(*fewer, served))
           logLine("A concurrency limit of ", config.lanes, " (--max-concurrent-requests) leaves ", served,
                   " tokens of context; ", model::ExecutionLimits::defaultLanes, " would leave ", more, ".");
     }

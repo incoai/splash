@@ -195,7 +195,8 @@ void testCancelledPrefillRecoversFromItsDiskCheckpoint() {
 }
 
 // A final state refused beside another lane's write leaves the disk checkpoint, and the next turn
-// resumes from it, whether the request was cancelled or completed.
+// resumes from it, whether the request was cancelled or completed. The other lane's replay point,
+// of a short prompt that went on from no state, rests a checkpoint beside it once its request ends.
 void testFailedFinalStateKeepsTheDiskCheckpoint() {
   for (bool cancel : {true, false}) {
     test::TestKvStorage storage(512, 4096, 4);
@@ -234,7 +235,7 @@ void testFailedFinalStateKeepsTheDiskCheckpoint() {
                 counters.diskStatePublications == 2 && executor.diskSnapshots == 2 &&
                 events.failedCount == 0,
             "the final state was not refused beside the other lane's write");
-    require(counters.resources.stateCache.checkpointEntries == 1 &&
+    require(counters.resources.stateCache.checkpointEntries == 2 &&
                 counters.resources.stateCache.checkpointRetirements == 0,
             "the final boundary retired the checkpoint it could not replace");
     if (cancel)
@@ -242,7 +243,7 @@ void testFailedFinalStateKeepsTheDiskCheckpoint() {
     executor.stateTier->ready = true;
     runUntilIdle(engine);
     require(engine.snapshot().completed == (cancel ? 1U : 2U) &&
-                cache.snapshot().stateCache.checkpointEntries == 1,
+                cache.snapshot().stateCache.checkpointEntries == 2,
             "the request's end removed the checkpoint its final state did not replace");
     engine.submit(request(612, prompt));
     static_cast<void>(engine.tick(2000));
@@ -252,14 +253,15 @@ void testFailedFinalStateKeepsTheDiskCheckpoint() {
     require(events.starts.back() == 4096 &&
                 executor.restored == 4096 && counters.cancelled == (cancel ? 1U : 0U) &&
                 counters.completed == (cancel ? 2U : 3U) && events.failedCount == 0 &&
-                counters.resources.stateCache.checkpointEntries == 1 &&
+                counters.resources.stateCache.checkpointEntries == 2 &&
                 counters.resources.stateCache.checkpointRetirements == 0,
             "the next turn did not resume from the disk checkpoint and keep it");
   }
 }
 
 // A disk checkpoint stays the recovery point until its successor is published; a retry resumes
-// from it.
+// from it. The other lane's replay point, of a short prompt that went on from no state, rests a
+// checkpoint beside it once its request ends.
 void testDiskCheckpointStaysUntilItsSuccessorIsPublished() {
   test::TestKvStorage storage(512, 4096, 4);
   KvPool pool(storage, 0);
@@ -294,7 +296,7 @@ void testDiskCheckpointStaysUntilItsSuccessorIsPublished() {
   require(counters.checkpointPublicationFailures == 1 && counters.diskStatePublications == 2 &&
               counters.checkpointPublications == 1 && events.failedCount == 0,
           "the next checkpoint was not refused beside the other lane's write");
-  require(counters.resources.stateCache.checkpointEntries == 1 &&
+  require(counters.resources.stateCache.checkpointEntries == 2 &&
               counters.resources.stateCache.checkpointRetirements == 0 &&
               cache.probe(prompt, {}).cachedTokens() == kPrefillCheckpointTokens,
           "a checkpoint that was not published retired the one on disk");
@@ -2586,7 +2588,7 @@ uint64_t stateAtDepth(engine::Cache &cache, const std::vector<uint32_t> &tokens,
 // The checkpoint a head's state keeps below it (Engine::keepsCheckpoint) is a checkpoint still: a persistent tier
 // copies the head behind its request, one of the test's 64-byte states, and leaves the checkpoint in RAM alone. The
 // replay point, 992 tokens past the head, is less than WriteBehind::kMinimumTokens deeper, so it waits for a clean
-// stop.
+// stop; its request went on from no state, so it rests a checkpoint too.
 void testAHeadsKeptCheckpointIsNotWrittenBehind() {
   test::TestKvStorage storage{1024, 4096, 4};
   KvPool pool{storage, 0};
@@ -2620,7 +2622,7 @@ void testAHeadsKeptCheckpointIsNotWrittenBehind() {
               states.diskBytes == 64,
           "write-behind did not copy the head alone, with the replay point waiting (" +
               std::to_string(states.diskBytes) + " bytes on disk)");
-  require(cache.stateResident(stateAtDepth(cache, prompt, kept)) && states.checkpointEntries == 1,
+  require(cache.stateResident(stateAtDepth(cache, prompt, kept)) && states.checkpointEntries == 2,
           "the head's kept checkpoint left RAM");
 }
 

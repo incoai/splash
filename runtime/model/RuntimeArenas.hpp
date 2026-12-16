@@ -597,7 +597,7 @@ class PrefillArena final {
 public:
   PrefillArena(metal::MetalBackend &backend, const RuntimeGeometry &geometry,
                 const ops::ExecutionPlans &operators)
-      : geometry_(geometry), layout_(prefillArenaLayout(geometry, operators)), chunks_(geometry.prefillChunks),
+      : layout_(prefillArenaLayout(geometry, operators)), chunks_(geometry.prefillChunks),
         base_(backend.allocateBuffer(layout_.bytes, metal::BufferStorage::Shared, "qwen-shared-prefill")),
         target_(backend, base_, 0, geometry.target, prefillTargetRows(geometry, operators)) {
     for (uint32_t index = 0; index < prefillTensorCount; ++index) {
@@ -609,28 +609,29 @@ public:
       }
     }
     if (chunks_ > 1) groupCell_ = groupCellBuffers(backend, get(PrefillTensor::GroupCell), geometry.target.stateLayout);
-    writeConstants();
+    writeConstants(geometry);
   }
 
   // The arena's whole buffer, which the runtime's step scratch gives back
   // and takes again (StepScratch).
-  [[nodiscard]] std::vector<metal::MetalBuffer> buffers() const { return {base_}; }
-  // What a prompt's steps find in the arena before any writes there: at
-  // construction, and again once its memory came back (StepScratch).
-  void writeConstants() const {
+  [[nodiscard]] metal::MetalBuffer buffer() const noexcept { return base_; }
+  // What a prompt's steps find in the arena before any writes there, from
+  // the geometry it was built for: at construction, and again once its memory
+  // came back (StepScratch).
+  void writeConstants(const RuntimeGeometry &geometry) const {
     // A target without RoPE has no table of its pairs; its draft's rotates.
     auto *target = static_cast<float *>(
         get(PrefillTensor::TargetInverseFrequencies).contents());
     auto *draft = static_cast<float *>(
         get(PrefillTensor::DraftInverseFrequencies).contents());
-    if ((geometry_.target.rotaryPairs && !target) || !draft)
+    if ((geometry.target.rotaryPairs && !target) || !draft)
       throw std::logic_error("RoPE frequencies are not CPU-visible");
-    if (geometry_.target.rotaryPairs)
-      rotaryInverseFrequencies(geometry_.target.rotaryTheta, geometry_.target.rotaryPairs,
-                               geometry_.target.ropeScaling, {target, geometry_.target.rotaryPairs});
-    for (uint32_t dim = 0; dim < geometry_.draftRotaryPairs(); ++dim) {
-      draft[dim] = std::pow(geometry_.draft.rotaryTheta,
-                            -static_cast<float>(dim) / geometry_.draftRotaryPairs());
+    if (geometry.target.rotaryPairs)
+      rotaryInverseFrequencies(geometry.target.rotaryTheta, geometry.target.rotaryPairs,
+                               geometry.target.ropeScaling, {target, geometry.target.rotaryPairs});
+    for (uint32_t dim = 0; dim < geometry.draftRotaryPairs(); ++dim) {
+      draft[dim] = std::pow(geometry.draft.rotaryTheta,
+                            -static_cast<float>(dim) / geometry.draftRotaryPairs());
     }
     // Split projections return their counters to zero; they start there.
     if (const metal::MetalBuffer counters = get(PrefillTensor::LinearCounters))
@@ -675,7 +676,6 @@ public:
   [[nodiscard]] uint64_t bytes() const noexcept { return layout_.bytes; }
 
 private:
-  RuntimeGeometry geometry_;
   PrefillArenaLayout layout_;
   uint32_t chunks_ = 1;
   metal::MetalBuffer base_;
@@ -879,7 +879,7 @@ public:
         base_(backend_.allocateBuffer(decodeArenaBaseBytes(geometry_, operators), metal::BufferStorage::Shared,
                                       "qwen-shared-decode")),
         target_(backend_, base_, 0, geometry_.target, decodeTargetRows(geometry_, operators)),
-        held_(decodeArenaLanes(geometry_, operators)) {
+        held_(decodeArenaLanes(geometry_, operators)), buffers_{base_} {
     if (held_ > kLaneCount)
       throw std::logic_error("decode arena holds more lanes than its slices");
     auto sizes = decodeTensorBytes(geometry_, operators);
@@ -903,9 +903,11 @@ public:
     }
     if (cursor != decodeArenaBaseBytes(geometry_, operators))
       throw std::logic_error("decode arena mismatch");
-    // Each scratch buffer takes whole host pages (decodeArenaBytes).
+    // Each scratch buffer takes whole host pages (decodeArenaBytes) and joins
+    // the arena's buffers.
     const auto allocate = [&](uint64_t bytes, metal::BufferStorage storage, const char *label) {
-      return bytes ? backend_.allocateBuffer(alignUp(bytes), storage, label) : metal::MetalBuffer{};
+      return bytes ? buffers_.emplace_back(backend_.allocateBuffer(alignUp(bytes), storage, label))
+                   : metal::MetalBuffer{};
     };
     gateScratch_ = allocate(gateScratchBytes(geometry_, operators), metal::BufferStorage::Private,
                             "qwen-gate-scratch");
@@ -921,25 +923,14 @@ public:
     linearScratch_.rotated = allocate(linearSize.rotated, metal::BufferStorage::Private, "linear-rotated");
     linearScratch_.loraDown = allocate(linearSize.loraDown, metal::BufferStorage::Private, "linear-lora-down");
     linearScratch_.loraRows = allocate(linearSize.loraRows, metal::BufferStorage::Private, "linear-lora-rows");
-    linearCounterBytes_ = linearSize.counters;
     bytes_ = decodeArenaBytes(geometry_, operators);
     writeConstants();
   }
 
   // The arena's whole buffers, which the runtime's step scratch gives back
-  // and takes again (StepScratch): its base and its gate and linear scratch,
-  // a field no plan uses empty.
-  [[nodiscard]] std::vector<metal::MetalBuffer> buffers() const {
-    return {base_,
-            gateScratch_,
-            linearScratch_.input,
-            linearScratch_.sums,
-            linearScratch_.partials,
-            linearScratch_.counters,
-            linearScratch_.rotated,
-            linearScratch_.loraDown,
-            linearScratch_.loraRows};
-  }
+  // and takes again (StepScratch): its base and every scratch buffer it
+  // allocated.
+  [[nodiscard]] const std::vector<metal::MetalBuffer> &buffers() const noexcept { return buffers_; }
   // What a decode step finds in the arena before any writes there: at
   // construction, and again once its memory came back (StepScratch).
   void writeConstants() const {
@@ -949,8 +940,8 @@ public:
         all(DecodeTensor::TargetVocabularyArrivals);
     std::memset(arrivals.contents(), 0, arrivals.sizeBytes());
     // Split projections return their counters to zero; they start there.
-    if (linearCounterBytes_)
-      std::memset(linearScratch_.counters.contents(), 0, linearCounterBytes_);
+    if (linearScratch_.counters)
+      std::memset(linearScratch_.counters.contents(), 0, linearScratch_.counters.sizeBytes());
   }
 
   // The lanes the arena holds (QwenTargetGeometry::lanes).
@@ -1053,10 +1044,9 @@ private:
   std::array<std::array<metal::MetalBuffer, decodeTensorCount>, kLaneCount> slices_{};
   std::array<uint64_t, decodeTensorCount> offsets_{};
   std::array<uint64_t, decodeTensorCount> sizes_{};
+  std::vector<metal::MetalBuffer> buffers_;
   metal::MetalBuffer gateScratch_;
   ops::LinearScratch linearScratch_;
-  // The bytes of the linear scratch's counters some plan uses, none without.
-  uint64_t linearCounterBytes_ = 0;
   uint64_t bytes_ = 0;
 };
 

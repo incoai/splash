@@ -106,6 +106,35 @@ void testAContextCappedForTheScratchItLacksIsBoundByMemory() {
           "the memory plan in /status does not name memory as the bound of a context capped for the scratch: " + json);
 }
 
+// A start asked for less context than its plan holds (--max-context) serves
+// that, and its plan says so (#1201): the context asked for is its most,
+// which its bound names beside the bounds of what it holds, in the breakdown
+// a failed start prints and in the memory plan in /status. Asked for more
+// than memory holds, memory bounds it, as the start's refusal says.
+void testAnAskedContextBoundsThePlan() {
+  ModelMemoryProfile profile = model();
+  const EngineMemoryPlan whole = test::requireMemoryPlan(device(), profile);
+  profile.requestedContextTokens = 65'536;
+  const EngineMemoryPlan asked = test::requireMemoryPlan(device(), profile);
+  const ContextBounds &bounds = asked.breakdown().contextBounds, &held = whole.breakdown().contextBounds;
+  require(whole.maximumContextTokens() > 65'536 && asked.maximumContextTokens() == 65'536 &&
+              bounds.bound() == "asked" && bounds.window == held.window && bounds.resident == held.resident,
+          "a plan asked for 64K of the " + std::to_string(whole.maximumContextTokens()) + " tokens it holds served " +
+              std::to_string(asked.maximumContextTokens()) + " bound by " + std::string(bounds.bound()));
+  const std::string json = test::jsonOf(asked);
+  require(asked.breakdown().describe().find("context: 65536 tokens (asked; window 262144, resident " +
+                                            std::to_string(held.resident)) != std::string::npos &&
+              json.find("{\"valid\":true,\"maximum_context_tokens\":65536,") != std::string::npos &&
+              json.find("\"disk\":0,\"asked\":65536,\"bound\":\"asked\"}") != std::string::npos,
+          "the breakdown or the memory plan in /status does not give the context asked for: " + json);
+  profile.requestedContextTokens = 262'144;
+  profile.footprint.runtime.shardedSelection = false;
+  profile.footprint.runtime.contextCapTokens = 131'072;
+  const EngineMemoryPlan capped = test::requireMemoryPlan(device(), profile);
+  require(capped.maximumContextTokens() == 131'072 && capped.breakdown().contextBounds.bound() == "memory",
+          "a plan asked for more than memory holds was not bound by memory");
+}
+
 // What the budget holds a lone request beside more than its lane's state is
 // its KV capacity less the speculative scratch beside nothing, and an extent's
 // tokens less beside an extent's bytes, windowed or not.
@@ -976,12 +1005,14 @@ void testEightLanesArePlannedAsEight() {
             std::string("eight lanes of the 35B on the ") + mac.name + " were not planned as eight");
     require((eight.maximumContextTokens() < four.maximumContextTokens()) == costs,
             std::string("eight lanes of the 35B on the ") + mac.name + (costs ? " cost no" : " cost") + " context");
-    eight.compareDefaultLanes(four, eight.maximumContextTokens(), 0);
+    eight.compareDefaultLanes(four, eight.maximumContextTokens());
     require(b.defaultLanesContextTokens == (costs ? four.maximumContextTokens() : 0),
             std::string("eight lanes of the 35B on the ") + mac.name + " did not carry four lanes' context");
     // A --max-context both hold is served alike: nothing to say.
-    eight.compareDefaultLanes(four, 65'536, 65'536);
-    require(b.defaultLanesContextTokens == 0,
+    ModelMemoryProfile askedFour = target.profile(), askedEight = wide.profile();
+    askedFour.requestedContextTokens = askedEight.requestedContextTokens = 65'536;
+    require(!test::requireMemoryPlan(deviceOf(mac), askedEight)
+                 .compareDefaultLanes(test::requireMemoryPlan(deviceOf(mac), askedFour), 65'536),
             std::string("eight lanes of the 35B on the ") + mac.name + " said a cost a 64K context does not pay");
   }
 }
@@ -1697,10 +1728,19 @@ void testResidentContextIsWhatALoneStartTakes() {
 }
 
 // A disk bound below the resident context leaves the resident context, and
-// names what bounds the maximum.
+// names what bounds the maximum: a context asked for that the plan holds
+// names the ask, one it does not hold the plan's bound, and no context, where
+// none is asked for, memory.
 void testContextBoundNames() {
+  const ContextBounds asked{.window = 1'010'000, .resident = 60'000, .spilled = 1'010'000, .disk = 1'010'000,
+                            .asked = 262'144};
   require(ContextBounds{.window = 262'144, .resident = 300'000}.bound() == std::string_view("model") &&
               ContextBounds{.window = 262'144, .resident = 100'000}.bound() == std::string_view("memory") &&
+              ContextBounds{.window = 262'144}.bound() == std::string_view("memory") &&
+              asked.maximum() == 262'144 && asked.bound() == std::string_view("asked") &&
+              ContextBounds{.window = 1'010'000, .resident = 60'000, .spilled = 1'010'000, .disk = 400'000,
+                            .asked = 500'000}
+                      .bound() == std::string_view("disk") &&
               ContextBounds{.window = 1'010'000, .resident = 60'000, .spilled = 1'010'000, .disk = 400'000}.bound() ==
                   std::string_view("disk") &&
               ContextBounds{.window = 1'010'000, .resident = 60'000, .spilled = 500'000, .disk = 900'000}.bound() ==
@@ -1772,6 +1812,7 @@ int main() {
     testUnifiedElasticBudget();
     testTheContextBesideMoreIsTheCapacityLessWhatItTakes();
     testAContextCappedForTheScratchItLacksIsBoundByMemory();
+    testAnAskedContextBoundsThePlan();
     testTheRequestsRunAtOnceAreTheLanesWhoseStatesFitBesideOne();
     testBf16BudgetAndStatus();
     testStateFormatStatus();

@@ -1,6 +1,7 @@
 #include "engine/DiskSpace.hpp"
 
 #include "StderrLine.hpp"
+#include "engine/CacheDirectory.hpp"
 
 #include <fcntl.h>
 #include <sys/mount.h>
@@ -10,7 +11,6 @@
 #include <cstdio>
 #include <filesystem>
 #include <stdexcept>
-#include <system_error>
 #include <utility>
 
 namespace splash::engine {
@@ -93,10 +93,9 @@ std::string gibibytes(uint64_t bytes) {
 DiskSpace::DiskSpace(std::shared_ptr<model::DiskBudget> budget, bool automatic,
                      std::vector<std::shared_ptr<model::SlotFile>> files,
                      std::function<std::optional<DiskVolume>()> readVolume,
-                     std::vector<CacheDirectory::Idle> others)
+                     std::filesystem::path cacheRoot)
     : budget_(std::move(budget)), automatic_(automatic), files_(std::move(files)),
-      readVolume_(std::move(readVolume)),
-      others_(std::make_move_iterator(others.begin()), std::make_move_iterator(others.end())) {
+      readVolume_(std::move(readVolume)), cacheRoot_(std::move(cacheRoot)) {
   if (!budget_ || files_.empty() || !readVolume_)
     throw std::invalid_argument("a disk tier's space needs its budget, a file and its volume's reader");
   measure();
@@ -108,14 +107,12 @@ void DiskSpace::measure() {
   uint64_t own = 0;
   for (const std::shared_ptr<model::SlotFile> &file : files_)
     own += file->allocatedBytes();
-  // Another cache someone removed meanwhile, its owner or the user, holds
-  // nothing any more: counted, it would keep the limit low by its bytes.
-  std::erase_if(others_, [](const CacheDirectory::Idle &cache) {
-    std::error_code error;
-    return !std::filesystem::exists(cache.path, error) && !error;
-  });
+  // The root's other caches as they are now: one its server left since the
+  // last measure counts, and one someone removed or took since does not.
+  const std::vector<CacheDirectory::Idle> others =
+      cacheRoot_.empty() ? std::vector<CacheDirectory::Idle>{} : CacheDirectory::idle(cacheRoot_);
   othersBytes_ = 0;
-  for (const CacheDirectory::Idle &cache : others_)
+  for (const CacheDirectory::Idle &cache : others)
     othersBytes_ += cache.bytes;
   heldBytes_ = own + othersBytes_;
   if (volume_)
@@ -146,14 +143,13 @@ void DiskSpace::measure() {
                                  ? diskLimitBytes(quota, volume_->availableBytes, heldBytes_, floor)
                                  : activeLimit;
   // The root holds more than its limit: another model's cache nobody holds
-  // goes, the oldest first, before a copy of this one's. One someone took
-  // meanwhile is that process's to count.
-  while (!others_.empty() && own + othersBytes_ > rootLimit) {
-    const CacheDirectory::Idle oldest = std::move(others_.front());
-    others_.pop_front();
-    othersBytes_ -= oldest.bytes;
-    if (CacheDirectory::remove(oldest))
-      logLine("Persistent cache: removed ", oldest.path.string(), " (", gibibytes(oldest.bytes),
+  // goes, the oldest first, before a copy of this one's. One someone took or
+  // used since it was listed stays, and counts again at the measure that
+  // next finds nobody holds it.
+  for (auto oldest = others.begin(); oldest != others.end() && own + othersBytes_ > rootLimit; ++oldest) {
+    othersBytes_ -= oldest->bytes;
+    if (CacheDirectory::remove(*oldest))
+      logLine("Persistent cache: removed ", oldest->path.string(), " (", gibibytes(oldest->bytes),
               "), the oldest cache nobody holds, to keep the cache root within ",
               gibibytes(rootLimit), ".");
   }

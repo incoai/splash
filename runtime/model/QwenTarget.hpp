@@ -546,10 +546,11 @@ public:
   // buffers: what this returns of it is unread.
   //
   // With the first layer, it first writes the inputs the target makes of
-  // the chunks' tokens on the CPU and stages a streamed table's rows of
-  // them, and starts reading ahead the rows of the prompt rows after them:
-  // the command is submitted once it returns, while no other command
-  // reading the target's prefill scratch is in flight.
+  // the chunks' tokens on the CPU: the command is submitted once it returns,
+  // while no other command reading the target's prefill scratch is in
+  // flight. A host step of the command stages each chunk's rows of a
+  // streamed table before the layer that gathers them, and the last chunk's
+  // starts reading ahead the rows of the prompt rows after them.
   [[nodiscard]] virtual std::vector<metal::MetalBuffer> addPrefill(metal::CommandGraph &graph,
                                                                    std::span<const QwenTargetPrefillChunk> chunks,
                                                                    const kv::PageStorage &kv, SpilledKvReads &spilled,

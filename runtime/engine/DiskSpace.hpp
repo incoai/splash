@@ -1,10 +1,8 @@
 #pragma once
 
-#include "engine/CacheDirectory.hpp"
 #include "model/SlotFile.hpp"
 
 #include <cstdint>
-#include <deque>
 #include <filesystem>
 #include <functional>
 #include <limits>
@@ -91,10 +89,11 @@ automaticDiskRefusal(const std::optional<DiskVolume> &volume, uint64_t heldBytes
 // a size and a quarter of the room for the automatic quota (diskLimitBytes);
 // off a local volume the quota is both. In a persistent cache's root one
 // limit bounds every namespace together, and the tier may use all of it: the
-// others nobody holds count among what the tier holds, and while the root
-// holds more than its limit they go, oldest first, before the tier gives up
-// a copy of its own; one someone else removed stops counting at the next
-// measure. A write that found the volume full while the volume shows room
+// others nobody holds as it measures count among what the tier holds, and
+// while the root holds more than its limit they go, oldest first, before the
+// tier gives up a copy of its own. One another process holds is that
+// process's to count, so tiers on one root at once each keep their own
+// limit. A write that found the volume full while the volume shows room
 // above the floor, or on a volume whose free space the tier does not follow,
 // met a limit the measure cannot see (a volume quota, a disk image whose
 // host is full) or a volume that filled and freed again before the measure.
@@ -106,13 +105,14 @@ class DiskSpace final {
 public:
   // The budget's quota is the automatic one (--max-cache-disk auto) or, not
   // `automatic`, a size. The files live on one volume, which `readVolume`
-  // reads, empty when it cannot be measured; `others` are the root's
-  // namespaces nobody holds (CacheDirectory::idle), oldest first, none for
-  // temporary files. Measures the volume.
+  // reads, empty when it cannot be measured. A persistent tier's are in a
+  // namespace it holds under `cacheRoot`, whose other namespaces nobody
+  // holds (CacheDirectory::idle) each measure counts; temporary files are
+  // under none (empty). Measures the volume.
   DiskSpace(std::shared_ptr<model::DiskBudget> budget, bool automatic,
             std::vector<std::shared_ptr<model::SlotFile>> files,
             std::function<std::optional<DiskVolume>()> readVolume,
-            std::vector<CacheDirectory::Idle> others = {});
+            std::filesystem::path cacheRoot = {});
   DiskSpace(const DiskSpace &) = delete;
   DiskSpace &operator=(const DiskSpace &) = delete;
 
@@ -134,7 +134,7 @@ private:
   bool automatic_;
   std::vector<std::shared_ptr<model::SlotFile>> files_;
   std::function<std::optional<DiskVolume>()> readVolume_;
-  std::deque<CacheDirectory::Idle> others_;
+  std::filesystem::path cacheRoot_;
   uint64_t othersBytes_ = 0;
   std::optional<DiskVolume> volume_;
   uint64_t heldBytes_ = 0;

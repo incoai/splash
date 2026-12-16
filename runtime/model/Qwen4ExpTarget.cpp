@@ -173,7 +173,11 @@ std::vector<metal::MetalBuffer> Qwen4ExpTarget::addPrefill(metal::CommandGraph &
       step.ffn.laneRows = step.buffers.laneRows;
     }
   }
-  if (begins && !chunks.front().decode) steps_.readAhead(chunks);
+  // The last step's stage reads the next command's rows ahead, in the pass
+  // that runs the PLE layer.
+  const uint32_t ple = weights_.layout.pleLayer;
+  if (!chunks.front().decode && layers.first <= ple && ple < layers.end)
+    steps.back().readAhead = steps_.readAhead(chunks);
   return addPrefillLayers(std::span(steps), *this, layers);
 }
 
@@ -249,7 +253,7 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
     const ops::NgramShape ps = ngramShape(geometry_);
     const ops::Linear &linear = this->linear(step);
     // A decode step staged its rows beside its input (addVerifyInput).
-    if (!step.decode) steps_.addPrefillStage(step.graph, h, rows * geometry_.pleHeads());
+    if (!step.decode) steps_.addPrefillStage(step.graph, h, rows * geometry_.pleHeads(), std::move(step.readAhead));
     addPleGather(step.graph, h, rows * geometry_.pleHeads());
     linear.addProjection(step.graph, h.pleRows, ple.key, h.gate, rows, b.linearScratch);
     linear.addProjection(step.graph, h.pleRows, ple.value, h.pleValue, rows, b.linearScratch);
@@ -698,7 +702,7 @@ QwenTargetScratchBytes qwenTargetScratchBytes(const Qwen4ExpLayout &layout, cons
 }
 
 // A stage takes a prefill chunk's table rows, pleHeads() for each of its
-// rows (Qwen4Steps::preparePrefill), and the read-ahead of the next prefill
+// rows (Qwen4Steps::addPrefillStage), and the read-ahead of the next prefill
 // command, a group's chunks at most (Qwen4Steps::readAhead), may have them
 // queued or in flight beside a chunk's more.
 SparseRowStoreOptions streamedTableRows(const Qwen4ExpLayout &layout) {

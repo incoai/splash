@@ -100,10 +100,13 @@ loader reads it, and the server holds it while it runs, as `test-http-real`
 does across the servers it starts, so a
 concurrent installation cannot collect the assembly they serve. It is local
 installation metadata, not a file model publishers supply. It records each
-file's path, size, times and digest: a Hub cache file's is the blob's name,
-any other file's its SHA-256, which an assembly that replaces another keeps
-for each file it still links unchanged in path, size and times, so only a
-new or changed file is read for it, before the installation lock is taken.
+file's path, size, modification time and digest: a Hub cache file's is the
+blob's name, any other file's its SHA-256, which an assembly that replaces
+another keeps for each file it still links unchanged in path, size and
+modification time, so only a new or changed file is read for it, before the
+installation lock is taken. A file's change time is not recorded: it also
+moves when only the file's attributes change (an extended attribute, a
+permission, another link).
 
 Installation resolves each source's revision to a commit once, downloads by
 that commit and records it in `model.json`, so a repository update cannot mix
@@ -188,8 +191,8 @@ runtime pins. The agents the agent commands start do not inherit it.
 `hub.Repository.resolve` alone decides whether a start asks the Hub
 ([Revisions](server.md#revisions)), each request within `hub.HUB_TIMEOUT`:
 
-- The installed commits: the assembly's links, sizes and times are checked and
-  it starts. It is re-assembled first when the draft's repository moved (its
+- The installed commits: the assembly's links, sizes and modification times
+  are checked and it starts. It is re-assembled first when the draft's repository moved (its
   default branch, or the branch `--draft-revision` names; a commit never
   moves) or
   this release changed the GGUF metadata adapter, from the snapshots it links
@@ -443,16 +446,17 @@ N s`. The governor admits each image's memory
 (`MemoryGovernor::allocationAdmission`) as memory the waiting requests need:
 neither the host's margins nor macOS's warning refuse it, as for a request in
 service, and it fits the engine's limit, since the cache does not grow while the
-engine holds no request; critical pressure refuses it. The [expert
-store](server.md#streamed-experts) comes back at its floor: its floor chunks and
-staging in one part, which fits as the images do, since they were live when it
-was released. Its elastic chunks stay released, and the control pass takes them
-back as it does any chunk given back. A refused image, or one the driver or its
-writer cannot allocate, stays released, and the images before it stay. The
-step scratch comes back after the store, in one part: Metal allocates each of
-its buffers zeroed and its owner writes again what it wrote at construction
-(the RoPE frequencies, the counters and rows that steps leave zero), so the
-next request finds what a start's first request does. The
+engine holds no request; critical pressure refuses it. The step scratch comes
+back next, in one part, and its owners write again what they wrote at
+construction (the RoPE frequencies, the counters and rows that steps leave
+zero), so the next request finds what a start's first request does. The [expert
+store](server.md#streamed-experts) comes back after it at its floor: its floor
+chunks and staging in one part, which fits as the images do, since they were
+live when it was released. Its elastic chunks stay released, and the control
+pass takes them back as it does any chunk given back; the store comes last so
+that its growth never takes the memory every step needs. A refused image, or
+one the driver or its writer cannot allocate, stays released, and the images
+before it stay. The
 requests wait for memory as a start refused memory does, each on its own clock,
 counted in `admission.waiting_memory`: the image is tried again at every tick,
 at least every 0.1 s, and a request fails with `resource_timeout` once the try
@@ -1721,10 +1725,11 @@ kernels compiled for 24 and for 16 query heads over two KV heads
 `_vt` for their token-major values as their pages' commit is):
 a query row attends only to the blocks of 4 tokens its block mask names
 within its causal history, the mask a bitmap per row over the history's
-blocks (`metal/abi/PagedAttention.h`). The rows of a tile (8 of a verify lane's,
-or 8 of a prefill chunk's) attend through one list, the union of
-their blocks in block order, each entry a block and the rows of the tile that
-attend it (`attention_block_lists`, `ops::PagedAttention::addBlockLists`).
+blocks (`metal/abi/PagedAttention.h`). A tile (8 of a verify lane's rows, or
+8 of a prefill chunk's) runs in two parts of 4 rows, a threadgroup each, and
+each part's rows attend through one list, the union of their blocks in block
+order, each entry a block and the rows of the part that attend it
+(`attention_block_lists`, `ops::PagedAttention::addBlockLists`).
 The split kernels (`kernels/shared/sparse_attention.metal`) share a list out
 among their splits in units of 8 blocks, at least 48 a split
 (`SPLASH_SPARSE_SPLIT_BLOCKS`), so that a lane's split count follows its own
@@ -1745,8 +1750,8 @@ selections make, and `pages`), and `--qsa indexer` the indexer itself before
 them; each case reports the mean entries of its lists.
 
 Where some of a verify's listed blocks are on the SSD, a host step after the
-layer's selection resolves each lane's lists, one a tile of its rows at the
-step's lane cap, the lanes' one after another and a tile past a lane's rows
+layer's selection resolves each lane's lists, two a tile of its rows at the
+step's lane cap, the lanes' one after another and a list past a lane's rows
 empty, through the hot block cache (`KvBlockCache::addResolve`) into a
 location per entry: the block's place in
 the cache, or `SPLASH_ATTENTION_PAGED` for a block its page holds. The located
@@ -2527,8 +2532,8 @@ take is skipped, not a stop:
    cells serve no cached state (after two concurrent chats at a 22 GB limit
    another lane's kept beside one in service left 22 cached 4K-token chats
    where 24 fit).
-2. Cached units that free memory now (copied, dead or needing no write, a
-   reply's opportunistic state among them), in the cache's one order
+2. Cached units that free memory now (copied, dead or needing no write, an
+   opportunistic state among them), in the cache's one order
    (`Cache::walkFor`).
 3. Caches the model rebuilds on use: the vision encoder's scratch, images'
    encoded rows, idle history staging, the SSD cache's state staging while
@@ -2656,11 +2661,11 @@ takes (8.5 s for Qwen3.8-27B at Q8_0): while it holds no request, each control
 pass is the host's pass for the whole cache, certain reuse too
 (`MemoryGovernor::setReleased`), repeated as its writes land, so an idle engine
 gives back its cache as well as its weights. Every state a reclaim takes
-from RAM, but a reply's opportunistic state
-(below), is written to the SSD cache first while the tier takes the write, with
-the KV it restores through, so a resume point or a queued chain that goes keeps
-its SSD copy: its turn starts with a restore read rather than a prefill. With
-no SSD cache it is dropped and prefilled again.
+from RAM, but an opportunistic state, a reply's or a replay point's no request
+kept (below), is written to the SSD cache first while the tier takes the write,
+with the KV it restores through, so a resume point or a queued chain that goes
+keeps its SSD copy: its turn starts with a restore read rather than a prefill.
+With no SSD cache it is dropped and prefilled again.
 
 The engine's own optional work (the Index runway's refill with no Spill lane in
 service) takes no unit at all: its rights are the
@@ -2904,8 +2909,9 @@ units that free now past an uncopied one before it waits for that unit's
 write, which stays at the head for copies ahead of need to make.
 
 Reclaim writes every state it evicts to the SSD cache, checkpoints and points
-a conversation went on from too, but a reply's opportunistic state, which it
-drops, and the SSD cache keeps them by its own LRU.
+a conversation went on from too, but an opportunistic state, a reply's or a
+replay point's no request kept, which it drops, and the SSD cache keeps them by
+its own LRU.
 A state's write copies it into the one staging buffer, so while no other write
 holds that buffer its RAM frees at once, and with it the blocks of its chain
 that already have a copy; a claim that cannot wait takes it too. What frees
@@ -3132,6 +3138,23 @@ token resumes instead.
 Until the request ends, suspended or not, that replay point is in use, and so is
 the KV it restores through. When the last request using it ends, the point
 becomes the newest ordinary state; the older points on its chain keep their age.
+
+A point none of its requests keeps (`Engine::Request::keepsReplayPoint`) rests
+an opportunistic checkpoint instead, as a reply's state does (below): a claim
+takes it first and never writes it, and it is no resume point. A request keeps
+its point when its start resumed from a state past its head, as a later turn
+or the same prompt again does; when the point is the head's own state, which
+new conversations start from; or when the point lies
+`WriteBehind::kMinimumTokens` or more past the head, where recomputing it costs
+more than writing it. A one-shot that resumed at its head or before, its point
+under 2,048 tokens past it, so leaves no more than the head's state, and a
+conversation's first turn, which looks like such a one-shot until its second
+turn comes, costs that turn, once its point went, a prefill of under 2,048
+tokens from the head to the point. Kept ordinary, the points of distinct
+one-shots filled a 48 GiB limit's cache with 741 states, 14.44 GiB, none in use
+(#1219), ahead of idle conversations, and a reclaim with an SSD cache wrote each
+there.
+
 The cache gives up in one order, written once (`Cache::phaseAfter`), which the
 walk and its count both read:
 
@@ -3619,6 +3642,19 @@ command, a joining lane can take more than one chunk only if it will
 finish too. This lets short turns share the weight reads of a finishing
 prompt without waiting for several chunks of an unfinished one. The rule
 applies when planning the next command. It never interrupts a pass.
+A command cuts a prompt only after whole attention tiles of eight rows
+(`SPLASH_ATTENTION_TILE_ROWS`) or at the prompt's end: a cut and a joiner's
+rows round up to a tile, a lane's own rows and the pair bound down to one. A
+group command's chunk ends the same way: where a lane's rows run past it, the
+chunk ends after the lane's whole tiles in it, up to seven of its rows empty,
+which count against the command's rows (`model::chunkPartRows`). A
+block-sparse target's attention tile walks its rows' blocks together, so a
+row's rounding follows which rows share its tile; cut so, a prompt's tiles
+are those it has alone, whatever shares its commands. The Neural Engine
+split's first step is the exception: it ends at half the command's rows
+(`ops::AneFfn::firstStepRows`), wherever that cuts a lane, as the split's
+share of the FFN follows the command's rows too; the split takes only targets
+whose FFN layers are all dense.
 A lane whose history holds Index pages reads that
 history in each command, whatever its rows, and holds the history's staging
 while it does. Every pass runs all its lanes, decode commands of any priority
@@ -4050,18 +4086,24 @@ in use, and a limit below what a copy takes makes no room for it at all. Off a
 local volume, or
 one that cannot be measured, the quota is the limit. A persistent tier's limit
 bounds its whole root, and the tier may use all of it: the other caches nobody
-holds, looked at once at start, count among what it holds, and while the root
-holds more than the limit, as the tier grows or the volume shrinks, they go,
-oldest first, before any copy of the tier's. A write that finds the volume
-full (`ENOSPC`, `EDQUOT`) only reports it, and the engine measures the volume
-at its next poll of transfers, once the writes that landed or failed are
-collected. A volume that shows room above the floor, or one the tier does not
-follow, met a limit the measure cannot see, or filled and freed again before
-the measure. The first such write changes nothing; from the second on, the
-limit is capped at what the tier holds then, its live slots, for the rest of
-the process, and each such write lowers the cap again. The files go on taking
-writes, so the tier keeps serving and replaces copies within what it has; only
-a write that fails for another reason stops a file.
+holds, listed again at each measure (`CacheDirectory::idle`), count among what
+it holds, and while the root holds more than the limit, as the tier grows or
+the volume shrinks, they go, oldest first, before any copy of the tier's. One
+another process holds is that process's to count, so tiers on one root at once
+each keep their own limit. Listing takes each cache's lock shared, and removal
+takes it alone, so that tiers listing one root at once each count every cache
+nobody holds: a listing that took the lock alone would hide the cache from the
+other tier's measure, and lower that measure's limit wherever the volume sets
+it. A write that finds the volume full (`ENOSPC`, `EDQUOT`) only reports it,
+and the engine measures the volume at its next poll of transfers, once the
+writes that landed or failed are collected. A volume that shows room above the
+floor, or one the tier does not follow, met a limit the measure cannot see, or
+filled and freed again before the measure. The first such write changes
+nothing; from the second on, the limit is capped at what the tier holds then,
+its live slots, for the rest of the process, and each such write lowers the
+cap again. The files go on taking writes, so the tier keeps serving and
+replaces copies within what it has; only a write that fails for another reason
+stops a file.
 
 The write budget, set only by `--max-cache-disk-writes`
 (`RuntimeResourcesConfig::cacheDiskWritesPerDay`), is a token bucket in the

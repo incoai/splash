@@ -88,6 +88,13 @@ def gguf_variants(root):
         write_target(root / name, fixture(native=True), tensor_table())
 
 
+def change_attributes(path):
+    """Change path's attributes alone, as an extended attribute, a permission
+    or another link does: its change time moves, and its content, size and
+    modification time stay."""
+    os.chmod(path, path.stat().st_mode)
+
+
 class UpstreamTest(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -879,11 +886,12 @@ class UpstreamTest(unittest.TestCase):
         self.assertEqual(record["sources"]["target"]["revision"], "b" * 40)
         self.assertEqual(linked_table(chosen.link), ISTA_TABLES["Q8_0"])
         self.assertNotIn(f"{ISTA}/{ISTA_TABLES['BF16']}", fake.downloads)
-        # So does one that no longer verifies, its files' times changed, as
-        # a copy to another Mac or disk changes them: its record names it.
+        # So does one that no longer verifies, as a copy to another Mac or
+        # disk can change a file's modification time: its record names it.
         record = assembly.verify(chosen.link)
         first = Path(record["files"]["target/" + ISTA_FIRST]["path"]).resolve()
-        os.chmod(first, first.stat().st_mode)
+        times = first.stat()
+        os.utime(first, ns=(times.st_atime_ns, times.st_mtime_ns + 1))
         fake.downloads.clear()
         output, _ = self.prepare(chosen)
         self.assertIn(f"Reinstalling {ISTA}:IQ3_XXS: resolved model file", output)
@@ -3628,13 +3636,66 @@ class UpstreamTest(unittest.TestCase):
         source.write_bytes(b"abce")
         with self.assertRaises(models.ModelError):
             assembly.verify(built)
-        stat = source.stat()
-        record["files"]["weight"].update(
-            mtime_ns=stat.st_mtime_ns, ctime_ns=stat.st_ctime_ns
-        )
+        record["files"]["weight"].update(mtime_ns=source.stat().st_mtime_ns)
         (built / "model.json").write_text(json.dumps(record))
         with self.assertRaisesRegex(models.ModelError, "hash mismatch"):
             assembly.verify(built, full=True)
+
+    def test_a_change_of_attributes_alone_leaves_an_installation_as_it_is(self):
+        # Its files' change times move, and their content, size and
+        # modification time stay: the installation verifies and starts as it
+        # is, without a reinstall.
+        fake_hub(self, self.cache)
+        chosen = selection(self.root)
+        self.prepare(chosen)
+        built = chosen.link.resolve()
+        record = assembly.verify(chosen.link)
+        for entry in record["files"].values():
+            change_attributes(Path(entry["path"]))
+        self.assertEqual(assembly.verify(chosen.link), record)
+        output, _ = self.prepare(chosen)
+        self.assertIn("is already installed", output)
+        self.assertEqual(chosen.link.resolve(), built)
+
+    def test_a_first_install_takes_metadata_whose_attributes_change_meanwhile(self):
+        # A GGUF's derived metadata is recorded before the engine and the
+        # tokenizer are asked about the assembly, which is verified once it
+        # is built: a change of its attributes alone in between keeps the
+        # install.
+        fake = FakeHub(self, self.cache)
+        repo = "someone/Qwen4-35B-A3B-GGUF"
+        fake.publish(repo, "a" * 40, qwen4_gguf)
+        fake.publish(QWEN4.draft_repo, DRAFT_COMMIT, lambda p: draft_dir(p, QWEN4))
+        chosen = selection(self.root, repo + ":Q2_0")
+        reasoning = upstream._reasoning
+
+        def asked(family, files):
+            for path in (chosen.models_root / ".metadata").rglob("*"):
+                change_attributes(path)
+            return reasoning(family, files)
+
+        with mock.patch.object(upstream, "_reasoning", asked):
+            self.prepare(chosen)
+        assembly.verify(chosen.link, full=True)
+
+    def test_a_record_with_change_times_reads_as_one_without(self):
+        # An assembly an earlier release built records its files' change
+        # times too, which no longer say whether a file changed: it verifies,
+        # and starts as it is, keeping what its record holds.
+        fake_hub(self, self.cache)
+        chosen = selection(self.root)
+        self.prepare(chosen)
+        built = chosen.link.resolve()
+        record = assembly.verify(chosen.link)
+        former = json.loads(json.dumps(record))
+        for entry in former["files"].values():
+            entry["ctime_ns"] = 1
+        (built / "model.json").write_text(json.dumps(former))
+        self.assertEqual(assembly.verify(chosen.link), record)
+        self.assertEqual(assembly.recorded(chosen.link), record)
+        output, _ = self.prepare(chosen)
+        self.assertIn("is already installed", output)
+        self.assertEqual(chosen.link.resolve(), built)
 
     def test_verify_rejects_a_record_of_another_shape(self):
         fake_hub(self, self.cache)
