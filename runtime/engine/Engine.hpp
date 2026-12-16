@@ -607,7 +607,7 @@ private:
     std::optional<double> maskRequestedMilliseconds;
     bool replaying = false;
     // Captured once the final prompt chunk completes; emitted with Done.
-    std::vector<float> scoreLogits;
+    ScoreReadout score;
     // The tokens a restore that failed would have resumed from, until the
     // start that follows reports it (ReuseEnd::DiskReadFailed); and the
     // final lookup's restored KV that only the SSD cache held.
@@ -1399,7 +1399,7 @@ private:
   // Whether the lane published a private capture while returning its buffers.
   [[nodiscard]] bool saveStagedReply(Request &request);
   void finish(Request &request, EngineFinishReason reason,
-              std::span<const float> optionLogits);
+              const ScoreReadout &score);
   void finishFailure(Request &request, LaneEnd end);
   // Gives back what a lane holds: the command between its passes that
   // holds it, given up, its planned state boundaries, its

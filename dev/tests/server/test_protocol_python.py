@@ -215,6 +215,20 @@ def engine_events():
         "done_bounded": p.DoneEvent(
             91, p.FinishReason.LENGTH, 4096, 63, 1000, 2000, 3500, (), bounded=True
         ),
+        "done_scored_readout": p.DoneEvent(
+            91,
+            p.FinishReason.STOP,
+            4096,
+            0,
+            1000,
+            0,
+            3500,
+            (1.5, -2.25),
+            16,
+            log_normalizer=12.75,
+            top_token_ids=(7, 3, 11),
+            top_logits=(9.5, 9.25, -1.0),
+        ),
         "error_request": p.ErrorEvent(
             p.FailureClass.REQUEST_ERROR,
             91,
@@ -723,10 +737,6 @@ class ProtocolPythonTests(unittest.TestCase):
                 replace(base, thinking_budget=p.ThinkingBudget(0, (248069,), 248069)),
                 p.IssueCode.INVALID_COUNT,
             ),
-            (
-                replace(base, image_spans=(p.ImageSpan(0, 1, 2, 2, 1, 2),)),
-                p.IssueCode.INVALID_COUNT,
-            ),
         )
         for request, code in cases:
             with self.subTest(request=request):
@@ -736,6 +746,9 @@ class ProtocolPythonTests(unittest.TestCase):
                     lambda request=request: p.serialize_message(request),
                 )
                 self.assertEqual(issue.request_id, request.request_id)
+        # Score requests may carry images: prefill encodes them as for
+        # generation, and the engine asks for their pixels.
+        p.serialize_message(replace(base, image_spans=(p.ImageSpan(0, 1, 2, 2, 1, 2),)))
         # Ordinary generation still requires a positive output budget.
         self.assert_protocol_error(
             p.FailureClass.REQUEST_ERROR,

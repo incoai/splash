@@ -358,6 +358,19 @@ void ggufMoePlans() {
       covers(plans.moeWorkspace(block, kRouterFormat, 2048, StepKind::Prefill), widest.workspace(), 1,
              kMoeWorkspaceFields);
     }
+    // A score request's chunk (split-free) takes no int8 passes and runs the
+    // staged tiles, so where a chunk's int8 passes run 32-row tiles its rows
+    // may run 64-row tiles: the prefill bound holds those plans too.
+    for (MoeShape block : {shape, eightOf128}) {
+      block.int8Experts = true;
+      const MoeWorkspace bound = plans.moeWorkspace(block, kRouterFormat, 2048, StepKind::Prefill);
+      for (const uint32_t rows : {33U, 1024U, 2047U, 2048U}) {
+        const MoePlan score = plans.moe(block, kRouterFormat, rows, StepKind::Prefill, true);
+        require(!score.configuration().int8Passes && score.configuration().stagedTiles,
+                "a split-free MoE plan took the int8 passes or left the staged tiles");
+        covers(bound, score.workspace(), 1, kMoeWorkspaceFields);
+      }
+    }
   }
   rejects([&] { (void)MoE::plan(flint, 2048, MoeConfig{MoeExpertTile::M64}); },
           "no 64-row passes for two shared slices", "a MoE plan of two shared slices on 64-row tiles was accepted");
@@ -367,7 +380,8 @@ void ggufMoePlans() {
 // the device's pages per split (KernelCalibration.hpp): one per 64 pages on
 // Apple9 GPUs of 10 cores or fewer, one per 32 elsewhere. Qwen3.6-35B-A3B's
 // attention: a 512-row chunk after 4K tokens (144 pages), at most 4 splits a
-// tile of its 64, and a 64-row chunk after 32K (1026 pages), at most 32.
+// tile of its 64, and a 64-row chunk after 32K (1026 pages), at most 32. A score
+// request's chunk takes one.
 void prefillSplitsFollowTheDeviceRow() {
   const kv::Layout layout{1, 2, 256};
   struct Expected final {
@@ -386,6 +400,19 @@ void prefillSplitsFollowTheDeviceRow() {
       require(splits == (family == 9 && cores <= 10 ? small : other),
               "a prefill attention plan of family " + std::to_string(family) + ", " + std::to_string(cores) +
                   " cores took " + std::to_string(splits) + " splits");
+      // A score request's chunk (split-free) takes one split, paged and
+      // relative attention alike, so a row sums its history in one order
+      // however its prompt is cut.
+      const kv::Layout relative{1, RelativeAttention::kKvHeads, RelativeAttention::kHeadDimension};
+      require(plans.attention(sequence, 16, layout, plans.sequenceAttentionWorkspace(16, layout), {}, true)
+                          .sequences()[0]
+                          .splits == 1 &&
+                  RelativeAttention::plan(sequence, relative, plans.calibration().attention, Int8Activations::Off,
+                                          RelativeAttention::sequenceWorkspace(relative), {}, StepKind::Prefill, 0,
+                                          true)
+                          .sequences()[0]
+                          .splits == 1,
+              "a split-free attention plan split a sequence's history");
     }
 }
 

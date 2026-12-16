@@ -22,8 +22,8 @@ struct MixLaunch final {
   metal::DispatchSize groups;
   metal::DispatchSize threads;
 };
-MixLaunch launch(BlockResidualShape shape, uint32_t rows) {
-  if (!BlockResidualMix::rowKernels(rows))
+MixLaunch launch(BlockResidualShape shape, uint32_t rows, bool splitFree = false) {
+  if (!BlockResidualMix::rowKernels(rows, splitFree))
     return {"", {rows, shape.queries, 1}, {BLOCK_RESIDUAL_MIX_THREADS, 1, 1}};
   return {"_rows", {rows, 1, 1}, {BLOCK_RESIDUAL_MIX_ROW_THREADS, 1, 1}};
 }
@@ -96,7 +96,7 @@ void addConvolved(metal::CommandGraph &graph, const char *name, const BlockResid
 } // namespace
 
 void BlockResidualMix::addMix(metal::CommandGraph &graph, std::span<const BlockResidualMixInput> mixes,
-                              uint32_t rows) {
+                              uint32_t rows, bool splitFree) {
   if (mixes.empty() || mixes.size() > BLOCK_RESIDUAL_MIX_MAXIMUM_MIXES)
     throw std::invalid_argument("a block residual mix call takes 1 to 2 mixes");
   const BlockResidualMixInput &first = mixes.front();
@@ -135,15 +135,15 @@ void BlockResidualMix::addMix(metal::CommandGraph &graph, std::span<const BlockR
   }
   // A threadgroup a row and query of each mix, or of the _rows kernels a row
   // of each mix.
-  MixLaunch mix = launch(first.shape, rows);
-  mix.groups.y = BlockResidualMix::rowKernels(rows) ? p.mixes : queries;
+  MixLaunch mix = launch(first.shape, rows, splitFree);
+  mix.groups.y = BlockResidualMix::rowKernels(rows, splitFree) ? p.mixes : queries;
   graph.add(instance("block_residual_mix", mix, first.states), std::move(bindings), p, mix.groups, mix.threads);
 }
 
 PreparedInput BlockResidualMix::addMixNorm(metal::CommandGraph &graph, const BlockResidualStates &states,
                                            metal::MetalBuffer queries, std::span<const NormWeights> norms,
                                            std::span<const metal::MetalBuffer> outputs, BlockResidualShape shape,
-                                           uint32_t rows) {
+                                           uint32_t rows, bool splitFree) {
   requireShape(shape, states, rows);
   if (shape.queries > BLOCK_RESIDUAL_MIX_MAXIMUM_NORMS || norms.size() != shape.queries ||
       outputs.size() != shape.queries)
@@ -170,7 +170,7 @@ PreparedInput BlockResidualMix::addMixNorm(metal::CommandGraph &graph, const Blo
     return {};
   }
   const BlockResidualMixParams mix = mixParams(states, shape, rows);
-  const MixLaunch norm = launch(shape, rows);
+  const MixLaunch norm = launch(shape, rows, splitFree);
   graph.add(instance("block_residual_mix_norm", norm, states), std::move(bindings),
             BlockResidualMixesParams{{mix, mix}, 1, 0}, norm.groups, norm.threads);
   return {};

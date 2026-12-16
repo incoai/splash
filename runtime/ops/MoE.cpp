@@ -156,6 +156,20 @@ std::array<uint32_t, Count> passFormats(std::array<uint32_t, Count> formats) {
   return formats;
 }
 
+// A pass's function constants: its formats (passFormats), and with staged
+// tiles (MoeConfig::stagedTiles) constant 6 defined 1 after constants 0-5,
+// which a pass of fewer formats fills with its last.
+template <size_t Count>
+std::vector<uint32_t> passConstants(const std::array<uint32_t, Count> &formats, bool stagedTiles) {
+  static_assert(Count <= 6, "a chained pass decodes at most six formats");
+  std::vector<uint32_t> constants(formats.begin(), formats.end());
+  if (stagedTiles) {
+    constants.resize(6, formats.back());
+    constants.push_back(1);
+  }
+  return constants;
+}
+
 // The expert passes over the grouped tiles `range` names (MOE_TILES_*), each
 // on the grid of those live tiles that the grouping wrote (MoeTileCount),
 // within the column tiles of `group` and maximumTiles(), the routed experts in
@@ -231,7 +245,7 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
               {(group.gate_up_columns + group.down_columns) * tiles, 1, 1},
               metal::IndirectGrid{scratch.tileCount, offsetof(MoeTileCount, chained_grid)},
               {GGUF_STAGED_THREADS * gateUpPartitions, 1, 1});
-    graph.specialize(formats);
+    graph.specialize(passConstants(formats, plan.configuration().stagedTiles));
     graph.addresses(weights.chunks.planes());
     return;
   }
@@ -242,14 +256,14 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
              scratch.expertIntermediate, slots, weights.expertScales, scratch.groupedRoutes},
             gateUpParams, {group.gate_up_columns, tiles, 1}, gateUpGrid,
             {GGUF_STAGED_THREADS * gateUpPartitions, 1, 1});
-  graph.specialize(gateUpFormats);
+  graph.specialize(passConstants(gateUpFormats, plan.configuration().stagedTiles));
   graph.addresses(weights.chunks.planes());
   // Down, projection 2 of the routed experts, which it reaches in the chunks.
   graph.add(kernel(downPartitions) + "_down" + slices,
             {scratch.expertIntermediate, scratch.tileDescriptors, scratch.tileCount, down.shared.plane0,
              down.shared.plane1Slot(), down.shared.meta, scratch.expertOutput, slots, weights.expertScales},
             downParams, {group.down_columns, tiles, 1}, downGrid, {GGUF_STAGED_THREADS * downPartitions, 1, 1});
-  graph.specialize(downFormats);
+  graph.specialize(passConstants(downFormats, plan.configuration().stagedTiles));
   graph.addresses(weights.chunks.planes());
 }
 
