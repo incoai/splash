@@ -1080,11 +1080,11 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   std::shared_ptr<const model::GlpVector> steering;
   if (!config.steerPath.empty()) {
     try {
-      const auto [hidden, layers] = std::visit(
-          [](const auto &layout) { return std::pair<uint32_t, uint32_t>{layout.hiddenSize, layout.layers}; },
+      const auto [hidden, streamWidth, layers] = std::visit(
+          [](const auto &layout) { return std::array<uint32_t, 3>{layout.hiddenSize, layout.streamWidth(), layout.layers}; },
           loaded.descriptor.target);
       steering = std::make_shared<const model::GlpVector>(
-          model::GlpVector::load(config.steerPath, hidden, layers, config.steerAlpha));
+          model::GlpVector::load(config.steerPath, hidden, layers, config.steerAlpha, streamWidth));
       logLine("GLP vector ", config.steerPath.string(), ": ", steering->steeredLayers().size(), " layers, alpha ",
               steering->alpha, ".");
     } catch (const std::exception &error) {

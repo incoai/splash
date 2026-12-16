@@ -193,6 +193,7 @@ void GgufFile::parse(WeightSource &source, uint32_t file, SourceContents content
   for (uint64_t i = 0; i < keyCount; ++i) {
     const std::string key = reader.string();
     if (!keys.insert(key).second) throw GgufError("duplicate GGUF metadata key: " + key);
+    if (first) metadataKeys_.insert(key);
     const uint32_t type = reader.scalar<uint32_t>();
     if (!first) {
       if (key == "split.no") {

@@ -878,14 +878,19 @@ protected:
   }
 
   // The GLP vector a target applies (setSteering): every layer's rank-k
-  // orthonormal directions in one fp32 [layers][rank][hidden] buffer, zero
+  // orthonormal directions in one fp32 [layers][rank][width] buffer, zero
   // for a layer the file does not steer, and each layer, direction's
   // effective alpha (alpha_default * dir_scales[j] * layer_scales[layer]).
+  // `width` is the file's direction width: geometry_.hiddenSize for
+  // hc_fold_pre_engram, and geometry_.streamWidth() for a hyper-connected
+  // target's residual_stream_post_layer (hiddenSize otherwise).
   struct Steering final {
     metal::MetalBuffer directions;
     std::vector<bool> steered;
     std::vector<float> alphas;
     uint32_t rank = 1;
+    uint32_t width = 0;
+    GlpHookPoint hookPoint = GlpHookPoint::ResidualStreamPostLayer;
   };
   // Fills steering_ from `vector`, requiring its hook_point to be
   // `requiredHook` and its geometry to match this target. Shared code's
@@ -893,18 +898,22 @@ protected:
   // a target that cannot arm a hook's full site refuses before calling this.
   void installSteering(const GlpVector &vector, GlpHookPoint requiredHook);
   [[nodiscard]] bool steers(uint32_t layer) const noexcept;
+  [[nodiscard]] bool steersPostLayer(uint32_t layer) const noexcept;
+  [[nodiscard]] bool steersFold(uint32_t layer) const noexcept;
   [[nodiscard]] metal::MetalBuffer steeringDirection(uint32_t layer, uint32_t index) const;
   [[nodiscard]] float steeringAlpha(uint32_t layer, uint32_t index) const;
   // Projects layer `layer`'s fp32 residual `rows` off every direction of the
-  // layer, when the vector steers it. A layer the file does not steer is
-  // untouched.
+  // layer, when a residual_stream_post_layer vector steers it. A layer the
+  // file does not steer is untouched.
   void addSteerRows(PrefillStep &step, uint32_t layer, metal::MetalBuffer rows) const;
   // Applies the layer's stack at a hyper-connection fold: the projection of
   // the streams' mean, subtracted from every copy of `streams`
-  // ([rows][streams][hidden] fp32).
+  // ([rows][streams][hidden] fp32), when an hc_fold_pre_engram vector steers
+  // it.
   void addSteerFold(PrefillStep &step, uint32_t layer, metal::MetalBuffer streams) const;
   // Arms the layer's bf16 block writer (attention o_proj / wo_b, or a GDN
-  // mixer's output) with the layer's stack before it deposits into streams.
+  // mixer's output) with the layer's stack before it deposits into streams,
+  // when an hc_fold_pre_engram vector steers it.
   void addSteerWriter(PrefillStep &step, uint32_t layer, metal::MetalBuffer rows) const;
   std::optional<Steering> steering_;
 

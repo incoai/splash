@@ -5,11 +5,13 @@
 #include "TestFiles.hpp"
 #include "TestCheckpoint.hpp"
 #include "TestDrafts.hpp"
+#include "TestGguf.hpp"
 #include "TestStderr.hpp"
 #include "engine/Bootstrap.hpp"
 #include "engine/RuntimeResources.hpp"
 #include "engine/Engine.hpp"
 #include "engine/MemoryPlan.hpp"
+#include "model/GgufFile.hpp"
 #include "model/ModelSizing.hpp"
 #include "model/Qwen4Exp.hpp"
 #include "model/Runtime.hpp"
@@ -2306,6 +2308,66 @@ std::unique_ptr<model::Runtime> runtimeOf(RuntimeResources &resources) {
   return runtime;
 }
 
+// A one-direction GLP project file for a target of `directionWidth` values a
+// direction at layer 1.
+std::filesystem::path writeGlpVector(const std::filesystem::path &path, uint32_t specVersion,
+                                     std::string_view hook, uint32_t directionWidth) {
+  const std::vector<test::gguf::Key> keys{test::gguf::stringKey("glp.mode", "project"),
+                                          test::gguf::uint32Key("glp.spec_version", specVersion),
+                                          test::gguf::stringKey("glp.hook_point", hook),
+                                          test::gguf::uint32Key("glp.rank", 1)};
+  test::gguf::Bytes data;
+  data.reserve(uint64_t{directionWidth} * sizeof(float));
+  for (uint32_t index = 0; index < directionWidth; ++index) test::gguf::append<float>(data, index == 0 ? 1.0F : 0.0F);
+  const std::vector<test::gguf::Tensor> tensors{
+      {"direction.1", {directionWidth}, model::ggml::kF32, std::move(data)}};
+  test::writeFile(path, test::gguf::file(keys, tensors));
+  return path;
+}
+
+// A Qwen4 target loads and applies a residual_stream_post_layer vector at its
+// concatenated stream width and an hc_fold_pre_engram vector at its hidden
+// width; a Qwen3.5 target's residual remains its hidden width. A residual
+// file at the hidden width is refused before the target is made.
+void testGLPResidualStreamWidths(const char *metallibPath) {
+  {
+    const test::TemporaryDirectory root("splash-glp-qwen4-stream");
+    RuntimeResourcesConfig config = flashNextConfig(metallibPath, root.path());
+    const auto &layout = std::get<model::Qwen4ExpLayout>(config.model.target);
+    config.steerPath = writeGlpVector(root.path() / "stream.gguf", 1, "residual_stream_post_layer",
+                                      layout.streamWidth());
+    {
+      const std::unique_ptr<RuntimeResources> resources = RuntimeResources::create(config, 0);
+      const std::unique_ptr<model::Runtime> runtime = runtimeOf(*resources);
+      require(static_cast<bool>(runtime), "a Qwen4 residual_stream_post_layer vector at stream width did not apply");
+    }
+    config.steerPath =
+        writeGlpVector(root.path() / "narrow.gguf", 1, "residual_stream_post_layer", layout.hiddenSize);
+    rejects([&] { static_cast<void>(RuntimeResources::create(config, 0)); }, "residual stream width",
+            "a Qwen4 residual vector at hidden width was accepted");
+  }
+  {
+    const test::TemporaryDirectory root("splash-glp-qwen4-fold");
+    RuntimeResourcesConfig config = flashNextConfig(metallibPath, root.path());
+    const auto &layout = std::get<model::Qwen4ExpLayout>(config.model.target);
+    config.steerPath = writeGlpVector(root.path() / "fold.gguf", 3, "hc_fold_pre_engram", layout.hiddenSize);
+    const std::unique_ptr<RuntimeResources> resources = RuntimeResources::create(config, 0);
+    const std::unique_ptr<model::Runtime> runtime = runtimeOf(*resources);
+    require(static_cast<bool>(runtime), "a Qwen4 hc_fold_pre_engram vector at hidden width did not apply");
+  }
+  {
+    const test::TemporaryDirectory root("splash-glp-qwen35");
+    RuntimeResourcesConfig config = loadableConfig(metallibPath, root.path(), "glp-width-test");
+    const auto &layout = std::get<model::Qwen3_8Layout>(config.model.target);
+    config.steerPath =
+        writeGlpVector(root.path() / "residual.gguf", 1, "residual_stream_post_layer", layout.hiddenSize);
+    const std::unique_ptr<RuntimeResources> resources = RuntimeResources::create(config, 0);
+    const std::unique_ptr<model::Runtime> runtime = runtimeOf(*resources);
+    require(static_cast<bool>(runtime),
+            "a Qwen3.5 residual_stream_post_layer vector at hidden width did not apply");
+  }
+}
+
 // A borrowed decode capture is private until its lane ends. Restore the
 // independent copy and compare its continuation with an ordinary capture.
 void testABorrowedReplyRestoresLikeAnOrdinaryCapture(const char *metallibPath) {
@@ -2781,6 +2843,7 @@ int main(int argc, char **argv) {
       testARelaunchKeepsTheLanesNote(argv[1]);
       testSpilledRuntimeBoundary(argv[1]);
       testThePlanCountsTheSpilledKvReadersTables(argv[1]);
+      testGLPResidualStreamWidths(argv[1]);
       {
         const test::TemporaryDirectory root("splash-moe");
         const RuntimeResourcesConfig moe = moeConfig(argv[1], root.path());

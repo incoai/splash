@@ -307,7 +307,10 @@ Splash implements `glp.mode project` at `glp.spec_version` 1, 2 and 3:
 - `1` and `2`, at `glp.hook_point residual_stream_post_layer`: the projection
   applies at every named layer's post-layer residual stream. `direction.1`
   applies at layer 1, and `direction.0`, when present, at layer 0's output.
-  Rank > 1 and `glp.dir_scales` / `glp.layer_scales` require version 2.
+  On a hyper-connected target (Qwen4), the post-layer residual stream is the
+  concatenated stream-major row of `hyperConnections * hiddenSize` values, so
+  `direction.N` holds that width. Rank > 1 and `glp.dir_scales` /
+  `glp.layer_scales` require version 2.
 - `3`, at `glp.hook_point hc_fold_pre_engram` (hyper-connection targets only):
   `direction.N` applies at the fold consuming layer `N`'s FFN write — the
   next layer's fold, or the final fold after the decoder loop for the last
@@ -320,8 +323,10 @@ Splash implements `glp.mode project` at `glp.spec_version` 1, 2 and 3:
   `direction.0` is invalid at a fold site.
 
 Qwen3.8-Flash-Next and Qwen4-35B-A3B have hyper-connection streams and accept
-only `hc_fold_pre_engram` (spec_version 3); they refuse
-`residual_stream_post_layer`. Qwen3.8-27B, Qwen3.6-35B-A3B and Flint accept
+both `residual_stream_post_layer` (directions over the concatenated post-layer
+stream, `hyperConnections * hiddenSize` wide) and `hc_fold_pre_engram`
+(spec_version 3; `hiddenSize`-wide directions over the mean of the streams,
+with the companion writer). Qwen3.8-27B, Qwen3.6-35B-A3B and Flint accept
 only `residual_stream_post_layer`; they refuse `hc_fold_pre_engram`.
 Inkling-2-Mini's residual is a block residual stack rather than multi-copy
 streams, so it cannot arm the fold and companion writer and refuses every GLP
@@ -343,8 +348,9 @@ naming the rule and the value:
 - rank > 1 without `glp.orthonormal=true`, a non-orthonormal basis, a
   direction that is not unit norm (the reader verifies instead of
   renormalizing), a non-finite value, a tensor that is not F32 or not 1-D, a
-  width other than the model's hidden size, an unexpected tensor, or a
-  malformed `glp.dir_scales` / `glp.layer_scales`;
+  width other than the site's direction width (the model's hidden size, or
+  the residual stream's width for `residual_stream_post_layer`), an unexpected
+  tensor, or a malformed `glp.dir_scales` / `glp.layer_scales`;
 - a present `glp.content_sha256` that is malformed or does not match the
   SHA-256 of the exact direction tensor bytes in canonical layer, direction
   order, or a target whose site cannot be applied.

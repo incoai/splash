@@ -38,11 +38,17 @@ gguf::Tensor f32Tensor(std::string name, std::vector<uint64_t> dims, const std::
   return {std::move(name), std::move(dims), splash::model::ggml::kF32, std::move(data)};
 }
 
-// A unit-norm axis direction: axis 0 and axis 1 are orthonormal.
-gguf::Tensor direction(std::string name, uint32_t axis = 0, float scale = 1.0F) {
-  std::vector<float> values(kHidden, 0.0F);
+// A unit-norm axis direction of `width` values: axis 0 and axis 1 are
+// orthonormal.
+gguf::Tensor directionOfWidth(std::string name, uint32_t width, uint32_t axis = 0, float scale = 1.0F) {
+  std::vector<float> values(width, 0.0F);
   values[axis] = scale;
-  return f32Tensor(std::move(name), {kHidden}, values);
+  return f32Tensor(std::move(name), {width}, values);
+}
+
+// A unit-norm axis direction at the model's hidden width.
+gguf::Tensor direction(std::string name, uint32_t axis = 0, float scale = 1.0F) {
+  return directionOfWidth(std::move(name), kHidden, axis, scale);
 }
 
 // A unit-norm direction from raw components (the rest zero).
@@ -237,6 +243,55 @@ void checkV3(const std::filesystem::path &directory) {
           "a v3 residual_stream_post_layer file was not read as the residual site");
 }
 
+// A hyper-connected target's residual_stream_post_layer directions span its
+// concatenated stream-major row (hyperConnections * hiddenSize values), while
+// its hc_fold_pre_engram directions stay one hidden row wide.
+void checkStreamWidth(const std::filesystem::path &directory) {
+  constexpr uint32_t kStreamWidth = 4 * kHidden;
+  const auto residualPath = write(directory, "stream-residual", keys(),
+                                  {directionOfWidth("direction.1", kStreamWidth, 0),
+                                   directionOfWidth("direction.2", kStreamWidth, kHidden + 1)});
+  const GlpVector residual = GlpVector::load(residualPath, kHidden, kLayers, std::nullopt, kStreamWidth);
+  require(residual.hidden == kStreamWidth && residual.direction(1, 0).size() == kStreamWidth &&
+              residual.direction(2, 0).size() == kStreamWidth && residual.direction(1, 0)[0] == 1.0F &&
+              residual.direction(2, 0)[kHidden + 1] == 1.0F,
+          "a residual_stream_post_layer file was not read at the model's stream width");
+
+  const auto hcPath = write(directory, "stream-hc",
+                            with(with(keys(), "glp.spec_version", gguf::uint32Key("glp.spec_version", 3)),
+                                 "glp.hook_point", gguf::stringKey("glp.hook_point", "hc_fold_pre_engram")),
+                            {direction("direction.1", 1)});
+  const GlpVector hc = GlpVector::load(hcPath, kHidden, kLayers, std::nullopt, kStreamWidth);
+  require(hc.hidden == kHidden && hc.direction(1, 0).size() == kHidden && hc.direction(1, 0)[1] == 1.0F,
+          "an hc_fold_pre_engram file did not keep the model's hidden width");
+
+  const auto rank2Keys = with(with(with(keys(), "glp.spec_version", gguf::uint32Key("glp.spec_version", 2)),
+                                   "glp.rank", gguf::uint32Key("glp.rank", 2)),
+                              "glp.orthonormal", gguf::boolKey("glp.orthonormal", true));
+  const auto rank2Path = write(directory, "stream-rank-2", rank2Keys,
+                               {directionOfWidth("direction.1", kStreamWidth, 0),
+                                directionOfWidth("direction.1.1", kStreamWidth, 1)});
+  const GlpVector rank2 = GlpVector::load(rank2Path, kHidden, kLayers, std::nullopt, kStreamWidth);
+  require(rank2.rank == 2 && rank2.hidden == kStreamWidth && rank2.direction(1, 1).size() == kStreamWidth,
+          "a rank-2 residual_stream_post_layer file did not use stream width");
+
+  const auto narrowResidual = write(directory, "stream-residual-narrow", keys(),
+                                    {directionOfWidth("direction.1", kHidden, 0)});
+  rejects([&] { (void)GlpVector::load(narrowResidual, kHidden, kLayers, std::nullopt, kStreamWidth); },
+          "residual stream width is " + std::to_string(kStreamWidth),
+          "a hidden-width residual file was accepted at stream width");
+  const GlpVector singleRow = GlpVector::load(narrowResidual, kHidden, kLayers, std::nullopt, kHidden);
+  require(singleRow.hidden == kHidden && singleRow.direction(1, 0)[0] == 1.0F,
+          "a single-row target's residual file did not remain hidden width");
+
+  const auto wideHc = write(directory, "stream-hc-wide",
+                            with(with(keys(), "glp.spec_version", gguf::uint32Key("glp.spec_version", 3)),
+                                 "glp.hook_point", gguf::stringKey("glp.hook_point", "hc_fold_pre_engram")),
+                            {directionOfWidth("direction.1", kStreamWidth, 0)});
+  rejects([&] { (void)GlpVector::load(wideHc, kHidden, kLayers, std::nullopt, kStreamWidth); },
+          "hidden size is " + std::to_string(kHidden), "a stream-width hc file was accepted at hidden width");
+}
+
 // glp.content_sha256 covers the exact tensor bytes in canonical layer,j order.
 void checkHashes(const std::filesystem::path &directory) {
   const std::vector<gguf::Tensor> canonical{direction("direction.1", 0), direction("direction.1.1", 1),
@@ -380,6 +435,32 @@ void checkRefusals(const std::filesystem::path &directory) {
               gguf::float32Key("glp.alpha_default", std::numeric_limits<float>::quiet_NaN())),
          one, "glp.alpha_default is not a finite float");
 
+  // Array-typed metadata is present, not absent: mode/spec/hook/scales/content
+  // hash arrays are refused rather than defaulted, including skipped string
+  // arrays and long numeric arrays.
+  refuse("mode-array", with(keys(), "glp.mode", gguf::int32ArrayKey("glp.mode", {1})), one,
+         "glp.mode is not a string");
+  refuse("spec-array", with(keys(), "glp.spec_version", gguf::int32ArrayKey("glp.spec_version", {1})), one,
+         "glp.spec_version is not an unsigned integer");
+  refuse("hook-array",
+         with(keys(), "glp.hook_point", gguf::stringArrayKey("glp.hook_point", {"hc_fold_pre_engram"})), one,
+         "glp.hook_point is not a string");
+  refuse("rank-array", with(keys(), "glp.rank", gguf::int32ArrayKey("glp.rank", {1})), one,
+         "glp.rank is not an unsigned integer");
+  refuse("rank-long-array",
+         with(keys(), "glp.rank", gguf::int32ArrayKey("glp.rank", std::vector<int32_t>(1025, 1))), one,
+         "glp.rank is not an unsigned integer");
+  refuse("orthonormal-array", with(keys(), "glp.orthonormal", gguf::boolArrayKey("glp.orthonormal", {true})), one,
+         "glp.orthonormal is not a boolean");
+  refuse("dir-scales-array",
+         with(v2Keys(), "glp.dir_scales", gguf::stringArrayKey("glp.dir_scales", {"1.0"})), one,
+         "glp.dir_scales is not a string");
+  refuse("layer-scales-array",
+         with(v2Keys(), "glp.layer_scales", gguf::stringArrayKey("glp.layer_scales", {"1:0.5"})), one,
+         "glp.layer_scales is not a string");
+  refuse("hash-array", with(keys(), "glp.content_sha256", gguf::stringArrayKey("glp.content_sha256", {"00"})), one,
+         "glp.content_sha256 is not a string");
+
   // A file that is not a GGUF at all.
   const std::filesystem::path text = directory / "text.gguf";
   splash::test::writeFile(text, std::string_view("not a gguf"));
@@ -420,6 +501,7 @@ int main(int argc, char **argv) {
     checkProject(directory.path());
     checkV2(directory.path());
     checkV3(directory.path());
+    checkStreamWidth(directory.path());
     checkHashes(directory.path());
     checkRefusals(directory.path());
     checkFixture(argv[1]);

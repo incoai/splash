@@ -2606,6 +2606,33 @@ void steerTest(MetalBackend &backend) {
     foldOk &= std::fabs(got[i] - want[i]) <= 1e-4f * (1.0f + std::fabs(want[i]));
   check(foldOk, "steer fold: rank-2 projection of the stream mean, subtracted from every copy");
 
+  // The post-layer residual projection reads and writes the full stream-major
+  // row (rows x streams * hidden fp32) as one width, as Qwen4's residual GLP
+  // site applies it.
+  const auto residualInitial = randoms(rng, rows * width, 1.5f);
+  MetalBuffer residual = upload(backend, residualInitial);
+  std::vector<float> dFull(width);
+  for (uint32_t c = 0; c < width; ++c) dFull[c] = float(int((c * 3) % 17) - 8) + 0.0625F;
+  double fullSquares = 0.0;
+  for (const float value : dFull) fullSquares += double{value} * value;
+  for (float &value : dFull) value = static_cast<float>(double{value} / std::sqrt(fullSquares));
+  const MetalBuffer fullDirection = upload(backend, dFull);
+  CommandGraph residualGraph;
+  ops::Steering::addProject(residualGraph, residual, fullDirection, 0.75F, rows, width);
+  run(backend, residualGraph);
+  const auto gotResidual = download<float>(residual, residualInitial.size());
+  bool residualOk = true;
+  for (uint32_t r = 0; r < rows; ++r) {
+    double dot = 0.0;
+    for (uint32_t c = 0; c < width; ++c) dot += double{residualInitial[r * width + c]} * double{dFull[c]};
+    const double coefficient = 0.75 * dot;
+    for (uint32_t c = 0; c < width; ++c) {
+      const double want = double{residualInitial[r * width + c]} - coefficient * double{dFull[c]};
+      residualOk &= std::fabs(gotResidual[r * width + c] - want) <= 1e-4 * (1.0 + std::fabs(want));
+    }
+  }
+  check(residualOk, "steer residual: fp32 projection across the full stream-major row");
+
   // The companion writer reads bf16, projects in fp32 and writes bf16.
   const auto writerInitial = bf16s(randoms(rng, rows * hidden, 1.5f));
   MetalBuffer writer = upload(backend, writerInitial);

@@ -64,7 +64,10 @@ struct GlpVector final {
   // direction's norm, so a strength baked into the data would not mean what a
   // caller expects. The per-direction and per-layer scales still multiply it.
   float alpha = 1.0F;
-  // The model's hidden size and layer count the file was checked against.
+  // The direction width and layer count the file was checked against: the
+  // model's hidden size for hc_fold_pre_engram, and its residual-stream width
+  // for residual_stream_post_layer (hidden, or streams x hidden on a
+  // hyper-connected target).
   uint32_t hidden = 0;
   uint32_t layers = 0;
   // The file's spec_version (1, 2 or 3) and apply site.
@@ -90,20 +93,23 @@ struct GlpVector final {
   std::string baseRevision;
   std::string contentSha256;
 
-  // Reads `path` and validates it against the model's `hidden` and `layers`
-  // (the loaded target's), with `alpha` replacing glp.alpha_default (never
-  // the per-direction or per-layer scales) when given. Throws GlpError for a
-  // file this build cannot apply, naming the rule and the value that broke it.
+  // Reads `path` and validates it against the model's `hidden`, `layers` and
+  // residual `streamWidth` (the loaded target's; zero means hidden), with
+  // `alpha` replacing glp.alpha_default (never the per-direction or per-layer
+  // scales) when given. A residual_stream_post_layer file's directions are
+  // streamWidth values; an hc_fold_pre_engram file's are hidden values.
+  // Throws GlpError for a file this build cannot apply, naming the rule and
+  // the value that broke it.
   [[nodiscard]] static GlpVector load(const std::filesystem::path &path, uint32_t hidden, uint32_t layers,
-                                      std::optional<float> alpha = std::nullopt);
+                                      std::optional<float> alpha = std::nullopt, uint32_t streamWidth = 0);
 
   // The layers the file steers, ascending.
   [[nodiscard]] std::vector<uint32_t> steeredLayers() const;
   // alpha_{layer,index} = alpha * dir_scales[index] * layer_scales[layer].
   // Throws std::out_of_range for a layer or index the vector does not hold.
   [[nodiscard]] float alphaFor(uint32_t layer, uint32_t index) const;
-  // Layer `layer`'s direction `index` (hidden values), empty when the layer is
-  // not steered or the index is past `rank`.
+  // Layer `layer`'s direction `index` (`hidden` values: the site's direction
+  // width), empty when the layer is not steered or the index is past `rank`.
   [[nodiscard]] std::span<const float> direction(uint32_t layer, uint32_t index) const;
 };
 

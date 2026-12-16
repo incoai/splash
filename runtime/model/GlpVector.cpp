@@ -35,11 +35,9 @@ constexpr double kOrthonormalTolerance = 1e-4;
   throw GlpError(message + " (GLP spec: " + std::string(kSpecUrl) + ")");
 }
 
-// Whether `key` is present with some scalar type (so a wrong-typed key is not
-// silently absent). GgufMetadata keeps scalars in these three maps.
-bool metadataHas(const GgufMetadata &metadata, std::string_view key) {
-  return metadata.strings.contains(key) || metadata.unsigneds.contains(key) || metadata.floats.contains(key);
-}
+// Whether the file's metadata holds `key` with any value type, arrays
+// included (so a wrong-typed key is not silently absent or defaulted).
+bool metadataHas(const GgufFile &file, std::string_view key) { return file.hasKey(key); }
 
 std::string_view trim(std::string_view text) {
   while (!text.empty() && (text.front() == ' ' || text.front() == '\t' || text.front() == '\r' ||
@@ -177,10 +175,11 @@ float readAlpha(const GgufMetadata &metadata, std::optional<float> override) {
   return alpha;
 }
 
-std::vector<float> readDirScales(const GgufMetadata &metadata, uint32_t specVersion, uint32_t rank) {
+std::vector<float> readDirScales(const GgufFile &file, uint32_t specVersion, uint32_t rank) {
+  const GgufMetadata &metadata = file.metadata();
   std::vector<float> scales(rank, 1.0F);
   const std::optional<std::string> text = metadata.stringValue("glp.dir_scales");
-  if (!text && metadataHas(metadata, "glp.dir_scales")) refuse("glp.dir_scales is not a string");
+  if (!text && metadataHas(file, "glp.dir_scales")) refuse("glp.dir_scales is not a string");
   if (!text) return scales;
   if (specVersion < 2) refuse("glp.dir_scales requires glp.spec_version 2");
   const std::vector<std::string_view> entries = split(*text, ',');
@@ -195,10 +194,11 @@ std::vector<float> readDirScales(const GgufMetadata &metadata, uint32_t specVers
   return scales;
 }
 
-std::vector<float> readLayerScales(const GgufMetadata &metadata, uint32_t specVersion, uint32_t layers) {
+std::vector<float> readLayerScales(const GgufFile &file, uint32_t specVersion, uint32_t layers) {
+  const GgufMetadata &metadata = file.metadata();
   std::vector<float> scales(layers, 1.0F);
   const std::optional<std::string> text = metadata.stringValue("glp.layer_scales");
-  if (!text && metadataHas(metadata, "glp.layer_scales")) refuse("glp.layer_scales is not a string");
+  if (!text && metadataHas(file, "glp.layer_scales")) refuse("glp.layer_scales is not a string");
   if (!text) return scales;
   if (specVersion < 2) refuse("glp.layer_scales requires glp.spec_version 2");
   std::vector<bool> seen(layers, false);
@@ -224,7 +224,7 @@ std::vector<float> readLayerScales(const GgufMetadata &metadata, uint32_t specVe
 } // namespace
 
 GlpVector GlpVector::load(const std::filesystem::path &path, uint32_t hidden, uint32_t layers,
-                          std::optional<float> alpha) {
+                          std::optional<float> alpha, uint32_t streamWidth) {
   if (!hidden || !layers) throw std::invalid_argument("a GLP vector needs the model's hidden size and layers");
   try {
     const OpenGguf file({path});
@@ -233,7 +233,7 @@ GlpVector GlpVector::load(const std::filesystem::path &path, uint32_t hidden, ui
     // 1. The operation travels with the data. Absence means add, which this
     // build has no path for; an unknown value is fatal, never a fallback.
     const std::optional<std::string> mode = metadata.stringValue("glp.mode");
-    if (!mode && metadataHas(metadata, "glp.mode")) refuse("glp.mode is not a string");
+    if (!mode && metadataHas(file.file(), "glp.mode")) refuse("glp.mode is not a string");
     if (!mode)
       refuse("no glp.mode: a legacy llama.cpp additive control vector, which this build does not apply; "
              "re-export it as glp.mode=project");
@@ -244,7 +244,7 @@ GlpVector GlpVector::load(const std::filesystem::path &path, uint32_t hidden, ui
 
     // 2. The contract version, which says how to read the rest.
     const std::optional<uint64_t> spec = metadata.unsignedValue("glp.spec_version");
-    if (!spec && metadataHas(metadata, "glp.spec_version"))
+    if (!spec && metadataHas(file.file(), "glp.spec_version"))
       refuse("glp.spec_version is not an unsigned integer");
     if (!spec) refuse("glp.spec_version is missing: this build implements 1, 2 and 3");
     if (*spec < 1 || *spec > 3)
@@ -254,7 +254,7 @@ GlpVector GlpVector::load(const std::filesystem::path &path, uint32_t hidden, ui
     // 3. The apply site. A vector is calibrated for one site; applying it at
     // another degrades silently, so a mismatch is fatal.
     const std::optional<std::string> hookValue = metadata.stringValue("glp.hook_point");
-    if (!hookValue && metadataHas(metadata, "glp.hook_point")) refuse("glp.hook_point is not a string");
+    if (!hookValue && metadataHas(file.file(), "glp.hook_point")) refuse("glp.hook_point is not a string");
     const std::string hookText = hookValue.value_or("residual_stream_post_layer");
     GlpHookPoint hookPoint = GlpHookPoint::ResidualStreamPostLayer;
     if (hookText == "residual_stream_post_layer") {
@@ -271,6 +271,12 @@ GlpVector GlpVector::load(const std::filesystem::path &path, uint32_t hidden, ui
              "' not supported: this build applies residual_stream_post_layer and hc_fold_pre_engram");
     }
 
+    // The direction width each site's tensors hold: the residual stream's
+    // complete row at the post-layer site, the mean over its copies at an hc
+    // fold. A target without a streamWidth passes hidden alone.
+    const uint32_t directionWidth =
+        hookPoint == GlpHookPoint::ResidualStreamPostLayer && streamWidth ? streamWidth : hidden;
+
     // 4. Rank and the alpha-scaling keys. Rank > 1 and both scales are version
     // 2+; a version-1 reader would otherwise apply them with the wrong alphas.
     uint32_t rank = 1;
@@ -279,24 +285,24 @@ GlpVector GlpVector::load(const std::filesystem::path &path, uint32_t hidden, ui
       if (*rankValue > std::numeric_limits<uint32_t>::max())
         refuse("glp.rank " + std::to_string(*rankValue) + " is too large");
       rank = static_cast<uint32_t>(*rankValue);
-    } else if (metadataHas(metadata, "glp.rank")) {
+    } else if (metadataHas(file.file(), "glp.rank")) {
       refuse("glp.rank is not an unsigned integer");
     }
     if (rank > 1 && specVersion < 2)
       refuse("glp.rank " + std::to_string(rank) + " requires glp.spec_version 2, not " +
              std::to_string(specVersion));
-    const std::vector<float> dirScales = readDirScales(metadata, specVersion, rank);
-    const std::vector<float> layerScales = readLayerScales(metadata, specVersion, layers);
+    const std::vector<float> dirScales = readDirScales(file.file(), specVersion, rank);
+    const std::vector<float> layerScales = readLayerScales(file.file(), specVersion, layers);
 
     const std::optional<uint64_t> orthonormalValue = metadata.unsignedValue("glp.orthonormal");
-    if (!orthonormalValue && metadataHas(metadata, "glp.orthonormal"))
+    if (!orthonormalValue && metadataHas(file.file(), "glp.orthonormal"))
       refuse("glp.orthonormal is not a boolean");
     if (orthonormalValue && *orthonormalValue > 1) refuse("glp.orthonormal is not a boolean");
     const bool orthonormal = orthonormalValue.value_or(0) == 1;
 
     const float strength = readAlpha(metadata, alpha);
 
-    // 5. The directions. Every tensor is F32, 1-D, the model's hidden size;
+    // 5. The directions. Every tensor is F32, 1-D, the site's direction width;
     // names are direction.N (j=0) and direction.N.j (j>=1), contiguous 0..k-1
     // for every steered layer.
     const std::vector<GgufTensor> &tensors = file.file().tensors();
@@ -329,9 +335,12 @@ GlpVector GlpVector::load(const std::filesystem::path &path, uint32_t hidden, ui
                std::to_string(name->layer) + ", past glp.rank " + std::to_string(rank));
       if (tensor.type != ggml::kF32) refuse(label + " is " + ggmlTypeName(tensor.type) + ", not F32");
       if (tensor.dims.size() != 1) refuse(label + " is not 1-D");
-      if (tensor.dims[0] != hidden)
-        refuse(label + " holds " + std::to_string(tensor.dims[0]) + " values, the model's hidden size is " +
-               std::to_string(hidden));
+      if (tensor.dims[0] != directionWidth)
+        refuse(label + " holds " + std::to_string(tensor.dims[0]) + " values, the model's " +
+               (hookPoint == GlpHookPoint::ResidualStreamPostLayer && directionWidth != hidden
+                    ? "residual stream width"
+                    : "hidden size") +
+               " is " + std::to_string(directionWidth));
       const auto key = std::pair{name->layer, name->index};
       if (!seen.emplace(key, &tensor).second) refuse(label + " appears twice");
       entries.push_back({*name, &tensor});
@@ -352,10 +361,8 @@ GlpVector GlpVector::load(const std::filesystem::path &path, uint32_t hidden, ui
       first = end;
     }
 
-    // 6. Verify the unit-norm contract (never renormalize), the content hash
-    // when present, and then the basis orthonormality.
     const std::optional<std::string> declaredHashText = metadata.stringValue("glp.content_sha256");
-    if (!declaredHashText && metadataHas(metadata, "glp.content_sha256"))
+    if (!declaredHashText && metadataHas(file.file(), "glp.content_sha256"))
       refuse("glp.content_sha256 is not a string");
     std::optional<std::string> declaredHash;
     if (declaredHashText) {
@@ -371,13 +378,14 @@ GlpVector GlpVector::load(const std::filesystem::path &path, uint32_t hidden, ui
       const uint32_t layer = entry.name.layer, index = entry.name.index;
       const std::string label = directionLabel(layer, index);
       const GgufTensor &tensor = *entry.tensor;
-      std::vector<float> values(hidden);
+      std::vector<float> values(directionWidth);
       file.file().source(tensor.file).readData(
           tensor.offset,
-          std::span<uint8_t>(reinterpret_cast<uint8_t *>(values.data()), uint64_t{hidden} * sizeof(float)));
+          std::span<uint8_t>(reinterpret_cast<uint8_t *>(values.data()),
+                             uint64_t{directionWidth} * sizeof(float)));
       if (declaredHash)
         hashBytes(sha, std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(values.data()),
-                                                uint64_t{hidden} * sizeof(float)));
+                                                uint64_t{directionWidth} * sizeof(float)));
       double squares = 0.0;
       for (const float value : values) {
         if (!std::isfinite(value)) refuse(label + " holds a non-finite value");
@@ -388,8 +396,8 @@ GlpVector GlpVector::load(const std::filesystem::path &path, uint32_t hidden, ui
         refuse(label + " has norm " + std::to_string(norm) +
                ", not 1: GLP directions are unit norm and are not renormalized on load");
       std::vector<float> &layerDirections = loaded[layer];
-      if (layerDirections.empty()) layerDirections.assign(uint64_t{rank} * hidden, 0.0F);
-      std::copy(values.begin(), values.end(), layerDirections.begin() + uint64_t{index} * hidden);
+      if (layerDirections.empty()) layerDirections.assign(uint64_t{rank} * directionWidth, 0.0F);
+      std::copy(values.begin(), values.end(), layerDirections.begin() + uint64_t{index} * directionWidth);
     }
 
     if (declaredHash) {
@@ -411,9 +419,9 @@ GlpVector GlpVector::load(const std::filesystem::path &path, uint32_t hidden, ui
         for (uint32_t first = 0; first < rank; ++first)
           for (uint32_t second = first + 1; second < rank; ++second) {
             double dot = 0.0;
-            for (uint32_t column = 0; column < hidden; ++column)
-              dot += double{layerDirections[uint64_t{first} * hidden + column]} *
-                     layerDirections[uint64_t{second} * hidden + column];
+            for (uint32_t column = 0; column < directionWidth; ++column)
+              dot += double{layerDirections[uint64_t{first} * directionWidth + column]} *
+                     layerDirections[uint64_t{second} * directionWidth + column];
             if (std::abs(dot) > kOrthonormalTolerance)
               refuse("directions " + std::to_string(first) + " and " + std::to_string(second) + " of layer " +
                      std::to_string(layer) + " are not orthonormal (dot = " + std::to_string(dot) + ")");
@@ -423,7 +431,7 @@ GlpVector GlpVector::load(const std::filesystem::path &path, uint32_t hidden, ui
 
     GlpVector vector;
     vector.alpha = strength;
-    vector.hidden = hidden;
+    vector.hidden = directionWidth;
     vector.layers = layers;
     vector.specVersion = specVersion;
     vector.hookPoint = hookPoint;

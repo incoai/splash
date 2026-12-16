@@ -266,7 +266,11 @@ struct QwenTargetDimensions {
   [[nodiscard]] constexpr bool hyperConnected() const noexcept { return hyperConnections != 0; }
   // Whether each full-attention layer has a QSA indexer.
   [[nodiscard]] constexpr bool hasIndexer() const noexcept { return indexerHeads != 0; }
-  [[nodiscard]] constexpr uint32_t streamWidth() const noexcept { return hyperConnections * hiddenSize; }
+  // The residual row's width: the streams of a hyper-connected target, or
+  // the single hidden row of a target without them.
+  [[nodiscard]] constexpr uint32_t streamWidth() const noexcept {
+    return (hyperConnections ? hyperConnections : 1u) * hiddenSize;
+  }
   [[nodiscard]] constexpr uint32_t pleHeads() const noexcept {
     return pleNgram ? (pleNgram - 1) * pleHeadsPerNgram : 0;
   }

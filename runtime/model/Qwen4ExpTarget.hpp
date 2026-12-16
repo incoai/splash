@@ -29,10 +29,11 @@ public:
                  const ops::ExecutionPlans &operators, uint32_t prefillChunks);
 
   [[nodiscard]] QwenTargetScratchBytes allocatedScratchBytes() const noexcept override;
-  // Applies an hc_fold_pre_engram (spec_version 3) file at the fold consuming
-  // each layer's FFN write and arms the same layer's mixer output writer. A
-  // residual_stream_post_layer file is refused: this target's residual is
-  // hyper-connection streams, with no such stream between layers.
+  // Applies a residual_stream_post_layer file to the completed post-layer
+  // stream (the concatenated stream-major hyper-connection streams), or an
+  // hc_fold_pre_engram (spec_version 3) file at the fold consuming each
+  // layer's FFN write together with its companion mixer output writer. A
+  // looped layout's application-index steering is refused.
   void setSteering(const GlpVector &vector) override;
   [[nodiscard]] std::vector<metal::MetalBuffer> addPrefill(metal::CommandGraph &graph,
                                                            std::span<const QwenTargetPrefillChunk> chunks,
@@ -98,9 +99,11 @@ private:
                          metal::MetalBuffer auxiliaryIn, const QwenTargetStateCapture &capture) const;
   [[nodiscard]] const ops::BlockMoeWeights *moe(uint32_t index) const;
   void addPrefillExperts(PrefillStep &step, uint32_t index) const;
-  // At an hc fold site the projection runs at the fold consuming each layer's
-  // FFN write and at the companion writer (addPrefillLayer, addPrefillExperts,
-  // addPrefillEnd), not in the shared layer loop's post-expert hook.
+  // A residual_stream_post_layer projection runs at the completed post-layer
+  // stream (addPrefillExperts); an hc_fold_pre_engram projection runs at the
+  // fold consuming each layer's FFN write and at the companion writer
+  // (addPrefillLayer, addPrefillExperts, addPrefillEnd). Neither runs in the
+  // shared layer loop's post-expert hook.
   void addSteer(PrefillStep &step, uint32_t index) const;
   [[nodiscard]] metal::MetalBuffer addPrefillEnd(PrefillStep &step) const;
 
