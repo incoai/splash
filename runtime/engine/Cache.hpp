@@ -2052,6 +2052,16 @@ private:
   // or its dense history, and without holders.
   enum class Eligibility : uint8_t { Eligible, Later, KeptFull };
   [[nodiscard]] Eligibility spillEligibility(uint64_t block, const ReleaseRule &rule = {}) const;
+  // The requests at a snapshot, for a scan that asks spillEligibility of
+  // many blocks: one pass over the request map per scan instead of per
+  // block. The snapshot's request set is the map's at snapshot time; a scan
+  // does not mutate requests, so it stays exact for the scan's duration.
+  using HolderList = std::vector<std::pair<uint64_t, const Request *>>;
+  [[nodiscard]] HolderList holderSnapshot() const;
+  [[nodiscard]] Eligibility spillEligibility(uint64_t block, const ReleaseRule &rule,
+                                             std::span<const std::pair<uint64_t, const Request *>> holders) const;
+  [[nodiscard]] bool spillsOnLanding(const Write &write,
+                                     std::span<const std::pair<uint64_t, const Request *>> holders) const;
   // Writes of the class in flight.
   [[nodiscard]] uint32_t writes(WriteClass write) const noexcept;
   // The pages a reclaim write frees as it lands, at most: a unit write's

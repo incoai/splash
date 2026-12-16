@@ -731,6 +731,9 @@ Returning Cache::returningFor(std::span<const uint64_t> requestIds) const { retu
 
 Returning Cache::returningOf(std::optional<std::span<const uint64_t>> requestIds) const {
   Returning result;
+  // One holder snapshot for this count's eligibility asks (the transfers
+  // loop's spillsOnLanding and the owed loop's spillEligibility).
+  const HolderList holderList = spill_ ? holderSnapshot() : HolderList{};
   std::vector<const Request *> holders;
   if (requestIds)
     for (const uint64_t id : *requestIds)
@@ -756,7 +759,7 @@ Returning Cache::returningOf(std::optional<std::span<const uint64_t>> requestIds
     if (write.write == WriteClass::Reclaim)
       result.landingPages[static_cast<size_t>(pool_.form(kv_.page(write.block)))] +=
           write.unit || freeing.contains(write.block) ? writePages(write) : 0;
-    else if (spill_ && spillsOnLanding(write))
+    else if (spill_ && spillsOnLanding(write, holderList))
       ++spilling;
     else
       continue;
@@ -772,7 +775,8 @@ Returning Cache::returningOf(std::optional<std::span<const uint64_t>> requestIds
     for (const auto &[_, holder] : requests_)
       if (holder.mode == KvMode::Spill && (!requestIds || std::ranges::find(holders, &holder) != holders.end()))
         for (const uint64_t block : holder.owedCopies)
-          if (kv_.transfer(block) == KvCache::Transfer::None && spillEligibility(block) == Eligibility::Eligible)
+          if (kv_.transfer(block) == KvCache::Transfer::None &&
+              spillEligibility(block, {}, holderList) == Eligibility::Eligible)
             owed.insert(block);
     result.owedPages[full] = static_cast<uint32_t>(owed.size());
   }
@@ -791,6 +795,7 @@ uint32_t Cache::convertiblePages(uint64_t requestId) const {
   const Request &active = request(requestId);
   const auto blocks = static_cast<uint32_t>(active.cachedBlocks.size());
   const uint32_t end = blocks > spill_->windowPages ? blocks - spill_->windowPages : 0;
+  const HolderList holders = holderSnapshot();
   uint32_t pages = 0;
   for (uint32_t index = spill_->densePages; index < end; ++index) {
     const uint64_t block = active.cachedBlocks[index];
@@ -798,8 +803,8 @@ uint32_t Cache::convertiblePages(uint64_t requestId) const {
     if (pool_.form(page) != kv::PageForm::Full || kv_.page(block) != page)
       continue;
     // As spillEligibility: every other holder spills and has passed it.
-    const bool kept = std::ranges::any_of(requests_, [&](const auto &entry) {
-      const Request &holder = entry.second;
+    const bool kept = std::ranges::any_of(holders, [&](const auto &entry) {
+      const Request &holder = *entry.second;
       return &holder != &active && holder.cachedBlocks.size() > index && holder.cachedBlocks[index] == block &&
              (holder.mode != KvMode::Spill || index + spill_->windowPages >= holder.cachedBlocks.size());
     });
@@ -2218,9 +2223,10 @@ Cache::ReclaimReach Cache::reach(const Walk &walk, ReclaimClass upTo) const {
     if (block && (keepWriter || block != writing))
       unwaited.push_back(block);
   }
+  const HolderList holders = spill_ ? holderSnapshot() : HolderList{};
   for (const Write &write : writes_)
     if (write.write != WriteClass::Reclaim && !copyAheadReturns(write, walk, upTo) &&
-        !(spill_ && spillsOnLanding(write)))
+        !(spill_ && spillsOnLanding(write, holders)))
       unwaited.push_back(write.block);
   const auto fixed = pagesInTransfer();
   std::array<uint32_t, kv::kPageForms> movable{};
@@ -3232,7 +3238,9 @@ uint32_t Cache::spillingWrites() const noexcept {
   // an Index page is there to take its index.
   if (!spill_)
     return 0;
-  const auto spillable = std::ranges::count_if(writes_, [&](const Write &write) { return spillsOnLanding(write); });
+  const HolderList holders = holderSnapshot();
+  const auto spillable =
+      std::ranges::count_if(writes_, [&](const Write &write) { return spillsOnLanding(write, holders); });
   return std::min(static_cast<uint32_t>(spillable), pool_.freePageCount(kv::PageForm::Index));
 }
 
@@ -3441,6 +3449,41 @@ Cache::Eligibility Cache::spillEligibility(uint64_t block, const ReleaseRule &ru
   return index < rule.kept.size() && rule.kept[index] == block ? Eligibility::Later : Eligibility::Eligible;
 }
 
+Cache::HolderList Cache::holderSnapshot() const {
+  HolderList holders;
+  holders.reserve(requests_.size());
+  for (const auto &[id, holder] : requests_)
+    holders.emplace_back(id, &holder);
+  return holders;
+}
+
+Cache::Eligibility Cache::spillEligibility(uint64_t block, const ReleaseRule &rule,
+                                           std::span<const std::pair<uint64_t, const Request *>> holders) const {
+  // As spillEligibility(block, rule) over the snapshot's requests.
+  const uint32_t index = kv_.chainLength(block) - 1;
+  if (index < spill_->densePages)
+    return Eligibility::KeptFull;
+  bool held = false;
+  for (const auto &[id, holder] : holders) {
+    if (holder->cachedBlocks.size() <= index || holder->cachedBlocks[index] != block)
+      continue;
+    if (holder->mode != KvMode::Spill)
+      return Eligibility::KeptFull;
+    if (index + spill_->windowPages >= holder->cachedBlocks.size() || (rule.takesFrom && !rule.takesFrom(id)))
+      return Eligibility::Later;
+    held = true;
+  }
+  if (!held)
+    return Eligibility::KeptFull;
+  return index < rule.kept.size() && rule.kept[index] == block ? Eligibility::Later : Eligibility::Eligible;
+}
+
+bool Cache::spillsOnLanding(const Write &write,
+                            std::span<const std::pair<uint64_t, const Request *>> holders) const {
+  return spill_->always && write.write != WriteClass::Reclaim &&
+         spillEligibility(write.block, {}, holders) == Eligibility::Eligible;
+}
+
 void Cache::rescanSpills() noexcept {
   for (auto &[_, active] : requests_)
     active.spillScan = 0;
@@ -3466,11 +3509,12 @@ void Cache::forReleasable(const Request &active, const ReleaseRule &rule, const 
   // copies: with none in flight the tier's share, the quota or the volume
   // holds it back.
   const bool writing = writes(WriteClass::Spill) != 0;
+  const HolderList holders = holderSnapshot();
   for (uint32_t index = std::max(active.spillScan, spill_->densePages); index < end; ++index) {
     const uint32_t page = active.pages[index];
     const uint64_t block = active.cachedBlocks[index];
     if (pool_.form(page) != kv::PageForm::Full || kv_.page(block) != page || count.blocks.contains(block) ||
-        spillEligibility(block, rule) != Eligibility::Eligible)
+        spillEligibility(block, rule, holders) != Eligibility::Eligible)
       continue;
     const KvCache::Transfer transfer = kv_.transfer(block);
     const bool clean = kv_.kvCopied(block) && transfer == KvCache::Transfer::None;
@@ -3625,6 +3669,7 @@ std::vector<uint32_t> Cache::landedPages(Request &active, uint32_t most, const R
   // chain's persisted points have them, are those a release, or under
   // --kv-spill always the landing, moves.
   bool settled = true;
+  const HolderList holders = holderSnapshot();
   for (uint32_t index = std::max(active.spillScan, spill_->densePages); index < end && pages.size() < most;
        ++index) {
     const uint32_t page = active.pages[index];
@@ -3634,7 +3679,7 @@ std::vector<uint32_t> Cache::landedPages(Request &active, uint32_t most, const R
     Eligibility eligibility = Eligibility::KeptFull;
     if (pool_.form(page) == kv::PageForm::Full && kv_.page(block) == page)
       eligibility = kv_.kvCopied(block) && kv_.transfer(block) == KvCache::Transfer::None
-                        ? spillEligibility(block, rule)
+                        ? spillEligibility(block, rule, holders)
                         : Eligibility::Later;
     if (eligibility == Eligibility::Eligible)
       pages.push_back(page);
