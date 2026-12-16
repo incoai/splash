@@ -655,7 +655,10 @@ void checkDecodeArenaPages(const model::LoadedModel &loaded) {
 // arena, whose context reaches sharded block selection (past 128K tokens),
 // holds its selection scratch: 131,104 B a row, 8.4 MB at four lanes' 64 rows;
 // its decode and prefill arenas each hold its mix norms' dot parts and
-// counters (ops::HyperNormScratch), a page each.
+// counters (ops::HyperNormScratch), a page each. A prefill arena's draft
+// context tables lie over its target's transient layer workspace
+// (prefillContextTensor), which takes 48 MiB off Qwen3.8-27B's, 24 MiB off
+// Qwen3.6-35B-A3B's, 28 MiB off Flash-Next's and 26 MiB off Inkling-2-Mini's.
 void checkArenasHoldTheirLanes(const char *name, const model::LoadedModel &loaded, std::array<uint64_t, 2> decode,
                                std::array<uint64_t, 3> prefill) {
   const model::StreamedParts parts = model::StreamedParts::loaded(loaded);
@@ -1072,7 +1075,13 @@ void checkNarrowDraftArenas(const char *name, const decltype(Weights::layout) &l
 // carried tensor stays disjoint from every other tensor, every pair within one
 // phase stays disjoint, every tensor is page-aligned and fits within the
 // arena's bytes, and any model with two non-empty transient phases uses less
-// memory than placing all tensors end to end.
+// memory than placing all tensors end to end. A prefill arena places the
+// draft's context tables (prefillContextTensor) from the end of the carried
+// tensors and its other tensors past the target's, all page-aligned and
+// disjoint, and saves what of the tables the transient workspace holds: on
+// each target's prompt commands and, for a MoE target whose experts stream,
+// on its prefill group; the targets include Qwen4-35B-A3B's layout with its
+// draft.
 void checkTargetArenaTransientAliasing(const char *name, const model::LoadedModel &loaded) {
   DeviceCapabilities device;
   device.appleGpuFamily = 10;
@@ -1112,33 +1121,27 @@ void checkTargetArenaTransientAliasing(const char *name, const model::LoadedMode
   };
   const model::StreamedParts loadedParts = model::StreamedParts::loaded(loaded);
   const auto four = model::RuntimeGeometry::from(loaded, kv::Format::Int8, ops::GdnStateFormat::Float32, loadedParts);
-  // The draft may overwrite only transient target rows. Its three context
-  // tables are live together and disjoint from everything else in prefill.
   const auto checkContext = [&](const model::RuntimeGeometry &geometry) {
-    const auto shape = model::prefillTargetRows(geometry, plans);
-    const auto target = model::targetArenaLayout(geometry.target, shape);
-    const auto sizes = model::prefillTensorBytes(geometry, plans);
-    const auto layout = model::prefillArenaLayout(target, sizes);
+    const model::PrefillArenaLayout layout = model::prefillArenaLayout(geometry, plans);
+    const model::TargetArenaLayout &target = layout.target;
     uint64_t contextBytes = 0, unshared = target.bytes;
-    for (uint32_t i = 0; i < sizes.size(); ++i) {
-      if (!sizes[i]) continue;
-      const auto tensor = static_cast<model::PrefillTensor>(i);
-      const bool context = tensor == model::PrefillTensor::ContextProjected ||
-                           tensor == model::PrefillTensor::ContextHidden || tensor == model::PrefillTensor::ContextKv;
-      const uint64_t start = layout.offsets[i], end = start + alignUp(sizes[i]);
-      unshared += alignUp(sizes[i]);
-      if (context) contextBytes += alignUp(sizes[i]);
+    for (uint32_t i = 0; i < model::prefillTensorCount; ++i) {
+      const uint64_t size = alignUp(layout.sizes[i]);
+      if (!size) continue;
+      const bool context = model::prefillContextTensor(static_cast<model::PrefillTensor>(i));
+      const uint64_t start = layout.offsets[i], end = start + size;
+      unshared += size;
+      if (context) contextBytes += size;
       require(start % kHostPageBytes == 0 && end <= layout.bytes &&
                   start >= (context ? target.carriedBytes : target.bytes),
               std::string(name) + ": prefill tensor outside its phase");
       for (uint32_t j = 0; j < i; ++j)
-        if (sizes[j])
-          require(end <= layout.offsets[j] || layout.offsets[j] + alignUp(sizes[j]) <= start,
+        if (layout.sizes[j])
+          require(end <= layout.offsets[j] || layout.offsets[j] + alignUp(layout.sizes[j]) <= start,
                   std::string(name) + ": prefill tensors overlap");
     }
-    require(layout.bytes == model::prefillArenaBytes(geometry, plans) &&
-                layout.bytes + std::min(contextBytes, target.bytes - target.carriedBytes) == unshared,
-            std::string(name) + ": draft context sizing disagrees with available transient space");
+    require(layout.bytes + std::min(contextBytes, target.bytes - target.carriedBytes) == unshared,
+            std::string(name) + ": the draft's context tables did not share the target's transient workspace");
   };
   checkContext(four);
   checkShape(four, model::prefillTargetRows(four, plans), "prefill");

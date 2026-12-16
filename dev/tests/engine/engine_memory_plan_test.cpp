@@ -862,8 +862,7 @@ void testCapacityBesideImagesNeverFallsWithMoreMemory() {
         const uint32_t extent = budget.kvExtentPages;
         const uint64_t budgetPages = kvPagesWithin(layout, budget.dynamicBudgetBytes - budget.laneStateBytes,
                                                    floorBlocks, 1);
-        require(extent == layout.extentPagesFor(budgetPages) && extent >= layout.minimumExtentPages() &&
-                    extent <= layout.maximumExtentPages() &&
+        require(extent == layout.extentPagesFor(budgetPages) && layout.extentSize(extent) &&
                     budget.kvSmallestExtentPages == layout.minimumExtentPages() &&
                     budget.kvCapacityPages == kvCapacityPagesFor(layout, budgetPages) &&
                     budget.kvCapacityPages >= capacity,

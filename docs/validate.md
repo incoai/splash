@@ -370,11 +370,13 @@ builds compare cycle by cycle.
 To compare the model's numerics with another engine on the same weights,
 `make teacher-logits MODEL=... TEACHER_LOGITS_ARGS='TOKENS OUTPUT --window END:ROWS ...'`
 writes the installed model's teacher-forced next-token logits for the
-little-endian uint32 token IDs in TOKENS. END is the zero-based index of the
-last token to predict. ROWS must be a positive multiple of 8 below END.
-For example, `--window 32:8` needs at least 33 IDs. It prefills the first
-24 and writes nine full-vocabulary fp32 rows to `OUTPUT-32.f32`, predicting
-tokens at indices 24 through 32. The tool also prints how well those rows
+little-endian uint32 token IDs in TOKENS (`dev/benchmarks/teacher_logits.mm`).
+END is the zero-based index of the last token to predict, and ROWS a positive
+multiple of 8 below END: the window holds the fp32 logits of the prefill's
+final position and of ROWS decode positions after it, each computed by a verify
+row forced to the true next token, in `OUTPUT-END.f32`. `--window 32:8` needs
+at least 33 IDs: it prefills the first 24 and writes nine full-vocabulary rows,
+predicting the tokens at indices 24 through 32. It prints how well the rows
 predict the true tokens. To compare windows with the same END, run them
 separately with different OUTPUT prefixes.
 

@@ -4,7 +4,7 @@ A comparison runs four rounds on one idle machine: R1 baseline, R2 candidate,
 R3 candidate, R4 baseline. Each round contributes the median of its samples of
 a metric where lower is better, such as GPU milliseconds. With b = (R1+R4)/2
 and c = (R2+R3)/2, the run's own spread is noise = max(|R1-R4|/b, |R2-R3|/c)
-and the candidate's regression is c/b - 1 (positive: slower).
+and the candidate's regression is (c - b)/b (positive: slower).
 
 A regression passes up to max(2%, 2 x noise): the M3's measured ABBA spread was
 at most 1.4%, so the floor passes real noise and still catches a 3% regression,

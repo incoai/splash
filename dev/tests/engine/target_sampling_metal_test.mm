@@ -97,6 +97,7 @@ using splash::test::referencePenalty;
 using splash::test::rejects;
 using splash::test::rowsEnd;
 using splash::test::require;
+using splash::test::unselectableLogit;
 
 // As many stop tokens as the kernels compare, two in the first shard of the
 // vocabulary and two in the last, so a lane that excludes them skips them in
@@ -291,20 +292,22 @@ void fillRow(float *row, uint32_t vocabulary, Random &random) {
 struct Admission final {
   const uint32_t *mask = nullptr;
   bool excludesStop = false;
+  StopTokens stops = kStopTokens;
 
   [[nodiscard]] bool operator()(uint32_t token) const {
     if (mask && !(mask[token / 32] & (1U << (token % 32))))
       return false;
-    return !excludesStop || !kStopTokens.contains(token);
+    return !excludesStop || !stops.contains(token);
   }
 };
 
-// The row's best count admitted tokens: value descending, id ascending.
+// The row's best count admitted tokens with a selectable logit: value
+// descending, id ascending.
 std::vector<uint32_t> referenceBest(const float *row, uint32_t vocabulary,
                                     uint32_t count, Admission admits = {}) {
   std::vector<uint32_t> order;
   for (uint32_t token = 0; token < vocabulary; ++token)
-    if (admits(token))
+    if (admits(token) && !unselectableLogit(row[token]))
       order.push_back(token);
   const auto beats = [&](uint32_t a, uint32_t b) {
     return row[a] > row[b] || (row[a] == row[b] && a < b);
@@ -315,9 +318,12 @@ std::vector<uint32_t> referenceBest(const float *row, uint32_t vocabulary,
   return order;
 }
 
+// The row's best admitted token, or SPLASH_NO_TOKEN when no admitted logit is
+// selectable.
 uint32_t referenceArgmax(const float *row, uint32_t vocabulary,
                          Admission admits = {}) {
-  return referenceBest(row, vocabulary, 1, admits).front();
+  const std::vector<uint32_t> best = referenceBest(row, vocabulary, 1, admits);
+  return best.empty() ? SPLASH_NO_TOKEN : best.front();
 }
 
 // How close a top_p cut may lie to a token's preceding mass, relative to the
@@ -2572,240 +2578,73 @@ void nonFiniteRowsSelectTheSentinel(MetalBackend &backend) {
   }
 }
 
-// Greedy argmax on small and unaligned vocabularies: rows spanning 0 to 16
-// shards, every mod-4 row offset, mixed finite and non-finite (NaN, -inf,
-// +inf, -FLT_MAX, +/-0.0) logits, lowest-id ties, masks and stop exclusion
-// across alignment and shard edges.
-void greedyBoundaryCases(MetalBackend &backend) {
-  constexpr uint32_t kSentinel = 0xFFFFFFFFU;
-  constexpr float kNaN = std::numeric_limits<float>::quiet_NaN();
-  constexpr float kPosInf = std::numeric_limits<float>::infinity();
-  constexpr float kNegInf = -std::numeric_limits<float>::infinity();
+// Greedy rows over the layouts of argmax_shard's slices: vocabularies of 1 to
+// 17 tokens, of 63 to 68 around sixteen slices of 4 tokens, and of 1003, with
+// rows starting at every 16-byte offset. A row's maximum, from -FLT_MAX to
+// +inf, sits on a random token and on the last token of one slice and the
+// first of the next; the rest of the row holds NaN, -inf and logits below
+// it, and -0 ties a maximum of +0. A maximum of -inf leaves a row nothing to
+// select, as random masks and stop tokens on slice edges may.
+void argmaxSlices(MetalBackend &backend) {
+  // NaN, and then logits in ascending order.
+  constexpr std::array<float, 8> kAscending{
+      std::numeric_limits<float>::quiet_NaN(), -INFINITY, -kFloatMax, -1.5F,
+      -0.0F, 0.0F, 1.0F, INFINITY};
+  constexpr uint32_t kShards = SPLASH_TARGET_SAMPLING_SHARDS;
   const std::array<SamplingPolicy, 4> policies{
-      SamplingPolicy{1, 0.0F, 1.0F, false, false},
-      SamplingPolicy{1, 0.0F, 1.0F, true, false},
-      SamplingPolicy{1, 0.0F, 1.0F, false, true},
-      SamplingPolicy{1, 0.0F, 1.0F, true, true}};
-
-  const auto referenceGreedy = [](const float *logits, uint32_t vocabulary,
-                                  const uint32_t *mask, const StopTokens &stops,
-                                  bool excludeStop) {
-    float best = kNegInf;
-    uint32_t id = kSentinel;
-    for (uint32_t token = 0; token < vocabulary; ++token) {
-      if (mask && !(mask[token / 32] & (1U << (token % 32))))
-        continue;
-      if (excludeStop && stops.contains(token))
-        continue;
-      const float value = logits[token];
-      if (std::isnan(value) || (std::isinf(value) && value < 0.0F))
-        continue;
-      if (id == kSentinel || value > best) {
-        best = value;
-        id = token;
-      }
+      SamplingPolicy{1, 0.0F, 1.0F, false, false}, SamplingPolicy{1, 0.0F, 1.0F, true, false},
+      SamplingPolicy{1, 0.0F, 1.0F, false, true}, SamplingPolicy{1, 0.0F, 1.0F, true, true}};
+  std::vector<uint32_t> vocabularies(17);
+  std::iota(vocabularies.begin(), vocabularies.end(), 1U);
+  vocabularies.insert(vocabularies.end(), {63U, 64U, 65U, 66U, 67U, 68U, 1003U});
+  for (const uint32_t vocabulary : vocabularies) {
+    Random random(0x736c696365 + vocabulary);
+    Sampling sampling(vocabulary);
+    const Batch batch = makeBatch(backend, vocabulary, policies.size());
+    const uint32_t slice = ((vocabulary + kShards - 1) / kShards + 3) & ~3U;
+    const StopTokens stops{random.next() % vocabulary, (slice - 1) % vocabulary,
+                           slice % vocabulary, vocabulary - 1};
+    for (uint32_t row = 0; row < batch.rows; ++row) {
+      const uint32_t top = 1 + row % (kAscending.size() - 1);
+      const uint32_t edge = (1 + row % (kShards - 1)) * slice;
+      float *logits = batch.row(row);
+      for (uint32_t token = 0; token < vocabulary; ++token)
+        logits[token] = kAscending[random.next() % top];
+      for (const uint32_t token :
+           {random.next() % vocabulary, (edge - 1) % vocabulary, edge % vocabulary})
+        logits[token] = kAscending[top];
     }
-    return id;
-  };
-
-  const auto checkBatch = [&](Sampling &sampling, const Batch &batch,
-                              const StopTokens &stops,
-                              const std::string &tag) {
-    const uint32_t words = batch.maskWords();
-    const uint32_t *tokens = batch.outputTokens();
+    for (uint32_t word = 0; word < policies.size() * kMaskRows * batch.maskWords(); ++word)
+      batch.masks()[word] = random.next();
+    const auto check = [&](uint32_t row, uint32_t lane, uint32_t maskRow, const std::string &label) {
+      const Admission admits{
+          policies[lane].constrained
+              ? batch.masks() + (uint64_t{lane} * kMaskRows + maskRow) * batch.maskWords()
+              : nullptr,
+          policies[lane].excludesStopTokens, stops};
+      require(batch.outputTokens()[row] == referenceArgmax(batch.row(row), vocabulary, admits),
+              label + " row " + std::to_string(row) + " of vocabulary " +
+                  std::to_string(vocabulary) + " lost its argmax");
+    };
 
     batch.poison();
     CommandGraph verify;
-    sampling.addVerify(verify, policies, batch.buffers,
-                       layOut(batch.buffers, blocks(policies.size())), stops,
-                       {});
+    sampling.addVerify(verify, policies, batch.buffers, layOut(batch.buffers, blocks(policies.size())),
+                       stops, {});
     static_cast<void>(backend.submitCommandAsync(verify.dispatches()).wait());
-    for (uint32_t row = 0; row < batch.rows; ++row) {
-      const uint32_t lane = row / kRows;
-      const SamplingPolicy &policy = policies[lane];
-      const uint32_t *mask =
-          policy.constrained
-              ? batch.masks() +
-                    uint64_t{lane * kMaskRows + row % kRows + 1} * words
-              : nullptr;
-      const uint32_t expected = referenceGreedy(
-          batch.row(row), batch.vocabulary, mask, stops,
-          policy.excludesStopTokens);
-      require(tokens[row] == expected,
-              tag + " verify row " + std::to_string(row) + " lane " +
-                  std::to_string(lane) + ": got " +
-                  std::to_string(tokens[row]) + ", expected " +
-                  std::to_string(expected));
-    }
-
-    for (uint32_t offset = 0; offset < 4U && offset < kRows; ++offset) {
+    for (uint32_t row = 0; row < batch.rows; ++row)
+      check(row, row / kRows, row % kRows + 1, "verify");
+    // The first token after a prompt from each row, with mask row 0.
+    for (uint32_t offset = 0; offset < kRows; ++offset) {
+      const std::vector<uint32_t> rows = initialRows(policies.size(), offset);
       batch.poison();
       CommandGraph initial;
-      const std::vector<uint32_t> rows = initialRows(policies.size(), offset);
       sampling.addInitial(initial, policies, batch.buffers, rows, stops, {});
-      static_cast<void>(
-          backend.submitCommandAsync(initial.dispatches()).wait());
-      for (uint32_t lane = 0; lane < policies.size(); ++lane) {
-        const uint32_t row = rows[lane];
-        const SamplingPolicy &policy = policies[lane];
-        const uint32_t *mask =
-            policy.constrained
-                ? batch.masks() + uint64_t{lane * kMaskRows} * words
-                : nullptr;
-        const uint32_t expected = referenceGreedy(
-            batch.row(row), batch.vocabulary, mask, stops,
-            policy.excludesStopTokens);
-        require(tokens[row] == expected,
-                tag + " initial offset " + std::to_string(offset) + " lane " +
-                    std::to_string(lane) + ": got " +
-                    std::to_string(tokens[row]) + ", expected " +
-                    std::to_string(expected));
-      }
-    }
-  };
-
-  for (const uint32_t vocabulary :
-       {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U, 9U, 10U, 11U, 12U, 13U, 14U, 15U, 16U,
-        17U, 63U, 64U, 65U, 67U, 68U}) {
-    Sampling sampling(vocabulary);
-    const Batch batch = makeBatch(backend, vocabulary, policies.size());
-    const uint32_t words = batch.maskWords();
-    const StopTokens stops =
-        vocabulary > 1 ? StopTokens{0U, vocabulary - 1} : StopTokens{0U};
-    Random random(0x67726565ULL + vocabulary * 31ULL);
-
-    for (uint32_t row = 0; row < batch.rows; ++row) {
-      float *values = batch.row(row);
-      switch (row % 8) {
-      case 0:
-        for (uint32_t t = 0; t < vocabulary; ++t)
-          values[t] = (t % 3 == 0) ? kNaN : (t % 3 == 1 ? kNegInf : -5.0F);
-        values[row % vocabulary] = 2.5F;
-        break;
-      case 1:
-        for (uint32_t t = 0; t < vocabulary; ++t)
-          values[t] = (t % 2 == 0) ? kNaN : -2.0F;
-        values[0] = 3.25F;
-        values[vocabulary - 1] = 3.25F;
-        if (vocabulary >= 3)
-          values[vocabulary / 2] = 3.25F;
-        break;
-      case 2:
-        for (uint32_t t = 0; t < vocabulary; ++t)
-          values[t] = -kFloatMax;
-        if (vocabulary >= 2)
-          values[0] = kNaN;
-        if (vocabulary >= 3)
-          values[1] = kNegInf;
-        break;
-      case 3:
-        for (uint32_t t = 0; t < vocabulary; ++t)
-          values[t] = (t % 2 == 0) ? kNaN : kNegInf;
-        break;
-      case 4:
-        for (uint32_t t = 0; t < vocabulary; ++t)
-          values[t] = (t % 4 == 0) ? kNaN : -1.0F + float(t % 5);
-        values[vocabulary - 1] = kPosInf;
-        if (vocabulary >= 4)
-          values[vocabulary / 2] = kPosInf;
-        break;
-      case 5:
-        for (uint32_t t = 0; t < vocabulary; ++t)
-          values[t] = (t % 5 == 0) ? kNegInf : (t % 5 == 1 ? kNaN : -10.0F + float(t) * 0.01F);
-        values[vocabulary - 1] = 4.0F;
-        break;
-      case 6:
-        for (uint32_t t = 0; t < vocabulary; ++t)
-          values[t] = (t % 3 == 0) ? kNegInf : -3.0F;
-        values[vocabulary - 1] = +0.0F;
-        if (vocabulary >= 2)
-          values[vocabulary / 2] = -0.0F;
-        break;
-      default:
-        for (uint32_t t = 0; t < vocabulary; ++t) {
-          const uint32_t pick = random.next() % 5;
-          values[t] = pick == 0   ? kNaN
-                      : pick == 1 ? kNegInf
-                      : pick == 2 ? 1.5F
-                                  : random.unit();
-        }
-        break;
-      }
-    }
-
-    for (uint32_t lane = 0; lane < policies.size(); ++lane) {
-      for (uint32_t mr = 0; mr < kMaskRows; ++mr) {
-        uint32_t *mask = batch.masks() + uint64_t{lane * kMaskRows + mr} * words;
-        if (mr % 5 == 0)
-          continue; // empty mask -> sentinel
-        for (uint32_t t = 0; t < vocabulary; ++t) {
-          const bool admit =
-              (mr % 5 == 1)   ? true
-              : (mr % 5 == 2) ? (t % 2 == 1)
-              : (mr % 5 == 3) ? (t == vocabulary - 1 || t == 0)
-                              : ((t + mr + lane) % 3 != 0);
-          if (admit)
-            mask[t / 32] |= 1U << (t % 32);
-        }
-      }
-    }
-
-    checkBatch(sampling, batch, stops,
-               "small vocab " + std::to_string(vocabulary));
-  }
-
-  // Unaligned multi-shard vocabulary (1003 % 4 == 3 -> rows 0..3 hit all four
-  // mod-4 alignments and tail lengths 3, 2, 1, 0): place mixed NaN/-inf, exact
-  // ties, masked peaks and stop tokens on scalar head, float4 lanes, shard
-  // boundaries and scalar tail.
-  constexpr uint32_t kBoundaryVocab = 1003;
-  Sampling sampling(kBoundaryVocab);
-  const Batch batch = makeBatch(backend, kBoundaryVocab, policies.size());
-  const uint32_t words = batch.maskWords();
-  const StopTokens stops{0U, 3U, 64U, kBoundaryVocab - 1};
-  const std::array<uint32_t, 20> probeTokens{
-      0U, 1U, 2U, 3U, 4U, 5U, 6U, 7U, 62U, 63U,
-      64U, 65U, 66U, 959U, 960U, 961U, 999U, 1000U, 1001U, 1002U};
-
-  for (uint32_t row = 0; row < batch.rows; ++row) {
-    float *values = batch.row(row);
-    for (uint32_t t = 0; t < kBoundaryVocab; ++t)
-      values[t] = (t % 7 == 0) ? kNaN : (t % 7 == 1 ? kNegInf : -10.0F);
-    const uint32_t first = probeTokens[row % probeTokens.size()];
-    const uint32_t second = probeTokens[(row * 5 + 7) % probeTokens.size()];
-    const uint32_t third = probeTokens[(row * 3 + 11) % probeTokens.size()];
-    if (row % 4 == 0) {
-      values[first] = 6.0F;
-      values[second] = 6.0F;
-      values[third] = kNaN;
-    } else if (row % 4 == 1) {
-      values[first] = 7.0F;
-      values[second] = 5.0F;
-      values[third] = kNegInf;
-    } else if (row % 4 == 2) {
-      values[first] = -kFloatMax;
-      values[second] = -kFloatMax;
-      for (uint32_t t = 0; t < kBoundaryVocab; ++t)
-        if (t != first && t != second)
-          values[t] = (t % 2 == 0) ? kNaN : kNegInf;
-    } else {
-      values[0] = 8.0F;
-      values[3] = 8.0F;
-      values[64] = 8.0F;
-      values[kBoundaryVocab - 1] = 8.0F;
-      values[first] = 4.0F;
-      values[second] = 4.0F;
+      static_cast<void>(backend.submitCommandAsync(initial.dispatches()).wait());
+      for (uint32_t lane = 0; lane < policies.size(); ++lane)
+        check(rows[lane], lane, 0, "initial");
     }
   }
-  for (uint32_t lane = 0; lane < policies.size(); ++lane) {
-    for (uint32_t mr = 0; mr < kMaskRows; ++mr) {
-      uint32_t *mask = batch.masks() + uint64_t{lane * kMaskRows + mr} * words;
-      for (uint32_t t = 0; t < kBoundaryVocab; ++t)
-        if ((t + mr + lane) % 2 == 1)
-          mask[t / 32] |= 1U << (t % 32);
-    }
-  }
-  checkBatch(sampling, batch, stops, "boundary vocab 1003");
 }
 
 // A verify block as a tree: each row's penalties count the draft tokens of its
@@ -3998,8 +3837,8 @@ int main(int argc, char **argv) {
     }
     stage = "non-finite rows";
     nonFiniteRowsSelectTheSentinel(backend);
-    stage = "greedy boundary cases";
-    greedyBoundaryCases(backend);
+    stage = "argmax slices";
+    argmaxSlices(backend);
     stage = "ties";
     ties(backend);
     stage = "min_p cuts";

@@ -212,7 +212,7 @@ std::optional<uint64_t> minimumRequiredBytes(uint64_t fixedBytes,
 }
 
 uint64_t kvCapacityPagesFor(const kv::Layout &layout, uint64_t pages) noexcept {
-  return layout.capacityPages(pages);
+  return layout.capacityPages(pages, layout.extentPagesFor(pages));
 }
 
 uint64_t kvPageBlocks(const kv::Layout &layout, uint64_t pages, uint32_t floorBlocks) noexcept {

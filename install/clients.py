@@ -501,9 +501,9 @@ def _pi_models_path(environment):
 
 
 def _pi_thinking_level_map(reasoning):
-    """The thinkingLevelMap Pi offers for a server's reasoning metadata:
-    "off" maps to "none" (thinking off), and each effort the server reports
-    maps to itself. Where the server reports none, only "off" is offered."""
+    """The thinkingLevelMap of a server's reasoning metadata: "off" maps to
+    "none" (thinking off), and each effort /v1/models lists maps to itself.
+    Pi offers xhigh and max only where they are mapped."""
     efforts = reasoning.get("efforts", []) if reasoning else []
     return {"off": "none", **{effort: effort for effort in efforts}}
 
@@ -542,8 +542,7 @@ def _write_pi_provider(path, provider, server, environment):
             "id": server.model,
             "reasoning": True,
             # Pi sends no effort when thinking is off, which leaves the
-            # template's default; "none" turns thinking off. Each effort the
-            # server reports maps to itself, so pi offers them as options.
+            # template's default; "none" turns thinking off.
             "thinkingLevelMap": _pi_thinking_level_map(server.reasoning),
             "input": ["text", "image"] if vision else ["text"],
             "contextWindow": server.context,

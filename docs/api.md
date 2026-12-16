@@ -438,22 +438,21 @@ completions empty-text chunks, Responses `response.in_progress`, and Messages
 `ping`. Queueing and prompt preparation do not advance this counter.
 Non-streaming requests cannot enable it.
 
-To watch prefill before the first output token, replace `local/qwen4` with your
-served model ID. The `-N` flag makes curl print each Chat event as it arrives.
+To watch prefill before the first output token, stream with
+`return_progress`; `-N` makes curl print each event as it arrives:
 
 ```sh
 curl -N http://127.0.0.1:8000/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{
-    "model": "local/qwen4",
     "messages": [{"role": "user", "content": "Explain speculative decoding."}],
     "stream": true,
     "return_progress": true
   }'
 ```
 
-Read `prompt_progress.processed` and `prompt_progress.total` from the top
-level of the event, even when `choices[0].delta` is empty.
+Until the first output token, each event carries `prompt_progress.processed`
+and `prompt_progress.total` at its top level, with an empty `choices[0].delta`.
 
 While waiting for engine events, an idle stream sends a keepalive about every
 two seconds. Some are SSE comments that clients skip. A keepalive shows the
@@ -1019,7 +1018,7 @@ fields; additional fields may be added:
 | `identity.cache.cached_states`, `activations` | The precision options every cached page and state was computed at besides the KV format (`identity.kv.format`): how cached states keep their recurrent layers (`--cached-states`: `int8` codes, `exact`, or `none` for a target without recurrent layers) and `--activations` (`auto` or `bf16`), as the start's `Runtime precision` line names them ([KV cache precision](server.md#kv-cache-precision)). `--weights` (`original` or `auto`), which the line names first, is in the weights' manifest that `identity.cache.loaded_model_layout_sha256` and `identity.kv.target_model_sha256` digest, which name the format each tensor loads in: the two modes of a model with 16-bit projections differ there ([16-bit weights](models.md#16-bit-weights)) |
 | `streamed_table` | While the PLE table streams, the [streamed PLE table](server.md#ple-table-streaming)'s cache, stages, reads and prefetches; `null` otherwise |
 | `streamed_experts` | While routed experts stream, the [streamed experts](server.md#streamed-experts)' store: its bytes at its cap and floor, its live chunks and those at the cap, the chunks it gave back and took back, its live chunks' bytes and slots, each streamed expert size's bytes a slot (`slot_bytes`: the store holds one share of each size's experts, its chunks' regions whole), per use its loads, reads, read-ahead and host-step round trips, and its failure; `null` when expert streaming is off, including for an MoE model with resident weights |
-| `streamed_experts.experts`, `.slots`, `.resident` | `experts` counts routed experts across all blocks in the store. For a model with 40 MoE blocks of 256 experts each, it is 10,240. `slots` counts live cache slots and `resident` counts slots holding an expert. A Qwen MoE target's text configuration gives the per-layer count in `num_experts` and, when present, the routing width in `num_experts_per_tok`. |
+| `streamed_experts.experts`, `slots`, `resident` | `experts` counts the routed experts of every block in the store: 10,240 for 40 MoE blocks of 256 experts each. `slots` counts the slots of its live chunks, and `resident` those that hold an expert |
 | `kv_spill` | While a block-sparse target's KV can go to the SSD, its [KV on the SSD](server.md#kv-on-the-ssd): the requests that started in each mode, converted to `spill`, had their output bounded (once per request, at its start or a resume) or ended at that bound (and of those, the converted ones: `converted_bounded`, `converted_length_ends`), and were refused for the quota, the write budget or a closed tier, and the starts waiting for the quota (`requests`); the pages that hold only their index and those whose KV is on the SSD; the write-through of spilling requests' pages; page moves (`spill_moves`), and of those the releases that gave a spilling request's pages' memory back for a claim and their pages (`releases`, `released_pages`); rewrites and restores; the quota of KV in service; the hot block cache's memory, hits, reads and host steps (`block_cache`; `read` over `resolves` is the blocks a layer's step missed on average) and the history streams' reads, how long each layer's took (`read_ms`, whose total gives with `bytes` the streams' bandwidth) and staging (`history_stream`); absent for a target whose KV stays in memory, whose plan's `memory_plan.budget.kv_spill` is `null` |
 | `disk.read_bytes`, `spilled_kv_read_bytes`, `weights_read_bytes` | Bytes read from the SSD since engine start: by the [SSD cache](server.md#ssd-cache) (`read_bytes`: restored KV pages and states, and spilled K/V), of which spilled K/V a decode's block reads and a prefill's history stream took (`spilled_kv_read_bytes`); and from the model's own files by the weights that stay there, streamed experts and a streamed table (`weights_read_bytes`), which `read_bytes` does not count. A long prompt of a streamed model reads tens of GB of weights: 29 GB for 50,842 tokens of Qwen3.6-35B-A3B on a 16 GB Mac |
 | `disk.written_last_hour_bytes`, `written_last_day_bytes` | The [SSD cache](server.md#ssd-cache)'s write rate: the bytes its writes took over the last hour and the last day the Mac was awake, in the host pages each write stores, as `--max-cache-disk-writes` counts them, with a write budget or without. Each window ends now and is exact to a minute; an engine that started less than an hour or a day ago has written all of its count |

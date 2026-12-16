@@ -549,48 +549,63 @@ constexpr uint32_t prefillTensorCount =
   }
 }
 
+// Whether a prefill tensor is one of the draft's context tables, which lie
+// over the target's transient layer workspace past its carried tensors
+// (TargetArenaLayout): a restored lane's draft rebuild fills and reads them
+// before a pass's first target layer, and the draft's context prefill after
+// its last, so no target layer's transient tensor is live with them. The
+// carried tensors, the final hidden rows a prompt's completion reads among
+// them, precede the tables, and every other prefill tensor follows the
+// workspace: each is live while a target layer runs, beside the tables, or
+// from one prompt to the next.
+[[nodiscard]] constexpr bool prefillContextTensor(PrefillTensor tensor) noexcept {
+  return tensor == PrefillTensor::ContextProjected || tensor == PrefillTensor::ContextHidden ||
+         tensor == PrefillTensor::ContextKv;
+}
+
 // The target step tensors' shape of a runtime's prompt commands: its
 // prefill group's chunks of kPrefillRows rows.
 [[nodiscard]] TargetRows prefillTargetRows(const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators);
 // Sizes depend on the geometry and the device's operator plans: the
-// prefill-only tensors', beside the target step tensors (prefillTargetRows).
+// prefill-only tensors', which prefillArenaLayout places.
 [[nodiscard]] std::array<uint64_t, prefillTensorCount>
 prefillTensorBytes(const RuntimeGeometry &geometry,
                    const ops::ExecutionPlans &operators);
+// A prefill arena's tensors: the target step tensors (prefillTargetRows) from
+// its start, the draft's context tables (prefillContextTensor) from the end
+// of the target's carried tensors, and the other prefill-only tensors one
+// after another past both. The tables' sharing the target's transient
+// workspace takes 48 MiB off Qwen3.8-27B's arena and 24 MiB off
+// Qwen3.6-35B-A3B's.
 struct PrefillArenaLayout final {
+  TargetArenaLayout target;
+  std::array<uint64_t, prefillTensorCount> sizes{};
   std::array<uint64_t, prefillTensorCount> offsets{};
   uint64_t bytes = 0;
 };
-
-[[nodiscard]] PrefillArenaLayout prefillArenaLayout(
-    const TargetArenaLayout &target, const std::array<uint64_t, prefillTensorCount> &sizes);
-[[nodiscard]] uint64_t prefillArenaBytes(const RuntimeGeometry &geometry,
-                                         const ops::ExecutionPlans &operators);
+[[nodiscard]] PrefillArenaLayout prefillArenaLayout(const RuntimeGeometry &geometry,
+                                                    const ops::ExecutionPlans &operators);
 // The arena's and the target's own prefill scratch (qwenTargetScratchBytes).
 [[nodiscard]] uint64_t plannedPrefillBytes(const RuntimeGeometry &geometry,
                                            const ops::ExecutionPlans &operators);
 
 // The target step tensors (target(), prefillTargetRows) and the prompt's
-// own. A group's tensors (prefillGroupTensor) hold chunk c's rows from c
-// times a chunk's (aligned) bytes on, which get(tensor, c) views.
+// own, where prefillArenaLayout places them. A group's tensors
+// (prefillGroupTensor) hold chunk c's rows from c times a chunk's (aligned)
+// bytes on, which get(tensor, c) views.
 class PrefillArena final {
 public:
   PrefillArena(metal::MetalBackend &backend, const RuntimeGeometry &geometry,
                 const ops::ExecutionPlans &operators)
-      : bytes_(prefillArenaBytes(geometry, operators)), chunks_(geometry.prefillChunks),
-        base_(backend.allocateBuffer(bytes_, metal::BufferStorage::Shared, "qwen-shared-prefill")),
+      : layout_(prefillArenaLayout(geometry, operators)), chunks_(geometry.prefillChunks),
+        base_(backend.allocateBuffer(layout_.bytes, metal::BufferStorage::Shared, "qwen-shared-prefill")),
         target_(backend, base_, 0, geometry.target, prefillTargetRows(geometry, operators)) {
-    const auto sizes = prefillTensorBytes(geometry, operators);
-    const auto layout = targetArenaLayout(geometry.target, target_.shape());
-    transientBegin_ = layout.carriedBytes;
-    transientBytes_ = layout.bytes - layout.carriedBytes;
-    const auto placement = prefillArenaLayout(layout, sizes);
-    if (placement.bytes != bytes_) throw std::logic_error("prefill arena mismatch");
-    for (uint32_t index = 0; index < sizes.size(); ++index) {
-      if (sizes[index]) {
-        tensors_[index] = backend.view(base_, placement.offsets[index], sizes[index]);
+    for (uint32_t index = 0; index < prefillTensorCount; ++index) {
+      const uint64_t offset = layout_.offsets[index], size = layout_.sizes[index];
+      if (size) {
+        tensors_[index] = backend.view(base_, offset, size);
         if (chunks_ > 1 && prefillGroupTensor(static_cast<PrefillTensor>(index)))
-          chunkViews_[index] = TargetArena::groupViews(backend, base_, placement.offsets[index], sizes[index], chunks_);
+          chunkViews_[index] = TargetArena::groupViews(backend, base_, offset, size, chunks_);
       }
     }
     if (chunks_ > 1) groupCell_ = groupCellBuffers(backend, get(PrefillTensor::GroupCell), geometry.target.stateLayout);
@@ -626,13 +641,16 @@ public:
     if (!chunkViews_[index].empty()) throw std::logic_error("a prefill group's tensor is bound by its chunk");
     return tensors_[index];
   }
-  // Only the transient layer workspace can be loaned to decode. The
+  // Only the target's transient layer workspace can be loaned to decode. The
   // carried tensors precede it and the persistent RoPE tables and linear
-  // counters follow it. Both slots must fit without changing the arena.
+  // counters follow it. A prompt's target layers and the draft's context
+  // tables (prefillContextTensor) write it, so a prompt drops any loan
+  // (Runtime::prefillAsync). Both slots must fit without changing the arena.
   [[nodiscard]] metal::MetalBuffer borrowTarget(metal::MetalBackend &backend, uint64_t bytes, uint32_t slot) const {
-    if (!bytes || bytes > transientBytes_ / 2 || slot > 1)
+    const TargetArenaLayout &target = layout_.target;
+    if (!bytes || bytes > (target.bytes - target.carriedBytes) / 2 || slot > 1)
       return {};
-    return backend.view(base_, transientBegin_ + slot * bytes, bytes);
+    return backend.view(base_, target.carriedBytes + slot * bytes, bytes);
   }
   [[nodiscard]] uint32_t chunks() const noexcept { return chunks_; }
   // A group's scratch cell (PrefillTensor::GroupCell), whose views are empty
@@ -645,12 +663,11 @@ public:
     return groupCell_ ? &*groupCell_ : nullptr;
   }
   [[nodiscard]] const TargetArena &target() const noexcept { return target_; }
-  [[nodiscard]] uint64_t bytes() const noexcept { return bytes_; }
+  [[nodiscard]] uint64_t bytes() const noexcept { return layout_.bytes; }
 
 private:
-  uint64_t bytes_ = 0;
+  PrefillArenaLayout layout_;
   uint32_t chunks_ = 1;
-  uint64_t transientBegin_ = 0, transientBytes_ = 0;
   metal::MetalBuffer base_;
   TargetArena target_;
   std::array<metal::MetalBuffer, prefillTensorCount> tensors_{};

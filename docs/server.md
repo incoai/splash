@@ -1835,6 +1835,8 @@ place (`/status` `chat_template.later_system`, [tokenizer and chat
 templates](models.md#tokenizer-and-chat-templates)), the provider's model says so to
 Pi, which otherwise folds the system messages it adds as a session goes on
 into the first: the prompt then keeps its start, and the server its cache.
+The provider maps each reasoning effort `/v1/models` lists to itself, so Pi
+offers `xhigh` and `max` where the server's template renders them.
 The chat page names no model, and the launchers configure each client with the
 model ID the running server reports, so a client need not list a model in its
 own catalog for Splash to serve it under its full repository ID.

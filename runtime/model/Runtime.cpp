@@ -449,9 +449,9 @@ struct Runtime::Impl {
     // Its tokens and its pending one as a lookup index: its prompt's chunks
     // add theirs while the GPU runs them (followPrompt), its selections
     // theirs as they commit (commitSelected), so that no decode cycle indexes
-    // (a traced 128K-token prompt takes 9 ms to index on an M5 Max, which
-    // its first cycle's encode spent while every lane waited). A suspension
-    // drops it with the lane, and a resume's replay builds it again.
+    // (LookupIndex gives the milliseconds a long prompt takes to index, which
+    // its first cycle's encode would spend while every lane waits). A
+    // suspension drops it with the lane, and a resume's replay builds it again.
     LookupIndex lookup;
     // The lookup chain its current cycle verifies beside its draft's tree:
     // the match's length and the chain's tokens, none without.
@@ -1782,7 +1782,8 @@ struct Runtime::Impl {
   // prompt, the anchor a replayed request kept (Request::lookup). A chunk
   // run again, or another pass of it, adds nothing. A request no decode
   // cycle reads it of, one that scores or whose prompt selects its one
-  // token, indexes no prompt: 84-89 bytes a token, 23 MB at 262K tokens.
+  // token, indexes no prompt: up to kLookupIndexTokenBytes a token, 23 MB at
+  // 262K tokens.
   static void followPrompt(Request &entry, uint64_t end) {
     if (!entry.scoreTokens.empty() || entry.maxNewTokens < 2)
       return;
@@ -3967,9 +3968,8 @@ void Runtime::suspend(uint64_t requestId) {
   impl_->releaseImages(entry);
   entry.draftContextPlan.reset();
   entry.draftRebuild.reset();
-  // Its lookup index goes with its lane, 84 bytes a token of a traced
-  // 128K-token prompt, which a resume's replay indexes again
-  // (Request::lookup).
+  // Its lookup index goes with its lane, up to kLookupIndexTokenBytes a
+  // token, which a resume's replay indexes again (Request::lookup).
   entry.lookup = LookupIndex();
   entry.replayingGeneration |= entry.promptComplete;
   entry.promptComplete = false;

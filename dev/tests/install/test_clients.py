@@ -613,7 +613,7 @@ class ClientTests(unittest.TestCase):
             {"off": "none", "low": "low", "medium": "medium", "xhigh": "xhigh"},
         )
 
-    def test_pi_thinking_level_map_without_reasoning_offers_only_off(self):
+    def test_pi_thinking_level_map_without_efforts_maps_only_off(self):
         self.command("pi", reasoning={"thinks": False, "efforts": [], "default": None})
         (model,) = json.loads(self.pi_models.read_text())["providers"]["splash"][
             "models"

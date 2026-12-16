@@ -874,8 +874,13 @@ struct ModelMemoryPlan final {
 // overhead. Startup counts them before a model loads.
 inline constexpr uint64_t kPipelineReserveBytes = 256ULL << 20;
 inline constexpr uint64_t kRuntimeOverheadReserveBytes = 512ULL << 20;
-// Keep the previous lookup index's allowance of 89 host bytes per token
-// so that the smaller index leaves the plan's KV page count unchanged.
+// What a resident request's lookup index (LookupIndex) holds on the host a
+// token, at most, beside its table's first 2 KB: the token itself, 4 bytes,
+// and one 24-byte node or one 8-byte slot of a table at least 37.5% full;
+// 56 bytes with every vector up to twice what it holds, and 80 while the
+// nodes reallocate. Of the inputs measured, tokens drawn at random from four
+// held the most: 36 bytes, 48 at peak. The plan counts 89, above that bound,
+// with the tokens of the KV pages it prices.
 inline constexpr uint64_t kLookupIndexTokenBytes = 89;
 
 struct ModelMemoryActual final {

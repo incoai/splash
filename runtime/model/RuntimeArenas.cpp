@@ -183,40 +183,28 @@ std::array<uint64_t, prefillTensorCount> prefillTensorBytes(const RuntimeGeometr
   return result;
 }
 
-// The draft projects its context after all chunks' target layers, or in a
-// rebuild of its own. Those three intermediates can occupy the dead target
-// phase, past the carried rows (including the final hidden rows). Captures,
-// rotary tables and linear scratch remain live and must stay outside both.
-PrefillArenaLayout prefillArenaLayout(const TargetArenaLayout &target,
-                                     const std::array<uint64_t, prefillTensorCount> &sizes) {
-  PrefillArenaLayout result;
-  const auto place = [&](uint32_t i) {
-    result.offsets[i] = result.bytes;
-    result.bytes = checkedAdd(result.bytes, alignUp(sizes[i]), "prefill arena");
+PrefillArenaLayout prefillArenaLayout(const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators) {
+  PrefillArenaLayout layout;
+  layout.target = targetArenaLayout(geometry.target, prefillTargetRows(geometry, operators));
+  layout.sizes = prefillTensorBytes(geometry, operators);
+  uint64_t cursor = layout.target.carriedBytes;
+  const auto place = [&](bool context) {
+    for (uint32_t index = 0; index < prefillTensorCount; ++index) {
+      if (prefillContextTensor(static_cast<PrefillTensor>(index)) != context) continue;
+      layout.offsets[index] = cursor;
+      cursor = checkedAdd(cursor, alignUp(layout.sizes[index]), "prefill arena");
+    }
   };
-  result.bytes = target.carriedBytes;
-  const auto context = [](uint32_t i) {
-    const auto tensor = static_cast<PrefillTensor>(i);
-    return tensor == PrefillTensor::ContextProjected || tensor == PrefillTensor::ContextHidden ||
-           tensor == PrefillTensor::ContextKv;
-  };
-  for (uint32_t i = 0; i < sizes.size(); ++i)
-    if (context(i)) place(i);
-  result.bytes = std::max(result.bytes, target.bytes);
-  for (uint32_t i = 0; i < sizes.size(); ++i)
-    if (!context(i)) place(i);
-  return result;
-}
-
-uint64_t prefillArenaBytes(const RuntimeGeometry &geometry,
-                          const ops::ExecutionPlans &operators) {
-  const auto target = targetArenaLayout(geometry.target, prefillTargetRows(geometry, operators));
-  return prefillArenaLayout(target, prefillTensorBytes(geometry, operators)).bytes;
+  place(true);
+  cursor = std::max(cursor, layout.target.bytes);
+  place(false);
+  layout.bytes = cursor;
+  return layout;
 }
 
 uint64_t plannedPrefillBytes(const RuntimeGeometry &geometry,
                             const ops::ExecutionPlans &operators) {
-  return checkedAdd(prefillArenaBytes(geometry, operators),
+  return checkedAdd(prefillArenaLayout(geometry, operators).bytes,
                     geometry.targetScratch.prefill,
                     "prefill scratch");
 }
