@@ -160,8 +160,15 @@ kv::PageForm KvPool::form(uint32_t page) const {
 }
 
 KvPageMoveResult KvPool::movePages(std::span<const uint32_t> pages, kv::PageForm to, uint32_t held) {
-  std::vector<uint32_t> moving(pages.begin(), pages.end());
-  std::ranges::sort(moving);
+  // Already-sorted input (the usual case: landed spill pages and unspilled
+  // chain pages are built ascending) moves without the copy and sort.
+  std::vector<uint32_t> sorted;
+  std::span<const uint32_t> moving = pages;
+  if (!std::ranges::is_sorted(pages)) {
+    sorted.assign(pages.begin(), pages.end());
+    std::ranges::sort(sorted);
+    moving = sorted;
+  }
   if (std::ranges::adjacent_find(moving) != moving.end())
     throw std::logic_error("a KV page cannot move to the other form twice at once");
   for (const uint32_t page : moving) {
