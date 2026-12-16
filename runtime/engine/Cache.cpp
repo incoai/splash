@@ -1563,27 +1563,52 @@ std::optional<CacheEvictionCandidate> Cache::nextTailRelease(const Walk &walk, T
   // Behind the lanes, of each running lane's chain its newest state, of
   // those the releases before it leave, which the lane resumes from should
   // it be preempted.
-  std::unordered_set<uint64_t> laneKept;
-  if (stage == TailRelease::BehindLanes)
-    for (const auto &[_, active] : requests_) {
-      const std::vector<uint64_t> &chain = active.cachedBlocks;
-      const auto holds = [&](uint64_t block) {
-        ++searchVisits_;
-        return states_.contains(block) && !evicted.contains(block);
-      };
-      if (const auto newest = std::find_if(chain.rbegin(), chain.rend(), holds); newest != chain.rend())
-        laneKept.insert(*newest);
+  // The lanes' kept blocks and the resume point, memoized in the scope:
+  // both read only the simulation's insert-only sets (evicted, released)
+  // over a cache that does not change within the scope, so their sizes
+  // version them. Cleared at a count's entry (releasedUnits).
+  std::unordered_set<uint64_t> laneKeptLocal;
+  const std::unordered_set<uint64_t> *laneKept = &laneKeptLocal;
+  if (stage == TailRelease::BehindLanes) {
+    if (supersededMemo_ && supersededMemo_->laneKeptEvicted == evicted.size()) {
+      laneKept = &supersededMemo_->laneKept;
+    } else {
+      for (const auto &[_, active] : requests_) {
+        const std::vector<uint64_t> &chain = active.cachedBlocks;
+        const auto holds = [&](uint64_t block) {
+          ++searchVisits_;
+          return states_.contains(block) && !evicted.contains(block);
+        };
+        if (const auto newest = std::find_if(chain.rbegin(), chain.rend(), holds); newest != chain.rend())
+          laneKeptLocal.insert(*newest);
+      }
+      if (supersededMemo_) {
+        supersededMemo_->laneKept = laneKeptLocal;
+        supersededMemo_->laneKeptEvicted = evicted.size();
+        laneKept = &supersededMemo_->laneKept;
+      }
     }
+  }
   // The resume point once the releases before have gone: the newest
   // ordinary state in RAM left, else the newest checkpoint
   // (StateCache::resumePoint), found from the newest down.
   uint64_t resumePoint = 0;
-  for (const bool checkpoint : {false, true})
-    for (auto state = states_.newestCandidate(checkpoint); state && !resumePoint && walk.keepResumePoint;
-         state = states_.newestCandidate(checkpoint, state)) {
-      ++searchVisits_;
-      resumePoint = released.contains(state->id) ? 0 : state->id;
+  if (supersededMemo_ && supersededMemo_->resumeReleased == released.size() &&
+      supersededMemo_->resumeKept == walk.keepResumePoint) {
+    resumePoint = supersededMemo_->resumePoint;
+  } else {
+    for (const bool checkpoint : {false, true})
+      for (auto state = states_.newestCandidate(checkpoint); state && !resumePoint && walk.keepResumePoint;
+           state = states_.newestCandidate(checkpoint, state)) {
+        ++searchVisits_;
+        resumePoint = released.contains(state->id) ? 0 : state->id;
+      }
+    if (supersededMemo_) {
+      supersededMemo_->resumePoint = resumePoint;
+      supersededMemo_->resumeReleased = released.size();
+      supersededMemo_->resumeKept = walk.keepResumePoint;
     }
+  }
   // A point only on the SSD holds units only while their window parts are
   // not written, which a reclaim writes (Unit::Unwritten): it leaves for
   // them, with its copy, where its copy does not stay (copyStays). The
@@ -1612,7 +1637,7 @@ std::optional<CacheEvictionCandidate> Cache::nextTailRelease(const Walk &walk, T
     } else if (countDemotes && supersededMemo_->demoted.contains(id) && !evicted.contains(id)) {
       onlyOnDisk = !copyStays(id, evicted);
     }
-    if ((released.contains(id) && !onlyOnDisk) || laneKept.contains(id) || walk.keepsState(id) ||
+    if ((released.contains(id) && !onlyOnDisk) || laneKept->contains(id) || walk.keepsState(id) ||
         (walk.keepResumePoint && id == resumePoint) || (stage == TailRelease::History && !superseded(id, evicted)))
       return std::nullopt;
     const ReleaseMode mode = releaseMode(id, evicted);
@@ -1812,6 +1837,9 @@ Cache::ReleasedUnits Cache::releasedUnits(const Walk &walk, ReclaimClass upTo, u
   memo.passed.clear();
   memo.demoted.clear();
   memo.copied.clear();
+  memo.laneKept.clear();
+  memo.laneKeptEvicted = std::numeric_limits<size_t>::max();
+  memo.resumeReleased = std::numeric_limits<size_t>::max();
   struct GoneEnd final {
     SupersededMemo &memo;
     ~GoneEnd() {

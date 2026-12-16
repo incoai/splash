@@ -2158,6 +2158,14 @@ private:
     // Of each block asked, the point sparse history spaces its writes from
     // (copiedBelow).
     std::unordered_map<uint64_t, uint64_t> copied;
+    // nextTailRelease's lane-kept set and resume point, under the sizes of
+    // the simulation sets they were computed against (insert-only within a
+    // count, so the sizes version them); cleared at a count's entry.
+    std::unordered_set<uint64_t> laneKept;
+    size_t laneKeptEvicted = std::numeric_limits<size_t>::max();
+    uint64_t resumePoint = 0;
+    size_t resumeReleased = std::numeric_limits<size_t>::max();
+    bool resumeKept = false;
   };
   // A release of the count in hand took the state's RAM copy and kept its
   // disk copy (SupersededMemo::demoted).
