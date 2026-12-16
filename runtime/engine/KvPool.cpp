@@ -73,27 +73,31 @@ KvPageAcquisition KvPool::takeFreePages(uint32_t count, kv::PageForm form, uint3
   if (!count)
     return {};
 
-  std::vector<uint32_t> selected;
-  selected.reserve(count);
-  auto returnSelected = [&] {
-    for (auto p = selected.rbegin(); p != selected.rend(); ++p)
-      insertFree(*p);
-  };
-  while (selected.size() < count) {
-    if (formRecord(form).freePages > held) {
-      selected.push_back(popFree(form));
-      continue;
-    }
-    const metal::AllocationResult allocated = growExtent(form);
-    if (!allocated) {
-      // The extents this acquisition allocated stay, reclaimable: the
-      // budget admitted them, and the retry that follows a reclaim takes
-      // their pages first instead of allocating them again. A reclaim pass
-      // returns them if they stay unused.
-      returnSelected();
-      return {{}, allocated.failure};
+  // Grow first, pop second: the deficit against the free pages beyond the
+  // held ones is known up front, so a refused grow returns having popped
+  // nothing -- where popping first paid a removeFree/insertFree pair per
+  // page on every failed acquire under pressure. Extents this acquisition
+  // allocated stay, reclaimable, as before: the budget admitted them, and
+  // the retry that follows a reclaim takes their pages first instead of
+  // allocating them again. A reclaim pass returns them if they stay unused.
+  // Page order: grown extents rank last (nothing live, none active), so
+  // pops still drain the filling extents first; among empty extents the
+  // lowest index wins, grown or old (fillingExtent's tie rule).
+  const uint32_t freePages = formRecord(form).freePages;
+  const uint32_t available = freePages > held ? freePages - held : 0;
+  if (count > available) {
+    const uint32_t deficit = count - available;
+    const uint32_t grows = (deficit + extentPages_ - 1) / extentPages_;
+    for (uint32_t grown = 0; grown < grows; ++grown) {
+      const metal::AllocationResult allocated = growExtent(form);
+      if (!allocated)
+        return {{}, allocated.failure};
     }
   }
+  std::vector<uint32_t> selected;
+  selected.reserve(count);
+  while (selected.size() < count)
+    selected.push_back(popFree(form));
   return {std::move(selected)};
 }
 
