@@ -195,6 +195,13 @@ final class Server {
         var read = 0
         var cached = 0
         var memory: Int64?
+        /// The KV cache: pages active of those allocated, the KV pool's capacity in bytes,
+        /// and the K/V it demoted to and restored from the SSD.
+        var kvPagesActive = 0
+        var kvPagesAllocated = 0
+        var kvCapacityBytes: Int64?
+        var kvDemotions = 0
+        var kvRestores = 0
     }
 
     /// What a reasoning effort does to the served model, as `/v1/models` reports it from its
@@ -767,7 +774,12 @@ final class Server {
                 generated: metrics?.decode_output_tokens ?? 0,
                 read: metrics?.prefill_input_tokens ?? 0,
                 cached: status.cache?.reused_tokens ?? 0,
-                memory: status.memory_actual?.current_bytes
+                memory: status.memory_actual?.current_bytes,
+                kvPagesActive: status.kv?.pages_active ?? 0,
+                kvPagesAllocated: status.kv?.pages_allocated ?? 0,
+                kvCapacityBytes: status.memory_plan?.budget?.kv_capacity_bytes,
+                kvDemotions: status.disk?.kv_demotions ?? 0,
+                kvRestores: status.disk?.kv_restores ?? 0
             ),
             asleep: status.weights?.released ?? false,
             recovering: status.transport?.recovering ?? false,
@@ -820,16 +832,26 @@ final class Server {
             let prefill_input_tokens: Int?
         }
         struct Cache: Decodable { let reused_tokens: Int? }
+        struct Kv: Decodable {
+            let pages_active: Int?
+            let pages_allocated: Int?
+        }
         struct Memory: Decodable { let current_bytes: Int64? }
-        struct Disk: Decodable { let off_reason: String? }
+        struct Disk: Decodable {
+            let off_reason: String?
+            let kv_demotions: Int?
+            let kv_restores: Int?
+        }
         struct MemoryPlan: Decodable {
             struct Budget: Decodable {
                 let maximum_batch_width: Int?
                 let default_lanes_context_tokens: Int?
+                let kv_capacity_bytes: Int64?
             }
             let budget: Budget?
         }
         let capabilities: Capabilities?
+        let kv: Kv?
         let weights: Weights?
         let transport: Transport?
         let requests: Requests?

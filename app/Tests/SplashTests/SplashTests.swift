@@ -1239,7 +1239,8 @@ struct ServerTests {
         let now = Date(timeIntervalSince1970: 1_000)
         let report = try #require(Server.report(try Data(contentsOf: golden), at: now))
         #expect(report == Server.Report(activity: Server.Activity(served: 2, running: 2, generated: 32, read: 4096, cached: 64,
-                                                                  memory: 4_294_967_296),
+                                                                  memory: 4_294_967_296, kvPagesActive: 24, kvPagesAllocated: 128,
+                                                                  kvCapacityBytes: 18_266_193_920, kvRestores: 3),
                                         asleep: false,
                                         live: [LiveRequest(id: 7, time: LiveRequest.time(of: now - 1.5005), input: 4096, stage: .reading(2048)),
                                                LiveRequest(id: 9, time: LiveRequest.time(of: now - 2.25025), input: 512,
@@ -1259,6 +1260,26 @@ struct ServerTests {
         #expect(report.lanesCost == nil)
         let lanes = Server.report(Data(#"{"capabilities": {"max_context_tokens": 180224}, "memory_plan": {"maximum_context_tokens": 196608, "budget": {"maximum_batch_width": 8, "default_lanes_context_tokens": 262144}}}"#.utf8))
         #expect(lanes?.lanesCost == Server.LanesCost(lanes: 8, context: 180224, defaultContext: 262144))
+    }
+
+    /// The KV cache the status says: its pages active of those it holds, the pool's capacity, and
+    /// the K/V it demoted to and restored from the SSD, in the requests' totals beside the tokens
+    /// taken from the cache.
+    @Test func readsTheKvCache() async throws {
+        let status = Data(#"""
+            {"requests": {"completed": 1}, "kv": {"pages_active": 24, "pages_allocated": 128},
+             "memory_plan": {"budget": {"kv_capacity_bytes": 18266193920}},
+             "disk": {"kv_demotions": 2, "kv_restores": 5}}
+            """#.utf8)
+        let report = try #require(Server.report(status))
+        #expect(report.activity.kvPagesActive == 24 && report.activity.kvPagesAllocated == 128)
+        #expect(report.activity.kvCapacityBytes == 18_266_193_920)
+        #expect(report.activity.kvDemotions == 2 && report.activity.kvRestores == 5)
+        #expect(await RequestLog.totals(report.activity, requests: []) ==
+            "1 · 0 tokens out · 0 in · 24/128 KV pages of \(Format.memory(18_266_193_920)) · 2 demoted · 5 restored")
+        // A status without one says nothing of it: no KV pages, no capacity, no demotions or restores.
+        let bare = try #require(Server.report(Data(#"{"requests": {"completed": 1}}"#.utf8)))
+        #expect(await RequestLog.totals(bare.activity, requests: []) == "1 · 0 tokens out · 0 in")
     }
 
     /// What a running request does, as the engine's phase gives it, and when it came; one without

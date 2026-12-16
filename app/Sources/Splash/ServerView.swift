@@ -419,14 +419,22 @@ struct RequestLog: View {
     }
 
     /// How many requests the model answered, as the status counts them and the menu bar's panel
-    /// says, the tokens they wrote and read, those taken from the cache, and the rows of `requests`
-    /// running; none before the first. The rows are no count of the requests answered: they keep
-    /// the latest 1,000 (`ServedRequest.kept`), and those refused too.
+    /// says, the tokens they wrote and read, those taken from the cache, the KV cache's pages
+    /// active of those it holds and its demotions and restores to and from the SSD, and the rows of
+    /// `requests` running; none before the first. The rows are no count of the requests answered:
+    /// they keep the latest 1,000 (`ServedRequest.kept`), and those refused too.
     static func totals(_ activity: Server.Activity, requests: [ServedRequest]) -> String? {
         guard activity.served > 0 || !requests.isEmpty else { return nil }
         let running = requests.count(where: \.running)
         var parts = [activity.served.formatted(), "\(Format.count(activity.generated)) tokens out", "\(Format.count(activity.read)) in"]
         if activity.cached > 0 { parts.append("\(Format.count(activity.cached)) cached") }
+        if activity.kvPagesAllocated > 0 {
+            let capacity = activity.kvCapacityBytes.map { " of \(Format.memory($0))" } ?? ""
+            parts.append("\(Format.count(activity.kvPagesActive))/\(Format.count(activity.kvPagesAllocated)) KV pages\(capacity)")
+        }
+        if activity.kvDemotions > 0 || activity.kvRestores > 0 {
+            parts.append("\(Format.count(activity.kvDemotions)) demoted · \(Format.count(activity.kvRestores)) restored")
+        }
         if running > 0 { parts.append("\(running) running") }
         return parts.joined(separator: " · ")
     }
