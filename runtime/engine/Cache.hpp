@@ -81,6 +81,14 @@ private:
   const Cache *owner_ = nullptr;
   uint64_t kvGeneration_ = 0;
   uint32_t cachedTokens_ = 0;
+  // matchableChain's memo: at matchableGeneration_, the first block of
+  // blocks_ that no longer matches (or matchableSpan_ if the span it was
+  // computed over had none). Every span matchableChain is asked for is a
+  // prefix of blocks_, so that index serves any of them; refresh() moves
+  // kvGeneration_ past it, and a changed KV graph changes the generation.
+  mutable uint64_t matchableGeneration_ = 0;
+  mutable size_t matchableFirstBad_ = std::numeric_limits<size_t>::max();
+  mutable size_t matchableSpan_ = 0;
 };
 
 struct CacheLookupSnapshot final {

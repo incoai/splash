@@ -335,10 +335,19 @@ std::span<const uint64_t> CacheProbe::restoredChain() const noexcept {
 }
 
 std::span<const uint64_t> CacheProbe::matchableChain(std::span<const uint64_t> chain) const noexcept {
-  if (kvGeneration_ == owner_->kv_.generation())
+  const uint64_t generation = owner_->kv_.generation();
+  if (kvGeneration_ == generation)
     return chain;
+  if (matchableGeneration_ == generation &&
+      (matchableFirstBad_ != std::numeric_limits<size_t>::max() || chain.size() <= matchableSpan_))
+    return chain.first(std::min(matchableFirstBad_, chain.size()));
   const auto end = std::ranges::find_if(chain, [&](uint64_t block) { return !owner_->kv_.matchable(block); });
-  return chain.first(static_cast<size_t>(end - chain.begin()));
+  matchableGeneration_ = generation;
+  matchableSpan_ = chain.size();
+  matchableFirstBad_ = end == chain.end() ? std::numeric_limits<size_t>::max()
+                                          : static_cast<size_t>(end - chain.begin());
+  return chain.first(matchableFirstBad_ == std::numeric_limits<size_t>::max() ? chain.size()
+                                                                               : matchableFirstBad_);
 }
 
 CacheProbe Cache::probe(std::span<const uint32_t> prompt, PromptIdentity identity) {
