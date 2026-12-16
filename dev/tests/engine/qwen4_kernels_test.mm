@@ -356,7 +356,8 @@ void hyperTableTest(MetalBackend &backend) {
 // threadgroups add the dots' parts in stream order; their groups of one and
 // two rows write the same bits, a mix that injects nothing the same
 // normalized rows, and they leave their counters at zero. Past those rows
-// addNorm runs the loaded kernel. Shader validation's instrumentation
+// addNorm runs the loaded kernel, as it does at any rows with groups of 0
+// rows (a split-free step's). Shader validation's instrumentation
 // compiles the kernels apart, which can move a bf16 value by its last bit;
 // under it (`exact` false) the bits compared agree within that, and
 // test-engine-metal runs the exact comparison uninstrumented
@@ -379,13 +380,13 @@ void hyperNormKernelsTest(MetalBackend &backend, bool exact, uint32_t hidden) {
     return buffer;
   };
   const ops::HyperNormScratch norms = normScratch(backend);
-  bool okLoaded = true, okGroups = true, okPlain = true;
+  bool okLoaded = true, okGroups = true, okPlain = true, okSplitFree = true;
   for (const uint32_t rows : {1u, 2u, 3u, 8u, 13u, 16u, 24u, 32u, 63u, 64u, 65u, 128u, 136u, 256u, 512u}) {
     const uint64_t rowBytes = uint64_t{rows} * width * 2, weightBytes = uint64_t{rows} * streams * 4;
     // The loaded kernel's, addNorm's of groups of one and of two rows, and
     // addNorm's without injection.
-    std::array<MetalBuffer, 4> normalized, weights;
-    for (uint32_t copy = 0; copy < 4; ++copy) {
+    std::array<MetalBuffer, 5> normalized, weights;
+    for (uint32_t copy = 0; copy < 5; ++copy) {
       normalized[copy] = zeroed(rowBytes);
       weights[copy] = zeroed(weightBytes);
     }
@@ -397,6 +398,7 @@ void hyperNormKernelsTest(MetalBackend &backend, bool exact, uint32_t hidden) {
       ops::HyperConnection::addNorm(graph, xs, nw, inject, normalized[group], weights[group], shape, rows, {}, norms,
                                     group);
     ops::HyperConnection::addNorm(graph, xs, nw, MetalBuffer{}, normalized[3], MetalBuffer{}, shape, rows);
+    ops::HyperConnection::addNorm(graph, xs, nw, inject, normalized[4], weights[4], shape, rows, {}, norms, 0);
     run(backend, graph);
     // Past the streams kernels' rows, addNorm's kernel is the loaded one.
     const bool streamed = rows <= HYPER_CONNECTION_NORM_STREAM_ROWS;
@@ -411,12 +413,17 @@ void hyperNormKernelsTest(MetalBackend &backend, bool exact, uint32_t hidden) {
     const bool plain = sameValues(exact, normalized[1], normalized[3], rowBytes);
     okPlain &= plain;
     if (!plain) std::cout << "  a mix without injection differs at " << rows << " rows\n";
+    const bool splitFree = sameValues(exact, normalized[0], normalized[4], rowBytes) &&
+                           sameValues(exact, weights[0], weights[4], weightBytes, true);
+    okSplitFree &= splitFree;
+    if (!splitFree) std::cout << "  groups of 0 rows differ from the loaded kernel at " << rows << " rows\n";
   }
   const std::string how = exact ? "bit for bit" : "close to (instrumented)";
   const std::string at = " at hidden " + std::to_string(hidden);
   check(okLoaded, "hyper norm: the streams kernels' rows and weights close to the loaded kernel's" + at);
   check(okGroups, "hyper norm: groups of one and two rows' rows and weights " + how + " each other's" + at);
   check(okPlain, "hyper norm without injection: normalized rows " + how + " the injecting mix's" + at);
+  check(okSplitFree, "hyper norm in groups of 0 rows (split-free): rows and weights " + how + " the loaded kernel's" + at);
   check(countersZero(norms), "hyper norm: the streams kernels leave their counters at zero" + at);
 }
 

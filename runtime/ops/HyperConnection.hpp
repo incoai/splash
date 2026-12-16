@@ -70,8 +70,10 @@ struct HyperConnection final {
   // reading the output prepares its own table. Up to
   // HYPER_CONNECTION_NORM_STREAM_ROWS rows run a threadgroup per stream of
   // `groupRows` rows (1 or 2, normGroupRows), an injecting mix's on
-  // `scratch`; more a threadgroup per row, whose injection weights differ by
-  // rounding.
+  // `scratch`; more, or any rows with `groupRows` 0, a threadgroup per row,
+  // whose normalized rows and injection weights differ by rounding. A
+  // split-free step (a score request's prefill) passes 0, so a row's bits do
+  // not depend on how many rows its chunk holds.
   static void addNorm(metal::CommandGraph &graph, metal::MetalBuffer streams, const NormWeights &norm,
                       metal::MetalBuffer inject, metal::MetalBuffer normalized, metal::MetalBuffer weights,
                       HyperShape shape, uint32_t rows, metal::MetalBuffer branch = {},
