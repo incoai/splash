@@ -974,7 +974,8 @@ end
         self.assertEqual(lines[ending + 1 : ending + 1 + len(stops)], stops)
         for line in (
             "  codesign --force --sign 'Developer ID Application: NAME (TEAMID)' "
-            f"--timestamp --options runtime {self.root}/dist/Splash.app",
+            f"--timestamp --options runtime --entitlements "
+            f"{package_app.APP_ENTITLEMENTS} {self.root}/dist/Splash.app",
             "Would sign Splash-1.5.0.dmg:",
             "  codesign --force --sign 'Developer ID Application: NAME (TEAMID)' "
             f"--timestamp --identifier ai.inco.splash.dmg {release}/Splash-1.5.0.dmg",

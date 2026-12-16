@@ -96,6 +96,8 @@ class PackageAppTests(unittest.TestCase):
                 "LSApplicationCategoryType": "public.app-category.developer-tools",
                 "NSHighResolutionCapable": True,
                 "NSAppTransportSecurity": {"NSAllowsLocalNetworking": True},
+                "NSMicrophoneUsageDescription": "Splash uses the microphone to hear your Guide requests.",
+                "NSSpeechRecognitionUsageDescription": "Splash transcribes your voice on this Mac for Guide requests.",
                 "NSHumanReadableCopyright": "Copyright © Inco AI",
                 "SUFeedURL": "https://github.com/incoai/splash/releases/latest/"
                 "download/appcast.xml",
@@ -326,9 +328,10 @@ class PackageAppTests(unittest.TestCase):
                 return_value=subprocess.CompletedProcess([], 0),
             ) as run:
                 self.assertEqual(package_app.sign(app, identity), 3)
+            entitlements = str(package_app.APP_ENTITLEMENTS)
             return [
                 [
-                    argument.removeprefix(f"{runtime}/").replace(str(app), "APP")
+                    argument.removeprefix(f"{runtime}/").replace(str(app), "APP").replace(entitlements, "ENTITLEMENTS")
                     for argument in call.args[0]
                 ]
                 for call in run.call_args_list
@@ -350,7 +353,7 @@ class PackageAppTests(unittest.TestCase):
                 [*adhoc, f"{SPARKLE}/Versions/B/Autoupdate"],
                 [*adhoc, f"{SPARKLE}/Versions/B/Updater.app"],
                 [*adhoc, SPARKLE],
-                [*adhoc, "APP"],
+                [*adhoc, "--entitlements", "ENTITLEMENTS", "APP"],
                 ["codesign", "--verify", "--strict", "engine/splash"],
                 ["codesign", "--verify", "--strict", "python/bin/python3.13"],
                 ["codesign", "--verify", "--strict", "python/lib/x.so"],
@@ -376,7 +379,7 @@ class PackageAppTests(unittest.TestCase):
                 [*signed, f"{SPARKLE}/Versions/B/Autoupdate"],
                 [*signed, f"{SPARKLE}/Versions/B/Updater.app"],
                 [*signed, SPARKLE],
-                [*signed, "APP"],
+                [*signed, "--entitlements", "ENTITLEMENTS", "APP"],
             ],
         )
 

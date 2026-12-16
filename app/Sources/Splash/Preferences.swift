@@ -24,6 +24,8 @@ enum Preference {
     static let installerPID = "installerPID"
     /// The port of the server an app before 1.6 kept beside its ID alone (`Server.stopLeftover`).
     static let olderServerPort = "serverPort"
+    /// Whether Guide reads its answers aloud.
+    static let guideSpeaksReplies = "guideSpeaksReplies"
 }
 
 /// How a model starts: `splash serve --model MODEL --port PORT --offline` and the launch options

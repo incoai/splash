@@ -68,8 +68,9 @@ and verifies them. Without `SIGN_IDENTITY` the signature is ad hoc, without the
 hardened runtime, which cannot load the wheels' libraries under an ad hoc
 signature: such a disk image is for local testing, opened with Open Anyway in
 System Settings › Privacy & Security. `SIGN_IDENTITY`, a Developer ID
-Application identity, adds the hardened runtime, which needs no entitlements;
-only a release is notarized ([releases](#releases)).
+Application identity, adds the hardened runtime with the audio-input
+entitlement `app/Splash.entitlements` for Guide's microphone; only a release is
+notarized ([releases](#releases)).
 
 The app adds no second way to serve. It runs the packaged runtime's own
 commands, each in a process group of its own, as a terminal runs a foreground
@@ -241,6 +242,34 @@ chat page's (`server/favicon.svg`). `make check-app` runs its tests, one at a
 time; with `SPLASH_RUNTIME` naming a packaged runtime and `SPLASH_APP_MODELS`
 installed models, they also drive the app end to end and, with
 `SPLASH_APP_SNAPSHOTS`, render its windows to that folder.
+
+### Guide
+
+Guide is the app’s voice-and-screen guidance overlay, opened with Control-Space
+from any app or the View menu’s Guide item. It floats at the top center of the
+display under the pointer, can be dragged, and stays out of the user’s way as a
+non-activating panel. Ask a question by typing or by clicking the microphone
+and speaking; clicking the microphone again finishes the recording and sends
+the transcript. It can answer from a screenshot of the display under the
+pointer, the frontmost app’s Accessibility tree where access is granted, and
+the model Splash serves through `/v1/chat/completions` with the
+`show_guidance` tool. The answer is shown in the overlay and read aloud with
+the system voice; its drawings — points, boxes, arrows and notes — appear on a
+transparent click-through layer over the captured display. Guide only guides:
+it does not click, type or otherwise control the Mac, and it stores no
+screenshots or recordings.
+
+Screen Recording is required to capture the display. Microphone and Speech
+Recognition are requested the first time voice is used, and Accessibility is
+optional, adding element roles, labels and normalized bounds to the context.
+The overlay shows a chip for each missing permission; clicking it prompts or
+opens the matching System Settings pane. Speech recognition uses Apple’s
+on-device `SpeechAnalyzer`/`SpeechTranscriber` and downloads the locale’s
+assets when needed; replies use `AVSpeechSynthesizer`. Each answer shows its
+capture, context, model and total latency. The app’s bundle carries the
+microphone and speech-recognition usage descriptions and
+`app/Splash.entitlements` adds the audio-input entitlement for hardened-runtime
+releases.
 
 ### Updates
 

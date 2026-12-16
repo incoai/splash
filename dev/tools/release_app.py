@@ -576,7 +576,9 @@ def make(args, folder, identity, team, carried, release_key, run):
             "Would sign the runtime's Mach-O files, Sparkle's code and, last, "
             "the app, as package_app.py does, each as:"
         )
-        run(package_app.codesign_command(app, identity, "--options", "runtime"))
+        run(package_app.codesign_command(
+            app, identity, "--options", "runtime",
+            "--entitlements", str(package_app.APP_ENTITLEMENTS)))
     precheck(app)
     notary = notary_options(args) or list(UNSET_NOTARY)
     notarize(app, notary, folder / "notary" / f"{app.name}.json", run)

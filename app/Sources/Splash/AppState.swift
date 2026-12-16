@@ -43,6 +43,8 @@ final class AppState {
     /// The open conversation's page, kept while the window shows something else, so that the Chat
     /// shows again at once.
     let transcript: Transcript
+    /// The Guide overlay's session: screen guidance and voice or typing, without controlling the Mac.
+    let guide: GuideSession
     /// Whether the Chat shows its sidebar, as the toolbar's button and ⌘B have it, from one launch
     /// to the next.
     var showsSidebar: Bool {
@@ -128,6 +130,12 @@ final class AppState {
         installer = Installer(runtime: runtime, log: folders.logs.appending(path: "install.log"), defaults: defaults)
         catalog = Catalog(contentsOf: runtime.suggestedModels)
         transcript = Transcript(runtime: runtime, attachments: chats.attachments)
+        guide = GuideSession(defaults: defaults)
+        guide.targetProvider = { [weak self] in self?.target }
+        guide.modelNameProvider = { [weak self] in
+            guard let self, server.phase == .ready, let model = server.model else { return nil }
+            return displayName(of: model)
+        }
         installer.installed = { [weak self] in self?.didInstall($0) }
         installer.componentInstalled = { [weak self] model, component in
             self?.didDownload(component, for: model)
@@ -146,6 +154,7 @@ final class AppState {
         server.phaseChanged = { [weak self] in
             self?.refresh()
             self?.shareGpu()
+            self?.guide.refreshModel()
         }
         // The GPU use set while the engine recovered, which the server could not give it then.
         server.recovered = { [weak self] in self?.shareGpu() }
@@ -389,6 +398,7 @@ final class AppState {
         guard canStart(model) else { return }
         selection = model
         chats.stop()
+        guide.stop()
         // A local file can have changed since the last listing. Filter the original choices
         // against the preparation actually used for the start.
         server.start(model, settings: model.hasPrefix("/") ? requestedSettings(for: model) : settings(for: model))
@@ -396,6 +406,7 @@ final class AppState {
 
     func stop() {
         chats.stop()
+        guide.stop()
         server.stop()
     }
 
@@ -488,6 +499,7 @@ final class AppState {
     func quit() {
         quitting = true
         chats.quit()
+        guide.shutdown()
         drawer.endAll()
         // A deletion cut short would leave files no one uses: the quit waits for it.
         if installer.work != .removal { installer.cancel() }

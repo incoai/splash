@@ -84,6 +84,10 @@ struct SplashCommands: Commands {
             Button("Chat") { inWindow { state.section = .chat } }
                 .keyboardShortcut("2")
                 .disabled(!state.available)
+            Divider()
+            Button(state.guide.isVisible ? "Close Guide" : "Guide") { state.guide.toggle() }
+                .disabled(!state.available)
+                .help("Open Guide over any app with Control-Space")
         }
         CommandGroup(replacing: .help) {
             Button("Show Server Log") { Self.open(state.server.log) }
@@ -116,6 +120,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let updates = Updates()
     /// The question a quit of the user's asks.
     private let question = QuitQuestion()
+    /// Guide's HUD, annotation layer and global hotkey.
+    private var guideOverlay: GuideOverlayController?
 
     override convenience init() {
         guard let runtime = Runtime.locate() else {
@@ -173,6 +179,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         termination?.resume()
         updates.start()
+        guideOverlay = GuideOverlayController(session: state.guide)
         Task { await state.launch() }
     }
 
@@ -185,6 +192,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         state.draft.save()
         state.chats.flush()
+        state.guide.shutdown()
+        guideOverlay?.close()
         state.keepKey()
     }
 

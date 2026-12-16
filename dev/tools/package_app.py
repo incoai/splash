@@ -57,6 +57,8 @@ IDENTIFIERS = {
 # The disk image's signing identifier; codesign would name it after its file,
 # which carries the version.
 IMAGE_IDENTIFIER = f"{BUNDLE_ID}.dmg"
+# The app's hardened-runtime entitlements: Guide records the microphone.
+APP_ENTITLEMENTS = ROOT / "app/Splash.entitlements"
 
 
 def short_version(version):
@@ -114,6 +116,9 @@ def info_plist(version, build, macos_min):
         # The app's chat, health and status requests go to its own server,
         # over plain HTTP on 127.0.0.1.
         "NSAppTransportSecurity": {"NSAllowsLocalNetworking": True},
+        # Guide's microphone capture and on-device speech transcription.
+        "NSMicrophoneUsageDescription": "Splash uses the microphone to hear your Guide requests.",
+        "NSSpeechRecognitionUsageDescription": "Splash transcribes your voice on this Mac for Guide requests.",
         "NSHumanReadableCopyright": "Copyright © Inco AI",
         **sparkle,
     }
@@ -251,7 +256,7 @@ def sign(app, identity):
     for helper in SPARKLE_HELPERS:
         codesign(sparkle / helper, identity, *hardened)
     codesign(sparkle, identity, *hardened)
-    codesign(app, identity, *hardened)
+    codesign(app, identity, *hardened, "--entitlements", str(APP_ENTITLEMENTS))
     for binary in binaries:
         subprocess.run(["codesign", "--verify", "--strict", str(binary)], check=True)
     subprocess.run(
