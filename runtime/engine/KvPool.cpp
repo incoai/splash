@@ -422,7 +422,8 @@ void KvPool::insertFree(uint32_t page) noexcept {
   PageRecord &record = pages_[page];
   if (record.onFreeList || !pageFree(page))
     std::terminate();
-  IndexList &list = extents_[extentOf(page)].freePages;
+  const uint32_t extentIndex = extentOf(page);
+  IndexList &list = extents_[extentIndex].freePages;
   record.previousFree = noIndex;
   record.nextFree = list.head;
   record.onFreeList = true;
@@ -432,7 +433,25 @@ void KvPool::insertFree(uint32_t page) noexcept {
   ++list.count;
   FormRecord &form = formOf(page);
   ++form.freePages;
-  form.fillingExtent = noIndex;
+  // The cached filling extent stands unless this extent can now beat it:
+  // itself, whose usedPages the freeing page just lowered (markFree), or
+  // another extent whose rank -- a request-held page first, then most live
+  // pages, ties to the lowest index (fillingExtent) -- now exceeds the
+  // cached one's, or ties it from a lower index. Anything else leaves the
+  // cache (and its answer) exactly as a rescan would find it.
+  if (form.fillingExtent != noIndex) {
+    const uint32_t filling = form.fillingExtent;
+    bool beaten = extentIndex == filling;
+    if (!beaten && filling < extents_.size()) {
+      const ExtentRecord &freed = extents_[extentIndex];
+      const ExtentRecord &cached = extents_[filling];
+      const std::pair freedRank{freed.activePages != 0, freed.usedPages};
+      const std::pair cachedRank{cached.activePages != 0, cached.usedPages};
+      beaten = freedRank > cachedRank || (freedRank == cachedRank && extentIndex < filling);
+    }
+    if (beaten)
+      form.fillingExtent = noIndex;
+  }
 }
 
 void KvPool::removeFree(uint32_t page) noexcept {
