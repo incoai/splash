@@ -589,6 +589,7 @@ class ArchitectureTests(unittest.TestCase):
         internals = (
             "model/ExpertStore.hpp",
             "model/KvHistoryStream.hpp",
+            "model/KvPageTier.hpp",
             "model/ModelDescriptor.hpp",
             "model/SparseRowStore.hpp",
         )

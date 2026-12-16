@@ -280,8 +280,8 @@ std::vector<KvPool::ExtentCounts> KvPool::extentCounts() const {
   return counts;
 }
 
-std::optional<uint32_t> KvPool::compactable(std::span<const ExtentCounts> extents, kv::PageForm form,
-                                            std::span<const uint32_t> fixed) const noexcept {
+std::optional<uint32_t> KvPool::compactable(std::span<const ExtentCounts> extents,
+                                            kv::PageForm form) const noexcept {
   // Pages move only into extents of their form that hold pages already: an
   // empty extent is released as it is, never filled to release another.
   uint32_t freeInUse = 0;
@@ -292,21 +292,36 @@ std::optional<uint32_t> KvPool::compactable(std::span<const ExtentCounts> extent
   std::optional<uint32_t> emptied;
   for (uint32_t index = 0; index < extents.size(); ++index) {
     const ExtentCounts &extent = extents[index];
+    // Fixed extents were stamped by compactExtent() below; an unstamped
+    // or out-of-range index here fixes nothing.
+    const bool fixedHere =
+        index < extentFixedStamp_.size() && extentFixedStamp_[index] == extentFixedGeneration_;
     if (extent.allocated && extent.form == form && extent.usedPages &&
         extent.usedPages <= freeInUse - extent.freePages &&
-        (!emptied || extent.usedPages < extents[*emptied].usedPages) &&
-        std::ranges::none_of(fixed, [&](uint32_t page) { return extentOf(page) == index; }))
+        (!emptied || extent.usedPages < extents[*emptied].usedPages) && !fixedHere)
       emptied = index;
   }
   return emptied;
 }
 
 KvPageMoves KvPool::compactExtent(std::span<const uint32_t> fixed, std::optional<kv::PageForm> form) {
+  // Stamp the fixed extents once (O(fixed)) for compactable's scan, instead
+  // of rescanning every fixed page per extent candidate. Pages outside the
+  // pool (the absent sentinel) fix no extent, as the scan found before.
+  if (extentFixedStamp_.size() != extents_.size())
+    extentFixedStamp_.assign(extents_.size(), 0);
+  if (++extentFixedGeneration_ == 0) {
+    std::ranges::fill(extentFixedStamp_, 0);
+    extentFixedGeneration_ = 1;
+  }
+  for (const uint32_t page : fixed)
+    if (page < pageCount())
+      extentFixedStamp_[extentOf(page)] = extentFixedGeneration_;
   const std::vector<ExtentCounts> counts = extentCounts();
   uint32_t emptied = noIndex;
   for (const kv::PageForm each : kForms) {
     if (emptied == noIndex && (!form || *form == each) && formRecord(each).allocatedExtents)
-      emptied = compactable(counts, each, fixed).value_or(noIndex);
+      emptied = compactable(counts, each).value_or(noIndex);
   }
   if (emptied == noIndex)
     return {};
