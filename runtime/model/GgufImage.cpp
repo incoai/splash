@@ -934,15 +934,12 @@ void addSection(Builder &b, const QwenTargetDimensions &g, const Section &sectio
   }
 }
 
-// A rotated GGUF (GgufRotation) checks against what the loader rotates: it
-// names no tensor the images of a dense target do not repack, and every
-// repacked tensor but output.weight, which it may leave unrotated (its
-// loader then reads it plain), so the projections it names read the rotated
-// input (ops::InputRotation) while output.weight and float segments
-// (alpha/beta as one float tensor) read x as it is. The token table is
-// either named as the one rotated table, in PQ2_0, or unrotated, in a format
-// the embedding gather loads as stored; the GDN value heads of the rotated
-// inputs are grouped.
+// A dense target's rotation names every repacked tensor except the optional
+// output.weight, and no others. Only named projections read rotated inputs;
+// float segments, including float alpha/beta, read the original inputs.
+// The token table may stay plain in any supported stored format, or be the
+// one rotated PQ2_0 table whose gather inverts H (D x). GDN value heads use
+// grouped order, and both rotation forms take blocks of 1024 inputs.
 void requireRotation(const GgufFile &file, const QwenTargetDimensions &g, const std::vector<Image> &images) {
   const GgufRotation &rotation = *file.rotation();
   if (g.ffnKind == QwenFfnKind::SparseMoe) throw GgufError("rotated weights are supported for dense targets only");

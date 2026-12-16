@@ -1390,7 +1390,8 @@ llama.cpp's and the decoding follows its Metal kernels: both keep llama.cpp's MI
 
 The tests' CPU reference (`dev/tests/engine/GgufFormatReference.hpp`) must reproduce the golden
 hashes of upstream GGML's dequantization (llama.cpp 7ab4ee7; for PQ2_0, which upstream lacks,
-PrismML-Eng/llama.cpp 01ae597; for TQ1_0, a llama.cpp defining GGML type 34) in `gguf-reference`, and `gguf-planner` checks the planner's
+PrismML-Eng/llama.cpp 01ae597; TQ1_0 uses upstream 7ab4ee7's
+`dequantize_row_tq1_0`) in `gguf-reference`, and `gguf-planner` checks the planner's
 plans; both run in `make test-engine-cpu`.
 `make test-engine-metal` runs `gguf-preparation`, which checks every format's planes, as the
 production executor and its `gguf_repack` kernel write them, bitwise against the reference,

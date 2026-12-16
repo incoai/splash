@@ -693,7 +693,7 @@ void checkRotation(const std::filesystem::path &directory) {
     for (const char *name : {"attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight", "attn_qkv.weight",
                              "attn_gate.weight", "ssm_out.weight", "ffn_gate.weight", "ffn_up.weight",
                              "ffn_down.weight", "output.weight", "token_embd.weight"})
-      types[name] = std::string_view(name) == "token_embd.weight" ? tokenType : model::ggml::kPQ2_0;
+      types.try_emplace(name, std::string_view(name) == "token_embd.weight" ? tokenType : model::ggml::kPQ2_0);
     const std::vector<Tensor> tensors = targetTensors(t, types);
     std::vector<std::string> weights;
     for (const Tensor &tensor : tensors)
@@ -741,12 +741,22 @@ void checkRotation(const std::filesystem::path &directory) {
   // table out of the rotated tables (as stored, of a supported format), and
   // an explicit-post rotation of the token table is refused.
   const std::vector<test_gguf::Key> noTables{test_gguf::stringArrayKey(key("inverse_weight_names"), {})};
-  const Plan post = planned(g, alphaBeta(model::ggml::kF32), false,
+  TensorTypes ternary = alphaBeta(model::ggml::kF32);
+  ternary["ffn_gate.weight"] = ternary["ffn_up.weight"] = ternary["ffn_down.weight"] = ggmlType("TQ1_0");
+  ternary["output.weight"] = kQ3_K;
+  const Plan post = planned(g, ternary, false,
                             {test_gguf::stringKey(key("sign_mode"), "explicit-post"),
                              test_gguf::stringArrayKey(key("inverse_weight_names"), {})},
-                            true);
-  check(!post.error, "planner plans an explicit-post rotation that leaves out output.weight" +
+                            true, kQ2_K);
+  check(!post.error, "planner plans explicit-post TQ1_0 with a plain Q3_K head and Q2_K token table" +
                          (post.error ? ": " + *post.error : ""));
+  {
+    model::WeightSource source(path);
+    const model::GgufFile file(source);
+    const auto rows = model::gguf::tableRows(file, "token_embd.weight", g.hiddenSize);
+    check(rows.format == GGUF_FMT_Q2K && rows.rows == g.vocabularySize,
+          "an unrotated Q2_K token table streams in an explicit-post GGUF");
+  }
   const Plan plain = planned(g, alphaBeta(model::ggml::kF32), false, noTables, true, kQ2_K);
   check(!plain.error, "planner plans a rotation with an unrotated Q2_K token table and output weight" +
                           (plain.error ? ": " + *plain.error : ""));

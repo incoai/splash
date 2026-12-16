@@ -902,13 +902,8 @@ unrotated as stored, and GDN value heads in grouped order (`GgufFile` checks the
 parameters and the planner the rest, both before any download through the
 engine's model check).
 
-TQ1_0 is GGML type 34: ternary weights in 54-byte blocks of 256, their packed
-trits repacked at load as 2-bit codes under the block's half scale. A GGUF of
-it with an explicit-post rotation, an unrotated head and token table, such as
-`LoyalAI/loyal-6gb`, loads the same way.
-
-On M5 and later Macs, whose GPUs multiply int8 at twice their bf16 rate, such a
-model decodes in int8 activations, one scale per row and block of 1024 rotated
+On M5 and later Macs, whose GPUs multiply int8 at twice their bf16 rate, rotated
+PQ2_0 projections decode in int8 activations, one scale per row and block of 1024 rotated
 inputs (next-token KL 2.8e-4 against bf16, 13-16% less time a decode cycle on a
 20-core M5 Pro), which `--activations bf16` turns off
 ([server options](server.md#server-options)).
@@ -918,6 +913,25 @@ loads as one float tensor, which reads its input unrotated: a BF16 pair as
 stored, and an F32 pair as BF16 where every value is a BF16 value, else as F32.
 Only the PQ2_0 packing is served: PTQ1_0 is a type the engine does not
 implement, and Q2_0 keeps a Q2_0 token table the rotation cannot gather.
+
+## TQ1_0
+
+TQ1_0 is GGML type 34: ternary weights in 54-byte blocks of 256, repacked at
+load as 2-bit codes with one half scale d per block, decoded as d (code - 1).
+Token tables in TQ1_0 are gathered from their stored blocks.
+
+`LoyalAI/loyal-6gb` uses TQ1_0 block projections with the explicit-post
+rotation D (H x), an unrotated Q3_K head and an unrotated Q2_K token table.
+It loads as a text-only Qwen3.8-27B model:
+
+```sh
+./splash serve --model LoyalAI/loyal-6gb --language-only
+```
+
+TQ1_0 projections use bf16 activations. The rotation must name every repacked
+tensor except the optional head, and keep GDN value heads in grouped order.
+An explicit-post rotated token table is refused because its inverse gather
+is not implemented; an unrotated table may use any supported stored format.
 
 ## Drafts
 

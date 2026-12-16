@@ -370,11 +370,9 @@ void Linear::addGguf(metal::CommandGraph &graph, const LinearBuffers &b,
   }
   if (p.rotation) {
     // Weights stored for rotated inputs (InputRotation): the quantized
-    // segments, and a gate/up pair's gate too, read H (D x) from the scratch,
-    // rotated once. Rows past the workload's are padding the tiles discard.
-    if (gate && (!gate->rotation.signs.sameView(p.rotation.signs) ||
-                 gate->rotation.explicitPost != p.rotation.explicitPost))
-      throw std::invalid_argument("a rotated gate/up pair takes one rotation");
+    // segments, and a gate/up pair's gate too, read H (D x) or D (H x) from
+    // the scratch, rotated once. Linear::addPlan checks the pair agrees.
+    // Rows past the workload's are padding the tiles discard.
     if (k % GGUF_ROTATION_BLOCK)
       throw std::invalid_argument("a rotated projection takes whole rotation blocks");
     requireBytes(p.rotation.signs, k, "rotation sign");

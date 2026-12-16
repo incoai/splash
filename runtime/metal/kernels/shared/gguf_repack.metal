@@ -219,8 +219,8 @@ static inline void gguf_repack_group(device const uchar *row, uint fmt, uint G, 
       if (j == 0) { meta[0] = blk[0]; meta[1] = blk[1]; }
       break;
     }
-    case GGUF_FMT_TQ10: {   // block_tq1_0 {qs[48], qh[4], d}: element 32 j + e's trit xi = ((byte * 3^n mod 256) * 3 >> 8)
-                            // of qs[e] (n = j, j < 5), qs[32 + (e % 16)] (n = e / 16, j = 5, 6) or qh[e % 4] (n = e / 4, j = 7)
+    case GGUF_FMT_TQ10: {   // 256 weights: qs[0..31] hold 5 trits each, qs[32..47] another 5, qh[0..3] another 4.
+                            // Extract trit n as (((byte * 3^n) mod 256) * 3) >> 8, then store its 2-bit code.
       for (uint e = 0; e < 32; ++e) {
         const uint l = 32 * j + e, s = l >= 160 ? l - 160 : 0;
         const uint byte = l < 160 ? blk[e] : l < 240 ? blk[32 + s % 16] : blk[48 + s % 4];

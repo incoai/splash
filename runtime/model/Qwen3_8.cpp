@@ -7,15 +7,11 @@
 namespace splash::model {
 namespace {
 
-// Attaches a Prism ML GGUF's input rotation (ops::InputRotation) to the
-// projections the metadata names (GgufRotation::weights, checked by
-// gguf::planImages to name every repacked tensor but output.weight, which a
-// GGUF may leave unrotated), and to the token table only when the metadata
-// names it as a rotated table. A named projection multiplies H (D x), or
-// D (H x) of the explicit-post form; the token table gathers D (H r). The
-// GDN writes its value heads grouped, the order of its rotated output
-// projection's inputs. One signs buffer per input width; the manifest
-// fingerprint covers the signs and the form.
+// Attach the validated rotation only to named projections and token tables,
+// so a plain head or table keeps its original inputs. Projections read
+// H (D x) or D (H x); a rotated table gathers the inverse D (H r). Share one
+// signs buffer per input width, with 1024 inputs per transform block, and
+// include the signs and sign order in the weights' fingerprint.
 void rotateInputs(metal::MetalBackend &backend, Qwen3_8Weights &weights, const GgufRotation &rotation) {
   const uint64_t allocationBaseline = backend.memoryStats().allocatedBytes;
   std::map<uint32_t, metal::MetalBuffer> signs;
@@ -41,9 +37,8 @@ void rotateInputs(metal::MetalBackend &backend, Qwen3_8Weights &weights, const G
   };
   for (uint32_t index = 0; index < weights.layers.size(); ++index) {
     auto &layer = weights.layers[index];
-    // The GGUF tensor names of this layer's projections, in the planner's
-    // (GgufImage.cpp mixerImage/ffnImage): a fused projection takes either
-    // its tensors' names or the fused tensor's.
+    // Match mixerImage/ffnImage in GgufImage.cpp. A fused projection may
+    // come from separate named tensors or one named fused tensor.
     const std::string prefix = "blk." + std::to_string(index) + ".";
     if (auto *attention = std::get_if<QwenAttentionWeights>(&layer.mixer)) {
       rotate(attention->inputProjection,
