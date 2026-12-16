@@ -1236,8 +1236,16 @@ What a crash takes back depends on which of three states the cache is in:
   changes that: a point whose only copy has gone unused for longer than it
   gives its room to any write, the one unused longest first, so a long-running
   server turns the quota over by recency (what a restart takes back counts as
-  unused since before the start). The log says so when a copy ahead first
-  finds the quota full, and again each time one does after another found room.
+  unused since before the start). The horizon sets how far the quota turns over:
+  a long one (hours) keeps every point used within it and refuses a new one
+  when the quota holds nothing older, which stops a load larger than the
+  quota from rewriting it round and round; a short one, down to `1m`, takes
+  the point used longest ago once a minute has passed since its use, as a
+  least-recently-used cache does, and a load larger than the quota then
+  rotates it. Choose it well below the time the load takes to fill the quota:
+  on a small quota, such as the 32 GiB `auto` gives, an hour or less. The log
+  says so when a copy ahead first finds the quota full, and again each time
+  one does after another found room.
 - Once memory has let go more than the quota holds, the SSD holds what memory
   let go, which this process reads back as hits, and a crash may take back
   nothing: each demotion takes the room of the copies of the conversation used
