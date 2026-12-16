@@ -178,8 +178,8 @@ void adoptedCopiesRestore(const std::shared_ptr<model::SsdReaders> &readers, kv:
     Tier tier(pages, format, files, readers);
     const std::shared_ptr<engine::KvDiskSlot> slot = tier.acquireSlot(all, cached, nullptr);
     std::vector<std::unique_ptr<KvTransfer>> write;
-    write.push_back(tier.demote(blockOf(layout, 0), slot, all, WriteClass::Reclaim, {}));
-    tier.label(slot, all, std::vector<std::byte>(8, std::byte{2}));
+    write.push_back(tier.demote(blockOf(layout, 0), slot, all, WriteClass::Reclaim, {},
+                                 std::vector<std::byte>(8, std::byte{2})));
     runUntilReady(tier, write);
     require(write.back()->finish() && slot->landed(all), "the block's copy was not written");
     for (const auto &file : files) {
@@ -358,8 +358,8 @@ void aPartThatFailsFailsItsCopy(const std::shared_ptr<model::SsdReaders> &reader
     Tier tier(pages, format, files, readers);
     const std::shared_ptr<engine::KvDiskSlot> copy = tier.acquireSlot(all, cached, nullptr);
     std::vector<std::unique_ptr<KvTransfer>> write;
-    write.push_back(tier.demote(blockOf(layout, 0), copy, all, WriteClass::Reclaim, {}));
-    tier.label(copy, all, std::vector<std::byte>(8, std::byte{3}));
+    write.push_back(tier.demote(blockOf(layout, 0), copy, all, WriteClass::Reclaim, {},
+                                 std::vector<std::byte>(8, std::byte{3})));
     runUntilReady(tier, write);
     require(write.back()->finish(), "the copy was not written");
     for (const auto &file : files) {

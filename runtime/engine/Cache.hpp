@@ -1905,7 +1905,9 @@ private:
   // exceed what active KV leaves of the limit; returns how many copies went.
   uint32_t fitDiskLimit();
   // A persistent tier's label for the block's disk copy.
-  void labelKv(uint64_t block, const std::shared_ptr<KvDiskSlot> &slot, kv::Components parts);
+  // The persistent label a block's copy carries (its serial bumped when its
+  // base part is among `parts`): passed to the demote that writes the copy.
+  [[nodiscard]] std::vector<std::byte> kvLabel(uint64_t block, kv::Components parts);
   // The parts a write gives the block's copy, of those `want` names (all by
   // default), a copy holding what its block holds: those its pages hold that
   // its own copy lacks, into it (`into`); beside a copy of another command's

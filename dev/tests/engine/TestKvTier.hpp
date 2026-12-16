@@ -96,11 +96,7 @@ public:
   uint64_t slotBytes() const { return slotBytes(components()); }
   bool writable() const noexcept override { return writableFile; }
   bool persistent() const noexcept override { return persistentTier; }
-  void label(const std::shared_ptr<engine::KvDiskSlot> &slot, kv::Components parts,
-             std::vector<std::byte> label) override {
-    for (const kv::Component part : kv::kAllComponents)
-      if (parts & kv::componentBit(part)) static_cast<Slot &>(*slot).labels[static_cast<size_t>(part)] = label;
-  }
+
   bool canDemote(engine::WriteClass write) const noexcept override {
     const auto kind = static_cast<size_t>(write);
     return writableFile && inFlight() < transferLimit && writesInFlight_[kind] < writeLimits[kind];
@@ -118,12 +114,17 @@ public:
   }
   std::unique_ptr<engine::KvTransfer>
   demote(std::span<const uint32_t> pages, const std::shared_ptr<engine::KvDiskSlot> &copy, kv::Components parts,
-         engine::WriteClass write, std::function<void()>) override {
+         engine::WriteClass write, std::function<void()>, std::vector<std::byte> label = {}) override {
     if (!canDemote(write)) return {};
     requireParts(*copy, parts, engine::KvDiskSlot::Presence::Writing);
     ++demotions;
     writes.push_back({pages.front(), write, parts});
     blocks.emplace_back(pages.begin(), pages.end());
+    // The label the real tier keeps with the written parts, recorded as
+    // they land (here, at once).
+    for (const kv::Component part : kv::kAllComponents)
+      if (parts & kv::componentBit(part))
+        static_cast<Slot &>(*copy).labels[static_cast<size_t>(part)] = label;
     return start(write, std::static_pointer_cast<Slot>(copy), parts);
   }
   std::unique_ptr<engine::KvTransfer>

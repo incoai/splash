@@ -109,7 +109,7 @@ public:
   [[nodiscard]] uint64_t slotBytes(kv::Components parts) const override;
   [[nodiscard]] bool writable() const noexcept override;
   [[nodiscard]] bool persistent() const noexcept override { return files_.front()->persistent(); }
-  void label(const std::shared_ptr<KvDiskSlot> &copy, kv::Components parts, std::vector<std::byte> label) override;
+
   // Takes back as the copy's part a slot an earlier process recorded in
   // that part's file (model::SlotFile::adopt), into `into` or a new copy.
   [[nodiscard]] std::shared_ptr<KvDiskSlot> adopt(const model::SlotRecord &record, kv::Component part,
@@ -120,7 +120,7 @@ public:
                                                         std::shared_ptr<KvDiskSlot> into) override;
   [[nodiscard]] std::unique_ptr<KvTransfer>
   demote(std::span<const uint32_t> pages, const std::shared_ptr<KvDiskSlot> &copy, kv::Components parts,
-         WriteClass write, std::function<void()> completion) override;
+         WriteClass write, std::function<void()> completion, std::vector<std::byte> label = {}) override;
   [[nodiscard]] std::unique_ptr<KvTransfer>
   restore(const std::shared_ptr<KvDiskSlot> &copy, kv::Components parts, std::span<const uint32_t> pages,
           std::function<void()> completion) override;
@@ -270,16 +270,6 @@ template <class Pages> bool BasicKvPageTier<Pages>::writable() const noexcept {
 }
 
 template <class Pages>
-void BasicKvPageTier<Pages>::label(const std::shared_ptr<KvDiskSlot> &copy, kv::Components parts,
-                                   std::vector<std::byte> label) {
-  const std::shared_ptr<DiskSlot> disk = diskSlot(copy);
-  requireParts(*disk, parts, KvDiskSlot::Presence::Writing);
-  for (const kv::Component part : kv::kAllComponents)
-    if (parts & kv::componentBit(part))
-      file(part).label(disk->slots[static_cast<size_t>(part)]->slot, label);
-}
-
-template <class Pages>
 std::shared_ptr<KvDiskSlot> BasicKvPageTier<Pages>::adopt(const model::SlotRecord &record, kv::Component part,
                                                           std::shared_ptr<KvDiskSlot> into) {
   std::shared_ptr<DiskSlot> copy = into ? diskSlot(into) : std::make_shared<DiskSlot>();
@@ -332,7 +322,8 @@ template <class Pages>
 std::unique_ptr<KvTransfer> BasicKvPageTier<Pages>::demote(std::span<const uint32_t> pages,
                                                            const std::shared_ptr<KvDiskSlot> &copy,
                                                            kv::Components parts, WriteClass write,
-                                                           std::function<void()> completion) {
+                                                           std::function<void()> completion,
+                                                           std::vector<std::byte> label) {
   if (!canDemote(write))
     return {};
   if (pages_.form(pages.front()) == kv::PageForm::Index)
@@ -360,7 +351,7 @@ std::unique_ptr<KvTransfer> BasicKvPageTier<Pages>::demote(std::span<const uint3
     const auto index = static_cast<size_t>(part);
     const bool started = std::ranges::any_of(entry.io, [](const auto &io) { return io != nullptr; });
     try {
-      entry.io[index] = file(part).write(disk->slots[index]->slot, std::move(spans[index]), completion);
+      entry.io[index] = file(part).write(disk->slots[index]->slot, std::move(spans[index]), completion, label);
     } catch (...) {
       if (!started) throw;
     }

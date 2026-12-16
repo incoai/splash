@@ -3402,7 +3402,8 @@ bool Cache::writeThrough(Request &active, uint32_t &started) {
     if (!slot)
       return false;
     --active.committedPages;
-    auto transfer = tier_->demote(kv_.pages(block), slot, parts_, WriteClass::Spill, completionNotifier_);
+    auto transfer = tier_->demote(kv_.pages(block), slot, parts_, WriteClass::Spill, completionNotifier_,
+                                  kvLabel(block, parts_));
     if (!transfer) {
       // A file that stopped taking writes took none: the slot goes back,
       // and the commitment it drew is the request's again.
@@ -3410,7 +3411,6 @@ bool Cache::writeThrough(Request &active, uint32_t &started) {
       recommit(active);
       return false;
     }
-    labelKv(block, slot, parts_);
     kv_.setSlot(block, std::move(slot));
     kv_.setTransfer(block, KvCache::Transfer::Draining);
     writes_.push_back({block, WriteClass::Spill, std::move(transfer), parts_});
@@ -4148,12 +4148,12 @@ void Cache::giveSlotBack(const std::shared_ptr<KvDiskSlot> &slot, kv::Components
 bool Cache::startKvWrite(uint64_t block, std::shared_ptr<KvDiskSlot> slot, kv::Components parts, bool into,
                          WriteClass write, bool unit) {
   ++diskCalls_;
-  auto transfer = tier_->demote(kv_.pages(block), slot, parts, write, completionNotifier_);
+  auto transfer =
+      tier_->demote(kv_.pages(block), slot, parts, write, completionNotifier_, kvLabel(block, parts));
   if (!transfer) {
     giveSlotBack(slot, parts, into);
     return false;
   }
-  labelKv(block, slot, parts);
   kv_.setSlot(block, std::move(slot));
   kv_.setTransfer(block, KvCache::Transfer::Draining);
   writes_.push_back({block, write, std::move(transfer), parts, AwakeClock::now(), unit});
@@ -4171,9 +4171,9 @@ Cache::CopyParts Cache::copyParts(uint64_t block, kv::Components want) const {
   return {held, nullptr};
 }
 
-void Cache::labelKv(uint64_t block, const std::shared_ptr<KvDiskSlot> &slot, kv::Components parts) {
+std::vector<std::byte> Cache::kvLabel(uint64_t block, kv::Components parts) {
   if (!persistent_)
-    return;
+    return {};
   // A copy's parts carry one serial, a part added later its copy's.
   if (parts & kv::componentBit(kv::Component::Base))
     kv_.setCopySerial(block, ++copySerial_);
@@ -4181,7 +4181,7 @@ void Cache::labelKv(uint64_t block, const std::shared_ptr<KvDiskSlot> &slot, kv:
   KvSlotLabel label{{block, key.parent, kv_.lastUsed(block), key.identity.lo, key.identity.hi, {}},
                     kv_.copySerial(block)};
   std::copy(key.tokens.begin(), key.tokens.end(), label.block.tokens.begin());
-  tier_->label(slot, parts, encodeKvSlotLabel(label, parts_ != kv::componentBit(kv::Component::Base)));
+  return encodeKvSlotLabel(label, parts_ != kv::componentBit(kv::Component::Base));
 }
 
 std::shared_ptr<KvDiskSlot> Cache::acquireDiskSlot(kv::Components parts, model::DiskBudget::Draw draw, bool inUse,

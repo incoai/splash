@@ -81,10 +81,6 @@ public:
   [[nodiscard]] virtual bool writable() const noexcept = 0;
   // The tier's copies outlive the process (model::SlotFile::Persistence).
   [[nodiscard]] virtual bool persistent() const noexcept = 0;
-  // In a persistent tier, keeps the label with each of the parts' slots
-  // once its demotion, started before, has landed (model::SlotFile::label).
-  virtual void label(const std::shared_ptr<KvDiskSlot> &copy, kv::Components parts,
-                     std::vector<std::byte> label) = 0;
   // Engine-thread admission probe, before replacing any disk copies: room
   // for another write of the class in flight, within its share, in a
   // writable tier. A block's write of any of its parts is one write. The
@@ -103,9 +99,11 @@ public:
   // which have not been written. Ready once every part's write ended, and a
   // success once every one landed. Null when the tier takes no more writes
   // of the class for now; the caller waits while transfers are in flight.
+  // `label`, in a persistent tier, is kept with each written part's slot
+  // once its write lands (empty keeps none).
   [[nodiscard]] virtual std::unique_ptr<KvTransfer>
   demote(std::span<const uint32_t> pages, const std::shared_ptr<KvDiskSlot> &copy, kv::Components parts,
-         WriteClass write, std::function<void()> completion) = 0;
+         WriteClass write, std::function<void()> completion, std::vector<std::byte> label = {}) = 0;
   // Reads the landed parts back into the block's pages, what the base
   // page's form holds of the base: its index alone, or its K/V and index.
   // Ready once those parts are read. Null when the tier takes no more

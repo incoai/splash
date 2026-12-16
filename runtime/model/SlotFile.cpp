@@ -425,21 +425,33 @@ off_t recordOffset(uint64_t index, uint64_t recordBytes) {
   return kRecordsHeaderBytes + static_cast<off_t>(index * recordBytes);
 }
 
-std::vector<std::byte> encodeRecord(uint64_t recordBytes, uint64_t payloadBytes,
-                                    std::span<const uint32_t> checksums,
-                                    std::span<const std::byte> label) {
-  std::vector<std::byte> record(recordBytes);
+// A record in caller storage (`record` is recordBytes long, zeroed past
+// what the checksum covers, as encodeRecord's fresh vector was): the label
+// op and a folded write encode into the worker's buffer instead of
+// allocating per part write.
+std::span<std::byte> encodeRecordInto(std::span<std::byte> record, uint64_t payloadBytes,
+                                      std::span<const uint32_t> checksums,
+                                      std::span<const std::byte> label) {
   const RecordHead head{kRecordMagic, checksums.front(), payloadBytes};
   size_t written = 0;
   const auto append = [&](std::span<const std::byte> bytes) {
-    std::ranges::copy(bytes, std::span(record).subspan(written).begin());
+    std::ranges::copy(bytes, record.subspan(written).begin());
     written += bytes.size();
   };
   append(std::as_bytes(std::span(&head, 1)));
   append(std::as_bytes(checksums.subspan(1)));
   append(label);
-  const uint32_t checksum = crc32c(std::span(record).first(written));
+  const uint32_t checksum = crc32c(record.first(written));
   append(std::as_bytes(std::span(&checksum, 1)));
+  std::memset(record.data() + written, 0, record.size() - written);
+  return record;
+}
+
+std::vector<std::byte> encodeRecord(uint64_t recordBytes, uint64_t payloadBytes,
+                                    std::span<const uint32_t> checksums,
+                                    std::span<const std::byte> label) {
+  std::vector<std::byte> record(recordBytes);
+  static_cast<void>(encodeRecordInto(record, payloadBytes, checksums, label));
   return record;
 }
 
@@ -990,17 +1002,19 @@ void SlotFile::punchHole(uint32_t index) noexcept {
 // checks them.
 std::shared_ptr<SlotFile::Operation> SlotFile::write(
     std::shared_ptr<Slot> slot, std::vector<std::span<const std::byte>> source,
-    std::function<void()> completion) {
+    std::function<void()> completion, std::vector<std::byte> label) {
   const uint64_t payloadBytes = totalBytes(source);
   // A slot counts at least its payload's host pages, at most the slot.
   if (!slot || slot->backing_ != backing_ || payloadBytes > slot->bytes_ ||
       (!backing_->segmentEnds.empty() && payloadBytes != backing_->segmentEnds.back()))
     throw std::invalid_argument("slot write does not match this file's slots");
+  if (!label.empty() && backing_->persistent && label.size() != backing_->labelBytes)
+    throw std::invalid_argument("slot label does not match the file's label size");
   if (!writable())
     return nullptr;
   slot->returnsBlocks_ = true;
-  auto operation = submit([slot, source = std::move(source), payloadBytes](std::span<std::byte> buffer,
-                                                                          const std::atomic<bool> &cancelled) {
+  auto operation = submit([slot, source = std::move(source), payloadBytes, label = std::move(label)](
+                              std::span<std::byte> buffer, const std::atomic<bool> &cancelled) mutable {
     Backing &backing = *slot->backing_;
     const off_t start = slotOffset(slot->index_, backing.slotBytes);
     // Reads a step waits for go first: while they run, a chunk waits for
@@ -1065,6 +1079,20 @@ std::shared_ptr<SlotFile::Operation> SlotFile::write(
     slot->payloadBytes_ = payloadBytes;
     slot->checksums_ = checksums ? checksums->take() : std::vector<uint32_t>{};
     slot->written_.store(true, std::memory_order_release);
+    // The folded label (write's `label`): the record lands with the write,
+    // as label() wrote it in its own op queued after this one. Its failure
+    // does not fail the write, as the separate op's result was discarded.
+    if (backing.persistent && !label.empty()) {
+      if (buffer.size() >= backing.recordBytes)
+        static_cast<void>(writeAll(backing.records,
+                                   encodeRecordInto(buffer.first(backing.recordBytes), payloadBytes,
+                                                    slot->checksums_, label),
+                                   recordOffset(slot->index_, backing.recordBytes)));
+      else
+        static_cast<void>(writeAll(backing.records,
+                                   encodeRecord(backing.recordBytes, payloadBytes, slot->checksums_, label),
+                                   recordOffset(slot->index_, backing.recordBytes)));
+    }
     return true;
   }, std::move(completion));
   backing_->budget->charge(slotBytesFor(payloadBytes));

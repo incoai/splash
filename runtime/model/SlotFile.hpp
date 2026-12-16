@@ -570,9 +570,12 @@ public:
   // payload while an adopted slot is not yet trusted, and fails otherwise. A
   // write is null once the file accepts no further writes, as acquire() is
   // null at the limit; the write budget never makes it null.
+  // `label`, when a persistent file takes one (labelBytes long), is kept
+  // with the slot's record once this write lands, as label() kept it after
+  // the write: one worker op instead of two. Empty keeps no record label.
   [[nodiscard]] std::shared_ptr<Operation> write(
       std::shared_ptr<Slot> slot, std::vector<std::span<const std::byte>> source,
-      std::function<void()> completion);
+      std::function<void()> completion, std::vector<std::byte> label = {});
   [[nodiscard]] std::shared_ptr<Operation> read(
       std::shared_ptr<Slot> slot, std::vector<std::span<std::byte>> destination,
       std::function<void()> completion);
