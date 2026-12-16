@@ -129,6 +129,25 @@ template <uint W> struct GgufEmbedTwoBit {
 };
 using GgufEmbedPQ20 = GgufEmbedTwoBit<128>;
 using GgufEmbedQ20 = GgufEmbedTwoBit<64>;
+// block_tq1_0: uchar qs[48] | uchar qh[4] | half d, 256 ternary weights. Element l's trit is
+// ((qs[...] * 3^n mod 256) * 3 >> 8) - 1 of byte qs[l % 32] (n = l / 32, l < 160), qs[32 + (l - 160) % 16]
+// (n = (l - 160) / 16) or qh[(l - 240) % 4] (n = (l - 240) / 4), as dequantize_row_tq1_0 computes them.
+struct GgufEmbedTQ10 {
+  enum : uint { Weights = 256, Bytes = 54, Qs = 0, Qh = 48, D = 52 };
+  __attribute__((always_inline)) static float decode(device const uchar *block, uint dim) {
+#pragma clang fp reassociate(off)
+    const uint l = dim % Weights;
+    uint byte, n;
+    if (l < 160) { byte = block[Qs + l % 32]; n = l / 32; }
+    else if (l < 240) { byte = block[Qs + 32 + (l - 160) % 16]; n = (l - 160) / 16; }
+    else { byte = block[Qh + (l - 240) % 4]; n = (l - 240) / 4; }
+    uint mul = 1;
+    for (uint i = 0; i < n; ++i) mul *= 3;
+    const uint q = (byte * mul) & 0xFF;
+    const int xi = int((q * 3) >> 8);
+    return float(xi - 1) * float(gguf_half(block, D));
+  }
+};
 // block_iq4_nl: block_q4_0's layout, whose codes index the IQ4_NL values.
 struct GgufEmbedIQ4NL {
   enum : uint { Weights = 32, Bytes = 18, D = 0, Codes = 2 };
@@ -431,7 +450,8 @@ GGUF_EMBED_ZERO_POINT(4) GGUF_EMBED_ZERO_POINT(8)
   X(af6g32, GgufEmbedAF6G32) X(af6g64, GgufEmbedAF6G64) X(af6g128, GgufEmbedAF6G128)                               \
   X(af8g32, GgufEmbedAF8G32) X(af8g64, GgufEmbedAF8G64) X(af8g128, GgufEmbedAF8G128)                               \
   X(zp4g32, GgufEmbedZP4G32) X(zp4g64, GgufEmbedZP4G64) X(zp4g128, GgufEmbedZP4G128)                               \
-  X(zp8g32, GgufEmbedZP8G32) X(zp8g64, GgufEmbedZP8G64) X(zp8g128, GgufEmbedZP8G128)
+  X(zp8g32, GgufEmbedZP8G32) X(zp8g64, GgufEmbedZP8G64) X(zp8g128, GgufEmbedZP8G128) \
+  X(tq10, GgufEmbedTQ10)
 #define GGUF_EMBEDDING_FORMATS(X)                                                                                  \
   GGUF_QUANTIZED_EMBEDDING_FORMATS(X) X(bf16, GgufEmbedBF16) X(f16, GgufEmbedF16) X(bf1664, GgufEmbedBF16)         \
   X(f1664, GgufEmbedF16)

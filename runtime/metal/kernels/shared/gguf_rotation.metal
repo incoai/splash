@@ -54,6 +54,23 @@ kernel void gguf_rotate(device const bfloat *input [[buffer(0)]], device const c
   }
 }
 
+// The explicit-post form (sign_mode "explicit-post"): output = D (H input) per block of each row, the signs applied
+// to the transformed values before the bf16 rounding. Grid and buffers as gguf_rotate's.
+kernel void gguf_rotate_post(device const bfloat *input [[buffer(0)]], device const char *signs [[buffer(1)]],
+                             device bfloat *output [[buffer(2)]], constant GgufRotationParams &p [[buffer(3)]],
+                             uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup float values[GGUF_ROTATION_BLOCK];
+  const uint column = group.x * GGUF_ROTATION_BLOCK;
+  const ulong row = ulong(group.y) * p.width + column;
+  float4 v;
+  for (uint i = 0; i < 4; ++i) v[i] = float(input[row + tid + i * GGUF_ROTATION_THREADS]);
+  rotation_butterflies(v, values, tid);
+  for (uint i = 0; i < 4; ++i) {
+    const uint j = tid + i * GGUF_ROTATION_THREADS;
+    output[row + j] = bfloat(values[j] * kRotationScale * float(signs[column + j]));
+  }
+}
+
 // The int8 rows of the int8 decode tiles (metal/abi/Gguf.h GgufRotationInt8Params): gguf_rotate's bf16 values H (D x),
 // each rotation block of a row quantized by the int8-activation rule (kernels/common/int8_activations.h), in the
 // tiles' stage order (gguf_decode_int8_position), each row group's p.rows rows (ops::int8RowGroups) their codes then
@@ -87,6 +104,56 @@ kernel void gguf_rotate_int8(device const bfloat *input [[buffer(0)]], device co
   rotation_butterflies(v, values, tid);
   float4 x;
   for (uint i = 0; i < 4; ++i) x[i] = float(bfloat(values[4 * tid + i] * kRotationScale));
+  float m = simd_max(max(max(fabs(x.x), fabs(x.y)), max(fabs(x.z), fabs(x.w))));
+  finite = simd_all(finite);
+  if (lane == 0) {
+    peak[simd_group] = m;
+    simd_finite[simd_group] = finite;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  m = peak[0];
+  for (uint i = 1; i < GGUF_ROTATION_THREADS / 32; ++i) m = max(m, peak[i]);
+  const Int8Block block = int8_activation_block(m);
+  for (uint i = 0; i < 4; ++i) {
+    const uint k = column + 4 * tid + i;
+    output[row - column + (k & ~31u) + gguf_decode_int8_position(k & 31u)] =
+        uchar(char(int8_activation_code(x[i], block.inverse)));
+  }
+  if (tid != 0) return;
+  for (uint i = 0; i < GGUF_ROTATION_THREADS / 32; ++i) finite &= simd_finite[i] != 0;
+  device uint *scale = (device uint *)(output + ulong(p.rows) * K) + group.y * (K / GGUF_ROTATION_BLOCK) + group.x;
+  *scale = int8_activation_bits(block.scale, finite);
+}
+
+// gguf_rotate_int8 of the explicit-post form: the bf16 values D (H x) quantized by the same rule, the signs
+// multiplying each transformed value at its transformed index before its code is written. Grid and buffers as
+// gguf_rotate_int8's.
+kernel void gguf_rotate_int8_post(device const bfloat *input [[buffer(0)]], device const char *signs [[buffer(1)]],
+                                  device uchar *output [[buffer(2)]], constant GgufRotationInt8Params &p [[buffer(3)]],
+                                  uint3 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                                  uint lane [[thread_index_in_simdgroup]],
+                                  uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float values[GGUF_ROTATION_BLOCK];
+  threadgroup float peak[GGUF_ROTATION_THREADS / 32];
+  threadgroup uint simd_finite[GGUF_ROTATION_THREADS / 32];
+  const uint K = p.width, column = group.x * GGUF_ROTATION_BLOCK;
+  if (kInt8RowGroups > 1) {
+    input += ulong(group.z) * p.rows * K;
+    output += group.z * gguf_rotation_int8_bytes(K, p.rows);
+  }
+  const ulong row = ulong(group.y) * K + column;
+  float4 v;
+  bool finite = true;
+  for (uint i = 0; i < 4; ++i) {
+    const uint j = tid + i * GGUF_ROTATION_THREADS;
+    const bfloat value = input[row + j];
+    finite &= !int8_activation_not_finite(value);
+    v[i] = float(value);
+  }
+  rotation_butterflies(v, values, tid);
+  float4 x;
+  for (uint i = 0; i < 4; ++i)
+    x[i] = float(bfloat(values[4 * tid + i] * kRotationScale)) * float(signs[column + 4 * tid + i]);
   float m = simd_max(max(max(fabs(x.x), fabs(x.y)), max(fabs(x.z), fabs(x.w))));
   finite = simd_all(finite);
   if (lane == 0) {

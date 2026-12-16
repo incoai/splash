@@ -361,6 +361,13 @@ PreparedInput Linear::addPlan(metal::CommandGraph &graph, LinearBuffers b, const
   const auto [n, k] = w.matrix;
   if ((w.epilogue == LinearEpilogue::GateUp) != (gate != nullptr))
     throw std::invalid_argument("a gate/up plan takes a gate projection and no other plan does");
+  // Both passes share one input, so validate both rotations before either
+  // pass records a dispatch, including a rotated gate with a plain up.
+  if (gate && (p.rotation || gate->rotation) &&
+      (!gate->rotation.signs.sameView(p.rotation.signs) ||
+       gate->rotation.explicitPost != p.rotation.explicitPost || gate->rotation.bits != p.rotation.bits ||
+       gate->rotation.block != p.rotation.block))
+    throw std::invalid_argument("a rotated gate/up pair takes one rotation");
   requireLeadingInputs(selected, p);
   if (gate) requireLeadingInputs(selected, *gate);
   const uint64_t rows = selected.storageRows();

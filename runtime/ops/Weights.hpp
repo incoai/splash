@@ -110,6 +110,9 @@ struct InputRotation final {
   metal::MetalBuffer signs;
   uint32_t block = GGUF_ROTATION_BLOCK;
   bool bits = false;
+  // The signs multiply after the butterflies: D (H x) ("explicit-post"),
+  // not before them: H (D x) ("explicit"). Meaningless with bit signs.
+  bool explicitPost = false;
   [[nodiscard]] explicit operator bool() const noexcept { return static_cast<bool>(signs); }
 };
 

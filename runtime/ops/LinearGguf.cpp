@@ -350,7 +350,7 @@ void Linear::addGguf(metal::CommandGraph &graph, const LinearBuffers &b,
     // the scratch, rounded once to bf16 with each block's sum (the centre
     // correction of the codes up to T3), which the tiles read as their input.
     const uint32_t block = p.rotation.block, storage = plan.storageRows();
-    if (!p.rotation.bits || !trellis_rotation_block(block) || k % block)
+    if (!p.rotation.bits || p.rotation.explicitPost || !trellis_rotation_block(block) || k % block)
       throw std::invalid_argument("an oQh projection takes its segments' rotation of 64 to 4096 inputs");
     requireBytes(p.rotation.signs, k / 8, "trellis input signs");
     // An fp32 destination's (the indexer's) rows also store their low parts (trellisLowOffset), which its tile adds.
@@ -370,10 +370,9 @@ void Linear::addGguf(metal::CommandGraph &graph, const LinearBuffers &b,
   }
   if (p.rotation) {
     // Weights stored for rotated inputs (InputRotation): the quantized
-    // segments, and a gate/up pair's gate too, read H (D x) from the scratch,
-    // rotated once. Rows past the workload's are padding the tiles discard.
-    if (gate && !gate->rotation.signs.sameView(p.rotation.signs))
-      throw std::invalid_argument("a rotated gate/up pair takes one rotation");
+    // segments, and a gate/up pair's gate too, read H (D x) or D (H x) from
+    // the scratch, rotated once. Linear::addPlan checks the pair agrees.
+    // Rows past the workload's are padding the tiles discard.
     if (k % GGUF_ROTATION_BLOCK)
       throw std::invalid_argument("a rotated projection takes whole rotation blocks");
     requireBytes(p.rotation.signs, k, "rotation sign");
@@ -389,13 +388,15 @@ void Linear::addGguf(metal::CommandGraph &graph, const LinearBuffers &b,
       const uint32_t rows = plan.storageRows();
       const Int8RowGroups groups = int8RowGroups(rows);
       requireBytes(b.scratch.rotated, gguf_rotation_int8_bytes(k, rows), "projection int8 rows");
-      graph.add("gguf_rotate_int8", {b.input, p.rotation.signs, b.scratch.rotated}, GgufRotationInt8Params{k, groups.rows},
+      graph.add(p.rotation.explicitPost ? "gguf_rotate_int8_post" : "gguf_rotate_int8",
+                {b.input, p.rotation.signs, b.scratch.rotated}, GgufRotationInt8Params{k, groups.rows},
                 {k / GGUF_ROTATION_BLOCK, std::min(w.rows, groups.rows), groups.groups}, {GGUF_ROTATION_THREADS, 1, 1});
       graph.specialize(std::array<uint32_t, 1>{groups.groups});
       addGgufStaged(graph, rotated, plain, plan, gate);
       return;
     }
-    graph.add("gguf_rotate", {b.input, p.rotation.signs, b.scratch.rotated}, GgufRotationParams{k},
+    graph.add(p.rotation.explicitPost ? "gguf_rotate_post" : "gguf_rotate",
+              {b.input, p.rotation.signs, b.scratch.rotated}, GgufRotationParams{k},
               {k / GGUF_ROTATION_BLOCK, w.rows, 1}, {GGUF_ROTATION_THREADS, 1, 1});
     addGguf(graph, rotated, plain, plan, gate);
     return;

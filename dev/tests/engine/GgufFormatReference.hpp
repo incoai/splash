@@ -35,7 +35,7 @@ enum Fmt { Q4K = GGUF_FMT_Q4K, IQ4XS = GGUF_FMT_IQ4XS, IQ4NL = GGUF_FMT_IQ4NL, Q
            PQ20 = GGUF_FMT_PQ20, NVFP4 = GGUF_FMT_NVFP4, FP8 = GGUF_FMT_FP8, Q50 = GGUF_FMT_Q50, Q51 = GGUF_FMT_Q51,
            BF16 = GGUF_FMT_BF16, F16 = GGUF_FMT_F16, Q20 = GGUF_FMT_Q20, NVFP464 = GGUF_FMT_NVFP464,
            MXFP8 = GGUF_FMT_MXFP8, BF1664 = GGUF_FMT_BF1664, F1664 = GGUF_FMT_F1664, FP8128 = GGUF_FMT_FP8128,
-           FMT_COUNT = GGUF_FMT_COUNT };
+           TQ10 = GGUF_FMT_TQ10, FMT_COUNT = GGUF_FMT_COUNT };
 inline const char *fmtName(uint32_t f) { return kQuantFormats[f].name; }
 // The format of kQuantFormats name `name`, FMT_COUNT for none.
 inline Fmt fmtNamed(const std::string &name) {
@@ -100,6 +100,8 @@ inline uint32_t rowBytes(Fmt f, uint32_t K) {
 constexpr uint32_t kQ6KScales = 128 + 64, kQ6KD = kQ6KScales + 16;
 constexpr uint32_t kQ3KScales = 32 + 64, kQ3KD = kQ3KScales + 12;
 constexpr uint32_t kQ2KD = 16 + 64, kIQ1MScales = 32 + 16;
+// block_tq1_0 {qs[48], qh[4], d}: the half d follows the packed trit bytes.
+constexpr uint32_t kTQ10D = 48 + 4;
 
 // llama.cpp's GGML_E8M0_TO_FP32_HALF: 2^(e - 128), subnormal below e = 2.
 inline float e8m0Half(uint8_t e) {
@@ -256,7 +258,7 @@ std::vector<uint8_t> makeNative(Fmt f, uint32_t N, uint32_t K, std::mt19937 &rng
   const QuantFormat &fi = kQuantFormats[f];
   std::vector<uint8_t> v((size_t)N * rowBytes(f, K));
   for (auto &b : v) b = (uint8_t)rng();
-  const uint32_t off = f == Q6K ? kQ6KD : f == Q3K ? kQ3KD : f == Q2K ? kQ2KD : 0;
+  const uint32_t off = f == Q6K ? kQ6KD : f == Q3K ? kQ3KD : f == Q2K ? kQ2KD : f == TQ10 ? kTQ10D : 0;
   for (size_t b = 0; b < v.size() / fi.block_bytes; ++b) {
     uint8_t *blk = v.data() + b * fi.block_bytes;
     const uint16_t d = scale();
@@ -398,7 +400,7 @@ inline std::uniform_real_distribution<float> scaleRange(Fmt f) {
     case IQ3S: case IQ3XXS: return std::uniform_real_distribution<float>(0.0001f, 0.0005f);
     case IQ2XXS: case IQ2XS: case IQ2S: return std::uniform_real_distribution<float>(0.0002f, 0.001f);
     case IQ1S: case IQ1M: return std::uniform_real_distribution<float>(0.001f, 0.008f);
-    case PQ20: case Q20: return std::uniform_real_distribution<float>(0.004f, 0.03f);
+    case PQ20: case Q20: case TQ10: return std::uniform_real_distribution<float>(0.004f, 0.03f);
     // Tensor scales: an NVFP4 block's scale is 1 to 60 of them, and an E4M3 value at most 448.
     case NVFP4: case NVFP464: return std::uniform_real_distribution<float>(0.000008f, 0.00006f);
     case FP8: case FP8128: case MXFP8: return std::uniform_real_distribution<float>(0.00002f, 0.00012f);
@@ -596,6 +598,24 @@ inline void groupPack(Fmt f, const uint8_t *row, uint32_t g, float vals[32], uin
       }
       packBits(lo, 2, p0); return;
     }
+    case TQ10: {   // block_tq1_0 {qs[48], qh[4], d}, dequantize_row_tq1_0: element 32 j + k's trit
+                   // ((byte * 3^n mod 256) * 3 >> 8) - 1 of qs[k] (n = j, j < 5), qs[32 + (l - 160) % 16]
+                   // (n = (l - 160) / 16) or qh[(l - 240) % 4] (n = (l - 240) / 4); the repack stores xi = trit + 1
+      uint16_t d16; memcpy(&d16, blk + kTQ10D, 2);
+      for (int k = 0; k < 32; ++k) {
+        const uint32_t l = 32 * j + k;
+        uint8_t byte; uint32_t n;
+        if (l < 160) { byte = blk[k]; n = j; }
+        else if (l < 240) { byte = blk[32 + (l - 160) % 16]; n = (l - 160) / 16; }
+        else { byte = blk[48 + (l - 240) % 4]; n = (l - 240) / 4; }
+        uint32_t mul = 1;
+        for (uint32_t i = 0; i < n; ++i) mul *= 3;
+        const int xi = int(((uint32_t(byte) * mul & 0xFF) * 3) >> 8);
+        lo[quant_slot(k)] = uint8_t(xi);
+        vals[k] = float(xi - 1) * h2f(d16);
+      }
+      packBits(lo, 2, p0); return;
+    }
     case NVFP4: case NVFP464: {   // kFP4Values (twice E2M1) times (e4m3 / 2^8) (128 g), as the kernels round them
       const float g = blockScale(blk, nvfp4Scale(f));
       for (int k = 0; k < 32; ++k) {
@@ -733,6 +753,7 @@ inline void metaPack(Fmt f, const uint8_t *row, uint32_t unit, uint8_t *dst) {
       memcpy(dst, blk, fi.meta_bytes); return;
     case Q3K: memcpy(dst, blk + kQ3KD, 2); dst[2] = dst[3] = 0; memcpy(dst + 4, blk + kQ3KScales, 12); return;
     case Q2K: memcpy(dst, blk + kQ2KD, 4); memcpy(dst + 4, blk, 16); return;
+    case TQ10: memcpy(dst, blk + kTQ10D, fi.meta_bytes); return;
     case IQ1M: memcpy(dst, blk + kIQ1MScales, 8); return;
     case BF16: case F16: case BF1664: case F1664: {   // the repack's g
       const float g = 1.0f; memcpy(dst, &g, 4); return;
@@ -795,7 +816,8 @@ constexpr std::pair<Fmt, const char *> kGgmlSymbols[] = {
     {IQ2S, "dequantize_row_iq2_s"},   {IQ1S, "dequantize_row_iq1_s"},     {IQ1M, "dequantize_row_iq1_m"},
     {Q40, "dequantize_row_q4_0"},     {Q41, "dequantize_row_q4_1"},       {MXFP4, "dequantize_row_mxfp4"},
     {PQ20, "dequantize_row_pq2_0"},   {Q50, "dequantize_row_q5_0"},       {Q51, "dequantize_row_q5_1"},
-    {BF16, "ggml_bf16_to_fp32_row"},  {F16, "ggml_fp16_to_fp32_row"},     {Q20, "dequantize_row_q2_0"}};
+    {BF16, "ggml_bf16_to_fp32_row"},  {F16, "ggml_fp16_to_fp32_row"},     {Q20, "dequantize_row_q2_0"},
+    {TQ10, "dequantize_row_tq1_0"}};
 static_assert([] {
   uint32_t formats = 0;
   for (uint32_t f = 0; f < GGUF_FMT_COUNT; ++f) formats += !quant_loader_format(f);

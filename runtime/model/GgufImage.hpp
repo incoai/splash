@@ -552,8 +552,8 @@ struct Section final {
 // Where the GGUF holds the rows of the tensor `name`, a table of `columns`
 // values a row whose image copies its rows as stored (a family's
 // table), for reading them from the file. Throws GgufError for a tensor of a
-// type its image does not copy as stored, of another width or of a rotated
-// GGUF.
+// type its image does not copy as stored, of another width, or a table a
+// rotation stores rotated.
 [[nodiscard]] StreamedRows tableRows(const GgufFile &file, const std::string &name, uint64_t columns);
 
 } // namespace splash::model::gguf

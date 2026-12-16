@@ -484,7 +484,7 @@ have it (`ffn_gate_exps.weight (Q8_1) in 40 layers`). The types it accepts:
 
 - linears and experts: Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, Q4_0, Q4_1,
   Q5_0, Q5_1, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS,
-  IQ4_NL, MXFP4, NVFP4, PQ2_0, Q2_0, BF16 or F16, which load as Q8_0 by
+  IQ4_NL, MXFP4, NVFP4, PQ2_0, Q2_0, TQ1_0, BF16 or F16, which load as Q8_0 by
   default ([16-bit weights](#16-bit-weights)); a tensor of a format of
   256-value blocks (the K-quants) whose rows are not whole blocks of it is
   refused by name; BF16 and F16 rows kept as stored that are not whole
@@ -893,15 +893,17 @@ Prism ML's GGUFs, such as `prism-ml/Ternary-Bonsai-2-27B-gguf:PQ2_0` and
 every projection for rotated inputs: the `prism.hadamard.*` metadata names the
 tensors whose weights multiply H (D x), H the normalized Walsh-Hadamard
 transform of each block of 1024 inputs and D an explicit sign per input, and the
-token table, whose rows are stored as H (D e). The engine runs that one form, on
-dense targets whose rotation names exactly the tensors the planner repacks
-(every quantized projection and the head, and alpha/beta when quantized), a
-PQ2_0 token table, and GDN value heads in grouped order (`GgufFile` checks the
+token table, whose rows are stored as H (D e). The engine runs that form and
+its explicit-post form (signs after the butterflies, D (H x)), on dense
+targets whose rotation names every tensor the planner repacks but the head,
+which it may leave unrotated, and alpha/beta when quantized, with either a
+PQ2_0 token table stored rotated (the explicit form) or the token table
+unrotated as stored, and GDN value heads in grouped order (`GgufFile` checks the
 parameters and the planner the rest, both before any download through the
 engine's model check).
 
-On M5 and later Macs, whose GPUs multiply int8 at twice their bf16 rate, such a
-model decodes in int8 activations, one scale per row and block of 1024 rotated
+On M5 and later Macs, whose GPUs multiply int8 at twice their bf16 rate, rotated
+PQ2_0 projections decode in int8 activations, one scale per row and block of 1024 rotated
 inputs (next-token KL 2.8e-4 against bf16, 13-16% less time a decode cycle on a
 20-core M5 Pro), which `--activations bf16` turns off
 ([server options](server.md#server-options)).
@@ -911,6 +913,25 @@ loads as one float tensor, which reads its input unrotated: a BF16 pair as
 stored, and an F32 pair as BF16 where every value is a BF16 value, else as F32.
 Only the PQ2_0 packing is served: PTQ1_0 is a type the engine does not
 implement, and Q2_0 keeps a Q2_0 token table the rotation cannot gather.
+
+## TQ1_0
+
+TQ1_0 is GGML type 34: ternary weights in 54-byte blocks of 256, repacked at
+load as 2-bit codes with one half scale d per block, decoded as d (code - 1).
+Token tables in TQ1_0 are gathered from their stored blocks.
+
+`LoyalAI/loyal-6gb` uses TQ1_0 block projections with the explicit-post
+rotation D (H x), an unrotated Q3_K head and an unrotated Q2_K token table.
+It loads as a text-only Qwen3.8-27B model:
+
+```sh
+./splash serve --model LoyalAI/loyal-6gb --language-only
+```
+
+TQ1_0 projections use bf16 activations. The rotation must name every repacked
+tensor except the optional head, and keep GDN value heads in grouped order.
+An explicit-post rotated token table is refused because its inverse gather
+is not implemented; an unrotated table may use any supported stored format.
 
 ## Drafts
 
