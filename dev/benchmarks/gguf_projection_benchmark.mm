@@ -372,14 +372,18 @@ int main(int argc, char **argv) {
         }
         if (rows <= GGUF_COLUMN_ROWS) continue;
         // The matrix tile, on a family whose calibration plans it (Linear refuses it elsewhere), at every K split
-        // that keeps a group per simdgroup (a gate/up as its two passes).
-        for (uint32_t splits = 1; rows <= kMaximumStagedRows && !pairGate && splits <= LinearConfig::kMaximumSplits &&
+        // that keeps a group per simdgroup (a gate/up as two passes and, up to kMaximumMatrixPairRows rows, in one).
+        for (uint32_t splits = 1; rows <= kMaximumStagedRows && splits <= LinearConfig::kMaximumSplits &&
                                   linear.calibration().projection.matrixSplits &&
                                   K / 32 >= splits * GGUF_COLUMN_SPLITS;
              splits *= 2) {
-          const LinearConfig matrix{.tile = LinearTile::GgufMatrix, .splits = splits};
-          cases.push_back({line, "matrix S" + std::to_string(splits), Linear::plan(w, matrix, FloatOutput::BFloat16),
-                           matrix == policy, {}});
+          for (const bool onePass : {false, true}) {
+            if (onePass && (!pairGate || rows > kMaximumMatrixPairRows)) continue;
+            const LinearConfig matrix{.tile = LinearTile::GgufMatrix, .splits = splits, .oneGateUpPass = onePass};
+            cases.push_back({line,
+                             std::string(onePass ? "matrixpair S" : "matrix S") + std::to_string(splits),
+                             Linear::plan(w, matrix, FloatOutput::BFloat16), matrix == policy, {}});
+          }
         }
         // The staged tile walks K as the policy's staged plans do (where the device registers a plan, those it
         // runs on more rows).
