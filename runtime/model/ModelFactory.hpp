@@ -31,6 +31,7 @@ class KvBlockCache;
 class KvHistoryStream;
 class QwenStateStorage;
 class SsdReaders;
+class SteeringBank;
 class VisionLoader;
 
 using TargetWeights =
@@ -58,6 +59,7 @@ struct ModelLoadOptions final {
   double expertFloorShare = kExpertFloorShare;
   std::shared_ptr<SsdReaders> readers;
   gguf::Float16Weights weights = gguf::Float16Weights::Published;
+  std::vector<std::string> steeringVecPaths;
 };
 
 struct LoadedModel final {
@@ -68,6 +70,9 @@ struct LoadedModel final {
   DFlashDraftWeights draft;
   VisionTowerWeights vision;
   std::string manifestFingerprintSha256;
+  std::shared_ptr<const SteeringBank> steeringBank;
+
+  [[nodiscard]] int32_t findSteeringVector(std::string_view name) const noexcept;
 
   [[nodiscard]] const std::string &name() const noexcept {
     return descriptor.name;

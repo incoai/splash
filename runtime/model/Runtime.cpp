@@ -381,6 +381,7 @@ struct Runtime::Impl {
     ConstraintMode constraint = ConstraintMode::None;
     // RequestFlag bits.
     uint32_t flags = 0;
+    SteeringSpec steering{};
     std::optional<uint32_t> pendingToken;
     // While the request thinks under a budget (ModelRequest::thinkingBudget),
     // that budget with the thinking tokens it may still select and, once
@@ -844,6 +845,7 @@ struct Runtime::Impl {
                    geometry.target.narrowDraftVocabulary),
         aneFfn(value.aneFfn), blockCache(value.blockCache), historyStream(value.historyStream),
         limits(splash::model::commandLimits(geometry, aneFfn ? aneFfn->minimumRows() : 0)) {
+    targetModel->setSteeringBank(value.model.steeringBank);
     if (states.layout() != model.stateLayout(states.layout().target.format, states.layout().target.cachedCodes) ||
         kvPages.layout() != model.targetKvLayout(kvPages.layout().format) || !blockCache != !historyStream) {
       throw std::invalid_argument(
@@ -2103,7 +2105,7 @@ struct Runtime::Impl {
   // A request as the target reads it beyond a step's rows: its tokens, a
   // prefill's its prompt, and their RoPE positions.
   static QwenTargetRequest targetRequest(const Request &entry) {
-    return {entry.tokens, [&entry](uint64_t logical) { return ropePosition(entry, logical); }};
+    return {entry.tokens, [&entry](uint64_t logical) { return ropePosition(entry, logical); }, entry.steering};
   }
 
   // The states a sequence of `rows` rows captures inside them, in their
@@ -3226,11 +3228,9 @@ struct Runtime::Impl {
       decode.gdnTapeLanes[lane] = {decodeArena->gdnTapeSlot(tapeLane, metadata.activeParity),
                                    decodeArena->gdnTapeSlot(tapeLane, metadata.activeParity ^ 1),
                                    metadata.pendingPath};
-      sequences[lane] = {.lane = lane,
-                         .chunk = chunkParams(items[lane].logicalPosition, step.laneCap, items[lane].pageTable),
-                         .pageTables = tables.pages,
-                         .indexTable = tables.index,
-                         .auxiliaryIn = states.current(entry.stateLane).auxiliary};
+      sequences[lane] = QwenTargetPrefillSequence::forDecode(
+          lane, entry.steering, chunkParams(items[lane].logicalPosition, step.laneCap, items[lane].pageTable),
+          tables.pages, tables.index, states.current(entry.stateLane).auxiliary);
     }
     const QwenTargetPrefillChunk chunk{buffers, std::span(sequences).first(lanes), step.rows, &decode};
     static_cast<void>(
@@ -4022,6 +4022,7 @@ StateAdmission Runtime::beginAt(const ModelRequest &request, uint32_t stateLane)
   entry.sampling = request.sampling;
   entry.constraint = request.constraint;
   entry.flags = request.flags;
+  entry.steering = request.steering;
   // A prompt that ends with the opening opened the block its output starts
   // in.
   if (request.thinkingBudget) {

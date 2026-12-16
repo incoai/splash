@@ -1029,6 +1029,8 @@ def main_args(**overrides):
             "allow_idle_sleep": False,
             "no_webui": False,
             "max_request_size": serve_options.DEFAULT_MAX_REQUEST_BYTES,
+            "steering_vec": [],
+            "steering_alias": [],
             "port": 0,
             "binary": "splash",
             "ple_memory": None,
