@@ -25,14 +25,26 @@ inline void splash_path_commit_phase(device const SplashKvPage *page_table, uint
                                      SplashKvLayer kv, uint head, uint dimension) {
   using Bytes = SplashKvPageBytes<KVHeads, HeadDim, CacheElement>;
   const SplashKvAddressing<KVHeads, HeadDim, CacheElement> addressing(kv, head);
+  // The source and target page tensors, cached by page: depths move in
+  // rising order, so consecutive moves usually stay within one page pair,
+  // and the addressing (index-table load, extent walk, index multiply)
+  // runs once per page change instead of per depth, at identical bases.
+  uint source_page = ~0u, target_page = ~0u;
+  SplashKvPageTensors<CacheElement> source{}, target{};
   for (uint depth = 0, rows = path; rows; ++depth, rows &= rows - 1) {
     const uint row = ctz(rows);
     if (row == depth)
       continue;
     const uint from = committed + row, to = committed + depth;
     const uint source_place = from % SplashKvPageTokens, target_place = to % SplashKvPageTokens;
-    const SplashKvPageTensors<CacheElement> source = addressing.page(page_table[from / SplashKvPageTokens]);
-    const SplashKvPageTensors<CacheElement> target = addressing.page(page_table[to / SplashKvPageTokens]);
+    if (from / SplashKvPageTokens != source_page) {
+      source_page = from / SplashKvPageTokens;
+      source = addressing.page(page_table[source_page]);
+    }
+    if (to / SplashKvPageTokens != target_page) {
+      target_page = to / SplashKvPageTokens;
+      target = addressing.page(page_table[target_page]);
+    }
     if constexpr (is_same<CacheElement, SplashKvNvfp4>::value) {
       static_assert(ValuesTokenMajor, "NVFP4 pages hold token-major values");
       if (dimension < Bytes::TokenData) {
