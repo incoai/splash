@@ -366,6 +366,10 @@ struct Case final {
   // gates from: +inf (whose sigmoid is 1) unless a check sets them, so a
   // row's output is its attention row.
   metal::MetalBuffer packed{};
+  // The queries as staged for the oracle: an INT8-queries dispatch
+  // requantizes the staging in place, so checkReference reads this copy,
+  // taken before the graph submits, not the buffer after.
+  std::vector<uint16_t> queriesSnapshot{};
 
   [[nodiscard]] std::span<const kv::ChunkedPrefillParams> sequences() const { return std::span(stores).first(lanes); }
   // The command's rows: each lane's after the lanes before it.
@@ -661,9 +665,11 @@ void checkReference(const Case &data, const std::vector<uint16_t> &actual) {
         float maximum = -std::numeric_limits<float>::infinity();
         for (uint32_t token = 0; token < tokens; ++token) {
           float score = 0;
+          const uint16_t *queries = data.queriesSnapshot.empty()
+                                        ? static_cast<const uint16_t *>(data.queries.contents())
+                                        : data.queriesSnapshot.data();
           for (uint32_t dimension = 0; dimension < 256; ++dimension)
-            score += bf16ToFloat(static_cast<const uint16_t *>(
-                         data.queries.contents())[data.queryIndex(lane, head, row, dimension)]) *
+            score += bf16ToFloat(queries[data.queryIndex(lane, head, row, dimension)]) *
                      data.key(lane, kvHead, token, dimension);
           scores[token] =
               data.attends(lane, row, token) ? score * 0.0625f : -std::numeric_limits<float>::infinity();
@@ -931,6 +937,15 @@ std::vector<uint16_t> run(metal::MetalBackend &backend, Case &data, const Run &h
         }
         return next;
       };
+      // An INT8-queries plan quantizes the tile queries once, before the
+      // splits: a codes dispatch on the splits' grid without its split
+      // dimension, carrying the same parameters.
+      if (plan.int8Queries()) {
+        metal::DispatchSize codesGroups = plan.splitGroups(run);
+        codesGroups.z = 1;
+        checkDispatch(dispatches[encoded], codesGroups, plan.codesPipeline());
+        ++encoded;
+      }
       require(dispatches.size() >= encoded + 2, "production attention encoded fewer dispatches than its runs");
       const uint32_t next = checkDispatch(dispatches[encoded], plan.splitGroups(run),
                                           plan.splitPipeline(static_cast<bool>(blocks.locations)));
@@ -943,6 +958,18 @@ std::vector<uint16_t> run(metal::MetalBackend &backend, Case &data, const Run &h
   require(dispatches.size() == encoded, "production attention encoded other dispatches than its runs'");
   const auto expected =
       data.layout.format == kv::Format::BFloat16 ? expectedBf16Store(data) : std::vector<std::vector<std::byte>>{};
+  // Snapshot the staged bf16 queries for checkReference, and restore them
+  // on a replay: the attention above requantizes them in place (an
+  // INT8-queries plan's codes dispatch), after which the buffer no longer
+  // holds them. (In production the projection rewrites the staging every
+  // step; a replayed run here must restore it first.)
+  if (data.queriesSnapshot.empty())
+    data.queriesSnapshot.assign(static_cast<const uint16_t *>(data.queries.contents()),
+                                static_cast<const uint16_t *>(data.queries.contents()) +
+                                    data.queries.sizeBytes() / sizeof(uint16_t));
+  else
+    std::memcpy(data.queries.contents(), data.queriesSnapshot.data(),
+                data.queriesSnapshot.size() * sizeof(uint16_t));
   (void)backend.submitCommandAsync(graph.dispatches()).wait();
   if (data.layout.format == kv::Format::BFloat16) checkBf16Store(data, expected);
   for (size_t i = 0; i < sizes.size(); ++i) {

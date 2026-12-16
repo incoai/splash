@@ -225,6 +225,10 @@ public:
   [[nodiscard]] const std::string &splitPipeline(bool located = false) const noexcept {
     return located ? locatedSplitPipeline_ : splitPipeline_;
   }
+  // Whether its splits score INT8 query codes (quantized once per tile by
+  // codesPipeline() before them, not per split), and that kernel's name.
+  [[nodiscard]] bool int8Queries() const noexcept { return int8Queries_; }
+  [[nodiscard]] const std::string &codesPipeline() const noexcept { return codesPipeline_; }
   [[nodiscard]] const std::string &reducePipeline() const noexcept { return reducePipeline_; }
   [[nodiscard]] metal::DispatchSize splitGroups(const Dispatch &dispatch) const noexcept;
   [[nodiscard]] metal::DispatchSize reduceGroups(const Dispatch &dispatch) const noexcept;
@@ -241,6 +245,8 @@ private:
   std::string splitPipeline_;
   std::string locatedSplitPipeline_;
   std::string reducePipeline_;
+  std::string codesPipeline_;
+  bool int8Queries_ = false;
 };
 
 // A sequence whose rows' block masks become block lists
