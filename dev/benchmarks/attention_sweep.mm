@@ -688,6 +688,9 @@ std::vector<Case> measure(std::span<metal::MetalBackend *> backends,
         throw std::runtime_error("the located verify split changed attention output bits");
     }
     results[i].kvBytes = historyBytes(plan);
+    restoreQueries(i);
+    (void)backends[i]->submitCommandAsync(graphs.back().dispatches()).wait();
+    results[i].outputDigest = outputDigest(output(i));
   }
   // Warm every variant, then alternate order to limit clock/thermal drift.
   double warmup = 0.0;
@@ -700,7 +703,8 @@ std::vector<Case> measure(std::span<metal::MetalBackend *> backends,
     if (!std::ranges::equal(output(0), output(i)))
       throw std::runtime_error("comparison metallib changed attention output bits");
   for (size_t i = 0; i < fixtures.size(); ++i) {
-    results[i].outputDigest = outputDigest(output(i));
+    if (outputDigest(output(i)) != results[i].outputDigest)
+      throw std::runtime_error("attention warmup replay changed output bits");
     results[i].listEntries = listEntries(blocks[i]);
   }
   std::vector<std::vector<double>> fused(backends.size());
@@ -710,22 +714,25 @@ std::vector<Case> measure(std::span<metal::MetalBackend *> backends,
       const size_t i = (round + offset) % backends.size();
       restoreQueries(i);
       fused[i].push_back(backends[i]->submitCommandAsync(graphs[i].dispatches()).wait().gpuSeconds * 1000.0);
-      if (outputDigest(output(i)) != results[i].outputDigest)
-        throw std::runtime_error("attention graph replay changed output bits");
     }
+  // Hash once per phase, outside the timing loops: hashing a large output
+  // between samples would leave the GPU idle and change its clock behavior.
+  for (size_t i = 0; i < backends.size(); ++i)
+    if (outputDigest(output(i)) != results[i].outputDigest)
+      throw std::runtime_error("attention graph replay changed output bits");
   for (uint64_t round = 0; round <= repeat; ++round)
     for (size_t offset = 0; offset < backends.size(); ++offset) {
       const size_t i = (round + offset) % backends.size();
       restoreQueries(i);
       const auto run =
           benchmark::replayDispatches(*backends[i], graphs[i].dispatches());
-      if (outputDigest(output(i)) != results[i].outputDigest)
-        throw std::runtime_error("attention dispatch replay changed output bits");
       if (round)
         for (const auto &[name, seconds] : run)
           perPipeline[i][name].push_back(seconds * 1000.0);
     }
   for (size_t i = 0; i < backends.size(); ++i) {
+    if (outputDigest(output(i)) != results[i].outputDigest)
+      throw std::runtime_error("attention dispatch replay changed output bits");
     results[i].fusedMilliseconds = median(fused[i]);
     for (auto &[name, samples] : perPipeline[i])
       results[i].pipelineMilliseconds[name] = median(samples);
