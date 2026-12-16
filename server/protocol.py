@@ -16,7 +16,7 @@ from dataclasses import dataclass, fields
 from enum import IntEnum, IntFlag
 from typing import TypeAlias
 
-PROTOCOL_VERSION = 20
+PROTOCOL_VERSION = 21
 # A frame is its header, the magic, the protocol version, the frame type and
 # the payload length, then the payload.
 FRAME_HEADER_BYTES = 16
@@ -61,7 +61,7 @@ _MAGIC = b"SPLH"
 _HEADER = struct.Struct("<4sHHQ")
 # Replay can update the integer deadlines without decoding sampling floats.
 _REQUEST_HEAD = struct.Struct("<QBBQQ")
-_REQUEST = struct.Struct(_REQUEST_HEAD.format + "IIIffIffffQIIIQQIIIII")
+_REQUEST = struct.Struct(_REQUEST_HEAD.format + "IIIffIffffQIIIQQIIIIIIff")
 _IMAGE_SPAN = struct.Struct("<IIIIIIQQ")
 # Cancel and Stop: one request id.
 _REQUEST_END = struct.Struct("<Q")
@@ -99,7 +99,7 @@ assert (
     and sys.byteorder == "little"
 )
 assert _HEADER.size == FRAME_HEADER_BYTES
-assert _REQUEST.size == 122
+assert _REQUEST.size == 134
 assert _IMAGE_SPAN.size == 40
 assert _READY.size == 21
 assert _START.size == 27
@@ -361,6 +361,10 @@ class RequestFrame:
     # Where the prompt's head (its system prompt and tools) ends; zero
     # without one. It must leave at least one prompt token.
     head_tokens: int = 0
+    # Optional runtime activation steering vector name and scales.
+    steering_vector_name: str = ""
+    steering_proj_scale: float = 0.0
+    steering_add_scale: float = 0.0
 
 
 @dataclass(slots=True, frozen=True)
@@ -1082,7 +1086,27 @@ def _validated_request(
         _integer(request.cache_salt, 0, (1 << 128) - 1, "cache salt")
     except ValueError as error:
         _fail_request(IssueCode.INTEGER_OVERFLOW, str(error), request_id)
-    return prompt, scores, sampling, end, start
+    if not isinstance(request.steering_vector_name, str):
+        _fail_request(
+            IssueCode.INVALID_SAMPLING,
+            "steering vector name must be a string",
+            request_id,
+        )
+    steering_bytes = request.steering_vector_name.encode("utf-8")
+    if len(steering_bytes) > 256:
+        _fail_request(
+            IssueCode.LIMIT_EXCEEDED,
+            "steering vector name exceeds its limit",
+            request_id,
+        )
+    try:
+        proj_scale = float(request.steering_proj_scale)
+        add_scale = float(request.steering_add_scale)
+        if not (math.isfinite(proj_scale) and math.isfinite(add_scale)):
+            raise ValueError("steering scales must be finite")
+    except (TypeError, ValueError) as error:
+        _fail_request(IssueCode.INVALID_SAMPLING, str(error), request_id)
+    return prompt, scores, sampling, end, start, steering_bytes, proj_scale, add_scale
 
 
 def _mask_payload(values):
@@ -1105,13 +1129,16 @@ def _frame(frame_type: FrameType, payload_bytes: int) -> bytearray:
 def _request_frame(request: RequestFrame) -> bytearray:
     """The whole request frame, header included, in one buffer that each part
     is copied into once: a prompt runs to a million tokens."""
-    prompt, scores, sampling, end, start = _validated_request(request)
+    prompt, scores, sampling, end, start, steering_bytes, proj_scale, add_scale = (
+        _validated_request(request)
+    )
     prompt_offset = FRAME_HEADER_BYTES + _REQUEST.size
     spans_offset = prompt_offset + 4 * len(prompt)
     scores_offset = spans_offset + _IMAGE_SPAN.size * len(request.image_spans)
     end_offset = scores_offset + 4 * len(scores)
     start_offset = end_offset + 4 * len(end)
-    payload_bytes = start_offset + 4 * len(start) - FRAME_HEADER_BYTES
+    steering_offset = start_offset + 4 * len(start)
+    payload_bytes = steering_offset + len(steering_bytes) - FRAME_HEADER_BYTES
     if issue := _payload_length_issue(FrameType.REQUEST, payload_bytes):
         _fail_request(issue.code, issue.message, request.request_id)
     frame = _frame(FrameType.REQUEST, payload_bytes)
@@ -1144,6 +1171,9 @@ def _request_frame(request: RequestFrame) -> bytearray:
         ),
         request.head_tokens,
         len(start),
+        len(steering_bytes),
+        proj_scale,
+        add_scale,
     )
     for index, span in enumerate(request.image_spans):
         _IMAGE_SPAN.pack_into(
@@ -1163,7 +1193,9 @@ def _request_frame(request: RequestFrame) -> bytearray:
         view[prompt_offset:spans_offset] = memoryview(prompt).cast("B")
         view[scores_offset:end_offset] = memoryview(scores).cast("B")
         view[end_offset:start_offset] = memoryview(end).cast("B")
-        view[start_offset:] = memoryview(start).cast("B")
+        view[start_offset:steering_offset] = memoryview(start).cast("B")
+        if steering_bytes:
+            view[steering_offset:] = steering_bytes
     return frame
 
 

@@ -29,6 +29,7 @@ CHAT_GENERATION_FIELDS = (
     "seed",
     "priority",
     "cache_salt",
+    "steering",
 )
 
 
@@ -121,3 +122,32 @@ def cache_salt(body):
         salt.encode("utf-8", "surrogatepass"), digest_size=16, person=b"splash-salt"
     ).digest()
     return int.from_bytes(digest, "little")
+
+
+def steering(body, preset=("", 0.0, 0.0)):
+    """Optional runtime activation steering `(vector_name, proj_scale, add_scale)`.
+
+    An explicit ``steering`` object overrides `preset` (e.g. from a
+    ``--steering-alias`` model name).
+    """
+    spec = body.get("steering")
+    if spec is None:
+        return preset
+    if not isinstance(spec, dict):
+        raise APIError(400, "steering must be an object")
+    vector = spec.get("vector", "")
+    if not isinstance(vector, str):
+        raise APIError(400, "steering.vector must be a string")
+    if len(vector.encode("utf-8")) > 256:
+        raise APIError(400, "steering.vector exceeds 256 bytes")
+    proj_scale = spec.get("proj_scale", 0.0)
+    add_scale = spec.get("add_scale", 0.0)
+    if not is_finite_number(proj_scale) or not is_finite_number(add_scale):
+        raise APIError(400, "steering scales must be finite numbers")
+    proj_scale = float(proj_scale)
+    add_scale = float(add_scale)
+    if (proj_scale != 0.0 or add_scale != 0.0) and not vector:
+        raise APIError(
+            400, "steering.vector is required when steering scales are non-zero"
+        )
+    return vector, proj_scale, add_scale

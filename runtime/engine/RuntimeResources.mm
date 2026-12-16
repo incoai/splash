@@ -989,6 +989,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     if (!planned.plan)
       throw planRefusal(planned, config.maximumMemoryBytes, hardBudgetBytes, streamable, config.model, lanes);
     loadOptions = storesOf(*planned.plan);
+    loadOptions.steeringVecPaths = config.steeringVecPaths;
     cachedStatesBytes = planned.plan->cachedStatesBytes;
     // Fail before loading the model when the machine has no headroom at
     // all; the guard installed above keeps checking as residency grows.

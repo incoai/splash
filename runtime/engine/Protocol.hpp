@@ -18,7 +18,7 @@
 // pins the bytes both sides agree on.
 namespace splash::protocol {
 
-inline constexpr uint16_t kProtocolVersion = 20;
+inline constexpr uint16_t kProtocolVersion = 21;
 // A frame is its header, the magic "SPLH", the u16 protocol version, the
 // u16 FrameType and the u64 payload length, then the payload.
 inline constexpr size_t kFrameHeaderBytes = 16;
@@ -144,13 +144,17 @@ validateLimits(const ProtocolLimits &limits);
 //      without a budget
 //  114 u32 headTokens
 //  118 u32 thinking start token count, zero without a self-opening budget
+//  122 u32 steering vector name byte count, zero without steering
+//  126 f32 steeringProjScale
+//  130 f32 steeringAddScale
 // then the prompt tokens, the 40-byte image spans (u32 offset, tokens, grid
 // height and width in patches, content height and width in pixels, u64 digest
-// low and high halves), the score tokens, the thinking end tokens and the
-// thinking start tokens. A request carries no pixels: the engine asks for the
-// pixels of the images its start encodes (PixelsRequestEvent), which the
-// client sends one image a frame (ImagePixelsFrame).
-inline constexpr uint64_t kRequestFixedBytes = 122;
+// low and high halves), the score tokens, the thinking end tokens, the
+// thinking start tokens and the steering vector name bytes. A request carries
+// no pixels: the engine asks for the pixels of the images its start encodes
+// (PixelsRequestEvent), which the client sends one image a frame
+// (ImagePixelsFrame).
+inline constexpr uint64_t kRequestFixedBytes = 134;
 inline constexpr uint32_t kNoThinkingBudget = 0xFFFFFFFFU;
 // A thinking budget's end holds 1 to kMaximumThinkingEndTokens tokens, and
 // its start, where the model opens its thinking itself, at most
@@ -200,6 +204,10 @@ struct RequestFrame {
   // generation prompt opened it or the model opens it itself; a score
   // request never does.
   std::optional<ThinkingBudget> thinkingBudget;
+  // Optional runtime activation steering vector name and scales.
+  std::string steeringVectorName;
+  float steeringProjScale = 0.0F;
+  float steeringAddScale = 0.0F;
 
   bool operator==(const RequestFrame &) const = default;
 };

@@ -78,7 +78,10 @@ constexpr size_t cacheSalt = flags + 4;
 constexpr size_t thinkingBudget = cacheSalt + 16;
 constexpr size_t headTokens = thinkingBudget + 12;
 constexpr size_t thinkingStart = headTokens + 4;
-static_assert(thinkingStart + 4 == kRequestFixedBytes);
+constexpr size_t steeringNameBytes = thinkingStart + 4;
+constexpr size_t steeringProjScale = steeringNameBytes + 4;
+constexpr size_t steeringAddScale = steeringProjScale + 4;
+static_assert(steeringAddScale + 4 == kRequestFixedBytes);
 } // namespace request_offset
 
 uint32_t loadU32(const std::vector<uint8_t> &bytes, size_t offset) {
