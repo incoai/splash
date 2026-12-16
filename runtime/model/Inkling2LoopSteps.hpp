@@ -84,6 +84,11 @@ public:
   [[nodiscard]] static QwenTargetScratchBytes scratchBytes(const QwenTargetGeometry &geometry,
                                                            const Inkling2LoopShape &shape, uint32_t prefillChunks);
   [[nodiscard]] QwenTargetScratchBytes allocatedBytes() const noexcept;
+  // Its whole buffers, and what a step finds in them before any writes
+  // there: at construction, and again once their memory came back
+  // (QwenTarget::scratchBuffers, writeScratchConstants).
+  [[nodiscard]] std::vector<metal::MetalBuffer> buffers() const;
+  void writeConstants() const;
 
   // Chunk `index`'s scratch of a prefill command.
   [[nodiscard]] Inkling2LoopScratch prefillScratch(uint32_t index) const;
