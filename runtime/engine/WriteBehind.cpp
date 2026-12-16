@@ -101,6 +101,13 @@ bool WriteBehind::run(double now, uint64_t demandBytes, bool claimWaiting) {
         if (point.base && depth <= cache_.chainLength(point.base) && point.chain[depth - 1] == block)
           point.base = 0;
   bool settled = false;
+  // demanded()'s answer for this run's demand, memoized across the points
+  // it gates: a Durable settle lands a copy, which changes both what the
+  // copies ahead let go and what a peek counts, so it alone retires the
+  // memo. An Unneeded or Refused settle started no write and landed
+  // nothing -- the copies it judged by were counted already -- and a
+  // Started/Busy persist ends the loop without asking again.
+  std::optional<bool> demandedMemo;
   for (auto point = waiting_.begin(); point != waiting_.end();) {
     // Measured again: its base may have gone, or a point before it started.
     if (cache_.persistent() && !point->head)
@@ -109,14 +116,21 @@ bool WriteBehind::run(double now, uint64_t demandBytes, bool claimWaiting) {
       ++point;
       continue;
     }
-    if (!cache_.persistent() && !demanded(demandBytes)) {
-      stopped_ = Stop::Covered;
-      break;
+    if (!cache_.persistent()) {
+      if (!demandedMemo)
+        demandedMemo = demanded(demandBytes);
+      if (!*demandedMemo) {
+        stopped_ = Stop::Covered;
+        break;
+      }
     }
-    if (!settle(point->block, cache_.persist(point->block))) {
+    const PersistStatus status = cache_.persist(point->block);
+    if (!settle(point->block, status)) {
       stopped_ = Stop::Stalled;
       break;
     }
+    if (status == PersistStatus::Durable)
+      demandedMemo.reset();
     point = waiting_.erase(point);
     settled = true;
   }
