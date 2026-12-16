@@ -885,6 +885,7 @@ def request(
     generation_prompt_tokens=0,
     image_spans=(),
     pixel_provider=None,
+    flags=wire.RequestFlag(0),
 ):
     """A request whose deadline is `deadline` seconds from now."""
     frame = native_peer.request_frame(
@@ -898,9 +899,10 @@ def request(
         seed=seed,
         constraint=constraint,
         score_tokens=score_tokens,
-        flags=wire.RequestFlag.RETURN_PROGRESS
-        if return_progress
-        else wire.RequestFlag(0),
+        flags=(
+            wire.RequestFlag.RETURN_PROGRESS if return_progress else wire.RequestFlag(0)
+        )
+        | flags,
         generation_prompt_tokens=generation_prompt_tokens,
         image_spans=image_spans,
     )

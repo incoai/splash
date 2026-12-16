@@ -1265,9 +1265,12 @@ class NativeBackend:
         )
         budget = self._thinking_budget(job)
         flags = job.flags
-        # READ_PROMPT is the server's to interpret: the engine's read stays
-        # the plain zero-budget request without score tokens it already is.
-        flags &= ~int(wire.RequestFlag.READ_PROMPT)
+        # A read says so: validation runs wherever a frame is serialized,
+        # these frames to the engine included. A job that generates nothing
+        # and resolves no labels is a read; HTTP jobs carry no client frame
+        # to inherit the mark from, so the mark comes from the job itself.
+        if not job.max_new_tokens and not job.score_tokens:
+            flags |= int(wire.RequestFlag.READ_PROMPT)
         # The budget counts every block a model whose reasoning returns after
         # text opens.
         if budget is not None and job.chat_format.reasoning_returns:

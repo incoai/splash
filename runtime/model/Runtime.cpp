@@ -1783,6 +1783,14 @@ struct Runtime::Impl {
   // run again, or another pass of it, adds nothing. A request no decode
   // cycle reads it of, one that scores or whose prompt selects its one
   // token, indexes no prompt: 84-89 bytes a token, 23 MB at 262K tokens.
+  // A request that reads its prompt only: a score request, or a read
+  // (RequestReadPrompt). It selects no token, and its prefill runs
+  // split-free, so a score that resumes from a read's prefix keeps the
+  // bits it computes cold.
+  static bool promptOnly(const Request &entry) {
+    return !entry.scoreTokens.empty() || (entry.flags & RequestReadPrompt) != 0;
+  }
+
   static void followPrompt(Request &entry, uint64_t end) {
     if (!entry.scoreTokens.empty() || entry.maxNewTokens < 2)
       return;
@@ -1827,8 +1835,8 @@ struct Runtime::Impl {
   }
 
   // A lane of an initial selection, whose final prompt row is at its lane's
-  // row of Hidden0: one that selects its first token, or one that produces no
-  // output, which selects none (a score lane reads its logits, a read nothing).
+  // row of Hidden0: one that selects its first token, or a score lane, which
+  // needs only the logits.
   struct InitialSelection final {
     Request *entry = nullptr;
     uint32_t lane = 0;
@@ -1876,7 +1884,7 @@ struct Runtime::Impl {
                                uint32_t width) {
     // A score request's row runs the head split-free (QwenTarget::addHeadBatch).
     const bool splitFree = std::ranges::any_of(lanes, [](const InitialSelection &lane) {
-      return lane.entry && !lane.entry->scoreTokens.empty();
+      return lane.entry && promptOnly(*lane.entry);
     });
     targetModel->addHeadBatch(graph, decodeArena->lanesRows(TargetTensor::Hidden0, decodeArena->lanes()),
                              decodeArena->all(DecodeTensor::FinalHidden),
@@ -2470,9 +2478,8 @@ struct Runtime::Impl {
   // A constrained lane's completion captures that row into finalTargetHidden
   // (captureFinalHidden), which holds it until the first mask. The others
   // share one head: a score lane reads raw logits at the final prompt
-  // position, a policy lane selects its first token, and a lane that
-  // produces no output and carries no score tokens selects nothing; their
-  // selection is returned.
+  // position, and a policy lane selects its first token; their selection is
+  // returned.
   std::optional<InitialSelection> finishPrompt(CommandGraph &graph, Request &entry, const ModelBatchItem &item,
                                                const MetalBuffer &lastRow, uint32_t lane) {
     if (entry.replayingGeneration || item.logicalPosition + item.tokenCount != entry.promptTokens)
@@ -2482,9 +2489,7 @@ struct Runtime::Impl {
                       decodeArena->rows(TargetTensor::Hidden0, {lane, 1}), {0, hidden, 0}, 1,
                       hidden);
     if (entry.constraint != ConstraintMode::None) return std::nullopt;
-    // A request that produces no output reads its prompt only: no sampling
-    // upload and no selection, with or without its score tokens' readout.
-    const bool readsOnly = entry.maxNewTokens == 0;
+    const bool readsOnly = promptOnly(entry);
     if (!readsOnly && samplingEnabled(entry)) uploadInitialUniform(entry, lane);
     return InitialSelection{&entry, lane, !readsOnly};
   }
@@ -2579,7 +2584,7 @@ struct Runtime::Impl {
       // prompt is chunked (QwenTargetPrefillBuffers::splitFree).
       model.buffers.splitFree = std::any_of(chunk.sequences.begin(), chunk.sequences.end(),
                                             [](const PrefillSequence &sequence) {
-                                              return !sequence.entry->scoreTokens.empty();
+                                              return Impl::promptOnly(*sequence.entry);
                                             });
       if (begins) {
         addRopeTables(graph, p(PrefillTensor::TargetPositions), chunk.rows, p(PrefillTensor::DraftPositions),
@@ -4273,11 +4278,10 @@ Runtime::prefillAsync(const BatchPlan &plan,
                            .failure = "target prefill row is not finite"});
         continue;
       }
-      // The anchor this chunk selects when it completes a prompt: only a
-      // request that produces output selects one.
+      // The anchor this chunk selects when it completes a generation prompt.
       std::optional<uint32_t> selected;
       if (nextLength == entry.promptTokens && !entry.replayingGeneration &&
-          entry.maxNewTokens > 0 && entry.constraint == ConstraintMode::None) {
+          !Impl::promptOnly(entry) && entry.constraint == ConstraintMode::None) {
         selected = impl->initialToken(lane);
         if (std::string failure = impl->invalidSelection({&*selected, 1}, lane, 1);
             !failure.empty()) {
@@ -4314,11 +4318,9 @@ Runtime::prefillAsync(const BatchPlan &plan,
                              DecodeStage::Regular, 0, 0};
       if (entry.promptComplete && !entry.replayingGeneration) {
         entry.pendingToken.reset();
-        // A request that produces no output ends at the prompt's end. Its
-        // score tokens, when it has them, read the raw fp32 logits at the final
-        // prompt position (the lane's row) in requested order; a read has none,
-        // so it reads nothing out.
-        if (entry.maxNewTokens == 0) {
+        if (!entry.scoreTokens.empty()) {
+          // Score-only: read the raw fp32 logits at the final prompt position
+          // (the lane's row) in requested order.
           const float *row =
               contents<float>(impl->decodeArena->rows(DecodeTensor::Logits, {lane, 1}), "score logits");
           result.score.optionLogits.reserve(entry.scoreTokens.size());

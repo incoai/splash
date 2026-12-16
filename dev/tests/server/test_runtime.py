@@ -909,7 +909,13 @@ class RuntimeTests(unittest.TestCase):
                     process_factory=factory, eager_start=True
                 )
                 process = factory.processes[0]
-                call = runtime.submit(request(10, logical_max_output_tokens=0))
+                call = runtime.submit(
+                    request(
+                        10,
+                        logical_max_output_tokens=0,
+                        flags=wire.RequestFlag.READ_PROMPT,
+                    )
+                )
                 frame = process.stdin.wait_for(wire.RequestFrame)[0]
                 self.assertEqual(frame.score_tokens, ())
                 self.assertEqual(frame.logical_max_output_tokens, 0)

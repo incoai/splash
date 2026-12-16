@@ -553,13 +553,14 @@ void testScoreRequestAndDoneLogits() {
   expectEventIssue(test, lengthScored, IssueCode::InvalidCount);
 }
 
-// A request that asks for no output tokens only reads its prompt: valid
-// with or without score tokens, which add its readout at the prompt's end.
-// One score token stays invalid: a score needs at least two options.
+// A request that asks for no output tokens scores (two or more score
+// tokens) or reads its prompt (RequestReadPrompt, no score tokens). One
+// score token stays invalid: a score needs at least two options.
 void testZeroOutputRequestReadsItsPrompt() {
   constexpr std::string_view test = "zero-output read request";
   RequestFrame read = exampleScoreRequest();
   read.scoreTokens.clear();
+  read.flags = splash::RequestReadPrompt;
   CHECK(test, roundTrip(read) == read);
 
   RequestFrame oneOption = exampleScoreRequest();
@@ -1055,7 +1056,23 @@ void testRequestFlags() {
   RequestFrame returns = request;
   returns.flags = RequestThinkingReturns;
   CHECK(test, roundTrip(returns) == returns);
-  for (const uint32_t flags : {1U << 4, 1U << 31, 0xffffffffU}) {
+  // A read says so (RequestReadPrompt): a score request's frame without its
+  // score tokens and with the bit; with score tokens or an output budget it
+  // fails, and without the bit it is a request that generates nothing.
+  RequestFrame read = exampleScoreRequest();
+  read.scoreTokens.clear();
+  read.flags = splash::RequestReadPrompt;
+  CHECK(test, roundTrip(read) == read);
+  RequestFrame readScoring = exampleScoreRequest();
+  readScoring.flags = splash::RequestReadPrompt;
+  expectRequestIssue(test, readScoring, IssueCode::InvalidCount);
+  RequestFrame readGenerating = read;
+  readGenerating.logicalMaxOutputTokens = 8;
+  expectRequestIssue(test, readGenerating, IssueCode::InvalidCount);
+  RequestFrame unmarked = read;
+  unmarked.flags = 0;
+  expectRequestIssue(test, unmarked, IssueCode::LimitExceeded);
+  for (const uint32_t flags : {1U << 5, 1U << 31, 0xffffffffU}) {
     RequestFrame undefined = request;
     undefined.flags = flags;
     expectRequestIssue(test, undefined, IssueCode::InvalidEnumValue);

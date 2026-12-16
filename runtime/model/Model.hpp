@@ -72,10 +72,15 @@ enum RequestFlag : uint32_t {
   // every block it opens (ThinkingBudget::start). Only a request whose
   // thinking budget has a start can carry it.
   RequestThinkingReturns = 1U << 3,
+  // Read the prompt into the cache and produce nothing: no output tokens and
+  // no score tokens (the server's RequestFlag.READ_PROMPT, a read-ahead). A
+  // request without output tokens is a score request or carries this bit, so
+  // a score request that lost its score tokens fails rather than reads.
+  RequestReadPrompt = 1U << 4,
 };
 
 inline constexpr uint32_t kRequestFlagBits =
-    RequestIgnoreEndOfSequence | RequestStrictThinking | RequestThinkingReturns;
+    RequestIgnoreEndOfSequence | RequestStrictThinking | RequestThinkingReturns | RequestReadPrompt;
 
 // A request's token selection, its fields in the native request frame's
 // order. The defaults are greedy selection with nothing changing the logits.
