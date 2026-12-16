@@ -351,11 +351,10 @@ void hyperTableTest(MetalBackend &backend) {
 // HYPER_CONNECTION_NORM_STREAM_ROWS rows on a threadgroup per stream of one or
 // two rows and the rest on the loaded kernel, a threadgroup per row. At
 // decode's row counts the streams kernels write the loaded kernel's normalized
-// rows within their last bit (Metal's fast math may order a value's product
-// apart in the two) and its injection weights within rounding, as their
-// threadgroups add the dots' parts in stream order; their groups of one and
-// two rows write the same bits, a mix that injects nothing the same
-// normalized rows, and they leave their counters at zero. Past those rows
+// rows and injection weights bit for bit, both adding in one order (a
+// stream's parts over the threadgroup, then the streams' in stream order);
+// their groups of one and two rows write the same bits, a mix that injects
+// nothing the same normalized rows, and they leave their counters at zero. Past those rows
 // addNorm runs the loaded kernel. Shader validation's instrumentation
 // compiles the kernels apart, which can move a bf16 value by its last bit;
 // under it (`exact` false) the bits compared agree within that, and
@@ -399,9 +398,8 @@ void hyperNormKernelsTest(MetalBackend &backend, bool exact, uint32_t hidden) {
     ops::HyperConnection::addNorm(graph, xs, nw, MetalBuffer{}, normalized[3], MetalBuffer{}, shape, rows);
     run(backend, graph);
     // Past the streams kernels' rows, addNorm's kernel is the loaded one.
-    const bool streamed = rows <= HYPER_CONNECTION_NORM_STREAM_ROWS;
-    const bool loaded = sameValues(exact && !streamed, normalized[0], normalized[1], rowBytes) &&
-                        sameValues(exact && !streamed, weights[0], weights[1], weightBytes, true);
+    const bool loaded = sameValues(exact, normalized[0], normalized[1], rowBytes) &&
+                        sameValues(exact, weights[0], weights[1], weightBytes, true);
     okLoaded &= loaded;
     if (!loaded) std::cout << "  the streams kernel differs from the loaded one at " << rows << " rows\n";
     const bool groups = sameValues(exact, normalized[1], normalized[2], rowBytes) &&
@@ -414,7 +412,7 @@ void hyperNormKernelsTest(MetalBackend &backend, bool exact, uint32_t hidden) {
   }
   const std::string how = exact ? "bit for bit" : "close to (instrumented)";
   const std::string at = " at hidden " + std::to_string(hidden);
-  check(okLoaded, "hyper norm: the streams kernels' rows and weights close to the loaded kernel's" + at);
+  check(okLoaded, "hyper norm: the streams kernels' rows and weights " + how + " the loaded kernel's" + at);
   check(okGroups, "hyper norm: groups of one and two rows' rows and weights " + how + " each other's" + at);
   check(okPlain, "hyper norm without injection: normalized rows " + how + " the injecting mix's" + at);
   check(countersZero(norms), "hyper norm: the streams kernels leave their counters at zero" + at);
@@ -427,9 +425,9 @@ void hyperNormKernelsTest(MetalBackend &backend, bool exact, uint32_t hidden) {
 // the injection weights, bit for bit (`exact`; under shader validation as
 // hyperNormKernelsTest compares), at decode's row counts on the streams
 // kernels, groups of two rows too, and past them on the loaded one; the
-// loaded combining kernel on decode's rows close to them (hyperNormKernelsTest);
-// and for a mix that injects nothing (the last), which leaves the weights
-// before it as they were.
+// loaded combining kernel on decode's rows bit for bit too, as it adds in the
+// streams kernels' order (hyperNormKernelsTest); and for a mix that injects
+// nothing (the last), which leaves the weights before it as they were.
 void hyperCombineNormTest(MetalBackend &backend, bool exact, uint32_t hidden) {
   std::mt19937 rng(17);
   const uint32_t streams = kStreams, rank = kRank, width = hidden * streams;
@@ -492,7 +490,7 @@ void hyperCombineNormTest(MetalBackend &backend, bool exact, uint32_t hidden) {
           std::cout << "  the combining norm" << (copy == 2 ? " in groups of two rows" : "") << " differs at " << rows
                     << " rows" << (injects ? "" : " without injection") << '\n';
       }
-      const bool loaded = same(3, exact && rows > HYPER_CONNECTION_NORM_STREAM_ROWS);
+      const bool loaded = same(3, exact);
       okLoaded &= loaded;
       if (!loaded)
         std::cout << "  the loaded combining kernel differs at " << rows << " rows"
@@ -501,7 +499,8 @@ void hyperCombineNormTest(MetalBackend &backend, bool exact, uint32_t hidden) {
   check(ok, std::string("hyper norm combining the block output: streams, rows and weights ") +
                 (exact ? "bit for bit" : "close to (instrumented)") + " the combine and norm apart at hidden " +
                 std::to_string(hidden));
-  check(okLoaded, "hyper norm combining the block output: the loaded kernel close to the streams kernels at hidden " +
+  check(okLoaded, std::string("hyper norm combining the block output: the loaded kernel ") +
+                      (exact ? "bit for bit" : "close to (instrumented)") + " the streams kernels at hidden " +
                       std::to_string(hidden));
   check(countersZero(norms), "hyper norm combining the block output: counters at zero at hidden " +
                                  std::to_string(hidden));

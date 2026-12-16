@@ -52,12 +52,17 @@ inline float hyper_combined(float x, float branch, float weight) { return x + br
 
 // A mix of more than HYPER_CONNECTION_NORM_STREAM_ROWS rows (prefill's), one
 // that injects nothing as well: a threadgroup of kRowThreads threads per row;
-// each thread holds its values of every stream.
+// each thread holds its values of every stream. It adds in the streams
+// kernels' order (hyper_norm_stream_rows): a stream's sums and each stream's
+// part of the injection dots over the threadgroup in simdgroup order, then
+// the parts in stream order, with their float operations in source order, so
+// a row's normalized values and weights are the same bits at any rows.
 template <uint kNormHidden, bool kCombines>
 inline void hyper_norm_loaded_row(device float *streams, device const float *norm, device const float *inject,
                                   device bfloat *normalized, device float *weights, device const bfloat *branch,
                                   constant HyperConnectionParams &p, uint row, uint tid, uint lane, uint sg,
                                   threadgroup float *scratch) {
+#pragma clang fp reassociate(off) contract(off)
   constexpr uint kNormValues = kNormHidden / kRowThreads; // per thread and stream
   static_assert(kNormHidden % kRowThreads == 0, "a thread's values per stream are whole");
   if (row >= p.rows) return;
@@ -76,13 +81,23 @@ inline void hyper_norm_loaded_row(device float *streams, device const float *nor
         x[s * kNormHidden + tid + i * kRowThreads] = xs[s][i];
       }
   }
-  float sums[kStreams] = {0.0f, 0.0f, 0.0f, 0.0f};
-  for (uint s = 0; s < kStreams; ++s)
-    for (uint i = 0; i < kNormValues; ++i) sums[s] += xs[s][i] * xs[s][i];
-  reduce_streams(sums, kStreams, scratch, lane, sg);
+  for (uint s = 0; s < kStreams; ++s) {
+    float sum = 0.0f;
+    for (uint i = 0; i < kNormValues; ++i) sum += xs[s][i] * xs[s][i];
+    sum = simd_sum(sum);
+    if (lane == 0) scratch[sg * kStreams + s] = sum;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
   float scale[kStreams];
-  for (uint s = 0; s < kStreams; ++s) scale[s] = rsqrt(sums[s] / kNormHidden + kRmsEpsilon);
-  float dots[kStreams] = {0.0f, 0.0f, 0.0f, 0.0f};
+  for (uint s = 0; s < kStreams; ++s) {
+    float total = 0.0f;
+    for (uint g = 0; g < kSimdgroups; ++g) total += scratch[g * kStreams + s];
+    scale[s] = rsqrt(total / kNormHidden + kRmsEpsilon);
+  }
+  // Each stream's part of each dot, as a streams kernel's threadgroup holds it.
+  float dots[kStreams][kStreams];
+  for (uint s = 0; s < kStreams; ++s)
+    for (uint j = 0; j < kStreams; ++j) dots[s][j] = 0.0f;
   device bfloat *out = normalized + ulong(row) * width;
   for (uint s = 0; s < kStreams; ++s) {
     float ns[kNormValues];
@@ -92,12 +107,26 @@ inline void hyper_norm_loaded_row(device float *streams, device const float *nor
       const float v = xs[s][i] * scale[s] * ns[i];
       out[c] = bfloat(v);
       if (p.inject)
-        for (uint j = 0; j < kStreams; ++j) dots[j] += inject[ulong(j) * width + c] * v;
+        for (uint j = 0; j < kStreams; ++j) dots[s][j] += inject[ulong(j) * width + c] * v;
     }
   }
   if (!p.inject) return;
-  reduce_streams(dots, kStreams, scratch, lane, sg);
-  if (tid < kStreams) weights[row * kStreams + tid] = 2.0f * splash_sigmoid(dots[tid] / kStreams);
+  // Every thread has read the sums: the dots' parts reuse their scratch.
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint s = 0; s < kStreams; ++s)
+    for (uint j = 0; j < kStreams; ++j) {
+      const float d = simd_sum(dots[s][j]);
+      if (lane == 0) scratch[(sg * kStreams + s) * kStreams + j] = d;
+    }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid >= kStreams) return;
+  float dot = 0.0f;
+  for (uint s = 0; s < kStreams; ++s) {
+    float part = 0.0f;
+    for (uint g = 0; g < kSimdgroups; ++g) part += scratch[(g * kStreams + s) * kStreams + tid];
+    dot += part;
+  }
+  weights[row * kStreams + tid] = 2.0f * splash_sigmoid(dot / kStreams);
 }
 
 // Decode's rows (at most HYPER_CONNECTION_NORM_STREAM_ROWS): a threadgroup of
@@ -112,8 +141,8 @@ inline void hyper_norm_loaded_row(device float *streams, device const float *nor
 // (kernels/common/split_reduce.h, zero before and after); the group's last to
 // arrive adds the streams' parts in stream order into the weights, after every
 // threadgroup of the group read the weights before the mix. The loaded kernel
-// adds each thread's values of every stream before the threadgroup's sum, so
-// the weights differ from its by rounding. Both groups keep the source order of
+// adds in the same order, so its rows and weights are these bits. Both groups
+// and the loaded kernel keep the source order of
 // a row's float operations, and their rounding, which Metal's default fast math
 // lets the compiler change (reassociating sums, fusing a product into a sum), so
 // a row's values are the same bits in groups of one and two.
@@ -225,7 +254,7 @@ inline void hyper_norm_stream_rows(device float *streams, device const float *no
       HYPER_NORM_ARGUMENTS, constant HyperConnectionParams &p [[buffer(6)]],                                      \
       uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],                        \
       uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {                      \
-    threadgroup float scratch[kSimdgroups * kStreams];                                                            \
+    threadgroup float scratch[kSimdgroups * kStreams * kStreams];                                                 \
     hyper_norm_loaded_row<hidden, combines>(streams, norm, inject, normalized, weights, branch, p, row, tid,      \
                                             lane, sg, scratch);                                                   \
   }                                                                                                               \
