@@ -61,6 +61,24 @@ class LogitCompareTest(unittest.TestCase):
             summary = logit_compare.compare(reference, candidate)
             self.assertEqual(summary["kl_mean"], np.inf)
             self.assertEqual(summary["kl_p99"], np.inf)
+            output = root / "summary.json"
+            with contextlib.redirect_stdout(io.StringIO()):
+                status = logit_compare.main(
+                    [
+                        str(reference),
+                        str(candidate),
+                        "--max-mean-kl",
+                        "1",
+                        "--json",
+                        str(output),
+                    ]
+                )
+            self.assertEqual(status, 1)
+            report = json.loads(output.read_text())
+            self.assertIsNone(report["kl_mean"])
+            self.assertIsNone(report["kl_p99"])
+            self.assertEqual(report["records"], 2)
+            self.assertEqual(report["failures"], ["mean KL inf > 1"])
 
     def test_records_match_by_prefix_in_any_order(self):
         # The candidate holds the same prefixes reversed, the second with its
