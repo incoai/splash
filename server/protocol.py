@@ -16,7 +16,7 @@ from dataclasses import dataclass, fields
 from enum import IntEnum, IntFlag
 from typing import TypeAlias
 
-PROTOCOL_VERSION = 20
+PROTOCOL_VERSION = 21
 # A frame is its header, the magic, the protocol version, the frame type and
 # the payload length, then the payload.
 FRAME_HEADER_BYTES = 16
@@ -43,6 +43,7 @@ MAX_FRAME_PAYLOAD_BYTES = 256 * 1024 * 1024
 MAX_STATUS_JSON_BYTES = 32 * 1024 * 1024
 MAX_ERROR_STRING_BYTES = 1024 * 1024
 MAX_PROMPT_TOKENS = 1 << 20
+MAX_LOOKUP_WORDS = 8192
 MAX_LOGICAL_OUTPUT_TOKENS = 1 << 20
 MAX_TOKEN_BATCH = 4096
 MAX_SIMULATION_TOKENS = 32
@@ -61,7 +62,7 @@ _MAGIC = b"SPLH"
 _HEADER = struct.Struct("<4sHHQ")
 # Replay can update the integer deadlines without decoding sampling floats.
 _REQUEST_HEAD = struct.Struct("<QBBQQ")
-_REQUEST = struct.Struct(_REQUEST_HEAD.format + "IIIffIffffQIIIQQIIIII")
+_REQUEST = struct.Struct(_REQUEST_HEAD.format + "IIIffIffffQIIIQQIIIIII")
 _IMAGE_SPAN = struct.Struct("<IIIIIIQQ")
 # Cancel and Stop: one request id.
 _REQUEST_END = struct.Struct("<Q")
@@ -99,7 +100,7 @@ assert (
     and sys.byteorder == "little"
 )
 assert _HEADER.size == FRAME_HEADER_BYTES
-assert _REQUEST.size == 122
+assert _REQUEST.size == 126
 assert _IMAGE_SPAN.size == 40
 assert _READY.size == 21
 assert _START.size == 27
@@ -361,6 +362,8 @@ class RequestFrame:
     # Where the prompt's head (its system prompt and tools) ends; zero
     # without one. It must leave at least one prompt token.
     head_tokens: int = 0
+    # Alternative prompt spellings, separated by UINT32_MAX.
+    lookup_tokens: tuple[int, ...] = ()
 
 
 @dataclass(slots=True, frozen=True)
@@ -925,9 +928,8 @@ def _image_spans_check(request: RequestFrame, prompt_tokens: int) -> None:
 
 def _validated_request(
     request: RequestFrame,
-) -> tuple[array.array, array.array, tuple, array.array]:
-    """The request's prompt and score words as uint32 arrays, its float32
-    sampling block and its thinking end words, each checked once; raises a
+) -> tuple[array.array, array.array, tuple, array.array, array.array, array.array]:
+    """Check the request's token arrays and sampling block once. Raise a
     ProtocolError with the first rule the request breaks."""
     try:
         request_id = _u64(request.request_id, "request id")
@@ -959,6 +961,9 @@ def _validated_request(
         output_tokens = _u32(request.logical_max_output_tokens, "logical max output")
         prompt = _words(request.prompt_tokens, "prompt tokens")
         scores = _words(request.score_tokens, "score tokens")
+        if len(request.lookup_tokens) > MAX_LOOKUP_WORDS:
+            raise ValueError("lookup token count exceeds its limit")
+        lookup = _words(request.lookup_tokens, "lookup tokens")
         if scores:
             if output_tokens:
                 _fail_request(
@@ -1082,7 +1087,7 @@ def _validated_request(
         _integer(request.cache_salt, 0, (1 << 128) - 1, "cache salt")
     except ValueError as error:
         _fail_request(IssueCode.INTEGER_OVERFLOW, str(error), request_id)
-    return prompt, scores, sampling, end, start
+    return prompt, scores, sampling, end, start, lookup
 
 
 def _mask_payload(values):
@@ -1105,13 +1110,14 @@ def _frame(frame_type: FrameType, payload_bytes: int) -> bytearray:
 def _request_frame(request: RequestFrame) -> bytearray:
     """The whole request frame, header included, in one buffer that each part
     is copied into once: a prompt runs to a million tokens."""
-    prompt, scores, sampling, end, start = _validated_request(request)
+    prompt, scores, sampling, end, start, lookup = _validated_request(request)
     prompt_offset = FRAME_HEADER_BYTES + _REQUEST.size
     spans_offset = prompt_offset + 4 * len(prompt)
     scores_offset = spans_offset + _IMAGE_SPAN.size * len(request.image_spans)
     end_offset = scores_offset + 4 * len(scores)
     start_offset = end_offset + 4 * len(end)
-    payload_bytes = start_offset + 4 * len(start) - FRAME_HEADER_BYTES
+    lookup_offset = start_offset + 4 * len(start)
+    payload_bytes = lookup_offset + 4 * len(lookup) - FRAME_HEADER_BYTES
     if issue := _payload_length_issue(FrameType.REQUEST, payload_bytes):
         _fail_request(issue.code, issue.message, request.request_id)
     frame = _frame(FrameType.REQUEST, payload_bytes)
@@ -1144,6 +1150,7 @@ def _request_frame(request: RequestFrame) -> bytearray:
         ),
         request.head_tokens,
         len(start),
+        len(lookup),
     )
     for index, span in enumerate(request.image_spans):
         _IMAGE_SPAN.pack_into(
@@ -1163,7 +1170,8 @@ def _request_frame(request: RequestFrame) -> bytearray:
         view[prompt_offset:spans_offset] = memoryview(prompt).cast("B")
         view[scores_offset:end_offset] = memoryview(scores).cast("B")
         view[end_offset:start_offset] = memoryview(end).cast("B")
-        view[start_offset:] = memoryview(start).cast("B")
+        view[start_offset:lookup_offset] = memoryview(start).cast("B")
+        view[lookup_offset:] = memoryview(lookup).cast("B")
     return frame
 
 
@@ -1288,7 +1296,7 @@ _UNFINGERPRINTED = frozenset(
         "seed",
     }
 )
-_TOKEN_FIELDS = frozenset({"prompt_tokens", "score_tokens"})
+_TOKEN_FIELDS = frozenset({"prompt_tokens", "score_tokens", "lookup_tokens"})
 
 
 def request_fingerprint(request: RequestFrame) -> bytes:

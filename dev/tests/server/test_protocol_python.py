@@ -41,6 +41,7 @@ REQUEST_FIELDS = (
     "thinking_also_ends",
     "head_tokens",
     "thinking_start_count",
+    "lookup_count",
 )
 assert len(REQUEST_FIELDS) == len(p._REQUEST.format) - 1
 OFFSET = dict(
@@ -142,6 +143,9 @@ def client_messages():
         "request_score": example_score_request(),
         "request_ignore_eos": example_ignore_eos_request(),
         "request_progress": example_progress_request(),
+        "request_lookup": replace(
+            example_ignore_eos_request(), lookup_tokens=(12, 42, 0xFFFFFFFF, 56, 87)
+        ),
         "cancel": p.CancelFrame(91),
         # Mask row 1 forces two tokens after its path, row 2 one.
         "mask_response": p.MaskResponseFrame(
@@ -662,6 +666,7 @@ class ProtocolPythonTests(unittest.TestCase):
                 request.thinking_budget.also_ends,
                 request.head_tokens,
                 len(request.thinking_budget.start),
+                len(request.lookup_tokens),
             )
             + struct.pack(f"<{len(request.prompt_tokens)}I", *request.prompt_tokens)
             # The span's wire fields, in their order; its patch side is not one.
@@ -688,6 +693,22 @@ class ProtocolPythonTests(unittest.TestCase):
         )
         self.assertEqual(frame, header + payload)
 
+    def test_lookup_trailer_is_bounded_and_separate_from_prompt(self):
+        raw = example_request()
+        request = replace(raw, lookup_tokens=(42, 43, 0xFFFFFFFF, 12))
+        frame = p.serialize_message(request)
+        self.assertEqual(frame[-16:], struct.pack("<4I", *request.lookup_tokens))
+        self.assertEqual(
+            native_peer.decode_client_frame(
+                p.FrameType.REQUEST, frame[p.FRAME_HEADER_BYTES :]
+            ),
+            request,
+        )
+        self.assertNotEqual(p.request_fingerprint(raw), p.request_fingerprint(request))
+        for bad in ((1,) * (p.MAX_LOOKUP_WORDS + 1), (-1,)):
+            with self.assertRaises(p.ProtocolError):
+                p.serialize_message(replace(raw, lookup_tokens=bad))
+
     def test_request_validation_runs_once(self):
         labels = []
         words = p._words
@@ -698,7 +719,9 @@ class ProtocolPythonTests(unittest.TestCase):
 
         with mock.patch.object(p, "_words", counted):
             p.serialize_message(example_score_request())
-        self.assertEqual(sorted(labels), ["prompt tokens", "score tokens"])
+        self.assertEqual(
+            sorted(labels), ["lookup tokens", "prompt tokens", "score tokens"]
+        )
 
     def test_score_request_rejects_generation_combinations(self):
         base = example_score_request()

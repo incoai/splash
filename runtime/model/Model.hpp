@@ -194,6 +194,8 @@ struct ModelRequest final {
   // rotary positions. Every image whose pixels the request omits ends there
   // (Engine::admit).
   uint32_t restoredTokens = 0;
+  // Alternative prompt spellings, separated by UINT32_MAX, for lookup only.
+  std::span<const uint32_t> lookupTokens{};
 };
 
 // One image in the prompt: the run of placeholder tokens it occupies (one per

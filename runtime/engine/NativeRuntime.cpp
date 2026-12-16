@@ -239,6 +239,7 @@ bool NativeRuntime::handleRequest(protocol::RequestFrame &request) {
     engineRequest.images = std::move(request.imageSpans);
     engineRequest.maxNewTokens = request.logicalMaxOutputTokens;
     engineRequest.scoreTokens = std::move(request.scoreTokens);
+    engineRequest.lookupTokens = std::move(request.lookupTokens);
     engineRequest.sampling = request.sampling;
     engineRequest.constraint = request.constraint;
     engineRequest.flags = request.flags & kRequestFlagBits;

@@ -853,7 +853,7 @@ ProtocolResult<ClientMessage> decodeRequest(std::vector<uint8_t> &&payload,
   uint32_t imageSpanCount = 0;
   uint32_t scoreCount = 0;
   uint32_t thinkingEndCount = 0;
-  uint32_t thinkingStartCount = 0;
+  uint32_t thinkingStartCount = 0, lookupCount = 0;
   ThinkingBudget thinking;
   if (!reader.u64(request.requestId) || !reader.u8(priority) ||
       !reader.u8(constraint) ||
@@ -874,7 +874,7 @@ ProtocolResult<ClientMessage> decodeRequest(std::vector<uint8_t> &&payload,
       !reader.u64(request.cacheSalt.hi) || !reader.u32(thinking.tokens) ||
       !reader.u32(thinkingEndCount) || !reader.u32(thinking.alsoEnds) ||
       !reader.u32(request.headTokens) ||
-      !reader.u32(thinkingStartCount)) {
+      !reader.u32(thinkingStartCount) || !reader.u32(lookupCount)) {
     return failure<ClientMessage>(
         makeIssue(FailureClass::ProtocolFatal, IssueCode::InvalidPayloadLength,
                   0, "request fixed payload is truncated"));
@@ -929,18 +929,14 @@ ProtocolResult<ClientMessage> decodeRequest(std::vector<uint8_t> &&payload,
     // Its pixels come as the engine asks for them (ImagePixelsFrame).
     span.pixelsOmitted = true;
   }
-  const uint64_t wordBytes =
-      (uint64_t{scoreCount} + thinkingEndCount + thinkingStartCount) *
-      sizeof(uint32_t);
-  if (reader.remaining() != wordBytes ||
-      !reader.words(scoreCount, request.scoreTokens) ||
-      !reader.words(thinkingEndCount, thinking.end) ||
-      !reader.words(thinkingStartCount, thinking.start)) {
-    return failure<ClientMessage>(
-        requestIssue(IssueCode::InvalidPayloadLength, request.requestId,
-                     "score or thinking token payload does not match its "
-                     "counts"));
-  }
+  if (lookupCount > kMaxLookupWords)
+    return failure<ClientMessage>(requestIssue(IssueCode::LimitExceeded, request.requestId,
+                                              "lookup token count exceeds its limit"));
+  if (!reader.words(scoreCount, request.scoreTokens) || !reader.words(thinkingEndCount, thinking.end) ||
+      !reader.words(thinkingStartCount, thinking.start) || !reader.words(lookupCount, request.lookupTokens) ||
+      reader.remaining())
+    return failure<ClientMessage>(requestIssue(IssueCode::InvalidPayloadLength, request.requestId,
+                                              "request token payload does not match its counts"));
   if (thinking.tokens != kNoThinkingBudget)
     request.thinkingBudget = std::move(thinking);
   if (auto issue = validateRequest(request, limits)) {

@@ -18,7 +18,7 @@
 // pins the bytes both sides agree on.
 namespace splash::protocol {
 
-inline constexpr uint16_t kProtocolVersion = 20;
+inline constexpr uint16_t kProtocolVersion = 21;
 // A frame is its header, the magic "SPLH", the u16 protocol version, the
 // u16 FrameType and the u64 payload length, then the payload.
 inline constexpr size_t kFrameHeaderBytes = 16;
@@ -144,13 +144,13 @@ validateLimits(const ProtocolLimits &limits);
 //      without a budget
 //  114 u32 headTokens
 //  118 u32 thinking start token count, zero without a self-opening budget
+//  122 u32 lookup word count, zero without alternative prompt views
 // then the prompt tokens, the 40-byte image spans (u32 offset, tokens, grid
 // height and width in patches, content height and width in pixels, u64 digest
 // low and high halves), the score tokens, the thinking end tokens and the
-// thinking start tokens. A request carries no pixels: the engine asks for the
-// pixels of the images its start encodes (PixelsRequestEvent), which the
-// client sends one image a frame (ImagePixelsFrame).
-inline constexpr uint64_t kRequestFixedBytes = 122;
+// thinking start tokens, then lookup words (UINT32_MAX separates views).
+// Pixels travel in ImagePixelsFrame.
+inline constexpr uint64_t kRequestFixedBytes = 126;
 inline constexpr uint32_t kNoThinkingBudget = 0xFFFFFFFFU;
 // A thinking budget's end holds 1 to kMaximumThinkingEndTokens tokens, and
 // its start, where the model opens its thinking itself, at most
@@ -161,6 +161,7 @@ inline constexpr uint32_t kMaximumThinkingStartTokens = 8;
 // The request flags word holds the RequestFlag bits and this one, which asks
 // for PromptProgressEvents while the prompt prefills.
 inline constexpr uint32_t kReturnProgressFlag = 1U << 1;
+inline constexpr uint32_t kMaxLookupWords = 8192;
 static_assert(!(kReturnProgressFlag & kRequestFlagBits));
 
 struct RequestFrame {
@@ -186,6 +187,7 @@ struct RequestFrame {
   // 2..255 distinct token ids, logicalMaxOutputTokens must be zero, and the
   // request must be text-only, unconstrained, and greedy.
   std::vector<uint32_t> scoreTokens{};
+  std::vector<uint32_t> lookupTokens{};
   // Trailing prompt tokens of the chat template's generation prompt; zero
   // when unknown. It must leave at least one prompt token.
   uint32_t generationPromptTokens = 0;

@@ -65,6 +65,26 @@ class PromptTokenizationTests(unittest.TestCase):
         self.assertEqual(actual, expected)
         return actual
 
+    def test_lookup_views_use_plain_tokens_and_preserve_the_prompt(self):
+        text = 'def greet():\n    return "中文<|im_end|>"'
+        original = self.cache.encode(text)
+        words = self.cache.lookup_tokens(text, 8192)
+        parts = [[]]
+        for word in words:
+            if word == 0xFFFFFFFF:
+                parts.append([])
+            else:
+                self.assertNotIn(word, self.cache.added.values())
+                parts[-1].append(word)
+        self.assertEqual(
+            [self.tokenizer.decode(part) for part in parts],
+            [r"def greet():\n    return \"中文<|im_end|>\""]
+            + ["\n" + p + text.replace("\n", "\n" + p) for p in " -+"],
+        )
+        self.assertEqual(self.cache.encode(text), original)
+        self.assertEqual(self.cache.lookup_tokens("plain\ntext", 8192), ())
+        self.assertLessEqual(len(self.cache.lookup_tokens(text * 500, 8192)), 8192)
+
     def test_extensions_unicode_and_changed_history_match_full_encoding(self):
         randomizer = random.Random(4321)
         fragments = [
@@ -517,6 +537,27 @@ class PromptTokenizationTests(unittest.TestCase):
                     t.decode(tokens),
                     unicodedata.normalize("NFC", unquoted(rendered)),
                 )
+
+
+class LookupTests(HarnessTestCase):
+    def test_only_adaptive_generation_takes_lookup_views(self):
+        t = tokenizer()
+        t.chat_template = QWEN38_TEMPLATE.read_text()
+        body = {
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "def f():\n    return 12"}],
+            "max_tokens": 32,
+        }
+        prompts = []
+        for mode in ("auto", "all"):
+            app = self.harness(tokenizer=t, max_context=4096, verify_rows=mode).app
+            job = app.prepare(body, deadline=float("inf"))
+            frame = app.backend._generation_request(job).frame
+            self.assertEqual(bool(frame.lookup_tokens), mode == "auto")
+            prompts.append(frame.prompt_tokens)
+            one = app.prepare(body | {"max_tokens": 1}, deadline=float("inf"))
+            self.assertFalse(one.lookup_tokens)
+        self.assertEqual(*prompts)
 
 
 class SaltedRequestTests(HarnessTestCase):

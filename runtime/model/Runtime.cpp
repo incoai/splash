@@ -453,6 +453,8 @@ struct Runtime::Impl {
     // its first cycle's encode spent while every lane waited). A suspension
     // drops it with the lane, and a resume's replay builds it again.
     LookupIndex lookup;
+    std::optional<LookupIndex> shadow;
+    bool usedShadow = false;
     // The lookup chain its current cycle verifies beside its draft's tree:
     // the match's length and the chain's tokens, none without.
     uint32_t lookupLength = 0;
@@ -643,6 +645,7 @@ struct Runtime::Impl {
   // The lookup chains' acceptance, which every unconstrained request's
   // cycles teach under --verify-rows auto, greedy and sampled lanes apart.
   LookupAcceptance lookupAcceptance;
+  LookupAcceptance shadowAcceptance;
   ops::AneFfn *aneFfn;
   // The readers of spilled K/V, when the target's K/V spills.
   KvBlockCache *blockCache;
@@ -1774,6 +1777,14 @@ struct Runtime::Impl {
     entry.tokens.insert(entry.tokens.end(), tokens.begin(), tokens.end() - 1);
     entry.pendingToken = tokens.back();
     entry.lookup.append(tokens);
+  }
+
+  // Only adaptive verification may change its proposal tree. Keep fixed
+  // blocks reproducible, and leave masks and scoring to their own paths.
+  void prepareShadow(Request &entry, const ModelRequest &request) const {
+    if (verifyBudget && !request.lookupTokens.empty() && request.constraint == ConstraintMode::None &&
+        request.scoreTokens.empty() && request.maxNewTokens > 1)
+      entry.shadow.emplace().append(request.lookupTokens);
   }
 
   // While the GPU runs a prompt chunk that ends at `end`, its request's
@@ -3070,10 +3081,12 @@ struct Runtime::Impl {
     const LookupIndex &index = entry.lookup;
     if (index.tokens().size() != entry.tokens.size() + 1 || index.tokens().back() != *entry.pendingToken)
       throw std::logic_error("a lookup index does not hold its request's tokens");
-    const std::span<const uint32_t> chain = index.proposals(std::min(depth, SPLASH_TREE_CHAIN_TOKENS));
+    const auto [chain, length, shadow] =
+        index.propose(std::min(depth, SPLASH_TREE_CHAIN_TOKENS), entry.shadow ? &*entry.shadow : nullptr);
+    entry.usedShadow = shadow;
+    const auto &acceptance = shadow ? shadowAcceptance : lookupAcceptance;
     if (chain.empty())
       return {};
-    const uint32_t length = index.match().length;
     const bool samples = samplingEnabled(entry);
     auto *tokens = contents<uint32_t>(decodeArena->get(lane, DecodeTensor::ChainTokens), "chain tokens");
     auto *rates = contents<float>(decodeArena->get(lane, DecodeTensor::ChainRates), "chain rates");
@@ -3083,8 +3096,8 @@ struct Runtime::Impl {
       tokens[at] = chain[at];
       for (uint32_t agreement = 0; agreement < SPLASH_TREE_AGREEMENTS; ++agreement)
         rates[at * SPLASH_TREE_AGREEMENTS + agreement] =
-            lookupAcceptance.rate(samples, length, at, static_cast<LookupAgreement>(agreement));
-      chance *= lookupAcceptance.rate(samples, length, at, LookupAgreement::Unknown);
+            acceptance.rate(samples, length, at, static_cast<LookupAgreement>(agreement));
+      chance *= acceptance.rate(samples, length, at, LookupAgreement::Unknown);
       proposals.chances.push_back(chance);
     }
     entry.lookupLength = length;
@@ -3553,7 +3566,8 @@ struct Runtime::Impl {
           lookupOutcome(entry.lookupChain, treeTokens, tree, std::min(laneResult.rows.rows, size),
                         {retainedTokens(laneResult), laneResult.retained}, candidates);
       if (!outcome.verified.empty())
-        lookupAcceptance.observe(samplingEnabled(entry), entry.lookupLength, outcome.verified, outcome.accepted);
+        (entry.usedShadow ? shadowAcceptance : lookupAcceptance)
+            .observe(samplingEnabled(entry), entry.lookupLength, outcome.verified, outcome.accepted);
     }
     if (verifyBudget && commits && !forcedStep) {
       std::array<VerifyBudget::Lane, kLaneCount> observed{};
@@ -3971,6 +3985,7 @@ void Runtime::suspend(uint64_t requestId) {
   // 128K-token prompt, which a resume's replay indexes again
   // (Request::lookup).
   entry.lookup = LookupIndex();
+  entry.shadow.reset();
   entry.replayingGeneration |= entry.promptComplete;
   entry.promptComplete = false;
   entry.resident = false;
@@ -4002,6 +4017,7 @@ StateAdmission Runtime::resume(const ModelRequest &request) {
     entry.images = std::move(images);
     entry.restoredTokens = request.restoredTokens;
     impl_->bindPenalties(entry, request.prompt);
+    impl_->prepareShadow(entry, request);
   }
   rollback.committed = admission.granted();
   return admission;
@@ -4040,6 +4056,7 @@ StateAdmission Runtime::beginAt(const ModelRequest &request, uint32_t stateLane)
   entry.images = std::move(images);
   entry.restoredTokens = request.restoredTokens;
   impl_->bindPenalties(entry, request.prompt);
+  impl_->prepareShadow(entry, request);
   auto [_, inserted] = impl_->requests.emplace(request.id, std::move(entry));
   if (!inserted) {
     throw std::logic_error("request insertion lost uniqueness");
