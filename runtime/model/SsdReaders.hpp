@@ -79,9 +79,8 @@ public:
     // Takes the next `chunk_` tasks as [begin, end), false once none is
     // left: one atomic claim per chunk instead of per task, for batches of
     // many small tasks (index restores). A chunk a reader holds runs whole,
-    // so taken() after stop() includes it, and a background batch checked
-    // per chunk runs at most chunk_-1 small tasks past a critical batch's
-    // start.
+    // so taken() after stop() includes it. Each background reader finishes
+    // at most one chunk before yielding to a critical batch.
     bool claimRange(size_t &begin, size_t &end) noexcept;
     // Task `index` ended, `failure` if it failed.
     void end(size_t index, std::exception_ptr failure);
@@ -136,10 +135,11 @@ public:
   // at most `readers` readers at once; `ended`, if any, runs with the batch
   // on the thread that ends its last task once every task ran (never when
   // readers were stopped before taking them all), and stop() and finish()
-  // return once it has. `chunk` tasks are claimed per atomic claim (Batch):
-  // above 1 only where a task costs less than its claim.
+  // return once it has. Up to `chunk` tasks are claimed per atomic claim
+  // (clamped to count); it must be positive. Use above 1 for small tasks:
+  // each reader finishes its claimed chunk before yielding to a run-now batch.
   [[nodiscard]] std::shared_ptr<Batch> start(size_t count, Task task, unsigned readers,
-                                             std::function<void(const Batch &)> ended = {}, size_t chunk = 1);
+                                          std::function<void(const Batch &)> ended = {}, size_t chunk = 1);
   // Readers take no more of the batch's tasks; returns once those they took
   // ended (Batch::taken).
   void stop(Batch &batch);

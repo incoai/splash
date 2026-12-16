@@ -11,6 +11,7 @@
 #include <functional>
 #include <future>
 #include <iostream>
+#include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
@@ -109,9 +110,72 @@ void retriesAFailedTaskOnce() {
             "a batch run now did not keep exactly the failures of its tasks");
   require(batch->tally().retries == 3 && batch->tally().failures == 2,
           "a batch run now that keeps its failures counted other retries or failures");
+  for (std::atomic<int> &count : runs.counts) count = 0;
+  const auto chunked = pool.start(runs.counts.size(), task, 4, {}, 8);
+  pool.finish(*chunked);
+  for (size_t index = 0; index < runs.counts.size(); ++index)
+    require(chunked->ended(index) && chunked->failed(index) == (index == 3 || index == 11) &&
+                runs.counts[index].load() == (index == 3 || index == 7 || index == 11 ? 2 : 1),
+            "a chunked batch lost a task's retry or failure");
+  require(chunked->tally().retries == 3 && chunked->tally().failures == 2,
+          "a chunked batch counted other retries or failures");
 }
 
-void backgroundRunsOnItsReaders() {
+void chunkedBatchesRunEveryTaskOnce() {
+  for (const unsigned readers : {0u, 1u, 8u}) {
+    SsdReaders pool(readers);
+    for (const size_t chunk : {size_t{1}, size_t{8}, std::numeric_limits<size_t>::max() / 2 + 1,
+                               std::numeric_limits<size_t>::max()})
+      for (const size_t count : {0u, 1u, 7u, 8u, 9u, 19u}) {
+        Runs runs(count);
+        std::atomic<int> ended = 0;
+        const auto batch = pool.start(count, [&](size_t index) { ++runs.counts.at(index); },
+                                      std::max(1u, readers), [&](const SsdReaders::Batch &) { ++ended; }, chunk);
+        pool.finish(*batch);
+        require(runs.eachOnce(0, count) && batch->taken() == count,
+                "a chunked batch did not run every task once");
+        require(ended.load() == 1, "a chunked batch did not report its end once");
+      }
+  }
+  SsdReaders pool(1);
+  splash::test::rejects([&] { static_cast<void>(pool.start(1, [](size_t) {}, 0)); },
+                       "without readers", "a background batch without readers was accepted");
+  splash::test::rejects([&] { static_cast<void>(pool.start(1, [](size_t) {}, 1, {}, 0)); },
+                       "claim chunk", "a zero-sized claim was accepted");
+}
+
+// A huge requested chunk must not wrap the counter and make an exhausted
+// background batch run again, starving the next batch on the sole reader.
+void oversizedChunksLeaveTheNextBatchRunnable() {
+  SsdReaders pool(1);
+  Runs runs(3);
+  Gate gate;
+  std::atomic<bool> began = false;
+  const auto batch = pool.start(
+      runs.counts.size(),
+      [&](size_t index) {
+        if (!index) {
+          began = true;
+          gate.wait();
+        }
+        ++runs.counts[index];
+      },
+      1, {}, std::numeric_limits<size_t>::max() / 2 + 1);
+  while (!began.load()) std::this_thread::yield();
+  std::promise<void> nextRan;
+  auto nextReady = nextRan.get_future();
+  const auto next = pool.start(1, [&](size_t) { nextRan.set_value(); }, 1);
+  gate.open();
+  if (nextReady.wait_for(std::chrono::duration<double, std::milli>(timeBound(1000))) != std::future_status::ready) {
+    std::cerr << "ssd_readers_test: FAIL: an oversized claim starved the next background batch\n";
+    std::_Exit(EXIT_FAILURE);
+  }
+  pool.finish(*batch);
+  pool.finish(*next);
+  require(runs.eachOnce(0, runs.counts.size()), "an oversized claim ran a task more than once");
+}
+
+void backgroundRunsOnItsReaders(size_t chunk) {
   SsdReaders pool(8);
   Runs runs(64);
   std::atomic<int> working = 0, most = 0;
@@ -126,7 +190,7 @@ void backgroundRunsOnItsReaders() {
         ++runs.counts[index];
         --working;
       },
-      2, [&](const SsdReaders::Batch &) { ++ended; });
+      2, [&](const SsdReaders::Batch &) { ++ended; }, chunk);
   // In the background it runs on two readers at most, until it ends.
   while (!ended.load()) std::this_thread::yield();
   require(most.load() >= 1 && most.load() <= 2, "a background batch ran on other than its two readers");
@@ -141,7 +205,7 @@ void backgroundRunsOnItsReaders() {
 
 // finish() or stop() of a batch whose tasks all ran returns once its end
 // returned, so the caller reads what the end wrote.
-void finishWaitsForTheEnd() {
+void finishWaitsForTheEnd(size_t chunk) {
   for (const bool finish : {true, false}) {
     SsdReaders pool(2);
     std::atomic<bool> ran = false, endReturned = false;
@@ -150,7 +214,8 @@ void finishWaitsForTheEnd() {
         [&](const SsdReaders::Batch &) {
           std::this_thread::sleep_for(std::chrono::milliseconds(50));
           endReturned = true;
-        });
+        },
+        chunk);
     while (!ran.load()) std::this_thread::yield();
     if (finish) pool.finish(*batch);
     else pool.stop(*batch);
@@ -158,7 +223,7 @@ void finishWaitsForTheEnd() {
   }
 }
 
-void stopLeavesTheRestUnread() {
+void stopLeavesTheRestUnread(size_t chunk) {
   SsdReaders pool(4);
   Runs runs(100);
   Gate gate;
@@ -171,15 +236,15 @@ void stopLeavesTheRestUnread() {
         ++runs.counts[index];
         if (index == 1) throw std::runtime_error("task 1 failed");
       },
-      3);
+      3, {}, chunk);
   while (began.load() < 3) std::this_thread::yield();
-  std::thread opener([&] {
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    gate.open();
-  });
-  pool.stop(*batch);
-  opener.join();
+  // Wait for stop() to freeze claims before releasing the in-flight chunks.
+  std::thread stopper([&] { pool.stop(*batch); });
+  while (batch->taken() == runs.counts.size()) std::this_thread::yield();
+  gate.open();
+  stopper.join();
   const size_t taken = batch->taken();
+  require(taken == 3 * chunk, "stop() did not include every task in the three claimed chunks");
   require(taken >= 3 && taken < runs.counts.size(), "a stopped batch reports other tasks taken");
   for (size_t index = 0; index < taken; ++index)
     require(runs.counts[index].load() == (index == 1 ? 2 : 1), "a task a reader took did not end before stop()");
@@ -191,7 +256,7 @@ void stopLeavesTheRestUnread() {
   require(batch->taken() == taken, "stopping a stopped batch changed it");
 }
 
-void haltLeavesTheTakenRunning() {
+void haltLeavesTheTakenRunning(size_t chunk) {
   SsdReaders pool(4);
   Runs runs(100);
   Gate gate;
@@ -203,10 +268,11 @@ void haltLeavesTheTakenRunning() {
         gate.wait();
         ++runs.counts[index];
       },
-      3);
+      3, {}, chunk);
   while (began.load() < 3) std::this_thread::yield();
   pool.halt(*batch);
   const size_t taken = batch->taken();
+  require(taken == 3 * chunk, "halt() did not include the unstarted tasks in a claimed chunk");
   require(taken >= 3 && taken < runs.counts.size(), "a halted batch reports other tasks taken");
   for (size_t index = 0; index < taken; ++index)
     require(!batch->ended(index) && !runs.counts[index].load(), "a halted batch waited for a task a reader took");
@@ -223,11 +289,12 @@ void haltLeavesTheTakenRunning() {
 // before stop() lowers the count they wait for. Without readers, the thread
 // that runs the batch runs every task, each ending at once, so its last
 // usually ended first, and a halt that woke no one left the waiter waiting.
-void finishReturnsOnceStopped() {
+void finishReturnsOnceStopped(size_t chunk) {
   SsdReaders pool(0);
   for (int round = 0; round < 100; ++round) {
     std::atomic<bool> began = false;
-    const auto batch = pool.start(1 << 20, [&](size_t) { began.store(true, std::memory_order_relaxed); }, 1);
+    const auto batch = pool.start(1 << 20, [&](size_t) { began.store(true, std::memory_order_relaxed); },
+                                  1, {}, chunk);
     std::promise<void> ran, waited;
     std::thread runner([&] {
       pool.finish(*batch);
@@ -281,6 +348,47 @@ void runNowPassesTheBackground() {
   pool.stop(*batch);
   require(background.eachOnce(0, batch->taken()) && background.noneFrom(batch->taken()),
           "a background batch ran a task other than once");
+}
+
+// A claimed chunk finishes before the reader yields, and no further chunk
+// starts while a foreground batch still has work for that reader.
+void chunkedBackgroundYieldsToRunNow(size_t chunk) {
+  SsdReaders pool(1);
+  Runs runs(32);
+  Gate backgroundGate, criticalGate;
+  std::atomic<bool> backgroundBegan = false, criticalBegan = false;
+  std::atomic<size_t> completed = 0;
+  size_t beforeCritical = 0;
+  const auto batch = pool.start(
+      runs.counts.size(),
+      [&](size_t index) {
+        if (!index) {
+          backgroundBegan = true;
+          backgroundGate.wait();
+        }
+        ++runs.counts[index];
+        ++completed;
+      },
+      1, {}, chunk);
+  while (!backgroundBegan.load()) std::this_thread::yield();
+  std::thread critical([&] {
+    pool.run(2, [&](size_t index) {
+      if (!index) {
+        criticalBegan = true;
+        criticalGate.wait();
+      } else {
+        beforeCritical = completed.load();
+        criticalGate.open();
+      }
+    });
+  });
+  while (!criticalBegan.load()) std::this_thread::yield();
+  backgroundGate.open();
+  critical.join();
+  pool.stop(*batch);
+  require(beforeCritical == chunk, "a reader did not yield immediately after its claimed chunk");
+  require(runs.eachOnce(0, batch->taken()) && runs.noneFrom(batch->taken()),
+          "a preempted chunked batch ran a task other than once");
 }
 
 // One reader runs background batches in the order they came, batch by batch.
@@ -345,7 +453,7 @@ void criticalBusyWhileABatchRunsNow() {
   require(!probe(), "a pool that is gone held writes back");
 }
 
-void threadsShareTheReaders() {
+void threadsShareTheReaders(size_t chunk) {
   SsdReaders pool(6);
   std::vector<std::thread> threads;
   std::atomic<int> wrong = 0;
@@ -354,7 +462,7 @@ void threadsShareTheReaders() {
       for (int round = 0; round < 40; ++round) {
         Runs ahead(50), now(30);
         const auto batch = pool.start(ahead.counts.size(), [&](size_t index) { ++ahead.counts[index]; },
-                                      1 + (thread + round) % 3);
+                                      1 + (thread + round) % 3, {}, chunk);
         pool.run(now.counts.size(), [&](size_t index) { ++now.counts[index]; });
         if ((thread + round) % 2) pool.stop(*batch);
         else pool.finish(*batch);
@@ -373,15 +481,20 @@ int main() {
   try {
     runsEveryTaskOnce();
     retriesAFailedTaskOnce();
-    backgroundRunsOnItsReaders();
-    finishWaitsForTheEnd();
-    stopLeavesTheRestUnread();
-    haltLeavesTheTakenRunning();
-    finishReturnsOnceStopped();
+    oversizedChunksLeaveTheNextBatchRunnable();
+    chunkedBatchesRunEveryTaskOnce();
+    for (const size_t chunk : {1u, 8u}) {
+      backgroundRunsOnItsReaders(chunk);
+      finishWaitsForTheEnd(chunk);
+      stopLeavesTheRestUnread(chunk);
+      haltLeavesTheTakenRunning(chunk);
+      finishReturnsOnceStopped(chunk);
+      chunkedBackgroundYieldsToRunNow(chunk);
+      threadsShareTheReaders(chunk);
+    }
     runNowPassesTheBackground();
     backgroundRunsTheOldestFirst();
     criticalBusyWhileABatchRunsNow();
-    threadsShareTheReaders();
   } catch (const std::exception &error) {
     std::cerr << "ssd_readers_test: FAIL: " << error.what() << '\n';
     return 1;

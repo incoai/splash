@@ -11,7 +11,7 @@ bool SsdReaders::Batch::claimRange(size_t &begin, size_t &end) noexcept {
   begin = next_.fetch_add(chunk_, std::memory_order_acq_rel);
   if (begin >= count_)
     return false;
-  end = std::min(count_, begin + chunk_);
+  end = begin + std::min(chunk_, count_ - begin);
   return true;
 }
 
@@ -96,8 +96,11 @@ std::shared_ptr<SsdReaders::Batch> SsdReaders::runBatch(size_t count, Task task)
 }
 
 std::shared_ptr<SsdReaders::Batch> SsdReaders::start(size_t count, Task task, unsigned readers,
-                                                           std::function<void(const Batch &)> ended, size_t chunk) {
-  if (!readers || !chunk) throw std::invalid_argument("a background read without readers or claim");
+                                                 std::function<void(const Batch &)> ended, size_t chunk) {
+  if (!readers) throw std::invalid_argument("a background read without readers");
+  if (!chunk) throw std::invalid_argument("a background read without a claim chunk");
+  // Larger claims do no more work and can wrap next_ back into the batch.
+  chunk = std::min(chunk, std::max<size_t>(count, 1));
   const std::shared_ptr<Batch> batch(new Batch(count, std::move(task), readers, std::move(ended), chunk));
   if (!count) {
     if (batch->ended_) batch->ended_(*batch);
@@ -197,9 +200,8 @@ void SsdReaders::attempt(Batch &batch, size_t index) {
 }
 
 void SsdReaders::work(const std::shared_ptr<Batch> &batch, bool background) {
-  // The background preemption check runs per claimed chunk: a chunk in hand
-  // runs whole (claimRange), so at most chunk-1 small tasks more than the
-  // one-by-one check ran after a critical batch started.
+  // Each background reader finishes its claimed chunk before yielding to
+  // a critical batch. This bounds extra tasks per reader, not their I/O time.
   for (size_t begin, end; !(background && running_->load(std::memory_order_acquire)) &&
                           batch->claimRange(begin, end);)
     for (size_t index = begin; index < end; ++index)
