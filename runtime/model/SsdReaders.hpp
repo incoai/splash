@@ -107,6 +107,10 @@ public:
     mutable std::mutex mutex_;
     std::condition_variable changed_;
     std::vector<std::pair<size_t, std::exception_ptr>> failures_;
+    // failures_'s size as an atomic, incremented in end() before the task's
+    // end is published: failed()'s fast path (poll asks per retired task)
+    // reads it instead of taking mutex_ on every call.
+    std::atomic<size_t> failureCount_{0};
   };
 
   // Starts `readers` threads.

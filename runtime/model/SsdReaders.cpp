@@ -14,6 +14,9 @@ bool SsdReaders::Batch::claim(size_t &index) noexcept {
 
 void SsdReaders::Batch::end(size_t index, std::exception_ptr failure) {
   if (failure) {
+    // Counted before the push and before ends_ publishes below, so a reader
+    // that sees this task ended also sees the count (failed()'s fast path).
+    failureCount_.fetch_add(1, std::memory_order_acq_rel);
     const std::lock_guard lock(mutex_);
     failures_.emplace_back(index, std::move(failure));
   }
@@ -41,6 +44,8 @@ void SsdReaders::Batch::wait() {
 }
 
 bool SsdReaders::Batch::failed(size_t index) const {
+  if (!failureCount_.load(std::memory_order_acquire))
+    return false;
   const std::lock_guard lock(mutex_);
   return std::ranges::any_of(failures_, [index](const auto &failure) { return failure.first == index; });
 }

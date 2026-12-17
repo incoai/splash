@@ -111,6 +111,31 @@ void retriesAFailedTaskOnce() {
           "a batch run now that keeps its failures counted other retries or failures");
 }
 
+void failureFlagsArePublishedWithTaskEnds() {
+  SsdReaders pool(4);
+  for (unsigned round = 0; round < 20; ++round) {
+    Gate gate;
+    std::atomic<bool> failureBegan = false;
+    const auto batch = pool.start(32, [&](size_t index) {
+      if (index == 31) {
+        failureBegan = true;
+        gate.wait();
+        throw std::runtime_error("last task failed");
+      }
+    }, 4);
+    while (!failureBegan.load()) std::this_thread::yield();
+    for (size_t index = 0; index < 31; ++index) {
+      while (!batch->ended(index)) std::this_thread::yield();
+      require(!batch->failed(index), "a successful task failed before any failure was published");
+    }
+    gate.open();
+    while (!batch->ended(31)) std::this_thread::yield();
+    require(batch->failed(31), "an ended task hid its failure from failed()");
+    pool.finish(*batch);
+    require(!batch->failed(0), "another task's failure made a successful task fail");
+  }
+}
+
 void backgroundRunsOnItsReaders() {
   SsdReaders pool(8);
   Runs runs(64);
@@ -373,6 +398,7 @@ int main() {
   try {
     runsEveryTaskOnce();
     retriesAFailedTaskOnce();
+    failureFlagsArePublishedWithTaskEnds();
     backgroundRunsOnItsReaders();
     finishWaitsForTheEnd();
     stopLeavesTheRestUnread();
