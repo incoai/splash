@@ -2490,7 +2490,7 @@ void checkNvfp4Store(metal::MetalBackend &backend, uint32_t queryHeads, kv::Layo
 // NVFP4 pages read as BF16 pages of the values they hold: the sparse split
 // over NVFP4 pages (its gather expanding each block) is bit for bit the BF16
 // split's over pages of the same K/V each block read back from NVFP4
-// (Values::Nvfp4RoundTrip), as both take steps of 16 tokens staged BF16: a
+// (Values::Nvfp4RoundTrip), as both take steps of 32 tokens staged BF16: a
 // prefill chunk without lists, one through lists of QSA masks and its last
 // tile, lanes through lists, and a tree's verify lanes.
 void checkNvfp4MatchesBf16(metal::MetalBackend &backend, uint32_t heads, kv::Layout layout) {
