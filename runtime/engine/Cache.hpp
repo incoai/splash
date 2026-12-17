@@ -25,6 +25,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace splash::engine {
@@ -63,11 +64,11 @@ class Cache;
 class CacheProbe final {
 public:
   [[nodiscard]] uint32_t cachedTokens() const noexcept { return cachedTokens_; }
-  // The chain a start from it restores, as far as its cache still has it
-  // (matchableChain): its blocks up to the one whose state it resumes from,
-  // none without a state. Every reader reads a probe's chain here, so none
-  // meets a block a reclaim took ("unknown KV cache block").
-  [[nodiscard]] std::span<const uint64_t> restoredChain() const noexcept;
+  // The surviving prefix up to the resume state; every reader uses this
+  // accessor so reclaimed blocks never reach a restore.
+  [[nodiscard]] std::span<const uint64_t> restoredChain() const noexcept {
+    return matchableChain(std::span<const uint64_t>(blocks_).first(cachedTokens_ / KvCache::pageTokens));
+  }
 
 private:
   friend class Cache;
@@ -81,6 +82,7 @@ private:
   const Cache *owner_ = nullptr;
   uint64_t kvGeneration_ = 0;
   uint32_t cachedTokens_ = 0;
+  mutable std::pair<uint64_t, size_t> matchableMemo_{}; // KV generation and full-chain prefix.
 };
 
 struct CacheLookupSnapshot final {

@@ -330,15 +330,13 @@ uint32_t Cache::stateTokens(std::span<const uint64_t> blocks) const {
   return 0;
 }
 
-std::span<const uint64_t> CacheProbe::restoredChain() const noexcept {
-  return matchableChain(std::span<const uint64_t>(blocks_).first(cachedTokens_ / KvCache::pageTokens));
-}
-
 std::span<const uint64_t> CacheProbe::matchableChain(std::span<const uint64_t> chain) const noexcept {
-  if (kvGeneration_ == owner_->kv_.generation())
-    return chain;
-  const auto end = std::ranges::find_if(chain, [&](uint64_t block) { return !owner_->kv_.matchable(block); });
-  return chain.first(static_cast<size_t>(end - chain.begin()));
+  const uint64_t generation = owner_->kv_.generation();
+  if (kvGeneration_ == generation) return chain;
+  if (matchableMemo_.first != generation)
+    matchableMemo_ = {generation, static_cast<size_t>(std::ranges::find_if(blocks_,
+        [&](uint64_t block) { return !owner_->kv_.matchable(block); }) - blocks_.begin())};
+  return chain.first(std::min(matchableMemo_.second, chain.size()));
 }
 
 CacheProbe Cache::probe(std::span<const uint32_t> prompt, PromptIdentity identity) {
