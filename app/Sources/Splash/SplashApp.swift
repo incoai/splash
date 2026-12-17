@@ -65,6 +65,9 @@ struct SplashCommands: Commands {
                 }
                 .keyboardShortcut("n")
                 .disabled(!state.available)
+                Button("Computer Use…") { state.showComputerUse() }
+                    .keyboardShortcut("u", modifiers: [.command, .shift])
+                    .disabled(!state.available || state.audioMode)
             }
         }
         // The toolbar holds the switch to the Chat and the Server's button; it is not to be

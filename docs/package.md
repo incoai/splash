@@ -91,6 +91,17 @@ the transcription models it can run (`install/suggested-models.tsv` includes
 MLX quantized conversions of Cohere Transcribe 2 and Nano), starts and stops
 them, and offers only their network and request-size launch options.
 
+The toolbar's Computer Use button (or ⌘⇧U) opens a floating overlay that can
+operate the Mac from a text or dictated task. It needs Screen Recording and
+Accessibility permission, and a running vision model: the overlay captures the
+main display (excluding Splash's own windows), sends the task and screenshot to
+the model with computer-use tools, executes one action per turn (click, drag,
+scroll, type, keys and shortcuts, wait), returns a fresh screenshot, and
+repeats until the model calls `done`, Stop is clicked, Escape is pressed twice,
+or 15 steps pass. Screenshots stay in memory for the session and go only to the
+local model server; the overlay shows the model's actions and results as they
+happen. Its task field uses the same Voice input mode chosen in Launch Options.
+
 The app adds no second way to serve. It runs the packaged runtime's own
 commands, each in a process group of its own, as a terminal runs a foreground
 job, with its output appended to a log in `~/Library/Logs/Splash`:

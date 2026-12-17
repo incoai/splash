@@ -36,6 +36,13 @@ struct MainView: View {
                 ToolbarSpacer(.flexible)
                 if state.available {
                     ToolbarItem {
+                        Button { state.showComputerUse() } label: {
+                            Label("Computer Use", systemImage: "cursorarrow.rays")
+                        }
+                        .help("Computer Use (⌘⇧U)")
+                        .disabled(state.audioMode)
+                    }
+                    ToolbarItem {
                         Button { state.toggleDrawer() } label: {
                             Label("Terminal and Logs", systemImage: "terminal")
                         }

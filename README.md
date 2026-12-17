@@ -94,7 +94,7 @@ curl http://127.0.0.1:8000/v1/audio/transcriptions \
   checkpoints, [block-scaled FP8](docs/models.md#fine-grained-fp8-targets), MXFP4, MXFP8, NVFP4 and [BF16/F16](docs/models.md#16-bit-weights).
   Qwen4-35B-A3B also loads [oQh v2](docs/models.md#oqh-v2) checkpoints.
 - **[LoRA](docs/models.md#lora-adapters)** · Add `--lora DIR` to apply a PEFT adapter without changing the base weights.
-- **[Mac app](docs/package.md#desktop-app)** · Dictate messages into the chat composer with the microphone button — using the Mac's speech recognition or, from Launch Options, a local transcription model such as Cohere Transcribe 2 — open **…** next to a model to choose a chat template or load a LoRA adapter
+- **[Mac app](docs/package.md#desktop-app)** · Dictate messages into the chat composer with the microphone button — using the Mac's speech recognition or, from Launch Options, a local transcription model such as Cohere Transcribe 2 — or open Computer Use (⌘⇧U) to let a vision model operate the Mac from a text or spoken task, one screenshot and action at a time. Open **…** next to a model to choose a chat template or load a LoRA adapter
   or DFlash2 draft from disk or Hugging Face, or run Cohere Transcribe 2 models with word timestamps and SRT/VTT export
   from the Transcription screen.
 

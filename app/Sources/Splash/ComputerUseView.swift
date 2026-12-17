@@ -1,0 +1,371 @@
+import AppKit
+import SwiftUI
+
+/// The floating Computer Use overlay: permission setup, a text/voice task field, Start/Stop, the
+/// model's latest status and a compact log of actions and results.
+struct ComputerUseView: View {
+    @Environment(AppState.self) private var state
+    @Bindable var store: ComputerUseStore
+    let onClose: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            header
+            if !store.permissions.isReady {
+                permissions
+            }
+            modelLine
+            command
+            status
+            log
+        }
+        .padding(16)
+        .frame(width: 480, height: 460, alignment: .topLeading)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+        .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(.separator) }
+        .onAppear { store.refreshPermissions() }
+    }
+
+    private var header: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "cursorarrow.rays")
+                .foregroundStyle(.tint)
+            Text("Computer Use")
+                .font(.headline)
+            Spacer()
+            Button(action: onClose) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 22, height: 22)
+            }
+            .buttonStyle(.plain)
+            .help("Close Computer Use")
+            .accessibilityLabel("Close Computer Use")
+        }
+    }
+
+    private var permissions: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Computer Use needs two macOS permissions")
+                .font(.callout.weight(.medium))
+            ForEach(ComputerUsePermissionKind.allCases, id: \.self) { permission in
+                if !granted(permission) {
+                    HStack(spacing: 8) {
+                        Image(systemName: permission == .screenRecording ? "display" : "cursorarrow.click.2")
+                            .foregroundStyle(.secondary)
+                        Text("\(permission.title) permission")
+                        Spacer()
+                        Button("Grant") { store.request(permission) }
+                            .controlSize(.small)
+                        Button("Settings") { store.openSettings(permission) }
+                            .controlSize(.small)
+                    }
+                }
+            }
+            HStack {
+                Text("After granting a permission, restart or check again.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("Check Again") { store.refreshPermissions() }
+                    .controlSize(.small)
+            }
+        }
+        .padding(10)
+        .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private var modelLine: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "eye")
+                .foregroundStyle(.secondary)
+            let model = state.server.model.map(state.displayName(of:)) ?? "No model running"
+            Text(model)
+                .font(.callout)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Spacer()
+            if !state.server.answers {
+                Text("Start a model in Splash")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else if !state.server.acceptsImages {
+                Text("Vision model needed")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+        }
+    }
+
+    private var command: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                TextField("What should Splash do?", text: $store.command)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit { if canStart { start() } }
+                    .disabled(store.isRunning)
+                Button(action: toggleVoice) {
+                    Image(systemName: state.dictation.isActive ? "stop.fill" : "mic")
+                        .font(.system(size: state.dictation.isActive ? 10 : 13, weight: .semibold))
+                        .foregroundStyle(state.dictation.isActive ? AnyShapeStyle(.red) : AnyShapeStyle(.secondary))
+                        .frame(width: 26, height: 24)
+                }
+                .disabled(store.isRunning)
+                .help(dictationHelp)
+                .accessibilityLabel(state.dictation.isActive ? "Stop Dictation" : "Dictate")
+            }
+            HStack(spacing: 8) {
+                if state.dictation.isActive {
+                    Text(dictationPhrase)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                if store.isRunning {
+                    Button("Stop") { state.stopComputerUse() }
+                        .keyboardShortcut(".", modifiers: .command)
+                } else {
+                    Button("Start", action: start)
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!canStart)
+                }
+            }
+        }
+    }
+
+    private var status: some View {
+        HStack(spacing: 8) {
+            if store.isRunning {
+                ProgressView().controlSize(.small)
+            } else {
+                Circle()
+                    .fill(statusColor)
+                    .frame(width: 8, height: 8)
+            }
+            Text(store.status)
+                .font(.callout.weight(.medium))
+                .lineLimit(2)
+                .textSelection(.enabled)
+        }
+    }
+
+    private var log: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 6) {
+                    if store.log.isEmpty {
+                        Text("Ask in text or by voice. Splash takes one screen action at a time and shows what it does here. Stop or press Escape twice to take back control.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    ForEach(store.log) { entry in
+                        logRow(entry)
+                            .id(entry.id)
+                    }
+                }
+                .padding(10)
+            }
+            .frame(maxHeight: 190)
+            .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 10))
+            .onChange(of: store.log) {
+                if let last = store.log.last { proxy.scrollTo(last.id, anchor: .bottom) }
+            }
+        }
+    }
+
+    private func logRow(_ entry: ComputerUseStore.LogEntry) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(label(entry.kind))
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(color(entry.kind))
+                .frame(width: 48, alignment: .leading)
+            Text(entry.text)
+                .font(.callout)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func label(_ kind: ComputerUseStore.LogEntry.Kind) -> String {
+        switch kind {
+        case .user: "You"
+        case .assistant: "Model"
+        case .action: "Action"
+        case .result: "Result"
+        case .error: "Error"
+        }
+    }
+
+    private func color(_ kind: ComputerUseStore.LogEntry.Kind) -> Color {
+        switch kind {
+        case .user, .assistant: .secondary
+        case .action: .blue
+        case .result: .green
+        case .error: .red
+        }
+    }
+
+    private var statusColor: Color {
+        switch store.phase {
+        case .idle, .needsPermission: .secondary
+        case .running: .blue
+        case .stopped: .orange
+        case .finished: .green
+        case .failed: .red
+        }
+    }
+
+    private func granted(_ permission: ComputerUsePermissionKind) -> Bool {
+        switch permission {
+        case .screenRecording: store.permissions.screenRecording
+        case .accessibility: store.permissions.accessibility
+        }
+    }
+
+    private var canStart: Bool {
+        !store.isRunning
+            && !store.command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && state.server.answers
+            && state.server.acceptsImages
+            && !state.audioMode
+            && !state.dictation.isActive
+    }
+
+    private var dictationPhrase: String {
+        switch state.dictation.status {
+        case .idle: ""
+        case .requesting: "Preparing dictation…"
+        case .listening: "Listening…"
+        case .transcribing: "Transcribing…"
+        }
+    }
+
+    private var dictationHelp: String {
+        switch state.dictation.status {
+        case .transcribing: "Cancel Dictation"
+        case .idle: "Dictate the Task"
+        default: "Stop Dictation"
+        }
+    }
+
+    private func start() {
+        guard canStart else { return }
+        state.startComputerUse(store.command)
+    }
+
+    private func toggleVoice() {
+        let base = store.command
+        state.dictation.toggle(mode: state.voiceInputMode, apply: { recognized in
+            store.command = Dictation.merged(base: base, speech: recognized)
+        }, transcribe: { url, model in
+            try await state.transcribeDictation(url, with: model)
+        })
+    }
+}
+
+/// Owns the floating Computer Use panel. Opening it hides the app's regular windows and
+/// deactivates Splash so the agent acts on the user's other apps; closing it restores them.
+@MainActor
+final class ComputerUsePanelController {
+    static let shared = ComputerUsePanelController()
+
+    private var panel: ComputerUsePanel?
+    private var hiddenWindows: [NSWindow] = []
+    private weak var state: AppState?
+    private var globalEscapeMonitor: Any?
+    private var localEscapeMonitor: Any?
+    private var lastEscape = Date.distantPast
+
+    private final class ComputerUsePanel: NSPanel {
+        override var canBecomeKey: Bool { true }
+        override var canBecomeMain: Bool { false }
+    }
+
+    func show(state: AppState) {
+        self.state = state
+        if panel == nil {
+            let panel = ComputerUsePanel(contentRect: NSRect(x: 0, y: 0, width: 480, height: 460),
+                                         styleMask: [.borderless, .nonactivatingPanel],
+                                         backing: .buffered, defer: false)
+            panel.isFloatingPanel = true
+            panel.level = .floating
+            panel.hidesOnDeactivate = false
+            panel.becomesKeyOnlyIfNeeded = true
+            panel.isMovableByWindowBackground = true
+            panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+            panel.backgroundColor = .clear
+            panel.isOpaque = false
+            panel.hasShadow = true
+            panel.title = "Computer Use"
+            self.panel = panel
+        }
+        guard let panel else { return }
+        installEscapeMonitors()
+        let root = ComputerUseView(store: state.computerUse,
+                                   onClose: { [weak self] in self?.close() })
+            .environment(state)
+        let hosting = NSHostingView(rootView: root)
+        hosting.frame = NSRect(x: 0, y: 0, width: 480, height: 460)
+        hosting.autoresizingMask = [.width, .height]
+        panel.contentView = hosting
+        if !panel.isVisible {
+            hiddenWindows = NSApp.windows.filter { $0 !== panel && !($0 is NSPanel) && $0.isVisible }
+            hiddenWindows.forEach { $0.orderOut(nil) }
+            if let visible = NSScreen.main?.visibleFrame ?? NSScreen.screens.first?.visibleFrame {
+                let size = panel.frame.size
+                panel.setFrameOrigin(NSPoint(x: visible.midX - size.width / 2,
+                                             y: visible.maxY - size.height - 24))
+            }
+            panel.orderFrontRegardless()
+            NSApp.deactivate()
+        }
+        state.computerUse.refreshPermissions()
+    }
+
+    func close() {
+        state?.computerUse.stop()
+        state?.dictation.stop()
+        panel?.orderOut(nil)
+        removeEscapeMonitors()
+        let windows = hiddenWindows
+        hiddenWindows = []
+        windows.forEach { $0.makeKeyAndOrderFront(nil) }
+        NSApp.activate()
+    }
+
+    private func installEscapeMonitors() {
+        guard globalEscapeMonitor == nil, localEscapeMonitor == nil else { return }
+        globalEscapeMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard event.keyCode == 53 else { return }
+            Task { @MainActor [weak self] in self?.escapePressed() }
+        }
+        localEscapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            if event.keyCode == 53 {
+                Task { @MainActor [weak self] in self?.escapePressed() }
+            }
+            return event
+        }
+    }
+
+    private func removeEscapeMonitors() {
+        if let globalEscapeMonitor { NSEvent.removeMonitor(globalEscapeMonitor) }
+        if let localEscapeMonitor { NSEvent.removeMonitor(localEscapeMonitor) }
+        globalEscapeMonitor = nil
+        localEscapeMonitor = nil
+    }
+
+    /// Two Escape presses within a second stop the session, as Skydive's stop shortcut does.
+    private func escapePressed() {
+        guard panel?.isVisible == true else { return }
+        let now = Date.now
+        if now.timeIntervalSince(lastEscape) <= 1 {
+            lastEscape = .distantPast
+            close()
+        } else {
+            lastEscape = now
+            state?.computerUse.refreshPermissions()
+        }
+    }
+}

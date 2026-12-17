@@ -47,6 +47,8 @@ final class AppState {
     let transcription = TranscriptionStore()
     /// Live dictation from the Mac's microphone into the chat composer.
     let dictation = Dictation()
+    /// The local computer-use session the floating overlay starts.
+    let computerUse = ComputerUseStore()
     /// How the chat composer's voice input works: `VoiceInputMode.localMacID` for the Mac's
     /// speech recognition, or an installed transcription model's ID (`voiceInputMode` resolves it
     /// to the mode in use).
@@ -409,6 +411,26 @@ final class AppState {
         }
     }
 
+    /// Shows the floating Computer Use overlay, hiding the regular Splash windows so the agent
+    /// acts on other apps.
+    func showComputerUse() {
+        ComputerUsePanelController.shared.show(state: self)
+    }
+
+    /// Starts a computer-use task with the model running now. The overlay calls this from Start;
+    /// tests exercise `ComputerUseStore` directly with fakes.
+    func startComputerUse(_ task: String) {
+        guard let target else { return }
+        dictation.stop()
+        Task { await computerUse.run(task: task, target: target) }
+    }
+
+    /// Stops the computer-use session and any dictation feeding its task field.
+    func stopComputerUse() {
+        computerUse.stop()
+        dictation.stop()
+    }
+
     /// Starts `model` with the launch options, stopping the one that runs first, where it can start
     /// now (`canStart`).
     func start(_ model: String) {
@@ -418,6 +440,7 @@ final class AppState {
         chats.stop()
         transcription.cancel()
         dictation.stop()
+        computerUse.stop()
         voiceServer.stop()
         // A local file can have changed since the last listing. Filter the original choices
         // against the preparation actually used for the start.
@@ -428,6 +451,7 @@ final class AppState {
         chats.stop()
         transcription.cancel()
         dictation.stop()
+        computerUse.stop()
         voiceServer.stop()
         server.stop()
     }
@@ -611,6 +635,7 @@ final class AppState {
     func quit() {
         quitting = true
         dictation.stop()
+        computerUse.stop()
         voiceServer.stop()
         chats.quit()
         drawer.endAll()
