@@ -325,18 +325,39 @@ final class ComputerUsePanelController {
     private var lastEscape = Date.distantPast
 
     private final class ComputerUsePanel: NSPanel {
+        private var dragStartMouse: NSPoint?
+        private var dragStartOrigin: NSPoint?
+
         override var canBecomeKey: Bool { true }
         override var canBecomeMain: Bool { false }
 
         override func sendEvent(_ event: NSEvent) {
-            if event.type == .leftMouseDown, event.window === self, let contentView {
+            if let contentView {
                 let point = event.locationInWindow
                 let width = contentView.bounds.width
                 let height = contentView.bounds.height
                 // The header strip, except the close button at its trailing edge.
-                if point.y >= height - 46, point.x >= 12, point.x <= width - 48 {
-                    performDrag(with: event)
+                let inHeader = point.y >= height - 46 && point.x >= 12 && point.x <= width - 48
+                switch event.type {
+                case .leftMouseDown where inHeader:
+                    dragStartMouse = NSEvent.mouseLocation
+                    dragStartOrigin = frame.origin
                     return
+                case .leftMouseDragged:
+                    if let startMouse = dragStartMouse, let startOrigin = dragStartOrigin {
+                        let current = NSEvent.mouseLocation
+                        setFrameOrigin(NSPoint(x: startOrigin.x + current.x - startMouse.x,
+                                               y: startOrigin.y + current.y - startMouse.y))
+                        return
+                    }
+                case .leftMouseUp:
+                    if dragStartMouse != nil {
+                        dragStartMouse = nil
+                        dragStartOrigin = nil
+                        return
+                    }
+                default:
+                    break
                 }
             }
             super.sendEvent(event)
@@ -352,8 +373,9 @@ final class ComputerUsePanelController {
             panel.isFloatingPanel = true
             panel.level = .floating
             panel.hidesOnDeactivate = false
-            panel.becomesKeyOnlyIfNeeded = true
+            panel.isMovable = true
             panel.isMovableByWindowBackground = true
+            panel.becomesKeyOnlyIfNeeded = true
             panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
             panel.backgroundColor = .clear
             panel.isOpaque = false
