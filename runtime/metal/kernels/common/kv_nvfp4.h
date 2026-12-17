@@ -86,26 +86,36 @@ inline ushort splash_nvfp4_nan_bits(uint scale_byte) {
   return scale_byte == SplashNvfp4NanScale ? ushort(0x7FC0u) : ushort(0);
 }
 
-// A code's value at `scale` (splash_nvfp4_scale_of), as BF16 bits with
-// `nan` (splash_nvfp4_nan_bits): its magnitude, an E2M1 placed in half's
-// exponent and mantissa (times 2^14), times the scale, exact, then its sign.
-inline ushort splash_nvfp4_value_bits(uint code, float scale, ushort nan) {
-  const float magnitude = float(as_type<half>(ushort((code & 7u) << 9))) * 16384.0f;
-  return as_type<ushort>(bfloat(magnitude * scale)) | ushort((code & 8u) << 12) | nan;
+// The scale of an E4M3 byte times 2^14, folding the E2M1 half-to-float scale
+// once per block (every finite product has at most 5 mantissa bits, exact in
+// fp32 and BF16).
+inline float splash_nvfp4_scaled_of(uint byte) {
+  return float(as_type<half>(ushort((byte & 0x7Fu) << 7))) * 4194304.0f;
+}
+
+// Two packed codes in `byte` (low nibble first) at `scaled`
+// (splash_nvfp4_scaled_of), as two BF16s in one uint word: every finite
+// product has zero low 16 fp32 bits, so the high half-word is exact.
+inline uint splash_nvfp4_pair_word(uint byte, float scaled, uint nan2) {
+  const float p0 = float(as_type<half>(ushort((byte & 7u) << 9))) * scaled;
+  const float p1 = float(as_type<half>(ushort((byte & 0x70u) << 5))) * scaled;
+  return (as_type<uint>(p0) >> 16) | (as_type<uint>(p1) & 0xFFFF0000u) |
+         ((byte & 0x08u) << 12) | ((byte & 0x80u) << 24) | nan2;
 }
 
 // One block's 16 values: its 8 code bytes `codes` (dimension 2j in byte j's
 // low nibble) at its scale byte, as 16 BF16s, the low dimensions first.
 inline void splash_nvfp4_expand(uint2 codes, uint scale_byte, thread uint4 &low, thread uint4 &high) {
-  const float scale = splash_nvfp4_scale_of(scale_byte);
-  const ushort nan = splash_nvfp4_nan_bits(scale_byte);
-  uint words[8];
-#pragma unroll
-  for (uint j = 0; j < 8; ++j) {
-    const uint byte = (codes[j / 4] >> (8 * (j % 4))) & 0xFFu;
-    words[j] = uint(splash_nvfp4_value_bits(byte & 0xFu, scale, nan)) |
-               uint(splash_nvfp4_value_bits(byte >> 4, scale, nan)) << 16;
-  }
-  low = uint4(words[0], words[1], words[2], words[3]);
-  high = uint4(words[4], words[5], words[6], words[7]);
+  const float scaled = splash_nvfp4_scaled_of(scale_byte);
+  const uint nan = uint(splash_nvfp4_nan_bits(scale_byte));
+  const uint nan2 = nan | (nan << 16);
+  const uint w0 = codes.x, w1 = codes.y;
+  low = uint4(splash_nvfp4_pair_word(w0 & 0xFFu, scaled, nan2),
+              splash_nvfp4_pair_word((w0 >> 8) & 0xFFu, scaled, nan2),
+              splash_nvfp4_pair_word((w0 >> 16) & 0xFFu, scaled, nan2),
+              splash_nvfp4_pair_word(w0 >> 24, scaled, nan2));
+  high = uint4(splash_nvfp4_pair_word(w1 & 0xFFu, scaled, nan2),
+               splash_nvfp4_pair_word((w1 >> 8) & 0xFFu, scaled, nan2),
+               splash_nvfp4_pair_word((w1 >> 16) & 0xFFu, scaled, nan2),
+               splash_nvfp4_pair_word(w1 >> 24, scaled, nan2));
 }
