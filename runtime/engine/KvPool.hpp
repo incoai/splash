@@ -308,7 +308,7 @@ private:
     return formRecord(extents_[extentOf(page)].form);
   }
   [[nodiscard]] bool pageFree(uint32_t page) const;
-  // The lowest extent that is not allocated; noIndex when all of them are.
+  // The lowest unallocated extent, or noIndex when all are allocated.
   [[nodiscard]] uint32_t unallocatedExtent() const noexcept;
   // Allocates an extent of the form at the lowest page ids no extent holds.
   // The page ids are the KV capacity the memory plan sized, which the budget
@@ -356,6 +356,7 @@ private:
   uint64_t pagesMoved_ = 0;
   std::vector<PageRecord> pages_;
   std::vector<ExtentRecord> extents_;
+  uint32_t firstUnallocated_ = 0; // Every extent below this hint is allocated.
   // By kv::PageForm.
   std::array<FormRecord, kv::kPageForms> forms_;
   std::function<void(uint32_t page)> activity_;
