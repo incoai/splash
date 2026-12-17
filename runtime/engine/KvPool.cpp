@@ -422,7 +422,8 @@ void KvPool::insertFree(uint32_t page) noexcept {
   PageRecord &record = pages_[page];
   if (record.onFreeList || !pageFree(page))
     std::terminate();
-  IndexList &list = extents_[extentOf(page)].freePages;
+  const uint32_t extentIndex = extentOf(page);
+  IndexList &list = extents_[extentIndex].freePages;
   record.previousFree = noIndex;
   record.nextFree = list.head;
   record.onFreeList = true;
@@ -432,7 +433,10 @@ void KvPool::insertFree(uint32_t page) noexcept {
   ++list.count;
   FormRecord &form = formOf(page);
   ++form.freePages;
-  form.fillingExtent = noIndex;
+  // A free can lower the cached extent's rank, or make another extent beat it.
+  const uint32_t filling = form.fillingExtent;
+  if (filling != noIndex && (extentIndex == filling || fillingRank(extentIndex) > fillingRank(filling)))
+    form.fillingExtent = noIndex;
 }
 
 void KvPool::removeFree(uint32_t page) noexcept {
@@ -467,24 +471,17 @@ uint32_t KvPool::popFree(kv::PageForm form) noexcept {
   return page;
 }
 
-// The allocated extent of the form that still has a free page: one that
-// holds a page a request holds before one that does not, then the one with
-// the most live pages; ties go to the lowest index, and empty extents lose
-// to any used one. The answer only changes when another extent of the form
-// gains or loses a page, or an extent's first request page comes or its last
-// goes, so it is reused until then.
+// Prefer request-held extents, then more live pages, then the lowest index.
+// Reuse the answer until a page or request-holder change can alter this rank.
 uint32_t KvPool::fillingExtent(kv::PageForm form) noexcept {
   FormRecord &record = formRecord(form);
   if (const uint32_t filling = record.fillingExtent;
       filling != noIndex && extents_[filling].form == form && extents_[filling].freePages.count)
     return filling;
-  const auto rank = [&](uint32_t index) {
-    return std::pair{extents_[index].activePages != 0, extents_[index].usedPages};
-  };
   uint32_t best = noIndex;
   for (uint32_t index = 0; index < extents_.size(); ++index) {
     const ExtentRecord &extent = extents_[index];
-    if (extent.form == form && extent.freePages.count && (best == noIndex || rank(index) > rank(best)))
+    if (extent.form == form && extent.freePages.count && (best == noIndex || fillingRank(index) > fillingRank(best)))
       best = index;
   }
   if (best == noIndex)

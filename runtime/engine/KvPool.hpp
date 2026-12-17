@@ -9,6 +9,7 @@
 #include <limits>
 #include <optional>
 #include <span>
+#include <tuple>
 #include <vector>
 
 namespace splash::engine {
@@ -306,6 +307,9 @@ private:
   }
   [[nodiscard]] FormRecord &formOf(uint32_t page) noexcept {
     return formRecord(extents_[extentOf(page)].form);
+  }
+  [[nodiscard]] auto fillingRank(uint32_t index) const noexcept {
+    return std::tuple{extents_[index].activePages != 0, extents_[index].usedPages, noIndex - index};
   }
   [[nodiscard]] bool pageFree(uint32_t page) const;
   // The lowest extent that is not allocated; noIndex when all of them are.
