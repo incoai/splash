@@ -323,6 +323,24 @@ void testDecodeLanesRotate() {
   }
 }
 
+void testMaskAfterEachToken() {
+  DenseSim sim;
+  sim.lane(1, 0, 1);
+  awaitFirstMask(sim, 1);
+  for (uint32_t token = 0; token < 3; ++token) {
+    require(sim.scheduler.phase(1) == Phase::WaitingMask, "decoded before the next mask arrived");
+    sim.scheduler.maskReady(1);
+    const auto plan = sim.plan();
+    require(plan.decodeStage == DecodeStage::ApplyInitialMask, "lost a one-row selection mask");
+    sim.scheduler.commit(plan, sim.in());
+    const bool last = token == 2;
+    const auto stage = last ? DecodeStage::Regular : DecodeStage::ApplyInitialMask;
+    const std::array selected{StepResult{1, 0, last, stage, 1}};
+    sim.scheduler.complete(plan, selected, {}, sim.now);
+  }
+  require(sim.scheduler.phase(1) == Phase::Completed, "final mask left the lane waiting");
+}
+
 void testMaskStagesNeverMix() {
   DenseSim sim;
   sim.lane(1, 0, 1);
@@ -2130,6 +2148,7 @@ constexpr test::TestCase kTests[] = {
     {"testRealDecodeWidths", testRealDecodeWidths},
     {"testRejectedCommitCountsNothing", testRejectedCommitCountsNothing},
     {"testDecodeLanesRotate", testDecodeLanesRotate},
+    {"testMaskAfterEachToken", testMaskAfterEachToken},
     {"testMaskStagesNeverMix", testMaskStagesNeverMix},
     {"testPrefillAndDecodeAlternateWithoutStarvation", testPrefillAndDecodeAlternateWithoutStarvation},
     {"testDecodeRepaysItsShareOfContendedPrefill", testDecodeRepaysItsShareOfContendedPrefill},

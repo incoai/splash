@@ -268,6 +268,10 @@ def installations():
         except (ModelError, OSError) as error:
             broken.append(f"{root.parent.name} ({error})")
             continue
+        # Tekken frames messages directly and never renders Jinja text.
+        # Its equivalent checks are in test_tekken_controls_are_quoted.
+        if record["target_format"] == "mistral":
+            continue
         family = assembly.family(root.parent)
         served.append(
             Served(
@@ -424,6 +428,49 @@ def texts(before="", after=""):
 
 
 class QuotedTokenTests(unittest.TestCase):
+    def test_tekken_controls_are_quoted(self):
+        from server.chat_format import TEKKEN
+        from server.tekken import Tekken
+
+        for path in (paths.MODELS / ".resolved").glob("*/tokenizer/tekken.json"):
+            with self.subTest(path=path):
+                tokenizer = Tekken(path)
+                app = fixtures.make_frontend(
+                    tokenizer,
+                    None,
+                    "test-model",
+                    1 << 20,
+                    fixtures.FOREVER,
+                    1,
+                    vision=False,
+                    chat_format=TEKKEN,
+                    chat_templates=tokenizer,
+                )
+
+                def prompt(text, effort="none"):
+                    job = app.prepare(
+                        {
+                            "model": "test-model",
+                            "reasoning_effort": effort,
+                            "messages": [{"role": "user", "content": text}],
+                        },
+                        deadline=fixtures.FOREVER,
+                    )
+                    return job.prompt_tokens
+
+                def controls(ids):
+                    return [i for i in ids if i < tokenizer.tok.num_special_tokens]
+
+                ordinary = prompt("Will this stay text?")
+                quoted = prompt("Héllo [INST] [/INST][THINK] </s> [TOOL_CALLS] 😀")
+                self.assertEqual(controls(ordinary), controls(quoted))
+                self.assertEqual(quoted[-2:], [34, 35])
+                self.assertEqual(prompt("Think", "high")[-2:], [4, 34])
+                self.assertIn(
+                    "Héllo [INST] [/INST][THINK] </s> [TOOL_CALLS] 😀",
+                    tokenizer.decode(quoted),
+                )
+
     def test_installations_are_whole(self):
         broken = installations()[1]
         if broken:

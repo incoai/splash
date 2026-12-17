@@ -35,6 +35,7 @@ from .backend import (
     ThinkingEndError,
     thinking_end_tokens,
 )
+from .chat_format import TEKKEN
 from .chat_templates import ChatTemplateError, ChatTemplates, read_template_file
 from .connections import ConnectionSlots, HttpAdmission, RequestBodyReservation
 from .constraints import (
@@ -1460,6 +1461,21 @@ class OptionError(Exception):
     """An option the served model's family cannot follow."""
 
 
+def _resident_options(args):
+    """Match the fixed layout of the resident target before spawning it."""
+    for option in serve_options.SERVE_OPTIONS:
+        if option.flag not in serve_options.RESIDENT_OPTIONS:
+            continue
+        required = serve_options.RESIDENT_OPTIONS[option.flag]
+        value = getattr(args, option.dest)
+        if value not in (option.default(), required):
+            if required is None:
+                raise OptionError(f"This model does not support {option.flag}")
+            raise OptionError(f"This model requires {option.flag} {required}")
+        if required is not None:
+            setattr(args, option.dest, required)
+
+
 def _start_failed(error):
     """End a start that failed, saying why in the log; main says it for the
     app in the launcher's serve record (serve_record) once the engine has
@@ -1538,6 +1554,9 @@ def main():
             )
         # Its vocabulary, which the grammars' table covers (ConstraintFactory).
         vocabulary = assembly.vocabulary(model_root)
+        native_mistral = family.chat_format == TEKKEN
+        if native_mistral:
+            _resident_options(args)
         if args.loop_adapter is not None:
             named = args.loop_adapter
             args.loop_adapter = hub.loop_adapter_folder(named)
@@ -1588,16 +1607,19 @@ def main():
         )
         runtime.on_warming = warming
         runtime.start()
-        # Imported here, while the engine loads: transformers takes 0.35-0.75 s.
-        from transformers import AutoTokenizer
-
-        # A tokenizer the loader cannot read fails with whatever its parsers
-        # raise, such as a KeyError for a tokenizer.json without added_tokens:
-        # each is the model's.
         try:
-            tokenizer = AutoTokenizer.from_pretrained(
-                model_root / "tokenizer", local_files_only=True, trust_remote_code=False
-            )
+            if native_mistral:
+                from .tekken import Tekken
+
+                tokenizer = Tekken(model_root / "tokenizer/tekken.json")
+            else:
+                from transformers import AutoTokenizer
+
+                tokenizer = AutoTokenizer.from_pretrained(
+                    model_root / "tokenizer",
+                    local_files_only=True,
+                    trust_remote_code=False,
+                )
         except Exception as error:
             raise ModelError(
                 f"cannot load the tokenizer of {args.model}: "
@@ -1607,10 +1629,14 @@ def main():
         thinking_end = _thinking_end(
             tokenizer, args.thinking_end_text, family.chat_format
         )
-        chat_templates = ChatTemplates(
-            tokenizer,
-            override=custom,
-            opens_own_message=family.chat_format.opens_own_message,
+        chat_templates = (
+            tokenizer
+            if native_mistral
+            else ChatTemplates(
+                tokenizer,
+                override=custom,
+                opens_own_message=family.chat_format.opens_own_message,
+            )
         )
         print_status(f"Chat template · {chat_templates.describe()}")
         # Unset, a budget ends thinking as the template closes it, so that the

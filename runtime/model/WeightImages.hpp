@@ -83,6 +83,8 @@ public:
   // it, so that its file reads the weights' layout at no memory (its plan's
   // parsed bytes, ImagePlan::planned). A restore under way refuses a load.
   [[nodiscard]] WeightFile load(ImagePlan image);
+  // A tensor bound directly, without a WeightFile header or sections.
+  [[nodiscard]] metal::MetalBuffer loadBuffer(std::string name, uint64_t bytes, ImageWriter write);
   // What every image's file records the sources hold.
   [[nodiscard]] const std::string &contentIdentity() const noexcept { return contentIdentity_; }
   [[nodiscard]] bool released() const noexcept override { return released_; }
@@ -106,6 +108,7 @@ public:
   [[nodiscard]] std::vector<Contents> contents() const;
 
 private:
+  metal::MetalBuffer allocate(const std::string &name, uint64_t bytes, const ImageWriter &write);
   struct Image final {
     std::string component;
     metal::MetalBuffer buffer;

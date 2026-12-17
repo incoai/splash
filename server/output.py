@@ -602,10 +602,10 @@ class StreamingToolCallProjector:
         self.call_id = f"call_{self.request_id}_{self.call_index}"
         self.parameter_types, self.other_types = self.tool_types.of(name)
         self.arguments_read = False
-        if self.streaming and self.syntax.arguments != "json":
+        if self.streaming and self.syntax.arguments == "tags":
             # Arguments the projector writes are an object from their start.
             self._start_call(events)
-        if self.syntax.arguments == "json":
+        if self.syntax.arguments != "tags":
             # The name's close, then the call's JSON object.
             self.state = "body_open"
         else:
@@ -707,7 +707,7 @@ class StreamingToolCallProjector:
         object name no function is no call, as an opening that names none is
         not (_not_a_call). Arguments that are not a JSON object are
         counted."""
-        if self.syntax.arguments != "json":
+        if self.syntax.arguments == "tags":
             self._emit_argument("}", events)
         arguments = "".join(self.argument_fragments)
         readable = _arguments_object(arguments)
@@ -742,7 +742,7 @@ class StreamingToolCallProjector:
         self.call_streams = False
         self.argument_fragments = []
         # A call of the "json" kind ended at its call_close.
-        self.state = "content" if self.syntax.arguments == "json" else "closing"
+        self.state = "closing" if self.syntax.arguments == "tags" else "content"
 
     def _settle_rejected(self, events):
         """The text of the call _finish_call did not return, as content, once
@@ -781,9 +781,12 @@ class StreamingToolCallProjector:
                 first = self.pending.lstrip()
                 if not first:
                     break
-                # A structured answer is one JSON value or tool calls. Once
-                # JSON starts, XML spellings inside its strings are just data.
-                self.state = "content" if first.startswith("<") else "json"
+                # A JSON array and a call can both start with "[". Wait
+                # for the opening tag before treating the rest as calls.
+                tag = syntax.call_tag if self.policy is not None else None
+                if tag and len(first) < len(tag) and tag.startswith(first):
+                    break
+                self.state = "content" if tag and first.startswith(tag) else "json"
             if self.state == "json":
                 self._emit_content(self.pending, events)
                 self.pending = ""
@@ -815,11 +818,50 @@ class StreamingToolCallProjector:
                 close = syntax.name_close
                 if len(self.pending) < len(close) and close.startswith(self.pending):
                     break
-                if not self.written_name and not self.pending.startswith(close):
-                    self._not_a_call("", events)
+                if (
+                    not self.written_name or syntax.arguments == "object"
+                ) and not self.pending.startswith(close):
+                    self._not_a_call(self.written_name, events)
                     continue
                 self.pending = self.pending.removeprefix(close)
-                self.state = "body_prefix"
+                if syntax.arguments == "object":
+                    self.state = "object"
+                    self.object_depth = 0
+                    self.quoted = self.escaped = False
+                else:
+                    self.state = "body_prefix"
+                continue
+            if self.state == "object":
+                # A bare object ends at its matching brace, even when a
+                # parallel call follows it without a separator.
+                if not self.object_depth:
+                    self.pending = self.pending.lstrip()
+                    if not self.pending:
+                        break
+                    if not self.pending.startswith("{"):
+                        self._not_a_call(self.written_name + syntax.name_close, events)
+                        continue
+                    if self.streaming:
+                        self._start_call(events)
+                for i, char in enumerate(self.pending):
+                    if self.escaped:
+                        self.escaped = False
+                    elif char == "\\" and self.quoted:
+                        self.escaped = True
+                    elif char == '"':
+                        self.quoted = not self.quoted
+                    elif not self.quoted and char == "{":
+                        self.object_depth += 1
+                    elif not self.quoted and char == "}":
+                        self.object_depth -= 1
+                        if not self.object_depth:
+                            self._emit_argument(self.pending[: i + 1], events)
+                            self.pending = self.pending[i + 1 :]
+                            self._finish_call(events)
+                            break
+                else:
+                    self._emit_argument(self.pending, events)
+                    self.pending = ""
                 continue
             if self.state == "body_prefix":
                 # The object's name, as the template writes it, before the
@@ -926,6 +968,7 @@ class StreamingToolCallProjector:
         """Whether the output so far ends inside a call, past its opening."""
         return self.state in (
             "name",
+            "object",
             "arguments",
             "parameter",
             "value",
@@ -984,8 +1027,12 @@ class StreamingToolCallProjector:
             if self.state in ("arguments", "parameter"):
                 self.pending = ""
                 self._finish_call(events)
-            if self.state == "body_open" and not self.written_name:
-                self._not_a_call("", events)
+            if self.state == "object":
+                self._finish_call(events)
+            if self.state == "body_open" and (
+                not self.written_name or self.syntax.arguments == "object"
+            ):
+                self._not_a_call(self.written_name, events)
             if self.state in ("body_open", "body_prefix", "body_arguments", "body"):
                 text, self.pending = self.pending, ""
                 if self.state in ("body_open", "body_prefix"):

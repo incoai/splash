@@ -64,7 +64,15 @@ Inkling-2-Mini may still reason briefly. In Anthropic Messages, use `thinking`.
 
 ## Models
 
-Splash automatically selects a matching DFlash2 draft for each model below.
+[Mistral NemoChonk Nano Preview](docs/models.md#nemochonk-nano-preview) loads
+the original MXFP4 checkpoint and its built-in predictor. It serves one
+request at a time with up to 1,048,576 tokens shared by the prompt and reply.
+
+```bash
+splash serve --model mistralai/NemoChonk-Nano-95B-A7B-Preview
+```
+
+Splash automatically selects a matching DFlash2 draft for the models in this table.
 
 | Model | GGUF example | MLX example |
 | --- | --- | --- |
@@ -120,7 +128,7 @@ tokens when memory permits. To override a setting, pass it to `splash serve`.
 | `--max-cache-disk 16G` | Cap the SSD cache (auto: up to 32 GiB). Use `0` to disable. |
 | `--persistent-cache` | Keep the SSD cache across restarts. Off by default. |
 
-Qwen4-35B-A3B and Inkling-2-Mini default to BF16 activations. Other models
+Qwen4-35B-A3B, Inkling-2-Mini and NemoChonk Nano use BF16 by default. Other models
 use `auto`. Eligible models use the Neural Engine for prefill when faster.
 
 The server listens on localhost without authentication by default. For LAN
@@ -178,8 +186,8 @@ The next-token comparison used BF16 KV and `--disable-ane`.
 
 ## Design
 
-Each supported model pairs a trained DFlash2 draft with Metal kernels for its
-shapes. The runtime, scheduler, cache, and API are shared. Weights are
+Each model pairs a predictor with Metal kernels for its shapes. The scheduler
+and API are shared. Weights are
 converted to the kernels' layouts as they load, with no copy on disk; kernels
 ship precompiled, with no Xcode or local tuning required.
 [How Splash works](https://inco.ai/blog/splash/)

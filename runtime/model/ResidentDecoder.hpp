@@ -1,0 +1,59 @@
+#pragma once
+
+#include "model/Model.hpp"
+#include "model/NemoChonk.hpp"
+#include "model/WeightMemory.hpp"
+
+#include <unordered_map>
+
+namespace splash::model {
+
+// A target with its own predictor has no external draft. Its one lane owns
+// the recurrent state. After preemption the engine replays the committed
+// tokens, so no page alone is a reusable prompt.
+class ResidentDecoder final : public Model, public kv::ExtentStorage {
+public:
+  static constexpr uint32_t maximumContext = NemoChonk::maximumContext;
+  static constexpr uint32_t vocabulary = NemoChonk::vocabulary;
+  static constexpr uint32_t imagePatchPixels = NemoChonk::imagePatchPixels;
+  static uint64_t requiredBytes(uint32_t context);
+  ResidentDecoder(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context, uint32_t imagePatches);
+  ~ResidentDecoder() override;
+  [[nodiscard]] CommandLimits commandLimits() const noexcept override;
+  [[nodiscard]] StateAdmission begin(const ModelRequest &request) override;
+  void suspend(uint64_t id) override;
+  [[nodiscard]] StateAdmission resume(const ModelRequest &request) override;
+  void end(uint64_t id) override;
+  std::unique_ptr<StateRestore> beginRestore(uint64_t, uint32_t, std::shared_ptr<const CompositeState>,
+                                            bool, std::function<void()>) override;
+  void setDraftContextPlan(uint64_t, DraftContextPlan) override {}
+  std::shared_ptr<StateReservation> reserveState(uint64_t, uint32_t, metal::AllocationFailure &) override { return {}; }
+  std::shared_ptr<const CompositeState> snapshot(uint64_t) override { return {}; }
+  uint64_t releaseIdleBuffer(bool) noexcept override { return 0; }
+  std::optional<std::string> provideMask(uint64_t id, std::span<const uint32_t> words,
+                                         std::span<const uint32_t> forced) override;
+  std::unique_ptr<ModelBatchTicket> submit(const BatchPlan &plan, std::span<const ModelBatchItem> items,
+                                            std::function<void()> completion) override;
+
+  [[nodiscard]] ModelTelemetry telemetry() const noexcept { return telemetry_; }
+  WeightMemory &weightMemory() noexcept { return model_.weightMemory(); }
+
+  uint32_t pageCount() const noexcept override { return pages_; }
+  uint32_t extentPages() const noexcept override { return pages_; }
+  uint64_t bytesPerPage(kv::PageForm form) const noexcept override;
+  metal::AllocationResult allocateExtent(uint32_t extent, kv::PageForm form) override;
+  void releaseExtent(uint32_t extent) override;
+  void copyPages(std::span<const kv::PageCopy> copies) override;
+  void clearPages(std::span<const uint32_t> pages) override;
+
+private:
+  struct Sequence;
+  ModelTelemetry telemetry_;
+  uint32_t pages_;
+  bool allocated_ = false;
+  NemoChonk model_;
+  std::optional<uint64_t> active_;
+  std::unordered_map<uint64_t, std::unique_ptr<Sequence>> sequences_;
+};
+
+} // namespace splash::model

@@ -52,7 +52,7 @@ from . import families, gguf, hub, models
 
 GGUF_VISION = "vision/mmproj.gguf"
 LORA_FILES = ("adapter_config.json", "adapter_model.safetensors")
-TARGET_FORMATS = ("mlx-affine", "gguf")
+TARGET_FORMATS = ("mlx-affine", "gguf", "mistral")
 VISION_FORMATS = ("none", "safetensors", "gguf")
 RECORD_KEYS = {
     "version",
@@ -202,6 +202,7 @@ def verify_files(assembly, files, *, full=False, previous=None):
 
 def _well_formed(record):
     gguf_target = record.get("target_format") == "gguf"
+    mistral = record.get("target_format") == "mistral"
     sources = record.get("sources")
     files = record.get("files")
     return (
@@ -221,7 +222,11 @@ def _well_formed(record):
         and record["vision_format"] in VISION_FORMATS
         and (not gguf_target or models.is_hex_digest(record["metadata"], 64))
         and isinstance(sources, dict)
-        and set(sources) - {"tokenizer"} == {"target", "draft"}
+        and (
+            set(sources) == {"target"}
+            if mistral
+            else set(sources) - {"tokenizer"} == {"target", "draft"}
+        )
         and all(
             isinstance(source, dict)
             and set(source) == {"repo", "revision"}
@@ -253,7 +258,7 @@ def _well_formed(record):
 def _source_files(record):
     """Local components never become Hub-owned just because they are in
     a subdirectory of a source's snapshot."""
-    local_draft = record["sources"]["draft"]["revision"] is None
+    local_draft = record["sources"].get("draft", {}).get("revision") is None
     for name, entry in record["files"].items():
         if name.startswith("lora/") or (local_draft and name.startswith("draft/")):
             continue
@@ -334,12 +339,16 @@ def family(path: Path):
 
 
 def vocabulary(path: Path) -> int:
-    """The vocabulary the assembly path names serves: its DFlash2 draft's
-    (draft/config.json), which the engine refuses unless it is its target's
-    (ModelDescriptor.mm readDraftLayout)."""
-    size = models.read_json(Path(path) / "draft/config.json").get("vocab_size")
+    """The target's own vocabulary for an embedded predictor, otherwise
+    the draft's, which the engine checks against its target."""
+    config = (
+        "target/params.json"
+        if (Path(path) / "target/params.json").is_file()
+        else "draft/config.json"
+    )
+    size = models.read_json(Path(path) / config).get("vocab_size")
     if type(size) is not int or size <= 0:
-        raise models.ModelError(f"{path}/draft/config.json names no vocabulary size")
+        raise models.ModelError(f"{path}/{config} names no vocabulary size")
     return size
 
 

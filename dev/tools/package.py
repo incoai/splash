@@ -56,6 +56,7 @@ SERVER_FILES = (
     "chat_format.py",
     "tool_schema.py",
     "tokenization.py",
+    "tekken.py",
     "json_codec.py",
     "lru.py",
     "latency.py",

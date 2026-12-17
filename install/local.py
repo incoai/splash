@@ -153,8 +153,14 @@ def _prepare(target, draft, mmproj, lora, language_only, models_root):
             tokenizer, files = upstream.borrowed_tokenizer(
                 source, inspected.tokenizer, lambda: _release(inspected.tokenizer)
             )
-        repo = _draft(inspected.family, draft)
-        files |= upstream.draft_files(repo, inspected)
+        repo = None
+        if inspected.family.draft_repo is not None:
+            repo = _draft(inspected.family, draft)
+            files |= upstream.draft_files(repo, inspected)
+        elif draft or lora:
+            raise ModelError(
+                "a model with its own predictor takes no external draft or adapter"
+            )
     files |= {path: source.paths[name] for path, name in inspected.files.items()}
     files |= adapter
     record = upstream.assembly_record(
@@ -216,6 +222,10 @@ def _from_installation(args):
         or resolved.parent != root / ".resolved"
     ):
         raise ModelError(f"{link} is not an installation of {args.installed}")
+    if record["target_format"] == "mistral" and (args.lora or args.draft_model):
+        raise ModelError(
+            "a model with its own predictor takes no external draft or adapter"
+        )
     selected = {
         name: entry
         for name, entry in record["files"].items()
@@ -287,6 +297,8 @@ def _inspect(target, mmproj, language_only, scratch):
                     f"{mmproj} is a GGUF target's vision projector; an MLX "
                     "target keeps its vision tower in its checkpoint"
                 )
+            if upstream.is_mistral(repo):
+                return repo, upstream.mistral_target(repo, scratch, language_only)
             try:
                 inspected = upstream.with_text_fallback(
                     lambda text_only: upstream.mlx_target(repo, text_only, scratch),

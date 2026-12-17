@@ -1265,6 +1265,32 @@ def check_serve_arguments(parser, args):
         )
 
 
+# The single-lane resident target loads the published weights and keeps
+# all KV in memory. None means the option has no effect on this layout.
+RESIDENT_OPTIONS: dict[str, int | str | None] = {
+    "--max-concurrent-requests": 1,
+    "--max-cache-disk": 0,
+    "--expert-memory": "off",
+    "--kv-format": "bf16",
+    "--activations": "bf16",
+    "--verify-rows": "all",
+    "--loop-adapter": None,
+    "--chat-template-file": None,
+    "--persistent-cache": None,
+    "--cache-dir": None,
+    "--max-cache-disk-writes": None,
+    "--cache-history-spacing": None,
+    "--sparse-kv-memory": None,
+    "--ple-memory": None,
+    "--ple-file-cache": None,
+    "--state-format": None,
+    "--cached-states": None,
+    "--disable-ane": True,
+    "--recalibrate-ane": None,
+    "--weights": None,
+}
+
+
 def serve_argv(args):
     """The server's command line for the shared options `args` sets to other
     than their defaults; the server reads the defaults itself."""

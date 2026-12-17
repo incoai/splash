@@ -1,0 +1,193 @@
+"""Tekken chat, tool masks and image spans with a byte-only test vocabulary."""
+
+import base64
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from llguidance import LLMatcher
+
+from dev.tests import server_fixtures as fixtures
+from dev.tests.server.test_images import png_bytes
+from dev.tests.tool_output import put, streamed_arguments, tool_policy
+from server import images, tool_schema
+from server.chat_format import TEKKEN
+from server.errors import APIError
+from server.output import StreamingToolCallProjector
+from server.tekken import Tekken
+
+
+def tokenizer():
+    controls = {
+        0: "<unk> <s> </s> [INST] [/INST] [AVAILABLE_TOOLS] [/AVAILABLE_TOOLS]",
+        7: "[TOOL_RESULTS] [/TOOL_RESULTS] [TOOL_CALLS] [IMG] <pad> [IMG_BREAK] [IMG_END]",
+        14: "[PREFIX] [MIDDLE] [SUFFIX] [SYSTEM_PROMPT] [/SYSTEM_PROMPT] [TOOL_CONTENT]",
+        24: "[AUDIO] [BEGIN_AUDIO]",
+        32: "[ARGS] [CALL_ID] [THINK] [/THINK] [MODEL_SETTINGS] [/MODEL_SETTINGS]",
+    }
+    names = [f"<SPECIAL_{i}>" for i in range(38)]
+    for start, text in controls.items():
+        names[start : start + len(text.split())] = text.split()
+    vocab = [
+        dict(
+            rank=i, token_bytes=base64.b64encode(bytes([i])).decode(), token_str=chr(i)
+        )
+        for i in range(256)
+    ]
+    model = {
+        "config": dict(
+            pattern="(?s).",
+            num_vocab_tokens=1256,
+            default_vocab_size=1256,
+            default_num_special_tokens=1000,
+            version="v15",
+        ),
+        "vocab": vocab,
+        "special_tokens": [
+            dict(rank=i, token_str=name, is_control=True)
+            for i, name in enumerate(names)
+        ],
+        "image": dict(image_patch_size=14, max_image_size=1540, spatial_merge_size=2),
+        "model_settings_builder": {
+            "reasoning_effort": dict(
+                type="enum",
+                accepts_none=True,
+                default="high",
+                values=["low", "high", "max"],
+            )
+        },
+    }
+    with tempfile.TemporaryDirectory() as root:
+        path = Path(root) / "tekken.json"
+        path.write_text(json.dumps(model))
+        return Tekken(path)
+
+
+class TekkenTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tokenizer = tokenizer()
+        cls.app = fixtures.make_frontend(
+            cls.tokenizer,
+            None,
+            "test-model",
+            8192,
+            fixtures.FOREVER,
+            1,
+            vision=True,
+            chat_format=TEKKEN,
+            chat_templates=cls.tokenizer,
+            image_format=images.PIXTRAL_IMAGES,
+        )
+
+    def prepare(self, messages, **options):
+        return self.app.prepare(
+            dict(model="test-model", messages=messages, **options),
+            deadline=fixtures.FOREVER,
+        )
+
+    def test_control_text_is_not_an_image_or_a_tool(self):
+        text = "Où est [IMG] [TOOL_CALLS]?"
+        ids = self.prepare([dict(role="user", content=text)]).prompt_tokens
+        self.assertNotIn(10, ids)
+        self.assertNotIn(9, ids)
+        self.assertIn(text, self.tokenizer.decode(list(ids)))
+        self.assertEqual(list(ids[-2:]), [34, 35])
+
+    def test_image_rows_separated_and_counted(self):
+        part = dict(
+            type="image_url",
+            image_url={
+                "url": "data:image/png;base64,"
+                + base64.b64encode(png_bytes(83, 55)).decode()
+            },
+        )
+        messages = [
+            dict(role="user", content=[part, dict(type="text", text="compare"), part])
+        ]
+        job = self.prepare(messages)
+        self.assertEqual(len(job.image_spans), 2)
+        for span in job.image_spans:
+            self.assertEqual(
+                list(job.prompt_tokens[span.offset : span.offset + 8]),
+                [10, 10, 10, 12, 10, 10, 10, 13],
+            )
+        self.assertEqual(
+            len(job.prompt_tokens),
+            self.app.count_tokens({"messages": messages}, deadline=fixtures.FOREVER),
+        )
+
+    def test_strict_tool_uses_the_arguments_control(self):
+        city = dict(
+            type="object",
+            properties={"city": {"type": "string"}},
+            required=["city"],
+            additionalProperties=False,
+        )
+        tools = [
+            dict(
+                type="function",
+                function=dict(name="weather", parameters=city, strict=True),
+            )
+        ]
+        _, policy = tool_schema.normalize_tools(tools, "required", False)
+        grammar = tool_schema.tool_grammar(policy, False, chat_format=TEKKEN)
+        for arguments, valid in [('{"city":"Zürich"}', True), ('{"time":2}', False)]:
+            tokens = self.tokenizer.encode(
+                "[TOOL_CALLS]weather[ARGS]" + arguments, add_special_tokens=False
+            )
+            matcher = LLMatcher(self.tokenizer.grammar, grammar)
+            consumed = matcher.consume_tokens(tokens)
+            self.assertEqual(consumed and matcher.is_accepting(), valid)
+
+    def test_tool_history_requires_an_id(self):
+        call = dict(
+            type="function", function=dict(name="weather", arguments={"city": "Paris"})
+        )
+        messages = [
+            dict(role="user", content="Weather?"),
+            dict(role="assistant", content="", tool_calls=[call]),
+            dict(role="tool", tool_call_id="first", content="sunny"),
+        ]
+        with self.assertRaises(APIError):
+            self.prepare(messages)
+        call["id"] = "first"
+        self.assertIn(32, self.prepare(messages).prompt_tokens)
+
+    def test_inline_tool_declaration(self):
+        tool = dict(
+            type="function",
+            function=dict(name="weather", parameters=dict(type="object")),
+        )
+        job = self.prepare(
+            [dict(role="system", tools=[tool]), dict(role="user", content="Weather?")]
+        )
+        self.assertEqual(list(job.prompt_tokens).count(5), 1)
+
+    def test_nested_arguments_and_consecutive_calls_at_every_byte(self):
+        first = json.dumps({"inner": [{"data": 'x"}{\\'}]})
+        text = f"[TOOL_CALLS]weather[ARGS]{first}[TOOL_CALLS]weather[ARGS]{{}}"
+        policy = tool_policy({"weather": dict(type="object")})
+        for streaming in (False, True):
+            projector = StreamingToolCallProjector(
+                policy, "test", syntax=TEKKEN.call_syntax, streaming=streaming
+            )
+            events = put(projector, text, 1)
+            _, calls, owed = projector.finish(False)
+            self.assertEqual(
+                [call["function"]["arguments"] for call in calls], [first, "{}"]
+            )
+            self.assertEqual(streamed_arguments(events + owed), first + "{}")
+
+    def test_structured_array_keeps_quoted_calls_as_text(self):
+        text = '[{"literal":"[TOOL_CALLS]weather[ARGS]{}"}]'
+        for policy, syntax in [
+            (None, None),
+            (tool_policy({"weather": dict(type="object")}), TEKKEN.call_syntax),
+        ]:
+            projector = StreamingToolCallProjector(
+                policy, "test", structured=True, syntax=syntax
+            )
+            put(projector, text, 1)
+            self.assertEqual(projector.finish(False)[0], text)

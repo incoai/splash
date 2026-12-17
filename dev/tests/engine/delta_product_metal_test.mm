@@ -1,0 +1,163 @@
+#include "TestBuffers.hpp"
+#include "TestChecks.hpp"
+#include "model/Bfloat16.hpp"
+#include "ops/DeltaProduct.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstring>
+#include <iostream>
+#include <random>
+#include <stdexcept>
+#include <vector>
+
+namespace {
+
+using namespace splash::ops;
+using namespace splash::test;
+using splash::model::roundBfloat16;
+using splash::model::widenBfloat16;
+using splash::metal::CommandGraph;
+using splash::metal::MetalBackend;
+using splash::metal::MetalBuffer;
+
+struct Fixture {
+  MetalBackend &backend;
+  std::mt19937 rng{179};
+  DeltaProductWeights weights;
+  DeltaProductBuffers buffers;
+  static constexpr uint32_t rows = 9;
+
+  MetalBuffer values(uint64_t count, float base = 0.0F) {
+    auto b = sharedBuffer(backend, count * 2);
+    auto *x = static_cast<uint16_t *>(b.contents());
+    for (uint64_t i = 0; i < count; ++i) x[i] = roundBfloat16(base + float(int(rng() % 41) - 20) / 32);
+    return b;
+  }
+
+  explicit Fixture(MetalBackend &device) : backend(device) {
+    for (uint32_t i = 0; i < 3; ++i) {
+      const auto width = DeltaProduct::widths[i];
+      weights.convolution[i] = values(width * GDP_TAPS);
+      buffers.projected[i] = values(width * rows);
+      buffers.convolved[i] = sharedBuffer(backend, width * rows * 4);
+    }
+    weights.logA = values(GDP_HEADS);
+    weights.bias = values(GDP_HEADS);
+    weights.norm = values(GDP_OUTPUT, 1.0F);
+    buffers.strength = values(GDP_HEADS * GDP_STEPS * rows);
+    buffers.decay = values(GDP_HEADS * rows);
+    buffers.gate = values(GDP_OUTPUT * rows);
+    buffers.recurrent = sharedBuffer(backend, GDP_OUTPUT * rows * 4);
+    buffers.output = sharedBuffer(backend, GDP_OUTPUT * rows * 2);
+  }
+
+  DeltaProductState initial(uint32_t slots = 1) {
+    DeltaProductState s;
+    s.memory = sharedBuffer(backend, slots * DeltaProduct::stateBytes);
+    std::memset(s.memory.contents(), 0, s.memory.sizeBytes());
+    for (uint32_t i = 0; i < 3; ++i) {
+      s.history[i] = sharedBuffer(backend, slots * DeltaProduct::widths[i] * (GDP_TAPS - 1) * 2);
+      std::memset(s.history[i].contents(), 0, s.history[i].sizeBytes());
+    }
+    return s;
+  }
+
+  void run(const DeltaProductState &state, uint32_t offset, uint32_t count, bool capture = false) {
+    auto b = buffers;
+    auto part = [&](MetalBuffer &buffer) {
+      const uint64_t stride = buffer.sizeBytes() / rows;
+      buffer = backend.view(buffer, offset * stride, count * stride);
+    };
+    for (auto &x : b.projected) part(x);
+    part(b.strength);
+    part(b.decay);
+    part(b.gate);
+    part(b.output);
+    CommandGraph graph;
+    DeltaProduct::add(graph, weights, state, b, count, capture);
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+  }
+};
+
+float value(const MetalBuffer &b, uint32_t i) { return widenBfloat16(static_cast<const uint16_t *>(b.contents())[i]); }
+
+void verify(Fixture &f) {
+  const auto full = f.initial();
+  f.run(full, 0, Fixture::rows);
+  const auto &b = f.buffers;
+  const auto &w = f.weights;
+  const auto *output = static_cast<const uint16_t *>(b.output.contents());
+  const std::vector<uint16_t> reference(output, output + GDP_OUTPUT * Fixture::rows);
+  // A scalar column of every head, across all three reflections and every token.
+  for (uint32_t h = 0; h < GDP_HEADS; ++h) {
+    std::array<double, GDP_KEY> memory{};
+    const uint32_t col = h * 5 % GDP_VALUE;
+    for (uint32_t t = 0; t < Fixture::rows; ++t) {
+      const uint32_t r = t * GDP_HEADS + h;
+      const double decay = std::exp(-std::exp(double(value(w.logA, h))) *
+                                    std::log1p(std::exp(double(value(b.decay, r) + value(w.bias, h)))));
+      for (auto &v : memory) v *= decay;
+      const auto *keys = static_cast<const float *>(b.convolved[1].contents());
+      const auto *values = static_cast<const float *>(b.convolved[2].contents());
+      for (uint32_t j = 0; j < GDP_STEPS; ++j) {
+        const uint32_t step = r * GDP_STEPS + j;
+        const double beta = 1.0 / (1.0 + std::exp(-double(value(b.strength, step))));
+        const float *key = keys + step * GDP_KEY;
+        double prediction = 0;
+        for (uint32_t d = 0; d < GDP_KEY; ++d) prediction += memory[d] * key[d];
+        const double update = beta * (values[step * GDP_VALUE + col] - prediction);
+        for (uint32_t d = 0; d < GDP_KEY; ++d) memory[d] += key[d] * update;
+      }
+    }
+    const auto *actual = static_cast<const float *>(full.memory.contents()) + (h * GDP_VALUE + col) * GDP_KEY;
+    for (uint32_t d = 0; d < GDP_KEY; ++d)
+      require(std::abs(actual[d] - memory[d]) < 1e-5, "delta product differs from scalar state");
+  }
+
+  const auto split = f.initial();
+  std::memset(b.output.contents(), 0, b.output.sizeBytes());
+  f.run(split, 0, 5);
+  f.run(split, 5, 1);
+  f.run(split, 6, 3);
+  require(std::equal(reference.begin(), reference.end(), output), "chunking changed gated rows");
+  require(!std::memcmp(full.memory.contents(), split.memory.contents(), DeltaProduct::stateBytes),
+          "chunking changed the recurrent state");
+  for (uint32_t i = 0; i < 3; ++i) {
+    const auto bytes = split.history[i].sizeBytes();
+    const auto *raw = static_cast<const uint8_t *>(b.projected[i].contents());
+    require(!std::memcmp(split.history[i].contents(), raw + b.projected[i].sizeBytes() - bytes, bytes),
+            "convolution lost the tail");
+  }
+  for (uint32_t kept = 1; kept <= 4; ++kept) {
+    const auto speculative = f.initial(4);
+    f.run(speculative, 0, 3);
+    f.run(speculative, 3, 4, true);
+    DeltaProduct::commit(speculative, kept);
+    f.run(speculative, 3 + kept, Fixture::rows - 3 - kept);
+    require(!std::memcmp(full.memory.contents(), speculative.memory.contents(), DeltaProduct::stateBytes),
+            "rejected proposals changed the next recurrent state");
+    require(std::equal(reference.begin(), reference.end(), output), "rejected proposals changed the next output");
+  }
+  CommandGraph refused;
+  rejects([&] { DeltaProduct::add(refused, w, split, b, Fixture::rows + 1); }, "delta projection buffer",
+          "short projection accepted");
+  require(refused.empty(), "invalid inputs left work in the graph");
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+  try {
+    if (argc != 2) throw std::invalid_argument("usage: delta-product METALLIB");
+    MetalBackend backend(argv[1]);
+    Fixture f(backend);
+    verify(f);
+    std::cout << "delta product passed\n";
+    return 0;
+  } catch (const std::exception &error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+  }
+}

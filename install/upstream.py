@@ -643,6 +643,8 @@ def inspect_target(repo, variant, language_only, scratch):
             n.endswith(".safetensors") for n in repo.files
         ):
             return _gguf_target(repo, variant, text_only, into)
+        if is_mistral(repo):
+            return mistral_target(repo, into, text_only)
         return mlx_target(repo, text_only, into)
 
     try:
@@ -707,7 +709,7 @@ def prepared_tower(target, paths, scratch, text):
     where it refuses, for a family that serves text instead
     (ModelFamily.text_fallback), text(), its text target, the refusal its
     vision_note; another family's refusal stands."""
-    if target.vision_format == "none":
+    if target.vision_format == "none" or target.format == "mistral":
         return target
     try:
         check_vision(target, paths, scratch)
@@ -795,6 +797,32 @@ def gguf_target(repo, names, scratch, *, projector=None):
         files[assembly.GGUF_VISION] = name
         vision_format = "gguf"
     return Target("gguf", vision_format, config, target, family, files)
+
+
+def is_mistral(repo):
+    return {"params.json", "tekken.json"} <= repo.files
+
+
+def mistral_target(repo, scratch, text_only):
+    """Check Mistral's consolidated shard headers, including the embedded predictor."""
+    shards = sorted(
+        n for n in repo.files if "/" not in n and n.endswith(".safetensors")
+    )
+    if not shards:
+        raise models.ModelError("a Mistral checkpoint needs safetensors shards")
+    headers = safetensors_headers(repo, shards, scratch)
+    config = headers / "params.json"
+    config.write_bytes(repo.file("params.json").read_bytes())
+    vision = "none" if text_only else "safetensors"
+    family = check_model("mistral", vision, config, headers=headers)
+    files = {
+        "target/params.json": "params.json",
+        "tokenizer/tekken.json": "tekken.json",
+    }
+    files.update({f"target/{name}": name for name in shards})
+    if not text_only:
+        files["vision/params.json"] = "params.json"
+    return Target("mistral", vision, config, headers, family, files)
 
 
 def mlx_target(repo, language_only, scratch):
@@ -1529,14 +1557,16 @@ def _install(
         # holding the tower and text tensors, downloads once.
         names = set(target.files.values())
         following = sum(size for size, _ in repo.missing(names))
-        draft, files = _draft(target, installed, draft, following)
+        files = {}
+        if draft is not None:
+            draft, files = _draft(target, installed, draft, following)
         files |= borrowed
         vision = "disabled" if target.vision_format == "none" else "enabled"
         if target.vision_note:
             vision += f" ({target.vision_note})"
         print(
             f"Installing {selection.model} as {target.family.name} ({target.format}); "
-            f"draft {draft.name}; vision {vision}.",
+            f"draft {draft.name if draft else 'built in'}; vision {vision}.",
             flush=True,
         )
         downloaded = repo.download(names)
@@ -1565,7 +1595,7 @@ def _install(
         files,
         keep_tower=keep_tower,
     )
-    return draft
+    return draft or repo
 
 
 def _tokenizer(release, repo, installed, selection):
@@ -1627,8 +1657,10 @@ def assembly_record(model, target, repo, draft, installed=None, tokenizer=None):
         "family": target.family.name,
         "target_format": target.format,
         "vision_format": target.vision_format,
-        "sources": {"target": repo.identity(), "draft": draft.identity()},
+        "sources": {"target": repo.identity()},
     }
+    if draft is not None:
+        record["sources"]["draft"] = draft.identity()
     if tokenizer is not None:
         record["sources"]["tokenizer"] = tokenizer.identity()
     if target.vision_note and repo.listed:
@@ -1678,6 +1710,10 @@ def _reasoning(family, files):
     os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")
     from server import chat_templates
 
+    if "tokenizer/tekken.json" in files:
+        from server.tekken import Tekken
+
+        return Tekken.reasoning
     with tempfile.TemporaryDirectory(prefix="splash-tokenizer-") as scratch:
         try:
             for name, path in files.items():
@@ -1854,8 +1890,8 @@ def _changes(installed, family, draft):
     if family is None:
         return [f"no supported family is named {installed['family']}"]
     changes = []
-    recorded = installed["sources"]["draft"]
-    if draft.identity() != recorded:
+    recorded = installed["sources"].get("draft")
+    if draft and draft.identity() != recorded:
         changes.append(
             f"{draft.name} moved from {recorded['revision'][:12]} to {draft.revision[:12]}"
             if draft.name == recorded["repo"]
@@ -1887,7 +1923,13 @@ def _resolve_draft(family, selection, installed, target):
     a draft the family named before where the cache lacks its own
     (family_draft), and a --draft-revision commit may be one of such a
     draft's (_draft_names)."""
-    recorded = installed and installed["sources"]["draft"]
+    if family.draft_repo is None:
+        if selection.draft_model or selection.draft_revision:
+            raise models.ModelError(
+                "a model with its own predictor takes no external draft"
+            )
+        return None
+    recorded = installed and installed["sources"].get("draft")
     asked = target.listed
     if recorded and not asked:
         return hub.Repository(recorded["repo"], recorded["revision"], frozenset())

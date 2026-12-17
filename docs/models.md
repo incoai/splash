@@ -2,8 +2,8 @@
 
 ## Upstream model loading
 
-A target is identified by its own configuration: an MLX `config.json`, or the
-one `gguf.model_config` derives from the selected GGUF's header, read with a
+Splash identifies a target from its MLX `config.json`, its native Mistral
+`params.json`, or the configuration `gguf.model_config` derives from the selected GGUF's header, read with a
 few HTTP range requests. Before any weight file is downloaded, the installer
 runs the engine's own check on it, `model-check` (`build/splash model-check`
 in a checkout, `engine/splash model-check` in a packaged installation), which
@@ -39,7 +39,7 @@ which must not be quantized (`VisionLoader.cpp`), are refused before the
 download where their names keep a quantized module's scales, and their
 types are checked once its files have downloaded ([Vision](#vision)) and at
 every load.
-`families.FAMILIES` names the draft trained for each family (incoai's;
+`families.FAMILIES` names each external draft (incoai's;
 `incoai/Qwen4-35B-A3B-DFlash2` is a fine-tune of RadixArk's
 `RadixArk/Qwen4-35B-A3B-Dflash2`); repository names and model-card `base_model`
 fields play no part. Families of one model type, Qwen3.6-35B-A3B and
@@ -111,6 +111,41 @@ can also serve text only with these overrides. The app downloads and
 updates a model with Text only on as its `--language-only` installation, and
 lists the model installed so alone as it lists one installed without it;
 deleting it in the app removes every installation of the model.
+
+## NemoChonk Nano Preview
+
+Use the [original checkpoint](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
+or point `--model-dir` at a local copy. The directory needs `params.json`,
+`tekken.json` and all four `consolidated-*.safetensors` shards. The same
+shards contain the vision encoder and the predictor.
+
+```sh
+./splash serve --model mistralai/NemoChonk-Nano-95B-A7B-Preview \
+  --model-dir "$MODEL_DIR" --offline --max-context 1048576
+```
+
+The Metal engine keeps the weights and KV in unified memory. At full
+context the startup reservation is about 72 GiB, plus the memory macOS and
+other applications need. A smaller `--max-context` reduces the KV store.
+`--language-only` skips the vision encoder. Each request starts with empty
+recurrent state and runs alone. Additional requests queue. There is no SSD
+spill, prefix reuse, external draft or LoRA adapter for this target.
+
+The target alternates gated delta products and sparse multi-query attention.
+After the first 2,048 positions each query selects up to 2,048 keys from
+its entire causal history. Target KV and index values round to block-scaled
+FP8 precision and occupy BF16 storage. The routed experts use the original
+MXFP4 codes. For greedy text generation the built-in predictor proposes up
+to three tokens. The target checks the proposals together and retains the
+recurrent state of the accepted prefix. Sampling, grammar constraints and
+image prompts use target-only decoding.
+
+The server uses Tekken v15 for chat and tool history. Direct answers and
+greedy decoding are the defaults. Set `reasoning_effort` to `low`, `high`
+or `max` for reasoning. Images use a 14-pixel patch grid with 2×2 merging,
+a 1,540-pixel long-side limit and one separator per merged row. Resizing uses
+Pillow's box filter and 8-bit RGB on the wire, so pixels can differ from the
+reference's floating-point area interpolation.
 
 ## MLX targets
 

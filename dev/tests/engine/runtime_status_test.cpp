@@ -71,8 +71,8 @@ MemoryAuditResult audit(const EngineMemoryPlan &memoryPlan) {
 // unless one is given.
 std::string statusOf(const EngineMemoryPlan &memoryPlan, const StatusSample &sample, const WarmupReport &warmup = {},
                      const MemoryAuditResult &memoryAudit = {}, const engine::RuntimeCacheIdentity &identity = {}) {
-  return runtimeStatusJson(
-      {.plan = memoryPlan, .cacheIdentity = identity, .warmup = warmup, .memoryAudit = memoryAudit}, sample);
+  const StatusStart start{.plan = memoryPlan, .cacheIdentity = identity, .warmup = warmup, .memoryAudit = memoryAudit};
+  return runtimeStatusJson(sample, &start);
 }
 
 // What one status document is written from: what the start fixed, and a
@@ -535,6 +535,26 @@ void testStatusVariants(const char *goldenPath) {
   const std::string expected{std::istreambuf_iterator<char>(golden), {}};
   require(golden && documents == expected,
           std::string(goldenPath) + " is not the variant documents, which are now:\n" + documents);
+}
+
+void testFixedMemoryStatus() {
+  StatusSample sample;
+  sample.memoryGovernor.limitBytes = kGiB;
+  sample.metalMemory.allocatedBytes = kGiB;
+  sample.engine.cancelled = 3;
+  sample.metrics.prefillInputTokens = 4097;
+  const auto status = runtimeStatusJson(sample);
+  require(status.find("\"ready\":true") != std::string::npos && status.find("\"cancelled\":3") != std::string::npos &&
+              status.find("\"prefill_input_tokens\":4097") != std::string::npos &&
+              status.find("\"memory_plan\"") == std::string::npos,
+          "fixed-size target did not report real request counters and readiness");
+  sample.metalMemory.allocatedBytes++;
+  require(runtimeStatusJson(sample).find("\"ready\":false") != std::string::npos,
+          "fixed-size target exceeded its memory budget");
+  sample.metalMemory.allocatedBytes--;
+  sample.memoryGovernor.pressure = MemoryPressure::Critical;
+  require(runtimeStatusJson(sample).find("\"ready\":false") != std::string::npos,
+          "critical pressure did not stop admission");
 }
 
 void testCurrentReadinessAndSimultaneousPeak() {
@@ -1133,6 +1153,7 @@ int main(int argc, char **argv) {
   try {
     testCleanRuntimeStatus(argv[1]);
     testStatusVariants(argv[2]);
+    testFixedMemoryStatus();
     testCurrentReadinessAndSimultaneousPeak();
     testWarmupStepsReportMeasurementTruth();
     testMemoryPressureTelemetry();

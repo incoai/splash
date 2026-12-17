@@ -1,0 +1,87 @@
+#pragma once
+
+#include "metal/CommandGraph.hpp"
+#include "metal/abi/LatentExperts.h"
+#include "ops/DeltaProduct.hpp"
+#include "ops/DenseLinear.hpp"
+
+namespace splash::ops {
+
+struct TextMatrix final {
+  metal::MetalBuffer values;
+  uint32_t outputs, inputs;
+};
+
+struct WideReader final {
+  metal::MetalBuffer read, norm;
+};
+
+struct WideWriter final {
+  metal::MetalBuffer write, retention;
+};
+
+struct ExpertMatrix final {
+  metal::MetalBuffer codes, scales;
+};
+
+struct LatentWeights final {
+  TextMatrix gate, down, up;
+  metal::MetalBuffer bias, norm;
+  ExpertMatrix expand, contract;
+};
+
+struct SparseWeights final {
+  TextMatrix q, k, v, out;
+  TextMatrix indexQ, indexK, heads;
+  metal::MetalBuffer normQ, biasQ, normK, biasK;
+};
+
+struct PredictionWeights final {
+  metal::MetalBuffer normE, normH;
+  TextMatrix projection;
+  metal::MetalBuffer attentionNorm, shortcutNorm, ffnNorm, outputNorm;
+  SparseWeights attention;
+  TextMatrix up, down;
+  LatentWeights routed;
+};
+
+enum class SparsePass { Target, Prediction, PredictionCache };
+
+struct SparseHistory final {
+  metal::MetalBuffer keys, values, index;
+};
+
+// Scratch belongs to one command at a time. Each layer consumes the preceding
+// layer's residuals in place. The routed path's input survives the mixer.
+class HybridText final {
+public:
+  HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t context);
+  void embed(metal::CommandGraph &graph, const metal::MetalBuffer &tokens, const metal::MetalBuffer &table,
+             uint32_t rows) const;
+  void read(metal::CommandGraph &graph, const WideReader &reader, const metal::MetalBuffer &out, uint32_t rows) const;
+  void write(metal::CommandGraph &graph, const WideWriter &writer, uint32_t rows) const;
+  void project(metal::CommandGraph &graph, const TextMatrix &matrix, const metal::MetalBuffer &input,
+               const metal::MetalBuffer &out, uint32_t rows, bool floatOutput = false) const;
+  void dense(metal::CommandGraph &graph, const TextMatrix &up, const TextMatrix &down, uint32_t rows) const;
+  void routed(metal::CommandGraph &graph, const LatentWeights &weights, uint32_t rows) const;
+  void attention(metal::CommandGraph &graph, const SparseWeights &weights, const SparseHistory &cache,
+                 uint32_t offset, uint32_t rows, SparsePass pass = SparsePass::Target) const;
+  void predict(metal::CommandGraph &graph, const PredictionWeights &weights, const SparseHistory &cache,
+               const metal::MetalBuffer &ids, const metal::MetalBuffer &embedding, const metal::MetalBuffer &hidden,
+               uint32_t offset, uint32_t rows, bool cacheOnly) const;
+  void propose(metal::CommandGraph &graph, const TextMatrix &head, const metal::MetalBuffer &id) const;
+
+  metal::MetalBuffer prediction;
+
+  metal::MetalBuffer streams, input, shortcut, update, pages;
+  DeltaProductBuffers delta;
+
+private:
+  metal::MetalBackend &backend_;
+  DenseLinear linear_;
+  uint32_t capacity_, context_;
+  metal::MetalBuffer zeros_, expanded_, latent_, logits_, routes_, grouped_, scales_, expertHidden_, expertOut_, routedOut_;
+  metal::MetalBuffer queries_, keys_, values_, indexQ_, indexK_, indexHeads_, scores_, positions_;
+};
+
+} // namespace splash::ops

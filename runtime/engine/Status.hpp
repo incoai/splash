@@ -36,8 +36,7 @@ struct WarmupReport {
   std::string maximumPrefillDetail;
 };
 
-// What the start fixed, which every status document reports: held by
-// reference, so a StatusStart lives no longer than the values it names.
+// Targets with a resource plan also report its start-time measurements.
 struct StatusStart final {
   const EngineMemoryPlan &plan;
   const RuntimeCacheIdentity &cacheIdentity;
@@ -80,6 +79,6 @@ struct StatusSample final {
 };
 
 // Single source for /status and native protocol status events.
-[[nodiscard]] std::string runtimeStatusJson(const StatusStart &start, const StatusSample &sample);
+[[nodiscard]] std::string runtimeStatusJson(const StatusSample &sample, const StatusStart *start = nullptr);
 
 } // namespace splash::engine
