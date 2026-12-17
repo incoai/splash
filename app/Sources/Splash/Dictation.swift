@@ -41,13 +41,24 @@ final class Dictation {
         status = .requesting
         let id = UUID()
         session = id
-        Task { @MainActor [weak self] in
-            let refusal = await Self.authorizationProblem()
-            guard let self, self.session == id, self.status == .requesting else { return }
-            if let refusal {
-                self.fail(refusal)
-            } else {
-                self.begin()
+        SFSpeechRecognizer.requestAuthorization { [weak self] authorization in
+            let refusal = Self.speechProblem(authorization)
+            Task { @MainActor [weak self] in
+                guard let self, self.session == id, self.status == .requesting else { return }
+                if let refusal {
+                    self.fail(refusal)
+                    return
+                }
+                AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.session == id, self.status == .requesting else { return }
+                        if granted {
+                            self.begin()
+                        } else {
+                            self.fail("Microphone access is off for Splash. Turn it on in System Settings › Privacy & Security › Microphone.")
+                        }
+                    }
+                }
             }
         }
     }
@@ -77,12 +88,9 @@ final class Dictation {
         error = message
     }
 
-    private static func authorizationProblem() async -> String? {
-        let speech: SFSpeechRecognizerAuthorizationStatus = await withCheckedContinuation { continuation in
-            SFSpeechRecognizer.requestAuthorization { continuation.resume(returning: $0) }
-        }
+    private nonisolated static func speechProblem(_ speech: SFSpeechRecognizerAuthorizationStatus) -> String? {
         switch speech {
-        case .authorized: break
+        case .authorized: return nil
         case .denied:
             return "Speech recognition is off for Splash. Turn it on in System Settings › Privacy & Security › Speech Recognition."
         case .restricted:
@@ -92,13 +100,6 @@ final class Dictation {
         @unknown default:
             return "Speech recognition permission wasn’t granted."
         }
-        let microphone: Bool = await withCheckedContinuation { continuation in
-            AVCaptureDevice.requestAccess(for: .audio) { continuation.resume(returning: $0) }
-        }
-        guard microphone else {
-            return "Microphone access is off for Splash. Turn it on in System Settings › Privacy & Security › Microphone."
-        }
-        return nil
     }
 
     private func begin() {
