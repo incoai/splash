@@ -146,10 +146,13 @@ struct SplashAttentionSequence {
   uint32_t first_slot;
   uint32_t block_stride;
   uint32_t block_list;
+  // With trees: the block's rows attend all block rows (a bidirectional draft
+  // block) rather than only their ancestors and causal predecessors.
+  uint32_t bidirectional;
 };
 
-static_assert(sizeof(SplashAttentionSequence) == 44,
-              "Attention sequences are 44 bytes on both sides");
+static_assert(sizeof(SplashAttentionSequence) == 48,
+              "Attention sequences are 48 bytes on both sides");
 
 // A dispatch's sequences of a command of `rows` packed rows, in tile order,
 // the command's from first_sequence on (its sequence s is entry
@@ -184,7 +187,7 @@ struct SplashAttentionParams {
   SplashAttentionSequence sequence[SPLASH_MAXIMUM_BATCH_WIDTH];
 };
 
-static_assert(sizeof(SplashAttentionParams) == 32 + 44 * SPLASH_MAXIMUM_BATCH_WIDTH,
+static_assert(sizeof(SplashAttentionParams) == 32 + 48 * SPLASH_MAXIMUM_BATCH_WIDTH,
               "Attention parameters are the same size on both sides");
 
 // The commit of each lane's accepted path after a decode step

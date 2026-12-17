@@ -204,7 +204,7 @@ struct ModelMemoryProfile final {
   // its routed experts stream (model::kPrefillGroupChunks chunks), zero for
   // a chunk's (kvWindowFloorBlocks).
   uint32_t commandPages = 0;
-
+  bool selfDrafting = false; // A SoloSpec target drafts with itself and loads no DFlash2 draft.
   [[nodiscard]] std::optional<std::string> validationError() const;
   [[nodiscard]] uint64_t fixedRuntimeBytes() const;
 };

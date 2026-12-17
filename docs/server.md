@@ -209,7 +209,7 @@ paths for `--model-dir`, `--draft-model`, `--mmproj`, `--lora` and
 | `--model` | Required | The upstream model, `OWNER/REPO`, or a GGUF's `OWNER/REPO:VARIANT`; with `--model-dir`, the name the API reports. See [upstream model loading](models.md#upstream-model-loading). |
 | `--model-dir` | None | Prepare a local GGUF file or GGUF/MLX model directory without the Hub. See [local model files](models.md#local-model-files). |
 | `--mmproj` | None | A local GGUF target's vision projector; requires `--model-dir`. |
-| `--lora` | None | A local PEFT LoRA adapter directory for a Hub or local model. Splash applies the adapter at runtime. See [LoRA adapters](models.md#lora-adapters). |
+| `--lora` | None | A local PEFT LoRA adapter directory for a Hub or local model. Splash applies the adapter at runtime, or uses a SoloSpec release (`litetree/` beside the adapter) for drafting. See [LoRA adapters](models.md#lora-adapters) and [SoloSpec](models.md#solospec-drafting-adapters). |
 | `--revision` | Default branch | Select an upstream target branch, tag, or commit. See [revisions](#revisions). |
 | `--draft-model` | The family's released DFlash2 draft | A compatible repository or local directory containing the draft's BF16 weights, even for a quantized target. Splash quantizes the draft projections at load time. See [drafts](models.md#drafts). |
 | `--draft-revision` | The draft repository's default branch | A draft branch, tag or commit; a 40-hex commit pins the draft ([Revisions](#revisions)). |

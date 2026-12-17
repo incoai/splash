@@ -335,6 +335,9 @@ public:
   void updateLengths(uint32_t lane, QwenLogicalLengths lengths);
   void swapParity(uint32_t lane);
   void swapDecodeParity(uint32_t lane, uint32_t path);
+  // SoloSpec: after its verify command folded the accepted path into the next
+  // cell, make that cell current and clear the deferred pending path.
+  void adoptDecodeFold(uint32_t lane);
 
   // Stores committed state into a pooled or newly admitted cache slot while
   // the lane retains its own cells; it throws for a lane with pending rows,

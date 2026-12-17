@@ -28,6 +28,8 @@ def pinned_adapter(snapshot, folder):
     prefix = folder.relative_to(snapshot).as_posix() + "/"
     names = {prefix + name for name in assembly.LORA_FILES}
     record = models.read_json(_manifest(snapshot, "lora", prefix))
+    if any(key.startswith(prefix + "litetree/") for key in record):
+        names |= {prefix + name for name in assembly.SOLOSPEC_FILES}
     return record.keys() == names and all((snapshot / name).is_file() for name in names)
 
 
@@ -104,14 +106,32 @@ def _files(repo, kind, prefix):
     # Check the small config before fetching any weights. In particular,
     # a target can have the same checkpoint filenames as a draft.
     if kind == "lora":
-        config, weights = (prefix + name for name in assembly.LORA_FILES)
-        if missing := {config, weights} - repo.files:
+        config, adapter = (prefix + name for name in assembly.LORA_FILES)
+        if missing := {config, adapter} - repo.files:
             raise models.ModelError(
                 f"{repo.name} lacks PEFT LoRA files: {', '.join(sorted(missing))}"
             )
         if models.read_json(repo.file(config)).get("peft_type") != "LORA":
             raise models.ModelError(f"{repo.name} is not a PEFT LoRA adapter")
-        return config, {weights}
+        head_config = prefix + assembly.SOLOSPEC_FILES[0]
+        head = prefix + assembly.SOLOSPEC_FILES[1]
+        if head_config in repo.files or head in repo.files:
+            if head_config not in repo.files or head not in repo.files:
+                raise models.ModelError(
+                    f"{repo.name} has an incomplete SoloSpec head (needs "
+                    + " and ".join(assembly.SOLOSPEC_FILES)
+                    + ")"
+                )
+            cfg = models.read_json(repo.file(head_config))
+            if (
+                not isinstance(cfg, dict)
+                or not {"K", "d_embed", "d_h", "depth", "hid", "m_h", "r"} <= cfg.keys()
+            ):
+                raise models.ModelError(
+                    f"{repo.name} has an invalid SoloSpec head configuration"
+                )
+            return config, {adapter, head}
+        return config, {adapter}
 
     config = "config.json"
     if models.read_json(repo.file(config)).get("architectures") != [
@@ -138,6 +158,34 @@ def _check_weights(path, kind):
                 if any(file.get_slice(n).get_dtype() != "BF16" for n in names):
                     raise models.ModelError(
                         f"a DFlash2 draft needs BF16 weights: {path.name}"
+                    )
+            elif path.name == "head.safetensors":
+                expected = {
+                    "M.weight",
+                    "T",
+                    "Wh.weight",
+                    "Wm.weight",
+                    "Wu.weight",
+                    "Wv.weight",
+                    "bn",
+                    "eq",
+                    "g",
+                    "gh",
+                    "log_a",
+                    "mlp.0.bias",
+                    "mlp.0.weight",
+                    "mlp.2.bias",
+                    "mlp.2.weight",
+                    "q.weight",
+                    "w.weight",
+                }
+                if set(names) != expected:
+                    raise models.ModelError(
+                        f"unexpected SoloSpec LiteTree tensors in {path.name}"
+                    )
+                if any(file.get_slice(n).get_dtype() != "F32" for n in names):
+                    raise models.ModelError(
+                        f"a SoloSpec LiteTree head needs F32 weights: {path.name}"
                     )
             else:
                 for side in ("A", "B"):

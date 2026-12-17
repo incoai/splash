@@ -36,6 +36,9 @@ struct ChunkedPrefillParams final {
   uint32_t chunk_tokens = 0;
   uint32_t chunk_stride = 0;
   uint32_t page_table_entries = 0;
+  // A SoloSpec draft block: its rows attend every row of the block as well as
+  // its visible history (requires tree rows whose ancestor masks cover them).
+  bool bidirectional = false;
 };
 
 inline constexpr uint32_t kChunkedPrefillMaximumRows = SPLASH_PREFILL_TOKEN_BUDGET;

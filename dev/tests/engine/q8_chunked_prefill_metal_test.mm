@@ -936,7 +936,7 @@ void testBatchedStore(id<MTLDevice> device, id<MTLCommandQueue> queue,
 }
 
 void testContract() {
-  static_assert(sizeof(SplashAttentionSequence) == 44);
+  static_assert(sizeof(SplashAttentionSequence) == 48);
   static_assert(offsetof(SplashAttentionSequence, committed_tokens) == 0);
   static_assert(offsetof(SplashAttentionSequence, row_bound) == 4);
   static_assert(offsetof(SplashAttentionSequence, layout_row) == 8);
@@ -948,8 +948,9 @@ void testContract() {
   static_assert(offsetof(SplashAttentionSequence, first_slot) == 32);
   static_assert(offsetof(SplashAttentionSequence, block_stride) == 36);
   static_assert(offsetof(SplashAttentionSequence, block_list) == 40);
+  static_assert(offsetof(SplashAttentionSequence, bidirectional) == 44);
   static_assert(offsetof(SplashAttentionParams, kv) == 24 && offsetof(SplashAttentionParams, sequence) == 32 &&
-                sizeof(SplashAttentionParams) == 32 + 44 * SPLASH_MAXIMUM_BATCH_WIDTH);
+                sizeof(SplashAttentionParams) == 32 + 48 * SPLASH_MAXIMUM_BATCH_WIDTH);
   ChunkedPrefillParams params{129, 8, 32, 5};
   require(chunkedPrefillValidationError(params).empty(),
           "partial committed page must be a valid direct-Q8 input");
@@ -967,9 +968,11 @@ void testContract() {
           kPageTokens};
   require(chunkedPrefillValidationError(finalCycle).empty(),
           "the final cycle's verification rows exceeded physical KV scratch");
-  ++finalCycle.committed_tokens;
+  // A SoloSpec draft block gives the physical scratch its 32-row allowance.
+  finalCycle.committed_tokens = splash::kv::kMaximumLogicalTokens + SPLASH_SOLOSPEC_BLOCK_ROWS -
+                                SPLASH_TARGET_VERIFY_ROWS + 1;
   require(chunkedPrefillValidationError(finalCycle) == "context_out_of_range",
-          "physical KV scratch exceeded its fixed fifteen-row allowance");
+          "physical KV scratch exceeded its fixed 32-row allowance");
 }
 
 void run(const char *libraryPath) {

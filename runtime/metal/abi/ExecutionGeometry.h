@@ -30,8 +30,12 @@
 // context's last position stores its rows from there, 15 past it.
 #define SPLASH_SPECULATIVE_SCRATCH_TOKENS                                  \
   (SPLASH_TARGET_VERIFY_ROWS - 1u)
+// A SoloSpec draft block's rows (its anchor and 31 proposals): the most rows
+// any decode command writes past the committed context, which the physical
+// token bound allows for.
+#define SPLASH_SOLOSPEC_BLOCK_ROWS 32u
 #define SPLASH_MAXIMUM_PHYSICAL_KV_TOKENS                                  \
-  (SPLASH_MAXIMUM_CONTEXT_TOKENS + SPLASH_SPECULATIVE_SCRATCH_TOKENS)
+  (SPLASH_MAXIMUM_CONTEXT_TOKENS + SPLASH_SOLOSPEC_BLOCK_ROWS)
 // The most lanes of a decode step, the most requests a runtime may be started
 // to run at once (--max-concurrent-requests). A step is ragged, so its lanes
 // share its rows: past a lane's eighth row its rows hold few tokens (a replay

@@ -81,6 +81,84 @@ class ComponentTest(unittest.TestCase):
         self.assertEqual(events[-1]["event"], "error" if status else "component")
         return events
 
+    def test_a_solospec_adapter_fetches_its_litetree_head(self):
+        adapter(self.repo)
+        head_names = (
+            "M.weight",
+            "T",
+            "Wh.weight",
+            "Wm.weight",
+            "Wu.weight",
+            "Wv.weight",
+            "bn",
+            "eq",
+            "g",
+            "gh",
+            "log_a",
+            "mlp.0.bias",
+            "mlp.0.weight",
+            "mlp.2.bias",
+            "mlp.2.weight",
+            "q.weight",
+            "w.weight",
+        )
+        (self.repo / "litetree").mkdir()
+        (self.repo / "litetree" / "config.json").write_text(
+            json.dumps(
+                {
+                    "K": 20,
+                    "d_embed": 5120,
+                    "d_h": 5120,
+                    "depth": 31,
+                    "hid": 512,
+                    "m_h": 32,
+                    "r": 512,
+                }
+            )
+        )
+        write_safetensors(
+            self.repo / "litetree" / "head.safetensors",
+            {name: ([1], "F32", b"\0\0\0\0") for name in head_names},
+        )
+        events = self.command("lora")
+        self.assertEqual(events[-1]["event"], "component")
+        self.assertCountEqual(
+            self.hub.downloads,
+            [
+                REPO + "/" + name
+                for name in (
+                    *assembly.LORA_FILES,
+                    *assembly.SOLOSPEC_FILES,
+                )
+            ],
+        )
+        self.assertTrue((self.snapshot / "litetree" / "head.safetensors").is_file())
+        (self.repo / "litetree" / "head.safetensors").unlink()
+        newer = "c" * 40
+
+        def incomplete(root):
+            root.mkdir(parents=True, exist_ok=True)
+            adapter(root)
+            (root / "litetree").mkdir()
+            (root / "litetree" / "config.json").write_text(
+                json.dumps(
+                    {
+                        "K": 20,
+                        "d_embed": 5120,
+                        "d_h": 5120,
+                        "depth": 31,
+                        "hid": 512,
+                        "m_h": 32,
+                        "r": 512,
+                    }
+                )
+            )
+
+        self.hub.publish(REPO, newer, incomplete)
+        (hub.folder(REPO) / "refs/main").write_text(newer)
+        error = self.command("lora", status=1)[-1]
+        self.assertIn("incomplete SoloSpec head", error["message"])
+
     def test_only_the_requested_adapter_is_fetched_once(self):
         adapter(self.repo)
         adapter(self.repo / "de/peft")

@@ -767,6 +767,9 @@ struct ExecutionLimits final {
   // The most target layers a DFlash2 draft reads (its target_layer_ids).
   static constexpr uint32_t maximumDraftTargetLayers = 8;
   static constexpr uint32_t speculativeScratchTokens = SPLASH_SPECULATIVE_SCRATCH_TOKENS;
+  // The tokens a SoloSpec draft block writes past the committed context: its
+  // anchor and its 31 proposals.
+  static constexpr uint32_t soloSpecBlockRows = SPLASH_SOLOSPEC_BLOCK_ROWS;
   // One step emits at most its retained verify rows plus a terminal anchor
   // (a stop token or the last budgeted token) that never receives a KV row.
   static constexpr uint32_t maximumStepTokens = targetVerifyRows + 1;
@@ -1092,6 +1095,11 @@ public:
   // spilled K/V keeps its K/V in memory; at one rate a row from one row.
   [[nodiscard]] virtual CommandLimits commandLimits() const noexcept {
     return {.commandRows = ExecutionLimits::prefillTokenBudget, .lanesPastChunk = 1};
+  }
+  // The tokens a decode command writes past its lane's committed KV rows:
+  // a verify block by default, a SoloSpec draft block for its runtime.
+  [[nodiscard]] virtual uint32_t decodeWriteRows() const noexcept {
+    return ExecutionLimits::targetVerifyRows;
   }
   // By default the attention pairs of one layer, each row attending to every
   // key up to its own (model::denseAttentionPairs, which engine code does not

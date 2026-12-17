@@ -311,7 +311,7 @@ void GDN::addFold(metal::CommandGraph &graph, GdnFoldBuffers buffers, GdnShape s
   const uint64_t codes = codesFolded
                              ? state_codec_layer_bytes(shape.valueHeads * shape.headDimension, shape.headDimension)
                              : state.recurrentLayerBytes;
-  if (!layers || !rows || rows > SPLASH_TARGET_VERIFY_ROWS || !state.valid() || buffers.stepSlot % 16 ||
+  if (!layers || rows > SPLASH_TARGET_VERIFY_ROWS || !state.valid() || buffers.stepSlot % 16 ||
       codesLayerBytes < codes)
     throw std::invalid_argument("invalid GDN fold geometry");
   const CompiledGdn &kernel = compiledGdn(shape);
