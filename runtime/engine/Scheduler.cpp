@@ -3,17 +3,22 @@
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
+#include <tuple>
 
 namespace splash::engine {
 namespace {
 
 constexpr uint32_t kChunk = model::ExecutionLimits::prefillTokenBudget;
-// The fewest rows the pair bound halves a lane's command to.
+// The fewest rows the pair bound halves a lane's command to, and a contended
+// unit's floor (Scheduler::cutRows).
 constexpr uint32_t kMinimumPrefillRows = 64;
-// The fewest rows a contended cut leaves a unit, or the model's least rows
-// where more (the Neural Engine FFN split's least chunk): smaller cuts lose
-// prefill throughput (17% fewer rows a second on an M6 below 512 rows).
-constexpr uint32_t kFloorRows = 512;
+// The rows G holds before any command was measured (Scheduler::lineOf).
+constexpr uint32_t kUnmeasuredRows = 512;
+// A contended rest the line puts within a tenth past a unit's time runs
+// whole: in two halves its prompt's first token would wait out a decode
+// command and the first half's debt more, and the second half another fixed
+// part.
+constexpr double kWholeRest = 1.1;
 // A command cuts a prompt only after whole attention tiles of its rows, or at
 // the prompt's end, as a group's chunk cuts a lane (model::chunkPartRows).
 // Attention tiles each sequence's rows from its first, and a sparse tile walks
@@ -79,9 +84,17 @@ Scheduler::Scheduler(SchedulerConfig config, const model::PrefillWorkSource &wor
     : config_(config), work_(work), decodeShare_(config.decodeShare) {
   if (!std::isfinite(config_.decodeGapMilliseconds) || config_.decodeGapMilliseconds <= 0.0)
     throw std::invalid_argument("the decode gap target must be positive and finite");
+  if (!(config_.prefillFixedShare > 0.0 && config_.prefillFixedShare <= 1.0))
+    throw std::invalid_argument("the prefill fixed share must be above none and at most all");
+  if (!(config_.longPromptShare > 0.0 && config_.longPromptShare <= 1.0))
+    throw std::invalid_argument("the long-prompt share must be above none and at most all");
+  if (!(config_.decodeCycleBoundMilliseconds > 0.0))
+    throw std::invalid_argument("the decode cycle bound must be positive");
   if (!config_.limits.commandRows || !config_.limits.maximumPasses)
     throw std::invalid_argument("a prefill command must hold a row in at least one pass");
   counters_.decodeGapTargetMilliseconds = config_.decodeGapMilliseconds;
+  counters_.decodeCycleBoundMilliseconds = config_.decodeCycleBoundMilliseconds;
+  counters_.longPromptShare = config_.longPromptShare;
 }
 
 void Scheduler::submit(RequestSpec request) {
@@ -106,7 +119,7 @@ void Scheduler::promoteStarved(double now, const PassProgress *passes) {
       served = request.spec.priority;
   const auto promote = [](Request &request) {
     request.spec.priority = static_cast<RequestPriority>(static_cast<uint8_t>(request.spec.priority) - 1);
-    request.overtaken = 0;
+    request.overtaken = 0.0;
     request.starved = 0.0;
   };
   bool promoteCommand = false;
@@ -338,7 +351,7 @@ std::vector<uint64_t> Scheduler::prefillAdmissionOrder(std::span<const PrefillAd
     count = pending.size();
     std::vector<Lane> ready = lanes;
     ready.insert(ready.end(), pending.begin(), pending.end());
-    planned = planPrefill(ready);
+    planned = planPrefill(ready, {});
     if (!planned)
       return result;
     const std::vector<BatchItem> &items = planned->plan.items;
@@ -414,7 +427,9 @@ std::optional<BatchPlan> Scheduler::next(const PlanInputs &in) const {
   // Prefill and decode use different Metal graphs and cannot share one
   // command. Honor request priority first. Then decode runs while
   // prefill owes it time, and otherwise the kinds alternate at command
-  // boundaries so equal-priority work cannot starve.
+  // boundaries so equal-priority work cannot starve; either way the cycle
+  // takes no step predicted past its bound.
+  decode->cycleBoundMilliseconds = config_.decodeCycleBoundMilliseconds;
   if (decodeDebtMilliseconds_ > 0.0)
     return decode;
   return lastCommittedKind_ == WorkKind::Decode ? std::move(prefill)
@@ -458,7 +473,10 @@ void Scheduler::waited(double milliseconds) noexcept {
 }
 
 std::optional<BatchPlan> Scheduler::nextPrefill(const PlanInputs &in) const {
-  std::optional<Planned> planned = planPrefill(readyLanes(in));
+  std::vector<Lane> waiting;
+  for (const PrefillAdmission &entry : in.waiting)
+    waiting.push_back(lane(get(entry.requestId), entry.cachedTokens, in));
+  std::optional<Planned> planned = planPrefill(readyLanes(in), waiting);
   // Its commit counts what planning it counted.
   lastPlanned_ = planned;
   // A command between its passes goes on before any other prefill, whose
@@ -481,10 +499,10 @@ LaneShape Scheduler::shapeOf(uint64_t id, const PlanInputs &in) const {
 }
 
 Scheduler::Lane Scheduler::lane(const Request &request, uint32_t processed, const PlanInputs &in) const {
-  return {.request = &request,
-          .processed = processed,
-          .shape = shapeOf(request.spec.id, in),
-          .overdue = request.overtaken >= overtakes()};
+  Lane result{.request = &request, .processed = processed, .shape = shapeOf(request.spec.id, in)};
+  result.overdue =
+      request.overtaken >= overdueAfter() && (longPromptCredit_ >= 0.0 || !longPrompt(result));
+  return result;
 }
 
 std::vector<model::PrefillLane> Scheduler::prefillLanes(std::span<const BatchItem> items,
@@ -564,24 +582,97 @@ bool Scheduler::withinPairs(std::span<const model::PrefillLane> lanes) const {
   return layerPairs(lanes) <= config_.limits.attentionPairs;
 }
 
-uint32_t Scheduler::cutRows(const Lane &leader) const {
-  const uint32_t floor = std::max(kFloorRows, config_.limits.minimumUnitRows);
-  uint32_t rows = floor;
-  if (measured_) {
-    // The rows the last command ran in G at its time a row, fewer where this
-    // lane's layers reach more pairs than its heaviest did.
-    const model::PrefillLane probe{leader.processed, measured_->rows, leader.shape.indexPages};
-    const double pairs = double(layerPairs({&probe, 1}));
-    const double deeper =
-        measured_->pairs && pairs > double(measured_->pairs) ? double(measured_->pairs) / pairs : 1.0;
-    rows = static_cast<uint32_t>(std::clamp(
-        measured_->rows * config_.decodeGapMilliseconds / measured_->milliseconds * deeper, double(floor),
-        double(std::max(floor, kChunk))));
-  }
-  // Whole tiles; a rest below the floor runs with the unit, up to a chunk.
-  rows = tilesUp(rows);
+std::optional<PrefillCost::Line> PrefillCost::line() const noexcept {
+  const auto [weight, rowSum, pairSum, timeSum, rowsRows, rowsPairs, pairsPairs, rowsTime, pairsTime] = sums_;
+  if (weight <= 0.0)
+    return std::nullopt;
+  const double rows = rowSum / weight, pairs = pairSum / weight, time = timeSum / weight;
+  // The prior, kPriorCommands commands whose rows spread by a tile and whose
+  // pairs by a tile's at their mean pairs a row, pulls the fixed part toward
+  // none, as `prior` commands of no rows at no time would, which centres the
+  // sums on less than their weight, and the pair's part toward none as much;
+  // then the pair's part, no less than none, and the row's given it.
+  const double prior = kPriorCommands * kTileRows * kTileRows / (rows * rows), centred = weight - prior;
+  const double rowSpread = rowsRows - centred * rows * rows, both = rowsPairs - centred * rows * pairs;
+  const double pairSpread = pairsPairs - (centred - prior) * pairs * pairs;
+  const double rowTime = rowsTime - centred * rows * time, pairTime = pairsTime - centred * pairs * time;
+  const double determinant = rowSpread * pairSpread - both * both;
+  Line line;
+  line.pair = determinant > 0.0 ? std::max((pairTime * rowSpread - rowTime * both) / determinant, 0.0) : 0.0;
+  line.row = std::max((rowTime - both * line.pair) / rowSpread, 0.0);
+  line.fixed = time - line.row * rows - line.pair * pairs;
+  return line;
+}
+
+void PrefillCost::observe(uint64_t rows, uint64_t pairs, double milliseconds) noexcept {
+  double t = milliseconds;
+  if (const std::optional<Line> fit = line())
+    t = std::min(t, 2.0 * std::max(fit->at(rows, pairs), sums_[3] / sums_[0]));
+  const double r = double(rows), p = double(pairs);
+  const std::array terms{1.0, r, p, t, r * r, r * p, p * p, r * t, p * t};
+  for (size_t term = 0; term < sums_.size(); ++term)
+    sums_[term] = kDecay * sums_[term] + terms[term];
+}
+
+PrefillCost::Line Scheduler::lineOf(uint64_t rows) const {
+  const bool faster = rows >= config_.limits.minimumUnitRows;
+  const std::optional<PrefillCost::Line> own = costs_[faster].line(), other = costs_[!faster].line();
+  return own ? *own : other ? *other : PrefillCost::Line{.row = config_.decodeGapMilliseconds / kUnmeasuredRows};
+}
+
+double Scheduler::predicted(std::span<const model::PrefillLane> lanes) const {
+  const uint64_t rows = rowsOf(lanes);
+  return lineOf(rows).at(rows, work_.prefillWork(lanes, 0, 1).attentionPairs);
+}
+
+uint32_t Scheduler::rowsWithin(model::PrefillLane lane, double milliseconds, uint32_t most) const {
+  // Within each line's rows the time rises with them: the most tiles of
+  // each line's within the time, the larger.
+  const auto within = [&](uint32_t first, uint32_t last) {
+    uint32_t found = 0;
+    while (first <= last) {
+      const uint32_t middle = first + (last - first) / 2;
+      lane.rows = middle * kTileRows;
+      if (predicted({&lane, 1}) <= milliseconds) {
+        found = middle;
+        first = middle + 1;
+      } else {
+        last = middle - 1;
+      }
+    }
+    return found * kTileRows;
+  };
+  const uint32_t tiles = most / kTileRows, faster = (config_.limits.minimumUnitRows + kTileRows - 1) / kTileRows;
+  return std::max(within(1, std::min(tiles, faster - 1)), within(faster, tiles));
+}
+
+double Scheduler::unitMilliseconds() const {
+  return std::max(config_.decodeGapMilliseconds,
+                  lineOf(config_.limits.minimumUnitRows).fixed / config_.prefillFixedShare);
+}
+
+std::pair<uint32_t, UnitCause> Scheduler::cutRows(const Lane &leader, uint32_t most) const {
+  // The floor: kMinimumPrefillRows, and with the Neural Engine FFN split its
+  // least rows, so that the split takes a contended prompt's commands as it
+  // takes its chunks.
+  const double time = unitMilliseconds();
+  const uint32_t least = config_.limits.minimumUnitRows, floor = std::max(kMinimumPrefillRows, tilesUp(least));
+  const uint32_t fits = rowsWithin({leader.processed, 0, leader.shape.indexPages}, time, most);
+  const uint32_t unit = std::min(std::max(fits, floor), most);
+  // A rest the line puts within a tenth past the unit's time runs whole, one
+  // past that which two units hold in two even halves of the split's least
+  // rows or more; a rest the unit would leave below those runs with it.
   const uint32_t remaining = leader.remaining();
-  return remaining > rows && remaining - rows < floor ? std::max(rows, std::min(remaining, kChunk)) : rows;
+  const model::PrefillLane rest{leader.processed, remaining, leader.shape.indexPages};
+  const bool whole = predicted({&rest, 1}) <= kWholeRest * time;
+  const uint32_t half = tilesUp((remaining + 1) / 2);
+  if (whole && remaining <= most)
+    return {remaining, UnitCause::Rest};
+  if (!whole && remaining <= 2 * fits && half + least <= remaining)
+    return {half, UnitCause::Rest};
+  if (unit < remaining && remaining - unit < least && remaining <= most)
+    return {remaining, UnitCause::Rest};
+  return {unit, unit > fits ? UnitCause::Floor : UnitCause::Cut};
 }
 
 std::vector<Scheduler::Lane> Scheduler::readyLanes(const PlanInputs &in) const {
@@ -593,7 +684,8 @@ std::vector<Scheduler::Lane> Scheduler::readyLanes(const PlanInputs &in) const {
   return ready;
 }
 
-std::optional<Scheduler::Planned> Scheduler::planPrefill(std::vector<Lane> ready) const {
+std::optional<Scheduler::Planned> Scheduler::planPrefill(std::vector<Lane> ready,
+                                                        std::span<const Lane> waiting) const {
   if (ready.empty())
     return std::nullopt;
   std::sort(ready.begin(), ready.end(), leadsBefore);
@@ -603,19 +695,34 @@ std::optional<Scheduler::Planned> Scheduler::planPrefill(std::vector<Lane> ready
   // cut while a lane of its priority or a higher one decodes.
   const bool group = groups(leader);
   const bool cut = !group && contended(tier);
+  // An overdue long prompt takes the unit from the long-prompt share where it
+  // leads another lane only as it is overdue: a ready lane, or a start left
+  // waiting with a lane free for it or a lower priority's to take. Alone, or
+  // beside starts that wait for a lane to end, as at one lane, it takes none.
+  Lane plain = leader;
+  plain.overdue = false;
+  const auto passed = [&](const Lane &other) { return leadsBefore(other, plain) && !leadsBefore(other, leader); };
   Planned result;
+  result.unit = {.cause = group ? UnitCause::GroupPass : UnitCause::Uncontended,
+                 .overdue = leader.overdue,
+                 .longPrompt = leader.overdue && longPrompt(leader) &&
+                               (std::ranges::any_of(std::span(ready).subspan(1), passed) ||
+                                std::ranges::any_of(waiting, passed))};
   std::vector<model::PrefillLane> lanes{{leader.processed, ownRows(leader), leader.shape.indexPages}};
   // A layer's attention pairs bound the rows, which passes never lower.
   while (lanes.front().rows > kMinimumPrefillRows && !withinPairs(lanes))
     lanes.front().rows = tilesDown(lanes.front().rows / 2, leader.remaining());
   // Joiners never take a unit past its rows, those its chunks end with empty
-  // included: a cut's, a group's or a chunk, a promotion's while a request of
-  // a higher own priority waits behind it.
-  const uint32_t unitRows = cut ? cutRows(leader) : bounded(*leader.request) ? kChunk : groupRows(leader);
-  if (unitRows < lanes.front().rows) {
-    lanes.front().rows = unitRows;
-    ++result.boundCuts;
-  }
+  // included: a group's or a chunk, a promotion's while a request of a higher
+  // own priority waits behind it; nor a cut one past its time or its
+  // leader's.
+  const uint32_t unitRows = bounded(*leader.request) ? kChunk : groupRows(leader);
+  uint32_t rows = std::min(unitRows, lanes.front().rows);
+  if (cut)
+    std::tie(rows, result.unit.cause) = cutRows(leader, rows);
+  result.boundCuts += rows < lanes.front().rows;
+  lanes.front().rows = rows;
+  const double budget = cut ? std::max(unitMilliseconds(), predicted(lanes)) : 0.0;
   uint32_t passes = passesFor(lanes, group);
   const auto indexPageLanes = [&](const std::vector<model::PrefillLane> &with, std::span<const Lane> of,
                                   uint32_t passes) {
@@ -647,7 +754,8 @@ std::optional<Scheduler::Planned> Scheduler::planPrefill(std::vector<Lane> ready
     std::vector<model::PrefillLane> with = lanes;
     with.push_back({view->processed, rows, view->shape.indexPages});
     const model::ChunkFill fill = chunkFill(with);
-    if (fill.rows > unitRows || fill.lanesPastChunk > config_.limits.lanesPastChunk || !withinPairs(with))
+    if (fill.rows > unitRows || fill.lanesPastChunk > config_.limits.lanesPastChunk || !withinPairs(with) ||
+        (cut && predicted(with) > budget))
       continue;
     const uint32_t joined = passesFor(with, group);
     members.push_back(*view);
@@ -729,29 +837,13 @@ void Scheduler::commit(const BatchPlan &plan, const PlanInputs &in) {
       counters_.prefillRows += end - std::clamp(request.rowsCounted, item.promptOffset, end);
       request.rowsCounted = std::max(request.rowsCounted, end);
     }
-    // What planning counted for this plan, as next() made it.
-    if (lastPlanned_ && samePlan(lastPlanned_->plan, plan)) {
+    // What planning counted for this plan, as next() made it, and its unit.
+    const bool planned = lastPlanned_ && samePlan(lastPlanned_->plan, plan);
+    if (planned) {
       counters_.boundCuts += lastPlanned_->boundCuts;
       counters_.indexPageConflicts += lastPlanned_->indexPageConflicts;
     }
-    // A command, its passes one, serves its lanes, joiners too: each starts
-    // its count again. It overtakes the other requests of its priority
-    // submitted before a lane it serves, with a lane or waiting for one: one
-    // overtaken overtakes() times in a row is overdue until a command serves
-    // it. Lanes the command is planned without are blocked, not passed over.
-    uint64_t youngestServed = 0;
-    for (const BatchItem &item : plan.items)
-      youngestServed = std::max(youngestServed, get(item.requestId).order);
-    for (auto &[id, request] : requests_) {
-      if (request.spec.priority != priority || request.suspended || listed(in.excluded, id) ||
-          (request.phase != Phase::Queued && request.phase != Phase::WaitingResources &&
-           request.phase != Phase::WaitingPrefix && request.phase != Phase::Prefill))
-        continue;
-      if (holds(plan.items, id))
-        request.overtaken = 0;
-      else if (request.order < youngestServed && request.overtaken < overtakes())
-        ++request.overtaken;
-    }
+    unit_ = planned ? lastPlanned_->unit : Unit{};
   } else if (!prefill) {
     const uint64_t dispatchOrder = ++decodeDispatchOrder_;
     for (const BatchItem &item : plan.items)
@@ -762,7 +854,10 @@ void Scheduler::commit(const BatchPlan &plan, const PlanInputs &in) {
   lastPlanned_.reset();
   if (prefill && !plan.pass) {
     const std::vector<model::PrefillLane> lanes = prefillLanes(plan.items, in);
-    command_ = {.rows = static_cast<uint32_t>(rowsOf(lanes)), .pairs = layerPairs(lanes)};
+    const model::CommandWork work = work_.prefillWork(lanes, 0, 1);
+    command_ = {.rows = static_cast<uint32_t>(rowsOf(lanes)),
+                .pairs = work.layerAttentionPairs,
+                .attentionPairs = work.attentionPairs};
   }
   activeContended_ = prefill && contended(priority);
   excluded_.assign(in.excluded.begin(), in.excluded.end());
@@ -843,10 +938,25 @@ void Scheduler::complete(const BatchPlan &plan, std::span<const StepResult> resu
     }
     command_.timed = command_.timed && timed && rowsMilliseconds > 0.0 && sample.representative;
     command_.attended = command_.attended || sample.work.attentionPairs >= sample.work.layerAttentionPairs;
-    if (plan.pass + 1 == plan.passes && command_.timed)
+    if (plan.pass + 1 == plan.passes && command_.timed) {
       measured_ = command_;
+      if (unit_.cause != UnitCause::GroupPass)
+        costs_[command_.rows >= config_.limits.minimumUnitRows].observe(command_.rows, command_.attentionPairs,
+                                                                        command_.milliseconds);
+    }
+    // Whether or not it sizes anything, a command whose rows took a finite
+    // time above none took it from the requests it passed over (overtake).
+    if (plan.pass + 1 == plan.passes && std::isfinite(command_.milliseconds) && command_.milliseconds > 0.0)
+      overtake(plan, priority);
     if (timed && activeContended_)
       contendedPrefill_.add(static_cast<uint64_t>(wallMilliseconds * 1e6));
+    if (timed) {
+      const auto cause = static_cast<size_t>(unit_.cause);
+      unitTimes_[cause].add(static_cast<uint64_t>(wallMilliseconds * 1e6));
+      counters_.units[cause].rows += command_.rows;
+      counters_.units[cause].lanes += plan.width();
+      counters_.units[cause].overdueLeaders += unit_.overdue;
+    }
   }
   // While requests of the same or a higher priority decode, lanes this
   // prefill finished included, it owes decode a share of its time; decode
@@ -865,10 +975,10 @@ void Scheduler::complete(const BatchPlan &plan, std::span<const StepResult> resu
   // until this one has ended for as long as it took, at most the decode gap
   // target: a unit beside a decoder is sized to that, where the command that
   // ended a decoder's own prompt ran whole (in ragged-scheduler's case 5,000
-  // ms for 2,048 rows, where the unit after it, cut to 512, takes 1,250). A
-  // unit that ran while the decoder was left out sets it too, though it owes
-  // nothing more: it is the unit in that decoder's gap. An untimed one leaves
-  // no wait.
+  // ms for 2,048 rows, where the unit after it, the 200 rows G holds at that
+  // time a row, takes 488). A unit that ran while the decoder was left out
+  // sets it too, though it owes nothing more: it is the unit in that
+  // decoder's gap. An untimed one leaves no wait.
   if (prefill)
     waitEndMilliseconds_ = now + (timed ? std::min(wallMilliseconds, config_.decodeGapMilliseconds) : 0.0);
   // An intermediate pass can still be discarded. Reset the wait and
@@ -883,13 +993,40 @@ void Scheduler::complete(const BatchPlan &plan, std::span<const StepResult> resu
       request.starved = 0.0;
       if (request.spec.priority != request.own) {
         request.spec.priority = request.own;
-        request.overtaken = 0;
+        request.overtaken = 0.0;
       }
     }
   }
   dropStaleDecodeDebt();
   excluded_.clear();
   active_.reset();
+}
+
+void Scheduler::overtake(const BatchPlan &plan, RequestPriority priority) {
+  // The command, its passes one, took its time from the other requests of its
+  // priority submitted before a lane it served, with a lane or waiting for
+  // one; each lane it served, a joiner too, gets back its rows' share of it.
+  // Lanes it was planned without were blocked, not passed over. The credit
+  // gains the long-prompt share of its time and, where an overdue long prompt
+  // took the unit from that share, loses all of it, never rising above none;
+  // /status counts what it lost.
+  const double milliseconds = command_.milliseconds;
+  uint64_t youngestServed = 0;
+  for (const BatchItem &item : plan.items)
+    youngestServed = std::max(youngestServed, get(item.requestId).order);
+  for (auto &[id, request] : requests_) {
+    if (request.spec.priority != priority || request.suspended || listed(excluded_, id) ||
+        (request.phase != Phase::Queued && request.phase != Phase::WaitingResources &&
+         request.phase != Phase::WaitingPrefix && request.phase != Phase::Prefill))
+      continue;
+    if (const auto item = std::ranges::find(plan.items, id, &BatchItem::requestId); item != plan.items.end())
+      request.overtaken = std::max(0.0, request.overtaken - milliseconds * item->tokenCount / command_.rows);
+    else if (request.order < youngestServed)
+      request.overtaken += milliseconds;
+  }
+  const double taken = unit_.longPrompt ? milliseconds : 0.0;
+  longPromptCredit_ = std::min(0.0, longPromptCredit_ + config_.longPromptShare * milliseconds - taken);
+  counters_.units[static_cast<size_t>(unit_.cause)].longPromptMilliseconds += taken;
 }
 
 void Scheduler::abandoned(const PassProgress &command, bool superseded) {
@@ -908,7 +1045,7 @@ void Scheduler::abandoned(const PassProgress &command, bool superseded) {
 }
 
 void Scheduler::promptCompleted(Request &request) noexcept {
-  request.overtaken = 0;
+  request.overtaken = 0.0;
 }
 
 void Scheduler::dropStaleDecodeDebt() noexcept {
@@ -937,7 +1074,10 @@ uint32_t Scheduler::promptProcessed(uint64_t id) const {
 
 SchedulerSnapshot Scheduler::snapshot() const noexcept {
   SchedulerSnapshot result = counters_;
+  result.unitTargetMilliseconds = unitMilliseconds();
   result.contendedPrefill = contendedPrefill_.snapshot();
+  for (size_t cause = 0; cause < kUnitCauses; ++cause)
+    result.units[cause].milliseconds = unitTimes_[cause].snapshot();
   for (const auto &[_, request] : requests_) {
     switch (request.phase) {
     case Phase::Queued:

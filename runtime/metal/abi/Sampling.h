@@ -38,6 +38,13 @@
 #define SPLASH_STOP_TOKENS 4u
 #define SPLASH_NO_TOKEN 0xFFFFFFFFu
 
+// A lane's flags in a target-policy dispatch (TargetSamplingParams): it
+// samples, where the others take the argmax; its rows read their constraint
+// mask rows; it ignores end-of-sequence, so it never selects a stop token.
+#define SPLASH_LANE_SAMPLES 1u
+#define SPLASH_LANE_CONSTRAINED 2u
+#define SPLASH_LANE_EXCLUDES_STOP 4u
+
 // One target-policy dispatch over the selected rows of its lanes, a grid of a
 // lane's rows by lanes: lane l selects every one of its lane rows
 // (SplashLaneRows, metal/abi/VerifyTree.h), which a decode cycle's selector
@@ -55,18 +62,15 @@ struct TargetSamplingParams {
   float temperature[SPLASH_MAXIMUM_BATCH_WIDTH];
   float top_p[SPLASH_MAXIMUM_BATCH_WIDTH];
   float min_p[SPLASH_MAXIMUM_BATCH_WIDTH];
-  // Lanes that sample; the others take the argmax.
-  uint32_t sampling_mask;
-  uint32_t constrained_mask;
-  // Lanes that ignore end-of-sequence: they never select a stop token.
-  uint32_t exclude_stop_mask;
+  // Each lane's SPLASH_LANE_* flags.
+  uint32_t flags[SPLASH_MAXIMUM_BATCH_WIDTH];
   uint32_t stop_tokens[SPLASH_STOP_TOKENS];
   // Whether the rows are a decode step's verify rows, whose sampled rows test
   // the children their draft drew (SPLASH_SAMPLING_UNIFORMS).
   uint32_t trees;
 };
 
-static_assert(sizeof(TargetSamplingParams) == 44 + 16 * SPLASH_MAXIMUM_BATCH_WIDTH,
+static_assert(sizeof(TargetSamplingParams) == 32 + 20 * SPLASH_MAXIMUM_BATCH_WIDTH,
               "Target sampling parameters are the same size on both sides");
 
 // The selection of each lane's first token after its prompt from its one row
@@ -148,20 +152,22 @@ static_assert(sizeof(SamplingPenaltyParams) == 8 + 24 * SPLASH_MAXIMUM_BATCH_WID
 // its lanes' selected rows (TargetSamplingParams), each a row of its block's
 // tree (metal/abi/VerifyTree.h). A lane whose row is below its rows cuts each
 // row's path at the path's row of depth row: the path's row of depth cut + i
-// selects its end token tokens[i], for each i below its count, unless a draft
+// selects the lane's end token i, for each i below its count, unless a draft
 // token on the path up to the cut is close or also_ends, which ended thinking
-// first. The end of a lane in waiting_mask, a constrained one, waits for its
-// mask: a path's cut is instead the first of its rows from depth row on whose
-// constraint mask row (mask_row on, of mask_words words, as in
-// TargetSamplingParams) admits tokens[0], the path's rows before it keeping
-// their own selections, as do all the rows of a path without one. A row whose
-// selection is the sentinel of a row with no selectable logit (a token outside
-// the vocabulary) keeps it, so the lane still fails. A lane whose row is 0 and
-// whose end does not wait proposes its end tokens as a host chain of its tree
-// (DraftTreeParams), so acceptance keeps them all.
+// first. The end tokens are a buffer's (ops::SamplingBuffers::cutoffTokens),
+// SPLASH_TARGET_VERIFY_ROWS a lane from lane l * SPLASH_TARGET_VERIFY_ROWS:
+// at 64 bytes a lane they would take many lanes' parameters past the 4 KB
+// setBytes passes. The end of a lane that waits, a constrained one, waits for
+// its mask: a path's cut is instead the first of its rows from depth row on
+// whose constraint mask row (mask_row on, of mask_words words, as in
+// TargetSamplingParams) admits its end token 0, the path's rows before it
+// keeping their own selections, as do all the rows of a path without one. A
+// row whose selection is the sentinel of a row with no selectable logit (a
+// token outside the vocabulary) keeps it, so the lane still fails. A lane
+// whose row is 0 and whose end does not wait proposes its end tokens as a
+// host chain of its tree (DraftTreeParams), so acceptance keeps them all.
 struct ThinkingCutoffParams {
   uint32_t vocabulary;
-  uint32_t waiting_mask;
   uint32_t mask_words;
   uint32_t mask_row;
   uint32_t row[SPLASH_MAXIMUM_BATCH_WIDTH];
@@ -169,10 +175,11 @@ struct ThinkingCutoffParams {
   // The token that closes thinking, the last of the lane's end.
   uint32_t close[SPLASH_MAXIMUM_BATCH_WIDTH];
   uint32_t also_ends[SPLASH_MAXIMUM_BATCH_WIDTH];
-  uint32_t tokens[SPLASH_MAXIMUM_BATCH_WIDTH][SPLASH_TARGET_VERIFY_ROWS];
+  // 1 where the lane's end waits for its mask, else 0.
+  uint32_t waits[SPLASH_MAXIMUM_BATCH_WIDTH];
 };
 
-static_assert(sizeof(ThinkingCutoffParams) == 16 + (16 + 4 * SPLASH_TARGET_VERIFY_ROWS) * SPLASH_MAXIMUM_BATCH_WIDTH,
+static_assert(sizeof(ThinkingCutoffParams) == 12 + 20 * SPLASH_MAXIMUM_BATCH_WIDTH,
               "Thinking cutoff parameters are the same size on both sides");
 
 // One selection's excluded tokens (ops::SamplingPolicy::excludedToken): each
@@ -327,11 +334,6 @@ struct VerifyRowsParams {
   uint32_t lane_cap;
   float floor;
 };
-
-// The threads that lay a cycle's rows out (draft_verify_rows): a thread for
-// each of the most lanes' verify block rows, so that every candidate row and
-// every row of a step has one.
-#define SPLASH_VERIFY_ROWS_THREADS (SPLASH_MAXIMUM_BATCH_WIDTH * SPLASH_TARGET_VERIFY_ROWS)
 
 static_assert(sizeof(VerifyRowsParams) == 16, "Verify rows parameters are 16 bytes on both sides");
 

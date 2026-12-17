@@ -149,6 +149,7 @@ void printUsage(std::string_view executable) {
       " serve-native MODEL_DIRECTORY"
       " MAX_CONTEXT|auto MAX_MEMORY_BYTES|auto [MAX_CACHE_DISK_BYTES]"
       " [--kv-format int8|bf16|nvfp4] [--state-format fp32|bf16] [--cached-states int8|exact] [--decode-share SHARE]"
+      " [--decode-gap MS] [--decode-cycle-bound MS|off] [--prefill-fixed-share SHARE] [--long-prompt-share SHARE]"
       " [--gpu-share PERCENT]"
       " [--max-image-patches PATCHES] [--persistent-cache on|off] [--cache-dir DIRECTORY]"
       " [--max-cache-disk-writes BYTES] [--cache-history-spacing TOKENS]"
@@ -249,6 +250,10 @@ bootstrapConfig(const engine::NativeArguments &arguments) {
   config.resources.weights = arguments.weights;
   config.nativeLoop.engine.maxContext = arguments.maxContext;
   config.nativeLoop.engine.decodeShare = arguments.decodeShare;
+  config.nativeLoop.engine.decodeGapMilliseconds = arguments.decodeGapMilliseconds;
+  config.nativeLoop.engine.decodeCycleBoundMilliseconds = arguments.decodeCycleBoundMilliseconds;
+  config.nativeLoop.engine.prefillFixedShare = arguments.prefillFixedShare;
+  config.nativeLoop.engine.longPromptShare = arguments.longPromptShare;
   config.nativeLoop.gpuSharePercent = arguments.gpuSharePercent;
   return config;
 }

@@ -2394,9 +2394,9 @@ void testARefusedDecodeTakesThePrefillLanesMemory() {
       const auto prompt = spill.model.requests.find(2);
       return id != 3 || prompt == spill.model.requests.end() || !prompt->second.resident;
     };
-    // Prefill takes 4 ms a row: beside a decoding lane, a command is cut to
-    // the floor of 512 rows.
-    spill.model.time(test::fourMillisecondRows());
+    // Prefill takes 3 ms a row: beside a decoding lane, a command is cut to
+    // the 160 rows G holds.
+    spill.model.time(test::threeMillisecondRows());
     // With writes in flight, the tier lands every transfer but the writes of
     // the pages the prompt's lane holds, which stay in flight. No restore
     // runs: its writes and transfers pair up in order.
@@ -2416,8 +2416,8 @@ void testARefusedDecodeTakesThePrefillLanesMemory() {
     };
     spill.engine.submit(Spilling::prompt(1, 1, 5, 200));
     run([&] { return spill.events.outputs.contains(1); }, "the decoding lane did not start");
-    // The prompt runs two commands, of 512 and 768 rows; the next request
-    // arrives between them, while the prompt's lane holds its pages.
+    // The prompt runs in commands of 160 rows; the next request arrives
+    // after its first, while the prompt's lane holds its pages.
     spill.engine.submit(Spilling::prompt(2, 2, 40, 1));
     run([&] { return spill.model.prefillChunks[2] >= 1; }, "the prompt did not run");
     spill.engine.submit(Spilling::prompt(3, 3, 5, 8));
@@ -2908,8 +2908,8 @@ void testAWaitThatNeverLandsHoldsLanesUpToItsLimit() {
   spill.model.stateTier = std::make_shared<OffloadControl>();
   spill.model.stateTier->ready = true;
   spill.model.restoreControl->ready = true;
-  // Prefill takes 4 ms a row: beside a decoding lane, a command is cut.
-  spill.model.time(test::fourMillisecondRows());
+  // Prefill takes 3 ms a row: beside a decoding lane, a command is cut.
+  spill.model.time(test::threeMillisecondRows());
   // No request reaches its deadline here.
   const auto prompt = [](uint64_t id, uint32_t token, uint32_t pages, uint32_t output) {
     EngineRequest result = Spilling::prompt(id, token, pages, output);

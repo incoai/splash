@@ -238,7 +238,10 @@ class Frontend:
         self.chat_format = chat_format
         # Sized by the first engine's context, which every relaunch asks for.
         self.prompt_tokenizer = PromptTokenizer(
-            tokenizer, chat_format.message_boundary, served.max_context_tokens
+            tokenizer,
+            chat_format.message_boundary,
+            served.max_context_tokens,
+            served.max_concurrent_requests,
         )
         # The tokens of each of its turn openings, where a prompt's head ends.
         self.turn_openings = tuple(

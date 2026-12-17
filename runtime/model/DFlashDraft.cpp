@@ -280,11 +280,8 @@ void DFlashDraft::addContextKv(metal::CommandGraph &graph,
 
 void DFlashDraft::addLayers(metal::CommandGraph &graph, const DFlashDecodeBuffers &buffers, uint32_t lanes,
                             const metal::MetalBuffer &lengths) const {
-  if (!lanes || lanes > ExecutionLimits::maximumBatchWidth ||
-      buffers.persistentKeys.size() != weights_.layout.layers ||
-      buffers.persistentValues.size() != weights_.layout.layers) {
+  if (!lanes || lanes > ExecutionLimits::maximumBatchWidth || buffers.rings.size() != weights_.layout.layers)
     throw std::invalid_argument("invalid draft decode batch");
-  }
   const DFlashDraftLayout &layout = weights_.layout;
   const uint32_t rows = lanes * ExecutionLimits::draftQueryRows;
   const auto attentionPlan =
@@ -317,8 +314,7 @@ void DFlashDraft::addLayers(metal::CommandGraph &graph, const DFlashDecodeBuffer
          weights.keyNorm, buffers.ropeCos, buffers.ropeSin, buffers.queryKeys,
          buffers.queryValues},
         attentionPlan);
-    const ops::DraftDecodeAttentionBuffers attention{buffers.attention, buffers.persistentKeys[layer],
-                                                     buffers.persistentValues[layer], buffers.queryKeys,
+    const ops::DraftDecodeAttentionBuffers attention{buffers.attention, buffers.rings[layer], buffers.queryKeys,
                                                      buffers.queryValues};
     ops::DraftAttention::addDecode(graph, attention, lengths, attentionPlan);
     linear.add(graph, {.input = buffers.attention, .output = buffers.projected, .scratch = scratch},
@@ -341,12 +337,10 @@ void DFlashDraft::addLayers(metal::CommandGraph &graph, const DFlashDecodeBuffer
         {buffers.normalized, buffers.dynamic, weights.mlpConvolution,
          buffers.residual, buffers.convolved},
         attentionPlan, ops::DraftConvolutionStage::Prepare);
-    linear.add(graph,
-               {.input = buffers.convolved, .output = buffers.intermediate, .gateScratch = buffers.gateScratch,
-                .scratch = scratch},
-               weights.upProjection,
-               linear.plan(weights.upProjection, rows, ops::LinearEpilogue::GateUp, &weights.gateProjection),
-               &weights.gateProjection);
+    linear.addGateUp(graph, {.gate = &weights.gateProjection, .up = &weights.upProjection},
+                     {.normalized = buffers.convolved, .gateScratch = buffers.gateScratch,
+                      .intermediate = buffers.intermediate, .scratch = scratch},
+                     rows);
     linear.add(graph, {.input = buffers.intermediate, .output = buffers.projected, .scratch = scratch},
                weights.downProjection, linear.plan(weights.downProjection, rows));
     ops::DraftAttention::addConvolution(
@@ -368,16 +362,18 @@ void DFlashDraft::addHead(metal::CommandGraph &graph, const DFlashDecodeBuffers 
   // The head is the target's weights, so it runs on the target's plans of a
   // decode step, as its storage and scratch are sized (draftStepLanes,
   // DecodeArena::linearScratchSize): only the draft's own projections keep
-  // bf16 activations.
+  // bf16 activations. It runs in one plan or in passes, as the target's
+  // head does (ops::Linear::addHead), whose passes leave the selector no
+  // table.
   const ops::Linear &target = operators_.decodeLinear();
   const ops::Projection &vocabularyProjection = head(step.vocabulary);
-  const ops::LinearPlan headPlan = target.plan(vocabularyProjection, rows);
   const ops::PreparedInput finalHidden = ops::Normalization::addRms(
-      graph, buffers.hidden[weights_.layout.layers & 1], weights_.finalNorm,
-      buffers.finalHidden, layout.hiddenSize, rows, scratch, headPlan.input());
-  const ops::PreparedInput afterHead = target.add(
-      graph, {.input = buffers.finalHidden, .output = buffers.logits, .scratch = scratch, .prepared = finalHidden},
-      vocabularyProjection, headPlan);
+      graph, buffers.hidden[weights_.layout.layers & 1], weights_.finalNorm, buffers.finalHidden, layout.hiddenSize,
+      rows, scratch, target.headInput(vocabularyProjection, rows));
+  const ops::PreparedInput afterHead = target.addHead(
+      graph, backend_,
+      {.input = buffers.finalHidden, .output = buffers.logits, .scratch = scratch, .prepared = finalHidden},
+      vocabularyProjection, rows);
   // The logits are left as the head writes them: the selector reads only its
   // tokens' columns of a padded head's rows (the constructor holds such a
   // head to its whole vocabulary: a view of the head holds whole tiles of its
@@ -400,10 +396,8 @@ void DFlashDraft::addContextCommit(
     std::span<const uint32_t> startPositions, const ops::StepRows &step) const {
   const uint32_t lanes = static_cast<uint32_t>(startPositions.size());
   if (!lanes || lanes > ExecutionLimits::maximumBatchWidth || step.lanes != lanes ||
-      buffers.persistentKeys.size() != weights_.layout.layers ||
-      buffers.persistentValues.size() != weights_.layout.layers) {
+      buffers.rings.size() != weights_.layout.layers || (!buffers.windows.empty() && buffers.windows.size() != lanes))
     throw std::invalid_argument("invalid draft context batch");
-  }
   ops::requireStepRows(step);
   const DFlashDraftLayout &layout = weights_.layout;
   // The context projections run over the step's rows, on the draft's plans
@@ -421,13 +415,12 @@ void DFlashDraft::addContextCommit(
       scratch, kvPlan.input());
   // A lane holds at most the cap's rows and the step's: a one-lane step of
   // 9 to 15 rows takes the cap of 16.
-  for (uint32_t lane = 0; lane < lanes; ++lane)
-    if (buffers.windows[lane])
-      ops::DraftAttention::addWindowCommit(
-          graph, buffers.hidden, buffers.windows[lane],
-          backend_.view(buffers.retainedRows, lane * sizeof(uint32_t), sizeof(uint32_t)),
-          backend_.view(buffers.laneRows, lane * sizeof(ops::LaneRows), sizeof(ops::LaneRows)), rows,
-          std::min(step.laneCap, rows), startPositions[lane], layout.hiddenSize);
+  for (uint32_t lane = 0; lane < buffers.windows.size(); ++lane)
+    ops::DraftAttention::addWindowCommit(
+        graph, buffers.hidden, buffers.windows[lane],
+        backend_.view(buffers.retainedRows, lane * sizeof(uint32_t), sizeof(uint32_t)),
+        backend_.view(buffers.laneRows, lane * sizeof(ops::LaneRows), sizeof(ops::LaneRows)), rows,
+        std::min(step.laneCap, rows), startPositions[lane], layout.hiddenSize);
 
   for (uint32_t layer = 0; layer < layout.layers; ++layer) {
     const ops::Projection &projection = contextKvProjections_[layer];
@@ -438,8 +431,7 @@ void DFlashDraft::addContextCommit(
                         projection, kvPlan);
     ops::DraftAttention::addContextCommit(
         graph, buffers.contextKv, weights_.layers[layer].keyNorm, buffers.ropeCos,
-        buffers.ropeSin, buffers.persistentKeys[layer],
-        buffers.persistentValues[layer], buffers.retainedRows, buffers.laneRows,
+        buffers.ropeSin, buffers.rings[layer], buffers.retainedRows, buffers.laneRows,
         startPositions, step, layout.attentionShape());
   }
 }

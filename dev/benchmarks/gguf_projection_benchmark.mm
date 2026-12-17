@@ -80,7 +80,7 @@ MetalBuffer upload(MetalBackend &backend, const std::vector<uint8_t> &bytes) {
 }
 
 // One plan, printed on its line (L<lanes> or R<rows>) under its label; an int8 prefill plan on the codes the scratch
-// already holds when `codes` (LinearInput::PrefillInt8, as a SwiGLU's up runs after its gate).
+// already holds when `codes` (LinearInput::Int8, as a SwiGLU's up runs after its gate).
 struct Case {
   std::string line, label;
   LinearPlan plan;
@@ -484,7 +484,7 @@ int main(int argc, char **argv) {
         const LinearBuffers b{.input = input, .output = output,
                               .residual = epilogue == LinearEpilogue::Residual ? residual : MetalBuffer{},
                               .gateScratch = gate, .scratch = scratch,
-                              .prepared = c.codes ? PreparedInput{input, LinearInput::PrefillInt8}
+                              .prepared = c.codes ? PreparedInput{input, LinearInput::Int8}
                                           : c.plan.input() == LinearInput::Table16 ? table
                                                                                    : PreparedInput{}};
         const uint32_t step = epilogue == LinearEpilogue::GateUp ? 2 : 1;

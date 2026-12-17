@@ -316,8 +316,9 @@ struct ExpertStore::Impl {
     metal::MetalBuffer descriptors, count;
   };
   // The rows a predicting step routes (ops::MoeBuffers::laneRows): a decode
-  // step's lanes' rows, which the selector wrote before the step's GPU work
-  // ran up to its load, and no row of no lane; a prompt chunk's every row.
+  // step's lanes' rows, packed from row 0, which the selector wrote before
+  // the step's GPU work ran up to its load, and no row past the last lane's;
+  // a prompt chunk's every row.
   struct RoutedRows final {
     uint32_t lanes = 0;
     metal::MetalBuffer laneRows;
@@ -325,11 +326,8 @@ struct ExpertStore::Impl {
     [[nodiscard]] bool routes(uint32_t row) const noexcept {
       if (!lanes)
         return true;
-      const auto *layout = static_cast<const SplashLaneRows *>(laneRows.contents());
-      for (uint32_t lane = 0; lane < lanes; ++lane)
-        if (row - layout[lane].first < layout[lane].rows)
-          return true;
-      return false;
+      const SplashLaneRows &last = static_cast<const SplashLaneRows *>(laneRows.contents())[lanes - 1];
+      return row < last.first + last.rows;
     }
   };
 
@@ -354,8 +352,8 @@ struct ExpertStore::Impl {
   // their rows, and the reads of so few experts end within about a
   // millisecond.
   [[nodiscard]] static bool cycleLoad(uint32_t rows) noexcept { return rows <= kCycleRows; }
-  // Whether a load of `rows` rows is a long chunk's, which routes nearly
-  // every expert of its block.
+  // Whether a load of `rows` rows is a long chunk's, a prompt's or a wide
+  // decode step's, which routes nearly every expert of its block.
   [[nodiscard]] bool longChunk(uint32_t rows) const noexcept {
     return uint64_t{rows} * shape.expertsPerToken >= kLongChunkRoutes * shape.experts;
   }

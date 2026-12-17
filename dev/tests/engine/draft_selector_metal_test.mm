@@ -40,6 +40,7 @@
 #include "LinearNumerics.hpp"
 #include "TestBuffers.hpp"
 #include "TestChecks.hpp"
+#include "TestLanes.hpp"
 #include "metal/MetalBackend.hpp"
 #include "metal/abi/Sampling.h"
 #include "ops/DraftSelector.hpp"
@@ -92,9 +93,16 @@ constexpr uint32_t kMostShards = SPLASH_DRAFT_SAMPLING_MOST_SHARDS;
 constexpr std::array<uint32_t, 5> kShardCounts{2, 4, 8, 16, kMostShards};
 constexpr uint32_t kShards = 8;
 
+using splash::test::checkedLanes;
 using splash::test::rejects;
 using splash::test::require;
 using splash::test::requireExtent;
+
+// The lanes of a random check's trial `trial`: the checked counts in turn.
+uint32_t lanesOf(uint32_t trial) {
+  static const std::vector<uint32_t> counts = checkedLanes(kLanes);
+  return counts[trial % counts.size()];
+}
 
 class Random final {
 public:
@@ -681,22 +689,23 @@ void chainCase(MetalBackend &backend, uint32_t vocabulary, uint32_t lanes, uint3
 }
 
 // Trees of 2 to 4 children a row, with and without host chains, against the
-// brute-force reference at every lane count: the chains copy the draft's
-// likeliest path for a while (whose rows they share), turn to other
+// brute-force reference at every checked lane count: the chains copy the
+// draft's likeliest path for a while (whose rows they share), turn to other
 // candidates and to tokens the draft does not hold, and run past its
 // positions; their rates and each lane's calibration, the identity or another
 // beside lanes of the other, rank them against the draft's rows. Lanes cut
-// their trees at a depth, and at its rows plus one, or take all of their
-// rows. A softcapped head's draft (`softcap`) scores each candidate after its
-// edge through the softcap, a sum of 10 at 30 by 3.5% less.
+// their trees at a depth, and at its rows plus one, or take all of their rows.
+// A softcapped head's draft (`softcap`) scores each candidate after its edge
+// through the softcap, a sum of 10 at 30 by 3.5% less.
 void treesMatchTheReference(MetalBackend &backend, float softcap) {
   constexpr uint32_t vocabulary = 1003;
   const std::array patterns{Pattern::Peaked};
+  const size_t counts = checkedLanes(kLanes).size();
   uint32_t checked = 0, drawn = 0;
-  for (uint32_t trial = 0; checked < 48; ++trial) {
+  for (uint32_t trial = 0; checked < 48 || trial < counts; ++trial) {
     require(trial < 400, "the reference found too few unambiguous trees");
     Random random(0x74726565 + trial);
-    const uint32_t lanes = 1 + trial % kLanes;
+    const uint32_t lanes = lanesOf(trial);
     const Fixture f = makeFixture(backend, vocabulary, lanes, random, patterns, 0.4F);
     const DraftSelector selector(vocabulary);
     DraftCalibration calibrated;
@@ -770,7 +779,7 @@ void stopTokensEndTrees(MetalBackend &backend) {
   for (uint32_t trial = 0; checked < 24; ++trial) {
     require(trial < 200, "the reference found too few unambiguous trees with stop tokens");
     Random random(0x73746f70 + trial);
-    const uint32_t lanes = 1 + trial % kLanes;
+    const uint32_t lanes = lanesOf(trial);
     const Fixture f = makeFixture(backend, vocabulary, lanes, random, patterns, 0.4F);
     std::vector<DraftTreeLane> trees;
     std::vector<Chain> chains(lanes);
@@ -1164,37 +1173,31 @@ DrawnTree drawTree(Random &random, uint32_t rows, uint32_t anchor) {
   return t;
 }
 
-// The best assignment of rows to lanes by brute force: each lane a prefix of
-// its tree's rows, its anchor to at most `cap` of them, none past its anchor
-// estimated below `floor`, the lanes' together at most `rows`, of the most
-// expected tokens. Expected tokens count a lane's anchor 1 and each other row
-// its estimate, in double.
+// The best assignment of rows to lanes: each lane a prefix of its tree's
+// rows, its anchor to at most `cap` of them, none past its anchor estimated
+// below `floor`, the lanes' together at most `rows`, of the most expected
+// tokens. Expected tokens count a lane's anchor 1 and each other row its
+// estimate, in double. A knapsack over the lanes finds it apart from the
+// rule's order by estimate: best[n] holds the most expected tokens the lanes
+// so far take in n rows, each prefix of the next lane tried after each n, in
+// lanes x rows x cap steps.
 double bestAssignment(const std::vector<DrawnTree> &trees, uint32_t rows, uint32_t cap, float floor) {
-  const uint32_t lanes = static_cast<uint32_t>(trees.size());
-  std::vector<uint32_t> kept(lanes, 1);
-  double best = 0.0;
-  for (bool more = true; more;) {
+  // best[n] where no assignment of the lanes so far takes n rows.
+  constexpr double kNone = -std::numeric_limits<double>::infinity();
+  std::vector<double> best(rows + 1, kNone);
+  best[0] = 0.0;
+  for (const DrawnTree &t : trees) {
+    const uint32_t longest = std::min<uint32_t>(cap, static_cast<uint32_t>(t.tokens.size()));
+    std::vector<double> next(rows + 1, kNone);
     double expected = 0.0;
-    uint32_t total = 0;
-    for (uint32_t lane = 0; lane < lanes; ++lane) {
-      for (uint32_t row = 0; row < kept[lane]; ++row)
-        expected += row ? trees[lane].estimates[row] : 1.0;
-      total += kept[lane];
+    for (uint32_t kept = 1; kept <= longest && (kept == 1 || t.estimates[kept - 1] >= floor); ++kept) {
+      expected += kept == 1 ? 1.0 : t.estimates[kept - 1];
+      for (uint32_t taken = 0; taken + kept <= rows; ++taken)
+        next[taken + kept] = std::max(next[taken + kept], best[taken] + expected);
     }
-    if (total <= rows)
-      best = std::max(best, expected);
-    more = false;
-    for (uint32_t lane = 0; lane < lanes && !more; ++lane) {
-      if (kept[lane] < std::min<uint32_t>(cap, static_cast<uint32_t>(trees[lane].tokens.size())) &&
-          trees[lane].estimates[kept[lane]] >= floor) {
-        ++kept[lane];
-        more = true;
-      } else {
-        kept[lane] = 1;
-      }
-    }
+    best = std::move(next);
   }
-  return best;
+  return *std::max_element(best.begin(), best.end());
 }
 
 // The rows draft_verify_rows takes of each lane: every lane's rows past its
@@ -1221,24 +1224,23 @@ std::vector<uint32_t> ruleAssignment(const std::vector<DrawnTree> &trees, uint32
   return taken;
 }
 
-// draft_verify_rows against its rule and every assignment of rows: for
-// random trees (estimates with exact 0 and repeats, of 1 to kBlock rows),
-// steps of 1 to 4 lanes, every count of rows and cap they allow and floors
+// draft_verify_rows against its rule and every assignment of rows: for random
+// trees (estimates with exact 0 and repeats, of 1 to kBlock rows), steps of
+// the checked lane counts, every count of rows and cap they allow and floors
 // of none, at a row's estimate, just over one, anywhere and over them all,
 // each lane holds exactly the rows the rule takes, the first rows its tree
-// took, no lane more than the cap and the lanes no more than the step's
-// rows, and their expected tokens are the best of every assignment that
-// takes no row below the floor. An anchor's estimate, 0 here, is not read.
-// The lanes' rows are the step's first, in lane order, and its rows past
-// them, where the trees hold fewer or the floor left rows out, are of no
-// lane: each holds lane 0's anchor and no source. A lane's rows are numbered
-// in preorder, the earlier-taken child first, with their tokens, depths,
-// ancestors and sources.
+// took, no lane more than the cap and the lanes no more than the step's rows,
+// and their expected tokens are the best of every assignment that takes no row
+// below the floor. An anchor's estimate, 0 here, is not read. The lanes' rows
+// are the step's first, in lane order, and its rows past them, where the trees
+// hold fewer or the floor left rows out, are of no lane: each holds lane 0's
+// anchor and no source. A lane's rows are numbered in preorder, the
+// earlier-taken child first, with their tokens, depths, ancestors and sources.
 void verifyRowsLayout(MetalBackend &backend) {
   Random random(0xb0d9e7);
   uint32_t short_ = 0, floored = 0;
   for (uint32_t trial = 0; trial < 600; ++trial) {
-    const uint32_t lanes = 1 + trial % kLanes;
+    const uint32_t lanes = lanesOf(trial);
     const uint32_t cap = 1 + random.next() % kBlock;
     const uint32_t rows = lanes + random.next() % (lanes * cap - lanes + 1);
     std::vector<DrawnTree> trees;
@@ -1626,7 +1628,7 @@ int main(int argc, char **argv) {
     invalidRequests(backend);
     bufferExtents(backend);
     shardLaw();
-    for (uint32_t lanes = 1; lanes <= kLanes; ++lanes)
+    for (const uint32_t lanes : checkedLanes(kLanes))
       chainCase(backend, 248320, lanes, kShards);
     // Every shard count, over rows of many chunks a shard, of fewer columns
     // than a shard's threads and of an odd count.

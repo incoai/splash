@@ -6,6 +6,7 @@
 #include "TestBuffers.hpp"
 #include "TestChecks.hpp"
 #include "TestFamilies.hpp"
+#include "TestLanes.hpp"
 #include "metal/CommandGraph.hpp"
 #include "metal/MetalBackend.hpp"
 #include "metal/abi/KvExtent.h"
@@ -118,11 +119,12 @@ struct Case final {
   bool int8Queries;
   uint32_t lanes;
   uint32_t rows;
-  std::array<uint32_t, SPLASH_MAXIMUM_BATCH_WIDTH> histories;
+  std::vector<uint32_t> histories;
   HostKvExtents pool;
   SplashKvLayer layer;
   std::array<std::vector<uint32_t>, SPLASH_MAXIMUM_BATCH_WIDTH> pages;
-  std::array<metal::MetalBuffer, SPLASH_MAXIMUM_BATCH_WIDTH> tables;
+  // The lanes' page tables, a lane table.
+  ops::LaneTable tables;
   uint32_t poisoned = 0;
   metal::MetalBuffer sinks;
 
@@ -164,7 +166,7 @@ float query(uint32_t lane, uint32_t head, uint32_t row, uint32_t dimension) {
 }
 
 Case makeCase(metal::MetalBackend &backend, kv::Format format, bool int8Queries, ops::AttentionVariant variant,
-              uint32_t lanes, uint32_t rows, std::array<uint32_t, SPLASH_MAXIMUM_BATCH_WIDTH> histories) {
+              uint32_t lanes, uint32_t rows, std::vector<uint32_t> histories) {
   std::array<uint32_t, SPLASH_MAXIMUM_BATCH_WIDTH> pageCounts{};
   uint32_t allPages = 1;  // and the page of NaNs
   for (uint32_t lane = 0; lane < lanes; ++lane) {
@@ -191,6 +193,7 @@ Case makeCase(metal::MetalBackend &backend, kv::Format format, bool int8Queries,
       }
   }
   uint32_t firstPage = 0;
+  std::vector<metal::MetalBuffer> tables(lanes);
   for (uint32_t lane = 0; lane < lanes; ++lane) {
     data.pages[lane].assign(ids.begin() + firstPage, ids.begin() + firstPage + pageCounts[lane]);
     firstPage += pageCounts[lane];
@@ -200,8 +203,8 @@ Case makeCase(metal::MetalBackend &backend, kv::Format format, bool int8Queries,
         table[page] = nan;
         ++data.poisoned;
       }
-    data.tables[lane] = zeroed(backend, table.size() * sizeof(SplashKvPage));
-    data.pool.writeTable(table, data.tables[lane]);
+    tables[lane] = zeroed(backend, table.size() * sizeof(SplashKvPage));
+    data.pool.writeTable(table, tables[lane]);
     for (uint32_t token = 0; token < histories[lane]; ++token)
       for (uint32_t head = 0; head < kKvHeads; ++head) {
         const uint32_t id = data.page(lane, token), place = token % kPageTokens;
@@ -226,7 +229,7 @@ Case makeCase(metal::MetalBackend &backend, kv::Format format, bool int8Queries,
         }
       }
   }
-  for (uint32_t lane = lanes; lane < data.tables.size(); ++lane) data.tables[lane] = data.tables[0];
+  data.tables = ops::laneTable({tables});
   return data;
 }
 
@@ -461,14 +464,12 @@ std::pair<metal::CommandGraph, ops::PreparedInput> encode(const Case &data, cons
   metal::CommandGraph graph;
   const std::vector<kv::ChunkedPrefillParams> sequences = sequencesOf(data, staging);
   const ops::AttentionRows rows{staging.layout, data.lanes * staging.rows, tree};
-  test::addStagedStore(graph, data.layer, staging.keys, staging.values, std::span(data.tables).first(data.lanes),
-                       sequences, rows, data.layout);
-  std::vector<ops::AttentionHistory> histories;
-  for (uint32_t lane = 0; lane < data.lanes; ++lane) histories.push_back({data.layer, data.tables[lane]});
+  test::addStagedStore(graph, data.layer, staging.keys, staging.values, data.tables, sequences, rows, data.layout);
+  const std::vector<ops::AttentionHistory> histories(data.lanes, {data.layer});
   const ops::PreparedInput prepared =
-      ops::PagedAttention::addAttention(graph, plan, staging.queries, partials, statistics, sequences, histories,
-                                        rows, output ? *output : ops::AttentionOutputRows{{}, staging.output},
-                                        data.sinks);
+      ops::PagedAttention::addAttention(graph, plan, staging.queries, partials, statistics, sequences, data.tables,
+                                        histories, rows,
+                                        output ? *output : ops::AttentionOutputRows{{}, staging.output}, data.sinks);
   return {std::move(graph), prepared};
 }
 
@@ -524,7 +525,7 @@ std::string describe(const Case &data, std::string_view phase) {
 // predecessors stored, each row of each against the reference.
 void checkPrefill(metal::MetalBackend &backend, kv::Format format, bool int8Queries, ops::AttentionVariant variant,
                   uint32_t history, uint32_t rows, std::vector<uint32_t> split = {}) {
-  const Case data = makeCase(backend, format, int8Queries, variant, 1, rows, {history, 0, 0, 0});
+  const Case data = makeCase(backend, format, int8Queries, variant, 1, rows, {history});
   const std::string what = describe(data, "prefill") + " rows " + std::to_string(rows);
   double largest = 0;
   split.insert(split.begin(), rows);
@@ -545,10 +546,8 @@ void checkPrefill(metal::MetalBackend &backend, kv::Format format, bool int8Quer
 
 void checkVerify(metal::MetalBackend &backend, kv::Format format, bool int8Queries, ops::AttentionVariant variant,
                  std::span<const uint32_t> histories) {
-  std::array<uint32_t, SPLASH_MAXIMUM_BATCH_WIDTH> lanes{};
-  std::copy(histories.begin(), histories.end(), lanes.begin());
-  const auto count = uint32_t(histories.size());
-  const Case data = makeCase(backend, format, int8Queries, variant, count, kLaneRows, lanes);
+  const Case data = makeCase(backend, format, int8Queries, variant, uint32_t(histories.size()), kLaneRows,
+                             {histories.begin(), histories.end()});
   const Staging staging = stage(backend, data, 0, kLaneRows, kPageTokens);
   run(backend, data, staging, planOf(data, staging));
   const std::string what = describe(data, "verify");
@@ -665,10 +664,8 @@ void checkTreeVerify(metal::MetalBackend &backend, kv::Format format, bool int8Q
                      std::span<const uint32_t> histories) {
   constexpr uint32_t kRows = SPLASH_TARGET_VERIFY_ROWS;
   static_assert(kRows == 2 * kv::kAttentionTileRows, "a block of two tiles");
-  std::array<uint32_t, SPLASH_MAXIMUM_BATCH_WIDTH> lanes{};
-  std::copy(histories.begin(), histories.end(), lanes.begin());
   const auto count = uint32_t(histories.size());
-  const Case data = makeCase(backend, format, int8Queries, variant, count, kRows, lanes);
+  const Case data = makeCase(backend, format, int8Queries, variant, count, kRows, {histories.begin(), histories.end()});
   std::array<Tree, 4> trees;
   for (uint32_t row = 0; row < kRows; ++row) {
     trees[0].parent.push_back(row ? row - 1 : 0);
@@ -704,29 +701,29 @@ void checkTreeVerify(metal::MetalBackend &backend, kv::Format format, bool int8Q
 }
 
 // A verify step whose full batch of lanes holds blocks of 16, 5, 9, 12, 11,
-// 1, 3 and 7 rows, the step's 64, packed by their first rows, 0, 16, 21, 30,
-// 42, 53, 54 and 57, as a step's layout places each lane's rows after the lane's before it,
-// each block a tree that branches, lane by lane in turn: a chain with a
-// lookup branch off row 2 at row 8, two children a row, a random tree and two
-// children a row again. Each lane's rows against treeReference at their rows
-// of the step. The tree rows of no lane's row hold 0xFF, whose ancestors read
-// as a chain's, so that a lane that took its tree rows at another row than
-// its first (lanes 2, 3, 4 and 7 at lane x 16) would attend another lane's
-// tree or a chain: over the short histories `histories` gives those lanes,
-// its rows would move past the bound.
+// 1, 3 and 7 rows in turn, packed by their first rows (0, 16, 21, 30, 42, 53,
+// 54 and 57 of the first eight, the step's 64), as a step's layout places each
+// lane's rows after the lane's before it, each block a tree that branches,
+// lane by lane in turn: a chain with a lookup branch off row 2 at row 8, two
+// children a row, a random tree and two children a row again. Each lane's
+// rows against treeReference at their rows of the step. The tree rows of no
+// lane's row hold 0xFF, whose ancestors read as a chain's, so that a lane
+// that took its tree rows at another row than its first (lanes 2, 3, 4 and 7
+// at lane x 16) would attend another lane's tree or a chain: over the short
+// histories `histories` gives those lanes in turn, its rows would move past
+// the bound.
 void checkRaggedTreeVerify(metal::MetalBackend &backend, kv::Format format, bool int8Queries,
-                           ops::AttentionVariant variant,
-                           const std::array<uint32_t, SPLASH_MAXIMUM_BATCH_WIDTH> &histories) {
+                           ops::AttentionVariant variant, const std::array<uint32_t, 8> &histories) {
   constexpr uint32_t kRows = SPLASH_TARGET_VERIFY_ROWS, kLanes = SPLASH_MAXIMUM_BATCH_WIDTH;
-  constexpr std::array<uint32_t, kLanes> kBlockRows{16, 5, 9, 12, 11, 1, 3, 7};
-  const Case data = makeCase(backend, format, int8Queries, variant, kLanes, kRows, histories);
+  const std::vector<uint32_t> blockRows = test::tiled(std::array<uint32_t, 8>{16, 5, 9, 12, 11, 1, 3, 7}, kLanes);
+  const Case data = makeCase(backend, format, int8Queries, variant, kLanes, kRows, test::tiled(histories, kLanes));
   const Staging staging = stage(backend, data, 0, kRows, kPageTokens);
   const metal::MetalBuffer tree = poisoned(backend, uint64_t{kLanes} * kRows * sizeof(SplashTreeRow));
   std::array<Tree, kLanes> trees;
   std::array<SplashLaneRows, kLanes> blocks{};
   for (uint32_t lane = 0; lane < kLanes; ++lane) {
-    blocks[lane] = {lane ? blocks[lane - 1].first + blocks[lane - 1].rows : 0, kBlockRows[lane]};
-    for (uint32_t row = 0; row < kBlockRows[lane]; ++row) {
+    blocks[lane] = {lane ? blocks[lane - 1].first + blocks[lane - 1].rows : 0, blockRows[lane]};
+    for (uint32_t row = 0; row < blockRows[lane]; ++row) {
       const uint32_t back = std::min(row, 1 + uint32_t((unit(seedOf(5, lane, 0, row, 0)) + 1) * 2) % 4);
       trees[lane].parent.push_back(!row            ? 0
                                    : lane % 4 == 0 ? (row == 8 ? 2 : row - 1)
@@ -739,7 +736,7 @@ void checkRaggedTreeVerify(metal::MetalBackend &backend, kv::Format format, bool
   run(backend, data, staging, planOf(data, staging), tree);
   const std::string what = describe(data, "ragged tree verify");
   const double largest = checkTreeRows(data, staging, trees, blocks, what);
-  std::cout << what << ": lanes of 16, 5, 9, 12, 11, 1, 3 and 7 tree rows at rows 0, 16, 21, 30, 42, 53, 54 and 57,"
+  std::cout << what << ": lanes of 16, 5, 9, 12, 11, 1, 3 and 7 tree rows in turn, packed,"
             << " largest error " << largest << " of its bound PASS\n";
 }
 
@@ -766,8 +763,10 @@ void checkSplitCounts(metal::MetalBackend &backend, kv::Format format, bool int8
       std::memset(staging.output.contents(), 0xff, staging.output.sizeBytes());
       SplashAttentionParams params{.sequences = data.lanes, .first_sequence = 0, .rows = data.lanes * kLaneRows,
                                    .tiles = data.lanes, .trees = 0, .last_rows = 0, .kv = data.layer,
-                                   .sequence = {}};
-      for (uint32_t lane = 0; lane < data.lanes; ++lane)
+                                   .sequence = {}, .tile_sequence = {}};
+      // A lane's one tile, the dispatch's tile `lane`.
+      for (uint32_t lane = 0; lane < data.lanes; ++lane) {
+        params.tile_sequence[lane] = static_cast<uint8_t>(lane);
         params.sequence[lane] = {.committed_tokens = sequences[lane].committed_tokens,
                                  .row_bound = kLaneRows,
                                  .layout_row = 0,
@@ -779,12 +778,12 @@ void checkSplitCounts(metal::MetalBackend &backend, kv::Format format, bool int8
                                  .first_slot = lane * kKvHeads * splits,
                                  .block_stride = 0,
                                  .block_list = 0};
+      }
       metal::CommandGraph graph;
       // Without tree rows the split binds another buffer in their place.
-      std::vector<metal::MetalBuffer> split{staging.queries, partials, statistics};
-      split.insert(split.end(), data.tables.begin(), data.tables.end());
-      split.insert(split.end(), {partials, staging.layout});
-      graph.add(plan.splitPipeline(), std::move(split), params, {kKvHeads, data.lanes, splits});
+      graph.add(plan.splitPipeline(), {staging.queries, partials, statistics, partials, staging.layout}, params,
+                {kKvHeads, data.lanes, splits});
+      graph.addresses(data.tables);
       // The ungated plain reduce reads no packed row and writes no table, so
       // the output rows take those bindings too.
       graph.add(plan.reducePipeline(),
@@ -796,10 +795,10 @@ void checkSplitCounts(metal::MetalBackend &backend, kv::Format format, bool int8
     }
   };
   constexpr std::array<uint32_t, 9> laneCounts{1, 2, 3, 7, 17, 18, 19, 32, 128};
-  counts(makeCase(backend, format, int8Queries, kWindowed, 3, kLaneRows, {4097, 515, 10000, 0}), laneCounts);
+  counts(makeCase(backend, format, int8Queries, kWindowed, 3, kLaneRows, {4097, 515, 10000}), laneCounts);
   std::array<uint32_t, kv::kAttentionMaximumSplits> every{};
   std::iota(every.begin(), every.end(), 1U);
-  counts(makeCase(backend, format, int8Queries, kWindowed, 1, kLaneRows, {4103, 0, 0, 0}), every);
+  counts(makeCase(backend, format, int8Queries, kWindowed, 1, kLaneRows, {4103}), every);
   std::cout << "split counts: " << formatLabel(format, int8Queries) << " three lanes and one lane of 1-128 splits PASS\n";
 }
 
@@ -809,7 +808,7 @@ void checkSplitCounts(metal::MetalBackend &backend, kv::Format format, bool int8
 // splits below the window's pages).
 void checkWindowWithinHistory(metal::MetalBackend &backend, kv::Format format, bool int8Queries) {
   const auto outputs = [&](ops::AttentionVariant variant, bool verify, uint32_t lanes, uint32_t rows,
-                           std::array<uint32_t, SPLASH_MAXIMUM_BATCH_WIDTH> histories) {
+                           const std::vector<uint32_t> &histories) {
     const Case data = makeCase(backend, format, int8Queries, variant, lanes, rows, histories);
     const Staging staging = stage(backend, data, 0, rows, verify ? kPageTokens : (rows + 31) / 32 * 32);
     run(backend, data, staging, planOf(data, staging));
@@ -817,11 +816,12 @@ void checkWindowWithinHistory(metal::MetalBackend &backend, kv::Format format, b
     return std::vector<uint16_t>(begin, begin + staging.output.sizeBytes() / 2);
   };
   const ops::AttentionVariant whole{.rotated = true, .windowTokens = 0};
-  constexpr std::array<uint32_t, SPLASH_MAXIMUM_BATCH_WIDTH> kWithin{0, 31, 200, 504, 1, 100, 300, 496};
-  require(outputs(kWindowed, true, kWithin.size(), 8, kWithin) == outputs(whole, true, kWithin.size(), 8, kWithin),
+  const std::vector<uint32_t> within =
+      test::tiled(std::array<uint32_t, 8>{0, 31, 200, 504, 1, 100, 300, 496}, SPLASH_MAXIMUM_BATCH_WIDTH);
+  require(outputs(kWindowed, true, within.size(), 8, within) == outputs(whole, true, within.size(), 8, within),
           "a windowed verify inside its window differs from the whole history's");
-  require(outputs(kWindowed, false, 1, 300, {0, 0, 0, 0}) == outputs(whole, false, 1, 300, {0, 0, 0, 0}) &&
-              outputs(kWindowed, false, 1, 24, {200, 0, 0, 0}) == outputs(whole, false, 1, 24, {200, 0, 0, 0}),
+  require(outputs(kWindowed, false, 1, 300, {0}) == outputs(whole, false, 1, 300, {0}) &&
+              outputs(kWindowed, false, 1, 24, {200}) == outputs(whole, false, 1, 24, {200}),
           "a windowed prefill inside its window differs from the whole history's");
   std::cout << "windows within the history: " << formatLabel(format, int8Queries)
             << " bit for bit the whole history's PASS\n";
@@ -834,7 +834,7 @@ void checkWindowWithinHistory(metal::MetalBackend &backend, kv::Format format, b
 // a row without keys. Every other output stays as it was, bit for bit.
 void checkNonFiniteQueries(metal::MetalBackend &backend, bool int8Queries) {
   constexpr uint32_t kRows = 24, kHistory = 300;
-  const Case data = makeCase(backend, kv::Format::Int8, int8Queries, kWhole, 1, kRows, {kHistory, 0, 0, 0});
+  const Case data = makeCase(backend, kv::Format::Int8, int8Queries, kWhole, 1, kRows, {kHistory});
   const Staging staging = stage(backend, data, 0, kRows, kPageTokens);
   const ops::AttentionPlan plan = planOf(data, staging);
   const auto outputs = [&] {
@@ -911,19 +911,21 @@ void checkPlans(metal::MetalBackend &backend) {
   const metal::MetalBuffer fewSinks = zeroed(backend, kQueryHeads * 4 - 4);
   const std::array chunk{ops::PagedAttention::chunkParams(0, 8, 32, 1)};
   const ops::AttentionOutputRows output{buffer, buffer};
-  const std::array histories{ops::AttentionHistory{{1, 0}, buffer}};
+  const ops::LaneTable tables = ops::laneTable({std::array{buffer}});
+  const std::array histories{ops::AttentionHistory{{1, 0}}};
   const ops::AttentionRows rows{buffer, 8};
   const auto plan = planOf(8, 0, kQueryHeads, layout, kWindowed);
   metal::CommandGraph graph;
   rejects([&] {
-    ops::PagedAttention::addAttention(graph, plan, buffer, buffer, buffer, chunk, histories, rows, output);
+    ops::PagedAttention::addAttention(graph, plan, buffer, buffer, buffer, chunk, tables, histories, rows, output);
   }, "attention sinks buffer holds", "a plan with sinks encoded without them");
   rejects([&] {
-    ops::PagedAttention::addAttention(graph, plan, buffer, buffer, buffer, chunk, histories, rows, output, fewSinks);
+    ops::PagedAttention::addAttention(graph, plan, buffer, buffer, buffer, chunk, tables, histories, rows, output,
+                                      fewSinks);
   }, "attention sinks buffer holds", "a plan with sinks encoded with too few");
   rejects([&] {
-    ops::PagedAttention::addAttention(graph, planOf(8, 0, 24, qwen), buffer, buffer, buffer, chunk, histories, rows,
-                                      output, sinks);
+    ops::PagedAttention::addAttention(graph, planOf(8, 0, 24, qwen), buffer, buffer, buffer, chunk, tables,
+                                      histories, rows, output, sinks);
   }, "the attention kernels take no sinks", "a plan without sinks encoded with some");
   require(graph.empty(), "a refused attention encoded a dispatch");
   std::cout << "variant plans PASS\n";
@@ -981,12 +983,14 @@ void checkProjection(metal::MetalBackend &backend, kv::Format format, bool rotat
   }
   metal::CommandGraph graph;
   ops::PagedAttention::addProjection(graph, packed, queryNorm, keyNorm, ropeCos, ropeSin, queries, pool.layer(0),
-                                     tables, sequences, {layoutRows, lanes * rows}, kQueryHeads, layout, variant);
+                                     ops::laneTable({tables}), sequences, {layoutRows, lanes * rows}, kQueryHeads,
+                                     layout, variant);
   const std::string kernel = std::string(int8 ? "attention_q8_qkv_kv4_g8_d128" : "attention_bf16_qkv_kv4_g8_d128") +
                              (rotated ? "" : "_nope") + (float32 ? "_f32" : "");
   require(graph.dispatches().size() == 1 && graph.dispatches()[0].pipelineName == kernel &&
               graph.dispatches()[0].threadsPerThreadgroup.x == kHeadDimension &&
-              graph.dispatches()[0].buffers.size() == (rotated ? 7U : 5U) + SPLASH_MAXIMUM_BATCH_WIDTH,
+              graph.dispatches()[0].buffers.size() == (rotated ? 7U : 5U) &&
+              graph.dispatches()[0].addresses.buffers->size() == lanes,
           "the projection runs another kernel or binds tables it does not read");
   // A row's stored element of a K/V tensor: a BF16 page's value, or an INT8
   // page's code times its row's scale, and the scale.
@@ -1104,8 +1108,7 @@ void checkOutputRows(metal::MetalBackend &backend) {
   for (const bool lanesOfEight : {false, true}) {
     const uint32_t lanes = lanesOfEight ? 3 : 1, rows = lanesOfEight ? kLaneRows : 37;
     const Case data = makeCase(backend, kv::Format::Int8, false, kWindowed, lanes, rows,
-                               lanesOfEight ? std::array<uint32_t, SPLASH_MAXIMUM_BATCH_WIDTH>{0, 505, 4097, 0}
-                                            : std::array<uint32_t, SPLASH_MAXIMUM_BATCH_WIDTH>{600, 0, 0, 0});
+                               lanesOfEight ? std::vector<uint32_t>{0, 505, 4097} : std::vector<uint32_t>{600});
     const Staging staging = stage(backend, data, 0, rows, lanesOfEight ? kPageTokens : 64);
     const ops::AttentionPlan plan = planOf(data, staging);
     run(backend, data, staging, plan);
@@ -1190,16 +1193,19 @@ int main(int argc, char **argv) {
       // Verify lanes of one to a full batch, each with a history of its own:
       // before, at and past their windows, up to 10000 tokens.
       for (const std::vector<uint32_t> &histories : std::vector<std::vector<uint32_t>>{
-               {0}, {511, 512}, {513, 544, 1023}, {0, 505, 4097, 10000}, {31, 32, 4096, 7, 520, 2047, 9000, 1}})
+               {0}, {511, 512}, {513, 544, 1023}, {0, 505, 4097, 10000},
+               test::tiled(std::array<uint32_t, 8>{31, 32, 4096, 7, 520, 2047, 9000, 1}, SPLASH_MAXIMUM_BATCH_WIDTH)})
         checkVerify(backend, format, int8Queries, kWindowed, histories);
-      checkVerify(backend, format, int8Queries, kWhole, std::vector<uint32_t>{0, 31, 1000, 2047, 5, 4096, 513, 300});
+      checkVerify(
+          backend, format, int8Queries, kWhole,
+          test::tiled(std::array<uint32_t, 8>{0, 31, 1000, 2047, 5, 4096, 513, 300}, SPLASH_MAXIMUM_BATCH_WIDTH));
       // Tree blocks of two tiles: before, at and past their windows.
       for (const std::vector<uint32_t> &histories :
            std::vector<std::vector<uint32_t>>{{0, 505, 4097, 10000}, {511, 512, 513, 544}})
         checkTreeVerify(backend, format, int8Queries, kWindowed, histories);
       checkTreeVerify(backend, format, int8Queries, kWhole, std::vector<uint32_t>{0, 31, 1000, 2047});
-      // Tree blocks of ragged lanes: lanes 0, 1 and 5 past or at their
-      // windows, the others over short histories.
+      // Tree blocks of ragged lanes: lanes 0, 1 and 5 of each eight past or
+      // at their windows, the others over short histories.
       checkRaggedTreeVerify(backend, format, int8Queries, kWindowed, {4097, 512, 7, 0, 5, 4600, 9, 2});
       checkRaggedTreeVerify(backend, format, int8Queries, kWhole, {1000, 31, 40, 2, 3, 2047, 11, 0});
       checkSplitCounts(backend, format, int8Queries);

@@ -2,7 +2,6 @@
 
 #include "MetalBackend.hpp"
 
-#include <algorithm>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -194,8 +193,9 @@ public:
   }
 
 private:
-  // One chunk holds the parameter payloads of a few hundred dispatches.
-  static constexpr size_t kPayloadChunkBytes = 16 * 1024;
+  // One chunk holds the parameter payloads of a few hundred dispatches, and
+  // sixteen of the largest setBytes passes.
+  static constexpr size_t kPayloadChunkBytes = 16 * kBytesArgumentLimit;
 
   template <BufferVector Buffers>
   static BufferList bufferList(Buffers &&buffers) {
@@ -232,6 +232,7 @@ private:
                   "dispatch parameters must be plain data");
     static_assert(alignof(Params) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__,
                   "dispatch parameters exceed the payload chunk alignment");
+    static_assert(sizeof(Params) <= kBytesArgumentLimit, "dispatch parameters exceed what setBytes passes");
     void *payload = storePayload(sizeof(Params), alignof(Params));
     std::memcpy(payload, &params, sizeof(Params));
     ComputeDispatch &dispatch = push(std::move(pipeline), std::move(buffers), groups, threads);
@@ -239,13 +240,13 @@ private:
     return dispatch;
   }
 
-  // Returns size bytes aligned to alignment that stay at one address for the
-  // graph's lifetime: chunks are never resized or freed before the graph.
+  // Returns size bytes, at most a chunk's, aligned to alignment that stay at
+  // one address for the graph's lifetime: chunks are never resized or freed
+  // before the graph.
   void *storePayload(size_t size, size_t alignment) {
     size_t offset = (payloadUsed_ + alignment - 1) & ~(alignment - 1);
-    if (payloadChunks_.empty() || offset + size > payloadChunkBytes_) {
-      payloadChunkBytes_ = std::max(kPayloadChunkBytes, size);
-      payloadChunks_.push_back(std::make_unique_for_overwrite<std::byte[]>(payloadChunkBytes_));
+    if (payloadChunks_.empty() || offset + size > kPayloadChunkBytes) {
+      payloadChunks_.push_back(std::make_unique_for_overwrite<std::byte[]>(kPayloadChunkBytes));
       offset = 0;
     }
     payloadUsed_ = offset + size;
@@ -258,7 +259,6 @@ private:
   }
 
   std::vector<std::unique_ptr<std::byte[]>> payloadChunks_;
-  size_t payloadChunkBytes_ = 0;
   size_t payloadUsed_ = 0;
   std::vector<ComputeDispatch> dispatches_;
   std::vector<EventStep> events_;

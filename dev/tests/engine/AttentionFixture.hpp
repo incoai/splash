@@ -7,6 +7,7 @@
 #include "metal/MetalBackend.hpp"
 #include "metal/abi/KvExtent.h"
 #include "ops/ExecutionPlans.hpp"
+#include "ops/LaneTable.hpp"
 #include "ops/PagedAttention.hpp"
 
 #include <algorithm>
@@ -201,8 +202,8 @@ private:
 // A fixture's extents start its one allocation and its tensors are views of
 // the rest; kernels reach the extents only through the lanes' page tables, so
 // the allocation is addressed (metal::BufferReach), and each table names it
-// (HostKvExtents::reachThrough). Lanes past the plan's lanes bind lane 0's page table, as the
-// runtime's padded lanes do.
+// (HostKvExtents::reachThrough). The attention reaches the plan's lanes'
+// page tables through one lane table.
 class AttentionFixture final {
 public:
   using Tensor = AttentionFixturePlan::Tensor;
@@ -222,14 +223,14 @@ public:
       offset += AttentionFixturePlan::aligned(plan_.sizes[index]);
     }
     uint32_t firstPage = 0;
+    std::vector<metal::MetalBuffer> tables;
     for (uint32_t lane = 0; lane < plan_.lanes; ++lane) {
       for (uint32_t page = 0; page < plan_.pages[lane]; ++page)
         pageIds_[lane].push_back((2 * (firstPage + page) + 1) % plan_.poolPages);
       firstPage += plan_.pages[lane];
-      tables_[lane] = buffer(AttentionFixturePlan::table(lane));
+      tables.push_back(buffer(AttentionFixturePlan::table(lane)));
     }
-    for (uint32_t lane = plan_.lanes; lane < AttentionFixturePlan::kMaximumLanes; ++lane)
-      tables_[lane] = tables_[0];
+    tables_ = ops::laneTable({tables});
   }
 
   // Zeroes the allocation, then writes the page tables, the lanes' layout,
@@ -244,7 +245,7 @@ public:
     auto *queries = data<uint16_t>(Tensor::Queries);
     const uint32_t dimensions = plan_.shape.headDimension;
     for (uint32_t lane = 0; lane < plan_.lanes; ++lane) {
-      pages_.writeTable(pageIds_[lane], tables_[lane]);
+      pages_.writeTable(pageIds_[lane], (*tables_)[lane]);
       for (uint32_t token = 0; token < plan_.histories[lane] + plan_.rows; ++token) {
         if (token % 256 == 0 && stop && stop()) return false;
         for (uint32_t head = 0; head < plan_.shape.kvHeads; ++head) {
@@ -342,16 +343,18 @@ public:
     const std::span<const kv::ChunkedPrefillParams> lanes = std::span(chunks).first(plan_.lanes);
     std::array<ops::AttentionHistory, AttentionFixturePlan::kMaximumLanes> histories{};
     for (uint32_t lane = 0; lane < plan_.lanes; ++lane) {
-      histories[lane] = {layer_, tables_[lane], blocks};
+      histories[lane] = {layer_, blocks};
       if (blocks.stride) histories[lane].blocks.list += lane * (laneLists ? laneLists : kv::attentionLists(plan_.rows));
     }
     (void)ops::PagedAttention::addAttention(graph, attention, buffer(Tensor::Queries), buffer(Tensor::Partials),
-                                            buffer(Tensor::Statistics), lanes, std::span(histories).first(plan_.lanes),
-                                            rows(), {buffer(Tensor::Packed), buffer(Tensor::Output)},
-                                            sinks(attention.sinks));
+                                            buffer(Tensor::Statistics), lanes, tables_,
+                                            std::span(histories).first(plan_.lanes), rows(),
+                                            {buffer(Tensor::Packed), buffer(Tensor::Output)}, sinks(attention.sinks));
   }
 
   [[nodiscard]] const AttentionFixturePlan &plan() const noexcept { return plan_; }
+  // The plan's lanes' page tables, a lane table.
+  [[nodiscard]] const ops::LaneTable &pageTables() const noexcept { return tables_; }
   [[nodiscard]] metal::MetalBuffer buffer(Tensor tensor) const {
     return buffers_[static_cast<size_t>(tensor)];
   }
@@ -398,7 +401,7 @@ private:
   SplashKvLayer layer_;
   std::array<metal::MetalBuffer, static_cast<size_t>(Tensor::Count)> buffers_{};
   std::array<std::vector<uint32_t>, AttentionFixturePlan::kMaximumLanes> pageIds_;
-  std::array<metal::MetalBuffer, AttentionFixturePlan::kMaximumLanes> tables_{};
+  ops::LaneTable tables_;
 };
 
 // Moves one block of SPLASH_ATTENTION_BLOCK_TOKENS tokens of layer `layer`,

@@ -153,9 +153,6 @@ constexpr uint32_t kBufferArgumentEntries = 31;
 // The GPU's cache line, which a host step's beside dispatches share with no
 // buffer its work writes (EventStep::beside).
 constexpr uint64_t kCacheLineBytes = 128;
-// The most bytes setBytes passes, which bounds an address table
-// (AddressTable) to 512 addresses.
-constexpr uint64_t kBytesArgumentLimit = 4096;
 // How long a ticket waits for its command before it asks the watchdog.
 constexpr auto kTicketWaitSlice = std::chrono::seconds(1);
 // The queue's outstanding command buffers; a command takes one, and one more

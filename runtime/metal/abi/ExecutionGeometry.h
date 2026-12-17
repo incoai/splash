@@ -37,9 +37,19 @@
 // share its rows: past a lane's eighth row its rows hold few tokens (a replay
 // of chat cycles on Qwen3.6-35B-A3B: 64 rows hold 13.3 tokens over four
 // lanes, 25.0 over eight), while a lane costs what about five rows do (1.6 to
-// 2.7 ms a cycle on a 36 GB M5 Max, Qwen3.6-35B-A3B and Qwen3.8-27B). Eight
-// is the most the kernels' lane bindings hold (kernels/common/lane_bindings.h).
-#define SPLASH_MAXIMUM_BATCH_WIDTH 8u
+// 2.7 ms a cycle on a 36 GB M5 Max, Qwen3.6-35B-A3B and Qwen3.8-27B).
+// Sixty-four: one threadgroup lays out a cycle's rows, a thread for each
+// verify row of each lane (draft_verify_rows: 64 x 16 = 1,024 threads, a
+// pipeline's most), and the draft trees' parameters, which a dispatch takes
+// inline within 4 KB, hold each lane's fields (DraftTreeParams: 24 + 60
+// bytes a lane, 3,864 at 64). Past these the layout would take threadgroups
+// of its own and the trees' fields a buffer. A start's memory follows its own
+// lanes (RuntimeArenas): the bound costs it the inline bytes alone.
+#define SPLASH_MAXIMUM_BATCH_WIDTH 64u
+// The most rows of a decode step (model::ExecutionLimits::stepRows): a draft's
+// block a lane at 64 lanes, which a prompt chunk's rows hold in the prefill
+// tiles' storage (model::stepStorageRows).
+#define SPLASH_MAXIMUM_STEP_ROWS 512u
 // The lanes a runtime runs unless its start asks for others: Splash 1.7.0's
 // four, whose memory and context a default start keeps. More
 // lanes cost each a lane state, its arenas' share and, past four, context

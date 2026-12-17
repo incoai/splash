@@ -18,18 +18,21 @@
 
 namespace splash::ops {
 
-// The kernels outside the projections and MoE blocks whose choice a decode
-// step's rows move, where a target's layers run them
-// (ExecutionPlans::decodeRowClasses): message gates (MessageGate::groupRows),
-// block residual mixes (BlockResidualMix::rowKernels), relative attention's
-// decode tile (RelativeAttention::decodeTileRows), which its rows and lanes
-// move both, and hyper-connection mix norms (HyperConnection::normGroupRows),
-// as its layout states them.
+// The kernels whose choice a decode step's rows move, where a target's
+// layers run them (ExecutionPlans::decodeRowClasses), beside its projections'
+// plans and MoE blocks': message gates (MessageGate::groupRows), block
+// residual mixes (BlockResidualMix::rowKernels), relative attention's decode
+// tile (RelativeAttention::decodeTileRows), which its rows and lanes move
+// both, and hyper-connection mix norms (HyperConnection::normGroupRows), as
+// its layout states them; and the int8 decode tiles where its projections'
+// plans run them (UnitFormats::decodeInt8Takes: rotated PQ2_0), whose row
+// groups grow with a step's rows past the decode tiles' (stagedStorageRows).
 struct DecodeRowKernels final {
   bool messageGates = false;
   bool blockResidualMixes = false;
   bool relativeAttention = false;
   bool hyperNorms = false;
+  bool decodeInt8 = false;
 };
 
 // The device's plans of every operator a model runs, at the runtime's
@@ -85,14 +88,16 @@ public:
                     std::span<const RelativeAttentionVariant> relativeAttention = {}, kv::Layout kvLayout = {},
                     bool hyperNorms = false) const;
   // The fewest rows of each class of decode step of up to `mostRows` rows,
-  // at most a verify block a lane, whose kernels it picks by its rows: its
-  // projections' tile and staged height, as prefillRowClasses walks them, a
-  // float projection's tile (selectFloatTile), and a MoE target's expert
-  // tile and K partitions (selectMoe) and whether the step is narrow
-  // (MoePlan::narrow) where `moe` names its blocks' shape and router format,
-  // and the kernels `kernels` says its layers run that follow its rows: its
-  // message gates' group of rows (MessageGate::groupRows), its block
-  // residual mixes' launch (BlockResidualMix::rowKernels), its relative
+  // at most SPLASH_MAXIMUM_STEP_ROWS, whose kernels it picks by its rows: its
+  // projections' tile and staged height, as prefillRowClasses walks them, the
+  // prefill tile's tiles past the decode tiles' rows and, where `kernels` says
+  // its projections take them, the int8 decode tiles' row groups, the rows'
+  // part of a float projection's tile (floatTileRows), and a MoE target's
+  // plan (selectMoe), its router's float tile among it, and whether the
+  // step is narrow (MoePlan::narrow) where `moe` names its blocks' shape and
+  // router format, and the kernels `kernels` says its layers run that follow
+  // its rows: its message gates' group of rows (MessageGate::groupRows), its
+  // block residual mixes' launch (BlockResidualMix::rowKernels), its relative
   // attention's tile (RelativeAttention::decodeTileRows of the step at the
   // wide cap, whose classes hold one tile at the narrow cap too) and its
   // hyper-connection mix norms' kernel (HyperConnection::normGroupRows).
@@ -145,10 +150,6 @@ public:
   // lanes' packed rows (moe).
   [[nodiscard]] MoeWorkspace moeWorkspace(MoeShape shape, uint32_t routerFormat, uint32_t maximumRows,
                                           StepKind step) const;
-  // The gate scratch of every gate/up plan of a decode step of 1 to
-  // `maximumRows` rows of a pair of `shape` (decodeLinear's): one
-  // whole-command buffer, not a per-lane arena field.
-  [[nodiscard]] uint64_t gateUpWorkspace(ProjectionShape shape, uint32_t maximumRows) const;
 
 private:
   std::shared_ptr<Int8PathsTaken> taken_;

@@ -1,5 +1,6 @@
 #include "TestBuffers.hpp"
 #include "TestChecks.hpp"
+#include "TestLanes.hpp"
 #include "ops/ExecutionPlans.hpp"
 #include "ops/GDN.hpp"
 #include "ops/LaneRows.hpp"
@@ -886,17 +887,21 @@ void ggufPlans() {
             "only a staged block plan of at most 8 rows runs the 16-row tile",
             "the 16-row tile took more rows than 8 or another tile");
   // Int8 activations run on a staged plan whose K splits keep whole PQ2_0 blocks, past the int8 tiles' 32 rows in
-  // row groups of them (int8RowGroups): not on the register tile, past the staged tile's 128 rows, or 16 splits of
-  // 5120 inputs (160 groups, no multiple of 16 blocks of 4).
+  // row groups of them (int8RowGroups), at any rows: not on the register tile or in 16 splits of 5120 inputs (160
+  // groups, no multiple of 16 blocks of 4). Past the staged tile's 128 rows only they run it.
   for (const auto &[w, config, expected] :
        {std::tuple{LinearWorkload{down.matrix, 16, LinearEpilogue::Residual},
                    LinearConfig{.tile = LinearTile::GgufRegister, .decodeInt8 = true}, "runs int8 activations"},
         {LinearWorkload{down.matrix, kMaximumStagedRows + 1, LinearEpilogue::Residual},
-         LinearConfig{.tile = LinearTile::GgufStaged, .decodeInt8 = true}, "plans of up to 128 rows"},
+         LinearConfig{.tile = LinearTile::GgufStaged}, "plans of up to 128 rows"},
         {LinearWorkload{{5120, 5120}, 16, LinearEpilogue::None},
          LinearConfig{.tile = LinearTile::GgufStaged, .splits = 16, .decodeInt8 = true}, "runs int8 activations"}})
     rejects([&] { (void)Linear::plan(w, config, FloatOutput::BFloat16); }, expected,
-            "int8 activations took another tile, rows past the staged tile's or a split of a PQ2_0 block");
+            "int8 activations took another tile or a split of a PQ2_0 block, or bf16 rows past the staged tile's");
+  require(Linear::plan({down.matrix, SPLASH_MAXIMUM_STEP_ROWS - 8, LinearEpilogue::Residual},
+                       {.tile = LinearTile::GgufStaged, .decodeInt8 = true}, FloatOutput::BFloat16)
+                  .storageRows() == SPLASH_MAXIMUM_STEP_ROWS,
+          "a plan past the staged tile's rows on the int8 tiles stores other than its row groups of 32");
   // A plan of fewer rows on the int8 tiles stores their 16.
   require(Linear::plan(down, {.tile = LinearTile::GgufStaged, .decodeInt8 = true}, FloatOutput::BFloat16)
                   .storageRows() == 16,
@@ -1303,16 +1308,17 @@ void producerTableContract(metal::MetalBackend &backend) {
     const uint64_t carried = 3 * uint64_t{shape.convolutionDimension} * 2,
                    recurrent = uint64_t{shape.valueHeads} * shape.headDimension * shape.headDimension * 4;
     const GdnStateStrides strides{carried, recurrent, carried, GdnStateFormat::Float32};
-    const metal::MetalBuffer state = allocate(backend, carried + recurrent);
-    const std::array<metal::MetalBuffer, SPLASH_MAXIMUM_BATCH_WIDTH> states{state, state, state, state, state, state, state, state};
+    // One allocation of the state and its tape, as a lane's cell holds them.
+    const metal::MetalBuffer cell = allocate(backend, carried + recurrent + gdnTapeLayerBytes(shape));
+    const metal::MetalBuffer state = backend.view(cell, 0, carried + recurrent),
+                             tape = backend.view(cell, carried + recurrent, gdnTapeLayerBytes(shape));
     GdnDecodeBuffers buffers;
     buffers.packed = allocate(backend, kRows * shape.packedWidth * 2);
     buffers.convolutionWeights = allocate(backend, shape.convolutionDimension * 4 * 2);
-    buffers.currentStates = states;
-    buffers.nextStates = states;
-    const std::array<GdnTapeLane, kLanes> tapes{GdnTapeLane{0, gdnTapeLayerBytes(shape), 0}};
-    buffers.tape = allocate(backend, 2 * gdnTapeLayerBytes(shape));
-    buffers.tapes = tapes;
+    buffers.states = laneTable({std::span(&state, kLanes), std::span(&state, kLanes), std::span(&tape, kLanes),
+                                std::span(&tape, kLanes)});
+    const std::array<uint32_t, kLanes> paths{};
+    buffers.pendingPaths = paths;
     buffers.laneRows = allocate(backend, kLanes * sizeof(SplashLaneRows));
     buffers.rows = buffers.laneCap = kRows;
     buffers.decayWeights = allocate(backend, shape.valueHeads * 4);
@@ -1348,9 +1354,10 @@ void producerTableContract(metal::MetalBackend &backend) {
                                                     PagedAttention::workspace(kv::kAttentionMaximumSplits, 24, layout));
     const metal::MetalBuffer partials = allocate(backend, plan.workspace().partialsBytes),
                              statistics = allocate(backend, plan.workspace().statisticsBytes);
-    const std::array histories{AttentionHistory{{1, 0}, allocate(backend, sizeof(SplashKvPage))}};
+    const LaneTable tables = laneTable({std::array{allocate(backend, sizeof(SplashKvPage))}});
+    const std::array histories{AttentionHistory{{1, 0}}};
     const auto attend = [&](metal::CommandGraph &graph, LinearInput input) {
-      return PagedAttention::addAttention(graph, plan, queries, partials, statistics, lane, histories, rows,
+      return PagedAttention::addAttention(graph, plan, queries, partials, statistics, lane, tables, histories, rows,
                                           {packed, hidden, AttentionOutput::Every, {}, input});
     };
     metal::CommandGraph graph;
@@ -1397,7 +1404,7 @@ void decodeInt8Setting(metal::MetalBackend &backend) {
   rotated.rotation.signs = allocate(backend, k);
   const Linear on = gpu(10, 16), off(simulatedDevice(10, 16), Int8Activations::Off, StepKind::Prefill);
   bool int8 = false;
-  for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes) {
+  for (const uint32_t lanes : splash::test::checkedLanes(SPLASH_MAXIMUM_BATCH_WIDTH)) {
     LinearConfig config = on.plan(rotated, lanes * SPLASH_DRAFT_QUERY_ROWS).configuration();
     int8 |= config.decodeInt8;
     config.decodeInt8 = false;

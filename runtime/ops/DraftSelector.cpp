@@ -153,7 +153,8 @@ void DraftSelector::addVerifyRows(metal::CommandGraph &graph, const DraftSelecto
   if (!(floor >= 0.0F && std::isfinite(floor)))
     throw std::invalid_argument("invalid verify rows floor");
   const VerifyRowsParams params{.lanes = step.lanes, .rows = step.rows, .lane_cap = step.laneCap, .floor = floor};
-  // It reads each lane's tree and writes the step's rows.
+  // It reads each lane's tree and writes the step's rows, in a thread a row
+  // of the lanes' trees.
   const uint64_t treeRows = uint64_t{step.lanes} * SPLASH_TARGET_VERIFY_ROWS;
   requireBytes(buffers.treeTokens, treeRows * sizeof(uint32_t), "draft tree token");
   requireBytes(buffers.trees, treeRows * sizeof(TreeRow), "draft tree row");
@@ -166,7 +167,7 @@ void DraftSelector::addVerifyRows(metal::CommandGraph &graph, const DraftSelecto
   graph.add("draft_verify_rows",
             {buffers.treeTokens, buffers.trees, buffers.treeScores, buffers.treeSizes, buffers.inputTokens,
              buffers.treeRows, buffers.laneRows, buffers.verifySources},
-            params, {1, 1, 1}, {SPLASH_VERIFY_ROWS_THREADS, 1, 1});
+            params, {1, 1, 1}, {treeRows, 1, 1});
 }
 
 } // namespace splash::ops

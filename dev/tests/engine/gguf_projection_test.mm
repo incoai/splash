@@ -21,10 +21,13 @@
 //   rows on the decode tiles equal to them bitwise; fused segments at their column offsets;
 // - int8 decode: rotated PQ2_0 projections on the int8 decode tiles (LinearConfig::decodeInt8) within the fp32
 //   rounding of the exact products of their int8 codes, at every lane count, split, walk and pass mode, the
-//   production plans in int8 activations, and a non-finite input's row alone not finite;
+//   production plans in int8 activations up to a decode step's most rows, and a non-finite input's row alone not
+//   finite;
+// - int8 activations: the quantizer's codes at their bytes and its scales bit for bit by the int8-activation rule;
 // - int8 prefill (af4g64, af5g64 and Q8_0, where the family runs it): the products of the inputs rounded per row and
 //   64-input group, also with an outlier input per row, within a bound of the bf16 tile's error, a chunk's last rows at
-//   their own height and a view of leading inputs bitwise, and a non-finite input's row alone not finite;
+//   their own height, a view of leading inputs and fused segments of one format in one dispatch bitwise, and a
+//   non-finite input's row alone not finite;
 // - row views: the fp32 decode of a view of a tensor's leading and last rows (the draft's vocabulary head over its
 //   subset), a dispatch per range, bitwise those columns of the whole tensor's, every format on both decode tiles
 //   and rotated PQ2_0 in bf16 and int8 activations;
@@ -1151,9 +1154,9 @@ void prefill(MetalBackend &backend, const Linear &linear, uint32_t K, const std:
 // Single tensors at one to four lanes (one on the 16-row tile: the int8 tiles hold 16 or 32 rows), every K split that
 // keeps whole PQ2_0 blocks, both walks; the first lane's rows equal a one-lane projection of them bitwise, and a
 // gate/up pair in one pass the two passes; three fused segments; the production plans on [8192, 5120] and
-// [5120, 17408] where they take int8 activations, which they never take over unrotated weights. A NaN or an infinity
-// in a later block of a row's inputs leaves that row's outputs alone not finite, on the int8 tiles as on the bf16
-// tiles. The int8 plans run where the device's row takes int8 activations.
+// [5120, 17408] where they take int8 activations, up to a decode step's most rows, which they never take over
+// unrotated weights. A NaN or an infinity in a later block of a row's inputs leaves that row's outputs alone not
+// finite, on the int8 tiles as on the bf16 tiles. The int8 plans run where the device's row takes int8 activations.
 
 // The bf16 rotated rows H (D x) / 32 the int8 rows quantize (gguf_rotate's, which gguf-rotation checks).
 std::vector<float> rotatedRows(const std::vector<float> &x, uint32_t rows, uint32_t K,
@@ -1360,13 +1363,17 @@ void decodeInt8(MetalBackend &backend, const Linear &linear) {
     const MetalBuffer signBuffer = signsOf(K, signs);
     const Tensor t = tensor(backend, PQ20, N, K);
     const Projection p = rotatedProjection({&t}, N, signBuffer), plain = projection({&t}, N);
-    const std::vector<float> x = int8Inputs(kMaximumStagedRows, K, signs);
-    const std::vector<float> residual = residuals(kMaximumStagedRows, N);
-    const Int8Products d = int8Tiles ? int8Products({&t}, N, x, kMaximumStagedRows, signs) : Int8Products{};
-    // A decode step's production plans of 8 to 128 rows: in int8 activations from the device's decodeInt8FromRows
-    // (16), past the int8 tiles' 32 rows in row groups of them (int8RowGroups).
+    const std::vector<float> x = int8Inputs(SPLASH_MAXIMUM_STEP_ROWS, K, signs);
+    const std::vector<float> residual = residuals(SPLASH_MAXIMUM_STEP_ROWS, N);
+    const Int8Products d = int8Tiles ? int8Products({&t}, N, x, SPLASH_MAXIMUM_STEP_ROWS, signs) : Int8Products{};
+    // A decode step's production plans of 8 to 128 rows, then of 136 and of a step's most, 512: in int8 activations
+    // from the device's decodeInt8FromRows (16), past the int8 tiles' 32 rows in row groups of them (int8RowGroups),
+    // past the staged tile's 128 on its configuration of 128 (five groups, the last part padding, and sixteen).
     const Linear steps(backend.capabilities(), Int8Activations::On, StepKind::Decode);
-    for (uint32_t lanes = 1; lanes <= kMaximumStagedRows / kLaneRows; ++lanes) {
+    std::vector<uint32_t> laneCounts(kMaximumStagedRows / kLaneRows);
+    std::iota(laneCounts.begin(), laneCounts.end(), 1u);
+    laneCounts.insert(laneCounts.end(), {kMaximumStagedRows / kLaneRows + 1, SPLASH_MAXIMUM_STEP_ROWS / kLaneRows});
+    for (const uint32_t lanes : laneCounts) {
       const LinearWorkload w = decode({N, K}, lanes, epilogue);
       if (steps.plan(w, plain).configuration().decodeInt8)
         fail("an unrotated PQ2_0 projection takes int8 activations");
@@ -1444,6 +1451,67 @@ void decodeInt8(MetalBackend &backend, const Linear &linear) {
           "non-finite input leaves its row alone not finite");
 }
 
+// ---------------------------------------------------------------- int8 activations
+// The int8 activations (LinearInput::Int8) as the quantizer writes them (Int8Rows): each input's code by the
+// int8-activation rule (test::int8Block) at its byte (gguf_int8_rows_position), each 64-input group's scale and scale
+// times its codes' sum, bit for bit, the NaN bits 0x7fc00000 for a group of a NaN or an infinity, and nothing past the
+// chunk's rows: 5 rows of 10 groups (a row's threadgroups of the quantizer take 8 and 2) in storage of 8, group g of
+// row r drawn at 2^((r + 3g) mod 7 - 3), so that a code or scale of another group shows, beside a group of zeros, one
+// below 2^-100 (zeros, scale 0), one whose halves round to even and one of an outlier.
+void int8Activations(MetalBackend &backend) {
+  constexpr uint32_t K = 640, kRows = 5, kStorage = 8, kGroups = K / GGUF_PREFILL_INT8_GROUP;
+  constexpr uint32_t kNaNBits = 0x7fc00000u;
+  std::vector<float> x = activations(Inputs::Dense, kRows, K);
+  for (uint32_t i = 0; i < x.size(); ++i)
+    x[i] = bf16ToFloat(floatToBf16(std::ldexp(x[i], int((i / K + 3 * (i % K / 64)) % 7) - 3)));
+  const auto group = [&](uint32_t r, uint32_t g) { return x.data() + r * K + g * GGUF_PREFILL_INT8_GROUP; };
+  std::fill_n(group(0, 1), GGUF_PREFILL_INT8_GROUP, 0.0f);
+  for (float *v = group(1, 2); v != group(1, 3); ++v) *v = bf16ToFloat(floatToBf16(std::ldexp(*v, -100)));
+  std::copy_n(std::array{127.0f, 0.5f, 1.5f, -2.5f}.data(), 4, group(2, 3));
+  group(2, 0)[7] = 1000.0f;
+  group(3, 3)[5] = std::numeric_limits<float>::quiet_NaN();
+  group(4, 8)[40] = std::numeric_limits<float>::infinity();
+  const Guarded input = bfloats(backend, storageRows(x, K, kRows, kRows)),
+                codes(backend, gguf_prefill_int8_table_bytes(K, kStorage), kGuardByte),
+                scales(backend, gguf_prefill_int8_scale_bytes(K, kStorage), kGuardByte);
+  CommandGraph graph;
+  addGgufPrefillInt8Quantize(graph, input.view, codes.view, scales.view, K, kRows, kStorage);
+  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+  const auto *code = static_cast<const int8_t *>(codes.view.contents());
+  const auto *scale = static_cast<const uint32_t *>(scales.view.contents());
+  uint32_t wrong = 0;
+  for (uint32_t r = 0; r < kRows; ++r)
+    for (uint32_t g = 0; g < kGroups; ++g) {
+      const float *in = group(r, g);
+      const uint32_t *bits = scale + 2 * (g * kStorage + r);
+      if (!std::all_of(in, in + GGUF_PREFILL_INT8_GROUP, [](float v) { return std::isfinite(v); })) {
+        wrong += bits[0] != kNaNBits || bits[1] != kNaNBits;
+        continue;
+      }
+      float largest = 0;
+      for (uint32_t k = 0; k < GGUF_PREFILL_INT8_GROUP; ++k) largest = std::max(largest, std::fabs(in[k]));
+      const test::Int8Block block = test::int8Block(largest);
+      int sum = 0;
+      for (uint32_t k = 0; k < GGUF_PREFILL_INT8_GROUP; ++k) {
+        const int q = test::int8Code(in[k], block);
+        sum += q;
+        wrong += code[r * K + g * GGUF_PREFILL_INT8_GROUP + gguf_int8_rows_position(k)] != q;
+      }
+      wrong += bits[0] != std::bit_cast<uint32_t>(block.scale) ||
+               bits[1] != std::bit_cast<uint32_t>(block.scale * float(sum));
+    }
+  const auto untouched = [](const void *from, uint64_t bytes) {
+    const auto *at = static_cast<const uint8_t *>(from);
+    return std::all_of(at, at + bytes, [](uint8_t b) { return b == kGuardByte; });
+  };
+  bool kept = codes.intact() && scales.intact() && untouched(code + kRows * K, (kStorage - kRows) * K);
+  for (uint32_t g = 0; g < kGroups; ++g) kept &= untouched(scale + 2 * (g * kStorage + kRows), (kStorage - kRows) * 8);
+  if (wrong) fail("int8 activations: " + std::to_string(wrong) + " codes or scales differ from the rule's");
+  if (!kept) fail("int8 activations: written past the chunk's rows");
+  section("int8 activations: 5 rows of K 640 in storage of 8, each code at its byte and each group's scales bit for "
+          "bit by the int8-activation rule, NaN scales for a NaN or an infinity, nothing past the rows");
+}
+
 // ---------------------------------------------------------------- int8 prefill
 // LinearTile::GgufPrefillInt8 over every format it decodes (af4g64, af5g64, af8g64 and Q8_0), where the device's
 // family runs it. Its outputs are the
@@ -1457,8 +1525,9 @@ void decodeInt8(MetalBackend &backend, const Linear &linear) {
 // af8g64, as a mixed MLX quantization fuses them, and with Q8_0, as a safetensors target's BF16 projections load beside
 // its MLX ones). A chunk's last 1 and 4 rows at their own
 // height, as a prefill's last layer runs the rows something reads (Linear::plan of a chunk's rows), write the chunk's
-// bits. A fused projection quantizes its rows once and runs a GEMM dispatch per segment, and a SwiGLU's up takes its
-// gate's codes (LinearInput::PrefillInt8), bit for bit, whatever the two formats: Q8_0's tile reads the codes in the
+// bits. A fused projection quantizes its rows once and runs a GEMM dispatch per format over its segments, each
+// segment's columns its own projection's bit for bit, and a SwiGLU's up takes its
+// gate's codes (LinearInput::Int8), bit for bit, whatever the two formats: Q8_0's tile reads the codes in the
 // affine tiles' order. A view of leading inputs gives its inputs repacked bit for bit. A non-finite input leaves its
 // row's outputs not finite, as the bf16 tile's, and no other row's changed. Unlike the int8 decode test's exact model,
 // these bounds are RMS ones against the bf16 tile's own error: this tile's per-group affine folds lie outside
@@ -1509,15 +1578,32 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
     if (epilogue == LinearEpilogue::None)
       floatOutput(backend, linear, Linear::plan(w, kInt8, FloatOutput::Float32), p, storageRows(x, K, rows, storage),
                   out, [](uint64_t) { return Interval{-INFINITY, INFINITY}; }, covered, name);
-    // One quantization of the chunk's rows, then a GEMM dispatch per segment.
+    // One quantization of the chunk's rows, then a GEMM dispatch per format over its segments, each segment's columns
+    // bitwise its own projection's.
     const auto dispatches = [&](bool gemm) {
       return std::count_if(out.pipelines.begin(), out.pipelines.end(), [&](const std::string &pipeline) {
         return pipeline.starts_with("gguf_prefill_int8_") && (pipeline != "gguf_prefill_int8_quantize") == gemm;
       });
     };
-    if (dispatches(false) != 1 || size_t(dispatches(true)) != parts.size())
+    std::set<Fmt> formats;
+    for (const Tensor *t : parts) formats.insert(t->format);
+    if (dispatches(false) != 1 || size_t(dispatches(true)) != formats.size())
       fail(name + ": ran " + std::to_string(dispatches(false)) + " quantizations and " +
-           std::to_string(dispatches(true)) + " GEMM dispatches for " + std::to_string(parts.size()) + " segments");
+           std::to_string(dispatches(true)) + " GEMM dispatches for " + std::to_string(formats.size()) + " formats");
+    if (parts.size() > 1) {
+      uint32_t offset = 0;
+      for (const Tensor *t : parts) {
+        const LinearPlan own = Linear::plan({{t->N, K}, rows, epilogue}, kInt8, FloatOutput::BFloat16);
+        const Outcome segment = run(backend, linear, own, projection({t}, t->N), nullptr,
+                                    storageRows(x, K, rows, own.storageRows()), aux, kPoisonNaN, t->N,
+                                    name + " " + fmtName(t->format) + " alone");
+        for (uint32_t r = 0; r < rows; ++r)
+          if (!std::equal(segment.output.begin() + uint64_t{r} * t->N, segment.output.begin() + uint64_t{r + 1} * t->N,
+                          out.output.begin() + uint64_t{r} * columns + offset))
+            fail(name + ": " + fmtName(t->format) + "'s columns differ from its own projection's");
+        offset += t->N;
+      }
+    }
     // The output of products `d` through the epilogue.
     const auto output = [&](double d, double a) {
       if (epilogue == LinearEpilogue::Residual) return d + a;
@@ -1584,8 +1670,10 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
       chunk(p, {&t}, LinearEpilogue::None, SPLASH_PREFILL_TOKEN_BUDGET, false, fmtName(f));
       const Tensor b = tensor(backend, f, 256, K), c = tensor(backend, f, 512, K);
       const std::vector<const Tensor *> parts{&t, &b, &c};
-      chunk(projection(parts, segmentColumns(parts) + kPadding), parts, LinearEpilogue::None, 168, false,
-            std::string(fmtName(f)) + " fused");
+      // 600 rows: each segment on its own walk, a block of 16 row tiles down its column tiles, then one of 3.
+      for (const uint32_t rows : {168u, 600u})
+        chunk(projection(parts, segmentColumns(parts) + kPadding), parts, LinearEpilogue::None, rows, false,
+              std::string(fmtName(f)) + " fused");
     }
     // A view of 512 of 1024 inputs against those inputs repacked, over two plane tiles of rows.
     constexpr uint32_t N = 128, K = 1024, kLeading = 512, kChunk = 168;
@@ -1635,7 +1723,7 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
               std::string("af4g64+") + fmtName(Fmt(other)) + " fused");
     }
   // A SwiGLU's up after its gate over the same rows takes the codes and scales the gate's plan left in the scratch
-  // (LinearInput::PrefillInt8): it quantizes nothing itself and writes the bits of its plan run alone, an affine gate's
+  // (LinearInput::Int8): it quantizes nothing itself and writes the bits of its plan run alone, an affine gate's
   // up and a Q8_0 gate's alike.
   for (const auto [gateFormat, upFormat] : {std::pair{GGUF_FMT_AF4G64, GGUF_FMT_AF5G64},
                                             std::pair{GGUF_FMT_Q80, GGUF_FMT_AF4G64},
@@ -1666,7 +1754,7 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
                                   .scratch = scratch.bindings(), .prepared = codes},
                                  up, upPlan));
     static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
-    if (codes.layout != LinearInput::PrefillInt8 ||
+    if (codes.layout != LinearInput::Int8 ||
         std::any_of(graph.dispatches().begin() + gateDispatches, graph.dispatches().end(),
                     [](const ComputeDispatch &d) { return d.pipelineName == "gguf_prefill_int8_quantize"; }))
       fail(pair + ": the up projection quantized its gate's rows again");
@@ -1710,7 +1798,8 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
           "plain/residual/up-with-gate over 168-, 136- and 65-row chunks with and without outliers, 600 rows and the " +
           std::to_string(SPLASH_PREFILL_TOKEN_BUDGET) + "-row budget: worst added relative RMS " +
           std::to_string(worst) + ", worst error from the inputs rounded per group " + std::to_string(worstRounded) +
-          "x the bf16 tile's; a fused projection quantized once and a GEMM a segment; last rows, leading inputs and "
+          "x the bf16 tile's; a fused projection quantized once and a GEMM a format, each segment's columns bitwise "
+          "its own; last rows, leading inputs and "
           "an up on its gate's codes (4- and 8-bit affine and q80 gates) bitwise; a non-finite input leaves its row "
           "alone not "
           "finite");
@@ -2382,6 +2471,7 @@ int main(int argc, char **argv) {
         for (const bool spread : {false, true}) oneGateUpPass(backend, linear, spread);
       if (wants("prefill")) prefill(backend, linear, 1024, tileFormats(LinearTile::GgufStaged));
       if (wants("int8")) {
+        int8Activations(backend);
         decodeInt8(backend, linear);
         prefillInt8(backend, linear);
         prefillInt8Edges(backend, linear);

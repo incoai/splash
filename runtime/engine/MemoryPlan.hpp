@@ -20,6 +20,9 @@ namespace splash::engine {
 
 inline constexpr uint64_t kMiB = 1024ULL * 1024;
 inline constexpr uint64_t kGiB = 1024ULL * 1024 * 1024;
+// Contexts lanes mostly hold, far short of a start's: a chat's, an agent
+// turn's, a long document's.
+inline constexpr std::array<uint32_t, 3> kTypicalContextTokens{4096, 16384, 32768};
 
 // What one request needs at the least: the fixed bytes, one lane's state and
 // the KV runway of `lanes` lanes (smallest extents, lookup index too);
@@ -79,12 +82,16 @@ minimumRequiredBytes(uint64_t fixedBytes, uint64_t laneStateBytes,
 // hold all of it: the PLE table's row cache, or the routed experts' store,
 // all of it floor, so it neither grows nor gives memory back. Loaded, set by
 // no option, is the store of exactly `bytes` a loaded model streams through,
-// which the engine's plan uses (RuntimeResources::create).
+// which the engine's plan and the planner's plan of the context served use.
 struct StreamedSetting final {
   enum class Mode : uint8_t { Auto, Off, Size, Loaded };
   Mode mode = Mode::Auto;
   uint64_t bytes = 0;
 
+  // A part as it loaded: through a store of `storeBytes`, or whole.
+  [[nodiscard]] static StreamedSetting loaded(uint64_t storeBytes) noexcept {
+    return storeBytes ? StreamedSetting{Mode::Loaded, storeBytes} : StreamedSetting{Mode::Off, 0};
+  }
   bool operator==(const StreamedSetting &) const = default;
 };
 
@@ -186,8 +193,8 @@ struct KvSpillPlan final {
   // sit beside other lanes' floors; KV's memory pays for both as they grow.
   [[nodiscard]] uint64_t readerBytes() const noexcept { return std::max(hotTargetBytes, stagingBytes); }
   // The longest context spilling serves: what memory holds beside the
-  // streamed stores at their smallest, and what the SSD cache's room for
-  // active KV holds (DiskSpace) beside every lane's state.
+  // streamed stores as the plan sizes them, and what the SSD cache's room
+  // for active KV holds (DiskSpace) beside every lane's state.
   uint32_t memoryTokens = 0;
   uint32_t diskTokens = 0;
 };
@@ -371,6 +378,10 @@ struct EngineMemoryBreakdown {
   uint32_t concurrentRequests = 0;
   uint32_t moreRequestsContextTokens = 0;
   uint64_t moreRequestsBytes = 0;
+  // The requests, up to maximumBatchWidth, that run at once each of one of
+  // kTypicalContextTokens up to the context served, admission placing each
+  // by its own tokens; none (0) at a context past the one served.
+  std::array<uint32_t, kTypicalContextTokens.size()> typicalRequests{};
 
   [[nodiscard]] std::string describe() const;
 };
@@ -458,6 +469,10 @@ public:
   // which evict cached states and shrink a store of streamed experts to its
   // floor, with the store's bytes above it (hostHeldBackBytes).
   [[nodiscard]] uint64_t residentTokensBeside(uint64_t besideBytes, bool lone = false) const noexcept;
+  // What a request of `tokens` tokens holds with its KV in memory: its
+  // lane's state and the pages, with their lookup index, of its tokens and
+  // a cycle's scratch.
+  [[nodiscard]] uint64_t residentRequestBytes(uint32_t tokens) const noexcept;
   // What of a start's warmup (ServingRuntime::requireWarmup) the dynamic
   // budget holds beside its KV runway of `runwayPages` Full pages and what a
   // target that spills holds (KvSpillPlan::heldBytes), as the start's audit
@@ -476,7 +491,8 @@ public:
   uint32_t compareDefaultLanes(const EngineMemoryPlan &defaultLanes, uint32_t servedTokens) noexcept;
   // Takes the requests the budget runs at once beside one of `servedTokens`
   // and, short of every lane, what one more needs
-  // (EngineMemoryBreakdown::concurrentRequests), and returns them.
+  // (EngineMemoryBreakdown::concurrentRequests), and returns them; and those
+  // at typical contexts (EngineMemoryBreakdown::typicalRequests).
   uint32_t noteConcurrentRequests(uint32_t servedTokens) noexcept;
 
   // The plan as /status reports it (memory_plan): the device, the model and

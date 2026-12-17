@@ -646,7 +646,7 @@ Dispatch dispatch(id<MTLDevice> device, id<MTLCommandQueue> queue,
   }
   SplashAttentionParams params{.sequences = width, .first_sequence = 0, .rows = uint32_t(rows),
                                .tiles = width * laneTiles, .trees = trees ? 1U : 0U, .last_rows = 0,
-                               .kv = data.pool->layer(kLayer), .sequence = {}};
+                               .kv = data.pool->layer(kLayer), .sequence = {}, .tile_sequence = {}};
   // Each lane's rows of the command, after the lanes before it.
   id<MTLBuffer> layout = makeBuffer(device, width * sizeof(SplashLaneRows));
   for (uint32_t lane = 0; lane < width; ++lane) {
@@ -655,6 +655,7 @@ Dispatch dispatch(id<MTLDevice> device, id<MTLCommandQueue> queue,
     sequence = data.params;
     sequence.stage_row = lane * shape.kvHeads * kStride;
     sequence.first_tile = lane * laneTiles;
+    std::fill_n(params.tile_sequence + sequence.first_tile, laneTiles, static_cast<uint8_t>(lane));
     sequence.first_slot = lane * laneTiles * shape.kvHeads * splits;
     sequence.block_stride = blocks.stride;
     sequence.block_list = blocks.stride ? kQsaJunkLists + lane * SPLASH_SPARSE_PARTS : 0;
@@ -665,23 +666,25 @@ Dispatch dispatch(id<MTLDevice> device, id<MTLCommandQueue> queue,
   [encoder setBuffer:queries offset:0 atIndex:0];
   [encoder setBuffer:partials offset:0 atIndex:1];
   [encoder setBuffer:statistics offset:0 atIndex:2];
-  constexpr NSUInteger kTables = SPLASH_MAXIMUM_BATCH_WIDTH;
-  for (NSUInteger index = 3; index < 3 + kTables; ++index)
-    [encoder setBuffer:data.pageTableBuffer offset:0 atIndex:index];
   // A split binds the tree rows, or without them another buffer of the
   // dispatch, then the layout, and a sparse split the lists, their counts and
   // the row masks, or without lists another buffer of the dispatch, of which
   // it reads nothing.
-  [encoder setBuffer:tree offset:0 atIndex:3 + kTables];
-  [encoder setBuffer:layout offset:0 atIndex:4 + kTables];
-  NSUInteger paramsIndex = 5 + kTables;
+  [encoder setBuffer:tree offset:0 atIndex:3];
+  [encoder setBuffer:layout offset:0 atIndex:4];
+  NSUInteger paramsIndex = 5;
   if (shape.sparse()) {
     [encoder setBuffer:blocks.lists offset:0 atIndex:paramsIndex++];
     [encoder setBuffer:blocks.counts offset:0 atIndex:paramsIndex++];
     [encoder setBuffer:rowMasks offset:0 atIndex:paramsIndex++];
   }
   [encoder setBytes:&params length:sizeof(params) atIndex:paramsIndex];
-  // The kernel reaches the extents only through the page entries.
+  // Every lane reads the case's page table, through the command's page
+  // tables after the parameters (a lane table), and the kernel reaches the
+  // extents only through its entries.
+  const std::vector<uint64_t> tables(width, data.pageTableBuffer.gpuAddress);
+  [encoder setBytes:tables.data() length:tables.size() * sizeof(uint64_t) atIndex:paramsIndex + 1];
+  [encoder useResource:data.pageTableBuffer usage:MTLResourceUsageRead];
   for (id<MTLBuffer> extent : data.extents)
     [encoder useResource:extent usage:MTLResourceUsageRead];
   // The sparse split's grid is one-dimensional, each split's parts of each KV
@@ -1171,7 +1174,7 @@ void checkReduce(id<MTLDevice> device, id<MTLCommandQueue> queue,
   const uint32_t committed = splits * splitTokens - activeRows;
   const uint32_t pages = splits * splitTokens / 32;
   SplashAttentionParams params{.sequences = 1, .first_sequence = 0, .rows = activeRows, .tiles = 1, .trees = 0,
-                               .last_rows = 0, .kv = {1, 0}, .sequence = {}};
+                               .last_rows = 0, .kv = {1, 0}, .sequence = {}, .tile_sequence = {}};
   params.sequence[0] = {.committed_tokens = committed,
                         .row_bound = activeRows,
                         .layout_row = 0,

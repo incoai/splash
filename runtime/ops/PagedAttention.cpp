@@ -2,7 +2,6 @@
 
 #include "ops/AttentionPlanning.hpp"
 #include "ops/BufferExtent.hpp"
-#include "ops/LaneBindings.hpp"
 
 #include <algorithm>
 #include <array>
@@ -14,8 +13,6 @@
 namespace splash::ops {
 
 namespace {
-
-constexpr uint32_t kMaximumSequences = SPLASH_MAXIMUM_BATCH_WIDTH;
 
 // The tiles of a verify lane, at most 16 rows (PagedAttention::plan).
 constexpr uint32_t kLaneTiles = SPLASH_TARGET_VERIFY_ROWS / kv::kAttentionTileRows;
@@ -147,7 +144,8 @@ kv::AttentionParams everyRow(std::span<const kv::ChunkedPrefillParams> sequences
                              .trees = rows.tree ? 1U : 0U,
                              .last_rows = 0,
                              .kv = layer,
-                             .sequence = {}};
+                             .sequence = {},
+                             .tile_sequence = {}};
   for (size_t s = 0; s < sequences.size(); ++s) {
     params.sequence[s] = sequenceRows(sequences[s], command, s, 0);
     params.tiles += kv::attentionTiles(sequences[s].chunk_tokens);
@@ -179,14 +177,12 @@ uint64_t gateBytes(uint64_t rows, const CompiledAttention &compiled) {
 }
 
 // The q/k projection's bindings: the packed rows and norms, a rotated
-// variant's RoPE tables of `rows` rows, then the staging of the queries and
-// the sequences' page tables, which take the keys and values.
+// variant's RoPE tables of `rows` rows, then the staging of the queries.
 metal::BufferList projectionBindings(const CompiledAttention &compiled, AttentionVariant variant,
                                      uint64_t rows, metal::MetalBuffer packed,
                                      const NormWeights &queryNorm, const NormWeights &keyNorm,
                                      metal::MetalBuffer ropeCos, metal::MetalBuffer ropeSin,
-                                     metal::MetalBuffer queries,
-                                     std::span<const metal::MetalBuffer> pageTables) {
+                                     metal::MetalBuffer queries) {
   metal::BufferList bindings{std::move(packed), queryNorm.buffer, keyNorm.buffer};
   if (variant.rotated) {
     const uint64_t bytes = rows * compiled.rotaryPairs * sizeof(float);
@@ -195,8 +191,6 @@ metal::BufferList projectionBindings(const CompiledAttention &compiled, Attentio
     bindings.insert(bindings.end(), {std::move(ropeCos), std::move(ropeSin)});
   }
   bindings.push_back(std::move(queries));
-  const auto tables = laneBindings(pageTables);
-  bindings.insert(bindings.end(), tables.begin(), tables.end());
   return bindings;
 }
 
@@ -363,35 +357,34 @@ kv::ChunkedPrefillParams PagedAttention::chunkParams(uint64_t logicalPosition, u
 void PagedAttention::addProjection(metal::CommandGraph &graph, metal::MetalBuffer packed,
                                    const NormWeights &queryNorm, const NormWeights &keyNorm,
                                    metal::MetalBuffer ropeCos, metal::MetalBuffer ropeSin,
-                                   metal::MetalBuffer queries, SplashKvLayer layer,
-                                   std::span<const metal::MetalBuffer> pageTables,
+                                   metal::MetalBuffer queries, SplashKvLayer layer, const LaneTable &pageTables,
                                    std::span<const kv::ChunkedPrefillParams> sequences, const AttentionRows &rows,
                                    uint32_t queryHeads, kv::Layout layout, AttentionVariant variant) {
   const CompiledAttention &kernel = compiledAttention(queryHeads, layout, variant);
   const CommandRows command = commandRows(sequences, layout);
-  if (pageTables.size() != sequences.size())
-    throw std::invalid_argument("a q/k projection takes a page table per sequence");
+  requirePageTables(pageTables, sequences);
   requireRows(rows, command, sequences.size());
   requireBytes(packed, uint64_t{rows.rows} * packedWidth(kernel) * 2, "attention q/k/v");
   requireQueries(queries, command, queryHeads / layout.kvHeads, layout, command.last.chunk_tokens);
-  for (size_t s = 0; s < sequences.size(); ++s) requirePageTable(pageTables[s], sequences[s]);
   metal::BufferList bindings = projectionBindings(
       kernel, variant, rows.rows, std::move(packed), queryNorm, keyNorm, std::move(ropeCos), std::move(ropeSin),
-      std::move(queries), pageTables);
+      std::move(queries));
   bindings.push_back(rows.layout);
   graph.add(qkNormKernel(kernelName(kernelFormat(layout) + "_qkv",
                                     std::string(kernel.suffix) + (variant.rotated ? "" : "_nope")),
                          queryNorm, keyNorm, layout.headDimension),
             std::move(bindings), everyRow(sequences, command, rows, layer),
             rowGroups(queryHeads + layout.kvHeads, command, sequences.size()), {layout.headDimension, 1, 1});
+  graph.addresses(pageTables);
 }
 
 PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const AttentionPlan &plan,
                                            metal::MetalBuffer queries, const metal::MetalBuffer &partials,
                                            const metal::MetalBuffer &statistics,
                                            std::span<const kv::ChunkedPrefillParams> sequences,
-                                           std::span<const AttentionHistory> histories, const AttentionRows &rows,
-                                           const AttentionOutputRows &output, metal::MetalBuffer sinks) {
+                                           const LaneTable &pageTables, std::span<const AttentionHistory> histories,
+                                           const AttentionRows &rows, const AttentionOutputRows &output,
+                                           metal::MetalBuffer sinks) {
   const CommandRows command = commandRows(sequences, plan.layout);
   const std::span<const AttentionPlan::Sequence> planned = plan.sequences();
   if (planned.size() != sequences.size() || histories.size() != sequences.size())
@@ -399,7 +392,6 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
   for (size_t s = 0; s < sequences.size(); ++s) {
     if (sequences[s].chunk_tokens != planned[s].rows || sequences[s].committed_tokens != planned[s].historyTokens)
       throw std::invalid_argument("attention sequences do not match the plan");
-    requirePageTable(histories[s].pageTable, sequences[s]);
     requireBlocks(histories[s].blocks, plan.sparse, kv::attentionLists(planned[s].rows));
     // A tree's rows are a block's from its anchor, a bit of a row's
     // ancestors each, and through lists their row masks too.
@@ -408,6 +400,7 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
     if (rows.tree && histories[s].blocks.stride)
       requireBytes(histories[s].blocks.rowMasks, uint64_t{rows.rows} * sizeof(uint32_t), "attention row masks");
   }
+  requirePageTables(pageTables, sequences);
   requireRows(rows, command, sequences.size());
   // The tiles read the queries in whole tiles of rows, which each sequence's
   // stride holds.
@@ -442,23 +435,22 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
   // places in their pages' extents: where a planned dispatch's sequences read
   // two placements (a spilled history staged apart from the pool), each run of
   // them that reads one is a dispatch of its own, on the planned dispatch's
-  // partial slots.
-  // A dispatch's sequences are the plan's from its first on (group).
+  // partial slots. Every split reaches the command's page tables.
   const auto encode = [&](const AttentionPlan::Dispatch &dispatch, SplashKvLayer layer, uint32_t firstSlot) {
     kv::AttentionParams params{.sequences = dispatch.sequences,
-                               .first_sequence = dispatch.sequence[0],
+                               .first_sequence = dispatch.first,
                                .rows = rows.rows,
                                .tiles = dispatch.tiles,
                                .trees = rows.tree ? 1U : 0U,
                                .last_rows = last ? 1U : 0U,
                                .kv = layer,
-                               .sequence = {}};
-    std::array<metal::MetalBuffer, kMaximumSequences> tables;
+                               .sequence = {},
+                               .tile_sequence = {}};
     // The lists the dispatch binds: its listed sequences', which must be one
     // binding; a located dispatch's sequences all read lists.
     AttentionBlocks blocks{};
-    for (uint32_t d = 0; d < dispatch.sequences; ++d) {
-      const AttentionBlocks &listed = histories[dispatch.sequence[d]].blocks;
+    for (uint32_t s = dispatch.first; s < dispatch.first + dispatch.sequences; ++s) {
+      const AttentionBlocks &listed = histories[s].blocks;
       if (!listed.stride) continue;
       if (blocks.stride && !sameBindings(listed, blocks))
         throw std::invalid_argument("an attention dispatch's sequences bind different block lists");
@@ -466,8 +458,7 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
     }
     uint32_t tile = 0, slot = firstSlot;
     for (uint32_t d = 0; d < dispatch.sequences; ++d) {
-      const uint32_t s = dispatch.sequence[d];
-      if (s != dispatch.sequence[0] + d) throw std::logic_error("an attention dispatch's sequences are not in order");
+      const uint32_t s = dispatch.first + d;
       const AttentionPlan::Sequence &sequence = planned[s];
       const AttentionHistory &history = histories[s];
       if (blocks.locations && !history.blocks.stride)
@@ -475,21 +466,17 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
       SplashAttentionSequence &entry = params.sequence[d];
       entry = sequenceRows(sequences[s], command, s, sequence.firstTile * kv::kAttentionTileRows);
       entry.split_count = sequence.splits;
-      entry.first_tile = tile;
       entry.first_slot = slot;
       entry.block_stride = history.blocks.stride;
       entry.block_list = history.blocks.stride ? history.blocks.list + sequence.firstTile * SPLASH_SPARSE_PARTS : 0;
       const uint32_t tiles = kv::attentionTiles(sequence.rows) - sequence.firstTile;
+      placeTiles(params, d, tile, tiles);
       tile += tiles;
       slot += tiles * plan.layout.kvHeads * sequence.splits;
-      tables[d] = history.pageTable;
     }
-    const auto bound = laneBindings(std::span(tables).first(dispatch.sequences));
-    metal::BufferList split{queries, partials, statistics};
-    split.insert(split.end(), bound.begin(), bound.end());
     // Without tree rows a split binds another buffer of the dispatch for
     // them, of which it reads nothing.
-    split.insert(split.end(), {rows.tree ? rows.tree : partials, rows.layout});
+    metal::BufferList split{queries, partials, statistics, rows.tree ? rows.tree : partials, rows.layout};
     metal::BufferList reduce{partials, statistics, gates, output.hidden, tableInput, tableSums, rows.layout};
     if (plan.sparse) {
       // Without lists, or without tree rows for the row masks, a sparse
@@ -505,18 +492,20 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
     if (plan.sinks) reduce.push_back(sinks);
     graph.add(std::string(plan.splitPipeline(static_cast<bool>(blocks.locations))), std::move(split), params,
               plan.splitGroups(dispatch));
+    graph.addresses(pageTables);
     graph.add(reducePipeline, std::move(reduce), params, plan.reduceGroups(dispatch), reduceThreads(plan.layout));
     return slot;
   };
   for (const AttentionPlan::Dispatch &dispatch : plan.dispatches()) {
+    const uint32_t end = dispatch.first + dispatch.sequences;
     uint32_t slot = 0;
-    for (uint32_t first = 0, end = 0; first < dispatch.sequences; first = end) {
-      const SplashKvLayer layer = histories[dispatch.sequence[first]].kv;
-      AttentionPlan::Dispatch run{};
-      for (end = first; end < dispatch.sequences && sameLayer(histories[dispatch.sequence[end]].kv, layer); ++end) {
-        const AttentionPlan::Sequence &sequence = planned[dispatch.sequence[end]];
+    for (uint32_t first = dispatch.first, next = first; first < end; first = next) {
+      const SplashKvLayer layer = histories[first].kv;
+      AttentionPlan::Dispatch run{.first = first};
+      for (; next < end && sameLayer(histories[next].kv, layer); ++next) {
+        const AttentionPlan::Sequence &sequence = planned[next];
         const uint32_t tiles = kv::attentionTiles(sequence.rows) - sequence.firstTile;
-        run.sequence[run.sequences++] = dispatch.sequence[end];
+        ++run.sequences;
         run.tiles += tiles;
         run.splits = std::max(run.splits, sequence.splits);
         run.slots += tiles * sequence.splits;
@@ -565,9 +554,8 @@ void PagedAttention::addBlockLists(metal::CommandGraph &graph, const metal::Meta
 }
 
 void PagedAttention::addPathCommit(metal::CommandGraph &graph, kv::Layout layout, uint32_t regions, uint32_t extentPages,
-                                   std::span<const metal::MetalBuffer> pageTables,
-                                   std::span<const uint32_t> committed, uint32_t laneRows,
-                                   const metal::MetalBuffer &paths) {
+                                   const LaneTable &pageTables, std::span<const uint32_t> committed,
+                                   uint32_t laneRows, const metal::MetalBuffer &paths) {
   addKvPathCommit(graph, commitKernel, layout, regions, extentPages, pageTables, committed, laneRows, paths);
 }
 

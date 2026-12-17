@@ -66,8 +66,8 @@ public:
                     const ops::StepRows &step) const override;
   // The relative attention's commit of the K/V it stores.
   void addKvPathCommit(metal::CommandGraph &graph, kv::Layout layout, uint32_t regions, uint32_t extentPages,
-                       std::span<const metal::MetalBuffer> pageTables, std::span<const uint32_t> committed,
-                       uint32_t laneRows, const metal::MetalBuffer &paths) const override;
+                       const ops::LaneTable &pageTables, std::span<const uint32_t> committed, uint32_t laneRows,
+                       const metal::MetalBuffer &paths) const override;
 
 private:
   // The shared prefill's layer loop runs the family's

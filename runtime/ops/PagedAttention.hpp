@@ -5,6 +5,7 @@
 #include "metal/abi/PagedAttention.h"
 #include "metal/abi/VerifyTree.h"
 #include "ops/KernelCalibration.hpp"
+#include "ops/LaneTable.hpp"
 #include "ops/PagedKv.hpp"
 #include "ops/Linear.hpp"
 #include "ops/Normalization.hpp"
@@ -150,11 +151,10 @@ struct AttentionBlocks final {
 };
 
 // Where a sequence's attention reads its history: the layer's pages, placed
-// in the pool's extents by `kv`, through `pageTable`, and for a sparse plan
-// its block lists.
+// in the pool's extents by `kv`, through its page table (addAttention's
+// pageTables), and for a sparse plan its block lists.
 struct AttentionHistory final {
   SplashKvLayer kv{};
-  metal::MetalBuffer pageTable;
   AttentionBlocks blocks{};
 };
 
@@ -214,8 +214,9 @@ public:
     [[nodiscard]] uint32_t lists() const noexcept { return kv::attentionLists(rows); }
   };
   struct Dispatch final {
-    // The plan's sequences it runs, in row order.
-    std::array<uint32_t, SPLASH_MAXIMUM_BATCH_WIDTH> sequence{};
+    // The plan's sequences it runs, in row order: `sequences` of them from
+    // `first` on.
+    uint32_t first = 0;
     uint32_t sequences = 0;
     uint32_t tiles = 0;
     // The most splits of its sequences' tiles, and their splits all told.
@@ -324,34 +325,35 @@ public:
   // `queries` for the attention, each sequence's after the one before it, a
   // KV head's rows its chunk_stride apart ([KV head][row][query head in
   // group][dimension]), and their keys and values written into the pages of
-  // `layer`,
-  // each sequence's through its page table, in one dispatch before the
-  // attention, which reads them there. A row rotates by its packed row's
-  // rows of the RoPE tables (ops::RoPE). An unrotated variant reads no RoPE
-  // tables; ropeCos and ropeSin may be empty.
+  // `layer`, each sequence's through its page table (`pageTables`, a lane
+  // table of a page table a sequence), in one dispatch before the attention,
+  // which reads them there. A row rotates by its packed row's rows of the
+  // RoPE tables (ops::RoPE). An unrotated variant reads no RoPE tables;
+  // ropeCos and ropeSin may be empty.
   static void addProjection(metal::CommandGraph &graph, metal::MetalBuffer packed, const NormWeights &queryNorm,
                             const NormWeights &keyNorm, metal::MetalBuffer ropeCos, metal::MetalBuffer ropeSin,
-                            metal::MetalBuffer queries, SplashKvLayer layer,
-                            std::span<const metal::MetalBuffer> pageTables,
+                            metal::MetalBuffer queries, SplashKvLayer layer, const LaneTable &pageTables,
                             std::span<const kv::ChunkedPrefillParams> sequences, const AttentionRows &rows,
                             uint32_t queryHeads, kv::Layout layout, AttentionVariant variant = {});
   // The plan's dispatches over the staged queries into the out-projection's
   // input rows (`output`, AttentionOutputRows), which must not alias them,
-  // each sequence reading its history where `histories` say: each reduce
-  // gates its rows and writes them, and the out-projection's table where
-  // output.input is not Plain (it throws when output.scratch cannot hold
-  // it), which the returned input names. The plan owns the grids; partials
-  // and statistics hold its workspace. A dispatch whose sequences read their
-  // layer in two placements (`kv`) runs as a dispatch per run of them that
-  // reads one. `sinks` holds the layer's learned sinks, an F32 per query
-  // head, for a plan whose reduce adds them (its `sinks`). With rows' tree,
-  // each sequence is a decode lane's block of at most 32 rows whose rows
-  // attend their paths (SplashAttentionParams::trees). An output of each
-  // sequence's last row takes the plan of its last tiles (lastTiles).
+  // each sequence reading its history through its page table (`pageTables`,
+  // a lane table of a page table a sequence, which every split reaches),
+  // placed and listed as `histories` say: each reduce gates its rows and
+  // writes them, and the out-projection's table where output.input is not
+  // Plain (it throws when output.scratch cannot hold it), which the returned
+  // input names. The plan owns the grids; partials and statistics hold its
+  // workspace. A dispatch whose sequences read their layer in two placements
+  // (`kv`) runs as a dispatch per run of them that reads one. `sinks` holds
+  // the layer's learned sinks, an F32 per query head, for a plan whose
+  // reduce adds them (its `sinks`). With rows' tree, each sequence is a
+  // decode lane's block of at most 32 rows whose rows attend their paths
+  // (SplashAttentionParams::trees). An output of each sequence's last row
+  // takes the plan of its last tiles (lastTiles).
   static PreparedInput addAttention(metal::CommandGraph &graph, const AttentionPlan &plan,
                                     metal::MetalBuffer queries, const metal::MetalBuffer &partials,
                                     const metal::MetalBuffer &statistics,
-                                    std::span<const kv::ChunkedPrefillParams> sequences,
+                                    std::span<const kv::ChunkedPrefillParams> sequences, const LaneTable &pageTables,
                                     std::span<const AttentionHistory> histories, const AttentionRows &rows,
                                     const AttentionOutputRows &output, metal::MetalBuffer sinks = {});
   // One dispatch of the block lists of up to a batch of sequences of a
@@ -378,13 +380,14 @@ public:
   // block's rows at the slots of their rows (SplashKvPathCommitParams): in
   // every attention layer of `layout`, in extents of extentPages pages, the
   // path's row at depth k moves from committed[lane] plus its row to
-  // committed[lane] plus k, through the lane's page table, which holds the
-  // slots of laneRows rows from committed[lane], the most rows a lane's
-  // block held. `paths` holds each lane's path (a row mask, metal/abi/
-  // VerifyTree.h), as acceptance wrote it; a chain's moves nothing.
+  // committed[lane] plus k, through the lane's page table (`pageTables`, a
+  // lane table of a page table a lane), which holds the slots of laneRows
+  // rows from committed[lane], the most rows a lane's block held. `paths`
+  // holds each lane's path (a row mask, metal/abi/VerifyTree.h), as
+  // acceptance wrote it; a chain's moves nothing.
   static void addPathCommit(metal::CommandGraph &graph, kv::Layout layout, uint32_t regions, uint32_t extentPages,
-                            std::span<const metal::MetalBuffer> pageTables, std::span<const uint32_t> committed,
-                            uint32_t laneRows, const metal::MetalBuffer &paths);
+                            const LaneTable &pageTables, std::span<const uint32_t> committed, uint32_t laneRows,
+                            const metal::MetalBuffer &paths);
 
 private:
   // Gathers a plan's sequences into dispatches that fit its workspace.

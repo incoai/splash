@@ -3,14 +3,15 @@
 // A lane's state after the first `rows` rows of the path it accepted of its
 // step (`retained_rows`, the row mask its acceptance wrote, metal/abi/
 // VerifyTree.h), the one its next step folds when the lane retained exactly
-// those, of one value head of one layer: those rows of the step's tape folded
-// into the state before them (the cell the step wrote, `state`), and the
-// convolution rows they leave, as the next step's prologue carries them, in
-// `fold`, a cached state's cell: the rows at the lane cell's offsets, the
-// recurrent state as the codes ops::StateCodec makes of it as the lane's
-// cell would store it (the codec's arithmetic, common/state_codec.h, on the
-// values the scan's lanes hold), or as the lane's cell would hold it with
-// Exact (--cached-states exact). Nothing when the path holds fewer rows.
+// those, of one value head of one layer: those rows of the step's tape
+// (`tape`, every layer's, of the cell the step wrote) folded into the state
+// before them (that cell's state, `state`), and the convolution rows they
+// leave, as the next step's prologue carries them, in `fold`, a cached
+// state's cell: the rows at the lane cell's offsets, the recurrent state as
+// the codes ops::StateCodec makes of it as the lane's cell would store it
+// (the codec's arithmetic, common/state_codec.h, on the values the scan's
+// lanes hold), or as the lane's cell would hold it with Exact
+// (--cached-states exact). Nothing when the path holds fewer rows.
 // Grid {value heads, layers}.
 template <uint KeyHeads, uint ValueHeads, uint HeadDim, uint ConvDim,
           uint RowsInFlight, class State, bool Exact = false>
@@ -28,8 +29,7 @@ inline void gdn_fold_phase(device const uchar *state, device uchar *fold,
     return;
   const uint value_head = group.x, layer = group.y;
   const GdnTape step = gdn_tape<KeyHeads, ValueHeads, HeadDim, ConvDim>(
-      tape, params.step_tape +
-                ulong(layer) * gdn_tape_layer_bytes(ConvDim, KvWidth, ValueHeads));
+      tape, ulong(layer) * gdn_tape_layer_bytes(ConvDim, KvWidth, ValueHeads));
   for (uint token = simd_group; token < rows; token += kDecodeSimdgroups)
     gdn_load_pending<KeyHeads, ValueHeads, HeadDim, SPLASH_TARGET_VERIFY_ROWS>(
         step, pending, token, splash_path_row(path, token), value_head, lane);

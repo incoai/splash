@@ -160,10 +160,10 @@ struct DFlashDecodeBuffers final {
   metal::MetalBuffer ropeCos;
   metal::MetalBuffer ropeSin;
   metal::MetalBuffer gateScratch;
-  std::vector<std::array<metal::MetalBuffer,
-                         ExecutionLimits::maximumBatchWidth>> persistentKeys;
-  std::vector<std::array<metal::MetalBuffer,
-                         ExecutionLimits::maximumBatchWidth>> persistentValues;
+  // Each layer's table of the lanes' key and value rings
+  // (ops::DraftDecodeAttentionBuffers::rings): a table a layer, as one of
+  // every layer's rings would pass the 512 addresses a table holds.
+  std::vector<ops::LaneTable> rings;
 };
 
 struct DFlashContextBuffers final {
@@ -179,14 +179,13 @@ struct DFlashContextBuffers final {
   // step's proposer writes).
   metal::MetalBuffer retainedRows;
   metal::MetalBuffer laneRows;
-  std::vector<std::array<metal::MetalBuffer,
-                         ExecutionLimits::maximumBatchWidth>> persistentKeys;
-  std::vector<std::array<metal::MetalBuffer,
-                         ExecutionLimits::maximumBatchWidth>> persistentValues;
+  // Each layer's table of the lanes' key and value rings, which the commit
+  // writes (DFlashDecodeBuffers::rings).
+  std::vector<ops::LaneTable> rings;
   // Each lane's context window, which keeps the rows the lane retained as
-  // its rings do; none for a lane whose decode leaves its window behind
+  // its rings do; none where decode leaves the windows behind
   // (Model::capturesInDecode).
-  std::array<metal::MetalBuffer, ExecutionLimits::maximumBatchWidth> windows;
+  std::vector<metal::MetalBuffer> windows;
 };
 
 struct DFlashPrefillSpan final {

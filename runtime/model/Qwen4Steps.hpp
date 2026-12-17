@@ -151,7 +151,7 @@ public:
   [[nodiscard]] std::vector<uint32_t> readAhead(std::span<const QwenTargetPrefillChunk> chunks) const;
 
   // The scratch of a decode step's first `rows` rows, which a step's forward
-  // takes at its most rows, a verify block's a lane (Qwen4ExpTarget).
+  // (Qwen4ExpTarget) takes at its most rows (stepRows).
   [[nodiscard]] Qwen4Scratch verifyScratch(uint32_t rows) const;
   // Writes batch lane `lane`'s inputs of its verify rows from `position` on:
   // the tokens before them and the records of the QSA blocks a path of a
@@ -170,9 +170,11 @@ public:
   // The positions prepareVerifyLane prepared the first `lanes` lanes for.
   [[nodiscard]] std::array<uint32_t, ExecutionLimits::maximumBatchWidth> verifyPositions(uint32_t lanes) const;
   // The QSA pending keys of `layers` attention layers from `layer` on in a
-  // state cell's auxiliary state.
+  // state cell's auxiliary state, and the bytes before attention layer
+  // `layer`'s there.
   [[nodiscard]] metal::MetalBuffer qsaPending(const metal::MetalBuffer &auxiliary, uint32_t layer,
                                               uint32_t layers = 1) const;
+  [[nodiscard]] uint32_t qsaPendingOffset(uint32_t layer) const;
   // The GPU's PLE rows of a verify step's rows, each from its token and the
   // tokens before it on its path, and, when the table streams, the host step
   // that stages them, beside the work after it up to their gather.

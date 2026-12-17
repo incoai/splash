@@ -472,7 +472,7 @@ int streamedExperts(MetalBackend &backend, const MoeShape &shape, const std::fil
     // predicts the second's routes exactly (both have the same router) and
     // reads them ahead.
     const StepPlan plans[] = {decodeStep(shape, 1), decodeStep(shape, 4), prefillStep(shape, 27),
-                              prefillStep(shape, kMaximumRows), decodeStep(shape, 3), prefillStep(shape, 9),
+                              prefillStep(shape, kRaggedChunkRows), decodeStep(shape, 3), prefillStep(shape, 9),
                               shortLanesStep(shape), decodeStep(shape, 2), prefillStep(shape, 64)};
     uint32_t index = 0;
     std::array<uint64_t, 2> rounds{};
@@ -570,7 +570,7 @@ int streamedChunkOrder(MetalBackend &backend, const MoeShape &shape, const std::
   blocks.blocks.push_back(blocks.blocks.front());
   Buffers b;
   const StepPlan decode = decodeStep(shape, 1);
-  const StepPlan chunk = prefillStep(shape, kMaximumRows);
+  const StepPlan chunk = prefillStep(shape, kRaggedChunkRows);
   freshRows(backend, b, shape);
   const std::vector<float> decodeInput = b.input, decodeResidual = b.residual;
   // The resident experts' routing of the decode rows.
@@ -638,7 +638,7 @@ int streamedUnionLoads(MetalBackend &backend, const MoeShape &shape, const std::
     growToCap(store);
     std::array<BlockMoeWeights, 2> streamed{m.weights, m.weights};
     for (uint32_t block = 0; block < 2; ++block) store.bind(block, streamed[block]);
-    constexpr std::array<uint32_t, 3> kRows{kMaximumRows, 27, 9};
+    constexpr std::array<uint32_t, 3> kRows{kRaggedChunkRows, 27, 9};
     std::array<Buffers, kRows.size()> steps;
     std::vector<StepPlan> plans;
     for (const uint32_t rows : kRows) plans.push_back(prefillStep(shape, rows));
@@ -744,7 +744,7 @@ int streamedFaultBeforeRound(const std::string &metallibPath, const MoeShape &sh
   for (uint32_t block = 0; block < 2; ++block) store.bind(block, streamed[block]);
   Buffers b;
   freshRows(backend, b, shape);
-  const StepPlan chunk = prefillStep(shape, kMaximumRows);
+  const StepPlan chunk = prefillStep(shape, kRaggedChunkRows);
   static_cast<void>(runWeights(backend, streamed[0], b, chunk));
   std::string error;
   {
@@ -810,7 +810,7 @@ int streamedLoneBlockSize(MetalBackend &backend, const MoeShape &shape, const st
   const splash::ops::ExpertChunks &lone = streamed[2].chunks;
   require(lone.planes()->size() == MOE_EXPERT_CHUNK_ADDRESSES && lone.floorSlots() == shape.experts,
           "a size of one block is not its floor chunk alone");
-  const StepPlan chunk = prefillStep(shape, kMaximumRows);
+  const StepPlan chunk = prefillStep(shape, kRaggedChunkRows);
   const StepPlan decode = decodeStep(shape, 1);
   int failures = 0;
   const struct Step {
@@ -859,10 +859,10 @@ int streamedLoneBlockSize(MetalBackend &backend, const MoeShape &shape, const st
 // two blocks' slots holds both blocks' experts, so a decode step of the first
 // chunk's rows after the chunks reads nothing. A release while the
 // read-ahead of the second block's experts runs ends it: the chunks after the
-// restore read every expert they route again, and so does a decode step of 64
-// rows after another release, four lanes of 16 rows, in the rounds its rows
-// take. Each step gives the resident experts' bits, and each load's host
-// steps are its rounds.
+// restore read every expert they route again, and so does a decode step of
+// the most lanes' most rows (model::ExecutionLimits::stepRows) after another
+// release, in the rounds its rows take. Each step gives the resident experts'
+// bits, and each load's host steps are its rounds.
 int streamedRounds(MetalBackend &backend, const MoeShape &shape, const std::filesystem::path &directory) {
   const Model m = makeModel(backend, shape, Q4K, true);
   ExpertFile file(m, directory / "experts.bin");
@@ -872,8 +872,9 @@ int streamedRounds(MetalBackend &backend, const MoeShape &shape, const std::file
   std::array<BlockMoeWeights, 2> streamed{m.weights, m.weights};
   for (uint32_t block = 0; block < 2; ++block) store.bind(block, streamed[block]);
   const StepPlan decode = decodeStep(shape, 1);
-  const StepPlan wideDecode = decodeStep(shape, splash::model::ExecutionLimits::maximumBatchWidth, 16);
-  const StepPlan chunk = prefillStep(shape, kMaximumRows);
+  constexpr uint32_t kLanes = splash::model::ExecutionLimits::maximumBatchWidth;
+  const StepPlan wideDecode = decodeStep(shape, kLanes, splash::model::ExecutionLimits::stepRows(kLanes) / kLanes);
+  const StepPlan chunk = prefillStep(shape, kRaggedChunkRows);
   int failures = 0;
   const struct Step {
     uint32_t block;
@@ -1107,7 +1108,7 @@ int streamedChunks(MetalBackend &backend, const MoeShape &shape, const std::file
   }
   std::vector<StepPlan> plans;
   for (uint32_t lanes = 1; lanes <= 4; ++lanes) plans.push_back(decodeStep(shape, lanes));
-  for (const uint32_t rows : {9u, 64u, kMaximumRows}) plans.push_back(prefillStep(shape, rows));
+  for (const uint32_t rows : {9u, 64u, kRaggedChunkRows}) plans.push_back(prefillStep(shape, rows));
   Buffers b;
   for (const bool restored : {false, true}) {
     if (restored) {
@@ -1232,7 +1233,7 @@ int streamedElastic(MetalBackend &backend, const MoeShape &shape, const std::fil
   };
   std::vector<StepPlan> plans;
   for (uint32_t lanes = 1; lanes <= 4; ++lanes) plans.push_back(decodeStep(shape, lanes));
-  for (const uint32_t rows : {9u, 64u, kMaximumRows}) plans.push_back(prefillStep(shape, rows));
+  for (const uint32_t rows : {9u, 64u, kRaggedChunkRows}) plans.push_back(prefillStep(shape, rows));
   Buffers b;
   const auto run = [&](const std::string &when) {
     for (const StepPlan &plan : plans)
@@ -1279,7 +1280,7 @@ int streamedElastic(MetalBackend &backend, const MoeShape &shape, const std::fil
     if (after.uses[use].prefetched <= before.uses[use].prefetched)
       fail(when + ": block 1's load took over nothing read ahead");
   };
-  const StepPlan longChunk = prefillStep(shape, kMaximumRows);
+  const StepPlan longChunk = prefillStep(shape, kRaggedChunkRows);
   requireLists(capChunks, "at the cap");
   run("at the cap");
   shrinkUnderReadAhead(longChunk, true, "a shrink at the cap under a long chunk's read-ahead");
@@ -1434,7 +1435,7 @@ int streamedPool(MetalBackend &backend, const MoeShape &shape, const std::filesy
   };
   // A long chunk of block 0 leaves its routed experts resident, which the
   // shrinks below compact.
-  load(prefillStep(shape, kMaximumRows), 0);
+  load(prefillStep(shape, kRaggedChunkRows), 0);
   // Shrinks: one unit, then everything above the floor at once.
   splash::model::PoolState state = requireState("at the cap");
   if (state.growUnitBytes || !state.releaseUnitBytes) fail("at the cap grows or has no unit to give back");
@@ -1526,7 +1527,7 @@ int streamedStartsAtItsFloor(MetalBackend &backend, const MoeShape &shape, const
          " bytes live of " + std::to_string(held) + " allocated, not its floor's " +
          std::to_string(layout.floorChunks) + " chunks of " + std::to_string(floorSlots) + " slots");
   std::vector<StepPlan> plans{decodeStep(shape, 2), prefillStep(shape, 64),
-                             prefillStep(shape, kMaximumRows)};
+                             prefillStep(shape, kRaggedChunkRows)};
   Buffers b;
   const auto run = [&](const std::string &when) {
     for (const StepPlan &plan : plans)
@@ -1779,7 +1780,7 @@ int streamedElasticSizes(MetalBackend &backend, const MoeShape &shape, const std
     return arenaBytes(*sizes[size], layouts[size].held(chunk));
   };
   std::vector<StepPlan> plans{decodeStep(shape, 2), prefillStep(shape, 64),
-                             prefillStep(shape, kMaximumRows)};
+                             prefillStep(shape, kRaggedChunkRows)};
   Buffers b;
   // Every block's plans, and the address and slot tables of each size naming
   // its live chunks alone.
@@ -1917,7 +1918,7 @@ int streamedSkippedLoadAfterShrink(const std::string &metallibPath, const MoeSha
   for (uint32_t block = 0; block < 2; ++block) store.bind(block, streamed[block]);
   Buffers b;
   freshRows(backend, b, shape);
-  const StepPlan chunk = prefillStep(shape, kMaximumRows), decode = decodeStep(shape, 1);
+  const StepPlan chunk = prefillStep(shape, kRaggedChunkRows), decode = decodeStep(shape, 1);
   static_cast<void>(runWeights(backend, streamed[1], b, chunk));
   static_cast<void>(runWeights(backend, streamed[0], b, chunk));
   if (!store.releaseToFloor() || streamed[0].chunks.liveChunks() != 1) {
@@ -2008,7 +2009,7 @@ int streamedSourceChanges(const std::string &metallibPath, const MoeShape &shape
   std::string error;
   try {
     // The chunk's rows route experts that are not resident.
-    static_cast<void>(runWeights(backend, streamed, b, prefillStep(shape, kMaximumRows)));
+    static_cast<void>(runWeights(backend, streamed, b, prefillStep(shape, kRaggedChunkRows)));
   } catch (const MetalBackendError &caught) {
     error = caught.what();
   }

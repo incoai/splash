@@ -1059,7 +1059,7 @@ class FlintPromptTests(unittest.TestCase):
         )
         backend.post_processor = processors.ByteLevel(trim_offsets=False)
         cache = PromptTokenizer(
-            tokenizer, FLINT.message_boundary, fixtures.NATIVE_CONTEXT
+            tokenizer, FLINT.message_boundary, fixtures.NATIVE_CONTEXT, 4
         )
         self.assertTrue(cache.enabled)
         first = "<|user|>" + "Paris 12345 " * 400 + "<|assistant|>"
@@ -1993,7 +1993,7 @@ class InklingPromptTests(unittest.TestCase):
     def test_prompt_tokens_are_reused_after_the_last_message(self):
         tokenizer = inkling2_tokenizer()
         cache = PromptTokenizer(
-            tokenizer, INKLING2.message_boundary, fixtures.NATIVE_CONTEXT
+            tokenizer, INKLING2.message_boundary, fixtures.NATIVE_CONTEXT, 4
         )
         self.assertTrue(cache.enabled)
         first = "<|message_user|>" + TEXT + "Paris 12345 " * 400 + END

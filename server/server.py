@@ -1505,7 +1505,7 @@ def main():
             (args.host, args.port),
             None,
             bind_and_activate=False,
-            request_capacity=args.queue_size,
+            request_capacity=serve_options.queue_size(args),
             allowed_hosts=args.allowed_host,
             api_key=args.api_key,
             webui=not args.no_webui,
@@ -1597,7 +1597,7 @@ def main():
             relaunch_command=lambda first: _native_command(
                 args, model_root, first.max_context_tokens, runtime.gpu_share
             ),
-            pending_limit=args.queue_size,
+            pending_limit=serve_options.queue_size(args),
         )
         runtime.on_warming = warming
         runtime.start()

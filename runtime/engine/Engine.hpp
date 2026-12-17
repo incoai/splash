@@ -67,10 +67,27 @@ struct EngineConfig final {
   // zero alternates one command of each kind.
   double decodeShare = 0.5;
   // G: the longest a prefill unit (a command, or one pass of it) may take
-  // while requests of equal or higher priority decode; a unit takes longer
-  // only where one layer of a group, or a cut at its floor rows, does
-  // (Scheduler). Finite and positive.
+  // while requests of equal or higher priority decode, as its commands'
+  // measured cost puts it; a unit takes longer only where one layer of a
+  // group does, its fixed part would take more than prefillFixedShare of G
+  // (Scheduler::unitMilliseconds), a cut at its floor does, with the Neural
+  // Engine FFN split at least its least rows, or a rest runs whole: within a
+  // tenth past the unit's time, or with the split below its least rows
+  // (Scheduler::cutRows). Finite and positive.
   double decodeGapMilliseconds = 500.0;
+  // The most of a contended prefill unit's time, above none and at most all,
+  // its commands' fixed part may take: where it would take more of G, the
+  // unit takes the time it takes this share of.
+  double prefillFixedShare = 0.125;
+  // The most of prefill time, above none and at most all of it, that overdue
+  // long prompts may take leading lanes that would lead them otherwise,
+  // however many wait (Scheduler).
+  double longPromptShare = 0.35;
+  // The most a decode cycle may take by its step's predicted cost while a
+  // prefill of its priority or a higher one waits (StepCosts::choose), its
+  // anchors whatever they cost; infinity bounds none. serve-native takes G
+  // for it where --decode-cycle-bound is not given (NativeArguments).
+  double decodeCycleBoundMilliseconds = 500.0;
   // The prefill checkpoint interval and the resource wait limit.
   uint32_t prefillCheckpointTokens = kPrefillCheckpointTokens;
   double resourceWaitTimeoutMilliseconds = kResourceWaitTimeoutMilliseconds;
@@ -342,7 +359,9 @@ public:
   // the lanes' projected growth and highest priority, and the cache the
   // chains of the requests without a lane, which their start restores
   // (Cache::setWantedChains): those admission probed, their probes brought
-  // up to date, and the others from a probe of this pass alone.
+  // up to date, and the others from a probe of this pass alone. Idle for
+  // WriteBehind::kDelayMilliseconds, past which the cache takes a
+  // conversation as paused, it trims the state pool as the start does.
   void collectLandings(double nowMilliseconds);
   // Releases the weights (EngineConfig::weights) while the engine is idle
   // and they are held: once the idle release has passed without a request
@@ -1459,6 +1478,8 @@ private:
   std::function<void()> completionNotifier_;
   std::optional<Pending> pending_;
   std::optional<Cache::IdleReply> idleReply_;
+  // When the latest request left the engine (sweepTerminal).
+  double idleSinceMilliseconds_ = 0.0;
   PassCommand passCommand_{scheduler_, [this](uint64_t id) { return requests_.at(id).pendingEnd.has_value(); }};
   // When the latest command retired, or the pause after it ended, until a
   // tick finds nothing to do.
@@ -1484,6 +1505,10 @@ private:
     double since = 0.0, until = 0.0;
   };
   std::optional<UnitWait> unitWait_;
+  // The starts the tick's admission left waiting with a lane free for them or
+  // a lower priority's to take (admitQueued): an overdue long prompt leads
+  // them only within the long-prompt share (PlanInputs::waiting).
+  std::vector<PrefillAdmission> waitingStarts_;
   // The lanes admit() has obtained so far, including those it gave back when
   // the attempt's pages were refused (Request::admission).
   uint64_t admissions_ = 0;

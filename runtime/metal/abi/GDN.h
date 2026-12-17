@@ -16,8 +16,7 @@
 
 // The packed width, the value heads and the packed row stride of the GDN
 // kernels are constants of their compiled variant and the grids give the
-// tasks; the state cells' strides and a decode step's tape offsets come from
-// the host.
+// tasks; the state cells' strides come from the host.
 
 // The prefill prepare and scan kernels.
 struct GDNPrefillParams {
@@ -42,12 +41,14 @@ struct GDNGatePrefillParams {
 static_assert(sizeof(GDNGatePrefillParams) == 4,
               "GDN prefill gate parameters are 4 bytes on both sides");
 
-// A decode step leaves its rows on the lane's tape: one layer's holds room
-// for SPLASH_TARGET_VERIFY_ROWS rows and, each field for every row of the
-// lane's block in turn, the rows' convolution inputs ([conv_dim] bf16), their
-// k then v rows ([key_width + value_width] bf16), decay ([value_heads] fp32)
-// and beta ([value_heads] bf16). The lane's next step folds the path of rows
-// it accepted into the state before its own (GDN::addDecode).
+// A decode step leaves its rows on the tape of the state cell it writes,
+// after the cell's state, and the lane's next step, which reads that cell,
+// folds the path of rows it accepted into the state before its own
+// (GDN::addDecode). One layer's tape holds room for SPLASH_TARGET_VERIFY_ROWS
+// rows and, each field for every row of the lane's block in turn, the rows'
+// convolution inputs ([conv_dim] bf16), their k then v rows ([key_width +
+// value_width] bf16), decay ([value_heads] fp32) and beta ([value_heads]
+// bf16); a cell's tape holds every layer's, one after another.
 inline constexpr uint64_t gdn_tape_kv_offset(uint32_t conv_dim) {
   return uint64_t(SPLASH_TARGET_VERIFY_ROWS) * conv_dim * 2;
 }
@@ -77,33 +78,29 @@ struct GDNDecodeBatchParams {
   uint64_t conv_layer_bytes;
   uint64_t recurrent_layer_bytes;
   uint64_t convolution_state_bytes;
-  // Per lane, byte offsets in the tape buffer of this layer's tape of the
-  // lane's previous step (the pending rows) and of this step, and the path
-  // of rows of the previous step the lane accepted and its state does not
-  // hold yet: a row mask (metal/abi/VerifyTree.h), none after a prefill.
-  uint64_t pending_tape[SPLASH_MAXIMUM_BATCH_WIDTH];
-  uint64_t step_tape[SPLASH_MAXIMUM_BATCH_WIDTH];
+  // Per lane, the path of rows of the previous step the lane accepted and
+  // its state does not hold yet: a row mask (metal/abi/VerifyTree.h), none
+  // after a prefill.
   uint32_t pending_path[SPLASH_MAXIMUM_BATCH_WIDTH];
 };
 
-static_assert(sizeof(GDNDecodeBatchParams) == 32 + 20 * SPLASH_MAXIMUM_BATCH_WIDTH,
+static_assert(sizeof(GDNDecodeBatchParams) == 32 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
               "GDN decode parameters are the same size on both sides");
 
 // A fold of the first `rows` rows of a lane's accepted path of its step alone
-// (GDN::addFold): the state cells' strides, as in GDNDecodeBatchParams; the
-// cached cell's recurrent layers' (codes_layer_bytes apart from its
-// convolution_state_bytes, as ops::StateCodec stores them); and the byte
-// offset in the tape buffer of the step's first layer's tape, which the next
-// layers' follow gdn_tape_layer_bytes apart.
+// (GDN::addFold): the state cells' strides, as in GDNDecodeBatchParams, and
+// the cached cell's recurrent layers' (codes_layer_bytes apart from its
+// convolution_state_bytes, as ops::StateCodec stores them). The step's tape
+// starts with its first layer's, the next layers' gdn_tape_layer_bytes
+// apart.
 struct GDNFoldParams {
   uint64_t conv_layer_bytes;
   uint64_t recurrent_layer_bytes;
   uint64_t convolution_state_bytes;
   uint64_t codes_layer_bytes;
-  uint64_t step_tape;
   uint32_t rows;
   uint32_t padding;
 };
 
-static_assert(sizeof(GDNFoldParams) == 48,
-              "GDN fold parameters are 48 bytes on both sides");
+static_assert(sizeof(GDNFoldParams) == 40,
+              "GDN fold parameters are 40 bytes on both sides");

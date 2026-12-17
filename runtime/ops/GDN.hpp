@@ -2,6 +2,7 @@
 
 #include "metal/CommandGraph.hpp"
 #include "ops/LaneRows.hpp"
+#include "ops/LaneTable.hpp"
 #include "ops/Linear.hpp"
 #include "ops/Normalization.hpp"
 
@@ -103,31 +104,28 @@ struct GdnPrefillCapture final {
   metal::MetalBuffer recurrent;
 };
 
-// A lane's decode tape (metal/abi/GDN.h): each step leaves its rows'
-// convolution inputs, k, v and gates there, and the lane's next step folds
-// the path of rows it accepted into the state before its own, so the state
-// cell a step writes holds the state before the step's rows. A slot holds
-// one step of every layer, gdnTapeLayerBytes(shape) apart; the offsets are
-// in GdnDecodeBuffers::tape.
-struct GdnTapeLane final {
-  uint64_t pendingSlot = 0; // the lane's previous step's
-  uint64_t stepSlot = 0;    // this step's
-  // The path of the previous step's rows the lane accepted, which the state
-  // does not hold yet: a row mask (metal/abi/VerifyTree.h, its anchor's bit
-  // and the bits of its rows below it), 0 after a prefill or a restore.
-  uint32_t pendingPath = 0;
-};
-
+// One layer's decode tape (metal/abi/GDN.h): a step leaves its rows'
+// convolution inputs, k, v and gates on the tape of the state cell it
+// writes, and the lane's next step folds the path of rows it accepted into
+// the state before its own, so the state cell a step writes holds the state
+// before the step's rows. A cell's tape holds every layer's, this many
+// bytes apart.
 [[nodiscard]] uint64_t gdnTapeLayerBytes(const GdnShape &shape) noexcept;
 
 struct GdnDecodeBuffers final {
   metal::MetalBuffer packed;
   metal::MetalBuffer convolutionWeights;
-  std::span<const metal::MetalBuffer> currentStates;
-  std::span<const metal::MetalBuffer> nextStates;
-  metal::MetalBuffer tape;
-  // Each lane's tape, whose first rows its block's rows are.
-  std::span<const GdnTapeLane> tapes;
+  // Each lane's state cells, a table of four sets (laneTable): the state of
+  // the cell before the step, which it reads, and of the cell after it,
+  // which it writes, then the tapes of those cells, every layer's: the
+  // pending rows of the cell before, and the cell after's, where the step
+  // leaves its rows.
+  LaneTable states;
+  // Each lane's path of the previous step's rows it accepted, which its
+  // state does not hold yet: a row mask (metal/abi/VerifyTree.h, its
+  // anchor's bit and the bits of its rows below it), 0 after a prefill or a
+  // restore.
+  std::span<const uint32_t> pendingPaths;
   // Each lane's block of the step's `rows` rows (SplashLaneRows: its first
   // row and rows, ascending, not overlapping), which the step's proposer
   // writes on the device: its rows of the packed, hidden, table and tree
@@ -148,16 +146,15 @@ struct GdnDecodeBuffers final {
   LinearScratch linearScratch{};
 };
 
-// A lane's decode step to fold rows of alone (GDN::addFold): the cell the
-// step wrote, which holds the state before its rows, the tape its rows are
-// on (every layer's, from stepSlot), the path of them the lane retained, the
-// row mask the step's acceptance wrote (metal/abi/VerifyTree.h), and the
+// A lane's decode step to fold rows of alone (GDN::addFold): the state of
+// the cell the step wrote, which holds the state before its rows, and that
+// cell's tape, where its rows are; the path of them the lane retained, the
+// row mask the step's acceptance wrote (metal/abi/VerifyTree.h); and the
 // cached state's cell the fold writes: the convolution rows at the lane
 // cell's offsets, then each layer's codes (ops::StateCodec).
 struct GdnFoldBuffers final {
   metal::MetalBuffer state;
   metal::MetalBuffer tape;
-  uint64_t stepSlot = 0;
   metal::MetalBuffer retainedRows;
   metal::MetalBuffer fold;
 };
@@ -177,7 +174,7 @@ public:
                          GdnPrefillBuffers buffers, GdnShape shape, uint32_t tokens,
                          GdnStateFormat state, GdnHeadOrder order,
                          std::span<const GdnPrefillCapture> captures = {}, bool codes = true);
-  // The step of buffers.tapes' lanes, 1 to SPLASH_MAXIMUM_BATCH_WIDTH.
+  // The step of buffers.pendingPaths' lanes, 1 to SPLASH_MAXIMUM_BATCH_WIDTH.
   // Also writes the out-projection's `input` table into
   // buffers.linearScratch when it is not Plain, the table rows of the step's
   // rows, and throws when the scratch cannot hold it.

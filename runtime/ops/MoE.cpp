@@ -5,7 +5,6 @@
 #include "metal/abi/MoE.h"
 #include "metal/abi/TrellisMoe.h"
 #include "ops/BufferExtent.hpp"
-#include "ops/LaneBindings.hpp"
 #include "ops/Trellis.hpp"
 
 #include <algorithm>
@@ -228,7 +227,7 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
                scratch.expertIntermediate, slots, weights.expertScales, scratch.groupedRoutes,
                down.shared.plane0, down.shared.plane1Slot(), down.shared.meta, scratch.expertOutput},
               MoeGgufChainedParams{gateUpParams, downParams, MOE_CHAINED_POLLS},
-              {(group.gate_up_columns + group.down_columns) * tiles, 1, 1},
+              {(uint64_t{group.gate_up_columns} + group.down_columns) * tiles, 1, 1},
               metal::IndirectGrid{scratch.tileCount, offsetof(MoeTileCount, chained_grid)},
               {GGUF_STAGED_THREADS * gateUpPartitions, 1, 1});
     graph.specialize(formats);
@@ -363,7 +362,7 @@ void addTrellisExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, co
               MoeTrellisPassParams{p.routed.inputSize, n, shape.experts, p.routed.trellisCode, p.shared.trellisCode,
                                    floorSlots, chunkSlots, MOE_TILES_ALL, p.routed.rotIn,
                                    sumsOffset(p.routed.inputSize), projection},
-              {tensors * n / TRELLIS_OUTPUT_BLOCK, tiles, 1}, metal::IndirectGrid{scratch.tileCount, grid},
+              {uint64_t{tensors} * n / TRELLIS_OUTPUT_BLOCK, tiles, 1}, metal::IndirectGrid{scratch.tileCount, grid},
               {trellis_tile_threads(staged), 1, 1});
     const uint32_t low = std::min(p.routed.trellisCode, p.shared.trellisCode),
                    high = std::max(p.routed.trellisCode, p.shared.trellisCode);
@@ -536,15 +535,14 @@ void MoE::addCombineConvolution(metal::CommandGraph &graph, const MoeCombine &co
   requireBytes(combine.routingWeights, routes * sizeof(float), "MoE combine routing weights");
   requireBytes(combine.residual, uint64_t{c.rows.rows} * sums.hidden_size * sizeof(uint16_t), "MoE combine residual");
   const ShortConvolutionParams p =
-      ShortConvolution::verifyParams(c.buffers, c.shape, c.stateIn, c.state, c.layout, c.rows, c.tree, c.tape);
-  const auto in = laneBindings(c.stateIn);
+      ShortConvolution::verifyParams(c.buffers, c.shape, c.matrices, c.state, c.layout, c.rows, c.tree, c.tape);
   graph.add("moe_combine_convolution",
-            {combine.expertOutput, combine.routeRows, combine.routingWeights, combine.residual, in[0], in[1], in[2],
-             in[3], in[4], in[5], in[6], in[7], c.buffers.taps, c.buffers.residual, c.buffers.output, c.layout, c.tree,
-             c.tape},
+            {combine.expertOutput, combine.routeRows, combine.routingWeights, combine.residual, c.buffers.taps,
+             c.buffers.residual, c.buffers.output, c.layout, c.tree, c.tape},
             MoeCombineConvolutionParams{sums, p},
             {c.shape.channels / MOE_COMBINE_CONVOLUTION_CHANNELS, c.rows.sequences, 1},
             {MOE_COMBINE_CONVOLUTION_CHANNELS, c.rows.bound, 1});
+  graph.addresses(c.matrices);
 }
 
 void MoE::addRoutes(metal::CommandGraph &graph, const metal::MetalBuffer &input, const QuantizedSegment &router,

@@ -2,7 +2,6 @@
 
 #include "ops/AttentionPlanning.hpp"
 #include "ops/BufferExtent.hpp"
-#include "ops/LaneBindings.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -15,7 +14,6 @@ namespace splash::ops {
 
 namespace {
 
-constexpr uint32_t kMaximumSequences = SPLASH_MAXIMUM_BATCH_WIDTH;
 constexpr uint32_t kGroup = RelativeAttention::kQueryHeads / RelativeAttention::kKvHeads;
 constexpr uint32_t kStates = SPLASH_RELATIVE_ATTENTION_STATES;
 static_assert(SPLASH_ATTENTION_TILE_PARTS(kGroup) == 1, "a group of three runs whole tiles");
@@ -109,7 +107,7 @@ uint32_t RelativeAttentionPlan::directTiles(const Sequence &sequence) const noex
 
 metal::DispatchSize RelativeAttentionPlan::directGroups(const Dispatch &dispatch) const noexcept {
   uint64_t tiles = 0;
-  for (uint32_t d = 0; d < dispatch.sequences; ++d) tiles += directTiles(sequences_[dispatch.sequence[d]]);
+  for (uint32_t s = dispatch.first; s < dispatch.first + dispatch.sequences; ++s) tiles += directTiles(sequences_[s]);
   return {layout.kvHeads, tiles, 1};
 }
 
@@ -234,14 +232,13 @@ void RelativeAttention::group(RelativeAttentionPlan &plan) {
 
 void RelativeAttention::addProjection(metal::CommandGraph &graph, const RelativeAttentionRows &layerRows,
                                       const RelativeAttentionWeights &weights, const RelativeAttentionStaging &staging,
-                                      SplashKvLayer layer, std::span<const metal::MetalBuffer> pageTables,
+                                      SplashKvLayer layer, const LaneTable &pageTables,
                                       std::span<const kv::ChunkedPrefillParams> sequences, const AttentionRows &rows,
                                       kv::Layout layout, RelativeAttentionVariant variant) {
   requireLayout(layout);
   requireVariant(variant);
   const CommandRows command = commandRows(sequences, layout);
-  if (pageTables.size() != sequences.size())
-    throw std::invalid_argument("a q/k projection takes a page table per sequence");
+  requirePageTables(pageTables, sequences);
   requireRows(rows, command, sequences.size());
   const uint64_t kvBytes = uint64_t{rows.rows} * kKvHeads * kHeadDimension * 2;
   requireBytes(layerRows.projection, rowBytes(rows.rows, kProjectionStride, kProjectionWidth, 2),
@@ -251,15 +248,12 @@ void RelativeAttention::addProjection(metal::CommandGraph &graph, const Relative
   requireBytes(weights.queryScale, uint64_t{kQueryHeads} * kHeadDimension * sizeof(float), "attention query scale");
   requireBytes(weights.relativeScale, uint64_t{kQueryHeads} * kStates * sizeof(float), "attention relative scale");
   requireStaging(staging, command, command.last.chunk_tokens);
-  for (size_t s = 0; s < sequences.size(); ++s) requirePageTable(pageTables[s], sequences[s]);
-  std::vector<metal::MetalBuffer> bindings{layerRows.projection, layerRows.keys,  layerRows.values,
-                                           weights.queryScale,   weights.relativeScale, staging.queries,
-                                           staging.states,       staging.sinks};
-  const auto tables = laneBindings(pageTables);
-  bindings.insert(bindings.end(), tables.begin(), tables.end());
   // Without tree rows the prepare binds another buffer of the dispatch for
   // them, of which it reads nothing.
-  bindings.insert(bindings.end(), {rows.tree ? rows.tree : layerRows.projection, rows.layout});
+  std::vector<metal::MetalBuffer> bindings{layerRows.projection, layerRows.keys,  layerRows.values,
+                                           weights.queryScale,   weights.relativeScale, staging.queries,
+                                           staging.states,       staging.sinks,
+                                           rows.tree ? rows.tree : layerRows.projection, rows.layout};
   kv::AttentionParams params{.sequences = static_cast<uint32_t>(sequences.size()),
                              .first_sequence = 0,
                              .rows = rows.rows,
@@ -267,7 +261,8 @@ void RelativeAttention::addProjection(metal::CommandGraph &graph, const Relative
                              .trees = rows.tree ? 1U : 0U,
                              .last_rows = 0,
                              .kv = layer,
-                             .sequence = {}};
+                             .sequence = {},
+                             .tile_sequence = {}};
   for (size_t s = 0; s < sequences.size(); ++s) {
     params.sequence[s] = sequenceRows(sequences[s], command, s, 0);
     params.tiles += kv::attentionTiles(sequences[s].chunk_tokens);
@@ -277,6 +272,7 @@ void RelativeAttention::addProjection(metal::CommandGraph &graph, const Relative
             {kQueryHeads + kKvHeads, (command.mostRows + SPLASH_TARGET_KV_BLOCK_TOKENS - 1) / SPLASH_TARGET_KV_BLOCK_TOKENS,
              sequences.size()},
             {256, 1, 1});
+  graph.addresses(pageTables);
 }
 
 PreparedInput RelativeAttention::addAttention(metal::CommandGraph &graph, const RelativeAttentionPlan &plan,
@@ -285,6 +281,7 @@ PreparedInput RelativeAttention::addAttention(metal::CommandGraph &graph, const 
                                               const metal::MetalBuffer &partials,
                                               const metal::MetalBuffer &statistics,
                                               std::span<const kv::ChunkedPrefillParams> sequences,
+                                              const LaneTable &pageTables,
                                               std::span<const AttentionHistory> histories, const AttentionRows &rows,
                                               const AttentionOutputRows &output) {
   requireEveryRow(output);
@@ -295,11 +292,11 @@ PreparedInput RelativeAttention::addAttention(metal::CommandGraph &graph, const 
   for (size_t s = 0; s < sequences.size(); ++s) {
     if (sequences[s].chunk_tokens != planned[s].rows || sequences[s].committed_tokens != planned[s].historyTokens)
       throw std::invalid_argument("attention sequences do not match the plan");
-    requirePageTable(histories[s].pageTable, sequences[s]);
     if (histories[s].blocks.stride) throw std::invalid_argument("relative attention reads every page");
     if (rows.tree && (planned[s].firstTile || planned[s].rows > 32))
       throw std::invalid_argument("attention tree rows take whole blocks of at most 32 rows");
   }
+  requirePageTables(pageTables, sequences);
   requireRows(rows, command, sequences.size());
   // The tiles read the staging in whole tiles of the paged attention's rows,
   // and a direct tile multiplies the queries of 64 fused rows from its first
@@ -329,39 +326,36 @@ PreparedInput RelativeAttention::addAttention(metal::CommandGraph &graph, const 
   requireBytes(statistics, workspace.statisticsBytes, "attention statistics");
   // A dispatch of one split a sequence runs the direct kernel, whose tiles
   // of the plan's direct rows count first_tile and the dispatch's tiles, and
-  // whose slots, a tile's INT8 query codes, are fewer than the split's.
+  // whose slots, a tile's INT8 query codes, are fewer than the split's. The
+  // split and the direct kernel reach the command's page tables.
   const auto encode = [&](const RelativeAttentionPlan::Dispatch &dispatch, SplashKvLayer layer, uint32_t firstSlot) {
     const bool direct = plan.direct(dispatch);
     kv::AttentionParams params{.sequences = dispatch.sequences,
-                               .first_sequence = dispatch.sequence[0],
+                               .first_sequence = dispatch.first,
                                .rows = rows.rows,
                                .tiles = direct ? static_cast<uint32_t>(plan.directGroups(dispatch).y)
                                                : dispatch.tiles,
                                .trees = rows.tree ? 1U : 0U,
                                .last_rows = 0,
                                .kv = layer,
-                               .sequence = {}};
-    std::array<metal::MetalBuffer, kMaximumSequences> tables;
+                               .sequence = {},
+                               .tile_sequence = {}};
     uint32_t tile = 0, slot = firstSlot;
     for (uint32_t d = 0; d < dispatch.sequences; ++d) {
-      const uint32_t s = dispatch.sequence[d];
-      if (s != dispatch.sequence[0] + d) throw std::logic_error("an attention dispatch's sequences are not in order");
+      const uint32_t s = dispatch.first + d;
       const RelativeAttentionPlan::Sequence &sequence = planned[s];
       SplashAttentionSequence &entry = params.sequence[d];
       entry = sequenceRows(sequences[s], command, s, sequence.firstTile * kv::kAttentionTileRows);
       entry.split_count = sequence.splits;
-      entry.first_tile = tile;
       entry.first_slot = slot;
       const uint32_t tiles = direct ? plan.directTiles(sequence)
                                     : kv::attentionTiles(sequence.rows) - sequence.firstTile;
+      placeTiles(params, d, tile, tiles);
       tile += tiles;
       slot += tiles * kKvHeads * sequence.splits;
-      tables[d] = histories[s].pageTable;
     }
-    const auto bound = laneBindings(std::span(tables).first(dispatch.sequences));
     std::vector<metal::MetalBuffer> split{staging.queries, partials};
     if (!direct) split.push_back(statistics);
-    split.insert(split.end(), bound.begin(), bound.end());
     // Without tree rows a split binds another buffer of the dispatch for
     // them, of which it reads nothing.
     split.insert(split.end(), {rows.tree ? rows.tree : partials, rows.layout, staging.states, weights.bias});
@@ -372,23 +366,26 @@ PreparedInput RelativeAttention::addAttention(metal::CommandGraph &graph, const 
       if (table) throw std::invalid_argument("the direct relative attention writes no out-projection table");
       split.insert(split.end(), {output.packed, output.hidden, tableInput, tableSums, staging.sinks});
       graph.add(plan.directPipeline(), std::move(split), params, plan.directGroups(dispatch));
+      graph.addresses(pageTables);
       return slot;
     }
     graph.add(plan.splitPipeline(), std::move(split), params, plan.splitGroups(dispatch));
+    graph.addresses(pageTables);
     graph.add(reducePipeline,
               {partials, statistics, output.packed, output.hidden, tableInput, tableSums, rows.layout, staging.sinks},
               params, plan.reduceGroups(dispatch), {kHeadDimension, 1, 1});
     return slot;
   };
   for (const RelativeAttentionPlan::Dispatch &dispatch : plan.dispatches()) {
+    const uint32_t end = dispatch.first + dispatch.sequences;
     uint32_t slot = 0;
-    for (uint32_t first = 0, end = 0; first < dispatch.sequences; first = end) {
-      const SplashKvLayer layer = histories[dispatch.sequence[first]].kv;
-      RelativeAttentionPlan::Dispatch run{};
-      for (end = first; end < dispatch.sequences && sameLayer(histories[dispatch.sequence[end]].kv, layer); ++end) {
-        const RelativeAttentionPlan::Sequence &sequence = planned[dispatch.sequence[end]];
+    for (uint32_t first = dispatch.first, next = first; first < end; first = next) {
+      const SplashKvLayer layer = histories[first].kv;
+      RelativeAttentionPlan::Dispatch run{.first = first};
+      for (; next < end && sameLayer(histories[next].kv, layer); ++next) {
+        const RelativeAttentionPlan::Sequence &sequence = planned[next];
         const uint32_t tiles = kv::attentionTiles(sequence.rows) - sequence.firstTile;
-        run.sequence[run.sequences++] = dispatch.sequence[end];
+        ++run.sequences;
         run.tiles += tiles;
         run.splits = std::max(run.splits, sequence.splits);
         run.slots += tiles * sequence.splits;
@@ -402,7 +399,7 @@ PreparedInput RelativeAttention::addAttention(metal::CommandGraph &graph, const 
 PreparedInput RelativeAttention::addDecode(metal::CommandGraph &graph, const RelativeAttentionPlan &plan,
                                            const RelativeAttentionRows &layerRows,
                                            const RelativeAttentionWeights &weights, SplashKvLayer layer,
-                                           std::span<const metal::MetalBuffer> pageTables,
+                                           const LaneTable &pageTables,
                                            std::span<const kv::ChunkedPrefillParams> sequences,
                                            const AttentionRows &rows, const RelativeAttentionWorkspace &workspace,
                                            const AttentionOutputRows &output) {
@@ -410,13 +407,12 @@ PreparedInput RelativeAttention::addDecode(metal::CommandGraph &graph, const Rel
   requireEveryRow(output);
   const CommandRows command = commandRows(sequences, plan.layout);
   const std::span<const RelativeAttentionPlan::Sequence> planned = plan.sequences();
-  if (planned.size() != sequences.size() || pageTables.size() != sequences.size())
+  if (planned.size() != sequences.size())
     throw std::invalid_argument("attention sequences do not match the plan");
-  for (size_t s = 0; s < sequences.size(); ++s) {
+  for (size_t s = 0; s < sequences.size(); ++s)
     if (sequences[s].chunk_tokens != planned[s].rows || sequences[s].committed_tokens != planned[s].historyTokens)
       throw std::invalid_argument("attention sequences do not match the plan");
-    requirePageTable(pageTables[s], sequences[s]);
-  }
+  requirePageTables(pageTables, sequences);
   requireRows(rows, command, sequences.size());
   const uint64_t kvBytes = uint64_t{rows.rows} * kKvHeads * kHeadDimension * 2;
   requireBytes(layerRows.projection, rowBytes(rows.rows, kProjectionStride, kProjectionWidth, 2),
@@ -437,49 +433,45 @@ PreparedInput RelativeAttention::addDecode(metal::CommandGraph &graph, const Rel
   requireBytes(workspace.counters, kCountersBytes, "attention counters");
   for (const RelativeAttentionPlan::Dispatch &dispatch : plan.dispatches()) {
     kv::AttentionParams params{.sequences = dispatch.sequences,
-                               .first_sequence = dispatch.sequence[0],
+                               .first_sequence = dispatch.first,
                                .rows = rows.rows,
                                .tiles = dispatch.tiles,
                                .trees = rows.tree ? 1U : 0U,
                                .last_rows = 0,
                                .kv = layer,
-                               .sequence = {}};
-    std::array<metal::MetalBuffer, kMaximumSequences> tables;
+                               .sequence = {},
+                               .tile_sequence = {}};
     // Each sequence's splits take a slot of partials and one of staging.
     uint32_t slot = 0;
     for (uint32_t d = 0; d < dispatch.sequences; ++d) {
-      const uint32_t s = dispatch.sequence[d];
-      if (s != dispatch.sequence[0] + d) throw std::logic_error("an attention dispatch's sequences are not in order");
+      const uint32_t s = dispatch.first + d;
       SplashAttentionSequence &entry = params.sequence[d];
       entry = sequenceRows(sequences[s], command, s, 0);
       // A lane's bound: the step's most rows a lane, which its tile holds.
       entry.row_bound = plan.decodeLaneRows();
       entry.split_count = planned[s].splits;
-      entry.first_tile = d;
+      placeTiles(params, d, d, 1);
       entry.first_slot = slot;
       slot += 2 * kv::attentionTiles(planned[s].rows) * kKvHeads * planned[s].splits;
-      tables[d] = pageTables[s];
     }
-    const auto bound = laneBindings(std::span(tables).first(dispatch.sequences));
+    // Without tree rows the single pass binds another buffer of the dispatch
+    // for them, of which it reads nothing.
     std::vector<metal::MetalBuffer> bindings{layerRows.projection, layerRows.keys,       layerRows.values,
                                              weights.queryScale,   weights.relativeScale, weights.bias,
                                              workspace.partials,   workspace.statistics,  workspace.counters,
                                              output.hidden,        table ? output.scratch.input : output.hidden,
-                                             table ? output.scratch.sums : output.hidden};
-    bindings.insert(bindings.end(), bound.begin(), bound.end());
-    // Without tree rows the single pass binds another buffer of the dispatch
-    // for them, of which it reads nothing.
-    bindings.insert(bindings.end(), {rows.tree ? rows.tree : layerRows.projection, rows.layout});
+                                             table ? output.scratch.sums : output.hidden,
+                                             rows.tree ? rows.tree : layerRows.projection, rows.layout};
     graph.add(plan.decodePipeline() + tableSuffix(output.input), std::move(bindings), params,
               plan.splitGroups(dispatch));
+    graph.addresses(pageTables);
   }
   return table ? PreparedInput{output.hidden, output.input} : PreparedInput{};
 }
 
 void RelativeAttention::addPathCommit(metal::CommandGraph &graph, kv::Layout layout, uint32_t regions, uint32_t extentPages,
-                                      std::span<const metal::MetalBuffer> pageTables,
-                                      std::span<const uint32_t> committed, uint32_t laneRows,
-                                      const metal::MetalBuffer &paths) {
+                                      const LaneTable &pageTables, std::span<const uint32_t> committed,
+                                      uint32_t laneRows, const metal::MetalBuffer &paths) {
   requireLayout(layout);
   addKvPathCommit(graph, commitKernel, layout, regions, extentPages, pageTables, committed, laneRows, paths);
 }
