@@ -1695,8 +1695,8 @@ void ggufProjectionMatrix(metal::MetalBackend &backend) {
   }
   // A projection with an fp32 destination writes fp32 rows through the
   // kernel's fp32 instance (8 rows: the matrix tile's, which took the staged
-  // tile's place); the fused kernels have none, so one of several
-  // tensors runs a dispatch of each tensor's, into its own columns.
+  // tile's place); one of several tensors runs its tile's fused fp32 kernel
+  // over all of its segments in one dispatch.
   Projection head = matching, fused(5120, 17408, BlockWeights{{segment(2560, 0), segment(2560, 2560)}});
   head.destination = fused.destination = FloatOutput::Float32;
   const LinearPlan fp32 = linear.plan({{5120, 17408}, 8}, head);
@@ -1710,7 +1710,9 @@ void ggufProjectionMatrix(metal::MetalBackend &backend) {
   require(graph.dispatches().size() == 1 && graph.dispatches()[0].pipelineName == "gguf_matrix_a_f32_m16",
           "the fp32 block projection did not encode its fp32 kernel (" +
               (graph.dispatches().empty() ? std::string("none") : std::string(graph.dispatches()[0].pipelineName)) + ")");
-  for (const LinearConfig config : {LinearConfig{.tile = LinearTile::GgufStaged}, {.tile = LinearTile::GgufRegister}}) {
+  for (const LinearConfig config : {LinearConfig{.tile = LinearTile::GgufStaged},
+                                    LinearConfig{.tile = LinearTile::GgufRegister},
+                                    LinearConfig{.tile = LinearTile::GgufMatrix}}) {
     const LinearPlan plan = Linear::plan({{5120, 17408}, 8}, config, FloatOutput::Float32);
     const LinearScratchSize size = plan.scratchSize();
     LinearBuffers tensors = fp32Buffers;
@@ -1718,14 +1720,37 @@ void ggufProjectionMatrix(metal::MetalBackend &backend) {
                        allocate(backend, size.counters)};
     metal::CommandGraph each;
     (void)linear.add(each, tensors, fused, plan);
-    const bool staged = config.tile == LinearTile::GgufStaged;
-    const std::string kernel = staged ? "gguf_decode_q4k_m8" : "gguf_decode_sg_q4k_l1";
-    std::vector<uint32_t> offsets;
+    const std::string kernel = config.tile == LinearTile::GgufStaged     ? "gguf_decode_fused_m8"
+                               : config.tile == LinearTile::GgufRegister ? "gguf_decode_sg_fused_l1"
+                                                                         : "gguf_matrix_fused_m16_f32";
+    const metal::ComputeDispatch *matched = nullptr;
     for (const metal::ComputeDispatch &dispatch : each.dispatches())
-      if (dispatch.pipelineName == kernel && decodeEpilogue(dispatch) == GGUF_DECODE_FLOAT32)
-        offsets.push_back(static_cast<const GgufDecodeParams *>(dispatch.bytes.front().data)->out_offset);
-    require(offsets == std::vector<uint32_t>{0, 2560},
-            "an fp32 projection of two tensors did not run " + kernel + " into each one's columns");
+      if (dispatch.pipelineName == kernel &&
+          (config.tile == LinearTile::GgufMatrix || decodeEpilogue(dispatch) == GGUF_DECODE_FLOAT32))
+        matched = &dispatch;
+    require(matched != nullptr, "an fp32 projection of two tensors did not run " + kernel);
+    if (config.tile == LinearTile::GgufMatrix) {
+      const auto *params = static_cast<const GgufMatrixFusedParams *>(matched->bytes.front().data);
+      require(params->column.offset[0] == 0 && params->column.offset[1] == 2560 && params->column.cols[0] == 2560 &&
+                  params->column.cols[1] == 2560,
+              "fused fp32 matrix parameters did not cover both segments");
+    } else {
+      const auto *params = static_cast<const GgufDecodeFusedParams *>(matched->bytes.front().data);
+      require(params->offset[0] == 0 && params->offset[1] == 2560 && params->cols[0] == 2560 &&
+                  params->cols[1] == 2560,
+              "fused fp32 decode parameters did not cover both segments");
+    }
+  }
+  {
+    const LinearPlan plan =
+        Linear::plan({{5120, 17408}, 2}, LinearConfig{.tile = LinearTile::GgufColumn}, FloatOutput::Float32);
+    metal::CommandGraph each;
+    (void)linear.add(each, fp32Buffers, fused, plan);
+    require(each.dispatches().size() == 1 && each.dispatches()[0].pipelineName == "gguf_column_fused_f32",
+            "an fp32 column projection of two tensors did not run gguf_column_fused_f32");
+    const auto *params = static_cast<const GgufColumnFusedParams *>(each.dispatches()[0].bytes.front().data);
+    require(params->offset[0] == 0 && params->offset[1] == 2560 && params->cols[0] == 2560 && params->cols[1] == 2560,
+            "fused fp32 column parameters did not cover both segments");
   }
   // What each dispatch of one tensor stores is its pipeline's constant on both decode tiles: the sum, with the residual,
   // and of a gate/up pair the gate's sum, then the up value times silu of it.
@@ -1775,8 +1800,11 @@ void ggufProjectionMatrix(metal::MetalBackend &backend) {
     (void)linear.add(graph, bound(each), mixed, each);
     const metal::ComputeDispatch &fused = graph.dispatches()[graph.dispatches().size() - 1];
     require(fused.pipelineName == kernel &&
-                fused.constants == std::vector<uint32_t>{GGUF_FMT_Q4K, GGUF_FMT_Q80, GGUF_FMT_Q80},
-            kernel + " does not hold its dispatch's formats alone");
+                fused.constants.size() > GGUF_CONSTANT_DECODE_EPILOGUE &&
+                std::vector<uint32_t>(fused.constants.begin(), fused.constants.begin() + 3) ==
+                    std::vector<uint32_t>{GGUF_FMT_Q4K, GGUF_FMT_Q80, GGUF_FMT_Q80} &&
+                decodeEpilogue(fused) == GGUF_DECODE_PLAIN,
+            kernel + " does not hold its dispatch's formats and plain epilogue");
   }
   // A vocabulary head past a decode tile's rows in a decode step: one plan on the matrix or prefill tile, whose row groups
   // share a pass over the weights, and on Apple9's staged tile passes of 64 rows, two row groups of 32, and the rest

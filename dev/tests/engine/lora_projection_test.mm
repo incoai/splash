@@ -241,8 +241,14 @@ LinearScratchSize scratchSize(const Linear &linear, const LinearPlan &plan, cons
   return size;
 }
 
+// Expected lora_tile kernel name for `rows` rows and suffix ("a", "a_f32", "r", "g").
+std::string loraKernel(uint32_t rows, std::string_view suffix) {
+  const uint32_t tileHeight = rows <= 8 ? 8u : rows <= 16 ? 16u : 32u;
+  return "lora_tile_m" + std::to_string(tileHeight) + "_" + std::string(suffix);
+}
+
 // Check the dispatches as well as the values. Each projection here needs at most one correction dispatch.
-void requireUpdates(const CommandGraph &graph, std::initializer_list<std::string_view> expected,
+void requireUpdates(const CommandGraph &graph, const std::vector<std::string> &expected,
                     const std::string &label, bool finalProjectionUpdated = true) {
   auto next = expected.begin();
   for (const auto &dispatch : graph.dispatches()) {
@@ -254,7 +260,7 @@ void requireUpdates(const CommandGraph &graph, std::initializer_list<std::string
     }
   }
   if (next != expected.end()) return fail(label + ": missing standalone LoRA epilogue");
-  if (expected.size() && graph.dispatches().back().pipelineName.starts_with("lora_tile_") != finalProjectionUpdated)
+  if (!expected.empty() && graph.dispatches().back().pipelineName.starts_with("lora_tile_") != finalProjectionUpdated)
     fail(label + ": unexpected final projection epilogue");
 }
 
@@ -275,7 +281,7 @@ std::vector<uint16_t> run(MetalBackend &backend, const Linear &linear, const Lin
                                 .scratch = scratch.bindings()},
                                p, plan));
   if (p.lora)
-    requireUpdates(graph, {w.epilogue == LinearEpilogue::Residual ? "lora_tile_r" : "lora_tile_a"}, label);
+    requireUpdates(graph, {loraKernel(w.rows, w.epilogue == LinearEpilogue::Residual ? "r" : "a")}, label);
   static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
   if (!scratch.intact() || !input.intact() || !aux.intact() || !output.intact())
     fail(label + ": a write past a buffer");
@@ -625,9 +631,9 @@ void swiGlu(MetalBackend &backend, const Linear &linear, StepKind step, SwiGluUp
     CommandGraph graph;
     linear.addSwiGlu(graph, {&gate, &up, &down}, buffers, residualRows.view, output.view, rows);
     if (updates == SwiGluUpdates::All)
-      requireUpdates(graph, {"lora_tile_a", "lora_tile_g", "lora_tile_r"}, label);
+      requireUpdates(graph, {loraKernel(rows, "a"), loraKernel(rows, "g"), loraKernel(rows, "r")}, label);
     else
-      requireUpdates(graph, {updates == SwiGluUpdates::GateOnly ? "lora_tile_a" : "lora_tile_g"}, label, false);
+      requireUpdates(graph, {loraKernel(rows, updates == SwiGluUpdates::GateOnly ? "a" : "g")}, label, false);
     static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
     if (!scratch.intact() || !normalized.intact() || !residualRows.intact() || !gateScratch.intact() ||
         !intermediateRows.intact() || !output.intact())
@@ -742,10 +748,11 @@ std::vector<float> runValues(MetalBackend &backend, const Linear &linear, const 
                                 .gateScratch = gateScratch.view, .scratch = scratch.bindings()},
                                p, plan));
   if (gate && gate->lora)
-    requireUpdates(graph, {"lora_tile_a", "lora_tile_g"}, label);
+    requireUpdates(graph, {loraKernel(w.rows, "a"), loraKernel(w.rows, "g")}, label);
   else if (p.lora)
-    requireUpdates(graph, {gate ? "lora_tile_g" : float32 ? "lora_tile_a_f32"
-                                 : w.epilogue == LinearEpilogue::Residual ? "lora_tile_r" : "lora_tile_a"}, label);
+    requireUpdates(graph,
+                   {loraKernel(w.rows, gate ? "g" : float32 ? "a_f32" : w.epilogue == LinearEpilogue::Residual ? "r" : "a")},
+                   label);
   else
     requireUpdates(graph, {}, label);
   static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
@@ -962,7 +969,7 @@ void matrixRepeats(MetalBackend &backend) {
                                      {.input = input.view, .output = output.view, .residual = aux.view,
                                       .scratch = scratch.bindings()},
                                      p, plan));
-        requireUpdates(graph, {shape.epilogue == LinearEpilogue::Residual ? "lora_tile_r" : "lora_tile_a"}, label);
+        requireUpdates(graph, {loraKernel(rows, shape.epilogue == LinearEpilogue::Residual ? "r" : "a")}, label);
         const uint64_t count = uint64_t{rows} * shape.N;
         std::vector<uint16_t> first;
         for (uint32_t run = 0; run < kRuns; ++run) {
@@ -1368,6 +1375,205 @@ void adapter(MetalBackend &backend) {
   section("adapter: a GGUF's GDN out_proj takes A's columns in the tiled value-head order, an MLX's as they are");
 }
 
+// Fused multi-segment projections with LoRA keep one fused FP32 dispatch per decode tile
+// instead of splitting into one dispatch per segment, and lora_tile picks its 8-, 16- or 32-row
+// tile height cleanly across all boundary row counts and non-multiple N/K/rank shapes.
+void fusedAndSmallRows(MetalBackend &backend) {
+  const Linear decode(backend.capabilities(), Int8Activations::On, StepKind::Decode);
+  constexpr uint32_t K = 1024;
+  const Fmt affine = Fmt(GGUF_FMT_AF4G64);
+  Projection bare =
+      projection({tensor(backend, Q4K, 128, K), tensor(backend, affine, 64, K), tensor(backend, Q80, 64, K)});
+  Projection qkv = bare;
+  const Update qkvUpdate = attach(backend, qkv, 64, {true, false, true}, 0.5f, 33);
+  Projection qkvZero = bare;
+  static_cast<void>(attach(backend, qkvZero, 64, {true, false, true}, 0.0f, 33));
+
+  double maxAbsErr = 0.0, maxRelErr = 0.0;
+  const auto verifyFused = [&](const LinearPlan &plan, std::string_view expectedBase, const std::string &label) {
+    const LinearWorkload w = plan.workload();
+    const uint32_t storage = plan.storageRows();
+    const std::vector<float> x = activations(w.rows, K);
+    const auto runAndCheckGraph = [&](const Projection &proj, bool checkFused) {
+      const Scratch scratch(backend, scratchSize(decode, plan, proj, w.rows));
+      const Guarded input = rowsOf(backend, x, K, w.rows, storage);
+      const Guarded output(backend, uint64_t{storage} * proj.outputSize * 2, 0xFF);
+      CommandGraph graph;
+      static_cast<void>(
+          decode.add(graph, {.input = input.view, .output = output.view, .scratch = scratch.bindings()}, proj, plan));
+      if (checkFused) {
+        size_t baseCount = 0;
+        for (const auto &d : graph.dispatches())
+          if (d.pipelineName == expectedBase) {
+            if (!expectedBase.ends_with("_f32") &&
+                (d.constants.size() <= GGUF_CONSTANT_DECODE_EPILOGUE ||
+                 d.constants[GGUF_CONSTANT_DECODE_EPILOGUE] != GGUF_DECODE_FLOAT32))
+              fail(label + ": " + std::string(expectedBase) + " did not specialize GGUF_DECODE_FLOAT32");
+            ++baseCount;
+          }
+        if (baseCount != 1)
+          fail(label + ": expected 1 dispatch of " + std::string(expectedBase) + ", got " + std::to_string(baseCount));
+        requireUpdates(graph, {loraKernel(w.rows, "a")}, label);
+      }
+      static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+      if (!scratch.intact() || !input.intact() || !output.intact()) fail(label + ": a write past a buffer");
+      return output.halves();
+    };
+    const std::vector<uint16_t> plain = runAndCheckGraph(bare, false);
+    const std::vector<uint16_t> updated = runAndCheckGraph(qkv, true);
+    const std::vector<uint16_t> zeros = runAndCheckGraph(qkvZero, true);
+    const Corrections want = corrections(qkv, qkvUpdate, x, w.rows);
+    checkUpdate(plain, updated, want, {}, w.rows, qkv.outputSize, label);
+    for (uint64_t i = 0; i < uint64_t{w.rows} * qkv.outputSize; ++i) {
+      if (zeros[i] != plain[i]) {
+        fail(label + ": zero-B fused update changed output " + std::to_string(i));
+        break;
+      }
+      const double got = bf16ToFloat(updated[i]);
+      const double ref = double(bf16ToFloat(plain[i])) + want.value[i];
+      const double absErr = std::fabs(got - ref);
+      maxAbsErr = std::max(maxAbsErr, absErr);
+      if (std::fabs(ref) > 1e-2) maxRelErr = std::max(maxRelErr, absErr / std::fabs(ref));
+    }
+  };
+
+  for (const uint32_t rows : {1u, 2u})
+    for (const uint32_t splits : {1u, 4u})
+      verifyFused(Linear::plan({{qkv.outputSize, K}, rows, LinearEpilogue::None},
+                               config(LinearTile::GgufColumn, splits), FloatOutput::BFloat16),
+                  "gguf_column_fused_f32",
+                  "fused column rows " + std::to_string(rows) + " splits " + std::to_string(splits));
+
+  if (decode.calibration().matmulLanes == MatmulLanes::Quads)
+    for (const uint32_t rows : {3u, 7u, 8u, 9u, 15u, 16u, 17u, 32u, 64u, 72u})
+      for (const uint32_t splits : {1u, 4u}) {
+        const MatrixRowGroups g = matrixRowGroups(rows);
+        const std::string base =
+            std::string("gguf_matrix_fused_") + (g.groups > 1 ? "w" : "m") + std::to_string(g.rows) + "_f32";
+        verifyFused(Linear::plan({{qkv.outputSize, K}, rows, LinearEpilogue::None},
+                                 config(LinearTile::GgufMatrix, splits), FloatOutput::BFloat16),
+                    base, "fused matrix rows " + std::to_string(rows) + " splits " + std::to_string(splits));
+      }
+
+  for (const uint32_t rows : {1u, 2u, 7u, 8u, 9u, 15u, 16u, 17u, 32u, 64u})
+    for (const uint32_t splits : {1u, 4u}) {
+      const std::string base = "gguf_decode_fused_m" + std::to_string(stagedGroupRows(rows));
+      verifyFused(Linear::plan({{qkv.outputSize, K}, rows, LinearEpilogue::None},
+                               config(LinearTile::GgufStaged, splits), FloatOutput::BFloat16),
+                  base, "fused staged rows " + std::to_string(rows) + " splits " + std::to_string(splits));
+    }
+
+  for (const uint32_t rows : {1u, 8u, 9u, 16u, 17u, 32u})
+    for (const uint32_t splits : {1u, 2u}) {
+      const std::string base = "gguf_decode_sg_fused_l" + std::to_string(tableTiles(rows));
+      verifyFused(Linear::plan({{qkv.outputSize, K}, rows, LinearEpilogue::None},
+                               config(LinearTile::GgufRegister, splits), FloatOutput::BFloat16),
+                  base, "fused register rows " + std::to_string(rows) + " splits " + std::to_string(splits));
+    }
+
+  // Homogeneous rotated PQ2_0 segments on the int8 staged decode tile (single and multi-row-group):
+  // gguf_decode_int8_pq20_fused_m{16,32} specialized to GGUF_DECODE_FLOAT32.
+  if (decode.calibration().projection.decodeInt8FromRows != kNever) {
+    const Fmt pq20 = Fmt(GGUF_FMT_PQ20);
+    MetalBuffer signs = test::sharedBuffer(backend, K);
+    for (uint32_t i = 0; i < K; ++i) static_cast<int8_t *>(signs.contents())[i] = rng() & 1 ? 1 : -1;
+    Projection pqBare = projection({tensor(backend, pq20, 128, K), tensor(backend, pq20, 64, K)});
+    pqBare.rotation.signs = signs;
+    Projection pqQkv = pqBare;
+    const Update pqUpdate = attach(backend, pqQkv, 32, {true, true}, 0.5f, 17);
+    Projection pqZero = pqBare;
+    static_cast<void>(attach(backend, pqZero, 32, {true, true}, 0.0f, 17));
+    for (const uint32_t rows : {8u, 16u, 32u, 48u, 64u})
+      for (const uint32_t splits : {1u, 2u}) {
+        LinearConfig cfg = config(LinearTile::GgufStaged, splits);
+        cfg.decodeInt8 = true;
+        const LinearPlan plan = Linear::plan({{pqQkv.outputSize, K}, rows, LinearEpilogue::None}, cfg,
+                                             FloatOutput::BFloat16);
+        const std::string base = std::string("gguf_decode_int8_pq20_fused_m") +
+                                 (rows == 32u || rows == 64u ? "32" : "16");
+        const std::string label = "fused pq20 decodeInt8 rows " + std::to_string(rows) + " splits " +
+                                  std::to_string(splits);
+        const uint32_t storage = plan.storageRows();
+        const std::vector<float> x = activations(rows, K);
+        const auto runPq = [&](const Projection &proj, bool checkFused) {
+          const Scratch scratch(backend, scratchSize(decode, plan, proj, rows));
+          const Guarded input = rowsOf(backend, x, K, rows, storage);
+          const Guarded output(backend, uint64_t{storage} * proj.outputSize * 2, 0xFF);
+          CommandGraph graph;
+          static_cast<void>(
+              decode.add(graph, {.input = input.view, .output = output.view, .scratch = scratch.bindings()},
+                         proj, plan));
+          if (checkFused) {
+            size_t baseCount = 0;
+            for (const auto &d : graph.dispatches())
+              if (d.pipelineName == base) {
+                if (d.constants.size() <= GGUF_CONSTANT_DECODE_EPILOGUE ||
+                    d.constants[GGUF_CONSTANT_DECODE_EPILOGUE] != GGUF_DECODE_FLOAT32)
+                  fail(label + ": " + base + " did not specialize GGUF_DECODE_FLOAT32");
+                ++baseCount;
+              }
+            if (baseCount != 1)
+              fail(label + ": expected 1 dispatch of " + base + ", got " + std::to_string(baseCount));
+            requireUpdates(graph, {loraKernel(rows, "a")}, label);
+          }
+          static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+          if (!scratch.intact() || !input.intact() || !output.intact()) fail(label + ": a write past a buffer");
+          return output.halves();
+        };
+        const std::vector<uint16_t> plain = runPq(pqBare, false);
+        const std::vector<uint16_t> updated = runPq(pqQkv, true);
+        const std::vector<uint16_t> zeros = runPq(pqZero, true);
+        const Corrections want = corrections(pqQkv, pqUpdate, x, rows);
+        checkUpdate(plain, updated, want, {}, rows, pqQkv.outputSize, label);
+        for (uint64_t i = 0; i < uint64_t{rows} * pqQkv.outputSize; ++i)
+          if (zeros[i] != plain[i]) {
+            fail(label + ": zero-B fused update changed output " + std::to_string(i));
+            break;
+          }
+      }
+  }
+
+  // Non-multiple K (640, not a multiple of 256), non-multiple live rank (7 of 32), and partial float N (40 + 24 pad)
+  // across every boundary row count M = 1, 2, 7, 8, 9, 15, 16, 17, 32, 64.
+  {
+    constexpr uint32_t kNarrow = 640, kFloatCols = 40, kTotalCols = 192;
+    const std::vector<float> fWeights = bf16Values(uint64_t{kFloatCols} * kNarrow, 0.05f);
+    QuantizedSegment q0 = tensor(backend, Q80, 64, kNarrow), q1 = tensor(backend, Q80, 64, kNarrow);
+    QuantizedSegment fSeg =
+        QuantizedSegment::floats(kFloatCols, kNarrow, upload(backend, fWeights.data(), fWeights.size() * 4));
+    q0.columnOffset = 0;
+    q1.columnOffset = 64;
+    fSeg.columnOffset = 128;
+    Projection p(kTotalCols, kNarrow, BlockWeights{{q0, q1, fSeg}});
+    const Update u = attach(backend, p, 32, {true, true, false}, 0.5f, 7);
+    for (const uint32_t rows : {1u, 2u, 7u, 8u, 9u, 15u, 16u, 17u, 32u, 64u}) {
+      const LinearPlan plan = decode.plan(p, rows);
+      const std::string label = "non-multiple K=640 N=128+40 rank=7/32 rows " + std::to_string(rows);
+      const std::vector<float> x = activations(rows, kNarrow);
+      const std::vector<uint16_t> plain = run(backend, decode, plan, withoutUpdate(p), x, {}, label);
+      const std::vector<uint16_t> updated = run(backend, decode, plan, p, x, {}, label);
+      const Corrections want = corrections(p, u, x, rows);
+      for (uint32_t r = 0; r < rows; ++r)
+        for (uint32_t c = 0; c < kTotalCols; ++c) {
+          const uint64_t i = uint64_t{r} * kTotalCols + c;
+          if (c >= 128 + kFloatCols) {
+            if (updated[i] != kUnwritten) fail(label + ": wrote padding column " + std::to_string(c));
+          } else if (c >= 128) {
+            if (updated[i] != plain[i]) fail(label + ": changed unadapted float column " + std::to_string(c));
+          } else {
+            const float before = bf16ToFloat(plain[i]), after = bf16ToFloat(updated[i]);
+            const double err = std::fabs(double(after) - before - want.value[i]);
+            if (!(err <= ulpBf16(before) + ulpBf16(after) + want.bound[i]))
+              fail(label + ": output " + std::to_string(i) + " outside bound");
+          }
+        }
+    }
+  }
+  std::cout << "  fused+small-M parity: max_abs=" << maxAbsErr << " max_rel=" << maxRelErr << '\n';
+  section("fused+small-M: single fused fp32 dispatch across column/matrix/staged/register and boundary M=1..64, "
+          "non-multiple N/K/rank");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1387,6 +1593,7 @@ int main(int argc, char **argv) {
       swiGlu(backend, Linear(backend.capabilities(), Int8Activations::On, StepKind::Decode), StepKind::Decode);
       float32Head(backend);
       standaloneUpdates(backend);
+      fusedAndSmallRows(backend);
       matrixRepeats(backend);
       adapter(backend);
       for (const float odd : {0x1p-25f, 0x1.8p-25f}) wideUpdate(backend, linear, odd);

@@ -146,6 +146,22 @@ void specializeFormats(metal::CommandGraph &graph, std::span<const QuantizedSegm
   for (const QuantizedSegment *s : segments) formats.push_back(s->formatId);
   specializeFormats(graph, formats);
 }
+void specializeFusedDecode(metal::CommandGraph &graph, std::span<const QuantizedSegment *const> segments,
+                           FloatOutput destination) {
+  if (segments.empty() || segments.size() > kFusedSegments)
+    throw std::invalid_argument("a pipeline decodes one to three formats");
+  std::array<uint32_t, kFusedSegments> formats{};
+  auto last = formats.begin();
+  for (const QuantizedSegment *s : segments) *last++ = s->formatId;
+  std::sort(formats.begin(), last);
+  const auto distinct = std::unique(formats.begin(), last);
+  std::fill(distinct, formats.end(), distinct[-1]);
+  graph.specialize({{GGUF_CONSTANT_FORMAT0, formats[0]},
+                    {GGUF_CONSTANT_FORMAT1, formats[1]},
+                    {GGUF_CONSTANT_FORMAT2, formats[2]},
+                    {GGUF_CONSTANT_DECODE_EPILOGUE,
+                     destination == FloatOutput::Float32 ? GGUF_DECODE_FLOAT32 : GGUF_DECODE_PLAIN}});
+}
 
 // A fused projection's segments in tile order: those with the most bytes per
 // tile first, so their threadgroups do not form the tail.
@@ -555,15 +571,17 @@ void Linear::addGgufStaged(metal::CommandGraph &graph, const LinearBuffers &b,
     bindings.insert(bindings.end(), {b.output, partials, counters});
     if (config.decodeInt8) {
       // The int8 tiles take segments of one format, each format a kernel of its own, specialized to the dispatch's
-      // row groups.
+      // row groups and output precision.
       graph.add(std::string("gguf_decode_int8_") + segments.front().name() + "_fused_m" + std::to_string(height),
                 std::move(bindings), params, tileGrid(segmentColumns(p)), {GGUF_STAGED_THREADS, 1, 1});
-      graph.specialize({{GGUF_CONSTANT_INT8_ROW_GROUPS, groups}});
+      graph.specialize({{GGUF_CONSTANT_INT8_ROW_GROUPS, groups},
+                        {GGUF_CONSTANT_DECODE_EPILOGUE,
+                         plan.destination() == FloatOutput::Float32 ? GGUF_DECODE_FLOAT32 : GGUF_DECODE_PLAIN}});
       return;
     }
-    graph.add("gguf_decode_fused_m" + std::to_string(height), std::move(bindings), params, tileGrid(segmentColumns(p)),
-              {GGUF_STAGED_THREADS, 1, 1});
-    specializeFormats(graph, order);
+    graph.add("gguf_decode_fused_m" + std::to_string(height), std::move(bindings), params,
+              tileGrid(segmentColumns(p)), {GGUF_STAGED_THREADS, 1, 1});
+    specializeFusedDecode(graph, order, plan.destination());
   };
   if (config.oneGateUpPass) {
     const auto [g, u] = onePassTensors(p, *gate);
@@ -577,16 +595,14 @@ void Linear::addGgufStaged(metal::CommandGraph &graph, const LinearBuffers &b,
     return;
   }
   // A fused projection's segments run in one dispatch where they take no
-  // epilogue: a dispatch costs about 0.045 ms however narrow, and at 8 to 32
-  // rows the 27B's and 35B's fused inputs take 16-56% less time in one
-  // dispatch than in one per segment (32-core M5 Max). Each segment with an
-  // epilogue runs its own, and so does each of fp32 rows (the draft's
-  // vocabulary head over a subset of its rows, DFlashDraft): the fused
-  // kernels write bf16. The bf16 fused kernel runs one row group: past one
-  // tile's rows the segments run their own dispatches on the row groups (an
-  // input offset per group in the fused kernel computed wrong rows for one
-  // format set on an M4 under shader validation).
-  if (segments.size() > 1 && w.epilogue == LinearEpilogue::None && plan.destination() == FloatOutput::BFloat16 &&
+  // epilogue (both bf16 outputs and fp32 sums for LoRA or row views): a
+  // dispatch costs about 0.045 ms however narrow, and at 8 to 32 rows the
+  // 27B's and 35B's fused inputs take 16-56% less time in one dispatch than in
+  // one per segment (32-core M5 Max). The bf16 fused kernel runs one row
+  // group: past one tile's rows the segments run their own dispatches on the
+  // row groups (an input offset per group in the fused kernel computed wrong
+  // rows for one format set on an M4 under shader validation).
+  if (segments.size() > 1 && segments.size() <= kFusedSegments && w.epilogue == LinearEpilogue::None &&
       (groups == 1 || config.decodeInt8)) {
     fused();
     return;
@@ -721,8 +737,7 @@ void Linear::addGgufPrefillInt8(metal::CommandGraph &graph, const LinearBuffers 
 }
 
 // Every table tile of the plan's rows in each threadgroup: single tensors and
-// gate/up through addDecodeTensor, fused projections through fusedSegments,
-// but into fp32 a dispatch per segment.
+// gate/up through addDecodeTensor, fused projections through fusedSegments.
 void Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
                              const Projection &p, const LinearPlan &plan,
                              const Projection *gate) const {
@@ -748,9 +763,9 @@ void Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
               {k / 32, lanes, 1}, {128, 1, 1});
   const std::string suffix = "_l" + std::to_string(lanes);
   const auto [partials, counters] = splitScratch(b, config.splits);
-  // The fused kernel writes bf16, as the staged tile's: fp32 rows of several
-  // tensors run each tensor's own fp32 dispatch.
-  if (segments.size() > 1 && plan.destination() == FloatOutput::BFloat16) {
+  // The fused register kernel takes no epilogue binding; segments with an
+  // epilogue fall through to per-segment dispatches.
+  if (segments.size() > 1 && segments.size() <= kFusedSegments && w.epilogue == LinearEpilogue::None) {
     SegmentOrder order;
     for (const QuantizedSegment &s : segments) order.push_back(&s);
     metal::BufferList bindings{b.scratch.input, b.scratch.sums};
@@ -758,7 +773,7 @@ void Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
     bindings.insert(bindings.end(), {b.output, partials, counters});
     graph.add("gguf_decode_sg_fused" + suffix, std::move(bindings), params,
               {segmentColumns(p) / GGUF_TILE_COLUMNS, config.splits, 1}, {GGUF_REGISTER_THREADS, 1, 1});
-    specializeFormats(graph, order);
+    specializeFusedDecode(graph, order, plan.destination());
     return;
   }
   const auto tensor = [&](const QuantizedSegment &s, char epilogue, const metal::MetalBuffer &output,
@@ -779,7 +794,7 @@ void Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
 // One dispatch per tensor, a gate/up pair's both in one (onePassTensors), each
 // threadgroup GGUF_COLUMN_COLUMNS of the tensor's columns over the plan's
 // rows; a fused projection's segments in one dispatch (gguf_column_fused), in
-// tile order (heaviestFirst), where they take no epilogue and write bf16, as
+// tile order (heaviestFirst), where they take no epilogue, as
 // the staged tile runs them: a narrow segment alone runs a grid too small to
 // fill the GPU (Inkling-2-Mini's [384 x 2304] relative scores, 12
 // threadgroups, at half its queries' rate on a 16-core M5 Pro).
@@ -802,15 +817,15 @@ void Linear::addGgufColumn(metal::CommandGraph &graph, const LinearBuffers &b, c
         u);
     return;
   }
-  if (segments.size() > 1 && w.epilogue == LinearEpilogue::None && plan.destination() == FloatOutput::BFloat16) {
+  if (segments.size() > 1 && segments.size() <= kFusedSegments && w.epilogue == LinearEpilogue::None) {
     const SegmentOrder order = heaviestFirst(segments);
     metal::BufferList bindings{b.input};
     const GgufColumnFusedParams params = fusedSegments(
         GgufColumnFusedParams{w.rows, w.matrix.inputSize, w.matrix.outputSize, {0, 0, 0}, {0, 0, 0}, {0, 0, 0}, splits},
         plan, order, bindings);
     bindings.insert(bindings.end(), {b.output, partials, counters});
-    graph.add("gguf_column_fused", std::move(bindings), params, {segmentColumns(p) / GGUF_COLUMN_COLUMNS, splits, 1},
-              {GGUF_COLUMN_THREADS, 1, 1});
+    graph.add(kernelInstance("gguf_column_fused", plan.destination()), std::move(bindings), params,
+              {segmentColumns(p) / GGUF_COLUMN_COLUMNS, splits, 1}, {GGUF_COLUMN_THREADS, 1, 1});
     specializeFormats(graph, order);
     return;
   }
@@ -956,14 +971,15 @@ void Linear::addGgufMatrix(metal::CommandGraph &graph, const LinearBuffers &b, c
     addDecodeTensor(b, w.epilogue, segments.front(), gate, tensor);
     return;
   }
-  if (w.epilogue == LinearEpilogue::None && plan.destination() == FloatOutput::BFloat16) {
+  if (segments.size() <= kFusedSegments && w.epilogue == LinearEpilogue::None) {
     const SegmentOrder order = heaviestFirst(segments);
     metal::BufferList bindings{b.input};
     const GgufColumnFusedParams params = fusedSegments(
         GgufColumnFusedParams{w.rows, w.matrix.inputSize, w.matrix.outputSize, {0, 0, 0}, {0, 0, 0}, {0, 0, 0}, splits},
         plan, order, bindings);
     bindings.insert(bindings.end(), {b.output, partials, counters});
-    graph.add("gguf_matrix_fused" + rows, std::move(bindings), GgufMatrixFusedParams{params, walk},
+    graph.add(kernelInstance("gguf_matrix_fused" + rows, plan.destination()), std::move(bindings),
+              GgufMatrixFusedParams{params, walk},
               {uint64_t{segmentColumns(p)} / GGUF_COLUMN_COLUMNS * groups.groups, splits, 1},
               {GGUF_COLUMN_THREADS, 1, 1});
     specializeFormats(graph, order);

@@ -374,7 +374,8 @@ QUANT_REGISTER_FORMATS(GGUF_SG_FORMAT)
 // (fused_register_formats): with all 53 of them the four pipelines made a first
 // start of the 27B or the 35B 4.3 s longer on a 10-core M4, and the one of four
 // table tiles spilled 784 bytes a thread, where it spills 32 in Q4_K alone.
-// Every segment takes the same K splits.
+// Every segment takes the same K splits. kDecodeEpilogue selects bf16 or fp32
+// output (GGUF_CONSTANT_DECODE_EPILOGUE).
 template <uint L>
 inline void gguf_sg_fused(device const bfloat *table, device const float *sums, device uchar *w0a, device uchar *w1a,
                           device uchar *ma, device uchar *w0b, device uchar *w1b, device uchar *mb, device uchar *w0c,
@@ -391,7 +392,7 @@ inline void gguf_sg_fused(device const bfloat *table, device const float *sums, 
   fused_register_formats()(p.fmt[s], [&](auto format) {
     typedef decltype(format) F;
     quant_pair_table<F>(lut, tid, GGUF_REGISTER_THREADS);
-    gguf_sg::decode<F, L>(table, sums, w0, w1, meta, out, partials, counters, nullptr, q, GGUF_DECODE_PLAIN, local, tid,
+    gguf_sg::decode<F, L>(table, sums, w0, w1, meta, out, partials, counters, nullptr, q, kDecodeEpilogue, local, tid,
                           sg, lane, lut, reinterpret_cast<threadgroup gguf_sg::Coef<F> *>(coefs), &arrival);
   });
 }
@@ -406,8 +407,8 @@ inline void gguf_sg_fused(device const bfloat *table, device const float *sums, 
     threadgroup bfloat2 lut[kQuantPairTableEntries];                                                              \
     threadgroup float2 coefs[gguf_sg::kCoefFloat2s];                                                              \
     threadgroup uint arrival;                                                                                     \
-    gguf_sg_fused<L>(table, sums, w0a, w1a, ma, w0b, w1b, mb, w0c, w1c, mc, out, partials, counters, p, tg, tid, sg, \
-                     lane, lut, coefs, arrival);                                                                  \
+    gguf_sg_fused<L>(table, sums, w0a, w1a, ma, w0b, w1b, mb, w0c, w1c, mc, out, partials, counters, p, tg,       \
+                     tid, sg, lane, lut, coefs, arrival);                                                         \
   }
 GGUF_SG_FUSED(1)
 GGUF_SG_FUSED(2)

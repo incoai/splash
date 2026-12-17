@@ -325,8 +325,8 @@ inline void project_trellis(device const bfloat *input, device const uint *tiles
 // threadgroup's columns pick their segment, whose planes and format they decode as the segment's own dispatch does.
 // Grid (the segments' columns / GGUF_COLUMN_COLUMNS x row groups, K partitions). Bindings: input, the segments'
 // planes, output, the split partials and counters; then GgufMatrixFusedParams.
-#define GGUF_MATRIX_FUSED(Name, F, W)                                                                          \
-  kernel void Name(device const bfloat *input [[buffer(0)]], GGUF_SEGMENTS, device bfloat *output [[buffer(10)]], \
+#define GGUF_MATRIX_FUSED(Name, Out, F, W)                                                                     \
+  kernel void Name(device const bfloat *input [[buffer(0)]], GGUF_SEGMENTS, device Out *output [[buffer(10)]], \
                    GGUF_MATRIX_SPLIT_ARGS(11), constant GgufMatrixFusedParams &p [[buffer(13)]],               \
                    GGUF_MATRIX_WALK_ARGS) {                                                                    \
     threadgroup gguf_matrix::Shared shared;                                                                    \
@@ -334,8 +334,8 @@ inline void project_trellis(device const bfloat *input, device const uint *tiles
     GGUF_SEGMENT_OF(at.x, p.column.cols, GGUF_COLUMN_COLUMNS);                                                 \
     const GgufColumnParams segment{p.column.rows,      p.column.input_size, p.column.out_stride,               \
                                    p.column.offset[s], p.column.fmt[s],     p.column.splits};                  \
-    gguf_matrix::project<EpNone, F, W, bfloat>(input, {w0, w1, meta}, input, output, partials, counters,       \
-                                               segment, local, group.y, at.y, sg, lane, shared);               \
+    gguf_matrix::project<EpNone, F, W, Out>(input, {w0, w1, meta}, input, output, partials, counters,          \
+                                            segment, local, group.y, at.y, sg, lane, shared);                  \
   }
 #define GGUF_MATRIX_MIX(Name, F, W)                                                                            \
   kernel void Name(GGUF_MATRIX_ARGS, device bfloat *output [[buffer(4)]],                                      \
@@ -355,13 +355,14 @@ inline void project_trellis(device const bfloat *input, device const uint *tiles
   GGUF_MATRIX_AUX(gguf_matrix_r_##R, EpResidual, F, W)                                                         \
   GGUF_MATRIX_AUX(gguf_matrix_g_##R, EpUpWithGate, F, W)                                                       \
   GGUF_MATRIX_MIX(gguf_matrix_u_##R, F, W)                                                                     \
-  GGUF_MATRIX_FUSED(gguf_matrix_fused_##R, F, W)
+  GGUF_MATRIX_FUSED(gguf_matrix_fused_##R, bfloat, F, W)                                                       \
+  GGUF_MATRIX_FUSED(gguf_matrix_fused_##R##_f32, float, F, W)
 GGUF_MATRIX_ROWS(1, false, m16)
 GGUF_MATRIX_ROWS(2, false, m32)
 GGUF_MATRIX_ROWS(2, true, w32)
 // Unsplit plain Q4_K projections of 33-48 rows can share one group instead of walking two.
 GGUF_MATRIX_PLAIN(gguf_matrix_a_m48, EpNone, bfloat, 3, false)
-GGUF_MATRIX_FUSED(gguf_matrix_fused_m48, 3, false)
+GGUF_MATRIX_FUSED(gguf_matrix_fused_m48, bfloat, 3, false)
 #undef GGUF_MATRIX_ROWS
 // An oQh projection (gguf_matrix::project_trellis): grid (its segments' output blocks, K partitions),
 // trellis_tile_threads(Staged) threads; of up to R rows (_m<R>, ops::trellisKernelRows), the instances `s` staging their
