@@ -1604,6 +1604,8 @@ private:
   };
   [[nodiscard]] StateReclaim stateReclaim(const Walk &walk, uint64_t block, uint64_t staged = 0,
                                           const std::unordered_set<uint64_t> &gone = {}) const;
+  // State reclaim with the candidate's release mode already computed.
+  [[nodiscard]] StateReclaim stateReclaimMode(const Walk &walk, uint64_t block, uint64_t staged, bool evict) const;
   // The states a walk keeps beside those in use, which it passes over: the
   // resume point while it keeps it and the states the chains it keeps
   // restore from.
