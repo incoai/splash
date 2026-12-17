@@ -16,11 +16,13 @@ inline float splash_sigmoid(float x) {
 }
 
 // GELU, x Phi(x), with the normal CDF Phi taken through tanh
-// (gelu_pytorch_tanh) or through erf. erf is Abramowitz & Stegun 7.1.26,
+// (gelu_pytorch_tanh) or through erf. 0.5 * (1 + tanh(z)) = 1 / (1 + e^(-2z))
+// = 1 / (1 + 2^(-2 log2(e) z)), matching splash_silu's fast::exp2 path while
+// staying far below bf16 rounding. erf is Abramowitz & Stegun 7.1.26,
 // whose error of 1.5e-7 lies far below bf16 rounding.
 inline float splash_gelu_tanh(float x) {
-  return 0.5f * x *
-      (1.0f + precise::tanh(0.7978845608028654f * (x + 0.044715f * x * x * x)));
+  const float z = 0.7978845608028654f * fma(0.044715f * x * x, x, x);
+  return x / (1.0f + fast::exp2(-2.88539008178f * z));
 }
 inline float splash_erf(float x) {
   float sign = x < 0.0f ? -1.0f : 1.0f;
