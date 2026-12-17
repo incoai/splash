@@ -96,6 +96,8 @@ class PackageAppTests(unittest.TestCase):
                 "LSApplicationCategoryType": "public.app-category.developer-tools",
                 "NSHighResolutionCapable": True,
                 "NSAppTransportSecurity": {"NSAllowsLocalNetworking": True},
+                "NSMicrophoneUsageDescription": "Splash uses the microphone to dictate messages into the chat.",
+                "NSSpeechRecognitionUsageDescription": "Splash uses macOS speech recognition to turn your voice into text in the chat.",
                 "NSHumanReadableCopyright": "Copyright © Inco AI",
                 "SUFeedURL": "https://github.com/incoai/splash/releases/latest/"
                 "download/appcast.xml",

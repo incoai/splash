@@ -72,8 +72,12 @@ Application identity, adds the hardened runtime, which needs no entitlements;
 only a release is notarized ([releases](#releases)).
 
 The app serves chat models and transcription models. For a chat model its
-toolbar switch opens the Chat, whose sidebar of conversations ⌘B hides; for a
-Cohere Transcribe 2 model it opens the Transcription screen instead: pick an
+toolbar switch opens the Chat, whose sidebar of conversations ⌘B hides. The
+chat composer has a microphone button that dictates into the message field as
+you speak, using macOS speech recognition (on-device where available) and the
+Mac's microphone; the app asks for both permissions the first time, and the
+mic icon turns into a red stop button while listening. For a
+Cohere Transcribe 2 model the toolbar switch opens the Transcription screen instead: pick an
 audio file, its language (`Auto-detect` or one of the 14 languages),
 `Verbatim` or `Clean` transcript mode, and whether to return word timestamps.
 An optional transcript force-aligns that text instead of decoding, and the

@@ -42,6 +42,8 @@ final class AppState {
     let draft: Draft
     /// The audio file, options and transcript of the Transcription screen.
     let transcription = TranscriptionStore()
+    /// Live dictation from the Mac's microphone into the chat composer.
+    let dictation = Dictation()
     /// The open conversation's page, kept while the window shows something else, so that the Chat
     /// shows again at once.
     let transcript: Transcript
@@ -392,6 +394,7 @@ final class AppState {
         selection = model
         chats.stop()
         transcription.cancel()
+        dictation.stop()
         // A local file can have changed since the last listing. Filter the original choices
         // against the preparation actually used for the start.
         server.start(model, settings: model.hasPrefix("/") ? requestedSettings(for: model) : settings(for: model))
@@ -400,6 +403,7 @@ final class AppState {
     func stop() {
         chats.stop()
         transcription.cancel()
+        dictation.stop()
         server.stop()
     }
 
@@ -502,6 +506,7 @@ final class AppState {
     /// models gets SIGINT, as Ctrl+C sends, and SIGKILL 5 s later.
     func quit() {
         quitting = true
+        dictation.stop()
         chats.quit()
         drawer.endAll()
         // A deletion cut short would leave files no one uses: the quit waits for it.
@@ -624,6 +629,7 @@ final class AppState {
     /// but not with the chat's earlier ones (`attachmentProblem`); every other draft stays in its
     /// chat (`Draft.carry`).
     func newChat() {
+        dictation.stop()
         let open = chats.selection
         let alone = Self.attachmentProblem(draft.attachments, vision: server.acceptsImages, limits: server.limits)
         let carried = overflow != nil || (attachmentProblem != nil && alone == nil)
@@ -633,6 +639,7 @@ final class AppState {
 
     /// Deletes the conversations of `ids` (`ChatStore.delete`), and their drafts.
     func delete(_ ids: Set<UUID>) {
+        if let selection = chats.selection, ids.contains(selection) { dictation.stop() }
         chats.delete(ids)
         draft.forget(ids)
     }
@@ -647,6 +654,7 @@ final class AppState {
     /// opened meanwhile (`ChatStore.stream`).
     func sendDraft() {
         guard canSendDraft, let target else { return }
+        dictation.stop()
         let message = draft.message, chat = chats.selection
         chats.send(message.text, attachments: message.attachments, to: target) { [weak self] refused in
             self?.draft.restore(refused)

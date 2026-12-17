@@ -323,6 +323,24 @@ struct Composer: View {
                 }
                 .font(.system(size: 12))
             }
+            if state.dictation.isActive {
+                Label {
+                    Text(state.dictation.status == .requesting ? "Preparing dictation…" : "Listening…")
+                        .foregroundStyle(.secondary)
+                } icon: {
+                    Image(systemName: "waveform")
+                        .foregroundStyle(.secondary)
+                }
+                .font(.system(size: 12))
+            } else if let error = state.dictation.error {
+                Label {
+                    Text(error).foregroundStyle(.secondary)
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle.fill").symbolRenderingMode(.multicolor)
+                }
+                .font(.system(size: 12))
+                .textSelection(.enabled)
+            }
             if !draft.attachments.isEmpty {
                 Attachments(draft: draft, held: held)
             }
@@ -350,6 +368,15 @@ struct Composer: View {
                         .transition(Motion.comingAndGoing)
                 }
                 EffortMenu()
+                Button(action: toggleDictation) {
+                    Image(systemName: state.dictation.isActive ? "stop.fill" : "mic")
+                        .font(.system(size: state.dictation.isActive ? 10 : 13, weight: .semibold))
+                        .foregroundStyle(state.dictation.isActive ? AnyShapeStyle(.red) : AnyShapeStyle(.secondary))
+                }
+                .disabled(held)
+                .help(state.dictation.isActive ? "Stop Dictation" : "Dictate with the Microphone")
+                .accessibilityLabel(state.dictation.isActive ? "Stop Dictation" : "Dictate")
+                .transition(Motion.comingAndGoing)
                 // Send turns into Stop at once, as a control's title changes, or as the composer moves
                 // with a new chat's first message: on an animation of its own, the button moved
                 // apart from the composer, ahead of it.
@@ -394,6 +421,25 @@ struct Composer: View {
         // The ring counts the next prompt as it is written.
         .onChange(of: state.contextRequest, initial: true) { _, request in
             state.chatContext.refresh(request)
+        }
+        .onChange(of: state.chats.selection) {
+            if state.dictation.isActive { state.dictation.stop() }
+        }
+        .onDisappear {
+            if state.dictation.isActive { state.dictation.stop() }
+        }
+    }
+
+    /// Starts dictation into `draft`, or stops it if active. Each recognized transcript replaces
+    /// the recognized part after what the draft held when dictation began.
+    private func toggleDictation() {
+        if state.dictation.isActive {
+            state.dictation.stop()
+            return
+        }
+        let base = draft.text
+        state.dictation.toggle { recognized in
+            draft.text = Dictation.merged(base: base, speech: recognized)
         }
     }
 
