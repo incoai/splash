@@ -330,10 +330,6 @@ uint32_t Cache::stateTokens(std::span<const uint64_t> blocks) const {
   return 0;
 }
 
-std::span<const uint64_t> CacheProbe::restoredChain() const noexcept {
-  return matchableChain(std::span<const uint64_t>(blocks_).first(cachedTokens_ / KvCache::pageTokens));
-}
-
 std::span<const uint64_t> CacheProbe::matchableChain(std::span<const uint64_t> chain) const noexcept {
   if (kvGeneration_ == owner_->kv_.generation())
     return chain;
@@ -351,23 +347,19 @@ CacheProbe Cache::probe(std::span<const uint32_t> prompt, PromptIdentity identit
   return result;
 }
 
-void Cache::refresh(CacheProbe &probe, std::span<const uint32_t> prompt,
-                    PromptIdentity identity) {
+void Cache::refresh(CacheProbe &probe, std::span<const uint32_t> prompt, PromptIdentity identity) {
   if (probe.owner_ != this)
     throw std::logic_error("a scheduling probe belongs to another cache");
   if (probe.kvGeneration_ != kv_.generation()) {
-    // See KvCache's generation.
     probe.blocks_.resize(probe.matchableChain(probe.blocks_).size());
     lookup_.probeHashedBlocks += extendMatch(probe.blocks_, prompt, identity);
     probe.kvGeneration_ = kv_.generation();
-    probe.cachedTokens_ = stateTokens(probe.blocks_);
-    probe.stateGeneration_ = states_.generation();
-  } else if (probe.stateGeneration_ != states_.generation()) {
-    // States come and go without a change of the KV graph.
+    probe.stateGeneration_ = 0;
+  }
+  if (probe.stateGeneration_ != states_.generation()) {
     probe.cachedTokens_ = stateTokens(probe.blocks_);
     probe.stateGeneration_ = states_.generation();
   }
-  // Neither graph nor states changed: cachedTokens_ stands.
 }
 
 CacheLookup Cache::lookup(std::span<const uint32_t> prompt,

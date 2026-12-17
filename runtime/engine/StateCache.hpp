@@ -207,9 +207,7 @@ public:
   }
 
   [[nodiscard]] bool contains(uint64_t kvBlock) const noexcept;
-  // Bumped at every entry change (reindex and erase, the funnel every
-  // change of an entry ends in): answers read through contains() (a
-  // probe's cachedTokens) stand while it stands.
+  // Every entry mutation ends in reindex or erase, which advance this generation.
   [[nodiscard]] uint64_t generation() const noexcept { return generation_; }
   // An ordinary state, in either tier.
   [[nodiscard]] bool ordinary(uint64_t kvBlock) const noexcept;
