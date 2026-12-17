@@ -6,7 +6,7 @@ struct SplashApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
 
     var body: some Scene {
-        let state = delegate.state
+        @Bindable var state = delegate.state
         let updates = delegate.updates
         Window("Splash", id: "main") {
             MainView()
@@ -15,7 +15,12 @@ struct SplashApp: App {
         .defaultSize(width: 1120, height: 780)
         .commands { SplashCommands(state: state, updates: updates) }
 
-        MenuBarExtra {
+        Settings {
+            SettingsView()
+                .environment(state)
+        }
+
+        MenuBarExtra(isInserted: $state.showsMenuBarIcon) {
             MenuBarPanel()
                 .environment(state)
         } label: {
@@ -145,6 +150,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// the drawer's terminals run ends on SIGTERM as anywhere.
     static func catchTerminate() {
         signal(SIGTERM) { _ in }
+    }
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        applyActivationPolicy()
+        state.dockIconChanged = { [weak self] in self?.applyActivationPolicy() }
+    }
+
+    /// Shows the Dock icon and the app's own menu bar, or hides both for the menu bar's panel
+    /// alone, as `AppState.showsDockIcon` says. A change can order the app's windows out as its
+    /// activation policy changes; they come back where they were, and key, so that the Settings
+    /// window stays up to be seen and changed back.
+    private func applyActivationPolicy() {
+        let policy = Self.activationPolicy(showsDockIcon: state.showsDockIcon)
+        guard NSApp.activationPolicy() != policy else { return }
+        let key = NSApp.keyWindow
+        let windows = NSApp.windows.filter(\.isVisible)
+        NSApp.setActivationPolicy(policy)
+        for window in windows where !window.isVisible { window.orderFront(nil) }
+        if let key, key.isVisible { key.makeKey() }
+        if !windows.isEmpty { NSApp.activate() }
+    }
+
+    /// The app's activation policy: a regular app with a Dock icon and a menu bar of its own, or an
+    /// accessory app with neither.
+    nonisolated static func activationPolicy(showsDockIcon: Bool) -> NSApplication.ActivationPolicy {
+        showsDockIcon ? .regular : .accessory
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {

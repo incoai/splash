@@ -2,10 +2,11 @@ import SwiftUI
 
 /// The menu bar item's panel, in Splash's own style: what runs, with its totals while it serves,
 /// any download, then the window's two parts, the models on this Mac to run, stopping the model,
-/// its coding agents, and quitting.
+/// its coding agents, Settings and quitting.
 struct MenuBarPanel: View {
     @Environment(AppState.self) private var state
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
     @State private var models = false
     /// The height of the Model rows, all of them, which the panel shows up to its limit.
     @State private var modelRows: CGFloat = 0
@@ -93,6 +94,10 @@ struct MenuBarPanel: View {
             }
             if server.running || !state.installed.isEmpty {
                 Divider().padding(.horizontal, 8).padding(.vertical, 4)
+            }
+            PanelRow(title: "Settings…", shortcut: "⌘,") {
+                openSettings()
+                NSApp.activate()
             }
             PanelRow(title: "Quit Splash", shortcut: "⌘Q") { NSApp.terminate(nil) }
         }
