@@ -72,13 +72,16 @@ final class AppState {
         }
         set {
             let shown = defaults.object(forKey: Preference.menuBarIcon) as? Bool ?? true
-            let dock = defaults.object(forKey: Preference.dockIcon) as? Bool ?? true
-            guard newValue != shown, newValue || dock else { return }
+            guard newValue != shown else { return }
+            // macOS can remove this item outside Settings. Restore the Dock icon first so that
+            // one icon still reaches the app when the menu bar item goes away.
+            if !newValue { showsDockIcon = true }
             withMutation(keyPath: \.showsMenuBarIcon) { defaults.set(newValue, forKey: Preference.menuBarIcon) }
         }
     }
     /// Called when `showsDockIcon` changes, for the app to show or hide its Dock icon.
     @ObservationIgnored var dockIconChanged: () -> Void = {}
+
     /// The terminals and logs under the window's content, whether they show, as ⌘J has it, and
     /// the height the user dragged them to.
     let drawer: Drawer

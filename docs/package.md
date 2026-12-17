@@ -99,7 +99,8 @@ one starts and a ring for a download's progress. Splash > Settings… or the
 menu bar's panel opens Settings, where the app's icon can be hidden in the
 Dock or the menu bar, one always kept on to reach its window and Settings.
 Without a Dock icon the app runs as an accessory without a menu bar of its
-own, so the menu bar's panel opens its window and Settings. Models, locks and
+own, so the menu bar's panel opens its window and Settings. Removing the menu
+bar icon through macOS restores the Dock icon if it was hidden. Models, locks and
 downloads are the ones a packaged `splash` uses, in `~/Library/Application
 Support/Splash`, its models in the data directory `SPLASH_DATA_DIR` names where
 it names one, and the Hugging Face cache, where the user's login shell has

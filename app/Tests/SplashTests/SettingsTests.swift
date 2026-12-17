@@ -34,7 +34,7 @@ struct SettingsTests {
         defer { try? FileManager.default.removeItem(at: folder) }
         state.showsDockIcon = false
         state.showsMenuBarIcon = false
-        #expect(!state.showsDockIcon && state.showsMenuBarIcon)
+        #expect(state.showsDockIcon && !state.showsMenuBarIcon)
         state.showsDockIcon = true
         state.showsMenuBarIcon = false
         state.showsDockIcon = false
@@ -51,6 +51,37 @@ struct SettingsTests {
         #expect(launched.showsDockIcon && launched.showsMenuBarIcon)
         #expect(launched.defaults.object(forKey: Preference.dockIcon) == nil)
         #expect(launched.defaults.object(forKey: Preference.menuBarIcon) == nil)
+    }
+
+    @Test func removingTheMenuBarItemRestoresTheDockIconFirst() {
+        let (state, folder) = AppState.forTests()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        state.showsDockIcon = false
+        var restoredWithMenuBarIcon = false
+        state.dockIconChanged = {
+            restoredWithMenuBarIcon = state.showsDockIcon && state.showsMenuBarIcon
+        }
+
+        state.showsMenuBarIcon = false
+
+        #expect(restoredWithMenuBarIcon)
+        #expect(state.showsDockIcon && !state.showsMenuBarIcon)
+        let launched = AppState.forTests(in: folder)
+        #expect(launched.showsDockIcon && !launched.showsMenuBarIcon)
+    }
+
+    @Test func keepingTheMenuBarItemDoesNotRestoreTheDockIcon() {
+        let (state, folder) = AppState.forTests()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        state.showsDockIcon = false
+        var dockChanges = 0
+        state.dockIconChanged = { dockChanges += 1 }
+
+        state.showsMenuBarIcon = true
+        state.showsMenuBarIcon = true
+
+        #expect(!state.showsDockIcon && state.showsMenuBarIcon)
+        #expect(dockChanges == 0)
     }
 
     @Test func hidingTheDockIconNotifiesTheApp() {
