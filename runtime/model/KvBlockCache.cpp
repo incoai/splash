@@ -63,7 +63,7 @@ struct KvBlockCache::Impl {
     uint32_t place = 0;
     uint32_t slot = 0;
     uint32_t lanes = 0;
-    // The source copy's id, taken from the miss's key at claim time: the
+    // The source copy's full id, captured once at claim time: the
     // span sort and grouping read it per comparison instead of asking the
     // copy (a virtual call and a shared_ptr dereference each time).
     uint64_t copyId = 0;
@@ -277,7 +277,7 @@ void KvBlockCache::Impl::resolve(uint32_t layer, const Resolve &resolve, KvReadS
     }
     const uint32_t slot = slots.claim(miss.key, load, false);
     readOf[slot] = static_cast<uint32_t>(reads.size());
-    reads.push_back({miss.source, miss.place, slot, 1u << miss.lane, miss.key >> kPlaceBits});
+    reads.push_back({miss.source, miss.place, slot, 1u << miss.lane, miss.source->copy->id()});
     *miss.location = slot;
   }
   stats.misses += reads.size();
