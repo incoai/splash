@@ -80,7 +80,9 @@ Use `--model OWNER/REPO:VARIANT` to select a GGUF variant.
 
 Speech recognition: [`CohereLabs/cohere-transcribe-2.0`](https://huggingface.co/CohereLabs/cohere-transcribe-2.0)
 and its Nano sibling install as `Cohere-Transcribe-2.0` and serve OpenAI's
-`/v1/audio/transcriptions` endpoint ([audio transcription](docs/api.md#audio-transcription)):
+`/v1/audio/transcriptions` endpoint, including word timestamps, SRT/WebVTT
+subtitles, forced alignment of a supplied transcript, and third-party MLX
+quantized checkpoints ([audio transcription](docs/api.md#audio-transcription)):
 
 ```bash
 splash serve --model CohereLabs/cohere-transcribe-2.0

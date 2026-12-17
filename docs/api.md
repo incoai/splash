@@ -54,22 +54,37 @@ request is `multipart/form-data`:
 - `transcript_mode`: `verbatim` (the default, keeping fillers and
   repetitions) or `clean` (omitting them).
 - `response_format`: `json` (the default), returning `{"text": ...}`; `text`,
-  returning the transcript as `text/plain`; or `verbose_json`, returning
+  returning the transcript as `text/plain`; `verbose_json`, returning
   `{"task": "transcribe", "language": ..., "duration": seconds, "text": ...}`
-  (`language` is null when detected).
+  (`language` is null when detected); `srt`, returning SubRip subtitles
+  (`application/x-subrip`); or `vtt`, returning WebVTT subtitles (`text/vtt`).
+- `timestamp_granularities[]`: `word` adds `words` (`{"word", "start", "end"}`
+  in seconds, at 10 ms resolution) to `json` and `verbose_json` responses;
+  `segment` adds `segments` (`{"id", "start", "end", "text"}`), grouped from
+  the timed words into subtitle-sized cues; `verbose_json` responses that
+  return `words` include those `segments` too. Pass the field repeated or
+  once per value, with or without the brackets. `srt` and `vtt` are built
+  from the same cues. Word timestamps come from the model's two alignment
+  heads in the same encoder pass as the transcript, or from forced
+  alignment when `text` is given.
+- `text` (also accepted as `transcript`): an existing transcript to force
+  align instead of transcribing the audio. The encoder and alignment heads
+  run without the decoder, the supplied text is returned as `text`, and its
+  words are timed across the audio (across all chunks for recordings over
+  35 seconds). Words the audio cannot fit are left out; `alignment_error`
+  explains any failure when present. Works with `json`, `verbose_json`,
+  `srt` and `vtt`.
 - `temperature`: may be omitted or 0; decoding is greedy.
 - `prompt` is ignored (the model takes only its fixed controls).
-- `timestamp_granularities[]` is not supported: word timestamps and forced
-  alignment are not served yet, and a timestamp granularity request returns
-  400. `srt` and `vtt` response formats are likewise refused with 400.
 
 Recordings longer than 35 seconds are split at quiet points as the model's
 feature extractor does, each chunk is transcribed, and the chunk texts are
 joined into one transcript with a space, except for Chinese and Japanese
 (and automatic-language output that is mostly Chinese or Japanese), whose
-chunks are joined without one. Errors use OpenAI's error shape. When a
-model is served, `/v1/models` lists it with `input_modalities: ["audio"]`
-and `context_length` 512, the decoder's generation positions.
+chunks are joined without one; word times are shifted by each chunk's
+start. Errors use OpenAI's error shape. When a model is served, `/v1/models`
+lists it with `input_modalities: ["audio"]` and `context_length` 512, the
+decoder's generation positions.
 
 ## Request fields
 

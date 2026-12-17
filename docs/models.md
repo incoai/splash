@@ -1429,27 +1429,38 @@ launchers configure OpenCode, Hermes and Pi without attachments.
 `CohereLabs/cohere-transcribe-2.0` and `CohereLabs/cohere-transcribe-2.0-nano`
 are speech-recognition encoder-decoder models (a FastConformer encoder and a
 Transformer decoder) served on `/v1/audio/transcriptions` rather than chat
-([audio transcription](api.md#audio-transcription)). They install from their
-BF16 safetensors checkpoint as `mlx-affine` with no vision tower and no
-DFlash2 draft, in the family `Cohere-Transcribe-2.0`. Before any download,
-the engine's model check holds `config.json` to the architecture's rules
-(`encoder_config`, `decoder_config` and `alignment_head_config`, including
-that head widths, the 8x subsampler and the projection shapes are ones the
-kernels implement) and requires every tensor the engine reads by name, BF16
-type and shape; the installer checks `processor_config.json`'s log-mel
-feature extraction (128 mel bins, 16 kHz, 512-point FFT, 400-sample Hann
-window, 160-sample hop, 0.97 preemphasis, 35-second clips).
+([audio transcription](api.md#audio-transcription)). They install as
+`mlx-affine` with no vision tower and no DFlash2 draft, in the family
+`Cohere-Transcribe-2.0`: the release BF16 safetensors checkpoints, and
+third-party MLX affine quantized conversions of them (4, 6 or 8 bits in
+groups of 64, in mlx-audio's `model.encoder.*`/`model.decoder.*` layout,
+such as `mlx-community/cohere-transcribe-2.0-8bit` and `-6bit` and
+`nativ-community/cohere-transcribe-2.0-4bit`), which are dequantized to BF16
+as they load. GGUF checkpoints are not supported for this family. Before
+any download, the engine's model check holds `config.json` to the
+architecture's rules (`encoder_config`, `decoder_config`,
+`alignment_head_config` and, for MLX quantized checkpoints, `quantization`:
+mode `affine`, 4/6/8 bits, group size 64; including that head widths, the 8x
+subsampler and the projection shapes are ones the kernels implement) and
+requires every tensor the engine reads by name, type and shape; the
+installer checks `processor_config.json`'s log-mel feature extraction (128
+mel bins, 16 kHz, 512-point FFT, 400-sample Hann window, 160-sample hop, 0.97
+preemphasis, 35-second clips) and links the word alignment tokenizer in
+`alignment_tokenizer/`.
 
 The engine computes the log-mel spectrogram, runs the 48-layer (24 for Nano)
 encoder and 8-layer (4 for Nano) decoder on Metal, and decodes greedily from
 the model's fixed prompt with the requested language (`ar`, `de`, `el`, `en`,
 `es`, `fr`, `it`, `ja`, `ko`, `nl`, `pl`, `pt`, `vi`, `zh`, or automatic) and
-transcript mode (`verbatim`, the default, or `clean`). Recordings over 35
+transcript mode (`verbatim`, the default, or `clean`). The same encoder pass
+runs the word timestamp CTC head and the word boundary head; the server's
+numpy port of the release processor's alignment programs turns their logits
+into 10 ms word timestamps, subtitle cues (`srt` and `vtt`) and forced
+alignment of a supplied `text` over one or more chunks. Recordings over 35
 seconds are split at quiet points as the release's feature extractor does,
 and chunk transcripts are joined with a space, except between Chinese and
 Japanese chunks (and automatic-language chunks written mostly in Chinese or
-Japanese). The alignment heads are not served yet: word-level timestamps and
-forced alignment are not exposed.
+Japanese), with word times shifted by each chunk's start.
 
 ```sh
 splash serve --model CohereLabs/cohere-transcribe-2.0

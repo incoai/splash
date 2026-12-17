@@ -25,6 +25,10 @@ The paths an assembly links, and what reads each:
                          target that holds only a tiktoken tokenizer, its
                          family's release's tokenizer-compat/ files, a third
                          source the record names ("tokenizer")
+  alignment_tokenizer/tokenizer.json, tokenizer_config.json
+                         a Cohere Transcribe 2 target's word alignment
+                         tokenizer, which its server loads beside the logits
+                         of the engine's alignment heads
   draft/config.json, draft/<name>.safetensors
                          the DFlash2 checkpoint (ModelDescriptor.mm,
                          DraftCheckpoint.cpp), with the mask token's

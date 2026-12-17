@@ -113,4 +113,94 @@ void addAttention(metal::CommandGraph &graph, const metal::MetalBuffer &queries,
             {queryRows, heads, 1}, {128, 1, 1});
 }
 
+void addCopyBf16(metal::CommandGraph &graph, const metal::MetalBuffer &input,
+                 const metal::MetalBuffer &output, uint32_t count) {
+  graph.add("asr_copy_bf16", {input, output},
+            AsrElementwiseParams{count, 1.0F}, {gridFor(count, 256), 1, 1},
+            {256, 1, 1});
+}
+
+void addLinearBf16ToF32(metal::CommandGraph &graph, const metal::MetalBuffer &input,
+                        const metal::MetalBuffer &weight, const metal::MetalBuffer &bias,
+                        const metal::MetalBuffer &output, uint32_t rows,
+                        uint32_t inputSize, uint32_t outputSize) {
+  const AsrLinearF32Params params{rows, inputSize, outputSize};
+  graph.add("asr_linear_bf16_f32", {input, weight, bias, output}, params,
+            {(outputSize + 7) / 8, (rows + 7) / 8, 1}, {256, 1, 1});
+}
+
+void addLogSoftmax(metal::CommandGraph &graph, const metal::MetalBuffer &values,
+                   uint32_t rows, uint32_t classes) {
+  graph.add("asr_log_softmax_f32", {values}, AsrLogSoftmaxParams{classes},
+            {rows, 1, 1}, {256, 1, 1});
+}
+
+void addMelProjection(metal::CommandGraph &graph, const metal::MetalBuffer &input,
+                      const metal::MetalBuffer &weight, const metal::MetalBuffer &bias,
+                      const metal::MetalBuffer &output, uint32_t frames,
+                      uint32_t inChannels, uint32_t outChannels, uint32_t kernelSize) {
+  const AsrMelProjectionParams params{frames, inChannels, outChannels, kernelSize};
+  graph.add("asr_mel_projection", {input, weight, bias, output}, params,
+            {frames, 1, 1}, {256, 1, 1});
+}
+
+void addBoundaryProject(metal::CommandGraph &graph,
+                        const metal::MetalBuffer &encoderProjection,
+                        const metal::MetalBuffer &subframeEmbeddings,
+                        const metal::MetalBuffer &melProjection,
+                        const metal::MetalBuffer &output, uint32_t frames,
+                        uint32_t hidden, uint32_t subframes) {
+  const AsrBoundaryProjectParams params{frames, hidden, subframes};
+  graph.add("asr_boundary_project",
+            {encoderProjection, subframeEmbeddings, melProjection, output}, params,
+            {gridFor(uint64_t(frames) * hidden, 256), 1, 1}, {256, 1, 1});
+}
+
+void addGroupNormStats(metal::CommandGraph &graph, const metal::MetalBuffer &values,
+                       const metal::MetalBuffer &stats, uint32_t count,
+                       uint32_t channels, float epsilon) {
+  const AsrGroupNormParams params{count, channels, epsilon};
+  graph.add("asr_groupnorm_stats", {values, stats}, params, {1, 1, 1}, {256, 1, 1});
+}
+
+void addGroupNormApply(metal::CommandGraph &graph, const metal::MetalBuffer &input,
+                       const metal::MetalBuffer &weight, const metal::MetalBuffer &bias,
+                       const metal::MetalBuffer &stats, const metal::MetalBuffer &output,
+                       uint32_t count, uint32_t channels, float epsilon) {
+  const AsrGroupNormParams params{count, channels, epsilon};
+  graph.add("asr_groupnorm_apply", {input, weight, bias, stats, output}, params,
+            {gridFor(count, 256), 1, 1}, {256, 1, 1});
+}
+
+void addDilatedConv1d(metal::CommandGraph &graph, const metal::MetalBuffer &input,
+                      const metal::MetalBuffer &weight, const metal::MetalBuffer &bias,
+                      const metal::MetalBuffer &output, uint32_t time,
+                      uint32_t channels, uint32_t kernelSize, uint32_t dilation) {
+  const AsrDilatedConvParams params{time, channels, kernelSize, dilation};
+  graph.add("asr_dilated_conv1d", {input, weight, bias, output}, params,
+            {time, 1, 1}, {256, 1, 1});
+}
+
+void addGeluInplace(metal::CommandGraph &graph, const metal::MetalBuffer &values,
+                    uint32_t count) {
+  graph.add("asr_gelu_f32_inplace", {values}, AsrElementwiseParams{count, 1.0F},
+            {gridFor(count, 256), 1, 1}, {256, 1, 1});
+}
+
+void addPointwise(metal::CommandGraph &graph, const metal::MetalBuffer &input,
+                  const metal::MetalBuffer &weight, const metal::MetalBuffer &bias,
+                  const metal::MetalBuffer &output, uint32_t time,
+                  uint32_t inChannels, uint32_t outChannels) {
+  const AsrPointwiseParams params{time, inChannels, outChannels};
+  graph.add("asr_pointwise_f32", {input, weight, bias, output}, params,
+            {time, 1, 1}, {256, 1, 1});
+}
+
+void addAddF32Inplace(metal::CommandGraph &graph, const metal::MetalBuffer &residual,
+                      const metal::MetalBuffer &delta, uint32_t count) {
+  graph.add("asr_add_f32_inplace", {residual, delta},
+            AsrElementwiseParams{count, 1.0F}, {gridFor(count, 256), 1, 1},
+            {256, 1, 1});
+}
+
 } // namespace splash::ops::asr

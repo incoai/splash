@@ -56,6 +56,10 @@ CHAT_TEMPLATE = "chat_template.jinja"
 # its own, or the image_processor object of processor_config.json, where newer
 # Transformers releases save it.
 PROCESSOR_FILES = ("preprocessor_config.json", "processor_config.json")
+# Where Cohere Transcribe 2 keeps its word alignment tokenizer, and the files
+# of it an audio family's MLX target must supply and the assembly links.
+ALIGNMENT_TOKENIZER = "alignment_tokenizer/"
+ALIGNMENT_TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json")
 # A DFlash2 release's BF16 embedding of its mask token, beside its weights,
 # which its draft reads in place of the target's token table row
 # (DraftCheckpoint.hpp kDraftMaskEmbedding; docs/models.md, Drafts).
@@ -843,8 +847,20 @@ def mlx_target(repo, language_only, scratch):
         if "processor_config.json" not in repo.files:
             raise models.ModelError(
                 f"target repository {repo.name} is missing: processor_config.json. "
-                "Configuration, tokenizer and processor must come from the target "
-                "repository"
+                "Configuration, tokenizer, alignment tokenizer and processor must "
+                "come from the target repository"
+            )
+        missing_alignment = sorted(
+            ALIGNMENT_TOKENIZER + name
+            for name in ALIGNMENT_TOKENIZER_FILES
+            if ALIGNMENT_TOKENIZER + name not in repo.files
+        )
+        if missing_alignment:
+            raise models.ModelError(
+                f"target repository {repo.name} is missing: "
+                + ", ".join(missing_alignment)
+                + ". Configuration, tokenizer, alignment tokenizer and processor "
+                "must come from the target repository"
             )
         _validate_asr_processor(
             models.read_json(repo.file("processor_config.json")), family
@@ -872,6 +888,10 @@ def mlx_target(repo, language_only, scratch):
     files = {path: "config.json" for path in ("config.json", "tokenizer/config.json")}
     if family.audio:
         files["processor_config.json"] = "processor_config.json"
+        files |= {
+            ALIGNMENT_TOKENIZER + name: ALIGNMENT_TOKENIZER + name
+            for name in ALIGNMENT_TOKENIZER_FILES
+        }
     # A tiktoken tokenizer's chat template, where it keeps one beside it,
     # renders its chats over its release's (borrowed_tokenizer).
     names = (CHAT_TEMPLATE,) if tiktoken else TOKENIZER_FILES

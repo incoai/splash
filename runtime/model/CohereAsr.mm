@@ -135,6 +135,22 @@ bool supportedLanguage(const std::string &language) {
          std::end(kLanguages);
 }
 
+void parseQuantization(NSDictionary *quantization, const char *label,
+                       uint32_t *bits, uint32_t *group) {
+  if (std::string([requireString(quantization, @"mode", label) UTF8String]) !=
+      "affine")
+    configError(std::string(label) + ".mode must be \"affine\"");
+  const uint32_t valueBits = requireUInt(quantization, @"bits", label);
+  const uint32_t valueGroup =
+      requireUInt(quantization, @"group_size", label);
+  if (valueBits != 4 && valueBits != 6 && valueBits != 8)
+    configError(std::string(label) + ".bits must be 4, 6 or 8");
+  if (valueGroup != 64)
+    configError(std::string(label) + ".group_size must be 64");
+  *bits = valueBits;
+  *group = valueGroup;
+}
+
 // Reads and validates a config dictionary as the engine's model rules do.
 // Values whose layout the kernels do not implement are refused by name.
 CohereAsrConfig parseConfig(NSDictionary *config) {
@@ -209,6 +225,8 @@ CohereAsrConfig parseConfig(NSDictionary *config) {
                 " is unsupported");
   if (out.encoderHidden % 128 != 0 || out.encoderIntermediate % 128 != 0)
     configError("encoder hidden and intermediate sizes must be multiples of 128");
+  if (out.encoderHidden > 1280)
+    configError("encoder hidden_size must be at most 1280");
   if (out.convKernel < 3 || out.convKernel % 2 == 0 || out.convKernel > 31)
     configError("encoder conv_kernel_size must be an odd number from 3 to 31");
   if (out.subsamplingFactor != 8 || out.subsamplingChannels != 256 ||
@@ -289,6 +307,8 @@ CohereAsrConfig parseConfig(NSDictionary *config) {
     configError("alignment head reads an encoder layer the model does not have");
   if (out.alignmentKernel == 0 || out.alignmentKernel % 2 == 0)
     configError("alignment kernel_size must be odd");
+  if (out.alignmentVocabularySize == 0 || out.alignmentHidden == 0)
+    configError("alignment vocab_size and hidden_size must be positive");
   id dilations = align[@"word_boundary_dilations"];
   if (![dilations isKindOfClass:[NSArray class]] || [dilations count] == 0)
     configError("alignment word_boundary_dilations must be a non-empty array");
@@ -299,13 +319,178 @@ CohereAsrConfig parseConfig(NSDictionary *config) {
       configError("alignment word_boundary_dilations must hold positive integers");
     out.alignmentDilations.push_back(static_cast<uint32_t>([item doubleValue]));
   }
+
+  id quantization = config[@"quantization"];
+  id quantizationConfig = config[@"quantization_config"];
+  if (quantization == [NSNull null]) quantization = nil;
+  if (quantizationConfig == [NSNull null]) quantizationConfig = nil;
+  if (quantization || quantizationConfig) {
+    uint32_t bits = 0, group = 0;
+    if (quantization) {
+      if (![quantization isKindOfClass:[NSDictionary class]])
+        configError("quantization must be an object");
+      parseQuantization(quantization, "quantization", &bits, &group);
+    }
+    if (quantizationConfig) {
+      if (![quantizationConfig isKindOfClass:[NSDictionary class]])
+        configError("quantization_config must be an object");
+      uint32_t configBits = 0, configGroup = 0;
+      parseQuantization(quantizationConfig, "quantization_config", &configBits,
+                        &configGroup);
+      if (quantization && (bits != configBits || group != configGroup))
+        configError("quantization does not match quantization_config");
+      bits = configBits;
+      group = configGroup;
+    }
+    out.mlxLayout = true;
+    out.quantizationBits = bits;
+    out.quantizationGroupSize = group;
+    const uint64_t flatten =
+        uint64_t(out.subsamplingChannels) * (out.melBins / out.subsamplingFactor);
+    const uint64_t kv = uint64_t(out.decoderKvHeads) * out.decoderHeadDim;
+    for (uint64_t columns :
+         {uint64_t(out.encoderHidden), uint64_t(out.encoderIntermediate),
+          uint64_t(out.decoderHidden), uint64_t(out.decoderIntermediate), kv,
+          flatten}) {
+      if (columns % group != 0)
+        configError("quantized linear and embedding inputs must be multiples of "
+                    "quantization group_size");
+    }
+  }
   return out;
 }
 
 // ---------------------------------------------------------------------------
 // Tensor list
 
+// The MLX affine checkpoints third parties publish (mlx-audio's conversion):
+// MLX's module names, Conv weights transposed to [out, kernel..., in], linear
+// and embedding matrices as U32 packed codes with BF16 scales and biases per
+// 64 inputs, and the alignment heads in F32.
+std::vector<CohereAsrTensorSpec> mlxTensorSpecs(const CohereAsrConfig &c) {
+  std::vector<CohereAsrTensorSpec> specs;
+  auto add = [&](std::string name, const char *dtype, std::vector<uint64_t> shape) {
+    specs.push_back({std::move(name), std::move(shape), dtype});
+  };
+  const uint64_t E = c.encoderHidden, I = c.encoderIntermediate;
+  const uint64_t D = c.encoderHeadDim, C = c.subsamplingChannels, K = c.convKernel;
+  const uint64_t flatten = C * (c.melBins / c.subsamplingFactor);
+  const uint64_t Dh = c.decoderHidden, Di = c.decoderIntermediate;
+  const uint64_t Hd = c.decoderHeadDim, V = c.vocabSize;
+  const uint64_t Kv = uint64_t(c.decoderKvHeads) * Hd;
+  const uint64_t bits = c.quantizationBits, group = c.quantizationGroupSize;
+  const uint64_t H = c.alignmentHidden, Cv = c.alignmentVocabularySize;
+  const uint64_t Ka = c.alignmentKernel, Sf = c.subsamplingFactor;
+  auto quantized = [&](const std::string &module, uint64_t rows, uint64_t columns,
+                       bool bias) {
+    add(module + ".weight", "U32", {rows, columns * bits / 32});
+    add(module + ".scales", "BF16", {rows, columns / group});
+    add(module + ".biases", "BF16", {rows, columns / group});
+    if (bias) add(module + ".bias", "BF16", {rows});
+  };
+
+  for (const char *index : {"0", "2", "5"}) {
+    const std::string p =
+        std::string("model.encoder.subsampler.layers.") + index;
+    add(p + ".weight", "BF16", {C, 3, 3, 1});
+    add(p + ".bias", "BF16", {C});
+  }
+  for (const char *index : {"3", "6"}) {
+    const std::string p =
+        std::string("model.encoder.subsampler.layers.") + index;
+    add(p + ".weight", "BF16", {C, 1, 1, C});
+    add(p + ".bias", "BF16", {C});
+  }
+  quantized("model.encoder.subsampler.linear", E, flatten, true);
+  add("model.encoder.out_norm.weight", "BF16", {E});
+  for (uint32_t l = 0; l < c.encoderLayers; ++l) {
+    const std::string p =
+        "model.encoder.layers." + std::to_string(l) + ".";
+    for (const char *ff : {"feed_forward1.", "feed_forward2."}) {
+      const std::string base = p + ff;
+      quantized(base + "gate_proj", I, E, true);
+      quantized(base + "up_proj", I, E, true);
+      quantized(base + "down_proj", E, I, true);
+    }
+    const std::string attn = p + "self_attn.";
+    quantized(attn + "q_proj", E, E, false);
+    quantized(attn + "k_proj", E, E, false);
+    quantized(attn + "v_proj", E, E, false);
+    quantized(attn + "o_proj", E, E, true);
+    add(attn + "q_norm.weight", "BF16", {D});
+    add(attn + "k_norm.weight", "BF16", {D});
+    const std::string conv = p + "conv.";
+    add(conv + "pointwise_conv1.weight", "BF16", {2 * E, 1, E});
+    add(conv + "pointwise_conv1.bias", "BF16", {2 * E});
+    add(conv + "depthwise_conv.weight", "BF16", {E, K, 1});
+    add(conv + "depthwise_conv.bias", "BF16", {E});
+    add(conv + "norm.weight", "BF16", {E});
+    add(conv + "norm.bias", "BF16", {E});
+    add(conv + "norm.running_mean", "BF16", {E});
+    add(conv + "norm.running_var", "BF16", {E});
+    add(conv + "pointwise_conv2.weight", "BF16", {E, 1, E});
+    add(conv + "pointwise_conv2.bias", "BF16", {E});
+    add(p + "norm_feed_forward1.weight", "BF16", {E});
+    add(p + "norm_self_att.weight", "BF16", {E});
+    add(p + "norm_conv.weight", "BF16", {E});
+    add(p + "norm_feed_forward2.weight", "BF16", {E});
+  }
+
+  quantized("model.decoder.embed_tokens", V, Dh, false);
+  add("model.decoder.norm.weight", "BF16", {Dh});
+  quantized("model.decoder.proj", Dh, E, false);
+  for (uint32_t l = 0; l < c.decoderLayers; ++l) {
+    const std::string p =
+        "model.decoder.layers." + std::to_string(l) + ".";
+    add(p + "input_layernorm.weight", "BF16", {Dh});
+    add(p + "post_attention_layernorm.weight", "BF16", {Dh});
+    add(p + "final_layernorm.weight", "BF16", {Dh});
+    const std::string self = p + "self_attn.";
+    quantized(self + "q_proj", Dh, Dh, false);
+    quantized(self + "k_proj", Kv, Dh, false);
+    quantized(self + "v_proj", Kv, Dh, false);
+    quantized(self + "o_proj", Dh, Dh, false);
+    add(self + "q_norm.weight", "BF16", {Hd});
+    add(self + "k_norm.weight", "BF16", {Hd});
+    const std::string cross = p + "encoder_attn.";
+    quantized(cross + "q_proj", Dh, Dh, false);
+    quantized(cross + "k_proj", Dh, Dh, false);
+    quantized(cross + "v_proj", Dh, Dh, false);
+    quantized(cross + "o_proj", Dh, Dh, false);
+    add(cross + "q_norm.weight", "BF16", {Hd});
+    add(cross + "k_norm.weight", "BF16", {Hd});
+    const std::string ffn = p + "mlp.";
+    quantized(ffn + "gate_proj", Di, Dh, false);
+    quantized(ffn + "up_proj", Di, Dh, false);
+    quantized(ffn + "down_proj", Dh, Di, false);
+  }
+
+  const std::string ctc =
+      "word_timestamp_head." + std::to_string(c.alignmentWordTimestampLayer) + ".";
+  add(ctc + "weight", "F32", {Cv, 1, E});
+  add(ctc + "bias", "F32", {Cv});
+  add("word_boundary_head.encoder_projection.weight", "F32", {H, E});
+  add("word_boundary_head.encoder_projection.bias", "F32", {H});
+  add("word_boundary_head.subframe_embeddings", "F32", {Sf, H});
+  add("word_boundary_head.mel_projection.weight", "F32", {H, Ka, c.melBins});
+  add("word_boundary_head.mel_projection.bias", "F32", {H});
+  for (size_t i = 0; i < c.alignmentDilations.size(); ++i) {
+    const std::string b =
+        "word_boundary_head.blocks." + std::to_string(i) + ".";
+    add(b + "norm.weight", "F32", {H});
+    add(b + "norm.bias", "F32", {H});
+    add(b + "conv.weight", "F32", {H, Ka, H});
+    add(b + "conv.bias", "F32", {H});
+    add(b + "pointwise_conv.weight", "F32", {H, 1, H});
+    add(b + "pointwise_conv.bias", "F32", {H});
+  }
+  add("word_boundary_head.classifier.weight", "F32", {2, 1, H});
+  add("word_boundary_head.classifier.bias", "F32", {2});
+  return specs;
+}
+
 std::vector<CohereAsrTensorSpec> tensorSpecs(const CohereAsrConfig &c) {
+  if (c.mlxLayout) return mlxTensorSpecs(c);
   std::vector<CohereAsrTensorSpec> specs;
   auto add = [&](std::string name, std::vector<uint64_t> shape) {
     specs.push_back({std::move(name), std::move(shape), "BF16"});
@@ -396,6 +581,33 @@ std::vector<CohereAsrTensorSpec> tensorSpecs(const CohereAsrConfig &c) {
     add(ffn + "up_proj.weight", {Di, Dh});
     add(ffn + "down_proj.weight", {Dh, Di});
   }
+
+  // Alignment heads: the word timestamp CTC head on the given encoder layer,
+  // and the projector, word boundary blocks and classifier.
+  const uint64_t H = c.alignmentHidden, Cv = c.alignmentVocabularySize;
+  const uint64_t Ka = c.alignmentKernel, Sf = c.subsamplingFactor;
+  const std::string ctc =
+      "aux_ctc.heads." + std::to_string(c.alignmentWordTimestampLayer) +
+      ".net.1.";
+  add(ctc + "weight", {Cv, E, 1});
+  add(ctc + "bias", {Cv});
+  add("aux_ctc.boundary_head.enc_proj.weight", {H, E});
+  add("aux_ctc.boundary_head.enc_proj.bias", {H});
+  add("aux_ctc.boundary_head.sub", {Sf, H});
+  add("aux_ctc.boundary_head.mel_proj.weight", {H, c.melBins, Ka});
+  add("aux_ctc.boundary_head.mel_proj.bias", {H});
+  for (size_t i = 0; i < c.alignmentDilations.size(); ++i) {
+    const std::string b =
+        "aux_ctc.boundary_head.blocks." + std::to_string(i) + ".";
+    add(b + "norm.weight", {H});
+    add(b + "norm.bias", {H});
+    add(b + "conv.weight", {H, H, Ka});
+    add(b + "conv.bias", {H});
+    add(b + "pw.weight", {H, H, 1});
+    add(b + "pw.bias", {H});
+  }
+  add("aux_ctc.boundary_head.out.weight", {2, H, 1});
+  add("aux_ctc.boundary_head.out.bias", {2});
   return specs;
 }
 
@@ -727,6 +939,21 @@ struct DecoderLayer final {
   metal::MetalBuffer selfNorm, crossNorm, ffnNorm;
 };
 
+struct AlignmentBlockWeights final {
+  metal::MetalBuffer normWeight, normBias;
+  metal::MetalBuffer convWeight, convBias;
+  metal::MetalBuffer pwWeight, pwBias;
+};
+
+struct AlignmentWeights final {
+  metal::MetalBuffer ctcWeight, ctcBias;
+  metal::MetalBuffer encoderProjectionWeight, encoderProjectionBias;
+  metal::MetalBuffer subframeEmbeddings;
+  metal::MetalBuffer melProjectionWeight, melProjectionBias;
+  std::vector<AlignmentBlockWeights> blocks;
+  metal::MetalBuffer classifierWeight, classifierBias;
+};
+
 struct PreparedWeights final {
   metal::MetalBuffer zeroBias;
   // Encoder subsampler.
@@ -743,6 +970,7 @@ struct PreparedWeights final {
   Projection bridge;
   metal::MetalBuffer decoderFinalNorm;
   std::vector<DecoderLayer> decoderLayers;
+  AlignmentWeights alignment;
 };
 
 // Buffers and views allocated once for the largest 35-second chunk.
@@ -762,6 +990,12 @@ struct Workspace final {
   // Per-decoder-layer KV caches.
   std::vector<metal::MetalBuffer> crossKeys, crossValues;
   std::vector<metal::MetalBuffer> selfKeys, selfValues;
+  // Alignment heads.
+  metal::MetalBuffer encCtcSnapshot, encBoundarySnapshot;
+  metal::MetalBuffer ctcLogProbs;
+  metal::MetalBuffer boundaryEncoderProjection, boundaryMelProjection;
+  metal::MetalBuffer boundaryInput, boundaryNormed, boundaryConv, boundaryPointwise;
+  metal::MetalBuffer boundaryStats, boundaryLogits;
 };
 
 constexpr uint32_t kMaxEncoderRows = 512;
@@ -835,6 +1069,300 @@ struct CohereAsr::Impl final {
     return allocate(elements * 2, label);
   }
 
+  // Loads an MLX affine checkpoint into the release layout's buffers: its
+  // linear and embedding modules dequantized to BF16, its unquantized tensors
+  // converted to BF16 and transposed where MLX keeps them transposed.
+  void loadMlxWeights() {
+    const uint32_t bits = config.quantizationBits;
+    const uint32_t group = config.quantizationGroupSize;
+    const uint64_t E = config.encoderHidden, I = config.encoderIntermediate;
+    const uint64_t D = config.encoderHeadDim, C = config.subsamplingChannels;
+    const uint64_t K = config.convKernel;
+    const uint64_t flatten =
+        C * (config.melBins / config.subsamplingFactor);
+    const uint64_t Dh = config.decoderHidden, Di = config.decoderIntermediate;
+    const uint64_t Hd = config.decoderHeadDim, V = config.vocabSize;
+    const uint64_t Kv = uint64_t(config.decoderKvHeads) * Hd;
+    const uint64_t H = config.alignmentHidden, Cv = config.alignmentVocabularySize;
+    const uint64_t Ka = config.alignmentKernel, Sf = config.subsamplingFactor;
+
+    auto require = [&](const std::string &name, const char *dtype,
+                       const std::vector<uint64_t> &shape) -> const SourceTensor * {
+      const SourceTensor *tensor = checkpoint->find(name);
+      if (!tensor)
+        throw std::runtime_error(
+            "safetensors weights this build cannot load: missing source tensor: " + name);
+      if (tensor->dtype != dtype || tensor->shape != shape)
+        throw std::runtime_error(
+            "safetensors weights this build cannot load: source tensor type or shape "
+            "does not match: " + name);
+      return tensor;
+    };
+    auto store = [&](const std::string &name, const void *data, size_t bytes) {
+      metal::MetalBuffer buffer = allocate(bytes, "asr " + name, false);
+      std::memcpy(buffer.contents(), data, bytes);
+      if (!weights.emplace(name, std::move(buffer)).second)
+        throw std::logic_error("duplicate loaded weight: " + name);
+    };
+    auto readBf16 = [&](const std::string &name,
+                        const std::vector<uint64_t> &shape) {
+      const SourceTensor *tensor = require(name, "BF16", shape);
+      std::vector<uint16_t> values(size_t(tensor->bytes / 2));
+      tensor->read(0, {reinterpret_cast<uint8_t *>(values.data()),
+                       size_t(tensor->bytes)});
+      return values;
+    };
+    auto readF32 = [&](const std::string &name,
+                       const std::vector<uint64_t> &shape) {
+      const SourceTensor *tensor = require(name, "F32", shape);
+      std::vector<float> values(size_t(tensor->bytes / 4));
+      tensor->read(0, {reinterpret_cast<uint8_t *>(values.data()),
+                       size_t(tensor->bytes)});
+      return values;
+    };
+    auto readU32 = [&](const std::string &name,
+                       const std::vector<uint64_t> &shape) {
+      const SourceTensor *tensor = require(name, "U32", shape);
+      std::vector<uint32_t> values(size_t(tensor->bytes / 4));
+      tensor->read(0, {reinterpret_cast<uint8_t *>(values.data()),
+                       size_t(tensor->bytes)});
+      return values;
+    };
+    auto copyBf16 = [&](const std::string &internal, const std::string &source,
+                        const std::vector<uint64_t> &shape) {
+      std::vector<uint16_t> values = readBf16(source, shape);
+      store(internal, values.data(), values.size() * sizeof(uint16_t));
+    };
+    auto convertF32 = [&](const std::string &internal, const std::string &source,
+                          const std::vector<uint64_t> &shape) {
+      std::vector<float> values = readF32(source, shape);
+      std::vector<uint16_t> out(values.size());
+      for (size_t i = 0; i < values.size(); ++i)
+        out[i] = bfloatBits(values[i]);
+      store(internal, out.data(), out.size() * sizeof(uint16_t));
+    };
+    // MLX Conv1d/Conv2d weights are [out][kernel...][in]; the release
+    // kernels read [out][in][kernel...] for a 3-D convolutional weight whose
+    // kernel and input dimensions are both past one.
+    auto convertF32Transposed = [&](const std::string &internal,
+                                    const std::string &source, uint64_t outSize,
+                                    uint64_t kernelSize, uint64_t inSize) {
+      std::vector<float> values =
+          readF32(source, {outSize, kernelSize, inSize});
+      std::vector<uint16_t> out(values.size());
+      for (uint64_t o = 0; o < outSize; ++o)
+        for (uint64_t k = 0; k < kernelSize; ++k)
+          for (uint64_t i = 0; i < inSize; ++i)
+            out[(o * inSize + i) * kernelSize + k] =
+                bfloatBits(values[(o * kernelSize + k) * inSize + i]);
+      store(internal, out.data(), out.size() * sizeof(uint16_t));
+    };
+    auto dequantize = [&](const std::string &internal,
+                          const std::string &module, uint64_t rows,
+                          uint64_t columns) {
+      const std::vector<uint32_t> codes =
+          readU32(module + ".weight", {rows, columns * bits / 32});
+      const std::vector<uint16_t> scales =
+          readBf16(module + ".scales", {rows, columns / group});
+      const std::vector<uint16_t> biases =
+          readBf16(module + ".biases", {rows, columns / group});
+      const uint64_t groups = columns / group;
+      const uint64_t rowBytes = columns * bits / 8;
+      std::vector<uint16_t> out(rows * columns);
+      for (uint64_t row = 0; row < rows; ++row) {
+        const uint8_t *source =
+            reinterpret_cast<const uint8_t *>(codes.data()) +
+            row * (columns * bits / 32) * 4;
+        const uint16_t *rowScales = scales.data() + row * groups;
+        const uint16_t *rowBiases = biases.data() + row * groups;
+        uint16_t *destination = out.data() + row * columns;
+        if (bits == 8) {
+          for (uint64_t g = 0; g < groups; ++g) {
+            const float scale = bfloatValue(rowScales[g]);
+            const float bias = bfloatValue(rowBiases[g]);
+            const uint8_t *codesGroup = source + g * group;
+            for (uint64_t j = 0; j < group; ++j)
+              destination[g * group + j] =
+                  bfloatBits(scale * float(codesGroup[j]) + bias);
+          }
+        } else if (bits == 4) {
+          for (uint64_t g = 0; g < groups; ++g) {
+            const float scale = bfloatValue(rowScales[g]);
+            const float bias = bfloatValue(rowBiases[g]);
+            const uint8_t *codesGroup = source + g * (group / 2);
+            for (uint64_t j = 0; j < group / 2; ++j) {
+              const uint8_t packed = codesGroup[j];
+              destination[g * group + 2 * j] =
+                  bfloatBits(scale * float(packed & 0x0FU) + bias);
+              destination[g * group + 2 * j + 1] =
+                  bfloatBits(scale * float(packed >> 4) + bias);
+            }
+          }
+        } else {
+          for (uint64_t g = 0; g < groups; ++g) {
+            const float scale = bfloatValue(rowScales[g]);
+            const float bias = bfloatValue(rowBiases[g]);
+            const uint64_t groupBit = g * group * 6;
+            for (uint64_t j = 0; j < group; ++j) {
+              const uint64_t bit = groupBit + j * 6;
+              const uint64_t byte = bit >> 3;
+              const uint32_t word =
+                  uint32_t(source[byte]) |
+                  (byte + 1 < rowBytes ? uint32_t(source[byte + 1]) << 8 : 0U);
+              const uint32_t code = (word >> (bit & 7)) & 0x3FU;
+              destination[g * group + j] =
+                  bfloatBits(scale * float(code) + bias);
+            }
+          }
+        }
+      }
+      store(internal, out.data(), out.size() * sizeof(uint16_t));
+    };
+
+    // Encoder subsampler. Its convolution weights are layout-compatible as
+    // stored: 3x3 kernels have one input channel and 1x1 kernels one tap.
+    for (const char *index : {"0", "2", "5"}) {
+      const std::string internal =
+          std::string("encoder.pre_encode.conv.") + index;
+      const std::string source =
+          std::string("model.encoder.subsampler.layers.") + index;
+      copyBf16(internal + ".weight", source + ".weight", {C, 3, 3, 1});
+      copyBf16(internal + ".bias", source + ".bias", {C});
+    }
+    for (const char *index : {"3", "6"}) {
+      const std::string internal =
+          std::string("encoder.pre_encode.conv.") + index;
+      const std::string source =
+          std::string("model.encoder.subsampler.layers.") + index;
+      copyBf16(internal + ".weight", source + ".weight", {C, 1, 1, C});
+      copyBf16(internal + ".bias", source + ".bias", {C});
+    }
+    dequantize("encoder.pre_encode.out.weight",
+               "model.encoder.subsampler.linear", E, flatten);
+    copyBf16("encoder.pre_encode.out.bias",
+             "model.encoder.subsampler.linear.bias", {E});
+    copyBf16("encoder.final_norm.weight", "model.encoder.out_norm.weight",
+             {E});
+
+    for (uint32_t l = 0; l < config.encoderLayers; ++l) {
+      const std::string ip = "encoder.layers." + std::to_string(l) + ".";
+      const std::string mp =
+          "model.encoder.layers." + std::to_string(l) + ".";
+      for (const char *ff : {"feed_forward1.", "feed_forward2."}) {
+        const std::string in = ip + ff, mn = mp + ff;
+        dequantize(in + "gate_proj.weight", mn + "gate_proj", I, E);
+        copyBf16(in + "gate_proj.bias", mn + "gate_proj.bias", {I});
+        dequantize(in + "up_proj.weight", mn + "up_proj", I, E);
+        copyBf16(in + "up_proj.bias", mn + "up_proj.bias", {I});
+        dequantize(in + "down_proj.weight", mn + "down_proj", E, I);
+        copyBf16(in + "down_proj.bias", mn + "down_proj.bias", {E});
+      }
+      dequantize(ip + "self_attn.linear_q.weight", mp + "self_attn.q_proj",
+                 E, E);
+      dequantize(ip + "self_attn.linear_k.weight", mp + "self_attn.k_proj",
+                 E, E);
+      dequantize(ip + "self_attn.linear_v.weight", mp + "self_attn.v_proj",
+                 E, E);
+      dequantize(ip + "self_attn.linear_out.weight", mp + "self_attn.o_proj",
+                 E, E);
+      copyBf16(ip + "self_attn.linear_out.bias",
+               mp + "self_attn.o_proj.bias", {E});
+      copyBf16(ip + "self_attn.q_norm.weight",
+               mp + "self_attn.q_norm.weight", {D});
+      copyBf16(ip + "self_attn.k_norm.weight",
+               mp + "self_attn.k_norm.weight", {D});
+      copyBf16(ip + "conv.pointwise_conv1.weight",
+               mp + "conv.pointwise_conv1.weight", {2 * E, 1, E});
+      copyBf16(ip + "conv.pointwise_conv1.bias",
+               mp + "conv.pointwise_conv1.bias", {2 * E});
+      copyBf16(ip + "conv.depthwise_conv.weight",
+               mp + "conv.depthwise_conv.weight", {E, K, 1});
+      copyBf16(ip + "conv.depthwise_conv.bias",
+               mp + "conv.depthwise_conv.bias", {E});
+      for (const char *norm : {"weight", "bias", "running_mean", "running_var"})
+        copyBf16(ip + "conv.batch_norm." + norm,
+                 mp + "conv.norm." + norm, {E});
+      copyBf16(ip + "conv.pointwise_conv2.weight",
+               mp + "conv.pointwise_conv2.weight", {E, 1, E});
+      copyBf16(ip + "conv.pointwise_conv2.bias",
+               mp + "conv.pointwise_conv2.bias", {E});
+      for (const char *norm : {"norm_feed_forward1.weight", "norm_self_att.weight",
+                               "norm_conv.weight", "norm_feed_forward2.weight"})
+        copyBf16(ip + norm, mp + norm, {E});
+    }
+
+    dequantize("transf_decoder._decoder.embedding.token_embedding.weight",
+               "model.decoder.embed_tokens", V, Dh);
+    dequantize("transf_decoder._decoder.encoder_bridge.weight",
+               "model.decoder.proj", Dh, E);
+    copyBf16("transf_decoder._decoder.final_norm.weight",
+             "model.decoder.norm.weight", {Dh});
+    for (uint32_t l = 0; l < config.decoderLayers; ++l) {
+      const std::string ip =
+          "transf_decoder._decoder.layers." + std::to_string(l) + ".";
+      const std::string mp = "model.decoder.layers." + std::to_string(l) + ".";
+      copyBf16(ip + "self_norm.weight", mp + "input_layernorm.weight", {Dh});
+      copyBf16(ip + "cross_norm.weight", mp + "post_attention_layernorm.weight",
+               {Dh});
+      copyBf16(ip + "ffn_norm.weight", mp + "final_layernorm.weight", {Dh});
+      const std::string selfIn = ip + "self_attention.", selfM = mp + "self_attn.";
+      dequantize(selfIn + "q_proj.weight", selfM + "q_proj", Dh, Dh);
+      dequantize(selfIn + "k_proj.weight", selfM + "k_proj", Kv, Dh);
+      dequantize(selfIn + "v_proj.weight", selfM + "v_proj", Kv, Dh);
+      dequantize(selfIn + "o_proj.weight", selfM + "o_proj", Dh, Dh);
+      copyBf16(selfIn + "q_norm.weight", selfM + "q_norm.weight", {Hd});
+      copyBf16(selfIn + "k_norm.weight", selfM + "k_norm.weight", {Hd});
+      const std::string crossIn = ip + "cross_attention.",
+                        crossM = mp + "encoder_attn.";
+      dequantize(crossIn + "q_proj.weight", crossM + "q_proj", Dh, Dh);
+      dequantize(crossIn + "k_proj.weight", crossM + "k_proj", Dh, Dh);
+      dequantize(crossIn + "v_proj.weight", crossM + "v_proj", Dh, Dh);
+      dequantize(crossIn + "o_proj.weight", crossM + "o_proj", Dh, Dh);
+      copyBf16(crossIn + "q_norm.weight", crossM + "q_norm.weight", {Hd});
+      copyBf16(crossIn + "k_norm.weight", crossM + "k_norm.weight", {Hd});
+      const std::string ffnIn = ip + "ffn.", ffnM = mp + "mlp.";
+      dequantize(ffnIn + "gate_proj.weight", ffnM + "gate_proj", Di, Dh);
+      dequantize(ffnIn + "up_proj.weight", ffnM + "up_proj", Di, Dh);
+      dequantize(ffnIn + "down_proj.weight", ffnM + "down_proj", Dh, Di);
+    }
+
+    const std::string ctc =
+        "aux_ctc.heads." + std::to_string(config.alignmentWordTimestampLayer) +
+        ".net.1.";
+    const std::string ctcSource =
+        "word_timestamp_head." +
+        std::to_string(config.alignmentWordTimestampLayer) + ".";
+    convertF32(ctc + "weight", ctcSource + "weight", {Cv, 1, E});
+    convertF32(ctc + "bias", ctcSource + "bias", {Cv});
+    convertF32("aux_ctc.boundary_head.enc_proj.weight",
+               "word_boundary_head.encoder_projection.weight", {H, E});
+    convertF32("aux_ctc.boundary_head.enc_proj.bias",
+               "word_boundary_head.encoder_projection.bias", {H});
+    convertF32("aux_ctc.boundary_head.sub",
+               "word_boundary_head.subframe_embeddings", {Sf, H});
+    convertF32Transposed("aux_ctc.boundary_head.mel_proj.weight",
+                         "word_boundary_head.mel_projection.weight", H, Ka,
+                         config.melBins);
+    convertF32("aux_ctc.boundary_head.mel_proj.bias",
+               "word_boundary_head.mel_projection.bias", {H});
+    for (size_t i = 0; i < config.alignmentDilations.size(); ++i) {
+      const std::string ib =
+          "aux_ctc.boundary_head.blocks." + std::to_string(i) + ".";
+      const std::string mb =
+          "word_boundary_head.blocks." + std::to_string(i) + ".";
+      convertF32(ib + "norm.weight", mb + "norm.weight", {H});
+      convertF32(ib + "norm.bias", mb + "norm.bias", {H});
+      convertF32Transposed(ib + "conv.weight", mb + "conv.weight", H, Ka, H);
+      convertF32(ib + "conv.bias", mb + "conv.bias", {H});
+      convertF32(ib + "pw.weight", mb + "pointwise_conv.weight", {H, 1, H});
+      convertF32(ib + "pw.bias", mb + "pointwise_conv.bias", {H});
+    }
+    convertF32("aux_ctc.boundary_head.out.weight",
+               "word_boundary_head.classifier.weight", {2, 1, H});
+    convertF32("aux_ctc.boundary_head.out.bias",
+               "word_boundary_head.classifier.bias", {2});
+  }
+
   void loadWeights(const std::filesystem::path &modelRoot) {
     checkpoint = std::make_unique<SafetensorsCheckpoint>(modelRoot / "target");
     const std::vector<CohereAsrTensorSpec> specs = tensorSpecs(config);
@@ -851,12 +1379,15 @@ struct CohereAsr::Impl final {
         throw std::runtime_error("safetensors weights this build cannot load: "
                                  "source tensor type or shape does not match: " +
                                  spec.name);
-      metal::MetalBuffer buffer =
-          allocate(tensor->bytes, "asr " + spec.name, false);
-      tensor->read(0, {static_cast<uint8_t *>(buffer.contents()),
-                       size_t(tensor->bytes)});
-      weights.emplace(spec.name, std::move(buffer));
+      if (!config.mlxLayout) {
+        metal::MetalBuffer buffer =
+            allocate(tensor->bytes, "asr " + spec.name, false);
+        tensor->read(0, {static_cast<uint8_t *>(buffer.contents()),
+                         size_t(tensor->bytes)});
+        weights.emplace(spec.name, std::move(buffer));
+      }
     }
+    if (config.mlxLayout) loadMlxWeights();
     checkpoint.reset();
 
     auto weight = [&](const std::string &name) -> metal::MetalBuffer {
@@ -940,6 +1471,34 @@ struct CohereAsr::Impl final {
       layer.ffnUp = projection(p + "ffn.up_proj", false);
       layer.ffnDown = projection(p + "ffn.down_proj", false);
     }
+    const std::string ctc =
+        "aux_ctc.heads." + std::to_string(config.alignmentWordTimestampLayer) +
+        ".net.1.";
+    prepared.alignment.ctcWeight = weight(ctc + "weight");
+    prepared.alignment.ctcBias = weight(ctc + "bias");
+    prepared.alignment.encoderProjectionWeight =
+        weight("aux_ctc.boundary_head.enc_proj.weight");
+    prepared.alignment.encoderProjectionBias =
+        weight("aux_ctc.boundary_head.enc_proj.bias");
+    prepared.alignment.subframeEmbeddings = weight("aux_ctc.boundary_head.sub");
+    prepared.alignment.melProjectionWeight =
+        weight("aux_ctc.boundary_head.mel_proj.weight");
+    prepared.alignment.melProjectionBias =
+        weight("aux_ctc.boundary_head.mel_proj.bias");
+    prepared.alignment.blocks.resize(config.alignmentDilations.size());
+    for (size_t i = 0; i < config.alignmentDilations.size(); ++i) {
+      const std::string b =
+          "aux_ctc.boundary_head.blocks." + std::to_string(i) + ".";
+      AlignmentBlockWeights &block = prepared.alignment.blocks[i];
+      block.normWeight = weight(b + "norm.weight");
+      block.normBias = weight(b + "norm.bias");
+      block.convWeight = weight(b + "conv.weight");
+      block.convBias = weight(b + "conv.bias");
+      block.pwWeight = weight(b + "pw.weight");
+      block.pwBias = weight(b + "pw.bias");
+    }
+    prepared.alignment.classifierWeight = weight("aux_ctc.boundary_head.out.weight");
+    prepared.alignment.classifierBias = weight("aux_ctc.boundary_head.out.bias");
     weights.clear();
   }
 
@@ -1022,6 +1581,75 @@ struct CohereAsr::Impl final {
       w.selfValues[l] =
           allocateElements(uint64_t(kDecoderMaxTokens) * Kv, "asr self values");
     }
+    auto allocateFloats = [&](uint64_t elements, std::string_view label) {
+      return allocate(elements * sizeof(float), label);
+    };
+    const uint64_t alignHidden = config.alignmentHidden;
+    const uint64_t alignClasses = config.alignmentVocabularySize;
+    const uint64_t maxFrames = kMaxFrames;
+    w.encCtcSnapshot =
+        allocateElements(uint64_t(kMaxEncoderRows) * E, "asr ctc hidden");
+    w.encBoundarySnapshot =
+        allocateElements(uint64_t(kMaxEncoderRows) * E, "asr boundary hidden");
+    w.ctcLogProbs =
+        allocateFloats(uint64_t(kMaxEncoderRows) * alignClasses, "asr ctc log probs");
+    w.boundaryEncoderProjection =
+        allocateFloats(uint64_t(kMaxEncoderRows) * alignHidden, "asr boundary encoder");
+    w.boundaryMelProjection =
+        allocateFloats(maxFrames * alignHidden, "asr boundary mel");
+    w.boundaryInput = allocateFloats(maxFrames * alignHidden, "asr boundary input");
+    w.boundaryNormed =
+        allocateFloats(maxFrames * alignHidden, "asr boundary normed");
+    w.boundaryConv = allocateFloats(maxFrames * alignHidden, "asr boundary conv");
+    w.boundaryPointwise =
+        allocateFloats(maxFrames * alignHidden, "asr boundary pointwise");
+    w.boundaryStats = allocateFloats(2, "asr boundary stats");
+    w.boundaryLogits = allocateFloats(maxFrames * 2, "asr boundary logits");
+  }
+
+  // Alignment heads: CTC head on the saved word-timestamp layer, and the
+  // word boundary head's projector, dilated convolution blocks and classifier.
+  void addAlignmentHeads(metal::CommandGraph &graph, uint32_t rows, uint32_t frames) {
+    const uint32_t E = config.encoderHidden, H = config.alignmentHidden;
+    const uint32_t classes = config.alignmentVocabularySize;
+    const size_t count = size_t(frames) * H;
+    AlignmentWeights &alignment = prepared.alignment;
+    ops::asr::addLinearBf16ToF32(graph, workspace.encCtcSnapshot,
+                                 alignment.ctcWeight, alignment.ctcBias,
+                                 workspace.ctcLogProbs, rows, E, classes);
+    ops::asr::addLogSoftmax(graph, workspace.ctcLogProbs, rows, classes);
+    ops::asr::addLinearBf16ToF32(graph, workspace.encBoundarySnapshot,
+                                 alignment.encoderProjectionWeight,
+                                 alignment.encoderProjectionBias,
+                                 workspace.boundaryEncoderProjection, rows, E, H);
+    ops::asr::addMelProjection(graph, workspace.mel, alignment.melProjectionWeight,
+                               alignment.melProjectionBias,
+                               workspace.boundaryMelProjection, frames, config.melBins,
+                               H, config.alignmentKernel);
+    ops::asr::addBoundaryProject(graph, workspace.boundaryEncoderProjection,
+                                 alignment.subframeEmbeddings,
+                                 workspace.boundaryMelProjection,
+                                 workspace.boundaryInput, frames, H,
+                                 config.subsamplingFactor);
+    for (size_t i = 0; i < alignment.blocks.size(); ++i) {
+      const AlignmentBlockWeights &block = alignment.blocks[i];
+      ops::asr::addGroupNormStats(graph, workspace.boundaryInput,
+                                  workspace.boundaryStats, count, H, 1e-5F);
+      ops::asr::addGroupNormApply(graph, workspace.boundaryInput, block.normWeight,
+                                  block.normBias, workspace.boundaryStats,
+                                  workspace.boundaryNormed, count, H, 1e-5F);
+      ops::asr::addDilatedConv1d(graph, workspace.boundaryNormed, block.convWeight,
+                                 block.convBias, workspace.boundaryConv, frames, H,
+                                 config.alignmentKernel, config.alignmentDilations[i]);
+      ops::asr::addGeluInplace(graph, workspace.boundaryConv, count);
+      ops::asr::addPointwise(graph, workspace.boundaryConv, block.pwWeight,
+                             block.pwBias, workspace.boundaryPointwise, frames, H, H);
+      ops::asr::addAddF32Inplace(graph, workspace.boundaryInput,
+                                 workspace.boundaryPointwise, count);
+    }
+    ops::asr::addPointwise(graph, workspace.boundaryInput,
+                           alignment.classifierWeight, alignment.classifierBias,
+                           workspace.boundaryLogits, frames, H, 2);
   }
 
   // ------------------------------------------------------------------
@@ -1253,6 +1881,8 @@ struct CohereAsr::Impl final {
                                const Options &options) {
     if (options.maxNewTokens > kDecoderMaxTokens)
       throw std::invalid_argument("max new tokens exceeds the decoder's 512-position generation limit");
+    if (!options.decode && !options.alignment)
+      throw std::invalid_argument("decoding can be disabled only when alignment is requested");
     const std::vector<uint32_t> prompt = promptTokens(options);
     const uint32_t promptLength = static_cast<uint32_t>(prompt.size());
     if (promptLength > kDecoderBufferRows || promptLength >= kDecoderMaxTokens)
@@ -1272,11 +1902,18 @@ struct CohereAsr::Impl final {
     const uint32_t rows = h2;
 
     ops::DenseLinear dense(backend.capabilities());
-    // Encoder: subsampler, projection, conformer blocks, final norm and the
-    // decoder bridge.
+    // Encoder: subsampler, projection, conformer blocks, alignment heads when
+    // requested, then for decoding the final norm, bridge and cross-attention
+    // keys and values.
     {
-      metal::CommandGraph graph(size_t(64) + size_t(config.encoderLayers) * 24 +
-                                size_t(config.decoderLayers) * 3 + 16);
+      const uint32_t ctcLayer = config.alignmentWordTimestampLayer;
+      const uint32_t boundaryLayer = config.alignmentWordBoundaryLayer;
+      const uint32_t encoderLayers =
+          options.decode ? config.encoderLayers
+                         : std::min(config.encoderLayers,
+                                    std::max(ctcLayer, boundaryLayer) + 1);
+      metal::CommandGraph graph(size_t(64) + size_t(encoderLayers) * 24 +
+                                size_t(config.decoderLayers) * 3 + 64);
       const uint32_t C = config.subsamplingChannels;
       ops::asr::addConv2d(graph, workspace.mel, prepared.conv0Weight, prepared.conv0Bias,
                 workspace.subA, frames, config.melBins, h0, w0, 1, C, 3, 3, 2, 1,
@@ -1293,15 +1930,44 @@ struct CohereAsr::Impl final {
       ops::asr::addCollate(graph, workspace.subA, workspace.features, h2, w2, C);
       addDense(graph, dense, prepared.preOut, config.encoderHidden, flatten,
                workspace.features, workspace.encX, rows);
-      for (uint32_t l = 0; l < config.encoderLayers; ++l)
+      for (uint32_t l = 0; l < encoderLayers; ++l) {
         addEncoderLayer(graph, dense, prepared.encoderLayers[l], rows);
-      ops::asr::addRmsNorm(graph, workspace.encX, prepared.finalNorm, workspace.encFinal, rows,
-             config.encoderHidden, config.encoderRmsNormEps);
-      addDense(graph, dense, prepared.bridge, config.decoderHidden,
-               config.encoderHidden, workspace.encFinal, workspace.projected, rows);
-      addCrossKeyValues(graph, dense, rows);
+        if (options.alignment && l == ctcLayer)
+          ops::asr::addCopyBf16(graph, workspace.encX, workspace.encCtcSnapshot,
+                                rows * config.encoderHidden);
+        if (options.alignment && l == boundaryLayer)
+          ops::asr::addCopyBf16(graph, workspace.encX,
+                                workspace.encBoundarySnapshot,
+                                rows * config.encoderHidden);
+      }
+      if (options.alignment) addAlignmentHeads(graph, rows, frames);
+      if (options.decode) {
+        ops::asr::addRmsNorm(graph, workspace.encX, prepared.finalNorm,
+                             workspace.encFinal, rows, config.encoderHidden,
+                             config.encoderRmsNormEps);
+        addDense(graph, dense, prepared.bridge, config.decoderHidden,
+                 config.encoderHidden, workspace.encFinal, workspace.projected,
+                 rows);
+        addCrossKeyValues(graph, dense, rows);
+      }
       run(graph);
     }
+
+    CohereAsr::Result result;
+    if (options.alignment) {
+      auto &alignment = result.alignment.emplace();
+      alignment.frames = rows;
+      alignment.classes = config.alignmentVocabularySize;
+      alignment.boundaryFrames = frames;
+      alignment.logProbs.resize(size_t(rows) * alignment.classes);
+      std::memcpy(alignment.logProbs.data(), workspace.ctcLogProbs.contents(),
+                  alignment.logProbs.size() * sizeof(float));
+      alignment.boundaryLogits.resize(size_t(frames) * 2);
+      std::memcpy(alignment.boundaryLogits.data(),
+                  workspace.boundaryLogits.contents(),
+                  alignment.boundaryLogits.size() * sizeof(float));
+    }
+    if (!options.decode) return result;
 
     // Decoder prefill over the prompt tokens.
     for (uint32_t i = 0; i < promptLength; ++i)
@@ -1315,7 +1981,6 @@ struct CohereAsr::Impl final {
       run(graph);
     }
     uint32_t next = argmaxLastRow(promptLength);
-    CohereAsr::Result result;
     std::vector<uint32_t> generated;
     generated.reserve(128);
     while (next != config.eosTokenId && generated.size() < maxNew) {

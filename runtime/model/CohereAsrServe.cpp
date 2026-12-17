@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -133,6 +134,19 @@ std::string jsonStringField(std::string_view json, std::string_view key) {
   return value;
 }
 
+bool jsonBoolField(std::string_view json, std::string_view key, bool fallback) {
+  const std::string needle = "\"" + std::string(key) + "\"";
+  size_t at = json.find(needle);
+  if (at == std::string_view::npos) return fallback;
+  at = json.find(':', at + needle.size());
+  if (at == std::string_view::npos)
+    throw std::invalid_argument("invalid request field: " + std::string(key));
+  while (++at < json.size() && (json[at] == ' ' || json[at] == '\n' || json[at] == '\t')) {}
+  if (json.substr(at, 4) == "true") return true;
+  if (json.substr(at, 5) == "false") return false;
+  throw std::invalid_argument("invalid request field: " + std::string(key));
+}
+
 uint32_t jsonUIntField(std::string_view json, std::string_view key, uint32_t fallback) {
   const std::string needle = "\"" + std::string(key) + "\"";
   size_t at = json.find(needle);
@@ -191,6 +205,8 @@ int serveAsrNative(int argc, char **argv, const std::filesystem::path &metallibP
       const std::string mode = jsonStringField(json, "transcript_mode");
       if (!mode.empty()) options.transcriptMode = mode;
       options.maxNewTokens = jsonUIntField(json, "max_new_tokens", 0);
+      options.alignment = jsonBoolField(json, "alignment", false);
+      options.decode = jsonBoolField(json, "decode", true);
       const model::CohereAsr::Result result = transcriber.transcribe(samples, options);
       std::string payload = "{\"text\":\"";
       payload += jsonEscaped(result.text);
@@ -199,8 +215,41 @@ int serveAsrNative(int argc, char **argv, const std::filesystem::path &metallibP
         if (i) payload.push_back(',');
         payload += std::to_string(result.tokens[i]);
       }
-      payload += "]}";
+      if (result.alignment) {
+        const auto &alignment = *result.alignment;
+        payload += "],\"alignment\":{\"frames\":";
+        payload += std::to_string(alignment.frames);
+        payload += ",\"classes\":";
+        payload += std::to_string(alignment.classes);
+        payload += ",\"boundary_frames\":";
+        payload += std::to_string(alignment.boundaryFrames);
+        payload += "}}";
+      } else {
+        payload += "]}";
+      }
       writeFrame(STDOUT_FILENO, payload);
+      if (result.alignment) {
+        const auto &alignment = *result.alignment;
+        const uint64_t logProbsBytes =
+            uint64_t(alignment.logProbs.size()) * sizeof(float);
+        const uint64_t boundaryBytes =
+            uint64_t(alignment.boundaryLogits.size()) * sizeof(float);
+        if (logProbsBytes + boundaryBytes >
+            std::numeric_limits<uint32_t>::max())
+          throw std::runtime_error("alignment logits exceed the frame size limit");
+        const uint32_t length =
+            static_cast<uint32_t>(logProbsBytes + boundaryBytes);
+        uint8_t header[4];
+        for (int i = 0; i < 4; ++i)
+          header[i] = uint8_t((length >> (8 * i)) & 0xFF);
+        writeExact(STDOUT_FILENO, header, 4);
+        writeExact(STDOUT_FILENO,
+                   reinterpret_cast<const uint8_t *>(alignment.logProbs.data()),
+                   size_t(logProbsBytes));
+        writeExact(STDOUT_FILENO,
+                   reinterpret_cast<const uint8_t *>(alignment.boundaryLogits.data()),
+                   size_t(boundaryBytes));
+      }
     } catch (const std::exception &error) {
       writeFrame(STDOUT_FILENO, "{\"error\":\"" + jsonEscaped(error.what()) + "\"}");
     }

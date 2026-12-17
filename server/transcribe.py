@@ -32,6 +32,7 @@ import numpy as np
 
 from install.models import ModelError
 
+from . import alignment as word_alignment
 from . import diagnostics, serve_record, unix_socket
 from .errors import APIError
 from .http_security import (
@@ -65,7 +66,7 @@ MAX_AUDIO_CLIP_SECONDS = 35
 OVERLAP_CHUNK_SECONDS = 5
 MIN_ENERGY_WINDOW_SAMPLES = 1600
 MAX_CHUNK_SAMPLES = MAX_AUDIO_CLIP_SECONDS * SAMPLING_RATE
-MAX_RESPONSE_FORMATS = {"json", "text", "verbose_json"}
+MAX_RESPONSE_FORMATS = {"json", "text", "verbose_json", "srt", "vtt"}
 ENGINE_TIMEOUT_SECONDS = 600.0
 
 
@@ -75,6 +76,7 @@ class EngineClient:
     def __init__(self, binary, model_root):
         self._lock = threading.Lock()
         self._closed = False
+        self.model_root = Path(model_root)
         try:
             self._process = subprocess.Popen(
                 [str(binary), "asr-native", str(model_root)],
@@ -136,7 +138,21 @@ class EngineClient:
             raise RuntimeError("transcription engine sent an oversized response")
         return self._read_exact(length, deadline).decode("utf-8")
 
-    def transcribe(self, samples, language, transcript_mode, max_new_tokens=0):
+    def transcribe(
+        self,
+        samples,
+        language,
+        transcript_mode,
+        max_new_tokens=0,
+        *,
+        alignment=False,
+        decode=True,
+    ):
+        """Transcribes one chunk. Returns its text, or with `alignment=True`
+        a dict with text, tokens and the alignment heads' logits: `log_probs`
+        [encoder frames][classes] and `boundary_logits` [spectrogram frames][2].
+        `decode=False` runs the encoder and alignment heads only (forced
+        alignment)."""
         with self._lock:
             if self._closed or self._process.poll() is not None:
                 raise APIError(
@@ -149,6 +165,10 @@ class EngineClient:
                 options["language"] = language
             if max_new_tokens:
                 options["max_new_tokens"] = int(max_new_tokens)
+            if alignment:
+                options["alignment"] = True
+            if not decode:
+                options["decode"] = False
             encoded = json.dumps(options, separators=(",", ":")).encode("utf-8")
             audio = np.ascontiguousarray(samples, dtype="<f4").tobytes()
             header = struct.pack("<II", len(encoded), len(samples))
@@ -156,6 +176,40 @@ class EngineClient:
             try:
                 self._write_all(header + encoded + audio, deadline)
                 response = json.loads(self._read_frame(deadline))
+                alignment_logits = None
+                if alignment and "error" not in response and "alignment" in response:
+                    meta = response["alignment"]
+                    frames = int(meta["frames"])
+                    classes = int(meta["classes"])
+                    boundary_frames = int(meta["boundary_frames"])
+                    if (
+                        frames <= 0
+                        or boundary_frames <= 0
+                        or classes <= 0
+                        or frames > 4096
+                        or boundary_frames > 30000
+                        or classes > 65536
+                    ):
+                        raise RuntimeError("engine sent invalid alignment shapes")
+                    expected = frames * classes * 4 + boundary_frames * 2 * 4
+                    length = struct.unpack("<I", self._read_exact(4, deadline))[0]
+                    if length != expected:
+                        raise RuntimeError(
+                            "engine sent an unexpected alignment frame size"
+                        )
+                    raw = self._read_exact(length, deadline)
+                    values = np.frombuffer(raw, dtype="<f4")
+                    alignment_logits = {
+                        "frames": frames,
+                        "classes": classes,
+                        "boundary_frames": boundary_frames,
+                        "log_probs": np.array(
+                            values[: frames * classes], dtype=np.float32
+                        ).reshape(frames, classes),
+                        "boundary_logits": np.array(
+                            values[frames * classes :], dtype=np.float32
+                        ).reshape(boundary_frames, 2),
+                    }
             except TimeoutError:
                 self.close(kill=True)
                 raise APIError(
@@ -170,7 +224,13 @@ class EngineClient:
                 ) from None
             if "error" in response:
                 raise APIError(400, str(response["error"]), "invalid_request_error")
-            return response.get("text", "")
+            if not alignment:
+                return response.get("text", "")
+            return {
+                "text": response.get("text", ""),
+                "tokens": response.get("tokens", []),
+                "alignment": alignment_logits,
+            }
 
     def _write_all(self, payload, deadline):
         fd = self._process.stdin.fileno()
@@ -673,9 +733,30 @@ class TranscribeHandler(BaseHTTPRequestHandler):
 
     def _field(self, fields, *names, default=None):
         for name in names:
-            if name in fields and fields[name]:
+            if fields.get(name):
                 return fields[name][-1]
         return default
+
+    def _timestamp_granularities(self, fields):
+        entries = fields.get("timestamp_granularities[]", []) + fields.get(
+            "timestamp_granularities", []
+        )
+        granularities = []
+        for entry in entries:
+            for value in entry.split(","):
+                value = value.strip()
+                if not value:
+                    continue
+                if value not in {"word", "segment"}:
+                    raise APIError(
+                        400,
+                        f"unsupported timestamp granularity {value!r}; expected "
+                        "word or segment",
+                        "invalid_request_error",
+                    )
+                if value not in granularities:
+                    granularities.append(value)
+        return granularities
 
     def _handle_transcription(self, fields, files):
         model = self._field(fields, "model")
@@ -711,7 +792,15 @@ class TranscribeHandler(BaseHTTPRequestHandler):
             raise APIError(
                 400,
                 f"unsupported response_format {response_format!r}; expected json, "
-                "text or verbose_json",
+                "text, verbose_json, srt or vtt",
+                "invalid_request_error",
+            )
+        granularities = self._timestamp_granularities(fields)
+        forced_text = self._field(fields, "text", "transcript")
+        if forced_text is not None and not forced_text.strip():
+            raise APIError(
+                400,
+                "field 'text' must not be empty",
                 "invalid_request_error",
             )
         temperature = self._field(fields, "temperature")
@@ -726,15 +815,6 @@ class TranscribeHandler(BaseHTTPRequestHandler):
                     "only greedy decoding is supported (temperature must be 0)",
                     "invalid_request_error",
                 )
-        temp_granularities = fields.get("timestamp_granularities[]", []) + fields.get(
-            "timestamp_granularities", []
-        )
-        if temp_granularities:
-            raise APIError(
-                400,
-                "word timestamps are not supported yet",
-                "invalid_request_error",
-            )
         samples = decode_audio(data, filename)
         if len(samples) < 160:
             raise APIError(
@@ -742,26 +822,102 @@ class TranscribeHandler(BaseHTTPRequestHandler):
             )
         duration = len(samples) / float(SAMPLING_RATE)
         chunks = split_audio_chunks(samples)
-        texts = [
-            self.server.backend.transcribe(chunk, language, mode) for chunk in chunks
-        ]
-        text = join_chunk_transcripts(texts, language)
+        alignment_needed = bool(
+            forced_text is not None
+            or granularities
+            or response_format in {"srt", "vtt"}
+        )
+        words = []
+        alignment_error = None
+        if alignment_needed:
+            aligner = self.server.aligner
+            if aligner is None:
+                raise APIError(
+                    503,
+                    "word alignment is unavailable: the model was installed without "
+                    "its alignment tokenizer",
+                    "runtime_unavailable",
+                )
+            if forced_text is not None:
+                text = forced_text.strip()
+                results = [
+                    self.server.backend.transcribe(
+                        chunk,
+                        language,
+                        mode,
+                        alignment=True,
+                        decode=False,
+                    )
+                    for chunk in chunks
+                ]
+                rows = [result["alignment"] for result in results]
+                words, _, alignment_error = aligner.align_text(text, rows, language)
+            else:
+                results = [
+                    self.server.backend.transcribe(
+                        chunk, language, mode, alignment=True
+                    )
+                    for chunk in chunks
+                ]
+                texts = [result["text"] for result in results]
+                text = join_chunk_transcripts(texts, language)
+                rows = [result["alignment"] for result in results]
+                words, _, alignment_error = aligner.align_chunks(texts, rows, language)
+        else:
+            texts = [
+                self.server.backend.transcribe(chunk, language, mode)
+                for chunk in chunks
+            ]
+            text = join_chunk_transcripts(texts, language)
         diagnostics.print_status(
             "Transcribed · "
             f"{duration:.1f}s audio · {len(text)} chars · {self.server.model_name}"
         )
         if response_format == "text":
             self._send(200, text, "text/plain; charset=utf-8")
-        elif response_format == "verbose_json":
+            return
+        if response_format in {"srt", "vtt"}:
+            segments = word_alignment.words_to_segments(words, language)
+            if response_format == "srt":
+                body = word_alignment.format_srt(segments)
+                content_type = "application/x-subrip; charset=utf-8"
+            else:
+                body = word_alignment.format_vtt(segments)
+                content_type = "text/vtt; charset=utf-8"
+            self._send(200, body, content_type)
+            return
+        word_entries = [
+            {"word": word, "start": start, "end": end} for word, start, end in words
+        ]
+        include_words = forced_text is not None or "word" in granularities
+        include_segments = (
+            "segment" in granularities
+            or response_format == "verbose_json"
+            and (include_words or granularities)
+        )
+        if response_format == "verbose_json":
             payload = {
                 "task": "transcribe",
                 "language": language,
                 "duration": round(duration, 3),
                 "text": text,
             }
+            if include_words:
+                payload["words"] = word_entries
+            if include_segments:
+                payload["segments"] = word_alignment.words_to_segments(words, language)
+            if alignment_error is not None:
+                payload["alignment_error"] = alignment_error
             self._send_json(200, payload)
         else:
-            self._send_json(200, {"text": text})
+            payload = {"text": text}
+            if include_words:
+                payload["words"] = word_entries
+            if include_segments:
+                payload["segments"] = word_alignment.words_to_segments(words, language)
+            if alignment_error is not None:
+                payload["alignment_error"] = alignment_error
+            self._send_json(200, payload)
 
 
 class TranscribeServer(HTTPServer):
@@ -778,6 +934,7 @@ class TranscribeServer(HTTPServer):
         family,
         allowed_hosts,
         allowed_origins,
+        aligner=None,
     ):
         path = unix_socket.path(address[0])
         if path is not None:
@@ -795,6 +952,7 @@ class TranscribeServer(HTTPServer):
         self.refused_origins = RefusedOriginLog()
         self.backend = backend
         self.family = family
+        self.aligner = aligner
         self.started_at = time.time()
         self.model = args.model
         super().__init__(address, TranscribeHandler, bind_and_activate=False)
@@ -848,6 +1006,10 @@ def _allowed_hosts(args):
 def serve(args, model_root, family):
     """Serve transcription for an installed Cohere Transcribe 2 root; runs
     until interrupted. `model_root` is held by the caller."""
+    try:
+        aligner = word_alignment.WordAligner(model_root)
+    except RuntimeError as error:
+        raise ModelError(str(error)) from None
     backend = EngineClient(args.binary, model_root)
     httpd = None
     try:
@@ -860,6 +1022,7 @@ def serve(args, model_root, family):
             family=family,
             allowed_hosts=_allowed_hosts(args),
             allowed_origins=frozenset(args.allowed_origin or ()),
+            aligner=aligner,
         )
         port = httpd.server_port
         address = f"http://{args.host}:{port}"

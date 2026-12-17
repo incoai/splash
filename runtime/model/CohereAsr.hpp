@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -51,18 +52,25 @@ struct CohereAsrConfig final {
   uint32_t decoderStartTokenId = 0;
   float decoderRmsNormEps = 0.0F;
   double decoderRopeTheta = 0.0;
-  // Alignment heads (checked for shape, not loaded until word times are
-  // served).
+  // Alignment heads.
   uint32_t alignmentWordTimestampLayer = 0;
   uint32_t alignmentWordBoundaryLayer = 0;
   uint32_t alignmentVocabularySize = 0;
   uint32_t alignmentHidden = 0;
   uint32_t alignmentKernel = 0;
   std::vector<uint32_t> alignmentDilations;
+  // Third-party MLX affine checkpoints hold the model under MLX's module
+  // names with linear and embedding weights quantized in groups of
+  // `quantizationGroupSize` to `quantizationBits` bits; zero bits selects
+  // the release BF16 checkpoint layout.
+  bool mlxLayout = false;
+  uint32_t quantizationBits = 0;
+  uint32_t quantizationGroupSize = 0;
 };
 
-// One tensor the runtime reads from the checkpoint, its shape in checkpoint
-// order and its stored type (BF16).
+// One source tensor the runtime reads from the checkpoint, its shape in
+// checkpoint order and its stored type (BF16, F32 or U32 for MLX affine
+// quantization codes).
 struct CohereAsrTensorSpec final {
   std::string name;
   std::vector<uint64_t> shape;
@@ -88,11 +96,30 @@ public:
     // Zero uses the model's generation limit (512 positions including the
     // prompt).
     uint32_t maxNewTokens = 0;
+    // Whether to run the alignment heads (word timestamp head and word
+    // boundary head) and return their logits.
+    bool alignment = false;
+    // False runs the encoder (through the deeper alignment layer when
+    // alignment is requested) and alignment heads alone, for forced
+    // alignment of a given transcript.
+    bool decode = true;
+  };
+
+  // Logits of the word timestamp head (log-softmax over 14965 classes per
+  // encoder frame) and the word boundary head (raw logits per spectrogram
+  // frame), float32 in row-major order.
+  struct Alignment final {
+    uint32_t frames = 0;
+    uint32_t classes = 0;
+    uint32_t boundaryFrames = 0;
+    std::vector<float> logProbs;
+    std::vector<float> boundaryLogits;
   };
 
   struct Result final {
     std::string text;
     std::vector<uint32_t> tokens;
+    std::optional<Alignment> alignment;
   };
 
   // Loads config.json, target/*.safetensors and tokenizer/tokenizer.json

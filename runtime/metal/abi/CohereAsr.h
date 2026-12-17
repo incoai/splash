@@ -114,3 +114,63 @@ struct AsrAttentionParams {
 
 static_assert(sizeof(AsrAttentionParams) == 56,
               "ASR attention parameters are 56 bytes on both sides");
+
+// A BF16-input projection with BF16 weights and bias, writing FP32 rows:
+// output[r][n] = bias[n] + sum_k input[r][k] * weight[n][k], for the CTC and
+// encoder-projection heads of the alignment modules.
+struct AsrLinearF32Params {
+  uint32_t rows, inputSize, outputSize;
+};
+
+static_assert(sizeof(AsrLinearF32Params) == 12,
+              "ASR linear parameters are 12 bytes on both sides");
+
+struct AsrLogSoftmaxParams {
+  uint32_t classes;
+};
+
+static_assert(sizeof(AsrLogSoftmaxParams) == 4,
+              "ASR log-softmax parameters are 4 bytes");
+
+// The alignment head's mel projection: a 1-D convolution of the BF16 log-mel
+// frames (inChannels = 128) to BF16 weights into a float result.
+struct AsrMelProjectionParams {
+  uint32_t frames, inChannels, outChannels, kernelSize;
+};
+
+static_assert(sizeof(AsrMelProjectionParams) == 16,
+              "ASR mel projection parameters are 16 bytes on both sides");
+
+// encProjection[r][c] + subframeEmbeddings[r % subframes][c] + mel[c][r],
+// for every spectrogram frame r.
+struct AsrBoundaryProjectParams {
+  uint32_t frames, hidden, subframes;
+};
+
+static_assert(sizeof(AsrBoundaryProjectParams) == 12,
+              "ASR boundary projector parameters are 12 bytes on both sides");
+
+struct AsrGroupNormParams {
+  uint32_t count, channels;
+  float epsilon;
+};
+
+static_assert(sizeof(AsrGroupNormParams) == 12,
+              "ASR group-norm parameters are 12 bytes on both sides");
+
+// A 1-D convolution over float rows of `channels` values, BF16 weight
+// [channels][channels][kernelSize], dilation as given (SAME padding).
+struct AsrDilatedConvParams {
+  uint32_t time, channels, kernelSize, dilation;
+};
+
+static_assert(sizeof(AsrDilatedConvParams) == 16,
+              "ASR convolution parameters are 16 bytes on both sides");
+
+// A pointwise convolution over float rows, BF16 weight [outChannels][inChannels].
+struct AsrPointwiseParams {
+  uint32_t time, inChannels, outChannels;
+};
+
+static_assert(sizeof(AsrPointwiseParams) == 12,
+              "ASR pointwise parameters are 12 bytes on both sides");

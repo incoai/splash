@@ -6,6 +6,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from install import assembly, families, models, upstream
 
@@ -186,6 +187,102 @@ class CohereAsrInstallerTests(unittest.TestCase):
             with self.assertRaises(models.EngineRefusal):
                 models.run_engine(
                     ["model-check", "mlx-affine", "none", str(path)], "model check"
+                )
+
+    def test_quantized_mlx_config_is_accepted_and_validated(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            path = Path(scratch) / "config.json"
+            quantized = copy.deepcopy(RELEASED_CONFIG)
+            quantized["quantization"] = {
+                "mode": "affine",
+                "bits": 4,
+                "group_size": 64,
+            }
+            quantized["quantization_config"] = dict(quantized["quantization"])
+            path.write_text(json.dumps(quantized))
+            checked = json.loads(
+                models.run_engine(
+                    ["model-check", "mlx-affine", "none", str(path)], "model check"
+                )
+            )
+            self.assertEqual(checked["family"], "Cohere-Transcribe-2.0")
+            for change in (
+                {"bits": 5},
+                {"group_size": 32},
+                {"mode": "mxfp4"},
+            ):
+                unsupported = copy.deepcopy(quantized)
+                unsupported["quantization"].update(change)
+                unsupported["quantization_config"] = dict(unsupported["quantization"])
+                path.write_text(json.dumps(unsupported))
+                with self.subTest(change=change):
+                    with self.assertRaises(models.EngineRefusal):
+                        models.run_engine(
+                            ["model-check", "mlx-affine", "none", str(path)],
+                            "model check",
+                        )
+
+    def test_mlx_target_requires_and_links_the_alignment_tokenizer(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            names = {
+                "config.json",
+                "processor_config.json",
+                "tokenizer.json",
+                "tokenizer_config.json",
+                "alignment_tokenizer/tokenizer.json",
+                "alignment_tokenizer/tokenizer_config.json",
+            }
+            for name in names:
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                if name == "config.json":
+                    path.write_text(json.dumps(RELEASED_CONFIG))
+                elif name == "processor_config.json":
+                    path.write_text(json.dumps(RELEASED_PROCESSOR))
+                else:
+                    path.write_text("{}")
+
+            class Repo:
+                name = "third-party/cohere-transcribe-2.0-mlx"
+
+                def __init__(self, files):
+                    self.files = set(files)
+
+                def file(self, name):
+                    return root / name
+
+                def identity(self):
+                    return {"repo": self.name, "revision": "a" * 40}
+
+            repo = Repo(names)
+            headers = root / "headers"
+            headers.mkdir()
+            with (
+                mock.patch.object(
+                    upstream, "_weight_files", return_value=["model.safetensors"]
+                ),
+                mock.patch.object(
+                    upstream, "safetensors_headers", return_value=headers
+                ),
+                mock.patch.object(upstream, "check_headers"),
+            ):
+                target = upstream.mlx_target(repo, False, scratch)
+                self.assertEqual(target.family.name, "Cohere-Transcribe-2.0")
+                self.assertEqual(target.format, "mlx-affine")
+                self.assertEqual(
+                    target.files["alignment_tokenizer/tokenizer.json"],
+                    "alignment_tokenizer/tokenizer.json",
+                )
+                self.assertEqual(
+                    target.files["alignment_tokenizer/tokenizer_config.json"],
+                    "alignment_tokenizer/tokenizer_config.json",
+                )
+                repo.files.remove("alignment_tokenizer/tokenizer_config.json")
+                with self.assertRaises(models.ModelError) as caught:
+                    upstream.mlx_target(repo, False, scratch)
+                self.assertIn(
+                    "alignment_tokenizer/tokenizer_config.json", str(caught.exception)
                 )
 
 

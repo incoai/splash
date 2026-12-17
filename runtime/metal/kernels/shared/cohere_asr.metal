@@ -5,6 +5,7 @@
 // decoder's grouped-query causal and cross attention.
 
 #include "metal/abi/CohereAsr.h"
+#include "metal/kernels/common/activation.h"
 #include <metal_stdlib>
 
 using namespace metal;
@@ -335,4 +336,254 @@ kernel void asr_attention(device const bfloat *queries [[buffer(0)]],
   device bfloat *out = output + ulong(qRow) * params.outputRowStride +
                        ulong(head) * params.queryHeadStride;
   out[tid] = bfloat(accumulator / rowSum);
+}
+
+
+// ---------------------------------------------------------------------------
+// Alignment heads (Cohere Transcribe 2 word timestamps / forced alignment)
+
+// A BF16-input projection by BF16 weights and bias into FP32 columns.
+// Each threadgroup of 256 threads (8 warps) computes 8 output columns over
+// 8 input rows: warp w owns column group.x * 8 + w, whose dot products with
+// the 8 rows are reduced across the warp's 32 lanes (coalesced reads of both
+// the weights and the input rows).
+kernel void asr_linear_bf16_f32(device const bfloat *input [[buffer(0)]],
+                                device const bfloat *weight [[buffer(1)]],
+                                device const bfloat *bias [[buffer(2)]],
+                                device float *output [[buffer(3)]],
+                                constant AsrLinearF32Params &params [[buffer(4)]],
+                                uint2 group [[threadgroup_position_in_grid]],
+                                uint lane [[thread_index_in_simdgroup]],
+                                uint warp [[simdgroup_index_in_threadgroup]]) {
+  const uint inputSize = params.inputSize;
+  const uint outputSize = params.outputSize;
+  const uint column = group.x * 8 + warp;
+  if (column >= outputSize) return;
+  const uint rowBase = group.y * 8;
+  const uint rows = params.rows;
+  const bool m0 = rowBase + 0 < rows, m1 = rowBase + 1 < rows;
+  const bool m2 = rowBase + 2 < rows, m3 = rowBase + 3 < rows;
+  const bool m4 = rowBase + 4 < rows, m5 = rowBase + 5 < rows;
+  const bool m6 = rowBase + 6 < rows, m7 = rowBase + 7 < rows;
+  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+  float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+  device const bfloat *w = weight + ulong(column) * inputSize;
+  device const bfloat *x0 = input + ulong(rowBase + 0) * inputSize;
+  device const bfloat *x1 = input + ulong(rowBase + 1) * inputSize;
+  device const bfloat *x2 = input + ulong(rowBase + 2) * inputSize;
+  device const bfloat *x3 = input + ulong(rowBase + 3) * inputSize;
+  device const bfloat *x4 = input + ulong(rowBase + 4) * inputSize;
+  device const bfloat *x5 = input + ulong(rowBase + 5) * inputSize;
+  device const bfloat *x6 = input + ulong(rowBase + 6) * inputSize;
+  device const bfloat *x7 = input + ulong(rowBase + 7) * inputSize;
+  for (uint k = lane; k < inputSize; k += 32) {
+    const float wv = float(w[k]);
+    if (m0) a0 += float(x0[k]) * wv;
+    if (m1) a1 += float(x1[k]) * wv;
+    if (m2) a2 += float(x2[k]) * wv;
+    if (m3) a3 += float(x3[k]) * wv;
+    if (m4) a4 += float(x4[k]) * wv;
+    if (m5) a5 += float(x5[k]) * wv;
+    if (m6) a6 += float(x6[k]) * wv;
+    if (m7) a7 += float(x7[k]) * wv;
+  }
+  a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);
+  a4 = simd_sum(a4); a5 = simd_sum(a5); a6 = simd_sum(a6); a7 = simd_sum(a7);
+  if (lane != 0) return;
+  const float b = float(bias[column]);
+  if (m0) output[ulong(rowBase + 0) * outputSize + column] = a0 + b;
+  if (m1) output[ulong(rowBase + 1) * outputSize + column] = a1 + b;
+  if (m2) output[ulong(rowBase + 2) * outputSize + column] = a2 + b;
+  if (m3) output[ulong(rowBase + 3) * outputSize + column] = a3 + b;
+  if (m4) output[ulong(rowBase + 4) * outputSize + column] = a4 + b;
+  if (m5) output[ulong(rowBase + 5) * outputSize + column] = a5 + b;
+  if (m6) output[ulong(rowBase + 6) * outputSize + column] = a6 + b;
+  if (m7) output[ulong(rowBase + 7) * outputSize + column] = a7 + b;
+}
+
+// In-place log-softmax of each row of `classes` floats.
+kernel void asr_log_softmax_f32(device float *values [[buffer(0)]],
+                                constant AsrLogSoftmaxParams &params [[buffer(1)]],
+                                uint row [[threadgroup_position_in_grid]],
+                                uint tid [[thread_index_in_threadgroup]],
+                                uint lane [[thread_index_in_simdgroup]],
+                                uint simdgroup [[simdgroup_index_in_threadgroup]]) {
+  const uint classes = params.classes;
+  device float *rowValues = values + ulong(row) * classes;
+  threadgroup float partials[8];
+  float localMax = -INFINITY;
+  for (uint c = tid; c < classes; c += 256) localMax = max(localMax, rowValues[c]);
+  localMax = simd_max(localMax);
+  if (lane == 0) partials[simdgroup] = localMax;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float rowMax = partials[0];
+  for (uint i = 1; i < 8; ++i) rowMax = max(rowMax, partials[i]);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float localSum = 0.0f;
+  for (uint c = tid; c < classes; c += 256) localSum += exp(rowValues[c] - rowMax);
+  localSum = simd_sum(localSum);
+  if (lane == 0) partials[simdgroup] = localSum;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float rowSum = 0.0f;
+  for (uint i = 0; i < 8; ++i) rowSum += partials[i];
+  const float offset = rowMax + log(max(rowSum, 1e-30f));
+  for (uint c = tid; c < classes; c += 256) rowValues[c] -= offset;
+}
+
+// The alignment projector's mel convolution: BF16 log-mel frames convolved
+// with BF16 weights into FP32 rows of `outChannels` (SAME padding).
+kernel void asr_mel_projection(device const bfloat *input [[buffer(0)]],
+                               device const bfloat *weight [[buffer(1)]],
+                               device const bfloat *bias [[buffer(2)]],
+                               device float *output [[buffer(3)]],
+                               constant AsrMelProjectionParams &params [[buffer(4)]],
+                               uint time [[threadgroup_position_in_grid]],
+                               uint tid [[thread_index_in_threadgroup]]) {
+  const uint inChannels = params.inChannels;
+  const uint outChannels = params.outChannels;
+  const uint kernelSize = params.kernelSize;
+  const int pad = int(kernelSize / 2);
+  for (uint oc = tid; oc < outChannels; oc += 256) {
+    float sum = float(bias[oc]);
+    for (uint k = 0; k < kernelSize; ++k) {
+      const int sourceTime = int(time) + int(k) - pad;
+      if (sourceTime < 0 || sourceTime >= int(params.frames)) continue;
+      device const bfloat *frame = input + ulong(sourceTime) * inChannels;
+      for (uint ic = 0; ic < inChannels; ++ic)
+        sum += float(frame[ic]) * float(weight[(ulong(oc) * inChannels + ic) * kernelSize + k]);
+    }
+    output[ulong(time) * outChannels + oc] = sum;
+  }
+}
+
+// encProjection[t / subframes][c] + subframeEmbeddings[t % subframes][c] +
+// melProjection[t][c].
+kernel void asr_boundary_project(device const float *encoderProjection [[buffer(0)]],
+                                 device const bfloat *subframeEmbeddings [[buffer(1)]],
+                                 device const float *melProjection [[buffer(2)]],
+                                 device float *output [[buffer(3)]],
+                                 constant AsrBoundaryProjectParams &params [[buffer(4)]],
+                                 uint gid [[thread_position_in_grid]]) {
+  const uint total = params.frames * params.hidden;
+  if (gid >= total) return;
+  const uint t = gid / params.hidden;
+  const uint c = gid % params.hidden;
+  const float enc = encoderProjection[(ulong(t / params.subframes)) * params.hidden + c];
+  const float sub = float(subframeEmbeddings[(ulong(t % params.subframes)) * params.hidden + c]);
+  output[gid] = enc + sub + melProjection[gid];
+}
+
+// GroupNorm(1, channels) over one sample's time x channels values: mean and
+// reciprocal standard deviation into stats[0] and stats[1].
+kernel void asr_groupnorm_stats(device const float *values [[buffer(0)]],
+                                device float *stats [[buffer(1)]],
+                                constant AsrGroupNormParams &params [[buffer(2)]],
+                                uint tid [[thread_index_in_threadgroup]],
+                                uint lane [[thread_index_in_simdgroup]],
+                                uint simdgroup [[simdgroup_index_in_threadgroup]]) {
+  float sum = 0.0f, squares = 0.0f;
+  for (uint i = tid; i < params.count; i += 256) {
+    const float value = values[i];
+    sum += value;
+    squares += value * value;
+  }
+  sum = simd_sum(sum);
+  squares = simd_sum(squares);
+  threadgroup float sums[8];
+  threadgroup float squaresPartials[8];
+  if (lane == 0) {
+    sums[simdgroup] = sum;
+    squaresPartials[simdgroup] = squares;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid != 0) return;
+  float total = 0.0f, totalSquares = 0.0f;
+  for (uint i = 0; i < 8; ++i) {
+    total += sums[i];
+    totalSquares += squaresPartials[i];
+  }
+  const float count = float(params.count);
+  const float mean = total / count;
+  float variance = totalSquares / count - mean * mean;
+  if (variance < 0.0f) variance = 0.0f;
+  stats[0] = mean;
+  stats[1] = rsqrt(variance + params.epsilon);
+}
+
+kernel void asr_groupnorm_apply(device const float *input [[buffer(0)]],
+                                device const bfloat *weight [[buffer(1)]],
+                                device const bfloat *bias [[buffer(2)]],
+                                device const float *stats [[buffer(3)]],
+                                device float *output [[buffer(4)]],
+                                constant AsrGroupNormParams &params [[buffer(5)]],
+                                uint gid [[thread_position_in_grid]]) {
+  if (gid >= params.count) return;
+  const uint c = gid % params.channels;
+  output[gid] = (input[gid] - stats[0]) * stats[1] * float(weight[c]) + float(bias[c]);
+}
+
+// Dilated 1-D convolution of float rows with BF16 weights (SAME padding).
+kernel void asr_dilated_conv1d(device const float *input [[buffer(0)]],
+                               device const bfloat *weight [[buffer(1)]],
+                               device const bfloat *bias [[buffer(2)]],
+                               device float *output [[buffer(3)]],
+                               constant AsrDilatedConvParams &params [[buffer(4)]],
+                               uint time [[threadgroup_position_in_grid]],
+                               uint tid [[thread_index_in_threadgroup]]) {
+  const uint channels = params.channels;
+  const uint kernelSize = params.kernelSize;
+  const int pad = int(kernelSize / 2) * int(params.dilation);
+  for (uint oc = tid; oc < channels; oc += 256) {
+    float sum = float(bias[oc]);
+    for (uint k = 0; k < kernelSize; ++k) {
+      const int sourceTime = int(time) + int(k) * int(params.dilation) - pad;
+      if (sourceTime < 0 || sourceTime >= int(params.time)) continue;
+      device const float *row = input + ulong(sourceTime) * channels;
+      device const bfloat *w = weight + (ulong(oc) * channels) * kernelSize + k;
+      for (uint ic = 0; ic < channels; ++ic)
+        sum += row[ic] * float(w[ulong(ic) * kernelSize]);
+    }
+    output[ulong(time) * channels + oc] = sum;
+  }
+}
+
+kernel void asr_gelu_f32_inplace(device float *values [[buffer(0)]],
+                                 constant AsrElementwiseParams &params [[buffer(1)]],
+                                 uint gid [[thread_position_in_grid]]) {
+  if (gid >= params.count) return;
+  values[gid] = splash_gelu_erf(values[gid]);
+}
+
+kernel void asr_pointwise_f32(device const float *input [[buffer(0)]],
+                              device const bfloat *weight [[buffer(1)]],
+                              device const bfloat *bias [[buffer(2)]],
+                              device float *output [[buffer(3)]],
+                              constant AsrPointwiseParams &params [[buffer(4)]],
+                              uint time [[threadgroup_position_in_grid]],
+                              uint tid [[thread_index_in_threadgroup]]) {
+  const uint inChannels = params.inChannels;
+  const uint outChannels = params.outChannels;
+  device const float *row = input + ulong(time) * inChannels;
+  for (uint oc = tid; oc < outChannels; oc += 256) {
+    float sum = float(bias[oc]);
+    device const bfloat *w = weight + ulong(oc) * inChannels;
+    for (uint ic = 0; ic < inChannels; ++ic) sum += row[ic] * float(w[ic]);
+    output[ulong(time) * outChannels + oc] = sum;
+  }
+}
+
+kernel void asr_add_f32_inplace(device float *residual [[buffer(0)]],
+                                device const float *delta [[buffer(1)]],
+                                constant AsrElementwiseParams &params [[buffer(2)]],
+                                uint gid [[thread_position_in_grid]]) {
+  if (gid >= params.count) return;
+  residual[gid] += delta[gid];
+}
+
+kernel void asr_copy_bf16(device const bfloat *input [[buffer(0)]],
+                          device bfloat *output [[buffer(1)]],
+                          constant AsrElementwiseParams &params [[buffer(2)]],
+                          uint gid [[thread_position_in_grid]]) {
+  if (gid >= params.count) return;
+  output[gid] = input[gid];
 }
