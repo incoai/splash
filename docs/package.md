@@ -74,10 +74,15 @@ only a release is notarized ([releases](#releases)).
 The app serves chat models and transcription models. For a chat model its
 toolbar switch opens the Chat, whose sidebar of conversations ⌘B hides. The
 chat composer has a microphone button that dictates into the message field as
-you speak, using macOS speech recognition (on-device where available) and the
-Mac's microphone; the app asks for both permissions the first time, and the
-mic icon turns into a red stop button while listening. For a
-Cohere Transcribe 2 model the toolbar switch opens the Transcription screen instead: pick an
+you speak. By default it uses macOS speech recognition (on-device where
+available) and the Mac's microphone; the app asks for both permissions the
+first time, and the mic icon turns into a red stop button while listening. In
+the Server screen's Launch Options, **Voice input** can instead be set to an
+installed transcription model such as Cohere Transcribe 2: the app then runs
+that model's own transcription server beside the chat model, records the
+microphone when you press the mic button, and transcribes the clip into the
+composer when you stop. For a Cohere Transcribe 2 model the toolbar switch
+opens the Transcription screen instead: pick an
 audio file, its language (`Auto-detect` or one of the 14 languages),
 `Verbatim` or `Clean` transcript mode, and whether to return word timestamps.
 An optional transcript force-aligns that text instead of decoding, and the

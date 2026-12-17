@@ -239,11 +239,12 @@ final class Server {
     /// change it took (`share`).
     private var sharedGpu: String?
 
-    init(runtime: Runtime, log: URL, defaults: UserDefaults, killAfter: Duration = Server.killAfter) {
+    init(runtime: Runtime, log: URL, defaults: UserDefaults, recordKey: String = Preference.serverPID,
+         killAfter: Duration = Server.killAfter) {
         self.runtime = runtime
         self.log = log
         self.killAfter = killAfter
-        record = ChildRecord(defaults: defaults, key: Preference.serverPID, stop: SIGTERM, killAfter: killAfter)
+        record = ChildRecord(defaults: defaults, key: recordKey, stop: SIGTERM, killAfter: killAfter)
     }
 
     var running: Bool { child != nil || watch != nil }

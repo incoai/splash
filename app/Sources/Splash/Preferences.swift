@@ -18,9 +18,14 @@ enum Preference {
     static let efforts = "efforts"
     /// The launch options set, by flag (`ServeSettings`).
     static let launchOptions = "launchOptions"
+    /// How the chat composer's voice input works: `VoiceInputMode.localMacID`, or an installed
+    /// transcription model's ID.
+    static let voiceInput = "voiceInput"
     /// The server and the download the app runs (`ChildRecord`), kept until they exit, to stop
     /// them on the next launch should the app quit without stopping them.
     static let serverPID = "serverPID"
+    /// The transcription server a local voice input model runs (`Server`).
+    static let voiceServerPID = "voiceServerPID"
     static let installerPID = "installerPID"
     /// The port of the server an app before 1.6 kept beside its ID alone (`Server.stopLeftover`).
     static let olderServerPort = "serverPort"
