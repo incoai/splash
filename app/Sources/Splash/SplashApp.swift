@@ -46,15 +46,26 @@ struct SplashCommands: Commands {
                 .disabled(!state.available || !shows || !state.showsDrawer)
         }
         CommandGroup(replacing: .newItem) {
-            Button("New Chat") {
-                inWindow {
-                    state.section = .chat
-                    state.newChat()
-                    state.draft.focus()
+            if state.audioMode {
+                Button("New Transcription") {
+                    inWindow {
+                        state.transcription.reset()
+                        state.section = .chat
+                    }
                 }
+                .keyboardShortcut("n")
+                .disabled(!state.available)
+            } else {
+                Button("New Chat") {
+                    inWindow {
+                        state.section = .chat
+                        state.newChat()
+                        state.draft.focus()
+                    }
+                }
+                .keyboardShortcut("n")
+                .disabled(!state.available)
             }
-            .keyboardShortcut("n")
-            .disabled(!state.available)
         }
         // The toolbar holds the switch to the Chat and the Server's button; it is not to be
         // hidden. The sidebar is.
@@ -63,7 +74,7 @@ struct SplashCommands: Commands {
                 if shows { state.toggleSidebar() } else { inWindow { state.showsSidebar = true } }
             }
             .keyboardShortcut("b")
-            .disabled(!state.available || state.section == .server)
+            .disabled(!state.available || state.section == .server || state.audioMode)
             Button(shows && state.showsDrawer ? "Hide Terminal and Logs" : "Show Terminal and Logs") {
                 if shows { state.toggleDrawer() } else { inWindow { state.showDrawer(state.drawer.part) } }
             }
@@ -81,7 +92,7 @@ struct SplashCommands: Commands {
             Button("Server") { inWindow { state.section = .server } }
                 .keyboardShortcut("1")
                 .disabled(!state.available)
-            Button("Chat") { inWindow { state.section = .chat } }
+            Button(state.audioMode ? "Transcribe" : "Chat") { inWindow { state.section = .chat } }
                 .keyboardShortcut("2")
                 .disabled(!state.available)
         }

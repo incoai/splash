@@ -56,6 +56,10 @@ CHAT_TEMPLATE = "chat_template.jinja"
 # its own, or the image_processor object of processor_config.json, where newer
 # Transformers releases save it.
 PROCESSOR_FILES = ("preprocessor_config.json", "processor_config.json")
+# Where Cohere Transcribe 2 keeps its word alignment tokenizer, and the files
+# of it an audio family's MLX target must supply and the assembly links.
+ALIGNMENT_TOKENIZER = "alignment_tokenizer/"
+ALIGNMENT_TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json")
 # A DFlash2 release's BF16 embedding of its mask token, beside its weights,
 # which its draft reads in place of the target's token table row
 # (DraftCheckpoint.hpp kDraftMaskEmbedding; docs/models.md, Drafts).
@@ -839,6 +843,28 @@ def mlx_target(repo, language_only, scratch):
     config = repo.file("config.json")
     checked = _model_check("mlx-affine", "none", config, None, None)
     family = families.named(checked["family"])
+    if family.audio:
+        if "processor_config.json" not in repo.files:
+            raise models.ModelError(
+                f"target repository {repo.name} is missing: processor_config.json. "
+                "Configuration, tokenizer, alignment tokenizer and processor must "
+                "come from the target repository"
+            )
+        missing_alignment = sorted(
+            ALIGNMENT_TOKENIZER + name
+            for name in ALIGNMENT_TOKENIZER_FILES
+            if ALIGNMENT_TOKENIZER + name not in repo.files
+        )
+        if missing_alignment:
+            raise models.ModelError(
+                f"target repository {repo.name} is missing: "
+                + ", ".join(missing_alignment)
+                + ". Configuration, tokenizer, alignment tokenizer and processor "
+                "must come from the target repository"
+            )
+        _validate_asr_processor(
+            models.read_json(repo.file("processor_config.json")), family
+        )
     if tiktoken and family.tokenizer_release is None:
         raise models.ModelError(
             f"target repository {repo.name} holds only a tiktoken tokenizer "
@@ -860,6 +886,12 @@ def mlx_target(repo, language_only, scratch):
         # A checkpoint that lacks only the processor can serve text.
         refuse(models.VisionError, [" or ".join(PROCESSOR_FILES)])
     files = {path: "config.json" for path in ("config.json", "tokenizer/config.json")}
+    if family.audio:
+        files["processor_config.json"] = "processor_config.json"
+        files |= {
+            ALIGNMENT_TOKENIZER + name: ALIGNMENT_TOKENIZER + name
+            for name in ALIGNMENT_TOKENIZER_FILES
+        }
     # A tiktoken tokenizer's chat template, where it keeps one beside it,
     # renders its chats over its release's (borrowed_tokenizer).
     names = (CHAT_TEMPLATE,) if tiktoken else TOKENIZER_FILES
@@ -1075,6 +1107,30 @@ def safetensors_headers(repo, shards, scratch):
     for name, header in zip(names, hub._interruptible(read)):
         (directory / name).write_bytes(header)
     return directory
+
+
+def _validate_asr_processor(config, family):
+    """A Cohere Transcribe 2 target's audio preprocessing configuration: the
+    released log-mel extractor, whose values the engine's feature extraction
+    implements. A processor asking for another is rejected before any
+    download."""
+    extractor = config.get("feature_extractor") if isinstance(config, dict) else None
+    if not isinstance(extractor, dict):
+        raise models.ModelError("unsupported audio preprocessing configuration")
+    expected = {
+        "feature_size": 128,
+        "sampling_rate": 16000,
+        "n_fft": 512,
+        "win_length": 400,
+        "hop_length": 160,
+        "preemphasis": 0.97,
+        "max_audio_clip_s": 35,
+        "overlap_chunk_second": 5,
+        "padding_side": "right",
+    }
+    for key, value in expected.items():
+        if extractor.get(key) != value:
+            raise models.ModelError("unsupported audio preprocessing configuration")
 
 
 def _validate_processor(config, family):
@@ -1516,13 +1572,20 @@ def _install(
         if language_only is None:
             language_only = selection.language_only
         target = inspect_target(repo, selection.variant, language_only, Path(scratch))
+        if target.family.draft_repo is None and (
+            selection.draft_model or selection.draft_revision
+        ):
+            raise models.ModelError(
+                f"{target.family.name} has no DFlash2 draft to select with "
+                "--draft-model or --draft-revision"
+            )
         # A tokenizer its release serves is checked before the draft is.
         tokenizer, borrowed = None, {}
         if target.tokenizer is not None:
             tokenizer, borrowed = _tokenizer(
                 target.tokenizer, repo, installed, selection
             )
-        if draft is None:
+        if draft is None and target.family.draft_repo is not None:
             draft = _resolve_draft(target.family, selection, installed, repo)
         # The target's files download after the draft's, which makes room for
         # both first. A file the assembly links at two paths, such as a shard
@@ -1534,9 +1597,10 @@ def _install(
         vision = "disabled" if target.vision_format == "none" else "enabled"
         if target.vision_note:
             vision += f" ({target.vision_note})"
+        draft_note = f"draft {draft.name}; " if draft is not None else ""
         print(
             f"Installing {selection.model} as {target.family.name} ({target.format}); "
-            f"draft {draft.name}; vision {vision}.",
+            f"{draft_note}vision {vision}.",
             flush=True,
         )
         downloaded = repo.download(names)
@@ -1621,13 +1685,16 @@ def assembly_record(model, target, repo, draft, installed=None, tokenizer=None):
     target records why it serves no images where the Hub's listing of its
     commit said so: now (listed: not the Hub cache's), or as installed, the
     assembly of the same commit it replaces, records it."""
+    sources = {"target": repo.identity()}
+    if draft is not None:
+        sources["draft"] = draft.identity()
     record = {
         "version": 1,
         "model": model,
         "family": target.family.name,
         "target_format": target.format,
         "vision_format": target.vision_format,
-        "sources": {"target": repo.identity(), "draft": draft.identity()},
+        "sources": sources,
     }
     if tokenizer is not None:
         record["sources"]["tokenizer"] = tokenizer.identity()
@@ -1675,6 +1742,8 @@ def _reasoning(family, files):
     or its template does not render, which a start refuses."""
     # Imported here: it takes Jinja, and transformers once it is asked, whose
     # warnings a start silences too (launcher.py).
+    if families.named(family).chat_format is None:
+        return None
     os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")
     from server import chat_templates
 
@@ -1854,13 +1923,16 @@ def _changes(installed, family, draft):
     if family is None:
         return [f"no supported family is named {installed['family']}"]
     changes = []
-    recorded = installed["sources"]["draft"]
-    if draft.identity() != recorded:
-        changes.append(
-            f"{draft.name} moved from {recorded['revision'][:12]} to {draft.revision[:12]}"
-            if draft.name == recorded["repo"]
-            else f"its draft is now {_at(draft)}"
-        )
+    recorded = installed["sources"].get("draft")
+    if family.draft_repo is not None:
+        if draft is None or draft.identity() != recorded:
+            changes.append(
+                f"{draft.name} moved from {recorded['revision'][:12]} to {draft.revision[:12]}"
+                if draft is not None
+                and recorded is not None
+                and draft.name == recorded["repo"]
+                else f"its draft is now {_at(draft) if draft is not None else 'none'}"
+            )
     borrowed = installed["sources"].get("tokenizer")
     release = family.tokenizer_release
     if borrowed and release and borrowed != release.identity():
@@ -1887,6 +1959,8 @@ def _resolve_draft(family, selection, installed, target):
     a draft the family named before where the cache lacks its own
     (family_draft), and a --draft-revision commit may be one of such a
     draft's (_draft_names)."""
+    if family.draft_repo is None:
+        return None
     recorded = installed and installed["sources"]["draft"]
     asked = target.listed
     if recorded and not asked:
@@ -2015,6 +2089,8 @@ def _draft(target, installed, draft, following=0):
     (downloaded and checked for the target). following is the bytes of the
     downloads after it (Repository.download's reserve)."""
     family = target.family
+    if family.draft_repo is None:
+        return None, {}
     recorded = installed and installed["sources"]["draft"]
     if draft.identity() != recorded:
         try:

@@ -1,7 +1,9 @@
 # API
 
-Splash serves OpenAI's Chat Completions, Completions and Responses APIs and
-Anthropic's Messages API. OpenAI SDKs take the base URL
+Splash serves OpenAI's Chat Completions, Completions and Responses APIs,
+Anthropic's Messages API, and OpenAI's audio transcription API for Cohere
+Transcribe 2 models ([audio transcription](#audio-transcription)). OpenAI
+SDKs take the base URL
 `http://127.0.0.1:8000/v1` and Anthropic SDKs `http://127.0.0.1:8000`, on the
 port `--port` sets. With [authentication](server.md#network-and-authentication) off any
 API key works; with it on, clients send the server's key. `model` names the
@@ -18,6 +20,7 @@ Messages requires it.
 | `POST /v1/chat/completions` | OpenAI Chat Completions |
 | `POST /v1/completions` | OpenAI text completions |
 | `POST /v1/responses` | OpenAI Responses |
+| `POST /v1/audio/transcriptions` | OpenAI audio transcription (Cohere Transcribe 2 models) |
 | `GET`, `DELETE /v1/responses/{id}` | A stored response ([Responses state](#responses-state)) |
 | `POST /v1/messages` | Anthropic Messages |
 | `POST /v1/messages/count_tokens` | A Messages request's prompt tokens, images included, as `{"input_tokens": N}`, without inference |
@@ -31,6 +34,57 @@ Messages requires it.
 | `GET /health` | 200 while the server answers, or 503 if a failed engine is overdue to exit; public |
 | `GET /ready` | 200 while the engine is ready and the server admits requests, else 503; public |
 | `GET /` | The chat page; public, and gone with `--no-webui` |
+
+## Audio transcription
+
+Serving Cohere Transcribe 2 (`CohereLabs/cohere-transcribe-2.0` or its Nano
+sibling, [Cohere Transcribe 2](models.md#cohere-transcribe-2)) exposes
+`POST /v1/audio/transcriptions` with OpenAI's speech-to-text shape. The
+request is `multipart/form-data`:
+
+- `file`: the audio to transcribe. WAV (PCM or float32) is decoded in-process;
+  other audio formats macOS decodes (MP3, M4A, FLAC, AIFF, CAF and others) are
+  converted to 16 kHz mono with `afconvert`. A request body is limited by
+  `--max-request-size`.
+- `model`: the served model ID or one of its aliases; another name returns
+  404 `model_not_found`.
+- `language`: one of `ar`, `de`, `el`, `en`, `es`, `fr`, `it`, `ja`, `ko`,
+  `nl`, `pl`, `pt`, `vi`, `zh`; omit it or pass `auto` to let the model
+  detect the language.
+- `transcript_mode`: `verbatim` (the default, keeping fillers and
+  repetitions) or `clean` (omitting them).
+- `response_format`: `json` (the default), returning `{"text": ...}`; `text`,
+  returning the transcript as `text/plain`; `verbose_json`, returning
+  `{"task": "transcribe", "language": ..., "duration": seconds, "text": ...}`
+  (`language` is null when detected); `srt`, returning SubRip subtitles
+  (`application/x-subrip`); or `vtt`, returning WebVTT subtitles (`text/vtt`).
+- `timestamp_granularities[]`: `word` adds `words` (`{"word", "start", "end"}`
+  in seconds, at 10 ms resolution) to `json` and `verbose_json` responses;
+  `segment` adds `segments` (`{"id", "start", "end", "text"}`), grouped from
+  the timed words into subtitle-sized cues; `verbose_json` responses that
+  return `words` include those `segments` too. Pass the field repeated or
+  once per value, with or without the brackets. `srt` and `vtt` are built
+  from the same cues. Word timestamps come from the model's two alignment
+  heads in the same encoder pass as the transcript, or from forced
+  alignment when `text` is given.
+- `text` (also accepted as `transcript`): an existing transcript to force
+  align instead of transcribing the audio. The encoder and alignment heads
+  run without the decoder, the supplied text is returned as `text`, and its
+  words are timed across the audio (across all chunks for recordings over
+  35 seconds). Words the audio cannot fit are left out; `alignment_error`
+  explains any failure when present. Works with `json`, `verbose_json`,
+  `srt` and `vtt`.
+- `temperature`: may be omitted or 0; decoding is greedy.
+- `prompt` is ignored (the model takes only its fixed controls).
+
+Recordings longer than 35 seconds are split at quiet points as the model's
+feature extractor does, each chunk is transcribed, and the chunk texts are
+joined into one transcript with a space, except for Chinese and Japanese
+(and automatic-language output that is mostly Chinese or Japanese), whose
+chunks are joined without one; word times are shifted by each chunk's
+start. Errors use OpenAI's error shape. When a model is served, `/v1/models`
+lists it with `input_modalities: ["audio"]` and `context_length` 512, the
+decoder's generation positions.
 
 ## Request fields
 
