@@ -373,7 +373,6 @@ struct Composer: View {
                         .font(.system(size: state.dictation.isActive ? 10 : 13, weight: .semibold))
                         .foregroundStyle(state.dictation.isActive ? AnyShapeStyle(.red) : AnyShapeStyle(.secondary))
                 }
-                .disabled(held)
                 .help(dictationAction)
                 .accessibilityLabel(state.dictation.isActive
                     ? (state.dictation.status == .transcribing ? "Cancel Dictation" : "Stop Dictation")
@@ -432,12 +431,20 @@ struct Composer: View {
         }
     }
 
-    /// Starts dictation into `draft`, or stops it if active. Each recognized transcript replaces
-    /// the recognized part after what the draft held when dictation began.
+    /// Starts dictation into `draft`, or stops it if active. Partial results replace the previous
+    /// dictated text; a recorded clip appends to the current draft after transcription.
     private func toggleDictation() {
-        let base = draft.text
-        state.dictation.toggle(mode: state.voiceInputMode, apply: { recognized in
-            draft.text = Dictation.merged(base: base, speech: recognized)
+        guard !state.chats.sendingFirstMessage else { return }
+        let chat = state.chats.selection
+        let mode = state.voiceInputMode
+        var insertion = Dictation.Insertion(base: draft.text, mode: mode)
+        state.dictation.toggle(mode: mode, apply: { recognized in
+            guard state.chats.selection == chat,
+                  let text = insertion.text(for: recognized, replacing: draft.text) else {
+                state.dictation.stop()
+                return
+            }
+            draft.text = text
         }, transcribe: { url, model in
             try await state.transcribeDictation(url, with: model)
         })

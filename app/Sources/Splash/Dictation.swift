@@ -38,6 +38,27 @@ struct VoiceInputError: LocalizedError, Sendable {
 @MainActor
 @Observable
 final class Dictation {
+    /// Replaces only partial text this session last wrote. A recorded clip has no partial text,
+    /// so its final transcript appends to the draft as it stands when transcription finishes.
+    struct Insertion {
+        private let base: String
+        private let mode: VoiceInputMode
+        private var previous: String
+
+        init(base: String, mode: VoiceInputMode) {
+            self.base = base
+            self.mode = mode
+            previous = base
+        }
+
+        mutating func text(for speech: String, replacing current: String) -> String? {
+            if mode == .localMac, current != previous { return nil }
+            let next = Dictation.merged(base: mode == .localMac ? base : current, speech: speech)
+            previous = next
+            return next
+        }
+    }
+
     enum Status: Equatable {
         case idle
         /// Asking for permission or starting the audio engine.
