@@ -68,8 +68,9 @@ public:
                                                    std::span<const RelativeAttentionVariant> relative) const;
   // The fewest rows of each class of prefill chunk whose projections, MoE
   // experts or relative attention run kernels of their own: each staged tile
-  // height a chunk takes, the prefill tile, each set of expert passes where
-  // `moe` names a MoE target's blocks' shape and router format, and the rows
+  // height a chunk takes, the prefill tile, each set of expert passes that
+  // neither a class before nor the chunk of the most rows runs, where `moe`
+  // names a MoE target's blocks' shape and router format, and the rows
   // from which the relative attention of a chunk after no history runs a
   // kernel no class before them and no chunk of the most rows runs, in each
   // of `relativeAttention`'s variants over `kvLayout`'s pages, where they
@@ -117,7 +118,7 @@ public:
   // The attention of a command's sequences (PagedAttention::plan) whose
   // dispatches fit `capacity`, the workspace bound to it.
   [[nodiscard]] AttentionPlan attention(std::span<const kv::ChunkedPrefillParams> sequences, uint32_t queryHeads,
-                                        kv::Layout layout, AttentionWorkspace capacity,
+                                        kv::Layout layout, AttentionWorkspace capacity, StepKind step,
                                         AttentionVariant variant = {}) const;
   [[nodiscard]] DraftAttentionPlan draftAttention(
       DraftAttentionShape shape, uint32_t lanes) const;
@@ -136,13 +137,10 @@ public:
                             StepKind step) const;
 
   // The attention workspace that holds any one sequence's partials, a
-  // prompt chunk's; and a decode lane's, the most split slots a lane of up to
-  // a verify block's rows takes: one tile at the most splits, which a lane of
-  // two tiles' 32 splits each stays within (PagedAttention.cpp,
-  // attentionSplits), so that a step's lanes, their workspaces added, attend
-  // in one dispatch.
+  // prompt chunk's; and a decode step's of up to `lanes` lanes
+  // (PagedAttention::stepSlots).
   [[nodiscard]] AttentionWorkspace sequenceAttentionWorkspace(uint32_t queryHeads, kv::Layout layout) const;
-  [[nodiscard]] AttentionWorkspace laneAttentionWorkspace(uint32_t queryHeads, kv::Layout layout) const;
+  [[nodiscard]] AttentionWorkspace stepAttentionWorkspace(uint32_t queryHeads, kv::Layout layout, uint32_t lanes) const;
   [[nodiscard]] DraftAttentionWorkspace draftAttentionWorkspacePerLane(
       DraftAttentionShape shape) const;
   // The workspace of every MoE plan of 1 to `maximumRows` rows of `step`'s

@@ -300,6 +300,8 @@ QwenTargetPrefillBuffers targetBuffers(const TargetArena &target, uint32_t chunk
   buffers.fullQueries = t(TargetTensor::FullQueries);
   buffers.attentionPartials = t(TargetTensor::AttentionPartials);
   buffers.attentionStatistics = t(TargetTensor::AttentionStatistics);
+  buffers.attentionSplits = t(TargetTensor::AttentionSplits);
+  buffers.windowedAttentionSplits = t(TargetTensor::WindowedAttentionSplits);
   buffers.attentionHidden = t(TargetTensor::AttentionHidden);
   buffers.attentionOutput = t(TargetTensor::AttentionOutput);
   buffers.ropeCos = t(TargetTensor::RopeCos);

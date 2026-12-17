@@ -39,7 +39,8 @@ std::string ExecutionPlans::activationsDescription(kv::Layout layout, uint32_t q
                                                           (history + rows + kv::kPageTokens - 1) / kv::kPageTokens)};
     const auto q8q = [](const std::string &pipeline) { return pipeline.find("q8q") != std::string::npos; };
     for (const AttentionVariant &variant : paged)
-      queries |= q8q(attention(sequence, queryHeads, layout, sequenceAttentionWorkspace(queryHeads, layout), variant)
+      queries |= q8q(attention(sequence, queryHeads, layout, sequenceAttentionWorkspace(queryHeads, layout),
+                               StepKind::Prefill, variant)
                          .splitPipeline());
     for (const RelativeAttentionVariant &variant : relative)
       queries |= q8q(RelativeAttention::plan(sequence, layout, calibration().attention, linear_.int8Activations(),
@@ -96,8 +97,10 @@ std::set<std::string> relativeKernels(const ExecutionPlans &plans, std::span<con
 // A chunk's rows pick its projections' tile, and a tile's height names its
 // kernels (gguf_decode_<format>_m<rows>_*, the register tile's _l<tiles>), so
 // each tile and height a chunk takes is a class, and the prefill tile one
-// more; and a MoE target's expert passes (selectMoe: the 8-, 32- or 64-row
-// staged passes, or the int8 passes), each a class. A relative-attention
+// more; and a MoE target's expert passes (selectMoe) where neither a class
+// before nor warmup's chunk of the most rows runs their pipelines: the 8-, 32-
+// or 64-row bf16 passes, staged or on the matrix tile, whose down pass compiles
+// the column tiles a threadgroup runs, or the int8 passes. A relative-attention
 // target's chunk picks its attention's kernels by its rows too: after no
 // history a split and a reduce up to 128 rows, and from 129 the direct
 // kernel, its one split reading the chunk's pages (RelativeAttention::plan),
@@ -129,41 +132,45 @@ std::vector<uint32_t> ExecutionPlans::prefillRowClasses(std::optional<std::pair<
                                                         std::span<const RelativeAttentionVariant> relativeAttention,
                                                         kv::Layout kvLayout, bool hyperNorms) const {
   std::vector<uint32_t> first;
-  std::tuple<LinearTile, uint32_t, MoeExpertTile, bool, uint32_t> last{};
-  // The relative attention's kernels warmup's chunks run after no history:
-  // the most rows' and those of the classes so far.
+  std::tuple<LinearTile, uint32_t, uint32_t> last{};
+  // The relative attention's kernels warmup's chunks run after no history,
+  // and the expert passes by what names their pipelines: the most rows' and
+  // those of the classes so far.
   std::set<std::string> warmed = relativeKernels(*this, relativeAttention, kvLayout, SPLASH_PREFILL_TOKEN_BUDGET);
+  const auto expertPasses = [&](uint32_t rows) {
+    const MoeConfig c = moe ? selectMoe(calibration(), linear_.int8Activations(), StepKind::Prefill, moe->first,
+                                        moe->second, rows)
+                            : MoeConfig{};
+    return std::tuple{c.expertTile, c.int8Passes, c.matrixTile, c.downColumnTiles};
+  };
+  std::set warmedPasses{expertPasses(SPLASH_PREFILL_TOKEN_BUDGET)};
   for (uint32_t rows = 1; rows <= SPLASH_PREFILL_TOKEN_BUDGET; ++rows) {
     const LinearPlan plan = linear_.plan({{GGUF_TILE_COLUMNS, GGUF_TILE_COLUMNS}, rows});
     const LinearTile tile = plan.configuration().tile;
     // Only the staged, register and matrix tiles' kernels are named by their height.
     const bool named =
         tile == LinearTile::GgufStaged || tile == LinearTile::GgufRegister || tile == LinearTile::GgufMatrix;
-    MoeConfig config{};
-    if (moe)
-      config = selectMoe(calibration(), linear_.int8Activations(), StepKind::Prefill, moe->first, moe->second, rows);
-    const std::tuple key{tile, named ? plan.storageRows() : 0, config.expertTile, config.int8Passes,
-                         hyperNorms ? hyperNormGroupRows(rows) : 0u};
+    const std::tuple key{tile, named ? plan.storageRows() : 0, hyperNorms ? hyperNormGroupRows(rows) : 0u};
     const std::set<std::string> kernels = relativeKernels(*this, relativeAttention, kvLayout, rows);
-    if (first.empty() || key != last || !std::ranges::includes(warmed, kernels)) {
+    const auto passes = expertPasses(rows);
+    if (first.empty() || key != last || !std::ranges::includes(warmed, kernels) || !warmedPasses.contains(passes)) {
       first.push_back(rows);
       warmed.insert(kernels.begin(), kernels.end());
+      warmedPasses.insert(passes);
     }
     last = key;
   }
-  // Warmup's chunk of the most rows (ServingRuntime::requireWarmup) warms the
-  // class those rows start: the M5 Pro's 64-row expert passes of the 35B and
-  // the 122B, whose second 2,048-row prefill took 0.6 s of the 35B's start.
-  if (first.back() == SPLASH_PREFILL_TOKEN_BUDGET) first.pop_back();
   return first;
 }
 
 // A step's rows pick its projections' tile and height as a chunk's do
 // (prefillRowClasses), and past the decode tiles' 128 rows each tile of the
 // prefill tile's GGUF_PREFILL_ROWS starts a class, which reads the weights
-// once more (from 129, 257 and 385 rows), or where its projections take the
-// int8 decode tiles each of their row groups of 32 (from 129, 161 and so on),
-// which up to 128 rows start no class the staged tile's heights do not; a
+// once more (from 129, 257 and 385 rows), on Apple9 after the staged tile's row
+// groups (stagedRowGroups: from 129, 145, 161 and 193), or where its
+// projections take the int8 decode tiles each of their row groups of 32 (from
+// 129, 161 and so on), which up to 128 rows start no class the staged tile's
+// heights do not; a
 // float projection's tile, which a step's rows move at the accelerator tile's
 // fewest rows and at the 64-row tile whose grid first holds the
 // accelerator's, the sooner the more columns the projection has
@@ -171,14 +178,24 @@ std::vector<uint32_t> ExecutionPlans::prefillRowClasses(std::optional<std::pair<
 // a class on Apple10 and Apple11 (from 129, 193, 257, 321, 385 and 449 rows);
 // and a MoE target's plan (selectMoe): its expert tile (32-row tiles once its
 // rows' routes outnumber its experts), its K partitions, its passes chained up
-// to the decode tiles' rows and its router's float tile, and whether the step
-// is narrow (MoePlan::narrow), which runs no gather. Its message gates'
-// kernels compute a group of rows of the least power of two that holds a
-// step's (MessageGate::groupRows), past 128 rows tiled with the prefill tile's
+// to the decode tiles' rows and on the matrix tile past them
+// (MoeConfig::matrixTile), its down threadgroups of several column tiles from
+// the rows that keep the cores busy so (downColumnTiles), and its router's
+// float tile, and whether the step is narrow (MoePlan::narrow). Its message
+// gates' kernels compute a group of rows of the least power of two that holds
+// a step's (MessageGate::groupRows), past 128 rows tiled with the prefill tile's
 // first class, its block residual mixes run a threadgroup a row past 64 rows
 // (BlockResidualMix::rowKernels), and its hyper-connection mix norms a
 // threadgroup per stream of one row, of two once the rows outnumber the GPU's
 // cores, and past 64 rows a threadgroup a row (HyperConnection::normGroupRows).
+// The matrix tile's time steps at every 16 rows past 64 inside these classes,
+// which start none for it: a class is priced at its last row, so 80 rows of a
+// 27B's 24 lanes at 96's 171 ms, not their 158 (32-core M5 Max), but a row
+// group's second fragment costs so much less than its first that a cycle takes
+// whole groups either way. Over 240 logged cycles of 8, 16 and 24 lanes,
+// classes of 16 rows moved no choice at 8 and 16 lanes and two of 80 at 24, for
+// 0.05% more tokens a second (0.04% at a 12-core M6's times), and took a first
+// start 6 to 18 s longer; a line between the classes' ends took 0.7% fewer.
 std::vector<uint32_t> ExecutionPlans::decodeRowClasses(uint32_t mostRows,
                                                        std::optional<std::pair<MoeShape, uint32_t>> moe,
                                                        DecodeRowKernels kernels, uint32_t lanes) const {
@@ -192,7 +209,10 @@ std::vector<uint32_t> ExecutionPlans::decodeRowClasses(uint32_t mostRows,
   std::vector<uint32_t> first;
   std::tuple<LinearTile, uint32_t, uint32_t, uint32_t, MoeConfig, bool, uint32_t, bool, uint32_t, uint32_t> last{};
   for (uint32_t rows = 1; rows <= mostRows; ++rows) {
-    const LinearPlan plan = decodeLinear_.plan({{GGUF_TILE_COLUMNS, GGUF_TILE_COLUMNS}, rows});
+    // Past the staged tile's rows a projection of two threadgroups a core, whose tile changes wherever a narrower one's
+    // does (bf16Projection).
+    const uint32_t columns = rows > kMaximumStagedRows ? 2 * calibration().cores * GGUF_TILE_COLUMNS : GGUF_TILE_COLUMNS;
+    const LinearPlan plan = decodeLinear_.plan({{columns, GGUF_TILE_COLUMNS}, rows});
     const LinearTile tile = plan.configuration().tile;
     const bool named = tile == LinearTile::GgufStaged || tile == LinearTile::GgufRegister ||
                        tile == LinearTile::GgufMatrix || tile == LinearTile::GgufPrefill;
@@ -220,10 +240,10 @@ std::vector<uint32_t> ExecutionPlans::decodeRowClasses(uint32_t mostRows,
 }
 
 AttentionPlan ExecutionPlans::attention(std::span<const kv::ChunkedPrefillParams> sequences, uint32_t queryHeads,
-                                        kv::Layout layout, AttentionWorkspace capacity,
+                                        kv::Layout layout, AttentionWorkspace capacity, StepKind step,
                                         AttentionVariant variant) const {
   return PagedAttention::plan(sequences, queryHeads, layout, calibration().attention, linear_.int8Activations(),
-                              capacity, variant);
+                              capacity, step, variant);
 }
 
 // The draft's ring attention splits each (lane, KV head) four ways, 1.7.4's
@@ -258,8 +278,10 @@ AttentionWorkspace ExecutionPlans::sequenceAttentionWorkspace(uint32_t queryHead
   return PagedAttention::workspace(kAttentionSequenceSplits, queryHeads, layout);
 }
 
-AttentionWorkspace ExecutionPlans::laneAttentionWorkspace(uint32_t queryHeads, kv::Layout layout) const {
-  return PagedAttention::workspace(kv::kAttentionMaximumSplits, queryHeads, layout);
+AttentionWorkspace ExecutionPlans::stepAttentionWorkspace(uint32_t queryHeads, kv::Layout layout,
+                                                          uint32_t lanes) const {
+  return PagedAttention::workspace(
+      PagedAttention::stepSlots(queryHeads, layout, lanes, calibration().attention.cores), queryHeads, layout);
 }
 
 // The draft workspace is linear in the lanes at a lane's splits, which never

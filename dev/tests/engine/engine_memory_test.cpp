@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -2356,9 +2357,10 @@ void testARefusedStartHoldsOnlyWhatItLeads() {
           "the held request lost work or started ahead of the refused one");
 }
 
-// Younger, shorter prompts that lead a refused start overtake it up to the aging bound: once commands that
-// served them and not it took defaultLanes - 1 units of G, here G of three commands of a millisecond, nine
-// commands where a count of commands stopped at three, it leads them and holds them back until it starts.
+// Younger, shorter prompts that lead a refused start overtake it up to the aging bound: once turns that served
+// them and not it, each a prompt's command and the decode cycle of the one before, took defaultLanes - 1 units of G
+// and the half of each they owe decode, here G of three commands of a millisecond, it leads them and holds them back
+// until it starts.
 void testAgingBoundsHowFarShorterArrivalsPassARefusedStart() {
   test::TestKvStorage storage(2048, 4096, 4);
   KvPool pool(storage, 0);
@@ -2390,8 +2392,9 @@ void testAgingBoundsHowFarShorterArrivalsPassARefusedStart() {
     static_cast<void>(engine.tick(now++));
   }
   const auto overtaken = static_cast<uint32_t>(std::ranges::count_if(events.startIds, [](uint64_t id) { return id >= 100; }));
-  const auto bound =
-      static_cast<uint32_t>((model::ExecutionLimits::defaultLanes - 1) * kGapMilliseconds / kCommandMilliseconds);
+  // The first turn has no decode cycle before it.
+  const double wait = (model::ExecutionLimits::defaultLanes - 1) * kGapMilliseconds * 1.5 / kCommandMilliseconds;
+  const auto bound = static_cast<uint32_t>(1 + std::ceil((wait - 1) / 2));
   require(overtaken == bound && !executor.requests.contains(latest) &&
               engine.resourceWaitSnapshot(now).heldBehindRefusal == 1,
           "shorter prompts overtook the refused start " + std::to_string(overtaken) +

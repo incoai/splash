@@ -30,6 +30,10 @@ namespace {
 // The devices stream 13.5 GB/s a core, the plain read the backend measures on the 12-core M6 (161.9 GB/s), which
 // the matrix tile's split law reads (KernelCalibration::memoryBytesPerSecond).
 constexpr uint64_t kBytesPerSecondPerCore = 13'500'000'000;
+// The devices, by GPU family and cores, whose arenas are checked against the plans of every step: a GPU of 20 cores of
+// each family, and those of two dies, the M3 Ultra's 60 and 80 cores and the M5 Ultra's 64 and 80.
+constexpr std::pair<uint32_t, uint32_t> kDevices[] = {{9, 20},  {9, 60},  {9, 80}, {10, 20},
+                                                      {10, 64}, {10, 80}, {11, 20}};
 
 using namespace splash;
 
@@ -161,6 +165,24 @@ model::LoadedModel loadedModel(const decltype(Weights::layout) &family = {},
   return result;
 }
 
+// `rows` rows of `inputs` inputs in an oQh code.
+ops::QuantizedSegment trellisSegment(uint32_t rows, uint32_t inputs) {
+  return {.outputSize = rows, .inputSize = inputs, .formatId = GGUF_FMT_COUNT,
+          .layout = ops::QuantizedSegment::Layout::Trellis, .trellisCode = TrellisT6, .rotIn = inputs, .rotOut = 128};
+}
+
+// Qwen3.6-35B-A3B with its routed experts in an oQh code.
+model::LoadedModel trellisExperts() {
+  model::LoadedModel result = loadedModel<model::Qwen3_6MoeWeights>();
+  auto &target = std::get<model::Qwen3_6MoeWeights>(result.target);
+  const uint32_t h = target.layout.hiddenSize, n = target.layout.expertIntermediateSize, e = target.layout.experts;
+  for (auto &layer : target.layers) {
+    layer.ffn.gate.routed = layer.ffn.up.routed = trellisSegment(e * n, h);
+    layer.ffn.down.routed = trellisSegment(e * h, n);
+  }
+  return result;
+}
+
 // A layer's gate and up projections run as one gate/up plan, so their shapes
 // must match, though not their formats: a pair with an F16 tensor, which the
 // Apple9 register tile does not take, stages on Apple9 and runs the matrix
@@ -288,7 +310,7 @@ void checkDraftGateScratch(const model::LoadedModel &loaded) {
                                                                             d.hiddenSize, {}, {}, {})}});
   const model::StreamedParts parts = model::StreamedParts::loaded(loaded);
   for (uint32_t family : {9U, 10U, 11U})
-    for (uint32_t cores : {8U, 10U, 12U, 14U, 16U, 18U, 20U, 30U, 32U, 40U, 60U, 80U}) {
+    for (uint32_t cores : {8U, 10U, 12U, 14U, 16U, 18U, 20U, 30U, 32U, 40U, 60U, 64U, 80U}) {
       DeviceCapabilities device;
       device.appleGpuFamily = family;
       device.gpuCoreCount = cores;
@@ -393,7 +415,8 @@ void checkFamilyActivations() {
       const ops::ExecutionPlans plans(device, given.value_or(model.activations()));
       const bool tile = plans.linear().plan(af4, 2048, ops::LinearEpilogue::Residual).configuration().tile ==
                         ops::LinearTile::GgufPrefillInt8;
-      const bool queries = plans.attention(sequence, 16, layout, plans.sequenceAttentionWorkspace(16, layout))
+      const bool queries = plans.attention(sequence, 16, layout, plans.sequenceAttentionWorkspace(16, layout),
+                                           ops::StepKind::Prefill)
                                .splitPipeline()
                                .find("q8q") != std::string::npos;
       require(tile == queries && tile == (plans.linear().int8Activations() == ops::Int8Activations::On && family >= 10),
@@ -414,60 +437,107 @@ void checkFamilyActivations() {
 // own, and a staged plan's partials grow with its rows. It must hold every lane's plan of every target
 // projection and the draft's context projections, over a lane's most rows,
 // and of the draft's own and of its head over its subset of the vocabulary
-// (DFlashDraft), over its block's, at the measured core counts and an M3
-// Ultra's 80: there the register tile splits K for the subset head's 2,322
-// column tiles and not for the whole head's 3,880, whose plan takes no
-// partials.
+// (DFlashDraft), over its block's, at the measured core counts and those of
+// the M3 Ultra and the M5 Ultra: on the M3 Ultra's 80 the register tile splits
+// K for the subset head's 2,322 column tiles and not for the whole head's
+// 3,880, whose plan takes no partials.
 void checkLaneScratch(const model::LoadedModel &loaded) {
   for (const uint32_t runtimeLanes : {model::ExecutionLimits::defaultLanes, model::kLaneCount}) {
   const auto geometry = model::RuntimeGeometry::from(loaded, kv::Format::Int8, ops::GdnStateFormat::Float32,
                                                      model::StreamedParts::loaded(loaded), runtimeLanes);
   const auto &d = geometry.draft;
   const auto &target = geometry.target;
-  // Each matrix with the rows a lane gives it.
-  std::vector<std::pair<ops::LinearMatrix, uint32_t>> matrices{
+  // Each matrix with the rows a lane gives it, and the output columns its plans are selected for where they are another
+  // view's of the head (ops::ProjectionShape::planOutputs).
+  struct LaneMatrix {
+    ops::LinearMatrix matrix;
+    uint32_t rows = 0, planOutputs = 0;
+  };
+  std::vector<LaneMatrix> matrices{
       {{d.dynamicSize, d.hiddenSize}, model::kDraftRows},       {{d.qkvSize, d.hiddenSize}, model::kDraftRows},
       {{d.hiddenSize, d.attentionSize}, model::kDraftRows},     {{d.intermediateSize, d.hiddenSize}, model::kDraftRows},
       {{d.hiddenSize, d.intermediateSize}, model::kDraftRows},  {{d.selectorRank, d.hiddenSize}, model::kDraftRows},
       {{d.contextKvSize(), d.hiddenSize}, model::kDecodeRows}, {{d.hiddenSize, d.targetHiddenSize()}, model::kDecodeRows},
       {{target.draftVocabulary.columns(target.vocabularySize), target.hiddenSize}, model::kDraftRows}};
   for (const auto &p : target.decodeProjections)
-    matrices.push_back({{p.outputSize, p.inputSize}, model::kDecodeRows});
+    matrices.push_back({{p.outputSize, p.inputSize}, model::kDecodeRows, p.planOutputs});
   for (uint32_t family : {9U, 10U, 11U})
-    for (uint32_t cores : {12U, 20U, 40U, 80U}) {
+    for (uint32_t cores : {12U, 20U, 40U, 60U, 64U, 80U}) {
       DeviceCapabilities device;
       device.appleGpuFamily = family;
       device.gpuCoreCount = cores;
       device.memoryBytesPerSecond = kBytesPerSecondPerCore * device.gpuCoreCount;
       const ops::ExecutionPlans plans(device, ops::Int8Activations::On);
       const auto scratch = model::DecodeArena::linearScratchSize(geometry, plans);
-      for (const auto &[matrix, laneRows] : matrices)
+      for (const auto &[matrix, laneRows, planOutputs] : matrices)
         for (const uint32_t lanes : checkedLanes(runtimeLanes))
           for (auto epilogue : {ops::LinearEpilogue::None, ops::LinearEpilogue::Residual,
                                 ops::LinearEpilogue::GateUp}) {
             const uint32_t rows = std::min(lanes * laneRows, geometry.target.stepRows());
             if (epilogue == ops::LinearEpilogue::GateUp && rows > ops::kMaximumDecodeTileRows) continue;
-            const auto need = plans.decodeLinear().plan({matrix, rows, epilogue}).scratchSize();
+            const ops::LinearMatrix planned{planOutputs ? planOutputs : matrix.outputSize, matrix.inputSize};
+            const auto need = ops::Linear::plan({matrix, rows, epilogue},
+                                                plans.decodeLinear().plan({planned, rows, epilogue}).configuration(),
+                                                ops::FloatOutput::BFloat16)
+                                  .scratchSize();
             require(scratch.input >= need.input && scratch.sums >= need.sums && scratch.partials >= need.partials &&
                         scratch.counters >= need.counters,
-                    "decode arena scratch below a lane's plan");
+                    "decode arena scratch of " + std::to_string(runtimeLanes) + " lanes below a lane's plan: Apple" +
+                        std::to_string(family) + ", " + std::to_string(cores) + " cores, N " +
+                        std::to_string(matrix.outputSize) + ", K " + std::to_string(matrix.inputSize) + ", " +
+                        std::to_string(rows) + " rows, epilogue " + std::to_string(unsigned(epilogue)));
           }
     }
   }
 }
 
-// A decode step of any rows its lanes may give it, up to 128 at eight lanes,
-// finds its MoE plan's workspace in the decode arena: past 32 rows the 35B's
-// and the 122B's plans take 32-row expert tiles, whose 274 tiles at 64 rows a
-// bound of four lanes of 8 rows did not hold.
+// A draft step's logits, a block of the head's rows of its lanes' narrowest
+// vocabulary and one of those each wider one adds (DFlashDraft::addHead), lie
+// in the decode arena's slice of its lanes whatever vocabularies they take:
+// most where every lane proposes from the whole one.
+void checkDraftLogits(const model::LoadedModel &loaded) {
+  const auto geometry = model::RuntimeGeometry::from(loaded, kv::Format::Int8, ops::GdnStateFormat::Float32,
+                                                     model::StreamedParts::loaded(loaded),
+                                                     model::ExecutionLimits::maximumBatchWidth);
+  const auto &target = geometry.target;
+  const uint32_t narrow = target.narrowDraftVocabulary.columns(target.vocabularySize),
+                 subset = target.draftVocabulary.columns(target.vocabularySize);
+  for (uint32_t family : {9U, 10U, 11U})
+    for (uint32_t cores : {10U, 20U, 60U, 64U, 80U}) {
+      DeviceCapabilities device;
+      device.appleGpuFamily = family;
+      device.gpuCoreCount = cores;
+      device.memoryBytesPerSecond = kBytesPerSecondPerCore * cores;
+      const ops::ExecutionPlans plans(device, ops::Int8Activations::On);
+      const uint64_t share = model::decodeTensorBytes(geometry, plans)[uint32_t(model::DecodeTensor::Logits)];
+      for (uint32_t lanes = 1; lanes <= model::ExecutionLimits::maximumBatchWidth; ++lanes) {
+        uint64_t bytes = 0;
+        for (const uint32_t columns : {narrow, subset - narrow, target.vocabularySize - subset})
+          for (ops::ProjectionShape shape : target.decodeProjections)
+            if (shape.outputSize == subset && shape.inputSize == target.hiddenSize && !shape.planOutputs) {
+              shape.outputSize = columns;
+              shape.planOutputs = subset;
+              bytes += uint64_t{plans.decodeLinear().headStorageRows(lanes * model::kDraftProposalTokens, shape)} *
+                       columns * sizeof(float);
+            }
+        require(bytes && bytes <= share * model::decodeTensorLanes(model::DecodeTensor::Logits, lanes),
+                "the decode arena does not hold a draft step's logits of " + std::to_string(lanes) + " lanes");
+      }
+    }
+}
+
+// A decode step of any rows its lanes may give it, up to 128 at eight lanes and
+// a step's most at 32, finds its MoE plan's workspace in the decode arena: past
+// 32 rows the 35B's and the 122B's plans take 32-row expert tiles, whose 274
+// tiles at 64 rows a bound of four lanes of 8 rows did not hold.
 void checkDecodeStepMoe(const model::LoadedModel &loaded) {
-  for (const auto &[lanes, stepRows] : {std::pair{4U, 64U}, {8U, 128U}})
-  for (uint32_t family : {9U, 10U, 11U}) {
+  for (const auto &[lanes, stepRows] : {std::pair{4U, 64U}, {8U, 128U}, {32U, SPLASH_MAXIMUM_STEP_ROWS}})
+  for (const auto [family, cores] : kDevices) {
     const auto geometry = model::RuntimeGeometry::from(loaded, kv::Format::Int8, ops::GdnStateFormat::Float32,
                                                        model::StreamedParts::loaded(loaded), lanes);
     DeviceCapabilities device;
     device.appleGpuFamily = family;
-    device.gpuCoreCount = 20;
+    device.gpuCoreCount = cores;
     device.memoryBytesPerSecond = kBytesPerSecondPerCore * device.gpuCoreCount;
     const ops::ExecutionPlans plans(device, ops::Int8Activations::On);
     const model::TargetRows step = model::decodeTargetRows(geometry, plans);
@@ -484,17 +554,17 @@ void checkDecodeStepMoe(const model::LoadedModel &loaded) {
 
 // A decode step holds a verify block a lane, 64 rows at four lanes, up to a
 // step's most (ExecutionLimits::stepRows); past one decode tile's 64 its
-// projections run the staged tile's two row groups, which store 96 rows at
+// projections run the decode tiles' row groups, which store up to 96 rows at
 // five and six lanes and 128 at seven and eight, so the decode arena's row
 // tensors and its target tensors hold the storage of every plan over the
 // step's rows on a decode step's plans: the target's projections, the
 // vocabulary head and the draft's context projections, on every device family.
 void checkDecodeStepRows(const model::LoadedModel &loaded) {
   const model::StreamedParts parts = model::StreamedParts::loaded(loaded);
-  for (uint32_t family : {9U, 10U, 11U}) {
+  for (const auto [family, cores] : kDevices) {
     DeviceCapabilities device;
     device.appleGpuFamily = family;
-    device.gpuCoreCount = 20;
+    device.gpuCoreCount = cores;
     device.memoryBytesPerSecond = kBytesPerSecondPerCore * device.gpuCoreCount;
     const ops::ExecutionPlans plans(device, ops::Int8Activations::On);
     // The most rows the plans over a step of `rows` rows store.
@@ -520,8 +590,9 @@ void checkDecodeStepRows(const model::LoadedModel &loaded) {
       require(storage(geometry, rows) <= held, "the decode arena does not hold the storage of a step of " +
                                                    std::to_string(lanes) + " lanes' plans on Apple" +
                                                    std::to_string(family));
-      // Past the decode tiles' rows, up to a step's most, the plans run the
-      // prefill tile, whose whole tiles stepStorageRows holds.
+      // Past the staged tile's two row groups, up to a step's most, the plans
+      // store at most the prefill tile's whole tiles, which stepStorageRows
+      // holds.
       if (lanes == model::kLaneCount)
         for (uint32_t most = ops::kMaximumStagedRows + 1; most <= model::ExecutionLimits::maximumStepRows; ++most)
           require(storage(geometry, most) <= model::stepStorageRows(most),
@@ -530,6 +601,12 @@ void checkDecodeStepRows(const model::LoadedModel &loaded) {
     }
   }
 }
+
+// A stream of experts whose loads add nothing.
+struct NoLoads final : ops::MoeExpertStream {
+  void addLoad(metal::CommandGraph &, std::span<const ops::MoeLoadPart>, uint32_t,
+               const std::function<void()> &) const override {}
+};
 
 // Qwen4 oQ6h has both affine and trellis blocks. They share a plan, but
 // only the trellis block may dispatch the matrix kernels.
@@ -544,8 +621,7 @@ void checkMixedTrellisExperts() {
       const uint32_t rows = shared ? n : n * layout.experts;
       if (block == &plain)
         return ops::QuantizedSegment::planes(shared ? GGUF_FMT_AF8G128 : GGUF_FMT_AF8G64, rows, k, {}, {}, {});
-      return ops::QuantizedSegment{.outputSize = rows, .inputSize = k, .formatId = GGUF_FMT_COUNT,
-          .layout = ops::QuantizedSegment::Layout::Trellis, .trellisCode = TrellisT6, .rotIn = k, .rotOut = 128};
+      return trellisSegment(rows, k);
     };
     block->gate = block->up = {projection(512, 2048, false), projection(512, 2048, true)};
     block->down = {projection(2048, 512, false), projection(2048, 512, true)};
@@ -573,10 +649,7 @@ void checkMixedTrellisExperts() {
   rejects([&] { ops::MoE::addExpertOutputs(graph, {}, plain, mixed); }, "an address table needs a buffer",
           "an affine layer skipped its expert chunks under a mixed plan");
   require(graph.dispatches().back().pipelineName.starts_with("moe_expert_gguf"), "mixed plan lost affine experts");
-  struct Stream final : ops::MoeExpertStream {
-    void addLoad(metal::CommandGraph &, std::span<const ops::MoeLoadPart>, uint32_t,
-                 const std::function<void()> &) const override {}
-  } stream;
+  const NoLoads stream;
   plain.stream = &stream;
   check(&trellis, &plain, true);
   check(&plain, &trellis, true);
@@ -587,9 +660,9 @@ void checkMixedTrellisExperts() {
 // dense prefill runs the int8 tile and the chunk has more rows than the
 // decode tiles' 64. The kernel-selection golden pins the plan lines of each
 // device, format set and row count with them on; this checks what it does
-// not hold: experts streamed take no int8 passes, and `--activations bf16`
-// keeps a chunk the passes would take on its staged experts' exact
-// activations, with no int8 scratch.
+// not hold: experts streamed take no int8 passes, which refuse them, and
+// `--activations bf16` keeps a chunk the passes would take on its experts'
+// exact activations, with no int8 scratch.
 void checkMoeInt8Passes(const model::LoadedModel &loaded) {
   const auto geometry = model::RuntimeGeometry::from(loaded, kv::Format::Int8, ops::GdnStateFormat::Float32);
   // Experts in the int8 tile's formats take the passes as the start keeps
@@ -625,10 +698,16 @@ void checkMoeInt8Passes(const model::LoadedModel &loaded) {
               "a MoE plan of Apple" + std::to_string(family) + " with bf16 activations of " +
                   std::to_string(rows) + " rows runs int8 passes");
     }
-    require(taken && int8.moe(shape, geometry.target.moeRouterFormat, SPLASH_PREFILL_TOKEN_BUDGET, ops::StepKind::Prefill)
-                         .configuration()
-                         .int8Passes,
+    const ops::MoePlan widest =
+        int8.moe(shape, geometry.target.moeRouterFormat, SPLASH_PREFILL_TOKEN_BUDGET, ops::StepKind::Prefill);
+    require(taken && widest.configuration().int8Passes,
             "no chunk of Apple" + std::to_string(family) + " takes the int8 passes with int8 activations on");
+    const NoLoads stream;
+    ops::BlockMoeWeights streamed;
+    streamed.stream = &stream;
+    metal::CommandGraph graph;
+    rejects([&] { ops::MoE::addRouting(graph, {}, streamed, widest); }, "has no passes for streamed experts",
+            "an int8 plan routed a streamed block, whose bf16 passes it holds no grouped rows for");
   }
 }
 
@@ -639,10 +718,10 @@ void checkMoeInt8Passes(const model::LoadedModel &loaded) {
 // use (RuntimeArenas.cpp, decodeArenaBytes).
 void checkDecodeArenaPages(const model::LoadedModel &loaded) {
   const auto geometry = model::RuntimeGeometry::from(loaded, kv::Format::Int8, ops::GdnStateFormat::Float32);
-  for (uint32_t family : {9U, 10U, 11U}) {
+  for (const auto [family, cores] : kDevices) {
     DeviceCapabilities device;
     device.appleGpuFamily = family;
-    device.gpuCoreCount = 20;
+    device.gpuCoreCount = cores;
     device.memoryBytesPerSecond = kBytesPerSecondPerCore * device.gpuCoreCount;
     const ops::ExecutionPlans plans(device, ops::Int8Activations::On);
     const ops::LinearScratchSize linear = model::DecodeArena::linearScratchSize(geometry, plans);
@@ -665,14 +744,14 @@ void checkDecodeArenaPages(const model::LoadedModel &loaded) {
 // and Apple11's, are what model::plannedDecodeBytes and plannedPrefillBytes
 // give a runtime of four lanes on 20 cores, which the planning of more lanes
 // leaves as they are. A dense target's prefill arena holds its two half
-// chunks' group cell, one GDN layer's state (3.26 MB on Qwen3.8-27B). The
-// 20-core Apple10 (an M5 Pro) runs a MoE target's chunks whose routes average
-// 64 an expert on 64-row expert tiles (the 35B's 2048 rows), whose scratch
-// holds 32 grouped rows more past the routes than the 32-row tiles' (160 KiB).
-// Apple9's prefill arena holds the split partials of its chunks' staged plans
-// of up to 128 rows (kApple9PrefillDecodeTileRows), against 64 on Apple10 and
-// Apple11: 6.4 MB more on the 35B, 8.5 MB on Flash-Next, 4.7 MB on
-// Inkling-2-Mini and none on the 27B than at 64 rows. Flash-Next's decode
+// chunks' group cell, one GDN layer's state (3.26 MB on Qwen3.8-27B). A MoE
+// target's chunks gather their routes' rows on Apple9 (75 MB at the 35B's 2048
+// rows), and on every GPU where its experts are oQh ones; Apple10's and
+// Apple11's others read them in place (MoePlan::readsInPlace). Apple9's
+// also holds the split partials of its chunks' staged plans of up to 128 rows
+// (kApple9PrefillDecodeTileRows), against 64 on Apple10 and Apple11: 6.4 MB
+// more on the 35B, 8.5 MB on Flash-Next, 4.7 MB on Inkling-2-Mini and none on
+// the 27B than at 64 rows. Flash-Next's decode
 // arena, whose context reaches sharded block selection (past 128K tokens),
 // holds its selection scratch: 131,104 B a row, 8.4 MB at four lanes' 64 rows;
 // its decode and prefill arenas each hold its mix norms' dot parts and
@@ -706,11 +785,13 @@ void checkArenasHoldTheirLanes(const char *name, const model::LoadedModel &loade
                 std::to_string(model::plannedDecodeBytes(four, familyPlans)) + " and " +
                 std::to_string(model::plannedPrefillBytes(four, familyPlans)) + " bytes)");
   }
-  // The checked lane counts on every device family: arenas that grow with the
+  // The checked lane counts on every device: arenas that grow with the
   // lanes, the draft's row tensors of at least the lanes (the default's four
   // at four), and a step of its most rows (ExecutionLimits::stepRows).
-  for (uint32_t family : {9U, 10U, 11U}) {
+  for (const auto [family, cores] : kDevices) {
     device.appleGpuFamily = family;
+    device.gpuCoreCount = cores;
+    device.memoryBytesPerSecond = kBytesPerSecondPerCore * cores;
     const ops::ExecutionPlans familyPlans(device, ops::Int8Activations::On);
     uint64_t fewer = 0;
     for (const uint32_t lanes : checkedLanes(model::ExecutionLimits::maximumBatchWidth)) {
@@ -722,7 +803,7 @@ void checkArenasHoldTheirLanes(const char *name, const model::LoadedModel &loade
                   (lanes != model::ExecutionLimits::defaultLanes || held == lanes) &&
                   model::decodeTargetRows(geometry, familyPlans).rows >= geometry.target.stepRows(),
               std::string(name) + "'s arenas of " + std::to_string(lanes) + " lanes on Apple" +
-                  std::to_string(family) + " do not hold their lanes");
+                  std::to_string(family) + ", " + std::to_string(cores) + " cores, do not hold their lanes");
       fewer = decode;
     }
   }
@@ -1204,7 +1285,7 @@ void checkPrefillAttentionHistory() {
   const kv::Layout &layout = geometry.target.kvLayout;
   const auto splitsAfter = [&](uint32_t history) {
     const std::array chunk{ops::PagedAttention::chunkParams(history, 300, 320, (history + 300 + 31) / 32)};
-    return plans.attention(chunk, heads, layout, plans.sequenceAttentionWorkspace(heads, layout))
+    return plans.attention(chunk, heads, layout, plans.sequenceAttentionWorkspace(heads, layout), ops::StepKind::Prefill)
         .sequences()[0]
         .splits;
   };
@@ -1237,19 +1318,23 @@ int main() {
     checkDenseHalves();
     checkPrefillInt8Scratch();
     checkFamilyActivations();
+    checkDraftLogits(loadedModel<model::Qwen3_8Weights>());
+    checkDraftLogits(loadedModel<model::Qwen3_6MoeWeights>());
     checkLaneScratch(loadedModel<model::Qwen3_8Weights>());
     checkLaneScratch(loadedModel<model::Qwen3_6MoeWeights>());
     checkLaneScratch(loadedModel<model::Qwen3_6MoeWeights>(model::kQwen3_5_122BLayout, test::qwen3_5_122BDraft()));
     // Decode arenas: a layer's transient tensors share one region by phase (TargetArena), and the draft
     // selector's partial ids and values are sized for its most shards (32), two buffers of four lanes' 28 positions.
-    checkArenasHoldTheirLanes("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>(), {215'171'072, 196'444'160},
+    checkArenasHoldTheirLanes("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>(), {139'706'368, 120'979'456},
                               {467'058'688, 448'331'776, 448'331'776});
-    checkArenasHoldTheirLanes("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>(), {159'399'936, 152'780'800},
-                              {295'256'064, 282'378'240, 282'214'400});
+    checkArenasHoldTheirLanes("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>(), {109'101'056, 102'481'920},
+                              {295'256'064, 231'063'552, 231'063'552});
+    checkArenasHoldTheirLanes("Qwen3.6-35B-A3B of oQh experts", trellisExperts(), {109'068'288, 102'449'152},
+                              {316'522'496, 303'693'824, 303'480'832});
     checkArenasHoldTheirLanes("Qwen3.8-Flash-Next", loadedModel<model::Qwen4ExpWeights>(),
-                              {233'897'984, 225'968'128}, {786'153'472, 769'769'472, 769'769'472});
+                              {233'897'984, 225'968'128}, {786'153'472, 670'531'584, 670'531'584});
     checkArenasHoldTheirLanes("Inkling-2-Mini", loadedModel<model::Inkling2LoopWeights>(),
-                              {183'205'888, 179'879'936}, {571'015'168, 563'183'616, 562'970'624});
+                              {183'205'888, 179'879'936}, {571'015'168, 489'422'848, 489'422'848});
     checkShardedSelectionScratch();
     checkTargetArenaTransientAliasing("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>());
     checkTargetArenaTransientAliasing("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>());

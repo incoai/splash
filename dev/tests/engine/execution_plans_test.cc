@@ -117,21 +117,31 @@ void baselinePlans() {
       for (uint32_t rows = 1; rows <= 2048; ++rows)
         for (const uint32_t history : {0U, 32768U, 1'000'000U}) {
           const std::array sequence{sequenceOf(history, rows)};
-          covers(chunk, plans.attention(sequence, queryHeads, kvLayout, chunk).workspace(), 1, attentionFields);
+          covers(chunk, plans.attention(sequence, queryHeads, kvLayout, chunk, StepKind::Prefill).workspace(), 1,
+                 attentionFields);
         }
-      const auto stride = plans.laneAttentionWorkspace(queryHeads, kvLayout);
+      const auto stride = plans.stepAttentionWorkspace(queryHeads, kvLayout, 1);
       for (uint32_t lanes = 1; lanes <= 4; ++lanes) {
         const std::array<uint32_t, 4> histories{0, 31, 2048, 8192};
         const auto chunks = lanesAfter(std::span(histories).first(lanes));
-        const auto selected = plans.attention(chunks, queryHeads, kvLayout, workspaceOf(stride, lanes));
-        require(std::ranges::all_of(selected.sequences(), [](const auto &lane) { return lane.splits == 32; }) &&
-                    selected.dispatches().size() == 1,
-                "a decode step's lanes no longer attend in one dispatch of 32 splits");
-        covers(stride, selected.workspace(), lanes, attentionFields);
+        // A prompt chunk's sequences split as each does alone, as do a decode
+        // step's dense lanes at most, which the device then splits by the rows
+        // they hold (checkListedSplits of paged-attention-plan).
+        const auto apart = plans.attention(chunks, queryHeads, kvLayout, workspaceOf(stride, lanes), StepKind::Prefill);
+        require(std::ranges::all_of(apart.sequences(), [](const auto &one) { return one.splits == 32; }) &&
+                    apart.dispatches().size() == 1,
+                "a chunk's short sequences no longer attend in one dispatch of 32 splits each");
+        const auto workspace = plans.stepAttentionWorkspace(queryHeads, kvLayout, lanes);
+        const auto step = plans.attention(chunks, queryHeads, kvLayout, workspace, StepKind::Decode);
+        require(std::ranges::all_of(step.sequences(), [](const auto &lane) { return lane.splits == 32; }) &&
+                    step.stepSplits().has_value() == (lanes > 1) && step.dispatches().size() == 1,
+                "a decode step's lanes do not share the device in one dispatch");
+        covers(stride, apart.workspace(), lanes, attentionFields);
+        covers(workspace, step.workspace(), 1, attentionFields);
       }
       {
         const std::array<uint32_t, 1> deep{131072};
-        const auto scaled = plans.attention(lanesAfter(deep), queryHeads, kvLayout, stride);
+        const auto scaled = plans.attention(lanesAfter(deep), queryHeads, kvLayout, stride, StepKind::Decode);
         require(scaled.sequences()[0].splits == kv::kAttentionMaximumSplits,
                 "a decode lane's splits did not scale with history");
         covers(stride, scaled.workspace(), 1, attentionFields);
@@ -198,7 +208,7 @@ void int8ActivationsSetting() {
     const auto queries = [&](const ExecutionPlans &plans, kv::ChunkedPrefillParams sequence) {
       const std::array sequences{sequence};
       const auto plan = plans.attention(sequences, 16, layout,
-                                        plans.sequenceAttentionWorkspace(16, layout));
+                                        plans.sequenceAttentionWorkspace(16, layout), StepKind::Prefill);
       return int8Queries(plan.splitPipeline());
     };
     require(queries(on, sequenceOf(32768, 64)) == int8 && !queries(off, sequenceOf(32768, 64)) &&
@@ -235,7 +245,7 @@ void draftPlans() {
 }
 
 // A decode step's plans take no int8 prefill path whatever its rows
-// (StepKind): at 65, 96 and 128 rows, five to eight lanes, a 27B-shaped
+// (StepKind): at 65, 96, 128 and 192 rows, five lanes or more, a 27B-shaped
 // af4g64 projection runs the matrix tile's row groups in bf16 activations in
 // each epilogue where a prefill chunk of those rows runs the int8 prefill tile
 // on Apple10 and Apple11, and a
@@ -250,7 +260,7 @@ void decodeStepsRoundNoActivations() {
   const UnitFormats rotated{.registerTakes = false, .weightBits16 = 34, .decodeInt8Takes = true};
   for (uint32_t family : {10U, 11U}) {
     const ExecutionPlans plans(device(family), Int8Activations::On);
-    for (const uint32_t rows : {65U, 96U, 128U}) {
+    for (const uint32_t rows : {65U, 96U, 128U, 192U}) {
       for (const auto epilogue : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::UpWithGate})
         require(plans.linear().plan(af4, rows, epilogue).configuration().tile == LinearTile::GgufPrefillInt8 &&
                     plans.decodeLinear().plan(af4, rows, epilogue).configuration().tile == LinearTile::GgufMatrix,
@@ -272,15 +282,16 @@ void decodeStepsRoundNoActivations() {
   }
 }
 
-// MoE plans run the three expert passes on staged tiles on every GPU: a
-// verify block's 9 to 16 rows in place on 16-row tiles on Apple10 and
-// Apple11, each expert's routes one tile; otherwise, Apple9's verify block
-// among them, 8-row tiles while a step's routes average at most one row per
-// expert, as a decode step's of up to four lanes do, 32-row tiles past that.
+// MoE plans' expert tiles on every GPU: a verify block's 9 to 16 rows in
+// place on 16-row tiles on Apple10 and Apple11, each expert's routes one
+// tile; otherwise, Apple9's verify block among them, 8-row tiles while a
+// step's routes average at most one row per expert, as a decode step's of up
+// to four lanes do, 32-row tiles past that.
 void ggufMoePlans() {
   const MoeShape shape = routedShape;
   // A GPU family and the cores its device reports (none: kAssumedGpuCores).
-  for (const auto [family, reportedCores] : {std::pair{9U, 0U}, {9U, 11U}, {9U, 10U}, {10U, 0U}, {11U, 0U}}) {
+  for (const auto [family, reportedCores] :
+       {std::pair{9U, 0U}, {9U, 11U}, {9U, 10U}, {9U, 60U}, {9U, 80U}, {10U, 0U}, {11U, 0U}}) {
     DeviceCapabilities capabilities = device(family);
     capabilities.gpuCoreCount = reportedCores;
     ExecutionPlans plans(capabilities, Int8Activations::On);
@@ -319,32 +330,33 @@ void ggufMoePlans() {
     require(plans.moeWorkspace(shape, kRouterFormat, 2048, StepKind::Prefill) == devicePlans,
             "GGUF MoE prefill bound is not the bound of the device's plans");
   }
-  // The M5 Pro (Apple10, 16 to 31 cores) runs a prefill chunk whose routes
-  // average MoeCalibration::wideTileRoutes or more an expert on 64-row tiles:
-  // from 20 cores 64 (2048 rows of 8 of 256 experts, 1024 of 8 of 128), on the
-  // 16-core 128 (2048 rows of 8 of 128 alone). Its decode steps and shorter
-  // chunks run as every GPU's do; the 10-core M5, the M5 Max, the M6 and
-  // Apple9 keep 32-row tiles. The prefill bound holds the 64-row plans.
-  MoeShape eightOf128 = shape;
-  eightOf128.experts = 128;
+  // The M5 Pro from 20 cores (Apple10, up to 31) runs a prefill chunk whose
+  // routes average MoeCalibration::wideTileRoutes (64) or more an expert on
+  // 64-row tiles, 2048 rows of 8 of 256 experts, where its experts keep the
+  // staged passes (oQh ones, MoeShape::trellisExperts); others' run the matrix
+  // tile on 32-row ones. Its decode steps and shorter chunks run as every GPU's
+  // do; the 16-core, the 10-core M5, the M5 Max, the M6 and Apple9 keep 32-row
+  // tiles. The prefill bound holds the 64-row plans.
+  MoeShape oqh = shape, codes = shape;
+  oqh.trellisExperts = true;
+  codes.experts = 128;
   // Flint's routing (a sigmoid router's top 6 of 256 experts and two ungated
-  // shared slices), whose chunks average at most 48 routes an expert, takes
-  // 64-row tiles on no device, and a plan of it on them throws: its passes
-  // have no 64-row kernels.
+  // shared slices) takes 64-row tiles on no device, and a plan of it on them
+  // throws, as one of any routing but one shared slice's: its passes have no
+  // 64-row kernels.
   MoeShape flint = shape;
   flint.expertsPerToken = 6;
   flint.router = MoeRouter::SigmoidNormalized;
   flint.sharedSlices = 2;
   flint.sharedGate = false;
   for (const auto [family, cores] : {std::pair{10U, 16U}, {10U, 19U}, {10U, 20U}, {10U, 31U}, {10U, 10U}, {10U, 32U},
-                                     {10U, 40U}, {11U, 20U}, {9U, 20U}}) {
+                                     {10U, 40U}, {10U, 64U}, {10U, 80U}, {11U, 20U}, {9U, 20U}, {9U, 80U}}) {
     DeviceCapabilities capabilities = device(family);
     capabilities.gpuCoreCount = cores;
     const ExecutionPlans plans(capabilities, Int8Activations::On);
-    const bool pro = family == 10 && cores >= 16 && cores < 32, sixtyFour = pro && cores >= 20;
+    const bool sixtyFour = family == 10 && cores >= 20 && cores < 32;
     for (const uint32_t rows : {33U, 1024U, 2047U, 2048U})
-      for (const auto &[block, wide] : {std::pair{shape, sixtyFour && rows == 2048},
-                                        {eightOf128, (sixtyFour && rows >= 1024) || (pro && rows == 2048)}})
+      for (const auto &[block, wide] : {std::pair{oqh, sixtyFour && rows == 2048}, {codes, false}})
         require(plans.moe(block, kRouterFormat, rows, StepKind::Prefill).tileRows() == (wide ? 64U : 32U),
                 "GGUF MoE prefill plan of " + std::to_string(block.experts) + " experts on Apple" +
                     std::to_string(family) + ", " + std::to_string(cores) + " cores, at " + std::to_string(rows) +
@@ -353,7 +365,7 @@ void ggufMoePlans() {
       require(plans.moe(flint, kRouterFormat, rows, StepKind::Prefill).tileRows() <= 32,
               "Flint's MoE prefill plan on Apple" + std::to_string(family) + ", " + std::to_string(cores) +
                   " cores, at " + std::to_string(rows) + " rows runs 64-row tiles");
-    for (const MoeShape &block : {shape, eightOf128}) {
+    for (const MoeShape &block : {oqh, codes}) {
       for (uint32_t lanes = 1; lanes <= 4; ++lanes)
         require(plans.moe(block, kRouterFormat, lanes * 16, StepKind::Decode).tileRows() <= 32,
                 "a GGUF MoE decode plan runs 64-row tiles");
@@ -362,8 +374,12 @@ void ggufMoePlans() {
              kMoeWorkspaceFields);
     }
   }
-  rejects([&] { (void)MoE::plan(flint, 2048, MoeConfig{MoeExpertTile::M64}); },
-          "no 64-row passes for two shared slices", "a MoE plan of two shared slices on 64-row tiles was accepted");
+  MoeShape unshared = flint;
+  unshared.sharedSlices = 0;
+  for (const MoeShape &block : {flint, unshared})
+    rejects([&] { (void)MoE::plan(block, 2048, MoeConfig{MoeExpertTile::M64}); },
+            "64-row passes run one shared slice alone",
+            "a MoE plan of " + std::to_string(block.sharedSlices) + " shared slices on 64-row tiles was accepted");
 }
 
 // A dense tile of a sequence of more than one tile takes a history split per
@@ -377,13 +393,14 @@ void prefillSplitsFollowTheDeviceRow() {
     uint32_t rows, history, small, other;
   };
   for (const auto [rows, history, small, other] : {Expected{512, 4096, 2, 4}, Expected{64, 32768, 16, 32}})
-    for (const auto [family, cores] : {std::pair{9U, 10U}, {9U, 1U}, {9U, 11U}, {9U, 40U}, {10U, 12U}, {10U, 32U}}) {
+    for (const auto [family, cores] :
+         {std::pair{9U, 10U}, {9U, 1U}, {9U, 11U}, {9U, 40U}, {9U, 80U}, {10U, 12U}, {10U, 32U}, {10U, 80U}}) {
       DeviceCapabilities capabilities = device(family);
       capabilities.gpuCoreCount = cores;
       const ExecutionPlans plans(capabilities, Int8Activations::On);
       const std::array sequence{sequenceOf(history, rows)};
       const uint32_t splits =
-          plans.attention(sequence, 16, layout, plans.sequenceAttentionWorkspace(16, layout))
+          plans.attention(sequence, 16, layout, plans.sequenceAttentionWorkspace(16, layout), StepKind::Prefill)
               .sequences()[0]
               .splits;
       require(splits == (family == 9 && cores <= 10 ? small : other),
@@ -463,9 +480,14 @@ void memoryRates() {
 void workspaceBounds() {
   const ExecutionPlans plans(device(), Int8Activations::On);
   const std::array<uint32_t, 3> histories{31, 32, 32769};
-  const auto verify = plans.laneAttentionWorkspace(24, attentionShapes[0].layout);
-  const auto exact = plans.attention(lanesAfter(histories), 24, attentionShapes[0].layout, workspaceOf(verify, 3));
-  require(exact.sequences().size() == 3 && exact.sequences()[1].splits == 32 && exact.sequences()[2].splits == 65,
+  const auto verify = plans.stepAttentionWorkspace(24, attentionShapes[0].layout, 1);
+  // Lanes after 31, 32 and 32,769 tokens read 2, 2 and 1,025 pages, the last
+  // at up to 65 splits.
+  const auto exact = plans.attention(lanesAfter(histories), 24, attentionShapes[0].layout,
+                                     plans.stepAttentionWorkspace(24, attentionShapes[0].layout, 3), StepKind::Decode);
+  require(exact.sequences().size() == 3 && exact.stepSplits() && exact.stepSplits()->pages[0] == 2 &&
+              exact.stepSplits()->pages[1] == 2 && exact.stepSplits()->pages[2] == 1025 &&
+              exact.stepSplits()->most_splits[0] == 32 && exact.stepSplits()->most_splits[2] == 65,
           "a decode step's plan did not resolve one history per lane");
   require(verify.partialsBytes ==
                   uint64_t{8} * kv::kAttentionMaximumSplits * 24 * 256 * 4 &&
@@ -501,15 +523,21 @@ void workspaceBounds() {
 void invalidLookupsAndContextEdges() {
   const ExecutionPlans plans(device(), Int8Activations::On);
   const auto kvLayout = attentionShapes[0].layout;
-  const auto workspace = workspaceOf(plans.laneAttentionWorkspace(24, kvLayout), SPLASH_MAXIMUM_BATCH_WIDTH);
+  const auto workspace = workspaceOf(plans.stepAttentionWorkspace(24, kvLayout, 1), SPLASH_MAXIMUM_BATCH_WIDTH);
   std::array<uint32_t, SPLASH_MAXIMUM_BATCH_WIDTH + 1> histories{};
   for (uint32_t lane = 0; lane < histories.size(); ++lane) histories[lane] = lane;
   for (const size_t lanes : {size_t{0}, histories.size()})
-    rejects([&] { (void)plans.attention(lanesAfter(std::span(histories).first(lanes)), 24, kvLayout, workspace); },
+    rejects([&] {
+      (void)plans.attention(lanesAfter(std::span(histories).first(lanes)), 24, kvLayout, workspace, StepKind::Decode);
+    },
             "invalid attention sequences", "an attention of no sequences or past a batch was accepted");
-  rejects([&] { (void)plans.attention(lanesAfter(std::span(histories).first(1)), 24, {}, workspace); },
+  rejects([&] {
+    (void)plans.attention(lanesAfter(std::span(histories).first(1)), 24, {}, workspace, StepKind::Decode);
+  },
           "no KV store kernel for layout", "an attention plan of an empty KV layout was accepted");
-  rejects([&] { (void)plans.attention(lanesAfter(std::span(histories).first(1)), 24, kvLayout, {}); },
+  rejects([&] {
+    (void)plans.attention(lanesAfter(std::span(histories).first(1)), 24, kvLayout, {}, StepKind::Decode);
+  },
           "the attention workspace holds no sequence's splits", "an attention plan without a workspace was accepted");
   rejects([&] { (void)PagedAttention::workspace(0, 24, kvLayout); }, "invalid attention workspace slots",
           "a workspace of no tile splits was accepted");
@@ -524,7 +552,7 @@ void invalidLookupsAndContextEdges() {
   rejects([&] { (void)plans.draftAttentionWorkspacePerLane({}); },
           "unsupported compiled draft attention shape", "a draft workspace of an empty shape was accepted");
   std::array<uint32_t, 1> edge{kv::kMaximumPhysicalTokens - 8};
-  const auto finalVerify = plans.attention(lanesAfter(edge), 24, kvLayout, workspace);
+  const auto finalVerify = plans.attention(lanesAfter(edge), 24, kvLayout, workspace, StepKind::Decode);
   require(finalVerify.sequences()[0].splits == kv::kAttentionMaximumSplits,
           "valid final physical decode rows were rejected");
   ++edge[0];
@@ -551,7 +579,7 @@ void draftGateUpScratch() {
   };
   bool tallerTile = false;
   for (uint32_t family : {9U, 10U, 11U})
-    for (uint32_t cores : {8U, 10U, 12U, 14U, 16U, 18U, 20U, 30U, 32U, 40U, 60U, 80U}) {
+    for (uint32_t cores : {8U, 10U, 12U, 14U, 16U, 18U, 20U, 30U, 32U, 40U, 60U, 64U, 80U}) {
       DeviceCapabilities value = device(family);
       value.gpuCoreCount = cores;
       const ExecutionPlans plans(value, Int8Activations::On);
@@ -607,8 +635,8 @@ void precisionLineNamesWhatThePlansSelect() {
   const auto names = [](const std::string &line, const char *clause) {
     return line.find(clause) != std::string::npos;
   };
-  for (const auto &[family, cores] : std::array<std::pair<uint32_t, uint32_t>, 7>{
-           {{9, 40}, {10, 10}, {10, 16}, {10, 32}, {11, 12}, {11, 20}, {10, 20}}}) {
+  for (const auto &[family, cores] : std::array<std::pair<uint32_t, uint32_t>, 9>{
+           {{9, 40}, {9, 80}, {10, 10}, {10, 16}, {10, 32}, {10, 80}, {11, 12}, {11, 20}, {10, 20}}}) {
     DeviceCapabilities gpu = device(family);
     gpu.gpuCoreCount = cores;
     model::forEachFamily([&](const auto &model) {
@@ -638,7 +666,8 @@ void precisionLineNamesWhatThePlansSelect() {
           const std::array sequence{sequenceOf(context - rows, rows)};
           for (const AttentionVariant &variant : paged)
             queries |= plans.attention(sequence, model.attentionQueryHeads, layout,
-                                       plans.sequenceAttentionWorkspace(model.attentionQueryHeads, layout), variant)
+                                       plans.sequenceAttentionWorkspace(model.attentionQueryHeads, layout),
+                                       StepKind::Prefill, variant)
                            .splitPipeline()
                            .find("q8q") != std::string::npos;
           for (const RelativeAttentionVariant &variant : relative)

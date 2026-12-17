@@ -108,6 +108,15 @@ struct MatrixLaw final {
   uint32_t latencyNanoseconds;
   uint32_t partitionInputs;
   uint32_t maximumSplits;
+  // From this many inputs a plan whose last row group runs one fragment walks
+  // its groups in blocks of two (matrixWalkGroups); kNever all in one.
+  uint32_t pairedTailFromInputs;
+  // The most rows of a decode step's plan on the tile by its unit's DecodeWork
+  // (matrixDecodeRows, which holds a unit of few inputs to fewer); past them it
+  // runs the prefill tile, which decodes a weight once for 128 rows where this
+  // tile's groups decode it once for 32 each, but computes its last 128 rows
+  // whole.
+  std::array<uint32_t, kDecodeWorks> decodeRows;
 };
 
 struct ProjectionCalibration final {
@@ -130,8 +139,8 @@ struct ProjectionCalibration final {
   // many rows (a 16-row plan counts 16).
   uint32_t decodeInt8FromRows;
   // A prefill chunk's plans of up to this many rows run the decode tiles at a
-  // decode step's configuration of their rows (past one row group's 64 the
-  // staged tile's two row groups, stagedRowGroups, or the matrix tile's),
+  // decode step's configuration of their rows (past 64 the staged tile's two
+  // row groups, stagedRowGroups, or the matrix tile's, matrixRowGroups),
   // and plans of more the prefill tiles (KernelSelection.cpp decodeTileRows):
   // GGUF_ROW_GROUP_ROWS or GGUF_STAGED_ROWS.
   uint32_t prefillDecodeTileRows;
@@ -148,6 +157,19 @@ struct ProjectionCalibration final {
   // threadgroups than this many per core runs the narrow prefill tile
   // (prefillColumns); 0 never.
   uint32_t narrowPrefillWaves = 0;
+  // The int8 prefill tile walks 16 row tiles down a column before the next from
+  // this many inputs (KernelSelection.cpp int8PrefillWalk); kNever 8 at most.
+  uint32_t int8LongWalkInputs = kNever;
+  // Its threadgroups stack the row tiles of a chunk of 3, 5 or 7
+  // (int8PrefillStack) where a row of stacks holds at least int8StackWaves
+  // threadgroups a core or a core's share of the projection's weights is at
+  // least int8WholeStackWeights of them; and those of an even count in weights
+  // of a byte or more in pairs, 4 everywhere and more by the same waves or
+  // int8PairStackWeights, in Q8_0 of at most int8PairQ80Inputs inputs.
+  uint32_t int8StackWaves = kNever;
+  uint32_t int8WholeStackWeights = kNever;
+  uint32_t int8PairStackWeights = kNever;
+  uint32_t int8PairQ80Inputs = kNever;
 };
 
 struct FloatTileCalibration final {
@@ -169,34 +191,26 @@ struct DenseTileCalibration final {
   uint32_t wideInputs, wideFromHalves;
 };
 
-// A decode step's single-pass tile on a GPU family (AttentionPlanning.hpp
-// decodePassNanoseconds and decodePagesPerSplit): its costs, each a
-// threadgroup's or a core's, fitted to forced splits over streams of layers
-// of distinct K/V.
+// The dense attention tile of a decode step of several lanes on a GPU family,
+// by which the device picks the step's splits (kernels/shared/
+// attention_splits.metal): its costs, each a threadgroup's or a core's, fitted
+// to forced splits over layers of distinct K/V.
 struct DecodeTileCosts final {
   // The tile's threadgroups the GPU keeps resident, every four cores (its
   // registers' and threadgroup memory's share of a core, which need not be a
   // whole number of threadgroups): past them a split waits for a later wave.
   uint32_t residentPerFourCores = 0;
-  // A split's fixed time: the dispatch's launch, its tile's staging and K/V
-  // store, and its partials' publish and arrival (ns).
+  // A split's fixed time: the dispatch's launch, its tile's staging, and its
+  // partials' publish and arrival (ns).
   uint32_t splitNs = 0;
-  // A page's time for a threadgroup alone on the GPU, with bf16 queries and
-  // with INT8, and a biased page's more (ns).
+  // A page's time for a threadgroup alone on the GPU, and what it takes more
+  // for each other of its wave's on its core (ns).
   uint32_t pageNs = 0;
-  uint32_t int8PageNs = 0;
-  uint32_t biasNs = 0;
-  // What a page takes a threadgroup more for each other of its wave's on its
-  // core (ns), and for its wave's share of the DRAM's rate: each threadgroup
-  // of the wave reads its page at this share of it (permille).
   uint32_t corePageNs = 0;
-  uint32_t dramSharePermille = 0;
-  // The last split's combine, a split it combines (ns).
-  uint32_t combineNs = 0;
   // The pages a threadgroup reads from which a step's waves lose their
   // synchrony (0: they keep it): past the resident threadgroups, a step of
   // threadgroups of `per` pages each takes per / (per + queuePages) of its
-  // time as a queue's (decodePassNanoseconds).
+  // time as a queue's.
   uint32_t queuePages = 0;
 };
 
@@ -222,18 +236,16 @@ struct AttentionCalibration final {
   // alone.
   uint32_t decodeThreadgroupsPerFourCores;
   uint32_t decodeWideThreadgroupsPerFourCores;
+  DecodeTileCosts denseDecodeTile;
   // A sparse plan of verify lanes (PagedAttention::plan) runs its tiles in
   // parts, its splits filling this many threadgroups a GPU core where the
   // device is known (`cores`), no more.
   uint32_t sparseVerifyThreadgroupsPerCore;
   // The device's GPU cores (KernelCalibration::cores), which a decode step's
-  // relative attention fills (RelativeAttention::decodeSplits); 0 in a row
-  // no device made.
+  // attention fills (PagedAttention::addStepSplits,
+  // RelativeAttention::decodeSplits); 0 in a row no device made, by which no
+  // decode step of several dense lanes plans.
   uint32_t cores = 0;
-  // The memory rate of the device's class in bytes a second
-  // (KernelCalibration::memoryBytesPerSecond); 0 for a device that reports no
-  // core count.
-  uint64_t memoryBytesPerSecond = 0;
 };
 
 // A decode step's pass on 8-row expert tiles splits K in two partitions
@@ -260,9 +272,18 @@ struct MoeCalibration final {
   // MOE_NARROW_ROWS, the rows the in-place matmul is compiled for, which is
   // also the default, as MoeConfig's.
   uint32_t narrowRows = MOE_NARROW_ROWS;
-  // A prefill chunk on the staged expert passes whose routes average at least
-  // this many an expert runs 64-row expert tiles (MoeExpertTile::M64); kNever
-  // never.
+  // Whether the passes of 32-row expert tiles run the matrix tile
+  // (MoeConfig::matrixTile), the family's (KernelCalibration::of).
+  bool matrixTile = false;
+  // The down threadgroups a core, of one column tile each over the full
+  // expert tiles a step's routes fill, from which a threadgroup of the matrix
+  // tile runs kMoeDownColumnTiles of them in turn (MoeConfig::downColumnTiles),
+  // and the widest intermediate size, a down tile's walk of K, of which it does.
+  uint32_t wideDownFromThreadgroups = 256;
+  uint32_t wideDownInputs = 1024;
+  // A prefill chunk on the staged expert passes (not on the matrix tile) whose
+  // routes average at least this many an expert runs 64-row expert tiles
+  // (MoeExpertTile::M64); kNever never.
   uint32_t wideTileRoutes;
 };
 
@@ -356,7 +377,26 @@ inline constexpr ColumnLaw kColumnLaw{.bits16PerCore = 72, .partitionInputs = 51
 // to 16 rows, its k (32 threadgroups) in IQ3_XXS among them (100 KB in
 // flight), where two partitions took 17% more. Partitions keep two groups a
 // simdgroup.
-inline constexpr MatrixLaw kMatrixLaw{.latencyNanoseconds = 600, .partitionInputs = 512, .maximumSplits = 8};
+//
+// A decode step's plans of Light formats stay on the tile up to 192 rows, of
+// the others up to 128: over the 27B's af4g64 projections it took 22-38% less
+// time than the bf16 prefill tile at 144 to 192 rows on a 32-core M5 Max. On a
+// 16-core M5 Pro it took 5-45% less there in af4g64 and Q8_0 and up to 40% less
+// in Q4_K, level with it only in that format's gate and up at 192 rows; at 224
+// rows 2-19% less, at 256 between 10% less and 6% more. Its Split formats have
+// no one limit: Q5_K's and Q6_K's gate and up (17408 x 5120) took 1-18% more at
+// 96 to 128 rows and 8-16% less at 144, their down (5120 x 17408) 2-15% more
+// and 13-32% less at 144 to 192. On a 12-core M6 af4g64 took 23% less at 160
+// rows and 15% at 192, and from 256 rows on it gained nothing there (Q4_K's
+// gate took 5-8% more). The M6 has a cliff past 192 rows, so a law that raises
+// its rows takes a walk in blocks first: down, its row groups walked all at
+// once, took 22% less time than the prefill tile at 192 rows, 20% more at 256
+// and 3.6 times as long at 384, and with at most 5 MB of its inputs walked at a
+// time 18% and 13% less at 256 and 384. The Split formats are unmeasured there,
+// and the Heavy ones there and on the M5 Pro.
+inline constexpr MatrixLaw kMatrixLaw{
+    .latencyNanoseconds = 600, .partitionInputs = 512, .maximumSplits = 8, .pairedTailFromInputs = kNever,
+    .decodeRows = {192, 128, 128}};
 
 // Apple9's staged tile takes the register tile's tiers of eight partitions:
 // over the 27B and 35B dense shapes they come within 0-9% of each shape's
@@ -474,11 +514,15 @@ inline constexpr uint32_t kApple9ProGpuCores = 20;
 // between take it.
 inline constexpr uint32_t kApple9PrefillDecodeTileRows = GGUF_STAGED_ROWS;
 // Apple10 and Apple11 keep chunks of more than 64 rows on the prefill tiles:
-// their decode step's plan of 65-128 rows, the matrix tile's two row groups,
-// ran 1.3-4.5x faster than the prefill tiles on projections of 640 columns or
-// fewer but took up to 1.6x as long on wider ones (Q8_0 on the int8 prefill
-// tile from 2048 columns 1.1-1.6x, K-quants on the bf16 one from 1.3x faster
-// to 1.4x as long; 12-core M6), so no one row count holds there.
+// their decode step's plan of 65-128 rows, the matrix tile's, ran 1.3-4.5x
+// faster than the prefill tiles on projections of 640 columns or fewer but took
+// up to 1.6x as long on wider ones (Q8_0 on the int8 prefill tile from 2048
+// columns 1.1-1.6x, K-quants on the bf16 one from 1.3x faster to 1.4x as long;
+// 12-core M6), so no one row count holds there. Those ratios are of both sides
+// as they were: the matrix tile in two row groups of half the rows, before its
+// groups of 32 (matrixRowGroups), and the int8 prefill tile before af4g64's
+// early loads, its walk (int8PrefillWalk) and its stacks (int8PrefillStack).
+// Both sides' times have changed, and have not been compared again.
 inline constexpr uint32_t kApple10PrefillDecodeTileRows = GGUF_ROW_GROUP_ROWS;
 
 inline constexpr ProjectionCalibration kApple9Projection{
@@ -516,6 +560,30 @@ inline constexpr ProjectionCalibration kApple9LargeProjection = [] {
   row.narrowPrefillWaves = kApple9LargeNarrowPrefillWaves;
   return row;
 }();
+// The int8 prefill tile's stacks (int8PrefillStack), each against one row tile a
+// threadgroup on the 32-core M5 Max, whose widths stand for other core counts.
+// Whole chunks of 3, 5 and 7 row tiles, over 19 widths of 5120 to 17408
+// columns: from 12 threadgroups a core af4g64, af5g64 and Q8_0 took up to 14%
+// less time and at most 2% more, af8g64 12-22% less. At 8 to 11.2 a core the
+// first three took up to 11% more at K 2048 and 5120 (whether or not the cores
+// divide them: 10 a core +8%, 8.25 +2%), which the rule leaves unstacked, as it
+// does af8g64 of K 5120, which took 4-24% less there.
+// Where K is deep they pay from fewer: 8 and 10 a core of K 17408 took up to
+// 34% less time in the four formats (one of 24 chunks 8% more), 5 and 6, 2.7
+// and 3.2 Mi weights a core, 7% less to 14% more. On the 12-core M6 K 17408
+// took 0-36% less in the four formats at 8 (4.3 Mi) to 13 a core, and af4g64 at
+// 6.7 (3.5 Mi) 6% more at 3 row tiles and 21-25% less at 5 and 7.
+inline constexpr uint32_t kApple10Int8StackWaves = 12;
+inline constexpr uint32_t kApple10Int8WholeStackWeights = 4 << 20;
+// Pairs in 8-bit weights over 50 shapes of K 2048 to 17408 at 1 to 14
+// threadgroups a core, 192 to 2048 rows: the 19 the rule pairs took 2.5% less
+// time on average, 10 of 91 readings over 2% more (at most 7%, 4096 x 8192 at
+// 256 rows), and the 31 it leaves 0.9% more. Pairs do not change how many
+// threadgroups a chunk has, so few columns alone do not lose; a small share of
+// the weights does, as Q8_0 of K 2048 at 2 to 10 a core, up to 15% more. Given
+// up below both bounds: from 512 rows 1-6% on af8g64 of K 4096 to 6144 at 5 and
+// 6 a core (the 27B's 5120 x 6144, 0.94 Mi weights a core, 2-3%).
+inline constexpr uint32_t kApple10Int8PairStackWeights = 1 << 20;
 inline constexpr ProjectionCalibration kApple10Projection{
     .columnSplits = kColumnLaw,
     .registerSplits = TierLaw{kApple10RegisterTiers},
@@ -538,6 +606,9 @@ inline constexpr ProjectionCalibration kApple10Projection{
     // (16-core M5 Pro, measured).
     .prefillInt8 = true,
     .matrixSplits = kMatrixLaw,
+    .int8StackWaves = kApple10Int8StackWaves,
+    .int8WholeStackWeights = kApple10Int8WholeStackWeights,
+    .int8PairStackWeights = kApple10Int8PairStackWeights,
 };
 
 // From 32 cores (the 32-core M5 Max) the staged tile's first wave of a unit of
@@ -574,16 +645,46 @@ inline constexpr ProjectionCalibration kApple10LargeProjection = [] {
   law.wideSaturating = 4;
   row.stagedSplits = law;
   row.narrowPrefillWaves = kApple10LargeNarrowPrefillWaves;
+  // Past 192 rows the 32-core M5 Max's matrix tile still took less time in the
+  // Light formats up to 448 rows (the 27B's af4g64 projections 15% less at
+  // 224, 5% at 256 and 11% at 448, the same at 512), and in the Split ones up
+  // to 192 (DecodeWork).
+  row.matrixSplits->decodeRows = {448, 192, 128};
   return row;
 }();
 
-// Apple11 takes Apple10's row but for the 16-row lane from 4.5 bits: the M6's
-// 16-row tile takes as long a wave as its 8-row tile there (5120-input Q4_K,
-// 12-core M6), so its lanes keep 8 rows; 16 took 10% more on the 27B
-// UD-IQ3_XXS's Q4_K out-projections.
+// The int8 prefill tile's walk of a deep K on the M6: at 512 to 2048 rows of
+// 5120 columns 16 row tiles took 1-9% less time than 8 at K 17408 in af4g64 and
+// 0-3% less in af5g64 and Q8_0, and at K 12288 1-2% less in Q8_0; as long at
+// 8192 and 5120, and up to 1% more at 6144. The 32-core M5 Max took 2-7% more on
+// 16 at K 5120 and 17408 alike and keeps 8, as the other Apple10 GPUs do,
+// unmeasured.
+inline constexpr uint32_t kApple11Int8LongWalkInputs = 12288;
+// Q8_0 row tiles in pairs on the M6, 5120 columns: at K 8192 0-15% less time at
+// 256 to 2048 rows; at 12288 6-7% more at 1024 rows and 9-10% at 2048, and at
+// 17408 4-6% more at 1024 and 1% less to 9% more at 2048 (two and three runs).
+// The bound gives up the 9-10% they took less at 256 rows of both.
+// af8g64 took 3-50% less there from 512 rows, and 9% more at 192 and 2% at 256.
+inline constexpr uint32_t kApple11Int8PairQ80Inputs = 8192;
+
+// Apple11 takes Apple10's row but for four values: those two, the 16-row lane
+// from 4.5 bits and the matrix tile's walk of a deep K. The M6's 16-row tile
+// takes as long a wave as its 8-row tile from there (5120-input Q4_K, 12-core
+// M6), so its lanes keep 8 rows; 16 took 10% more on the 27B UD-IQ3_XXS's Q4_K
+// out-projections. Its matrix tile's walk of a deep K
+// pairs the groups of a plan whose last runs one fragment: that group takes less
+// time a weight than the others, and walked beside two or three of them the
+// 27B's down projection (5120 x 17408, af4g64) took 9-11% longer at 80 rows and
+// 13-17% at 112 than the groups before them on the M6, in blocks of two 1-2%
+// and 18-20% less; at 5120 and 6144 inputs, and on the 32-core M5 Max, one
+// block takes no longer than two.
+inline constexpr uint32_t kApple11PairedTailInputs = 8192;
 inline constexpr ProjectionCalibration kApple11Projection = [] {
   ProjectionCalibration row = kApple10Projection;
   row.sixteenRowWaves = 0;
+  row.int8LongWalkInputs = kApple11Int8LongWalkInputs;
+  row.int8PairQ80Inputs = kApple11Int8PairQ80Inputs;
+  row.matrixSplits->pairedTailFromInputs = kApple11PairedTailInputs;
   return row;
 }();
 
@@ -656,6 +757,19 @@ inline constexpr DenseTileCalibration kApple9DenseTile{0, kNever, 0};
 // 79 threadgroups on both M5 Pros, 16 and 20 cores (80 took one lane 30-46%
 // longer). One lane keeps its own most (RelativeAttention::decodeMostSplits),
 // under its share from 16 cores.
+// The dense tile's costs are fitted to steps of 2 to 64 equal lanes of 1 to 32
+// splits each, after 1,024 to 32,768 tokens and of 6 and 12 rows a lane, of
+// the 27B's, the 35B's, the 122B's and Flint's shapes (199 on each GPU,
+// attention-sweep), and on a 32-core M5 Max to 19 of 8 to 64 lanes after 65,536
+// and 200,000 tokens. These GPUs keep three of its threadgroups a core
+// resident: with up to a third more, whose second wave holds only those, a step
+// took 23% longer at the median on the M5 Max and 32% on a 12-core M6, at most
+// half as long again. Over those steps the splits picked by these costs
+// (kernels/shared/attention_splits.metal) took 0.5% longer than the fastest
+// forced ones on the M5 Max and 1.0% on the M6, 11% and 22% at the worst of
+// them, and over the long histories 0.3%, at most 3%. On a 16-core M5 Pro,
+// which the fit did not see, 84 steps of 2 to 24 lanes of 8 rows took 13-56%
+// less time at them than at each lane's own; other core counts are unmeasured.
 // A sparse verify step's splits fill four threadgroups a core: past them a
 // step's splits only move more partials (verify steps of Qwen4-35B-A3B ran
 // 11-17% faster at four a core than at eight on a 16-core M5 Pro, and 6-8%
@@ -666,6 +780,11 @@ inline constexpr AttentionCalibration kApple10Attention{.pagesPerSplit = 32,
                                                         .boundedRescaleRows = 48,
                                                         .decodeThreadgroupsPerFourCores = 19,
                                                         .decodeWideThreadgroupsPerFourCores = 14,
+                                                        .denseDecodeTile = {.residentPerFourCores = 12,
+                                                                            .splitNs = 48'000,
+                                                                            .pageNs = 4'000,
+                                                                            .corePageNs = 800,
+                                                                            .queuePages = 200},
                                                         .sparseVerifyThreadgroupsPerCore = 4};
 
 // No Apple9 GPU scores INT8 queries: on a 10-core M4 they took 8-12% longer,
@@ -683,7 +802,11 @@ inline constexpr AttentionCalibration kApple10Attention{.pagesPerSplit = 32,
 // 32K tokens ran at 8 to 10 splits within 5% (8 rows 1.81-1.91 ms, 16 rows
 // 2.46-2.58; the old 4 of 16 rows took 3.07), four lanes over 8K tokens 7-8%
 // faster at 8 splits each than at 2 (8 rows 1.81 ms against 1.95, 16 rows
-// 2.47 against 2.64; 10-core M4).
+// 2.47 against 2.64; 10-core M4). The dense tile shows no edge either: its
+// threadgroups of one core take nearly one after the other's time, so a step
+// runs fastest where its splits divide evenly among the cores, and those these
+// costs pick took 0.3% longer than the fastest forced ones and 5% at the worst
+// step (kApple10Attention's steps, on the M4).
 inline constexpr AttentionCalibration kApple9Attention = [] {
   AttentionCalibration row = kApple10Attention;
   row.int8QueriesFromPages = kNever;
@@ -691,6 +814,7 @@ inline constexpr AttentionCalibration kApple9Attention = [] {
   row.boundedRescaleRows = 24;
   row.decodeThreadgroupsPerFourCores = kNever;
   row.decodeWideThreadgroupsPerFourCores = kNever;
+  row.denseDecodeTile = {.residentPerFourCores = 12, .splitNs = 20'000, .pageNs = 8'000, .corePageNs = 7'200};
   return row;
 }();
 
@@ -705,40 +829,28 @@ inline constexpr AttentionCalibration kApple9SmallAttention = [] {
 
 // ---- MoE experts ------------------------------------------------------------
 
-// A prefill chunk's GGUF expert passes dequantize an expert's weights once a
+// A prefill chunk's staged expert passes dequantize an expert's weights once a
 // tile, on 32-row tiles for up to 32 of its rows, on 64-row tiles for up to
-// 64. The M5 Pro (Apple10, 16 to 31 cores) runs 64-row tiles where a chunk's
-// routes average 64 or more an expert from 20 cores, 128 or more on the
-// 16-core. One layer on the 20-core M5 Pro
-// (gguf-moe-benchmark tiles, random routes, macOS 27.0): at Inkling-2-Mini's
-// shape (NVFP4, 8 of 128 experts) they took 5.7% less time than 32-row tiles
-// at 1024 rows (64 routes an expert), 5.0% at 1536 and 6.5% at 2048, and 1.0%
-// more at 256 (16); at the 35B's (Q4_K/Q5_K/Q8_0, 8 of 256) 1.8% less at 2048
-// (64), 1.1% less at 1536 (48) and 0.9% more at 1024 (32). In the prefill
-// (decode-profile, ABBA rounds against the 32-row tiles) Inkling's 4K and 32K
-// tokens took 3.0-3.5% less GPU time and its 512 the same (32 routes an
-// expert: its tiles do not change), the 35B's 4K within 0.3% either way.
-// The 16-core M5 Pro gains less. One layer there (the same benchmark): at
-// Inkling's shape 0.6% less time at 1024 rows (64 routes an expert), 0.4%
-// more at 1536 (96) and 2.3% less at 2048 (128); at the 35B's 3.9% more at
-// 2048 (64), 7.3% and 6.9% more at 1024 and 1536. In the prefill
-// (decode-profile, base new new base base new, medians, macOS 27.2) Inkling's
-// 4K and 32K tokens took 1.5% and 1.2% less GPU time on 64-row tiles (2048-row
-// chunks, 128 routes an expert), but the 35B's 4K 2.3% more and its 8K
-// 1.5-2.2% more (2048-row chunks, 64 an expert). So the 16-core runs them
-// from 128 routes an expert: Inkling-2-Mini's 2048-row chunks, never the
-// 35B's or the 122B's (8 of 256 experts: 64 at most).
-// 128-row tiles took 19% more time over Inkling's 4K prefill, their passes'
-// synchronization outweighing the dequantization they save. The 12-core M6
-// keeps 32-row tiles: there 64-row ones took 3-6% more on the 35B's formats at
-// 1024 to 2048 rows, though 9-15% less at Inkling's NVFP4 shape at 768 to 2048
-// (unmeasured end to end). So does Apple9, where they gained nothing on a
-// 10-core M4, and so do the 10-core M5 and the M5 Max, unmeasured.
+// 64. The M5 Pro (Apple10) runs 64-row tiles from 20 cores where a chunk's
+// routes average 64 or more an expert, in the targets that keep the staged
+// passes there, those of oQh experts (selectMoe): at 2048 rows of the 35B's or
+// the 122B's shape (8 of 256 experts). One layer of the 35B's (Q4_K, Q5_K and
+// Q8_0, gguf-moe-benchmark tiles, random routes, macOS 27.0) took 1.8% less
+// time on them than on 32-row tiles at 2048 rows of the 20-core M5 Pro, 1.1%
+// less at 1536 (48 routes an expert) and 0.9% more at 1024 (32), and a 4K
+// prefill within 0.3% either way (decode-profile, ABBA rounds). The 16-core M5
+// Pro took 3.9% more at 2048 rows and 7.3% and 6.9% more at 1024 and 1536, and
+// 1.5-2.3% more for prefills of 4K and 8K tokens, so it keeps 32-row tiles. So
+// do the 12-core M6, which took 3-6% more at 1024 to 2048 rows, Apple9, where
+// they gained nothing on a 10-core M4, and the 10-core M5 and the M5 Max,
+// unmeasured. On the M5 Pro every other target's chunks run the matrix tile
+// (MoeCalibration::matrixTile), on 32-row tiles of rows it reads in place: at
+// the 35B's 2048 rows of a real prompt's routes it took 16-19% less time than
+// the 64-row staged tiles on a 32-core M5 Max.
 inline constexpr uint32_t kApple10ProGpuCores = 16;
-// From as many cores an M5 Pro runs 64-row tiles from 64 routes an expert.
+// From as many cores an M5 Pro runs 64-row tiles.
 inline constexpr uint32_t kApple10ProMoeFromCores = 20;
 inline constexpr MoeCalibration kApple10ProMoe{.wideTileRoutes = 64};
-inline constexpr MoeCalibration kApple10SixteenCoreMoe{.wideTileRoutes = 128};
 inline constexpr MoeCalibration kThirtyTwoRowMoe{.wideTileRoutes = kNever};
 // The expert passes' K partitions follow the staged tile's wave law (they are
 // staged tiles of the same 64 threads a column pair): a pass splits K where its
@@ -853,13 +965,11 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
       gpu != GpuClass::Apple9 ? kApple10Attention
                               : cores <= kApple9SmallGpuCores ? kApple9SmallAttention : kApple9Attention;
   attention.cores = cores;
-  attention.memoryBytesPerSecond = device.memoryBytesPerSecond;
   const bool pro = gpu == GpuClass::Apple10 && cores >= kApple10ProGpuCores && cores < kApple10LargeGpuCores;
-  MoeCalibration moe = !pro                              ? kThirtyTwoRowMoe
-                       : cores < kApple10ProMoeFromCores ? kApple10SixteenCoreMoe
-                                                         : kApple10ProMoe;
+  MoeCalibration moe = pro && cores >= kApple10ProMoeFromCores ? kApple10ProMoe : kThirtyTwoRowMoe;
   if (gpu == GpuClass::Apple10) moe.partitions = pro ? kApple10ProMoePartitions : kApple10MoePartitions;
   moe.narrowRows = gpu == GpuClass::Apple9 ? kApple9MoeNarrowRows : kApple10MoeNarrowRows;
+  moe.matrixTile = gpu != GpuClass::Apple9;
   if (gpu != GpuClass::Apple9)
     return {cores,
             gpu == GpuClass::Apple11            ? kApple11Projection

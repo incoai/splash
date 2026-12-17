@@ -290,7 +290,7 @@ private:
 
 // Fitted profiles (TimingProfile.cpp records the fits and their sources).
 extern const TimingProfile kM6FlashNextQ2, kStudio18GFlashNextQ2, kStudio36FlashNextQ2, kStoreLessSpillFlashNext,
-    kDense27B, k48G27B, kM635B, kStudioQwen4, kFlint, k35BStudio18G;
+    kDense27B, k48G27B, k48GQwen4, kM635B, kStudioQwen4, kFlint, k35BStudio18G;
 extern const std::array<MeasuredCommand, 11> kM6FlashNextQ2Commands;
 extern const std::array<MeasuredCommand, 4> kStudio18GFlashNextQ2Commands;
 extern const std::array<MeasuredPrompt, 3> kDense27BPrompts;

@@ -21,6 +21,15 @@ inline uint splash_attention_sequence_of_tile(constant SplashAttentionParams &pa
   return params.tile_sequence[tile];
 }
 
+// Which of its part's history splits place `p` of a dense dispatch is
+// (SplashAttentionSplits). It is read through a float, which hides from the
+// compiler that it is a byte: compiled with its range known, the page loops of
+// 64 fused rows over bf16 queries (the 35B's and the 122B's tiles) took 1-5%
+// longer on a 32-core M5 Max.
+inline uint splash_attention_split_index(constant SplashAttentionSplits &splits, uint p) {
+  return uint(float(splits.index[p]) + 0.5f);
+}
+
 // Dispatch sequence s's page table: entry first_sequence + s of the
 // command's page tables, a lane table of a page table a sequence
 // (ops::PagedAttention), one table for all of a plan's dispatches.

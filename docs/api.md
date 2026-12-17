@@ -111,18 +111,22 @@ carry `tools` of their own, `tools`, `tool_choice` and `parallel_tool_calls`
 `enable_thinking`, which is `chat_template_kwargs`' `enable_thinking` sent at
 the top level (the two may not differ),
 `thinking_token_budget` ([thinking token budget](server.md#thinking-token-budget)),
-`preserve_thinking`, which reaches the template (the Qwen templates keep earlier
-turns' reasoning with it), `max_completion_tokens` or `max_tokens`,
-`ignore_eos` and the [sampling](#sampling) fields. The reply's reasoning comes
-in `reasoning_content`, beside `content`, in the message and in each stream
-delta, and an assistant message sent back may carry its `reasoning_content`
-(or `reasoning` text). Message content may hold Responses' `input_text`,
-`output_text` and `input_image` parts too, and a `refusal` part, an assistant's
-refusal, is text. What a request sends is text to the model, never one of its
-control tokens: a `<tool_call>`, `<think>` or `<|im_end|>` that a message, a
-tool result, a call or a tool definition spells reaches the model as those
-characters, in every API, and so does one that a text only begins, such as a
-call's name ending in `<|im_end|` before the `>` the template writes after it
+`preserve_thinking`, which reaches the template (Qwen3.6's keeps the reasoning
+of turns before the last user message only with it, Qwen3.8's and Qwen4's unless
+it is `false`), `max_completion_tokens` or `max_tokens`, `ignore_eos` and the
+[sampling](#sampling) fields. The reply's reasoning comes in
+`reasoning_content`, beside `content`, in the message and in each stream
+delta. Send an assistant message back with its `reasoning_content` (or
+`reasoning` text): the templates of Qwen3.8 and Qwen4 render a think block for
+every earlier turn, an empty one where the reasoning is missing, and over a
+history of empty blocks the model often stops reasoning and plans in its answer.
+Message content may hold Responses' `input_text`, `output_text` and
+`input_image` parts too, and a `refusal` part, an assistant's refusal, is text.
+What a request sends is text to the model, never one of its control tokens: a
+`<tool_call>`, `<think>` or `<|im_end|>` that a message, a tool result, a call
+or a tool definition spells reaches the model as those characters, in every API,
+and so does one that a text only begins, such as a call's name ending in
+`<|im_end|` before the `>` the template writes after it
 ([tokenizer and chat templates](models.md#tokenizer-and-chat-templates)). The
 reply is read the same way: a tag ends the reasoning, frames the answer or opens
 a call only where the model wrote the tag's token, and one the model spells in
@@ -258,10 +262,11 @@ history tool call's arguments nested deeper stay text, as other arguments that
 are not a JSON object do.
 
 The server holds at most `--queue-size` + 64 connections at once (96 by
-default), each in a connection slot. A connection waits for its request without
-a thread until the request's head, its request line and headers, has arrived, or
-its client has closed; one of the server's worker threads, one per slot and all
-started with the server, then reads and serves the request, and the connection
+default, 192 at `--max-concurrent-requests 64`), each in a connection slot. A
+connection waits for its request without a thread until the request's head, its
+request line and headers, has arrived, or its client has closed; one of the
+server's worker threads, one per slot and all started with the server, then
+reads and serves the request, and the connection
 keeps its slot until it has been answered. A connection carries one request:
 every response says `Connection: close`, and the server closes the connection
 after it, so a client sends each request on a new connection, and one sent after
@@ -359,11 +364,13 @@ A lane's arithmetic can depend on the batch it decodes in and on how its prompt
 is chunked. On a GGUF MoE target, an expert that a step routes at most two rows
 to runs them on the column tile, which sums in another order than the staged
 matmul, so a row's result also depends on the rows decoded or prefilled beside
-it. Inkling-2 and Qwen4-35B-A3B default to `--activations bf16`. Other models
-default to `--activations auto`. On M5 and later Macs with `auto`, attention
-over INT8 KV scores INT8 queries where its splits read 8 pages or more, which
-follows the chunk's rows and history and, in verify, the batch's longest lane;
-a target's Q8_0 projection or MLX one of 4, 5 or 8 bits in groups of 64 rounds
+it. Dense attention adds up a request's history in splits, whose size a decode
+step sets for all its requests, so a score's last bits follow the requests
+beside it. Inkling-2 and Qwen4-35B-A3B default to `--activations bf16`. Other
+models default to `--activations auto`. On M5 and later Macs with `auto`,
+attention over INT8 KV scores INT8 queries where its splits read 8 pages or
+more, which follows the chunk's rows and history and, in verify, the batch's
+longest lane; a target's Q8_0 projection or MLX one of 4, 5 or 8 bits in groups of 64 rounds
 its prefill rows to int8 when their chunk, with the rows prefilled beside them,
 has more than 64 rows; and a rotated PQ2_0 projection decodes in int8
 activations on plans of 16 rows or more, though not on a lone lane's split plans

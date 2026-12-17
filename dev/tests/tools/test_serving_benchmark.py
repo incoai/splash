@@ -855,11 +855,11 @@ class CheckTests(unittest.TestCase):
         # A send is kept to 0.1 s and an answer to 0.01 s, so w0's second
         # request reads as sent at 90.0 s, before its first was answered at
         # 90.04 s; the work ahead of it is still only its own 9,000 at the
-        # run's long-prompt share and later arrivals' units of its G, its
-        # server's lanes less one, seven at most: 0.35 and 1.5 s by default
-        # at four lanes and 3.5 s at eight and at 64, 0.5 and 0.75 s where
-        # the server reports a share of a half and a G of 250 ms, and all of
-        # it where it reports no share.
+        # run's long-prompt share and later arrivals' units of its G and the
+        # half of each they owe decode, its server's lanes less one, seven at
+        # most: 0.35 and 2.25 s by default at four lanes and 5.25 s at eight
+        # and at 64, 0.5 and 1.125 s where the server reports a share of a
+        # half and a G of 250 ms, and all of it where it reports no share.
         def samples(lanes, **fields):
             return [
                 status(t, memory_plan__budget__maximum_batch_width=lanes, **fields)
@@ -870,9 +870,9 @@ class CheckTests(unittest.TestCase):
         for sample in unreported:
             del sample["status"]["scheduler"]["long_prompt_share"]
         for name, observed, share, overtake in (
-            ("default", samples(4), 0.35, 1.5),
-            ("eight", samples(8), 0.35, 3.5),
-            ("sixty-four", samples(64), 0.35, 3.5),
+            ("default", samples(4), 0.35, 2.25),
+            ("eight", samples(8), 0.35, 5.25),
+            ("sixty-four", samples(64), 0.35, 5.25),
             (
                 "set",
                 samples(
@@ -881,9 +881,9 @@ class CheckTests(unittest.TestCase):
                     scheduler__long_prompt_share=0.5,
                 ),
                 0.5,
-                0.75,
+                1.125,
             ),
-            ("unreported", unreported, 1, 1.5),
+            ("unreported", unreported, 1, 2.25),
         ):
             with self.subTest(name):
                 run = churn_run(
@@ -925,10 +925,10 @@ class CheckTests(unittest.TestCase):
         # tokens in 900 s, 220 a second, or with the cache hit 190,000, 211 a
         # second. The work ahead of w2's second request is the 18,000 in
         # flight and its own 9,000, long prompts all, at the long-prompt
-        # share of 0.35, and later arrivals' 1.5 s, 352 s, or with its own
-        # 1,000 the 19,000 at the full rate and 1.5 s, 91.5 s: a first token
-        # after 676 s, 1.92 times 352 s, is slow, after 736 s, 2.09 times,
-        # starved, as 199.5 s is for the cache hit, 2.18 times 91.5 s.
+        # share of 0.35, and later arrivals' 2.25 s, 353 s, or with its own
+        # 1,000 the 19,000 at the full rate and 2.25 s, 92.25 s: a first token
+        # after 676 s, 1.92 times 353 s, is slow, after 736 s, 2.09 times,
+        # starved, as 199.5 s is for the cache hit, 2.16 times 92.25 s.
         def requests(ttft, prompt, cached):
             return [
                 {
@@ -961,9 +961,9 @@ class CheckTests(unittest.TestCase):
             ]
 
         for name, ttft, prompt, cached, ratio, seconds in (
-            ("slow", 676.0, 9000, 0, 1.92, 352),
-            ("starved", 736.0, 9000, 0, 2.09, 352),
-            ("cache hit", 199.5, 18000, 17000, 2.18, 92),
+            ("slow", 676.0, 9000, 0, 1.92, 353),
+            ("starved", 736.0, 9000, 0, 2.09, 353),
+            ("cache hit", 199.5, 18000, 17000, 2.16, 92),
         ):
             with self.subTest(name):
                 run = churn_run(

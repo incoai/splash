@@ -3,10 +3,14 @@
 // and the staged tile (on the device policy's walk, a plan of 8 rows on its 8- and 16-row tiles, a gate/up pair in two
 // passes and, where the walks spread and the one-pass tile holds the rows, in one: pair), at every K split, the
 // measurements behind the tile rule and split law of runtime/ops/KernelCalibration.hpp:
-//   gguf-projection-benchmark <metallib> <fmt[+fmt+fmt]> <N[+N+N]> <K> [none|residual|gateup] [rounds]
+//   gguf-projection-benchmark <metallib> <fmt[+fmt+fmt]> <N[+N+N]> <K> [none|residual|gateup|logits|mix|low] [rounds]
 //                             [prefill=R[,R...]|rows=R[,R...]]
 // The projection has one segment per format and width (up to three, fused, no epilogue), each a multiple of 64 columns.
-// With rows=, it times the decode tiles at those row counts alone (each at most 64).
+// With rows=, it times a decode step's tiles at those row counts alone, up to a step's most rows (512): the matrix tile
+// at each, the staged tile's row groups up to 192, and past 64 rows, where a gate/up pair runs as two plans, the bf16
+// prefill tile (prefill128) beside them. mix and low are a hyper-connection mix's up projection of four streams of
+// columns with the stream average as its epilogue, and its down projection with the low step (LinearEpilogue::HyperMix
+// and HyperLow), on the tiles that apply them, and on each tile followed by the step's own dispatch (+apart).
 // With prefill=, it times the 128-row prefill tile instead, one case per chunk of R rows (more than 32), for R up to
 // 128 the staged tile of R rows (past 64 its two row groups, ops::stagedRowGroups) at every K split on the policy's
 // walk too, and past 64 the decode tiles' two passes, a plan of 64 rows and one of the rest (passes64), and for
@@ -32,6 +36,7 @@
 #include "metal/CommandGraph.hpp"
 #include "metal/MetalBackend.hpp"
 #include "metal/abi/Gguf.h"
+#include "ops/HyperConnection.hpp"
 #include "ops/KernelSelection.hpp"
 #include "ops/Linear.hpp"
 
@@ -90,6 +95,9 @@ struct Case {
   // A chunk of more rows than the decode tiles hold as two passes on them: `plan` over its first
   // kMaximumDecodeTileRows rows, then `rest` over the others, each reading the weights.
   std::optional<LinearPlan> rest{};
+  // A hyper-connection projection's plain plan, then its step in a dispatch of its own (HyperConnection::addMix,
+  // addLow).
+  bool apart = false;
 };
 
 // One float projection's tile at `rows` rows, printed as a Case.
@@ -227,13 +235,13 @@ int main(int argc, char **argv) {
     const bool prefill = option.rfind(prefillOption, 0) == 0, decodeRows = option.rfind(rowsOption, 0) == 0;
     if (argc < 5 || argc > 8 || (argc == 8 && !prefill && !decodeRows)) {
       std::cerr << "usage: gguf-projection-benchmark <metallib> <fmt[+fmt+fmt]> <N[+N+N]> <K> "
-                   "[none|residual|gateup] [rounds] [prefill=R[,R...]|rows=R[,R...]]\n";
+                   "[none|residual|gateup|logits|mix|low] [rounds] [prefill=R[,R...]|rows=R[,R...]]\n";
       return 2;
     }
     const std::vector<std::string> formats = split(argv[2], '+'), widths = split(argv[3], '+');
     const uint32_t K = uint32_t(std::stoul(argv[4])), rounds = argc > 6 ? uint32_t(std::stoul(argv[6])) : 20;
     const std::string epilogueName = argc > 5 ? argv[5] : "none";
-    // The decode rows timed: the row counts the decode tiles' plans step by, or rows= (each up to 64).
+    // The decode rows timed: the row counts the decode tiles' plans step by, or rows=.
     std::vector<uint32_t> prefillRows, rowCounts{1, 2, 8, 16, 24, 32, 40, 48, 56, 64};
     if (prefill)
       for (const std::string &rows : split(option.substr(prefillOption.size()), ','))
@@ -245,18 +253,25 @@ int main(int argc, char **argv) {
     }
     // logits: the vocabulary head's plain projection into fp32 rows (ops::Projection::destination).
     const bool logits = epilogueName == "logits";
+    // mix and low: a hyper-connection mix's up and down projections.
+    const bool hyper = epilogueName == "mix" || epilogueName == "low";
     const FloatOutput destination = logits ? FloatOutput::Float32 : FloatOutput::BFloat16;
-    const LinearEpilogue epilogue = epilogueName == "residual" ? LinearEpilogue::Residual
+    const LinearEpilogue epilogue = epilogueName == "mix"      ? LinearEpilogue::HyperMix
+                                  : epilogueName == "low"      ? LinearEpilogue::HyperLow
+                                  : epilogueName == "residual" ? LinearEpilogue::Residual
                                   : epilogueName != "gateup"   ? LinearEpilogue::None
                                   : prefill                    ? LinearEpilogue::UpWithGate
                                                                : LinearEpilogue::GateUp;
     if (formats.size() != widths.size() || formats.size() > 3 ||
         (formats.size() > 1 && epilogue != LinearEpilogue::None) ||
-        (epilogue == LinearEpilogue::None && epilogueName != "none" && !logits) || !rounds ||
+        (epilogue == LinearEpilogue::None && epilogueName != "none" && !logits) || !rounds || (hyper && !decodeRows) ||
         (prefill && (prefillRows.empty() ||
-                     std::any_of(prefillRows.begin(), prefillRows.end(), [](uint32_t r) { return r <= 32; })))) {
+                     std::any_of(prefillRows.begin(), prefillRows.end(), [](uint32_t r) { return r <= 32; }))) ||
+        std::any_of(rowCounts.begin(), rowCounts.end(), [&](uint32_t r) {
+          return !r || r > (epilogue == LinearEpilogue::GateUp ? kMaximumDecodeTileRows : SPLASH_MAXIMUM_STEP_ROWS);
+        })) {
       std::cerr << "one format per width, at most three, fused projections take no epilogue; prefill takes chunks "
-                   "of more than 32 rows\n";
+                   "of more than 32 rows, rows= steps of 1 to 512, a gate/up pair of 64, mix and low rows= alone\n";
       return 2;
     }
     try {
@@ -360,31 +375,59 @@ int main(int argc, char **argv) {
       for (const uint32_t rows : prefill ? std::vector<uint32_t>{} : rowCounts) {
         const LinearWorkload w{{N, K}, rows, epilogue};
         const std::string line = "R" + std::to_string(rows);
-        const LinearConfig policy = linear.plan(w, ring.front(), pairGate).configuration();
+        // A hyper-connection projection's policy is its plain plan's (Linear::takesHyperMix, takesHyperLow).
+        const LinearConfig policy =
+            decodeLinear.plan(hyper ? LinearWorkload{w.matrix, rows, LinearEpilogue::None} : w, ring.front(), pairGate)
+                .configuration();
+        // A hyper-connection projection on a tile: with its step as the epilogue where the tile applies it, and the
+        // plain plan followed by the step.
+        const auto addHyper = [&](const std::string &label, const LinearConfig &config) {
+          const LinearPlan plain = Linear::plan({w.matrix, rows, LinearEpilogue::None}, config, FloatOutput::BFloat16);
+          const bool takes = epilogue == LinearEpilogue::HyperMix ? Linear::takesHyperMix(plain, ring.front())
+                                                                  : Linear::takesHyperLow(plain, ring.front());
+          if (takes)
+            cases.push_back({line, label, Linear::plan(w, config, FloatOutput::BFloat16), config == policy, {}});
+          cases.push_back({line, label + " +apart", plain, config == policy && !takes, {}, false, {}, true});
+        };
+        // Past one decode tile's rows the prefill tile too.
+        if (rows > kMaximumDecodeTileRows && !logits) {
+          const LinearConfig whole{.tile = LinearTile::GgufPrefill};
+          if (hyper) addHyper("prefill128", whole);
+          else cases.push_back({line, "prefill128", Linear::plan(w, whole, FloatOutput::BFloat16), whole == policy, {}});
+        }
         // The column tile at every K split that keeps a group per simdgroup.
         for (uint32_t splits = 1; rows <= GGUF_COLUMN_ROWS && splits <= LinearConfig::kMaximumSplits &&
                                   K / 32 >= splits * GGUF_COLUMN_SPLITS;
              splits *= 2) {
           const LinearConfig column{.tile = LinearTile::GgufColumn, .splits = splits,
                                     .oneGateUpPass = pairGate != nullptr};
+          if (hyper) {
+            addHyper("column S" + std::to_string(splits), column);
+            continue;
+          }
           cases.push_back({line, "column S" + std::to_string(splits), Linear::plan(w, column, FloatOutput::BFloat16),
                            column == policy, {}});
         }
         if (rows <= GGUF_COLUMN_ROWS) continue;
         // The matrix tile, on a family whose calibration plans it (Linear refuses it elsewhere), at every K split
         // that keeps a group per simdgroup (a gate/up as its two passes).
-        for (uint32_t splits = 1; rows <= kMaximumStagedRows && !pairGate && splits <= LinearConfig::kMaximumSplits &&
+        for (uint32_t splits = 1; !pairGate && splits <= LinearConfig::kMaximumSplits &&
                                   linear.calibration().projection.matrixSplits &&
                                   K / 32 >= splits * GGUF_COLUMN_SPLITS;
              splits *= 2) {
           const LinearConfig matrix{.tile = LinearTile::GgufMatrix, .splits = splits};
+          if (hyper) {
+            addHyper("matrix S" + std::to_string(splits), matrix);
+            continue;
+          }
           cases.push_back({line, "matrix S" + std::to_string(splits), Linear::plan(w, matrix, FloatOutput::BFloat16),
                            matrix == policy, {}});
         }
         // The staged tile walks K as the policy's staged plans do (where the device registers a plan, those it
         // runs on more rows).
         const LinearConfig wide =
-            linear.plan({{N, K}, kMaximumDecodeTileRows, epilogue}, ring.front(), pairGate).configuration();
+            linear.plan({{N, K}, kMaximumDecodeTileRows, hyper ? LinearEpilogue::None : epilogue}, ring.front(), pairGate)
+                .configuration();
         for (const LinearTile tile : {LinearTile::GgufRegister, LinearTile::GgufStaged})
           for (uint32_t splits = 1; splits <= LinearConfig::kMaximumSplits; splits *= 2) {
             const bool registerTile = tile == LinearTile::GgufRegister;
@@ -397,7 +440,15 @@ int main(int argc, char **argv) {
                                                                                           splits;
                                                                              })))
               continue;
-            if (!registerTile && (K / 32) % splits) continue;
+            // Past the staged tile's two row groups its plans run unsplit, up to a decode step's most on it.
+            if (!registerTile && ((K / 32) % splits || rows > kMaximumStagedDecodeRows ||
+                                  (rows > kMaximumStagedRows && splits > 1)))
+              continue;
+            if (hyper) {
+              if (registerTile) continue;
+              addHyper("staged S" + std::to_string(splits), {.tile = tile, .splits = splits, .spread = wide.spread});
+              continue;
+            }
             // A plan of 8 rows stages on the 8-row tile and on the 16-row tile (staged16); a gate/up pair on the
             // staged tile runs as two passes and, where the walks spread and the one-pass tile holds the rows, also in
             // one pass (pair).
@@ -463,7 +514,8 @@ int main(int argc, char **argv) {
       const ProjectionShape shape = ring.front().shape();
       const LinearScratch scratch{
           zeros(size.input), zeros(size.sums), zeros(size.partials), zeros(size.counters),
-          rotated ? zeros(prefill ? linear.scratchSize(shape, SPLASH_PREFILL_TOKEN_BUDGET).rotated : linear.scratchSize(shape, kMaximumDecodeTileRows).rotated)
+          rotated ? zeros(prefill ? linear.scratchSize(shape, SPLASH_PREFILL_TOKEN_BUDGET).rotated
+                                  : decodeLinear.scratchSize(shape, *std::ranges::max_element(rowCounts)).rotated)
                   : MetalBuffer{}};
       // The register tile's table, prepared by its widest plan, whose plans of fewer rows read its leading tiles.
       PreparedInput table;
@@ -482,7 +534,8 @@ int main(int argc, char **argv) {
       const auto time = [&](Case &c) {
         CommandGraph graph;
         const LinearBuffers b{.input = input, .output = output,
-                              .residual = epilogue == LinearEpilogue::Residual ? residual : MetalBuffer{},
+                              .residual = epilogue == LinearEpilogue::Residual || epilogue == LinearEpilogue::HyperMix
+                                              ? residual : MetalBuffer{},
                               .gateScratch = gate, .scratch = scratch,
                               .prepared = c.codes ? PreparedInput{input, LinearInput::Int8}
                                           : c.plan.input() == LinearInput::Table16 ? table
@@ -504,6 +557,18 @@ int main(int argc, char **argv) {
                                             .gateScratch = rowsFrom(b.gateScratch, first, N, *plan),
                                             .scratch = scratch},
                                            ring[next % copies], *plan));
+            continue;
+          }
+          if (c.apart) {
+            const uint32_t rows = c.plan.workload().rows, width = std::max(N, K);
+            const HyperShape shape{width / HYPER_CONNECTION_MAXIMUM_STREAMS, HYPER_CONNECTION_MAXIMUM_STREAMS,
+                                   std::min(N, K)};
+            static_cast<void>(linear.add(graph, {.input = input, .output = gate, .scratch = scratch},
+                                         ring[next % copies], c.plan));
+            if (epilogue == LinearEpilogue::HyperMix)
+              static_cast<void>(HyperConnection::addMix(graph, residual, gate, output, shape, rows));
+            else
+              static_cast<void>(HyperConnection::addLow(graph, gate, shape, rows));
             continue;
           }
           static_cast<void>(linear.add(graph, b, ring[next % copies], c.plan,

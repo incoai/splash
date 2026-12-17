@@ -52,8 +52,14 @@ struct Int8DeviceRows {
 // by Fragments fragments of 16 rows from row0, into `sums` in the destination's layout: with (x, y) =
 // prefill_int8_coord(lane), sums[f][e] is row row0 + y + 16 f + 8 ((e & 7) >> 2), column column0 + x + 16 (e >> 3) +
 // (e & 3). The lane's codes and scales come through `rows` (Int8DeviceRows' quad and scale). Each group's int32 sums
-// (each Q8_0 32-group's) fold into fp32 once.
-template <uint F, ushort Fragments, class Rows>
+// (each Q8_0 32-group's) fold into fp32 once, with its coefficients: an affine group's s and z, a Q8_0 one's d, and the
+// rows' scales. An affine format's load with the group's codes where Early, else at the fold: after the matmuls, so a
+// second round trip to memory every group, but holding no registers over them. The bits are the same. Q8_0's scales
+// load with the codes and its d at the fold. Loaded with them too, the d took the 35B's projections 2-11% less time at
+// most row counts and 10% more at 384 (32-core M5 Max), but failed gguf-projection's int8 section on the M6 under Metal
+// shader validation, which loses stores to a thread's own arrays on macOS 27.0, in 6 of 6 runs, against none of 6 at
+// the fold. To be measured again once a macOS release no longer loses them.
+template <uint F, bool Early, ushort Fragments, class Rows>
 __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w0, device const uchar *w1,
                                                            device const uchar *meta, uint plane_input_size,
                                                            uint column0, Rows rows, uint row0, uint g_begin,
@@ -90,9 +96,9 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
   // affine: plane0 records of 16 bytes, plane1 of 4; the lane reads bytes 8 (x & 1) .. +7 of 32-group 2g + (x >> 1).
   const uint n_lane = column0 + coord.y;
   const ulong record0 = ulong(n_lane / T) * plane_groups32 * T + n_lane % T;
-  device const uchar *wl0 = w0 + record0 * 16 + 8 * (cx & 1);
-  device const uchar *wl1 = w1 + record0 * 4 + 2 * (cx & 1);
-  const int h32 = cx >> 1;
+  const ulong record = record0 + ulong(cx >> 1) * T;
+  device const uchar *wl0 = w0 + record * 16 + 8 * (cx & 1);
+  device const uchar *wl1 = w1 + record * 4 + 2 * (cx & 1);
   // Meta (s, z as bf16 in one uint) of the lane's destination columns n_run + 16h + j: 4 consecutive records (an
   // affine format's; Q8_0's d are halves).
   const uint n_run = column0 + coord.x;
@@ -112,30 +118,41 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
       if (f == 0) op.run(ct_a, ct_b, acc0); else op.run(ct_a, ct_b, acc1);
     }
   };
-  // An affine format's fold of group g: its int32 sums times s and the scales of the lane's rows, plus z times their
-  // scales times their codes' sums, with the s, z of the lane's two runs of four columns. The tile multiplies 8-bit
-  // codes q as q - 128, so theirs take z + 128 s: s q + z = s (q - 128) + (z + 128 s).
-  const auto affine_fold = [&](uint g) __attribute__((always_inline)) {
-    const uint4 mv0 = *((device const uint4 *)(ml + ulong(g) * T));
-    const uint4 mv1 = *((device const uint4 *)(ml + ulong(g) * T + 16));
+  // What the fold of a group takes beside its int32 sums: the s, z of the lane's two runs of four columns (an affine
+  // format's), and the scales of its rows. The runs are two names, not an array the fold indexes: the GPU compiler kept
+  // that array in memory, at 3-4 times the tile's time.
+  struct Coefficients {
+    uint4 sz0, sz1;
     float2 sa[Fragments][2];
+  };
+  const auto coefficients = [&](uint g, thread Coefficients &c) __attribute__((always_inline)) {
+    if constexpr (kAffine) {
+      c.sz0 = *((device const uint4 *)(ml + ulong(g) * T));
+      c.sz1 = *((device const uint4 *)(ml + ulong(g) * T + 16));
+    }
 #pragma unroll
     for (int f = 0; f < Fragments; ++f)
 #pragma unroll
-      for (int r = 0; r < 2; ++r) sa[f][r] = rows.scale(m_base + f * kInt8FragM + r * 8, g);
+      for (int r = 0; r < 2; ++r) c.sa[f][r] = rows.scale(m_base + f * kInt8FragM + r * 8, g);
+  };
+  // An affine format's fold of a group: its int32 sums times s and the scales of the lane's rows, plus z times their
+  // scales times their codes' sums. The tile multiplies 8-bit codes q as q - 128, so theirs take z + 128 s:
+  // s q + z = s (q - 128) + (z + 128 s).
+  const auto affine_fold = [&](thread const Coefficients &c) __attribute__((always_inline)) {
 #pragma unroll
     for (int e = 0; e < kInt8Elements; ++e) {
       const int r = (e & 7) >> 2;
-      const uint mt = (e >> 3) ? mv1[e & 3] : mv0[e & 3];
+      const uint mt = (e >> 3) ? c.sz1[e & 3] : c.sz0[e & 3];
       const float s = float(as_type<bfloat>(ushort(mt & 0xFFFF))), bias = float(as_type<bfloat>(ushort(mt >> 16)));
       const float z = BITS == 8 ? fma(128.0f, s, bias) : bias;
 #pragma unroll
       for (int f = 0; f < Fragments; ++f)
-        sums[f][e] = fma(sa[f][r].x * s, float(f ? acc1[e] : acc0[e]), fma(z, sa[f][r].y, sums[f][e]));
+        sums[f][e] = fma(c.sa[f][r].x * s, float(f ? acc1[e] : acc0[e]), fma(z, c.sa[f][r].y, sums[f][e]));
     }
   };
 
   if constexpr (BITS == 8) {
+    static_assert(!Early, "an 8-bit format's coefficients load at its fold, and Q8_0's scales before its steps");
     // Q8_0's planes, which af8g64 keeps its codes in: records of 32 codes, chunk c at bytes 8c .. 8c + 7 (slots
     // 8c .. 8c + 7). Steps 2h and 2h + 1 of a 64-input group take its 32-group h alone, lane column x its chunk x,
     // chunk slots {0, 4, 1, 5} in the even step and {2, 6, 3, 7} in the odd one, which the codes' order holds at
@@ -146,13 +163,8 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
     device const half *mq = (device const half *)(meta) + ulong(n_run / T) * plane_groups32 * T + n_run % T;
     constexpr uint flip = kAffine ? 0x80808080u : 0u;
     for (uint g = g_begin; g < g_end; g += stride) {
-      float sa[Fragments][2];
-      if constexpr (!kAffine) {
-#pragma unroll
-        for (int f = 0; f < Fragments; ++f)
-#pragma unroll
-          for (int r = 0; r < 2; ++r) sa[f][r] = rows.scale(m_base + f * kInt8FragM + r * 8, g).x;
-      }
+      Coefficients c;
+      if constexpr (!kAffine) coefficients(g, c);
 #pragma unroll
       for (int h = 0; h < 2; ++h) {
         const ulong g32 = ulong(2 * g + h) * T;
@@ -183,15 +195,18 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
             const float d = float((e >> 3) ? d1[e & 3] : d0[e & 3]);
 #pragma unroll
             for (int f = 0; f < Fragments; ++f)
-              sums[f][e] = fma(sa[f][r] * d, float(f ? acc1[e] : acc0[e]), sums[f][e]);
+              sums[f][e] = fma(c.sa[f][r].x * d, float(f ? acc1[e] : acc0[e]), sums[f][e]);
           }
         }
       }
-      if constexpr (kAffine) affine_fold(g);
+      if constexpr (kAffine) {
+        coefficients(g, c);
+        affine_fold(c);
+      }
     }
   } else {
     for (uint g = g_begin; g < g_end; g += stride) {
-      const ulong g32 = ulong(2 * g + h32) * T;
+      const ulong g32 = ulong(2 * g) * T;
       uint2 wv[4];
       uint hb[4];
 #pragma unroll
@@ -200,6 +215,8 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
         wv[q] = *((device const uint2 *)(wl0 + (g32 + off) * 16));
         if (BITS == 5) hb[q] = *((device const ushort *)(wl1 + (g32 + off) * 4));
       }
+      Coefficients c;
+      if constexpr (Early) coefficients(g, c);
 #pragma unroll
       for (int t = 0; t < 4; ++t) {
 #pragma unroll
@@ -213,27 +230,39 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
 #pragma unroll
         for (int f = 0; f < Fragments; ++f) step(f, g * GGUF_PREFILL_INT8_GROUP + cx * 16 + t * 4, t == 0);
       }
-      affine_fold(g);
+      if constexpr (!Early) coefficients(g, c);
+      affine_fold(c);
     }
   }
 }
 
-// A tile of GGUF_PREFILL_INT8_SIMDGROUPS simdgroups, each 32 rows (two 16-row fragments) by 32 columns, at (column
-// tile, row tile) `tile`, its sums times `scale` (an expert pass's expert scale, moe_int8.metal) before the epilogue,
-// of weights in format F (GGUF_FMT_*, one of QUANT_PREFILL_INT8_FORMATS), into rows of the destination's type.
-template <uint F, GgufEpilogue Ep, class Out>
+// Whether the dense prefill GEMMs load an affine group's coefficients early (int8_group_sums): af4g64, whose
+// projections of the 27B take 10-19% less time so at 512 and 2048 rows and 3-20% less at 96-256 (32-core M5 Max). On
+// the 12-core M6 its gate/up takes 2-14% less, and its down projection (K 17408) up to 17% less from 192 rows, but
+// 7-12% more at 80, 96 and 160, of 3 and 5 row tiles. Stacked whole (ops::int8PrefillStack), as they run there, and at
+// the widths that stand for 14 to 20 cores, those take 22% less to 6% more than the late tile; at 24 cores' width the
+// loss is gone unstacked. Held over the matmuls the coefficients take registers: af5g64, which holds four words of
+// codes more, took up to 30% more time with them, af8g64 3-5%.
+inline constexpr bool prefill_int8_early(uint format) {
+  return quant_affine_format(format) && quant_affine_bits(format) == 4;
+}
+
+// A simdgroup's tile of GGUF_PREFILL_INT8_ROWS rows (two 16-row fragments) by kInt8FragN columns at (column tile, row
+// tile) `tile`, its sums times `scale` (an expert pass's expert scale, moe_int8.metal) before the epilogue, of weights
+// in format F (GGUF_FMT_*, one of QUANT_PREFILL_INT8_FORMATS), into rows of the destination's type.
+template <uint F, bool Early, GgufEpilogue Ep, class Out>
 inline void prefill_int8_tile(device const char *codes, device const float2 *scales, device const uchar *w0,
                               device const uchar *w1, device const uchar *meta, device Out *output,
                               device const bfloat *aux, PrefillInt8Shape p, uint2 tile, ushort lane,
-                              ushort simd_group, float scale = 1.0f) {
-  constexpr int BM = kInt8RowFrags * kInt8FragM, BN = GGUF_TILE_COLUMNS;
-  static_assert(BN == kInt8FragN * GGUF_PREFILL_INT8_SIMDGROUPS, "the simdgroups cover the column tile");
+                              float scale = 1.0f) {
+  constexpr int BM = kInt8RowFrags * kInt8FragM;
+  static_assert(GGUF_TILE_COLUMNS == kInt8FragN * GGUF_PREFILL_INT8_SIMDGROUPS, "the simdgroups cover a column tile");
   static_assert(BM == GGUF_PREFILL_INT8_ROWS, "a simdgroup holds the tile's rows");
-  const uint row_base = tile.y * BM, col_base = tile.x * BN + simd_group * kInt8FragN;
+  const uint row_base = tile.y * BM, col_base = tile.x * kInt8FragN;
   float cf[kInt8RowFrags][kInt8Elements];
-  int8_group_sums<F>(w0, w1, meta, p.plane_input_size, col_base,
-                     Int8DeviceRows{codes, scales, p.input_size, p.storage_rows, p.rows - 1}, row_base, 0,
-                     p.input_size / GGUF_PREFILL_INT8_GROUP, 1, lane, cf);
+  int8_group_sums<F, Early>(w0, w1, meta, p.plane_input_size, col_base,
+                            Int8DeviceRows{codes, scales, p.input_size, p.storage_rows, p.rows - 1}, row_base, 0,
+                            p.input_size / GGUF_PREFILL_INT8_GROUP, 1, lane, cf);
   const short2 coord = prefill_int8_coord(lane);
   const uint m_base = row_base + coord.y, n_run = col_base + coord.x;
 #pragma unroll

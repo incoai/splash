@@ -92,10 +92,10 @@ template <class Layout, class Layer> struct QwenTargetWeights final : QwenTarget
 // store such a step in (ops::stagedStorageRows, ops::matrixStorageRows), its
 // rows on the staged tile and its row groups, past 32 rows the int8 tiles'
 // groups of 32 (96 rows at five lanes, 128 at seven), and the matrix tile's
-// 16-row fragments; past the decode tiles' rows the prefill tiles' whole
-// tiles (ops::prefillStorageRows), which hold the int8 tiles' groups of 32
-// there too: the decode arena's row and target step tensors, and a target's
-// own step scratch (Qwen4Steps).
+// 16-row fragments; past the staged tile's rows the prefill tiles' whole tiles
+// (ops::prefillStorageRows), which hold the int8 tiles' groups of 32 and the
+// matrix tile's fragments there too: the decode arena's row and target step
+// tensors, and a target's own step scratch (Qwen4Steps).
 [[nodiscard]] constexpr uint32_t stepStorageRows(uint32_t rows) noexcept {
   if (rows > ops::kMaximumStagedRows) return ops::prefillStorageRows(rows);
   return std::max({ops::stagedStorageRows(rows, false), ops::stagedStorageRows(rows, false, true),
@@ -332,6 +332,10 @@ struct QwenTargetPrefillBuffers final {
   metal::MetalBuffer fullQueries;
   metal::MetalBuffer attentionPartials;
   metal::MetalBuffer attentionStatistics;
+  // Where a decode step's device lists the splits of the whole history's layers
+  // and of the sliding window's (TargetTensor::AttentionSplits).
+  metal::MetalBuffer attentionSplits;
+  metal::MetalBuffer windowedAttentionSplits;
   metal::MetalBuffer attentionHidden;
   metal::MetalBuffer attentionOutput;
   metal::MetalBuffer ropeCos;
@@ -668,6 +672,11 @@ protected:
     // which the sliding layers run instead (planAttention).
     std::optional<ops::AttentionPlan> attention{};
     std::optional<ops::AttentionPlan> windowedAttention{};
+    // The step's rows as a layer's attention reads them, whole or windowed.
+    [[nodiscard]] ops::AttentionRows attentionRows(bool windowed) const {
+      return {buffers.laneRows, rows, decode ? decode->tree : metal::MetalBuffer{},
+              windowed ? buffers.windowedAttentionSplits : buffers.attentionSplits};
+    }
     std::optional<ops::MoePlan> moe{};
     // The layer's MoE buffers, which its routing (addPrefillLayer), the
     // layer's load and its routed work (addPrefillExperts) share.
@@ -782,7 +791,8 @@ protected:
   // layer of a target that attends through it runs, and with a sliding window
   // (kv::Layout::windowTokens) the windowed plan its sliding layers run
   // (PrefillStep::attention, windowedAttention): each such target plans each
-  // of its steps after prefillSteps.
+  // of its steps after prefillSteps. The device lists the splits of a decode
+  // step's several dense lanes here, before the step's layers.
   void planAttention(PrefillStep &step) const;
   // The histories a prompt chunk's sequences attend in attention layer
   // `layer`, as the step's reads of spilled K/V give them
@@ -837,10 +847,10 @@ protected:
   // step's linear(step), a batch of first tokens' operators_.linear()), and
   // the layout its producer writes (ops::Linear::headInput; `prepared`
   // describes it), then the head's finish where it has one
-  // (QwenTargetDimensions::logitFinish): one plan, or at 65 to 128 rows
-  // passes (ops::Linear::addHead), whose views a step's row tensors hold
-  // (stepStorageRows): the first 64 rows and the tile of the rest, at most
-  // 96 rows at five and six lanes and 128 at seven and eight.
+  // (QwenTargetDimensions::logitFinish): one plan, or off the matrix tile at
+  // 65 to 128 rows passes (ops::Linear::addHead), whose views a step's row
+  // tensors hold (stepStorageRows): the first 64 rows and the tile of the
+  // rest, at most 96 rows at five and six lanes and 128 at seven and eight.
   void addHead(metal::CommandGraph &graph, const ops::Linear &linear, metal::MetalBuffer input,
                metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch,
                ops::PreparedInput prepared) const;
@@ -920,8 +930,8 @@ template <class Layout>
   return {};
 }
 // The attention workspace a target of its layout's steps take: a prompt
-// chunk's sequence's (StepKind::Prefill) or a decode lane's (StepKind::Decode)
-// partials and statistics, those of the shared attention
+// chunk's sequence's (StepKind::Prefill) or a decode step's of its lanes
+// (StepKind::Decode) partials and statistics, those of the shared attention
 // (ops::PagedAttention), which a family whose attention is its own sizes by
 // its own operator instead.
 template <class Layout>
@@ -929,7 +939,7 @@ template <class Layout>
                                                                    const QwenTargetGeometry &geometry,
                                                                    ops::StepKind step) {
   return step == ops::StepKind::Decode
-             ? operators.laneAttentionWorkspace(geometry.attentionQueryHeads, geometry.kvLayout)
+             ? operators.stepAttentionWorkspace(geometry.attentionQueryHeads, geometry.kvLayout, geometry.lanes)
              : operators.sequenceAttentionWorkspace(geometry.attentionQueryHeads, geometry.kvLayout);
 }
 

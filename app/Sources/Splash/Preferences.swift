@@ -541,7 +541,7 @@ extension LaunchOption {
             kind: .choice(standard: "8-bit", choices: [("bf16", "16-bit"), ("nvfp4", "4-bit")], custom: nil)),
         LaunchOption(
             flag: "--state-format", title: "Active state precision",
-            help: "Precision of recurrent states for requests in progress. Using 16 bits halves their memory use.",
+            help: "Precision of recurrent states for requests in progress. Using 16 bits halves their memory use, so more requests can run at once.",
             section: .memory, kind: .choice(standard: "32-bit", choices: [("bf16", "16-bit")], custom: nil)),
         LaunchOption(
             flag: "--cached-states", title: "Cached state precision",
@@ -754,16 +754,16 @@ extension LaunchOption {
             kind: .choice(standard: "0.5", choices: [], custom: Value(prompt: "1", message: "A number, 0 or more.",
                                                                      parse: { Double($0).flatMap { $0 >= 0 ? String($0) : nil } }))),
         LaunchOption(
-            flag: "--decode-gap", title: "Longest generation pause",
-            help: "How long a new prompt is processed at a time while other answers generate, about the longest their output pauses. Lower keeps them smoother and slows long prompts.",
+            flag: "--decode-gap", title: "Prompt step time",
+            help: "How long each step of a new prompt takes while other answers generate. Their output pauses for about one such step and a generation step, longer where “Prompt step overhead share” lets steps grow. Lower keeps output smoother and slows long prompts.",
             section: .requests,
             kind: .choice(standard: "500 ms", choices: [], custom: Value(prompt: "250", message: "Milliseconds, 1 to \(DecodeGap.most.formatted()).",
                                                                         parse: whole(upTo: DecodeGap.most), title: { "\($0) ms" }))),
         LaunchOption(
             flag: "--decode-cycle-bound", title: "Longest generation step",
-            help: "How long a generation step may take, by its measured cost, while a new prompt waits. Lower keeps the pauses beside it short and the prompt moving, and generates fewer tokens a step. By default it is the longest generation pause.",
+            help: "How long a generation step may take, by its measured cost, while a new prompt waits. Lower keeps the pauses beside it short and the prompt moving, and generates fewer tokens a step. By default it is the prompt step time.",
             section: .requests,
-            kind: .choice(standard: "Same as Pause", choices: [("off", "Unbounded")],
+            kind: .choice(standard: "Same as Prompt Step", choices: [("off", "Unbounded")],
                           custom: Value(prompt: "250", message: "Milliseconds, 1 to \(DecodeGap.most.formatted()).",
                                         parse: whole(upTo: DecodeGap.most), title: { "\($0) ms" }))),
         LaunchOption(
