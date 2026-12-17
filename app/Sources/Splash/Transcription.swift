@@ -66,10 +66,11 @@ final class TranscriptionStore {
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     @ObservationIgnored private var requestID = UUID()
 
-    var canTranscribe: Bool { file != nil && !isTranscribing }
+    var canTranscribe: Bool { file != nil && !isTranscribing && saving == nil }
 
     /// Picks `url` as the audio to transcribe, replacing the last file and its result.
     func choose(_ url: URL) {
+        cancel()
         file = url
         result = nil
         error = nil
@@ -98,7 +99,7 @@ final class TranscriptionStore {
     /// Transcribes the picked file with the running audio server's options and response at its
     /// `/v1/audio/transcriptions` endpoint.
     func transcribe(server: ServeSettings) {
-        guard let file, !isTranscribing else { return }
+        guard let file, canTranscribe else { return }
         let fields = Self.fields(language: language, transcriptMode: transcriptMode,
                                   wordTimestamps: wordTimestamps, alignText: alignText,
                                   format: "verbose_json")
@@ -147,7 +148,7 @@ final class TranscriptionStore {
 
     /// Fetches subtitles in `format` from the server and asks where to save them.
     func export(_ format: SubtitleFormat, server: ServeSettings) {
-        guard let file, saving == nil else { return }
+        guard let file, saving == nil, !isTranscribing else { return }
         let fields = Self.fields(language: language, transcriptMode: transcriptMode,
                                   wordTimestamps: true, alignText: alignText,
                                   format: format.rawValue)

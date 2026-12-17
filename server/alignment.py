@@ -98,7 +98,7 @@ def _forced_align(log_probs, targets, blank):
         result = x0.copy()
         source = np.zeros(states, dtype=np.int8)
         from_skip = (x2 > x1) & (x2 > x0)
-        from_previous = (x1 > x0) & (x1 > x2)
+        from_previous = (x1 > x0) & (x1 >= x2)
         result[from_skip] = x2[from_skip]
         source[from_skip] = 2
         result[from_previous] = x1[from_previous]
