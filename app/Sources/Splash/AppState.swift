@@ -48,6 +48,37 @@ final class AppState {
     var showsSidebar: Bool {
         didSet { defaults.set(showsSidebar, forKey: Preference.sidebar) }
     }
+    /// Whether Splash shows its icon in the Dock, from one launch to the next. Hidden, the app runs
+    /// as an accessory with no menu bar of its own, and the menu bar's panel is the way to its
+    /// window and Settings. One of the two icons stays on, so that there is always a way in.
+    var showsDockIcon: Bool {
+        get {
+            access(keyPath: \.showsDockIcon)
+            return defaults.object(forKey: Preference.dockIcon) as? Bool ?? true
+        }
+        set {
+            let shown = defaults.object(forKey: Preference.dockIcon) as? Bool ?? true
+            let menuBar = defaults.object(forKey: Preference.menuBarIcon) as? Bool ?? true
+            guard newValue != shown, newValue || menuBar else { return }
+            withMutation(keyPath: \.showsDockIcon) { defaults.set(newValue, forKey: Preference.dockIcon) }
+            dockIconChanged()
+        }
+    }
+    /// Whether Splash shows its mark in the menu bar, from one launch to the next.
+    var showsMenuBarIcon: Bool {
+        get {
+            access(keyPath: \.showsMenuBarIcon)
+            return defaults.object(forKey: Preference.menuBarIcon) as? Bool ?? true
+        }
+        set {
+            let shown = defaults.object(forKey: Preference.menuBarIcon) as? Bool ?? true
+            let dock = defaults.object(forKey: Preference.dockIcon) as? Bool ?? true
+            guard newValue != shown, newValue || dock else { return }
+            withMutation(keyPath: \.showsMenuBarIcon) { defaults.set(newValue, forKey: Preference.menuBarIcon) }
+        }
+    }
+    /// Called when `showsDockIcon` changes, for the app to show or hide its Dock icon.
+    @ObservationIgnored var dockIconChanged: () -> Void = {}
     /// The terminals and logs under the window's content, whether they show, as ⌘J has it, and
     /// the height the user dragged them to.
     let drawer: Drawer
@@ -115,6 +146,13 @@ final class AppState {
         self.runtime = runtime
         self.keychain = keychain
         self.defaults = defaults
+        // Both icons off leaves no way back into the app; a kept pair that has both off goes back
+        // to both on.
+        if defaults.object(forKey: Preference.dockIcon) as? Bool == false,
+           defaults.object(forKey: Preference.menuBarIcon) as? Bool == false {
+            defaults.removeObject(forKey: Preference.dockIcon)
+            defaults.removeObject(forKey: Preference.menuBarIcon)
+        }
         showsSidebar = defaults.object(forKey: Preference.sidebar) as? Bool ?? true
         options = ServeSettings.current(defaults)
         modelFiles = Self.keptModelFiles(defaults)

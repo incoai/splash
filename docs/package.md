@@ -95,7 +95,11 @@ where models download, start and switch, beside the Chat; the menu bar's panel
 and the Chat's composer start and switch them too. The toolbar's switch
 opens the Chat, whose sidebar of conversations ⌘B hides, and the Server's
 button at its end the Server: it shows the model that runs, a spinner while
-one starts and a ring for a download's progress. Models, locks and
+one starts and a ring for a download's progress. Splash > Settings… or the
+menu bar's panel opens Settings, where the app's icon can be hidden in the
+Dock or the menu bar, one always kept on to reach its window and Settings.
+Without a Dock icon the app runs as an accessory without a menu bar of its
+own, so the menu bar's panel opens its window and Settings. Models, locks and
 downloads are the ones a packaged `splash` uses, in `~/Library/Application
 Support/Splash`, its models in the data directory `SPLASH_DATA_DIR` names where
 it names one, and the Hugging Face cache, where the user's login shell has
