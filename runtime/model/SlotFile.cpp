@@ -745,7 +745,9 @@ std::shared_ptr<SlotFile::Slot> SlotFile::acquire(uint64_t payloadBytes, DiskBud
   // failed allocation here gives the bytes and the index back.
   std::shared_ptr<Slot> slot;
   try {
-    slot = std::shared_ptr<Slot>(new Slot(backing_, index));
+    // A failed control-block allocation deletes the Slot under this lock;
+    // keep it detached until both allocations succeed, so destruction cannot relock.
+    slot = std::shared_ptr<Slot>(new Slot({}, 0));
   } catch (...) {
     backing_->budget->release(bytes);
     if (reused)
@@ -754,6 +756,8 @@ std::shared_ptr<SlotFile::Slot> SlotFile::acquire(uint64_t payloadBytes, DiskBud
       --backing_->allocated;
     throw;
   }
+  slot->backing_ = backing_;
+  slot->index_ = index;
   slot->bytes_ = bytes;
   return slot;
 }

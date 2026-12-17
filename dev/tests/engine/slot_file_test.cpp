@@ -5,6 +5,7 @@
 #include "model/Crc32c.hpp"
 #include "model/SlotFile.hpp"
 #include "model/SsdReaders.hpp"
+#include "AllocationFailure.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -1611,8 +1612,41 @@ static void testSlotsKeepNoReaders() {
   owner.join();
 }
 
+void testAcquireAllocationFailureReturnsItsQuota() {
+  constexpr uint64_t payload = 1024;
+  const uint64_t bytes = SlotFile::slotBytesFor(payload);
+  auto budget = std::make_shared<DiskBudget>(bytes);
+  SlotFile file(bytes, budget);
+  // Reuse a reserved index so only Slot and shared_ptr's control block allocate.
+  file.acquire(payload).reset();
+  for (const int after : {0, 1}) {
+    std::atomic<bool> finished = false;
+    std::thread watchdog([&] {
+      const auto deadline = std::chrono::steady_clock::now() +
+          std::chrono::duration<double, std::milli>(splash::test::timeBound(1000));
+      while (!finished.load() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+      if (!finished.load()) {
+        std::cerr << "slot-file: allocation failure deadlocked acquire()\n";
+        std::_Exit(EXIT_FAILURE);
+      }
+    });
+    bool refused = false;
+    allocationFailureAfter = after;
+    try { static_cast<void>(file.acquire(payload)); }
+    catch (const std::bad_alloc &) { refused = true; }
+    allocationFailureAfter = -1;
+    finished = true;
+    watchdog.join();
+    require(refused && budget->usedBytes() == 0, "a failed slot allocation leaked quota");
+    auto retry = file.acquire(payload);
+    require(retry && retry->bytes() == bytes, "a failed slot allocation lost its index");
+  }
+}
+
 int main() {
   try {
+    testAcquireAllocationFailureReturnsItsQuota();
     testFailedWriteStopsWriting();
     testScatteredSpans();
     testAlignedRunsMoveDirectly();
