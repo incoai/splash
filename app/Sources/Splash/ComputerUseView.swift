@@ -40,11 +40,20 @@ struct ComputerUseView: View {
 
     private var header: some View {
         HStack(spacing: 8) {
-            Image(systemName: "cursorarrow.rays")
-                .foregroundStyle(.tint)
-            Text("Computer Use")
-                .font(.headline)
-            Spacer()
+            HStack(spacing: 8) {
+                Image(systemName: "line.3.horizontal")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+                Image(systemName: "cursorarrow.rays")
+                    .foregroundStyle(.tint)
+                Text("Computer Use")
+                    .font(.headline)
+                Spacer()
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(.rect)
+            .overlay(WindowDragView())
+            .help("Drag to Move")
             Button(action: onClose) {
                 Image(systemName: "xmark")
                     .font(.system(size: 11, weight: .semibold))
@@ -277,6 +286,30 @@ struct ComputerUseView: View {
     }
 }
 
+/// A transparent AppKit view over the overlay's header: pressing and dragging it moves the
+/// borderless panel, which SwiftUI content otherwise swallows.
+private struct WindowDragView: NSViewRepresentable {
+    func makeNSView(context: Context) -> DragView { DragView() }
+    func updateNSView(_ view: DragView, context: Context) {}
+
+    final class DragView: NSView {
+        override var acceptsFirstResponder: Bool { false }
+
+        override func mouseDown(with event: NSEvent) {
+            if let window {
+                window.performDrag(with: event)
+            } else {
+                super.mouseDown(with: event)
+            }
+        }
+
+        override func resetCursorRects() {
+            super.resetCursorRects()
+            addCursorRect(bounds, cursor: .openHand)
+        }
+    }
+}
+
 /// Owns the floating Computer Use panel. Opening it hides the app's regular windows and
 /// deactivates Splash so the agent acts on the user's other apps; closing it restores them.
 @MainActor
@@ -286,6 +319,7 @@ final class ComputerUsePanelController {
     private var panel: ComputerUsePanel?
     private var hiddenWindows: [NSWindow] = []
     private weak var state: AppState?
+    private var placed = false
     private var globalEscapeMonitor: Any?
     private var localEscapeMonitor: Any?
     private var lastEscape = Date.distantPast
@@ -325,10 +359,11 @@ final class ComputerUsePanelController {
         if !panel.isVisible {
             hiddenWindows = NSApp.windows.filter { $0 !== panel && !($0 is NSPanel) && $0.isVisible }
             hiddenWindows.forEach { $0.orderOut(nil) }
-            if let visible = NSScreen.main?.visibleFrame ?? NSScreen.screens.first?.visibleFrame {
+            if let visible = NSScreen.main?.visibleFrame ?? NSScreen.screens.first?.visibleFrame, !placed {
                 let size = panel.frame.size
                 panel.setFrameOrigin(NSPoint(x: visible.midX - size.width / 2,
                                              y: visible.maxY - size.height - 24))
+                placed = true
             }
             panel.orderFrontRegardless()
             NSApp.deactivate()
