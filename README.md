@@ -78,6 +78,16 @@ Splash automatically selects a matching DFlash2 draft for each model below.
 
 Use `--model OWNER/REPO:VARIANT` to select a GGUF variant.
 
+Speech recognition: [`CohereLabs/cohere-transcribe-2.0`](https://huggingface.co/CohereLabs/cohere-transcribe-2.0)
+and its Nano sibling install as `Cohere-Transcribe-2.0` and serve OpenAI's
+`/v1/audio/transcriptions` endpoint ([audio transcription](docs/api.md#audio-transcription)):
+
+```bash
+splash serve --model CohereLabs/cohere-transcribe-2.0
+curl http://127.0.0.1:8000/v1/audio/transcriptions \
+  -F file=@speech.wav -F model=CohereLabs/cohere-transcribe-2.0 -F language=en
+```
+
 - **Weights** · Splash also supports compatible [AWQ, GPTQ, AutoRound and compressed-tensors](docs/models.md#integer-targets)
   checkpoints, [block-scaled FP8](docs/models.md#fine-grained-fp8-targets), MXFP4, MXFP8, NVFP4 and [BF16/F16](docs/models.md#16-bit-weights).
   Qwen4-35B-A3B also loads [oQh v2](docs/models.md#oqh-v2) checkpoints.

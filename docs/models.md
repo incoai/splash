@@ -1424,6 +1424,39 @@ turns, tool results and stored Responses history alike. `/status` and
 `/v1/models` report `vision: false` and `input_modalities: ["text"]`, and the
 launchers configure OpenCode, Hermes and Pi without attachments.
 
+## Cohere Transcribe 2
+
+`CohereLabs/cohere-transcribe-2.0` and `CohereLabs/cohere-transcribe-2.0-nano`
+are speech-recognition encoder-decoder models (a FastConformer encoder and a
+Transformer decoder) served on `/v1/audio/transcriptions` rather than chat
+([audio transcription](api.md#audio-transcription)). They install from their
+BF16 safetensors checkpoint as `mlx-affine` with no vision tower and no
+DFlash2 draft, in the family `Cohere-Transcribe-2.0`. Before any download,
+the engine's model check holds `config.json` to the architecture's rules
+(`encoder_config`, `decoder_config` and `alignment_head_config`, including
+that head widths, the 8x subsampler and the projection shapes are ones the
+kernels implement) and requires every tensor the engine reads by name, BF16
+type and shape; the installer checks `processor_config.json`'s log-mel
+feature extraction (128 mel bins, 16 kHz, 512-point FFT, 400-sample Hann
+window, 160-sample hop, 0.97 preemphasis, 35-second clips).
+
+The engine computes the log-mel spectrogram, runs the 48-layer (24 for Nano)
+encoder and 8-layer (4 for Nano) decoder on Metal, and decodes greedily from
+the model's fixed prompt with the requested language (`ar`, `de`, `el`, `en`,
+`es`, `fr`, `it`, `ja`, `ko`, `nl`, `pl`, `pt`, `vi`, `zh`, or automatic) and
+transcript mode (`verbatim`, the default, or `clean`). Recordings over 35
+seconds are split at quiet points as the release's feature extractor does,
+and chunk transcripts are joined with a space, except between Chinese and
+Japanese chunks (and automatic-language chunks written mostly in Chinese or
+Japanese). The alignment heads are not served yet: word-level timestamps and
+forced alignment are not exposed.
+
+```sh
+splash serve --model CohereLabs/cohere-transcribe-2.0
+curl http://127.0.0.1:8000/v1/audio/transcriptions \
+  -F file=@speech.wav -F model=CohereLabs/cohere-transcribe-2.0 -F language=en
+```
+
 ## Tokenizer and chat templates
 
 An MLX target's configuration, tokenizer files and chat template come from its
