@@ -711,7 +711,6 @@ uint64_t SlotFile::quotaBytesFor(uint64_t payloadBytes) const noexcept {
 std::shared_ptr<SlotFile::Slot> SlotFile::acquire(uint64_t payloadBytes, DiskBudget::Draw draw) {
   if (!payloadBytes || payloadBytes > backing_->slotBytes)
     throw std::invalid_argument("slot payload does not fit this file's slots");
-  auto slot = std::shared_ptr<Slot>(new Slot({}, 0));
   std::lock_guard lock(backing_->mutex);
   if (backing_->adopting)
     throw std::logic_error("a persistent slot file acquires slots only after adoption");
@@ -733,11 +732,29 @@ std::shared_ptr<SlotFile::Slot> SlotFile::acquire(uint64_t payloadBytes, DiskBud
   const uint64_t bytes = quotaBytesFor(payloadBytes);
   if (!backing_->budget->reserve(bytes, draw)) return {};
   uint32_t index;
+  bool reused = false;
   if (!backing_->free.empty()) {
     index = backing_->free.back();
     backing_->free.pop_back();
+    reused = true;
   } else {
     index = backing_->allocated++;
+  }
+  // The slot object is made only once its bytes are reserved: a refusal
+  // above (the hot retry path under a full quota) allocates nothing. A
+  // failed allocation here gives the bytes and the index back.
+  std::shared_ptr<Slot> slot;
+  try {
+    // A failed control-block allocation deletes the Slot under this lock;
+    // keep it detached until both allocations succeed, so destruction cannot relock.
+    slot = std::shared_ptr<Slot>(new Slot({}, 0));
+  } catch (...) {
+    backing_->budget->release(bytes);
+    if (reused)
+      backing_->free.push_back(index);
+    else
+      --backing_->allocated;
+    throw;
   }
   slot->backing_ = backing_;
   slot->index_ = index;
