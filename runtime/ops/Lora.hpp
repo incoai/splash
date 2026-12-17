@@ -13,9 +13,13 @@ class MoePlan;
 
 namespace lora {
 
-// The rows of a tile of the kernel that adds B t (lora_tile): it reads the
-// rows t of whole tiles.
+// The largest row tile of the kernel that adds B t (lora_tile): rows t are
+// padded to whole tiles of this height so every tile height reads in bounds.
 inline constexpr uint32_t kTileRows = 32;
+// The row tile height of lora_tile for `rows` rows (8, 16, or 32).
+[[nodiscard]] constexpr uint32_t tileRows(uint32_t rows) noexcept {
+  return rows <= 8 ? 8 : rows <= 16 ? 16 : kTileRows;
+}
 // The bytes of the rows t of `rows` rows of `values` values.
 [[nodiscard]] constexpr uint64_t rowsBytes(uint64_t rows, uint32_t values) noexcept {
   return (rows + kTileRows - 1) / kTileRows * kTileRows * values * sizeof(uint16_t);
