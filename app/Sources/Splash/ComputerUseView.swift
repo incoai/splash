@@ -24,6 +24,18 @@ struct ComputerUseView: View {
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
         .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(.separator) }
         .onAppear { store.refreshPermissions() }
+        .task {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(2))
+                store.refreshPermissions()
+            }
+        }
+    }
+
+    private var appName: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
+            ?? Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String
+            ?? "Splash"
     }
 
     private var header: some View {
@@ -47,7 +59,7 @@ struct ComputerUseView: View {
 
     private var permissions: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Computer Use needs two macOS permissions")
+            Text("Computer Use needs two macOS permissions for \(appName)")
                 .font(.callout.weight(.medium))
             ForEach(ComputerUsePermissionKind.allCases, id: \.self) { permission in
                 if !granted(permission) {
@@ -64,7 +76,7 @@ struct ComputerUseView: View {
                 }
             }
             HStack {
-                Text("After granting a permission, restart or check again.")
+                Text("Enable \(appName) in System Settings. After granting Screen Recording, quit and reopen \(appName).")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
