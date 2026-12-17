@@ -1920,6 +1920,35 @@ when `--idle-release` or `POST /v1/memory/release` releases the base weights.
 See [LoRA updates](internals.md#lora-updates) for the compute and memory
 requirements.
 
+### SoloSpec drafting adapters
+
+For Qwen3.8-27B, `--lora` also accepts an NVIDIA SoloSpec release such as
+`nvidia/Qwen3.8-27B-SoloSpec`. A SoloSpec release is a PEFT LoRA adapter plus
+its matched LiteTree head (`litetree/config.json` and
+`litetree/head.safetensors`). Splash recognizes it by the `litetree/` folder
+and uses the adapter for drafting only: a 32-row draft pass runs the adapted
+target with bidirectional attention over the block, the learned LiteTree head
+scores its candidates, and the unadapted base target verifies the resulting
+tree with causal attention. A local adapter directory needs those two extra
+files as well.
+
+Download the release with `hf download nvidia/Qwen3.8-27B-SoloSpec
+--local-dir /models/qwen38-solospec` (or let the desktop app's LoRA Adapter
+field fetch `nvidia/Qwen3.8-27B-SoloSpec`), then:
+
+```sh
+splash serve --model unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M \
+  --lora /models/qwen38-solospec
+```
+
+SoloSpec requires the released Qwen3.8-27B adapter (rank 128, alpha 256,
+`o_proj` and `out_proj`) and head configuration. The SoloSpec release loads
+only the target and its SoloSpec files (not a DFlash2 draft), so its
+Qwen3.8-27B weights fit a 24 GB Mac. SoloSpec drafting runs on greedy,
+unconstrained, single-stream requests; other requests verify one token per
+target step without speculation. A normal PEFT adapter without `litetree/`
+still has the behavior below.
+
 ## Splash packages
 
 Splash packages, such as `incoai/Qwen3.8-27B-Splash`, are the prebuilt format

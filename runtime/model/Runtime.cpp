@@ -6,6 +6,7 @@
 #include "AwakeClock.hpp"
 #include "Checked.hpp"
 #include "StderrLine.hpp"
+#include "model/Bfloat16.hpp"
 #include "model/ExpertStore.hpp"
 #include "model/KvBlockCache.hpp"
 #include "model/KvHistoryStream.hpp"
@@ -14,6 +15,7 @@
 #include "model/QwenState.hpp"
 #include "model/QwenTarget.hpp"
 #include "model/RuntimeArenas.hpp"
+#include "model/SoloSpec.hpp"
 #include "model/SpilledKvReads.hpp"
 #include "model/StepCosts.hpp"
 #include "model/VerifyBudget.hpp"
@@ -520,6 +522,9 @@ struct Runtime::Impl {
     // Why the lane's selection is unusable (invalidSelection), found before
     // any lane commits.
     std::string failure;
+    // This lane's cycle was a SoloSpec self-drafting cycle, whose GDN fold
+    // and chances differ from a DFlash cycle's.
+    bool soloSpec = false;
   };
 
   // What a lane's GPU tables were last written from. Their entries stay
@@ -609,7 +614,14 @@ struct Runtime::Impl {
   // layers have no modules an adapter names). Unused without an update,
   // where the draft runs the target's head itself.
   ops::Projection draftHead;
-  DFlashDraft draftModel;
+  std::optional<DFlashDraft> draftModel;
+  struct SoloSpecState final {
+    std::unique_ptr<QwenTarget> draftTarget;
+    std::unique_ptr<SoloSpecScorer> scorer;
+    metal::MetalBuffer draftTreeRows;
+    SpilledKvReads reads;
+  };
+  std::unique_ptr<SoloSpecState> soloSpec;
   // The acceptance model and costs a decode cycle's rows follow
   // (--verify-rows auto): its step's rows, by the costs the start measures
   // (StepCosts), each of which a lane holds it verifies, or for a target
@@ -838,10 +850,6 @@ struct Runtime::Impl {
                         },
                         value.model.target)),
         draftHead(withoutLora(targetModel->vocabularyProjection())),
-        draftModel(value.model.draft, value.backend, operators,
-                   targetModel->vocabularyProjection().lora ? draftHead : targetModel->vocabularyProjection(),
-                   geometry.target.draftVocabulary, geometry.target.logitFinish(), geometry.target.stopTokens,
-                   geometry.target.narrowDraftVocabulary),
         aneFfn(value.aneFfn), blockCache(value.blockCache), historyStream(value.historyStream),
         limits(splash::model::commandLimits(geometry, aneFfn ? aneFfn->minimumRows() : 0)) {
     if (states.layout() != model.stateLayout(states.layout().target.format, states.layout().target.cachedCodes) ||
@@ -849,6 +857,11 @@ struct Runtime::Impl {
       throw std::invalid_argument(
           "model runtime resources do not match the loaded model");
     }
+    if (!model.draft.layers.empty())
+      draftModel.emplace(model.draft, backend, operators,
+                         targetModel->vocabularyProjection().lora ? draftHead : targetModel->vocabularyProjection(),
+                         geometry.target.draftVocabulary, geometry.target.logitFinish(), geometry.target.stopTokens,
+                         geometry.target.narrowDraftVocabulary);
     prefillArena = std::make_unique<PrefillArena>(backend, geometry, operators);
     decodeArena = std::make_unique<DecodeArena>(backend, geometry, operators);
     constexpr uint64_t tableBytes = uint64_t{kMaximumPageTableEntries} * sizeof(SplashKvPage);
@@ -860,6 +873,21 @@ struct Runtime::Impl {
     }
     penaltyTable =
         decodeArena->all(DecodeTensor::PenaltyState);
+    if (model.soloSpecTarget && model.soloSpecHead && model.descriptor.soloSpec) {
+      soloSpec = std::make_unique<SoloSpecState>();
+      soloSpec->draftTarget = std::visit(
+          [&](const auto &weights) {
+            return makeQwenTarget(weights, geometry.target, backend, operators, geometry.prefillChunks);
+          },
+          *model.soloSpecTarget);
+      soloSpec->scorer = std::make_unique<SoloSpecScorer>(model.descriptor.soloSpec->head, *model.soloSpecHead);
+      // The draft tree's 256 bytes live in the unused tail of the prefill
+      // arena's token rows; the embedding gather may overwrite them after a
+      // draft, which writes them again before its next command.
+      soloSpec->draftTreeRows = backend.view(prefillArena->get(PrefillTensor::InputTokens, 0),
+                                             uint64_t{512} * sizeof(uint32_t),
+                                             uint64_t{kSoloSpecBlockRows} * sizeof(SplashTreeRow));
+    }
     // A decode step's classes, up to the rows a step runs in one pass: a
     // streamed expert store's round (a 48-row step on a 32-row store takes a
     // second round, +30% a step), else a verify block a lane. Under
@@ -896,7 +924,7 @@ struct Runtime::Impl {
       verifyBudget.emplace();
       if (model.expertStore()) {
         costLine.emplace(stepClasses);
-      } else {
+      } else if (!model.descriptor.soloSpec) {
         stepCosts.emplace(stepClasses, mostStepRows, geometry.target.ffnKind == QwenFfnKind::SparseMoe);
         // Each lane count's measurement fits the startup runway from its
         // page 5 (Runtime::measureDecodeSteps): the most points today, a MoE
@@ -2208,17 +2236,19 @@ struct Runtime::Impl {
   // Computes a restored lane's draft rings from its context window.
   void addDraftRebuild(CommandGraph &graph, uint32_t lane,
                        const Request::DraftRebuild &rebuild) const {
+    if (!draftModel) return;
     auto p = [&](PrefillTensor tensor) { return prefillArena->get(tensor, 0); };
     ops::RoPE::addDraftRangeTables(graph, p(PrefillTensor::DraftInverseFrequencies),
                                    p(PrefillTensor::DraftRopeCos), p(PrefillTensor::DraftRopeSin),
                                    rebuild.rows, rebuild.begin, kPrefillRows);
-    draftModel.addContextRebuild(graph, draftPrefillBuffers(*prefillArena, 0), states.window(lane),
+    draftModel->addContextRebuild(graph, draftPrefillBuffers(*prefillArena, 0), states.window(lane),
                                  states.draft(lane), rebuild.rows, rebuild.begin);
   }
 
   // Creates the pipelines of a draft rebuild of `rows` on `lane` without
   // running it (Runtime::warmupPrefill).
   void prepareDraftRebuild(uint32_t lane, uint32_t rows) const {
+    if (!draftModel) return;
     CommandGraph graph;
     addDraftRebuild(graph, lane, {0, rows});
     backend.preparePipelines(graph.dispatches());
@@ -2334,7 +2364,7 @@ struct Runtime::Impl {
       proposals[lane] = proposeChain(entry, lane, samplingPolicy(entry), depths[lane]);
       positions[lane] = items[lane].logicalPosition;
     }
-    {
+    if (draftModel) {
       CommandGraph tail;
       tail.prepareAlternates();
       encodeDraftAhead(tail, entries, std::span(positions).first(width));
@@ -2345,9 +2375,11 @@ struct Runtime::Impl {
       CommandGraph draft, target;
       draft.prepareAlternates();
       target.prepareAlternates();
-      encodeDraftBatchGraph(draft, entries, std::span(positions).first(width), std::span(depths).first(width),
-                            std::span(proposals).first(width), step, 0.0F, DraftLayers::Run);
-      backend.preparePipelines(draft.dispatches());
+      if (draftModel) {
+        encodeDraftBatchGraph(draft, entries, std::span(positions).first(width), std::span(depths).first(width),
+                              std::span(proposals).first(width), step, 0.0F, DraftLayers::Run);
+        backend.preparePipelines(draft.dispatches());
+      }
       for (uint32_t lane = 0; lane < width; ++lane)
         retained[lane] = std::min({entries[lane]->maxNewTokens - entries[lane]->generatedTokens, step.laneCap,
                                    step.rows - (width - 1)});
@@ -2398,7 +2430,7 @@ struct Runtime::Impl {
   // takes the lane's window.
   void addDraftContext(CommandGraph &graph, std::span<const PrefillChunk> chunks, uint32_t index) {
     const PrefillChunk &chunk = chunks[index];
-    if (!chunk.capturedRows) return;
+    if (!chunk.capturedRows || !draftModel) return;
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
     if (replacedCaptures) {
       const uint32_t width = geometry.target.capturedHiddenSize();
@@ -2440,7 +2472,7 @@ struct Runtime::Impl {
           }
         }
     }
-    draftModel.addContextPrefill(graph, draftPrefillBuffers(*prefillArena, index), chunk.capturedRows,
+    draftModel->addContextPrefill(graph, draftPrefillBuffers(*prefillArena, index), chunk.capturedRows,
                                  std::span(spans).first(spanCount), windowCaptures);
   }
 
@@ -2851,7 +2883,7 @@ struct Runtime::Impl {
                   decodeArena->batchSlice(DecodeTensor::DraftRopeSin, lanes));
     targetModel->addDraftEmbedding(graph, decodeArena->batchSlice(DecodeTensor::DraftInputTokens, lanes),
                                    decodeArena->batchSlice(DecodeTensor::DraftHidden0, lanes), lanes * kDraftRows);
-    draftModel.addMaskRows(graph, decodeArena->batchSlice(DecodeTensor::DraftHidden0, lanes), lanes);
+    if (draftModel) draftModel->addMaskRows(graph, decodeArena->batchSlice(DecodeTensor::DraftHidden0, lanes), lanes);
   }
 
   // The draft step of a decode cycle: its inputs and its layers, over the
@@ -2864,6 +2896,7 @@ struct Runtime::Impl {
                              std::span<const uint32_t> depths,
                              std::span<const LaneProposals> proposals,
                              const ops::StepRows &step, float floor, DraftLayers layers) {
+    if (!draftModel) throw std::logic_error("a model without a DFlash2 draft has no draft graph");
     if (entries.empty() || entries.size() > kLaneCount ||
         entries.size() != logicalPositions.size() ||
         entries.size() != depths.size() || entries.size() != proposals.size()) {
@@ -2915,16 +2948,16 @@ struct Runtime::Impl {
       }
 #endif
     }
-    const DFlashDraftStep draft = draftModel.step(std::span(cacheLengths).first(lanes),
-                                                  std::span(tokens).first(lanes), std::span(trees).first(lanes));
+    const DFlashDraftStep draft = draftModel->step(std::span(cacheLengths).first(lanes),
+                                                   std::span(tokens).first(lanes), std::span(trees).first(lanes));
     if (layers == DraftLayers::Run) {
       encodeDraftInputs(graph, lanes);
       const MetalBuffer lengths = decodeArena->get(0, DecodeTensor::DraftAttentionLengths);
       ops::DraftAttention::writeLengths(lengths, draft.cacheLengths,
                                         operators.draftAttention(geometry.draft.attentionShape(), lanes));
-      draftModel.addLayers(graph, buffers, lanes, lengths);
+      draftModel->addLayers(graph, buffers, lanes, lengths);
     }
-    draftModel.addHead(graph, buffers, draft);
+    draftModel->addHead(graph, buffers, draft);
     const ops::DraftSelectorBuffers selection{
         d(DecodeTensor::Logits),          d(DecodeTensor::TopPartialIds),   d(DecodeTensor::TopPartialValues),
         d(DecodeTensor::Candidates),      d(DecodeTensor::Unary),           d(DecodeTensor::SelectorHidden),
@@ -2933,7 +2966,7 @@ struct Runtime::Impl {
         d(DecodeTensor::DraftTreeDraws),  d(DecodeTensor::DraftTreeNext),   d(DecodeTensor::DraftTreeCaps),
         d(DecodeTensor::InputTokens),     d(DecodeTensor::TreeRows),        d(DecodeTensor::LaneLayout),
         d(DecodeTensor::VerifySources)};
-    draftModel.addSelection(graph, selection, draft);
+    draftModel->addSelection(graph, selection, draft);
     ops::DraftSelector::addVerifyRows(graph, selection, step, floor);
   }
 
@@ -2948,6 +2981,7 @@ struct Runtime::Impl {
   // proposals, which read the lanes' tokens and plans, stay with that cycle.
   void encodeDraftAhead(CommandGraph &graph, std::span<Request *const> entries,
                         std::span<const uint64_t> positions) {
+    if (!draftModel) return;
     const auto lanes = static_cast<uint32_t>(entries.size());
     std::array<uint32_t, kLaneCount> starts{};
     for (uint32_t lane = 0; lane < lanes; ++lane)
@@ -2960,7 +2994,7 @@ struct Runtime::Impl {
         decodeArena->batchSlice(DecodeTensor::DraftPositions, lanes), lengths, std::span(starts).first(lanes),
         geometry.target.maskToken, operators.draftAttention(geometry.draft.attentionShape(), lanes));
     encodeDraftInputs(graph, lanes);
-    draftModel.addLayers(graph, draftDecodeBuffers(entries), lanes, lengths);
+    draftModel->addLayers(graph, draftDecodeBuffers(entries), lanes, lengths);
   }
 
   // Each lane's next position and anchor as the tail of the cycle whose
@@ -3103,8 +3137,8 @@ struct Runtime::Impl {
   // A tree of no such child (a host chain's that outranked each of the
   // draft's), and a forced chain's, which grows none, leave the chances as
   // they were.
-  void keepChances(Request &entry, uint32_t lane, bool forced) const {
-    if (forced)
+  void keepChances(Request &entry, uint32_t lane, bool forced, bool selfDrafted = false) const {
+    if (forced || selfDrafted)
       return;
     const uint32_t size =
         std::min(*contents<uint32_t>(decodeArena->get(lane, DecodeTensor::DraftTreeSizes), "draft tree size"),
@@ -3260,6 +3294,7 @@ struct Runtime::Impl {
   void encodeDraftStateCommitBatch(CommandGraph &graph,
                                    std::span<Request *const> entries,
                                    std::span<const ModelBatchItem> items, const ops::StepRows &step) {
+    if (!draftModel) return;
     if (entries.empty() || entries.size() > kLaneCount ||
         entries.size() != items.size()) {
       throw std::invalid_argument("invalid draft state commit batch");
@@ -3288,7 +3323,7 @@ struct Runtime::Impl {
     buffers.retainedRows = d(DecodeTensor::RetainedRows);
     buffers.laneRows = d(DecodeTensor::LaneLayout);
     bindDraftRings(entries, buffers.persistentKeys, buffers.persistentValues);
-    draftModel.addContextCommit(graph, std::move(buffers), std::span(startPositions).first(lanes), step);
+    draftModel->addContextCommit(graph, std::move(buffers), std::span(startPositions).first(lanes), step);
   }
 
   void encodeBatchAcceptance(CommandGraph &graph,
@@ -3436,6 +3471,430 @@ struct Runtime::Impl {
     encodeDecodeCaptures(graph, entries, items, maximumRetained, step);
   }
 
+  // --- SoloSpec ---------------------------------------------------------
+  // A SoloSpec cycle drafts with an adapted copy of the target itself on a
+  // 32-row bidirectional block, scores the top-20 candidates of its 31
+  // proposal rows with the LiteTree head, verifies the first 16 nodes of the
+  // tree with the base target and commits the accepted path. Only greedy,
+  // unconstrained, single-lane requests without a thinking budget take it;
+  // everything else verifies its target rows without speculation.
+
+  static void soloSpecTopK(const float *row, uint32_t vocab, uint32_t *ids, float *logProb) {
+    constexpr uint32_t K = kSoloSpecCandidates;
+    struct Candidate final {
+      float value;
+      uint32_t index;
+    };
+    std::array<Candidate, K> top{};
+    float maximum = -std::numeric_limits<float>::infinity();
+    for (uint32_t token = 0; token < vocab; ++token) {
+      const float value = row[token];
+      if (std::isnan(value)) continue;
+      maximum = std::max(maximum, value);
+    }
+    if (!std::isfinite(maximum)) throw std::runtime_error("SoloSpec draft logits are not finite");
+    double sum = 0.0;
+    for (uint32_t token = 0; token < vocab; ++token) {
+      const float value = row[token];
+      if (std::isnan(value)) continue;
+      sum += std::exp(double(value) - double(maximum));
+    }
+    const float lse = maximum + static_cast<float>(std::log(sum));
+    const uint32_t initial = std::min(vocab, K);
+    for (uint32_t c = 0; c < K; ++c) top[c] = {-std::numeric_limits<float>::infinity(), vocab};
+    for (uint32_t token = 0; token < initial; ++token) top[token] = {row[token], token};
+    auto least = [&] {
+      uint32_t at = 0;
+      for (uint32_t c = 1; c < K; ++c)
+        if (top[c].value < top[at].value ||
+            (top[c].value == top[at].value && top[c].index > top[at].index))
+          at = c;
+      return at;
+    };
+    uint32_t worst = least();
+    for (uint32_t token = initial; token < vocab; ++token) {
+      const float value = row[token];
+      if (std::isnan(value)) continue;
+      if (value > top[worst].value ||
+          (value == top[worst].value && token < top[worst].index)) {
+        top[worst] = {value, token};
+        worst = least();
+      }
+    }
+    std::sort(top.begin(), top.end(), [](const Candidate &a, const Candidate &b) {
+      if (a.value != b.value) return a.value > b.value;
+      return a.index < b.index;
+    });
+    for (uint32_t c = 0; c < K; ++c) {
+      ids[c] = top[c].index;
+      logProb[c] = top[c].value - lse;
+    }
+  }
+
+  bool soloSpecEligible(const ModelBatchItem &item, const Request &entry) const {
+    if (!soloSpec || item.stateCaptures.size()) return false;
+    if (!entry.resident || !entry.promptComplete || !entry.pendingToken || entry.draftRebuild) return false;
+    if (entry.constraint != ConstraintMode::None || entry.thinking || samplingEnabled(entry)) return false;
+    if (geometry.target.stepRows() < kSoloSpecVerifyRows || !prefillArena->groupCell()) return false;
+    if (isStopToken(geometry, *entry.pendingToken) ||
+        entry.maxNewTokens - entry.generatedTokens <= 1)
+      return false;
+    const QwenLaneMetadata &metadata = states.metadata(entry.stateLane);
+    if (metadata.lengths.targetTokens != item.logicalPosition || metadata.pendingPath) return false;
+    return entry.tokens.size() == item.logicalPosition;
+  }
+
+  // Writes the draft block's host inputs and encodes the adapted target's
+  // 32-row bidirectional draft pass, its final norm and its vocabulary head.
+  void writeSoloSpecDraft(CommandGraph &graph, Request &entry, const ModelBatchItem &item, const LaneTables &tables,
+                          std::vector<uint32_t> &tokenStorage) {
+    const uint32_t block = kSoloSpecBlockRows;
+    const QwenTargetPrefillBuffers prefill = prefillBuffers(*prefillArena, 0);
+    auto *tokens = contents<uint32_t>(prefillArena->get(PrefillTensor::InputTokens, 0), "SoloSpec draft tokens");
+    auto *positions =
+        contents<uint32_t>(prefillArena->get(PrefillTensor::TargetPositions, 0), "SoloSpec draft positions");
+    auto *layout = contents<SplashLaneRows>(prefillArena->get(PrefillTensor::LaneLayout, 0), "SoloSpec draft layout");
+    auto *tree = contents<SplashTreeRow>(soloSpec->draftTreeRows, "SoloSpec draft tree");
+    tokenStorage.assign(block, geometry.target.maskToken);
+    tokenStorage[0] = *entry.pendingToken;
+    std::copy(tokenStorage.begin(), tokenStorage.end(), tokens);
+    for (uint32_t row = 0; row < block; ++row) {
+      const std::array<uint32_t, 3> rotary = ropePosition(entry, item.logicalPosition + row);
+      std::copy(rotary.begin(), rotary.end(), positions + uint64_t{row} * 3);
+      // Every draft row sees every row of the block, its own included, and
+      // the RoPE position of its depth (its row).
+      tree[row] = {0xFFFFFFFFu, static_cast<uint16_t>(row ? row - 1 : SPLASH_TREE_ROOT),
+                   static_cast<uint16_t>(row)};
+    }
+    layout[0] = {0, block};
+    const GdnParityBuffers &current = states.current(entry.stateLane);
+    const GdnParityBuffers *scratch = prefillArena->groupCell();
+    QwenTargetRequest request{entry.tokens, [&entry](uint64_t logical) { return ropePosition(entry, logical); }};
+    QwenTargetPrefillSequence sequence;
+    sequence.lane = 0;
+    sequence.rowBegin = 0;
+    sequence.rows = block;
+    sequence.tokens = tokenStorage;
+    sequence.request = request;
+    sequence.chunk = chunkParams(item.logicalPosition, block, item.pageTable);
+    sequence.chunk.bidirectional = true;
+    sequence.pageTables = tables.pages;
+    sequence.indexTable = tables.index;
+    sequence.convolutionIn = current.convolutionLayers;
+    sequence.convolutionOut = scratch->convolutionLayers;
+    sequence.recurrentIn = current.recurrentLayers;
+    sequence.recurrentOut = scratch->recurrentLayers;
+    sequence.auxiliaryIn = current.auxiliary;
+    sequence.auxiliaryOut = scratch->auxiliary;
+    sequence.tree = soloSpec->draftTreeRows;
+    const MetalBuffer positionsBuffer = prefillArena->get(PrefillTensor::TargetPositions, 0);
+    addRopeTables(graph, positionsBuffer, block, positionsBuffer, 0, prefill.ropeCos, prefill.ropeSin,
+                  prefill.ropeCos, prefill.ropeSin);
+    soloSpec->draftTarget->addEmbedding(graph, prefillArena->get(PrefillTensor::InputTokens, 0),
+                                        prefill.hidden[0], block);
+    const QwenTargetPrefillChunk chunk{prefill, std::span(&sequence, 1), block, nullptr};
+    static_cast<void>(soloSpec->draftTarget->addPrefill(graph, std::span(&chunk, 1), kvPages, soloSpec->reads,
+                                                        {0, geometry.target.layers}, nullptr));
+    const MetalBuffer hidden = decodeArena->all(DecodeTensor::SoloSpecHidden);
+    const MetalBuffer logits = decodeArena->all(DecodeTensor::SoloSpecLogits);
+    soloSpec->draftTarget->addHeadBatch(graph, prefill.hidden[geometry.target.layers & 1], hidden, logits, block,
+                                        prefill.linearScratch);
+  }
+
+  struct SoloSpecVerifyPlan final {
+    ops::StepRows step{};
+    uint32_t maximumRetained = 0;
+  };
+
+  // Turns the completed draft pass's logits and hidden rows into the verify
+  // tree: gathers the candidate embeddings into host memory, runs the
+  // LiteTree scorer and tree walk, and writes the first verify rows, tokens
+  // and lane layout into the decode arena.
+  SoloSpecVerifyPlan planSoloSpecVerify(Request &entry, CommandTiming &timing) {
+    const uint32_t rows = kSoloSpecProposalRows, K = kSoloSpecCandidates;
+    const uint32_t vocab = geometry.target.vocabularySize;
+    const float *logits = contents<float>(decodeArena->all(DecodeTensor::SoloSpecLogits), "SoloSpec logits");
+    const uint16_t *hidden = contents<uint16_t>(decodeArena->all(DecodeTensor::SoloSpecHidden), "SoloSpec hidden");
+    std::array<uint32_t, rows * K> ids{};
+    std::array<float, rows * K> logProb{};
+    for (uint32_t row = 0; row < rows; ++row)
+      soloSpecTopK(logits + uint64_t{row + 1} * vocab, vocab, &ids[row * K], &logProb[row * K]);
+    std::vector<uint32_t> unique;
+    std::unordered_map<uint32_t, uint32_t> tokenRow;
+    const auto add = [&](uint32_t token) {
+      if (!tokenRow.contains(token)) {
+        tokenRow.emplace(token, static_cast<uint32_t>(unique.size()));
+        unique.push_back(token);
+      }
+    };
+    add(*entry.pendingToken);
+    for (const uint32_t token : ids) add(token);
+    const MetalBuffer tokenBuffer = prefillArena->get(PrefillTensor::InputTokens, 0);
+    auto *tokenIds = contents<uint32_t>(tokenBuffer, "SoloSpec embedding tokens");
+    std::copy(unique.begin(), unique.end(), tokenIds);
+    const QwenTargetPrefillBuffers prefill = prefillBuffers(*prefillArena, 0);
+    const MetalBuffer embeddingRows = prefill.hidden[0];
+    CommandGraph gather;
+    targetModel->addEmbedding(gather, tokenBuffer, embeddingRows, static_cast<uint32_t>(unique.size()));
+    CommandTiming gatherTiming = backend.submitCommandAsync(gather.command()).wait();
+    timing.gpuSeconds += gatherTiming.gpuSeconds;
+    timing.wallSeconds += gatherTiming.wallSeconds;
+    const uint16_t *embedding = contents<uint16_t>(embeddingRows, "SoloSpec embedding rows");
+    std::vector<float> embeddingF32(unique.size() * uint64_t{geometry.target.hiddenSize});
+    for (uint32_t row = 0; row < unique.size(); ++row)
+      for (uint32_t j = 0; j < geometry.target.hiddenSize; ++j)
+        embeddingF32[uint64_t{row} * geometry.target.hiddenSize + j] =
+            widenBfloat16(embedding[uint64_t{row} * geometry.target.hiddenSize + j]);
+    soloSpec->scorer->projectEmbeddingRows(unique, embeddingF32);
+    const std::span<const uint16_t> hiddenRows(hidden + geometry.target.hiddenSize, uint64_t{rows} * geometry.target.hiddenSize);
+    const std::vector<float> scores = soloSpec->scorer->scores(ids, logProb, *entry.pendingToken, hiddenRows);
+    const SoloSpecTree tree = buildSoloSpecTree(scores, ids, *entry.pendingToken);
+    const uint32_t verifyRows = std::min<uint32_t>(kSoloSpecVerifyRows, kSoloSpecTreeNodes);
+    const std::vector<SplashTreeRow> verifyTree = soloSpecVerifyRows(tree, verifyRows);
+    auto *verifyTokens = contents<uint32_t>(decodeArena->rows(DecodeTensor::InputTokens, {0, verifyRows}),
+                                            "SoloSpec verify tokens");
+    auto *verifyRowsOut = contents<SplashTreeRow>(decodeArena->rows(DecodeTensor::TreeRows, {0, verifyRows}),
+                                                  "SoloSpec verify tree");
+    for (uint32_t row = 0; row < verifyRows; ++row) {
+      verifyTokens[row] = tree.tokens[row];
+      verifyRowsOut[row] = verifyTree[row];
+    }
+    *contents<ops::LaneRows>(decodeArena->batchSlice(DecodeTensor::LaneLayout, 1), "SoloSpec lane layout") = {0,
+                                                                                                                verifyRows};
+    const uint32_t remaining = entry.maxNewTokens - entry.generatedTokens;
+    SoloSpecVerifyPlan plan;
+    plan.step = {1, verifyRows, verifyRows};
+    plan.maximumRetained = std::min(remaining, verifyRows);
+    if (!plan.maximumRetained) throw std::logic_error("SoloSpec cycle has no output budget");
+    return plan;
+  }
+
+  // The SoloSpec verify's selection, acceptance and commits, with the accepted
+  // GDN path folded into the lane's next cell dynamically.
+  void encodeSoloSpecVerifyCommit(CommandGraph &graph, std::span<Request *const> lanes,
+                                  std::span<const ModelBatchItem> items, std::span<const uint32_t> maximumRetained,
+                                  const ops::StepRows &step) {
+    encodeTargetVerifyBatchPolicy(graph, lanes, step);
+    encodeBatchAcceptance(graph, lanes, maximumRetained, step);
+    encodeKvPathCommit(graph, lanes, items, step);
+    encodeTargetStateCommit(graph, lanes, step);
+    if (!geometry.target.stateLayout.layers) return;
+    for (uint32_t lane = 0; lane < lanes.size(); ++lane) {
+      Request &entry = *lanes[lane];
+      const QwenLaneMetadata &metadata = states.metadata(entry.stateLane);
+      const uint64_t stepSlot = decodeArena->gdnTapeSlot(entry.stateLane, metadata.activeParity ^ 1);
+      ops::GDN::addFold(
+          graph,
+          {.state = states.current(entry.stateLane).stateBase,
+           .tape = decodeArena->all(DecodeTensor::GdnTape),
+           .stepSlot = stepSlot,
+           .retainedRows = decodeArena->get(lane, DecodeTensor::RetainedRows),
+           .fold = states.next(entry.stateLane).stateBase},
+          geometry.target.gdnShape(), geometry.target.stateLayout.layers, 0, geometry.target.stateLayout.strides(),
+          geometry.target.stateLayout.recurrentLayerBytes(), false);
+    }
+  }
+
+  class SoloSpecDecodeTicket final : public ModelBatchTicket {
+  public:
+    SoloSpecDecodeTicket(Impl &impl, Request &entry, const ModelBatchItem &item, CommandTicket draft,
+                         std::shared_ptr<SpilledKvReads> reads, WorkCount count, std::function<void()> wake)
+        : impl_(impl), entry_(entry), item_(item), reads_(std::move(reads)), count_(std::move(count)),
+          wake_(std::move(wake)), draft_(std::move(draft)) {
+      lane_.request = &entry_;
+      lane_.currentAnchor = *entry_.pendingToken;
+      lane_.ownSelections = ExecutionLimits::targetVerifyRows;
+      lane_.soloSpec = true;
+    }
+
+    void advance() override {
+      if (stage_ == Stage::Draft && draft_.ready()) startVerify();
+    }
+
+    bool ready() const noexcept override { return stage_ == Stage::Verify && verify_.ready(); }
+
+    std::vector<ModelStepResult> wait() override {
+      if (stage_ == Stage::Draft) startVerify();
+      if (stage_ != Stage::Verify) throw std::logic_error("SoloSpec decode ticket is not complete");
+      addTiming(verify_.wait());
+      stage_ = Stage::Done;
+      std::array<DecodeLaneResult, 1> lanes{lane_};
+      std::array<ModelBatchItem, 1> items{item_};
+      std::vector<ModelStepResult> results =
+          impl_.finalizeDecode(lanes, items, timing_, *reads_, step_, std::nullopt, false);
+      reads_.reset();
+      work_ = count_.realize();
+      return results;
+    }
+
+    CommandSample sample() const noexcept override {
+      return {.work = work_, .wallMilliseconds = timing_.wallSeconds * 1000.0};
+    }
+
+  private:
+    enum class Stage : uint8_t { Draft, Verify, Done };
+
+    void addTiming(CommandTiming value) noexcept {
+      timing_.gpuSeconds += value.gpuSeconds;
+      timing_.wallSeconds += value.wallSeconds;
+    }
+
+    void startVerify() {
+      CommandTiming draftTiming = draft_.wait();
+      addTiming(draftTiming);
+      CommandTiming gatherTiming{};
+      const SoloSpecVerifyPlan plan = impl_.planSoloSpecVerify(entry_, gatherTiming);
+      addTiming(gatherTiming);
+      step_ = plan.step;
+      lane_.maximumRetained = plan.maximumRetained;
+      CommandGraph graph = impl_.newGraph(Impl::GraphSite::VerifyForward);
+      std::array<Request *, kLaneCount> entries{&entry_};
+      std::array<ModelBatchItem, 1> items{item_};
+      const auto anchors =
+          Impl::anchorPositions(std::span<Request *const>(entries.data(), 1), std::span<const ModelBatchItem>(items));
+      std::array<uint32_t, 1> retained{plan.maximumRetained};
+      impl_.encodeBatchVerifyInput(graph, step_, std::span<const uint32_t>(anchors.data(), 1));
+      impl_.encodeBatchEmbedding(graph, DecodeTensor::InputTokens,
+                                 impl_.decodeArena->lanesRows(TargetTensor::Hidden0, 1), 1, step_.rows);
+      impl_.encodeTargetDecodeForward(graph, std::span<Request *const>(entries.data(), 1),
+                                      std::span<const ModelBatchItem>(items), step_, *reads_);
+      impl_.encodeSoloSpecVerifyCommit(graph, std::span<Request *const>(entries.data(), 1),
+                                       std::span<const ModelBatchItem>(items), retained, step_);
+      impl_.recordGraph(Impl::GraphSite::VerifyForward, graph);
+      verify_ = impl_.backend.submitCommandAsync(graph.command(), wake_);
+      stage_ = Stage::Verify;
+    }
+
+    Impl &impl_;
+    Request &entry_;
+    ModelBatchItem item_;
+    DecodeLaneResult lane_;
+    std::shared_ptr<SpilledKvReads> reads_;
+    WorkCount count_;
+    CommandWork work_;
+    ops::StepRows step_{};
+    CommandTiming timing_;
+    std::function<void()> wake_;
+    CommandTicket draft_;
+    CommandTicket verify_;
+    Stage stage_ = Stage::Draft;
+  };
+
+  std::unique_ptr<ModelBatchTicket> decodeSoloSpec(std::span<const ModelBatchItem> items,
+                                                   std::function<void()> completion) {
+    dropDraftAhead();
+    backend.settleTail();
+    const ModelBatchItem &item = items.front();
+    Request &entry = request(item.requestId);
+    const LaneTables tables = synchronizedTables(entry, item);
+    targetModel->prepareVerifyLane(0, item.logicalPosition, targetRequest(entry), {});
+    CommandGraph draft = newGraph(GraphSite::DecodeDraft);
+    std::vector<uint32_t> tokenStorage;
+    writeSoloSpecDraft(draft, entry, item, tables, tokenStorage);
+    recordGraph(GraphSite::DecodeDraft, draft);
+    std::shared_ptr<SpilledKvReads> reads = decodeReads(items);
+    WorkCount count({}, model.expertStore(), reads);
+    CommandTicket ticket = backend.submitCommandAsync(draft.command(), completion);
+    return std::make_unique<SoloSpecDecodeTicket>(*this, entry, item, std::move(ticket), std::move(reads),
+                                                   std::move(count), std::move(completion));
+  }
+
+  // A SoloSpec-only model without its DFlash2 draft answers any request the
+  // self-drafting cycle does not take with ordinary target verification: one
+  // anchor row a lane, selected under the request's own sampling policy, and
+  // the accepted row folded into the lane's state. Sampled, penalized,
+  // multi-lane and constrained requests stay correct; they lose speculation.
+  std::unique_ptr<ModelBatchTicket> decodePlain(std::span<const ModelBatchItem> items,
+                                               std::function<void()> completion) {
+    dropDraftAhead();
+    backend.settleTail();
+    const uint32_t width = static_cast<uint32_t>(items.size());
+    if (!width || width > geometry.target.lanes || width > kLaneCount)
+      throw std::invalid_argument("invalid plain decode batch width");
+    bool constrained = false;
+    for (const ModelBatchItem &item : items) {
+      Request &entry = request(item.requestId);
+      constrained = constrained || entry.constraint == ConstraintMode::TokenMask;
+      if (entry.decodeStage != DecodeStage::Regular)
+        throw std::logic_error("request decode stage does not match decode plan");
+      if (!entry.resident || !entry.promptComplete || !entry.pendingToken || entry.draftRebuild)
+        throw std::logic_error("decode request is not ready");
+      if (isStopToken(geometry, *entry.pendingToken) ||
+          entry.maxNewTokens - entry.generatedTokens <= 1)
+        throw std::logic_error("terminal anchor was not emitted on selection");
+      if (!entry.maskWords.empty())
+        throw std::logic_error("constrained request has stale mask state");
+    }
+    std::vector<DecodeLaneResult> lanes(width);
+    std::array<Request *, kLaneCount> entries{};
+    std::array<uint32_t, kLaneCount> anchors{}, maximumRetained{};
+    auto *inputTokens = contents<uint32_t>(decodeArena->batchSlice(DecodeTensor::InputTokens, width),
+                                           "plain decode tokens");
+    auto *treeRows = contents<SplashTreeRow>(decodeArena->batchSlice(DecodeTensor::TreeRows, width),
+                                             "plain decode tree");
+    auto *sources = contents<uint32_t>(decodeArena->batchSlice(DecodeTensor::VerifySources, width),
+                                       "plain verify sources");
+    auto *layout = contents<ops::LaneRows>(decodeArena->batchSlice(DecodeTensor::LaneLayout, width),
+                                          "plain lane layout");
+    for (uint32_t lane = 0; lane < width; ++lane) {
+      const ModelBatchItem &item = items[lane];
+      Request &entry = request(item.requestId);
+      const QwenLaneMetadata &metadata = states.metadata(entry.stateLane);
+      if (metadata.lengths.targetTokens != item.logicalPosition || entry.tokens.size() != item.logicalPosition)
+        throw std::logic_error("decode state length is not exact");
+      static_cast<void>(synchronizedTables(entry, item));
+      targetModel->prepareVerifyLane(lane, item.logicalPosition, targetRequest(entry), {});
+      if (samplingEnabled(entry)) {
+        stageSamplingCycle(entry);
+        uploadSamplingUniforms(entry, lane);
+      }
+      inputTokens[lane] = *entry.pendingToken;
+      treeRows[lane] = {1, SPLASH_TREE_ROOT, 0};
+      sources[lane] = SPLASH_NO_TOKEN;
+      layout[lane] = {lane, 1};
+      anchors[lane] = ropePosition(entry, item.logicalPosition)[0];
+      maximumRetained[lane] = 1;
+      entries[lane] = &entry;
+      DecodeLaneResult &result = lanes[lane];
+      result.request = &entry;
+      result.currentAnchor = *entry.pendingToken;
+      result.maximumRetained = 1;
+      result.ownSelections = ExecutionLimits::targetVerifyRows;
+      result.soloSpec = true;
+    }
+    const ops::StepRows step{width, width, 1};
+    std::vector<ModelBatchItem> copied(items.begin(), items.end());
+    std::shared_ptr<SpilledKvReads> reads = decodeReads(items);
+    WorkCount count({}, model.expertStore(), reads);
+    if (constrained) {
+      // The host's grammar mask for the anchor's next token sits between the
+      // target forward and its commit, as for a DFlash2 cycle; the row's
+      // inputs and RoPE tables are ready for the target forward's command.
+      CommandGraph draft = newGraph(GraphSite::DecodeDraft);
+      encodeBatchVerifyInput(draft, step, std::span<const uint32_t>(anchors).first(width));
+      recordGraph(GraphSite::DecodeDraft, draft);
+      return std::make_unique<ConstrainedDecodeTicket>(
+          *this, std::move(lanes), copied, std::move(reads), draft, step, std::move(count), std::nullopt,
+          std::move(completion), true);
+    }
+    CommandGraph graph = newGraph(GraphSite::DecodeTarget);
+    const std::span<Request *const> requestSpan(entries.data(), width);
+    encodeBatchVerifyInput(graph, step, std::span<const uint32_t>(anchors).first(width));
+    encodeBatchEmbedding(graph, DecodeTensor::InputTokens,
+                         decodeArena->lanesRows(TargetTensor::Hidden0, width), width, step.rows);
+    encodeTargetDecodeForward(graph, requestSpan, copied, step, *reads);
+    encodeSoloSpecVerifyCommit(graph, requestSpan, copied, std::span(maximumRetained).first(width), step);
+    recordGraph(GraphSite::DecodeTarget, graph);
+    CommandTicket ticket = backend.submitCommandAsync(graph.command(), completion);
+    return std::make_unique<DeferredMetalTicket>(
+        std::move(ticket),
+        [impl = this, lanes = std::move(lanes), copied = std::move(copied), reads, step](
+            CommandTiming &timing) mutable {
+          return impl->finalizeDecode(lanes, copied, timing, *reads, step, std::nullopt, false);
+        },
+        std::move(count));
+  }
+
   // The embedding of the lanes' first `rows` tokens into `output`'s rows, the
   // target's hidden rows of a step's rows (a draft's block rows are its own,
   // QwenTarget::addDraftEmbedding).
@@ -3537,7 +3996,7 @@ struct Runtime::Impl {
     for (uint32_t lane = 0; lane < items.size() && commits && verifyBudget && !forcedStep; ++lane) {
       const DecodeLaneResult &laneResult = lanes[lane];
       Request &entry = *laneResult.request;
-      if (entry.lookupChain.empty() || entry.constraint == ConstraintMode::TokenMask)
+      if (laneResult.soloSpec || entry.lookupChain.empty() || entry.constraint == ConstraintMode::TokenMask)
         continue;
       const uint32_t size =
           std::min(*contents<uint32_t>(decodeArena->get(lane, DecodeTensor::DraftTreeSizes), "draft tree size"),
@@ -3555,7 +4014,8 @@ struct Runtime::Impl {
       if (!outcome.verified.empty())
         lookupAcceptance.observe(samplingEnabled(entry), entry.lookupLength, outcome.verified, outcome.accepted);
     }
-    if (verifyBudget && commits && !forcedStep) {
+    if (verifyBudget && commits && !forcedStep &&
+        std::ranges::none_of(lanes.first(items.size()), [](const DecodeLaneResult &lane) { return lane.soloSpec; })) {
       std::array<VerifyBudget::Lane, kLaneCount> observed{};
       for (uint32_t lane = 0; lane < items.size(); ++lane) {
         const DecodeLaneResult &laneResult = lanes[lane];
@@ -3607,8 +4067,13 @@ struct Runtime::Impl {
       output.insert(output.end(), targetTokens,
                     targetTokens + (laneResult.retained - 1));
 
-      // The lane's next step folds the path of rows acceptance retained.
-      states.swapDecodeParity(entry.stateLane, laneResult.retainedRows);
+      // The lane's next step folds the path of rows acceptance retained. A
+      // SoloSpec cycle already folded it into the next cell in its verify
+      // command, so that its next draft pass can read the state directly.
+      if (laneResult.soloSpec)
+        states.adoptDecodeFold(entry.stateLane);
+      else
+        states.swapDecodeParity(entry.stateLane, laneResult.retainedRows);
       const uint64_t nextLength =
           items[lane].logicalPosition + laneResult.retained;
       states.updateLengths(
@@ -3623,7 +4088,7 @@ struct Runtime::Impl {
                        targetTokens[laneResult.retained - 1]);
       entry.maskWords.clear();
       entry.verifyMaskRows = 0;
-      keepChances(entry, lane, laneResult.forcedChain);
+      keepChances(entry, lane, laneResult.forcedChain, laneResult.soloSpec);
       // The end replaced the first proposals, which acceptance keeps as far
       // as the lane retains them; the draft proposed the others, and the
       // speculation counts the ones the lane verified that it could retain,
@@ -3718,10 +4183,11 @@ struct Runtime::Impl {
                             std::span<const ModelBatchItem> items,
                             std::shared_ptr<SpilledKvReads> reads,
                             const CommandGraph &draft, const ops::StepRows &step, WorkCount count,
-                            std::optional<AwakeClock::time_point> planned, std::function<void()> completion)
+                            std::optional<AwakeClock::time_point> planned, std::function<void()> completion,
+                            bool soloSpec = false)
         : impl_(impl), lanes_(std::move(lanes)),
           items_(items.begin(), items.end()), reads_(std::move(reads)), step_(step),
-          count_(std::move(count)), planned_(planned), wake_(std::move(completion)) {
+          count_(std::move(count)), planned_(planned), wake_(std::move(completion)), soloSpec_(soloSpec) {
       submit(draft);
       impl_.targetModel->startVerifyReads();
     }
@@ -3814,8 +4280,12 @@ struct Runtime::Impl {
           }
 
           CommandGraph commit = impl_.newGraph(GraphSite::VerifyCommit);
-          impl_.encodeVerifyCommit(commit, {entries.data(), lanes_.size()}, items_,
-                                   {maximumRetained.data(), lanes_.size()}, step_);
+          if (soloSpec_)
+            impl_.encodeSoloSpecVerifyCommit(commit, {entries.data(), lanes_.size()}, items_,
+                                             {maximumRetained.data(), lanes_.size()}, step_);
+          else
+            impl_.encodeVerifyCommit(commit, {entries.data(), lanes_.size()}, items_,
+                                     {maximumRetained.data(), lanes_.size()}, step_);
           impl_.recordGraph(GraphSite::VerifyCommit, commit);
           submit(commit);
           stage_ = Stage::Commit;
@@ -3922,6 +4392,7 @@ struct Runtime::Impl {
     double maskWaitSeconds_ = 0.0;
     std::optional<AwakeClock::time_point> maskWaitStarted_;
     std::function<void()> wake_;
+    bool soloSpec_ = false;
   };
 };
 
@@ -3929,6 +4400,10 @@ Runtime::Runtime(RuntimeContext context)
     : impl_(std::make_unique<Impl>(context)) {}
 
 Runtime::~Runtime() = default;
+
+uint32_t Runtime::decodeWriteRows() const noexcept {
+  return impl_->soloSpec ? ExecutionLimits::soloSpecBlockRows : ExecutionLimits::targetVerifyRows;
+}
 
 void Runtime::checkHealth() { impl_->backend.checkHealth(); }
 
@@ -4428,6 +4903,14 @@ Runtime::decodeAsync(const BatchPlan &plan,
   if (plan.decodeStage != DecodeStage::Regular) {
     impl_->dropDraftAhead();
     return impl_->submitInitialSelection(items, std::move(completion));
+  }
+  if (!impl_->draftModel) {
+    if (impl_->soloSpec && items.size() == 1) {
+      Impl::Request &entry = impl_->request(items[0].requestId);
+      if (impl_->soloSpecEligible(items[0], entry))
+        return impl_->decodeSoloSpec(items, std::move(completion));
+    }
+    return impl_->decodePlain(items, std::move(completion));
   }
   // A cycle that continues the last one's tail finds its draft layers run
   // (encodeDraftAhead); any other waits for that tail before it writes what
@@ -5078,7 +5561,11 @@ WarmupStepResult Runtime::warmupDecodeBatch(uint32_t width) {
   // replay follows a lane's end.
   const bool first = !std::exchange(impl_->warmedUp, true);
   const bool checking = first && impl_->stepCosts && impl_->stepCosts->measured(width);
-  const uint32_t lanePages = checking ? StepCosts::lanePages(StepCosts::kReplays) : 1;
+  // A SoloSpec draft block writes decodeWriteRows tokens from the lane's
+  // first token, as the engine's work end reserves for every decode step.
+  const uint32_t writePages =
+      impl_->soloSpec ? (1 + ExecutionLimits::soloSpecBlockRows + kv::kPageTokens - 1) / kv::kPageTokens : 1;
+  const uint32_t lanePages = std::max<uint32_t>(checking ? StepCosts::lanePages(StepCosts::kReplays) : 1, writePages);
   double wallSeconds = 0.0;
   std::vector<WarmupLaneResult> lanes;
   std::array<WarmupPages, ExecutionLimits::maximumBatchWidth> pages;
@@ -5286,8 +5773,12 @@ WarmupStepResult Runtime::warmupCompositeStateRestore() {
   try {
     // Deliberately non-contiguous physical ids exercise page-table lookup.
     WarmupPages pages;
+    // Three pages hold the 80-token prompt; a fourth holds the SoloSpec
+    // draft block's speculative rows past the page the prompt ends in.
     for (const uint32_t block : {12u, 10u, 11u})
       pages.add(block, impl_->kvPages.layout().blockPages());
+    if (impl_->soloSpec)
+      pages.add(13u, impl_->kvPages.layout().blockPages());
     requireRunwayPages(impl_->kvPages, pages, impl_->geometry.target.lanes);
     BatchPlan plan{.kind = WorkKind::Prefill,
                    .items = {{id, prefixTokens}},

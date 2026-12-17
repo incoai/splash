@@ -176,7 +176,7 @@ StartExchange Engine::startExchange(const Request &start) {
   projected.afterStart = true;
   // A peer's projected extent does not yet exist. Only pages already here count toward in-place reuse.
   const uint64_t available = (held + cache_.growthPages(0)) * KvCache::pageTokens;
-  const uint64_t first = start.exactTokens.size() + model::ExecutionLimits::targetVerifyRows;
+  const uint64_t first = start.exactTokens.size() + model_.decodeWriteRows();
   using Reuse = StartExchange::Reuse;
   const Reuse pooled = fullyPooled && tokens <= available            ? Reuse::FullProjection
                        : restored && !capture && first <= available ? Reuse::RestoredPrompt
@@ -329,7 +329,7 @@ uint32_t Engine::nextCommandPages(const Request &active) const {
   const uint64_t end =
       scheduler_.phase(id) == Phase::Prefill
           ? std::min<uint64_t>(scheduler_.promptProcessed(id) + model_.commandLimits().commandRows, active.promptTokens)
-          : active.exactTokens.size() + model::ExecutionLimits::targetVerifyRows;
+          : active.exactTokens.size() + model_.decodeWriteRows();
   return kvBlocksFor(end);
 }
 

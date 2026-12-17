@@ -206,7 +206,7 @@ $(HOST_STEP_LIB): $(HOST_STEP_SOURCE) | $(BUILD)
 
 ENGINE_BUILD := $(BUILD)/engine
 ENGINE_LIBRARY := $(ENGINE_BUILD)/libsplash.a
-ENGINE_LINKFLAGS := -framework Foundation -framework Metal -framework IOKit \
+ENGINE_LINKFLAGS := -framework Foundation -framework Accelerate -framework Metal -framework IOKit \
 	-framework IOSurface
 ENGINE_DEPFLAGS := -MMD -MP
 # Configuration belongs to each successful output, not to a shared timestamp:
@@ -369,6 +369,7 @@ ENGINE_MM_SOURCES := \
 	runtime/ane/Program.mm \
 	runtime/model/SafetensorsCheckpoint.mm \
 	runtime/model/ModelDescriptor.mm \
+	runtime/model/SoloSpec.mm \
 	runtime/engine/ThermalState.mm \
 	runtime/engine/RuntimeResources.mm \
 	runtime/engine/Bootstrap.mm

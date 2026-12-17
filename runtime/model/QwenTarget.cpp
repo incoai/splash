@@ -232,9 +232,13 @@ void QwenTarget::addKvPathCommit(metal::CommandGraph &graph, kv::Layout layout, 
 
 void QwenTarget::planOutputRows(PrefillStep &step, uint32_t index) const {
   step.readRows.clear();
-  // A decode step reads every row's logits.
+  // A decode step reads every row's logits, as does a SoloSpec draft chunk's
+  // every proposal row.
   if (step.decode || index + 1 != geometry_.layers || !geometry_.isFullAttentionLayer(index) ||
-      geometry_.captureSlot(index) || step.sequences.size() == step.rows)
+      geometry_.captureSlot(index) || step.sequences.size() == step.rows ||
+      std::ranges::any_of(step.sequences, [](const QwenTargetPrefillSequence &sequence) {
+        return static_cast<bool>(sequence.tree);
+      }))
     return;
   for (const QwenTargetPrefillSequence &sequence : step.sequences)
     step.readRows.push_back(sequence.rowBegin + sequence.rows - 1);
@@ -326,7 +330,22 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
   if (!step.readRows.empty() && !output.residual)
     throw std::logic_error("a Qwen prefill layer that outputs its read rows alone has no residual rows");
   const std::span<const kv::ChunkedPrefillParams> sequences = step.attentionSequences();
-  const ops::AttentionRows rows{b.laneRows, step.rows, step.decode ? step.decode->tree : metal::MetalBuffer{}};
+  metal::MetalBuffer tree = step.decode ? step.decode->tree : metal::MetalBuffer{};
+  if (!step.decode) {
+    bool any = false;
+    for (const QwenTargetPrefillSequence &sequence : step.sequences) {
+      if (!sequence.tree) continue;
+      if (!tree) tree = sequence.tree;
+      else if (tree.contents() != sequence.tree.contents())
+        throw std::invalid_argument("a prefill chunk's tree-ordered sequence shares one tree buffer");
+      any = true;
+    }
+    if (any && std::ranges::any_of(step.sequences, [](const QwenTargetPrefillSequence &sequence) {
+          return !sequence.tree;
+        }))
+      throw std::invalid_argument("a prefill chunk cannot mix tree-ordered and causal sequences");
+  }
+  const ops::AttentionRows rows{b.laneRows, step.rows, tree};
   const std::span<const metal::MetalBuffer> pageTables =
       std::span(step.pageTables[geometry_.kvLayout.blockPage(layer)]).first(sequences.size());
   linear.add(step.graph,
@@ -486,6 +505,7 @@ void QwenTarget::addCapture(metal::CommandGraph &graph, uint32_t slot, metal::Me
 }
 
 void QwenTarget::addDraftCapture(const PrefillStep &step, uint32_t id, metal::MetalBuffer rows) const {
+  if (!geometry_.captureDraftRows) return;
   if (step.decode) {
     if (const auto slot = geometry_.captureSlot(id))
       addCapture(step.graph, *slot, rows, 0, step.decode->capturedTargetHidden, 0, step.rows);

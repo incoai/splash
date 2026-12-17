@@ -10,6 +10,7 @@
 #include "Qwen4Exp.hpp"
 #include "RopeScaling.hpp"
 #include "SafetensorsCheckpoint.hpp"
+#include "SoloSpec.hpp"
 #include "ops/Vision.hpp"
 
 #include <cstdint>
@@ -72,6 +73,15 @@ struct LoraAdapterLayout final {
   bool operator==(const LoraAdapterLayout &) const = default;
 };
 
+// What a SoloSpec release holds under lora/: the PEFT drafting adapter and its
+// matched LiteTree scorer. Both are recorded so a retrained pair gets a new
+// identity.
+struct SoloSpecLayout final {
+  LoraAdapterLayout adapter;
+  SoloSpecHeadConfig head;
+  bool operator==(const SoloSpecLayout &) const = default;
+};
+
 // A model's metadata, validated before its weight buffers are loaded. The
 // engine consumes capabilities; model loading consumes the concrete layouts.
 struct ModelDescriptor final {
@@ -102,6 +112,11 @@ struct ModelDescriptor final {
   std::optional<std::filesystem::path> loopAdapter;
   // The target's LoRA adapter, if its root holds one.
   std::optional<LoraAdapterLayout> lora;
+  // The target's SoloSpec release, if its lora/ folder also holds a matched
+  // LiteTree head (litetree/config.json and head.safetensors). Its adapter is
+  // then drafting-only and never applied to baseline verification, so lora is
+  // empty for it.
+  std::optional<SoloSpecLayout> soloSpec;
 
   // A model installed with --language-only has no vision tower: it loads no
   // vision weights and serves no image requests.

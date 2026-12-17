@@ -113,9 +113,11 @@ void testContract() {
           "the final cycle's verification rows exceeded physical KV scratch");
   require(laneSplits(0) == 32 && laneSplits(16 * 1024) == 33 && laneSplits(131072) == kAttentionMaximumSplits,
           "a lane's split scaling departed from one split per 16 visible pages");
-  ++finalCycle.committed_tokens;
+  // A SoloSpec draft block gives the physical scratch its 32-row allowance.
+  finalCycle.committed_tokens = splash::kv::kMaximumLogicalTokens + SPLASH_SOLOSPEC_BLOCK_ROWS -
+                                SPLASH_TARGET_VERIFY_ROWS + 1;
   require(chunkedPrefillValidationError(finalCycle) == "context_out_of_range",
-          "physical KV scratch exceeded its fixed fifteen-row allowance");
+          "physical KV scratch exceeded its fixed 32-row allowance");
 }
 
 id<MTLBuffer> makeBuffer(id<MTLDevice> device, uint64_t bytes) {

@@ -137,6 +137,10 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   // and formats (ops::moeInt8Experts), and resident (RuntimeGeometry::from).
   bool moeInt8Experts = false;
   bool moeTrellisExperts = false;
+  // Whether the target's layers copy their outputs into the DFlash draft's
+  // captured rows. A SoloSpec target drafts with itself and loads no DFlash
+  // draft, so its prompt chunks capture none and allocate none.
+  bool captureDraftRows = true;
   // Whether a runtime LoRA adapter updates a block's shared expert, which the
   // target then runs as a dense FFN beside the MoE passes on scratch rows of
   // its own (Qwen4ExpTarget::addPrefillExperts, model/LoraAdapter.hpp).
@@ -306,6 +310,11 @@ struct QwenTargetPrefillSequence final {
   metal::MetalBuffer auxiliaryIn;
   metal::MetalBuffer auxiliaryOut;
   std::span<const QwenTargetImageRows> imageRows;
+  // A SoloSpec draft chunk's rows as a bidirectional block tree (SplashTreeRow):
+  // all rows share their ancestors' mask, and their depth is their row. None
+  // for an ordinary causal prefill; a chunk with one sets it on its every
+  // sequence.
+  metal::MetalBuffer tree;
 };
 
 struct QwenTargetPrefillBuffers final {

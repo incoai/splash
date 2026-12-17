@@ -216,7 +216,8 @@ inline SplashAttentionSequence sequenceRows(const kv::ChunkedPrefillParams &chun
           .first_tile = 0,
           .first_slot = 0,
           .block_stride = 0,
-          .block_list = 0};
+          .block_list = 0,
+          .bidirectional = chunk.bidirectional ? 1u : 0u};
 }
 
 // A command's rows (AttentionRows) of its sequences: at least a row, at most

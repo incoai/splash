@@ -23,6 +23,7 @@ public:
   [[nodiscard]] uint64_t startStateBytes() const noexcept override;
   [[nodiscard]] uint64_t imageStartBytes(const ModelRequest &request) const override;
   [[nodiscard]] CommandLimits commandLimits() const noexcept override;
+  [[nodiscard]] uint32_t decodeWriteRows() const noexcept override;
   [[nodiscard]] CommandWork prefillWork(std::span<const PrefillLane> lanes, uint32_t first,
                                         uint32_t passesLeft) const override;
   [[nodiscard]] std::span<ElasticPool *const> pools() noexcept override;

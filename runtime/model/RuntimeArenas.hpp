@@ -60,6 +60,9 @@ struct RuntimeGeometry final {
   // whose runtime reads it through the hot block cache and the history
   // stream (RuntimeContext); none for K/V that stays in memory.
   std::optional<SparseKvShape> spilledKv;
+  // A SoloSpec target drafts with itself and runs no DFlash2 draft: its decode
+  // arenas hold no draft block's rows and no draft tile's padding lanes.
+  bool selfDrafting = false;
   // The chunks of a prefill command: a group's for a target whose experts
   // stream or whose K/V spills; two halves of kPrefillRows for a dense
   // target, whose Neural Engine split pipelines a command's two steps
@@ -92,7 +95,7 @@ struct RuntimeGeometry final {
     const DFlashDraftLayout &draft = model.draft.layout;
     return from(model.descriptor, draft,
                 std::visit([&](const auto &weights) { return qwenTargetGeometry(weights, draft.targetLayerIds()); },
-                           model.target),
+                           model.soloSpecTarget ? *model.soloSpecTarget : model.target),
                 kvFormat, stateFormat, parts, lanes, shardedSelection);
   }
   // The same with a cached state's form as `states`, a runtime's state
@@ -124,7 +127,9 @@ struct RuntimeGeometry final {
     target.lanes = lanes;
     target.shardedSelection = shardedSelection;
     result.draft = draft;
+    result.selfDrafting = descriptor.soloSpec.has_value();
     result.target = std::move(target);
+    result.target.captureDraftRows = !result.selfDrafting;
     result.target.kvLayout = descriptor.targetKvLayout;
     result.target.kvLayout.format = kvFormat;
     result.target.stateLayout = descriptor.stateLayout.target;
@@ -752,6 +757,11 @@ enum class DecodeTensor : uint32_t {
   // Indexed by state lane, like PageTable: the lane's two decode tape slots
   // (ops::GdnTapeLane), one per state parity (gdnTapeSlot).
   GdnTape,
+  // A SoloSpec draft pass's hidden rows and logits: one draft block's rows,
+  // the head's outputs, independent of the runtime's lanes (a one-lane
+  // runtime's verify rows are fewer than the block).
+  SoloSpecHidden,
+  SoloSpecLogits,
   Count,
 };
 
@@ -793,6 +803,7 @@ constexpr uint32_t decodeTensorCount =
 // row tensor's storage rows (decodeStorageRows) in shares of kDecodeRows, and
 // each lane's of the others.
 [[nodiscard]] constexpr uint32_t decodeTensorLanes(DecodeTensor tensor, uint32_t lanes) noexcept {
+  if (tensor == DecodeTensor::SoloSpecHidden || tensor == DecodeTensor::SoloSpecLogits) return 1;
   return decodeRowTensor(tensor) ? decodeStorageRows(lanes) / kDecodeRows : lanes;
 }
 // The lanes of the decode tensors a draft step of `lanes` lanes binds: its

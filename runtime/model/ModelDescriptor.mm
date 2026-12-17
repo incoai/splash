@@ -1660,6 +1660,41 @@ LoraAdapterLayout describeLoraAdapter(NSDictionary *config) {
   return layout;
 }
 
+// A SoloSpec release's matched adapter and LiteTree head under `directory`
+// (the root's lora/). Its adapter updates the output projections during the
+// bidirectional draft pass only; the LiteTree head scores the draft's
+// candidates. Only the released Qwen3.8-27B dimensions and head layout are
+// accepted.
+SoloSpecLayout describeSoloSpec(const std::filesystem::path &directory, const QwenTargetDimensions &target) {
+  if (target.layers != 64 || target.hiddenSize != 5120 || target.vocabularySize != 248320 ||
+      target.attentionWidth != 6144 || target.gdnKeyHeads != 16 || target.gdnValueHeads != 48 ||
+      target.fullAttentionPeriod != 4)
+    throw std::invalid_argument("SoloSpec is supported only for Qwen3.8-27B");
+  NSDictionary *adapterConfig = readObject(directory / "adapter_config.json", "SoloSpec adapter config");
+  LoraAdapterLayout adapter = describeLoraAdapter(adapterConfig);
+  if (adapter.rank != 128 || adapter.alpha != 256 || adapter.rsLora || !adapter.rankPattern.empty() ||
+      !adapter.alphaPattern.empty())
+    throw std::invalid_argument("a SoloSpec adapter needs rank 128, alpha 256 and no rank or alpha patterns");
+  NSArray *modules = adapterConfig[@"target_modules"];
+  if (![modules isKindOfClass:[NSArray class]] || [modules count] != 2 ||
+      !([modules containsObject:@"o_proj"] && [modules containsObject:@"out_proj"]))
+    throw std::invalid_argument("a SoloSpec adapter's target_modules must be o_proj and out_proj");
+  NSDictionary *head = readObject(directory / "litetree" / "config.json", "SoloSpec head config");
+  requireNumbers(head, "SoloSpec head config", "head config",
+                 {{"K", 20}, {"d_embed", 5120}, {"d_h", 5120}, {"depth", 31}, {"hid", 512}, {"m_h", 32},
+                  {"r", 512}});
+  requireNumbers(head, "SoloSpec head config", "head config", {{"drop", 0.5}, {"drop_h", 0.1}});
+  if ([head count] != 9)
+    throw std::invalid_argument("SoloSpec head config holds unexpected fields");
+  if (!std::filesystem::is_regular_file(directory / "adapter_model.safetensors") ||
+      !std::filesystem::is_regular_file(directory / "litetree" / "head.safetensors"))
+    throw std::invalid_argument("the SoloSpec folder is missing adapter_model.safetensors or litetree/head.safetensors");
+  SoloSpecLayout result;
+  result.adapter = std::move(adapter);
+  result.head = {};
+  return result;
+}
+
 } // namespace
 
 ModelDescriptor inspectModelRoot(const std::filesystem::path &root) {
@@ -1687,7 +1722,12 @@ ModelDescriptor inspectModelRoot(const std::filesystem::path &root) {
       // The modules are the Qwen layers' (model/LoraAdapter.hpp).
       if (std::holds_alternative<Inkling2LoopLayout>(result.target))
         throw std::invalid_argument("Splash applies no LoRA adapter to " + std::string(result.family()));
-      result.lora = loraAdapterLayout(root / "lora");
+      if (std::filesystem::exists(root / "lora" / "litetree" / "config.json"))
+        result.soloSpec = describeSoloSpec(root / "lora", std::visit([](const auto &layout) {
+          return static_cast<const QwenTargetDimensions &>(layout);
+        }, result.target));
+      else
+        result.lora = loraAdapterLayout(root / "lora");
     }
     return result;
   }

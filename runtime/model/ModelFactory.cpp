@@ -143,9 +143,15 @@ QwenTargetGeometry plannedTargetGeometry(metal::MetalBackend &backend, const std
   // Released before the first image, the images load reserved.
   WeightImages images(backend, descriptor.sourceIdentity);
   images.release();
-  const TargetWeights target =
+  TargetWeights target =
       loadTarget(backend, images, root, descriptor,
                  {.streamedTableBytes = streamedTableBytes, .readers = std::move(readers), .weights = weights});
+  // A SoloSpec adapter runs on the target's drafting copy; its scratch shapes
+  // are part of every prefill and decode plan of the arena.
+  if (descriptor.soloSpec)
+    std::visit([&](auto &weights) {
+      attachLoraAdapter(backend, weights, root / "lora", descriptor.soloSpec->adapter);
+    }, target);
   return std::visit(
       [&](const auto &weights) { return qwenTargetGeometry(weights, descriptor.draft.targetLayerIds()); }, target);
 }
@@ -170,7 +176,23 @@ LoadedModel loadModel(metal::MetalBackend &backend,
                                        std::visit([](const auto &layout) { return loraTargetShapes(layout); },
                                                   result.descriptor.target)));
   result.target = loadTarget(backend, images, root, result.descriptor, options);
-  result.draft = loadDFlashDraftWeights(backend, draft, result.descriptor.draft);
+  if (result.descriptor.soloSpec) {
+    result.soloSpecTarget = result.target;
+    const uint64_t baseBytes = std::visit([](const auto &weights) { return weights.actualAllocatedBytes; },
+                                          result.target);
+    std::visit([&](auto &weights) {
+      attachLoraAdapter(backend, weights, root / "lora", result.descriptor.soloSpec->adapter);
+      weights.actualAllocatedBytes -= baseBytes;
+    }, *result.soloSpecTarget);
+    result.soloSpecHead = std::make_shared<SoloSpecHeadWeights>(
+        loadSoloSpecHead(root / "lora" / "litetree" / "head.safetensors", result.descriptor.soloSpec->head));
+  }
+  if (!result.descriptor.soloSpec)
+    result.draft = loadDFlashDraftWeights(backend, draft, result.descriptor.draft);
+  else
+    // A SoloSpec release drafts with the target itself; its DFlash2 draft
+    // weights are not loaded (which keeps Qwen3.8-27B in a 24 GB Mac's budget).
+    result.draft.layout = result.descriptor.draft;
   result.vision = loadVisionWeights(backend, images, vision.get());
 
   std::vector<WeightFileRecord> records(result.targetFiles().begin(),
@@ -183,6 +205,17 @@ LoadedModel loadModel(metal::MetalBackend &backend,
   if (result.descriptor.lora)
     result.manifestFingerprintSha256 =
         weightDigest(result.manifestFingerprintSha256 + " target " + result.targetManifestFingerprint());
+  if (result.soloSpecTarget) {
+    const std::string &adapted = std::visit([](const auto &weights) -> const std::string & {
+      return weights.manifestFingerprintSha256;
+    }, *result.soloSpecTarget);
+    const std::filesystem::path head = root / "lora" / "litetree" / "head.safetensors";
+    WeightSource source(head);
+    std::vector<uint8_t> bytes(source.bytes());
+    source.readFile(0, bytes);
+    result.manifestFingerprintSha256 =
+        weightDigest(result.manifestFingerprintSha256 + " solospec " + adapted + " " + weightDigest(bytes));
+  }
   requireCompatibleModel(result);
   return result;
 }
