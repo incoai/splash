@@ -830,6 +830,15 @@ such as `messages[2].content[1].image_url` and
 `input[2].output[1].input_image`. For Responses, only the current input can
 supply a path. Stored history and rendered PDF pages have no image path.
 
+If you render large PDF pages to PNG before sending them, set the longest
+side in pixels. At 150 DPI an A0 page exceeds the PNG source pixel limit.
+With Poppler, the following keeps even a square page under 33,554,432 pixels
+and preserves the page's aspect ratio. The 32 MiB file limit still applies.
+
+```sh
+pdftoppm -png -scale-to 5792 drawing.pdf page
+```
+
 A request reaches the engine with its images' sizes and content digests and
 none of their pixels. The engine asks for the pixels of the images it encodes,
 those past the cached prefix it restores, as a request starts or resumes,
