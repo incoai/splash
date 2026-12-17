@@ -382,6 +382,14 @@ def _decode_pcm_wave(data):
         tag = struct.unpack("<H", fmt[24:26])[0]
     if channels < 1 or rate <= 0:
         return None
+    bytes_per_sample = bits // 8
+    if (
+        bits % 8
+        or bytes_per_sample == 0
+        or block_align != channels * bytes_per_sample
+        or len(payload) % block_align
+    ):
+        return None
     if tag == 3 and bits == 32:
         samples = np.frombuffer(payload, dtype="<f4").astype(np.float32)
     elif tag == 1 and bits == 8:
@@ -403,7 +411,7 @@ def _decode_pcm_wave(data):
         return None
     usable = (len(samples) // channels) * channels
     if usable == 0:
-        return np.zeros(0, dtype=np.float32)
+        return np.zeros(0, dtype=np.float32), rate
     samples = samples[:usable].reshape(-1, channels).mean(axis=1).astype(np.float32)
     return samples, rate
 
@@ -596,12 +604,17 @@ class TranscribeHandler(BaseHTTPRequestHandler):
         )
 
     def do_OPTIONS(self):
+        if not self._validate_request(public=True):
+            return
         self.send_response(204)
         self.send_header("Allow", self.methods)
-        origin = self.headers.get("Origin")
-        if origin:
-            self.send_header("Access-Control-Allow-Origin", origin)
-            self.send_header("Access-Control-Allow-Headers", "*")
+        if self._allow_origin is not None:
+            self.send_header("Access-Control-Allow-Origin", self._allow_origin)
+            self.send_header("Access-Control-Allow-Methods", self.methods)
+            requested = self.headers.get("Access-Control-Request-Headers")
+            if requested is not None and requested.isprintable():
+                self.send_header("Access-Control-Allow-Headers", requested)
+            self.send_header("Access-Control-Max-Age", "600")
         self.send_header("Content-Length", "0")
         self.send_header("Connection", "close")
         self.end_headers()
@@ -940,9 +953,7 @@ class TranscribeServer(HTTPServer):
         if path is not None:
             self.address_family = socket.AF_UNIX
             address = path
-            self._claim = unix_socket.Claim(path)
-        else:
-            self._claim = None
+        self._claim = None
         self.model_name = args.model
         self.served_model_names = tuple(args.served_model_name or ())
         self.max_request_bytes = args.max_request_size
@@ -956,11 +967,16 @@ class TranscribeServer(HTTPServer):
         self.started_at = time.time()
         self.model = args.model
         super().__init__(address, TranscribeHandler, bind_and_activate=False)
-        super().server_bind()
-        self.server_activate()
+        try:
+            self.server_bind()
+            self.server_activate()
+        except BaseException:
+            self.server_close()
+            raise
 
     def server_bind(self):
-        if self.address_family == socket.AF_UNIX and self._claim is not None:
+        if self.address_family == socket.AF_UNIX:
+            self._claim = unix_socket.Claim(self.server_address)
             self._claim.bind(self.socket)
             self.server_name = str(self.server_address)
             self.server_port = None

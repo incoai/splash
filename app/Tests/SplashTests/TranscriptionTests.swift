@@ -5,6 +5,22 @@ import Testing
 
 @MainActor
 struct TranscriptionTests {
+    @Test func choosingAnotherFileCancelsThePreviousTranscription() throws {
+        let file = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString + ".wav")
+        try Data("audio".utf8).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let store = TranscriptionStore()
+        store.choose(file)
+        store.transcribe(server: ServeSettings(values: ["--port": "8123"]))
+        #expect(store.isTranscribing)
+        let replacement = file.deletingLastPathComponent().appending(path: "replacement.wav")
+        store.choose(replacement)
+        #expect(!store.isTranscribing)
+        #expect(store.file == replacement)
+        #expect(store.result == nil)
+        #expect(store.canTranscribe)
+    }
+
     @Test func requestCarriesOptionsAudioAndKey() throws {
         var server = ServeSettings(values: ["--port": "8123"])
         server.apiKey = "secret"

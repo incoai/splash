@@ -4,8 +4,10 @@ endpoint with an in-process fake engine backend (no model weights)."""
 
 import http.client
 import io
+import itertools
 import json
 import struct
+import tempfile
 import threading
 import unittest
 import wave
@@ -17,6 +19,7 @@ import numpy as np
 
 from server import diagnostics, transcribe
 from server.errors import APIError
+from server.origins import parse_origin
 
 
 def pcm16_wav(samples, rate=16000):
@@ -100,6 +103,19 @@ class TranscriptionHelpersTests(unittest.TestCase):
                 with self.assertRaises(APIError) as caught:
                     transcribe.decode_audio(data, name)
                 self.assertEqual(caught.exception.status, 400)
+
+    def test_empty_wav_decodes_to_empty_samples(self):
+        decoded = transcribe.decode_audio(pcm16_wav(np.zeros(0)), "empty.wav")
+        self.assertEqual(decoded.shape, (0,))
+
+    def test_truncated_pcm_frames_fall_back_to_converter(self):
+        data = pcm16_wav(np.zeros(160))[:-1]
+        with mock.patch.object(
+            transcribe, "_convert_with_afconvert", return_value=None
+        ):
+            with self.assertRaises(APIError) as caught:
+                transcribe.decode_audio(data, "truncated.wav")
+        self.assertEqual(caught.exception.status, 400)
 
     def test_long_audio_splits_at_quiet_points_within_35s(self):
         rate = 16000
@@ -207,7 +223,7 @@ class FakeAligner:
 
 
 class TranscribeHttpTests(unittest.TestCase):
-    def start_server(self, backend, api_key=None, aligner=None):
+    def start_server(self, backend, api_key=None, aligner=None, allowed_origins=()):
         args = SimpleNamespace(
             model="CohereLabs/cohere-transcribe-2.0",
             served_model_name=[],
@@ -225,7 +241,7 @@ class TranscribeHttpTests(unittest.TestCase):
             backend=backend,
             family=family,
             allowed_hosts={"127.0.0.1", "localhost"},
-            allowed_origins=frozenset(),
+            allowed_origins=frozenset(allowed_origins),
             aligner=aligner,
         )
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -241,6 +257,62 @@ class TranscribeHttpTests(unittest.TestCase):
         connection.request(method, path, body=body, headers=headers or {})
         response = connection.getresponse()
         return response.status, response.getheader("Content-Type"), response.read()
+
+    def test_unix_socket_is_bound_and_removed_on_close(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as scratch:
+            path = Path(scratch) / "asr.sock"
+            args = SimpleNamespace(
+                model="asr", served_model_name=[], max_request_size=1024, api_key=None
+            )
+            server = transcribe.TranscribeServer(
+                ("unix:" + str(path), 0),
+                args=args,
+                backend=FakeBackend(),
+                family=SimpleNamespace(name="Cohere-Transcribe-2.0"),
+                allowed_hosts={"localhost"},
+                allowed_origins=frozenset(),
+            )
+            try:
+                self.assertIsNone(server.server_port)
+                self.assertTrue(path.is_socket())
+            finally:
+                server.server_close()
+            self.assertFalse(path.exists())
+
+    def test_browser_preflight_admits_only_configured_origins(self):
+        origin = "https://transcribe.example"
+        port = self.start_server(
+            FakeBackend(), api_key="secret", allowed_origins={parse_origin(origin)}
+        )
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        self.addCleanup(connection.close)
+        connection.request(
+            "OPTIONS",
+            "/v1/audio/transcriptions",
+            headers={
+                "Origin": origin,
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "authorization, content-type",
+            },
+        )
+        response = connection.getresponse()
+        response.read()
+        self.assertEqual(response.status, 204)
+        self.assertEqual(response.getheader("Access-Control-Allow-Origin"), origin)
+        self.assertIn("POST", response.getheader("Access-Control-Allow-Methods", ""))
+        self.assertIn(
+            "authorization", response.getheader("Access-Control-Allow-Headers", "")
+        )
+        status, _, _ = self.request(
+            port,
+            "OPTIONS",
+            "/v1/audio/transcriptions",
+            headers={
+                "Origin": "https://untrusted.example",
+                "Access-Control-Request-Method": "POST",
+            },
+        )
+        self.assertEqual(status, 403)
 
     def test_models_health_and_status(self):
         backend = FakeBackend()
@@ -514,6 +586,24 @@ if __name__ == "__main__":
 
 
 class AlignmentHelperTests(unittest.TestCase):
+    def test_forced_alignment_chooses_a_winning_transition_when_two_tie(self):
+        from server import alignment
+
+        logits = np.array(
+            [
+                [-2, -2, -1],
+                [-1, -1, -2],
+                [-2, -2, -2],
+                [0, -1, -1],
+            ],
+            dtype=np.float32,
+        )
+        path = alignment._forced_align(logits, [1, 2], 0)
+        self.assertEqual(float(logits[np.arange(4), path].sum()), -5.0)
+        self.assertEqual(
+            [token for token, _ in itertools.groupby(path) if token], [1, 2]
+        )
+
     def test_forced_alignment_path_and_merge(self):
         from server import alignment
 
