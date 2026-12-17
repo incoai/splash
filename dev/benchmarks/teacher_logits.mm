@@ -284,7 +284,7 @@ int main(int argc, char **argv) {
       }
       std::vector<Window> windows;
       bool captures = false, draft = false;
-      std::string capturedRows;
+      std::optional<std::string> capturedRows;
       std::optional<ops::Int8Activations> int8Activations;
       kv::Format format = kv::Format::Int8;
       ops::GdnStateFormat stateFormat = ops::GdnStateFormat::Float32;
@@ -327,6 +327,12 @@ int main(int argc, char **argv) {
           throw std::invalid_argument("--window arguments must have distinct END values (repeated " +
                                       std::to_string(window.end) + ")");
       const uint32_t lastEnd = *ends.rbegin();
+      std::ifstream captureFile;
+      if (capturedRows) {
+        captureFile.open(*capturedRows, std::ios::binary | std::ios::ate);
+        require(captureFile.is_open(), "cannot read " + *capturedRows);
+        require(captureFile.tellg() > 0, "--captured-rows requires a nonempty file");
+      }
       const std::vector<uint32_t> tokens = readTokens(argv[3]);
       // The last window's last row predicts id END.
       require(lastEnd < tokens.size(), "TOKENS holds no id " + std::to_string(lastEnd));
@@ -385,15 +391,14 @@ int main(int argc, char **argv) {
       // The rows its draft reads in place of its target's, as bf16.
       const uint32_t rowWidth = model.draft.layout.targetHiddenSize();
       std::vector<uint16_t> replacedRows;
-      if (!capturedRows.empty()) {
-        std::ifstream file(capturedRows, std::ios::binary | std::ios::ate);
-        const auto bytes = static_cast<uint64_t>(file.tellg());
-        require(file && bytes % (uint64_t{rowWidth} * sizeof(float)) == 0,
+      if (capturedRows) {
+        const auto bytes = static_cast<uint64_t>(captureFile.tellg());
+        require(bytes % (uint64_t{rowWidth} * sizeof(float)) == 0,
                 "--captured-rows is not whole rows of " + std::to_string(rowWidth) + " fp32 values");
         std::vector<float> values(bytes / sizeof(float));
-        file.seekg(0);
-        file.read(reinterpret_cast<char *>(values.data()), static_cast<std::streamsize>(bytes));
-        require(static_cast<bool>(file), "cannot read " + capturedRows);
+        captureFile.seekg(0);
+        captureFile.read(reinterpret_cast<char *>(values.data()), static_cast<std::streamsize>(bytes));
+        require(static_cast<bool>(captureFile), "cannot read " + *capturedRows);
         replacedRows.resize(values.size());
         for (size_t index = 0; index < values.size(); ++index) {
           const std::optional<uint16_t> bits = model::exactBfloat16(values[index]);
