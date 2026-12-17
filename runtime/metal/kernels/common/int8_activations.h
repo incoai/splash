@@ -1,10 +1,11 @@
 #pragma once
+#include "metal/abi/Gguf.h"
 #include <metal_stdlib>
 using namespace metal;
 
-// The int8-activation quantizers' rule, shared by gguf_rotate_int8 (a row's rotation block),
-// gguf_prefill_int8_quantize (a row's 64-input group) and the attention tiles' INT8 queries (a fused row), each of
-// which reduces its block's largest magnitude m itself:
+// The int8-activation quantizers' rule, shared by gguf_rotate_int8 (a row's rotation block), Int8Rows (a row's
+// 64-input group) and the attention tiles' INT8 queries (a fused row), each of which reduces its block's largest
+// magnitude m itself:
 // - an input x codes as q = clamp(rint(x * (127 / m)), -127, 127), ties to even, and stands for q * s, s = m / 127;
 //   both quotients are correctly rounded (precise::divide, where fast math's divide is within 2.5 ulp), so a host
 //   reference computes the same codes and scales bit for bit;
@@ -33,3 +34,23 @@ inline bool int8_activation_not_finite(bfloat value) { return (as_type<ushort>(v
 inline bool int8_activation_not_finite(bfloat4 value) {
   return any((as_type<ushort4>(value) & ushort(0x7f80)) == ushort(0x7f80));
 }
+
+// The int8 activations (ops::LinearInput::Int8, laid out as metal/abi/Gguf.h states) by this rule, written as
+// gguf_sg::Table16 is: one simdgroup writes 64-input group `span` of row `row` of `width` inputs, the lane its inputs
+// 2 lane and 2 lane + 1, `a` and `b`, the group's scales at row stride `storage_rows`.
+struct Int8Rows {
+  static void write(device char *codes, device float2 *scales, uint width, uint storage_rows, uint span, uint row,
+                    uint lane, bfloat a, bfloat b) {
+    const float x0 = float(a), x1 = float(b);
+    const Int8Block block = int8_activation_block(simd_max(max(fabs(x0), fabs(x1))));
+    const int q0 = int8_activation_code(x0, block.inverse), q1 = int8_activation_code(x1, block.inverse);
+    device char *group = codes + ulong(row) * width + span * GGUF_PREFILL_INT8_GROUP;
+    group[gguf_int8_rows_position(2 * lane)] = char(q0);
+    group[gguf_int8_rows_position(2 * lane + 1)] = char(q1);
+    const int sum = simd_sum(q0 + q1);
+    const bool finite = simd_all(!int8_activation_not_finite(a) && !int8_activation_not_finite(b));
+    if (lane == 0)
+      ((device uint2 *)scales)[ulong(span) * storage_rows + row] =
+          uint2(int8_activation_bits(block.scale, finite), int8_activation_bits(block.scale * float(sum), finite));
+  }
+};

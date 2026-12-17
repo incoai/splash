@@ -18,6 +18,8 @@ namespace splash::ops {
 // projection or a gate/up pair's two.
 struct UnitFormats final {
   FormatClass formatClass = FormatClass::FourBitsOrMore;
+  // The most work a quantized segment's weights take to decode (DecodeWork).
+  DecodeWork decodeWork = DecodeWork::Light;
   // The register tile takes every quantized segment (quant_register_tensor).
   bool registerTakes = true;
   // Their bits per weight in sixteenths (a pair's two projections' mean); 0
@@ -64,7 +66,9 @@ struct SplitChoice final {
 
 // The most rows `step`'s plans run on the decode tiles on the device row `p`
 // (ProjectionCalibration::prefillDecodeTileRows); a plan of more runs the
-// prefill tiles.
+// prefill tiles, but a decode step's up to its law's rows the matrix tile
+// (matrixDecodeRows) and on Apple9 up to kMaximumStagedDecodeRows the staged
+// tile's row groups (KernelSelection.cpp, bf16Projection).
 [[nodiscard]] uint32_t decodeTileRows(const ProjectionCalibration &p, StepKind step) noexcept;
 // Whether the int8 decode tiles take `splits` K partitions of K = k: whole
 // rotation blocks, and whole 128-input PQ2_0 blocks per partition.
@@ -100,10 +104,25 @@ struct SplitChoice final {
 // else GGUF_TILE_COLUMNS.
 [[nodiscard]] uint32_t prefillColumns(const KernelCalibration &calibration, uint32_t rows, uint32_t columns,
                                       uint32_t k) noexcept;
+// The row tiles (GGUF_PREFILL_INT8_ROWS rows) down a column that the
+// threadgroups of an int8 prefill dispatch of `rows` rows take before the next
+// column, over `k` inputs; a dispatch binds at least its stack's
+// (GgufPrefillInt8Params::walk). Every walk writes the same bits.
+[[nodiscard]] uint32_t int8PrefillWalk(const KernelCalibration &calibration, uint32_t rows, uint32_t k) noexcept;
+// The row tiles a threadgroup of such a dispatch stacks over `columns` columns
+// of `k` inputs in `formatId` (GgufPrefillInt8Params::stack): a divisor of the
+// chunk's row tiles, or 1 for a threadgroup of one row tile by a column tile's
+// simdgroups. Every stack writes the same bits.
+[[nodiscard]] uint32_t int8PrefillStack(const KernelCalibration &calibration, uint32_t rows, uint32_t columns,
+                                        uint32_t k, uint32_t formatId) noexcept;
 // The tile of a float projection of `rows` rows into `outputSize` columns of
 // rows in `formatId` (QuantizedSegment::rows).
 [[nodiscard]] FloatTile selectFloatTile(const KernelCalibration &calibration, uint32_t rows, uint32_t outputSize,
                                         uint32_t formatId) noexcept;
+// What of a float projection's tile its rows decide (selectFloatTile): the
+// accelerator tile's 64-row tiles they fill, none where the device has no
+// accelerator or they are fewer than its fewest rows.
+[[nodiscard]] uint32_t floatTileRows(const FloatTileCalibration &calibration, uint32_t rows) noexcept;
 
 // The router format a MoE target's plans follow: one plan per step serves
 // every block (QwenTarget.cpp), at the format of most routers' rows, F32 for

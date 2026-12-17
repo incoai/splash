@@ -1,3 +1,4 @@
+#include "BatchedLanes.hpp"
 #include "ClaimScope.hpp"
 #include "ProtocolPeer.hpp"
 #include "SyntheticModels.hpp"
@@ -1175,7 +1176,7 @@ void testARestoreAfterTheOtherWarmupsCreatesNothing(const char *metallibPath) {
 // A start of any lanes the option offers is a runtime that warms as a start
 // does: its arenas, its sampling policies' pipelines, its prefill and every
 // decode width up to its lanes (a draft step of one lane may store two
-// lanes' rows, decodeArenaLanes) and the state restore, which moves a state
+// lanes' rows, draftArenaLanes) and the state restore, which moves a state
 // to another state lane where it has one. One, two, three and five lanes.
 void testRuntimesOfOtherLanesWarm(const char *metallibPath) {
   for (const uint32_t lanes : {1U, 2U, 3U, 5U}) {
@@ -2118,18 +2119,68 @@ void testThePlanCountsEveryBuffer(const char *metallibPath) {
               " bytes of buffers the memory plan does not count");
 }
 
+// A start of the most lanes serves them all at once with the pipelines its
+// warmups created, on synthetic dense and MoE weights hashed so that a lane's
+// tokens and state follow its prompt, every lane a draft's block a cycle
+// (--verify-rows all): distinct prompts of distinct lengths decode the same
+// tokens and commit the same states in their lanes in order and reversed
+// (test::requireBatchedLanesMatchReordered, the model oracle's check), the
+// reversed lanes on cells, and their tapes, other lanes left in the pool.
+// The lanes' pages are the runway's, which the start gave back, held again.
+// Once every lane has run at once and ended, the state pool holds each
+// lane's buffers, its two cells with their decode tapes among them, and
+// gives them all back.
+void testTheMostLanesServeAlike(const char *metallibPath) {
+  for (const bool moe : {false, true}) {
+    const test::TemporaryDirectory root(std::string("splash-most-lanes-") + (moe ? "moe" : "dense"));
+    RuntimeResourcesConfig config =
+        moe ? moeConfig(metallibPath, root.path(), test::SyntheticFill::Hashed)
+            : loadableConfig(metallibPath, root.path(), "most-lanes-test", {}, test::SyntheticFill::Hashed);
+    config.lanes = model::ExecutionLimits::maximumBatchWidth;
+    config.verifyRows = model::VerifyRows::All;
+    std::string log;
+    const std::unique_ptr<ServingRuntime> bootstrap = bootstrapOf(config, log);
+    auto &executor = dynamic_cast<model::Runtime &>(bootstrap->modelRuntime());
+    model::QwenStateStorage &states = bootstrap->resources().modelContext().stateStorage;
+    // The lanes' requests and pages, in service outside the engine.
+    const test::ClaimScope claim(bootstrap->resources().memoryGovernor(), ClaimClass::InService);
+    KvPool &pool = bootstrap->resources().kvPool();
+    const KvPool::RunwayHold runway(pool, pool.runwayPages());
+    std::vector<uint32_t> seed(1000);
+    std::iota(seed.begin(), seed.end(), 11u);
+    test::requireBatchedLanesMatchReordered(executor, states, seed, [](ModelBatchItem each) {
+      each.pageTableRevision = 1;
+      return each;
+    });
+    const std::string what = moe ? "MoE" : "dense";
+    require(bootstrap->resources().backend().pipelinesCreatedWhileServing() == 0,
+            what + ": a cycle of the start's lanes created pipelines while serving: " + log);
+    const uint64_t laneBytes = uint64_t{config.lanes} * states.layout().laneBytes();
+    require(states.actualAllocatedBytes() == laneBytes && states.idleCells() == 2 * config.lanes,
+            what + ": the pool holds " + std::to_string(states.actualAllocatedBytes()) + " bytes and " +
+                std::to_string(states.idleCells()) + " cells after every lane ran, not each lane's " +
+                std::to_string(laneBytes) + " and two cells");
+    uint64_t released = 0;
+    while (const uint64_t bytes = states.releaseOneIdle(false)) released += bytes;
+    require(released == laneBytes && !states.actualAllocatedBytes(),
+            what + ": the pool gave back " + std::to_string(released) + " bytes of its lanes' " +
+                std::to_string(laneBytes));
+  }
+}
+
 // A start's decode arena holds sharded selection's scratch, 131,104 B a row,
 // only where a lane's history may pass 128K tokens, where block selection
 // shards: Flash-Next's runtime at --max-context 128K allocates 8.4 MB less
 // than at 160K, as its plan holds, and an automatic context holds the
 // scratch past 128K and none where the budget leaves less. --max-context
-// 160K plans the arenas with it from the first, as the stores the plan sizes
-// for it leave the KV of that context alone, where an automatic context's
-// plan takes it in, and an automatic context that reaches 128K without the
-// scratch but not with it serves 128K without it, bound by memory, not the
-// window. A relaunch of
-// --max-context 160K whose budget now holds less than 128K gives it back:
-// its decode arena is a start of 128K's at that budget.
+// 160K and an automatic context, whose window passes 128K, plan the arenas
+// with it from the first, as the stores are sized beside them: where the KV
+// spills, the two load every expert from the same budget, the plan keeping
+// the 64K tokens' allowance, larger than what 160K's floors add to 64K's.
+// An automatic context that reaches 128K without the scratch but not with
+// it gives it back and serves 128K, bound by memory, not the window. A
+// relaunch of --max-context 160K whose budget now holds less than 128K gives
+// it back: its decode arena is a start of 128K's at that budget.
 void testShardedSelectionOnlyWhereTheContextReachesIt(const char *metallibPath) {
   const test::TemporaryDirectory root("splash-sharded-selection");
   RuntimeResourcesConfig config = flashNextConfig(metallibPath, root.path());
@@ -2203,6 +2254,25 @@ void testShardedSelectionOnlyWhereTheContextReachesIt(const char *metallibPath) 
           "the context capped at 128K for the scratch memory lacks was bound by " +
               std::string(capped.bounds.bound()) + ", window " + std::to_string(capped.bounds.window) + " of " +
               std::to_string(automatic.bounds.window));
+  // Where the KV spills, an automatic start and --max-context 160K load every
+  // expert from the same budget, to a MiB: halving, from the least budget to
+  // 2 GiB above it, for the least at which an automatic start loads them.
+  config.cacheDisk = {.automatic = true};
+  config.diskVolume = reading(localVolume(500 * kGiB));
+  config.maximumMemoryBytes = 0;
+  uint64_t streams = startStreamed(config).minimumRequired, whole = streams + 2 * kGiB;
+  while (streams + kMiB < whole) {
+    config.maximumMemoryBytes = streams + (whole - streams) / 2;
+    (startStreamed(config).experts ? streams : whole) = config.maximumMemoryBytes;
+  }
+  config.maximumMemoryBytes = streams - kMiB;
+  const StreamedStart lower = startStreamed(config, 163'840), served = startStreamed(config);
+  config.maximumMemoryBytes = whole + kMiB;
+  const StreamedStart higher = startStreamed(config, 163'840);
+  require(served.experts && served.context > 163'840 && lower.experts && !higher.experts,
+          "--max-context 160K did not load every expert from the budget an automatic start serving " +
+              std::to_string(served.context) + " tokens loads them from, " + std::to_string(whole) +
+              " bytes to a MiB");
 }
 
 // The decode arena holds a step of four lanes of a verify block's 16 rows,
@@ -2805,6 +2875,7 @@ int main(int argc, char **argv) {
       testRuntimesOfOtherLanesWarm(argv[1]);
       testAPreparedWidthCreatesNothingWhileServing(argv[1]);
       testANarrowCausalDraftServes(argv[1]);
+      testTheMostLanesServeAlike(argv[1]);
       testARelaunchKeepsTheLanesNote(argv[1]);
       testSpilledRuntimeBoundary(argv[1]);
       testThePlanCountsTheSpilledKvReadersTables(argv[1]);

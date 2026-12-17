@@ -359,11 +359,13 @@ struct MoeScratch final {
   // the route at each grouped row, each route's grouped row, and the grouped
   // rows' inputs, intermediates and outputs, whatever the tile; the inputs
   // and intermediates hold tileRows - 1 rows more, which a last tile's matmul
-  // may read past its live rows (moe_expert_slab.h). An oQh block's passes
-  // rotate each pass's grouped rows into the grouped input, which holds them
-  // with their block sums (trellisGroupedBytes).
+  // may read past its live rows (moe_expert_slab.h); a step whose passes read
+  // its rows in place (MoePlan::readsInPlace) has no grouped inputs, nor has
+  // one on int8 activations, whose rows are codes (groupedCodes). An oQh
+  // block's passes rotate each pass's grouped rows into the grouped input,
+  // which holds them with their block sums (trellisGroupedBytes).
   // The router parks its fp32 scores in groupedInput until the gather
-  // claims it. A narrow step stores only scores and reads inputs in place.
+  // claims it. A step that reads its rows in place stores only the scores.
   metal::MetalBuffer tileDescriptors;
   metal::MetalBuffer tileCount;
   metal::MetalBuffer groupedRoutes;
@@ -416,15 +418,24 @@ inline constexpr auto kMoeWorkspaceFields = [] {
 }();
 
 // The tile applies to grouping, gather and the expert passes together;
-// changing it never changes the physical rows in a command. Plans run their
+// changing it never changes the physical rows in a command, nor does running
+// M32 tiles on the matrix tile (MoeConfig::matrixTile). Plans run their
 // passes on M8 tiles, on M32 tiles where their routes average more than a row
 // per expert, and on M64 tiles where a prefill chunk's average the device's
-// MoeCalibration::wideTileRoutes (selectMoe), whose passes a routing of one
-// shared slice or none compiles: a plan of two slices (Flint's, whose chunks
-// average at most 48 routes an expert) on M64 tiles throws. A row's bits are
-// the same on every tile: the tiles' 8-, 16-, 32- and 64-row matmuls sum its
-// products in one order (moe_live_rows).
+// MoeCalibration::wideTileRoutes and the matrix tile does not take them
+// (selectMoe), in targets of oQh experts, whose routing of one shared slice
+// alone compiles them: a plan of another on M64 tiles throws. A row's bits are
+// the same on every tile: the staged tiles' 8-, 16-, 32- and 64-row matmuls
+// (moe_live_rows) and the matrix tile's 16-row fragments sum its products in
+// one order, but for the grid lookup formats, which the matrix tile reads by
+// entry (kernels/common/quant_entries.h) and sums in an order of its own.
 enum class MoeExpertTile : uint8_t { M8 = 8, M16 = 16, M32 = 32, M64 = 64 };
+
+// The column tiles a down threadgroup on the matrix tile runs in turn on a
+// wide grid (selectMoe): a divisor of every hidden size's, a multiple of 256
+// (MoeShape::valid).
+inline constexpr uint8_t kMoeDownColumnTiles = 4;
+static_assert(256 / GGUF_TILE_COLUMNS % kMoeDownColumnTiles == 0, "whole threadgroups span the hidden size");
 
 // The device's policy for a MoE plan, which the execution plans derive.
 struct MoeConfig final {
@@ -453,6 +464,13 @@ struct MoeConfig final {
   // A trellis block's passes stage their decoded weights in threadgroup
   // memory (kernels/shared/trellis_moe.metal's `s` instances, ops::trellisStaged).
   bool trellisStaged = false;
+  // The gate/up and down passes of 32-row tiles on the matrix tile
+  // (moe_expert_gguf_matrix_*), which read the step's rows in place
+  // (MoePlan::readsInPlace; selectMoe).
+  bool matrixTile = false;
+  // The column tiles of GGUF_TILE_COLUMNS columns a down threadgroup on the
+  // matrix tile runs in turn, a divisor of the hidden size's (selectMoe).
+  uint8_t downColumnTiles = 1;
   bool operator==(const MoeConfig &) const = default;
 };
 
@@ -475,6 +493,11 @@ public:
   // no gather: one dependent dispatch and the copy of its routed rows fewer
   // (MoE::addRouted).
   [[nodiscard]] bool narrow() const noexcept { return rows_ <= config_.narrowRows; }
+  // Whether the gate/up pass reads the step's rows in place, through the
+  // grouped routes, and the step runs no gather: a narrow step's, and one on
+  // the matrix tile (MoeConfig::matrixTile), whose lanes load each live row
+  // where it lies.
+  [[nodiscard]] bool readsInPlace() const noexcept { return narrow() || config_.matrixTile; }
   // The rows of the input the plan reads: its rows, or the rows of a narrow
   // step's in-place matmul (moe_matmul_rows), past its rows those of no
   // route, whose sums it discards.
@@ -503,10 +526,11 @@ struct MoeBuffers final {
   MoeScratch scratch;
   // A decode step's `lanes` lanes: each lane's rows of the step, a
   // SplashLaneRows a lane, as the draft selector lays them out on the device
-  // (ops::DraftSelector::addVerifyRows). Its routing routes its lanes' rows
-  // alone, no row of no lane (moe_group_routes_verified*), and a streamed
-  // load predicts the next MoE block's experts from the rows it routes. A
-  // prompt chunk has no lanes: every row routes.
+  // (ops::DraftSelector::addVerifyRows), packed from row 0. Its routing
+  // routes its lanes' rows alone, no row of no lane
+  // (moe_group_routes_verified*), and a streamed load predicts the next MoE
+  // block's experts from the rows it routes. A prompt chunk has no lanes:
+  // every row routes.
   uint32_t lanes = 0;
   metal::MetalBuffer laneRows;
 };
@@ -524,15 +548,16 @@ struct MoeCombine final {
 
 // A verify step's short convolution of its combined rows, which its combine
 // runs in its own dispatch (MoE::addCombineConvolution): of static taps
-// along the lanes' trees (`layout`, `rows`, `tree`; each lane's state
-// stateIn[l]), onto buffers.residual, fp32, rounded into buffers.output
-// (ShortConvOutput::RoundedSum), each row's combined input into the tape at
-// the state's columns. The bits the combine into MoeBuffers::output and that
-// convolution of it write, which is then unwritten.
+// along the lanes' trees (`layout`, `rows`, `tree`; lane l's state matrix
+// entry l of `matrices`, laneTable), onto buffers.residual, fp32, rounded
+// into buffers.output (ShortConvOutput::RoundedSum), each row's combined
+// input into the tape at the state's columns. The bits the combine into
+// MoeBuffers::output and that convolution of it write, which is then
+// unwritten.
 struct MoeCombineConvolution final {
   ShortConvBuffers buffers;
   ShortConvShape shape;
-  std::span<const metal::MetalBuffer> stateIn;
+  LaneTable matrices;
   ShortConvState state;
   metal::MetalBuffer layout;
   LayoutRows rows;
@@ -546,8 +571,8 @@ struct MoE final {
   [[nodiscard]] static MoePlan plan(MoeShape shape, uint32_t rows, MoeConfig config);
   // A step's routing (addRouting: the router, the selection and the
   // grouping into tiles), the load of its streamed experts, and its routed
-  // work (the gather but a narrow step's, MoePlan::narrow, the expert passes
-  // and the combine). A streamed block's runs the gather and the passes over
+  // work (the gather unless the passes read the step's rows in place,
+  // MoePlan::readsInPlace, the expert passes and the combine). A streamed block's runs the gather and the passes over
   // the tiles of experts resident before the load beside it (addResident, as
   // MoeExpertStream::addLoad's `beside`), the rest after it (addRouted); a
   // resident block's runs all of it after the routing (addRouted). Steps

@@ -57,6 +57,8 @@ struct WriteBehindSnapshot final {
 // (Cache::takesCacheWrites).
 class WriteBehind final {
 public:
+  // Also how long an idle engine keeps its lanes' pooled state buffers
+  // (Engine::collectLandings).
   static constexpr double kDelayMilliseconds = 10'000.0;
   static constexpr uint32_t kMinimumTokens = 2048;
 

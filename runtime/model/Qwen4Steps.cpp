@@ -61,7 +61,7 @@ uint32_t maskWords(const QwenTargetGeometry &g) { return maskWords(g.contextToke
 uint32_t scoreStride(const QwenTargetGeometry &g) { return maskWords(g) * 32; }
 // The rows of a prefill chunk a batch of the selection scores: those whose
 // scores take the native window's kPrefillScoreRows rows' scratch, in whole
-// tiles of the score kernel, fewer at a window YaRN stretches.
+// 8-row tiles (BLOCK_INDEXER_SCORE_ROWS), fewer at a window YaRN stretches.
 uint32_t prefillScoreRows(const QwenTargetGeometry &g) {
   const uint64_t nativeScores = uint64_t{kPrefillScoreRows} * maskWords(g.nativeContextTokens) * 32;
   return static_cast<uint32_t>(nativeScores / scoreStride(g) / BLOCK_INDEXER_SCORE_ROWS * BLOCK_INDEXER_SCORE_ROWS);
@@ -181,7 +181,8 @@ Layout layout(const QwenTargetGeometry &g, uint64_t pleRowBytes, uint32_t chunks
   for (const Tensor &tensor : tensors(g, pleRowBytes, false, looped))
     result.prefillBlocks += alignUp(bytesOf(tensor, kChunkRows)) * (tensor.carried ? chunks : 1);
   result.prefillBytes = result.prefillBlocks + alignUp(chunkBlockBytes(g)) * chunks;
-  for (const Tensor &tensor : tensors(g, pleRowBytes, true, looped)) result.decodeBlocks += alignUp(bytesOf(tensor, decodeStorageRows(g.lanes)));
+  for (const Tensor &tensor : tensors(g, pleRowBytes, true, looped))
+    result.decodeBlocks += alignUp(bytesOf(tensor, stepStorageRows(g.stepRows())));
   result.decodePrior = result.decodeBlocks + alignUp(g.lanes * kLaneBlockBytes);
   result.decodeBytes = result.decodePrior + alignUp(bytesFor<uint32_t>(g.lanes * priorCount(g)));
   return result;
@@ -232,7 +233,7 @@ Qwen4Steps::Qwen4Steps(const Qwen4ExpWeights &weights, const QwenTargetGeometry 
   cursor = 0;
   for (const Tensor &tensor : tensors(geometry_, pleRowBytes_, true, looped_)) {
     decodeTensors_.push_back({tensor.field, tensor.rowBytes, tensor.fixedBytes, tensor.carried, cursor});
-    cursor += alignUp(bytesOf(tensor, decodeStorageRows(geometry_.lanes)));
+    cursor += alignUp(bytesOf(tensor, stepStorageRows(geometry_.stepRows())));
   }
   writeConstants();
 }
@@ -241,7 +242,7 @@ std::vector<metal::MetalBuffer> Qwen4Steps::buffers() const { return {prefill_, 
 
 void Qwen4Steps::writeConstants() const {
   // The rows the MoE adds a block's output to, and the mix norms' counters.
-  for (const Qwen4Scratch &scratch : {prefillScratch(0), verifyScratch(decodeStorageRows(geometry_.lanes))})
+  for (const Qwen4Scratch &scratch : {prefillScratch(0), verifyScratch(stepStorageRows(geometry_.stepRows()))})
     for (const metal::MetalBuffer &zeros : {scratch.zeros, scratch.normCounters})
       std::memset(zeros.contents(), 0, zeros.sizeBytes());
 }
@@ -347,7 +348,7 @@ std::vector<uint32_t> Qwen4Steps::readAhead(std::span<const QwenTargetPrefillChu
 }
 
 Qwen4Scratch Qwen4Steps::verifyScratch(uint32_t rows) const {
-  if (!rows || rows > decodeStorageRows(geometry_.lanes)) throw std::out_of_range("Qwen4 verify rows");
+  if (!rows || rows > stepStorageRows(geometry_.stepRows())) throw std::out_of_range("Qwen4 verify rows");
   Qwen4Scratch scratch{.scoreRows = geometry_.stepRows(),
                        .scoreStride = scoreStride(geometry_),
                        .maskWords = maskWords(geometry_),
@@ -414,10 +415,14 @@ std::array<uint32_t, ExecutionLimits::maximumBatchWidth> Qwen4Steps::verifyPosit
 }
 
 metal::MetalBuffer Qwen4Steps::qsaPending(const metal::MetalBuffer &auxiliary, uint32_t layer, uint32_t layers) const {
-  const uint64_t layerBytes = geometry_.indexerPendingBytes() / geometry_.attentionLayerCount();
   if (!layers || layer + layers > geometry_.attentionLayerCount())
     throw std::out_of_range("Qwen4 QSA pending layers");
-  return backend_.view(auxiliary, geometry_.pleHistoryBytes() + layer * layerBytes, layers * layerBytes);
+  return backend_.view(auxiliary, qsaPendingOffset(layer), qsaPendingOffset(layer + layers) - qsaPendingOffset(layer));
+}
+
+uint32_t Qwen4Steps::qsaPendingOffset(uint32_t layer) const {
+  const uint64_t layerBytes = geometry_.indexerPendingBytes() / geometry_.attentionLayerCount();
+  return static_cast<uint32_t>(geometry_.pleHistoryBytes() + layer * layerBytes);
 }
 
 metal::MetalBuffer Qwen4Steps::priorTokens() const {

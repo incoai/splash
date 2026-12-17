@@ -247,6 +247,41 @@ uint32_t Linear::storageRows(uint32_t rows, ProjectionShape shape) const {
   return storage;
 }
 
+uint32_t Linear::headStorageRows(uint32_t rows, ProjectionShape shape) const {
+  const LinearWorkload w{{shape.outputSize, shape.inputSize}, rows, LinearEpilogue::None};
+  const LinearConfig whole = shape.trellis
+      ? trellisProjection(calibration_, w, shape.weightBits16)
+      : selectProjection(calibration_, int8Activations_, step_, selectedWorkload(w, shape.planOutputs), unitFormats(shape));
+  const uint32_t passRows = headPassRows(rows, whole.tile);
+  uint32_t storage = 0;
+  for (uint32_t first = 0; first < rows; first += passRows)
+    storage = std::max(storage, first + storageRows(std::min(rows - first, passRows), shape));
+  return storage;
+}
+
+LinearInput Linear::headInput(const Projection &head, uint32_t rows) const {
+  const LinearPlan whole = plan(head, rows);
+  return headPassRows(rows, whole.configuration().tile) == rows ? whole.input() : LinearInput::Plain;
+}
+
+PreparedInput Linear::addHead(metal::CommandGraph &graph, const metal::MetalBackend &backend, LinearBuffers buffers,
+                              const Projection &head, uint32_t rows) const {
+  const LinearPlan whole = plan(head, rows);
+  const uint32_t passRows = headPassRows(rows, whole.configuration().tile);
+  if (passRows == rows) return add(graph, std::move(buffers), head, whole);
+  const uint64_t inputRow = uint64_t{head.inputSize} * sizeof(uint16_t),
+                 outputRow = uint64_t{head.outputSize} * elementBytes(head.destination);
+  for (uint32_t first = 0; first < rows; first += passRows) {
+    const LinearPlan pass = plan(head, std::min(rows - first, passRows));
+    add(graph,
+        {.input = backend.view(buffers.input, first * inputRow, pass.storageRows() * inputRow),
+         .output = backend.view(buffers.output, first * outputRow, pass.storageRows() * outputRow),
+         .scratch = buffers.scratch},
+        head, pass);
+  }
+  return {};
+}
+
 LinearPlan Linear::plan(LinearWorkload workload) const {
   validate(workload);
   return LinearPlan(workload, selectProjection(calibration_, int8Activations_, step_, workload, {}));
@@ -316,22 +351,33 @@ LinearScratchSize Linear::scratchSize(ProjectionShape shape, uint32_t rows) cons
   LinearScratchSize bound;
   // Split scratch and tables grow with the rows of the decode tiles, each
   // count of rows any tile the device may run it on, an updated pair's up
-  // plan among them (storageRows); the prefill tiles never split
-  // (LinearGguf.cpp).
+  // plan among them (storageRows), and past them with the rows of the int8
+  // decode tiles, which keep the configuration of the staged tile's most rows
+  // (decodeConfigurations), so that the most rows' plans hold any fewer's;
+  // the prefill tiles never split (LinearGguf.cpp).
   const LinearMatrix matrix{shape.outputSize, shape.inputSize};
-  for (uint32_t count = 1; count <= std::min(rows, kMaximumStagedRows); ++count)
+  const auto decodePlans = [&](uint32_t count) {
     for (const auto epilogue :
          {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::GateUp, LinearEpilogue::UpWithGate})
       if ((epilogue != LinearEpilogue::GateUp || count <= kMaximumDecodeTileRows) &&
           (epilogue != LinearEpilogue::UpWithGate || shape.loraValues))
         bound.include(ggufDecodeScratchSize({matrix, count, epilogue}, unitFormats(shape), shape.planOutputs));
+  };
+  for (uint32_t count = 1; count <= std::min(rows, kMaximumStagedRows); ++count) decodePlans(count);
+  // Past those the matrix tile's split partials and counters grow with a
+  // decode step's rows alone, up to its law's most of the shape's formats.
+  if (calibration_.projection.matrixSplits && step_ == StepKind::Decode && rows > kMaximumStagedRows)
+    decodePlans(std::min(rows, matrixDecodeRows(*calibration_.projection.matrixSplits, shape.decodeWork,
+                                                shape.inputSize)));
+  if (rows > kMaximumStagedRows) decodePlans(rows);
   // A plan stores at most its rows' tiles: the decode tiles' up to their rows
   // (decodeTileRows), the staged tile's or the matrix tile's fragments, the
-  // prefill tiles' whole 128-row tiles.
+  // prefill tiles' whole 128-row tiles, which hold the int8 decode tiles'
+  // row groups of 32 and the matrix tile's fragments past them.
   static_assert(SPLASH_PREFILL_TOKEN_BUDGET % GGUF_PREFILL_ROWS == 0, "the prefill tiles cover the budget exactly");
   const uint32_t storage = rows <= decodeTileRows(calibration_.projection, step_)
                                ? std::max({rows, stagedStorageRows(rows, true), matrixStorageRows(rows)})
-                               : (rows + GGUF_PREFILL_ROWS - 1) / GGUF_PREFILL_ROWS * GGUF_PREFILL_ROWS;
+                               : prefillStorageRows(rows);
   if (shape.rotated) bound.rotated = rotatedBytes(shape.inputSize, storage);
   // Updated projections use the scratch in sequence, including gate and up.
   // An fp32 output already provides storage for the base projection's sums.
@@ -386,7 +432,7 @@ PreparedInput Linear::addPlan(metal::CommandGraph &graph, LinearBuffers b, const
   // rows, which no other plan reads. The int8 prefill tile leaves its codes
   // and scales of the input in the table, for a next plan over the same rows.
   if (p.rotation) return {};
-  if (selected.configuration().tile == LinearTile::GgufPrefillInt8) return {b.input, LinearInput::PrefillInt8};
+  if (selected.configuration().tile == LinearTile::GgufPrefillInt8) return {b.input, LinearInput::Int8};
   // Only quantized segments run the plan's tile: float segments alone leave
   // the scratch table as it was.
   const std::vector<QuantizedSegment> &segments = p.blocks().segments;
@@ -432,9 +478,28 @@ LinearInput Linear::swiGluInput(const SwiGluProjections &ffn, uint32_t rows, uin
   return plan(*ffn.gate, rows, LinearEpilogue::None, nullptr, chunkRows).input();
 }
 
-void Linear::addSwiGlu(metal::CommandGraph &graph, const SwiGluProjections &ffn, const PrefillFfnBuffers &b,
-                       metal::MetalBuffer residual, metal::MetalBuffer output, uint32_t rows, uint32_t chunkRows,
-                       PreparedInput normalized) const {
+// The gate scratch of addGateUp over each rows: the pair's up to one row
+// group's rows, past them the up-with-gate plan's, whose gate rows a plan of
+// their own writes, on these plans' tiles: a draft's plans, a prompt chunk's
+// in bf16, take the prefill tile past one row group on Apple10, where a decode
+// step's take the staged tile's two. The shape names no formats, and a pair's
+// tile follows its tensors' own (bf16Projection): the scratch holds the rows
+// of any tile the device may run the plan on, as scratchSize bounds a plan's.
+// A draft's pair of 8 rows, one lane's, stores 16 where it runs two passes on
+// the 16-row tile (Apple10: Inkling-2-Mini's draft on 8 to 14 GPU cores,
+// Ornith's on 16), which the shape's own plan never takes.
+uint64_t Linear::gateUpWorkspace(ProjectionShape shape, uint32_t maximumRows) const {
+  uint32_t storage = 0;
+  for (uint32_t rows = 1; rows <= maximumRows; ++rows) {
+    const LinearEpilogue epilogue = rows <= kMaximumDecodeTileRows ? LinearEpilogue::GateUp : LinearEpilogue::UpWithGate;
+    storage = std::max({storage, rows > kMaximumStagedRows ? prefillStorageRows(rows) : stagedStorageRows(rows, true),
+                        plan({{shape.outputSize, shape.inputSize}, rows, epilogue}).storageRows()});
+  }
+  return uint64_t{storage} * shape.outputSize * 2;
+}
+
+void Linear::addGateUp(metal::CommandGraph &graph, const SwiGluProjections &ffn, const PrefillFfnBuffers &b,
+                       uint32_t rows, uint32_t chunkRows, PreparedInput normalized) const {
   if (pairs(ffn, rows, chunkRows)) {
     add(graph,
         {.input = b.normalized, .output = b.intermediate, .gateScratch = b.gateScratch, .scratch = b.scratch,
@@ -449,6 +514,12 @@ void Linear::addSwiGlu(metal::CommandGraph &graph, const SwiGluProjections &ffn,
          .prepared = normalized},
         *ffn.up, plan(*ffn.up, rows, LinearEpilogue::UpWithGate, nullptr, chunkRows));
   }
+}
+
+void Linear::addSwiGlu(metal::CommandGraph &graph, const SwiGluProjections &ffn, const PrefillFfnBuffers &b,
+                       metal::MetalBuffer residual, metal::MetalBuffer output, uint32_t rows, uint32_t chunkRows,
+                       PreparedInput normalized) const {
+  addGateUp(graph, ffn, b, rows, chunkRows, normalized);
   addResidualProjection(graph, b.intermediate, *ffn.down, residual, output, rows, b.scratch, chunkRows);
 }
 

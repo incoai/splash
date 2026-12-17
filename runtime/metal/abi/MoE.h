@@ -86,13 +86,14 @@ inline bool moe_column_tile(Tiles tiles, uint32_t t) {
 // writes (MoeTileCount). A verified grouping (moe_group_routes_verified*) of a
 // decode step of `lanes` lanes routes only its lanes' rows, lane_rows[l] as
 // the draft selector laid them out on the device
-// (ops::DraftSelector::addVerifyRows), which its lanes verify: the routed
-// routes of a row of no lane stay out of every tile with the route row ~0u,
-// which the combine skips, so that its hidden state, which nothing reads,
-// costs no expert's work, nor on a streamed store an expert's load. The other
-// groupings route every row. Only a streamed grouping, of a step whose passes
-// run around its load, reads the MoE block's slot table (MoeTileCount) and
-// copies it for the passes beside the load.
+// (ops::DraftSelector::addVerifyRows), packed from row 0, which its lanes
+// verify: the routed routes of a row of no lane, past the last lane's rows,
+// stay out of every tile with the route row ~0u, which the combine skips, so
+// that its hidden state, which nothing reads, costs no expert's work, nor on
+// a streamed store an expert's load. The other groupings route every row.
+// Only a streamed grouping, of a step whose passes run around its load, reads
+// the MoE block's slot table (MoeTileCount) and copies it for the passes
+// beside the load.
 // A grouping for chained passes (ops::MoeConfig::chainedPasses) zeroes their
 // counters (MoeTileCount).
 struct MoeGroupParams {
@@ -260,10 +261,10 @@ static_assert(sizeof(MoeGatherInt8Params) == 16,
 // The gate and up passes in one (moe_expert_gguf_m<rows>_gate_up[_mixed]):
 // their sizes, expert count, floor and chunk slots, as MoeGgufExpertParams
 // holds them, and each pass's routed and shared formats. Gate reads
-// projection 0 and up projection 1 of the same chunk. A narrow step's pass
-// (ops::MoePlan::narrow) reads its input_rows rows in place, grouped row g
-// the row of route grouped_routes[g], route / routes_per_row; input_rows is
-// 0 for a pass that reads the grouped rows the gather wrote.
+// projection 0 and up projection 1 of the same chunk. A pass that reads its
+// step's input_rows rows in place (ops::MoePlan::readsInPlace) takes grouped
+// row g's from the row of route grouped_routes[g], route / routes_per_row;
+// input_rows is 0 for a pass that reads the grouped rows the gather wrote.
 struct MoeGgufGateUpParams {
   uint32_t input_size;
   uint32_t output_size; // per expert

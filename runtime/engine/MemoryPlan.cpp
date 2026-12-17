@@ -175,6 +175,13 @@ void writeBudget(json::Writer &w, const EngineMemoryBreakdown &budget) {
         .field("concurrent_requests", budget.concurrentRequests)
         .field("more_requests_context_tokens", budget.moreRequestsContextTokens)
         .field("more_requests_bytes", budget.moreRequestsBytes);
+    w.array("typical_requests", [&] {
+      for (size_t i = 0; i < kTypicalContextTokens.size(); ++i)
+        if (budget.typicalRequests[i])
+          w.object([&] {
+            w.field("context_tokens", kTypicalContextTokens[i]).field("requests", budget.typicalRequests[i]);
+          });
+    });
     // A windowed layout's lane floor, in window pages; nothing for another.
     if (budget.kvWindowFloorPages)
       w.object("kv_window", [&] { w.field("floor_pages", budget.kvWindowFloorPages); });
@@ -400,6 +407,14 @@ uint64_t EngineMemoryPlan::residentTokensBeside(uint64_t besideBytes, bool lone)
                             model::ExecutionLimits::speculativeScratchTokens);
 }
 
+uint64_t EngineMemoryPlan::residentRequestBytes(uint32_t tokens) const noexcept {
+  const kv::Layout &layout = model_.targetKvLayout;
+  const uint32_t floorBlocks = kvWindowFloorBlocks(layout, model_.commandPages);
+  const uint64_t blocks =
+      (tokens + model::ExecutionLimits::speculativeScratchTokens + kv::kPageTokens - 1) / kv::kPageTokens;
+  return breakdown_.laneStateBytes + kvPagesCost(layout, kvBlockPages(layout, blocks, floorBlocks), floorBlocks);
+}
+
 EngineMemoryPlan::Warmup EngineMemoryPlan::warmup(uint32_t runwayPages) const noexcept {
   const uint64_t lane = breakdown_.laneStateBytes, restore = model_.footprint.restoreStateBytes;
   const uint64_t room = saturatingSubtract(breakdown_.dynamicBudgetBytes,
@@ -420,6 +435,10 @@ uint32_t EngineMemoryPlan::noteConcurrentRequests(uint32_t servedTokens) noexcep
   // index and its readers, up to what the SSD cache's room holds.
   const KvSpillPlan &spill = model_.spill;
   const SpillGeometry geometry = spillGeometry();
+  // What a spilled request of `kvTokens` holds in memory.
+  const auto spilledBytes = [&](uint64_t kvTokens) {
+    return geometry.spillFloorBytes(kvTokens) + kvTokens * model::kLookupIndexTokenBytes + spill.readerBytes();
+  };
   const auto contextBeside = [&](uint64_t besideBytes) {
     const uint64_t resident = residentTokensBeside(besideBytes);
     if (!spill.enabled || servedTokens <= budget.contextBounds.resident)
@@ -429,8 +448,7 @@ uint32_t EngineMemoryPlan::noteConcurrentRequests(uint32_t servedTokens) noexcep
     uint64_t low = 0, high = std::min(model_.maximumContextTokens, spill.diskTokens);
     while (low < high) {
       const uint64_t middle = high - (high - low) / 2;
-      const uint64_t kvTokens = middle + model::ExecutionLimits::speculativeScratchTokens;
-      if (geometry.spillFloorBytes(kvTokens) + kvTokens * model::kLookupIndexTokenBytes + spill.readerBytes() <= room)
+      if (spilledBytes(middle + model::ExecutionLimits::speculativeScratchTokens) <= room)
         low = middle;
       else
         high = middle - 1;
@@ -438,6 +456,31 @@ uint32_t EngineMemoryPlan::noteConcurrentRequests(uint32_t servedTokens) noexcep
     return low > budget.contextBounds.resident ? low : resident;
   };
   const auto holds = [&](uint64_t besideBytes) { return contextBeside(besideBytes) >= servedTokens; };
+  // At a typical context up to the served one, the requests that fit, each
+  // placed beside those before it as admission places a request of its
+  // tokens (Engine::placement): its KV in memory where it fits, and past
+  // the history a row reads whole (KvSpillPlan::densePages), on a target
+  // that spills, where it does not, on the SSD cache, if its floor, its
+  // tokens' lookup index and its readers hold less than its KV and fit.
+  for (size_t i = 0; i < kTypicalContextTokens.size(); ++i) {
+    const uint32_t tokens = kTypicalContextTokens[i];
+    const uint64_t resident = residentRequestBytes(tokens);
+    const uint64_t spilled = spill.enabled && tokens > uint64_t{spill.densePages} * kv::kPageTokens
+                                 ? budget.laneStateBytes +
+                                       spilledBytes(tokens + model::ExecutionLimits::speculativeScratchTokens)
+                                 : resident;
+    uint32_t fit = 0;
+    for (uint64_t beside = 0; tokens <= servedTokens && fit < budget.maximumBatchWidth; ++fit) {
+      if (residentTokensBeside(beside) >= tokens)
+        beside += resident;
+      else if (spilled < resident && budget.cachedStatesBytes + spill.heldBytes() + beside + spilled <=
+                                         budget.dynamicBudgetBytes)
+        beside += spilled;
+      else
+        break;
+    }
+    budget.typicalRequests[i] = fit;
+  }
   uint32_t requests = 1;
   while (requests < budget.maximumBatchWidth && holds(uint64_t{requests} * budget.laneStateBytes))
     ++requests;

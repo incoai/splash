@@ -36,6 +36,10 @@ std::array<uint64_t, targetTensorCount> targetTensorBytes(const QwenTargetGeomet
       bytesFor<uint16_t>(uint64_t{target.attentionQueryHeads} * stagedRows * target.attentionHeadDimension));
   put(TargetTensor::AttentionPartials, shape.attention.partialsBytes);
   put(TargetTensor::AttentionStatistics, shape.attention.statisticsBytes);
+  if (shape.stepSplits) {
+    put(TargetTensor::AttentionSplits, sizeof(SplashAttentionSplits));
+    if (target.kvLayout.windowTokens) put(TargetTensor::WindowedAttentionSplits, sizeof(SplashAttentionSplits));
+  }
   put(TargetTensor::AttentionHidden, bytesFor<uint16_t>(rows * target.attentionWidth));
   // The rows a mixer adds its output to, which the FFN adds to.
   if (target.mixersAddToHidden()) {
@@ -81,7 +85,8 @@ TargetRows prefillTargetRows(const RuntimeGeometry &geometry, const ops::Executi
                    // Any one sequence's splits: a chunk's sequences share the
                    // workspace in turn where they do not fit together.
                    .attention = attentionWorkspace(geometry, operators, ops::StepKind::Prefill),
-                   .moe = {}};
+                   .moe = {},
+                   .stepSplits = false};
   if (target.ffnKind == QwenFfnKind::SparseMoe)
     shape.moe = operators.moeWorkspace(target.moeShape(), target.moeRouterFormat, kPrefillRows, ops::StepKind::Prefill);
   return shape;
@@ -89,16 +94,17 @@ TargetRows prefillTargetRows(const RuntimeGeometry &geometry, const ops::Executi
 
 TargetRows decodeTargetRows(const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators) {
   const QwenTargetGeometry &target = geometry.target;
-  // Every lane's tiles at the most splits, so a step's lanes attend in one
-  // dispatch whatever their histories, and the MoE plan of every step of up
-  // to its most rows.
-  const ops::AttentionWorkspace lane = attentionWorkspace(geometry, operators, ops::StepKind::Decode);
-  TargetRows shape{.rows = decodeStorageRows(geometry.target.lanes),
+  // The attention of a step of its lanes, and the MoE plan of every step of
+  // up to its most rows.
+  TargetRows shape{.rows = stepStorageRows(target.stepRows()),
                    .chunks = 1,
-                   .chunkRows = decodeStorageRows(geometry.target.lanes),
-                   .lanes = geometry.target.lanes,
-                   .attention = {lane.partialsBytes * geometry.target.lanes, lane.statisticsBytes * geometry.target.lanes},
-                   .moe = {}};
+                   .chunkRows = stepStorageRows(target.stepRows()),
+                   .lanes = target.lanes,
+                   .attention = attentionWorkspace(geometry, operators, ops::StepKind::Decode),
+                   .moe = {},
+                   .stepSplits = target.lanes > 1 && target.kvLayout.reads == kv::Reads::EveryPage &&
+                                 std::visit([](const auto &layout) { return layout.relativeAttention().empty(); },
+                                            geometry.layout)};
   if (target.ffnKind == QwenFfnKind::SparseMoe)
     shape.moe = operators.moeWorkspace(target.moeShape(), target.moeRouterFormat, target.stepRows(),
                                      ops::StepKind::Decode);
@@ -210,10 +216,6 @@ uint64_t plannedPrefillBytes(const RuntimeGeometry &geometry,
                     "prefill scratch");
 }
 
-uint64_t gdnTapeSlotBytes(const RuntimeGeometry &geometry) noexcept {
-  return uint64_t{geometry.target.stateLayout.layers} *
-         ops::gdnTapeLayerBytes(geometry.target.gdnShape());
-}
 std::array<uint64_t, decodeTensorCount>
 decodeTensorBytes(const RuntimeGeometry &geometry,
                   const ops::ExecutionPlans &operators) {
@@ -312,6 +314,7 @@ decodeTensorBytes(const RuntimeGeometry &geometry,
   put(DecodeTensor::DraftTreeSizes, sizeof(uint32_t));
   put(DecodeTensor::ChainTokens, bytesFor<uint32_t>(SPLASH_TREE_CHAIN_TOKENS));
   put(DecodeTensor::ChainRates, bytesFor<float>(uint64_t{SPLASH_TREE_CHAIN_TOKENS} * SPLASH_TREE_AGREEMENTS));
+  put(DecodeTensor::CutoffTokens, bytesFor<uint32_t>(v));
   put(DecodeTensor::PageTable,
       bytesFor<SplashKvPage>(uint64_t{kMaximumPageTableEntries} * geometry.target.kvLayout.blockPages()));
   if (geometry.target.kvLayout.indexDimension)
@@ -324,7 +327,6 @@ decodeTensorBytes(const RuntimeGeometry &geometry,
                                                     kv::attentionListStride(shape->selectedBlocks)));
   put(DecodeTensor::PenaltyState,
       bytesFor<uint32_t>(geometry.target.vocabularySize));
-  put(DecodeTensor::GdnTape, 2 * gdnTapeSlotBytes(geometry));
   return result;
 }
 
@@ -348,21 +350,25 @@ uint32_t draftStepLanes(const RuntimeGeometry &geometry, const ops::ExecutionPla
   uint32_t storage = rows;
   for (const auto &[output, input] : {std::pair{d.dynamicSize, d.hiddenSize}, {d.qkvSize, d.hiddenSize},
                                       {d.hiddenSize, d.attentionSize}, {d.intermediateSize, d.hiddenSize},
-                                      {d.hiddenSize, d.intermediateSize}, {d.selectorRank, d.hiddenSize},
-                                      {d.hiddenSize, d.targetHiddenSize()}, {d.contextKvSize(), d.hiddenSize}})
+                                      {d.hiddenSize, d.intermediateSize}, {d.hiddenSize, d.targetHiddenSize()},
+                                      {d.contextKvSize(), d.hiddenSize}})
     storage = std::max(storage, operators.draftLinear().storageRows(rows, draftShape(output, input)));
-  // The target's vocabulary head and the draft's view of its subset's rows,
-  // as the target's weights give them (QwenTargetGeometry::finish).
+  // The lanes' proposal rows, packed (DFlashDraft::addHead): the selector's
+  // rows, and the target's vocabulary head and the draft's view of its
+  // subset's rows, which its blocks are planned as, as the target's weights
+  // give them (QwenTargetGeometry::finish), in one plan or in passes.
+  const uint32_t proposals = lanes * kDraftProposalTokens;
+  storage = std::max(storage, operators.draftLinear().storageRows(proposals, draftShape(d.selectorRank, d.hiddenSize)));
   for (const ops::ProjectionShape &shape : t.decodeProjections)
     if (shape.inputSize == t.hiddenSize &&
         (shape.outputSize == t.vocabularySize || shape.outputSize == t.draftVocabulary.columns(t.vocabularySize) ||
          (t.narrowDraftVocabulary != ops::DraftVocabulary{} &&
           shape.outputSize == t.narrowDraftVocabulary.columns(t.vocabularySize))))
-      storage = std::max(storage, operators.decodeLinear().storageRows(rows, shape));
+      storage = std::max(storage, operators.decodeLinear().headStorageRows(proposals, shape));
   return (storage + kDraftRows - 1) / kDraftRows;
 }
 
-uint32_t decodeArenaLanes(const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators) {
+uint32_t draftArenaLanes(const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators) {
   uint32_t held = 0;
   for (uint32_t lanes = 1; lanes <= geometry.target.lanes; ++lanes)
     held = std::max(held, draftStepLanes(geometry, operators, lanes));
@@ -373,10 +379,11 @@ uint64_t decodeArenaBaseBytes(const RuntimeGeometry &geometry,
                              const ops::ExecutionPlans &operators) {
   uint64_t bytes = TargetArena::bytes(geometry.target, decodeTargetRows(geometry, operators));
   const auto sizes = decodeTensorBytes(geometry, operators);
-  const uint32_t held = decodeArenaLanes(geometry, operators);
-  for (uint32_t tensor = 0; tensor < sizes.size(); ++tensor) {
-    const uint32_t shares = decodeTensorLanes(static_cast<DecodeTensor>(tensor), held);
-    bytes = checkedAdd(bytes, alignUp(checkedMultiply(sizes[tensor], shares, "decode tensor")), "decode arena");
+  const uint32_t draftLanes = draftArenaLanes(geometry, operators);
+  for (uint32_t index = 0; index < sizes.size(); ++index) {
+    const auto tensor = static_cast<DecodeTensor>(index);
+    const uint32_t shares = decodeTensorLanes(tensor, draftRowTensor(tensor) ? draftLanes : geometry.target.lanes);
+    bytes = checkedAdd(bytes, alignUp(checkedMultiply(sizes[index], shares, "decode tensor")), "decode arena");
   }
   return bytes;
 }
@@ -418,11 +425,9 @@ uint64_t decodeArenaBytes(const RuntimeGeometry &geometry,
   return bytes;
 }
 
-uint64_t decodePageTableBytes(const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators,
-                              uint32_t pages) {
-  const uint32_t shares = decodeTensorLanes(DecodeTensor::PageTable, decodeArenaLanes(geometry, operators));
-  return alignUp(
-      checkedMultiply(bytesFor<SplashKvPage>(uint64_t{kMaximumPageTableEntries} * pages), shares, "decode tensor"));
+uint64_t decodePageTableBytes(const RuntimeGeometry &geometry, uint32_t pages) {
+  return alignUp(checkedMultiply(bytesFor<SplashKvPage>(uint64_t{kMaximumPageTableEntries} * pages),
+                                 geometry.target.lanes, "decode tensor"));
 }
 
 uint64_t plannedDecodeBytes(const RuntimeGeometry &geometry,

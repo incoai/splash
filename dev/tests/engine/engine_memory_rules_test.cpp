@@ -1209,6 +1209,94 @@ void testALoneLaneGrowsIntoThePooledLaneBuffers() {
               std::to_string(harness.model.pooledLaneBytes) + " bytes of a lane's buffers kept in the pool");
 }
 
+// Four conversations' turns leave their lanes' state buffers in the pool. While the engine holds a request, or has
+// held none for less than WriteBehind::kDelayMilliseconds, as between turns 8 s apart, the control passes keep them
+// and the next turns start from them; once it has held none that long a pass gives back all but those the next lane
+// starts from, as the start does, and the next turns allocate their lanes' buffers again.
+void testAnIdleEnginesPoolKeepsTheNextLanesBuffers() {
+  constexpr uint64_t kLane = 64 * 1024;
+  constexpr uint32_t kLanes = 4;
+  test::EngineHarness harness({.pages = 256, .memory = test::FakeMemory::Config{}});
+  Executor &model = harness.model;
+  model.laneFootprintBytes = kLane;
+  // Commands of 500 ms on the harness's clock, each request decoding to its length.
+  model.clock = [&] { return harness.now(); };
+  model.commandTimes = [](const BatchPlan &, std::span<const ModelBatchItem>) {
+    return test::CommandTimes{.wallMilliseconds = 500.0};
+  };
+  model.decodeFinishes = false;
+  const test::FakeMemory &memory = *harness.memory;
+  // The control pass at every command-free point, and twice a second while nothing is due, as the transport runs
+  // it (MemoryControl::run).
+  const auto serveUntil = [&](const auto &done) {
+    while (!done()) {
+      if (!harness.engine.commandInFlight()) {
+        harness.engine.collectLandings(harness.now());
+        static_cast<void>(harness.governor->controlPass(harness.now()));
+      }
+      if (!harness.tick())
+        harness.advanceTo(harness.now() + 500.0);
+    }
+  };
+  const auto serveFor = [&](double milliseconds) {
+    const double end = harness.now() + milliseconds;
+    serveUntil([&] { return harness.now() >= end; });
+  };
+  const auto pooled = [&] { return model.pooledLaneBytes + model.reclaimableIdleStateBytes; };
+  const auto describe = [&] {
+    return std::to_string(pooled()) + " bytes pooled of " + std::to_string(memory.held("states")) +
+           " state bytes held, " + std::to_string(harness.events.completedCount) + " completed, " +
+           std::to_string(harness.events.failedCount) + " failed";
+  };
+  uint64_t id = 0;
+  // `count` requests of 64 tokens of their ids, each decoding `tokens` within a minute.
+  const auto submit = [&](uint32_t count, uint32_t tokens) {
+    for (uint32_t request = 0; request < count; ++request) {
+      ++id;
+      EngineRequest value = harness.request(id, std::vector<uint32_t>(64, static_cast<uint32_t>(id)));
+      value.maxNewTokens = tokens;
+      value.deadlineMilliseconds = harness.now() + 60'000.0;
+      harness.engine.submit(std::move(value));
+    }
+  };
+  const auto completed = [&](uint64_t requests) {
+    return harness.events.completedCount == requests && harness.events.failedCount == 0;
+  };
+  for (int turn = 0; turn < 5; ++turn) {
+    submit(kLanes, 1);
+    serveFor(8000.0);
+    require(idle(harness.engine) && completed(id) && pooled() == kLanes * kLane,
+            "turns 8 s apart did not start from the pooled buffers of the turns before: " + describe() +
+                " after turn " + std::to_string(turn + 1));
+  }
+  // A request decodes on past 10 s from when the engine last held none, and three turns end beside it: the passes
+  // keep their lanes' buffers.
+  submit(1, 64);
+  for (int turn = 0; turn < 3; ++turn) {
+    submit(kLanes - 1, 1);
+    serveUntil([&] { return harness.events.completedCount + harness.events.failedCount == id - 1; });
+    serveFor(2000.0);
+    require(completed(id - 1) && pooled() == (kLanes - 1) * kLane,
+            "a pass gave back the pooled buffers of turns that ended beside a request in service: " + describe() +
+                " after turn " + std::to_string(turn + 1));
+  }
+  serveUntil([&] { return idle(harness.engine); });
+  serveFor(9500.0);
+  require(completed(id) && pooled() == kLanes * kLane,
+          "9.5 s without a request gave back pooled buffers: " + describe());
+  // The lanes' buffers beyond one, and those of the states the cache let go of.
+  const uint64_t idleBytes = (kLanes - 1) * kLane + *model.evictedStateBytes;
+  const uint64_t held = memory.held("states");
+  serveFor(1000.0);
+  require(pooled() == kLane && memory.held("states") == held - idleBytes,
+          "10 s without a request did not leave the pool with the buffers the next lane starts from alone: " +
+              describe() + ", " + std::to_string(idleBytes) + " bytes idle before");
+  submit(kLanes, 1);
+  serveUntil([&] { return idle(harness.engine); });
+  require(completed(id) && pooled() == kLanes * kLane,
+          "the turns after the pool gave back its buffers did not allocate their own: " + describe());
+}
+
 // The budget of one lane and the whole KV, as the memory plan sizes it, and the page ids of that KV: a lane alone
 // at the whole context leaves its pages cached, with every extent allocated and the budget not reached. The next
 // request's pages are refused as the budget refuses them, and take those cached pages: both complete.
@@ -2615,6 +2703,7 @@ std::span<const test::TestCase> rulesTests() {
       {"testALeftOutLaneHoldsRoomForTheLimitFromItsFirstWait", testALeftOutLaneHoldsRoomForTheLimitFromItsFirstWait},
       {"testADeclinedRefusalHoldsNoClaimRoom", testADeclinedRefusalHoldsNoClaimRoom},
       {"testALoneLaneGrowsIntoThePooledLaneBuffers", testALoneLaneGrowsIntoThePooledLaneBuffers},
+      {"testAnIdleEnginesPoolKeepsTheNextLanesBuffers", testAnIdleEnginesPoolKeepsTheNextLanesBuffers},
       {"testTheRequestAfterAWholeContextLaneTakesItsCachedPages",
        testTheRequestAfterAWholeContextLaneTakesItsCachedPages},
       {"testRequestsNearTheWholeContextOnASharedPrefixAllComplete",

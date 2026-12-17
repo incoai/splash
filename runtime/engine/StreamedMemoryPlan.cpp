@@ -9,6 +9,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace splash::engine {
 namespace {
@@ -16,7 +17,7 @@ namespace {
 // The context every target keeps resident: the streamed stores take the rest
 // of the budget, and load whole only where they leave it. Requests up to it
 // never spill while they decode alone.
-constexpr uint64_t kResidentAllowanceTokens = 65'536;
+constexpr uint32_t kResidentAllowanceTokens = 65'536;
 // A Spill request's tail window: the pages before its open page that it
 // keeps Full. A decode selects about a tenth of its blocks in its last 64
 // pages.
@@ -85,8 +86,8 @@ uint64_t readerTableBytes(const StreamedMemoryInputs &in, uint64_t hotTargetByte
 
 // What a spill-capable target's floors take, by the context they hold a
 // Spill request of: the request's pages, the Index runway, the readers'
-// tables, and the larger of the hot block cache's floor and `buffers`
-// buffers of staged history.
+// tables, and the larger of the hot block cache, at `hotBytes`, and
+// `buffers` buffers of staged history.
 struct SpillFloors final {
   const StreamedMemoryInputs &in;
   SpillGeometry geometry;
@@ -96,20 +97,21 @@ struct SpillFloors final {
   [[nodiscard]] uint64_t stagingBytes(uint64_t tokens, uint32_t buffers) const {
     return buffers * extentsBytes(in.kvLayout, pagesOf(kvTokens(tokens)), in.kvLayout.bytesPerLayerPage());
   }
-  [[nodiscard]] uint64_t bytes(uint64_t tokens, uint32_t buffers) const {
+  [[nodiscard]] uint64_t bytes(uint64_t tokens, uint32_t buffers, uint64_t hotBytes) const {
     return geometry.spillFloorBytes(kvTokens(tokens)) + kvTokens(tokens) * model::kLookupIndexTokenBytes +
-           indexRunwayBytes + readerTableBytes(in, hotFloorBytes, buffers) +
-           std::max(stagingBytes(tokens, buffers), hotFloorBytes);
+           indexRunwayBytes + readerTableBytes(in, hotBytes, buffers) +
+           std::max(stagingBytes(tokens, buffers), hotBytes);
   }
 };
 
 // A spill-capable target's spill plan beside floors of `floors` bytes; a
 // disabled one for a target that cannot spill, or whose floors cannot hold
-// even an empty Spill request, which then serves what stays resident.
-KvSpillPlan planSpill(const StreamedMemoryInputs &in, uint64_t floors) {
+// even an empty Spill request, which then serves what stays resident. With
+// it, what its floors take past those of the allowance's context.
+std::pair<KvSpillPlan, uint64_t> planSpill(const StreamedMemoryInputs &in, uint64_t floors) {
   KvSpillPlan spill;
   const kv::Layout &layout = in.kvLayout;
-  if (!in.sparseKv || !layout.spillable() || !in.tierWritable) return spill;
+  if (!in.sparseKv || !layout.spillable() || !in.tierWritable) return {};
   const model::SparseKvShape &shape = *in.sparseKv;
   const SpillFloors spillFloors{
       .in = in,
@@ -123,14 +125,16 @@ KvSpillPlan planSpill(const StreamedMemoryInputs &in, uint64_t floors) {
       .indexRunwayBytes = layout.mostOverExtents(
           [&](uint32_t extentPages) { return uint64_t{extentPages} * layout.indexBytesPerModelPage(); })};
   const uint64_t room = saturatingSubtract(in.hardBudgetBytes, floors);
-  const auto fits = [&](uint32_t tokens) { return spillFloors.bytes(tokens, 1) <= room; };
-  if (!fits(0)) return spill;
-  // The longest context the floors hold, and the longest the SSD cache's
-  // room for active KV holds beside every lane's state.
+  const auto fits = [&](uint32_t tokens, uint64_t hot) { return spillFloors.bytes(tokens, 1, hot) <= room; };
+  if (!fits(0, spillFloors.hotFloorBytes)) return {};
+  // The longest context the floors hold beside the hot cache's target
+  // --sparse-kv-memory sets, and the longest the SSD cache's room for active
+  // KV holds beside every lane's state.
+  const uint64_t target = std::max(spillFloors.hotFloorBytes, in.hotCacheBytes.value_or(0));
   uint32_t low = 0, high = in.windowTokens;
   while (low < high) {
     const uint32_t middle = high - (high - low) / 2;
-    if (fits(middle))
+    if (fits(middle, target))
       low = middle;
     else
       high = middle - 1;
@@ -163,8 +167,9 @@ KvSpillPlan planSpill(const StreamedMemoryInputs &in, uint64_t floors) {
   spill.indexRunwayBytes = spillFloors.indexRunwayBytes;
   spill.stagingBytes = spillFloors.stagingBytes(spill.floorTokens, spill.stagingBuffers);
   spill.tableBytes = readerTableBytes(in, spill.hotTargetBytes, spill.stagingBuffers);
-  spill.floorBytes = spillFloors.bytes(spill.floorTokens, spill.stagingBuffers);
-  return spill;
+  spill.floorBytes = spillFloors.bytes(spill.floorTokens, spill.stagingBuffers, spill.hotFloorBytes);
+  const uint32_t allowanceTokens = std::min(spill.floorTokens, kResidentAllowanceTokens);
+  return {spill, spill.floorBytes - spillFloors.bytes(allowanceTokens, spill.stagingBuffers, spill.hotFloorBytes)};
 }
 
 // The plan of the parts as resolved beside arenas of `arenaBytes`, or of
@@ -188,7 +193,8 @@ StreamedMemoryResult planParts(const StreamedMemoryInputs &in, const Part &exper
   // instead, at least as large, beside which its spill floors must fit.
   uint64_t spillFloors = 0;
   if (!checkedAdd(floors, saturatingSubtract(spillArenaBytes, arenaBytes), spillFloors)) return overflow();
-  StreamedMemoryPlan plan{.spill = planSpill(in, spillFloors)};
+  const auto [spillPlan, pastAllowanceBytes] = planSpill(in, spillFloors);
+  StreamedMemoryPlan plan{.spill = spillPlan};
   KvSpillPlan &spill = plan.spill;
   if (spill.enabled) floors = spillFloors;
   if (!checkedAdd(floors, spill.floorBytes, floors)) return overflow();
@@ -290,11 +296,13 @@ StreamedMemoryResult planParts(const StreamedMemoryInputs &in, const Part &exper
   // Its bytes are those in which the engine's plan finds that capacity
   // (kvPagesCost), the lookup index priced as it prices it: the context
   // served is the one requested by construction, not by what the stores'
-  // rounding leaves over.
+  // rounding leaves over. A longer Spill request's floors hold it in what
+  // they take past those of its context: the plan keeps the larger, not
+  // their sum.
   const auto allowance = [&](bool streaming) -> int64_t {
     const uint32_t floorBlocks = kvWindowFloorBlocks(layout, streaming ? in.groupPages : 0);
-    return static_cast<int64_t>(
-        saturatingSubtract(kvPagesCost(layout, allowancePages(streaming), floorBlocks), runwayBytes));
+    return static_cast<int64_t>(saturatingSubtract(kvPagesCost(layout, allowancePages(streaming), floorBlocks),
+                                                   runwayBytes + pastAllowanceBytes));
   };
   const int64_t tableShare =
       table.automatic
@@ -349,6 +357,22 @@ StreamedMemoryResult planParts(const StreamedMemoryInputs &in, const Part &exper
   return {plan, {}};
 }
 
+// The plan of the parts with the arenas of the parts set to stream, and
+// where that plan streams more, those of the parts it streams: a part that
+// streams with smaller arenas streams with larger ones, so a plan streams no
+// more than the arenas it was made with after three at most.
+StreamedMemoryResult planResolved(const StreamedMemoryInputs &in, const Part &experts, const Part &table) {
+  bool expertsStream = experts.streams, tableStreams = table.streams;
+  for (;;) {
+    StreamedMemoryResult result = planParts(in, experts, table, in.arenaBytes[expertsStream][tableStreams],
+                                            in.spillArenaBytes[expertsStream][tableStreams]);
+    if (!result.plan || ((expertsStream || !result.plan->expertBytes) && (tableStreams || !result.plan->tableBytes)))
+      return result;
+    expertsStream = expertsStream || result.plan->expertBytes;
+    tableStreams = tableStreams || result.plan->tableBytes;
+  }
+}
+
 } // namespace
 
 StreamedMemoryResult planStreamedMemory(const StreamedMemoryInputs &in) {
@@ -359,19 +383,22 @@ StreamedMemoryResult planStreamedMemory(const StreamedMemoryInputs &in) {
   const std::optional<Part> experts = resolve(in.experts, "--expert-memory", error);
   const std::optional<Part> table = experts ? resolve(in.table, "--ple-memory", error) : std::nullopt;
   if (!table) return {std::nullopt, error};
-  // The arenas of the parts set to stream, and where that plan streams
-  // more, those of the parts it streams: a part that streams with smaller
-  // arenas streams with larger ones, so a plan streams no more than the
-  // arenas it was made with after three at most.
-  bool expertsStream = experts->streams, tableStreams = table->streams;
-  for (;;) {
-    StreamedMemoryResult result = planParts(in, *experts, *table, in.arenaBytes[expertsStream][tableStreams],
-                                            in.spillArenaBytes[expertsStream][tableStreams]);
-    if (!result.plan || ((expertsStream || !result.plan->expertBytes) && (tableStreams || !result.plan->tableBytes)))
-      return result;
-    expertsStream = expertsStream || result.plan->expertBytes;
-    tableStreams = tableStreams || result.plan->tableBytes;
-  }
+  // The stores are sized for the context asked for, else the allowance's,
+  // and the spill plan is that of the context served beside them, each part
+  // as it loads, as the engine's plan charges it (RuntimeResources::create).
+  StreamedMemoryInputs sizing = in;
+  if (!sizing.requestedContextTokens)
+    sizing.requestedContextTokens = std::min(in.windowTokens, kResidentAllowanceTokens);
+  StreamedMemoryResult sized = planResolved(sizing, *experts, *table);
+  if (!sized.plan) return sized;
+  const auto asLoaded = [&](const StreamedPart &part, uint64_t storeBytes) {
+    return *resolve({part.allBytes, part.minimumBytes, StreamedSetting::loaded(storeBytes)}, {}, error);
+  };
+  const StreamedMemoryResult served = planResolved(in, asLoaded(in.experts, sized.plan->expertBytes),
+                                                   asLoaded(in.table, sized.plan->tableBytes));
+  if (!served.plan) return served;
+  sized.plan->spill = served.plan->spill;
+  return sized;
 }
 
 } // namespace splash::engine

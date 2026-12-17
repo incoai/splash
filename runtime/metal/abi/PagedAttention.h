@@ -127,12 +127,12 @@ static_assert(sizeof(SplashAttentionBlockListParams) == 16 + 16 * SPLASH_MAXIMUM
 // each staging, a KV head's rows chunk_stride apart (queries and attention
 // rows [KV head][row][query head in group][dimension], keys [KV head][row]
 // [dimension], values [KV head][dimension][row]), and reading its history
-// through the dispatch's page table `s` (its place among the dispatch's
-// sequences), page_table_entries long. Its bound's tiles of
+// through its page table, page_table_entries long. Its bound's tiles of
 // SPLASH_ATTENTION_TILE_ROWS rows are the dispatch's from first_tile on, and
 // a tile past its rows writes nothing; each splits its pages into
 // split_count balanced runs, whose partials take the slots from first_slot
-// (in a tile's parts) on, and a sparse one, tile t of the sequence, attends
+// (in a tile's parts) on, but for a dense one's, which its dispatch's
+// SplashAttentionSplits say; and a sparse one, tile t of the sequence, attends
 // through the lists from block_list + t * SPLASH_SPARSE_PARTS on, a part's
 // each, of block_stride entries. Split and reduce use the same count and
 // partition rule. The bound sizes everything the host lays out for a
@@ -155,17 +155,104 @@ struct SplashAttentionSequence {
 static_assert(sizeof(SplashAttentionSequence) == 44,
               "Attention sequences are 44 bytes on both sides");
 
+// A dispatch's most tiles: any one sequence's, whose rows are at most a
+// prompt chunk's (ops::groupDispatches starts a dispatch before its tiles
+// pass them).
+#define SPLASH_ATTENTION_DISPATCH_TILES (SPLASH_PREFILL_TOKEN_BUDGET / SPLASH_ATTENTION_TILE_ROWS)
+
+// The most tile splits a dense dispatch runs, as many as any one sequence's
+// tiles take (ops::kAttentionSequenceSplits) and a decode step's lanes
+// (ops::PagedAttention::stepSlots); the most parts of a dense tile, each a
+// threadgroup of a split of its own; and so the most splits of parts.
+#define SPLASH_ATTENTION_DISPATCH_SPLITS 256u
+#define SPLASH_ATTENTION_DENSE_PARTS 2u
+#define SPLASH_ATTENTION_LISTED_SPLITS (SPLASH_ATTENTION_DISPATCH_SPLITS * SPLASH_ATTENTION_DENSE_PARTS)
+
+// The splits a dense dispatch runs, which its split and its reduce bind after
+// their SplashAttentionParams. Place p of the list is split index[p] of part
+// part[p] (its tiles' parts counted through) of the dispatch's sequence
+// sequence[p], and `threadgroups` is the split's grid: every place's KV heads.
+// The tiles of sequence s take split_count[s] splits each, whose partials lie
+// from slot first_slot[s] on as a tile's do (splash_attention_tile).
+// A host lists its sequences' splits where it knows their rows (a prompt
+// chunk's, ops::listSplits) and those of a lane alone in its step, and binds
+// them inline. A decode step's several lanes hold the rows its selector gives
+// them on the device, so the device lists theirs, once a step for every layer
+// (kernels/shared/attention_splits.metal): the splits of the parts that hold
+// rows and no others, as many of each as take the least time over them.
+// Places run every part's first split, then the second of every part that
+// takes two, and so on.
+// A grid of every tile by the most splits of any launched threadgroups that
+// read nothing, for lanes of shorter histories and for tiles past a lane's
+// rows, and they took their places on the GPU all the same. Without those of
+// shorter histories ten steps of 2 to 24 lanes after 512 to 65,536 tokens each,
+// of the 27B and the 35B, took 10-76% less time on a 32-core M5 Max and 2-61%
+// less on a 12-core M6. Planned as if every tile held rows, 36 steps of 2 to 24
+// lanes of 1 to 16 rows at a cap of 16 took up to 50% longer on the M5 Max than
+// at each lane's own splits; by the tiles that hold them, 6-42% less.
+// The split counts are words for the kernels' sake: as bytes, whose range the
+// compiler knows, they took the 35B's tiles of four lanes 1% longer on a
+// 10-core M4 (splash_attention_split_index).
+struct SplashAttentionSplits {
+  uint32_t threadgroups[3];
+  uint32_t first_slot[SPLASH_MAXIMUM_BATCH_WIDTH];
+  uint32_t split_count[SPLASH_MAXIMUM_BATCH_WIDTH];
+  uint16_t part[SPLASH_ATTENTION_LISTED_SPLITS];
+  uint8_t sequence[SPLASH_ATTENTION_LISTED_SPLITS];
+  uint8_t index[SPLASH_ATTENTION_LISTED_SPLITS];
+};
+
+static_assert(SPLASH_MAXIMUM_BATCH_WIDTH <= 256 && SPLASH_ATTENTION_MAXIMUM_SPLITS <= 256 &&
+                  SPLASH_ATTENTION_DISPATCH_TILES * SPLASH_ATTENTION_DENSE_PARTS <= 65536,
+              "a place's sequence and split are bytes, and its part two");
+static_assert(sizeof(SplashAttentionSplits) ==
+                  12 + 8 * SPLASH_MAXIMUM_BATCH_WIDTH + 4 * SPLASH_ATTENTION_LISTED_SPLITS,
+              "Attention splits are the same size on both sides");
+
+// What a decode step's splits are picked by on the device
+// (kernels/shared/attention_splits.metal, ops::PagedAttention::addStepSplits):
+// the dense tile's costs on the GPU (ops::DecodeTileCosts), its `cores` and
+// the `resident` threadgroups of the tile they keep at once; the step's
+// `lanes` of at most `lane_cap` rows each, their command's `rows` at most, and
+// the `slots` tile splits its workspace holds; the KV heads and parts of a
+// tile; and lane l's pages and the splits its tiles take at most.
+struct SplashAttentionTileCosts {
+  uint32_t cores;
+  uint32_t resident;
+  uint32_t split_ns;
+  uint32_t page_ns;
+  uint32_t core_page_ns;
+  uint32_t queue_pages;
+};
+
+struct SplashAttentionStepParams {
+  SplashAttentionTileCosts tile;
+  uint32_t lanes;
+  uint32_t lane_cap;
+  uint32_t rows;
+  uint32_t slots;
+  uint32_t kv_heads;
+  uint32_t parts;
+  uint32_t pages[SPLASH_MAXIMUM_BATCH_WIDTH];
+  uint8_t most_splits[SPLASH_MAXIMUM_BATCH_WIDTH];
+};
+
+static_assert(sizeof(SplashAttentionStepParams) == 48 + 5 * SPLASH_MAXIMUM_BATCH_WIDTH,
+              "Attention step parameters are the same size on both sides");
+
 // A dispatch's sequences of a command of `rows` packed rows, in tile order,
 // the command's from first_sequence on (its sequence s is entry
-// first_sequence + s of the command's layout): `tiles`, their tiles' sum,
-// sizes the split and reduce grids, and the per-row kernels (q/k projection,
+// first_sequence + s of the command's layout and of its page tables, a lane
+// table after the parameters, kernels/common/attention_sequence.h): `tiles`,
+// their tiles' sum, sizes the reduce grid and a sparse split's, whose tile t
+// is sequence tile_sequence[t]'s, and the per-row kernels (q/k projection,
 // store, gate) take a grid of (head or element group, row in sequence,
 // sequence), each threadgroup reading its sequence's layout entry once. A
-// threadgroup of a row past its sequence's rows returns. Their pages hold
-// the layer where `kv` places it in their
-// extents, the same for every sequence of a dispatch, which the GPU reads once
-// for the whole dispatch: with a placement per sequence, the prompt tiles of
-// two KV heads ran up to 7% slower (M5 Max).
+// threadgroup of a row past its sequence's rows returns. Their pages hold the
+// layer where `kv` places it in their extents, the same for every sequence of
+// a dispatch, which the GPU reads once for the whole dispatch: with a
+// placement per sequence, the prompt tiles of two KV heads ran up to 7%
+// slower (M5 Max).
 // With `trees` nonzero each sequence is a decode lane's block of rows from
 // its anchor, at committed_tokens, a tree (metal/abi/VerifyTree.h) whose
 // row r's place is the tree rows' entry of its packed row: its K/V sit at the
@@ -186,9 +273,12 @@ struct SplashAttentionParams {
   uint32_t last_rows;
   SplashKvLayer kv;
   SplashAttentionSequence sequence[SPLASH_MAXIMUM_BATCH_WIDTH];
+  uint8_t tile_sequence[SPLASH_ATTENTION_DISPATCH_TILES];
 };
 
-static_assert(sizeof(SplashAttentionParams) == 32 + 44 * SPLASH_MAXIMUM_BATCH_WIDTH,
+static_assert(SPLASH_MAXIMUM_BATCH_WIDTH <= 256, "a tile's sequence is a byte");
+static_assert(sizeof(SplashAttentionParams) ==
+                  32 + 44 * SPLASH_MAXIMUM_BATCH_WIDTH + SPLASH_ATTENTION_DISPATCH_TILES,
               "Attention parameters are the same size on both sides");
 
 // The commit of each lane's accepted path after a decode step

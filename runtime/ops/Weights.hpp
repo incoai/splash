@@ -28,6 +28,36 @@ namespace splash::ops {
 enum class FormatClass : uint8_t { GridLookup, GridLookupOrQ2K, UnderFourBits, FourBitsOrMore };
 inline constexpr size_t kFormatClasses = 4;
 
+// Whether a format's weights come from grid lookups.
+[[nodiscard]] constexpr bool gridLookup(uint32_t format) noexcept {
+  switch (format) {
+  case GGUF_FMT_IQ3XXS: case GGUF_FMT_IQ2XXS: case GGUF_FMT_IQ2XS: case GGUF_FMT_IQ2S:
+  case GGUF_FMT_IQ1S: case GGUF_FMT_IQ1M: return true;
+  default: return false;
+  }
+}
+
+// How much work a format's weights take to read and decode beside the matmul
+// that runs on them, which decides from how many rows a tile that reads them
+// once for more rows is faster (MatrixLaw::decodeRows). Measured as the matrix
+// tile's time against the bf16 prefill tile's over the 27B's gate/up and down
+// shapes in all 55 formats (32-core M5 Max): Heavy, the grid lookups and Q3_K,
+// 12-16% less at 144 rows but 6-10% more at 192; Split, Q5_K, Q6_K, Q2_K, MLX
+// 6-bit and 16-bit values, 5-19% less at 192 and 7-27% more at 256; Light, the
+// others, 13-33% less at 192, between 12% less and 8% more at 256, whose rows
+// fill the prefill tile's two, and 1-21% less at 448.
+enum class DecodeWork : uint8_t { Light, Split, Heavy };
+inline constexpr size_t kDecodeWorks = 3;
+[[nodiscard]] constexpr DecodeWork decodeWork(uint32_t format) noexcept {
+  if (gridLookup(format) || format == GGUF_FMT_Q3K) return DecodeWork::Heavy;
+  switch (format) {
+  case GGUF_FMT_Q5K: case GGUF_FMT_Q6K: case GGUF_FMT_Q2K:
+  case GGUF_FMT_AF6G32: case GGUF_FMT_AF6G64: case GGUF_FMT_AF6G128:
+  case GGUF_FMT_BF16: case GGUF_FMT_BF1664: case GGUF_FMT_F16: case GGUF_FMT_F1664: return DecodeWork::Split;
+  default: return DecodeWork::Light;
+  }
+}
+
 // The FormatClass of the quantized segments' formats it is given.
 class FormatClassifier final {
 public:
@@ -43,13 +73,6 @@ public:
   }
 
 private:
-  [[nodiscard]] static constexpr bool gridLookup(uint32_t format) noexcept {
-    switch (format) {
-    case GGUF_FMT_IQ3XXS: case GGUF_FMT_IQ2XXS: case GGUF_FMT_IQ2XS: case GGUF_FMT_IQ2S:
-    case GGUF_FMT_IQ1S: case GGUF_FMT_IQ1M: return true;
-    default: return false;
-    }
-  }
   bool grid_ = true, q2k_ = false, fourBits_ = true, any_ = false;
 };
 
@@ -66,6 +89,10 @@ struct ProjectionShape final {
   // The FormatClass of its quantized segments, whose RegisterBoundary row
   // bounds the register tile (Linear::storageRows).
   FormatClass formatClass = FormatClass::FourBitsOrMore;
+  // The most work its quantized segments' weights take to decode (DecodeWork),
+  // which bounds a decode step's rows on the matrix tile (matrixDecodeRows); a
+  // shape that names no formats bounds the plans of the most rows.
+  DecodeWork decodeWork = DecodeWork::Light;
   // The bits per weight its quantized segments store together, its float
   // ones aside, in sixteenths, rounded down; 0 where it has none or they are
   // unknown, which Apple10's staged split law takes for the most a format
@@ -261,6 +288,7 @@ public:
     }
     bool registerFormats = true, prefillInt8Formats = true, decodeInt8Formats = true;
     FormatClassifier classes;
+    DecodeWork work = DecodeWork::Light;
     // The quantized segments' weights and the bytes of their native blocks.
     uint64_t weights = 0, bytes = 0;
     for (const QuantizedSegment &s : weights_.segments) {
@@ -269,6 +297,7 @@ public:
       prefillInt8Formats &= quant_prefill_int8_format(s.formatId);
       decodeInt8Formats &= quant_decode_int8_format(s.formatId);
       classes.add(s.formatId);
+      work = std::max(work, decodeWork(s.formatId));
       const uint64_t n = uint64_t{s.outputSize} * s.inputSize;
       weights += n;
       bytes += n * s.format().block_bytes / s.format().block_elements;
@@ -278,6 +307,7 @@ public:
             static_cast<bool>(rotation),
             registerFormats,
             classes.formatClass(),
+            work,
             weights ? uint32_t(128 * bytes / weights) : 0,
             weights && prefillInt8Formats,
             weights && decodeInt8Formats,

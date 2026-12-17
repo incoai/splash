@@ -15,7 +15,9 @@
 // only they are ready when the tile runs.
 // A narrow step's gate/up pass reads its input rows in place, all of them in
 // the matmul of moe_matmul_rows(its rows, MOE_NARROW_ROWS) rows. The staged
-// passes' column tiles (moe_column_tile) read their live rows alone.
+// passes' column tiles (moe_column_tile) read their live rows alone, and so
+// does the matrix tile (moe_matrix_sums), which gives the staged tile's bits
+// but in the grid lookup formats (quant_entries.h).
 // The staged expert passes run an expert's only tile of at most
 // GGUF_COLUMN_ROWS live rows on the column tile (moe_column_tile in
 // abi/MoE.h). The two tiles sum a row's products in different orders, so a

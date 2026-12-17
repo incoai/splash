@@ -2,7 +2,6 @@
 
 #include "MetalBackend.hpp"
 
-#include <algorithm>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -42,8 +41,9 @@ concept BufferVector = std::same_as<std::remove_cvref_t<Buffers>, std::vector<Me
 // it against another agent or the CPU (EventStep); MetalBackend splits a
 // command into Metal command buffers at its event signals and host steps.
 // Buffers bind at indices 0..n-1; an optional parameter struct binds at
-// index n and is copied into graph-owned storage until submission, and an
-// optional address table (addresses()) binds at the index after them.
+// index n and is copied into graph-owned storage until submission, what
+// alsoBind() adds at the index after it, and an optional address table
+// (addresses()) at the index after them.
 class CommandGraph final {
 public:
   static constexpr uint32_t kDefaultThreads = 256;
@@ -102,15 +102,29 @@ public:
         std::move(grid), threads);
   }
 
+  // Binds `buffer`, or a copy of the parameter struct `params`, at the index
+  // after the last dispatch's bindings so far: a struct its kernel reads beside
+  // its parameters, which the host writes for one command and an earlier
+  // dispatch for another (SplashAttentionSplits).
+  void alsoBind(MetalBuffer buffer) {
+    ComputeDispatch &dispatch = last();
+    dispatch.buffers.push_back({nextIndex(dispatch), std::move(buffer)});
+  }
+  template <class Params>
+    requires(!std::same_as<Params, MetalBuffer>)
+  void alsoBind(const Params &params) {
+    ComputeDispatch &dispatch = last();
+    dispatch.bytes.push_back({nextIndex(dispatch), store(params), sizeof(Params)});
+  }
+
   // Gives the last dispatch the GPU addresses of `buffers` as a table at the
-  // index after its parameter struct (ComputeDispatch::addresses), which it
+  // index after its other bindings (ComputeDispatch::addresses), which it
   // reads, or reads and writes when `writes`.
   void addresses(std::shared_ptr<const std::vector<MetalBuffer>> buffers, bool writes = false) {
     if (dispatches_.empty()) throw std::logic_error("an address table needs a dispatch");
     if (!buffers || buffers->empty()) throw std::invalid_argument("an address table needs a buffer");
     ComputeDispatch &dispatch = dispatches_.back();
-    dispatch.addresses = {static_cast<uint32_t>(dispatch.buffers.size() + dispatch.bytes.size()), std::move(buffers),
-                          writes};
+    dispatch.addresses = {nextIndex(dispatch), std::move(buffers), writes};
   }
 
   // Specializes the last dispatch's pipeline with the values of its uint
@@ -194,8 +208,9 @@ public:
   }
 
 private:
-  // One chunk holds the parameter payloads of a few hundred dispatches.
-  static constexpr size_t kPayloadChunkBytes = 16 * 1024;
+  // One chunk holds the parameter payloads of a few hundred dispatches, and
+  // sixteen of the largest setBytes passes.
+  static constexpr size_t kPayloadChunkBytes = 16 * kBytesArgumentLimit;
 
   template <BufferVector Buffers>
   static BufferList bufferList(Buffers &&buffers) {
@@ -228,24 +243,42 @@ private:
   template <class Params>
   ComputeDispatch &push(PipelineName &&pipeline, BufferList &&buffers, const Params &params,
                         DispatchSize groups, DispatchSize threads) {
+    const void *payload = store(params);
+    ComputeDispatch &dispatch = push(std::move(pipeline), std::move(buffers), groups, threads);
+    dispatch.bytes.push_back({nextIndex(dispatch), payload, sizeof(Params)});
+    return dispatch;
+  }
+
+  // The last dispatch, which another binding joins, and the index after the
+  // bindings a dispatch has.
+  ComputeDispatch &last() {
+    if (dispatches_.empty()) throw std::logic_error("another binding needs a dispatch");
+    return dispatches_.back();
+  }
+  static uint32_t nextIndex(const ComputeDispatch &dispatch) noexcept {
+    return static_cast<uint32_t>(dispatch.buffers.size() + dispatch.bytes.size());
+  }
+
+  // A copy of a parameter struct that keeps its address for the graph's
+  // lifetime.
+  template <class Params> const void *store(const Params &params) {
     static_assert(std::is_trivially_copyable_v<Params>,
                   "dispatch parameters must be plain data");
     static_assert(alignof(Params) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__,
                   "dispatch parameters exceed the payload chunk alignment");
+    static_assert(sizeof(Params) <= kBytesArgumentLimit, "dispatch parameters exceed what setBytes passes");
     void *payload = storePayload(sizeof(Params), alignof(Params));
     std::memcpy(payload, &params, sizeof(Params));
-    ComputeDispatch &dispatch = push(std::move(pipeline), std::move(buffers), groups, threads);
-    dispatch.bytes.push_back({static_cast<uint32_t>(dispatch.buffers.size()), payload, sizeof(Params)});
-    return dispatch;
+    return payload;
   }
 
-  // Returns size bytes aligned to alignment that stay at one address for the
-  // graph's lifetime: chunks are never resized or freed before the graph.
+  // Returns size bytes, at most a chunk's, aligned to alignment that stay at
+  // one address for the graph's lifetime: chunks are never resized or freed
+  // before the graph.
   void *storePayload(size_t size, size_t alignment) {
     size_t offset = (payloadUsed_ + alignment - 1) & ~(alignment - 1);
-    if (payloadChunks_.empty() || offset + size > payloadChunkBytes_) {
-      payloadChunkBytes_ = std::max(kPayloadChunkBytes, size);
-      payloadChunks_.push_back(std::make_unique_for_overwrite<std::byte[]>(payloadChunkBytes_));
+    if (payloadChunks_.empty() || offset + size > kPayloadChunkBytes) {
+      payloadChunks_.push_back(std::make_unique_for_overwrite<std::byte[]>(kPayloadChunkBytes));
       offset = 0;
     }
     payloadUsed_ = offset + size;
@@ -258,7 +291,6 @@ private:
   }
 
   std::vector<std::unique_ptr<std::byte[]>> payloadChunks_;
-  size_t payloadChunkBytes_ = 0;
   size_t payloadUsed_ = 0;
   std::vector<ComputeDispatch> dispatches_;
   std::vector<EventStep> events_;

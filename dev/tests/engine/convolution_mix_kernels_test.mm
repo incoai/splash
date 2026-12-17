@@ -220,7 +220,8 @@ ConvRun runPrompt(MetalBackend &backend, const ConvCase &c, std::span<const ops:
   for (const CaptureAt &capture : captures)
     states.push_back({capture.sequence, capture.row, scratch(backend, ops::ShortConvolution::stateBytes(stride))});
   CommandGraph graph;
-  ops::ShortConvolution::addConvolution(graph, buffers, c.shape, output, in, out, c.state, laneRowsOf(backend, lanes),
+  ops::ShortConvolution::addConvolution(graph, buffers, c.shape, output, ops::laneTable({in, out}), c.state,
+                                        laneRowsOf(backend, lanes),
                                         {static_cast<uint32_t>(lanes.size()), c.rows, splash::test::mostRows(lanes)},
                                         states);
   run(backend, graph);
@@ -357,8 +358,8 @@ void convTreeTest(MetalBackend &backend, ops::ShortConvShape shape) {
                                 shape.dynamic() ? upload(backend, bf16s(c.dynamic)) : MetalBuffer{}, kDynamicStride,
                                 {}, output};
   CommandGraph graph;
-  ops::ShortConvolution::addConvolution(graph, buffers, shape, ops::ShortConvOutput::Plain, in, {}, state, layout,
-                                        {2, rows, 8}, {}, upload(backend, tree), tape);
+  ops::ShortConvolution::addConvolution(graph, buffers, shape, ops::ShortConvOutput::Plain, ops::laneTable({in}), state,
+                                        layout, {2, rows, 8}, {}, upload(backend, tree), tape);
   run(backend, graph);
   const auto got = download<uint16_t>(output, size_t{rows} * shape.channels);
   const auto gotTape = download<uint16_t>(tape, size_t{rows} * state.stride);
@@ -522,9 +523,10 @@ void convPairTest(MetalBackend &backend, ops::ShortConvShape shape, bool oneProj
                     pairTape = upload(backend, std::vector<uint16_t>(size_t{rows} * stride, 0));
   CommandGraph graph;
   for (size_t i = 0; i < alone.size(); ++i)
-    ops::ShortConvolution::addConvolution(graph, alone[i], shape, ops::ShortConvOutput::Plain, in, {}, states[i],
-                                          layout, {2, rows, 8}, {}, treeRows, aloneTape);
-  ops::ShortConvolution::addConvolutionPair(graph, pair, shape, states, in, layout, {2, rows, 8}, treeRows, pairTape);
+    ops::ShortConvolution::addConvolution(graph, alone[i], shape, ops::ShortConvOutput::Plain, ops::laneTable({in}),
+                                          states[i], layout, {2, rows, 8}, {}, treeRows, aloneTape);
+  ops::ShortConvolution::addConvolutionPair(graph, pair, shape, states, ops::laneTable({in}), layout, {2, rows, 8},
+                                            treeRows, pairTape);
   run(backend, graph);
   const size_t values16 = size_t{rows} * channels;
   bool same = true, close = true;
@@ -544,8 +546,9 @@ void convPairTest(MetalBackend &backend, ops::ShortConvShape shape, bool oneProj
     CommandGraph viewGraph;
     for (size_t i = 0; i < views.size(); ++i) {
       views[i].output = scratch(backend, size_t{rows} * channels * 2);
-      ops::ShortConvolution::addConvolution(viewGraph, views[i], shape, ops::ShortConvOutput::Plain, in, {}, states[i],
-                                            layout, {2, rows, 8}, {}, treeRows, viewTape);
+      ops::ShortConvolution::addConvolution(viewGraph, views[i], shape, ops::ShortConvOutput::Plain,
+                                            ops::laneTable({in}), states[i], layout, {2, rows, 8}, {}, treeRows,
+                                            viewTape);
     }
     run(backend, viewGraph);
     bool viewSame = true;
@@ -586,8 +589,8 @@ void convPairRefusals(MetalBackend &backend) {
                                                     ops::ShortConvState{second, stride}};
     CommandGraph graph;
     try {
-      ops::ShortConvolution::addConvolutionPair(graph, buffers, shape, states, in, layout, {1, rows, rows}, tree,
-                                                tape);
+      ops::ShortConvolution::addConvolutionPair(graph, buffers, shape, states, ops::laneTable({in}), layout,
+                                                {1, rows, rows}, tree, tape);
     } catch (const std::invalid_argument &) {
       return false;
     }
@@ -604,8 +607,8 @@ void convPairRefusals(MetalBackend &backend) {
                                  .output = pair[0].output};
   const auto verifies = [&](const ops::ShortConvBuffers &buffers) {
     try {
-      static_cast<void>(ops::ShortConvolution::verifyParams(buffers, shape, in, {0, stride}, layout,
-                                                            {1, rows, rows}, tree, tape));
+      static_cast<void>(ops::ShortConvolution::verifyParams(buffers, shape, ops::laneTable({in}), {0, stride},
+                                                            layout, {1, rows, rows}, tree, tape));
     } catch (const std::invalid_argument &) {
       return false;
     }
@@ -695,15 +698,16 @@ void combineConvolutionTest(MetalBackend &backend, bool exact) {
     before.add("moe_combine", {expertBuffer, routeBuffer, weightBuffer, sumBuffer, combined}, params,
                {rows, channels / 256, 1});
     ops::ShortConvolution::addConvolution(before, {combined, taps, {}, 0, residual, outputBefore}, shape,
-                                          ops::ShortConvOutput::RoundedSum, in, {}, state, layout, layoutRows, {},
-                                          treeBuffer, tapeBefore);
+                                          ops::ShortConvOutput::RoundedSum, ops::laneTable({in}), state, layout,
+                                          layoutRows, {}, treeBuffer, tapeBefore);
     run(backend, before);
     // The combine running the convolution.
     const MetalBuffer output = sentinels(size_t{rows} * channels), tape = sentinels(size_t{rows} * state.stride);
     CommandGraph fused;
     ops::MoE::addCombineConvolution(
         fused, {expertBuffer, routeBuffer, weightBuffer, sumBuffer, params},
-        {{{}, taps, {}, 0, residual, output}, shape, in, state, layout, layoutRows, treeBuffer, tape});
+        {{{}, taps, {}, 0, residual, output}, shape, ops::laneTable({in}), state, layout, layoutRows, treeBuffer,
+         tape});
     run(backend, fused);
     const auto got = download<uint16_t>(output, size_t{rows} * channels),
                want = download<uint16_t>(outputBefore, size_t{rows} * channels),
@@ -1086,8 +1090,9 @@ void mixConvPrecisionTest(MetalBackend &backend) {
 // its rows: Inkling-2-Mini's FFN mix (one query over three states) with the
 // rows its gate reads normalized, or through its norm. Two lanes and a row of
 // no lane (a tree of 8 rows, as convTreeTest's, and a chain of 3) on a
-// residual; a lane of 16 rows at a block boundary (no residual); a lane of
-// one row. Uninstrumented (`exact`) the current rows and every output
+// residual; five lanes (those two, then chains of 1, 5 and 2) and two rows of
+// no lane; a lane of 16 rows at a block boundary (no residual); a lane of one
+// row. Uninstrumented (`exact`) the current rows and every output
 // bit for bit, under shader validation, which compiles the kernels apart,
 // within a bf16 step; the tape, copies, bit for bit either way; in one
 // dispatch; a row of no lane's current row and tape not written. And eight
@@ -1102,6 +1107,7 @@ void convolvedMixTest(MetalBackend &backend, bool exact) {
     bool residual;
   };
   std::vector<Case> cases{{"two lanes and a row of no lane", {{0, 8}, {8, 3}}, 12, true},
+                          {"five lanes and two rows of no lane", {{0, 8}, {8, 3}, {11, 1}, {12, 5}, {17, 2}}, 21, true},
                           {"a lane of 16 rows at a block boundary", {{0, 16}}, 16, false},
                           {"a lane of one row", {{0, 1}}, 1, true}};
   Case wide{"eight lanes of 9 rows", {}, 72, true};
@@ -1150,11 +1156,12 @@ void convolvedMixTest(MetalBackend &backend, bool exact) {
               scratch(backend, size_t{rows} * hidden * 4),
               upload(backend, std::vector<uint16_t>(size_t{rows} * hidden, kSentinel))};
         const ops::ShortConvBuffers buffers{input, taps, {}, 0, residual, r.current};
-        const ops::ShortConvVerify convolution{buffers, shape, in, state, layout, layoutRows, treeBuffer, r.tape};
+        const ops::ShortConvVerify convolution{
+            buffers, shape, ops::laneTable({in}), state, layout, layoutRows, treeBuffer, r.tape};
         CommandGraph graph;
         if (!fused)
-          ops::ShortConvolution::addConvolution(graph, buffers, shape, ops::ShortConvOutput::Sum, in, {}, state,
-                                                layout, layoutRows, {}, treeBuffer, r.tape);
+          ops::ShortConvolution::addConvolution(graph, buffers, shape, ops::ShortConvOutput::Sum, convolution.matrices,
+                                                state, layout, layoutRows, {}, treeBuffer, r.tape);
         const ops::BlockResidualStates states{stackRows, planeRows, r.current, true, fused ? &convolution : nullptr};
         if (normed) {
           ops::BlockResidualMix::addMixNorm(graph, states, queries, std::span(&norm, 1), std::span(&r.normalized, 1),

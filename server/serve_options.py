@@ -18,7 +18,12 @@ from pathlib import Path
 from . import images, origins, request_fields, unix_socket
 from .chat_format import REASONING_EFFORTS, named_effort
 from .http_security import validate_api_key
-from .protocol import LEAST_GPU_SHARE_PERCENT, MAX_THINKING_END_TOKENS, SAMPLING_FIELDS
+from .protocol import (
+    LEAST_GPU_SHARE_PERCENT,
+    MAX_THINKING_END_TOKENS,
+    SAMPLING_FIELDS,
+    SUPERVISION,
+)
 
 # The most context --max-context takes: the most any family serves
 # (QwenTargetDimensions::maximumContextTokens(), its native window or YaRN's,
@@ -34,12 +39,15 @@ _CONTEXT_UNITS = {"K": 1024, "M": 1000000}
 DEFAULT_CACHE_HISTORY_SPACING = 8192
 MIN_CACHE_HISTORY_SPACING = 4096
 DEFAULT_MAX_REQUEST_BYTES = 128 * 1024 * 1024
+# The requests admitted at once unless --queue-size says otherwise: twice the
+# requests the engine runs, so that as many wait as run, and at least these.
 DEFAULT_QUEUE_SIZE = 32
 # The requests the engine decodes at once unless --max-concurrent-requests
-# says otherwise (ExecutionLimits::defaultLanes), and the most it can
-# (SPLASH_MAXIMUM_BATCH_WIDTH).
+# says otherwise (SPLASH_DEFAULT_LANES), and the most it can
+# (SPLASH_MAXIMUM_BATCH_WIDTH; dev/tests/server/test_serve_options.py holds
+# both to the engine's).
 DEFAULT_CONCURRENT_REQUESTS = 4
-MAX_CONCURRENT_REQUESTS = 8
+MAX_CONCURRENT_REQUESTS = 64
 # The port both commands serve on unless --port names another, or for the
 # launcher SPLASH_PORT does.
 DEFAULT_PORT = 8000
@@ -347,15 +355,26 @@ def idle_release_text(seconds):
 
 
 def parse_queue_size(value):
+    """'auto' (None), or a positive number of requests."""
+    if value.strip().lower() == "auto":
+        return None
     try:
         size = int(value)
     except ValueError:
         size = 0
     if size <= 0:
         raise argparse.ArgumentTypeError(
-            "must be a positive number of requests such as 32"
+            "must be 'auto' or a positive number of requests such as 32"
         )
     return size
+
+
+def queue_size(args):
+    """The requests admitted at once: --queue-size, or for auto twice
+    --max-concurrent-requests, at least DEFAULT_QUEUE_SIZE."""
+    if args.queue_size is not None:
+        return args.queue_size
+    return max(DEFAULT_QUEUE_SIZE, 2 * args.max_concurrent_requests)
 
 
 def parse_concurrent_requests(value):
@@ -377,6 +396,54 @@ def parse_decode_share(value):
         share = math.nan
     if not math.isfinite(share) or share < 0:
         raise argparse.ArgumentTypeError("must be a nonnegative number such as 0.5")
+    return share
+
+
+# The longest G --decode-gap takes, in milliseconds, as the engine takes it:
+# its loop-stall budget, past which the server takes a silent engine for hung,
+# as a client would a stream held silent as long.
+MAX_DECODE_GAP_MS = SUPERVISION.loop_stall_ms
+
+
+def parse_decode_gap(value):
+    try:
+        milliseconds = int(value)
+    except ValueError:
+        milliseconds = 0
+    if not 1 <= milliseconds <= MAX_DECODE_GAP_MS:
+        raise argparse.ArgumentTypeError(
+            f"must be whole milliseconds from 1 to {MAX_DECODE_GAP_MS}"
+        )
+    return milliseconds
+
+
+def parse_decode_cycle_bound(value):
+    """--decode-cycle-bound in milliseconds, as --decode-gap takes them, or
+    math.inf for off."""
+    if value.strip().lower() == "off":
+        return math.inf
+    try:
+        return parse_decode_gap(value)
+    except argparse.ArgumentTypeError:
+        raise argparse.ArgumentTypeError(
+            f"must be off or whole milliseconds from 1 to {MAX_DECODE_GAP_MS}"
+        ) from None
+
+
+def decode_cycle_bound_text(milliseconds):
+    """--decode-cycle-bound as the server's and the engine's command lines
+    spell it."""
+    return "off" if math.isinf(milliseconds) else str(milliseconds)
+
+
+def parse_share(value):
+    """A share of a time, above 0 and at most 1."""
+    try:
+        share = float(value)
+    except ValueError:
+        share = math.nan
+    if not 0 < share <= 1:
+        raise argparse.ArgumentTypeError("must be a number above 0, at most 1")
     return share
 
 
@@ -669,7 +736,9 @@ SERVE_OPTIONS = (
             "native window a model with YaRN turns it on, which is static and "
             "changes answers at every length, so pass more than the native "
             "window only when a request needs it (default: auto, the native "
-            "window when memory holds it)",
+            "window or the most memory holds; a MoE model's experts come "
+            "before any context past 64K tokens, so a longer TOKENS than auto "
+            "serves reads more of them from the SSD)",
         ),
         engine=EngineArgument(0, text=_auto_text, required=True),
     ),
@@ -738,7 +807,8 @@ SERVE_OPTIONS = (
             metavar="SIZE",
             help="RAM cache of the KV blocks a block-sparse model (Qwen3.8-"
             "Flash-Next, Qwen4-35B-A3B) reads of requests whose KV is on the SSD, e.g. "
-            "1200M; never below its floor (default: auto, its floor)",
+            "1200M; never below its floor (default: auto, the memory the plan "
+            "sets aside to read their history)",
         ),
         engine=EngineArgument("--sparse-kv-memory"),
         needs="sparse_kv",
@@ -778,7 +848,8 @@ SERVE_OPTIONS = (
             choices=("fp32", "bf16"),
             default="fp32",
             help="recurrent state storage of running requests (default: fp32); "
-            "bf16 halves each one's state, and cached states store int8 codes "
+            "bf16 halves it, so that memory runs more requests at once, and "
+            "rounds it each time it is stored; cached states store int8 codes "
             "in either format unless --cached-states exact",
         ),
         engine=EngineArgument("--state-format"),
@@ -809,9 +880,9 @@ SERVE_OPTIONS = (
             default=None,
             metavar="DURATION",
             help="time without a request before the engine unwires its memory and "
-            "frees the weights: seconds, or with an s, m or h suffix, e.g. 30m "
-            "(default: 10m); off keeps both, though POST /v1/memory/release "
-            "still frees the weights",
+            "frees the weights, its steps' scratch and the cache's memory: "
+            "seconds, or with an s, m or h suffix, e.g. 30m (default: 10m); off "
+            "keeps them, though POST /v1/memory/release still frees them",
         ),
         text=idle_release_text,
         engine=EngineArgument("--idle-release", text=idle_release_text),
@@ -1068,10 +1139,11 @@ SERVE_OPTIONS = (
         "requests",
         dict(
             type=parse_queue_size,
-            default=DEFAULT_QUEUE_SIZE,
+            default=None,
             metavar="REQUESTS",
-            help="requests admitted at once, running or waiting; more get 503 "
-            f"(default: {DEFAULT_QUEUE_SIZE})",
+            help="requests admitted at once, running or waiting, at least "
+            "--max-concurrent-requests; more get 503 (default: auto, twice "
+            f"--max-concurrent-requests and at least {DEFAULT_QUEUE_SIZE})",
         ),
     ),
     ServeOption(
@@ -1083,10 +1155,11 @@ SERVE_OPTIONS = (
             metavar="REQUESTS",
             help="requests the engine runs at once, 1 to "
             f"{MAX_CONCURRENT_REQUESTS}; more let more clients be answered "
-            "together, each a little slower, and take memory for their "
-            "states and arenas: where that streams more of the weights or "
-            "leaves less context than four would, the start logs both, and "
-            "/status reports four's context (default: "
+            "together, each slower, and take memory for their states and "
+            "arenas: where that streams more of the weights or leaves less "
+            "context than four would, the start logs both, and /status "
+            "reports four's context; for 32 or more, --state-format bf16 "
+            "lets memory run more of them (default: "
             f"{DEFAULT_CONCURRENT_REQUESTS})",
         ),
         engine=EngineArgument("--max-concurrent-requests"),
@@ -1099,9 +1172,71 @@ SERVE_OPTIONS = (
             default=None,
             metavar="SHARE",
             help="decode time owed per unit of prefill time while other requests "
-            "decode (default: 0.5; 0 alternates one command each)",
+            "decode: higher keeps their output faster beside a long prompt and "
+            "slows that prompt (default: 0.5; 0 alternates one command each)",
         ),
         engine=EngineArgument("--decode-share"),
+    ),
+    ServeOption(
+        "--decode-gap",
+        "requests",
+        dict(
+            type=parse_decode_gap,
+            default=500,
+            metavar="MS",
+            help="the longest a prompt's prefill runs at once while other "
+            f"requests decode, in milliseconds from 1 to {MAX_DECODE_GAP_MS}: "
+            "their wait between tokens stays within about it and one decode "
+            "cycle; lower keeps their output smoother and slows that prompt "
+            "(default: 500)",
+        ),
+        engine=EngineArgument("--decode-gap"),
+    ),
+    ServeOption(
+        "--decode-cycle-bound",
+        "requests",
+        dict(
+            type=parse_decode_cycle_bound,
+            default=None,
+            metavar="MS",
+            help="the longest a decode cycle may take, as its measured cost "
+            "predicts it, while another request's prompt waits to prefill, in "
+            f"milliseconds from 1 to {MAX_DECODE_GAP_MS}, or off: such a cycle "
+            "verifies fewer draft rows to stay within it; lower keeps the wait "
+            "between tokens and the prompt's share of the time and takes fewer "
+            "tokens a cycle (default: the --decode-gap value)",
+        ),
+        text=decode_cycle_bound_text,
+        engine=EngineArgument("--decode-cycle-bound", text=decode_cycle_bound_text),
+    ),
+    ServeOption(
+        "--prefill-fixed-share",
+        "requests",
+        dict(
+            type=parse_share,
+            default=0.125,
+            metavar="SHARE",
+            help="the most of a prompt's prefill unit's time beside other "
+            "requests' decode that its commands' fixed part may take, above 0 "
+            "and at most 1: where that part would take more of --decode-gap, "
+            "units grow to keep it to this share; lower prefills such prompts "
+            "faster and lets their units hold other requests' output longer "
+            "(default: 0.125)",
+        ),
+        engine=EngineArgument("--prefill-fixed-share"),
+    ),
+    ServeOption(
+        "--long-prompt-share",
+        "requests",
+        dict(
+            type=parse_share,
+            default=0.35,
+            metavar="SHARE",
+            help="the share of prefill time, above 0 and at most 1, that long "
+            "prompts kept waiting by shorter ones lead ahead of them; higher "
+            "answers long prompts sooner and short ones later (default: 0.35)",
+        ),
+        engine=EngineArgument("--long-prompt-share"),
     ),
     ServeOption(
         "--gpu-share",
@@ -1256,6 +1391,11 @@ def check_serve_arguments(parser, args):
     if args.recalibrate_ane and args.disable_ane:
         parser.error(
             "--recalibrate-ane needs the Neural Engine --disable-ane turns off"
+        )
+    if args.queue_size is not None and args.queue_size < args.max_concurrent_requests:
+        parser.error(
+            f"--queue-size {args.queue_size} admits fewer requests than "
+            f"--max-concurrent-requests {args.max_concurrent_requests} runs"
         )
     if args.reasoning_effort is not None and args.default_reasoning_effort is not None:
         parser.error(

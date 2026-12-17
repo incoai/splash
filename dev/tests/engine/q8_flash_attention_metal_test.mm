@@ -4,6 +4,7 @@
 #include "HostKvExtents.hpp"
 #include "TestChecks.hpp"
 #include "TestFamilies.hpp"
+#include "ops/AttentionPlanning.hpp"
 #include "ops/PagedAttention.hpp"
 #include "Q8PageFormatReference.hpp"
 #include "ops/KernelCalibration.hpp"
@@ -75,7 +76,8 @@ private:
     return splash::ops::PagedAttention::plan(
         lane, queryHeads(), layout(), splash::test::attentionRow(int8Queries ? 1U : splash::ops::kNever),
         splash::ops::Int8Activations::On,
-        splash::ops::PagedAttention::workspace(kAttentionMaximumSplits, queryHeads(), layout()));
+        splash::ops::PagedAttention::workspace(kAttentionMaximumSplits, queryHeads(), layout()),
+        splash::ops::StepKind::Decode);
   }
 };
 const std::vector<Shape> kShapes = [] {
@@ -98,7 +100,8 @@ uint32_t laneSplits(uint32_t history) {
   const splash::kv::Layout layout{.attentionLayers = 1, .kvHeads = 4, .headDimension = kHeadDimension};
   return splash::ops::PagedAttention::plan(lane, 24, layout, splash::ops::kApple10Attention,
                                            splash::ops::Int8Activations::On,
-                                           splash::ops::PagedAttention::workspace(kAttentionMaximumSplits, 24, layout))
+                                           splash::ops::PagedAttention::workspace(kAttentionMaximumSplits, 24, layout),
+                                           splash::ops::StepKind::Decode)
       .sequences()[0]
       .splits;
 }
@@ -646,7 +649,7 @@ Dispatch dispatch(id<MTLDevice> device, id<MTLCommandQueue> queue,
   }
   SplashAttentionParams params{.sequences = width, .first_sequence = 0, .rows = uint32_t(rows),
                                .tiles = width * laneTiles, .trees = trees ? 1U : 0U, .last_rows = 0,
-                               .kv = data.pool->layer(kLayer), .sequence = {}};
+                               .kv = data.pool->layer(kLayer), .sequence = {}, .tile_sequence = {}};
   // Each lane's rows of the command, after the lanes before it.
   id<MTLBuffer> layout = makeBuffer(device, width * sizeof(SplashLaneRows));
   for (uint32_t lane = 0; lane < width; ++lane) {
@@ -655,40 +658,47 @@ Dispatch dispatch(id<MTLDevice> device, id<MTLCommandQueue> queue,
     sequence = data.params;
     sequence.stage_row = lane * shape.kvHeads * kStride;
     sequence.first_tile = lane * laneTiles;
+    std::fill_n(params.tile_sequence + sequence.first_tile, laneTiles, static_cast<uint8_t>(lane));
     sequence.first_slot = lane * laneTiles * shape.kvHeads * splits;
     sequence.block_stride = blocks.stride;
     sequence.block_list = blocks.stride ? kQsaJunkLists + lane * SPLASH_SPARSE_PARTS : 0;
   }
+  // A dense dispatch's splits bind after its parameters.
+  const SplashAttentionSplits listed =
+      shape.sparse() ? SplashAttentionSplits{} : splash::ops::listSplits(params, shape.kvHeads, shape.parts());
   id<MTLCommandBuffer> command = [queue commandBuffer];
   id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
   [encoder setComputePipelineState:split];
   [encoder setBuffer:queries offset:0 atIndex:0];
   [encoder setBuffer:partials offset:0 atIndex:1];
   [encoder setBuffer:statistics offset:0 atIndex:2];
-  constexpr NSUInteger kTables = SPLASH_MAXIMUM_BATCH_WIDTH;
-  for (NSUInteger index = 3; index < 3 + kTables; ++index)
-    [encoder setBuffer:data.pageTableBuffer offset:0 atIndex:index];
   // A split binds the tree rows, or without them another buffer of the
   // dispatch, then the layout, and a sparse split the lists, their counts and
   // the row masks, or without lists another buffer of the dispatch, of which
   // it reads nothing.
-  [encoder setBuffer:tree offset:0 atIndex:3 + kTables];
-  [encoder setBuffer:layout offset:0 atIndex:4 + kTables];
-  NSUInteger paramsIndex = 5 + kTables;
+  [encoder setBuffer:tree offset:0 atIndex:3];
+  [encoder setBuffer:layout offset:0 atIndex:4];
+  NSUInteger paramsIndex = 5;
   if (shape.sparse()) {
     [encoder setBuffer:blocks.lists offset:0 atIndex:paramsIndex++];
     [encoder setBuffer:blocks.counts offset:0 atIndex:paramsIndex++];
     [encoder setBuffer:rowMasks offset:0 atIndex:paramsIndex++];
   }
   [encoder setBytes:&params length:sizeof(params) atIndex:paramsIndex];
-  // The kernel reaches the extents only through the page entries.
+  if (!shape.sparse()) [encoder setBytes:&listed length:sizeof(listed) atIndex:++paramsIndex];
+  // Every lane reads the case's page table, through the command's page
+  // tables after the parameters (a lane table), and the kernel reaches the
+  // extents only through its entries.
+  const std::vector<uint64_t> tables(width, data.pageTableBuffer.gpuAddress);
+  [encoder setBytes:tables.data() length:tables.size() * sizeof(uint64_t) atIndex:paramsIndex + 1];
+  [encoder useResource:data.pageTableBuffer usage:MTLResourceUsageRead];
   for (id<MTLBuffer> extent : data.extents)
     [encoder useResource:extent usage:MTLResourceUsageRead];
   // The sparse split's grid is one-dimensional, each split's parts of each KV
-  // head (AttentionPlan::splitGroups).
+  // head, and the dense one's the splits it lists (AttentionPlan::splitGroups).
   [encoder dispatchThreadgroups:shape.sparse() ? MTLSizeMake(shape.kvHeads * SPLASH_SPARSE_PARTS * splits,
                                                              width * laneTiles, 1)
-                                               : MTLSizeMake(shape.kvHeads * shape.parts(), width * laneTiles, splits)
+                                               : MTLSizeMake(shape.kvHeads, width * laneTiles * shape.parts() * splits, 1)
           threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
   // The plain reduce writes no table: the output rows take the table's and
   // its sums' bindings.
@@ -703,6 +713,7 @@ Dispatch dispatch(id<MTLDevice> device, id<MTLCommandQueue> queue,
   if (shape.sparse())
     [encoder setBuffer:blocks.counts offset:0 atIndex:paramsIndex++];
   [encoder setBytes:&params length:sizeof(params) atIndex:paramsIndex];
+  if (!shape.sparse()) [encoder setBytes:&listed length:sizeof(listed) atIndex:paramsIndex + 1];
   [encoder dispatchThreadgroups:MTLSizeMake(shape.kvHeads, shape.fusedRows(), width * laneTiles)
           threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
   [encoder endEncoding];
@@ -1122,6 +1133,10 @@ void checkReduce(id<MTLDevice> device, id<MTLCommandQueue> queue,
     if (shape.sparse())
       [encoder setBuffer:partials offset:0 atIndex:paramsIndex++];
     [encoder setBytes:&params length:sizeof(params) atIndex:paramsIndex];
+    // A dense reduce reads its sequence's splits in the dispatch's list.
+    const SplashAttentionSplits listed =
+        shape.sparse() ? SplashAttentionSplits{} : splash::ops::listSplits(params, shape.kvHeads, shape.parts());
+    if (!shape.sparse()) [encoder setBytes:&listed length:sizeof(listed) atIndex:paramsIndex + 1];
     [encoder dispatchThreadgroups:MTLSizeMake(shape.kvHeads, m, 1)
            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     [encoder endEncoding];
@@ -1171,7 +1186,7 @@ void checkReduce(id<MTLDevice> device, id<MTLCommandQueue> queue,
   const uint32_t committed = splits * splitTokens - activeRows;
   const uint32_t pages = splits * splitTokens / 32;
   SplashAttentionParams params{.sequences = 1, .first_sequence = 0, .rows = activeRows, .tiles = 1, .trees = 0,
-                               .last_rows = 0, .kv = {1, 0}, .sequence = {}};
+                               .last_rows = 0, .kv = {1, 0}, .sequence = {}, .tile_sequence = {}};
   params.sequence[0] = {.committed_tokens = committed,
                         .row_bound = activeRows,
                         .layout_row = 0,
@@ -1245,14 +1260,15 @@ void run(const char *libraryPath) {
     runCase(device, queue, pipelines, shape, 127, 8, 4, true, 32, false, true);
     runCase(device, queue, pipelines, shape, 4'093, 7, 2, false, 65, false, true);
     // Tree rows of lanes of 16, 5, 9 and 12 rows packed by their first rows,
-    // over no history, one past a page, and a long one over 65 splits of two
-    // pages each, at which a 16-row lane's second tile reads a page more
-    // than its first (129 and 128), so that the split and the reduce of each
+    // over no history, one past a page, and a long one at which a 16-row
+    // lane's second tile reads a page more than its first (129 and 128), over
+    // 65 splits of two pages each, or of the dense split, whose dispatch lists
+    // 256, 32 of five and of four, so that the split and the reduce of each
     // tile partition its own pages (Flint's geometry alone had 16-row trees
     // over long histories, attention_variants_metal_test).
     raggedTrees(device, queue, pipelines, shape, 0, 32, true);
     raggedTrees(device, queue, pipelines, shape, 127, 32, true);
-    raggedTrees(device, queue, pipelines, shape, 4'083, 65, false);
+    raggedTrees(device, queue, pipelines, shape, 4'083, shape.sparse() ? 65 : 32, false);
     // A block whose first eight rows end a page: its lanes' second tiles
     // read that page whole below their first rows, off their paths' rows
     // too.

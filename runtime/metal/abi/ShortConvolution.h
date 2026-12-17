@@ -18,8 +18,9 @@
 // first, oldest first, in bf16 as the projection writes them: rows of a
 // lane's state matrix of `state_stride` columns, of which a convolution owns
 // `channels` from `state_column` (ops::ShortConvState), so that every
-// convolution of a target binds the same per-lane buffers and one commit
-// writes all of them.
+// convolution of a target reaches the same per-lane buffers, through its
+// dispatch's lane table (kernels/common/lane_table.h), and one commit writes
+// all of them.
 #ifdef __METAL_VERSION__
 #include <metal_stdlib>
 #else
@@ -48,16 +49,17 @@
 // The convolution of a command's `sequences` sequences of its `rows` rows
 // (sequence s's rows its entry of the command's layout, SplashLaneRows,
 // metal/abi/VerifyTree.h), as ngram_embedding_conv runs its own: with
-// write_state the state after each sequence's rows goes to its state_out, and
-// capture q (q < captures) the state after the first capture_rows[q] rows of
-// sequence capture_sequences[q] to its own buffer; captures_only writes those
-// alone. With `tree` the sequences are verify blocks of at most 32 rows whose
-// rows' taps follow their paths, and each row's input goes to the tape (rows
-// of state_stride columns, the convolution's from state_column), which the
-// commit reads. heads: 0 for static taps, else the dynamic taps' heads, whose
-// rows are dynamic_stride values apart (a projection's rows, whole tiles).
-// residual: whether a sum output adds a residual (none adds zero). The input
-// rows are input_stride values apart, the convolution's channels from column
+// write_state the state after each sequence's rows goes to its state after,
+// its lane table's second set, and capture q (q < captures) the state after
+// the first capture_rows[q] rows of sequence capture_sequences[q] to its own
+// buffer; captures_only writes those alone. With `tree` the sequences are
+// verify blocks of at most 32 rows whose rows' taps follow their paths, and
+// each row's input goes to the tape (rows of state_stride columns, the
+// convolution's from state_column), which the commit reads. heads: 0 for
+// static taps, else the dynamic taps' heads, whose rows are dynamic_stride
+// values apart (a projection's rows, whole tiles). residual: whether
+// a sum output adds a residual (none adds zero). The input rows are
+// input_stride values apart, the convolution's channels from column
 // input_column of each (a view of a wider projection's rows). A pair
 // (short_convolution_pair: a verify step's two convolutions of one shape in
 // one dispatch, plain) runs a second convolution of its own buffers, its

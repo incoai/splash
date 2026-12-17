@@ -18,7 +18,7 @@ void requireShape(HyperShape shape) {
     throw std::invalid_argument("invalid hyper-connection shape");
 }
 
-uint32_t groups(uint32_t width) { return (width + kThreads - 1) / kThreads; }
+uint64_t groups(uint64_t width) { return (width + kThreads - 1) / kThreads; }
 
 HyperConnectionParams hyperParams(HyperShape shape, uint32_t rows, bool inject = false) {
   return {rows, shape.hidden, shape.streams, shape.rank, inject ? 1u : 0u};
@@ -106,8 +106,8 @@ PreparedInput HyperConnection::addLow(metal::CommandGraph &graph, metal::MetalBu
   requireShape(shape);
   requireBytes(low, bfloat16Bytes(rows, shape.rank), "hyper-connection low");
   if (layout == LinearInput::Plain) {
-    graph.add("hyper_connection_low", {std::move(low)}, hyperParams(shape, rows), {groups(rows * shape.rank), 1, 1},
-              {kThreads, 1, 1});
+    graph.add("hyper_connection_low", {std::move(low)}, hyperParams(shape, rows),
+              {groups(uint64_t{rows} * shape.rank), 1, 1}, {kThreads, 1, 1});
     return {};
   }
   requireTableScratch(scratch, layout, shape.rank, rows);

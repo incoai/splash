@@ -267,8 +267,11 @@ inline void splash_sparse_softmax_lane(
 // One initial barrier publishes the first step's metadata. Each step then
 // publishes keys and scales before QK, scores before the values replace the
 // keys, and values, probabilities and row statistics before PV. With another
-// step to run, its metadata loads alongside PV; a fourth barrier publishes
-// that metadata and protects PV's stage until the next gather.
+// step to run, its metadata loads alongside PV, after the rescale of the
+// running output: the tile's registers peak in the rescale, and loads issued
+// before it held theirs through it, which made the 96-row tiles spill more
+// to the stack and run slower. A fourth barrier publishes that metadata and
+// protects PV's stage until the next gather.
 template <uint KVHeads, uint QueryHeadsPerKVHead, uint RowsPerTile, uint HeadDim,
           typename CacheElement, bool Located = false>
 inline void splash_sparse_attention_tile(
@@ -399,9 +402,6 @@ inline void splash_sparse_attention_tile(
           scratch.previous_scale, &scratch.rescale, scratch.key_scales,
           scratch.value_scales, scratch.entries, first_position, active_rows, tree, attended, lane);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const bool has_next = step + Blocks < end;
-    if (has_next)
-      load_step_meta(step + Blocks);
     if (atomic_load_explicit(&scratch.rescale, memory_order_relaxed)) {
 #pragma unroll
       for (ushort index = 0; index < running.get_capacity(); ++index) {
@@ -411,6 +411,9 @@ inline void splash_sparse_attention_tile(
         running[index] *= scratch.previous_scale[coordinates[1]];
       }
     }
+    const bool has_next = step + Blocks < end;
+    if (has_next)
+      load_step_meta(step + Blocks);
     pv.run(p0, stage0, running);
     if (has_next)
       threadgroup_barrier(mem_flags::mem_threadgroup);

@@ -88,19 +88,22 @@ template <class Layout, class Layer> struct QwenTargetWeights final : QwenTarget
 };
 
 // The rows every tensor a decode step's plans store rows in holds, for steps
-// of up to `lanes` lanes: the most the decode tiles store a step of the most
-// rows in (ops::stagedStorageRows, ops::matrixStorageRows), its rows on the
-// staged tile and its row groups, past 32 rows the int8 tiles' groups of 32
-// (96 rows at five lanes, 128 at seven), and the matrix tile's 16-row
-// fragments: the decode arena's row and target step tensors, and a target's
-// own step scratch (Qwen4Steps).
-[[nodiscard]] constexpr uint32_t decodeStorageRows(uint32_t lanes) noexcept {
-  static_assert(ExecutionLimits::stepRows(SPLASH_MAXIMUM_BATCH_WIDTH) <= ops::kMaximumStagedRows,
-                "the decode tiles hold a decode step of the most lanes");
-  const uint32_t rows = ExecutionLimits::stepRows(lanes);
+// of up to `rows` rows (ExecutionLimits::stepRows): the most the decode tiles
+// store such a step in (ops::stagedStorageRows, ops::matrixStorageRows), its
+// rows on the staged tile and its row groups, past 32 rows the int8 tiles'
+// groups of 32 (96 rows at five lanes, 128 at seven), and the matrix tile's
+// 16-row fragments; past the staged tile's rows the prefill tiles' whole tiles
+// (ops::prefillStorageRows), which hold the int8 tiles' groups of 32 and the
+// matrix tile's fragments there too: the decode arena's row and target step
+// tensors, and a target's own step scratch (Qwen4Steps).
+[[nodiscard]] constexpr uint32_t stepStorageRows(uint32_t rows) noexcept {
+  if (rows > ops::kMaximumStagedRows) return ops::prefillStorageRows(rows);
   return std::max({ops::stagedStorageRows(rows, false), ops::stagedStorageRows(rows, false, true),
                    ops::matrixStorageRows(rows)});
 }
+static_assert(stepStorageRows(ExecutionLimits::stepRows(ExecutionLimits::maximumBatchWidth)) <=
+                  ExecutionLimits::prefillTokenBudget,
+              "a decode step of the most lanes stores no more rows than a prompt chunk");
 
 // Runtime-visible tensor geometry shared by the supported Qwen hybrid
 // targets: the target's dimensions, the layers the draft reads and what its
@@ -329,6 +332,10 @@ struct QwenTargetPrefillBuffers final {
   metal::MetalBuffer fullQueries;
   metal::MetalBuffer attentionPartials;
   metal::MetalBuffer attentionStatistics;
+  // Where a decode step's device lists the splits of the whole history's layers
+  // and of the sliding window's (TargetTensor::AttentionSplits).
+  metal::MetalBuffer attentionSplits;
+  metal::MetalBuffer windowedAttentionSplits;
   metal::MetalBuffer attentionHidden;
   metal::MetalBuffer attentionOutput;
   metal::MetalBuffer ropeCos;
@@ -349,19 +356,19 @@ struct QwenTargetPrefillBuffers final {
 // What a decode step's layers read and write beside a prompt chunk's
 // buffers, a decode cycle's target forward being the prompt forward over the
 // step's rows (QwenTargetPrefillChunk::decode): the step's lanes and rows
-// (ops::StepRows); the lanes' GDN states before and after the step and their
-// decode tapes (ops::GdnTapeLane); the step's rows' places in their lanes'
-// trees (ops::TreeRow), which the GDN and attention layers read; and the
-// rows the draft reads (the captured layers'
-// rows), the final norm's rows and the logits of every row of the step. A
-// lane's auxiliary state before the step and its pages' block index are its
+// (ops::StepRows); the lanes' GDN cells before and after the step, their
+// states and tapes, one table every GDN layer reads
+// (ops::GdnDecodeBuffers::states), and their paths pending on the tapes
+// (ops::GdnDecodeBuffers::pendingPaths), a lane each; the step's rows'
+// places in their lanes' trees (ops::TreeRow), which the GDN and attention
+// layers read; and the rows the draft reads (the captured layers' rows), the
+// final norm's rows and the logits of every row of the step. A lane's
+// auxiliary state before the step and its pages' block index are its
 // sequence's (QwenTargetPrefillSequence::auxiliaryIn, indexTable).
 struct QwenTargetDecodeBuffers final {
   ops::StepRows step{};
-  std::array<metal::MetalBuffer, ExecutionLimits::maximumBatchWidth> currentGdnStates;
-  std::array<metal::MetalBuffer, ExecutionLimits::maximumBatchWidth> nextGdnStates;
-  metal::MetalBuffer gdnTape;
-  std::array<ops::GdnTapeLane, ExecutionLimits::maximumBatchWidth> gdnTapeLanes{};
+  ops::LaneTable gdnStates;
+  std::span<const uint32_t> gdnPendingPaths;
   metal::MetalBuffer tree;
   metal::MetalBuffer capturedTargetHidden;
   metal::MetalBuffer finalHidden;
@@ -402,7 +409,8 @@ struct QwenVerifyInput final {
 
 // The auxiliary state after the rows each lane of a verify retained, which
 // its commit writes from the state before the step (addStateCommit). The GDN
-// state folds the rows into the lane's next step instead (ops::GdnTapeLane).
+// state folds the rows into the lane's next step instead
+// (ops::GDN::addDecode).
 // For a layout with a block index, each lane's index table and a layer's
 // bytes of the index plane (kv::PageStorage::indexLayerBytes).
 struct QwenTargetCommitBuffers final {
@@ -411,9 +419,9 @@ struct QwenTargetCommitBuffers final {
   // device holds them (SplashLaneRows).
   metal::MetalBuffer retainedRows;
   metal::MetalBuffer laneRows;
-  std::array<metal::MetalBuffer, ExecutionLimits::maximumBatchWidth> auxiliaryIn;
-  std::array<metal::MetalBuffer, ExecutionLimits::maximumBatchWidth> auxiliaryOut;
-  std::array<metal::MetalBuffer, ExecutionLimits::maximumBatchWidth> indexTables;
+  std::vector<metal::MetalBuffer> auxiliaryIn;
+  std::vector<metal::MetalBuffer> auxiliaryOut;
+  std::vector<metal::MetalBuffer> indexTables;
   uint32_t indexLayerBytes = 0;
 };
 
@@ -421,18 +429,17 @@ struct QwenTargetCommitBuffers final {
 // folded into a cached state's cell (addStateFold): the lane's retained rows
 // (the path, a row mask of its block, as acceptance wrote it) and its rows of
 // the step as the device holds them (SplashLaneRows); for the GDN state, the
-// cell the verify wrote, which holds the state before its rows, the lanes'
-// decode tapes and the offset of the verify's slot in them; for a family's
-// auxiliary state, the lane's before the step, which its commit reads
+// state of the cell the verify wrote, which holds the state before its rows,
+// and that cell's tape, where its rows are; for a family's auxiliary state,
+// the lane's before the step, which its commit reads
 // (QwenTargetCommitBuffers::auxiliaryIn), and the lane's position before
-// the step, its anchor's; and the cached cell, which takes
-// the GDN state's codes, and its auxiliary state.
+// the step, its anchor's; and the cached cell, which takes the GDN state's
+// codes, and its auxiliary state.
 struct QwenTargetFoldBuffers final {
   metal::MetalBuffer retainedRows;
   metal::MetalBuffer laneRows;
   metal::MetalBuffer state;
   metal::MetalBuffer gdnTape;
-  uint64_t stepSlot = 0;
   metal::MetalBuffer auxiliaryIn;
   uint32_t position = 0;
   metal::MetalBuffer fold;
@@ -626,7 +633,7 @@ public:
   // arguments these are): the shared attention's, or a family's that stores
   // its K/V through its own operator.
   virtual void addKvPathCommit(metal::CommandGraph &graph, kv::Layout layout, uint32_t regions, uint32_t extentPages,
-                               std::span<const metal::MetalBuffer> pageTables, std::span<const uint32_t> committed,
+                               const ops::LaneTable &pageTables, std::span<const uint32_t> committed,
                                uint32_t laneRows, const metal::MetalBuffer &paths) const;
   // The table rows a lane's rows of the last step read (`rows`, its rows of
   // the step), each row's in order, for tests
@@ -650,16 +657,26 @@ protected:
     uint32_t rows;
     std::span<const SplashKvLayer> kvLayers;
     SpilledKvReads &spilled;
-    // Each sequence's chunk, and its page table of each page of a block, in
-    // sequence order, as the attention layers take them: those of the page
-    // that holds a layer (layerTables).
+    // Each sequence's chunk, in sequence order, and a lane table of their
+    // page tables for each page of a block, as the attention layers take
+    // them: a layer reads the table of the page that holds it
+    // (kv::Layout::blockPage).
     std::array<kv::ChunkedPrefillParams, ExecutionLimits::maximumBatchWidth> chunks{};
-    std::vector<std::array<metal::MetalBuffer, ExecutionLimits::maximumBatchWidth>> pageTables{};
+    std::vector<ops::LaneTable> pageTables{};
+    // With auxiliary state, a lane table of each sequence's before its rows
+    // and, in a prompt chunk, after them (QwenTargetPrefillSequence::
+    // auxiliaryIn, auxiliaryOut), which every layer of the step reaches.
+    ops::LaneTable auxiliary{};
     // The sequences' attention plan, which every attention layer runs, and
     // with a sliding window (kv::Layout::windowTokens) their windowed plan,
     // which the sliding layers run instead (planAttention).
     std::optional<ops::AttentionPlan> attention{};
     std::optional<ops::AttentionPlan> windowedAttention{};
+    // The step's rows as a layer's attention reads them, whole or windowed.
+    [[nodiscard]] ops::AttentionRows attentionRows(bool windowed) const {
+      return {buffers.laneRows, rows, decode ? decode->tree : metal::MetalBuffer{},
+              windowed ? buffers.windowedAttentionSplits : buffers.attentionSplits};
+    }
     std::optional<ops::MoePlan> moe{};
     // The layer's MoE buffers, which its routing (addPrefillLayer), the
     // layer's load and its routed work (addPrefillExperts) share.
@@ -774,8 +791,19 @@ protected:
   // layer of a target that attends through it runs, and with a sliding window
   // (kv::Layout::windowTokens) the windowed plan its sliding layers run
   // (PrefillStep::attention, windowedAttention): each such target plans each
-  // of its steps after prefillSteps.
+  // of its steps after prefillSteps. The device lists the splits of a decode
+  // step's several dense lanes here, before the step's layers.
   void planAttention(PrefillStep &step) const;
+  // The histories a prompt chunk's sequences attend in attention layer
+  // `layer`, as the step's reads of spilled K/V give them
+  // (SpilledKvReads::prefill): each sequence's placement of the layer, with
+  // its block lists of `blocks` where given, into `histories`, and the lane
+  // table of their page tables: the step's own (PrefillStep::pageTables),
+  // or where the step reads spilled K/V (SpilledKvReads::active) one of the
+  // table each sequence's reads give it.
+  [[nodiscard]] ops::LaneTable addPrefillHistories(PrefillStep &step, uint32_t layer,
+                                                   std::span<ops::AttentionHistory> histories,
+                                                   std::span<const ops::AttentionBlocks> blocks = {}) const;
   // Throws unless a family's `layers` match the geometry's layers and its
   // attention layers.
   template <class Layer> void requireLayers(std::span<const Layer> layers) const {
@@ -817,15 +845,12 @@ protected:
   // The vocabulary head of `rows` rows of `input` into fp32 logits on
   // `linear`, its command's plans as every other projection's (a decode
   // step's linear(step), a batch of first tokens' operators_.linear()), and
-  // the layout its producer writes (`prepared` describes it), then the
-  // head's finish where it has one (QwenTargetDimensions::logitFinish). A step of more
-  // rows than one decode tile holds (more than four lanes) runs it in passes
-  // of at most ops::kMaximumDecodeTileRows rows, each reading the weights
-  // again: on a 12-core M6 the 27B's Q6_K head took 19.1 ms at 128 rows in
-  // two passes against 27.0 on the staged tile's two row groups, which took
-  // 13.9 against 17.5 at 96 rows (level or faster on a 20-core M5 Pro and an
-  // M4).
-  [[nodiscard]] ops::LinearInput headInput(const ops::Linear &linear, uint32_t rows) const;
+  // the layout its producer writes (ops::Linear::headInput; `prepared`
+  // describes it), then the head's finish where it has one
+  // (QwenTargetDimensions::logitFinish): one plan, or off the matrix tile at
+  // 65 to 128 rows passes (ops::Linear::addHead), whose views a step's row
+  // tensors hold (stepStorageRows): the first 64 rows and the tile of the
+  // rest, at most 96 rows at five and six lanes and 128 at seven and eight.
   void addHead(metal::CommandGraph &graph, const ops::Linear &linear, metal::MetalBuffer input,
                metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch,
                ops::PreparedInput prepared) const;
@@ -905,8 +930,8 @@ template <class Layout>
   return {};
 }
 // The attention workspace a target of its layout's steps take: a prompt
-// chunk's sequence's (StepKind::Prefill) or a decode lane's (StepKind::Decode)
-// partials and statistics, those of the shared attention
+// chunk's sequence's (StepKind::Prefill) or a decode step's of its lanes
+// (StepKind::Decode) partials and statistics, those of the shared attention
 // (ops::PagedAttention), which a family whose attention is its own sizes by
 // its own operator instead.
 template <class Layout>
@@ -914,7 +939,7 @@ template <class Layout>
                                                                    const QwenTargetGeometry &geometry,
                                                                    ops::StepKind step) {
   return step == ops::StepKind::Decode
-             ? operators.laneAttentionWorkspace(geometry.attentionQueryHeads, geometry.kvLayout)
+             ? operators.stepAttentionWorkspace(geometry.attentionQueryHeads, geometry.kvLayout, geometry.lanes)
              : operators.sequenceAttentionWorkspace(geometry.attentionQueryHeads, geometry.kvLayout);
 }
 

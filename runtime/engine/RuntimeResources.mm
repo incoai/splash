@@ -431,14 +431,43 @@ void reportVerifyRows(model::VerifyRows rows, bool streamed) {
             " (--verify-rows auto): greedy and seeded outputs can differ from run to run.");
 }
 
-// Where the budget runs fewer requests at once than the lanes: how many,
-// why, and what would hold one more, in the knob that moves the state and KV
-// budget: --max-memory where it was set and the Mac allows more, a smaller
+// Where the budget runs fewer requests at once than the lanes: how many at
+// typical contexts up to the one served, each by its own tokens as admission
+// places it, and beside one of the whole context served, with what would
+// hold one more there in the knob that moves the state and KV budget:
+// --max-memory where it was set and the Mac allows more, a smaller
 // --expert-memory where the routed experts stream (their store takes the
-// rest of the memory), or a smaller --max-context.
-void reportConcurrentRequests(const EngineMemoryBreakdown &budget, uint32_t served, const model::ExpertStore *store) {
-  const uint32_t requests = budget.concurrentRequests;
-  if (requests >= budget.maximumBatchWidth)
+// rest of the memory), or a smaller --max-context; and the knobs that leave
+// states and KV more of the memory at every context: a lane's recurrent state
+// in bf16 where it is fp32 (`states`, the start's), and no vision tower.
+void reportConcurrentRequests(const EngineMemoryBreakdown &budget, uint32_t served, const model::ExpertStore *store,
+                              const model::CompositeStateLayout &states) {
+  const uint32_t lanes = budget.maximumBatchWidth, requests = budget.concurrentRequests;
+  std::string typical, lighter;
+  bool typicalFewer = false;
+  for (size_t i = 0; i < kTypicalContextTokens.size(); ++i)
+    if (const uint32_t fit = budget.typicalRequests[i]) {
+      typical += (typical.empty() ? "" : ", ") + std::to_string(fit) + " at " +
+                 std::to_string(kTypicalContextTokens[i] / 1024) + "K";
+      typicalFewer |= fit < lanes;
+    }
+  if (requests >= lanes && !typicalFewer)
+    return;
+  if (!typical.empty())
+    logLine("Memory runs requests at once by their context: ", typical, " tokens, of the ", lanes,
+            " lanes (--max-concurrent-requests)", typicalFewer ? "; further requests wait for a lane's memory." : ".");
+  if (states.target.layers && states.target.format == ops::GdnStateFormat::Float32) {
+    model::CompositeStateLayout bf16 = states;
+    bf16.target.format = ops::GdnStateFormat::BFloat16;
+    lighter = "--state-format bf16 (a lane's state " + std::to_string(mebibytes(bf16.laneBytes())) + " MiB, not " +
+              std::to_string(mebibytes(states.laneBytes())) + ")";
+  }
+  if (budget.visionWeightsBytes)
+    lighter += (lighter.empty() ? "" : ", or ") + std::string("--language-only (the vision tower's ") +
+               std::to_string(mebibytes(budget.visionWeightsBytes)) + " MiB)";
+  if (!lighter.empty())
+    logLine("States and KV take more of the memory with ", lighter, ".");
+  if (requests >= lanes)
     return;
   std::vector<std::string> remedies;
   if (store) {
@@ -457,10 +486,10 @@ void reportConcurrentRequests(const EngineMemoryBreakdown &budget, uint32_t serv
   std::string more;
   for (size_t index = 0; index < remedies.size(); ++index)
     more += (index ? ", or " : "") + remedies[index];
-  logLine("Memory runs ", requests, requests == 1 ? " request at a time" : " requests at once", " of the ",
-          budget.maximumBatchWidth, " lanes (--max-concurrent-requests): beside one request of the ", served,
-          "-token context the plan's ", mebibytes(budget.dynamicBudgetBytes), " MiB for states and KV hold ",
-          requests, requests == 1 ? " lane's state" : " lanes' states", " of ", mebibytes(budget.laneStateBytes),
+  logLine("Beside one request of the whole ", served, "-token context, memory runs ", requests,
+          requests == 1 ? " request at a time" : " requests at once", ": the plan's ",
+          mebibytes(budget.dynamicBudgetBytes), " MiB for states and KV hold its KV and ", requests,
+          requests == 1 ? " lane's state" : " lanes' states", " of ", mebibytes(budget.laneStateBytes),
           " MiB, and further requests wait for a lane's memory", more.empty() ? "" : "; " + std::to_string(requests + 1),
           more.empty() ? "" : " at once take " + more, ".");
 }
@@ -917,7 +946,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   ops::ExecutionPlans operators(device, config.int8Activations.value_or(config.model.activations()));
   // The arenas by what streams of the model, from the geometry its target's
   // files give: whatever streams, its projections are those of its formats.
-  const bool sharded = model::ModelMemoryPlan::plannedWithShardedSelection(requestedContextTokens);
+  const bool sharded = model::ModelMemoryPlan::plannedWithShardedSelection(
+      requestedContextTokens ? requestedContextTokens : config.model.capabilities.maximumContextTokens);
   const auto planArenas = [&](const model::QwenTargetGeometry &target) {
     try {
       const auto arenas = [&](model::StreamedParts parts) {
@@ -1082,13 +1112,9 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     // row cache at the share the limit gives it: the context and the KV the
     // plan holds beside them never rest on what the store gives back, which
     // only adds room.
-    const auto asLoaded = [](uint64_t storeBytes) {
-      return storeBytes ? StreamedSetting{StreamedSetting::Mode::Loaded, storeBytes}
-                        : StreamedSetting{StreamedSetting::Mode::Off, 0};
-    };
-    const StreamedMemoryResult streamed = streamedPlan(
-        asLoaded(loadOptions.expertMemoryBytes), asLoaded(loadOptions.streamedTableBytes),
-        stagingBytes, aneFfnBytes);
+    const StreamedMemoryResult streamed =
+        streamedPlan(StreamedSetting::loaded(loadOptions.expertMemoryBytes),
+                     StreamedSetting::loaded(loadOptions.streamedTableBytes), stagingBytes, aneFfnBytes);
     ModelMemoryFootprint footprint{
         loaded.targetActualAllocatedBytes(),
         loaded.draft.actualAllocatedBytes,
@@ -1326,7 +1352,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                   " tokens of context; ", model::ExecutionLimits::defaultLanes, " would leave ", more, ".");
     }
     memoryPlan.noteConcurrentRequests(served);
-    reportConcurrentRequests(memoryPlan.breakdown(), served, loaded.expertStore());
+    reportConcurrentRequests(memoryPlan.breakdown(), served, loaded.expertStore(), states);
     const EngineMemoryBreakdown &budget = memoryPlan.breakdown();
     const KvSpillPlan &spill = budget.kvSpill;
     const std::string spillOff = spillOffReason(config.model, kvLayout, spill, stateStagingBytes && kvFileOpen);

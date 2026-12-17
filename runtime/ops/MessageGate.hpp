@@ -29,7 +29,6 @@
 // (dev/tests/engine/message_gate_reference.h).
 
 #include "metal/CommandGraph.hpp"
-#include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/MessageGate.h"
 #include "ops/Linear.hpp"
 #include "ops/Normalization.hpp"
@@ -85,8 +84,10 @@ struct MessageGateBuffers final {
 };
 
 struct MessageGate final {
-  // The most rows the fused gates take: a decode step's at the widest batch.
-  static constexpr uint32_t kFusedRows = SPLASH_MAXIMUM_BATCH_WIDTH * SPLASH_TARGET_VERIFY_ROWS;
+  // The most rows the fused gates take: a decode step's of eight lanes, a
+  // verify block each. A call of more rows runs the tiled kernel, whatever
+  // the widest batch, so that a prompt chunk's gates do not change with it.
+  static constexpr uint32_t kFusedRows = 128;
   // The most gates a call takes: a layer's q, k and v inputs'.
   static constexpr uint32_t kMaximumGates = MESSAGE_GATE_MAXIMUM_GATES;
   // The counters of the fused gates of the most gates and rows, one a group

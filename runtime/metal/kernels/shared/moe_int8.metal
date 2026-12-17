@@ -56,11 +56,13 @@ kernel void moe_expert_int8(device const char *codes [[buffer(0)]], device const
       moe_gguf_segment<Shared>(tile.expert, p.experts, p.input_size, p.output_size, p.routed_format, p.shared_format,
                                slots, chunks, p.floor_slots, p.chunk_slots, Projection, sw0, sw1, smeta);
   const ulong out = ulong(tile.first_row) * p.output_size;
-  prefill_int8_tile<F, Ep>(codes + ulong(tile.first_row) * p.input_size, scales + tile.first_row, s.w0, s.w1,
-                           s.meta, output + out, output + out,
-                           {p.input_size, tile.rows, p.routes, p.output_size, 0, p.input_size},
-                           uint2(group.x, 0), lane, simd_group,
-                           moe_expert_scale(expert_scales, tile.expert, p.experts, Projection));
+  // The coefficients load at the fold: early, the passes took 0.5-1.3% more time at 192-1024 rows of the 35B's and
+  // Flash-Next's layers and 0.3% less at 2048 (32-core M5 Max).
+  prefill_int8_tile<F, false, Ep>(codes + ulong(tile.first_row) * p.input_size, scales + tile.first_row, s.w0, s.w1,
+                                  s.meta, output + out, output + out,
+                                  {p.input_size, tile.rows, p.routes, p.output_size, 0, p.input_size},
+                                  uint2(group.x * GGUF_PREFILL_INT8_SIMDGROUPS + simd_group, 0), lane,
+                                  moe_expert_scale(expert_scales, tile.expert, p.experts, Projection));
 }
 
 using MoeExpertInt8Kernel = void(device const char *, device const float2 *, device const MoeTileDescriptor *,

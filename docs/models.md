@@ -1013,9 +1013,10 @@ step gives the lane, up to sixteen (`ops::DraftSelector::addVerifyRows`), no
 more of them, and none deeper, than the lane may still retain: the tokens its
 output budget leaves. The host chooses a cycle's step
 before the cycle runs (`model::StepCosts::choose`): the rows, from one a
-lane to sixteen, with the most expected accepted tokens over the cost of a
-step of that many rows, from each lane's chances, no more of them than the
-tokens it may still retain past its anchor (its draft's rows' estimates in
+lane to sixteen a lane, at most 512 in all, with the most expected accepted
+tokens over the cost of a step of that many rows, from each lane's chances, no
+more of them than the tokens it may still retain past its anchor (its draft's
+rows' estimates in
 its latest tree with a draft child of its anchor, which grows to the tokens
 the lane may retain whatever its step, every row's 1 before its first, a
 cycle of a forced chain, beside whose tokens the draft's rows are dead,
@@ -1023,20 +1024,30 @@ leaving them as they were; and its host chain's, or without one those of its
 last chain's path that its draft joined), and a table of what a step costs
 by its class: the steps whose kernels are the same (`ops::ExecutionPlans::
 decodeRowClasses`: a projection's tile and staged height, a float tile, a MoE
-target's expert tile), priced by a step of the class's last rows, up to
-sixteen rows a lane. Nothing the step weighs comes from the cycle's own
+target's expert tile), priced by a step of the class's last rows, or on a MoE
+target, whose experts make each row cost, by the line between a step of its
+first rows and one of its last. Nothing the step weighs comes from the cycle's own
 draft: a row verified for its own draws, or for its descendants' estimates,
 which its draws condition, would leave a sampled lane's tokens off the
 target's distribution (`VerifyRowsParams`). `inkling2-target` checks it on
 greedy and sampled lanes: a cycle whose draft draws its tree anew takes the
 same step and its lane verifies the same rows. The start measures the table
 on the Mac before it serves (in the decode warmups, three passes over a step
-of each class at each lane count, each step's median wall time: a first
-start's decode warmups of
-Qwen3.8-27B on a 48 GB M5 Pro take 11.1 s, a later start's 1.0 s), later
+of each class at each lane count up to eight, then at 16, 32 and the start's
+own, each step's median wall time: a first start's decode warmups of
+Qwen3.8-27B on a 48 GB M5 Pro take 11.1 s, a later start's 1.0 s; a lane
+count between two measured ones takes the price of its rows at the smaller
+while that one's steps hold them at the step's lane cap, else at the larger,
+and what its lanes add at the slope between the two, a lane adding no less
+than none; one past the widest that memory let the start warm takes that
+one's price at the slope of the widest two, its steps of no more rows than
+that one's last, while those hold more than its anchors), later
 starts of the same build, models and formats on the Mac read it back from
-beside the Neural Engine's calibrations instead, and no cycle changes it. The
-table's steps ran at a few tokens of history, and each attention pass, one
+beside the Neural Engine's calibrations instead, and no cycle changes it. Such
+a start times the largest step of its first lane count once more, and measures
+the tables again where the kept one is more than a fifth above that time
+(`StepCosts::stale`). The table's steps ran at a few tokens of history, and
+each attention pass, one
 for a lane's first eight rows and one more for its rows past them, reads the
 lane's whole history (on Qwen3.6-35B-A3B on a 48 GB M5 Pro a step at 32K
 takes 2.2 to 3.6 ms a pass more than at 2K), so a step costs its table's
@@ -1045,19 +1056,21 @@ over history: over its lanes, a lane's history in thousands of tokens times
 the passes its rows take. k is one number for the model, none at each start,
 which serving fits: the slope of its cycles' time less their table's price on
 their passes over history, the latest cycles weighing most, from the cycles
-the costs chose that held no constrained lane
+of measured lane counts the costs chose that held no constrained lane
 (`model::StepCosts::observeContext`). A
 lane count whose lanes' state a start cannot hold beside the rest of its
 memory (under `--max-memory`, or where the warmup's allocation fails) is not
-measured: its cycles take a draft's block a lane, `--verify-rows all`'s step,
-as far as the lanes' chances fill it,
-until a start that holds them measures it. A lane holds up to eight rows
+measured: it is priced past the widest measured one, as above, and where
+that one's steps hold no more than its anchors its cycles take a draft's
+block a lane, `--verify-rows all`'s step, as far as the lanes' chances fill
+it, until a start that holds them measures it. A lane holds up to eight rows
 unless the step's rows give one lane more of the lanes' chances, sixteen
 then, at what the 16-row lane cap's GDN kernels and attention tiles add to a
 step of eight rows a lane, which the start also measures. Such a target
 verifies every row of its step that its lanes' trees fill: a dense target's
-projections read their weights once for all of a step's rows, so a row costs
-it little, and a MoE target's step, whose rows each route their own experts,
+projections read their weights once for a step's rows, or for each tile or row
+group of a wide step's, so a row costs it little, and a MoE target's step,
+whose rows each route their own experts,
 which a rejected row reads for nothing (a Qwen3.8-Flash-Next cycle of one
 lane routes about 43 experts a layer with all eight rows and 17 with two),
 is priced by the same costs of its steps' rows. A target whose experts stream
@@ -1071,8 +1084,9 @@ the price at which a row's chance of a token is worth its time. A cycle
 applies the floor twice. Before it runs, the host applies it to the lanes'
 chances, which pick only the kernels that run: the step is the last rows of
 the kernel class that holds the rows the floor passes, no fewer than a
-draft's block in all and at most one a lane and the store's round of 32
-rows. After its draft, the device applies it to the trees' own
+draft's block in all and at most one a lane and the store's fewest whole
+rounds of 32 rows that hold an anchor a lane and a draft's block (one round
+up to 24 lanes). After its draft, the device applies it to the trees' own
 estimates, which pick the rows: the lanes verify the step's rows at or above
 the floor, and the others belong to no lane and route no expert
 (`VerifyRowsParams`). Before the line's first sample the floor is its seed's,
@@ -1218,25 +1232,38 @@ copies every other tensor as stored. The draft runs on the block kernels its
 target's projections run on.
 
 The draft's logits are its target's vocabulary head's, which a cycle runs twice,
-for the draft's proposals and for the target's verify; the draft's pass reads
+for the draft's proposals and for the target's verify; the draft's pass runs
+the seven proposal rows of each lane's block, as its anchor's row proposes
+nothing (`DFlashDraft::addHead`), and reads
 the head's rows of the tokens it may propose (`DFlashDraft`), a padded head's
 rows past its tokens too, which its logits leave out (Inkling 2's 966: its
 200,058 tokens end inside a 64-row tile of the head, and the last tile's 58
 tokens hold its chat format's message tags, which its drafts propose). The Qwen
 families' vocabulary of 248,320 holds English and code first, Chinese from
 95,726 to 148,274, then its other scripts, and its chat, tool and thinking
-tokens from 248,044: a step's draft proposes from its first 148,288 tokens and
-its last 320 (`kQwenDraftVocabulary`, 59.8% of the head's rows) while each of
-its lanes' last 64 tokens, its anchor the last, lie there, and from the whole
-vocabulary otherwise (`DFlashDraft::vocabulary`). The draft proposes no token
-outside the subset (a lane's prompt-lookup chain alone may), so text that
-leaves it, another script or a word of one, drafts over the whole vocabulary
-until 64 tokens have passed inside it. The
+tokens from 248,044: a lane's draft proposes from its first 95,744 tokens and
+its last 320 (`kQwenNarrowDraftVocabulary`, 38.7% of the head's rows) while the
+lane's last 64 tokens, its anchor the last, lie there, else from its first
+148,288 and the same last 320 (`kQwenDraftVocabulary`, 59.8%) while they lie
+there, and from the whole vocabulary otherwise (`DFlashDraft::proposesFrom`).
+The draft proposes no token outside its lane's vocabulary (a lane's
+prompt-lookup chain alone may), so text that leaves one, another script or a
+word of one, drafts over the next until 64 tokens have passed inside it. The
+head runs its rows of the narrowest vocabulary for every lane of a step, and
+those each wider one adds for the lanes that propose from it alone
+(`DFlashDraft::addHead`), so a lane's vocabulary follows its own text alone and
+one lane of another script costs a step that script's rows for one lane: at 16
+lanes of which one needs the whole vocabulary, Qwen3.8-27B's head takes 34 ms in
+place of 77 on a 10-core M4 (its rows timed alone, on synthetic weights). The
+rounding of a lane's logits still follows its step, whose rows pick the
+projections' tiles, so a step of other rows may propose another token where two
+are nearly as likely. The
 target verifies over its whole head, so a greedy request's output stays the
 target's and a sampled one keeps its exact distribution; only the proposals,
 and with them the tokens a cycle accepts, can change: 99.98% of the tokens
 Qwen3.8-27B and Qwen3.6-35B-A3B committed decoding agents, code and rewrites
-greedily lie in the subset. On 1.6.2, whose cycles held at most eight rows a
+greedily lie in the wider subset (`kQwenDraftVocabulary`). On 1.6.2, whose
+cycles held at most eight rows a
 lane, on an M5 Max the draft's head pass took 1.13 ms of a one-lane
 Qwen3.8-27B MLX 4-bit cycle instead of 1.72 ms (a dispatch of the leading rows
 and one of the last 320), and decode steps took less GPU time with the same

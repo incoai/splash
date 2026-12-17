@@ -1109,7 +1109,7 @@ class QuoteTests(unittest.TestCase):
         self.tokenizer = bpe_tokenizer(
             ("<|im_end|>",), ("<a>", "<<a>", "a><b>"), QWEN_SPLITS, None, nfc=True
         )
-        self.quoted = PromptTokenizer(self.tokenizer, "<|im_end|>", 4096)
+        self.quoted = PromptTokenizer(self.tokenizer, "<|im_end|>", 4096, 4)
 
     def test_every_added_token_a_value_spells_is_quoted_keys_included(self):
         value = {
