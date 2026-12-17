@@ -48,6 +48,9 @@ struct ComputerUsePermissions: Sendable {
             switch permission {
             case .screenRecording:
                 _ = CGRequestScreenCaptureAccess()
+                // Asking ScreenCaptureKit for shareable content makes macOS add this app to
+                // the Screen Recording list (toggled off) where the user can enable it.
+                Task { _ = try? await SCShareableContent.current }
             case .accessibility:
                 let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
                 _ = AXIsProcessTrustedWithOptions(options)
