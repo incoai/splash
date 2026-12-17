@@ -160,8 +160,14 @@ kv::PageForm KvPool::form(uint32_t page) const {
 }
 
 KvPageMoveResult KvPool::movePages(std::span<const uint32_t> pages, kv::PageForm to, uint32_t held) {
-  std::vector<uint32_t> moving(pages.begin(), pages.end());
-  std::ranges::sort(moving);
+  // Sorted spill/unspill pages need neither a copy nor a sort.
+  std::vector<uint32_t> sorted;
+  std::span<const uint32_t> moving = pages;
+  if (!std::ranges::is_sorted(pages)) {
+    sorted.assign(pages.begin(), pages.end());
+    std::ranges::sort(sorted);
+    moving = sorted;
+  }
   if (std::ranges::adjacent_find(moving) != moving.end())
     throw std::logic_error("a KV page cannot move to the other form twice at once");
   for (const uint32_t page : moving) {
@@ -172,7 +178,6 @@ KvPageMoveResult KvPool::movePages(std::span<const uint32_t> pages, kv::PageForm
   const KvPageAcquisition destinations = takeFreePages(static_cast<uint32_t>(moving.size()), to, held);
   if (!destinations.granted())
     return {{}, destinations.failure};
-
   KvPageMoves moves;
   moves.moved.reserve(moving.size());
   for (size_t index = 0; index < moving.size(); ++index)
@@ -193,10 +198,6 @@ void KvPool::observeActivity(std::function<void(uint32_t page)> observer) {
   if (observer && activity_)
     throw std::logic_error("KV pool page activity already has its observer");
   activity_ = std::move(observer);
-}
-
-bool KvPool::pageActive(uint32_t page) const {
-  return pages_.at(page).activeReferences != 0;
 }
 
 bool KvPool::pageFree(uint32_t page) const {

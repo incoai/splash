@@ -164,7 +164,7 @@ public:
   [[nodiscard]] kv::PageForm form(uint32_t page) const;
   // A request holds the page, as one of its own or as a page of a cached
   // chain it uses.
-  [[nodiscard]] bool pageActive(uint32_t page) const;
+  [[nodiscard]] bool pageActive(uint32_t page) const { return pages_.at(page).activeReferences != 0; }
   // The one observer of pageActive: told of a page as a request's first
   // reference to it arrives or its last leaves, or as its references move
   // with its content (movePages, compactExtent), so that whoever keeps
