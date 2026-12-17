@@ -604,7 +604,7 @@ void swiGlu(MetalBackend &backend, const Linear &linear, StepKind step, SwiGluUp
                             updates == SwiGluUpdates::UpOnly ? "up only" : "gate, up and down";
   std::vector<uint32_t> counts;
   if (updates == SwiGluUpdates::All)
-    counts = decode ? std::vector<uint32_t>{1, 2, 80, 128} : std::vector<uint32_t>{16, 200};
+    counts = decode ? std::vector<uint32_t>{1, 2, 80, 128, 200} : std::vector<uint32_t>{16, 200};
   else
     counts = decode ? std::vector<uint32_t>{1, 2, 17} : std::vector<uint32_t>{129};
   for (const uint32_t rows : counts) {

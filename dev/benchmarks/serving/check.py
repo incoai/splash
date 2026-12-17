@@ -96,17 +96,20 @@ STORE_HORIZON_S = 60
 # A churn request's first token waits at most for the prefill of the work
 # the scheduler may put ahead of it: the requests in flight when it was sent
 # and its own prompt, each by its tokens the cache did not hold, and the
-# units of G later arrivals' prefill may take from it. The scheduler lets
-# later arrivals' prefill commands take a full batch's other lanes' units of
-# G from a waiting request before it leads: its lanes
-# (memory_plan.budget.maximum_batch_width) less one, seven at most (the
-# engine's Scheduler::overdueAfter, with OVERTAKE_LANES its kOvertakeLanes).
+# turns later arrivals may take from it. The scheduler lets later arrivals'
+# turns, each a prefill command and the decode before it, take a full batch's
+# other lanes' units of G and the decode each owes from a waiting request
+# before it leads: its lanes (memory_plan.budget.maximum_batch_width) less
+# one, seven at most (the engine's Scheduler::overdueAfter, with
+# OVERTAKE_LANES its kOvertakeLanes), at the default --decode-share, which
+# /status does not report.
 # A long prompt, of more uncached tokens than a chunk, leads shorter ones
 # only within the run's long-prompt share of prefill time, which all long
 # prompts share, the oldest first: a long request's own prompt and the long
 # ones in flight prefill at that share of the rate.
 CHUNK_TOKENS = 2048
 OVERTAKE_LANES = 8
+DECODE_SHARE = 0.5
 # A first token later than this many times that work's prefill time at the
 # run's own rate starved: of 247 churn runs on four Macs none waited more
 # than 1.93 times the work 1.8.2's count of commands let ahead of it (three
@@ -676,9 +679,9 @@ def long_prompt_share(status: dict) -> float:
     """The share of prefill time overdue long prompts lead, as a server
     reports it in a /status document. A run whose server reports none is
     judged at a share of 1, as if long prompts were not held to one, and as
-    if later arrivals took its lanes less one units of G, seven at most,
-    from a waiting request: one whose server let them take more can read as
-    starved."""
+    if later arrivals took its lanes less one units of G and the decode those
+    owe, seven at most, from a waiting request: one whose server let them take
+    more can read as starved."""
     return value(status, "scheduler.long_prompt_share", 1)
 
 
@@ -686,9 +689,9 @@ def first_token_waits(run: Run) -> list[tuple[dict, float]]:
     """Each answered request with the prefill time of the work ahead of it
     at the run's own rate, a long request's own prompt and the long ones in
     flight at the run's long-prompt share of it, and its server's lanes less
-    one units of its G, seven at most: the rate is the tokens its answered
-    requests prefilled (prompt less cached) over the time from the first
-    one's send to the last one's end."""
+    one units of its G and the decode those owe, seven at most: the rate is
+    the tokens its answered requests prefilled (prompt less cached) over the
+    time from the first one's send to the last one's end."""
     served = [r for r in run.done if r.get("prompt") and r.get("ttft") is not None]
     if not served:
         return []
@@ -706,7 +709,8 @@ def first_token_waits(run: Run) -> list[tuple[dict, float]]:
 
     span = max(r["t"] for r in served) - min(r["start"] for r in served)
     rate = sum(prefilled(r) for r in served) / span
-    overtake = (min(lanes, OVERTAKE_LANES) - 1) * gap_target(status)
+    turns = min(lanes, OVERTAKE_LANES) - 1
+    overtake = turns * gap_target(status) * (1 + DECODE_SHARE)
     share = long_prompt_share(status)
     waits = []
     for record in served:

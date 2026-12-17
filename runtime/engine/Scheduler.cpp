@@ -119,7 +119,7 @@ void Scheduler::promoteStarved(double now, const PassProgress *passes) {
       served = request.spec.priority;
   const auto promote = [](Request &request) {
     request.spec.priority = static_cast<RequestPriority>(static_cast<uint8_t>(request.spec.priority) - 1);
-    request.overtaken = 0.0;
+    request.overtaken = request.waitedDecode = 0.0;
     request.starved = 0.0;
   };
   bool promoteCommand = false;
@@ -540,8 +540,7 @@ bool Scheduler::contended(RequestPriority priority) const {
 bool Scheduler::bounded(const Request &request) const {
   return request.spec.priority < request.own && std::ranges::any_of(requests_, [&](const auto &entry) {
            const Request &peer = entry.second;
-           return peer.own < request.own && (peer.phase == Phase::Queued || peer.phase == Phase::WaitingResources ||
-                                             peer.phase == Phase::WaitingPrefix || peer.phase == Phase::Prefill);
+           return peer.own < request.own && waitsToPrefill(peer);
          });
 }
 
@@ -965,9 +964,12 @@ void Scheduler::complete(const BatchPlan &plan, std::span<const StepResult> resu
   // already bounds the prefill it waits behind. Nor is a decoder this
   // command was planned without: it could not run either.
   if (timed) {
-    if (!prefill)
+    if (!prefill) {
       decodeDebtMilliseconds_ = std::max(0.0, decodeDebtMilliseconds_ - wallMilliseconds);
-    else if (owesDecode && decodeShare_ > 0.0) {
+      for (auto &[_, request] : requests_)
+        if (request.spec.priority == priority && !request.suspended && waitsToPrefill(request))
+          request.waitedDecode += wallMilliseconds;
+    } else if (owesDecode && decodeShare_ > 0.0) {
       decodeDebtMilliseconds_ += decodeShare_ * wallMilliseconds;
     }
   }
@@ -1003,10 +1005,14 @@ void Scheduler::complete(const BatchPlan &plan, std::span<const StepResult> resu
 }
 
 void Scheduler::overtake(const BatchPlan &plan, RequestPriority priority) {
-  // The command, its passes one, took its time from the other requests of its
+  // The command, its passes one, took its turn from the other requests of its
   // priority submitted before a lane it served, with a lane or waiting for
   // one; each lane it served, a joiner too, gets back its rows' share of it.
-  // Lanes it was planned without were blocked, not passed over. The credit
+  // The turn is what each waited out: the command and the decode cycles of
+  // their priority since the turn before, which with many lanes take most of
+  // the time, so that a wait counted in commands alone lasted several times
+  // overdueAfter(). Lanes it was planned without were blocked, not passed
+  // over. The credit, a share of prefill time, counts the command alone: it
   // gains the long-prompt share of its time and, where an overdue long prompt
   // took the unit from that share, loses all of it, never rising above none;
   // /status counts what it lost.
@@ -1015,14 +1021,15 @@ void Scheduler::overtake(const BatchPlan &plan, RequestPriority priority) {
   for (const BatchItem &item : plan.items)
     youngestServed = std::max(youngestServed, get(item.requestId).order);
   for (auto &[id, request] : requests_) {
-    if (request.spec.priority != priority || request.suspended || listed(excluded_, id) ||
-        (request.phase != Phase::Queued && request.phase != Phase::WaitingResources &&
-         request.phase != Phase::WaitingPrefix && request.phase != Phase::Prefill))
+    if (request.spec.priority != priority)
+      continue;
+    const double turn = milliseconds + std::exchange(request.waitedDecode, 0.0);
+    if (request.suspended || !waitsToPrefill(request) || listed(excluded_, id))
       continue;
     if (const auto item = std::ranges::find(plan.items, id, &BatchItem::requestId); item != plan.items.end())
-      request.overtaken = std::max(0.0, request.overtaken - milliseconds * item->tokenCount / command_.rows);
+      request.overtaken = std::max(0.0, request.overtaken - turn * item->tokenCount / command_.rows);
     else if (request.order < youngestServed)
-      request.overtaken += milliseconds;
+      request.overtaken += turn;
   }
   const double taken = unit_.longPrompt ? milliseconds : 0.0;
   longPromptCredit_ = std::min(0.0, longPromptCredit_ + config_.longPromptShare * milliseconds - taken);
@@ -1125,6 +1132,11 @@ const Scheduler::Request &Scheduler::get(uint64_t id) const {
 bool Scheduler::terminal(Phase phase) noexcept {
   return phase == Phase::Completed || phase == Phase::Cancelled ||
          phase == Phase::Failed;
+}
+
+bool Scheduler::waitsToPrefill(const Request &request) noexcept {
+  return request.phase == Phase::Queued || request.phase == Phase::WaitingResources ||
+         request.phase == Phase::WaitingPrefix || request.phase == Phase::Prefill;
 }
 
 bool Scheduler::byPriorityThenOrder(const Request *a,

@@ -1477,6 +1477,19 @@ void addressTables(const std::string &metallibPath) {
         require(graph.dispatches()[0].addresses.index == 1 && graph.dispatches()[1].addresses.index == 2 &&
                     graph.dispatches()[0].addresses.writes && !graph.dispatches()[1].addresses.writes,
                 "a table does not follow its dispatch's parameters");
+        // What a dispatch binds beside its parameters takes the entries after
+        // them in turn, a struct's copy or a buffer, and its table the next.
+        graph.add("address_table_write_u32", {}, TableParams{kWords, 0}, {1, 1, 1}, {256, 1, 1});
+        graph.alsoBind(TableParams{7, 9});
+        graph.alsoBind(mismatches);
+        graph.addresses(table);
+        const ComputeDispatch &bound = graph.dispatches().back();
+        require(bound.bytes.size() == 2 && bound.bytes.isInline() && bound.bytes[0].index == 0 &&
+                    bound.bytes[1].index == 1 && bound.bytes[1].sizeBytes == sizeof(TableParams) &&
+                    static_cast<const TableParams *>(bound.bytes[1].data)->seed == 9 && bound.buffers.size() == 1 &&
+                    bound.buffers[0].index == 2 && bound.buffers[0].buffer.sameView(mismatches) &&
+                    bound.addresses.index == 3,
+                "a dispatch's other bindings do not follow its parameters");
     }
     run(0, false);
     run(1, true);
@@ -1493,6 +1506,7 @@ void addressTables(const std::string &metallibPath) {
     run(2, false);
     CommandGraph empty;
     rejects([&] { empty.addresses(table); }, "needs a dispatch", "a table without a dispatch was accepted");
+    rejects([&] { empty.alsoBind(mismatches); }, "needs a dispatch", "a binding without a dispatch was accepted");
     const TableParams params{kWords, 0};
     empty.add("address_table_write_u32", {}, params, {1, 1, 1}, {256, 1, 1});
     rejects([&] { empty.addresses(std::make_shared<std::vector<MetalBuffer>>()); }, "needs a buffer",

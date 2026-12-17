@@ -142,8 +142,9 @@ struct IndirectGrid {
 // buffers covers the widest production dispatch, the message gates' tiled
 // kernel (three gates' weights, norms, scratch and outputs).
 inline constexpr size_t kInlineBufferBindings = 20;
-// Production dispatches bind at most one parameter struct.
-inline constexpr size_t kInlineBytesBindings = 1;
+// Production dispatches bind at most two structs: their parameters, and a
+// dense attention's splits as its host lists them (SplashAttentionSplits).
+inline constexpr size_t kInlineBytesBindings = 2;
 // The most bytes setBytes passes, which bounds a dispatch's parameter struct
 // (CommandGraph::add) and its address table, to 512 addresses (AddressTable).
 inline constexpr uint64_t kBytesArgumentLimit = 4096;

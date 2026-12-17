@@ -647,7 +647,7 @@ void includeFamilyProjections(QwenTargetGeometry &geometry, const Inkling2LoopWe
                                                             const QwenTargetGeometry &geometry,
                                                             uint32_t prefillChunks, uint64_t tableRowBytes);
 // The workspace its own attention takes, a prompt chunk's sequence's or a
-// decode lane's (StepKind::Prefill, Decode), sized by its operator
+// decode step's (StepKind::Prefill, Decode), sized by its operator
 // (model/Inkling2LoopTarget.cpp) rather than the shared attention's.
 [[nodiscard]] ops::AttentionWorkspace qwenTargetAttentionWorkspace(const Inkling2LoopLayout &layout,
                                                                    const ops::ExecutionPlans &operators,

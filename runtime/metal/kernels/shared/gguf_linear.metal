@@ -184,7 +184,7 @@ inline void gguf_decode_tile(device bfloat *input, device uchar *w0, device ucha
   });
 }
 // The staged decode kernels: grid (column tiles, K partitions, row groups), two simdgroups. A plan of more rows than
-// a tile holds runs two row groups of the tile of half its rows in one dispatch (ops::stagedRowGroups): row group z
+// a tile holds runs row groups of one height in one dispatch (ops::stagedRowGroups: two to five): row group z
 // computes rows [z Rows, (z + 1) Rows) with its own split partials (after the groups before it, splits x Rows rows
 // each) and counters (one per 64 destination columns each), so a row is the bits of its row on any other tile
 // height. On a 12-core M6, the 27B's [16640 x 5120] af4g64 projection took 0.80 ms at 65-96 rows on two groups of

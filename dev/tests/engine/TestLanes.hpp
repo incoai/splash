@@ -15,10 +15,11 @@ namespace splash::test {
 
 // The lane counts from 1 to `most` a test runs: every count to eight, the
 // lanes the tests' patterns were written for; 9, whose step of a verify block
-// a lane (model::ExecutionLimits::stepRows) passes the decode tiles' 128 rows
-// onto the prefill tile; each side of 16 and 24, where it passes another
-// prefill tile's 128 rows; each side of 32, where it reaches a step's most
-// rows and a lane passes a word of lanes; and `most`.
+// a lane (model::ExecutionLimits::stepRows) passes the decode tiles' 128 rows,
+// onto the prefill tile where no row groups of a decode tile take it
+// (ops::matrixDecodeRows, ops::kMaximumStagedDecodeRows); each side of 16 and
+// 24, where it passes another prefill tile's 128 rows; each side of 32, where
+// it reaches a step's most rows and a lane passes a word of lanes; and `most`.
 [[nodiscard]] inline std::vector<uint32_t> checkedLanes(uint32_t most) {
   std::vector<uint32_t> lanes;
   for (uint32_t count = 1; count <= std::min(most, 8u); ++count) lanes.push_back(count);

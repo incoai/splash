@@ -4,6 +4,7 @@
 #include "HostKvExtents.hpp"
 #include "TestChecks.hpp"
 #include "TestFamilies.hpp"
+#include "ops/AttentionPlanning.hpp"
 #include "ops/PagedAttention.hpp"
 #include "Q8PageFormatReference.hpp"
 #include "ops/KernelCalibration.hpp"
@@ -350,7 +351,8 @@ splash::ops::AttentionPlan planOf(const Case &data) {
   const splash::kv::Layout layout{1, kKvHeads, kHeadDimension};
   return splash::ops::PagedAttention::plan(
       sequence, kQueryHeads, layout, splash::ops::kApple10Attention, splash::ops::Int8Activations::Off,
-      splash::ops::PagedAttention::workspace(splash::ops::kAttentionSequenceSplits, kQueryHeads, layout));
+      splash::ops::PagedAttention::workspace(splash::ops::kAttentionSequenceSplits, kQueryHeads, layout),
+      splash::ops::StepKind::Prefill);
 }
 
 void encodeAttention(id<MTLComputeCommandEncoder> encoder,
@@ -362,6 +364,7 @@ void encodeAttention(id<MTLComputeCommandEncoder> encoder,
           "attention splits exceed the shared arena");
   const SplashAttentionParams params =
       overrideParams ? *overrideParams : sequenceParams(data, plan.sequences()[0].splits);
+  const SplashAttentionSplits splits = splash::ops::listSplits(params, kKvHeads, 1);
   const auto split = plan.splitGroups(plan.dispatches()[0]), reduce = plan.reduceGroups(plan.dispatches()[0]);
   [encoder setComputePipelineState:pipelines.split];
   [encoder setBuffer:data.queries offset:0 atIndex:0];
@@ -371,7 +374,8 @@ void encodeAttention(id<MTLComputeCommandEncoder> encoder,
   [encoder setBuffer:data.partials offset:0 atIndex:3];
   setLayout(encoder, data, 4);
   [encoder setBytes:&params length:sizeof(params) atIndex:5];
-  setPageTables(encoder, std::span(&data.pageTableBuffer, 1), 6);
+  [encoder setBytes:&splits length:sizeof(splits) atIndex:6];
+  setPageTables(encoder, std::span(&data.pageTableBuffer, 1), 7);
   data.pool->use(encoder, MTLResourceUsageRead);
   [encoder dispatchThreadgroups:MTLSizeMake(split.x, split.y, split.z)
              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -385,6 +389,7 @@ void encodeAttention(id<MTLComputeCommandEncoder> encoder,
     [encoder setBuffer:data.output offset:0 atIndex:index];
   setLayout(encoder, data, 6);
   [encoder setBytes:&params length:sizeof(params) atIndex:7];
+  [encoder setBytes:&splits length:sizeof(splits) atIndex:8];
   [encoder dispatchThreadgroups:MTLSizeMake(reduce.x, reduce.y, reduce.z)
              threadsPerThreadgroup:MTLSizeMake(kHeadDimension, 1, 1)];
 }
@@ -956,6 +961,14 @@ void testContract() {
                 offsetof(SplashAttentionParams, tile_sequence) == 32 + 44 * SPLASH_MAXIMUM_BATCH_WIDTH &&
                 sizeof(SplashAttentionParams) ==
                     32 + 44 * SPLASH_MAXIMUM_BATCH_WIDTH + SPLASH_ATTENTION_DISPATCH_TILES);
+  // The list's grid leads it, where an indirect dispatch reads it.
+  static_assert(offsetof(SplashAttentionSplits, threadgroups) == 0 && offsetof(SplashAttentionSplits, first_slot) == 12 &&
+                offsetof(SplashAttentionSplits, split_count) == 12 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH &&
+                offsetof(SplashAttentionSplits, part) == 12 + 8 * SPLASH_MAXIMUM_BATCH_WIDTH &&
+                offsetof(SplashAttentionSplits, sequence) ==
+                    offsetof(SplashAttentionSplits, part) + 2 * SPLASH_ATTENTION_LISTED_SPLITS &&
+                offsetof(SplashAttentionSplits, index) ==
+                    offsetof(SplashAttentionSplits, sequence) + SPLASH_ATTENTION_LISTED_SPLITS);
   ChunkedPrefillParams params{129, 8, 32, 5};
   require(chunkedPrefillValidationError(params).empty(),
           "partial committed page must be a valid direct-Q8 input");

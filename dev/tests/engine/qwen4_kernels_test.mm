@@ -664,8 +664,12 @@ void loopAdapterTest(MetalBackend &backend, uint32_t hidden) {
 // gguf_prefill_u) against its plain up projection and hyper_connection_mix
 // apart: the same bf16 rows, bit for bit (`exact`), for both Qwen4 families' up
 // projections in Q8_0, affine 4-bit and BF16 (Flash-Next GSQ's) at 1 to 128
-// rows on the column and matrix tiles, and on the prefill tile at a chunk of
-// one tile, one past it, and chunks ending inside a tile's simdgroups.
+// rows on the column and matrix tiles, on the prefill tile at a chunk of one
+// tile, one past it, and chunks ending inside a tile's simdgroups, and on the
+// tile a decode step of 129 to 512 rows mixes on (Linear::hyperMixPlan), this
+// device's and Apple9's, whose plans run on any. There such a step of up to 160
+// rows runs its up projection on the staged tile and the mix apart, which must
+// be the rows of the prefill tile's mix, as the staged plan's must past them.
 void hyperMixUpTest(MetalBackend &backend, bool exact) {
   std::mt19937 rng(23);
   const ops::Linear linear(backend.capabilities(), ops::Int8Activations::Off, ops::StepKind::Decode);
@@ -673,13 +677,25 @@ void hyperMixUpTest(MetalBackend &backend, bool exact) {
   const bool matrixRuns = linear.calibration().projection.matrixSplits.has_value();
   constexpr uint32_t kMostRows = ops::kMaximumStagedRows;
   constexpr std::array<uint32_t, 5> kPrefillRows{65, 128, 129, 200, 333};
-  constexpr uint32_t kMostPrefillRows = (333 + GGUF_PREFILL_ROWS - 1) / GGUF_PREFILL_ROWS * GGUF_PREFILL_ROWS;
-  // Each plan to check at its rows: a decode step's policy and tiles, then a prefill chunk's.
-  std::vector<std::pair<uint32_t, ops::LinearConfig>> cases;
+  constexpr std::array<uint32_t, 7> kStepRows{129, 144, 160, 192, 200, 333, SPLASH_MAXIMUM_STEP_ROWS};
+  constexpr uint32_t kMostPrefillRows = SPLASH_MAXIMUM_STEP_ROWS;
+  splash::DeviceCapabilities m4;
+  m4.appleGpuFamily = 9;
+  m4.gpuCoreCount = 10;
+  m4.memoryBytesPerSecond = 120'000'000'000;
+  const ops::Linear apple9(m4, ops::Int8Activations::Off, ops::StepKind::Decode);
+  // Each plan to check at its rows: a decode step's policy and tiles, then a prefill chunk's; and where it is another
+  // tile, the plain projection's beside it.
+  struct MixCase final {
+    uint32_t rows;
+    ops::LinearConfig mix;
+    std::optional<ops::LinearConfig> plain{};
+  };
+  std::vector<MixCase> cases;
   const auto planned = [&](const ops::Linear &policy, const ops::Projection &up, uint32_t rows) {
     std::vector<ops::LinearConfig> configs;
-    const ops::LinearPlan plan = policy.plan(up, rows);
-    if (ops::Linear::takesHyperMix(plan, up)) configs.push_back(plan.configuration());
+    if (const std::optional<ops::LinearPlan> plan = policy.hyperMixPlan(up, rows))
+      configs.push_back(plan->configuration());
     return configs;
   };
   const auto zeroed = [&](uint64_t bytes) {
@@ -687,8 +703,8 @@ void hyperMixUpTest(MetalBackend &backend, bool exact) {
     std::memset(buffer.contents(), 0, buffer.sizeBytes());
     return buffer;
   };
-  bool ok = true;
-  uint32_t runs = 0, prefillRuns = 0;
+  bool ok = true, stepsMix = true;
+  uint32_t runs = 0, prefillRuns = 0, stagedSteps = 0;
   for (const model::Qwen4ExpLayout &layout : {model::Qwen4ExpLayout{}, model::kQwen4_35BLayout})
     for (const uint32_t format : {uint32_t{GGUF_FMT_Q80}, uint32_t{GGUF_FMT_AF4G64}, uint32_t{GGUF_FMT_BF1664}}) {
       const uint32_t rank = layout.hyperRank, width = layout.streamWidth(), hidden = layout.hiddenSize;
@@ -715,10 +731,20 @@ void hyperMixUpTest(MetalBackend &backend, bool exact) {
         for (const ops::LinearConfig &config : planned(prefill, up, rows)) cases.emplace_back(rows, config);
         cases.emplace_back(rows, ops::LinearConfig{.tile = ops::LinearTile::GgufPrefill});
       }
-      for (const auto &[rows, config] : cases) {
+      for (const ops::Linear *policy : {&linear, &apple9})
+        for (const uint32_t rows : kStepRows) {
+          const std::vector<ops::LinearConfig> step = planned(*policy, up, rows);
+          const ops::LinearConfig own = policy->plan(up, rows).configuration();
+          const bool staged = own.tile == ops::LinearTile::GgufStaged, apart = staged && rows <= ops::kNarrowStagedDecodeRows;
+          stepsMix &= step.size() == (apart ? 0 : 1);
+          stagedSteps += staged;
+          if (apart) cases.emplace_back(rows, ops::LinearConfig{.tile = ops::LinearTile::GgufPrefill}, own);
+          for (const ops::LinearConfig &config : step) cases.emplace_back(rows, config, own);
+        }
+      for (const auto &[rows, config, beside] : cases) {
         const ops::LinearMatrix matrix{width, rank};
-        const ops::LinearPlan plain =
-            ops::Linear::plan({matrix, rows, ops::LinearEpilogue::None}, config, ops::FloatOutput::BFloat16);
+        const ops::LinearPlan plain = ops::Linear::plan({matrix, rows, ops::LinearEpilogue::None},
+                                                        beside.value_or(config), ops::FloatOutput::BFloat16);
         const ops::LinearPlan fused =
             ops::Linear::plan({matrix, rows, ops::LinearEpilogue::HyperMix}, config, ops::FloatOutput::BFloat16);
         const ops::LinearScratchSize size = plain.scratchSize();
@@ -748,6 +774,8 @@ void hyperMixUpTest(MetalBackend &backend, bool exact) {
                   << ")\n";
       }
     }
+  check(stepsMix && stagedSteps, "hyper mix: a decode step of 129 to 512 rows mixes in its up projection's dispatch, "
+                                 "Apple9's staged one of up to 160 rows apart");
   check(ok && prefillRuns, "hyper mix fused into the up projection: rows " +
                                std::string(exact ? "bit for bit" : "close to (instrumented)") + " the mix apart, " +
                                std::to_string(runs) + " plans, " + std::to_string(prefillRuns) +
@@ -1064,13 +1092,15 @@ void qsaPrefillStep(MetalBackend &backend, CommandGraph &graph, QsaLane &lane, u
 // A QSA case: `lanes` lanes, lane l with a context of tokens + 61 l tokens,
 // whose last `rows` are a prompt sequence's rows, which attend sparsely past
 // `top` complete blocks; one projection of every lane's rows, then each
-// sequence's pool and selection, its rows scored 8 at a time. Earlier steps
-// pooled the tokens before them in prefill steps of `chunk` rows. The first
-// `tied` blocks of each lane's tokens have one raw key, zero on the rotated
-// dimensions, so that their pooled keys and every row's scores of them are
-// equal. The queries rotate by the target's RoPE tables (rope_build_tables), with
-// YaRN by 4 when `yarn`: its frequencies, and its attention factor scaling
-// queries and pooled keys alike, as the reference does.
+// sequence's pool and selection, its rows scored `scoreRows` at a time (a
+// batch's whole 64-row tiles on the 64-row kernel, the rest of its rows on
+// the 8-row one). Earlier steps pooled the tokens before them in prefill
+// steps of `chunk` rows. The first `tied` blocks of each lane's tokens have
+// one raw key, zero on the rotated dimensions, so that their pooled keys and
+// every row's scores of them are equal. The queries rotate by the target's
+// RoPE tables (rope_build_tables), with YaRN by 4 when `yarn`: its
+// frequencies, and its attention factor scaling queries and pooled keys
+// alike, as the reference does.
 struct QsaCase final {
   uint32_t tokens;
   uint32_t rows;
@@ -1079,6 +1109,7 @@ struct QsaCase final {
   uint32_t lanes;
   uint32_t chunk;
   bool yarn = false;
+  uint32_t scoreRows = 8;
 };
 
 void qsaTest(MetalBackend &backend, QsaCase c) {
@@ -1165,7 +1196,7 @@ void qsaTest(MetalBackend &backend, QsaCase c) {
                        draftRope, draftRope, {laneRows, 0, ropeScale}, laneRows);
   ops::BlockIndexer::addProject(graph, upload(backend, query), upload(backend, stepKeys), {upload(backend, qnP), true},
                                 cosT, sinT, queries, keys, laneRowsOf(backend, blocks), {lanes, laneRows, rows});
-  constexpr uint32_t scoreRows = 8;
+  const uint32_t scoreRows = c.scoreRows;
   // Poisoned bitmaps: the select writes every word a tile's lists read.
   MetalBuffer scores = scratch(backend, uint64_t{scoreRows} * stride * 4),
               mask = upload(backend, std::vector<uint32_t>(uint64_t{laneRows} * words, ~0u));
@@ -1275,7 +1306,8 @@ void qsaTest(MetalBackend &backend, QsaCase c) {
   check(okKeys, "QSA project of " + scope + ": the rows' raw keys");
   check(okP, "QSA pool of " + scope + " in prefill steps of " + std::to_string(c.chunk) +
                  " rows: normalized mean keys rotated to the block start");
-  check(okMask, "QSA select of " + scope + ": dense below the budget, top blocks and the tail block above it" +
+  check(okMask, "QSA select of " + scope + " scored " + std::to_string(c.scoreRows) +
+                    " rows a batch: dense below the budget, top blocks and the tail block above it" +
                     (c.tied ? ", ties towards the earlier block" : ""));
 }
 
@@ -2580,6 +2612,12 @@ void qsaShardedRankTest(MetalBackend &backend) {
   qsaShardedRank(backend, "16 rows", wide, top, [&](uint32_t, std::vector<float> &v) {
     for (float &x : v) x = low(rng);
   });
+  // A negative zero every seventh block, which ranks as a zero, below every
+  // other score.
+  qsaShardedRank(backend, "negative zeros", one, top, [&](uint32_t, std::vector<float> &v) {
+    for (float &x : v) x = low(rng);
+    for (size_t i = 0; i < v.size(); i += 7) v[i] = -0.0f;
+  });
 }
 
 // The capture of a layer's output for the DFlash2 draft: each row's streams'
@@ -3102,6 +3140,15 @@ int main(int argc, const char *argv[]) {
         qsaTest(backend, {2047, 8, 512, 0, SPLASH_MAXIMUM_BATCH_WIDTH, 509});
         // Past 32 768 blocks, where each select thread owns two bitmap words.
         qsaTest(backend, {140000, 8, 512, 0, 1, 2047});
+        // Batches of 64-row tiles: two tiles past a threshold inside a run of
+        // equal scores; one past 32 768 blocks, whose threadgroups each loop
+        // over up to 5 steps; and a sequence of 136 rows in batches of 72,
+        // a tile and 8 rows past it on the 8-row kernel, both of which
+        // attend causally alone in the first lane (they score nothing), and
+        // of 64.
+        qsaTest(backend, {4100, 128, 600, 700, 1, 2048, false, 128});
+        qsaTest(backend, {140000, 64, 512, 0, 1, 2047, false, 64});
+        qsaTest(backend, {2100, 136, 512, 0, 3, 1021, false, 72});
         // With YaRN: a full batch of lanes, and a row at the end of the
         // 1,010,000 tokens it serves, past 252,000 blocks.
         qsaTest(backend, {2050, 8, 512, 0, SPLASH_MAXIMUM_BATCH_WIDTH, 1021, true});
@@ -3109,11 +3156,16 @@ int main(int argc, const char *argv[]) {
         // A verify block's tree against its paths run as chains: past a
         // small budget, where rows drop blocks of their own, and around
         // Flash-Next's (2046: rows of depth 2 or less dense, deeper ones
-        // sparse), at anchors 2 and 1 past a block.
+        // sparse), at anchors 2 and 1 past a block; and past 8,250 and 32,768
+        // blocks, whose threadgroups each score 2 and 4 steps of the history,
+        // at budgets of about half of it, as at 4093, so that rows keep and
+        // drop blocks of their own.
         qsaTreeAsChains(backend, 66, 12);
         qsaTreeAsChains(backend, 602, 16);
         qsaTreeAsChains(backend, 2046, 512);
         qsaTreeAsChains(backend, 4093, 512);
+        qsaTreeAsChains(backend, 33001, 4096);
+        qsaTreeAsChains(backend, 131074, 16384);
         // A chain against its rows decoded one a step, on either side of
         // Flash-Next's budget and of a page, accepting all of it or part.
         qsaChainAsSequential(backend, 2045, 16, 16, 512);

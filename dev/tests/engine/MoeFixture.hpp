@@ -206,6 +206,14 @@ inline Model makeModel(splash::metal::MetalBackend &backend, const splash::ops::
   return makeModel(backend, shape, modelFormats(shape, f, upInGateFormats, oneFormat));
 }
 
+// Whether the matrix tile (ops::MoeConfig::matrixTile) reads experts of `m` by
+// entry (kernels/common/quant_entries.h: the grid lookup formats), whose sums
+// add a group's products in another order than the staged tile's.
+inline bool readByEntry(const Model &m) {
+  return std::any_of(m.formats.begin(), m.formats.begin() + (m.shape.sharedSlices ? 6 : 3),
+                     [](gguf_reference::Fmt f) { return splash::ops::gridLookup(f); });
+}
+
 // The weights of `m` with its routed experts copied into a floor chunk of
 // floorSlots slots and elastic chunks of chunkSlots slots each after it, the
 // last of the rest (ops::ExpertChunks): slot s, which holds expert s, at slot

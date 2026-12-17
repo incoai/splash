@@ -54,7 +54,9 @@ inline uint64_t readPages(uint64_t visibleTokens, uint32_t windowTokens) {
 // kAttentionSequenceSplits: taking a tile's splits ran a sequence of two to
 // four tiles up to 9% slower (on an M6 at 128K tokens). With a window, no
 // more than the pages it reads (a split each). It depends on the sequence
-// alone, so batching never changes a sequence's partition.
+// alone, so batching never changes a prompt chunk's partition; the dense lanes
+// of a decode step of several take the device's picks, at most these
+// (PagedAttention::addStepSplits).
 inline constexpr uint32_t kSharedSplits = 32;
 inline constexpr uint32_t kTilePagesPerSplit = 16;
 inline uint32_t attentionSplits(uint32_t tiles, uint64_t pages, uint32_t windowTokens, uint32_t pagesPerSplit) {
@@ -65,104 +67,6 @@ inline uint32_t attentionSplits(uint32_t tiles, uint64_t pages, uint32_t windowT
                                         kv::kAttentionMaximumSplits)
                  : std::clamp<uint64_t>(pages / pagesPerSplit, fewest, most));
   return windowTokens ? std::min(splits, kv::windowAttentionPages(windowTokens)) : splits;
-}
-
-// The decode law: a decode step's attention over pages split by its modeled
-// time on the device (decodePagesPerSplit), of a tile's costs fitted on each
-// GPU family (DecodeTileCosts), for the decode attentions' splits. Relative
-// attention's single pass keeps 1.7.4's rule meanwhile
-// (RelativeAttention::decodeSplits): fitted the same way, its picks missed
-// the best splits of steps of lanes over long histories by up to 5.6% (a
-// 10-core M4) and 11% (a 12-core M6) where that rule's took them, which the
-// waves leave unexplained; it joins the law once they are.
-//
-// The modeled time of a decode step's attention over pages (ns): its
-// `threadgroups` threadgroups of `tile` in waves of the ones the GPU keeps
-// resident (residentPerFourCores every four cores), the last wave of the
-// rest; a wave takes a split's fixed time and its pages (`per`) a page's
-// time each, a page more for the other threadgroups on its busiest core and,
-// given the GPU's bytes a second, for the wave's pages' share of them
-// (`pageBytes` each); the last wave, which holds the lanes' last splits,
-// their biased pages' (`biased`) bias too; then the longest lane's `splits`
-// splits' combine. Past the resident threadgroups, threadgroups of many
-// pages lose the waves' synchrony (tile.queuePages): of `per` pages each,
-// per / (per + queuePages) of the step's time is a queue's, a split's fixed
-// time, the threadgroups' pages over the resident ones at a full wave's page
-// time, and then the last split's threadgroup's, its bias too, and the
-// combine.
-inline uint64_t decodePassNanoseconds(const DecodeTileCosts &tile, uint32_t cores, uint64_t memoryBytesPerSecond,
-                                      uint64_t pageBytes, uint64_t threadgroups, uint64_t splits, uint64_t per,
-                                      uint64_t biased, bool int8Queries) {
-  const uint64_t resident = std::max<uint64_t>(uint64_t{tile.residentPerFourCores} * cores / 4, 1);
-  // A page's time for a threadgroup of a wave of `live` threadgroups.
-  const auto pageOf = [&](uint64_t live) {
-    const uint64_t busiest = (live + cores - 1) / cores;
-    uint64_t page = (int8Queries ? tile.int8PageNs : tile.pageNs) + (busiest - 1) * tile.corePageNs;
-    if (memoryBytesPerSecond)
-      page += live * pageBytes * tile.dramSharePermille * 1'000'000 / memoryBytesPerSecond;
-    return page;
-  };
-  uint64_t ns = splits * tile.combineNs;
-  for (uint64_t left = threadgroups; left;) {
-    const uint64_t live = std::min(left, resident);
-    left -= live;
-    ns += tile.splitNs + per * pageOf(live) + (left ? 0 : biased * tile.biasNs);
-  }
-  if (threadgroups <= resident || !tile.queuePages) return ns;
-  const uint64_t threadgroup = per * pageOf(resident);
-  const uint64_t queue = tile.splitNs + threadgroups * threadgroup / resident + threadgroup + biased * tile.biasNs +
-                         splits * tile.combineNs;
-  return (ns * tile.queuePages + queue * per) / (per + tile.queuePages);
-}
-
-// A decode step's attention over pages (decodePagesPerSplit): each lane's
-// pages (`lanePages`, a lane's groups each read them), a lane's split's
-// threadgroups (`groupsPerLane`: its KV heads, or their parts), the bytes of a
-// page a threadgroup reads, the longest lane's biased pages (relative
-// attention's: within its bias's extent; 0 for an attention without a bias),
-// the kernel's most splits, and the pages a split reads from which it scores
-// INT8 queries (kNever: none).
-struct DecodePages final {
-  std::span<const uint64_t> lanePages;
-  uint32_t groupsPerLane = 0;
-  uint64_t pageBytes = 0;
-  uint64_t biasedPages = 0;
-  uint32_t mostSplits = 1;
-  uint32_t int8FromPages = UINT32_MAX;
-};
-
-// A decode step's splits (decodePagesPerSplit): the pages each split reads, a
-// lane taking ceil(pages / per) of them, and the step's modeled time (ns).
-struct DecodeSplits final {
-  uint64_t per = 0;
-  uint64_t nanoseconds = 0;
-};
-
-// The pages each split of a decode step's lanes reads: the count whose
-// modeled time (decodePassNanoseconds) is least, ties to the fewest splits,
-// among the counts the longest lane's splits give, at most pages.mostSplits
-// of them; a lane's splits so depend on the step's lanes.
-inline DecodeSplits decodePagesPerSplit(const DecodeTileCosts &tile, const DecodePages &pages, uint32_t cores,
-                                        uint64_t memoryBytesPerSecond) {
-  if (pages.lanePages.empty() || !cores || !pages.groupsPerLane || !tile.residentPerFourCores || !pages.mostSplits)
-    throw std::invalid_argument("a decode step's splits take its lanes, its tile and a device's cores");
-  const uint64_t longest =
-      std::max<uint64_t>(*std::max_element(pages.lanePages.begin(), pages.lanePages.end()), 1);
-  DecodeSplits best{longest, std::numeric_limits<uint64_t>::max()};
-  uint64_t previous = 0;
-  for (uint64_t splits = 1; splits <= std::min<uint64_t>(longest, pages.mostSplits); ++splits) {
-    const uint64_t per = (longest + splits - 1) / splits;
-    if (per == previous) continue;
-    previous = per;
-    uint64_t threadgroups = 0;
-    for (const uint64_t lane : pages.lanePages)
-      threadgroups += uint64_t{pages.groupsPerLane} * std::max<uint64_t>((lane + per - 1) / per, 1);
-    const uint64_t ns = decodePassNanoseconds(tile, cores, memoryBytesPerSecond, pages.pageBytes, threadgroups,
-                                              (longest + per - 1) / per, per, std::min(per, pages.biasedPages),
-                                              per >= pages.int8FromPages);
-    if (ns < best.nanoseconds) best = {per, ns};
-  }
-  return best;
 }
 
 // The command's sequences' bounds and staging: each sequence's first staged
@@ -224,6 +128,37 @@ inline SplashAttentionSequence sequenceRows(const kv::ChunkedPrefillParams &chun
 inline void placeTiles(kv::AttentionParams &params, uint32_t d, uint32_t first, uint32_t tiles) {
   params.sequence[d].first_tile = first;
   std::fill_n(params.tile_sequence + first, tiles, static_cast<uint8_t>(d));
+}
+
+// A dense dispatch's splits (SplashAttentionSplits) as its host lists them,
+// its sequences' tiles and split counts placed: those of every part of its
+// tiles, every part's first, then the second of every part that takes two, and
+// so on. Listed a sequence after another, whose short last splits then run amid
+// the others' whole ones, two lanes' eight splits each took 14% longer (the 35B
+// after 4,096 tokens, a 10-core M4).
+inline SplashAttentionSplits listSplits(const kv::AttentionParams &params, uint32_t kvHeads, uint32_t parts) {
+  SplashAttentionSplits splits{};
+  for (uint32_t s = 0; s < params.sequences; ++s) {
+    splits.first_slot[s] = params.sequence[s].first_slot;
+    splits.split_count[s] = params.sequence[s].split_count;
+  }
+  uint32_t listed = 0;
+  for (uint32_t split = 0, before = UINT32_MAX; listed != before; ++split) {
+    before = listed;
+    for (uint32_t part = 0; part < params.tiles * parts; ++part) {
+      const uint8_t s = params.tile_sequence[part / parts];
+      if (split >= params.sequence[s].split_count) continue;
+      if (listed == SPLASH_ATTENTION_LISTED_SPLITS)
+        throw std::invalid_argument("a dense attention dispatch takes more splits than it lists");
+      splits.sequence[listed] = s;
+      splits.part[listed] = static_cast<uint16_t>(part - params.sequence[s].first_tile * parts);
+      splits.index[listed++] = static_cast<uint8_t>(split);
+    }
+  }
+  splits.threadgroups[0] = kvHeads;
+  splits.threadgroups[1] = listed;
+  splits.threadgroups[2] = 1;
+  return splits;
 }
 
 // A command's rows (AttentionRows) of its sequences: at least a row, at most

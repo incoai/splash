@@ -221,15 +221,16 @@ public:
       std::span<const kv::ChunkedPrefillParams> sequences, kv::Layout layout);
   // The workspace of `slots` tile splits, as PagedAttention::workspace; and
   // those the runtime allocates, as ExecutionPlans::sequenceAttentionWorkspace
-  // and laneAttentionWorkspace size the paged attention's: a prompt
+  // and stepAttentionWorkspace size the paged attention's: a prompt
   // sequence's (kAttentionSequenceSplits, any one sequence's splits) and a
-  // decode lane's (kv::kAttentionMaximumSplits; a step's lanes add theirs).
+  // decode step's of `lanes` lanes, kv::kAttentionMaximumSplits each, up to
+  // kAttentionLanes of them at once.
   [[nodiscard]] static AttentionWorkspace workspace(uint32_t slots, kv::Layout layout);
   [[nodiscard]] static AttentionWorkspace sequenceWorkspace(kv::Layout layout) {
     return workspace(kAttentionSequenceSplits, layout);
   }
-  [[nodiscard]] static AttentionWorkspace laneWorkspace(kv::Layout layout) {
-    return workspace(kv::kAttentionMaximumSplits, layout);
+  [[nodiscard]] static AttentionWorkspace stepWorkspace(kv::Layout layout, uint32_t lanes) {
+    return workspace(std::min(lanes, kAttentionLanes) * kv::kAttentionMaximumSplits, layout);
   }
 
   // The plan of a command's sequences, whose dispatches each fit `capacity`:
@@ -264,7 +265,11 @@ public:
   // scoring bf16 queries, though over 8,192 tokens 5 ran 5% faster than 4 (280
   // against 294); two lanes' in 4 and 7 (61.4, 39.3). A lane's splits so depend
   // on the step's lanes, and with them its rows' sums' order; one lane's are
-  // those it took alone.
+  // those it took alone. The modeled time the device picks the dense tile's by
+  // (kernels/shared/attention_splits.metal), its costs fitted to this tile in
+  // the same way, missed the best splits of steps of lanes over long histories
+  // by up to 5.6% (a 10-core M4) and 11% (a 12-core M6) where this rule takes
+  // them, which its waves leave unexplained.
   [[nodiscard]] static uint32_t decodeSplits(uint64_t pages, uint32_t laneCap, uint32_t lanes,
                                              const AttentionCalibration &calibration);
   // The most history splits of each lane's tile of `laneCap` rows in a

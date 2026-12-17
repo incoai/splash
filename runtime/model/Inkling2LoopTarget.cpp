@@ -536,7 +536,7 @@ QwenTargetScratchBytes qwenTargetScratchBytes(const Inkling2LoopLayout &layout, 
 
 ops::AttentionWorkspace qwenTargetAttentionWorkspace(const Inkling2LoopLayout &, const ops::ExecutionPlans &,
                                                      const QwenTargetGeometry &geometry, ops::StepKind step) {
-  return step == ops::StepKind::Decode ? ops::RelativeAttention::laneWorkspace(geometry.kvLayout)
+  return step == ops::StepKind::Decode ? ops::RelativeAttention::stepWorkspace(geometry.kvLayout, geometry.lanes)
                                        : ops::RelativeAttention::sequenceWorkspace(geometry.kvLayout);
 }
 

@@ -47,27 +47,25 @@ kernel void gguf_prefill_int8_quantize(device const bfloat *input [[buffer(0)]],
   Int8Rows::write(codes, scales, p.input_size, p.storage_rows, g, row, lane, x[0], x[1]);
 }
 
-// The (column tile, row tile) of tile index `at` of grid.x column tiles by grid.y row tiles:
-// GGUF_PREFILL_INT8_WALK row tiles take each column tile in turn before the next column tile, the last block of row
-// tiles its remainder.
-inline uint2 prefill_int8_walk(uint at, uint2 grid) {
-  constexpr uint S = GGUF_PREFILL_INT8_WALK;
-  const uint block = at / (S * grid.x), height = min(S, grid.y - block * S), i = at - block * S * grid.x;
-  return uint2(i / height, block * S + i % height);
+// The (column, row) of index `at` of a grid of threadgroups, grid.x by grid.y: runs of `down` of them take each column
+// in turn before the next column, the last block of rows its remainder.
+inline uint2 prefill_int8_walk(uint at, uint2 grid, uint down) {
+  const uint block = at / (down * grid.x), height = min(down, grid.y - block * down), i = at - block * down * grid.x;
+  return uint2(i / height, block * down + i % height);
 }
 
-// grid (GGUF_PREFILL_INT8_WALK, its tiles / GGUF_PREFILL_INT8_WALK rounded up), GGUF_PREFILL_INT8_THREADS threads:
-// threadgroup (x, y) takes tile index y GGUF_PREFILL_INT8_WALK + x of the column tiles by the chunk's row tiles of
-// GGUF_PREFILL_INT8_ROWS (prefill_int8_walk), and those past the tiles none. A run of 16 threadgroups along x is so one
-// column tile's row tiles of a block, whatever the column count; a grid of (column tiles, row tiles) would keep them
-// together only where the column tiles are a multiple of 16. Every kernel takes up to three segments of its format
-// (GgufPrefillInt8Params), as the plain bf16 prefill kernel does (kernels/common/gguf_segments.h), so the segments of a
-// fused projection that share a format run as one dispatch; a single tensor is one segment. The tiles take the segments
-// in turn, each segment's tiles on a walk of their own: one walk over all of their column tiles would come back to a
-// column tile's weights for the next block only after every segment's. Bindings: the codes, the segments' planes
-// (GGUF_SEGMENTS), output, aux (the residual or the gate, the output for the plain epilogue, which reads none), the
-// scales, then GgufPrefillInt8Params. The plain kernel's _f32 instance writes the fp32 sums of a projection whose LoRA
-// update a kernel after it adds (ops::Linear::add, lora_tile).
+// grid (GGUF_PREFILL_INT8_GRID, its threadgroups / GGUF_PREFILL_INT8_GRID rounded up), threads a simdgroup a tile: a
+// threadgroup of params.stack row tiles holds that many tiles down one column of 32, and one of a single row tile
+// GGUF_PREFILL_INT8_SIMDGROUPS tiles across it (ops::int8PrefillStack; the stack divides the chunk's row tiles, so none
+// of its simdgroups idles). Threadgroup (x, y) takes index y GGUF_PREFILL_INT8_GRID + x of the chunk's, and those past
+// them none: down a column of threadgroups params.walk row tiles at a time (prefill_int8_walk). Every kernel
+// takes up to three segments of its format (GgufPrefillInt8Params), as the plain bf16 prefill kernel does
+// (kernels/common/gguf_segments.h), so the segments of a fused projection that share a format run as one dispatch; a
+// single tensor is one segment. The threadgroups take the segments in turn, each segment's on a walk of their own: one
+// walk over all of their columns would come back to a column's weights for the next block only after every segment's.
+// Bindings: the codes, the segments' planes (GGUF_SEGMENTS), output, aux (the residual or the gate, the output for the
+// plain epilogue, which reads none), the scales, then GgufPrefillInt8Params. The plain kernel's _f32 instance writes
+// the fp32 sums of a projection whose LoRA update a kernel after it adds (ops::Linear::add, lora_tile).
 #define GGUF_PREFILL_INT8_KERNEL(F, f, ep, Ep, Out)                                                                    \
   kernel void gguf_prefill_int8_##f##_##ep(                                                                            \
       device const char *codes [[buffer(0)]], GGUF_SEGMENTS, device Out *output [[buffer(10)]],                        \
@@ -75,16 +73,17 @@ inline uint2 prefill_int8_walk(uint at, uint2 grid) {
       constant GgufPrefillInt8Params &params [[buffer(13)]], uint2 tid [[threadgroup_position_in_grid]],               \
       ushort lane [[thread_index_in_simdgroup]], ushort simd_group [[simdgroup_index_in_threadgroup]]) {               \
     constant GgufPrefillSegmentsParams &p = params.segments;                                                           \
-    const uint rows = (p.rows + GGUF_PREFILL_INT8_ROWS - 1) / GGUF_PREFILL_INT8_ROWS,                                  \
-               tiles[3] = {p.cols[0] / GGUF_TILE_COLUMNS * rows, p.cols[1] / GGUF_TILE_COLUMNS * rows,                 \
-                           p.cols[2] / GGUF_TILE_COLUMNS * rows},                                                      \
-               at = tid.y * GGUF_PREFILL_INT8_WALK + tid.x;                                                            \
-    if (at >= tiles[0] + tiles[1] + tiles[2]) return;                                                                  \
-    GGUF_SEGMENT_OF(at, tiles, 1u);                                                                                    \
-    prefill_int8_tile<F, Ep>(codes, scales, w0, w1, meta, output, aux,                                                 \
-                             {p.input_size, p.rows, params.storage_rows, p.out_stride, p.offset[s],                    \
-                              params.plane_input_size},                                                                \
-                             prefill_int8_walk(local, uint2(p.cols[s] / GGUF_TILE_COLUMNS, rows)), lane, simd_group);  \
+    const uint stack = params.stack, across = stack == 1 ? GGUF_PREFILL_INT8_SIMDGROUPS : 1,                           \
+               width = GGUF_TILE_COLUMNS / GGUF_PREFILL_INT8_SIMDGROUPS * across,                                      \
+               rows = (p.rows + GGUF_PREFILL_INT8_ROWS * stack - 1) / (GGUF_PREFILL_INT8_ROWS * stack),                \
+               groups[3] = {p.cols[0] / width * rows, p.cols[1] / width * rows, p.cols[2] / width * rows},             \
+               at = tid.y * GGUF_PREFILL_INT8_GRID + tid.x;                                                            \
+    if (at >= groups[0] + groups[1] + groups[2]) return;                                                               \
+    GGUF_SEGMENT_OF(at, groups, 1u);                                                                                   \
+    const uint2 group = prefill_int8_walk(local, uint2(p.cols[s] / width, rows), params.walk / stack);                 \
+    prefill_int8_tile<F, prefill_int8_early(F), Ep>(codes, scales, w0, w1, meta, output, aux,                          \
+        {p.input_size, p.rows, params.storage_rows, p.out_stride, p.offset[s], params.plane_input_size},               \
+        uint2(group.x * across + simd_group % across, group.y * stack + simd_group / across), lane);                   \
   }
 #define GGUF_PREFILL_INT8_FORMAT(F, f)                                                                                 \
   GGUF_PREFILL_INT8_KERNEL(F, f, a, EpNone, bfloat) GGUF_PREFILL_INT8_KERNEL(F, f, a_f32, EpNone, float)               \

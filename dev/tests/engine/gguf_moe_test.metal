@@ -6,6 +6,7 @@
 // kernels/common/softcapped_swiglu.h) writes bf16(Activation::value(bf16(up), gate)) instead.
 #pragma clang fp reassociate(off)
 #include "metal/kernels/common/moe_gguf_expert_tile.h"
+#include "metal/kernels/common/quant_entries.h"
 #include "metal/kernels/common/softcapped_swiglu.h"
 
 // The one format a reference tile decodes, its kernel's choice (moe_gguf_expert_tile's Formats).
@@ -27,6 +28,36 @@ kernel void gguf_moe_test_partial(device coherent(device) bfloat *input [[buffer
                                    lane, lane, 0, 2, 0, acc, gguf_moe_test_format<FmtBF1664>(),
                                    moe_tile_input_rows<8, true>(3));
   gguf_elements(acc, [&](uint r, uint c, float v) { output[r * 32 + c] = v; });
+}
+
+// The 32 values of group `at.x` of row `at.y` of a tensor of p.y groups a row in format p.x, a grid lookup one, by
+// chunk (dequant32_chunks) and by entry (kernels/common/quant_entries.h).
+kernel void gguf_moe_test_entries(device uchar *w0 [[buffer(0)]], device uchar *w1 [[buffer(1)]],
+                                  device uchar *meta [[buffer(2)]], device half4 *chunks [[buffer(3)]],
+                                  device half4 *entries [[buffer(4)]], constant uint2 &p [[buffer(5)]],
+                                  uint2 at [[thread_position_in_grid]]) {
+  quant_format_switch(p.x, [&](auto format) {
+    using F = decltype(format);
+    if constexpr (QuantEntries<F>::value) {
+      const uint tile = at.y / QUANT_TILE_ROWS, row = at.y % QUANT_TILE_ROWS, g = at.x;
+      device uchar *p0 = w0 + (ulong(tile * p.y + g) * QUANT_TILE_ROWS + row) * F::P0,
+                   *p1 = w1 + (ulong(tile * p.y + g) * QUANT_TILE_ROWS + row) * F::P1;
+      const typename F::Meta m = F::loadMeta(
+          meta + (ulong(tile * (p.y / F::MetaGroups) + g / F::MetaGroups) * QUANT_TILE_ROWS + row) * F::MetaBytes);
+      const ushort j = g % F::MetaGroups;
+      const ulong out = (ulong(at.y) * p.y + g) * 8;
+      dequant32_chunks<F>(F::load(p0, p1), m, j, nullptr, [&](ushort c, half4 lo, half4 hi) {
+        chunks[out + c] = lo;
+        chunks[out + 4 + c] = hi;
+      });
+      for (ushort l = 0; l < 4; ++l) {
+        half4 lo, hi;
+        QuantEntries<F>::decode(p0, p1, quant_entry_scale<F>(m, j, l), l, lo, hi);
+        entries[out + 2 * l] = lo;
+        entries[out + 2 * l + 1] = hi;
+      }
+    }
+  });
 }
 
 // A reference pass's tile in format F, out of line, as the production gate/up pass's tiles are
@@ -100,9 +131,6 @@ template [[host_name("gguf_moe_test_m32_up_s0_softcap4_25")]] kernel GgufMoeTest
     gguf_moe_test_pass<32, 0, true, SoftcappedSwiglu<4, 25>>;
 template [[host_name("gguf_moe_test_m64_gate")]] kernel GgufMoeTestPass gguf_moe_test_pass<64, 1, false>;
 template [[host_name("gguf_moe_test_m64_up")]] kernel GgufMoeTestPass gguf_moe_test_pass<64, 1, true>;
-template [[host_name("gguf_moe_test_m64_gate_s0_softcap4_25")]] kernel GgufMoeTestPass gguf_moe_test_pass<64, 0, false>;
-template [[host_name("gguf_moe_test_m64_up_s0_softcap4_25")]] kernel GgufMoeTestPass
-    gguf_moe_test_pass<64, 0, true, SoftcappedSwiglu<4, 25>>;
 // The two-K-partition decode passes' references.
 template [[host_name("gguf_moe_test_m8k2_gate")]] kernel GgufMoeTestPass gguf_moe_test_pass<8, 1, false, void, 2>;
 template [[host_name("gguf_moe_test_m8k2_up")]] kernel GgufMoeTestPass gguf_moe_test_pass<8, 1, true, void, 2>;

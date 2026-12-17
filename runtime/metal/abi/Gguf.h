@@ -18,8 +18,9 @@
 // GGUF_STAGED_ROWS rows, a decode step's or a prompt chunk's alike: two
 // simdgroups, each staging its own GGUF_STAGED_COLUMNS columns
 // GGUF_STAGED_STEP inputs at a time over 8, 16, 32, 48 or 64 rows
-// (GGUF_ROW_GROUP_ROWS); a plan of more rows runs two row groups of the tile of
-// half its rows in one dispatch, grid.z (ops::stagedRowGroups).
+// (GGUF_ROW_GROUP_ROWS); a plan of more rows runs row groups of one height in
+// one dispatch, grid.z: two of half its rows, and Apple9's decode step's of
+// more than GGUF_STAGED_ROWS three to five (ops::stagedRowGroups).
 #define GGUF_ROW_GROUP_ROWS 64u
 #define GGUF_STAGED_ROWS (2u * GGUF_ROW_GROUP_ROWS)
 #define GGUF_STAGED_COLUMNS 32u
@@ -78,6 +79,19 @@ struct GgufColumnFusedParams {
   uint32_t splits;      // K partitions of every segment
 };
 static_assert(sizeof(GgufColumnFusedParams) == 52, "GGUF column fused parameters are 52 bytes on both sides");
+// The matrix tile's (gguf_matrix_*, gguf_matrix_fused_*): the column tile's of
+// its rows, and the row groups a block of its walk holds (gguf_matrix::walk),
+// 0 all of them.
+struct GgufMatrixParams {
+  GgufColumnParams column;
+  uint32_t walk;
+};
+static_assert(sizeof(GgufMatrixParams) == 28, "GGUF matrix parameters are 28 bytes on both sides");
+struct GgufMatrixFusedParams {
+  GgufColumnFusedParams column;
+  uint32_t walk;
+};
+static_assert(sizeof(GgufMatrixFusedParams) == 56, "GGUF matrix fused parameters are 56 bytes on both sides");
 
 // The register tile's activations, Table16 (kernels/common/gguf_sgmatrix.h):
 // per eight-row tile of `width` inputs, the X^T table of width * 8 bfloat,
@@ -131,20 +145,16 @@ static_assert(sizeof(GgufPrefillSegmentsParams) == 36, "GGUF segmented prefill p
 // chunk's rows as int8 activations (gguf_int8_rows_position);
 // gguf_prefill_int8_<format>_<a|r|g> multiplies their codes by the weight codes
 // in int8 and folds each group's affine correction (each Q8_0 32-group's d) in
-// fp32. A tile is a column tile of
-// GGUF_PREFILL_INT8_SIMDGROUPS simdgroups of 32 columns by
-// GGUF_PREFILL_INT8_ROWS rows, for every format: af5g64 on 64-row tiles lost
-// to the bf16 tile at 65-96 rows (0.95x, 16-core M5 Pro, measured).
+// fp32. A simdgroup's tile is GGUF_PREFILL_INT8_ROWS rows by 32 columns,
+// GGUF_PREFILL_INT8_SIMDGROUPS of them a column tile, for every format: af5g64
+// on 64-row tiles lost to the bf16 tile at 65-96 rows (0.95x, 16-core M5 Pro,
+// measured).
 #define GGUF_PREFILL_INT8_GROUP 64u
 #define GGUF_PREFILL_INT8_SIMDGROUPS (GGUF_TILE_COLUMNS / 32u)
 #define GGUF_PREFILL_INT8_ROWS 32u
 #define GGUF_PREFILL_INT8_THREADS (GGUF_PREFILL_INT8_SIMDGROUPS * 32u)
-// Threadgroups take this many row tiles down a column tile before the next
-// column tile, so the column tile's weights stream once per 16 row tiles while
-// those tiles' activations stay cached: walking every column tile of a row tile
-// first re-streamed the weights per row tile, which left the M6's 2048-row
-// af5g64 down projection (K 17408) at 0.95x the bf16 tile (measured).
-#define GGUF_PREFILL_INT8_WALK 16u
+// The dispatch grid's width: its threadgroups in order of their index.
+#define GGUF_PREFILL_INT8_GRID 16u
 // gguf_prefill_int8_quantize: one simdgroup per (row, group), this many per
 // threadgroup; grid (group blocks, rows).
 #define GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS 8u
@@ -157,14 +167,20 @@ static_assert(sizeof(GgufPrefillInt8QuantizeParams) == 12,
               "int8 prefill quantize parameters are 12 bytes on both sides");
 // gguf_prefill_int8_<format>_<e>: up to three segments of the kernel's
 // format in one dispatch, as the plain prefill kernels take them, at every
-// epilogue; grid (16, ceil(tiles / 16)), each segment's tiles in turn on the
-// walk of GGUF_PREFILL_INT8_WALK row tiles down its column tiles.
+// epilogue; grid (GGUF_PREFILL_INT8_GRID, ceil(threadgroups / it)), each
+// segment's threadgroups in turn, `walk` row tiles down a column before the
+// next column, so that a column's weights stream once for all of them while
+// their activations stay cached: walking every column of a row tile first
+// re-streamed the weights per row tile, which left the M6's 2048-row af5g64
+// down projection (K 17408) at 0.95x the bf16 tile.
 struct GgufPrefillInt8Params {
   GgufPrefillSegmentsParams segments;
   uint32_t storage_rows;      // row stride of the scales
   uint32_t plane_input_size;  // inputs a row of the planes holds (Projection::leadingInputs), K for none
+  uint32_t walk;              // row tiles down a column before the next, at least a stack (ops::int8PrefillWalk)
+  uint32_t stack;             // row tiles a threadgroup holds (ops::int8PrefillStack)
 };
-static_assert(sizeof(GgufPrefillInt8Params) == 44, "int8 prefill parameters are 44 bytes on both sides");
+static_assert(sizeof(GgufPrefillInt8Params) == 52, "int8 prefill parameters are 52 bytes on both sides");
 // The int8 activations of `storage` rows of K inputs (ops::LinearInput::Int8),
 // which Int8Rows writes (kernels/common/int8_activations.h): the codes
 // [storage][K] in the table, a byte an input, and in the sums buffer float2
@@ -186,10 +202,10 @@ inline constexpr uint32_t gguf_int8_rows_position(uint32_t k) {
 
 // Decode tiles: the register tile, of plans of up to 32 rows where the
 // device's calibration takes it (RegisterBoundary, ops/KernelCalibration.hpp),
-// and the staged tile, of the other plans of up to 64 rows, a decode step's
-// or a prompt chunk's, and of a decode step's of 65 to 128 rows in two row
-// groups (ops::stagedRowGroups). One tensor per dispatch, over the dispatch's
-// tiles (grid.x), K partitions (grid.y) and row groups (grid.z).
+// and the staged tile, of the other plans of up to 64 rows, a decode step's or
+// a prompt chunk's, and of more in row groups (ops::stagedRowGroups). One
+// tensor per dispatch, over the dispatch's tiles (grid.x), K partitions
+// (grid.y) and row groups (grid.z).
 struct GgufDecodeParams {
   uint32_t input_size;  // K
   uint32_t splits;      // K partitions; 1 = no cross-threadgroup reduction

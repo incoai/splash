@@ -761,15 +761,16 @@ struct ExecutionLimits final {
   // A step of 64 rows bound five to eight lanes of predictable text (2K-token
   // code prompts on a 64 GB M5 Pro: 53-100% of the steps of Qwen3.6-35B-A3B
   // and Qwen3.8-27B took all 64, chat at most 48). Past 64 rows a step's
-  // projections run two row groups of the staged decode tile
-  // (ops::stagedRowGroups) and past 128 the prefill tiles, a rotated PQ2_0
-  // unit's the int8 decode tiles' row groups, and its head passes of 64 rows
-  // up to 128 (ops::headPassRows), every one on a decode step's plans
-  // (ops::StepKind), which take no int8 prefill path at any rows: a lane's
-  // logits keep their precision whatever the other lanes' load, but where a
-  // rotated PQ2_0 unit's plan stores fewer than 16 rows (one or two rows on
-  // the column tile, three to eight split: a lone lane's short step, a head's
-  // short last pass), which keeps bf16 activations.
+  // projections run row groups of the decode tiles (ops::matrixRowGroups,
+  // Apple9's ops::stagedRowGroups) and past those tiles' rows (up to 128 to
+  // 448, KernelSelection.cpp) the prefill tile, a rotated PQ2_0 unit's the
+  // int8 decode tiles' row groups, and its head, off the matrix tile, passes
+  // of 64 rows up to 128 (ops::headPassRows), every one on a decode step's
+  // plans (ops::StepKind), which take no int8 prefill path at any rows: a
+  // lane's logits keep their precision whatever the other lanes' load, but
+  // where a rotated PQ2_0 unit's plan stores fewer than 16 rows (one or two
+  // rows on the column tile, three to eight split: a lone lane's short step, a
+  // head's short last pass), which keeps bf16 activations.
   static constexpr uint32_t maximumStepRows = SPLASH_MAXIMUM_STEP_ROWS;
   [[nodiscard]] static constexpr uint32_t stepRows(uint32_t lanes) noexcept {
     return std::min(lanes * targetVerifyRows, maximumStepRows);

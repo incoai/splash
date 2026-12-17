@@ -192,10 +192,11 @@ private:
 //
 // Prefill takes the ready lanes of the most urgent priority. Within it the
 // lane of the fewest remaining rows leads, ties in submission order, but for
-// an overdue request, which leads, the oldest first: one that prefill
-// commands of its priority serving later arrivals and not it, with a lane or
-// waiting for one, took overdueAfter() from, less its rows' share of the
-// commands that served it; at one lane every request. A long prompt, one a
+// an overdue request, which leads, the oldest first: one that turns of its
+// priority serving later arrivals and not it, each a prefill command and the
+// decode cycles before it, took overdueAfter() from while it waited, with a
+// lane or for one, less its rows' share of the time of the
+// turns that served it; at one lane every request. A long prompt, one a
 // command of its own leaves short of its end, is overdue only while the units
 // overdue long prompts lead ahead of lanes that would lead them otherwise,
 // ready lanes or starts left waiting with a lane free or a lower priority's to
@@ -228,9 +229,9 @@ private:
 // passes too.
 class Scheduler final {
 public:
-  // The most lanes whose other lanes' units of G a request waits out before
-  // it is overdue (overdueAfter): 63 at 64 lanes would hold a prompt back
-  // 31.5 s at the default G.
+  // The most lanes whose other lanes' turns a request waits out before it is
+  // overdue (overdueAfter): 63 at 64 lanes would hold a prompt back 47 s at
+  // the default G and decode share.
   static constexpr uint32_t kOvertakeLanes = 8;
 
   Scheduler(SchedulerConfig config, const model::PrefillWorkSource &work);
@@ -360,12 +361,15 @@ private:
     DecodeStage decodeStage = DecodeStage::Regular;
     uint64_t order = 0;
     uint64_t lastDecodeDispatch = 0;
-    // The time prefill commands of its priority that served later arrivals
-    // and not it took, less its rows' share of those that served it, never
-    // below none; none again at its prompt's end or a change of its priority.
-    // At overdueAfter() it is overdue, a long prompt only within the
-    // long-prompt share (lane).
+    // The time later arrivals' turns took from it, less its rows' share of
+    // its own turns, never below none; none again at its prompt's end or a
+    // change of its priority. A turn is a prefill command of its priority and
+    // the decode cycles it waited out before it (overtake). At overdueAfter()
+    // it is overdue, a long prompt only within the long-prompt share (lane).
     double overtaken = 0.0;
+    // The time of its priority's decode cycles that ended while it waited to
+    // prefill, since the last turn of its priority: the next one's.
+    double waitedDecode = 0.0;
     // The prompt position its committed rows reach in prefillRows, never
     // short of promptProcessed, which rows planned again after their command
     // was abandoned between its passes do not pass; a resume's replay counts
@@ -401,6 +405,8 @@ private:
   [[nodiscard]] Request &get(uint64_t requestId);
   [[nodiscard]] const Request &get(uint64_t requestId) const;
   [[nodiscard]] static bool terminal(Phase phase) noexcept;
+  // Whether it has prompt rows to run, with a lane or waiting for one.
+  [[nodiscard]] static bool waitsToPrefill(const Request &request) noexcept;
   [[nodiscard]] static bool byPriorityThenOrder(const Request *a,
                                                 const Request *b) noexcept;
   [[nodiscard]] static bool samePlan(const BatchPlan &a, const BatchPlan &b) noexcept;
@@ -419,11 +425,12 @@ private:
   // The most rows a command of the lane alone holds: the model's command
   // rows where it groups, else a chunk.
   [[nodiscard]] uint32_t groupRows(const Lane &lane) const;
-  // A full batch's other lanes' units of G, of at most kOvertakeLanes lanes,
-  // whatever time contended units are cut to (unitMilliseconds): a request
-  // later arrivals' commands took so long from is overdue.
+  // A full batch's other lanes' turns, of at most kOvertakeLanes lanes, each
+  // a unit of G, whatever time contended units are cut to (unitMilliseconds),
+  // and the decode it owes: a request later arrivals' turns took so long from
+  // is overdue.
   [[nodiscard]] double overdueAfter() const noexcept {
-    return (std::min(config_.limits.lanes, kOvertakeLanes) - 1) * config_.decodeGapMilliseconds;
+    return (std::min(config_.limits.lanes, kOvertakeLanes) - 1) * config_.decodeGapMilliseconds * (1.0 + decodeShare_);
   }
   // The rows of an uncontended command of the lane: a chunk, or a group's.
   [[nodiscard]] uint32_t ownRows(const Lane &lane) const;
@@ -486,11 +493,11 @@ private:
   // whose memory lands; none where it does not wait (waitsUntil).
   [[nodiscard]] std::optional<double> waitsForDecoders(const BatchPlan &prefill, const PlanInputs &in) const;
   // A prefill command's time, at its last pass where it is finite and above
-  // none, whether or not it sizes later commands: taken from the requests it
-  // passed over, its rows' share given back to each of its lanes
-  // (Request::overtaken), and its long-prompt share added to the credit, all
-  // of it taken, and counted, where an overdue long prompt took the unit from
-  // that share (longPromptCredit_).
+  // none, whether or not it sizes later commands: with the decode cycles
+  // before it, taken from the requests it passed over, its rows' share given
+  // back to each of its lanes (Request::overtaken); and alone, its long-prompt
+  // share added to the credit, all of it taken, and counted, where an overdue
+  // long prompt took the unit from that share (longPromptCredit_).
   void overtake(const BatchPlan &plan, RequestPriority priority);
   // Debt is owed only to requests that decode or wait for a mask: once the
   // last one leaves, a later decoder starts without it.

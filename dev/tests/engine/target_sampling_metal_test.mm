@@ -3593,7 +3593,7 @@ void childTestsUnderAFloor(MetalBackend &backend, const SamplingPolicy &policy, 
 // one with probability 4.7e-4 (the chi-square tail past nu + 5 sqrt(2 nu)),
 // all five below 2.4e-3; the seeds are fixed, so a passing run repeats.
 void childTestsOfTheSelectorsDraws(MetalBackend &backend, const SamplingPolicy &policy) {
-  constexpr uint32_t vocabulary = 1003, kRuns = 1500, kTreeRows = 3, kDraftRows = SPLASH_DRAFT_QUERY_ROWS;
+  constexpr uint32_t vocabulary = 1003, kRuns = 1500, kTreeRows = 3, kProposals = SPLASH_DRAFT_PROPOSAL_TOKENS;
   constexpr uint32_t kRank = SPLASH_DRAFT_SELECTOR_RANK;
   Sampling sampling(vocabulary);
   const DraftSelector selector(vocabulary);
@@ -3620,12 +3620,12 @@ void childTestsOfTheSelectorsDraws(MetalBackend &backend, const SamplingPolicy &
     return buffer;
   };
   DraftSelectorBuffers trees{};
-  trees.logits = allocate(backend, uint64_t{kLanes} * kDraftRows * vocabulary * sizeof(float));
+  trees.logits = allocate(backend, uint64_t{kLanes} * kProposals * vocabulary * sizeof(float));
   trees.partialIds = allocate(backend, workspace.partialIdsBytes);
   trees.partialValues = allocate(backend, workspace.partialValuesBytes);
   trees.candidates = batch.buffers.candidates;
   trees.unary = allocate(backend, workspace.unaryBytes);
-  trees.selectorHidden = bfloat(uint64_t{kLanes} * kDraftRows * kRank);
+  trees.selectorHidden = bfloat(uint64_t{kLanes} * kProposals * kRank);
   trees.chainTokens = allocate(backend, uint64_t{kLanes} * SPLASH_TREE_CHAIN_TOKENS * sizeof(uint32_t));
   trees.chainRates =
       allocate(backend, uint64_t{kLanes} * SPLASH_TREE_CHAIN_TOKENS * SPLASH_TREE_AGREEMENTS * sizeof(float));
@@ -3642,11 +3642,11 @@ void childTestsOfTheSelectorsDraws(MetalBackend &backend, const SamplingPolicy &
   trees.verifySources = batch.buffers.verifySources;
   const DraftCodebooks codebooks{bfloat(uint64_t{vocabulary} * kRank), bfloat(uint64_t{vocabulary} * kRank)};
   auto *draft = static_cast<float *>(trees.logits.contents());
-  std::fill_n(draft, uint64_t{kLanes} * kDraftRows * vocabulary, -30.0F);
+  std::fill_n(draft, uint64_t{kLanes} * kProposals * vocabulary, -30.0F);
   for (uint32_t lane = 0; lane < kLanes; ++lane)
     for (uint32_t i = 0; i < kCandidates; ++i) {
-      draft[(uint64_t{lane} * kDraftRows + 1) * vocabulary + t.first.ids[i]] = std::log(float(t.first.q[i]));
-      draft[(uint64_t{lane} * kDraftRows + 2) * vocabulary + t.second[0].ids[i]] = std::log(float(t.second[0].q[i]));
+      draft[uint64_t{lane} * kProposals * vocabulary + t.first.ids[i]] = std::log(float(t.first.q[i]));
+      draft[(uint64_t{lane} * kProposals + 1) * vocabulary + t.second[0].ids[i]] = std::log(float(t.second[0].q[i]));
     }
   const StepRows step{kLanes, kLanes * kTreeRows, kNarrowLaneRows};
   std::array<uint32_t, kLanes> limits{};
@@ -3668,7 +3668,8 @@ void childTestsOfTheSelectorsDraws(MetalBackend &backend, const SamplingPolicy &
       lanes.push_back({7, 2, 0, 3, DraftCalibration{}, policy.temperature,
                        uint64_t{random.next()} << 32 | random.next()});
     CommandGraph layout;
-    selector.add(layout, trees, codebooks, DraftVocabulary{}, vocabulary, lanes, SPLASH_DRAFT_SAMPLING_MOST_SHARDS);
+    selector.add(layout, trees, codebooks, DraftLogits::of({}, vocabulary, vocabulary, kLanes), lanes,
+                 SPLASH_DRAFT_SAMPLING_MOST_SHARDS);
     DraftSelector::addVerifyRows(layout, trees, step);
     static_cast<void>(backend.submitCommandAsync(layout.dispatches()).wait());
     // Each row's logits: its tree row's, the anchor's, a child's or a

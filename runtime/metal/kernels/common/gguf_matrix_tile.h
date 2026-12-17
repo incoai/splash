@@ -12,7 +12,7 @@ using namespace mpp::tensor_ops;
 // simdgroups along K over the same GGUF_COLUMN_COLUMNS columns, whose simdgroups run matmul2d(16, 32, 16) on
 // fragments of 16 rows instead of a lane's FMAs: each lane decodes the chunks its right-operand elements hold from the
 // planes into registers (dequant_chunk) and MPP reads the rows from device memory, with no stage and no barrier in the
-// K loop. A decode step of 3 to 64 rows costs its fragments' 16 rows each, so 9 rows cost what 16 do and 3 what 16 do.
+// K loop. A plan costs the 16 rows of each fragment its rows fill, so 3 rows cost what 16 do.
 // Includers set `#pragma clang fp reassociate(off)` first.
 
 constant constexpr ushort kMatrixFragmentRows = 16, kMatrixStep = 16;
@@ -27,7 +27,7 @@ inline ushort2 matrix_coord(ushort lane) {
 }
 
 // A simdgroup's sums over the groups g_begin, g_begin + stride, ... below g_end of K of the 32 columns from `column0`
-// for Fragments fragments of 16 rows of `x` (rows [0, 16 Fragments) of a matrix of K inputs a row, which MPP reads from
+// for Fragments (one or two) fragments of 16 rows of `x` (rows [0, 16 Fragments) of a matrix of K inputs a row, which MPP reads from
 // device memory), fragment by fragment: fold(f, elements) for each, where elements(write) hands write(row, column,
 // sum) the lane's sums of fragment f (row within the fragment), so the caller can meet its simdgroups' barriers around
 // them. Every row's sums are its own. Per group a lane loads and decodes the chunk of each of its four columns its
@@ -53,16 +53,13 @@ inline void matrix_sums(device const bfloat *x, uint input_size, device uchar *w
   auto first = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
   auto second = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
   auto slice = step(0, 0);
-  // A cooperative tensor is no array element: the fragments' sums are four tensors, those past Fragments unused.
+  // A cooperative tensor is no array element: the fragments' sums are two tensors, the second unused at one fragment.
+  static_assert(Fragments == 1 || Fragments == 2, "a simdgroup holds one or two fragments' sums");
   auto s0 = op.template get_destination_cooperative_tensor<decltype(slice), decltype(first), float>();
   auto s1 = op.template get_destination_cooperative_tensor<decltype(slice), decltype(first), float>();
-  auto s2 = op.template get_destination_cooperative_tensor<decltype(slice), decltype(first), float>();
-  auto s3 = op.template get_destination_cooperative_tensor<decltype(slice), decltype(first), float>();
   const auto each = [&](auto fn) __attribute__((always_inline)) {
     fn(ushort(0), s0);
     if constexpr (Fragments > 1) fn(ushort(1), s1);
-    if constexpr (Fragments > 2) fn(ushort(2), s2);
-    if constexpr (Fragments > 3) fn(ushort(3), s3);
   };
   each([&](ushort, thread auto &sums) __attribute__((always_inline)) {
 #pragma unroll

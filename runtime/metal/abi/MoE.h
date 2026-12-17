@@ -261,10 +261,10 @@ static_assert(sizeof(MoeGatherInt8Params) == 16,
 // The gate and up passes in one (moe_expert_gguf_m<rows>_gate_up[_mixed]):
 // their sizes, expert count, floor and chunk slots, as MoeGgufExpertParams
 // holds them, and each pass's routed and shared formats. Gate reads
-// projection 0 and up projection 1 of the same chunk. A narrow step's pass
-// (ops::MoePlan::narrow) reads its input_rows rows in place, grouped row g
-// the row of route grouped_routes[g], route / routes_per_row; input_rows is
-// 0 for a pass that reads the grouped rows the gather wrote.
+// projection 0 and up projection 1 of the same chunk. A pass that reads its
+// step's input_rows rows in place (ops::MoePlan::readsInPlace) takes grouped
+// row g's from the row of route grouped_routes[g], route / routes_per_row;
+// input_rows is 0 for a pass that reads the grouped rows the gather wrote.
 struct MoeGgufGateUpParams {
   uint32_t input_size;
   uint32_t output_size; // per expert

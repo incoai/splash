@@ -6,21 +6,23 @@
 //
 // A lane count's steps fall into classes (ops::ExecutionPlans::
 // decodeRowClasses, split at the lane cap's eight rows a lane): inside one
-// the kernels a step runs do not change. A dense target's class is flat
-// (Qwen3.8-27B on a 48 GB M5 Pro, four lanes: 24 rows to 32 cost 3.5% more,
-// while 16 to 24, crossing 17, cost 26%), so it costs what a step of its last
-// rows does, its point, and a step fills the class it takes. A class whose
-// cost rises with its rows, a MoE target's, since its routed experts grow
-// with them (Qwen3.8-Flash-Next's one lane routes 17 experts a layer at two
-// rows and 43 at eight; Qwen3.6-35B-A3B's row costs 0.86 ms at 4 rows and
-// 0.41 at 32), is measured at its first and last rows, and a step inside it
-// costs the line between them: at its last rows' cost alone, five certain
-// rows of Flash-Next's thinking end lost to two (measured while the table
-// priced its streamed store too; such a store's cycles now take CostLine).
-// The
-// points are measured before the runtime serves, by forced steps of lanes of
-// its own (Runtime::warmupDecodeBatch), each the median of its replays, and
-// stay as measured.
+// the kernels a step runs do not change. A dense target's class costs what a
+// step of its last rows does, its point, and a step fills the class it takes:
+// it is flat where the projections compute whole tiles (Qwen3.8-27B on a 48 GB
+// M5 Pro, four lanes: 24 rows to 32 cost 3.5% more, while 16 to 24, crossing
+// 17, cost 26%), and where the matrix tile's cost steps inside it, at every 16
+// rows past 64, those steps change hardly a cycle's choice
+// (ops::ExecutionPlans::decodeRowClasses). A class whose cost rises with its
+// rows, a MoE target's, since its routed experts grow with them
+// (Qwen3.8-Flash-Next's one lane routes 17 experts a layer at two rows and 43
+// at eight; Qwen3.6-35B-A3B's row costs 0.86 ms at 4 rows and 0.41 at 32), is
+// measured at its first and last rows, and a step inside it costs the line
+// between them: at its last rows' cost alone, five certain rows of
+// Flash-Next's thinking end lost to two (measured while the table priced its
+// streamed store too; such a store's cycles now take CostLine). The points are
+// measured before the runtime serves, by forced steps of lanes of its own
+// (Runtime::warmupDecodeBatch), each the median of its replays, and stay as
+// measured.
 //
 // A start measures the tables of the widths it warms
 // (ExecutionLimits::measuredLanes): each lane count up to eight, then 16, 32

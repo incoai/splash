@@ -36,6 +36,10 @@ std::array<uint64_t, targetTensorCount> targetTensorBytes(const QwenTargetGeomet
       bytesFor<uint16_t>(uint64_t{target.attentionQueryHeads} * stagedRows * target.attentionHeadDimension));
   put(TargetTensor::AttentionPartials, shape.attention.partialsBytes);
   put(TargetTensor::AttentionStatistics, shape.attention.statisticsBytes);
+  if (shape.stepSplits) {
+    put(TargetTensor::AttentionSplits, sizeof(SplashAttentionSplits));
+    if (target.kvLayout.windowTokens) put(TargetTensor::WindowedAttentionSplits, sizeof(SplashAttentionSplits));
+  }
   put(TargetTensor::AttentionHidden, bytesFor<uint16_t>(rows * target.attentionWidth));
   // The rows a mixer adds its output to, which the FFN adds to.
   if (target.mixersAddToHidden()) {
@@ -81,7 +85,8 @@ TargetRows prefillTargetRows(const RuntimeGeometry &geometry, const ops::Executi
                    // Any one sequence's splits: a chunk's sequences share the
                    // workspace in turn where they do not fit together.
                    .attention = attentionWorkspace(geometry, operators, ops::StepKind::Prefill),
-                   .moe = {}};
+                   .moe = {},
+                   .stepSplits = false};
   if (target.ffnKind == QwenFfnKind::SparseMoe)
     shape.moe = operators.moeWorkspace(target.moeShape(), target.moeRouterFormat, kPrefillRows, ops::StepKind::Prefill);
   return shape;
@@ -89,16 +94,17 @@ TargetRows prefillTargetRows(const RuntimeGeometry &geometry, const ops::Executi
 
 TargetRows decodeTargetRows(const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators) {
   const QwenTargetGeometry &target = geometry.target;
-  // The attention of up to kAttentionLanes lanes, and the MoE plan of every
-  // step of up to its most rows.
-  const ops::AttentionWorkspace lane = attentionWorkspace(geometry, operators, ops::StepKind::Decode);
-  const uint32_t attending = std::min(target.lanes, kAttentionLanes);
+  // The attention of a step of its lanes, and the MoE plan of every step of
+  // up to its most rows.
   TargetRows shape{.rows = stepStorageRows(target.stepRows()),
                    .chunks = 1,
                    .chunkRows = stepStorageRows(target.stepRows()),
                    .lanes = target.lanes,
-                   .attention = {lane.partialsBytes * attending, lane.statisticsBytes * attending},
-                   .moe = {}};
+                   .attention = attentionWorkspace(geometry, operators, ops::StepKind::Decode),
+                   .moe = {},
+                   .stepSplits = target.lanes > 1 && target.kvLayout.reads == kv::Reads::EveryPage &&
+                                 std::visit([](const auto &layout) { return layout.relativeAttention().empty(); },
+                                            geometry.layout)};
   if (target.ffnKind == QwenFfnKind::SparseMoe)
     shape.moe = operators.moeWorkspace(target.moeShape(), target.moeRouterFormat, target.stepRows(),
                                      ops::StepKind::Decode);
@@ -344,18 +350,21 @@ uint32_t draftStepLanes(const RuntimeGeometry &geometry, const ops::ExecutionPla
   uint32_t storage = rows;
   for (const auto &[output, input] : {std::pair{d.dynamicSize, d.hiddenSize}, {d.qkvSize, d.hiddenSize},
                                       {d.hiddenSize, d.attentionSize}, {d.intermediateSize, d.hiddenSize},
-                                      {d.hiddenSize, d.intermediateSize}, {d.selectorRank, d.hiddenSize},
-                                      {d.hiddenSize, d.targetHiddenSize()}, {d.contextKvSize(), d.hiddenSize}})
+                                      {d.hiddenSize, d.intermediateSize}, {d.hiddenSize, d.targetHiddenSize()},
+                                      {d.contextKvSize(), d.hiddenSize}})
     storage = std::max(storage, operators.draftLinear().storageRows(rows, draftShape(output, input)));
-  // The target's vocabulary head and the draft's view of its subset's rows,
-  // as the target's weights give them (QwenTargetGeometry::finish), in one
-  // plan or in passes.
+  // The lanes' proposal rows, packed (DFlashDraft::addHead): the selector's
+  // rows, and the target's vocabulary head and the draft's view of its
+  // subset's rows, which its blocks are planned as, as the target's weights
+  // give them (QwenTargetGeometry::finish), in one plan or in passes.
+  const uint32_t proposals = lanes * kDraftProposalTokens;
+  storage = std::max(storage, operators.draftLinear().storageRows(proposals, draftShape(d.selectorRank, d.hiddenSize)));
   for (const ops::ProjectionShape &shape : t.decodeProjections)
     if (shape.inputSize == t.hiddenSize &&
         (shape.outputSize == t.vocabularySize || shape.outputSize == t.draftVocabulary.columns(t.vocabularySize) ||
          (t.narrowDraftVocabulary != ops::DraftVocabulary{} &&
           shape.outputSize == t.narrowDraftVocabulary.columns(t.vocabularySize))))
-      storage = std::max(storage, operators.decodeLinear().headStorageRows(rows, shape));
+      storage = std::max(storage, operators.decodeLinear().headStorageRows(proposals, shape));
   return (storage + kDraftRows - 1) / kDraftRows;
 }
 

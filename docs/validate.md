@@ -401,11 +401,13 @@ from each candidate of the position before (from the anchor for the first),
 and the first position's probabilities after the anchor, softcapped where
 the draft takes the head's softcap (`RuntimeInstrumentation::
 lastDraftLattice`), which a reference forward of the draft fed the same
-captured rows and ids compares with. To replay a reference's captures, pass
-`--captured-rows FILE`. The file must contain whole rows covering the prefill,
-stored as fp32 values exactly representable in bf16. An empty file is rejected.
-With `--captures yes` as well, `OUTPUT-END.captures.f32` includes the
-replacement rows the draft read. To save the target's own captures, omit `--captured-rows`.
+captured rows and ids compares with. `--captured-rows FILE` has the draft
+read FILE's rows in place of those the target captured at those positions
+(`RuntimeInstrumentation::replaceCapturedRows`), so that the draft and a
+reference's read the same rows: whole rows laid out as `--captures yes`
+writes them, each value a bf16, that cover the prefill; an empty file is
+refused. `--captures yes` beside it writes the rows the draft read, FILE's;
+to save the target's own, leave `--captured-rows` out.
 
 `python -m dev.tools.draft_golden METALLIB MODEL_ROOT GOLDEN_DIR WORK_DIR`
 grades the installed model's draft against a reference's golden vectors,
@@ -775,7 +777,7 @@ these do not excuse, notes them.
 | Store | a regrown expert unit taken back within 60 s of its regrow is counted; a second such take back within 60 s of the one before is an oscillation and fails |
 | Churn | the run lasted its load window (`--minutes`) and every client completed a request |
 | Soak | a `load --soak` level's load window in thirds, its requests and samples summarized again: of its last, the first tokens at p50 and p99, the decode gaps at p99 and the footprint outside Metal memory on average, which a leak grows, at most 10 % more than of its second, and its output tokens a second at most 10 % fewer; each of its twelve windows is read out with its first tokens at p50 and p99, decode gaps at p99, output tokens a second and requests by outcome; on average its Metal memory, that outside the KV pool's allocation and the state buffers, which a leak of Metal memory grows, and that outside the governor's accounts, its footprint outside Metal memory and its cached states, their share of the cache's bytes and the KV tokens each; and its memory pressure at its highest |
-| First token | no answered request (G8 judges unanswered ones) waited for its first token more than twice the prefill time, at the run's own rate (the tokens its answered requests prefilled over the time from the first send to the last answer), of the work the scheduler may put ahead of it: the requests in flight at its send and its own prompt, each less its cached tokens, a long request's own and the long ones in flight (more than 2,048 tokens uncached) at the run's long-prompt share of that rate (`scheduler.long_prompt_share`, 35% by default, which overdue long prompts share as they lead shorter ones, the oldest first; 1, the full rate, where the server reports none), and a full batch's other lanes' units of G, the server's lanes (`memory_plan.budget.maximum_batch_width`) less one, seven at most (1.5 s at four lanes and 3.5 s from eight lanes on at the default 500 ms), that later arrivals' prefill may take from it before it leads; a starvation guard, not a speed check |
+| First token | no answered request (G8 judges unanswered ones) waited for its first token more than twice the prefill time, at the run's own rate (the tokens its answered requests prefilled over the time from the first send to the last answer), of the work the scheduler may put ahead of it: the requests in flight at its send and its own prompt, each less its cached tokens, a long request's own and the long ones in flight (more than 2,048 tokens uncached) at the run's long-prompt share of that rate (`scheduler.long_prompt_share`, 35% by default, which overdue long prompts share as they lead shorter ones, the oldest first; 1, the full rate, where the server reports none), and a full batch's other lanes' units of G and the decode those owe, the server's lanes (`memory_plan.budget.maximum_batch_width`) less one, seven at most (2.25 s at four lanes and 5.25 s from eight lanes on at the default 500 ms and decode share), that later arrivals' turns may take from it before it leads; a starvation guard, not a speed check |
 
 G8 applies to every scenario, G4 and G9 to `churn` and `load` runs, the
 conversation gate to `agent`, `edit` and `drift` runs, Soak to `load` runs

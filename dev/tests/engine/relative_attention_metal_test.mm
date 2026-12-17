@@ -419,11 +419,10 @@ void run(metal::MetalBackend &backend, const Case &data, const Step &step, const
   static_cast<void>(backend.submitCommandAsync(dispatches).wait());
 }
 
-// A decode step's plan of a case's lanes, with the runtime's lane workspaces.
+// A decode step's plan of a case's lanes, with the runtime's workspace of them.
 ops::RelativeAttentionPlan decodePlanOf(const Case &data, const Step &step) {
-  const ops::AttentionWorkspace lane = RelativeAttention::laneWorkspace(data.layout);
   return RelativeAttention::plan(sequencesOf(data, step), data.layout, data.attention(), ops::Int8Activations::On,
-                                 {lane.partialsBytes * data.lanes, lane.statisticsBytes * data.lanes}, data.variant,
+                                 RelativeAttention::stepWorkspace(data.layout, data.lanes), data.variant,
                                  ops::StepKind::Decode);
 }
 
@@ -1174,9 +1173,9 @@ void checkPlans() {
     // narrow cap's rows), its layer's variant (a sliding layer's window, a
     // full layer's position scale) and queries' format, and a lane's splits
     // of its own pages.
-    const ops::AttentionWorkspace lanes = RelativeAttention::laneWorkspace(layout);
+    const ops::AttentionWorkspace twoLanes = RelativeAttention::stepWorkspace(layout, 2);
     for (const uint32_t cap : {kLaneRows, uint32_t{SPLASH_TARGET_VERIFY_ROWS}})
-      for (const uint32_t cores : {kCores, 32U})
+      for (const uint32_t cores : {kCores, 32U, 60U, 64U, 80U})
         for (const auto variant : {kSliding, kFull}) {
           const std::array steps{ops::PagedAttention::chunkParams(5000, cap, kPageTokens, (5000 + cap + 31) / 32),
                                  ops::PagedAttention::chunkParams(70, cap, kPageTokens, (70 + cap + 31) / 32)};
@@ -1184,8 +1183,7 @@ void checkPlans() {
             ops::AttentionCalibration row = test::attentionRow(int8QueriesFromPages);
             row.cores = cores;
             return RelativeAttention::plan(steps, layout, row, ops::Int8Activations::On,
-                                           {2 * lanes.partialsBytes, 2 * lanes.statisticsBytes}, variant,
-                                           ops::StepKind::Decode);
+                                           twoLanes, variant, ops::StepKind::Decode);
           };
           const std::string suffix = std::string(cap > kLaneRows ? "_r16" : "") +
                                      (variant.windowTokens ? "_w1023" : "") + (variant.positionScaled ? "_scaled" : "");
@@ -1204,8 +1202,7 @@ void checkPlans() {
                                                {5, "_r5"}, {6, ""}, {8, ""}}) {
             const ops::RelativeAttentionPlan fewer =
                 RelativeAttention::plan(steps, layout, row, ops::Int8Activations::On,
-                                        {2 * lanes.partialsBytes, 2 * lanes.statisticsBytes}, variant,
-                                        ops::StepKind::Decode, laneRows);
+                                        twoLanes, variant, ops::StepKind::Decode, laneRows);
             const bool wide = cap > kLaneRows;
             require(fewer.decodePipeline() == "relative_attention_" + name + "_decode" +
                                                   std::string(wide ? "_r16" : tile) +
@@ -1233,7 +1230,7 @@ void checkPlans() {
           ops::AttentionCalibration apple9 = withTiles(test::attentionRow(ops::kNever), Tiles::Apple9);
           apple9.cores = cores;
           require(RelativeAttention::plan(steps, layout, apple9, ops::Int8Activations::On,
-                                          {2 * lanes.partialsBytes, 2 * lanes.statisticsBytes}, variant,
+                                          twoLanes, variant,
                                           ops::StepKind::Decode)
                           .decodePipeline() ==
                       "relative_attention_" + name + "_decode" +
@@ -1271,8 +1268,21 @@ void checkPlans() {
               RelativeAttention::decodeMostSplits(kLaneRows, 8, on(20)) == 1 &&
               RelativeAttention::decodeMostSplits(kLaneRows, 1, on(1000)) == SPLASH_RELATIVE_ATTENTION_DECODE_SPLITS,
           "a decode step's most splits follow another rule");
+  // The GPUs of two dies: an M5 Ultra's 64 and 80 cores, and an M3 Ultra's 60 and 80, whose lanes share no bound.
+  for (const auto &[cores, narrowMost, wideMost, narrowFour, wideFour] :
+       {std::array{64U, 26U, 18U, 10U, 7U}, std::array{80U, 32U, 22U, 12U, 9U}})
+    require(RelativeAttention::decodeMostSplits(kLaneRows, 1, on(cores)) == narrowMost &&
+                RelativeAttention::decodeMostSplits(wide, 1, on(cores)) == wideMost &&
+                RelativeAttention::decodeMostSplits(kLaneRows, 4, on(cores)) == narrowFour &&
+                RelativeAttention::decodeMostSplits(wide, 4, on(cores)) == wideFour,
+            "a decode step's most splits on an M5 Ultra follow another rule");
+  for (const auto &[cores, narrowMost, wideMost] : {std::array{60U, 25U, 17U}, std::array{80U, 32U, 22U}})
+    for (const uint32_t lanes : {1U, 4U, uint32_t{SPLASH_MAXIMUM_BATCH_WIDTH}})
+      require(RelativeAttention::decodeMostSplits(kLaneRows, lanes, on(cores, Tiles::Apple9)) == narrowMost &&
+                  RelativeAttention::decodeMostSplits(wide, lanes, on(cores, Tiles::Apple9)) == wideMost,
+              "a decode step's most splits on an M3 Ultra follow another rule");
   bool pageEach = true;
-  for (const uint32_t cores : {20U, 32U})
+  for (const uint32_t cores : {20U, 32U, 60U, 64U, 80U})
     for (const uint32_t cap : {kLaneRows, wide})
       for (uint32_t pages = 1; pages <= (cores + 8) / 4; ++pages)
         pageEach = pageEach && RelativeAttention::decodeSplits(pages, cap, 1, on(cores)) == pages;

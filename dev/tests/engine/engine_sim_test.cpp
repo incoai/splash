@@ -25,6 +25,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <optional>
 #include <random>
 #include <ranges>
@@ -700,27 +701,6 @@ void testLongPromptBesideTwoDecoders() {
 
 // --- The serving benchmark's load scenario -------------------------------------------------------------------
 
-// A Mac of the load scenario's 1.8.2 baseline (2026-12-15) on its fakes: its
-// profile, the rows a command in passes holds, and what its model's turns
-// took there: the tokens a lane's decode command committed (output over lane
-// commands at eight clients) and an agent's and a chat's mean reply.
-struct LoadMac final {
-  const char *name = "";
-  const test::TimingProfile *profile = nullptr;
-  uint32_t groupRows = model::ExecutionLimits::prefillTokenBudget;
-  uint32_t decodeTokens = 0, agentReply = 0, chatReply = 0;
-};
-const std::array<LoadMac, 3> kLoadMacs{{
-    {.name = "48g", .profile = &test::k48G27B, .decodeTokens = 5, .agentReply = 130, .chatReply = 43},
-    {.name = "m6", .profile = &test::kM635B, .decodeTokens = 4, .agentReply = 121, .chatReply = 43},
-    {.name = "studio",
-     .profile = &test::kStudioQwen4,
-     .groupRows = 8192,
-     .decodeTokens = 4,
-     .agentReply = 71,
-     .chatReply = 58},
-}};
-
 // The scenario's mixed traffic (dev/benchmarks/serving/clients.py), by a
 // client's index: agents whose sessions of 32 turns each send the
 // conversation so far, replies included, and some 1,005 tokens more, after a
@@ -730,23 +710,60 @@ const std::array<LoadMac, 3> kLoadMacs{{
 // half a second on average after its last ended, the first ones spread over
 // 10 s, until the level's time is up, and finishes the one in flight. The 5%
 // of requests a client gives up on are left out.
-enum class LoadRole : uint8_t { Agent, Chat, Cold };
+enum class LoadRole : uint8_t { Agent, Chat, Cold, Short, Burst };
 constexpr std::array kLoadMix{LoadRole::Agent, LoadRole::Chat, LoadRole::Cold, LoadRole::Agent, LoadRole::Chat};
+// Beside it speed.py's traffic: clients that send its 16 coding prompts in
+// turn, at once and then each as its last one ends, every prompt new to the
+// cache. A prompt's tokens and its reply's mean, at most 512, at 64 clients
+// on the 48 GB M5 Pro (2026-12-16). Their first requests, which lanes that
+// all start together keep waiting whatever the order, count apart (Burst).
+constexpr std::array kShortMix{LoadRole::Short};
+constexpr std::array<std::pair<uint32_t, uint32_t>, 16> kShortPrompts{
+    {{203, 482}, {168, 279}, {86, 261},  {141, 389}, {252, 462}, {168, 505}, {326, 511}, {333, 452},
+     {208, 341}, {104, 503}, {321, 400}, {154, 370}, {260, 445}, {215, 447}, {166, 430}, {322, 496}}};
+
+// A Mac of the load scenario's 1.8.2 baseline (2026-12-15) on its fakes, or of
+// the short prompts' run: its profile, the rows a command in passes holds,
+// what its model's turns took there: the tokens a lane's decode command
+// committed (output over lane commands at eight clients) and an agent's and a
+// chat's mean reply; the lanes the server ran (--max-concurrent-requests); and
+// its clients' traffic.
+struct LoadMac final {
+  const char *name = "";
+  const test::TimingProfile *profile = nullptr;
+  uint32_t groupRows = model::ExecutionLimits::prefillTokenBudget;
+  uint32_t decodeTokens = 0, agentReply = 0, chatReply = 0;
+  uint32_t lanes = 8;
+  std::span<const LoadRole> mix = kLoadMix;
+};
+const std::array<LoadMac, 4> kLoadMacs{{
+    {.name = "48g", .profile = &test::k48G27B, .decodeTokens = 5, .agentReply = 130, .chatReply = 43},
+    {.name = "m6", .profile = &test::kM635B, .decodeTokens = 4, .agentReply = 121, .chatReply = 43},
+    {.name = "studio",
+     .profile = &test::kStudioQwen4,
+     .groupRows = 8192,
+     .decodeTokens = 4,
+     .agentReply = 71,
+     .chatReply = 58},
+    {.name = "48g-qwen4", .profile = &test::k48GQwen4, .decodeTokens = 5, .lanes = 64, .mix = kShortMix},
+}};
+
 // Token arrivals of a stream this close are one event, as the benchmark
 // counts its gaps.
 constexpr double kEventMilliseconds = 8.65;
-// The servers ran eight lanes (--max-concurrent-requests 8), and a level's
-// cache holds every conversation and cold prompt it sends.
-constexpr uint32_t kLoadLanes = 8, kLoadPages = 32'768;
+// A level's cache holds every conversation and cold prompt it sends.
+constexpr uint32_t kLoadPages = 32'768;
 
-// What a level measured: each role's first tokens from their sends, the gaps
-// between a stream's token events, the output, the prefill commands' rows
-// and time and the cold prompts' of them, those below the Neural Engine
-// split's least rows that did not end their leader's prompt, the decode
-// commands' time, and the scheduler's counts.
+// What a level measured: each role's first tokens from their sends, each
+// request's time per output token after its first, the gaps between a
+// stream's token events, the time to its last token, the output, the prefill
+// commands' rows and time and the cold prompts' of them, those below the
+// Neural Engine split's least rows that did not end their leader's prompt, the
+// decode commands' time, and the scheduler's counts.
 struct LoadLevel final {
-  std::array<std::vector<double>, 3> firstTokens;
-  std::vector<double> gaps;
+  std::array<std::vector<double>, 5> firstTokens;
+  std::vector<double> perToken, gaps;
+  double milliseconds = 0.0;
   uint64_t outputTokens = 0, prefillRows = 0, coldRows = 0, shortCommands = 0, captureCuts = 0;
   double prefillMilliseconds = 0.0, coldMilliseconds = 0.0, decodeMilliseconds = 0.0;
   engine::SchedulerSnapshot scheduler;
@@ -769,10 +786,25 @@ double quantile(std::vector<double> values, double q) {
   const auto rank = static_cast<size_t>(std::ceil(q * double(values.size())));
   return values[std::clamp<size_t>(rank, 1, values.size()) - 1];
 }
+double mean(const std::vector<double> &values) {
+  return values.empty() ? 0.0 : std::accumulate(values.begin(), values.end(), 0.0) / double(values.size());
+}
 
-// `clients` clients of the load scenario on `mac` for `milliseconds`, overdue
-// long prompts leading `longPromptShare` of prefill time.
-LoadLevel replayLoad(const LoadMac &mac, uint32_t clients, double milliseconds, double longPromptShare) {
+// The first-token and per-token times of a level's report: the p50, p95, p99,
+// the longest and the mean of `values`.
+std::string spread(const std::vector<double> &values, double unit) {
+  std::string result;
+  for (const double q : {0.5, 0.95, 0.99, 1.0})
+    result += std::to_string(quantile(values, q) / unit) + "/";
+  return result + std::to_string(mean(values) / unit);
+}
+
+// `clients` clients of `mac`'s traffic for `milliseconds`, `seed` their
+// random waits' and the first of the short prompts they send, overdue long
+// prompts leading `longPromptShare` of prefill time. Where memory holds only
+// `held` of the server's lanes, a start past them is refused it until one ends.
+LoadLevel replayLoad(const LoadMac &mac, uint32_t clients, uint32_t held, uint32_t seed, double milliseconds,
+                     double longPromptShare) {
   test::EngineHarness harness({.pages = kLoadPages,
                                .engine = {.maxContext = 262'144, .longPromptShare = longPromptShare},
                                .timing = mac.profile,
@@ -781,11 +813,16 @@ LoadLevel replayLoad(const LoadMac &mac, uint32_t clients, double milliseconds, 
                                  model.passes = mac.profile->layers;
                                  model.streamedExperts = test::streamsExperts(*mac.profile);
                                  model.splitRows = mac.profile->splitRows;
-                                 model.lanes = model.maximumLanes = kLoadLanes;
+                                 model.lanes = model.maximumLanes = mac.lanes;
                                }});
   harness.model.decodeTokens = mac.decodeTokens;
   harness.model.decodeFinishes = false;
   harness.model.firstTokens = true;
+  if (held < mac.lanes)
+    harness.model.beginGrowthBlocked = [&] {
+      return std::ranges::count_if(harness.model.requests, [](const auto &entry) { return entry.second.resident; }) >=
+             std::ptrdiff_t{held};
+    };
   struct Client final {
     LoadRole role = LoadRole::Agent;
     std::mt19937 random;
@@ -797,11 +834,13 @@ LoadLevel replayLoad(const LoadMac &mac, uint32_t clients, double milliseconds, 
     double sendAt = 0.0;
   };
   std::vector<Client> all;
-  for (uint32_t index = 0; index < clients; ++index)
-    all.push_back({.role = kLoadMix[index % kLoadMix.size()],
-                   .random = std::mt19937(index),
-                   .sendAt = harness.now() + 10'000.0 * index / clients});
-  const double end = harness.now() + milliseconds;
+  const double start = harness.now(), end = start + milliseconds;
+  for (uint32_t index = 0; index < clients; ++index) {
+    const LoadRole role = mac.mix[index % mac.mix.size()];
+    all.push_back({.role = role,
+                   .random = std::mt19937(1000 * seed + index),
+                   .sendAt = start + (role == LoadRole::Short ? 0.0 : 10'000.0 * index / clients)});
+  }
   // A prompt's parts no other request sent: the guide is the first.
   uint32_t parts = 1;
   const std::vector<uint32_t> guide = prompt(parts, 1280);
@@ -810,16 +849,19 @@ LoadLevel replayLoad(const LoadMac &mac, uint32_t clients, double milliseconds, 
     std::vector<uint32_t> tokens = client.turn ? client.conversation
                                    : client.role == LoadRole::Agent ? guide
                                                                     : std::vector<uint32_t>{};
-    const uint32_t fresh = client.role == LoadRole::Cold    ? 16'400
+    const uint64_t id = sends.size() + 1;
+    const auto &[shortPrompt, shortReply] = kShortPrompts[(seed + id - 1) % kShortPrompts.size()];
+    const uint32_t fresh = client.role == LoadRole::Short   ? shortPrompt
+                           : client.role == LoadRole::Cold  ? 16'400
                            : client.role == LoadRole::Chat  ? (client.turn ? 286 : 290)
                                                             : (client.turn ? 1005 : 44);
     const std::vector<uint32_t> part = prompt(++parts, fresh);
     tokens.insert(tokens.end(), part.begin(), part.end());
-    const uint64_t id = sends.size() + 1;
-    sends[id] = {client.role, client.sendAt};
+    sends[id] = {client.role == LoadRole::Short && id <= clients ? LoadRole::Burst : client.role, client.sendAt};
     client.sent = tokens;
     engine::EngineRequest request = harness.request(id, std::move(tokens));
-    request.maxNewTokens = client.role == LoadRole::Cold   ? 256
+    request.maxNewTokens = client.role == LoadRole::Short  ? shortReply
+                           : client.role == LoadRole::Cold ? 256
                            : client.role == LoadRole::Chat ? mac.chatReply
                                                            : mac.agentReply;
     request.deadlineMilliseconds = harness.now() + 3'600'000.0;
@@ -836,7 +878,9 @@ LoadLevel replayLoad(const LoadMac &mac, uint32_t clients, double milliseconds, 
             const uint32_t turns = client.role == LoadRole::Agent ? 32 : client.role == LoadRole::Chat ? 4 : 1;
             client.turn = (client.turn + 1) % turns;
             client.waiting.reset();
-            client.sendAt = harness.now() + 500.0 * std::exponential_distribution<double>()(client.random);
+            client.sendAt = harness.now();
+            if (client.role != LoadRole::Short)
+              client.sendAt += 500.0 * std::exponential_distribution<double>()(client.random);
           }
           if (!client.waiting && client.sendAt < end && client.sendAt <= harness.now())
             send(client);
@@ -856,7 +900,10 @@ LoadLevel replayLoad(const LoadMac &mac, uint32_t clients, double milliseconds, 
         result.gaps.push_back(time - event);
         event = time;
       }
-    result.outputTokens += harness.events.outputs.at(id).size();
+    const size_t output = harness.events.outputs.at(id).size();
+    result.outputTokens += output;
+    result.perToken.push_back((times.back() - times.front()) / double(output - 1));
+    result.milliseconds = std::max(result.milliseconds, times.back() - start);
   }
   // Each lane's last prefill command.
   const std::vector<test::EngineHarness::Command> &commands = harness.commands();
@@ -887,23 +934,26 @@ LoadLevel replayLoad(const LoadMac &mac, uint32_t clients, double milliseconds, 
   return result;
 }
 
-// A level's numbers: each role's first tokens at their p50 and p99 in
-// seconds, the event gaps' p99 and longest in ms, tokens a second over its
-// time, and the cold prompts' and the overdue long prompts' share of prefill.
+// A level's numbers: each role's first tokens in seconds and the requests'
+// times per output token in ms (spread), the event gaps' p99 and longest in
+// ms, output tokens a second over the time clients sent in and to the last
+// token, and the cold prompts' and the overdue long prompts' share of prefill.
 std::string numbers(const LoadLevel &level, double milliseconds) {
   std::string result;
-  const char *roles[] = {"agent", "chat", "cold"};
+  const char *roles[] = {"agent", "chat", "cold", "short", "burst"};
   std::vector<double> all;
   for (size_t role = 0; role < level.firstTokens.size(); ++role) {
     const std::vector<double> &of = level.firstTokens[role];
+    if (of.empty())
+      continue;
     all.insert(all.end(), of.begin(), of.end());
-    result += std::string(roles[role]) + " " + std::to_string(of.size()) + " TTFT " +
-              std::to_string(quantile(of, 0.5) / 1000.0) + "/" + std::to_string(quantile(of, 0.99) / 1000.0) + " s; ";
+    result += std::string(roles[role]) + " " + std::to_string(of.size()) + " TTFT " + spread(of, 1000.0) + " s; ";
   }
-  return result + "all TTFT " + std::to_string(quantile(all, 0.5) / 1000.0) + "/" +
-         std::to_string(quantile(all, 0.99) / 1000.0) + " s; gaps p99 " +
-         std::to_string(quantile(level.gaps, 0.99)) + " max " + std::to_string(level.longestGap) + " ms; " +
-         std::to_string(1000.0 * double(level.outputTokens) / milliseconds) + " tok/s; prefill " +
+  return result + "all TTFT " + spread(all, 1000.0) + " s; per token " + spread(level.perToken, 1.0) +
+         " ms; gaps p99 " + std::to_string(quantile(level.gaps, 0.99)) + " max " +
+         std::to_string(level.longestGap) + " ms; " +
+         std::to_string(1000.0 * double(level.outputTokens) / milliseconds) + " tok/s, " +
+         std::to_string(1000.0 * double(level.outputTokens) / level.milliseconds) + " to the last token; prefill " +
          std::to_string(level.prefillRows) + " rows in " + std::to_string(level.prefillMilliseconds / 1000.0) +
          " s, the cold prompts' " + std::to_string(100.0 * double(level.coldRows) / double(level.prefillRows)) +
          "% of the rows and " + std::to_string(100.0 * level.coldMilliseconds / level.prefillMilliseconds) +
@@ -919,31 +969,48 @@ std::string numbers(const LoadLevel &level, double milliseconds) {
 // at the state a waiting request starts from or whose capture it refused
 // (captureCuts), counted, not each matched to its cut; a lane's decode gap
 // holds one unit and a decode command; and the units overdue long prompts led
-// take at most the long-prompt share of prefill time and one unit. By default
-// four clients for five minutes on the 48 GB Mac and the M6; SPLASH_SIM_LOAD
-// replays other levels for the benchmark's 15 minutes, as Mac:clients and a
-// comma between them (48g:8, m6:16, studio:16), and notes each, at the
-// long-prompt share SPLASH_SIM_LOAD_SHARE sets, the engine's by default.
+// take at most the long-prompt share of prefill time and one unit. 64
+// clients' short prompts, where memory holds kHeldLanes of the 64 lanes, wait
+// for a lane, not for prefill: their order shares the wait out and does not
+// change its mean, what arrival order would have each wait. Past their first
+// requests their first tokens come at a p99 of at most the time after which
+// a passed-over prompt is overdue and kMeanWaits of that mean. By default
+// four clients for five minutes on the 48 GB Mac and the M6, and the short
+// prompts; SPLASH_SIM_LOAD replays other levels for the benchmark's 15
+// minutes, as Mac:clients, or Mac:clients:lanes where memory holds fewer than
+// the server's, and a comma between them (48g:8, m6:16, 48g-qwen4:64:54), and
+// notes each, at the long-prompt share SPLASH_SIM_LOAD_SHARE sets, the
+// engine's by default, and the clients' waits SPLASH_SIM_LOAD_SEED draws.
+constexpr uint32_t kHeldLanes = 54;
+constexpr double kMeanWaits = 2.25;
 void testALoadMixBoundsItsUnits() {
-  const char *share = std::getenv("SPLASH_SIM_LOAD_SHARE");
+  const char *share = std::getenv("SPLASH_SIM_LOAD_SHARE"), *seeded = std::getenv("SPLASH_SIM_LOAD_SEED");
   const double longPromptShare = share ? std::stod(share) : engine::EngineConfig{}.longPromptShare;
-  std::vector<std::tuple<const LoadMac *, uint32_t, double>> levels{{&kLoadMacs[0], 4, 300'000.0},
-                                                                    {&kLoadMacs[1], 4, 300'000.0}};
+  const uint32_t seed = seeded ? static_cast<uint32_t>(std::stoul(seeded)) : 0;
+  struct Level final {
+    const LoadMac *mac = nullptr;
+    uint32_t clients = 0, held = 0;
+    double milliseconds = 0.0;
+  };
+  std::vector<Level> levels{{&kLoadMacs[0], 4, kLoadMacs[0].lanes, 300'000.0},
+                            {&kLoadMacs[1], 4, kLoadMacs[1].lanes, 300'000.0},
+                            {&kLoadMacs[3], 64, kHeldLanes, 300'000.0}};
   if (const char *named = std::getenv("SPLASH_SIM_LOAD")) {
     levels.clear();
     for (const auto part : std::views::split(std::string_view(named), ',')) {
       const std::string level(part.begin(), part.end());
-      const size_t colon = level.find(':');
+      const size_t colon = level.find(':'), second = level.find(':', colon + 1);
       const auto mac =
           std::ranges::find(kLoadMacs, level.substr(0, colon), [](const LoadMac &m) { return std::string(m.name); });
       require(colon != std::string::npos && mac != kLoadMacs.end(), "SPLASH_SIM_LOAD names no Mac at " + level);
-      levels.emplace_back(&*mac, static_cast<uint32_t>(std::stoul(level.substr(colon + 1))), 900'000.0);
+      const auto number = [&](size_t at) { return static_cast<uint32_t>(std::stoul(level.substr(at + 1))); };
+      levels.push_back({&*mac, number(colon), second == std::string::npos ? mac->lanes : number(second), 900'000.0});
     }
   }
-  for (const auto &[mac, clients, milliseconds] : levels) {
-    const LoadLevel level = replayLoad(*mac, clients, milliseconds, longPromptShare);
-    const std::string name = std::string(mac->name) + " at " + std::to_string(clients) +
-                             " clients, long-prompt share " + std::to_string(longPromptShare);
+  for (const auto &[mac, clients, held, milliseconds] : levels) {
+    const LoadLevel level = replayLoad(*mac, clients, held, seed, milliseconds, longPromptShare);
+    const std::string name = std::string(mac->name) + " at " + std::to_string(clients) + " clients, " +
+                             std::to_string(held) + " lanes, long-prompt share " + std::to_string(longPromptShare);
     std::string units;
     for (const engine::SchedulerSnapshot::Units &of : level.scheduler.units)
       units += std::to_string(of.milliseconds.count) + " of " +
@@ -969,7 +1036,7 @@ void testALoadMixBoundsItsUnits() {
     for (const engine::UnitCause cause :
          {engine::UnitCause::Cut, engine::UnitCause::Floor, engine::UnitCause::Rest, engine::UnitCause::GroupPass})
       contended = std::max(contended, of(cause).maximumMilliseconds);
-    for (uint32_t width = 1; width <= std::min(clients, kLoadLanes); ++width)
+    for (uint32_t width = 1; width <= std::min(clients, held); ++width)
       decode = std::max(decode, decodeCommand(*mac->profile, width, 1.0, 0));
     require(level.longestGap <= contended + decode + 1e-6,
             name + ": a decode gap of " + std::to_string(level.longestGap) + " ms held more than its longest unit, " +
@@ -978,6 +1045,11 @@ void testALoadMixBoundsItsUnits() {
     require(longPrompts(level) <= longPromptShare * level.prefillMilliseconds + longest,
             name + ": overdue long prompts led " + std::to_string(longPrompts(level)) + " ms of " +
                 std::to_string(level.prefillMilliseconds) + " ms of prefill");
+    const std::vector<double> &shorts = level.firstTokens[static_cast<size_t>(LoadRole::Short)];
+    const double overdue = (engine::Scheduler::kOvertakeLanes - 1) * gap * (1.0 + engine::EngineConfig{}.decodeShare);
+    require(quantile(shorts, 0.99) <= overdue + kMeanWaits * mean(shorts),
+            name + ": the short prompts' first tokens came at a p99 of " + std::to_string(quantile(shorts, 0.99)) +
+                " ms and a mean of " + std::to_string(mean(shorts)) + " ms");
   }
 }
 
@@ -1450,12 +1522,14 @@ void testAResendStartsBesideARefusedLongerPrompt() {
 // conversations, cached but for their last rows, while a 38,133-token prompt
 // nothing caches waits. Each command that serves the resends runs a few
 // hundred rows, yet the cold prompt waits behind prefill commands that serve
-// later arrivals only until they took a full batch's other lanes' units of G,
-// and then behind at most one of each other lane's as it waits for one to
-// free, which it takes and leads.
+// later arrivals only until they and the decode before each took a full
+// batch's other lanes' units of G and the decode those owe, and then behind at
+// most one of each other lane's as it waits for one to free, which it takes
+// and leads.
 void testAColdPromptStartsOnceOverdueAmidCachedResends() {
   constexpr uint32_t kWorkers = 8, kOutput = 64, kOtherLanes = model::ExecutionLimits::defaultLanes - 1;
-  const double overdue = kOtherLanes * engine::EngineConfig{}.decodeGapMilliseconds;
+  const engine::EngineConfig defaults;
+  const double overdue = kOtherLanes * defaults.decodeGapMilliseconds * (1.0 + defaults.decodeShare);
   TimedHarness served(test::k35BStudio18G);
   test::EngineHarness &harness = served.harness;
   uint64_t nextId = 1;
@@ -1491,22 +1565,25 @@ void testAColdPromptStartsOnceOverdueAmidCachedResends() {
   const double arrived = harness.now();
   served.submit(cold, prompt(cold, 38'133), kTokensPerCommand);
   // From its arrival to its first prefill command, the time of the commands'
-  // passes that served later arrivals, and those of them that began once
-  // that time made it overdue.
-  double took = 0.0;
+  // passes that served later arrivals and the decode before each, and those of
+  // the commands that began once that time made it overdue.
+  double took = 0.0, decoded = 0.0;
   uint32_t late = 0, cachedResends = 0;
   size_t seen = from;
   bool led = false;
   const auto first = [&] {
     for (; !led && seen < harness.commands().size(); ++seen) {
       const test::EngineHarness::Command &command = harness.commands()[seen];
-      if (command.kind != WorkKind::Prefill)
+      if (command.kind != WorkKind::Prefill) {
+        decoded += command.wallMilliseconds;
         continue;
+      }
+      const double turn = command.wallMilliseconds + std::exchange(decoded, 0.0);
       led = std::ranges::count(command.lanes, cold) != 0;
       if (led || std::ranges::none_of(command.lanes, [&](uint64_t id) { return id > cold; }))
         continue;
       late += !command.pass && took >= overdue;
-      took += command.wallMilliseconds;
+      took += turn;
     }
     return led || harness.now() >= arrived + 300'000.0;
   };
@@ -1518,10 +1595,10 @@ void testAColdPromptStartsOnceOverdueAmidCachedResends() {
           "the cold 38,133-token prompt " +
               (led ? "led after " + std::to_string((harness.now() - arrived) / 1000.0) + " s"
                    : std::string("had not led in 300 s")) +
-              ", behind " + std::to_string(took) + " ms of prefill commands that served later arrivals, " +
+              ", behind " + std::to_string(took) + " ms of later arrivals' commands and the decode before them, " +
               std::to_string(late) + " of them begun once it was overdue");
   note("the 35B's cold 38,133-token prompt led " + std::to_string((harness.now() - arrived) / 1000.0) +
-       " s after it arrived, behind " + std::to_string(took) + " ms of commands of " +
+       " s after it arrived, behind " + std::to_string(took) + " ms of commands, and the decode before them, of " +
        std::to_string(cachedResends) + " cached resends, " + std::to_string(late) +
        " of them begun once it was overdue");
 }

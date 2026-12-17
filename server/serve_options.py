@@ -736,7 +736,9 @@ SERVE_OPTIONS = (
             "native window a model with YaRN turns it on, which is static and "
             "changes answers at every length, so pass more than the native "
             "window only when a request needs it (default: auto, the native "
-            "window when memory holds it)",
+            "window or the most memory holds; a MoE model's experts come "
+            "before any context past 64K tokens, so a longer TOKENS than auto "
+            "serves reads more of them from the SSD)",
         ),
         engine=EngineArgument(0, text=_auto_text, required=True),
     ),
@@ -805,7 +807,8 @@ SERVE_OPTIONS = (
             metavar="SIZE",
             help="RAM cache of the KV blocks a block-sparse model (Qwen3.8-"
             "Flash-Next, Qwen4-35B-A3B) reads of requests whose KV is on the SSD, e.g. "
-            "1200M; never below its floor (default: auto, its floor)",
+            "1200M; never below its floor (default: auto, the memory the plan "
+            "sets aside to read their history)",
         ),
         engine=EngineArgument("--sparse-kv-memory"),
         needs="sparse_kv",
@@ -845,7 +848,8 @@ SERVE_OPTIONS = (
             choices=("fp32", "bf16"),
             default="fp32",
             help="recurrent state storage of running requests (default: fp32); "
-            "bf16 halves each one's state, and cached states store int8 codes "
+            "bf16 halves it, so that memory runs more requests at once, and "
+            "rounds it each time it is stored; cached states store int8 codes "
             "in either format unless --cached-states exact",
         ),
         engine=EngineArgument("--state-format"),
@@ -876,9 +880,9 @@ SERVE_OPTIONS = (
             default=None,
             metavar="DURATION",
             help="time without a request before the engine unwires its memory and "
-            "frees the weights: seconds, or with an s, m or h suffix, e.g. 30m "
-            "(default: 10m); off keeps both, though POST /v1/memory/release "
-            "still frees the weights",
+            "frees the weights, its steps' scratch and the cache's memory: "
+            "seconds, or with an s, m or h suffix, e.g. 30m (default: 10m); off "
+            "keeps them, though POST /v1/memory/release still frees them",
         ),
         text=idle_release_text,
         engine=EngineArgument("--idle-release", text=idle_release_text),
@@ -1151,10 +1155,11 @@ SERVE_OPTIONS = (
             metavar="REQUESTS",
             help="requests the engine runs at once, 1 to "
             f"{MAX_CONCURRENT_REQUESTS}; more let more clients be answered "
-            "together, each a little slower, and take memory for their "
-            "states and arenas: where that streams more of the weights or "
-            "leaves less context than four would, the start logs both, and "
-            "/status reports four's context (default: "
+            "together, each slower, and take memory for their states and "
+            "arenas: where that streams more of the weights or leaves less "
+            "context than four would, the start logs both, and /status "
+            "reports four's context; for 32 or more, --state-format bf16 "
+            "lets memory run more of them (default: "
             f"{DEFAULT_CONCURRENT_REQUESTS})",
         ),
         engine=EngineArgument("--max-concurrent-requests"),
@@ -1167,7 +1172,8 @@ SERVE_OPTIONS = (
             default=None,
             metavar="SHARE",
             help="decode time owed per unit of prefill time while other requests "
-            "decode (default: 0.5; 0 alternates one command each)",
+            "decode: higher keeps their output faster beside a long prompt and "
+            "slows that prompt (default: 0.5; 0 alternates one command each)",
         ),
         engine=EngineArgument("--decode-share"),
     ),

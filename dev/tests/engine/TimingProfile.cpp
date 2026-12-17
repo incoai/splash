@@ -203,6 +203,34 @@ const TimingProfile k48G27B = [] {
   return profile;
 }();
 
+// Qwen4-35B-A3B oQ4e on a 48 GB M5 Pro, its experts resident, at 64 lanes
+// (2026-12-16, 64 clients' prompts of 86 to 334 tokens): a least-squares line
+// through 441 prefill commands of 6 to 1,427 rows, each read from its prompts'
+// first-token log lines, 75 ms and 0.34 ms a row, within 11 ms of them (one
+// deviation); so short a history shows no cost a pair. Decode at a draft's
+// block a lane, the start's measured steps of 8 rows a lane at 1 to 8, 16, 32
+// and 64 lanes, linear between them: 294 ms at 54 lanes, where the cycles
+// those prompts waited out took 255 to 295.
+const TimingProfile k48GQwen4 = [] {
+  TimingProfile profile{
+      .name = "48g-qwen4",
+      .layers = 40,
+      .attentionEvery = 4,
+      .turnaroundMilliseconds = 75.0,
+      .rowMilliseconds = 0.34,
+  };
+  constexpr std::array<std::pair<uint32_t, double>, 11> kSteps{
+      {{1, 21.1}, {2, 25.4}, {3, 35.2}, {4, 41.6}, {5, 49.9}, {6, 54.0}, {7, 65.6}, {8, 72.4},
+       {16, 122.2}, {32, 198.7}, {64, 337.1}}};
+  for (size_t step = 0; step + 1 < kSteps.size(); ++step) {
+    const auto [from, least] = kSteps[step];
+    const auto [to, most] = kSteps[step + 1];
+    for (uint32_t width = from; width <= to; ++width)
+      profile.decodeMilliseconds.at(width - 1) = least + (most - least) * (width - from) / (to - from);
+  }
+  return profile;
+}();
+
 // Qwen3.6-35B-A3B UD-Q2_K_XL on the M6, its experts resident: 40 layers,
 // full attention every 4th. A 16K prompt's 512-row units took 230-405 ms, a
 // median of 290 (eight clients), which 30 ms a command, 0.40 ms a row and

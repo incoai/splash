@@ -62,18 +62,19 @@ struct AttentionFixtureGeometry final {
 };
 
 // The sizes of one fixture: `lanes` lanes of `rows` rows after their
-// histories, the pool that holds their pages, and the one 16 KiB-aligned
-// shared allocation that holds the pool's extents and, after them, the
-// tensors.
+// histories, of which the command's layout gives lane l laneRows[l], as a
+// decode step's selector gives a lane the rows it earns of the step's cap;
+// the pool that holds their pages, and the one 16 KiB-aligned shared
+// allocation that holds the pool's extents and, after them, the tensors.
 struct AttentionFixturePlan final {
   static constexpr uint32_t kMaximumLanes = SPLASH_MAXIMUM_BATCH_WIDTH;
   static constexpr uint64_t kAlignment = 16 * 1024;
   // Sinks: an F32 per query head, which a geometry with learned sinks adds.
   // Layout: each lane's rows of the command (SplashLaneRows,
-  // ops::AttentionRows). Table0 is lane 0's page table; every other lane's
-  // follows it.
+  // ops::AttentionRows), and Splits a decode step's splits as the device lists
+  // them. Table0 is lane 0's page table; every other lane's follows it.
   enum class Tensor : uint32_t {
-    Queries, Packed, Output, Partials, Statistics, Sinks, Layout,
+    Queries, Packed, Output, Partials, Statistics, Sinks, Layout, Splits,
     Table0, Count = Table0 + kMaximumLanes
   };
   using Histories = std::array<uint32_t, kMaximumLanes>;
@@ -82,6 +83,7 @@ struct AttentionFixturePlan final {
   AttentionFixtureGeometry geometry;
   uint32_t lanes = 0;
   uint32_t rows = 0;
+  std::array<uint32_t, kMaximumLanes> laneRows{};
   // A lane's staged query rows: whole pages.
   uint32_t stride = 0;
   Histories histories{};
@@ -124,11 +126,13 @@ struct AttentionFixturePlan final {
   }
 
   // Scratch is the caller's: the largest workspace of the attention plans
-  // it encodes.
+  // it encodes. The lanes hold the rows of `laneRows`, over again past its
+  // end, or with none given all of `rows`.
   [[nodiscard]] static AttentionFixturePlan make(AttentionShape shape, uint32_t lanes,
                                                  uint32_t rows, const Histories &histories,
                                                  ops::AttentionWorkspace scratch,
-                                                 AttentionFixtureGeometry geometry) {
+                                                 AttentionFixtureGeometry geometry,
+                                                 std::span<const uint32_t> laneRows = {}) {
     AttentionFixturePlan plan;
     plan.shape = shape;
     plan.geometry = geometry;
@@ -136,6 +140,11 @@ struct AttentionFixturePlan final {
     plan.rows = rows;
     plan.histories = histories;
     plan.pages = pagesOf(lanes, rows, histories);
+    for (uint32_t lane = 0; lane < lanes; ++lane) {
+      plan.laneRows[lane] = laneRows.empty() ? rows : laneRows[lane % laneRows.size()];
+      if (!plan.laneRows[lane] || plan.laneRows[lane] > rows)
+        throw std::invalid_argument("an attention fixture's lane holds no row, or more than its rows");
+    }
     plan.poolPages = poolPagesFor(plan.pages);
     const kv::Layout pool = plan.poolLayout();
     if (!pool.valid() ||
@@ -163,6 +172,7 @@ struct AttentionFixturePlan final {
     plan.size(Tensor::Statistics, scratch.statisticsBytes);
     plan.size(Tensor::Sinks, uint64_t{shape.queryHeads} * sizeof(float));
     plan.size(Tensor::Layout, uint64_t{kMaximumLanes} * sizeof(SplashLaneRows));
+    plan.size(Tensor::Splits, sizeof(SplashAttentionSplits));
     plan.bytes = aligned(plan.poolBytes);
     for (uint64_t size : plan.sizes) {
       const uint64_t allocation = aligned(size);
@@ -241,7 +251,8 @@ public:
   bool fill(const std::function<bool()> &stop = {}) {
     std::memset(base_.contents(), 0, plan_.bytes);
     auto *layout = data<SplashLaneRows>(Tensor::Layout);
-    for (uint32_t lane = 0; lane < plan_.lanes; ++lane) layout[lane] = {lane * plan_.rows, plan_.rows};
+    for (uint32_t lane = 0, first = 0; lane < plan_.lanes; first += plan_.laneRows[lane++])
+      layout[lane] = {first, plan_.laneRows[lane]};
     auto *queries = data<uint16_t>(Tensor::Queries);
     const uint32_t dimensions = plan_.shape.headDimension;
     for (uint32_t lane = 0; lane < plan_.lanes; ++lane) {
@@ -317,19 +328,35 @@ public:
                                                       plan_.pages[lane]);
     return chunks;
   }
-  // The command's rows: each lane's rows after the lanes before it.
+  // The command's rows, at most: each lane's after the lanes' before it.
   [[nodiscard]] ops::AttentionRows rows() const {
-    return {buffer(Tensor::Layout), plan_.lanes * plan_.rows};
+    return {buffer(Tensor::Layout), plan_.lanes * plan_.rows, {}, buffer(Tensor::Splits)};
   }
   // The workspace the fixture holds, which a plan's dispatches must fit.
   [[nodiscard]] ops::AttentionWorkspace workspace() const noexcept {
     return {plan_.sizes[static_cast<size_t>(Tensor::Partials)], plan_.sizes[static_cast<size_t>(Tensor::Statistics)]};
   }
-  // The plan of every lane's rows on `plans`' device.
-  [[nodiscard]] ops::AttentionPlan attentionPlan(const ops::ExecutionPlans &plans) const {
+  // The plan of every lane's rows on `plans`' device: a decode step's lanes,
+  // or a prompt chunk's sequences.
+  [[nodiscard]] ops::AttentionPlan attentionPlan(const ops::ExecutionPlans &plans, ops::StepKind step) const {
     const auto chunks = sequences();
     return plans.attention(std::span(chunks).first(plan_.lanes), plan_.shape.queryHeads, plan_.layout(), workspace(),
-                           plan_.shape.variant);
+                           step, plan_.shape.variant);
+  }
+
+  // The device's list of the splits of a plan that leaves them to it, which
+  // every layer that runs the plan reads: before the first one's attention.
+  void addStepSplits(metal::CommandGraph &graph, const ops::AttentionPlan &attention) const {
+    if (attention.stepSplits()) ops::PagedAttention::addStepSplits(graph, attention, rows());
+  }
+  // The splits of each tile, or part of one, of every lane as `attention`
+  // plans them, or as the device listed them last.
+  [[nodiscard]] std::vector<uint32_t> laneSplits(const ops::AttentionPlan &attention) const {
+    std::vector<uint32_t> splits;
+    for (uint32_t lane = 0; lane < plan_.lanes; ++lane)
+      splits.push_back(attention.stepSplits() ? data<SplashAttentionSplits>(Tensor::Splits)->split_count[lane]
+                                              : attention.sequences()[lane].splits);
+    return splits;
   }
 
   // The attention of every lane's rows, encoded as the runtime encodes a

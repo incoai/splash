@@ -59,18 +59,30 @@ struct SplashAttentionTile {
   bool active;
 };
 
+// Its sequence's splits and their first slot are `splits` and `first_slot`, a
+// dense dispatch's (SplashAttentionSplits), or with neither given the
+// sequence's own.
+template <uint KVHeads, uint QueryHeadsPerKVHead, uint HeadDim>
+inline SplashAttentionTile splash_attention_tile(constant SplashAttentionParams &params,
+                                                 constant SplashAttentionSequence &sequence, SplashAttentionRows rows,
+                                                 uint kv_head, uint tile, uint first_slot, uint splits) {
+  const uint start = tile * SplashAttentionTileRows;
+  if (!splash_attention_rows_valid(params, sequence) || !splits || splits > SplashAttentionMaximumSplits ||
+      kv_head >= KVHeads || start >= rows.rows)
+    return {};
+  return {(ulong(sequence.stage_row) + ulong(kv_head) * sequence.chunk_stride + start) * QueryHeadsPerKVHead *
+              HeadDim,
+          ulong(first_slot) + (ulong(tile) * KVHeads + kv_head) * splits,
+          sequence.committed_tokens + start, min(SplashAttentionTileRows, rows.rows - start),
+          splits, true};
+}
+
 template <uint KVHeads, uint QueryHeadsPerKVHead, uint HeadDim>
 inline SplashAttentionTile splash_attention_tile(constant SplashAttentionParams &params,
                                                  constant SplashAttentionSequence &sequence, SplashAttentionRows rows,
                                                  uint kv_head, uint tile) {
-  const uint start = tile * SplashAttentionTileRows;
-  if (!splash_attention_contract_valid(params, sequence) || kv_head >= KVHeads || start >= rows.rows)
-    return {};
-  return {(ulong(sequence.stage_row) + ulong(kv_head) * sequence.chunk_stride + start) * QueryHeadsPerKVHead *
-              HeadDim,
-          ulong(sequence.first_slot) + (ulong(tile) * KVHeads + kv_head) * sequence.split_count,
-          sequence.committed_tokens + start, min(SplashAttentionTileRows, rows.rows - start),
-          sequence.split_count, true};
+  return splash_attention_tile<KVHeads, QueryHeadsPerKVHead, HeadDim>(params, sequence, rows, kv_head, tile,
+                                                                      sequence.first_slot, sequence.split_count);
 }
 
 // Part `part` of a tile run as Parts parts of RowsPerTile / Parts rows each

@@ -194,29 +194,44 @@ struct ExcludedTokenParams {
 static_assert(sizeof(ExcludedTokenParams) == 4 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
               "Excluded token parameters are the same size on both sides");
 
+// The most runs of a draft step's logits (DraftTokenRun): two of each of the
+// three vocabularies a lane may propose from (model::DFlashDraft).
+#define SPLASH_DRAFT_TOKEN_RUNS 6u
+// The logits of the `tokens` tokens from `token` on for the lanes at places 0
+// to lanes - 1 of a draft step: token + c's at proposal position i of the lane
+// at place p lies at logits + (p * SPLASH_DRAFT_PROPOSAL_TOKENS + i) * stride
+// + c, a float. A lane's anchor, whose query row proposes nothing, has none.
+struct DraftTokenRun {
+  uint32_t token;
+  uint32_t tokens;
+  uint32_t logits;
+  uint32_t stride;
+  uint32_t lanes;
+};
+static_assert(sizeof(DraftTokenRun) == 20, "Draft token runs are 20 bytes on both sides");
+
 // The batched selector and acceptance kernels' grids cover exactly the
 // dispatch's lanes: per-lane arrays hold those lanes, and entries past them
-// are zero and unread. The draft's logits rows, `stride` floats apart (the
-// head's outputs, whole tiles of a padded head's rows), hold `columns`
-// tokens of the vocabulary's (ops::DraftVocabulary) first: column c is token
-// c below `leading` and token c - leading + trailing from there. A row's
-// columns past them are a padded head's rows of no token, which the selector
-// never reads. The codebooks hold a row of each of the `vocabulary` tokens.
-// Each proposal row's top-16 takes `shards` shards of its columns, a power of
-// two from 2 to SPLASH_DRAFT_SAMPLING_MOST_SHARDS; their partials fill the
-// first of the partial values, and the edge tables follow the most shards'.
+// are zero and unread. Lane l's logits and selector hidden rows are those at
+// place[l], and it proposes from the tokens of the first of the `runs` runs
+// that hold its place, the runs of no more lanes each than the one before:
+// the lanes of a wider vocabulary take the first places. A head's rows of no
+// token lie in no run. The codebooks hold a row of each of the `vocabulary`
+// tokens. Each proposal row's top-16 takes `shards` shards of its lane's
+// tokens, a power of two from 2 to SPLASH_DRAFT_SAMPLING_MOST_SHARDS; their
+// partials fill the first of the partial values, and the edge tables follow
+// the most shards'.
 struct SelectorBatchParams {
   uint32_t anchor[SPLASH_MAXIMUM_BATCH_WIDTH];
+  uint8_t place[SPLASH_MAXIMUM_BATCH_WIDTH];
+  DraftTokenRun run[SPLASH_DRAFT_TOKEN_RUNS];
+  uint32_t runs;
   uint32_t lanes;
   uint32_t vocabulary;
-  uint32_t columns;
-  uint32_t stride;
-  uint32_t leading;
-  uint32_t trailing;
   uint32_t shards;
 };
 
-static_assert(sizeof(SelectorBatchParams) == 28 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
+static_assert(sizeof(SelectorBatchParams) == 16 + 20 * SPLASH_DRAFT_TOKEN_RUNS + 5 * SPLASH_MAXIMUM_BATCH_WIDTH,
               "Draft selector parameters are the same size on both sides");
 
 // The most tokens a host chain proposes: a verify block's rows after its

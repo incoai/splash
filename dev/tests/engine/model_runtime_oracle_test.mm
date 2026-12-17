@@ -2977,15 +2977,28 @@ void requireThinkingBudgetClosesThinking(model::Runtime &executor) {
 // A lane thinking under a budget proposes its lookup chain as a lane without
 // one does, and grows its tree, no deeper than the thinking tokens it has
 // left: the row at which the budget's end begins selects the end whatever a
-// row below it proposed. The thinking test's prompt, whose reasoning
-// repeats its own words, gives the lane without a budget lookup chains too,
-// which shows the prompt holds them; a lane of five thinking tokens left
+// row below it proposed. The prompt is the thinking test's with the model's
+// own first words of thinking twice over and begun a third time, which it
+// goes on repeating however it words them; the lane without a budget shows
+// that the prompt holds lookup chains. A lane of five thinking tokens left
 // verifies no more than six rows of a step of sixteen.
 void requireThinkingBudgetKeepsLookupChains(model::Runtime &executor) {
-  const std::vector<uint32_t> &prompt = targetTokens->thinkingPrompt;
   const std::array<std::vector<uint32_t>, 2> pageTables{pageRange(108, 8), pageRange(116, 8)};
   const std::array<uint64_t, 2> ids{311, 312};
-  constexpr uint32_t kBudget = 120;
+  constexpr uint32_t kBudget = 120, kWords = 24, kBegun = 8;
+  std::vector<uint32_t> prompt = targetTokens->thinkingPrompt;
+  {
+    const uint64_t id = 310;
+    beginCold(executor, makeRequest(id, prompt, kWords + 8), 0);
+    requireOpen(prefillChunk(executor, id, 0, prompt, pageTables[0]), "lookup chain fixture's words");
+    std::vector<uint32_t> words = decodeTogether(executor, std::span(&id, 1), static_cast<uint32_t>(prompt.size()),
+                                                 std::span(pageTables).first(1), kWords)[0].tokens;
+    require(words.size() >= kWords, "the lookup chain fixture's prompt gave too few words");
+    words.resize(kWords);
+    for (const uint32_t count : {kWords, kWords, kBegun})
+      prompt.insert(prompt.end(), words.begin(), words.begin() + count);
+    executor.end(id);
+  }
   for (size_t lane = 0; lane < ids.size(); ++lane) {
     EngineRequest request = makeRequest(ids[lane], prompt, kBudget + 8);
     if (!lane)
