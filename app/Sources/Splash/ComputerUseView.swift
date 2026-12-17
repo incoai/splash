@@ -327,6 +327,20 @@ final class ComputerUsePanelController {
     private final class ComputerUsePanel: NSPanel {
         override var canBecomeKey: Bool { true }
         override var canBecomeMain: Bool { false }
+
+        override func sendEvent(_ event: NSEvent) {
+            if event.type == .leftMouseDown, event.window === self, let contentView {
+                let point = event.locationInWindow
+                let width = contentView.bounds.width
+                let height = contentView.bounds.height
+                // The header strip, except the close button at its trailing edge.
+                if point.y >= height - 46, point.x >= 12, point.x <= width - 48 {
+                    performDrag(with: event)
+                    return
+                }
+            }
+            super.sendEvent(event)
+        }
     }
 
     func show(state: AppState) {
