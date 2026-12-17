@@ -401,11 +401,11 @@ from each candidate of the position before (from the anchor for the first),
 and the first position's probabilities after the anchor, softcapped where
 the draft takes the head's softcap (`RuntimeInstrumentation::
 lastDraftLattice`), which a reference forward of the draft fed the same
-captured rows and ids compares with. `--captured-rows FILE` has the draft
-read FILE's rows (laid out as `--captures yes` writes them, each value a
-bf16) in place of those the target captured at those positions
-(`RuntimeInstrumentation::replaceCapturedRows`), so that the draft and a
-reference's read the same rows.
+captured rows and ids compares with. To replay a reference's captures, pass
+`--captured-rows FILE`. The file must contain whole rows covering the prefill,
+stored as fp32 values exactly representable in bf16. An empty file is rejected.
+With `--captures yes` as well, `OUTPUT-END.captures.f32` includes the
+replacement rows the draft read. To save the target's own captures, omit `--captured-rows`.
 
 `python -m dev.tools.draft_golden METALLIB MODEL_ROOT GOLDEN_DIR WORK_DIR`
 grades the installed model's draft against a reference's golden vectors,
