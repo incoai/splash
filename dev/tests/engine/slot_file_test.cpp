@@ -1318,6 +1318,41 @@ static void testReadAtBesideTheWorker() {
   require(!wrong.load(), "a read beside the worker's writes and punches returned the wrong bytes");
 }
 
+// Reused worker storage and the oversized fallback keep identical record bytes,
+// including the zero tail after the CRC, even after the buffer held payload data.
+static void testLabelsReuseStorageWithoutChangingRecords() {
+  const auto payload = patterned(kHostPageBytes, 7);
+  for (const uint32_t labelBytes : {8u, (1u << 20) + 1}) {
+    Directory directory;
+    auto persistence = directory.persistence();
+    persistence.labelBytes = labelBytes;
+    const auto label = patterned(labelBytes, 11);
+    {
+      SlotFile file(payload.size(), std::make_shared<DiskBudget>(payload.size()), persistence);
+      file.finishAdoption();
+      auto slot = file.acquire(payload.size());
+      require(file.write(slot, {payload}, {})->wait(), "label fixture payload failed");
+      file.label(slot, label);
+      require(file.synchronize({})->wait(), "label fixture did not synchronize");
+      file.seal();
+    }
+    const size_t crcOffset = 16 + labelBytes;
+    std::vector<std::byte> expected((crcOffset + sizeof(uint32_t) + 63) / 64 * 64);
+    put(expected, 0, uint32_t{0x53524543});
+    put(expected, 4, splash::model::crc32c(payload));
+    put(expected, 8, uint64_t{payload.size()});
+    std::ranges::copy(label, expected.begin() + 16);
+    put(expected, crcOffset, splash::model::crc32c(std::span(expected).first(crcOffset)));
+    const auto records = contentsOf(directory.records());
+    require(records.size() == 4096 + expected.size() &&
+                std::ranges::equal(std::span(records).subspan(4096), expected),
+            "buffered or oversized label changed the record format or zero padding");
+    SlotFile reopened(payload.size(), std::make_shared<DiskBudget>(payload.size()), persistence);
+    require(reopened.records().size() == 1 && reopened.records().front().label == label,
+            "buffered or oversized label did not survive restart");
+  }
+}
+
 // A one-segment file keeps version 1 records byte for byte (on-disk format).
 static void testOneSegmentKeepsVersionOneRecords() {
   constexpr size_t size = kHostPageBytes;
@@ -1640,6 +1675,7 @@ int main() {
     testFullVolumeIsReported();
     testReadAtReadsAlignedUnits();
     testReadAtBesideTheWorker();
+    testLabelsReuseStorageWithoutChangingRecords();
     testOneSegmentKeepsVersionOneRecords();
     testSegmentedRecords();
     testAdoptedReadsCheckTheirSegments();
