@@ -661,6 +661,7 @@ StateEviction StateCache::erase(uint64_t kvBlock, bool retirement) noexcept {
   RecencyOrder::unlink(target.diskNode);
   RecencyOrder::unlink(target.writeNode);
   const bool ram = target.ram != nullptr;
+  ++generation_;
   entries_.erase(found);
   kv_.setStateMarks(kvBlock, {}, false);
   kv_.historyChanged(kvBlock, KvCache::Change::State);
@@ -813,13 +814,10 @@ void StateCache::labelDisk(uint64_t kvBlock, const Entry &target) const {
       target.checkpoint ? 1u : 0u}));
 }
 
-// RAM copies wait for eviction in one order per class: checkpoints,
-// ordinary states, states in use, those a reclaim writes (writer) in an
-// order of the class's writes too. Disk copies wait for replacement as
-// redundant copies or as the only copy, of a state in use or not. A pinned
-// or invalid entry, a copy being written, or a RAM copy a write reads, is in
-// no order.
+// Index eligible RAM and disk copies by reclaim class and recency.
+// Pinned, invalid and actively written/read copies belong to no reclaim order.
 void StateCache::reindex(uint64_t kvBlock, Entry &target) noexcept {
+  ++generation_;
   RecencyOrder::unlink(target.ramNode);
   RecencyOrder::unlink(target.diskNode);
   RecencyOrder::unlink(target.writeNode);
