@@ -433,25 +433,10 @@ void KvPool::insertFree(uint32_t page) noexcept {
   ++list.count;
   FormRecord &form = formOf(page);
   ++form.freePages;
-  // The cached filling extent stands unless this extent can now beat it:
-  // itself, whose usedPages the freeing page just lowered (markFree), or
-  // another extent whose rank -- a request-held page first, then most live
-  // pages, ties to the lowest index (fillingExtent) -- now exceeds the
-  // cached one's, or ties it from a lower index. Anything else leaves the
-  // cache (and its answer) exactly as a rescan would find it.
-  if (form.fillingExtent != noIndex) {
-    const uint32_t filling = form.fillingExtent;
-    bool beaten = extentIndex == filling;
-    if (!beaten && filling < extents_.size()) {
-      const ExtentRecord &freed = extents_[extentIndex];
-      const ExtentRecord &cached = extents_[filling];
-      const std::pair freedRank{freed.activePages != 0, freed.usedPages};
-      const std::pair cachedRank{cached.activePages != 0, cached.usedPages};
-      beaten = freedRank > cachedRank || (freedRank == cachedRank && extentIndex < filling);
-    }
-    if (beaten)
-      form.fillingExtent = noIndex;
-  }
+  // A free can lower the cached extent's rank, or make another extent beat it.
+  const uint32_t filling = form.fillingExtent;
+  if (filling != noIndex && (extentIndex == filling || fillingRank(extentIndex) > fillingRank(filling)))
+    form.fillingExtent = noIndex;
 }
 
 void KvPool::removeFree(uint32_t page) noexcept {
@@ -486,24 +471,17 @@ uint32_t KvPool::popFree(kv::PageForm form) noexcept {
   return page;
 }
 
-// The allocated extent of the form that still has a free page: one that
-// holds a page a request holds before one that does not, then the one with
-// the most live pages; ties go to the lowest index, and empty extents lose
-// to any used one. The answer only changes when another extent of the form
-// gains or loses a page, or an extent's first request page comes or its last
-// goes, so it is reused until then.
+// Prefer request-held extents, then more live pages, then the lowest index.
+// Reuse the answer until a page or request-holder change can alter this rank.
 uint32_t KvPool::fillingExtent(kv::PageForm form) noexcept {
   FormRecord &record = formRecord(form);
   if (const uint32_t filling = record.fillingExtent;
       filling != noIndex && extents_[filling].form == form && extents_[filling].freePages.count)
     return filling;
-  const auto rank = [&](uint32_t index) {
-    return std::pair{extents_[index].activePages != 0, extents_[index].usedPages};
-  };
   uint32_t best = noIndex;
   for (uint32_t index = 0; index < extents_.size(); ++index) {
     const ExtentRecord &extent = extents_[index];
-    if (extent.form == form && extent.freePages.count && (best == noIndex || rank(index) > rank(best)))
+    if (extent.form == form && extent.freePages.count && (best == noIndex || fillingRank(index) > fillingRank(best)))
       best = index;
   }
   if (best == noIndex)
