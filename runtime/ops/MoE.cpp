@@ -5,7 +5,6 @@
 #include "metal/abi/MoE.h"
 #include "metal/abi/TrellisMoe.h"
 #include "ops/BufferExtent.hpp"
-#include "ops/LaneBindings.hpp"
 #include "ops/Trellis.hpp"
 
 #include <algorithm>
@@ -536,15 +535,14 @@ void MoE::addCombineConvolution(metal::CommandGraph &graph, const MoeCombine &co
   requireBytes(combine.routingWeights, routes * sizeof(float), "MoE combine routing weights");
   requireBytes(combine.residual, uint64_t{c.rows.rows} * sums.hidden_size * sizeof(uint16_t), "MoE combine residual");
   const ShortConvolutionParams p =
-      ShortConvolution::verifyParams(c.buffers, c.shape, c.stateIn, c.state, c.layout, c.rows, c.tree, c.tape);
-  const auto in = laneBindings(c.stateIn);
+      ShortConvolution::verifyParams(c.buffers, c.shape, c.matrices, c.state, c.layout, c.rows, c.tree, c.tape);
   graph.add("moe_combine_convolution",
-            {combine.expertOutput, combine.routeRows, combine.routingWeights, combine.residual, in[0], in[1], in[2],
-             in[3], in[4], in[5], in[6], in[7], c.buffers.taps, c.buffers.residual, c.buffers.output, c.layout, c.tree,
-             c.tape},
+            {combine.expertOutput, combine.routeRows, combine.routingWeights, combine.residual, c.buffers.taps,
+             c.buffers.residual, c.buffers.output, c.layout, c.tree, c.tape},
             MoeCombineConvolutionParams{sums, p},
             {c.shape.channels / MOE_COMBINE_CONVOLUTION_CHANNELS, c.rows.sequences, 1},
             {MOE_COMBINE_CONVOLUTION_CHANNELS, c.rows.bound, 1});
+  graph.addresses(c.matrices);
 }
 
 void MoE::addRoutes(metal::CommandGraph &graph, const metal::MetalBuffer &input, const QuantizedSegment &router,

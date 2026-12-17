@@ -8,6 +8,7 @@
 #include "GgufFormatReference.hpp"
 #include "metal/MetalBackend.hpp"
 #include "model/ExpertStore.hpp"
+#include "model/Model.hpp"
 #include "ops/MoE.hpp"
 
 #include <algorithm>
@@ -23,9 +24,12 @@
 
 namespace moe_fixture {
 
-// The most rows a test's MoE step runs: a prefill chunk whose tiles end
-// ragged.
-inline constexpr uint32_t kMaximumRows = 263;
+// A prefill chunk whose tiles end ragged.
+inline constexpr uint32_t kRaggedChunkRows = 263;
+// The most rows a test's MoE step runs, which its buffers hold: the ragged
+// chunk's, or a decode step's of the most lanes where it holds more.
+inline constexpr uint32_t kMaximumRows =
+    std::max(kRaggedChunkRows, splash::model::ExecutionLimits::stepRows(SPLASH_MAXIMUM_BATCH_WIDTH));
 
 // The tests' weights and rows, the same in every run.
 inline std::mt19937 rng(0x35);

@@ -104,6 +104,10 @@ struct SplitChoice final {
 // rows in `formatId` (QuantizedSegment::rows).
 [[nodiscard]] FloatTile selectFloatTile(const KernelCalibration &calibration, uint32_t rows, uint32_t outputSize,
                                         uint32_t formatId) noexcept;
+// What of a float projection's tile its rows decide (selectFloatTile): the
+// accelerator tile's 64-row tiles they fill, none where the device has no
+// accelerator or they are fewer than its fewest rows.
+[[nodiscard]] uint32_t floatTileRows(const FloatTileCalibration &calibration, uint32_t rows) noexcept;
 
 // The router format a MoE target's plans follow: one plan per step serves
 // every block (QwenTarget.cpp), at the format of most routers' rows, F32 for

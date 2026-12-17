@@ -2,6 +2,7 @@
 #include "ops/ExecutionPlans.hpp"
 #include "ops/LaneRows.hpp"
 #include "TestFamilies.hpp"
+#include "TestLanes.hpp"
 
 #include <algorithm>
 #include <array>
@@ -17,6 +18,7 @@ namespace {
 using namespace splash;
 using namespace splash::ops;
 
+using splash::test::checkedLanes;
 using splash::test::rejects;
 using splash::test::require;
 
@@ -31,8 +33,9 @@ constexpr std::array draftShapes{
     DraftAttentionShape{5120, 1280, 6144, 4096, 32, 8, 128},
     DraftAttentionShape{2048, 512, 6144, 4096, 32, 8, 128}};
 constexpr MoeShape routedShape{2048, 256, 8, 512};
-// A decode step's most rows: the most lanes of a verify block's most.
-constexpr uint32_t kStepRows = SPLASH_MAXIMUM_BATCH_WIDTH * SPLASH_TARGET_VERIFY_ROWS;
+// A decode step's most rows: the most lanes', a verify block a lane up to a
+// step's most.
+constexpr uint32_t kStepRows = model::ExecutionLimits::stepRows(SPLASH_MAXIMUM_BATCH_WIDTH);
 // A MoE target of F32 routers.
 constexpr uint32_t kRouterFormat = QuantizedSegment::kFloat32;
 constexpr std::array moeShapes{
@@ -41,7 +44,7 @@ constexpr std::array matrices{
     LinearMatrix{17408, 5120}, LinearMatrix{6144, 5120},
     LinearMatrix{6144, 2048}, LinearMatrix{512, 2048},
     LinearMatrix{768, 768}};
-// The gate/up projection of `matrix`, which gateUpWorkspace sizes.
+// The gate/up projection of `matrix`, which Linear::gateUpWorkspace sizes.
 constexpr ProjectionShape gateUp(LinearMatrix matrix) { return {matrix.outputSize, matrix.inputSize}; }
 constexpr std::array attentionFields{
     &AttentionWorkspace::partialsBytes, &AttentionWorkspace::statisticsBytes};
@@ -97,7 +100,7 @@ void baselinePlans() {
             gateBound = std::max(gateBound, baseline.plan(w).gateScratchBytes());
         }
       }
-      require(plans.gateUpWorkspace(gateUp(matrix), kMaximumDecodeTileRows) == gateBound &&
+      require(plans.decodeLinear().gateUpWorkspace(gateUp(matrix), kMaximumDecodeTileRows) == gateBound &&
                   gateBound == uint64_t{kMaximumDecodeTileRows} * matrix.outputSize * 2,
               "gate/up workspace disagrees with the baseline's gate pass");
       for (uint32_t rows : {1U, 17U, 2048U})
@@ -483,8 +486,8 @@ void workspaceBounds() {
               moe.expertSlotsBytes == 1024,
           "MoE decode workspace changed");
   // The gate pass of the decode tiles' most rows, 64 a gate/up pair runs in two passes.
-  require(plans.gateUpWorkspace(gateUp(matrices[0]), kMaximumDecodeTileRows) == 2228224 &&
-              plans.gateUpWorkspace(gateUp(matrices[1]), kMaximumDecodeTileRows) == 786432,
+  require(plans.decodeLinear().gateUpWorkspace(gateUp(matrices[0]), kMaximumDecodeTileRows) == 2228224 &&
+              plans.decodeLinear().gateUpWorkspace(gateUp(matrices[1]), kMaximumDecodeTileRows) == 786432,
           "gate/up workspace omitted the gate pass of the decode tiles' 64 rows");
   const auto draft = plans.draftAttentionWorkspacePerLane(draftShapes[0]);
   // Grouped queries per lane plus eight heads x four splits of 32 x 130 fp32
@@ -515,7 +518,8 @@ void invalidLookupsAndContextEdges() {
             "a MoE step of no rows or past the budget was accepted");
   rejects([&] { (void)plans.moeWorkspace(routedShape, kRouterFormat, 0, StepKind::Prefill); }, "invalid MoE rows",
           "a MoE workspace of no rows was accepted");
-  rejects([&] { (void)plans.gateUpWorkspace({256, 32}, kMaximumDecodeTileRows); }, "invalid linear matrix",
+  rejects([&] { (void)plans.decodeLinear().gateUpWorkspace({256, 32}, kMaximumDecodeTileRows); },
+          "invalid linear matrix",
           "a gate/up workspace of a partial 64-input span was accepted");
   rejects([&] { (void)plans.draftAttentionWorkspacePerLane({}); },
           "unsupported compiled draft attention shape", "a draft workspace of an empty shape was accepted");
@@ -553,15 +557,24 @@ void draftGateUpScratch() {
       const ExecutionPlans plans(value, Int8Activations::On);
       for (const auto matrix : pairs) {
         const Projection up = planes(matrix);
-        for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes) {
-          const uint64_t bound = plans.gateUpWorkspace(gateUp(matrix), lanes * SPLASH_DRAFT_QUERY_ROWS);
-          // No more than the staged tile of the lanes' rows, 16 at the fewest.
-          require(bound == uint64_t{stagedStorageRows(lanes * SPLASH_DRAFT_QUERY_ROWS, true)} * matrix.outputSize * 2,
+        for (const uint32_t lanes : checkedLanes(SPLASH_MAXIMUM_BATCH_WIDTH)) {
+          const uint64_t bound =
+              plans.draftLinear().gateUpWorkspace(gateUp(matrix), lanes * SPLASH_DRAFT_QUERY_ROWS);
+          // No more than the staged tile of the lanes' rows, 16 at the fewest, where they pair (past one row group
+          // a pair runs two plans of the device's tiles).
+          require(lanes * SPLASH_DRAFT_QUERY_ROWS > kMaximumDecodeTileRows ||
+                      bound == uint64_t{stagedStorageRows(lanes * SPLASH_DRAFT_QUERY_ROWS, true)} * matrix.outputSize * 2,
                   "the gate/up workspace is not the staged tile's rows of a draft's lanes");
-          for (uint32_t step = 1; step <= lanes; ++step) {
+          for (const uint32_t step : checkedLanes(lanes)) {
             const uint32_t rows = step * SPLASH_DRAFT_QUERY_ROWS;
-            const LinearPlan pair = plans.draftLinear().plan(up, rows, LinearEpilogue::GateUp, &up);
-            require(bound >= pair.gateScratchBytes(),
+            // A pair on the decode tiles, past them the gate pass, which writes the gate scratch's rows, and the
+            // up-with-gate pass, which reads them (Linear::addGateUp).
+            const bool pairs = rows <= kMaximumDecodeTileRows;
+            const LinearPlan pair = plans.draftLinear().plan(
+                up, rows, pairs ? LinearEpilogue::GateUp : LinearEpilogue::UpWithGate, pairs ? &up : nullptr);
+            require(bound >= pair.gateScratchBytes() &&
+                        (pairs || bound >= uint64_t{plans.draftLinear().plan(up, rows).storageRows()} *
+                                               matrix.outputSize * 2),
                     "the gate/up workspace is below a draft's pair on its formats' tile");
             tallerTile |= pair.gateScratchBytes() && pair.storageRows() > rows;
           }
@@ -576,7 +589,7 @@ void draftGateUpScratch() {
   const LinearPlan pair = plans.draftLinear().plan(up, SPLASH_DRAFT_QUERY_ROWS, LinearEpilogue::GateUp, &up);
   require(pair.configuration().tile == LinearTile::GgufMatrix && pair.storageRows() == 16 &&
               !pair.configuration().oneGateUpPass && pair.gateScratchBytes() == 221184 &&
-              plans.gateUpWorkspace(gateUp(pairs[0]), SPLASH_DRAFT_QUERY_ROWS) == 221184,
+              plans.draftLinear().gateUpWorkspace(gateUp(pairs[0]), SPLASH_DRAFT_QUERY_ROWS) == 221184,
           "Inkling-2-Mini's draft at one lane on an M5 of 10 cores left its gate scratch's 16 rows");
 }
 

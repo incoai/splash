@@ -6,6 +6,7 @@
 #include "ops/AttentionPlanning.hpp"
 #include "ops/KernelCalibration.hpp"
 #include "ops/LaneRows.hpp"
+#include "ops/LaneTable.hpp"
 #include "ops/Linear.hpp"
 #include "ops/PagedAttention.hpp"
 #include "ops/PagedKv.hpp"
@@ -290,34 +291,35 @@ public:
   // The prepare of a layer's rows, in one dispatch before the attention:
   // each query head's queries, relative states and sink staged in `staging`,
   // and each K/V head's clipped key and normalized value written into the
-  // pages of `layer`, each sequence's through its page table. A row's
-  // position (a positionScaled variant's log scale) is its sequence's
-  // committed tokens plus its row, or with rows' tree its anchor's plus its
-  // depth.
+  // pages of `layer`, each sequence's through its page table (`pageTables`,
+  // as PagedAttention::addProjection's). A row's position (a positionScaled
+  // variant's log scale) is its sequence's committed tokens plus its row, or
+  // with rows' tree its anchor's plus its depth.
   static void addProjection(metal::CommandGraph &graph, const RelativeAttentionRows &layerRows,
                             const RelativeAttentionWeights &weights, const RelativeAttentionStaging &staging,
-                            SplashKvLayer layer, std::span<const metal::MetalBuffer> pageTables,
+                            SplashKvLayer layer, const LaneTable &pageTables,
                             std::span<const kv::ChunkedPrefillParams> sequences, const AttentionRows &rows,
                             kv::Layout layout, RelativeAttentionVariant variant = {});
   // The plan's dispatches over the staging into the out-projection's input
   // rows (`output`, as PagedAttention::addAttention's: output.packed the
   // layer's projection rows, whose gates multiply them), every row of them
   // (an output of each sequence's last row alone throws), each sequence
-  // reading its history where `histories` say (dense: no block lists),
-  // adding the layer's bias (weights.bias) and its rows' sinks. A dispatch
-  // whose sequences read their layer in two placements runs as a dispatch per
-  // run of them that reads one, and each run whose sequences each read their
-  // history in one split runs the direct kernel in place of the split and
-  // the reduce (RelativeAttentionPlan::direct), the same bits, into plain
-  // rows alone: such a chunk, of more than 128 rows, has an out-projection
-  // that reads no table, and a table input throws. With rows' tree each
-  // sequence is a decode lane's block of at most 32 rows whose rows attend
-  // their paths, which tests alone run: a decode step runs the single pass
-  // (addDecode), whose reference they are.
+  // reading its history through its page table (`pageTables`), placed as
+  // `histories` say (dense: no block lists), adding the layer's bias
+  // (weights.bias) and its rows' sinks. A dispatch whose sequences read
+  // their layer in two placements runs as a dispatch per run of them that
+  // reads one, and each run whose sequences each read their history in one
+  // split runs the direct kernel in place of the split and the reduce
+  // (RelativeAttentionPlan::direct), the same bits, into plain rows alone:
+  // such a chunk, of more than 128 rows, has an out-projection that reads no
+  // table, and a table input throws. With rows' tree each sequence is a
+  // decode lane's block of at most 32 rows whose rows attend their paths,
+  // which tests alone run: a decode step runs the single pass (addDecode),
+  // whose reference they are.
   static PreparedInput addAttention(metal::CommandGraph &graph, const RelativeAttentionPlan &plan,
                                     const RelativeAttentionStaging &staging, const RelativeAttentionWeights &weights,
                                     const metal::MetalBuffer &partials, const metal::MetalBuffer &statistics,
-                                    std::span<const kv::ChunkedPrefillParams> sequences,
+                                    std::span<const kv::ChunkedPrefillParams> sequences, const LaneTable &pageTables,
                                     std::span<const AttentionHistory> histories, const AttentionRows &rows,
                                     const AttentionOutputRows &output);
   // A decode step's layer, a dispatch for each of its plan's (a decode plan,
@@ -329,7 +331,7 @@ public:
   // projection rows (output.packed is not read).
   static PreparedInput addDecode(metal::CommandGraph &graph, const RelativeAttentionPlan &plan,
                                  const RelativeAttentionRows &layerRows, const RelativeAttentionWeights &weights,
-                                 SplashKvLayer layer, std::span<const metal::MetalBuffer> pageTables,
+                                 SplashKvLayer layer, const LaneTable &pageTables,
                                  std::span<const kv::ChunkedPrefillParams> sequences, const AttentionRows &rows,
                                  const RelativeAttentionWorkspace &workspace, const AttentionOutputRows &output);
 
@@ -337,8 +339,8 @@ public:
   // PagedAttention::addPathCommit's (SplashKvPathCommitParams), of the pages
   // relative attention stores.
   static void addPathCommit(metal::CommandGraph &graph, kv::Layout layout, uint32_t regions, uint32_t extentPages,
-                            std::span<const metal::MetalBuffer> pageTables, std::span<const uint32_t> committed,
-                            uint32_t laneRows, const metal::MetalBuffer &paths);
+                            const LaneTable &pageTables, std::span<const uint32_t> committed, uint32_t laneRows,
+                            const metal::MetalBuffer &paths);
 
 private:
   static void group(RelativeAttentionPlan &plan);

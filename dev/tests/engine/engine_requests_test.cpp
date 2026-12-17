@@ -3288,13 +3288,13 @@ void testBackToBackRequestsAboveStillPromoteAStarvedOne() {
 // a Background start promoted to Foreground waits for a lane, with none below
 // its own priority to take, and a Foreground start behind it takes a Normal
 // lane in its first pass, its prompt of 40 tokens, which joins the promoted
-// start's command, or of 600, too long to join it in the 512-row unit beside
-// the Foreground decode. On rc/1.7.5 only the first start that waited for a
-// lane sought one, and the Foreground start waited for a lane to end. On
-// 1.7.5 the 600-token one did: the promoted start led the plan, which left
-// it waiting for scheduling.
+// start's command, or of 540, too long to join it in the 512 rows G holds
+// beside the Foreground decode before any command was timed. On rc/1.7.5
+// only the first start that waited for a lane sought one, and the
+// Foreground start waited for a lane to end. On 1.7.5 one of 600 tokens did:
+// the promoted start led the plan, which left it waiting for scheduling.
 void testAStartBehindAPromotedOneTakesALaneBelowIt() {
-  for (const uint32_t prompt : {40u, 600u}) {
+  for (const uint32_t prompt : {40u, 540u}) {
     Starving s;
     for (uint64_t id = 2; id <= 4; ++id)
       s.submit(id, RequestPriority::Normal);

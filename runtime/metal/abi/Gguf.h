@@ -114,8 +114,9 @@ struct GgufPrefillLeadingParams {
 };
 static_assert(sizeof(GgufPrefillLeadingParams) == 20,
               "GGUF leading-input prefill parameters are 20 bytes on both sides");
-// The plain prefill kernels (gguf_prefill_<format>_a): up to three column segments of the kernel's format in one
-// dispatch, tiles in segment order, as a fused decode dispatch takes them; a single tensor is one segment.
+// The plain prefill kernels (gguf_prefill_<format>_a) and the int8 ones (GgufPrefillInt8Params): up to three column
+// segments of the kernel's format in one dispatch, tiles in segment order, as a fused decode dispatch takes them; a
+// single tensor is one segment.
 struct GgufPrefillSegmentsParams {
   uint32_t input_size;  // K
   uint32_t rows;        // rows of the chunk
@@ -126,11 +127,11 @@ struct GgufPrefillSegmentsParams {
 static_assert(sizeof(GgufPrefillSegmentsParams) == 36, "GGUF segmented prefill parameters are 36 bytes on both sides");
 
 // Int8 prefill tile (kernels/prefill/gguf_prefill_int8.metal), MLX affine
-// weights in groups of 64 and Q8_0: gguf_prefill_int8_quantize writes each
-// 64-input group of each chunk row as int8 codes and a float2 (scale, scale *
-// sum of the codes); gguf_prefill_int8_<format>_<a|r|g> multiplies them by the
-// weight codes in int8 and folds each group's affine correction (each Q8_0
-// 32-group's d) in fp32. A tile is a column tile of
+// weights in groups of 64 and Q8_0: gguf_prefill_int8_quantize writes a
+// chunk's rows as int8 activations (gguf_int8_rows_position);
+// gguf_prefill_int8_<format>_<a|r|g> multiplies their codes by the weight codes
+// in int8 and folds each group's affine correction (each Q8_0 32-group's d) in
+// fp32. A tile is a column tile of
 // GGUF_PREFILL_INT8_SIMDGROUPS simdgroups of 32 columns by
 // GGUF_PREFILL_INT8_ROWS rows, for every format: af5g64 on 64-row tiles lost
 // to the bf16 tile at 65-96 rows (0.95x, 16-core M5 Pro, measured).
@@ -154,25 +155,33 @@ struct GgufPrefillInt8QuantizeParams {
 };
 static_assert(sizeof(GgufPrefillInt8QuantizeParams) == 12,
               "int8 prefill quantize parameters are 12 bytes on both sides");
-// gguf_prefill_int8_<format>_<e>: grid (16, ceil(tiles / 16)), the walk of
-// GGUF_PREFILL_INT8_WALK row tiles down each column tile.
+// gguf_prefill_int8_<format>_<e>: up to three segments of the kernel's
+// format in one dispatch, as the plain prefill kernels take them, at every
+// epilogue; grid (16, ceil(tiles / 16)), each segment's tiles in turn on the
+// walk of GGUF_PREFILL_INT8_WALK row tiles down its column tiles.
 struct GgufPrefillInt8Params {
-  uint32_t input_size;        // K
-  uint32_t rows;              // rows of the chunk
+  GgufPrefillSegmentsParams segments;
   uint32_t storage_rows;      // row stride of the scales
-  uint32_t out_stride;        // columns of a destination row
-  uint32_t out_offset;        // first destination column of the segment
   uint32_t plane_input_size;  // inputs a row of the planes holds (Projection::leadingInputs), K for none
-  uint32_t column_tiles;      // the segment's tiles of GGUF_TILE_COLUMNS columns
 };
-static_assert(sizeof(GgufPrefillInt8Params) == 28, "int8 prefill parameters are 28 bytes on both sides");
-// Scratch of `storage` rows of K inputs: the int8 codes in the table, and in
-// the sums buffer float2 [K / 64][storage].
+static_assert(sizeof(GgufPrefillInt8Params) == 44, "int8 prefill parameters are 44 bytes on both sides");
+// The int8 activations of `storage` rows of K inputs (ops::LinearInput::Int8),
+// which Int8Rows writes (kernels/common/int8_activations.h): the codes
+// [storage][K] in the table, a byte an input, and in the sums buffer float2
+// [K / 64][storage], each 64-input group's scale and its scale times the sum
+// of its codes.
 inline constexpr uint64_t gguf_prefill_int8_table_bytes(uint32_t k, uint64_t storage) {
   return uint64_t(k) * storage;
 }
 inline constexpr uint64_t gguf_prefill_int8_scale_bytes(uint32_t k, uint64_t storage) {
   return uint64_t(k / GGUF_PREFILL_INT8_GROUP) * storage * 8u;
+}
+// The byte, within its row's 64-input group, of the code of the group's input
+// k: each 32-group holds its inputs j and 16 + j side by side, the order in
+// which the int8 tiles' fragment steps take the planes' chunk slots
+// (kernels/prefill/gguf_prefill_int8.metal).
+inline constexpr uint32_t gguf_int8_rows_position(uint32_t k) {
+  return (k & 32u) + 2u * (k & 15u) + ((k >> 4) & 1u);
 }
 
 // Decode tiles: the register tile, of plans of up to 32 rows where the

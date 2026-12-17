@@ -86,13 +86,14 @@ inline bool moe_column_tile(Tiles tiles, uint32_t t) {
 // writes (MoeTileCount). A verified grouping (moe_group_routes_verified*) of a
 // decode step of `lanes` lanes routes only its lanes' rows, lane_rows[l] as
 // the draft selector laid them out on the device
-// (ops::DraftSelector::addVerifyRows), which its lanes verify: the routed
-// routes of a row of no lane stay out of every tile with the route row ~0u,
-// which the combine skips, so that its hidden state, which nothing reads,
-// costs no expert's work, nor on a streamed store an expert's load. The other
-// groupings route every row. Only a streamed grouping, of a step whose passes
-// run around its load, reads the MoE block's slot table (MoeTileCount) and
-// copies it for the passes beside the load.
+// (ops::DraftSelector::addVerifyRows), packed from row 0, which its lanes
+// verify: the routed routes of a row of no lane, past the last lane's rows,
+// stay out of every tile with the route row ~0u, which the combine skips, so
+// that its hidden state, which nothing reads, costs no expert's work, nor on
+// a streamed store an expert's load. The other groupings route every row.
+// Only a streamed grouping, of a step whose passes run around its load, reads
+// the MoE block's slot table (MoeTileCount) and copies it for the passes
+// beside the load.
 // A grouping for chained passes (ops::MoeConfig::chainedPasses) zeroes their
 // counters (MoeTileCount).
 struct MoeGroupParams {

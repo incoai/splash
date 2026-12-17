@@ -288,11 +288,12 @@ LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step,
 // and formats do: a prefill chunk's, with int8 activations on, on a device
 // whose row has prefillInt8 (Apple10, Apple11). A decode step's never,
 // whatever its rows: a request's decode keeps bf16 activations however many
-// requests share its step, and its rows past one decode tile's 64 (five to
-// eight lanes) run the staged tile's two row groups (decodeTileRows) and the
-// staged expert passes. A decode step rounds where its units take the int8
-// decode tiles at any of its rows: a rotated PQ2_0 (Ternary-Bonsai) unit at
-// every plan of 16 rows or more (decodeInt8).
+// requests share its step, its rows past one decode tile's 64 (five to eight
+// lanes) on the staged tile's two row groups (decodeTileRows), past 128 (more
+// than eight lanes) on the prefill tile, and on the staged expert passes. A
+// decode step rounds where its units take the int8 decode tiles at any of its
+// rows: a rotated PQ2_0 (Ternary-Bonsai) unit at every plan of 16 rows or
+// more (decodeInt8).
 bool int8PrefillPaths(const KernelCalibration &calibration, Int8Activations int8Activations,
                       StepKind step) noexcept {
   return int8Activations == Int8Activations::On && calibration.projection.prefillInt8 && step == StepKind::Prefill;
@@ -302,7 +303,8 @@ bool int8PrefillPaths(const KernelCalibration &calibration, Int8Activations int8
 // take: it stores at least decodeInt8FromRows rows (a 16-row plan counts 16),
 // its K splits keep whole PQ2_0 blocks, and `step`'s work takes them at its
 // rows: a decode step's at every row count from there (past 32 rows in row
-// groups of them, int8RowGroups), so that a rotated PQ2_0 unit,
+// groups of them, int8RowGroups, past the staged tile's 128 on its
+// configuration of 128, selectProjection), so that a rotated PQ2_0 unit,
 // Ternary-Bonsai's, decodes a plan of that many rows in one precision
 // whatever its lanes; a prefill chunk's at the tiles' 16 or 32 rows, as in
 // 1.7.0.
@@ -377,16 +379,22 @@ SplitChoice splitsFor(const SplitLaw &law, uint32_t n, uint32_t k, uint32_t rows
 // M5 Pro and a 12-core M6; with Q8_0 units on it, Inkling-2-Mini's and
 // Qwen3.6-35B-A3B's GGUF prefills 0.4-4.1% less on a 20-core M5 Pro), and a staged
 // plan runs the int8 decode tiles where they take the unit and its plan
-// (decodeInt8), at the plan's storage rows, splits and passes.
+// (decodeInt8), at the plan's storage rows, splits and passes; a plan past the
+// decode tiles' rows, where they take it, on the staged tile's configuration
+// of its rows, which is that of 128 (stagedRowGroups): a decode step's of a
+// rotated PQ2_0 unit, which so keeps int8 activations however many lanes
+// share its step.
 LinearConfig selectProjection(const KernelCalibration &calibration, Int8Activations int8Activations, StepKind step,
                               LinearWorkload w, const UnitFormats &unit, std::span<const UnitFormats> pairTensors) {
-  LinearConfig config = bf16Projection(calibration, step, w, unit, pairTensors);
+  const LinearConfig config = bf16Projection(calibration, step, w, unit, pairTensors);
   if (int8Activations == Int8Activations::Off) return config;
-  if (w.rows > decodeTileRows(calibration.projection, step) && int8PrefillPaths(calibration, int8Activations, step) &&
-      unit.prefillInt8Takes)
+  const bool decodeTiles = w.rows <= decodeTileRows(calibration.projection, step);
+  if (!decodeTiles && int8PrefillPaths(calibration, int8Activations, step) && unit.prefillInt8Takes)
     return {.tile = LinearTile::GgufPrefillInt8};
-  config.decodeInt8 = unit.decodeInt8Takes && decodeInt8(calibration.projection, step, w, config);
-  return config;
+  if (!unit.decodeInt8Takes) return config;
+  LinearConfig int8 = decodeTiles ? config : stagedProjection(calibration, step, w, unit, pairTensors);
+  int8.decodeInt8 = decodeInt8(calibration.projection, step, w, int8);
+  return int8.decodeInt8 ? int8 : config;
 }
 
 // An oQh projection runs the matrix tile (gguf_matrix_trellis_*), which
@@ -420,7 +428,9 @@ LinearConfig trellisProjection(const KernelCalibration &calibration, LinearWorkl
 // tile holds its rows. With int8 activations on, a unit the int8 decode tiles
 // take also has each staged configuration's int8 form where decodeInt8 takes
 // it at its splits, or at the most fewer that keep whole PQ2_0 blocks, as a
-// plan of the unit's own bits per weight may split.
+// plan of the unit's own bits per weight may split; past the decode tiles'
+// rows, where its plans stage in int8 alone (selectProjection), the int8 form
+// of its rows' staged configuration, whose row groups grow with the rows.
 std::vector<LinearConfig> decodeConfigurations(const KernelCalibration &calibration, Int8Activations int8Activations,
                                                StepKind step, LinearWorkload w, const UnitFormats &unit) {
   const ProjectionCalibration &p = calibration.projection;
@@ -440,12 +450,15 @@ std::vector<LinearConfig> decodeConfigurations(const KernelCalibration &calibrat
     configurations.push_back(staged(p, n, k, w.rows, 0, cores, Passes::Two));
   if (w.epilogue == LinearEpilogue::GateUp && cores >= p.onePassFromCores && w.rows <= kMaximumPairRows)
     configurations.push_back(staged(p, n, k, w.rows, 0, cores, Passes::One));
-  if (int8Activations == Int8Activations::On && unit.decodeInt8Takes)
-    for (LinearConfig config : std::vector(configurations)) {
+  if (int8Activations == Int8Activations::On && unit.decodeInt8Takes) {
+    const std::vector<LinearConfig> stagedForms =
+        w.rows > decodeTileRows(p, step) ? std::vector{staged(p, n, k, w.rows, 0, cores, Passes::Two)} : configurations;
+    for (LinearConfig config : stagedForms) {
       while (config.splits > 1 && !decodeInt8TakesSplits(k, config.splits)) config.splits /= 2;
       config.decodeInt8 = decodeInt8(p, step, w, config);
       if (config.decodeInt8) configurations.push_back(config);
     }
+  }
   return configurations;
 }
 
@@ -460,14 +473,17 @@ uint32_t prefillColumns(const KernelCalibration &calibration, uint32_t rows, uin
 FloatTile selectFloatTile(const KernelCalibration &calibration, uint32_t rows, uint32_t outputSize,
                           uint32_t formatId) noexcept {
   const FloatTileCalibration &f = calibration.floatTile;
-  const uint64_t tiles = uint64_t{(rows + 63) / 64} * ((outputSize + 31) / 32);
+  const uint64_t tiles = uint64_t{floatTileRows(f, rows)} * ((outputSize + 31) / 32);
   // The grid in half tiles per core.
   const uint32_t halves = formatId == GGUF_FMT_BF16                 ? f.bf16Halves
                           : formatId == QuantizedSegment::kFloat32 ? f.f32Halves
                                                                    : f.quantizedRowsHalves;
-  return f.neuralAccelerator && rows >= f.minimumRows && 2 * tiles >= uint64_t{halves} * calibration.cores
-             ? FloatTile::NeuralAccelerator
-             : FloatTile::Simdgroup;
+  return tiles && 2 * tiles >= uint64_t{halves} * calibration.cores ? FloatTile::NeuralAccelerator
+                                                                    : FloatTile::Simdgroup;
+}
+
+uint32_t floatTileRows(const FloatTileCalibration &calibration, uint32_t rows) noexcept {
+  return calibration.neuralAccelerator && rows >= calibration.minimumRows ? (rows + 63) / 64 : 0;
 }
 
 uint32_t moeRouterFormat(std::span<const BlockMoeWeights *const> blocks) noexcept {

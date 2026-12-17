@@ -3,7 +3,6 @@
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/ShortConvolution.h"
 #include "ops/BufferExtent.hpp"
-#include "ops/LaneBindings.hpp"
 
 #include <algorithm>
 #include <array>
@@ -13,9 +12,6 @@
 #include <utility>
 
 namespace splash::ops {
-
-// The kernels bind each lane's state, eight (metal/kernels/common/lane_bindings.h).
-static_assert(SPLASH_MAXIMUM_BATCH_WIDTH == 8, "the lane bindings name eight lanes");
 namespace {
 
 constexpr uint32_t kThreads = 256;
@@ -69,6 +65,19 @@ uint64_t stateExtent(ShortConvShape shape, ShortConvState state) {
   return rowBytes(kStateRows, state.stride, uint64_t{state.column} + shape.channels, sizeof(uint16_t));
 }
 
+// Throws unless `matrices` holds each of `sequences` sequences' state matrix
+// before its rows and, where the convolution writes them, after them, each
+// reaching the convolution's columns.
+void requireMatrices(const LaneTable &matrices, uint32_t sequences, ShortConvShape shape, ShortConvState state,
+                     bool next) {
+  const uint64_t bytes = stateExtent(shape, state);
+  if (next)
+    requireLaneTable(matrices, sequences,
+                     {{bytes, "short convolution state"}, {bytes, "short convolution next state"}});
+  else
+    requireLaneTable(matrices, sequences, {{bytes, "short convolution state"}});
+}
+
 // Throws unless the buffers hold a convolution's `rows` rows written as
 // `output` asks: its input's channels within its rows, a residual where the
 // output adds one, the dynamic taps of a dynamic shape.
@@ -105,31 +114,27 @@ void requireTape(metal::MetalBuffer tree, metal::MetalBuffer tape, ShortConvShap
 } // namespace
 
 void ShortConvolution::addConvolution(metal::CommandGraph &graph, const ShortConvBuffers &buffers,
-                                      ShortConvShape shape, ShortConvOutput output,
-                                      std::span<const metal::MetalBuffer> stateIn,
-                                      std::span<const metal::MetalBuffer> stateOut, ShortConvState state,
-                                      metal::MetalBuffer layout, const LayoutRows &rows,
+                                      ShortConvShape shape, ShortConvOutput output, const LaneTable &matrices,
+                                      ShortConvState state, metal::MetalBuffer layout, const LayoutRows &rows,
                                       std::span<const ShortConvCapture> captures, metal::MetalBuffer tree,
                                       metal::MetalBuffer tape) {
   requireShape(shape);
   requireState(shape, state);
-  const bool writeState = !stateOut.empty(), inTree = static_cast<bool>(tree);
-  const bool sum = output == ShortConvOutput::Sum, residual = static_cast<bool>(buffers.residual);
   // A verify block's paths are row masks of 32 rows, and its state follows
   // the path it accepts (addCommit), from the inputs its rows copy into the
-  // tape; captures are a prompt's.
+  // tape; a prompt writes its state after its rows, and captures are a
+  // prompt's.
+  const bool inTree = static_cast<bool>(tree), writeState = !inTree;
+  const bool sum = output == ShortConvOutput::Sum, residual = static_cast<bool>(buffers.residual);
   requireLayoutRows(rows, inTree ? 32 : std::numeric_limits<uint32_t>::max());
-  if (stateIn.size() != rows.sequences || (writeState && stateOut.size() != rows.sequences) ||
-      (inTree && (writeState || !captures.empty())) || inTree != static_cast<bool>(tape))
+  if ((inTree && !captures.empty()) || inTree != static_cast<bool>(tape))
     throw std::invalid_argument("invalid short convolution");
   for (const ShortConvCapture &capture : captures)
     if (capture.sequence >= rows.sequences || !capture.row)
       throw std::invalid_argument("invalid short convolution capture");
   requireBytes(layout, uint64_t{rows.sequences} * sizeof(SplashLaneRows), "short convolution layout");
   requireBuffers(buffers, shape, output, rows.rows);
-  for (const metal::MetalBuffer &s : stateIn) requireBytes(s, stateExtent(shape, state), "short convolution state");
-  for (const metal::MetalBuffer &s : stateOut)
-    requireBytes(s, stateExtent(shape, state), "short convolution next state");
+  requireMatrices(matrices, rows.sequences, shape, state, writeState);
   for (const ShortConvCapture &capture : captures)
     requireBytes(capture.state, stateExtent(shape, state), "short convolution captured state");
   if (inTree) requireTape(tree, tape, shape, state, rows.rows);
@@ -142,7 +147,6 @@ void ShortConvolution::addConvolution(metal::CommandGraph &graph, const ShortCon
   p.dynamic_stride = buffers.dynamicStride;
   p.input_stride = inputStride(buffers, shape);
   p.input_column = buffers.inputColumn;
-  const auto in = laneBindings(stateIn), out = laneBindings(writeState ? stateOut : stateIn);
   // The buffers a dispatch does not touch bind another of its buffers: the
   // dynamic taps and the tree the static taps, the residual, the tape and
   // the unused captures the output.
@@ -162,27 +166,25 @@ void ShortConvolution::addConvolution(metal::CommandGraph &graph, const ShortCon
     }
     // Rows past a sequence's: its state after them, then each capture's.
     const uint32_t stateRows = kStateRows * (count ? 1 + uint32_t(count) : writeState ? 1 : 0);
-    static_assert(1 + 2 * SPLASH_MAXIMUM_BATCH_WIDTH + 7 + SHORT_CONVOLUTION_CAPTURES <= metal::kInlineBufferBindings,
-                  "short convolution bindings outgrow the inline binding capacity");
     graph.add(sum ? "short_convolution_sum" : "short_convolution",
-              {buffers.input, in[0], in[1], in[2], in[3], in[4], in[5], in[6], in[7], out[0], out[1], out[2], out[3],
-               out[4], out[5], out[6], out[7], taps, shape.dynamic() ? buffers.dynamicTaps : taps,
-               residual ? buffers.residual : result, result, layout, inTree ? tree : taps, inTree ? tape : result,
-               captured[0], captured[1], captured[2], captured[3]},
+              {buffers.input, taps, shape.dynamic() ? buffers.dynamicTaps : taps, residual ? buffers.residual : result,
+               result, layout, inTree ? tree : taps, inTree ? tape : result, captured[0], captured[1], captured[2],
+               captured[3]},
               p, {rows.bound + stateRows, groups(shape.channels), rows.sequences}, {kThreads, 1, 1});
+    graph.addresses(matrices, writeState);
     first += count;
   } while (first < captures.size());
 }
 
 void ShortConvolution::addConvolutionPair(metal::CommandGraph &graph, std::span<const ShortConvBuffers, 2> buffers,
                                           ShortConvShape shape, std::span<const ShortConvState, 2> states,
-                                          std::span<const metal::MetalBuffer> stateIn, metal::MetalBuffer layout,
-                                          const LayoutRows &rows, metal::MetalBuffer tree, metal::MetalBuffer tape) {
+                                          const LaneTable &matrices, metal::MetalBuffer layout, const LayoutRows &rows,
+                                          metal::MetalBuffer tree, metal::MetalBuffer tape) {
   requireShape(shape);
   // A verify block's rows, along its paths, into the tape (addConvolution).
   requireLayoutRows(rows, 32);
   const ShortConvBuffers &first = buffers[0], &second = buffers[1];
-  if (stateIn.size() != rows.sequences || !tree || !tape || states[0].stride != states[1].stride ||
+  if (!tree || !tape || states[0].stride != states[1].stride ||
       inputStride(first, shape) != inputStride(second, shape) ||
       (shape.dynamic() && first.dynamicStride != second.dynamicStride))
     throw std::invalid_argument("invalid short convolution pair");
@@ -196,8 +198,7 @@ void ShortConvolution::addConvolutionPair(metal::CommandGraph &graph, std::span<
   for (size_t index = 0; index < buffers.size(); ++index) {
     requireState(shape, states[index]);
     requireBuffers(buffers[index], shape, ShortConvOutput::Plain, rows.rows);
-    for (const metal::MetalBuffer &s : stateIn)
-      requireBytes(s, stateExtent(shape, states[index]), "short convolution state");
+    requireMatrices(matrices, rows.sequences, shape, states[index], false);
     requireTape(tree, tape, shape, states[index], rows.rows);
   }
   ShortConvolutionParams p = convolutionParams(shape, rows.rows, states[0]);
@@ -209,22 +210,21 @@ void ShortConvolution::addConvolutionPair(metal::CommandGraph &graph, std::span<
   p.input_column = first.inputColumn;
   p.pair_input_column = second.inputColumn;
   p.pair_state_column = states[1].column;
-  const auto in = laneBindings(stateIn);
   // A static shape binds each convolution's taps in its dynamic taps' slot,
   // which it does not read.
   graph.add("short_convolution_pair",
-            {first.input, second.input, in[0], in[1], in[2], in[3], in[4], in[5], in[6], in[7], first.taps,
-             second.taps, shape.dynamic() ? first.dynamicTaps : first.taps,
+            {first.input, second.input, first.taps, second.taps, shape.dynamic() ? first.dynamicTaps : first.taps,
              shape.dynamic() ? second.dynamicTaps : second.taps, first.output, second.output, std::move(layout),
              std::move(tree), std::move(tape)},
             p, {rows.bound, 2 * groups(shape.channels), rows.sequences}, {kThreads, 1, 1});
+  graph.addresses(matrices);
 }
 
 ShortConvolutionParams ShortConvolution::verifyParams(const ShortConvBuffers &buffers, ShortConvShape shape,
-                                                      std::span<const metal::MetalBuffer> stateIn,
-                                                      ShortConvState state, metal::MetalBuffer layout,
-                                                      const LayoutRows &rows, metal::MetalBuffer tree,
-                                                      metal::MetalBuffer tape, ShortConvOutput output) {
+                                                      const LaneTable &matrices, ShortConvState state,
+                                                      metal::MetalBuffer layout, const LayoutRows &rows,
+                                                      metal::MetalBuffer tree, metal::MetalBuffer tape,
+                                                      ShortConvOutput output) {
   requireShape(shape);
   requireState(shape, state);
   // A verify block's paths are row masks of 32 rows.
@@ -232,7 +232,7 @@ ShortConvolutionParams ShortConvolution::verifyParams(const ShortConvBuffers &bu
   // RoundedSum convolves the rows its kernel computes: no view of wider
   // input rows. Sum convolves its input's rows.
   const bool computed = output == ShortConvOutput::RoundedSum;
-  if (shape.dynamic() || output == ShortConvOutput::Plain || stateIn.size() != rows.sequences || !tree || !tape ||
+  if (shape.dynamic() || output == ShortConvOutput::Plain || !tree || !tape ||
       (computed && (!buffers.residual || buffers.inputStride || buffers.inputColumn)))
     throw std::invalid_argument("invalid short convolution of a verify step that another kernel runs");
   requireBytes(layout, uint64_t{rows.sequences} * sizeof(SplashLaneRows), "short convolution layout");
@@ -243,7 +243,7 @@ ShortConvolutionParams ShortConvolution::verifyParams(const ShortConvBuffers &bu
   } else {
     requireBuffers(buffers, shape, output, rows.rows);
   }
-  for (const metal::MetalBuffer &s : stateIn) requireBytes(s, stateExtent(shape, state), "short convolution state");
+  requireMatrices(matrices, rows.sequences, shape, state, false);
   requireTape(tree, tape, shape, state, rows.rows);
   ShortConvolutionParams p = convolutionParams(shape, rows.rows, state);
   p.output = static_cast<uint32_t>(output);
@@ -280,11 +280,9 @@ void addPathState(metal::CommandGraph &graph, metal::MetalBuffer tape, std::span
   p.state_stride = columns;
   p.captures = pathRows ? 1u : 0u;
   p.capture_rows[0] = pathRows;
-  const auto in = laneBindings(stateIn), out = laneBindings(stateOut);
-  graph.add("short_convolution_commit",
-            {std::move(tape), in[0], in[1], in[2], in[3], in[4], in[5], in[6], in[7], out[0], out[1], out[2], out[3],
-             out[4], out[5], out[6], out[7], std::move(paths), std::move(layout)},
-            p, {kStateRows, groups(columns), sequences}, {kThreads, 1, 1});
+  graph.add("short_convolution_commit", {std::move(tape), std::move(paths), std::move(layout)}, p,
+            {kStateRows, groups(columns), sequences}, {kThreads, 1, 1});
+  graph.addresses(laneTable({stateIn, stateOut}), true);
 }
 
 } // namespace

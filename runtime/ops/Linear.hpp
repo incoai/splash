@@ -57,9 +57,8 @@ struct FloatProjection final {
 void addGgufFloat(metal::CommandGraph &graph, metal::MetalBuffer input, std::span<const FloatProjection> projections,
                   uint32_t rows, FloatOutput type);
 // The int8 prefill tile's input (gguf_prefill_int8_quantize): `rows` bf16
-// rows of `inputSize` as int8 codes, a byte an input, and a float2 of scales
-// per GGUF_PREFILL_INT8_GROUP inputs of each row, at row stride
-// `scaleStride` (gguf_prefill_int8_scale_bytes).
+// rows of `inputSize` as int8 activations (LinearInput::Int8), their scales
+// at row stride `scaleStride` (gguf_prefill_int8_scale_bytes).
 void addGgufPrefillInt8Quantize(metal::CommandGraph &graph, const metal::MetalBuffer &input,
                                 const metal::MetalBuffer &codes, const metal::MetalBuffer &scales, uint32_t inputSize,
                                 uint32_t rows, uint32_t scaleStride);
@@ -227,6 +226,20 @@ struct Int8RowGroups final {
   const uint32_t rows = storageRows <= kMaximumInt8Rows ? storageRows : storageRows % kMaximumInt8Rows ? 16 : kMaximumInt8Rows;
   return {rows, storageRows / rows};
 }
+// The rows a plan of `rows` rows on the prefill tiles stores: whole tiles of
+// GGUF_PREFILL_ROWS.
+[[nodiscard]] constexpr uint32_t prefillStorageRows(uint32_t rows) noexcept {
+  return (rows + GGUF_PREFILL_ROWS - 1) / GGUF_PREFILL_ROWS * GGUF_PREFILL_ROWS;
+}
+// The rows of each pass of a vocabulary head of `rows` rows on a decode
+// step's plans (Linear::addHead): one plan up to a decode tile's rows; past
+// them, up to the staged tile's, passes of a decode tile's rows, each reading
+// the weights again, which run a head of those rows no slower than the
+// staged tile's row groups; past those one plan, as a projection's (the
+// prefill tile reads them once a tile of GGUF_PREFILL_ROWS rows).
+[[nodiscard]] constexpr uint32_t headPassRows(uint32_t rows) noexcept {
+  return rows > kMaximumDecodeTileRows && rows <= kMaximumStagedRows ? kMaximumDecodeTileRows : rows;
+}
 
 // `rows` rows of a matrix through an epilogue. The rows pick the plan's tile
 // (selectProjection), whatever computes them: a plan stores at least its rows
@@ -317,13 +330,13 @@ struct LinearScratchSize final {
 
 // The activation layout a plan reads: the producer's bf16 rows, or an X^T
 // table with fp32 row sums in LinearScratch that a producer can emit
-// alongside its ordinary output; or the int8 prefill tile's codes, which only
-// that tile writes, for a next plan over the same rows (a SwiGLU's up after
-// its gate).
+// alongside its ordinary output; or int8 activations, which the int8 prefill
+// tile quantizes its rows into, for a next plan over the same rows (a SwiGLU's
+// up after its gate).
 enum class LinearInput : uint8_t {
-  Plain,        // bf16 [rows][K]
-  Table16,      // the register tile's table, sums per 16 and 32 inputs (kernels/common/gguf_sgmatrix.h)
-  PrefillInt8,  // the int8 prefill tile's codes and scales per 64 inputs (kernels/prefill/gguf_prefill_int8.metal)
+  Plain,    // bf16 [rows][K]
+  Table16,  // the register tile's table, sums per 16 and 32 inputs (kernels/common/gguf_sgmatrix.h)
+  Int8,     // int8 codes, scales per row and 64 inputs (Int8Rows, kernels/common/int8_activations.h)
 };
 // Scratch bytes a producer writes for `rows` rows of `width` inputs.
 [[nodiscard]] constexpr uint64_t tableBytes(uint32_t width, uint64_t rows) noexcept {
@@ -467,6 +480,10 @@ public:
   // the most storageRows of its plans, a one-pass gate/up pair's among them,
   // and with a LoRA update a pair's up plan of its own (addSwiGlu).
   [[nodiscard]] uint32_t storageRows(uint32_t rows, ProjectionShape shape) const;
+  // The gate scratch of every gate/up of 1 to `maximumRows` rows of a pair of
+  // `shape` on these plans (addGateUp), the target's decode plans or the
+  // draft's: one whole-command buffer, not a per-lane arena field.
+  [[nodiscard]] uint64_t gateUpWorkspace(ProjectionShape shape, uint32_t maximumRows) const;
   // The scratch of every plan of up to `rows` rows of a projection of
   // `shape`, every epilogue and every tile the device may run them on: the
   // register tile's table and the split partials and counters of the decode
@@ -504,6 +521,19 @@ public:
   PreparedInput add(metal::CommandGraph &graph, LinearBuffers buffers,
                     const Projection &projection, const LinearPlan &plan,
                     const Projection *gate = nullptr) const;
+  // A vocabulary head of `rows` rows of buffers.input into buffers.output:
+  // one plan, or passes of headPassRows rows, each over views of `backend`
+  // of its plan's storage rows, which read the input plain. Returns what the
+  // scratch table describes after it, nothing after passes.
+  PreparedInput addHead(metal::CommandGraph &graph, const metal::MetalBackend &backend, LinearBuffers buffers,
+                        const Projection &head, uint32_t rows) const;
+  // The layout the producer of a vocabulary head's input writes (addHead):
+  // its plan's, or plain where it runs passes.
+  [[nodiscard]] LinearInput headInput(const Projection &head, uint32_t rows) const;
+  // Rows of storage a vocabulary head of `rows` rows of `shape` reaches
+  // (addHead): its plan's (storageRows), or the furthest a pass's first row
+  // and its plan's storage rows reach.
+  [[nodiscard]] uint32_t headStorageRows(uint32_t rows, ProjectionShape shape) const;
 
   // The projections of `rows` rows through their own matrix, on the plans of
   // a chunk of `chunkRows` rows (plan). `scratch` holds what the plans need
@@ -515,11 +545,14 @@ public:
   void addResidualProjection(metal::CommandGraph &graph, metal::MetalBuffer input, const Projection &projection,
                              metal::MetalBuffer residual, metal::MetalBuffer output, uint32_t rows,
                              LinearScratch scratch, uint32_t chunkRows = 0) const;
-  // output = residual + down(silu(gate x) * up x) of `rows` normalized rows:
-  // one gate/up plan where the chunk's rows run the decode tiles, otherwise a
+  // intermediate = silu(gate x) * up x of `rows` normalized rows: one
+  // gate/up plan where the chunk's rows run the decode tiles, otherwise a
   // gate plan and an up plan that takes what gate's plan leaves of x in the
   // scratch table; `normalized` describes what its producer wrote of the
   // first plan's input (swiGluInput). An updated gate or up runs separately.
+  void addGateUp(metal::CommandGraph &graph, const SwiGluProjections &ffn, const PrefillFfnBuffers &buffers,
+                 uint32_t rows, uint32_t chunkRows = 0, PreparedInput normalized = {}) const;
+  // output = residual + down(addGateUp's intermediate).
   void addSwiGlu(metal::CommandGraph &graph, const SwiGluProjections &ffn, const PrefillFfnBuffers &buffers,
                  metal::MetalBuffer residual, metal::MetalBuffer output, uint32_t rows, uint32_t chunkRows = 0,
                  PreparedInput normalized = {}) const;

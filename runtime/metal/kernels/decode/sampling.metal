@@ -57,7 +57,7 @@ inline bool selects(constant TargetSamplingParams &params,
                     device const SplashLaneRows *lane_rows, uint lane, uint index,
                     bool sampled) {
   return index < lane_rows[lane].rows &&
-         ((params.sampling_mask & (1u << lane)) != 0) == sampled;
+         ((params.flags[lane] & SPLASH_LANE_SAMPLES) != 0) == sampled;
 }
 inline uint selected_logits_row(device const SplashLaneRows *lane_rows,
                                 uint lane, uint index) {
@@ -75,8 +75,8 @@ inline TargetRow selected_row(device const float *logits,
           token_mask + (ulong(lane) * (SPLASH_TARGET_VERIFY_ROWS + 1) +
                         params.mask_row + index) *
                            params.mask_words,
-          (params.constrained_mask & (1u << lane)) != 0,
-          (params.exclude_stop_mask & (1u << lane)) != 0,
+          (params.flags[lane] & SPLASH_LANE_CONSTRAINED) != 0,
+          (params.flags[lane] & SPLASH_LANE_EXCLUDES_STOP) != 0,
           params.stop_tokens,
           params.vocabulary,
           params.temperature[lane],
@@ -1839,10 +1839,13 @@ kernel void draft_select_tree(
 // tree each is), packed in lane order, and after them the rows of no lane,
 // each lane 0's anchor and no source (SPLASH_NO_TOKEN). A lane's rows are
 // numbered in preorder, the earlier-taken (likelier) child first, so that
-// the likeliest path of its tree lies on its first rows. Every candidate row
+// the likeliest path of its tree lies on its first rows. A thread for each
+// of its lanes' verify block rows, so that every candidate row (a lane's rows
+// past its anchor) and every row of the step has one: every candidate row
 // ranks itself among the others in a thread of its own, the cap and floor
-// walk the ranks in one thread, and each lane lays out its rows in one; one
-// thread did all of it, 10 us at one lane and 60 at four on an M5 Pro.
+// walk the ranks in one thread, and each row of the step is written in one;
+// one thread did all of it, 10 us at one lane and 60 at four on an M5 Pro.
+// Its arrays hold the most lanes'.
 kernel void draft_verify_rows(device const uint *tree_tokens [[buffer(0)]],
                               device const SplashTreeRow *trees [[buffer(1)]],
                               device const float2 *scores [[buffer(2)]],
@@ -1856,8 +1859,6 @@ kernel void draft_verify_rows(device const uint *tree_tokens [[buffer(0)]],
   constexpr uint Lanes = SPLASH_MAXIMUM_BATCH_WIDTH;
   constexpr uint Rows = SPLASH_TARGET_VERIFY_ROWS;
   constexpr uint Candidates = Lanes * (Rows - 1);
-  static_assert(Candidates <= SPLASH_VERIFY_ROWS_THREADS && Lanes * Rows <= SPLASH_VERIFY_ROWS_THREADS,
-                "a thread a candidate row and a step row");
   threadgroup uint first_candidate[Lanes + 1];
   threadgroup float estimate_of[Candidates];
   threadgroup float ranked[Candidates];
@@ -1917,7 +1918,7 @@ kernel void draft_verify_rows(device const uint *tree_tokens [[buffer(0)]],
   // past it.
   threadgroup uint placed[Lanes][Rows];
   const uint lane = index / Rows, row = index % Rows;
-  const bool laid = lane < params.lanes && row < rows[lane];
+  const bool laid = row < rows[lane];
   device const SplashTreeRow *lane_tree = trees + lane * Rows;
   const uint path = laid ? lane_tree[row].ancestors : 0u;
   if (laid) {
@@ -2088,16 +2089,18 @@ kernel void decode_sample_thinking_cutoff(
     device const SplashTreeRow *tree [[buffer(2)]],
     device uint *tokens [[buffer(3)]],
     device const SplashLaneRows *lane_rows [[buffer(4)]],
-    constant ThinkingCutoffParams &params [[buffer(5)]],
+    device const uint *cutoff_tokens [[buffer(5)]],
+    constant ThinkingCutoffParams &params [[buffer(6)]],
     uint lane [[threadgroup_position_in_grid]]) {
   const uint rows = lane_rows[lane].rows, first = lane_rows[lane].first;
-  const bool waits = (params.waiting_mask & (1u << lane)) != 0;
+  const bool waits = params.waits[lane] != 0;
   // The lane's mask rows, as selected_row reads them.
   device const uint *masks =
       token_mask + (ulong(lane) * (SPLASH_TARGET_VERIFY_ROWS + 1) +
                     params.mask_row) *
                        params.mask_words;
-  const uint start = params.tokens[lane][0];
+  device const uint *end = cutoff_tokens + lane * SPLASH_TARGET_VERIFY_ROWS;
+  const uint start = end[0];
   for (uint at = 0; at < rows; ++at) {
     const uint path = tree[first + at].ancestors;
     const uint depth = tree[first + at].depth;
@@ -2120,7 +2123,7 @@ kernel void decode_sample_thinking_cutoff(
     }
     // A row with no selectable logit keeps its sentinel, so the lane fails.
     if (!ended && tokens[first + at] < params.vocabulary)
-      tokens[first + at] = params.tokens[lane][depth - cut];
+      tokens[first + at] = end[depth - cut];
   }
 }
 

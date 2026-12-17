@@ -447,6 +447,40 @@ void testAFailedPreparationStillServes() {
   }
 }
 
+// A start warms the widths whose step costs it measures
+// (ExecutionLimits::measuredLanes) and creates the others' cycles' pipelines
+// without a step: each such width is Prepared once its preparation ran, and
+// neither warmed nor prepared where it failed. A start of 16 lanes, or of the
+// most where the ceiling is fewer, prepares 9 to 15 lanes.
+void testUnmeasuredWidthsArePrepared() {
+  constexpr uint32_t lanes = std::min(16U, model::ExecutionLimits::maximumBatchWidth);
+  ModelMemoryProfile profile = test::modelMemoryProfile(2 * kGiB, 1 * kGiB, 1 * kGiB);
+  profile.footprint.runtime.lanes = lanes;
+  const EngineMemoryPlan plan = test::requireMemoryPlan(device(), profile);
+  const std::vector<uint32_t> measured = model::ExecutionLimits::measuredLanes(lanes);
+  for (const bool fails : {false, true}) {
+    Harness harness;
+    harness.executor().prepareHook = [&](uint32_t) {
+      if (fails) throw std::logic_error("injected preparation failure");
+    };
+    const auto report = warmup(harness, plan);
+    requireReady(report);
+    std::vector<uint32_t> prepared;
+    for (uint32_t width = 1; width <= lanes; ++width) {
+      const bool warmed = std::ranges::binary_search(measured, width);
+      if (!warmed) prepared.push_back(width);
+      require(report.warmup.decodeBatches[width - 1] == (warmed  ? WarmupStepStatus::Complete
+                                                         : fails ? WarmupStepStatus::Pending
+                                                                 : WarmupStepStatus::Prepared),
+              "a width of " + std::to_string(width) + " lanes was reported other than as its warmup or "
+              "preparation went");
+    }
+    require(harness.executor().preparedWidths == prepared,
+            "a start prepared other widths than those it does not measure");
+    require(harness.progress == counted(lanes + 2, lanes + 2), "a prepared width was not counted done");
+  }
+}
+
 void testOptionalAllocationFailuresAreMemoryLimited() {
   const EngineMemoryPlan plan = memoryPlan();
   for (int deniedWidth : {-1, 2, 3, 4}) {
@@ -948,6 +982,7 @@ int main() {
     testBudgetLimitedWarmupTriesOnlyWidthsThatFit();
     testWarmupLeavesTheRestoreItsState();
     testAFailedPreparationStillServes();
+    testUnmeasuredWidthsArePrepared();
     testOptionalAllocationFailuresAreMemoryLimited();
     testResourceFailureClassificationSurvivesBootstrap();
     testRequiredWarmupPreservesAllocationFailure();

@@ -2,7 +2,7 @@
 
 #include "metal/abi/ExecutionGeometry.h"
 #include "ops/BufferExtent.hpp"
-#include "ops/LaneBindings.hpp"
+#include "ops/LaneTable.hpp"
 #include "ops/PagedAttention.hpp"
 #include "ops/PagedKv.hpp"
 
@@ -19,7 +19,7 @@
 // of the paged attention (ops::PagedAttention) and of relative attention
 // (ops::RelativeAttention) follows: the pages a tile reads, its history
 // splits, a command's staging, the dispatches a plan's sequences share, and
-// the checks and bindings of their rows, page tables and path commits.
+// the checks of their rows and page tables, and their path commits.
 namespace splash::ops {
 
 // A layout's KV format, as the kernels' names hold it.
@@ -219,6 +219,13 @@ inline SplashAttentionSequence sequenceRows(const kv::ChunkedPrefillParams &chun
           .block_list = 0};
 }
 
+// Gives dispatch sequence d the dispatch's `tiles` tiles from tile `first`
+// on: its first_tile, and their entries of tile_sequence.
+inline void placeTiles(kv::AttentionParams &params, uint32_t d, uint32_t first, uint32_t tiles) {
+  params.sequence[d].first_tile = first;
+  std::fill_n(params.tile_sequence + first, tiles, static_cast<uint8_t>(d));
+}
+
 // A command's rows (AttentionRows) of its sequences: at least a row, at most
 // their bounds' sum, each sequence's layout entry, and a tree row a row.
 inline void requireRows(const AttentionRows &rows, const CommandRows &command, size_t sequences) {
@@ -228,9 +235,14 @@ inline void requireRows(const AttentionRows &rows, const CommandRows &command, s
   if (rows.tree) requireBytes(rows.tree, uint64_t{rows.rows} * sizeof(SplashTreeRow), "attention tree rows");
 }
 
-// A chunk's page table holds the pages of its visible tokens.
-inline void requirePageTable(const metal::MetalBuffer &table, const kv::ChunkedPrefillParams &chunk) {
-  requireBytes(table, uint64_t{kv::chunkedPrefillRequiredPages(chunk)} * sizeof(SplashKvPage), "page table");
+// A command's page tables, a lane table of a page table a sequence, each of
+// which holds the pages of its sequence's visible tokens.
+inline void requirePageTables(const LaneTable &tables, std::span<const kv::ChunkedPrefillParams> sequences) {
+  if (!tables || tables->size() != sequences.size())
+    throw std::invalid_argument("attention takes a page table per sequence");
+  for (size_t s = 0; s < sequences.size(); ++s)
+    requireBytes((*tables)[s], uint64_t{kv::chunkedPrefillRequiredPages(sequences[s])} * sizeof(SplashKvPage),
+                 "page table");
 }
 
 // Whether two sequences' histories lie in the same layer of their pools.
@@ -239,7 +251,8 @@ inline bool sameLayer(SplashKvLayer a, SplashKvLayer b) {
 }
 
 // Gathers a plan's sequences (in row order) into `dispatches` while their
-// tiles' splits fit `workspaceSlots` tile splits, so that no sequence's
+// tiles' splits fit `workspaceSlots` tile splits and their tiles a
+// dispatch's (SPLASH_ATTENTION_DISPATCH_TILES), so that no sequence's
 // partition depends on another's; returns the dispatches. Each split of a
 // tile takes `splitSlots` slots (a relative attention single pass's two).
 inline uint32_t groupDispatches(std::span<const AttentionPlan::Sequence> sequences, uint32_t workspaceSlots,
@@ -253,13 +266,14 @@ inline uint32_t groupDispatches(std::span<const AttentionPlan::Sequence> sequenc
     if (slots > workspaceSlots)
       throw std::invalid_argument("the attention workspace holds no sequence's splits");
     // A sequence that does not fit the last dispatch starts the next.
-    if (!count || dispatches[count - 1].slots + slots > workspaceSlots)
-      dispatches[count++] = {};
-    AttentionPlan::Dispatch *dispatch = &dispatches[count - 1];
-    dispatch->sequence[dispatch->sequences++] = s;
-    dispatch->tiles += tiles;
-    dispatch->splits = std::max(dispatch->splits, sequence.splits);
-    dispatch->slots += slots;
+    if (!count || dispatches[count - 1].slots + slots > workspaceSlots ||
+        dispatches[count - 1].tiles + tiles > SPLASH_ATTENTION_DISPATCH_TILES)
+      dispatches[count++] = {.first = s};
+    AttentionPlan::Dispatch &dispatch = dispatches[count - 1];
+    ++dispatch.sequences;
+    dispatch.tiles += tiles;
+    dispatch.splits = std::max(dispatch.splits, sequence.splits);
+    dispatch.slots += slots;
   }
   return count;
 }
@@ -270,26 +284,22 @@ inline uint32_t groupDispatches(std::span<const AttentionPlan::Sequence> sequenc
 // of the first `regions` slots of the pages the tables reach, a page of a
 // block's (kv::Layout::usedSlots), once a page.
 inline void addKvPathCommit(metal::CommandGraph &graph, std::string (*kernel)(kv::Layout), kv::Layout layout,
-                            uint32_t regions, uint32_t extentPages, std::span<const metal::MetalBuffer> pageTables,
+                            uint32_t regions, uint32_t extentPages, const LaneTable &pageTables,
                             std::span<const uint32_t> committed, uint32_t laneRows, const metal::MetalBuffer &paths) {
   const uint32_t lanes = static_cast<uint32_t>(committed.size());
-  if (!lanes || lanes > SPLASH_MAXIMUM_BATCH_WIDTH || pageTables.size() != lanes || !regions ||
-      regions > layout.pageSlots() || !extentPages || !laneRows ||
-      laneRows > SPLASH_TARGET_VERIFY_ROWS)
+  if (!lanes || lanes > SPLASH_MAXIMUM_BATCH_WIDTH || !pageTables || pageTables->size() != lanes || !regions ||
+      regions > layout.pageSlots() || !extentPages || !laneRows || laneRows > SPLASH_TARGET_VERIFY_ROWS)
     throw std::invalid_argument("invalid KV path commit");
   SplashKvPathCommitParams params{.extent_pages = extentPages, .regions = regions, .committed_tokens = {}};
   for (uint32_t lane = 0; lane < lanes; ++lane) {
     const uint64_t pages = (uint64_t{committed[lane]} + laneRows + kv::kPageTokens - 1) / kv::kPageTokens;
-    requireBytes(pageTables[lane], pages * sizeof(SplashKvPage), "page table");
+    requireBytes((*pageTables)[lane], pages * sizeof(SplashKvPage), "page table");
     params.committed_tokens[lane] = committed[lane];
   }
   requireBytes(paths, uint64_t{lanes} * sizeof(uint32_t), "KV path commit paths");
-  const auto tables = laneBindings(pageTables);
-  metal::BufferList bindings;
-  bindings.insert(bindings.end(), tables.begin(), tables.end());
-  bindings.push_back(paths);
-  graph.add(kernel(layout), std::move(bindings), params, {uint64_t{regions} * layout.kvHeads, lanes, 1},
+  graph.add(kernel(layout), {paths}, params, {uint64_t{regions} * layout.kvHeads, lanes, 1},
             {layout.headDimension, 1, 1});
+  graph.addresses(pageTables);
 }
 
 } // namespace splash::ops

@@ -159,38 +159,54 @@ std::vector<uint32_t> ExecutionPlans::prefillRowClasses(std::optional<std::pair<
 }
 
 // A step's rows pick its projections' tile and height as a chunk's do
-// (prefillRowClasses); a float projection's tile, which a step's rows move
-// only at the accelerator tile's fewest rows, as they fill one 64-row tile
-// (selectFloatTile); and a MoE target's expert tile (32-row tiles once its
-// rows' routes outnumber its experts), its K partitions and whether the step
-// is narrow (MoePlan::narrow), which runs no gather. Its router's tile changes
-// with them on no device. Its message gates' kernels compute a group of rows
-// of the least power of two that holds a step's (MessageGate::groupRows), its
-// block residual mixes run a threadgroup a row past 64 rows
+// (prefillRowClasses), and past the decode tiles' 128 rows each tile of the
+// prefill tile's GGUF_PREFILL_ROWS starts a class, which reads the weights
+// once more (from 129, 257 and 385 rows), or where its projections take the
+// int8 decode tiles each of their row groups of 32 (from 129, 161 and so on),
+// which up to 128 rows start no class the staged tile's heights do not; a
+// float projection's tile, which a step's rows move at the accelerator tile's
+// fewest rows and at the 64-row tile whose grid first holds the
+// accelerator's, the sooner the more columns the projection has
+// (floatTileRows), so that past the decode tiles' rows each 64-row tile starts
+// a class on Apple10 and Apple11 (from 129, 193, 257, 321, 385 and 449 rows);
+// and a MoE target's plan (selectMoe): its expert tile (32-row tiles once its
+// rows' routes outnumber its experts), its K partitions, its passes chained up
+// to the decode tiles' rows and its router's float tile, and whether the step
+// is narrow (MoePlan::narrow), which runs no gather. Its message gates'
+// kernels compute a group of rows of the least power of two that holds a
+// step's (MessageGate::groupRows), past 128 rows tiled with the prefill tile's
+// first class, its block residual mixes run a threadgroup a row past 64 rows
 // (BlockResidualMix::rowKernels), and its hyper-connection mix norms a
 // threadgroup per stream of one row, of two once the rows outnumber the GPU's
 // cores, and past 64 rows a threadgroup a row (HyperConnection::normGroupRows).
 std::vector<uint32_t> ExecutionPlans::decodeRowClasses(uint32_t mostRows,
                                                        std::optional<std::pair<MoeShape, uint32_t>> moe,
                                                        DecodeRowKernels kernels, uint32_t lanes) const {
-  if (mostRows > SPLASH_MAXIMUM_BATCH_WIDTH * SPLASH_TARGET_VERIFY_ROWS)
-    throw std::invalid_argument("a decode step holds at most a verify block of each of the most lanes");
+  if (mostRows > SPLASH_MAXIMUM_STEP_ROWS)
+    throw std::invalid_argument("a decode step holds at most SPLASH_MAXIMUM_STEP_ROWS rows");
   if (!lanes || lanes > SPLASH_MAXIMUM_BATCH_WIDTH)
     throw std::invalid_argument("a decode step takes one to the most lanes");
-  const FloatTileCalibration &floats = calibration().floatTile;
+  // A unit of one rotation block the int8 decode tiles take, whose plan's
+  // storage rows name their row groups where it runs them.
+  const UnitFormats int8Unit{.registerTakes = false, .decodeInt8Takes = true};
   std::vector<uint32_t> first;
-  std::tuple<LinearTile, uint32_t, bool, uint32_t, bool, uint32_t, uint32_t, uint32_t, bool, uint32_t, uint32_t> last{};
+  std::tuple<LinearTile, uint32_t, uint32_t, uint32_t, MoeConfig, bool, uint32_t, bool, uint32_t, uint32_t> last{};
   for (uint32_t rows = 1; rows <= mostRows; ++rows) {
     const LinearPlan plan = decodeLinear_.plan({{GGUF_TILE_COLUMNS, GGUF_TILE_COLUMNS}, rows});
     const LinearTile tile = plan.configuration().tile;
-    const bool named =
-        tile == LinearTile::GgufStaged || tile == LinearTile::GgufRegister || tile == LinearTile::GgufMatrix;
+    const bool named = tile == LinearTile::GgufStaged || tile == LinearTile::GgufRegister ||
+                       tile == LinearTile::GgufMatrix || tile == LinearTile::GgufPrefill;
+    const LinearWorkload rotated{{GGUF_TILE_COLUMNS, GGUF_ROTATION_BLOCK}, rows};
+    const LinearConfig int8 = kernels.decodeInt8 ? selectProjection(calibration(), decodeLinear_.int8Activations(),
+                                                                    StepKind::Decode, rotated, int8Unit)
+                                                 : LinearConfig{};
     MoeConfig config{};
     if (moe)
       config = selectMoe(calibration(), linear_.int8Activations(), StepKind::Decode, moe->first, moe->second, rows);
-    const std::tuple key{tile, named ? plan.storageRows() : 0, floats.neuralAccelerator && rows >= floats.minimumRows,
-                         uint32_t(config.expertTile), moe && MoE::plan(moe->first, rows, config).narrow(),
-                         uint32_t(config.gateUpPartitions), uint32_t(config.downPartitions),
+    const std::tuple key{tile, named ? plan.storageRows() : 0,
+                         int8.decodeInt8 ? Linear::plan(rotated, int8, FloatOutput::BFloat16).storageRows() : 0,
+                         floatTileRows(calibration().floatTile, rows), config,
+                         moe && MoE::plan(moe->first, rows, config).narrow(),
                          kernels.messageGates ? MessageGate::groupRows(rows) : 0u,
                          kernels.blockResidualMixes && BlockResidualMix::rowKernels(rows),
                          kernels.relativeAttention
@@ -263,25 +279,6 @@ MoeWorkspace ExecutionPlans::moeWorkspace(MoeShape shape, uint32_t routerFormat,
     for (const auto field : kMoeWorkspaceFields) bound.*field = std::max(bound.*field, required.*field);
   }
   return bound;
-}
-
-// The gate scratch of the plan Linear::addSwiGlu runs over each rows of a
-// decode step: the pair's up to one row group's rows, past them the
-// up-with-gate pass's on the row groups, whose gate rows a pass of their own
-// writes. The shape names no formats, and a pair's tile follows its tensors'
-// own (bf16Projection): the scratch holds the rows of any tile the device may
-// run the plan on, as Linear::scratchSize bounds a plan's. A draft's pair of
-// 8 rows, one lane's, stores 16 where it runs two passes on the 16-row tile
-// (Apple10: Inkling-2-Mini's draft on 8 to 14 GPU cores, Ornith's on 16),
-// which the shape's own plan never takes.
-uint64_t ExecutionPlans::gateUpWorkspace(ProjectionShape shape, uint32_t maximumRows) const {
-  uint32_t storage = 0;
-  for (uint32_t rows = 1; rows <= maximumRows; ++rows) {
-    const LinearEpilogue epilogue = rows <= kMaximumDecodeTileRows ? LinearEpilogue::GateUp : LinearEpilogue::UpWithGate;
-    storage = std::max({storage, stagedStorageRows(rows, true),
-                        decodeLinear_.plan({{shape.outputSize, shape.inputSize}, rows, epilogue}).storageRows()});
-  }
-  return uint64_t{storage} * shape.outputSize * 2;
 }
 
 } // namespace splash::ops

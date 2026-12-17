@@ -147,33 +147,37 @@ class PromptTokenizer:
     cached prompt, which keeps where each of its markers ends. So a branch
     of a conversation, or a return to an earlier turn, reuses the messages
     they share: on an M5 Max a 13.8K-token Qwen3.8 prompt whose last
-    message differs encodes in 0.30 ms where it took 9.9 ms. It keeps up
-    to CAPACITY prompts, in storage for BUDGET_PROMPTS of `max_context`
-    tokens, the served context. A cached prompt is its text
-    with its marks, which say how it encodes, so a conversation that quotes
-    a tag reuses its tokens as any other does: a later turn of a 66K-token
-    one tokenizes in 1.0 ms either way. A prompt reuses and replaces only
-    the cached prompts of its own cache salt (request_fields.cache_salt), as
-    the engine shares cached KV only among requests of one salt: what a
-    request reuses, which /status counts, would otherwise tell it whether
-    another salt's conversation holds the messages it sends."""
+    message differs encodes in 0.30 ms where it took 9.9 ms. It keeps up to
+    LANE_PROMPTS prompts for each of the engine's `lanes`, in storage for
+    BUDGET_PROMPTS of `max_context` tokens, the served context, at any
+    lanes. A cached prompt is its text with its marks, which say how it
+    encodes, so a conversation that quotes a tag reuses its tokens as any
+    other does: a later turn of a 66K-token one tokenizes in 1.0 ms either
+    way. A prompt reuses and replaces only the cached prompts of its own
+    cache salt (request_fields.cache_salt), as the engine shares cached KV
+    only among requests of one salt: what a request reuses, which /status
+    counts, would otherwise tell it whether another salt's conversation
+    holds the messages it sends."""
 
     MIN_PREFIX_CHARS = 4096
     # A conversation keeps one prompt, its newest, and each branch of it its
     # own, so the count bounds the conversations whose next turn reuses it,
-    # and agents interleave more of them than there are lanes: with 4, eight
-    # coding agents on 4 lanes reused 6% of their 44K-token prompts, each
-    # miss encoding one in 27 ms; with 16 every turn found its prompt, 1.8 ms
-    # a request.
-    CAPACITY = 16
-    # The storage, which bounds the memory however many prompts it holds.
+    # and agents interleave more of them than there are lanes: with one a
+    # lane, 4 in all, eight coding agents on 4 lanes reused 6% of their
+    # 44K-token prompts, each miss encoding one in 27 ms; with four a lane,
+    # 16 in all, every turn found its prompt, 1.8 ms a request.
+    LANE_PROMPTS = 4
+    # The storage, which bounds the memory however many prompts and lanes it
+    # holds: at a 128K context it keeps about 30 agents' 44K-token prompts
+    # (about 9 bytes a token of ASCII text), so past seven lanes of such
+    # prompts the bytes bound the prompts kept, not the count.
     BUDGET_PROMPTS = 4
     # The bytes a kept prompt takes per token, at most: the token's 4 and its
     # text, up to about 5 characters (code's; prose's are 4) at the 4 bytes
     # CPython stores each of a text that holds any past U+FFFF, as an emoji.
     BYTES_PER_TOKEN = 24
 
-    def __init__(self, tokenizer, marker, max_context):
+    def __init__(self, tokenizer, marker, max_context, lanes):
         self.tokenizer = tokenizer
         self.marker = marker
         self.added = added_tokens(tokenizer)
@@ -215,7 +219,8 @@ class PromptTokenizer:
                 self._plain.normalizer = backend.normalizer
             self._plain.pre_tokenizer = backend.pre_tokenizer
         self.entries = LRUCache(
-            self.BUDGET_PROMPTS * max_context * self.BYTES_PER_TOKEN, self.CAPACITY
+            self.BUDGET_PROMPTS * max_context * self.BYTES_PER_TOKEN,
+            self.LANE_PROMPTS * lanes,
         )
         self.hits = self.misses = self.reused_tokens = 0
         self.lock = threading.Lock()

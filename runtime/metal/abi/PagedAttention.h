@@ -127,8 +127,7 @@ static_assert(sizeof(SplashAttentionBlockListParams) == 16 + 16 * SPLASH_MAXIMUM
 // each staging, a KV head's rows chunk_stride apart (queries and attention
 // rows [KV head][row][query head in group][dimension], keys [KV head][row]
 // [dimension], values [KV head][dimension][row]), and reading its history
-// through the dispatch's page table `s` (its place among the dispatch's
-// sequences), page_table_entries long. Its bound's tiles of
+// through its page table, page_table_entries long. Its bound's tiles of
 // SPLASH_ATTENTION_TILE_ROWS rows are the dispatch's from first_tile on, and
 // a tile past its rows writes nothing; each splits its pages into
 // split_count balanced runs, whose partials take the slots from first_slot
@@ -155,17 +154,24 @@ struct SplashAttentionSequence {
 static_assert(sizeof(SplashAttentionSequence) == 44,
               "Attention sequences are 44 bytes on both sides");
 
+// A dispatch's most tiles: any one sequence's, whose rows are at most a
+// prompt chunk's (ops::groupDispatches starts a dispatch before its tiles
+// pass them).
+#define SPLASH_ATTENTION_DISPATCH_TILES (SPLASH_PREFILL_TOKEN_BUDGET / SPLASH_ATTENTION_TILE_ROWS)
+
 // A dispatch's sequences of a command of `rows` packed rows, in tile order,
 // the command's from first_sequence on (its sequence s is entry
-// first_sequence + s of the command's layout): `tiles`, their tiles' sum,
-// sizes the split and reduce grids, and the per-row kernels (q/k projection,
+// first_sequence + s of the command's layout and of its page tables, a lane
+// table after the parameters, kernels/common/attention_sequence.h): `tiles`,
+// their tiles' sum, sizes the split and reduce grids, whose tile t is
+// sequence tile_sequence[t]'s, and the per-row kernels (q/k projection,
 // store, gate) take a grid of (head or element group, row in sequence,
 // sequence), each threadgroup reading its sequence's layout entry once. A
-// threadgroup of a row past its sequence's rows returns. Their pages hold
-// the layer where `kv` places it in their
-// extents, the same for every sequence of a dispatch, which the GPU reads once
-// for the whole dispatch: with a placement per sequence, the prompt tiles of
-// two KV heads ran up to 7% slower (M5 Max).
+// threadgroup of a row past its sequence's rows returns. Their pages hold the
+// layer where `kv` places it in their extents, the same for every sequence of
+// a dispatch, which the GPU reads once for the whole dispatch: with a
+// placement per sequence, the prompt tiles of two KV heads ran up to 7%
+// slower (M5 Max).
 // With `trees` nonzero each sequence is a decode lane's block of rows from
 // its anchor, at committed_tokens, a tree (metal/abi/VerifyTree.h) whose
 // row r's place is the tree rows' entry of its packed row: its K/V sit at the
@@ -186,9 +192,12 @@ struct SplashAttentionParams {
   uint32_t last_rows;
   SplashKvLayer kv;
   SplashAttentionSequence sequence[SPLASH_MAXIMUM_BATCH_WIDTH];
+  uint8_t tile_sequence[SPLASH_ATTENTION_DISPATCH_TILES];
 };
 
-static_assert(sizeof(SplashAttentionParams) == 32 + 44 * SPLASH_MAXIMUM_BATCH_WIDTH,
+static_assert(SPLASH_MAXIMUM_BATCH_WIDTH <= 256, "a tile's sequence is a byte");
+static_assert(sizeof(SplashAttentionParams) ==
+                  32 + 44 * SPLASH_MAXIMUM_BATCH_WIDTH + SPLASH_ATTENTION_DISPATCH_TILES,
               "Attention parameters are the same size on both sides");
 
 // The commit of each lane's accepted path after a decode step
