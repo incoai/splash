@@ -146,11 +146,15 @@ final class Server {
     /// counted among them, an image's bytes, and a PDF's bytes and pages, which a request's PDFs
     /// share.
     struct Limits: Decodable, Equatable, Sendable {
-        let request_bytes: Int
-        let images: Int
-        let image_bytes: Int
-        let pdf_bytes: Int
-        let pdf_pages: Int
+        /// The largest request body; every server sets this.
+        let request_bytes: Int?
+        /// Images and PDFs a chat request takes; nil for a transcription server, which takes audio.
+        let images: Int?
+        let image_bytes: Int?
+        let pdf_bytes: Int?
+        let pdf_pages: Int?
+        /// Seconds of audio one request takes; nil for a chat server.
+        var audio_seconds: Double? = nil
     }
     /// Once ready: what a reasoning effort does to the model.
     private(set) var reasoning: Reasoning?
@@ -235,11 +239,12 @@ final class Server {
     /// change it took (`share`).
     private var sharedGpu: String?
 
-    init(runtime: Runtime, log: URL, defaults: UserDefaults, killAfter: Duration = Server.killAfter) {
+    init(runtime: Runtime, log: URL, defaults: UserDefaults, recordKey: String = Preference.serverPID,
+         killAfter: Duration = Server.killAfter) {
         self.runtime = runtime
         self.log = log
         self.killAfter = killAfter
-        record = ChildRecord(defaults: defaults, key: Preference.serverPID, stop: SIGTERM, killAfter: killAfter)
+        record = ChildRecord(defaults: defaults, key: recordKey, stop: SIGTERM, killAfter: killAfter)
     }
 
     var running: Bool { child != nil || watch != nil }

@@ -78,12 +78,25 @@ Splash automatically selects a matching DFlash2 draft for each model below.
 
 Use `--model OWNER/REPO:VARIANT` to select a GGUF variant.
 
+Speech recognition: [`CohereLabs/cohere-transcribe-2.0`](https://huggingface.co/CohereLabs/cohere-transcribe-2.0)
+and its Nano sibling install as `Cohere-Transcribe-2.0` and serve OpenAI's
+`/v1/audio/transcriptions` endpoint, including word timestamps, SRT/WebVTT
+subtitles, forced alignment of a supplied transcript, and third-party MLX
+quantized checkpoints ([audio transcription](docs/api.md#audio-transcription)):
+
+```bash
+splash serve --model CohereLabs/cohere-transcribe-2.0
+curl http://127.0.0.1:8000/v1/audio/transcriptions \
+  -F file=@speech.wav -F model=CohereLabs/cohere-transcribe-2.0 -F language=en
+```
+
 - **Weights** · Splash also supports compatible [AWQ, GPTQ, AutoRound and compressed-tensors](docs/models.md#integer-targets)
   checkpoints, [block-scaled FP8](docs/models.md#fine-grained-fp8-targets), MXFP4, MXFP8, NVFP4 and [BF16/F16](docs/models.md#16-bit-weights).
   Qwen4-35B-A3B also loads [oQh v2](docs/models.md#oqh-v2) checkpoints.
 - **[LoRA](docs/models.md#lora-adapters)** · Add `--lora DIR` to apply a PEFT adapter without changing the base weights.
-- **[Mac app](docs/package.md#desktop-app)** · Open **…** next to a model to choose a chat template or load a LoRA adapter
-  or DFlash2 draft from disk or Hugging Face.
+- **[Mac app](docs/package.md#desktop-app)** · Dictate messages into the chat composer with the microphone button — using the Mac's speech recognition or, from Launch Options, a local transcription model such as Cohere Transcribe 2 — open **…** next to a model to choose a chat template or load a LoRA adapter
+  or DFlash2 draft from disk or Hugging Face, or run Cohere Transcribe 2 models with word timestamps and SRT/VTT export
+  from the Transcription screen.
 
 [All supported formats](docs/models.md#upstream-model-loading) ·
 [Models tested on 24 GB Macs](docs/performance.md#smaller-ggufs-on-24-gb-macs)

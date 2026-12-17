@@ -71,6 +71,26 @@ System Settings › Privacy & Security. `SIGN_IDENTITY`, a Developer ID
 Application identity, adds the hardened runtime, which needs no entitlements;
 only a release is notarized ([releases](#releases)).
 
+The app serves chat models and transcription models. For a chat model its
+toolbar switch opens the Chat, whose sidebar of conversations ⌘B hides. The
+chat composer has a microphone button that dictates into the message field as
+you speak. By default it uses macOS speech recognition (on-device where
+available) and the Mac's microphone; the app asks for both permissions the
+first time, and the mic icon turns into a red stop button while listening. In
+the Server screen's Launch Options, **Voice input** can instead be set to an
+installed transcription model such as Cohere Transcribe 2: the app then runs
+that model's own transcription server beside the chat model, records the
+microphone when you press the mic button, and transcribes the clip into the
+composer when you stop. For a Cohere Transcribe 2 model the toolbar switch
+opens the Transcription screen instead: pick an
+audio file, its language (`Auto-detect` or one of the 14 languages),
+`Verbatim` or `Clean` transcript mode, and whether to return word timestamps.
+An optional transcript force-aligns that text instead of decoding, and the
+result can be copied or saved as SRT or VTT subtitles. The Server screen lists
+the transcription models it can run (`install/suggested-models.tsv` includes
+MLX quantized conversions of Cohere Transcribe 2 and Nano), starts and stops
+them, and offers only their network and request-size launch options.
+
 The app adds no second way to serve. It runs the packaged runtime's own
 commands, each in a process group of its own, as a terminal runs a foreground
 job, with its output appended to a log in `~/Library/Logs/Splash`:
@@ -91,11 +111,11 @@ is Ctrl+C's SIGINT to the group. When a server ends unasked, as a start that
 fails or a server that stops restarting its engine does, the app shows the
 failure its serve record names. Switching models stops one server and starts
 the next. The app starts nothing by itself: its window opens on the Server,
-where models download, start and switch, beside the Chat; the menu bar's panel
-and the Chat's composer start and switch them too. The toolbar's switch
-opens the Chat, whose sidebar of conversations ⌘B hides, and the Server's
-button at its end the Server: it shows the model that runs, a spinner while
-one starts and a ring for a download's progress. Models, locks and
+where models download, start and switch; the menu bar's panel and the Chat's
+composer start and switch chat models too. The toolbar's switch opens the
+Chat or Transcription screen, and the Server's button at its end the Server:
+it shows the model that runs, a spinner while one starts and a ring for a
+download's progress. Models, locks and
 downloads are the ones a packaged `splash` uses, in `~/Library/Application
 Support/Splash`, its models in the data directory `SPLASH_DATA_DIR` names where
 it names one, and the Hugging Face cache, where the user's login shell has

@@ -114,6 +114,8 @@ def info_plist(version, build, macos_min):
         # The app's chat, health and status requests go to its own server,
         # over plain HTTP on 127.0.0.1.
         "NSAppTransportSecurity": {"NSAllowsLocalNetworking": True},
+        "NSMicrophoneUsageDescription": "Splash uses the microphone to dictate messages into the chat.",
+        "NSSpeechRecognitionUsageDescription": "Splash uses macOS speech recognition to turn your voice into text in the chat.",
         "NSHumanReadableCopyright": "Copyright © Inco AI",
         **sparkle,
     }

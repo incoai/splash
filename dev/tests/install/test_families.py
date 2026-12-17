@@ -69,12 +69,21 @@ UNUSABLE = {
         "--strict-thinking",
         "--loop-adapter",
     },
+    # A transcription family: the Server screen offers its audio models only
+    # the network, request size and alias options, not the chat server's.
+    "Cohere-Transcribe-2.0": {
+        option.flag
+        for option in serve_options.SERVE_OPTIONS
+        if option.flag not in families.AUDIO_SERVE_OPTIONS
+    }
+    | {"--language-only"},
 }
 # The context each family's models serve: their native window, and the most
 # past it, with YaRN, which stretches only the Qwen families'. Inkling 2's own
 # window, 1048576 tokens, is served up to the 1010000 it was validated at;
 # Qwen4-35B-A3B's native window is the runtime's KV ceiling, without YaRN.
 CONTEXT = {
+    "Cohere-Transcribe-2.0": (0, 0),
     "Flint": (262144, 262144),
     "Inkling-2-Mini": (1010000, 1010000),
     "Qwen4-35B-A3B": (1048576, 1048576),
@@ -113,20 +122,34 @@ class OptionReportTests(unittest.TestCase):
         self.assertEqual(
             {name: family["activations"] for name, family in report.items()},
             {
-                name: "bf16" if name in {"Inkling-2-Mini", "Qwen4-35B-A3B"} else "auto"
+                name: "bf16"
+                if name in {"Inkling-2-Mini", "Qwen4-35B-A3B", "Cohere-Transcribe-2.0"}
+                else "auto"
                 for name in UNUSABLE
             },
         )
         # The --kv-format values each family's models take, which the app's
-        # menu offers: NVFP4 only for the family trained with it.
+        # menu offers: NVFP4 only for the family trained with it, and none for
+        # a transcription family's chat-free engine.
         self.assertEqual(
             {name: family["kv_formats"] for name, family in report.items()},
             {
                 name: ["int8", "bf16", "nvfp4"]
                 if name == "Qwen4-35B-A3B"
+                else []
+                if name == "Cohere-Transcribe-2.0"
                 else ["int8", "bf16"]
                 for name in UNUSABLE
             },
+        )
+        # The audio family the app lists and serves with its transcription screen.
+        self.assertEqual(
+            {
+                name: family["audio"]
+                for name, family in report.items()
+                if family["audio"]
+            },
+            {"Cohere-Transcribe-2.0": True},
         )
         # The sampling a request gets unless it names its own, which the
         # app's sampling fields show.
@@ -141,6 +164,10 @@ class OptionReportTests(unittest.TestCase):
         self.assertEqual(
             report["Qwen3.5-122B-A10B"]["sampling"],
             {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
+        )
+        self.assertEqual(
+            report["Cohere-Transcribe-2.0"]["sampling"],
+            {"temperature": 0.0, "top_p": 1.0, "top_k": 0},
         )
         # --max-context takes at most the most context any family serves.
         self.assertEqual(

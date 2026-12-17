@@ -15,6 +15,7 @@ struct LaunchOptions: View {
         let groups = Self.groups(for: family, settings: state.options)
         GroupedSection {
             ForEach(Self.options(.main, for: family)) { OptionRow(option: $0, family: family) }
+            VoiceInputRow()
             // What the model running pays in context for answering more requests at once than four.
             if state.server.phase == .ready, let cost = state.server.lanesCost {
                 LanesCostNote(cost: cost)
@@ -53,8 +54,11 @@ struct LaunchOptions: View {
                 // its height: the button is taller than the title, and as it came and went the card
                 // under it moved. It shows within `settle` and goes at once.
                 let defaults = state.options.defaults(for: family)
-                let changed = state.options != defaults
-                Button("Restore Defaults") { state.options = defaults }
+                let changed = state.options != defaults || state.voiceInputMode != .localMac
+                Button("Restore Defaults") {
+                    state.options = defaults
+                    if state.voiceInputMode != .localMac { state.voiceInput = VoiceInputMode.localMacID }
+                }
                     .buttonStyle(.hover)
                     .foregroundStyle(.tint)
                     .font(.callout)
@@ -230,6 +234,48 @@ private struct OptionLabeled<Content: View>: View {
         } label: {
             OptionLabel(title: title, help: help)
         }
+    }
+}
+
+/// How the chat composer's microphone turns speech into text: the Mac's built-in recognition, or
+/// an installed transcription model such as Cohere Transcribe 2, which the app serves beside the
+/// chat model while dictating.
+private struct VoiceInputRow: View {
+    @Environment(AppState.self) private var state
+    @State private var hovered = false
+
+    var body: some View {
+        let models = state.voiceModels
+        let chosen = state.voiceInputMode.id
+        let none = "\u{0}no-voice-model"
+        let items = [PopupItem(id: VoiceInputMode.localMacID, title: "Local Mac")]
+            + models.map { PopupItem(id: $0.id, title: state.displayName(of: $0.id)) }
+            + (models.isEmpty
+                ? [PopupItem(id: none, title: "Install a transcription model to use one", disabled: true)]
+                : [])
+        let title = items.first { $0.id == chosen }?.title ?? "Local Mac"
+        OptionLabeled(
+            title: "Voice input",
+            help: "How the chat composer turns the microphone into text. Local Mac uses macOS speech recognition as you speak; a transcription model records the microphone and transcribes it when you stop."
+        ) {
+            PopupMenu(items: items, chosen: chosen) { choice in
+                guard choice != none else { return }
+                state.voiceInput = choice
+            } label: {
+                HStack(spacing: 5) {
+                    Text(title)
+                    MenuChevron()
+                }
+                .optionField()
+            }
+            .accessibilityLabel("Voice input")
+            .accessibilityValue(title)
+            .accessibilityIdentifier("launch.voice-input")
+        }
+        .environment(\.optionRowHovered, hovered)
+        .environment(\.optionRowModified, state.voiceInputMode != .localMac)
+        .contentShape(.rect)
+        .onHover { hovered = $0 }
     }
 }
 

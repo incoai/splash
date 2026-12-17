@@ -352,6 +352,34 @@ func portInUse(_ port: Int) -> Bool {
     return !attempt(bind) || attempt(connect)
 }
 
+/// A loopback port nothing listens on now, chosen by the system for a server the app starts
+/// besides its main one (local-model voice input). The port is free until that server binds it.
+func freeLoopbackPort() -> Int {
+    let socket = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+    guard socket >= 0 else { return ServeSettings.defaultPort + 1 }
+    defer { close(socket) }
+    var address = sockaddr_in()
+    address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    address.sin_family = sa_family_t(AF_INET)
+    address.sin_port = 0
+    address.sin_addr.s_addr = inet_addr("127.0.0.1")
+    var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+    let bound = withUnsafeMutablePointer(to: &address) { pointer in
+        pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { sock in
+            bind(socket, sock, length) == 0
+        }
+    }
+    guard bound else { return ServeSettings.defaultPort + 1 }
+    let named = withUnsafeMutablePointer(to: &address) { pointer in
+        pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { sock in
+            getsockname(socket, sock, &length) == 0
+        }
+    }
+    guard named else { return ServeSettings.defaultPort + 1 }
+    let port = Int(UInt16(bigEndian: address.sin_port))
+    return port > 0 ? port : ServeSettings.defaultPort + 1
+}
+
 /// Creates `url` empty, with its folder, for a run's log.
 func resetLog(_ url: URL) {
     try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
