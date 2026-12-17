@@ -376,10 +376,10 @@ QUANT_REGISTER_FORMATS(GGUF_SG_FORMAT)
 // format picks the decode; every segment takes the same K splits.
 #define GGUF_SG_SEGMENT(i, w0, w1, m) \
   device uchar *w0 [[buffer(i)]], device uchar *w1 [[buffer(i + 1)]], device uchar *m [[buffer(i + 2)]]
-template <uint L>
+template <uint L, class Out>
 inline void gguf_sg_fused(device const bfloat *table, device const float *sums, device uchar *w0a, device uchar *w1a,
                           device uchar *ma, device uchar *w0b, device uchar *w1b, device uchar *mb, device uchar *w0c,
-                          device uchar *w1c, device uchar *mc, device bfloat *out, device coherent(device) float *partials,
+                          device uchar *w1c, device uchar *mc, device Out *out, device coherent(device) float *partials,
                           device atomic_uint *counters, constant GgufDecodeFusedParams &p, uint2 tg, uint tid, uint sg,
                           uint lane, threadgroup bfloat2 *lut, threadgroup float2 *coefs, threadgroup uint &arrival) {
   const uint t0 = p.cols[0] / GGUF_TILE_COLUMNS, t1 = t0 + p.cols[1] / GGUF_TILE_COLUMNS;
@@ -392,28 +392,30 @@ inline void gguf_sg_fused(device const bfloat *table, device const float *sums, 
   quant_register_format_switch(p.fmt[s], [&](auto format) {
     typedef decltype(format) F;
     quant_pair_table<F>(lut, tid, GGUF_REGISTER_THREADS);
-    gguf_sg::decode<F, L, EpNone>(table, sums, w0, w1, meta, out, partials, counters, out, q, local,
-                                              tid, sg, lane, lut,
-                                              reinterpret_cast<threadgroup gguf_sg::Coef<F> *>(coefs), &arrival);
+    gguf_sg::decode<F, L, EpNone, Out>(table, sums, w0, w1, meta, out, partials, counters, table, q, local,
+                                       tid, sg, lane, lut,
+                                       reinterpret_cast<threadgroup gguf_sg::Coef<F> *>(coefs), &arrival);
   });
 }
-#define GGUF_SG_FUSED(L)                                                                                          \
-  kernel void gguf_decode_sg_fused_l##L(                                                                   \
-      device const bfloat *table [[buffer(0)]], device const float *sums [[buffer(1)]],                          \
+#define GGUF_SG_FUSED(L, Out, suffix)                                                                             \
+  kernel void gguf_decode_sg_fused_l##L##suffix(                                                                  \
+      device const bfloat *table [[buffer(0)]], device const float *sums [[buffer(1)]],                           \
       GGUF_SG_SEGMENT(2, w0a, w1a, ma), GGUF_SG_SEGMENT(5, w0b, w1b, mb), GGUF_SG_SEGMENT(8, w0c, w1c, mc),       \
-      device bfloat *out [[buffer(11)]], device coherent(device) float *partials [[buffer(12)]],                  \
-      device atomic_uint *counters [[buffer(13)]], constant GgufDecodeFusedParams &p [[buffer(14)]],                  \
-      uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],                       \
-      uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {                     \
+      device Out *out [[buffer(11)]], device coherent(device) float *partials [[buffer(12)]],                     \
+      device atomic_uint *counters [[buffer(13)]], constant GgufDecodeFusedParams &p [[buffer(14)]],              \
+      uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],                        \
+      uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {                      \
     threadgroup bfloat2 lut[kQuantPairTableEntries];                                                              \
     threadgroup float2 coefs[gguf_sg::kCoefFloat2s];                                                              \
     threadgroup uint arrival;                                                                                     \
-    gguf_sg_fused<L>(table, sums, w0a, w1a, ma, w0b, w1b, mb, w0c, w1c, mc, out, partials, counters, p, tg, tid, sg, \
-                     lane, lut, coefs, arrival);                                                                  \
+    gguf_sg_fused<L, Out>(table, sums, w0a, w1a, ma, w0b, w1b, mb, w0c, w1c, mc, out, partials, counters, p, tg,  \
+                          tid, sg, lane, lut, coefs, arrival);                                                    \
   }
-GGUF_SG_FUSED(1)
-GGUF_SG_FUSED(2)
-GGUF_SG_FUSED(3)
-GGUF_SG_FUSED(4)
+#define GGUF_SG_FUSED_LANES(L) GGUF_SG_FUSED(L, bfloat, ) GGUF_SG_FUSED(L, float, _f32)
+GGUF_SG_FUSED_LANES(1)
+GGUF_SG_FUSED_LANES(2)
+GGUF_SG_FUSED_LANES(3)
+GGUF_SG_FUSED_LANES(4)
+#undef GGUF_SG_FUSED_LANES
 #undef GGUF_SG_FUSED
 #undef GGUF_SG_SEGMENT

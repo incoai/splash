@@ -282,31 +282,34 @@ QUANT_FORMATS(GGUF_DECODE_GATE_UP_FORMAT)
 // A fused pipeline decodes its dispatch's segment formats alone (fused_formats, kernels/common/gguf_segments.h): the
 // GPU compiler builds a staged loop for each format a pipeline decodes, and a cold 16-row fused pipeline took 18 s to
 // build with all 44 on the 16-core M5 Pro, 0.5 s with three.
-#define GGUF_DECODE_FUSED(R)                                                                                       \
-  kernel void gguf_decode_fused_m##R(device bfloat *input [[buffer(0)]], GGUF_SEGMENTS,                          \
-                                     device bfloat *output [[buffer(10)]],                                        \
-                                     device coherent(device) float *partials [[buffer(11)]],                      \
-                                     device atomic_uint *counters [[buffer(12)]],                                 \
-                                     constant GgufDecodeFusedParams &p [[buffer(13)]],                            \
-                                     uint2 group [[threadgroup_position_in_grid]],                                \
-                                     uint simd_lane [[thread_index_in_simdgroup]],                                \
-                                     uint simd_group [[simdgroup_index_in_threadgroup]]) {                        \
+#define GGUF_DECODE_FUSED(R, Out, suffix)                                                                          \
+  kernel void gguf_decode_fused_m##R##suffix(device bfloat *input [[buffer(0)]], GGUF_SEGMENTS,                    \
+                                             device Out *output [[buffer(10)]],                                    \
+                                             device coherent(device) float *partials [[buffer(11)]],               \
+                                             device atomic_uint *counters [[buffer(12)]],                          \
+                                             constant GgufDecodeFusedParams &p [[buffer(13)]],                     \
+                                             uint2 group [[threadgroup_position_in_grid]],                         \
+                                             uint simd_lane [[thread_index_in_simdgroup]],                         \
+                                             uint simd_group [[simdgroup_index_in_threadgroup]]) {                 \
     threadgroup half stage[kStagedStages]; threadgroup half2 tl[kQuantPairTableEntries]; threadgroup uint arrival; \
     GGUF_SEGMENT_OF(group.x, p.cols, GGUF_TILE_COLUMNS);                                                           \
-    const uint per = p.input_size / GGUF_STAGED_STEP / p.splits;                                                  \
-    const uint sb = group.y * per, se = sb + per;                                                                 \
+    const uint per = p.input_size / GGUF_STAGED_STEP / p.splits;                                                   \
+    const uint sb = group.y * per, se = sb + per;                                                                  \
     const uint origin = local * GGUF_TILE_COLUMNS + simd_group * GGUF_STAGED_COLUMNS, column0 = p.offset[s] + origin; \
-    threadgroup half *my = stage + simd_group * kStagedSimdgroupStage;                                            \
-    auto acc = staged_accumulator<R, GGUF_STAGED_COLUMNS, GGUF_STAGED_STEP>(input, p.input_size, my);                                         \
-    gguf_zero(acc);                                                                                               \
+    threadgroup half *my = stage + simd_group * kStagedSimdgroupStage;                                             \
+    auto acc = staged_accumulator<R, GGUF_STAGED_COLUMNS, GGUF_STAGED_STEP>(input, p.input_size, my);              \
+    gguf_zero(acc);                                                                                                \
     staged_accumulate_any<R, GGUF_STAGED_COLUMNS, GGUF_STAGED_STEP>(p.fmt[s], input, w0, w1, meta, p.input_size, origin, my, tl, \
-                                            simd_group * 32 + simd_lane, simd_lane, sb, se,                       \
-                                            staged_first_step(local, sb, se, p.spread), acc, fused_formats());    \
+                                            simd_group * 32 + simd_lane, simd_lane, sb, se,                        \
+                                            staged_first_step(local, sb, se, p.spread), acc, fused_formats());     \
     gguf_store_sums<R>(acc, p.splits, group.y, partials, counters + p.offset[s] / GGUF_TILE_COLUMNS + local,       \
-                       p.out_stride, column0, simd_group * 32 + simd_lane, &arrival,                              \
-                       [&](uint row, uint column, float v) { output[ulong(row) * p.out_stride + column0 + column] = bfloat(v); }); \
+                       p.out_stride, column0, simd_group * 32 + simd_lane, &arrival,                               \
+                       [&](uint row, uint column, float v) { output[ulong(row) * p.out_stride + column0 + column] = Out(v); }); \
   }
-GGUF_DECODE_FUSED(8) GGUF_DECODE_FUSED(16) GGUF_DECODE_FUSED(32) GGUF_DECODE_FUSED(48) GGUF_DECODE_FUSED(64)
+#define GGUF_DECODE_FUSED_ROWS(R)                                                                                  \
+  GGUF_DECODE_FUSED(R, bfloat, ) GGUF_DECODE_FUSED(R, float, _f32)
+GGUF_DECODE_FUSED_ROWS(8) GGUF_DECODE_FUSED_ROWS(16) GGUF_DECODE_FUSED_ROWS(32) GGUF_DECODE_FUSED_ROWS(48) GGUF_DECODE_FUSED_ROWS(64)
+#undef GGUF_DECODE_FUSED_ROWS
 #undef GGUF_DECODE_FUSED
 
 // The prefill kernels: grid (GGUF_PREFILL_ROWS-row tiles of the chunk, column tiles), four simdgroups; the residual
@@ -614,8 +617,8 @@ kernel void gguf_decode_int8(device char *input [[buffer(0)]], device uchar *w0 
 constant uint kInt8RowGroups [[function_constant(3)]];
 // A fused projection's segments in one dispatch, as gguf_decode_fused_m<rows> runs them, each of the kernel's format:
 // the threadgroup's tile picks its segment, whose tiles walk as its projection alone would.
-template <class F, ushort Rows>
-kernel void gguf_decode_int8_fused(device char *input [[buffer(0)]], GGUF_SEGMENTS, device bfloat *output [[buffer(10)]],
+template <class F, ushort Rows, class Out>
+kernel void gguf_decode_int8_fused(device char *input [[buffer(0)]], GGUF_SEGMENTS, device Out *output [[buffer(10)]],
                                    device coherent(device) float *partials [[buffer(11)]],
                                    device atomic_uint *counters [[buffer(12)]],
                                    constant GgufDecodeFusedParams &p [[buffer(13)]],
@@ -643,7 +646,7 @@ kernel void gguf_decode_int8_fused(device char *input [[buffer(0)]], GGUF_SEGMEN
   const uint stride = p.out_stride;
   gguf_store_sums<Rows>(sums, p.splits, group.y, partials, counters + p.offset[s] / GGUF_TILE_COLUMNS + local,
                         stride, column0, simd_group * 32 + simd_lane, &arrival,
-                        [=](uint row, uint column, float v) { output[ulong(row) * stride + column0 + column] = bfloat(v); });
+                        [=](uint row, uint column, float v) { output[ulong(row) * stride + column0 + column] = Out(v); });
 }
 // A gate/up pair in one pass, as gguf_decode_gate_up runs the bf16 pair: grid (32-column tiles, K partitions), one
 // simdgroup staging both tensors' same 32 columns on stages of their own, two each; the output is
@@ -716,9 +719,10 @@ using GgufDecodeInt8Kernel = void(device char *, device uchar *, device uchar *,
 using GgufDecodeInt8GateUpKernel = void(device char *, device uchar *, device uchar *, device uchar *, device uchar *,
                                         device uchar *, device uchar *, device bfloat *, device coherent(device) float *,
                                         device atomic_uint *, constant GgufDecodeParams &, uint2, uint);
+template <class Out>
 using GgufDecodeInt8FusedKernel = void(device char *, device uchar *, device uchar *, device uchar *, device uchar *,
                                        device uchar *, device uchar *, device uchar *, device uchar *, device uchar *,
-                                       device bfloat *, device coherent(device) float *, device atomic_uint *,
+                                       device Out *, device coherent(device) float *, device atomic_uint *,
                                        constant GgufDecodeFusedParams &, uint3, uint, uint);
 #define GGUF_DECODE_INT8(F, f, R, ep, Ep, Out)                                                                     \
   template [[host_name("gguf_decode_int8_" #f "_m" #R "_" #ep)]] kernel GgufDecodeInt8Kernel<Out>                  \
@@ -728,8 +732,10 @@ using GgufDecodeInt8FusedKernel = void(device char *, device uchar *, device uch
   GGUF_DECODE_INT8(F, f, R, g, EpUpWithGate, bfloat) GGUF_DECODE_INT8(F, f, R, a_f32, EpNone, float)               \
   template [[host_name("gguf_decode_int8_" #f "_m" #R "_gate_up")]] kernel GgufDecodeInt8GateUpKernel              \
       gguf_decode_int8_gate_up<F, R>;                                                                              \
-  template [[host_name("gguf_decode_int8_" #f "_fused_m" #R)]] kernel GgufDecodeInt8FusedKernel                    \
-      gguf_decode_int8_fused<F, R>;
+  template [[host_name("gguf_decode_int8_" #f "_fused_m" #R)]] kernel GgufDecodeInt8FusedKernel<bfloat>            \
+      gguf_decode_int8_fused<F, R, bfloat>;                                                                        \
+  template [[host_name("gguf_decode_int8_" #f "_fused_m" #R "_f32")]] kernel GgufDecodeInt8FusedKernel<float>      \
+      gguf_decode_int8_fused<F, R, float>;
 // The formats the int8 tiles take (quant_decode_int8_format).
 #define GGUF_DECODE_INT8_FORMAT(F, f) GGUF_DECODE_INT8_ROWS(F, f, 16) GGUF_DECODE_INT8_ROWS(F, f, 32)
 GGUF_DECODE_INT8_FORMAT(FmtPQ20, pq20)

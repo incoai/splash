@@ -286,15 +286,15 @@ inline void project_trellis(device const bfloat *input, device const uint *tiles
 // the threadgroup's columns pick their segment, whose planes and format they decode as the segment's own dispatch
 // does. Grid (the segments' columns / GGUF_COLUMN_COLUMNS, K partitions). Bindings: input, the segments' planes,
 // output, the split partials and counters; then GgufColumnFusedParams.
-#define GGUF_MATRIX_FUSED(Name, F)                                                                             \
-  kernel void Name(device const bfloat *input [[buffer(0)]], GGUF_SEGMENTS, device bfloat *output [[buffer(10)]], \
+#define GGUF_MATRIX_FUSED(Name, Out, F)                                                                        \
+  kernel void Name(device const bfloat *input [[buffer(0)]], GGUF_SEGMENTS, device Out *output [[buffer(10)]], \
                    GGUF_MATRIX_SPLIT_ARGS(11), constant GgufColumnFusedParams &p [[buffer(13)]],               \
                    GGUF_MATRIX_THREAD_ARGS) {                                                                  \
     threadgroup gguf_matrix::Shared shared;                                                                    \
     GGUF_SEGMENT_OF(group.x, p.cols, GGUF_COLUMN_COLUMNS);                                                     \
     const GgufColumnParams segment{p.rows, p.input_size, p.out_stride, p.offset[s], p.fmt[s], p.splits};      \
-    gguf_matrix::project<EpNone, F, bfloat>(input, {w0, w1, meta}, input, output, partials, counters, segment, \
-                                            local, group.y, group.z, sg, lane, shared);                        \
+    gguf_matrix::project<EpNone, F, Out>(input, {w0, w1, meta}, input, output, partials, counters, segment,    \
+                                         local, group.y, group.z, sg, lane, shared);                           \
   }
 kernel void gguf_matrix_u_m16(GGUF_MATRIX_ARGS, device bfloat *output [[buffer(4)]],
                               device const bfloat *normalized [[buffer(5)]], GGUF_MATRIX_SPLIT_ARGS(6),
@@ -310,7 +310,8 @@ kernel void gguf_matrix_u_m16(GGUF_MATRIX_ARGS, device bfloat *output [[buffer(4
   GGUF_MATRIX_PLAIN(gguf_matrix_l_m##R, EpHyperLow, bfloat, F)                                                 \
   GGUF_MATRIX_AUX(gguf_matrix_r_m##R, EpResidual, F)                                                           \
   GGUF_MATRIX_AUX(gguf_matrix_g_m##R, EpUpWithGate, F)                                                         \
-  GGUF_MATRIX_FUSED(gguf_matrix_fused_m##R, F)
+  GGUF_MATRIX_FUSED(gguf_matrix_fused_m##R, bfloat, F)                                                         \
+  GGUF_MATRIX_FUSED(gguf_matrix_fused_m##R##_f32, float, F)
 GGUF_MATRIX_ROWS(1, 16)
 GGUF_MATRIX_ROWS(2, 32)
 GGUF_MATRIX_ROWS(3, 48)
