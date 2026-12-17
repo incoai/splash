@@ -95,7 +95,8 @@ curl http://127.0.0.1:8000/v1/audio/transcriptions \
   Qwen4-35B-A3B also loads [oQh v2](docs/models.md#oqh-v2) checkpoints.
 - **[LoRA](docs/models.md#lora-adapters)** · Add `--lora DIR` to apply a PEFT adapter without changing the base weights.
 - **[Mac app](docs/package.md#desktop-app)** · Open **…** next to a model to choose a chat template or load a LoRA adapter
-  or DFlash2 draft from disk or Hugging Face.
+  or DFlash2 draft from disk or Hugging Face, or run Cohere Transcribe 2 models with word timestamps and SRT/VTT export
+  from the Transcription screen.
 
 [All supported formats](docs/models.md#upstream-model-loading) ·
 [Models tested on 24 GB Macs](docs/performance.md#smaller-ggufs-on-24-gb-macs)

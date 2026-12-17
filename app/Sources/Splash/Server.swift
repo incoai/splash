@@ -146,11 +146,15 @@ final class Server {
     /// counted among them, an image's bytes, and a PDF's bytes and pages, which a request's PDFs
     /// share.
     struct Limits: Decodable, Equatable, Sendable {
-        let request_bytes: Int
-        let images: Int
-        let image_bytes: Int
-        let pdf_bytes: Int
-        let pdf_pages: Int
+        /// The largest request body; every server sets this.
+        let request_bytes: Int?
+        /// Images and PDFs a chat request takes; nil for a transcription server, which takes audio.
+        let images: Int?
+        let image_bytes: Int?
+        let pdf_bytes: Int?
+        let pdf_pages: Int?
+        /// Seconds of audio one request takes; nil for a chat server.
+        var audio_seconds: Double? = nil
     }
     /// Once ready: what a reasoning effort does to the model.
     private(set) var reasoning: Reasoning?

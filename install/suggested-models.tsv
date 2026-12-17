@@ -25,3 +25,6 @@ unsloth/Inkling-2-Mini-GGUF:UD-IQ3_XXS	Inkling-2-Mini	24	13	Agentic all-rounder
 unsloth/Ornith-1.5-122B-GGUF:UD-Q4_K_XL	Ornith-1.5-122B	128	82	Largest model
 ornith-ai/Ornith-1.5-122B-MLX-4bit	Ornith-1.5-122B	128	71	Largest model
 prism-ml/Ternary-Bonsai-2.5-27B-GGUF:PQ2_0	Ternary-Bonsai-2.5-27B	24	12	Agentic, smallest download
+mlx-community/cohere-transcribe-2.0-nano-8bit	Cohere-Transcribe-2.0-Nano	8	1	Speech to text, word timestamps
+nativ-community/cohere-transcribe-2.0-4bit	Cohere-Transcribe-2.0	8	2	Speech to text, word timestamps
+mlx-community/cohere-transcribe-2.0-8bit	Cohere-Transcribe-2.0	16	3	Speech to text, word timestamps

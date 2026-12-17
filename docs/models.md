@@ -1460,7 +1460,11 @@ alignment of a supplied `text` over one or more chunks. Recordings over 35
 seconds are split at quiet points as the release's feature extractor does,
 and chunk transcripts are joined with a space, except between Chinese and
 Japanese chunks (and automatic-language chunks written mostly in Chinese or
-Japanese), with word times shifted by each chunk's start.
+Japanese), with word times shifted by each chunk's start. The macOS app lists
+these transcription models, including the suggested MLX quantized conversions,
+starts their server, and offers a Transcription screen for picking an audio
+file, choosing language, transcript mode and word timestamps or a forced
+alignment transcript, and saving SRT or VTT subtitles ([desktop app](package.md#desktop-app)).
 
 ```sh
 splash serve --model CohereLabs/cohere-transcribe-2.0

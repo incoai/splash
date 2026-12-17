@@ -243,6 +243,19 @@ def named(name):
 # beside the shared ones (serve_options.SERVE_OPTIONS), to act on it, as
 # ServeOption.needs names one: --language-only leaves out a vision tower.
 LAUNCHER_NEEDS = {"--language-only": "vision"}
+# The options of `splash serve` a transcription model (audio family) can use;
+# the app's Server screen offers only these for its audio models (the rest
+# configure chat, drafting, caching or the chat web page).
+AUDIO_SERVE_OPTIONS = frozenset(
+    {
+        "--host",
+        "--allowed-host",
+        "--allowed-origin",
+        "--api-key",
+        "--served-model-name",
+        "--max-request-size",
+    }
+)
 
 
 def option_report(engine_facts):
@@ -264,7 +277,7 @@ def option_report(engine_facts):
         if option.needs is not None
     } | LAUNCHER_NEEDS
     report = {}
-    for family in FAMILIES:
+    for family in (*FAMILIES, *AUDIO_FAMILIES):
         engine = engine_facts[family.name]
         chat = family.chat_format
         facts = engine | {
@@ -278,8 +291,16 @@ def option_report(engine_facts):
                 chat and (chat.prompt_switches_reasoning or chat.think_start_ids)
             ),
         }
+        unusable = {flag for flag, fact in needs.items() if not facts[fact]}
+        if family.audio:
+            unusable |= {
+                option.flag
+                for option in serve_options.SERVE_OPTIONS
+                if option.flag not in AUDIO_SERVE_OPTIONS
+            }
         report[family.name] = {
-            "unusable": [flag for flag, fact in needs.items() if not facts[fact]],
+            "audio": family.audio,
+            "unusable": sorted(unusable),
             "former_drafts": list(family.former_drafts),
             "context_tokens": engine["context_tokens"],
             "max_context_tokens": engine["max_context_tokens"],
