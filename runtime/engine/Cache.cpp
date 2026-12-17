@@ -330,24 +330,13 @@ uint32_t Cache::stateTokens(std::span<const uint64_t> blocks) const {
   return 0;
 }
 
-std::span<const uint64_t> CacheProbe::restoredChain() const noexcept {
-  return matchableChain(std::span<const uint64_t>(blocks_).first(cachedTokens_ / KvCache::pageTokens));
-}
-
 std::span<const uint64_t> CacheProbe::matchableChain(std::span<const uint64_t> chain) const noexcept {
   const uint64_t generation = owner_->kv_.generation();
-  if (kvGeneration_ == generation)
-    return chain;
-  if (matchableGeneration_ == generation &&
-      (matchableFirstBad_ != std::numeric_limits<size_t>::max() || chain.size() <= matchableSpan_))
-    return chain.first(std::min(matchableFirstBad_, chain.size()));
-  const auto end = std::ranges::find_if(chain, [&](uint64_t block) { return !owner_->kv_.matchable(block); });
-  matchableGeneration_ = generation;
-  matchableSpan_ = chain.size();
-  matchableFirstBad_ = end == chain.end() ? std::numeric_limits<size_t>::max()
-                                          : static_cast<size_t>(end - chain.begin());
-  return chain.first(matchableFirstBad_ == std::numeric_limits<size_t>::max() ? chain.size()
-                                                                               : matchableFirstBad_);
+  if (kvGeneration_ == generation) return chain;
+  if (matchableMemo_.first != generation)
+    matchableMemo_ = {generation, static_cast<size_t>(std::ranges::find_if(blocks_,
+        [&](uint64_t block) { return !owner_->kv_.matchable(block); }) - blocks_.begin())};
+  return chain.first(std::min(matchableMemo_.second, chain.size()));
 }
 
 CacheProbe Cache::probe(std::span<const uint32_t> prompt, PromptIdentity identity) {
