@@ -35,17 +35,25 @@ constant uint SplashSparseSplitBlocks = SPLASH_SPARSE_SPLIT_BLOCKS;
 constant uint SplashSparseMinimumSplits = SPLASH_SPARSE_MINIMUM_SPLITS;
 constant uint SplashSparseBlockTokens = SPLASH_ATTENTION_BLOCK_TOKENS;
 
-template <typename CacheElement> struct SplashSparseStep {
-  // A step's staged keys or values take 8 KiB in every format, which leaves
-  // the 96-row tile's scores and probabilities room in 32 KiB: 32 tokens
-  // staged INT8 or 16 staged BF16.
-  static constexpr constant uint Blocks = sizeof(typename SplashKvFormat<CacheElement>::Staged) == 1 ? 8 : 4;
+template <typename CacheElement, uint QueryHeadsPerKVHead> struct SplashSparseStep {
+  // INT8 stages 8 KiB for 8 blocks (32 tokens). BF16 and NVFP4 stage 16 KiB
+  // for 8 blocks; with contiguous scores and probabilities (192 B per fused
+  // row), a full tile (SPLASH_ATTENTION_TILE_ROWS * QueryHeadsPerKVHead) fits
+  // in 32 KiB up to 64 fused rows (28.9 KiB), while wider groups step 4 blocks
+  // (8 KiB stage). Keying on the full tile keeps full and split-part tiles on
+  // one reduction step so mixed-sequence dispatches match bit for bit.
+  static constexpr constant uint Blocks =
+      sizeof(typename SplashKvFormat<CacheElement>::Staged) == 1 ||
+              SPLASH_ATTENTION_TILE_ROWS * QueryHeadsPerKVHead <= 64
+          ? 8
+          : 4;
   static constexpr constant uint Tokens = Blocks * SplashSparseBlockTokens;
 };
 
-static_assert(SplashSparsePartitionBlocks % SplashSparseStep<int8_t>::Blocks == 0 &&
-                  SplashSparsePartitionBlocks % SplashSparseStep<bfloat>::Blocks == 0 &&
-                  SplashSparsePartitionBlocks % SplashSparseStep<SplashKvNvfp4>::Blocks == 0,
+static_assert(SplashSparsePartitionBlocks % SplashSparseStep<int8_t, 12>::Blocks == 0 &&
+                  SplashSparsePartitionBlocks % SplashSparseStep<bfloat, 8>::Blocks == 0 &&
+                  SplashSparsePartitionBlocks % SplashSparseStep<bfloat, 12>::Blocks == 0 &&
+                  SplashSparsePartitionBlocks % SplashSparseStep<SplashKvNvfp4, 8>::Blocks == 0,
               "a partition unit is whole steps of every format");
 static_assert(SplashKvPageTokens % SplashSparseBlockTokens == 0,
               "a page holds whole blocks");
@@ -78,16 +86,20 @@ inline uint splash_sparse_history_blocks(uint first_position, uint active_rows) 
          SplashSparseBlockTokens;
 }
 
-// The scratch of a sparse tile: the step's list entries and their pages, its
-// staged keys or values [token][dimension] and, for INT8, their scales, and
-// the page loop's scores, probabilities and row statistics. A Located tile
-// keeps its blocks' places apart (splash_sparse_attention_tile), so that the
-// other tiles' scratch is no larger.
-template <typename CacheElement, uint M, uint HeadDim> struct SplashSparseScratch {
-  static constexpr constant uint Blocks = SplashSparseStep<CacheElement>::Blocks;
-  static constexpr constant uint Tokens = SplashSparseStep<CacheElement>::Tokens;
+// The scratch of a sparse tile: the step's list entries and precomputed block
+// base pointers (key rows and, for scaled formats, key scales), its staged
+// keys or values [token][dimension] and, for INT8, per-token scales, and the
+// page loop's scores, probabilities and row statistics.
+template <typename CacheElement, uint QueryHeadsPerKVHead, uint RowsPerTile, uint HeadDim>
+struct SplashSparseScratch {
+  static constexpr constant uint M = RowsPerTile * QueryHeadsPerKVHead;
+  static constexpr constant uint Blocks = SplashSparseStep<CacheElement, QueryHeadsPerKVHead>::Blocks;
+  static constexpr constant uint Tokens = SplashSparseStep<CacheElement, QueryHeadsPerKVHead>::Tokens;
+  using Stored = typename SplashKvFormat<CacheElement>::Stored;
+  using Scale = typename SplashKvFormat<CacheElement>::Scale;
   uint entries[Blocks];
-  SplashKvPage pages[Blocks];
+  device const Stored *key_rows[Blocks];
+  device const Scale *key_scale_rows[Blocks];
   alignas(16) typename SplashKvFormat<CacheElement>::Staged stage[Tokens * HeadDim];
   alignas(16) float key_scales[Tokens];
   alignas(16) float value_scales[Tokens];
@@ -99,66 +111,120 @@ template <typename CacheElement, uint M, uint HeadDim> struct SplashSparseScratc
   atomic_uint rescale;
 };
 
-// The place in its page of the block of a step's slot: the block's own, or
-// for a Located tile the one its location names.
-template <bool Located>
-inline uint splash_sparse_place(threadgroup const uint *entries, threadgroup const uint *places, uint slot) {
-  if constexpr (Located)
-    return places[slot];
-  else
-    return (entries[slot] >> SPLASH_ATTENTION_BLOCK_ROW_BITS) % (SplashKvPageTokens / SplashSparseBlockTokens);
-}
+template <uint QueryHeadsPerKVHead, uint RowsPerTile, uint HeadDim>
+struct SplashSparseScratch<bfloat, QueryHeadsPerKVHead, RowsPerTile, HeadDim> {
+  static constexpr constant uint M = RowsPerTile * QueryHeadsPerKVHead;
+  static constexpr constant uint Blocks = SplashSparseStep<bfloat, QueryHeadsPerKVHead>::Blocks;
+  static constexpr constant uint Tokens = SplashSparseStep<bfloat, QueryHeadsPerKVHead>::Tokens;
+  uint entries[Blocks];
+  device const bfloat *key_rows[Blocks];
+  alignas(16) bfloat stage[Tokens * HeadDim];
+  alignas(16) float scores[M * Tokens];
+  alignas(16) bfloat probabilities[M * Tokens];
+  float row_max[M];
+  float row_sum[M];
+  float previous_scale[M];
+  atomic_uint rescale;
+};
 
-// Copies one tensor's rows of the step's tokens (keys or values, both
-// token-major) into the stage, 16 bytes a thread at a time, or for NVFP4 a
-// block of 16 dimensions, its 8 code bytes and scale byte, as 16 BF16s;
-// tokens of a slot past the list's end are zero, so that their products are
-// too.
-template <uint KVHeads, uint HeadDim, typename CacheElement, uint Tokens, bool Located>
-inline void splash_sparse_gather(
-    threadgroup typename SplashKvFormat<CacheElement>::Staged *stage, threadgroup const uint *entries,
-    threadgroup const SplashKvPage *pages, threadgroup const uint *places,
-    const SplashKvAddressing<KVHeads, HeadDim, CacheElement> addressing, bool values,
-    uint thread_index) {
+template <uint QueryHeadsPerKVHead, uint RowsPerTile, uint HeadDim>
+struct SplashSparseScratch<SplashKvNvfp4, QueryHeadsPerKVHead, RowsPerTile, HeadDim> {
+  static constexpr constant uint M = RowsPerTile * QueryHeadsPerKVHead;
+  static constexpr constant uint Blocks = SplashSparseStep<SplashKvNvfp4, QueryHeadsPerKVHead>::Blocks;
+  static constexpr constant uint Tokens = SplashSparseStep<SplashKvNvfp4, QueryHeadsPerKVHead>::Tokens;
+  uint entries[Blocks];
+  device const uchar *key_rows[Blocks];
+  device const uchar *key_scale_rows[Blocks];
+  alignas(16) bfloat stage[Tokens * HeadDim];
+  alignas(16) float scores[M * Tokens];
+  alignas(16) bfloat probabilities[M * Tokens];
+  float row_max[M];
+  float row_sum[M];
+  float previous_scale[M];
+  atomic_uint rescale;
+};
+
+// Expands `Tokens` tokens of NVFP4 keys or values from precomputed block base
+// pointers into the BF16 stage: one 16-byte code pair (32 dims) per thread when
+// Tokens * (HeadDim / 32) >= 256, otherwise one 8-byte scale block (16 dims)
+// per thread so all 256 threads stay busy.
+template <uint KVHeads, uint HeadDim, uint Tokens>
+inline void splash_sparse_gather_nvfp4(
+    threadgroup bfloat *stage, device const uchar *const threadgroup *key_rows,
+    device const uchar *const threadgroup *key_scale_rows,
+    ulong data_delta, ulong scale_delta, uint thread_index) {
   constexpr uint D = HeadDim;
-  using Format = SplashKvFormat<CacheElement>;
-  using Bytes = SplashKvPageBytes<KVHeads, HeadDim, CacheElement>;
-  if constexpr (is_same<CacheElement, SplashKvNvfp4>::value) {
-    constexpr uint RowBlocks = D / Format::ScaleBlock;
-    for (uint block = thread_index; block < Tokens * RowBlocks; block += 256) {
-      const uint token = block / RowBlocks, slot = token / SplashSparseBlockTokens;
+  using Format = SplashKvFormat<SplashKvNvfp4>;
+  using Bytes = SplashKvPageBytes<KVHeads, HeadDim, SplashKvNvfp4>;
+  static_assert(D % (2 * Format::ScaleBlock) == 0, "head dimension is whole NVFP4 scale-block pairs");
+  constexpr uint RowBlocks = D / Format::ScaleBlock;
+  if constexpr (Tokens * RowBlocks <= 256) {
+    for (uint b = thread_index; b < Tokens * RowBlocks; b += 256) {
+      const uint token = b / RowBlocks;
+      const uint slot = token / SplashSparseBlockTokens;
+      const uint block_in_row = b % RowBlocks;
       uint4 low = 0, high = 0;
-      if (entries[slot] != SplashSparseNoEntry) {
-        const uint page_token = splash_sparse_place<Located>(entries, places, slot) * SplashSparseBlockTokens +
-                                token % SplashSparseBlockTokens;
-        const SplashKvPageTensors<CacheElement> tensors = addressing.page(pages[slot]);
-        device const uchar *row = (values ? tensors.values : tensors.keys) + ulong(page_token) * Bytes::TokenData;
-        device const uchar *scales =
-            (values ? tensors.value_scales : tensors.key_scales) + ulong(page_token) * Bytes::TokenScale;
-        splash_nvfp4_expand(reinterpret_cast<device const uint2 *>(row)[block % RowBlocks], scales[block % RowBlocks],
-                            low, high);
+      device const uchar *base_codes = key_rows[slot];
+      if (base_codes) {
+        const uint in_block = token % SplashSparseBlockTokens;
+        device const uchar *row = base_codes + data_delta + ulong(in_block) * Bytes::TokenData;
+        device const uchar *scales = key_scale_rows[slot] + scale_delta + ulong(in_block) * Bytes::TokenScale;
+        const uint2 codes = reinterpret_cast<device const uint2 *>(row)[block_in_row];
+        splash_nvfp4_expand(codes, scales[block_in_row], low, high);
       }
-      threadgroup uint4 *target = reinterpret_cast<threadgroup uint4 *>(stage + token * D) + 2 * (block % RowBlocks);
+      threadgroup uint4 *target = reinterpret_cast<threadgroup uint4 *>(stage + token * D) + 2 * block_in_row;
       target[0] = low;
       target[1] = high;
     }
   } else {
-    static_assert(splash_kv_element_per_dimension<CacheElement>(), "a format of one element a dimension");
-    constexpr uint RowChunks = D * sizeof(CacheElement) / 16;
-    for (uint chunk = thread_index; chunk < Tokens * RowChunks; chunk += 256) {
-      const uint token = chunk / RowChunks;
+    constexpr uint RowPairs = D / (2 * Format::ScaleBlock);
+    for (uint p = thread_index; p < Tokens * RowPairs; p += 256) {
+      const uint token = p / RowPairs;
       const uint slot = token / SplashSparseBlockTokens;
-      uint4 data = 0;
-      if (entries[slot] != SplashSparseNoEntry) {
-        const uint page_token = splash_sparse_place<Located>(entries, places, slot) * SplashSparseBlockTokens +
-                                token % SplashSparseBlockTokens;
-        const SplashKvPageTensors<CacheElement> tensors = addressing.page(pages[slot]);
-        device const CacheElement *row =
-            (values ? tensors.values : tensors.keys) + ulong(page_token) * D;
-        data = reinterpret_cast<device const uint4 *>(row)[chunk % RowChunks];
+      const uint pair_in_row = p % RowPairs;
+      uint4 low0 = 0, high0 = 0, low1 = 0, high1 = 0;
+      device const uchar *base_codes = key_rows[slot];
+      if (base_codes) {
+        const uint in_block = token % SplashSparseBlockTokens;
+        device const uchar *row = base_codes + data_delta + ulong(in_block) * Bytes::TokenData;
+        device const uchar *scales = key_scale_rows[slot] + scale_delta + ulong(in_block) * Bytes::TokenScale;
+        const uint4 codes = reinterpret_cast<device const uint4 *>(row)[pair_in_row];
+        const ushort scale_pair = reinterpret_cast<device const ushort *>(scales)[pair_in_row];
+        splash_nvfp4_expand(codes.xy, scale_pair & 0xFFu, low0, high0);
+        splash_nvfp4_expand(codes.zw, scale_pair >> 8, low1, high1);
       }
-      reinterpret_cast<threadgroup uint4 *>(stage + token * D)[chunk % RowChunks] = data;
+      threadgroup uint4 *target = reinterpret_cast<threadgroup uint4 *>(stage + token * D) + 4 * pair_in_row;
+      target[0] = low0;
+      target[1] = high0;
+      target[2] = low1;
+      target[3] = high1;
     }
+  }
+}
+
+// Copies one tensor's rows of the step's tokens (keys or values, both
+// token-major) from precomputed block base pointers into the stage, 16 bytes a
+// thread at a time; tokens of a slot past the list's end are zero, so that
+// their products are too.
+template <uint HeadDim, typename CacheElement, uint Tokens>
+inline void splash_sparse_gather(
+    threadgroup typename SplashKvFormat<CacheElement>::Staged *stage,
+    device const CacheElement *const threadgroup *key_rows,
+    ulong elem_delta, uint thread_index) {
+  constexpr uint D = HeadDim;
+  static_assert(splash_kv_element_per_dimension<CacheElement>(), "a format of one element a dimension");
+  constexpr uint RowChunks = D * sizeof(CacheElement) / 16;
+  for (uint chunk = thread_index; chunk < Tokens * RowChunks; chunk += 256) {
+    const uint token = chunk / RowChunks;
+    const uint slot = token / SplashSparseBlockTokens;
+    uint4 data = 0;
+    device const CacheElement *base = key_rows[slot];
+    if (base) {
+      const uint in_block = token % SplashSparseBlockTokens;
+      device const CacheElement *row = base + elem_delta + ulong(in_block) * D;
+      data = reinterpret_cast<device const uint4 *>(row)[chunk % RowChunks];
+    }
+    reinterpret_cast<threadgroup uint4 *>(stage + token * D)[chunk % RowChunks] = data;
   }
 }
 
@@ -260,10 +326,9 @@ inline void splash_sparse_softmax_lane(
 // queries are its fused rows [row][query head][dimension] of one KV head.
 // A Located tile reads an entry's block where the list's `locations`
 // (metal/abi/PagedAttention.h) name, a place in a page of location_pages,
-// unless the location is SPLASH_ATTENTION_PAGED, and keeps each step block's
-// place in its page in `places`, threadgroup memory for a step's blocks;
-// another tile takes no locations or places. An entry past the tile's
-// history counts as none, so no list makes the tile read past its page table.
+// unless the location is SPLASH_ATTENTION_PAGED; another tile takes no
+// locations. An entry past the tile's history counts as none, so no list makes
+// the tile read past its page table.
 // One initial barrier publishes the first step's metadata. Each step then
 // publishes keys and scales before QK, scores before the values replace the
 // keys, and values, probabilities and row statistics before PV. With another
@@ -278,15 +343,16 @@ inline void splash_sparse_attention_tile(
     device bfloat *tile_queries, device const SplashKvPage *page_table,
     SplashKvLayer kv, uint kv_head, uint first_position, uint first_row, uint active_rows,
     device const uint *list, uint count, device const uint *locations,
-    device const SplashKvPage *location_pages, threadgroup uint *places, uint splits,
+    device const SplashKvPage *location_pages, uint splits,
     uint split, device float *partials, device float *statistics, ulong slot,
-    threadgroup SplashSparseScratch<CacheElement, RowsPerTile * QueryHeadsPerKVHead, HeadDim> &scratch,
+    threadgroup SplashSparseScratch<CacheElement, QueryHeadsPerKVHead, RowsPerTile, HeadDim> &scratch,
     SplashAttentionTree tree, device const uint *attended, uint thread_index) {
   constexpr ushort M = RowsPerTile * QueryHeadsPerKVHead;
-  constexpr ushort N = SplashSparseStep<CacheElement>::Tokens;
-  constexpr uint Blocks = SplashSparseStep<CacheElement>::Blocks;
+  constexpr ushort N = SplashSparseStep<CacheElement, QueryHeadsPerKVHead>::Tokens;
+  constexpr uint Blocks = SplashSparseStep<CacheElement, QueryHeadsPerKVHead>::Blocks;
   constexpr ushort D = HeadDim;
   constexpr bool Quantized = SplashKvFormat<CacheElement>::TokenScales;
+  constexpr bool Nvfp4 = is_same<CacheElement, SplashKvNvfp4>::value;
   using Staged = typename SplashKvFormat<CacheElement>::Staged;
   // A slot holds the whole tile's fused rows, an entry a bit per row of the
   // part.
@@ -343,17 +409,34 @@ inline void splash_sparse_attention_tile(
         entry = SplashSparseNoEntry;
       const uint block = entry >> SPLASH_ATTENTION_BLOCK_ROW_BITS;
       scratch.entries[thread_index] = entry;
-      if constexpr (Located) {
-        const uint location = entry == SplashSparseNoEntry ? SPLASH_ATTENTION_PAGED : locations[index];
-        const bool paged = location == SPLASH_ATTENTION_PAGED;
-        scratch.pages[thread_index] =
-            entry == SplashSparseNoEntry ? SplashKvPage(0)
-            : paged                      ? page_table[block / PageBlocks]
-                                         : location_pages[location >> SPLASH_ATTENTION_LOCATION_BLOCK_BITS];
-        places[thread_index] = (paged ? block : location) % PageBlocks;
+      if (entry == SplashSparseNoEntry) {
+        scratch.key_rows[thread_index] = nullptr;
+        if constexpr (Quantized || Nvfp4)
+          scratch.key_scale_rows[thread_index] = nullptr;
       } else {
-        scratch.pages[thread_index] =
-            entry == SplashSparseNoEntry ? SplashKvPage(0) : page_table[block / PageBlocks];
+        using Bytes = SplashKvPageBytes<KVHeads, HeadDim, CacheElement>;
+        SplashKvPage page;
+        uint place;
+        if constexpr (Located) {
+          const uint location = locations[index];
+          const bool paged = location == SPLASH_ATTENTION_PAGED;
+          page = paged ? page_table[block / PageBlocks]
+                       : location_pages[location >> SPLASH_ATTENTION_LOCATION_BLOCK_BITS];
+          place = (paged ? block : location) % PageBlocks;
+        } else {
+          page = page_table[block / PageBlocks];
+          place = block % PageBlocks;
+        }
+        const SplashKvPageTensors<CacheElement> tensors = addressing.page(page);
+        const uint block_token = place * SplashSparseBlockTokens;
+        if constexpr (Nvfp4) {
+          scratch.key_rows[thread_index] = tensors.keys + ulong(block_token) * Bytes::TokenData;
+          scratch.key_scale_rows[thread_index] = tensors.key_scales + ulong(block_token) * Bytes::TokenScale;
+        } else {
+          scratch.key_rows[thread_index] = tensors.keys + ulong(block_token) * D;
+          if constexpr (Quantized)
+            scratch.key_scale_rows[thread_index] = tensors.key_scales + block_token;
+        }
       }
     }
   };
@@ -363,20 +446,22 @@ inline void splash_sparse_attention_tile(
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   for (uint step = begin; step < end; step += Blocks) {
-    splash_sparse_gather<KVHeads, HeadDim, CacheElement, N, Located>(scratch.stage, scratch.entries, scratch.pages,
-                                                                      places, addressing, false, thread_index);
+    if constexpr (Nvfp4) {
+      splash_sparse_gather_nvfp4<KVHeads, HeadDim, N>(
+          scratch.stage, scratch.key_rows, scratch.key_scale_rows, 0u, 0u, thread_index);
+    } else {
+      splash_sparse_gather<HeadDim, CacheElement, N>(scratch.stage, scratch.key_rows, 0u, thread_index);
+    }
     if constexpr (Quantized) {
       if (thread_index < N) {
         const uint slot_index = thread_index / SplashSparseBlockTokens;
-        const uint entry = scratch.entries[slot_index];
         float key_scale = 0.0f, value_scale = 0.0f;
-        if (entry != SplashSparseNoEntry) {
-          const SplashKvPageTensors<CacheElement> tensors = addressing.page(scratch.pages[slot_index]);
-          const uint page_token =
-              splash_sparse_place<Located>(scratch.entries, places, slot_index) * SplashSparseBlockTokens +
-              thread_index % SplashSparseBlockTokens;
-          key_scale = tensors.key_scales[page_token];
-          value_scale = tensors.value_scales[page_token];
+        device const float *base_scales = scratch.key_scale_rows[slot_index];
+        if (base_scales) {
+          const uint in_block = thread_index % SplashSparseBlockTokens;
+          const ulong scale_delta = (addressing.value_scales_offset - addressing.key_scales_offset) / sizeof(float);
+          key_scale = base_scales[in_block];
+          value_scale = base_scales[scale_delta + in_block];
         }
         scratch.key_scales[thread_index] = key_scale;
         scratch.value_scales[thread_index] = value_scale;
@@ -394,13 +479,25 @@ inline void splash_sparse_attention_tile(
 
     // The values replace the keys in the stage while the softmax reads only
     // the scores and scales.
-    splash_sparse_gather<KVHeads, HeadDim, CacheElement, N, Located>(scratch.stage, scratch.entries, scratch.pages,
-                                                                      places, addressing, true, thread_index);
+    if constexpr (Nvfp4) {
+      splash_sparse_gather_nvfp4<KVHeads, HeadDim, N>(
+          scratch.stage, scratch.key_rows, scratch.key_scale_rows, addressing.values_offset,
+          addressing.value_scales_offset - addressing.key_scales_offset, thread_index);
+    } else {
+      splash_sparse_gather<HeadDim, CacheElement, N>(
+          scratch.stage, scratch.key_rows, addressing.values_offset / sizeof(CacheElement), thread_index);
+    }
+    threadgroup const float *k_scales = nullptr;
+    threadgroup const float *v_scales = nullptr;
+    if constexpr (Quantized) {
+      k_scales = scratch.key_scales;
+      v_scales = scratch.value_scales;
+    }
     for (uint lane = thread_index; lane < M * N / 8; lane += 256)
       splash_sparse_softmax_lane<QueryHeadsPerKVHead, N, HeadDim, Quantized>(
           scratch.scores, scratch.probabilities, scratch.row_max, scratch.row_sum,
-          scratch.previous_scale, &scratch.rescale, scratch.key_scales,
-          scratch.value_scales, scratch.entries, first_position, active_rows, tree, attended, lane);
+          scratch.previous_scale, &scratch.rescale, k_scales, v_scales,
+          scratch.entries, first_position, active_rows, tree, attended, lane);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (atomic_load_explicit(&scratch.rescale, memory_order_relaxed)) {
 #pragma unroll

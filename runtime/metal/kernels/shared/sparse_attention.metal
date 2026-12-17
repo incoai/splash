@@ -139,10 +139,10 @@ inline SplashSparseList splash_sparse_list(device const uint *lists, device cons
 // at the tree rows' places), and reaches the command's page tables after its
 // parameters; the reduce binds the layout after its output.
 #define SPARSE_SPLIT_BODY(Heads, Group, HeadDim, CacheElement, Located,        \
-                          Locations, LocationPages, Places)                    \
+                          Locations, LocationPages)                            \
     constexpr uint Parts = SPLASH_SPARSE_PARTS;                                \
     constexpr uint Rows = SPLASH_ATTENTION_LIST_ROWS;                          \
-    threadgroup SplashSparseScratch<CacheElement, Rows * Group, HeadDim>       \
+    threadgroup SplashSparseScratch<CacheElement, Group, Rows, HeadDim>        \
         scratch;                                                               \
     const uint s = splash_attention_sequence_of_tile(params, group.y);         \
     constant SplashAttentionSequence &sequence = params.sequence[s];           \
@@ -166,7 +166,7 @@ inline SplashSparseList splash_sparse_list(device const uint *lists, device cons
         queries + tile.offset + ulong(first_row) * Group * HeadDim,            \
         splash_attention_page_table(page_tables, params, s),                   \
         params.kv, kv_head, first_position, first_row, part_rows,              \
-        list.entries, list.count, list.locations, LocationPages, Places,       \
+        list.entries, list.count, list.locations, LocationPages,               \
         tile.splits, split, partials, statistics, tile.first_slot + split,     \
         scratch, splash_attention_tree(params, sequence, rows, tree,           \
                                        first_position),                        \
@@ -191,12 +191,11 @@ inline SplashSparseList splash_sparse_list(device const uint *lists, device cons
       uint3 group [[threadgroup_position_in_grid]],                            \
       uint thread_index [[thread_index_in_threadgroup]]) {                     \
     SPARSE_SPLIT_BODY(Heads, Group, HeadDim, CacheElement, false,              \
-                      nullptr, nullptr, nullptr)                               \
+                      nullptr, nullptr)                                        \
   }
 
 // The located split binds the lists' locations and their pages after the
-// row masks. The places of a step's blocks take threadgroup memory of their
-// own.
+// row masks.
 #define SPARSE_LOCATED_SPLIT(Name, Heads, Group, HeadDim, CacheElement)        \
   kernel void Name(                                                            \
       device bfloat *queries [[buffer(0)]],                                    \
@@ -213,9 +212,8 @@ inline SplashSparseList splash_sparse_list(device const uint *lists, device cons
       constant ulong *page_tables [[buffer(11)]],                              \
       uint3 group [[threadgroup_position_in_grid]],                            \
       uint thread_index [[thread_index_in_threadgroup]]) {                     \
-    threadgroup uint places[SplashSparseStep<CacheElement>::Blocks];           \
     SPARSE_SPLIT_BODY(Heads, Group, HeadDim, CacheElement, true,               \
-                      locations, location_pages, places)                       \
+                      locations, location_pages)                               \
   }
 // Each geometry's split, and its split that reads located blocks.
 #define SPARSE_SPLITS(Format, Suffix, Heads, Group, HeadDim, CacheElement)                            \
