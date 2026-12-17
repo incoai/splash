@@ -209,6 +209,10 @@ def _verified_record(path, old, digest=None):
 
 def _names(repo, kind, config, weights):
     names = {config, *weights}
+    if kind == "lora":
+        prefix = config.removesuffix(assembly.LORA_FILES[0])
+        if prefix + assembly.SOLOSPEC_FILES[1] in weights:
+            names.add(prefix + assembly.SOLOSPEC_FILES[0])
     if kind == "draft" and INDEX in repo.files:
         names.add(INDEX)
     return names
@@ -284,7 +288,11 @@ def _resolve(name, kind, prefix):
                 hub._interruptible(_repair, repo, filename)
 
     try:
-        repair({config} if kind == "lora" else {config, INDEX})
+        repair(
+            {config, prefix + assembly.SOLOSPEC_FILES[0]}
+            if kind == "lora"
+            else {config, INDEX}
+        )
         config, weights = _files(repo, kind, prefix)
         repair(weights)
         return repo, config, weights, record

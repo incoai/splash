@@ -133,6 +133,25 @@ class ComponentTest(unittest.TestCase):
             ],
         )
         self.assertTrue((self.snapshot / "litetree" / "head.safetensors").is_file())
+        manifest = models.read_json(components._manifest(self.snapshot, "lora", ""))
+        self.assertCountEqual(
+            manifest, (*assembly.LORA_FILES, *assembly.SOLOSPEC_FILES)
+        )
+        head_config = self.snapshot / assembly.SOLOSPEC_FILES[0]
+        original = head_config.read_bytes()
+        head_config.write_bytes(b"invalid JSON")
+        with mock.patch("huggingface_hub.constants.HF_HUB_OFFLINE", True):
+            self.assertIn("config.json", self.command("lora", status=1)[-1]["message"])
+        self.command("lora")
+        self.assertEqual(head_config.read_bytes(), original)
+        for name in (*assembly.LORA_FILES, *assembly.SOLOSPEC_FILES):
+            nested = self.repo / "nested" / name
+            nested.parent.mkdir(parents=True, exist_ok=True)
+            nested.write_bytes((self.repo / name).read_bytes())
+        self.command("lora", REPO + ":nested")
+        self.assertTrue(
+            components.pinned_adapter(self.snapshot, self.snapshot / "nested")
+        )
         (self.repo / "litetree" / "head.safetensors").unlink()
         newer = "c" * 40
 
