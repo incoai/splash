@@ -27,6 +27,7 @@ KvPool::KvPool(kv::ExtentStorage &storage, uint32_t runwayPages)
   if (runwayPages > pages_.size())
     throw std::invalid_argument("the KV runway exceeds the page pool");
   extents_.resize(pages_.size() / extentPages_);
+  for (uint32_t page = 0; page < pages_.size(); ++page) pages_[page].extent = page / extentPages_;
   for (uint32_t extent = 0; firstPage(extent) < runwayPages; ++extent)
     allocateRunwayExtent(extent);
 }

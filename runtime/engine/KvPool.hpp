@@ -252,6 +252,7 @@ private:
     uint32_t activeReferences = 0;
     uint32_t previousFree = noIndex;
     uint32_t nextFree = noIndex;
+    uint32_t extent = 0; // Fixed at construction; page ids never move.
     bool prefixOwned = false;
     bool onFreeList = false;
   };
@@ -298,9 +299,7 @@ private:
   [[nodiscard]] const FormRecord &formRecord(kv::PageForm form) const noexcept {
     return forms_[static_cast<size_t>(form)];
   }
-  [[nodiscard]] uint32_t extentOf(uint32_t page) const noexcept {
-    return page / extentPages_;
-  }
+  [[nodiscard]] uint32_t extentOf(uint32_t page) const noexcept { return pages_[page].extent; }
   [[nodiscard]] uint32_t firstPage(uint32_t extent) const noexcept {
     return extent * extentPages_;
   }
