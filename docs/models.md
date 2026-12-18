@@ -1904,10 +1904,11 @@ LoftQ, export a standard LoRA update for the original base model before
 loading it. Editing the configuration alone does not convert the weights.
 
 An adapter trained on the unquantized model works with supported GGUF and
-MLX quantizations of that model. For Qwen4-35B-A3B, choose a GGUF or MLX
-affine checkpoint when using LoRA. [oQh v2](#oqh-v2) checkpoints cannot
-load an adapter, even one that targets only `lm_head`. If the adapter uses
-its own chat template, [select that template](#custom-chat-templates) too.
+MLX quantizations of that model. On Splash 1.8.2, choose a GGUF or MLX
+affine checkpoint for Qwen4-35B-A3B with LoRA. That release refuses an
+adapter on an [oQh v2](#oqh-v2) base, even if it targets only `lm_head`.
+If the adapter uses its own chat template,
+[select that template](#custom-chat-templates) too.
 
 The DFlash2 draft uses the original weights, including the original
 vocabulary head. The adapted target checks every proposal. If the adapter
