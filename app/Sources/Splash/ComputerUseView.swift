@@ -1,135 +1,35 @@
 import AppKit
 import SwiftUI
 
-/// The floating Computer Use overlay: one Speak button and a text area. Speaking fills the
-/// text area and stopping dictation runs the task automatically; the area below shows the
-/// model's status, actions and results as they happen.
+/// The floating Computer Use overlay: a rounded text area with a small microphone button at its
+/// end. Speaking fills the area, and stopping dictation runs the task automatically (⌘↩ runs
+/// typed text). A model's message appears in a bubble under the area and fades away on its own.
 struct ComputerUseView: View {
     @Environment(AppState.self) private var state
     @Bindable var store: ComputerUseStore
     let onClose: () -> Void
+    @State private var bubble: Bubble?
+
+    private struct Bubble: Equatable {
+        let id = UUID()
+        let kind: ComputerUseStore.LogEntry.Kind
+        let text: String
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            header
+        VStack(alignment: .leading, spacing: 10) {
+            dragStrip
             if !store.permissions.isReady {
                 permissions
             }
-            modelLine
-            command
-            status
-            log
-        }
-        .padding(16)
-        .frame(width: 480, height: 460, alignment: .topLeading)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
-        .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(.separator) }
-        .onAppear { store.refreshPermissions() }
-        .task {
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(2))
-                store.refreshPermissions()
-            }
-        }
-    }
-
-    private var appName: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
-            ?? Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String
-            ?? "Splash"
-    }
-
-    private var header: some View {
-        HStack(spacing: 8) {
-            HStack(spacing: 8) {
-                Image(systemName: "line.3.horizontal")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.tertiary)
-                Image(systemName: "cursorarrow.rays")
-                    .foregroundStyle(.tint)
-                Text("Computer Use")
-                    .font(.headline)
-                Spacer()
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(.rect)
-            .overlay(WindowDragView())
-            .help("Drag to Move")
-            Button(action: onClose) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 22, height: 22)
-            }
-            .buttonStyle(.plain)
-            .help("Close Computer Use")
-            .accessibilityLabel("Close Computer Use")
-        }
-    }
-
-    private var permissions: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Computer Use needs two macOS permissions for \(appName)")
-                .font(.callout.weight(.medium))
-            ForEach(ComputerUsePermissionKind.allCases, id: \.self) { permission in
-                if !granted(permission) {
-                    HStack(spacing: 8) {
-                        Image(systemName: permission == .screenRecording ? "display" : "cursorarrow.click.2")
-                            .foregroundStyle(.secondary)
-                        Text("\(permission.title) permission")
-                        Spacer()
-                        Button("Grant") { store.request(permission) }
-                            .controlSize(.small)
-                        Button("Settings") { store.openSettings(permission) }
-                            .controlSize(.small)
-                    }
-                }
-            }
-            HStack {
-                Text("Enable \(appName) in System Settings. After granting Screen Recording, quit and reopen \(appName).")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Button("Check Again") { store.refreshPermissions() }
-                    .controlSize(.small)
-            }
-        }
-        .padding(10)
-        .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 10))
-    }
-
-    private var modelLine: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "eye")
-                .foregroundStyle(.secondary)
-            let model = state.server.model.map(state.displayName(of:)) ?? "No model running"
-            Text(model)
-                .font(.callout)
-                .lineLimit(1)
-                .truncationMode(.tail)
-            Spacer()
-            if !state.server.answers {
-                Text("Start a model in Splash")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else if !state.server.acceptsImages {
-                Text("Vision model needed")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-            }
-        }
-    }
-
-    private var command: some View {
-        VStack(alignment: .leading, spacing: 8) {
             ZStack(alignment: .topLeading) {
                 TextEditor(text: $store.command)
                     .font(.body)
-                    .frame(height: 72)
+                    .frame(height: 60)
                     .scrollContentBackground(.hidden)
                     .padding(6)
-                    .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
-                    .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(.separator) }
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18))
+                    .overlay { RoundedRectangle(cornerRadius: 18).strokeBorder(.separator) }
                     .disabled(store.isRunning)
                 if store.command.isEmpty {
                     Text("Speak or type what Splash should do…")
@@ -139,22 +39,9 @@ struct ComputerUseView: View {
                         .padding(.top, 13)
                         .allowsHitTesting(false)
                 }
-            }
-            HStack(spacing: 10) {
-                speakButton
-                if state.dictation.isActive {
-                    Text(dictationPhrase)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else if store.isRunning {
-                    Text("Working…")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                Text("⌘↩ runs typed text")
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
+                micButton
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                    .padding(8)
                 // ⌘↩ runs typed text: a shortcut button, which AppKit intercepts before the
                 // text editor sees the key.
                 Button("") { runTyped() }
@@ -164,48 +51,158 @@ struct ComputerUseView: View {
                     .disabled(!canRun || store.isRunning || state.dictation.isActive)
                     .accessibilityHidden(true)
             }
+            if let bubble {
+                messageBubble(bubble)
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+            }
+        }
+        .padding(12)
+        .background(WindowSizingView())
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20))
+        .overlay { RoundedRectangle(cornerRadius: 20).strokeBorder(.separator) }
+        .onAppear { store.refreshPermissions() }
+        .task {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(2))
+                store.refreshPermissions()
+            }
+        }
+        .onChange(of: store.log) {
+            guard let entry = store.log.last,
+                  [.assistant, .result, .error].contains(entry.kind)
+            else { return }
+            withAnimation(.easeOut(duration: 0.25)) {
+                bubble = Bubble(kind: entry.kind, text: entry.text)
+            }
+        }
+        .task(id: bubble?.id.uuidString ?? "") {
+            guard let shown = bubble else { return }
+            try? await Task.sleep(for: .seconds(5))
+            if bubble?.id == shown.id {
+                withAnimation(.easeIn(duration: 0.4)) { bubble = nil }
+            }
         }
     }
 
-    /// The one button: Speak starts dictation, tapping again stops it and runs the task, and
-    /// while the task runs it stops the task.
-    private var speakButton: some View {
-        Button(action: pressSpeakButton) {
-            HStack(spacing: 6) {
-                Image(systemName: speakIcon)
-                    .font(.system(size: speakIcon == "stop.fill" ? 10 : 14, weight: .semibold))
-                Text(speakTitle)
-                    .font(.callout.weight(.semibold))
+    /// The top edge: drags the panel, with the close button at its trailing end.
+    private var dragStrip: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 5) {
+                Image(systemName: "line.3.horizontal")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+                if store.isRunning {
+                    ProgressView().controlSize(.mini)
+                }
             }
-            .frame(minWidth: 92)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(.rect)
+            .overlay(WindowDragView())
+            .help("Drag to Move")
+            Button(action: onClose) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 18, height: 18)
+            }
+            .buttonStyle(.plain)
+            .help("Close Computer Use")
+            .accessibilityLabel("Close Computer Use")
         }
-        .buttonStyle(.borderedProminent)
-        .tint(speakTint)
+        .frame(height: 14)
+    }
+
+    private var permissions: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(ComputerUsePermissionKind.allCases, id: \.self) { permission in
+                if !granted(permission) {
+                    HStack(spacing: 6) {
+                        Image(systemName: permission == .screenRecording ? "display" : "cursorarrow.click.2")
+                            .foregroundStyle(.secondary)
+                        Text(permission.title)
+                            .font(.caption)
+                        Spacer()
+                        Button("Grant") { store.request(permission) }
+                            .controlSize(.mini)
+                        Button("Settings") { store.openSettings(permission) }
+                            .controlSize(.mini)
+                    }
+                }
+            }
+        }
+        .padding(8)
+        .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    /// A model's message, shown on its own and fading away after a few seconds.
+    private func messageBubble(_ bubble: Bubble) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: bubbleSymbol(bubble.kind))
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(bubbleColor(bubble.kind))
+            Text(bubble.text)
+                .font(.callout)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(10)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+        .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(.separator) }
+        .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
+    }
+
+    private func bubbleSymbol(_ kind: ComputerUseStore.LogEntry.Kind) -> String {
+        switch kind {
+        case .assistant: "sparkles"
+        case .result: "checkmark.circle.fill"
+        case .error: "exclamationmark.triangle.fill"
+        case .user, .action: "bubble.left.fill"
+        }
+    }
+
+    private func bubbleColor(_ kind: ComputerUseStore.LogEntry.Kind) -> Color {
+        switch kind {
+        case .result: .green
+        case .error: .red
+        default: .secondary
+        }
+    }
+
+    /// The small round microphone at the text area's end: Speak starts dictation, tapping again
+    /// stops it and runs the task, and while the task runs it stops the task.
+    private var micButton: some View {
+        Button(action: pressSpeakButton) {
+            Image(systemName: speakIcon)
+                .font(.system(size: speakIcon == "stop.fill" ? 10 : 14, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 34, height: 34)
+                .background(speakTint, in: .circle)
+                .shadow(color: .black.opacity(0.15), radius: 4, y: 2)
+        }
+        .buttonStyle(.plain)
         .help(speakHelp)
         .accessibilityLabel(speakTitle)
         .keyboardShortcut(".", modifiers: .command)
     }
 
     private var speakIcon: String {
-        if store.isRunning || state.dictation.status == .transcribing { return "stop.fill" }
-        return state.dictation.isActive ? "stop.fill" : "mic"
+        if store.isRunning || state.dictation.isActive { return "stop.fill" }
+        return "mic"
     }
 
     private var speakTitle: String {
         if store.isRunning { return "Stop" }
         switch state.dictation.status {
         case .idle: return "Speak"
-        case .requesting: return "Preparing…"
-        case .listening: return "Stop & Run"
+        case .requesting: return "Preparing"
+        case .listening: return "Stop and Run"
         case .transcribing: return "Cancel"
         }
     }
 
-    private var speakTint: Color? {
-        if store.isRunning || state.dictation.isActive { return .red }
-        return nil
+    private var speakTint: AnyShapeStyle {
+        if store.isRunning || state.dictation.isActive { return AnyShapeStyle(.red) }
+        return AnyShapeStyle(Color.splash)
     }
 
     private var speakHelp: String {
@@ -215,89 +212,6 @@ struct ComputerUseView: View {
         case .requesting: return "Stop Dictation"
         case .listening: return "Stop Dictation and Run"
         case .transcribing: return "Cancel Dictation"
-        }
-    }
-
-    private var status: some View {
-        HStack(spacing: 8) {
-            if store.isRunning {
-                ProgressView().controlSize(.small)
-            } else {
-                Circle()
-                    .fill(statusColor)
-                    .frame(width: 8, height: 8)
-            }
-            Text(store.status)
-                .font(.callout.weight(.medium))
-                .lineLimit(2)
-                .textSelection(.enabled)
-        }
-    }
-
-    private var log: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 6) {
-                    if store.log.isEmpty {
-                        Text("Tap Speak, say what Splash should do, then tap Stop & Run. Splash takes one screen action at a time and shows what it does here. Press Escape twice to take back control.")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    ForEach(store.log) { entry in
-                        logRow(entry)
-                            .id(entry.id)
-                    }
-                }
-                .padding(10)
-            }
-            .frame(maxHeight: 168)
-            .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 10))
-            .onChange(of: store.log) {
-                if let last = store.log.last { proxy.scrollTo(last.id, anchor: .bottom) }
-            }
-        }
-    }
-
-    private func logRow(_ entry: ComputerUseStore.LogEntry) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text(label(entry.kind))
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(color(entry.kind))
-                .frame(width: 48, alignment: .leading)
-            Text(entry.text)
-                .font(.callout)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-        }
-    }
-
-    private func label(_ kind: ComputerUseStore.LogEntry.Kind) -> String {
-        switch kind {
-        case .user: "You"
-        case .assistant: "Model"
-        case .action: "Action"
-        case .result: "Result"
-        case .error: "Error"
-        }
-    }
-
-    private func color(_ kind: ComputerUseStore.LogEntry.Kind) -> Color {
-        switch kind {
-        case .user, .assistant: .secondary
-        case .action: .blue
-        case .result: .green
-        case .error: .red
-        }
-    }
-
-    private var statusColor: Color {
-        switch store.phase {
-        case .idle, .needsPermission: .secondary
-        case .running: .blue
-        case .stopped: .orange
-        case .finished: .green
-        case .failed: .red
         }
     }
 
@@ -316,30 +230,19 @@ struct ComputerUseView: View {
             && !state.audioMode
     }
 
-    private var dictationPhrase: String {
-        switch state.dictation.status {
-        case .idle: ""
-        case .requesting: "Preparing dictation…"
-        case .listening: "Listening…"
-        case .transcribing: "Transcribing…"
-        }
-    }
-
-    /// Runs the typed task (⌘↩ in the text area); dictation is not running then.
+    /// Runs the typed task (⌘↩); dictation is not running then.
     private func runTyped() {
         guard canRun, !store.isRunning, !state.dictation.isActive else { return }
         state.startComputerUse(store.command)
     }
 
-    /// Runs the dictated task once its text is in the area. Used after dictation stops, and
-    /// from the transcript a local model finishes transcribing (dictation still transcribing
-    /// then, which `startComputerUse` stops first).
+    /// Runs the dictated task once its text is in the area.
     private func runDictated() {
         guard canRun, !store.isRunning else { return }
         state.startComputerUse(store.command)
     }
 
-    /// The Speak button: stops a running task, starts or stops dictation. Stopping Mac
+    /// The microphone button: stops a running task, starts or stops dictation. Stopping Mac
     /// dictation runs what it heard at once; stopping a model's recording runs it once the
     /// transcript lands (see `toggleVoice`'s apply).
     private func pressSpeakButton() {
@@ -373,7 +276,34 @@ struct ComputerUseView: View {
     }
 }
 
-/// A transparent AppKit view over the overlay's header: pressing and dragging it moves the
+/// Resizes the panel window to the overlay's fitting height, anchored at its top edge, so the
+/// panel is small until a message bubble appears.
+private struct WindowSizingView: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        DispatchQueue.main.async { Self.resize(view) }
+        return view
+    }
+
+    func updateNSView(_ view: NSView, context: Context) {
+        DispatchQueue.main.async { Self.resize(view) }
+    }
+
+    private static func resize(_ view: NSView) {
+        guard let window = view.window, let content = window.contentView else { return }
+        let size = content.fittingSize
+        guard size.height > 0, abs(window.frame.height - size.height) > 1 else { return }
+        let top = window.frame.maxY
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.25
+            window.animator().setFrame(NSRect(x: window.frame.minX, y: top - size.height,
+                                              width: size.width, height: size.height),
+                                       display: true)
+        }
+    }
+}
+
+/// A transparent AppKit view over the overlay's top strip: pressing and dragging it moves the
 /// borderless panel, which SwiftUI content otherwise swallows.
 private struct WindowDragView: NSViewRepresentable {
     func makeNSView(context: Context) -> DragView { DragView() }
@@ -423,10 +353,10 @@ final class ComputerUsePanelController {
                 let point = event.locationInWindow
                 let width = contentView.bounds.width
                 let height = contentView.bounds.height
-                // The header strip, except the close button at its trailing edge.
-                let inHeader = point.y >= height - 46 && point.x >= 12 && point.x <= width - 48
+                // The top strip, except the close button at its trailing edge.
+                let inStrip = point.y >= height - 26 && point.x >= 12 && point.x <= width - 40
                 switch event.type {
-                case .leftMouseDown where inHeader:
+                case .leftMouseDown where inStrip:
                     dragStartMouse = NSEvent.mouseLocation
                     dragStartOrigin = frame.origin
                     return
@@ -454,7 +384,7 @@ final class ComputerUsePanelController {
     func show(state: AppState) {
         self.state = state
         if panel == nil {
-            let panel = ComputerUsePanel(contentRect: NSRect(x: 0, y: 0, width: 480, height: 460),
+            let panel = ComputerUsePanel(contentRect: NSRect(x: 0, y: 0, width: 480, height: 180),
                                          styleMask: [.borderless, .nonactivatingPanel],
                                          backing: .buffered, defer: false)
             panel.isFloatingPanel = true
@@ -476,7 +406,7 @@ final class ComputerUsePanelController {
                                    onClose: { [weak self] in self?.close() })
             .environment(state)
         let hosting = NSHostingView(rootView: root)
-        hosting.frame = NSRect(x: 0, y: 0, width: 480, height: 460)
+        hosting.frame = NSRect(x: 0, y: 0, width: 480, height: 180)
         hosting.autoresizingMask = [.width, .height]
         panel.contentView = hosting
         if !panel.isVisible {
