@@ -4,9 +4,28 @@
 #include "model/NemoChonk.hpp"
 #include "model/WeightMemory.hpp"
 
+#include <algorithm>
 #include <unordered_map>
 
 namespace splash::model {
+
+struct NemoVerification final {
+  uint32_t proposals;
+  bool gpuArgmax;
+  bool gpuFilter;
+};
+
+// The bonus after all accepted proposals is sampled before the next step.
+// Reserve one unforced position for it. At a forced close sample on the host.
+inline NemoVerification planNemoVerification(uint32_t proposals, float temperature, bool gpuEligible,
+                                              uint32_t generated, const ThinkingBudget *activeBudget) {
+  if (activeBudget) {
+    if (generated >= activeBudget->tokens) return {0, false, false};
+    proposals = std::min(proposals, activeBudget->tokens - generated - 1);
+  }
+  if (temperature && !gpuEligible) proposals = 0;
+  return {proposals, gpuEligible && !temperature, gpuEligible && temperature > 0.0f};
+}
 
 // A target with its own predictor has no external draft. Each lane owns its
 // recurrent state. After preemption the engine replays the committed tokens,

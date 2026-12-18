@@ -5,6 +5,7 @@
 #include "model/Bfloat16.hpp"
 #include "model/LatentExpertStore.hpp"
 #include "model/NemoChonk.hpp"
+#include "model/ResidentDecoder.hpp"
 #include "model/WeightSource.hpp"
 #include "ops/HybridText.hpp"
 #include "ops/SparseSelect.hpp"
@@ -1552,6 +1553,88 @@ void verifyMixedBatch(MetalBackend &backend, const std::filesystem::path &direct
   require(checkDraft(true) == full, "late draft search changed the verified prefix");
 }
 
+// With three proposals the fourth verified row can queue a bonus token.
+// Exercise every position of the forced close even if a real draft rejects.
+void verificationWindow() {
+  using splash::model::planNemoVerification;
+  const splash::ThinkingBudget budget{5, {1024, 35}, 35};
+  for (float temperature : {0.0f, 0.7f}) {
+    for (uint32_t generated = 0; generated <= 6; ++generated) {
+      const auto step = planNemoVerification(3, temperature, true, generated, &budget);
+      if (generated >= budget.tokens) {
+        require(!step.proposals && !step.gpuArgmax && !step.gpuFilter, "GPU selection during forced close");
+      } else {
+        require(step.gpuArgmax == (temperature == 0) && step.gpuFilter == (temperature > 0),
+                "budget disabled GPU selection too early");
+        require(generated + step.proposals + 1 == std::min(generated + 4, budget.tokens),
+                "all-accepted verification left the wrong room for its bonus");
+      }
+    }
+  }
+  const auto after = planNemoVerification(3, 0.7f, true, 7, nullptr);
+  require(after.gpuFilter && after.proposals == 3, "drafts did not resume after thinking");
+  const auto host = planNemoVerification(3, 0.7f, false, 0, &budget);
+  require(!host.gpuFilter && !host.proposals, "host-only sampler drafted");
+}
+
+// Lane 0 needs a two-token close while lane 1 can still draft.
+void verifyThinkingBudget(MetalBackend &backend, const std::filesystem::path &directory) {
+  using splash::model::ResidentDecoder;
+  const auto floor = ResidentDecoder::minimumExpertMemoryBytes();
+  ResidentDecoder decoder(backend, directory, 256, 0, 2, true, {floor, floor});
+  constexpr uint32_t think = 34, close = 35;
+  const uint32_t prompt[] = {1, 3, 2048, 4, think};
+  const uint32_t pages[] = {0, 1};
+  const splash::ThinkingBudget budgets[] = {{0, {1024, close}, close}, {5, {close}, close}};
+  std::array<splash::ModelBatchItem, 2> items{};
+  for (uint32_t lane = 0; lane < items.size(); ++lane) {
+    splash::ModelRequest request{};
+    request.id = lane + 1;
+    request.prompt = prompt;
+    request.maxNewTokens = 24;
+    request.flags = splash::RequestIgnoreEndOfSequence;
+    request.sampling.temperature = 0.7f;
+    request.sampling.topK = 1;
+    request.thinkingBudget = &budgets[lane];
+    require(decoder.begin(request).granted(), "budget lane not admitted");
+    auto &item = items[lane];
+    item.requestId = request.id;
+    item.pageTable = {pages + lane, 1};
+    item.tokenCount = std::size(prompt);
+    item.inputTokens = prompt;
+  }
+  splash::BatchPlan plan{};
+  plan.kind = splash::WorkKind::Prefill;
+  static_cast<void>(decoder.submit(plan, items, {})->wait());
+  for (auto &item : items) {
+    item.logicalPosition = std::size(prompt);
+    item.inputTokens = {};
+    item.tokenCount = 1;
+  }
+  plan.kind = splash::WorkKind::Decode;
+  std::vector<uint32_t> output;
+  for (unsigned step = 0; step < 6; ++step) {
+    const auto result = decoder.submit(plan, items, {})->wait();
+    for (size_t lane = 0; lane < items.size(); ++lane) {
+      require(result[lane].failure.empty() && !result[lane].outputTokens.empty(), "budget decode failed");
+      items[lane].logicalPosition += result[lane].outputTokens.size();
+    }
+    if (step == 0) {
+      require(result[0].outputTokens == std::vector<uint32_t>{1024}, "draft crossed forced close");
+      require(result[1].draftedTokens > 0, "active budget disabled sampled drafting");
+    }
+    if (step == 1) {
+      require(result[0].outputTokens.front() == close, "missing final closing token");
+      require(result[0].draftedTokens > 0, "sampled drafting did not resume after close");
+    }
+    output.insert(output.end(), result[1].outputTokens.begin(), result[1].outputTokens.end());
+    if (step && output.size() > budgets[1].tokens) break;
+  }
+  const auto end = std::ranges::find(output, close);
+  require(end != output.end() && end - output.begin() <= budgets[1].tokens, "queued token exceeded thinking budget");
+  for (const auto &item : items) decoder.end(item.requestId);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1571,13 +1654,17 @@ int main(int argc, char **argv) {
       splash::ops::HybridText tiny(backend, 1, splash::model::NemoChonk::maximumContext);
       require(tiny.delta.output.sizeBytes() >= GDP_OUTPUT * 2, "short Nano workspace lost its padded output");
     }
+    verificationWindow();
     pagedAttention(backend);
     groupedExperts(backend);
     projectionsAndArgmax(backend);
     q8Prefill(backend);
     multiRequestKernels(backend);
     attentionSplitBoundaryParity(backend);
-    if (argc == 3) verifyMixedBatch(backend, argv[2]);
+    if (argc == 3) {
+      verifyMixedBatch(backend, argv[2]);
+      verifyThinkingBudget(backend, argv[2]);
+    }
     // The final source-change test intentionally fails a host step, which
     // marks that backend unhealthy. Keep it separate from other commands.
     MetalBackend streamedBackend(argv[1]);

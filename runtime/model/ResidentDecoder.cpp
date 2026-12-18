@@ -109,14 +109,14 @@ struct ResidentDecoder::Sequence final {
     return m;
   }
 
-  bool predicts() const {
-    if (constrained || images || limit <= 1) return false;
-    if (!sampling.temperature) return true;
-    return !hasPenalties() && !budget;
+  NemoVerification verification(uint32_t activeLanes, bool predictor) const {
+    const auto proposals = predictor ? targetProposals(activeLanes) : 0u;
+    return planNemoVerification(proposals, sampling.temperature, !constrained && !hasPenalties(), generated,
+                                thinking && budget ? &*budget : nullptr);
   }
 
   uint32_t targetProposals(uint32_t activeLanes) const {
-    if (!predicts() || limit <= generated) return 0;
+    if (constrained || images || limit <= generated) return 0;
     const uint32_t remaining = limit - generated;
     // Keep one proposal on a single lane. With no drafts the acceptance
     // estimate cannot recover after a streak of rejections.
@@ -145,17 +145,12 @@ struct ResidentDecoder::Sequence final {
     mtpAcceptEma = 0.75 * mtpAcceptEma + 0.25 * observed;
   }
 
-  bool usesGpuVerifyArgmax() const {
-    return !sampling.temperature && !constrained && !hasPenalties() && !budget;
-  }
-
-  bool usesGpuLogitFilter() const {
-    return sampling.temperature > 0.0f && !constrained && !hasPenalties() && !budget;
+  bool endsThinking(uint32_t token) const {
+    return thinking && (token == kEndThink || (budget && (token == budget->end.back() || token == budget->alsoEnds)));
   }
 
   void accept(uint32_t token, ModelStepResult &result) {
-    if (token == kEndThink || (thinking && budget && (token == budget->end.back() || token == budget->alsoEnds)))
-      thinking = false;
+    if (endsThinking(token)) thinking = false;
     if (hasPenalties()) ++counts[token];
     // If the target uses the tail, let the predictor see it for the next
     // 32 tokens. Frequent tail tokens keep full-vocabulary drafting active.
@@ -679,7 +674,6 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
     uint32_t count;
     bool gpuArgmax;
     bool gpuFilter;
-    bool sampledMtp;
     uint32_t draftMask;
   };
   std::vector<ContinuingLane> continuing;
@@ -721,28 +715,19 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
     const auto &item = items[c.itemIndex];
     auto &s = *sequences_.at(c.requestId);
     auto &result = step->results[c.itemIndex];
-    const auto count = model_.hasPredictor() ? s.targetProposals(activeLanes) : 0u;
+    const auto [count, gpuArgmax, gpuFilter] = s.verification(activeLanes, model_.hasPredictor());
     NemoChonk::DraftOptions draftOptions{};
-    const bool gpuArgmax = s.usesGpuVerifyArgmax();
-    const bool gpuFilter = s.usesGpuLogitFilter();
-    const bool sampledMtp = count > 0 && s.sampling.temperature > 0.0;
-    if (gpuArgmax) {
-      draftOptions.compactGreedyDraft = activeLanes == 1 && !s.fullDraftRemaining;
-      draftOptions.allowMask = s.allowMask();
-    } else if (gpuFilter) {
-      draftOptions.allowMask = s.allowMask();
+    draftOptions.compactGreedyDraft = gpuArgmax && activeLanes == 1 && !s.fullDraftRemaining;
+    if (gpuArgmax || gpuFilter) draftOptions.allowMask = s.allowMask();
+    if (gpuFilter) {
       draftOptions.invTemperature = static_cast<float>(1.0 / s.sampling.temperature);
       draftOptions.filterCutoffOffset =
           static_cast<float>(s.sampling.temperature * std::log(std::max<double>(s.sampling.minP, 1e-8)));
       draftOptions.gpuFilterLogits = true;
-      if (sampledMtp) draftOptions.seed = s.random();
-    } else if (sampledMtp) {
-      draftOptions.allowMask = s.allowMask();
-      draftOptions.invTemperature = static_cast<float>(1.0 / s.sampling.temperature);
-      draftOptions.seed = s.random();
+      if (count) draftOptions.seed = s.random();
     }
     batch.push_back({c.lane, result.outputTokens, true, item.pageTable, count, draftOptions});
-    active.push_back({c.itemIndex, c.requestId, c.lane, count, gpuArgmax, gpuFilter, sampledMtp, draftOptions.allowMask});
+    active.push_back({c.itemIndex, c.requestId, c.lane, count, gpuArgmax, gpuFilter, draftOptions.allowMask});
   }
   if (!batch.empty()) {
     step->command = model_.submitBatch(batch, std::move(completion), NemoChonk::Phase::Decode);
@@ -783,7 +768,7 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
             }
             // Stop speculation at </think> so the next step runs with the
             // updated non-thinking allowMask (disabling </think>, enabling tools).
-            if ((s.thinking && next == kEndThink) || next != model_.proposal(j, e.lane)) {
+            if (s.endsThinking(next) || next != model_.proposal(j, e.lane)) {
               s.pendingToken = next;
               break;
             }
@@ -795,7 +780,7 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
             if (bonus == UINT32_MAX) r.failure = "no finite verification token";
             else s.pendingToken = bonus;
           }
-        } else if (e.sampledMtp) {
+        } else if (e.gpuFilter) {
           uint32_t j = 0;
           for (; j < e.count; ++j) {
             const auto ver = s.verifySampled(model_.verifiedLogits(j, e.lane), model_.draftLogits(j, e.lane),
@@ -815,15 +800,15 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
               copyBonusLogits = false;
               break;
             }
-            if (s.thinking && *ver.token == kEndThink) {
-              s.pendingToken = kEndThink;
+            if (s.endsThinking(*ver.token)) {
+              s.pendingToken = *ver.token;
               copyBonusLogits = false;
               break;
             }
             s.accept(*ver.token, r);
             ++r.acceptedDraftTokens;
           }
-          if (j == e.count && e.gpuFilter) {
+          if (j == e.count) {
             const auto bonus = s.sampleFast(model_.verifiedFiltered(e.count, e.lane),
                                             model_.verifiedLogits(e.count, e.lane));
             if (!bonus) r.failure = "no finite verification token";
