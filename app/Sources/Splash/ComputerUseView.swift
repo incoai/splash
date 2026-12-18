@@ -1,8 +1,9 @@
 import AppKit
 import SwiftUI
 
-/// The floating Computer Use overlay: permission setup, a text/voice task field, Start/Stop, the
-/// model's latest status and a compact log of actions and results.
+/// The floating Computer Use overlay: one Speak button and a text area. Speaking fills the
+/// text area and stopping dictation runs the task automatically; the area below shows the
+/// model's status, actions and results as they happen.
 struct ComputerUseView: View {
     @Environment(AppState.self) private var state
     @Bindable var store: ComputerUseStore
@@ -121,37 +122,96 @@ struct ComputerUseView: View {
 
     private var command: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                TextField("What should Splash do?", text: $store.command)
-                    .textFieldStyle(.roundedBorder)
-                    .onSubmit { if canStart { start() } }
+            ZStack(alignment: .topLeading) {
+                TextEditor(text: $store.command)
+                    .font(.body)
+                    .frame(height: 72)
+                    .scrollContentBackground(.hidden)
+                    .padding(6)
+                    .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
+                    .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(.separator) }
                     .disabled(store.isRunning)
-                Button(action: toggleVoice) {
-                    Image(systemName: state.dictation.isActive ? "stop.fill" : "mic")
-                        .font(.system(size: state.dictation.isActive ? 10 : 13, weight: .semibold))
-                        .foregroundStyle(state.dictation.isActive ? AnyShapeStyle(.red) : AnyShapeStyle(.secondary))
-                        .frame(width: 26, height: 24)
+                    .onKeyPress(keys: [.return], phases: .down) { press in
+                        guard press.modifiers.contains(.command) else { return .ignored }
+                        runTyped()
+                        return .handled
+                    }
+                if store.command.isEmpty {
+                    Text("Speak or type what Splash should do…")
+                        .font(.body)
+                        .foregroundStyle(.tertiary)
+                        .padding(.horizontal, 11)
+                        .padding(.top, 13)
+                        .allowsHitTesting(false)
                 }
-                .disabled(store.isRunning)
-                .help(dictationHelp)
-                .accessibilityLabel(state.dictation.isActive ? "Stop Dictation" : "Dictate")
             }
-            HStack(spacing: 8) {
+            HStack(spacing: 10) {
+                speakButton
                 if state.dictation.isActive {
                     Text(dictationPhrase)
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                } else if store.isRunning {
+                    Text("Working…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
                 Spacer()
-                if store.isRunning {
-                    Button("Stop") { state.stopComputerUse() }
-                        .keyboardShortcut(".", modifiers: .command)
-                } else {
-                    Button("Start", action: start)
-                        .buttonStyle(.borderedProminent)
-                        .disabled(!canStart)
-                }
+                Text("⌘↩ runs typed text")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
             }
+        }
+    }
+
+    /// The one button: Speak starts dictation, tapping again stops it and runs the task, and
+    /// while the task runs it stops the task.
+    private var speakButton: some View {
+        Button(action: pressSpeakButton) {
+            HStack(spacing: 6) {
+                Image(systemName: speakIcon)
+                    .font(.system(size: speakIcon == "stop.fill" ? 10 : 14, weight: .semibold))
+                Text(speakTitle)
+                    .font(.callout.weight(.semibold))
+            }
+            .frame(minWidth: 92)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(speakTint)
+        .help(speakHelp)
+        .accessibilityLabel(speakTitle)
+        .keyboardShortcut(".", modifiers: .command)
+    }
+
+    private var speakIcon: String {
+        if store.isRunning || state.dictation.status == .transcribing { return "stop.fill" }
+        return state.dictation.isActive ? "stop.fill" : "mic"
+    }
+
+    private var speakTitle: String {
+        if store.isRunning { return "Stop" }
+        switch state.dictation.status {
+        case .idle: return "Speak"
+        case .requesting: return "Preparing…"
+        case .listening: return "Stop & Run"
+        case .transcribing: return "Cancel"
+        }
+    }
+
+    private var speakTint: Color? {
+        if store.isRunning || state.dictation.isActive { return .red }
+        return nil
+    }
+
+    private var speakHelp: String {
+        if store.isRunning { return "Stop the Task" }
+        switch state.dictation.status {
+        case .idle: return "Speak the Task"
+        case .requesting: return "Stop Dictation"
+        case .listening: return "Stop Dictation and Run"
+        case .transcribing: return "Cancel Dictation"
         }
     }
 
@@ -176,7 +236,7 @@ struct ComputerUseView: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 6) {
                     if store.log.isEmpty {
-                        Text("Ask in text or by voice. Splash takes one screen action at a time and shows what it does here. Stop or press Escape twice to take back control.")
+                        Text("Tap Speak, say what Splash should do, then tap Stop & Run. Splash takes one screen action at a time and shows what it does here. Press Escape twice to take back control.")
                             .font(.callout)
                             .foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -188,7 +248,7 @@ struct ComputerUseView: View {
                 }
                 .padding(10)
             }
-            .frame(maxHeight: 190)
+            .frame(maxHeight: 168)
             .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 10))
             .onChange(of: store.log) {
                 if let last = store.log.last { proxy.scrollTo(last.id, anchor: .bottom) }
@@ -245,13 +305,12 @@ struct ComputerUseView: View {
         }
     }
 
-    private var canStart: Bool {
-        !store.isRunning
-            && !store.command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    /// Whether the text area holds a task a vision model can run now.
+    private var canRun: Bool {
+        !store.command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && state.server.answers
             && state.server.acceptsImages
             && !state.audioMode
-            && !state.dictation.isActive
     }
 
     private var dictationPhrase: String {
@@ -263,23 +322,48 @@ struct ComputerUseView: View {
         }
     }
 
-    private var dictationHelp: String {
-        switch state.dictation.status {
-        case .transcribing: "Cancel Dictation"
-        case .idle: "Dictate the Task"
-        default: "Stop Dictation"
-        }
+    /// Runs the typed task (⌘↩ in the text area); dictation is not running then.
+    private func runTyped() {
+        guard canRun, !store.isRunning, !state.dictation.isActive else { return }
+        state.startComputerUse(store.command)
     }
 
-    private func start() {
-        guard canStart else { return }
+    /// Runs the dictated task once its text is in the area. Used after dictation stops, and
+    /// from the transcript a local model finishes transcribing (dictation still transcribing
+    /// then, which `startComputerUse` stops first).
+    private func runDictated() {
+        guard canRun, !store.isRunning else { return }
         state.startComputerUse(store.command)
+    }
+
+    /// The Speak button: stops a running task, starts or stops dictation. Stopping Mac
+    /// dictation runs what it heard at once; stopping a model's recording runs it once the
+    /// transcript lands (see `toggleVoice`'s apply).
+    private func pressSpeakButton() {
+        if store.isRunning {
+            state.stopComputerUse()
+            return
+        }
+        if state.dictation.status == .transcribing {
+            state.dictation.stop()
+            return
+        }
+        let wasActive = state.dictation.isActive
+        let mode = state.voiceInputMode
+        toggleVoice()
+        if wasActive, mode == .localMac {
+            runDictated()
+        }
     }
 
     private func toggleVoice() {
         let base = store.command
         state.dictation.toggle(mode: state.voiceInputMode, apply: { recognized in
             store.command = Dictation.merged(base: base, speech: recognized)
+            // A local model's transcript arrives once, complete: run it as soon as it lands.
+            if case .model = state.voiceInputMode {
+                runDictated()
+            }
         }, transcribe: { url, model in
             try await state.transcribeDictation(url, with: model)
         })

@@ -92,7 +92,8 @@ MLX quantized conversions of Cohere Transcribe 2 and Nano), starts and stops
 them, and offers only their network and request-size launch options.
 
 The toolbar's Computer Use button (or ⌘⇧U) opens a floating overlay that can
-operate the Mac from a text or dictated task. It needs Screen Recording and
+operate the Mac from a text or dictated task: tap Speak, say the task, tap
+Stop & Run and it runs automatically (⌘↩ runs typed text). It needs Screen Recording and
 Accessibility permission, and a running vision model: the overlay captures the
 main display (excluding Splash's own windows), sends the task and screenshot to
 the model with computer-use tools, executes one action per turn (click, drag,
