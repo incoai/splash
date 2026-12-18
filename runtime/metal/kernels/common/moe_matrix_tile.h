@@ -48,10 +48,10 @@ inline void moe_dequant_chunk(typename F::Chunk q, QuantCoef k, threadgroup half
 }
 
 // moe_matrix_sums for the Fragments fragments that hold the tile's rows, rows[fi][r] row y + 8 r of fragment fi from
-// the lane's first input on.
-template <class F, ushort Fragments>
-inline void moe_matrix_walk(thread device const uint2 *(&rows)[Fragments][2], uint input_size, MoeGgufSegment s,
-                            uint column0, threadgroup half2 *table, threadgroup float2 *scales, ushort lane,
+// the lane's first input on, read four inputs (Four, a pointer to uint2) or eight at a time.
+template <class F, ushort Fragments, class Four>
+inline void moe_matrix_walk(thread Four (&rows)[Fragments][2], uint input_size, MoeGgufSegment s, uint column0,
+                            threadgroup half2 *table, threadgroup float2 *scales, ushort lane,
                             thread MoeMatrixSums &sums) {
   // A lane's eight elements of a column's group, four a matmul, are a chunk's halves, 16 elements apart, or in the
   // formats read by entry an entry's, with its inputs those of the same elements: there a group's products sum in
@@ -145,9 +145,9 @@ inline void moe_matrix_walk(thread device const uint2 *(&rows)[Fragments][2], ui
         }
         op.run(left, weights, total);
       };
-      device const uint2 *x0 = rows[fi][0] + g * 8, *x1 = rows[fi][1] + g * 8;
+      const Four x0 = rows[fi][0] + g * 8, x1 = rows[fi][1] + g * 8;
       if constexpr (Entries) {
-        const uint4 v0 = *reinterpret_cast<device const uint4 *>(x0), v1 = *reinterpret_cast<device const uint4 *>(x1);
+        const uint4 v0 = *input_cast<uint4>(x0), v1 = *input_cast<uint4>(x1);
         multiply(v0.xy, v1.xy, first);
         multiply(v0.zw, v1.zw, second);
       } else {
@@ -175,14 +175,13 @@ inline void moe_matrix_sums(RowAt row_at, uint rows, uint input_size, MoeGgufSeg
   const ushort2 coord = matrix_coord(lane);
   const auto run = [&](auto fragments) {
     constexpr ushort Fragments = decltype(fragments)::value;
-    device const uint2 *x[Fragments][2];
+    decltype(input_cast<uint2>(row_at(0u))) x[Fragments][2];
 #pragma unroll
     for (ushort fi = 0; fi < Fragments; ++fi)
 #pragma unroll
       for (ushort r = 0; r < 2; ++r)
-        x[fi][r] = reinterpret_cast<device const uint2 *>(
-            row_at(min(uint(fi * kMatrixFragmentRows + coord.y + 8 * r), rows - 1)) +
-            coord.x * (QuantEntries<F>::value ? 2 : 1));
+        x[fi][r] = input_cast<uint2>(row_at(min(uint(fi * kMatrixFragmentRows + coord.y + 8 * r), rows - 1)) +
+                                     coord.x * (QuantEntries<F>::value ? 2 : 1));
     moe_matrix_walk<F, Fragments>(x, input_size, s, column0, table, scales, lane, sums);
   };
   if (rows <= kMatrixFragmentRows) run(integral_constant<ushort, 1>());

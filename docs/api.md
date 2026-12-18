@@ -378,8 +378,10 @@ of 8 rows, which keep bf16.
 Concurrent requests change the batch and the chunking, and chunk boundaries also
 come from the cached boundary a request resumes from, from a boundary another
 request waits to resume from, and from one whose state, or the KV past it,
-memory could not hold. With `--state-format bf16` the state is also rounded at
-each state a chunk captures (a replay point, junction or checkpoint). So under
+memory could not hold. A GDN state rounds by the states a chunk captures too (a
+replay point, junction or checkpoint): a scan in blocks starts its blocks again
+after each ([Kernels](internals.md#kernels)), and with `--state-format bf16` the
+state itself is rounded there. So under
 `--verify-rows all` a greedy or seeded request repeats its output when it runs
 alone with the same cached prefixes and memory to spare (below); alongside other
 requests, or with other prefixes cached, it can differ. A request's own repeat
@@ -692,16 +694,22 @@ Besides:
   is named by its object's `name` as a header would name it, by the same rule,
   and is held until it closes; one whose object names no function is its text;
 - a repeated parameter keeps its first value, which has streamed;
-- text after a call stays content, with or without its `</tool_call>`;
+- text after a call stays content, with or without its `</tool_call>`, but
+  after one the model opens in its reasoning (below);
 - a call the token limit or a stop sequence cuts ends as the table above says;
 - JSON that would decode to a lone surrogate or nest past 122 levels keeps its
   text, which writes back as valid JSON, so that the call's arguments read back
   within the 128 levels the server reads where a request carries them deepest,
   as a `tool_use` block's `input` in a Messages history, five levels into the
   body;
-- a call's opening also ends the reasoning where a call may follow, but for a
-  model that opens its reasoning itself, as Flint does, which closes it before
-  a call.
+- a call the model opens in its reasoning, before the `</think>`, is a call
+  where one may follow, and the text after it is reasoning again up to that
+  `</think>`, to the output's end where the model writes none: Chat sends it in
+  `reasoning_content`, Responses in a `reasoning` item and Messages in a
+  `thinking` block after the call's. An opening there that names no function
+  ends the reasoning, and its text and what follows are content. A model that
+  opens its reasoning itself, as Flint does, closes it before a call, so there
+  a call's opening is reasoning.
 
 `dev/tests/server/test_tool_call_reading.py` holds model outputs with the calls
 and content they read as, and `dev/tests/server/test_chat_formats.py` Flint's.
@@ -1090,7 +1098,7 @@ fields; additional fields may be added:
 | `metrics.decode_gap_ms` | Every interval a request saw between two of its token events after its first, since engine start, undivided by the tokens an event carries (`itl_ms` divides it): what a streaming client waits between chunks, whatever the engine ran meanwhile. `p50`, `p95` and `p99` within a factor of two, `max` exact, `total` and `samples` |
 | `metrics.decode_gap_causes` | The decode gaps since engine start longer than the bound the scheduler sizes contended prefill work by (`scheduler.decode_gap_target_ms`), each counted once under the first cause that held in it: `prefill_unit` (a prefill command or pass ran), `claim_wait` (the lane's memory claim waited for memory on its way back, or to retry what the host refused), `ssd_read` (the decode command that ended it read from the SSD: experts the store missed, or spilled K/V), `pool_release` (a pool gave a unit back), `replan` (a plan was made again) or `other`, a GPU share's pause among them, each with its `gaps` and their `ms`; and of the gaps a prefill unit caused, the time those units took (`prefill_ms`) |
 | `metrics.ttft_parts_ms` | Each request's time to its first token since engine start, split by what held it, each interval counted once by precedence, the parts of a request summing to its native TTFT: `own_prefill` (a prefill command in flight carried its prompt's rows), `claim_wait` (its memory claim waited for memory on its way back, or to retry what the host refused), `decode` (a decode command ran), `other_prefill` (another request's prefill command ran), `unit_wait` (the next prefill unit waited, with nothing running, for a decoder whose memory was on its way back, at most as long as the last unit took) and `rest` (the host, admission, idle, a GPU share's pause), each in the shape of `metrics.decode_gap_ms`. The native log has one line per request at its first token with the same six parts |
-| `scheduler.decode_gap_target_ms`, `prefill_unit_target_ms`, `long_prompt_share`, `decode_cycle_bound_ms`, `contended_prefill_ms` | The decode gap the scheduler sizes contended prefill work by (`--decode-gap`), the time it cuts contended prefill units to now (that gap, or longer where its commands' measured fixed part would take more than `--prefill-fixed-share` of it), the share of prefill time overdue long prompts may lead (`--long-prompt-share`), the most a decode cycle may take by its predicted cost while a prefill of its priority or a higher one waits (`--decode-cycle-bound`, the decode gap unless given; null where it is off), and the wall time of each prefill unit (a command, or one pass of it) that ran while a request of its priority or a higher one decoded, in the shape of `metrics.decode_gap_ms`, its `p50`, `p95` and `p99` within a millisecond and never above `max` |
+| `scheduler.decode_gap_target_ms`, `prefill_unit_target_ms`, `long_prompt_share`, `decode_cycle_bound_ms`, `contended_prefill_ms` | The decode gap the scheduler sizes contended prefill work by (`--decode-gap`), the time it cuts contended prefill units to now (that gap, or longer where its commands' measured fixed part would take more than `--prefill-fixed-share` of it; a long prompt's keep to that gap while no other prompt waits, unless it is promoted), the share of prefill time overdue long prompts may lead (`--long-prompt-share`), the most a decode cycle may take by its predicted cost while a prefill of its priority or a higher one waits (`--decode-cycle-bound`, the decode gap unless given; null where it is off), and the wall time of each prefill unit (a command, or one pass of it) that ran while a request of its priority or a higher one decoded, in the shape of `metrics.decode_gap_ms`, its `p50`, `p95` and `p99` within a millisecond and never above `max` |
 | `scheduler.prefill_units`, `pass_commands`, `abandoned_pass_commands` | Prefill units run since engine start, commands split into passes over the model's layers, and commands abandoned between passes for any reason |
 | `scheduler.bound_cuts`, `index_page_conflicts`, `replans` | Times the scheduler cut the leader's rows to fit a prefill unit, excluded a request because the command reached its limit for lanes with index pages, or retried a plan because of memory limits, a state capture boundary or a switch to `spill` |
 | `scheduler.prefill_unit_causes` | The prefill units since engine start by what sized them: `uncontended` (no request of the unit's priority or a higher one decoded), `cut` (the leader's rows its measured cost puts within the decode gap target, or within the time a command's fixed part takes `--prefill-fixed-share` of where longer), `floor` (the fewest rows a contended unit takes, where fewer fit), `rest` (the rest of the leader's prompt, whole or in two halves) and `group_pass` (a pass of a command in passes), each with the wall time of its units in the shape of `contended_prefill_ms` (`ms`), their `rows` and `lanes`, and the units an overdue request led (`overdue_leaders`), and the time overdue long prompts took of them from the long-prompt share of prefill time, leading requests that would lead them otherwise (`long_prompt_ms`, as the share counts it: the time its commands' rows took, image encoding left out) |

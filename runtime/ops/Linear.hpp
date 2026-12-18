@@ -25,12 +25,6 @@ namespace splash::ops {
 [[nodiscard]] inline std::string kernelInstance(std::string_view name, FloatOutput destination) {
   return std::string(name) + (destination == FloatOutput::Float32 ? "_f32" : "");
 }
-// The instance of prefill residual kernel `name` that reads a view of the
-// leading inputs of wider weight rows (Projection::leadingInputs):
-// "<name>_leading_inputs".
-[[nodiscard]] inline std::string leadingInputsInstance(std::string_view name) {
-  return std::string(name) + "_leading_inputs";
-}
 // The tile of a float projection (kernels/shared/gguf_float.metal): fp32
 // simdgroup MMA on the weights as stored, or the neural accelerator's bf16
 // matmul on each weight's three bf16 parts, which sum to it exactly. Both
@@ -39,9 +33,10 @@ namespace splash::ops {
 enum class FloatTile : uint8_t { Simdgroup, NeuralAccelerator };
 // out[r][outOffset + n] = sum_k input[r][k] W[n][k] for rows r < `rows` of a
 // float segment, into a destination of `outStride` columns (LinearGguf.cpp).
+// `rowsFirst` lays the grid with its row tiles on x (floatRowsFirst).
 void addGgufFloat(metal::CommandGraph &graph, metal::MetalBuffer input, const QuantizedSegment &weights,
                   metal::MetalBuffer output, uint32_t rows, uint32_t outStride, uint32_t outOffset,
-                  FloatOutput type, FloatTile tile);
+                  FloatOutput type, FloatTile tile, bool rowsFirst = false);
 // One of several float projections of an input, each into its own
 // destination on its own tile, as the QSA indexer projects its query and key.
 struct FloatProjection final {
@@ -55,7 +50,7 @@ struct FloatProjection final {
 // GGUF_FLOAT_PROJECTIONS (metal/abi/Gguf.h) consecutive ones of one value
 // type and tile, so that each one's outputs are those of its own dispatch.
 void addGgufFloat(metal::CommandGraph &graph, metal::MetalBuffer input, std::span<const FloatProjection> projections,
-                  uint32_t rows, FloatOutput type);
+                  uint32_t rows, FloatOutput type, bool rowsFirst = false);
 // The int8 prefill tile's input (gguf_prefill_int8_quantize): `rows` bf16
 // rows of `inputSize` as int8 activations (LinearInput::Int8), their scales
 // at row stride `scaleStride` (gguf_prefill_int8_scale_bytes).
@@ -92,12 +87,13 @@ enum class LinearEpilogue : uint8_t { None, Residual, GateUp, UpWithGate, HyperL
 // (LinearConfig::oneGateUpPass) runs 32 columns of both tensors per
 // threadgroup of one simdgroup. The staged tiles, GgufStaged and GgufPrefill,
 // dequantize the weights into threadgroup memory for matmul2d.
-// GgufStaged: the two-simdgroup staged tile of 8, 16, 32, 48 or 64 rows, each
-// simdgroup staging its own columns, with optional K splits; a plan of 65 to
-// 128 rows, a decode step's or, on Apple9, a prefill chunk's, in two row
-// groups of it, and Apple9's decode step's of up to 192 in three to five,
-// unsplit (stagedRowGroups). GgufPrefill: the 128-row shared-stage prefill
-// tile.
+// GgufStaged: the two-simdgroup staged tile of 8, 16, 32, 48 or 64 rows, on
+// Apple9 of whole 8 up to 56, each simdgroup staging its own columns, with
+// optional K splits; a plan of more rows in row groups of it, a decode step's
+// of up to 128 rows and on Apple9 any of up to 192 (stagedRowGroups).
+// GgufPrefill: the same threadgroups, unsplit, over
+// a plan of any rows in row groups of 48 and 32 walked beside its column tiles
+// (prefillWholeGroups).
 // GgufRegister: the exact register tile on bf16 8x8 matrix operations
 // (Apple9), over an activation table, all the plan's rows in one threadgroup,
 // up to kMaximumRegisterRows, optional K splits.
@@ -112,23 +108,33 @@ enum class LinearEpilogue : uint8_t { None, Residual, GateUp, UpWithGate, HyperL
 // (kernels/decode/linear_gguf_column.metal), split across threadgroups where
 // its grid leaves cores short (ColumnLaw), a gate/up pair of one format in one
 // pass.
-// GgufMatrix: a decode step's plan of up to its law's rows (matrixDecodeRows),
-// or a prompt chunk's of a decode tile's, on the column tile's grid whose
+// GgufMatrix: a plan of 32 rows or fewer, or of more that the prefill tile does
+// not take (KernelSelection.cpp prefillTakes), on the column tile's grid whose
 // simdgroups run matmul2d on 16-row fragments from registers
 // (kernels/decode/linear_gguf_matrix.metal), in row groups walked beside its
 // column tiles (matrixRowGroups), split across threadgroups as the column tile is.
 enum class LinearTile : uint8_t { GgufStaged, GgufPrefill, GgufRegister, GgufPrefillInt8, GgufColumn, GgufMatrix };
 // One staged tile's most rows, and the register and column tiles' (the decode
-// tiles): a plan of more runs a decode step's row groups of the matrix tile
-// (matrixRowGroups) up to its law's rows (matrixDecodeRows), or of the staged
-// tile (stagedRowGroups) up to kMaximumStagedRows, a step of eight lanes, and
-// on Apple9 to kMaximumStagedDecodeRows, and a prefill chunk's the staged
-// tile's two up to its device row's prefillDecodeTileRows (Apple9's
-// kMaximumStagedRows), past them the prefill tiles, the int8 one where its
-// paths take it (selectProjection); a gate/up pair of more runs as a gate plan
-// and an up plan (LinearEpilogue).
+// tiles): a plan of more that the matrix tile does not take runs the staged
+// tile's row groups, a decode step's up to kMaximumStagedRows and a prefill
+// chunk's up to its device row's prefillDecodeTileRows (both on Apple9
+// kMaximumFineStagedRows), and past them the prefill tile; a chunk whose paths
+// take it (selectProjection) the int8 one; a gate/up pair of more runs as a gate
+// plan and an up plan (LinearEpilogue).
 inline constexpr uint32_t kMaximumDecodeTileRows = GGUF_ROW_GROUP_ROWS;
 inline constexpr uint32_t kMaximumStagedRows = GGUF_STAGED_ROWS;
+// Whether the staged tile runs K in `splits` partitions: each of whole pairs
+// of its steps of GGUF_STAGED_STEP inputs, so that every one starts on an even
+// step, whose weights go to the first of the tile's two stages
+// (gguf_staged_tile_walk). In partitions that start on an odd step a 10-core
+// M4 computed four columns of 32 wrong under shader validation, on the 48-row
+// tile of MLX 4-bit weights in groups of 64 and 128 with the residual or the
+// gate epilogue: the first 8 weights of each in the second stage were written
+// over. No plain run did, but every GPU's compiler builds the kernel anew, and
+// no Apple9 GPU of more cores, which splits more, is at hand.
+[[nodiscard]] constexpr bool stagedTakesSplits(uint32_t k, uint32_t splits) noexcept {
+  return splits == 1 || k / GGUF_STAGED_STEP % (2 * splits) == 0;
+}
 // The register tile computes its rows in groups of an activation table's tile
 // (Table16, metal/abi/Gguf.h): a plan of r rows stores ⌈r / 8⌉ of them, at
 // most four (its kernels' lanes, kRegisterTableTiles), so it holds plans of
@@ -153,7 +159,6 @@ inline constexpr uint32_t kMaximumRegisterRows = kRegisterTableTiles * GGUF_TABL
 // 2-7% more, and Q4_K's gate 15%.
 inline constexpr uint32_t kMatrixFragmentRows = 16;
 inline constexpr uint32_t kMatrixGroupRows = 2 * kMatrixFragmentRows;
-inline constexpr uint32_t kMaximumMatrixRows = SPLASH_MAXIMUM_STEP_ROWS;
 struct MatrixRowGroups final {
   uint32_t groups;
   uint32_t rows;   // a group's: its fragments' rows
@@ -167,30 +172,22 @@ struct MatrixRowGroups final {
   return (rows + kMatrixFragmentRows - 1) / kMatrixFragmentRows * kMatrixFragmentRows;
 }
 // The row groups a block of a matrix plan's walk over K inputs holds, 0 all of
-// them: two from the law's inputs where the last group runs one fragment
-// (MatrixLaw::pairedTailFromInputs).
-[[nodiscard]] constexpr uint32_t matrixWalkGroups(const MatrixLaw &law, uint32_t rows, uint32_t k) noexcept {
-  return matrixStorageRows(rows) % kMatrixGroupRows && k >= law.pairedTailFromInputs ? 2 : 0;
+// them: all side by side while they are at most half the GPU's cores, whose
+// threadgroups then still hold several column tiles that read the same rows, but
+// two from the law's inputs where the last group runs one fragment
+// (MatrixLaw::pairedTailFromInputs). With more groups the rows stream from memory
+// again for every few column tiles: against blocks of four, all of them took up
+// to 4% less time at 144 to 384 rows on a 32-core M5 Max, as long at 512, but
+// 5-28% more at 1024 and 1.8-2.8x at 2048, and on a 12-core M6 as long at 256,
+// 1.4-1.9x at 512 and 3.8-4.2x past it.
+[[nodiscard]] constexpr uint32_t matrixWalkGroups(const MatrixLaw &law, uint32_t rows, uint32_t k, uint32_t cores) noexcept {
+  if (2 * matrixRowGroups(rows).groups > cores) return 4;
+  return matrixStorageRows(rows) % kMatrixGroupRows && rows > kMatrixGroupRows && k >= law.pairedTailFromInputs ? 2 : 0;
 }
-// The most rows of a decode step's plan on the matrix tile of a unit of k
-// inputs whose weights take `work` to decode: the law's (MatrixLaw::decodeRows)
-// from 2048 inputs, at most 192 from 512 and 128 of fewer. A row group starts
-// and ends its walk over K once for 32 rows and the prefill tile once for 128,
-// which weighs the more the fewer the inputs: over [8192 x K] in Q8_0 and MLX's
-// 4-bit on a 32-core M5 Max the tile took 11-28% more time than the prefill
-// tile at 192 rows of 256 and 320 inputs (a hyper-connection mix's up
-// projection); 5-21% less at 192 but mostly 12-22% more from 256 of 512 and
-// 1024; and 18-27% less at 192 and 4-14% less at 448 of 2048 and 4096. On a
-// 12-core M6 it took 13-33% more, 2-18% less and 9-20% less at 192. Formats of
-// dearer weights (DecodeWork::Split, Q5_K's and 16-bit values' among them) take
-// these bounds too, unmeasured past 128 rows at fewer than 5120 inputs.
-[[nodiscard]] constexpr uint32_t matrixDecodeRows(const MatrixLaw &law, DecodeWork work, uint32_t k) noexcept {
-  const uint32_t most = k < 512 ? kMaximumStagedRows : k < 2048 ? 192 : kMaximumMatrixRows;
-  return std::min(law.decodeRows[size_t(work)], most);
-}
-// The rows an oQh plan stores: its tile's fragments' whole rows, which it
-// reads and no more: 16-row fragments of the matrix tile's one row group
-// (gguf_matrix_trellis_*, up to a decode tile's rows), the prefill tile's
+// The rows an oQh plan stores, of which its tile reads whole fragments and no
+// more: 16-row ones of the matrix tile's one row group (gguf_matrix_trellis_*,
+// up to a decode tile's rows), the last of 8 rows where the strips stage their
+// weights and those hold the rest (TRELLIS_LAST_ROWS), the prefill tile's
 // halves of TRELLIS_PREFILL_ROWS (gguf_prefill_trellis_*).
 [[nodiscard]] constexpr uint32_t trellisStorageRows(uint32_t rows, bool prefill) noexcept {
   const uint32_t step = prefill ? TRELLIS_PREFILL_ROWS / 2 : kMatrixFragmentRows;
@@ -198,12 +195,18 @@ struct MatrixRowGroups final {
 }
 // The rows that name an oQh plan's kernel: its one row group's fragments on
 // the matrix tile (_m16 to _m64); none (0) past a decode tile's rows, on the
-// prefill tile.
-// They change at 17, 33, 49 and 65 rows, where a class of a decode step's rows
-// starts on every device (ExecutionPlans::decodeRowClasses): the register and
-// staged tiles' stored rows change there too.
-[[nodiscard]] constexpr uint32_t trellisKernelRows(uint32_t rows) noexcept {
-  return rows <= kMaximumDecodeTileRows ? matrixStorageRows(rows) : 0;
+// prefill tile. Where the strips stage their weights (trellisStaged) a plan of
+// at most GGUF_COLUMN_ROWS runs column sums (_m2), and any other may end in a
+// fragment of TRELLIS_LAST_ROWS (_m8 to _m64 by 8).
+// They change at the rows where a class of a decode step's rows starts on the
+// device (ExecutionPlans::decodeRowClasses): at 17, 33, 49 and 65 on every one,
+// where the register and staged tiles' stored rows change too, and where the
+// strips stage, on Apple9, also at 3, 9, 25, 41 and 57, where its column,
+// register and staged tiles' do.
+[[nodiscard]] constexpr uint32_t trellisKernelRows(uint32_t rows, bool staged) noexcept {
+  if (rows > kMaximumDecodeTileRows) return 0;
+  if (!staged) return matrixStorageRows(rows);
+  return rows <= GGUF_COLUMN_ROWS ? GGUF_COLUMN_ROWS : (rows + TRELLIS_LAST_ROWS - 1) / TRELLIS_LAST_ROWS * TRELLIS_LAST_ROWS;
 }
 // A one-pass gate/up pair's simdgroup holds both tensors' sums of every row:
 // up to 32 rows (kernels/shared/gguf_linear.metal); a plan of more runs the
@@ -213,46 +216,56 @@ inline constexpr uint32_t kMaximumPairRows = 32;
 // row up to 32 rows; a plan of more runs row groups of them (int8RowGroups,
 // kernels/shared/gguf_linear.metal).
 inline constexpr uint32_t kMaximumInt8Rows = 32;
-// The staged tile that holds `rows` rows of one row group: MPP computes
-// 16-row fragments, so the tile holds 8, 16, 32, 48 or 64 rows, the fewest
-// that hold the plan's (24 rows run the 32-row tile, 40 the 48-row tile; a
-// plan of at most 8 may run the 16-row tile, LinearConfig::sixteenRows).
-[[nodiscard]] constexpr uint32_t stagedGroupRows(uint32_t rows) noexcept {
-  return rows <= 8 ? 8 : rows <= 16 ? 16 : rows <= 32 ? 32 : rows <= 48 ? 48 : 64;
+// The staged tile that holds `rows` rows of one row group, the fewest whole
+// fragments of the device's matmul: on Apple10 and Apple11, which compute 16
+// rows at once, 8 rows or whole 16, so that 24 rows run the 32-row tile and 40
+// the 48-row tile; `fine`, on Apple9, which computes 8 as fast a row, whole 8
+// (ProjectionCalibration::fineStagedRows). A plan of at most 8 may run the
+// 16-row tile (LinearConfig::sixteenRows). Every other bound on a plan's rows
+// takes the first, the most rows either stores.
+[[nodiscard]] constexpr uint32_t stagedGroupRows(uint32_t rows, bool fine = false) noexcept {
+  return rows <= 8 ? 8 : fine ? (rows + 7) / 8 * 8 : (rows + 15) / 16 * 16;
 }
-// A staged plan of 65 to 128 rows runs two row groups of the tile of half
-// its rows in one dispatch (kernels/shared/gguf_linear.metal, gguf_decode):
-// 65-96 rows two of 48, 97-128 rows two of 64, the instances of the tile's own
-// heights. The groups' threadgroups end on their own. Groups of two heights
-// would compute 80 rows where these compute 96 and 112 where these compute
-// 128 (on a 12-core M6 the 27B's [16640 x 5120] af4g64 projection took 0.71
-// against 0.80 ms at 65-80 rows, 1.00 against 1.12 at 97-112), but their
-// pipelines added 3-6 s to every eight-lane start's decode warmups, uncached
-// (M6, Qwen3.6-35B-A3B Q2, two starts). A decode step of 129 to 192 rows on
-// Apple9 runs the groups of one height that compute the fewest rows, three of
-// 48, five of 32 or three of 64, unsplit, where the prefill tile computes a
-// second tile of 128.
-inline constexpr uint32_t kMaximumStagedDecodeRows = 3 * kMaximumDecodeTileRows;
-// The rows up to which those row groups also run a projection of few columns
-// (KernelSelection.cpp) or a hyper-connection mix's up projection in place of
-// its one dispatch with the mix (Linear::hyperMixPlan). Past them, on a
-// 10-core M4, the down projections of the mixes (320 x 10240 and 256 x 8192:
-// five and four column tiles) took 3-11% more time than on the prefill tile
-// at 192 rows, where they took 25-46% less at 144 and 160, and the up
-// projections with the mix after them 9-10% more and 5-16% less.
-inline constexpr uint32_t kNarrowStagedDecodeRows = 5 * 32;
+// The row groups a staged plan runs in one dispatch, all of one height, whose
+// threadgroups end on their own (kernels/shared/gguf_linear.metal,
+// gguf_decode). Up to 64 rows it is one tile, and 65 to 128 rows are two
+// groups of half the rows: 65-96 rows two of 48, 97-128 rows two of 64. Groups
+// of two heights would compute 80 rows where these compute 96 and 112 where
+// these compute 128 (on a 12-core M6 the 27B's [16640 x 5120] af4g64 projection
+// took 0.71 against 0.80 ms at 65-80 rows, 1.00 against 1.12 at 97-112), but
+// their pipelines added 3-6 s to every eight-lane start's decode warmups,
+// uncached (M6, Qwen3.6-35B-A3B Q2, two starts).
+//
+// `fine`, it is one tile up to 56 rows, and past them the groups of 24 to 56
+// rows that compute the fewest rows, the fewest of those: 57-64 rows two of 32,
+// 65-72 three of 24, 73-80 two of 40, 113-120 three of 40, 121-128 and 145-160
+// four of 32 and of 40. The tile of 64 rows is left to the other law: two of 32
+// rows took 1 to 13% less time than it on a 10-core M4, over four projections of
+// the 27B and the 35B in af4g64, Q4_K and Q8_0.
+inline constexpr uint32_t kFewestFineGroupRows = 24, kMostFineGroupRows = 56;
+inline constexpr uint32_t kMaximumFineStagedRows = GGUF_FINE_STAGED_ROWS;
 struct StagedRowGroups final {
   uint32_t rows = 0, groups = 0;
 };
-[[nodiscard]] constexpr StagedRowGroups stagedRowGroups(uint32_t rows) noexcept {
-  if (rows > kMaximumStagedRows)
-    return rows <= 3 * 48 ? StagedRowGroups{48, 3} : rows <= 5 * 32 ? StagedRowGroups{32, 5} : StagedRowGroups{64, 3};
-  return rows <= kMaximumDecodeTileRows ? StagedRowGroups{stagedGroupRows(rows), 1}
-                                        : StagedRowGroups{stagedGroupRows((rows + 1) / 2), 2};
+[[nodiscard]] constexpr StagedRowGroups stagedRowGroups(uint32_t rows, bool fine = false) noexcept {
+  if (!fine)
+    return rows <= kMaximumDecodeTileRows ? StagedRowGroups{stagedGroupRows(rows), 1}
+                                          : StagedRowGroups{stagedGroupRows((rows + 1) / 2), 2};
+  if (rows <= kMostFineGroupRows) return {stagedGroupRows(rows, true), 1};
+  StagedRowGroups fewest;
+  for (uint32_t groups = (rows + kMostFineGroupRows - 1) / kMostFineGroupRows;; ++groups) {
+    const uint32_t height = stagedGroupRows((rows + groups - 1) / groups, true);
+    if (height < kFewestFineGroupRows) return fewest;
+    if (!fewest.groups || height * groups < fewest.rows * fewest.groups) fewest = {height, groups};
+  }
 }
+// The most rows of a hyper-connection mix's up projection that runs on
+// Apple9's row groups with the mix in a dispatch after it; past them the
+// prefill tile computes both in one (Linear::hyperMixPlan).
+inline constexpr uint32_t kMostStagedMixRows = 160;
 // The rows of the staged tile, or of its row groups, that hold `rows`.
-[[nodiscard]] constexpr uint32_t stagedTileRows(uint32_t rows) noexcept {
-  const StagedRowGroups groups = stagedRowGroups(rows);
+[[nodiscard]] constexpr uint32_t stagedTileRows(uint32_t rows, bool fine = false) noexcept {
+  const StagedRowGroups groups = stagedRowGroups(rows, fine);
   return groups.rows * groups.groups;
 }
 // The rows a staged plan of `rows` rows stores: its tile's, or 16 for a plan
@@ -262,10 +275,11 @@ struct StagedRowGroups final {
 // M5 Pro Bonsai's [16640 x 5120] input took 0.42 ms at 80 rows as five groups
 // of 16 and 0.38 at 96 as three of 32 (at 48 rows, three of 16 0.26 and two of
 // 32 0.27).
-[[nodiscard]] constexpr uint32_t stagedStorageRows(uint32_t rows, bool sixteenRows, bool decodeInt8 = false) noexcept {
+[[nodiscard]] constexpr uint32_t stagedStorageRows(uint32_t rows, bool sixteenRows, bool decodeInt8 = false,
+                                                  bool fine = false) noexcept {
   if (decodeInt8 && rows > kMaximumDecodeTileRows)
     return (rows + kMaximumInt8Rows - 1) / kMaximumInt8Rows * kMaximumInt8Rows;
-  return sixteenRows || decodeInt8 ? std::max(16u, stagedTileRows(rows)) : stagedTileRows(rows);
+  return sixteenRows || decodeInt8 ? std::max(16u, stagedTileRows(rows)) : stagedTileRows(rows, fine);
 }
 // The row groups of an int8 plan of `storageRows` (stagedStorageRows): one
 // tile up to 32 rows, past them groups of 32, or of 16 where 32 do not divide
@@ -278,21 +292,29 @@ struct Int8RowGroups final {
   const uint32_t rows = storageRows <= kMaximumInt8Rows ? storageRows : storageRows % kMaximumInt8Rows ? 16 : kMaximumInt8Rows;
   return {rows, storageRows / rows};
 }
-// The rows a plan of `rows` rows on the prefill tiles stores: whole tiles of
-// GGUF_PREFILL_ROWS.
+// The rows a plan of `rows` rows on the prefill tiles stores: whole 32, which
+// hold the bf16 tile's row groups (gguf_prefill_groups) and the int8 tile's
+// row tiles.
+static_assert(GGUF_PREFILL_SHORT_ROWS == GGUF_PREFILL_INT8_ROWS && 2 * GGUF_PREFILL_GROUP_ROWS == 3 * GGUF_PREFILL_SHORT_ROWS,
+              "row groups of 48 and 32 rows end within whole 32");
 [[nodiscard]] constexpr uint32_t prefillStorageRows(uint32_t rows) noexcept {
-  return (rows + GGUF_PREFILL_ROWS - 1) / GGUF_PREFILL_ROWS * GGUF_PREFILL_ROWS;
+  return (rows + GGUF_PREFILL_SHORT_ROWS - 1) / GGUF_PREFILL_SHORT_ROWS * GGUF_PREFILL_SHORT_ROWS;
 }
+static_assert([] {
+                for (uint32_t rows = 1; rows <= kMaximumFineStagedRows; ++rows)
+                  if (stagedTileRows(rows, true) >
+                      (rows <= kMaximumStagedRows ? stagedTileRows(rows) : prefillStorageRows(rows)))
+                    return false;
+                return true;
+              }(),
+              "a bound on a staged plan's rows in whole 16, or past them on the prefill tiles, holds its whole 8");
 // The rows of each pass of a vocabulary head of `rows` rows whose one plan
-// runs `whole` (Linear::addHead): all of them on the matrix tile, whose row
-// groups share one pass over the weights at any rows (matrixRowGroups). Off
-// it one plan up to a decode tile's rows; past them, up to the staged tile's,
-// passes of a decode tile's rows, each reading the weights again, which run a
-// head of those rows no slower than the staged tile's row groups; past those
-// one plan, as a projection's (the prefill tile reads them once a tile of
-// GGUF_PREFILL_ROWS rows).
+// runs `whole` (Linear::addHead): all of them, but on the staged tile past a
+// decode tile's rows and up to its two row groups', where passes of a decode
+// tile's rows, each reading the weights again, run a head no slower than the
+// groups.
 [[nodiscard]] constexpr uint32_t headPassRows(uint32_t rows, LinearTile whole) noexcept {
-  return whole != LinearTile::GgufMatrix && rows > kMaximumDecodeTileRows && rows <= kMaximumStagedRows
+  return whole == LinearTile::GgufStaged && rows > kMaximumDecodeTileRows && rows <= kMaximumStagedRows
              ? kMaximumDecodeTileRows : rows;
 }
 
@@ -317,15 +339,19 @@ struct LinearConfig final {
   // own step (kernels/common/gguf_staged_tile.h) instead of every tile at the
   // partition's first; no other tile spreads.
   bool spread = false;
-  // GgufStaged gate/up on a decode tile: gate and up in one dispatch whose
-  // simdgroups each stage both tensors' 32 columns
-  // (gguf_decode_<format>_m<rows>_gate_up, gate and up in one format), instead
-  // of a gate pass and an up pass; a GgufColumn gate/up always.
+  // GgufStaged gate/up of PQ2_0 tensors on a decode tile: gate and up in one
+  // dispatch whose simdgroups each stage both tensors' 32 columns
+  // (gguf_decode_pq20_m<rows>_gate_up), instead of a gate pass and an up pass;
+  // a GgufColumn gate/up always, in any format that both share.
   bool oneGateUpPass = false;
   // GgufStaged plan of at most 8 rows: the 16-row tile (LinearPlan::
   // storageRows), whose padding rows it computes and discards, instead of the
   // 8-row tile.
   bool sixteenRows = false;
+  // GgufStaged in bf16 activations, a gate/up pair in two passes: the tiles and
+  // row groups of whole 8 rows (stagedRowGroups), the device's
+  // (ProjectionCalibration::fineStagedRows).
+  bool fineRows = false;
   // GgufStaged plan on a decode tile of rotated PQ2_0 segments in int8
   // activations: the rotated input as int8 rows, one scale per row and
   // rotation block (gguf_rotate_int8), into the int8 tiles
@@ -420,6 +446,10 @@ public:
   [[nodiscard]] LinearConfig configuration() const noexcept { return config_; }
   [[nodiscard]] FloatOutput destination() const noexcept { return destination_; }
   [[nodiscard]] uint32_t storageRows() const noexcept;
+  // The row groups a GgufStaged plan's stored rows are, one for every other
+  // tile (stagedRowGroups, int8RowGroups): its kernels are named by the rows
+  // of one.
+  [[nodiscard]] uint32_t rowGroups() const noexcept;
   // The layout the producer of this plan's input writes. A rotated
   // projection prepares its table from the rotated rows itself
   // (LinearGguf.cpp), so its producer writes plain rows.
@@ -551,6 +581,9 @@ public:
   // of rows in `formatId` (QuantizedSegment::rows) on this device
   // (selectFloatTile).
   [[nodiscard]] FloatTile ggufFloatTile(uint32_t rows, uint32_t outputSize, uint32_t formatId) const noexcept;
+  // Whether the grid of one of `rows` rows of `inputSize` inputs lies with its
+  // row tiles on x on this device (floatRowsFirst).
+  [[nodiscard]] bool ggufFloatRowsFirst(uint32_t rows, uint32_t inputSize) const noexcept;
   // The plan of `config` for `workload`, whether or not the device's policy
   // picks it.
   [[nodiscard]] static LinearPlan plan(LinearWorkload workload, LinearConfig config,
@@ -573,8 +606,8 @@ public:
   // The plan of a hyper-connection mix's up projection of `rows` rows with the
   // stream average as its epilogue (HyperMix), where a tile takes it: the
   // policy's of the plain projection, but the prefill tile's where that runs
-  // the staged tile past kNarrowStagedDecodeRows (Apple9's decode step's),
-  // whose rows are the same bits and whose mix takes a dispatch of its own.
+  // the staged tile past kMostStagedMixRows (Apple9's), whose mix takes a
+  // dispatch of its own.
   [[nodiscard]] std::optional<LinearPlan> hyperMixPlan(const Projection &up, uint32_t rows) const;
   // Returns what the scratch table describes after the dispatch. For an
   // updated projection, lora_tile adds B(Ax) to the base plan's FP32 sums
@@ -642,7 +675,7 @@ private:
                      const Projection &projection, const LinearPlan &plan,
                      const Projection *gate) const;
   void addGgufPrefill(metal::CommandGraph &graph, const LinearBuffers &buffers,
-                      const Projection &projection, const LinearPlan &plan) const;
+                      const Projection &projection, const LinearPlan &plan, const Projection *gate) const;
   void addGgufPrefillInt8(metal::CommandGraph &graph, const LinearBuffers &buffers,
                           const Projection &projection, const LinearPlan &plan) const;
   void addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &buffers,

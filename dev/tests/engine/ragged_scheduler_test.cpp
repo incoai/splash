@@ -45,12 +45,19 @@ constexpr double kCycleBound = 300.0;
 constexpr double kDecodeShare = SchedulerConfig{}.decodeShare;
 // The time later arrivals' turns, a prefill command of a request's priority
 // and the decode cycles before it, take from it before it is overdue
-// (Scheduler::overdueAfter): a full batch's other lanes' units of G and the
-// decode they owe, of a runtime of `lanes` lanes, seven at most
-// (Scheduler::kOvertakeLanes).
-constexpr double overdueAfter(uint32_t lanes = model::ExecutionLimits::defaultLanes, double decodeShare = 0.0) {
-  return (std::min(lanes, Scheduler::kOvertakeLanes) - 1) * kGap * (1.0 + decodeShare);
+// (Scheduler::overdueAfter): for each other lane of a full batch, of a runtime
+// of `lanes` lanes, seven at most (Scheduler::kOvertakeLanes), a unit of `gap`
+// and the decode it owes, or where longer, up to two minutes, what the `rest`
+// of its own prompt takes to prefill.
+constexpr double overdueAfter(uint32_t lanes = model::ExecutionLimits::defaultLanes, double decodeShare = 0.0,
+                              double gap = kGap, double rest = 0.0) {
+  const uint32_t others = std::min(lanes, Scheduler::kOvertakeLanes) - 1;
+  return std::max(others * gap * (1.0 + decodeShare),
+                  std::min(others * rest, Scheduler::kMostOvertakenMilliseconds));
 }
+// A G no prompt of these tests takes as long as to prefill, where a test
+// counts the turns before one is overdue: its unit, then, is what they count.
+constexpr double kLongGap = 60'000.0;
 // A contended unit's least rows, its rows before any command was measured,
 // and the rest within this many of its time that runs whole (Scheduler.cpp).
 constexpr uint32_t kMinimumPrefillRows = 64, kUnmeasuredRows = 512;
@@ -58,8 +65,9 @@ constexpr double kWholeRest = 1.1;
 
 uint32_t wholeTiles(uint32_t rows) { return (rows + kTileRows - 1) / kTileRows * kTileRows; }
 
-// A contended unit's time on the profile: G, or where longer the time a
-// command's fixed part, its turnaround and a chunk's, takes `fixedShare` of.
+// A contended unit's time on the profile, but for a long prompt's while no
+// other waits: G, or where longer the time a command's fixed part, its
+// turnaround and a chunk's, takes `fixedShare` of.
 double unitTime(const test::TimingProfile &profile, double fixedShare = SchedulerConfig{}.prefillFixedShare) {
   return std::max(kGap, (profile.turnaroundMilliseconds + profile.chunkMilliseconds) / fixedShare);
 }
@@ -229,8 +237,10 @@ public:
 // A dense 27B target of one chunk a command.
 class DenseSim final : public Sim {
 public:
-  explicit DenseSim(double decodeShare = 0.0, uint32_t lanes = model::ExecutionLimits::defaultLanes)
-      : Sim(test::kDense27B, limits(kChunk, 1, 1, std::numeric_limits<uint64_t>::max(), lanes), decodeShare) {}
+  explicit DenseSim(double decodeShare = 0.0, uint32_t lanes = model::ExecutionLimits::defaultLanes,
+                    double gap = kGap)
+      : Sim(test::kDense27B, limits(kChunk, 1, 1, std::numeric_limits<uint64_t>::max(), lanes), decodeShare, {},
+            gap) {}
 };
 
 uint32_t rowsOf(const BatchPlan &plan) {
@@ -941,21 +951,27 @@ void testAPrefillCostCountsAStallAtTwiceItsPrice() {
 
 // Dense and resident-expert commands never run in passes. Contended, a unit
 // holds kUnmeasuredRows before any command ran, then the most whole tiles
-// its commands' cost line puts within its time, G, or on the 27B, whose 132
+// its commands' cost line puts within its time: G, or on the 27B, whose 132
 // ms a command would take more than the fixed share of G, the time that
-// takes the share of: eight times it at the default eighth, four times at a
-// quarter (--prefill-fixed-share). Past the first three units every unit but
-// the prompt's last takes half of that time to a tenth past it, and of the
-// time /status gives units are cut to, G before any command ran.
+// takes the share of, eight times it at the default eighth, four times at a
+// quarter (--prefill-fixed-share), which a long prompt's takes only while
+// another prompt waits, here one of a lower priority, and not for one suspended
+// for memory. Past the first three units every unit but the prompt's last takes
+// half of its time to a tenth past it, and the longer ones of the time /status
+// gives units are cut to, G before any command ran.
 void testContendedCutsApproachG() {
   const double eighth = SchedulerConfig{}.prefillFixedShare;
-  for (const auto &[profile, share] : {std::pair{&test::kDense27B, eighth}, std::pair{&test::kDense27B, 0.25},
-                                       std::pair{&test::kStoreLessSpillFlashNext, eighth}}) {
+  for (const auto &[profile, share, waits] :
+       {std::tuple{&test::kDense27B, eighth, true}, std::tuple{&test::kDense27B, 0.25, true},
+        std::tuple{&test::kDense27B, eighth, false}, std::tuple{&test::kStoreLessSpillFlashNext, eighth, true}}) {
     Sim sim(*profile, limits(kChunk, profile->layers), 0.5, {}, kGap, share);
-    const std::string of = std::string(profile->name) + " at a fixed share of " + std::to_string(share) + ": ";
-    const double time = unitTime(*profile, share);
+    const std::string of = std::string(profile->name) + " at a fixed share of " + std::to_string(share) +
+                           (waits ? " beside a waiting prompt: " : " with no other prompt waiting: ");
     sim.decoder(1);
     sim.lane(2, 0, 40'000);
+    sim.lane(3, 0, 60'000, RequestPriority::Background);
+    if (!waits)
+      sim.scheduler.suspendForResources(3);
     require(sim.scheduler.snapshot().unitTargetMilliseconds == kGap,
             of + "before any command, units were cut to " +
                 std::to_string(sim.scheduler.snapshot().unitTargetMilliseconds) + " ms");
@@ -974,21 +990,76 @@ void testContendedCutsApproachG() {
         return wall >= 0.5 * milliseconds && wall <= kWholeRest * milliseconds;
       };
       ++units;
-      require(units <= 3 || rows == left || (within(time) && within(target)),
+      // A long prompt's units of G alike hide the fixed part from the line its
+      // last chunk is cut by.
+      const double time = waits ? unitTime(*profile, share) : left > kChunk ? kGap : target;
+      require(units <= 3 || rows == left || (within(time) && (!waits || within(target))),
               of + "unit " + std::to_string(units) + " of " + std::to_string(rows) + " rows took " +
                   std::to_string(wall) + " ms, cut to " + std::to_string(target));
     }
   }
 }
 
+// A prompt of a chunk or less takes the longer units with none waiting behind
+// it too, as each spares its own first token another command's fixed part: the
+// third prompt of 1,900 rows beside a decoder, once two timed the 27B's
+// commands, runs in units of more than half as long again as G at the mean,
+// where a long prompt's keep to G.
+void testAShortPromptAloneTakesTheLongerUnits() {
+  DenseSim sim(0.5);
+  sim.decoder(1);
+  for (const uint64_t id : {2u, 3u, 4u}) {
+    sim.lane(id, 0, 1'900);
+    uint32_t units = 0;
+    double took = 0.0;
+    while (sim.scheduler.phase(id) == Phase::Prefill) {
+      const BatchPlan plan = sim.plan();
+      const double wall = sim.run(plan);
+      if (plan.kind == WorkKind::Prefill) {
+        ++units;
+        took += wall;
+      }
+    }
+    require(id < 4 || took > 1.5 * kGap * units,
+            "a lone prompt of 1900 rows took " + std::to_string(units) + " units of " + std::to_string(took / units) +
+                " ms at the mean");
+  }
+}
+
+// A promoted long prompt takes the longer units with none waiting too, as its
+// promotion buys one command: a Normal prompt of 8K beside a Foreground decoder
+// alone, which holds it back but for its promotions, runs each unit that
+// leaves it a chunk or more in more than half as long again as G.
+void testAPromotedLongPromptTakesTheLongerUnits() {
+  constexpr uint32_t kRows = 4 * kChunk;
+  DenseSim sim(0.5);
+  measureTurns(sim);
+  sim.decoder(1, RequestPriority::Foreground);
+  sim.lane(2, 0, kRows);
+  uint32_t units = 0;
+  while (sim.scheduler.phase(2) == Phase::Prefill) {
+    sim.scheduler.promoteStarved(sim.now, nullptr);
+    const uint32_t left = kRows - sim.scheduler.promptProcessed(2);
+    const BatchPlan plan = sim.plan();
+    const double wall = sim.run(plan);
+    if (plan.kind != WorkKind::Prefill)
+      continue;
+    ++units;
+    require(left <= kChunk || wall > 1.5 * kGap, "unit " + std::to_string(units) + " of the promoted prompt, with " +
+                                                     std::to_string(left) + " rows left, took " +
+                                                     std::to_string(wall) + " ms");
+  }
+}
+
 // A cut sizes a deep lane by the pairs its layers reach: on Flint, whose rows
-// cost only their pairs, a lane at 64K runs its first contended unit within a
-// tenth past its unit's time, eight times its 197 ms a command, after units
-// measured near the start, and in fewer rows than the whole chunk a cut blind
-// to its depth would take.
+// cost only their pairs, a lane at 64K runs its first contended unit, beside a
+// waiting prompt, within a tenth past its unit's time, eight times its 197 ms a
+// command, after units measured near the start, and in fewer rows than the
+// whole chunk a cut blind to its depth would take.
 void testACutFollowsItsLanesDepth() {
   Sim sim(test::kFlint, limits(kChunk, test::kFlint.layers));
   sim.decoder(1);
+  sim.lane(4, 0, 60'000, RequestPriority::Background);
   sim.lane(2, 0, 40'000);
   while (sim.scheduler.promptProcessed(2) < 8192)
     sim.step();
@@ -1773,19 +1844,21 @@ void testALongLaneSparesACommandWithTheRowsPastItsWholeCommands() {
 }
 
 // A cached turn should not carry several chunks for a prompt that will
-// still be waiting. The older prompt still leads once it is overdue.
+// still be waiting. The older prompt still leads once it is overdue: after two
+// minutes of such turns, the most a prompt waits out, as a line of 24-row
+// commands alone, some 3 s each, would price its own prefill at half an hour.
 void testATurnDoesNotWaitForAPartialGroup() {
   Sim sim(test::kM6FlashNextQ2, limits(8192, 48));
   sim.lane(1, 0, 8192 + 7000);
   double took = 0.0;
-  for (uint64_t id = 10; took < overdueAfter(model::ExecutionLimits::defaultLanes, kDecodeShare); ++id) {
+  for (uint64_t id = 10; took < Scheduler::kMostOvertakenMilliseconds; ++id) {
     sim.lane(id, 32768, 24);
     require(sim.plan().items == std::vector<BatchItem>{{id, 24, 32768}}, "a turn took on a partial group");
     while (sim.scheduler.phase(id) == Phase::Prefill)
       took += sim.step();
     sim.scheduler.cancel(id);
   }
-  sim.lane(20, 0, 24);
+  sim.lane(1000, 0, 24);
   require(sim.plan().items.front() == BatchItem{1, 8192, 0}, "the older group did not lead once overdue");
 }
 
@@ -1876,10 +1949,12 @@ void testFewestRemainingRowsLead() {
 // Of two near-equal long Spill prompts, the older, started alone, prefills to
 // its end, its last command's passes included, before the younger is
 // admitted: the younger is never overtaken. The shorter starts when both
-// wait, the younger here; the older then waits until the younger's commands
-// took overdueAfter(), starts overdue, and from then on leads the long-prompt
-// share of their prefill time, less a command, until the younger's prompt
-// ends.
+// wait, the younger here. The older waits out a younger prompt of 71K, whose
+// prefill took less from it than three times its own, and starts as that ends,
+// so that one long prompt runs to its first token and not a share of each; a
+// younger one of 131K, until its commands took overdueAfter(), two minutes
+// here: it starts overdue, and from then on leads the long-prompt share of
+// their prefill time, less a command, until the younger's prompt ends.
 void testNearEqualLongPromptsAgeByTime() {
   Sim alone(test::kM6FlashNextQ2, limits(8192, 48));
   alone.lane(1, 0, 71'254);
@@ -1897,17 +1972,31 @@ void testNearEqualLongPromptsAgeByTime() {
   }
   require(alone.scheduler.prefillAdmissionOrder(younger, alone.in()) == std::vector<uint64_t>{2},
           "the younger prompt did not start once the older's prompt ended");
-  Sim sim(test::kM6FlashNextQ2, limits(8192, 48));
-  sim.scheduler.submit(request(1, 71'254));
-  sim.scheduler.submit(request(2, 71'220));
+  // Both wait, and the younger, the shorter, starts.
   const std::array both{PrefillAdmission{1, 0}, PrefillAdmission{2, 0}};
-  require(sim.scheduler.prefillAdmissionOrder(both, sim.in()) == std::vector<uint64_t>{2},
-          "admission did not start the shorter of two near-equal prompts");
-  sim.scheduler.resourcesReady(2, 0);
-  sim.shapes.push_back({.requestId = 2, .spill = true});
   const std::array older{PrefillAdmission{1, 0}};
+  const auto start = [&](Sim &sim, uint32_t prompt) {
+    sim.scheduler.submit(request(1, prompt + 34));
+    sim.scheduler.submit(request(2, prompt));
+    require(sim.scheduler.prefillAdmissionOrder(both, sim.in()) == std::vector<uint64_t>{2},
+            "admission did not start the shorter of two near-equal prompts");
+    sim.scheduler.resourcesReady(2, 0);
+    sim.shapes.push_back({.requestId = 2, .spill = true});
+  };
+  Sim whole(test::kM6FlashNextQ2, limits(8192, 48));
+  start(whole, 71'220);
+  while (whole.scheduler.phase(2) == Phase::Prefill) {
+    require(whole.scheduler.prefillAdmissionOrder(older, whole.in()).empty(),
+            "the older prompt was admitted at " + std::to_string(whole.scheduler.promptProcessed(2)) +
+                " of the younger's rows, " + std::to_string(whole.now) + " ms in");
+    whole.step();
+  }
+  require(whole.scheduler.prefillAdmissionOrder(older, whole.in()) == std::vector<uint64_t>{1},
+          "the older prompt did not start once the younger's prompt ended");
+  Sim sim(test::kM6FlashNextQ2, limits(8192, 48));
+  start(sim, 131'220);
   // The younger's commands' time, a command's once its last pass ran.
-  constexpr double kOverdue = overdueAfter(model::ExecutionLimits::defaultLanes, kDecodeShare);
+  constexpr double kOverdue = Scheduler::kMostOvertakenMilliseconds;
   double took = 0.0, command = 0.0;
   while (sim.scheduler.prefillAdmissionOrder(older, sim.in()).empty()) {
     require(took < kOverdue, "the older prompt was not admitted once overdue");
@@ -2018,10 +2107,10 @@ void testARestoringStartHoldsBackWhatItWouldLead() {
 }
 
 // A long lane under a stream of short arrivals of its priority waits behind
-// them until their commands took overdueAfter() from it, then leads the
-// long-prompt share of the prefill time: its prompt ends within its own time
-// over that share, the wait, and an arrival's command for each of its own
-// and one more.
+// them until their commands took overdueAfter() from it, at four lanes three
+// times its own prefill, then leads the long-prompt share of the prefill time:
+// its prompt ends within its own time over that share, the wait, and an
+// arrival's command for each of its own and one more.
 void testAgingBoundsALongLaneUnderArrivals() {
   DenseSim sim;
   sim.lane(1, 0, 6 * kChunk);
@@ -2044,36 +2133,131 @@ void testAgingBoundsALongLaneUnderArrivals() {
     longest = std::max(longest, sim.step());
   }
   require(sim.scheduler.phase(1) != Phase::Prefill &&
-              sim.now <= cost / SchedulerConfig{}.longPromptShare + overdueAfter() + 7 * longest,
+              sim.now <= cost / SchedulerConfig{}.longPromptShare +
+                             overdueAfter(model::ExecutionLimits::defaultLanes, 0.0, kGap, cost) + 7 * longest,
           "the long lane's prompt ended after " + std::to_string(sim.now) + " ms, past its " + std::to_string(cost) +
               " ms over the long-prompt share");
+}
+
+// A prompt waits for later arrivals by its own length: beside 300-row prompts,
+// each its own command, one at a time, the next as the last one ends, it leads
+// once they took from it, at four lanes, three times what it takes to prefill
+// itself, and seven times at eight, which 64 count as: one of 1,900 rows after
+// 17 and 41 s, where units of G alone led it after 1.5 and 3.5 s, two and four
+// of their commands, and one of three chunks after a minute at four; that one
+// at 64, and one of eight chunks at either, after two minutes, the most a
+// prompt waits out. 1,900 rows past a history of 56K take half as long again
+// as at a prompt's start, and wait as much longer.
+void testAPromptWaitsByItsOwnLength() {
+  for (const uint32_t lanes : {model::ExecutionLimits::defaultLanes, model::ExecutionLimits::maximumBatchWidth})
+    for (const auto &[position, rows] :
+         {std::pair{0u, 1900u}, {28 * kChunk, 1900u}, {0u, 3 * kChunk}, {0u, 8 * kChunk}}) {
+      DenseSim sim(0.0, lanes);
+      measureTurns(sim);
+      double own = 0.0;
+      for (uint32_t at = 0; at < rows; at += kChunk) {
+        const std::array part{BatchItem{1, std::min(kChunk, rows - at), position + at}};
+        own += sim.work.times(sim.lanes(part), 0, 1).wallMilliseconds;
+      }
+      sim.lane(1, position, rows);
+      double took = 0.0;
+      for (uint64_t id = 10; took < 300'000.0; ++id) {
+        sim.lane(id, 0, 300);
+        const BatchPlan plan = sim.plan();
+        if (plan.items.front().requestId == 1)
+          break;
+        took += sim.run(plan);
+        sim.scheduler.cancel(id);
+        sim.scheduler.remove(id);
+      }
+      const double overdue = overdueAfter(lanes, 0.0, kGap, own);
+      require(took >= 0.9 * overdue && took <= 1.1 * overdue,
+              "at " + std::to_string(lanes) + " lanes a prompt of " + std::to_string(rows) + " rows at " +
+                  std::to_string(position) + " led after " + std::to_string(took) +
+                  " ms of later arrivals' commands, not some " + std::to_string(overdue));
+    }
+}
+
+// A prompt's wait is priced by commands of its own kind. On a target whose
+// experts are resident, a lane whose history has Index pages runs in groups
+// that read it, and the others run whole: at two lanes, behind 300-row
+// arrivals, a prompt of 10,000 rows waits out its own five commands' time,
+// whatever the groups that ran last took, and one of 20,000 past 44K of history
+// its three groups' time, each with one fixed part.
+void testAPromptWaitsByItsOwnCommandsCost() {
+  constexpr uint32_t kHistory = 22 * kChunk, kGroupRows = 8192;
+  const model::CommandLimits two = limits(kGroupRows, 48, 1, std::numeric_limits<uint64_t>::max(), 2);
+  const auto lane = [](Sim &sim, uint64_t id, uint32_t position, uint32_t rows) {
+    sim.lane(id, position, rows);
+    if (position)
+      sim.shape(id, position / kPageTokens);
+  };
+  // Whole commands first, then as many groups: a line that took both would
+  // weigh the groups more.
+  const auto measure = [&](Sim &sim) {
+    uint64_t id = 1000;
+    for (const uint32_t position : {0u, kHistory})
+      for (uint32_t round = 0; round < 4; ++round)
+        for (const uint32_t rows : {300u, position ? kGroupRows : kChunk, 1000u}) {
+          lane(sim, ++id, position, rows);
+          while (sim.scheduler.phase(id) == Phase::Prefill)
+            sim.step();
+          sim.scheduler.cancel(id);
+          sim.scheduler.remove(id);
+        }
+  };
+  for (const auto &[position, rows] : {std::pair{0u, 10'000u}, {kHistory, 20'000u}}) {
+    Sim alone(test::kStoreLessSpillFlashNext, two, 0.0);
+    measure(alone);
+    lane(alone, 1, position, rows);
+    const double start = alone.now;
+    while (alone.scheduler.phase(1) == Phase::Prefill)
+      alone.step();
+    const double own = alone.now - start;
+    Sim sim(test::kStoreLessSpillFlashNext, two, 0.0);
+    measure(sim);
+    lane(sim, 1, position, rows);
+    double took = 0.0;
+    for (uint64_t id = 10; took < 300'000.0; ++id) {
+      sim.lane(id, 0, 300);
+      const BatchPlan plan = sim.plan();
+      if (plan.items.front().requestId == 1)
+        break;
+      took += sim.run(plan);
+      sim.scheduler.cancel(id);
+      sim.scheduler.remove(id);
+    }
+    require(took >= 0.9 * own && took <= 1.1 * own,
+            "a prompt of " + std::to_string(rows) + " rows at " + std::to_string(position) + " led after " +
+                std::to_string(took) + " ms of later arrivals' commands, its own taking " + std::to_string(own));
+  }
 }
 
 // A prompt waiting for a lane is overtaken as a lane is: once commands that
 // end later arrivals' short prompts, a few hundred rows each, took a full
 // batch's other lanes' units of G from it, seven at most
-// (Scheduler::kOvertakeLanes), the 30K prompt, whose rows past its whole
-// chunks do not fit beside them, is overdue and starts, ahead of the next
-// short arrival, and leads the next command; served, it is no longer, and the
-// short arrival leads. At two, four and eight lanes, at 32 and 64 lanes,
-// which wait out seven units as eight do, and with commands whose completion
-// added work, as a Neural Engine FFN run again does, whose time prices no
-// later command and still ages the prompt; one whose time is not finite or is
-// below none ages it not at all, and the timed commands that follow make it
-// overdue as before.
+// (Scheduler::kOvertakeLanes), here of a G its own prefill stays within, the
+// 14K prompt, whose rows past its whole chunks do not fit beside them, is
+// overdue and starts, ahead of the next short arrival, and leads the next
+// command; served, it is no longer, and the short arrival leads. At two, four
+// and eight lanes, at 32 and 64 lanes, which wait out seven units as eight do,
+// and with commands whose completion added work, as a Neural Engine FFN run
+// again does, whose time prices no later command and still ages the prompt; one
+// whose time is not finite or is below none ages it not at all, and the timed
+// commands that follow make it overdue as before.
 void testAWaitingPromptIsOverdueAfterAFullBatchsUnits() {
   for (const auto &[lanes, representative] :
        {std::pair{2U, true}, std::pair{model::ExecutionLimits::defaultLanes, true}, std::pair{8U, true},
         std::pair{32U, true}, std::pair{model::ExecutionLimits::maximumBatchWidth, true},
         std::pair{model::ExecutionLimits::defaultLanes, false}}) {
-    DenseSim sim(0.0, lanes);
+    DenseSim sim(0.0, lanes, kLongGap);
     sim.sampled = [representative](model::CommandSample &sample, const BatchPlan &) {
       sample.representative = representative;
     };
-    sim.scheduler.submit(request(1, 14 * kChunk + 1900));
+    sim.scheduler.submit(request(1, 6 * kChunk + 1900));
     const std::array waiting{PrefillAdmission{1, 0}};
     double took = 0.0;
-    for (uint64_t id = 10; took < overdueAfter(lanes); ++id) {
+    for (uint64_t id = 10; took < overdueAfter(lanes, 0.0, kLongGap); ++id) {
       sim.lane(id, 0, 300);
       require(sim.scheduler.prefillAdmissionOrder(waiting, sim.in()).empty(),
               "the waiting prompt started after " + std::to_string(took) + " ms of later arrivals' commands");
@@ -2093,14 +2277,15 @@ void testAWaitingPromptIsOverdueAfterAFullBatchsUnits() {
     sim.run(first);
     require(sim.plan().items[0].requestId == 20, "served, the prompt stayed overdue");
   }
-  for (const double wall : {-overdueAfter(), std::numeric_limits<double>::quiet_NaN()}) {
-    DenseSim sim;
-    sim.scheduler.submit(request(1, 14 * kChunk + 1900));
+  constexpr double kOverdue = overdueAfter(model::ExecutionLimits::defaultLanes, 0.0, kLongGap);
+  for (const double wall : {-kOverdue, std::numeric_limits<double>::quiet_NaN()}) {
+    DenseSim sim(0.0, model::ExecutionLimits::defaultLanes, kLongGap);
+    sim.scheduler.submit(request(1, 6 * kChunk + 1900));
     uint64_t id = 10;
     // Runs later arrivals' commands until they took overdueAfter(), and
     // whether the waiting prompt then starts ahead of the next short arrival.
     const auto overdue = [&] {
-      for (double took = 0.0; took < overdueAfter(); ++id) {
+      for (double took = 0.0; took < kOverdue; ++id) {
         sim.lane(id, 0, 300);
         took += sim.step();
         sim.scheduler.cancel(id);
@@ -2128,10 +2313,11 @@ void testAWaitingPromptIsOverdueAfterAFullBatchsUnits() {
 // time. It is overdue and leads once the commands that pass it over then took
 // the rest: two at eight lanes, past the one after which its wait, nothing paid
 // back, would have been overdue, where a join that started its count again left
-// it behind seven.
+// it behind as many as before. G is one its own prefill stays within.
 void testAJoinPaysBackItsRowsShareOfTheWait() {
   constexpr uint32_t kLanes = 8;
-  DenseSim sim(0.0, kLanes);
+  constexpr double kOverdue = overdueAfter(kLanes, 0.0, kLongGap);
+  DenseSim sim(0.0, kLanes, kLongGap);
   sim.scheduler.submit(request(1, 4 * kChunk + 128));
   uint64_t id = 10;
   // The next later arrival's 360 rows and the plan that serves them, and its
@@ -2149,7 +2335,7 @@ void testAJoinPaysBackItsRowsShareOfTheWait() {
   };
   double waited = run(arrival());
   const double turn = waited;
-  while (waited + turn < overdueAfter(kLanes))
+  while (waited + turn < kOverdue)
     waited += run(arrival());
   sim.scheduler.resourcesReady(1, 0);
   const BatchPlan joined = arrival();
@@ -2157,18 +2343,18 @@ void testAJoinPaysBackItsRowsShareOfTheWait() {
           "the prompt did not join a later arrival's command with the 128 rows past its whole chunks");
   // The commands that pass it over until its wait, nothing paid back, is
   // overdue: its join's share keeps it behind the next too.
-  const auto unpaid = static_cast<uint32_t>(std::ceil((overdueAfter(kLanes) - waited) / turn));
+  const auto unpaid = static_cast<uint32_t>(std::ceil((kOverdue - waited) / turn));
   waited -= run(joined) * 128 / rowsOf(joined);
-  require(waited + unpaid * turn < overdueAfter(kLanes),
+  require(waited + unpaid * turn < kOverdue,
           "the join's share does not keep the prompt behind a command its whole wait would lead");
   uint32_t passedOver = 0;
   for (BatchPlan plan = arrival(); plan.items.front().requestId != 1; plan = arrival(), ++passedOver) {
-    require(waited < overdueAfter(kLanes), "the prompt did not lead once its wait less its join's share was overdue");
+    require(waited < kOverdue, "the prompt did not lead once its wait less its join's share was overdue");
     waited += run(plan);
   }
-  require(waited >= overdueAfter(kLanes) && passedOver > unpaid && passedOver < kLanes - 1,
+  require(waited >= kOverdue && passedOver > unpaid && passedOver < kLanes - 1,
           "the prompt led after " + std::to_string(passedOver) + " commands passed it over past its join, at " +
-              std::to_string(waited) + " of " + std::to_string(overdueAfter(kLanes)) + " ms");
+              std::to_string(waited) + " of " + std::to_string(kOverdue) + " ms");
 }
 
 // A turn is a prefill command and the decode cycles before it. Beside eight
@@ -2278,6 +2464,43 @@ void testAPromotionStartsTheWaitOver() {
           "the promoted prompt led its new priority by the decode it waited out below it");
 }
 
+// A promoted prompt waits out units of G alone among its new priority,
+// whatever its length, as its promotion buys one command and each starts the
+// wait over: a Normal prompt of eight chunks beside Foreground prompts of 300
+// rows, one at a time, the next as the last ends, leads each of its commands
+// within the 10 s that promote it, those units, or where longer the time its
+// last command takes the long-prompt share of, and two commands of theirs. By
+// its own length each would wait up to two minutes of them.
+void testAPromotedPromptWaitsOutUnitsOfGAlone() {
+  DenseSim sim;
+  measureTurns(sim);
+  sim.lane(1, 0, 8 * kChunk);
+  sim.scheduler.promoteStarved(sim.now, nullptr);
+  constexpr double kShare = SchedulerConfig{}.longPromptShare;
+  double last = sim.now, theirs = 0.0, own = 0.0;
+  uint32_t commands = 0;
+  for (uint64_t id = 10; sim.scheduler.phase(1) == Phase::Prefill; ++id) {
+    sim.lane(id, 0, 300, RequestPriority::Foreground);
+    sim.scheduler.promoteStarved(sim.now, nullptr);
+    const BatchPlan plan = sim.plan();
+    const double wall = sim.run(plan);
+    if (plan.items.front().requestId == 1) {
+      const double waited = sim.now - wall - last;
+      require(waited <= std::max(10'000.0 + overdueAfter(), own * (1.0 - kShare) / kShare) + 2 * theirs,
+              "command " + std::to_string(commands + 1) + " of the promoted prompt waited " + std::to_string(waited) +
+                  " ms behind Foreground prompts");
+      last = sim.now;
+      own = wall;
+      ++commands;
+    } else {
+      theirs = std::max(theirs, wall);
+    }
+    sim.scheduler.cancel(id);
+    sim.scheduler.remove(id);
+  }
+  require(commands == 8, "the prompt of eight chunks ran in " + std::to_string(commands) + " commands");
+}
+
 // Runs the decode cycles before the next prefill command, and plans that.
 BatchPlan nextPrefill(Sim &sim) {
   BatchPlan plan = sim.plan();
@@ -2291,11 +2514,13 @@ BatchPlan nextPrefill(Sim &sim) {
 // 128 rows that later arrivals' 100-row turns passed over for half of
 // overdueAfter() waits out a quarter of it in decode, takes a lane and joins
 // the next arrival's command with the 128 rows past its chunk, 128 of 228. It
-// leads once the turns that pass it over then took the rest.
+// leads once the turns that pass it over then took the rest. G is one its own
+// prefill stays within.
 void testAJoinPaysBackItsShareOfTheDecodeToo() {
   constexpr uint32_t kLanes = 8;
-  constexpr double kOverdue = overdueAfter(kLanes, kDecodeShare);
-  Sim sim(test::kM635B, limits(kChunk, 1, 1, std::numeric_limits<uint64_t>::max(), kLanes));
+  constexpr double kOverdue = overdueAfter(kLanes, kDecodeShare, 2 * kGap);
+  Sim sim(test::kM635B, limits(kChunk, 1, 1, std::numeric_limits<uint64_t>::max(), kLanes), kDecodeShare, {},
+          2 * kGap);
   for (uint64_t id = 1; id <= 4; ++id)
     sim.decoder(id);
   sim.scheduler.submit(request(5, kChunk + 128));
@@ -2342,10 +2567,12 @@ std::pair<uint64_t, double> stepBesideArrivals(Sim &sim, uint64_t &arrival) {
 }
 
 // Time no long prompt took is not kept for later: after a minute of 1500-row
-// prompts alone, a long prompt beside more of them leads the long-prompt share
-// of the prefill time to its prompt's end, within a command, and above it its
-// last too, which a command of its own ends, not that minute's share too. At
-// two lanes, where a count of one command in a row led it every other command.
+// prompts alone, a long prompt beside more of them leads, from its first
+// command, the long-prompt share of the prefill time to its prompt's end,
+// within a command, and above it its last too, which a command of its own
+// ends, not that minute's share too, nor that of the time it waited to be
+// overdue. At two lanes, where a count of one command in a row led it every
+// other command.
 void testTimeNoLongPromptTookIsNotKept() {
   DenseSim sim(0.0, 2);
   uint64_t arrival = 100;
@@ -2356,6 +2583,8 @@ void testTimeNoLongPromptTookIsNotKept() {
   double prefill = 0.0, led = 0.0, longest = 0.0;
   while (sim.scheduler.phase(1) == Phase::Prefill && sim.now < 600'000.0) {
     const auto [leader, wall] = stepBesideArrivals(sim, arrival);
+    if (!led && leader != 1)
+      continue;
     prefill += wall;
     led += leader == 1 ? wall : 0.0;
     longest = std::max(longest, wall);
@@ -2367,7 +2596,8 @@ void testTimeNoLongPromptTookIsNotKept() {
 }
 
 // However many long prompts wait, they share the long-prompt share: two beside
-// 1500-row prompts arriving one at a time lead together that share of the
+// 1500-row prompts arriving one at a time lead together, from the first of them
+// to lead, that share of the
 // prefill time to both their prompts' ends, within a command, and above it a
 // command each too, their last, which a command of its own ends, the older to
 // its prompt's end first, where each one's count of commands led it every
@@ -2388,6 +2618,8 @@ void testLongPromptsShareTheLongPromptShare() {
     while ((prefilling(1) || prefilling(2)) && sim.now < 900'000.0) {
       const auto [leader, wall] = stepBesideArrivals(sim, arrival);
       require(leader != 2 || !prefilling(1), "the younger long prompt led before the older's prompt ended");
+      if (!led && leader > 2)
+        continue;
       prefill += wall;
       led += leader <= 2 ? wall : 0.0;
       longest = std::max(longest, wall);
@@ -2406,12 +2638,12 @@ void testLongPromptsShareTheLongPromptShare() {
 // with it spent by an overdue long prompt's command, a 1900-row prompt, or a
 // long one at its last chunk, either of which a command of its own ends, is
 // overdue once later arrivals' 300-row commands took overdueAfter() from it,
-// and leads, ahead of them and of the older long prompt, which they passed
-// over as long.
+// at two lanes its own prefill's time, and leads, ahead of them and of the
+// older long prompt, which they passed over as long.
 void testAShortPromptIsOverdueWhateverTheShare() {
   for (const auto &[position, rows] : {std::pair{0u, 1900u}, std::pair{5 * kChunk, kChunk}}) {
     const std::string prompt = position ? "the long prompt at its last chunk" : "the 1900-row prompt";
-    DenseSim sim;
+    DenseSim sim(0.0, 2);
     sim.lane(1, 0, 6 * kChunk);
     uint64_t id = 10;
     const auto end = [&] {
@@ -2429,16 +2661,23 @@ void testAShortPromptIsOverdueWhateverTheShare() {
     sim.step();
     end();
     sim.lane(2, position, rows);
+    const std::array part{BatchItem{2, rows, position}};
+    const double own = sim.work.times(sim.lanes(part), 0, 1).wallMilliseconds;
     double took = 0.0;
-    for (; took < overdueAfter(); end()) {
+    uint64_t leader = 0;
+    for (;; end()) {
       sim.lane(id, 0, 300);
       const BatchPlan plan = sim.plan();
-      require(plan.items == std::vector<BatchItem>{{id, 300, 0}},
-              "a later arrival did not lead alone before " + prompt + " was overdue");
+      leader = plan.items.front().requestId;
+      if (leader != id)
+        break;
       took += sim.run(plan);
     }
-    sim.lane(id, 0, 300);
-    require(sim.plan().items.front().requestId == 2, prompt + " did not lead once overdue, the long-prompt share spent");
+    const double overdue = overdueAfter(2, 0.0, kGap, own);
+    require(leader == 2 && took >= 0.8 * overdue && took <= 1.2 * overdue,
+            "lane " + std::to_string(leader) + " led after " + std::to_string(took) +
+                " ms of later arrivals' commands, not " + prompt + " after some " + std::to_string(overdue) +
+                ", the long-prompt share spent");
   }
 }
 
@@ -2452,9 +2691,9 @@ double longPromptTaken(const Sim &sim) {
 
 // Decode cycles count toward a long prompt's wait and add nothing to the
 // long-prompt share, a share of prefill time: beside a decoding lane, a
-// 6-chunk prompt among 1500-row arrivals takes from it, until a command of its
-// own would end it, at most that share of the prefill time and a unit, and
-// less by three at most, what it could not take before it was overdue.
+// 6-chunk prompt among 1500-row arrivals takes from it, from the first unit it
+// took until a command of its own would end it, at most that share of the
+// prefill time and a unit, and less by three at most.
 void testDecodeAddsNothingToTheLongPromptShare() {
   DenseSim sim(kDecodeShare);
   sim.decoder(2);
@@ -2464,7 +2703,7 @@ void testDecodeAddsNothingToTheLongPromptShare() {
   double prefill = 0.0, longest = 0.0;
   while (sim.scheduler.promptProcessed(1) < 5 * kChunk && sim.now < 900'000.0) {
     const double wall = stepBesideArrivals(sim, arrival).second;
-    prefill += wall;
+    prefill = longPromptTaken(sim) > 0.0 ? prefill + wall : 0.0;
     longest = std::max(longest, wall);
   }
   const double share = SchedulerConfig{}.longPromptShare * prefill, taken = longPromptTaken(sim);
@@ -2475,35 +2714,45 @@ void testDecodeAddsNothingToTheLongPromptShare() {
 
 // An overdue long prompt that leads alone takes nothing from the long-prompt
 // share: a 6-chunk prompt that later arrivals' 300-row commands made overdue
-// leads its next chunk with no other lane, and once their commands took
-// overdueAfter() from it again it leads beside the next arrival, which that
-// chunk's time, taken from the share, would have kept ahead.
+// leads its next chunk with no other lane, which pays that chunk's time back,
+// and once their commands took as long from it again it leads beside the next
+// arrival, which that chunk's time, taken from the share, would have kept
+// ahead nearly twice as long. G is one its own prefill stays within.
 void testAnOverdueLongPromptAloneTakesNoShare() {
-  DenseSim sim;
+  DenseSim sim(0.0, model::ExecutionLimits::defaultLanes, kLongGap);
   sim.lane(1, 0, 6 * kChunk);
   uint64_t id = 10;
-  const auto passOver = [&] {
-    for (double took = 0.0; took < overdueAfter();) {
+  // Runs later arrivals' commands until they took `most`, or the long prompt
+  // would lead: their time.
+  const auto passOver = [&](double most) {
+    double took = 0.0;
+    while (took < most) {
       sim.lane(id, 0, 300);
       const BatchPlan plan = sim.plan();
-      require(plan.items == std::vector<BatchItem>{{id, 300, 0}},
-              "a later arrival did not lead alone before the long prompt was overdue");
-      took += sim.run(plan);
+      const bool passed = plan.items == std::vector<BatchItem>{{id, 300, 0}};
+      if (passed)
+        took += sim.run(plan);
       sim.scheduler.cancel(id);
       sim.scheduler.remove(id++);
+      if (!passed)
+        break;
     }
+    return took;
   };
-  passOver();
+  constexpr double kOverdue = overdueAfter(model::ExecutionLimits::defaultLanes, 0.0, kLongGap);
+  require(passOver(kOverdue) >= kOverdue, "the long prompt led before it was overdue");
   const BatchPlan alone = sim.plan();
   require(alone.items == std::vector<BatchItem>{{1, kChunk, 0}}, "the long prompt did not lead its chunk alone");
-  sim.run(alone);
+  const double chunk = sim.run(alone);
   require(sim.scheduler.snapshot().units[static_cast<size_t>(UnitCause::Uncontended)].overdueLeaders == 1 &&
               longPromptTaken(sim) == 0.0,
           "the overdue long prompt took " + std::to_string(longPromptTaken(sim)) +
               " ms from the long-prompt share leading alone");
-  passOver();
-  sim.lane(id, 0, 300);
-  require(sim.plan().items.front().requestId == 1, "the long prompt did not lead once overdue again");
+  constexpr double kShare = SchedulerConfig{}.longPromptShare;
+  const double again = passOver(kOverdue);
+  require(again >= 0.7 * chunk && again <= 1.3 * chunk && again < chunk * (1.0 - kShare) / kShare,
+          "the long prompt led again after " + std::to_string(again) + " ms of later arrivals' commands, its chunk's " +
+              std::to_string(chunk) + " ms paid back");
 }
 
 // A start admission left waiting with a lane free for it is passed over as a
@@ -2511,13 +2760,15 @@ void testAnOverdueLongPromptAloneTakesNoShare() {
 // over while it waited for a lane, for overdueAfter() and two of its chunks'
 // time, leads its first chunk ahead of a 300-row start that admission leaves
 // waiting, which takes that chunk from the long-prompt share: its wait would
-// have it overdue still, but admission starts the 300 rows next.
+// have it overdue still, but admission starts the 300 rows next. G is one its
+// own prefill stays within.
 void testAnOverdueLongPromptTakesTheShareFromAWaitingStart() {
-  DenseSim sim;
+  constexpr double kOverdue = overdueAfter(model::ExecutionLimits::defaultLanes, 0.0, kLongGap);
+  DenseSim sim(0.0, model::ExecutionLimits::defaultLanes, kLongGap);
   sim.scheduler.submit(request(1, 6 * kChunk));
   uint64_t id = 10;
   const double chunk = sim.work.times(std::vector<model::PrefillLane>{{0, kChunk, 0}}, 0, 1).wallMilliseconds;
-  for (double took = 0.0; took < overdueAfter() + 2 * chunk; sim.scheduler.remove(id++)) {
+  for (double took = 0.0; took < kOverdue + 2 * chunk; sim.scheduler.remove(id++)) {
     sim.lane(id, 0, 300);
     took += sim.step();
     sim.scheduler.cancel(id);
@@ -3042,6 +3293,8 @@ constexpr test::TestCase kTests[] = {
     {"testAPrefillCostFitsItsCommandsLine", testAPrefillCostFitsItsCommandsLine},
     {"testAPrefillCostCountsAStallAtTwiceItsPrice", testAPrefillCostCountsAStallAtTwiceItsPrice},
     {"testContendedCutsApproachG", testContendedCutsApproachG},
+    {"testAShortPromptAloneTakesTheLongerUnits", testAShortPromptAloneTakesTheLongerUnits},
+    {"testAPromotedLongPromptTakesTheLongerUnits", testAPromotedLongPromptTakesTheLongerUnits},
     {"testACutFollowsItsLanesDepth", testACutFollowsItsLanesDepth},
     {"testA48GUnitsStayWithinG", testA48GUnitsStayWithinG},
     {"testA48GUnitsTakeTheSplit", testA48GUnitsTakeTheSplit},
@@ -3081,11 +3334,14 @@ constexpr test::TestCase kTests[] = {
     {"testALongPromptStartsOnlyToLead", testALongPromptStartsOnlyToLead},
     {"testARestoringStartHoldsBackWhatItWouldLead", testARestoringStartHoldsBackWhatItWouldLead},
     {"testAgingBoundsALongLaneUnderArrivals", testAgingBoundsALongLaneUnderArrivals},
+    {"testAPromptWaitsByItsOwnLength", testAPromptWaitsByItsOwnLength},
+    {"testAPromptWaitsByItsOwnCommandsCost", testAPromptWaitsByItsOwnCommandsCost},
     {"testAWaitingPromptIsOverdueAfterAFullBatchsUnits", testAWaitingPromptIsOverdueAfterAFullBatchsUnits},
     {"testAJoinPaysBackItsRowsShareOfTheWait", testAJoinPaysBackItsRowsShareOfTheWait},
     {"testATurnCountsTheDecodeBeforeIt", testATurnCountsTheDecodeBeforeIt},
     {"testATurnCountsItsPrioritysDecodeAlone", testATurnCountsItsPrioritysDecodeAlone},
     {"testAPromotionStartsTheWaitOver", testAPromotionStartsTheWaitOver},
+    {"testAPromotedPromptWaitsOutUnitsOfGAlone", testAPromotedPromptWaitsOutUnitsOfGAlone},
     {"testAJoinPaysBackItsShareOfTheDecodeToo", testAJoinPaysBackItsShareOfTheDecodeToo},
     {"testTimeNoLongPromptTookIsNotKept", testTimeNoLongPromptTookIsNotKept},
     {"testLongPromptsShareTheLongPromptShare", testLongPromptsShareTheLongPromptShare},

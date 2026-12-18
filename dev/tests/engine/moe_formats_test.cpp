@@ -1,8 +1,9 @@
 // What a MoE plan takes from its blocks' formats (ops/KernelSelection.hpp):
-// the routers' format and whether the experts take the int8 passes, over
-// blocks that hold segments no GGUF_FMT_* format names: an oQh block's, whose
-// formatId is GGUF_FMT_COUNT, and unset ones, whose formatId is F32 rows'.
-// Under the sanitizers no rule may index the formats' table by either.
+// the routers' format, whether the experts take the int8 passes and whether
+// most of them decode by grid lookups, over blocks that hold segments no
+// GGUF_FMT_* format names: an oQh block's, whose formatId is GGUF_FMT_COUNT,
+// and unset ones, whose formatId is F32 rows'. Under the sanitizers no rule
+// may index the formats' table by either.
 #include "TestChecks.hpp"
 #include "ops/KernelSelection.hpp"
 
@@ -56,7 +57,33 @@ std::vector<const ops::BlockMoeWeights *> pointers(const std::vector<ops::BlockM
   return result;
 }
 
-void planRules() {
+// Most routed expert tensors in the grid lookup formats, whatever the others
+// are in: Q2_K, which the register tile's laws class with them, is none.
+void gridLookups() {
+  constexpr uint32_t oqh = GGUF_FMT_COUNT, unset = ops::QuantizedSegment::kFloat32;
+  const auto lookups = [](const std::vector<ops::BlockMoeWeights> &blocks) {
+    return ops::moeGridLookupExperts(pointers(blocks));
+  };
+  for (const uint32_t format : {GGUF_FMT_IQ3XXS, GGUF_FMT_IQ2XXS, GGUF_FMT_IQ2XS, GGUF_FMT_IQ2S, GGUF_FMT_IQ1S,
+                                GGUF_FMT_IQ1M}) {
+    require(lookups({block(format, format)}) && lookups({block(format, GGUF_FMT_Q4K)}),
+            "experts in a grid lookup format are not taken for them");
+    require(!lookups({block(format, format), block(GGUF_FMT_Q4K, GGUF_FMT_Q4K)}) &&
+                !lookups({block(GGUF_FMT_Q4K, format)}),
+            "experts of which half or fewer decode by grid lookups are taken for them");
+    require(lookups({block(format, format), block(format, format), block(oqh, oqh)}) &&
+                lookups({block(format, format), block(format, oqh)}) &&
+                !lookups({block(format, format), block(oqh, oqh)}),
+            "oQh experts count as grid lookups, or not among the tensors");
+  }
+  for (const uint32_t format : {GGUF_FMT_Q2K, GGUF_FMT_Q3K, GGUF_FMT_Q4K, GGUF_FMT_Q80, GGUF_FMT_AF4G64})
+    require(!lookups({block(format, format)}), "experts of another format are taken for grid lookups");
+  require(!lookups({block(oqh, oqh)}) && !lookups({block(unset, unset)}) && !lookups({}),
+          "experts of no GGUF format are taken for grid lookups");
+}
+
+// The int8 passes' experts and the routers' format over the same blocks.
+void otherRules() {
   constexpr uint32_t oqh = GGUF_FMT_COUNT, unset = ops::QuantizedSegment::kFloat32;
   const ops::MoeShape shape{2048, 256, 8, 512};
   const auto takes = [&](const std::vector<ops::BlockMoeWeights> &blocks) {
@@ -76,7 +103,8 @@ void planRules() {
 
 int main() {
   try {
-    planRules();
+    gridLookups();
+    otherRules();
   } catch (const std::exception &error) {
     std::cerr << "moe_formats_test: FAIL: " << error.what() << '\n';
     return 1;

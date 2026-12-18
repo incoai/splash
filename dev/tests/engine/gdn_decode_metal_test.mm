@@ -584,15 +584,25 @@ std::vector<double> recurrence(const Fixture &fixture, const float *state, const
   return result;
 }
 
+// What a head's state may be off by once rows are folded into it, over its root
+// mean square. The worst head after some hundred steps came to 1.3 of 2^-24.
+constexpr double kFoldError = 4.0 * 0x1p-24;
+
 void checkState(const Fixture &fixture, uint32_t layer, uint32_t lane,
                 uint32_t head, const std::vector<double> &expected,
                 const std::string &where) {
   const float *state =
       fixture.cell.recurrent(fixture.cellBytes(fixture.next[lane].state), layer) +
       uint64_t{head} * kHeadDim * kHeadDim;
-  for (uint32_t index = 0; index < kHeadDim * kHeadDim; ++index)
-    require(closeFloat(state[index], expected[index], 1e-4),
-            where + ": recurrent state mismatch");
+  double errors = 0.0, squares = 0.0;
+  for (uint32_t index = 0; index < kHeadDim * kHeadDim; ++index) {
+    errors += (state[index] - expected[index]) * (state[index] - expected[index]);
+    squares += expected[index] * expected[index];
+  }
+  // A NaN compares false.
+  require(errors <= kFoldError * kFoldError * squares,
+          where + ": the state of head " + std::to_string(head) + " is off by " +
+              std::to_string(std::sqrt(errors / squares) * 0x1p24) + " of 2^-24");
 }
 
 // The next cell carries the inputs before the step's rows.
@@ -1151,8 +1161,7 @@ void gateMatchesPrefill(MetalBackend &backend, const GdnShape &shape, bool float
                             fixture.convWeights,
                             {},
                             buffer(uint64_t{kCarried} * shape.convolutionDimension * 2),
-                            buffer(uint64_t{kRows} * keyWidth * 2),
-                            buffer(uint64_t{kRows} * keyWidth * 2),
+                            buffer(uint64_t{kRows} * 2 * keyWidth * 2),
                             buffer(valueRows),
                             fixture.decayWeights,
                             fixture.timeBias,
@@ -1515,16 +1524,36 @@ void raggedTrees(MetalBackend &backend, const GdnShape &shape, bool float32, Gdn
   std::cout << what << ": lanes of 16, 5, 9 and 12 rows of trees, then of 12, 9, 5 and 16, each as alone\n";
 }
 
+// A hidden row, every value head's, against another kernel's or step's of the
+// same token, which sum the same terms in another order: within three units
+// (over 64 lanes' trees one value in tens of millions ran three off, the rest
+// of its head within two), or where a recurrent value cancels, the fp32 error
+// of its sum relative to its head's largest value: a 512th of it (one value of
+// a row ran 3.4 units off in 10^6, the rest of its head exact). Returns the
+// values that differ.
+uint64_t requireCloseRow(const uint16_t *got, const uint16_t *expected, const GdnShape &shape, const std::string &what) {
+  uint64_t inexact = 0;
+  for (uint32_t head = 0; head < shape.valueHeads; ++head, got += kHeadDim, expected += kHeadDim) {
+    double largest = 0.0;
+    for (uint32_t dim = 0; dim < kHeadDim; ++dim) largest = std::max(largest, std::fabs(double(bf16ToFloat(expected[dim]))));
+    for (uint32_t dim = 0; dim < kHeadDim; ++dim) {
+      require(closeBfloat(got[dim], bf16ToFloat(expected[dim]), 3.0, 1e-6 + std::ldexp(largest, -9)), what);
+      inexact += got[dim] != expected[dim];
+    }
+  }
+  return inexact;
+}
+
 // The rows of a tree block each compute what the chain of their path
 // computes: four lanes of random trees of `blockRows` rows (the last holding
 // only its first rows, the rest of no lane) from the same states, each a step
 // of every layer, on the kernels of eight rows or of sixteen.
 // Each row's tape row is the last tape row of its path run as a chain (a
 // lane of its own from the same state, its packed rows the path's), bit for
-// bit, and its hidden row that chain's last within their sums' rounding: the
-// chain advances the state row by row, the tree reads the state before the
-// block through its query carried up the path (gdn_decode_transform). A row
-// of no lane's hidden row stays as it was. The next step, folding each lane's
+// bit, and its hidden row that chain's last within their sums' rounding: a
+// short chain advances the state row by row, the tree reads the state before
+// the block through its query carried up the path (gdn_decode_transform). A
+// row of no lane's hidden row stays as it was. The next step, folding each lane's
 // deepest path, leaves the cells, tape and hidden rows that folding the
 // chain of that path leaves, bit for bit.
 void treeRows(MetalBackend &backend, const GdnShape &shape, bool float32, GdnStateFormat format,
@@ -1575,27 +1604,13 @@ void treeRows(MetalBackend &backend, const GdnShape &shape, bool float32, GdnSta
         require(tapeRow(tree, tree.next[lane].tape, layer, path[row]) ==
                     tapeRow(chain, chain.next[laneOfChain].tape, layer, row),
                 where + ": a tree row's tape row is not its path's");
-      // Three units (over 64 lanes' trees one value in tens of millions ran
-      // three off, the rest of its head within two), or where a recurrent
-      // value cancels, the fp32 error of its sum relative to its head's
-      // largest value: a 512th of it (one value of a row ran 3.4 units off
-      // in 10^6, the rest of its head exact).
-      for (uint32_t head = 0; head < shape.valueHeads; ++head) {
-        const uint16_t *got = tree.hiddenRow(lane, path[row], head);
-        const uint16_t *expected = chain.hiddenRow(laneOfChain, row, head);
-        double largest = 0.0;
-        for (uint32_t dim = 0; dim < kHeadDim; ++dim) largest = std::max(largest, std::fabs(double(bf16ToFloat(expected[dim]))));
-        for (uint32_t dim = 0; dim < kHeadDim; ++dim) {
-          require(closeBfloat(got[dim], bf16ToFloat(expected[dim]), 3.0, 1e-6 + std::ldexp(largest, -9)),
-                  where + ": a tree row's hidden row is not its path's");
-          inexact += got[dim] != expected[dim];
-        }
-      }
+      inexact += requireCloseRow(tree.hiddenRow(lane, path[row], 0), chain.hiddenRow(laneOfChain, row, 0), shape,
+                                 where + ": a tree row's hidden row is not its path's");
       compared += hiddenRowBytes / 2;
     }
   };
   // Each lane's deepest leaf first, one chain lane a tree lane, then the
-  // other leaves four at a time.
+  // other leaves and the anchor alone, a block of one row, some at a time.
   std::array<uint32_t, kMaxLanes> deepest{};
   std::vector<std::pair<uint32_t, uint32_t>> others;
   for (uint32_t lane = 0; lane < kMaxLanes; ++lane) {
@@ -1605,6 +1620,7 @@ void treeRows(MetalBackend &backend, const GdnShape &shape, bool float32, GdnSta
     });
     for (const uint32_t leaf : leaves)
       if (leaf != deepest[lane]) others.emplace_back(lane, leaf);
+    if (deepest[lane]) others.emplace_back(lane, 0);
   }
   Fixture chain(backend, shape, kMaxLanes, float32);
   for (uint32_t lane = 0; lane < kMaxLanes; ++lane) runPath(chain, lane, lane, deepest[lane]);
@@ -1746,12 +1762,14 @@ void narrowKernelsFoldPathsPastTheirRows(MetalBackend &backend, const GdnShape &
   std::cout << '\n';
 }
 
-// A 16-row chain is two 8-row steps of the same rows with an fp32 state,
-// bit for bit: the first step's rows are the chain's first eight, the step
-// after it, which folds them in and convolves the next eight over their
-// tape, its last eight, on the 8-row kernels against the 16-row ones; and a
-// step after either, folding what each left pending, leaves the same cells,
-// tape and rows.
+// A 16-row chain is two 8-row steps of the same rows with an fp32 state, on
+// the 8-row kernels against the 16-row ones: the first step's rows are the
+// chain's first eight bit for bit; the step after it, which folds them in and
+// convolves the next eight over their tape, gives its last eight, their tape
+// rows bit for bit and their hidden rows within their sums' rounding, read
+// from the state after eight rows where the chain reads the one before them;
+// and a step after either, folding what each left pending, leaves the same
+// cells, tape and rows bit for bit.
 void chainHalves(MetalBackend &backend, const GdnShape &shape, bool float32) {
   const std::string what = std::string("chain halves vh") + std::to_string(shape.valueHeads) +
                            (float32 ? " f32 norm" : " bf16 norm");
@@ -1773,12 +1791,18 @@ void chainHalves(MetalBackend &backend, const GdnShape &shape, bool float32) {
   decodeStep(backend, halves, cell, halves.blocks);
   std::vector<uint8_t> firstHidden(static_cast<const uint8_t *>(halves.hidden.contents()),
                                    static_cast<const uint8_t *>(halves.hidden.contents()) + halves.hidden.sizeBytes());
+  uint64_t inexact = 0;
   const auto requireRows = [&](const Fixture &half, const std::vector<uint8_t> &hidden, uint32_t from,
                                const std::string &which) {
     for (uint32_t lane = 0; lane < kMaxLanes; ++lane) {
-      require(!std::memcmp(hidden.data() + (uint64_t{lane} * kRows) * hiddenRowBytes,
-                           whole.hiddenRow(lane, from, 0), kHalf * hiddenRowBytes),
-              what + ": the " + which + " step's rows are not the chain's");
+      const std::string where = what + ": the " + which + " step's rows are not the chain's";
+      const uint8_t *rows = hidden.data() + (uint64_t{lane} * kRows) * hiddenRowBytes;
+      if (from)
+        for (uint32_t row = 0; row < kHalf; ++row)
+          inexact += requireCloseRow(reinterpret_cast<const uint16_t *>(rows + row * hiddenRowBytes),
+                                     whole.hiddenRow(lane, from + row, 0), shape, where);
+      else
+        require(!std::memcmp(rows, whole.hiddenRow(lane, from, 0), kHalf * hiddenRowBytes), where);
       for (uint32_t layer = 0; layer < kLayers; ++layer)
         for (uint32_t row = 0; row < kHalf; ++row)
           require(tapeRow(half, half.next[lane].tape, layer, row) ==
@@ -1819,7 +1843,10 @@ void chainHalves(MetalBackend &backend, const GdnShape &shape, bool float32) {
     require(!std::memcmp(whole.hiddenRow(lane, 0, 0), halves.hiddenRow(lane, 0, 0), kHalf * hiddenRowBytes),
             what + ": the step after the chain differs from the step after its halves");
   }
-  std::cout << what << ": a 16-row chain is its two 8-row steps bit for bit\n";
+  require(inexact * 50 <= uint64_t{kMaxLanes} * kHalf * hiddenRowBytes / 2,
+          what + ": more than 2% of the second step's hidden values differ from the chain's");
+  std::cout << what << ": a 16-row chain is its two 8-row steps, " << inexact << " of "
+            << uint64_t{kMaxLanes} * kHalf * hiddenRowBytes / 2 << " hidden values of the second off by rounding\n";
 }
 
 // Threadgroups of sixteen simdgroups (GDN::decodeSimdgroups) leave what
@@ -2448,7 +2475,7 @@ int main(int argc, char **argv) {
     for (const GdnShape &shape : kShapes)
       for (bool float32 : familyNorms(shape))
         for (GdnStateFormat format : {GdnStateFormat::Float32, GdnStateFormat::BFloat16})
-          for (const uint32_t blockRows : {SPLASH_GDN_NARROW_ROWS, kRows})
+          for (const uint32_t blockRows : {4U, SPLASH_GDN_NARROW_ROWS, kRows})
             treeRows(backend, shape, float32, format, blockRows);
     for (const GdnShape &shape : kShapes)
       for (const GdnStateFormat format : {GdnStateFormat::Float32, GdnStateFormat::BFloat16})

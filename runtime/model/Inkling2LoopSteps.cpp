@@ -3,6 +3,7 @@
 #include "Checked.hpp"
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/Gguf.h"
+#include "metal/abi/MessageGate.h"
 #include "ops/MessageGate.hpp"
 #include "ops/RelativeAttention.hpp"
 
@@ -16,16 +17,6 @@ namespace {
 constexpr uint32_t kChunkRows = ExecutionLimits::prefillTokenBudget;
 // The most queries a block mix takes: a full layer's q, k and v inputs.
 constexpr uint32_t kMixerQueries = 3;
-// The messages of a loop layer: its q, k, v and FFN inputs'.
-constexpr uint32_t kMessages = 4;
-// A layer's mixer gates run as one call (ops::MessageGate): those of a prompt
-// chunk or decode step of up to kFusedRows rows fused, each gate's normalized
-// inputs, rank values, partial sums and gated rows of the step's rows; those
-// of a longer one tiled, each gate's gated rows in its own of the forget, gain
-// and concatenation rows, fp32 rows of hiddenSize each
-// (ops::MessageGate::readsNormalized). A step's scratch holds both of up to
-// its most rows, the concatenation rows over the fused gates' normalized
-// mixes and rank values.
 static_assert(kMixerQueries <= ops::MessageGate::kMaximumGates, "a layer's mixer gates run as one call");
 
 template <class T> constexpr uint64_t bytesFor(uint64_t elements) noexcept { return elements * sizeof(T); }
@@ -37,14 +28,13 @@ uint32_t stepRows(const QwenTargetGeometry &g, bool decode) {
 // Places a prefill chunk's or a decode step's scratch tensors. Persistent
 // tensors keep disjoint bytes: carried tensors (stack, previous, residual)
 // take one aligned slice per prefill chunk, read-only or reset-to-zero buffers
-// (zeros, gateCounters, attentionCounters) and decode's tape stay untouched,
-// messages and normalizedMessages live across attention into the FFN gate, and
-// keyInput/valueInput bridge mixer inputs into attention projections. Two
-// mutually exclusive transient phases — Gate (block mixes and message gates,
-// with the tiled gates' gateConcat overlaid on the fused normalizedMixed +
-// gateLow) and Attention (keys/values or decode's paired keyValues, dynamic
-// taps, convolved K/V and prefill's relative staging) — share one
-// page-aligned region after them.
+// (zeros, gateCounters, attentionCounters, and beside decode's the bias
+// tables, which both read) and decode's tape stay untouched,
+// gateRows live across attention into the FFN gate, and keyInput/valueInput
+// bridge mixer inputs into attention projections. Two mutually exclusive
+// transient phases — Gate (block mixes and message gates) and Attention
+// (keys/values or decode's paired keyValues, dynamic taps and convolved K/V) —
+// share one page-aligned region after them.
 std::vector<Inkling2LoopSteps::Placed> place(const QwenTargetGeometry &g, const Inkling2LoopShape &shape, bool decode,
                                              uint32_t chunks, uint64_t &bytes) {
   const Inkling2LoopSchedule schedule(shape);
@@ -55,13 +45,8 @@ std::vector<Inkling2LoopSteps::Placed> place(const QwenTargetGeometry &g, const 
   const uint64_t taps =
       (uint64_t{g.attentionKvHeads} * shape.convolutionTaps + GGUF_TILE_COLUMNS - 1) / GGUF_TILE_COLUMNS *
       GGUF_TILE_COLUMNS;
-  const uint64_t relative = uint64_t{g.attentionQueryHeads} * shape.relativeRank;
-  const uint64_t stagedLaneRows = uint64_t{g.lanes} * (kv::kPageTokens - 1);
   const uint32_t rows = stepRows(g, decode);
-  // The message gates' tensors (ops::MessageGateBuffers): the fused gates'
-  // of up to kFusedRows of the rows, and past them the tiled gates'.
-  const uint32_t fused = std::min(rows, ops::MessageGate::kFusedRows);
-  const bool tiled = !ops::MessageGate::readsNormalized(rows);
+  const ops::MessageGateScratchBytes gates = ops::MessageGate::scratchBytes(kMixerQueries, g.hiddenSize, rows);
 
   std::vector<Inkling2LoopSteps::Placed> placed;
   const auto add = [&](metal::MetalBuffer Inkling2LoopScratch::*field, uint64_t rowBytes, uint64_t fixedBytes,
@@ -80,40 +65,24 @@ std::vector<Inkling2LoopSteps::Placed> place(const QwenTargetGeometry &g, const 
   append(cursor, &Inkling2LoopScratch::stack, bytesFor<uint16_t>(schedule.stackPlanes() * hidden), 0, true);
   append(cursor, &Inkling2LoopScratch::previous, bytesFor<uint16_t>(schedule.previousPlanes() * hidden), 0, true);
   append(cursor, &Inkling2LoopScratch::residual, bytesFor<float>(hidden), 0, true);
-  append(cursor, &Inkling2LoopScratch::messages, bytesFor<float>(kMessages * hidden), 0, false);
-  append(cursor, &Inkling2LoopScratch::normalizedMessages, 0, bytesFor<uint16_t>(fused * kMessages * hidden), false);
+  append(cursor, &Inkling2LoopScratch::gateRows, sizeof(MessageGateRow), 0, false);
   append(cursor, &Inkling2LoopScratch::keyInput, bytesFor<uint16_t>(hidden), 0, false);
   append(cursor, &Inkling2LoopScratch::valueInput, bytesFor<uint16_t>(hidden), 0, false);
-  append(cursor, &Inkling2LoopScratch::gateCounters, 0, ops::MessageGate::kCountersBytes, false);
+  append(cursor, &Inkling2LoopScratch::gateCounters, 0, gates.counters, false);
   append(cursor, &Inkling2LoopScratch::zeros, bytesFor<uint16_t>(hidden), 0, false);
+  append(cursor, &Inkling2LoopScratch::attentionCounters, 0, ops::RelativeAttention::kCountersBytes, false);
   if (decode) {
     append(cursor, &Inkling2LoopScratch::tape, bytesFor<uint16_t>(schedule.stateColumns()), 0, false);
-    append(cursor, &Inkling2LoopScratch::attentionCounters, 0, ops::RelativeAttention::kCountersBytes, false);
+    append(cursor, &Inkling2LoopScratch::biasTables, 0, shape.weightLayers * ops::RelativeAttention::kBiasTableBytes,
+           false);
   }
 
   const uint64_t transient = cursor;
   uint64_t gate = transient;
   append(gate, &Inkling2LoopScratch::mixed, bytesFor<float>(kMixerQueries * hidden), 0, false);
-  // The forget and gain rows of the fused gates (three gated rows a row and
-  // their partial sums) and of the tiled gates (gate 0's and gate 1's gated
-  // rows).
-  append(gate, &Inkling2LoopScratch::gateForget, 0,
-         bytesFor<float>(std::max<uint64_t>(uint64_t{kMixerQueries} * fused, rows) * hidden), false);
-  append(gate, &Inkling2LoopScratch::gateGain, 0,
-         std::max(ops::MessageGate::partialSumsBytes(kMixerQueries, hidden, fused),
-                  tiled ? bytesFor<float>(uint64_t{rows} * hidden) : 0),
-         false);
-  // The tiled gates read gateConcat alone, the fused ones normalizedMixed and
-  // gateLow (ops::MessageGate::add, readsNormalized).
-  const uint64_t normMixedBytes =
-      add(&Inkling2LoopScratch::normalizedMixed, 0, bytesFor<uint16_t>(fused * kMixerQueries * hidden), false, gate);
-  const uint64_t lowBytes =
-      add(&Inkling2LoopScratch::gateLow, 0, bytesFor<uint16_t>(fused * kMixerQueries * shape.gateRank), false,
-          checkedAdd(gate, normMixedBytes, "Inkling-2-Mini scratch"));
-  const uint64_t concatBytes =
-      tiled ? add(&Inkling2LoopScratch::gateConcat, bytesFor<uint16_t>(2 * hidden), 0, false, gate) : 0;
-  gate = checkedAdd(gate, std::max(concatBytes, checkedAdd(normMixedBytes, lowBytes, "Inkling-2-Mini scratch")),
-                    "Inkling-2-Mini scratch");
+  append(gate, &Inkling2LoopScratch::gateSums, 0, gates.sums, false);
+  append(gate, &Inkling2LoopScratch::gatedRows, 0, gates.gated, false);
+  append(gate, &Inkling2LoopScratch::gateSquares, 0, gates.squares, false);
 
   uint64_t attention = transient;
   const uint64_t keysBytes = add(&Inkling2LoopScratch::keys, bytesFor<uint16_t>(kv), 0, false, attention);
@@ -128,35 +97,8 @@ std::vector<Inkling2LoopSteps::Placed> place(const QwenTargetGeometry &g, const 
   append(attention, &Inkling2LoopScratch::valueTaps, bytesFor<uint16_t>(taps), 0, false);
   append(attention, &Inkling2LoopScratch::convolvedKeys, bytesFor<uint16_t>(kv), 0, false);
   append(attention, &Inkling2LoopScratch::convolvedValues, bytesFor<uint16_t>(kv), 0, false);
-  // A prompt chunk's attention stages its relative states and row sinks in the
-  // queries' staged rows: a step's rows and, each sequence's rows taking whole
-  // KV blocks, the rest of a block per lane (RuntimeArenas.cpp
-  // targetTensorBytes); a decode step's prepares them in its single pass.
-  if (!decode) {
-    append(attention, &Inkling2LoopScratch::relativeStates, bytesFor<float>(relative),
-           bytesFor<float>(stagedLaneRows * relative), false);
-    append(attention, &Inkling2LoopScratch::rowSinks, bytesFor<float>(g.attentionQueryHeads),
-           bytesFor<float>(stagedLaneRows * g.attentionQueryHeads), false);
-  }
-
   bytes = std::max(gate, attention);
   return placed;
-}
-
-// Throws unless `scratch` holds the relative attention's staging of the most
-// staged rows a command of `rows` rows over the runtime's lanes takes: every
-// lane but the last a row, each sequence staged in whole KV blocks
-// (Runtime's chunkParams), so each lane but one stages a block for a row.
-void requireStaging(const Inkling2LoopScratch &scratch, const QwenTargetGeometry &g, uint32_t rows) {
-  std::vector<kv::ChunkedPrefillParams> sequences;
-  for (uint32_t lane = 0; lane < g.lanes; ++lane) {
-    const uint32_t count = lane + 1 < g.lanes ? 1 : rows - (g.lanes - 1);
-    const uint32_t stride = (count + kv::kPageTokens - 1) / kv::kPageTokens * kv::kPageTokens;
-    sequences.push_back(ops::PagedAttention::chunkParams(0, count, stride, stride / kv::kPageTokens));
-  }
-  const ops::RelativeAttentionStagingBytes needed = ops::RelativeAttention::stagingBytes(sequences, g.kvLayout);
-  if (scratch.relativeStates.sizeBytes() < needed.states || scratch.rowSinks.sizeBytes() < needed.sinks)
-    throw std::logic_error("Inkling-2-Mini's step scratch holds less than its relative attention stages");
 }
 
 } // namespace
@@ -174,20 +116,17 @@ Inkling2LoopSteps::Inkling2LoopSteps(const QwenTargetGeometry &geometry, const I
   prefill_ = backend_.allocateBuffer(prefillBytes, metal::BufferStorage::Shared, "inkling2-prefill-scratch");
   decode_ = backend_.allocateBuffer(decodeBytes, metal::BufferStorage::Shared, "inkling2-decode-scratch");
   writeConstants();
-  requireStaging(prefillScratch(0), geometry_, kChunkRows);
 }
 
 std::vector<metal::MetalBuffer> Inkling2LoopSteps::buffers() const { return {prefill_, decode_}; }
 
 void Inkling2LoopSteps::writeConstants() const {
   // The rows the MoE adds its weighted sum to, which nothing writes, and the
-  // fused gate's counters and a decode step's attention's, which each gate
-  // and each layer's attention leaves zero.
+  // message gates' and the attention's counters, which each call of gates and
+  // each layer's attention leaves zero.
   for (const Inkling2LoopScratch &scratch : {prefillScratch(0), verifyScratch()})
-    for (const metal::MetalBuffer &zeros : {scratch.zeros, scratch.gateCounters})
+    for (const metal::MetalBuffer &zeros : {scratch.zeros, scratch.gateCounters, scratch.attentionCounters})
       std::memset(zeros.contents(), 0, zeros.sizeBytes());
-  const metal::MetalBuffer attentionCounters = verifyScratch().attentionCounters;
-  std::memset(attentionCounters.contents(), 0, attentionCounters.sizeBytes());
 }
 
 QwenTargetScratchBytes Inkling2LoopSteps::scratchBytes(const QwenTargetGeometry &geometry,

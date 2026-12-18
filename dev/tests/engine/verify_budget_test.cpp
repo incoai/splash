@@ -24,6 +24,7 @@
 #include "model/Model.hpp"
 #include "model/StepCosts.hpp"
 #include "model/VerifyBudget.hpp"
+#include "ops/Linear.hpp"
 
 #include <algorithm>
 #include <array>
@@ -413,6 +414,81 @@ void risingPoints() {
              points[i].cap == expected[i].cap && points[i].rises == expected[i].rises;
     require(same, std::string(rises ? "a rising" : "a dense") + " table of two lanes holds other points");
   }
+}
+
+// The classes of Apple9's staged tile past the register tile's rows, whole 8 of
+// them, and the ones between two of one tile at other heights
+// (ExecutionPlans::decodeRowClasses and betweenRowClasses), and the classes of
+// the heights of 16 rows before them.
+constexpr uint32_t kFineClasses[] = {1,  3,  9,  17, 25,  33,  41,  49,  57,  65, 73,
+                                     81, 97, 113, 121, 129, 145, 161, 169, 193, 257, 385},
+                   kBetween[] = {41, 65, 73, 81, 97, 113, 121, 129, 145, 161},
+                   kCoarseClasses[] = {1, 3, 9, 17, 25, 33, 49, 65, 97, 129, 145, 161, 193, 257, 385};
+
+// A class between two of one tile takes no step of the start's: its points cost
+// the line between the measured ones about them, of the same lane cap and kind
+// (a class's first rows or its last), and the first and last of those are
+// measured, whatever their class: where the cap changes inside the tile's
+// rows, and where a width's rows end inside them. So the steps a start runs
+// over the finer classes compute a twentieth more rows at the most than those
+// over the coarser ones, where measuring every class would add half as many again.
+void betweenPoints() {
+  struct Expected final {
+    uint32_t lanes;
+    bool rising;
+    std::vector<uint32_t> rows;   // of the steps measured, the wide cap's at a draft's block a lane among them
+  };
+  for (const Expected &e : std::initializer_list<Expected>{
+           {3, false, {8, 16, 24, 24, 32, 40, 48}},
+           {6, false, {8, 16, 24, 32, 40, 48, 48, 56, 64, 96}},
+           {8, false, {16, 24, 32, 40, 56, 64, 64, 128}},
+           {8, true, {9, 16, 17, 24, 25, 32, 33, 40, 49, 56, 57, 64, 64, 65, 121, 128}},
+           {16, false, {24, 32, 40, 56, 64, 128, 128, 192, 256}}}) {
+    const std::vector<std::vector<uint32_t>> classes(e.lanes, {std::begin(kFineClasses), std::end(kFineClasses)});
+    StepCosts costs(classes, ExecutionLimits::stepRows(e.lanes), e.rising, kBetween);
+    std::vector<uint32_t> rows;
+    for (const splash::ops::StepRows &step : costs.steps(e.lanes)) rows.push_back(step.rows);
+    const std::string label = std::to_string(e.lanes) + (e.rising ? " lanes, rising: " : " lanes: ");
+    require(rows == e.rows, label + "a start measures other steps");
+    // A cost of a line in the rows, apart for the wide cap and a class's first rows: every derived point lies on it.
+    const auto cost = [](const StepCosts::Point &p) {
+      return 7.0 + 1.5 * p.last + (p.cap == StepCosts::kWideCap ? 2.0 : 0.0) + (p.opens ? 5.0 : 0.0);
+    };
+    std::vector<double> replay;
+    for (const StepCosts::Point &point : costs.points(e.lanes))
+      if (!point.derived) replay.push_back(cost(point));
+    costs.measure(e.lanes, std::vector<std::vector<double>>(StepCosts::kReplays, replay));
+    require(costs.measured(e.lanes) && replay.size() == rows.size(), label + "a derived point has no cost");
+    for (const StepCosts::Point &point : costs.points(e.lanes))
+      require(std::abs(costs.points(e.lanes).back().milliseconds - cost(costs.points(e.lanes).back())) < 1e-9 &&
+                  std::abs(point.milliseconds - cost(point)) < 1e-9,
+              label + std::to_string(point.last) + " rows cost other than the line between the points about them");
+    // A start that recalls the table takes every point's cost back, the derived ones' too.
+    StepCosts recalled(classes, ExecutionLimits::stepRows(e.lanes), e.rising, kBetween);
+    recalled.recall(e.lanes, costs.text(e.lanes));
+    require(recalled.measured(e.lanes) && recalled.text(e.lanes) == costs.text(e.lanes),
+            label + "a recalled table lost its derived points");
+  }
+  for (const uint32_t lanes : {8U, ExecutionLimits::maximumBatchWidth})
+    for (const bool rising : {false, true}) {
+      const uint32_t most = ExecutionLimits::stepRows(lanes);
+      const StepCosts coarse(lanes, kCoarseClasses, most, rising);
+      const std::vector<std::vector<uint32_t>> classes(lanes, {std::begin(kFineClasses), std::end(kFineClasses)});
+      const StepCosts fine(classes, most, rising, kBetween);
+      // The rows its steps' projections compute, where the two tiles' heights differ (stagedTileRows).
+      const auto rows = [&](const StepCosts &costs, bool whole8) {
+        uint64_t sum = 0;
+        for (const uint32_t width : ExecutionLimits::measuredLanes(lanes))
+          for (const splash::ops::StepRows &step : costs.steps(width))
+            sum += step.rows <= splash::ops::kMaximumRegisterRows || step.rows > splash::ops::kMaximumStagedRows
+                       ? step.rows
+                       : splash::ops::stagedTileRows(step.rows, whole8);
+        return sum;
+      };
+      require(20 * rows(fine, true) <= 21 * rows(coarse, false),
+              "a start of " + std::to_string(lanes) + " lanes measures " + std::to_string(rows(fine, true)) +
+                  " rows, against " + std::to_string(rows(coarse, false)) + " over the coarser classes");
+    }
 }
 
 // A point's cost is the median of its replays: a replay five times as slow
@@ -1476,6 +1552,7 @@ int main() {
     invalidInputs();
     replaysMedian();
     risingPoints();
+  betweenPoints();
     choiceOverTheTable();
     unmeasuredAndBounds();
     laneChancesBound();

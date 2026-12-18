@@ -1160,20 +1160,21 @@ void testOverdueLongPromptsLeadTheEnginesShare() {
 }
 
 // A start that would take a lower priority's lane is passed over as one with
-// a lane free for it is: with every lane resident, a Background decoder short
-// of its promotion among them, a prompt of three chunks that two later
-// prompts' command of 2.5 s passed over before it started leads its first
-// unit ahead of a 300-token start, which takes that unit from the long-prompt
-// share, and the start leads the next prefill command in the Background lane
-// it suspends, though the long prompt's wait has it overdue still.
+// a lane free for it is: a prompt of three chunks that later prompts of a few
+// rows fewer passed over for three times its own prefill, some 57 s, starts in
+// the last free lane, and with every lane resident, a Background decoder short
+// of its promotion among them, leads its first unit ahead of a 300-token start,
+// which takes that unit from the long-prompt share; the start leads the next
+// prefill command in the Background lane it suspends, though the long prompt's
+// wait has it overdue still.
 void testAnOverdueLongPromptTakesTheShareFromAPreemptingStart() {
   test::EngineHarness harness({.pages = 2048, .timing = &test::kDense27B});
   harness.model.firstTokens = true;
   harness.model.decodeFinishes = false;
-  const auto submit = [&](uint64_t id, uint32_t tokens, RequestPriority priority) {
+  const auto submit = [&](uint64_t id, uint32_t tokens, RequestPriority priority, uint32_t output = 4096) {
     EngineRequest value = harness.request(id, std::vector<uint32_t>(tokens, static_cast<uint32_t>(id)));
     value.priority = priority;
-    value.maxNewTokens = 4096;
+    value.maxNewTokens = output;
     value.deadlineMilliseconds = 3'600'000.0;
     harness.engine.submit(std::move(value));
   };
@@ -1181,7 +1182,9 @@ void testAnOverdueLongPromptTakesTheShareFromAPreemptingStart() {
   harness.runUntil([&] { return harness.events.outputs.contains(1); }, "the Background lane did not decode");
   submit(2, 3 * model::ExecutionLimits::prefillTokenBudget, RequestPriority::Normal);
   submit(3, 400, RequestPriority::Normal);
-  submit(4, 400, RequestPriority::Normal);
+  // One at a time in the third lane, each answered by a token.
+  for (const uint64_t id : {10u, 11u, 12u, 13u})
+    submit(id, 6000, RequestPriority::Normal, 1);
   harness.runUntil([&] { return std::ranges::count(harness.events.startIds, 2u) != 0; },
                    "the long prompt did not start");
   const size_t before = harness.commands().size();

@@ -37,10 +37,9 @@
 // (ops::RelativeAttention): 24 query heads over 8 KV heads of 128
 // dimensions, a sliding application's window of 1023 keys and a full
 // application's whole, position-scaled history. Each case runs the kernels
-// the model runs, planned as it plans them: a prefill chunk's prepare and its
-// direct kernel or split and reduce, a decode step's single pass of each
-// lane's block of rows; its rows' projections, the layer's weights and the
-// rows' K/V are synthetic, its history the fixture's.
+// the model runs, planned as it plans them: a prefill chunk's store of its K/V
+// and its attention, a decode step's attention; its rows' projections, the
+// layer's weights and the rows' K/V are synthetic, its history the fixture's.
 //
 // fn is Qwen3.8-Flash-Next's GQA-12 attention, whose rows attend past 512
 // complete blocks of four tokens only to the 512 blocks their QSA bitmap
@@ -541,7 +540,6 @@ uint64_t outputDigest(const AttentionFixture &fixture) { return outputDigest(out
 struct RelativeCase final {
   RelativeAttentionRows rows;
   RelativeAttentionWeights weights;
-  RelativeAttentionStaging staging;
   RelativeAttentionWorkspace workspace;
   metal::MetalBuffer output;
   metal::CommandGraph graph;
@@ -559,11 +557,12 @@ void fillNoise(const metal::MetalBuffer &buffer, uint64_t count, uint32_t seed, 
 }
 
 // A relative attention case over a fixture's pages, planned and encoded as
-// Inkling2LoopTarget plans and encodes a layer: a prompt chunk's prepare and
-// attention over the runtime's sequence workspace, or a decode step's single
-// pass over its lanes' workspaces.
+// Inkling2LoopTarget plans and encodes a layer: a prompt chunk's store and
+// attention over the runtime's sequence workspace, or a decode step's
+// attention over its lanes' workspaces; `splits` forces its parts' splits.
 RelativeCase relativeCase(metal::MetalBackend &backend, const AttentionFixture &fixture, bool prefill,
-                          RelativeAttentionVariant variant, const ExecutionPlans &plans) {
+                          RelativeAttentionVariant variant, const ExecutionPlans &plans,
+                          std::optional<uint32_t> splits = std::nullopt) {
   const AttentionFixturePlan &plan = fixture.plan();
   const kv::Layout layout = plan.layout();
   const uint64_t rows = uint64_t{plan.lanes} * plan.rows;
@@ -587,20 +586,23 @@ RelativeCase relativeCase(metal::MetalBackend &backend, const AttentionFixture &
   result.weights = {sharedBuffer<float>(backend, RelativeAttention::kQueryHeads * RelativeAttention::kHeadDimension,
                                         "inkling-query-scale"),
                     sharedBuffer<float>(backend, RelativeAttention::kQueryHeads * states, "inkling-relative-scale"),
-                    sharedBuffer<float>(backend, uint64_t{SPLASH_RELATIVE_ATTENTION_EXTENT} * states, "inkling-bias")};
+                    {sharedBuffer<uint16_t>(backend, RelativeAttention::kBiasTableValues, "inkling-bias"), false}};
   std::fill_n(contents<float>(result.weights.queryScale), RelativeAttention::kQueryHeads * RelativeAttention::kHeadDimension,
               1.0f);
   std::fill_n(contents<float>(result.weights.relativeScale), RelativeAttention::kQueryHeads * states, 1.0f);
-  for (uint32_t index = 0; index < SPLASH_RELATIVE_ATTENTION_EXTENT * states; ++index)
-    contents<float>(result.weights.bias)[index] = 0.5f * noise(index, 8);
+  // A bias of bf16 values, as Inkling-2-Mini's are.
+  std::vector<float> bias(uint64_t{SPLASH_RELATIVE_ATTENTION_EXTENT} * states);
+  for (uint32_t index = 0; index < bias.size(); ++index)
+    bias[index] = std::bit_cast<float>(uint32_t{bfloat16(0.5f * noise(index, 8))} << 16);
+  result.weights.bias.low = RelativeAttention::writeBiasTable(
+      bias, {contents<uint16_t>(result.weights.bias.table), RelativeAttention::kBiasTableValues});
   result.output = sharedBuffer<uint16_t>(
       backend, rows * RelativeAttention::kQueryHeads * RelativeAttention::kHeadDimension, "inkling-output");
-  const AttentionWorkspace capacity =
-      prefill ? RelativeAttention::sequenceWorkspace(layout)
-              : RelativeAttention::stepWorkspace(layout, plan.lanes);
+  const AttentionWorkspace capacity = prefill ? RelativeAttention::sequenceWorkspace(layout)
+                                              : RelativeAttention::stepWorkspace(layout, std::max(plan.lanes, 2u));
   const RelativeAttentionPlan attention =
       RelativeAttention::plan(sequences, layout, plans.calibration().attention, Int8Activations::On, capacity, variant,
-                              prefill ? StepKind::Prefill : StepKind::Decode);
+                              prefill ? StepKind::Prefill : StepKind::Decode, splits);
   const AttentionWorkspace workspace = attention.workspace();
   result.workspace = {backend.allocateBuffer(workspace.partialsBytes, metal::BufferStorage::Private, "inkling-partials"),
                       backend.allocateBuffer(workspace.statisticsBytes, metal::BufferStorage::Private,
@@ -609,22 +611,12 @@ RelativeCase relativeCase(metal::MetalBackend &backend, const AttentionFixture &
                                              "inkling-counters")};
   std::memset(result.workspace.counters.contents(), 0, result.workspace.counters.sizeBytes());
   const SplashKvLayer layer = fixture.pool().layer(plan.geometry.layer);
-  const AttentionOutputRows output{result.rows.projection, result.output};
-  if (!prefill) {
-    (void)RelativeAttention::addDecode(result.graph, attention, result.rows, result.weights, layer,
-                                       fixture.pageTables(), sequences, fixture.rows(), result.workspace, output);
-    return result;
-  }
-  const RelativeAttentionStagingBytes staged = RelativeAttention::stagingBytes(sequences, layout);
-  result.staging = {backend.allocateBuffer(staged.queries, metal::BufferStorage::Private, "inkling-queries"),
-                    backend.allocateBuffer(staged.states, metal::BufferStorage::Private, "inkling-states"),
-                    backend.allocateBuffer(staged.sinks, metal::BufferStorage::Private, "inkling-sinks")};
-  RelativeAttention::addProjection(result.graph, result.rows, result.weights, result.staging, layer,
-                                   fixture.pageTables(), sequences, fixture.rows(), layout, variant);
   const std::vector<AttentionHistory> histories(plan.lanes, {layer});
-  (void)RelativeAttention::addAttention(result.graph, attention, result.staging, result.weights,
-                                        result.workspace.partials, result.workspace.statistics, sequences,
-                                        fixture.pageTables(), histories, fixture.rows(), output);
+  if (attention.storesApart())
+    RelativeAttention::addStore(result.graph, result.rows, layer, fixture.pageTables(), sequences, fixture.rows(), layout);
+  (void)RelativeAttention::addAttention(result.graph, attention, result.rows, result.weights, result.workspace,
+                                        sequences, fixture.pageTables(), histories, fixture.rows(),
+                                        {result.rows.projection, result.output});
   return result;
 }
 
@@ -782,7 +774,7 @@ int main(int argc, const char *argv[]) {
   try {
     if (argc < 2) {
       std::cerr << "usage: attention-sweep METALLIB [--histories LIST] [--rows LIST] "
-                   "[--shapes 27b,35b,122b,fn,flint-window,flint-full,inkling-window,inkling-full] "
+                   "[--shapes 27b,35b,122b,fn,q4,flint-window,flint-full,inkling-window,inkling-full] "
                    "[--lanes LIST] [--verify-rows LIST] [--lane-rows LIST] [--repeat N] [--phases both|verify|prefill] "
                    "[--compare-metallib PATH] [--kv-format int8|bf16|nvfp4] "
                    "[--extent-pages N] [--qsa shared|independent|overlapping|pages|indexer] "

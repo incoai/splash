@@ -37,6 +37,17 @@ inline AttentionWorkspace attentionWorkspace(uint64_t rows, uint32_t headDimensi
 // The fused rows of one tile split's partials, of every KV head and part.
 inline uint64_t slotRows(uint32_t queryHeads) { return uint64_t{kv::kAttentionTileRows} * queryHeads; }
 
+// The most entries a block list holds of `rows` rows that see visibleTokens:
+// the blocks of their history, and where each row selects selectedBlocks (0
+// where the budget is not known) no more than theirs and their tails nor a
+// list's stride.
+inline uint64_t listBlocks(uint64_t visibleTokens, uint32_t rows, uint32_t selectedBlocks) {
+  const uint64_t history = (visibleTokens + SPLASH_ATTENTION_BLOCK_TOKENS - 1) / SPLASH_ATTENTION_BLOCK_TOKENS;
+  if (!selectedBlocks) return history;
+  return std::min({history, rows * (uint64_t{selectedBlocks} + 1),
+                   uint64_t{kv::attentionListStride(selectedBlocks)}});
+}
+
 // The pages a tile that sees visibleTokens reads: with a window of
 // windowTokens keys before each row, no more than its window's.
 inline uint64_t readPages(uint64_t visibleTokens, uint32_t windowTokens) {
@@ -54,8 +65,9 @@ inline uint64_t readPages(uint64_t visibleTokens, uint32_t windowTokens) {
 // kAttentionSequenceSplits: taking a tile's splits ran a sequence of two to
 // four tiles up to 9% slower (on an M6 at 128K tokens). With a window, no
 // more than the pages it reads (a split each). It depends on the sequence
-// alone, so batching never changes a prompt chunk's partition; the dense lanes
-// of a decode step of several take the device's picks, at most these
+// alone; a command's dense sequences that share the GPU split by what they all
+// read instead: a prompt chunk's that run in parts (chunkSplits), and the lanes
+// of a decode step of several, which take the device's picks, at most these
 // (PagedAttention::addStepSplits).
 inline constexpr uint32_t kSharedSplits = 32;
 inline constexpr uint32_t kTilePagesPerSplit = 16;
@@ -67,6 +79,76 @@ inline uint32_t attentionSplits(uint32_t tiles, uint64_t pages, uint32_t windowT
                                         kv::kAttentionMaximumSplits)
                  : std::clamp<uint64_t>(pages / pagesPerSplit, fewest, most));
   return windowTokens ? std::min(splits, kv::windowAttentionPages(windowTokens)) : splits;
+}
+
+// The threadgroups of a chunk's parts a GPU of `cores` cores keeps resident, of
+// which a head of fewer dimensions, in fewer simdgroups, leaves it room for as
+// many more.
+inline uint64_t residentParts(const ChunkPartCosts &part, uint32_t cores, uint32_t headDimension) {
+  return std::max<uint64_t>(uint64_t{part.residentPerFourCores} * 256 / headDimension * cores / 4, 1);
+}
+
+// The history splits of one of a dense prompt chunk's sequences, whose `groups`
+// parts (metal/abi/PagedAttention.h), of every KV head, read `pages` pages
+// each: the count, from `fewest` to at most `most`, whose modeled time is least
+// on `cores` cores, the fewest of equals. `work` is the pages all the chunk's
+// parts read, every sequence's, by which a sequence that has the GPU alone
+// splits to fill it and one of many takes its share: the time is that of as
+// many sequences like it as read `work` pages. Their splits run in waves of the
+// threadgroups the GPU keeps resident, the last wave of the rest: a wave takes
+// a split's fixed time and each of its pages a page's, more for every other
+// threadgroup on its busiest core, by the simdgroups of its head's dimensions;
+// and each sequence of several splits takes a reduce of its own, which combines
+// them.
+inline uint32_t chunkSplits(const ChunkPartCosts &part, uint32_t cores, uint32_t headDimension, uint64_t groups,
+                            uint64_t pages, uint64_t work, uint32_t fewest, uint32_t most) {
+  if (!cores) return 1;
+  const uint64_t resident = residentParts(part, cores, headDimension), parts = (work + pages - 1) / pages;
+  const auto wave = [&](uint64_t live, uint64_t per) {
+    const uint64_t others = (live + cores - 1) / cores - 1;
+    return part.splitNs + per * (part.pageNs + others * part.corePageNs * headDimension / 256);
+  };
+  uint32_t best = std::min(fewest, most);
+  uint64_t least = std::numeric_limits<uint64_t>::max();
+  for (uint32_t splits = best; splits <= std::min<uint64_t>(most, pages); ++splits) {
+    const uint64_t per = (pages + splits - 1) / splits, threadgroups = parts * splits;
+    // A count of which not every split reads takes as long as a smaller one.
+    if ((pages + per - 1) / per != splits) continue;
+    const uint64_t rest = threadgroups % resident;
+    const uint64_t ns = threadgroups / resident * wave(resident, per) + (rest ? wave(rest, per) : 0) +
+                        (splits > 1 ? (part.reduceNs + splits * part.combineNs) * parts / groups : 0);
+    if (ns < least) {
+      best = splits;
+      least = ns;
+    }
+  }
+  return best;
+}
+
+// How a dense prompt chunk's sequence of `groups` parts, of every KV head, reads
+// `pages` pages of history that fill two of the runs the GPU's caches hold
+// (AttentionPlan::passPages): run by run where its parts fill the GPU's resident
+// threadgroups one and a half times, since the parts that start as others end
+// would read a longer one again from memory. From four times on the runs are
+// passes, of all its parts each; fewer waves lose more to the last of each
+// pass, which leaves some of the GPU idle, and take at least as many splits
+// instead. Of chunks of 1 to 512 rows after 8K to 128K tokens on a 32-core M5
+// Max, a 16-core M5 Pro and a 12-core M6, 454 cases, these picks took 1.7%
+// longer on average than the fastest of every count of splits and of passes;
+// without the splits' bound 1.9% and on the M6 2.4%, with passes from two waves
+// on 2.3%, and with the splits alone 2.9%. The last pass reads what is left of a
+// history of more passes than a byte counts.
+struct ChunkRuns final {
+  uint32_t passes = 1;
+  uint32_t fewestSplits = 1;
+};
+inline ChunkRuns chunkRuns(const ChunkPartCosts &part, uint32_t cores, uint32_t headDimension, uint32_t groups,
+                           uint64_t pages, uint32_t passPages) {
+  const uint64_t resident = residentParts(part, cores, headDimension);
+  if (!passPages || !cores || 2 * uint64_t{groups} < 3 * resident || pages < 2 * uint64_t{passPages}) return {};
+  const auto runs =
+      static_cast<uint32_t>(std::min<uint64_t>(pages / passPages, std::numeric_limits<uint8_t>::max()));
+  return groups < 4 * resident ? ChunkRuns{.fewestSplits = runs} : ChunkRuns{.passes = runs};
 }
 
 // The command's sequences' bounds and staging: each sequence's first staged
@@ -130,6 +212,15 @@ inline void placeTiles(kv::AttentionParams &params, uint32_t d, uint32_t first, 
   std::fill_n(params.tile_sequence + first, tiles, static_cast<uint8_t>(d));
 }
 
+// Gives sequence d of a chunk's dispatch the places from `first` to `end`, an
+// entry's first each (SplashAttentionChunkParams): its first_tile, and their
+// entries of place_sequence.
+inline void placeParts(SplashAttentionChunkParams &params, uint32_t d, uint32_t first, uint32_t end) {
+  params.attention.sequence[d].first_tile = first;
+  std::fill(params.place_sequence + (first >> params.entry_shift), params.place_sequence + (end >> params.entry_shift),
+            static_cast<uint8_t>(d));
+}
+
 // A dense dispatch's splits (SplashAttentionSplits) as its host lists them,
 // its sequences' tiles and split counts placed: those of every part of its
 // tiles, every part's first, then the second of every part that takes two, and
@@ -188,16 +279,14 @@ inline bool sameLayer(SplashKvLayer a, SplashKvLayer b) {
 // Gathers a plan's sequences (in row order) into `dispatches` while their
 // tiles' splits fit `workspaceSlots` tile splits and their tiles a
 // dispatch's (SPLASH_ATTENTION_DISPATCH_TILES), so that no sequence's
-// partition depends on another's; returns the dispatches. Each split of a
-// tile takes `splitSlots` slots (a relative attention single pass's two).
+// partition depends on another's; returns the dispatches.
 inline uint32_t groupDispatches(std::span<const AttentionPlan::Sequence> sequences, uint32_t workspaceSlots,
-                                std::array<AttentionPlan::Dispatch, SPLASH_MAXIMUM_BATCH_WIDTH> &dispatches,
-                                uint32_t splitSlots = 1) {
+                                std::array<AttentionPlan::Dispatch, SPLASH_MAXIMUM_BATCH_WIDTH> &dispatches) {
   uint32_t count = 0;
   for (uint32_t s = 0; s < sequences.size(); ++s) {
     const AttentionPlan::Sequence &sequence = sequences[s];
     const uint32_t tiles = kv::attentionTiles(sequence.rows) - sequence.firstTile;
-    const uint32_t slots = tiles * sequence.splits * splitSlots;
+    const uint32_t slots = tiles * sequence.splits;
     if (slots > workspaceSlots)
       throw std::invalid_argument("the attention workspace holds no sequence's splits");
     // A sequence that does not fit the last dispatch starts the next.

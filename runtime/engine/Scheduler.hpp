@@ -27,12 +27,13 @@ enum class Phase : uint8_t {
   Failed,
 };
 
-// What the scheduler plans with: decode's share of contended prefill time,
-// the time G a prefill unit may take while lanes of its priority or a higher
-// one decode, the most of a contended unit's time its commands' fixed part
-// may take (unitMilliseconds), the share of prefill time overdue long prompts
-// may lead, the time a decode cycle may take beside a prefill of its priority
-// or a higher one, and what one prefill command of the model may hold.
+// What the scheduler plans with: decode's share of contended prefill time, the
+// time G a prefill unit may take while lanes of its priority or a higher one
+// decode, the most of a contended unit's time its commands' fixed part may
+// take, a long prompt's while others wait (unitMilliseconds), the share of
+// prefill time overdue long prompts may lead, the time a decode cycle may take
+// beside a prefill of its priority or a higher one, and what one prefill
+// command of the model may hold.
 struct SchedulerConfig final {
   double decodeShare = 0.5;
   double decodeGapMilliseconds = 500.0;
@@ -127,9 +128,10 @@ struct SchedulerSnapshot final {
   std::array<uint64_t, model::ExecutionLimits::maximumBatchWidth>
       decodeBatchesByWidth{};
   // The decode gap target contended prefill work is sized by (G), the time
-  // contended prefill units are cut to now (Scheduler::unitMilliseconds), the
-  // share of prefill time overdue long prompts may lead, and the time a decode
-  // cycle may take beside such prefill (infinite for none).
+  // contended prefill units are cut to now, a long prompt's while others wait
+  // (Scheduler::unitMilliseconds), the share of prefill time overdue long
+  // prompts may lead, and the time a decode cycle may take beside such prefill
+  // (infinite for none).
   double decodeGapTargetMilliseconds = 0.0, unitTargetMilliseconds = 0.0, longPromptShare = 0.0,
          decodeCycleBoundMilliseconds = 0.0;
   // The wall time of each prefill unit, a command or one pass of it, that ran
@@ -159,16 +161,16 @@ struct SchedulerSnapshot final {
   std::array<Units, kUnitCauses> units{};
 };
 
-// What a prefill command that runs whole, as no group does, costs: a fixed
-// part, a part a row and a part a query-key pair over its attention layers
-// (CommandWork::attentionPairs), fitted as model::CostLine fits a decode
-// cycle's rows, over one more regressor: least squares over the latest such
-// commands, each weighing kDecay times the next (about the last 33), the
-// fixed part and the pair's part shrunk toward none as much as kPriorCommands
-// commands spread by a tile's rows and pairs would pull them, a command
-// counted at most twice the larger of its line's price and the mean. Where
-// their rows barely vary, which leaves the fixed part to the prior, the line
-// runs through their mean at about none of it.
+// What a prefill command costs: a fixed part, a part a row and a part a
+// query-key pair over its attention layers (CommandWork::attentionPairs),
+// fitted as model::CostLine fits a decode cycle's rows, over one more
+// regressor: least squares over the latest such commands, each weighing kDecay
+// times the next (about the last 33), the fixed part and the pair's part shrunk
+// toward none as much as kPriorCommands commands spread by a tile's rows and
+// pairs would pull them, a command counted at most twice the larger of its
+// line's price and the mean. Where their rows barely vary, which leaves the
+// fixed part to the prior, the line runs through their mean at about none of
+// it.
 class PrefillCost final {
 public:
   struct Line final {
@@ -195,25 +197,29 @@ private:
 // an overdue request, which leads, the oldest first: one that turns of its
 // priority serving later arrivals and not it, each a prefill command and the
 // decode cycles before it, took overdueAfter() from while it waited, with a
-// lane or for one, less its rows' share of the time of the
-// turns that served it; at one lane every request. A long prompt, one a
-// command of its own leaves short of its end, is overdue only while the units
-// overdue long prompts lead ahead of lanes that would lead them otherwise,
-// ready lanes or starts left waiting with a lane free or a lower priority's to
-// take, stay within the long-prompt share (SchedulerConfig::longPromptShare),
-// however many wait; none at one lane, where a prompt holds the only lane, and
-// there prompts start in arrival order. A group command, whose target streams
-// experts or whose leader has or may gain Index pages, holds up to the model's
-// command rows, contended or not, and runs in layer passes: as many as the last
-// command's measured time at these rows and attention pairs takes of G, every
-// pass before any command was measured. Any other command runs whole: a chunk,
-// or while a lane of its priority or a higher one decodes (contended), the
-// leader's rows its commands' cost line puts within G at its depth, or
-// within the longer time its fixed part takes the fixed share of
-// (SchedulerConfig::prefillFixedShare), with the Neural Engine FFN split
-// never fewer than its least rows, or the rest of its prompt (cutRows). A
-// promoted lane leads or joins with at most a chunk while a request of a
-// higher own priority waits to prefill (bounded).
+// lane or for one, less its rows' share of the time of the turns that served
+// it. That is for each other lane, of eight at most, what the rest of its own
+// prompt takes to prefill, two minutes in all at most, or where longer, and for
+// a promoted request (promoteStarved) always, a unit of G and the decode it
+// owes; at one lane every request is overdue. A long prompt, one a command of
+// its own leaves short of its end, is overdue only while the units overdue long
+// prompts lead ahead of lanes that would lead them otherwise, ready lanes or
+// starts left waiting with a lane free or a lower priority's to take, stay
+// within the long-prompt share (SchedulerConfig::longPromptShare), however many
+// wait; none at one lane, where a prompt holds the only lane, and there prompts
+// start in arrival order.
+// A group command, whose target streams experts or whose leader has or may gain
+// Index pages, holds up to the model's command rows, contended or not, and runs
+// in layer passes: as many as the last command's measured time at these rows
+// and attention pairs takes of G, every pass before any command was measured.
+// Any other command runs whole: a chunk, or while a lane of its priority or a
+// higher one decodes (contended), the leader's rows its commands' cost line
+// puts within G at its depth, or, unless it is a long prompt not promoted and
+// no other request waits to prefill, within the longer time its fixed part
+// takes the fixed share of (SchedulerConfig::prefillFixedShare), with the
+// Neural Engine FFN split never fewer than its least rows, or the rest of its
+// prompt (cutRows). A promoted lane leads or joins with at most a chunk while a
+// request of a higher own priority waits to prefill (bounded).
 // A lane joins with the rows that spare it a command of its own where the
 // command's rows, those its chunks end with empty included, its time where it
 // is contended, lanes past a chunk, Index-page lanes and attention pairs
@@ -233,6 +239,13 @@ public:
   // overdue (overdueAfter): 63 at 64 lanes would hold a prompt back 47 s at
   // the default G and decode share.
   static constexpr uint32_t kOvertakeLanes = 8;
+  // The most time later arrivals' turns take from a request before it is
+  // overdue, however long its prompt (overdueAfter): some five times a 16K
+  // prompt's prefill on the 48 GB M5 Pro's 27B. Without it a prompt of 128K
+  // there would wait out half an hour of them, and any long prompt as long
+  // where only commands of a few rows have run, whose time a row says nothing
+  // of a chunk's.
+  static constexpr double kMostOvertakenMilliseconds = 120'000.0;
 
   Scheduler(SchedulerConfig config, const model::PrefillWorkSource &work);
   // What one prefill command may hold from the next plan on, before any
@@ -376,6 +389,7 @@ private:
     // again the rows it runs that ran before it, and none it runs that were
     // counted and never ran.
     uint32_t rowsCounted = 0;
+    [[nodiscard]] bool promoted() const noexcept { return spec.priority != own; }
   };
 
   // A prefill lane as planning weighs it.
@@ -425,13 +439,22 @@ private:
   // The most rows a command of the lane alone holds: the model's command
   // rows where it groups, else a chunk.
   [[nodiscard]] uint32_t groupRows(const Lane &lane) const;
-  // A full batch's other lanes' turns, of at most kOvertakeLanes lanes, each
-  // a unit of G, whatever time contended units are cut to (unitMilliseconds),
-  // and the decode it owes: a request later arrivals' turns took so long from
-  // is overdue.
-  [[nodiscard]] double overdueAfter() const noexcept {
-    return (std::min(config_.limits.lanes, kOvertakeLanes) - 1) * config_.decodeGapMilliseconds * (1.0 + decodeShare_);
-  }
+  // The time later arrivals' turns take from the lane's request before it is
+  // overdue: for each other lane of a full batch, of at most kOvertakeLanes
+  // lanes, what the rest of its own prompt takes to prefill, in all at most
+  // kMostOvertakenMilliseconds, or where longer a unit of G, whatever time
+  // contended units are cut to (unitMilliseconds), and the decode it owes. So
+  // a prompt waits for later ones by its own length. Counted in units of G
+  // alone, an agent's turn led after some two commands of the 48 GB M5 Pro's
+  // 27B, 1.7 s each at the median, and a 16K prompt took its share of prefill
+  // from its first seconds on, though its first token waits for its last
+  // command and an early one brings it no sooner. A promoted request waits out
+  // the units alone: its promotion buys one command and starts the wait over,
+  // so that by its own length a long prompt would wait two minutes for each.
+  [[nodiscard]] double overdueAfter(const Lane &lane) const;
+  // The time the line puts on the rest of the lane's prompt in commands of its
+  // own: the groups' line where it runs in them, once a group ran.
+  [[nodiscard]] double restMilliseconds(const Lane &lane) const;
   // The rows of an uncontended command of the lane: a chunk, or a group's.
   [[nodiscard]] uint32_t ownRows(const Lane &lane) const;
   // Whether the lane's prompt is long: a command of its own leaves it short
@@ -451,8 +474,8 @@ private:
   // scaled up by these rows and pairs where more, never down (a command's
   // fixed part does not shrink with its rows); every layer its own pass
   // before any command was measured. Its later passes may be sized from its
-  // own passes (nextPass). Passes keep this pricing for now, not the cost
-  // line's (PrefillCost), which no group's command feeds.
+  // own passes (nextPass). Passes keep this pricing for now, not their cost
+  // line's (groupCost_).
   [[nodiscard]] uint32_t passesFor(std::span<const model::PrefillLane> lanes, bool group) const;
   // The fewest passes of `layers` layers whose every pass holds no more
   // layers than fit in G at `layerMilliseconds` a layer, at least one.
@@ -468,20 +491,24 @@ private:
   // `milliseconds` for a lane at `lane`'s position, its rows aside; none
   // where no tile fits.
   [[nodiscard]] uint32_t rowsWithin(model::PrefillLane lane, double milliseconds, uint32_t most) const;
-  // The time a contended unit is cut to: G, or where its line's fixed part
-  // would take more than the fixed share of G, the time it takes that share
-  // of, so that the part a prompt pays with each unit stays a bounded share of
-  // its prefill.
+  // The time a contended unit is cut to, but G for a long prompt's while no
+  // other request waits and it is not promoted (planPrefill): G, or where its
+  // line's fixed part would take more than the fixed share of G, the time it
+  // takes that share of, so that the part a prompt pays with each unit stays a
+  // bounded share of its prefill.
   [[nodiscard]] double unitMilliseconds() const;
+  // Whether another request, of any priority, waits to prefill, with a lane or
+  // for one.
+  [[nodiscard]] bool othersWait(const Request &leader) const;
   // A contended unit's rows for `leader`, of at most `most` (its own rows,
   // which the pair bound may halve), and what sized them: the rest of its
-  // prompt where the line puts that within a tenth past the unit's time
+  // prompt where the line puts that within a tenth past the unit's `time`
   // (unitMilliseconds), two even halves of it in turn where two units hold
   // it and each holds the Neural Engine split's least rows, else a unit, the
   // most whole tiles the line puts within that time at its depth, never
   // fewer than the floor, or the rest where that unit would leave fewer than
   // the split's least rows of it.
-  [[nodiscard]] std::pair<uint32_t, UnitCause> cutRows(const Lane &leader, uint32_t most) const;
+  [[nodiscard]] std::pair<uint32_t, UnitCause> cutRows(const Lane &leader, uint32_t most, double time) const;
   // The resident prefill lanes a plan may serve: those it is not made
   // without, that did not end and that no command between its passes holds,
   // whose next pass is their next work.
@@ -563,9 +590,11 @@ private:
   // group's passes are sized from.
   Measured command_;
   std::optional<Measured> measured_;
-  // The cost lines below the faster path's least rows and from them
-  // (lineOf), and the unit in flight.
+  // The cost lines of commands that run whole, below the faster path's least
+  // rows and from them (lineOf), and of groups, which price a waiting group's
+  // rest (restMilliseconds) and size no pass; and the unit in flight.
   std::array<PrefillCost, 2> costs_;
+  PrefillCost groupCost_;
   Unit unit_;
   SchedulerSnapshot counters_;
   model::FineLatencyHistogram contendedPrefill_;

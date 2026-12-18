@@ -92,14 +92,14 @@ template <class Layout, class Layer> struct QwenTargetWeights final : QwenTarget
 // store such a step in (ops::stagedStorageRows, ops::matrixStorageRows), its
 // rows on the staged tile and its row groups, past 32 rows the int8 tiles'
 // groups of 32 (96 rows at five lanes, 128 at seven), and the matrix tile's
-// 16-row fragments; past the staged tile's rows the prefill tiles' whole tiles
-// (ops::prefillStorageRows), which hold the int8 tiles' groups of 32 and the
-// matrix tile's fragments there too: the decode arena's row and target step
-// tensors, and a target's own step scratch (Qwen4Steps).
+// 16-row fragments; past its one row group the prefill tile's whole 32
+// (ops::prefillStorageRows), which hold all of those but the staged tile's
+// groups: the decode arena's row and target step tensors, and a target's own
+// step scratch (Qwen4Steps).
 [[nodiscard]] constexpr uint32_t stepStorageRows(uint32_t rows) noexcept {
   if (rows > ops::kMaximumStagedRows) return ops::prefillStorageRows(rows);
   return std::max({ops::stagedStorageRows(rows, false), ops::stagedStorageRows(rows, false, true),
-                   ops::matrixStorageRows(rows)});
+                   rows > ops::kMatrixGroupRows ? ops::prefillStorageRows(rows) : ops::matrixStorageRows(rows)});
 }
 static_assert(stepStorageRows(ExecutionLimits::stepRows(ExecutionLimits::maximumBatchWidth)) <=
                   ExecutionLimits::prefillTokenBudget,
@@ -139,6 +139,9 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   // Whether the blocks' experts take the int8 prefill passes: their routing
   // and formats (ops::moeInt8Experts), and resident (RuntimeGeometry::from).
   bool moeInt8Experts = false;
+  // Whether the blocks' experts decode by grid lookups
+  // (ops::moeGridLookupExperts).
+  bool moeGridLookupExperts = false;
   bool moeTrellisExperts = false;
   // Whether a runtime LoRA adapter updates a block's shared expert, which the
   // target then runs as a dense FFN beside the MoE passes on scratch rows of
@@ -148,6 +151,7 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   [[nodiscard]] ops::MoeShape moeShape() const noexcept {
     ops::MoeShape shape = moeBlockShape();
     shape.int8Experts = moeInt8Experts;
+    shape.gridLookupExperts = moeGridLookupExperts;
     shape.trellisExperts = moeTrellisExperts;
     return shape;
   }
@@ -318,7 +322,6 @@ struct QwenTargetPrefillBuffers final {
   metal::MetalBuffer normalized;
   metal::MetalBuffer captured;
   metal::MetalBuffer gdnPacked;
-  metal::MetalBuffer gdnQueries;
   metal::MetalBuffer gdnKeys;
   metal::MetalBuffer gdnValues;
   metal::MetalBuffer gdnDecay;

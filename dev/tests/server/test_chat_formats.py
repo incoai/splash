@@ -845,8 +845,8 @@ class FlintTokenizerContractTests(unittest.TestCase):
             ),
         )
         self.assertEqual((FLINT.call_open_id, FLINT.call_syntax), (150010, GLM_ARGS))
-        self.assertFalse(FLINT.calls_end_reasoning)
-        self.assertTrue(QWEN.calls_end_reasoning)
+        self.assertFalse(FLINT.calls_in_reasoning)
+        self.assertTrue(QWEN.calls_in_reasoning)
 
 
 class FlintPromptTests(unittest.TestCase):

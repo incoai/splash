@@ -231,7 +231,8 @@ GDN_SCAN_PREFILL_ENTRY(prefill_gdn_scan_vh64, 16, 64, 128)
 
 // Prepares one token of one key head: causal convolution, SiLU, q/k RMS
 // normalization, value-head gates and (from the first token) convolution carry.
-// Round q/k to bf16 before applying the 1/128 and 1/sqrt(128) scales.
+// Round q/k to bf16 before applying the 1/128 and 1/sqrt(128) scales. They go
+// to their rows, or for a scan in blocks to its blocks (GDNPrefillParams).
 template <uint KeyHeads, uint ValueHeads, uint HeadDim, uint ConvDim,
           uint PackedWidth>
 inline void gdn_prepare_prefill_phase(
@@ -277,11 +278,18 @@ inline void gdn_prepare_prefill_phase(
               kRmsEpsilon);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  const ulong key_row = ulong(token) * KeyWidth;
-  q[key_row + query_channel] =
-      bfloat(float(bfloat(query * reductions[0])) * 0.0078125f);
-  k[key_row + query_channel] =
-      bfloat(float(bfloat(key * reductions[4])) * 0.08838834765f);
+  device bfloat *query_row = q + ulong(token) * KeyWidth + query_channel,
+                *key_row = k + ulong(token) * KeyWidth + query_channel;
+  if (params.key_blocks) {
+    constexpr uint Rows = SPLASH_GDN_BLOCK_ROWS, Block = 2 * Rows * HeadDim;
+    static_assert(Block * 2 == SPLASH_GDN_KEY_BLOCK_BYTES, "a key head's block of keys and queries");
+    const uint block = token / Rows;
+    device bfloat *rows = block == (params.tokens - 1) / Rows ? q : k + ulong(block) * KeyHeads * Block;
+    key_row = rows + key_head * Block + token % Rows * HeadDim + thread_index;
+    query_row = key_row + Rows * HeadDim;
+  }
+  *query_row = bfloat(float(bfloat(query * reductions[0])) * 0.0078125f);
+  *key_row = bfloat(float(bfloat(key * reductions[4])) * 0.08838834765f);
   for (uint head = 0; head < HeadsPerKey; ++head) {
     const uint channel = value_channel + head * HeadDim;
     v[ulong(token) * ValueWidth + channel - 2 * KeyWidth] =

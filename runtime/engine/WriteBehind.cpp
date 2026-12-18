@@ -83,7 +83,18 @@ bool WriteBehind::inUse(uint64_t block) const noexcept {
   return !cache_.persistent() && cache_.stateInUse(block);
 }
 
+void WriteBehind::followUse(double now) {
+  if (uses_.empty() || now - uses_.back().at >= 60'000.0)
+    uses_.push_back({now, cache_.recency()});
+  const double idle = now - kIdleMilliseconds;
+  while (uses_.size() > 1 && uses_[1].at <= idle)
+    uses_.pop_front();
+  if (uses_.front().at <= idle)
+    cache_.idleSince(uses_.front().recency);
+}
+
 bool WriteBehind::run(double now, uint64_t demandBytes, bool claimWaiting) {
+  followUse(now);
   copying_ = cache_.persistent() || demandBytes != 0;
   stopped_ = Stop::None;
   if (!copying_)

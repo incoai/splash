@@ -284,11 +284,10 @@ struct Inkling2LoopLayout final : QwenHybridLayout {
   [[nodiscard]] constexpr std::array<ops::RelativeAttentionVariant, 2> relativeAttention() const noexcept {
     return {fullAttention(), slidingAttention()};
   }
-  // A later pass's layers' inputs pass through message gates, and every
-  // layer's mix its block residual (below), whose decode kernels follow a
-  // step's rows (ops::ExecutionPlans::decodeRowClasses).
+  // A later pass's layers' inputs pass through message gates (below), whose
+  // decode kernels follow a step's rows
+  // (ops::ExecutionPlans::decodeRowClasses).
   [[nodiscard]] constexpr bool messageGates() const noexcept { return loopPasses > 1; }
-  [[nodiscard]] constexpr bool blockResidualMixes() const noexcept { return true; }
 
   // Its weight layers, and the loop: weight layers loopFirstLayer to
   // loopEndLayer - 1 run loopPasses times a token, with their weights shared;
@@ -491,7 +490,7 @@ static_assert([] {
 // [loopGateRank, 2 hiddenSize] of the unweighted norms of the input and of
 // the message side by side, forget and gain [hiddenSize, loopGateRank] of
 // that; F32 or BF16 rows as stored (a quantized gate's F32 values), which the
-// fused gate kernels read (ops::MessageGate).
+// gates' kernels read (ops::MessageGate).
 struct Inkling2LoopGateWeights final {
   ops::Projection down;
   ops::Projection forget;
@@ -506,7 +505,7 @@ struct Inkling2LoopMessageWeights final {
   std::array<Inkling2LoopGateWeights, 4> gates;
 };
 
-// A call of fused message gates (ops::MessageGate), gates [first, end) of a
+// A call of message gates (ops::MessageGate), gates [first, end) of a
 // loop layer's (Inkling2LoopMessageWeights::gates): the kernels take a call's
 // weights in one format, so a source that stores them in two is planned with
 // the call's BF16 rows widened to F32.
