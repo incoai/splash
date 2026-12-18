@@ -1596,6 +1596,11 @@ upstream fixtures are in `dev/tests/fixtures/chat_templates/`.
 
 ## Custom chat templates
 
+On the Mac app's Server screen, right-click the model (or hover over its row
+and click **…**) and select **Choose Chat Template…**. Pick a Jinja file.
+The change takes effect the next time that model starts. To switch back,
+open the same menu and select **Chat Template → Use Default Chat Template**.
+
 `--chat-template-file FILE`, of `splash serve` or the server, names a UTF-8
 Jinja file that every request renders with, in place of every template the
 tokenizer defines, `tool_use` included; without it, the tokenizer's templates
