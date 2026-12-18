@@ -137,7 +137,9 @@ struct SystemScreenCapture: ScreenCapturing {
 
     private static func jpegData(_ image: CGImage) -> Data? {
         let representation = NSBitmapImageRep(cgImage: image)
-        return representation.representation(using: .jpeg, properties: [.compressionFactor: 0.8])
+        // 0.65 keeps UI text legible while cutting each turn's image, and the model's
+        // reading time, noticeably.
+        return representation.representation(using: .jpeg, properties: [.compressionFactor: 0.65])
     }
 }
 
