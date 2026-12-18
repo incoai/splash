@@ -577,10 +577,13 @@ thinking](server.md#strict-thinking)).
 
 The grammar holds each call to the template's layout and an offered tool's
 name, and a strict tool's arguments to its schema; other tools' arguments stay
-free. A strict tool's parameters come in schema order, as OpenAI's strict mode
-writes them, which requires every field; an optional field written after a
-later one cannot be placed. A Responses tool that omits `strict` is not
-strict.
+free. A strict tool's call follows the order of `properties` in its schema.
+Once the call emits a later parameter, it cannot go back to a skipped one.
+In Messages, a parameter listed only in `input_schema.properties` can be
+omitted even if the prompt asks for it. To require a limit such as
+`max_results` on every call, include its name in `input_schema.required`.
+OpenAI's strict mode requires every field. A Responses tool that omits
+`strict` is not strict.
 
 The model writes each argument as text, which converts by the JSON types the
 tool declares for that parameter. A type name reads whatever its case and the
