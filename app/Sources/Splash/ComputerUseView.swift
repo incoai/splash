@@ -9,6 +9,7 @@ struct ComputerUseView: View {
     @Bindable var store: ComputerUseStore
     let onClose: () -> Void
     @State private var bubble: Bubble?
+    @State private var contentHeight: CGFloat = 120
 
     private struct Bubble: Equatable {
         let id = UUID()
@@ -58,7 +59,14 @@ struct ComputerUseView: View {
             }
         }
         .padding(12)
-        .background(WindowSizingView(trigger: "\(bubble?.id.uuidString ?? "")-\(store.permissions.isReady)-\(store.log.count)"))
+        .background {
+            GeometryReader { proxy in
+                Color.clear
+                    .onAppear { contentHeight = proxy.size.height }
+                    .onChange(of: proxy.size.height) { _, height in contentHeight = height }
+            }
+        }
+        .background(WindowSizingView(height: contentHeight))
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20))
         .overlay { RoundedRectangle(cornerRadius: 20).strokeBorder(.separator) }
         .onAppear { store.refreshPermissions() }
@@ -280,31 +288,43 @@ struct ComputerUseView: View {
 /// Resizes the panel window to the overlay's fitting height, anchored at its top edge, so the
 /// panel is small until a message bubble appears.
 private struct WindowSizingView: NSViewRepresentable {
-    /// Changes whenever the fitting height may have changed, which makes `updateNSView` run.
-    var trigger: String
+    /// The content's reported height; changing it makes `updateNSView` run.
+    var height: CGFloat
 
     func makeNSView(context: Context) -> NSView {
         let view = NSView()
+        objc_setAssociatedObject(view, &Self.heightKey, NSNumber(value: Double(height)), .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
         DispatchQueue.main.async { Self.resize(view) }
         return view
     }
 
     func updateNSView(_ view: NSView, context: Context) {
+        objc_setAssociatedObject(view, &Self.heightKey, NSNumber(value: Double(height)), .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
         DispatchQueue.main.async { Self.resize(view) }
     }
 
     private static func resize(_ view: NSView) {
-        guard let window = view.window, let content = window.contentView else { return }
-        let size = content.fittingSize
-        guard size.height > 0, abs(window.frame.height - size.height) > 1 else { return }
+        guard let window = view.window else { return }
+        // The height the view last reported, passed through the representable's update.
+        let target = Self.targetHeight(for: view)
+        guard target > 0, abs(window.frame.height - target) > 1 else { return }
         let top = window.frame.maxY
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0.25
-            window.animator().setFrame(NSRect(x: window.frame.minX, y: top - size.height,
-                                              width: window.frame.width, height: size.height),
+            window.animator().setFrame(NSRect(x: window.frame.minX, y: top - target,
+                                              width: window.frame.width, height: target),
                                        display: true)
         }
     }
+
+    private static func targetHeight(for view: NSView) -> CGFloat {
+        // The representable's height is stored on its layer-less view via accessibility label
+        // avoided: read it from the associated value set in updateNSView.
+        if let value = objc_getAssociatedObject(view, &heightKey) as? NSNumber { return CGFloat(value.doubleValue) }
+        return view.window?.contentView?.fittingSize.height ?? 0
+    }
+
+    private static var heightKey: UInt8 = 0
 }
 
 /// A transparent AppKit view over the overlay's top strip: pressing and dragging it moves the
