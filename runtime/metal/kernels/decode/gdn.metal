@@ -9,12 +9,11 @@
 // leave, as the next step's prologue carries them, in `fold`, a cached
 // state's cell: the rows at the lane cell's offsets, the recurrent state as
 // the codes ops::StateCodec makes of it as the lane's cell would store it
-// (the codec's arithmetic, common/state_codec.h, on the values the scan's
-// lanes hold), or as the lane's cell would hold it with Exact
-// (--cached-states exact). Nothing when the path holds fewer rows.
+// (the codec's arithmetic, common/state_codec.h, on the values the fold's
+// lanes hold, gdn_first_column), or as the lane's cell would hold it with
+// Exact (--cached-states exact). Nothing when the path holds fewer rows.
 // Grid {value heads, layers}.
-template <uint KeyHeads, uint ValueHeads, uint HeadDim, uint ConvDim,
-          uint RowsInFlight, class State, bool Exact = false>
+template <uint KeyHeads, uint ValueHeads, uint HeadDim, uint ConvDim, class State, bool Exact = false>
 inline void gdn_fold_phase(device const uchar *state, device uchar *fold,
                            device uchar *tape, device const uint *retained_rows,
                            constant GDNFoldParams &params, uint2 group,
@@ -23,7 +22,7 @@ inline void gdn_fold_phase(device const uchar *state, device uchar *fold,
   constexpr uint HeadsPerKey = ValueHeads / KeyHeads;
   constexpr uint KeyWidth = KeyHeads * HeadDim;
   constexpr uint KvWidth = KeyWidth + ValueHeads * HeadDim;
-  constexpr uint Batches = HeadDim / kDecodeSimdgroups;
+  constexpr uint Steps = 4, Columns = HeadDim / Steps;
   const uint rows = params.rows, path = retained_rows[0];
   if (uint(popcount(path)) < rows)
     return;
@@ -60,30 +59,26 @@ inline void gdn_fold_phase(device const uchar *state, device uchar *fold,
                                                        ulong(layer) * params.codes_layer_bytes);
   device bfloat *scales =
       reinterpret_cast<device bfloat *>(codes + state_codec_scales_offset(ValueHeads * HeadDim, HeadDim));
-  const auto base = [&](uint value_dim) {
-    return (ulong(value_head) * HeadDim + value_dim) * HeadDim + lane * 4;
-  };
-  for (uint batch = 0; batch < Batches; batch += RowsInFlight) {
-    uint value_dim[RowsInFlight];
-    float values[RowsInFlight][4];
-    for (uint r = 0; r < RowsInFlight; ++r) {
-      value_dim[r] = (batch + r) * kDecodeSimdgroups + simd_group;
-      for (uint i = 0; i < 4; ++i)
-        values[r][i] = float(state_in[base(value_dim[r]) + i]);
-    }
-    gdn_fold_rows<HeadDim, SPLASH_TARGET_VERIFY_ROWS, RowsInFlight>(values, pending, rows, value_dim, lane);
-    for (uint r = 0; r < RowsInFlight; ++r)
+  const sgmatrix::Lane at = sgmatrix::lane_map(lane);
+  const uint column = gdn_first_column<Steps>(at);
+  for (uint batch = simd_group; batch < HeadDim / 2; batch += kDecodeSimdgroups) {
+    const uint value_dim = 2 * batch + at.fm / 4;
+    const ulong cell = (ulong(value_head) * HeadDim + value_dim) * HeadDim + column;
+    float2 values[Steps];
+    for (uint i = 0; i < Steps; ++i)
+      values[i] = float2(*reinterpret_cast<device const vec<State, 2> *>(state_in + cell + Columns * i));
+    gdn_fold_rows(values, pending, rows, value_dim, at);
+    for (uint i = 0; i < Steps; ++i)
       if (Exact)
-        *reinterpret_cast<device vec<State, 4> *>(reinterpret_cast<device State *>(codes) + base(value_dim[r])) =
-            vec<State, 4>(float4(values[r][0], values[r][1], values[r][2], values[r][3]));
+        *reinterpret_cast<device vec<State, 2> *>(reinterpret_cast<device State *>(codes) + cell + Columns * i) =
+            vec<State, 2>(values[i]);
       else
-        state_code_quad<State>(values[r], codes + base(value_dim[r]),
-                               scales + base(value_dim[r]) / SPLASH_STATE_CODEC_BLOCK, lane);
+        state_code_pair<State>(values[i], codes + cell + Columns * i,
+                               scales + (cell + Columns * i) / SPLASH_STATE_CODEC_BLOCK, column == 0);
   }
 }
 
-// Two rows overlap reductions and arithmetic without the register cost of
-// four; each entry of eight simdgroups (gdn_sg16.metal: of sixteen).
+// Each entry of eight simdgroups (gdn_sg16.metal: of sixteen).
 #define GDN_DECODE_ENTRY(Name, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, W) \
   GDN_DECODE_STATES(GDN_DECODE_KERNEL, Name, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, 8, W)
 #define GDN_DECODE_TABLE_ENTRY(Name, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Layout, W) \
@@ -98,7 +93,7 @@ GDN_DECODE_SHAPES(GDN_DECODE_ENTRY, GDN_DECODE_TABLE_ENTRY)
       device uchar *tape [[buffer(2)]], device const uint *retained_rows [[buffer(3)]], \
       constant GDNFoldParams &params [[buffer(4)]], GDN_DECODE_THREADS) { \
     threadgroup GdnPendingShared<HeadDim, SPLASH_TARGET_VERIFY_ROWS> pending; \
-    gdn_fold_phase<KeyHeads, ValueHeads, HeadDim, ConvDim, 2, State, Exact>( \
+    gdn_fold_phase<KeyHeads, ValueHeads, HeadDim, ConvDim, State, Exact>( \
         state, fold, tape, retained_rows, params, group, lane, simd_group, pending); \
   }
 #define GDN_FOLD_ENTRY(Name, KeyHeads, ValueHeads, HeadDim, ConvDim, Exact) \

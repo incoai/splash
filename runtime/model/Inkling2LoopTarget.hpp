@@ -111,6 +111,9 @@ private:
   void addRestart(const PrefillStep &step) const;
   // The relative attention's plans of a step's sequences.
   void planRelativeAttention(PrefillStep &step) const;
+  // Writes a weight layer's bias table from its weights, and returns whether
+  // its second rows hold anything.
+  bool writeBiasTable(size_t layer) const;
   // The application's q, k and v inputs, normalized: q into
   // buffers.normalized, k and v into the scratch's, or the q input's own
   // rows where the three are one row.
@@ -120,18 +123,22 @@ private:
   // buffers.attentionOutput, its output projection's rows.
   void addAttention(PrefillStep &step, uint32_t application, const std::array<metal::MetalBuffer, 3> &inputs) const;
   // One of an application's message gates: `message` (0 to 3: q, k, v, FFN)
-  // of its fp32 mix rows, query `column`'s, by its message, into `output`
+  // of its fp32 mix rows, query `input`'s, by its message, into `output`
   // through `norm`.
   struct Gate final {
     uint32_t message = 0;
-    uint32_t column = 0;
+    uint32_t input = 0;
     ops::NormWeights norm;
     metal::MetalBuffer output;
   };
   // The application's gates `gates` of its mix rows of `queries` queries, one
-  // call (ops::MessageGate::add), which reads the mixes' rows normalized
-  // where the mixes wrote them (ops::MessageGate::readsNormalized).
+  // call (ops::MessageGate::add).
   void addGates(const PrefillStep &step, uint32_t application, uint32_t queries, std::span<const Gate> gates) const;
+  // The states captured inside a prompt chunk's sequences, as its
+  // convolutions take them, and the columns of a convolution of the
+  // application in each lane's state matrix.
+  [[nodiscard]] static std::vector<ops::ShortConvCapture> convolutionCaptures(const PrefillStep &step);
+  [[nodiscard]] ops::ShortConvState convolutionState(uint32_t application, Inkling2LoopConvolution convolution) const;
   // One of the application's convolutions over the step's rows: its state
   // columns in each lane's matrix, the sequences' states in and out, the
   // states captured inside them, and a decode step's tree and tape.
@@ -145,6 +152,11 @@ private:
   // Each weight layer's key and value projections side by side
   // (keyValueProjection), which a decode step runs where one row feeds both.
   std::vector<std::optional<ops::Projection>> keyValues_;
+  // Each weight layer's relative bias as the attention's kernels read it, in
+  // the scratch, whose constants they are (writeScratchConstants): written
+  // again from the weights, which come back before the scratch does
+  // (engine::ReleasableMemory).
+  std::vector<ops::RelativeAttentionBias> biases_;
 };
 
 } // namespace splash::model

@@ -2054,10 +2054,18 @@ class RuntimeTests(unittest.TestCase):
         factory = FakeFactory(initial_output=b"")
         runtime = engine_runtime.MultiplexedRuntime(process_factory=factory)
         self.addCleanup(runtime.close)
+
+        def wait_until(predicate):
+            deadline = time.monotonic() + 2
+            while not predicate():
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.005)
+
         with ThreadPoolExecutor(max_workers=1) as executor:
             started = time.monotonic()
             ready = executor.submit(runtime.wait_ready, 1.0)
             self.assertIsNone(runtime.last_start_seconds)
+            wait_until(lambda: runtime.spawned_at is not None)
             time.sleep(0.3)
             factory.processes[0].send(READY)
             self.assertTrue(ready.result(1.0))
@@ -2066,12 +2074,6 @@ class RuntimeTests(unittest.TestCase):
         self.assertGreaterEqual(first_start, 0.3)
         self.assertLessEqual(first_start, elapsed)
         self.assertIsNone(runtime.spawned_at)
-
-        def wait_until(predicate):
-            deadline = time.monotonic() + 2
-            while not predicate():
-                self.assertLess(time.monotonic(), deadline)
-                time.sleep(0.005)
 
         # The engine fails and ignores SIGTERM; killed past the shutdown
         # grace, by the failure's fallback and by the relaunch, it exits only

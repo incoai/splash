@@ -400,6 +400,14 @@ inline constexpr uint32_t quant_register_unit(uint32_t format) {
   return kQuantFormats[format].meta_groups == 1 ? 64 : format == GGUF_FMT_Q2K ? 128 : 256;
 }
 
+// The bytes of a row's group of 32 weights in a format's planes, and whether
+// they are eight bits a weight or more (QUANT_WIDE_FORMATS, kernels/common/
+// quant_formats.h), whose kernels the bf16 prefill tile also has on a shared
+// stage.
+inline constexpr uint32_t quant_plane_bytes(uint32_t format) {
+  return kQuantFormats[format].plane0_bytes + kQuantFormats[format].plane1_bytes;
+}
+inline constexpr bool quant_wide_format(uint32_t format) { return quant_plane_bytes(format) >= 32u; }
 // Whether a format stores at least four bits per weight.
 inline constexpr bool quant_four_bits(uint32_t format) {
   return 2 * kQuantFormats[format].block_bytes >= kQuantFormats[format].block_elements;

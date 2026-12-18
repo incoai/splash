@@ -49,7 +49,8 @@ constexpr metal::DispatchSize kGroups{1, 1, 1};
 constexpr uint32_t kWarmupGraphs = 3;
 // The binding counts timed: the common projection and norm shapes, a sparse
 // attention split's 18, and the 20 of the widest production dispatch, the
-// message gates' tiled kernel, the most a dispatch keeps inline.
+// message gates' tiles in slices (message_gate_apply_*_m8_split), the most a
+// dispatch keeps inline.
 constexpr std::array<uint32_t, 6> kBindingCounts{3, 6, 9, 12, 18, 20};
 constexpr uint32_t kMostBindings = metal::kInlineBufferBindings;
 static_assert(*std::max_element(kBindingCounts.begin(), kBindingCounts.end()) == kMostBindings);

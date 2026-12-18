@@ -854,12 +854,15 @@ class CheckTests(unittest.TestCase):
     def test_a_clients_own_last_request_is_not_in_flight(self):
         # A send is kept to 0.1 s and an answer to 0.01 s, so w0's second
         # request reads as sent at 90.0 s, before its first was answered at
-        # 90.04 s; the work ahead of it is still only its own 9,000 at the
-        # run's long-prompt share and later arrivals' units of its G and the
-        # half of each they owe decode, its server's lanes less one, seven at
-        # most: 0.35 and 2.25 s by default at four lanes and 5.25 s at eight
-        # and at 64, 0.5 and 1.125 s where the server reports a share of a
-        # half and a G of 250 ms, and all of it where it reports no share.
+        # 90.04 s; the work ahead of it is still only its own uncached tokens,
+        # 9,000 at the run's long-prompt share, 0.35 by default, a half where
+        # the server reports that and all of it where it reports no share, and
+        # what later arrivals may take from it. At the run's rate its own 1,000
+        # take 18 s, which its server's lanes less one, seven at most, make
+        # 54 s at four lanes and past the two minutes at eight and at 64, as
+        # 9,000 are at four; its own 20 take less than a unit of G and the half
+        # of it that owes decode, 2.25 s at four lanes, 5.25 s at eight and at
+        # 64, and 1.2 s, three times their own 0.4, at a G of 250 ms.
         def samples(lanes, **fields):
             return [
                 status(t, memory_plan__budget__maximum_batch_width=lanes, **fields)
@@ -869,21 +872,17 @@ class CheckTests(unittest.TestCase):
         unreported = samples(4)
         for sample in unreported:
             del sample["status"]["scheduler"]["long_prompt_share"]
-        for name, observed, share, overtake in (
-            ("default", samples(4), 0.35, 2.25),
-            ("eight", samples(8), 0.35, 5.25),
-            ("sixty-four", samples(64), 0.35, 5.25),
-            (
-                "set",
-                samples(
-                    4,
-                    scheduler__decode_gap_target_ms=250,
-                    scheduler__long_prompt_share=0.5,
-                ),
-                0.5,
-                1.125,
-            ),
-            ("unreported", unreported, 1, 2.25),
+        short = samples(4, scheduler__decode_gap_target_ms=250)
+        for name, observed, tokens, share, overtake in (
+            ("long", samples(4), 9000, 0.35, 120),
+            ("half", samples(4, scheduler__long_prompt_share=0.5), 9000, 0.5, 120),
+            ("unreported", unreported, 9000, 1, 120),
+            ("turn", samples(4), 1000, 1, 54),
+            ("turn eight", samples(8), 1000, 1, 120),
+            ("cached", samples(4), 20, 1, 2.25),
+            ("cached eight", samples(8), 20, 1, 5.25),
+            ("cached sixty-four", samples(64), 20, 1, 5.25),
+            ("cached short", short, 20, 1, 3 * 20 / (9020 / 180.0)),
         ):
             with self.subTest(name):
                 run = churn_run(
@@ -904,7 +903,7 @@ class CheckTests(unittest.TestCase):
                             "t": 180.0,
                             "ttft": 15.0,
                             "prompt": 9000,
-                            "cached": 0,
+                            "cached": 9000 - tokens,
                         },
                     ],
                     observed,
@@ -913,22 +912,22 @@ class CheckTests(unittest.TestCase):
                     (record["tag"], seconds)
                     for record, seconds in check.first_token_waits(run)
                 )
-                self.assertAlmostEqual(
-                    waits["w0-r2"], 9000 / share / (18000 / 180.0) + overtake
-                )
+                rate = (9000 + tokens) / 180.0
+                self.assertAlmostEqual(waits["w0-r2"], tokens / share / rate + overtake)
 
     def test_a_starved_first_token_fails(self):
         # w0 and w1 each send ten cold 9,000-token prompts, one every 90 s,
         # each answered after 15 s. w2 sends one at 0 s, then at 90 s, beside
-        # w0's and w1's in flight, a cold 9,000-token prompt or one of 18,000
-        # whose first 17,000 the cache holds. The run prefilled 198,000
-        # tokens in 900 s, 220 a second, or with the cache hit 190,000, 211 a
+        # w0's and w1's in flight, a cold 3,000-token prompt or one of 18,000
+        # whose first 17,000 the cache holds. The run prefilled 192,000
+        # tokens in 900 s, 213 a second, or with the cache hit 190,000, 211 a
         # second. The work ahead of w2's second request is the 18,000 in
-        # flight and its own 9,000, long prompts all, at the long-prompt
-        # share of 0.35, and later arrivals' 2.25 s, 353 s, or with its own
-        # 1,000 the 19,000 at the full rate and 2.25 s, 92.25 s: a first token
-        # after 676 s, 1.92 times 353 s, is slow, after 736 s, 2.09 times,
-        # starved, as 199.5 s is for the cache hit, 2.16 times 92.25 s.
+        # flight and its own 3,000, long prompts all, at the long-prompt
+        # share of 0.35, and what later arrivals may take, three times its own
+        # 14 s, 323 s, or with its own 1,000 the 19,000 at the full rate and
+        # three times its own 4.7 s, 104 s: a first token after 621 s, 1.92
+        # times 323 s, is slow, after 676 s, 2.09 times, starved, as 225 s is
+        # for the cache hit, 2.16 times 104 s.
         def requests(ttft, prompt, cached):
             return [
                 {
@@ -961,9 +960,9 @@ class CheckTests(unittest.TestCase):
             ]
 
         for name, ttft, prompt, cached, ratio, seconds in (
-            ("slow", 676.0, 9000, 0, 1.92, 353),
-            ("starved", 736.0, 9000, 0, 2.09, 353),
-            ("cache hit", 199.5, 18000, 17000, 2.16, 92),
+            ("slow", 621.0, 3000, 0, 1.92, 323),
+            ("starved", 676.0, 3000, 0, 2.09, 323),
+            ("cache hit", 225.0, 18000, 17000, 2.16, 104),
         ):
             with self.subTest(name):
                 run = churn_run(
@@ -2223,6 +2222,49 @@ class ConversationScenarioTests(unittest.TestCase):
                         "conversation: turn 2's first tokens took 60.0 s, past "
                         "3 x 6.0 s, its 4000 new tokens at the run's median pace",
                     ],
+                )
+
+    def test_a_short_prompt_s_whole_pages_are_what_its_cache_holds(self):
+        """A drift run whose second turn finds the 128 tokens of the first
+        prompt's 143 that fill KV pages of 32, all the cache can hold of it,
+        and one that finds a page less."""
+        directory = Path(self.directory)
+        for cached, failures in (
+            (128, []),
+            (
+                96,
+                [
+                    "conversation: turn 1, conversation 0 found 96 of its previous "
+                    "143 prompt tokens cached, under 90%"
+                ],
+            ),
+        ):
+            turns = [
+                {
+                    "kind": "request",
+                    "turn": turn,
+                    "turn_kind": kind,
+                    "conv": 0,
+                    "prompt": prompt,
+                    "cached": found,
+                    "ttft_ms": 100,
+                }
+                for turn, (kind, prompt, found) in enumerate(
+                    (("first", 143, 0), ("loop", 317, cached))
+                )
+            ]
+            label = f"short{cached}"
+            write_jsonl(directory / f"{label}.events.jsonl", turns)
+            write_jsonl(
+                directory / f"{label}.status.jsonl",
+                [{"t": 0, "status": {"kv": {"block_tokens": 32}}}],
+            )
+            (directory / f"{label}.meta.json").write_text(
+                json.dumps({"scenario": "agent", "build_id": "b1"})
+            )
+            with self.subTest(cached=cached):
+                self.assertEqual(
+                    check.conversation_failures(check.Run(directory, label)), failures
                 )
 
     def test_the_check_notes_what_a_run_measured(self):

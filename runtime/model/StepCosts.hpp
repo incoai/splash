@@ -19,8 +19,11 @@
 // measured at its first and last rows, and a step inside it costs the line
 // between them: at its last rows' cost alone, five certain rows of
 // Flash-Next's thinking end lost to two (measured while the table priced its
-// streamed store too; such a store's cycles now take CostLine). The points are
-// measured before the runtime serves, by forced steps of lanes of its own
+// streamed store too; such a store's cycles now take CostLine). A class
+// between two of one tile at other heights, Apple9's staged row groups
+// (ops::ExecutionPlans::betweenRowClasses), costs what the line between their
+// points does and takes no step of the start's. The other points are measured
+// before the runtime serves, by forced steps of lanes of its own
 // (Runtime::warmupDecodeBatch), each the median of its replays, and stay as
 // measured.
 //
@@ -136,9 +139,11 @@ public:
   // to `mostRows` rows, the rows a step runs in one pass, a step's most
   // (ExecutionLimits::stepRows; a streamed-expert store's cycles take no
   // table: CostLine); `rising` where a class's cost rises with its rows (a MoE
-  // target's). The second form gives each of `lanes` lane counts the same
+  // target's); `between` the fewest rows of the classes whose points are
+  // derived. The second form gives each of `lanes` lane counts the same
   // classes.
-  StepCosts(std::span<const std::vector<uint32_t>> classes, uint32_t mostRows, bool rising);
+  StepCosts(std::span<const std::vector<uint32_t>> classes, uint32_t mostRows, bool rising,
+            std::span<const uint32_t> between = {});
   StepCosts(uint32_t lanes, std::span<const uint32_t> classes, uint32_t mostRows, bool rising);
 
   // A class of a lane count's steps, or of a rising class the rows past its
@@ -147,18 +152,24 @@ public:
   // last rows (none until measured). Where it `rises`, a step inside it costs
   // the line from the point before it, its class's first rows, to its own.
   // From two lanes, one more point is the wide cap's at a draft's block a
-  // lane.
+  // lane. A point that is `derived` costs the line between the measured ones
+  // about it of its cap and kind, a class's first rows (`opens`) or its last:
+  // the first and last of each are measured.
   struct Point final {
     uint32_t first = 0;
     uint32_t last = 0;
     uint32_t cap = 0;
     double milliseconds = 0.0;
     bool rises = false;
+    bool opens = false;
+    bool derived = false;
+    [[nodiscard]] bool alike(const Point &other) const noexcept { return cap == other.cap && opens == other.opens; }
   };
   // A measured width's points, in rising rows and, at equal rows, rising
   // caps.
   [[nodiscard]] std::span<const Point> points(uint32_t lanes) const;
-  // The steps that measure a measured width's points, in the points' order.
+  // The steps that measure a measured width's points, but the derived ones, in
+  // the points' order.
   [[nodiscard]] std::vector<ops::StepRows> steps(uint32_t lanes) const;
   // The KV pages of a lane of a measurement of `steps`
   // (Runtime::measureDecodeSteps), or of a level check's kReplays steps:
@@ -168,8 +179,8 @@ public:
   // Throws where the measurement of a measured width, its lanes laid from
   // page `first`, runs past the `runway` pages it is measured on.
   void requireRunway(uint32_t first, uint32_t runway) const;
-  // A lane count's points' costs from its steps' replays: `replays[r][p]`
-  // the wall milliseconds of replay r of point p's step.
+  // A lane count's points' costs from its steps' replays: `replays[r][s]`
+  // the wall milliseconds of replay r of step s (steps).
   void measure(uint32_t lanes, std::span<const std::vector<double>> replays);
   // A measured lane count's level: the cost of its largest step,
   // steps(lanes).back(), over the median of `replays`, that step's wall

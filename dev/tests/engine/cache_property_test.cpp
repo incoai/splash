@@ -159,6 +159,8 @@ public:
     case 16: releaseExtents(); break;
     case 17: checkTake(); break;
     }
+    if (idles_)
+      cache_.idleSince(cache_.recency() - std::min<uint64_t>(cache_.recency(), 64));
     cache_.checkInvariants();
   }
 
@@ -184,6 +186,9 @@ public:
   // with.
   bool inPlaceNeeds_ = false;
   uint64_t inPlaceClaims = 0;
+  // What is not among the last 64 uses is idle (Cache::idleSince), but for
+  // the pinned seeds, which keep the order they were found with.
+  bool idles_ = false;
   // Releases of whole extents for bytes (releaseExtents): those taken, those whose last extent the free Full pages
   // beside completed, those beside transfers in flight, and those that freed less than their count where the runway
   // held less than an extent before, or where the runway's refill was refused and moved fewer pages.
@@ -969,6 +974,7 @@ void testRandomRuns(const Seeds &seeds) {
   // history at the cache's spacing.
   const auto check = [&](uint32_t seed, Kind kind, bool promotes = true) {
     Run run(seed, kind.windowed, false, false, kind.tight, kind.forked, promotes, promotes);
+    run.idles_ = promotes;
     try {
       for (int step = 0; step < 600; ++step)
         run.step();
@@ -1023,12 +1029,14 @@ void testTakeNeverExceedsPeek(const Seeds &seeds) {
   // The pinned seeds run as they were found, sparse history at the cache's
   // spacing.
   bool sparse = true;
+  bool idles = true;
   const auto check = [&](uint32_t seed, Kind kind, bool usedStates) {
     // take or take-used alone leaves the other's seeds, the pinned ones too.
     if (seeds.usedStates.value_or(usedStates) != usedStates)
       return;
     Run run(seed, kind.windowed, true, usedStates, kind.tight, kind.forked, false, sparse);
     run.inPlaceNeeds_ = inPlaceNeeds;
+    run.idles_ = idles;
     try {
       for (int step = 0; step < 600; ++step)
         run.step();
@@ -1061,6 +1069,7 @@ void testTakeNeverExceedsPeek(const Seeds &seeds) {
   }
   inPlaceNeeds = false;
   sparse = false;
+  idles = false;
   check(3965, {.windowed = true}, false);
   check(380, {}, true);
   check(16561, {}, false);

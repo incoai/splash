@@ -33,9 +33,22 @@ from server import constraints as generation_constraints
 from server import diagnostics, runtime, supervision
 from server import errors as api_errors
 from server import protocol as wire
-from server.chat_format import FLINT, QWEN, THINK_END, THINK_START, TOOL_CALL_OPEN
-from server.output import MAX_STOP_CHARACTERS, ReasoningSplitter
+from server.chat_format import (
+    FLINT,
+    QWEN,
+    QWEN_XML,
+    THINK_END,
+    THINK_START,
+    TOOL_CALL_CLOSE,
+    TOOL_CALL_OPEN,
+)
+from server.output import (
+    MAX_STOP_CHARACTERS,
+    ReasoningSplitter,
+    StreamingToolCallProjector,
+)
 from server.supervision import THRESHOLDS
+from server.tool_schema import ToolPolicy
 
 
 class DigitTokenizer:
@@ -2174,7 +2187,7 @@ class CallbackStreamerTests(unittest.TestCase):
         }
         tokenizer = SimpleNamespace(
             backend_tokenizer=None,
-            decode=lambda ids: "".join(texts[token] for token in ids),
+            decode=lambda ids, **_: "".join(texts[token] for token in ids),
         )
         for token_ids, tool_calls, expected, inside in (
             ([1, 2, think_end, 1], False, 2, False),
@@ -2222,7 +2235,9 @@ class CallbackStreamerTests(unittest.TestCase):
             }
             tokenizer = SimpleNamespace(
                 backend_tokenizer=None,
-                decode=lambda ids, texts=texts: "".join(texts[token] for token in ids),
+                decode=lambda ids, texts=texts, **_: "".join(
+                    texts[token] for token in ids
+                ),
             )
             vocabulary = sorted(texts)
             randomizer = random.Random(1175)
@@ -2261,6 +2276,106 @@ class CallbackStreamerTests(unittest.TestCase):
                                 if kind == "reasoning_content"
                             ),
                         )
+
+    def test_reasoning_tokens_go_on_after_a_call_in_the_reasoning(self):
+        """The tokens of the reasoning the splitter and the projector read,
+        where the model calls tools in a think block it has not closed: over
+        random outputs of text, calls, with and without their TOOL_CALL_CLOSE
+        and with one in a value, openings that name no function, stray
+        TOOL_CALL_OPENs and THINK_ENDs, each token of text one character.
+        Whitespace around calls is no reasoning, and an output that ends with
+        a call does not end inside it."""
+        think_end, call, close = QWEN.think_end_id, QWEN.call_open_id, 5
+        texts = {
+            1: "a",
+            2: "b",
+            3: "\n",
+            4: "\n<function=f>\n</function>",
+            6: "\n<function=f>\n<parameter=x>\n",
+            7: "\n</parameter>\n</function>",
+            8: "\n<function=a\nb>",
+            9: "\n<function=f\n<parameter=x>",
+            close: TOOL_CALL_CLOSE,
+            call: TOOL_CALL_OPEN,
+            think_end: THINK_END,
+        }
+        tokens = {text: token for token, text in texts.items()}
+        tokenizer = SimpleNamespace(
+            backend_tokenizer=SimpleNamespace(token_to_id=tokens.get),
+            decode=lambda ids, **_: "".join(texts[token] for token in ids),
+        )
+        whole, held = [call, 4, close], [call, 6, 1, close, 7, close]
+
+        def count(token_ids):
+            streamer = backend_api.CallbackStreamer(
+                tokenizer, lambda *_: None, tags=QWEN.tags
+            )
+            streamer.token_ids = token_ids
+            return (
+                streamer.count_reasoning_tokens(QWEN, True, True),
+                streamer.reasoning_open(QWEN, True, True),
+            )
+
+        for token_ids, expected in (
+            ([1, *whole, 2, 1, think_end, 1], (3, False)),
+            ([1, *whole, 3, *whole, 3, think_end, 1], (1, False)),
+            ([1, *whole, 3, 2], (3, True)),
+            ([1, *whole], (1, False)),
+            ([1, *whole, 3], (1, False)),
+            ([1, *whole, 2, call, 4], (2, False)),
+            ([*whole, 2, think_end], (1, False)),
+            ([1, think_end, *whole, 2], (1, False)),
+            ([1, *held, 2, 1], (3, True)),
+            ([1, call, 4, 2, 1, think_end, 1], (3, False)),
+            ([1, call, 4, *whole, 2], (2, True)),
+            ([1, call, 4, think_end, 2], (1, False)),
+            ([call, 8, 1, close, 2], (0, False)),
+            ([1, *whole, 2, call, 9, 1, close, 2], (2, False)),
+        ):
+            with self.subTest(token_ids=token_ids):
+                self.assertEqual(count(token_ids), expected)
+
+        randomizer = random.Random(1300)
+        units = [[1], [2], [call], [think_end], whole, whole, held, [call, 4]]
+        units += [[call, 8], [call, 9, 1, close]]
+        policy = ToolPolicy(
+            schemas={"f": {"type": "object"}},
+            required=False,
+            parallel=True,
+            strict=frozenset(),
+            constrained=False,
+        )
+        for _ in range(600):
+            token_ids = [
+                token
+                for unit in randomizer.choices(units, k=randomizer.randint(0, 8))
+                for token in unit
+            ]
+            splitter = ReasoningSplitter(True, True, QWEN)
+            projector = StreamingToolCallProjector(policy, "x", syntax=QWEN_XML)
+            reasoning = []
+            for field, text in [
+                *itertools.chain.from_iterable(
+                    self.read(splitter, projector, texts[token]) for token in token_ids
+                ),
+                *splitter.finish(),
+                *projector.finish(False)[2],
+            ]:
+                if field == "reasoning_content":
+                    reasoning.append(text)
+            with self.subTest(token_ids=token_ids):
+                self.assertEqual(
+                    count(token_ids)[0],
+                    len("".join(reasoning).replace(TOOL_CALL_OPEN, "x")),
+                )
+
+    @staticmethod
+    def read(splitter, projector, text):
+        for field, piece in splitter.put(text):
+            if field == "content":
+                yield from projector.put(piece, splitter.interrupted)
+            else:
+                yield field, piece
 
     def test_a_stray_call_open_ends_the_engine_count_not_the_reasoning(self):
         """Where a call may follow, the engine's thinking ends at the first

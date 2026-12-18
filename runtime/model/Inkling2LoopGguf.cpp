@@ -160,7 +160,7 @@ void requireMetadata(const GgufFile &file, const Inkling2LoopLayout &layout, con
 // Whether a loop layer's call of message gates, its q, k and v gates or its
 // FFN gate (kInkling2LoopGateCalls), mixes formats as its image would store
 // them, BF16 as stored and F32 holding BF16's values as BF16
-// (gguf::floatKernelType), any other as F32: the fused kernels take a call's
+// (gguf::floatKernelType), any other as F32: the gates' kernels take a call's
 // gates in one format, so such a call's gates load as F32, its BF16 ones
 // widened exactly (some quantized GGUFs keep BF16 gates beside Q8_0 ones).
 bool mixedCall(const GgufFile &file, const std::string &layer, const GgufLayout &gguf, Inkling2LoopGateCall call,

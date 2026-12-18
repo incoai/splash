@@ -42,9 +42,10 @@ struct TimingProfile final {
   double expertMilliseconds = 0;
   // The Neural Engine FFN split: the least rows of a command it takes
   // (CommandLimits::minimumUnitRows), none without one, and a row's time in
-  // those commands in place of rowMilliseconds.
+  // those commands in place of rowMilliseconds, and where it has one their
+  // turnaround in place of turnaroundMilliseconds.
   uint32_t splitRows = 0;
-  double splitRowMilliseconds = 0;
+  double splitRowMilliseconds = 0, splitTurnaroundMilliseconds = 0;
   // SSD reads of a prefill: weights read on demand and spilled K/V.
   double weightBytesPerMillisecond = 0, spilledKvBytesPerMillisecond = 0;
   // A command's host steps take at least hostFloorMilliseconds (every
@@ -154,8 +155,10 @@ struct TimedCommand final {
                                                double distinctPerLayer) noexcept {
   const model::CommandWork &work = command.work;
   const double layers = double(command.layers) / profile.layers;
-  const double row = profile.splitRows && command.rows >= profile.splitRows ? profile.splitRowMilliseconds
-                                                                             : profile.rowMilliseconds;
+  const bool split = profile.splitRows && command.rows >= profile.splitRows;
+  const double row = split ? profile.splitRowMilliseconds : profile.rowMilliseconds;
+  const double turnaround = split && profile.splitTurnaroundMilliseconds ? profile.splitTurnaroundMilliseconds
+                                                                          : profile.turnaroundMilliseconds;
   const double compute =
       layers * (command.chunks * profile.chunkMilliseconds + command.rows * row) +
       double(work.attentionPairs) * profile.megapairMilliseconds / 1e6 +
@@ -169,7 +172,7 @@ struct TimedCommand final {
   const double reads = weights + stream;
   const double host =
       std::max(layers * profile.hostFloorMilliseconds, reads - profile.hiddenShare * std::min(reads, compute));
-  return {.wallMilliseconds = profile.turnaroundMilliseconds + compute + host,
+  return {.wallMilliseconds = turnaround + compute + host,
           .hostWaitMilliseconds = host,
           .historyWaitMilliseconds = stream,
           .sample = {.work = work}};
@@ -290,7 +293,7 @@ private:
 
 // Fitted profiles (TimingProfile.cpp records the fits and their sources).
 extern const TimingProfile kM6FlashNextQ2, kStudio18GFlashNextQ2, kStudio36FlashNextQ2, kStoreLessSpillFlashNext,
-    kDense27B, k48G27B, k48GQwen4, kM635B, kStudioQwen4, kFlint, k35BStudio18G;
+    kDense27B, k48G27B, k48G27BLoad, k48GQwen4, kM635B, kStudioQwen4, kFlint, k35BStudio18G;
 extern const std::array<MeasuredCommand, 11> kM6FlashNextQ2Commands;
 extern const std::array<MeasuredCommand, 4> kStudio18GFlashNextQ2Commands;
 extern const std::array<MeasuredPrompt, 3> kDense27BPrompts;

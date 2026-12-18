@@ -287,7 +287,6 @@ QwenTargetPrefillBuffers targetBuffers(const TargetArena &target, uint32_t chunk
   buffers.hidden = {t(TargetTensor::Hidden0), t(TargetTensor::Hidden1)};
   buffers.normalized = t(TargetTensor::Normalized);
   buffers.gdnPacked = t(TargetTensor::GdnPacked);
-  buffers.gdnQueries = t(TargetTensor::GdnQueries);
   buffers.gdnKeys = t(TargetTensor::GdnKeys);
   buffers.gdnValues = t(TargetTensor::GdnValues);
   buffers.gdnDecay = t(TargetTensor::GdnDecay);
@@ -902,31 +901,32 @@ struct Runtime::Impl {
         [](const ops::ProjectionShape &shape) { return ops::unitFormats(shape).decodeInt8Takes; });
     const ops::DecodeRowKernels rowKernels = std::visit([&](const auto &layout) {
       return ops::DecodeRowKernels{.messageGates = layout.messageGates(),
-                                   .blockResidualMixes = layout.blockResidualMixes(),
-                                   .relativeAttention = !layout.relativeAttention().empty(),
                                    .hyperNorms = layout.hyperConnected(),
                                    .decodeInt8 = decodeInt8};
     }, geometry.layout);
-    for (uint32_t lanes = 1; lanes <= geometry.target.lanes; ++lanes)
-      stepClasses.push_back(operators.decodeRowClasses(mostStepRows, moe, rowKernels, lanes));
+    stepClasses.assign(geometry.target.lanes, operators.decodeRowClasses(mostStepRows, moe, rowKernels));
+    // A target of oQh projections prices its steps by theirs, whose rows grow
+    // by more than its others', while the start creates every class's kernels.
+    const bool trellis = std::ranges::any_of(geometry.target.decodeProjections, &ops::ProjectionShape::trellis);
+    ops::DecodeRowKernels pricedKernels = rowKernels;
+    pricedKernels.trellis = trellis;
+    const std::vector<std::vector<uint32_t>> pricedClasses(
+        geometry.target.lanes, operators.decodeRowClasses(mostStepRows, moe, pricedKernels));
     measuredLanes = ExecutionLimits::measuredLanes(geometry.target.lanes);
-    // A target whose layers attend through relative attention picks those
-    // kernels by a chunk's rows too, in each variant its layout states
-    // (QwenHybridLayout::relativeAttention), over its KV pages.
     relativeAttention = std::visit(
         [](const auto &layout) {
           const auto variants = layout.relativeAttention();
           return std::vector<ops::RelativeAttentionVariant>(variants.begin(), variants.end());
         },
         geometry.layout);
-    prefillClasses = operators.prefillRowClasses(moe, relativeAttention, geometry.target.kvLayout,
-                                                 geometry.target.hyperConnected());
+    prefillClasses = operators.prefillRowClasses(moe, geometry.target.hyperConnected());
     if (value.verifyRows == VerifyRows::Auto) {
       verifyBudget.emplace();
       if (model.expertStore()) {
-        costLine.emplace(stepClasses);
+        costLine.emplace(pricedClasses);
       } else {
-        stepCosts.emplace(stepClasses, mostStepRows, geometry.target.ffnKind == QwenFfnKind::SparseMoe);
+        stepCosts.emplace(pricedClasses, mostStepRows, geometry.target.ffnKind == QwenFfnKind::SparseMoe,
+                          operators.betweenRowClasses(trellis));
         // Each measured width's measurement fits the startup runway from its
         // page 5 (Runtime::measureDecodeSteps, ExecutionLimits::runwayPages).
         stepCosts->requireRunway(5, ExecutionLimits::runwayPages(value.kvPages.extentPages(), geometry.target.lanes,
@@ -2253,7 +2253,9 @@ struct Runtime::Impl {
   // Creates the pipelines of a draft rebuild of `rows` on `lane` without
   // running it (Runtime::warmupPrefill).
   void prepareDraftRebuild(uint32_t lane, uint32_t rows) const {
+    // Never run: its ops add their plans' alternates too.
     CommandGraph graph;
+    graph.prepareAlternates();
     addDraftRebuild(graph, lane, {0, rows});
     backend.preparePipelines(graph.dispatches());
   }
@@ -2294,7 +2296,9 @@ struct Runtime::Impl {
                                              .auxiliaryIn = in.auxiliary,
                                              .auxiliaryOut = out.auxiliary};
     const QwenTargetPrefillChunk chunk{prefillBuffers(*prefillArena, 0), std::span(&sequence, 1), rows, nullptr};
+    // Never run: its ops add their plans' alternates too.
     CommandGraph graph;
+    graph.prepareAlternates();
     SpilledKvReads reads;
     static_cast<void>(targetModel->addPrefill(graph, std::span(&chunk, 1), kvPages, reads,
                                               {0, geometry.target.layers}, nullptr));

@@ -1434,25 +1434,37 @@ uint64_t requireCapturedWindow(const std::vector<uint8_t> &captured, const std::
 // A prefill command captures states at boundaries inside it and at its end
 // (ModelBatchItem::stateCaptures). Two requests prefill one prompt in the same
 // commands, the second capturing its states at 1024 and 2080 inside its second
-// command, [480, 2112), and at its end. With an fp32 state the GDN runs
-// between captured states are invisible: both read the same logits and leave the
-// same KV, GDN cell and context window. A captured state's window holds the rows
-// of positions whose slots the command's later rows took as the lane's
-// window held them before the command, before 2048 and once the ring wraps,
-// and the others as the command left them; the state at the command's end is
-// the lane's. A restore from a captured state, whose first command computes the
-// rings again from the window and captures a state of its own, continues within
-// the partition tolerance of a restore from commands that ended where the
-// states were captured. Commands compare only where the partition left their
-// arithmetic alike, the ended commands' KV of the rows both computed equal to
-// the capturing command's bit for bit: a Neural Engine split that ran in one
-// and not the other (an armed fault, --ane-ffn-fault, can stop it inside the
-// command that captures the states), or a kernel a command's row count picks,
-// such as a GGUF float projection's tile, leaves them only as close as any
-// two partitions.
-void requireStatesCapturedInsideCommands(model::Runtime &executor, const metal::MetalBackend &backend,
-                                     const kv::PageStorage &pages, model::QwenStateStorage &states,
-                                     const ops::AneFfn *aneFfn, std::span<const uint32_t> chat) {
+// command, [480, 2112), and at its end. Both leave the same KV of the rows
+// before the first of them; on a target without GDN layers, of every row, with
+// the same logits and context window. A GDN scan in blocks starts its blocks
+// again after a captured state, as the next command's scan does after one that
+// ends there, and so rounds the rows after it otherwise than without one. Those
+// rows compare with a third request's, whose second command captures its state
+// at 1024 as well and ends at 2080: it leaves the same KV and the state that the
+// other captured there, bit for bit, and a restore from either state, whose
+// first command computes the rings again from the window and captures a state of
+// its own, continues bit for bit alike.
+//
+// That command's rows are nearly as many as the capturing one's, 1,600 to its
+// 1,632, since a command's rows pick some of its kernels and its attention's
+// splits. One that ended at 1024 would hold 544, for which a GPU of 16 cores
+// projects the keys of Qwen3.8-Flash-Next's block index on the ALUs, and from 705
+// on the accelerators (ops::selectFloatTile). The two add their products up in
+// another order: with either scan, a few bytes of the pooled keys, which the
+// rows past 2,048 tokens pick their blocks by, then differed, and nothing else.
+//
+// A captured state's window holds the rows of positions whose slots the
+// command's later rows took as the lane's window held them before the command,
+// before 2048 and once the ring wraps, and the others as the command left them;
+// the state at the command's end is the lane's. Commands compare only where a
+// Neural Engine split ran in both or in neither: an armed fault
+// (--ane-ffn-fault) can stop it inside the command that captures the states.
+// The command that ends at a captured boundary compares only where no split ran
+// in either: a split cuts a command at half its rows, here at row 1,280 and at
+// 1,296, and the rows between then attend in other splits.
+void requireStatesCapturedInsideCommands(model::Runtime &executor, const kv::PageStorage &pages,
+                                         model::QwenStateStorage &states, const ops::AneFfn *aneFfn,
+                                         std::span<const uint32_t> chat) {
   constexpr uint32_t split = 480, firstCaptured = 1024, secondCaptured = 2080, end = 2112, longer = 2144;
   require(pages.pageCount() > 120, "the KV pool cannot hold the captured-state fixture");
   std::vector<uint32_t> prompt(longer);
@@ -1481,7 +1493,7 @@ void requireStatesCapturedInsideCommands(model::Runtime &executor, const metal::
   const std::array<uint32_t, 2> boundaries{firstCaptured, secondCaptured};
   const std::array<uint32_t, 3> capturedAt{firstCaptured, secondCaptured, end};
   const uint32_t width = states.layout().draft.contextWidth;
-  const bool bfloatState = states.layout().target.format == ops::GdnStateFormat::BFloat16;
+  const bool scans = states.layout().target.layers != 0;
   // A prefill of the fixture, which commits, and whether its FFN ran split:
   // the split serves each command it completes (ops::AneFfn::served), not one
   // the GPU ran again alone.
@@ -1491,6 +1503,15 @@ void requireStatesCapturedInsideCommands(model::Runtime &executor, const metal::
     ModelStepResult result = prefillChunk(executor, id, position, input, pageTable, {}, captureAt);
     require(result.failure.empty(), "a captured-state fixture's prefill failed: " + result.failure);
     return std::pair{std::move(result), aneFfn && aneFfn->served().commands != served};
+  };
+  // The KV of the rows of [split, stop) is the capturing request's.
+  const auto requireCapturingKv = [&](uint32_t stop, const std::string &failure) {
+    for (uint32_t page = 0; page < (stop - split) / kv::kPageTokens; ++page) {
+      const auto left = pages.spans(15 + page), right = pages.spans(66 + page);
+      for (size_t tensor = 0; tensor < left.size(); ++tensor)
+        require(std::ranges::equal(left[tensor], right[tensor]),
+                failure + ": page " + std::to_string(page) + " tensor " + std::to_string(tensor));
+    }
   };
 
   beginCold(executor, scoring(401, shorter), 0);
@@ -1510,19 +1531,11 @@ void requireStatesCapturedInsideCommands(model::Runtime &executor, const metal::
     std::cout << "evaluations_before_capturing_command=" << aneFfn->served().evaluations << '\n';
   const auto [capturing, capturingSplit] = prefill(402, split, shorter.subspan(split), capturingPages, capturedAt);
   const std::vector<uint8_t> after = bytesOf(states.window(1));
-  if (!bfloatState && plainSplit == capturingSplit) {
-    require(capturing.scoreLogits == plain.scoreLogits, "capturing states changed the command's logits");
-    for (uint32_t page = 0; page < 51; ++page) {
-      const auto left = pages.spans(15 + page), right = pages.spans(66 + page);
-      for (size_t tensor = 0; tensor < left.size(); ++tensor)
-        require(left[tensor].size() == right[tensor].size() &&
-                    std::memcmp(left[tensor].data(), right[tensor].data(), left[tensor].size()) == 0,
-                "capturing states changed the command's KV");
-    }
-    require(states.metadata(0).lengths == states.metadata(1).lengths &&
-                bytesOf(states.current(0).stateBase) == bytesOf(states.current(1).stateBase) &&
-                bytesOf(states.window(0)) == after,
-            "capturing states changed the lane's GDN cell, context window or lengths");
+  require(states.metadata(0).lengths == states.metadata(1).lengths, "capturing states changed the lane's lengths");
+  if (plainSplit == capturingSplit) {
+    requireCapturingKv(scans ? firstCaptured : end, "capturing states changed the KV of rows before them");
+    require(scans || (capturing.scoreLogits == plain.scoreLogits && bytesOf(states.window(0)) == after),
+            "capturing states changed the command's logits or context window");
   }
   executor.end(401);
   std::vector<StateBytes> capturedBytes;
@@ -1557,57 +1570,42 @@ void requireStatesCapturedInsideCommands(model::Runtime &executor, const metal::
                             "captured after a restore") == 32,
           "the window captured after a restore took the wrong positions from the restored window");
 
-  // The same restore from the state of commands that ended at 1024 and
-  // 2080, where a bf16 state was rounded as the captured states rounded it.
-  beginCold(executor, makeRequest(404, prompt, 1), 0);
-  executor.setDraftContextPlan(404, planDraftContext(0, longer, boundaries));
-  const std::vector<uint32_t> teacherPages = table({prefix, pageRange(15, 50)});
-  prefill(404, 0, tokens.first(split), teacherPages);
-  const bool teacherSplit = prefill(404, split, tokens.subspan(split, firstCaptured - split), teacherPages).second;
-  const bool laterSplit =
-      prefill(404, firstCaptured, tokens.subspan(firstCaptured, secondCaptured - firstCaptured), teacherPages).second;
-  bool alike = true;
-  for (uint32_t page = 0; page < 50 && alike; ++page) {
-    const auto left = pages.spans(15 + page), right = pages.spans(66 + page);
-    for (size_t tensor = 0; tensor < left.size() && alike; ++tensor)
-      alike = left[tensor].size() == right[tensor].size() &&
-              std::memcmp(left[tensor].data(), right[tensor].data(), left[tensor].size()) == 0;
+  // The request whose second command ends at 2080, and the same restore from
+  // its state.
+  if (scans) {
+    beginCold(executor, makeRequest(404, prompt, 1), 0);
+    executor.setDraftContextPlan(404, planDraftContext(0, longer, boundaries));
+    const std::vector<uint32_t> endedPages = table({prefix, pageRange(15, 50)});
+    prefill(404, 0, tokens.first(split), endedPages);
+    const bool endedSplit = prefill(404, split, tokens.subspan(split, secondCaptured - split), endedPages,
+                                    std::span(boundaries).first(1)).second;
+    const std::shared_ptr<const CompositeState> ended = executor.snapshot(404);
+    require(ended != nullptr, "the snapshot of a command that ended at a captured boundary failed");
+    executor.end(404);
+    const bool alike = !endedSplit && !capturingSplit;
+    if (alike) {
+      requireCapturingKv(secondCaptured, "a command that went on past a captured state left other KV than one that "
+                                         "ended there");
+      const StateBytes endedBytes = restoredBytes(executor, states, 410, 3, tokens, secondCaptured, ended);
+      require(capturedBytes[1].cell == endedBytes.cell && capturedBytes[1].window == endedBytes.window,
+              "a state captured inside a command is not the state of a command that ended there");
+      beginCold(executor, scoring(405, tokens), 0);
+      restoreActivePrefix(executor, 405, longer, secondCaptured, ended);
+      executor.setDraftContextPlan(405, planDraftContext(secondCaptured, longer, resumedBoundary));
+      const ModelStepResult fromEnded =
+          prefill(405, secondCaptured, tokens.subspan(secondCaptured), table({endedPages, {119, 120}}), resumedBoundary)
+              .first;
+      require(resumed.scoreLogits == fromEnded.scoreLogits &&
+                  bytesOf(states.current(0).stateBase) == bytesOf(states.current(2).stateBase) &&
+                  bytesOf(states.window(0)) == bytesOf(states.window(2)),
+              "a restore from a captured state continues otherwise than one from a command that ended there");
+      executor.end(405);
+    }
+    std::cout << "captured_state_ends_a_command="
+              << (alike ? "PASS" : "SKIP (the Neural Engine split cut the commands at other rows)") << " split="
+              << capturingSplit << '/' << plainSplit << '/' << endedSplit << '\n';
   }
-  std::shared_ptr<const CompositeState> ended = executor.snapshot(404);
-  require(ended != nullptr, "the snapshot of commands that ended at the captured boundaries failed");
-  executor.end(404);
-  beginCold(executor, scoring(405, tokens), 0);
-  restoreActivePrefix(executor, 405, longer, secondCaptured, ended);
-  beginCold(executor, makeRequest(410, prompt, 1), 3);
-  restoreActivePrefix(executor, 410, longer, secondCaptured, capturing.capturedStates[1]);
-  const model::GdnStateLayout &gdn = states.layout().target;
-  const auto similar = [&](uint32_t left, uint32_t right) {
-    const Similarity convolution = compareBfloat(convolutionHalf(backend, states.current(left), gdn),
-                                                 convolutionHalf(backend, states.current(right), gdn));
-    const metal::MetalBuffer a = recurrentHalf(backend, states.current(left), gdn),
-                             b = recurrentHalf(backend, states.current(right), gdn);
-    const Similarity recurrent = bfloatState ? compareBfloat(a, b) : compareFloat(a, b);
-    return std::pair{convolution.cosine, recurrent.cosine};
-  };
-  const auto [capturedConvolution, capturedRecurrent] = similar(0, 3);
-  executor.end(410);
-  executor.setDraftContextPlan(405, planDraftContext(secondCaptured, longer, resumedBoundary));
-  const ModelStepResult fromEnded =
-      prefill(405, secondCaptured, tokens.subspan(secondCaptured), table({teacherPages, {119, 120}}), resumedBoundary)
-          .first;
-  const auto [convolution, recurrent] = similar(0, 2);
-  SimilarityAccumulator logits;
-  for (size_t option = 0; option < resumed.scoreLogits.size(); ++option)
-    logits.add(resumed.scoreLogits[option], fromEnded.scoreLogits[option]);
-  std::cout << "captured_state_partition captured_conv_cos=" << capturedConvolution << " captured_recurrent_cos=" << capturedRecurrent
-            << " continued_conv_cos=" << convolution << " continued_recurrent_cos=" << recurrent
-            << " logits_cos=" << logits.result().cosine << " split=" << capturingSplit << '/' << plainSplit << '/'
-            << teacherSplit << '/' << laterSplit << " kv_alike=" << alike << '\n';
-  const double bound = bfloatState ? 0.99 : 0.999;
-  require(!alike || (capturedConvolution > bound && capturedRecurrent > bound && convolution > bound &&
-                     recurrent > bound && logits.result().cosine > bound),
-          "a restore from a captured state left the partition tolerance of one from commands that ended there");
-  for (const uint64_t id : {402U, 403U, 405U})
+  for (const uint64_t id : {402U, 403U})
     executor.end(id);
   // Later checks compare whole draft rings, which the pool would hand out
   // with what these long prompts left in them: they take fresh ones.
@@ -7938,7 +7936,7 @@ int main(int argc, char **argv) {
     requireCyclesVerifyTheirOutputLeft(executor);
     requireConstrainedFirstTokensKeepTheirLanes(executor);
     requireThinkingEndVerifiesItsTokens(executor, model);
-    requireStatesCapturedInsideCommands(executor, backend, pages, states, aneFfn.get(), samplingSeedTokens);
+    requireStatesCapturedInsideCommands(executor, pages, states, aneFfn.get(), samplingSeedTokens);
     requireCapturesOutliveTheirItems(executor, states, samplingSeedTokens);
     requireDecodeCaptureMatchesTheLane(executor, states, samplingSeedTokens);
     requireCaptureInsideItsPathMatchesExactRows(executor, states, samplingSeedTokens);
@@ -8292,23 +8290,10 @@ int main(int argc, char **argv) {
 
     // A Page32 composite state followed by one replayed token must equal a cold
     // run with the same 128+1 command partition, whose state passes through
-    // the codes the composite state holds.
-    EngineRequest extended = makeRequest(20, prompt129, 2);
-    beginCold(executor, extended, 0);
-    restoreActivePrefix(executor, 20, prompt129.size(), 128, promptSnapshot);
-    ModelStepResult extendedResult = firstStep(
-        executor,
-        prefillChunk(executor, 20, 128,
-                     std::span<const uint32_t>(prompt129).subspan(128, 1),
-                     pageTable),
-        20, 129, pageTable);
-    require(!extendedResult.outputTokens.empty() &&
-                states.metadata(0).lengths.targetTokens ==
-                    129 + extendedResult.outputTokens.size() -
-                        extendedResult.outputTokensWithoutKv,
-            "one-token replay boundary failed");
-    executor.end(20);
-
+    // the codes the composite state holds. The cold run goes first and leaves
+    // the KV that both attend: the checks above have written the snapshot's own
+    // pages again in longer commands, whose KV of the same tokens is only as
+    // close as any two partitions' (Qwen4-35B-A3B's next tokens followed it).
     const std::vector<uint32_t> coldReplayPages = pageRange(21, 5);
     EngineRequest coldExtended = makeRequest(21, prompt129, 2);
     beginCold(executor, coldExtended, 0);
@@ -8322,9 +8307,25 @@ int main(int argc, char **argv) {
                      std::span<const uint32_t>(prompt129).subspan(128, 1),
                      coldReplayPages),
         21, 129, coldReplayPages);
+    executor.end(21);
+
+    EngineRequest extended = makeRequest(20, prompt129, 2);
+    beginCold(executor, extended, 0);
+    restoreActivePrefix(executor, 20, prompt129.size(), 128, promptSnapshot);
+    ModelStepResult extendedResult = firstStep(
+        executor,
+        prefillChunk(executor, 20, 128,
+                     std::span<const uint32_t>(prompt129).subspan(128, 1),
+                     coldReplayPages),
+        20, 129, coldReplayPages);
+    require(!extendedResult.outputTokens.empty() &&
+                states.metadata(0).lengths.targetTokens ==
+                    129 + extendedResult.outputTokens.size() -
+                        extendedResult.outputTokensWithoutKv,
+            "one-token replay boundary failed");
     require(coldExtendedResult.outputTokens == extendedResult.outputTokens,
             "teacher-forced cached suffix diverged from cold prompt");
-    executor.end(21);
+    executor.end(20);
 
     // Recurrent cache entries are policy-neutral. The consumer replays one
     // teacher-forced token, then selects from the regenerated final hidden

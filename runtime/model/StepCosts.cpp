@@ -81,10 +81,11 @@ void requireClasses(std::span<const std::vector<uint32_t>> classes) {
 StepCosts::StepCosts(uint32_t lanes, std::span<const uint32_t> classes, uint32_t mostRows, bool rising)
     : StepCosts(everyLane(lanes, classes), mostRows, rising) {}
 
-StepCosts::StepCosts(std::span<const std::vector<uint32_t>> classesOf, uint32_t mostRows, bool rising)
+StepCosts::StepCosts(std::span<const std::vector<uint32_t>> classesOf, uint32_t mostRows, bool rising,
+                     std::span<const uint32_t> between)
     : mostRows_(mostRows) {
   requireClasses(classesOf);
-  if (!mostRows)
+  if (!mostRows || !std::ranges::is_sorted(between))
     throw std::invalid_argument("invalid step classes");
   for (const uint32_t lanes : ExecutionLimits::measuredLanes(static_cast<uint32_t>(classesOf.size()))) {
     const std::vector<uint32_t> &classes = classesOf[lanes - 1];
@@ -109,7 +110,7 @@ StepCosts::StepCosts(std::span<const std::vector<uint32_t>> classesOf, uint32_t 
         continue;
       const uint32_t cap = lastRow <= narrow ? kNarrowCap : kWideCap;
       if (rising && first < lastRow) {
-        points.push_back({.first = first, .last = first, .cap = cap});
+        points.push_back({.first = first, .last = first, .cap = cap, .opens = true});
         points.push_back({.first = first + 1, .last = lastRow, .cap = cap, .rises = true});
       } else {
         points.push_back({.first = first, .last = lastRow, .cap = cap});
@@ -121,6 +122,11 @@ StepCosts::StepCosts(std::span<const std::vector<uint32_t>> classesOf, uint32_t 
     const auto atNarrow = std::ranges::find(points, narrow, &Point::last);
     if (lanes > 1 && atNarrow != points.end())
       points.insert(atNarrow + 1, {.first = narrow, .last = narrow, .cap = kWideCap});
+    for (auto point = points.begin(); point != points.end(); ++point) {
+      const auto alike = [&](const Point &other) { return point->alike(other); };
+      point->derived = std::ranges::binary_search(between, *std::prev(std::ranges::upper_bound(classes, point->last))) &&
+                       std::any_of(points.begin(), point, alike) && std::any_of(point + 1, points.end(), alike);
+    }
   }
 }
 
@@ -143,7 +149,8 @@ std::span<const StepCosts::Point> StepCosts::points(uint32_t lanes) const { retu
 std::vector<ops::StepRows> StepCosts::steps(uint32_t lanes) const {
   std::vector<ops::StepRows> steps;
   for (const Point &point : table(lanes).points)
-    steps.push_back({lanes, point.last, point.cap});
+    if (!point.derived)
+      steps.push_back({lanes, point.last, point.cap});
   return steps;
 }
 
@@ -173,16 +180,29 @@ bool timed(double ms) { return std::isfinite(ms) && ms > 0.0; }
 
 void StepCosts::measure(uint32_t lanes, std::span<const std::vector<double>> replays) {
   std::vector<Point> &points = table(lanes).points;
+  const auto steps = static_cast<size_t>(std::ranges::count(points, false, &Point::derived));
   if (replays.empty() || std::ranges::any_of(replays, [&](const std::vector<double> &replay) {
-        return replay.size() != points.size() ||
-               !std::ranges::all_of(replay, timed);
+        return replay.size() != steps || !std::ranges::all_of(replay, timed);
       }))
     throw std::invalid_argument("invalid step replays");
-  for (size_t point = 0; point < points.size(); ++point) {
+  size_t step = 0;
+  for (Point &point : points) {
+    if (point.derived)
+      continue;
     std::vector<double> times;
     for (const std::vector<double> &replay : replays)
-      times.push_back(replay[point]);
-    points[point].milliseconds = median(std::move(times));
+      times.push_back(replay[step]);
+    point.milliseconds = median(std::move(times));
+    ++step;
+  }
+  for (auto point = points.begin(); point != points.end(); ++point) {
+    if (!point->derived)
+      continue;
+    const auto measured = [&](const Point &other) { return !other.derived && point->alike(other); };
+    const Point &before = *std::find_if(std::make_reverse_iterator(point), points.rend(), measured),
+                &after = *std::find_if(point + 1, points.end(), measured);
+    point->milliseconds = before.milliseconds + (after.milliseconds - before.milliseconds) *
+                                                    (double(point->last) - before.last) / (after.last - before.last);
   }
 }
 

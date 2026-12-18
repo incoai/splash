@@ -4,7 +4,8 @@
 // Fused projections (qkv|z|ab, q|k|v; ops::Linear): up to three column segments of any formats in one dispatch, so
 // the small segments do not run as dispatches of their own, on the staged and prefill tiles
 // (kernels/shared/gguf_linear.metal), the int8 prefill GEMMs (kernels/prefill/gguf_prefill_int8.metal) and the column
-// tile (kernels/decode/linear_gguf_column.metal). The segments' planes bind from buffer 1, three each (GGUF_SEGMENTS);
+// tile (kernels/decode/linear_gguf_column.metal). The segments' planes bind from buffer 1, three each (GGUF_SEGMENTS),
+// on Apple9's register tile (kernels/decode/linear_gguf_sgmatrix.metal) from buffer 2, after its table's two;
 // the dispatch's threadgroups cover their columns in order, `width` columns a threadgroup, and each threadgroup decodes
 // its segment's planes and format.
 #define GGUF_SEGMENT(i, w0, w1, m) device uchar *w0 [[buffer(i)]], device uchar *w1 [[buffer(i + 1)]], device uchar *m [[buffer(i + 2)]]
@@ -36,6 +37,15 @@ struct fused_formats {
     if (kFusedFormat2 != kFusedFormat1 && format == kFusedFormat2) quant_format_switch(kFusedFormat2, body);
     else if (kFusedFormat1 != kFusedFormat0 && format == kFusedFormat1) quant_format_switch(kFusedFormat1, body);
     else quant_format_switch(kFusedFormat0, body);
+  }
+};
+// As fused_formats, among the formats Apple9's register tile takes (quant_register_format).
+struct fused_register_formats {
+  template <class Body> void operator()(uint format, Body body) const {
+    if (kFusedFormat2 != kFusedFormat1 && format == kFusedFormat2) quant_register_format_switch(kFusedFormat2, body);
+    else if (kFusedFormat1 != kFusedFormat0 && format == kFusedFormat1)
+      quant_register_format_switch(kFusedFormat1, body);
+    else quant_register_format_switch(kFusedFormat0, body);
   }
 };
 // The oQh codes (metal/abi/Trellis.h) a pipeline decodes, in the same constants: body(code) with the constant

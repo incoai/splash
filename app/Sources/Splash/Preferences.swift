@@ -768,7 +768,7 @@ extension LaunchOption {
                                         parse: whole(upTo: DecodeGap.most), title: { "\($0) ms" }))),
         LaunchOption(
             flag: "--prefill-fixed-share", title: "Prompt step overhead share",
-            help: "The most of each step of a new prompt that its fixed overhead may take while other answers generate. Where it would take more, the steps grow. Lower processes such prompts faster and pauses other answers longer.",
+            help: "The most of each step of a new prompt that its fixed overhead may take while other answers generate. Where it would take more, the steps grow, a long prompt's only while other prompts wait. Lower processes such prompts faster and pauses other answers longer.",
             section: .requests,
             kind: .choice(standard: "0.125", choices: [], custom: Value(prompt: "0.25", message: "A number above 0, at most 1.", parse: share))),
         LaunchOption(

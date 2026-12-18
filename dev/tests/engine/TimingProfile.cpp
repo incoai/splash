@@ -203,6 +203,32 @@ const TimingProfile k48G27B = [] {
   return profile;
 }();
 
+// The same target and Mac as they served the load scenario at 24 lanes
+// (2026-12-16, seven levels of 16 and 32 clients on the 1.9.0 candidates), fits
+// of its commands, each read from its prompts' first-token log lines: 408 below
+// the split's least rows, 62 ms and 1.40 ms a row within 20 ms of them (one
+// deviation), and 1,053 from them, 250 ms and 1.03 ms a row and 1.15 ms per 1e6
+// pairs within 62 ms. Beside k48G27B's shapes of the same commands it prices
+// the fixed part the split's commands pay, which sizes contended units
+// (Scheduler::unitMilliseconds). Decode the cycles' mean wall by width over
+// the same levels' /status samples, one to eight lanes, and 12 ms a lane more.
+// In 15 minutes of the scenario's clients at 1, 2, 4, 8 and 16, 1.8.2's
+// scheduler on these costs gave 34, 40, 42, 44 and 44 tok/s where the Mac gave
+// 34, 40, 40, 42 and 41.
+const TimingProfile k48G27BLoad = [] {
+  TimingProfile profile = k48G27B;
+  profile.name = "48g-27b-load";
+  profile.turnaroundMilliseconds = 62.0;
+  profile.rowMilliseconds = 1.40;
+  profile.splitTurnaroundMilliseconds = 250.0;
+  profile.splitRowMilliseconds = 1.03;
+  profile.megapairMilliseconds = 1.15;
+  profile.decodeMilliseconds = {75.8, 86.8, 91.2, 98.9, 104.6, 110.1, 114.7, 126.3};
+  for (uint32_t lane = 8; lane < 24; ++lane)
+    profile.decodeMilliseconds.at(lane) = profile.decodeMilliseconds.at(lane - 1) + 12.0;
+  return profile;
+}();
+
 // Qwen4-35B-A3B oQ4e on a 48 GB M5 Pro, its experts resident, at 64 lanes
 // (2026-12-16, 64 clients' prompts of 86 to 334 tokens): a least-squares line
 // through 441 prefill commands of 6 to 1,427 rows, each read from its prompts'

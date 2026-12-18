@@ -253,10 +253,10 @@ paths for `--model-dir`, `--draft-model`, `--mmproj`, `--lora` and
 | `--queue-size` | `auto` | Requests admitted at once, running or waiting; more get 503 with `Retry-After`. `auto` admits twice `--max-concurrent-requests` and at least 32 (32 up to 16 lanes, 128 at 64); a size set must be at least `--max-concurrent-requests`. |
 | `--max-concurrent-requests` | `4` | Requests the engine runs at once, 1 to 64: its lanes, each holding a request from its start to its end, and a decode step holds up to 16 rows of each, at most 512 (64 rows at four, 128 at eight, 512 from 32 lanes on): a verify block a lane up to 32 lanes, past them the 512 rows shared, a draft's block a lane at 64. More let more clients be answered together, each slower, and take memory for their states and arenas: a start holds each lane's share of the decode arena whether it runs a request or not (about 20 MB a lane on Qwen3.6-35B-A3B: its logits, masks and tables), and a request its lane's state while it runs; the app offers 32 and 64 lanes only past 36 GB, and takes them typed in on a smaller Mac. Where that streams more of the weights than four lanes would, the start logs both stores; else where it leaves less context than four would serve, with the same SSD cache staging and Neural Engine split and no more than `--max-context`, the start logs both contexts and `/status` reports four's as `memory_plan.budget.default_lanes_context_tokens` (0 otherwise). Where the planned memory holds fewer lanes' states beside one request of the context served, as at a tight `--max-memory` on a model whose lane state is large (200 MiB on Qwen3.6-35B-A3B), requests beyond those wait for a lane's memory although lanes are free: the start says how many run at once and what would hold one more (a larger `--max-memory`, a smaller `--expert-memory` where the routed experts stream, or a smaller `--max-context`), and `/status` reports it as `memory_plan.budget.concurrent_requests`. Requests mostly hold far less than the context served, and admission prices each by its own tokens, so where memory runs fewer requests than the lanes, the start also says how many run at once at 4K, 16K and 32K tokens of context each, those up to the context served, each with its own KV, and `/status` reports them as `memory_plan.budget.typical_requests`; it names too what leaves states and KV more of the memory at any context, with what each saves: `--state-format bf16` where the recurrent state is FP32, and `--language-only` where the vision tower loaded. See [many requests at once](#many-requests-at-once). A step of more rows runs other kernels than one of fewer, which add the same products in another order, so a request's scores can move in their last bits with the requests that share its steps. Its projections keep bf16 activations at any rows but a rotated PQ2_0 model's (Ternary-Bonsai), which decode in int8 from 16 rows on; its attention scores INT8 queries (`--activations`, below) in a step where any of the requests has a history long enough for them ([sampling](api.md#sampling)). |
 | `--decode-share` | `0.5` | Decode time owed per unit of prefill time while other requests generate. Under a backlog of prompts and streams, decode gets about SHARE / (1 + SHARE) of the GPU's time, a third at the default, and more where one decode cycle takes longer than the time a unit owes it, as with many requests: up to about half with `--decode-cycle-bound` at its default. Under closed-loop load, where clients send their next request once the last is answered, that is no cap on throughput, which follows from the requests answered and their prompts' rows. A request waiting for memory on its way back is owed decode time too, and the prompt's next unit waits for that memory until its last unit has ended for as long as it took, at most `--decode-gap`. Higher keeps their output faster during a long prompt and slows that prompt; `0` alternates one command each. It also counts in how long later arrivals may keep a prompt waiting (`--decode-gap`). |
-| `--decode-gap` | `500` | G, in milliseconds: the longest a prompt's prefill unit (a command, or one pass of one) runs while requests of its priority or a higher one generate, as its commands' measured cost puts it. Their wait between two token events stays within about G and one decode cycle, longer only where one layer of a pass, a unit whose commands' fixed part would take more than `--prefill-fixed-share` of G, a unit at its fewest rows (with the Neural Engine split, at least the split's least rows), with the split a unit that takes with it the rest it would leave below those rows, or a prompt's last rows within a tenth past G take longer, or for the other causes `/status` counts in `metrics.decode_gap_causes`. Lower keeps their output smoother and slows that prompt, whose units pay their commands' fixed part, or its passes their turnaround, more often. It takes whole milliseconds from 1 to 30,000, the 30 s past which the server takes a silent engine for hung (`loop.stall_budget_ms`), as a client would a stream held silent as long. It also sets how long later arrivals' prefill, and the decode before each of its commands, may keep a prompt waiting before that prompt leads, a long one within `--long-prompt-share`: `--max-concurrent-requests` less one times G and the `--decode-share` of it, seven times at most, 2.25 s at the defaults. `/status` reports it as `scheduler.decode_gap_target_ms`. See [prefill and decode scheduling](internals.md#prefill-and-decode-scheduling). |
+| `--decode-gap` | `500` | G, in milliseconds: the longest a prompt's prefill unit (a command, or one pass of one) runs while requests of its priority or a higher one generate, as its commands' measured cost puts it. Their wait between two token events stays within about G and one decode cycle, longer only where one layer of a pass, a unit whose commands' fixed part would take more than `--prefill-fixed-share` of G, a unit at its fewest rows (with the Neural Engine split, at least the split's least rows), with the split a unit that takes with it the rest it would leave below those rows, or a prompt's last rows within a tenth past G take longer, or for the other causes `/status` counts in `metrics.decode_gap_causes`. Lower keeps their output smoother and slows that prompt, whose units pay their commands' fixed part, or its passes their turnaround, more often. It takes whole milliseconds from 1 to 30,000, the 30 s past which the server takes a silent engine for hung (`loop.stall_budget_ms`), as a client would a stream held silent as long. It also sets the least time later arrivals' prefill, and the decode before each of its commands, may keep a prompt waiting before that prompt leads, a long one within `--long-prompt-share`: `--max-concurrent-requests` less one times G and the `--decode-share` of it, seven times at most, 2.25 s at the defaults. A prompt whose own prefill takes longer than one such unit and its decode, 0.75 s at the defaults, waits as many times that prefill instead, up to two minutes. `/status` reports it as `scheduler.decode_gap_target_ms`. See [prefill and decode scheduling](internals.md#prefill-and-decode-scheduling). |
 | `--decode-cycle-bound` | `--decode-gap` | The longest a decode cycle may take, in milliseconds, by the cost the start measured for its step, while a prompt of its requests' priority or a higher one waits to prefill: under `--verify-rows auto` such a cycle takes the step of the most expected tokens per cost among those within it, or a row a request where none past that is. With it, a stream beside a prompt waits about `--decode-gap` and this between two token events, where an unbounded cycle of a draft's block a request, 512 rows at 64 requests, could take about a second, and prefill keeps the share of the time `--decode-share` leaves it. Lower verifies fewer rows a cycle beside a prompt, so its requests take fewer tokens a cycle. It takes `--decode-gap`'s value unless given, and whole milliseconds from 1 to 30,000 as `--decode-gap` does, or `off`, which bounds no cycle: each takes the step its costs choose. Cycles that verify every row (`--verify-rows all`) and those of a model whose experts stream, which their cost line sizes, take no bound. Decode alone, or beside a lower priority's prompt, takes its rows whatever the bound. `/status` reports it as `scheduler.decode_cycle_bound_ms`, null for `off`. See [kernels](internals.md#kernels). |
-| `--prefill-fixed-share` | `0.125` | The most of a prompt's prefill unit's time, while requests of its priority or a higher one generate, that its commands' fixed part may take, above 0 and at most 1. Where that part, as the commands' measured cost puts it, would take more of `--decode-gap`, the units grow to the time it takes this share of: at the default, eight times a command's fixed part. Lower prefills such a prompt faster and holds their output longer between token events; `1` keeps the units within `--decode-gap`, or to the least rows the Neural Engine split takes, about 512. It matters most with that split, whose commands have a large fixed part: on a 48 GB M5 Pro with Qwen3.8-27B MLX 4-bit and 16 clients, units took 1.8 s at the median and 2.7 s at most at the default and 0.8 s at `1`, which answered 10% fewer tokens a second and gave the median first token 24% later, for a 99th percentile gap of 1.2 to 1.4 s instead of 2.0 to 2.5. `/status` reports the time units are cut to as `scheduler.prefill_unit_target_ms`. See [prefill and decode scheduling](internals.md#prefill-and-decode-scheduling). |
-| `--long-prompt-share` | `0.35` | The share of prefill time, above 0 and at most 1, that long prompts (those one command of their own leaves unfinished: more than 2,048 uncached tokens left, 8,192 where their commands run in passes) lead ahead of shorter prompts once those have kept them waiting `--max-concurrent-requests` less one times `--decode-gap` and the `--decode-share` of it, seven times at most (2.25 s at the defaults); however many long prompts wait, they share it, the oldest first. Higher answers long prompts sooner and the shorter ones later; shorter prompts kept waiting as long lead whatever the share. `/status` reports it as `scheduler.long_prompt_share`, and the time long prompts took from it as `long_prompt_ms` in `scheduler.prefill_unit_causes`. See [prefill and decode scheduling](internals.md#prefill-and-decode-scheduling). |
+| `--prefill-fixed-share` | `0.125` | The most of a prompt's prefill unit's time, while requests of its priority or a higher one generate, that its commands' fixed part may take, above 0 and at most 1. Where that part, as the commands' measured cost puts it, would take more of `--decode-gap`, the units grow to the time it takes this share of: at the default, eight times a command's fixed part. A long prompt's do so only while another prompt waits, or while it runs [promoted](internals.md#admission-and-eviction) past a higher priority's work; otherwise they keep within `--decode-gap`, so that the next prompt and the streams beside it wait less. Lower prefills such a prompt faster and holds their output longer between token events; `1` keeps the units within `--decode-gap`, or to the least rows the Neural Engine split takes, about 512. It matters most with that split, whose commands have a large fixed part: on a 48 GB M5 Pro with Qwen3.8-27B MLX 4-bit and 16 clients, units took 1.8 s at the median and 2.7 s at most at the default and 0.8 s at `1`, which answered 10% fewer tokens a second and gave the median first token 24% later, for a 99th percentile gap of 1.2 to 1.4 s instead of 2.0 to 2.5. `/status` reports the time units are cut to as `scheduler.prefill_unit_target_ms`. See [prefill and decode scheduling](internals.md#prefill-and-decode-scheduling). |
+| `--long-prompt-share` | `0.35` | The share of prefill time, above 0 and at most 1, that long prompts (those one command of their own leaves unfinished: more than 2,048 uncached tokens left, 8,192 where their commands run in passes) lead ahead of shorter prompts once those have kept them waiting `--max-concurrent-requests` less one times what the long prompt itself takes to prefill, seven times and two minutes at most; however many long prompts wait, they share it, the oldest first. Higher answers long prompts sooner and the shorter ones later; shorter prompts kept waiting as long lead whatever the share. `/status` reports it as `scheduler.long_prompt_share`, and the time long prompts took from it as `long_prompt_ms` in `scheduler.prefill_unit_causes`. See [prefill and decode scheduling](internals.md#prefill-and-decode-scheduling). |
 | `--gpu-share` | `100` | The target share of GPU time, a whole percent from 50 to 100. Below 100 each prefill or decode command owes a pause of its duration times `(100 / PERCENT − 1)`. Once the commands owe 50 ms, the engine holds admission and planning back for all they owe. A command's time runs from its plan to its end, including waits for the server's masks or the SSD cache's reads. A draft-ahead tail can still run as a pause begins. On a 48 GB M5 Pro MacBook Pro (High Power mode) decoding Qwen4-35B-A3B UD-Q4_K_M for one client, 75 decoded at 73-75% of the speed at 100 with the GPU at 18 W instead of 24-25 W and the fans at about 5,000-5,300 rpm after 3-5 minutes instead of about 7,500, and 50 at 48-50% with 12 W and the fans at their floor, about 2,400 rpm, for the first 3 minutes and at about 4,100-4,300 after 7-11 minutes; an M5 Max Mac Studio, whose GPU runs a command a little slower after a pause, decoded at 70-73% and 44-48%, its GPU at 21-23 and 12-14 W instead of 30-32 W and 2-9 and 7-15 °C cooler, its fans at their floor at every share. It refuses less than 50: a command would wait longer than it ran, nine times as long at 10, a request cancelled while its prompt shares a command in passes with others would end only after their passes and the pauses between them, and a GPU that idles that long runs each command up to 40% slower (10 decoded at 7-8% of the speed), while 50 already halves the GPU's power. `POST /v1/gpu-share` changes it while the server runs, and `/status` reports it and the time the engine waited (`gpu_share`). See [GPU share](internals.md#gpu-share). |
 | `--disable-ane` | Off | Prefill on the GPU alone. By default, a dense model can also use the Neural Engine for long prompts when that is faster. A [LoRA adapter](models.md#lora-adapters) that changes any dense FFN projection keeps prefill on the GPU. See [Neural Engine prefill](internals.md#neural-engine-prefill). |
 | `--recalibrate-ane` | Off | Calibrate the Neural Engine's share of long prompts again at this start instead of taking the one this Mac kept, as after a start beside another client of the Neural Engine; needs the Neural Engine, which `--disable-ane` turns off. See [Neural Engine prefill](internals.md#neural-engine-prefill). |
@@ -1030,8 +1030,9 @@ BF16 halves the recurrent state each lane holds, and a decode step reads and
 writes half the state. The kernels compute in FP32 either way and round the
 state to BF16 where they store it: at the end of each prefill chunk, at each
 state a chunk captures inside it (a replay point, junction or checkpoint), and
-at the end of each decode step. So where a prompt's chunks end and its states
-are captured also changes its state in the last bits
+at the end of each decode step. Where a prompt's chunks end and its states are
+captured changes a state's last bits in either format: a GDN scan in blocks
+starts them again there, and BF16 rounds the state
 ([sampling](api.md#sampling)). Cached states take the same codes in either
 format, and the SSD cache keeps them for both, unless `--cached-states exact`
 keeps them in the running format. Restart to switch formats. Omit
@@ -1072,7 +1073,8 @@ what memory needs now or writes a spilling request's KV, and while a request
 waits for that memory, and take at most a quarter of its writes in flight. The
 [persistent cache](#persistent-cache) copies points by progress instead,
 whether memory has run short or not and while their requests run too, and makes
-room for them only from copies no state needs and history.
+room for them only from copies no state needs, history and conversations memory
+has let go that no request has used for six hours.
 
 Once a conversation goes on, the restore points of its earlier turns are
 history. As they leave memory the cache writes a conversation's first one and
@@ -1305,29 +1307,33 @@ memory lets them go or a crash comes) together, the least recently used first,
 and the only copies of a prefix memory no longer holds, which cost a hit, last. A
 write takes room only from what is worth less than what it writes. A point's
 copies, being copies of what memory holds, take room only from copies no state
-needs and history: under a full quota a conversation's newer point is refused
-(`write_behind.refused`) rather than take another resident conversation's
-point, which that conversation's next point would write again whole, and so
-on in turn (on Inkling-2-Mini at a 7G quota, 168-359 GB in 23 minutes before
-this rule). A point's chain is copied before its state, so a refused point
-leaves no state copy, only copies its next attempt goes on from, and an
-attempt that finds no room writes nothing: with nobody new arriving, a full
-quota writes nothing. Memory letting pages go writes them as before, taking
-the room of history and of copies of what memory holds, those of the
-conversation used longest ago first.
+needs, from history, and then from the conversation unused longest that memory
+has let go, once that is six hours. A quota that holds no such conversation
+refuses a newer point (`write_behind.refused`) rather than take that of another
+conversation memory holds, which the other's next point would write again whole,
+and so on in turn (on Inkling-2-Mini at a 7G quota, 168-359 GB in 23 minutes
+before this rule). A point's chain is copied before its state, so a refused
+point leaves no state copy, only copies its next attempt goes on from, and an
+attempt that finds no room writes nothing: conversations that memory holds write
+nothing once the quota is full, with nobody new arriving. Memory letting pages
+go writes them as before, taking the room of history and of copies of what
+memory holds, those of the conversation used longest ago first.
 
 What a crash takes back depends on which of three states the cache is in:
 
 - While the quota has room, every conversation's newest point within a stride
   is on the SSD, and the crash bound above holds.
-- Once the quota is full, new points are refused: each conversation keeps the
-  last point it had copied, or none, and a crash loses everything past it,
-  more than a stride, up to the whole conversation. The quota does not turn
-  over by recency here: a conversation nobody has used for hours keeps its
-  point's room while memory holds it, so a restart may take that conversation
-  back whole and the one in use only up to an older point. The log says so
-  when a copy ahead first finds the quota full, and again each time one does
-  after another found room.
+- Once the quota is full, a new point takes the room of the conversation unused
+  longest that memory has let go, and the crash bound still holds for the
+  conversations memory has. Where none is unused for six hours, as in a quota
+  that fills sooner, or while memory holds every conversation that fills it, new
+  points are refused: each conversation keeps the last point it had copied, or
+  none, and a crash loses everything past it, more than a stride, up to the
+  whole conversation. The log says so when a copy ahead first finds no room, and
+  again each time one does after another found room. What a restart takes back
+  counts as unused for six hours until a request uses it, as nothing records
+  when it last was, and goes in the order it was last used, or after a crash in
+  the order its points were written.
 - Once memory has let go more than the quota holds, the SSD holds what memory
   let go, which this process reads back as hits, and a crash may take back
   nothing: each demotion takes the room of the copies of the conversation used
@@ -1844,13 +1850,13 @@ at 15,000, and one of 8,192 under a limit of 2,147,483,647 with 122,072 left at
 7,676. The family's option report (`install/families.py`), which the app reads,
 offers `--thinking-token-budget` and `--thinking-end-text` to a family whose
 prompt or model opens the reasoning. Where the output may call a tool, a call's
-opening ends thinking too, so the end never lands inside a call. The engine
-takes any `<tool_call>` token for that opening, while the reply's reasoning ends
-only where `<tool_call>` is followed by `\n<function=`: a stray `<tool_call>` in
-the thinking ends the budget's count while the reasoning goes on, and the
-request's `reasoning_tokens` can then exceed the budget. Only the end is forced,
-and a close the model selects itself before the budget ends the count. Text
-completions have no reasoning split and refuse a budget with 400.
+opening ends thinking too, so the end never lands inside a call: the engine
+takes any `<tool_call>` token for that opening. The reply's reasoning can go on
+past it, after a stray `<tool_call>` that no `\n<function=` follows and after a
+call the model opens before its `</think>` ([tool calls](api.md#tool-calls)),
+and the request's `reasoning_tokens` can then exceed the budget. Only the end is
+forced, and a close the model selects itself before the budget ends the count.
+Text completions have no reasoning split and refuse a budget with 400.
 
 ## Strict thinking
 

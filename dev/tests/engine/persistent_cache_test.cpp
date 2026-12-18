@@ -815,10 +815,10 @@ void testAFullQuotaRefusesANewPointRatherThanRotate() {
   process.cache.checkInvariants();
 }
 
-// A copy ahead never takes the room of an only copy: a point the state file has no room for is
-// refused, and so is one whose room only a prefix memory no longer holds could give. A point's chain
-// is copied before its state, so a refused point leaves only copies of what memory holds, in room
-// that was free, and no state copy; its next attempt goes on from them.
+// A copy ahead takes no room from an only copy that is not idle: a point the state file has no room
+// for is refused, and so is one whose room only a prefix memory no longer holds could give. A
+// point's chain is copied before its state, so a refused point leaves only copies of what memory
+// holds, in room that was free, and no state copy; its next attempt goes on from them.
 void testPointKeepsItsChainWhileItsStateIsWritten() {
   Process process(true);
   process.shelf->capacity = 0;
@@ -856,12 +856,14 @@ void testPointKeepsItsChainWhileItsStateIsWritten() {
   next.cache.checkInvariants();
 }
 
-// A point whose room only its own state could give is refused and keeps that state: a copy ahead
-// takes no only copy, its own included, and its chain is not touched.
+// A point whose room only its own state could give is refused and keeps that state, idle or not: a
+// copy ahead takes no only copy but an idle one used before its point, and its chain is not touched.
+// A lookup given up before its request started leaves the state a step older than its block.
 void testPointWithoutRoomIsRefused() {
   Process process(true);
   process.tier.capacity = 2;
-  const std::vector<uint64_t> blocks = process.cachePrompt(1, promptOf(1000, 4));
+  std::vector<uint32_t> prompt = promptOf(1000, 4);
+  const std::vector<uint64_t> blocks = process.cachePrompt(1, prompt);
   process.publish(blocks[3]);
   // The state is written, and the two leaves under it are demoted: the
   // chain is two resident pages without copies over two disk-only blocks.
@@ -873,8 +875,15 @@ void testPointWithoutRoomIsRefused() {
   }
   require(!process.cache.stateResident(blocks[3]) && process.shelf->disk.size() == 1,
           "the point's state was not written");
-  require(process.cache.persist(blocks[3]) == PersistStatus::Refused && process.shelf->disk.size() == 1,
-          "a point that had no room was not refused, or gave its own state up");
+  prompt.push_back(7);
+  for (const bool idle : {false, true}) {
+    if (idle) {
+      require(process.cache.lookup(prompt, {}).state.has_value(), "a lookup did not find the point");
+      process.cache.idleSince(process.cache.recency());
+    }
+    require(process.cache.persist(blocks[3]) == PersistStatus::Refused && process.shelf->disk.size() == 1,
+            "a point that had no room was not refused, or gave its own state up");
+  }
 }
 
 // A point larger than the whole quota is refused before anything gives way to it.
@@ -1958,6 +1967,296 @@ void testAFullQuotaDoesNotRotate(std::optional<CacheWindowPolicy> window = std::
   process.cache.checkInvariants();
 }
 
+constexpr double kMinute = 60'000.0, kHour = 60 * kMinute;
+
+// The engine's ticks between `from` and `to`, a minute apart, each write landing: write-behind
+// follows what is used by them.
+void tick(Process &process, WriteBehind &writes, double from, double to) {
+  for (double now = from + kMinute; now < to; now += kMinute)
+    land(process, writes, now);
+}
+
+// A full quota turns over: a new point takes the room of the conversation used longest ago that
+// memory has let go, once no request has used it for six hours, and of nothing used since; one
+// memory still holds keeps its room: three conversations a stride deep, the quota two of them. What
+// a restart takes back is idle from the start.
+void testAnIdleConversationGivesItsRoom(bool resident) {
+  Process process(true, 8 * kStridePages);
+  process.tier.capacity = 2 * kStridePages;
+  process.shelf->capacity = 2;
+  WriteBehind writes(process.cache);
+  std::vector<uint32_t> prompts[4];
+  uint64_t request = 0;
+  const auto turn = [](Process &where, WriteBehind &behind, uint64_t &id, std::vector<uint32_t> &prompt, uint32_t seed,
+                       double now) {
+    const std::vector<uint32_t> more = promptOf(100'000 * seed, kStridePages);
+    prompt.insert(prompt.end(), more.begin(), more.end());
+    behind.published(converse(where, ++id, prompt), static_cast<uint32_t>(prompt.size()), now);
+    land(where, behind, now);
+  };
+  const auto kept = [&](const Process &where) {
+    std::vector<bool> whole;
+    for (const std::vector<uint32_t> &prompt : prompts)
+      whole.push_back(!prompt.empty() && resumedAfterRestart(where, prompt) == prompt.size());
+    return whole;
+  };
+  const std::string layout = resident ? "in memory: " : "on the SSD alone: ";
+  // The first conversation's last turn is at 0, the second's at four hours.
+  turn(process, writes, request, prompts[0], 1, 0.0);
+  tick(process, writes, 0.0, 4 * kHour);
+  turn(process, writes, request, prompts[1], 2, 4 * kHour);
+  if (!resident) {
+    process.writeEverything();
+    require(process.tier.demotions == 2 * kStridePages && !process.cache.snapshot().pool.pagesPrefix,
+            "the durable conversations did not leave memory without a write");
+  }
+  tick(process, writes, 4 * kHour, 5 * kHour);
+  turn(process, writes, request, prompts[2], 3, 5 * kHour);
+  require(kept(process) == std::vector<bool>({true, true, false, false}) && writes.snapshot().refused == 1 &&
+              process.tier.demotions == 2 * kStridePages,
+          layout + "a new point took the room of a conversation used within six hours");
+  // At seven hours the first has been idle for six and the second has not:
+  // another conversation's point takes the first's room, once memory holds
+  // that no more.
+  tick(process, writes, 5 * kHour, 7 * kHour);
+  prompts[2].clear();
+  turn(process, writes, request, prompts[2], 4, 7 * kHour);
+  if (resident) {
+    require(kept(process) == std::vector<bool>({true, true, false, false}) && writes.snapshot().refused == 2 &&
+                process.tier.demotions == 2 * kStridePages,
+            "a new point took the room of an idle conversation memory still holds");
+    process.cache.checkInvariants();
+    return;
+  }
+  require(kept(process) == std::vector<bool>({false, true, true, false}) && writes.snapshot().durable == 3,
+          "a new point did not take the room of the conversation idle for six hours alone");
+  // Nothing is idle for the next one: the second was used three hours ago.
+  std::vector<uint32_t> another;
+  turn(process, writes, request, another, 8, 7 * kHour + kMinute);
+  require(kept(process) == std::vector<bool>({false, true, true, false}) && writes.snapshot().refused == 2,
+          "a new point took the room of a conversation used three hours before");
+  process.cache.checkInvariants();
+  // A restart takes both back, idle until a request uses them, as nothing
+  // says how long ago they were used: a new point takes the oldest's room at
+  // once, and never that of one a request has used since.
+  Process next(true, 8 * kStridePages);
+  next.tier.capacity = 2 * kStridePages;
+  next.shelf->capacity = 2;
+  static_cast<void>(next.adopt(process.kvLabels(), process.stateLabels()));
+  WriteBehind behind(next.cache);
+  const auto holds = [&](const std::vector<uint32_t> &prompt) {
+    std::vector<uint32_t> asked = prompt;
+    asked.push_back(7);
+    return next.cache.probe(asked, {}).restoredChain().size() * KvCache::pageTokens == prompt.size();
+  };
+  const auto givenUp = [&] {
+    const auto kinds = next.cache.snapshot().kvTier.quotaGivenUp;
+    return std::accumulate(kinds.begin(), kinds.end(), uint64_t{0});
+  };
+  turn(next, behind, request, prompts[3], 5, 0.0);
+  require(behind.snapshot().durable == 1 && !holds(prompts[1]) && holds(prompts[2]),
+          "after a restart a new point did not take the room of the oldest it took back");
+  const uint64_t before = givenUp();
+  turn(next, behind, request, prompts[2], 6, kMinute);
+  prompts[1].clear();
+  turn(next, behind, request, prompts[1], 7, 2 * kMinute);
+  require(behind.snapshot().refused == 2 && givenUp() == before,
+          "a new point took the room of a conversation used since the restart");
+  next.cache.checkInvariants();
+}
+
+// A copy ahead takes history before an idle conversation, though that was used longer ago: history
+// costs only a request that goes back that far.
+void testACopyAheadTakesHistoryBeforeAnIdlePoint() {
+  Process process(true);
+  process.shelf->capacity = 4;
+  const auto resumed = [&](std::vector<uint32_t> prompt) {
+    prompt.push_back(7);
+    return process.cache.lookup(prompt, {}).resumeBoundary();
+  };
+  const std::vector<uint32_t> ended = promptOf(1000, 1);
+  process.publish(process.cachePrompt(1, ended)[0]);
+  process.writeEverything();
+  // Two requests went on from its first point, which memory then lets go.
+  std::vector<uint32_t> live;
+  std::vector<uint64_t> points;
+  for (const uint32_t seed : {2000U, 3000U, 4000U}) {
+    const std::vector<uint32_t> more = promptOf(seed, 1);
+    live.insert(live.end(), more.begin(), more.end());
+    points.push_back(converse(process, seed, live));
+    require(process.persist(points.back()) == PersistStatus::Durable, "a point of the live conversation was not kept");
+  }
+  require(test::stateStep(process.cache).gave() && !process.cache.stateResident(points[0]) &&
+              process.shelf->disk.size() == 4,
+          "the live conversation's first point did not become history on the SSD alone");
+  process.cache.idleSince(process.cache.recency());
+  const std::vector<uint32_t> fresh = promptOf(5000, 1);
+  require(process.persist(converse(process, 5, fresh)) == PersistStatus::Durable &&
+              resumed(ended) == ended.size() && resumed(live) == live.size() &&
+              resumed(promptOf(2000, 1)) == 0,
+          "a copy ahead took an idle conversation's only copy while history was left");
+  process.cache.checkInvariants();
+}
+
+// Conversations that fit in memory and not in the quota, each back 14 hours after its last turn,
+// when two others have been idle for over six: a point takes no room from one memory still holds, or
+// each would take another's at every return and write its own chain again.
+void testConversationsInMemoryKeepTheirRoom() {
+  Process process(true, 8 * kStridePages);
+  process.tier.capacity = 2 * kStridePages;
+  WriteBehind writes(process.cache);
+  std::vector<uint32_t> prompts[4];
+  uint64_t request = 0;
+  uint32_t written = 0;
+  double now = 0.0;
+  for (uint32_t round = 0; round < 6; ++round) {
+    for (std::vector<uint32_t> &prompt : prompts) {
+      const std::vector<uint32_t> more = promptOf(100'000 * static_cast<uint32_t>(++request),
+                                                  round ? kTurnPages / 4 : kStridePages);
+      prompt.insert(prompt.end(), more.begin(), more.end());
+      writes.published(converse(process, request, prompt), static_cast<uint32_t>(prompt.size()), now);
+      land(process, writes, now);
+      tick(process, writes, now, now + 3.5 * kHour);
+      now += 3.5 * kHour;
+    }
+    if (!round)
+      written = process.tier.demotions;
+  }
+  require(written == 2 * kStridePages && process.tier.demotions == written,
+          "conversations memory holds, each back after 14 hours, wrote " +
+              std::to_string(process.tier.demotions - written) + " pages again for each other's room");
+  for (const uint32_t first : {0U, 1U})
+    require(resumedAfterRestart(process, prompts[first]) == WriteBehind::kMinimumTokens,
+            "a conversation memory holds lost its point to another's");
+  process.cache.checkInvariants();
+}
+
+// A point that the idle conversation's room does not hold is refused and keeps what it copied: its
+// own first pages, published hours before, give no room to its next ones round and round.
+void testAPointTakesNoRoomFromItsOwnChain() {
+  Process process(true, 8 * kStridePages);
+  process.tier.capacity = 3 * kStridePages;
+  WriteBehind writes(process.cache);
+  uint64_t request = 0;
+  const auto turn = [&](std::vector<uint32_t> &prompt, uint32_t seed, uint32_t strides, double now) {
+    const std::vector<uint32_t> more = promptOf(100'000 * seed, strides * kStridePages);
+    prompt.insert(prompt.end(), more.begin(), more.end());
+    writes.published(converse(process, ++request, prompt), static_cast<uint32_t>(prompt.size()), now);
+    land(process, writes, now);
+  };
+  std::vector<uint32_t> ended, live, grown;
+  turn(ended, 1, 2, 0.0);
+  process.writeEverything();
+  turn(live, 2, 1, 0.0);
+  // Refused, as nothing is idle yet: its first two strides have no copy.
+  turn(grown, 3, 2, 0.0);
+  require(writes.snapshot().refused == 1 && process.tier.slots == 3 * kStridePages, "the quota is not full");
+  tick(process, writes, 0.0, 5 * kHour);
+  std::vector<uint32_t> asked = live;
+  asked.push_back(7);
+  process.cache.beginRequest(++request);
+  require(process.cache.restoreRequest(request, process.cache.lookup(asked, {})).granted(),
+          "the live conversation did not go on");
+  process.cache.endRequest(request);
+  tick(process, writes, 5 * kHour, 7 * kHour);
+  const uint32_t before = process.tier.demotions;
+  turn(grown, 4, 1, 7 * kHour);
+  const KvTierSnapshot tier = process.cache.snapshot().kvTier;
+  require(writes.snapshot().refused == 2 && process.tier.demotions == before + 2 * kStridePages && !tier.rewrites &&
+              resumedAfterRestart(process, live) == live.size(),
+          "a point without room for its last stride wrote " + std::to_string(process.tier.demotions - before) +
+              " pages, " + std::to_string(tier.rewrites) + " of them again");
+  process.cache.checkInvariants();
+}
+
+// A demotion keeps an idle conversation while copies of what memory holds are left: its loss would
+// cost a hit, theirs costs a write as memory lets their pages go.
+void testADemotionKeepsAnIdleConversation() {
+  Process process(true, 8 * kStridePages);
+  process.tier.capacity = 2 * kStridePages;
+  process.shelf->capacity = 3;
+  WriteBehind writes(process.cache);
+  uint64_t request = 0;
+  const auto turn = [&](std::vector<uint32_t> &prompt, uint32_t pages, double now) {
+    const std::vector<uint32_t> more = promptOf(100'000 * static_cast<uint32_t>(++request), pages);
+    prompt.insert(prompt.end(), more.begin(), more.end());
+    writes.published(converse(process, request, prompt), static_cast<uint32_t>(prompt.size()), now);
+    land(process, writes, now);
+  };
+  std::vector<uint32_t> ended, brief, live;
+  turn(ended, kStridePages, 0.0);
+  process.writeEverything();
+  tick(process, writes, 0.0, 7 * kHour);
+  // Too short for a copy ahead, and used before the live one, whose first
+  // stride has its copies and whose last pages have none.
+  turn(brief, kTurnPages, 7 * kHour);
+  turn(live, kStridePages, 7 * kHour + kMinute);
+  turn(live, kTurnPages, 7 * kHour + 2 * kMinute);
+  require(process.tier.slots == 2 * kStridePages && resumedAfterRestart(process, live) == WriteBehind::kMinimumTokens,
+          "the live conversation's first stride is not durable on a full quota");
+  const uint32_t before = process.tier.demotions;
+  require(test::stateStep(process.cache).gave(), "memory did not take the brief conversation's state");
+  for (uint32_t page = 0; page < kTurnPages; ++page) {
+    static_cast<void>(test::freeFromCache(process.cache, test::kInServiceGrowth, {.pages = 1}));
+    process.tier.complete();
+    static_cast<void>(process.cache.pollTransfers());
+  }
+  require(process.tier.demotions > before, "memory let no page go that needed a write");
+  require(resumedAfterRestart(process, ended) == ended.size(),
+          "a demotion took an idle conversation's only copy while copies of what memory holds were left");
+  process.cache.checkInvariants();
+}
+
+// A copy is as old as its conversation's last use, though its block was published long before. A
+// point refused until the quota had room for it, hours into the conversation, is copied while the
+// next turn runs, after that turn's restore: its first copies are not what the next demotion takes,
+// which would break the point just written.
+void testADemotionTakesNoCopyOfAPointJustWritten() {
+  constexpr uint32_t kMore = kTurnPages / 4, kEnded = kStridePages + kMore;
+  Process process(true, 8 * kStridePages);
+  process.tier.capacity = kEnded;
+  WriteBehind writes(process.cache);
+  uint64_t request = 0;
+  const auto turn = [&](std::vector<uint32_t> &prompt, uint32_t pages, double now) {
+    const std::vector<uint32_t> more = promptOf(100'000 * static_cast<uint32_t>(++request), pages);
+    prompt.insert(prompt.end(), more.begin(), more.end());
+    writes.published(converse(process, request, prompt), static_cast<uint32_t>(prompt.size()), now);
+  };
+  // The ended one fills the quota, the brief one is too short for a copy
+  // ahead, and the live one's first point is refused. Another's copies, three
+  // hours younger, fill what the quota then gets.
+  std::vector<uint32_t> ended, brief, live, other;
+  turn(ended, kEnded, 0.0);
+  land(process, writes, 0.0);
+  process.writeEverything();
+  turn(brief, kMore, 0.0);
+  turn(live, kStridePages, kMinute);
+  tick(process, writes, 0.0, 3 * kHour);
+  process.tier.capacity += kStridePages;
+  turn(other, kStridePages, 3 * kHour);
+  land(process, writes, 3 * kHour);
+  turn(other, kMore, 3 * kHour);
+  tick(process, writes, 3 * kHour, 7 * kHour);
+  require(writes.snapshot().refused == 1 && !resumedAfterRestart(process, live) &&
+              process.tier.slots == process.tier.capacity,
+          "the live conversation's first point was not refused on a full quota");
+  turn(live, kMore, 7 * kHour);
+  const std::vector<uint32_t> point = live;
+  turn(live, kMore, 7 * kHour);
+  land(process, writes, 7 * kHour);
+  require(resumedAfterRestart(process, live) == point.size() && resumedAfterRestart(process, other) == 2048,
+          "the live conversation's point did not take the room of the one idle for six hours");
+  const uint32_t before = process.tier.demotions;
+  require(test::stateStep(process.cache).gave(), "memory did not take the brief conversation's state");
+  static_cast<void>(test::freeFromCache(process.cache, test::kInServiceGrowth, {.pages = 1}));
+  process.tier.complete();
+  static_cast<void>(process.cache.pollTransfers());
+  require(process.tier.demotions > before, "memory let no page go that needed a write");
+  require(resumedAfterRestart(process, live) == point.size() && resumedAfterRestart(process, other) == 0,
+          "a demotion took a copy of the point just written, whose first pages were published hours before");
+  process.cache.checkInvariants();
+}
+
 // A request's restore refreshes the copies on its chain, once, on the engine's thread: on a chain of
 // 8,100 blocks (260K tokens of Inkling-2-Mini), every block with a copy, restoring it from memory
 // stays within a bound a tick can afford (the refresh alone measured 0.17 ms at 3,100 blocks and
@@ -2870,6 +3169,13 @@ int main() {
     testTurnsThroughAFullQuotaWriteEachPageOnce(CacheWindowPolicy{2, 1});
     testAFullQuotaDoesNotRotate();
     testAFullQuotaDoesNotRotate(CacheWindowPolicy{2, 1});
+    testAnIdleConversationGivesItsRoom(false);
+    testAnIdleConversationGivesItsRoom(true);
+    testACopyAheadTakesHistoryBeforeAnIdlePoint();
+    testConversationsInMemoryKeepTheirRoom();
+    testAPointTakesNoRoomFromItsOwnChain();
+    testADemotionKeepsAnIdleConversation();
+    testADemotionTakesNoCopyOfAPointJustWritten();
     testARestoreRefreshesItsChainWithinATick();
     testAPointGivenUpAfterItWasDurableIsNoBase();
     testAPointWhoseChainLostACopyIsNoBase();

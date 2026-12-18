@@ -1219,9 +1219,9 @@ SERVE_OPTIONS = (
             help="the most of a prompt's prefill unit's time beside other "
             "requests' decode that its commands' fixed part may take, above 0 "
             "and at most 1: where that part would take more of --decode-gap, "
-            "units grow to keep it to this share; lower prefills such prompts "
-            "faster and lets their units hold other requests' output longer "
-            "(default: 0.125)",
+            "units grow to keep it to this share, a long prompt's only while "
+            "another prompt waits; lower prefills such prompts faster and lets "
+            "their units hold other requests' output longer (default: 0.125)",
         ),
         engine=EngineArgument("--prefill-fixed-share"),
     ),

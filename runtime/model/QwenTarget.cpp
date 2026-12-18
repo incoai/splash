@@ -43,6 +43,7 @@ void QwenTargetGeometry::finish(std::span<const ops::BlockMoeWeights *const> moe
                                 const ops::Projection &logits) {
   moeRouterFormat = ops::moeRouterFormat(moeBlocks);
   moeInt8Experts = ops::moeInt8Experts(moeBlockShape(), moeBlocks);
+  moeGridLookupExperts = ops::moeGridLookupExperts(moeBlocks);
   // A single workspace serves every layer. Ordinary experts use their own
   // gather and weight kernels with the same grouping.
   moeTrellisExperts =
@@ -329,13 +330,13 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer,
       ops::GDN::addPrefill(
           step.graph, backend_,
           {u16(b.gdnPacked, geometry_.packedGdnWidth), mixer.convolutionWeights, sequence.convolutionIn[layer],
-           sequence.convolutionOut[layer], u16(b.gdnQueries, geometry_.gdnKeyWidth()),
-           u16(b.gdnKeys, geometry_.gdnKeyWidth()), u16(b.gdnValues, geometry_.attentionWidth), mixer.decay,
-           mixer.timeBias, f32(b.gdnDecay, geometry_.gdnValueHeads), u16(b.gdnBeta, geometry_.gdnValueHeads),
+           sequence.convolutionOut[layer], u16(b.gdnKeys, 2 * geometry_.gdnKeyWidth()),
+           u16(b.gdnValues, geometry_.attentionWidth), mixer.decay, mixer.timeBias,
+           f32(b.gdnDecay, geometry_.gdnValueHeads), u16(b.gdnBeta, geometry_.gdnValueHeads),
            sequence.recurrentIn[layer], sequence.recurrentOut[layer], u16(b.recurrent, geometry_.attentionWidth),
            mixer.mixerNorm, u16(b.gdnHidden, geometry_.attentionWidth)},
           geometry_.gdnShape(), sequence.rows, geometry_.stateLayout.format, mixer.outputHeadOrder, captures,
-          geometry_.stateLayout.cachedCodes);
+          geometry_.stateLayout.cachedCodes, operators_.gdnPrefill());
     }
   }
   linear.add(step.graph,
@@ -400,9 +401,9 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
   } else {
     historyTables = addPrefillHistories(step, layer, histories, blocks);
   }
-  // Only each sequence's last row is read (planOutputRows): the tile that
-  // holds it attends as in the chunk (lastTiles), and its gated row is
-  // written row `index`.
+  // Only each sequence's last row is read (planOutputRows): the tile or the
+  // part of the chunk that holds it attends alone (lastTiles), and its gated
+  // row is written row `index`.
   const bool lastRows = !step.readRows.empty();
   const ops::AttentionPlan &plan = variant.windowTokens ? *step.windowedAttention : *step.attention;
   const ops::LinearPlan outputPlan =

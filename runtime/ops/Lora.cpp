@@ -32,14 +32,15 @@ void addDown(metal::CommandGraph &graph, const Linear &linear, metal::MetalBuffe
   requireBytes(x, uint64_t{rows} * inputs * sizeof(uint16_t), "LoRA down input");
   requireBytes(t, rowsBytes(rows, values), "LoRA t");
   if (decode && rows <= kMaximumStagedRows) {
-    const GgufFloatParams params{rows, inputs, {values, 0}, {values, values}, {0, 0}};
+    const GgufFloatParams params{rows, inputs, {values, 0}, {values, values}, {0, 0}, 0};
     graph.add("gguf_float_few_bf16_bf16", {x, update.a.plane0, t, update.a.plane0, t}, params,
               {values / 8, (rows + 7) / 8, 1}, {32 * GGUF_FLOAT_FEW_SPLITS, 1, 1});
     return;
   }
   FloatTile tile = linear.ggufFloatTile(SPLASH_PREFILL_TOKEN_BUDGET, values, GGUF_FMT_BF16);
   if (tile == FloatTile::NeuralAccelerator && (rows < 16 || inputs % 32)) tile = FloatTile::Simdgroup;
-  addGgufFloat(graph, std::move(x), update.a, std::move(t), rows, values, 0, FloatOutput::BFloat16, tile);
+  addGgufFloat(graph, std::move(x), update.a, std::move(t), rows, values, 0, FloatOutput::BFloat16, tile,
+               linear.ggufFloatRowsFirst(rows, inputs));
 }
 
 } // namespace

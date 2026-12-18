@@ -22,7 +22,7 @@ from .diagnostics import print_status
 from .errors import APIError, CapacityError, ConstraintError, ContextLengthError
 from .latency import RequestLatency
 from .metrics import metrics_dict
-from .output import SPELLED_TAG_MARK, StopSearch, mark_spelled_tags
+from .output import SPELLED_TAG_MARK, StopSearch, mark_spelled_tags, read_call
 from .tool_schema import MAX_NAME_LENGTH, ToolPolicy, offers_calls
 
 # Engine outcomes whose message the engine words from its own limits and
@@ -476,11 +476,12 @@ class CallbackStreamer:
         )
 
     def count_reasoning_tokens(self, chat_format, thinking, tool_calls=False):
-        """The reasoning's tokens, as ReasoningSplitter reads the text: from
-        the start of the output where the generation prompt opened the
-        reasoning (thinking), or after the model's own opening of it
-        (chat_format.think_start_ids), to its close or, where a call may
-        follow and a call's opening ends the reasoning, a call's opening;
+        """The reasoning's tokens, as ReasoningSplitter and the projector read
+        the text: from the start of the output where the generation prompt
+        opened the reasoning (thinking), or after the model's own opening of
+        it (chat_format.think_start_ids), to its close, or to an opening of a
+        call there that names no function, but for the calls the model opens
+        in it (chat_format.calls_in_reasoning) and the whitespace around them;
         where the format's reasoning returns after text, those inside each
         of its reasoning blocks, whose opening the model may split with the
         name of its message (Inkling 2's: its message token, a name, then
@@ -520,16 +521,40 @@ class CallbackStreamer:
             start = len(opening)
         else:
             return 0, False
-        calls_end = tool_calls and chat_format.calls_end_reasoning
-        for index in range(start, len(self.token_ids)):
+        syntax = chat_format.call_syntax
+        calls = tool_calls and chat_format.calls_in_reasoning
+        count, index, interrupted = 0, start, False
+
+        def run():
+            """The tokens since `start`, after a call none where they hold no
+            visible text."""
+            tokens = self.token_ids[start:index]
+            blank = interrupted and not (tokens and self._decode(tokens).strip())
+            return 0 if blank else len(tokens)
+
+        while index < len(self.token_ids):
             token = self.token_ids[index]
-            if token == chat_format.think_end_id or (
-                calls_end
+            if token == chat_format.think_end_id:
+                return count + run(), False
+            if (
+                calls
                 and token == chat_format.call_open_id
-                and self._opens_call(index, chat_format.call_syntax.call_open)
+                and self._opens_call(index, syntax.call_open)
             ):
-                return index - start, False
-        return len(self.token_ids) - start, True
+                count += run()
+                texts = (
+                    self._decode(self.token_ids[at : at + 1])
+                    for at in range(index, len(self.token_ids))
+                )
+                read, goes_on = read_call(texts, syntax, chat_format.think_close)
+                if not goes_on:
+                    return count, False
+                start = index = index + read
+                interrupted = True
+            else:
+                index += 1
+        last = run()
+        return count + last, last > 0 or not interrupted
 
     def _name_end(self, index):
         """Where the name of a message that may begin at `index` ends, as
@@ -1296,12 +1321,11 @@ class NativeBackend:
         ends with the server's thinking end: the budget's share of the output,
         taken as the frame is written, since a relaunch serving less context
         lowers a waiting job's output (_fit_to_context). The engine's thinking
-        ends at its close or, where a call may follow and a call's opening
-        ends the reasoning, at any call-open token, while
-        count_reasoning_tokens ends the reasoning at a call-open token only
-        where it begins the call's opening: a stray call-open token in the
-        thinking ends the engine's count, and the reasoning can then run past
-        the budget."""
+        ends at its close or, where a call may follow and the model may open
+        one in its reasoning, at any call-open token, while the reasoning goes
+        on after a stray call-open token and after a call
+        (count_reasoning_tokens): either ends the engine's count, and the
+        reasoning can then run past the budget."""
         budget, max_new = job.thinking_token_budget, job.max_new_tokens
         requested = job.requested_max_new_tokens
         if budget is not None and requested is not None:
@@ -1327,7 +1351,7 @@ class NativeBackend:
             budget,
             self.thinking_end or (chat_format.think_end_id,),
             chat_format.call_open_id
-            if job.may_call_tools and chat_format.calls_end_reasoning
+            if job.may_call_tools and chat_format.calls_in_reasoning
             else chat_format.think_end_id,
             chat_format.think_start_ids,
         )

@@ -99,13 +99,6 @@ kernel void attention_block_lists(device const uint *mask [[buffer(0)]],
     counts[s.list + index] = min(before, p.stride);
 }
 
-// The entries of list `index` of the bound lists, at most its stride, or
-// without a stride (no lists bound) the blocks of the part's history.
-inline uint splash_sparse_list_count(device const uint *counts, uint stride, uint index,
-                                     uint first_position, uint active_rows) {
-  return stride ? min(counts[index], stride) : splash_sparse_history_blocks(first_position, active_rows);
-}
-
 // A part's list, null without a stride, the locations of its entries where
 // the split binds them (an array of the lists' shape: a list's locations sit
 // where the list does), and its entries' count.
