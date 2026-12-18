@@ -13,7 +13,8 @@ namespace {
 
 constexpr uint32_t kRows = 4096;
 constexpr uint32_t kStreamedRows = 8192;
-constexpr uint32_t kEnd = 2, kTools = 5, kCall = 9, kArgs = 32, kThink = 34, kEndThink = 35, kText = 1000;
+constexpr uint32_t kEnd = 2, kTools = 5, kCall = 9, kArgs = 32, kThink = 34, kEndThink = 35;
+constexpr uint32_t kText = NemoChonk::firstTextToken;
 
 class Step final : public ModelBatchTicket {
 public:

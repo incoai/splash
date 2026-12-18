@@ -63,6 +63,7 @@ public:
   static constexpr uint32_t vocabulary = 262144;
   static constexpr uint32_t maximumContext = 1048576;
   static constexpr uint32_t predictionDepth = 3;
+  static constexpr uint32_t firstTextToken = 1000;
   static constexpr uint32_t compactDraftRows = vocabulary / 2;
   static constexpr uint32_t imagePatchPixels = 14;
   static constexpr uint32_t expertLayers = 29;

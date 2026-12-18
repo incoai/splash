@@ -1781,6 +1781,10 @@ struct NemoChonk::Impl final {
         throw std::invalid_argument("invalid or duplicate NemoChonk lane");
       seenMask |= 1u << item.lane;
       const auto &L = lanes[item.lane];
+      // Even if all control tokens are masked, at least one text row must be eligible.
+      const uint32_t lateRows = item.options.lateDraftRows;
+      if (lateRows && (lateRows <= firstTextToken || lateRows > vocabulary))
+        throw std::invalid_argument("invalid draft vocabulary size");
       if (L.pending || item.proposals > predictionDepth ||
           (item.proposals && (!hasPredictor || !L.predict || !L.used || !item.last || item.tokens.size() != 1)))
         throw std::invalid_argument("invalid prediction command");
@@ -1891,7 +1895,7 @@ struct NemoChonk::Impl final {
           // proposal. Only the greedy draft search may use fewer output rows.
           auto head = weights.draftOutput;
           const auto lateRows = batch[predOrder.front()].options.lateDraftRows;
-          if (j && !anySampled && lateRows) head.outputs = std::min(head.outputs, lateRows);
+          if (j && !anySampled && lateRows) head.outputs = lateRows;
           text.propose(graph, head, outIds, rp.allow_mask, rp.inv_temperature, seed, dLogits);
         } else {
           auto rpView = backend.view(draftRowParams, uint64_t{j} * numLanes * sizeof(TextDraftRowParams),

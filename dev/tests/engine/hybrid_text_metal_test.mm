@@ -1545,6 +1545,15 @@ void verifyMixedBatch(MetalBackend &backend, const std::filesystem::path &direct
             "one-token decode was charged to prefill");
   }
 
+  NemoChonk::DraftOptions masked{};
+  masked.allowMask = TEXT_ALLOW_MASKED;
+  for (uint32_t extent : {1u, NemoChonk::firstTextToken, NemoChonk::vocabulary + 1}) {
+    masked.lateDraftRows = extent;
+    NemoChonk::LaneSubmit invalid{0, token, true, first, NemoChonk::predictionDepth, masked};
+    rejects([&] { static_cast<void>(model.submitBatch({&invalid, 1}, {}, NemoChonk::Phase::Decode).wait()); },
+            "draft vocabulary", "unsafe draft vocabulary accepted");
+  }
+
   // The anchor and first proposal have identical inputs with either draft
   // search. Their target predictions must agree even if later guesses differ.
   auto checkDraft = [&](bool compact) {
