@@ -377,6 +377,8 @@ class ServeOptionsTests(unittest.TestCase):
                 "2",
                 "--gpu-share",
                 "65",
+                "--weights",
+                "auto",
             ]
         )
         api._resident_options(args)
@@ -387,6 +389,7 @@ class ServeOptionsTests(unittest.TestCase):
             ("--kv-format", "bf16"),
             ("--expert-memory", "off"),
             ("--gpu-share", "65"),
+            ("--weights", "auto"),
         ):
             self.assertEqual(command[command.index(flag) + 1], value)
         for flag, value in (
@@ -394,7 +397,6 @@ class ServeOptionsTests(unittest.TestCase):
             ("--expert-memory", "8G"),
             ("--kv-format", "nvfp4"),
             ("--state-format", "bf16"),
-            ("--weights", "auto"),
         ):
             with self.subTest(flag=flag):
                 args = api.parse_args([*SERVER_ARGS, flag, value])

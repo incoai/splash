@@ -334,10 +334,11 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   const ClaimId claim = governor.ledger().open({.cls = ClaimClass::Floor});
   {
     MemoryGovernor::Scope start(governor, claim);
-    const auto bytes = ResidentModel::requiredBytes(context, lanes);
+    const bool quantizeTrunk = resources.weights == model::gguf::Float16Weights::Q8_0;
+    const auto bytes = ResidentModel::requiredBytes(context, lanes, quantizeTrunk);
     const auto result = admit(bytes, [&] {
       target = std::make_unique<ResidentModel>(backend, resources.modelRoot / "target", context, core.maxImagePatches,
-                                               lanes);
+                                               lanes, quantizeTrunk);
     });
     if (!result)
       throw UsageError("resident target needs " + std::to_string(bytes >> 20) + " MiB: " +

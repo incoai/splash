@@ -31,7 +31,6 @@ UNUSABLE = {
         "--cached-states",
         "--disable-ane",
         "--recalibrate-ane",
-        "--weights",
         "--ple-memory",
         "--ple-file-cache",
         "--loop-adapter",

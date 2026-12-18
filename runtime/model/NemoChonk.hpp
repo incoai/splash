@@ -1,11 +1,13 @@
 #pragma once
 
 #include "metal/MetalBackend.hpp"
+#include "metal/abi/LatentExperts.h"
 #include "ops/PagedKv.hpp"
 
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <span>
 
 namespace splash {
@@ -20,6 +22,16 @@ struct NemoDraftOptions final {
   uint32_t allowMask = 0;
   float invTemperature = 0.0f;
   uint64_t seed = 0;
+  float filterCutoffOffset = 0.0f;
+  bool gpuFilterLogits = false;
+};
+
+struct NemoFilteredLogits final {
+  float maxVal = 0.0f;
+  bool nonfinite = false;
+  bool overflow = false;
+  double sumExp = 0.0;
+  std::span<const TextCandidate> candidates;
 };
 
 struct NemoLaneSubmit final {
@@ -41,9 +53,9 @@ public:
   static constexpr uint32_t predictionDepth = 3;
   static constexpr uint32_t imagePatchPixels = 14;
   static void inspect(const std::filesystem::path &directory, bool vision);
-  static uint64_t requiredBytes(uint32_t context, uint32_t lanes = 1);
+  static uint64_t requiredBytes(uint32_t context, uint32_t lanes = 1, bool quantizeTrunk = false);
   NemoChonk(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context, uint32_t chunk,
-            uint32_t imagePatches = 0, uint32_t lanes = 1);
+            uint32_t imagePatches = 0, uint32_t lanes = 1, bool quantizeTrunk = false);
   ~NemoChonk();
   WeightMemory &weightMemory() noexcept;
   uint64_t visionArenaBytes() const noexcept;
@@ -63,8 +75,10 @@ public:
   [[nodiscard]] uint32_t verifiedArgmax(uint32_t index, uint32_t lane = 0) const;
   [[nodiscard]] std::span<const float> verifiedLogits(uint32_t index, uint32_t lane = 0) const;
   [[nodiscard]] std::span<const float> draftLogits(uint32_t index, uint32_t lane = 0) const;
-  void commit(uint32_t acceptedProposals, uint32_t lane = 0);
-  void finishStep(uint32_t lane = 0);
+  [[nodiscard]] std::optional<NemoFilteredLogits> verifiedFiltered(uint32_t index, uint32_t lane = 0) const;
+  [[nodiscard]] std::optional<NemoFilteredLogits> draftFiltered(uint32_t index, uint32_t lane = 0) const;
+  void commit(uint32_t acceptedProposals, uint32_t lane = 0, bool copyLogits = true);
+  void finishStep(uint32_t lane = 0, bool copyLogits = true);
   [[nodiscard]] std::span<const float> logits(uint32_t lane = 0) const;
   static uint64_t pageBytes();
   static uint64_t stateSnapshotBytes();

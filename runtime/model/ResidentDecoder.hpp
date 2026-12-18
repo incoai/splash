@@ -16,9 +16,9 @@ public:
   static constexpr uint32_t maximumContext = NemoChonk::maximumContext;
   static constexpr uint32_t vocabulary = NemoChonk::vocabulary;
   static constexpr uint32_t imagePatchPixels = NemoChonk::imagePatchPixels;
-  static uint64_t requiredBytes(uint32_t context, uint32_t lanes = 1);
+  static uint64_t requiredBytes(uint32_t context, uint32_t lanes = 1, bool quantizeTrunk = false);
   ResidentDecoder(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context,
-                  uint32_t imagePatches, uint32_t lanes = 1);
+                  uint32_t imagePatches, uint32_t lanes = 1, bool quantizeTrunk = false);
   ~ResidentDecoder() override;
   [[nodiscard]] CommandLimits commandLimits() const noexcept override;
   [[nodiscard]] StateAdmission begin(const ModelRequest &request) override;

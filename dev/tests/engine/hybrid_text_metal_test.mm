@@ -2,6 +2,7 @@
 #include "TestChecks.hpp"
 #include "metal/abi/LatentExperts.h"
 #include "model/Bfloat16.hpp"
+#include "ops/HybridText.hpp"
 #include "ops/SparseSelect.hpp"
 
 #include <algorithm>
@@ -151,7 +152,7 @@ void groupedExperts(MetalBackend &backend) {
   const auto scales = sharedBuffer(backend, elements / 32);
   const auto ids = sharedBuffer(backend, routes * 4);
   const auto grouped = sharedBuffer(backend, routes * 4);
-  const auto tileDescs = sharedBuffer(backend, (1 + routes / 4 + LATENT_EXPERTS) * 16);
+  const auto tileDescs = sharedBuffer(backend, (2 + routes / 4 + LATENT_EXPERTS) * 16);
   const auto groupedX = sharedBuffer(backend, (routes + 64) * LATENT_WIDTH * 2);
   const auto x = sharedBuffer(backend, rows * LATENT_WIDTH * 2);
   const auto hiddenRef = sharedBuffer(backend, routes * LATENT_HIDDEN * 2);
@@ -174,15 +175,18 @@ void groupedExperts(MetalBackend &backend) {
   struct GroupParams {
     uint32_t count;
     uint32_t maxRows;
+    uint32_t expandGridX;
+    uint32_t contractGridX;
   };
   const uint32_t tiles = routes / 64 + LATENT_EXPERTS;
   {
     CommandGraph graph;
-    graph.add("latent_group", {ids, grouped, tileDescs}, GroupParams{routes, 64u}, {1, 1, 1}, {LATENT_EXPERTS, 1, 1});
+    graph.add("latent_group", {ids, grouped, tileDescs},
+              GroupParams{routes, 64u, LATENT_HIDDEN / 64u, LATENT_WIDTH / 64u}, {1, 1, 1}, {LATENT_EXPERTS, 1, 1});
     graph.add("latent_gather_x", {x, grouped, groupedX}, {routes, 1, 1}, {128, 1, 1});
     graph.add("latent_expand", {x, codes, scales, ids, hiddenRef}, {LATENT_HIDDEN / 16, routes, 1});
     graph.add("latent_expand_batch", {groupedX, codes, scales, grouped, tileDescs, hiddenBatch},
-              {LATENT_HIDDEN / 64, tiles, 1}, {128, 1, 1});
+              {LATENT_HIDDEN / 64, tiles, 1}, splash::metal::IndirectGrid{tileDescs, 0}, {128, 1, 1});
     static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
   }
   const auto *gRoutes = static_cast<const uint32_t *>(grouped.contents());
@@ -199,20 +203,21 @@ void groupedExperts(MetalBackend &backend) {
     CommandGraph graph;
     graph.add("latent_contract", {contractInRef, codes, scales, ids, outRef}, {LATENT_WIDTH / 16, routes, 1});
     graph.add("latent_contract_batch", {contractInBatch, codes, scales, grouped, tileDescs, outBatch},
-              {LATENT_WIDTH / 64, tiles, 1}, {128, 1, 1});
+              {LATENT_WIDTH / 64, tiles, 1}, splash::metal::IndirectGrid{tileDescs, 16}, {128, 1, 1});
     static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
   }
   const auto *a = bits(outBatch), *b = bits(outRef);
   for (uint32_t i = 0; i < routes * LATENT_WIDTH; ++i)
     require(a[i] == b[i], "grouped contract differs from one-row projection");
-  // Verify deduplicated multi-row decode kernels (maxRows = 4) match one-row projection bit-for-bit.
+  // Verify deduplicated multi-row decode kernels (maxRows = 4) with indirect dispatch match bit-for-bit.
   {
     CommandGraph graph;
-    graph.add("latent_group", {ids, grouped, tileDescs}, GroupParams{routes, 4u}, {1, 1, 1}, {LATENT_EXPERTS, 1, 1});
+    graph.add("latent_group", {ids, grouped, tileDescs},
+              GroupParams{routes, 4u, LATENT_HIDDEN / 16u, LATENT_WIDTH / 16u}, {1, 1, 1}, {LATENT_EXPERTS, 1, 1});
     graph.add("latent_expand_dedup", {x, codes, scales, grouped, tileDescs, hiddenDedup},
-              {LATENT_HIDDEN / 16, routes, 1});
+              {LATENT_HIDDEN / 16, routes, 1}, splash::metal::IndirectGrid{tileDescs, 0});
     graph.add("latent_contract_dedup", {contractInRef, codes, scales, grouped, tileDescs, outDedup},
-              {LATENT_WIDTH / 16, routes, 1});
+              {LATENT_WIDTH / 16, routes, 1}, splash::metal::IndirectGrid{tileDescs, 16});
     static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
   }
   const auto *hd = bits(hiddenDedup), *od = bits(outDedup);
@@ -220,6 +225,69 @@ void groupedExperts(MetalBackend &backend) {
     require(hd[i] == hr[i], "dedup expand differs from one-row projection");
   for (uint32_t i = 0; i < routes * LATENT_WIDTH; ++i)
     require(od[i] == b[i], "dedup contract differs from one-row projection");
+
+  // Verify fused wide residual kernels (readPair, writeRead, writeReadPair) match separate ops bit-exact.
+  {
+    constexpr uint32_t wRows = 5;
+    splash::ops::HybridText refText(backend, wRows, 64);
+    splash::ops::HybridText fusedText(backend, wRows, 64);
+    auto fillF32 = [&](const MetalBuffer &buf) {
+      auto *p = static_cast<float *>(buf.contents());
+      for (size_t i = 0; i < buf.sizeBytes() / 4; ++i) p[i] = float(int(rng() % 31) - 15) / 8.0F;
+    };
+    auto fillBf = [&](const MetalBuffer &buf) {
+      auto *p = bits(buf);
+      for (size_t i = 0; i < buf.sizeBytes() / 2; ++i) p[i] = roundBfloat16(float(int(rng() % 31) - 15) / 8.0F);
+    };
+    fillF32(refText.streams);
+    std::memcpy(fusedText.streams.contents(), refText.streams.contents(), refText.streams.sizeBytes());
+    fillBf(refText.update);
+    std::memcpy(fusedText.update.contents(), refText.update.contents(), refText.update.sizeBytes());
+    splash::ops::WideWriter ww{sharedBuffer(backend, 6), sharedBuffer(backend, 6)};
+    splash::ops::WideReader ra{sharedBuffer(backend, 6), sharedBuffer(backend, WIDE_WIDTH * 2)};
+    splash::ops::WideReader rb{sharedBuffer(backend, 6), sharedBuffer(backend, WIDE_WIDTH * 2)};
+    fillBf(ww.write); fillBf(ww.retention);
+    fillBf(ra.read); fillBf(ra.norm);
+    fillBf(rb.read); fillBf(rb.norm);
+    auto outRefA = sharedBuffer(backend, wRows * WIDE_WIDTH * 2);
+    auto outRefB = sharedBuffer(backend, wRows * WIDE_WIDTH * 2);
+    auto outFusedA = sharedBuffer(backend, wRows * WIDE_WIDTH * 2);
+    auto outFusedB = sharedBuffer(backend, wRows * WIDE_WIDTH * 2);
+    {
+      CommandGraph g;
+      refText.read(g, ra, outRefA, wRows);
+      refText.read(g, rb, outRefB, wRows);
+      fusedText.readPair(g, ra, outFusedA, rb, outFusedB, wRows);
+      static_cast<void>(backend.submitCommandAsync(g.dispatches()).wait());
+    }
+    require(!std::memcmp(outRefA.contents(), outFusedA.contents(), outRefA.sizeBytes()), "wide_read_norm_pair A mismatch");
+    require(!std::memcmp(outRefB.contents(), outFusedB.contents(), outRefB.sizeBytes()), "wide_read_norm_pair B mismatch");
+    {
+      CommandGraph g;
+      refText.write(g, ww, wRows);
+      refText.read(g, ra, outRefA, wRows);
+      fusedText.writeRead(g, ww, ra, outFusedA, wRows);
+      static_cast<void>(backend.submitCommandAsync(g.dispatches()).wait());
+    }
+    require(!std::memcmp(refText.streams.contents(), fusedText.streams.contents(), refText.streams.sizeBytes()),
+            "wide_write_read_norm streams mismatch");
+    require(!std::memcmp(outRefA.contents(), outFusedA.contents(), outRefA.sizeBytes()),
+            "wide_write_read_norm output mismatch");
+    {
+      CommandGraph g;
+      refText.write(g, ww, wRows);
+      refText.read(g, ra, outRefA, wRows);
+      refText.read(g, rb, outRefB, wRows);
+      fusedText.writeReadPair(g, ww, ra, outFusedA, rb, outFusedB, wRows);
+      static_cast<void>(backend.submitCommandAsync(g.dispatches()).wait());
+    }
+    require(!std::memcmp(refText.streams.contents(), fusedText.streams.contents(), refText.streams.sizeBytes()),
+            "wide_write_read_norm_pair streams mismatch");
+    require(!std::memcmp(outRefA.contents(), outFusedA.contents(), outRefA.sizeBytes()),
+            "wide_write_read_norm_pair A mismatch");
+    require(!std::memcmp(outRefB.contents(), outFusedB.contents(), outRefB.sizeBytes()),
+            "wide_write_read_norm_pair B mismatch");
+  }
 }
 
 void projectionsAndArgmax(MetalBackend &backend) {
@@ -258,7 +326,7 @@ void projectionsAndArgmax(MetalBackend &backend) {
       const auto winners = sharedBuffer(backend, argRows * 4);
       CommandGraph ag;
       ag.add("text_project_argmax", {x, w, vals, idxs},
-             TextArgmaxParams{inputs, outputs, argRows, TEXT_ALLOW_ALL, 0.0F, 0u, 0u, 0u}, {groups, 1, 1});
+             TextArgmaxParams{inputs, outputs, argRows, TEXT_ALLOW_ALL, 0.0F, 0u, 0u, 0u, {}}, {groups, 1, 1});
       ag.add("prediction_argmax_pairs", {vals, idxs, winners}, TextArgmaxReduceParams{groups, argRows},
              {1, argRows, 1});
       static_cast<void>(backend.submitCommandAsync(ag.dispatches()).wait());
@@ -298,7 +366,7 @@ void projectionsAndArgmax(MetalBackend &backend) {
         }
         CommandGraph qg;
         qg.add("text_project_q4_argmax", {x, qCodes, qScales, vals, idxs, qLogits},
-               TextArgmaxParams{inputs, outputs, 1u, TEXT_ALLOW_ALL, 0.0F, 0u, 0u, 1u}, {groups, 1, 1});
+               TextArgmaxParams{inputs, outputs, 1u, TEXT_ALLOW_ALL, 0.0F, 0u, 0u, 1u, {}}, {groups, 1, 1});
         qg.add("prediction_argmax_pairs", {vals, idxs, qWinner}, TextArgmaxReduceParams{groups, 1u}, {1, 1, 1});
         static_cast<void>(backend.submitCommandAsync(qg.dispatches()).wait());
         const auto *ql = static_cast<const float *>(qLogits.contents());
@@ -310,7 +378,7 @@ void projectionsAndArgmax(MetalBackend &backend) {
         for (uint32_t s = 0; s < 8; ++s) {
           CommandGraph sg;
           sg.add("text_project_q4_argmax", {x, qCodes, qScales, vals, idxs, qLogits},
-                 TextArgmaxParams{inputs, outputs, 1u, TEXT_ALLOW_ALL, 1.5F, s * 1009u + 7u, s + 1u, 1u},
+                 TextArgmaxParams{inputs, outputs, 1u, TEXT_ALLOW_ALL, 1.5F, s * 1009u + 7u, s + 1u, 1u, {}},
                  {groups, 1, 1});
           sg.add("prediction_argmax_pairs", {vals, idxs, qWinner}, TextArgmaxReduceParams{groups, 1u}, {1, 1, 1});
           static_cast<void>(backend.submitCommandAsync(sg.dispatches()).wait());
@@ -367,7 +435,7 @@ void multiRequestKernels(MetalBackend &backend) {
     const auto singleId = sharedBuffer(backend, 4);
     CommandGraph bg;
     bg.add("text_project_q4_argmax_batch", {x, qCodes, qScales, vals, idxs, batchLogits, rowParams},
-           TextArgmaxParams{inputs, outputs, rows, 0u, 0.0F, 0u, 0u, 1u}, {groups, 1, 1});
+           TextArgmaxParams{inputs, outputs, rows, 0u, 0.0F, 0u, 0u, 1u, {}}, {groups, 1, 1});
     bg.add("prediction_argmax_pairs", {vals, idxs, batchIds}, TextArgmaxReduceParams{groups, rows}, {1, rows, 1});
     static_cast<void>(backend.submitCommandAsync(bg.dispatches()).wait());
     const auto *gotIds = static_cast<const uint32_t *>(batchIds.contents());
@@ -377,7 +445,7 @@ void multiRequestKernels(MetalBackend &backend) {
       auto xRow = backend.view(x, uint64_t{r} * inputs * 2, uint64_t{inputs} * 2);
       sg.add("text_project_q4_argmax", {xRow, qCodes, qScales, singleVals, singleIdxs, singleLogits},
              TextArgmaxParams{inputs, outputs, 1u, rp[r].allow_mask, rp[r].inv_temperature, rp[r].seed_lo,
-                              rp[r].seed_hi, rp[r].write_logits},
+                              rp[r].seed_hi, rp[r].write_logits, {}},
              {groups, 1, 1});
       sg.add("prediction_argmax_pairs", {singleVals, singleIdxs, singleId}, TextArgmaxReduceParams{groups, 1u},
              {1, 1, 1});
@@ -430,6 +498,394 @@ void multiRequestKernels(MetalBackend &backend) {
         }
       }
       require(got[r] == best, "text_logits_row_argmax winner mismatch");
+    }
+  }
+
+  // 3. Register BF16/FP32 GEMV for rows 1..8, mixed-mask text_project_argmax, and GPU logit filter.
+  {
+    constexpr uint32_t inputs = 128, outputs = 1088;
+    const auto x = sharedBuffer(backend, 8 * inputs * 2);
+    const auto w = sharedBuffer(backend, outputs * inputs * 2);
+    for (uint32_t i = 0; i < 8 * inputs; ++i) bits(x)[i] = roundBfloat16(float(int(rng() % 17) - 8) / 8.0F);
+    for (uint32_t i = 0; i < outputs * inputs; ++i) bits(w)[i] = roundBfloat16(float(int(rng() % 17) - 8) / 8.0F);
+    const auto yBf16 = sharedBuffer(backend, 8 * outputs * 2);
+    const auto yF32 = sharedBuffer(backend, 8 * outputs * 4);
+    static constexpr const char *kBf[8] = {"text_project_bf16_r1", "text_project_bf16_r2", "text_project_bf16_r3",
+                                           "text_project_bf16_r4", "text_project_bf16_r5", "text_project_bf16_r6",
+                                           "text_project_bf16_r7", "text_project_bf16_r8"};
+    static constexpr const char *kF32[8] = {"text_project_f32_r1", "text_project_f32_r2", "text_project_f32_r3",
+                                            "text_project_f32_r4", "text_project_f32_r5", "text_project_f32_r6",
+                                            "text_project_f32_r7", "text_project_f32_r8"};
+    for (uint32_t r = 1; r <= 8; ++r) {
+      const uint32_t gx = r <= 4 ? (outputs + 7) / 8 : (outputs + 3) / 4;
+      CommandGraph g;
+      g.add(kBf[r - 1], {x, w, yBf16}, TextProjectionParams{inputs, outputs, r}, {gx, 1, 1}, {128, 1, 1});
+      g.add(kF32[r - 1], {x, w, yF32}, TextProjectionParams{inputs, outputs, r}, {gx, 1, 1}, {128, 1, 1});
+      static_cast<void>(backend.submitCommandAsync(g.dispatches()).wait());
+      const auto *gf = static_cast<const float *>(yF32.contents());
+      const auto *gb = bits(yBf16);
+      for (uint32_t row = 0; row < r; ++row) {
+        for (uint32_t c = 0; c < outputs; c += 17) {
+          double ref = 0.0;
+          for (uint32_t k = 0; k < inputs; ++k)
+            ref += double(widenBfloat16(bits(x)[row * inputs + k])) * double(widenBfloat16(bits(w)[c * inputs + k]));
+          require(std::abs(gf[row * outputs + c] - float(ref)) < 1e-4F, "r1..r8 f32 mismatch");
+          require(gb[row * outputs + c] == roundBfloat16(float(ref)), "r1..r8 bf16 mismatch");
+        }
+      }
+    }
+    // Mixed per-row allow masks in text_project_argmax.
+    constexpr uint32_t mRows = 4;
+    const uint32_t groups = (outputs + 63) / 64;
+    const auto vals = sharedBuffer(backend, mRows * groups * 4);
+    const auto idxs = sharedBuffer(backend, mRows * groups * 4);
+    const auto winners = sharedBuffer(backend, mRows * 4);
+    TextArgmaxParams ap{inputs, outputs, mRows, 0u, 0.0F, 0u, 0u, 0u, {}};
+    ap.row_masks[0] = TEXT_ALLOW_ALL;
+    ap.row_masks[1] = TEXT_ALLOW_MASKED | TEXT_ALLOW_END;
+    ap.row_masks[2] = TEXT_ALLOW_MASKED | TEXT_ALLOW_END_THINK;
+    ap.row_masks[3] = TEXT_ALLOW_MASKED | TEXT_ALLOW_CALL | TEXT_ALLOW_ARGS;
+    CommandGraph mg;
+    mg.add("text_project_argmax", {x, w, vals, idxs}, ap, {groups, 1, 1});
+    mg.add("prediction_argmax_pairs", {vals, idxs, winners}, TextArgmaxReduceParams{groups, mRows}, {1, mRows, 1});
+    static_cast<void>(backend.submitCommandAsync(mg.dispatches()).wait());
+    const auto *gf = static_cast<const float *>(yF32.contents());
+    const auto *gw = static_cast<const uint32_t *>(winners.contents());
+    for (uint32_t r = 0; r < mRows; ++r) {
+      uint32_t expId = UINT32_MAX;
+      float expVal = -INFINITY;
+      for (uint32_t c = 0; c < outputs; ++c) {
+        const uint32_t m = ap.row_masks[r];
+        const bool ok = c >= 1000 || (m & TEXT_ALLOW_ALL) || (c == 2 && (m & TEXT_ALLOW_END)) ||
+                        (c == 35 && (m & TEXT_ALLOW_END_THINK)) || (c == 9 && (m & TEXT_ALLOW_CALL)) ||
+                        (c == 32 && (m & TEXT_ALLOW_ARGS));
+        if (!ok) continue;
+        if (gf[r * outputs + c] > expVal) {
+          expVal = gf[r * outputs + c];
+          expId = c;
+        }
+      }
+      require(gw[r] == expId, "mixed-mask text_project_argmax winner mismatch");
+    }
+    // GPU logit filter (exact max, sum_exp, candidate list).
+    const auto fRows = sharedBuffer(backend, 2 * sizeof(TextLogitsFilterRow));
+    const auto fGroupMax = sharedBuffer(backend, 2 * TEXT_FILTER_GROUPS * 4);
+    const auto fSums = sharedBuffer(backend, 2 * sizeof(TextLogitsSummary));
+    const auto fTg = sharedBuffer(backend, 2 * TEXT_FILTER_GROUPS * 4);
+    const auto fCands = sharedBuffer(backend, 2 * TEXT_MAX_CANDIDATES * sizeof(TextCandidate));
+    auto *fr = static_cast<TextLogitsFilterRow *>(fRows.contents());
+    fr[0] = {TEXT_ALLOW_MASKED | TEXT_ALLOW_END, 1.25F, -2.0F, 1u};
+    fr[1] = {TEXT_ALLOW_ALL, 1.0F, -10.0F, 0u};
+    const TextLogitsFilterParams fp{outputs, 2u, TEXT_FILTER_GROUPS, TEXT_MAX_CANDIDATES};
+    CommandGraph fg;
+    fg.add("text_logits_row_max", {yF32, fRows, fGroupMax}, fp, {TEXT_FILTER_GROUPS, 2, 1}, {256, 1, 1});
+    fg.add("text_logits_max_reduce", {fGroupMax, fSums}, fp, {1, 2, 1}, {256, 1, 1});
+    fg.add("text_logits_row_filter", {yF32, fRows, fSums, fTg, fCands}, fp, {TEXT_FILTER_GROUPS, 2, 1}, {256, 1, 1});
+    static_cast<void>(backend.submitCommandAsync(fg.dispatches()).wait());
+    const auto *sums = static_cast<const TextLogitsSummary *>(fSums.contents());
+    const auto *tg = static_cast<const float *>(fTg.contents());
+    const auto *cands = static_cast<const TextCandidate *>(fCands.contents());
+    for (uint32_t r = 0; r < 2; ++r) {
+      float refMax = -INFINITY;
+      for (uint32_t c = 0; c < outputs; ++c) {
+        if (r == 0 && c < 1000 && c != 2) continue;
+        refMax = std::max(refMax, gf[r * outputs + c]);
+      }
+      require(sums[r].max_val == refMax && sums[r].nonfinite == 0 && sums[r].overflow == 0,
+              "text_logits_row_filter max mismatch");
+      double refSum = 0.0;
+      uint32_t refCount = 0;
+      for (uint32_t c = 0; c < outputs; ++c) {
+        if (r == 0 && c < 1000 && c != 2) continue;
+        const float v = gf[r * outputs + c];
+        if (v >= refMax + fr[r].cutoff_offset) {
+          refSum += std::exp((v - refMax) * fr[r].inv_temperature);
+          ++refCount;
+        }
+      }
+      double gotSum = 0.0;
+      for (uint32_t g = 0; g < TEXT_FILTER_GROUPS; ++g) gotSum += tg[r * TEXT_FILTER_GROUPS + g];
+      require(std::abs(gotSum - refSum) / std::max(1.0, refSum) < 1e-5, "text_logits_row_filter sum_exp mismatch");
+      if (r == 0) {
+        require(sums[0].count == refCount, "text_logits_row_filter candidate count mismatch");
+        for (uint32_t i = 0; i < sums[0].count; ++i)
+          require(cands[i].score == gf[cands[i].id], "text_logits_row_filter candidate value mismatch");
+      }
+    }
+  }
+  // Verify fused epilogues (Relu2, Add) and split projections (split_f32_bf16, split2, split3)
+  // across rows 1..8 match separate projections bit-exact.
+  {
+    splash::ops::HybridText ht(backend, 8, 64);
+    constexpr uint32_t in = 64u, o0 = 40u, o1 = 36u, o2 = 20u;
+    const auto x = sharedBuffer(backend, 8 * in * 2);
+    const auto wAll = sharedBuffer(backend, (o0 + o1 + o2) * in * 2);
+    for (uint32_t i = 0; i < 8 * in; ++i) bits(x)[i] = roundBfloat16(float(int(rng() % 31) - 15) / 8.0F);
+    for (uint32_t i = 0; i < (o0 + o1 + o2) * in; ++i)
+      bits(wAll)[i] = roundBfloat16(float(int(rng() % 31) - 15) / 16.0F);
+    const splash::ops::TextMatrix m0{backend.view(wAll, 0, o0 * in * 2), o0, in};
+    const splash::ops::TextMatrix m1{backend.view(wAll, o0 * in * 2, o1 * in * 2), o1, in};
+    const splash::ops::TextMatrix m2{backend.view(wAll, (o0 + o1) * in * 2, o2 * in * 2), o2, in};
+    const splash::ops::TextMatrix m01{backend.view(wAll, 0, (o0 + o1) * in * 2), o0 + o1, in};
+    const splash::ops::TextMatrix m012{wAll, o0 + o1 + o2, in};
+
+    const auto ref0Bf = sharedBuffer(backend, 8 * o0 * 2);
+    const auto ref0F32 = sharedBuffer(backend, 8 * o0 * 4);
+    const auto ref1Bf = sharedBuffer(backend, 8 * o1 * 2);
+    const auto ref2Bf = sharedBuffer(backend, 8 * o2 * 2);
+    const auto fused0Bf = sharedBuffer(backend, 8 * o0 * 2);
+    const auto fused0F32 = sharedBuffer(backend, 8 * o0 * 4);
+    const auto fused1Bf = sharedBuffer(backend, 8 * o1 * 2);
+    const auto fused2Bf = sharedBuffer(backend, 8 * o2 * 2);
+    const auto addRef = sharedBuffer(backend, 8 * o0 * 2);
+    const auto addFused = sharedBuffer(backend, 8 * o0 * 2);
+
+    for (uint32_t r : {1u, 3u, 4u, 5u, 8u}) {
+      for (uint32_t i = 0; i < r * o0; ++i) {
+        const uint16_t v = roundBfloat16(float(int(rng() % 21) - 10) / 8.0F);
+        bits(addRef)[i] = v;
+        bits(addFused)[i] = v;
+      }
+      CommandGraph g;
+      ht.project(g, m0, x, ref0Bf, r);
+      g.add("clamped_squared_relu", {ref0Bf}, {r * o0 / 8u, 1, 1}, {8, 1, 1});
+      ht.project(g, m0, x, fused0Bf, r, false, splash::ops::TextEpilogue::Relu2);
+      static_cast<void>(backend.submitCommandAsync(g.dispatches()).wait());
+      require(!std::memcmp(ref0Bf.contents(), fused0Bf.contents(), r * o0 * 2), "fused Relu2 mismatch");
+
+      CommandGraph gAdd;
+      ht.project(gAdd, m0, x, ref0Bf, r);
+      gAdd.add("shared_routed_sum", {addRef, ref0Bf}, {r * o0 / 8u, 1, 1}, {8, 1, 1});
+      ht.project(gAdd, m0, x, addFused, r, false, splash::ops::TextEpilogue::Add);
+      static_cast<void>(backend.submitCommandAsync(gAdd.dispatches()).wait());
+      require(!std::memcmp(addRef.contents(), addFused.contents(), r * o0 * 2), "fused Add mismatch");
+
+      CommandGraph g2;
+      ht.project(g2, m0, x, ref0F32, r, true);
+      ht.project(g2, m1, x, ref1Bf, r);
+      ht.projectSplitF32Bf16(g2, m01, x, fused0F32, fused1Bf, o0, o1, r);
+      static_cast<void>(backend.submitCommandAsync(g2.dispatches()).wait());
+      require(!std::memcmp(ref0F32.contents(), fused0F32.contents(), r * o0 * 4), "split_f32_bf16 f32 mismatch");
+      require(!std::memcmp(ref1Bf.contents(), fused1Bf.contents(), r * o1 * 2), "split_f32_bf16 bf16 mismatch");
+
+      CommandGraph g3;
+      ht.project(g3, m0, x, ref0Bf, r);
+      ht.project(g3, m1, x, ref1Bf, r);
+      ht.project(g3, m2, x, ref2Bf, r);
+      ht.projectSplit2(g3, m01, x, fused0Bf, fused1Bf, o0, o1, r);
+      static_cast<void>(backend.submitCommandAsync(g3.dispatches()).wait());
+      require(!std::memcmp(ref0Bf.contents(), fused0Bf.contents(), r * o0 * 2), "split2 out0 mismatch");
+      require(!std::memcmp(ref1Bf.contents(), fused1Bf.contents(), r * o1 * 2), "split2 out1 mismatch");
+
+      std::memset(fused0Bf.contents(), 0, r * o0 * 2);
+      std::memset(fused1Bf.contents(), 0, r * o1 * 2);
+      std::memset(fused2Bf.contents(), 0, r * o2 * 2);
+      CommandGraph g4;
+      ht.projectSplit3(g4, m012, x, fused0Bf, fused1Bf, fused2Bf, o0, o1, o2, r);
+      static_cast<void>(backend.submitCommandAsync(g4.dispatches()).wait());
+      require(!std::memcmp(ref0Bf.contents(), fused0Bf.contents(), r * o0 * 2), "split3 out0 mismatch");
+      require(!std::memcmp(ref1Bf.contents(), fused1Bf.contents(), r * o1 * 2), "split3 out1 mismatch");
+      require(!std::memcmp(ref2Bf.contents(), fused2Bf.contents(), r * o2 * 2), "split3 out2 mismatch");
+    }
+  }
+  // Verify Q8_0 trunk projections (r1..r8, Relu2, Add, split3, m16, m64, generic)
+  // against dequantized BF16 reference.
+  {
+    constexpr uint32_t maxRows = 64u, in = 128u, o0 = 64u, o1 = 64u, o2 = 64u, totalOut = o0 + o1 + o2;
+    splash::ops::HybridText ht(backend, maxRows, 64);
+    const auto x = sharedBuffer(backend, maxRows * in * 2);
+    const auto codes = sharedBuffer(backend, totalOut * in);
+    const auto scales = sharedBuffer(backend, totalOut * (in / 32u) * 2);
+    const auto deqBf = sharedBuffer(backend, totalOut * in * 2);
+    for (uint32_t i = 0; i < maxRows * in; ++i) bits(x)[i] = roundBfloat16(float(int(rng() % 31) - 15) / 16.0F);
+    auto *cPtr = static_cast<int8_t *>(codes.contents());
+    auto *sPtr = bits(scales);
+    auto *dPtr = bits(deqBf);
+    for (uint32_t o = 0; o < totalOut; ++o) {
+      for (uint32_t b = 0; b < in / 32u; ++b) {
+        const float sc = float(1 + int(rng() % 8)) / 128.0F;
+        const uint16_t bfSc = roundBfloat16(sc);
+        sPtr[o * (in / 32u) + b] = bfSc;
+        const float fsc = widenBfloat16(bfSc);
+        for (uint32_t k = 0; k < 32u; ++k) {
+          const int8_t q = static_cast<int8_t>(int(rng() % 255) - 127);
+          cPtr[o * in + b * 32u + k] = q;
+          dPtr[o * in + b * 32u + k] = roundBfloat16(float(q) * fsc);
+        }
+      }
+    }
+    const splash::ops::TextMatrix q8All{codes, totalOut, in, scales};
+    const splash::ops::TextMatrix bfAll{deqBf, totalOut, in};
+    const splash::ops::TextMatrix q8Part{backend.view(codes, 0, o0 * in), o0, in,
+                                         backend.view(scales, 0, o0 * (in / 32u) * 2)};
+    const splash::ops::TextMatrix bfPart{backend.view(deqBf, 0, o0 * in * 2), o0, in};
+    const auto yRef = sharedBuffer(backend, maxRows * totalOut * 2);
+    const auto yQ8 = sharedBuffer(backend, maxRows * totalOut * 2);
+    auto checkExact = [&](const MetalBuffer &got, uint32_t rows, uint32_t outCols, uint32_t mode,
+                          const MetalBuffer *addInit, const char *msg) {
+      const auto *pg = bits(got);
+      const auto *px = bits(x);
+      const auto *pa = addInit ? bits(*addInit) : nullptr;
+      for (uint32_t row = 0; row < rows; ++row) {
+        for (uint32_t o = 0; o < outCols; ++o) {
+          float acc = 0.0F;
+          for (uint32_t b = 0; b < in / 32u; ++b) {
+            const float fsc = widenBfloat16(sPtr[o * (in / 32u) + b]);
+            float bdot = 0.0F;
+            for (uint32_t k = 0; k < 32u; ++k)
+              bdot += widenBfloat16(px[row * in + b * 32u + k]) * float(cPtr[o * in + b * 32u + k]);
+            acc += bdot * fsc;
+          }
+          float expected = widenBfloat16(roundBfloat16(acc));
+          if (mode == 1u) {
+            const float v = 16.0F * std::tanh(std::max(0.0F, expected) / 16.0F);
+            expected = widenBfloat16(roundBfloat16(v * v));
+          } else if (mode == 2u) {
+            expected = widenBfloat16(roundBfloat16(widenBfloat16(pa[row * outCols + o]) + expected));
+          }
+          const float actual = widenBfloat16(pg[row * outCols + o]);
+          const float tol = (rows >= 9u ? 0.08F : 0.004F) + (rows >= 9u ? 0.015F : 0.008F) * std::abs(expected);
+          if (std::abs(actual - expected) > tol) {
+            std::cerr << msg << ": r=" << rows << " (" << row << "," << o << ") exp=" << expected
+                      << " got=" << actual << " diff=" << std::abs(actual - expected) << "\n";
+            require(false, msg);
+          }
+        }
+      }
+    };
+    // Test r1, r4, r5, r8, m16 (13 rows), m64 (37 rows)
+    for (uint32_t r : {1u, 4u, 5u, 8u, 13u, 37u}) {
+      CommandGraph g;
+      ht.project(g, q8All, x, yQ8, r);
+      static_cast<void>(backend.submitCommandAsync(g.dispatches()).wait());
+      checkExact(yQ8, r, totalOut, 0u, nullptr, "Q8 projection diverged from FP32 reference");
+    }
+    // Test Q8 Relu2, Add, split3 on r3 and r7
+    const auto aInit = sharedBuffer(backend, 8 * o0 * 2);
+    const auto aQ8 = sharedBuffer(backend, 8 * o0 * 2);
+    const auto s0 = sharedBuffer(backend, 8 * o0 * 2);
+    const auto s1 = sharedBuffer(backend, 8 * o1 * 2);
+    const auto s2 = sharedBuffer(backend, 8 * o2 * 2);
+    for (uint32_t r : {3u, 7u}) {
+      for (uint32_t i = 0; i < r * o0; ++i) {
+        const uint16_t v = roundBfloat16(float(int(rng() % 21) - 10) / 8.0F);
+        bits(aInit)[i] = v;
+        bits(aQ8)[i] = v;
+      }
+      CommandGraph g;
+      ht.project(g, q8Part, x, yQ8, r, false, splash::ops::TextEpilogue::Relu2);
+      ht.project(g, q8Part, x, aQ8, r, false, splash::ops::TextEpilogue::Add);
+      static_cast<void>(backend.submitCommandAsync(g.dispatches()).wait());
+      checkExact(yQ8, r, o0, 1u, nullptr, "Q8 Relu2 diverged");
+      checkExact(aQ8, r, o0, 2u, &aInit, "Q8 Add diverged");
+
+      CommandGraph gS;
+      ht.project(gS, q8All, x, yRef, r);
+      ht.projectSplit3(gS, q8All, x, s0, s1, s2, o0, o1, o2, r);
+      static_cast<void>(backend.submitCommandAsync(gS.dispatches()).wait());
+      for (uint32_t row = 0; row < r; ++row) {
+        require(!std::memcmp(bits(yRef) + row * totalOut, bits(s0) + row * o0, o0 * 2), "Q8 split3 out0 mismatch");
+        require(!std::memcmp(bits(yRef) + row * totalOut + o0, bits(s1) + row * o1, o1 * 2), "Q8 split3 out1 mismatch");
+        require(!std::memcmp(bits(yRef) + row * totalOut + o0 + o1, bits(s2) + row * o2, o2 * 2),
+                "Q8 split3 out2 mismatch");
+      }
+    }
+    // Test unaligned Q8 generic fallback (outputs = 70, rows = 10, both bf16 and f32)
+    {
+      constexpr uint32_t unalignedOut = 70u, unalignedRows = 10u;
+      const splash::ops::TextMatrix q8U{backend.view(codes, 0, unalignedOut * in), unalignedOut, in,
+                                        backend.view(scales, 0, unalignedOut * (in / 32u) * 2)};
+      const auto f32Q8 = sharedBuffer(backend, unalignedRows * unalignedOut * 4);
+      CommandGraph gU;
+      ht.project(gU, q8U, x, yQ8, unalignedRows);
+      ht.project(gU, q8U, x, f32Q8, unalignedRows, true);
+      static_cast<void>(backend.submitCommandAsync(gU.dispatches()).wait());
+      checkExact(yQ8, unalignedRows, unalignedOut, 0u, nullptr, "Q8 generic bf16 diverged");
+      const auto *fq = static_cast<const float *>(f32Q8.contents());
+      const auto *px = bits(x);
+      for (uint32_t row = 0; row < unalignedRows; ++row) {
+        for (uint32_t o = 0; o < unalignedOut; ++o) {
+          float acc = 0.0F;
+          for (uint32_t b = 0; b < in / 32u; ++b) {
+            const float fsc = widenBfloat16(sPtr[o * (in / 32u) + b]);
+            float bdot = 0.0F;
+            for (uint32_t k = 0; k < 32u; ++k)
+              bdot += widenBfloat16(px[row * in + b * 32u + k]) * float(cPtr[o * in + b * 32u + k]);
+            acc += bdot * fsc;
+          }
+          require(std::abs(fq[row * unalignedOut + o] - acc) <= 1e-4F * std::max(1.0F, std::abs(acc)),
+                  "Q8 generic f32 diverged");
+        }
+      }
+    }
+    // Test Q8 m8 tile path (outputs >= 3072, rows in [5..8]) for none, Relu2, and Add epilogues
+    {
+      constexpr uint32_t m8Out = 3072u;
+      const auto m8Codes = sharedBuffer(backend, m8Out * in);
+      const auto m8Scales = sharedBuffer(backend, m8Out * (in / 32u) * 2);
+      auto *mc = static_cast<int8_t *>(m8Codes.contents());
+      auto *ms = bits(m8Scales);
+      for (uint32_t o = 0; o < m8Out; ++o) {
+        for (uint32_t b = 0; b < in / 32u; ++b) {
+          ms[o * (in / 32u) + b] = roundBfloat16(0.015F + 0.002F * float((o + b) % 7u));
+          for (uint32_t k = 0; k < 32u; ++k)
+            mc[o * in + b * 32u + k] = static_cast<int8_t>(int((o * 13u + b * 7u + k * 5u) % 21u) - 10);
+        }
+      }
+      const splash::ops::TextMatrix q8M8{m8Codes, m8Out, in, m8Scales};
+      const auto yM8 = sharedBuffer(backend, 8u * m8Out * 2);
+      const auto aM8 = sharedBuffer(backend, 8u * m8Out * 2);
+      const auto *px = bits(x);
+      for (uint32_t r : {6u, 8u}) {
+        std::vector<uint16_t> aInit(r * m8Out);
+        for (uint32_t i = 0; i < r * m8Out; ++i) {
+          const uint16_t v = roundBfloat16(0.25F * float(int(i % 7u) - 3));
+          aInit[i] = v;
+          bits(aM8)[i] = v;
+        }
+        CommandGraph gM8;
+        ht.project(gM8, q8M8, x, yM8, r);
+        ht.project(gM8, q8M8, x, aM8, r, false, splash::ops::TextEpilogue::Add);
+        static_cast<void>(backend.submitCommandAsync(gM8.dispatches()).wait());
+        const auto *py = bits(yM8);
+        const auto *pa = bits(aM8);
+        for (uint32_t row = 0; row < r; ++row) {
+          for (uint32_t o = 0; o < m8Out; o += 17u) {
+            float acc = 0.0F;
+            for (uint32_t b = 0; b < in / 32u; ++b) {
+              const float fsc = widenBfloat16(ms[o * (in / 32u) + b]);
+              float bdot = 0.0F;
+              for (uint32_t k = 0; k < 32u; ++k)
+                bdot += widenBfloat16(px[row * in + b * 32u + k]) * float(mc[o * in + b * 32u + k]);
+              acc += bdot * fsc;
+            }
+            const float tolY = 0.015F * std::max(1.0F, std::abs(acc));
+            require(std::abs(widenBfloat16(py[row * m8Out + o]) - acc) <= tolY, "Q8 m8 diverged");
+            const float expAdd = widenBfloat16(aInit[row * m8Out + o]) + acc;
+            const float tolA = 0.015F * std::max(1.0F, std::abs(expAdd));
+            require(std::abs(widenBfloat16(pa[row * m8Out + o]) - expAdd) <= tolA, "Q8 m8 Add diverged");
+          }
+        }
+        CommandGraph gR;
+        ht.project(gR, q8M8, x, yM8, r, false, splash::ops::TextEpilogue::Relu2);
+        static_cast<void>(backend.submitCommandAsync(gR.dispatches()).wait());
+        for (uint32_t row = 0; row < r; ++row) {
+          for (uint32_t o = 0; o < m8Out; o += 17u) {
+            float acc = 0.0F;
+            for (uint32_t b = 0; b < in / 32u; ++b) {
+              const float fsc = widenBfloat16(ms[o * (in / 32u) + b]);
+              float bdot = 0.0F;
+              for (uint32_t k = 0; k < 32u; ++k)
+                bdot += widenBfloat16(px[row * in + b * 32u + k]) * float(mc[o * in + b * 32u + k]);
+              acc += bdot * fsc;
+            }
+            const float v = 16.0F * std::tanh(std::max(0.0F, widenBfloat16(roundBfloat16(acc))) / 16.0F);
+            const float rel = widenBfloat16(roundBfloat16(v * v));
+            const float tolR = 0.02F * std::max(1.0F, std::abs(rel));
+            require(std::abs(widenBfloat16(py[row * m8Out + o]) - rel) <= tolR, "Q8 m8 Relu2 diverged");
+          }
+        }
+      }
     }
   }
 }

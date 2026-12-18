@@ -19,9 +19,27 @@
 #define TEXT_ALLOW_ALL 16u
 #define TEXT_ALLOW_MASKED 32u
 
+#define TEXT_MAX_CANDIDATES 2048u
+#define TEXT_FILTER_GROUPS 256u
+
 struct TextProjectionParams {
   uint32_t inputs;
   uint32_t outputs;
+  uint32_t rows;
+};
+
+struct TextSplit2Params {
+  uint32_t inputs;
+  uint32_t out0;
+  uint32_t out1;
+  uint32_t rows;
+};
+
+struct TextSplit3Params {
+  uint32_t inputs;
+  uint32_t out0;
+  uint32_t out1;
+  uint32_t out2;
   uint32_t rows;
 };
 
@@ -34,6 +52,33 @@ struct TextArgmaxParams {
   uint32_t seed_lo;
   uint32_t seed_hi;
   uint32_t write_logits;
+  uint32_t row_masks[8];
+};
+
+struct TextLogitsFilterRow {
+  uint32_t allow_mask;
+  float inv_temperature;
+  float cutoff_offset;
+  uint32_t collect_candidates;
+};
+
+struct TextLogitsFilterParams {
+  uint32_t outputs;
+  uint32_t rows;
+  uint32_t groups;
+  uint32_t max_candidates;
+};
+
+struct TextLogitsSummary {
+  float max_val;
+  uint32_t nonfinite;
+  uint32_t count;
+  uint32_t overflow;
+};
+
+struct TextCandidate {
+  uint32_t id;
+  float score;
 };
 
 struct TextArgmaxReduceParams {

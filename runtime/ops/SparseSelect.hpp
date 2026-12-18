@@ -15,6 +15,8 @@ public:
   static uint64_t scratchBytes(uint32_t rows, uint32_t topK) noexcept;
   static void add(metal::CommandGraph &graph, metal::MetalBuffer scores, metal::MetalBuffer positions,
                   uint32_t rows, SparseSelectParams params, metal::MetalBuffer scratch = {});
+  static void addBatch(metal::CommandGraph &graph, metal::MetalBuffer scores, metal::MetalBuffer positions,
+                       uint32_t rows, SparseBatchSelectParams params, metal::MetalBuffer scratch = {});
 };
 
 } // namespace splash::ops

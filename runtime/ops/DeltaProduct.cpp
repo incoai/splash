@@ -48,7 +48,7 @@ void DeltaProduct::add(metal::CommandGraph &graph, const DeltaProductWeights &w,
       graph.add("delta_conv_qkv",
                 {b.packed, s.history[0], s.history[1], s.history[2], w.convolution[0], w.convolution[1],
                  w.convolution[2], b.convolved[0], b.convolved[1], b.convolved[2]},
-                p, {GDP_HEADS + 2u * GDP_HEADS * GDP_STEPS, rows, 1}, {GDP_KEY, 1, 1});
+                p, {GDP_HEADS + 2u * GDP_HEADS * GDP_STEPS, (rows + 31u) / 32u, 1}, {GDP_KEY, 1, 1});
       graph.add("delta_carry_qkv", {b.packed, s.history[0], s.history[1], s.history[2]}, p,
                 {(GDP_Q + GDP_K + GDP_V) / 128u, 1, 1}, {128, 1, 1});
     }
@@ -88,6 +88,57 @@ void DeltaProduct::add(metal::CommandGraph &graph, const DeltaProductWeights &w,
               {heads, 1, 1}, {GDP_VALUE, 1, 1});
   }
   if (!capture) s.slot = 0;
+}
+
+void DeltaProduct::addBatch(metal::CommandGraph &graph, const DeltaProductWeights &w,
+                            std::span<const DeltaBatchLane> lanes, const DeltaProductBuffers &b, uint32_t totalRows) {
+  if (lanes.empty() || lanes.size() > GDP_MAX_BATCH_LANES || !totalRows || !b.packed)
+    throw std::invalid_argument("invalid delta product batch");
+  requireBytes(b.packed, uint64_t{totalRows} * GDP_PACKED_WIDTH * 2, "delta batch packed");
+  for (uint32_t i = 0; i < widths.size(); ++i) {
+    requireBytes(w.convolution[i], uint64_t{widths[i]} * GDP_TAPS * 2, "delta convolution");
+    requireBytes(b.convolved[i], uint64_t{totalRows} * widths[i] * 4, "delta batch convolved");
+  }
+  requireBytes(w.logA, GDP_HEADS * 2, "delta log A");
+  requireBytes(w.bias, GDP_HEADS * 2, "delta bias");
+  requireBytes(w.norm, GDP_OUTPUT * 2, "delta norm");
+  requireBytes(b.output, uint64_t{totalRows} * GDP_OUTPUT * 2, "delta batch output");
+
+  DeltaBatchConvParams cp{static_cast<uint32_t>(lanes.size()), 1.0F / std::sqrt(float(GDP_KEY)), {}};
+  DeltaBatchScanParams sp{static_cast<uint32_t>(lanes.size()), {}};
+  auto histAddrs = std::make_shared<std::vector<metal::MetalBuffer>>();
+  auto memAddrs = std::make_shared<std::vector<metal::MetalBuffer>>();
+  histAddrs->reserve(lanes.size() * 3);
+  memAddrs->reserve(lanes.size());
+  for (size_t l = 0; l < lanes.size(); ++l) {
+    const auto &lane = lanes[l];
+    if (!lane.state || !lane.rows || lane.rows > 8 || lane.rowOffset + lane.rows > totalRows)
+      throw std::invalid_argument("invalid delta product batch lane");
+    auto &s = *lane.state;
+    const uint32_t snapshots = lane.capture ? lane.rows : 1u;
+    const uint32_t requiredSlots = std::max(snapshots, s.slot + 1u);
+    for (uint32_t i = 0; i < widths.size(); ++i) {
+      requireBytes(s.history[i], uint64_t{widths[i]} * (GDP_TAPS - 1) * 2 * requiredSlots, "delta carry");
+      histAddrs->push_back(s.history[i]);
+    }
+    requireBytes(s.memory, stateBytes * requiredSlots, "delta state");
+    memAddrs->push_back(s.memory);
+    const DeltaLaneMeta meta{lane.rowOffset, lane.rows, snapshots, s.slot};
+    cp.lane[l] = meta;
+    sp.lane[l] = meta;
+    if (!lane.capture) s.slot = 0;
+  }
+  const uint32_t nLanes = static_cast<uint32_t>(lanes.size());
+  graph.add("delta_conv_carry_qkv_batch",
+            {b.packed, w.convolution[0], w.convolution[1], w.convolution[2], b.convolved[0], b.convolved[1],
+             b.convolved[2]},
+            cp, {GDP_HEADS + 2u * GDP_HEADS * GDP_STEPS, nLanes, 1}, {GDP_KEY, 1, 1});
+  graph.addresses(std::move(histAddrs), true);
+
+  graph.add("delta_product_gate_batch",
+            {b.convolved[0], b.convolved[1], b.convolved[2], b.packed, w.logA, w.bias, w.norm, b.output},
+            sp, {GDP_HEADS, nLanes, 1}, {256, 1, 1});
+  graph.addresses(std::move(memAddrs), true);
 }
 
 void DeltaProduct::commit(DeltaProductState &state, uint32_t acceptedRows) {

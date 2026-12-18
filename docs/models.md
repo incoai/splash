@@ -140,7 +140,12 @@ The target alternates gated delta products and sparse multi-query attention.
 After the first 2,048 positions each query selects up to 2,048 keys from
 its entire causal history. Target KV and index caches store block-scaled
 FP8 E4M3 codes with per-128-channel power-of-two scales, while predictor KV
-stays BF16. The routed experts use the original MXFP4 codes. For
+stays BF16. The routed experts use the original MXFP4 codes. By default
+(`--weights original`), the linear trunk stays in unquantized BF16; pass
+`--weights auto` to load the dense/GDP/attention/FFN trunk projections as
+symmetric block-32 Q8_0 (~3 GiB lower memory and faster decode) while keeping
+embeddings, the target LM head, expert routers, indexer head weights, norms and
+vision encoder in BF16. For
 unconstrained text generation (both greedy and sampled) the built-in
 predictor adapts its proposal depth up to three tokens using a draft-only Q4
 shadow copy of the LM head (and switches to direct batched target decode at

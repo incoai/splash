@@ -19,6 +19,10 @@ struct AttentionLane final {
 struct TextMatrix final {
   metal::MetalBuffer values;
   uint32_t outputs, inputs;
+  // Optional symmetric block-32 Q8_0 BF16 scales [outputs, inputs/32]; when
+  // set, `values` stores int8 codes [outputs, inputs] instead of BF16 weights.
+  metal::MetalBuffer scales{};
+  [[nodiscard]] bool isQ8() const noexcept { return static_cast<bool>(scales); }
 };
 
 struct DraftHeadMatrix final {
@@ -42,12 +46,14 @@ struct LatentWeights final {
   TextMatrix gate, down, up;
   metal::MetalBuffer bias, norm;
   ExpertMatrix expand, contract;
+  TextMatrix gateDown{};
 };
 
 struct SparseWeights final {
   TextMatrix q, k, v, out;
   TextMatrix indexQ, indexK, heads;
   metal::MetalBuffer normQ, biasQ, normK, biasK;
+  TextMatrix kvIndexK{}, qHeads{};
 };
 
 struct PredictionWeights final {
@@ -60,6 +66,8 @@ struct PredictionWeights final {
 };
 
 enum class SparsePass { Target, Prediction, PredictionCache };
+
+enum class TextEpilogue { None, Relu2, Add };
 
 struct SparseHistory final {
   metal::MetalBuffer keys, keyScales;
@@ -75,9 +83,27 @@ public:
   void embed(metal::CommandGraph &graph, const metal::MetalBuffer &tokens, const metal::MetalBuffer &table,
              uint32_t rows) const;
   void read(metal::CommandGraph &graph, const WideReader &reader, const metal::MetalBuffer &out, uint32_t rows) const;
+  void readPair(metal::CommandGraph &graph, const WideReader &readerA, const metal::MetalBuffer &outA,
+                const WideReader &readerB, const metal::MetalBuffer &outB, uint32_t rows) const;
   void write(metal::CommandGraph &graph, const WideWriter &writer, uint32_t rows) const;
+  void writeRead(metal::CommandGraph &graph, const WideWriter &writer, const WideReader &reader,
+                 const metal::MetalBuffer &out, uint32_t rows) const;
+  void writeReadPair(metal::CommandGraph &graph, const WideWriter &writer, const WideReader &readerA,
+                     const metal::MetalBuffer &outA, const WideReader &readerB, const metal::MetalBuffer &outB,
+                     uint32_t rows) const;
   void project(metal::CommandGraph &graph, const TextMatrix &matrix, const metal::MetalBuffer &input,
-               const metal::MetalBuffer &out, uint32_t rows, bool floatOutput = false) const;
+               const metal::MetalBuffer &out, uint32_t rows, bool floatOutput = false,
+               TextEpilogue epilogue = TextEpilogue::None) const;
+  void projectSplitF32Bf16(metal::CommandGraph &graph, const TextMatrix &matrix, const metal::MetalBuffer &input,
+                           const metal::MetalBuffer &outF32, const metal::MetalBuffer &outBf16, uint32_t out0,
+                           uint32_t out1, uint32_t rows) const;
+  void projectSplit2(metal::CommandGraph &graph, const TextMatrix &matrix, const metal::MetalBuffer &input,
+                     const metal::MetalBuffer &out0Buf, const metal::MetalBuffer &out1Buf, uint32_t out0,
+                     uint32_t out1, uint32_t rows) const;
+  void projectSplit3(metal::CommandGraph &graph, const TextMatrix &matrix, const metal::MetalBuffer &input,
+                     const metal::MetalBuffer &out0Buf, const metal::MetalBuffer &out1Buf,
+                     const metal::MetalBuffer &out2Buf, uint32_t out0, uint32_t out1, uint32_t out2,
+                     uint32_t rows) const;
   void dense(metal::CommandGraph &graph, const TextMatrix &up, const TextMatrix &down, uint32_t rows) const;
   void routed(metal::CommandGraph &graph, const LatentWeights &weights, uint32_t rows) const;
   void attention(metal::CommandGraph &graph, const SparseWeights &weights, const SparseHistory &cache,
@@ -97,9 +123,14 @@ public:
                     const metal::MetalBuffer &rowParams, uint32_t rows,
                     const metal::MetalBuffer &draftLogits = {}) const;
   void projectArgmax(metal::CommandGraph &graph, const TextMatrix &head, const metal::MetalBuffer &input,
-                     const metal::MetalBuffer &idsOut, uint32_t rows, uint32_t allowMask) const;
+                     const metal::MetalBuffer &idsOut, uint32_t rows, uint32_t allowMask,
+                     std::span<const uint32_t> rowMasks = {}) const;
   void logitsArgmax(metal::CommandGraph &graph, const metal::MetalBuffer &logits, const metal::MetalBuffer &rowMasks,
                     const metal::MetalBuffer &idsOut, uint32_t rows, uint32_t outputs) const;
+  void filterLogits(metal::CommandGraph &graph, const metal::MetalBuffer &logits,
+                    const metal::MetalBuffer &filterRows, const metal::MetalBuffer &summaries,
+                    const metal::MetalBuffer &tgSums, const metal::MetalBuffer &candidates, uint32_t rows,
+                    uint32_t outputs) const;
   void packVerifyIds(metal::CommandGraph &graph, const metal::MetalBuffer &anchorIds,
                      const metal::MetalBuffer &draftIds, const metal::MetalBuffer &meta,
                      const metal::MetalBuffer &targetIds, uint32_t lanes) const;

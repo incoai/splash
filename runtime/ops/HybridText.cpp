@@ -2,6 +2,7 @@
 
 #include "metal/abi/Gguf.h"
 #include "ops/BufferExtent.hpp"
+#include "ops/KernelCalibration.hpp"
 #include "ops/SparseSelect.hpp"
 
 #include <algorithm>
@@ -47,7 +48,7 @@ HybridText::HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t con
   logits_ = bytes(rows * LATENT_EXPERTS * 4);
   routes_ = bytes(rows * LATENT_ROUTES * 4);
   grouped_ = bytes(uint64_t{rows} * LATENT_ROUTES * 4);
-  tileDescs_ = bytes((1 + uint64_t{rows} * LATENT_ROUTES / 4 + LATENT_EXPERTS) * 16);
+  tileDescs_ = bytes((2 + uint64_t{rows} * LATENT_ROUTES / 4 + LATENT_EXPERTS) * 16);
   groupedLatent_ = bytes((uint64_t{rows} * LATENT_ROUTES + 64) * LATENT_WIDTH * 2);
   scales_ = bytes(rows * LATENT_ROUTES * 4);
   expertHidden_ = bytes((uint64_t{rows} * LATENT_ROUTES + 64) * LATENT_HIDDEN * 2);
@@ -71,34 +72,181 @@ HybridText::HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t con
 }
 
 void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBuffer &x, const MetalBuffer &out,
-                         uint32_t rows, bool floatOutput) const {
+                         uint32_t rows, bool floatOutput, TextEpilogue epilogue) const {
   if (!rows || rows > capacity_ || !m.outputs || !m.inputs || m.inputs % 4 || m.inputs > 12288 || m.outputs > 262144)
     throw std::invalid_argument("invalid hybrid projection");
-  requireBytes(m.values, uint64_t{m.inputs} * m.outputs * 2, "text matrix");
+  if (epilogue != TextEpilogue::None && (floatOutput || rows > 8 || m.inputs % 8 != 0))
+    throw std::invalid_argument("fused text epilogue requires bf16 rows <= 8");
   requireBytes(x, uint64_t{rows} * m.inputs * 2, "text input");
   requireBytes(out, uint64_t{rows} * m.outputs * (floatOutput ? 4 : 2), "text output");
+  if (m.isQ8()) {
+    if (m.inputs % 32 != 0) throw std::invalid_argument("Q8 text matrix requires inputs % 32 == 0");
+    requireBytes(m.values, uint64_t{m.inputs} * m.outputs, "Q8 text codes");
+    requireBytes(m.scales, uint64_t{m.inputs / 32u} * m.outputs * 2, "Q8 text scales");
+    if (rows >= 32 && !floatOutput && m.outputs % 64 == 0 && m.inputs % 64 == 0 &&
+        x.sizeBytes() >= uint64_t{(rows + 63u) / 64u * 64u} * m.inputs * 2) {
+      graph.add("text_project_q8_m64", {x, m.values, m.scales, out}, TextProjectionParams{m.inputs, m.outputs, rows},
+                {m.outputs / 64u, (rows + 63u) / 64u, 1}, {128, 1, 1});
+    } else if (rows >= 9 && !floatOutput && m.outputs % 64 == 0 && m.inputs % 64 == 0 &&
+               x.sizeBytes() >= uint64_t{(rows + 15u) / 16u * 16u} * m.inputs * 2) {
+      graph.add("text_project_q8_m16", {x, m.values, m.scales, out}, TextProjectionParams{m.inputs, m.outputs, rows},
+                {m.outputs / 64u, (rows + 15u) / 16u, 1}, {128, 1, 1});
+    } else if (!floatOutput && rows <= 4) {
+      static constexpr const char *kQ8Bf16[4] = {"text_project_q8_r1", "text_project_q8_r2", "text_project_q8_r3",
+                                                 "text_project_q8_r4"};
+      static constexpr const char *kQ8Relu2[4] = {"text_project_q8_relu2_r1", "text_project_q8_relu2_r2",
+                                                  "text_project_q8_relu2_r3", "text_project_q8_relu2_r4"};
+      static constexpr const char *kQ8Add[4] = {"text_project_q8_add_r1", "text_project_q8_add_r2",
+                                                "text_project_q8_add_r3", "text_project_q8_add_r4"};
+      const char *const *table =
+          epilogue == TextEpilogue::Relu2 ? kQ8Relu2 : (epilogue == TextEpilogue::Add ? kQ8Add : kQ8Bf16);
+      graph.add(table[rows - 1], {x, m.values, m.scales, out}, TextProjectionParams{m.inputs, m.outputs, rows},
+                {(m.outputs + 7u) / 8u, 1, 1}, {128, 1, 1});
+    } else if (!floatOutput && rows >= 5 && rows <= 8 && m.outputs >= 3072 && m.outputs % 32 == 0 &&
+               m.inputs % 64 == 0 && x.sizeBytes() >= uint64_t{8} * m.inputs * 2) {
+      const char *name = epilogue == TextEpilogue::Relu2
+                             ? "text_project_q8_m8_relu2"
+                             : (epilogue == TextEpilogue::Add ? "text_project_q8_m8_add" : "text_project_q8_m8");
+      graph.add(name, {x, m.values, m.scales, out}, TextProjectionParams{m.inputs, m.outputs, rows},
+                {m.outputs / 32u, 1, 1}, {64, 1, 1});
+    } else if (!floatOutput && rows <= 8) {
+      static constexpr const char *kQ8Bf16[4] = {"text_project_q8_r5", "text_project_q8_r6", "text_project_q8_r7",
+                                                 "text_project_q8_r8"};
+      static constexpr const char *kQ8Relu2[4] = {"text_project_q8_relu2_r5", "text_project_q8_relu2_r6",
+                                                  "text_project_q8_relu2_r7", "text_project_q8_relu2_r8"};
+      static constexpr const char *kQ8Add[4] = {"text_project_q8_add_r5", "text_project_q8_add_r6",
+                                                "text_project_q8_add_r7", "text_project_q8_add_r8"};
+      const char *const *table =
+          epilogue == TextEpilogue::Relu2 ? kQ8Relu2 : (epilogue == TextEpilogue::Add ? kQ8Add : kQ8Bf16);
+      graph.add(table[rows - 5], {x, m.values, m.scales, out}, TextProjectionParams{m.inputs, m.outputs, rows},
+                {(m.outputs + 3u) / 4u, 1, 1}, {128, 1, 1});
+    } else {
+      graph.add(floatOutput ? "text_project_q8_f32" : "text_project_q8_bf16", {x, m.values, m.scales, out},
+                TextProjectionParams{m.inputs, m.outputs, rows}, {(m.outputs + 7u) / 8u, (rows + 7u) / 8u, 1});
+    }
+    return;
+  }
+  requireBytes(m.values, uint64_t{m.inputs} * m.outputs * 2, "text matrix");
   if (rows >= 32 && !floatOutput && m.outputs % DenseLinear::kOutputMultiple == 0 &&
       m.inputs % DenseLinear::kInputMultiple == 0) {
     DenseWeights w{m.values, zeros_};
     DenseLinear::requireWeights(w, m.outputs, m.inputs, "text projection");
     linear_.add(graph, w, m.outputs, m.inputs, x, out, rows);
+  } else if (rows <= 4 && m.inputs % 8 == 0) {
+    static constexpr const char *kDualBf16[4] = {"text_project_bf16_r1", "text_project_bf16_r2",
+                                                 "text_project_bf16_r3", "text_project_bf16_r4"};
+    static constexpr const char *kDualRelu2[4] = {"text_project_bf16_relu2_r1", "text_project_bf16_relu2_r2",
+                                                  "text_project_bf16_relu2_r3", "text_project_bf16_relu2_r4"};
+    static constexpr const char *kDualAdd[4] = {"text_project_bf16_add_r1", "text_project_bf16_add_r2",
+                                                "text_project_bf16_add_r3", "text_project_bf16_add_r4"};
+    static constexpr const char *kDualF32[4] = {"text_project_f32_r1", "text_project_f32_r2",
+                                                "text_project_f32_r3", "text_project_f32_r4"};
+    const char *const *table = floatOutput
+                                   ? kDualF32
+                                   : (epilogue == TextEpilogue::Relu2 ? kDualRelu2
+                                                                      : (epilogue == TextEpilogue::Add ? kDualAdd : kDualBf16));
+    graph.add(table[rows - 1], {x, m.values, out}, TextProjectionParams{m.inputs, m.outputs, rows},
+              {(m.outputs + 7) / 8, 1, 1}, {128, 1, 1});
+  } else if (rows == 8 && !floatOutput && epilogue == TextEpilogue::None && m.outputs >= 8192 &&
+             m.outputs % 64 == 0 && m.inputs % 128 == 0 &&
+             x.sizeBytes() >= uint64_t{8} * m.inputs * 2) {
+    graph.add("text_project_bf16_mpp8", {x, m.values, out}, TextProjectionParams{m.inputs, m.outputs, rows},
+              {m.outputs / 64, 1, 1}, {256, 1, 1});
+  } else if (rows <= 8 && m.inputs % 8 == 0) {
+    static constexpr const char *kSingleBf16[4] = {"text_project_bf16_r5", "text_project_bf16_r6",
+                                                   "text_project_bf16_r7", "text_project_bf16_r8"};
+    static constexpr const char *kSingleRelu2[4] = {"text_project_bf16_relu2_r5", "text_project_bf16_relu2_r6",
+                                                    "text_project_bf16_relu2_r7", "text_project_bf16_relu2_r8"};
+    static constexpr const char *kSingleAdd[4] = {"text_project_bf16_add_r5", "text_project_bf16_add_r6",
+                                                  "text_project_bf16_add_r7", "text_project_bf16_add_r8"};
+    static constexpr const char *kSingleF32[4] = {"text_project_f32_r5", "text_project_f32_r6",
+                                                  "text_project_f32_r7", "text_project_f32_r8"};
+    const char *const *table =
+        floatOutput ? kSingleF32
+                    : (epilogue == TextEpilogue::Relu2 ? kSingleRelu2
+                                                       : (epilogue == TextEpilogue::Add ? kSingleAdd : kSingleBf16));
+    graph.add(table[rows - 5], {x, m.values, out}, TextProjectionParams{m.inputs, m.outputs, rows},
+              {(m.outputs + 3) / 4, 1, 1}, {128, 1, 1});
   } else if (rows >= 16 && m.inputs % 32 == 0) {
     const GgufFloatParams p{rows, m.inputs, {m.outputs, 0}, {m.outputs, 0}, {0, 0}};
     graph.add(floatOutput ? "gguf_float_na_bf16_f32" : "gguf_float_na_bf16_bf16",
               {x, m.values, out, m.values, out}, p, {(m.outputs + 31) / 32, (rows + 63) / 64, 1}, {128, 1, 1});
-  } else if (!floatOutput && rows >= 5 && m.outputs % 64 == 0 && m.inputs % 128 == 0 &&
+  } else if (!floatOutput && rows >= 9 && m.outputs % 64 == 0 && m.inputs % 128 == 0 &&
              x.sizeBytes() >= uint64_t{(rows + 7) / 8 * 8} * m.inputs * 2) {
     graph.add("text_project_bf16_mpp8", {x, m.values, out}, TextProjectionParams{m.inputs, m.outputs, rows},
               {m.outputs / 64, (rows + 7) / 8, 1}, {256, 1, 1});
-  } else if (!floatOutput && rows <= 4 && m.inputs % 8 == 0) {
-    static constexpr const char *kDual[4] = {"text_project_bf16_r1", "text_project_bf16_r2", "text_project_bf16_r3",
-                                             "text_project_bf16_r4"};
-    graph.add(kDual[rows - 1], {x, m.values, out}, TextProjectionParams{m.inputs, m.outputs, rows},
-              {(m.outputs + 7) / 8, 1, 1}, {128, 1, 1});
   } else {
     graph.add(floatOutput ? "text_project_f32" : "text_project_bf16", {x, m.values, out},
               TextProjectionParams{m.inputs, m.outputs, rows}, {(m.outputs + 7) / 8, (rows + 7) / 8, 1});
   }
+}
+
+void HybridText::projectSplitF32Bf16(CommandGraph &graph, const TextMatrix &m, const MetalBuffer &x,
+                                     const MetalBuffer &outF32, const MetalBuffer &outBf16, uint32_t out0,
+                                     uint32_t out1, uint32_t rows) const {
+  if (!rows || rows > 8 || m.inputs % 8 != 0 || m.outputs != out0 + out1)
+    throw std::invalid_argument("invalid split f32/bf16 projection");
+  requireBytes(m.values, uint64_t{m.inputs} * m.outputs * 2, "text split matrix");
+  requireBytes(x, uint64_t{rows} * m.inputs * 2, "text input");
+  requireBytes(outF32, uint64_t{rows} * out0 * 4, "text f32 output");
+  requireBytes(outBf16, uint64_t{rows} * out1 * 2, "text bf16 output");
+  static constexpr const char *kNames[8] = {
+      "text_project_bf16_split_f32_bf16_r1", "text_project_bf16_split_f32_bf16_r2",
+      "text_project_bf16_split_f32_bf16_r3", "text_project_bf16_split_f32_bf16_r4",
+      "text_project_bf16_split_f32_bf16_r5", "text_project_bf16_split_f32_bf16_r6",
+      "text_project_bf16_split_f32_bf16_r7", "text_project_bf16_split_f32_bf16_r8"};
+  const uint32_t gridX = rows <= 4 ? (m.outputs + 7u) / 8u : (m.outputs + 3u) / 4u;
+  graph.add(kNames[rows - 1], {x, m.values, outF32, outBf16}, TextSplit2Params{m.inputs, out0, out1, rows},
+            {gridX, 1, 1}, {128, 1, 1});
+}
+
+void HybridText::projectSplit2(CommandGraph &graph, const TextMatrix &m, const MetalBuffer &x,
+                               const MetalBuffer &out0Buf, const MetalBuffer &out1Buf, uint32_t out0, uint32_t out1,
+                               uint32_t rows) const {
+  if (!rows || rows > 8 || m.inputs % 8 != 0 || m.outputs != out0 + out1)
+    throw std::invalid_argument("invalid split2 projection");
+  requireBytes(m.values, uint64_t{m.inputs} * m.outputs * 2, "text split2 matrix");
+  requireBytes(x, uint64_t{rows} * m.inputs * 2, "text input");
+  requireBytes(out0Buf, uint64_t{rows} * out0 * 2, "text split2 output 0");
+  requireBytes(out1Buf, uint64_t{rows} * out1 * 2, "text split2 output 1");
+  static constexpr const char *kNames[8] = {"text_project_bf16_split2_r1", "text_project_bf16_split2_r2",
+                                            "text_project_bf16_split2_r3", "text_project_bf16_split2_r4",
+                                            "text_project_bf16_split2_r5", "text_project_bf16_split2_r6",
+                                            "text_project_bf16_split2_r7", "text_project_bf16_split2_r8"};
+  const uint32_t gridX = rows <= 4 ? (m.outputs + 7u) / 8u : (m.outputs + 3u) / 4u;
+  graph.add(kNames[rows - 1], {x, m.values, out0Buf, out1Buf}, TextSplit2Params{m.inputs, out0, out1, rows},
+            {gridX, 1, 1}, {128, 1, 1});
+}
+
+void HybridText::projectSplit3(CommandGraph &graph, const TextMatrix &m, const MetalBuffer &x,
+                               const MetalBuffer &out0Buf, const MetalBuffer &out1Buf, const MetalBuffer &out2Buf,
+                               uint32_t out0, uint32_t out1, uint32_t out2, uint32_t rows) const {
+  if (!rows || rows > 8 || m.inputs % 8 != 0 || m.outputs != out0 + out1 + out2)
+    throw std::invalid_argument("invalid split3 projection");
+  requireBytes(x, uint64_t{rows} * m.inputs * 2, "text input");
+  requireBytes(out0Buf, uint64_t{rows} * out0 * 2, "text split3 output 0");
+  requireBytes(out1Buf, uint64_t{rows} * out1 * 2, "text split3 output 1");
+  requireBytes(out2Buf, uint64_t{rows} * out2 * 2, "text split3 output 2");
+  const uint32_t gridX = rows <= 4 ? (m.outputs + 7u) / 8u : (m.outputs + 3u) / 4u;
+  if (m.isQ8()) {
+    if (m.inputs % 32 != 0) throw std::invalid_argument("Q8 split3 matrix requires inputs % 32 == 0");
+    requireBytes(m.values, uint64_t{m.inputs} * m.outputs, "Q8 split3 codes");
+    requireBytes(m.scales, uint64_t{m.inputs / 32u} * m.outputs * 2, "Q8 split3 scales");
+    static constexpr const char *kQ8Names[8] = {"text_project_q8_split3_r1", "text_project_q8_split3_r2",
+                                                "text_project_q8_split3_r3", "text_project_q8_split3_r4",
+                                                "text_project_q8_split3_r5", "text_project_q8_split3_r6",
+                                                "text_project_q8_split3_r7", "text_project_q8_split3_r8"};
+    graph.add(kQ8Names[rows - 1], {x, m.values, m.scales, out0Buf, out1Buf, out2Buf},
+              TextSplit3Params{m.inputs, out0, out1, out2, rows}, {gridX, 1, 1}, {128, 1, 1});
+    return;
+  }
+  requireBytes(m.values, uint64_t{m.inputs} * m.outputs * 2, "text split3 matrix");
+  static constexpr const char *kNames[8] = {"text_project_bf16_split3_r1", "text_project_bf16_split3_r2",
+                                            "text_project_bf16_split3_r3", "text_project_bf16_split3_r4",
+                                            "text_project_bf16_split3_r5", "text_project_bf16_split3_r6",
+                                            "text_project_bf16_split3_r7", "text_project_bf16_split3_r8"};
+  graph.add(kNames[rows - 1], {x, m.values, out0Buf, out1Buf, out2Buf},
+            TextSplit3Params{m.inputs, out0, out1, out2, rows}, {gridX, 1, 1}, {128, 1, 1});
 }
 
 void HybridText::embed(CommandGraph &graph, const MetalBuffer &tokens, const MetalBuffer &table, uint32_t rows) const {
@@ -116,6 +264,18 @@ void HybridText::read(CommandGraph &graph, const WideReader &r, const MetalBuffe
   graph.add("wide_read_norm", {streams, r.read, r.norm, out}, {rows, 1, 1});
 }
 
+void HybridText::readPair(CommandGraph &graph, const WideReader &ra, const MetalBuffer &outA, const WideReader &rb,
+                          const MetalBuffer &outB, uint32_t rows) const {
+  if (!rows || rows > capacity_) throw std::invalid_argument("invalid reader rows");
+  requireBytes(ra.read, 6, "read logits");
+  requireBytes(ra.norm, WIDE_WIDTH * 2, "read norm");
+  requireBytes(outA, uint64_t{rows} * WIDE_WIDTH * 2, "read output");
+  requireBytes(rb.read, 6, "read logits");
+  requireBytes(rb.norm, WIDE_WIDTH * 2, "read norm");
+  requireBytes(outB, uint64_t{rows} * WIDE_WIDTH * 2, "read output");
+  graph.add("wide_read_norm_pair", {streams, ra.read, ra.norm, outA, rb.read, rb.norm, outB}, {rows, 1, 1});
+}
+
 void HybridText::write(CommandGraph &graph, const WideWriter &w, uint32_t rows) const {
   if (!rows || rows > capacity_) throw std::invalid_argument("invalid writer rows");
   requireBytes(w.write, 6, "write logits");
@@ -123,11 +283,41 @@ void HybridText::write(CommandGraph &graph, const WideWriter &w, uint32_t rows) 
   graph.add("wide_write", {streams, update, w.write, w.retention}, {WIDE_WIDTH / 1024, rows, 1});
 }
 
+void HybridText::writeRead(CommandGraph &graph, const WideWriter &w, const WideReader &r, const MetalBuffer &out,
+                           uint32_t rows) const {
+  if (!rows || rows > capacity_) throw std::invalid_argument("invalid wide rows");
+  requireBytes(w.write, 6, "write logits");
+  requireBytes(w.retention, 6, "retention logits");
+  requireBytes(r.read, 6, "read logits");
+  requireBytes(r.norm, WIDE_WIDTH * 2, "read norm");
+  requireBytes(out, uint64_t{rows} * WIDE_WIDTH * 2, "read output");
+  graph.add("wide_write_read_norm", {streams, update, w.write, w.retention, r.read, r.norm, out}, {rows, 1, 1});
+}
+
+void HybridText::writeReadPair(CommandGraph &graph, const WideWriter &w, const WideReader &ra, const MetalBuffer &outA,
+                               const WideReader &rb, const MetalBuffer &outB, uint32_t rows) const {
+  if (!rows || rows > capacity_) throw std::invalid_argument("invalid wide rows");
+  requireBytes(w.write, 6, "write logits");
+  requireBytes(w.retention, 6, "retention logits");
+  requireBytes(ra.read, 6, "read logits");
+  requireBytes(ra.norm, WIDE_WIDTH * 2, "read norm");
+  requireBytes(outA, uint64_t{rows} * WIDE_WIDTH * 2, "read output");
+  requireBytes(rb.read, 6, "read logits");
+  requireBytes(rb.norm, WIDE_WIDTH * 2, "read norm");
+  requireBytes(outB, uint64_t{rows} * WIDE_WIDTH * 2, "read output");
+  graph.add("wide_write_read_norm_pair",
+            {streams, update, w.write, w.retention, ra.read, ra.norm, outA, rb.read, rb.norm, outB}, {rows, 1, 1});
+}
+
 void HybridText::dense(CommandGraph &graph, const TextMatrix &up, const TextMatrix &down, uint32_t rows) const {
   if (up.outputs % 256 || up.outputs > 12288 || down.inputs != up.outputs)
     throw std::invalid_argument("invalid squared ReLU projection");
-  project(graph, up, input, expanded_, rows);
-  graph.add("clamped_squared_relu", {expanded_}, {uint64_t{rows} * up.outputs / 256, 1, 1});
+  if (rows <= 8 && up.inputs % 8 == 0) {
+    project(graph, up, input, expanded_, rows, false, TextEpilogue::Relu2);
+  } else {
+    project(graph, up, input, expanded_, rows);
+    graph.add("clamped_squared_relu", {expanded_}, {uint64_t{rows} * up.outputs / 256, 1, 1});
+  }
   project(graph, down, expanded_, update, rows);
 }
 
@@ -139,34 +329,40 @@ void HybridText::routed(CommandGraph &graph, const LatentWeights &w, uint32_t ro
   }
   requireBytes(w.norm, LATENT_WIDTH * 2, "expert norm");
   requireBytes(w.bias, LATENT_EXPERTS * 4, "router bias");
-  project(graph, w.gate, shortcut, logits_, rows, true);
-  project(graph, w.down, shortcut, latent_, rows);
+  if (w.gateDown.values && rows <= 8 && w.gateDown.inputs % 8 == 0) {
+    projectSplitF32Bf16(graph, w.gateDown, shortcut, logits_, latent_, w.gate.outputs, w.down.outputs, rows);
+  } else {
+    project(graph, w.gate, shortcut, logits_, rows, true);
+    project(graph, w.down, shortcut, latent_, rows);
+  }
   graph.add("latent_routes", {logits_, w.bias, routes_, scales_}, {rows, 1, 1}, {32, 1, 1});
   const uint32_t count = rows * LATENT_ROUTES;
   struct GroupParams {
     uint32_t count;
     uint32_t maxRows;
+    uint32_t expandGridX;
+    uint32_t contractGridX;
   };
   if (rows >= 128) {
     const uint32_t tiles = count / 64 + LATENT_EXPERTS;
-    graph.add("latent_group", {routes_, grouped_, tileDescs_}, GroupParams{count, 64u}, {1, 1, 1},
-              {LATENT_EXPERTS, 1, 1});
+    graph.add("latent_group", {routes_, grouped_, tileDescs_},
+              GroupParams{count, 64u, LATENT_HIDDEN / 64u, LATENT_WIDTH / 64u}, {1, 1, 1}, {LATENT_EXPERTS, 1, 1});
     graph.add("latent_gather_x", {latent_, grouped_, groupedLatent_}, {count, 1, 1}, {128, 1, 1});
     graph.add("latent_expand_batch",
               {groupedLatent_, w.expand.codes, w.expand.scales, grouped_, tileDescs_, expertHidden_},
-              {LATENT_HIDDEN / 64, tiles, 1}, {128, 1, 1});
+              {LATENT_HIDDEN / 64, tiles, 1}, metal::IndirectGrid{tileDescs_, 0}, {128, 1, 1});
     graph.add("latent_contract_batch",
               {expertHidden_, w.contract.codes, w.contract.scales, grouped_, tileDescs_, expertOut_},
-              {LATENT_WIDTH / 64, tiles, 1}, {128, 1, 1});
+              {LATENT_WIDTH / 64, tiles, 1}, metal::IndirectGrid{tileDescs_, 16}, {128, 1, 1});
   } else if (rows >= 2) {
-    graph.add("latent_group", {routes_, grouped_, tileDescs_}, GroupParams{count, 4u}, {1, 1, 1},
-              {LATENT_EXPERTS, 1, 1});
+    graph.add("latent_group", {routes_, grouped_, tileDescs_},
+              GroupParams{count, 4u, LATENT_HIDDEN / 16u, LATENT_WIDTH / 16u}, {1, 1, 1}, {LATENT_EXPERTS, 1, 1});
     graph.add("latent_expand_dedup",
               {latent_, w.expand.codes, w.expand.scales, grouped_, tileDescs_, expertHidden_},
-              {LATENT_HIDDEN / 16, count, 1});
+              {LATENT_HIDDEN / 16, count, 1}, metal::IndirectGrid{tileDescs_, 0});
     graph.add("latent_contract_dedup",
               {expertHidden_, w.contract.codes, w.contract.scales, grouped_, tileDescs_, expertOut_},
-              {LATENT_WIDTH / 16, count, 1});
+              {LATENT_WIDTH / 16, count, 1}, metal::IndirectGrid{tileDescs_, 16});
   } else {
     graph.add("latent_expand", {latent_, w.expand.codes, w.expand.scales, routes_, expertHidden_},
               {LATENT_HIDDEN / 16, count, 1});
@@ -174,8 +370,12 @@ void HybridText::routed(CommandGraph &graph, const LatentWeights &w, uint32_t ro
               {LATENT_WIDTH / 16, count, 1});
   }
   graph.add("latent_combine", {expertOut_, scales_, w.norm, latent_}, {rows, 1, 1});
-  project(graph, w.up, latent_, routedOut_, rows);
-  graph.add("shared_routed_sum", {update, routedOut_}, {rows * WIDE_WIDTH / 256, 1, 1});
+  if (rows <= 8 && w.up.inputs % 8 == 0) {
+    project(graph, w.up, latent_, update, rows, false, TextEpilogue::Add);
+  } else {
+    project(graph, w.up, latent_, routedOut_, rows);
+    graph.add("shared_routed_sum", {update, routedOut_}, {rows * WIDE_WIDTH / 256, 1, 1});
+  }
 }
 
 void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const SparseHistory &cache,
@@ -228,92 +428,204 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
     graph.add("sparse_layer_norm", {std::move(x), std::move(weight), std::move(bias), std::move(out)}, width,
               {totalRows, 1, 1}, {128, 1, 1});
   };
-  project(graph, w.k, input, keys_, totalRows);
-  project(graph, w.v, input, values_, totalRows);
-  for (const auto &lane : lanes) {
-    appendKv(rowView(keys_, lane.rowOffset, lane.rows, SPARSE_MQA_WIDTH * 2), cache.keys, cache.keyScales, lane.pages,
-             lane.position, lane.rows);
-    appendKv(rowView(values_, lane.rowOffset, lane.rows, SPARSE_MQA_WIDTH * 2), cache.values, cache.valueScales,
-             lane.pages, lane.position, lane.rows);
+  const bool packedKvIk = w.kvIndexK.values && totalRows <= 8 && w.kvIndexK.inputs % 8 == 0;
+  if (packedKvIk) {
+    projectSplit3(graph, w.kvIndexK, input, keys_, values_, indexK_, w.k.outputs, w.v.outputs, w.indexK.outputs,
+                  totalRows);
+  } else {
+    project(graph, w.k, input, keys_, totalRows);
+    project(graph, w.v, input, values_, totalRows);
   }
-  project(graph, w.indexK, input, indexK_, totalRows);
-  norm(indexK_, w.normK, w.biasK, keys_, SPARSE_INDEX_WIDTH);
-  for (const auto &lane : lanes) {
-    quantize(rowView(keys_, lane.rowOffset, lane.rows, SPARSE_INDEX_WIDTH * 2), cache.index, cache.indexScales,
-             lane.pages, lane.position, lane.rows, SPARSE_INDEX_WIDTH);
+  const bool batchedLanes = lanes.size() > 1 && totalRows <= SPARSE_MAX_BATCH_ROWS;
+  std::shared_ptr<std::vector<MetalBuffer>> pageTables;
+  SparseBatchRows batchMeta{totalRows, 0u, 1u, slotBias, {}};
+  uint32_t batchMaxKeys = 0;
+  if (batchedLanes) {
+    pageTables = std::make_shared<std::vector<MetalBuffer>>();
+    pageTables->reserve(lanes.size());
+    for (uint32_t l = 0; l < lanes.size(); ++l) {
+      pageTables->push_back(lanes[l].pages);
+      for (uint32_t r = 0; r < lanes[l].rows; ++r) {
+        const uint32_t rowIdx = lanes[l].rowOffset + r;
+        const uint32_t pos = lanes[l].position + r;
+        batchMeta.row[rowIdx] = {pos, l, rowIdx, 0u};
+        batchMaxKeys = std::max(batchMaxKeys, std::min(pos + 1u, SPARSE_KEYS));
+      }
+    }
+    auto quantizeBatch = [&](MetalBuffer x, MetalBuffer codes, MetalBuffer scales, uint32_t width) {
+      requireBytes(codes, uint64_t{context_} * width, "sparse FP8 cache");
+      requireBytes(scales, uint64_t{context_} * (width / 128u), "sparse FP8 scales");
+      auto p = batchMeta;
+      p.score_stride = width;
+      graph.add("sparse_quantize_fp8_batch", {std::move(x), std::move(codes), std::move(scales)}, p,
+                {totalRows * width / 128u, 1, 1}, {128, 1, 1});
+      graph.addresses(pageTables);
+    };
+    auto appendKvBatch = [&](MetalBuffer x, MetalBuffer cacheRows, MetalBuffer cacheScales) {
+      if (fp8Kv) {
+        quantizeBatch(std::move(x), std::move(cacheRows), std::move(cacheScales), SPARSE_MQA_WIDTH);
+      } else {
+        requireBytes(cacheRows, uint64_t{context_} * SPARSE_MQA_WIDTH * 2, "sparse BF16 cache");
+        auto p = batchMeta;
+        p.score_stride = SPARSE_MQA_WIDTH;
+        graph.add("sparse_store_batch", {std::move(x), std::move(cacheRows)}, p,
+                  {totalRows * SPARSE_MQA_WIDTH / 256u, 1, 1});
+        graph.addresses(pageTables);
+      }
+    };
+    appendKvBatch(keys_, cache.keys, cache.keyScales);
+    appendKvBatch(values_, cache.values, cache.valueScales);
+    if (!packedKvIk) project(graph, w.indexK, input, indexK_, totalRows);
+    norm(indexK_, w.normK, w.biasK, keys_, SPARSE_INDEX_WIDTH);
+    quantizeBatch(keys_, cache.index, cache.indexScales, SPARSE_INDEX_WIDTH);
+  } else {
+    for (const auto &lane : lanes) {
+      appendKv(rowView(keys_, lane.rowOffset, lane.rows, SPARSE_MQA_WIDTH * 2), cache.keys, cache.keyScales, lane.pages,
+               lane.position, lane.rows);
+      appendKv(rowView(values_, lane.rowOffset, lane.rows, SPARSE_MQA_WIDTH * 2), cache.values, cache.valueScales,
+               lane.pages, lane.position, lane.rows);
+    }
+    if (!packedKvIk) project(graph, w.indexK, input, indexK_, totalRows);
+    norm(indexK_, w.normK, w.biasK, keys_, SPARSE_INDEX_WIDTH);
+    for (const auto &lane : lanes) {
+      quantize(rowView(keys_, lane.rowOffset, lane.rows, SPARSE_INDEX_WIDTH * 2), cache.index, cache.indexScales,
+               lane.pages, lane.position, lane.rows, SPARSE_INDEX_WIDTH);
+    }
   }
   if (pass == SparsePass::PredictionCache) return;
-  project(graph, w.q, input, queries_, totalRows);
+  const bool packedQHeads = anySparse && w.qHeads.values && totalRows <= 8 && w.qHeads.inputs % 8 == 0;
+  if (packedQHeads) {
+    projectSplit2(graph, w.qHeads, input, queries_, indexHeads_, w.q.outputs, w.heads.outputs, totalRows);
+  } else {
+    project(graph, w.q, input, queries_, totalRows);
+  }
   if (anySparse) {
     norm(input, w.normQ, w.biasQ, expanded_, WIDE_WIDTH);
     project(graph, w.indexQ, expanded_, indexQ_, totalRows);
     graph.add("sparse_round", {indexQ_, expanded_, lanes.front().pages}, SparseRows{0, 0, kIndex, 1, slotBias},
               {totalRows * kIndex / 128, 1, 1}, {128, 1, 1});
-    project(graph, w.heads, input, indexHeads_, totalRows);
-    for (const auto &lane : lanes) {
-      const uint32_t end = lane.position + lane.rows;
-      if (end <= SPARSE_KEYS) continue;
-      const uint32_t dense = lane.position < SPARSE_KEYS ? SPARSE_KEYS - lane.position : 0;
-      for (uint32_t first = dense; first < lane.rows; first += kScoreRows) {
-        const uint32_t count = std::min(kScoreRows, lane.rows - first);
-        const uint32_t stride = lane.position + first + count;
-        const uint32_t rowBase = lane.rowOffset + first;
-        auto part = [&](const MetalBuffer &b, uint32_t bytes) {
-          return backend_.view(b, uint64_t{rowBase} * bytes, uint64_t{count} * bytes);
-        };
-        if (count >= 16) {
-          graph.add("sparse_token_scores_prefill",
-                    {part(expanded_, kIndex * 2), cache.index, cache.indexScales,
-                     part(indexHeads_, SPARSE_INDEX_HEADS * 2), scores_, lane.pages},
-                    SparseRows{lane.position + first, count, stride, 1, slotBias},
-                    {(stride + 63) / 64, (count + 15) / 16, 1}, {128, 1, 1});
-        } else if (count == 1) {
-          graph.add("sparse_token_scores_row1",
-                    {part(expanded_, kIndex * 2), cache.index, cache.indexScales,
-                     part(indexHeads_, SPARSE_INDEX_HEADS * 2), scores_, lane.pages},
-                    SparseRows{lane.position + first, 1, stride, 1, slotBias}, {(stride + 31) / 32, 1, 1}, {128, 1, 1});
-        } else {
-          graph.add("sparse_token_scores_decode",
-                    {part(expanded_, kIndex * 2), cache.index, cache.indexScales,
-                     part(indexHeads_, SPARSE_INDEX_HEADS * 2), scores_, lane.pages},
-                    SparseRows{lane.position + first, count, stride, 1, slotBias},
-                    {(stride + 63) / 64, (count + 3) / 4, 1}, {128, 1, 1});
+    if (!packedQHeads) project(graph, w.heads, input, indexHeads_, totalRows);
+    if (batchedLanes) {
+      SparseBatchRows sparseMeta{0u, 0u, 1u, slotBias, {}};
+      SparseBatchSelectParams selParams{0u, SPARSE_KEYS, 1u, 0u, {}, {}};
+      uint32_t maxEnd = 0;
+      for (uint32_t r = 0; r < totalRows; ++r) {
+        const auto &rm = batchMeta.row[r];
+        const uint32_t end = rm.position + 1u;
+        if (end <= SPARSE_KEYS) continue;
+        const uint32_t s = sparseMeta.total_rows++;
+        sparseMeta.row[s] = rm;
+        selParams.lengths[s] = end;
+        selParams.dst_rows[s] = rm.src_row;
+        maxEnd = std::max(maxEnd, end);
+      }
+      if (sparseMeta.total_rows > 0) {
+        sparseMeta.score_stride = maxEnd;
+        selParams.score_stride = maxEnd;
+        graph.add("sparse_token_scores_batch", {expanded_, cache.index, cache.indexScales, indexHeads_, scores_},
+                  sparseMeta, {(maxEnd + 31u) / 32u, sparseMeta.total_rows, 1}, {128, 1, 1});
+        graph.addresses(pageTables);
+        SparseSelect::addBatch(graph, scores_, positions_, sparseMeta.total_rows, selParams, selectScratch_);
+      }
+    } else {
+      for (const auto &lane : lanes) {
+        const uint32_t end = lane.position + lane.rows;
+        if (end <= SPARSE_KEYS) continue;
+        const uint32_t dense = lane.position < SPARSE_KEYS ? SPARSE_KEYS - lane.position : 0;
+        for (uint32_t first = dense; first < lane.rows; first += kScoreRows) {
+          const uint32_t count = std::min(kScoreRows, lane.rows - first);
+          const uint32_t stride = lane.position + first + count;
+          const uint32_t rowBase = lane.rowOffset + first;
+          auto part = [&](const MetalBuffer &b, uint32_t bytes) {
+            return backend_.view(b, uint64_t{rowBase} * bytes, uint64_t{count} * bytes);
+          };
+          if (count >= 16) {
+            graph.add("sparse_token_scores_prefill",
+                      {part(expanded_, kIndex * 2), cache.index, cache.indexScales,
+                       part(indexHeads_, SPARSE_INDEX_HEADS * 2), scores_, lane.pages},
+                      SparseRows{lane.position + first, count, stride, 1, slotBias},
+                      {(stride + 63) / 64, (count + 15) / 16, 1}, {128, 1, 1});
+          } else if (count == 1) {
+            graph.add("sparse_token_scores_row1",
+                      {part(expanded_, kIndex * 2), cache.index, cache.indexScales,
+                       part(indexHeads_, SPARSE_INDEX_HEADS * 2), scores_, lane.pages},
+                      SparseRows{lane.position + first, 1, stride, 1, slotBias}, {(stride + 31) / 32, 1, 1},
+                      {128, 1, 1});
+          } else {
+            graph.add("sparse_token_scores_decode",
+                      {part(expanded_, kIndex * 2), cache.index, cache.indexScales,
+                       part(indexHeads_, SPARSE_INDEX_HEADS * 2), scores_, lane.pages},
+                      SparseRows{lane.position + first, count, stride, 1, slotBias},
+                      {(stride + 63) / 64, (count + 3) / 4, 1}, {128, 1, 1});
+          }
+          SparseSelect::add(graph, scores_, part(positions_, SPARSE_KEYS * 4), count,
+                            {lane.position + first, stride, SPARSE_KEYS, 1, 0}, selectScratch_);
         }
-        SparseSelect::add(graph, scores_, part(positions_, SPARSE_KEYS * 4), count,
-                          {lane.position + first, stride, SPARSE_KEYS, 1, 0}, selectScratch_);
       }
     }
   }
-  for (const auto &lane : lanes) {
-    const uint32_t end = lane.position + lane.rows;
-    const uint32_t maxKeys = std::min(end, SPARSE_KEYS);
+  if (batchedLanes) {
     uint32_t mqaSplits = 1;
-    if (lane.rows <= 16 && maxKeys >= 128)
-      mqaSplits = std::clamp<uint32_t>(std::min<uint32_t>(maxKeys / 64, 64u / lane.rows), 1u, SPARSE_MQA_MAX_SPLITS);
-    const SparseRows mqaParams{lane.position, lane.rows, end, mqaSplits, slotBias};
-    auto laneQ = rowView(queries_, lane.rowOffset, lane.rows, kQuery * 2);
-    auto lanePos = rowView(positions_, lane.rowOffset, lane.rows, SPARSE_KEYS * 4);
-    auto laneOut = rowView(expanded_, lane.rowOffset, lane.rows, kQuery * 2);
+    if (totalRows <= 16 && batchMaxKeys >= 128)
+      mqaSplits = std::clamp<uint32_t>(std::min<uint32_t>(batchMaxKeys / 64, 64u / totalRows), 1u, SPARSE_MQA_MAX_SPLITS);
+    batchMeta.splits = mqaSplits;
     if (mqaSplits > 1) {
       if (fp8Kv) {
-        graph.add("sparse_mqa_split_fp8",
-                  {laneQ, cache.keys, cache.keyScales, cache.values, cache.valueScales, lanePos,
-                   mqaPartials_, mqaMeta_, lane.pages},
-                  mqaParams, {mqaSplits, lane.rows, 1}, {128, 1, 1});
+        graph.add("sparse_mqa_split_fp8_batch",
+                  {queries_, cache.keys, cache.keyScales, cache.values, cache.valueScales, positions_, mqaPartials_,
+                   mqaMeta_},
+                  batchMeta, {mqaSplits, totalRows, 1}, {128, 1, 1});
       } else {
-        graph.add("sparse_mqa_split_bf16",
-                  {laneQ, cache.keys, cache.values, lanePos, mqaPartials_, mqaMeta_, lane.pages},
-                  mqaParams, {mqaSplits, lane.rows, 1}, {128, 1, 1});
+        graph.add("sparse_mqa_split_bf16_batch",
+                  {queries_, cache.keys, cache.values, positions_, mqaPartials_, mqaMeta_}, batchMeta,
+                  {mqaSplits, totalRows, 1}, {128, 1, 1});
       }
-      graph.add("sparse_mqa_reduce", {mqaPartials_, mqaMeta_, laneOut}, mqaParams,
-                {SPARSE_QUERY_HEADS, lane.rows, 1}, {SPARSE_MQA_WIDTH, 1, 1});
+      graph.addresses(pageTables);
+      graph.add("sparse_mqa_reduce", {mqaPartials_, mqaMeta_, expanded_},
+                SparseRows{0u, totalRows, 0u, mqaSplits, slotBias}, {SPARSE_QUERY_HEADS, totalRows, 1},
+                {SPARSE_MQA_WIDTH, 1, 1});
     } else if (fp8Kv) {
-      graph.add("sparse_mqa_fp8",
-                {laneQ, cache.keys, cache.keyScales, cache.values, cache.valueScales, lanePos, laneOut, lane.pages},
-                mqaParams, {1, lane.rows, 1}, {128, 1, 1});
+      graph.add("sparse_mqa_fp8_batch",
+                {queries_, cache.keys, cache.keyScales, cache.values, cache.valueScales, positions_, expanded_},
+                batchMeta, {1, totalRows, 1}, {128, 1, 1});
+      graph.addresses(pageTables);
     } else {
-      graph.add("sparse_mqa_bf16", {laneQ, cache.keys, cache.values, lanePos, laneOut, lane.pages}, mqaParams,
-                {1, lane.rows, 1}, {128, 1, 1});
+      graph.add("sparse_mqa_bf16_batch", {queries_, cache.keys, cache.values, positions_, expanded_}, batchMeta,
+                {1, totalRows, 1}, {128, 1, 1});
+      graph.addresses(pageTables);
+    }
+  } else {
+    for (const auto &lane : lanes) {
+      const uint32_t end = lane.position + lane.rows;
+      const uint32_t maxKeys = std::min(end, SPARSE_KEYS);
+      uint32_t mqaSplits = 1;
+      if (lane.rows <= 16 && maxKeys >= 128)
+        mqaSplits = std::clamp<uint32_t>(std::min<uint32_t>(maxKeys / 64, 64u / lane.rows), 1u, SPARSE_MQA_MAX_SPLITS);
+      const SparseRows mqaParams{lane.position, lane.rows, end, mqaSplits, slotBias};
+      auto laneQ = rowView(queries_, lane.rowOffset, lane.rows, kQuery * 2);
+      auto lanePos = rowView(positions_, lane.rowOffset, lane.rows, SPARSE_KEYS * 4);
+      auto laneOut = rowView(expanded_, lane.rowOffset, lane.rows, kQuery * 2);
+      if (mqaSplits > 1) {
+        if (fp8Kv) {
+          graph.add("sparse_mqa_split_fp8",
+                    {laneQ, cache.keys, cache.keyScales, cache.values, cache.valueScales, lanePos,
+                     mqaPartials_, mqaMeta_, lane.pages},
+                    mqaParams, {mqaSplits, lane.rows, 1}, {128, 1, 1});
+        } else {
+          graph.add("sparse_mqa_split_bf16",
+                    {laneQ, cache.keys, cache.values, lanePos, mqaPartials_, mqaMeta_, lane.pages},
+                    mqaParams, {mqaSplits, lane.rows, 1}, {128, 1, 1});
+        }
+        graph.add("sparse_mqa_reduce", {mqaPartials_, mqaMeta_, laneOut}, mqaParams,
+                  {SPARSE_QUERY_HEADS, lane.rows, 1}, {SPARSE_MQA_WIDTH, 1, 1});
+      } else if (fp8Kv) {
+        graph.add("sparse_mqa_fp8",
+                  {laneQ, cache.keys, cache.keyScales, cache.values, cache.valueScales, lanePos, laneOut, lane.pages},
+                  mqaParams, {1, lane.rows, 1}, {128, 1, 1});
+      } else {
+        graph.add("sparse_mqa_bf16", {laneQ, cache.keys, cache.values, lanePos, laneOut, lane.pages}, mqaParams,
+                  {1, lane.rows, 1}, {128, 1, 1});
+      }
     }
   }
   project(graph, w.out, expanded_, update, totalRows);
@@ -373,7 +685,8 @@ void HybridText::propose(CommandGraph &graph, const DraftHeadMatrix &head, const
                            invTemperature,
                            static_cast<uint32_t>(seed & 0xffffffffULL),
                            static_cast<uint32_t>(seed >> 32),
-                           writeLogits ? 1u : 0u};
+                           writeLogits ? 1u : 0u,
+                           {}};
   graph.add("text_project_q4_argmax",
             {prediction, head.codes, head.scales, values, indices, writeLogits ? draftLogits : values}, p,
             {groups, 1, 1});
@@ -394,7 +707,7 @@ void HybridText::proposeBatch(CommandGraph &graph, const DraftHeadMatrix &head, 
   requireBytes(streams, bytes * 2, "proposal batch argmax scratch");
   auto values = backend_.view(streams, 0, bytes);
   auto indices = backend_.view(streams, bytes, bytes);
-  const TextArgmaxParams p{head.inputs, head.outputs, rows, 0u, 0.0f, 0u, 0u, writeLogits ? 1u : 0u};
+  const TextArgmaxParams p{head.inputs, head.outputs, rows, 0u, 0.0f, 0u, 0u, writeLogits ? 1u : 0u, {}};
   graph.add("text_project_q4_argmax_batch",
             {prediction, head.codes, head.scales, values, indices, writeLogits ? draftLogits : values, rowParams}, p,
             {groups, 1, 1});
@@ -402,7 +715,8 @@ void HybridText::proposeBatch(CommandGraph &graph, const DraftHeadMatrix &head, 
 }
 
 void HybridText::projectArgmax(CommandGraph &graph, const TextMatrix &head, const MetalBuffer &in,
-                               const MetalBuffer &idsOut, uint32_t rows, uint32_t allowMask) const {
+                               const MetalBuffer &idsOut, uint32_t rows, uint32_t allowMask,
+                               std::span<const uint32_t> rowMasks) const {
   if (!rows || rows > 8) throw std::invalid_argument("invalid argmax row count");
   requireBytes(head.values, uint64_t{head.inputs} * head.outputs * 2, "argmax head");
   requireBytes(in, uint64_t{rows} * head.inputs * 2, "argmax input");
@@ -412,7 +726,11 @@ void HybridText::projectArgmax(CommandGraph &graph, const TextMatrix &head, cons
   requireBytes(streams, bytes * 2, "verify argmax scratch");
   auto values = backend_.view(streams, 0, bytes);
   auto indices = backend_.view(streams, bytes, bytes);
-  const TextArgmaxParams p{head.inputs, head.outputs, rows, allowMask, 0.0f, 0u, 0u, 0u};
+  TextArgmaxParams p{head.inputs, head.outputs, rows, allowMask, 0.0f, 0u, 0u, 0u, {}};
+  if (!allowMask) {
+    if (rowMasks.size() < rows) throw std::invalid_argument("missing per-row argmax masks");
+    for (uint32_t r = 0; r < rows; ++r) p.row_masks[r] = rowMasks[r];
+  }
   graph.add("text_project_argmax", {in, head.values, values, indices}, p, {groups, 1, 1});
   graph.add("prediction_argmax_pairs", {values, indices, idsOut}, TextArgmaxReduceParams{groups, rows}, {1, rows, 1});
 }
@@ -431,6 +749,26 @@ void HybridText::logitsArgmax(CommandGraph &graph, const MetalBuffer &logits, co
   graph.add("text_logits_row_argmax", {logits, rowMasks, values, indices},
             TextLogitsArgmaxParams{outputs, rows, groups}, {groups, rows, 1}, {256, 1, 1});
   graph.add("prediction_argmax_pairs", {values, indices, idsOut}, TextArgmaxReduceParams{groups, rows}, {1, rows, 1});
+}
+
+void HybridText::filterLogits(CommandGraph &graph, const MetalBuffer &logits, const MetalBuffer &filterRows,
+                              const MetalBuffer &summaries, const MetalBuffer &tgSums, const MetalBuffer &candidates,
+                              uint32_t rows, uint32_t outputs) const {
+  if (!rows || rows > capacity_) throw std::invalid_argument("invalid logits filter rows");
+  constexpr uint32_t groups = TEXT_FILTER_GROUPS;
+  requireBytes(logits, uint64_t{rows} * outputs * 4, "filter logits");
+  requireBytes(filterRows, uint64_t{rows} * sizeof(TextLogitsFilterRow), "filter row params");
+  requireBytes(summaries, uint64_t{rows} * sizeof(TextLogitsSummary), "filter summaries");
+  requireBytes(tgSums, uint64_t{rows} * groups * 4, "filter sums");
+  requireBytes(candidates, uint64_t{rows} * TEXT_MAX_CANDIDATES * sizeof(TextCandidate), "filter candidates");
+  const uint64_t groupBytes = uint64_t{rows} * groups * 4;
+  requireBytes(streams, groupBytes, "filter max scratch");
+  auto groupMax = backend_.view(streams, 0, groupBytes);
+  const TextLogitsFilterParams p{outputs, rows, groups, TEXT_MAX_CANDIDATES};
+  graph.add("text_logits_row_max", {logits, filterRows, groupMax}, p, {groups, rows, 1}, {256, 1, 1});
+  graph.add("text_logits_max_reduce", {groupMax, summaries}, p, {1, rows, 1}, {256, 1, 1});
+  graph.add("text_logits_row_filter", {logits, filterRows, summaries, tgSums, candidates}, p, {groups, rows, 1},
+            {256, 1, 1});
 }
 
 void HybridText::packVerifyIds(CommandGraph &graph, const MetalBuffer &anchorIds, const MetalBuffer &draftIds,

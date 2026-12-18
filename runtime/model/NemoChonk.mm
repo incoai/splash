@@ -125,8 +125,9 @@ MetalBuffer shared(MetalBackend &backend, uint64_t bytes, std::string_view label
 // allocates Metal buffers and reads payloads.
 class Loader final {
 public:
-  Loader(const SafetensorsCheckpoint &source, WeightImages *storage, MetalBackend *backend = nullptr)
-      : source_(source), storage_(storage), backend_(backend) {}
+  Loader(const SafetensorsCheckpoint &source, WeightImages *storage, MetalBackend *backend = nullptr,
+         bool quantizeTrunk = false)
+      : source_(source), storage_(storage), backend_(backend), quantizeTrunk_(quantizeTrunk) {}
 
   Layer loadLayer(size_t i) const {
     const std::string p = "layers." + std::to_string(i) + ".";
@@ -145,8 +146,8 @@ public:
       ffn.writer = writer(p + "ffn_connection.writer.");
       const auto f = p + (routed ? "shared_experts." : "ffn.ffn.");
       const uint32_t hidden = routed ? LATENT_HIDDEN : 12288;
-      ffn.up = matrix(f + "w1", hidden, WIDE_WIDTH);
-      ffn.down = matrix(f + "w2", WIDE_WIDTH, hidden);
+      ffn.up = trunkMatrix(f + "w1", hidden, WIDE_WIDTH);
+      ffn.down = trunkMatrix(f + "w2", WIDE_WIDTH, hidden);
       if (routed)
         ffn.shortcut = Shortcut{reader(p + "shortcut_moe_reader.", p + "shortcut_moe_pre_norm."), latent(p)};
     }
@@ -188,11 +189,11 @@ public:
     result.draftOutput = draftHead("output", NemoChonk::vocabulary, WIDE_WIDTH);
     const std::string p = "mtp_layers.0.";
     auto norm = [&](const std::string &name) { return tensor(name + ".weight", {WIDE_WIDTH}); };
-    result.predictor = {norm("mtp_norm_e"), norm("mtp_norm_h"), matrix("mtp_linear", WIDE_WIDTH, 2 * WIDE_WIDTH),
+    result.predictor = {norm("mtp_norm_e"), norm("mtp_norm_h"), trunkMatrix("mtp_linear", WIDE_WIDTH, 2 * WIDE_WIDTH),
                         norm(p + "attention_norm"), norm(p + "shortcut_moe_pre_norm"), norm(p + "ffn_norm"),
                         norm("mtp_norm"), sparse(p + "attention."),
-                        matrix(p + "shared_experts.w1", LATENT_HIDDEN, WIDE_WIDTH),
-                        matrix(p + "shared_experts.w2", WIDE_WIDTH, LATENT_HIDDEN), latent(p)};
+                        trunkMatrix(p + "shared_experts.w1", LATENT_HIDDEN, WIDE_WIDTH),
+                        trunkMatrix(p + "shared_experts.w2", WIDE_WIDTH, LATENT_HIDDEN), latent(p)};
     source_.checkUnchanged();
     return result;
   }
@@ -201,6 +202,7 @@ private:
   const SafetensorsCheckpoint &source_;
   WeightImages *storage_;
   MetalBackend *backend_;
+  bool quantizeTrunk_;
 
   const SourceTensor &require(const std::string &name, const std::vector<uint64_t> &shape, const char *type) const {
     const auto &t = source_.require(name);
@@ -219,6 +221,77 @@ private:
 
   TextMatrix matrix(const std::string &name, uint32_t out, uint32_t in) const {
     return {tensor(name + ".weight", {out, in}), out, in};
+  }
+
+  TextMatrix quantizeQ8Parts(const std::string &label, std::span<const SourceTensor *const> parts, uint32_t totalRows,
+                             uint32_t in) const {
+    if (!storage_) return {{}, totalRows, in};
+    const uint64_t codeBytes = uint64_t{totalRows} * in;
+    const uint64_t scaleBytes = uint64_t{totalRows} * (in / 32u) * 2u;
+    std::vector<const SourceTensor *> list(parts.begin(), parts.end());
+    auto combined = storage_->loadBuffer(
+        label, codeBytes + scaleBytes,
+        [list = std::move(list), totalRows, in, codeBytes, &source = source_](std::span<uint8_t> data,
+                                                                               const MetalBuffer &) {
+          std::vector<uint16_t> raw(uint64_t{totalRows} * in, 0u);
+          uint64_t offBytes = 0;
+          for (const auto *part : list) {
+            part->read(0, {reinterpret_cast<uint8_t *>(raw.data()) + offBytes, part->bytes});
+            offBytes += part->bytes;
+          }
+          source.checkUnchanged();
+          auto *codes = reinterpret_cast<int8_t *>(data.data());
+          auto *scales = reinterpret_cast<uint16_t *>(data.data() + codeBytes);
+          const uint32_t blocks = in / 32u;
+          const uint32_t workers = std::min<uint32_t>(8u, std::max<uint32_t>(1u, std::thread::hardware_concurrency()));
+          auto quantizeRows = [&](uint32_t rBegin, uint32_t rEnd) {
+            for (uint32_t r = rBegin; r < rEnd; ++r) {
+              const uint16_t *src = raw.data() + uint64_t{r} * in;
+              int8_t *dstCode = codes + uint64_t{r} * in;
+              uint16_t *dstScale = scales + uint64_t{r} * blocks;
+              for (uint32_t b = 0; b < blocks; ++b) {
+                float vals[32];
+                float maxAbs = 0.0f;
+                for (uint32_t k = 0; k < 32; ++k) {
+                  const uint32_t u = uint32_t{src[b * 32 + k]} << 16;
+                  float f;
+                  std::memcpy(&f, &u, sizeof(f));
+                  vals[k] = f;
+                  const float a = std::fabs(f);
+                  if (a > maxAbs) maxAbs = a;
+                }
+                const float rawScale = maxAbs / 127.0f;
+                uint32_t su;
+                std::memcpy(&su, &rawScale, sizeof(su));
+                su += 0x7fffu + ((su >> 16) & 1u);
+                const uint16_t bfScale = static_cast<uint16_t>(su >> 16);
+                dstScale[b] = bfScale;
+                const uint32_t rsu = uint32_t{bfScale} << 16;
+                float roundedScale;
+                std::memcpy(&roundedScale, &rsu, sizeof(roundedScale));
+                const float inv = roundedScale > 0.0f ? 1.0f / roundedScale : 0.0f;
+                int8_t *outBlk = dstCode + b * 32;
+                for (uint32_t k = 0; k < 32; ++k)
+                  outBlk[k] = static_cast<int8_t>(std::clamp<int>(static_cast<int>(std::lround(vals[k] * inv)), -127, 127));
+              }
+            }
+          };
+          std::vector<std::thread> threads;
+          const uint32_t chunk = (totalRows + workers - 1u) / workers;
+          for (uint32_t w = 0; w < workers; ++w) {
+            const uint32_t b = w * chunk, e = std::min(totalRows, b + chunk);
+            if (b < e) threads.emplace_back(quantizeRows, b, e);
+          }
+          for (auto &th : threads) th.join();
+        });
+    return {backend_->view(combined, 0, codeBytes), totalRows, in, backend_->view(combined, codeBytes, scaleBytes)};
+  }
+
+  TextMatrix trunkMatrix(const std::string &name, uint32_t out, uint32_t in) const {
+    if (!quantizeTrunk_) return matrix(name, out, in);
+    const auto *t = &require(name + ".weight", {out, in}, "BF16");
+    const std::array<const SourceTensor *, 1> parts{t};
+    return quantizeQ8Parts(name + ".q8", parts, out, in);
   }
 
   ops::DraftHeadMatrix draftHead(const std::string &name, uint32_t out, uint32_t in) const {
@@ -298,7 +371,9 @@ private:
     parts[3] = &require(p + "wo_gate.weight", {GDP_OUTPUT, WIDE_WIDTH}, "BF16");
     parts[4] = &require(p + "w_beta.weight", {GDP_HEADS * GDP_STEPS, WIDE_WIDTH}, "BF16");
     parts[5] = &require(p + "w_decay.weight", {GDP_HEADS, WIDE_WIDTH}, "BF16");
-    if (storage_) {
+    if (quantizeTrunk_) {
+      result.input = quantizeQ8Parts(p + "in_proj.q8", parts, GDP_PACKED_WIDTH, WIDE_WIDTH);
+    } else if (storage_) {
       const uint64_t packedBytes = uint64_t{GDP_PACKED_WIDTH} * WIDE_WIDTH * 2;
       result.input = {
           storage_->loadBuffer(p + "in_proj.weight", packedBytes,
@@ -318,19 +393,78 @@ private:
     result.weights.logA = tensor(p + "decay.A_log", {GDP_HEADS});
     result.weights.bias = tensor(p + "decay.dt_bias", {GDP_HEADS});
     result.weights.norm = tensor(p + "o_norm.weight", {GDP_OUTPUT});
-    result.output = matrix(p + "wo", WIDE_WIDTH, GDP_OUTPUT);
+    result.output = trunkMatrix(p + "wo", WIDE_WIDTH, GDP_OUTPUT);
     return result;
+  }
+
+  MetalBuffer concatBf16(const std::string &label, std::span<const SourceTensor *const> parts) const {
+    if (!storage_) return {};
+    uint64_t total = 0;
+    for (const auto *part : parts) total += part->bytes;
+    std::vector<const SourceTensor *> list(parts.begin(), parts.end());
+    return storage_->loadBuffer(label, total, [list = std::move(list), &source = source_](std::span<uint8_t> data,
+                                                                                           const MetalBuffer &) {
+      uint64_t off = 0;
+      for (const auto *part : list) {
+        part->read(0, data.subspan(off, part->bytes));
+        off += part->bytes;
+      }
+      source.checkUnchanged();
+    });
   }
 
   ops::SparseWeights sparse(const std::string &p) const {
     const auto ix = p + "indexer.";
     constexpr uint32_t query = SPARSE_QUERY_HEADS * SPARSE_MQA_WIDTH;
-    return {matrix(p + "wq", query, WIDE_WIDTH), matrix(p + "wk", SPARSE_MQA_WIDTH, WIDE_WIDTH),
-            matrix(p + "wv", SPARSE_MQA_WIDTH, WIDE_WIDTH), matrix(p + "wo", WIDE_WIDTH, query),
+    const auto *tq = &require(p + "wq.weight", {query, WIDE_WIDTH}, "BF16");
+    const auto *tk = &require(p + "wk.weight", {SPARSE_MQA_WIDTH, WIDE_WIDTH}, "BF16");
+    const auto *tv = &require(p + "wv.weight", {SPARSE_MQA_WIDTH, WIDE_WIDTH}, "BF16");
+    const auto *tik = &require(ix + "wk.weight", {SPARSE_INDEX_WIDTH, WIDE_WIDTH}, "BF16");
+    const auto *th = &require(ix + "weights_proj.weight", {SPARSE_INDEX_HEADS, WIDE_WIDTH}, "BF16");
+    const std::array<const SourceTensor *, 3> kvikParts{tk, tv, tik};
+    auto viewOrEmpty = [&](const MetalBuffer &buf, uint64_t off, uint64_t len) {
+      return buf ? backend_->view(buf, off, len) : MetalBuffer{};
+    };
+    if (quantizeTrunk_) {
+      constexpr uint32_t kvikOut = SPARSE_MQA_WIDTH * 2u + SPARSE_INDEX_WIDTH;
+      auto kvik = quantizeQ8Parts(p + "kv_ik.q8", kvikParts, kvikOut, WIDE_WIDTH);
+      auto sliceQ8 = [&](uint32_t rowOff, uint32_t rows) -> TextMatrix {
+        return {viewOrEmpty(kvik.values, uint64_t{rowOff} * WIDE_WIDTH, uint64_t{rows} * WIDE_WIDTH), rows, WIDE_WIDTH,
+                viewOrEmpty(kvik.scales, uint64_t{rowOff} * (WIDE_WIDTH / 32u) * 2u,
+                            uint64_t{rows} * (WIDE_WIDTH / 32u) * 2u)};
+      };
+      return {trunkMatrix(p + "wq", query, WIDE_WIDTH),
+              sliceQ8(0u, SPARSE_MQA_WIDTH),
+              sliceQ8(SPARSE_MQA_WIDTH, SPARSE_MQA_WIDTH),
+              trunkMatrix(p + "wo", WIDE_WIDTH, query),
+              trunkMatrix(ix + "wq_b", SPARSE_INDEX_HEADS * SPARSE_INDEX_WIDTH, WIDE_WIDTH),
+              sliceQ8(SPARSE_MQA_WIDTH * 2u, SPARSE_INDEX_WIDTH),
+              matrix(ix + "weights_proj", SPARSE_INDEX_HEADS, WIDE_WIDTH),
+              tensor(ix + "q_input_norm.weight", {WIDE_WIDTH}),
+              tensor(ix + "q_input_norm.bias", {WIDE_WIDTH}),
+              tensor(ix + "k_norm.weight", {SPARSE_INDEX_WIDTH}),
+              tensor(ix + "k_norm.bias", {SPARSE_INDEX_WIDTH}),
+              kvik,
+              {}};
+    }
+    const std::array<const SourceTensor *, 2> qhParts{tq, th};
+    auto kvikBuf = concatBf16(p + "kv_ik.weight", kvikParts);
+    auto qhBuf = concatBf16(p + "q_heads.weight", qhParts);
+    const uint64_t kBytes = tk->bytes, vBytes = tv->bytes, ikBytes = tik->bytes;
+    const uint64_t qBytes = tq->bytes, hBytes = th->bytes;
+    return {{viewOrEmpty(qhBuf, 0, qBytes), query, WIDE_WIDTH},
+            {viewOrEmpty(kvikBuf, 0, kBytes), SPARSE_MQA_WIDTH, WIDE_WIDTH},
+            {viewOrEmpty(kvikBuf, kBytes, vBytes), SPARSE_MQA_WIDTH, WIDE_WIDTH},
+            matrix(p + "wo", WIDE_WIDTH, query),
             matrix(ix + "wq_b", SPARSE_INDEX_HEADS * SPARSE_INDEX_WIDTH, WIDE_WIDTH),
-            matrix(ix + "wk", SPARSE_INDEX_WIDTH, WIDE_WIDTH), matrix(ix + "weights_proj", SPARSE_INDEX_HEADS, WIDE_WIDTH),
-            tensor(ix + "q_input_norm.weight", {WIDE_WIDTH}), tensor(ix + "q_input_norm.bias", {WIDE_WIDTH}),
-            tensor(ix + "k_norm.weight", {SPARSE_INDEX_WIDTH}), tensor(ix + "k_norm.bias", {SPARSE_INDEX_WIDTH})};
+            {viewOrEmpty(kvikBuf, kBytes + vBytes, ikBytes), SPARSE_INDEX_WIDTH, WIDE_WIDTH},
+            {viewOrEmpty(qhBuf, qBytes, hBytes), SPARSE_INDEX_HEADS, WIDE_WIDTH},
+            tensor(ix + "q_input_norm.weight", {WIDE_WIDTH}),
+            tensor(ix + "q_input_norm.bias", {WIDE_WIDTH}),
+            tensor(ix + "k_norm.weight", {SPARSE_INDEX_WIDTH}),
+            tensor(ix + "k_norm.bias", {SPARSE_INDEX_WIDTH}),
+            {kvikBuf, SPARSE_MQA_WIDTH * 2u + SPARSE_INDEX_WIDTH, WIDE_WIDTH},
+            {qhBuf, query + SPARSE_INDEX_HEADS, WIDE_WIDTH}};
   }
 
   ops::ExpertMatrix experts(const std::string &p, const std::string &name, uint32_t out, uint32_t in) const {
@@ -355,10 +489,32 @@ private:
   }
 
   ops::LatentWeights latent(const std::string &p) const {
-    return {matrix(p + "gate", LATENT_EXPERTS, WIDE_WIDTH), matrix(p + "routed_expert_down_proj", LATENT_WIDTH, WIDE_WIDTH),
-             matrix(p + "routed_expert_up_proj", WIDE_WIDTH, LATENT_WIDTH), tensor(p + "router_biases", {LATENT_EXPERTS}, "F32"),
-             tensor(p + "routed_expert_norm.weight", {LATENT_WIDTH}),
-             experts(p, "w1", LATENT_HIDDEN, LATENT_WIDTH), experts(p, "w2", LATENT_WIDTH, LATENT_HIDDEN)};
+    if (quantizeTrunk_) {
+      // Keep router gate in exact BF16 while quantizing routed down/up to Q8_0.
+      return {matrix(p + "gate", LATENT_EXPERTS, WIDE_WIDTH),
+              trunkMatrix(p + "routed_expert_down_proj", LATENT_WIDTH, WIDE_WIDTH),
+              trunkMatrix(p + "routed_expert_up_proj", WIDE_WIDTH, LATENT_WIDTH),
+              tensor(p + "router_biases", {LATENT_EXPERTS}, "F32"),
+              tensor(p + "routed_expert_norm.weight", {LATENT_WIDTH}),
+              experts(p, "w1", LATENT_HIDDEN, LATENT_WIDTH),
+              experts(p, "w2", LATENT_WIDTH, LATENT_HIDDEN),
+              {}};
+    }
+    const auto *tg = &require(p + "gate.weight", {LATENT_EXPERTS, WIDE_WIDTH}, "BF16");
+    const auto *td = &require(p + "routed_expert_down_proj.weight", {LATENT_WIDTH, WIDE_WIDTH}, "BF16");
+    const std::array<const SourceTensor *, 2> gdParts{tg, td};
+    auto gdBuf = concatBf16(p + "gate_down.weight", gdParts);
+    auto viewOrEmpty = [&](const MetalBuffer &buf, uint64_t off, uint64_t len) {
+      return buf ? backend_->view(buf, off, len) : MetalBuffer{};
+    };
+    return {{viewOrEmpty(gdBuf, 0, tg->bytes), LATENT_EXPERTS, WIDE_WIDTH},
+            {viewOrEmpty(gdBuf, tg->bytes, td->bytes), LATENT_WIDTH, WIDE_WIDTH},
+            matrix(p + "routed_expert_up_proj", WIDE_WIDTH, LATENT_WIDTH),
+            tensor(p + "router_biases", {LATENT_EXPERTS}, "F32"),
+            tensor(p + "routed_expert_norm.weight", {LATENT_WIDTH}),
+            experts(p, "w1", LATENT_HIDDEN, LATENT_WIDTH),
+            experts(p, "w2", LATENT_WIDTH, LATENT_HIDDEN),
+            {gdBuf, LATENT_EXPERTS + LATENT_WIDTH, WIDE_WIDTH}};
   }
 };
 
@@ -371,11 +527,12 @@ void NemoChonk::inspect(const std::filesystem::path &directory, bool vision) {
   if (vision) Loader(source, nullptr).vision();
 }
 
-uint64_t NemoChonk::requiredBytes(uint32_t context, uint32_t lanes) {
+uint64_t NemoChonk::requiredBytes(uint32_t context, uint32_t lanes, bool quantizeTrunk) {
   if (!lanes || lanes > ExecutionLimits::maximumBatchWidth)
     throw std::invalid_argument("invalid NemoChonk lane count");
+  const uint64_t base = quantizeTrunk ? (59ULL << 30) : (62ULL << 30);
   const uint64_t extraLanes = uint64_t{lanes - 1} * (128ULL << 20);
-  return (62ULL << 30) + extraLanes + uint64_t{poolPageCount(context, lanes)} * pageBytes();
+  return base + extraLanes + uint64_t{poolPageCount(context, lanes)} * pageBytes();
 }
 
 struct NemoChonk::Impl final {
@@ -398,7 +555,7 @@ struct NemoChonk::Impl final {
     uint32_t batchRowOffset = 0, batchRows = 0;
     uint32_t verifyOffset = 0, verifyCount = 0;
     uint32_t predSlot = 0;
-    bool usedGpuArgmax = false, hasLogits = false;
+    bool usedGpuArgmax = false, hasLogits = false, hasFiltered = false, hasDraftFiltered = false;
     std::vector<ops::DeltaProductState> states;
     std::vector<ImageRow> images;
     MetalBuffer pages;
@@ -412,9 +569,11 @@ struct NemoChonk::Impl final {
   MetalBuffer draftRowParams, packVerifyMeta, packCacheMeta, gatherIndices;
   MetalBuffer mtpCacheTokens, mtpCacheHidden;
   MetalBuffer batchGreedyIds, verifyRowMasks, batchLogits, batchDraftLogits;
+  MetalBuffer filterRowParams, filterSummaries, filterTgSums, filterCandidates;
+  MetalBuffer draftFilterRowParams, draftFilterSummaries, draftFilterTgSums, draftFilterCandidates;
 
   Impl(MetalBackend &device, const std::filesystem::path &directory, uint32_t window, uint32_t rows,
-       uint32_t imagePatches, uint32_t laneCount)
+       uint32_t imagePatches, uint32_t laneCount, bool quantizeTrunk)
       : backend(device), source(directory), storage(device, {}), context(window), capacity(rows), numLanes(laneCount),
         poolPages(poolPageCount(window, laneCount)), text(backend, rows, window) {
     if (!numLanes || numLanes > ExecutionLimits::maximumBatchWidth)
@@ -425,7 +584,7 @@ struct NemoChonk::Impl final {
       Loader(source, nullptr).vision();
       encoder = std::make_unique<ops::Pixtral>(backend, Loader(source, &storage).vision(), imagePatches);
     }
-    weights = Loader(source, &storage, &backend).load();
+    weights = Loader(source, &storage, &backend, quantizeTrunk).load();
     const uint32_t paddedRows = ops::DenseLinear::paddedRows(rows);
     prevReadouts = shared(backend, uint64_t{numLanes} * rowBytes, "previous target readouts");
     batchReadout = shared(backend, uint64_t{paddedRows} * rowBytes, "batch target readouts");
@@ -444,6 +603,19 @@ struct NemoChonk::Impl final {
     verifyRowMasks = shared(backend, uint64_t{numLanes} * verifyRows * 4, "verify row masks");
     batchLogits = shared(backend, uint64_t{numLanes} * verifyRows * vocabulary * 4, "batch output logits");
     batchDraftLogits = shared(backend, uint64_t{predictionDepth} * numLanes * vocabulary * 4, "batch draft logits");
+    const uint32_t maxVerifyTotal = numLanes * verifyRows;
+    const uint32_t maxDraftTotal = predictionDepth * numLanes;
+    filterRowParams = shared(backend, uint64_t{maxVerifyTotal} * sizeof(TextLogitsFilterRow), "verify filter rows");
+    filterSummaries = shared(backend, uint64_t{maxVerifyTotal} * sizeof(TextLogitsSummary), "verify filter summaries");
+    filterTgSums = shared(backend, uint64_t{maxVerifyTotal} * TEXT_FILTER_GROUPS * 4, "verify filter sums");
+    filterCandidates =
+        shared(backend, uint64_t{maxVerifyTotal} * TEXT_MAX_CANDIDATES * sizeof(TextCandidate), "verify filter cands");
+    draftFilterRowParams = shared(backend, uint64_t{maxDraftTotal} * sizeof(TextLogitsFilterRow), "draft filter rows");
+    draftFilterSummaries =
+        shared(backend, uint64_t{maxDraftTotal} * sizeof(TextLogitsSummary), "draft filter summaries");
+    draftFilterTgSums = shared(backend, uint64_t{maxDraftTotal} * TEXT_FILTER_GROUPS * 4, "draft filter sums");
+    draftFilterCandidates = shared(backend, uint64_t{maxDraftTotal} * TEXT_MAX_CANDIDATES * sizeof(TextCandidate),
+                                   "draft filter cands");
 
     const uint32_t perLanePages = pageCount(context);
     lanes.resize(numLanes);
@@ -503,7 +675,7 @@ struct NemoChonk::Impl final {
     }
     lane.used = lane.pending = 0;
     lane.batchRowOffset = lane.batchRows = lane.verifyOffset = lane.verifyCount = lane.predSlot = 0;
-    lane.usedGpuArgmax = lane.hasLogits = false;
+    lane.usedGpuArgmax = lane.hasLogits = lane.hasFiltered = lane.hasDraftFiltered = false;
   }
 
   ops::DeltaProductBuffers sliceDelta(uint32_t rowOffset, uint32_t rows) const {
@@ -549,22 +721,28 @@ struct NemoChonk::Impl final {
       L.verifyOffset = 0;
       L.usedGpuArgmax = false;
       L.hasLogits = false;
+      L.hasFiltered = false;
+      L.hasDraftFiltered = false;
       L.predSlot = 0;
       totalRows += rows;
     }
     if (!totalRows || totalRows > capacity) throw std::invalid_argument("NemoChonk batch exceeds workspace capacity");
 
-    CommandGraph graph;
+    CommandGraph graph(1024);
 
     // 1. Batched MTP draft phase across all lanes requesting proposals.
     std::vector<size_t> predOrder;
     predOrder.reserve(batch.size());
     for (size_t b = 0; b < batch.size(); ++b)
       if (batch[b].proposals > 0) predOrder.push_back(b);
+    uint32_t draftFilterMaxProp = 0;
+    std::array<uint32_t, predictionDepth> draftStepActiveP{};
+    std::array<bool, predictionDepth> draftStepSampled{};
     if (!predOrder.empty()) {
       std::ranges::stable_sort(predOrder, [&](size_t a, size_t c) { return batch[a].proposals > batch[c].proposals; });
       const uint32_t P = static_cast<uint32_t>(predOrder.size());
       const uint32_t maxProp = batch[predOrder.front()].proposals;
+      draftFilterMaxProp = maxProp;
       auto *draftIdPtr = static_cast<uint32_t *>(draftIds.contents());
       auto *anchorPtr = static_cast<uint32_t *>(anchorIds.contents());
       auto *verifyMetaPtr = static_cast<uint32_t *>(packVerifyMeta.contents());
@@ -605,6 +783,8 @@ struct NemoChonk::Impl final {
                                                               {0u, 0u, 0u}};
         }
         const uint32_t activeP = static_cast<uint32_t>(predLanes.size());
+        draftStepActiveP[j] = activeP;
+        draftStepSampled[j] = anySampled;
         auto inIds = backend.view(draftIds, uint64_t{j} * P * 4, uint64_t{activeP} * 4);
         auto outIds = backend.view(draftIds, uint64_t{j + 1} * P * 4, uint64_t{activeP} * 4);
         text.predict(graph, weights.predictor, history.back(), inIds, weights.embedding,
@@ -643,18 +823,58 @@ struct NemoChonk::Impl final {
     }
 
     size_t stateIndex = 0, historyIndex = 0;
+    const ops::WideWriter *pendingWriter = nullptr;
+    auto emitRead = [&](const ops::WideReader &r, const MetalBuffer &out) {
+      if (pendingWriter) {
+        text.writeRead(graph, *pendingWriter, r, out, totalRows);
+        pendingWriter = nullptr;
+      } else {
+        text.read(graph, r, out, totalRows);
+      }
+    };
+    auto emitReadPair = [&](const ops::WideReader &ra, const MetalBuffer &outA, const ops::WideReader &rb,
+                            const MetalBuffer &outB) {
+      if (pendingWriter) {
+        text.writeReadPair(graph, *pendingWriter, ra, outA, rb, outB, totalRows);
+        pendingWriter = nullptr;
+      } else {
+        text.readPair(graph, ra, outA, rb, outB, totalRows);
+      }
+    };
     for (const auto &layer : weights.layers) {
-      if (layer.ffn && layer.ffn->shortcut)
-        text.read(graph, layer.ffn->shortcut->reader, text.shortcut, totalRows);
+      bool inputReady = false;
+      if (layer.ffn && layer.ffn->shortcut) {
+        if (layer.mixer) {
+          emitReadPair(layer.ffn->shortcut->reader, text.shortcut, layer.mixer->reader, text.input);
+          inputReady = true;
+        } else {
+          emitReadPair(layer.ffn->shortcut->reader, text.shortcut, layer.ffn->reader, text.input);
+          inputReady = true;
+        }
+      }
       if (layer.mixer) {
         const auto &m = *layer.mixer;
-        text.read(graph, m.reader, text.input, totalRows);
+        if (!inputReady) emitRead(m.reader, text.input);
+        inputReady = false;
         if (const auto *d = std::get_if<Delta>(&m.attention)) {
           text.project(graph, d->input, text.input, text.delta.packed, totalRows);
-          for (const auto &item : batch) {
-            auto &L = lanes[item.lane];
-            const auto laneDelta = sliceDelta(L.batchRowOffset, L.batchRows);
-            ops::DeltaProduct::add(graph, d->weights, L.states.at(stateIndex), laneDelta, L.batchRows, L.pending != 0);
+          const bool canBatchDelta =
+              batch.size() > 1 &&
+              std::ranges::all_of(batch, [&](const LaneSubmit &it) { return lanes[it.lane].batchRows <= 8; });
+          if (canBatchDelta) {
+            std::array<ops::DeltaBatchLane, 8> deltaLanes{};
+            for (size_t i = 0; i < batch.size(); ++i) {
+              auto &L = lanes[batch[i].lane];
+              deltaLanes[i] = {&L.states.at(stateIndex), L.batchRowOffset, L.batchRows, L.pending != 0};
+            }
+            ops::DeltaProduct::addBatch(graph, d->weights, {deltaLanes.data(), batch.size()},
+                                        sliceDelta(0, totalRows), totalRows);
+          } else {
+            for (const auto &item : batch) {
+              auto &L = lanes[item.lane];
+              const auto laneDelta = sliceDelta(L.batchRowOffset, L.batchRows);
+              ops::DeltaProduct::add(graph, d->weights, L.states.at(stateIndex), laneDelta, L.batchRows, L.pending != 0);
+            }
           }
           ++stateIndex;
           text.project(graph, d->output, text.delta.output, text.update, totalRows);
@@ -662,23 +882,24 @@ struct NemoChonk::Impl final {
           text.attention(graph, std::get<ops::SparseWeights>(m.attention), history.at(historyIndex++), targetLanes,
                          ops::SparsePass::Target);
         }
-        text.write(graph, m.writer, totalRows);
+        pendingWriter = &m.writer;
       }
       if (layer.ffn) {
         const auto &ffn = *layer.ffn;
-        text.read(graph, ffn.reader, text.input, totalRows);
+        if (!inputReady) emitRead(ffn.reader, text.input);
         text.dense(graph, ffn.up, ffn.down, totalRows);
         if (ffn.shortcut) text.routed(graph, ffn.shortcut->weights, totalRows);
-        text.write(graph, ffn.writer, totalRows);
+        pendingWriter = &ffn.writer;
       }
     }
 
-    // 3. Target readout + batched LM head projection / argmax.
+    // 3. Target readout + batched LM head projection / argmax / GPU filter.
     bool anyReadout = false;
     uint32_t totalVerifyRows = 0;
     uint32_t lastLanesCount = 0;
     bool allLastGpuArgmax = true;
     bool anyGpuArgmax = false;
+    bool anyGpuFilter = false;
     bool sameAllowMask = true;
     uint32_t commonAllowMask = 0;
     bool contiguousFromZero = true;
@@ -700,9 +921,14 @@ struct NemoChonk::Impl final {
         else if (commonAllowMask != item.options.allowMask) sameAllowMask = false;
       } else {
         allLastGpuArgmax = false;
+        if (item.options.gpuFilterLogits && item.options.invTemperature > 0.0f) anyGpuFilter = true;
       }
     }
-    if (anyReadout) text.read(graph, weights.readout, batchReadout, totalRows);
+    if (anyReadout) {
+      emitRead(weights.readout, batchReadout);
+    } else if (pendingWriter) {
+      text.write(graph, *pendingWriter, totalRows);
+    }
     if (totalVerifyRows > 0) {
       MetalBuffer headIn;
       if (contiguousFromZero) {
@@ -727,24 +953,72 @@ struct NemoChonk::Impl final {
         headIn = draftHidden;
       }
 
-      if (allLastGpuArgmax && totalVerifyRows <= 8 && sameAllowMask) {
-        text.projectArgmax(graph, weights.output, headIn, batchGreedyIds, totalVerifyRows, commonAllowMask);
+      if (allLastGpuArgmax && totalVerifyRows <= 8) {
+        if (sameAllowMask) {
+          text.projectArgmax(graph, weights.output, headIn, batchGreedyIds, totalVerifyRows, commonAllowMask);
+        } else {
+          std::array<uint32_t, 8> masks{};
+          for (const auto &item : batch) {
+            if (!item.last) continue;
+            const auto &L = lanes[item.lane];
+            for (uint32_t r = 0; r < L.verifyCount; ++r) masks[L.verifyOffset + r] = item.options.allowMask;
+          }
+          text.projectArgmax(graph, weights.output, headIn, batchGreedyIds, totalVerifyRows, 0u, masks);
+        }
         for (const auto &item : batch)
           if (item.last) lanes[item.lane].usedGpuArgmax = true;
       } else {
         text.project(graph, weights.output, headIn, batchLogits, totalVerifyRows, true);
         auto *maskPtr = static_cast<uint32_t *>(verifyRowMasks.contents());
+        auto *fPtr = static_cast<TextLogitsFilterRow *>(filterRowParams.contents());
         for (const auto &item : batch) {
           if (!item.last) continue;
           auto &L = lanes[item.lane];
           L.hasLogits = true;
           const bool laneGpuArgmax = item.options.allowMask != 0 && item.options.invTemperature == 0.0f;
+          const bool laneGpuFilter = !laneGpuArgmax && item.options.gpuFilterLogits && item.options.invTemperature > 0.0f;
           if (laneGpuArgmax) L.usedGpuArgmax = true;
+          if (laneGpuFilter) L.hasFiltered = true;
           const uint32_t mask = item.options.allowMask ? item.options.allowMask : TEXT_ALLOW_ALL;
-          for (uint32_t r = 0; r < L.verifyCount; ++r) maskPtr[L.verifyOffset + r] = mask;
+          for (uint32_t r = 0; r < L.verifyCount; ++r) {
+            maskPtr[L.verifyOffset + r] = mask;
+            fPtr[L.verifyOffset + r] =
+                laneGpuFilter ? TextLogitsFilterRow{mask, item.options.invTemperature, item.options.filterCutoffOffset, 1u}
+                              : TextLogitsFilterRow{TEXT_ALLOW_ALL, 0.0f, 0.0f, 0u};
+          }
         }
         if (anyGpuArgmax)
           text.logitsArgmax(graph, batchLogits, verifyRowMasks, batchGreedyIds, totalVerifyRows, vocabulary);
+        if (anyGpuFilter)
+          text.filterLogits(graph, batchLogits, filterRowParams, filterSummaries, filterTgSums, filterCandidates,
+                            totalVerifyRows, vocabulary);
+      }
+    }
+    if (draftFilterMaxProp > 0) {
+      auto *dfPtr = static_cast<TextLogitsFilterRow *>(draftFilterRowParams.contents());
+      const auto *rpBase = static_cast<const TextDraftRowParams *>(draftRowParams.contents());
+      for (uint32_t j = 0; j < draftFilterMaxProp; ++j) {
+        if (!draftStepSampled[j]) continue;
+        const uint32_t activeP = draftStepActiveP[j];
+        for (uint32_t p = 0; p < activeP; ++p) {
+          const auto &rp = rpBase[j * numLanes + p];
+          const bool sampled = rp.write_logits != 0u && rp.inv_temperature > 0.0f;
+          dfPtr[j * numLanes + p] =
+              sampled ? TextLogitsFilterRow{rp.allow_mask, rp.inv_temperature, -18.5f / rp.inv_temperature, 0u}
+                      : TextLogitsFilterRow{TEXT_ALLOW_ALL, 0.0f, 0.0f, 0u};
+          if (sampled) lanes[batch[predOrder[p]].lane].hasDraftFiltered = true;
+        }
+        const uint64_t rowOff = uint64_t{j} * numLanes;
+        auto dLogits = backend.view(batchDraftLogits, rowOff * vocabulary * 4, uint64_t{activeP} * vocabulary * 4);
+        auto dRows = backend.view(draftFilterRowParams, rowOff * sizeof(TextLogitsFilterRow),
+                                  uint64_t{activeP} * sizeof(TextLogitsFilterRow));
+        auto dSums = backend.view(draftFilterSummaries, rowOff * sizeof(TextLogitsSummary),
+                                  uint64_t{activeP} * sizeof(TextLogitsSummary));
+        auto dTg = backend.view(draftFilterTgSums, rowOff * TEXT_FILTER_GROUPS * 4,
+                                uint64_t{activeP} * TEXT_FILTER_GROUPS * 4);
+        auto dCands = backend.view(draftFilterCandidates, rowOff * TEXT_MAX_CANDIDATES * sizeof(TextCandidate),
+                                   uint64_t{activeP} * TEXT_MAX_CANDIDATES * sizeof(TextCandidate));
+        text.filterLogits(graph, dLogits, dRows, dSums, dTg, dCands, activeP, vocabulary);
       }
     }
 
@@ -782,8 +1056,8 @@ struct NemoChonk::Impl final {
 };
 
 NemoChonk::NemoChonk(MetalBackend &backend, const std::filesystem::path &directory, uint32_t context, uint32_t chunk,
-                     uint32_t imagePatches, uint32_t lanes)
-    : impl_(std::make_unique<Impl>(backend, directory, context, chunk, imagePatches, lanes)) {}
+                     uint32_t imagePatches, uint32_t lanes, bool quantizeTrunk)
+    : impl_(std::make_unique<Impl>(backend, directory, context, chunk, imagePatches, lanes, quantizeTrunk)) {}
 
 NemoChonk::~NemoChonk() = default;
 WeightMemory &NemoChonk::weightMemory() noexcept { return impl_->storage; }
@@ -886,7 +1160,7 @@ uint32_t NemoChonk::verifiedArgmax(uint32_t index, uint32_t laneIndex) const {
 
 std::span<const float> NemoChonk::verifiedLogits(uint32_t index, uint32_t laneIndex) const {
   const auto &L = impl_->laneAt(laneIndex);
-  if (index >= L.pending || !L.hasLogits) throw std::out_of_range("verification index");
+  if (index > L.pending || !L.hasLogits) throw std::out_of_range("verification index");
   return {static_cast<const float *>(impl_->batchLogits.contents()) + uint64_t{L.verifyOffset + index} * vocabulary,
           vocabulary};
 }
@@ -899,7 +1173,33 @@ std::span<const float> NemoChonk::draftLogits(uint32_t index, uint32_t laneIndex
           vocabulary};
 }
 
-void NemoChonk::commit(uint32_t acceptedProposals, uint32_t laneIndex) {
+std::optional<NemoFilteredLogits> NemoChonk::verifiedFiltered(uint32_t index, uint32_t laneIndex) const {
+  const auto &L = impl_->laneAt(laneIndex);
+  if (index > L.pending || !L.hasFiltered) return std::nullopt;
+  const uint32_t row = L.verifyOffset + index;
+  const auto &s = static_cast<const TextLogitsSummary *>(impl_->filterSummaries.contents())[row];
+  const auto *tg = static_cast<const float *>(impl_->filterTgSums.contents()) + uint64_t{row} * TEXT_FILTER_GROUPS;
+  double sum = 0.0;
+  for (uint32_t g = 0; g < TEXT_FILTER_GROUPS; ++g) sum += tg[g];
+  const auto *cands =
+      static_cast<const TextCandidate *>(impl_->filterCandidates.contents()) + uint64_t{row} * TEXT_MAX_CANDIDATES;
+  return NemoFilteredLogits{s.max_val, s.nonfinite != 0, s.overflow != 0, sum,
+                            {cands, std::min<uint32_t>(s.count, TEXT_MAX_CANDIDATES)}};
+}
+
+std::optional<NemoFilteredLogits> NemoChonk::draftFiltered(uint32_t index, uint32_t laneIndex) const {
+  const auto &L = impl_->laneAt(laneIndex);
+  if (index >= L.pending || !L.hasDraftFiltered) return std::nullopt;
+  const uint32_t row = index * impl_->numLanes + L.predSlot;
+  const auto &s = static_cast<const TextLogitsSummary *>(impl_->draftFilterSummaries.contents())[row];
+  const auto *tg =
+      static_cast<const float *>(impl_->draftFilterTgSums.contents()) + uint64_t{row} * TEXT_FILTER_GROUPS;
+  double sum = 0.0;
+  for (uint32_t g = 0; g < TEXT_FILTER_GROUPS; ++g) sum += tg[g];
+  return NemoFilteredLogits{s.max_val, s.nonfinite != 0, s.overflow != 0, sum, {}};
+}
+
+void NemoChonk::commit(uint32_t acceptedProposals, uint32_t laneIndex, bool copyLogits) {
   auto &L = impl_->laneAt(laneIndex);
   if (!L.pending || acceptedProposals > L.pending) throw std::invalid_argument("invalid verified prefix");
   for (auto &state : L.states) ops::DeltaProduct::commit(state, acceptedProposals + 1);
@@ -908,7 +1208,7 @@ void NemoChonk::commit(uint32_t acceptedProposals, uint32_t laneIndex) {
                            uint64_t{L.batchRowOffset + acceptedProposals} * Impl::rowBytes;
   auto *dstReadout = static_cast<uint8_t *>(impl_->prevReadouts.contents()) + uint64_t{laneIndex} * Impl::rowBytes;
   std::memcpy(dstReadout, srcReadout, Impl::rowBytes);
-  if (L.hasLogits) {
+  if (copyLogits && L.hasLogits) {
     const auto *srcLogits =
         static_cast<const float *>(impl_->batchLogits.contents()) + uint64_t{L.verifyOffset + acceptedProposals} * vocabulary;
     std::memcpy(L.logits.contents(), srcLogits, uint64_t{vocabulary} * 4);
@@ -916,14 +1216,14 @@ void NemoChonk::commit(uint32_t acceptedProposals, uint32_t laneIndex) {
   L.pending = 0;
 }
 
-void NemoChonk::finishStep(uint32_t laneIndex) {
+void NemoChonk::finishStep(uint32_t laneIndex, bool copyLogits) {
   auto &L = impl_->laneAt(laneIndex);
   if (!L.batchRows) return;
   const auto *srcReadout = static_cast<const uint8_t *>(impl_->batchReadout.contents()) +
                            uint64_t{L.batchRowOffset + L.batchRows - 1} * Impl::rowBytes;
   auto *dstReadout = static_cast<uint8_t *>(impl_->prevReadouts.contents()) + uint64_t{laneIndex} * Impl::rowBytes;
   std::memcpy(dstReadout, srcReadout, Impl::rowBytes);
-  if (L.hasLogits) {
+  if (copyLogits && L.hasLogits) {
     const auto *srcLogits =
         static_cast<const float *>(impl_->batchLogits.contents()) + uint64_t{L.verifyOffset} * vocabulary;
     std::memcpy(L.logits.contents(), srcLogits, uint64_t{vocabulary} * 4);
@@ -987,7 +1287,7 @@ void NemoChonk::restoreState(uint32_t laneIndex, uint32_t boundary, std::span<co
   L.pending = 0;
   L.predict = predict;
   L.batchRowOffset = L.batchRows = L.verifyOffset = L.verifyCount = L.predSlot = 0;
-  L.usedGpuArgmax = L.hasLogits = false;
+  L.usedGpuArgmax = L.hasLogits = L.hasFiltered = L.hasDraftFiltered = false;
 }
 
 void NemoChonk::copyPage(uint32_t from, uint32_t to) {
