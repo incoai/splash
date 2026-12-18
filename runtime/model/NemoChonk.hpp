@@ -52,6 +52,7 @@ struct NemoLaneSubmit final {
   std::span<const uint32_t> pages;
   uint32_t proposals = 0;
   NemoDraftOptions options = {};
+  uint32_t externalProposals = 0;
 };
 
 // Resident causal text model supporting up to ExecutionLimits::maximumBatchWidth
@@ -62,6 +63,7 @@ public:
   static constexpr uint32_t vocabulary = 262144;
   static constexpr uint32_t maximumContext = 1048576;
   static constexpr uint32_t predictionDepth = 3;
+  static constexpr uint32_t maxExternalProposals = 7;
   static constexpr uint32_t imagePatchPixels = 14;
   static constexpr uint32_t expertLayers = 29;
   static bool isResidentRoot(const std::filesystem::path &root);

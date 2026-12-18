@@ -97,15 +97,18 @@ void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBu
                x.sizeBytes() >= uint64_t{(rows + 15u) / 16u * 16u} * m.inputs * 2) {
       graph.add("text_project_q8_m16", {x, m.values, m.scales, out}, TextProjectionParams{m.inputs, m.outputs, rows},
                 {m.outputs / 64u, (rows + 15u) / 16u, 1}, {128, 1, 1});
-    } else if (!floatOutput && rows <= 4) {
+    } else if (rows <= 4) {
       static constexpr const char *kQ8Bf16[4] = {"text_project_q8_r1", "text_project_q8_r2", "text_project_q8_r3",
                                                  "text_project_q8_r4"};
+      static constexpr const char *kQ8F32[4] = {"text_project_q8_f32_r1", "text_project_q8_f32_r2",
+                                                "text_project_q8_f32_r3", "text_project_q8_f32_r4"};
       static constexpr const char *kQ8Relu2[4] = {"text_project_q8_relu2_r1", "text_project_q8_relu2_r2",
                                                   "text_project_q8_relu2_r3", "text_project_q8_relu2_r4"};
       static constexpr const char *kQ8Add[4] = {"text_project_q8_add_r1", "text_project_q8_add_r2",
                                                 "text_project_q8_add_r3", "text_project_q8_add_r4"};
       const char *const *table =
-          epilogue == TextEpilogue::Relu2 ? kQ8Relu2 : (epilogue == TextEpilogue::Add ? kQ8Add : kQ8Bf16);
+          floatOutput ? kQ8F32
+                      : (epilogue == TextEpilogue::Relu2 ? kQ8Relu2 : (epilogue == TextEpilogue::Add ? kQ8Add : kQ8Bf16));
       graph.add(table[rows - 1], {x, m.values, m.scales, out}, TextProjectionParams{m.inputs, m.outputs, rows},
                 {(m.outputs + 7u) / 8u, 1, 1}, {128, 1, 1});
     } else if (!floatOutput && rows >= 5 && rows <= 8 && m.outputs >= 3072 && m.outputs % 32 == 0 &&
@@ -115,15 +118,18 @@ void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBu
                              : (epilogue == TextEpilogue::Add ? "text_project_q8_m8_add" : "text_project_q8_m8");
       graph.add(name, {x, m.values, m.scales, out}, TextProjectionParams{m.inputs, m.outputs, rows},
                 {m.outputs / 32u, 1, 1}, {64, 1, 1});
-    } else if (!floatOutput && rows <= 8) {
+    } else if (rows <= 8) {
       static constexpr const char *kQ8Bf16[4] = {"text_project_q8_r5", "text_project_q8_r6", "text_project_q8_r7",
                                                  "text_project_q8_r8"};
+      static constexpr const char *kQ8F32[4] = {"text_project_q8_f32_r5", "text_project_q8_f32_r6",
+                                                "text_project_q8_f32_r7", "text_project_q8_f32_r8"};
       static constexpr const char *kQ8Relu2[4] = {"text_project_q8_relu2_r5", "text_project_q8_relu2_r6",
                                                   "text_project_q8_relu2_r7", "text_project_q8_relu2_r8"};
       static constexpr const char *kQ8Add[4] = {"text_project_q8_add_r5", "text_project_q8_add_r6",
                                                 "text_project_q8_add_r7", "text_project_q8_add_r8"};
       const char *const *table =
-          epilogue == TextEpilogue::Relu2 ? kQ8Relu2 : (epilogue == TextEpilogue::Add ? kQ8Add : kQ8Bf16);
+          floatOutput ? kQ8F32
+                      : (epilogue == TextEpilogue::Relu2 ? kQ8Relu2 : (epilogue == TextEpilogue::Add ? kQ8Add : kQ8Bf16));
       graph.add(table[rows - 5], {x, m.values, m.scales, out}, TextProjectionParams{m.inputs, m.outputs, rows},
                 {(m.outputs + 3u) / 4u, 1, 1}, {128, 1, 1});
     } else {
@@ -777,7 +783,13 @@ void HybridText::projectArgmax(CommandGraph &graph, const TextMatrix &head, cons
                                const MetalBuffer &idsOut, uint32_t rows, uint32_t allowMask,
                                std::span<const uint32_t> rowMasks) const {
   if (!rows || rows > 8) throw std::invalid_argument("invalid argmax row count");
-  requireBytes(head.values, uint64_t{head.inputs} * head.outputs * 2, "argmax head");
+  if (head.isQ8()) {
+    if (head.inputs % 32 != 0) throw std::invalid_argument("Q8 argmax head requires inputs % 32 == 0");
+    requireBytes(head.values, uint64_t{head.inputs} * head.outputs, "Q8 argmax head codes");
+    requireBytes(head.scales, uint64_t{head.inputs / 32u} * head.outputs * 2, "Q8 argmax head scales");
+  } else {
+    requireBytes(head.values, uint64_t{head.inputs} * head.outputs * 2, "argmax head");
+  }
   requireBytes(in, uint64_t{rows} * head.inputs * 2, "argmax input");
   requireBytes(idsOut, uint64_t{rows} * 4, "argmax ids");
   const uint32_t groups = (head.outputs + 63) / 64;
@@ -790,7 +802,11 @@ void HybridText::projectArgmax(CommandGraph &graph, const TextMatrix &head, cons
     if (rowMasks.size() < rows) throw std::invalid_argument("missing per-row argmax masks");
     for (uint32_t r = 0; r < rows; ++r) p.row_masks[r] = rowMasks[r];
   }
-  graph.add("text_project_argmax", {in, head.values, values, indices}, p, {groups, 1, 1});
+  if (head.isQ8()) {
+    graph.add("text_project_q8_argmax", {in, head.values, head.scales, values, indices}, p, {groups, 1, 1});
+  } else {
+    graph.add("text_project_argmax", {in, head.values, values, indices}, p, {groups, 1, 1});
+  }
   graph.add("prediction_argmax_pairs", {values, indices, idsOut}, TextArgmaxReduceParams{groups, rows}, {1, rows, 1});
 }
 
