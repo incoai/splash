@@ -238,6 +238,33 @@ enum ComputerAction: Equatable, Sendable {
         }
     }
 
+    /// Why the action must not run, or nil. Shortcuts that would quit the app being
+    /// controlled or shut the Mac down end the session out from under the user, and text too
+    /// long to type at once is better split up.
+    var refusal: String? {
+        switch self {
+        case .hotkey(let keys):
+            guard let shortcut = try? ComputerKeys.shortcut(keys) else { return nil }
+            let command = shortcut.flags.contains(.maskCommand)
+            let option = shortcut.flags.contains(.maskAlternate)
+            let control = shortcut.flags.contains(.maskControl)
+            if command, !option, !control, shortcut.key == ComputerKeys.codes["q"] {
+                return "⌘Q would quit the app being controlled."
+            }
+            if command, option, shortcut.key == ComputerKeys.codes["escape"] {
+                return "⌘⌥Esc opens Force Quit."
+            }
+            if command, control, shortcut.key == ComputerKeys.codes["q"] {
+                return "⌃⌘Q would lock the Mac."
+            }
+            return nil
+        case .typeText(let text) where text.count > 4000:
+            return "\(text.count) characters is too long to type at once; split it into shorter pieces."
+        default:
+            return nil
+        }
+    }
+
     /// Whether the action addresses a screenshot pixel within the captured display.
     func validate(on geometry: ScreenGeometry) throws {
         func inside(_ x: Int, _ y: Int) throws {
@@ -307,6 +334,8 @@ struct CapturedScreen: Equatable, Sendable {
 /// What went wrong while capturing, executing, or talking to the model during computer use.
 struct ComputerUseError: LocalizedError, Sendable {
     let message: String
+    /// Whether trying again could succeed: a busy server or a dropped connection.
+    var retryable = false
     var errorDescription: String? { message }
 }
 
@@ -343,17 +372,25 @@ protocol ComputerUseModelClient: Sendable {
 
     func complete(messages: [ComputerMessage], target: ChatTarget) async throws -> ComputerModelReply {
         let request = try Self.request(messages: messages, target: target)
-        let (responseData, response) = try await session.data(for: request)
+        let responseData: Data
+        let response: URLResponse
+        do {
+            (responseData, response) = try await session.data(for: request)
+        } catch let error as URLError where error.code != .cancelled {
+            throw ComputerUseError(message: "The model server couldn’t be reached: \(error.localizedDescription)",
+                                   retryable: true)
+        }
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard status == 200 else {
+            let retryable = status == 429 || status >= 500
             struct Body: Decodable {
                 struct Problem: Decodable { let message: String }
                 let error: Problem
             }
             if let problem = try? JSONDecoder().decode(Body.self, from: responseData).error {
-                throw ComputerUseError(message: problem.message)
+                throw ComputerUseError(message: problem.message, retryable: retryable)
             }
-            throw ComputerUseError(message: "The model server returned HTTP \(status).")
+            throw ComputerUseError(message: "The model server returned HTTP \(status).", retryable: retryable)
         }
         return try ComputerUseRequest.parseReply(responseData)
     }

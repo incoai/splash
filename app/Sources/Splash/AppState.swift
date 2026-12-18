@@ -427,6 +427,13 @@ final class AppState {
         Task { await computerUse.run(task: task, target: target) }
     }
 
+    /// Continues the computer-use session that stopped at the step limit.
+    func resumeComputerUse() {
+        guard let target else { return }
+        dictation.stop()
+        Task { await computerUse.resume(target: target) }
+    }
+
     /// Stops the computer-use session and any dictation feeding its task field.
     func stopComputerUse() {
         computerUse.stop()
