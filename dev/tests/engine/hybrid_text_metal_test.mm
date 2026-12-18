@@ -1,14 +1,21 @@
 #include "TestBuffers.hpp"
 #include "TestChecks.hpp"
+#include "metal/Allocation.hpp"
 #include "metal/abi/LatentExperts.h"
 #include "model/Bfloat16.hpp"
+#include "model/LatentExpertStore.hpp"
+#include "model/WeightSource.hpp"
 #include "ops/HybridText.hpp"
 #include "ops/SparseSelect.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <random>
+#include <unistd.h>
 
 namespace {
 
@@ -1050,6 +1057,265 @@ void attentionSplitBoundaryParity(MetalBackend &backend) {
   }
 }
 
+void streamedExperts(MetalBackend &backend) {
+  constexpr uint32_t kUnique = 4;
+  constexpr uint32_t kLayers = 2;
+  constexpr uint32_t kCapRows = 256;
+  constexpr uint64_t kDataOffset = 10; // Deliberately non-16-byte-aligned like safetensors shards.
+  constexpr uint64_t kGapBytes = 100;  // Non-contiguous gap for blob 3 fallback path.
+
+  std::mt19937 rng(7391);
+  struct Blob {
+    std::vector<uint8_t> w1Codes, w1Scales, w2Codes, w2Scales;
+  };
+  std::vector<Blob> blobs(kUnique);
+  for (uint32_t u = 0; u < kUnique; ++u) {
+    blobs[u].w1Codes.resize(LATENT_W1_CODES_BYTES);
+    blobs[u].w1Scales.resize(LATENT_W1_SCALES_BYTES);
+    blobs[u].w2Codes.resize(LATENT_W2_CODES_BYTES);
+    blobs[u].w2Scales.resize(LATENT_W2_SCALES_BYTES);
+    for (auto &b : blobs[u].w1Codes) b = static_cast<uint8_t>(rng());
+    for (auto &b : blobs[u].w1Scales) b = static_cast<uint8_t>(118 + rng() % 3);
+    for (auto &b : blobs[u].w2Codes) b = static_cast<uint8_t>(rng());
+    for (auto &b : blobs[u].w2Scales) b = static_cast<uint8_t>(118 + rng() % 3);
+  }
+
+  const auto tempPath =
+      std::filesystem::temp_directory_path() / ("splash-latent-stream-test-" + std::to_string(::getpid()) + ".bin");
+  struct TempFileGuard {
+    std::filesystem::path path;
+    ~TempFileGuard() {
+      std::error_code ec;
+      std::filesystem::remove(path, ec);
+    }
+  } guard{tempPath};
+
+  struct TensorOwner {
+    std::shared_ptr<splash::model::WeightSource> file;
+    std::vector<splash::model::SourceTensor> tensors;
+  };
+  auto owner = std::make_shared<TensorOwner>();
+  owner->tensors.reserve(kUnique * 4);
+  std::array<uint64_t, kUnique * 4> offsets{};
+  {
+    std::ofstream out(tempPath, std::ios::binary | std::ios::trunc);
+    require(out.good(), "unable to create temp expert stream test file");
+    std::vector<char> header(kDataOffset, 0x5A);
+    out.write(header.data(), static_cast<std::streamsize>(header.size()));
+    uint64_t off = 0;
+    const std::vector<char> gap(kGapBytes, 0);
+    for (uint32_t u = 0; u < kUnique; ++u) {
+      offsets[u * 4 + 0] = off;
+      out.write(reinterpret_cast<const char *>(blobs[u].w1Codes.data()), LATENT_W1_CODES_BYTES);
+      off += LATENT_W1_CODES_BYTES;
+      offsets[u * 4 + 1] = off;
+      out.write(reinterpret_cast<const char *>(blobs[u].w1Scales.data()), LATENT_W1_SCALES_BYTES);
+      off += LATENT_W1_SCALES_BYTES;
+      if (u == kUnique - 1) {
+        out.write(gap.data(), static_cast<std::streamsize>(gap.size()));
+        off += kGapBytes;
+      }
+      offsets[u * 4 + 2] = off;
+      out.write(reinterpret_cast<const char *>(blobs[u].w2Codes.data()), LATENT_W2_CODES_BYTES);
+      off += LATENT_W2_CODES_BYTES;
+      offsets[u * 4 + 3] = off;
+      out.write(reinterpret_cast<const char *>(blobs[u].w2Scales.data()), LATENT_W2_SCALES_BYTES);
+      off += LATENT_W2_SCALES_BYTES;
+    }
+    require(out.good(), "failed to write temp expert stream test file");
+  }
+  owner->file = std::make_shared<splash::model::WeightSource>(tempPath, splash::model::WeightReads::Uncached);
+  owner->file->setDataOffset(kDataOffset);
+  const std::array<uint64_t, 4> sizes = {LATENT_W1_CODES_BYTES, LATENT_W1_SCALES_BYTES, LATENT_W2_CODES_BYTES,
+                                         LATENT_W2_SCALES_BYTES};
+  for (uint32_t u = 0; u < kUnique; ++u) {
+    for (uint32_t k = 0; k < 4; ++k) {
+      owner->tensors.push_back({owner->file.get(), "U8", {sizes[k]}, offsets[u * 4 + k], sizes[k]});
+    }
+  }
+  std::vector<std::vector<splash::model::LatentExpertSource>> layerSources(kLayers);
+  for (uint32_t l = 0; l < kLayers; ++l) {
+    layerSources[l].resize(LATENT_EXPERTS);
+    for (uint32_t e = 0; e < LATENT_EXPERTS; ++e) {
+      const uint32_t u = (e + l) % kUnique;
+      layerSources[l][e] = {&owner->tensors[u * 4 + 0], &owner->tensors[u * 4 + 1], &owner->tensors[u * 4 + 2],
+                            &owner->tensors[u * 4 + 3]};
+    }
+  }
+
+  auto fillBf = [&](const MetalBuffer &buf, float scale = 1.0F / 16.0F) {
+    auto *p = bits(buf);
+    for (size_t i = 0; i < buf.sizeBytes() / 2; ++i) p[i] = roundBfloat16(float(int(rng() % 31) - 15) * scale);
+  };
+  splash::ops::HybridText ht(backend, kCapRows, 64);
+  const auto inShortcut = sharedBuffer(backend, kCapRows * WIDE_WIDTH * 2u);
+  const auto inDense = sharedBuffer(backend, kCapRows * WIDE_WIDTH * 2u);
+  fillBf(inShortcut);
+  fillBf(inDense);
+
+  splash::ops::TextMatrix denseUp{sharedBuffer(backend, 256u * WIDE_WIDTH * 2u), 256u, WIDE_WIDTH};
+  splash::ops::TextMatrix denseDown{sharedBuffer(backend, WIDE_WIDTH * 256u * 2u), WIDE_WIDTH, 256u};
+  fillBf(denseUp.values);
+  fillBf(denseDown.values);
+
+  splash::ops::LatentWeights wBase;
+  wBase.gate = {sharedBuffer(backend, uint64_t{LATENT_EXPERTS} * WIDE_WIDTH * 2u), LATENT_EXPERTS, WIDE_WIDTH};
+  wBase.down = {sharedBuffer(backend, uint64_t{LATENT_WIDTH} * WIDE_WIDTH * 2u), LATENT_WIDTH, WIDE_WIDTH};
+  wBase.up = {sharedBuffer(backend, uint64_t{WIDE_WIDTH} * LATENT_WIDTH * 2u), WIDE_WIDTH, LATENT_WIDTH};
+  wBase.norm = sharedBuffer(backend, LATENT_WIDTH * 2u);
+  wBase.bias = sharedBuffer(backend, LATENT_EXPERTS * 4u);
+  fillBf(wBase.gate.values);
+  fillBf(wBase.down.values);
+  fillBf(wBase.up.values);
+  fillBf(wBase.norm, 1.0F / 8.0F);
+  auto *biasRestricted = static_cast<float *>(wBase.bias.contents());
+  for (uint32_t e = 0; e < LATENT_EXPERTS; ++e) biasRestricted[e] = e < 16u ? (0.05F * float(e)) : -1e4F;
+  const auto biasAll = sharedBuffer(backend, LATENT_EXPERTS * 4u);
+  std::fill_n(static_cast<float *>(biasAll.contents()), LATENT_EXPERTS, 0.0F);
+
+  std::vector<uint16_t> refL0R1(1u * WIDE_WIDTH);
+  std::vector<uint16_t> refL0R4(4u * WIDE_WIDTH);
+  std::vector<uint16_t> refL0R131(131u * WIDE_WIDTH);
+  std::vector<uint16_t> refL1R4(4u * WIDE_WIDTH);
+  std::vector<uint16_t> refL1R131All(131u * WIDE_WIDTH);
+  std::vector<uint16_t> refL1R256(256u * WIDE_WIDTH);
+
+  // Compute resident references first and release the 1.6 GiB resident expert buffers before creating the store.
+  {
+    constexpr uint64_t kAllCodes = uint64_t{LATENT_EXPERTS} * LATENT_W1_CODES_BYTES;
+    constexpr uint64_t kAllScales = uint64_t{LATENT_EXPERTS} * LATENT_W1_SCALES_BYTES;
+    splash::ops::LatentWeights wRes = wBase;
+    wRes.expand = {sharedBuffer(backend, kAllCodes), sharedBuffer(backend, kAllScales)};
+    wRes.contract = {sharedBuffer(backend, kAllCodes), sharedBuffer(backend, kAllScales)};
+    auto populateLayer = [&](uint32_t layer) {
+      auto *ec = static_cast<uint8_t *>(wRes.expand.codes.contents());
+      auto *es = static_cast<uint8_t *>(wRes.expand.scales.contents());
+      auto *cc = static_cast<uint8_t *>(wRes.contract.codes.contents());
+      auto *cs = static_cast<uint8_t *>(wRes.contract.scales.contents());
+      for (uint32_t e = 0; e < LATENT_EXPERTS; ++e) {
+        const auto &b = blobs[(e + layer) % kUnique];
+        std::memcpy(ec + uint64_t{e} * LATENT_W1_CODES_BYTES, b.w1Codes.data(), LATENT_W1_CODES_BYTES);
+        std::memcpy(es + uint64_t{e} * LATENT_W1_SCALES_BYTES, b.w1Scales.data(), LATENT_W1_SCALES_BYTES);
+        std::memcpy(cc + uint64_t{e} * LATENT_W2_CODES_BYTES, b.w2Codes.data(), LATENT_W2_CODES_BYTES);
+        std::memcpy(cs + uint64_t{e} * LATENT_W2_SCALES_BYTES, b.w2Scales.data(), LATENT_W2_SCALES_BYTES);
+      }
+    };
+    auto runResident = [&](uint32_t rows, const MetalBuffer &biasBuf, std::vector<uint16_t> &dst) {
+      wRes.bias = biasBuf;
+      std::memcpy(ht.shortcut.contents(), inShortcut.contents(), uint64_t{rows} * WIDE_WIDTH * 2u);
+      std::memcpy(ht.input.contents(), inDense.contents(), uint64_t{rows} * WIDE_WIDTH * 2u);
+      CommandGraph g;
+      ht.dense(g, denseUp, denseDown, rows);
+      ht.routed(g, wRes, rows);
+      static_cast<void>(backend.submitCommandAsync(g.dispatches()).wait());
+      std::memcpy(dst.data(), ht.update.contents(), dst.size() * 2u);
+    };
+    populateLayer(0);
+    runResident(1, wBase.bias, refL0R1);
+    runResident(4, wBase.bias, refL0R4);
+    runResident(131, wBase.bias, refL0R131);
+    populateLayer(1);
+    runResident(4, wBase.bias, refL1R4);
+    runResident(131, biasAll, refL1R131All);
+    runResident(256, wBase.bias, refL1R256);
+  }
+
+  // Create store with 512-slot floor + 2 elastic chunks of 8 slots (528 slots total, ~1.65 GiB).
+  const uint64_t floorBytes = splash::model::LatentExpertStore::minimumBytes(kLayers);
+  splash::model::LatentExpertStoreOptions opts;
+  opts.floorBytes = floorBytes;
+  opts.memoryBytes = floorBytes + 16ull * LATENT_EXPERT_SLOT_STRIDE;
+  opts.elasticChunkBytes = 8ull * LATENT_EXPERT_SLOT_STRIDE;
+  opts.prefillLayers = kLayers;
+  opts.prefillAheadMinRows = 256u;
+  opts.prefillAheadMinDistinct = 1u;
+  opts.readers = std::make_shared<splash::model::SsdReaders>(8);
+  splash::model::LatentExpertStore store(backend, std::move(layerSources), owner, std::move(opts));
+
+  auto runStreamed = [&](uint32_t layer, uint32_t rows, bool isPrefill, const MetalBuffer &biasBuf,
+                         const std::vector<uint16_t> &expected, const char *label) {
+    splash::ops::LatentWeights wStream = wBase;
+    wStream.bias = biasBuf;
+    wStream.stream = &store;
+    wStream.streamLayer = layer;
+    std::memcpy(ht.shortcut.contents(), inShortcut.contents(), uint64_t{rows} * WIDE_WIDTH * 2u);
+    std::memcpy(ht.input.contents(), inDense.contents(), uint64_t{rows} * WIDE_WIDTH * 2u);
+    CommandGraph g;
+    ht.routedPrepare(g, wStream, rows);
+    store.addLoad(g, layer, rows, isPrefill, ht.routesBuffer(), ht.tileDescsBuffer(),
+                  [&] { ht.dense(g, denseUp, denseDown, rows); });
+    ht.routedExecute(g, wStream, rows);
+    static_cast<void>(backend.submitCommandAsync(g.command()).wait());
+    require(!std::memcmp(expected.data(), ht.update.contents(), expected.size() * 2u), label);
+  };
+
+  // A. Bit-exact parity across rows=1, rows=4 dedup, rows=131 batch with beside overlap.
+  runStreamed(0, 1, false, wBase.bias, refL0R1, "streamed rows=1 differs from resident");
+  runStreamed(0, 4, false, wBase.bias, refL0R4, "streamed rows=4 dedup differs from resident");
+  runStreamed(0, 131, true, wBase.bias, refL0R131, "streamed rows=131 batch differs from resident");
+  {
+    const auto s = store.stats();
+    require(s.uses[1].loads == 2 && s.uses[1].routed > 0 && s.uses[1].read <= s.uses[1].routed,
+            "unexpected decode streaming stats");
+    require(s.uses[0].loads == 1 && store.readBytes() > 0, "unexpected prefill streaming stats");
+  }
+
+  // B. Elastic growth to 528 slots + consecutive 2-layer prefill triggering startAhead prefetch.
+  require(bool(store.growTowardCap(splash::metal::admittedWithin)), "first elastic grow failed");
+  require(bool(store.growTowardCap(splash::metal::admittedWithin)), "second elastic grow failed");
+  {
+    const auto s = store.stats();
+    require(s.chunks == 3 && s.slots == 528 && s.regrows == 2, "elastic grow stats mismatch");
+  }
+  {
+    splash::ops::LatentWeights w0 = wBase, w1 = wBase;
+    w0.stream = &store;
+    w0.streamLayer = 0;
+    w1.stream = &store;
+    w1.streamLayer = 1;
+    std::memcpy(ht.shortcut.contents(), inShortcut.contents(), uint64_t{256} * WIDE_WIDTH * 2u);
+    std::memcpy(ht.input.contents(), inDense.contents(), uint64_t{256} * WIDE_WIDTH * 2u);
+    CommandGraph g;
+    ht.routedPrepare(g, w0, 256);
+    store.addLoad(g, 0, 256, true, ht.routesBuffer(), ht.tileDescsBuffer(),
+                  [&] { ht.dense(g, denseUp, denseDown, 256); });
+    ht.routedExecute(g, w0, 256);
+    ht.routedPrepare(g, w1, 256);
+    store.addLoad(g, 1, 256, true, ht.routesBuffer(), ht.tileDescsBuffer(),
+                  [&] { ht.dense(g, denseUp, denseDown, 256); });
+    ht.routedExecute(g, w1, 256);
+    static_cast<void>(backend.submitCommandAsync(g.command()).wait());
+    require(!std::memcmp(refL1R256.data(), ht.update.contents(), refL1R256.size() * 2u),
+            "prefetched layer-1 rows=256 output differs from resident");
+    const auto s = store.stats();
+    require(s.uses[0].readAhead > 0 && s.uses[0].prefetched > 0 && s.uses[0].prefetched <= s.uses[0].read,
+            "prefill next-layer read-ahead did not engage");
+  }
+
+  // C. Elastic shrink + SlotRecycler::compact parity.
+  require(store.releaseAboveFloor() == 8ull * LATENT_EXPERT_SLOT_STRIDE, "releaseAboveFloor returned wrong bytes");
+  require(store.releaseToFloor() == 8ull * LATENT_EXPERT_SLOT_STRIDE, "releaseToFloor returned wrong bytes");
+  {
+    const auto s = store.stats();
+    require(s.chunks == 1 && s.slots == 512 && s.shrinks == 2, "elastic shrink stats mismatch");
+  }
+  runStreamed(0, 4, false, wBase.bias, refL0R4, "post-shrink layer-0 parity failed");
+  runStreamed(1, 4, false, wBase.bias, refL1R4, "post-shrink layer-1 parity failed");
+
+  // D. ARC eviction across 2 layers in 512 slots (biasAll routes hundreds of experts in layer 1).
+  runStreamed(1, 131, true, biasAll, refL1R131All, "ARC eviction layer-1 parity failed");
+  runStreamed(0, 4, false, wBase.bias, refL0R4, "post-eviction layer-0 reload parity failed");
+
+  // E. WeightMemory release() / restore() lifecycle.
+  store.release();
+  require(store.released() && store.stats().liveBytes == 0 && store.stats().chunks == 0 && store.liveChunks()->empty(),
+          "store release did not clear live memory");
+  require(store.restore(splash::metal::admittedWithin), "store restore failed");
+  require(!store.released() && store.stats().chunks == 1 && store.stats().slots == 512 && store.stats().resident == 0,
+          "store restore stats mismatch");
+  runStreamed(0, 4, false, wBase.bias, refL0R4, "post-restore layer-0 reload parity failed");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1061,7 +1327,8 @@ int main(int argc, char **argv) {
     projectionsAndArgmax(backend);
     multiRequestKernels(backend);
     attentionSplitBoundaryParity(backend);
-    std::cout << "paged attention, grouped experts, projections, and multi-request kernels passed\n";
+    streamedExperts(backend);
+    std::cout << "paged attention, grouped experts, projections, multi-request, and streamed experts passed\n";
     return 0;
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';

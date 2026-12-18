@@ -331,20 +331,59 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   governor.setPressure(resources.memoryPressure());
   auto admit = governor.allocationAdmission();
   std::unique_ptr<ResidentModel> target;
+  const bool quantizeTrunk = resources.weights == model::gguf::Float16Weights::Q8_0;
+  ResidentModel::ExpertStreaming expertStreaming{};
+  const uint64_t residentBytes = ResidentModel::requiredBytes(context, lanes, quantizeTrunk, 0);
+  const uint64_t minExperts = ResidentModel::minimumExpertMemoryBytes();
+  const uint64_t allExperts = ResidentModel::totalExpertMemoryBytes();
+  const uint64_t charged = governor.snapshot().chargedBytes;
+  const uint64_t budget = limit > charged ? limit - charged : 0;
+  switch (resources.expertMemory.mode) {
+    case StreamedSetting::Mode::Off:
+      break;
+    case StreamedSetting::Mode::Size:
+    case StreamedSetting::Mode::Loaded:
+      if (resources.expertMemory.bytes < minExperts)
+        throw UsageError("--expert-memory needs at least " + std::to_string((minExperts + (1ULL << 20) - 1) >> 20) +
+                         " MiB for " + std::string(ResidentModel::family));
+      if (resources.expertMemory.bytes < allExperts)
+        expertStreaming = {.memoryBytes = resources.expertMemory.bytes, .floorBytes = resources.expertMemory.bytes};
+      break;
+    case StreamedSetting::Mode::Auto:
+      if (residentBytes > budget) {
+        const uint64_t nonExpert = ResidentModel::nonExpertBytes(context, lanes, quantizeTrunk);
+        if (budget < nonExpert + minExperts)
+          throw UsageError("resident target needs at least " + std::to_string((nonExpert + minExperts) >> 20) +
+                           " MiB with streamed experts (budget " + std::to_string(budget >> 20) + " MiB)");
+        expertStreaming = {.memoryBytes = std::min(budget - nonExpert, allExperts), .floorBytes = 0};
+      }
+      break;
+  }
   const ClaimId claim = governor.ledger().open({.cls = ClaimClass::Floor});
   {
     MemoryGovernor::Scope start(governor, claim);
-    const bool quantizeTrunk = resources.weights == model::gguf::Float16Weights::Q8_0;
-    const auto bytes = ResidentModel::requiredBytes(context, lanes, quantizeTrunk);
+    const uint64_t startupExpertBytes =
+        expertStreaming.memoryBytes
+            ? (expertStreaming.floorBytes
+                   ? expertStreaming.floorBytes
+                   : std::clamp(static_cast<uint64_t>(double(expertStreaming.memoryBytes) * model::kExpertFloorShare),
+                                minExperts, expertStreaming.memoryBytes))
+            : 0;
+    const auto bytes = ResidentModel::requiredBytes(context, lanes, quantizeTrunk, startupExpertBytes);
     const auto result = admit(bytes, [&] {
       target = std::make_unique<ResidentModel>(backend, resources.modelRoot / "target", context, core.maxImagePatches,
-                                               lanes, quantizeTrunk);
+                                               lanes, quantizeTrunk, expertStreaming);
     });
     if (!result)
       throw UsageError("resident target needs " + std::to_string(bytes >> 20) + " MiB: " +
                        metal::allocationFailureName(result.failure));
+    while (const auto stats = target->expertStoreStats()) {
+      if (!stats->growUnitBytes) break;
+      if (!target->growExpertChunk(admit)) break;
+    }
   }
   governor.ledger().close(claim);
+  for (model::ElasticPool *elastic : target->pools()) governor.ledger().addPool(*elastic);
   KvPool pool(*target, target->pageCount());
   Cache cache(pool, nullptr, {});
   core.prefillCheckpointTokens = 0;
@@ -369,7 +408,8 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
                               .pipelinesCreatedWhileServing = backend.pipelinesCreatedWhileServing(),
                               .memoryGovernor = governor.snapshot(),
                               .thermalState = queryThermalState(),
-                              .loopMaxTickMilliseconds = transport.maxTickMilliseconds()});
+                              .loopMaxTickMilliseconds = transport.maxTickMilliseconds(),
+                              .streamedExperts = target->expertStoreStats()});
   });
   backend.beginServing();
   transport.setControlHandler([&] { return control.run(resources.memoryPressure()); });

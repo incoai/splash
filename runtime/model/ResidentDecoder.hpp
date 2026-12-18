@@ -13,12 +13,21 @@ namespace splash::model {
 // so no page alone is a reusable prompt.
 class ResidentDecoder final : public Model, public kv::ExtentStorage {
 public:
+  static constexpr std::string_view family = NemoChonk::family;
   static constexpr uint32_t maximumContext = NemoChonk::maximumContext;
   static constexpr uint32_t vocabulary = NemoChonk::vocabulary;
   static constexpr uint32_t imagePatchPixels = NemoChonk::imagePatchPixels;
-  static uint64_t requiredBytes(uint32_t context, uint32_t lanes = 1, bool quantizeTrunk = false);
+  using ExpertStreaming = NemoExpertStreaming;
+  static uint64_t minimumExpertMemoryBytes() noexcept { return NemoChonk::minimumExpertMemoryBytes(); }
+  static uint64_t totalExpertMemoryBytes() noexcept { return NemoChonk::totalExpertMemoryBytes(); }
+  static uint64_t nonExpertBytes(uint32_t context, uint32_t lanes = 1, bool quantizeTrunk = false) {
+    return NemoChonk::nonExpertBytes(context, lanes, quantizeTrunk);
+  }
+  static uint64_t requiredBytes(uint32_t context, uint32_t lanes = 1, bool quantizeTrunk = false,
+                                uint64_t expertMemoryBytes = 0);
   ResidentDecoder(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context,
-                  uint32_t imagePatches, uint32_t lanes = 1, bool quantizeTrunk = false);
+                  uint32_t imagePatches, uint32_t lanes = 1, bool quantizeTrunk = false,
+                  NemoExpertStreaming expertStreaming = {});
   ~ResidentDecoder() override;
   [[nodiscard]] CommandLimits commandLimits() const noexcept override;
   [[nodiscard]] StateAdmission begin(const ModelRequest &request) override;
@@ -33,6 +42,11 @@ public:
                                                  metal::AllocationFailure &refusal) override;
   std::shared_ptr<const CompositeState> snapshot(uint64_t id) override;
   uint64_t releaseIdleBuffer(bool) noexcept override { return 0; }
+  [[nodiscard]] std::span<ElasticPool *const> pools() noexcept override { return model_.pools(); }
+  [[nodiscard]] std::optional<ExpertStoreStats> expertStoreStats() const { return model_.expertStoreStats(); }
+  [[nodiscard]] metal::AllocationResult growExpertChunk(const metal::AllocationAdmission &admit) {
+    return model_.growExpertChunk(admit);
+  }
   std::optional<std::string> provideMask(uint64_t id, std::span<const uint32_t> words,
                                          std::span<const uint32_t> forced) override;
   std::unique_ptr<ModelBatchTicket> submit(const BatchPlan &plan, std::span<const ModelBatchItem> items,
@@ -53,6 +67,7 @@ private:
   struct Sequence;
   ModelTelemetry telemetry_;
   uint32_t lanes_;
+  uint32_t commandRows_;
   uint32_t pages_;
   uint32_t maxCachedStates_;
   std::shared_ptr<std::atomic<uint32_t>> liveStates_;

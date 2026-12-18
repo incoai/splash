@@ -12,6 +12,20 @@
 #define LATENT_ROUTES 10u
 #define WIDE_WIDTH 3072u
 
+// Streamed MXFP4 routed expert slot layout (w1 codes, w1 scales, w2 codes, w2 scales).
+// Stride adds one 16 KiB host page so direct F_NOCACHE pread lands page-aligned
+// in file and memory before an in-place memmove aligns slot base to 16 KiB.
+#define LATENT_W1_CODES_BYTES (LATENT_HIDDEN * (LATENT_WIDTH / 2u))
+#define LATENT_W1_SCALES_BYTES (LATENT_HIDDEN * (LATENT_WIDTH / 32u))
+#define LATENT_W2_CODES_BYTES (LATENT_WIDTH * (LATENT_HIDDEN / 2u))
+#define LATENT_W2_SCALES_BYTES (LATENT_WIDTH * (LATENT_HIDDEN / 32u))
+#define LATENT_W1_SCALES_OFF LATENT_W1_CODES_BYTES
+#define LATENT_W2_CODES_OFF (LATENT_W1_CODES_BYTES + LATENT_W1_SCALES_BYTES)
+#define LATENT_W2_SCALES_OFF (LATENT_W2_CODES_OFF + LATENT_W2_CODES_BYTES)
+#define LATENT_EXPERT_SLOT_BYTES (LATENT_W2_SCALES_OFF + LATENT_W2_SCALES_BYTES)
+#define LATENT_EXPERT_SLOT_STRIDE (LATENT_EXPERT_SLOT_BYTES + 16384u)
+#define LATENT_EXPERT_MAX_CHUNKS 64u
+
 #define TEXT_ALLOW_END 1u
 #define TEXT_ALLOW_END_THINK 2u
 #define TEXT_ALLOW_CALL 4u

@@ -327,12 +327,7 @@ void HybridText::dense(CommandGraph &graph, const TextMatrix &up, const TextMatr
   project(graph, down, expanded_, update, rows);
 }
 
-void HybridText::routed(CommandGraph &graph, const LatentWeights &w, uint32_t rows) const {
-  constexpr uint64_t elements = uint64_t{LATENT_EXPERTS} * LATENT_HIDDEN * LATENT_WIDTH;
-  for (const auto *m : {&w.expand, &w.contract}) {
-    requireBytes(m->codes, elements / 2, "expert weights");
-    requireBytes(m->scales, elements / 32, "expert scales");
-  }
+void HybridText::routedPrepare(CommandGraph &graph, const LatentWeights &w, uint32_t rows) const {
   requireBytes(w.norm, LATENT_WIDTH * 2, "expert norm");
   requireBytes(w.bias, LATENT_EXPERTS * 4, "router bias");
   if (w.gateDown.values && rows <= 8 && w.gateDown.inputs % 8 == 0) {
@@ -350,30 +345,69 @@ void HybridText::routed(CommandGraph &graph, const LatentWeights &w, uint32_t ro
     uint32_t contractGridX;
   };
   if (rows >= 128) {
-    const uint32_t tiles = count / 64 + LATENT_EXPERTS;
     graph.add("latent_group", {routes_, grouped_, tileDescs_},
               GroupParams{count, 64u, LATENT_HIDDEN / 64u, LATENT_WIDTH / 64u}, {1, 1, 1}, {LATENT_EXPERTS, 1, 1});
     graph.add("latent_gather_x", {latent_, grouped_, groupedLatent_}, {count, 1, 1}, {128, 1, 1});
-    graph.add("latent_expand_batch",
-              {groupedLatent_, w.expand.codes, w.expand.scales, grouped_, tileDescs_, expertHidden_},
-              {LATENT_HIDDEN / 64, tiles, 1}, metal::IndirectGrid{tileDescs_, 0}, {128, 1, 1});
-    graph.add("latent_contract_batch",
-              {expertHidden_, w.contract.codes, w.contract.scales, grouped_, tileDescs_, expertOut_},
-              {LATENT_WIDTH / 64, tiles, 1}, metal::IndirectGrid{tileDescs_, 16}, {128, 1, 1});
   } else if (rows >= 2) {
     graph.add("latent_group", {routes_, grouped_, tileDescs_},
               GroupParams{count, 4u, LATENT_HIDDEN / 16u, LATENT_WIDTH / 16u}, {1, 1, 1}, {LATENT_EXPERTS, 1, 1});
-    graph.add("latent_expand_dedup",
-              {latent_, w.expand.codes, w.expand.scales, grouped_, tileDescs_, expertHidden_},
-              {LATENT_HIDDEN / 16, count, 1}, metal::IndirectGrid{tileDescs_, 0});
-    graph.add("latent_contract_dedup",
-              {expertHidden_, w.contract.codes, w.contract.scales, grouped_, tileDescs_, expertOut_},
-              {LATENT_WIDTH / 16, count, 1}, metal::IndirectGrid{tileDescs_, 16});
+  }
+}
+
+void HybridText::routedExecute(CommandGraph &graph, const LatentWeights &w, uint32_t rows) const {
+  const uint32_t count = rows * LATENT_ROUTES;
+  if (w.stream) {
+    auto slots = w.stream->slotTable(w.streamLayer);
+    auto chunks = w.stream->liveChunks();
+    if (rows >= 128) {
+      const uint32_t tiles = count / 64 + LATENT_EXPERTS;
+      graph.add("latent_expand_batch_streamed", {groupedLatent_, slots, grouped_, tileDescs_, expertHidden_},
+                {LATENT_HIDDEN / 64, tiles, 1}, metal::IndirectGrid{tileDescs_, 0}, {128, 1, 1});
+      graph.addresses(chunks);
+      graph.add("latent_contract_batch_streamed", {expertHidden_, std::move(slots), grouped_, tileDescs_, expertOut_},
+                {LATENT_WIDTH / 64, tiles, 1}, metal::IndirectGrid{tileDescs_, 16}, {128, 1, 1});
+      graph.addresses(std::move(chunks));
+    } else if (rows >= 2) {
+      graph.add("latent_expand_dedup_streamed", {latent_, slots, grouped_, tileDescs_, expertHidden_},
+                {LATENT_HIDDEN / 16, count, 1}, metal::IndirectGrid{tileDescs_, 0});
+      graph.addresses(chunks);
+      graph.add("latent_contract_dedup_streamed", {expertHidden_, std::move(slots), grouped_, tileDescs_, expertOut_},
+                {LATENT_WIDTH / 16, count, 1}, metal::IndirectGrid{tileDescs_, 16});
+      graph.addresses(std::move(chunks));
+    } else {
+      graph.add("latent_expand_streamed", {latent_, slots, routes_, expertHidden_}, {LATENT_HIDDEN / 16, count, 1});
+      graph.addresses(chunks);
+      graph.add("latent_contract_streamed", {expertHidden_, std::move(slots), routes_, expertOut_},
+                {LATENT_WIDTH / 16, count, 1});
+      graph.addresses(std::move(chunks));
+    }
   } else {
-    graph.add("latent_expand", {latent_, w.expand.codes, w.expand.scales, routes_, expertHidden_},
-              {LATENT_HIDDEN / 16, count, 1});
-    graph.add("latent_contract", {expertHidden_, w.contract.codes, w.contract.scales, routes_, expertOut_},
-              {LATENT_WIDTH / 16, count, 1});
+    constexpr uint64_t elements = uint64_t{LATENT_EXPERTS} * LATENT_HIDDEN * LATENT_WIDTH;
+    for (const auto *m : {&w.expand, &w.contract}) {
+      requireBytes(m->codes, elements / 2, "expert weights");
+      requireBytes(m->scales, elements / 32, "expert scales");
+    }
+    if (rows >= 128) {
+      const uint32_t tiles = count / 64 + LATENT_EXPERTS;
+      graph.add("latent_expand_batch",
+                {groupedLatent_, w.expand.codes, w.expand.scales, grouped_, tileDescs_, expertHidden_},
+                {LATENT_HIDDEN / 64, tiles, 1}, metal::IndirectGrid{tileDescs_, 0}, {128, 1, 1});
+      graph.add("latent_contract_batch",
+                {expertHidden_, w.contract.codes, w.contract.scales, grouped_, tileDescs_, expertOut_},
+                {LATENT_WIDTH / 64, tiles, 1}, metal::IndirectGrid{tileDescs_, 16}, {128, 1, 1});
+    } else if (rows >= 2) {
+      graph.add("latent_expand_dedup",
+                {latent_, w.expand.codes, w.expand.scales, grouped_, tileDescs_, expertHidden_},
+                {LATENT_HIDDEN / 16, count, 1}, metal::IndirectGrid{tileDescs_, 0});
+      graph.add("latent_contract_dedup",
+                {expertHidden_, w.contract.codes, w.contract.scales, grouped_, tileDescs_, expertOut_},
+                {LATENT_WIDTH / 16, count, 1}, metal::IndirectGrid{tileDescs_, 16});
+    } else {
+      graph.add("latent_expand", {latent_, w.expand.codes, w.expand.scales, routes_, expertHidden_},
+                {LATENT_HIDDEN / 16, count, 1});
+      graph.add("latent_contract", {expertHidden_, w.contract.codes, w.contract.scales, routes_, expertOut_},
+                {LATENT_WIDTH / 16, count, 1});
+    }
   }
   graph.add("latent_combine", {expertOut_, scales_, w.norm, latent_}, {rows, 1, 1});
   if (rows <= 8 && w.up.inputs % 8 == 0) {
@@ -382,6 +416,12 @@ void HybridText::routed(CommandGraph &graph, const LatentWeights &w, uint32_t ro
     project(graph, w.up, latent_, routedOut_, rows);
     graph.add("shared_routed_sum", {update, routedOut_}, {rows * WIDE_WIDTH / 256, 1, 1});
   }
+}
+
+void HybridText::routed(CommandGraph &graph, const LatentWeights &w, uint32_t rows, bool isPrefill) const {
+  routedPrepare(graph, w, rows);
+  if (w.stream) w.stream->addLoad(graph, w.streamLayer, rows, isPrefill, routes_, tileDescs_);
+  routedExecute(graph, w, rows);
 }
 
 void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const SparseHistory &cache,
@@ -656,14 +696,31 @@ void HybridText::predict(CommandGraph &graph, const PredictionWeights &w, const 
   auto norm = [&](MetalBuffer weight, MetalBuffer out) {
     graph.add("prediction_norm", {prediction, std::move(weight), std::move(out)}, {rows, 1, 1});
   };
-  norm(w.attentionNorm, input);
-  attention(graph, w.attention, cache, lanes, cacheOnly ? SparsePass::PredictionCache : SparsePass::Prediction);
-  if (cacheOnly) return;
-  norm(w.shortcutNorm, shortcut);
-  graph.add("shared_routed_sum", {prediction, update}, {rows * WIDE_WIDTH / 256, 1, 1});
-  norm(w.ffnNorm, input);
-  dense(graph, w.up, w.down, rows);
-  routed(graph, w.routed, rows);
+  if (cacheOnly) {
+    norm(w.attentionNorm, input);
+    attention(graph, w.attention, cache, lanes, SparsePass::PredictionCache);
+    return;
+  }
+  if (w.routed.stream) {
+    norm(w.shortcutNorm, shortcut);
+    routedPrepare(graph, w.routed, rows);
+    w.routed.stream->addLoad(graph, w.routed.streamLayer, rows, false, routes_, tileDescs_, [&] {
+      norm(w.attentionNorm, input);
+      attention(graph, w.attention, cache, lanes, SparsePass::Prediction);
+      graph.add("shared_routed_sum", {prediction, update}, {rows * WIDE_WIDTH / 256, 1, 1});
+      norm(w.ffnNorm, input);
+      dense(graph, w.up, w.down, rows);
+    });
+    routedExecute(graph, w.routed, rows);
+  } else {
+    norm(w.attentionNorm, input);
+    attention(graph, w.attention, cache, lanes, SparsePass::Prediction);
+    norm(w.shortcutNorm, shortcut);
+    graph.add("shared_routed_sum", {prediction, update}, {rows * WIDE_WIDTH / 256, 1, 1});
+    norm(w.ffnNorm, input);
+    dense(graph, w.up, w.down, rows);
+    routed(graph, w.routed, rows);
+  }
   graph.add("shared_routed_sum", {prediction, update}, {rows * WIDE_WIDTH / 256, 1, 1});
   norm(w.outputNorm, prediction);
 }

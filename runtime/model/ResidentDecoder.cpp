@@ -12,6 +12,7 @@ namespace splash::model {
 namespace {
 
 constexpr uint32_t kRows = 4096;
+constexpr uint32_t kStreamedRows = 8192;
 constexpr uint32_t kEnd = 2, kTools = 5, kCall = 9, kArgs = 32, kThink = 34, kEndThink = 35, kText = 1000;
 
 class Step final : public ModelBatchTicket {
@@ -401,16 +402,21 @@ struct ResidentDecoder::Sequence final {
   }
 };
 
-uint64_t ResidentDecoder::requiredBytes(uint32_t context, uint32_t lanes, bool quantizeTrunk) {
-  return NemoChonk::requiredBytes(context, lanes, quantizeTrunk);
+uint64_t ResidentDecoder::requiredBytes(uint32_t context, uint32_t lanes, bool quantizeTrunk,
+                                        uint64_t expertMemoryBytes) {
+  return NemoChonk::requiredBytes(context, lanes, quantizeTrunk, expertMemoryBytes);
 }
 
 ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context,
-                                 uint32_t imagePatches, uint32_t lanes, bool quantizeTrunk)
-    : lanes_(lanes), pages_(NemoChonk::poolPageCount(context, lanes)),
+                                 uint32_t imagePatches, uint32_t lanes, bool quantizeTrunk,
+                                 NemoExpertStreaming expertStreaming)
+    : lanes_(lanes),
+      commandRows_(std::clamp(context, 32u, expertStreaming.memoryBytes ? kStreamedRows : kRows)),
+      pages_(NemoChonk::poolPageCount(context, lanes)),
       maxCachedStates_(std::max<uint32_t>(8u, lanes * 2u)),
       liveStates_(std::make_shared<std::atomic<uint32_t>>(0)),
-      model_(backend, directory, context, kRows, imagePatches, lanes, quantizeTrunk), laneOwner_(lanes) {
+      model_(backend, directory, context, commandRows_, imagePatches, lanes, quantizeTrunk, expertStreaming),
+      laneOwner_(lanes) {
   telemetry_.visionArenaBytes = model_.visionArenaBytes();
 }
 
@@ -442,7 +448,10 @@ void ResidentDecoder::clearPages(std::span<const uint32_t> pages) {
 }
 
 CommandLimits ResidentDecoder::commandLimits() const noexcept {
-  return {.commandRows = kRows, .lanes = lanes_};
+  return {.commandRows = commandRows_,
+          .lanesPastChunk = lanes_,
+          .lanes = lanes_,
+          .streamsWeights = model_.streamsExperts()};
 }
 
 StateAdmission ResidentDecoder::begin(const ModelRequest &request) {

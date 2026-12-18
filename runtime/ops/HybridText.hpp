@@ -5,6 +5,8 @@
 #include "ops/DeltaProduct.hpp"
 #include "ops/DenseLinear.hpp"
 
+#include <functional>
+#include <memory>
 #include <span>
 
 namespace splash::ops {
@@ -42,11 +44,25 @@ struct ExpertMatrix final {
   metal::MetalBuffer codes, scales;
 };
 
+// Streamed MXFP4 routed expert store interface (implemented by
+// model::LatentExpertStore). Keeps runtime/ops free of model dependencies.
+class LatentExpertStream {
+public:
+  virtual ~LatentExpertStream() = default;
+  virtual void addLoad(metal::CommandGraph &graph, uint32_t layer, uint32_t rows, bool isPrefill,
+                       const metal::MetalBuffer &routes, const metal::MetalBuffer &tileDescs,
+                       const std::function<void()> &beside = {}) const = 0;
+  [[nodiscard]] virtual metal::MetalBuffer slotTable(uint32_t layer) const = 0;
+  [[nodiscard]] virtual std::shared_ptr<const std::vector<metal::MetalBuffer>> liveChunks() const = 0;
+};
+
 struct LatentWeights final {
   TextMatrix gate, down, up;
   metal::MetalBuffer bias, norm;
   ExpertMatrix expand, contract;
   TextMatrix gateDown{};
+  const LatentExpertStream *stream = nullptr;
+  uint32_t streamLayer = 0;
 };
 
 struct SparseWeights final {
@@ -105,7 +121,11 @@ public:
                      const metal::MetalBuffer &out2Buf, uint32_t out0, uint32_t out1, uint32_t out2,
                      uint32_t rows) const;
   void dense(metal::CommandGraph &graph, const TextMatrix &up, const TextMatrix &down, uint32_t rows) const;
-  void routed(metal::CommandGraph &graph, const LatentWeights &weights, uint32_t rows) const;
+  void routedPrepare(metal::CommandGraph &graph, const LatentWeights &weights, uint32_t rows) const;
+  void routedExecute(metal::CommandGraph &graph, const LatentWeights &weights, uint32_t rows) const;
+  void routed(metal::CommandGraph &graph, const LatentWeights &weights, uint32_t rows, bool isPrefill = false) const;
+  [[nodiscard]] const metal::MetalBuffer &routesBuffer() const noexcept { return routes_; }
+  [[nodiscard]] const metal::MetalBuffer &tileDescsBuffer() const noexcept { return tileDescs_; }
   void attention(metal::CommandGraph &graph, const SparseWeights &weights, const SparseHistory &cache,
                  uint32_t offset, uint32_t rows, SparsePass pass = SparsePass::Target) const;
   void attention(metal::CommandGraph &graph, const SparseWeights &weights, const SparseHistory &cache,

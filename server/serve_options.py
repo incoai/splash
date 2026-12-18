@@ -1269,7 +1269,6 @@ def check_serve_arguments(parser, args):
 # None means the option has no effect on this layout.
 RESIDENT_OPTIONS: dict[str, int | str | None] = {
     "--max-cache-disk": 0,
-    "--expert-memory": "off",
     "--kv-format": "bf16",
     "--activations": "bf16",
     "--verify-rows": "all",

@@ -1,5 +1,6 @@
 #include "model/NemoChonk.hpp"
 
+#include "model/LatentExpertStore.hpp"
 #include "model/Model.hpp"
 #include "model/SafetensorsCheckpoint.hpp"
 #include "model/WeightImages.hpp"
@@ -126,8 +127,9 @@ MetalBuffer shared(MetalBackend &backend, uint64_t bytes, std::string_view label
 class Loader final {
 public:
   Loader(const SafetensorsCheckpoint &source, WeightImages *storage, MetalBackend *backend = nullptr,
-         bool quantizeTrunk = false)
-      : source_(source), storage_(storage), backend_(backend), quantizeTrunk_(quantizeTrunk) {}
+         bool quantizeTrunk = false, std::vector<std::vector<LatentExpertSource>> *streamSources = nullptr)
+      : source_(source), storage_(storage), backend_(backend), quantizeTrunk_(quantizeTrunk),
+        streamSources_(streamSources) {}
 
   Layer loadLayer(size_t i) const {
     const std::string p = "layers." + std::to_string(i) + ".";
@@ -203,6 +205,7 @@ private:
   WeightImages *storage_;
   MetalBackend *backend_;
   bool quantizeTrunk_;
+  std::vector<std::vector<LatentExpertSource>> *streamSources_;
 
   const SourceTensor &require(const std::string &name, const std::vector<uint64_t> &shape, const char *type) const {
     const auto &t = source_.require(name);
@@ -488,7 +491,31 @@ private:
     return {bank(".weight", in / 2), bank(".weight_scale", in / 32)};
   }
 
+  uint32_t collectStreamedExperts(const std::string &p) const {
+    std::vector<LatentExpertSource> layerSources;
+    layerSources.reserve(LATENT_EXPERTS);
+    for (uint32_t i = 0; i < LATENT_EXPERTS; ++i) {
+      const auto ep = p + "experts." + std::to_string(i) + ".";
+      layerSources.push_back({&require(ep + "w1.weight", {LATENT_HIDDEN, LATENT_WIDTH / 2}, "U8"),
+                              &require(ep + "w1.weight_scale", {LATENT_HIDDEN, LATENT_WIDTH / 32}, "U8"),
+                              &require(ep + "w2.weight", {LATENT_WIDTH, LATENT_HIDDEN / 2}, "U8"),
+                              &require(ep + "w2.weight_scale", {LATENT_WIDTH, LATENT_HIDDEN / 32}, "U8")});
+    }
+    const uint32_t index = static_cast<uint32_t>(streamSources_->size());
+    streamSources_->push_back(std::move(layerSources));
+    return index;
+  }
+
   ops::LatentWeights latent(const std::string &p) const {
+    ops::ExpertMatrix w1{};
+    ops::ExpertMatrix w2{};
+    uint32_t streamLayer = 0;
+    if (streamSources_) {
+      streamLayer = collectStreamedExperts(p);
+    } else {
+      w1 = experts(p, "w1", LATENT_HIDDEN, LATENT_WIDTH);
+      w2 = experts(p, "w2", LATENT_WIDTH, LATENT_HIDDEN);
+    }
     if (quantizeTrunk_) {
       // Keep router gate in exact BF16 while quantizing routed down/up to Q8_0.
       return {matrix(p + "gate", LATENT_EXPERTS, WIDE_WIDTH),
@@ -496,9 +523,11 @@ private:
               trunkMatrix(p + "routed_expert_up_proj", WIDE_WIDTH, LATENT_WIDTH),
               tensor(p + "router_biases", {LATENT_EXPERTS}, "F32"),
               tensor(p + "routed_expert_norm.weight", {LATENT_WIDTH}),
-              experts(p, "w1", LATENT_HIDDEN, LATENT_WIDTH),
-              experts(p, "w2", LATENT_WIDTH, LATENT_HIDDEN),
-              {}};
+              std::move(w1),
+              std::move(w2),
+              {},
+              nullptr,
+              streamLayer};
     }
     const auto *tg = &require(p + "gate.weight", {LATENT_EXPERTS, WIDE_WIDTH}, "BF16");
     const auto *td = &require(p + "routed_expert_down_proj.weight", {LATENT_WIDTH, WIDE_WIDTH}, "BF16");
@@ -512,10 +541,42 @@ private:
             matrix(p + "routed_expert_up_proj", WIDE_WIDTH, LATENT_WIDTH),
             tensor(p + "router_biases", {LATENT_EXPERTS}, "F32"),
             tensor(p + "routed_expert_norm.weight", {LATENT_WIDTH}),
-            experts(p, "w1", LATENT_HIDDEN, LATENT_WIDTH),
-            experts(p, "w2", LATENT_WIDTH, LATENT_HIDDEN),
-            {gdBuf, LATENT_EXPERTS + LATENT_WIDTH, WIDE_WIDTH}};
+            std::move(w1),
+            std::move(w2),
+            {gdBuf, LATENT_EXPERTS + LATENT_WIDTH, WIDE_WIDTH},
+            nullptr,
+            streamLayer};
   }
+};
+
+// Coordinates idle release/restore across trunk WeightImages and streamed experts.
+class NemoWeightMemory final : public WeightMemory {
+public:
+  NemoWeightMemory(WeightImages &storage, std::shared_ptr<LatentExpertStore> store) noexcept
+      : storage_(storage), store_(std::move(store)) {}
+
+  [[nodiscard]] bool released() const noexcept override {
+    return storage_.released() || (store_ && store_->released());
+  }
+  void release() override {
+    if (store_) store_->release();
+    storage_.release();
+  }
+  [[nodiscard]] bool restore(const metal::AllocationAdmission &admit) override {
+    if (storage_.released() || storage_.writing()) {
+      if (!storage_.restore(admit)) return false;
+    }
+    if (store_ && store_->released()) return store_->restore(admit);
+    return true;
+  }
+  [[nodiscard]] bool writing() const noexcept override { return storage_.writing(); }
+  void setCompletionNotifier(std::function<void()> notifier) override {
+    storage_.setCompletionNotifier(std::move(notifier));
+  }
+
+private:
+  WeightImages &storage_;
+  std::shared_ptr<LatentExpertStore> store_;
 };
 
 } // namespace
@@ -527,9 +588,23 @@ void NemoChonk::inspect(const std::filesystem::path &directory, bool vision) {
   if (vision) Loader(source, nullptr).vision();
 }
 
-uint64_t NemoChonk::requiredBytes(uint32_t context, uint32_t lanes, bool quantizeTrunk) {
+uint64_t NemoChonk::minimumExpertMemoryBytes() noexcept { return LatentExpertStore::minimumBytes(expertLayers); }
+
+uint64_t NemoChonk::totalExpertMemoryBytes() noexcept { return LatentExpertStore::totalBytes(expertLayers); }
+
+uint64_t NemoChonk::nonExpertBytes(uint32_t context, uint32_t lanes, bool quantizeTrunk) {
   if (!lanes || lanes > ExecutionLimits::maximumBatchWidth)
     throw std::invalid_argument("invalid NemoChonk lane count");
+  const uint64_t base = quantizeTrunk ? (13ULL << 30) : (16ULL << 30);
+  const uint64_t extraLanes = uint64_t{lanes - 1} * (128ULL << 20);
+  return base + extraLanes + uint64_t{poolPageCount(context, lanes)} * pageBytes();
+}
+
+uint64_t NemoChonk::requiredBytes(uint32_t context, uint32_t lanes, bool quantizeTrunk, uint64_t expertMemoryBytes) {
+  if (!lanes || lanes > ExecutionLimits::maximumBatchWidth)
+    throw std::invalid_argument("invalid NemoChonk lane count");
+  if (expertMemoryBytes > 0)
+    return nonExpertBytes(context, lanes, quantizeTrunk) + std::min(expertMemoryBytes, totalExpertMemoryBytes());
   const uint64_t base = quantizeTrunk ? (59ULL << 30) : (62ULL << 30);
   const uint64_t extraLanes = uint64_t{lanes - 1} * (128ULL << 20);
   return base + extraLanes + uint64_t{poolPageCount(context, lanes)} * pageBytes();
@@ -537,8 +612,12 @@ uint64_t NemoChonk::requiredBytes(uint32_t context, uint32_t lanes, bool quantiz
 
 struct NemoChonk::Impl final {
   MetalBackend &backend;
-  SafetensorsCheckpoint source;
+  std::shared_ptr<SafetensorsCheckpoint> source;
   WeightImages storage;
+  std::shared_ptr<LatentExpertStore> expertStore;
+  std::unique_ptr<LatentExpertStorePool> expertPool;
+  std::vector<ElasticPool *> elasticPools;
+  std::unique_ptr<NemoWeightMemory> weightMem;
   uint32_t context, capacity, numLanes, poolPages;
   static constexpr uint32_t rowBytes = WIDE_WIDTH * 2;
   Weights weights;
@@ -573,18 +652,40 @@ struct NemoChonk::Impl final {
   MetalBuffer draftFilterRowParams, draftFilterSummaries, draftFilterTgSums, draftFilterCandidates;
 
   Impl(MetalBackend &device, const std::filesystem::path &directory, uint32_t window, uint32_t rows,
-       uint32_t imagePatches, uint32_t laneCount, bool quantizeTrunk)
-      : backend(device), source(directory), storage(device, {}), context(window), capacity(rows), numLanes(laneCount),
-        poolPages(poolPageCount(window, laneCount)), text(backend, rows, window) {
+       uint32_t imagePatches, uint32_t laneCount, bool quantizeTrunk, NemoExpertStreaming expertStreaming)
+      : backend(device), source(std::make_shared<SafetensorsCheckpoint>(directory)), storage(device, {}),
+        context(window), capacity(rows), numLanes(laneCount), poolPages(poolPageCount(window, laneCount)),
+        text(backend, rows, window) {
     if (!numLanes || numLanes > ExecutionLimits::maximumBatchWidth)
       throw std::invalid_argument("invalid NemoChonk lane count");
     checkParameters(directory, imagePatches != 0);
-    Loader(source, nullptr).load();
+    Loader(*source, nullptr).load();
     if (imagePatches) {
-      Loader(source, nullptr).vision();
-      encoder = std::make_unique<ops::Pixtral>(backend, Loader(source, &storage).vision(), imagePatches);
+      Loader(*source, nullptr).vision();
+      encoder = std::make_unique<ops::Pixtral>(backend, Loader(*source, &storage).vision(), imagePatches);
     }
-    weights = Loader(source, &storage, &backend, quantizeTrunk).load();
+    if (expertStreaming.memoryBytes > 0) {
+      std::vector<std::vector<LatentExpertSource>> streamSources;
+      streamSources.reserve(expertLayers);
+      weights = Loader(*source, &storage, &backend, quantizeTrunk, &streamSources).load();
+      uint32_t targetMoELayers = 0;
+      for (const auto &l : weights.layers)
+        if (l.ffn && l.ffn->shortcut) ++targetMoELayers;
+      LatentExpertStoreOptions opts;
+      opts.memoryBytes = expertStreaming.memoryBytes;
+      opts.floorBytes = expertStreaming.floorBytes;
+      opts.prefillLayers = targetMoELayers;
+      opts.checkSources = [src = source] { src->checkUnchanged(); };
+      expertStore = std::make_shared<LatentExpertStore>(backend, std::move(streamSources), source, std::move(opts));
+      for (auto &l : weights.layers)
+        if (l.ffn && l.ffn->shortcut) l.ffn->shortcut->weights.stream = expertStore.get();
+      weights.predictor.routed.stream = expertStore.get();
+      expertPool = std::make_unique<LatentExpertStorePool>(*expertStore);
+      elasticPools.push_back(expertPool.get());
+    } else {
+      weights = Loader(*source, &storage, &backend, quantizeTrunk).load();
+    }
+    weightMem = std::make_unique<NemoWeightMemory>(storage, expertStore);
     const uint32_t paddedRows = ops::DenseLinear::paddedRows(rows);
     prevReadouts = shared(backend, uint64_t{numLanes} * rowBytes, "previous target readouts");
     batchReadout = shared(backend, uint64_t{paddedRows} * rowBytes, "batch target readouts");
@@ -841,6 +942,37 @@ struct NemoChonk::Impl final {
         text.readPair(graph, ra, outA, rb, outB, totalRows);
       }
     };
+    const bool isPrefillStep =
+        totalRows >= 128u || std::ranges::any_of(batch, [](const LaneSubmit &it) { return !it.last; });
+    auto runMixer = [&](const Mixer &m) {
+      if (const auto *d = std::get_if<Delta>(&m.attention)) {
+        text.project(graph, d->input, text.input, text.delta.packed, totalRows);
+        const bool canBatchDelta =
+            batch.size() > 1 &&
+            std::ranges::all_of(batch, [&](const LaneSubmit &it) { return lanes[it.lane].batchRows <= 8; });
+        if (canBatchDelta) {
+          std::array<ops::DeltaBatchLane, 8> deltaLanes{};
+          for (size_t i = 0; i < batch.size(); ++i) {
+            auto &L = lanes[batch[i].lane];
+            deltaLanes[i] = {&L.states.at(stateIndex), L.batchRowOffset, L.batchRows, L.pending != 0};
+          }
+          ops::DeltaProduct::addBatch(graph, d->weights, {deltaLanes.data(), batch.size()},
+                                      sliceDelta(0, totalRows), totalRows);
+        } else {
+          for (const auto &item : batch) {
+            auto &L = lanes[item.lane];
+            const auto laneDelta = sliceDelta(L.batchRowOffset, L.batchRows);
+            ops::DeltaProduct::add(graph, d->weights, L.states.at(stateIndex), laneDelta, L.batchRows, L.pending != 0);
+          }
+        }
+        ++stateIndex;
+        text.project(graph, d->output, text.delta.output, text.update, totalRows);
+      } else {
+        text.attention(graph, std::get<ops::SparseWeights>(m.attention), history.at(historyIndex++), targetLanes,
+                       ops::SparsePass::Target);
+      }
+      pendingWriter = &m.writer;
+    };
     for (const auto &layer : weights.layers) {
       bool inputReady = false;
       if (layer.ffn && layer.ffn->shortcut) {
@@ -852,43 +984,38 @@ struct NemoChonk::Impl final {
           inputReady = true;
         }
       }
+      if (layer.ffn && layer.ffn->shortcut && layer.ffn->shortcut->weights.stream) {
+        const auto &ffn = *layer.ffn;
+        const auto &rw = ffn.shortcut->weights;
+        // Shortcut MoE reads the pre-mixer residual, so routing runs first and
+        // SSD expert loads overlap with this layer's mixer and shared FFN.
+        text.routedPrepare(graph, rw, totalRows);
+        rw.stream->addLoad(graph, rw.streamLayer, totalRows, isPrefillStep, text.routesBuffer(), text.tileDescsBuffer(),
+                           [&] {
+                             if (layer.mixer) {
+                               const auto &m = *layer.mixer;
+                               if (!inputReady) emitRead(m.reader, text.input);
+                               inputReady = false;
+                               runMixer(m);
+                             }
+                             if (!inputReady) emitRead(ffn.reader, text.input);
+                             text.dense(graph, ffn.up, ffn.down, totalRows);
+                           });
+        text.routedExecute(graph, rw, totalRows);
+        pendingWriter = &ffn.writer;
+        continue;
+      }
       if (layer.mixer) {
         const auto &m = *layer.mixer;
         if (!inputReady) emitRead(m.reader, text.input);
         inputReady = false;
-        if (const auto *d = std::get_if<Delta>(&m.attention)) {
-          text.project(graph, d->input, text.input, text.delta.packed, totalRows);
-          const bool canBatchDelta =
-              batch.size() > 1 &&
-              std::ranges::all_of(batch, [&](const LaneSubmit &it) { return lanes[it.lane].batchRows <= 8; });
-          if (canBatchDelta) {
-            std::array<ops::DeltaBatchLane, 8> deltaLanes{};
-            for (size_t i = 0; i < batch.size(); ++i) {
-              auto &L = lanes[batch[i].lane];
-              deltaLanes[i] = {&L.states.at(stateIndex), L.batchRowOffset, L.batchRows, L.pending != 0};
-            }
-            ops::DeltaProduct::addBatch(graph, d->weights, {deltaLanes.data(), batch.size()},
-                                        sliceDelta(0, totalRows), totalRows);
-          } else {
-            for (const auto &item : batch) {
-              auto &L = lanes[item.lane];
-              const auto laneDelta = sliceDelta(L.batchRowOffset, L.batchRows);
-              ops::DeltaProduct::add(graph, d->weights, L.states.at(stateIndex), laneDelta, L.batchRows, L.pending != 0);
-            }
-          }
-          ++stateIndex;
-          text.project(graph, d->output, text.delta.output, text.update, totalRows);
-        } else {
-          text.attention(graph, std::get<ops::SparseWeights>(m.attention), history.at(historyIndex++), targetLanes,
-                         ops::SparsePass::Target);
-        }
-        pendingWriter = &m.writer;
+        runMixer(m);
       }
       if (layer.ffn) {
         const auto &ffn = *layer.ffn;
         if (!inputReady) emitRead(ffn.reader, text.input);
         text.dense(graph, ffn.up, ffn.down, totalRows);
-        if (ffn.shortcut) text.routed(graph, ffn.shortcut->weights, totalRows);
+        if (ffn.shortcut) text.routed(graph, ffn.shortcut->weights, totalRows, isPrefillStep);
         pendingWriter = &ffn.writer;
       }
     }
@@ -1049,18 +1176,29 @@ struct NemoChonk::Impl final {
                    cacheLanes, true);
     }
 
-    auto ticket = backend.submitCommandAsync(graph.dispatches(), std::move(completion));
+    auto ticket = backend.submitCommandAsync(graph.command(), std::move(completion));
     for (const auto &item : batch) lanes[item.lane].used += lanes[item.lane].batchRows;
     return ticket;
   }
 };
 
 NemoChonk::NemoChonk(MetalBackend &backend, const std::filesystem::path &directory, uint32_t context, uint32_t chunk,
-                     uint32_t imagePatches, uint32_t lanes, bool quantizeTrunk)
-    : impl_(std::make_unique<Impl>(backend, directory, context, chunk, imagePatches, lanes, quantizeTrunk)) {}
+                     uint32_t imagePatches, uint32_t lanes, bool quantizeTrunk, NemoExpertStreaming expertStreaming)
+    : impl_(std::make_unique<Impl>(backend, directory, context, chunk, imagePatches, lanes, quantizeTrunk,
+                                   expertStreaming)) {}
 
 NemoChonk::~NemoChonk() = default;
-WeightMemory &NemoChonk::weightMemory() noexcept { return impl_->storage; }
+WeightMemory &NemoChonk::weightMemory() noexcept { return *impl_->weightMem; }
+std::span<ElasticPool *const> NemoChonk::pools() noexcept { return impl_->elasticPools; }
+std::optional<ExpertStoreStats> NemoChonk::expertStoreStats() const {
+  if (!impl_->expertStore) return std::nullopt;
+  return impl_->expertStore->stats();
+}
+bool NemoChonk::streamsExperts() const noexcept { return impl_->expertStore != nullptr; }
+metal::AllocationResult NemoChonk::growExpertChunk(const metal::AllocationAdmission &admit) {
+  if (!impl_->expertStore) return {};
+  return impl_->expertStore->growTowardCap(admit);
+}
 uint64_t NemoChonk::visionArenaBytes() const noexcept { return impl_->encoder ? impl_->encoder->arenaBytes() : 0; }
 uint32_t NemoChonk::lanes() const noexcept { return impl_->numLanes; }
 uint32_t NemoChonk::poolPages() const noexcept { return impl_->poolPages; }

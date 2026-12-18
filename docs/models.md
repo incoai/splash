@@ -145,7 +145,13 @@ stays BF16. The routed experts use the original MXFP4 codes. By default
 `--weights auto` to load the dense/GDP/attention/FFN trunk projections as
 symmetric block-32 Q8_0 (~3 GiB lower memory and faster decode) while keeping
 embeddings, the target LM head, expert routers, indexer head weights, norms and
-vision encoder in BF16. For
+vision encoder in BF16. `--expert-memory` (`auto`, `off`, or a size such as
+`28G`) streams the 29 layers of routed MXFP4 experts from the consolidated
+safetensors shards through an ARC GPU cache (overlapped with each layer's mixer
+and shared FFN via shortcut routing, with next-layer read-ahead during prefill),
+fitting Nano on 64 GiB Macs (~39 GiB Metal memory at `--expert-memory 28G
+--weights auto`). On Macs whose budget holds the full checkpoint, `auto` keeps
+all experts resident. For
 unconstrained text generation (both greedy and sampled) the built-in
 predictor adapts its proposal depth up to three tokens using a draft-only Q4
 shadow copy of the LM head (and switches to direct batched target decode at

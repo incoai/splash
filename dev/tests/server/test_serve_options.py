@@ -379,6 +379,8 @@ class ServeOptionsTests(unittest.TestCase):
                 "65",
                 "--weights",
                 "auto",
+                "--expert-memory",
+                "28G",
             ]
         )
         api._resident_options(args)
@@ -387,14 +389,13 @@ class ServeOptionsTests(unittest.TestCase):
         for flag, value in (
             ("--max-concurrent-requests", "2"),
             ("--kv-format", "bf16"),
-            ("--expert-memory", "off"),
+            ("--expert-memory", str(28 << 30)),
             ("--gpu-share", "65"),
             ("--weights", "auto"),
         ):
             self.assertEqual(command[command.index(flag) + 1], value)
         for flag, value in (
             ("--max-cache-disk", "1G"),
-            ("--expert-memory", "8G"),
             ("--kv-format", "nvfp4"),
             ("--state-format", "bf16"),
         ):
