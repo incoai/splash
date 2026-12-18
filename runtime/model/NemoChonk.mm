@@ -693,8 +693,7 @@ struct NemoChonk::Impl final {
       L.verifyOffset = totalVerifyRows;
       totalVerifyRows += L.verifyCount;
       if (L.verifyCount != L.batchRows) contiguousFromZero = false;
-      const bool laneGpuArgmax =
-          item.proposals > 0 && item.options.allowMask != 0 && item.options.invTemperature == 0.0f;
+      const bool laneGpuArgmax = item.options.allowMask != 0 && item.options.invTemperature == 0.0f;
       if (laneGpuArgmax) {
         anyGpuArgmax = true;
         if (!commonAllowMask) commonAllowMask = item.options.allowMask;
@@ -739,8 +738,7 @@ struct NemoChonk::Impl final {
           if (!item.last) continue;
           auto &L = lanes[item.lane];
           L.hasLogits = true;
-          const bool laneGpuArgmax =
-              item.proposals > 0 && item.options.allowMask != 0 && item.options.invTemperature == 0.0f;
+          const bool laneGpuArgmax = item.options.allowMask != 0 && item.options.invTemperature == 0.0f;
           if (laneGpuArgmax) L.usedGpuArgmax = true;
           const uint32_t mask = item.options.allowMask ? item.options.allowMask : TEXT_ALLOW_ALL;
           for (uint32_t r = 0; r < L.verifyCount; ++r) maskPtr[L.verifyOffset + r] = mask;
@@ -809,6 +807,13 @@ void NemoChonk::prepareImages(const ModelRequest &request, uint32_t laneIndex) {
   for (const auto &image : request.images) {
     const auto bytes = image.pixelBytes(imagePatchPixels);
     const auto width = image.gridWidth / 2, height = image.gridHeight / 2;
+    if (image.offset + image.tokens + height <= request.restoredTokens) {
+      if (!image.pixelsOmitted) {
+        if (pixels.size() < bytes) throw std::invalid_argument("invalid Pixtral image span");
+        pixels = pixels.subspan(bytes);
+      }
+      continue;
+    }
     if (!model.encoder || image.pixelsOmitted || pixels.size() < bytes ||
         uint64_t{image.offset} + image.tokens + height > request.prompt.size())
       throw std::invalid_argument("invalid Pixtral image span");
@@ -930,6 +935,59 @@ uint64_t NemoChonk::pageBytes() {
   const uint64_t targetPerToken = 2 * (SPARSE_MQA_WIDTH + SPARSE_MQA_WIDTH / 128u) + SPARSE_INDEX_WIDTH + 1u;
   const uint64_t predictorPerToken = 2 * SPARSE_MQA_WIDTH * 2 + SPARSE_INDEX_WIDTH + 1u;
   return kv::kPageTokens * (targetLayers * targetPerToken + predictorPerToken);
+}
+
+uint64_t NemoChonk::stateSnapshotBytes() {
+  const uint64_t deltaLayers = static_cast<uint64_t>(std::ranges::count(kLayers, 'M'));
+  uint64_t perLayer = ops::DeltaProduct::stateBytes;
+  for (uint32_t j = 0; j < 3; ++j) perLayer += uint64_t{GDP_TAPS - 1} * ops::DeltaProduct::widths[j] * 2;
+  return deltaLayers * perLayer + Impl::rowBytes;
+}
+
+void NemoChonk::captureState(uint32_t laneIndex, std::span<uint8_t> dst) const {
+  const auto &L = impl_->laneAt(laneIndex);
+  if (L.pending) throw std::logic_error("cannot capture uncommitted NemoChonk state");
+  if (dst.size() != stateSnapshotBytes()) throw std::invalid_argument("invalid NemoChonk state snapshot size");
+  size_t off = 0;
+  for (const auto &s : L.states) {
+    for (uint32_t j = 0; j < 3; ++j) {
+      const size_t bytes = size_t{GDP_TAPS - 1} * ops::DeltaProduct::widths[j] * 2;
+      const auto *src = static_cast<const uint8_t *>(s.history[j].contents()) + size_t{s.slot} * bytes;
+      std::memcpy(dst.data() + off, src, bytes);
+      off += bytes;
+    }
+    const size_t memBytes = ops::DeltaProduct::stateBytes;
+    const auto *src = static_cast<const uint8_t *>(s.memory.contents()) + size_t{s.slot} * memBytes;
+    std::memcpy(dst.data() + off, src, memBytes);
+    off += memBytes;
+  }
+  const auto *readout = static_cast<const uint8_t *>(impl_->prevReadouts.contents()) + size_t{laneIndex} * Impl::rowBytes;
+  std::memcpy(dst.data() + off, readout, Impl::rowBytes);
+}
+
+void NemoChonk::restoreState(uint32_t laneIndex, uint32_t boundary, std::span<const uint8_t> src, bool predict) {
+  auto &L = impl_->laneAt(laneIndex);
+  if (boundary > impl_->context || src.size() != stateSnapshotBytes())
+    throw std::invalid_argument("invalid NemoChonk state restore");
+  size_t off = 0;
+  for (auto &s : L.states) {
+    for (uint32_t j = 0; j < 3; ++j) {
+      const size_t bytes = size_t{GDP_TAPS - 1} * ops::DeltaProduct::widths[j] * 2;
+      std::memcpy(s.history[j].contents(), src.data() + off, bytes);
+      off += bytes;
+    }
+    const size_t memBytes = ops::DeltaProduct::stateBytes;
+    std::memcpy(s.memory.contents(), src.data() + off, memBytes);
+    off += memBytes;
+    s.slot = 0;
+  }
+  auto *readout = static_cast<uint8_t *>(impl_->prevReadouts.contents()) + size_t{laneIndex} * Impl::rowBytes;
+  std::memcpy(readout, src.data() + off, Impl::rowBytes);
+  L.used = boundary;
+  L.pending = 0;
+  L.predict = predict;
+  L.batchRowOffset = L.batchRows = L.verifyOffset = L.verifyCount = L.predSlot = 0;
+  L.usedGpuArgmax = L.hasLogits = false;
 }
 
 void NemoChonk::copyPage(uint32_t from, uint32_t to) {

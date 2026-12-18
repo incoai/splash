@@ -191,3 +191,14 @@ class TekkenTest(unittest.TestCase):
             )
             put(projector, text, 1)
             self.assertEqual(projector.finish(False)[0], text)
+
+    def test_head_tokens_marks_system_prompt_before_inst(self):
+        job = self.prepare(
+            [
+                dict(role="system", content="You are a precise assistant."),
+                dict(role="user", content="Hello"),
+            ]
+        )
+        inst = self.tokenizer.convert_tokens_to_ids("[INST]")
+        self.assertGreater(job.head_tokens, 0)
+        self.assertEqual(job.prompt_tokens[job.head_tokens], inst)

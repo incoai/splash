@@ -167,6 +167,37 @@ void verify(Fixture &f) {
     require(std::equal(reference.begin(), reference.end(), pOut), "packed GDP projection changed output");
     require(!std::memcmp(full.memory.contents(), packedState.memory.contents(), DeltaProduct::stateBytes),
             "packed GDP projection changed state");
+
+    // Verify fused short-batch packed path (delta_conv_carry_qkv + delta_product_gate)
+    // across chunking and speculative capture/commit.
+    auto runPacked = [&](DeltaProductState &st, uint32_t offset, uint32_t count, bool cap = false) {
+      DeltaProductBuffers sub = pb;
+      sub.packed = f.backend.view(packedBuf, uint64_t{offset} * GDP_PACKED_WIDTH * 2,
+                                  uint64_t{count} * GDP_PACKED_WIDTH * 2);
+      sub.output = f.backend.view(pb.output, uint64_t{offset} * GDP_OUTPUT * 2, uint64_t{count} * GDP_OUTPUT * 2);
+      CommandGraph g;
+      DeltaProduct::add(g, w, st, sub, count, cap);
+      static_cast<void>(f.backend.submitCommandAsync(g.dispatches()).wait());
+    };
+    auto packedSplit = f.initial();
+    std::memset(pb.output.contents(), 0, pb.output.sizeBytes());
+    runPacked(packedSplit, 0, 4);
+    runPacked(packedSplit, 4, 1);
+    runPacked(packedSplit, 5, 4);
+    require(std::equal(reference.begin(), reference.end(), pOut), "fused packed short-batch changed output");
+    require(!std::memcmp(full.memory.contents(), packedSplit.memory.contents(), DeltaProduct::stateBytes),
+            "fused packed short-batch changed state");
+    for (uint32_t kept = 1; kept <= 4; ++kept) {
+      auto ps = f.initial(4);
+      std::memset(pb.output.contents(), 0, pb.output.sizeBytes());
+      runPacked(ps, 0, 3);
+      runPacked(ps, 3, 4, true);
+      DeltaProduct::commit(ps, kept);
+      runPacked(ps, 3 + kept, Fixture::rows - 3 - kept);
+      require(!std::memcmp(full.memory.contents(), ps.memory.contents(), DeltaProduct::stateBytes),
+              "fused packed rollback changed state");
+      require(std::equal(reference.begin(), reference.end(), pOut), "fused packed rollback changed output");
+    }
   }
 
   CommandGraph refused;

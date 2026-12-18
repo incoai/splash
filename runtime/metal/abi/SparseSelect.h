@@ -41,4 +41,5 @@ struct SparseRows {
   uint32_t rows;
   uint32_t score_stride;
   uint32_t splits;
+  uint32_t slot_bias;
 };

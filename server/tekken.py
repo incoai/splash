@@ -87,6 +87,10 @@ class Tekken:
         vocab = {b.decode("latin1").translate(table): i for b, i in regular.items()}
         self.backend_tokenizer = Tokenizer(models.WordLevel(vocab=vocab | special))
         self.backend_tokenizer.decoder = decoders.ByteLevel()
+        self._turn_openings = tuple(
+            tuple(self.encode(text, add_special_tokens=False))
+            for text in TEKKEN.turn_openings
+        )
 
     def convert_tokens_to_ids(self, text):
         return self.tok.get_special_token(text)
@@ -175,5 +179,7 @@ class Tekken:
             positions,
             thinking and add_generation_prompt,
             len(suffix),
-            _head_tokens(messages, None, ids, turn_openings),
+            _head_tokens(
+                messages, prompt.tools, ids, self._turn_openings or turn_openings
+            ),
         )

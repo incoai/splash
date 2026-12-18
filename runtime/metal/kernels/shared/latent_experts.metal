@@ -201,49 +201,67 @@ kernel void text_project_argmax(device const bfloat *x [[buffer(0)]], device con
   const uint live = min(8u, p.rows);
   const uint groups = (p.outputs + 63u) / 64u;
   device const uint4 *x_base = reinterpret_cast<device const uint4 *>(x);
-  float best[8];
-  uint best_col[8];
-  for (uint r = 0; r < 8; ++r) {
-    best[r] = -INFINITY;
-    best_col[r] = UINT_MAX;
+  if (!lane) {
+    for (uint r = 0; r < live; ++r) {
+      sg_val[r][sg] = -INFINITY;
+      sg_idx[r][sg] = UINT_MAX;
+    }
   }
+  auto update_row = [&](uint r, float val, uint column) {
+    if (!lane) {
+      const float cur = sg_val[r][sg];
+      if (!isfinite(val)) {
+        sg_val[r][sg] = INFINITY;
+        sg_idx[r][sg] = UINT_MAX;
+      } else if (cur != INFINITY && (val > cur || (val == cur && column < sg_idx[r][sg]))) {
+        sg_val[r][sg] = val;
+        sg_idx[r][sg] = column;
+      }
+    }
+  };
   for (uint k = 0; k < 8; ++k) {
     const uint column = group * 64 + k * 8 + sg;
     if (column >= p.outputs) break;
     if (!text_token_allowed(column, p.allow_mask)) continue;
     device const uint4 *w = reinterpret_cast<device const uint4 *>(weight + ulong(column) * p.inputs);
-    float a0 = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0, a6 = 0, a7 = 0;
-    for (uint j = lane; j < chunks; j += 32) {
-      const uint4 wv = w[j];
-      const float4 wa = float4(as_type<bfloat4>(wv.xy));
-      const float4 wb = float4(as_type<bfloat4>(wv.zw));
-      { const uint4 xv = x_base[j]; a0 += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb); }
-      if (live > 1u) { const uint4 xv = x_base[chunks + j]; a1 += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb); }
-      if (live > 2u) { const uint4 xv = x_base[2u * chunks + j]; a2 += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb); }
-      if (live > 3u) { const uint4 xv = x_base[3u * chunks + j]; a3 += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb); }
-      if (live > 4u) { const uint4 xv = x_base[4u * chunks + j]; a4 += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb); }
-      if (live > 5u) { const uint4 xv = x_base[5u * chunks + j]; a5 += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb); }
-      if (live > 6u) { const uint4 xv = x_base[6u * chunks + j]; a6 += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb); }
-      if (live > 7u) { const uint4 xv = x_base[7u * chunks + j]; a7 += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb); }
-    }
-    const float vals[8] = {a0, a1, a2, a3, a4, a5, a6, a7};
-    for (uint r = 0; r < live; ++r) {
-      const float val = simd_sum(vals[r]);
-      if (!lane) {
-        if (!isfinite(val)) {
-          best[r] = INFINITY;
-          best_col[r] = UINT_MAX;
-        } else if (best[r] != INFINITY && (val > best[r] || (val == best[r] && column < best_col[r]))) {
-          best[r] = val;
-          best_col[r] = column;
-        }
+    if (live <= 4u) {
+      float a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+      for (uint j = lane; j < chunks; j += 32) {
+        const uint4 wv = w[j];
+        const float4 wa = float4(as_type<bfloat4>(wv.xy));
+        const float4 wb = float4(as_type<bfloat4>(wv.zw));
+        { const uint4 xv = x_base[j]; a0 += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb); }
+        if (live > 1u) { const uint4 xv = x_base[chunks + j]; a1 += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb); }
+        if (live > 2u) { const uint4 xv = x_base[2u * chunks + j]; a2 += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb); }
+        if (live > 3u) { const uint4 xv = x_base[3u * chunks + j]; a3 += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb); }
       }
-    }
-  }
-  if (!lane) {
-    for (uint r = 0; r < live; ++r) {
-      sg_val[r][sg] = best[r];
-      sg_idx[r][sg] = best_col[r];
+      update_row(0, simd_sum(a0), column);
+      if (live > 1u) update_row(1, simd_sum(a1), column);
+      if (live > 2u) update_row(2, simd_sum(a2), column);
+      if (live > 3u) update_row(3, simd_sum(a3), column);
+    } else {
+      float a0 = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0, a6 = 0, a7 = 0;
+      for (uint j = lane; j < chunks; j += 32) {
+        const uint4 wv = w[j];
+        const float4 wa = float4(as_type<bfloat4>(wv.xy));
+        const float4 wb = float4(as_type<bfloat4>(wv.zw));
+        { const uint4 xv = x_base[j]; a0 += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb); }
+        { const uint4 xv = x_base[chunks + j]; a1 += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb); }
+        { const uint4 xv = x_base[2u * chunks + j]; a2 += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb); }
+        { const uint4 xv = x_base[3u * chunks + j]; a3 += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb); }
+        { const uint4 xv = x_base[4u * chunks + j]; a4 += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb); }
+        if (live > 5u) { const uint4 xv = x_base[5u * chunks + j]; a5 += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb); }
+        if (live > 6u) { const uint4 xv = x_base[6u * chunks + j]; a6 += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb); }
+        if (live > 7u) { const uint4 xv = x_base[7u * chunks + j]; a7 += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb); }
+      }
+      update_row(0, simd_sum(a0), column);
+      update_row(1, simd_sum(a1), column);
+      update_row(2, simd_sum(a2), column);
+      update_row(3, simd_sum(a3), column);
+      update_row(4, simd_sum(a4), column);
+      if (live > 5u) update_row(5, simd_sum(a5), column);
+      if (live > 6u) update_row(6, simd_sum(a6), column);
+      if (live > 7u) update_row(7, simd_sum(a7), column);
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);

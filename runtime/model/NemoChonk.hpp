@@ -67,6 +67,9 @@ public:
   void finishStep(uint32_t lane = 0);
   [[nodiscard]] std::span<const float> logits(uint32_t lane = 0) const;
   static uint64_t pageBytes();
+  static uint64_t stateSnapshotBytes();
+  void captureState(uint32_t lane, std::span<uint8_t> dst) const;
+  void restoreState(uint32_t lane, uint32_t boundary, std::span<const uint8_t> src, bool predict);
   static constexpr uint32_t pageCount(uint32_t context) {
     // The engine reserves a complete verify block at the last position,
     // even for a target that uses only its first row.

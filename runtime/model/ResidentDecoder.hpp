@@ -25,11 +25,13 @@ public:
   void suspend(uint64_t id) override;
   [[nodiscard]] StateAdmission resume(const ModelRequest &request) override;
   void end(uint64_t id) override;
-  std::unique_ptr<StateRestore> beginRestore(uint64_t, uint32_t, std::shared_ptr<const CompositeState>,
-                                            bool, std::function<void()>) override;
+  std::unique_ptr<StateRestore> beginRestore(uint64_t id, uint32_t boundary,
+                                            std::shared_ptr<const CompositeState> state, bool restoreDraft,
+                                            std::function<void()> completion) override;
   void setDraftContextPlan(uint64_t, DraftContextPlan) override {}
-  std::shared_ptr<StateReservation> reserveState(uint64_t, uint32_t, metal::AllocationFailure &) override { return {}; }
-  std::shared_ptr<const CompositeState> snapshot(uint64_t) override { return {}; }
+  std::shared_ptr<StateReservation> reserveState(uint64_t id, uint32_t tokens,
+                                                 metal::AllocationFailure &refusal) override;
+  std::shared_ptr<const CompositeState> snapshot(uint64_t id) override;
   uint64_t releaseIdleBuffer(bool) noexcept override { return 0; }
   std::optional<std::string> provideMask(uint64_t id, std::span<const uint32_t> words,
                                          std::span<const uint32_t> forced) override;
@@ -52,6 +54,8 @@ private:
   ModelTelemetry telemetry_;
   uint32_t lanes_;
   uint32_t pages_;
+  uint32_t maxCachedStates_;
+  std::shared_ptr<std::atomic<uint32_t>> liveStates_;
   bool allocated_ = false;
   NemoChonk model_;
   std::vector<std::optional<uint64_t>> laneOwner_;

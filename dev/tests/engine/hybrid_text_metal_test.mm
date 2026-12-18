@@ -67,7 +67,7 @@ void pagedAttention(MetalBackend &backend) {
   }
   CommandGraph graph;
   auto quantizeAt = [&](MetalBuffer x, MetalBuffer codes, MetalBuffer scales, uint32_t pos, uint32_t n, uint32_t dim) {
-    graph.add("sparse_quantize_fp8", {x, codes, scales, pages}, SparseRows{pos, n, dim, 1},
+    graph.add("sparse_quantize_fp8", {x, codes, scales, pages}, SparseRows{pos, n, dim, 1, 0},
               {n * dim / 128, 1, 1}, {128, 1, 1});
   };
   quantizeAt(initK, keys, keyScales, 0, 1, width);
@@ -77,7 +77,7 @@ void pagedAttention(MetalBackend &backend) {
   quantizeAt(freshV, values, valueScales, first, rows, width);
   quantizeAt(freshIndex, indexK, indexScales, first, rows, index);
 
-  const SparseRows range{first, rows, end, 1};
+  const SparseRows range{first, rows, end, 1, 0};
   graph.add("sparse_token_scores_decode", {indexQ, indexK, indexScales, heads, scores, pages}, range,
             {(end + 63) / 64, (rows + 3) / 4, 1}, {128, 1, 1});
   splash::ops::SparseSelect::add(graph, scores, positions, rows, {first, end, SPARSE_KEYS, 1, 0});
@@ -94,7 +94,7 @@ void pagedAttention(MetalBackend &backend) {
   const auto partials = sharedBuffer(backend, uint64_t{rows} * 4 * query * 4);
   const auto meta = sharedBuffer(backend, uint64_t{rows} * 4 * SPARSE_QUERY_HEADS * 8);
   const auto splitOut = sharedBuffer(backend, rows * query * 2);
-  const SparseRows splitRange{first, rows, end, 4};
+  const SparseRows splitRange{first, rows, end, 4, 0};
   CommandGraph splitGraph;
   splitGraph.add("sparse_mqa_split_fp8",
                  {q, keys, keyScales, values, valueScales, positions, partials, meta, pages}, splitRange,
@@ -124,9 +124,9 @@ void pagedAttention(MetalBackend &backend) {
     bits(pRawK)[i] = roundBfloat16(float(int(rng() % 33) - 16) / 16.0F);
   for (uint32_t i = 0; i < prefillRows * SPARSE_INDEX_HEADS; ++i)
     bits(pH)[i] = roundBfloat16(float(int(rng() % 17) - 8) / 8.0F);
-  const SparseRows pRange{prefillKeys - prefillRows, prefillRows, prefillKeys, 1};
+  const SparseRows pRange{prefillKeys - prefillRows, prefillRows, prefillKeys, 1, 0};
   CommandGraph scoreGraph;
-  scoreGraph.add("sparse_quantize_fp8", {pRawK, pK, pKS, pPages}, SparseRows{0, prefillKeys, index, 1},
+  scoreGraph.add("sparse_quantize_fp8", {pRawK, pK, pKS, pPages}, SparseRows{0, prefillKeys, index, 1, 0},
                  {prefillKeys * index / 128, 1, 1}, {128, 1, 1});
   scoreGraph.add("sparse_token_scores_prefill", {pQ, pK, pKS, pH, pPrefill, pPages}, pRange,
                  {(prefillKeys + 63) / 64, (prefillRows + 15) / 16, 1}, {128, 1, 1});

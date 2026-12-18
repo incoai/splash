@@ -39,12 +39,19 @@ void DeltaProduct::add(metal::CommandGraph &graph, const DeltaProductWeights &w,
   const uint32_t readSlot = s.slot;
   if (usePacked) {
     const DeltaConvParams p{rows, 0u, 0u, 1.0F / std::sqrt(float(GDP_KEY)), snapshots, readSlot, GDP_PACKED_WIDTH, 0u};
-    graph.add("delta_conv_qkv",
-              {b.packed, s.history[0], s.history[1], s.history[2], w.convolution[0], w.convolution[1], w.convolution[2],
-               b.convolved[0], b.convolved[1], b.convolved[2]},
-              p, {GDP_HEADS + 2u * GDP_HEADS * GDP_STEPS, rows, 1}, {GDP_KEY, 1, 1});
-    graph.add("delta_carry_qkv", {b.packed, s.history[0], s.history[1], s.history[2]}, p,
-              {(GDP_Q + GDP_K + GDP_V) / 128u, 1, 1}, {128, 1, 1});
+    if (rows <= 8) {
+      graph.add("delta_conv_carry_qkv",
+                {b.packed, s.history[0], s.history[1], s.history[2], w.convolution[0], w.convolution[1],
+                 w.convolution[2], b.convolved[0], b.convolved[1], b.convolved[2]},
+                p, {GDP_HEADS + 2u * GDP_HEADS * GDP_STEPS, 1, 1}, {GDP_KEY, 1, 1});
+    } else {
+      graph.add("delta_conv_qkv",
+                {b.packed, s.history[0], s.history[1], s.history[2], w.convolution[0], w.convolution[1],
+                 w.convolution[2], b.convolved[0], b.convolved[1], b.convolved[2]},
+                p, {GDP_HEADS + 2u * GDP_HEADS * GDP_STEPS, rows, 1}, {GDP_KEY, 1, 1});
+      graph.add("delta_carry_qkv", {b.packed, s.history[0], s.history[1], s.history[2]}, p,
+                {(GDP_Q + GDP_K + GDP_V) / 128u, 1, 1}, {128, 1, 1});
+    }
   } else {
     for (uint32_t i = 0; i < widths.size(); ++i) {
       const DeltaConvParams p{rows, widths[i], i == 2 ? GDP_VALUE : GDP_KEY,
@@ -61,15 +68,25 @@ void DeltaProduct::add(metal::CommandGraph &graph, const DeltaProductWeights &w,
                              usePacked ? GDP_PACKED_WIDTH : GDP_HEADS * GDP_STEPS,
                              usePacked ? GDP_PACKED_BETA_OFFSET : 0u,
                              usePacked ? GDP_PACKED_WIDTH : GDP_HEADS,
-                             usePacked ? GDP_PACKED_DECAY_OFFSET : 0u};
-  graph.add("delta_product",
-            {b.convolved[0], b.convolved[1], b.convolved[2], usePacked ? b.packed : b.strength,
-             usePacked ? b.packed : b.decay, w.logA, w.bias, s.memory, b.recurrent},
-            scan, {GDP_HEADS * (GDP_VALUE / 16u), 1, 1}, {128, 1, 1});
-  const DeltaGateParams gateParams{usePacked ? GDP_PACKED_WIDTH : GDP_OUTPUT,
-                                   usePacked ? GDP_PACKED_GATE_OFFSET : 0u};
-  graph.add("delta_gate", {b.recurrent, usePacked ? b.packed : b.gate, w.norm, b.output}, gateParams,
-            {heads, 1, 1}, {GDP_VALUE, 1, 1});
+                             usePacked ? GDP_PACKED_DECAY_OFFSET : 0u,
+                             usePacked ? GDP_PACKED_WIDTH : GDP_OUTPUT,
+                             usePacked ? GDP_PACKED_GATE_OFFSET : 0u};
+  if (rows <= 16) {
+    graph.add("delta_product_gate",
+              {b.convolved[0], b.convolved[1], b.convolved[2], usePacked ? b.packed : b.strength,
+               usePacked ? b.packed : b.decay, w.logA, w.bias, s.memory, usePacked ? b.packed : b.gate, w.norm,
+               b.output},
+              scan, {GDP_HEADS, 1, 1}, {256, 1, 1});
+  } else {
+    graph.add("delta_product",
+              {b.convolved[0], b.convolved[1], b.convolved[2], usePacked ? b.packed : b.strength,
+               usePacked ? b.packed : b.decay, w.logA, w.bias, s.memory, b.recurrent},
+              scan, {GDP_HEADS * (GDP_VALUE / 16u), 1, 1}, {128, 1, 1});
+    const DeltaGateParams gateParams{usePacked ? GDP_PACKED_WIDTH : GDP_OUTPUT,
+                                     usePacked ? GDP_PACKED_GATE_OFFSET : 0u};
+    graph.add("delta_gate", {b.recurrent, usePacked ? b.packed : b.gate, w.norm, b.output}, gateParams,
+              {heads, 1, 1}, {GDP_VALUE, 1, 1});
+  }
   if (!capture) s.slot = 0;
 }
 

@@ -19,7 +19,7 @@ public:
   explicit Step(size_t count, ModelTelemetry &metrics) : telemetry(metrics), results(count) {}
   bool ready() const noexcept override { return !command || command->ready(); }
   std::vector<ModelStepResult> wait() override {
-    const double gpu = command ? command->wait().gpuSeconds : 0;
+    const double gpu = extraGpuSeconds + (command ? command->wait().gpuSeconds : 0);
     if (finish) finish(results);
     timing.wallMilliseconds = awakeMilliseconds() - started;
     uint64_t consumed = 0;
@@ -38,10 +38,38 @@ public:
 
   ModelTelemetry &telemetry;
   double started = awakeMilliseconds();
+  double extraGpuSeconds = 0;
   CommandSample timing;
   std::optional<metal::CommandTicket> command;
   std::vector<ModelStepResult> results;
   std::function<void(std::vector<ModelStepResult> &)> finish;
+};
+
+struct NemoStateSlot final {
+  NemoStateSlot(uint64_t size, std::shared_ptr<std::atomic<uint32_t>> counter)
+      : bytes(size), live(std::move(counter)) {
+    live->fetch_add(1, std::memory_order_relaxed);
+  }
+  ~NemoStateSlot() { live->fetch_sub(1, std::memory_order_relaxed); }
+  NemoStateSlot(const NemoStateSlot &) = delete;
+  NemoStateSlot &operator=(const NemoStateSlot &) = delete;
+
+  std::vector<uint8_t> bytes;
+  std::shared_ptr<std::atomic<uint32_t>> live;
+};
+
+class NemoStateReservation final : public StateReservation {
+public:
+  explicit NemoStateReservation(std::shared_ptr<NemoStateSlot> s) : slot(std::move(s)) {}
+  std::shared_ptr<NemoStateSlot> slot;
+};
+
+class NemoCompositeState final : public CompositeState {
+public:
+  explicit NemoCompositeState(std::shared_ptr<NemoStateSlot> s) : slot(std::move(s)) {}
+  [[nodiscard]] uint64_t bytes() const noexcept override { return slot->bytes.size(); }
+  [[nodiscard]] uint64_t residentBytes() const noexcept override { return slot->bytes.size(); }
+  std::shared_ptr<NemoStateSlot> slot;
 };
 
 } // namespace
@@ -61,6 +89,7 @@ struct ResidentDecoder::Sequence final {
   bool constrained, ignoreEos, tools, thinking, images;
   std::optional<ThinkingBudget> budget;
   uint32_t prefill = 0, limit = 0, generated = 0;
+  double mtpAcceptEma = 0.70;
   std::vector<uint32_t> mask, scoreTokens;
   std::unordered_map<uint32_t, uint32_t> counts;
   std::optional<uint32_t> pendingToken;
@@ -82,6 +111,34 @@ struct ResidentDecoder::Sequence final {
     if (constrained || images || limit <= 1) return false;
     if (!sampling.temperature) return true;
     return !hasPenalties() && !budget;
+  }
+
+  uint32_t targetProposals(uint32_t activeLanes) const {
+    if (!predicts() || limit <= generated) return 0;
+    const uint32_t remaining = limit - generated;
+    uint32_t cap = NemoChonk::predictionDepth;
+    if (activeLanes >= 4) {
+      // With 512 routed MXFP4 experts (top-10/tok), B >= 4 lanes already
+      // saturate distinct experts; skipping MTP avoids 3x draft passes and
+      // 4x verify-row expansion while keeping predictor KV warm for resume.
+      return 0;
+    } else if (activeLanes == 3) {
+      cap = 1;
+    } else if (activeLanes == 2) {
+      cap = mtpAcceptEma >= 0.70 ? 3u : 2u;
+    } else if (sampling.temperature > 0.0) {
+      cap = mtpAcceptEma >= 0.65 ? 3u : (mtpAcceptEma >= 0.30 ? 2u : 1u);
+    } else {
+      cap = mtpAcceptEma >= 0.45 ? 3u : (mtpAcceptEma >= 0.25 ? 2u : 1u);
+    }
+    return std::min(cap, remaining);
+  }
+
+  void noteMtpAcceptance(uint32_t drafted, uint32_t accepted) {
+    if (!drafted) return;
+    const uint32_t denom = std::min(drafted, accepted + 1);
+    const double observed = double(accepted) / double(denom);
+    mtpAcceptEma = 0.75 * mtpAcceptEma + 0.25 * observed;
   }
 
   bool usesGpuVerifyArgmax() const {
@@ -286,6 +343,8 @@ uint64_t ResidentDecoder::requiredBytes(uint32_t context, uint32_t lanes) {
 ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context,
                                  uint32_t imagePatches, uint32_t lanes)
     : lanes_(lanes), pages_(NemoChonk::poolPageCount(context, lanes)),
+      maxCachedStates_(std::max<uint32_t>(8u, lanes * 2u)),
+      liveStates_(std::make_shared<std::atomic<uint32_t>>(0)),
       model_(backend, directory, context, kRows, imagePatches, lanes), laneOwner_(lanes) {
   telemetry_.visionArenaBytes = model_.visionArenaBytes();
 }
@@ -347,7 +406,9 @@ StateAdmission ResidentDecoder::resume(const ModelRequest &request) {
   sequence.prefill = static_cast<uint32_t>(request.prompt.size());
   sequence.limit = request.maxNewTokens;
   sequence.pendingToken.reset();
-  model_.reset(sequence.predicts(), lane);
+  // Always keep predictor KV and prevReadout current so cached prefixes can be
+  // restored by any subsequent request regardless of its decoding mode.
+  model_.reset(true, lane);
   model_.prepareImages(request, lane);
   telemetry_.imageEncodes += request.images.size();
   laneOwner_[lane] = request.id;
@@ -366,9 +427,38 @@ void ResidentDecoder::end(uint64_t id) {
   }
 }
 
-std::unique_ptr<StateRestore> ResidentDecoder::beginRestore(uint64_t, uint32_t, std::shared_ptr<const CompositeState>,
-                                                            bool, std::function<void()>) {
-  throw std::logic_error("a resident recurrent state cannot be restored from KV alone");
+std::unique_ptr<StateRestore> ResidentDecoder::beginRestore(uint64_t id, uint32_t boundary,
+                                                            std::shared_ptr<const CompositeState> state, bool,
+                                                            std::function<void()>) {
+  auto it = sequences_.find(id);
+  const auto *nemo = dynamic_cast<const NemoCompositeState *>(state.get());
+  if (it == sequences_.end() || !it->second->lane || laneOwner_[*it->second->lane] != id || !nemo)
+    throw std::logic_error("invalid resident composite state restore");
+  model_.restoreState(*it->second->lane, boundary, nemo->slot->bytes, true);
+  return {};
+}
+
+std::shared_ptr<StateReservation> ResidentDecoder::reserveState(uint64_t id, uint32_t,
+                                                                metal::AllocationFailure &refusal) {
+  auto it = sequences_.find(id);
+  if (it == sequences_.end() || !it->second->lane || laneOwner_[*it->second->lane] != id)
+    throw std::logic_error("unknown resident sequence");
+  if (liveStates_->load(std::memory_order_relaxed) >= maxCachedStates_) {
+    refusal = metal::AllocationFailure::EngineBudget;
+    return {};
+  }
+  return std::make_shared<NemoStateReservation>(
+      std::make_shared<NemoStateSlot>(NemoChonk::stateSnapshotBytes(), liveStates_));
+}
+
+std::shared_ptr<const CompositeState> ResidentDecoder::snapshot(uint64_t id) {
+  auto it = sequences_.find(id);
+  if (it == sequences_.end() || !it->second->lane || laneOwner_[*it->second->lane] != id)
+    throw std::logic_error("unknown resident sequence");
+  if (liveStates_->load(std::memory_order_relaxed) >= maxCachedStates_) return {};
+  auto slot = std::make_shared<NemoStateSlot>(NemoChonk::stateSnapshotBytes(), liveStates_);
+  model_.captureState(*it->second->lane, slot->bytes);
+  return std::make_shared<NemoCompositeState>(std::move(slot));
 }
 
 std::optional<std::string> ResidentDecoder::provideMask(uint64_t id, std::span<const uint32_t> words,
@@ -401,33 +491,92 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
       uint64_t requestId;
       uint32_t lane;
       bool last;
+      std::vector<std::shared_ptr<const CompositeState>> captured;
+      std::shared_ptr<NemoStateSlot> endSlot;
     };
     std::vector<PrefillLane> workLanes;
+    workLanes.reserve(items.size());
+    std::vector<uint32_t> cursor(items.size(), 0);
+    std::vector<size_t> capIdx(items.size(), 0);
+    std::vector<std::vector<std::shared_ptr<const CompositeState>>> captured(items.size());
+    for (size_t i = 0; i < items.size(); ++i) {
+      const auto &item = items[i];
+      auto &s = *sequences_.at(item.requestId);
+      const uint32_t lane = *s.lane;
+      step->results[i].consumedPromptTokens = item.tokenCount;
+      workLanes.push_back({model_.length(lane), item.tokenCount, 0});
+      captured[i].reserve(item.stateCaptures.size());
+    }
+    step->timing.work = prefillWork(workLanes, 0, 1);
+
+    // Flush any mid-chunk state capture boundaries synchronously before
+    // submitting the final tail asynchronously.
+    for (;;) {
+      std::vector<NemoChonk::LaneSubmit> subBatch;
+      std::vector<std::pair<size_t, std::shared_ptr<NemoStateSlot>>> subCaps;
+      for (size_t i = 0; i < items.size(); ++i) {
+        const auto &item = items[i];
+        const uint32_t endPos = item.logicalPosition + item.tokenCount;
+        if (capIdx[i] >= item.stateCaptures.size() || item.stateCaptures[capIdx[i]].tokens >= endPos) continue;
+        const auto &cap = item.stateCaptures[capIdx[i]];
+        const uint32_t targetOff = cap.tokens - item.logicalPosition;
+        if (targetOff <= cursor[i]) throw std::logic_error("unordered prefill state capture boundary");
+        const auto *res = dynamic_cast<const NemoStateReservation *>(cap.reservation.get());
+        if (!res) throw std::logic_error("invalid resident state reservation");
+        const uint32_t lane = *sequences_.at(item.requestId)->lane;
+        subBatch.push_back(
+            {lane, item.inputTokens.subspan(cursor[i], targetOff - cursor[i]), false, item.pageTable, 0u, {}});
+        subCaps.emplace_back(i, res->slot);
+        cursor[i] = targetOff;
+        ++capIdx[i];
+      }
+      if (subBatch.empty()) break;
+      const auto done = model_.submitBatch(subBatch, {}).wait();
+      step->extraGpuSeconds += done.gpuSeconds;
+      for (const auto &[idx, slot] : subCaps) {
+        const uint32_t lane = *sequences_.at(items[idx].requestId)->lane;
+        model_.finishStep(lane);
+        model_.captureState(lane, slot->bytes);
+        captured[idx].push_back(std::make_shared<NemoCompositeState>(slot));
+      }
+    }
+
     std::vector<NemoChonk::LaneSubmit> batch;
     std::vector<PrefillEntry> entries;
-    workLanes.reserve(items.size());
     batch.reserve(items.size());
     entries.reserve(items.size());
     for (size_t i = 0; i < items.size(); ++i) {
       const auto &item = items[i];
       auto &s = *sequences_.at(item.requestId);
       const uint32_t lane = *s.lane;
-      step->results[i].consumedPromptTokens = item.tokenCount;
-      const bool last = model_.length(lane) + item.tokenCount == s.prefill;
-      workLanes.push_back({model_.length(lane), item.tokenCount, 0});
-      batch.push_back({lane, item.inputTokens, last, item.pageTable, 0u, {}});
-      entries.push_back({i, item.requestId, lane, last});
+      const uint32_t remaining = item.tokenCount - cursor[i];
+      const bool last = model_.length(lane) + remaining == s.prefill;
+      std::shared_ptr<NemoStateSlot> endSlot;
+      if (capIdx[i] < item.stateCaptures.size()) {
+        const auto &cap = item.stateCaptures[capIdx[i]];
+        if (cap.tokens != item.logicalPosition + item.tokenCount || capIdx[i] + 1 != item.stateCaptures.size())
+          throw std::logic_error("unexpected trailing prefill state capture");
+        const auto *res = dynamic_cast<const NemoStateReservation *>(cap.reservation.get());
+        if (!res) throw std::logic_error("invalid resident state reservation");
+        endSlot = res->slot;
+      }
+      batch.push_back({lane, item.inputTokens.subspan(cursor[i], remaining), last, item.pageTable, 0u, {}});
+      entries.push_back({i, item.requestId, lane, last, std::move(captured[i]), std::move(endSlot)});
       if (last && s.scoreTokens.empty() && s.constrained && s.mask.empty())
         step->results[i].nextDecodeStage = DecodeStage::ApplyInitialMask;
     }
-    step->timing.work = prefillWork(workLanes, 0, 1);
     step->command = model_.submitBatch(batch, std::move(completion));
-    step->finish = [this, entries = std::move(entries)](std::vector<ModelStepResult> &results) {
-      for (const auto &e : entries) {
+    step->finish = [this, entries = std::move(entries)](std::vector<ModelStepResult> &results) mutable {
+      for (auto &e : entries) {
         model_.finishStep(e.lane);
+        if (e.endSlot) {
+          model_.captureState(e.lane, e.endSlot->bytes);
+          e.captured.push_back(std::make_shared<NemoCompositeState>(std::move(e.endSlot)));
+        }
+        auto &r = results[e.resultIndex];
+        r.capturedStates = std::move(e.captured);
         auto &s = *sequences_.at(e.requestId);
         if (e.last && !s.scoreTokens.empty()) {
-          auto &r = results[e.resultIndex];
           const auto rowLogits = model_.logits(e.lane);
           for (auto token : s.scoreTokens) r.scoreLogits.push_back(rowLogits[token]);
           r.finished = true;
@@ -437,6 +586,11 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
     return step;
   }
 
+  struct ContinuingLane {
+    size_t itemIndex;
+    uint64_t requestId;
+    uint32_t lane;
+  };
   struct DecodeEntry {
     size_t resultIndex;
     uint64_t requestId;
@@ -446,10 +600,8 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
     bool sampledMtp;
     uint32_t draftMask;
   };
-  std::vector<NemoChonk::LaneSubmit> batch;
-  std::vector<DecodeEntry> active;
-  batch.reserve(items.size());
-  active.reserve(items.size());
+  std::vector<ContinuingLane> continuing;
+  continuing.reserve(items.size());
   for (size_t i = 0; i < items.size(); ++i) {
     const auto &item = items[i];
     auto &s = *sequences_.at(item.requestId);
@@ -473,33 +625,49 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
       if (s.generated == s.limit) {
         result.outputTokensWithoutKv = 1;
       } else {
-        const auto count = s.predicts() ? std::min(NemoChonk::predictionDepth, s.limit - s.generated) : 0u;
-        NemoChonk::DraftOptions draftOptions{};
-        const bool gpuArgmax = count > 0 && s.usesGpuVerifyArgmax();
-        const bool sampledMtp = count > 0 && s.sampling.temperature > 0.0;
-        if (gpuArgmax) {
-          draftOptions.allowMask = s.allowMask();
-        } else if (sampledMtp) {
-          draftOptions.allowMask = s.allowMask();
-          draftOptions.invTemperature = static_cast<float>(1.0 / s.sampling.temperature);
-          draftOptions.seed = s.random();
-        }
-        batch.push_back({lane, result.outputTokens, true, item.pageTable, count, draftOptions});
-        active.push_back({i, item.requestId, lane, count, gpuArgmax, sampledMtp, draftOptions.allowMask});
+        continuing.push_back({i, item.requestId, lane});
         if (s.constrained) result.nextDecodeStage = DecodeStage::ApplyInitialMask;
       }
     }
+  }
+  const uint32_t activeLanes = static_cast<uint32_t>(continuing.size());
+  std::vector<NemoChonk::LaneSubmit> batch;
+  std::vector<DecodeEntry> active;
+  batch.reserve(continuing.size());
+  active.reserve(continuing.size());
+  for (const auto &c : continuing) {
+    const auto &item = items[c.itemIndex];
+    auto &s = *sequences_.at(c.requestId);
+    auto &result = step->results[c.itemIndex];
+    const auto count = s.targetProposals(activeLanes);
+    NemoChonk::DraftOptions draftOptions{};
+    const bool gpuArgmax = s.usesGpuVerifyArgmax();
+    const bool sampledMtp = count > 0 && s.sampling.temperature > 0.0;
+    if (gpuArgmax) {
+      draftOptions.allowMask = s.allowMask();
+    } else if (sampledMtp) {
+      draftOptions.allowMask = s.allowMask();
+      draftOptions.invTemperature = static_cast<float>(1.0 / s.sampling.temperature);
+      draftOptions.seed = s.random();
+    }
+    batch.push_back({c.lane, result.outputTokens, true, item.pageTable, count, draftOptions});
+    active.push_back({c.itemIndex, c.requestId, c.lane, count, gpuArgmax, sampledMtp, draftOptions.allowMask});
   }
   if (!batch.empty()) {
     step->command = model_.submitBatch(batch, std::move(completion));
     step->finish = [this, active = std::move(active)](std::vector<ModelStepResult> &results) {
       for (const auto &e : active) {
-        if (!e.count) {
-          model_.finishStep(e.lane);
-          continue;
-        }
         auto &s = *sequences_.at(e.requestId);
         auto &r = results[e.resultIndex];
+        if (!e.count) {
+          model_.finishStep(e.lane);
+          if (e.gpuArgmax) {
+            const uint32_t next = model_.verifiedArgmax(0, e.lane);
+            if (next == UINT32_MAX) r.failure = "no finite verification token";
+            else s.pendingToken = next;
+          }
+          continue;
+        }
         r.draftedTokens = e.count;
         if (e.gpuArgmax) {
           uint32_t j = 0;
@@ -560,6 +728,7 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
             ++r.acceptedDraftTokens;
           }
         }
+        if (r.failure.empty() && !r.finished) s.noteMtpAcceptance(e.count, r.acceptedDraftTokens);
         model_.commit(r.acceptedDraftTokens, e.lane);
       }
     };

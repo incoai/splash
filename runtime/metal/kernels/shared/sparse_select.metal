@@ -579,7 +579,7 @@ kernel void sparse_quantize_fp8(device const bfloat *input [[buffer(0)]], device
   const float scale = as_type<float>(uint(scale_exp) << 23);
   const uint row = i / p.score_stride;
   const uint col = i % p.score_stride;
-  const uint slot = sparse_address(pages, p.first_position + row);
+  const uint slot = sparse_address(pages, p.first_position + row + p.slot_bias);
   output[ulong(slot) * p.score_stride + col] = encode_fp8_e4m3(value / scale);
   if (!tid) scales[ulong(slot) * (p.score_stride / 128u) + (col / 128u)] = uchar(scale_exp);
 }
@@ -599,7 +599,7 @@ kernel void sparse_round(device const bfloat *input [[buffer(0)]], device bfloat
   const float scale = exp2(ceil(log2(max(maximum, 1e-10f) / 448.0f)));
   const float unscaled = value / scale;
   const float step = exp2(max(-9.0f, floor(log2(max(abs(unscaled), 0x1p-6f))) - 3.0f));
-  const uint slot = p.rows ? sparse_address(pages, p.first_position + i / p.score_stride) * p.score_stride +
+  const uint slot = p.rows ? sparse_address(pages, p.first_position + i / p.score_stride + p.slot_bias) * p.score_stride +
                              i % p.score_stride : i;
   output[slot] = bfloat(rint(unscaled / step) * step * scale);
 }
@@ -633,7 +633,7 @@ kernel void sparse_token_scores_row1(device const bfloat *queries [[buffer(0)]],
   for (uint j = 0; j < 8; ++j) {
     const uint k_local = sg * 8 + j;
     if (k_local >= block_keys) break;
-    const uint slot = sparse_address(pages, key0 + k_local);
+    const uint slot = sparse_address(pages, key0 + k_local + p.slot_bias);
     const uint packed = reinterpret_cast<device const uint *>(keys + ulong(slot) * SPARSE_INDEX_WIDTH)[lane];
     const float scale = as_type<float>(uint(key_scales[slot]) << 23);
     const float4 kv = decode_fp8_e4m3_4(packed, scale);
@@ -684,7 +684,7 @@ kernel void sparse_token_scores_decode(device const bfloat *queries [[buffer(0)]
   }
   if (tid < 64) {
     const uint key = key0 + tid;
-    tile.slots[tid] = key < end ? sparse_address(pages, key) : 0u;
+    tile.slots[tid] = key < end ? sparse_address(pages, key + p.slot_bias) : 0u;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -768,7 +768,7 @@ kernel void sparse_token_scores_prefill(device bfloat *queries [[buffer(0)]],
   constexpr float kInvSqrt = 1.0f / 22.627416997969522f;
   if (tid < 64) {
     const uint key = key0 + tid;
-    tile.slots[tid] = key < end ? sparse_address(pages, key) : 0u;
+    tile.slots[tid] = key < end ? sparse_address(pages, key + p.slot_bias) : 0u;
     tile.w[tid] = float(weights[ulong(row0) * SPARSE_INDEX_HEADS + tid]) * kInvSqrt;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -963,7 +963,7 @@ inline void sparse_mqa_core(device bfloat *query, device const uchar *keys, devi
     const uint block_keys = min(32u, j_end - j);
     if (tid < 32) {
       const uint pos = tid < block_keys ? (end <= SPARSE_KEYS ? (j + tid) : row_pos[j + tid]) : 0u;
-      tile.slots[tid] = tid < block_keys ? sparse_address(pages, pos) : 0u;
+      tile.slots[tid] = tid < block_keys ? sparse_address(pages, pos + p.slot_bias) : 0u;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1136,6 +1136,6 @@ kernel void sparse_mqa_reduce(device const float *partials [[buffer(0)]], device
 kernel void sparse_store(device const bfloat *x [[buffer(0)]], device bfloat *cache [[buffer(1)]],
                          device const uint *pages [[buffer(2)]], constant SparseRows &p [[buffer(3)]],
                          uint i [[thread_position_in_grid]]) {
-  const uint dest = sparse_address(pages, p.first_position + i / p.score_stride);
+  const uint dest = sparse_address(pages, p.first_position + i / p.score_stride + p.slot_bias);
   cache[dest * p.score_stride + i % p.score_stride] = x[i];
 }

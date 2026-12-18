@@ -197,6 +197,11 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
   }
   if (!totalRows || totalRows > capacity_) throw std::invalid_argument("invalid sparse attention range");
   const bool fp8Kv = pass == SparsePass::Target;
+  // Predictor KV at logical position k = i - 1 depends on token i, so storing
+  // it at physical slot k + 1 = i keeps every token's target and predictor KV
+  // on the same KvCache page and prevents continuations from mutating shared
+  // prefix pages.
+  const uint32_t slotBias = fp8Kv ? 0u : 1u;
   auto rowView = [&](const MetalBuffer &b, uint32_t rowOff, uint32_t count, uint32_t rowBytes) {
     return backend_.view(b, uint64_t{rowOff} * rowBytes, uint64_t{count} * rowBytes);
   };
@@ -205,7 +210,7 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
     requireBytes(codes, uint64_t{context_} * width, "sparse FP8 cache");
     requireBytes(scales, uint64_t{context_} * (width / 128u), "sparse FP8 scales");
     graph.add("sparse_quantize_fp8", {std::move(x), std::move(codes), std::move(scales), lanePages},
-              SparseRows{offset, rows, width, 1}, {rows * width / 128, 1, 1}, {128, 1, 1});
+              SparseRows{offset, rows, width, 1, slotBias}, {rows * width / 128, 1, 1}, {128, 1, 1});
   };
   auto appendKv = [&](MetalBuffer x, MetalBuffer cacheRows, MetalBuffer cacheScales, const MetalBuffer &lanePages,
                       uint32_t offset, uint32_t rows) {
@@ -214,7 +219,7 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
     } else {
       requireBytes(cacheRows, uint64_t{context_} * SPARSE_MQA_WIDTH * 2, "sparse BF16 cache");
       graph.add("sparse_store", {std::move(x), std::move(cacheRows), lanePages},
-                SparseRows{offset, rows, SPARSE_MQA_WIDTH, 1}, {rows * SPARSE_MQA_WIDTH / 256, 1, 1});
+                SparseRows{offset, rows, SPARSE_MQA_WIDTH, 1, slotBias}, {rows * SPARSE_MQA_WIDTH / 256, 1, 1});
     }
   };
   auto norm = [&](MetalBuffer x, MetalBuffer weight, MetalBuffer bias, MetalBuffer out, uint32_t width) {
@@ -242,7 +247,7 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
   if (anySparse) {
     norm(input, w.normQ, w.biasQ, expanded_, WIDE_WIDTH);
     project(graph, w.indexQ, expanded_, indexQ_, totalRows);
-    graph.add("sparse_round", {indexQ_, expanded_, lanes.front().pages}, SparseRows{0, 0, kIndex, 1},
+    graph.add("sparse_round", {indexQ_, expanded_, lanes.front().pages}, SparseRows{0, 0, kIndex, 1, slotBias},
               {totalRows * kIndex / 128, 1, 1}, {128, 1, 1});
     project(graph, w.heads, input, indexHeads_, totalRows);
     for (const auto &lane : lanes) {
@@ -260,18 +265,18 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
           graph.add("sparse_token_scores_prefill",
                     {part(expanded_, kIndex * 2), cache.index, cache.indexScales,
                      part(indexHeads_, SPARSE_INDEX_HEADS * 2), scores_, lane.pages},
-                    SparseRows{lane.position + first, count, stride, 1},
+                    SparseRows{lane.position + first, count, stride, 1, slotBias},
                     {(stride + 63) / 64, (count + 15) / 16, 1}, {128, 1, 1});
         } else if (count == 1) {
           graph.add("sparse_token_scores_row1",
                     {part(expanded_, kIndex * 2), cache.index, cache.indexScales,
                      part(indexHeads_, SPARSE_INDEX_HEADS * 2), scores_, lane.pages},
-                    SparseRows{lane.position + first, 1, stride, 1}, {(stride + 31) / 32, 1, 1}, {128, 1, 1});
+                    SparseRows{lane.position + first, 1, stride, 1, slotBias}, {(stride + 31) / 32, 1, 1}, {128, 1, 1});
         } else {
           graph.add("sparse_token_scores_decode",
                     {part(expanded_, kIndex * 2), cache.index, cache.indexScales,
                      part(indexHeads_, SPARSE_INDEX_HEADS * 2), scores_, lane.pages},
-                    SparseRows{lane.position + first, count, stride, 1},
+                    SparseRows{lane.position + first, count, stride, 1, slotBias},
                     {(stride + 63) / 64, (count + 3) / 4, 1}, {128, 1, 1});
         }
         SparseSelect::add(graph, scores_, part(positions_, SPARSE_KEYS * 4), count,
@@ -285,7 +290,7 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
     uint32_t mqaSplits = 1;
     if (lane.rows <= 16 && maxKeys >= 128)
       mqaSplits = std::clamp<uint32_t>(std::min<uint32_t>(maxKeys / 64, 64u / lane.rows), 1u, SPARSE_MQA_MAX_SPLITS);
-    const SparseRows mqaParams{lane.position, lane.rows, end, mqaSplits};
+    const SparseRows mqaParams{lane.position, lane.rows, end, mqaSplits, slotBias};
     auto laneQ = rowView(queries_, lane.rowOffset, lane.rows, kQuery * 2);
     auto lanePos = rowView(positions_, lane.rowOffset, lane.rows, SPARSE_KEYS * 4);
     auto laneOut = rowView(expanded_, lane.rowOffset, lane.rows, kQuery * 2);
