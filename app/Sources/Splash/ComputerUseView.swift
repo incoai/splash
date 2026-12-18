@@ -379,6 +379,8 @@ final class ComputerUsePanelController {
                 case .leftMouseDown where point.y >= height - 16 && !edge.contains(.left) && !edge.contains(.right):
                     // The top strip: forward to the drag view, whose performDrag tracks the
                     // whole drag itself (swallowing the mouse-down here would lose the drags).
+                    // Activating first: window-drag tracking needs an active app.
+                    NSApp.activate()
                     super.sendEvent(event)
                     return
                 case .leftMouseDown where !edge.isEmpty:
