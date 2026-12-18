@@ -36,7 +36,7 @@ struct GgufTargetPlan final {
 // ggufArchitecture, an image a layer; a family that plans its own declares
 // its overload beside its layout.
 template <class Layout> [[nodiscard]] GgufTargetPlan ggufTargetPlan(const Layout &layout) {
-  return {layout.layers, layout.leadingDenseLayers, [layout](const GgufFile &file, gguf::PlanOptions options) {
+  return {layout.weightLayerCount(), layout.leadingDenseLayers, [layout](const GgufFile &file, gguf::PlanOptions options) {
             return gguf::planImages(file, Layout::ggufArchitecture, layout, options);
           }};
 }

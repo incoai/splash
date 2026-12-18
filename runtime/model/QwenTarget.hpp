@@ -69,6 +69,20 @@ class SparseRowStore;
 // them through `experts` (model/ExpertStore.hpp), and a target whose table
 // streams from its file reads its rows through `streamedTable`
 // (model/SparseRowStore.hpp).
+// The LoopRes routing weights, F32 as the GGUF stores them, and their config.
+// Sites are the superblocks (superblock granularity) and the exit when
+// exitAttn, in that order.
+struct LoopResWeights final {
+  LoopResConfig config;
+  ops::NormWeights normKey;
+  ops::NormWeights normQuery;
+  metal::MetalBuffer kLoop;
+  metal::MetalBuffer relBias;
+  metal::MetalBuffer wPseudo;
+  metal::MetalBuffer aQ;
+  metal::MetalBuffer bQ;
+};
+
 struct QwenTargetWeightsBase {
   ops::Projection logitsProjection;
   ops::EmbeddingWeights tokenEmbedding;
@@ -77,6 +91,8 @@ struct QwenTargetWeightsBase {
   std::string manifestFingerprintSha256;
   std::shared_ptr<ExpertStore> experts;
   std::shared_ptr<SparseRowStore> streamedTable;
+  // LoopRes routing weights (Sabi-Noema-1.5), when the layout has a LoopRes core.
+  std::optional<LoopResWeights> loopRes;
 };
 
 // The weights of a Qwen target of Layout, whose layers the family keeps in
@@ -338,6 +354,9 @@ struct QwenTargetPrefillBuffers final {
   // Each sequence's rows of the chunk (SplashLaneRows), as the host writes
   // them, which the attention layers read (ops::AttentionRows).
   metal::MetalBuffer laneRows;
+  // LoopRes bank rows (Sabi-Noema-1.5): slots of `maxRows` rows of hiddenSize
+  // bf16 values, the prelude anchor then every pass's superblock ends.
+  metal::MetalBuffer loopResBank;
   ops::MoeScratch moe;
 
   // The dense FFN's buffers among these.

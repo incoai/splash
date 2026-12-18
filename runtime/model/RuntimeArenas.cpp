@@ -18,6 +18,10 @@ std::array<uint64_t, targetTensorCount> targetTensorBytes(const QwenTargetGeomet
   const uint64_t stagedRows = rows + uint64_t{shape.lanes} * (kTileRows - 1);
   put(TargetTensor::Hidden0, bytesFor<uint16_t>(rows * target.hiddenSize));
   put(TargetTensor::Hidden1, bytesFor<uint16_t>(rows * target.hiddenSize));
+  if (target.loopRes.enabled())
+    put(TargetTensor::LoopResBank,
+        bytesFor<uint16_t>(rows * target.hiddenSize *
+                           (1 + uint64_t{target.loopRes.numLoops} * target.loopRes.superblocks())));
   put(TargetTensor::Normalized, bytesFor<uint16_t>(rows * target.hiddenSize));
   // The GDN layers' scratch, which a target without them has none of.
   const uint64_t gdnRows = target.stateLayout.layers ? rows : 0;

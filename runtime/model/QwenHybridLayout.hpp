@@ -19,6 +19,36 @@ namespace splash::model {
 
 enum class QwenFfnKind : uint8_t { Dense, SparseMoe };
 
+// LoopRes (Sabi-Noema-1.5): a recurrent core of layers [loopStart, loopEnd)
+// run numLoops times, every 4-layer superblock's hidden rows kept in a bank
+// that a routing step mixes into the next pass's input. `layers` counts the
+// layer applications (physical layers + (numLoops - 1) * coreLayers); the
+// weights keep the physical layers, which weightLayer() maps an application
+// to. All zero disables it.
+struct LoopResConfig final {
+  uint32_t numLoops = 0;
+  uint32_t maxLoops = 0;
+  uint32_t loopStart = 0;
+  uint32_t loopEnd = 0;
+  uint32_t window = 0;
+  uint32_t queryRank = 0;
+  uint32_t numHeads = 0;
+  bool includePrelude = true;
+  bool exitAttn = true;
+  bool superblockGranularity = true;
+
+  [[nodiscard]] constexpr bool enabled() const noexcept { return numLoops >= 2 && loopEnd > loopStart; }
+  [[nodiscard]] constexpr uint32_t coreLayers() const noexcept { return loopEnd - loopStart; }
+  [[nodiscard]] constexpr uint32_t superblocks() const noexcept { return coreLayers() / 4; }
+  [[nodiscard]] constexpr uint32_t extraLayers() const noexcept {
+    return enabled() ? (numLoops - 1) * coreLayers() : 0;
+  }
+  [[nodiscard]] constexpr uint32_t numSites() const noexcept { return superblocks() + (exitAttn ? 1 : 0); }
+  [[nodiscard]] constexpr uint32_t passSlots() const noexcept { return maxLoops > 1 ? maxLoops - 1 : 1; }
+  [[nodiscard]] constexpr uint32_t numKeyIds() const noexcept { return 1 + maxLoops * superblocks(); }
+  bool operator==(const LoopResConfig &) const = default;
+};
+
 // The tokens a DFlash2 draft of the Qwen families' vocabulary of 248,320
 // proposes from while a step's text stays in them: its first 148,288 tokens,
 // those of English, code and Chinese (the rest of its scripts begin at
@@ -48,7 +78,10 @@ struct QwenTargetDimensions {
   // runtime's KV ceiling (kv::kMaximumLogicalTokens).
   uint32_t nativeContextTokens = 0;
   uint32_t yarnContextTokens = 0;
+  // The layer applications a step runs: weight layers, and a LoopRes core's
+  // extra passes (weightLayerCount() is the physical count).
   uint32_t layers = 0;
+  LoopResConfig loopRes{};
   uint32_t hiddenSize = 0;
   uint32_t vocabularySize = 0;
   uint32_t packedGdnWidth = 0;
@@ -204,6 +237,34 @@ struct QwenTargetDimensions {
   [[nodiscard]] constexpr bool
   isFullAttentionLayer(uint32_t layer) const noexcept {
     return fullAttentionPeriod && (layer + 1) % fullAttentionPeriod == 0;
+  }
+  // Its physical weight layers: its applications without a LoopRes core's
+  // extra passes.
+  [[nodiscard]] constexpr uint32_t weightLayerCount() const noexcept {
+    return layers - loopRes.extraLayers();
+  }
+  // The physical layer `application` runs. A LoopRes core's superblocks stay
+  // aligned to fullAttentionPeriod (loopStart and coreLayers multiples of it),
+  // so an application's attention kind is its physical layer's.
+  [[nodiscard]] constexpr uint32_t weightLayer(uint32_t application) const noexcept {
+    if (!loopRes.enabled()) return application;
+    const uint32_t extra = loopRes.extraLayers();
+    if (application < loopRes.loopEnd) return application;
+    if (application < loopRes.loopEnd + extra) {
+      const uint32_t core = loopRes.coreLayers();
+      return loopRes.loopStart + (application - loopRes.loopEnd) % core;
+    }
+    return loopRes.loopEnd + (application - loopRes.loopEnd - extra);
+  }
+  // The last application a physical weight layer `layer` runs: the layer's
+  // output a draft reads.
+  [[nodiscard]] constexpr uint32_t applicationOfWeightLayer(uint32_t layer) const noexcept {
+    if (!loopRes.enabled()) return layer;
+    if (layer < loopRes.loopStart) return layer;
+    const uint32_t extra = loopRes.extraLayers();
+    if (layer < loopRes.loopEnd)
+      return loopRes.loopEnd + (loopRes.numLoops - 2) * loopRes.coreLayers() + (layer - loopRes.loopStart);
+    return layer + extra;
   }
   [[nodiscard]] constexpr uint32_t attentionLayerCount() const noexcept {
     return fullAttentionPeriod ? layers / fullAttentionPeriod : 0;
