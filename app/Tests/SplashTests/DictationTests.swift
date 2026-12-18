@@ -23,6 +23,14 @@ struct DictationTests {
         #expect(Dictation.merged(base: "Hello", speech: " \n") == "Hello")
     }
 
+    @Test func partialTranscriptsExtendButRewritesWaitForASecondLook() {
+        #expect(Dictation.shouldShowPartial(last: "", new: "hello", pendingRewrites: 0))
+        #expect(Dictation.shouldShowPartial(last: "hello", new: "hello world", pendingRewrites: 0))
+        #expect(!Dictation.shouldShowPartial(last: "hello world", new: "hello word", pendingRewrites: 0))
+        #expect(Dictation.shouldShowPartial(last: "hello world", new: "hello word", pendingRewrites: 1))
+        #expect(!Dictation.shouldShowPartial(last: "same", new: "same", pendingRewrites: 2))
+    }
+
     @Test func voiceInputModesRoundTripAndNameTheLocalMacDefault() {
         #expect(VoiceInputMode.localMac.id == VoiceInputMode.localMacID)
         #expect(VoiceInputMode(id: VoiceInputMode.localMacID) == .localMac)
