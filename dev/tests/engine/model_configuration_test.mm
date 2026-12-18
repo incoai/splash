@@ -304,6 +304,16 @@ void testOneRulePerValue(const std::filesystem::path &fixtures) {
   // Transformers also reads the rope type from the older `type` key.
   static_cast<void>(
       inspect(source.with(&SourceModel::config, R"("rope_type": "default")", R"("type": "default")")));
+  // A config that names each of its layers' types need not also name the
+  // attention period as an interval: Sabi-Noema-1.5's keeps no
+  // full_attention_interval.
+  static_cast<void>(
+      inspect(source.with(&SourceModel::config, R"("full_attention_interval": 4,)", "")));
+  // One that names neither states no attention pattern at all.
+  refuses(source.with(&SourceModel::config, R"("full_attention_interval": 4,)", "")
+              .with(&SourceModel::config, R"("layer_types": [)", R"("layer_kinds": [)"),
+          "text config full_attention_interval must be a number",
+          "a config without an interval or layer types was accepted");
   // A GGUF's config, which the installer derives from its metadata, holds
   // only the sizes the descriptor shares with it.
   SourceModel gguf = source.with(&SourceModel::record, R"("mlx-affine")", R"("gguf")");
@@ -329,6 +339,8 @@ void testOneRulePerValue(const std::filesystem::path &fixtures) {
             "text config attn_output_gate must be true"},
            {&SourceModel::config, R"("rope_type": "default")", R"("type": "yarn")",
             "text config rope_parameters type mismatch"},
+           {&SourceModel::config, R"("full_attention_interval": 4,)", R"("full_attention_interval": 5,)",
+            "text config full_attention_interval mismatch: safetensors 5, runtime 4"},
            {&SourceModel::config, R"("full_attention")", R"("linear_attention")",
             "text config layer_types 3 must be full_attention"},
            {&SourceModel::draft, "[\n      5,", "[\n      5.9,",
@@ -865,6 +877,10 @@ void testVisionConfig(const std::filesystem::path &fixtures) {
   require(!inspect(text.with(&SourceModel::config, R"("vision_config")", R"("unused")")).hasVision(),
           "a text-only installation read the vision config");
   const SourceModel vision = text.with(&SourceModel::record, R"("none")", R"("safetensors")");
+  // A vision config that keeps no deepstack layers need not name them at all:
+  // Sabi-Noema-1.5's keeps no deepstack_visual_indexes.
+  require(inspect(vision.with(&SourceModel::config, R"("deepstack_visual_indexes": [],)", "")).hasVision(),
+          "a vision config without deepstack_visual_indexes was refused");
   struct Refused final {
     std::string_view from, to, error;
   };
@@ -874,6 +890,8 @@ void testVisionConfig(const std::filesystem::path &fixtures) {
             "vision config out_hidden_size mismatch"},
            {R"("in_channels": 3)", R"("in_channels": 4)", "vision config in_channels mismatch"},
            {R"("hidden_act": "gelu_pytorch_tanh")", R"("hidden_act": "gelu")", "vision config hidden_act mismatch"},
+           {R"("deepstack_visual_indexes": [])", R"("deepstack_visual_indexes": 5)",
+            "vision config deepstack_visual_indexes must be an array"},
            {R"("deepstack_visual_indexes": [])", R"("deepstack_visual_indexes": [8])",
             "vision deepstack layers are unsupported"},
        })

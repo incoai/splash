@@ -351,8 +351,15 @@ void validateTextConfig(NSDictionary *text, const QwenHybridLayout &target, Targ
                   {"linear_key_head_dim", target.gdnHeadDimension},
                   {"linear_value_head_dim", target.gdnHeadDimension},
                   {"linear_conv_kernel_dim", kGdnConvolutionTaps},
-                  {"full_attention_interval", target.fullAttentionPeriod},
                   {"rms_norm_eps", SPLASH_RMS_EPSILON}});
+  // The attention period a config states as an interval, where it states
+  // one: a config that names each of its layers' types (layer_types, which
+  // requireLayerTypes checks below) need not also name it — Sabi-Noema-1.5's
+  // keeps no full_attention_interval — and a config that names neither
+  // states no attention pattern at all.
+  if (text[@"full_attention_interval"] || text[@"layer_types"] == nil)
+    requireNumbers(text, name, "text config",
+                   {{"full_attention_interval", target.fullAttentionPeriod}});
   if (target.ffnKind == QwenFfnKind::SparseMoe)
     requireNumbers(text, name, "text config",
                    {{"num_experts", target.experts},
@@ -1294,8 +1301,11 @@ void validateVisionConfig(NSDictionary *vision, const ops::VisionLayout &layout,
                   {"num_position_embeddings", layout.positionGridSide * layout.positionGridSide}});
   requireEqual(requireString(vision, @"hidden_act", "vision config hidden_act"), "gelu_pytorch_tanh",
                sourceName(source), "vision config hidden_act");
-  if (requireArray(vision, @"deepstack_visual_indexes", "vision config deepstack_visual_indexes").count)
-    throw std::invalid_argument("vision deepstack layers are unsupported");
+  // A vision config that keeps no deepstack layers need not name them at all,
+  // as Sabi-Noema-1.5's does not; one that names any is refused.
+  if (vision[@"deepstack_visual_indexes"])
+    if (requireArray(vision, @"deepstack_visual_indexes", "vision config deepstack_visual_indexes").count)
+      throw std::invalid_argument("vision deepstack layers are unsupported");
 }
 
 // The descriptor, named name, of an upstream model of the family its text
