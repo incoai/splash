@@ -369,20 +369,27 @@ def native_command_lines():
 class ServeOptionsTests(unittest.TestCase):
     def test_resident_options_match_the_layout(self):
         args = api.parse_args(
-            [*SERVER_ARGS, "--max-context", "1048576", "--gpu-share", "65"]
+            [
+                *SERVER_ARGS,
+                "--max-context",
+                "1048576",
+                "--max-concurrent-requests",
+                "2",
+                "--gpu-share",
+                "65",
+            ]
         )
         api._resident_options(args)
         command = api._native_command(args, args.model_root)
         self.assertEqual(command[3:6], ["1048576", "auto", "0"])
         for flag, value in (
-            ("--max-concurrent-requests", "1"),
+            ("--max-concurrent-requests", "2"),
             ("--kv-format", "bf16"),
             ("--expert-memory", "off"),
             ("--gpu-share", "65"),
         ):
             self.assertEqual(command[command.index(flag) + 1], value)
         for flag, value in (
-            ("--max-concurrent-requests", "2"),
             ("--max-cache-disk", "1G"),
             ("--expert-memory", "8G"),
             ("--kv-format", "nvfp4"),

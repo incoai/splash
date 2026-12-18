@@ -338,6 +338,149 @@ kernel void text_project_q4_argmax(device const bfloat *x [[buffer(0)]], device 
   }
 }
 
+// Batched draft-only Q4_0 shadow LM head: up to 8 concurrent lanes share a single
+// Q4 weight pass with per-row allow masks, temperatures, seeds, and optional logits.
+// Keeps per-row bests in threadgroup memory and reads row_params from cache only
+// on lane 0 so the inner Q4 dot loop uses minimal registers with zero spill.
+kernel void text_project_q4_argmax_batch(device const bfloat *x [[buffer(0)]], device const uchar *codes [[buffer(1)]],
+                                         device const bfloat *scales [[buffer(2)]], device float *best_values [[buffer(3)]],
+                                         device uint *best_indices [[buffer(4)]], device float *logits_out [[buffer(5)]],
+                                         device const TextDraftRowParams *row_params [[buffer(6)]],
+                                         constant TextArgmaxParams &p [[buffer(7)]],
+                                         uint group [[threadgroup_position_in_grid]],
+                                         uint lane [[thread_index_in_simdgroup]],
+                                         uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float sg_val[8][8];
+  threadgroup uint sg_idx[8][8];
+  const uint blocks = p.inputs / 32u;
+  const uint row_quads = blocks * 4u;
+  const uint live = min(8u, p.rows);
+  const uint groups = (p.outputs + 63u) / 64u;
+  device const uint4 *x_quads = reinterpret_cast<device const uint4 *>(x);
+  if (!lane) {
+    for (uint r = 0; r < live; ++r) {
+      sg_val[r][sg] = -INFINITY;
+      sg_idx[r][sg] = UINT_MAX;
+    }
+  }
+  uint any_allow = 0u;
+  bool any_write = false;
+  for (uint r = 0; r < live; ++r) {
+    any_allow |= row_params[r].allow_mask;
+    any_write = any_write || (row_params[r].write_logits != 0u);
+  }
+  for (uint k = 0; k < 8u; ++k) {
+    const uint column = group * 64u + k * 8u + sg;
+    if (column >= p.outputs) break;
+    if (!any_write && !text_token_allowed(column, any_allow)) continue;
+    device const uint4 *w_blocks = reinterpret_cast<device const uint4 *>(codes + ulong(column) * (p.inputs / 2u));
+    device const bfloat *s_blocks = scales + ulong(column) * blocks;
+    float a0 = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0, a6 = 0, a7 = 0;
+    for (uint j = lane; j < blocks; j += 32u) {
+      const uint4 wq = w_blocks[j];
+      const float sc = float(s_blocks[j]);
+#pragma unroll
+      for (uint q = 0; q < 4u; ++q) {
+        const uint bits = wq[q];
+        const float4 wa = float4(int(bits & 15u) - 8, int((bits >> 4) & 15u) - 8,
+                                 int((bits >> 8) & 15u) - 8, int((bits >> 12) & 15u) - 8) * sc;
+        const float4 wb = float4(int((bits >> 16) & 15u) - 8, int((bits >> 20) & 15u) - 8,
+                                 int((bits >> 24) & 15u) - 8, int((bits >> 28) & 15u) - 8) * sc;
+        const uint idx = j * 4u + q;
+        { const uint4 xv = x_quads[idx]; a0 += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb); }
+        if (live > 1u) { const uint4 xv = x_quads[row_quads + idx]; a1 += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb); }
+        if (live > 2u) { const uint4 xv = x_quads[2u * row_quads + idx]; a2 += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb); }
+        if (live > 3u) { const uint4 xv = x_quads[3u * row_quads + idx]; a3 += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb); }
+        if (live > 4u) { const uint4 xv = x_quads[4u * row_quads + idx]; a4 += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb); }
+        if (live > 5u) { const uint4 xv = x_quads[5u * row_quads + idx]; a5 += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb); }
+        if (live > 6u) { const uint4 xv = x_quads[6u * row_quads + idx]; a6 += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb); }
+        if (live > 7u) { const uint4 xv = x_quads[7u * row_quads + idx]; a7 += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb); }
+      }
+    }
+    const float vals[8] = {a0, a1, a2, a3, a4, a5, a6, a7};
+    for (uint r = 0; r < live; ++r) {
+      const float val = simd_sum(vals[r]);
+      if (!lane) {
+        const TextDraftRowParams rp = row_params[r];
+        if (rp.write_logits) logits_out[ulong(r) * p.outputs + column] = val;
+        if (text_token_allowed(column, rp.allow_mask)) {
+          const ulong seed = ulong(rp.seed_lo) | (ulong(rp.seed_hi) << 32);
+          const float score = rp.inv_temperature > 0.0f ? (val * rp.inv_temperature + text_gumbel(seed, column)) : val;
+          if (score > sg_val[r][sg] || (score == sg_val[r][sg] && column < sg_idx[r][sg])) {
+            sg_val[r][sg] = score;
+            sg_idx[r][sg] = column;
+          }
+        }
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (!sg && lane < live) {
+    float v = sg_val[lane][0];
+    uint idx = sg_idx[lane][0];
+    for (uint s = 1; s < 8u; ++s) {
+      if (sg_val[lane][s] > v || (sg_val[lane][s] == v && sg_idx[lane][s] < idx)) {
+        v = sg_val[lane][s];
+        idx = sg_idx[lane][s];
+      }
+    }
+    best_values[lane * groups + group] = v;
+    best_indices[lane * groups + group] = idx;
+  }
+}
+
+// Per-row masked argmax over materialized FP32 logits (for >8 verify rows or mixed masks).
+kernel void text_logits_row_argmax(device const float *logits [[buffer(0)]], device const uint *row_masks [[buffer(1)]],
+                                   device float *best_values [[buffer(2)]], device uint *best_indices [[buffer(3)]],
+                                   constant TextLogitsArgmaxParams &p [[buffer(4)]],
+                                   uint2 group [[threadgroup_position_in_grid]],
+                                   uint tid [[thread_index_in_threadgroup]],
+                                   uint lane [[thread_index_in_simdgroup]],
+                                   uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float sg_val[8];
+  threadgroup uint sg_idx[8];
+  const uint row = group.y;
+  const uint g = group.x;
+  const uint mask = row_masks[row];
+  device const float *row_logits = logits + ulong(row) * p.outputs;
+  float best = -INFINITY;
+  uint best_idx = UINT_MAX;
+  const uint stride = p.groups * 256u;
+  for (uint col = g * 256u + tid; col < p.outputs; col += stride) {
+    if (!text_token_allowed(col, mask)) continue;
+    const float v = row_logits[col];
+    if (!isfinite(v)) {
+      best = INFINITY;
+      best_idx = UINT_MAX;
+    } else if (best != INFINITY && (v > best || (v == best && col < best_idx))) {
+      best = v;
+      best_idx = col;
+    }
+  }
+  const float group_best = simd_max(best);
+  const uint group_idx = group_best == INFINITY ? UINT_MAX : simd_min(best == group_best ? best_idx : UINT_MAX);
+  if (!lane) {
+    sg_val[sg] = group_best;
+    sg_idx[sg] = group_idx;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (!tid) {
+    float v = sg_val[0];
+    uint idx = sg_idx[0];
+    for (uint s = 1; s < 8u; ++s) {
+      if (sg_val[s] == INFINITY) {
+        v = INFINITY;
+        idx = UINT_MAX;
+      } else if (v != INFINITY && (sg_val[s] > v || (sg_val[s] == v && sg_idx[s] < idx))) {
+        v = sg_val[s];
+        idx = sg_idx[s];
+      }
+    }
+    best_values[ulong(row) * p.groups + g] = v;
+    best_indices[ulong(row) * p.groups + g] = idx;
+  }
+}
+
 kernel void prediction_argmax_pairs(device const float *values [[buffer(0)]], device const uint *indices [[buffer(1)]],
                                     device uint *out [[buffer(2)]], constant TextArgmaxReduceParams &p [[buffer(3)]],
                                     uint2 group [[threadgroup_position_in_grid]],
@@ -861,4 +1004,52 @@ kernel void prediction_norm(device const bfloat *row [[buffer(0)]], device const
   const float scale = rsqrt(text_reduce(square, partial, lane, sg) / WIDE_WIDTH + 1e-5f);
   for (uint c = tid; c < WIDE_WIDTH; c += 256)
     out[r * WIDE_WIDTH + c] = bfloat(float(row[r * WIDE_WIDTH + c]) * scale * float(norm[c]));
+}
+
+// Pack each lane's anchor token and drafted proposals into contiguous target verify IDs.
+// meta[l] = {targetRowOffset, proposals, predSlot, predCount}.
+kernel void pack_verify_ids(device const uint *anchor_ids [[buffer(0)]], device const uint *draft_ids [[buffer(1)]],
+                            device const uint4 *meta [[buffer(2)]], device uint *target_ids [[buffer(3)]],
+                            constant uint &lanes [[buffer(4)]], uint tid [[thread_index_in_threadgroup]]) {
+  if (tid >= lanes) return;
+  const uint4 m = meta[tid];
+  target_ids[m.x] = anchor_ids[tid];
+  for (uint j = 0; j < m.y; ++j) target_ids[m.x + 1u + j] = draft_ids[(j + 1u) * m.w + m.z];
+}
+
+// Pack per-lane (token, target readout) rows for batched MTP KV-cache rebuild.
+// meta[l] = {dstRowOff, srcRowOff, count, (skip << 31) | laneIndex}.
+kernel void pack_mtp_cache_rows(device const uint *target_ids [[buffer(0)]],
+                                device const bfloat *batch_readout [[buffer(1)]],
+                                device const bfloat *prev_readouts [[buffer(2)]],
+                                device const uint4 *meta [[buffer(3)]], device uint *mtp_tokens [[buffer(4)]],
+                                device bfloat *mtp_hidden [[buffer(5)]], constant TextPackCacheParams &p [[buffer(6)]],
+                                uint2 group [[threadgroup_position_in_grid]],
+                                uint tid [[thread_index_in_threadgroup]]) {
+  const uint k = group.x;
+  const uint l = group.y;
+  if (l >= p.lanes) return;
+  const uint4 m = meta[l];
+  if (k >= m.z) return;
+  const uint skip = m.w >> 31;
+  const uint lane_idx = m.w & 0x7fffffffu;
+  const uint dst_row = m.x + k;
+  if (!tid) mtp_tokens[dst_row] = target_ids[m.y + k + skip];
+  device const bfloat *src = (!skip && k == 0u) ? (prev_readouts + ulong(lane_idx) * p.width)
+                                                : (batch_readout + ulong(m.y + k - (1u - skip)) * p.width);
+  device const uint4 *src4 = reinterpret_cast<device const uint4 *>(src);
+  device uint4 *dst4 = reinterpret_cast<device uint4 *>(mtp_hidden + ulong(dst_row) * p.width);
+  const uint quads = p.width / 8u;
+  for (uint q = tid; q < quads; q += 256u) dst4[q] = src4[q];
+}
+
+// Gather selected BF16 rows into a contiguous destination buffer.
+kernel void gather_bf16_rows(device const bfloat *src [[buffer(0)]], device const uint *indices [[buffer(1)]],
+                             device bfloat *dst [[buffer(2)]], constant uint &width [[buffer(3)]],
+                             uint group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+  const uint src_row = indices[group];
+  device const uint4 *src4 = reinterpret_cast<device const uint4 *>(src + ulong(src_row) * width);
+  device uint4 *dst4 = reinterpret_cast<device uint4 *>(dst + ulong(group) * width);
+  const uint quads = width / 8u;
+  for (uint q = tid; q < quads; q += 256u) dst4[q] = src4[q];
 }

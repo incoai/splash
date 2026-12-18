@@ -16,7 +16,6 @@ ROOT = Path(__file__).resolve().parents[3]
 # engine's facts of its layout and the family's release give them.
 UNUSABLE = {
     "NemoChonk-Nano-95B-A7B": {
-        "--max-concurrent-requests",
         "--max-cache-disk",
         "--expert-memory",
         "--kv-format",

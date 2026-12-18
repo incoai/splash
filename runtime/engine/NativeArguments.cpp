@@ -221,8 +221,8 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
   requireModelRoot(argv[2], result);
   result.maxContext = parseLimit<uint32_t>(argv[3], "MAX_CONTEXT");
   if (result.residentTarget) {
-    if (loopAdapter || result.persistentCache || result.lanes != 1)
-      throw UsageError("this target runs one request at a time without a loop adapter or persistent cache");
+    if (loopAdapter || result.persistentCache)
+      throw UsageError("this target runs without a loop adapter or persistent cache");
     if (result.maxContext > model::NemoChonk::maximumContext)
       throw UsageError("MAX_CONTEXT exceeds the target's native context");
     if (!result.maxContext) result.maxContext = model::NemoChonk::maximumContext;

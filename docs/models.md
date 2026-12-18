@@ -127,9 +127,11 @@ shards contain the vision encoder and the predictor.
 The Metal engine keeps the weights and KV in unified memory. At full
 context the startup reservation is about 67 GiB, plus the memory macOS and
 other applications need. A smaller `--max-context` reduces the KV store.
-`--language-only` skips the vision encoder. Each request starts with empty
-recurrent state and runs alone. Additional requests queue. There is no SSD
-spill, prefix reuse, external draft or LoRA adapter for this target.
+`--language-only` skips the vision encoder. Up to eight requests can decode
+concurrently via `--max-concurrent-requests` (default 4); each lane keeps
+its own recurrent state while sharing batched weight passes and the in-memory
+KV page pool. Additional requests queue. There is no SSD spill, prefix reuse,
+external draft or LoRA adapter for this target.
 
 The target alternates gated delta products and sparse multi-query attention.
 After the first 2,048 positions each query selects up to 2,048 keys from

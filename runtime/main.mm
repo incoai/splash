@@ -318,6 +318,7 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   auto &resources = config.resources;
   auto &core = config.nativeLoop.engine;
   const auto context = core.maxContext;
+  const auto lanes = resources.lanes;
   core.maxImagePatches = std::filesystem::is_directory(resources.modelRoot / "vision") ? resources.maximumImagePatches : 0;
   core.imagePatchPixels = ResidentModel::imagePatchPixels;
   metal::MetalBackend backend(resources.metallibPath);
@@ -333,9 +334,10 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   const ClaimId claim = governor.ledger().open({.cls = ClaimClass::Floor});
   {
     MemoryGovernor::Scope start(governor, claim);
-    const auto bytes = ResidentModel::requiredBytes(context);
+    const auto bytes = ResidentModel::requiredBytes(context, lanes);
     const auto result = admit(bytes, [&] {
-      target = std::make_unique<ResidentModel>(backend, resources.modelRoot / "target", context, core.maxImagePatches);
+      target = std::make_unique<ResidentModel>(backend, resources.modelRoot / "target", context, core.maxImagePatches,
+                                               lanes);
     });
     if (!result)
       throw UsageError("resident target needs " + std::to_string(bytes >> 20) + " MiB: " +
@@ -370,7 +372,7 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   });
   backend.beginServing();
   transport.setControlHandler([&] { return control.run(resources.memoryPressure()); });
-  loop.announceReady({.maxConcurrentRequests = 1, .maxContextTokens = context, .vision = core.maxImagePatches != 0,
+  loop.announceReady({.maxConcurrentRequests = lanes, .maxContextTokens = context, .vision = core.maxImagePatches != 0,
                       .vocabularySize = core.vocabularySize, .stopTokens = {2}, .maskRows = 1});
   const auto exit = transport.run(loop);
   if (!loop.engineHealthy()) writeStderrLine("error: " + loop.engineFailure());

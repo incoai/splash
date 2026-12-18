@@ -22,7 +22,17 @@ struct NemoDraftOptions final {
   uint64_t seed = 0;
 };
 
-// A single causal text sequence. The returned logits live until the next call.
+struct NemoLaneSubmit final {
+  uint32_t lane = 0;
+  std::span<const uint32_t> tokens;
+  bool last = false;
+  std::span<const uint32_t> pages;
+  uint32_t proposals = 0;
+  NemoDraftOptions options = {};
+};
+
+// Resident causal text model supporting up to ExecutionLimits::maximumBatchWidth
+// concurrent lanes. Each lane owns its recurrent state and final logits.
 class NemoChonk final {
 public:
   static constexpr std::string_view family = "NemoChonk-Nano-95B-A7B";
@@ -31,33 +41,46 @@ public:
   static constexpr uint32_t predictionDepth = 3;
   static constexpr uint32_t imagePatchPixels = 14;
   static void inspect(const std::filesystem::path &directory, bool vision);
-  NemoChonk(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context, uint32_t chunk, uint32_t imagePatches = 0);
+  static uint64_t requiredBytes(uint32_t context, uint32_t lanes = 1);
+  NemoChonk(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context, uint32_t chunk,
+            uint32_t imagePatches = 0, uint32_t lanes = 1);
   ~NemoChonk();
   WeightMemory &weightMemory() noexcept;
   uint64_t visionArenaBytes() const noexcept;
-  void reset(bool predict = false);
-  void prepareImages(const ModelRequest &request);
-  void dropImages();
+  [[nodiscard]] uint32_t lanes() const noexcept;
+  [[nodiscard]] uint32_t poolPages() const noexcept;
+  void reset(bool predict = false, uint32_t lane = 0);
+  void prepareImages(const ModelRequest &request, uint32_t lane = 0);
+  void dropImages(uint32_t lane = 0);
   using DraftOptions = NemoDraftOptions;
+  using LaneSubmit = NemoLaneSubmit;
   [[nodiscard]] metal::CommandTicket submit(std::span<const uint32_t> tokens, bool last,
                                              std::span<const uint32_t> pages, metal::CommandCompletion completion,
                                              uint32_t proposals = 0, DraftOptions options = {});
-  [[nodiscard]] uint32_t proposal(uint32_t index) const;
-  [[nodiscard]] uint32_t verifiedArgmax(uint32_t index) const;
-  [[nodiscard]] std::span<const float> verifiedLogits(uint32_t index) const;
-  [[nodiscard]] std::span<const float> draftLogits(uint32_t index) const;
-  void commit(uint32_t acceptedProposals);
-  [[nodiscard]] std::span<const float> logits() const;
+  [[nodiscard]] metal::CommandTicket submitBatch(std::span<const LaneSubmit> batch,
+                                                  metal::CommandCompletion completion);
+  [[nodiscard]] uint32_t proposal(uint32_t index, uint32_t lane = 0) const;
+  [[nodiscard]] uint32_t verifiedArgmax(uint32_t index, uint32_t lane = 0) const;
+  [[nodiscard]] std::span<const float> verifiedLogits(uint32_t index, uint32_t lane = 0) const;
+  [[nodiscard]] std::span<const float> draftLogits(uint32_t index, uint32_t lane = 0) const;
+  void commit(uint32_t acceptedProposals, uint32_t lane = 0);
+  void finishStep(uint32_t lane = 0);
+  [[nodiscard]] std::span<const float> logits(uint32_t lane = 0) const;
   static uint64_t pageBytes();
   static constexpr uint32_t pageCount(uint32_t context) {
     // The engine reserves a complete verify block at the last position,
     // even for a target that uses only its first row.
     return (context + SPLASH_SPECULATIVE_SCRATCH_TOKENS + kv::kPageTokens - 1) / kv::kPageTokens;
   }
+  static constexpr uint32_t poolPageCount(uint32_t context, uint32_t lanes = 1) {
+    const uint64_t maxPages = pageCount(maximumContext);
+    const uint64_t scaled = uint64_t{lanes ? lanes : 1u} * pageCount(context);
+    return static_cast<uint32_t>(scaled < maxPages ? scaled : maxPages);
+  }
   void copyPage(uint32_t from, uint32_t to);
   void clearPage(uint32_t page);
   [[nodiscard]] std::span<const float> append(std::span<const uint32_t> tokens);
-  [[nodiscard]] uint32_t length() const noexcept;
+  [[nodiscard]] uint32_t length(uint32_t lane = 0) const noexcept;
 
 private:
   struct Impl;

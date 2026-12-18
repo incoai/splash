@@ -16,21 +16,23 @@ constexpr uint32_t kEnd = 2, kTools = 5, kCall = 9, kArgs = 32, kThink = 34, kEn
 
 class Step final : public ModelBatchTicket {
 public:
-  Step(uint64_t requestId, ModelTelemetry &metrics) : telemetry(metrics) { result.requestId = requestId; }
+  explicit Step(size_t count, ModelTelemetry &metrics) : telemetry(metrics), results(count) {}
   bool ready() const noexcept override { return !command || command->ready(); }
   std::vector<ModelStepResult> wait() override {
     const double gpu = command ? command->wait().gpuSeconds : 0;
-    if (finish) finish(result);
+    if (finish) finish(results);
     timing.wallMilliseconds = awakeMilliseconds() - started;
-    if (result.consumedPromptTokens) {
-      telemetry.targetPrefillRows += result.consumedPromptTokens;
+    uint64_t consumed = 0;
+    for (const auto &r : results) consumed += r.consumedPromptTokens;
+    if (consumed) {
+      telemetry.targetPrefillRows += consumed;
       telemetry.totalPrefillGpuSeconds += telemetry.lastPrefillGpuSeconds = gpu;
       telemetry.totalPrefillWallSeconds += telemetry.lastPrefillWallSeconds = timing.wallMilliseconds / 1000;
-    } else {
+    } else if (command) {
       telemetry.totalDecodeGpuSeconds += telemetry.lastDecodeGpuSeconds = gpu;
       telemetry.totalDecodeWallSeconds += telemetry.lastDecodeWallSeconds = timing.wallMilliseconds / 1000;
     }
-    return {std::move(result)};
+    return std::move(results);
   }
   CommandSample sample() const noexcept override { return timing; }
 
@@ -38,8 +40,8 @@ public:
   double started = awakeMilliseconds();
   CommandSample timing;
   std::optional<metal::CommandTicket> command;
-  ModelStepResult result;
-  std::function<void(ModelStepResult &)> finish;
+  std::vector<ModelStepResult> results;
+  std::function<void(std::vector<ModelStepResult> &)> finish;
 };
 
 } // namespace
@@ -62,6 +64,7 @@ struct ResidentDecoder::Sequence final {
   std::vector<uint32_t> mask, scoreTokens;
   std::unordered_map<uint32_t, uint32_t> counts;
   std::optional<uint32_t> pendingToken;
+  std::optional<uint32_t> lane;
 
   bool hasPenalties() const {
     return sampling.presencePenalty || sampling.frequencyPenalty || sampling.repetitionPenalty != 1;
@@ -276,15 +279,14 @@ struct ResidentDecoder::Sequence final {
   }
 };
 
-uint64_t ResidentDecoder::requiredBytes(uint32_t context) {
-  // Upper bound for this fixed layout: the four shards, draft shadow head,
-  // command scratch and recurrent state, and the layer-major page store.
-  return (62ULL << 30) + NemoChonk::pageCount(context) * NemoChonk::pageBytes();
+uint64_t ResidentDecoder::requiredBytes(uint32_t context, uint32_t lanes) {
+  return NemoChonk::requiredBytes(context, lanes);
 }
 
 ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context,
-                                 uint32_t imagePatches)
-    : pages_(NemoChonk::pageCount(context)), model_(backend, directory, context, kRows, imagePatches) {
+                                 uint32_t imagePatches, uint32_t lanes)
+    : lanes_(lanes), pages_(NemoChonk::poolPageCount(context, lanes)),
+      model_(backend, directory, context, kRows, imagePatches, lanes), laneOwner_(lanes) {
   telemetry_.visionArenaBytes = model_.visionArenaBytes();
 }
 
@@ -316,39 +318,52 @@ void ResidentDecoder::clearPages(std::span<const uint32_t> pages) {
 }
 
 CommandLimits ResidentDecoder::commandLimits() const noexcept {
-  return {.commandRows = kRows, .lanes = 1};
+  return {.commandRows = kRows, .lanes = lanes_};
 }
 
 StateAdmission ResidentDecoder::begin(const ModelRequest &request) {
-  if (active_) return {.lane = {}, .failure = StateFailure::ConcurrencyLimit};
+  const auto freeIt = std::ranges::find_if(laneOwner_, [](const auto &owner) { return !owner.has_value(); });
+  if (freeIt == laneOwner_.end()) return {.lane = {}, .failure = StateFailure::ConcurrencyLimit};
   sequences_.emplace(request.id, std::make_unique<Sequence>(request));
   return resume(request);
 }
 
 void ResidentDecoder::suspend(uint64_t id) {
-  if (active_ != id) throw std::logic_error("unknown resident sequence");
-  active_.reset();
+  auto it = sequences_.find(id);
+  if (it == sequences_.end() || !it->second->lane || laneOwner_[*it->second->lane] != id)
+    throw std::logic_error("unknown resident sequence");
+  const uint32_t lane = *it->second->lane;
+  model_.dropImages(lane);
+  laneOwner_[lane].reset();
+  it->second->lane.reset();
 }
 
 StateAdmission ResidentDecoder::resume(const ModelRequest &request) {
-  if (active_) return {.lane = {}, .failure = StateFailure::ConcurrencyLimit};
   auto &sequence = *sequences_.at(request.id);
+  if (sequence.lane) throw std::logic_error("resident sequence already holds a lane");
+  const auto freeIt = std::ranges::find_if(laneOwner_, [](const auto &owner) { return !owner.has_value(); });
+  if (freeIt == laneOwner_.end()) return {.lane = {}, .failure = StateFailure::ConcurrencyLimit};
+  const uint32_t lane = static_cast<uint32_t>(freeIt - laneOwner_.begin());
   sequence.prefill = static_cast<uint32_t>(request.prompt.size());
   sequence.limit = request.maxNewTokens;
   sequence.pendingToken.reset();
-  model_.reset(sequence.predicts());
-  model_.prepareImages(request);
+  model_.reset(sequence.predicts(), lane);
+  model_.prepareImages(request, lane);
   telemetry_.imageEncodes += request.images.size();
-  active_ = request.id;
-  return {.lane = 0};
+  laneOwner_[lane] = request.id;
+  sequence.lane = lane;
+  return {.lane = lane};
 }
 
 void ResidentDecoder::end(uint64_t id) {
-  if (active_ == id) {
-    model_.dropImages();
-    active_.reset();
+  if (auto it = sequences_.find(id); it != sequences_.end()) {
+    if (it->second->lane) {
+      const uint32_t lane = *it->second->lane;
+      model_.dropImages(lane);
+      laneOwner_[lane].reset();
+    }
+    sequences_.erase(it);
   }
-  sequences_.erase(id);
 }
 
 std::unique_ptr<StateRestore> ResidentDecoder::beginRestore(uint64_t, uint32_t, std::shared_ptr<const CompositeState>,
@@ -358,128 +373,196 @@ std::unique_ptr<StateRestore> ResidentDecoder::beginRestore(uint64_t, uint32_t, 
 
 std::optional<std::string> ResidentDecoder::provideMask(uint64_t id, std::span<const uint32_t> words,
                                                         std::span<const uint32_t>) {
-  if (active_ != id || !sequences_.at(id)->constrained || words.size() != NemoChonk::vocabulary / 32)
+  auto it = sequences_.find(id);
+  if (it == sequences_.end() || !it->second->lane || !it->second->constrained ||
+      words.size() != NemoChonk::vocabulary / 32)
     return "invalid mask for one target row";
-  sequences_.at(id)->mask.assign(words.begin(), words.end());
+  it->second->mask.assign(words.begin(), words.end());
   return {};
 }
 
 std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan, std::span<const ModelBatchItem> items,
                                                            std::function<void()> completion) {
-  if (items.size() != 1 || active_ != items.front().requestId || items.front().logicalPosition != model_.length())
-    throw std::logic_error("unexpected target sequence position");
-  const auto &item = items.front();
-  auto &s = *sequences_.at(item.requestId);
-  auto step = std::make_unique<Step>(item.requestId, telemetry_);
-  auto &result = step->result;
+  if (items.empty() || items.size() > lanes_) throw std::logic_error("invalid resident batch width");
+  uint32_t seenLanes = 0;
+  for (const auto &item : items) {
+    auto it = sequences_.find(item.requestId);
+    if (it == sequences_.end() || !it->second->lane || laneOwner_[*it->second->lane] != item.requestId ||
+        (seenLanes & (1u << *it->second->lane)) || item.logicalPosition != model_.length(*it->second->lane))
+      throw std::logic_error("unexpected target sequence position");
+    seenLanes |= 1u << *it->second->lane;
+  }
+  auto step = std::make_unique<Step>(items.size(), telemetry_);
+  for (size_t i = 0; i < items.size(); ++i) step->results[i].requestId = items[i].requestId;
+
   if (plan.kind == WorkKind::Prefill) {
-    result.consumedPromptTokens = item.tokenCount;
-    const bool last = model_.length() + item.tokenCount == s.prefill;
-    const PrefillLane lane{model_.length(), item.tokenCount};
-    step->timing.work = prefillWork({&lane, 1}, 0, 1);
-    step->command = model_.submit(item.inputTokens, last, item.pageTable, std::move(completion));
-    if (last && !s.scoreTokens.empty()) {
-      step->finish = [this, &s](ModelStepResult &r) {
-        for (auto token : s.scoreTokens) r.scoreLogits.push_back(model_.logits()[token]);
-        r.finished = true;
-      };
-    } else if (last && s.constrained && s.mask.empty()) result.nextDecodeStage = DecodeStage::ApplyInitialMask;
+    struct PrefillEntry {
+      size_t resultIndex;
+      uint64_t requestId;
+      uint32_t lane;
+      bool last;
+    };
+    std::vector<PrefillLane> workLanes;
+    std::vector<NemoChonk::LaneSubmit> batch;
+    std::vector<PrefillEntry> entries;
+    workLanes.reserve(items.size());
+    batch.reserve(items.size());
+    entries.reserve(items.size());
+    for (size_t i = 0; i < items.size(); ++i) {
+      const auto &item = items[i];
+      auto &s = *sequences_.at(item.requestId);
+      const uint32_t lane = *s.lane;
+      step->results[i].consumedPromptTokens = item.tokenCount;
+      const bool last = model_.length(lane) + item.tokenCount == s.prefill;
+      workLanes.push_back({model_.length(lane), item.tokenCount, 0});
+      batch.push_back({lane, item.inputTokens, last, item.pageTable, 0u, {}});
+      entries.push_back({i, item.requestId, lane, last});
+      if (last && s.scoreTokens.empty() && s.constrained && s.mask.empty())
+        step->results[i].nextDecodeStage = DecodeStage::ApplyInitialMask;
+    }
+    step->timing.work = prefillWork(workLanes, 0, 1);
+    step->command = model_.submitBatch(batch, std::move(completion));
+    step->finish = [this, entries = std::move(entries)](std::vector<ModelStepResult> &results) {
+      for (const auto &e : entries) {
+        model_.finishStep(e.lane);
+        auto &s = *sequences_.at(e.requestId);
+        if (e.last && !s.scoreTokens.empty()) {
+          auto &r = results[e.resultIndex];
+          const auto rowLogits = model_.logits(e.lane);
+          for (auto token : s.scoreTokens) r.scoreLogits.push_back(rowLogits[token]);
+          r.finished = true;
+        }
+      }
+    };
     return step;
   }
-  if (s.constrained && s.mask.empty()) throw std::logic_error("target decode without a mask");
-  std::optional<uint32_t> token;
-  if (s.pendingToken) {
-    token = *s.pendingToken;
-    s.pendingToken.reset();
-  } else {
-    token = s.sample(model_.logits());
-  }
-  s.mask.clear();
-  if (!token) result.failure = "no token satisfies the output constraint";
-  else if (*token == kEnd) result.finished = true;
-  else {
-    s.accept(*token, result);
-    if (s.generated == s.limit) result.outputTokensWithoutKv = 1;
-    else {
-      const auto count = s.predicts() ? std::min(NemoChonk::predictionDepth, s.limit - s.generated) : 0u;
-      NemoChonk::DraftOptions draftOptions{};
-      const bool gpuArgmax = count > 0 && s.usesGpuVerifyArgmax();
-      const bool sampledMtp = count > 0 && s.sampling.temperature > 0.0;
-      if (gpuArgmax) {
-        draftOptions.allowMask = s.allowMask();
-      } else if (sampledMtp) {
-        draftOptions.allowMask = s.allowMask();
-        draftOptions.invTemperature = static_cast<float>(1.0 / s.sampling.temperature);
-        draftOptions.seed = s.random();
-      }
-      step->command = model_.submit(result.outputTokens, true, item.pageTable, std::move(completion), count, draftOptions);
-      if (count) {
-        const uint32_t draftMask = draftOptions.allowMask;
-        step->finish = [this, &s, count, gpuArgmax, sampledMtp, draftMask](ModelStepResult &r) {
-          r.draftedTokens = count;
-          if (gpuArgmax) {
-            uint32_t j = 0;
-            for (; j < count; ++j) {
-              const uint32_t next = model_.verifiedArgmax(j);
-              if (next == UINT32_MAX) {
-                r.failure = "no finite verification token";
-                break;
-              }
-              if (next == kEnd) {
-                r.finished = true;
-                break;
-              }
-              if (next != model_.proposal(j)) {
-                s.pendingToken = next;
-                break;
-              }
-              s.accept(next, r);
-              ++r.acceptedDraftTokens;
-            }
-            if (j == count) {
-              const uint32_t bonus = model_.verifiedArgmax(count);
-              if (bonus == UINT32_MAX) r.failure = "no finite verification token";
-              else s.pendingToken = bonus;
-            }
-          } else if (sampledMtp) {
-            for (uint32_t j = 0; j < count; ++j) {
-              const auto ver = s.verifySampled(model_.verifiedLogits(j), model_.draftLogits(j), model_.proposal(j), draftMask);
-              if (!ver.token) {
-                r.failure = "no finite verification token";
-                break;
-              }
-              if (!ver.accepted) {
-                s.pendingToken = *ver.token;
-                break;
-              }
-              if (*ver.token == kEnd) {
-                r.finished = true;
-                break;
-              }
-              s.accept(*ver.token, r);
-              ++r.acceptedDraftTokens;
-            }
-          } else {
-            for (uint32_t j = 0; j < count; ++j) {
-              const auto next = s.sample(model_.verifiedLogits(j));
-              if (!next) {
-                r.failure = "no finite verification token";
-                break;
-              }
-              if (*next == kEnd) {
-                r.finished = true;
-                break;
-              }
-              if (*next != model_.proposal(j)) break;
-              s.accept(*next, r);
-              ++r.acceptedDraftTokens;
-            }
-          }
-          model_.commit(r.acceptedDraftTokens);
-        };
-      }
-      if (s.constrained) result.nextDecodeStage = DecodeStage::ApplyInitialMask;
+
+  struct DecodeEntry {
+    size_t resultIndex;
+    uint64_t requestId;
+    uint32_t lane;
+    uint32_t count;
+    bool gpuArgmax;
+    bool sampledMtp;
+    uint32_t draftMask;
+  };
+  std::vector<NemoChonk::LaneSubmit> batch;
+  std::vector<DecodeEntry> active;
+  batch.reserve(items.size());
+  active.reserve(items.size());
+  for (size_t i = 0; i < items.size(); ++i) {
+    const auto &item = items[i];
+    auto &s = *sequences_.at(item.requestId);
+    const uint32_t lane = *s.lane;
+    auto &result = step->results[i];
+    if (s.constrained && s.mask.empty()) throw std::logic_error("target decode without a mask");
+    std::optional<uint32_t> token;
+    if (s.pendingToken) {
+      token = *s.pendingToken;
+      s.pendingToken.reset();
+    } else {
+      token = s.sample(model_.logits(lane));
     }
+    s.mask.clear();
+    if (!token) {
+      result.failure = "no token satisfies the output constraint";
+    } else if (*token == kEnd) {
+      result.finished = true;
+    } else {
+      s.accept(*token, result);
+      if (s.generated == s.limit) {
+        result.outputTokensWithoutKv = 1;
+      } else {
+        const auto count = s.predicts() ? std::min(NemoChonk::predictionDepth, s.limit - s.generated) : 0u;
+        NemoChonk::DraftOptions draftOptions{};
+        const bool gpuArgmax = count > 0 && s.usesGpuVerifyArgmax();
+        const bool sampledMtp = count > 0 && s.sampling.temperature > 0.0;
+        if (gpuArgmax) {
+          draftOptions.allowMask = s.allowMask();
+        } else if (sampledMtp) {
+          draftOptions.allowMask = s.allowMask();
+          draftOptions.invTemperature = static_cast<float>(1.0 / s.sampling.temperature);
+          draftOptions.seed = s.random();
+        }
+        batch.push_back({lane, result.outputTokens, true, item.pageTable, count, draftOptions});
+        active.push_back({i, item.requestId, lane, count, gpuArgmax, sampledMtp, draftOptions.allowMask});
+        if (s.constrained) result.nextDecodeStage = DecodeStage::ApplyInitialMask;
+      }
+    }
+  }
+  if (!batch.empty()) {
+    step->command = model_.submitBatch(batch, std::move(completion));
+    step->finish = [this, active = std::move(active)](std::vector<ModelStepResult> &results) {
+      for (const auto &e : active) {
+        if (!e.count) {
+          model_.finishStep(e.lane);
+          continue;
+        }
+        auto &s = *sequences_.at(e.requestId);
+        auto &r = results[e.resultIndex];
+        r.draftedTokens = e.count;
+        if (e.gpuArgmax) {
+          uint32_t j = 0;
+          for (; j < e.count; ++j) {
+            const uint32_t next = model_.verifiedArgmax(j, e.lane);
+            if (next == UINT32_MAX) {
+              r.failure = "no finite verification token";
+              break;
+            }
+            if (next == kEnd) {
+              r.finished = true;
+              break;
+            }
+            if (next != model_.proposal(j, e.lane)) {
+              s.pendingToken = next;
+              break;
+            }
+            s.accept(next, r);
+            ++r.acceptedDraftTokens;
+          }
+          if (j == e.count) {
+            const uint32_t bonus = model_.verifiedArgmax(e.count, e.lane);
+            if (bonus == UINT32_MAX) r.failure = "no finite verification token";
+            else s.pendingToken = bonus;
+          }
+        } else if (e.sampledMtp) {
+          for (uint32_t j = 0; j < e.count; ++j) {
+            const auto ver = s.verifySampled(model_.verifiedLogits(j, e.lane), model_.draftLogits(j, e.lane),
+                                             model_.proposal(j, e.lane), e.draftMask);
+            if (!ver.token) {
+              r.failure = "no finite verification token";
+              break;
+            }
+            if (!ver.accepted) {
+              s.pendingToken = *ver.token;
+              break;
+            }
+            if (*ver.token == kEnd) {
+              r.finished = true;
+              break;
+            }
+            s.accept(*ver.token, r);
+            ++r.acceptedDraftTokens;
+          }
+        } else {
+          for (uint32_t j = 0; j < e.count; ++j) {
+            const auto next = s.sample(model_.verifiedLogits(j, e.lane));
+            if (!next) {
+              r.failure = "no finite verification token";
+              break;
+            }
+            if (*next == kEnd) {
+              r.finished = true;
+              break;
+            }
+            if (*next != model_.proposal(j, e.lane)) break;
+            s.accept(*next, r);
+            ++r.acceptedDraftTokens;
+          }
+        }
+        model_.commit(r.acceptedDraftTokens, e.lane);
+      }
+    };
   }
   return step;
 }

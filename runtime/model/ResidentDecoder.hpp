@@ -8,16 +8,17 @@
 
 namespace splash::model {
 
-// A target with its own predictor has no external draft. Its one lane owns
-// the recurrent state. After preemption the engine replays the committed
-// tokens, so no page alone is a reusable prompt.
+// A target with its own predictor has no external draft. Each lane owns its
+// recurrent state. After preemption the engine replays the committed tokens,
+// so no page alone is a reusable prompt.
 class ResidentDecoder final : public Model, public kv::ExtentStorage {
 public:
   static constexpr uint32_t maximumContext = NemoChonk::maximumContext;
   static constexpr uint32_t vocabulary = NemoChonk::vocabulary;
   static constexpr uint32_t imagePatchPixels = NemoChonk::imagePatchPixels;
-  static uint64_t requiredBytes(uint32_t context);
-  ResidentDecoder(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context, uint32_t imagePatches);
+  static uint64_t requiredBytes(uint32_t context, uint32_t lanes = 1);
+  ResidentDecoder(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context,
+                  uint32_t imagePatches, uint32_t lanes = 1);
   ~ResidentDecoder() override;
   [[nodiscard]] CommandLimits commandLimits() const noexcept override;
   [[nodiscard]] StateAdmission begin(const ModelRequest &request) override;
@@ -49,10 +50,11 @@ public:
 private:
   struct Sequence;
   ModelTelemetry telemetry_;
+  uint32_t lanes_;
   uint32_t pages_;
   bool allocated_ = false;
   NemoChonk model_;
-  std::optional<uint64_t> active_;
+  std::vector<std::optional<uint64_t>> laneOwner_;
   std::unordered_map<uint64_t, std::unique_ptr<Sequence>> sequences_;
 };
 

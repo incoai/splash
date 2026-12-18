@@ -322,6 +322,118 @@ void projectionsAndArgmax(MetalBackend &backend) {
   }
 }
 
+void multiRequestKernels(MetalBackend &backend) {
+  std::mt19937 rng(20261218);
+  // 1. Batched Q4 draft head (4 rows: mixed greedy + sampled, different allow masks) vs single-row Q4 head.
+  {
+    constexpr uint32_t rows = 4, inputs = 128, outputs = 192;
+    const uint32_t blocks = inputs / 32, groups = (outputs + 63) / 64;
+    const auto x = sharedBuffer(backend, rows * inputs * 2);
+    const auto w = sharedBuffer(backend, outputs * inputs * 2);
+    const auto qCodes = sharedBuffer(backend, outputs * (inputs / 2));
+    const auto qScales = sharedBuffer(backend, outputs * blocks * 2);
+    for (uint32_t i = 0; i < rows * inputs; ++i) bits(x)[i] = roundBfloat16(float(int(rng() % 17) - 8) / 8.0F);
+    for (uint32_t i = 0; i < outputs * inputs; ++i) bits(w)[i] = roundBfloat16(float(int(rng() % 17) - 8) / 8.0F);
+    for (uint32_t c = 0; c < outputs; ++c) {
+      for (uint32_t b = 0; b < blocks; ++b) {
+        float maxAbs = 0.0F;
+        for (uint32_t k = 0; k < 32; ++k)
+          maxAbs = std::max(maxAbs, std::abs(widenBfloat16(bits(w)[c * inputs + b * 32 + k])));
+        bits(qScales)[c * blocks + b] = roundBfloat16(maxAbs / 7.0F);
+        const float inv = maxAbs > 0.0F ? 7.0F / maxAbs : 0.0F;
+        for (uint32_t k = 0; k < 16; ++k) {
+          const int q0 =
+              std::clamp<int>(int(std::lround(widenBfloat16(bits(w)[c * inputs + b * 32 + 2 * k]) * inv)), -7, 7) + 8;
+          const int q1 =
+              std::clamp<int>(int(std::lround(widenBfloat16(bits(w)[c * inputs + b * 32 + 2 * k + 1]) * inv)), -7, 7) +
+              8;
+          static_cast<uint8_t *>(qCodes.contents())[c * (inputs / 2) + b * 16 + k] = uint8_t(q0 | (q1 << 4));
+        }
+      }
+    }
+    const auto rowParams = sharedBuffer(backend, rows * sizeof(TextDraftRowParams));
+    auto *rp = static_cast<TextDraftRowParams *>(rowParams.contents());
+    rp[0] = {TEXT_ALLOW_ALL, 0.0F, 0u, 0u, 0u, {0, 0, 0}};
+    rp[1] = {TEXT_ALLOW_ALL, 1.25F, 12345u, 6789u, 1u, {0, 0, 0}};
+    rp[2] = {TEXT_ALLOW_MASKED | TEXT_ALLOW_END, 0.0F, 0u, 0u, 0u, {0, 0, 0}};
+    rp[3] = {TEXT_ALLOW_ALL, 0.8F, 999u, 42u, 1u, {0, 0, 0}};
+    const auto vals = sharedBuffer(backend, rows * groups * 4);
+    const auto idxs = sharedBuffer(backend, rows * groups * 4);
+    const auto batchLogits = zeros(backend, rows * outputs * 4);
+    const auto batchIds = sharedBuffer(backend, rows * 4);
+    const auto singleVals = sharedBuffer(backend, groups * 4);
+    const auto singleIdxs = sharedBuffer(backend, groups * 4);
+    const auto singleLogits = zeros(backend, outputs * 4);
+    const auto singleId = sharedBuffer(backend, 4);
+    CommandGraph bg;
+    bg.add("text_project_q4_argmax_batch", {x, qCodes, qScales, vals, idxs, batchLogits, rowParams},
+           TextArgmaxParams{inputs, outputs, rows, 0u, 0.0F, 0u, 0u, 1u}, {groups, 1, 1});
+    bg.add("prediction_argmax_pairs", {vals, idxs, batchIds}, TextArgmaxReduceParams{groups, rows}, {1, rows, 1});
+    static_cast<void>(backend.submitCommandAsync(bg.dispatches()).wait());
+    const auto *gotIds = static_cast<const uint32_t *>(batchIds.contents());
+    const auto *gotLogits = static_cast<const float *>(batchLogits.contents());
+    for (uint32_t r = 0; r < rows; ++r) {
+      CommandGraph sg;
+      auto xRow = backend.view(x, uint64_t{r} * inputs * 2, uint64_t{inputs} * 2);
+      sg.add("text_project_q4_argmax", {xRow, qCodes, qScales, singleVals, singleIdxs, singleLogits},
+             TextArgmaxParams{inputs, outputs, 1u, rp[r].allow_mask, rp[r].inv_temperature, rp[r].seed_lo,
+                              rp[r].seed_hi, rp[r].write_logits},
+             {groups, 1, 1});
+      sg.add("prediction_argmax_pairs", {singleVals, singleIdxs, singleId}, TextArgmaxReduceParams{groups, 1u},
+             {1, 1, 1});
+      static_cast<void>(backend.submitCommandAsync(sg.dispatches()).wait());
+      require(gotIds[r] == *static_cast<const uint32_t *>(singleId.contents()),
+              "batched Q4 draft argmax differs from single-row Q4 argmax");
+      if (rp[r].write_logits) {
+        const auto *refL = static_cast<const float *>(singleLogits.contents());
+        for (uint32_t c = 0; c < outputs; ++c)
+          require(std::abs(gotLogits[r * outputs + c] - refL[c]) < 1e-5F,
+                  "batched Q4 draft logits differ from single-row Q4 logits");
+      }
+    }
+  }
+
+  // 2. Per-row logits argmax (including mask + non-finite sentinel) + pack_verify_ids + pack_mtp_cache_rows.
+  {
+    constexpr uint32_t rows = 12, outputs = 2048, groups = 256;
+    const auto logits = sharedBuffer(backend, rows * outputs * 4);
+    const auto masks = sharedBuffer(backend, rows * 4);
+    const auto vals = sharedBuffer(backend, rows * groups * 4);
+    const auto idxs = sharedBuffer(backend, rows * groups * 4);
+    const auto outIds = sharedBuffer(backend, rows * 4);
+    auto *lg = static_cast<float *>(logits.contents());
+    auto *mk = static_cast<uint32_t *>(masks.contents());
+    for (uint32_t i = 0; i < rows * outputs; ++i) lg[i] = float(int(rng() % 1000) - 500) / 100.0F;
+    for (uint32_t r = 0; r < rows; ++r) mk[r] = (r % 2 == 0) ? TEXT_ALLOW_ALL : (TEXT_ALLOW_MASKED | TEXT_ALLOW_END);
+    // Row 1: put huge value at forbidden token 5, winning value at allowed token 1024.
+    lg[1 * outputs + 5] = 999.0F;
+    lg[1 * outputs + 1024] = 50.0F;
+    // Row 3: put NaN at allowed token 1500 -> must return UINT32_MAX sentinel.
+    lg[3 * outputs + 1500] = NAN;
+    CommandGraph g;
+    g.add("text_logits_row_argmax", {logits, masks, vals, idxs}, TextLogitsArgmaxParams{outputs, rows, groups},
+          {groups, rows, 1}, {256, 1, 1});
+    g.add("prediction_argmax_pairs", {vals, idxs, outIds}, TextArgmaxReduceParams{groups, rows}, {1, rows, 1});
+    static_cast<void>(backend.submitCommandAsync(g.dispatches()).wait());
+    const auto *got = static_cast<const uint32_t *>(outIds.contents());
+    require(got[1] == 1024u, "text_logits_row_argmax did not enforce per-row mask");
+    require(got[3] == UINT32_MAX, "text_logits_row_argmax did not catch NaN");
+    for (uint32_t r = 0; r < rows; ++r) {
+      if (r == 3) continue;
+      uint32_t best = UINT32_MAX;
+      float bestVal = -INFINITY;
+      for (uint32_t c = 0; c < outputs; ++c) {
+        if (mk[r] != TEXT_ALLOW_ALL && c < 1000 && c != 2) continue;
+        if (lg[r * outputs + c] > bestVal) {
+          bestVal = lg[r * outputs + c];
+          best = c;
+        }
+      }
+      require(got[r] == best, "text_logits_row_argmax winner mismatch");
+    }
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -331,7 +443,8 @@ int main(int argc, char **argv) {
     pagedAttention(backend);
     groupedExperts(backend);
     projectionsAndArgmax(backend);
-    std::cout << "paged attention, grouped experts, and projections passed\n";
+    multiRequestKernels(backend);
+    std::cout << "paged attention, grouped experts, projections, and multi-request kernels passed\n";
     return 0;
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';

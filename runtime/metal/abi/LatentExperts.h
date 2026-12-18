@@ -40,3 +40,23 @@ struct TextArgmaxReduceParams {
   uint32_t groups;
   uint32_t rows;
 };
+
+struct TextDraftRowParams {
+  uint32_t allow_mask;
+  float inv_temperature;
+  uint32_t seed_lo;
+  uint32_t seed_hi;
+  uint32_t write_logits;
+  uint32_t pad[3];
+};
+
+struct TextLogitsArgmaxParams {
+  uint32_t outputs;
+  uint32_t rows;
+  uint32_t groups;
+};
+
+struct TextPackCacheParams {
+  uint32_t width;
+  uint32_t lanes;
+};
