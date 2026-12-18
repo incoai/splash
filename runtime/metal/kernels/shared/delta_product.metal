@@ -2,6 +2,17 @@
 
 using namespace metal;
 
+// All four SIMD groups must read this row's sum before any group
+// overwrites its partial for the next row.
+inline float delta_normalize(float value, float scale, threadgroup float *partial, uint lane, uint sg) {
+  const float square = simd_sum(value * value);
+  if (!lane) partial[sg] = square;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float norm = partial[0] + partial[1] + partial[2] + partial[3];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  return value * (scale * rsqrt(norm + 1e-6f));
+}
+
 // Input rows follow the previous chunk's last three raw projection rows.
 // Round the convolution's SiLU output before normalizing the query and keys.
 kernel void delta_conv(device const bfloat *x [[buffer(0)]],
@@ -118,11 +129,7 @@ kernel void delta_conv_qkv(device const bfloat *packed [[buffer(0)]],
     const float sum = t0 * w0 + t1 * w1 + t2 * w2 + t3 * w3;
     float value = float(bfloat(sum / (1.0f + exp(-sum))));
     if (q_scale != 0.0f) {
-      const float square = simd_sum(value * value);
-      if (!lane) partial[sg] = square;
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      const float norm = partial[0] + partial[1] + partial[2] + partial[3];
-      value *= q_scale * rsqrt(norm + 1e-6f);
+      value = delta_normalize(value, q_scale, partial, lane, sg);
     }
     out[ulong(row0 + i) * width + column] = value;
     t0 = t1;
@@ -192,11 +199,7 @@ kernel void delta_conv_carry_qkv(device const bfloat *packed [[buffer(0)]],
     }
     float value = float(bfloat(sum / (1.0f + exp(-sum))));
     if (q_scale != 0.0f) {
-      const float square = simd_sum(value * value);
-      if (!lane) partial[sg] = square;
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      const float norm = partial[0] + partial[1] + partial[2] + partial[3];
-      value *= q_scale * rsqrt(norm + 1e-6f);
+      value = delta_normalize(value, q_scale, partial, lane, sg);
     }
     out[ulong(t) * width + column] = value;
   }
@@ -590,11 +593,7 @@ kernel void delta_conv_carry_qkv_batch(device const bfloat *packed [[buffer(0)]]
     }
     float value = float(bfloat(sum / (1.0f + exp(-sum))));
     if (q_scale != 0.0f) {
-      const float square = simd_sum(value * value);
-      if (!lane) partial[sg] = square;
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      const float norm = partial[0] + partial[1] + partial[2] + partial[3];
-      value *= q_scale * rsqrt(norm + 1e-6f);
+      value = delta_normalize(value, q_scale, partial, lane, sg);
     }
     out[ulong(lm.row_offset + t) * width + column] = value;
   }

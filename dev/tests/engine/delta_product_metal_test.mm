@@ -83,6 +83,38 @@ struct Fixture {
 
 float value(const MetalBuffer &b, uint32_t i) { return widenBfloat16(static_cast<const uint16_t *>(b.contents())[i]); }
 
+// With an identity tap and equal positive columns, every normalized key
+// has the same value. Alternating row scales exposes a stale or early sum.
+void verifyRowNormalization(Fixture &f) {
+  constexpr uint32_t rows = 1024;
+  auto state = f.initial();
+  auto w = f.weights;
+  auto b = f.buffers;
+  b.packed = sharedBuffer(f.backend, uint64_t{rows} * GDP_PACKED_WIDTH * 2);
+  auto *input = static_cast<uint16_t *>(b.packed.contents());
+  for (uint32_t r = 0; r < rows; ++r)
+    std::fill_n(input + r * GDP_PACKED_WIDTH, GDP_PACKED_WIDTH, roundBfloat16(r % 2 ? 4.0F : 0.25F));
+  for (uint32_t i = 0; i < 3; ++i) {
+    const auto width = DeltaProduct::widths[i];
+    b.convolved[i] = sharedBuffer(f.backend, uint64_t{rows} * width * 4);
+    w.convolution[i] = sharedBuffer(f.backend, width * GDP_TAPS * 2);
+    auto *weights = static_cast<uint16_t *>(w.convolution[i].contents());
+    for (uint32_t j = 0; j < width * GDP_TAPS; ++j)
+      weights[j] = roundBfloat16(j % GDP_TAPS == GDP_TAPS - 1 ? 1.0F : 0.0F);
+  }
+  b.recurrent = sharedBuffer(f.backend, rows * GDP_OUTPUT * 4);
+  b.output = sharedBuffer(f.backend, rows * GDP_OUTPUT * 2);
+  for (const auto count : {rows, 8u}) {
+    CommandGraph graph;
+    DeltaProduct::add(graph, w, state, b, count);
+    static_cast<void>(f.backend.submitCommandAsync(graph.dispatches()).wait());
+    const auto *keys = static_cast<const float *>(b.convolved[1].contents());
+    const float expected = 1.0F / std::sqrt(float(GDP_KEY));
+    for (uint32_t i = 0; i < count * GDP_K; ++i)
+      require(std::abs(keys[i] - expected) < 1e-5F, "another row changed key normalization");
+  }
+}
+
 void verify(Fixture &f) {
   auto full = f.initial();
   f.run(full, 0, Fixture::rows);
@@ -263,6 +295,7 @@ int main(int argc, char **argv) {
     MetalBackend backend(argv[1]);
     Fixture f(backend);
     verify(f);
+    verifyRowNormalization(f);
     std::cout << "delta product passed\n";
     return 0;
   } catch (const std::exception &error) {
