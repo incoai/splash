@@ -3,6 +3,7 @@
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/QuantFormat.h"
 #include "model/GgufImageLayout.hpp"
+#include "model/SafetensorsCheckpoint.hpp"
 #include "model/StateLayout.hpp"
 #include "model/WeightLayout.hpp"
 
@@ -1017,8 +1018,20 @@ std::string imageFormats(const Image &image) {
                     std::to_string(r.columns));
   };
   for (const Repack &r : image.repacks) repack(r);
-  if (image.experts)
-    for (const Repack &r : image.experts->projections) repack(r);
+  const auto trellis = [&](const OqhSection &part) {
+    const OqhProjection &source = *part.source;
+    lines.push_back(part.name + " oqh3/" + std::to_string(source.code) + " " + std::to_string(part.first) +
+                    "+" + std::to_string(part.rows) + "x" + std::to_string(source.columns) + "x" +
+                    std::to_string(source.experts) + " rot=" + std::to_string(source.rotIn) + "/" +
+                    std::to_string(source.rotOut));
+  };
+  for (const OqhSection &part : image.trellis) trellis(part);
+  if (image.experts) {
+    if (image.experts->trellis.front().source)
+      for (const auto &part : image.experts->trellis) trellis(part);
+    else
+      for (const Repack &r : image.experts->projections) repack(r);
+  }
   for (const Copy &copy : image.copies) {
     const std::string written = copy.conversion == Conversion::None              ? typeName(copy.source.type)
                                 : copy.conversion == Conversion::NarrowToBfloat16 ? std::string("bf16")
@@ -1168,6 +1181,30 @@ Repack ImageBuilder::planes(uint32_t format, uint64_t rows, uint64_t columns, co
 }
 
 void ImageBuilder::repack(Repack repack) { image_.repacks.push_back(std::move(repack)); }
+
+void ImageBuilder::trellis(const std::string &name, const OqhProjection &source, uint32_t first, uint32_t rows,
+                           bool routed) {
+  if (!rows || first > source.rows || rows > source.rows - first || source.experts > UINT32_MAX / rows)
+    throw GgufError("invalid oQh projection slice: " + name);
+  const auto d = oqhDescriptor(source.code, rows * source.experts, source.columns, source.experts, source.rotIn,
+                               source.rotOut);
+  if (!d || first % source.rotOut)
+    throw GgufError("oQh projection must contain whole rotation blocks: " + name);
+  const auto bytes = d->encode();
+  if (routed && streamExperts_) {
+    if (!image_.experts) image_.experts.emplace();
+    auto &parts = image_.experts->trellis;
+    if (expertProjections_ == parts.size())
+      throw GgufError("a layer has more than three routed expert tensors: " + image_.name);
+    for (const uint64_t size : {uint64_t{bytes.size()}, d->plane0Bytes, d->plane1Bytes, d->metaTotalBytes})
+      residentCursor_ = alignWeightOffset(residentCursor_) + size;
+    parts[expertProjections_++] = {name, &source, first, rows, *d, 0, 0, 0};
+    return;
+  }
+  image_.fills.push_back({section(bytes.size()), {bytes.begin(), bytes.end()}});
+  image_.trellis.push_back({name, &source, first, rows, *d,
+                            section(d->plane0Bytes), section(d->plane1Bytes), section(d->metaTotalBytes)});
+}
 
 Repack ImageBuilder::expertPlanes(uint32_t format, uint64_t rows, uint64_t columns, const std::string &name) {
   if (!streamExperts_) return planes(format, rows, columns, name);

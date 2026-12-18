@@ -126,8 +126,9 @@ std::vector<CachedSpans::Span> TableReader::Planes::reopen() {
 SafetensorsTargetLoader::SafetensorsTargetLoader(metal::MetalBackend &backend, WeightImages &images,
                                                  const std::filesystem::path &directory,
                                                  const SafetensorsTargetPlan &plan, SparseRowStoreOptions table,
-                                                 ExpertStoreOptions experts, gguf::Float16Weights weights)
-    : SafetensorsTargetLoader(backend, images, std::make_shared<Planned>(directory), plan, std::move(table),
+                                                 ExpertStoreOptions experts, gguf::Float16Weights weights,
+                                                 const OqhManifest &oqh)
+    : SafetensorsTargetLoader(backend, images, std::make_shared<Planned>(directory, oqh), plan, std::move(table),
                               experts, weights) {}
 
 SafetensorsTargetLoader::SafetensorsTargetLoader(metal::MetalBackend &backend, WeightImages &images,

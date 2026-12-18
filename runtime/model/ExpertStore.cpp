@@ -8,6 +8,8 @@
 #include "model/GgufImageLayout.hpp"
 #include "model/GgufPreparation.hpp"
 #include "model/Model.hpp"
+#include "model/OqhImage.hpp"
+#include "model/SafetensorsCheckpoint.hpp"
 #include "model/SlotRecycler.hpp"
 #include "model/WeightImages.hpp"
 #include "model/WeightLayout.hpp"
@@ -69,6 +71,7 @@ struct ProjectionLayout final {
   std::array<uint64_t, 3> planes{}; // plane0, plane1, meta
   std::array<uint64_t, 3> stored{}; // codes, scales, biases; none for native rows
   bool wholeSources = false;        // its rows read whole experts (readsWholeSources)
+  uint32_t trellisCode = 0, rotIn = 0;
   // The bytes of an expert's staged plane p; the native rows are plane 0.
   [[nodiscard]] uint64_t stagedBytes(size_t p) const noexcept {
     return rows * (stored[0] ? stored[p] : p ? 0 : rowBytes);
@@ -91,6 +94,29 @@ ExpertLayout expertLayout(const gguf::StreamedExperts &experts, ops::MoeShape sh
   const uint64_t intermediate = shape.expertIntermediateSize, hidden = shape.hiddenSize;
   const std::array<uint64_t, 3> rows{intermediate, intermediate, hidden}, columns{hidden, hidden, intermediate};
   ExpertLayout layout;
+  const auto &parts = experts.trellis;
+  if (std::ranges::any_of(parts, [](const auto &p) { return p.source; })) {
+    // The two halves of gate_up share one read. The GPU unpacks their
+    // stripes separately, with a slot region for each half.
+    for (size_t z = 0; z < layout.size(); ++z) {
+      const auto &part = parts[z];
+      const OqhProjection *s = part.source;
+      if (!s || s->experts != shape.experts || s->columns != columns[z] || part.rows != rows[z] ||
+          s->rows != (z == 2 ? hidden : 2 * intermediate) || part.first != (z == 1 ? intermediate : 0) ||
+          (z == 1 && s != parts[0].source) || uint64_t{s->experts} * part.rows > UINT32_MAX)
+        throw std::invalid_argument("streamed oQh experts do not match the MoE shape");
+      const auto d = oqhDescriptor(s->code, part.rows * s->experts, s->columns, s->experts, s->rotIn, s->rotOut);
+      if (!d || d->encode() != part.descriptor.encode() || !s->words ||
+          s->words->bytes != (z == 2 ? 1 : 2) * d->plane0Bytes)
+        throw std::invalid_argument("streamed oQh experts have invalid planes");
+      const uint64_t words = d->plane0Bytes / shape.experts;
+      const uint64_t rowBytes = z == 1 ? 0 : s->words->bytes / shape.experts / rows[z];
+      layout[z] = {GGUF_FMT_COUNT, rows[z], columns[z], rowBytes,
+                   {words, d->plane1Bytes / shape.experts, d->metaTotalBytes / shape.experts},
+                   {}, false, s->code, s->rotIn};
+    }
+    return layout;
+  }
   for (size_t z = 0; z < layout.size(); ++z) {
     const gguf::Repack &repack = experts.projections[z];
     if (repack.format >= GGUF_FMT_COUNT || repack.rows != shape.experts * rows[z] || repack.columns != columns[z])
@@ -148,6 +174,9 @@ struct Geometry final {
   std::vector<uint32_t> blocks;
   std::array<uint64_t, 3> placeBytes{};
   uint32_t sourcePlanes = 1;
+  // oQh signs and scales are small, disjoint tensors. Read them once at
+  // load and restore into the staging tail instead of tiny reads per miss.
+  uint64_t metadataBytes = 0;
 
   // A layout of several blocks streams; one of one block holds every expert.
   [[nodiscard]] bool streams(uint32_t layout) const noexcept { return blocks[layout] > 1; }
@@ -158,6 +187,10 @@ Geometry geometryOf(const StreamedBlocks &streamed, ops::MoeShape shape) {
   Geometry g;
   for (const gguf::StreamedExperts &experts : streamed.blocks) {
     const ExpertLayout layout = expertLayout(experts, shape);
+    if (layout.front().trellisCode) {
+      g.sourcePlanes = 3;
+      for (const auto &p : layout) g.metadataBytes += shape.experts * (p.planes[1] + p.planes[2]);
+    }
     const auto found = std::ranges::find(g.layouts, layout);
     const uint32_t index = static_cast<uint32_t>(found - g.layouts.begin());
     if (found == g.layouts.end()) {
@@ -189,7 +222,8 @@ Places stagingOf(const Geometry &g, ops::MoeShape shape) {
 uint64_t fixedBytesOf(const Geometry &g, uint32_t blocks, ops::MoeShape shape) {
   const uint64_t prediction =
       uint64_t{kCycleRows} * (shape.routerWidth() + 2ULL * shape.routesPerToken()) * sizeof(float);
-  return stagingOf(g, shape).bytes() + 2 * uint64_t{blocks} * shape.experts * sizeof(uint32_t) +
+  return stagingOf(g, shape).bytes() + g.metadataBytes +
+         2 * uint64_t{blocks} * shape.experts * sizeof(uint32_t) +
          uint64_t{shape.experts} * (sizeof(uint32_t) + 3 * g.sourcePlanes * sizeof(uint64_t)) + 4 * sizeof(uint32_t) +
          prediction;
 }
@@ -351,6 +385,19 @@ struct ExpertStore::Impl {
   // `group` starts in the staging, each staged plane of each projection.
   void setSources(size_t job, const Group &group, uint32_t k) const {
     auto *at = static_cast<uint64_t *>(sources.contents()) + job * 3 * geometry.sourcePlanes;
+    const Block &block = blocks[group.block];
+    if (block.experts.trellis.front().source) {
+      const uint64_t expert = group.expert + k;
+      const auto &layout = sizes[block.size].layout;
+      for (uint32_t z = 0; z < 3; ++z) {
+        const auto &part = block.experts.trellis[z];
+        const auto &bytes = layout[z].planes;
+        at[3 * z] = z == 1 ? at[0] + bytes[0] : expertAt(group, k, z, 0);
+        at[3 * z + 1] = part.signs + expert * bytes[1];
+        at[3 * z + 2] = part.scales + expert * bytes[2];
+      }
+      return;
+    }
     for (uint32_t z = 0; z < 3; ++z)
       for (uint32_t p = 0; p < geometry.sourcePlanes; ++p) at[z * geometry.sourcePlanes + p] = expertAt(group, k, z, p);
   }
@@ -559,7 +606,11 @@ const ExpertStore::Impl::Group &ExpertStore::Impl::addGroup(Reads &reads, uint32
     // planes the GPU builds their native rows from (the layout's), or their
     // native rows as stored; else none, and the rows are built.
     std::array<std::optional<FileRows>, 3> stored;
-    if (projection.stored[0]) {
+    if (projection.trellisCode) {
+      if (z == 1) continue; // up follows gate within each expert
+      const SourceTensor &words = *block.experts.trellis[z].source->words;
+      stored[0] = FileRows{words.file, words.file->dataOffset() + words.offset + first * projection.rowBytes};
+    } else if (projection.stored[0]) {
       const std::array<PlaneRows, 3> planes = storedPlanes(repack).value();
       for (size_t p = 0; p < 3; ++p)
         if (planes[p].rowBytes) stored[p] = FileRows{planes[p].file, planes[p].offset + first * planes[p].rowBytes};
@@ -849,13 +900,24 @@ void ExpertStore::Impl::abandon() {
 // slot e, through the staging, as many a command as it places; its last
 // repack's jobs are forgotten once it ran.
 void ExpertStore::Impl::fill() {
+  uint64_t offset = places.bytes();
+  for (Block &block : blocks)
+    if (block.experts.trellis.front().source)
+      for (auto &part : block.experts.trellis) {
+        part.signs = offset;
+        part.scales = part.signs + part.descriptor.plane1Bytes;
+        offset = part.scales + part.descriptor.metaTotalBytes;
+        writeOqhMetadata(static_cast<uint8_t *>(staging.contents()), part);
+      }
+  if (geometry.metadataBytes)
+    for (const auto &check : checks) check();
   for (uint32_t index = 0; index < blocks.size(); ++index) {
     if (streams(index)) continue;
     Block &block = blocks[index];
     Size &size = sizes[block.size];
     std::array<uint64_t, 3> placeBytes;
     for (size_t z = 0; z < 3; ++z) placeBytes[z] = size.layout[z].placeBytes();
-    const uint64_t count = std::min<uint64_t>(shape.experts, staging.sizeBytes() / Places(placeBytes, 1).bytes());
+    const uint64_t count = std::min<uint64_t>(shape.experts, places.bytes() / Places(placeBytes, 1).bytes());
     if (!count) throw std::invalid_argument("the expert staging holds less than one expert");
     const Places batch(placeBytes, static_cast<uint32_t>(count));
     uint32_t *table = static_cast<uint32_t *>(tables.contents()) + uint64_t{index} * shape.experts;
@@ -1216,12 +1278,16 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
                                   {static_cast<uint32_t>(projection.stored[0]),
                                    static_cast<uint32_t>(projection.stored[1]),
                                    static_cast<uint32_t>(projection.stored[2])},
-                                  0,
+                                  projection.trellisCode,
                                   {projection.planes[0], projection.planes[1], projection.planes[2]}};
       size.load.source_planes = geometry.sourcePlanes;
-      size.routed[z] =
-          ops::QuantizedSegment::planes(projection.format, static_cast<uint32_t>(size.slots * projection.rows),
-                                        static_cast<uint32_t>(projection.columns), {}, {}, {});
+      const auto rows = static_cast<uint32_t>(size.slots * projection.rows);
+      const auto columns = static_cast<uint32_t>(projection.columns);
+      if (projection.trellisCode)
+        size.routed[z] = {{}, {}, {}, rows, columns, 0, GGUF_FMT_COUNT, ops::QuantizedSegment::Layout::Trellis,
+                          projection.trellisCode, projection.rotIn, TRELLIS_OUTPUT_BLOCK};
+      else
+        size.routed[z] = ops::QuantizedSegment::planes(projection.format, rows, columns, {}, {}, {});
     }
     size.loadGroups = ops::MoE::expertLoadGroups(size.load);
     // Each chunk's regions over its own slots, in the expert kernels' order
@@ -1269,7 +1335,8 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
   }
   impl.places = stagingOf(geometry, shape);
   impl.taken.assign(impl.places.count, 0);
-  impl.staging = backend.allocateBuffer(impl.places.bytes(), metal::BufferStorage::Shared, "experts/staging");
+  impl.staging = backend.allocateBuffer(impl.places.bytes() + geometry.metadataBytes,
+                                        metal::BufferStorage::Shared, "experts/staging");
   const uint64_t tableBytes = uint64_t{shape.experts} * impl.blocks.size() * sizeof(uint32_t);
   impl.tables = backend.allocateBuffer(tableBytes, metal::BufferStorage::Shared, "experts/slot-tables");
   std::fill_n(static_cast<uint32_t *>(impl.tables.contents()), tableBytes / sizeof(uint32_t), MOE_SLOT_ABSENT);

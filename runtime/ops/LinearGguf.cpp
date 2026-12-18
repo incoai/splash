@@ -5,6 +5,7 @@
 
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/Gguf.h"
+#include "metal/abi/Trellis.h"
 #include "metal/abi/HyperConnection.h"
 #include "ops/BufferExtent.hpp"
 #include "ops/KernelSelection.hpp"
@@ -43,13 +44,15 @@ std::string prefillKernel(const char *format, char epilogue) {
 // the last segment are padding no kernel writes. A fused projection keeps the
 // layout's sizes: the 35B GGUF's packed GDN row is the layout's 12544
 // columns, its qkv|z|alpha-beta segments 12352.
-void requireSegments(const Projection &p, LinearMatrix matrix) {
+void requireSegments(const Projection &p, LinearMatrix matrix, bool trellis = false) {
   if (p.outputSize != matrix.outputSize || p.inputSize != matrix.inputSize)
     throw std::invalid_argument("block projection does not match plan");
   for (const QuantizedSegment &s : p.blocks().segments) {
     if (s.outputSize % (s.isFloat() ? 8u : GGUF_TILE_COLUMNS))
       throw std::invalid_argument("block segments do not fill whole column tiles");
-    if (!s.isFloat()) requireSegmentPlanes(s, "projection", p.planeInputs());
+    if (s.isFloat()) continue;
+    if (trellis != s.isTrellis()) throw std::invalid_argument("projection layout does not match plan");
+    if (!trellis) requireSegmentPlanes(s, "projection", p.planeInputs());
   }
 }
 
@@ -187,6 +190,19 @@ void LinearPlan::requireConfiguration() const {
     throw std::invalid_argument("only a staged block plan of at most 8 rows runs the 16-row tile");
   if (c.decodeInt8 && (c.tile != LinearTile::GgufStaged || !decodeInt8TakesSplits(k, c.splits)))
     throw std::invalid_argument("only a staged block plan of whole PQ2_0 blocks per split runs int8 activations");
+  if (trellis_) {
+    // An oQh plan: the matrix tile (gguf_matrix_trellis_*) up to a decode tile's rows, whole 64-input units in each
+    // of its partitions' simdgroups along K, or the prefill tile (gguf_prefill_trellis_*) unsplit; no epilogue but
+    // the residual.
+    const bool matrix = c.tile == LinearTile::GgufMatrix;
+    if ((!matrix && c.tile != LinearTile::GgufPrefill) || !c.validSplits() || k % 64 || c.oneGateUpPass ||
+        (workload_.epilogue != LinearEpilogue::None && workload_.epilogue != LinearEpilogue::Residual) ||
+        (matrix ? workload_.rows > kMaximumDecodeTileRows || k / 64 < c.splits * trellis_tile_parts(false)
+                : c.splits != 1))
+      throw std::invalid_argument("an oQh plan runs the matrix tile up to a decode tile's rows or the prefill tile "
+                                  "unsplit, whole 64-input units and no epilogue but the residual");
+    return;
+  }
   if (c.tile == LinearTile::GgufColumn) {
     // The column tile reads its rows alone, a gate/up pair's both tensors in
     // one pass, and splits K among its simdgroups and, split, its partitions,
@@ -226,6 +242,7 @@ void LinearPlan::requireConfiguration() const {
 }
 
 uint32_t LinearPlan::storageRows() const noexcept {
+  if (trellis_) return trellisStorageRows(workload_.rows, config_.tile == LinearTile::GgufPrefill);
   if (config_.tile == LinearTile::GgufColumn) return workload_.rows;
   if (config_.tile == LinearTile::GgufMatrix) return matrixStorageRows(workload_.rows);
   if (config_.tile == LinearTile::GgufRegister) return tableTiles(workload_.rows) * GGUF_TABLE16_ROWS;
@@ -236,6 +253,14 @@ uint32_t LinearPlan::storageRows() const noexcept {
 
 LinearScratchSize LinearPlan::scratchSize() const noexcept {
   const auto [n, k] = workload_.matrix;
+  // An oQh plan: the rotated rows with their block sums (trellisRotatedBytes)
+  // and, split on the matrix tile, partials and a counter per output block.
+  if (trellis_) {
+    const bool split = config_.splits > 1;
+    return {.partials = split ? uint64_t{config_.splits} * workload_.rows * n * sizeof(float) : 0,
+            .counters = split ? uint64_t{n / TRELLIS_OUTPUT_BLOCK} * sizeof(uint32_t) : 0,
+            .rotated = trellisRotatedBytes(storageRows(), k, block_, elementBytes(destination_))};
+  }
   // Column tile: split, [split][row][column] fp32 partials of its rows, a
   // one-pass gate/up's of both tensors, and one counter per column tile.
   // Matrix tile: split, [split][row][column] fp32 partials of its rows and
@@ -300,7 +325,9 @@ void Linear::addGguf(metal::CommandGraph &graph, const LinearBuffers &b,
                        const Projection *gate) const {
   const LinearWorkload w = plan.workload();
   const uint32_t k = w.matrix.inputSize;
-  requireSegments(p, w.matrix);
+  const bool trellis = p.isTrellis();
+  if (trellis && !plan.trellis_) throw std::invalid_argument("an oQh projection runs an oQh plan");
+  requireSegments(p, w.matrix, trellis);
   if (gate) requireSegments(*gate, w.matrix);
   if (plan.configuration().decodeInt8 &&
       !unitFormats(std::array<const Projection *, 2>{&p, gate}).decodeInt8Takes)
@@ -316,6 +343,29 @@ void Linear::addGguf(metal::CommandGraph &graph, const LinearBuffers &b,
       quantized.rotation = p.rotation;
       addGguf(graph, b, quantized, plan, gate);
     }
+    return;
+  }
+  if (trellis) {
+    // An oQh projection on the matrix or prefill tile: H (D x) of each rotation block into
+    // the scratch, rounded once to bf16 with each block's sum (the centre
+    // correction of the codes up to T3), which the tiles read as their input.
+    const uint32_t block = p.rotation.block, storage = plan.storageRows();
+    if (!p.rotation.bits || !trellis_rotation_block(block) || k % block)
+      throw std::invalid_argument("an oQh projection takes its segments' rotation of 64 to 4096 inputs");
+    requireBytes(p.rotation.signs, k / 8, "trellis input signs");
+    // An fp32 destination's (the indexer's) rows also store their low parts (trellisLowOffset), which its tile adds.
+    const uint32_t bytes = elementBytes(plan.destination());
+    requireBytes(b.scratch.rotated, trellisRotatedBytes(storage, k, block, bytes), "trellis rotated input");
+    graph.add(std::string("gguf_rotate_bits_") + (bytes == 4 ? "f32_" : "") + "b" + std::to_string(block),
+              {b.input, p.rotation.signs, b.scratch.rotated},
+              TrellisRotationParams{k, static_cast<uint32_t>(trellisSumsOffset(storage, k, bytes)),
+                                    static_cast<uint32_t>(trellisLowOffset(storage, k, bytes))},
+              {k / block, w.rows, 1},
+              {trellis_rotation_threads(block), 1, 1});
+    LinearBuffers rotated = b;
+    rotated.input = b.scratch.rotated;
+    rotated.prepared = {};
+    addTrellis(graph, rotated, p, plan);
     return;
   }
   if (p.rotation) {
@@ -662,6 +712,72 @@ void Linear::addGgufColumn(metal::CommandGraph &graph, const LinearBuffers &b, c
     add(w.epilogue == LinearEpilogue::HyperLow ? "gguf_column_l" : kernelInstance("gguf_column_a", plan.destination()),
         {b.input, s.plane0, s.plane1Slot(), s.meta, b.output}, s);
   }
+}
+
+// An oQh projection over the rotated rows: one dispatch of its segments, as a fused GGUF projection's
+// (fusedSegments), the most words per tile first so they do not form the tail, each threadgroup one output block of
+// TRELLIS_OUTPUT_BLOCK columns, the codes function constants (specialized as specializeFormats does formats). On the
+// matrix tile (gguf_matrix_trellis_*, linear_gguf_matrix.metal) a threadgroup takes the plan's rows of one K
+// partition, which, split, meet in the partials and a counter per output block; on the prefill tile
+// (gguf_prefill_trellis_*, gguf_prefill_trellis.metal) a tile of TRELLIS_PREFILL_ROWS rows.
+static_assert(TRELLIS_PREFILL_SIMDGROUPS * 32 == TRELLIS_OUTPUT_BLOCK, "the oQh prefill tile's simdgroups hold two strips");
+void Linear::addTrellis(metal::CommandGraph &graph, const LinearBuffers &b, const Projection &p,
+                        const LinearPlan &plan) const {
+  const LinearWorkload w = plan.workload();
+  const auto [n, k] = w.matrix;
+  const bool prefill = plan.configuration().tile == LinearTile::GgufPrefill;
+  const uint32_t splits = plan.configuration().splits, storage = plan.storageRows();
+  const bool staged = trellisStaged(calibration_);
+  const auto [partials, counters] = splitScratch(b, splits);
+  if (splits > 1) {
+    requireBytes(partials, uint64_t{splits} * w.rows * n * sizeof(float), "trellis partials");
+    requireBytes(counters, uint64_t{n / TRELLIS_OUTPUT_BLOCK} * sizeof(uint32_t), "trellis counters");
+  }
+  const bool residual = w.epilogue == LinearEpilogue::Residual;
+  const std::string epilogue = residual ? "r" : plan.destination() == FloatOutput::Float32 ? "a_f32" : "a";
+  const std::string kernel = prefill ? "gguf_prefill_trellis_" + epilogue
+                                     : std::string("gguf_matrix_trellis_") + (staged ? "s" : "") + epilogue + "_m" +
+                                           std::to_string(trellisKernelRows(w.rows));
+  std::vector<const QuantizedSegment *> order;
+  for (const QuantizedSegment &s : p.blocks().segments) order.push_back(&s);
+  if (order.empty() || order.size() > kFusedSegments)
+    throw std::invalid_argument("an oQh projection takes one to three segments");
+  std::stable_sort(order.begin(), order.end(), [](const QuantizedSegment *a, const QuantizedSegment *c) {
+    return a->trellisCode > c->trellisCode;
+  });
+  GgufTrellisParams params{w.rows, k, n, {}, {}, {}, splits, p.rotation.block,
+                           static_cast<uint32_t>(trellisSumsOffset(storage, k, elementBytes(plan.destination()))),
+                           static_cast<uint32_t>(trellisLowOffset(storage, k, elementBytes(plan.destination())))};
+  std::vector<metal::MetalBuffer> bindings{b.input};
+  std::array<uint32_t, kFusedSegments> codes{};
+  uint32_t columns = 0;
+  for (size_t i = 0; i < kFusedSegments; ++i) {
+    const QuantizedSegment &s = *order[std::min(i, order.size() - 1)];
+    if (s.outputSize % TRELLIS_OUTPUT_BLOCK || s.columnOffset % TRELLIS_OUTPUT_BLOCK)
+      throw std::invalid_argument("an oQh segment takes whole output blocks");
+    if (i < order.size()) {
+      params.cols[i] = s.outputSize;
+      params.code[i] = s.trellisCode;
+      params.offset[i] = s.columnOffset;
+      columns += s.outputSize;
+    }
+    codes[i] = s.trellisCode;
+    bindings.insert(bindings.end(), {s.plane0, s.plane1, s.meta});
+  }
+  bindings.insert(bindings.end(), {b.output, residual ? b.residual : b.input});
+  if (prefill)
+    graph.add(kernel, std::move(bindings), params,
+              {(w.rows + TRELLIS_PREFILL_ROWS - 1) / TRELLIS_PREFILL_ROWS, columns / TRELLIS_OUTPUT_BLOCK, 1},
+              {TRELLIS_PREFILL_THREADS, 1, 1});
+  else {
+    bindings.insert(bindings.end(), {partials, counters});
+    graph.add(kernel, std::move(bindings), params, {columns / TRELLIS_OUTPUT_BLOCK, splits, 1},
+              {trellis_tile_threads(staged), 1, 1});
+  }
+  std::sort(codes.begin(), codes.begin() + order.size());
+  const auto distinct = std::unique(codes.begin(), codes.begin() + order.size());
+  std::fill(distinct, codes.end(), distinct[-1]);
+  graph.specialize(codes);
 }
 
 // One dispatch per tensor, each threadgroup GGUF_COLUMN_COLUMNS of the
