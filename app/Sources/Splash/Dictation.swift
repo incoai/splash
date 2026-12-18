@@ -32,8 +32,9 @@ struct VoiceInputError: LocalizedError, Sendable {
 
 /// Live dictation for the chat composer. With the Mac's speech recognizer, partial transcripts
 /// call `apply` as the user speaks. With a transcription model, the microphone is recorded and
-/// the clip is passed to the model's transcription server when the user stops, then its text is
-/// applied once. Microphone access (and, for the Mac's recognizer, speech recognition) is asked
+/// the growing clip is re-transcribed while the user speaks, so its text streams in too; when
+/// the user stops, the clip is passed to the model's transcription server once more for the
+/// final text. Microphone access (and, for the Mac's recognizer, speech recognition) is asked
 /// for on first use; errors explain how to enable a permission in System Settings.
 @MainActor
 @Observable
@@ -58,18 +59,20 @@ final class Dictation {
     @ObservationIgnored private var recognitionTask: SFSpeechRecognitionTask?
     @ObservationIgnored private var recordingFile: AVAudioFile?
     @ObservationIgnored private var recordingURL: URL?
-    @ObservationIgnored private var apply: (@MainActor (String) -> Void)?
+    @ObservationIgnored private var apply: (@MainActor (String, Bool) -> Void)?
+    @ObservationIgnored private var partialTask: Task<Void, Never>?
     @ObservationIgnored private var transcribe: (@MainActor (URL, String) async throws -> String)?
     @ObservationIgnored private var transcribeTask: Task<Void, Never>?
     @ObservationIgnored private var mode: VoiceInputMode?
     @ObservationIgnored private var session = UUID()
 
     /// Starts listening, or stops if active, calling `apply` with each recognized transcript
-    /// while a Mac speech session runs, or once with the transcript of a recorded model session.
-    /// Stopping a model's recording sends it to `transcribe`; stopping a Mac session keeps what
-    /// it has recognized.
+    /// and whether it is final: the Mac recognizer reports partials as it hears them, and a
+    /// model's recording is re-transcribed while it grows, so its text streams in too.
+    /// Stopping a model's recording sends it to `transcribe` once more for the final text;
+    /// stopping a Mac session keeps what it has recognized.
     func toggle(mode: VoiceInputMode,
-                apply: @escaping @MainActor (String) -> Void,
+                apply: @escaping @MainActor (String, Bool) -> Void,
                 transcribe: @escaping @MainActor (URL, String) async throws -> String) {
         if status == .listening, case .model = self.mode {
             finishRecording()
@@ -115,6 +118,8 @@ final class Dictation {
         session = UUID()
         transcribeTask?.cancel()
         transcribeTask = nil
+        partialTask?.cancel()
+        partialTask = nil
         teardownAudio()
         recognitionRequest?.endAudio()
         recognitionRequest = nil
@@ -191,7 +196,7 @@ final class Dictation {
             let message = error.map(Self.describe)
             Task { @MainActor [weak self] in
                 guard let self, self.session == id, self.status == .listening else { return }
-                if let transcript { self.apply?(transcript) }
+                if let transcript { self.apply?(transcript, finished) }
                 if finished {
                     self.finish()
                 } else if let message {
@@ -237,6 +242,40 @@ final class Dictation {
         recordingURL = url
         mode = .model(model)
         status = .listening
+        startPartialTranscription(id, url: url, model: model)
+    }
+
+    /// Re-transcribes the growing recording while the user speaks, so a model's text streams
+    /// into the caller as it does for the Mac's recognizer. Each partial replaces the last,
+    /// and the final transcription on stop replaces them all. A partial that fails (the model's
+    /// server still starting, say) is skipped: the next one tries again.
+    private func startPartialTranscription(_ id: UUID, url: URL, model: String) {
+        partialTask?.cancel()
+        partialTask = Task { @MainActor [weak self] in
+            var lastSize = 0
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1.5))
+                guard let self, !Task.isCancelled, self.status == .listening,
+                      self.session == id, let transcribe = self.transcribe,
+                      let apply = self.apply
+                else { return }
+                let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
+                guard size > lastSize else { continue }
+                lastSize = size
+                do {
+                    let text = try await transcribe(url, model)
+                    guard !Task.isCancelled, self.status == .listening, self.session == id else { return }
+                    let spoken = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !spoken.isEmpty { apply(text, false) }
+                } catch is CancellationError {
+                    return
+                } catch let error as URLError where error.code == .cancelled {
+                    return
+                } catch {
+                    continue
+                }
+            }
+        }
     }
 
     /// Stops the microphone capture and sends the recorded clip to the selected model.
@@ -247,6 +286,8 @@ final class Dictation {
         }
         session = UUID()
         let id = session
+        partialTask?.cancel()
+        partialTask = nil
         teardownAudio()
         recordingURL = nil
         status = .transcribing
@@ -257,7 +298,7 @@ final class Dictation {
                 try? FileManager.default.removeItem(at: url)
                 guard let self, self.session == id else { return }
                 let spoken = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !spoken.isEmpty { apply?(text) }
+                if !spoken.isEmpty { apply?(text, true) }
                 guard self.session == id else { return }
                 self.finish()
             } catch is CancellationError {

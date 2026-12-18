@@ -234,10 +234,10 @@ struct ComputerUseView: View {
 
     private func toggleVoice() {
         let base = store.command
-        state.dictation.toggle(mode: state.voiceInputMode, apply: { recognized in
+        state.dictation.toggle(mode: state.voiceInputMode, apply: { recognized, isFinal in
             store.command = Dictation.merged(base: base, speech: recognized)
-            // A local model's transcript arrives once, complete: run it as soon as it lands.
-            if case .model = state.voiceInputMode {
+            // Partials stream in while speaking; the final transcript runs the task.
+            if isFinal {
                 runDictated()
             }
         }, transcribe: { url, model in

@@ -436,7 +436,7 @@ struct Composer: View {
     /// the recognized part after what the draft held when dictation began.
     private func toggleDictation() {
         let base = draft.text
-        state.dictation.toggle(mode: state.voiceInputMode, apply: { recognized in
+        state.dictation.toggle(mode: state.voiceInputMode, apply: { recognized, _ in
             draft.text = Dictation.merged(base: base, speech: recognized)
         }, transcribe: { url, model in
             try await state.transcribeDictation(url, with: model)
