@@ -1,6 +1,7 @@
 #include "model/LatentExpertStore.hpp"
 
 #include "model/SlotRecycler.hpp"
+#include "ops/PagedKv.hpp"
 
 #include <algorithm>
 #include <array>
@@ -14,6 +15,12 @@
 
 namespace splash::model {
 namespace {
+
+bool isScan(bool isPrefill, uint32_t rows) {
+  // A partial prompt page is reused like decode. Let its hits earn
+  // residency without charging the work to decode.
+  return isPrefill && rows >= kv::kPageTokens;
+}
 
 constexpr uint64_t kHostPageBytes = 16384;
 constexpr uint32_t kInvalidSlot = UINT32_MAX;
@@ -511,9 +518,7 @@ struct LatentExpertStore::Impl final {
 
     const bool large = isPrefill && rows >= prefillAheadMinRows;
     if (scanned && !large) finishScanLocked();
-    // A small prompt cannot scan a whole layer. Let repeated routes earn
-    // cache residency without charging this work to decode.
-    const bool scan = isPrefill && rows * LATENT_ROUTES >= LATENT_EXPERTS;
+    const bool scan = isScan(isPrefill, rows);
 
     // Collect distinct routed experts for this layer.
     std::array<uint32_t, LATENT_EXPERTS> counts;
@@ -777,7 +782,7 @@ void LatentExpertStore::addLoad(metal::CommandGraph &graph, uint32_t layer, uint
                                 const std::function<void()> &beside) const {
   if (layer >= impl_->numLayers) throw std::out_of_range("latent expert store layer out of range");
   const size_t useIdx = isPrefill ? 0 : 1;
-  const metal::HostStepGpu gpu = isPrefill ? metal::HostStepGpu::Idle : metal::HostStepGpu::Awake;
+  const metal::HostStepGpu gpu = isScan(isPrefill, rows) ? metal::HostStepGpu::Idle : metal::HostStepGpu::Awake;
   auto timed = [impl = impl_, useIdx](const metal::HostStepTiming &t) {
     const auto ns = [](double s) { return uint64_t(s * 1e9); };
     const std::lock_guard sl(impl->statsMutex);

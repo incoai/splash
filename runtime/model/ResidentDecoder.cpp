@@ -3,6 +3,7 @@
 
 #include "AwakeClock.hpp"
 #include "metal/abi/LatentExperts.h"
+#include "metal/abi/SparseSelect.h"
 
 #include <algorithm>
 #include <cmath>
@@ -127,11 +128,12 @@ struct ResidentDecoder::Sequence final {
     return !hasPenalties();
   }
 
+  // Past the sparse key limit, each target step also pays for selection.
+  bool longContext() const { return prefill + generated > SPARSE_KEYS; }
+
   uint32_t targetProposals(uint32_t activeLanes) const {
     if (!predicts() || limit <= generated) return 0;
     const uint32_t remaining = limit - generated;
-    // With no proposals the acceptance estimate cannot recover after a
-    // streak of rejections. Keep one proposal on an eligible single lane.
     uint32_t cap = NemoChonk::predictionDepth;
     if (activeLanes >= 4) {
       // With 512 routed MXFP4 experts (top-10/tok), B >= 4 lanes already
@@ -142,6 +144,10 @@ struct ResidentDecoder::Sequence final {
       cap = 1;
     } else if (activeLanes == 2) {
       cap = mtpAcceptEma >= 0.70 ? 3u : 2u;
+    } else if (!longContext() && mtpAcceptEma < 0.18) {
+      // Short requests favor fewer expert reads. For long contexts keep
+      // one draft so the acceptance estimate can recover after a miss.
+      return 0;
     } else if (sampling.temperature > 0.0) {
       cap = mtpAcceptEma >= 0.65 ? 3u : (mtpAcceptEma >= 0.30 ? 2u : 1u);
     } else {
@@ -808,7 +814,7 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
     NemoChonk::DraftOptions draftOptions{};
     const bool sampledMtp = totalProps > 0 && s.sampling.temperature > 0.0;
     if (gpuArgmax) {
-      if (count > 1 && activeLanes == 1 && !s.fullDraftRemaining)
+      if (count > 1 && activeLanes == 1 && s.longContext() && !s.fullDraftRemaining)
         draftOptions.lateDraftRows = NemoChonk::compactDraftRows;
       draftOptions.allowMask = s.allowMask();
     } else if (gpuFilter) {
