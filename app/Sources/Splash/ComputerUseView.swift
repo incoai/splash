@@ -18,7 +18,6 @@ struct ComputerUseView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            dragStrip
             if !store.permissions.isReady {
                 permissions
             }
@@ -80,19 +79,6 @@ struct ComputerUseView: View {
                 withAnimation(.easeIn(duration: 0.4)) { bubble = nil }
             }
         }
-    }
-
-    /// The transparent top edge used to drag the panel, with a spinner while a task runs.
-    private var dragStrip: some View {
-        HStack(spacing: 8) {
-            if store.isRunning {
-                ProgressView().controlSize(.mini)
-            }
-            Spacer()
-        }
-        .frame(height: 10)
-        .contentShape(.rect)
-        .help("Drag to Move")
     }
 
     private var permissions: some View {
@@ -333,27 +319,12 @@ final class ComputerUsePanelController {
 
         private var dragStartMouse: NSPoint?
         private var dragStartOrigin: NSPoint?
-        private var dragMonitorInstalled = false
         private var resizeEdge: Edge?
         private var resizeStartMouse: NSPoint?
         private var resizeStartFrame: NSRect?
 
         override var canBecomeKey: Bool { true }
         override var canBecomeMain: Bool { false }
-
-        func installDragMonitor() {
-            guard !dragMonitorInstalled else { return }
-            dragMonitorInstalled = true
-            NSEvent.addLocalMonitorForEvents(matching: .leftMouseDragged) { [weak self] event in
-                guard let self, let startMouse = self.dragStartMouse, let startOrigin = self.dragStartOrigin else { return event }
-                let current = NSEvent.mouseLocation
-                let dx = current.x - startMouse.x
-                let dy = current.y - startMouse.y
-                self.setFrameOrigin(NSPoint(x: startOrigin.x + dx,
-                                            y: startOrigin.y + dy))
-                return event
-            }
-        }
 
         override func sendEvent(_ event: NSEvent) {
             if let contentView {
@@ -367,7 +338,7 @@ final class ComputerUsePanelController {
                 if point.y > height - 8 { edge.insert(.top) }
                 switch event.type {
                 case .leftMouseDown where point.y >= height - 16 && !edge.contains(.left) && !edge.contains(.right):
-                    // The top strip: record the drag; the monitor moves the panel on drag.
+                    // The top strip: record the drag and move the panel with it.
                     dragStartMouse = NSEvent.mouseLocation
                     dragStartOrigin = frame.origin
                     return
@@ -379,6 +350,12 @@ final class ComputerUsePanelController {
                 case .leftMouseDragged:
                     if let edge = resizeEdge, let startMouse = resizeStartMouse, let startFrame = resizeStartFrame {
                         resize(edge: edge, startMouse: startMouse, startFrame: startFrame)
+                        return
+                    }
+                    if let startMouse = dragStartMouse, let startOrigin = dragStartOrigin {
+                        let current = NSEvent.mouseLocation
+                        setFrameOrigin(NSPoint(x: startOrigin.x + current.x - startMouse.x,
+                                               y: startOrigin.y + current.y - startMouse.y))
                         return
                     }
                 case .leftMouseUp:
@@ -457,7 +434,6 @@ final class ComputerUsePanelController {
             self.panel = panel
         }
         guard let panel else { return }
-        panel.installDragMonitor()
         installEscapeMonitors()
         let root = ComputerUseView(store: state.computerUse)
             .environment(state)
