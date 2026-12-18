@@ -80,8 +80,9 @@ first time, and the mic icon turns into a red stop button while listening. In
 the Server screen's Launch Options, **Voice input** can instead be set to an
 installed transcription model such as Cohere Transcribe 2: the app then runs
 that model's own transcription server beside the chat model, records the
-microphone when you press the mic button, and transcribes the clip into the
-composer when you stop. For a Cohere Transcribe 2 model the toolbar switch
+microphone when you press the mic button, and re-transcribes the growing clip
+while you speak so the text streams into the composer, with a final
+transcription when you stop. For a Cohere Transcribe 2 model the toolbar switch
 opens the Transcription screen instead: pick an
 audio file, its language (`Auto-detect` or one of the 14 languages),
 `Verbatim` or `Clean` transcript mode, and whether to return word timestamps.
@@ -99,9 +100,13 @@ main display (excluding Splash's own windows), sends the task and screenshot to
 the model with computer-use tools, executes one action per turn (click, drag,
 scroll, type, keys and shortcuts, wait), returns a fresh screenshot, and
 repeats until the model calls `done`, Stop is clicked, Escape is pressed twice,
-or 15 steps pass. Screenshots stay in memory for the session and go only to the
-local model server; the overlay shows the model's actions and results as they
-happen. Its task field uses the same Voice input mode chosen in Launch Options.
+or 15 steps pass - then ⌘↩ continues the same session. A busy server or a
+dropped connection is retried; shortcuts that would quit the controlled app,
+open Force Quit, or lock the Mac are refused. Screenshots stay in memory for the
+session and go only to the local model server. The overlay shows the model's
+latest action or message in a bubble that fades after a few seconds; clicking
+it shows the whole log. Its task field uses the same Voice input mode chosen in
+Launch Options, and its text streams in while you speak.
 
 The app adds no second way to serve. It runs the packaged runtime's own
 commands, each in a process group of its own, as a terminal runs a foreground
