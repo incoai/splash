@@ -297,7 +297,7 @@ private struct WindowSizingView: NSViewRepresentable {
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0.25
             window.animator().setFrame(NSRect(x: window.frame.minX, y: top - size.height,
-                                              width: size.width, height: size.height),
+                                              width: window.frame.width, height: size.height),
                                        display: true)
         }
     }
