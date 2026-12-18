@@ -333,6 +333,17 @@ void q8Prefill(MetalBackend &backend) {
   for (uint32_t i = 0; i < outputs * inputs / 32; ++i)
     scale[i] = roundBfloat16(float(rng() % 1000) / 65536);
 
+  // At one row the padded delta projection can exceed the shared arena.
+  {
+    splash::ops::HybridText tiny(backend, 1, splash::model::NemoChonk::maximumContext);
+    std::fill_n(bits(tiny.delta.output), inputs, 0);
+    std::fill_n(bits(actual), outputs, 0xffff);
+    CommandGraph graph;
+    tiny.project(graph, weights, tiny.delta.output, actual, 1);
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    require(std::all_of(bits(actual), bits(actual) + outputs, [](auto v) { return !v; }), "bad single-row projection");
+  }
+
   // A larger context leaves the score tile using the expansion's scratch.
   for (uint32_t context : {8192u, 458752u}) {
     splash::ops::HybridText text(backend, rows, context);
@@ -1492,26 +1503,27 @@ void streamedExperts(MetalBackend &backend) {
 
 // A rejected batch must leave the prediction lane available for a retry.
 // Its four verification rows share a gather with an unfinished prefill.
-void verifyMixedBatch(MetalBackend &backend, const std::filesystem::path &directory) {
+void verifyMixedBatch(MetalBackend &backend, const std::filesystem::path &directory, uint64_t expertBytes) {
   using splash::model::NemoChonk;
   constexpr uint32_t rows = 16;
-  const auto floor = NemoChonk::minimumExpertMemoryBytes();
-  NemoChonk model(backend, directory, 256, rows, 0, 2, true, {floor, floor});
+  NemoChonk model(backend, directory, 256, rows, 0, 2, true, {expertBytes, expertBytes});
   model.reset(true);
   model.reset(false, 1);
   const uint32_t token[] = {1024}, first[] = {0}, second[] = {1};
   static_cast<void>(model.append(token));
-  const auto prefill = model.expertStoreStats();
-  require(prefill && prefill->uses[0].loads > 0 && prefill->uses[1].loads == 0,
-          "one-token prompt was charged to decode");
+  if (expertBytes) {
+    const auto prefill = model.expertStoreStats();
+    require(prefill && prefill->uses[0].loads > 0 && prefill->uses[1].loads == 0,
+            "one-token prompt was charged to decode");
+  }
   std::array<uint32_t, rows> prompt{};
   prompt.fill(2048);
   NemoChonk::LaneSubmit batch[] = {{0, token, true, first, NemoChonk::predictionDepth}, {1, prompt, false, second}};
-  rejects([&] { static_cast<void>(model.submitBatch(batch, {}).wait()); }, "workspace capacity",
+  rejects([&] { static_cast<void>(model.submitBatch(batch, {}, NemoChonk::Phase::Prefill).wait()); }, "workspace capacity",
           "oversized batch accepted");
   require(model.length() == 1 && model.length(1) == 0, "rejected batch advanced a lane");
   batch[1].tokens = std::span(prompt).first(2);
-  static_cast<void>(model.submitBatch(batch, {}).wait());
+  static_cast<void>(model.submitBatch(batch, {}, NemoChonk::Phase::Prefill).wait());
   for (uint32_t i = 0; i <= NemoChonk::predictionDepth; ++i) {
     const auto logits = model.verifiedLogits(i);
     require(logits.size() == NemoChonk::vocabulary &&
@@ -1522,14 +1534,16 @@ void verifyMixedBatch(MetalBackend &backend, const std::filesystem::path &direct
   model.finishStep(1);
   require(model.length() == 2 && model.length(1) == 2, "mixed batch advanced the wrong lane");
 
-  // A one-token decode can have exactly the same shape as the prompt.
-  const auto before = model.expertStoreStats().value();
-  const NemoChonk::LaneSubmit decode{1, token, true, second};
-  static_cast<void>(model.submitBatch({&decode, 1}, {}, NemoChonk::Phase::Decode).wait());
-  model.finishStep(1);
-  const auto after = model.expertStoreStats().value();
-  require(after.uses[0].loads == before.uses[0].loads && after.uses[1].loads > before.uses[1].loads,
-          "one-token decode was charged to prefill");
+  if (expertBytes) {
+    // A one-token decode can have exactly the same shape as the prompt.
+    const auto before = model.expertStoreStats().value();
+    const NemoChonk::LaneSubmit decode{1, token, true, second};
+    static_cast<void>(model.submitBatch({&decode, 1}, {}, NemoChonk::Phase::Decode).wait());
+    model.finishStep(1);
+    const auto after = model.expertStoreStats().value();
+    require(after.uses[0].loads == before.uses[0].loads && after.uses[1].loads > before.uses[1].loads,
+            "one-token decode was charged to prefill");
+  }
 
   // The anchor and first proposal have identical inputs with either draft
   // search. Their target predictions must agree even if later guesses differ.
@@ -1538,13 +1552,13 @@ void verifyMixedBatch(MetalBackend &backend, const std::filesystem::path &direct
     static_cast<void>(model.append(token));
     NemoChonk::DraftOptions options{};
     options.allowMask = TEXT_ALLOW_ALL;
-    options.compactGreedyDraft = compact;
+    if (compact) options.lateDraftRows = NemoChonk::compactDraftRows;
     NemoChonk::LaneSubmit request{0, token, true, first, NemoChonk::predictionDepth, options};
     static_cast<void>(model.submitBatch({&request, 1}, {}, NemoChonk::Phase::Decode).wait());
     const std::array<uint32_t, 3> ids{model.proposal(0), model.verifiedArgmax(0), model.verifiedArgmax(1)};
     if (compact)
       for (uint32_t j = 1; j < NemoChonk::predictionDepth; ++j)
-        require(model.proposal(j) < NemoChonk::vocabulary / 2, "late proposal outside compact vocabulary");
+        require(model.proposal(j) < NemoChonk::compactDraftRows, "late proposal outside compact vocabulary");
     model.commit(0, 0, false);
     require(model.length() == 2, "draft rejection advanced too many tokens");
     return ids;
@@ -1639,7 +1653,8 @@ void verifyThinkingBudget(MetalBackend &backend, const std::filesystem::path &di
 
 int main(int argc, char **argv) {
   try {
-    if (argc != 2 && argc != 3) throw std::invalid_argument("usage: hybrid-text METALLIB [NANO_DIRECTORY]");
+    if (argc < 2 || argc > 4 || (argc == 4 && std::string_view(argv[3]) != "streamed"))
+      throw std::invalid_argument("usage: hybrid-text METALLIB [NANO_DIRECTORY [streamed]]");
     MetalBackend backend(argv[1]);
     // Delta, sparse attention and the two expert projections share
     // scratch. Even a full-length score tile should fit the same arena.
@@ -1650,10 +1665,6 @@ int main(int argc, char **argv) {
       require(used <= (1536ULL << 20), "wide Nano scratch no longer fits 1.5 GiB");
       std::cout << "wide workspace " << (used >> 20) << " MiB\n";
     }
-    {
-      splash::ops::HybridText tiny(backend, 1, splash::model::NemoChonk::maximumContext);
-      require(tiny.delta.output.sizeBytes() >= GDP_OUTPUT * 2, "short Nano workspace lost its padded output");
-    }
     verificationWindow();
     pagedAttention(backend);
     groupedExperts(backend);
@@ -1661,8 +1672,8 @@ int main(int argc, char **argv) {
     q8Prefill(backend);
     multiRequestKernels(backend);
     attentionSplitBoundaryParity(backend);
-    if (argc == 3) {
-      verifyMixedBatch(backend, argv[2]);
+    if (argc >= 3) {
+      verifyMixedBatch(backend, argv[2], argc == 4 ? splash::model::NemoChonk::minimumExpertMemoryBytes() : 0);
       verifyThinkingBudget(backend, argv[2]);
     }
     // The final source-change test intentionally fails a host step, which

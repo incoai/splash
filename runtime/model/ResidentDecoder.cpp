@@ -154,7 +154,7 @@ struct ResidentDecoder::Sequence final {
     if (hasPenalties()) ++counts[token];
     // If the target uses the tail, let the predictor see it for the next
     // 32 tokens. Frequent tail tokens keep full-vocabulary drafting active.
-    if (token >= NemoChonk::vocabulary / 2) fullDraftRemaining = 32;
+    if (token >= NemoChonk::compactDraftRows) fullDraftRemaining = 32;
     else if (fullDraftRemaining) --fullDraftRemaining;
     result.outputTokens.push_back(token);
     ++generated;
@@ -607,7 +607,7 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
         ++capIdx[i];
       }
       if (subBatch.empty()) break;
-      const auto done = model_.submitBatch(subBatch, {}).wait();
+      const auto done = model_.submitBatch(subBatch, {}, NemoChonk::Phase::Prefill).wait();
       step->extraGpuSeconds += done.gpuSeconds;
       for (const auto &[idx, slot] : subCaps) {
         const uint32_t lane = *sequences_.at(items[idx].requestId)->lane;
@@ -641,7 +641,7 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
       if (last && s.scoreTokens.empty() && s.constrained && s.mask.empty())
         step->results[i].nextDecodeStage = DecodeStage::ApplyInitialMask;
     }
-    step->command = model_.submitBatch(batch, std::move(completion));
+    step->command = model_.submitBatch(batch, std::move(completion), NemoChonk::Phase::Prefill);
     step->finish = [this, entries = std::move(entries)](std::vector<ModelStepResult> &results) mutable {
       for (auto &e : entries) {
         model_.finishStep(e.lane);
@@ -717,7 +717,8 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
     auto &result = step->results[c.itemIndex];
     const auto [count, gpuArgmax, gpuFilter] = s.verification(activeLanes, model_.hasPredictor());
     NemoChonk::DraftOptions draftOptions{};
-    draftOptions.compactGreedyDraft = gpuArgmax && activeLanes == 1 && !s.fullDraftRemaining;
+    if (gpuArgmax && activeLanes == 1 && !s.fullDraftRemaining)
+      draftOptions.lateDraftRows = NemoChonk::compactDraftRows;
     if (gpuArgmax || gpuFilter) draftOptions.allowMask = s.allowMask();
     if (gpuFilter) {
       draftOptions.invTemperature = static_cast<float>(1.0 / s.sampling.temperature);

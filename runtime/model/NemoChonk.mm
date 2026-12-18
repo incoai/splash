@@ -1890,8 +1890,8 @@ struct NemoChonk::Impl final {
           // Keep the first guess full-sized. A miss there discards every later
           // proposal. Only the greedy draft search may use fewer output rows.
           auto head = weights.draftOutput;
-          if (j && !anySampled && batch[predOrder.front()].options.compactGreedyDraft)
-            head.outputs = vocabulary / 2;
+          const auto lateRows = batch[predOrder.front()].options.lateDraftRows;
+          if (j && !anySampled && lateRows) head.outputs = std::min(head.outputs, lateRows);
           text.propose(graph, head, outIds, rp.allow_mask, rp.inv_temperature, seed, dLogits);
         } else {
           auto rpView = backend.view(draftRowParams, uint64_t{j} * numLanes * sizeof(TextDraftRowParams),
@@ -2263,12 +2263,6 @@ std::span<const float> NemoChonk::append(std::span<const uint32_t> tokens) {
     finishStep(0);
   }
   return logits(0);
-}
-
-metal::CommandTicket NemoChonk::submit(std::span<const uint32_t> tokens, bool last, std::span<const uint32_t> pages,
-                                       metal::CommandCompletion completion, uint32_t proposals, DraftOptions options) {
-  const LaneSubmit item{0u, tokens, last, pages, proposals, options};
-  return submitBatch({&item, 1}, std::move(completion), proposals ? Phase::Decode : Phase::Prefill);
 }
 
 metal::CommandTicket NemoChonk::submitBatch(std::span<const LaneSubmit> batch, metal::CommandCompletion completion,
