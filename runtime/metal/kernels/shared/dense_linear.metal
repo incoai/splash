@@ -18,7 +18,8 @@
 using namespace metal;
 using namespace mpp::tensor_ops;
 
-// A tile stores each sum through its epilogue (dense_epilogue_store).
+// A tile runs the K chunks into an fp32 cooperative tensor and writes the
+// epilogue through cooperative tensor loads/stores clipped to valid rows.
 template <ushort TileM, ushort TileN, ushort Simdgroups,
           DenseEpilogue Epilogue, typename Output>
 inline void dense_linear_tile(
@@ -33,6 +34,8 @@ inline void dense_linear_tile(
     const uint row_origin = group.x * TileM;
     const uint output_origin = group.y * TileN;
     const uint input_size = params.input_size;
+    const uint valid_rows = min(uint(TileM), params.rows - row_origin);
+
     device bfloat *rows = input + ulong(row_origin) * input_size;
     device bfloat *tile_weights = weights + ulong(output_origin) * input_size;
     auto a = tensor(rows,
@@ -61,15 +64,43 @@ inline void dense_linear_tile(
         threadgroup_barrier(mem_flags::mem_none);
     }
 
-    #pragma unroll
-    for (ushort i = 0; i < accumulated.get_capacity(); ++i) {
-        if (!accumulated.is_valid_element(i)) continue;
-        auto index = accumulated.get_multidimensional_index(i);
-        const uint row = row_origin + index[1];
-        if (row >= params.rows) continue;
-        const uint column = output_origin + index[0];
-        dense_epilogue_store<Epilogue>(accumulated[i], bias, scale,
-                                       output + ulong(row) * params.output_size + column, column);
+    device Output *tile_out =
+        output + ulong(row_origin) * params.output_size + output_origin;
+    auto ot = tensor(tile_out,
+                     dextents<int, 2>{TileN, int(valid_rows)},
+                     array<int, 2>{1, int(params.output_size)});
+    if constexpr (Epilogue == DenseResidual || Epilogue == DenseScaledResidual) {
+        auto residual = operation.template get_destination_cooperative_tensor<
+            decltype(a0), decltype(b0), float>();
+        residual.load(ot);
+        #pragma unroll
+        for (ushort i = 0; i < accumulated.get_capacity(); ++i) {
+            if (!accumulated.is_valid_element(i)) continue;
+            auto index = accumulated.get_multidimensional_index(i);
+            const uint col = output_origin + index[0];
+            float value = accumulated[i] + float(bias[col]);
+            if constexpr (Epilogue == DenseScaledResidual)
+                value = value * float(scale[col]) + residual[i];
+            else
+                value += residual[i];
+            accumulated[i] = value;
+        }
+        accumulated.store(ot);
+    } else {
+        auto converted = operation.template get_destination_cooperative_tensor<
+            decltype(a0), decltype(b0), Output>();
+        for (ushort i = 0; i < accumulated.get_capacity(); ++i) {
+            if (!accumulated.is_valid_element(i)) continue;
+            auto index = accumulated.get_multidimensional_index(i);
+            const uint col = output_origin + index[0];
+            float value = accumulated[i] + float(bias[col]);
+            if constexpr (Epilogue == DenseGeluTanh)
+                value = splash_gelu_tanh(value);
+            else if constexpr (Epilogue == DenseGeluErf)
+                value = splash_gelu_erf(value);
+            converted[i] = Output(value);
+        }
+        converted.store(ot);
     }
 }
 
