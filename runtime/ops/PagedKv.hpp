@@ -431,7 +431,10 @@ struct Layout final {
   // extents hold the same number of pages, because kernels find a layer's
   // region from that number. Of the sizes above that fit the pool, the one
   // that leaves the fewest pages over, and the one nearest the target on a
-  // tie. Zero when the pool holds fewer pages than the smallest size.
+  // tie; never a multiple of a smaller size, which leaves no fewer over at
+  // any budget and holds fewer beside other memory (the 35B's 512 pages,
+  // which took over its 256 on a tie and held 8,192 tokens fewer beside an
+  // image). Zero when the pool holds fewer pages than the smallest size.
   [[nodiscard]] constexpr uint32_t extentPagesFor(uint64_t pages) const noexcept {
     const uint32_t step = extentAlignmentPages();
     const uint64_t smallest = minimumExtentPages();
@@ -440,18 +443,30 @@ struct Layout final {
     const uint64_t largest = std::min<uint64_t>(maximumExtentPages(), pages);
     uint64_t best = 0, bestLeft = 0, bestDistance = 0;
     for (uint64_t extent = smallest; extent <= largest; extent += step) {
+      bool multiple = false;
+      for (uint64_t times = 2; extent / times >= smallest; ++times)
+        multiple = multiple || (extent % times == 0 && extent / times % step == 0);
       const uint64_t bytes = extent * bytesPerModelPage();
       const uint64_t distance = bytes > kAllocationExtentTargetBytes
                                     ? bytes - kAllocationExtentTargetBytes
                                     : kAllocationExtentTargetBytes - bytes;
-      if (!best || pages % extent < bestLeft ||
-          (pages % extent == bestLeft && distance < bestDistance)) {
+      if (!multiple && (!best || pages % extent < bestLeft ||
+                        (pages % extent == bestLeft && distance < bestDistance))) {
         best = extent;
         bestLeft = pages % extent;
         bestDistance = distance;
       }
     }
     return static_cast<uint32_t>(best);
+  }
+  // The pages of `pages` that whole extents hold: of `extentPages` pages, or
+  // of the size a pool of `pages` takes (zero extentPages, extentPagesFor).
+  // The memory plan counts one request's KV by it, and the hot block cache
+  // its target.
+  [[nodiscard]] constexpr uint64_t capacityPages(uint64_t pages, uint32_t extentPages = 0) const noexcept {
+    if (!extentPages)
+      extentPages = extentPagesFor(pages);
+    return extentPages ? pages - pages % extentPages : 0;
   }
   // The most `bytes(extentPages)` gives over every extent size above, for
   // memory sized before a pool's extent is known: allocated at that most, or

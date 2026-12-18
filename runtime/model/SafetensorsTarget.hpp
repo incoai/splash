@@ -78,7 +78,8 @@ public:
   // layers. 16-bit projections load as `weights` says (gguf::float16Planes).
   SafetensorsTargetLoader(metal::MetalBackend &backend, WeightImages &images, const std::filesystem::path &directory,
                           const SafetensorsTargetPlan &plan, SparseRowStoreOptions table = {},
-                          ExpertStoreOptions experts = {}, gguf::Float16Weights weights = gguf::Float16Weights::Published);
+                          ExpertStoreOptions experts = {}, gguf::Float16Weights weights = gguf::Float16Weights::Published,
+                          const OqhManifest &oqh = {});
 
   // The streamed table, its store reading the table's native rows from the
   // checkpoint's open files (readRepackRows over its shards); none when the
@@ -93,7 +94,8 @@ public:
 private:
   // The checkpoint and its images, which their writers share.
   struct Planned {
-    explicit Planned(const std::filesystem::path &directory) : checkpoint(directory) {}
+    Planned(const std::filesystem::path &directory, const OqhManifest &oqh)
+        : checkpoint(directory, SourceContents::Files, &oqh) {}
     SafetensorsCheckpoint checkpoint;
     std::vector<gguf::Image> images;
   };
