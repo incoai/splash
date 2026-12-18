@@ -75,25 +75,15 @@ double parseDecodeShare(std::string_view value) {
   return result;
 }
 
-// Whole milliseconds from 1 to the loop-stall budget (supervision::kLoopStall),
-// past which the server takes a silent engine for hung, as --decode-gap and
-// --decode-cycle-bound take them; where `off` is taken, it is infinity.
-double parseMilliseconds(std::string_view option, std::string_view value, bool off = false) {
-  if (off && value == "off")
-    return std::numeric_limits<double>::infinity();
+// G in whole milliseconds from 1 to the loop-stall budget
+// (supervision::kLoopStall), past which the server takes a silent engine for
+// hung.
+double parseDecodeGap(std::string_view value) {
   uint32_t milliseconds = 0;
   if (!parsePositive(value, milliseconds) || milliseconds > supervision::kLoopStall.count())
-    throw UsageError(std::string(option) + " requires " + (off ? "off or " : "") + "whole milliseconds in [1, " +
+    throw UsageError("--decode-gap requires whole milliseconds in [1, " +
                      std::to_string(supervision::kLoopStall.count()) + "]");
   return milliseconds;
-}
-
-// A share of a time, above none and at most all.
-double parseShare(std::string_view option, std::string_view value) {
-  double result = 0.0;
-  if (!parseFinite(value, result) || result <= 0.0 || result > 1.0)
-    throw UsageError(std::string(option) + " requires a number in (0, 1]");
-  return result;
 }
 
 // BYTES|auto|off, as the server writes the memory of a store of streamed
@@ -144,8 +134,6 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
   // Read once the model's own context is known.
   std::optional<std::string_view> relaunchContext;
   std::optional<std::filesystem::path> loopAdapter;
-  // --decode-cycle-bound's milliseconds, G's where it is not given.
-  std::optional<double> cycleBound;
   int next = 5;
   if (next < argc && !std::string_view(argv[next]).starts_with("--")) {
     const std::string_view quota(argv[next++]);
@@ -173,13 +161,7 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
     } else if (option == "--decode-share") {
       result.decodeShare = parseDecodeShare(value);
     } else if (option == "--decode-gap") {
-      result.decodeGapMilliseconds = parseMilliseconds(option, value);
-    } else if (option == "--decode-cycle-bound") {
-      cycleBound = parseMilliseconds(option, value, true);
-    } else if (option == "--prefill-fixed-share") {
-      result.prefillFixedShare = parseShare(option, value);
-    } else if (option == "--long-prompt-share") {
-      result.longPromptShare = parseShare(option, value);
+      result.decodeGapMilliseconds = parseDecodeGap(value);
     } else if (option == "--max-image-patches") {
       result.maxImagePatches = parseMaxImagePatches(value);
     } else if (option == "--persistent-cache") {
@@ -259,7 +241,6 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       throw UsageError("unexpected argument " + std::string(option));
     }
   }
-  result.decodeCycleBoundMilliseconds = cycleBound.value_or(result.decodeGapMilliseconds);
   if (result.persistentCache && !result.maxCacheDisk.automatic && !result.maxCacheDisk.bytes)
     throw UsageError("--persistent-cache requires an SSD cache, which MAX_CACHE_DISK_BYTES 0 turns off");
   if (result.maxCacheDiskWritesBytes && !result.maxCacheDisk.automatic && !result.maxCacheDisk.bytes)

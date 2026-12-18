@@ -815,13 +815,12 @@ std::string spread(const std::vector<double> &values, double unit) {
 }
 
 // `clients` clients of `mac`'s traffic for `milliseconds`, `seed` their
-// random waits' and the first of the short prompts they send, overdue long
-// prompts leading `longPromptShare` of prefill time. Where memory holds only
-// `held` of the server's lanes, a start past them is refused it until one ends.
-LoadLevel replayLoad(const LoadMac &mac, uint32_t clients, uint32_t held, uint32_t seed, double milliseconds,
-                     double longPromptShare) {
+// random waits' and the first of the short prompts they send. Where memory
+// holds only `held` of the server's lanes, a start past them is refused it
+// until one ends.
+LoadLevel replayLoad(const LoadMac &mac, uint32_t clients, uint32_t held, uint32_t seed, double milliseconds) {
   test::EngineHarness harness({.pages = kLoadPages,
-                               .engine = {.maxContext = 262'144, .longPromptShare = longPromptShare},
+                               .engine = {.maxContext = 262'144},
                                .timing = mac.profile,
                                .shape = [&mac](test::Executor &model) {
                                  model.groupRows = mac.groupRows;
@@ -999,13 +998,11 @@ std::string numbers(const LoadLevel &level, double milliseconds) {
 // the short prompts; SPLASH_SIM_LOAD replays other levels for the benchmark's
 // 15 minutes, as Mac:clients, or Mac:clients:lanes where memory holds fewer
 // than the server's, and a comma between them (48g:8, m6:16, 48g-qwen4:64:54),
-// and notes each, at the long-prompt share SPLASH_SIM_LOAD_SHARE sets, the
-// engine's by default, and the clients' waits SPLASH_SIM_LOAD_SEED draws.
+// and notes each; SPLASH_SIM_LOAD_SEED seeds the clients' waits.
 constexpr uint32_t kHeldLanes = 54;
 constexpr double kMeanWaits = 2.25, kChatMilliseconds = 6'000.0;
 void testALoadMixBoundsItsUnits() {
-  const char *share = std::getenv("SPLASH_SIM_LOAD_SHARE"), *seeded = std::getenv("SPLASH_SIM_LOAD_SEED");
-  const double longPromptShare = share ? std::stod(share) : engine::EngineConfig{}.longPromptShare;
+  const char *seeded = std::getenv("SPLASH_SIM_LOAD_SEED");
   const uint32_t seed = seeded ? static_cast<uint32_t>(std::stoul(seeded)) : 0;
   struct Level final {
     const LoadMac *mac = nullptr;
@@ -1031,9 +1028,9 @@ void testALoadMixBoundsItsUnits() {
     }
   }
   for (const auto &[mac, clients, held, milliseconds, chatMilliseconds] : levels) {
-    const LoadLevel level = replayLoad(*mac, clients, held, seed, milliseconds, longPromptShare);
+    const LoadLevel level = replayLoad(*mac, clients, held, seed, milliseconds);
     const std::string name = std::string(mac->name) + " at " + std::to_string(clients) + " clients, " +
-                             std::to_string(held) + " lanes, long-prompt share " + std::to_string(longPromptShare);
+                             std::to_string(held) + " lanes";
     std::string units;
     for (const engine::SchedulerSnapshot::Units &of : level.scheduler.units)
       units += std::to_string(of.milliseconds.count) + " of " +
@@ -1065,7 +1062,7 @@ void testALoadMixBoundsItsUnits() {
             name + ": a decode gap of " + std::to_string(level.longestGap) + " ms held more than its longest unit, " +
                 std::to_string(contended) + " ms, and a decode command");
     const double longest = std::max(contended, of(engine::UnitCause::Uncontended).maximumMilliseconds);
-    require(longPrompts(level) <= longPromptShare * level.prefillMilliseconds + longest,
+    require(longPrompts(level) <= engine::EngineConfig{}.longPromptShare * level.prefillMilliseconds + longest,
             name + ": overdue long prompts led " + std::to_string(longPrompts(level)) + " ms of " +
                 std::to_string(level.prefillMilliseconds) + " ms of prefill");
     const std::vector<double> &shorts = level.firstTokens[static_cast<size_t>(LoadRole::Short)];

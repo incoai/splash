@@ -147,14 +147,6 @@ struct ServeSettingsTests {
         #expect(ane.serveArguments(model: "a/b").last == "--recalibrate-ane")
         ane["--disable-ane"] = "true"
         #expect(ane.serveArguments(model: "a/b") == ServeSettings(values: ["--disable-ane": "true"]).serveArguments(model: "a/b"))
-        // A total below the requests run at once, which `splash serve` refuses, as 1.8.2 kept at
-        // four lanes, leaves Auto: at least as many as the default's four or those set.
-        let queue = LaunchOption.all.first { $0.flag == "--queue-size" }
-        #expect(queue?.applies(ServeSettings(values: ["--queue-size": "4"])) == true)
-        #expect(queue?.applies(ServeSettings(values: ["--queue-size": "3"])) == false)
-        #expect(queue?.applies(ServeSettings(values: ["--queue-size": "4", "--max-concurrent-requests": "8"])) == false)
-        #expect(ServeSettings(values: ["--queue-size": "4", "--max-concurrent-requests": "8"]).serveArguments(model: "a/b")
-            == ServeSettings(values: ["--max-concurrent-requests": "8"]).serveArguments(model: "a/b"))
     }
 
     /// An option the others leave no effect says what it lacks.
@@ -318,18 +310,20 @@ struct ServeSettingsTests {
     }
 
     /// The app takes the decode gaps `splash serve` takes: whole milliseconds up to the server's
-    /// SUPERVISION.loop_stall_ms, and for the decode cycle's bound off too.
+    /// SUPERVISION.loop_stall_ms, starting at its DEFAULT_DECODE_GAP_MS.
     @Test func theAppTakesTheDecodeGapsSplashServeTakes() throws {
         let protocolSource = URL(filePath: #filePath).deletingLastPathComponent().appending(path: "../../../server/protocol.py")
         let source = try String(contentsOf: protocolSource, encoding: .utf8)
         let most = try #require(source.firstMatch(of: /(?m)^    loop_stall_ms=([\d_]+),$/))
         #expect(Int(most.1.replacing("_", with: "")) == DecodeGap.most)
+        let options = URL(filePath: #filePath).deletingLastPathComponent().appending(path: "../../../server/serve_options.py")
+        let defaults = try String(contentsOf: options, encoding: .utf8)
+        let standard = try #require(defaults.firstMatch(of: /(?m)^DEFAULT_DECODE_GAP_MS = (\d+)$/))
+        #expect(Int(standard.1) == DecodeGap.standard)
         let option = try #require(LaunchOption.all.first { $0.flag == "--decode-gap" })
+        #expect(option.standard(for: .unknown) == "\(DecodeGap.standard) ms")
         #expect(["1", "250", "30000"].allSatisfy(option.accepts))
         #expect(["0", "-250", "30001", "37.5", "1e300", "1e-300", "5e-324", "250ms", ""].allSatisfy { !option.accepts($0) })
-        let bound = try #require(LaunchOption.all.first { $0.flag == "--decode-cycle-bound" })
-        #expect(["1", "300", "30000", "off"].allSatisfy(bound.accepts))
-        #expect(["0", "-300", "30001", "37.5", "1e300", "300ms", "none", ""].allSatisfy { !bound.accepts($0) })
     }
 
     @Test func energyModeUsesTheSameSharesAndLoopIsAdvanced() throws {
@@ -517,7 +511,7 @@ struct ServeSettingsTests {
         #expect(ServeSettings.concurrencyLimits(memory: 24) == [1, 2, 8, 16])
         #expect(ServeSettings.concurrencyLimits(memory: 36) == [1, 2, 8, 16])
         #expect(ServeSettings.concurrencyLimits(memory: 48) == [1, 2, 8, 16, 32, 64])
-        // Any count up to the engine's 64 may be typed, as counts the menu offered before were.
+        // Any count up to the engine's 64 may be typed, the menu's or another.
         let option = try #require(LaunchOption.all.first { $0.flag == "--max-concurrent-requests" })
         #expect(["3", "7", "12", "64"].allSatisfy(option.accepts))
         #expect(!["0", "65", "many"].contains(where: option.accepts))

@@ -99,9 +99,7 @@ void testRecoveryCostUsesOnlyUncoveredPages() {
 }
 
 // A 15,975-token prompt beside eight idle 513-token conversations, one lane
-// and room for its KV but not its checkpoints too. Each conversation asks its
-// turn twice: the second resumes at the first's replay point, so it keeps the
-// point ordinary (Engine::Request::keepsReplayPoint).
+// and room for its KV but not its checkpoints too.
 struct PromptGrowth final {
   PromptGrowth()
       : h({.pages = 2048, .pageBytes = 1, .extentPages = 64, .memory = test::FakeMemory::Config{},
@@ -109,11 +107,10 @@ struct PromptGrowth final {
     h.model.laneFootprintBytes = 256;
     h.model.decodeFinishes = false;
     h.model.firstTokens = true;
-    for (uint32_t id = 1; id <= 8; ++id)
-      for (const uint64_t ask : {id, id + 100}) {
-        submit(ask, std::vector<uint32_t>(513, id), 1);
-        h.runUntilIdle();
-      }
+    for (uint32_t id = 1; id <= 8; ++id) {
+      submit(id, std::vector<uint32_t>(513, id), 1);
+      h.runUntilIdle();
+    }
   }
   void submit(uint64_t id, std::vector<uint32_t> text, uint32_t output) {
     auto turn = h.request(id, std::move(text));
@@ -1003,9 +1000,8 @@ void testRefusedStateTakesTheCheckpointAfterItsCommand() {
         return !memoryFull;
       };
       // States a reclaim could take: another conversation's checkpoint, the
-      // state the prompt resumes from at 64, asked twice so that its point is
-      // kept (Engine::Request::keepsReplayPoint), and, for the junction, the
-      // state of the conversation that leaves the prompt at 6016.
+      // state the prompt resumes from at 64 and, for the junction, the state
+      // of the conversation that leaves the prompt at 6016.
       const std::vector<uint32_t> other(25001, 41);
       engine.submit(request(1, other));
       runUntilCheckpoint(h, 1);
@@ -1022,10 +1018,8 @@ void testRefusedStateTakesTheCheckpointAfterItsCommand() {
       std::vector<uint32_t> prompt(length);
       std::iota(prompt.begin(), prompt.end(), 1);
       const std::vector<uint32_t> resumed(prompt.begin(), prompt.begin() + 65);
-      for (const uint64_t ask : {2, 4}) {
-        engine.submit(request(ask, resumed));
-        h.runUntilIdle();
-      }
+      engine.submit(request(2, resumed));
+      h.runUntilIdle();
       std::vector<uint32_t> branch(prompt.begin(), prompt.begin() + 6016);
       branch.resize(6016 + KvCache::pageTokens, 0);
       if (kind == Kind::Junction) {
@@ -1095,8 +1089,8 @@ void testRefusedStateTakesTheCheckpointAfterItsCommand() {
               "the state was not published");
       memoryFull = false;
       tickUntil(h, now, [&] { return idle(engine); }, "the request did not finish");
-      // Reported complete: the cancelled conversation and the prompts, the shorter asked twice.
-      require(events.completedCount == 4 && events.failedCount == 0, "a request failed");
+      // Reported complete: the cancelled conversation and both prompts.
+      require(events.completedCount == 3 && events.failedCount == 0, "a request failed");
     }
   }
 }
@@ -1216,11 +1210,8 @@ void testShortSharedPrefixFindsAndKeepsNoCheckpoint() {
 }
 
 // The checkpoint a prompt keeps is as disposable as any: reclaim takes it
-// before an older ordinary state, a short prompt asked twice, whose second ask
-// keeps its replay point (Engine::Request::keepsReplayPoint), and a later
-// publication that finds no room recycles it rather than an ordinary state,
-// and is published; that one, of a prompt that went on from no state, rests a
-// checkpoint once its request ends.
+// before an older ordinary state, and a later publication that finds no room
+// recycles it rather than an ordinary state, and is published.
 void testKeptCheckpointGoesFirstUnderPressure() {
   GovernedHost host;
   test::EngineHarness h({.pages = 1024,
@@ -1230,10 +1221,8 @@ void testKeptCheckpointGoesFirstUnderPressure() {
   Executor &executor = h.model;
   engine::Engine &engine = h.engine;
   const std::vector<uint32_t> hot(65, 27);
-  for (const uint64_t ask : {1, 5}) {
-    engine.submit(request(ask, hot));
-    h.runUntilIdle();
-  }
+  engine.submit(request(1, hot));
+  h.runUntilIdle();
   // Each keeps its checkpoint at 8192 beside its replay state at 12192.
   const auto keep = [&](uint64_t id, uint32_t token) {
     const std::vector<uint32_t> prompt(12201, token);
@@ -1263,7 +1252,7 @@ void testKeptCheckpointGoesFirstUnderPressure() {
   require(counters.recycledStatePublications == 1 &&
               counters.replayStatePublicationFailures == 0 &&
               counters.resources.stateCache.checkpointEvictions == 2 &&
-              counters.resources.stateCache.checkpointEntries == 1 &&
+              counters.resources.stateCache.checkpointEntries == 0 &&
               counters.resources.stateCache.entries == 4 &&
               resources.lookup(hot, {}).resumeBoundary() == 64 &&
               resources.lookup(first, {}).resumeBoundary() == 12192 &&
@@ -1452,8 +1441,7 @@ void testStatePastTheReplayPointKeepsTheCheckpoint() {
   executor.decodeFinishes = false;
   // Checkpoints at 4096 and 8192, the replay point at 12192. A history of 64
   // tokens ends at 12256: the lane resumes from 8192, and its command
-  // [10240, 12265) captures both. The Normal request's replay point, of a
-  // prompt that went on from no state, is a third checkpoint.
+  // [10240, 12265) captures both.
   std::vector<uint32_t> prompt(12201);
   std::iota(prompt.begin(), prompt.end(), 1);
   double now = 1;
@@ -1473,7 +1461,7 @@ void testStatePastTheReplayPointKeepsTheCheckpoint() {
               engine.snapshot().checkpointPublications == 3,
           "the resumed lane did not capture its replay point and its history's end");
   require(resources.probe(branch, {}).cachedTokens() == 8192 &&
-              resources.snapshot().stateCache.checkpointEntries == 3,
+              resources.snapshot().stateCache.checkpointEntries == 2,
           "a state past the replay point retired the checkpoint the replay point keeps");
   executor.decodeFinishes = true;
   tickUntil(h, now, [&] { return idle(engine); }, "the lane did not finish");

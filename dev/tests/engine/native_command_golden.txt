@@ -28,14 +28,6 @@ decode_share | --max-cache-disk 5G --decode-share 0 | auto auto 5368709120 --dec
 decode_gap | --decode-gap 250 | auto auto --decode-gap 250
 decode_gap_most | --decode-gap 30000 | auto auto --decode-gap 30000
 decode_gap_default | --decode-gap 500 | auto auto
-decode_cycle_bound | --decode-cycle-bound 300 | auto auto --decode-cycle-bound 300
-decode_cycle_bound_most | --decode-cycle-bound 30000 | auto auto --decode-cycle-bound 30000
-decode_cycle_bound_off | --decode-cycle-bound off | auto auto --decode-cycle-bound off
-decode_cycle_bound_gap | --decode-gap 250 --decode-cycle-bound 500 | auto auto --decode-gap 250 --decode-cycle-bound 500
-prefill_fixed_share | --prefill-fixed-share 0.25 | auto auto --prefill-fixed-share 0.25
-prefill_fixed_share_default | --prefill-fixed-share 0.125 | auto auto
-long_prompt_share | --long-prompt-share 0.5 | auto auto --long-prompt-share 0.5
-long_prompt_share_default | --long-prompt-share 0.35 | auto auto
 gpu_share | --gpu-share 60 | auto auto --gpu-share 60
 gpu_share_default | --gpu-share 100 | auto auto
 image_patches | --max-image-pixels 1048576 | auto auto --max-image-patches 4096

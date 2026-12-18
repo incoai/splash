@@ -8,6 +8,7 @@
 #include <limits>
 #include <sstream>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
 
 namespace splash::engine {
@@ -15,6 +16,14 @@ namespace splash::engine {
 namespace {
 
 constexpr double kMiB = double(1ULL << 20);
+
+// The order waiting claims hold room in, the larger first: the priority,
+// then, within one priority, a decoding lane's KV growth ahead of prefill
+// and starts, whatever arrived first, since its stream stalls while it waits
+// and a prompt or a start only waits a little longer; then the rank.
+auto holdOrder(const ClaimSpec &spec) noexcept {
+  return std::tuple(spec.rank.priority, spec.kvGrowth && spec.rank.decoding, spec.rank);
+}
 
 const char *className(ClaimClass cls) noexcept {
   switch (cls) {
@@ -100,8 +109,9 @@ TakeRights takeRights(const ClaimSpec &spec, const Need &need, MemoryPressure pr
   const bool host = spec.cls == ClaimClass::Host;
   const bool inService = spec.cls == ClaimClass::InService;
   const bool hostCritical = host && critical;
-  // A start seeking an immediate exchange spends cold cache. The usual
-  // waiting start and a host pass on its behalf can take a queued chain.
+  // A start seeking an immediate exchange takes cache that frees at once
+  // with no loss. The usual waiting start and a host pass on its behalf can
+  // take a queued chain.
   const bool exchange = spec.cls == ClaimClass::Start && spec.timing == NeedTiming::Immediate;
   const bool waits = (host ? !critical : spec.timing == NeedTiming::CanWait) && !need.hostRefused;
   const bool belowALane = highestLane && *highestLane < spec.priority;
@@ -113,7 +123,6 @@ TakeRights takeRights(const ClaimSpec &spec, const Need &need, MemoryPressure pr
                           : spec.cls == ClaimClass::Optional || exchange ? Reuse::ResumePoint
                                                                          : Reuse::All,
           .reserves = critical || inService || spec.cls == ClaimClass::Start ? Reserves::NextExtent : Reserves::None,
-          .dropCold = exchange && !critical && !belowALane && need.afterStart && !need.hostRefused,
           .rebuiltPools = !belowALane && spec.cls != ClaimClass::Growth,
           .storeAboveFloor = !belowALane && ((inService && waits) || hostCritical),
           .passCommand = inService && waits && spec.supersedes,
@@ -268,10 +277,10 @@ void MemoryLedger::close(ClaimId claim) noexcept { claims_.erase(claim.value); }
 
 const ClaimState &MemoryLedger::claim(ClaimId claim) const { return claims_.at(claim.value); }
 
-uint64_t MemoryLedger::heldByClaims(const ClaimRank &rank, std::optional<uint64_t> self) const noexcept {
+uint64_t MemoryLedger::heldByClaims(const ClaimSpec &spec, std::optional<uint64_t> self) const noexcept {
   uint64_t held = 0;
   for (const auto &[id, state] : claims_)
-    if (state.waiting && (!self || id != *self) && state.spec.rank > rank)
+    if (state.waiting && (!self || id != *self) && holdOrder(state.spec) > holdOrder(spec))
       held = saturatingAdd(held, state.need.bytes);
   return held;
 }
@@ -282,7 +291,7 @@ uint64_t MemoryLedger::heldFor(const ClaimSpec &spec, std::optional<uint64_t> se
   if (spec.cls == ClaimClass::Host)
     return 0;
   const uint64_t lanes = spec.cls == ClaimClass::Growth ? laneDemandBytes_ : 0;
-  return saturatingAdd(lanes, heldByClaims(spec.rank, self));
+  return saturatingAdd(lanes, heldByClaims(spec, self));
 }
 
 uint64_t MemoryLedger::heldBytes(ClaimId claim) const { return heldFor(claims_.at(claim.value).spec, claim.value); }
@@ -291,14 +300,14 @@ std::array<uint32_t, kv::kPageForms> MemoryLedger::heldPages(ClaimId claim, uint
   const ClaimState &self = claims_.at(claim.value);
   std::array<uint32_t, kv::kPageForms> held{};
   for (const auto &[id, state] : claims_)
-    if (state.waiting && id != claim.value && state.spec.rank > self.spec.rank)
+    if (state.waiting && id != claim.value && holdOrder(state.spec) > holdOrder(self.spec))
       held[static_cast<size_t>(state.need.form)] += state.need.pages;
   // The bytes they lack beyond the room admission would grant them, which
   // it holds for them already, in each form's pages: a page handed out of a
   // kept extent's free pages takes room they wait for as an extent would
   // (the extents their landings complete hold free pages too). A form
   // without pages has none to hold.
-  const uint64_t bytes = saturatingSubtract(heldByClaims(self.spec.rank, claim.value), roomBytes);
+  const uint64_t bytes = saturatingSubtract(heldByClaims(self.spec, claim.value), roomBytes);
   for (size_t form = 0; form < held.size(); ++form)
     if (pageBytes_[form]) {
       const uint64_t pages = bytes / pageBytes_[form] + (bytes % pageBytes_[form] != 0);
@@ -691,7 +700,7 @@ uint64_t MemoryLedger::takeUnsized(const VictimQuery &query) {
 // The one rule. The units that cost nothing and cannot be sized go first. Then
 // a claim that can wait (never the host's, whose pass's target is net of what
 // lands) waits when what is landing, with its own lanes' owed copies, meets its
-// need (or would, but for claims ranked above it). Else, when the most the
+// need (or would, but for claims ahead of it). Else, when the most the
 // order gives (bound) meets the rest, or the claim is lone and lacks bytes, its
 // units are taken one at a time until what they freed now and later meets it
 // (take), and the claim waits for what lands unless they meet it alone; one
@@ -705,7 +714,7 @@ uint64_t MemoryLedger::takeUnsized(const VictimQuery &query) {
 // nothing to the host. State buffers the units free meet a need of bytes once they
 // leave the model's pool, so the units that cost nothing go again (a need in
 // place keeps them). A claim that can wait, short only by the room waiting
-// claims ranked above it hold, waits as their holds end.
+// claims ahead of it hold (heldBytes), waits as their holds end.
 FreeResult MemoryLedger::free(ClaimId claimId, const Need &need, uint64_t freeBytes, MemoryPressure pressure,
                               FreeMode mode) {
   const uint64_t id = claimId.value;
@@ -721,7 +730,7 @@ FreeResult MemoryLedger::free(ClaimId claimId, const Need &need, uint64_t freeBy
                        freeBytes >= saturatingAdd(need.bytes, held);
   FreeResult result{.nowBytes = inPlace ? 0 : takeUnsized(query)};
   const uint64_t room = saturatingAdd(freeBytes, result.nowBytes);
-  // Waiting claims ranked above it hold room it waits for, and the lanes'
+  // Waiting claims ahead of it hold room it waits for, and the lanes'
   // projected growth room a pool's growth leaves them.
   const uint64_t forClaim = saturatingSubtract(room, held);
   const uint64_t lackingBytes =
@@ -731,7 +740,7 @@ FreeResult MemoryLedger::free(ClaimId claimId, const Need &need, uint64_t freeBy
 
   // What a claim that can wait may wait for: what lands of every transfer
   // in flight and every owed copy, and the copies its own lane owes; the
-  // pages of its form waiting claims ranked above it take first.
+  // pages of its form waiting claims ahead of it take first.
   Returning all, own;
   const size_t form = static_cast<size_t>(need.form);
   uint64_t heldPagesAbove = 0;
@@ -754,8 +763,8 @@ FreeResult MemoryLedger::free(ClaimId claimId, const Need &need, uint64_t freeBy
                             (!owedToo && all.landingPages[form] >= lackingPages));
   };
   // What lands and its own lanes' owed copies count before victims also in
-  // part: the units cover only what they do not. The room held above the
-  // claim is in what it lacks already.
+  // part: the units cover only what they do not. The room held ahead of
+  // the claim is in what it lacks already.
   const uint64_t creditBytes = saturatingAdd(all.landingBytes, own.owedBytes);
   const uint64_t creditPages =
       saturatingSubtract(uint64_t{all.landingPages[form]} + own.owedPages[form], heldPagesAbove);
@@ -776,7 +785,7 @@ FreeResult MemoryLedger::free(ClaimId claimId, const Need &need, uint64_t freeBy
     const Run most = bound(query, lack);
     if (most.uncopied)
       uncopiedReachedSeconds_ = nowSeconds_;
-    // Short only by the room waiting claims ranked above it hold, it waits
+    // Short only by the room waiting claims ahead of it hold, it waits
     // for them: Short would end a lone lane as if at its capacity
     // (Engine::judge).
     const bool heldAbove = canWait && lackingBytes && held &&
@@ -805,7 +814,7 @@ FreeResult MemoryLedger::free(ClaimId claimId, const Need &need, uint64_t freeBy
                          (need.stateBuffers && run->buffers >= need.stateBuffers);
       // Not met, it waits while what it reached or started lands, or as
       // every copy in flight or owed would meet it, or, lone, while it took
-      // something or what is held above it would.
+      // something or what is held ahead of it would.
       const bool landing = run->pending || taken.laterBytes || waits(true) ||
                            (lone && (!run->took.empty() || heldAbove));
       const FreeOutcome outcome = !run->covered ? (landing ? FreeOutcome::Pending : FreeOutcome::Short)
@@ -892,6 +901,14 @@ uint64_t MemoryLedger::available(const ClaimSpec &spec, const Need &need, uint64
   const Lacking lack{.bytes = saturatingSubtract(saturatingAdd(enough, held), room)};
   const uint64_t taken = bound(query, lack).bytes;
   return std::min(enough, saturatingSubtract(saturatingAdd(room, taken), held));
+}
+
+void MemoryLedger::writeAhead(const ClaimSpec &spec, const Need &need, uint64_t lackingBytes,
+                              MemoryPressure pressure) {
+  VictimQuery query = claimQuery(spec, need, pressure, nullptr);
+  query.lackingBytes = lackingBytes;
+  for (VictimSource *source : sources_)
+    source->writeAhead(query);
 }
 
 // Each pass first takes from every pool what it holds above its cap. Then

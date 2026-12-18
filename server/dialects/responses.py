@@ -14,7 +14,7 @@ from ..errors import APIError, oldest_image_named
 from ..lru import LRUCache
 from ..metrics import timings_dict
 from ..output import BlockSequencer
-from ..tool_schema import TAG_NAME_RULE, is_tag_name
+from ..tool_schema import TAG_NAME_RULE, ResponsesTool, is_tag_name, redeclared
 
 RESPONSE_PATH = re.compile(r"/v1/responses/(resp_[A-Za-z0-9_]+)")
 
@@ -92,7 +92,7 @@ def prepare(app, body, *, deadline, reserve_input, flags=wire.RequestFlag(0)):
             reserve_input(len(previous.history_json))
             previous_items = json_codec.loads(previous.history_json)
         items = [*previous_items, *canonical_input(body.get("input"))]
-        chat, namespaces = to_chat_body(body, items)
+        chat, named = to_chat_body(body, items)
         with oldest_image_named(_image_paths(body.get("input"))):
             job = app.chat_job(
                 chat,
@@ -100,7 +100,7 @@ def prepare(app, body, *, deadline, reserve_input, flags=wire.RequestFlag(0)):
                 without_slot=without_slot,
                 flags=flags,
                 output_field="max_output_tokens",
-                tool_namespaces=namespaces,
+                responses_tools=named,
             )
         conversation = Conversation(previous_id, store, items if store else None)
         # The items stay charged to the request body budget until the job is
@@ -235,7 +235,7 @@ def normalize_input(instructions, items):
     """The Chat messages of a Responses input, and how its additional_tools
     items name their tools (to_chat_tools). Such an item declares its tools
     where it occurs, as a system message's tools do in Chat."""
-    namespaces = {}
+    named = {}
     instructions = "" if instructions is None else instructions
     if not isinstance(instructions, str):
         raise APIError(400, "instructions must be a string")
@@ -350,9 +350,9 @@ def normalize_input(instructions, items):
                 }
             )
         elif kind == "additional_tools":
-            tools, named = to_chat_tools(item.get("tools"))
+            tools, listed = to_chat_tools(item.get("tools"))
             if tools:
-                namespaces = _merged_names(namespaces, named)
+                named = _merged_names(named, listed)
                 flush()
                 messages.append({"role": "system", "tools": tools})
         else:
@@ -363,7 +363,7 @@ def normalize_input(instructions, items):
                 "input items are supported",
             )
     flush()
-    return messages, namespaces
+    return messages, named
 
 
 def _image_paths(items):
@@ -474,11 +474,11 @@ def _custom_function(tool):
 def to_chat_tools(tools):
     """The Chat function tools of a Responses request's tools, and how the
     request names each one: the name the model sees, a namespaced tool's
-    alias, maps to its namespace, its name and whether it is custom. A
-    namespace holds the function and custom tools the top level takes."""
+    alias, maps to its ResponsesTool. A namespace holds the function and
+    custom tools the top level takes."""
     if not isinstance(tools, list):
         raise APIError(400, "tools must be an array")
-    output, namespaces = [], {}
+    output, named = [], {}
 
     def offer(tool, namespace=None):
         kind = tool.get("type") if isinstance(tool, dict) else type(tool).__name__
@@ -501,7 +501,7 @@ def to_chat_tools(tools):
             raise APIError(400, f"tool name must be {TAG_NAME_RULE}")
         if namespace is not None:
             function["function"]["name"] = alias
-        namespaces[alias] = (namespace, name, custom)
+        named[alias] = ResponsesTool(namespace, name, custom)
         output.append(function)
 
     for tool in tools:
@@ -513,19 +513,20 @@ def to_chat_tools(tools):
                 offer(child, namespace)
         else:
             offer(tool)
-    return output or None, namespaces
+    return output or None, named
 
 
 def _merged_names(names, later):
-    """`names` and the tool names declared after them, `later`. A tool
-    declared again, of the same namespace and name, goes as declared later,
-    another kind too. Another tool that goes by a name already taken, as
-    namespace `a`'s `b__c` after namespace `a__b`'s `c` (both `a__b__c`),
-    returns 400."""
-    for alias, named in later.items():
-        if alias in names and names[alias][:2] != named[:2]:
+    """`names` and the tool names declared after them, `later`, as the lists
+    declare their tools together (redeclared): a tool declared again, of the
+    same namespace and name, goes as declared later, another kind too.
+    Another tool that goes by a name already taken, as namespace `a`'s
+    `b__c` after namespace `a__b`'s `c` (both `a__b__c`), returns 400."""
+    for alias, tool in later.items():
+        known = names.get(alias, tool)
+        if (known.namespace, known.name) != (tool.namespace, tool.name):
             raise APIError(400, f"duplicate tool name: {alias}")
-    return names | later
+    return redeclared((names, later))
 
 
 def _response_format(text):
@@ -562,15 +563,15 @@ def to_chat_body(body, items):
         raise APIError(400, "background responses are not supported")
     if body.get("truncation") not in (None, "disabled"):
         raise APIError(400, "only disabled truncation is supported")
-    messages, namespaces = normalize_input(body.get("instructions"), items)
+    messages, named = normalize_input(body.get("instructions"), items)
     chat = {
         "messages": messages,
         "parallel_tool_calls": body.get("parallel_tool_calls"),
     }
     if body.get("tools") is not None:
-        chat["tools"], named = to_chat_tools(body["tools"])
+        chat["tools"], top = to_chat_tools(body["tools"])
         # The input declares its tools after these.
-        namespaces = _merged_names(named, namespaces)
+        named = _merged_names(top, named)
     choice = body.get("tool_choice")
     if isinstance(choice, dict):
         if choice.get("type") not in ("function", "custom") or not isinstance(
@@ -582,7 +583,7 @@ def to_chat_body(body, items):
         custom = choice["type"] == "custom"
         if namespace is not None:
             name = _namespace_alias(namespace, name)
-        if namespaces.get(name) != (namespace, choice["name"], custom):
+        if named.get(name) != ResponsesTool(namespace, choice["name"], custom):
             raise APIError(400, "invalid named tool_choice")
         choice = {"type": "function", "function": {"name": name}}
     if choice is not None:
@@ -609,7 +610,7 @@ def to_chat_body(body, items):
     ):
         if field_name in body and body[field_name] is not None:
             chat[aliases.get(field_name, field_name)] = body[field_name]
-    return chat, namespaces
+    return chat, named
 
 
 def complete(exchange, job, *, conversation):
@@ -878,11 +879,10 @@ def output_item_id(job, kind, index):
 def is_custom_call(job, block):
     """Whether `block` calls one of the request's custom tools."""
     policy = job.tool_policy
-    return (
-        block.kind == "tool"
-        and policy is not None
-        and policy.namespaces.get(block.name, (None, None, False))[2]
-    )
+    if block.kind != "tool" or policy is None:
+        return False
+    tool = policy.responses_tools.get(block.name)
+    return tool is not None and tool.custom
 
 
 def custom_input(arguments):
@@ -903,19 +903,19 @@ def output_item(job, block, index):
     carries no text or arguments yet."""
     status = block.status
     text = "" if status == "in_progress" else block.text
-    names = job.tool_policy.namespaces if job.tool_policy else {}
-    namespace, name, _ = names.get(block.name, (None, block.name, False))
+    tools = job.tool_policy.responses_tools if job.tool_policy else {}
+    tool = tools.get(block.name, ResponsesTool(None, block.name, False))
     if is_custom_call(job, block):
         item = {
             "id": output_item_id(job, "custom", index),
             "type": "custom_tool_call",
             "status": status,
             "call_id": block.call_id,
-            "name": name,
+            "name": tool.name,
             "input": custom_input(text),
         }
-        if namespace is not None:
-            item["namespace"] = namespace
+        if tool.namespace is not None:
+            item["namespace"] = tool.namespace
         return item
     item_id = output_item_id(job, block.kind, index)
     if block.kind == "reasoning":
@@ -944,11 +944,11 @@ def output_item(job, block, index):
         "type": "function_call",
         "status": status,
         "call_id": block.call_id,
-        "name": name,
+        "name": tool.name,
         "arguments": text,
     }
-    if namespace is not None:
-        item["namespace"] = namespace
+    if tool.namespace is not None:
+        item["namespace"] = tool.namespace
     return item
 
 

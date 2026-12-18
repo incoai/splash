@@ -220,12 +220,11 @@ class ChatFormat:
     # (Flint's). Whether the effort turns the reasoning on and off is
     # prompt_switches_reasoning.
     reasoning_switch: bool
-    # Whether the model may open a call in its reasoning, without closing it,
-    # where a call may follow: the call interrupts the reasoning, which goes
-    # on after it up to the close (output.StreamingToolCallProjector). A Qwen
-    # model may call a tool in the think block its generation prompt opened; a
-    # model that opens its reasoning itself closes it before it calls one, so
-    # there a call's opening is reasoning, as Flint's own parser reads it.
+    # Whether a call may open inside the reasoning block, where a call may
+    # follow: a call there interrupts the reasoning, which goes on after it,
+    # and the block's own close ends it, not the call
+    # (output.StreamingToolCallProjector). Otherwise a call's opening inside
+    # the block is reasoning text, and the block closes before any call.
     calls_in_reasoning: bool
     # Whether the model opens its own message: its template appends no
     # generation prompt, and a prompt ends with the last message's close.

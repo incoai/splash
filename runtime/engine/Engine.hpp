@@ -87,7 +87,7 @@ struct EngineConfig final {
   // The most a decode cycle may take by its step's predicted cost while a
   // prefill of its priority or a higher one waits (StepCosts::choose), its
   // anchors whatever they cost; infinity bounds none. serve-native takes G
-  // for it where --decode-cycle-bound is not given (NativeArguments).
+  // for it.
   double decodeCycleBoundMilliseconds = 500.0;
   // The prefill checkpoint interval and the resource wait limit.
   uint32_t prefillCheckpointTokens = kPrefillCheckpointTokens;
@@ -608,12 +608,6 @@ private:
     // Its prompt rendered an earlier reply back (CacheLookup::rendersReply):
     // its end keeps its own reply's last state ordinary (Engine::finish).
     bool rendersReplies = false;
-    // Its use keeps its prompt's replay point ordinary once it ends
-    // (StateCache::useState): its start resumed from a state past its head,
-    // as a later turn does, the point is the head's state, or it lies
-    // WriteBehind::kMinimumTokens or more past the head, where recomputing
-    // it costs more than writing it.
-    bool keepsReplayPoint = false;
     // The block of the prompt's replay boundary, where the conversation's
     // next turn resumes: its state is in use from the moment the request
     // reaches, reuses or restores it until the request ends, suspended or not.
@@ -1081,7 +1075,7 @@ private:
   // The governor whose ledger holds the requests' claims.
   [[nodiscard]] MemoryGovernor &governor() const;
   // The pages a request's KV admission leaves free for the waiting claims
-  // ranked above its claim (MemoryLedger::heldPages); none before its claim
+  // ahead of its claim (MemoryLedger::heldPages); none before its claim
   // opens.
   [[nodiscard]] std::array<uint32_t, kv::kPageForms> heldPages(const Request &request) const;
   // Settles every lane that ended (Request::pendingEnd) that no command in

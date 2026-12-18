@@ -919,11 +919,11 @@ struct ModelMemoryPlan final {
   // without a context that needs it, nor a context that needs it without
   // the scratch.
   bool holdShardedSelection(uint32_t askedTokens, uint32_t heldTokens);
-  // Whether the arenas of a start that may serve `requestedTokens`
-  // (--max-context, else the model's window) are planned with that scratch
-  // from the first: where that context reaches it, as the streamed stores
-  // are sized beside the arenas, and the context served beside them would
-  // lack the scratch were it taken in later.
+  // Whether the arenas of a start asked for `requestedTokens` (--max-context,
+  // zero: the automatic context) are planned with that scratch from the
+  // first: where that context reaches it, as the streamed stores are sized
+  // beside the arenas and the KV of that context alone, which the scratch
+  // would come out of were it taken in later.
   [[nodiscard]] static bool plannedWithShardedSelection(uint32_t requestedTokens);
 };
 

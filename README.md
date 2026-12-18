@@ -86,7 +86,7 @@ Use `--model OWNER/REPO:VARIANT` to select a GGUF variant.
   or DFlash2 draft from disk or Hugging Face.
 
 [All supported formats](docs/models.md#upstream-model-loading) ·
-[Models tested on 24 GB Macs](docs/performance.md#smaller-ggufs-on-24-gb-macs)
+[Models tested on 16 and 24 GB Macs](docs/performance.md#smaller-ggufs-on-24-gb-macs)
 
 To serve local files offline, point Splash at a GGUF file or model directory:
 

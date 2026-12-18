@@ -22,7 +22,7 @@ from .diagnostics import print_status
 from .errors import APIError, CapacityError, ConstraintError, ContextLengthError
 from .latency import RequestLatency
 from .metrics import metrics_dict
-from .output import SPELLED_TAG_MARK, StopSearch, mark_spelled_tags, read_call
+from .output import StopSearch, TagMarker, read_call
 from .tool_schema import MAX_NAME_LENGTH, ToolPolicy, offers_calls
 
 # Engine outcomes whose message the engine words from its own limits and
@@ -286,12 +286,10 @@ class CallbackStreamer:
             if (token_id := self.backend.token_to_id(tag)) is not None:
                 self.visible[token_id] = tag
         # The tags a run's text may spell, which the callback receives
-        # marked (mark_spelled_tags) so that the output's readers take them
-        # as text, with the end of the text sent that may begin one: the
-        # model wrote a tag where it wrote the tag's token, as quoting keeps
-        # a request's spelled tags text (tokenization.added_tokens).
-        self.spelled = tuple(tag for tag in tags if tag in self.visible.values())
-        self.unmarked = ""
+        # marked so that the output's readers take them as text: the model
+        # wrote a tag where it wrote the tag's token, as quoting keeps a
+        # request's spelled tags text (tokenization.added_tokens).
+        self.marker = TagMarker(tag for tag in tags if tag in self.visible.values())
         # The tokens of the run since the last tag, and the pieces of text
         # the stream decoded of them, joined at the run's end so that a token
         # costs the same however long the run is: += on a string an
@@ -301,6 +299,11 @@ class CallbackStreamer:
         self.run_text = []
         self.decode_stream = DecodeStream(skip_special_tokens=True)
         self.token_ids = []
+        # Where the text of each of them starts in the output's text, as they
+        # decode, and its length so far: the reasoning's count reads the
+        # text sent by token (_text).
+        self.text_starts = array("I")
+        self.text_length = 0
         # The text sent, as the tokens decode, and the text a stop sequence
         # may yet begin in, each piece whether it is a tag's.
         self.emitted = []
@@ -312,28 +315,24 @@ class CallbackStreamer:
     def pending_text(self):
         return "".join(text for text, _ in self.pending)
 
+    @property
+    def text(self):
+        """The text sent, unmarked: the pieces emitted, joined where they are
+        kept, so that reading it again costs nothing."""
+        if len(self.emitted) > 1:
+            self.emitted[:] = ["".join(self.emitted)]
+        return "".join(self.emitted)
+
     def _send(self, text, tag=False):
         if not text:
             return
         self.emitted.append(text)
-        if tag or not self.spelled:
-            # A tag's token ends any spelling of one before it. The end held
-            # for a tag it might have begun is sent marked: text after the
-            # tag, which a reader may join to it where it drops the tag (a
-            # frame of the answer's text), cannot complete it.
-            held, self.unmarked = self.unmarked, ""
-            if held:
-                held = held[0] + SPELLED_TAG_MARK + held[1:]
-            text = held + text
-        else:
-            text, self.unmarked = mark_spelled_tags(self.unmarked + text, self.spelled)
-        if text:
+        if text := self.marker.put(text, tag):
             self.callback(text)
 
     def _flush(self):
         """Send the end of the output held for a tag it might have begun."""
-        text, self.unmarked = self.unmarked, ""
-        if text:
+        if text := self.marker.flush():
             self.callback(text)
 
     def _send_pending(self, length, stop=False):
@@ -375,6 +374,7 @@ class CallbackStreamer:
     def _emit(self, text, tag=False):
         if not text or self.stop_sequence is not None:
             return
+        self.text_length += len(text)
         if self.stops is None:
             self._send(text, tag)
             return
@@ -402,10 +402,15 @@ class CallbackStreamer:
             return
         for token_id in token_ids:
             token_id = int(token_id)
-            self.token_ids.append(token_id)
-            if token_id in self.visible:
+            tag_text = self.visible.get(token_id)
+            if tag_text is not None:
+                # What the run before the tag still holds is its own tokens'
+                # text, before the tag's.
                 self._end_run()
-                self._emit(self.visible[token_id], tag=True)
+            self.token_ids.append(token_id)
+            self.text_starts.append(self.text_length)
+            if tag_text is not None:
+                self._emit(tag_text, tag=True)
                 if self.stop_sequence is not None:
                     break
                 continue
@@ -445,7 +450,7 @@ class CallbackStreamer:
         if self.stop_sequence is not None:
             return
         decoded = self._decode(self.token_ids)
-        handled = "".join(self.emitted) + self.pending_text
+        handled = self.text + self.pending_text
         if not decoded.startswith(handled):
             raise RuntimeError("incremental tokenizer output diverged")
         # Bytes of a multi-byte character the output ends inside decode to
@@ -528,9 +533,8 @@ class CallbackStreamer:
         def run():
             """The tokens since `start`, after a call none where they hold no
             visible text."""
-            tokens = self.token_ids[start:index]
-            blank = interrupted and not (tokens and self._decode(tokens).strip())
-            return 0 if blank else len(tokens)
+            blank = interrupted and not self._text(start, index).strip()
+            return 0 if blank else index - start
 
         while index < len(self.token_ids):
             token = self.token_ids[index]
@@ -543,8 +547,7 @@ class CallbackStreamer:
             ):
                 count += run()
                 texts = (
-                    self._decode(self.token_ids[at : at + 1])
-                    for at in range(index, len(self.token_ids))
+                    self._text(at, at + 1) for at in range(index, len(self.token_ids))
                 )
                 read, goes_on = read_call(texts, syntax, chat_format.think_close)
                 if not goes_on:
@@ -559,23 +562,35 @@ class CallbackStreamer:
     def _name_end(self, index):
         """Where the name of a message that may begin at `index` ends, as
         ReasoningSplitter reads one: at the first token whose text takes it
-        to a "<" or past MAX_NAME_LENGTH characters, decoded from as few
-        tokens as decide it."""
+        to a "<" or past MAX_NAME_LENGTH characters, read from as few tokens
+        as decide it."""
         for end in range(index, len(self.token_ids)):
-            text = self.tokenizer.decode(self.token_ids[index : end + 1])
+            text = self._text(index, end + 1)
             if "<" in text or len(text) > MAX_NAME_LENGTH:
                 return end
         return len(self.token_ids)
 
     def _opens_call(self, index, call_open):
         """Whether the text from the call-open token at `index` on begins
-        call_open, decoded from as few tokens as decide it."""
+        call_open, read from as few tokens as decide it."""
         text = ""
         for end in range(index + 1, len(self.token_ids) + 1):
-            text = self.tokenizer.decode(self.token_ids[index:end])
+            text = self._text(index, end)
             if len(text) >= len(call_open) or not call_open.startswith(text):
                 break
         return text.startswith(call_open)
+
+    def _text(self, start, stop):
+        """The text of the tokens from `start` to `stop` as the output's
+        readers read it: the text sent of them, with the marks it was sent
+        with (TagMarker.marked), and none of a token whose text a stop
+        sequence kept from them."""
+        starts = self.text_starts
+        return self.marker.marked(
+            self.text,
+            starts[start] if start < len(starts) else self.text_length,
+            starts[stop] if stop < len(starts) else self.text_length,
+        )
 
 
 @dataclass
