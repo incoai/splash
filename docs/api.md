@@ -869,10 +869,12 @@ such as `messages[2].content[1].image_url` and
 `input[2].output[1].input_image`. For Responses, only the current input can
 supply a path. Stored history and rendered PDF pages have no image path.
 
-If you render large PDF pages to PNG before sending them, set the longest
-side in pixels. At 150 DPI an A0 page exceeds the PNG source pixel limit.
-With Poppler, the following keeps even a square page under 33,554,432 pixels
-and preserves the page's aspect ratio. The 32 MiB file limit still applies.
+At 150 DPI an A0 page rendered to PNG exceeds the source pixel limit. If
+your pipeline can change the render resolution, Poppler can scale the longest
+side to 5,792 pixels while preserving the aspect ratio. Even a square page
+then fits under 33,554,432 pixels. Rerendering can change the pixels the
+model sees even when its patch grid has the same dimensions. The 32 MiB
+file limit still applies.
 
 ```sh
 pdftoppm -png -scale-to 5792 drawing.pdf page
