@@ -1,15 +1,14 @@
 import AppKit
 import SwiftUI
 
-/// The floating Computer Use overlay: a rounded text area with a small microphone button at its
-/// end. Speaking fills the area, and stopping dictation runs the task automatically (⌘↩ runs
-/// typed text). A model's message appears in a bubble under the area and fades away on its own.
+/// The floating Computer Use overlay: just a rounded text area with a small microphone button
+/// at its end, on a transparent panel. Speaking fills the area, and stopping dictation runs the
+/// task automatically (⌘↩ runs typed text). A model's message appears in a bubble under the
+/// area and fades away on its own. The panel drags by its top edge and resizes by any edge.
 struct ComputerUseView: View {
     @Environment(AppState.self) private var state
     @Bindable var store: ComputerUseStore
-    let onClose: () -> Void
     @State private var bubble: Bubble?
-    @State private var contentHeight: CGFloat = 120
 
     private struct Bubble: Equatable {
         let id = UUID()
@@ -18,7 +17,7 @@ struct ComputerUseView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             dragStrip
             if !store.permissions.isReady {
                 permissions
@@ -26,11 +25,12 @@ struct ComputerUseView: View {
             ZStack(alignment: .topLeading) {
                 TextEditor(text: $store.command)
                     .font(.body)
-                    .frame(height: 60)
+                    .frame(minHeight: 56, maxHeight: .infinity)
                     .scrollContentBackground(.hidden)
                     .padding(6)
                     .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18))
                     .overlay { RoundedRectangle(cornerRadius: 18).strokeBorder(.separator) }
+                    .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
                     .disabled(store.isRunning)
                 if store.command.isEmpty {
                     Text("Speak or type what Splash should do…")
@@ -52,23 +52,12 @@ struct ComputerUseView: View {
                     .disabled(!canRun || store.isRunning || state.dictation.isActive)
                     .accessibilityHidden(true)
             }
-            .frame(height: 72)
             if let bubble {
                 messageBubble(bubble)
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
         }
-        .padding(12)
-        .background {
-            GeometryReader { proxy in
-                Color.clear
-                    .onAppear { contentHeight = proxy.size.height }
-                    .onChange(of: proxy.size.height) { _, height in contentHeight = height }
-            }
-        }
-        .background(WindowSizingView(height: contentHeight))
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20))
-        .overlay { RoundedRectangle(cornerRadius: 20).strokeBorder(.separator) }
+        .background(WindowSizingView(bubblePresent: bubble != nil, permissionsReady: store.permissions.isReady))
         .onAppear { store.refreshPermissions() }
         .task {
             while !Task.isCancelled {
@@ -93,32 +82,18 @@ struct ComputerUseView: View {
         }
     }
 
-    /// The top edge: drags the panel, with the close button at its trailing end.
+    /// The transparent top edge used to drag the panel, with a spinner while a task runs.
     private var dragStrip: some View {
         HStack(spacing: 8) {
-            HStack(spacing: 5) {
-                Image(systemName: "line.3.horizontal")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(.tertiary)
-                if store.isRunning {
-                    ProgressView().controlSize(.mini)
-                }
+            if store.isRunning {
+                ProgressView().controlSize(.mini)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(.rect)
-            .overlay(WindowDragView())
-            .help("Drag to Move")
-            Button(action: onClose) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 18, height: 18)
-            }
-            .buttonStyle(.plain)
-            .help("Close Computer Use")
-            .accessibilityLabel("Close Computer Use")
+            Spacer()
         }
-        .frame(height: 14)
+        .frame(height: 10)
+        .contentShape(.rect)
+        .overlay(WindowDragView())
+        .help("Drag to Move")
     }
 
     private var permissions: some View {
@@ -140,7 +115,8 @@ struct ComputerUseView: View {
             }
         }
         .padding(8)
-        .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 12))
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+        .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(.separator) }
     }
 
     /// A model's message, shown on its own and fading away after a few seconds.
@@ -285,29 +261,43 @@ struct ComputerUseView: View {
     }
 }
 
-/// Resizes the panel window to the overlay's fitting height, anchored at its top edge, so the
-/// panel is small until a message bubble appears.
+/// Grows the panel for a message bubble and shrinks it back when the bubble fades, without
+/// fighting a size the user dragged themselves: it only restores a height it grew to.
 private struct WindowSizingView: NSViewRepresentable {
-    /// The content's reported height; changing it makes `updateNSView` run.
-    var height: CGFloat
+    var bubblePresent: Bool
+    var permissionsReady: Bool
 
     func makeNSView(context: Context) -> NSView {
         let view = NSView()
-        objc_setAssociatedObject(view, &Self.heightKey, NSNumber(value: Double(height)), .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
-        DispatchQueue.main.async { Self.resize(view) }
+        DispatchQueue.main.async { Self.resize(view, bubble: bubblePresent) }
         return view
     }
 
     func updateNSView(_ view: NSView, context: Context) {
-        objc_setAssociatedObject(view, &Self.heightKey, NSNumber(value: Double(height)), .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
-        DispatchQueue.main.async { Self.resize(view) }
+        DispatchQueue.main.async { Self.resize(view, bubble: bubblePresent) }
     }
 
-    private static func resize(_ view: NSView) {
-        guard let window = view.window else { return }
-        // The height the view last reported, passed through the representable's update.
-        let target = Self.targetHeight(for: view)
-        guard target > 0, abs(window.frame.height - target) > 1 else { return }
+    private static var grownKey: UInt8 = 0
+
+    private static func resize(_ view: NSView, bubble: Bool) {
+        guard let window = view.window, let content = window.contentView else { return }
+        content.layoutSubtreeIfNeeded()
+        let fitting = content.fittingSize.height
+        guard fitting > 0 else { return }
+        let current = window.frame.height
+        let grown = (objc_getAssociatedObject(view, &grownKey) as? NSNumber).map { CGFloat($0.doubleValue) }
+        let target: CGFloat
+        if bubble {
+            guard fitting > current + 1 else { return }
+            target = fitting
+            objc_setAssociatedObject(view, &grownKey, NSNumber(value: Double(fitting)), .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+        } else if let grown, abs(current - grown) <= 3 {
+            target = fitting
+            objc_setAssociatedObject(view, &grownKey, nil, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+        } else {
+            return
+        }
+        guard abs(current - target) > 1 else { return }
         let top = window.frame.maxY
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0.25
@@ -316,15 +306,6 @@ private struct WindowSizingView: NSViewRepresentable {
                                        display: true)
         }
     }
-
-    private static func targetHeight(for view: NSView) -> CGFloat {
-        // The representable's height is stored on its layer-less view via accessibility label
-        // avoided: read it from the associated value set in updateNSView.
-        if let value = objc_getAssociatedObject(view, &heightKey) as? NSNumber { return CGFloat(value.doubleValue) }
-        return view.window?.contentView?.fittingSize.height ?? 0
-    }
-
-    private static var heightKey: UInt8 = 0
 }
 
 /// A transparent AppKit view over the overlay's top strip: pressing and dragging it moves the
@@ -353,6 +334,7 @@ private struct WindowDragView: NSViewRepresentable {
 
 /// Owns the floating Computer Use panel. Opening it hides the app's regular windows and
 /// deactivates Splash so the agent acts on the user's other apps; closing it restores them.
+/// The toolbar button, the menu-bar panel and ⌘⇧U all toggle it.
 @MainActor
 final class ComputerUsePanelController {
     static let shared = ComputerUsePanelController()
@@ -366,8 +348,19 @@ final class ComputerUsePanelController {
     private var lastEscape = Date.distantPast
 
     private final class ComputerUsePanel: NSPanel {
+        struct Edge: OptionSet, Sendable {
+            let rawValue: Int
+            static let left = Edge(rawValue: 1 << 0)
+            static let right = Edge(rawValue: 1 << 1)
+            static let bottom = Edge(rawValue: 1 << 2)
+            static let top = Edge(rawValue: 1 << 3)
+        }
+
         private var dragStartMouse: NSPoint?
         private var dragStartOrigin: NSPoint?
+        private var resizeEdge: Edge?
+        private var resizeStartMouse: NSPoint?
+        private var resizeStartFrame: NSRect?
 
         override var canBecomeKey: Bool { true }
         override var canBecomeMain: Bool { false }
@@ -377,14 +370,22 @@ final class ComputerUsePanelController {
                 let point = event.locationInWindow
                 let width = contentView.bounds.width
                 let height = contentView.bounds.height
-                // The top strip, except the close button at its trailing edge.
-                let inStrip = point.y >= height - 26 && point.x >= 12 && point.x <= width - 40
+                var edge = Edge()
+                if point.x < 8 { edge.insert(.left) }
+                if point.x > width - 8 { edge.insert(.right) }
+                if point.y < 8 { edge.insert(.bottom) }
+                if point.y > height - 8 { edge.insert(.top) }
                 switch event.type {
-                case .leftMouseDown where inStrip:
-                    dragStartMouse = NSEvent.mouseLocation
-                    dragStartOrigin = frame.origin
+                case .leftMouseDown where !edge.isEmpty:
+                    resizeEdge = edge
+                    resizeStartMouse = NSEvent.mouseLocation
+                    resizeStartFrame = frame
                     return
                 case .leftMouseDragged:
+                    if let edge = resizeEdge, let startMouse = resizeStartMouse, let startFrame = resizeStartFrame {
+                        resize(edge: edge, startMouse: startMouse, startFrame: startFrame)
+                        return
+                    }
                     if let startMouse = dragStartMouse, let startOrigin = dragStartOrigin {
                         let current = NSEvent.mouseLocation
                         setFrameOrigin(NSPoint(x: startOrigin.x + current.x - startMouse.x,
@@ -392,9 +393,22 @@ final class ComputerUsePanelController {
                         return
                     }
                 case .leftMouseUp:
+                    if resizeEdge != nil {
+                        resizeEdge = nil
+                        resizeStartMouse = nil
+                        resizeStartFrame = nil
+                        return
+                    }
                     if dragStartMouse != nil {
                         dragStartMouse = nil
                         dragStartOrigin = nil
+                        return
+                    }
+                case .leftMouseDown:
+                    // The top strip, used to drag the panel.
+                    if point.y >= height - 16 {
+                        dragStartMouse = NSEvent.mouseLocation
+                        dragStartOrigin = frame.origin
                         return
                     }
                 default:
@@ -403,13 +417,51 @@ final class ComputerUsePanelController {
             }
             super.sendEvent(event)
         }
+
+        /// Resizes the panel by the edge or corner the user grabbed, at least 280×96 points.
+        private func resize(edge: Edge, startMouse: NSPoint, startFrame: NSRect) {
+            let current = NSEvent.mouseLocation
+            let dx = current.x - startMouse.x
+            let dy = current.y - startMouse.y
+            var frame = startFrame
+            if edge.contains(.right) { frame.size.width = startFrame.width + dx }
+            if edge.contains(.left) {
+                frame.origin.x = startFrame.minX + dx
+                frame.size.width = startFrame.width - dx
+            }
+            if edge.contains(.top) { frame.size.height = startFrame.height + dy }
+            if edge.contains(.bottom) {
+                frame.origin.y = startFrame.minY + dy
+                frame.size.height = startFrame.height - dy
+            }
+            if frame.width < 280 {
+                if edge.contains(.left) { frame.origin.x = startFrame.maxX - 280 }
+                frame.size.width = 280
+            }
+            if frame.height < 96 {
+                if edge.contains(.bottom) { frame.origin.y = startFrame.maxY - 96 }
+                frame.size.height = 96
+            }
+            setFrame(frame, display: true)
+        }
+    }
+
+    /// Toggles the panel: opens it from the toolbar button, menu-bar panel or ⌘⇧U, and closes
+    /// it when one of them is used again while it shows.
+    func toggle(state: AppState) {
+        self.state = state
+        if panel?.isVisible == true {
+            close()
+        } else {
+            show(state: state)
+        }
     }
 
     func show(state: AppState) {
         self.state = state
         if panel == nil {
-            let panel = ComputerUsePanel(contentRect: NSRect(x: 0, y: 0, width: 480, height: 180),
-                                         styleMask: [.borderless, .nonactivatingPanel],
+            let panel = ComputerUsePanel(contentRect: NSRect(x: 0, y: 0, width: 480, height: 120),
+                                         styleMask: [.borderless, .nonactivatingPanel, .resizable],
                                          backing: .buffered, defer: false)
             panel.isFloatingPanel = true
             panel.level = .floating
@@ -426,11 +478,10 @@ final class ComputerUsePanelController {
         }
         guard let panel else { return }
         installEscapeMonitors()
-        let root = ComputerUseView(store: state.computerUse,
-                                   onClose: { [weak self] in self?.close() })
+        let root = ComputerUseView(store: state.computerUse)
             .environment(state)
         let hosting = NSHostingView(rootView: root)
-        hosting.frame = NSRect(x: 0, y: 0, width: 480, height: 180)
+        hosting.frame = NSRect(x: 0, y: 0, width: 480, height: 120)
         hosting.autoresizingMask = [.width, .height]
         panel.contentView = hosting
         if !panel.isVisible {
@@ -445,6 +496,7 @@ final class ComputerUsePanelController {
             panel.orderFrontRegardless()
             NSApp.deactivate()
         }
+        state.showsComputerUsePanel = true
         state.computerUse.refreshPermissions()
     }
 
@@ -453,6 +505,7 @@ final class ComputerUsePanelController {
         state?.dictation.stop()
         panel?.orderOut(nil)
         removeEscapeMonitors()
+        state?.showsComputerUsePanel = false
         let windows = hiddenWindows
         hiddenWindows = []
         windows.forEach { $0.makeKeyAndOrderFront(nil) }
@@ -462,15 +515,32 @@ final class ComputerUsePanelController {
     private func installEscapeMonitors() {
         guard globalEscapeMonitor == nil, localEscapeMonitor == nil else { return }
         globalEscapeMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard event.keyCode == 53 else { return }
-            Task { @MainActor [weak self] in self?.escapePressed() }
+            if Self.isToggleShortcut(event) {
+                Task { @MainActor [weak self] in self?.toggleFromShortcut() }
+            } else if event.keyCode == 53 {
+                Task { @MainActor [weak self] in self?.escapePressed() }
+            }
         }
         localEscapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            if Self.isToggleShortcut(event) {
+                Task { @MainActor [weak self] in self?.toggleFromShortcut() }
+                return nil
+            }
             if event.keyCode == 53 {
                 Task { @MainActor [weak self] in self?.escapePressed() }
             }
             return event
         }
+    }
+
+    /// ⌘⇧U, the Computer Use shortcut, in either application.
+    private static func isToggleShortcut(_ event: NSEvent) -> Bool {
+        event.keyCode == 0x20 && event.modifierFlags.contains(.command) && event.modifierFlags.contains(.shift)
+    }
+
+    private func toggleFromShortcut() {
+        guard let state else { return }
+        toggle(state: state)
     }
 
     private func removeEscapeMonitors() {

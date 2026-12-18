@@ -299,8 +299,8 @@ struct ComputerUseTests {
                                      executor: FakeExecutor(), client: FakeClient([]),
                                      permissions: box.permissions(), maxSteps: 2, settleDelay: .zero)
         store.command = "Open Safari"
-        let window = await Snapshot.window(ComputerUseView(store: store, onClose: {}).environment(state),
-                                           size: CGSize(width: 480, height: 460), appearance: .aqua)
+        let window = await Snapshot.window(ComputerUseView(store: store).environment(state),
+                                           size: CGSize(width: 480, height: 180), appearance: .aqua)
         window.orderOut(nil)
         #expect(store.phase == .idle)
         #expect(!store.permissions.screenRecording)

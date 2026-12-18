@@ -43,6 +43,9 @@ struct MenuBarPanel: View {
             Divider().padding(.horizontal, 8).padding(.vertical, 4)
             PanelRow(title: "Open Server") { show(.server) }
             PanelRow(title: state.audioMode ? "Open Transcription" : "Open Chat") { show(.chat) }
+            PanelRow(title: state.showsComputerUsePanel ? "Hide Computer Use" : "Open Computer Use") {
+                state.toggleComputerUse()
+            }
             Divider().padding(.horizontal, 8).padding(.vertical, 4)
             if !state.installed.isEmpty {
                 // Its rows, as Coding Agents' do, come and go at once, as a menu's items do: the

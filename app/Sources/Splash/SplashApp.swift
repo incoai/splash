@@ -65,7 +65,7 @@ struct SplashCommands: Commands {
                 }
                 .keyboardShortcut("n")
                 .disabled(!state.available)
-                Button("Computer Use…") { state.showComputerUse() }
+                Button("Computer Use…") { state.toggleComputerUse() }
                     .keyboardShortcut("u", modifiers: [.command, .shift])
                     .disabled(!state.available || state.audioMode)
             }

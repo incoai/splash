@@ -60,6 +60,8 @@ final class AppState {
             if voiceServer.running && voiceServer.model != voiceInput { voiceServer.stop() }
         }
     }
+    /// Whether the floating Computer Use panel shows.
+    var showsComputerUsePanel = false
     /// The open conversation's page, kept while the window shows something else, so that the Chat
     /// shows again at once.
     let transcript: Transcript
@@ -411,10 +413,10 @@ final class AppState {
         }
     }
 
-    /// Shows the floating Computer Use overlay, hiding the regular Splash windows so the agent
-    /// acts on other apps.
-    func showComputerUse() {
-        ComputerUsePanelController.shared.show(state: self)
+    /// Toggles the floating Computer Use panel: it hides the regular Splash windows while open
+    /// so the agent acts on other apps, and using it again closes the panel.
+    func toggleComputerUse() {
+        ComputerUsePanelController.shared.toggle(state: self)
     }
 
     /// Starts a computer-use task with the model running now. The overlay calls this from Start;

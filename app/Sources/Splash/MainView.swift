@@ -36,7 +36,7 @@ struct MainView: View {
                 ToolbarSpacer(.flexible)
                 if state.available {
                     ToolbarItem {
-                        Button { state.showComputerUse() } label: {
+                        Button { state.toggleComputerUse() } label: {
                             Label("Computer Use", systemImage: "cursorarrow.rays")
                         }
                         .help("Computer Use (⌘⇧U)")
