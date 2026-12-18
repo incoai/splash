@@ -519,10 +519,7 @@ class ModelOpenedReasoningTests(unittest.TestCase):
 
     def test_reasoning_tokens_are_those_inside_the_model_s_think_block(self):
         texts = {1: "a", 2: " b", 6: "<think>", 7: "</think>", 10: "<tool_call>"}
-        tokenizer = SimpleNamespace(
-            backend_tokenizer=None,
-            decode=lambda ids: "".join(texts[token] for token in ids),
-        )
+        tokenizer = fixtures.TextTokenizer(texts)
         chat_format = replace(
             FLINT, think_start_ids=(6,), think_end_id=7, call_open_id=10
         )
@@ -536,8 +533,7 @@ class ModelOpenedReasoningTests(unittest.TestCase):
             ([], 0, False),
         ):
             with self.subTest(token_ids=token_ids):
-                streamer = backend_api.CallbackStreamer(tokenizer, lambda *_: None)
-                streamer.token_ids = token_ids
+                streamer = fixtures.streamed(tokenizer, token_ids)
                 self.assertEqual(
                     streamer.count_reasoning_tokens(chat_format, False, True), expected
                 )
@@ -1303,6 +1299,7 @@ class InklingReadingTests(unittest.TestCase):
         model, thinking, text, end, name = 200001, 200008, 200004, 200010, 4
         texts = {model: MODEL, thinking: THINKING, text: TEXT, end: END}
         texts |= {1: "a", 2: "b", 3: "c", name: "weather"}
+        tokenizer = fixtures.TextTokenizer(texts)
         # The last item: whether the output ends inside a reasoning block
         # (reasoning_open).
         for token_ids, expected, inside in (
@@ -1317,14 +1314,7 @@ class InklingReadingTests(unittest.TestCase):
             ([], 0, False),
         ):
             with self.subTest(token_ids=token_ids):
-                streamer = backend_api.CallbackStreamer(
-                    SimpleNamespace(
-                        backend_tokenizer=None,
-                        decode=lambda ids: "".join(texts[token] for token in ids),
-                    ),
-                    lambda *_: None,
-                )
-                streamer.token_ids = token_ids
+                streamer = fixtures.streamed(tokenizer, token_ids)
                 self.assertEqual(
                     streamer.count_reasoning_tokens(INKLING2, False, False), expected
                 )

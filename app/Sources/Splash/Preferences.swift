@@ -189,11 +189,10 @@ struct ServeSettings: Equatable {
     }
 
     /// The concurrency limits the menu offers on a Mac with `memory` GB besides the default's 4:
-    /// 32 and 64 only past 36 GB, until a run on a smaller Mac measures how many requests they
-    /// leave running there. A start holds each lane's share of the decode arena whether it runs a
-    /// request or not, about 20 MB a lane of Qwen3.6-35B-A3B (its logits, masks and tables), and a
-    /// running request its lane's state, its cells' recurrent-state tapes among it. A model running
-    /// says how many its memory runs at typical contexts (`Server.Concurrency`).
+    /// 32 and 64 only past 36 GB, as every lane takes memory. A start holds each lane's share of the
+    /// decode arena whether it runs a request or not (its logits, masks and tables), and a running
+    /// request its lane's state, its cells' recurrent-state tapes among it. A model running says
+    /// how many its memory runs at typical contexts (`Server.Concurrency`).
     static func concurrencyLimits(memory: Int) -> [Int] {
         [1, 2, 8, 16, 32, 64].filter { $0 <= 16 || memory > 36 }
     }
@@ -730,12 +729,8 @@ extension LaunchOption {
             help: "Counts both running and waiting requests. Additional requests are rejected.",
             section: .requests,
             kind: .choice(standard: "Auto", choices: [],
-                          custom: Value(prompt: "64", message: "A whole number, at least Max concurrent requests. Auto is twice those, at least \(ServeSettings.leastQueueSize).",
-                                        parse: whole())),
-            requires: [Requirement("Raise it to at least Max concurrent requests.") { settings in
-                guard let queue = settings["--queue-size"].flatMap(Int.init) else { return true }
-                return queue >= settings["--max-concurrent-requests"].flatMap(Int.init) ?? ServeSettings.defaultConcurrentRequests
-            }]),
+                          custom: Value(prompt: "64", message: "A whole number; the server raises one below Max concurrent requests to them. Auto is twice those, at least \(ServeSettings.leastQueueSize).",
+                                        parse: whole()))),
         LaunchOption(
             flag: "--max-request-size", title: "Request size",
             help: "The largest request body, images and PDFs included.",
@@ -755,27 +750,10 @@ extension LaunchOption {
                                                                      parse: { Double($0).flatMap { $0 >= 0 ? String($0) : nil } }))),
         LaunchOption(
             flag: "--decode-gap", title: "Prompt step time",
-            help: "How long each step of a new prompt takes while other answers generate. Their output pauses for about one such step and a generation step, longer where “Prompt step overhead share” lets steps grow. Lower keeps output smoother and slows long prompts.",
+            help: "How long each step of a new prompt takes while other answers generate, and the longest each generation step between them may take. Their output pauses for about one of each, longer where a prompt step’s fixed overhead would take more than an eighth of it. Lower keeps output smoother, slows long prompts and generates fewer tokens a step beside them.",
             section: .requests,
-            kind: .choice(standard: "500 ms", choices: [], custom: Value(prompt: "250", message: "Milliseconds, 1 to \(DecodeGap.most.formatted()).",
+            kind: .choice(standard: "\(DecodeGap.standard) ms", choices: [], custom: Value(prompt: "250", message: "Milliseconds, 1 to \(DecodeGap.most.formatted()).",
                                                                         parse: whole(upTo: DecodeGap.most), title: { "\($0) ms" }))),
-        LaunchOption(
-            flag: "--decode-cycle-bound", title: "Longest generation step",
-            help: "How long a generation step may take, by its measured cost, while a new prompt waits. Lower keeps the pauses beside it short and the prompt moving, and generates fewer tokens a step. By default it is the prompt step time.",
-            section: .requests,
-            kind: .choice(standard: "Same as Prompt Step", choices: [("off", "Unbounded")],
-                          custom: Value(prompt: "250", message: "Milliseconds, 1 to \(DecodeGap.most.formatted()).",
-                                        parse: whole(upTo: DecodeGap.most), title: { "\($0) ms" }))),
-        LaunchOption(
-            flag: "--prefill-fixed-share", title: "Prompt step overhead share",
-            help: "The most of each step of a new prompt that its fixed overhead may take while other answers generate. Where it would take more, the steps grow, a long prompt's only while other prompts wait. Lower processes such prompts faster and pauses other answers longer.",
-            section: .requests,
-            kind: .choice(standard: "0.125", choices: [], custom: Value(prompt: "0.25", message: "A number above 0, at most 1.", parse: share))),
-        LaunchOption(
-            flag: "--long-prompt-share", title: "Long prompt share",
-            help: "The share of prompt processing time long prompts that have waited take ahead of shorter ones. Higher answers long prompts sooner and short ones later.",
-            section: .requests,
-            kind: .choice(standard: "0.35", choices: [], custom: Value(prompt: "0.5", message: "A number above 0, at most 1.", parse: share))),
         LaunchOption(
             flag: "--allow-idle-sleep", title: "Keep Mac awake while answering",
             help: "The Mac doesn’t sleep in the middle of an answer; the display still may.",
@@ -819,9 +797,6 @@ extension LaunchOption {
         }
         return !pairs.isEmpty && valid ? pairs.joined(separator: ", ") : nil
     }
-
-    /// A share typed in, above 0 and at most 1.
-    private static let share: @Sendable (String) -> String? = { Double($0).flatMap { $0 > 0 && $0 <= 1 ? String($0) : nil } }
 
     /// A whole number typed in, from 1 to `most`.
     private static func whole(upTo most: Int = .max) -> @Sendable (String) -> String? {
@@ -918,9 +893,11 @@ enum HistorySpacing {
     static let floor = 4096
 }
 
-/// The longest decode gap target `--decode-gap` takes, in milliseconds: the engine's loop-stall
-/// budget, server/protocol.py's SUPERVISION.loop_stall_ms, which a test holds this to.
+/// The decode gap targets `--decode-gap` takes, in milliseconds: `splash serve`'s default,
+/// serve_options.py's DEFAULT_DECODE_GAP_MS, and the longest, the engine's loop-stall budget,
+/// server/protocol.py's SUPERVISION.loop_stall_ms, which a test holds these to.
 enum DecodeGap {
+    static let standard = 500
     static let most = 30_000
 }
 

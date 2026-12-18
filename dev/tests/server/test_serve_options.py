@@ -288,21 +288,6 @@ OPTIONS = {
         {"1": 1, "250": 250, "30000": 30000},
         ("0", "-250", "250ms", "37.5", "30001", "1e300", "1e-300", "5e-324", ""),
     ),
-    "--decode-cycle-bound": values(
-        "--decode-cycle-bound",
-        {"1": 1, "300": 300, "30000": 30000, "off": math.inf},
-        ("0", "-300", "300ms", "37.5", "30001", "1e300", "inf", "none", ""),
-    ),
-    "--prefill-fixed-share": values(
-        "--prefill-fixed-share",
-        {"0.25": 0.25, "1": 1.0, "0.01": 0.01},
-        ("0", "-0.125", "1.5", "inf", "nan", "eighth", ""),
-    ),
-    "--long-prompt-share": values(
-        "--long-prompt-share",
-        {"0.5": 0.5, "1": 1.0, "0.05": 0.05},
-        ("0", "-0.35", "2", "inf", "nan", "third", ""),
-    ),
     "--gpu-share": values(
         "--gpu-share",
         {"50": 50, "75": 75, "100": 100, "60": 60},
@@ -341,11 +326,12 @@ OPTIONS = {
         {"off": 0.0, "0": 0.0, "2.5": 2.5, "10s": 10.0, "15": 15.0},
         ("-1", "16", "1m", "inf", "nan", "soon"),
     ),
-    # At least the default's four lanes: fewer could never all be running.
+    # Fewer than the lanes parse, and the start raises them to the lanes
+    # (serve_options.queue_size).
     "--queue-size": values(
         "--queue-size",
-        {"auto": None, "AUTO": None, "64": 64, "4": 4},
-        ("0", "-1", "3", "1.5", "many"),
+        {"auto": None, "AUTO": None, "64": 64, "4": 4, "3": 3},
+        ("0", "-1", "1.5", "many"),
     ),
     "--max-concurrent-requests": values(
         "--max-concurrent-requests",
@@ -457,7 +443,7 @@ class ServeOptionsTests(unittest.TestCase):
 
     def test_queue_size_follows_the_lanes(self):
         # Auto admits twice the lanes, at least 32; a size set stays, and one
-        # below the lanes is refused, by both parsers.
+        # below the lanes is raised to them, by both parsers.
         for parse, required in PARSERS:
             for arguments, size in (
                 ([], 32),
@@ -465,24 +451,12 @@ class ServeOptionsTests(unittest.TestCase):
                 (["--max-concurrent-requests=64"], 128),
                 (["--max-concurrent-requests=64", "--queue-size=auto"], 128),
                 (["--max-concurrent-requests=64", "--queue-size=64"], 64),
+                (["--max-concurrent-requests=64", "--queue-size=32"], 64),
                 (["--queue-size=8"], 8),
             ):
                 with self.subTest(parser=parse.__module__, arguments=arguments):
                     args = parse([*required, *arguments])
                     self.assertEqual(serve_options.queue_size(args), size)
-            with self.subTest(parser=parse.__module__, refused="below the lanes"):
-                self.assertIn(
-                    "--queue-size 32 admits fewer requests than "
-                    "--max-concurrent-requests 64 runs",
-                    self.refuse(
-                        parse,
-                        [
-                            *required,
-                            "--max-concurrent-requests=64",
-                            "--queue-size=32",
-                        ],
-                    ),
-                )
 
     def test_both_parsers_accept_and_reject_the_same_values(self):
         self.assertEqual(

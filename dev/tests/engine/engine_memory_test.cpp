@@ -2037,18 +2037,15 @@ void testRefusedStartKeepsItsLeaseWhileMemoryIsPending() {
           "the fixture state was not written");
   double now = 1;
   const std::vector<uint32_t> prompt(65, 1);
-  // Asked twice, the prompt keeps its replay point (Engine::Request::keepsReplayPoint).
-  for (const uint64_t ask : {1, 3}) {
-    engine.submit(request(ask, prompt));
-    tickUntil(engine, now, [&] { return idle(engine); }, "the first request did not finish");
-  }
+  engine.submit(request(1, prompt));
+  tickUntil(engine, now, [&] { return idle(engine); }, "the first request did not finish");
   reachTheLimit(host);
   host.admitBegins(executor, State().bytes());
   engine.submit(request(2, prompt));
   for (int step = 0; step < 5; ++step)
     static_cast<void>(engine.tick(now++));
   require(resources.probe(prompt, {}).cachedTokens() == 64 &&
-              engine.resourceWaitSnapshot(now).memory == 1 && events.startIds.size() == 2,
+              engine.resourceWaitSnapshot(now).memory == 1 && events.startIds.size() == 1,
           "a start waiting for a write in flight gave up its own cached state");
   write->ready = true;
   tickUntil(engine, now, [&] { return idle(engine); }, "the waiting start did not run");
@@ -4359,14 +4356,11 @@ struct ScatteredPages {
             "compaction setup did not leave extent 2 with one held page");
   }
 
-  // The three prompts, each a head whose state is its replay point, which
-  // stays ordinary (Engine::Request::keepsReplayPoint), the first used again
-  // (a lookup), and the second's state and blocks evicted.
+  // The three prompts, the first used again (a lookup), and the second's
+  // state and blocks evicted.
   static void scatter(engine::Engine &engine, engine::Cache &cache) {
     for (uint32_t id = 1; id <= 3; ++id) {
-      EngineRequest head = request(id, prompt(1000 * id, 97));
-      head.headTokens = 96;
-      engine.submit(std::move(head));
+      engine.submit(request(id, prompt(1000 * id, 97)));
       runUntilIdle(engine);
     }
     static_cast<void>(cache.lookup(prompt(1000, 97), {}));
@@ -5817,8 +5811,7 @@ void testSuspendedRequestKeepsItsReplayPoint() {
 }
 
 // A resumed lane keeps using its prompt's replay point; the point inside its generated history is a checkpoint,
-// reclaimed first once the lane ends. Each prompt's head ends at its replay point, which so stays ordinary
-// (Engine::Request::keepsReplayPoint).
+// reclaimed first once the lane ends.
 void testResumedLaneKeepsThePromptReplayPoint() {
   test::TestKvStorage storage(8, 4096, 2);
   storage.budgetPages = 6;
@@ -5833,7 +5826,6 @@ void testResumedLaneKeepsThePromptReplayPoint() {
     auto value = request(id, std::vector<uint32_t>(65, id));
     // The prompt's replay point lands at 32, the history's at 64.
     value.generationPromptTokens = 30;
-    value.headTokens = 32;
     value.maxNewTokens = 30;
     engine.submit(std::move(value));
   }
@@ -5885,8 +5877,7 @@ void testResumedLaneKeepsThePromptReplayPoint() {
 }
 
 // A lane resumed from the checkpoint at the end of its generated history keeps it a checkpoint, reclaimed before
-// the prompt's replay point. Each prompt's head ends at its replay point, which so stays ordinary
-// (Engine::Request::keepsReplayPoint).
+// the prompt's replay point.
 void testRestoredHistoryCheckpointStaysDisposable() {
   test::TestKvStorage storage(64, 4096, 1);
   KvPool pool(storage, 0);
@@ -5907,7 +5898,6 @@ void testRestoredHistoryCheckpointStaysDisposable() {
   auto value = request(1, std::vector<uint32_t>(65, 5));
   // The prompt's replay point lands at 32; a history of 81 tokens ends at 64.
   value.generationPromptTokens = 30;
-  value.headTokens = 32;
   value.maxNewTokens = 30;
   value.priority = RequestPriority::Background;
   engine.submit(std::move(value));
@@ -5924,7 +5914,6 @@ void testRestoredHistoryCheckpointStaysDisposable() {
   // A foreground start refused memory makes it yield again at once.
   hostPressure(true);
   auto foreground = request(2, std::vector<uint32_t>(65, 9));
-  foreground.headTokens = 64;
   foreground.priority = RequestPriority::Foreground;
   engine.submit(std::move(foreground));
   tickUntil(engine, now, [&] { return executor.suspensions == 2; },
@@ -6245,11 +6234,8 @@ void testReplayPointAdmittedInMarginBand() {
   double now = 1;
   std::vector<uint32_t> prompt(65);
   std::iota(prompt.begin(), prompt.end(), 1);
-  // Asked twice, the first turn keeps its replay point (Engine::Request::keepsReplayPoint).
-  for (const uint64_t ask : {1, 3}) {
-    engine.submit(request(ask, prompt));
-    tickUntil(engine, now, [&] { return idle(engine); }, "the first turn did not finish");
-  }
+  engine.submit(request(1, prompt));
+  tickUntil(engine, now, [&] { return idle(engine); }, "the first turn did not finish");
   require(engine.snapshot().replayStatePublications == 1 &&
               engine.snapshot().replayStatePublicationFailures == 0 && given == stateBytes &&
               governor.snapshot().hostHeadroomBytes < kHostMarginBytes,
@@ -6262,7 +6248,7 @@ void testReplayPointAdmittedInMarginBand() {
   tickUntil(engine, now, [&] { return idle(engine); }, "the second turn did not finish");
   require(events.starts.back() == 64 && engine.snapshot().replayStatePublications == 2 &&
               engine.snapshot().recycledStatePublications == 1 && given == stateBytes &&
-              events.completedCount == 3 && events.failedCount == 0,
+              events.completedCount == 2 && events.failedCount == 0,
           "the second turn did not resume from the first turn's replay point");
 }
 
@@ -6443,7 +6429,7 @@ void testCopyAheadOfALeafHoldsARefusalBack() {
       return block;
     };
     const uint64_t leaf = cached(1), used = cached(2);
-    StateUse use = cache.useState(used, true);
+    StateUse use = cache.useState(used);
     // The leaf's state copy lands; its page's stays in flight.
     require(cache.persist(leaf) == PersistStatus::Started && cache.pollTransfers() && tier.inFlight() == 1 &&
                 cache.stateResident(leaf),

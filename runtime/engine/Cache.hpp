@@ -894,7 +894,7 @@ public:
                                         bool checkpoint, std::optional<uint64_t> lane = std::nullopt);
   // The request holding the handle is unfinished and its conversation
   // resumes from the state at this block: see StateCache::useState.
-  [[nodiscard]] StateUse useState(uint64_t kvBlock, bool keep) { return states_.useState(kvBlock, keep); }
+  [[nodiscard]] StateUse useState(uint64_t kvBlock) { return states_.useState(kvBlock); }
   // A state at this block is in use, published or yet to be: its writes
   // pass the disk tier's write budget.
   [[nodiscard]] bool stateInUse(uint64_t kvBlock) const noexcept { return states_.inUse(kvBlock); }
@@ -1003,6 +1003,15 @@ public:
   [[nodiscard]] std::optional<engine::Victim> peek(const VictimQuery &query,
                                                    const engine::Victim *after) const override;
   FreeResult take(const VictimQuery &query, const engine::Victim &victim) override;
+  // Starts the demotions of the leaves the claim's walk would take once
+  // written (the uncopied ones a state restores through, none of a chain
+  // the walk keeps), the oldest first, each with the chain above it that
+  // leaves with it, until the pages on their way hold
+  // VictimQuery::lackingBytes or the tier takes no more. They leave as
+  // their copies land (pollTransfers), and the pages above them, copied,
+  // free at once then. A leaf the tier cannot write goes as for any claim
+  // (reclaimKvLeaf).
+  void writeAhead(const VictimQuery &query) override;
   // What the transfers in flight and the copies Spill requests owe free as
   // they land. Landing: demotions whose pages free as they land
   // (freesOnLanding), by the form of their pages, and under --kv-spill
@@ -1361,7 +1370,6 @@ private:
     WalkScope scope;
     ReclaimTiming timing = ReclaimTiming::CanWait;
     bool writes = true;
-    bool dropCold = false;
     bool keepResumePoint = false;
     // The chains it keeps: those queued requests restore (wanted_), or none,
     // and the chain a start's placement reuses (VictimQuery::kept).

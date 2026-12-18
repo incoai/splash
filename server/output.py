@@ -1,6 +1,7 @@
 """Incremental model-output parsing, output blocks and final answer
 validation."""
 
+import bisect
 import functools
 import re
 import threading
@@ -64,22 +65,70 @@ def _spelling(tags):
     return re.compile("|".join(map(re.escape, sorted(tags, key=len, reverse=True))))
 
 
-def mark_spelled_tags(text, tags):
-    """`text`, which the model wrote with tokens other than the tags', with
-    each of `tags` it spells marked (SPELLED_TAG_MARK after the tag's first
-    character), split before its longest end that may begin one of them,
-    which more text may complete."""
-    if not tags:
-        return text, ""
-    marked = _spelling(tuple(tags)).sub(
-        lambda match: match[0][0] + SPELLED_TAG_MARK + match[0][1:], text
-    )
-    return hold_partial(marked, *tags)
+def _with_marks(text, marks):
+    """`text` with SPELLED_TAG_MARK before each of the offsets `marks`, in
+    order."""
+    pieces, at = [], 0
+    for mark in marks:
+        pieces += [text[at:mark], SPELLED_TAG_MARK]
+        at = mark
+    return "".join([*pieces, text[at:]])
+
+
+class TagMarker:
+    """The output's text as its readers take it, as it arrives in pieces:
+    each of `tags` that the model spelled with tokens other than the tag's
+    own marked (SPELLED_TAG_MARK after the tag's first character). An end
+    that may begin a tag is held for the text that decides it; a tag's own
+    token lets it out marked, as text after the tag, which a reader may join
+    to it where it drops the tag (a frame of the answer's text), cannot
+    complete it. It keeps where it set each mark, so that a span of the text
+    reads as the readers read it (marked)."""
+
+    def __init__(self, tags):
+        self.tags = tuple(tags)
+        self.held = ""
+        # The text let out, unmarked, and the offsets into it each mark was
+        # set before, in order.
+        self.length = 0
+        self.marks = []
+
+    def put(self, text, tag=False):
+        """What the output's next piece lets out, marked: `text`, the text of
+        a tag's own token where `tag`, after the end held before it."""
+        held, self.held = self.held, ""
+        text = held + text
+        if tag or not self.tags:
+            marks = [1] if held else []
+        else:
+            marks = [match.start() + 1 for match in _spelling(self.tags).finditer(text)]
+            text, self.held = hold_partial(text, *self.tags)
+        return self._let_out(text, marks)
+
+    def flush(self):
+        """The end held at the output's end, as it is."""
+        text, self.held = self.held, ""
+        return self._let_out(text, [])
+
+    def _let_out(self, text, marks):
+        self.marks += [self.length + mark for mark in marks]
+        self.length += len(text)
+        return _with_marks(text, marks)
+
+    def marked(self, text, start, stop):
+        """The span from `start` to `stop` of `text`, the text let out, as it
+        was let out: with the marks set between its characters or after its
+        last one."""
+        first = bisect.bisect_right(self.marks, start)
+        last = bisect.bisect_right(self.marks, stop)
+        return _with_marks(
+            text[start:stop], [mark - start for mark in self.marks[first:last]]
+        )
 
 
 def unmark(value):
-    """`value` without the marks mark_spelled_tags sets: a text, or the texts
-    of a tool call or of one of its deltas."""
+    """`value` without the marks TagMarker sets: a text, or the texts of a
+    tool call or of one of its deltas."""
     if isinstance(value, str):
         return value.replace(SPELLED_TAG_MARK, "")
     if isinstance(value, dict):

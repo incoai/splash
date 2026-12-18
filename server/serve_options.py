@@ -370,10 +370,12 @@ def parse_queue_size(value):
 
 
 def queue_size(args):
-    """The requests admitted at once: --queue-size, or for auto twice
+    """The requests admitted at once: --queue-size, raised to
+    --max-concurrent-requests where it is set below them, as lanes the queue
+    could not fill would never all run, or for auto twice
     --max-concurrent-requests, at least DEFAULT_QUEUE_SIZE."""
     if args.queue_size is not None:
-        return args.queue_size
+        return max(args.queue_size, args.max_concurrent_requests)
     return max(DEFAULT_QUEUE_SIZE, 2 * args.max_concurrent_requests)
 
 
@@ -399,6 +401,10 @@ def parse_decode_share(value):
     return share
 
 
+# The G --decode-gap takes unless set, in milliseconds: the engine's own
+# (kDefaultDecodeGapMilliseconds), which dev/tests/server/test_serve_options.py
+# holds it to, as the app's tests hold the app's to it.
+DEFAULT_DECODE_GAP_MS = 500
 # The longest G --decode-gap takes, in milliseconds, as the engine takes it:
 # its loop-stall budget, past which the server takes a silent engine for hung,
 # as a client would a stream held silent as long.
@@ -415,36 +421,6 @@ def parse_decode_gap(value):
             f"must be whole milliseconds from 1 to {MAX_DECODE_GAP_MS}"
         )
     return milliseconds
-
-
-def parse_decode_cycle_bound(value):
-    """--decode-cycle-bound in milliseconds, as --decode-gap takes them, or
-    math.inf for off."""
-    if value.strip().lower() == "off":
-        return math.inf
-    try:
-        return parse_decode_gap(value)
-    except argparse.ArgumentTypeError:
-        raise argparse.ArgumentTypeError(
-            f"must be off or whole milliseconds from 1 to {MAX_DECODE_GAP_MS}"
-        ) from None
-
-
-def decode_cycle_bound_text(milliseconds):
-    """--decode-cycle-bound as the server's and the engine's command lines
-    spell it."""
-    return "off" if math.isinf(milliseconds) else str(milliseconds)
-
-
-def parse_share(value):
-    """A share of a time, above 0 and at most 1."""
-    try:
-        share = float(value)
-    except ValueError:
-        share = math.nan
-    if not 0 < share <= 1:
-        raise argparse.ArgumentTypeError("must be a number above 0, at most 1")
-    return share
 
 
 def parse_gpu_share(value):
@@ -1182,61 +1158,16 @@ SERVE_OPTIONS = (
         "requests",
         dict(
             type=parse_decode_gap,
-            default=500,
+            default=DEFAULT_DECODE_GAP_MS,
             metavar="MS",
             help="the longest a prompt's prefill runs at once while other "
             f"requests decode, in milliseconds from 1 to {MAX_DECODE_GAP_MS}: "
             "their wait between tokens stays within about it and one decode "
-            "cycle; lower keeps their output smoother and slows that prompt "
-            "(default: 500)",
+            "cycle, which it bounds too while that prompt waits; lower keeps "
+            "their output smoother, slows that prompt and verifies fewer "
+            f"draft rows a cycle beside it (default: {DEFAULT_DECODE_GAP_MS})",
         ),
         engine=EngineArgument("--decode-gap"),
-    ),
-    ServeOption(
-        "--decode-cycle-bound",
-        "requests",
-        dict(
-            type=parse_decode_cycle_bound,
-            default=None,
-            metavar="MS",
-            help="the longest a decode cycle may take, as its measured cost "
-            "predicts it, while another request's prompt waits to prefill, in "
-            f"milliseconds from 1 to {MAX_DECODE_GAP_MS}, or off: such a cycle "
-            "verifies fewer draft rows to stay within it; lower keeps the wait "
-            "between tokens and the prompt's share of the time and takes fewer "
-            "tokens a cycle (default: the --decode-gap value)",
-        ),
-        text=decode_cycle_bound_text,
-        engine=EngineArgument("--decode-cycle-bound", text=decode_cycle_bound_text),
-    ),
-    ServeOption(
-        "--prefill-fixed-share",
-        "requests",
-        dict(
-            type=parse_share,
-            default=0.125,
-            metavar="SHARE",
-            help="the most of a prompt's prefill unit's time beside other "
-            "requests' decode that its commands' fixed part may take, above 0 "
-            "and at most 1: where that part would take more of --decode-gap, "
-            "units grow to keep it to this share, a long prompt's only while "
-            "another prompt waits; lower prefills such prompts faster and lets "
-            "their units hold other requests' output longer (default: 0.125)",
-        ),
-        engine=EngineArgument("--prefill-fixed-share"),
-    ),
-    ServeOption(
-        "--long-prompt-share",
-        "requests",
-        dict(
-            type=parse_share,
-            default=0.35,
-            metavar="SHARE",
-            help="the share of prefill time, above 0 and at most 1, that long "
-            "prompts kept waiting by shorter ones lead ahead of them; higher "
-            "answers long prompts sooner and short ones later (default: 0.35)",
-        ),
-        engine=EngineArgument("--long-prompt-share"),
     ),
     ServeOption(
         "--gpu-share",
@@ -1391,11 +1322,6 @@ def check_serve_arguments(parser, args):
     if args.recalibrate_ane and args.disable_ane:
         parser.error(
             "--recalibrate-ane needs the Neural Engine --disable-ane turns off"
-        )
-    if args.queue_size is not None and args.queue_size < args.max_concurrent_requests:
-        parser.error(
-            f"--queue-size {args.queue_size} admits fewer requests than "
-            f"--max-concurrent-requests {args.max_concurrent_requests} runs"
         )
     if args.reasoning_effort is not None and args.default_reasoning_effort is not None:
         parser.error(

@@ -2173,14 +2173,13 @@ void testTheMostLanesServeAlike(const char *metallibPath) {
 // shards: Flash-Next's runtime at --max-context 128K allocates 8.4 MB less
 // than at 160K, as its plan holds, and an automatic context holds the
 // scratch past 128K and none where the budget leaves less. --max-context
-// 160K and an automatic context, whose window passes 128K, plan the arenas
-// with it from the first, as the stores are sized beside them: where the KV
-// spills, the two load every expert from the same budget, the plan keeping
-// the 64K tokens' allowance, larger than what 160K's floors add to 64K's.
-// An automatic context that reaches 128K without the scratch but not with
-// it gives it back and serves 128K, bound by memory, not the window. A
-// relaunch of --max-context 160K whose budget now holds less than 128K gives
-// it back: its decode arena is a start of 128K's at that budget.
+// 160K plans the arenas with it from the first, as the stores the plan sizes
+// for it leave the KV of that context alone, where an automatic context's
+// plan takes it in, and an automatic context that reaches 128K without the
+// scratch but not with it serves 128K without it, bound by memory, not the
+// window. A relaunch of
+// --max-context 160K whose budget now holds less than 128K gives it back:
+// its decode arena is a start of 128K's at that budget.
 void testShardedSelectionOnlyWhereTheContextReachesIt(const char *metallibPath) {
   const test::TemporaryDirectory root("splash-sharded-selection");
   RuntimeResourcesConfig config = flashNextConfig(metallibPath, root.path());
@@ -2254,25 +2253,6 @@ void testShardedSelectionOnlyWhereTheContextReachesIt(const char *metallibPath) 
           "the context capped at 128K for the scratch memory lacks was bound by " +
               std::string(capped.bounds.bound()) + ", window " + std::to_string(capped.bounds.window) + " of " +
               std::to_string(automatic.bounds.window));
-  // Where the KV spills, an automatic start and --max-context 160K load every
-  // expert from the same budget, to a MiB: halving, from the least budget to
-  // 2 GiB above it, for the least at which an automatic start loads them.
-  config.cacheDisk = {.automatic = true};
-  config.diskVolume = reading(localVolume(500 * kGiB));
-  config.maximumMemoryBytes = 0;
-  uint64_t streams = startStreamed(config).minimumRequired, whole = streams + 2 * kGiB;
-  while (streams + kMiB < whole) {
-    config.maximumMemoryBytes = streams + (whole - streams) / 2;
-    (startStreamed(config).experts ? streams : whole) = config.maximumMemoryBytes;
-  }
-  config.maximumMemoryBytes = streams - kMiB;
-  const StreamedStart lower = startStreamed(config, 163'840), served = startStreamed(config);
-  config.maximumMemoryBytes = whole + kMiB;
-  const StreamedStart higher = startStreamed(config, 163'840);
-  require(served.experts && served.context > 163'840 && lower.experts && !higher.experts,
-          "--max-context 160K did not load every expert from the budget an automatic start serving " +
-              std::to_string(served.context) + " tokens loads them from, " + std::to_string(whole) +
-              " bytes to a MiB");
 }
 
 // The decode arena holds a step of four lanes of a verify block's 16 rows,

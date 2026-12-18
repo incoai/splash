@@ -409,6 +409,43 @@ def _pin_scope(snapshot: Path, ref: Path) -> Path | None:
     return snapshot
 
 
+def known_models_roots() -> list[Path] | None:
+    """The models roots of this account whose installations may link files
+    of the Hub cache, as far as it can tell: the app's, beside PIN_OWNERS,
+    whose installations an earlier release made may have left no record,
+    and the models root of each link recorded there (record_owner), two
+    folders above it. A root gone from the volume its record names is left
+    out; None where one cannot be told apart from a root still there, as
+    one whose volume is not mounted at its place or that cannot be looked
+    at, whose installations may link any file."""
+    roots, gone = {PIN_OWNERS.parent / "models"}, set()
+    try:
+        records = list(PIN_OWNERS.iterdir())
+    except FileNotFoundError:
+        records = []
+    except OSError:
+        return None
+    for path in records:
+        try:
+            record = models.read_json(path)
+            root, volume = Path(record["link"]).parent.parent, record["volume"]
+        except (models.ModelError, KeyError, TypeError, ValueError):
+            continue  # a record being written, or none: it names no root
+        if not isinstance(volume, str) or root in roots or (root, volume) in gone:
+            continue
+        try:
+            root.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            if _volume(root) != volume:
+                return None
+            gone.add((root, volume))
+            continue
+        except OSError:
+            return None
+        roots.add(root)
+    return sorted(roots)
+
+
 def _volume(path: Path) -> str | None:
     """The UUID of the volume that holds the nearest of path and its folders
     that is there: it names that volume wherever and whenever it is mounted,
@@ -446,10 +483,12 @@ def release(entries, kept, owners, *, keep_shared=False) -> int:
     the repository's own unless something else lies in it. A snapshot an
     installation of another models root pins (a pin whose owner is not in
     owners and did not go: _pinned_elsewhere) keeps every entry. A pin of a
-    component subfolder keeps its entries. With keep_shared, as an update asks, so
-    does one another tool has downloaded into (_holds_others), which may use
-    the rest, and nobody asked for them to go as a deletion does. Nothing
-    else is touched: no
+    component subfolder keeps its entries. The files the installations of
+    the other models roots this account knows link are among kept, pinned
+    or not (assembly.collect_garbage). With keep_shared, as an update asks,
+    so does one another tool has downloaded into (_holds_others), which may
+    use the rest, and nobody asked for them to go as a deletion does.
+    Nothing else is touched: no
     entry or blob the assembly did not link, such as another tool's download
     of the same commit or a download under way, and no partial .incomplete
     file. It only frees space: a failure is a warning (models.freeing), and

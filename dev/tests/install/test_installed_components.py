@@ -27,6 +27,22 @@ from dev.tests.server_fixtures import keep_stop_signals, server_arguments
 from install import assembly, components, hub, launcher, local, models, upstream
 
 
+def built_by_an_earlier_release(models_root, prepared):
+    """The assembly prepared as 1.8.2 built it, whose record also names each
+    file's change time (assembly.FORMER_FILE_KEYS), in the directory that
+    record names, which the selection links that named prepared name now."""
+    record = assembly.verify(prepared)
+    for entry in record["files"].values():
+        entry["ctime_ns"] = Path(entry["path"]).stat().st_ctime_ns
+    files = {name: Path(entry["path"]) for name, entry in record["files"].items()}
+    with models.installation_lock(models_root):
+        former = assembly.build(models_root, record, files)
+        for link in models.selection_links(models_root):
+            if link.resolve() == prepared:
+                models.link_selection(link, former)
+    return former
+
+
 class InstalledComponentsTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -401,6 +417,35 @@ class InstalledComponentsTests(unittest.TestCase):
             upstream.remove(base)
         upstream.remove(base)
         self.assertFalse(models.selection_links(base.models_root))
+
+    def test_a_start_keeps_the_assembly_an_earlier_release_built(self):
+        # The persistent cache's namespace digests the model.json of the
+        # assembly a start serves (ModelDescriptor::sourceIdentity) and the
+        # paths of its images. The starts that prepare their assembly at
+        # every start keep the one 1.8.2 built of the same files, whose
+        # record also names each file's change time, and so keep the cache.
+        base = self.install()
+        snapshot = Path(assembly.verify(base.link)["files"]["config.json"]["path"])
+
+        def model_dir():
+            with contextlib.redirect_stdout(io.StringIO()):
+                return local.prepare_local_model(
+                    snapshot.parent,
+                    self.draft,
+                    language_only=True,
+                    models_dir=base.models_root,
+                )
+
+        for start, prepare in (
+            ("--lora", lambda: self.serve(base, lora=self.lora)),
+            ("--draft-model", lambda: self.serve(base, draft=self.draft)),
+            ("--model-dir", model_dir),
+        ):
+            with self.subTest(start=start):
+                former = built_by_an_earlier_release(base.models_root, prepare())
+                written = (former / "model.json").read_bytes()
+                self.assertEqual(prepare(), former)
+                self.assertEqual((former / "model.json").read_bytes(), written)
 
     def test_base_update_retires_the_old_component_selection(self):
         base = self.install()

@@ -21,12 +21,14 @@ from dev.tests.server_fixtures import (
     FakeFactory,
     FakeRuntime,
     StalledConsole,
+    TextTokenizer,
     byte_alphabet,
     byte_backend,
     console_written,
     interface_drift,
     make_frontend,
     make_job,
+    streamed,
 )
 from server import backend as backend_api
 from server import constraints as generation_constraints
@@ -46,6 +48,7 @@ from server.output import (
     MAX_STOP_CHARACTERS,
     ReasoningSplitter,
     StreamingToolCallProjector,
+    unmark,
 )
 from server.supervision import THRESHOLDS
 from server.tool_schema import ToolPolicy
@@ -2185,10 +2188,7 @@ class CallbackStreamerTests(unittest.TestCase):
             call: "<tool_call>",
             think_end: "</think>",
         }
-        tokenizer = SimpleNamespace(
-            backend_tokenizer=None,
-            decode=lambda ids, **_: "".join(texts[token] for token in ids),
-        )
+        tokenizer = TextTokenizer(texts)
         for token_ids, tool_calls, expected, inside in (
             ([1, 2, think_end, 1], False, 2, False),
             ([1, call, 3, think_end], False, 3, False),
@@ -2199,8 +2199,7 @@ class CallbackStreamerTests(unittest.TestCase):
             ([1, 2], True, 2, True),
         ):
             with self.subTest(token_ids=token_ids, tool_calls=tool_calls):
-                streamer = backend_api.CallbackStreamer(tokenizer, lambda *_: None)
-                streamer.token_ids = token_ids
+                streamer = streamed(tokenizer, token_ids)
                 self.assertEqual(
                     streamer.count_reasoning_tokens(QWEN, True, tool_calls), expected
                 )
@@ -2233,19 +2232,13 @@ class CallbackStreamerTests(unittest.TestCase):
                 chat_format.think_end_id: THINK_END,
                 chat_format.call_open_id: TOOL_CALL_OPEN,
             }
-            tokenizer = SimpleNamespace(
-                backend_tokenizer=None,
-                decode=lambda ids, texts=texts, **_: "".join(
-                    texts[token] for token in ids
-                ),
-            )
+            tokenizer = TextTokenizer(texts)
             vocabulary = sorted(texts)
             randomizer = random.Random(1175)
             for _ in range(400):
                 token_ids = randomizer.choices(vocabulary, k=randomizer.randint(0, 10))
+                streamer = streamed(tokenizer, token_ids)
                 for thinking, tool_calls in itertools.product((False, True), repeat=2):
-                    streamer = backend_api.CallbackStreamer(tokenizer, lambda *_: None)
-                    streamer.token_ids = token_ids
                     counted = streamer.count_reasoning_tokens(
                         chat_format, thinking, tool_calls
                     )
@@ -2299,18 +2292,11 @@ class CallbackStreamerTests(unittest.TestCase):
             call: TOOL_CALL_OPEN,
             think_end: THINK_END,
         }
-        tokens = {text: token for token, text in texts.items()}
-        tokenizer = SimpleNamespace(
-            backend_tokenizer=SimpleNamespace(token_to_id=tokens.get),
-            decode=lambda ids, **_: "".join(texts[token] for token in ids),
-        )
+        tokenizer = TextTokenizer(texts)
         whole, held = [call, 4, close], [call, 6, 1, close, 7, close]
 
         def count(token_ids):
-            streamer = backend_api.CallbackStreamer(
-                tokenizer, lambda *_: None, tags=QWEN.tags
-            )
-            streamer.token_ids = token_ids
+            streamer = streamed(tokenizer, token_ids, QWEN.tags)
             return (
                 streamer.count_reasoning_tokens(QWEN, True, True),
                 streamer.reasoning_open(QWEN, True, True),
@@ -2369,6 +2355,64 @@ class CallbackStreamerTests(unittest.TestCase):
                     len("".join(reasoning).replace(TOOL_CALL_OPEN, "x")),
                 )
 
+    def test_reasoning_tokens_read_a_tag_spelled_after_a_call_as_text(self):
+        """After a call in the reasoning, a </think> or a </tool_call> the
+        model spelled with tokens other than the tag's own is text to the
+        splitter and the projector, which read what the stream sent, marked
+        (TagMarker): the reasoning goes on past it to the model's own close,
+        and its count reads the same text."""
+        think_end, call, close = QWEN.think_end_id, QWEN.call_open_id, 5
+        texts = {
+            1: "a",
+            2: "b",
+            4: "\n<function=f>\n</function>",
+            10: " strip the </think> tag",
+            11: "</",
+            12: "tool_call>",
+            close: TOOL_CALL_CLOSE,
+            call: TOOL_CALL_OPEN,
+            think_end: THINK_END,
+        }
+        tokenizer = TextTokenizer(texts)
+        policy = ToolPolicy(
+            schemas={"f": {"type": "object"}},
+            required=False,
+            parallel=True,
+            strict=frozenset(),
+            constrained=False,
+        )
+        for token_ids, reasoning, expected in (
+            ([1, call, 4, 10, 2, think_end, 1], "a strip the </think> tagb", 3),
+            ([1, call, 4, 11, 12, 2, think_end, 1], "a</tool_call>b", 4),
+        ):
+            with self.subTest(token_ids=token_ids):
+                splitter = ReasoningSplitter(True, True, QWEN)
+                projector = StreamingToolCallProjector(policy, "x", syntax=QWEN_XML)
+                read = []
+                streamer = backend_api.CallbackStreamer(
+                    tokenizer,
+                    lambda text: read.extend(self.read(splitter, projector, text)),
+                    tags=QWEN.tags,
+                )
+                streamer.put_tokens(token_ids)
+                streamer.end()
+                read += [*splitter.finish(), *projector.finish(False)[2]]
+                self.assertEqual(
+                    unmark(
+                        "".join(
+                            text for kind, text in read if kind == "reasoning_content"
+                        )
+                    ),
+                    reasoning,
+                )
+                self.assertEqual(
+                    (
+                        streamer.count_reasoning_tokens(QWEN, True, True),
+                        streamer.reasoning_open(QWEN, True, True),
+                    ),
+                    (expected, False),
+                )
+
     @staticmethod
     def read(splitter, projector, text):
         for field, piece in splitter.put(text):
@@ -2406,14 +2450,7 @@ class CallbackStreamerTests(unittest.TestCase):
             for index, token in enumerate(token_ids)
             if token in (budget.end[-1], budget.also_ends)
         )
-        streamer = backend_api.CallbackStreamer(
-            SimpleNamespace(
-                backend_tokenizer=None,
-                decode=lambda ids: "".join(texts[token] for token in ids),
-            ),
-            lambda *_: None,
-        )
-        streamer.token_ids = token_ids
+        streamer = streamed(TextTokenizer(texts), token_ids)
         splitter = ReasoningSplitter(True, True, QWEN)
         parts = [part for token in token_ids for part in splitter.put(texts[token])]
         self.assertEqual(

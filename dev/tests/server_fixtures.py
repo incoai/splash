@@ -127,6 +127,27 @@ def byte_backend(fragments):
     return backend
 
 
+class TextTokenizer:
+    """A tokenizer whose tokens are `texts`' values by their IDs, which a
+    CallbackStreamer streams and decodes as it does a model's."""
+
+    def __init__(self, texts):
+        self.texts = texts
+        self.backend_tokenizer = byte_backend(texts)
+
+    def decode(self, token_ids, **_options):
+        return "".join(self.texts[token] for token in token_ids)
+
+
+def streamed(tokenizer, token_ids, tags=()):
+    """The CallbackStreamer of an output of token_ids that ended, through
+    `tokenizer`, its chat format's `tags` read as tags."""
+    streamer = backend_api.CallbackStreamer(tokenizer, lambda _text: None, tags=tags)
+    streamer.put_tokens(token_ids)
+    streamer.end()
+    return streamer
+
+
 def grammar_tokenizers():
     """A tokenizer with a token per byte, the call and thinking delimiters
     and <eos>, and its llguidance tokenizer, to compile and match grammars."""
@@ -1024,10 +1045,7 @@ def main_args(**overrides):
             "persistent_cache": False,
             "cache_dir": None,
             "decode_share": None,
-            "decode_gap": 500,
-            "decode_cycle_bound": None,
-            "prefill_fixed_share": 0.125,
-            "long_prompt_share": 0.35,
+            "decode_gap": serve_options.DEFAULT_DECODE_GAP_MS,
             "gpu_share": 100,
             "max_concurrent_requests": serve_options.DEFAULT_CONCURRENT_REQUESTS,
             "disable_ane": False,
@@ -1038,7 +1056,9 @@ def main_args(**overrides):
             "max_image_pixels": images.MAX_PIXELS,
             "request_timeout": None,
             "shutdown_timeout": serve_options.DEFAULT_SHUTDOWN_TIMEOUT,
-            "queue_size": 1,
+            # The fewest the start admits beside the default lanes: a size below
+            # them is raised, with a warning (serve_options.queue_size).
+            "queue_size": serve_options.DEFAULT_CONCURRENT_REQUESTS,
             "host": "127.0.0.1",
             "allowed_host": [],
             "allowed_origin": [],

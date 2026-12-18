@@ -749,9 +749,9 @@ class GgufMetadataTests(unittest.TestCase):
         # An assembly made before 1.7.4 records nothing of --weights.
         build = assembly.build
 
-        def older(models_root, record, files):
+        def older(models_root, record, files, **options):
             del record["quantizable_weights"]
-            return build(models_root, record, files)
+            return build(models_root, record, files, **options)
 
         with mock.patch.object(assembly, "build", older):
             self.prepare(chosen)

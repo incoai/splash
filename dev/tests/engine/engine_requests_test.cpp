@@ -442,15 +442,11 @@ void testLateSiblingBoundaryNeedsAWholeDraftWindow() {
     std::iota(result.begin() + shared, result.end(), first);
     return result;
   };
-  // Its replay point, which a second ask resumes from and so keeps
-  // (Engine::Request::keepsReplayPoint), is where the producer resumes, and
-  // another conversation's KV goes on with the prompt to 6400, where the
-  // producer plans a junction; that conversation's checkpoint at 4096 is
-  // evicted.
-  for (const uint64_t ask : {1, 8}) {
-    engine.submit(request(ask, std::vector<uint32_t>(prompt.begin(), prompt.begin() + 1057)));
-    h.runUntilIdle();
-  }
+  // Its replay point is where the producer resumes, and another
+  // conversation's KV goes on with the prompt to 6400, where the producer
+  // plans a junction; that conversation's checkpoint at 4096 is evicted.
+  engine.submit(request(1, std::vector<uint32_t>(prompt.begin(), prompt.begin() + 1057)));
+  h.runUntilIdle();
   engine.submit(request(2, branch(6400, 900'000)));
   h.runUntilIdle();
   require(test::evictStep(resources).gave() &&
@@ -494,7 +490,7 @@ void testLateSiblingBoundaryNeedsAWholeDraftWindow() {
               start(7) == 8192,
           "a late sibling did not resume from the producer's state it shares");
   const auto counters = engine.snapshot();
-  require(counters.checkpointPublications == 2 && events.completedCount == 8 &&
+  require(counters.checkpointPublications == 2 && events.completedCount == 7 &&
               events.failedCount == 0 &&
               resources.lookup(branch(8192, 2'000'000), {}).resumeBoundary() == 8192,
           "the checkpoint a late sibling shares was not published as a junction");
@@ -812,10 +808,9 @@ void reclaimUpToInUse(engine::Cache &cache) {
 
 // A request keeps its reply's state at the last whole page of the tokens its
 // KV holds, which its decode captured where it crossed that page: a
-// checkpoint beside the prompt's replay point, a checkpoint too as the
-// request went on from no state, which its conversation's next turn resumes
-// from. On a model that captures no state in decode, the next turn resumes at
-// the prompt's replay point, and decode captures nothing.
+// checkpoint beside the prompt's replay point, which its conversation's next
+// turn resumes from. On a model that captures no state in decode, the next
+// turn resumes at the prompt's replay point, and decode captures nothing.
 void testReplyStateResumesTheNextTurn() {
   const auto nextStart = [](bool decodeStateCaptures) {
     test::EngineHarness h({.pages = 32});
@@ -838,7 +833,7 @@ void testReplyStateResumesTheNextTurn() {
                 (kept ? Captures{{128, 128}, {160, 160}} : Captures{}),
             "decode did not capture the state of each page it crossed, and only then");
     const StateCacheSnapshot cached = resources.snapshot().stateCache;
-    require(cached.entries == (kept ? 2U : 1U) && cached.checkpointEntries == cached.entries,
+    require(cached.entries == (kept ? 2U : 1U) && cached.checkpointEntries == (kept ? 1U : 0U),
             "the reply's state was not a checkpoint beside the replay point");
     engine.submit(conversationTurn(2, nextTurn(prompt, 70), 1));
     tickUntil(h, now, [&] { return idle(engine); }, "the next turn did not complete");
@@ -1017,9 +1012,8 @@ void testRunningReplyCheckpointIsDropped() {
 }
 
 // A reply that is cancelled or fails keeps its last rolling checkpoint,
-// opportunistic as any reply's, beside its prompt's replay point, a
-// checkpoint too as the request went on from no state: a next prompt that
-// renders back the tokens up to it resumes there.
+// opportunistic as any reply's, beside its prompt's replay point: a next
+// prompt that renders back the tokens up to it resumes there.
 void testEndedReplyKeepsItsLastCheckpoint() {
   for (const bool fails : {false, true}) {
     test::EngineHarness h({.pages = 32});
@@ -1043,7 +1037,7 @@ void testEndedReplyKeepsItsLastCheckpoint() {
     require(events.failedCount == (fails ? 1U : 0U) && events.completedCount == (fails ? 0U : 1U),
             "the reply did not end as it should");
     const StateCacheSnapshot cached = h.cache.snapshot().stateCache;
-    require(cached.entries == 2 && cached.checkpointEntries == 2,
+    require(cached.entries == 2 && cached.checkpointEntries == 1,
             "the ended reply did not keep its last checkpoint beside the replay point");
     const auto emitted = static_cast<uint32_t>(events.outputs[1].size());
     const uint32_t last = decodeCaptures(executor, 1, 97).back().first;
@@ -1119,8 +1113,6 @@ void testASecondConversationResumesAtAShortHeadWhateverTheFirstMessage() {
 // The head's state keeps the lane's last prefill checkpoint below it cached, at 2,048, one more cached state beside the
 // head's and the replay point's, and the second conversation resumes there instead of at 0. One whose head's state lies
 // below its first difference (2,990 tokens, the state at 2,976) resumes at the head. With decode captures and without.
-// The replay point, under WriteBehind::kMinimumTokens past the head of a request that went on from no state, rests a
-// checkpoint too.
 void testAConversationWhoseHeadEndsDifferentlyResumesBelowIt() {
   constexpr uint32_t kCheckpoint = 2048;
   for (const bool captures : {false, true})
@@ -1152,7 +1144,7 @@ void testAConversationWhoseHeadEndsDifferentlyResumesBelowIt() {
                                                      std::to_string(h.events.starts.back()) + ", not " +
                                                      std::to_string(resumed));
       // Without reply states, the first conversation left the checkpoint, the head's state and the replay point.
-      require(captures || (cached.entries == 3 && cached.checkpointEntries == 2),
+      require(captures || (cached.entries == 3 && cached.checkpointEntries == 1),
               variant + ": the head's state did not keep the checkpoint below it beside the replay point");
     }
 }
@@ -1334,8 +1326,7 @@ void testReplyCheckpointsAreNotWrittenAtTheWall() {
 
 // A completed reply's state stays opportunistic unless its request resumed
 // through a reply's: an unrelated request's growth at the wall drops it
-// rather than writing it to the SSD tier, as it drops the prompt's replay
-// point of a request that went on from no state.
+// rather than writing it to the SSD tier.
 void testCompletedReplyStateIsDroppedAtTheWall() {
   test::EngineHarness h({.pages = 64, .extentPages = 1});
   h.storage.budgetPages = 26;
@@ -1354,8 +1345,7 @@ void testCompletedReplyStateIsDroppedAtTheWall() {
   engine.submit(request(3, other));
   tickUntil(h, now, [&] { return idle(engine); }, "the other request did not complete");
   const StateCacheSnapshot cached = h.cache.snapshot().stateCache;
-  require(ended.checkpointEntries == 2 && cached.offloads == ended.offloads &&
-              cached.checkpointEvictions == ended.checkpointEvictions + ended.checkpointEntries,
+  require(cached.offloads == ended.offloads && cached.checkpointEvictions == ended.checkpointEvictions + 1,
           "reclaim wrote a reply's state no request resumed from rather than dropping it");
 }
 
@@ -1364,9 +1354,8 @@ void testCompletedReplyStateIsDroppedAtTheWall() {
 // back, whatever the reply's length. Turns of 2,100 tokens each, every one
 // rendering the reply before it back unless it says otherwise, with a
 // reclaim of every state after some. Turn 1's reply, which no prompt
-// rendered back yet, is opportunistic, and so is its prompt's replay point
-// at 64, as turn 1 went on from no state: a reclaim drops both, and turn 2
-// starts cold. Turn 2 rendered it back,
+// rendered back yet, is opportunistic: a reclaim drops it, and turn 2
+// resumes from its prompt's replay point at 64. Turn 2 rendered it back,
 // whether it resumed from it at 2,176 or its match only reached its blocks,
 // so it keeps its own, which turn 3 resumes from at 4,320 after a reclaim,
 // restored from the SSD tier; so does turn 3, for turn 4 at 6,464. A turn 2
@@ -1402,10 +1391,10 @@ void testRepliesAreKeptOnceAConversationRendersThemBack() {
     return h.events.starts;
   };
   using Starts = std::vector<uint32_t>;
-  require(starts(2100, {true}) == Starts{0, 0}, "a reclaim wrote a reply's state no prompt rendered back");
+  require(starts(2100, {true}) == Starts{0, 64}, "a reclaim wrote a reply's state no prompt rendered back");
   require(starts(2100, {false, true}) == Starts{0, 2176, 4320},
           "a reclaim dropped the reply's state of a turn that resumed through a reply's");
-  require(starts(2100, {true, true}) == Starts{0, 0, 4320},
+  require(starts(2100, {true, true}) == Starts{0, 64, 4320},
           "a reclaim dropped the reply's state of a turn whose match reached a reply's blocks");
   require(starts(2100, {false, false, true}) == Starts{0, 2176, 4320, 6464},
           "a reclaim dropped the reply's state of a turn that resumed through a kept one");
@@ -1416,9 +1405,7 @@ void testRepliesAreKeptOnceAConversationRendersThemBack() {
 }
 
 // A harness at the memory wall: the governor's limit leaves room, KV pages of 16 bytes and states of 64, that the
-// replay points of 20 earlier conversations fill, so that no state's buffers come free but those a claim takes. Each
-// conversation asks its turn twice: the second resumes at the first's replay point, so it keeps the point ordinary
-// (Engine::Request::keepsReplayPoint), where a request that went on from no state leaves an opportunistic checkpoint.
+// replay points of 20 earlier conversations fill, so that no state's buffers come free but those a claim takes.
 struct AtTheWall final {
   // Without an SSD tier, a reclaim drops an ordinary state rather than write it.
   explicit AtTheWall(bool tier = true) {
@@ -1429,8 +1416,7 @@ struct AtTheWall final {
     h.model.restoreControl->ready = true;
     h.model.decodeFinishes = false;
     for (uint64_t id = 100; id < 120; ++id)
-      for (const uint64_t ask : {id, id + 20})
-        static_cast<void>(converse(ask, std::vector<uint32_t>(72, static_cast<uint32_t>(900 + id)), 1));
+      static_cast<void>(converse(id, std::vector<uint32_t>(72, static_cast<uint32_t>(900 + id)), 1));
     require(h.governor->snapshot().headroomBytes < 64, "fixture: the room still holds a state");
   }
   // Request `id`, `prompt` and a reply of `output` tokens to its end, at its output limit or by a stop token;
@@ -1614,85 +1600,6 @@ void testClientsThatRenderRepliesBackAndOthersAreJudgedApart() {
   static_cast<void>(wall.converse(5, nextTurn(std::vector<uint32_t>(a.begin(), a.begin() + 401), 300), 1));
   require(h.events.starts.back() == 672,
           "A's next turn resumed at " + std::to_string(h.events.starts.back()) + ", not after its reply");
-}
-
-// One-shots at the memory wall: 40 distinct prompts that go on from no state, twice what the wall holds. Each rests
-// its prompt's replay point (64) as an opportunistic checkpoint, which claims take first and never write, so a
-// conversation that renders its replies back keeps its second reply's last state (672), never looked up meanwhile,
-// and its third turn resumes there. With an SSD tier, no one-shot's point is written.
-void testOneShotsDoNotDisplaceAConversationAtTheWall() {
-  for (const bool tier : {false, true}) {
-    AtTheWall wall(tier);
-    test::EngineHarness &h = wall.h;
-    const std::string variant = tier ? "with an SSD tier: " : "without an SSD tier: ";
-    static_cast<void>(wall.converse(1, tokensFrom(1), 300));
-    const std::vector<uint32_t> a = wall.converse(2, nextTurn(tokensFrom(1), 300), 300);
-    const uint64_t aState = test::stateAt(h.cache, a, 672);
-    require(aState && !h.cache.checkpointState(aState), variant + "fixture: A's reply did not end ordinary");
-    const uint64_t offloads = h.cache.snapshot().stateCache.offloads;
-    for (uint64_t id = 200; id < 240; ++id) {
-      const std::vector<uint32_t> prompt(72, static_cast<uint32_t>(id));
-      static_cast<void>(wall.converse(id, prompt, 1));
-      const uint64_t point = test::stateAt(h.cache, prompt, 64);
-      require(point && h.cache.checkpointState(point), variant + "a one-shot's replay point rested ordinary");
-    }
-    require(h.cache.snapshot().stateCache.offloads == offloads, variant + "a reclaim wrote a one-shot's replay point");
-    require(h.cache.stateResident(aState), variant + "the one-shots displaced A's reply state");
-    static_cast<void>(wall.converse(3, nextTurn(std::vector<uint32_t>(a.begin(), a.begin() + 401), 300), 1));
-    require(h.events.starts.back() == 672,
-            variant + "A's next turn resumed at " + std::to_string(h.events.starts.back()) + ", not after its reply");
-  }
-}
-
-// A short message after a head of 64 tokens leaves the prompt's replay point inside the head's last page: the point
-// is the head's state, which new conversations start from, and rests ordinary though its request went on from no
-// state. A new conversation sharing the head resumes there after 40 one-shots at the memory wall.
-void testAShortRequestAtItsHeadLeavesTheHeadOrdinary() {
-  AtTheWall wall(false);
-  test::EngineHarness &h = wall.h;
-  const auto atTheHead = [&](uint64_t id, uint32_t message) {
-    std::vector<uint32_t> prompt = tokensFrom(1, 64);
-    prompt.resize(72, message);
-    EngineRequest turn = conversationTurn(id, prompt, 1);
-    turn.headTokens = 64;
-    turn.deadlineMilliseconds = 1e9;
-    h.engine.submit(std::move(turn));
-    h.runUntil([&] { return h.events.usage.contains(id); }, "the request did not complete");
-    return prompt;
-  };
-  const uint64_t head = test::stateAt(h.cache, atTheHead(1, 7000), 64);
-  require(head && !h.cache.checkpointState(head), "a request at its head left the head's state a checkpoint");
-  for (uint64_t id = 200; id < 240; ++id)
-    static_cast<void>(wall.converse(id, std::vector<uint32_t>(72, static_cast<uint32_t>(id)), 1));
-  static_cast<void>(atTheHead(2, 7001));
-  require(h.events.starts.back() == 64, "a new conversation sharing the head resumed at " +
-                                            std::to_string(h.events.starts.back()) + ", not at the head's state (64)");
-}
-
-// A first turn whose prompt's replay point lies WriteBehind::kMinimumTokens or more past its head rests that point
-// ordinary though it went on from no state: recomputing it would cost more than writing it. With no SSD tier, a
-// 2,100-token first turn and then 40 one-shots at the memory wall leave its point (2,080), where its second turn
-// resumes.
-void testALongFirstTurnKeepsItsPointWithoutATier() {
-  test::EngineHarness h{{.pages = 1024, .pageBytes = 16, .extentPages = 4, .memory = test::FakeMemory::Config{},
-                         .limits = {.limitBytes = 2560}}};
-  h.model.decodeFinishes = false;
-  const auto converse = [&](uint64_t id, const std::vector<uint32_t> &prompt) {
-    EngineRequest turn = conversationTurn(id, prompt, 1);
-    turn.deadlineMilliseconds = 1e9;
-    h.engine.submit(std::move(turn));
-    h.runUntil([&] { return h.events.usage.contains(id); }, "a turn did not complete");
-  };
-  const std::vector<uint32_t> first = tokensFrom(1, 2100);
-  converse(1, first);
-  const uint64_t point = test::stateAt(h.cache, first, 2080);
-  require(point && !h.cache.checkpointState(point), "a long first turn's replay point rested a checkpoint");
-  for (uint64_t id = 200; id < 240; ++id)
-    converse(id, std::vector<uint32_t>(72, static_cast<uint32_t>(id)));
-  require(h.cache.snapshot().stateCache.evictions > 0, "fixture: the one-shots did not reach the memory wall");
-  converse(2, nextTurn(first, 1));
-  require(h.events.starts.back() == 2080, "the second turn resumed at " + std::to_string(h.events.starts.back()) +
-                                              ", not at the first turn's replay point (2,080)");
 }
 
 // A conversation that renders its replies back, then asks for its last turn
@@ -1923,11 +1830,10 @@ void testReplyCaptureReusesACheckpointAsItIs() {
 // A capture at a page that holds an opportunistic reply's state reuses it as
 // it is: after an identical retry of a turn whose reply no prompt rendered
 // back (2,100 tokens), which reaches the turn's last state at 2,176 again, a
-// reclaim drops that state as it does after the turn alone, writing no copy
-// of it to the SSD tier, though it writes the replay point the retry went on
-// from and so kept.
+// reclaim drops that state as it does after the turn alone, and writes no
+// more to the SSD tier.
 void testRetryLeavesAnOpportunisticReplyOpportunistic() {
-  for (const uint64_t turns : {1, 2}) {
+  const auto reclaimed = [](uint64_t turns) {
     test::EngineHarness h({.pages = 512});
     Executor &executor = h.model;
     engine::Engine &engine = h.engine;
@@ -1947,21 +1853,17 @@ void testRetryLeavesAnOpportunisticReplyOpportunistic() {
                                   return capture.requestId == turns && capture.tokens == 2176;
                                 }),
             "a turn did not reach its reply's last page");
-    std::vector<uint32_t> reply = prompt;
-    reply.resize(prompt.size() + 2100, 42);
-    require(static_cast<bool>(h.cache.checkpointState(test::stateAt(h.cache, reply, 2176))),
-            "fixture: the reply's state is no checkpoint");
     reclaimUpToInUse(h.cache);
-    require(!test::stateAt(h.cache, reply, 2176),
-            turns == 1 ? "a reclaim kept a reply's state no prompt rendered back"
-                       : "a retry's capture made an opportunistic reply's state one a reclaim keeps and writes");
-  }
+    return h.cache.snapshot().stateCache;
+  };
+  const StateCacheSnapshot alone = reclaimed(1), retried = reclaimed(2);
+  require(alone.checkpointEvictions == 1 && retried.checkpointEvictions == alone.checkpointEvictions &&
+              retried.checkpointEntries == alone.checkpointEntries && retried.offloads == alone.offloads,
+          "a retry's capture made an opportunistic reply's state one a reclaim keeps and writes");
 }
 
 // A reply cancelled at the wall leaves its last checkpoint opportunistic, as
-// a completed one does, beside its prompt's replay point, a checkpoint too as
-// the request went on from no state: reclaim drops both rather than writing
-// them.
+// a completed one does: reclaim drops it rather than writing it.
 void testEndedReplyCheckpointIsDroppedAtTheWall() {
   test::EngineHarness h({.pages = 64, .extentPages = 1});
   h.storage.budgetPages = 26;
@@ -1977,11 +1879,10 @@ void testEndedReplyCheckpointIsDroppedAtTheWall() {
   engine.cancel(2, 0.0);
   tickUntil(h, now, [&] { return idle(engine); }, "the reply did not end");
   const StateCacheSnapshot ended = h.cache.snapshot().stateCache;
-  require(ended.checkpointEntries == 2, "the cancelled reply left no checkpoint");
+  require(ended.checkpointEntries == 1, "the cancelled reply left no checkpoint");
   reclaimUpToInUse(h.cache);
   const StateCacheSnapshot cached = h.cache.snapshot().stateCache;
-  require(cached.checkpointEvictions == ended.checkpointEvictions + 2 && cached.checkpointEntries == 0 &&
-              cached.offloads == ended.offloads,
+  require(cached.checkpointEvictions == ended.checkpointEvictions + 1 && cached.checkpointEntries == 0,
           "reclaim wrote an ended reply's checkpoint rather than dropping it");
 }
 
@@ -3909,9 +3810,6 @@ std::span<const test::TestCase> requestsTests() {
        testAReplyWithNoStateShowsItsConversationRendersRepliesBack},
       {"testClientsThatRenderRepliesBackAndOthersAreJudgedApart",
        testClientsThatRenderRepliesBackAndOthersAreJudgedApart},
-      {"testOneShotsDoNotDisplaceAConversationAtTheWall", testOneShotsDoNotDisplaceAConversationAtTheWall},
-      {"testAShortRequestAtItsHeadLeavesTheHeadOrdinary", testAShortRequestAtItsHeadLeavesTheHeadOrdinary},
-      {"testALongFirstTurnKeepsItsPointWithoutATier", testALongFirstTurnKeepsItsPointWithoutATier},
       {"testARepeatedTurnResumesAtItsReplayPointAtTheWall", testARepeatedTurnResumesAtItsReplayPointAtTheWall},
       {"testAReplysLastStateIsOrdinaryOnlyPastTheBlockItSharesWithItsPrompt",
        testAReplysLastStateIsOrdinaryOnlyPastTheBlockItSharesWithItsPrompt},

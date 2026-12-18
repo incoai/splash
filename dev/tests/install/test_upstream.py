@@ -2383,8 +2383,10 @@ class UpstreamTest(unittest.TestCase):
         pinned = selection(self.root, revision="a" * 40)
         build = assembly.build
 
-        def renamed(models_root, record, files):
-            return build(models_root, record | {"family": "Qwen3.7-27B"}, files)
+        def renamed(models_root, record, files, **options):
+            return build(
+                models_root, record | {"family": "Qwen3.7-27B"}, files, **options
+            )
 
         with mock.patch.object(assembly, "build", renamed):
             self.prepare(pinned)
@@ -3122,11 +3124,13 @@ class UpstreamTest(unittest.TestCase):
         self.assertEqual(freed, [0])
         assembly.verify(checkout.link, full=True)
 
-    def test_a_models_root_that_cannot_be_looked_at_keeps_only_what_it_pins(self):
+    def test_a_models_root_that_cannot_be_looked_at_keeps_every_file(self):
         # The app cannot look into the checkout's folder, as where macOS
         # keeps it out: the checkout's pin of the target keeps that snapshot,
-        # and the app's removal frees the draft's, which the checkout does
-        # not pin, blobs and all, without a warning.
+        # and the draft's, which the checkout links without a pin, stays too,
+        # as nothing shows the checkout does not link it. The app's removal
+        # frees nothing, without a warning; once the checkout can be looked
+        # at, its own removal frees the files of both.
         fake = fake_hub(self, self.cache)
         checkout = selection(self.root / "checkout")
         app = selection(self.root / "app")
@@ -3134,14 +3138,54 @@ class UpstreamTest(unittest.TestCase):
         self.prepare(app)
         draft = fake.snapshot(DENSE.draft_repo, DRAFT_COMMIT)
         hub.pinned(draft, checkout.link).unlink()
-        size = blob_bytes(self.cache, DENSE.draft_repo)
+        size = blob_bytes(self.cache)
         (self.root / "checkout").chmod(0)
         self.addCleanup((self.root / "checkout").chmod, 0o755)
         with contextlib.redirect_stderr(io.StringIO()) as warnings:
-            self.assertEqual(self.remove(app), size)
+            self.assertEqual(self.remove(app), 0)
         self.assertEqual(warnings.getvalue(), "")
-        self.assertFalse(draft.parent.parent.exists())
-        self.assertTrue(any(fake.snapshot(MODEL, "a" * 40).iterdir()))
+        (self.root / "checkout").chmod(0o755)
+        assembly.verify(checkout.link, full=True)
+        self.assertEqual(self.remove(checkout), size)
+        self.assertEqual(list(self.cache.iterdir()), [])
+
+    def test_a_removal_keeps_what_another_models_root_links_without_a_pin(self):
+        # The app installed the model with a release whose pins are lost, or
+        # links its files as local files, which nothing pins: only the record
+        # of its links (hub.record_owner) names its models root. A checkout
+        # installs the same model and removes it, then installs it again and
+        # updates it to another commit: neither frees a file the app links.
+        fake = fake_hub(self, self.cache)
+        app = selection(self.root / "app")
+        checkout = selection(self.root / "checkout")
+        self.prepare(app)
+        for ref in self.cache.glob("*/refs/splash/*/*"):
+            hub.unpin(ref)
+        self.prepare(checkout)
+        self.assertEqual(self.remove(checkout), 0)
+        assembly.verify(app.link, full=True)
+        self.prepare(checkout)
+        fake.publish(MODEL, "b" * 40, lambda p: mlx_target(p, DENSE))
+        self.prepare(checkout)
+        assembly.verify(app.link, full=True)
+
+    def test_a_removal_keeps_what_the_app_links_without_a_pin_or_a_record(self):
+        # The app's models root, beside the records of whose each pin is,
+        # holds an installation an earlier release made that left neither a
+        # pin nor a record: a checkout's removal of the same model keeps its
+        # files all the same.
+        fake_hub(self, self.cache)
+        app = selection(self.root)
+        checkout = selection(self.root / "checkout")
+        self.prepare(app)
+        apps = pin_owners(self.cache).parent / "models"
+        self.assertTrue(os.path.samefile(app.models_root, apps))
+        for ref in self.cache.glob("*/refs/splash/*/*"):
+            hub.unpin(ref)
+        shutil.rmtree(pin_owners(self.cache))
+        self.prepare(checkout)
+        self.assertEqual(self.remove(checkout), 0)
+        assembly.verify(app.link, full=True)
 
     def test_another_spelling_of_a_selection_pins_as_its_link_does(self):
         """A case-insensitive volume (APFS) finds a selection link by its

@@ -106,7 +106,9 @@ another keeps for each file it still links unchanged in path, size and
 modification time, so only a new or changed file is read for it, before the
 installation lock is taken. A file's change time is not recorded: it also
 moves when only the file's attributes change (an extended attribute, a
-permission, another link).
+permission, another link). An earlier release's record, which holds it, is
+read without it, so the same files keep the assembly that release built, and
+its directory.
 
 Installation resolves each source's revision to a commit once, downloads by
 that commit and records it in `model.json`, so a repository update cannot mix
@@ -737,10 +739,9 @@ ms at the default share of 0.5 and G of 500 ms), and a cycle longer than that
 clears the debt and keeps nothing over: an unbounded 1 s cycle after each
 G-long unit leaves prefill a third of the time where its share gives it two
 thirds, and one bounded at G, its cost as predicted, about a half or more;
-after a shorter unit it can keep less. The bound is a knob of its own,
-`--decode-cycle-bound`, G's value unless it is given and apart from G, which
-sizes prefill's units, so that either moves without the other; `off` takes
-it away. With no such prefill waiting a cycle takes the rows its costs
+after a shorter unit it can keep less. The bound is G, so a smaller
+`--decode-gap` shortens the cycles beside a prompt as well as its units.
+With no such prefill waiting a cycle takes the rows its costs
 choose. Beside one, the bound binds at any lanes where a cycle's predicted
 cost passes it, at one to eight lanes too on a long history or a slower Mac;
 `--verify-rows all`'s cycles, those of a lane count no table prices, and
@@ -2777,8 +2778,17 @@ above it are not held back. It holds the room from its first refusal that
 waited, for the resource wait's limit, and only while it is retried;
 meanwhile a lane below it leaves a command where it would take what is held,
 ends one at a state boundary past which it would, and runs within what it
-holds. `/status` reports the waiting claims and the bytes transfers will
-return under `memory_governor.claims` and `owed`, and each account of the
+holds. Within one priority one claim holds room out of that order: a decoding
+lane's KV growth holds room ahead of prefill and starts, whatever arrived
+first, and they hold none against it (`MemoryLedger::heldBytes`). A stream
+stalls while its growth waits, where a prompt or a start only waits a little
+longer: behind the waiting chunks of a cold prompt that had waited for memory,
+and so ranked above every later lane, three streams on the 48 GB Mac at a
+26 GB limit each waited 17-20 s, a whole 16K prefill, in one gap. So a request
+that has waited may wait for the growth of a lane sent after it, which the
+lane's next pages end, though it never yields to one: the order in which
+lanes yield is the rank's. `/status` reports the waiting claims and the bytes
+transfers will return under `memory_governor.claims` and `owed`, and each account of the
 ledger under `memory_governor.accounts`.
 
 The host's rule weighs each claim against the host's headroom: its spare
@@ -2833,8 +2843,8 @@ take is skipped, not a stop:
    back, not at the idle release. The period has no option of its own: a
    shorter one would give back the buffers of conversations the cache takes as
    going on, a longer one keep them for conversations it takes as paused.
-2. Cached units that free memory now (copied, dead or needing no write, an
-   opportunistic state among them), in the cache's one order
+2. Cached units that free memory now (copied, dead or needing no write, a
+   reply's opportunistic state among them), in the cache's one order
    (`Cache::walkFor`).
 3. Caches the model rebuilds on use: the vision encoder's scratch, images'
    encoded rows, idle history staging, the SSD cache's state staging while
@@ -2883,7 +2893,7 @@ every source of units reads (`MemoryLedger::Order`, `Cache::walkFor`):
 | `InService`, can wait | yes | yes | yes | yes | its own, and its priority's or lower | yes | yes | yes | where it reaches them | last, for KV |
 | `InService`, immediate | yes | no | yes | no | no | no | yes | yes | no | no |
 | `Start`, can wait | yes | yes | yes | no | its priority's or lower | no | yes | yes | no | no |
-| `Start`, immediate exchange | yes | no | yes | no | no | no | yes | no | no | no |
+| `Start`, immediate exchange | yes | once landed: its write starts and the start retries | yes | no | no | no | yes | no | no | no |
 | `Optional` of a request | yes | no | yes | no | no | no | yes | no | no | no |
 | `Optional` KV its lane takes anyway (`laneNeeds`) | yes | no | yes | no | its own | no | yes | no | no | no |
 | `Optional` of the engine's own, of no request | no | no | no | no | no | no | no | no | no | no |
@@ -2900,6 +2910,26 @@ refusals. The cache must cover the buffer and the lanes' projected
 growth, including verify scratch. The start pays for its extra KV extents
 and any new prompt replay state up front. Only the remaining freed bytes
 can fund the retry, within the engine's limit.
+
+The exchange takes only cache that leaves at no loss: a copied page or
+state, a dead leaf, a reply's opportunistic state. It is all or nothing:
+short of the whole payment it takes none of it. Cache that would pay once
+written is written first (`MemoryGovernor::exchangeFits`,
+`Cache::writeAhead`): the uncopied leaves a state restores through, the
+oldest first, each with the chain above it that leaves with it, as far as
+the exchange lacks. The start is short meanwhile, as any refused start:
+counted in the host's deficit, holding nothing, and retried as the writes
+land, when their pages and the copied pages above them free at once. A leaf
+the tier cannot write goes as for any claim. Until 1.9.0 the exchange
+dropped such leaves instead, with the states that restore through them:
+under macOS's warning the host admits no start, so only the exchange funds
+a lane, and it could not wait for a write. That drop took the newest KV of
+conversations between two turns, which no request names until the next
+turn arrives: on a 24 GB M6 mini, 32 agent conversations on
+Qwen3.6-35B-A3B lost the last 1,000 tokens of 83 of 352 turns, each to
+save a write of about 10 MiB that lands in milliseconds. With a persistent
+cache, and for a target whose requests may spill, the drop was off, and a
+start under the warning beside such leaves waited for a lane to end.
 
 For a sliding window, admission counts every projected block with its
 window unit. Without a writable SSD tier, a request with no restored
@@ -2962,11 +2992,11 @@ takes (8.5 s for Qwen3.8-27B at Q8_0): while it holds no request, each control
 pass is the host's pass for the whole cache, certain reuse too
 (`MemoryGovernor::setReleased`), repeated as its writes land, so an idle engine
 gives back its cache as well as its weights. Every state a reclaim takes
-from RAM, but an opportunistic state, a reply's or a replay point's no request
-kept (below), is written to the SSD cache first while the tier takes the write,
-with the KV it restores through, so a resume point or a queued chain that goes
-keeps its SSD copy: its turn starts with a restore read rather than a prefill.
-With no SSD cache it is dropped and prefilled again.
+from RAM, but a reply's opportunistic state
+(below), is written to the SSD cache first while the tier takes the write, with
+the KV it restores through, so a resume point or a queued chain that goes keeps
+its SSD copy: its turn starts with a restore read rather than a prefill. With
+no SSD cache it is dropped and prefilled again.
 
 The engine's own optional work (the Index runway's refill with no Spill lane in
 service) takes no unit at all: its rights are the
@@ -2979,9 +3009,7 @@ claim, the start's or a weights restore's, takes nothing: it is a class of the
 host's rule only (`MemoryGovernor::HostRule::admits`).
 
 **Whole or streamed** (`planParts` in
-`runtime/engine/StreamedMemoryPlan.cpp`). The stores are sized beside a
-context, `--max-context` or else the allowance's, whose Spill request's floors
-a spill-capable target's floors hold. Under auto, the routed experts load
+`runtime/engine/StreamedMemoryPlan.cpp`). Under auto, the routed experts load
 whole only where the budget leaves the floors, all of them, the KV allowance
 and the PLE table's share, and otherwise stream through what those leave. The
 PLE table streams through what the allowance leaves, up to its share, however
@@ -2990,16 +3018,8 @@ share and the budget holds it beside the allowance. The
 allowance is the KV of the first 64K tokens, or of the model's window where
 that is less, with their speculative rows, in the whole extents one request's
 capacity takes; `--max-context` replaces it where set, a spill-capable
-target's up to 64K, whose floors of a longer context hold the allowance in
-what they take past those of 64K tokens: the plan keeps the larger of the
-two, not their sum. A larger budget therefore never serves a shorter context
-([memory and context](server.md#memory-and-context)). `planStreamedMemory`
-then plans again with each store as it loads, as the engine's plan charges
-it, for the spill plan of the context served beside them: without
-`--max-context`, the longest the rest holds (`KvSpillPlan::memoryTokens`,
-the engine's `ContextBounds::spilled`), which leaves a `--sparse-kv-memory`
-target its room. The arenas a start plans hold sharded selection's scratch
-where `--max-context`, or the model's window without one, passes 128K tokens.
+target's up to 64K. A larger budget therefore never serves a shorter context
+([memory and context](server.md#memory-and-context)).
 
 **Store floor and regrowth** (`expertFloorShare` in
 `runtime/engine/StreamedMemoryPlan.hpp`, `MemoryLedger::grow`). The expert
@@ -3220,9 +3240,8 @@ units that free now past an uncopied one before it waits for that unit's
 write, which stays at the head for copies ahead of need to make.
 
 Reclaim writes every state it evicts to the SSD cache, checkpoints and points
-a conversation went on from too, but an opportunistic state, a reply's or a
-replay point's no request kept, which it drops, and the SSD cache keeps them by
-its own LRU.
+a conversation went on from too, but a reply's opportunistic state, which it
+drops, and the SSD cache keeps them by its own LRU.
 A state's write copies it into the one staging buffer, so while no other write
 holds that buffer its RAM frees at once, and with it the blocks of its chain
 that already have a copy; a claim that cannot wait takes it too. What frees
@@ -3455,23 +3474,6 @@ token resumes instead.
 Until the request ends, suspended or not, that replay point is in use, and so is
 the KV it restores through. When the last request using it ends, the point
 becomes the newest ordinary state; the older points on its chain keep their age.
-
-A point none of its requests keeps (`Engine::Request::keepsReplayPoint`) rests
-an opportunistic checkpoint instead, as a reply's state does (below): a claim
-takes it first and never writes it, and it is no resume point. A request keeps
-its point when its start resumed from a state past its head, as a later turn
-or the same prompt again does; when the point is the head's own state, which
-new conversations start from; or when the point lies
-`WriteBehind::kMinimumTokens` or more past the head, where recomputing it costs
-more than writing it. A one-shot that resumed at its head or before, its point
-under 2,048 tokens past it, so leaves no more than the head's state, and a
-conversation's first turn, which looks like such a one-shot until its second
-turn comes, costs that turn, once its point went, a prefill of under 2,048
-tokens from the head to the point. Kept ordinary, the points of distinct
-one-shots filled a 48 GiB limit's cache with 741 states, 14.44 GiB, none in use
-(#1219), ahead of idle conversations, and a reclaim with an SSD cache wrote each
-there.
-
 The cache gives up in one order, written once (`Cache::phaseAfter`), which the
 walk and its count both read:
 
@@ -3967,7 +3969,7 @@ overdue as long commands did, so its share of prefill followed the units' sizes,
 scenario and 54% of the M6's. A long prompt, one a command of its own leaves
 short of its end, is overdue only while the units overdue long prompts lead
 ahead of lanes that would lead them otherwise stay within the long-prompt share
-of prefill time, 35% unless `--long-prompt-share` sets it
+of prefill time, 35%
 (`EngineConfig::longPromptShare`): every prefill command adds that share of the
 time it took to a credit, whether or not that time prices later commands, as a
 command whose completion ran the Neural Engine's FFN again does not, and one
@@ -4014,7 +4016,7 @@ Engine split, whose FFN runs on the GPU alone, and those from them have
 lines of their own, each priced by the other's until it has a command;
 before any command was timed a row costs G over 512 rows, 1.8.2's floor.
 A unit's time is G, or where the line's fixed part would take more than the
-fixed share of G, an eighth unless `--prefill-fixed-share` sets it
+fixed share of G, an eighth
 (`EngineConfig::prefillFixedShare`), the time that part takes that share of
 (`Scheduler::unitMilliseconds`), so that the fixed part a prompt pays with each
 of its units takes about that share of its prefill. A long prompt takes the
@@ -4063,10 +4065,10 @@ a prompt leads holds fewer of its rows than the split takes but its last and
 one that ends at the state a waiting request starts from or at a state
 boundary whose capture was refused. Its units so pass G, and by more where its
 commands' fixed part is large: about 0.3 s on that 48 GB Mac, whose split took
-chunks from 514-543 rows over its starts, which the default share makes units
+chunks from 514-543 rows over its starts, which the fixed share makes units
 of some 2.5 s. Under the load scenario's 16 clients the cut units there took
-1.76 s at the median and 2.7 s at most and held about 1,350 rows. At
-`--prefill-fixed-share 1` they keep to the floor, 510 rows and 0.83 s, for 10%
+1.76 s at the median and 2.7 s at most and held about 1,350 rows. At a share
+of 1 they kept to the floor, 510 rows and 0.83 s, for 10%
 fewer tokens a second, a median first token 24% later and a p99 of the gaps
 between a stream's events of 1.2-1.4 s in place of 2.0-2.5. On an M6's
 Qwen3.8-27B UD-IQ3_XXS, whose split takes chunks from 512 rows by default,
@@ -4083,7 +4085,7 @@ leaves the FFN to the GPU alone and the cuts within the unit's time.
 A request that decodes beside a prompt of its priority or a lower one so
 waits between two of its token events at most about G and one decode cycle,
 a unit and the decode command after it, whose predicted time
-`--decode-cycle-bound` holds ([kernels](#kernels)), unless a unit passes G as
+the cycle bound holds within G too ([kernels](#kernels)), unless a unit passes G as
 above or the gap has another of the causes `metrics.decode_gap_causes` counts.
 A smaller G keeps those gaps shorter and prefills the prompt slower: its units
 pay their commands' fixed part, or its passes their turnaround, more often.
@@ -4170,7 +4172,7 @@ decode time, `--decode-share` times its own, before the next one runs. Under a b
 of both, decode so takes about share / (1 + share) of the GPU's time, a third at the
 default 0.5, and a long prompt takes 1 + share times as long. A cycle longer than the
 time a unit owes it clears the debt and keeps nothing over, so with many lanes, or on a
-slower Mac, decode takes more, up to about half where cycles reach the bound's default,
+slower Mac, decode takes more, up to about half where cycles reach their bound,
 G. The share divides the time while both have work and caps no throughput: under
 closed-loop load, where each client
 sends its next request once the last is answered, the tokens a second follow from the
