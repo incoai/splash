@@ -134,6 +134,9 @@ final class ComputerUseStore {
         }
 
         phase = .running
+        // The box holds the next task, not the one the agent now runs; a failure
+        // before this point keeps the text for another try.
+        command = ""
         log.append(LogEntry(kind: .user, text: task))
 
         let initial: CapturedScreen

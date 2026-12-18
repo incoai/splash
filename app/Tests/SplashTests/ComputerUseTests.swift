@@ -162,9 +162,12 @@ struct ComputerUseTests {
         let box = PermissionBox()
         let store = ComputerUseStore(capture: capture, executor: executor, client: client,
                                      permissions: box.permissions(), maxSteps: 5, settleDelay: .zero)
+        store.command = "Click the button"
         await store.run(task: "Click the button", target: Self.target)
 
         #expect(store.phase == .finished("Clicked the button."))
+        // The command box empties once the task runs, ready for the next one.
+        #expect(store.command.isEmpty)
         #expect(executor.actions == [.click(x: 10, y: 20)])
         #expect(capture.captures == 2)
         #expect(client.received.count == 2)
