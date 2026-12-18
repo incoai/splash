@@ -51,6 +51,7 @@ struct ComputerUseView: View {
                     .disabled(!canRun || store.isRunning || state.dictation.isActive)
                     .accessibilityHidden(true)
             }
+            .frame(height: 72)
             if let bubble {
                 messageBubble(bubble)
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
