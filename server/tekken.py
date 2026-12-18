@@ -5,8 +5,13 @@ from pathlib import Path
 
 import numpy as np
 from llguidance.tiktoken import lltokenizer_from_encoding
-from mistral_common.exceptions import MistralCommonException
+from mistral_common.exceptions import (
+    InvalidMessageStructureException,
+    MistralCommonException,
+)
+from mistral_common.protocol.instruct.messages import Roles
 from mistral_common.protocol.instruct.request import ChatCompletionRequest
+from mistral_common.protocol.instruct.validator import MistralRequestValidatorV15
 from mistral_common.tokens.tokenizers.base import SpecialTokenPolicy
 from mistral_common.tokens.tokenizers.image import ImageEncoding
 from mistral_common.tokens.tokenizers.mistral import MistralTokenizer
@@ -26,6 +31,42 @@ def _placeholder(_chunk):
     return ImageEncoding(tokens=[10], image=np.empty(0))
 
 
+class _TekkenValidator(MistralRequestValidatorV15):
+    def _validate_message_order(self, messages):
+        # InstructTokenizerV15 encodes any SystemMessage in place as
+        # [SYSTEM_PROMPT]...[/SYSTEM_PROMPT]. Allow later system turns after
+        # tool results and non-tool-call assistant turns (matching
+        # server/chat_templates.py), while still rejecting system turns that
+        # split a tool call from its tool results.
+        previous = None
+        for message in messages:
+            if previous is not None:
+                if previous.role == Roles.system:
+                    expected = {Roles.user, Roles.assistant, Roles.system}
+                elif previous.role == Roles.user:
+                    expected = {Roles.assistant, Roles.system, Roles.user}
+                elif previous.role == Roles.assistant:
+                    expected = {Roles.assistant, Roles.user, Roles.tool}
+                    if not previous.tool_calls:
+                        expected.add(Roles.system)
+                elif previous.role == Roles.tool:
+                    expected = {
+                        Roles.assistant,
+                        Roles.tool,
+                        Roles.user,
+                        Roles.system,
+                    }
+                else:
+                    raise InvalidMessageStructureException(
+                        f"Unexpected role '{previous.role}'"
+                    )
+                if message.role not in expected:
+                    raise InvalidMessageStructureException(
+                        f"Unexpected role '{message.role}' after role '{previous.role}'"
+                    )
+            previous = message
+
+
 class Tekken:
     frames_text_parts = False
     reads_effort = True
@@ -41,14 +82,19 @@ class Tekken:
     reasoning = {"thinks": False, "default": None, "efforts": ["low", "high", "max"]}
 
     def __init__(self, path: Path):
-        self.mistral = MistralTokenizer.from_file(path)
-        tok = self.mistral.instruct_tokenizer.tokenizer
+        mistral = MistralTokenizer.from_file(path)
+        tok = mistral.instruct_tokenizer.tokenizer
         if (
             not isinstance(tok, Tekkenizer)
             or tok.version != "v15"
             or tok.num_special_tokens != 1000
         ):
             raise ValueError("expected Tekken v15 with 1000 special tokens")
+        self.mistral = MistralTokenizer(
+            mistral.instruct_tokenizer,
+            validator=_TekkenValidator(mode=mistral.mode),
+            request_normalizer=mistral._instruct_request_normalizer,
+        )
         self.mistral.instruct_tokenizer.image_encoder = _placeholder
         self.tok = tok
         self.eos_token_id = tok.eos_id
