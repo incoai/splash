@@ -1788,8 +1788,29 @@ void testSharesWithinTheLimitAreUnchanged() {
 
 } // namespace
 
+// --ane-dense-ffn (AneFfnSetting::wholeRows): a whole split of all the model's units in one step from the given rows,
+// set up at the start, nothing timed, recalled or remembered, and the plan holds all of them.
+void testWholeSplit() {
+  Fake fake;
+  fake.unitBytes = 16 * kMiB;
+  bool whole = false;
+  fake.prepare = [&](AneFfn::Shares shares, bool) {
+    whole = shares.whole;
+    AneFfnPrepared prepared;
+    prepared.error = 0.02;
+    return prepared;
+  };
+  const Started started = start(fake, {.wholeRows = 128});
+  require(started.start.outcome.kind == Kind::Split && whole && !fake.timings && !fake.recalled && !fake.remembered &&
+              fake.preparations == std::vector<Preparation>{{34, 0, 128, 0, false}} && started.start.plan &&
+              started.start.plan->breakdown().aneFfnBytes == fake.bytes(34) &&
+              has(started.log, "at the given share 1.00 for chunks of 128 rows or more, 2.0% from the GPU alone"),
+          "a whole split did not run as given: " + text(fake.preparations) + started.log);
+}
+
 int main() {
   try {
+    testWholeSplit();
     testOff();
     testUnsupported();
     testRefusedContext();

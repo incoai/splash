@@ -81,11 +81,16 @@ class PreparedImage:
     # whole tokens; zero, the whole grid.
     content_height: int = 0
     content_width: int = 0
+    # The side, in patches, of the square of patches one token covers: 2
+    # (Qwen's and Inkling's merge), 3 (Gemma 4's pooling).
+    merge: int = MERGE
+    # The token budget it was prepared within (ImageCache.prepare); 0, none.
+    soft_tokens: int = 0
 
     @property
     def tokens(self) -> int:
         """Merged language tokens the image occupies."""
-        return (self.grid_height // MERGE) * (self.grid_width // MERGE)
+        return (self.grid_height // self.merge) * (self.grid_width // self.merge)
 
 
 # What standard base64 decoding is lenient about (decode_base64): ASCII
@@ -412,6 +417,72 @@ def prepare_inkling(payload: bytes, max_pixels: int = MAX_PIXELS) -> PreparedIma
     )
 
 
+# Gemma 4's tower: 16-pixel patches pooled 3x3 into one soft token, at most
+# max_soft_tokens an image: one of its processor's supported budgets
+# (mlx-vlm's _SUPPORTED_SOFT_TOKENS), 280 its processor_config's default. Its
+# position tables' 10240 rows cover the largest's 1120 x 9 patches.
+GEMMA4_POOL = 3
+GEMMA4_SOFT_TOKENS = 280
+GEMMA4_SOFT_TOKEN_CHOICES = (70, 140, 280, 560, 1120)
+
+
+def gemma4_size(height: int, width: int, max_patches: int) -> tuple[int, int]:
+    """The size Gemma 4's processor resizes an image to (mlx-vlm's and
+    transformers' get_aspect_ratio_preserving_size): the largest of its
+    aspect ratio whose sides are whole 48-pixel pooling windows and whose
+    patches number at most max_patches; a side that rounds to none takes one
+    window, the other its ratio's whole windows up to the budget's side."""
+    if height <= 0 or width <= 0:
+        raise ImageError("image dimensions must be positive")
+    side = PATCH * GEMMA4_POOL
+    factor = math.sqrt(max_patches * PATCH * PATCH / (height * width))
+    target_height = math.floor(factor * height / side) * side
+    target_width = math.floor(factor * width / side) * side
+    if target_height == 0 and target_width == 0:
+        raise ImageError(UNPROCESSABLE)
+    longest = max_patches // (GEMMA4_POOL * GEMMA4_POOL) * side
+    if target_height == 0:
+        target_height = side
+        target_width = min(math.floor(width / height) * side, longest)
+    elif target_width == 0:
+        target_width = side
+        target_height = min(math.floor(height / width) * side, longest)
+    return target_height, target_width
+
+
+def prepare_gemma4(
+    payload: bytes, max_pixels: int = MAX_PIXELS, soft_tokens: int = GEMMA4_SOFT_TOKENS
+) -> PreparedImage:
+    """Decode an image as mlx-vlm prepares it for Gemma 4 (load_image and
+    Gemma4ImageProcessor): upright, RGB (its alpha dropped), resized
+    (bicubic) to gemma4_size within soft_tokens tokens, or fewer where the
+    serving cap allows fewer patches, and digest the pixels."""
+    from PIL import Image
+
+    budget = min(soft_tokens, max_patches(max_pixels) // (GEMMA4_POOL * GEMMA4_POOL))
+    patches = budget * GEMMA4_POOL * GEMMA4_POOL
+    try:
+        decoded, (height, width) = _open(
+            payload, lambda height, width: gemma4_size(height, width, patches)
+        )
+        with decoded:
+            if _upright(decoded):
+                height, width = width, height
+            image = decoded.convert("RGB")
+            if (image.height, image.width) != (height, width):
+                image = image.resize((width, height), Image.Resampling.BICUBIC)
+            pixels = image.tobytes()
+    except ImageError:
+        raise
+    except Exception as error:
+        raise ImageError(UNPROCESSABLE) from error
+    grid_height, grid_width = height // PATCH, width // PATCH
+    digest_lo, digest_hi = _digest(grid_height, grid_width, pixels)
+    return PreparedImage(
+        grid_height, grid_width, pixels, digest_lo, digest_hi, merge=GEMMA4_POOL
+    )
+
+
 @dataclass(frozen=True)
 class ImageFormat:
     """How a family's vision tower takes an image: the side of its grid's
@@ -419,16 +490,22 @@ class ImageFormat:
     of a payload within a pixel cap, and whether a checkpoint may leave its
     processor's configuration out (defaulted): Inkling2ImageProcessor's is its
     class's defaults alone, which an MLX conversion does not save, while a
-    Qwen processor's sizes are its checkpoint's."""
+    Qwen processor's sizes are its checkpoint's. A tower that takes a
+    per-image token budget lists its choices (soft_tokens), which its
+    preparation takes as its soft_tokens argument."""
 
     name: str
     patch: int
     prepare: Callable[[bytes, int], PreparedImage]
     defaulted: bool = False
+    soft_tokens: tuple[int, ...] = ()
 
 
 QWEN_IMAGES = ImageFormat("qwen", PATCH, prepare)
 INKLING_IMAGES = ImageFormat("inkling", INKLING_PATCH, prepare_inkling, defaulted=True)
+GEMMA4_IMAGES = ImageFormat(
+    "gemma4", PATCH, prepare_gemma4, soft_tokens=GEMMA4_SOFT_TOKEN_CHOICES
+)
 
 
 class ImageCache:
@@ -449,19 +526,27 @@ class ImageCache:
         self._descriptions = LRUCache(self.DESCRIPTIONS, self.DESCRIPTIONS)
 
     @staticmethod
-    def key(payload: bytes, max_pixels: int) -> bytes:
+    def key(payload: bytes, max_pixels: int, soft_tokens: int = 0) -> bytes:
         """What the cache keeps the image of `payload` prepared within
-        `max_pixels` by."""
-        return hashlib.sha256(struct.pack("<I", max_pixels) + payload).digest()
+        `max_pixels` and a token budget (none: 0) by."""
+        return hashlib.sha256(
+            struct.pack("<II", max_pixels, soft_tokens) + payload
+        ).digest()
 
-    def prepare(self, payload: bytes, max_pixels: int, key=None) -> PreparedImage:
-        """The image of `payload` prepared within `max_pixels`; `key` is its
-        key, where the caller has it."""
-        key = key or self.key(payload, max_pixels)
+    def prepare(
+        self, payload: bytes, max_pixels: int, key=None, soft_tokens: int = 0
+    ) -> PreparedImage:
+        """The image of `payload` prepared within `max_pixels` and, for a
+        tower that takes one (ImageFormat.soft_tokens), `soft_tokens`; `key`
+        is its key, where the caller has it."""
+        key = key or self.key(payload, max_pixels, soft_tokens)
         with self._lock:
             prepared = self._entries.get(key)
         if prepared is None:
-            prepared = self._prepare(payload, max_pixels)
+            budget = {"soft_tokens": soft_tokens} if soft_tokens else {}
+            prepared = replace(
+                self._prepare(payload, max_pixels, **budget), soft_tokens=soft_tokens
+            )
             with self._lock:
                 self._entries.put(key, prepared, len(prepared.pixels))
         with self._lock:
@@ -469,14 +554,19 @@ class ImageCache:
                 self._descriptions.put(key, replace(prepared, pixels=b""), 1)
         return prepared
 
-    def describe(self, payload: bytes, max_pixels: int) -> PreparedImage:
-        """The image of `payload` prepared within `max_pixels`, without its
-        pixels (empty): prepared only where the cache does not remember it,
-        which it does longer than its pixels."""
-        key = self.key(payload, max_pixels)
+    def describe(
+        self, payload: bytes, max_pixels: int, soft_tokens: int = 0
+    ) -> PreparedImage:
+        """The image of `payload` prepared within `max_pixels` (and
+        `soft_tokens`, as prepare), without its pixels (empty): prepared only
+        where the cache does not remember it, which it does longer than its
+        pixels."""
+        key = self.key(payload, max_pixels, soft_tokens)
         with self._lock:
             described = self._descriptions.get(key)
-        return described or replace(self.prepare(payload, max_pixels, key), pixels=b"")
+        return described or replace(
+            self.prepare(payload, max_pixels, key, soft_tokens), pixels=b""
+        )
 
     def stats(self) -> dict:
         with self._lock:

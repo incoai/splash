@@ -18,7 +18,8 @@
 // rows (fp32: at most 0.0024%), and bf16 weights round a fifth of the
 // combine's outputs away from bf16 of its exact sum. The router
 // (ops::MoeRouter) then weights the top_k experts by the softmax of their
-// scores, or by each one's sigmoid over the sum of theirs
+// scores (with mass_ranks, each one's exp over the sum of the top
+// mass_ranks' exps instead), or by each one's sigmoid over the sum of theirs
 // (SigmoidNormalized), summed in rank order. A biased selection
 // (ops::MoeShape::selectionBias) of a sigmoid router without a shared expert
 // ranks expert e by sigmoid(score) + bias[e] instead, and weights the top_k
@@ -30,6 +31,12 @@ inline uint moe_route_rows(constant MoeRouteParams &params) { return params.rows
 inline uint moe_route_rows(constant MoeBiasedRouteParams &params) { return params.route.rows; }
 inline uint moe_route_top_k(constant MoeRouteParams &params) { return params.top_k; }
 inline uint moe_route_top_k(constant MoeBiasedRouteParams &params) { return params.route.top_k; }
+// The ranks whose softmax mass a softmax router's weights divide: top_k, or
+// mass_ranks where set (ops::MoeShape::massRanks; a biased selection's none).
+inline uint moe_route_mass_ranks(constant MoeRouteParams &params) {
+  return params.mass_ranks ? params.mass_ranks : params.top_k;
+}
+inline uint moe_route_mass_ranks(constant MoeBiasedRouteParams &params) { return params.route.top_k; }
 inline float moe_route_scale(constant MoeRouteParams &) { return 1.0f; }
 inline float moe_route_scale(constant MoeBiasedRouteParams &params) { return params.scale; }
 // Row `group`'s selection of Slots expert slots, one per thread, biased with
@@ -96,7 +103,9 @@ moe_route_selection(device const float *scores, device const float *bias, device
   float lane_scores[ExpertsPerLane];
   for (uint slot = 0; slot < ExpertsPerLane; ++slot)
     lane_scores[slot] = row_scores[simd_lane + 32 * slot];
-  for (uint rank = 0; rank < moe_route_top_k(params); ++rank) {
+  // Past top_k, ranks up to the mass's are ordered for their scores alone.
+  const uint ranks = max(moe_route_top_k(params), moe_route_mass_ranks(params));
+  for (uint rank = 0; rank < ranks; ++rank) {
     float best = -numeric_limits<float>::infinity();
     uint best_slot = 0;
     for (uint slot = 0; slot < ExpertsPerLane; ++slot) {
@@ -114,14 +123,15 @@ moe_route_selection(device const float *scores, device const float *bias, device
     if (simd_lane == 0) {
       // A biased selection's winner's sigmoid weighs it; its bias only ranked it.
       ordered[rank] = Biased ? splash_sigmoid(row_logits[winner]) : row_best;
-      selected[row_routes + rank] = winner;
+      if (rank < moe_route_top_k(params))
+        selected[row_routes + rank] = winner;
     }
   }
   simdgroup_barrier(mem_flags::mem_threadgroup);
   for (uint rank = simd_lane; rank < moe_route_top_k(params); rank += 32) {
     float denominator = 0.0f;
     if constexpr (Router == MoeRouter::Softmax) {
-      for (uint other = 0; other < moe_route_top_k(params); ++other) {
+      for (uint other = 0; other < moe_route_mass_ranks(params); ++other) {
         denominator +=
             fast::exp2((ordered[other] - ordered[0]) * 1.44269504089f);
       }
@@ -166,7 +176,8 @@ inline void moe_route_select_biased(device const float *scores, device const flo
 // scalar gate, each routing a compiled routing (ops::kCompiledMoeRoutings)
 // under its select suffix: the softmax one on SPLASH_MOE_EXPERT_SLOTS slots
 // or (_e512) SPLASH_MOE_WIDE_EXPERT_SLOTS, Qwen3.8-Flash-Next's 512 experts,
-// and Flint's on SPLASH_MOE_EXPERT_SLOTS, its 256.
+// and Flint's on SPLASH_MOE_EXPERT_SLOTS, its 256, and Gemma 4's (_s0) there,
+// its 128.
 #define MOE_ROUTE_SELECT_BODY(Slots, Router, Shared, SharedGate, input, shared_gate) \
     threadgroup float row_scores[Slots];                                       \
     threadgroup float ordered[Slots];                                          \
@@ -206,6 +217,8 @@ MOE_ROUTE_SELECT_ENTRY(moe_route_select_f32, SPLASH_MOE_EXPERT_SLOTS, MoeRouter:
 MOE_ROUTE_SELECT_ENTRY(moe_route_select_f32_e512, SPLASH_MOE_WIDE_EXPERT_SLOTS, MoeRouter::Softmax, 1)
 MOE_ROUTE_SELECT_UNGATED_ENTRY(moe_route_select_f32_sigmoid_s2, SPLASH_MOE_EXPERT_SLOTS,
                                MoeRouter::SigmoidNormalized, 2)
+// Gemma 4's: softmax weights of the top k, no shared expert.
+MOE_ROUTE_SELECT_UNGATED_ENTRY(moe_route_select_f32_s0, SPLASH_MOE_EXPERT_SLOTS, MoeRouter::Softmax, 0)
 #undef MOE_ROUTE_SELECT_UNGATED_ENTRY
 #undef MOE_ROUTE_SELECT_ENTRY
 #undef MOE_ROUTE_SELECT_BODY

@@ -605,6 +605,197 @@ def check_inkling(binary, root):
         )
 
 
+GEMMA4_HIDDEN, GEMMA4_FFN, GEMMA4_FFN_PADDED, GEMMA4_OUT = 64, 96, 128, 16
+GEMMA4_HEAD, GEMMA4_TABLE, GEMMA4_BITS, GEMMA4_GROUP = 32, 4, 6, 64
+
+
+def f32(value):
+    return struct.unpack("<f", struct.pack("<f", value))[0]
+
+
+def gemma4_fixture(root, shift=0, case=None):
+    """Writes a tiny Gemma 4 tower as mlx-vlm's checkpoint names it, its
+    tensors cycling through BF16, F16 and F32, its projector MLX affine 6-bit
+    codes in groups of 64 with BF16 scales and biases, in one shard with a
+    text tensor, and the vision/model.bin it must prepare: every tensor's BF16
+    in model/Gemma4Vision.hpp's order, q, k and v stacked, zero biases, the
+    gate and up rows and the down columns padded with zeros, and the
+    projector's codes times their scale plus their bias in fp32, rounded to
+    the nearest BF16."""
+    tensors, sections = {}, []
+    hidden = GEMMA4_HIDDEN
+
+    def tensor(name, shape):
+        index = len(tensors)
+        count = math.prod(shape)
+        values = [((i * 7 + index * 11) % 255 - 127) / 64 for i in range(count)]
+        dtype = DTYPES[(index + shift) % 3]
+        if case == "dtype" and name.endswith("layers.1.self_attn.k_proj.linear.weight"):
+            dtype = "F64"
+        tensors[name] = (shape, dtype, encode(values, dtype))
+        return values
+
+    def section(values, rows, columns=1, stored_rows=None, stored_columns=None):
+        stored_columns = stored_columns or columns
+        out = []
+        for row in range(rows):
+            out += values[row * columns : (row + 1) * columns]
+            out += [0.0] * (stored_columns - columns)
+        out += [0.0] * (((stored_rows or rows) - rows) * stored_columns)
+        sections.append(bf16_nearest(out))
+
+    def vector(name, width):
+        section(tensor(name, [width]), width)
+
+    def matrix(name, rows, columns, stored_rows=None, stored_columns=None):
+        section(
+            tensor(name, [rows, columns]), rows, columns, stored_rows, stored_columns
+        )
+        section([0.0] * (stored_rows or rows), stored_rows or rows)
+
+    tower = "vision_tower."
+    matrix(tower + "patch_embedder.input_proj.weight", hidden, 12)
+    table = tower + "patch_embedder.position_embedding_table"
+    section(tensor(table, [2, GEMMA4_TABLE, hidden]), 2 * GEMMA4_TABLE, hidden)
+    for layer in range(2):
+        block = f"{tower}encoder.layers.{layer}."
+        attention = block + "self_attn."
+        vector(block + "input_layernorm.weight", hidden)
+        stacked = []
+        for part in "qkv":
+            stacked += tensor(f"{attention}{part}_proj.linear.weight", [hidden, hidden])
+        section(stacked, 3 * hidden, hidden)
+        section([0.0] * 3 * hidden, 3 * hidden)
+        vector(attention + "q_norm.weight", GEMMA4_HEAD)
+        vector(attention + "k_norm.weight", GEMMA4_HEAD)
+        matrix(attention + "o_proj.linear.weight", hidden, hidden)
+        vector(block + "post_attention_layernorm.weight", hidden)
+        vector(block + "pre_feedforward_layernorm.weight", hidden)
+        for name in ("gate_proj", "up_proj"):
+            matrix(
+                f"{block}mlp.{name}.linear.weight",
+                GEMMA4_FFN,
+                hidden,
+                stored_rows=GEMMA4_FFN_PADDED,
+            )
+        matrix(
+            block + "mlp.down_proj.linear.weight",
+            hidden,
+            GEMMA4_FFN,
+            stored_columns=GEMMA4_FFN_PADDED,
+        )
+        vector(block + "post_feedforward_layernorm.weight", hidden)
+    vector(tower + "std_bias", hidden)
+    vector(tower + "std_scale", hidden)
+    # The projector: codes LSB first across U32 words, a scale and bias per
+    # group, exact BF16 values; dequantized as MLX does (scale x code, then
+    # + bias, each rounded to fp32) and rounded to BF16.
+    groups = hidden // GEMMA4_GROUP
+    codes = [
+        [(row * 13 + column * 5) % (1 << GEMMA4_BITS) for column in range(hidden)]
+        for row in range(GEMMA4_OUT)
+    ]
+    scales = [[(row % 5 + 1) / 128 for _ in range(groups)] for row in range(GEMMA4_OUT)]
+    biases = [[(row % 7 - 3) / 16 for _ in range(groups)] for row in range(GEMMA4_OUT)]
+    words = bytearray()
+    for row in codes:
+        stream = sum(code << (column * GEMMA4_BITS) for column, code in enumerate(row))
+        words += stream.to_bytes(hidden * GEMMA4_BITS // 8, "little")
+    projector = "embed_vision.embedding_projection."
+    tensors[projector + "weight"] = (
+        [GEMMA4_OUT, hidden * GEMMA4_BITS // 32],
+        "U32",
+        bytes(words),
+    )
+    flat_scales = [value for row in scales for value in row]
+    flat_biases = [value for row in biases for value in row]
+    tensors[projector + "scales"] = (
+        [GEMMA4_OUT, groups],
+        "BF16",
+        bfloat16(flat_scales),
+    )
+    tensors[projector + "biases"] = (
+        [GEMMA4_OUT, groups],
+        "BF16",
+        bfloat16(flat_biases),
+    )
+    values = [
+        f32(
+            f32(codes[row][column] * scales[row][column // GEMMA4_GROUP])
+            + biases[row][column // GEMMA4_GROUP]
+        )
+        for row in range(GEMMA4_OUT)
+        for column in range(hidden)
+    ]
+    section(values, GEMMA4_OUT, hidden)
+    section([0.0] * GEMMA4_OUT, GEMMA4_OUT)
+    if case == "unused":
+        # A clipping bound, which a checkpoint of use_clipped_linears has.
+        name = tower + "encoder.layers.0.self_attn.q_proj.input_max"
+        tensors[name] = ([1], "F32", encode([1.0], "F32"))
+    if case == "projector-shape":
+        # F32 scales, which MLX's affine matrices do not have.
+        tensors[projector + "scales"] = (
+            [GEMMA4_OUT, groups],
+            "F32",
+            encode(flat_scales, "F32"),
+        )
+    tensors["language_model.model.norm.weight"] = ([hidden], "BF16", bytes(2 * hidden))
+    write_safetensors(root / VISION_SHARD, tensors)
+    (root / "expected.bin").write_bytes(weight_file("MDFV0001", 2, 0, sections))
+
+
+def check_gemma4(binary, root):
+    """The tiny Gemma 4 tower prepares as its oracle from each dtype shift,
+    and each invalid source is refused naming what is wrong."""
+    command = lambda directory: [  # noqa: E731
+        binary,
+        "gemma4-safetensors",
+        str(directory),
+        str(directory / "expected.bin"),
+    ]
+    for shift in range(3):
+        directory = root / f"gemma4-{shift}"
+        directory.mkdir()
+        gemma4_fixture(directory, shift)
+        result = subprocess.run(command(directory), text=True, capture_output=True)
+        assert result.returncode == 0, ("gemma4", shift, result.stderr)
+    # Control: the oracle with one bit of the projector's last value flipped
+    # (the image's last nonzero byte) no longer matches.
+    expected = bytearray((directory / "expected.bin").read_bytes())
+    last = max(index for index, byte in enumerate(expected) if byte)
+    expected[last] ^= 1
+    (directory / "expected.bin").write_bytes(bytes(expected))
+    result = subprocess.run(command(directory), text=True, capture_output=True)
+    assert result.returncode == 1 and "differs from the oracle" in result.stderr, (
+        "gemma4 control",
+        result.stderr,
+    )
+    rejected = {
+        "dtype": (
+            "vision_tower.encoder.layers.1.self_attn.k_proj.linear.weight",
+            "F64",
+        ),
+        "unused": (
+            "vision_tower.encoder.layers.0.self_attn.q_proj.input_max",
+            "does not use",
+        ),
+        "projector-shape": ("embed_vision.embedding_projection", "MLX affine"),
+    }
+    for case, parts in rejected.items():
+        directory = root / f"gemma4-{case}"
+        directory.mkdir()
+        gemma4_fixture(directory, 0, case)
+        result = subprocess.run(command(directory), text=True, capture_output=True)
+        errors = result.stderr.strip().splitlines()
+        assert result.returncode == 1 and errors, ("gemma4", case, result.stderr)
+        assert all(part in errors[-1] for part in parts), (
+            "gemma4",
+            case,
+            result.stderr,
+        )
+
+
 def quantized_scales(source):
     scales = (
         "scales" if source in ("mlx", "mlx-community", "mlx-lm") else "weight_scale"
@@ -700,12 +891,14 @@ def main():
         )
         assert result.returncode == 0, result.stderr
         check_inkling(binary, root)
+        check_gemma4(binary, root)
         print(
             "Vision layouts from MLX, transformers, mlx-community's Qwen4, MLX-LM and "
             "GGUF, exact BF16 conversion, "
             "rejected sources and zero padding, and Inkling's tower from an mmproj "
             "with Q8_0 matrices and from its release's and transformers' "
-            "checkpoints and oMLX's and an nvfp4 conversion's under vision_tower. PASS"
+            "checkpoints and oMLX's and an nvfp4 conversion's under vision_tower, "
+            "and Gemma 4's tower with its 6-bit projector dequantized to BF16. PASS"
         )
 
 

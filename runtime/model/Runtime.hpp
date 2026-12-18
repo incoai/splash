@@ -3,14 +3,40 @@
 #include "model/ModelFactory.hpp"
 #include "model/VerifyBudget.hpp"
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace splash::model {
 
 class RuntimeInstrumentation;
+
+// A proposal head's (Gemma 4's MTP drafter's) cycles, of one request or of the
+// requests a runtime ended: the chains it drafted, of them those a cycle that
+// committed verified; the cycles it drafted none, by cause (a constrained
+// prompt's first selection, which leaves no hidden row; another cycle without
+// one, such as a resumed request's first; a grammar's forced chain, a thinking
+// end or K/V only on the SSD; a lookup chain's match; a step that laid the
+// chain no row); and of the verified chains, those whose draft at each depth
+// (from 1) the target accepted. Its chains' time is their cycles' (the step
+// costs' and the decode timings').
+struct HeadDraftCounts final {
+  enum Skip : uint32_t { ConstrainedPrefill, FirstCycle, Other, Lookup, NoRows, kSkips };
+  uint64_t requests = 0;
+  // Its chains drafted, those of them over a keep-list's narrow head
+  // (Gemma4MtpChain::narrow), and those verified.
+  uint64_t drafted = 0, narrow = 0, verified = 0;
+  std::array<uint64_t, kSkips> skipped{};
+  std::array<uint64_t, 16> accepted{};
+
+  void add(const HeadDraftCounts &other);
+  // As a log line's parts: " · drafted 40 (narrow head 38, full 2) · verified 37 · ...", the accepted
+  // ones of depths 1 to `depth`.
+  [[nodiscard]] std::string describe(uint32_t depth) const;
+};
 
 class Runtime final : public RuntimeModel {
 public:

@@ -4,7 +4,8 @@
 // tokens too; the whole vocabulary from a token outside it until that token
 // has left every lane's window; always the whole vocabulary for a family with
 // no subset. The draft's head over a subset writes at each logits column the
-// head row of the token the selector reads there, in whole tiles of rows.
+// head row of the token the selector reads there, in whole tiles of rows. A
+// selector over an output keep-list's head names its columns' tokens.
 #include "TestChecks.hpp"
 #include "metal/abi/QuantFormat.h"
 #include "model/DFlashDraft.hpp"
@@ -86,12 +87,20 @@ void headRowsAreSelectorTokens() {
   check({0, 384}, 1024, "a trailing part alone");
 }
 
+// A selector over an output keep-list's head columns (DraftColumnTokens)
+// names their tokens and no more of them than its vocabulary holds.
+void keptColumnsAreNamed() {
+  rejects([] { splash::ops::DraftSelector(256, {}, {{}, 5}); }, "kept tokens are some of its vocabulary's",
+          "a selector took kept columns without their tokens");
+}
+
 } // namespace
 
 int main() {
   try {
     stepVocabulary();
     headRowsAreSelectorTokens();
+    keptColumnsAreNamed();
     std::cout << "draft vocabulary: PASS\n";
     return 0;
   } catch (const std::exception &error) {

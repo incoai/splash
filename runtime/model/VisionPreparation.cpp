@@ -145,6 +145,49 @@ void addSectionTasks(uint8_t *image, const Section &s, uint32_t pixels,
   }
 }
 
+// The tasks that write an MLX affine matrix (Section::affineBits) in batches
+// of whole rows: each row's codes, lowest bits first across its U32 words,
+// times its group's scale plus its bias in fp32 (unfused, as MLX's CPU
+// dequantize computes it), rounded to the nearest BF16.
+void addAffineTasks(uint8_t *image, const Section &s, std::vector<std::function<void(Staging &)>> &tasks) {
+  const SourceTensor &codes = s.inputs[0].tensor, &scales = s.inputs[1].tensor, &biases = s.inputs[2].tensor;
+  const uint32_t bits = s.affineBits, groups = static_cast<uint32_t>(scales.shape[1]);
+  const uint64_t codeBytes = codes.shape[1] * 4, groupBytes = uint64_t{groups} * kBFloat16Bytes;
+  const uint64_t rowBytes = codeBytes + 2 * groupBytes;
+  const auto batchRows = static_cast<uint32_t>(std::clamp<uint64_t>(kLoadStepBytes / rowBytes, 1, s.rows));
+  for (uint32_t row = 0; row < s.rows; row += batchRows) {
+    const uint32_t count = std::min(batchRows, s.rows - row);
+    auto *output = reinterpret_cast<uint16_t *>(image + s.offset) + uint64_t(row) * s.storedColumns;
+    tasks.push_back([&, bits, groups, codeBytes, groupBytes, row, count, output](Staging &staging) {
+#pragma clang fp contract(off)
+      const uint64_t codeSpan = count * codeBytes, groupSpan = count * groupBytes;
+      if (staging.source.size() < codeSpan + 2 * groupSpan) staging.source.resize(codeSpan + 2 * groupSpan);
+      uint8_t *bytes = staging.source.data();
+      codes.read(row * codeBytes, std::span(bytes, codeSpan));
+      scales.read(row * groupBytes, std::span(bytes + codeSpan, groupSpan));
+      biases.read(row * groupBytes, std::span(bytes + codeSpan + groupSpan, groupSpan));
+      const uint32_t group = s.columns / groups;
+      for (uint32_t r = 0; r < count; ++r) {
+        const uint8_t *words = bytes + r * codeBytes;
+        const auto bf16 = [&](uint64_t at, uint32_t g) {
+          uint16_t value;
+          std::memcpy(&value, bytes + at + (uint64_t(r) * groups + g) * kBFloat16Bytes, 2);
+          return widenBfloat16(value);
+        };
+        for (uint32_t c = 0; c < s.columns; ++c) {
+          const uint64_t bit = uint64_t(c) * bits;
+          uint64_t window = 0;
+          std::memcpy(&window, words + bit / 32 * 4, std::min<uint64_t>(8, codeBytes - bit / 32 * 4));
+          const auto code = static_cast<float>(window >> (bit % 32) & ((1u << bits) - 1));
+          const float product = code * bf16(codeSpan, c / group);
+          output[uint64_t(r) * s.storedColumns + c] = roundBfloat16(product + bf16(codeSpan + groupSpan, c / group));
+        }
+        std::fill_n(output + uint64_t(r) * s.storedColumns + s.columns, s.storedColumns - s.columns, uint16_t{0});
+      }
+    });
+  }
+}
+
 } // namespace
 
 const SourceTensor &checkpointTensor(const SafetensorsCheckpoint &checkpoint, const std::string &name) {
@@ -227,6 +270,7 @@ void writeVision(std::span<uint8_t> destination, const Plan &plan) {
   std::vector<std::function<void(Staging &)>> tasks;
   for (const auto &s : plan.sections) {
     if (s.q8Planes) addQ8Tasks(destination.data(), s, tasks);
+    else if (s.affineBits) addAffineTasks(destination.data(), s, tasks);
     else addSectionTasks(destination.data(), s, plan.patchSize * plan.patchSize, tasks);
   }
   std::vector<Staging> staging(loadThreads());

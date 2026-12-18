@@ -93,11 +93,9 @@ std::filesystem::path requireModelRoot(std::string_view argument) {
       std::filesystem::canonical(std::filesystem::path(argument), error);
   if (error || !std::filesystem::is_directory(root, error))
     throw ModelRootError("MODEL_DIRECTORY must name an existing directory");
-  for (const char *role : {"target", "draft"}) {
-    if (!std::filesystem::is_directory(root / role, error))
-      throw ModelRootError(
-          "MODEL_DIRECTORY must hold the model's target/ and draft/ directories");
-  }
+  // draft/ is the model's to judge: model::inspectModelRoot refuses its absence unless draftOptional.
+  if (!std::filesystem::is_directory(root / "target", error))
+    throw ModelRootError("MODEL_DIRECTORY must hold the model's target/ directory");
   return root;
 }
 
@@ -180,6 +178,10 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       result.pleFileCache = value == "on"     ? model::TableFileCache::On
                             : value == "auto" ? model::TableFileCache::Auto
                                               : model::TableFileCache::Off;
+    } else if (option == "--log-reuse-divergence") {
+      if (value != "on" && value != "off")
+        throw UsageError("--log-reuse-divergence requires on or off");
+      result.logReuseDivergence = value == "on";
     } else if (option == "--expert-memory") {
       result.expertMemory = parseStreamedSetting(option, value);
     } else if (option == "--sparse-kv-memory") {
@@ -215,6 +217,19 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       if (!parsePositive(value, result.gpuSharePercent) || result.gpuSharePercent < kLeastGpuSharePercent ||
           result.gpuSharePercent > 100)
         throw UsageError("--gpu-share requires a percent in [" + std::to_string(kLeastGpuSharePercent) + ", 100]");
+    } else if (option == "--mtp-depth") {
+      uint32_t depth = 0;
+      if ((value != "0" && !parsePositive(value, depth)) || depth > model::kMaximumMtpDepth)
+        throw UsageError("--mtp-depth requires an integer in [0, " + std::to_string(model::kMaximumMtpDepth) + "]");
+      result.mtpDepth = depth;
+    } else if (option == "--mtp-precision") {
+      if (value != "4bit" && value != "bf16")
+        throw UsageError("--mtp-precision requires 4bit or bf16");
+      result.mtpBfloat16 = value == "bf16";
+    } else if (const bool mtp = option == "--mtp-keep-list"; mtp || option == "--output-keep-list") {
+      if (value.empty())
+        throw UsageError(std::string(option) + " requires a file");
+      (mtp ? result.mtpKeepList : result.outputKeepList) = std::filesystem::absolute(std::filesystem::path(value));
     } else if (option == "--max-concurrent-requests") {
       if (!parsePositive(value, result.lanes) || result.lanes > model::ExecutionLimits::maximumBatchWidth)
         throw UsageError("--max-concurrent-requests requires an integer in [1, " +

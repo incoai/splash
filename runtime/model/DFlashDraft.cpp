@@ -99,21 +99,37 @@ DFlashDraftRing::DFlashDraftRing(
     : tracker_(std::move(tracker)), layers_(layout.layers) {
   if (!tracker_)
     throw std::invalid_argument("draft state allocation tracker is empty");
+  // A family loaded without a draft (ModelDescriptor::draftOptional) has no
+  // draft layers: its rings hold nothing and take no memory.
+  if (!layout.layers)
+    return;
+  // Full-attention layers (layout.fullLayerMask) hold a linear K/V of
+  // layout.fullKvSlots slots; sliding layers the compiled window.
+  if (layout.fullLayerMask &&
+      (layout.fullKvSlots < SPLASH_DRAFT_SLIDING_WINDOW ||
+       layout.fullKvSlots % SPLASH_DRAFT_ATTENTION_TILE != 0))
+    throw std::invalid_argument(
+        "full-attention draft KV slots must be tile-aligned and >= sliding window");
+  const uint64_t totalBytes = layout.ringBytes();
   const uint64_t before = backend.memoryStats().allocatedBytes;
   const metal::MetalBuffer base = backend.allocateBuffer(
-      layout.ringBytes(), metal::BufferStorage::Shared, label);
+      totalBytes, metal::BufferStorage::Shared, label);
   uint64_t cursor = 0;
-  for (DFlashDraftRingLayer &layer : layers_) {
-    layer.keys = backend.view(base, cursor, layout.tensorBytes());
-    cursor += layout.tensorBytes();
-    layer.values = backend.view(base, cursor, layout.tensorBytes());
-    cursor += layout.tensorBytes();
+  for (uint32_t layerIndex = 0; layerIndex < layout.layers; ++layerIndex) {
+    const uint64_t bytes = layout.layerTensorBytes(layerIndex);
+    DFlashDraftRingLayer &layer = layers_[layerIndex];
+    layer.kvSlots = layout.isFullLayer(layerIndex) ? layout.fullKvSlots
+                                                   : uint32_t{SPLASH_DRAFT_SLIDING_WINDOW};
+    layer.keys = backend.view(base, cursor, bytes);
+    cursor += bytes;
+    layer.values = backend.view(base, cursor, bytes);
+    cursor += bytes;
   }
-  if (cursor != layout.ringBytes())
+  if (cursor != totalBytes)
     throw std::logic_error("draft ring accounting mismatch");
   actualAllocatedBytes_ =
       metal::allocationDelta(before, backend.memoryStats().allocatedBytes);
-  if (actualAllocatedBytes_ < layout.ringBytes())
+  if (actualAllocatedBytes_ < totalBytes)
     throw std::logic_error("draft ring allocation is below declared bytes");
   tracker_->bytes.fetch_add(actualAllocatedBytes_, std::memory_order_relaxed);
 }
@@ -128,6 +144,9 @@ DFlashContextWindow::DFlashContextWindow(
     : tracker_(std::move(tracker)) {
   if (!tracker_)
     throw std::invalid_argument("draft state allocation tracker is empty");
+  // Nor, without a draft, its context window.
+  if (!layout.layers)
+    return;
   const uint64_t before = backend.memoryStats().allocatedBytes;
   buffer_ = backend.allocateBuffer(layout.windowBytes(), metal::BufferStorage::Shared, label);
   actualAllocatedBytes_ =
@@ -146,12 +165,21 @@ DFlashDraft::DFlashDraft(const DFlashDraftWeights &weights,
                          const ops::ExecutionPlans &operators,
                          const ops::Projection &head, ops::DraftVocabulary subset,
                          ops::LogitFinishValues finish, ops::StopTokens stopTokens,
-                         ops::DraftVocabulary narrowSubset)
+                         ops::DraftVocabulary narrowSubset, ops::DraftColumnTokens kept)
     : weights_(weights), backend_(backend), operators_(operators),
-      selector_(finish.tokens, stopTokens), head_(head), subset_(subset), narrowSubset_(narrowSubset),
+      selector_(finish.tokens, stopTokens, kept), head_(head), subset_(subset), narrowSubset_(narrowSubset),
       finish_(finish), subsetHead_(subsetRows(backend, head, subset)),
       narrowSubsetHead_(subsetRows(backend, head, narrowSubset).plannedAs(subsetHead_.outputSize)),
       contextKvProjections_(contextKvRows(backend, weights)) {
+  // A model loaded without a draft keeps one that is never encoded.
+  if (weights.layout.absent())
+    return;
+  if (kept.columns) {
+    if (kept.columns > head.outputSize || finish.tokens != weights.layout.vocabularySize || !(finish.softcap >= 0.0F) ||
+        subset != ops::DraftVocabulary{} || narrowSubset != ops::DraftVocabulary{})
+      throw std::invalid_argument("a draft over a head's kept rows proposes their tokens, of no subset");
+    return;
+  }
   if (head.outputSize != weights.layout.vocabularySize)
     throw std::invalid_argument("a draft's head is its vocabulary's");
   if (!finish.tokens || finish.tokens > head.outputSize || !(finish.softcap >= 0.0F) ||
@@ -273,7 +301,8 @@ void DFlashDraft::addContextKv(metal::CommandGraph &graph,
           backend_.view(buffers.ropeSin, ropeOffset,
                         uint64_t{span.rows} * (layout.attentionHeadDimension / 2) * sizeof(float)),
           span.ring[layer].keys, span.ring[layer].values, span.rows,
-          span.startPosition, layout.attentionShape());
+          span.startPosition, layout.attentionShape(),
+          layout.layerWindowParams(layer));
     }
   }
 }
@@ -289,6 +318,10 @@ void DFlashDraft::addLayers(metal::CommandGraph &graph, const DFlashDecodeBuffer
   const uint32_t rows = lanes * ExecutionLimits::draftQueryRows;
   const auto attentionPlan =
       operators_.draftAttention(layout.attentionShape(), lanes);
+  const auto fullAttentionPlan =
+      layout.fullLayerMask
+          ? operators_.draftAttention(layout.fullAttentionShape(), lanes)
+          : attentionPlan;
   const ops::Linear &linear = operators_.draftLinear();
   const ops::LinearScratch &scratch = buffers.linearScratch;
 
@@ -320,7 +353,10 @@ void DFlashDraft::addLayers(metal::CommandGraph &graph, const DFlashDecodeBuffer
     const ops::DraftDecodeAttentionBuffers attention{buffers.attention, buffers.persistentKeys[layer],
                                                      buffers.persistentValues[layer], buffers.queryKeys,
                                                      buffers.queryValues};
-    ops::DraftAttention::addDecode(graph, attention, lengths, attentionPlan);
+    ops::DraftAttention::addDecode(
+        graph, attention, lengths,
+        layout.isFullLayer(layer) ? fullAttentionPlan : attentionPlan,
+        layout.layerWindowParams(layer));
     linear.add(graph, {.input = buffers.attention, .output = buffers.projected, .scratch = scratch},
                weights.outputProjection, linear.plan(weights.outputProjection, rows));
     ops::DraftAttention::addConvolution(
@@ -440,7 +476,8 @@ void DFlashDraft::addContextCommit(
         graph, buffers.contextKv, weights_.layers[layer].keyNorm, buffers.ropeCos,
         buffers.ropeSin, buffers.persistentKeys[layer],
         buffers.persistentValues[layer], buffers.retainedRows, buffers.laneRows,
-        startPositions, step, layout.attentionShape());
+        startPositions, step, layout.attentionShape(),
+        layout.layerWindowParams(layer));
   }
 }
 

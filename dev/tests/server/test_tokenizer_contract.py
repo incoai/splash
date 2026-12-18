@@ -1,5 +1,7 @@
 import io
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import transformers
@@ -103,6 +105,24 @@ class TokenizerContractTests(unittest.TestCase):
             generation_constraints.TokenizerContractError, "EOS token"
         ):
             generation_constraints.check_capabilities(tokenizer, QWEN, READY)
+
+    def test_output_keep_list_holds_the_formats_tags(self):
+        """An output keep-list must hold every token the chat format reads
+        a reply by beside its stops, which the engine checks."""
+        tokenizer = self.tokenizer()
+        needed = generation_constraints.format_token_ids(tokenizer, QWEN)
+        self.assertEqual(needed, {248069, 248058})
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "keep.txt"
+            header = "# splash-keep-list v1 vocab=248320\n"
+            path.write_text(header + "0\n248058\n248069\n")
+            generation_constraints.check_output_keep_list(path, tokenizer, QWEN)
+            path.write_text(header + "0\n248058\n")
+            with self.assertRaisesRegex(
+                generation_constraints.TokenizerContractError,
+                r"lacks the tokens \[248069\]",
+            ):
+                generation_constraints.check_output_keep_list(path, tokenizer, QWEN)
 
     def test_startup_rejects_tokenizer(self):
         args = server.parse_args(["model", "--model", "owner/model"])

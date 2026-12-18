@@ -114,6 +114,14 @@ struct DraftVocabulary final {
   bool operator==(const DraftVocabulary &) const = default;
 };
 
+// The tokens of a head that holds some tokens' rows alone (an output
+// keep-list): column c < columns of its logits rows is token tokens[c]
+// (U32, ascending). None ({}) for a head of the vocabulary's rows.
+struct DraftColumnTokens final {
+  metal::MetalBuffer tokens;
+  uint32_t columns = 0;
+};
+
 // The draft's selector codebooks, which score the edge from a proposal
 // position's predecessor candidate to each of its candidates.
 struct DraftCodebooks final {
@@ -134,8 +142,9 @@ struct DraftCodebooks final {
 // likely chain.
 class DraftSelector final {
 public:
-  // Over a target's `vocabulary`, whose sequences `stopTokens` end.
-  explicit DraftSelector(uint32_t vocabulary, StopTokens stopTokens = {});
+  // Over a target's `vocabulary`, whose sequences `stopTokens` end, of a
+  // head whose columns are `kept`'s tokens where it names them.
+  explicit DraftSelector(uint32_t vocabulary, StopTokens stopTokens = {}, DraftColumnTokens kept = {});
 
   // Exact scratch/output bytes for that many proposal positions, at the
   // most shards a row (SPLASH_DRAFT_SAMPLING_MOST_SHARDS).
@@ -147,7 +156,8 @@ public:
   // rows' share of them; the most where no share binds (kNever).
   [[nodiscard]] static uint32_t shards(uint32_t lanes, uint32_t cores, uint32_t threadgroupsPerFourCores);
 
-  // Proposals from `vocabulary`'s tokens, whose logits rows buffers.logits
+  // Proposals from `vocabulary`'s tokens (the kept tokens' columns, of the
+  // whole vocabulary, where the selector has them), whose logits rows buffers.logits
   // holds `stride` floats apart (the head's outputs; a padded head's columns
   // past the tokens are never read), each row's top-16 over `shards` shards
   // of them (shards), each candidate's score after its edge softcapped at
@@ -165,6 +175,7 @@ public:
 private:
   uint32_t vocabulary_ = 0;
   StopTokens stopTokens_;
+  DraftColumnTokens kept_;
 };
 
 } // namespace splash::ops

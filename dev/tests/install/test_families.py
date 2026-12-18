@@ -50,6 +50,7 @@ UNUSABLE = {
         "--disable-ane",
         "--recalibrate-ane",
         "--max-image-pixels",
+        "--image-soft-tokens",
         "--reasoning-effort",
         "--default-reasoning-effort",
         "--strict-thinking",
@@ -69,13 +70,32 @@ UNUSABLE = {
         "--strict-thinking",
         "--loop-adapter",
     },
+    # A vision tower from its MLX conversions; no recurrent state, no ANE
+    # FFN. The model opens its reasoning channel itself, so a thinking budget
+    # caps it, but no generation prompt opens it for --strict-thinking.
+    "Gemma-4-26B-A4B": {
+        "--state-format",
+        "--cached-states",
+        "--ple-memory",
+        "--ple-file-cache",
+        "--sparse-kv-memory",
+        "--disable-ane",
+        "--recalibrate-ane",
+        "--strict-thinking",
+        "--loop-adapter",
+    },
 }
+# The MTP drafter's options act on Gemma 4's checkpoints alone (mtp_drafter).
+for name, flags in UNUSABLE.items():
+    if name != "Gemma-4-26B-A4B":
+        flags |= {"--mtp-depth", "--mtp-precision", "--mtp-keep-list"}
 # The context each family's models serve: their native window, and the most
 # past it, with YaRN, which stretches only the Qwen families'. Inkling 2's own
 # window, 1048576 tokens, is served up to the 1010000 it was validated at;
 # Qwen4-35B-A3B's native window is the runtime's KV ceiling, without YaRN.
 CONTEXT = {
     "Flint": (262144, 262144),
+    "Gemma-4-26B-A4B": (262144, 262144),
     "Inkling-2-Mini": (1010000, 1010000),
     "Qwen4-35B-A3B": (1048576, 1048576),
 }

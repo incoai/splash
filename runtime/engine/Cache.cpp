@@ -403,9 +403,32 @@ CacheLookup Cache::lookup(std::span<const uint32_t> prompt,
   return result;
 }
 
+std::optional<CacheDivergence> Cache::divergence(std::span<const uint32_t> prompt, PromptIdentity identity) const {
+  std::vector<uint64_t> blocks;
+  static_cast<void>(extendMatch(blocks, prompt, identity));
+  if (prompt.empty() || blocks.size() == (prompt.size() - 1) / KvCache::pageTokens)
+    return std::nullopt;
+  const auto page = static_cast<uint32_t>(blocks.size());
+  CacheDivergence result{page, page * KvCache::pageTokens, {}};
+  if (blocks.empty())
+    return result;
+  const std::span<const uint32_t> rest = prompt.subspan(result.position);
+  size_t shared = 0;
+  for (const uint64_t child : kv_.children(blocks.back())) {
+    const std::span<const uint32_t> tokens = kv_.key(child).tokens;
+    const auto same = static_cast<size_t>(std::ranges::mismatch(tokens, rest).in1 - tokens.begin());
+    if (result.cached.empty() || same > shared) {
+      shared = same;
+      result.cached.assign(tokens.begin() + static_cast<std::ptrdiff_t>(same), tokens.end());
+    }
+  }
+  result.position += static_cast<uint32_t>(shared);
+  return result;
+}
+
 void Cache::recordLookup(const CacheLookup &result) {
   lookup_.kvHitTokens += result.kvBoundary;
-  if (result.state && !result.state->state()->residentBytes())
+  if (result.state && !result.state->state()->resident())
     ++lookup_.stateDiskHits;
   if (result.junctionBoundary)
     ++lookup_.lazyJunctions;
@@ -4266,13 +4289,22 @@ bool Cache::freeDiskSpace(bool inUse, bool active, bool ahead, Worth worth) {
   case DiskVictim::StateOnly:
   case DiskVictim::StateInUse:
     quotaGaveUpState_ = true;
-    if (states_.stateResident(id))
+    if (states_.stateResident(id) && !next->whole)
       states_.dropDisk(id);
     else
       static_cast<void>(releaseState(id, true, false));
+    // An idle end's chain goes with it, whole: no copy stays that no point
+    // needs.
+    if (next->whole)
+      dropUnneededCopies();
     break;
   }
   return true;
+}
+
+void Cache::dropUnneededCopies() {
+  while (unneededWindow() || kv_.unneededCopy())
+    static_cast<void>(freeDiskSpace(false, false));
 }
 
 Cache::DiskChoice Cache::nextDiskReplacement(bool inUse, bool active, bool ahead, Worth worth) const {
@@ -4314,6 +4346,8 @@ Cache::DiskChoice Cache::nextDiskReplacement(bool inUse, bool active, bool ahead
     consider(DiskVictim::StateCopy, states_.diskCandidate(true));
     consider(DiskVictim::KvCopy, kv_.diskCandidate(true));
   }
+  if (!next && ahead)
+    next = idleEnd(worth.lastUse);
   if (next || ahead)
     return {next};
   if (forHistory)
@@ -4326,9 +4360,31 @@ Cache::DiskChoice Cache::nextDiskReplacement(bool inUse, bool active, bool ahead
   return {pick(DiskVictim::StateInUse, inUse ? states_.inUseDiskCandidate() : std::nullopt)};
 }
 
-bool Cache::diskHistory(uint64_t block) const {
-  if (!superseded(block))
-    return false;
+std::optional<Cache::DiskReplacement> Cache::idleEnd(uint64_t before) const {
+  // The ends in both orders of copies not in use, the oldest first.
+  std::vector<DiskReplacement> ends;
+  for (const bool duplicate : {false, true})
+    for (auto each = states_.diskCandidate(duplicate); each; each = states_.diskCandidate(duplicate, each)) {
+      ++searchVisits_;
+      if (!diskPointBelow(each->id))
+        ends.push_back({duplicate ? DiskVictim::StateCopy : DiskVictim::StateOnly, *each, true});
+    }
+  if (ends.size() <= liveConversations_)
+    return std::nullopt;
+  std::ranges::sort(ends, {}, [](const DiskReplacement &end) { return end.at.lastUsed; });
+  before = std::min(before, ends[ends.size() - liveConversations_].at.lastUsed);
+  for (const DiskReplacement &end : ends) {
+    if (end.at.lastUsed >= before)
+      break;
+    if (end.kind == DiskVictim::StateOnly && !certainReuse(end.at.id) && !states_.inUse(end.at.id))
+      return end;
+  }
+  return std::nullopt;
+}
+
+bool Cache::diskHistory(uint64_t block) const { return superseded(block) && diskPointBelow(block); }
+
+bool Cache::diskPointBelow(uint64_t block) const {
   // The nearest states below it on each branch: one with an SSD copy
   // supersedes it there; one without passes the search on below it.
   for (std::vector<uint64_t> pending = kv_.children(block); !pending.empty();) {
@@ -4755,6 +4811,35 @@ bool Cache::newestPoint(uint64_t block) const {
   return ordinaryPoint(block) && !superseded(block);
 }
 
+bool Cache::goneUnread(uint64_t state, const std::unordered_set<uint64_t> &gone) const {
+  // What a search of history (supersededNow) reads of the states gone: the
+  // ordinary ones, which end it and which a request went on to; whether
+  // any state stays below a block; and the state nearest above a reply's
+  // end no prompt rendered through (leftBehind). A state that is none of
+  // these changes no answer as it goes: one not ordinary, with a state that
+  // stays below it, and with no such end below it down the reply's own
+  // blocks to the nearest state that stays. So a reply's states of no bytes
+  // (Engine::publishStateBoundary) go without a walk up their chain; each
+  // one's walk took back the answers of every state above it, which a
+  // count then asked again at each of its releases.
+  if (states_.ordinary(state) || !stateBelow(state, gone))
+    return false;
+  for (std::vector<uint64_t> pending{state}; !pending.empty();) {
+    const uint64_t at = pending.back();
+    pending.pop_back();
+    for (const uint64_t child : kv_.children(at)) {
+      ++searchVisits_;
+      if (!kv_.heldReply(child) || kv_.replyStart(child))
+        continue;
+      if (unrenderedReply(child))
+        return false;
+      if (!states_.contains(child) || gone.contains(child))
+        pending.push_back(child);
+    }
+  }
+  return true;
+}
+
 void Cache::followGone(SupersededMemo &memo, const std::unordered_set<uint64_t> &gone) const {
   if (memo.seen.size() == gone.size())
     return;
@@ -4769,6 +4854,8 @@ void Cache::followGone(SupersededMemo &memo, const std::unordered_set<uint64_t> 
     if (!memo.seen.insert(each).second || !kv_.contains(each))
       continue;
     takeBack(each);
+    if (goneUnread(each, gone))
+      continue;
     SupersededMemo::Walked walk;
     // To the second state that stops searches: whether a request went on
     // from the first (supersededNow's wentOn) reads the states below it.

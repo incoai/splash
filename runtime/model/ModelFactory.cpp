@@ -1,6 +1,7 @@
 #include "ModelFactory.hpp"
 #include "model/DraftCheckpoint.hpp"
 #include "model/ExpertStore.hpp"
+#include "model/Gemma4Mtp.hpp"
 #include "model/GgufTarget.hpp"
 #include "model/LoraAdapter.hpp"
 #include "model/QwenState.hpp"
@@ -66,6 +67,11 @@ TargetWeights readTarget(metal::MetalBackend &backend, const Inkling2LoopLayout 
   return loadInkling2LoopWeights(backend, layout, files);
 }
 
+// Gemma 4's layers in its own order (loadGemma4Weights).
+TargetWeights readTarget(metal::MetalBackend &backend, const Gemma4Layout &layout, const QwenTargetFiles &files) {
+  return loadGemma4Weights(backend, layout, files);
+}
+
 // A family's target, and a looped Qwen4's with its adapter.
 template <class Layout>
 TargetWeights readTarget(metal::MetalBackend &backend, WeightImages &, const ModelDescriptor &, const Layout &layout,
@@ -103,6 +109,16 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
                                    .floorBytes = options.expertFloorBytes,
                                    .floorShare = options.expertFloorShare,
                                    .readers = options.readers};
+  // An output keep-list's rows of the head, which a Gemma 4 MLX checkpoint
+  // alone loads so (loadGemma4Weights); a DFlash2 draft proposes from the
+  // same rows (DFlashDraft).
+  std::vector<uint32_t> headRows;
+  if (!options.outputKeepList.empty()) {
+    const Gemma4Layout *gemma = std::get_if<Gemma4Layout>(&descriptor.target);
+    if (!gemma || descriptor.targetSource != TargetSource::Safetensors)
+      throw WeightStoreError("--output-keep-list takes a Gemma 4 MLX checkpoint");
+    headRows = readGemma4OutputKeepList(options.outputKeepList, *gemma);
+  }
   TargetWeights target = std::visit(
       [&](const auto &layout) -> TargetWeights {
         const std::filesystem::path directory = root / "target";
@@ -114,10 +130,18 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
         table.fileCache = options.tableFileCache;
         switch (descriptor.targetSource) {
         case TargetSource::Safetensors: {
-          const auto plan = safetensorsTargetPlan(layout, descriptor.integerSchemes);
+          SafetensorsTargetPlan plan = safetensorsTargetPlan(layout, descriptor.integerSchemes);
+          plan.headRows = headRows;
           SafetensorsTargetLoader loader(backend, images, directory, plan, table, experts, options.weights,
                                          descriptor.oqh);
-          return readTarget(backend, images, descriptor, layout, std::ref(loader));
+          TargetWeights weights = readTarget(backend, images, descriptor, layout, std::ref(loader));
+          if (auto *gemma = std::get_if<Gemma4Weights>(&weights))
+            gemma->mtp = loadGemma4Mtp(backend, images, directory, gemma->layout,
+                                       {.depth = options.mtpDepth,
+                                        .bfloat16 = options.mtpBfloat16,
+                                        .keepList = options.mtpKeepList},
+                                       gemma->files);
+          return weights;
         }
         case TargetSource::Gguf: {
           GgufTargetLoader loader(backend, images, findTargetGgufs(directory), ggufTargetPlan(layout), table,
@@ -164,13 +188,21 @@ LoadedModel loadModel(metal::MetalBackend &backend,
   // the vision tower's, the draft's and the LoRA adapter's here, the target's
   // by its loader.
   const auto vision = planVisionLoader(root, result.descriptor);
-  DraftCheckpointLoader draft(backend, images, root / "draft", result.descriptor.draft);
+  // A family that may run without a draft (ModelDescriptor::draftOptional)
+  // and whose root has none loads no draft: its layout stays absent().
+  std::optional<DraftCheckpointLoader> draft;
+  if (!result.descriptor.draft.absent())
+    draft.emplace(backend, images, root / "draft", result.descriptor.draft);
   if (result.descriptor.lora)
     static_cast<void>(loraAdapterBytes(root / "lora", *result.descriptor.lora,
                                        std::visit([](const auto &layout) { return loraTargetShapes(layout); },
                                                   result.descriptor.target)));
   result.target = loadTarget(backend, images, root, result.descriptor, options);
-  result.draft = loadDFlashDraftWeights(backend, draft, result.descriptor.draft);
+  if (const auto *gemma = std::get_if<Gemma4Weights>(&result.target)) result.descriptor.targetDrafter = gemma->mtp.has_value();
+  if (draft)
+    result.draft = loadDFlashDraftWeights(backend, *draft, result.descriptor.draft);
+  else
+    result.draft.layout = result.descriptor.draft;
   result.vision = loadVisionWeights(backend, images, vision.get());
 
   std::vector<WeightFileRecord> records(result.targetFiles().begin(),
@@ -179,12 +211,26 @@ LoadedModel loadModel(metal::MetalBackend &backend,
                  result.draft.files.end());
   records.insert(records.end(), result.vision.files.begin(),
                  result.vision.files.end());
+  // Served routing (servedExperts) computes other K/V and step costs: a cache
+  // and costs of its own.
+  if (const auto *gemma = std::get_if<Gemma4Layout>(&result.descriptor.target); gemma && gemma->servedExpertsPerToken)
+    records.push_back({.relativePath = "served-routing",
+                       .formats = "experts " + std::to_string(gemma->servedExpertsPerToken) +
+                                  (gemma->expertWeightMass ? " mass" : " raw")});
   result.manifestFingerprintSha256 = weightManifestFingerprint(records);
+  result.cacheFingerprintSha256 = cacheFingerprint(std::move(records));
+  // A model with a LoRA adapter keeps its namespace whole, the adapter's
+  // modules in it: no keep-list shares it.
   if (result.descriptor.lora)
-    result.manifestFingerprintSha256 =
+    result.cacheFingerprintSha256 = result.manifestFingerprintSha256 =
         weightDigest(result.manifestFingerprintSha256 + " target " + result.targetManifestFingerprint());
   requireCompatibleModel(result);
   return result;
+}
+
+std::string cacheFingerprint(std::vector<WeightFileRecord> records) {
+  std::erase_if(records, [](const WeightFileRecord &record) { return record.cacheFree; });
+  return weightManifestFingerprint(records);
 }
 
 std::string stepCostsKey(const LoadedModel &model, const kv::PageStorage &kvPages,

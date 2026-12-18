@@ -33,8 +33,8 @@ class QwenStateStorage;
 class SsdReaders;
 class VisionLoader;
 
-using TargetWeights =
-    std::variant<Qwen3_8Weights, Qwen3_6MoeWeights, Qwen4ExpWeights, FlintWeights, Inkling2LoopWeights>;
+using TargetWeights = std::variant<Qwen3_8Weights, Qwen3_6MoeWeights, Qwen4ExpWeights, FlintWeights,
+                                   Inkling2LoopWeights, Gemma4Weights>;
 
 // How a model loads beside its descriptor: with streamedTableBytes, the rows
 // of a table the target's GGUF holds (model/ModelSizing.hpp) stream from its
@@ -50,6 +50,10 @@ using TargetWeights =
 // says (gguf::float16Planes, --weights). A streamed table reads its rows as
 // tableFileCache asks of its format on this Mac (tableFileCacheOf,
 // SparseRowStoreOptions::fileCache, --ple-file-cache).
+// The deepest MTP drafter chain a cycle verifies: a verify block's rows past
+// its anchor (SPLASH_TREE_CHAIN_TOKENS).
+inline constexpr uint32_t kMaximumMtpDepth = 15;
+
 struct ModelLoadOptions final {
   uint64_t streamedTableBytes = 0;
   TableFileCache tableFileCache = TableFileCache::Auto;
@@ -58,6 +62,17 @@ struct ModelLoadOptions final {
   double expertFloorShare = kExpertFloorShare;
   std::shared_ptr<SsdReaders> readers;
   gguf::Float16Weights weights = gguf::Float16Weights::Published;
+  // A Gemma 4 checkpoint's MTP drafter (loadGemma4Mtp): the tokens its chain
+  // drafts, 0 loading none, at most kMaximumMtpDepth, and whether its
+  // projections load as stored.
+  uint32_t mtpDepth = 4;
+  bool mtpBfloat16 = false;
+  // Its head's keep-list (Gemma4MtpOptions::keepList); empty for none.
+  std::filesystem::path mtpKeepList;
+  // --output-keep-list: the tokens whose rows alone a Gemma 4 target's head
+  // holds (readGemma4OutputKeepList), so the only ones a reply writes; empty
+  // for every token.
+  std::filesystem::path outputKeepList;
 };
 
 struct LoadedModel final {
@@ -68,6 +83,8 @@ struct LoadedModel final {
   DFlashDraftWeights draft;
   VisionTowerWeights vision;
   std::string manifestFingerprintSha256;
+  // What the persistent cache's namespace takes (cacheFingerprint).
+  std::string cacheFingerprintSha256;
 
   [[nodiscard]] const std::string &name() const noexcept {
     return descriptor.name;
@@ -164,6 +181,14 @@ struct RuntimeContext final {
 [[nodiscard]] std::string stepCostsKey(const LoadedModel &model, const kv::PageStorage &kvPages,
                                        const QwenStateStorage &stateStorage, const ops::ExecutionPlans &operators,
                                        const metal::MetalBackend &backend, std::string_view buildId);
+
+// The weight manifest's fingerprint of `records` without those of images
+// whose plan marks them cacheFree (gguf::Image::cacheFree): a Gemma 4 MLX
+// target's head (its final norm and logits' rows) and its MTP drafter's
+// images. A restore point holds K/V and states alone and a restore prefills
+// the prompt's last token, whose logits the head computes anew, so keep-lists
+// and drafter options share one cache. Every other image counts.
+[[nodiscard]] std::string cacheFingerprint(std::vector<WeightFileRecord> records);
 
 // Validates only the interface between independently defined target and draft
 // architectures. Each architecture validates its own tensor and state layout.

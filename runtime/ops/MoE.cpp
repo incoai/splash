@@ -458,8 +458,17 @@ void MoE::addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers, cons
   const MoeWorkspace &required = plan.workspace();
   const uint64_t hiddenRows = uint64_t{rows} * shape.hiddenSize * sizeof(uint16_t);
   requireBytes(buffers.input, uint64_t{plan.inputRows()} * shape.hiddenSize * sizeof(uint16_t), "MoE input");
-  requireBytes(buffers.residual, hiddenRows, "MoE residual");
-  requireBytes(buffers.output, hiddenRows, "MoE output");
+  // The combine's rows, unless the caller combines the routes
+  // itself (addExpertOutputs) and binds neither.
+  if (buffers.residual || buffers.output) {
+    requireBytes(buffers.residual, hiddenRows, "MoE residual");
+    requireBytes(buffers.output, hiddenRows, "MoE output");
+  }
+  if (buffers.routerInput)
+    requireBytes(buffers.routerInput, uint64_t{rows} * shape.hiddenSize * elementBytes(buffers.routerInputType),
+                 "MoE router input");
+  else if (buffers.routerInputType != FloatInput::BFloat16)
+    throw std::invalid_argument("a MoE block's own input is bf16");
   const MoeScratch &scratch = buffers.scratch;
   for (const MoeScratchField &field : kMoeScratchFields)
     requireBytes(scratch.*field.buffer, required.*field.bytes, field.name);
@@ -468,9 +477,10 @@ void MoE::addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers, cons
   const uint32_t lanes = group.lanes;
   if (lanes > SPLASH_MAXIMUM_BATCH_WIDTH) throw std::invalid_argument("a MoE step has more lanes than a batch");
   if (lanes) requireBytes(buffers.laneRows, uint64_t{lanes} * sizeof(SplashLaneRows), "MoE lane rows");
-  MoE::addRoutes(graph, buffers.input, weights.router, weights.sharedScalarGate, weights.selectionBias,
+  MoE::addRoutes(graph, buffers.routerInput ? buffers.routerInput : buffers.input, weights.router,
+                 weights.sharedScalarGate, weights.selectionBias,
                  scratch.groupedInput, scratch.selectedExperts, scratch.routingWeights, rows, shape,
-                 plan.configuration().ggufRouterTile);
+                 plan.configuration().ggufRouterTile, buffers.routerInputType);
   // The expert passes launch the live tiles alone, on grids the grouping
   // writes with the tile count: a one-lane 35B decode step fills a median of
   // 30 of the 65 tiles it could, and the idle ones' threadgroups, returning at
@@ -515,9 +525,12 @@ void MoE::addExpertOutputs(metal::CommandGraph &graph, const MoeBuffers &buffers
   }
 }
 
+// Then the combine.
 void MoE::addRouted(metal::CommandGraph &graph, const MoeBuffers &buffers,
                     const BlockMoeWeights &weights, const MoePlan &plan,
                     const MoeCombineConvolution *convolution) {
+  if (!buffers.residual || !buffers.output)
+    throw std::invalid_argument("a MoE combine has no residual or output rows");
   addExpertOutputs(graph, buffers, weights, plan);
   addCombine(graph, buffers, plan, convolution);
 }
@@ -550,14 +563,19 @@ void MoE::addCombineConvolution(metal::CommandGraph &graph, const MoeCombine &co
 void MoE::addRoutes(metal::CommandGraph &graph, const metal::MetalBuffer &input, const QuantizedSegment &router,
                     const QuantizedSegment &sharedScalarGate, const metal::MetalBuffer &selectionBias,
                     const metal::MetalBuffer &scores, const metal::MetalBuffer &selected,
-                    const metal::MetalBuffer &routingWeights, uint32_t rows, MoeShape shape, FloatTile routerTile) {
+                    const metal::MetalBuffer &routingWeights, uint32_t rows, MoeShape shape, FloatTile routerTile,
+                    FloatInput inputType) {
   // The router's fp32 scores, in the format its checkpoint holds it
   // (BlockMoeWeights), in rows of routerWidth() expert slots, as the select
   // kernel of that width reads, which weights gated shared slices by the
   // sigmoid of the input's product with the scalar gate.
   const uint32_t width = shape.routerWidth();
-  addGgufFloat(graph, input, router, scores, rows, width, 0, FloatOutput::Float32, routerTile);
-  const MoeRouteParams route{rows, shape.hiddenSize, shape.experts, shape.expertsPerToken};
+  // fp32 input rows run on the simdgroup tile (addGgufFloat), and no shared gate reads them.
+  const bool floatInput = inputType == FloatInput::Float32;
+  if (floatInput && shape.sharedGate) throw std::invalid_argument("a shared expert gate reads bf16 router input");
+  addGgufFloat(graph, input, router, scores, rows, width, 0, FloatOutput::Float32,
+               floatInput ? FloatTile::Simdgroup : routerTile, inputType);
+  const MoeRouteParams route{rows, shape.hiddenSize, shape.experts, shape.expertsPerToken, shape.massRanks};
   const std::string select = routingKernel("moe_route_select_f32", shape, &CompiledMoeRouting::selectSuffix);
   if (shape.selectionBias) {
     graph.add(select, {scores, selectionBias, selected, routingWeights}, MoeBiasedRouteParams{route, shape.routedScale},

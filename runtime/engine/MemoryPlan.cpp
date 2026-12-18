@@ -269,8 +269,8 @@ std::optional<std::string> ModelMemoryProfile::validationError() const {
   if (spill.enabled && !targetKvLayout.spillable()) return "spill_plan_needs_a_spillable_layout";
   if (!ops::validFormat(stateFormat)) return "invalid_state_format";
   if (!footprint.targetWeightsBytes) return "target_weight_bytes_required";
-  if (!footprint.draftWeightsBytes) return "draft_weight_bytes_required";
-  if (!footprint.runtime.laneStatePlannedAllocatedBytes) {
+  // A draftless family without recurrent state (Gemma 4) keeps no lane state.
+  if (!footprint.runtime.laneStatePlannedAllocatedBytes && footprint.draftWeightsBytes) {
     return "lane_state_bytes_required";
   }
   if (!footprint.runtime.sharedPrefillPlannedAllocatedBytes) {
@@ -403,7 +403,7 @@ EngineMemoryPlan::Warmup EngineMemoryPlan::warmup(uint32_t runwayPages) const no
   const uint64_t room = saturatingSubtract(breakdown_.dynamicBudgetBytes,
                                            uint64_t{runwayPages} * breakdown_.kvPageBytes + model_.spill.heldBytes());
   const bool restores = room >= lane + restore;
-  const uint64_t widths = (room - (restores ? restore : 0)) / lane;
+  const uint64_t widths = (room - (restores ? restore : 0)) / std::max<uint64_t>(lane, 1);
   return {static_cast<uint32_t>(std::min<uint64_t>(breakdown_.maximumBatchWidth, widths)), restores};
 }
 

@@ -450,6 +450,27 @@ void outcomesOfCycles() {
           "verify rows past the tree were accepted");
 }
 
+// A head chain's estimate is kPrior by every depth until it observes; each
+// verified token is a label, by its depth's bucket, a sampled lane's apart.
+void headChainsLearn() {
+  using splash::model::HeadAcceptance;
+  const double w = LookupAcceptance::kPriorLabels, prior = HeadAcceptance::kPrior;
+  const auto near = [](double a, double b) { return std::fabs(a - b) < 1e-6; };
+  HeadAcceptance acceptance;
+  for (const uint32_t depth : {0U, 1U, 5U, 40U})
+    require(acceptance.rate(kGreedy, depth) == HeadAcceptance::kPrior, "an estimate before any outcome");
+  // Three tokens verified, the first two accepted, the third rejected
+  // (depth 2, whose bucket depth 3 shares).
+  acceptance.observe(kGreedy, 3, 2);
+  require(near(acceptance.rate(kGreedy, 0), (1 + w * prior) / (1 + w)) &&
+              near(acceptance.rate(kGreedy, 1), (1 + w * prior) / (1 + w)) &&
+              near(acceptance.rate(kGreedy, 3), (0 + w * prior) / (1 + w)) &&
+              acceptance.rate(kGreedy, 4) == HeadAcceptance::kPrior,
+          "a head chain's labels are not its verified tokens by depth");
+  require(acceptance.rate(!kGreedy, 0) == HeadAcceptance::kPrior, "a greedy lane's label taught a sampled lane");
+  rejects([&] { acceptance.observe(kGreedy, 1, 2); }, "invalid head outcome", "more accepted than verified");
+}
+
 int main(int argc, char **argv) {
   try {
     if (argc != 2)
@@ -464,6 +485,7 @@ int main(int argc, char **argv) {
     learnsFromOutcomes();
     greedyAndSampledLanesCountApart();
     outcomesOfCycles();
+    headChainsLearn();
   } catch (const std::exception &error) {
     std::cerr << "lookup_proposals_test: FAIL: " << error.what() << '\n';
     return 1;

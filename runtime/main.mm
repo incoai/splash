@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -156,7 +157,10 @@ void printUsage(std::string_view executable) {
       " [--activations auto|bf16] [--weights original|auto] [--relaunch-context TOKENS]"
       " [--ple-memory BYTES|auto|off] [--ple-file-cache on|off|auto]"
       " [--expert-memory BYTES|auto|off] [--sparse-kv-memory BYTES|auto]"
-      " [--kv-spill always] [--verify-rows auto|all]"
+      " [--kv-spill always] [--verify-rows auto|all] [--mtp-depth DEPTH] [--mtp-precision 4bit|bf16]"
+      " [--mtp-keep-list FILE] [--output-keep-list FILE] [--log-reuse-divergence on|off]"
+      " [--experts-per-token N] [--expert-weight-scale raw|mass]"
+      " [--ane-dense-ffn ROWS] [--ane-dense-ffn-precision w8a8|fp16]"
       " [--max-concurrent-requests REQUESTS]");
   writeStderrLine("       " + command + " model-check mlx-affine none|safetensors CONFIG [SHARDS] [DRAFT_CONFIG]");
   writeStderrLine("       " + command + " model-check gguf none|gguf CONFIG GGUF_HEADERS [DRAFT_CONFIG]");
@@ -213,6 +217,85 @@ std::filesystem::path splashCaches() {
                        : std::filesystem::path();
 }
 
+// serve-native's --experts-per-token N (0: the model's) and
+// --expert-weight-scale raw|mass, taken out of argv before the engine reads
+// its options (takeServedExperts), then applied to the model it inspected
+// (serveExperts).
+// ponytail: read beside parseNativeArguments, whose runtime/engine line
+// budget is the owner's to raise; into NativeArguments once raised.
+struct ServedExperts final {
+  uint32_t perToken = 0;
+  bool mass = false;
+};
+ServedExperts takeServedExperts(int &argc, char **argv) {
+  ServedExperts served;
+  int kept = 0;
+  for (int index = 0; index < argc; ++index) {
+    const std::string_view option = argv[index];
+    if (option != "--experts-per-token" && option != "--expert-weight-scale") {
+      argv[kept++] = argv[index];
+      continue;
+    }
+    const std::string_view value = index + 1 < argc ? argv[++index] : "";
+    if (option == "--expert-weight-scale") {
+      if (value != "raw" && value != "mass") throw engine::UsageError("--expert-weight-scale requires raw or mass");
+      served.mass = value == "mass";
+    } else if (const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), served.perToken);
+               error != std::errc() || end != value.data() + value.size() || !served.perToken ||
+               served.perToken > model::kMaximumServedExpertsPerToken) {
+      throw engine::UsageError("--experts-per-token requires an integer in [1, " +
+                               std::to_string(model::kMaximumServedExpertsPerToken) + "]");
+    }
+  }
+  argc = kept;
+  return served;
+}
+// serve-native's --ane-dense-ffn ROWS, taken out of argv as
+// takeServedExperts takes its options: a GELU dense FFN beside the experts
+// (Gemma 4's) whole on the Neural Engine in prefill chunks of ROWS or more,
+// 128 to the prefill budget (engine::AneFfnSetting::wholeRows); 0: off; and
+// --ane-dense-ffn-precision w8a8|fp16 (engine::AneFfnSetting::wholeFp16).
+struct AneDenseFfn final {
+  uint32_t rows = 0;
+  bool fp16 = false;
+};
+AneDenseFfn takeAneDenseFfn(int &argc, char **argv) {
+  AneDenseFfn taken;
+  int kept = 0;
+  for (int index = 0; index < argc; ++index) {
+    const std::string_view option = argv[index];
+    if (option != "--ane-dense-ffn" && option != "--ane-dense-ffn-precision") {
+      argv[kept++] = argv[index];
+      continue;
+    }
+    const std::string_view value = index + 1 < argc ? argv[++index] : "";
+    if (option == "--ane-dense-ffn-precision") {
+      if (value != "w8a8" && value != "fp16") throw engine::UsageError("--ane-dense-ffn-precision requires w8a8 or fp16");
+      taken.fp16 = value == "fp16";
+    } else if (const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), taken.rows);
+               error != std::errc() || end != value.data() + value.size() ||
+               taken.rows < ops::AneFfn::kLeastWholeRows || taken.rows > ops::AneFfn::kMaximumRows) {
+      throw engine::UsageError("--ane-dense-ffn requires rows in [" + std::to_string(ops::AneFfn::kLeastWholeRows) +
+                               ", " + std::to_string(ops::AneFfn::kMaximumRows) + "]");
+    }
+  }
+  if (taken.fp16 && !taken.rows) throw engine::UsageError("--ane-dense-ffn-precision fp16 requires --ane-dense-ffn");
+  argc = kept;
+  return taken;
+}
+
+// `model` served with `served`'s routing, whose start logs a MoE target's
+// experts a token and their weights' scale (model::routedExpertsLine).
+model::ModelDescriptor serveExperts(const model::ModelDescriptor &model, ServedExperts served) {
+  try {
+    model::ModelDescriptor result = model::servedExperts(model, served.perToken, served.mass);
+    if (const std::string line = model::routedExpertsLine(result); !line.empty()) logLine(line);
+    return result;
+  } catch (const std::invalid_argument &error) {
+    throw engine::UsageError(error.what());
+  }
+}
+
 engine::RuntimeBootstrapConfig
 bootstrapConfig(const engine::NativeArguments &arguments) {
   engine::RuntimeBootstrapConfig config;
@@ -247,9 +330,14 @@ bootstrapConfig(const engine::NativeArguments &arguments) {
   config.resources.lanes = arguments.lanes;
   config.resources.int8Activations = arguments.int8Activations;
   config.resources.weights = arguments.weights;
+  config.resources.mtpDepth = arguments.mtpDepth;
+  config.resources.mtpBfloat16 = arguments.mtpBfloat16;
+  config.resources.mtpKeepList = arguments.mtpKeepList;
+  config.resources.outputKeepList = arguments.outputKeepList;
   config.nativeLoop.engine.maxContext = arguments.maxContext;
   config.nativeLoop.engine.decodeShare = arguments.decodeShare;
   config.nativeLoop.gpuSharePercent = arguments.gpuSharePercent;
+  config.nativeLoop.engine.logReuseDivergence = arguments.logReuseDivergence;
   return config;
 }
 
@@ -323,7 +411,10 @@ int serveNative(int argc, char **argv) {
 
   std::unique_ptr<engine::ServingRuntime> runtime;
   try {
-    const engine::NativeArguments arguments = engine::parseNativeArguments(argc, argv);
+    const ServedExperts experts = takeServedExperts(argc, argv);
+    const AneDenseFfn aneDense = takeAneDenseFfn(argc, argv);
+    engine::NativeArguments arguments = engine::parseNativeArguments(argc, argv);
+    arguments.model = serveExperts(arguments.model, experts);
     pressureMonitor.emplace(transport.controlNotifier());
     engine::StartupRetryWindow recovery(supervision::kStartRetryWindow);
     bool reportedRecoveryWait = false;
@@ -331,6 +422,8 @@ int serveNative(int argc, char **argv) {
       if (transport.shutdownRequested())
         return static_cast<int>(engine::NativeProcessExit::CleanEof);
       engine::RuntimeBootstrapConfig config = bootstrapConfig(arguments);
+      config.resources.aneFfn.wholeRows = aneDense.rows;
+      config.resources.aneFfn.wholeFp16 = aneDense.fp16;
       config.resources.memoryPressure = [&] { return pressureMonitor->pressure(); };
       config.resources.cancelled = [&] { return transport.shutdownRequested(); };
       if (arguments.preventIdleSleep)
@@ -506,6 +599,7 @@ int printFamilies(int argc) {
             .field("dense_ffn", facts.denseFfn)
             .field("context_tokens", facts.contextTokens)
             .field("max_context_tokens", facts.maximumContextTokens)
+            .field("mtp_drafter", facts.mtpDrafter)
             .field("activations", facts.activations)
             .array("kv_formats", [&] {
               for (const kv::FormatFacts &format : kv::kFormatFacts)

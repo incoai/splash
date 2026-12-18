@@ -1,5 +1,6 @@
 #include "engine/Engine.hpp"
 #include "AwakeClock.hpp"
+#include "StderrLine.hpp"
 #include "Supervision.hpp"
 #include "engine/EngineAllocate.hpp"
 
@@ -1200,7 +1201,7 @@ bool Engine::admit(Request &active, double now) {
     kv = allocate([&] { return cache_.restoreRequest(requestId, lookup, heldPages(active)); }, spec,
                   Refusal::Waits);
   const bool restoring =
-      lookup.state && (!lookup.state->state()->residentBytes() ||
+      lookup.state && (!lookup.state->state()->resident() ||
                        cache_.kvRestoreStatus(requestId) == KvRestoreStatus::Pending);
   if (kv.admission.granted() && (resuming || restoring)) {
     // Its new pages past the chain it restored come cleared: a resume's
@@ -1279,6 +1280,11 @@ void Engine::completeAdmission(Request &active, CacheLookup &lookup,
   if (lookup.state) {
     active.unprovenState = lookup.state->kvBlock();
     active.latestCheckpoint = cache_.checkpointState(lookup.state->kvBlock());
+    // A start from a reply's tail goes on from that reply: its tail retires.
+    const auto tail = std::ranges::find(replyTails_, active.latestCheckpoint.kvBlock,
+                                        [](const ReplyTail &each) { return each.point.kvBlock; });
+    if (!resuming && tail != replyTails_.end())
+      retireReplyTail(tail->request);
     // A restored replay point of the prompt already has the ordinary state
     // the lane needs, in whichever tier holds it: a promotion that found no
     // cache slot leaves it on disk. Other restored progress points, the end of
@@ -1312,12 +1318,24 @@ void Engine::completeAdmission(Request &active, CacheLookup &lookup,
   cache_.recordLookup(lookup);
   // A state no RAM holds is the SSD cache's copy (Cache::recordLookup).
   const StateSource source = !lookup.state ? StateSource::None
-                             : lookup.state->state()->residentBytes() ? StateSource::Memory
+                             : lookup.state->state()->resident() ? StateSource::Memory
                                                                        : StateSource::Disk;
   const auto [reuseEnd, reuseEndTokens] = endOfReuse(lookup, std::exchange(active.failedRestoreTokens, 0));
   events_.started(active.request.id,
                   {resumeBoundary, lookup.kvBoundary, source, lookup.lostState, reuseEnd, reuseEndTokens},
                   *active.lane);
+  if (config_.logReuseDivergence)
+    if (const auto parted = cache_.divergence(active.exactTokens, promptIdentity(active.request))) {
+      const auto ids = [](std::span<const uint32_t> tokens) {
+        std::string text;
+        for (const uint32_t token : tokens.first(std::min<size_t>(tokens.size(), 8)))
+          text += ' ' + std::to_string(token);
+        return text.empty() ? std::string(" none") : text;
+      };
+      logLine("Reuse divergence · request ", active.request.id, " · cached ", resumeBoundary, " · KV ",
+              lookup.kvBoundary, " · page ", parted->page, " · token ", parted->position, " · cached ids",
+              ids(parted->cached), " · prompt ids", ids(std::span(active.exactTokens).subspan(parted->position)));
+    }
   if (active.request.returnProgress) {
     active.reportedPromptTokens = resumeBoundary;
     events_.promptProgress(active.request.id, resumeBoundary);
@@ -1512,6 +1530,23 @@ bool Engine::retireCheckpoint(Request &active) {
   return true;
 }
 
+void Engine::retireReplyTail(uint64_t request, size_t beyond) {
+  const auto own = [&](const ReplyTail &tail) { return tail.request == request; };
+  while (static_cast<size_t>(std::ranges::count_if(replyTails_, own)) >= beyond)
+    retireTailState(static_cast<size_t>(std::ranges::find_if(replyTails_, own) - replyTails_.begin()));
+}
+
+void Engine::retireTailState(size_t index) {
+  const StateCheckpoint point = replyTails_[index].point;
+  replyTails_.erase(replyTails_.begin() + static_cast<std::ptrdiff_t>(index));
+  // A lane that holds it as its recovery point retires it as it rolls.
+  if (std::none_of(requests_.begin(), requests_.end(), [&](const auto &entry) {
+        return !entry.second.finalized && entry.second.latestCheckpoint.kvBlock == point.kvBlock &&
+               entry.second.latestCheckpoint.publication == point.publication;
+      }))
+    static_cast<void>(cache_.retireCheckpointState(point));
+}
+
 void Engine::publishCommittedBlocks(Request &active, uint32_t committedTokens) {
   // A replay owns only the complete pages published before suspension.
   const uint32_t replayed = std::min(committedTokens, active.publishedTokens);
@@ -1595,8 +1630,10 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
   // rebuilt replay point counts as a replay-state publication, not a
   // junction.
   const bool replay = !checkpoint && objective.tokens == promptReplayBoundary(active);
-  // It and the head's state keep the lane's checkpoint cached.
-  const bool keeps = keepsCheckpoint(active, objective);
+  // It, the head's state and a reply's state of no bytes, whose tail the
+  // reply's later states share, keep the lane's checkpoint cached.
+  const bool tailed = checkpoint && objective.tokens > active.promptTokens && state && !state->bytes();
+  const bool keeps = keepsCheckpoint(active, objective) || tailed;
   uint64_t &failures = checkpoint ? counters_.checkpointPublicationFailures
                        : replay   ? counters_.replayStatePublicationFailures
                                   : counters_.junctionMaterializationFailures;
@@ -1693,6 +1730,15 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
   // above to give this state its buffers.
   if (!keeps)
     static_cast<void>(retireCheckpoint(active));
+  // A reply's state of no bytes keeps the states before it only as far as
+  // its tail: the one that leaves the tail retires, and the oldest of all
+  // the tails beyond kReplyTails of them.
+  if (tailed && active.latestCheckpoint && active.latestCheckpoint.kvBlock != block) {
+    replyTails_.push_back({active.latestCheckpoint, active.request.id});
+    retireReplyTail(active.request.id, kReplyTailStates);
+    if (replyTails_.size() > kReplyTails * (kReplyTailStates - 1))
+      retireTailState(0);
+  }
   active.latestCheckpoint = checkpoint ? cache_.checkpointState(block)
                                        : StateCheckpoint{};
   // The head's state goes to write-behind as a head, which new conversations

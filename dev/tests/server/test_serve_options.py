@@ -170,6 +170,52 @@ OPTIONS = {
         {"auto": "auto", "all": "all"},
         ("", "budget", "every", "ALL"),
     ),
+    "--mtp-depth": values(
+        "--mtp-depth",
+        {"off": 0, "OFF": 0, "0": 0, "1": 1, "4": 4, "15": 15},
+        ("", "16", "-1", "four"),
+    ),
+    "--mtp-keep-list": values(
+        "--mtp-keep-list",
+        {
+            "/srv/keep.txt": Path("/srv/keep.txt"),
+            "~/keep.txt": Path.home() / "keep.txt",
+        },
+        ("", " "),
+    ),
+    "--output-keep-list": values(
+        "--output-keep-list",
+        {
+            "/srv/keep.txt": Path("/srv/keep.txt"),
+            "~/keep.txt": Path.home() / "keep.txt",
+        },
+        ("", " "),
+    ),
+    "--experts-per-token": values(
+        "--experts-per-token",
+        {"1": 1, "4": 4, "16": 16},
+        ("", "0", "17", "-1", "four"),
+    ),
+    "--ane-dense-ffn": values(
+        "--ane-dense-ffn",
+        {"128": 128, "512": 512, "2048": 2048},
+        ("", "0", "127", "2049", "all"),
+    ),
+    "--ane-dense-ffn-precision": values(
+        "--ane-dense-ffn-precision",
+        {"w8a8": "w8a8", "fp16": "fp16"},
+        ("", "int8", "FP16"),
+    ),
+    "--expert-weight-scale": values(
+        "--expert-weight-scale",
+        {"raw": "raw", "mass": "mass"},
+        ("", "Mass", "norm"),
+    ),
+    "--mtp-precision": values(
+        "--mtp-precision",
+        {"4bit": "4bit", "bf16": "bf16"},
+        ("", "4-bit", "BF16", "fp16"),
+    ),
     "--ple-memory": values(
         "--ple-memory",
         {
@@ -186,6 +232,11 @@ OPTIONS = {
         "--ple-file-cache",
         {"auto": "auto", "on": "on", "off": "off"},
         ("", "AUTO", "ON", "true"),
+    ),
+    "--log-reuse-divergence": values(
+        "--log-reuse-divergence",
+        {"off": "off", "on": "on"},
+        ("", "auto", "ON", "true"),
     ),
     "--expert-memory": values(
         "--expert-memory",
@@ -310,6 +361,11 @@ OPTIONS = {
         "--max-image-pixels",
         {str(images.MIN_PIXELS): images.MIN_PIXELS, "1048576": 1048576},
         (str(images.MIN_PIXELS - 1), str(images.MAX_PIXELS + 1), "-1", "many"),
+    ),
+    "--image-soft-tokens": values(
+        "--image-soft-tokens",
+        {"70": 70, "1120": 1120},
+        ("0", "280.0", "300", "2240", "many"),
     ),
     "--request-timeout": values(
         "--request-timeout",
@@ -666,6 +722,15 @@ class ServeOptionsTests(unittest.TestCase):
                     ),
                     [args.binary, "serve-native", args.model_root, *arguments],
                 )
+        # The served routing, which serve-native reads before the engine's
+        # options (runtime/main.mm takeServedExperts), left out at its defaults.
+        routing = ["--experts-per-token", "4", "--expert-weight-scale", "mass"]
+        self.assertEqual(
+            api._native_command(
+                api.parse_args([*required, *routing]), args.model_root, None
+            ),
+            [args.binary, "serve-native", args.model_root, "auto", "auto", *routing],
+        )
 
     def test_a_relaunch_starts_with_the_gpu_share_set_last(self):
         """A relaunch after POST /v1/gpu-share starts with the share it

@@ -45,6 +45,8 @@
 ROPE_BUILD_TABLES(rope_build_tables, SPLASH_TARGET_ROPE_PAIRS)
 // Rows of 64 pairs: whole heads of 128 dimensions.
 ROPE_BUILD_TABLES(rope_build_tables_p64, 64u)
+// Rows of 128 pairs: whole heads of 256 (Gemma 4's sliding layers).
+ROPE_BUILD_TABLES(rope_build_tables_p128, 128u)
 #undef ROPE_BUILD_TABLES
 
 // The target rows of a decode step's packed rows (RopeTreeParams), as
@@ -78,6 +80,7 @@ ROPE_BUILD_TABLES(rope_build_tables_p64, 64u)
   }
 ROPE_BUILD_TREE_TABLES(rope_build_tree_tables, SPLASH_TARGET_ROPE_PAIRS)
 ROPE_BUILD_TREE_TABLES(rope_build_tree_tables_p64, 64u)
+ROPE_BUILD_TREE_TABLES(rope_build_tree_tables_p128, 128u) //
 #undef ROPE_BUILD_TREE_TABLES
 
 // The draft table rows of rope_build_tables for consecutive positions.

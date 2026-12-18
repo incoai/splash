@@ -119,6 +119,7 @@ struct ProtocolLimits {
   uint32_t maxMaskWords = 1U << 20;
   uint32_t maxImageSpans = 1024; // server/protocol.py's MAX_IMAGE_SPANS; checked, sizes nothing
   uint32_t imagePatchPixels = ops::kImagePatchPixels; // the side of a grid's patch (ImageSpan)
+  uint32_t imageMerge = 2; // the side in patches of one image token's unit
 };
 
 [[nodiscard]] std::optional<ProtocolIssue>
@@ -402,7 +403,7 @@ struct DoneEvent {
   // computed, past the cached prefix it started from
   // (engine::EngineEventSink::completed).
   uint32_t deduplicatedTokens = 0;
-  // Its speculative decoding; zero without a draft and for scoring.
+  // Its speculative decoding (without a draft its host chains': lookup, MTP and forced); zero for scoring.
   engine::SpeculativeCounts speculation{};
   // A Length end short of the request's logical maximum, at a bound of the
   // engine's own: the SSD cache's quota, or memory a lone lane could not

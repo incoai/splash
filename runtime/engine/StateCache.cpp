@@ -159,10 +159,10 @@ void StateCache::unuse(uint64_t kvBlock) noexcept {
 void StateCache::publishCompositeState(uint64_t kvBlock,
                                        std::shared_ptr<const CompositeState> state,
                                        bool checkpoint, const KvCache::TailUnits &units) {
-  if (!state || !state->bytes()) {
+  if (!state) {  // a draftless pure-attention lane's state holds only its lengths
     throw std::invalid_argument("composite state payload is empty");
   }
-  if (state->residentBytes() != state->bytes())
+  if (!state->resident())
     throw std::invalid_argument("published state must be in RAM");
   if (!kv_.contains(kvBlock)) {
     throw std::invalid_argument("composite state KV block is unknown");
@@ -388,7 +388,7 @@ void StateCache::refreshCopy(uint64_t kvBlock) noexcept {
   target.copyUsed = recency_.next();
   // Its place in the order of disk copies, the only one that reads it.
   if (!writing(kvBlock) && !target.pins && !target.invalid) {
-    RecencyOrder &order = target.ram ? duplicates_ : inUse(kvBlock) ? inUseOnDisk_ : diskOnly_;
+    RecencyOrder &order = target.ram && target.ram->bytes() ? duplicates_ : inUse(kvBlock) ? inUseOnDisk_ : diskOnly_;
     RecencyOrder::unlink(target.diskNode);
     order.link(target.diskNode, target.copyUsed, kvBlock);
   }
@@ -566,7 +566,7 @@ void StateCache::invalidate(uint64_t kvBlock) noexcept {
 
 void StateCache::adoptDisk(uint64_t kvBlock, std::shared_ptr<const CompositeState> state,
                            uint64_t lastUsed, bool checkpoint) {
-  if (!state || !state->bytes() || state->residentBytes())
+  if (!state || state->resident())
     throw std::invalid_argument("an adopted composite state is a disk copy");
   if (!kv_.contains(kvBlock) || entries_.contains(kvBlock))
     throw std::invalid_argument("adopted composite state has no block of its own");
@@ -594,8 +594,7 @@ void StateCache::promote(uint64_t kvBlock, const CompositeState *source,
                          std::shared_ptr<const CompositeState> state, const KvCache::TailUnits &units) {
   if (!promotable(kvBlock, source))
     return;
-  if (!state || state->bytes() != source->bytes() ||
-      state->residentBytes() != state->bytes())
+  if (!state || state->bytes() != source->bytes() || !state->resident())
     throw std::invalid_argument("invalid promoted state");
   if (state->bytes() > std::numeric_limits<uint64_t>::max() - bytes_)
     throw std::overflow_error("promoted state byte count overflowed");
@@ -816,7 +815,9 @@ void StateCache::labelDisk(uint64_t kvBlock, const Entry &target) const {
 // RAM copies wait for eviction in one order per class: checkpoints,
 // ordinary states, states in use, those a reclaim writes (writer) in an
 // order of the class's writes too. Disk copies wait for replacement as
-// redundant copies or as the only copy, of a state in use or not. A pinned
+// redundant copies or as the only copy, of a state in use or not: a RAM copy
+// of no bytes (a draftless Gemma 4's lengths) costs memory nothing, so its
+// disk copy counts as the only one. A pinned
 // or invalid entry, a copy being written, or a RAM copy a write reads, is in
 // no order.
 void StateCache::reindex(uint64_t kvBlock, Entry &target) noexcept {
@@ -831,7 +832,7 @@ void StateCache::reindex(uint64_t kvBlock, Entry &target) noexcept {
           .link(target.writeNode, target.lastUsed, kvBlock);
   }
   if (target.disk && !writing(kvBlock) && !target.pins && !target.invalid)
-    (target.ram ? duplicates_ : used ? inUseOnDisk_ : diskOnly_)
+    (target.ram && target.ram->bytes() ? duplicates_ : used ? inUseOnDisk_ : diskOnly_)
         .link(target.diskNode, std::max(target.lastUsed, target.copyUsed), kvBlock);
   kv_.setStateMarks(kvBlock, marks(kvBlock, target), target.ram != nullptr);
   // Every change of an entry ends here or in erase(): its class, its

@@ -7874,6 +7874,132 @@ void testTheCountOfADeepCacheWithNoSsdCostsWhatItHolds() {
   }
 }
 
+// Two conversations of short turns on a persistent tier, each turn's prompt
+// ending in a state the tier can write and each page of its reply in a
+// state of no bytes that stays (Engine::publishStateBoundary keeps one a
+// page so a reply cut off resumes where it was left). A host claim of bytes
+// counts the cache again after nearly every take, and each count releases
+// every one of those states: they free nothing, so no count ends early. A
+// count that searched the chain to its root again after each release cost
+// the square of the states and more, and the claim that many counts of it;
+// the engine's loop answered nothing meanwhile.
+// Then the same turns as the engine keeps them (Engine::kReplyTailStates): a
+// reply's last 4 states, and of a reply a turn went on from its last alone.
+// The states are the turns' and 4 a conversation, and the claim over the
+// turns that held 896 states costs what one over a fifth of them did.
+void testAClaimOverReplyStatesOfNoBytesCostsWhatItHolds() {
+  constexpr uint32_t kWindow = 32, kUnit = 2, kPrompt = 2, kReply = 6, kTail = 4;
+  for (const auto [tailed, turns] :
+       {std::pair{false, 16u}, std::pair{false, 32u}, std::pair{false, 64u}, std::pair{true, 64u}}) {
+    test::TestKvTier tier(true, 200);
+    auto budget = std::make_shared<model::DiskBudget>(uint64_t{1} << 20);
+    tier.budget = budget;
+    tier.transferLimit = 64;
+    test::TestKvStorage storage{16384, 100, 64};
+    KvPool pool{storage, 4};
+    engine::Cache cache(pool, &tier, budget, std::nullopt, CacheWindowPolicy{kWindow, kUnit});
+    uint32_t states = 0, blocks = 0;
+    uint64_t request = 0;
+    auto control = std::make_shared<TransferControl>();
+    control->ready = true;
+    control->capacity = 100000;
+    for (uint32_t conversation = 1; conversation <= 2; ++conversation) {
+      std::vector<uint32_t> tokens;
+      std::vector<StateCheckpoint> tail;
+      for (uint32_t turn = 0; turn < turns; ++turn) {
+        for (uint32_t token = 0; token < kPrompt * KvCache::pageTokens; ++token)
+          tokens.push_back(conversation * 10'000'000 + static_cast<uint32_t>(tokens.size()));
+        const auto pages = static_cast<uint32_t>(tokens.size() / KvCache::pageTokens);
+        cache.beginRequest(++request);
+        std::vector<uint32_t> asked = tokens;
+        asked.push_back(1);
+        CacheLookup lookup = cache.lookup(asked, {});
+        if (lookup.state)
+          require(admitRestore(cache, request, lookup).granted(), "fixture: a turn's restore was refused");
+        lookup = {};
+        // The turn goes on from the reply before it (Engine::retireReplyTail).
+        for (size_t index = 0; index + 1 < tail.size(); ++index)
+          static_cast<void>(cache.retireCheckpointState(tail[index]));
+        tail.clear();
+        require(admitTokens(cache, request, pages * KvCache::pageTokens + 1).granted(), "fixture: a prompt was refused");
+        cache.publishCommittedBlocks(request, asked, pages * KvCache::pageTokens, {});
+        const uint64_t replay = cache.blockAt(request, pages * KvCache::pageTokens);
+        if (!cache.stateResident(replay)) {
+          cache.publishCompositeState(replay, std::make_shared<TieredState>(control), false, request);
+          ++states;
+        }
+        for (uint32_t page = 1; page <= kReply; ++page) {
+          for (uint32_t token = 0; token < KvCache::pageTokens; ++token)
+            tokens.push_back(conversation * 10'000'000 + static_cast<uint32_t>(tokens.size()));
+          asked = tokens;
+          asked.push_back(1);
+          require(admitTokens(cache, request, (pages + page) * KvCache::pageTokens + 1).granted(),
+                  "fixture: a reply was refused");
+          cache.publishCommittedBlocks(request, asked, (pages + page) * KvCache::pageTokens, {});
+          cache.noteReply(request, pages);
+          const uint64_t block = cache.blockAt(request, (pages + page) * KvCache::pageTokens);
+          cache.publishCompositeState(block, std::make_shared<TestState>(0), true, request);
+          cache.markReply(cache.checkpointState(block));
+          ++states;
+          if (!tailed)
+            continue;
+          tail.push_back(cache.checkpointState(block));
+          if (tail.size() > kTail) {
+            static_cast<void>(cache.retireCheckpointState(tail.front()));
+            tail.erase(tail.begin());
+          }
+        }
+        cache.endRequest(request);
+      }
+      blocks += static_cast<uint32_t>(tokens.size() / KvCache::pageTokens);
+    }
+    for (; tier.inFlight(); static_cast<void>(cache.pollTransfers()))
+      tier.complete();
+    const StateCacheSnapshot held = cache.snapshot().stateCache;
+    const uint32_t published = states;
+    // Tailed: a turn's point, the last state of each reply a turn went on
+    // from, and the newest reply's tail.
+    states = tailed ? 2 * (turns + turns - 1 + kTail) : states;
+    require(held.entries == states && held.checkpointEntries == (tailed ? states - 2 * turns : 2 * turns * kReply),
+            "fixture: of " + std::to_string(published) + " states published " + std::to_string(held.entries) +
+                " stayed, " + std::to_string(held.checkpointEntries) + " of them a reply's");
+    // One count: within 5/4 of the square of the states it holds.
+    uint64_t from = cache.reachVisits();
+    const std::optional<engine::Victim> unit =
+        cache.peek(test::query({.cls = engine::ClaimClass::Host}, {.bytes = 20000}), nullptr);
+    const uint64_t counted = cache.reachVisits() - from;
+    require(unit && counted <= uint64_t{states} * (tailed ? blocks - blocks / 4 : states + states / 4),
+            "one count over " + std::to_string(states) + " states, " + std::to_string(held.checkpointEntries) +
+                " of them a reply's of no bytes, visited " + std::to_string(counted) + " blocks and states");
+    std::cout << "one count over " << states << " states, " << held.checkpointEntries
+              << " of them a reply's of no bytes: " << counted << " visits\n";
+    if (!tailed && turns != 16) {
+      cache.checkInvariants();
+      continue;
+    }
+    // The claim whole, at the size that stays quick where it fails. What
+    // it frees is what it freed before the count was bounded.
+    from = cache.reachVisits();
+    const auto start = std::chrono::steady_clock::now();
+    const FreeResult freed = test::freeFromCache(cache, {.cls = engine::ClaimClass::Host}, {.bytes = 20000});
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    const uint64_t visits = cache.reachVisits() - from;
+    require(freed.outcome == FreeOutcome::Met && freed.pages == 196 && freed.nowBytes == 25600,
+            "a claim over a reply's states of no bytes freed " + std::to_string(freed.pages) + " pages and " +
+                std::to_string(freed.nowBytes) + " bytes");
+    require(visits <= uint64_t{states} * (tailed ? 64 * blocks : 120 * states),
+            "a claim over " + std::to_string(states) + " states, " + std::to_string(held.checkpointEntries) +
+                " of them a reply's of no bytes, visited " + std::to_string(visits) + " blocks and states in " +
+                std::to_string(ms) + " ms");
+    std::cout << "a claim over " << states << " states, " << held.checkpointEntries
+              << " of them a reply's of no bytes, on " << blocks << " blocks: " << visits << " visits, " << ms
+              << " ms\n";
+    for (; tier.inFlight(); static_cast<void>(cache.pollTransfers()))
+      tier.complete();
+    cache.checkInvariants();
+  }
+}
+
 // A source beside the cache that counts the ledger's peeks of the cache and its takes, and a second source that
 // offers units of the ledger's first stage, a page each, logging each take with the cache's free pages then.
 struct CountingSource final : engine::VictimSource {
@@ -10588,6 +10714,7 @@ int main() {
     testTheCountOfADeepCacheWithNoSsdCostsWhatItHolds();
     testAClaimOfManyPagesCountsOnceForItsUnit();
     testATailSearchCostsItsWindow();
+    testAClaimOverReplyStatesOfNoBytesCostsWhatItHolds();
     testASpentWriteBudgetGivesUpAnSsdPointsUnwrittenUnits();
     testAPageNeedTakesNoHistoryThatHoldsNoPage();
     testAPageNeedTakesTheLeafUnderHistoryThatHoldsNoPage();

@@ -2,6 +2,7 @@
 
 #include "DFlashDraft.hpp"
 #include "Flint.hpp"
+#include "Gemma4.hpp"
 #include "GgufImage.hpp"
 #include "Inkling2Loop.hpp"
 #include "Model.hpp"
@@ -25,14 +26,16 @@
 
 namespace splash::model {
 
-using TargetLayout = std::variant<Qwen3_8Layout, Qwen3_6MoeLayout, Qwen4ExpLayout, FlintLayout, Inkling2LoopLayout>;
+using TargetLayout =
+    std::variant<Qwen3_8Layout, Qwen3_6MoeLayout, Qwen4ExpLayout, FlintLayout, Inkling2LoopLayout, Gemma4Layout>;
 
 // The families Splash serves, values of the layout types TargetLayout holds,
 // one type for each architecture's code. A family of an architecture is one
 // more value here. Refusals name them in this order, and a config's model type
 // finds its family among those of its type in it (describeSourceModel).
+// Gemma4Layout is last (Gemma-4-26B-A4B), so every other family keeps its place.
 inline constexpr std::tuple kFamilies{Qwen3_8Layout{},  Qwen3_6MoeLayout{}, kQwen3_5_122BLayout, Qwen4ExpLayout{},
-                                      kQwen4_35BLayout, FlintLayout{},      Inkling2LoopLayout{}};
+                                      kQwen4_35BLayout, FlintLayout{},      Inkling2LoopLayout{}, Gemma4Layout{}};
 static_assert(std::apply([](const auto &...family) { return ((family.attentionNormMean > 0.0F) && ...); },
                          kFamilies),
               "every family states its attentionNormMean, by which its safetensors checkpoints' norm storage is told");
@@ -102,6 +105,12 @@ struct ModelDescriptor final {
   std::optional<std::filesystem::path> loopAdapter;
   // The target's LoRA adapter, if its root holds one.
   std::optional<LoraAdapterLayout> lora;
+  // Whether the load attached an MTP drafter of the target's own checkpoint
+  // (a family whose layout has kTargetDrafter: Gemma 4's language_model.mtp.*,
+  // loadGemma4Mtp), so that a model whose draft is absent() still drafts.
+  // loadModel sets it; inspectModelRoot, which reads no tensor, leaves it
+  // false.
+  bool targetDrafter = false;
 
   // A model installed with --language-only has no vision tower: it loads no
   // vision weights and serves no image requests.
@@ -119,6 +128,17 @@ struct ModelDescriptor final {
   // The KV formats its starts take (QwenTargetDimensions::kvFormats).
   [[nodiscard]] kv::Formats kvFormats() const noexcept {
     return std::visit([](const auto &layout) { return layout.kvFormats; }, target);
+  }
+  // Whether its family may run without a draft (a layout's kDraftOptional,
+  // Gemma 4's alone): such a descriptor's draft may be absent().
+  [[nodiscard]] bool draftOptional() const noexcept {
+    return std::visit(
+        [](const auto &layout) {
+          using Layout = std::remove_cvref_t<decltype(layout)>;
+          if constexpr (requires { Layout::kDraftOptional; }) return Layout::kDraftOptional;
+          else return false;
+        },
+        target);
   }
   [[nodiscard]] bool valid() const noexcept;
 };
@@ -151,6 +171,18 @@ inspectModelRoot(const std::filesystem::path &root);
 // the family's YaRN window, or the native one of a family YaRN does not
 // serve, or for a model that is already scaled.
 [[nodiscard]] ModelDescriptor servedFor(ModelDescriptor model, uint32_t contextTokens);
+// The most routed experts a token takes as served (--experts-per-token).
+inline constexpr uint32_t kMaximumServedExpertsPerToken = 16;
+// `model` routing `expertsPerToken` experts a token, 0 for its own count,
+// their weights the softmax of theirs or with `mass` their share of its own
+// count's mass (QwenTargetDimensions::servedExpertsPerToken,
+// expertWeightMass). Its own count serves as it loads, under either scale.
+// std::invalid_argument for a target other than Gemma 4's and a count past
+// kMaximumServedExpertsPerToken or its experts.
+[[nodiscard]] ModelDescriptor servedExperts(ModelDescriptor model, uint32_t expertsPerToken, bool mass);
+// The start's line naming a MoE target's routed experts a token, of how
+// many, and their weights' scale as served; empty for a dense target.
+[[nodiscard]] std::string routedExpertsLine(const ModelDescriptor &model);
 // `model` with the loop adapter in `adapter` (model/Qwen4Loop.hpp): its
 // manifest's loop over the target's layers (Qwen4ExpLayout::withLoop), the
 // KV and state of every layer application, the draft reading the last pass's
@@ -176,6 +208,9 @@ struct FamilyFacts final {
   bool denseFfn = false;
   uint32_t contextTokens = 0;
   uint32_t maximumContextTokens = 0;
+  // Its checkpoints may hold an MTP drafter of the target's own
+  // (ModelDescriptor::targetDrafter), which --mtp-* options act on.
+  bool mtpDrafter = false;
   // Its default --activations (QwenTargetDimensions::activations), as the option spells it.
   std::string_view activations = "auto";
   // The --kv-format values it takes (QwenTargetDimensions::kvFormats).

@@ -244,14 +244,14 @@ struct ImageSpan final {
 // a side.
 [[nodiscard]] inline std::optional<std::string_view>
 imageSpansValidationError(std::span<const ImageSpan> spans, size_t promptTokens,
-                          uint64_t pixelBytes, uint32_t patchPixels) noexcept {
+                          uint64_t pixelBytes, uint32_t patchPixels, uint32_t merge = 2) noexcept {
   uint64_t previousEnd = 0;
   uint64_t gridPixelBytes = 0;
   for (const ImageSpan &span : spans) {
     const ops::ImageGrid grid = span.grid();
-    if (!grid.valid() || grid.patches() > ops::kMaximumImagePatches)
-      return "image grid must be even-sided and within the patch limit";
-    if (span.tokens != grid.mergedTokens())
+    if (!grid.valid(merge) || grid.patches() > ops::kMaximumImagePatches)
+      return "image grid must be whole merge units and within the patch limit";
+    if (span.tokens != grid.mergedTokens(merge))
       return "image span tokens must equal the merged grid size";
     if (uint64_t{span.contentHeight} > uint64_t{span.gridHeight} * patchPixels ||
         uint64_t{span.contentWidth} > uint64_t{span.gridWidth} * patchPixels)
@@ -279,6 +279,9 @@ public:
   // model's pool, and idle-state reclaim frees them.
   [[nodiscard]] virtual uint64_t bytes() const noexcept = 0;
   [[nodiscard]] virtual uint64_t residentBytes() const noexcept { return bytes(); }
+  // A RAM copy, not the disk tier's: what tells them apart where a state has
+  // no bytes (CompositeStateLayout::slotPayloadBytes).
+  [[nodiscard]] virtual bool resident() const noexcept { return residentBytes() == bytes(); }
   // Whether the disk tier can take this state's write at all: a RAM copy of
   // a model with a state tier.
   [[nodiscard]] virtual bool writable() const noexcept { return false; }
@@ -599,6 +602,8 @@ struct ModelCapabilities final {
   // The side of the square pixel patches of an image's grid (ImageSpan): its
   // vision tower's (ops::VisionLayout::patchSize).
   uint32_t imagePatchPixels = ops::kImagePatchPixels;
+  // The side of the patch units one image token covers (spatialMerge).
+  uint32_t imageMerge = 2;
 };
 
 // A tier copy of one block's page, as reads of spilled K/V reach it on any

@@ -7,6 +7,7 @@
 #include "StateLayout.hpp"
 #include "WeightStore.hpp"
 #include "ops/GDN.hpp"
+#include "ops/DraftSelector.hpp"
 #include "ops/ExecutionPlans.hpp"
 #include "ops/LaneRows.hpp"
 #include "ops/Linear.hpp"
@@ -71,6 +72,12 @@ class SparseRowStore;
 // (model/SparseRowStore.hpp).
 struct QwenTargetWeightsBase {
   ops::Projection logitsProjection;
+  // Under an output keep-list, whose tokens' rows alone logitsProjection
+  // holds, the row of each vocabulary token (U32), ~0 for a token it holds
+  // no row of; none without one. And the token of each of its rows, but for
+  // the padding that repeats its last (a DFlash2 draft's selector's columns).
+  metal::MetalBuffer headTokenRows;
+  ops::DraftColumnTokens headColumnTokens;
   ops::EmbeddingWeights tokenEmbedding;
   std::vector<WeightFileRecord> files;
   uint64_t actualAllocatedBytes = 0;
@@ -165,6 +172,8 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   std::vector<ops::ProjectionShape> prefillProjections;
   std::vector<ops::ProjectionShape> decodeProjections;
   std::vector<ops::ProjectionShape> gateUpProjections;
+  // The head's rows (finish): the vocabulary, or an output keep-list's.
+  uint32_t headRows = 0;
 
   void include(const ops::Projection &projection) { decodeProjections.push_back(projection.shape()); }
   void finish(std::span<const ops::BlockMoeWeights *const> moeBlocks, const ops::Projection &logits);
@@ -333,6 +342,11 @@ struct QwenTargetPrefillBuffers final {
   metal::MetalBuffer attentionOutput;
   metal::MetalBuffer ropeCos;
   metal::MetalBuffer ropeSin;
+  // A second geometry's RoPE table rows (Gemma 4's full layers: its
+  // fullAttentionRotatedPairs pairs a row, model::proportionalInverseFrequencies),
+  // made as ropeCos and ropeSin are; none for one geometry.
+  metal::MetalBuffer fullRopeCos;
+  metal::MetalBuffer fullRopeSin;
   // The RoPE inverse frequencies the tables were made of (rotaryPairs).
   metal::MetalBuffer ropeInverseFrequencies;
   // Each sequence's rows of the chunk (SplashLaneRows), as the host writes
@@ -393,6 +407,26 @@ struct QwenPrefillLayers final {
 // device (ops::DraftSelector::addVerifyRows): each of the step's rows' token
 // and tree row (metal/abi/VerifyTree.h), each lane's rows of the step
 // (SplashLaneRows), and the step's rows.
+// A lane's proposal head chain (QwenTarget::addHeadDraft): from `token`,
+// which the target selected from its final-normed hidden row `hidden`, its
+// query at the lane's last K/V row (chunk: chunk_tokens 1 at
+// committed_tokens that row) over its page tables of each page of a block;
+// its inputs in the head's slot `slot` (one a lane, a command's chains each
+// in its own); `steps` tokens into `tokens`, a buffer of as many, or where
+// that is empty, the head's own depth of them into the head's own buffers.
+// `recent`, the lane's tokens before `token`, choose a narrowed head's use
+// (Gemma4MtpChain::narrow).
+struct QwenHeadDraftLane final {
+  uint32_t token = 0;
+  std::span<const uint16_t> hidden;
+  kv::ChunkedPrefillParams chunk{};
+  std::span<const metal::MetalBuffer> pageTables;
+  uint32_t slot = 0;
+  metal::MetalBuffer tokens{};
+  uint32_t steps = 0;
+  std::span<const uint32_t> recent;
+};
+
 struct QwenVerifyInput final {
   metal::MetalBuffer tokens;
   metal::MetalBuffer treeRows;
@@ -519,6 +553,10 @@ public:
 
   [[nodiscard]] const ops::Projection &
   vocabularyProjection() const noexcept;
+  // Its head's tokens under an output keep-list (QwenTargetWeightsBase).
+  [[nodiscard]] const ops::DraftColumnTokens &headColumnTokens() const noexcept {
+    return weightsBase_.headColumnTokens;
+  }
   // A prefill command of one or more chunks (a prefill group), run layer by
   // layer: a layer of each chunk in turn, then the next layer, so that a
   // layer whose experts stream loads the union of the chunks' experts once.
@@ -576,6 +614,13 @@ public:
   virtual void addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hidden,
                             metal::MetalBuffer finalHidden, metal::MetalBuffer logits,
                             uint32_t rows, ops::LinearScratch scratch) const = 0;
+  // A proposal head's chain of drafts (Gemma 4's MTP drafter): the tokens it
+  // drafts, none for a target without one; and its steps for `lane` into
+  // `graph`, which write its tokens into the lane's buffer, and whether they
+  // draft over a keep-list's narrowed head.
+  [[nodiscard]] virtual uint32_t headDraftDepth() const noexcept { return 0; }
+  virtual bool addHeadDraft(metal::CommandGraph &graph, const kv::PageStorage &kv,
+                            const QwenHeadDraftLane &lane) const;
   // The inputs the target makes itself of a step's verify input, which the
   // draft's selector writes and addEmbedding gathers: none, but a family's
   // that reads them itself.
@@ -727,9 +772,10 @@ protected:
       // The last step's split FFN joins once the first step's next mixer is
       // encoded, so that the Neural Engine runs it beside that mixer
       // (AneFfn); here where no other step's mixer comes next, or where the
-      // layer's output rows are read before it.
-      if (auto *split = steps.front().aneFfn;
-          split && (steps.size() == 1 || index + 1 == range.end || geometry_.captureSlot(index)))
+      // layer's output rows are read before it. A dense FFN beside the experts (Gemma 4's) joins after them
+      // (addPrefillExperts), so that the Neural Engine runs it beside the experts.
+      if (auto *split = steps.front().aneFfn; split && !geometry_.parallelDenseFfn &&
+                                              (steps.size() == 1 || index + 1 == range.end || geometry_.captureSlot(index)))
         split->join(steps.front().graph);
       if (steps.front().attentionLayer != attentionLayer)
         steps.front().spilled.layerEnd(steps.front().graph, attentionLayer);
@@ -869,6 +915,9 @@ protected:
   QwenTargetGeometry geometry_;
   metal::MetalBackend &backend_;
   const ops::ExecutionPlans &operators_;
+  // Under an output keep-list (QwenTargetWeightsBase::headTokenRows), the
+  // logits of the head's rows, as many rows as the logits it finishes into.
+  mutable metal::MetalBuffer keptLogits_;
 
 private:
   void requirePrefill(std::span<const QwenTargetPrefillChunk> chunks, const kv::PageStorage &kv,
@@ -906,9 +955,19 @@ template <class Layout>
 [[nodiscard]] ops::AttentionWorkspace qwenTargetAttentionWorkspace(const Layout &, const ops::ExecutionPlans &operators,
                                                                    const QwenTargetGeometry &geometry,
                                                                    ops::StepKind step) {
-  return step == ops::StepKind::Decode
-             ? operators.laneAttentionWorkspace(geometry.attentionQueryHeads, geometry.kvLayout)
-             : operators.sequenceAttentionWorkspace(geometry.attentionQueryHeads, geometry.kvLayout);
+  const auto workspace = [&](uint32_t queryHeads, kv::Layout layout) {
+    return step == ops::StepKind::Decode ? operators.laneAttentionWorkspace(queryHeads, layout)
+                                         : operators.sequenceAttentionWorkspace(queryHeads, layout);
+  };
+  ops::AttentionWorkspace result = workspace(geometry.attentionQueryHeads, geometry.kvLayout);
+  // A base view's layers (Gemma 4's full layers: queries and
+  // partials of 512) take the larger of both geometries' workspaces.
+  if (geometry.kvLayout.hasBaseView()) {
+    const ops::AttentionWorkspace view = workspace(geometry.fullAttentionQueryHeads, geometry.kvLayout.baseView());
+    result.partialsBytes = std::max(result.partialsBytes, view.partialsBytes);
+    result.statisticsBytes = std::max(result.statisticsBytes, view.statisticsBytes);
+  }
+  return result;
 }
 
 } // namespace splash::model

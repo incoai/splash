@@ -88,6 +88,8 @@ def _encodes_segments_alone(backend):
     tokenizer's own special tokens, and it adds no other."""
     if type(backend.model).__name__ != "BPE" or backend.model.dropout:
         return False
+    if _spm_style(backend):
+        return True
     if backend.pre_tokenizer is None:
         return False
     pre = json.loads(backend.pre_tokenizer.__getstate__())
@@ -100,6 +102,39 @@ def _encodes_segments_alone(backend):
         backend.normalizer is None
         or json.loads(backend.normalizer.__getstate__()).get("type") == "NFC"
     )
+
+
+def _spm_style(backend):
+    """Whether `backend` is SentencePiece-style BPE as Gemma 4's tokenizer is
+    (llama.cpp's "gemma4" profile): a normalizer that only spells each space
+    as U+2581, no pre-tokenizer or a Split at a space, which finds none once
+    the normalizer has run, and a BPE model that merges the whole segment,
+    with byte fallback and no prefix or suffix of its own. Nothing is
+    prepended to a segment (no Metaspace, no add_prefix_space), so the text
+    between two added tokens encodes as it does alone."""
+    if backend.normalizer is None or json.loads(backend.normalizer.__getstate__()) != {
+        "type": "Replace",
+        "pattern": {"String": " "},
+        "content": "\u2581",
+    }:
+        return False
+    model = backend.model
+    if (
+        not model.byte_fallback
+        or model.continuing_subword_prefix
+        or model.end_of_word_suffix
+        or model.ignore_merges
+    ):
+        return False
+    if backend.pre_tokenizer is None:
+        return True
+    pre = json.loads(backend.pre_tokenizer.__getstate__())
+    return pre == {
+        "type": "Split",
+        "pattern": {"String": " "},
+        "behavior": "MergedWithPrevious",
+        "invert": False,
+    }
 
 
 def _rest_pattern(rests):

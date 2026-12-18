@@ -153,9 +153,13 @@ template <class Layout> void requireQwenLayout(const Layout &layout) {
   const auto nonzero = [](auto... dimensions) { return ((dimensions != 0) || ...); };
   const bool dense = layout.ffnKind == QwenFfnKind::Dense;
   const uint32_t ffnWidth = dense ? layout.intermediateSize : layout.expertIntermediateSize;
+  // A MoE whose dense FFN runs beside its blocks
+  // (parallelDenseFfn, Gemma's) has no shared expert.
   const bool ffnZero = dense ? zero(ffnWidth)
-                             : zero(layout.experts, layout.expertsPerToken, ffnWidth, layout.sharedExpertSlices) ||
-                                   (layout.leadingDenseLayers && zero(layout.intermediateSize));
+                             : zero(layout.experts, layout.expertsPerToken, ffnWidth) ||
+                                   (!layout.parallelDenseFfn && zero(layout.sharedExpertSlices)) ||
+                                   ((layout.leadingDenseLayers || layout.parallelDenseFfn) &&
+                                    zero(layout.intermediateSize));
   const bool routingInconsistent =
       !dense && (layout.expertsPerToken > layout.experts || layout.leadingDenseLayers >= layout.layers);
   const bool gdn = layout.gdnLayerCount() != 0;
@@ -191,6 +195,17 @@ template <class Layout> void requireQwenLayout(const Layout &layout) {
       !attentionMask(layout.unrotatedLayers) || !layout.kvLayout().valid() || !layout.gdnStateLayout().valid() ||
       draftRowsOutside)
     throw WeightStoreError("Qwen target layout is inconsistent");
+  // A second (full-layer) geometry: every value set, its RoPE
+  // within its heads, whole query groups, sliding layers beside it, and its
+  // K/V a view inside a sliding layer's KV slot.
+  if (layout.twoAttentionGeometries()) {
+    const auto full = layout.fullAttentionGeometry();
+    if (zero(full.queryHeads, full.kvHeads, full.headDimension, full.rotaryPairs, full.rotatedPairs) ||
+        !(full.rotaryTheta > 0.0F) || full.rotatedPairs > full.rotaryPairs ||
+        2 * full.rotaryPairs > full.headDimension || full.queryHeads % full.kvHeads || !layout.slidingLayers ||
+        full.kvWidth() > layout.attentionKvHeads * layout.attentionHeadDimension)
+      throw WeightStoreError("Qwen target layout's second attention geometry is inconsistent");
+  }
 }
 
 // Checks the layout and loads a target from its files: a MoE target's routed
