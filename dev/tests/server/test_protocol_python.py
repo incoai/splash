@@ -770,6 +770,16 @@ class ProtocolPythonTests(unittest.TestCase):
             p.serialize_message(example_score_request())
         self.assertEqual(labels, ["score tokens"])
 
+    def test_score_request_with_an_image_roundtrips(self):
+        # A score request reads the logits where its prompt ends, whatever
+        # the prompt holds, so it carries images as a generation request does.
+        request = replace(
+            example_score_request(),
+            prompt_tokens=example_image_request().prompt_tokens,
+            image_spans=example_image_request().image_spans,
+        )
+        self.assertEqual(decode_client(p.serialize_message(request)), request)
+
     def test_score_request_rejects_generation_combinations(self):
         base = example_score_request()
         cases = (
@@ -791,10 +801,6 @@ class ProtocolPythonTests(unittest.TestCase):
             ),
             (
                 replace(base, thinking_budget=p.ThinkingBudget(0, (248069,), 248069)),
-                p.IssueCode.INVALID_COUNT,
-            ),
-            (
-                replace(base, image_spans=(p.ImageSpan(0, 1, 2, 2, 1, 2),)),
                 p.IssueCode.INVALID_COUNT,
             ),
         )
