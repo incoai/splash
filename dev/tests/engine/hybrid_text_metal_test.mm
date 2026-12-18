@@ -2,6 +2,7 @@
 #include "TestChecks.hpp"
 #include "metal/abi/LatentExperts.h"
 #include "model/Bfloat16.hpp"
+#include "model/NemoChonk.hpp"
 #include "ops/HybridText.hpp"
 #include "ops/SparseSelect.hpp"
 
@@ -1050,17 +1051,47 @@ void attentionSplitBoundaryParity(MetalBackend &backend) {
   }
 }
 
+// A rejected batch must leave the prediction lane available for a retry.
+// Its four verification rows share a gather with an unfinished prefill.
+void verifyMixedBatch(MetalBackend &backend, const std::filesystem::path &directory) {
+  using splash::model::NemoChonk;
+  constexpr uint32_t rows = 16;
+  NemoChonk model(backend, directory, 256, rows, 0, 2, true);
+  model.reset(true);
+  model.reset(false, 1);
+  const uint32_t token[] = {1024}, first[] = {0}, second[] = {1};
+  static_cast<void>(model.append(token));
+  std::array<uint32_t, rows> prompt{};
+  prompt.fill(2048);
+  NemoChonk::LaneSubmit batch[] = {{0, token, true, first, NemoChonk::predictionDepth}, {1, prompt, false, second}};
+  rejects([&] { static_cast<void>(model.submitBatch(batch, {}).wait()); }, "workspace capacity",
+          "oversized batch accepted");
+  require(model.length() == 1 && model.length(1) == 0, "rejected batch advanced a lane");
+  batch[1].tokens = std::span(prompt).first(2);
+  static_cast<void>(model.submitBatch(batch, {}).wait());
+  for (uint32_t i = 0; i <= NemoChonk::predictionDepth; ++i) {
+    const auto logits = model.verifiedLogits(i);
+    require(logits.size() == NemoChonk::vocabulary &&
+                std::ranges::all_of(logits, [](float v) { return std::isfinite(v); }),
+            "missing or nonfinite mixed-batch logits");
+  }
+  model.commit(0);
+  model.finishStep(1);
+  require(model.length() == 2 && model.length(1) == 2, "mixed batch advanced the wrong lane");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
   try {
-    if (argc != 2) throw std::invalid_argument("usage: hybrid-text METALLIB");
+    if (argc != 2 && argc != 3) throw std::invalid_argument("usage: hybrid-text METALLIB [NANO_DIRECTORY]");
     MetalBackend backend(argv[1]);
     pagedAttention(backend);
     groupedExperts(backend);
     projectionsAndArgmax(backend);
     multiRequestKernels(backend);
     attentionSplitBoundaryParity(backend);
+    if (argc == 3) verifyMixedBatch(backend, argv[2]);
     std::cout << "paged attention, grouped experts, projections, and multi-request kernels passed\n";
     return 0;
   } catch (const std::exception &error) {

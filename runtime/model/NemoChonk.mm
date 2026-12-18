@@ -591,19 +591,21 @@ struct NemoChonk::Impl final {
     targetIds = shared(backend, uint64_t{rows} * 4, "batch token IDs");
     anchorIds = shared(backend, uint64_t{numLanes} * 4, "anchor token IDs");
     draftIds = shared(backend, uint64_t{1 + predictionDepth} * numLanes * 4, "draft token IDs");
-    draftHidden = shared(backend, uint64_t{ops::DenseLinear::paddedRows(numLanes)} * rowBytes, "draft hidden rows");
+    // A mixed batch gathers every verification row, up to four per lane.
+    const uint32_t maxVerifyTotal = numLanes * verifyRows;
+    draftHidden = shared(backend, uint64_t{ops::DenseLinear::paddedRows(maxVerifyTotal)} * rowBytes,
+                         "draft hidden rows");
     draftRowParams =
         shared(backend, uint64_t{predictionDepth} * numLanes * sizeof(TextDraftRowParams), "draft row params");
     packVerifyMeta = shared(backend, uint64_t{numLanes} * 16, "pack verify meta");
     packCacheMeta = shared(backend, uint64_t{numLanes} * 16, "pack cache meta");
-    gatherIndices = shared(backend, uint64_t{numLanes} * 4, "gather row indices");
+    gatherIndices = shared(backend, uint64_t{maxVerifyTotal} * 4, "gather row indices");
     mtpCacheTokens = shared(backend, uint64_t{rows} * 4, "mtp cache tokens");
     mtpCacheHidden = shared(backend, uint64_t{paddedRows} * rowBytes, "mtp cache hidden");
-    batchGreedyIds = shared(backend, uint64_t{numLanes} * verifyRows * 4, "greedy verify IDs");
-    verifyRowMasks = shared(backend, uint64_t{numLanes} * verifyRows * 4, "verify row masks");
-    batchLogits = shared(backend, uint64_t{numLanes} * verifyRows * vocabulary * 4, "batch output logits");
+    batchGreedyIds = shared(backend, uint64_t{maxVerifyTotal} * 4, "greedy verify IDs");
+    verifyRowMasks = shared(backend, uint64_t{maxVerifyTotal} * 4, "verify row masks");
+    batchLogits = shared(backend, uint64_t{maxVerifyTotal} * vocabulary * 4, "batch output logits");
     batchDraftLogits = shared(backend, uint64_t{predictionDepth} * numLanes * vocabulary * 4, "batch draft logits");
-    const uint32_t maxVerifyTotal = numLanes * verifyRows;
     const uint32_t maxDraftTotal = predictionDepth * numLanes;
     filterRowParams = shared(backend, uint64_t{maxVerifyTotal} * sizeof(TextLogitsFilterRow), "verify filter rows");
     filterSummaries = shared(backend, uint64_t{maxVerifyTotal} * sizeof(TextLogitsSummary), "verify filter summaries");
@@ -694,16 +696,16 @@ struct NemoChonk::Impl final {
     if (batch.empty() || batch.size() > numLanes) throw std::invalid_argument("invalid NemoChonk batch size");
     uint32_t totalRows = 0;
     uint32_t seenMask = 0;
-    auto *targetIdPtr = static_cast<uint32_t *>(targetIds.contents());
-    for (size_t b = 0; b < batch.size(); ++b) {
-      const auto &item = batch[b];
+    for (const auto &item : batch) {
       if (item.lane >= numLanes || (seenMask & (1u << item.lane)))
         throw std::invalid_argument("invalid or duplicate NemoChonk lane");
       seenMask |= 1u << item.lane;
-      auto &L = lanes[item.lane];
+      const auto &L = lanes[item.lane];
       if (L.pending || item.proposals > predictionDepth ||
           (item.proposals && (!L.predict || !L.used || !item.last || item.tokens.size() != 1)))
         throw std::invalid_argument("invalid prediction command");
+      if (item.tokens.size() > capacity - totalRows || item.proposals > capacity - totalRows - item.tokens.size())
+        throw std::invalid_argument("NemoChonk batch exceeds workspace capacity");
       const uint32_t rows = static_cast<uint32_t>(item.tokens.size()) + item.proposals;
       const size_t neededPages = (L.used + rows + kv::kPageTokens - 1) / kv::kPageTokens;
       if (item.tokens.empty() || rows > context - L.used || item.pages.size() < neededPages ||
@@ -712,6 +714,16 @@ struct NemoChonk::Impl final {
       auto usedPages = item.pages.first(neededPages);
       if (std::ranges::any_of(usedPages, [&](uint32_t p) { return p >= poolPages; }))
         throw std::invalid_argument("invalid NemoChonk cache page");
+      totalRows += rows;
+    }
+
+    // Reject the whole batch before writing IDs or leaving any lane pending.
+    auto *targetIdPtr = static_cast<uint32_t *>(targetIds.contents());
+    totalRows = 0;
+    for (const auto &item : batch) {
+      auto &L = lanes[item.lane];
+      const uint32_t rows = static_cast<uint32_t>(item.tokens.size()) + item.proposals;
+      const auto usedPages = item.pages.first((L.used + rows + kv::kPageTokens - 1) / kv::kPageTokens);
       std::memcpy(L.pages.contents(), usedPages.data(), usedPages.size_bytes());
       std::memcpy(targetIdPtr + totalRows, item.tokens.data(), item.tokens.size_bytes());
       L.batchRowOffset = totalRows;
@@ -726,7 +738,6 @@ struct NemoChonk::Impl final {
       L.predSlot = 0;
       totalRows += rows;
     }
-    if (!totalRows || totalRows > capacity) throw std::invalid_argument("NemoChonk batch exceeds workspace capacity");
 
     CommandGraph graph(1024);
 
