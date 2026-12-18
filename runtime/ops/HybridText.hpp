@@ -12,6 +12,11 @@ struct TextMatrix final {
   uint32_t outputs, inputs;
 };
 
+struct DraftHeadMatrix final {
+  metal::MetalBuffer codes, scales;
+  uint32_t outputs, inputs;
+};
+
 struct WideReader final {
   metal::MetalBuffer read, norm;
 };
@@ -48,7 +53,9 @@ struct PredictionWeights final {
 enum class SparsePass { Target, Prediction, PredictionCache };
 
 struct SparseHistory final {
-  metal::MetalBuffer keys, values, index;
+  metal::MetalBuffer keys, keyScales;
+  metal::MetalBuffer values, valueScales;
+  metal::MetalBuffer index, indexScales;
 };
 
 // Scratch belongs to one command at a time. Each layer consumes the preceding
@@ -69,7 +76,11 @@ public:
   void predict(metal::CommandGraph &graph, const PredictionWeights &weights, const SparseHistory &cache,
                const metal::MetalBuffer &ids, const metal::MetalBuffer &embedding, const metal::MetalBuffer &hidden,
                uint32_t offset, uint32_t rows, bool cacheOnly) const;
-  void propose(metal::CommandGraph &graph, const TextMatrix &head, const metal::MetalBuffer &id) const;
+  void propose(metal::CommandGraph &graph, const DraftHeadMatrix &head, const metal::MetalBuffer &id,
+               uint32_t allowMask = TEXT_ALLOW_ALL, float invTemperature = 0.0f, uint64_t seed = 0,
+               const metal::MetalBuffer &draftLogits = {}) const;
+  void projectArgmax(metal::CommandGraph &graph, const TextMatrix &head, const metal::MetalBuffer &input,
+                     const metal::MetalBuffer &idsOut, uint32_t rows, uint32_t allowMask) const;
 
   metal::MetalBuffer prediction;
 
@@ -80,8 +91,10 @@ private:
   metal::MetalBackend &backend_;
   DenseLinear linear_;
   uint32_t capacity_, context_;
-  metal::MetalBuffer zeros_, expanded_, latent_, logits_, routes_, grouped_, scales_, expertHidden_, expertOut_, routedOut_;
+  metal::MetalBuffer zeros_, expanded_, latent_, logits_, routes_, grouped_, tileDescs_, groupedLatent_, scales_,
+      expertHidden_, expertOut_, routedOut_;
   metal::MetalBuffer queries_, keys_, values_, indexQ_, indexK_, indexHeads_, scores_, positions_;
+  metal::MetalBuffer selectScratch_, mqaPartials_, mqaMeta_;
 };
 
 } // namespace splash::ops

@@ -125,7 +125,7 @@ shards contain the vision encoder and the predictor.
 ```
 
 The Metal engine keeps the weights and KV in unified memory. At full
-context the startup reservation is about 72 GiB, plus the memory macOS and
+context the startup reservation is about 67 GiB, plus the memory macOS and
 other applications need. A smaller `--max-context` reduces the KV store.
 `--language-only` skips the vision encoder. Each request starts with empty
 recurrent state and runs alone. Additional requests queue. There is no SSD
@@ -133,12 +133,15 @@ spill, prefix reuse, external draft or LoRA adapter for this target.
 
 The target alternates gated delta products and sparse multi-query attention.
 After the first 2,048 positions each query selects up to 2,048 keys from
-its entire causal history. Target KV and index values round to block-scaled
-FP8 precision and occupy BF16 storage. The routed experts use the original
-MXFP4 codes. For greedy text generation the built-in predictor proposes up
-to three tokens. The target checks the proposals together and retains the
-recurrent state of the accepted prefix. Sampling, grammar constraints and
-image prompts use target-only decoding.
+its entire causal history. Target KV and index caches store block-scaled
+FP8 E4M3 codes with per-128-channel power-of-two scales, while predictor KV
+stays BF16. The routed experts use the original MXFP4 codes. For
+unconstrained text generation (both greedy and sampled) the built-in
+predictor proposes up to three tokens using a draft-only Q4 shadow copy of
+the LM head; target verification runs exact BF16 and retains the recurrent
+state of the accepted prefix (with lossless rejection sampling when
+`temperature > 0`). Grammar constraints, penalties and image prompts use
+target-only decoding.
 
 The server uses Tekken v15 for chat and tool history. Direct answers and
 greedy decoding are the defaults. Set `reasoning_effort` to `low`, `high`

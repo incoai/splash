@@ -1092,38 +1092,3 @@ kernel void block_indexer_select_tree(device const float *scores [[buffer(0)]],
     bits[block / 32] |= 1u << (block % 32);
   }
 }
-
-#include "metal/abi/SparseSelect.h"
-
-// A per-token index reuses the four-head score tile. Its keys are individual
-// tokens and its signed head weights apply after the rectifier.
-kernel void sparse_token_scores(device const bfloat *queries [[buffer(0)]],
-                                device const bfloat *keys [[buffer(1)]],
-                                device const bfloat *weights [[buffer(2)]],
-                                device float *scores [[buffer(3)]],
-                                device const uint *pages [[buffer(4)]], constant SparseRows &p [[buffer(5)]],
-                                uint2 group [[threadgroup_position_in_grid]],
-                                uint tid [[thread_index_in_threadgroup]]) {
-  static_assert(kHeads == SPARSE_INDEX_HEADS && kDimension == SPARSE_INDEX_WIDTH);
-  threadgroup IndexerScoreTile tile;
-  const uint row0 = group.y * kScoreRows, key0 = group.x * kScoreBlocks;
-  const uint rows = min(p.rows - row0, kScoreRows);
-  const uint end = p.first_position + row0 + rows;
-  if (key0 >= end) return;
-  indexer_load_queries(tile, queries + row0 * kHeads * kDimension, rows, tid);
-  for (uint chunk = tid; chunk < kScoreBlocks * kScoreChunks; chunk += kScoreThreads) {
-    const uint key = key0 + chunk / kScoreChunks;
-    reinterpret_cast<threadgroup uint4 *>(tile.k)[chunk] =
-        key < end ? reinterpret_cast<device const uint4 *>(keys + sparse_address(pages, key) * kDimension)[chunk % kScoreChunks] : uint4(0);
-  }
-  indexer_tile_products(tile);
-  for (uint i = tid; i < kScoreRows * kScoreBlocks; i += kScoreThreads) {
-    const uint row = i / kScoreBlocks, key = i % kScoreBlocks;
-    if (row >= rows || key0 + key >= end) continue;
-    float sum = 0;
-    for (uint h = 0; h < kHeads; ++h)
-      sum += max(0.0f, tile.products[(row * kHeads + h) * kScoreBlocks + key]) *
-             float(weights[(row0 + row) * kHeads + h]);
-    scores[ulong(row0 + row) * p.score_stride + key0 + key] = sum * rsqrt(float(kHeads * kDimension));
-  }
-}

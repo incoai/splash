@@ -1,6 +1,6 @@
 #include "ops/HybridText.hpp"
 
-#include "metal/abi/BlockIndexer.h"
+#include "metal/abi/Gguf.h"
 #include "ops/BufferExtent.hpp"
 #include "ops/SparseSelect.hpp"
 
@@ -35,24 +35,26 @@ HybridText::HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t con
   prediction = matrix(WIDE_WIDTH);
   shortcut = matrix(WIDE_WIDTH);
   update = matrix(WIDE_WIDTH);
-  zeros_ = bytes(12288 * 2);
-  std::fill_n(static_cast<uint16_t *>(zeros_.contents()), 12288, uint16_t{});
+  zeros_ = bytes(GDP_PACKED_WIDTH * 2);
+  std::fill_n(static_cast<uint16_t *>(zeros_.contents()), GDP_PACKED_WIDTH, uint16_t{});
   expanded_ = matrix(12288);
-  for (uint32_t i = 0; i < 3; ++i) {
-    delta.projected[i] = matrix(DeltaProduct::widths[i]);
+  delta.packed = matrix(GDP_PACKED_WIDTH);
+  for (uint32_t i = 0; i < 3; ++i)
     delta.convolved[i] = bytes(uint64_t{rows} * DeltaProduct::widths[i] * 4);
-  }
-  delta.strength = matrix(GDP_HEADS * GDP_STEPS);
-  delta.decay = matrix(GDP_HEADS);
-  delta.gate = matrix(GDP_OUTPUT);
   delta.recurrent = bytes(uint64_t{rows} * GDP_OUTPUT * 4);
   delta.output = matrix(GDP_OUTPUT);
   latent_ = matrix(LATENT_WIDTH);
   logits_ = bytes(rows * LATENT_EXPERTS * 4);
   routes_ = bytes(rows * LATENT_ROUTES * 4);
-  grouped_ = bytes((1 + rows * LATENT_ROUTES + 16 * LATENT_EXPERTS) * 4);
+  grouped_ = bytes(uint64_t{rows} * LATENT_ROUTES * 4);
+  tileDescs_ = bytes((1 + uint64_t{rows} * LATENT_ROUTES / 4 + LATENT_EXPERTS) * 16);
+  groupedLatent_ = bytes((uint64_t{rows} * LATENT_ROUTES + 64) * LATENT_WIDTH * 2);
   scales_ = bytes(rows * LATENT_ROUTES * 4);
-  expertHidden_ = matrix(LATENT_ROUTES * LATENT_HIDDEN);
+  expertHidden_ = bytes((uint64_t{rows} * LATENT_ROUTES + 64) * LATENT_HIDDEN * 2);
+  std::fill_n(static_cast<uint16_t *>(groupedLatent_.contents()) + uint64_t{rows} * LATENT_ROUTES * LATENT_WIDTH,
+              uint64_t{64} * LATENT_WIDTH, uint16_t{});
+  std::fill_n(static_cast<uint16_t *>(expertHidden_.contents()) + uint64_t{rows} * LATENT_ROUTES * LATENT_HIDDEN,
+              uint64_t{64} * LATENT_HIDDEN, uint16_t{});
   expertOut_ = matrix(LATENT_ROUTES * LATENT_WIDTH);
   routedOut_ = matrix(WIDE_WIDTH);
   queries_ = matrix(kQuery);
@@ -63,6 +65,9 @@ HybridText::HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t con
   indexHeads_ = matrix(SPARSE_INDEX_HEADS);
   scores_ = bytes(uint64_t{std::min(rows, kScoreRows)} * context * 4);
   positions_ = bytes(uint64_t{rows} * SPARSE_KEYS * 4);
+  selectScratch_ = bytes(SparseSelect::scratchBytes(std::min(rows, kScoreRows), SPARSE_KEYS));
+  mqaPartials_ = bytes(uint64_t{64} * SPARSE_QUERY_HEADS * SPARSE_MQA_WIDTH * 4);
+  mqaMeta_ = bytes(uint64_t{64} * SPARSE_QUERY_HEADS * 8);
 }
 
 void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBuffer &x, const MetalBuffer &out,
@@ -72,13 +77,27 @@ void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBu
   requireBytes(m.values, uint64_t{m.inputs} * m.outputs * 2, "text matrix");
   requireBytes(x, uint64_t{rows} * m.inputs * 2, "text input");
   requireBytes(out, uint64_t{rows} * m.outputs * (floatOutput ? 4 : 2), "text output");
-  if (rows < 32 || floatOutput || m.outputs % DenseLinear::kOutputMultiple || m.inputs % DenseLinear::kInputMultiple) {
-    graph.add(floatOutput ? "text_project_f32" : "text_project_bf16", {x, m.values, out},
-              TextProjectionParams{m.inputs, m.outputs}, {(m.outputs + 7) / 8, rows, 1});
-  } else {
+  if (rows >= 32 && !floatOutput && m.outputs % DenseLinear::kOutputMultiple == 0 &&
+      m.inputs % DenseLinear::kInputMultiple == 0) {
     DenseWeights w{m.values, zeros_};
     DenseLinear::requireWeights(w, m.outputs, m.inputs, "text projection");
     linear_.add(graph, w, m.outputs, m.inputs, x, out, rows);
+  } else if (rows >= 16 && m.inputs % 32 == 0) {
+    const GgufFloatParams p{rows, m.inputs, {m.outputs, 0}, {m.outputs, 0}, {0, 0}};
+    graph.add(floatOutput ? "gguf_float_na_bf16_f32" : "gguf_float_na_bf16_bf16",
+              {x, m.values, out, m.values, out}, p, {(m.outputs + 31) / 32, (rows + 63) / 64, 1}, {128, 1, 1});
+  } else if (!floatOutput && rows >= 5 && m.outputs % 64 == 0 && m.inputs % 128 == 0 &&
+             x.sizeBytes() >= uint64_t{(rows + 7) / 8 * 8} * m.inputs * 2) {
+    graph.add("text_project_bf16_mpp8", {x, m.values, out}, TextProjectionParams{m.inputs, m.outputs, rows},
+              {m.outputs / 64, (rows + 7) / 8, 1}, {256, 1, 1});
+  } else if (!floatOutput && rows <= 4 && m.inputs % 8 == 0) {
+    static constexpr const char *kDual[4] = {"text_project_bf16_r1", "text_project_bf16_r2", "text_project_bf16_r3",
+                                             "text_project_bf16_r4"};
+    graph.add(kDual[rows - 1], {x, m.values, out}, TextProjectionParams{m.inputs, m.outputs, rows},
+              {(m.outputs + 7) / 8, 1, 1}, {128, 1, 1});
+  } else {
+    graph.add(floatOutput ? "text_project_f32" : "text_project_bf16", {x, m.values, out},
+              TextProjectionParams{m.inputs, m.outputs, rows}, {(m.outputs + 7) / 8, (rows + 7) / 8, 1});
   }
 }
 
@@ -101,7 +120,7 @@ void HybridText::write(CommandGraph &graph, const WideWriter &w, uint32_t rows) 
   if (!rows || rows > capacity_) throw std::invalid_argument("invalid writer rows");
   requireBytes(w.write, 6, "write logits");
   requireBytes(w.retention, 6, "retention logits");
-  graph.add("wide_write", {streams, update, w.write, w.retention}, {WIDE_WIDTH / 256, rows, 1});
+  graph.add("wide_write", {streams, update, w.write, w.retention}, {WIDE_WIDTH / 1024, rows, 1});
 }
 
 void HybridText::dense(CommandGraph &graph, const TextMatrix &up, const TextMatrix &down, uint32_t rows) const {
@@ -123,19 +142,36 @@ void HybridText::routed(CommandGraph &graph, const LatentWeights &w, uint32_t ro
   project(graph, w.gate, shortcut, logits_, rows, true);
   project(graph, w.down, shortcut, latent_, rows);
   graph.add("latent_routes", {logits_, w.bias, routes_, scales_}, {rows, 1, 1}, {32, 1, 1});
+  const uint32_t count = rows * LATENT_ROUTES;
+  struct GroupParams {
+    uint32_t count;
+    uint32_t maxRows;
+  };
   if (rows >= 128) {
-    const uint32_t count = rows * LATENT_ROUTES;
-    const uint32_t tiles = count / 16 + LATENT_EXPERTS;
-    graph.add("latent_group", {routes_, grouped_}, count, {1, 1, 1}, {LATENT_EXPERTS, 1, 1});
-    graph.add("latent_expand_batch", {latent_, w.expand.codes, w.expand.scales, routes_, grouped_, expertHidden_},
+    const uint32_t tiles = count / 64 + LATENT_EXPERTS;
+    graph.add("latent_group", {routes_, grouped_, tileDescs_}, GroupParams{count, 64u}, {1, 1, 1},
+              {LATENT_EXPERTS, 1, 1});
+    graph.add("latent_gather_x", {latent_, grouped_, groupedLatent_}, {count, 1, 1}, {128, 1, 1});
+    graph.add("latent_expand_batch",
+              {groupedLatent_, w.expand.codes, w.expand.scales, grouped_, tileDescs_, expertHidden_},
               {LATENT_HIDDEN / 64, tiles, 1}, {128, 1, 1});
-    graph.add("latent_contract_batch", {expertHidden_, w.contract.codes, w.contract.scales, routes_, grouped_, expertOut_},
+    graph.add("latent_contract_batch",
+              {expertHidden_, w.contract.codes, w.contract.scales, grouped_, tileDescs_, expertOut_},
               {LATENT_WIDTH / 64, tiles, 1}, {128, 1, 1});
+  } else if (rows >= 2) {
+    graph.add("latent_group", {routes_, grouped_, tileDescs_}, GroupParams{count, 4u}, {1, 1, 1},
+              {LATENT_EXPERTS, 1, 1});
+    graph.add("latent_expand_dedup",
+              {latent_, w.expand.codes, w.expand.scales, grouped_, tileDescs_, expertHidden_},
+              {LATENT_HIDDEN / 16, count, 1});
+    graph.add("latent_contract_dedup",
+              {expertHidden_, w.contract.codes, w.contract.scales, grouped_, tileDescs_, expertOut_},
+              {LATENT_WIDTH / 16, count, 1});
   } else {
     graph.add("latent_expand", {latent_, w.expand.codes, w.expand.scales, routes_, expertHidden_},
-              {LATENT_HIDDEN / 8, rows * LATENT_ROUTES, 1});
+              {LATENT_HIDDEN / 16, count, 1});
     graph.add("latent_contract", {expertHidden_, w.contract.codes, w.contract.scales, routes_, expertOut_},
-              {LATENT_WIDTH / 8, rows * LATENT_ROUTES, 1});
+              {LATENT_WIDTH / 16, count, 1});
   }
   graph.add("latent_combine", {expertOut_, scales_, w.norm, latent_}, {rows, 1, 1});
   project(graph, w.up, latent_, routedOut_, rows);
@@ -147,15 +183,21 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
   if (!rows || rows > capacity_ || uint64_t{offset} + rows > context_)
     throw std::invalid_argument("invalid sparse attention range");
   const uint32_t end = offset + rows;
-  auto round = [&](MetalBuffer x, MetalBuffer y, uint32_t width, bool store = false) {
-    graph.add("sparse_round", {x, y, pages}, SparseRows{offset, store ? rows : 0, width}, {rows * width / 128, 1, 1}, {128, 1, 1});
+  const bool fp8Kv = pass == SparsePass::Target;
+  auto quantize = [&](MetalBuffer x, MetalBuffer codes, MetalBuffer scales, uint32_t width) {
+    requireBytes(codes, uint64_t{context_} * width, "sparse FP8 cache");
+    requireBytes(scales, uint64_t{context_} * (width / 128u), "sparse FP8 scales");
+    graph.add("sparse_quantize_fp8", {x, codes, scales, pages}, SparseRows{offset, rows, width, 1},
+              {rows * width / 128, 1, 1}, {128, 1, 1});
   };
-  auto append = [&](MetalBuffer x, MetalBuffer cacheRows, uint32_t width) {
-    requireBytes(cacheRows, uint64_t{context_} * width * 2, "sparse cache");
-    if (pass != SparsePass::Target && width == SPARSE_MQA_WIDTH)
-      graph.add("sparse_store", {x, cacheRows, pages}, SparseRows{offset, rows, width}, {rows * width / 256, 1, 1});
-    else
-      round(x, cacheRows, width, true);
+  auto appendKv = [&](MetalBuffer x, MetalBuffer cacheRows, MetalBuffer cacheScales) {
+    if (fp8Kv) {
+      quantize(std::move(x), std::move(cacheRows), std::move(cacheScales), SPARSE_MQA_WIDTH);
+    } else {
+      requireBytes(cacheRows, uint64_t{context_} * SPARSE_MQA_WIDTH * 2, "sparse BF16 cache");
+      graph.add("sparse_store", {std::move(x), std::move(cacheRows), pages},
+                SparseRows{offset, rows, SPARSE_MQA_WIDTH, 1}, {rows * SPARSE_MQA_WIDTH / 256, 1, 1});
+    }
   };
   auto norm = [&](MetalBuffer x, MetalBuffer weight, MetalBuffer bias, MetalBuffer out, uint32_t width) {
     requireBytes(weight, width * 2, "indexer weight");
@@ -164,17 +206,18 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
   };
   project(graph, w.k, input, keys_, rows);
   project(graph, w.v, input, values_, rows);
-  append(keys_, cache.keys, SPARSE_MQA_WIDTH);
-  append(values_, cache.values, SPARSE_MQA_WIDTH);
+  appendKv(keys_, cache.keys, cache.keyScales);
+  appendKv(values_, cache.values, cache.valueScales);
   project(graph, w.indexK, input, indexK_, rows);
   norm(indexK_, w.normK, w.biasK, keys_, SPARSE_INDEX_WIDTH);
-  append(keys_, cache.index, SPARSE_INDEX_WIDTH);
+  quantize(keys_, cache.index, cache.indexScales, SPARSE_INDEX_WIDTH);
   if (pass == SparsePass::PredictionCache) return;
   project(graph, w.q, input, queries_, rows);
   if (end > SPARSE_KEYS) {
     norm(input, w.normQ, w.biasQ, expanded_, WIDE_WIDTH);
     project(graph, w.indexQ, expanded_, indexQ_, rows);
-    round(indexQ_, expanded_, kIndex);
+    graph.add("sparse_round", {indexQ_, expanded_, pages}, SparseRows{offset, 0, kIndex, 1},
+              {rows * kIndex / 128, 1, 1}, {128, 1, 1});
     project(graph, w.heads, input, indexHeads_, rows);
     const uint32_t dense = offset < SPARSE_KEYS ? SPARSE_KEYS - offset : 0;
     for (uint32_t first = dense; first < rows; first += kScoreRows) {
@@ -183,17 +226,54 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
       auto part = [&](MetalBuffer b, uint32_t bytes) {
         return backend_.view(b, uint64_t{first} * bytes, uint64_t{count} * bytes);
       };
-      graph.add("sparse_token_scores", {part(expanded_, kIndex * 2), cache.index,
-                part(indexHeads_, SPARSE_INDEX_HEADS * 2), scores_, pages}, SparseRows{offset + first, count, stride},
-                {(stride + BLOCK_INDEXER_SCORE_BLOCKS - 1) / BLOCK_INDEXER_SCORE_BLOCKS,
-                 (count + BLOCK_INDEXER_SCORE_ROWS - 1) / BLOCK_INDEXER_SCORE_ROWS, 1},
-                {BLOCK_INDEXER_SCORE_THREADS, 1, 1});
+      if (count >= 16) {
+        graph.add("sparse_token_scores_prefill",
+                  {part(expanded_, kIndex * 2), cache.index, cache.indexScales,
+                   part(indexHeads_, SPARSE_INDEX_HEADS * 2), scores_, pages},
+                  SparseRows{offset + first, count, stride, 1},
+                  {(stride + 63) / 64, (count + 15) / 16, 1}, {128, 1, 1});
+      } else if (count == 1) {
+        graph.add("sparse_token_scores_row1",
+                  {part(expanded_, kIndex * 2), cache.index, cache.indexScales,
+                   part(indexHeads_, SPARSE_INDEX_HEADS * 2), scores_, pages},
+                  SparseRows{offset + first, 1, stride, 1}, {(stride + 31) / 32, 1, 1}, {128, 1, 1});
+      } else {
+        graph.add("sparse_token_scores_decode",
+                  {part(expanded_, kIndex * 2), cache.index, cache.indexScales,
+                   part(indexHeads_, SPARSE_INDEX_HEADS * 2), scores_, pages},
+                  SparseRows{offset + first, count, stride, 1},
+                  {(stride + 63) / 64, (count + 3) / 4, 1}, {128, 1, 1});
+      }
       SparseSelect::add(graph, scores_, part(positions_, SPARSE_KEYS * 4), count,
-                        {offset + first, stride, SPARSE_KEYS});
+                        {offset + first, stride, SPARSE_KEYS, 1, 0}, selectScratch_);
     }
   }
-  graph.add("sparse_mqa", {queries_, cache.keys, cache.values, positions_, expanded_, pages}, SparseRows{offset, rows, end},
-            {SPARSE_QUERY_HEADS, rows, 1}, {32, 1, 1});
+  const uint32_t maxKeys = std::min(end, SPARSE_KEYS);
+  uint32_t mqaSplits = 1;
+  if (rows <= 16 && maxKeys >= 128)
+    mqaSplits = std::clamp<uint32_t>(std::min<uint32_t>(maxKeys / 64, 64u / rows), 1u, SPARSE_MQA_MAX_SPLITS);
+  const SparseRows mqaParams{offset, rows, end, mqaSplits};
+  if (mqaSplits > 1) {
+    if (fp8Kv) {
+      graph.add("sparse_mqa_split_fp8",
+                {queries_, cache.keys, cache.keyScales, cache.values, cache.valueScales, positions_,
+                 mqaPartials_, mqaMeta_, pages},
+                mqaParams, {mqaSplits, rows, 1}, {128, 1, 1});
+    } else {
+      graph.add("sparse_mqa_split_bf16",
+                {queries_, cache.keys, cache.values, positions_, mqaPartials_, mqaMeta_, pages},
+                mqaParams, {mqaSplits, rows, 1}, {128, 1, 1});
+    }
+    graph.add("sparse_mqa_reduce", {mqaPartials_, mqaMeta_, expanded_}, mqaParams,
+              {SPARSE_QUERY_HEADS, rows, 1}, {SPARSE_MQA_WIDTH, 1, 1});
+  } else if (fp8Kv) {
+    graph.add("sparse_mqa_fp8",
+              {queries_, cache.keys, cache.keyScales, cache.values, cache.valueScales, positions_, expanded_, pages},
+              mqaParams, {1, rows, 1}, {128, 1, 1});
+  } else {
+    graph.add("sparse_mqa_bf16", {queries_, cache.keys, cache.values, positions_, expanded_, pages}, mqaParams,
+              {1, rows, 1}, {128, 1, 1});
+  }
   project(graph, w.out, expanded_, update, rows);
 }
 
@@ -224,10 +304,46 @@ void HybridText::predict(CommandGraph &graph, const PredictionWeights &w, const 
   norm(w.outputNorm, prediction);
 }
 
-void HybridText::propose(CommandGraph &graph, const TextMatrix &head, const MetalBuffer &id) const {
+void HybridText::propose(CommandGraph &graph, const DraftHeadMatrix &head, const MetalBuffer &id, uint32_t allowMask,
+                         float invTemperature, uint64_t seed, const MetalBuffer &draftLogits) const {
   requireBytes(id, 4, "proposal token");
-  project(graph, head, prediction, streams, 1, true);
-  graph.add("prediction_argmax", {streams, id}, head.outputs, {1, 1, 1});
+  requireBytes(head.codes, uint64_t{head.outputs} * (head.inputs / 2), "draft head codes");
+  requireBytes(head.scales, uint64_t{head.outputs} * (head.inputs / 32) * 2, "draft head scales");
+  const bool writeLogits = static_cast<bool>(draftLogits);
+  if (writeLogits) requireBytes(draftLogits, uint64_t{head.outputs} * 4, "draft logits");
+  const uint32_t groups = (head.outputs + 63) / 64;
+  const uint64_t bytes = uint64_t{groups} * 4;
+  requireBytes(streams, bytes * 2, "proposal argmax scratch");
+  auto values = backend_.view(streams, 0, bytes);
+  auto indices = backend_.view(streams, bytes, bytes);
+  const TextArgmaxParams p{head.inputs,
+                           head.outputs,
+                           1u,
+                           allowMask,
+                           invTemperature,
+                           static_cast<uint32_t>(seed & 0xffffffffULL),
+                           static_cast<uint32_t>(seed >> 32),
+                           writeLogits ? 1u : 0u};
+  graph.add("text_project_q4_argmax",
+            {prediction, head.codes, head.scales, values, indices, writeLogits ? draftLogits : values}, p,
+            {groups, 1, 1});
+  graph.add("prediction_argmax_pairs", {values, indices, id}, TextArgmaxReduceParams{groups, 1u}, {1, 1, 1});
+}
+
+void HybridText::projectArgmax(CommandGraph &graph, const TextMatrix &head, const MetalBuffer &in,
+                               const MetalBuffer &idsOut, uint32_t rows, uint32_t allowMask) const {
+  if (!rows || rows > 8) throw std::invalid_argument("invalid argmax row count");
+  requireBytes(head.values, uint64_t{head.inputs} * head.outputs * 2, "argmax head");
+  requireBytes(in, uint64_t{rows} * head.inputs * 2, "argmax input");
+  requireBytes(idsOut, uint64_t{rows} * 4, "argmax ids");
+  const uint32_t groups = (head.outputs + 63) / 64;
+  const uint64_t bytes = uint64_t{rows} * groups * 4;
+  requireBytes(streams, bytes * 2, "verify argmax scratch");
+  auto values = backend_.view(streams, 0, bytes);
+  auto indices = backend_.view(streams, bytes, bytes);
+  const TextArgmaxParams p{head.inputs, head.outputs, rows, allowMask, 0.0f, 0u, 0u, 0u};
+  graph.add("text_project_argmax", {in, head.values, values, indices}, p, {groups, 1, 1});
+  graph.add("prediction_argmax_pairs", {values, indices, idsOut}, TextArgmaxReduceParams{groups, rows}, {1, rows, 1});
 }
 
 } // namespace splash::ops

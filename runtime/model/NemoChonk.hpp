@@ -16,6 +16,12 @@ namespace splash::model {
 
 class WeightMemory;
 
+struct NemoDraftOptions final {
+  uint32_t allowMask = 0;
+  float invTemperature = 0.0f;
+  uint64_t seed = 0;
+};
+
 // A single causal text sequence. The returned logits live until the next call.
 class NemoChonk final {
 public:
@@ -32,11 +38,14 @@ public:
   void reset(bool predict = false);
   void prepareImages(const ModelRequest &request);
   void dropImages();
+  using DraftOptions = NemoDraftOptions;
   [[nodiscard]] metal::CommandTicket submit(std::span<const uint32_t> tokens, bool last,
                                              std::span<const uint32_t> pages, metal::CommandCompletion completion,
-                                             uint32_t proposals = 0);
+                                             uint32_t proposals = 0, DraftOptions options = {});
   [[nodiscard]] uint32_t proposal(uint32_t index) const;
+  [[nodiscard]] uint32_t verifiedArgmax(uint32_t index) const;
   [[nodiscard]] std::span<const float> verifiedLogits(uint32_t index) const;
+  [[nodiscard]] std::span<const float> draftLogits(uint32_t index) const;
   void commit(uint32_t acceptedProposals);
   [[nodiscard]] std::span<const float> logits() const;
   static uint64_t pageBytes();

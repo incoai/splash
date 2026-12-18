@@ -18,10 +18,12 @@ using splash::metal::MetalBackend;
 using splash::ops::SparseSelect;
 using namespace splash::test;
 
-void checkRows(MetalBackend &backend, uint32_t first, uint32_t rows, uint32_t count, bool tied) {
+void checkRows(MetalBackend &backend, uint32_t first, uint32_t rows, uint32_t count, bool tied, bool sharded = false) {
   const uint32_t stride = first + rows + 3;
   const auto scores = sharedBuffer(backend, uint64_t{rows} * stride * sizeof(float));
   const auto selected = sharedBuffer(backend, uint64_t{rows} * count * sizeof(uint32_t));
+  const auto scratch = sharded ? sharedBuffer(backend, SparseSelect::scratchBytes(rows, count))
+                               : splash::metal::MetalBuffer{};
   auto *values = static_cast<float *>(scores.contents());
   const auto *indices = static_cast<const uint32_t *>(selected.contents());
   std::mt19937 rng(481);
@@ -38,7 +40,7 @@ void checkRows(MetalBackend &backend, uint32_t first, uint32_t rows, uint32_t co
   }
 
   CommandGraph graph;
-  SparseSelect::add(graph, scores, selected, rows, {first, stride, count});
+  SparseSelect::add(graph, scores, selected, rows, {first, stride, count, 1, 0}, scratch);
   static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
   for (uint32_t row = 0; row < rows; ++row) {
     const auto *s = values + row * stride;
@@ -63,9 +65,10 @@ void bounds(MetalBackend &backend) {
   const std::array extents{BufferExtent{0, (12 + 9) * sizeof(float), sizeof(float), "sparse scores"},
                            BufferExtent{1, 2 * 4 * sizeof(uint32_t), sizeof(uint32_t), "sparse positions"}};
   requireExtents(backend, extents, [](CommandGraph &graph, const auto &buffers) {
-    SparseSelect::add(graph, buffers[0], buffers[1], 2, {7, 12, 4});
+    SparseSelect::add(graph, buffers[0], buffers[1], 2, {7, 12, 4, 1, 0});
   });
-  for (const auto p : {SparseSelectParams{7, 8, 4}, {7, 12, 9}, {7, 12, 0}, {UINT32_MAX, UINT32_MAX, 1}}) {
+  for (const auto p : {SparseSelectParams{7, 8, 4, 1, 0}, {7, 12, 9, 1, 0}, {7, 12, 0, 1, 0},
+                       {UINT32_MAX, UINT32_MAX, 1, 1, 0}}) {
     CommandGraph refused;
     rejects([&] { SparseSelect::add(refused, {}, {}, 2, p); }, "invalid sparse selection range",
             "invalid selection encoded");
@@ -84,6 +87,9 @@ int main(int argc, char **argv) {
     checkRows(backend, 2047, 19, 2048, false);
     checkRows(backend, 8191, 3, 2048, true);
     checkRows(backend, 1048574, 2, 2048, false);
+    checkRows(backend, 16384, 4, 2048, false, true);
+    checkRows(backend, 16384, 3, 2048, true, true);
+    checkRows(backend, 1048574, 2, 2048, false, true);
     std::cout << "sparse selection passed\n";
     return 0;
   } catch (const std::exception &error) {

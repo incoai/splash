@@ -55,7 +55,8 @@ void Pixtral::encode(CommandGraph &graph, ImageGrid grid, const MetalBuffer &pix
   };
   auto add = [&] { graph.add("shared_routed_sum", {residual_, q_}, {rows * hidden / 256, 1, 1}); };
   graph.add("pixtral_patches", {pixels, gate_}, size, {rows * 3, 1, 1}, {196, 1, 1});
-  graph.add("text_project_bf16", {gate_, w.patches, norm_}, TextProjectionParams{588, hidden}, {hidden / 8, rows, 1});
+  graph.add("text_project_bf16", {gate_, w.patches, norm_}, TextProjectionParams{588, hidden, rows},
+            {hidden / 8, (rows + 7) / 8, 1});
   norm(norm_, w.inputNorm, residual_);
   const auto heads = [](MetalBuffer b) { return HeadTensor{b, 128, hidden}; };
   const DenseAttentionTensors attention{heads(q_), heads(k_), heads(v_), heads(norm_)};

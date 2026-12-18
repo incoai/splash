@@ -12,7 +12,31 @@
 #define LATENT_ROUTES 10u
 #define WIDE_WIDTH 3072u
 
+#define TEXT_ALLOW_END 1u
+#define TEXT_ALLOW_END_THINK 2u
+#define TEXT_ALLOW_CALL 4u
+#define TEXT_ALLOW_ARGS 8u
+#define TEXT_ALLOW_ALL 16u
+#define TEXT_ALLOW_MASKED 32u
+
 struct TextProjectionParams {
   uint32_t inputs;
   uint32_t outputs;
+  uint32_t rows;
+};
+
+struct TextArgmaxParams {
+  uint32_t inputs;
+  uint32_t outputs;
+  uint32_t rows;
+  uint32_t allow_mask;
+  float inv_temperature;
+  uint32_t seed_lo;
+  uint32_t seed_hi;
+  uint32_t write_logits;
+};
+
+struct TextArgmaxReduceParams {
+  uint32_t groups;
+  uint32_t rows;
 };

@@ -64,7 +64,7 @@ struct Fixture {
     return s;
   }
 
-  void run(const DeltaProductState &state, uint32_t offset, uint32_t count, bool capture = false) {
+  void run(DeltaProductState &state, uint32_t offset, uint32_t count, bool capture = false) {
     auto b = buffers;
     auto part = [&](MetalBuffer &buffer) {
       const uint64_t stride = buffer.sizeBytes() / rows;
@@ -84,7 +84,7 @@ struct Fixture {
 float value(const MetalBuffer &b, uint32_t i) { return widenBfloat16(static_cast<const uint16_t *>(b.contents())[i]); }
 
 void verify(Fixture &f) {
-  const auto full = f.initial();
+  auto full = f.initial();
   f.run(full, 0, Fixture::rows);
   const auto &b = f.buffers;
   const auto &w = f.weights;
@@ -116,7 +116,7 @@ void verify(Fixture &f) {
       require(std::abs(actual[d] - memory[d]) < 1e-5, "delta product differs from scalar state");
   }
 
-  const auto split = f.initial();
+  auto split = f.initial();
   std::memset(b.output.contents(), 0, b.output.sizeBytes());
   f.run(split, 0, 5);
   f.run(split, 5, 1);
@@ -131,7 +131,7 @@ void verify(Fixture &f) {
             "convolution lost the tail");
   }
   for (uint32_t kept = 1; kept <= 4; ++kept) {
-    const auto speculative = f.initial(4);
+    auto speculative = f.initial(4);
     f.run(speculative, 0, 3);
     f.run(speculative, 3, 4, true);
     DeltaProduct::commit(speculative, kept);
@@ -140,6 +140,35 @@ void verify(Fixture &f) {
             "rejected proposals changed the next recurrent state");
     require(std::equal(reference.begin(), reference.end(), output), "rejected proposals changed the next output");
   }
+  // Verify packed GDP input projection layout matches unpacked buffers bit-for-bit.
+  {
+    auto packedState = f.initial();
+    auto packedBuf = sharedBuffer(f.backend, uint64_t{Fixture::rows} * GDP_PACKED_WIDTH * 2);
+    std::memset(packedBuf.contents(), 0, packedBuf.sizeBytes());
+    auto *dst = static_cast<uint16_t *>(packedBuf.contents());
+    auto copyField = [&](const MetalBuffer &srcBuf, uint32_t width, uint32_t offset) {
+      const auto *src = static_cast<const uint16_t *>(srcBuf.contents());
+      for (uint32_t r = 0; r < Fixture::rows; ++r)
+        std::memcpy(dst + uint64_t{r} * GDP_PACKED_WIDTH + offset, src + uint64_t{r} * width, width * 2);
+    };
+    copyField(b.projected[0], GDP_Q, GDP_PACKED_Q_OFFSET);
+    copyField(b.projected[1], GDP_K, GDP_PACKED_K_OFFSET);
+    copyField(b.projected[2], GDP_V, GDP_PACKED_V_OFFSET);
+    copyField(b.gate, GDP_OUTPUT, GDP_PACKED_GATE_OFFSET);
+    copyField(b.strength, GDP_HEADS * GDP_STEPS, GDP_PACKED_BETA_OFFSET);
+    copyField(b.decay, GDP_HEADS, GDP_PACKED_DECAY_OFFSET);
+    DeltaProductBuffers pb = b;
+    pb.packed = packedBuf;
+    pb.output = sharedBuffer(f.backend, GDP_OUTPUT * Fixture::rows * 2);
+    CommandGraph pg;
+    DeltaProduct::add(pg, w, packedState, pb, Fixture::rows);
+    static_cast<void>(f.backend.submitCommandAsync(pg.dispatches()).wait());
+    const auto *pOut = static_cast<const uint16_t *>(pb.output.contents());
+    require(std::equal(reference.begin(), reference.end(), pOut), "packed GDP projection changed output");
+    require(!std::memcmp(full.memory.contents(), packedState.memory.contents(), DeltaProduct::stateBytes),
+            "packed GDP projection changed state");
+  }
+
   CommandGraph refused;
   rejects([&] { DeltaProduct::add(refused, w, split, b, Fixture::rows + 1); }, "delta projection buffer",
           "short projection accepted");

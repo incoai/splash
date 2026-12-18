@@ -16,11 +16,17 @@ inline uint sparse_address(device const uint *pages, uint position) {
 #endif
 
 #define SPARSE_SELECT_THREADS 256u
+#define SPARSE_SELECT_BINS 2048u
+#define SPARSE_SELECT_MAX_SHARDS 64u
+#define SPARSE_SELECT_MAX_CANDS 16384u
+#define SPARSE_SELECT_HEADER_BYTES 64u
 
 struct SparseSelectParams {
   uint32_t first_position;
   uint32_t score_stride;
   uint32_t top_k;
+  uint32_t shards;
+  uint32_t row_scratch_bytes;
 };
 
 #define SPARSE_INDEX_WIDTH 128u
@@ -28,9 +34,11 @@ struct SparseSelectParams {
 #define SPARSE_QUERY_HEADS 16u
 #define SPARSE_MQA_WIDTH 256u
 #define SPARSE_KEYS 2048u
+#define SPARSE_MQA_MAX_SPLITS 16u
 
 struct SparseRows {
   uint32_t first_position;
   uint32_t rows;
   uint32_t score_stride;
+  uint32_t splits;
 };

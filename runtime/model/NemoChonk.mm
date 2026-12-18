@@ -11,9 +11,11 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <optional>
 #include <string>
+#include <thread>
 #include <variant>
 #include <vector>
 
@@ -28,8 +30,7 @@ using ops::TextMatrix;
 constexpr std::string_view kLayers = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
 
 struct Delta final {
-  std::array<TextMatrix, 3> qkv;
-  TextMatrix beta, decay, gate, output;
+  TextMatrix input, output;
   ops::DeltaProductWeights weights;
 };
 
@@ -61,6 +62,7 @@ struct Weights final {
   std::vector<Layer> layers;
   ops::WideReader readout;
   TextMatrix output;
+  ops::DraftHeadMatrix draftOutput;
   ops::PredictionWeights predictor;
 };
 
@@ -123,7 +125,8 @@ MetalBuffer shared(MetalBackend &backend, uint64_t bytes, std::string_view label
 // allocates Metal buffers and reads payloads.
 class Loader final {
 public:
-  Loader(const SafetensorsCheckpoint &source, WeightImages *storage) : source_(source), storage_(storage) {}
+  Loader(const SafetensorsCheckpoint &source, WeightImages *storage, MetalBackend *backend = nullptr)
+      : source_(source), storage_(storage), backend_(backend) {}
 
   Layer loadLayer(size_t i) const {
     const std::string p = "layers." + std::to_string(i) + ".";
@@ -182,6 +185,7 @@ public:
     }
     result.readout = reader("wide_residual_readout.", "norm.");
     result.output = matrix("output", NemoChonk::vocabulary, WIDE_WIDTH);
+    result.draftOutput = draftHead("output", NemoChonk::vocabulary, WIDE_WIDTH);
     const std::string p = "mtp_layers.0.";
     auto norm = [&](const std::string &name) { return tensor(name + ".weight", {WIDE_WIDTH}); };
     result.predictor = {norm("mtp_norm_e"), norm("mtp_norm_h"), matrix("mtp_linear", WIDE_WIDTH, 2 * WIDE_WIDTH),
@@ -196,6 +200,7 @@ public:
 private:
   const SafetensorsCheckpoint &source_;
   WeightImages *storage_;
+  MetalBackend *backend_;
 
   const SourceTensor &require(const std::string &name, const std::vector<uint64_t> &shape, const char *type) const {
     const auto &t = source_.require(name);
@@ -216,6 +221,63 @@ private:
     return {tensor(name + ".weight", {out, in}), out, in};
   }
 
+  ops::DraftHeadMatrix draftHead(const std::string &name, uint32_t out, uint32_t in) const {
+    const auto &t = require(name + ".weight", {out, in}, "BF16");
+    if (!storage_) return {{}, {}, out, in};
+    const uint64_t codeBytes = uint64_t{out} * (in / 2);
+    const uint64_t scaleBytes = uint64_t{out} * (in / 32) * 2;
+    auto combined = storage_->loadBuffer(
+        name + ".draft_q4", codeBytes + scaleBytes,
+        [&t, out, in, codeBytes](std::span<uint8_t> data, const MetalBuffer &) {
+          std::vector<uint16_t> raw(uint64_t{out} * in);
+          t.read(0, {reinterpret_cast<uint8_t *>(raw.data()), raw.size() * 2});
+          t.file->checkUnchanged();
+          auto *codes = data.data();
+          auto *scales = reinterpret_cast<uint16_t *>(data.data() + codeBytes);
+          const uint32_t blocks = in / 32;
+          const uint32_t workers = std::min<uint32_t>(8u, std::max<uint32_t>(1u, std::thread::hardware_concurrency()));
+          auto quantizeRows = [&](uint32_t rBegin, uint32_t rEnd) {
+            for (uint32_t r = rBegin; r < rEnd; ++r) {
+              const uint16_t *src = raw.data() + uint64_t{r} * in;
+              uint8_t *dstCode = codes + uint64_t{r} * (in / 2);
+              uint16_t *dstScale = scales + uint64_t{r} * blocks;
+              for (uint32_t b = 0; b < blocks; ++b) {
+                float vals[32];
+                float maxAbs = 0.0f;
+                for (uint32_t k = 0; k < 32; ++k) {
+                  uint32_t u = uint32_t{src[b * 32 + k]} << 16;
+                  float f;
+                  std::memcpy(&f, &u, sizeof(f));
+                  vals[k] = f;
+                  const float a = std::fabs(f);
+                  if (a > maxAbs) maxAbs = a;
+                }
+                const float scale = maxAbs / 7.0f;
+                uint32_t su;
+                std::memcpy(&su, &scale, sizeof(su));
+                su += 0x7fffu + ((su >> 16) & 1u);
+                dstScale[b] = static_cast<uint16_t>(su >> 16);
+                const float inv = maxAbs > 0.0f ? 7.0f / maxAbs : 0.0f;
+                uint8_t *outBlk = dstCode + b * 16;
+                for (uint32_t k = 0; k < 16; ++k) {
+                  const int q0 = std::clamp<int>(static_cast<int>(std::lround(vals[2 * k] * inv)), -7, 7) + 8;
+                  const int q1 = std::clamp<int>(static_cast<int>(std::lround(vals[2 * k + 1] * inv)), -7, 7) + 8;
+                  outBlk[k] = static_cast<uint8_t>(q0 | (q1 << 4));
+                }
+              }
+            }
+          };
+          std::vector<std::thread> threads;
+          const uint32_t chunk = (out + workers - 1) / workers;
+          for (uint32_t w = 0; w < workers; ++w) {
+            const uint32_t b = w * chunk, e = std::min(out, b + chunk);
+            if (b < e) threads.emplace_back(quantizeRows, b, e);
+          }
+          for (auto &th : threads) th.join();
+        });
+    return {backend_->view(combined, 0, codeBytes), backend_->view(combined, codeBytes, scaleBytes), out, in};
+  }
+
   ops::WideReader reader(const std::string &p, const std::string &norm) const {
     return {tensor(p + "read_logit", {3}), tensor(norm + "weight", {WIDE_WIDTH})};
   }
@@ -226,18 +288,36 @@ private:
 
   Delta delta(const std::string &p) const {
     Delta result;
+    std::array<const SourceTensor *, 6> parts{};
     for (uint32_t j = 0; j < 3; ++j) {
       const auto width = ops::DeltaProduct::widths[j];
       const char key = "qkv"[j];
-      result.qkv[j] = matrix(p + "w" + key, width, WIDE_WIDTH);
+      parts[j] = &require(p + "w" + key + ".weight", {width, WIDE_WIDTH}, "BF16");
       result.weights.convolution[j] = tensor(p + key + "_conv1d.weight", {width, GDP_TAPS});
+    }
+    parts[3] = &require(p + "wo_gate.weight", {GDP_OUTPUT, WIDE_WIDTH}, "BF16");
+    parts[4] = &require(p + "w_beta.weight", {GDP_HEADS * GDP_STEPS, WIDE_WIDTH}, "BF16");
+    parts[5] = &require(p + "w_decay.weight", {GDP_HEADS, WIDE_WIDTH}, "BF16");
+    if (storage_) {
+      const uint64_t packedBytes = uint64_t{GDP_PACKED_WIDTH} * WIDE_WIDTH * 2;
+      result.input = {
+          storage_->loadBuffer(p + "in_proj.weight", packedBytes,
+                               [parts, &source = source_](std::span<uint8_t> data, const MetalBuffer &) {
+                                 uint64_t off = 0;
+                                 for (const auto *part : parts) {
+                                   part->read(0, data.subspan(off, part->bytes));
+                                   off += part->bytes;
+                                 }
+                                 std::memset(data.data() + off, 0, data.size() - off);
+                                 source.checkUnchanged();
+                               }),
+          GDP_PACKED_WIDTH, WIDE_WIDTH};
+    } else {
+      result.input = {{}, GDP_PACKED_WIDTH, WIDE_WIDTH};
     }
     result.weights.logA = tensor(p + "decay.A_log", {GDP_HEADS});
     result.weights.bias = tensor(p + "decay.dt_bias", {GDP_HEADS});
     result.weights.norm = tensor(p + "o_norm.weight", {GDP_OUTPUT});
-    result.beta = matrix(p + "w_beta", GDP_HEADS * GDP_STEPS, WIDE_WIDTH);
-    result.decay = matrix(p + "w_decay", GDP_HEADS, WIDE_WIDTH);
-    result.gate = matrix(p + "wo_gate", GDP_OUTPUT, WIDE_WIDTH);
     result.output = matrix(p + "wo", WIDE_WIDTH, GDP_OUTPUT);
     return result;
   }
@@ -298,7 +378,7 @@ struct NemoChonk::Impl final {
   uint32_t context, capacity, used = 0;
   Weights weights;
   ops::HybridText text;
-  MetalBuffer ids, logits, readout;
+  MetalBuffer ids, greedyIds, logits, draftLogitsBuf, readout;
   struct ImageRow {
     uint32_t offset, count;
     MetalBuffer embeddings;
@@ -321,9 +401,11 @@ struct NemoChonk::Impl final {
       Loader(source, nullptr).vision();
       encoder = std::make_unique<ops::Pixtral>(backend, Loader(source, &storage).vision(), imagePatches);
     }
-    weights = Loader(source, &storage).load();
+    weights = Loader(source, &storage, &backend).load();
     ids = shared(backend, rows * 4, "token IDs");
+    greedyIds = shared(backend, verifyRows * 4, "greedy verify IDs");
     logits = shared(backend, verifyRows * vocabulary * 4, "output logits");
+    draftLogitsBuf = shared(backend, predictionDepth * vocabulary * 4, "draft logits");
     readout = shared(backend, (rows + 1) * rowBytes, "target readouts");
     for (const auto &layer : weights.layers) {
       if (!layer.mixer) continue;
@@ -335,38 +417,44 @@ struct NemoChonk::Impl final {
       }
     }
     const uint64_t positions = uint64_t{pageCount(context)} * kv::kPageTokens;
-    const uint64_t bytes = positions * SPARSE_MQA_WIDTH * 2;
     // Idle release gives the KV back with the weights. Every visible row
     // is overwritten by the next request before it is read.
     auto cache = [&](const char *name, uint64_t size) {
       return storage.loadBuffer(name, size, [](std::span<uint8_t>, const MetalBuffer &) {});
     };
-    for (size_t i = 0; i < static_cast<size_t>(std::ranges::count(kLayers, '*')) + 1; ++i)
-      history.push_back({cache("sparse keys", bytes), cache("sparse values", bytes),
-                         cache("index keys", positions * SPARSE_INDEX_WIDTH * 2)});
+    const size_t targetSparse = static_cast<size_t>(std::ranges::count(kLayers, '*'));
+    for (size_t i = 0; i < targetSparse; ++i)
+      history.push_back({cache("sparse keys", positions * SPARSE_MQA_WIDTH),
+                         cache("sparse key scales", positions * (SPARSE_MQA_WIDTH / 128u)),
+                         cache("sparse values", positions * SPARSE_MQA_WIDTH),
+                         cache("sparse value scales", positions * (SPARSE_MQA_WIDTH / 128u)),
+                         cache("index keys", positions * SPARSE_INDEX_WIDTH),
+                         cache("index scales", positions)});
+    history.push_back({cache("predictor keys", positions * SPARSE_MQA_WIDTH * 2), {},
+                       cache("predictor values", positions * SPARSE_MQA_WIDTH * 2), {},
+                       cache("predictor index", positions * SPARSE_INDEX_WIDTH),
+                       cache("predictor index scales", positions)});
     reset();
   }
 
   void reset() {
-    for (const auto &s : states) {
+    for (auto &s : states) {
       for (const auto &h : s.history) std::memset(h.contents(), 0, h.sizeBytes());
       std::memset(s.memory.contents(), 0, s.memory.sizeBytes());
+      s.slot = 0;
     }
     used = tail = logitRow = pending = 0;
   }
 
-  void recurrent(CommandGraph &graph, const Delta &d, const ops::DeltaProductState &state, uint32_t rows) {
+  void recurrent(CommandGraph &graph, const Delta &d, ops::DeltaProductState &state, uint32_t rows) {
     const auto &b = text.delta;
-    for (uint32_t j = 0; j < 3; ++j) text.project(graph, d.qkv[j], text.input, b.projected[j], rows);
-    text.project(graph, d.beta, text.input, b.strength, rows);
-    text.project(graph, d.decay, text.input, b.decay, rows);
-    text.project(graph, d.gate, text.input, b.gate, rows);
+    text.project(graph, d.input, text.input, b.packed, rows);
     ops::DeltaProduct::add(graph, d.weights, state, b, rows, pending != 0);
     text.project(graph, d.output, b.output, text.update, rows);
   }
 
   metal::CommandTicket forward(std::span<const uint32_t> tokens, bool last, metal::CommandCompletion completion,
-                               uint32_t proposals = 0) {
+                               uint32_t proposals = 0, DraftOptions options = {}) {
     const uint32_t rows = static_cast<uint32_t>(tokens.size()) + proposals;
     pending = proposals;
     std::memcpy(ids.contents(), tokens.data(), tokens.size_bytes());
@@ -374,10 +462,16 @@ struct NemoChonk::Impl final {
     if (predict && used) {
       auto *base = static_cast<uint8_t *>(readout.contents());
       std::memcpy(base, base + tail * rowBytes, rowBytes);
+      const bool sampledDraft = options.invTemperature > 0.0f;
+      const uint32_t draftMask = options.allowMask ? options.allowMask : TEXT_ALLOW_ALL;
       for (uint32_t j = 0; j < proposals; ++j) {
         text.predict(graph, weights.predictor, history.back(), backend.view(ids, j * 4, 4), weights.embedding,
                      j ? text.prediction : readout, used - 1 + j, 1, false);
-        text.propose(graph, weights.output, backend.view(ids, (j + 1) * 4, 4));
+        MetalBuffer dLogits = sampledDraft
+                                  ? backend.view(draftLogitsBuf, uint64_t{j} * vocabulary * 4, uint64_t{vocabulary} * 4)
+                                  : MetalBuffer{};
+        text.propose(graph, weights.draftOutput, backend.view(ids, (j + 1) * 4, 4), draftMask, options.invTemperature,
+                     options.seed + uint64_t{j} * 0x9e3779b97f4a7c15ULL, dLogits);
       }
     }
     text.embed(graph, ids, weights.embedding, rows);
@@ -415,8 +509,12 @@ struct NemoChonk::Impl final {
     auto hidden = backend.view(readout, rowBytes, rows * rowBytes);
     if (last || predict) text.read(graph, weights.readout, hidden, rows);
     if (last) {
-      if (!proposals) hidden = backend.view(readout, rows * rowBytes, rowBytes);
-      text.project(graph, weights.output, hidden, logits, proposals + 1, true);
+      if (proposals && options.allowMask && options.invTemperature == 0.0f) {
+        text.projectArgmax(graph, weights.output, hidden, greedyIds, proposals + 1, options.allowMask);
+      } else {
+        if (!proposals) hidden = backend.view(readout, rows * rowBytes, rowBytes);
+        text.project(graph, weights.output, hidden, logits, proposals + 1, true);
+      }
     }
     // Position t of the predictor consumes target[t] and token[t+1].
     // Rebuild its speculative keys with the actual target readouts.
@@ -494,7 +592,7 @@ std::span<const float> NemoChonk::append(std::span<const uint32_t> tokens) {
 }
 
 metal::CommandTicket NemoChonk::submit(std::span<const uint32_t> tokens, bool last, std::span<const uint32_t> pages,
-                                       metal::CommandCompletion completion, uint32_t proposals) {
+                                       metal::CommandCompletion completion, uint32_t proposals, DraftOptions options) {
   if (impl_->pending || proposals > predictionDepth ||
       (proposals && (!impl_->predict || !length() || !last || tokens.size() != 1)))
     throw std::invalid_argument("invalid prediction command");
@@ -507,7 +605,7 @@ metal::CommandTicket NemoChonk::submit(std::span<const uint32_t> tokens, bool la
   if (std::ranges::any_of(pages, [&](uint32_t p) { return p >= pageCount(impl_->context); }))
     throw std::invalid_argument("invalid Nano cache page");
   std::memcpy(impl_->text.pages.contents(), pages.data(), pages.size_bytes());
-  return impl_->forward(tokens, last, std::move(completion), proposals);
+  return impl_->forward(tokens, last, std::move(completion), proposals, options);
 }
 
 std::span<const float> NemoChonk::logits() const {
@@ -519,15 +617,25 @@ uint32_t NemoChonk::proposal(uint32_t index) const {
   return static_cast<const uint32_t *>(impl_->ids.contents())[index + 1];
 }
 
+uint32_t NemoChonk::verifiedArgmax(uint32_t index) const {
+  if (index > impl_->pending) throw std::out_of_range("verification argmax index");
+  return static_cast<const uint32_t *>(impl_->greedyIds.contents())[index];
+}
+
 std::span<const float> NemoChonk::verifiedLogits(uint32_t index) const {
   if (index >= impl_->pending) throw std::out_of_range("verification index");
   return {static_cast<const float *>(impl_->logits.contents()) + index * vocabulary, vocabulary};
 }
 
+std::span<const float> NemoChonk::draftLogits(uint32_t index) const {
+  if (index >= impl_->pending) throw std::out_of_range("draft logits index");
+  return {static_cast<const float *>(impl_->draftLogitsBuf.contents()) + index * vocabulary, vocabulary};
+}
+
 void NemoChonk::commit(uint32_t acceptedProposals) {
   if (!impl_->pending || acceptedProposals > impl_->pending)
     throw std::invalid_argument("invalid verified prefix");
-  for (const auto &state : impl_->states) ops::DeltaProduct::commit(state, acceptedProposals + 1);
+  for (auto &state : impl_->states) ops::DeltaProduct::commit(state, acceptedProposals + 1);
   impl_->used -= impl_->pending - acceptedProposals;
   impl_->tail = acceptedProposals + 1;
   impl_->logitRow = acceptedProposals;
@@ -535,13 +643,18 @@ void NemoChonk::commit(uint32_t acceptedProposals) {
 }
 
 uint64_t NemoChonk::pageBytes() {
-  return (std::ranges::count(kLayers, '*') + 1) * kv::kPageTokens * (2 * SPARSE_MQA_WIDTH + SPARSE_INDEX_WIDTH) * 2;
+  const uint64_t targetLayers = static_cast<uint64_t>(std::ranges::count(kLayers, '*'));
+  const uint64_t targetPerToken = 2 * (SPARSE_MQA_WIDTH + SPARSE_MQA_WIDTH / 128u) + SPARSE_INDEX_WIDTH + 1u;
+  const uint64_t predictorPerToken = 2 * SPARSE_MQA_WIDTH * 2 + SPARSE_INDEX_WIDTH + 1u;
+  return kv::kPageTokens * (targetLayers * targetPerToken + predictorPerToken);
 }
 
 void NemoChonk::copyPage(uint32_t from, uint32_t to) {
   if (std::max(from, to) >= pageCount(impl_->context)) throw std::out_of_range("Nano cache page");
   for (auto &layer : impl_->history)
-    for (const auto &buffer : {layer.keys, layer.values, layer.index}) {
+    for (const auto &buffer :
+         {layer.keys, layer.keyScales, layer.values, layer.valueScales, layer.index, layer.indexScales}) {
+      if (!buffer) continue;
       auto *base = static_cast<uint8_t *>(buffer.contents());
       const size_t bytes = buffer.sizeBytes() / pageCount(impl_->context);
       std::memmove(base + to * bytes, base + from * bytes, bytes);
@@ -551,7 +664,9 @@ void NemoChonk::copyPage(uint32_t from, uint32_t to) {
 void NemoChonk::clearPage(uint32_t page) {
   if (page >= pageCount(impl_->context)) throw std::out_of_range("Nano cache page");
   for (auto &layer : impl_->history)
-    for (const auto &buffer : {layer.keys, layer.values, layer.index}) {
+    for (const auto &buffer :
+         {layer.keys, layer.keyScales, layer.values, layer.valueScales, layer.index, layer.indexScales}) {
+      if (!buffer) continue;
       const size_t bytes = buffer.sizeBytes() / pageCount(impl_->context);
       std::memset(static_cast<uint8_t *>(buffer.contents()) + page * bytes, 0, bytes);
     }
