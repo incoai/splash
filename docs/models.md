@@ -503,6 +503,70 @@ their plans mark them cache-free (`gguf::Image::cacheFree`) and every list,
 drafter precision and depth shares one persistent cache
 ([Persistent cache](server.md#persistent-cache)).
 
+### Building a keep-list from your own traffic
+
+Splash ships no list: one is only as good as the text it was counted on, so
+build it from what your own deployment generates. Use the replies of your
+requests (reasoning, answer text and tool-call arguments), not the prompts:
+the lists narrow what is drafted or written, and a prompt may hold any token.
+
+1. Collect the generated text of real sessions, at least a few hundred replies
+   that look like your traffic, and set every fifth session aside to score
+   the list with.
+2. Tokenize the rest with the model's own tokenizer (`tokenizer.json` beside
+   the checkpoint, no special tokens added) and count each id.
+3. Drafter list (`--mtp-keep-list`, lossless): every id seen in your replies,
+   plus an always-keep set: the tokenizer's special and added tokens, tokens
+   without letters (digits, punctuation, whitespace, code symbols), and short
+   pieces (up to 3 letters) of the scripts you serve.
+4. Output list (`--output-keep-list`, lossy): keep every token of the scripts
+   you serve plus the special, added and letterless tokens, and drop only
+   scripts you never answer in. Narrowing it to the tokens seen in your replies
+   makes the model unable to write anything new, so it is not counted from
+   traffic.
+5. Score both on the held-out fifth: the share of its generated tokens each
+   list covers. Below about 0.99 for the drafter list, add more text or more
+   always-kept pieces; a drafter list costs speed when it misses, never
+   correctness.
+6. Write each as `# splash-keep-list v1 vocab=N` (`N` = `vocab_size` of the
+   text config, 262,144 on Gemma 4 26B-A4B), then the ids ascending, one a line.
+
+```python
+import json, unicodedata
+from tokenizers import Tokenizer
+
+tok = Tokenizer.from_file("tokenizer.json")
+vocab = 262144
+special = set(tok.get_added_tokens_decoder())  # ids of the special and added tokens
+
+def scripts(piece):
+    return {unicodedata.name(ch, "OTHER").split()[0] for ch in piece if unicodedata.category(ch).startswith("L")}
+
+served = {"LATIN", "CYRILLIC"}  # the scripts you answer in
+kind = {}
+for i in range(vocab):
+    s = scripts((tok.id_to_token(i) or "").replace("▁", ""))
+    kind[i] = "keep" if i in special or not s else "served" if s <= served else "other"
+
+replies = [json.loads(line)["text"] for line in open("replies.jsonl")]  # your generated text
+held = replies[4::5]  # every fifth reply scores the list
+train = [text for k, text in enumerate(replies) if k % 5 != 4]
+seen = {i for text in train for i in tok.encode(text, add_special_tokens=False).ids}
+short = {i for i, k in kind.items() if k == "served" and len((tok.id_to_token(i) or "").replace("▁", "")) <= 3}
+drafter = seen | short | {i for i, k in kind.items() if k == "keep"}
+output = {i for i, k in kind.items() if k != "other"}
+
+held_ids = [i for text in held for i in tok.encode(text, add_special_tokens=False).ids]
+print("drafter list covers", sum(i in drafter for i in held_ids) / len(held_ids), "of held-out tokens")
+for name, ids in (("drafter-keep.txt", drafter), ("output-keep.txt", output)):
+    with open(name, "w") as f:
+        f.write(f"# splash-keep-list v1 vocab={vocab}\n" + "".join(f"{i}\n" for i in sorted(ids)))
+```
+
+Check the output list before serving it: the server refuses one that lacks
+its chat format's reasoning or tool-call tokens, and a stop token must be in
+it. Rebuild both when your traffic changes (a new language, a new tool).
+
 ## GGUF targets
 
 `--model unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M` selects the repository's GGUF
