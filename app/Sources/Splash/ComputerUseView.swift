@@ -131,11 +131,6 @@ struct ComputerUseView: View {
                     .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
                     .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(.separator) }
                     .disabled(store.isRunning)
-                    .onKeyPress(keys: [.return], phases: .down) { press in
-                        guard press.modifiers.contains(.command) else { return .ignored }
-                        runTyped()
-                        return .handled
-                    }
                 if store.command.isEmpty {
                     Text("Speak or type what Splash should do…")
                         .font(.body)
@@ -160,6 +155,14 @@ struct ComputerUseView: View {
                 Text("⌘↩ runs typed text")
                     .font(.caption)
                     .foregroundStyle(.tertiary)
+                // ⌘↩ runs typed text: a shortcut button, which AppKit intercepts before the
+                // text editor sees the key.
+                Button("") { runTyped() }
+                    .keyboardShortcut(.return, modifiers: .command)
+                    .frame(width: 0, height: 0)
+                    .opacity(0)
+                    .disabled(!canRun || store.isRunning || state.dictation.isActive)
+                    .accessibilityHidden(true)
             }
         }
     }
