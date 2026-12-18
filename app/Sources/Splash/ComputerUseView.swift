@@ -376,6 +376,11 @@ final class ComputerUsePanelController {
                 if point.y < 8 { edge.insert(.bottom) }
                 if point.y > height - 8 { edge.insert(.top) }
                 switch event.type {
+                case .leftMouseDown where point.y >= height - 16 && !edge.contains(.left) && !edge.contains(.right):
+                    // The top strip, used to drag the panel.
+                    dragStartMouse = NSEvent.mouseLocation
+                    dragStartOrigin = frame.origin
+                    return
                 case .leftMouseDown where !edge.isEmpty:
                     resizeEdge = edge
                     resizeStartMouse = NSEvent.mouseLocation
@@ -402,13 +407,6 @@ final class ComputerUsePanelController {
                     if dragStartMouse != nil {
                         dragStartMouse = nil
                         dragStartOrigin = nil
-                        return
-                    }
-                case .leftMouseDown:
-                    // The top strip, used to drag the panel.
-                    if point.y >= height - 16 {
-                        dragStartMouse = NSEvent.mouseLocation
-                        dragStartOrigin = frame.origin
                         return
                     }
                 default:
