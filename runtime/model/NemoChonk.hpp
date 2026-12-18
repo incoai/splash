@@ -53,6 +53,7 @@ struct NemoLaneSubmit final {
   std::span<const uint32_t> pages;
   uint32_t proposals = 0;
   NemoDraftOptions options = {};
+  uint32_t externalProposals = 0;
 };
 
 // Resident causal text model supporting up to ExecutionLimits::maximumBatchWidth
@@ -65,6 +66,7 @@ public:
   static constexpr uint32_t predictionDepth = 3;
   static constexpr uint32_t firstTextToken = 1000;
   static constexpr uint32_t compactDraftRows = vocabulary / 2;
+  static constexpr uint32_t maxExternalProposals = 7;
   static constexpr uint32_t imagePatchPixels = 14;
   static constexpr uint32_t expertLayers = 29;
   static bool isResidentRoot(const std::filesystem::path &root);
@@ -90,6 +92,7 @@ public:
   [[nodiscard]] metal::AllocationResult growExpertChunk(const metal::AllocationAdmission &admit);
   uint64_t visionArenaBytes() const noexcept;
   [[nodiscard]] uint32_t lanes() const noexcept;
+  [[nodiscard]] uint32_t context() const noexcept;
   [[nodiscard]] uint32_t poolPages() const noexcept;
   void reset(bool predict = false, uint32_t lane = 0);
   void prepareImages(const ModelRequest &request, uint32_t lane = 0);

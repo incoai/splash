@@ -1,4 +1,5 @@
 #include "model/ResidentDecoder.hpp"
+#include "model/LookupProposals.hpp"
 
 #include "AwakeClock.hpp"
 #include "metal/abi/LatentExperts.h"
@@ -93,6 +94,7 @@ struct ResidentDecoder::Sequence final {
   uint32_t prefill = 0, limit = 0, generated = 0;
   double mtpAcceptEma = 0.70;
   uint32_t fullDraftRemaining = 0;
+  LookupIndex lookup;
   std::vector<uint32_t> mask, scoreTokens;
   std::unordered_map<uint32_t, uint32_t> counts;
   std::optional<uint32_t> pendingToken;
@@ -110,17 +112,26 @@ struct ResidentDecoder::Sequence final {
     return m;
   }
 
-  NemoVerification verification(uint32_t activeLanes, bool predictor) const {
-    const auto proposals = predictor ? targetProposals(activeLanes) : 0u;
-    return planNemoVerification(proposals, sampling.temperature, !constrained && !hasPenalties(), generated,
-                                thinking && budget ? &*budget : nullptr);
+  bool budgetNear(uint32_t lookahead = 0) const {
+    return thinking && budget && generated + lookahead >= budget->tokens;
+  }
+
+  bool stopsThinking(uint32_t token) const {
+    return thinking && (token == kEndThink || (budget && (token == budget->end.back() || token == budget->alsoEnds)));
+  }
+
+  bool predicts() const {
+    if (constrained || images || limit <= 1) return false;
+    if (budgetNear(NemoChonk::predictionDepth + 1)) return false;
+    if (!sampling.temperature) return true;
+    return !hasPenalties();
   }
 
   uint32_t targetProposals(uint32_t activeLanes) const {
-    if (constrained || images || limit <= generated) return 0;
+    if (!predicts() || limit <= generated) return 0;
     const uint32_t remaining = limit - generated;
-    // Keep one proposal on a single lane. With no drafts the acceptance
-    // estimate cannot recover after a streak of rejections.
+    // With no proposals the acceptance estimate cannot recover after a
+    // streak of rejections. Keep one proposal on an eligible single lane.
     uint32_t cap = NemoChonk::predictionDepth;
     if (activeLanes >= 4) {
       // With 512 routed MXFP4 experts (top-10/tok), B >= 4 lanes already
@@ -146,18 +157,22 @@ struct ResidentDecoder::Sequence final {
     mtpAcceptEma = 0.75 * mtpAcceptEma + 0.25 * observed;
   }
 
-  bool endsThinking(uint32_t token) const {
-    return thinking && (token == kEndThink || (budget && (token == budget->end.back() || token == budget->alsoEnds)));
+  bool usesGpuVerifyArgmax() const {
+    return !sampling.temperature && !constrained && !hasPenalties() && !budgetNear(NemoChonk::predictionDepth + 1);
+  }
+
+  bool usesGpuLogitFilter() const {
+    return sampling.temperature > 0.0f && !constrained && !hasPenalties() && !budgetNear(NemoChonk::predictionDepth + 1);
   }
 
   void accept(uint32_t token, ModelStepResult &result) {
-    if (endsThinking(token)) thinking = false;
+    if (token == kEndThink || stopsThinking(token)) thinking = false;
     if (hasPenalties()) ++counts[token];
-    // If the target uses the tail, let the predictor see it for the next
-    // 32 tokens. Frequent tail tokens keep full-vocabulary drafting active.
+    // Frequent upper-range tokens keep full-vocabulary drafting active.
     if (token >= NemoChonk::compactDraftRows) fullDraftRemaining = 32;
     else if (fullDraftRemaining) --fullDraftRemaining;
     result.outputTokens.push_back(token);
+    lookup.append(std::span<const uint32_t>(&token, 1));
     ++generated;
   }
 
@@ -403,6 +418,36 @@ struct ResidentDecoder::Sequence final {
     }
     return {false, drawFrom(pDist)};
   }
+
+  VerifySampledResult verifyLookupSampled(std::span<const float> targetLogits, uint32_t proposal,
+                                   const std::optional<NemoFilteredLogits> &targetFiltered) {
+    const auto pDist = targetFiltered ? targetDistributionFast(targetFiltered, targetLogits)
+                                      : targetDistribution(targetLogits);
+    if (pDist.empty()) return {false, std::nullopt};
+    double pProp = 0.0;
+    for (const auto &e : pDist) {
+      if (e.id == proposal) {
+        pProp = e.prob;
+        break;
+      }
+    }
+    const double u = std::generate_canonical<double, 53>(random);
+    if (u <= pProp) return {true, proposal};
+    std::vector<DistEntry> residual;
+    residual.reserve(pDist.size());
+    double rTotal = 0.0;
+    for (const auto &e : pDist) {
+      if (e.id == proposal) continue;
+      rTotal += e.prob;
+      residual.push_back(e);
+    }
+    if (rTotal > 0.0) {
+      const double inv = 1.0 / rTotal;
+      for (auto &e : residual) e.prob *= inv;
+      return {false, drawFrom(residual)};
+    }
+    return {false, drawFrom(pDist)};
+  }
 };
 
 uint64_t ResidentDecoder::requiredBytes(uint32_t context, uint32_t lanes, bool quantizeTrunk,
@@ -483,6 +528,8 @@ StateAdmission ResidentDecoder::resume(const ModelRequest &request) {
   sequence.prefill = static_cast<uint32_t>(request.prompt.size());
   sequence.limit = request.maxNewTokens;
   sequence.pendingToken.reset();
+  sequence.lookup = LookupIndex();
+  sequence.lookup.append(request.prompt);
   // Always keep predictor KV and prevReadout current when a predictor is
   // loaded so cached prefixes can be restored regardless of decoding mode.
   model_.reset(model_.hasPredictor(), lane);
@@ -675,7 +722,10 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
     uint32_t count;
     bool gpuArgmax;
     bool gpuFilter;
+    bool sampledMtp;
     uint32_t draftMask;
+    bool isLookup;
+    std::array<uint32_t, NemoChonk::maxExternalProposals> lookupTokens;
   };
   std::vector<ContinuingLane> continuing;
   continuing.reserve(items.size());
@@ -710,26 +760,72 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
   const uint32_t activeLanes = static_cast<uint32_t>(continuing.size());
   std::vector<NemoChonk::LaneSubmit> batch;
   std::vector<DecodeEntry> active;
+  std::vector<std::vector<uint32_t>> lookupBuffers;
   batch.reserve(continuing.size());
   active.reserve(continuing.size());
+  lookupBuffers.reserve(continuing.size());
   for (const auto &c : continuing) {
     const auto &item = items[c.itemIndex];
     auto &s = *sequences_.at(c.requestId);
     auto &result = step->results[c.itemIndex];
-    const auto [count, gpuArgmax, gpuFilter] = s.verification(activeLanes, model_.hasPredictor());
+    uint32_t count = model_.hasPredictor() ? s.targetProposals(activeLanes) : 0u;
+    uint32_t extCount = 0;
+    std::array<uint32_t, NemoChonk::maxExternalProposals> lookupToks{};
+    std::span<const uint32_t> submitTokens = result.outputTokens;
+    const bool gpuArgmax = s.usesGpuVerifyArgmax();
+    const bool gpuFilter = s.usesGpuLogitFilter();
+    if (s.predicts() && activeLanes <= 2 && (gpuArgmax || gpuFilter) &&
+        !s.budgetNear(NemoChonk::maxExternalProposals + 1) &&
+        s.lookup.match().length >= 6u) {
+      const uint32_t usedNow = model_.length(c.lane);
+      const uint32_t pageCap = std::min<uint32_t>(
+          static_cast<uint32_t>(item.pageTable.size()) * kv::kPageTokens, model_.context());
+      if (pageCap > usedNow + 1 && s.limit > s.generated) {
+        const uint32_t maxFit = std::min({NemoChonk::maxExternalProposals, s.limit - s.generated, pageCap - usedNow - 1});
+        auto rawProps = s.lookup.proposals(maxFit);
+        std::vector<uint32_t> valid;
+        valid.reserve(rawProps.size());
+        for (uint32_t t : rawProps) {
+          if (t == kEnd || s.stopsThinking(t) || !s.tokenAllowed(t)) break;
+          valid.push_back(t);
+        }
+        if (valid.size() >= 2) {
+          extCount = static_cast<uint32_t>(valid.size());
+          count = 0;
+          lookupBuffers.emplace_back();
+          auto &buf = lookupBuffers.back();
+          buf.reserve(1 + extCount);
+          buf.push_back(result.outputTokens[0]);
+          for (uint32_t i = 0; i < extCount; ++i) {
+            lookupToks[i] = valid[i];
+            buf.push_back(valid[i]);
+          }
+          submitTokens = buf;
+        }
+      }
+    }
+    const uint32_t totalProps = extCount ? extCount : count;
     NemoChonk::DraftOptions draftOptions{};
-    if (gpuArgmax && activeLanes == 1 && !s.fullDraftRemaining)
-      draftOptions.lateDraftRows = NemoChonk::compactDraftRows;
-    if (gpuArgmax || gpuFilter) draftOptions.allowMask = s.allowMask();
-    if (gpuFilter) {
+    const bool sampledMtp = totalProps > 0 && s.sampling.temperature > 0.0;
+    if (gpuArgmax) {
+      if (count > 1 && activeLanes == 1 && !s.fullDraftRemaining)
+        draftOptions.lateDraftRows = NemoChonk::compactDraftRows;
+      draftOptions.allowMask = s.allowMask();
+    } else if (gpuFilter) {
+      draftOptions.allowMask = s.allowMask();
       draftOptions.invTemperature = static_cast<float>(1.0 / s.sampling.temperature);
       draftOptions.filterCutoffOffset =
           static_cast<float>(s.sampling.temperature * std::log(std::max<double>(s.sampling.minP, 1e-8)));
       draftOptions.gpuFilterLogits = true;
-      if (count) draftOptions.seed = s.random();
+      if (sampledMtp && !extCount) draftOptions.seed = s.random();
+    } else if (sampledMtp && !extCount) {
+      draftOptions.allowMask = s.allowMask();
+      draftOptions.invTemperature = static_cast<float>(1.0 / s.sampling.temperature);
+      draftOptions.seed = s.random();
     }
-    batch.push_back({c.lane, result.outputTokens, true, item.pageTable, count, draftOptions});
-    active.push_back({c.itemIndex, c.requestId, c.lane, count, gpuArgmax, gpuFilter, draftOptions.allowMask});
+    batch.push_back({c.lane, submitTokens, true, item.pageTable, count, draftOptions, extCount});
+    active.push_back({c.itemIndex, c.requestId, c.lane, totalProps, gpuArgmax, gpuFilter, sampledMtp,
+                      draftOptions.allowMask, extCount > 0, lookupToks});
   }
   if (!batch.empty()) {
     step->command = model_.submitBatch(batch, std::move(completion), NemoChonk::Phase::Decode);
@@ -770,7 +866,8 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
             }
             // Stop speculation at </think> so the next step runs with the
             // updated non-thinking allowMask (disabling </think>, enabling tools).
-            if (s.endsThinking(next) || next != model_.proposal(j, e.lane)) {
+            const uint32_t propToken = e.isLookup ? e.lookupTokens[j] : model_.proposal(j, e.lane);
+            if (s.stopsThinking(next) || next != propToken) {
               s.pendingToken = next;
               break;
             }
@@ -782,12 +879,15 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
             if (bonus == UINT32_MAX) r.failure = "no finite verification token";
             else s.pendingToken = bonus;
           }
-        } else if (e.gpuFilter) {
+        } else if (e.sampledMtp) {
           uint32_t j = 0;
           for (; j < e.count; ++j) {
-            const auto ver = s.verifySampled(model_.verifiedLogits(j, e.lane), model_.draftLogits(j, e.lane),
-                                             model_.proposal(j, e.lane), e.draftMask,
-                                             model_.verifiedFiltered(j, e.lane), model_.draftFiltered(j, e.lane));
+            const auto ver = e.isLookup
+                                 ? s.verifyLookupSampled(model_.verifiedLogits(j, e.lane), e.lookupTokens[j],
+                                                         model_.verifiedFiltered(j, e.lane))
+                                 : s.verifySampled(model_.verifiedLogits(j, e.lane), model_.draftLogits(j, e.lane),
+                                                   model_.proposal(j, e.lane), e.draftMask,
+                                                   model_.verifiedFiltered(j, e.lane), model_.draftFiltered(j, e.lane));
             if (!ver.token) {
               r.failure = "no finite verification token";
               break;
@@ -802,7 +902,7 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
               copyBonusLogits = false;
               break;
             }
-            if (s.endsThinking(*ver.token)) {
+            if (s.stopsThinking(*ver.token)) {
               s.pendingToken = *ver.token;
               copyBonusLogits = false;
               break;
@@ -810,7 +910,7 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
             s.accept(*ver.token, r);
             ++r.acceptedDraftTokens;
           }
-          if (j == e.count) {
+          if (j == e.count && e.gpuFilter) {
             const auto bonus = s.sampleFast(model_.verifiedFiltered(e.count, e.lane),
                                             model_.verifiedLogits(e.count, e.lane));
             if (!bonus) r.failure = "no finite verification token";
@@ -833,7 +933,7 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
             ++r.acceptedDraftTokens;
           }
         }
-        if (r.failure.empty() && !r.finished) s.noteMtpAcceptance(e.count, r.acceptedDraftTokens);
+        if (!e.isLookup && r.failure.empty() && !r.finished) s.noteMtpAcceptance(e.count, r.acceptedDraftTokens);
         model_.commit(r.acceptedDraftTokens, e.lane, copyBonusLogits);
       }
     };

@@ -511,6 +511,9 @@ struct LatentExpertStore::Impl final {
 
     const bool large = isPrefill && rows >= prefillAheadMinRows;
     if (scanned && !large) finishScanLocked();
+    // A small prompt cannot scan a whole layer. Let repeated routes earn
+    // cache residency without charging this work to decode.
+    const bool scan = isPrefill && rows * LATENT_ROUTES >= LATENT_EXPERTS;
 
     // Collect distinct routed experts for this layer.
     std::array<uint32_t, LATENT_EXPERTS> counts;
@@ -553,7 +556,7 @@ struct LatentExpertStore::Impl final {
         ++distinctCount;
         const uint64_t key = expertKey(layer, e);
         if (const auto slot = recycler.find(key)) {
-          recycler.touch(*slot, thisLoad, isPrefill);
+          recycler.touch(*slot, thisLoad, scan);
           writeSlotTableLocked(layer, e, encodedSlotLocked(*slot));
           if (prefetchedMask[word] & (uint64_t{1} << bit)) ++prefetchedHits;
         } else {
@@ -567,7 +570,7 @@ struct LatentExpertStore::Impl final {
     reads.clear();
     for (uint32_t e : missingExperts) {
       const uint64_t key = expertKey(layer, e);
-      const uint32_t slot = recycler.claim(key, thisLoad, isPrefill);
+      const uint32_t slot = recycler.claim(key, thisLoad, scan);
       clearOwnerLocked(slot);
       setOwnerLocked(slot, layer, e);
       reads.push_back({layer, e, slot});

@@ -149,23 +149,23 @@ its entire causal history. Target KV and index caches store block-scaled
 FP8 E4M3 codes with per-128-channel power-of-two scales, while predictor KV
 stays BF16. The routed experts use the original MXFP4 codes. By default
 (`--weights original`), the linear trunk stays in unquantized BF16; pass
-`--weights auto` to load the dense/GDP/attention/FFN trunk projections as
-symmetric block-32 Q8_0 (~3 GiB lower memory and faster decode) while keeping
-embeddings, the target LM head, expert routers, indexer head weights, norms and
-vision encoder in BF16. `--expert-memory` (`auto`, `off`, or a size such as
+`--weights auto` to load the dense/GDP/attention/FFN trunk projections and
+target LM head as symmetric block-32 Q8_0 (~3.7 GiB lower memory and faster
+decode) while keeping embeddings, expert routers, indexer head weights, norms
+and vision encoder in BF16. `--expert-memory` (`auto`, `off`, or a size such as
 `28G`) streams the 29 layers of routed MXFP4 experts from the consolidated
-safetensors shards through an ARC GPU cache (overlapped with each layer's mixer
-and shared FFN via shortcut routing, with next-layer read-ahead during prefill),
-fitting Nano on 64 GiB Macs (~39 GiB Metal memory at `--expert-memory 28G
---weights auto`). On Macs whose budget holds the full checkpoint, `auto` keeps
-all experts resident. For
-unconstrained text generation (both greedy and sampled) the built-in
-predictor adapts its proposal depth up to three tokens using a draft-only Q4
-shadow copy of the LM head (and switches to direct batched target decode at
-four or more active lanes); target verification runs exact BF16 and retains
-the recurrent state of the accepted prefix (with lossless rejection sampling
-when `temperature > 0`). Grammar constraints, penalties and image prompts use
-target-only decoding.
+safetensors or GGUF shards through an ARC GPU cache (overlapped with each
+layer's mixer and shared FFN via shortcut routing, with next-layer read-ahead
+during prefill), fitting Nano on 64 GiB Macs (~39 GiB Metal memory at
+`--expert-memory 28G --weights auto`). On Macs whose budget holds the full
+checkpoint, `auto` keeps all experts resident. For unconstrained text
+generation (both greedy and sampled) the built-in predictor adapts its proposal
+depth up to three tokens using a draft-only Q4 shadow copy of the LM head (with
+prompt-lookup copy drafting up to seven tokens via `LookupIndex` on strong
+matches, and direct batched target decode at four or more active lanes); target
+verification retains the recurrent state of the accepted prefix (with lossless
+rejection sampling when `temperature > 0`). Grammar constraints, penalties
+and image prompts use target-only decoding.
 
 The server uses Tekken v15 for chat and tool history. Direct answers and
 greedy decoding are the defaults. Set `reasoning_effort` to `low`, `high`
