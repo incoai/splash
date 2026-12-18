@@ -248,6 +248,19 @@ struct LatentExpertStore::Impl final {
   std::vector<uint32_t> scratchMissing;
   std::vector<PendingRead> scratchReads;
 
+  // The previous large chunk predicts the next layer's routes. A cold
+  // layer prefetches all experts. Unpredicted routes still load on demand.
+  using ExpertMask = std::array<uint64_t, LATENT_EXPERTS / 64>;
+  std::vector<ExpertMask> previousRoutes;
+
+  bool scanned = false;
+
+  void resetPredictions() {
+    scanned = false;
+    previousRoutes.resize(numLayers);
+    for (auto &mask : previousRoutes) mask.fill(~uint64_t{0});
+  }
+
   // Prepared by load() and launched on `then` once the next GPU buffer is committed.
   AheadState pendingAhead;
   AheadState activeAhead;
@@ -273,6 +286,7 @@ struct LatentExpertStore::Impl final {
         numLayers(static_cast<uint32_t>(layers.size())), prefillLayers(prefillLayerCount),
         prefillAheadMinRows(aheadMinRows), prefillAheadMinDistinct(aheadMinDistinct), plan(std::move(p)),
         recycler(plan.floorSlots), owners(plan.floorSlots) {
+    resetPredictions();
     scratchMissing.reserve(LATENT_EXPERTS);
     scratchReads.reserve(LATENT_EXPERTS);
     slotTables.reserve(numLayers);
@@ -348,21 +362,49 @@ struct LatentExpertStore::Impl final {
     }
   }
 
+  // A fully prefetched layer may perform zero demand reads. Validate either
+  // source of new slots before publishing any addresses to the GPU.
+  void validateBatchLocked(const std::vector<PendingRead> &items, std::exception_ptr err = {}) {
+    try {
+      if (err) std::rethrow_exception(err);
+      if (checkSources) checkSources();
+    } catch (...) {
+      for (const auto &it : items) {
+        clearOwnerOnlyLocked(it.slot);
+        recycler.free(it.slot);
+      }
+      failed = true;
+      try {
+        throw;
+      } catch (const std::exception &ex) {
+        failure = ex.what();
+      } catch (...) {
+        failure = "unknown SSD expert read failure";
+      }
+      publishStatsLocked();
+      throw;
+    }
+  }
+
   void retireAheadBatchLocked(bool finishAll) {
     if (!activeAhead.batch) return;
     auto batch = std::move(activeAhead.batch);
     const auto items = std::move(activeAhead.items);
     const size_t useIdx = activeAhead.usePrefill ? 0 : 1;
     activeAhead = {};
-    if (finishAll)
+    if (finishAll) {
       readers->finish(*batch);
-    else
+      validateBatchLocked(items);
+    } else {
+      // Cancelled batches have no consumer. Discard even completed slots
+      // so cleanup never publishes unchecked weights or calls user code.
       readers->stop(*batch);
+    }
     const size_t taken = batch->taken();
     uint64_t completed = 0;
     for (size_t i = 0; i < items.size(); ++i) {
       const PendingRead &it = items[i];
-      if (i < taken && batch->ended(i) && !batch->failed(i)) {
+      if (finishAll && i < taken && batch->ended(i) && !batch->failed(i)) {
         writeSlotTableLocked(it.layer, it.expert, encodedSlotLocked(it.slot));
         ++completed;
       } else {
@@ -413,6 +455,38 @@ struct LatentExpertStore::Impl final {
     published = std::move(s);
   }
 
+  // The first layer has no read-ahead. Leave room for it and the two
+  // layers in flight, then spread the other slots across the remaining layers.
+  void retainScanLocked(uint32_t layer, const std::array<uint32_t, LATENT_EXPERTS> &counts) {
+    constexpr uint32_t reserve = 3u * LATENT_EXPERTS;
+    const uint32_t slots = liveSlotsLocked();
+    if (prefillLayers <= 3 || layer >= prefillLayers || slots <= reserve) return;
+    const uint32_t limit = layer == 0 ? LATENT_EXPERTS : (slots - reserve) / (prefillLayers - 3);
+    std::array<uint32_t, LATENT_EXPERTS> ids;
+    uint32_t n = 0;
+    for (uint32_t e = 0; e < LATENT_EXPERTS; ++e)
+      if (counts[e]) ids[n++] = e;
+    if (n > limit)
+      std::nth_element(ids.begin(), ids.begin() + limit, ids.begin() + n,
+                       [&](uint32_t a, uint32_t b) { return counts[a] > counts[b]; });
+    for (uint32_t i = 0; i < std::min(n, limit); ++i)
+      if (const auto slot = recycler.find(expertKey(layer, ids[i]))) recycler.keepScan(*slot);
+    scanned = true;
+  }
+
+  // Decode visits early layers first. Reorder only scan entries so late
+  // layers give up their slots first, without changing decode frequency.
+  void finishScanLocked() {
+    for (uint32_t layer = prefillLayers; layer-- > 0;) {
+      const auto &mask = previousRoutes[layer];
+      for (uint32_t e = 0; e < LATENT_EXPERTS; ++e) {
+        if (!(mask[e >> 6] & (uint64_t{1} << (e & 63u)))) continue;
+        if (const auto slot = recycler.find(expertKey(layer, e))) recycler.keepScan(*slot);
+      }
+    }
+    scanned = false;
+  }
+
   void load(uint32_t layer, uint32_t rows, bool isPrefill, const metal::MetalBuffer &routesBuf,
             const metal::MetalBuffer &tileDescsBuf) {
     const std::lock_guard lock(mutex);
@@ -429,14 +503,19 @@ struct LatentExpertStore::Impl final {
 
     // Finish matching prefill prefetch or cleanly stop mismatched prefetch.
     const bool matchingAhead = activeAhead.batch && activeAhead.layer == layer && isPrefill;
-    std::array<uint64_t, LATENT_EXPERTS / 64> prefetchedMask{};
-    if (activeAhead.batch && activeAhead.layer == layer) {
+    ExpertMask prefetchedMask{};
+    if (matchingAhead) {
       for (const auto &it : activeAhead.items) prefetchedMask[it.expert >> 6] |= (uint64_t{1} << (it.expert & 63u));
     }
     retireAheadBatchLocked(matchingAhead);
 
+    const bool large = isPrefill && rows >= prefillAheadMinRows;
+    if (scanned && !large) finishScanLocked();
+
     // Collect distinct routed experts for this layer.
-    std::array<uint64_t, LATENT_EXPERTS / 64> needed{};
+    std::array<uint32_t, LATENT_EXPERTS> counts;
+    if (large) counts.fill(0);
+    ExpertMask needed{};
     if (rows == 1) {
       const auto *r = static_cast<const uint32_t *>(routesBuf.contents());
       for (uint32_t i = 0; i < LATENT_ROUTES; ++i) {
@@ -449,8 +528,11 @@ struct LatentExpertStore::Impl final {
       const uint32_t maxTiles = static_cast<uint32_t>(tileDescsBuf.sizeBytes() / 16u);
       const uint32_t capped = std::min(totalTiles, maxTiles > 2u ? maxTiles - 2u : 0u);
       for (uint32_t t = 0; t < capped; ++t) {
-        const uint32_t e = descs[(2u + t) * 4u]; // tile_descs[2 + t].x
-        if (e < LATENT_EXPERTS) needed[e >> 6] |= (uint64_t{1} << (e & 63u));
+        const uint32_t *tile = descs + (2u + t) * 4u;
+        const uint32_t e = tile[0];
+        if (e >= LATENT_EXPERTS) continue;
+        needed[e >> 6] |= (uint64_t{1} << (e & 63u));
+        if (large) counts[e] += tile[2];
       }
     }
 
@@ -505,36 +587,7 @@ struct LatentExpertStore::Impl final {
       }
       totalReadBytes.fetch_add(moved, std::memory_order_relaxed);
 
-      std::exception_ptr err = batch->failure();
-      if (!err && checkSources) {
-        try {
-          checkSources();
-        } catch (...) {
-          err = std::current_exception();
-        }
-      }
-      if (err) {
-        for (size_t i = 0; i < reads.size(); ++i) {
-          if (batch->failed(i) || !batch->ended(i)) {
-            const PendingRead &req = reads[i];
-            if (owners[req.slot].layer == req.layer && owners[req.slot].expert == req.expert)
-              clearOwnerOnlyLocked(req.slot);
-            recycler.free(req.slot);
-          } else {
-            writeSlotTableLocked(reads[i].layer, reads[i].expert, encodedSlotLocked(reads[i].slot));
-          }
-        }
-        failed = true;
-        try {
-          std::rethrow_exception(err);
-        } catch (const std::exception &ex) {
-          failure = ex.what();
-        } catch (...) {
-          failure = "unknown SSD expert read failure";
-        }
-        publishStatsLocked();
-        std::rethrow_exception(err);
-      }
+      validateBatchLocked(reads, batch->failure());
       for (const PendingRead &req : reads) {
         writeSlotTableLocked(req.layer, req.expert, encodedSlotLocked(req.slot));
       }
@@ -548,15 +601,21 @@ struct LatentExpertStore::Impl final {
       uses[useIdx].prefetched += prefetchedHits;
     }
 
+    if (large) {
+      previousRoutes[layer] = needed;
+      if (rows > 1) retainScanLocked(layer, counts);
+    }
+
     // Plan next-layer background prefetch during long diverse prefill chunks when enough unpinned slots exist.
     const uint32_t liveSlots = liveSlotsLocked();
-    if (isPrefill && rows >= prefillAheadMinRows && distinctCount >= prefillAheadMinDistinct &&
+    if (large && distinctCount >= prefillAheadMinDistinct &&
         layer + 1u < prefillLayers && liveSlots >= distinctCount + LATENT_EXPERTS) {
       const uint32_t nextLayer = layer + 1u;
       std::vector<uint32_t> nextMissing;
       nextMissing.reserve(LATENT_EXPERTS);
       uint32_t nextResident = 0;
       for (uint32_t e = 0; e < LATENT_EXPERTS; ++e) {
+        if (!(previousRoutes[nextLayer][e >> 6] & (uint64_t{1} << (e & 63u)))) continue;
         if (const auto slot = recycler.find(expertKey(nextLayer, e))) {
           recycler.touch(*slot, thisLoad, true);
           ++nextResident;
@@ -790,6 +849,7 @@ bool LatentExpertStore::restore(const metal::AllocationAdmission &admit) {
   impl_->residentCount = 0;
   for (auto &tbl : impl_->slotTables)
     std::fill_n(static_cast<uint32_t *>(tbl.contents()), LATENT_EXPERTS, kInvalidSlot);
+  impl_->resetPredictions();
   impl_->released = false;
   impl_->rebuildLiveChunksLocked();
   impl_->publishStatsLocked();

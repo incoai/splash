@@ -10,6 +10,10 @@
 #define LATENT_HIDDEN 4096u
 #define LATENT_EXPERTS 512u
 #define LATENT_ROUTES 10u
+
+// Each thread stages one column of a 32-value MXFP4 block.
+#define LATENT_EXPAND_TILE 32u
+#define LATENT_CONTRACT_TILE 64u
 #define WIDE_WIDTH 3072u
 
 // Streamed MXFP4 routed expert slot layout (w1 codes, w1 scales, w2 codes, w2 scales).

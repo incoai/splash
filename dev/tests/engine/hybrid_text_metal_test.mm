@@ -10,11 +10,13 @@
 #include "ops/SparseSelect.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <numeric>
 #include <random>
 #include <unistd.h>
 
@@ -153,7 +155,12 @@ void pagedAttention(MetalBackend &backend) {
 // Compare the batched and one-row projections with different routes per
 // token, partially filled tiles and repeated use of each expert.
 void groupedExperts(MetalBackend &backend) {
-  constexpr uint32_t rows = 131, routes = rows * LATENT_ROUTES, experts = 19;
+  // Cover both sides of each row-tile boundary and scatter back to shuffled routes.
+  constexpr uint32_t counts[] = {1, 8, 9, 16, 17, 32, 33, 48, 49, 63, 64, 65, 128, 127, 129, 130, 131, 130, 130};
+  constexpr uint32_t experts = std::size(counts);
+  constexpr uint32_t routes = std::accumulate(std::begin(counts), std::end(counts), 0u);
+  static_assert(routes % LATENT_ROUTES == 0);
+  constexpr uint32_t rows = routes / LATENT_ROUTES;
   constexpr size_t elements = experts * LATENT_WIDTH * LATENT_HIDDEN;
   std::mt19937 rng(1701);
   const auto codes = sharedBuffer(backend, elements / 2);
@@ -173,11 +180,15 @@ void groupedExperts(MetalBackend &backend) {
   const auto outDedup = sharedBuffer(backend, routes * LATENT_WIDTH * 2);
   for (uint32_t i = 0; i < elements / 2; ++i) static_cast<uint8_t *>(codes.contents())[i] = rng();
   for (uint32_t i = 0; i < elements / 32; ++i) static_cast<uint8_t *>(scales.contents())[i] = 118 + rng() % 3;
-  for (uint32_t i = 0; i < routes; ++i) static_cast<uint32_t *>(ids.contents())[i] = rng() % experts;
+  auto *routeIds = static_cast<uint32_t *>(ids.contents());
+  auto *next = routeIds;
+  for (uint32_t e = 0; e < experts; ++e) next = std::fill_n(next, counts[e], e);
+  std::shuffle(routeIds, next, rng);
   for (uint32_t i = 0; i < rows * LATENT_WIDTH; ++i)
     bits(x)[i] = roundBfloat16(float(int(rng() % 31) - 15) / 16);
   for (uint32_t i = 0; i < routes * LATENT_HIDDEN; ++i)
     bits(contractInRef)[i] = roundBfloat16(float(int(rng() % 31) - 15) / 16);
+  std::fill_n(bits(hiddenBatch) + routes * LATENT_HIDDEN, 64 * LATENT_HIDDEN, uint16_t{0xaaaa});
   std::fill_n(bits(groupedX) + routes * LATENT_WIDTH, 64 * LATENT_WIDTH, uint16_t{});
   std::fill_n(bits(contractInBatch) + routes * LATENT_HIDDEN, 64 * LATENT_HIDDEN, uint16_t{});
   struct GroupParams {
@@ -190,15 +201,20 @@ void groupedExperts(MetalBackend &backend) {
   {
     CommandGraph graph;
     graph.add("latent_group", {ids, grouped, tileDescs},
-              GroupParams{routes, 64u, LATENT_HIDDEN / 64u, LATENT_WIDTH / 64u}, {1, 1, 1}, {LATENT_EXPERTS, 1, 1});
+              GroupParams{routes, 64u, LATENT_HIDDEN / LATENT_EXPAND_TILE, LATENT_WIDTH / LATENT_CONTRACT_TILE},
+              {1, 1, 1}, {LATENT_EXPERTS, 1, 1});
     graph.add("latent_gather_x", {x, grouped, groupedX}, {routes, 1, 1}, {128, 1, 1});
     graph.add("latent_expand", {x, codes, scales, ids, hiddenRef}, {LATENT_HIDDEN / 16, routes, 1});
     graph.add("latent_expand_batch", {groupedX, codes, scales, grouped, tileDescs, hiddenBatch},
-              {LATENT_HIDDEN / 64, tiles, 1}, splash::metal::IndirectGrid{tileDescs, 0}, {128, 1, 1});
+              {LATENT_HIDDEN / LATENT_EXPAND_TILE, tiles, 1}, splash::metal::IndirectGrid{tileDescs, 0},
+              {LATENT_EXPAND_TILE, 1, 1});
     static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
   }
   const auto *gRoutes = static_cast<const uint32_t *>(grouped.contents());
   const auto *hb = bits(hiddenBatch), *hr = bits(hiddenRef);
+  require(std::all_of(hb + routes * LATENT_HIDDEN, hb + (routes + 64) * LATENT_HIDDEN,
+                      [](uint16_t value) { return value == 0xaaaa; }),
+          "grouped expand overwrote its guard rows");
   for (uint32_t pos = 0; pos < routes; ++pos) {
     const uint32_t route = gRoutes[pos];
     for (uint32_t c = 0; c < LATENT_HIDDEN; ++c) {
@@ -211,7 +227,8 @@ void groupedExperts(MetalBackend &backend) {
     CommandGraph graph;
     graph.add("latent_contract", {contractInRef, codes, scales, ids, outRef}, {LATENT_WIDTH / 16, routes, 1});
     graph.add("latent_contract_batch", {contractInBatch, codes, scales, grouped, tileDescs, outBatch},
-              {LATENT_WIDTH / 64, tiles, 1}, splash::metal::IndirectGrid{tileDescs, 16}, {128, 1, 1});
+              {LATENT_WIDTH / LATENT_CONTRACT_TILE, tiles, 1}, splash::metal::IndirectGrid{tileDescs, 16},
+              {LATENT_CONTRACT_TILE, 1, 1});
     static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
   }
   const auto *a = bits(outBatch), *b = bits(outRef);
@@ -295,6 +312,44 @@ void groupedExperts(MetalBackend &backend) {
             "wide_write_read_norm_pair A mismatch");
     require(!std::memcmp(outRefB.contents(), outFusedB.contents(), outRefB.sizeBytes()),
             "wide_write_read_norm_pair B mismatch");
+  }
+}
+
+// A long projection and two shorter ones must round the same non-power-of-two
+// scales identically. The last row tile is partial and delta's output is live.
+void q8Prefill(MetalBackend &backend) {
+  constexpr uint32_t rows = 2079, inputs = GDP_OUTPUT, outputs = 384, split = 1024;
+  const auto padded = splash::ops::DenseLinear::paddedRows(rows);
+  const auto codes = sharedBuffer(backend, outputs * inputs);
+  const auto scales = sharedBuffer(backend, outputs * inputs / 16);
+  const auto expected = sharedBuffer(backend, rows * outputs * 2);
+  const auto actual = sharedBuffer(backend, padded * outputs * 2);
+  const splash::ops::TextMatrix weights{codes, outputs, inputs, scales};
+  std::mt19937 rng(1312);
+  for (uint32_t i = 0; i < outputs * inputs; ++i)
+    static_cast<int8_t *>(codes.contents())[i] = int(rng() % 255) - 127;
+  auto *scale = bits(scales);
+  for (uint32_t i = 0; i < outputs * inputs / 32; ++i)
+    scale[i] = roundBfloat16(float(rng() % 1000) / 65536);
+
+  // A larger context leaves the score tile using the expansion's scratch.
+  for (uint32_t context : {8192u, 458752u}) {
+    splash::ops::HybridText text(backend, rows, context);
+    auto *x = bits(text.delta.output);
+    for (uint32_t i = 0; i < padded * inputs; ++i)
+      x[i] = roundBfloat16(float(int(rng() % 2048) - 1024) / 1024);
+    auto *out = bits(actual);
+    std::fill_n(out, padded * outputs, 0xffff);
+    CommandGraph graph;
+    text.project(graph, weights, text.delta.output, expected, split);
+    text.project(graph, weights,
+                 backend.view(text.delta.output, split * inputs * 2, (padded - split) * inputs * 2),
+                 backend.view(expected, split * outputs * 2, (rows - split) * outputs * 2), rows - split);
+    text.project(graph, weights, text.delta.output, actual, rows);
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    require(std::equal(out, out + rows * outputs, bits(expected)), "Q8 prefill depends on chunk boundaries");
+    require(std::all_of(out + rows * outputs, out + padded * outputs, [](auto v) { return v == 0xffff; }),
+            "Q8 prefill wrote past the final row");
   }
 }
 
@@ -1230,6 +1285,7 @@ void streamedExperts(MetalBackend &backend) {
   opts.prefillLayers = kLayers;
   opts.prefillAheadMinRows = 256u;
   opts.prefillAheadMinDistinct = 1u;
+  opts.checkSources = [owner] { owner->file->checkUnchanged(); };
   opts.readers = std::make_shared<splash::model::SsdReaders>(8);
   splash::model::LatentExpertStore store(backend, std::move(layerSources), owner, std::move(opts));
 
@@ -1268,7 +1324,7 @@ void streamedExperts(MetalBackend &backend) {
     const auto s = store.stats();
     require(s.chunks == 3 && s.slots == 528 && s.regrows == 2, "elastic grow stats mismatch");
   }
-  {
+  auto runPrefetch = [&] {
     splash::ops::LatentWeights w0 = wBase, w1 = wBase;
     w0.stream = &store;
     w0.streamLayer = 0;
@@ -1288,6 +1344,9 @@ void streamedExperts(MetalBackend &backend) {
     static_cast<void>(backend.submitCommandAsync(g.command()).wait());
     require(!std::memcmp(refL1R256.data(), ht.update.contents(), refL1R256.size() * 2u),
             "prefetched layer-1 rows=256 output differs from resident");
+  };
+  runPrefetch();
+  {
     const auto s = store.stats();
     require(s.uses[0].readAhead > 0 && s.uses[0].prefetched > 0 && s.uses[0].prefetched <= s.uses[0].read,
             "prefill next-layer read-ahead did not engage");
@@ -1404,6 +1463,30 @@ void streamedExperts(MetalBackend &backend) {
     runGgufStreamed(0, 131, true, wBase.bias, refL0R131, "GGUF streamed rows=131 differs from resident");
     runGgufStreamed(1, 4, false, wBase.bias, refL1R4, "GGUF streamed layer-1 differs from resident");
   }
+
+  // G. Repeat a restricted layer with its 16 candidates already resident.
+  // Read-ahead must avoid the other 496 even with room for all of them.
+  auto regrow = [&] {
+    require(bool(store.growTowardCap(splash::metal::admittedWithin)) &&
+                bool(store.growTowardCap(splash::metal::admittedWithin)),
+            "regrow after restore failed");
+  };
+  regrow();
+  runStreamed(1, 256, true, wBase.bias, refL1R256, "warm layer-1 reload failed");
+  const auto ahead = store.stats().uses[0].readAhead;
+  runPrefetch();
+  require(store.stats().uses[0].readAhead == ahead, "read-ahead fetched unused experts for a repeated layer");
+
+  // H. Layer 0 is warm. Layer 1 is served entirely by read-ahead, so
+  // there is no demand batch to catch a changed backing file.
+  store.release();
+  require(store.restore(splash::metal::admittedWithin), "second store restore failed");
+  regrow();
+  runStreamed(0, 131, true, wBase.bias, refL0R131, "warm layer-0 reload failed");
+  const auto stamp = std::filesystem::last_write_time(tempPath);
+  std::filesystem::last_write_time(tempPath, stamp - std::chrono::seconds(60));
+  rejects(runPrefetch, "weight source was written", "prefetch accepted a modified source");
+  require(!store.stats().failure.empty(), "source validation failure was not latched");
 }
 
 // A rejected batch must leave the prediction lane available for a retry.
@@ -1411,11 +1494,15 @@ void streamedExperts(MetalBackend &backend) {
 void verifyMixedBatch(MetalBackend &backend, const std::filesystem::path &directory) {
   using splash::model::NemoChonk;
   constexpr uint32_t rows = 16;
-  NemoChonk model(backend, directory, 256, rows, 0, 2, true);
+  const auto floor = NemoChonk::minimumExpertMemoryBytes();
+  NemoChonk model(backend, directory, 256, rows, 0, 2, true, {floor, floor});
   model.reset(true);
   model.reset(false, 1);
   const uint32_t token[] = {1024}, first[] = {0}, second[] = {1};
   static_cast<void>(model.append(token));
+  const auto prefill = model.expertStoreStats();
+  require(prefill && prefill->uses[0].loads > 0 && prefill->uses[1].loads == 0,
+          "one-token prompt was charged to decode");
   std::array<uint32_t, rows> prompt{};
   prompt.fill(2048);
   NemoChonk::LaneSubmit batch[] = {{0, token, true, first, NemoChonk::predictionDepth}, {1, prompt, false, second}};
@@ -1433,6 +1520,36 @@ void verifyMixedBatch(MetalBackend &backend, const std::filesystem::path &direct
   model.commit(0);
   model.finishStep(1);
   require(model.length() == 2 && model.length(1) == 2, "mixed batch advanced the wrong lane");
+
+  // A one-token decode can have exactly the same shape as the prompt.
+  const auto before = model.expertStoreStats().value();
+  const NemoChonk::LaneSubmit decode{1, token, true, second};
+  static_cast<void>(model.submitBatch({&decode, 1}, {}, NemoChonk::Phase::Decode).wait());
+  model.finishStep(1);
+  const auto after = model.expertStoreStats().value();
+  require(after.uses[0].loads == before.uses[0].loads && after.uses[1].loads > before.uses[1].loads,
+          "one-token decode was charged to prefill");
+
+  // The anchor and first proposal have identical inputs with either draft
+  // search. Their target predictions must agree even if later guesses differ.
+  auto checkDraft = [&](bool compact) {
+    model.reset(true);
+    static_cast<void>(model.append(token));
+    NemoChonk::DraftOptions options{};
+    options.allowMask = TEXT_ALLOW_ALL;
+    options.compactGreedyDraft = compact;
+    NemoChonk::LaneSubmit request{0, token, true, first, NemoChonk::predictionDepth, options};
+    static_cast<void>(model.submitBatch({&request, 1}, {}, NemoChonk::Phase::Decode).wait());
+    const std::array<uint32_t, 3> ids{model.proposal(0), model.verifiedArgmax(0), model.verifiedArgmax(1)};
+    if (compact)
+      for (uint32_t j = 1; j < NemoChonk::predictionDepth; ++j)
+        require(model.proposal(j) < NemoChonk::vocabulary / 2, "late proposal outside compact vocabulary");
+    model.commit(0, 0, false);
+    require(model.length() == 2, "draft rejection advanced too many tokens");
+    return ids;
+  };
+  const auto full = checkDraft(false);
+  require(checkDraft(true) == full, "late draft search changed the verified prefix");
 }
 
 } // namespace
@@ -1441,13 +1558,30 @@ int main(int argc, char **argv) {
   try {
     if (argc != 2 && argc != 3) throw std::invalid_argument("usage: hybrid-text METALLIB [NANO_DIRECTORY]");
     MetalBackend backend(argv[1]);
+    // Delta, sparse attention and the two expert projections share
+    // scratch. Even a full-length score tile should fit the same arena.
+    {
+      const auto before = backend.memoryStats().allocatedBytes;
+      splash::ops::HybridText wide(backend, 8192, splash::model::NemoChonk::maximumContext);
+      const auto used = backend.memoryStats().allocatedBytes - before;
+      require(used <= (1536ULL << 20), "wide Nano scratch no longer fits 1.5 GiB");
+      std::cout << "wide workspace " << (used >> 20) << " MiB\n";
+    }
+    {
+      splash::ops::HybridText tiny(backend, 1, splash::model::NemoChonk::maximumContext);
+      require(tiny.delta.output.sizeBytes() >= GDP_OUTPUT * 2, "short Nano workspace lost its padded output");
+    }
     pagedAttention(backend);
     groupedExperts(backend);
     projectionsAndArgmax(backend);
+    q8Prefill(backend);
     multiRequestKernels(backend);
     attentionSplitBoundaryParity(backend);
-    streamedExperts(backend);
     if (argc == 3) verifyMixedBatch(backend, argv[2]);
+    // The final source-change test intentionally fails a host step, which
+    // marks that backend unhealthy. Keep it separate from other commands.
+    MetalBackend streamedBackend(argv[1]);
+    streamedExperts(streamedBackend);
     std::cout << "paged attention, grouped experts, projections, multi-request, and streamed experts passed\n";
     return 0;
   } catch (const std::exception &error) {

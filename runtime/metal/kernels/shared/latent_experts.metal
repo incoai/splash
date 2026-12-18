@@ -442,6 +442,13 @@ TEXT_PROJECT_Q8_SPLIT3(text_project_q8_split3_r6, 6)
 TEXT_PROJECT_Q8_SPLIT3(text_project_q8_split3_r7, 7)
 TEXT_PROJECT_Q8_SPLIT3(text_project_q8_split3_r8, 8)
 
+// Long prefills share one expansion across all row tiles. Match the tiled
+// path's rounding to BF16 after multiplying by the block's scale.
+kernel void text_unpack_q8(device const char4 *codes [[buffer(0)]], device const bfloat *scales [[buffer(1)]],
+                           device bfloat4 *weights [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+  weights[i] = bfloat4(float4(codes[i]) * float(scales[i / 8]));
+}
+
 // Q8_0 decode/prefill MPP tile (M in {8, 16, 64}, N in {32, 64}, K=64):
 // 4 KiB (N=32, 2 SGs) or 8 KiB (N=64, 4 SGs) single-buffered BF16 weight stage + software-pipelined prefetch.
 template<ushort M, ushort N, ushort SGs, uint Ep = 0u>
@@ -1832,10 +1839,6 @@ kernel void latent_combine(device const bfloat *values [[buffer(0)]], device con
 // Group routes contiguously by expert with tile descriptors (expert, start, count)
 // and indirect dispatch arguments at tile_descs[0] (expand) and tile_descs[1] (contract).
 // params = {route_count, max_rows_per_tile, expand_grid_x, contract_grid_x}.
-constant uint kExpertColumns = 64;
-constant uint kExpertK = 64;
-constant uint kExpertThreads = 128;
-
 kernel void latent_group(device const uint *routes [[buffer(0)]], device uint *grouped_routes [[buffer(1)]],
                          device uint4 *tile_descs [[buffer(2)]], constant uint4 &params [[buffer(3)]],
                          uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
@@ -1897,41 +1900,38 @@ kernel void latent_gather_x(device const bfloat *x [[buffer(0)]], device const u
   }
 }
 
+// Stage one MXFP4 block per column. Contraction shares the longer
+// reduction across two simdgroups and reuses the stage for the scatter.
+template<bool Up>
 union LatentBatchStage {
-  alignas(16) bfloat w[kExpertColumns * kExpertK]; // 8 KiB (3-4 TGs/core)
+  static constexpr ushort columns() { return Up ? LATENT_EXPAND_TILE : LATENT_CONTRACT_TILE; }
+  alignas(16) bfloat w[columns() * 32];
   uint tile_routes[64];
 };
 
-// Adaptive M in {8, 16, 32, 48, 64} x N=64 x K=64 MXFP4 prefill tile:
-// 8 KiB single-buffered BF16 weight stage (3 TGs/core), direct device A tensor,
-// software-pipelined DRAM prefetch, noinline per M.
 template<bool Up, ushort M>
 __attribute__((noinline)) void latent_batch_m(device bfloat *rows_x, device const uchar *expert_packed,
                                               device const uchar *expert_scales, device const uint *grouped_routes,
                                               uint col0, uint start, uint row_count,
-                                              threadgroup LatentBatchStage &stage,
+                                              threadgroup LatentBatchStage<Up> &stage,
                                               uint tid, device bfloat *out) {
   constexpr uint inputs = Up ? LATENT_WIDTH : LATENT_HIDDEN;
   constexpr uint outputs = Up ? LATENT_HIDDEN : LATENT_WIDTH;
-  constexpr ushort N = kExpertColumns, K = kExpertK;
+  constexpr ushort N = LatentBatchStage<Up>::columns(), K = 32;
   auto a = tensor(rows_x, dextents<int, 2>{int(inputs), int(M)}, array<int, 2>{1, int(inputs)});
   tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> bt(
       stage.w, dextents<int, 2>{int(K), int(N)}, array<int, 2>{1, int(K)});
   auto b = bt.template slice<K, N>(0, 0);
   constexpr auto descriptor = matmul2d_descriptor(M, N, K, false, true, false,
                                                    matmul2d_descriptor::mode::multiply_accumulate);
-  matmul2d<descriptor, execution_simdgroups<kExpertThreads / 32>> operation;
+  matmul2d<descriptor, execution_simdgroups<N / 32>> operation;
   auto accum = operation.template get_destination_cooperative_tensor<decltype(a.template slice<K, M>(0, 0)), decltype(b), float>();
 #pragma unroll
   for (ushort i = 0; i < accum.get_capacity(); ++i) accum[i] = 0.0f;
 
-  const uint col_local = tid >> 1;
-  const uint half_k = tid & 1u;
-  const ulong row_base = ulong(col0 + col_local) * inputs;
-  threadgroup bfloat4 *dst = reinterpret_cast<threadgroup bfloat4 *>(stage.w + col_local * K + half_k * 32u);
+  const ulong base = ulong(col0 + tid) * inputs;
+  threadgroup bfloat4 *dst = reinterpret_cast<threadgroup bfloat4 *>(stage.w + tid * K);
   constexpr uint steps = inputs / K;
-
-  ulong base = row_base + half_k * 32u;
   uint4 words = *reinterpret_cast<device const uint4 *>(expert_packed + base / 2);
   uchar sc_byte = expert_scales[base / 32];
 
@@ -1944,7 +1944,7 @@ __attribute__((noinline)) void latent_batch_m(device bfloat *rows_x, device cons
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (s + 1u < steps) {
-      const ulong nbase = row_base + (s + 1u) * K + half_k * 32u;
+      const ulong nbase = base + (s + 1u) * K;
       words = *reinterpret_cast<device const uint4 *>(expert_packed + nbase / 2);
       sc_byte = expert_scales[nbase / 32];
     }
@@ -1977,7 +1977,7 @@ kernel void name(device bfloat *x [[buffer(0)]], device const uchar *weight [[bu
                  device const uchar *scale [[buffer(2)]], device const uint *grouped_routes [[buffer(3)]], \
                  device const uint4 *tile_descs [[buffer(4)]], device bfloat *y [[buffer(5)]], \
                  uint2 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) { \
-  threadgroup LatentBatchStage stage; \
+  threadgroup LatentBatchStage<up> stage; \
   if (g.y >= tile_descs[0].y) return; \
   const uint4 desc = tile_descs[2 + g.y]; \
   constexpr uint inputs = up ? LATENT_WIDTH : LATENT_HIDDEN; \
@@ -1986,7 +1986,7 @@ kernel void name(device bfloat *x [[buffer(0)]], device const uchar *weight [[bu
   device const uchar *ep = weight + ulong(desc.x) * kCodes; \
   device const uchar *es = scale + ulong(desc.x) * kScales; \
   device bfloat *rx = x + ulong(desc.y) * inputs; \
-  const uint col0 = g.x * kExpertColumns; \
+  const uint col0 = g.x * LatentBatchStage<up>::columns(); \
   if (desc.z <= 8u)       latent_batch_m<up, 8>(rx, ep, es, grouped_routes, col0, desc.y, desc.z, stage, tid, y); \
   else if (desc.z <= 16u) latent_batch_m<up, 16>(rx, ep, es, grouped_routes, col0, desc.y, desc.z, stage, tid, y); \
   else if (desc.z <= 32u) latent_batch_m<up, 32>(rx, ep, es, grouped_routes, col0, desc.y, desc.z, stage, tid, y); \
@@ -2001,14 +2001,14 @@ kernel void name(device bfloat *x [[buffer(0)]], device const uint *slot_table [
                  device const uint *grouped_routes [[buffer(2)]], device const uint4 *tile_descs [[buffer(3)]], \
                  device bfloat *y [[buffer(4)]], constant ulong *chunk_addrs [[buffer(5)]], \
                  uint2 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) { \
-  threadgroup LatentBatchStage stage; \
+  threadgroup LatentBatchStage<up> stage; \
   if (g.y >= tile_descs[0].y) return; \
   const uint4 desc = tile_descs[2 + g.y]; \
   constexpr uint inputs = up ? LATENT_WIDTH : LATENT_HIDDEN; \
   device const uchar *ep, *es; \
   latent_streamed_ptrs<up>(slot_table, chunk_addrs, desc.x, ep, es); \
   device bfloat *rx = x + ulong(desc.y) * inputs; \
-  const uint col0 = g.x * kExpertColumns; \
+  const uint col0 = g.x * LatentBatchStage<up>::columns(); \
   if (desc.z <= 8u)       latent_batch_m<up, 8>(rx, ep, es, grouped_routes, col0, desc.y, desc.z, stage, tid, y); \
   else if (desc.z <= 16u) latent_batch_m<up, 16>(rx, ep, es, grouped_routes, col0, desc.y, desc.z, stage, tid, y); \
   else if (desc.z <= 32u) latent_batch_m<up, 32>(rx, ep, es, grouped_routes, col0, desc.y, desc.z, stage, tid, y); \

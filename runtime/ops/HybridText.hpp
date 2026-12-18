@@ -171,7 +171,7 @@ private:
   DenseLinear linear_;
   uint32_t capacity_, context_;
   metal::MetalBuffer zeros_, expanded_, latent_, logits_, routes_, grouped_, tileDescs_, groupedLatent_, scales_,
-      expertHidden_, expertOut_, routedOut_;
+      expertHidden_, expertOut_, routedOut_, unpacked_;
   metal::MetalBuffer queries_, keys_, values_, indexQ_, indexK_, indexHeads_, scores_, positions_;
   metal::MetalBuffer selectScratch_, mqaPartials_, mqaMeta_;
 };

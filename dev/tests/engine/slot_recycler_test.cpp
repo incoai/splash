@@ -85,6 +85,26 @@ struct Arena final {
   }
 };
 
+void scanPreference() {
+  SlotRecycler slots(3);
+  const auto a = slots.claim(1, 1, true);
+  const auto b = slots.claim(2, 1, true);
+  const auto c = slots.claim(3, 1, true);
+  slots.keepScan(c);
+  require(slots.pinned(c, 1), "reordering a scan lost its load pin");
+  slots.touch(b, 2, true);
+  require(slots.claim(4, 2, true) == a, "scan ignored the preferred key or recycled a pinned key");
+  require(slots.claim(5, 3, true) == a, "new scans no longer leave first");
+  slots.keepScan(b);
+  slots.keepScan(a);
+  require(slots.claim(6, 4, false) == c, "scan preference promoted a key into the frequent set");
+  slots.keepScan(a);
+  slots.keepScan(b);
+  static_cast<void>(slots.claim(7, 5, true));
+  require(slots.find(6) == c, "scan preference displaced an ordinary decode miss");
+  require(slots.ghostHits() == 0, "preferring a scan entry changed ghost history");
+}
+
 void neverTakesTheLoadsOwn() {
   SlotRecycler slots(8);
   std::set<uint32_t> taken;
@@ -389,6 +409,7 @@ void claimsAllocateNothing() {
 
 int main() {
   try {
+    scanPreference();
     neverTakesTheLoadsOwn();
     freeSlotsFirst();
     findsWhatItHolds();
