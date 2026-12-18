@@ -34,6 +34,7 @@ struct SparseSelectParams {
 #define SPARSE_QUERY_HEADS 16u
 #define SPARSE_MQA_WIDTH 256u
 #define SPARSE_KEYS 2048u
+#define SPARSE_MQA_SPLIT_KEYS 128u
 #define SPARSE_MQA_MAX_SPLITS 16u
 
 struct SparseRows {

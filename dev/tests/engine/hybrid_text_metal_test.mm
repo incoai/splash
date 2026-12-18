@@ -890,6 +890,166 @@ void multiRequestKernels(MetalBackend &backend) {
   }
 }
 
+// Verify HybridText::attention produces identical row-0 output across split
+// boundaries whether run as 1-row decode, 4-row speculative verification, or
+// ragged multi-lane batches (both FP8 Target and BF16 Prediction caches).
+void attentionSplitBoundaryParity(MetalBackend &backend) {
+  constexpr uint32_t kLaneCtx = 2176u;
+  constexpr uint32_t kTotalCtx = kLaneCtx * 2u;
+  constexpr uint32_t kPage = SPLASH_TARGET_KV_BLOCK_TOKENS;
+  constexpr uint32_t kLanePages = (kLaneCtx + kPage - 1u) / kPage;
+  constexpr uint32_t kQuery = SPARSE_QUERY_HEADS * SPARSE_MQA_WIDTH;
+  constexpr uint32_t kIndex = SPARSE_INDEX_HEADS * SPARSE_INDEX_WIDTH;
+  std::mt19937 rng(777);
+  auto fillBf = [&](const MetalBuffer &b, float scale) {
+    auto *p = bits(b);
+    for (size_t i = 0; i < b.sizeBytes() / 2; ++i)
+      p[i] = roundBfloat16(scale * float(int(rng() % 33u) - 16) / 16.0F);
+  };
+  auto mkMat = [&](uint32_t out, uint32_t in, float sc) -> splash::ops::TextMatrix {
+    auto b = sharedBuffer(backend, uint64_t{out} * in * 2);
+    fillBf(b, sc);
+    return {b, out, in};
+  };
+  splash::ops::SparseWeights w{
+      mkMat(kQuery, WIDE_WIDTH, 0.08F),
+      mkMat(SPARSE_MQA_WIDTH, WIDE_WIDTH, 0.08F),
+      mkMat(SPARSE_MQA_WIDTH, WIDE_WIDTH, 0.08F),
+      mkMat(WIDE_WIDTH, kQuery, 0.08F),
+      mkMat(kIndex, WIDE_WIDTH, 0.08F),
+      mkMat(SPARSE_INDEX_WIDTH, WIDE_WIDTH, 0.08F),
+      mkMat(SPARSE_INDEX_HEADS, WIDE_WIDTH, 0.08F),
+      sharedBuffer(backend, WIDE_WIDTH * 2),
+      sharedBuffer(backend, WIDE_WIDTH * 2),
+      sharedBuffer(backend, SPARSE_INDEX_WIDTH * 2),
+      sharedBuffer(backend, SPARSE_INDEX_WIDTH * 2),
+  };
+  fillBf(w.normQ, 1.0F);
+  fillBf(w.biasQ, 0.1F);
+  fillBf(w.normK, 1.0F);
+  fillBf(w.biasK, 0.1F);
+  {
+    constexpr uint32_t kvikOut = SPARSE_MQA_WIDTH * 2u + SPARSE_INDEX_WIDTH;
+    auto kvik = sharedBuffer(backend, uint64_t{kvikOut} * WIDE_WIDTH * 2);
+    auto *dst = static_cast<uint8_t *>(kvik.contents());
+    const size_t kB = uint64_t{SPARSE_MQA_WIDTH} * WIDE_WIDTH * 2;
+    const size_t vB = uint64_t{SPARSE_MQA_WIDTH} * WIDE_WIDTH * 2;
+    const size_t iB = uint64_t{SPARSE_INDEX_WIDTH} * WIDE_WIDTH * 2;
+    std::memcpy(dst, w.k.values.contents(), kB);
+    std::memcpy(dst + kB, w.v.values.contents(), vB);
+    std::memcpy(dst + kB + vB, w.indexK.values.contents(), iB);
+    w.kvIndexK = {kvik, kvikOut, WIDE_WIDTH};
+
+    constexpr uint32_t qhOut = kQuery + SPARSE_INDEX_HEADS;
+    auto qh = sharedBuffer(backend, uint64_t{qhOut} * WIDE_WIDTH * 2);
+    auto *qdst = static_cast<uint8_t *>(qh.contents());
+    const size_t qB = uint64_t{kQuery} * WIDE_WIDTH * 2;
+    const size_t hB = uint64_t{SPARSE_INDEX_HEADS} * WIDE_WIDTH * 2;
+    std::memcpy(qdst, w.q.values.contents(), qB);
+    std::memcpy(qdst + qB, w.heads.values.contents(), hB);
+    w.qHeads = {qh, qhOut, WIDE_WIDTH};
+  }
+
+  splash::ops::HybridText ht(backend, 16, kTotalCtx);
+  const auto pages0 = sharedBuffer(backend, kLanePages * 4);
+  const auto pages1 = sharedBuffer(backend, kLanePages * 4);
+  for (uint32_t i = 0; i < kLanePages; ++i) {
+    static_cast<uint32_t *>(pages0.contents())[i] = i;
+    static_cast<uint32_t *>(pages1.contents())[i] = kLanePages + i;
+  }
+
+  splash::ops::SparseHistory targetCache{
+      sharedBuffer(backend, kTotalCtx * SPARSE_MQA_WIDTH),
+      sharedBuffer(backend, kTotalCtx * 2u),
+      sharedBuffer(backend, kTotalCtx * SPARSE_MQA_WIDTH),
+      sharedBuffer(backend, kTotalCtx * 2u),
+      sharedBuffer(backend, kTotalCtx * SPARSE_INDEX_WIDTH),
+      sharedBuffer(backend, kTotalCtx),
+  };
+  splash::ops::SparseHistory predCache{
+      sharedBuffer(backend, kTotalCtx * SPARSE_MQA_WIDTH * 2u),
+      {},
+      sharedBuffer(backend, kTotalCtx * SPARSE_MQA_WIDTH * 2u),
+      {},
+      sharedBuffer(backend, kTotalCtx * SPARSE_INDEX_WIDTH),
+      sharedBuffer(backend, kTotalCtx),
+  };
+  {
+    auto rawK = sharedBuffer(backend, kTotalCtx * SPARSE_MQA_WIDTH * 2u);
+    auto rawV = sharedBuffer(backend, kTotalCtx * SPARSE_MQA_WIDTH * 2u);
+    auto rawIK = sharedBuffer(backend, kTotalCtx * SPARSE_INDEX_WIDTH * 2u);
+    fillBf(rawK, 1.5F);
+    fillBf(rawV, 1.5F);
+    fillBf(rawIK, 1.5F);
+    std::memcpy(predCache.keys.contents(), rawK.contents(), rawK.sizeBytes());
+    std::memcpy(predCache.values.contents(), rawV.contents(), rawV.sizeBytes());
+    CommandGraph g;
+    g.add("sparse_quantize_fp8", {rawK, targetCache.keys, targetCache.keyScales, ht.pages},
+          SparseRows{0, kTotalCtx, SPARSE_MQA_WIDTH, 1, 0}, {kTotalCtx * SPARSE_MQA_WIDTH / 128u, 1, 1}, {128, 1, 1});
+    g.add("sparse_quantize_fp8", {rawV, targetCache.values, targetCache.valueScales, ht.pages},
+          SparseRows{0, kTotalCtx, SPARSE_MQA_WIDTH, 1, 0}, {kTotalCtx * SPARSE_MQA_WIDTH / 128u, 1, 1}, {128, 1, 1});
+    g.add("sparse_quantize_fp8", {rawIK, targetCache.index, targetCache.indexScales, ht.pages},
+          SparseRows{0, kTotalCtx, SPARSE_INDEX_WIDTH, 1, 0}, {kTotalCtx * SPARSE_INDEX_WIDTH / 128u, 1, 1}, {128, 1, 1});
+    g.add("sparse_quantize_fp8", {rawIK, predCache.index, predCache.indexScales, ht.pages},
+          SparseRows{0, kTotalCtx, SPARSE_INDEX_WIDTH, 1, 0}, {kTotalCtx * SPARSE_INDEX_WIDTH / 128u, 1, 1}, {128, 1, 1});
+    static_cast<void>(backend.submitCommandAsync(g.dispatches()).wait());
+  }
+
+  auto inRows = sharedBuffer(backend, 8u * WIDE_WIDTH * 2u);
+  fillBf(inRows, 1.0F);
+  std::vector<uint16_t> refRow(WIDE_WIDTH);
+
+  // 1. Single-lane 1-row decode vs 4-row speculative verify across split boundaries.
+  for (const auto pass : {splash::ops::SparsePass::Target, splash::ops::SparsePass::Prediction}) {
+    const auto &cache = pass == splash::ops::SparsePass::Target ? targetCache : predCache;
+    for (uint32_t pos : {63u, 124u, 125u, 126u, 127u, 128u, 188u, 190u, 252u, 254u, 255u, 510u, 1022u, 2046u, 2047u}) {
+      std::memcpy(ht.input.contents(), inRows.contents(), WIDE_WIDTH * 2u);
+      const splash::ops::AttentionLane single{0u, 1u, pos, pages0};
+      {
+        CommandGraph g1;
+        ht.attention(g1, w, cache, {&single, 1}, pass);
+        static_cast<void>(backend.submitCommandAsync(g1.dispatches()).wait());
+      }
+      std::memcpy(refRow.data(), ht.update.contents(), WIDE_WIDTH * 2u);
+
+      std::memcpy(ht.input.contents(), inRows.contents(), 4u * WIDE_WIDTH * 2u);
+      const splash::ops::AttentionLane verify{0u, 4u, pos, pages0};
+      {
+        CommandGraph g4;
+        ht.attention(g4, w, cache, {&verify, 1}, pass);
+        static_cast<void>(backend.submitCommandAsync(g4.dispatches()).wait());
+      }
+      require(!std::memcmp(refRow.data(), ht.update.contents(), WIDE_WIDTH * 2u),
+              "speculative verification changed row-0 attention output across a split boundary");
+    }
+  }
+
+  // 2. Multi-lane batched attention with ragged lengths and totalRows = 8 (previously halved mqaSplits).
+  for (uint32_t pos0 : {126u, 255u, 2047u}) {
+    std::memcpy(ht.input.contents(), inRows.contents(), WIDE_WIDTH * 2u);
+    const splash::ops::AttentionLane solo{0u, 1u, pos0, pages0};
+    {
+      CommandGraph gSolo;
+      ht.attention(gSolo, w, targetCache, {&solo, 1}, splash::ops::SparsePass::Target);
+      static_cast<void>(backend.submitCommandAsync(gSolo.dispatches()).wait());
+    }
+    std::memcpy(refRow.data(), ht.update.contents(), WIDE_WIDTH * 2u);
+
+    std::memcpy(ht.input.contents(), inRows.contents(), 8u * WIDE_WIDTH * 2u);
+    const std::array<splash::ops::AttentionLane, 2> batch = {{
+        {0u, 4u, pos0, pages0},
+        {4u, 4u, 2047u, pages1},
+    }};
+    {
+      CommandGraph gBatch;
+      ht.attention(gBatch, w, targetCache, batch, splash::ops::SparsePass::Target);
+      static_cast<void>(backend.submitCommandAsync(gBatch.dispatches()).wait());
+    }
+    require(!std::memcmp(refRow.data(), ht.update.contents(), WIDE_WIDTH * 2u),
+            "batched multi-lane attention changed row-0 output across a split boundary");
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -900,6 +1060,7 @@ int main(int argc, char **argv) {
     groupedExperts(backend);
     projectionsAndArgmax(backend);
     multiRequestKernels(backend);
+    attentionSplitBoundaryParity(backend);
     std::cout << "paged attention, grouped experts, projections, and multi-request kernels passed\n";
     return 0;
   } catch (const std::exception &error) {

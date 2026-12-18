@@ -17,6 +17,11 @@ namespace {
 constexpr uint32_t kQuery = SPARSE_QUERY_HEADS * SPARSE_MQA_WIDTH;
 constexpr uint32_t kIndex = SPARSE_INDEX_HEADS * SPARSE_INDEX_WIDTH;
 constexpr uint32_t kScoreRows = 64;
+
+uint32_t mqaSplitCount(uint32_t maxKeys, uint32_t rows) noexcept {
+  if (rows > 16u || maxKeys <= SPARSE_MQA_SPLIT_KEYS) return 1u;
+  return std::min<uint32_t>((maxKeys + SPARSE_MQA_SPLIT_KEYS - 1u) / SPARSE_MQA_SPLIT_KEYS, SPARSE_MQA_MAX_SPLITS);
+}
 }
 
 HybridText::HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t context)
@@ -67,8 +72,9 @@ HybridText::HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t con
   scores_ = bytes(uint64_t{std::min(rows, kScoreRows)} * context * 4);
   positions_ = bytes(uint64_t{rows} * SPARSE_KEYS * 4);
   selectScratch_ = bytes(SparseSelect::scratchBytes(std::min(rows, kScoreRows), SPARSE_KEYS));
-  mqaPartials_ = bytes(uint64_t{64} * SPARSE_QUERY_HEADS * SPARSE_MQA_WIDTH * 4);
-  mqaMeta_ = bytes(uint64_t{64} * SPARSE_QUERY_HEADS * 8);
+  const uint64_t mqaSlots = uint64_t{std::min<uint32_t>(rows, 16u)} * SPARSE_MQA_MAX_SPLITS;
+  mqaPartials_ = bytes(mqaSlots * SPARSE_QUERY_HEADS * SPARSE_MQA_WIDTH * 4);
+  mqaMeta_ = bytes(mqaSlots * SPARSE_QUERY_HEADS * 8);
 }
 
 void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBuffer &x, const MetalBuffer &out,
@@ -565,9 +571,7 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
     }
   }
   if (batchedLanes) {
-    uint32_t mqaSplits = 1;
-    if (totalRows <= 16 && batchMaxKeys >= 128)
-      mqaSplits = std::clamp<uint32_t>(std::min<uint32_t>(batchMaxKeys / 64, 64u / totalRows), 1u, SPARSE_MQA_MAX_SPLITS);
+    const uint32_t mqaSplits = mqaSplitCount(batchMaxKeys, totalRows);
     batchMeta.splits = mqaSplits;
     if (mqaSplits > 1) {
       if (fp8Kv) {
@@ -598,9 +602,7 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
     for (const auto &lane : lanes) {
       const uint32_t end = lane.position + lane.rows;
       const uint32_t maxKeys = std::min(end, SPARSE_KEYS);
-      uint32_t mqaSplits = 1;
-      if (lane.rows <= 16 && maxKeys >= 128)
-        mqaSplits = std::clamp<uint32_t>(std::min<uint32_t>(maxKeys / 64, 64u / lane.rows), 1u, SPARSE_MQA_MAX_SPLITS);
+      const uint32_t mqaSplits = mqaSplitCount(maxKeys, lane.rows);
       const SparseRows mqaParams{lane.position, lane.rows, end, mqaSplits, slotBias};
       auto laneQ = rowView(queries_, lane.rowOffset, lane.rows, kQuery * 2);
       auto lanePos = rowView(positions_, lane.rowOffset, lane.rows, SPARSE_KEYS * 4);

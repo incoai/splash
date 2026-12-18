@@ -1097,7 +1097,7 @@ inline void sparse_mqa_core(device bfloat *query, device const uchar *keys, devi
   const uint splits = Split ? splits_arg : 1u;
   const uint row = group.y;
   const uint total_keys = min(end, SPARSE_KEYS);
-  const uint per_split = ((total_keys + splits - 1) / splits + 31u) & ~31u;
+  const uint per_split = max(SPARSE_MQA_SPLIT_KEYS, ((total_keys + splits - 1) / splits + 31u) & ~31u);
   const uint j_start = min(split * per_split, total_keys);
   const uint j_end = min(j_start + per_split, total_keys);
 
@@ -1410,7 +1410,7 @@ kernel void sparse_mqa_reduce(device const float *partials [[buffer(0)]], device
       acc += partials[(base * SPARSE_QUERY_HEADS + head) * SPARSE_MQA_WIDTH + tid] * scale;
     }
   }
-  output[(ulong(row) * SPARSE_QUERY_HEADS + head) * SPARSE_MQA_WIDTH + tid] = bfloat(acc / sum);
+  output[(ulong(row) * SPARSE_QUERY_HEADS + head) * SPARSE_MQA_WIDTH + tid] = bfloat(acc * (1.0f / sum));
 }
 
 // The predictor keeps unquantized keys and values. Its index is still FP8.
