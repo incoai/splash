@@ -1811,7 +1811,7 @@ def publish(
         if replaced and assembly.is_held(link.resolve()):
             for snapshot, repo_id in replaced:
                 hub.pin(snapshot, repo_id, link.resolve())
-        published = assembly.build(models_root, record, files)
+        published = assembly.build(models_root, record, files, current=link)
         if base is None and previous and link.resolve() != published:
             # An update must not leave a component selection pinning the old
             # weights forever. Running servers retain their own assemblies.

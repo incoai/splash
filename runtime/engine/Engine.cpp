@@ -1280,14 +1280,10 @@ void Engine::completeAdmission(Request &active, CacheLookup &lookup,
     scheduler_.resumeFromResources(active.request.id, resumeBoundary, active.replayTokens);
   active.latestCheckpoint = {};
   active.unprovenState.reset();
-  // A start shows whether its conversation renders replies back and whether
-  // it keeps its replay point; a suspended lane's resume, through its own
-  // reply, shows nothing.
-  if (!resuming) {
-    const uint32_t head = headBoundary(active), replay = promptReplayBoundary(active);
+  // A start shows whether its conversation renders replies back; a
+  // suspended lane's resume, through its own reply, shows nothing.
+  if (!resuming)
     active.rendersReplies = lookup.rendersReply;
-    active.keepsReplayPoint = resumeBoundary > head || replay <= head || replay >= head + WriteBehind::kMinimumTokens;
-  }
   if (lookup.state) {
     active.unprovenState = lookup.state->kvBlock();
     active.latestCheckpoint = cache_.checkpointState(lookup.state->kvBlock());
@@ -1302,7 +1298,7 @@ void Engine::completeAdmission(Request &active, CacheLookup &lookup,
           ++counters_.deduplicatedStatePublications;
         active.latestCheckpoint = {};
       }
-      active.replayPoint = cache_.useState(lookup.state->kvBlock(), active.keepsReplayPoint);
+      active.replayPoint = cache_.useState(lookup.state->kvBlock());
     }
   }
   model_.setDraftContextPlan(active.request.id, std::move(draft));
@@ -1628,7 +1624,7 @@ bool Engine::publishStateBoundary(Request &active, Request::StateBoundary object
   // The state is in use before any of the ways below keeps it, so each of
   // them makes room as work in use.
   if (replay)
-    active.replayPoint = cache_.useState(block, active.keepsReplayPoint);
+    active.replayPoint = cache_.useState(block);
   if (cache_.reuseCompositeState(block, checkpoint)) {
     // The captured state goes back to the model's pool.
     ++counters_.deduplicatedStatePublications;

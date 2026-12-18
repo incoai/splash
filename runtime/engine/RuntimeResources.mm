@@ -946,8 +946,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   ops::ExecutionPlans operators(device, config.int8Activations.value_or(config.model.activations()));
   // The arenas by what streams of the model, from the geometry its target's
   // files give: whatever streams, its projections are those of its formats.
-  const bool sharded = model::ModelMemoryPlan::plannedWithShardedSelection(
-      requestedContextTokens ? requestedContextTokens : config.model.capabilities.maximumContextTokens);
+  const bool sharded = model::ModelMemoryPlan::plannedWithShardedSelection(requestedContextTokens);
   const auto planArenas = [&](const model::QwenTargetGeometry &target) {
     try {
       const auto arenas = [&](model::StreamedParts parts) {
@@ -1112,9 +1111,13 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     // row cache at the share the limit gives it: the context and the KV the
     // plan holds beside them never rest on what the store gives back, which
     // only adds room.
-    const StreamedMemoryResult streamed =
-        streamedPlan(StreamedSetting::loaded(loadOptions.expertMemoryBytes),
-                     StreamedSetting::loaded(loadOptions.streamedTableBytes), stagingBytes, aneFfnBytes);
+    const auto asLoaded = [](uint64_t storeBytes) {
+      return storeBytes ? StreamedSetting{StreamedSetting::Mode::Loaded, storeBytes}
+                        : StreamedSetting{StreamedSetting::Mode::Off, 0};
+    };
+    const StreamedMemoryResult streamed = streamedPlan(
+        asLoaded(loadOptions.expertMemoryBytes), asLoaded(loadOptions.streamedTableBytes),
+        stagingBytes, aneFfnBytes);
     ModelMemoryFootprint footprint{
         loaded.targetActualAllocatedBytes(),
         loaded.draft.actualAllocatedBytes,

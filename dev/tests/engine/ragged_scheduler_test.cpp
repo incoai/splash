@@ -954,11 +954,11 @@ void testAPrefillCostCountsAStallAtTwiceItsPrice() {
 // its commands' cost line puts within its time: G, or on the 27B, whose 132
 // ms a command would take more than the fixed share of G, the time that
 // takes the share of, eight times it at the default eighth, four times at a
-// quarter (--prefill-fixed-share), which a long prompt's takes only while
-// another prompt waits, here one of a lower priority, and not for one suspended
-// for memory. Past the first three units every unit but the prompt's last takes
-// half of its time to a tenth past it, and the longer ones of the time /status
-// gives units are cut to, G before any command ran.
+// quarter (SchedulerConfig::prefillFixedShare), which a long prompt's takes
+// only while another prompt waits, here one of a lower priority, and not for
+// one suspended for memory. Past the first three units every unit but the
+// prompt's last takes half of its time to a tenth past it, and the longer ones
+// of the time /status gives units are cut to, G before any command ran.
 void testContendedCutsApproachG() {
   const double eighth = SchedulerConfig{}.prefillFixedShare;
   for (const auto &[profile, share, waits] :

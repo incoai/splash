@@ -543,13 +543,14 @@ still hold. Requests past the server's lanes wait in its queue, and past its
 `--queue-size` it refuses them: give the server a `--queue-size` of at least
 the largest N, such as `--server-args '--queue-size 64'` (`auto`, the default,
 is twice the server's `--max-concurrent-requests`, at least 32, and a size
-below `--max-concurrent-requests` is refused), so that a run measures queueing
-and not refusals, as a refused request's time to first token counts from its
-last send. Measure text without the model's vision tower, whose weights a text
-load never reads (on a 24 GB Mac serving Qwen3.6-35B-A3B, 860 MiB, about a
-third of what its memory plan leaves for states and KV): `run.py` installs the
-model `--language-only` unless given `--no-language-only`, and a
-`--model-root` must be an installation prepared with it, whose link
+below `--max-concurrent-requests` is raised to it, with a warning), so that a
+run measures queueing and not refusals, as a refused request's time to first
+token counts from its last send. Measure text without the model's vision
+tower, whose weights a text load never reads (on a 24 GB Mac serving
+Qwen3.6-35B-A3B, 860 MiB, about a third of what its memory plan leaves for
+states and KV): `run.py` installs the model `--language-only` unless given
+`--no-language-only`, and a `--model-root` must be an installation prepared
+with it, whose link
 `install/models.py --model MODEL
 --language-only link` prints. Each request records when it was
 sent, how long the server queued it (`queue_to_start_ms`), its first output
@@ -788,7 +789,7 @@ these do not excuse, notes them.
 | Store | a regrown expert unit taken back within 60 s of its regrow is counted; a second such take back within 60 s of the one before is an oscillation and fails |
 | Churn | the run lasted its load window (`--minutes`) and every client completed a request |
 | Soak | a `load --soak` level's load window in thirds, its requests and samples summarized again: of its last, the first tokens at p50 and p99, the decode gaps at p99 and the footprint outside Metal memory on average, which a leak grows, at most 10 % more than of its second, and its output tokens a second at most 10 % fewer; each of its twelve windows is read out with its first tokens at p50 and p99, decode gaps at p99, output tokens a second and requests by outcome; on average its Metal memory, that outside the KV pool's allocation and the state buffers, which a leak of Metal memory grows, and that outside the governor's accounts, its footprint outside Metal memory and its cached states, their share of the cache's bytes and the KV tokens each; and its memory pressure at its highest |
-| First token | no answered request (G8 judges unanswered ones) waited for its first token more than twice the prefill time, at the run's own rate (the tokens its answered requests prefilled over the time from the first send to the last answer), of the work the scheduler may put ahead of it: the requests in flight at its send and its own prompt, each less its cached tokens, a long request's own and the long ones in flight (more than 2,048 tokens uncached) at the run's long-prompt share of that rate (`scheduler.long_prompt_share`, 35% by default, which overdue long prompts share as they lead shorter ones, the oldest first; 1, the full rate, where the server reports none), and what later arrivals' turns may take from it before it leads: for each of a full batch's other lanes, the server's lanes (`memory_plan.budget.maximum_batch_width`) less one, seven at most, its own prompt's time at that rate, up to two minutes, or where longer a unit of G and the decode that owes (2.25 s at four lanes and 5.25 s from eight lanes on at the default 500 ms and decode share); a starvation guard, not a speed check |
+| First token | no answered request (G8 judges unanswered ones) waited for its first token more than twice the prefill time, at the run's own rate (the tokens its answered requests prefilled over the time from the first send to the last answer), of the work the scheduler may put ahead of it: the requests in flight at its send and its own prompt, each less its cached tokens, a long request's own and the long ones in flight (more than 2,048 tokens uncached) at the run's long-prompt share of that rate (35%, check.py's `LONG_PROMPT_SHARE`, on a server from 1.9.0 on, which reports `scheduler.prefill_unit_target_ms`: the share of prefill time overdue long prompts share as they lead shorter ones, the oldest first; 1, the full rate, on an older one), and what later arrivals' turns may take from it before it leads: for each of a full batch's other lanes, the server's lanes (`memory_plan.budget.maximum_batch_width`) less one, seven at most, its own prompt's time at that rate, up to two minutes, or where longer a unit of G and the decode that owes (2.25 s at four lanes and 5.25 s from eight lanes on at the default 500 ms and decode share); a starvation guard, not a speed check |
 
 G8 applies to every scenario, G4 and G9 to `churn` and `load` runs, the
 conversation gate to `agent`, `edit` and `drift` runs, Soak to `load` runs

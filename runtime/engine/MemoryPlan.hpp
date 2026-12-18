@@ -82,16 +82,12 @@ minimumRequiredBytes(uint64_t fixedBytes, uint64_t laneStateBytes,
 // hold all of it: the PLE table's row cache, or the routed experts' store,
 // all of it floor, so it neither grows nor gives memory back. Loaded, set by
 // no option, is the store of exactly `bytes` a loaded model streams through,
-// which the engine's plan and the planner's plan of the context served use.
+// which the engine's plan uses (RuntimeResources::create).
 struct StreamedSetting final {
   enum class Mode : uint8_t { Auto, Off, Size, Loaded };
   Mode mode = Mode::Auto;
   uint64_t bytes = 0;
 
-  // A part as it loaded: through a store of `storeBytes`, or whole.
-  [[nodiscard]] static StreamedSetting loaded(uint64_t storeBytes) noexcept {
-    return storeBytes ? StreamedSetting{Mode::Loaded, storeBytes} : StreamedSetting{Mode::Off, 0};
-  }
   bool operator==(const StreamedSetting &) const = default;
 };
 
@@ -193,8 +189,8 @@ struct KvSpillPlan final {
   // sit beside other lanes' floors; KV's memory pays for both as they grow.
   [[nodiscard]] uint64_t readerBytes() const noexcept { return std::max(hotTargetBytes, stagingBytes); }
   // The longest context spilling serves: what memory holds beside the
-  // streamed stores as the plan sizes them, and what the SSD cache's room
-  // for active KV holds (DiskSpace) beside every lane's state.
+  // streamed stores at their smallest, and what the SSD cache's room for
+  // active KV holds (DiskSpace) beside every lane's state.
   uint32_t memoryTokens = 0;
   uint32_t diskTokens = 0;
 };

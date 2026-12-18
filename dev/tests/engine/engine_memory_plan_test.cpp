@@ -746,33 +746,24 @@ void testHotBlockCacheIsDefinedOnce() {
 // PLE table's share leave, all of them on the M5 Pro; the table its share,
 // the rows of every id a 128K-token prompt stages (it took 512 MiB before
 // that share, whose rows hit no more often); the hot cache stays at its
-// floor. The stores are those of --max-context 64K, beside the floors of a
-// Spill request of 64K tokens. The context spilling serves is then the
-// longest the rest holds beside them where the SSD cache's room holds it:
-// where the experts stream, the same 810,993 tokens on each Mac, as the
-// allowance and its floors are, and the room's on the M6; the window on the
-// M5 Pro. A prefill stages its history in two buffers on the M5 Pro alone,
-// where the experts load whole and leave the second its room: elsewhere the
-// expert store takes it.
+// floor. The context spilling serves is the window where memory and the SSD
+// cache's room hold it, the room's on the M6. A prefill stages its history in
+// two buffers on the M5 Pro alone, where the experts load whole and leave the
+// second its room: elsewhere the expert store takes it.
 void testFlashNextOnTheThreeMacs() {
   const uint64_t page = test::sparseKvLayout().bytesPerModelPage();
   for (const Mac &mac : kMacs) {
-    StreamedMemoryInputs inputs = kFlashNext.inputs(mac);
+    const StreamedMemoryInputs inputs = kFlashNext.inputs(mac);
     const StreamedMemoryPlan plan = requirePlan(inputs);
     const KvSpillPlan &spill = plan.spill;
-    inputs.requestedContextTokens = 65'536;
-    const StreamedMemoryPlan sized = requirePlan(inputs);
-    require(spill.enabled && plan.tableBytes == kFlashNextTableShare && plan.expertBytes == sized.expertBytes &&
-                plan.tableBytes == sized.tableBytes,
-            std::string("Flash-Next's stores on the ") + mac.name +
-                " are not those of a 64K-token context, or its table does not stream through its share");
-    // The floors, those of a 64K-token Spill request among them, the arenas,
-    // the stores and the KV of the first 64K tokens and their speculative
-    // rows (2,049 pages) with their lookup index, in the fewest pages whose
+    require(spill.enabled && plan.tableBytes == kFlashNextTableShare,
+            std::string("Flash-Next's table on the ") + mac.name + " does not stream through its share");
+    // The floors, the arenas, the stores and the KV of the first 64K tokens
+    // and their speculative rows (2,049 pages) with their lookup index, in the fewest pages whose
     // extents hold them as one request's capacity, the runway among them,
     // fill the budget, or leave the KV more where the experts load whole.
     const uint64_t charged = inputs.fixedBytes + inputs.arenaBytes[plan.expertBytes != 0][1] + inputs.laneStateBytes +
-                             sized.spill.floorBytes +
+                             spill.floorBytes +
                              (plan.expertBytes ? plan.expertBytes : kFlashNext.experts.allBytes) + plan.tableBytes +
                              budgetPagesHolding(test::sparseKvLayout(), 2'049) *
                                  (page + 32 * model::kLookupIndexTokenBytes);
@@ -782,10 +773,10 @@ void testFlashNextOnTheThreeMacs() {
       require(plan.expertBytes > kFlashNext.experts.minimumBytes && !plan.expertFloorBytes &&
                   charged == hardBudget(mac),
               std::string("Flash-Next's experts on the ") + mac.name + " do not take what the floors leave");
-    const uint32_t memory = plan.expertBytes ? 810'993 : 1'010'000;
     const uint32_t disk = static_cast<uint32_t>(
         std::min<uint64_t>(1'010'000, (mac.activeLimit - 4 * inputs.stateSlotBytes) / inputs.kvSlotBytes * 32));
-    require(spill.memoryTokens == memory && spill.diskTokens == disk && spill.floorTokens == std::min(memory, disk),
+    require(spill.memoryTokens == 1'010'000 && spill.diskTokens == disk &&
+                spill.floorTokens == std::min<uint32_t>(1'010'000, disk),
             std::string("Flash-Next's context bounds on the ") + mac.name + " are wrong");
     const uint64_t stagedPages =
         (pagesOf(spill.floorTokens + model::ExecutionLimits::speculativeScratchTokens) + 255) / 256 * 256;
@@ -800,11 +791,8 @@ void testFlashNextOnTheThreeMacs() {
           "a larger Mac did not stream more experts");
   // The floors hold the larger of the hot cache's floor and the staging,
   // both buffers where there are two, and the readers' tables: beside them
-  // the M5 Max's floors of the window, asked for, and the M5 Pro's are the
-  // same.
-  StreamedMemoryInputs window = kFlashNext.inputs(kStudio);
-  window.requestedContextTokens = 1'010'000;
-  const KvSpillPlan max = requirePlan(window).spill, pro = requirePlan(kFlashNext.inputs(kM5Pro)).spill;
+  // the M5 Max's and the M5 Pro's floors of one context are the same.
+  const KvSpillPlan max = requirePlan(kFlashNext.inputs(kStudio)).spill, pro = requirePlan(kFlashNext.inputs(kM5Pro)).spill;
   require(max.floorTokens == pro.floorTokens && max.stagingBuffers == 1 && pro.stagingBuffers == 2 &&
               max.floorBytes - max.tableBytes - std::max(max.stagingBytes, max.hotFloorBytes) ==
                   pro.floorBytes - pro.tableBytes - std::max(pro.stagingBytes, pro.hotFloorBytes),
@@ -1371,7 +1359,7 @@ void testArenasFollowWhatStreams() {
   }
   inputs = kFlashNext.inputs(kM5Pro);
   bool expertsWhole = false, expertsStream = false;
-  for (inputs.hardBudgetBytes = 32 * kGiB; inputs.hardBudgetBytes < 72 * kGiB; inputs.hardBudgetBytes += kGiB / 4) {
+  for (inputs.hardBudgetBytes = 40 * kGiB; inputs.hardBudgetBytes < 72 * kGiB; inputs.hardBudgetBytes += kGiB / 4) {
     const StreamedMemoryPlan plan = requirePlan(inputs);
     require(same(plan, planned(inputs, arenaBytes(plan.expertBytes ? kFlashNext.group : kFlashNext.chunk))),
             "a plan's experts were sized beside the arenas of another");
@@ -1387,15 +1375,12 @@ void testArenasFollowWhatStreams() {
 // that holds every expert loads them, as off does, and one below their
 // smallest store is refused by name. A loaded store is exactly its size.
 // --sparse-kv-memory raises the hot cache's target, and takes from the
-// experts only what it adds to the readers at the context the stores are
-// sized beside, which hold the larger of it and the history staging (a
-// buffer of 0.98 GiB on the Studio at the window, asked for; the hot cache's
-// floor at the 64K tokens of a start without --max-context, whose context
-// served then leaves the target room), and to their tables: the hot cache's,
-// an entry for each page of its target, and that of the second staging
-// buffer a target past two buffers holds; it is refused below its floor and
-// past what the floors leave. An automatic part whose smallest store takes
-// all it would loads whole.
+// experts only what it adds to the readers, which hold the larger of it and
+// the history staging (a buffer of 0.98 GiB on the Studio), and to their
+// tables: the hot cache's, an entry for each page of its target, and that of
+// the second staging buffer a target past two buffers holds; it is refused
+// below its floor and past what the floors leave. An automatic part whose
+// smallest store takes all it would loads whole.
 void testOverridesAndRefusals() {
   StreamedMemoryInputs inputs = kFlashNext.inputs(kStudio);
   const StreamedMemoryPlan automaticExperts = requirePlan(inputs);
@@ -1443,7 +1428,6 @@ void testOverridesAndRefusals() {
           "experts whose smallest store takes all they would streamed instead of loading whole");
 
   inputs = kFlashNext.inputs(kStudio);
-  inputs.requestedContextTokens = 1'010'000;
   const StreamedMemoryPlan automatic = requirePlan(inputs);
   const uint64_t staging = automatic.spill.stagingBytes;
   require(staging > 900 * kMiB && automatic.spill.readerBytes() == staging,
@@ -1460,18 +1444,6 @@ void testOverridesAndRefusals() {
                   kGiB + raised.spill.tableBytes - automatic.spill.tableBytes &&
               raised.spill.readerBytes() == staging + kGiB,
           "--sparse-kv-memory did not take from the experts exactly what it adds to the readers and their tables");
-  StreamedMemoryInputs shortest = kFlashNext.inputs(kStudio);
-  shortest.requestedContextTokens = 65'536;
-  const StreamedMemoryPlan floor = requirePlan(shortest);
-  shortest.hotCacheBytes = 900 * kMiB;
-  const StreamedMemoryPlan above = requirePlan(shortest);
-  shortest.requestedContextTokens = 0;
-  const StreamedMemoryPlan served = requirePlan(shortest);
-  require(floor.expertBytes - above.expertBytes ==
-                  900 * kMiB - floor.spill.hotFloorBytes + above.spill.tableBytes - floor.spill.tableBytes &&
-              served.expertBytes == above.expertBytes && served.spill.hotTargetBytes == 900 * kMiB,
-          "--sparse-kv-memory did not take what it adds to the hot cache's floor at 64K tokens, or the context "
-          "served beside the stores left it no room");
   // Below its floor, or beyond what the floors leave, it is refused by name
   // as a setting, never as floors the budget cannot hold.
   for (const auto &[bytes, refusal] : {std::pair<uint64_t, std::string>{300 * kMiB, "is less than"},
@@ -1630,8 +1602,9 @@ void testSecondStagingBufferOnlyWhereFree() {
 void testServedPlanStagesAsTheSizedPlan() {
   const auto servedOf = [](const StreamedMemoryInputs &inputs, const StreamedMemoryPlan &sized) {
     StreamedMemoryInputs served = inputs;
-    served.experts.setting = StreamedSetting::loaded(sized.expertBytes);
-    served.table.setting = StreamedSetting::loaded(sized.tableBytes);
+    served.experts.setting = sized.expertBytes ? StreamedSetting{StreamedSetting::Mode::Loaded, sized.expertBytes}
+                                               : StreamedSetting{StreamedSetting::Mode::Off, 0};
+    served.table.setting = {StreamedSetting::Mode::Loaded, sized.tableBytes};
     return served;
   };
   for (const Mac &mac : kMacs) {
@@ -1710,23 +1683,20 @@ void testASpilledContextCappedForTheScratchItLacksIsBoundByMemory() {
               ", disk " + std::to_string(bounds.disk) + ", window " + std::to_string(bounds.window) + ")");
 }
 
-// The plan serves what spilling serves, the context whose floors the
-// streamed plan holds: the longest the rest holds beside the stores where
-// the SSD cache's room holds it, the window on the M5 Pro, and admission's
-// geometry follows the plan. The M5 Pro, whose experts load whole, holds one
-// request's KV of the whole window in memory too, since the table takes its
-// share rather than 512 MiB.
+// The plan serves what spilling serves, the window where memory and the SSD
+// cache's room hold it, and admission's geometry follows the plan. The M5
+// Pro, whose experts load whole, holds one request's KV of the whole window
+// in memory too, since the table takes its share rather than 512 MiB.
 void testEnginePlanServesTheSpilledContext() {
   for (const Mac &mac : kMacs) {
     const StreamedMemoryPlan streamed = requirePlan(kFlashNext.inputs(mac));
     const EngineMemoryPlan plan = test::requireMemoryPlan(
         deviceOf(mac), kFlashNext.profile(streamed.expertBytes, streamed.tableBytes, streamed.spill));
     const ContextBounds &bounds = plan.breakdown().contextBounds;
-    require(bounds.window == 1'010'000 && bounds.spilled == streamed.spill.memoryTokens &&
-                bounds.disk == streamed.spill.diskTokens && bounds.resident >= 65'536 &&
+    require(bounds.window == 1'010'000 && bounds.spilled == 1'010'000 && bounds.disk == streamed.spill.diskTokens &&
+                bounds.resident >= 65'536 &&
                 (streamed.expertBytes ? bounds.resident < bounds.disk : bounds.resident == bounds.window) &&
-                plan.maximumContextTokens() == std::min(bounds.spilled, bounds.disk) &&
-                plan.maximumContextTokens() == streamed.spill.floorTokens,
+                plan.maximumContextTokens() == std::min(bounds.spilled, bounds.disk),
             std::string("Flash-Next's context on the ") + mac.name + " is not what spilling serves");
     require(test::jsonOf(plan).find("\"context_bounds\":{\"window\":1010000") != std::string::npos &&
                 test::jsonOf(plan).find("\"kv_spill\":{\"dense_pages\":64") != std::string::npos,
@@ -1814,136 +1784,37 @@ void testSpillingTypicalRequestsArePlacedAsAdmissionPlacesThem() {
   }
 }
 
-// Qwen4-35B-A3B UD-Q4_K_M with its vision weights, int8 KV and four lanes, as
-// /status reports it on the 48 GB Mac: its images without the routed experts
-// and the PLE table, its draft and vision, its arenas with sharded
-// selection's scratch, which a start that may serve past 128K tokens plans,
-// its lane state, a state's staging, its KV, 19,233 MiB of routed experts and
-// a PLE table whose row cache takes 199 MiB.
-const Target kQwen4{"Qwen4-35B-A3B",
-                    2'887'139'328,
-                    406'208'512,
-                    901'939'200,
-                    {169'672'704, 1'271'824'384, 238'026'752},
-                    {169'672'704, 1'271'824'384, 238'026'752},
-                    20'709'376,
-                    kv::Layout{10, 2, 256, kv::Format::Int8, 128, true, 0, 0, kv::Reads::SelectedBlocks},
-                    1'048'576,
-                    {.allBytes = 20'168'164'352, .minimumBytes = 2'053 * kMiB},
-                    {.allBytes = 10'986 * kMiB, .minimumBytes = 15'745'116},
-                    test::sparseKvShape(),
-                    208'683'008};
-
-// Qwen4-35B-A3B's planner inputs on `mac`, with the 32 GiB of SSD room the
-// automatic quota took on the 48 GB Mac.
-StreamedMemoryInputs qwen4On(const Mac &mac) {
-  StreamedMemoryInputs inputs = kQwen4.inputs(mac);
-  inputs.activeLimitBytes = 32 * kGiB;
-  return inputs;
-}
-
-// A start without --max-context sizes its stores beside the floors and the
-// KV of the first 64K tokens, as --max-context 64K does, and serves the
-// longest context the rest holds, which the engine's plan serves.
-// Qwen4-35B-A3B at the budgets /status reports under --max-memory on the
-// 48 GB Mac: on the M6's its experts stream through 9.5 GB, 47.0% of their
-// bytes (/status: 4,511 of 10,240 slots, 44.1%, and 4,515 at 64K, where the
-// floors of the whole window held them to 37.2%), and it serves 727,473
-// tokens, 139,249 of them resident; on the Studio's they load whole (92.1%
-// before) and it serves 950,257, 172,017 resident; on its own nothing moves:
-// the experts whole, the window, its floors of 3,181,352,247 bytes in two
-// staging buffers and the hot cache at its limit, as /status reported them.
-// Each KV format sizes the stores beside 64K tokens of its own KV.
-void testAStartWithoutAContextServesWhatItsStoresLeave() {
-  const std::tuple<Mac, uint64_t, uint32_t, uint32_t> pinned[] = {
-      {kM6, 9'488'075'465, 727'473, 139'249}, {kStudio, 0, 950'257, 172'017}, {k48g, 0, 1'048'576, 1'048'576}};
-  for (const auto &[mac, expertBytes, served, resident] : pinned) {
-    const StreamedMemoryPlan plan = requirePlan(qwen4On(mac));
-    const EngineMemoryPlan engine =
-        test::requireMemoryPlan(deviceOf(mac), kQwen4.profile(plan.expertBytes, plan.tableBytes, plan.spill));
-    require(plan.expertBytes == expertBytes && plan.tableBytes == kQwen4.tableShareBytes &&
-                plan.spill.floorTokens == served && engine.maximumContextTokens() == served &&
-                engine.breakdown().contextBounds.resident == resident,
-            std::string("Qwen4-35B-A3B on the ") + mac.name + "'s budget streams " +
-                std::to_string(plan.expertBytes) + " bytes of experts and serves " +
-                std::to_string(engine.maximumContextTokens()) + " tokens, " +
-                std::to_string(engine.breakdown().contextBounds.resident) + " resident");
-  }
-  const KvSpillPlan whole = requirePlan(qwen4On(k48g)).spill;
-  require(whole.floorBytes == 3'181'352'247 && whole.stagingBuffers == 2 && whole.hotTargetBytes == 1'533'542'400,
-          "Qwen4-35B-A3B's floors on the 48 GB Mac moved");
-  for (const kv::Format format : {kv::Format::Int8, kv::Format::Nvfp4, kv::Format::BFloat16}) {
-    Target target = kQwen4;
-    target.layout.format = format;
-    StreamedMemoryInputs inputs = target.inputs(kM6);
-    inputs.activeLimitBytes = 32 * kGiB;
-    const StreamedMemoryPlan plan = requirePlan(inputs);
-    inputs.requestedContextTokens = 65'536;
-    require(plan.expertBytes == requirePlan(inputs).expertBytes && plan.spill.floorTokens > 65'536 &&
-                test::requireMemoryPlan(deviceOf(kM6), target.profile(plan.expertBytes, plan.tableBytes, plan.spill))
-                        .maximumContextTokens() == plan.spill.floorTokens,
-            "a KV format's stores were not those of 64K tokens of it, or its context not the one served");
-  }
-}
-
-// --max-context past 64K tokens keeps the larger of the allowance beside the
-// floors of 64K tokens and the floors of its own context, not their sum: up
-// to the context a start without one serves, it keeps at least that start's
-// stores, and past it gives the experts what its floors add. Qwen4-35B-A3B on
-// the M6's budget: 128K, 256K and 512K keep the experts of a start without
-// one, of which the sum left 128K 47.8 MB fewer and 256K 143.0 MB fewer, and
-// every context asked for is served.
-void testALongerContextKeepsTheLargerOfItsAllowanceAndItsFloors() {
-  StreamedMemoryInputs inputs = qwen4On(kM6);
-  const StreamedMemoryPlan automatic = requirePlan(inputs);
-  const uint32_t served = automatic.spill.floorTokens;
-  for (const uint32_t context : {131'072u, 262'144u, 524'288u, served, served + 1, 1'048'576u}) {
-    inputs.requestedContextTokens = context;
-    const StreamedMemoryPlan plan = requirePlan(inputs);
-    ModelMemoryProfile profile = kQwen4.profile(plan.expertBytes, plan.tableBytes, plan.spill);
-    profile.requestedContextTokens = context;
-    require((context <= served ? plan.expertBytes >= automatic.expertBytes
-                               : plan.expertBytes < automatic.expertBytes) &&
-                plan.spill.floorTokens == context &&
-                test::requireMemoryPlan(deviceOf(kM6), profile).maximumContextTokens() == context,
-            "--max-context " + std::to_string(context) + " streams " + std::to_string(plan.expertBytes) +
-                " bytes of experts beside the " + std::to_string(automatic.expertBytes) +
-                " of a start without one, which serves " + std::to_string(served) + " tokens");
-  }
-}
-
 // A target whose KV spills runs a request of a served context past its
 // resident one with that KV on the SSD cache, since no start holds it in
 // memory (Engine::placement), so the requests its plan runs at once beside one
 // are the lanes whose states fit beside what that request holds in memory: its
-// floor, its tokens' lookup index and its readers. Flash-Next runs three so on
-// the M6, whose SSD cache's room bounds its context at 400,864 tokens, and
-// names 245,361 tokens for a fourth; one on the M5 Max, whose context is the
-// longest its floors hold beside the stores, naming 622,193 for a second. On
-// the M5 Pro its served context is its resident one, the whole window, whose
-// KV a lone start keeps in memory, and beside that KV no second lane's state
-// fits: it runs one, and names 1,007,601 tokens for a second. In budgets 200
-// and 400 MiB below the M6's, its stores as the M6's own budget plans them,
-// it runs two, and the context and the bytes named for a third each hold it,
-// just. 200 MiB below, the context is past the resident one, where spilling
-// holds it (323,281 tokens); 400 MiB below, spilling holds none past it
-// beside the third lane's state, and the context is what the Resident KV
-// holds there (65,521).
+// floor, its tokens' lookup index and its readers. Flash-Next runs its four so
+// on the M6 and the M5 Max. On the M5 Pro its served context is its resident
+// one, the whole window, whose KV a lone start keeps in memory, and beside
+// that KV no second lane's state fits: it runs one, and names 1,007,601
+// tokens for a second. In budgets 200 and 400 MiB below the M6's, its stores
+// as the M6's own budget plans them, it runs three, and the context and the
+// bytes named for a fourth each hold it, just. 200 MiB below, the context is
+// past the resident one, where spilling holds it (335,633 tokens); 400 MiB
+// below, spilling holds none past it beside the fourth lane's state, and the
+// context is what the Resident KV holds there (65,521), not the 90,929 the
+// Spill memory would hold, whose KV a lone start keeps in memory and at which
+// the plan runs two.
 void testASpillingTargetRunsItsLanesBesideTheServedContextsFloor() {
   const auto profileOn = [](const Mac &mac) {
     const StreamedMemoryPlan streamed = requirePlan(kFlashNext.inputs(mac));
     return kFlashNext.profile(streamed.expertBytes, streamed.tableBytes, streamed.spill);
   };
-  for (const auto &[mac, requests, more] :
-       {std::tuple{kM6, 3u, 245'361u}, {kStudio, 1u, 622'193u}, {kM5Pro, 1u, 1'007'601u}}) {
+  for (const Mac &mac : kMacs) {
     EngineMemoryPlan plan = test::requireMemoryPlan(deviceOf(mac), profileOn(mac));
     const EngineMemoryBreakdown &budget = plan.breakdown();
     const uint32_t served = plan.maximumContextTokens();
     const bool spills = served > budget.contextBounds.resident;
     require(spills == (mac.workingSet != kM5Pro.workingSet) &&
                 plan.residentTokensBeside(budget.laneStateBytes) < served &&
-                plan.noteConcurrentRequests(served) == requests && budget.moreRequestsContextTokens == more &&
-                budget.moreRequestsBytes != 0,
+                plan.noteConcurrentRequests(served) == (spills ? budget.maximumBatchWidth : 1) &&
+                budget.moreRequestsContextTokens == (spills ? 0 : 1'007'601) &&
+                (budget.moreRequestsBytes == 0) == spills,
             std::string("Flash-Next's plan on the ") + mac.name + " runs " +
                 std::to_string(budget.concurrentRequests) + " requests at once beside one of its " +
                 std::to_string(served) + "-token context, naming " +
@@ -1960,12 +1831,12 @@ void testASpillingTargetRunsItsLanesBesideTheServedContextsFloor() {
     const auto under = [&](uint64_t bytes) {
       return test::requireMemoryPlan(deviceOf(kM6), profile, bytes).noteConcurrentRequests(served);
     };
-    require(requests == 2 && (context > tight.breakdown().contextBounds.resident) == past &&
-                tight.noteConcurrentRequests(context) == 3 && tight.noteConcurrentRequests(context + 1) == 2 &&
-                under(limit + more) == 3 && under(limit + more - 1) == 2,
+    require(requests == 3 && (context > tight.breakdown().contextBounds.resident) == past &&
+                tight.noteConcurrentRequests(context) == 4 && tight.noteConcurrentRequests(context + 1) == 3 &&
+                under(limit + more) == 4 && under(limit + more - 1) == 3,
             "Flash-Next " + std::to_string(cut / kMiB) +
-                " MiB below the M6's budget did not run two requests at once, with the most context and the "
-                "fewest bytes more that run three: " +
+                " MiB below the M6's budget did not run three requests at once, with the most context and the "
+                "fewest bytes more that run four: " +
                 std::to_string(requests) + ", context " + std::to_string(context) + ", " + std::to_string(more) +
                 " bytes more");
   }
@@ -2132,8 +2003,6 @@ int main() {
     testPlanSetsTheStoresFloor();
     testEnginePlanServesTheSpilledContext();
     testSpillingTypicalRequestsArePlacedAsAdmissionPlacesThem();
-    testAStartWithoutAContextServesWhatItsStoresLeave();
-    testALongerContextKeepsTheLargerOfItsAllowanceAndItsFloors();
     testASpilledContextCappedForTheScratchItLacksIsBoundByMemory();
     testASpillingTargetRunsItsLanesBesideTheServedContextsFloor();
     testResidentContextIsWhatALoneStartTakes();

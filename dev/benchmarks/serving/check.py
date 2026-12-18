@@ -107,18 +107,28 @@ STORE_HORIZON_S = 60
 # --decode-share, which /status does not report.
 # A long prompt, of more uncached tokens than a chunk, leads shorter ones
 # only within the run's long-prompt share of prefill time, which all long
-# prompts share, the oldest first: a long request's own prompt and the long
-# ones in flight prefill at that share of the rate.
+# prompts share, the oldest first: while a long request's own prompt and the
+# long ones in flight prefill, the shorter prompts sent as it waits may take
+# the rest, at most 1 / share - 1 times that work, as far as they have work.
+# Where none are sent, as between a churn run's cold rounds, the long work
+# has the whole rate.
 CHUNK_TOKENS = 2048
 OVERTAKE_LANES = 8
 MOST_OVERTAKEN_S = 120
 DECODE_SHARE = 0.5
 # A first token later than this many times that work's prefill time at the
-# run's own rate starved: of 247 churn runs on four Macs none waited more
-# than 1.93 times the work 1.8.2's count of commands let ahead of it (three
-# commands of at most 8,192 rows), and a 226 s wait put into the 11-04
-# pressure run is 2.35 times that or more.
-FIRST_TOKEN_MARGIN = 2
+# run's own rate starved. Judged so, as on a 1.9.0 server of four lanes, of
+# 37 churn runs of 11-09 to 12-08 on the Studio and the M6 (1.6.1 to 1.7.9;
+# Qwen3.6-35B and Flash-Next at 18G, Inkling) the Studio's 11-18 freeze,
+# whose last of three cold 105K resends sent together waited 1,056 s, is
+# 1.83 times it (dev/tests/fixtures/serving), and the others waited at most
+# 1.25 times it, a resend on the M6 that waited 49 s for 39 s, all but that
+# one at most 0.99. A 226 s wait, which 1.6's count of commands made 2.35
+# times the most work ahead of a request of the 11-04 pressure run, is 1.22
+# to 1.40 times the most ahead of one in the Studio's pressure runs, from
+# which 1.9.0 lets later arrivals take a long prompt's own length: it fails
+# where the work ahead takes under 151 s.
+FIRST_TOKEN_MARGIN = 1.5
 THERMAL_HOT = ("serious", "critical")
 # The scenarios whose runs end in clients.write_summary's summary.
 CONVERSATION_SCENARIOS = ("agent", "edit", "drift")
@@ -692,13 +702,16 @@ def long_prompt_share(status: dict) -> float:
 
 def first_token_waits(run: Run) -> list[tuple[dict, float]]:
     """Each answered request with the prefill time of the work ahead of it
-    at the run's own rate, a long request's own prompt and the long ones in
-    flight at the run's long-prompt share of it, and what later arrivals'
-    turns may take from it: its server's lanes less one, seven at most, times
-    its own prompt's time at that rate, up to MOST_OVERTAKEN_S, or as many
-    units of its G and the decode those owe where that is longer. The rate is
-    the tokens its answered requests prefilled (prompt less cached) over the
-    time from the first one's send to the last one's end."""
+    at the run's own rate: its own prompt and the requests in flight when it
+    was sent, each once; for a long request also the shorter prompts sent
+    while it waited, which may take the prefill time its long-prompt share
+    leaves while it and the long ones in flight prefill, as far as they had
+    work; and what later arrivals' turns may take from it: its server's lanes
+    less one, seven at most, times its own prompt's time at that rate, up to
+    MOST_OVERTAKEN_S, or as many units of its G and the decode those owe where
+    that is longer. The rate is the tokens its answered requests prefilled
+    (prompt less cached) over the time from the first one's send to the last
+    one's end."""
     served = [r for r in run.done if r.get("prompt") and r.get("ttft") is not None]
     if not served:
         return []
@@ -724,17 +737,20 @@ def first_token_waits(run: Run) -> list[tuple[dict, float]]:
         # A churn client sends its next request once its last is answered,
         # so its own requests are never in flight beside it, whatever the
         # rounding of a send (0.1 s) against an answer (0.01 s) says.
+        others = [other for other in served if client(other) != client(record)]
         ahead = [record] + [
-            other
-            for other in served
-            if client(other) != client(record)
-            and other["start"] <= record["start"] < other["t"]
+            other for other in others if other["start"] <= record["start"] < other["t"]
         ]
-        shares = long(record)
-        work = sum(
-            prefilled(other) / (share if shares and long(other) else 1)
-            for other in ahead
-        )
+        work = sum(prefilled(other) for other in ahead)
+        if long(record):
+            led = sum(prefilled(other) for other in ahead if long(other))
+            shorter = sum(
+                prefilled(other)
+                for other in others
+                if not long(other)
+                and record["start"] < other["start"] < record["start"] + record["ttft"]
+            )
+            work += min(shorter, (1 / share - 1) * led)
         own = min(turns * prefilled(record) / rate, MOST_OVERTAKEN_S)
         waits.append((record, work / rate + max(units, own)))
     return waits

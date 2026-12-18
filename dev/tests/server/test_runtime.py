@@ -141,6 +141,31 @@ def engine_factory(first, order=None):
     return factory
 
 
+class StallingPipe:
+    """The write end of an OS pipe, as an engine's stdin: the first write
+    that finds the pipe full sets `stalled` and holds its writer there,
+    within the write, until `release` is set (5 s at most), so that a test
+    sees the writer hold its write lock as long as it needs."""
+
+    def __init__(self, fd):
+        self._file = os.fdopen(fd, "wb", buffering=0)
+        self.stalled = threading.Event()
+        self.release = threading.Event()
+
+    def fileno(self):
+        return self._file.fileno()
+
+    def write(self, data):
+        written = self._file.write(data)
+        if written is None and not self.stalled.is_set():
+            self.stalled.set()
+            self.release.wait(5)
+        return written
+
+    def close(self):
+        self._file.close()
+
+
 class RuntimeTests(unittest.TestCase):
     def test_the_engine_is_told_to_stop_on_the_servers_signal_alone(self):
         # A stop sent to the process group reaches the engine too: told so,
@@ -3293,7 +3318,7 @@ class RuntimeTests(unittest.TestCase):
         process = FakeProcess(1000)
         process.stdin.close()
         read_fd, write_fd = os.pipe()
-        process.stdin = os.fdopen(write_fd, "wb", buffering=0)
+        pipe = process.stdin = StallingPipe(write_fd)
         self.addCleanup(os.close, read_fd)
         replacement_factory = FakeFactory()
         processes = [process]
@@ -3323,24 +3348,27 @@ class RuntimeTests(unittest.TestCase):
         large = request(0, prompt_tokens=tuple(range(131072)), deadline=1.0)
         with ThreadPoolExecutor(max_workers=1) as executor:
             writer = executor.submit(runtime.submit, large)
-            self.assertTrue(select.select([read_fd], [], [], 0.5)[0])
-            # The pipe now holds a real partial frame; no reader drains it.
+            # The pipe now holds a real partial frame; no reader drains it,
+            # and the writer, stalled within its write, holds the write lock.
+            self.assertTrue(pipe.stalled.wait(5))
+            self.assertTrue(runtime._write_lock.locked())
             with self.assertRaises(TimeoutError):
                 runtime.status(timeout=0.01)
+            pipe.release.set()
             with self.assertRaisesRegex(
                 engine_runtime.EngineUnhealthy, "frame write timed out"
             ):
-                writer.result(0.5)
+                writer.result(5)
         with self.assertRaises(engine_runtime.EngineUnhealthy):
-            active.result(0.5)
+            active.result(5)
         self.assertEqual(
             failure_state, [(False, False), engine_runtime.EngineUnhealthy]
         )
         self.assertIsNotNone(process.poll())
-        self.assertTrue(runtime.wait_ready(1))
+        self.assertTrue(runtime.wait_ready(5))
         recovered = runtime.submit(request(2))
         send_success(replacement_factory.processes[0], recovered)
-        recovered.result(0.5)
+        recovered.result(5)
         self.assertEqual(runtime.pending_count, 0)
         self.assertEqual(runtime.restart_count, 1)
 

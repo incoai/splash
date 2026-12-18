@@ -4616,6 +4616,65 @@ void testPlacementCountsIdleStateBuffers() {
           "a prompt the room held beside the idle state buffers spilled");
 }
 
+// Where requests may spill, the conversations between two turns rest as a
+// Resident engine's do: their states on the SSD, their KV in memory with no
+// copy, too short for the copy ahead. Under macOS's warning the Resident
+// starts the host refuses have that KV written and wait for the writes: the
+// lanes decode together, every conversation's next turn finds its whole
+// prefix, and no start spills or converts. Until 1.9.0 such an engine's
+// exchange neither dropped that KV nor wrote it, and the starts waited for
+// the first lane to end.
+void testAnExchangeWritesTheKvOfConversationsBetweenTurnsWhereRequestsMaySpill() {
+  Spilling spill{4'096, false, 0, 32'000, Spilling::Extent{16}, {}, {.limitBytes = Spilling::kGovernedLimitBytes},
+                 true, {.count = 512}};
+  spill.model.restoreControl->ready = true;
+  // The twelve conversations' KV, 19,200 bytes, pays for three lanes, their prompts and the first lane's growth.
+  spill.model.laneFootprintBytes = 3'200;
+  spill.model.statesLacked = [] { return std::nullopt; };
+  spill.model.offloadTier = std::make_shared<OffloadControl>();
+  spill.model.offloadTier->ready = true;
+  std::vector<EngineRequest> old;
+  for (uint32_t id = 10; id < 22; ++id) {
+    old.push_back(Spilling::prompt(id, id, 16, 1));
+    spill.engine.submit(old.back());
+    spill.runUntilIdle();
+  }
+  // Their states leave RAM through their writes, as other lanes' reply
+  // captures take them; their KV stays, with no copy.
+  for (int step = 0; step < 64 && spill.cache.snapshot().stateCache.bytes; ++step) {
+    static_cast<void>(test::stateStep(spill.cache));
+    static_cast<void>(spill.cache.pollTransfers());
+  }
+  const auto found = [&] {
+    return std::ranges::all_of(old, [&](const EngineRequest &each) {
+      return spill.cache.probe(each.prompt, {}).cachedTokens() == 16 * KvCache::pageTokens;
+    });
+  };
+  require(!spill.cache.snapshot().stateCache.bytes && found() && spill.tier.writes.empty(),
+          "the conversations did not rest with their states on the SSD and their KV in memory alone");
+  spill.engine.submit(Spilling::prompt(1, 1, 1, 600));
+  spill.runUntil([&] { return spill.events.outputs.contains(1); }, "the first lane did not decode");
+  spill.host.setPressure(MemoryPressure::Warning);
+  for (uint32_t id = 2; id <= 4; ++id)
+    spill.engine.submit(Spilling::prompt(id, id, 1, 200));
+  const auto together = [&] { return spill.engine.snapshot().scheduler.decodeBatchesByWidth[3] > 0; };
+  for (int tick = 0; tick < 1'000 && !together(); ++tick) {
+    static_cast<void>(spill.engine.tick(spill.now++));
+    spill.tier.complete();
+  }
+  const SpillRequestsSnapshot placed = spill.engine.snapshot().spill;
+  require(together(), "the four lanes never decoded together: " +
+                          std::to_string(spill.events.startIds.size() - old.size()) + " of 4 started, with " +
+                          std::to_string(spill.tier.writes.size()) + " KV writes");
+  require(placed.spill == 0 && placed.converted == 0, "a start spilled or converted where its exchange could pay");
+  require(found(), "a start's exchange dropped the KV of a conversation between two turns");
+  require(!spill.tier.writes.empty(), "the starts were paid without a write of the conversations' KV");
+  spill.host.setPressure(MemoryPressure::Normal);
+  spill.runUntilIdle();
+  require(spill.events.failedCount == 0 && spill.events.completedCount == 16 && found(),
+          "a request failed, or a conversation lost its prefix after the warning");
+}
+
 // Placement counts what the lane's claims take, its KV in whole extents
 // and its lane's states, each of which alone decides a case of its own in a
 // room of 15.5 Flash-Next extents: a prompt either passes the room spills
@@ -4782,12 +4841,8 @@ void testPlacementCountsTheChainItRestoresInMemory() {
     auto states = std::make_shared<OffloadControl>();
     states->ready = true;
     spill.model.offloadTier = states;
-    // Asked twice, each time Resident, the chain's prompt keeps its replay point, which a copy
-    // ahead writes (Engine::Request::keepsReplayPoint).
-    for (const uint64_t ask : {1, 3}) {
-      spill.engine.submit(Spilling::prompt(ask, 1, 32, 1));
-      spill.runUntilIdle();
-    }
+    spill.engine.submit(Spilling::prompt(1, 1, 32, 1));
+    spill.runUntilIdle();
     const EngineRequest turn = Spilling::prompt(2, 1, 56, 1);
     const CacheProbe probe = spill.cache.probe(turn.prompt, {});
     require(probe.restoredChain().size() == 32, "the follow-up turn did not find its first 32 pages cached");
@@ -4804,7 +4859,7 @@ void testPlacementCountsTheChainItRestoresInMemory() {
     spill.runUntil([&] { return std::ranges::find(spill.events.startIds, 2) != spill.events.startIds.end(); },
                    "the turn did not start");
     const SpillRequestsSnapshot counts = spill.engine.snapshot().spill;
-    require(counts.resident == 2 && counts.spill == 1 && counts.converted == 0,
+    require(counts.resident == 1 && counts.spill == 1 && counts.converted == 0,
             "a follow-up turn started Resident on the room its own chain's copies would free");
     spill.engine.cancel(2, 0.0);
     spill.runUntilIdle();
@@ -4821,6 +4876,8 @@ std::span<const test::TestCase> spillTests() {
       {"testAnAdmissionPlacesTheNextCandidateAgain", testAnAdmissionPlacesTheNextCandidateAgain},
       {"testPlacementCountsIdleStateBuffers", testPlacementCountsIdleStateBuffers},
       {"testPlacementCountsTheChainItRestoresInMemory", testPlacementCountsTheChainItRestoresInMemory},
+      {"testAnExchangeWritesTheKvOfConversationsBetweenTurnsWhereRequestsMaySpill",
+       testAnExchangeWritesTheKvOfConversationsBetweenTurnsWhereRequestsMaySpill},
       {"testPlacementCountsWholeExtentsAndTheLanesStates", testPlacementCountsWholeExtentsAndTheLanesStates},
       {"testPlacementCountsTheLanesGrowthInTheSameExtents", testPlacementCountsTheLanesGrowthInTheSameExtents},
       {"testPlacementCountsTheLanesBuffersAStartTakesFromThePool", testPlacementCountsTheLanesBuffersAStartTakesFromThePool},

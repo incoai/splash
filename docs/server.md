@@ -222,7 +222,7 @@ paths for `--model-dir`, `--draft-model`, `--mmproj`, `--lora` and
 | `--api-key` | `SPLASH_API_KEY` or none | Require this key, as a bearer token or `x-api-key`, on every route but the chat page, `/health` and `/ready`. |
 | `--no-webui` | Off | Disable the chat page. |
 | `--max-memory` | Auto | Set the ceiling on Metal allocations in place of the automatic one, e.g. `28G`, up to the GPU's recommended working set less a margin; not combined process RSS. See [memory and context](#memory-and-context). |
-| `--max-context` | Auto | Set the context limit, e.g. `100K` or `1M` (K = 1024 tokens, M = 1,000,000), up to the model's limit; past the 256K native window a model with YaRN turns it on. Auto serves what the budget holds beside the weights, a MoE target's streamed experts sized for the first 64K tokens; a value past the context Auto serves streams more of them where the budget is short. See [memory and context](#memory-and-context). |
+| `--max-context` | Auto | Set the context limit, e.g. `100K` or `1M` (K = 1024 tokens, M = 1,000,000), up to the model's limit; past the 256K native window a model with YaRN turns it on. See [memory and context](#memory-and-context). |
 | `--weights` | `original` | How a model's weights load: `original`, the default, every weight as the model's files store it; `auto` its BF16 and F16 projections, routed experts and output head in the form the engine picks, which is Q8_0, the reference GGUF quantization of their values, in about half the memory and of the bytes each decode step reads (Inkling-2-Mini's release: 0.98 GiB less weights, a one-lane decode cycle 45.1 ms against 52.6 on a 16-core M5 Pro). Against 1.7.3, the default newly keeps a checkpoint's 16-bit projections as stored, which 1.7.3 loaded as Q8_0, and loads a GGUF's as 1.7.3 did; `auto` loads a checkpoint's (MLX, Model Optimizer, compressed-tensors, Inkling 2's release) and Flash-Next's hyper-connection projections as 1.7.3 did, and a GGUF's other 16-bit projections and heads, which 1.7.3 kept as stored, as Q8_0 too (Unsloth's UD-Q8_K_XL attention projections and heads, a Flash-Next GGUF's BF16 PLE projections). Routed experts whose values MXFP8 holds exactly load as MXFP8, and every quantized weight, router, gate, norm and token table as stored, under either; a model without 16-bit projections, as most quants are, loads the same weights under both. The start's `Runtime precision` line names the mode (`--activations`, below), and the two modes of such a model keep apart [persistent caches](#persistent-cache). The desktop app shows the option only for an installed model that has such weights, as its installation recorded (`quantizable_weights` in its `model.json`: whether the engine plans any of its tensors, a GGUF's or a checkpoint's, in another form under `auto`); the app gives a model installed before 1.7.4 that record as it launches, and a start gives it to the model it starts. A model whose weights take more than the Mac's memory as stored and fit it under `auto`, such as a 35B-A3B's BF16 variant on a 64 GB Mac, is told so as it installs, before any download. See [16-bit weights](models.md#16-bit-weights). |
 | `--kv-format` | `int8` | Target KV storage: `int8`, `bf16`, or for Qwen4-35B-A3B `nvfp4`. See [KV cache precision](#kv-cache-precision). |
 | `--state-format` | `fp32` | Recurrent state storage: `fp32`, or `bf16`, half the size, which lets memory run [more requests at once](#many-requests-at-once). See [state precision](#state-precision). |
@@ -250,13 +250,10 @@ paths for `--model-dir`, `--draft-model`, `--mmproj`, `--lora` and
 | `--max-image-pixels` | `4194304` | Maximum resized pixels per image. An image's vision scratch grows with its patches (pixels / 256), to about 600 MiB at the default for Qwen's tower and about 500 MiB for Inkling 2's. For Inkling 2, which pads an image rather than resize it, pixels / 256 is the most 20-pixel patches an image keeps its size within: 16,384 at the default, which is 4,096 tokens or about 6.5 megapixels ([Vision](models.md#vision)). |
 | `--request-timeout` | None | Time a request may take from its arrival; a request's own `timeout` can only shorten it. |
 | `--shutdown-timeout` | `5` | On a stop, the time requests the engine runs get to finish while new and waiting ones get 503 `server_shutdown`: seconds, at most 15; 0 or `off` ends them at once. Five seconds give a stream 400 to 500 more tokens at four busy lanes (80 to 100 tokens a second each on Qwen3.6-35B-A3B, 48 GB M5 Pro), about 1,000 alone, and keep a model switch in the app short. |
-| `--queue-size` | `auto` | Requests admitted at once, running or waiting; more get 503 with `Retry-After`. `auto` admits twice `--max-concurrent-requests` and at least 32 (32 up to 16 lanes, 128 at 64); a size set must be at least `--max-concurrent-requests`. |
+| `--queue-size` | `auto` | Requests admitted at once, running or waiting; more get 503 with `Retry-After`. `auto` admits twice `--max-concurrent-requests` and at least 32 (32 up to 16 lanes, 128 at 64); a size set below `--max-concurrent-requests` is raised to it, with a warning at the start. |
 | `--max-concurrent-requests` | `4` | Requests the engine runs at once, 1 to 64: its lanes, each holding a request from its start to its end, and a decode step holds up to 16 rows of each, at most 512 (64 rows at four, 128 at eight, 512 from 32 lanes on): a verify block a lane up to 32 lanes, past them the 512 rows shared, a draft's block a lane at 64. More let more clients be answered together, each slower, and take memory for their states and arenas: a start holds each lane's share of the decode arena whether it runs a request or not (about 20 MB a lane on Qwen3.6-35B-A3B: its logits, masks and tables), and a request its lane's state while it runs; the app offers 32 and 64 lanes only past 36 GB, and takes them typed in on a smaller Mac. Where that streams more of the weights than four lanes would, the start logs both stores; else where it leaves less context than four would serve, with the same SSD cache staging and Neural Engine split and no more than `--max-context`, the start logs both contexts and `/status` reports four's as `memory_plan.budget.default_lanes_context_tokens` (0 otherwise). Where the planned memory holds fewer lanes' states beside one request of the context served, as at a tight `--max-memory` on a model whose lane state is large (200 MiB on Qwen3.6-35B-A3B), requests beyond those wait for a lane's memory although lanes are free: the start says how many run at once and what would hold one more (a larger `--max-memory`, a smaller `--expert-memory` where the routed experts stream, or a smaller `--max-context`), and `/status` reports it as `memory_plan.budget.concurrent_requests`. Requests mostly hold far less than the context served, and admission prices each by its own tokens, so where memory runs fewer requests than the lanes, the start also says how many run at once at 4K, 16K and 32K tokens of context each, those up to the context served, each with its own KV, and `/status` reports them as `memory_plan.budget.typical_requests`; it names too what leaves states and KV more of the memory at any context, with what each saves: `--state-format bf16` where the recurrent state is FP32, and `--language-only` where the vision tower loaded. See [many requests at once](#many-requests-at-once). A step of more rows runs other kernels than one of fewer, which add the same products in another order, so a request's scores can move in their last bits with the requests that share its steps. Its projections keep bf16 activations at any rows but a rotated PQ2_0 model's (Ternary-Bonsai), which decode in int8 from 16 rows on; its attention scores INT8 queries (`--activations`, below) in a step where any of the requests has a history long enough for them ([sampling](api.md#sampling)). |
-| `--decode-share` | `0.5` | Decode time owed per unit of prefill time while other requests generate. Under a backlog of prompts and streams, decode gets about SHARE / (1 + SHARE) of the GPU's time, a third at the default, and more where one decode cycle takes longer than the time a unit owes it, as with many requests: up to about half with `--decode-cycle-bound` at its default. Under closed-loop load, where clients send their next request once the last is answered, that is no cap on throughput, which follows from the requests answered and their prompts' rows. A request waiting for memory on its way back is owed decode time too, and the prompt's next unit waits for that memory until its last unit has ended for as long as it took, at most `--decode-gap`. Higher keeps their output faster during a long prompt and slows that prompt; `0` alternates one command each. It also counts in how long later arrivals may keep a prompt waiting (`--decode-gap`). |
-| `--decode-gap` | `500` | G, in milliseconds: the longest a prompt's prefill unit (a command, or one pass of one) runs while requests of its priority or a higher one generate, as its commands' measured cost puts it. Their wait between two token events stays within about G and one decode cycle, longer only where one layer of a pass, a unit whose commands' fixed part would take more than `--prefill-fixed-share` of G, a unit at its fewest rows (with the Neural Engine split, at least the split's least rows), with the split a unit that takes with it the rest it would leave below those rows, or a prompt's last rows within a tenth past G take longer, or for the other causes `/status` counts in `metrics.decode_gap_causes`. Lower keeps their output smoother and slows that prompt, whose units pay their commands' fixed part, or its passes their turnaround, more often. It takes whole milliseconds from 1 to 30,000, the 30 s past which the server takes a silent engine for hung (`loop.stall_budget_ms`), as a client would a stream held silent as long. It also sets the least time later arrivals' prefill, and the decode before each of its commands, may keep a prompt waiting before that prompt leads, a long one within `--long-prompt-share`: `--max-concurrent-requests` less one times G and the `--decode-share` of it, seven times at most, 2.25 s at the defaults. A prompt whose own prefill takes longer than one such unit and its decode, 0.75 s at the defaults, waits as many times that prefill instead, up to two minutes. `/status` reports it as `scheduler.decode_gap_target_ms`. See [prefill and decode scheduling](internals.md#prefill-and-decode-scheduling). |
-| `--decode-cycle-bound` | `--decode-gap` | The longest a decode cycle may take, in milliseconds, by the cost the start measured for its step, while a prompt of its requests' priority or a higher one waits to prefill: under `--verify-rows auto` such a cycle takes the step of the most expected tokens per cost among those within it, or a row a request where none past that is. With it, a stream beside a prompt waits about `--decode-gap` and this between two token events, where an unbounded cycle of a draft's block a request, 512 rows at 64 requests, could take about a second, and prefill keeps the share of the time `--decode-share` leaves it. Lower verifies fewer rows a cycle beside a prompt, so its requests take fewer tokens a cycle. It takes `--decode-gap`'s value unless given, and whole milliseconds from 1 to 30,000 as `--decode-gap` does, or `off`, which bounds no cycle: each takes the step its costs choose. Cycles that verify every row (`--verify-rows all`) and those of a model whose experts stream, which their cost line sizes, take no bound. Decode alone, or beside a lower priority's prompt, takes its rows whatever the bound. `/status` reports it as `scheduler.decode_cycle_bound_ms`, null for `off`. See [kernels](internals.md#kernels). |
-| `--prefill-fixed-share` | `0.125` | The most of a prompt's prefill unit's time, while requests of its priority or a higher one generate, that its commands' fixed part may take, above 0 and at most 1. Where that part, as the commands' measured cost puts it, would take more of `--decode-gap`, the units grow to the time it takes this share of: at the default, eight times a command's fixed part. A long prompt's do so only while another prompt waits, or while it runs [promoted](internals.md#admission-and-eviction) past a higher priority's work; otherwise they keep within `--decode-gap`, so that the next prompt and the streams beside it wait less. Lower prefills such a prompt faster and holds their output longer between token events; `1` keeps the units within `--decode-gap`, or to the least rows the Neural Engine split takes, about 512. It matters most with that split, whose commands have a large fixed part: on a 48 GB M5 Pro with Qwen3.8-27B MLX 4-bit and 16 clients, units took 1.8 s at the median and 2.7 s at most at the default and 0.8 s at `1`, which answered 10% fewer tokens a second and gave the median first token 24% later, for a 99th percentile gap of 1.2 to 1.4 s instead of 2.0 to 2.5. `/status` reports the time units are cut to as `scheduler.prefill_unit_target_ms`. See [prefill and decode scheduling](internals.md#prefill-and-decode-scheduling). |
-| `--long-prompt-share` | `0.35` | The share of prefill time, above 0 and at most 1, that long prompts (those one command of their own leaves unfinished: more than 2,048 uncached tokens left, 8,192 where their commands run in passes) lead ahead of shorter prompts once those have kept them waiting `--max-concurrent-requests` less one times what the long prompt itself takes to prefill, seven times and two minutes at most; however many long prompts wait, they share it, the oldest first. Higher answers long prompts sooner and the shorter ones later; shorter prompts kept waiting as long lead whatever the share. `/status` reports it as `scheduler.long_prompt_share`, and the time long prompts took from it as `long_prompt_ms` in `scheduler.prefill_unit_causes`. See [prefill and decode scheduling](internals.md#prefill-and-decode-scheduling). |
+| `--decode-share` | `0.5` | Decode time owed per unit of prefill time while other requests generate. Under a backlog of prompts and streams, decode gets about SHARE / (1 + SHARE) of the GPU's time, a third at the default, and more where one decode cycle takes longer than the time a unit owes it, as with many requests: up to about half, as `--decode-gap` bounds a cycle beside a waiting prompt. Under closed-loop load, where clients send their next request once the last is answered, that is no cap on throughput, which follows from the requests answered and their prompts' rows. A request waiting for memory on its way back is owed decode time too, and the prompt's next unit waits for that memory until its last unit has ended for as long as it took, at most `--decode-gap`. Higher keeps their output faster during a long prompt and slows that prompt; `0` alternates one command each. It also counts in how long later arrivals may keep a prompt waiting (`--decode-gap`). |
+| `--decode-gap` | `500` | G, in milliseconds: the longest a prompt's prefill unit (a command, or one pass of one) runs while requests of its priority or a higher one generate, as its commands' measured cost puts it. Their wait between two token events stays within about G and one decode cycle, longer only where one layer of a pass, a unit whose commands' fixed part would take more than an eighth of G, a unit at its fewest rows (with the Neural Engine split, at least the split's least rows), with the split a unit that takes with it the rest it would leave below those rows, or a prompt's last rows within a tenth past G take longer, or for the other causes `/status` counts in `metrics.decode_gap_causes`. That cycle keeps within G too, by the cost the start measured for its step, while a prompt of its requests' priority or a higher one waits to prefill: under `--verify-rows auto` it takes the step of the most expected tokens per cost among those within G, or a row a request where none past that is, where an unbounded cycle of a draft's block a request, 512 rows at 64 requests, could take about a second. Cycles that verify every row (`--verify-rows all`) and those of a model whose experts stream, which their cost line sizes, take no bound. Lower keeps their output smoother and slows that prompt, whose units pay their commands' fixed part, or its passes their turnaround, more often; their cycles beside it verify fewer rows, so they take fewer tokens a cycle. It takes whole milliseconds from 1 to 30,000, the 30 s past which the server takes a silent engine for hung (`loop.stall_budget_ms`), as a client would a stream held silent as long. It also sets the least time later arrivals' prefill, and the decode before each of its commands, may keep a prompt waiting before that prompt leads, a long one only within 35% of prefill time, which all long prompts share, the oldest first: `--max-concurrent-requests` less one times G and the `--decode-share` of it, seven times at most, 2.25 s at the defaults. A prompt whose own prefill takes longer than one such unit and its decode, 0.75 s at the defaults, waits as many times that prefill instead, up to two minutes. `/status` reports it as `scheduler.decode_gap_target_ms`. See [prefill and decode scheduling](internals.md#prefill-and-decode-scheduling), and for the cycles' bound [kernels](internals.md#kernels). |
 | `--gpu-share` | `100` | The target share of GPU time, a whole percent from 50 to 100. Below 100 each prefill or decode command owes a pause of its duration times `(100 / PERCENT − 1)`. Once the commands owe 50 ms, the engine holds admission and planning back for all they owe. A command's time runs from its plan to its end, including waits for the server's masks or the SSD cache's reads. A draft-ahead tail can still run as a pause begins. On a 48 GB M5 Pro MacBook Pro (High Power mode) decoding Qwen4-35B-A3B UD-Q4_K_M for one client, 75 decoded at 73-75% of the speed at 100 with the GPU at 18 W instead of 24-25 W and the fans at about 5,000-5,300 rpm after 3-5 minutes instead of about 7,500, and 50 at 48-50% with 12 W and the fans at their floor, about 2,400 rpm, for the first 3 minutes and at about 4,100-4,300 after 7-11 minutes; an M5 Max Mac Studio, whose GPU runs a command a little slower after a pause, decoded at 70-73% and 44-48%, its GPU at 21-23 and 12-14 W instead of 30-32 W and 2-9 and 7-15 °C cooler, its fans at their floor at every share. It refuses less than 50: a command would wait longer than it ran, nine times as long at 10, a request cancelled while its prompt shares a command in passes with others would end only after their passes and the pauses between them, and a GPU that idles that long runs each command up to 40% slower (10 decoded at 7-8% of the speed), while 50 already halves the GPU's power. `POST /v1/gpu-share` changes it while the server runs, and `/status` reports it and the time the engine waited (`gpu_share`). See [GPU share](internals.md#gpu-share). |
 | `--disable-ane` | Off | Prefill on the GPU alone. By default, a dense model can also use the Neural Engine for long prompts when that is faster. A [LoRA adapter](models.md#lora-adapters) that changes any dense FFN projection keeps prefill on the GPU. See [Neural Engine prefill](internals.md#neural-engine-prefill). |
 | `--recalibrate-ane` | Off | Calibrate the Neural Engine's share of long prompts again at this start instead of taking the one this Mac kept, as after a start beside another client of the Neural Engine; needs the Neural Engine, which `--disable-ane` turns off. See [Neural Engine prefill](internals.md#neural-engine-prefill). |
@@ -435,8 +432,7 @@ later: the automatic expert store and PLE row cache are planned smaller with it.
 The budget caps Metal allocations, not combined process RSS. The context limit
 is the model's native window, 256K tokens for the Qwen families and Flint,
 1,048,576 for Qwen4-35B-A3B and 1,010,000 for Inkling 2, when the budget holds
-it beside the weights, their streamed stores as sized for the first 64K
-tokens (below), and,
+it beside the weights and,
 unless `--disable-ane`, the largest
 [Neural Engine split](internals.md#neural-engine-prefill) a dense model could
 take (none once the Neural Engine refused this Mac's split twice in a row), and
@@ -444,9 +440,6 @@ otherwise as much as the budget holds beside them.
 `--max-context` sets it, such as `--max-context 100K` (K is 1024 tokens, M a
 million), up to what the budget holds without the split: beyond what the split
 leaves, the split takes fewer channels or the GPU runs alone, with a warning.
-The streamed stores are then sized beside that context, so one past the
-context a start without it serves streams more of a MoE target's experts
-where the budget is short (below).
 Past the native window a model with YaRN turns it on, up to the model's limit
 (below). A larger value than the budget holds stops startup with the most the
 model and memory allow.
@@ -458,8 +451,7 @@ one lane's state and the KV runway,
 the stores of the parts that stream at their smallest (or at the size
 `--expert-memory` or `--ple-memory` sets), and for a block-sparse
 target the floors of a request whose KV is on the SSD
-([KV on the SSD](#kv-on-the-ssd)), of the `--max-context` asked for or else
-of the first 64K tokens. The rest goes by priority. Under auto, a MoE
+([KV on the SSD](#kv-on-the-ssd)). The rest goes by priority. Under auto, a MoE
 target's routed experts load with their layers where that leaves KV its
 allowance, and otherwise stream through a store of all that the allowance and
 the PLE table's share leave ([streamed experts](#streamed-experts)); the PLE
@@ -469,24 +461,7 @@ memory the budget has ([PLE table streaming](#ple-table-streaming)); KV and
 the states take what remains. The allowance is the KV of a context, in the fewest pages whose
 extents hold it as one request's KV capacity rounds them: a block-sparse
 target's first 64K tokens, kept in memory, or `--max-context` where that is
-less. A longer `--max-context` keeps the larger of that allowance beside the
-floors of 64K tokens and its own floors, not their sum: up to the context a
-start without it serves, it keeps that start's stores, and past it the
-experts stream what its floors add. Without `--max-context` the stores thus
-come before any context past the first 64K tokens, and a block-sparse target
-serves the longest context the rest holds (below). At a 24 GB M6's budget
-Qwen4-35B-A3B UD-Q4_K_M with its vision weights streams its experts through
-44% of their slots, where the floors of the whole window held them to 37%: on
-a 48 GB M5 Pro held to that budget, decode was 12-14% faster, each token
-reading 18-22% fewer bytes of experts from the SSD. It serves about 727K
-tokens there where the SSD cache's room holds them, and a lone request's KV
-stays in memory up to about 139K tokens, where those floors held 254K; past
-that it goes to the SSD, the first token as early and each token of decode
-up to about 10% slower, the most near 254K. At a 36 GB M5 Max's budget its
-experts load whole and it serves about 950K; on 48 GB Macs nothing moves.
-`--max-context 1M` serves the window on the smaller two, its floors taking
-memory from the experts. A dense target's allowance is
-`--max-context`, so that its experts load
+less. A dense target's allowance is `--max-context`, so that its experts load
 whole wherever that context fits beside them and stream to hold it where it
 does not, or else the first 64K tokens too: its experts load whole only where
 they leave that much context, so a larger budget never serves a shorter one.
@@ -524,13 +499,12 @@ floor is then 85% of its slots; a store at its smallest size is all its floor
 either way, and the weights do not load again.
 
 A block-sparse target serves the window where its floors hold a request of
-that length beside the stores and the SSD cache has room for its KV, and
-otherwise the longest context they hold there, or the KV memory holds if that
-is more. `/status` reports
+that length and the SSD cache has room for its KV, and otherwise the longest
+context they hold, or the KV memory holds if that is more. `/status` reports
 the bounds under `memory_plan.budget.context_bounds`: the model's `window`,
 one request's KV in memory (`resident`), the longest context the floors hold
-beside the stores (`spilled`), the room the SSD cache has for active KV beside
-every lane's state (`disk`) and the `--max-context` asked for (`asked`, 0 for the automatic
+(`spilled`), the room the SSD cache has for active KV beside every lane's
+state (`disk`) and the `--max-context` asked for (`asked`, 0 for the automatic
 context), and in `bound` which one sets the limit (`asked`, `model`, `memory`
 or `disk`). Past 128K tokens a lane's block selection shards through a decode
 scratch (2.1 MB a lane up to 32, 67 MB past them); a start holds it only where
@@ -545,9 +519,7 @@ with `--max-cache-disk 0`. A relaunch keeps its first engine's context
 whatever room the volume has left since: where its plan spills, the cache
 opens however little room the volume has, and each request's commitment
 checks the room as it starts. The plans that size the streamed stores take
-the room the volume leaves when the start begins, before the weights load,
-which moves the stores only where it holds less than the context they are
-sized beside.
+the room the volume leaves when the start begins, before the weights load.
 
 On the Qwen families of a 256K native window, a `--max-context` past it, up to
 the 1,010,000 tokens Qwen validates these models to, turns on YaRN RoPE scaling,
@@ -777,16 +749,14 @@ size with a warning.
 ### Streamed experts
 
 Where memory cannot hold every routed expert of a MoE target beside the
-first 64K tokens of context, or the `--max-context` asked for
-(`--expert-memory auto`, the default,
+context (`--expert-memory auto`, the default,
 [memory and context](#memory-and-context)), or with `--expert-memory SIZE`,
 such as `--expert-memory 16G`, its routed experts stay in their files on the
 SSD, and a store holds as many of them as fit (`ExpertStore`,
 `runtime/model/ExpertStore.hpp`): the weights shrink by the routed experts'
 bytes, and the store counts in their place at its cap
 (`target_weights_bytes` and `host_held_back_bytes`). Under auto its cap is
-all that the plan leaves the experts, and a target whose KV spills serves the
-context the rest holds beside it; it starts at its floor, the chunks
+all that the plan leaves the experts; it starts at its floor, the chunks
 above it released, which it takes as memory allows, and gives memory back
 down to its floor while requests or the Mac need it
 ([memory and context](#memory-and-context)). The floor is every slot when KV
@@ -794,8 +764,7 @@ can spill to the SSD cache, else 85% of them. With `--expert-memory SIZE`
 the store is exactly SIZE bytes, its slots, staging and tables, rounded to
 whole slots and chunks, which startup says where they differ: its cap and
 its floor both, so it neither grows nor gives memory back, and the context
-and KV take the rest of the budget, past the first 64K tokens after an
-automatic PLE table's share. A SIZE below every expert
+and KV take the rest of the budget. A SIZE below every expert
 streams them even where memory holds them all. A store holds at least a
 layer's experts of each format mix and every expert of a layer whose mix no
 other layer shares; the engine refuses a SIZE below that, and `--expert-memory
@@ -1478,19 +1447,14 @@ what memory holds, as a dense target's is.
   up to 1,755 MiB after the last spilling request ends, is among the first to go
   when memory is short, as a cache the model rebuilds. It shares the readers'
   memory with the history staging below, which the plan sets aside the larger
-  of, so a target within the staging of the context the stores are sized
-  beside takes nothing from the expert store. Without `--max-context` that is
-  64K tokens' staging, within the cache's floor: a target takes what it adds
-  above the floor, and the context served beside the store leaves it room.
+  of, so a target within the staging takes nothing from the expert store.
 - A prefill streams each attention layer's history from the SSD cache into
   staging, a layer's pages read whole (36 KiB each) while the previous layer
   runs. A second buffer, which lets the next layer's reads overlap this
   layer's attention, is planned where the readers' memory holds it already,
-  or where what the streamed stores, the floors of the context served and
-  the first 64K tokens of KV leave holds it, those floors holding the 64K
-  tokens where they take more: where a store binds that is nothing, as the
-  context served beside it takes the room; otherwise the buffer takes it from
-  the KV kept resident beyond them.
+  or where what the streamed stores and the first 64K tokens of KV leave
+  holds it: where a store binds that is nothing, and the store keeps the
+  room; otherwise the buffer takes it from the KV kept resident beyond them.
   A request reads nothing back, and takes neither the staging nor the hot
   block cache, until its first pages give memory back.
   A prefill whose history is on the SSD runs alone, and with others waiting

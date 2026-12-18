@@ -971,7 +971,7 @@ void testReusedCheckpointsComeBackOrdinary() {
   };
   require(checkpoints() == std::set<uint64_t>{reused, resumed}, "the checkpoints were not written as such");
   require(process.cache.reuseStoredState(reused), "the checkpoint on disk was not reused");
-  const StateUse use = process.cache.useState(resumed, true);
+  const StateUse use = process.cache.useState(resumed);
   require(checkpoints().empty(), "a checkpoint that became ordinary kept its label until a clean stop");
   Process next(true);
   require(next.adopt(process.kvLabels(), process.stateLabels()).states == 2 &&
@@ -1079,7 +1079,7 @@ void testLowerLimitKeepsCopiesInUse() {
             "the states were not taken back");
     oldest = found.state->kvBlock();
   }
-  const StateUse use = next.cache.useState(oldest, true);
+  const StateUse use = next.cache.useState(oldest);
   next.cache.keepDiskLimit();
   require(measures == 1 && budget->usedBytes() == 2 * kHostPageBytes &&
               next.cache.lookup(promptOfState(1), {}).state &&
@@ -2754,7 +2754,7 @@ void testRefusedDemotionTakesTheLeafBesideCopiesAhead() {
       process.publish(point);
       std::optional<StateUse> use;
       if (holder != Holder::Leased)
-        use.emplace(process.cache.useState(point, true));
+        use.emplace(process.cache.useState(point));
       if (holder != Holder::Running)
         process.cache.endRequest(2);
       prompt.push_back(1);
@@ -2800,7 +2800,7 @@ void testTemporaryPointsWaitForTheirRequests() {
     static_cast<void>(writes.run(0.0, kCopiesDemanded, false));
     const std::vector<uint64_t> used = process.cachePrompt(1, promptOf(1000, 2));
     process.publish(used[1]);
-    StateUse use = process.cache.useState(used[1], true);
+    StateUse use = process.cache.useState(used[1]);
     // A persistent tier's points are heads here, due at once.
     writes.published(used[1], WriteBehind::kMinimumTokens, 0.0, persistent);
     const uint64_t unused = process.cachePrompt(2, promptOf(2000, 1))[0];

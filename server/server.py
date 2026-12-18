@@ -1233,6 +1233,16 @@ class FrontendServer(HTTPServer):
             return unix_socket.PREFIX + self.server_address
         return self.server_address[0]
 
+    @property
+    def local_only(self):
+        """Whether only this Mac reaches it, once bound: on a UNIX socket, or
+        on a loopback address, as its bind resolved --host, so that a name
+        such as localhost that resolves there listens there alone."""
+        return (
+            self.address_family == socket.AF_UNIX
+            or ipaddress.ip_address(self.server_address[0]).is_loopback
+        )
+
     def server_bind(self):
         if self.address_family != socket.AF_UNIX:
             return super().server_bind()
@@ -1506,6 +1516,8 @@ def main():
         if app := os.environ.get("SPLASH_APP_PID"):
             _stop_with(int(app))
         _raise_descriptor_limit()
+        # The requests the server and the engine admit at once.
+        admitted = serve_options.queue_size(args)
         # Bind before loading the tokenizer or model so duplicates fail early.
         # Activate only after the runtime is ready, keeping a partially started
         # service from receiving requests.
@@ -1513,7 +1525,7 @@ def main():
             (args.host, args.port),
             None,
             bind_and_activate=False,
-            request_capacity=serve_options.queue_size(args),
+            request_capacity=admitted,
             allowed_hosts=args.allowed_host,
             api_key=args.api_key,
             webui=not args.no_webui,
@@ -1530,16 +1542,17 @@ def main():
                 "page open in a browser that reaches this server use it",
                 error=True,
             )
-        # The address --host resolves to, as the bind resolved it, decides: a
-        # name such as localhost that resolves to loopback listens there alone.
-        if (
-            args.api_key is None
-            and unix_socket.path(args.host) is None
-            and not ipaddress.ip_address(socket.gethostbyname(args.host)).is_loopback
-        ):
+        if args.api_key is None and not server.local_only:
             print_status(
                 f"Warning · --host {args.host} without --api-key lets any device "
                 "that can reach this server use it",
+                error=True,
+            )
+        if args.queue_size is not None and args.queue_size != admitted:
+            print_status(
+                f"Warning · --queue-size {args.queue_size} admits fewer requests "
+                f"than --max-concurrent-requests {args.max_concurrent_requests} "
+                f"runs; it admits {admitted}",
                 error=True,
             )
         thinking_codec = ThinkingCodec(load_thinking_key())
@@ -1605,7 +1618,7 @@ def main():
             relaunch_command=lambda first: _native_command(
                 args, model_root, first.max_context_tokens, runtime.gpu_share
             ),
-            pending_limit=serve_options.queue_size(args),
+            pending_limit=admitted,
         )
         runtime.on_warming = warming
         runtime.start()

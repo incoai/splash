@@ -2327,7 +2327,8 @@ def run_load(
     clients, each with the traffic of its role by its index in `mix`
     (LOAD_MIXES), sending one request at a time until `minutes` have passed
     and finishing the one it has in flight. Their first requests go
-    LOAD_RAMP_SECONDS / n apart; after each answer a client waits `gap`
+    LOAD_RAMP_SECONDS / n apart, client i's i of those into the run, not
+    before; after each answer a client waits `gap`
     seconds on average, exponentially distributed, or what a refusal's
     Retry-After asks if that is longer, within the load window. An agent
     client runs agent sessions of `turns` turns, each adding the model's
@@ -2342,8 +2343,10 @@ def run_load(
     left unanswered, its client starting the next. Each request ends in one
     record: done, cut, refused, http_error or unanswered (SERVED, FAILED).
     Once the clients are done the run waits for the server to go idle, and
-    the summary (LoadSummary) adds its recovery: how long that took; and,
-    read POOL_TRIM_SECONDS later, past the state pool's trim, the rise of the
+    the summary (LoadSummary) adds its recovery: how long that took
+    (idle_s) and when, in seconds into the run (idle_at), past which its
+    /status samples hold at most the one under way; and, read
+    POOL_TRIM_SECONDS later, past the state pool's trim, the rise of the
     server's request counters from the idle before the load, both idles'
     /status values and what the idle after held beyond the idle before
     (memory_left); then, once the cache's writes have gone quiet
@@ -2418,7 +2421,8 @@ def run_load(
         numbers = itertools.count(n * LOAD_LEVEL_SESSIONS + index, n)
         session = sessions[roles[index]](next(numbers))
         request = next(session)
-        time.sleep(index * LOAD_RAMP_SECONDS / n)
+        first = recorder.start + index * LOAD_RAMP_SECONDS / n
+        time.sleep(max(0.0, first - time.time()))
         while time.time() < end:
             cut = (
                 rng.randrange(LOAD_CUT_CHUNKS)
@@ -2494,12 +2498,13 @@ def run_load(
             ) from error
         finished = time.time()
         wait_idle(port, 0)
-        idle_s = round(time.time() - finished, 2)
         done.set()
+        idle = time.time()
         after = wait_idle(port, POOL_TRIM_SECONDS)
         poller.join(timeout=poll_seconds + 35)
         recovery = {
-            "idle_s": idle_s,
+            "idle_s": round(idle - finished, 2),
+            "idle_at": recorder.seconds(idle),
             "requests": counter_deltas(before, after, REQUEST_COUNTERS, ()),
             "before": load_values(before),
             "after": load_values(after),
