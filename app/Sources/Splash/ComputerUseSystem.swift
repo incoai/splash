@@ -407,8 +407,11 @@ enum ComputerKeys {
 
     /// The key code and modifier flags of a shortcut such as `cmd+shift+t`.
     static func shortcut(_ hotkey: String) throws -> (key: CGKeyCode, flags: CGEventFlags) {
+        // Tokens split on +, spaces and commas, with any JSON array punctuation
+        // (["cmd", "l"]) trimmed: a model may send the shortcut as an array's text.
         let tokens = hotkey.lowercased().split(whereSeparator: { $0 == "+" || $0 == " " || $0 == "," })
-            .map(String.init)
+            .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "[]\"")) }
+            .filter { !$0.isEmpty }
         guard !tokens.isEmpty else {
             throw ComputerUseError(message: "The hotkey tool needs a shortcut such as cmd+l.")
         }

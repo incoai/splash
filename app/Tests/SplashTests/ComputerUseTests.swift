@@ -376,6 +376,8 @@ struct ComputerUseTests {
         // A model may send the shortcut as an array of its parts.
         #expect(try ComputerAction(name: "hotkey", arguments: #"{"keys":["cmd","space"]}"#) == .hotkey("cmd+space"))
         #expect(try ComputerAction(name: "hotkey", arguments: #"{"keys":"cmd+space"}"#) == .hotkey("cmd+space"))
+        // A model may also send the array as text: [\"cmd\", \"l\"].
+        #expect(try ComputerKeys.shortcut("[\"cmd\", \"l\"]") == ComputerKeys.shortcut("cmd+l"))
         #expect(SystemActionExecutor.interfaceLine(role: "AXButton", label: "Save", x: 10, y: 20, width: 30, height: 12)
             == "Button “Save” at (10, 20) size 30×12")
     }
