@@ -213,12 +213,12 @@ TEST_Q8_AIR := $(ENGINE_TEST_BUILD)/q8-paged-kv.air
 # production store routine (the q/k projection's): in the Q8 tests' library
 # and the production-and-test one.
 TEST_ATTENTION_STORE_AIR := $(ENGINE_TEST_BUILD)/attention-store-test.air
-# The codes the decode fold stores of a state (state_code_quad), which the
+# The codes the decode fold stores of a state (state_code_pair), which the
 # state codec's test checks beside the codec's own: in the production-and-test
 # library.
 TEST_STATE_CODEC_AIR := $(ENGINE_TEST_BUILD)/state-codec-test.air
 # The message gate's reference path (message_gate_test.metal), which
-# convolution-mix-kernels checks the fused gates against: in the
+# convolution-mix-kernels checks the gates' kernels against: in the
 # production-and-test library.
 TEST_MESSAGE_GATE_AIR := $(ENGINE_TEST_BUILD)/message-gate-test.air
 TEST_RMS_NORM_EPILOGUE_AIR := $(ENGINE_TEST_BUILD)/rms-norm-epilogue-test.air
@@ -228,10 +228,11 @@ TEST_RMS_NORM_EPILOGUE_AIR := $(ENGINE_TEST_BUILD)/rms-norm-epilogue-test.air
 TEST_KV_NVFP4_AIR := $(ENGINE_TEST_BUILD)/kv-nvfp4-test.air
 TEST_MIX_CONV_PRECISION_AIR := $(ENGINE_TEST_BUILD)/mix-conv-precision-test.air
 TEST_Q8_LIB := $(ENGINE_TEST_BUILD)/q8-paged-kv.metallib
-# Both Q8 tests share the attention kernels, the sparse ones included, and the
-# path commit, beside the tests' store.
+# Both Q8 tests share the attention kernels, a prompt chunk's and the sparse
+# ones included, and the path commit, beside the tests' store.
 TEST_Q8_KERNEL_SOURCES := \
 	runtime/metal/kernels/shared/paged_attention.metal \
+	runtime/metal/kernels/prefill/chunk_attention.metal \
 	runtime/metal/kernels/shared/attention_splits.metal \
 	runtime/metal/kernels/shared/kv_path_commit.metal \
 	runtime/metal/kernels/shared/sparse_attention.metal
@@ -856,6 +857,7 @@ test-engine-metal: $(TEST_METAL_TARGETS)
 	$(METAL_TEST_ENV) $(TEST_ATTENTION_PLAN) $(TEST_PRODUCTION_LIB)
 	$(METAL_TEST_ENV) $(TEST_ATTENTION_VARIANTS) $(TEST_PRODUCTION_LIB)
 	$(METAL_TEST_ENV) $(TEST_RELATIVE_ATTENTION) $(LIB)
+	$(TEST_RELATIVE_ATTENTION) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_KERNEL_SELECTION) --library $(LIB) dev/tests/engine/kernel_selection_golden.txt
 	$(METAL_TEST_ENV) $(TEST_ROPE_TABLES) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_LINEAR_PLAN) $(LIB)
@@ -976,7 +978,7 @@ benchmark-graph-encode: $(TEST_GRAPH_ENCODE_BENCHMARK) $(TEST_METAL_BACKEND_LIB)
 
 # One GGUF projection on both decode tiles at every lane count and K split
 # (the split tiers of runtime/ops/LinearGguf.cpp), or with prefill=R[,R...]
-# on the 128-row prefill tile at each chunk of R rows; the float formats
+# on the bf16 prefill tile at each chunk of R rows; the float formats
 # float-bf16 and float-f32 time the float projection on both float tiles.
 # GGUF_PROJECTION_ARGS passes <fmt[+fmt+fmt]> <N[+N+N]> <K>
 # [none|residual|gateup] [rounds] [prefill=R[,R...]|rows=R[,R...]].

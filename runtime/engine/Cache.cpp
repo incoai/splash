@@ -223,6 +223,8 @@ CacheAdoption Cache::adopt(std::vector<PersistedKv> blocks, std::vector<Persiste
     ++result.dropped;
   }
   recency_.continueAfter(lastUsed);
+  // Nothing says how long ago they were used: idle, until a request uses them.
+  idleSince_ = recency_.value();
   kv_.continueIdsAfter(highestId);
   // A lower limit than the earlier process had takes the oldest copies.
   result.dropped += fitDiskLimit();
@@ -4226,9 +4228,9 @@ bool Cache::freeDiskSpace(bool inUse, bool active, bool ahead, Worth worth) {
   // until one finds room again: the conversations in memory keep older
   // points a restart takes back, or none.
   if (!next && ahead && !std::exchange(quotaFullAhead_, true))
-    logLine("Persistent cache: the SSD cache is full; new restore points of the conversations in memory are not "
-            "written until it has room, and a crash loses what lies past each one's last point on the SSD (a larger "
-            "--max-cache-disk gives room).");
+    logLine("Persistent cache: the SSD cache is full, and no conversation it alone holds has been unused for six "
+            "hours; new restore points of the conversations in memory are not written until it has room, and a crash "
+            "loses what lies past each one's last point on the SSD (a larger --max-cache-disk gives room).");
   if (!next)
     return false;
   const uint64_t id = next->at.id;
@@ -4314,6 +4316,11 @@ Cache::DiskChoice Cache::nextDiskReplacement(bool inUse, bool active, bool ahead
     consider(DiskVictim::StateCopy, states_.diskCandidate(true));
     consider(DiskVictim::KvCopy, kv_.diskCandidate(true));
   }
+  // A copy ahead takes one thing of rank 2: the point idle since idleSince_,
+  // whose conversation has most likely ended, for a point used later.
+  const bool idle = point && point->lastUsed <= idleSince_ && point->lastUsed < worth.lastUse;
+  if (ahead && !next && idle)
+    return {pick(DiskVictim::StateOnly, point)};
   if (next || ahead)
     return {next};
   if (forHistory)
@@ -4669,13 +4676,21 @@ PersistStatus Cache::persist(uint64_t block) {
         continue;
       }
       const auto [parts, into] = copyParts(id, want);
+      // The point is as old as its state, as for the state's own write. A
+      // lookup that was given up leaves the block a step younger, and by the
+      // block's age the point would take its own state's room.
       std::shared_ptr<KvDiskSlot> slot =
-          persistent_ ? acquireDiskSlot(parts, model::DiskBudget::Draw::Cache, false, true, into)
+          persistent_ ? acquireDiskSlot(parts, model::DiskBudget::Draw::Cache, false, true, into,
+                                        {.lastUse = states_.lastUsed(block)})
                       : tier_->acquireSlot(parts, model::DiskBudget::Draw::Cache, into);
       if (!slot)
         return settled(PersistStatus::Refused);
       if (!startKvWrite(id, std::move(slot), parts, into != nullptr, WriteClass::Persist))
         return settled(inFlight ? PersistStatus::Started : PersistStatus::Busy);
+      // Its conversation uses it now, however long ago its block was
+      // published: a demotion would else take the first copies of a point
+      // whose chain began long ago, and break it as it is written.
+      kv_.refreshCopies({&id, 1});
       inFlight = true;
     }
     if (inFlight || !from)

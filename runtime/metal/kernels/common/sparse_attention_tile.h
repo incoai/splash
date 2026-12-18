@@ -36,17 +36,11 @@ constant uint SplashSparseMinimumSplits = SPLASH_SPARSE_MINIMUM_SPLITS;
 constant uint SplashSparseBlockTokens = SPLASH_ATTENTION_BLOCK_TOKENS;
 
 template <typename CacheElement, uint QueryHeadsPerKVHead> struct SplashSparseStep {
-  // INT8 stages 8 KiB for 8 blocks (32 tokens). BF16 and NVFP4 stage 16 KiB
-  // for 8 blocks; with contiguous scores and probabilities (192 B per fused
-  // row), a full tile (SPLASH_ATTENTION_TILE_ROWS * QueryHeadsPerKVHead) fits
-  // in 32 KiB up to 64 fused rows (28.9 KiB), while wider groups step 4 blocks
-  // (8 KiB stage). Keying on the full tile keeps full and split-part tiles on
-  // one reduction step so mixed-sequence dispatches match bit for bit.
+  // 32 tokens, or 16 of a group of twelve staged BF16: there 32 took a 12-core
+  // M6 14-20% more a verify layer at four lanes of 8 rows, if 11-15% less at
+  // four of 16 and at eight, and a 16-core M5 Pro from 5% less to 2% more.
   static constexpr constant uint Blocks =
-      sizeof(typename SplashKvFormat<CacheElement>::Staged) == 1 ||
-              SPLASH_ATTENTION_TILE_ROWS * QueryHeadsPerKVHead <= 64
-          ? 8
-          : 4;
+      sizeof(typename SplashKvFormat<CacheElement>::Staged) == 1 || QueryHeadsPerKVHead <= 8 ? 8 : 4;
   static constexpr constant uint Tokens = Blocks * SplashSparseBlockTokens;
 };
 
@@ -86,10 +80,19 @@ inline uint splash_sparse_history_blocks(uint first_position, uint active_rows) 
          SplashSparseBlockTokens;
 }
 
+// The entries of list `index` of the bound lists, at most its stride, or
+// without a stride (no lists bound) the blocks of the part's history.
+inline uint splash_sparse_list_count(device const uint *counts, uint stride, uint index,
+                                     uint first_position, uint active_rows) {
+  return stride ? min(counts[index], stride) : splash_sparse_history_blocks(first_position, active_rows);
+}
+
 // The scratch of a sparse tile: the step's list entries and precomputed block
 // base pointers (key rows and, for scaled formats, key scales), its staged
 // keys or values [token][dimension] and, for INT8, per-token scales, and the
-// page loop's scores, probabilities and row statistics.
+// page loop's scores, probabilities and row statistics. Each format's holds
+// only what it reads: with INT8's scales in it too, a verify layer of a
+// 16-core M5 Pro took up to 4% longer over NVFP4 and BF16 pages.
 template <typename CacheElement, uint QueryHeadsPerKVHead, uint RowsPerTile, uint HeadDim>
 struct SplashSparseScratch {
   static constexpr constant uint M = RowsPerTile * QueryHeadsPerKVHead;
@@ -145,9 +148,7 @@ struct SplashSparseScratch<SplashKvNvfp4, QueryHeadsPerKVHead, RowsPerTile, Head
 };
 
 // Expands `Tokens` tokens of NVFP4 keys or values from precomputed block base
-// pointers into the BF16 stage: one 16-byte code pair (32 dims) per thread when
-// Tokens * (HeadDim / 32) >= 256, otherwise one 8-byte scale block (16 dims)
-// per thread so all 256 threads stay busy.
+// pointers into the BF16 stage, a 16-byte code pair (32 dimensions) a thread.
 template <uint KVHeads, uint HeadDim, uint Tokens>
 inline void splash_sparse_gather_nvfp4(
     threadgroup bfloat *stage, device const uchar *const threadgroup *key_rows,
@@ -157,48 +158,28 @@ inline void splash_sparse_gather_nvfp4(
   using Format = SplashKvFormat<SplashKvNvfp4>;
   using Bytes = SplashKvPageBytes<KVHeads, HeadDim, SplashKvNvfp4>;
   static_assert(D % (2 * Format::ScaleBlock) == 0, "head dimension is whole NVFP4 scale-block pairs");
-  constexpr uint RowBlocks = D / Format::ScaleBlock;
-  if constexpr (Tokens * RowBlocks <= 256) {
-    for (uint b = thread_index; b < Tokens * RowBlocks; b += 256) {
-      const uint token = b / RowBlocks;
-      const uint slot = token / SplashSparseBlockTokens;
-      const uint block_in_row = b % RowBlocks;
-      uint4 low = 0, high = 0;
-      device const uchar *base_codes = key_rows[slot];
-      if (base_codes) {
-        const uint in_block = token % SplashSparseBlockTokens;
-        device const uchar *row = base_codes + data_delta + ulong(in_block) * Bytes::TokenData;
-        device const uchar *scales = key_scale_rows[slot] + scale_delta + ulong(in_block) * Bytes::TokenScale;
-        const uint2 codes = reinterpret_cast<device const uint2 *>(row)[block_in_row];
-        splash_nvfp4_expand(codes, scales[block_in_row], low, high);
-      }
-      threadgroup uint4 *target = reinterpret_cast<threadgroup uint4 *>(stage + token * D) + 2 * block_in_row;
-      target[0] = low;
-      target[1] = high;
+  constexpr uint RowPairs = D / (2 * Format::ScaleBlock);
+  static_assert(Tokens * RowPairs == 256, "every thread takes a code pair");
+  for (uint p = thread_index; p < Tokens * RowPairs; p += 256) {
+    const uint token = p / RowPairs;
+    const uint slot = token / SplashSparseBlockTokens;
+    const uint pair_in_row = p % RowPairs;
+    uint4 low0 = 0, high0 = 0, low1 = 0, high1 = 0;
+    device const uchar *base_codes = key_rows[slot];
+    if (base_codes) {
+      const uint in_block = token % SplashSparseBlockTokens;
+      device const uchar *row = base_codes + data_delta + ulong(in_block) * Bytes::TokenData;
+      device const uchar *scales = key_scale_rows[slot] + scale_delta + ulong(in_block) * Bytes::TokenScale;
+      const uint4 codes = reinterpret_cast<device const uint4 *>(row)[pair_in_row];
+      const ushort scale_pair = reinterpret_cast<device const ushort *>(scales)[pair_in_row];
+      splash_nvfp4_expand(codes.xy, scale_pair & 0xFFu, low0, high0);
+      splash_nvfp4_expand(codes.zw, scale_pair >> 8, low1, high1);
     }
-  } else {
-    constexpr uint RowPairs = D / (2 * Format::ScaleBlock);
-    for (uint p = thread_index; p < Tokens * RowPairs; p += 256) {
-      const uint token = p / RowPairs;
-      const uint slot = token / SplashSparseBlockTokens;
-      const uint pair_in_row = p % RowPairs;
-      uint4 low0 = 0, high0 = 0, low1 = 0, high1 = 0;
-      device const uchar *base_codes = key_rows[slot];
-      if (base_codes) {
-        const uint in_block = token % SplashSparseBlockTokens;
-        device const uchar *row = base_codes + data_delta + ulong(in_block) * Bytes::TokenData;
-        device const uchar *scales = key_scale_rows[slot] + scale_delta + ulong(in_block) * Bytes::TokenScale;
-        const uint4 codes = reinterpret_cast<device const uint4 *>(row)[pair_in_row];
-        const ushort scale_pair = reinterpret_cast<device const ushort *>(scales)[pair_in_row];
-        splash_nvfp4_expand(codes.xy, scale_pair & 0xFFu, low0, high0);
-        splash_nvfp4_expand(codes.zw, scale_pair >> 8, low1, high1);
-      }
-      threadgroup uint4 *target = reinterpret_cast<threadgroup uint4 *>(stage + token * D) + 4 * pair_in_row;
-      target[0] = low0;
-      target[1] = high0;
-      target[2] = low1;
-      target[3] = high1;
-    }
+    threadgroup uint4 *target = reinterpret_cast<threadgroup uint4 *>(stage + token * D) + 4 * pair_in_row;
+    target[0] = low0;
+    target[1] = high0;
+    target[2] = low1;
+    target[3] = high1;
   }
 }
 

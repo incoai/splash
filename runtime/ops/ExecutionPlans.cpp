@@ -1,10 +1,9 @@
 #include "ops/ExecutionPlans.hpp"
 
+#include "metal/abi/GDN.h"
 #include "metal/abi/Gguf.h"
-#include "ops/BlockResidualMix.hpp"
 #include "ops/DraftSelector.hpp"
 #include "ops/HyperConnection.hpp"
-#include "ops/MessageGate.hpp"
 #include "ops/RelativeAttention.hpp"
 
 #include <algorithm>
@@ -45,7 +44,7 @@ std::string ExecutionPlans::activationsDescription(kv::Layout layout, uint32_t q
     for (const RelativeAttentionVariant &variant : relative)
       queries |= q8q(RelativeAttention::plan(sequence, layout, calibration().attention, linear_.int8Activations(),
                                              RelativeAttention::sequenceWorkspace(layout), variant)
-                         .splitPipeline());
+                         .pipeline());
   }
   std::vector<std::string> paths;
   if (taken_->prefillTile.load(std::memory_order_relaxed))
@@ -64,84 +63,44 @@ std::string ExecutionPlans::activationsDescription(kv::Layout layout, uint32_t q
   return description;
 }
 
-namespace {
-
-// The kernels the relative attention of a prompt chunk of `rows` rows after
-// no history runs over `layout`'s pages, in each of `variants` (a target's
-// layout's, model::QwenHybridLayout::relativeAttention): each dispatch's
-// direct kernel, or its split and reduce; none without variants.
-std::set<std::string> relativeKernels(const ExecutionPlans &plans, std::span<const RelativeAttentionVariant> variants,
-                                      kv::Layout layout, uint32_t rows) {
-  std::set<std::string> kernels;
-  if (variants.empty()) return kernels;
-  const uint32_t pages = (rows + kv::kPageTokens - 1) / kv::kPageTokens;
-  const std::array sequence{PagedAttention::chunkParams(0, rows, pages * kv::kPageTokens, pages)};
-  for (const RelativeAttentionVariant &variant : variants) {
-    const RelativeAttentionPlan plan =
-        RelativeAttention::plan(sequence, layout, plans.calibration().attention, plans.linear().int8Activations(),
-                                RelativeAttention::sequenceWorkspace(layout), variant);
-    for (const RelativeAttentionPlan::Dispatch &dispatch : plan.dispatches()) {
-      if (plan.direct(dispatch)) {
-        kernels.insert(plan.directPipeline());
-      } else {
-        kernels.insert(plan.splitPipeline());
-        kernels.insert(plan.reducePipeline());
-      }
-    }
-  }
-  return kernels;
-}
-
-} // namespace
-
 // A chunk's rows pick its projections' tile, and a tile's height names its
 // kernels (gguf_decode_<format>_m<rows>_*, the register tile's _l<tiles>), so
 // each tile and height a chunk takes is a class, and the prefill tile one
 // more; and a MoE target's expert passes (selectMoe) where neither a class
 // before nor warmup's chunk of the most rows runs their pipelines: the 8-, 32-
-// or 64-row bf16 passes, staged or on the matrix tile, whose down pass compiles
-// the column tiles a threadgroup runs, or the int8 passes. A relative-attention
-// target's chunk picks its attention's kernels by its rows too: after no
-// history a split and a reduce up to 128 rows, and from 129 the direct
-// kernel, its one split reading the chunk's pages (RelativeAttention::plan),
-// over INT8 queries from 225 rows (8 pages) where INT8 pages take them on
-// Apple10 and Apple11. A chunk whose relative attention after no history
-// runs a kernel neither a class before it nor warmup's chunk of the most
-// rows runs starts a class: the direct kernel over bf16 queries, from 129
-// rows, which only a chunk after a short history runs (a fresh 159-token
-// prompt on the 16-core M5 Pro created relative_attention_q8_direct and its
-// _w1023 while it waited, 0.4 ms each from a warm shader cache and 160 ms
-// from a cold one). The chunk of the most rows runs it over INT8 queries
-// and, without them, over bf16 ones, so no class starts at 225 rows (one
-// there took 0.15 s of Inkling-2-Mini's start) nor, where 129 rows' direct
-// kernel is the most rows', at 129. A hyper-connected target's mix norms run
-// a threadgroup per stream of one row, then of two, and past 64 rows a
-// threadgroup a row (HyperConnection::normGroupRows): the first rows of each
-// start a class. Every other
-// kernel a chunk's rows pick today changes once along them (selectFloatTile,
-// a MoE router's among them, a narrow MoE step's in-place gate/up reads, to
-// the device's MoeCalibration::narrowRows, the staged norm, the block
-// residual mix's, a threadgroup
-// a row from BLOCK_RESIDUAL_MIX_QUERY_ROWS + 1 rows (65), Inkling-2-Mini's
-// message gates', message_gate_rows from MessageGate::kFusedRows + 1 (129),
-// and the Neural Engine split, which takes no class's first chunk:
-// AneFfn::kMinimumRows), so a chunk of one row and one of the most take both
-// sides. A class no warmup ran created its kernels while its request waited:
-// 19 s for the 27B's cold 17-row chunk on a 16-core Apple9 plan.
+// or 64-row bf16 passes, staged or on the matrix tile, chained or apart, whose
+// down pass compiles the column tiles a threadgroup runs, an oQh target's on
+// strips of 16 or 32 columns, or the int8 passes. A hyper-connected target's
+// mix norms run a threadgroup per stream of one row, then of two, and past 64
+// rows a threadgroup a row (HyperConnection::normGroupRows): the first rows of
+// each start a class. Every other kernel a chunk's rows pick today is one of
+// two, of which one row takes one and the most rows the other (selectFloatTile,
+// a MoE router's among them, the GDN scan, which runs in blocks from
+// gdnPrefill's rows on, a narrow MoE step's in-place gate/up reads, to
+// MOE_NARROW_ROWS on Apple9, the staged norm, each of the two kernels of a call
+// of Inkling-2-Mini's message gates (MessageGate::plan), its relative attention
+// over bf16 or INT8 queries (RelativeAttention::plan) and the Neural Engine
+// split, which takes no class's first chunk: AneFfn::kMinimumRows), so a chunk
+// of one row and one of the most take both sides. A class no warmup ran created
+// its kernels while its request waited: 19 s for the 27B's cold 17-row chunk on
+// a 16-core Apple9 plan. The prefill tile's kernels at other rows than its
+// chunks' a start's graphs name too (CommandGraph::prepareAlternates).
 std::vector<uint32_t> ExecutionPlans::prefillRowClasses(std::optional<std::pair<MoeShape, uint32_t>> moe,
-                                                        std::span<const RelativeAttentionVariant> relativeAttention,
-                                                        kv::Layout kvLayout, bool hyperNorms) const {
+                                                        bool hyperNorms) const {
   std::vector<uint32_t> first;
-  std::tuple<LinearTile, uint32_t, uint32_t> last{};
-  // The relative attention's kernels warmup's chunks run after no history,
-  // and the expert passes by what names their pipelines: the most rows' and
-  // those of the classes so far.
-  std::set<std::string> warmed = relativeKernels(*this, relativeAttention, kvLayout, SPLASH_PREFILL_TOKEN_BUDGET);
+  // The projections' tiles and heights, a row group's, of the classes so far:
+  // Apple9's row groups come back to a height fewer rows ran (stagedRowGroups).
+  std::set<std::pair<LinearTile, uint32_t>> heights;
+  uint32_t lastNorm = 0;
+  // The expert passes by what names their pipelines: those of warmup's chunk
+  // of the most rows and of the classes so far.
   const auto expertPasses = [&](uint32_t rows) {
     const MoeConfig c = moe ? selectMoe(calibration(), linear_.int8Activations(), StepKind::Prefill, moe->first,
                                         moe->second, rows)
                             : MoeConfig{};
-    return std::tuple{c.expertTile, c.int8Passes, c.matrixTile, c.downColumnTiles};
+    // The int8 down pass runs one column tile or several in one pipeline.
+    const uint8_t downTiles = c.int8Passes ? 1 : c.downColumnTiles;
+    return std::tuple{c.expertTile, c.int8Passes, c.matrixTile, c.chainedPasses, downTiles, c.trellisWide};
   };
   std::set warmedPasses{expertPasses(SPLASH_PREFILL_TOKEN_BUDGET)};
   for (uint32_t rows = 1; rows <= SPLASH_PREFILL_TOKEN_BUDGET; ++rows) {
@@ -150,24 +109,23 @@ std::vector<uint32_t> ExecutionPlans::prefillRowClasses(std::optional<std::pair<
     // Only the staged, register and matrix tiles' kernels are named by their height.
     const bool named =
         tile == LinearTile::GgufStaged || tile == LinearTile::GgufRegister || tile == LinearTile::GgufMatrix;
-    const std::tuple key{tile, named ? plan.storageRows() : 0, hyperNorms ? hyperNormGroupRows(rows) : 0u};
-    const std::set<std::string> kernels = relativeKernels(*this, relativeAttention, kvLayout, rows);
+    const bool height = heights.emplace(tile, named ? plan.storageRows() / plan.rowGroups() : 0).second;
+    const uint32_t norm = hyperNorms ? hyperNormGroupRows(rows) : 0u;
     const auto passes = expertPasses(rows);
-    if (first.empty() || key != last || !std::ranges::includes(warmed, kernels) || !warmedPasses.contains(passes)) {
+    if (height || norm != lastNorm || !warmedPasses.contains(passes)) {
       first.push_back(rows);
-      warmed.insert(kernels.begin(), kernels.end());
       warmedPasses.insert(passes);
     }
-    last = key;
+    lastNorm = norm;
   }
   return first;
 }
 
 // A step's rows pick its projections' tile and height as a chunk's do
-// (prefillRowClasses), and past the decode tiles' 128 rows each tile of the
-// prefill tile's GGUF_PREFILL_ROWS starts a class, which reads the weights
-// once more (from 129, 257 and 385 rows), on Apple9 after the staged tile's row
-// groups (stagedRowGroups: from 129, 145, 161 and 193), or where its
+// (prefillRowClasses), and past the decode tiles' 128 rows each 128 rows of the
+// prefill tile start a class, for its time, which grows with every 16 (from 129,
+// 257 and 385 rows), on Apple9 after the staged tile's row groups
+// (stagedRowGroups: each count of rows those store, up to 192), or where its
 // projections take the int8 decode tiles each of their row groups of 32 (from
 // 129, 161 and so on), which up to 128 rows start no class the staged tile's
 // heights do not; a
@@ -176,16 +134,14 @@ std::vector<uint32_t> ExecutionPlans::prefillRowClasses(std::optional<std::pair<
 // accelerator's, the sooner the more columns the projection has
 // (floatTileRows), so that past the decode tiles' rows each 64-row tile starts
 // a class on Apple10 and Apple11 (from 129, 193, 257, 321, 385 and 449 rows);
-// and a MoE target's plan (selectMoe): its expert tile (32-row tiles once its
-// rows' routes outnumber its experts), its K partitions, its passes chained up
-// to the decode tiles' rows and on the matrix tile past them
-// (MoeConfig::matrixTile), its down threadgroups of several column tiles from
-// the rows that keep the cores busy so (downColumnTiles), and its router's
-// float tile, and whether the step is narrow (MoePlan::narrow). Its message
-// gates' kernels compute a group of rows of the least power of two that holds
-// a step's (MessageGate::groupRows), past 128 rows tiled with the prefill tile's
-// first class, its block residual mixes run a threadgroup a row past 64 rows
-// (BlockResidualMix::rowKernels), and its hyper-connection mix norms a
+// and a MoE target's plan (selectMoe): on the staged tile its expert tile
+// (32-row tiles once its rows' routes outnumber its experts) and whether the
+// step is narrow (MoePlan::narrow), its passes chained up to the decode tiles'
+// rows and apart past them, on the matrix tile its down threadgroups of several
+// column tiles from the rows that keep the cores busy so (downColumnTiles), and
+// its router's float tile and the way that one's grid lies (floatRowsFirst).
+// The kernels of a call of its message gates change once along the rows, both
+// passes' at one (MessageGate::plan), and its hyper-connection mix norms run a
 // threadgroup per stream of one row, of two once the rows outnumber the GPU's
 // cores, and past 64 rows a threadgroup a row (HyperConnection::normGroupRows).
 // The matrix tile's time steps at every 16 rows past 64 inside these classes,
@@ -198,24 +154,40 @@ std::vector<uint32_t> ExecutionPlans::prefillRowClasses(std::optional<std::pair<
 // start 6 to 18 s longer; a line between the classes' ends took 0.7% fewer.
 std::vector<uint32_t> ExecutionPlans::decodeRowClasses(uint32_t mostRows,
                                                        std::optional<std::pair<MoeShape, uint32_t>> moe,
-                                                       DecodeRowKernels kernels, uint32_t lanes) const {
+                                                       DecodeRowKernels kernels) const {
   if (mostRows > SPLASH_MAXIMUM_STEP_ROWS)
     throw std::invalid_argument("a decode step holds at most SPLASH_MAXIMUM_STEP_ROWS rows");
-  if (!lanes || lanes > SPLASH_MAXIMUM_BATCH_WIDTH)
-    throw std::invalid_argument("a decode step takes one to the most lanes");
+  // The message gates' kernels of a step's rows (the accelerators', and the
+  // slices' tiles), by the calls a layer makes of them, its mixer's three
+  // gates and its FFN's one, in either format of their weights.
+  using GateKernels = std::array<std::pair<bool, bool>, 4>;
+  const auto gateKernels = [&](uint32_t rows) {
+    GateKernels names;
+    size_t index = 0;
+    for (const uint32_t format : {QuantizedSegment::kFloat32, uint32_t{GGUF_FMT_BF16}})
+      for (const uint32_t gates : {3u, 1u}) {
+        const MessageGatePlan plan = messageGate(format, gates, rows);
+        names[index++] = {plan.matrix, plan.slices > 1};
+      }
+    return names;
+  };
   // A unit of one rotation block the int8 decode tiles take, whose plan's
   // storage rows name their row groups where it runs them.
   const UnitFormats int8Unit{.registerTakes = false, .decodeInt8Takes = true};
   std::vector<uint32_t> first;
-  std::tuple<LinearTile, uint32_t, uint32_t, uint32_t, MoeConfig, bool, uint32_t, bool, uint32_t, uint32_t> last{};
+  std::tuple<LinearTile, uint32_t, uint32_t, uint32_t, MoeConfig, bool, GateKernels, uint32_t> last{};
   for (uint32_t rows = 1; rows <= mostRows; ++rows) {
-    // Past the staged tile's rows a projection of two threadgroups a core, whose tile changes wherever a narrower one's
-    // does (bf16Projection).
-    const uint32_t columns = rows > kMaximumStagedRows ? 2 * calibration().cores * GGUF_TILE_COLUMNS : GGUF_TILE_COLUMNS;
-    const LinearPlan plan = decodeLinear_.plan({{columns, GGUF_TILE_COLUMNS}, rows});
+    const LinearPlan plan = decodeLinear_.plan({{GGUF_TILE_COLUMNS, GGUF_TILE_COLUMNS}, rows});
     const LinearTile tile = plan.configuration().tile;
-    const bool named = tile == LinearTile::GgufStaged || tile == LinearTile::GgufRegister ||
-                       tile == LinearTile::GgufMatrix || tile == LinearTile::GgufPrefill;
+    const bool named =
+        tile == LinearTile::GgufStaged || tile == LinearTile::GgufRegister || tile == LinearTile::GgufMatrix;
+    // Past the decode tiles' rows an oQh projection computes whole halves of the prefill tile (trellisStorageRows) where
+    // the staged tile's row groups hold whole 8 rows or 16: a target of such ones prices a class at a half alone.
+    const bool halves = kernels.trellis && tile == LinearTile::GgufStaged && rows > kMaximumDecodeTileRows;
+    const uint32_t tileRows = halves                            ? trellisStorageRows(rows, true)
+                              : named                           ? plan.storageRows()
+                              : tile == LinearTile::GgufPrefill ? (rows + kMaximumStagedRows - 1) / kMaximumStagedRows
+                                                                : 0;
     const LinearWorkload rotated{{GGUF_TILE_COLUMNS, GGUF_ROTATION_BLOCK}, rows};
     const LinearConfig int8 = kernels.decodeInt8 ? selectProjection(calibration(), decodeLinear_.int8Activations(),
                                                                     StepKind::Decode, rotated, int8Unit)
@@ -223,20 +195,27 @@ std::vector<uint32_t> ExecutionPlans::decodeRowClasses(uint32_t mostRows,
     MoeConfig config{};
     if (moe)
       config = selectMoe(calibration(), linear_.int8Activations(), StepKind::Decode, moe->first, moe->second, rows);
-    const std::tuple key{tile, named ? plan.storageRows() : 0,
+    const std::tuple key{tile, tileRows,
                          int8.decodeInt8 ? Linear::plan(rotated, int8, FloatOutput::BFloat16).storageRows() : 0,
                          floatTileRows(calibration().floatTile, rows), config,
                          moe && MoE::plan(moe->first, rows, config).narrow(),
-                         kernels.messageGates ? MessageGate::groupRows(rows) : 0u,
-                         kernels.blockResidualMixes && BlockResidualMix::rowKernels(rows),
-                         kernels.relativeAttention
-                             ? RelativeAttention::decodeTileRows(StepRows{lanes, rows, SPLASH_TARGET_VERIFY_ROWS})
-                             : 0u,
+                         kernels.messageGates ? gateKernels(rows) : GateKernels{},
                          kernels.hyperNorms ? hyperNormGroupRows(rows) : 0u};
     if (first.empty() || key != last) first.push_back(rows);
     last = key;
   }
   return first;
+}
+
+std::vector<uint32_t> ExecutionPlans::betweenRowClasses(bool trellis) const {
+  std::vector<uint32_t> between;
+  if (!calibration().projection.fineStagedRows) return between;
+  for (const auto &[first, last] : {std::pair{kMaximumRegisterRows + 1, kMostFineGroupRows},
+                                    {kMostFineGroupRows + 1, trellis ? kMaximumDecodeTileRows : kMaximumFineStagedRows}})
+    for (uint32_t rows = stagedTileRows(first, true) + 1; stagedTileRows(rows, true) < stagedTileRows(last, true);
+         rows = stagedTileRows(rows, true) + 1)
+      between.push_back(rows);
+  return between;
 }
 
 AttentionPlan ExecutionPlans::attention(std::span<const kv::ChunkedPrefillParams> sequences, uint32_t queryHeads,
@@ -264,8 +243,18 @@ uint32_t ExecutionPlans::gdnDecodeSimdgroups(const GdnShape &shape, uint32_t lan
   return GDN::decodeSimdgroups(shape, lanes, calibration().cores, calibration().gdn.ownCoreSimdgroups);
 }
 
+GdnPrefillPlan ExecutionPlans::gdnPrefill() const {
+  const GdnKernelCalibration &gdn = calibration().gdn;
+  return {std::max(2 * SPLASH_GDN_BLOCK_ROWS, gdn.prefillBlockRowsPerCore * calibration().cores),
+          gdn.prefillAccelerators};
+}
+
 uint32_t ExecutionPlans::hyperNormGroupRows(uint32_t rows) const {
   return HyperConnection::normGroupRows(rows, calibration().cores, calibration().hyperNorm.rowThreadgroupsPerCore);
+}
+
+MessageGatePlan ExecutionPlans::messageGate(uint32_t formatId, uint32_t gates, uint32_t rows) const {
+  return MessageGate::plan(calibration(), formatId, gates, rows);
 }
 
 MoePlan ExecutionPlans::moe(MoeShape shape, uint32_t routerFormat, uint32_t rows, StepKind step) const {

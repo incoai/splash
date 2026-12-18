@@ -38,10 +38,10 @@ constexpr bool registerBoundsHold(const RegisterBoundary &boundary) noexcept {
   return true;
 }
 static_assert(kApple9Projection.prefillDecodeTileRows >= kMaximumDecodeTileRows &&
-                  kApple9Projection.prefillDecodeTileRows <= kMaximumStagedRows &&
+                  kApple9Projection.prefillDecodeTileRows <= kMaximumFineStagedRows &&
                   kApple10Projection.prefillDecodeTileRows >= kMaximumDecodeTileRows &&
                   kApple10Projection.prefillDecodeTileRows <= kMaximumStagedRows,
-              "a prefill chunk's decode tiles hold one row group's rows at least and two at most");
+              "a prefill chunk's decode tiles hold one row group's rows at least and their row groups' at most");
 static_assert(registerBoundsHold(kApple9Projection.decodeRegister) &&
                   registerBoundsHold(kApple10Projection.decodeRegister) &&
                   registerBoundsHold(kApple11Projection.decodeRegister),
@@ -62,14 +62,14 @@ constexpr uint32_t kLeastWeightBits16 = [] {
 }();
 
 // The split count doubles while some tier asks (TierLaw).
-uint32_t tierSplits(uint32_t n, uint32_t k, uint32_t cores, std::span<const SplitTier> tiers) {
+uint32_t tierSplits(uint32_t n, uint32_t k, uint32_t cores, const TierLaw &law) {
   const uint64_t grid = n / GGUF_TILE_COLUMNS;
   uint32_t splits = 1;
   const auto asks = [&](const SplitTier &t) {
     return splits < t.splits && grid * splits < uint64_t{t.threadgroupsPerCore} * cores &&
            k / (2 * splits) >= t.inputs;
   };
-  while ((k / 32) % (2 * splits) == 0 && std::any_of(tiers.begin(), tiers.end(), asks)) splits *= 2;
+  while ((k / 32) % (2 * splits * law.partitionSteps) == 0 && std::ranges::any_of(law.tiers, asks)) splits *= 2;
   return splits;
 }
 
@@ -98,22 +98,32 @@ constexpr uint64_t trellisBytesInFlight(uint32_t bits16, bool staged) noexcept {
   return uint64_t{trellis_tile_threads(staged) / 32} * 16 * 64 * bits16 / (16 * 8);
 }
 
-// The split of a matrix tile's grid that keeps `bytes` in flight unsplit on a
-// device of `bytesPerSecond` (MatrixLaw).
-uint32_t lawSplits(const MatrixLaw &law, uint64_t bytes, uint32_t k, uint64_t bytesPerSecond) {
-  const uint64_t need = bytesPerSecond / 1'000'000 * law.latencyNanoseconds / 1'000;
+// The fewest partitions of `k` inputs at which `have` a partition reach
+// `need`, or the most `law` allows.
+uint32_t splitsFrom(const MatrixLaw &law, uint64_t have, uint64_t need, uint32_t k) {
   uint32_t splits = 1;
-  while (splits < law.maximumSplits && bytes * splits < need && k / (2 * splits) >= law.partitionInputs &&
+  while (splits < law.maximumSplits && have * splits < need && k / (2 * splits) >= law.partitionInputs &&
          (k / 32) % (2 * splits) == 0)
     splits *= 2;
   return splits;
 }
 
-// The matrix tile's split of a unit of `bits16` sixteenths of a bit per
-// weight (MatrixLaw); a unit of no known bits as the most a format stores.
-uint32_t matrixSplits(const MatrixLaw &law, uint32_t n, uint32_t k, uint32_t bits16, uint64_t bytesPerSecond) {
-  return lawSplits(law, n / GGUF_COLUMN_COLUMNS * matrixBytesInFlight(bits16 ? bits16 : kMostWeightBits16), k,
-                   bytesPerSecond);
+// The split of a matrix tile's grid that keeps `bytes` in flight unsplit on a
+// device of `bytesPerSecond` (MatrixLaw).
+uint32_t latencySplits(const MatrixLaw &law, uint64_t bytes, uint32_t k, uint64_t bytesPerSecond) {
+  return splitsFrom(law, bytes, bytesPerSecond / 1'000'000 * law.latencyNanoseconds / 1'000, k);
+}
+
+// The matrix tile's split of a plan of `rows` rows of a unit of `bits16`
+// sixteenths of a bit per weight (MatrixLaw): one row group's by the bytes its
+// grid keeps in flight, a unit of no known bits as the most a format stores;
+// several groups', whose products take longer than the weights they share, by
+// the threadgroups it gives the cores.
+uint32_t matrixSplits(const MatrixLaw &law, LinearWorkload w, uint32_t bits16, uint32_t cores, uint64_t bytesPerSecond) {
+  const auto [n, k] = w.matrix;
+  const uint32_t tiles = n / GGUF_COLUMN_COLUMNS, groups = matrixRowGroups(w.rows).groups;
+  if (groups > 1) return splitsFrom(law, uint64_t{2} * tiles * groups, uint64_t{3} * cores, k);
+  return latencySplits(law, tiles * matrixBytesInFlight(bits16 ? bits16 : kMostWeightBits16), k, bytesPerSecond);
 }
 
 // The waves of a dispatch of `groups` threadgroups of a staged tile on
@@ -144,12 +154,10 @@ uint64_t stagedTime(uint64_t groups, uint32_t steps, uint32_t splits, uint32_t r
 // may run in one pass), and passes, of least time; ties keep fewer
 // partitions, then one pass. A `wide` unit's tile saturates from
 // law.wideSaturating threadgroups per core. The law tells the pass modes
-// apart only where a last wave falls below its floor (the 27B pair's 17
-// one-pass threadgroups per core on a 32-core M5 Max: the 17th runs a second
-// wave alone, 333 us against 245 in two passes). Elsewhere it ties, and one
-// pass takes up to 22% less time in 133 of the 152 tied cases measured. Below
-// ProjectionCalibration::onePassFromCores a pair runs two passes whatever the
-// law.
+// apart only where a last wave falls below its floor. Elsewhere it ties, and
+// one pass took up to 22% less time in 133 of the 152 tied cases measured, of
+// MLX 4-bit pairs. Below ProjectionCalibration::onePassFromCores a pair runs
+// two passes whatever the law.
 SplitChoice waveSplits(const WaveLaw &law, uint32_t n, uint32_t k, uint32_t rows, uint32_t bits16, uint32_t cores,
                        Passes passes, bool wide) {
   const uint32_t tileRows = stagedTileRows(rows);
@@ -157,7 +165,7 @@ SplitChoice waveSplits(const WaveLaw &law, uint32_t n, uint32_t k, uint32_t rows
   if (wide) tile.saturating = law.wideSaturating;
   SplitChoice best;
   uint64_t least = UINT64_MAX;
-  for (uint32_t splits = 1; splits <= law.maximumSplits && (k / 32) % splits == 0 &&
+  for (uint32_t splits = 1; splits <= law.maximumSplits && stagedTakesSplits(k, splits) &&
                             (splits == 1 || k / splits >= law.partitionInputs);
        splits *= 2) {
     const uint32_t steps = k / 32 / splits;
@@ -185,17 +193,18 @@ bool registers(const RegisterBoundary &boundary, FormatClass formatClass, uint32
          4 * columnTiles * tiles < uint64_t{boundary.belowQuarters[size_t(formatClass)][tiles - 1]} * cores;
 }
 
-// The staged tile's configuration of `rows` rows. A plan of two row groups
-// (stagedRowGroups) splits as the tile of a group's rows over twice its
+// The staged tile's configuration of `rows` rows. A plan of several row groups
+// (stagedRowGroups) splits as the tile of a group's rows over as many times its
 // columns: its grid's threadgroups, each storing its group's partials, which
-// the laws count. Past those the int8 decode tiles alone take it, at its
-// most rows' configuration.
+// the laws count. Past the tile's most rows the int8 decode tiles alone take
+// it, at its most rows' configuration.
 LinearConfig staged(const ProjectionCalibration &p, uint32_t n, uint32_t k, uint32_t rows, uint32_t bits16,
                     uint32_t cores, Passes passes) {
-  const StagedRowGroups groups = stagedRowGroups(std::min(rows, kMaximumStagedRows));
+  const bool fine = p.fineStagedRows;
+  const StagedRowGroups groups = stagedRowGroups(std::min(rows, fine ? kMaximumFineStagedRows : kMaximumStagedRows), fine);
   const SplitChoice choice = splitsFor(p.stagedSplits, groups.groups * n, k, groups.groups > 1 ? groups.rows : rows,
                                        bits16, cores, passes);
-  return {.tile = LinearTile::GgufStaged, .splits = choice.splits, .oneGateUpPass = choice.onePass};
+  return {.tile = LinearTile::GgufStaged, .splits = choice.splits, .oneGateUpPass = choice.onePass, .fineRows = fine};
 }
 
 // Whether one unsplit lane of `tiles` column tiles of `bits16` sixteenths of
@@ -229,7 +238,8 @@ LinearConfig stagedProjection(const KernelCalibration &calibration, StepKind ste
   const uint32_t cores = calibration.cores;
   const uint32_t tiles = tableTiles(w.rows);
   const bool gateUp = w.epilogue == LinearEpilogue::GateUp,
-             onePass = gateUp && unit.oneFormat && cores >= p.onePassFromCores && w.rows <= kMaximumPairRows;
+             onePass = gateUp && unit.oneFormat && unit.decodeInt8Takes && cores >= p.onePassFromCores &&
+                       w.rows <= kMaximumPairRows;
   if (unit.registerTakes &&
       registers(p.decodeRegister, unit.formatClass, tiles, (onePass ? 2 : 1) * uint64_t{n / GGUF_TILE_COLUMNS},
                 cores))
@@ -249,38 +259,36 @@ LinearConfig stagedProjection(const KernelCalibration &calibration, StepKind ste
   return config;
 }
 
-// A dense GGUF projection's configuration in bf16 activations. A plan of more
-// rows than `step`'s decode tiles hold (decodeTileRows) runs the prefill tile
-// unsplit, but for a decode step's: on the matrix tile it stays there up to
-// its law's rows of the unit's decode work and inputs (matrixDecodeRows), and
-// on a device without that tile (Apple9) it runs up to
-// kMaximumStagedDecodeRows the staged tile's row groups, unsplit too, whose
-// rows are the prefill tile's bits, but past kNarrowStagedDecodeRows only
-// where they are two threadgroups a core or more. On the decode tiles, a plan
-// runs the column tile at up to GGUF_COLUMN_ROWS rows; else the matrix tile
-// where the device's row has it (ProjectionCalibration::matrixSplits), K holds
-// a group for each of its simdgroups and the unit takes no int8 decode tile,
-// in its row groups (matrixRowGroups), a gate/up pair in two passes, splitting
-// by its law; else the register or staged tile (stagedProjection), a plan of
-// more rows than one staged tile holds the staged tile's two row groups.
+// Whether a unit's plans of K inputs run the matrix tile and the prefill tile
+// by prefillTakes: the device's row has the first
+// (ProjectionCalibration::matrixSplits), and K holds a group for each of its
+// simdgroups. A unit the int8 decode tiles take (rotated PQ2_0) keeps the staged
+// and register tiles, which host those tiles, in either activations: the matrix
+// tile runs bf16 activations alone, unmeasured against them.
+bool runsMatrix(const ProjectionCalibration &p, uint32_t k, const UnitFormats &unit) noexcept {
+  return p.matrixSplits && k / 32 >= GGUF_COLUMN_SPLITS && !unit.decodeInt8Takes;
+}
+
+// A dense GGUF projection's configuration in bf16 activations. Where its unit
+// takes the matrix tile (runsMatrix), a plan of one or two rows runs the column
+// tile, and of more the prefill tile, unsplit, where that takes it
+// (prefillTakes), else the matrix tile in its row groups (matrixRowGroups), a
+// gate/up pair in two passes, splitting by its law, whether a decode step's or
+// a prompt chunk's. Any other unit's plan of at most `step`'s decode tile rows
+// (decodeTileRows) runs the column tile at up to GGUF_COLUMN_ROWS rows and else
+// the register or staged tile (stagedProjection), past one staged tile's rows
+// its row groups, and of more the prefill tile; and so does one of several
+// tensors past one of Apple9's staged tiles, whose row groups would take a
+// dispatch a tensor.
 LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step, LinearWorkload w,
                             const UnitFormats &unit, std::span<const UnitFormats> pairTensors) {
   const auto [n, k] = w.matrix;
   const ProjectionCalibration &p = calibration.projection;
   const uint32_t cores = calibration.cores;
-  // A unit the int8 decode tiles take (rotated PQ2_0) keeps the staged and
-  // register tiles, which host those tiles, in either activations: the matrix
-  // tile runs bf16 activations alone, unmeasured against them.
-  const bool matrix = p.matrixSplits && k / 32 >= GGUF_COLUMN_SPLITS && !unit.decodeInt8Takes;
-  const bool decode = step == StepKind::Decode;
-  const uint32_t mostRows = matrix && decode ? matrixDecodeRows(*p.matrixSplits, unit.decodeWork, k)
-                                             : decodeTileRows(p, step);
-  if (w.rows > mostRows) {
-    const bool staged = decode && !p.matrixSplits && w.rows <= kMaximumStagedDecodeRows &&
-                        (w.rows <= kNarrowStagedDecodeRows ||
-                         n / GGUF_TILE_COLUMNS * stagedRowGroups(w.rows).groups >= 2 * cores);
-    return {.tile = staged ? LinearTile::GgufStaged : LinearTile::GgufPrefill};
-  }
+  const bool matrix = runsMatrix(p, k, unit);
+  if ((matrix ? prefillTakes(calibration, w.rows, w.matrix, unit) : w.rows > decodeTileRows(p, step)) ||
+      (p.fineStagedRows && unit.fused && w.epilogue == LinearEpilogue::None && w.rows > kMostFineGroupRows))
+    return {.tile = LinearTile::GgufPrefill};
   const bool gateUp = w.epilogue == LinearEpilogue::GateUp;
   // A plan of at most GGUF_COLUMN_ROWS rows runs the column tile, which reads
   // them alone, a gate/up pair of one format in one pass: the staged and
@@ -294,7 +302,7 @@ LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step,
             .oneGateUpPass = gateUp};
   if (matrix)
     return {.tile = LinearTile::GgufMatrix,
-            .splits = matrixSplits(*p.matrixSplits, n, k, unit.weightBits16, calibration.memoryBytesPerSecond)};
+            .splits = matrixSplits(*p.matrixSplits, w, unit.weightBits16, cores, calibration.memoryBytesPerSecond)};
   return stagedProjection(calibration, step, w, unit, pairTensors);
 }
 
@@ -303,12 +311,10 @@ LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step,
 // and formats do: a prefill chunk's, with int8 activations on, on a device
 // whose row has prefillInt8 (Apple10, Apple11). A decode step's never,
 // whatever its rows: a request's decode keeps bf16 activations however many
-// requests share its step, its rows past one decode tile's 64 (five to eight
-// lanes) on the decode tiles' row groups, past those (decodeTileRows,
-// matrixDecodeRows) on the bf16 prefill tile, and on the bf16 expert passes. A
-// decode step rounds where its units take the int8 decode tiles at any of its
-// rows: a rotated PQ2_0 (Ternary-Bonsai) unit at every plan of 16 rows or
-// more (decodeInt8).
+// requests share its step, at any rows on the tiles of bf16Projection, and on
+// the bf16 expert passes. A decode step rounds where its units take the int8
+// decode tiles at any of its rows: a rotated PQ2_0 (Ternary-Bonsai) unit at
+// every plan of 16 rows or more (decodeInt8).
 bool int8PrefillPaths(const KernelCalibration &calibration, Int8Activations int8Activations,
                       StepKind step) noexcept {
   return int8Activations == Int8Activations::On && calibration.projection.prefillInt8 && step == StepKind::Prefill;
@@ -331,12 +337,25 @@ bool decodeInt8(const ProjectionCalibration &p, StepKind step, LinearWorkload w,
 
 } // namespace
 
-// A decode step's up to the staged tile's two row groups (stagedRowGroups),
-// past which bf16Projection says which of its plans stay on the matrix tile
-// and on Apple9's staged tile; a prefill chunk's up to its device row's
-// prefillDecodeTileRows.
+// A prefill chunk's up to its device row's prefillDecodeTileRows, a decode
+// step's up to the staged tile's row groups at least (stagedRowGroups).
 uint32_t decodeTileRows(const ProjectionCalibration &p, StepKind step) noexcept {
-  return step == StepKind::Decode ? kMaximumStagedRows : p.prefillDecodeTileRows;
+  return step == StepKind::Decode ? std::max(kMaximumStagedRows, p.prefillDecodeTileRows) : p.prefillDecodeTileRows;
+}
+
+// By the last rows of the plan's class of a decode step's rows
+// (ExecutionPlans::decodeRowClasses: the staged tile's heights up to 128 rows,
+// then every 64), so that no class holds both tiles.
+bool prefillTakes(const KernelCalibration &calibration, uint32_t rows, LinearMatrix matrix,
+                  const UnitFormats &unit) noexcept {
+  const MatrixLaw &law = *calibration.projection.matrixSplits;
+  const uint32_t most = rows <= kMaximumStagedRows ? stagedTileRows(rows) : (rows + 63) / 64 * 64;
+  const bool deep = matrix.inputSize >= law.deepInputs;
+  if (most <= std::max(kMatrixGroupRows, deep ? law.rowsPerByte * unit.weightBits16 / 128 : 0)) return false;
+  const uint32_t whole = gguf_prefill_most_whole_groups(most), groups = gguf_prefill_groups(most, whole);
+  const bool light = deep && (unit.lightDecode || !whole) && groups > 1;
+  return uint64_t{matrix.outputSize / GGUF_TILE_COLUMNS} * groups >=
+         uint64_t{light ? law.lightFromThreadgroups : law.prefillFromThreadgroups} * calibration.cores;
 }
 
 bool decodeInt8TakesSplits(uint32_t k, uint32_t splits) noexcept {
@@ -347,7 +366,8 @@ UnitFormats unitFormats(std::span<const Projection *const> projections) noexcept
   UnitFormats unit;
   FormatClassifier classes;
   uint32_t bits = 0, count = 0;
-  bool decodeInt8 = true, prefillInt8 = true, quantized = false;
+  bool decodeInt8 = true, prefillInt8 = true;
+  uint32_t quantized = 0;
   for (const Projection *p : projections) {
     if (!p) continue;
     bits += p->shape().weightBits16, ++count;
@@ -355,12 +375,14 @@ UnitFormats unitFormats(std::span<const Projection *const> projections) noexcept
       if (s.isFloat()) continue;
       unit.registerTakes &= quant_register_tensor(s.formatId, s.inputSize);
       classes.add(s.formatId);
-      unit.decodeWork = std::max(unit.decodeWork, decodeWork(s.formatId));
+      unit.lightDecode &= lightDecode(s.formatId);
       decodeInt8 &= static_cast<bool>(p->rotation) && quant_decode_int8_format(s.formatId);
       prefillInt8 &= quant_prefill_int8_format(s.formatId);
-      quantized = true;
+      ++quantized;
     }
   }
+  unit.fused = count == 1 && quantized > 1 && projections.front()->destination == FloatOutput::BFloat16 &&
+               !projections.front()->planOutputs();
   unit.decodeInt8Takes = quantized && decodeInt8;
   unit.prefillInt8Takes = quantized && prefillInt8;
   unit.formatClass = classes.formatClass();
@@ -376,7 +398,7 @@ UnitFormats unitFormats(std::span<const Projection *const> projections) noexcept
 
 UnitFormats unitFormats(const ProjectionShape &shape) noexcept {
   return {.formatClass = shape.formatClass,
-          .decodeWork = shape.decodeWork,
+          .lightDecode = shape.lightDecode,
           .registerTakes = shape.registerFormats,
           .weightBits16 = shape.weightBits16,
           .decodeInt8Takes = shape.rotated && shape.decodeInt8Formats,
@@ -385,7 +407,7 @@ UnitFormats unitFormats(const ProjectionShape &shape) noexcept {
 
 SplitChoice splitsFor(const SplitLaw &law, uint32_t n, uint32_t k, uint32_t rows, uint32_t bits16, uint32_t cores,
                       Passes passes) noexcept {
-  if (const TierLaw *tiers = std::get_if<TierLaw>(&law)) return {tierSplits(n, k, cores, tiers->tiers), false};
+  if (const TierLaw *tiers = std::get_if<TierLaw>(&law)) return {tierSplits(n, k, cores, *tiers), false};
   const WaveLaw &wave = std::get<WaveLaw>(law);
   return waveSplits(wave, n, k, rows, bits16 ? bits16 : kMostWeightBits16, cores, passes, bits16 >= wave.wideBits16);
 }
@@ -393,16 +415,13 @@ SplitChoice splitsFor(const SplitLaw &law, uint32_t n, uint32_t k, uint32_t rows
 // The configuration in bf16 activations (bf16Projection), then with int8
 // activations on the plan's last choice: a plan of more rows than one tile
 // holds runs the int8 prefill tile, unsplit, where its work takes the int8
-// prefill paths and the tile takes the unit (1.13-2.4x less time than the bf16
-// tiles over the 27B's shapes at 65-2048 rows on a 32-core M5 Max, a 16-core
-// M5 Pro and a 12-core M6; with Q8_0 units on it, Inkling-2-Mini's and
-// Qwen3.6-35B-A3B's GGUF prefills 0.4-4.1% less on a 20-core M5 Pro), and a staged
-// plan runs the int8 decode tiles where they take the unit and its plan
-// (decodeInt8), at the plan's storage rows, splits and passes; a plan past the
-// decode tiles' rows, where they take it, on the staged tile's configuration
-// of its rows, which is that of 128 (stagedRowGroups): a decode step's of a
-// rotated PQ2_0 unit, which so keeps int8 activations however many lanes
-// share its step.
+// prefill paths and the tile takes the unit (kApple10Projection's prefillInt8
+// has its timings), and a staged plan runs the int8 decode tiles where they
+// take the unit and its plan (decodeInt8), at the plan's storage rows, splits
+// and passes; a plan past the decode tiles' rows, where they take it, on the
+// staged tile's configuration of its rows, which is that of 128
+// (stagedRowGroups): a decode step's of a rotated PQ2_0 unit, which so keeps
+// int8 activations however many lanes share its step.
 LinearConfig selectProjection(const KernelCalibration &calibration, Int8Activations int8Activations, StepKind step,
                               LinearWorkload w, const UnitFormats &unit, std::span<const UnitFormats> pairTensors) {
   const LinearConfig config = bf16Projection(calibration, step, w, unit, pairTensors);
@@ -430,9 +449,9 @@ LinearConfig trellisProjection(const KernelCalibration &calibration, LinearWorkl
   const auto [n, k] = w.matrix;
   if (w.rows > kMaximumDecodeTileRows) return {.tile = LinearTile::GgufPrefill, .splits = 1};
   return {.tile = LinearTile::GgufMatrix,
-          .splits = lawSplits(p.matrixSplits.value_or(kMatrixLaw),
-                              n / TRELLIS_OUTPUT_BLOCK * trellisBytesInFlight(bits16, trellisStaged(calibration)), k,
-                              calibration.memoryBytesPerSecond)};
+          .splits = latencySplits(p.matrixSplits.value_or(kMatrixLaw),
+                                  n / TRELLIS_OUTPUT_BLOCK * trellisBytesInFlight(bits16, trellisStaged(calibration)),
+                                  k, calibration.memoryBytesPerSecond)};
 }
 
 // The plan of the shape's flags; where the register tile may run (it runs a
@@ -444,26 +463,30 @@ LinearConfig trellisProjection(const KernelCalibration &calibration, LinearWorkl
 // rises with the rows (a split's partials grow with its rows alone, the same
 // in either pass mode);
 // and a gate/up pair of one format, which its shape does not tell from one of
-// two, in one pass: on the column tile at the rows that holds, else on the
-// staged one-pass tile where it may and that holds its rows. With int8
-// activations on, a unit the int8 decode tiles take also has each staged
-// configuration's int8 form where decodeInt8 takes it at its splits, or at the
-// most fewer that keep whole PQ2_0 blocks, as a plan of the unit's own bits per
-// weight may split; past the decode tiles' rows, where its plans stage in int8
-// alone (selectProjection), the int8 form of its rows' staged configuration,
-// whose row groups grow with the rows.
+// two, in one pass: on the column tile at the rows that holds, else, a rotated
+// PQ2_0 one, on the staged one-pass tile where it may and that holds its rows.
+// With int8 activations on, a unit the int8 decode tiles take also has each
+// staged configuration's int8 form where decodeInt8 takes it at its splits, or
+// at the most fewer that keep whole PQ2_0 blocks, as a plan of the unit's own
+// bits per weight may split; past the decode tiles' rows, where its plans stage
+// in int8 alone (selectProjection), the int8 form of its rows' staged
+// configuration, whose row groups grow with the rows.
 std::vector<LinearConfig> decodeConfigurations(const KernelCalibration &calibration, Int8Activations int8Activations,
                                                StepKind step, LinearWorkload w, const UnitFormats &unit) {
   const ProjectionCalibration &p = calibration.projection;
   const uint32_t cores = calibration.cores, n = w.matrix.outputSize, k = w.matrix.inputSize;
   std::vector<LinearConfig> configurations{bf16Projection(calibration, step, w,
-                                                          {.decodeWork = unit.decodeWork,
+                                                          {.lightDecode = unit.lightDecode,
                                                            .registerTakes = unit.registerTakes,
                                                            .decodeInt8Takes = unit.decodeInt8Takes},
                                                           {})};
   // The column and matrix tiles at the most splits, a unit of the fewest bits
   // per weight; the matrix tile runs every plan it takes, but for the one-pass
-  // pair's on the column tile.
+  // pair's on the column tile. Past its first row group it or the prefill tile
+  // does, by the bits of the unit's weights and by what the other tensor of a
+  // pair holds (prefillTakes), neither of which the flags tell: both.
+  if (runsMatrix(p, k, unit) && w.rows > kMatrixGroupRows)
+    configurations = {{.tile = LinearTile::GgufMatrix}, {.tile = LinearTile::GgufPrefill}};
   if (configurations.front().tile == LinearTile::GgufColumn)
     configurations.front().splits = columnSplits(p.columnSplits, n, k, kLeastWeightBits16, cores);
   if (w.epilogue == LinearEpilogue::GateUp && w.rows <= GGUF_COLUMN_ROWS)
@@ -472,12 +495,16 @@ std::vector<LinearConfig> decodeConfigurations(const KernelCalibration &calibrat
                               .oneGateUpPass = true});
   if (configurations.front().tile == LinearTile::GgufMatrix) {
     configurations.front().splits =
-        matrixSplits(*p.matrixSplits, n, k, kLeastWeightBits16, calibration.memoryBytesPerSecond);
+        matrixSplits(*p.matrixSplits, w, kLeastWeightBits16, cores, calibration.memoryBytesPerSecond);
     return configurations;
   }
   if (registers(p.decodeRegister, FormatClass::FourBitsOrMore, tableTiles(w.rows), n / GGUF_TILE_COLUMNS, cores))
     configurations.push_back(staged(p, n, k, w.rows, 0, cores, Passes::Two));
-  if (w.epilogue == LinearEpilogue::GateUp && cores >= p.onePassFromCores && w.rows <= kMaximumPairRows)
+  // One of several tensors may run the prefill tile where the shape's stages.
+  const LinearConfig fused = bf16Projection(calibration, step, w, {.lightDecode = unit.lightDecode, .fused = true}, {});
+  if (fused.tile == LinearTile::GgufPrefill && fused != configurations.front()) configurations.push_back(fused);
+  if (w.epilogue == LinearEpilogue::GateUp && unit.decodeInt8Takes && cores >= p.onePassFromCores &&
+      w.rows <= kMaximumPairRows)
     configurations.push_back(staged(p, n, k, w.rows, 0, cores, Passes::One));
   if (int8Activations == Int8Activations::On && unit.decodeInt8Takes) {
     const std::vector<LinearConfig> stagedForms =
@@ -491,12 +518,49 @@ std::vector<LinearConfig> decodeConfigurations(const KernelCalibration &calibrat
   return configurations;
 }
 
-uint32_t prefillColumns(const KernelCalibration &calibration, uint32_t rows, uint32_t columns, uint32_t k) noexcept {
-  const uint64_t groups = uint64_t{(rows + GGUF_PREFILL_ROWS - 1) / GGUF_PREFILL_ROWS} * (columns / GGUF_TILE_COLUMNS);
-  return k % GGUF_PREFILL_NARROW_STEP == 0 &&
-                 groups < uint64_t{calibration.projection.narrowPrefillWaves} * calibration.cores
-             ? GGUF_PREFILL_NARROW_COLUMNS
-             : GGUF_TILE_COLUMNS;
+// The fewest groups that compute no padding fragment, or short ones alone where
+// those would leave cores idle, for their more threadgroups
+// (kPrefillWholeFromThreadgroups).
+uint32_t prefillWholeGroups(const KernelCalibration &calibration, uint32_t rows, uint32_t columns) noexcept {
+  const uint32_t whole = gguf_prefill_most_whole_groups(rows);
+  const uint64_t threadgroups = uint64_t{columns / GGUF_TILE_COLUMNS} * gguf_prefill_groups(rows, whole);
+  return threadgroups < uint64_t{kPrefillWholeFromThreadgroups} * calibration.cores ? 0 : whole;
+}
+
+namespace {
+
+// What the matmuls of the bf16 prefill tile ask of the memory for `format`
+// weights that every whole row group reads anew, in percent of what it
+// delivers; 0 on a device that reports no rate.
+uint64_t prefillMemoryDemand(const KernelCalibration &calibration, uint32_t format) noexcept {
+  if (!calibration.memoryBytesPerSecond) return 0;
+  const uint64_t weightGroups = calibration.cores * calibration.projection.operationsPerSecond /
+                                (uint64_t{2} * GGUF_PREFILL_GROUP_ROWS * 32);
+  return 100 * weightGroups * quant_plane_bytes(format) / calibration.memoryBytesPerSecond;
+}
+
+} // namespace
+
+uint32_t prefillWalk(const KernelCalibration &calibration, uint32_t format, uint32_t groups) noexcept {
+  const uint64_t demand = prefillMemoryDemand(calibration, format);
+  return groups <= (demand >= 200 ? 4U : demand >= 100 ? 3U : 2U) ? groups : 2;
+}
+
+// Weights that outrun the memory two groups side by side, and those that do by
+// one and that the caches do not hold for the next. Those of fewer than 8 bits
+// have no such kernels: the most any asks for, 6-bit ones 103% of what a 12-core
+// M6 delivers, lost nothing on stages of their own.
+bool prefillSharesStage(const KernelCalibration &calibration, uint32_t format, uint32_t rows, uint32_t columns,
+                        uint32_t k) noexcept {
+  const SharedStageLaw &law = calibration.projection.prefillSharedStage;
+  const uint64_t demand = prefillMemoryDemand(calibration, format);
+  const uint32_t groups = gguf_prefill_groups(rows, gguf_prefill_most_whole_groups(rows));
+  const uint32_t tiles = (rows + GGUF_PREFILL_SHARED_ROWS - 1) / GGUF_PREFILL_SHARED_ROWS;
+  const bool again = demand >= 200 ? groups > law.ownGroups
+                                   : demand >= 100 && k / 32 * quant_plane_bytes(format) > law.cachedRowBytes &&
+                                         groups > 2 * tiles;
+  return again && quant_wide_format(format) &&
+         uint64_t{tiles} * (columns / GGUF_TILE_COLUMNS) >= uint64_t{law.fromThreadgroups} * calibration.cores;
 }
 
 // By K: 4 row tiles to 2048 inputs, 8 past them and 16 from the calibration's
@@ -556,6 +620,10 @@ uint32_t floatTileRows(const FloatTileCalibration &calibration, uint32_t rows) n
   return calibration.neuralAccelerator && rows >= calibration.minimumRows ? (rows + 63) / 64 : 0;
 }
 
+bool floatRowsFirst(const FloatTileCalibration &calibration, uint32_t rows, uint32_t inputSize) noexcept {
+  return uint64_t{rows} * inputSize * sizeof(uint16_t) >= calibration.rowsFirstFromBytes;
+}
+
 uint32_t moeRouterFormat(std::span<const BlockMoeWeights *const> blocks) noexcept {
   // Routers per format, F32 counted one past the GGUF formats.
   std::array<uint32_t, GGUF_FMT_COUNT + 1> routers{};
@@ -579,18 +647,27 @@ bool moeInt8Experts(const MoeShape &shape, std::span<const BlockMoeWeights *cons
   });
 }
 
-// The experts run the staged tile, or the matrix tile below: against the
-// register tile, a 35B-shaped layer takes 16-42% less time on a 10-core M4 at one to four
-// decode lanes of random routes; Apple9 GPUs of 11 to 40 cores are
-// unmeasured. Plans run 8-row tiles while a step's routes average at most one
-// row per expert (rows * topK <= experts), where 8- and 32-row tiles take the
-// same time, and 32-row tiles beyond, which stream an expert's weights once
-// for up to 32 of its rows (its tiles run 8-, 16- or 32-row matmuls by their
-// live rows, moe_live_rows). A decode step of four 16-row lanes routes up to
-// 64 x topK times: past the experts, on 32-row tiles, from 33 rows of the
-// 35B's and 122B's (top 8 of 256), 43 of Flint's (6 of 256) and 52 of
-// Qwen3.8-Flash-Next's (10 of 512); either tile's grouped rows are the
-// step's routes (MoeScratch). The router's float tile follows
+bool moeGridLookupExperts(std::span<const BlockMoeWeights *const> blocks) noexcept {
+  size_t lookups = 0;
+  for (const BlockMoeWeights *block : blocks)
+    for (const BlockExpertProjection *projection : {&block->gate, &block->up, &block->down})
+      lookups += gridLookup(projection->routed.formatId);
+  return 2 * lookups > 3 * blocks.size();
+}
+
+// On Apple10 and Apple11 the experts of every step run the matrix tile (below);
+// on Apple9, and on every GPU in a target of oQh experts, the staged one:
+// against the register tile, a 35B-shaped layer takes 16-42% less time on a
+// 10-core M4 at one to four decode lanes of random routes; Apple9 GPUs of 11 to
+// 40 cores are unmeasured. Its plans run 8-row tiles while a step's routes
+// average at most one row per expert (rows * topK <= experts), where 8- and
+// 32-row tiles take the same time, and 32-row tiles beyond, which stream an
+// expert's weights once for up to 32 of its rows (its tiles run 8-, 16- or
+// 32-row matmuls by their live rows, moe_live_rows). A decode step of four
+// 16-row lanes routes up to 64 x topK times: past the experts, on 32-row tiles,
+// from 33 rows of the 35B's and 122B's (top 8 of 256), 43 of Flint's (6 of 256)
+// and 52 of Qwen3.8-Flash-Next's (10 of 512); either tile's grouped rows are
+// the step's routes (MoeScratch). The router's float tile follows
 // selectFloatTile by its rows' format.
 //
 // A prefill chunk on the staged passes whose routes average
@@ -606,10 +683,9 @@ bool moeInt8Experts(const MoeShape &shape, std::span<const BlockMoeWeights *cons
 // tile holds 32 rows (GGUF_PREFILL_INT8_ROWS), and the matrix tile keep 32-row
 // tiles.
 //
-// The passes of 32-row tiles that run apart on bf16 rows, a prefill chunk's and
-// a decode step's past the decode tiles' 64 rows, run the matrix tile on
-// Apple10 and Apple11 (MoeConfig::matrixTile), a target's of oQh experts
-// excepted: its lanes load each route's row where the step holds it, so no
+// Every step of bf16 rows, a prefill chunk's as a decode step's, runs the
+// matrix tile on Apple10 and Apple11 (MoeConfig::matrixTile), a target's of oQh
+// experts excepted: its lanes load each route's row where the step holds it, so no
 // gather writes a row a route first (75 MB at the 35B's 2,048 rows) for every
 // column tile to read back. Routes of real prompts, one layer of the 35B's
 // shape against the staged passes, at 64, 256, 512, 1,024 and 2,048 rows:
@@ -627,6 +703,23 @@ bool moeInt8Experts(const MoeShape &shape, std::span<const BlockMoeWeights *cons
 // the matrix tile over gathered rows took 3% more at 2,048 rows and 45% at 64
 // on a 10-core M4.
 //
+// Up to MoeCalibration::matrixChainedRows (256) rows, of grid lookups
+// gridChainedRows (16 on Apple10, 8 on Apple11), its gate/up and down passes
+// run in one dispatch (MoeConfig::chainedPasses), where the down pass's
+// threadgroups start beside the gate/up pass's last ones. Against the staged
+// tile's passes, which a decode step of up to 64 rows ran chained, a layer of
+// the 35B's shape, its rows blocks of 8 of different texts as lanes hold them,
+// took between 6% less and 2% more time at 1 to 16 rows, 1.5% less on average,
+// and 1-13% less at 20 to 64 in five sets of 3- to 8-bit formats on a 32-core
+// M5 Max, between 9% less and 2% more, 4% less on average, and 1-18% less on a
+// 16-core M5 Pro, and between 3% less and 1% more and 1-4% less on a 12-core
+// M6. In IQ2_XS with IQ3_XXS it took 2-9% less at 1 to 16 rows, but 2-6% (2-6
+// us) more at 2 to 4, and 7-14% less at 20 to 64 on the M5 Max, 3-14% and
+// 11-18% less on the M5 Pro, and 2-7% and 14-19% less on the M6. A prefill
+// chunk of up to 64 rows, whose staged passes ran apart, took 1-14% less in the
+// former on the M5 Max and 2-12% on the M6, and in the latter 5-23% and 5-21%
+// up to 32 rows.
+//
 // Where the full tiles of the step's routes launch 256 down threadgroups a core
 // or more (from 911 rows of the 35B on 32 cores, 342 on 12), each runs four
 // column tiles in turn, of experts of at most MoeCalibration::wideDownInputs
@@ -642,134 +735,79 @@ bool moeInt8Experts(const MoeShape &shape, std::span<const BlockMoeWeights *cons
 // to 5% less in Q4_K with Q5_K, within 2% either way in Q2_K and Q3_K.
 //
 // A chunk's experts run the int8 passes where its dense projections run the
-// int8 prefill tile (int8PrefillPaths: a prefill chunk's, int8 activations
-// on, Apple10 and Apple11; more rows than the decode tiles' 64) and the
-// blocks' experts take the passes (MoeShape::int8Experts: af4g64 or af5g64,
-// not Q8_0, which the dense tile alone takes), once its routes average
-// kInt8PassRoutesPerExpert (6) or more an expert: the quantity that drives
-// the passes' cost, not the chunk's rows. Below it the int8 passes are not
-// shorter in every run, as the int8 tile runs both 16-row fragments of an
-// expert's tile whatever its live rows, where the staged passes run 8-, 16-
-// or 32-row matmuls by live rows. gguf-moe-benchmark int8, af4g64 experts,
-// random routes, int8 against staged ms a layer, two runs each on a 32-core
-// M5 Max and a 20-core M5 Pro, the 35B's shape (top 8 of 256) and
-// Flash-Next's (top 10 of 512): up to 5 routes an expert from 3% shorter to
-// 0.7% longer on the M5 Max (the 35B's 4, 1.005 and 1.007; Flash-Next's 3.1,
-// 1.004 twice), 0.3-5.7% shorter on the M5 Pro; from 6 on shorter in every
-// run, by 0.7-3.0% on the M5 Max and 1.5-8.2% on the M5 Pro at 6 to 12, 4-6%
-// at 16 and 15-21% at the 35B's 2,048 rows (64). So the 35B and the 122B (8
-// of 256) take them from 192 rows, Flint (6 of 256) from 256 and Flash-Next
-// (10 of 512) from 308. Those staged passes were not yet the matrix tile,
-// against which the same benchmark has the int8 passes take 8-18% more time
-// from 192 to 1,024 rows of the 35B's shape and as long at 2,048 on a 32-core
-// M5 Max; on a 12-core M6 a real prompt's routes take them 1% less to 5% more.
-// The rule stands as it was: moving it changes outputs.
+// int8 prefill tile (int8PrefillPaths: a prefill chunk's, int8 activations on,
+// Apple10 and Apple11; more rows than the decode tiles' 64) and the blocks'
+// experts take the passes (MoeShape::int8Experts: af4g64 or af5g64, not Q8_0,
+// which the dense tile alone takes), once its routes average
+// kInt8PassRoutesPerExpert (6) or more an expert: the quantity that drives the
+// passes' cost, not the chunk's rows. The 35B and the 122B (8 of 256) take them
+// from 192 rows, Flint (6 of 256) from 256 and Flash-Next (10 of 512) from 308.
+// At 192 and 256 rows they take as long as the bf16 plan (2% more on a 32-core
+// M5 Max, as long to 3% less on a 12-core M6 and, against the passes apart on a
+// 16-core M5 Pro, 5% less to 8% more from run to run, in af4g64), and with more
+// routes an expert less: a layer of the 35B's shape on a prompt's routes 4-10%
+// less in af4g64 and up to 8% less in af5g64 at 512 rows, 9-18 and 4-13% at
+// 1,024, and 19-22 and 8-16% at 2,048 on the three. A later start would serve
+// one of them at another's cost.
 MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Activations, StepKind step,
                     const MoeShape &shape, uint32_t routerFormat, uint32_t rows, MoeChaining chaining) noexcept {
   const uint64_t routes = uint64_t{rows} * shape.expertsPerToken;
   MoeConfig config;
   config.ggufRouterTile = selectFloatTile(calibration, rows, shape.experts, routerFormat);
+  config.routerRowsFirst = floatRowsFirst(calibration.floatTile, rows, shape.hiddenSize);
   config.int8Passes = shape.int8Experts && int8PrefillPaths(calibration, int8Activations, step) &&
                       rows > kMaximumDecodeTileRows && routes >= uint64_t{kInt8PassRoutesPerExpert} * shape.experts;
-  // A step of at most the device's narrow rows reads its rows in place
-  // (MoeCalibration::narrowRows, MoePlan::narrow), and a decode step of more
-  // rows than an 8-row tile holds, up to them (a verify block on Apple10 and
-  // Apple11), runs 16-row tiles: an expert takes at most one route a row, so
-  // each expert's routes are one tile and its weights are read once, where
-  // 8-row tiles read them again for each further 8 routes (a block's rows
-  // route alike).
-  config.narrowRows = calibration.moe.narrowRows;
-  const bool matrix = calibration.moe.matrixTile && !shape.trellisExperts && !config.int8Passes;
-  config.expertTile = step == StepKind::Decode && rows > uint32_t(MoeExpertTile::M8) && rows <= config.narrowRows
-                          ? MoeExpertTile::M16
-                      : routes <= shape.experts ? MoeExpertTile::M8
-                      : step == StepKind::Prefill && !config.int8Passes && !matrix &&
+  // The int8 passes and the matrix tile's: 32-row tiles that read the step's
+  // rows in place.
+  if (config.int8Passes || (calibration.moe.matrixTile && !shape.trellisExperts)) {
+    config.expertTile = MoeExpertTile::M32;
+    config.matrixTile = !config.int8Passes;
+    config.narrowRows = 0;
+    const uint32_t downColumns = shape.hiddenSize / GGUF_TILE_COLUMNS;
+    config.chainedPasses = config.matrixTile && chaining == MoeChaining::On &&
+                           rows <= (shape.gridLookupExperts ? calibration.moe.gridChainedRows
+                                                            : calibration.moe.matrixChainedRows) &&
+                           downColumns <= MOE_CHAINED_MAX_DOWN_COLUMNS;
+    // A down threadgroup's walk of K is short against its start: where the
+    // grid keeps the cores busy anyway, each runs several column tiles in turn.
+    const uint64_t downThreadgroups =
+        uint64_t{rows} * shape.routesPerToken() / uint32_t(MoeExpertTile::M32) * downColumns;
+    if (!config.chainedPasses && shape.expertIntermediateSize <= calibration.moe.wideDownInputs &&
+        downThreadgroups >= uint64_t{calibration.moe.wideDownFromThreadgroups} * calibration.cores)
+      config.downColumnTiles = kMoeDownColumnTiles;
+    return config;
+  }
+  // A step of at most 8 rows reads them in place (MoePlan::narrow). Apple9
+  // multiplies on the FP32 pipe that dequantizes, so its longer steps gather
+  // their routed rows, the same bits: Qwen3.6-35B-A3B UD-Q4_K_M's 16-row decode
+  // step took 19.18 ms so against 20.10 in place on 16-row tiles (80-core M3
+  // Ultra).
+  config.expertTile = routes <= shape.experts ? MoeExpertTile::M8
+                      : step == StepKind::Prefill &&
                               routes >= uint64_t{calibration.moe.wideTileRoutes} * shape.experts
                           ? MoeExpertTile::M64
                           : MoeExpertTile::M32;
-  // A decode step's pass on 8-row tiles splits K by its grid's threadgroups a
-  // core (MoeCalibration): gate/up's of intermediate / 32 column tiles a tile,
-  // down's of hidden / 64. Its tiles are the step's distinct experts,
-  // E (1 - (1 - k / E)^rows) where its rows route independently (a verify
-  // block's route fewer), and the shared slices' tiles.
-  const MoePartitionLaw &law = calibration.moe.partitions;
-  if (step == StepKind::Decode && config.expertTile == MoeExpertTile::M8 && law.waves) {
-    const double tiles =
-        shape.experts * (1.0 - std::pow(1.0 - double(shape.expertsPerToken) / shape.experts, rows)) +
-        shape.sharedSlices * double((rows + 7) / 8);
-    const auto partitions = [&](uint32_t columns) -> uint8_t {
-      const double perCore = columns * tiles / calibration.cores;
-      return perCore < law.occupancy.saturating ||
-                     (perCore > double(law.fromWaves) * law.occupancy.resident &&
-                      perCore <= double(law.waves) * law.occupancy.resident)
-                 ? 2
-                 : 1;
-    };
-    config.gateUpPartitions = partitions(shape.expertIntermediateSize / GGUF_STAGED_COLUMNS);
-    config.downPartitions = partitions(shape.hiddenSize / GGUF_TILE_COLUMNS);
-  }
   // A decode step of at most the decode tiles' rows (kMaximumDecodeTileRows,
-  // 64) chains its passes in one dispatch where a kernel runs
-  // its tiles: 8 rows in one or two K partitions, both passes alike, or 16 or
-  // 32 in one (MoeConfig::chainedPasses). The down pass's threadgroups then
-  // start beside the gate/up pass's tail. On the 35B
-  // UD-Q4_K_M's shape and formats, rows routed as a verify block's (pooled;
-  // gguf-moe-benchmark chained), 40 layers took 0.54, 0.87 and 1.48 ms less a
-  // cycle at 8, 12 and 16 rows on a 16-core M5 Pro, 0.58, 0.87 and 0.86 on a
-  // 20-core M5 Pro, 0.68, 0.69 and 1.00 on a 32-core M5 Max, 0.50, 0.51 and
-  // 0.69 on a 12-core M6 and 0.68, 0.50 and 0.24 on a 10-core M4 (whose steps
-  // past 8 rows gather onto 8-row tiles). Its decode cycles took 2.9-3.1%
-  // less wall time on the M5 Max at 8 and 16 rows a lane, 4K and 32K tokens
-  // of context, and on the 16-core M5 Pro 3.2% and 2.7% at 16 rows, 1.4% and
-  // about 1% at 8 (decode-profile, one lane, ABBA, the same output digests).
-  // Past a verify block's rows, lanes' steps gather onto 8-row tiles up to
-  // the routes an expert set holds (32 rows of the 35B) and onto 32-row ones
-  // past them, and chain as well: on the 35B's 40 layers, verify routes in
-  // lanes of 8 rows (gguf-moe-benchmark chainstream), 24 and 32 rows took
-  // 0.61 and 0.54 ms less a cycle on a 32-core M5 Max, 0.52 and 0.46 on a
-  // 16-core M5 Pro, 0.49 and 0.41 on a 12-core M6 and 0.47 and 0.09 +- 0.20
-  // on a 10-core M4; 48 and 64 rows 1.19 and 1.32, 1.01 and 1.03, 1.26 and
-  // 1.47, 2.88 and 1.77. An 8-row tile step chains up to 32 rows: past them
-  // (Qwen3.8-Flash-Next's 33 to 51, 10 routes a row of 512 experts) its
-  // passes chained took 0.19-0.97 ms more a cycle at 48 rows on the M6 and
-  // the 16-core M5 Pro, and on the M5 Max 0.23 more with random routes and
-  // 0.10 less pooled (gguf-moe-benchmark chained).
-  // Where the partition law splits the two passes differently (on Apple10:
-  // the 35B's gate/up in one partition and down in two at 2 rows, Flash-Next's
-  // and the 122B's in two and one at 8 rows on the M5 Pros), both take the
-  // down pass's partitions and chain, which beat the passes apart in their
-  // own: on the 35B UD-Q4_K_M's 40 layers, verify routes in lanes of 8 rows
-  // (gguf-moe-benchmark chainstream), a step of 2 rows took 0.19 ms less a
-  // cycle on a 32-core M5 Max (0.07 in one partition) and 0.40 on a 20-core
-  // M5 Pro (0.32 in one); the Max's step of one row, gate/up in two and down
-  // in one, 0.08 less (0.10 in two). gguf-moe-benchmark chained, the passes
-  // chained against the law's apart, Flash-Next's 8-row step on a 16-core M5
-  // Pro: 0.67 and 0.80 ms less (pooled and random routes).
-  const bool chainable = chaining == MoeChaining::On && step == StepKind::Decode && rows <= kMaximumDecodeTileRows &&
-                         !config.int8Passes &&
-                         (config.expertTile == MoeExpertTile::M16 || config.expertTile == MoeExpertTile::M32 ||
-                          (config.expertTile == MoeExpertTile::M8 && rows <= uint32_t(MoeExpertTile::M32))) &&
+  // 64) chains its passes here too. On the 35B UD-Q4_K_M's shape and formats 40
+  // layers took 0.68, 0.50 and 0.24 ms less a cycle at 8, 12 and 16 rows routed
+  // as a verify block's (pooled; gguf-moe-benchmark chained) on a 10-core M4,
+  // and at 24, 32, 48 and 64 rows of verify routes in lanes of 8 rows 0.47,
+  // 0.09 +- 0.20, 2.88 and 1.77. On 8-row tiles it chains up to 32 rows: past
+  // them (Qwen3.8-Flash-Next's 33 to 51, 10 routes a row of 512 experts) the
+  // passes chained took 0.19-0.97 ms more a cycle at 48 rows on a 12-core M6 and
+  // a 16-core M5 Pro, which then ran them; Apple9 is unmeasured there.
+  config.chainedPasses = chaining == MoeChaining::On && step == StepKind::Decode && rows <= kMaximumDecodeTileRows &&
+                         (config.expertTile == MoeExpertTile::M32 || rows <= uint32_t(MoeExpertTile::M32)) &&
                          shape.hiddenSize / GGUF_TILE_COLUMNS <= MOE_CHAINED_MAX_DOWN_COLUMNS;
-  if (chainable) config.gateUpPartitions = config.downPartitions;
-  config.chainedPasses = chainable;
-  config.matrixTile = matrix && config.expertTile == MoeExpertTile::M32 && !config.chainedPasses;
-  // A down threadgroup's walk of K is short against its start: where the grid
-  // keeps the cores busy anyway, each runs several column tiles in turn.
-  const uint64_t downThreadgroups = uint64_t{rows} * shape.routesPerToken() / uint32_t(MoeExpertTile::M32) *
-                                    (shape.hiddenSize / GGUF_TILE_COLUMNS);
-  if (config.matrixTile && shape.expertIntermediateSize <= calibration.moe.wideDownInputs &&
-      downThreadgroups >= uint64_t{calibration.moe.wideDownFromThreadgroups} * calibration.cores)
-    config.downColumnTiles = kMoeDownColumnTiles;
-  // A trellis block's passes (ops/MoE.cpp addTrellisExperts) gather every step, in one K partition, apart, on the
-  // tiles of whole 16-row fragments: a decode step's 8-row tiles become 16-row ones, which hold each expert's routes
-  // of up to 16 rows as one tile.
+  // A trellis block's passes (ops/MoE.cpp addTrellisExperts) gather every step, apart, on the tiles of whole 16-row
+  // fragments: a decode step's 8-row tiles become 16-row ones, which hold each expert's routes of up to 16 rows as
+  // one tile.
   if (shape.trellisExperts) {
     config.trellisStaged = trellisStaged(calibration);
     config.narrowRows = 0;
-    config.int8Passes = false;
     config.chainedPasses = false;
-    config.gateUpPartitions = config.downPartitions = 1;
     if (config.expertTile == MoeExpertTile::M8) config.expertTile = MoeExpertTile::M16;
+    config.trellisWide = config.expertTile == MoeExpertTile::M32 && rows >= calibration.moe.trellisWideRows;
   }
   return config;
 }

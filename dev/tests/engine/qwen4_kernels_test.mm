@@ -735,7 +735,7 @@ void hyperMixUpTest(MetalBackend &backend, bool exact) {
         for (const uint32_t rows : kStepRows) {
           const std::vector<ops::LinearConfig> step = planned(*policy, up, rows);
           const ops::LinearConfig own = policy->plan(up, rows).configuration();
-          const bool staged = own.tile == ops::LinearTile::GgufStaged, apart = staged && rows <= ops::kNarrowStagedDecodeRows;
+          const bool staged = own.tile == ops::LinearTile::GgufStaged, apart = staged && rows <= ops::kMostStagedMixRows;
           stepsMix &= step.size() == (apart ? 0 : 1);
           stagedSteps += staged;
           if (apart) cases.emplace_back(rows, ops::LinearConfig{.tile = ops::LinearTile::GgufPrefill}, own);

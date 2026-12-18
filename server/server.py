@@ -903,9 +903,17 @@ class FrontendHandler(BaseHTTPRequestHandler):
                 elif text := unmark(value):
                     on_text(kind, text)
 
+        # What the projector read: reasoning after a call too, where the model
+        # opened the call in its reasoning.
+        def read(events):
+            reasoning.extend(
+                unmark(value) for kind, value in events if kind == "reasoning_content"
+            )
+            publish(events)
+
         def append(field, text):
             if field == "content" and projector is not None:
-                publish(projector.put(text))
+                read(projector.put(text, splitter.interrupted))
             elif text := unmark(text):
                 (reasoning if field == "reasoning_content" else content).append(text)
                 publish([(field, text)])
@@ -931,7 +939,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
         content_text, tool_calls, events = self._finalize_content(
             "".join(content), job, result, projector, cut_in_call
         )
-        publish(events)
+        read(events)
         if projector is not None and projector.rejections:
             self._report_rejected_calls(job, projector.rejections)
         if unenforced := getattr(job.response_validator, "unenforced", None):
@@ -941,7 +949,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
             content_text,
             tool_calls,
             result,
-            splitter.reasoning,
+            splitter.reasoning or (projector is not None and projector.reasoning),
             cut_in_call,
             None if projector is None else projector.cut_call,
         )

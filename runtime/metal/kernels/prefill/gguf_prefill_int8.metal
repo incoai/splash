@@ -33,18 +33,24 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// grid (groups / GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS, rows): simdgroup s of threadgroup (b, row) writes group
-// b * GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS + s of the row (Int8Rows).
+// grid (pairs of groups / GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS, rows / GGUF_PREFILL_INT8_QUANTIZE_ROWS): simdgroup s of
+// threadgroup (b, r) writes pair b * GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS + s of each of its rows in turn (Int8Rows).
 kernel void gguf_prefill_int8_quantize(device const bfloat *input [[buffer(0)]], device char *codes [[buffer(1)]],
                                        device float2 *scales [[buffer(2)]],
                                        constant GgufPrefillInt8QuantizeParams &p [[buffer(3)]],
                                        uint2 tid [[threadgroup_position_in_grid]],
                                        ushort lane [[thread_index_in_simdgroup]],
                                        ushort simd_group [[simdgroup_index_in_threadgroup]]) {
-  const uint g = tid.x * GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS + simd_group, row = tid.y;
-  if (g >= p.input_size / GGUF_PREFILL_INT8_GROUP || row >= p.rows) return;
-  device const bfloat *x = input + ulong(row) * p.input_size + g * GGUF_PREFILL_INT8_GROUP + 2 * lane;
-  Int8Rows::write(codes, scales, p.input_size, p.storage_rows, g, row, lane, x[0], x[1]);
+  constexpr uint Rows = GGUF_PREFILL_INT8_QUANTIZE_ROWS;
+  const uint span = tid.x * GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS + simd_group, groups = p.input_size / GGUF_PREFILL_INT8_GROUP;
+  if (2 * span >= groups) return;
+  const uint g = 2 * span + lane / 16;
+  for (uint row = tid.y * Rows, end = min(row + Rows, p.rows); row < end; ++row) {
+    const ulong group = ulong(row) * p.input_size + g * GGUF_PREFILL_INT8_GROUP;
+    device const bfloat *x = input + group;
+    Int8Rows::write([x](uint i) { return x[i]; }, g < groups, reinterpret_cast<device uint *>(codes + group),
+                    reinterpret_cast<device uint2 *>(scales) + ulong(g) * p.storage_rows + row, lane);
+  }
 }
 
 // The (column, row) of index `at` of a grid of threadgroups, grid.x by grid.y: runs of `down` of them take each column

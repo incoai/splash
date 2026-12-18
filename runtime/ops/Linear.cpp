@@ -36,9 +36,8 @@ void validate(LinearWorkload w) {
 constexpr uint64_t rotatedBytes(uint32_t width, uint64_t rows) noexcept { return uint64_t{width} * rows * 2; }
 
 // Throws if `p` is a view of the leading inputs of wider weight rows
-// (Projection::leadingInputs) that `plan` has no kernel instance for: only the
-// prefill residual tiles of quantized segments (GgufPrefill's
-// leadingInputsInstance, GgufPrefillInt8's plane stride), unrotated, read one.
+// (Projection::leadingInputs) that `plan` has no kernel for: only the prefill
+// residual tiles of quantized segments, unrotated, take the planes' stride.
 void requireLeadingInputs(const LinearPlan &plan, const Projection &p) {
   if (!p.planeInputs()) return;
   const LinearWorkload w = plan.workload();
@@ -232,7 +231,9 @@ uint32_t Linear::storageRows(uint32_t rows, ProjectionShape shape) const {
                                                       shape.weightBits16)
                                             .tile == LinearTile::GgufPrefill);
   UnitFormats unit = unitFormats(shape);
-  uint32_t storage = 0;
+  // Past the matrix tile's first row group a plan of other formats than the
+  // shape names may run the prefill tile (prefillTakes).
+  uint32_t storage = calibration_.projection.matrixSplits && rows > kMatrixGroupRows ? prefillStorageRows(rows) : 0;
   for (const auto epilogue : {LinearEpilogue::None, LinearEpilogue::GateUp, LinearEpilogue::UpWithGate}) {
     if ((epilogue == LinearEpilogue::GateUp && rows > kMaximumDecodeTileRows) ||
         (epilogue == LinearEpilogue::UpWithGate && !shape.loraValues))
@@ -241,8 +242,11 @@ uint32_t Linear::storageRows(uint32_t rows, ProjectionShape shape) const {
     validate(w);
     unit.oneFormat = epilogue == LinearEpilogue::GateUp;
     const LinearWorkload selected = selectedWorkload(w, shape.planOutputs);
-    storage = std::max(storage,
-                       LinearPlan(w, selectProjection(calibration_, int8Activations_, step_, selected, unit)).storageRows());
+    for (const bool fused : {false, true}) {
+      unit.fused = fused;
+      storage = std::max(
+          storage, LinearPlan(w, selectProjection(calibration_, int8Activations_, step_, selected, unit)).storageRows());
+    }
   }
   return storage;
 }
@@ -303,10 +307,12 @@ LinearPlan Linear::plan(LinearWorkload w, const Projection &p, const Projection 
   std::array<UnitFormats, 2> tensors{};
   const bool pair = w.epilogue == LinearEpilogue::GateUp && gate;
   if (pair) tensors = {unitFormats(std::span(&projections[0], 1)), unitFormats(std::span(&projections[1], 1))};
-  LinearPlan plan(w,
-                  selectProjection(calibration_, int8Activations_, step_, selected, unitFormats(projections),
-                                   pair ? std::span<const UnitFormats>(tensors) : std::span<const UnitFormats>{}),
-                  p.destination);
+  LinearConfig selection =
+      selectProjection(calibration_, int8Activations_, step_, selected, unitFormats(projections),
+                       pair ? std::span<const UnitFormats>(tensors) : std::span<const UnitFormats>{});
+  // A view of leading inputs runs on the prefill tiles alone (requireLeadingInputs).
+  if (p.planeInputs() && selection.tile != LinearTile::GgufPrefillInt8) selection = {.tile = LinearTile::GgufPrefill};
+  LinearPlan plan(w, selection, p.destination);
   plan.rotated_ = static_cast<bool>(p.rotation);
   if (const LinearConfig &config = plan.configuration(); taken_ && config.tile == LinearTile::GgufPrefillInt8)
     Int8PathsTaken::mark(taken_->prefillTile);
@@ -354,7 +360,9 @@ LinearScratchSize Linear::scratchSize(ProjectionShape shape, uint32_t rows) cons
   // plan among them (storageRows), and past them with the rows of the int8
   // decode tiles, which keep the configuration of the staged tile's most rows
   // (decodeConfigurations), so that the most rows' plans hold any fewer's;
-  // the prefill tiles never split (LinearGguf.cpp).
+  // the prefill tiles never split (LinearGguf.cpp). The matrix tile's splits
+  // change with its row groups (matrixSplits), so each count of them is bound
+  // by the most rows it holds.
   const LinearMatrix matrix{shape.outputSize, shape.inputSize};
   const auto decodePlans = [&](uint32_t count) {
     for (const auto epilogue :
@@ -363,21 +371,21 @@ LinearScratchSize Linear::scratchSize(ProjectionShape shape, uint32_t rows) cons
           (epilogue != LinearEpilogue::UpWithGate || shape.loraValues))
         bound.include(ggufDecodeScratchSize({matrix, count, epilogue}, unitFormats(shape), shape.planOutputs));
   };
-  for (uint32_t count = 1; count <= std::min(rows, kMaximumStagedRows); ++count) decodePlans(count);
-  // Past those the matrix tile's split partials and counters grow with a
-  // decode step's rows alone, up to its law's most of the shape's formats.
-  if (calibration_.projection.matrixSplits && step_ == StepKind::Decode && rows > kMaximumStagedRows)
-    decodePlans(std::min(rows, matrixDecodeRows(*calibration_.projection.matrixSplits, shape.decodeWork,
-                                                shape.inputSize)));
-  if (rows > kMaximumStagedRows) decodePlans(rows);
-  // A plan stores at most its rows' tiles: the decode tiles' up to their rows
-  // (decodeTileRows), the staged tile's or the matrix tile's fragments, the
-  // prefill tiles' whole 128-row tiles, which hold the int8 decode tiles'
-  // row groups of 32 and the matrix tile's fragments past them.
-  static_assert(SPLASH_PREFILL_TOKEN_BUDGET % GGUF_PREFILL_ROWS == 0, "the prefill tiles cover the budget exactly");
-  const uint32_t storage = rows <= decodeTileRows(calibration_.projection, step_)
-                               ? std::max({rows, stagedStorageRows(rows, true), matrixStorageRows(rows)})
-                               : prefillStorageRows(rows);
+  const uint32_t decodeRows = std::max(kMaximumStagedRows, decodeTileRows(calibration_.projection, step_));
+  for (uint32_t count = 1; count <= std::min(rows, decodeRows); ++count) decodePlans(count);
+  if (calibration_.projection.matrixSplits)
+    for (uint32_t count = kMaximumStagedRows + kMatrixGroupRows; count < rows; count += kMatrixGroupRows)
+      decodePlans(count);
+  if (rows > decodeRows) decodePlans(rows);
+  // A plan stores at most its tile's rows: the decode tiles' up to two staged
+  // row groups' (decodeTileRows), the matrix tile's fragments and past its first
+  // row group the prefill tiles' whole 32 rows, which hold the int8 decode
+  // tiles' row groups of 32 and past 128 rows Apple9's staged ones.
+  static_assert(prefillStorageRows(SPLASH_PREFILL_TOKEN_BUDGET) == SPLASH_PREFILL_TOKEN_BUDGET,
+                "the prefill tiles cover the budget exactly");
+  const uint32_t stagedRows = std::min(kMaximumStagedRows, decodeTileRows(calibration_.projection, step_)),
+                 storage = std::max(rows <= stagedRows ? stagedStorageRows(rows, true) : 0,
+                                    rows <= kMatrixGroupRows ? matrixStorageRows(rows) : prefillStorageRows(rows));
   if (shape.rotated) bound.rotated = rotatedBytes(shape.inputSize, storage);
   // Updated projections use the scratch in sequence, including gate and up.
   // An fp32 output already provides storage for the base projection's sums.
@@ -478,21 +486,21 @@ LinearInput Linear::swiGluInput(const SwiGluProjections &ffn, uint32_t rows, uin
   return plan(*ffn.gate, rows, LinearEpilogue::None, nullptr, chunkRows).input();
 }
 
-// The gate scratch of addGateUp over each rows: the pair's up to one row
-// group's rows, past them the up-with-gate plan's, whose gate rows a plan of
-// their own writes, on these plans' tiles: a draft's plans, a prompt chunk's
-// in bf16, take the prefill tile past one row group on Apple10, where a decode
-// step's take the staged tile's two. The shape names no formats, and a pair's
-// tile follows its tensors' own (bf16Projection): the scratch holds the rows
-// of any tile the device may run the plan on, as scratchSize bounds a plan's.
-// A draft's pair of 8 rows, one lane's, stores 16 where it runs two passes on
-// the 16-row tile (Apple10: Inkling-2-Mini's draft on 8 to 14 GPU cores,
-// Ornith's on 16), which the shape's own plan never takes.
+// The gate scratch of addGateUp over each rows: the pair's up to a decode
+// tile's rows, past them the up-with-gate plan's, whose gate rows a plan of
+// their own writes, on these plans' tiles. The shape names no formats, and a
+// pair's tile follows its tensors' own (bf16Projection): the scratch holds the
+// rows of any tile the device may run the plan on, as scratchSize bounds a
+// plan's. A draft's pair of 8 rows, one lane's, stores 16 where it runs two
+// passes on the 16-row tile (Apple10: Inkling-2-Mini's draft on 8 to 14 GPU
+// cores, Ornith's on 16), which the shape's own plan never takes.
 uint64_t Linear::gateUpWorkspace(ProjectionShape shape, uint32_t maximumRows) const {
   uint32_t storage = 0;
+  // The fewest rows past which a plan may run the prefill tile.
+  const uint32_t decodeTiles = calibration_.projection.matrixSplits ? kMatrixGroupRows : kMaximumStagedRows;
   for (uint32_t rows = 1; rows <= maximumRows; ++rows) {
     const LinearEpilogue epilogue = rows <= kMaximumDecodeTileRows ? LinearEpilogue::GateUp : LinearEpilogue::UpWithGate;
-    storage = std::max({storage, rows > kMaximumStagedRows ? prefillStorageRows(rows) : stagedStorageRows(rows, true),
+    storage = std::max({storage, rows > decodeTiles ? prefillStorageRows(rows) : stagedStorageRows(rows, true),
                         plan({{shape.outputSize, shape.inputSize}, rows, epilogue}).storageRows()});
   }
   return uint64_t{storage} * shape.outputSize * 2;

@@ -52,9 +52,7 @@ inline void column_dot_rows(RowAt row_at, uint rows, uint input_size, device uch
 #pragma unroll
     for (ushort r = 0; r < Rows; ++r) {
       if (r >= rows) break;
-      using Quads = conditional_t<kCoherentInput<decltype(row_at(r))>, device coherent(device) const uint4 *,
-                                  device const uint4 *>;
-      const auto xr = reinterpret_cast<Quads>(row_at(r) + g * 32);
+      const auto xr = input_cast<uint4>(row_at(r) + g * 32);
       float sum = 0.0f;
 #pragma unroll
       for (ushort i = 0; i < 8; ++i) {

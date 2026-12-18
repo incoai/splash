@@ -27,10 +27,12 @@ inline short2 prefill_int8_coord(ushort lane) {
   return short2(((qid & 2) | (lane & 1)) * 4, (qid & 4) | ((lane >> 1) & 3));
 }
 
-// Four 5-bit codes: the step's nibbles and the fifth bits of chunk byte `b` at slots {0, 4, 1, 5} (or, shifted by
-// two, {2, 6, 3, 7}) moved to bit 4 of each byte.
-inline uint prefill_int8_fifth(uint b) {
-  return ((b & 1u) | ((b & 0x10u) << 4) | ((b & 2u) << 15) | ((b & 0x20u) << 19)) << 4;
+// The fifth bits of eight 5-bit codes, chunk byte `b` twice, four places apart, as prefill_int8_fifth takes them.
+inline uint prefill_int8_fifths(uint b) { return b | (b << 4); }
+// Four 5-bit codes: the step's nibbles and the fifth bits of the chunk byte at slots {0, 4, 1, 5}, or where `odd`
+// {2, 6, 3, 7}, moved to bit 4 of each byte.
+inline uint prefill_int8_fifth(uint fifths, int odd) {
+  return ((fifths << (4 - 2 * odd)) | (fifths << (19 - 2 * odd))) & 0x10101010u;
 }
 
 // Int8 rows in device memory (ops::LinearInput::Int8, laid out as metal/abi/Gguf.h states), as int8_group_sums reads
@@ -208,12 +210,15 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
     for (uint g = g_begin; g < g_end; g += stride) {
       const ulong g32 = ulong(2 * g) * T;
       uint2 wv[4];
-      uint hb[4];
+      uint2 hb[4];
 #pragma unroll
       for (int q = 0; q < 4; ++q) {
         const int off = (q & 1) * 8 + (q >> 1) * 16;
         wv[q] = *((device const uint2 *)(wl0 + (g32 + off) * 16));
-        if (BITS == 5) hb[q] = *((device const ushort *)(wl1 + (g32 + off) * 4));
+        if (BITS == 5) {
+          const ushort b = *((device const ushort *)(wl1 + (g32 + off) * 4));
+          hb[q] = uint2(prefill_int8_fifths(b & 0xFF), prefill_int8_fifths(b >> 8));
+        }
       }
       Coefficients c;
       if constexpr (Early) coefficients(g, c);
@@ -222,7 +227,7 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
 #pragma unroll
         for (int q = 0; q < 4; ++q) {
           uint bits = (wv[q][t >> 1] >> (4 * (t & 1))) & 0x0f0f0f0fu;
-          if (BITS == 5) bits |= prefill_int8_fifth((hb[q] >> (8 * (t >> 1) + 2 * (t & 1))) & 0xFFu);
+          if (BITS == 5) bits |= prefill_int8_fifth(hb[q][t >> 1], t & 1);
           const char4 quad = as_type<char4>(bits);
           const int base = (q >> 1) * 8 + (q & 1) * 4;
           ct_b[base + 0] = quad.x; ct_b[base + 1] = quad.y; ct_b[base + 2] = quad.z; ct_b[base + 3] = quad.w;
@@ -248,13 +253,12 @@ inline constexpr bool prefill_int8_early(uint format) {
 }
 
 // A simdgroup's tile of GGUF_PREFILL_INT8_ROWS rows (two 16-row fragments) by kInt8FragN columns at (column tile, row
-// tile) `tile`, its sums times `scale` (an expert pass's expert scale, moe_int8.metal) before the epilogue, of weights
-// in format F (GGUF_FMT_*, one of QUANT_PREFILL_INT8_FORMATS), into rows of the destination's type.
+// tile) `tile`, of weights in format F (GGUF_FMT_*, one of QUANT_PREFILL_INT8_FORMATS), into rows of the destination's
+// type.
 template <uint F, bool Early, GgufEpilogue Ep, class Out>
 inline void prefill_int8_tile(device const char *codes, device const float2 *scales, device const uchar *w0,
                               device const uchar *w1, device const uchar *meta, device Out *output,
-                              device const bfloat *aux, PrefillInt8Shape p, uint2 tile, ushort lane,
-                              float scale = 1.0f) {
+                              device const bfloat *aux, PrefillInt8Shape p, uint2 tile, ushort lane) {
   constexpr int BM = kInt8RowFrags * kInt8FragM;
   static_assert(GGUF_TILE_COLUMNS == kInt8FragN * GGUF_PREFILL_INT8_SIMDGROUPS, "the simdgroups cover a column tile");
   static_assert(BM == GGUF_PREFILL_INT8_ROWS, "a simdgroup holds the tile's rows");
@@ -272,6 +276,6 @@ inline void prefill_int8_tile(device const char *codes, device const float2 *sca
       const uint m = m_base + i * kInt8FragM + ((e & 7) >> 2) * 8;
       if (m >= p.rows) continue;
       const ulong o = ulong(m) * p.out_stride + p.out_offset + n_run + (e & 3) + 16 * (e >> 3);
-      output[o] = gguf_epilogue<Ep, Out>(cf[i][e] * scale, aux, o);
+      output[o] = gguf_epilogue<Ep, Out>(cf[i][e], aux, o);
     }
 }

@@ -39,6 +39,9 @@
 // dispatches of the rest alone (captures_only).
 #define SHORT_CONVOLUTION_CAPTURES 4u
 
+// The columns of the state matrices a thread of the commit copies.
+#define SHORT_CONVOLUTION_COMMIT_COLUMNS 8u
+
 // The outputs (ops::ShortConvOutput): bf16(y) as bf16 rows; bf16 of an fp32
 // residual plus bf16(y), a layer's output (short_convolution); fp32 rows of a
 // bf16 residual, or none, plus bf16(y) (short_convolution_sum).
@@ -48,11 +51,11 @@
 
 // The convolution of a command's `sequences` sequences of its `rows` rows
 // (sequence s's rows its entry of the command's layout, SplashLaneRows,
-// metal/abi/VerifyTree.h), as ngram_embedding_conv runs its own: with
-// write_state the state after each sequence's rows goes to its state after,
-// its lane table's second set, and capture q (q < captures) the state after
-// the first capture_rows[q] rows of sequence capture_sequences[q] to its own
-// buffer; captures_only writes those alone. With `tree` the sequences are
+// metal/abi/VerifyTree.h), tile_rows of them a threadgroup, whose threads
+// each take four channels: with write_state the state after each sequence's
+// rows goes to its state after, its lane table's second set, and capture q
+// (q < captures) the state after the first capture_rows[q] rows of sequence
+// capture_sequences[q] to its own buffer; captures_only writes those alone. With `tree` the sequences are
 // verify blocks of at most 32 rows whose rows' taps follow their paths, and
 // each row's input goes to the tape (rows of state_stride columns, the
 // convolution's from state_column), which the commit reads. heads: 0 for
@@ -60,19 +63,19 @@
 // values apart (a projection's rows, whole tiles). residual: whether
 // a sum output adds a residual (none adds zero). The input rows are
 // input_stride values apart, the convolution's channels from column
-// input_column of each (a view of a wider projection's rows). A pair
-// (short_convolution_pair: a verify step's two convolutions of one shape in
-// one dispatch, plain) runs a second convolution of its own buffers, its
-// input's channels from column pair_input_column, its state's and the tape's
-// from pair_state_column. The commit takes `channels` as the state matrix's
-// columns, every one of which it writes; with captures (one) it is a decode
-// capture's fold instead, of the first capture_rows[0] rows of each lane's
-// accepted path alone.
+// input_column of each (a view of a wider projection's rows). Every stride
+// and column is of whole runs of four. A pair (short_convolution_pair: two
+// convolutions of one shape in one dispatch, plain) runs a second convolution
+// of its own buffers, its input's channels from column pair_input_column, its
+// state's and the tape's from pair_state_column. The commit takes `channels`
+// as the state matrix's columns, every one of which it writes; with captures
+// (one) it is a decode capture's fold instead, of the first capture_rows[0]
+// rows of each lane's accepted path alone.
 struct ShortConvolutionParams {
   uint32_t rows;
   uint32_t channels;
   uint32_t heads;
-  uint32_t output;
+  uint32_t tile_rows;
   uint32_t residual;
   uint32_t write_state;
   uint32_t tree;

@@ -501,8 +501,24 @@ LaneShape Scheduler::shapeOf(uint64_t id, const PlanInputs &in) const {
 Scheduler::Lane Scheduler::lane(const Request &request, uint32_t processed, const PlanInputs &in) const {
   Lane result{.request = &request, .processed = processed, .shape = shapeOf(request.spec.id, in)};
   result.overdue =
-      request.overtaken >= overdueAfter() && (longPromptCredit_ >= 0.0 || !longPrompt(result));
+      request.overtaken >= overdueAfter(result) && (longPromptCredit_ >= 0.0 || !longPrompt(result));
   return result;
+}
+
+double Scheduler::overdueAfter(const Lane &lane) const {
+  const uint32_t others = std::min(config_.limits.lanes, kOvertakeLanes) - 1;
+  const double units = others * config_.decodeGapMilliseconds * (1.0 + decodeShare_);
+  return lane.request->promoted()
+             ? units
+             : std::max(units, std::min(others * restMilliseconds(lane), kMostOvertakenMilliseconds));
+}
+
+double Scheduler::restMilliseconds(const Lane &lane) const {
+  const model::PrefillLane rest{lane.processed, lane.remaining(), lane.shape.indexPages};
+  const PrefillCost::Line line = (groups(lane) ? groupCost_.line() : std::nullopt).value_or(lineOf(rest.rows));
+  // Each of its commands past the first pays the fixed part again.
+  const uint32_t further = (rest.rows - 1) / groupRows(lane);
+  return line.at(rest.rows, work_.prefillWork({&rest, 1}, 0, 1).attentionPairs) + further * line.fixed;
 }
 
 std::vector<model::PrefillLane> Scheduler::prefillLanes(std::span<const BatchItem> items,
@@ -538,7 +554,7 @@ bool Scheduler::contended(RequestPriority priority) const {
 }
 
 bool Scheduler::bounded(const Request &request) const {
-  return request.spec.priority < request.own && std::ranges::any_of(requests_, [&](const auto &entry) {
+  return request.promoted() && std::ranges::any_of(requests_, [&](const auto &entry) {
            const Request &peer = entry.second;
            return peer.own < request.own && waitsToPrefill(peer);
          });
@@ -650,11 +666,17 @@ double Scheduler::unitMilliseconds() const {
                   lineOf(config_.limits.minimumUnitRows).fixed / config_.prefillFixedShare);
 }
 
-std::pair<uint32_t, UnitCause> Scheduler::cutRows(const Lane &leader, uint32_t most) const {
+bool Scheduler::othersWait(const Request &leader) const {
+  return std::ranges::any_of(requests_, [&](const auto &entry) {
+    const Request &other = entry.second;
+    return &other != &leader && !other.suspended && waitsToPrefill(other);
+  });
+}
+
+std::pair<uint32_t, UnitCause> Scheduler::cutRows(const Lane &leader, uint32_t most, double time) const {
   // The floor: kMinimumPrefillRows, and with the Neural Engine FFN split its
   // least rows, so that the split takes a contended prompt's commands as it
   // takes its chunks.
-  const double time = unitMilliseconds();
   const uint32_t least = config_.limits.minimumUnitRows, floor = std::max(kMinimumPrefillRows, tilesUp(least));
   const uint32_t fits = rowsWithin({leader.processed, 0, leader.shape.indexPages}, time, most);
   const uint32_t unit = std::min(std::max(fits, floor), most);
@@ -717,11 +739,20 @@ std::optional<Scheduler::Planned> Scheduler::planPrefill(std::vector<Lane> ready
   // leader's.
   const uint32_t unitRows = bounded(*leader.request) ? kChunk : groupRows(leader);
   uint32_t rows = std::min(unitRows, lanes.front().rows);
-  if (cut)
-    std::tie(rows, result.unit.cause) = cutRows(leader, rows);
+  double time = 0.0;
+  if (cut) {
+    // A long prompt that none waits behind keeps to G: a longer unit would
+    // spare it alone part of its prefill, and the next prompt to come, as every
+    // decoding lane, would wait it out. A promoted one takes the longer unit,
+    // the one command its promotion buys.
+    const Request &request = *leader.request;
+    time = longPrompt(leader) && !request.promoted() && !othersWait(request) ? config_.decodeGapMilliseconds
+                                                                             : unitMilliseconds();
+    std::tie(rows, result.unit.cause) = cutRows(leader, rows, time);
+  }
   result.boundCuts += rows < lanes.front().rows;
   lanes.front().rows = rows;
-  const double budget = cut ? std::max(unitMilliseconds(), predicted(lanes)) : 0.0;
+  const double budget = cut ? std::max(time, predicted(lanes)) : 0.0;
   uint32_t passes = passesFor(lanes, group);
   const auto indexPageLanes = [&](const std::vector<model::PrefillLane> &with, std::span<const Lane> of,
                                   uint32_t passes) {
@@ -939,9 +970,10 @@ void Scheduler::complete(const BatchPlan &plan, std::span<const StepResult> resu
     command_.attended = command_.attended || sample.work.attentionPairs >= sample.work.layerAttentionPairs;
     if (plan.pass + 1 == plan.passes && command_.timed) {
       measured_ = command_;
-      if (unit_.cause != UnitCause::GroupPass)
-        costs_[command_.rows >= config_.limits.minimumUnitRows].observe(command_.rows, command_.attentionPairs,
-                                                                        command_.milliseconds);
+      PrefillCost &cost = unit_.cause == UnitCause::GroupPass
+                              ? groupCost_
+                              : costs_[command_.rows >= config_.limits.minimumUnitRows];
+      cost.observe(command_.rows, command_.attentionPairs, command_.milliseconds);
     }
     // Whether or not it sizes anything, a command whose rows took a finite
     // time above none took it from the requests it passed over (overtake).
@@ -993,7 +1025,7 @@ void Scheduler::complete(const BatchPlan &plan, std::span<const StepResult> resu
       if (result.replayOnly && request.phase == Phase::Decode)
         continue;
       request.starved = 0.0;
-      if (request.spec.priority != request.own) {
+      if (request.promoted()) {
         request.spec.priority = request.own;
         request.overtaken = 0.0;
       }

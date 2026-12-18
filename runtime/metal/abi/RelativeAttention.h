@@ -28,21 +28,102 @@
 #define SPLASH_RELATIVE_ATTENTION_LOG_SCALE_ALPHA 0.1f
 #define SPLASH_RELATIVE_ATTENTION_LOG_SCALE_FLOOR 8192.0f
 
-// A decode step's single pass (ops::RelativeAttention::addDecode) splits each
-// lane's history into at most SPLASH_RELATIVE_ATTENTION_DECODE_SPLITS runs:
-// the run that finishes last combines them, a simdgroup lane each.
-#define SPLASH_RELATIVE_ATTENTION_DECODE_SPLITS 32u
+// The kernels multiply the states by the table as a product of bf16 operands:
+// its rows bf16, in descending distance between
+// SPLASH_RELATIVE_ATTENTION_TABLE_PAD rows of zeros, the distances a page's
+// product reaches past either end, entry e the distance
+// SPLASH_RELATIVE_ATTENTION_TABLE_TOP - e; then as many rows of what bf16 left
+// of each value, which a table of BF16's values, as Inkling-2-Mini's is, has
+// none of (ops::RelativeAttention::biasTable, SplashRelativeAttentionParams::
+// low_table).
+#define SPLASH_RELATIVE_ATTENTION_TABLE_PAD 64u
+#define SPLASH_RELATIVE_ATTENTION_TABLE_TOP \
+  (SPLASH_RELATIVE_ATTENTION_EXTENT - 1u + SPLASH_RELATIVE_ATTENTION_TABLE_PAD)
+#define SPLASH_RELATIVE_ATTENTION_TABLE_ROWS \
+  (SPLASH_RELATIVE_ATTENTION_EXTENT + 2u * SPLASH_RELATIVE_ATTENTION_TABLE_PAD)
 
-// A prompt chunk's dispatch whose tiles each read their history in one split
-// (ops::RelativeAttention::addAttention) runs them as tiles each of which
-// writes its output rows itself (the direct kernels), of the rows the GPU
-// family takes (ops::AttentionCalibration::directRows): the most whole rows
-// whose fused rows (3 a row) fit the 64 a tile's softmax holds,
-// SPLASH_RELATIVE_ATTENTION_DIRECT_ROWS, multiplied as 64, or two of the
-// paged attention's tiles, SPLASH_RELATIVE_ATTENTION_DIRECT_ROWS_R16 (the
-// kernels named _r16), the same bits. A page's loop costs a threadgroup much
-// that does not grow with its rows: at 8 KV heads of 128 a page took 2.17 ms
-// a query head over 24 fused rows, 1.91 over 48 and 1.39 over 64 (2,048-row
-// chunks after 32K, 20-core M5 Pro).
-#define SPLASH_RELATIVE_ATTENTION_DIRECT_ROWS 21u
-#define SPLASH_RELATIVE_ATTENTION_DIRECT_ROWS_R16 16u
+// A sequence's fused rows, a row of each of a KV head's
+// SPLASH_RELATIVE_ATTENTION_GROUP query heads after another, run in parts of
+// SPLASH_RELATIVE_ATTENTION_PART_ROWS a KV head, a threadgroup each split of
+// its history (kernels/common/relative_attention_part.h), wherever its rows'
+// bounds fall: a decode lane's of up to ten rows in one, which stores the
+// lane's K/V as it reads their pages, and a longer verify block's in two,
+// after a dispatch that stores them as a prompt chunk's.
+#define SPLASH_RELATIVE_ATTENTION_GROUP 3u
+#define SPLASH_RELATIVE_ATTENTION_PART_ROWS 32u
+#define SPLASH_RELATIVE_ATTENTION_PARTS(rows)                                        \
+  (((rows) * SPLASH_RELATIVE_ATTENTION_GROUP + SPLASH_RELATIVE_ATTENTION_PART_ROWS - 1u) / \
+   SPLASH_RELATIVE_ATTENTION_PART_ROWS)
+// The most splits of a part, whose last to finish combines them.
+#define SPLASH_RELATIVE_ATTENTION_SPLITS 32u
+
+// A dispatch of relative attention: `attention` with each sequence's slots
+// from first_slot on, as many as its KV heads' parts have splits: a slot is a
+// threadgroup of the grid, which has one dimension, and the partials and
+// statistics of a part's rows. tile_sequence names the sequence of every eight
+// of them, a KV head's share. writes_table: the out-projection reads a Table16
+// of the rows, which the kernel writes too; low_table: the bias table's second
+// rows hold something. A prompt chunk's sequence of one split may read its
+// history in passes, a dispatch each, sequence d in passes[d] of them: pass
+// `pass` reads pages [pass, pass + 1) x pass_pages, the last what is left, and
+// a part leaves its state, the running output and its rows' references and
+// sums, in its slot for the next.
+struct SplashRelativeAttentionParams {
+  SplashAttentionParams attention;
+  uint32_t writes_table;
+  uint32_t low_table;
+  uint32_t pass;
+  uint32_t pass_pages;
+  uint8_t passes[SPLASH_MAXIMUM_BATCH_WIDTH];
+};
+
+static_assert(sizeof(SplashRelativeAttentionParams) ==
+                  sizeof(SplashAttentionParams) + 16 + SPLASH_MAXIMUM_BATCH_WIDTH,
+              "relative attention parameters are the same size on both sides");
+static_assert(sizeof(SplashRelativeAttentionParams) <= 4096, "a dispatch binds its parameters inline");
+
+// Which threadgroup reads and stores what, by functions the kernel and a test
+// without a GPU (execution_plans_test.cc) both run. Threadgroup `within` of a
+// sequence's: KV head by KV head, of each its splits, and of each all its
+// `parts`, so that those that read the same pages run side by side and find
+// them in the last level of cache.
+struct SplashRelativeAttentionPlace {
+  uint32_t kv_head;
+  uint32_t split;
+  uint32_t part;
+};
+inline SplashRelativeAttentionPlace splash_relative_attention_place(uint32_t within, uint32_t parts, uint32_t splits) {
+  const uint32_t head = parts * splits, rest = within % head;
+  return {within / head, rest / parts, rest % parts};
+}
+
+// The pages [begin, end) that split `split` of a part's `splits` reads of
+// those its rows see, [first, pages): an even share, empty past them, and the
+// splits that hold any (written); or, of a part alone that reads them in
+// `passes`, those of pass `pass`, and whether an earlier pass holds any of them
+// (resumes) and a later one (pauses). No page is in two splits' runs.
+struct SplashRelativeAttentionRun {
+  uint32_t begin;
+  uint32_t end;
+  uint32_t written;
+  bool resumes;
+  bool pauses;
+};
+inline SplashRelativeAttentionRun splash_relative_attention_run(uint32_t first, uint32_t pages, uint32_t splits,
+                                                                uint32_t split, uint32_t pass, uint32_t pass_pages,
+                                                                uint32_t passes) {
+  if (pass >= passes) return {pages, pages, 0, false, false};
+  if (passes > 1) {
+    const uint32_t start = pass * pass_pages, stop = start + pass_pages;
+    const uint32_t from = first > start ? first : start, to = pass + 1 < passes && stop < pages ? stop : pages;
+    return {from, to, 1, from > first, to < pages};
+  }
+  const uint32_t each = (pages - first + splits - 1) / splits, begin = first + split * each, end = begin + each;
+  return {begin, end < pages ? end : pages, (pages - first + each - 1) / each, false, false};
+}
+// Whether the split of a decode step's lane of one part that reads `run`
+// stores the lane's rows on page `page`: on the pages it reads, so that no
+// threadgroup reads a page that another one writes in the dispatch.
+inline bool splash_relative_attention_stores(SplashRelativeAttentionRun run, uint32_t page) {
+  return page >= run.begin && page < run.end;
+}

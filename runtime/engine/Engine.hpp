@@ -77,7 +77,8 @@ struct EngineConfig final {
   double decodeGapMilliseconds = 500.0;
   // The most of a contended prefill unit's time, above none and at most all,
   // its commands' fixed part may take: where it would take more of G, the
-  // unit takes the time it takes this share of.
+  // unit takes the time it takes this share of, a long prompt's only while
+  // another request waits to prefill.
   double prefillFixedShare = 0.125;
   // The most of prefill time, above none and at most all of it, that overdue
   // long prompts may take leading lanes that would lead them otherwise,

@@ -1,4 +1,5 @@
 #include "HostKvExtents.hpp"
+#include "LinearInputReference.hpp"
 #include "LinearNumerics.hpp"
 #include "TestBuffers.hpp"
 #include "TestChecks.hpp"
@@ -20,6 +21,7 @@
 #include <cstring>
 #include <iostream>
 #include <numeric>
+#include <optional>
 #include <span>
 #include <string>
 #include <utility>
@@ -32,12 +34,12 @@
 // row's own for each query head, its output gated; each row over its whole
 // history (the full layers', their queries and states scaled by the row's
 // log scale) or a window of the 1023 keys before it. Each case runs the
-// production encoders: the prepare, against fp64 of its rows, and the
-// attention, against fp64 of what the prepare staged and the K/V the pages
-// hold; a decode step's single pass, against fp64 of the K/V it stores and
-// of its rows over the K/V the pages hold from what the prepare stages (the
-// bits it stages itself), and bit for bit against the prepare, split and
-// reduce at its splits.
+// production encoders and holds the K/V they store, and every checked output
+// over the K/V the pages hold, against fp64, with the source's bf16 roundings
+// of the queries and states: prompt chunks of every part count, alone, as
+// several and reading their histories in passes, and decode steps of lanes of
+// as many rows as their cap, or of any fewer, as chains and as trees, at every
+// split count.
 
 namespace {
 
@@ -62,9 +64,6 @@ constexpr uint32_t kGateOffset = kQueryHeads * kHeadDimension, kStateOffset = 2 
 constexpr uint32_t kSinkOffset = kStateOffset + kQueryHeads * kStates;
 constexpr uint32_t kPageTokens = kv::kPageTokens;
 constexpr uint32_t kLaneRows = ops::kNarrowLaneRows;
-// The GPU cores a decode step's splits fill (AttentionCalibration::cores):
-// a 20-core M5 Pro's.
-constexpr uint32_t kCores = 20;
 // The layer under test is the second of a pool's two.
 constexpr uint32_t kLayer = 1;
 // A sliding layer's variant and a full layer's.
@@ -74,18 +73,6 @@ constexpr ops::RelativeAttentionVariant kFull{.windowTokens = 0, .positionScaled
 // head h takes kSinks[(h + row) % 4] and a quarter for each four heads before
 // it, so that each row's and head's sink is its own.
 constexpr std::array kSinks{-9.0f, 0.0f, 12.4f, 60.0f};
-// The tile shapes a case plans, its family's (ops::AttentionCalibration):
-// Apple10's, or Apple9's, whose direct tiles of 16 rows and verify blocks'
-// lanes that rescale every row run kernels of their own.
-enum class Tiles { Apple10, Apple9 };
-ops::AttentionCalibration withTiles(ops::AttentionCalibration row, Tiles tiles) {
-  if (tiles == Tiles::Apple9) {
-    row.directRows = ops::kApple9Attention.directRows;
-    row.boundedRescaleRows = ops::kApple9Attention.boundedRescaleRows;
-  }
-  return row;
-}
-
 kv::Layout layoutOf(kv::Format format, uint32_t layers = 1) {
   return {.attentionLayers = layers, .kvHeads = kKvHeads, .headDimension = kHeadDimension, .format = format};
 }
@@ -131,7 +118,12 @@ float queryScale(uint32_t head, uint32_t dimension) {
 float relativeScale(uint32_t head, uint32_t state) {
   return 0.5f + 0.4f * float(head % 6) + 0.1f * unit(seedOf(4, 0, head, state));
 }
-float biasOf(uint32_t distance, uint32_t state) { return 0.6f * unit(seedOf(5, 0, distance, state)); }
+// The bias table's values: BF16's, as Inkling-2-Mini's are, or `fine` ones,
+// which a second bf16 holds the rest of.
+float biasOf(uint32_t distance, uint32_t state, bool fine) {
+  const float value = 0.6f * unit(seedOf(5, 0, distance, state));
+  return fine ? value : bf16(value);
+}
 
 metal::MetalBuffer filled(metal::MetalBackend &backend, uint64_t bytes, int byte) {
   metal::MetalBuffer buffer = test::sharedBuffer(backend, std::max<uint64_t>(bytes, 1));
@@ -159,7 +151,9 @@ double clipFactor(std::span<const double> head, double clip) {
 // attention_variants_metal_test.mm's cases: each lane's pages mixed over the
 // extents of a pool of two layers, its history written into them directly;
 // with a window, the entries of a lane's table below its first row's window
-// name a page of NaNs.
+// name a page of NaNs, and the slots past a lane's history hold keys of NaNs
+// (or INT8 scales of them, of the values too) until its rows are stored: a
+// token no row sees weighs nothing whatever its score.
 struct Case final {
   kv::Layout layout;
   ops::RelativeAttentionVariant variant;
@@ -174,14 +168,9 @@ struct Case final {
   ops::LaneTable tables;
   uint32_t poisoned = 0;
   ops::RelativeAttentionWeights weights;
-  Tiles tiles = Tiles::Apple10;
+  bool fineBias = false;
 
   [[nodiscard]] uint32_t page(uint32_t lane, uint32_t token) const { return pages[lane][token / kPageTokens]; }
-  [[nodiscard]] ops::AttentionCalibration attention() const {
-    ops::AttentionCalibration row = withTiles(test::attentionRow(int8Queries ? 1U : ops::kNever), tiles);
-    row.cores = kCores;
-    return row;
-  }
   [[nodiscard]] double key(uint32_t lane, uint32_t head, uint32_t token, uint32_t dimension) const {
     const uint64_t index = splash_kv_key_element(head, token % kPageTokens, dimension, kHeadDimension);
     if (layout.format == kv::Format::BFloat16)
@@ -205,7 +194,7 @@ uint32_t windowStart(ops::RelativeAttentionVariant variant, uint32_t position) {
 }
 
 Case makeCase(metal::MetalBackend &backend, kv::Format format, bool int8Queries, ops::RelativeAttentionVariant variant,
-              uint32_t lanes, uint32_t rows, std::vector<uint32_t> histories, Tiles tiles = Tiles::Apple10) {
+              uint32_t lanes, uint32_t rows, std::vector<uint32_t> histories, bool fineBias = false) {
   std::array<uint32_t, SPLASH_MAXIMUM_BATCH_WIDTH> pageCounts{};
   uint32_t allPages = 1;
   for (uint32_t lane = 0; lane < lanes; ++lane) {
@@ -219,8 +208,8 @@ Case makeCase(metal::MetalBackend &backend, kv::Format format, bool int8Queries,
             {}, {}, {}, 0,
             {zeroed(backend, kQueryHeads * kHeadDimension * sizeof(float)),
              zeroed(backend, kQueryHeads * kStates * sizeof(float)),
-             zeroed(backend, kExtent * kStates * sizeof(float))}};
-  data.tiles = tiles;
+             {zeroed(backend, RelativeAttention::kBiasTableBytes), false}},
+            fineBias};
   data.layer = data.pool.layer(kLayer);
   for (uint32_t head = 0; head < kQueryHeads; ++head) {
     for (uint32_t dimension = 0; dimension < kHeadDimension; ++dimension)
@@ -228,9 +217,13 @@ Case makeCase(metal::MetalBackend &backend, kv::Format format, bool int8Queries,
     for (uint32_t state = 0; state < kStates; ++state)
       contents<float>(data.weights.relativeScale)[head * kStates + state] = relativeScale(head, state);
   }
+  std::vector<float> bias(kExtent * kStates);
   for (uint32_t distance = 0; distance < kExtent; ++distance)
     for (uint32_t state = 0; state < kStates; ++state)
-      contents<float>(data.weights.bias)[distance * kStates + state] = biasOf(distance, state);
+      bias[distance * kStates + state] = biasOf(distance, state, fineBias);
+  data.weights.bias.low = RelativeAttention::writeBiasTable(
+      bias, {contents<uint16_t>(data.weights.bias.table), RelativeAttention::kBiasTableValues});
+  require(data.weights.bias.low == fineBias, "a bias table needs its second rows for BF16's values, or not for others");
   const bool quantized = format == kv::Format::Int8;
   const uint32_t nan = ids.back();
   for (uint32_t tensor = SPLASH_KV_KEYS; tensor <= SPLASH_KV_VALUE_SCALES; ++tensor) {
@@ -256,10 +249,20 @@ Case makeCase(metal::MetalBackend &backend, kv::Format format, bool int8Queries,
       }
     tables[lane] = zeroed(backend, table.size() * sizeof(SplashKvPage));
     data.pool.writeTable(table, tables[lane]);
-    for (uint32_t token = 0; token < histories[lane]; ++token)
+    for (uint32_t token = 0; token < pageCounts[lane] * kPageTokens; ++token)
       for (uint32_t head = 0; head < kKvHeads; ++head) {
         const uint32_t id = data.page(lane, token), place = token % kPageTokens;
         const uint64_t scale = splash_kv_scale_element(head, place);
+        if (token >= histories[lane]) {
+          if (quantized)
+            for (const uint32_t tensor : {SPLASH_KV_KEY_SCALES, SPLASH_KV_VALUE_SCALES})
+              data.pool.slab<float>(kLayer, tensor, id)[scale] = std::nanf("");
+          else
+            for (uint32_t dimension = 0; dimension < kHeadDimension; ++dimension)
+              data.pool.slab<uint16_t>(kLayer, SPLASH_KV_KEYS, id)[splash_kv_key_element(head, place, dimension,
+                                                                                         kHeadDimension)] = 0x7fc0;
+          continue;
+        }
         if (quantized) {
           data.pool.slab<float>(kLayer, SPLASH_KV_KEY_SCALES, id)[scale] = 0.02f * (1 + float((token + head) % 9) / 16);
           data.pool.slab<float>(kLayer, SPLASH_KV_VALUE_SCALES, id)[scale] =
@@ -304,7 +307,7 @@ struct Tree final {
 
 // The rows of a command: rows [first, first + rows) of each lane's, `stride`
 // rows a KV head staged, each lane's rows after the one before it, or with
-// trees each lane's block of rows as a tree; their inputs, staging and output
+// trees each lane's block of rows as a tree; their inputs and output
 // rows. A lane's layout entry may hold fewer rows than its bound (laneRows,
 // as a decode step's proposer writes them): the rest of its packed rows are
 // in no lane.
@@ -315,12 +318,8 @@ struct Step final {
   std::vector<Tree> trees;
   std::vector<uint32_t> laneRows;
   ops::RelativeAttentionRows inputs;
-  ops::RelativeAttentionStaging staging;
   metal::MetalBuffer output, layout, tree;
 
-  [[nodiscard]] uint64_t fused(uint32_t lane, uint32_t head, uint32_t row) const {
-    return ((uint64_t{lane} * kKvHeads + head / kGroup) * stride + row) * kGroup + head % kGroup;
-  }
   [[nodiscard]] uint64_t outputIndex(uint32_t lane, uint32_t head, uint32_t row, uint32_t dimension) const {
     return ((uint64_t{lane} * rows + row) * kQueryHeads + head) * kHeadDimension + dimension;
   }
@@ -342,12 +341,9 @@ Step makeStep(metal::MetalBackend &backend, const Case &data, uint32_t first, ui
               std::vector<Tree> trees = {}, std::vector<uint32_t> laneRows = {}) {
   const uint64_t packed = uint64_t{data.lanes} * rows;
   if (laneRows.empty()) laneRows.assign(data.lanes, rows);
-  Step step{first, rows, stride, std::move(trees), std::move(laneRows), {}, {}, {}, {}, {}};
+  Step step{first, rows, stride, std::move(trees), std::move(laneRows), {}, {}, {}, {}};
   step.inputs = {poisoned(backend, packed * kStride * 2), zeroed(backend, packed * kKvHeads * kHeadDimension * 2),
                  zeroed(backend, packed * kKvHeads * kHeadDimension * 2)};
-  const ops::RelativeAttentionStagingBytes bytes =
-      RelativeAttention::stagingBytes(sequencesOf(data, step), data.layout);
-  step.staging = {poisoned(backend, bytes.queries), poisoned(backend, bytes.states), poisoned(backend, bytes.sinks)};
   step.output = zeroed(backend, packed * kQueryHeads * kHeadDimension * 2);
   step.layout = zeroed(backend, uint64_t{data.lanes} * sizeof(SplashLaneRows));
   if (!step.trees.empty()) step.tree = zeroed(backend, packed * sizeof(SplashTreeRow));
@@ -370,132 +366,88 @@ Step makeStep(metal::MetalBackend &backend, const Case &data, uint32_t first, ui
   return step;
 }
 
-ops::RelativeAttentionPlan planOf(const Case &data, const Step &step) {
-  return RelativeAttention::plan(sequencesOf(data, step), data.layout, data.attention(), ops::Int8Activations::On,
-                                 RelativeAttention::workspace(data.lanes * ops::kAttentionSequenceSplits, data.layout),
-                                 data.variant);
-}
-
-// The prepare and the attention of a step, as the runtime encodes them.
-metal::CommandGraph encode(const Case &data, const Step &step, const ops::RelativeAttentionPlan &plan,
-                           const metal::MetalBuffer &partials, const metal::MetalBuffer &statistics) {
-  metal::CommandGraph graph;
-  const std::vector<kv::ChunkedPrefillParams> sequences = sequencesOf(data, step);
-  const ops::AttentionRows rows{step.layout, data.lanes * step.rows, step.tree};
-  RelativeAttention::addProjection(graph, step.inputs, data.weights, step.staging, data.layer, data.tables, sequences,
-                                   rows, data.layout, data.variant);
-  const std::vector<ops::AttentionHistory> histories(data.lanes, {data.layer});
-  RelativeAttention::addAttention(graph, plan, step.staging, data.weights, partials, statistics, sequences,
-                                  data.tables, histories, rows, {step.inputs.projection, step.output});
-  return graph;
-}
-
-void run(metal::MetalBackend &backend, const Case &data, const Step &step, const ops::RelativeAttentionPlan &plan) {
-  const metal::MetalBuffer partials = poisoned(backend, plan.workspace().partialsBytes);
-  const metal::MetalBuffer statistics = poisoned(backend, plan.workspace().statisticsBytes);
-  const metal::CommandGraph graph = encode(data, step, plan, partials, statistics);
-  const auto &dispatches = graph.dispatches();
-  const std::string format(kv::formatFacts(data.layout.format)->kernelPrefix);
-  require(dispatches[0].pipelineName ==
-              "relative_attention_" + format + "_prepare" + (data.variant.positionScaled ? "_scaled" : ""),
-          "the prepare names another variant's kernel");
-  // A dispatch of one split a sequence runs the direct kernel, any other the
-  // split and the reduce.
-  size_t at = 1;
-  for (const ops::RelativeAttentionPlan::Dispatch &dispatch : plan.dispatches()) {
-    const bool direct = plan.direct(dispatch);
-    require(direct == (dispatch.splits == 1) && dispatches.size() >= at + (direct ? 1 : 2) &&
-                (direct ? dispatches[at].pipelineName == plan.directPipeline()
-                        : dispatches[at].pipelineName == plan.splitPipeline() &&
-                              dispatches[at + 1].threadsPerThreadgroup.x == kHeadDimension),
-            "an attention dispatch runs other kernels than its splits'");
-    at += direct ? 1 : 2;
+// A step's plan on this device, or at `splits` a part, in the workspaces the
+// runtime holds for it, two lanes' at least, its INT8 pages scored with INT8
+// queries or never, as the case says; with passPages, that of a device whose
+// caches hold so many pages and which few parts fill.
+ops::RelativeAttentionPlan planOf(const metal::MetalBackend &backend, const Case &data, const Step &step,
+                                  ops::StepKind kind, std::optional<uint32_t> splits = std::nullopt,
+                                  uint32_t passPages = 0) {
+  ops::AttentionCalibration calibration = ops::KernelCalibration::of(backend.capabilities()).attention;
+  calibration.int8QueriesFromPages = data.int8Queries ? 1 : ops::kNever;
+  if (passPages) {
+    calibration.cores = 1;
+    calibration.chunkPassBytes = passPages * 2 * kPageTokens * data.layout.dataBytesPerTokenHead();
   }
-  require(dispatches.size() == at, "an attention runs more dispatches than its plan's");
-  for (uint32_t lane = 0; lane < data.lanes; ++lane)
-    require(plan.sequences()[lane].splits == test::attentionSplits(step.rows, data.histories[lane] + step.first,
-                                                                   false, data.variant.windowTokens),
-            "a lane's splits are not the paged attention's");
-  static_cast<void>(backend.submitCommandAsync(dispatches).wait());
+  const bool decode = kind == ops::StepKind::Decode;
+  const uint32_t lanes = std::max(data.lanes, 2u);
+  const ops::AttentionWorkspace sequence = RelativeAttention::sequenceWorkspace(data.layout);
+  const ops::AttentionWorkspace workspace =
+      decode ? RelativeAttention::stepWorkspace(data.layout, lanes)
+             : ops::AttentionWorkspace{sequence.partialsBytes * lanes, sequence.statisticsBytes * lanes};
+  return RelativeAttention::plan(sequencesOf(data, step), data.layout, calibration, ops::Int8Activations::On, workspace,
+                                 data.variant, kind, splits);
 }
 
-// A decode step's plan of a case's lanes, with the runtime's workspace of them.
-ops::RelativeAttentionPlan decodePlanOf(const Case &data, const Step &step) {
-  return RelativeAttention::plan(sequencesOf(data, step), data.layout, data.attention(), ops::Int8Activations::On,
-                                 RelativeAttention::stepWorkspace(data.layout, data.lanes), data.variant,
-                                 ops::StepKind::Decode);
-}
-
-// A lane's single-pass splits: decodeSplits of the pages its tile reads, in
-// a step of the case's lanes.
-uint32_t decodeLaneSplits(const Case &data, const Step &step, uint32_t lane) {
-  const uint32_t pages = (data.histories[lane] + step.first + step.rows + kPageTokens - 1) / kPageTokens;
-  return RelativeAttention::decodeSplits(
-      data.variant.windowTokens ? std::min(pages, kv::windowAttentionPages(data.variant.windowTokens)) : pages,
-      step.rows, data.lanes, data.attention());
-}
-
-// A decode step's single pass on a poisoned workspace and zero counters, as
-// the runtime encodes it: one dispatch of the plan's kernel, which leaves
-// its counters zero.
-void runDecode(metal::MetalBackend &backend, const Case &data, const Step &step,
-               const ops::RelativeAttentionPlan &plan) {
+// A step as the runtime encodes it, its attention after the store of its K/V
+// where the plan's sequences do not store their own, on a poisoned workspace
+// and zero counters, which it leaves zero; `output` its rows, with their
+// Table16 where it asks.
+void run(metal::MetalBackend &backend, const Case &data, const Step &step, const ops::RelativeAttentionPlan &plan,
+         const ops::AttentionOutputRows &output) {
   const ops::AttentionWorkspace bytes = plan.workspace();
   const ops::RelativeAttentionWorkspace workspace{poisoned(backend, bytes.partialsBytes),
                                                   poisoned(backend, bytes.statisticsBytes),
                                                   zeroed(backend, RelativeAttention::kCountersBytes)};
-  metal::CommandGraph graph;
-  RelativeAttention::addDecode(graph, plan, step.inputs, data.weights, data.layer, data.tables,
-                               sequencesOf(data, step), {step.layout, data.lanes * step.rows, step.tree}, workspace,
-                               {step.inputs.projection, step.output});
-  require(graph.dispatches().size() == 1 && graph.dispatches()[0].pipelineName == plan.decodePipeline(),
-          "a single pass runs another kernel than its plan's");
-  for (uint32_t lane = 0; lane < data.lanes; ++lane)
-    require(plan.sequences()[lane].splits == decodeLaneSplits(data, step, lane), "a lane's splits are not its own");
+  const std::vector<kv::ChunkedPrefillParams> sequences = sequencesOf(data, step);
+  const ops::AttentionRows rows{step.layout, data.lanes * step.rows, step.tree};
+  const std::vector<ops::AttentionHistory> histories(data.lanes, {data.layer});
+  const auto encode = [&](metal::CommandGraph &graph) {
+    if (plan.storesApart())
+      RelativeAttention::addStore(graph, step.inputs, data.layer, data.tables, sequences, rows, data.layout);
+    const ops::PreparedInput prepared = RelativeAttention::addAttention(
+        graph, plan, step.inputs, data.weights, workspace, sequences, data.tables, histories, rows, output);
+    require(prepared.layout == output.input, "an attention describes another input than it writes");
+  };
+  metal::CommandGraph graph, start;
+  encode(graph);
+  start.prepareAlternates();
+  encode(start);
+  size_t dispatches = plan.storesApart();
+  for (const ops::RelativeAttentionPlan::Dispatch &dispatch : plan.dispatches()) {
+    uint32_t passes = 1;
+    for (const auto &sequence : plan.sequences().subspan(dispatch.first, dispatch.sequences))
+      passes = std::max(passes, sequence.passes);
+    dispatches += passes;
+  }
+  require(graph.dispatches().size() == dispatches &&
+              graph.dispatches().back().pipelineName == plan.pipeline(),
+          "an attention runs other dispatches than its plan's");
+  require(start.dispatches().back().pipelineName == (plan.alternate().empty() ? plan.pipeline() : plan.alternate()),
+          "a start's graph does not name the kernel of the other queries' format");
   static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
   const auto *counters = contents<uint32_t>(workspace.counters);
   require(std::all_of(counters, counters + RelativeAttention::kCountersBytes / 4, [](uint32_t c) { return !c; }),
-          "a single pass left a counter it arrived at");
+          "an attention left a counter it arrived at");
+}
+void run(metal::MetalBackend &backend, const Case &data, const Step &step, const ops::RelativeAttentionPlan &plan) {
+  run(backend, data, step, plan, {step.inputs.projection, step.output});
 }
 
-// ---- The prepare -----------------------------------------------------------
+// ---- The store --------------------------------------------------------------
 
-// Within `ulps` bf16 steps of `expected` (the prepare rounds once, or twice
-// where it scales).
-void near(double actual, double expected, double ulps, const std::string &what) {
-  if (!(std::fabs(actual - expected) <= ulps * ulpBf16(float(expected)) * (1 + 1e-6)))
+// Within a bf16 step of `expected`.
+void near(double actual, double expected, const std::string &what) {
+  if (!(std::fabs(actual - expected) <= 1.01 * ulpBf16(float(expected)) * (1 + 1e-6)))
     throw std::runtime_error(what + " is " + std::to_string(actual) + ", fp64 " + std::to_string(expected));
 }
 
-// The staged queries, relative states and sinks, and the stored keys and
-// values of every row of a step, against fp64.
-void checkPrepare(const Case &data, const Step &step, const std::string &what) {
-  const double rounding = data.variant.positionScaled ? 2.01 : 1.01;
+// The stored keys and values of every row of a step, against fp64.
+void checkStore(const Case &data, const Step &step, const std::string &what) {
   for (uint32_t lane = 0; lane < data.lanes; ++lane)
     for (uint32_t row = 0; row < step.laneRows[lane]; ++row) {
       const uint32_t absolute = step.first + row;
-      const uint32_t position = data.histories[lane] + step.depth(lane, row);
-      const double scale = data.variant.positionScaled ? logScale(position) : 1.0;
       const std::string at = what + ": lane " + std::to_string(lane) + " row " + std::to_string(absolute);
-      for (uint32_t head = 0; head < kQueryHeads; ++head) {
-        std::vector<double> queries(kHeadDimension), states(kStates);
-        for (uint32_t d = 0; d < kHeadDimension; ++d)
-          queries[d] = double(projection(lane, absolute, head * kHeadDimension + d)) * double(queryScale(head, d));
-        for (uint32_t k = 0; k < kStates; ++k)
-          states[k] =
-              double(projection(lane, absolute, kStateOffset + head * kStates + k)) * double(relativeScale(head, k));
-        const double queryClip = clipFactor(queries, SPLASH_RELATIVE_ATTENTION_QK_CLIP);
-        const double stateClip = clipFactor(states, SPLASH_RELATIVE_ATTENTION_STATE_CLIP);
-        const uint64_t fused = step.fused(lane, head, row);
-        for (uint32_t d = 0; d < kHeadDimension; ++d)
-          near(bf16ToFloat(contents<uint16_t>(step.staging.queries)[fused * kHeadDimension + d]),
-               queries[d] * queryClip * scale, rounding, at + " query head " + std::to_string(head));
-        for (uint32_t k = 0; k < kStates; ++k)
-          near(contents<float>(step.staging.states)[fused * kStates + k], states[k] * stateClip * scale, rounding,
-               at + " relative state of head " + std::to_string(head));
-        require(contents<float>(step.staging.sinks)[fused] == projection(lane, absolute, kSinkOffset + head),
-                at + ": a sink is not its row's own");
-      }
       // The row's K/V at the slot of its row.
       const uint32_t token = data.histories[lane] + absolute;
       for (uint32_t head = 0; head < kKvHeads; ++head) {
@@ -516,8 +468,8 @@ void checkPrepare(const Case &data, const Step &step, const std::string &what) {
         for (uint32_t d = 0; d < kHeadDimension; ++d) {
           const double key = keys[d] * keyClip, value = values[d] * inverse;
           if (data.layout.format == kv::Format::BFloat16) {
-            near(data.key(lane, head, token, d), key, 1.01, at + " key");
-            near(data.value(lane, head, token, d), value, 1.01, at + " value");
+            near(data.key(lane, head, token, d), key, at + " key");
+            near(data.value(lane, head, token, d), value, at + " value");
           } else {
             require(std::fabs(data.key(lane, head, token, d) - key) <= keyLargest / 127 * 0.51 + ulpBf16(float(key)) &&
                         std::fabs(data.value(lane, head, token, d) - value) <=
@@ -589,24 +541,39 @@ StoredKv stored(const Case &data, uint32_t lane, uint32_t first, uint32_t end) {
 }
 
 // The fp64 attention of a lane's row and query head over the K/V the pages
-// hold, from what the prepare staged: its queries (as INT8 codes times their
-// row's scale where the case scores INT8 queries), its relative states, whose
-// dot with the bias table's row of a key's distance below the extent adds to
-// its score, and its sink, a key with no value.
+// hold: its query, scaled, clipped and, position-scaled, scaled by its
+// position, rounded to bf16 after each as the source rounds it (as INT8 codes
+// times their row's scale where the case scores INT8 queries), its relative
+// states alike, whose dot with the bias table's row of a key's distance below
+// the extent adds to its score, and its sink, a key with no value.
 Reference reference(const Case &data, const Step &step, const StoredKv &kv, uint32_t lane, uint32_t row,
                     uint32_t head) {
-  const uint64_t fused = step.fused(lane, head, row);
-  std::array<double, kHeadDimension> queries{};
-  for (uint32_t d = 0; d < kHeadDimension; ++d)
-    queries[d] = bf16ToFloat(contents<uint16_t>(step.staging.queries)[fused * kHeadDimension + d]);
+  const uint32_t absolute = step.first + row;
+  const double scale =
+      data.variant.positionScaled ? logScale(data.histories[lane] + step.depth(lane, row)) : 1.0;
+  const auto prepared = [&](uint32_t count, double clip, auto value) {
+    std::vector<double> values(count);
+    for (uint32_t i = 0; i < count; ++i) values[i] = value(i);
+    const double factor = clipFactor(values, clip);
+    for (double &v : values) {
+      v = bf16(float(v * factor));
+      if (data.variant.positionScaled) v = bf16(float(v * scale));
+    }
+    return values;
+  };
+  std::vector<double> queries = prepared(kHeadDimension, SPLASH_RELATIVE_ATTENTION_QK_CLIP, [&](uint32_t d) {
+    return double(projection(lane, absolute, head * kHeadDimension + d)) * double(queryScale(head, d));
+  });
+  const std::vector<double> states = prepared(kStates, SPLASH_RELATIVE_ATTENTION_STATE_CLIP, [&](uint32_t k) {
+    return double(projection(lane, absolute, kStateOffset + head * kStates + k)) * double(relativeScale(head, k));
+  });
   if (data.int8Queries) {
     float largest = 0;
     for (const double value : queries) largest = std::max(largest, float(std::fabs(value)));
     const test::Int8Block block = test::int8Block(largest);
     for (double &value : queries) value = double(test::int8Code(float(value), block)) * block.scale;
   }
-  const float *states = &contents<float>(step.staging.states)[fused * kStates];
-  const double sink = contents<float>(step.staging.sinks)[fused];
+  const double sink = projection(lane, absolute, kSinkOffset + head);
   const std::vector<Key> keys = keysOf(data, step, lane, row);
   std::vector<double> scores(keys.size());
   double maximum = sink;
@@ -617,7 +584,7 @@ Reference reference(const Case &data, const Step &step, const StoredKv &kv, uint
     score /= std::sqrt(double(kHeadDimension));
     if (keys[i].distance < kExtent)
       for (uint32_t k = 0; k < kStates; ++k)
-        score += double(states[k]) * contents<float>(data.weights.bias)[keys[i].distance * kStates + k];
+        score += states[k] * double(biasOf(keys[i].distance, k, data.fineBias));
     scores[i] = score;
     maximum = std::max(maximum, score);
   }
@@ -696,141 +663,64 @@ std::string describe(const Case &data, std::string_view phase) {
                      (data.variant.windowTokens ? " window " + std::to_string(data.variant.windowTokens)
                                                 : " whole history, position-scaled");
   for (uint32_t lane = 0; lane < data.lanes; ++lane) text += " " + std::to_string(data.histories[lane]);
-  return text + (data.tiles == Tiles::Apple9 ? " (Apple9's tiles)" : "");
-}
-
-// The direct kernel writes the split and reduce's bits: a lane's prompt chunk
-// whose plan runs it (one split), after its prepare, attended by it through
-// addAttention and by the split and the reduce of the paged attention's tiles
-// of 8 rows at the same split (as checkSplitCounts encodes them), each into
-// plain output rows: the same output bits. It writes no out-projection table
-// (such a chunk's out-projection reads plain rows): addAttention refuses a
-// table input for it. Returns whether the plan runs it.
-bool checkDirectBits(metal::MetalBackend &backend, const Case &data, const Step &step,
-                     const ops::RelativeAttentionPlan &plan, const std::string &what) {
-  if (data.lanes != 1 || plan.dispatches().size() != 1 || !plan.direct(plan.dispatches()[0])) return false;
-  const std::vector<kv::ChunkedPrefillParams> sequences = sequencesOf(data, step);
-  const ops::AttentionRows rows{step.layout, step.rows, step.tree};
-  const std::vector<ops::AttentionHistory> histories{{data.layer}};
-  constexpr uint32_t width = kQueryHeads * kHeadDimension;
-  const ops::AttentionWorkspace workspace = plan.workspace();
-  const auto attend = [&](bool direct) {
-    const metal::MetalBuffer partials = poisoned(backend, workspace.partialsBytes);
-    const metal::MetalBuffer statistics = poisoned(backend, workspace.statisticsBytes);
-    const metal::MetalBuffer hidden = poisoned(backend, uint64_t{step.rows} * width * 2);
-    metal::CommandGraph graph;
-    if (direct) {
-      RelativeAttention::addAttention(graph, plan, step.staging, data.weights, partials, statistics, sequences,
-                                      data.tables, histories, rows,
-                                      {step.inputs.projection, hidden, ops::AttentionOutput::Every, {},
-                                       ops::LinearInput::Plain});
-      require(graph.dispatches().size() == 1 && graph.dispatches()[0].pipelineName == plan.directPipeline(),
-              what + ": a chunk of one split runs other kernels than the direct one");
-    } else {
-      SplashAttentionParams params{.sequences = 1, .first_sequence = 0, .rows = step.rows,
-                                   .tiles = kv::attentionTiles(step.rows), .trees = 0, .last_rows = 0,
-                                   .kv = data.layer, .sequence = {}, .tile_sequence = {}};
-      params.sequence[0] = {.committed_tokens = sequences[0].committed_tokens, .row_bound = step.rows,
-                            .layout_row = 0, .stage_row = 0, .chunk_stride = step.stride,
-                            .page_table_entries = sequences[0].page_table_entries, .split_count = 1,
-                            .first_tile = 0, .first_slot = 0, .block_stride = 0, .block_list = 0};
-      graph.add(plan.splitPipeline(),
-                {step.staging.queries, partials, statistics, partials, step.layout, step.staging.states,
-                 data.weights.bias},
-                params, {kKvHeads, kv::attentionTiles(step.rows), 1});
-      graph.addresses(data.tables);
-      graph.add(plan.reducePipeline(),
-                {partials, statistics, step.inputs.projection, hidden, hidden, hidden, step.layout,
-                 step.staging.sinks},
-                params, {kKvHeads, kv::kAttentionTileRows * kGroup, kv::attentionTiles(step.rows)},
-                {kHeadDimension, 1, 1});
-    }
-    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
-    const auto *begin = contents<std::byte>(hidden);
-    return std::vector<std::byte>(begin, begin + hidden.sizeBytes());
-  };
-  {
-    const metal::MetalBuffer partials = poisoned(backend, workspace.partialsBytes);
-    const metal::MetalBuffer statistics = poisoned(backend, workspace.statisticsBytes);
-    const metal::MetalBuffer hidden = poisoned(backend, uint64_t{step.rows} * width * 2);
-    const metal::MetalBuffer table =
-        poisoned(backend, ops::tableBytes(width, uint64_t{ops::tableTiles(step.rows)} * GGUF_TABLE16_ROWS));
-    const metal::MetalBuffer sums = poisoned(backend, ops::tableSumsBytes(ops::LinearInput::Table16, width, step.rows));
-    metal::CommandGraph graph;
-    bool refused = false;
-    try {
-      RelativeAttention::addAttention(graph, plan, step.staging, data.weights, partials, statistics, sequences,
-                                      data.tables, histories, rows,
-                                      {step.inputs.projection, hidden, ops::AttentionOutput::Every,
-                                       {table, sums, {}, {}}, ops::LinearInput::Table16});
-    } catch (const std::invalid_argument &) {
-      refused = true;
-    }
-    require(refused && graph.dispatches().empty(), what + ": the direct kernel took the out-projection's table");
-  }
-  const std::vector<std::byte> direct = attend(true), split = attend(false);
-  if (direct == split) return true;
-  // The first output element that differs, and how many do.
-  std::string where;
-  size_t differ = 0;
-  for (size_t at = 0; at + 1 < direct.size(); at += 2)
-    if (std::memcmp(&direct[at], &split[at], 2)) {
-      if (!differ++) {
-        uint16_t a = 0, b = 0;
-        std::memcpy(&a, &direct[at], 2);
-        std::memcpy(&b, &split[at], 2);
-        const size_t element = at / 2;
-        where = " (row " + std::to_string(element / width) + " head " +
-                std::to_string(element % width / kHeadDimension) + " dimension " +
-                std::to_string(element % kHeadDimension) + ": " + std::to_string(bf16ToFloat(a)) + " against " +
-                std::to_string(bf16ToFloat(b)) + ")";
-      }
-    }
-  throw std::runtime_error(what + ": the direct kernel wrote other bits than the split and reduce, " +
-                           std::to_string(differ) + " output elements" + where);
+  return text;
 }
 
 // A prefill of `rows` rows after a cached prefix of `history` tokens, as one
 // chunk, and again as the chunks `split` lists, each over the K/V its
-// predecessors stored: its prepare and its every checked row, and the bits of
-// each chunk of one split (checkDirectBits).
+// predecessors stored, at the device's splits and at `splits` a part: its
+// stores and its every checked row.
 void checkPrefill(metal::MetalBackend &backend, kv::Format format, bool int8Queries,
                   ops::RelativeAttentionVariant variant, uint32_t history, uint32_t rows,
-                  std::vector<uint32_t> split = {}, Tiles tiles = Tiles::Apple10) {
-  const Case data = makeCase(backend, format, int8Queries, variant, 1, rows, {history}, tiles);
+                  std::vector<uint32_t> split = {}, std::vector<uint32_t> splits = {}) {
+  const Case data = makeCase(backend, format, int8Queries, variant, 1, rows, {history});
   const std::string what = describe(data, "prefill") + " rows " + std::to_string(rows);
   double largest = 0;
-  uint32_t direct = 0, chunks = 0;
   split.insert(split.begin(), rows);
+  splits.insert(splits.begin(), 0);
   for (const uint32_t chunk : split)
     for (uint32_t first = 0; first < rows; first += chunk) {
       const uint32_t chunkRows = std::min(chunk, rows - first);
       const Step step =
           makeStep(backend, data, first, chunkRows, (chunkRows + kPageTokens - 1) / kPageTokens * kPageTokens);
-      const ops::RelativeAttentionPlan plan = planOf(data, step);
-      const std::string at = what + " in chunks of " + std::to_string(chunk);
-      run(backend, data, step, plan);
-      checkPrepare(data, step, what);
-      largest = std::max(largest, checkOutput(data, step, at));
-      direct += checkDirectBits(backend, data, step, plan, at + " from row " + std::to_string(first));
-      ++chunks;
+      for (const uint32_t forced : splits) {
+        run(backend, data, step,
+            planOf(backend, data, step, ops::StepKind::Prefill, forced ? std::optional(forced) : std::nullopt));
+        checkStore(data, step, what);
+        largest = std::max(largest, checkOutput(data, step, what + " in chunks of " + std::to_string(chunk) +
+                                                                " at " + std::to_string(forced) + " splits"));
+      }
     }
   std::cout << what << (split.size() > 1 ? " and in chunks" : "") << ": " << data.poisoned
-            << " table entries of NaNs below the window, largest error " << largest << " of its bound, " << direct
-            << " of " << chunks << " chunks direct, the split and reduce's bits PASS\n";
+            << " table entries of NaNs below the window, largest error " << largest << " of its bound PASS\n";
 }
 
-// A verify step of chains of a lane's eight rows each, one to a batch of
-// lanes, each lane's history its own.
-void checkVerify(metal::MetalBackend &backend, kv::Format format, bool int8Queries,
-                 ops::RelativeAttentionVariant variant, std::span<const uint32_t> histories) {
-  const Case data = makeCase(backend, format, int8Queries, variant, uint32_t(histories.size()), kLaneRows,
-                             {histories.begin(), histories.end()});
-  const Step step = makeStep(backend, data, 0, kLaneRows, kPageTokens);
-  run(backend, data, step, planOf(data, step));
-  const std::string what = describe(data, "verify");
-  checkPrepare(data, step, what);
-  std::cout << what << ": largest error " << checkOutput(data, step, what) << " of its bound PASS\n";
+// Chunks whose parts read their histories in passes of four pages, a dispatch
+// each: one of two passes at their edge and a token to each side of it, two of
+// more, and two sequences in a command, of eight passes and of one.
+void checkPasses(metal::MetalBackend &backend, kv::Format format, bool int8Queries) {
+  constexpr uint32_t kPassPages = 4, kRows = 37;
+  double largest = 0;
+  for (const std::vector<uint32_t> &histories :
+       {std::vector<uint32_t>{219}, {218}, {220}, {478}, {1003}, {1003, 100}}) {
+    const auto lanes = static_cast<uint32_t>(histories.size());
+    const Case data = makeCase(backend, format, int8Queries, kFull, lanes, kRows, histories);
+    const Step step = makeStep(backend, data, 0, kRows, (kRows + kPageTokens - 1) / kPageTokens * kPageTokens);
+    const ops::RelativeAttentionPlan plan =
+        planOf(backend, data, step, ops::StepKind::Prefill, std::nullopt, kPassPages);
+    for (uint32_t s = 0; s < lanes; ++s) {
+      const uint32_t pages = (histories[s] + kRows + kPageTokens - 1) / kPageTokens;
+      require(plan.sequences()[s].passes == (pages < 2 * kPassPages ? 1 : pages / kPassPages) &&
+                  (plan.sequences()[s].passes == 1 || plan.sequences()[s].splits == 1),
+              "a chunk of few parts' waves reads its history in other passes than its pages fill");
+    }
+    run(backend, data, step, plan);
+    const std::string what = describe(data, "prefill in passes");
+    checkStore(data, step, what);
+    largest = std::max(largest, checkOutput(data, step, what));
+  }
+  std::cout << "prefill in passes of " << kPassPages << " pages " << label(format, int8Queries) << ": largest error "
+            << largest << " of its bound PASS\n";
 }
 
 // Lanes' blocks of `rows` rows as trees, lane by lane in turn: a chain, a
@@ -852,527 +742,188 @@ std::vector<Tree> treesOf(uint32_t lanes, uint32_t rows) {
   return trees;
 }
 
-// A verify of lanes whose blocks of two tiles' rows are trees (treesOf).
-void checkTreeVerify(metal::MetalBackend &backend, kv::Format format, bool int8Queries,
-                     ops::RelativeAttentionVariant variant, std::span<const uint32_t> histories) {
-  constexpr uint32_t kRows = SPLASH_TARGET_VERIFY_ROWS;
-  static_assert(kRows == 2 * kv::kAttentionTileRows, "a block of two tiles");
-  const auto count = uint32_t(histories.size());
-  const Case data = makeCase(backend, format, int8Queries, variant, count, kRows, {histories.begin(), histories.end()});
-  const Step step = makeStep(backend, data, 0, kRows, kPageTokens, treesOf(count, kRows));
-  run(backend, data, step, planOf(data, step));
-  const std::string what = describe(data, "tree verify");
-  checkPrepare(data, step, what);
-  std::cout << what << ": largest error " << checkOutput(data, step, what) << " of its bound PASS\n";
-}
-
-// Split and reduce derive the same pages for any split count, so every count
-// the lane workspace holds gives the reference: a decode lane of each count,
-// encoded as addAttention encodes it with the count set.
-void checkSplitCounts(metal::MetalBackend &backend, kv::Format format, bool int8Queries,
-                      ops::RelativeAttentionVariant variant, uint32_t history) {
-  const Case data = makeCase(backend, format, int8Queries, variant, 1, kLaneRows, {history});
-  const Step step = makeStep(backend, data, 0, kLaneRows, kPageTokens);
-  const ops::RelativeAttentionPlan plan = planOf(data, step);
-  run(backend, data, step, plan);
-  const ops::AttentionWorkspace workspace = RelativeAttention::workspace(kv::kAttentionMaximumSplits, data.layout);
-  const metal::MetalBuffer partials = poisoned(backend, workspace.partialsBytes);
-  const metal::MetalBuffer statistics = poisoned(backend, workspace.statisticsBytes);
-  const kv::ChunkedPrefillParams sequence = sequencesOf(data, step)[0];
-  for (uint32_t splits = 1; splits <= kv::kAttentionMaximumSplits; ++splits) {
-    std::memset(partials.contents(), 0xff, partials.sizeBytes());
-    std::memset(statistics.contents(), 0xff, statistics.sizeBytes());
-    std::memset(step.output.contents(), 0xff, step.output.sizeBytes());
-    SplashAttentionParams params{.sequences = 1, .first_sequence = 0, .rows = kLaneRows, .tiles = 1, .trees = 0,
-                                 .last_rows = 0, .kv = data.layer, .sequence = {}, .tile_sequence = {}};
-    params.sequence[0] = {.committed_tokens = sequence.committed_tokens, .row_bound = kLaneRows, .layout_row = 0,
-                          .stage_row = 0, .chunk_stride = kPageTokens,
-                          .page_table_entries = sequence.page_table_entries, .split_count = splits,
-                          .first_tile = 0, .first_slot = 0, .block_stride = 0, .block_list = 0};
-    metal::CommandGraph graph;
-    graph.add(plan.splitPipeline(),
-              {step.staging.queries, partials, statistics, partials, step.layout, step.staging.states,
-               data.weights.bias},
-              params, {kKvHeads, 1, splits});
-    graph.addresses(data.tables);
-    graph.add(plan.reducePipeline(),
-              {partials, statistics, step.inputs.projection, step.output, step.output, step.output, step.layout,
-               step.staging.sinks},
-              params, {kKvHeads, kLaneRows * kGroup, 1}, {kHeadDimension, 1, 1});
-    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
-    checkOutput(data, step, describe(data, "lane") + " of " + std::to_string(splits) + " splits");
-  }
-  std::cout << "split counts: " << describe(data, "lane") << " of 1-" << kv::kAttentionMaximumSplits
-            << " splits PASS\n";
-}
-
-// ---- The single pass -------------------------------------------------------
-
-// Every byte of each lane's block rows' K/V in their pages, which `poison`
-// overwrites: NaN values (BF16), or codes of -1 and NaN scales (INT8).
-std::vector<std::byte> blockKv(const Case &data, const Step &step, bool poison) {
-  std::vector<std::byte> bytes;
-  const auto visit = [&](std::byte *at, size_t size) {
-    for (size_t i = 0; i < size; ++i) {
-      bytes.push_back(at[i]);
-      if (poison) at[i] = i % 2 && data.layout.format == kv::Format::BFloat16 ? std::byte{0x7f} : std::byte{0xff};
-    }
-  };
-  const size_t element = data.layout.dataBytesPerTokenHead() / data.layout.headDimension;
-  for (uint32_t lane = 0; lane < data.lanes; ++lane)
-    for (uint32_t row = 0; row < step.laneRows[lane]; ++row) {
-      const uint32_t token = data.histories[lane] + step.first + row, page = data.page(lane, token);
-      const uint32_t place = token % kPageTokens;
-      const std::array<std::span<std::byte>, 4> spans = data.pool.layerSpans(page, kLayer);
-      for (uint32_t head = 0; head < kKvHeads; ++head) {
-        for (uint32_t d = 0; d < kHeadDimension; ++d) {
-          visit(spans[SPLASH_KV_KEYS].data() + splash_kv_key_element(head, place, d, kHeadDimension) * element,
-                element);
-          visit(spans[SPLASH_KV_VALUES].data() + data.pool.valueElement(head, place, d) * element, element);
-        }
-        if (data.layout.format == kv::Format::Int8)
-          for (const uint32_t tensor : {SPLASH_KV_KEY_SCALES, SPLASH_KV_VALUE_SCALES})
-            visit(spans[tensor].data() + splash_kv_scale_element(head, place) * sizeof(float), sizeof(float));
-      }
-    }
-  return bytes;
-}
-
-// A step's prepare alone, which stages what the reference reads (a single
-// pass stages the same bits in its own slots: checkDecodeBits), then its
-// block rows' K/V poisoned, which the single pass must store again.
-void runPrepare(metal::MetalBackend &backend, const Case &data, const Step &step) {
-  metal::CommandGraph graph;
-  RelativeAttention::addProjection(graph, step.inputs, data.weights, step.staging, data.layer, data.tables,
-                                   sequencesOf(data, step), {step.layout, data.lanes * step.rows, step.tree},
-                                   data.layout, data.variant);
-  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
-  static_cast<void>(blockKv(data, step, true));
-}
-
-// A decode step's single pass (RelativeAttention::addDecode) over lanes of
-// `bound` rows a lane (the step's lane cap), each holding laneRows of them as
-// a decode step's proposer chooses, chains or trees (treesOf), after the
-// prepare (runPrepare): the prepare's staging, the single pass's stores and
-// every checked row against fp64, and no row past a lane's rows written.
+// A decode step over lanes of `bound` rows a lane (the step's lane cap), each
+// holding laneRows of them as a decode step's proposer chooses, chains or
+// trees (treesOf), at the device's splits and at `splits` a part: its stores,
+// every checked row, and no row past a lane's rows written.
 void checkDecode(metal::MetalBackend &backend, kv::Format format, bool int8Queries,
                  ops::RelativeAttentionVariant variant, std::span<const uint32_t> histories, uint32_t bound,
-                 std::span<const uint32_t> laneRows, bool trees, Tiles tiles = Tiles::Apple10) {
+                 std::span<const uint32_t> laneRows, bool trees, std::vector<uint32_t> splits = {},
+                 bool fineBias = false) {
   const auto count = uint32_t(histories.size());
-  const Case data =
-      makeCase(backend, format, int8Queries, variant, count, bound, {histories.begin(), histories.end()}, tiles);
+  const Case data = makeCase(backend, format, int8Queries, variant, count, bound, {histories.begin(), histories.end()},
+                             fineBias);
   const Step step = makeStep(backend, data, 0, bound, kPageTokens, trees ? treesOf(count, bound) : std::vector<Tree>{},
                              std::vector<uint32_t>(laneRows.begin(), laneRows.end()));
-  runPrepare(backend, data, step);
-  runDecode(backend, data, step, decodePlanOf(data, step));
-  std::string what = describe(data, trees ? "tree decode" : "decode") + " rows";
+  std::string what = describe(data, trees ? "tree decode" : "decode") + (fineBias ? " of an F32 bias" : "") + " rows";
   for (const uint32_t rows : laneRows) what += " " + std::to_string(rows);
   what += " of " + std::to_string(bound);
-  checkPrepare(data, step, what);
-  const double largest = checkOutput(data, step, what);
-  for (uint32_t lane = 0; lane < count; ++lane)
-    for (uint32_t row = step.laneRows[lane]; row < bound; ++row)
-      for (uint32_t head = 0; head < kQueryHeads; ++head)
-        for (uint32_t d = 0; d < kHeadDimension; ++d)
-          require(!contents<uint16_t>(step.output)[step.outputIndex(lane, head, row, d)],
-                  what + ": a row past its lane's rows was written");
-  std::cout << what << ": largest error " << largest << " of its bound PASS\n";
-}
-
-// A lane's block run by the prepare, split and reduce at the single pass's
-// splits, as checkSplitCounts encodes them: the split of the same queries'
-// format (INT8 codes where the plan scores them).
-void runMultiPass(metal::MetalBackend &backend, const Case &data, const Step &step,
-                  const ops::RelativeAttentionPlan &decode) {
-  const std::vector<kv::ChunkedPrefillParams> sequences = sequencesOf(data, step);
-  const ops::AttentionRows rows{step.layout, step.rows, step.tree};
-  const uint32_t splits = decode.sequences()[0].splits;
-  const ops::AttentionWorkspace workspace = RelativeAttention::workspace(kv::kAttentionMaximumSplits, data.layout);
-  const metal::MetalBuffer partials = poisoned(backend, workspace.partialsBytes);
-  const metal::MetalBuffer statistics = poisoned(backend, workspace.statisticsBytes);
-  SplashAttentionParams params{.sequences = 1, .first_sequence = 0, .rows = step.rows, .tiles = 1,
-                               .trees = step.tree ? 1U : 0U, .last_rows = 0, .kv = data.layer,
-                               .sequence = {}, .tile_sequence = {}};
-  params.sequence[0] = {.committed_tokens = sequences[0].committed_tokens, .row_bound = step.rows, .layout_row = 0,
-                        .stage_row = 0, .chunk_stride = step.stride,
-                        .page_table_entries = sequences[0].page_table_entries, .split_count = splits,
-                        .first_tile = 0, .first_slot = 0, .block_stride = 0, .block_list = 0};
-  const std::string window = data.variant.windowTokens ? "_w1023" : "";
-  const std::string format = decode.decodePipeline().starts_with("relative_attention_q8q") ? "q8q"
-                             : data.layout.format == kv::Format::Int8                      ? "q8"
-                                                                                           : "bf16";
-  metal::CommandGraph graph;
-  RelativeAttention::addProjection(graph, step.inputs, data.weights, step.staging, data.layer, data.tables,
-                                   sequences, rows, data.layout, data.variant);
-  graph.add("relative_attention_" + format + "_split" + window,
-            {step.staging.queries, partials, statistics, step.tree ? step.tree : partials, step.layout,
-             step.staging.states, data.weights.bias},
-            params, {kKvHeads, 1, splits});
-  graph.addresses(data.tables);
-  graph.add("relative_attention_reduce" + window,
-            {partials, statistics, step.inputs.projection, step.output, step.output, step.output, step.layout,
-             step.staging.sinks},
-            params, {kKvHeads, kLaneRows * kGroup, 1}, {kHeadDimension, 1, 1});
-  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
-}
-
-// The single pass computes the prepare, split and reduce's bits: a lane of
-// the narrow cap's rows (one tile of 24 fused rows either way), run by both
-// at the single pass's splits, stores the same K/V and writes the same
-// output, the single pass over its block rows' poisoned slots.
-void checkDecodeBits(metal::MetalBackend &backend, kv::Format format, bool int8Queries,
-                     ops::RelativeAttentionVariant variant, uint32_t history, uint32_t rows, bool trees) {
-  const Case data = makeCase(backend, format, int8Queries, variant, 1, kLaneRows, {history});
-  const Step step = makeStep(backend, data, 0, kLaneRows, kPageTokens,
-                             trees ? treesOf(1, kLaneRows) : std::vector<Tree>{}, {rows});
-  const ops::RelativeAttentionPlan plan = decodePlanOf(data, step);
-  runMultiPass(backend, data, step, plan);
-  const std::vector<std::byte> stores = blockKv(data, step, true);
-  const auto *output = contents<uint16_t>(step.output);
-  const std::vector<uint16_t> attended(output, output + step.output.sizeBytes() / 2);
-  std::memset(step.output.contents(), 0, step.output.sizeBytes());
-  runDecode(backend, data, step, plan);
-  const std::string what = describe(data, trees ? "tree decode" : "decode") + " rows " + std::to_string(rows);
-  require(blockKv(data, step, false) == stores, what + ": the single pass stored other K/V bits than the prepare");
-  require(std::equal(attended.begin(), attended.end(), output),
-          what + ": the single pass wrote other bits than the split and reduce at its splits");
-  std::cout << what << " at " << plan.sequences()[0].splits
-            << " splits: the prepare, split and reduce's bits PASS\n";
-}
-
-// The single pass's splits partition the same pages for any count, so each
-// count up to SPLASH_RELATIVE_ATTENTION_DECODE_SPLITS gives the reference: a
-// lane of `bound` rows of each count, encoded as addDecode encodes it with
-// the count set, which leaves its counters zero.
-void checkDecodeSplitCounts(metal::MetalBackend &backend, kv::Format format, bool int8Queries,
-                            ops::RelativeAttentionVariant variant, uint32_t history, uint32_t bound,
-                            Tiles tiles = Tiles::Apple10) {
-  constexpr uint32_t kSplits = SPLASH_RELATIVE_ATTENTION_DECODE_SPLITS;
-  const Case data = makeCase(backend, format, int8Queries, variant, 1, bound, {history}, tiles);
-  const Step step = makeStep(backend, data, 0, bound, kPageTokens, treesOf(1, bound));
-  const ops::RelativeAttentionPlan plan = decodePlanOf(data, step);
-  const ops::AttentionWorkspace workspace =
-      RelativeAttention::workspace(2 * kv::attentionTiles(bound) * kSplits, data.layout);
-  const metal::MetalBuffer partials = poisoned(backend, workspace.partialsBytes);
-  const metal::MetalBuffer statistics = poisoned(backend, workspace.statisticsBytes);
-  const metal::MetalBuffer counters = zeroed(backend, RelativeAttention::kCountersBytes);
-  const kv::ChunkedPrefillParams sequence = sequencesOf(data, step)[0];
-  runPrepare(backend, data, step);
-  for (uint32_t splits = 1; splits <= kSplits; ++splits) {
-    std::memset(step.output.contents(), 0xff, step.output.sizeBytes());
-    SplashAttentionParams params{.sequences = 1, .first_sequence = 0, .rows = bound,
-                                 .tiles = kv::attentionTiles(bound), .trees = 1, .last_rows = 0, .kv = data.layer,
-                                 .sequence = {}, .tile_sequence = {}};
-    params.sequence[0] = {.committed_tokens = sequence.committed_tokens, .row_bound = bound, .layout_row = 0,
-                          .stage_row = 0, .chunk_stride = kPageTokens,
-                          .page_table_entries = sequence.page_table_entries, .split_count = splits,
-                          .first_tile = 0, .first_slot = 0, .block_stride = 0, .block_list = 0};
-    metal::CommandGraph graph;
-    graph.add(plan.decodePipeline(),
-              {step.inputs.projection, step.inputs.keys, step.inputs.values, data.weights.queryScale,
-               data.weights.relativeScale, data.weights.bias, partials, statistics, counters, step.output,
-               step.output, step.output, step.tree, step.layout},
-              params, {kKvHeads, 1, splits});
-    graph.addresses(data.tables);
-    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
-    const std::string what = describe(data, "tree decode") + " of " + std::to_string(splits) + " splits";
-    checkOutput(data, step, what);
-    const auto *left = contents<uint32_t>(counters);
-    require(std::all_of(left, left + RelativeAttention::kCountersBytes / 4, [](uint32_t c) { return !c; }),
-            what + ": a counter left nonzero");
+  double largest = 0;
+  splits.insert(splits.begin(), 0);
+  for (const uint32_t forced : splits) {
+    std::memset(step.output.contents(), 0, step.output.sizeBytes());
+    run(backend, data, step,
+        planOf(backend, data, step, ops::StepKind::Decode, forced ? std::optional(forced) : std::nullopt));
+    const std::string at = what + " at " + std::to_string(forced) + " splits";
+    checkStore(data, step, at);
+    largest = std::max(largest, checkOutput(data, step, at));
+    for (uint32_t lane = 0; lane < count; ++lane)
+      for (uint32_t row = step.laneRows[lane]; row < bound; ++row)
+        for (uint32_t head = 0; head < kQueryHeads; ++head)
+          for (uint32_t d = 0; d < kHeadDimension; ++d)
+            require(!contents<uint16_t>(step.output)[step.outputIndex(lane, head, row, d)],
+                    at + ": a row past its lane's rows was written");
   }
-  std::cout << "split counts: " << describe(data, "tree decode") << " rows " << bound << " of 1-" << kSplits
-            << " splits PASS\n";
+  std::cout << what << (splits.size() > 1 ? " at " + std::to_string(splits.size()) + " split counts" : "")
+            << ": largest error " << largest << " of its bound PASS\n";
 }
 
-// Where every row's window holds its whole history, the window changes
-// nothing: the windowed kernels' outputs are the whole history's bit for bit
-// (both unscaled), at the same split partition. A decode step's single pass
-// over the whole history is a full layer's, position-scaled (the variants it
-// is compiled for), whose log scale is exactly 1 at these positions (below
-// 8,192: relative_attention_log_scale).
-void checkWindowWithinHistory(metal::MetalBackend &backend, kv::Format format, bool int8Queries) {
-  const auto outputs = [&](ops::RelativeAttentionVariant variant, bool verify, uint32_t lanes, uint32_t rows,
-                           const std::vector<uint32_t> &histories) {
-    const Case data = makeCase(backend, format, int8Queries, variant, lanes, rows, histories);
-    const Step step = makeStep(backend, data, 0, rows, verify ? kPageTokens : (rows + 31) / 32 * 32);
-    run(backend, data, step, planOf(data, step));
-    const auto *begin = contents<uint16_t>(step.output);
-    return std::vector<uint16_t>(begin, begin + step.output.sizeBytes() / 2);
-  };
-  constexpr ops::RelativeAttentionVariant whole{.windowTokens = 0, .positionScaled = false};
-  const std::vector<uint32_t> within =
-      test::tiled(std::array<uint32_t, 8>{0, 31, 500, 1015, 1, 300, 700, 1008}, SPLASH_MAXIMUM_BATCH_WIDTH);
-  require(outputs(kSliding, true, within.size(), kLaneRows, within) ==
-              outputs(whole, true, within.size(), kLaneRows, within),
-          "a windowed verify inside its window differs from the whole history's");
-  // A decode step's single pass of a batch of lanes of a verify block's
-  // rows, as trees.
-  const auto decoded = [&](ops::RelativeAttentionVariant variant) {
-    const Case data =
-        makeCase(backend, format, int8Queries, variant, within.size(), SPLASH_TARGET_VERIFY_ROWS, within);
+// A row's bits are its own: each lane's output in a step of lanes of unequal
+// rows, whatever rows its neighbours take, at one split count.
+void checkNeighbours(metal::MetalBackend &backend, kv::Format format, bool int8Queries,
+                     ops::RelativeAttentionVariant variant) {
+  constexpr std::array<uint32_t, 4> kHistories{3, 1015, 2000, 8190};
+  const auto outputs = [&](std::vector<uint32_t> laneRows) {
+    const Case data = makeCase(backend, format, int8Queries, variant, 4, SPLASH_TARGET_VERIFY_ROWS,
+                               {kHistories.begin(), kHistories.end()});
     const Step step = makeStep(backend, data, 0, SPLASH_TARGET_VERIFY_ROWS, kPageTokens,
-                               treesOf(within.size(), SPLASH_TARGET_VERIFY_ROWS));
-    runDecode(backend, data, step, decodePlanOf(data, step));
-    const auto *begin = contents<uint16_t>(step.output);
-    return std::vector<uint16_t>(begin, begin + step.output.sizeBytes() / 2);
+                               treesOf(4, SPLASH_TARGET_VERIFY_ROWS), std::move(laneRows));
+    run(backend, data, step, planOf(backend, data, step, ops::StepKind::Decode, 3));
+    const uint64_t lane = step.outputIndex(1, 0, 0, 0);
+    const auto *output = contents<uint16_t>(step.output);
+    return std::vector<uint16_t>(output + lane, output + lane + 5 * kQueryHeads * kHeadDimension);
   };
-  require(decoded(kSliding) == decoded(kFull), "a windowed decode inside its window differs from the whole history's");
-  require(outputs(kSliding, false, 1, 600, {0}) == outputs(whole, false, 1, 600, {0}) &&
-              outputs(kSliding, false, 1, 24, {900}) == outputs(whole, false, 1, 24, {900}),
-          "a windowed prefill inside its window differs from the whole history's");
-  std::cout << "windows within the history: " << label(format, int8Queries)
-            << " bit for bit the whole history's PASS\n";
+  require(outputs({16, 5, 2, 3}) == outputs({1, 5, 16, 9}), "a lane's bits follow its neighbours' rows");
+  std::cout << "a lane of 5 rows beside lanes of other rows " << label(format, int8Queries)
+            << (variant.windowTokens ? " window" : " whole history") << ": the same bits PASS\n";
 }
 
-// The plans' kernels, and the layouts and windows they refuse; and an output
-// of each sequence's last row alone, which a prompt chunk's attention and a
-// decode step's single pass refuse.
-void checkPlans() {
-  const std::array sequence{ops::PagedAttention::chunkParams(5000, 300, 320, (5300 + 31) / 32)};
-  const std::array lane{ops::PagedAttention::chunkParams(5000, kLaneRows, kPageTokens, (5008 + 31) / 32)};
+// The out-projection's Table16 of a decode step's rows and its sums, those
+// the preparation of a plain input makes of the rows it wrote.
+void checkTable(metal::MetalBackend &backend, kv::Format format, uint32_t bound, std::vector<uint32_t> splits) {
+  constexpr uint32_t kLanes = 3, kWidthOut = kQueryHeads * kHeadDimension;
+  const Case data = makeCase(backend, format, false, kSliding, kLanes, bound, {40, 1015, 2000});
+  const Step step = makeStep(backend, data, 0, bound, kPageTokens);
+  const uint32_t rows = kLanes * bound;
+  const uint64_t tableBytes = ops::tableBytes(kWidthOut, uint64_t{ops::tableTiles(rows)} * GGUF_TABLE16_ROWS),
+                 sumsBytes = ops::tableSumsBytes(ops::LinearInput::Table16, kWidthOut, rows);
+  for (const uint32_t forced : splits) {
+    const ops::LinearScratch written{zeroed(backend, tableBytes), zeroed(backend, sumsBytes), {}, {}},
+        expected{zeroed(backend, tableBytes), zeroed(backend, sumsBytes), {}, {}};
+    run(backend, data, step, planOf(backend, data, step, ops::StepKind::Decode, forced),
+        {step.inputs.projection, step.output, ops::AttentionOutput::Every, written, ops::LinearInput::Table16});
+    metal::CommandGraph graph;
+    test::addReferencePreparation(graph, ops::LinearInput::Table16, step.output, expected.input, expected.sums,
+                                  kWidthOut, ops::tableTiles(rows));
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    require(!std::memcmp(written.input.contents(), expected.input.contents(), tableBytes),
+            "a decode step's table is not its rows'");
+    // As values: the preparation's seed of a padding row, past the step's in
+    // their last tile, is -0, where no producer writes.
+    const auto *sums = contents<float>(written.sums);
+    require(std::equal(sums, sums + sumsBytes / sizeof(float), contents<float>(expected.sums)),
+            "a decode step's table sums are not its rows'");
+  }
+  std::cout << "Table16 of lanes of " << bound << " rows " << label(format, false) << " PASS\n";
+}
+
+// The plans: their kernels, parts, splits and dispatches on this device, and
+// what they and the encoder refuse.
+void checkPlans(const metal::MetalBackend &backend) {
+  const ops::AttentionCalibration device = ops::KernelCalibration::of(backend.capabilities()).attention;
+  const auto row = [&](uint32_t int8QueriesFromPages) {
+    ops::AttentionCalibration calibration = device;
+    calibration.int8QueriesFromPages = int8QueriesFromPages;
+    return calibration;
+  };
+  const auto chunk = [](uint32_t history, uint32_t rows) {
+    return ops::PagedAttention::chunkParams(history, rows, (rows + kPageTokens - 1) / kPageTokens * kPageTokens,
+                                            (history + rows + kPageTokens - 1) / kPageTokens);
+  };
+  const std::array prompt{chunk(5000, 300)}, few{chunk(5000, 3)};
+  const std::string pairs = device.relativePairs ? "_pairs" : "";
   for (const kv::Format format : {kv::Format::Int8, kv::Format::BFloat16}) {
     const kv::Layout layout = layoutOf(format);
     const std::string name(kv::formatFacts(format)->kernelPrefix);
-    const ops::AttentionWorkspace chunk = RelativeAttention::workspace(ops::kAttentionSequenceSplits, layout);
+    const ops::AttentionWorkspace sequence = RelativeAttention::sequenceWorkspace(layout);
     for (const auto variant : {kSliding, kFull}) {
       const std::string window = variant.windowTokens ? "_w1023" : "";
-      const ops::RelativeAttentionPlan plan = RelativeAttention::plan(
-          sequence, layout, test::attentionRow(ops::kNever), ops::Int8Activations::On, chunk, variant);
-      require(plan.splitPipeline() == "relative_attention_" + name + "_split" + window &&
-                  plan.reducePipeline() == "relative_attention_reduce" + window &&
-                  plan.directPipeline() == "relative_attention_" + name + "_direct" + window,
-              "a plan names another variant's kernels");
-      // 300 rows after 5,000 tokens: a sliding layer's window in one split,
-      // whose dispatch runs the direct kernel over 15 tiles of 21 rows (the
-      // last of 6), a full layer's history in more.
-      require(plan.dispatches().size() == 1 &&
-                  plan.direct(plan.dispatches()[0]) == (variant.windowTokens != 0) &&
-                  plan.directGroups(plan.dispatches()[0]).x == kKvHeads &&
-                  plan.directGroups(plan.dispatches()[0]).y == 15,
-              "a plan runs the direct kernel other than for one split");
-      // Apple9's direct tiles of 16 rows: 19 of them (the last of 12), on
-      // their own kernel.
-      const ops::RelativeAttentionPlan narrow = RelativeAttention::plan(
-          sequence, layout, withTiles(test::attentionRow(ops::kNever), Tiles::Apple9), ops::Int8Activations::On,
-          chunk, variant);
-      require(narrow.directPipeline() == "relative_attention_" + name + "_direct_r16" + window &&
-                  narrow.directRows() == 16 && narrow.directGroups(narrow.dispatches()[0]).y == 19,
-              "Apple9's direct tiles are not its own");
-      const ops::RelativeAttentionPlan codes = RelativeAttention::plan(
-          lane, layout, test::attentionRow(1), ops::Int8Activations::On, chunk, variant);
-      require(codes.splitPipeline() ==
-                      "relative_attention_" + std::string(format == kv::Format::Int8 ? "q8q" : "bf16") + "_split" +
-                          window &&
-                  codes.directPipeline() ==
-                      "relative_attention_" + std::string(format == kv::Format::Int8 ? "q8q" : "bf16") + "_direct" +
-                          window,
+      const auto of = [&](std::span<const kv::ChunkedPrefillParams> sequences, uint32_t int8From, ops::StepKind step,
+                          std::optional<uint32_t> splits = std::nullopt) {
+        const auto count = static_cast<uint32_t>(sequences.size());
+        const ops::AttentionWorkspace workspace =
+            step == ops::StepKind::Decode
+                ? RelativeAttention::stepWorkspace(layout, count)
+                : ops::AttentionWorkspace{sequence.partialsBytes * count, sequence.statisticsBytes * count};
+        return RelativeAttention::plan(sequences, layout, row(int8From), ops::Int8Activations::On, workspace, variant,
+                                       step, splits);
+      };
+      // 300 rows are 900 fused rows, 29 parts a KV head.
+      const ops::RelativeAttentionPlan chunks = of(prompt, ops::kNever, ops::StepKind::Prefill);
+      require(chunks.pipeline() == "relative_attention_" + name + pairs + window &&
+                  chunks.parts(chunks.sequences()[0]) == 29 && chunks.dispatches().size() == 1 &&
+                  chunks.dispatches()[0].slots == 29 * kKvHeads * chunks.sequences()[0].splits,
+              "a prompt chunk's plan is not its parts'");
+      require(of(prompt, 1, ops::StepKind::Prefill).pipeline() ==
+                  "relative_attention_" + std::string(format == kv::Format::Int8 ? "q8q" : "bf16") + pairs + window,
               "INT8 queries score INT8 pages alone");
+      require(of(few, ops::kNever, ops::StepKind::Prefill).sequences()[0].splits >= chunks.sequences()[0].splits,
+              "fewer rows take fewer splits of one history");
+      for (const uint32_t cap : {kLaneRows, uint32_t{SPLASH_TARGET_VERIFY_ROWS}}) {
+        const std::array lanes{chunk(5000, cap), chunk(70, cap)};
+        const ops::RelativeAttentionPlan step = of(lanes, ops::kNever, ops::StepKind::Decode);
+        // 16 rows are 48 fused rows, two parts a KV head, which a dispatch before them stores the K/V of.
+        require(step.pipeline() == "relative_attention_" + name + pairs + "_lanes" + window &&
+                    step.parts(step.sequences()[0]) == (cap > kLaneRows ? 2 : 1) &&
+                    step.storesApart() == (cap > kLaneRows) && step.dispatches().size() == 1,
+                "a decode step's plan is not its lanes' parts'");
+        // Every lane reads as many pages a split.
+        const auto each = [&](size_t s) {
+          const uint32_t pages = (lanes[s].committed_tokens + cap + kPageTokens - 1) / kPageTokens,
+                         read = variant.windowTokens ? std::min(pages, kv::windowAttentionPages(kWindow)) : pages;
+          return (read + step.sequences()[s].splits - 1) / step.sequences()[s].splits;
+        };
+        require(each(1) <= each(0), "a decode step's lanes read other pages a split");
+        require(of(lanes, ops::kNever, ops::StepKind::Decode, 2).sequences()[0].splits == 2,
+                "a forced split count gave way");
+      }
     }
-    // A decode step's single pass: the kernel of its lane cap (_r16 past the
-    // narrow cap's rows), its layer's variant (a sliding layer's window, a
-    // full layer's position scale) and queries' format, and a lane's splits
-    // of its own pages.
-    const ops::AttentionWorkspace twoLanes = RelativeAttention::stepWorkspace(layout, 2);
-    for (const uint32_t cap : {kLaneRows, uint32_t{SPLASH_TARGET_VERIFY_ROWS}})
-      for (const uint32_t cores : {kCores, 32U, 60U, 64U, 80U})
-        for (const auto variant : {kSliding, kFull}) {
-          const std::array steps{ops::PagedAttention::chunkParams(5000, cap, kPageTokens, (5000 + cap + 31) / 32),
-                                 ops::PagedAttention::chunkParams(70, cap, kPageTokens, (70 + cap + 31) / 32)};
-          const auto decode = [&](uint32_t int8QueriesFromPages) {
-            ops::AttentionCalibration row = test::attentionRow(int8QueriesFromPages);
-            row.cores = cores;
-            return RelativeAttention::plan(steps, layout, row, ops::Int8Activations::On,
-                                           twoLanes, variant, ops::StepKind::Decode);
-          };
-          const std::string suffix = std::string(cap > kLaneRows ? "_r16" : "") +
-                                     (variant.windowTokens ? "_w1023" : "") + (variant.positionScaled ? "_scaled" : "");
-          const ops::RelativeAttentionPlan plan = decode(ops::kNever);
-          require(plan.decodePipeline() == "relative_attention_" + name + "_decode" + suffix &&
-                      plan.splitPipeline().empty() && plan.reducePipeline().empty() &&
-                      plan.directPipeline().empty() && plan.dispatches().size() == 1 &&
-                      !plan.direct(plan.dispatches()[0]),
-                  "a decode plan names another kernel");
-          ops::AttentionCalibration row = test::attentionRow(ops::kNever);
-          row.cores = cores;
-          // Under the narrow cap a step's lanes run the smallest tile that
-          // holds its most rows a lane, with the cap's own splits; a verify
-          // block's lanes run its tile whatever their rows.
-          for (const auto &[laneRows, tile] : {std::pair<uint32_t, const char *>{1, "_r2"}, {2, "_r2"}, {3, "_r5"},
-                                               {5, "_r5"}, {6, ""}, {8, ""}}) {
-            const ops::RelativeAttentionPlan fewer =
-                RelativeAttention::plan(steps, layout, row, ops::Int8Activations::On,
-                                        twoLanes, variant, ops::StepKind::Decode, laneRows);
-            const bool wide = cap > kLaneRows;
-            require(fewer.decodePipeline() == "relative_attention_" + name + "_decode" +
-                                                  std::string(wide ? "_r16" : tile) +
-                                                  (variant.windowTokens ? "_w1023" : "") +
-                                                  (variant.positionScaled ? "_scaled" : "") &&
-                        fewer.decodeLaneRows() == (wide ? cap : laneRows) &&
-                        fewer.sequences()[0].splits == plan.sequences()[0].splits &&
-                        fewer.sequences()[1].splits == plan.sequences()[1].splits,
-                    "a decode step's lanes of fewer rows run another tile or other splits");
-          }
-          for (size_t s = 0; s < steps.size(); ++s) {
-            const uint32_t pages = (steps[s].committed_tokens + cap + kPageTokens - 1) / kPageTokens;
-            require(plan.sequences()[s].splits ==
-                        RelativeAttention::decodeSplits(
-                            variant.windowTokens ? std::min(pages, kv::windowAttentionPages(kWindow)) : pages, cap,
-                            static_cast<uint32_t>(steps.size()), row),
-                    "a decode lane's splits are not its own pages' in its step's lanes");
-          }
-          require(decode(1).decodePipeline() ==
-                      "relative_attention_" + std::string(format == kv::Format::Int8 ? "q8q" : "bf16") + "_decode" +
-                          suffix,
-                  "a decode plan's INT8 queries score INT8 pages alone");
-          // Apple9 bounds the rescale of a narrow lane's 24 fused rows alone:
-          // a verify block's lanes rescale every row (_unbounded).
-          ops::AttentionCalibration apple9 = withTiles(test::attentionRow(ops::kNever), Tiles::Apple9);
-          apple9.cores = cores;
-          require(RelativeAttention::plan(steps, layout, apple9, ops::Int8Activations::On,
-                                          twoLanes, variant,
-                                          ops::StepKind::Decode)
-                          .decodePipeline() ==
-                      "relative_attention_" + name + "_decode" +
-                          std::string(cap > kLaneRows ? "_r16_unbounded" : "") + (variant.windowTokens ? "_w1023" : "") +
-                          (variant.positionScaled ? "_scaled" : ""),
-                  "Apple9's lanes name another kernel");
-        }
   }
-  // A lane's splits: one per kDecodeCorePages / cores pages, but one a page
-  // up to (cores + 8) / 4, at most the step's lanes' share of the
-  // threadgroups the GPU keeps resident (Apple10: 19 every four cores of a
-  // narrow cap's tiles, 14 of a verify block's; Apple9 none) to the nearest
-  // whole split, within what one lane repays alone ((cores + 16) / 3 and
-  // (cores + 8) / 4), and as many as the runs of pages they make. One lane on
-  // 20 cores (most 12 and 7) runs 9 pages in 5 runs, a window's 34 pages in 9
-  // (7 for a verify block) and a full layer's 65 in 11 runs of 6; on 32 cores
-  // (16 and 10) the window in 12 runs of 3 (a verify block's in 9 of 4, 33
-  // pages too) and 65 pages in 13; four lanes on 32 cores (5 and 4) the window
-  // in 5 and 4 runs each, two lanes in 9; on a 10-core Apple9 GPU a long
-  // history in 8 (4 for a verify block) for one lane, four or eight, and four
-  // lanes' window in 5 runs each.
-  constexpr uint32_t wide = SPLASH_TARGET_VERIFY_ROWS;
-  const uint32_t window = kv::windowAttentionPages(kWindow);
-  const auto on = [](uint32_t cores, Tiles tiles = Tiles::Apple10) {
-    ops::AttentionCalibration row = tiles == Tiles::Apple9 ? ops::kApple9Attention : test::attentionRow(ops::kNever);
-    row.cores = cores;
-    return row;
+  const kv::Layout layout = layoutOf(kv::Format::Int8);
+  const ops::AttentionWorkspace capacity = RelativeAttention::sequenceWorkspace(layout);
+  const auto plan = [&](std::span<const kv::ChunkedPrefillParams> sequences, ops::RelativeAttentionVariant variant,
+                        ops::StepKind step, ops::AttentionWorkspace held) {
+    return RelativeAttention::plan(sequences, layout, device, ops::Int8Activations::On, held, variant, step);
   };
-  require(RelativeAttention::decodeMostSplits(kLaneRows, 1, on(20)) == 12 &&
-              RelativeAttention::decodeMostSplits(wide, 1, on(20)) == 7 &&
-              RelativeAttention::decodeMostSplits(kLaneRows, 1, on(32)) == 16 &&
-              RelativeAttention::decodeMostSplits(wide, 1, on(32)) == 10 &&
-              RelativeAttention::decodeMostSplits(kLaneRows, 4, on(32)) == 5 &&
-              RelativeAttention::decodeMostSplits(wide, 4, on(32)) == 4 &&
-              RelativeAttention::decodeMostSplits(kLaneRows, 8, on(20)) == 1 &&
-              RelativeAttention::decodeMostSplits(kLaneRows, 1, on(1000)) == SPLASH_RELATIVE_ATTENTION_DECODE_SPLITS,
-          "a decode step's most splits follow another rule");
-  // The GPUs of two dies: an M5 Ultra's 64 and 80 cores, and an M3 Ultra's 60 and 80, whose lanes share no bound.
-  for (const auto &[cores, narrowMost, wideMost, narrowFour, wideFour] :
-       {std::array{64U, 26U, 18U, 10U, 7U}, std::array{80U, 32U, 22U, 12U, 9U}})
-    require(RelativeAttention::decodeMostSplits(kLaneRows, 1, on(cores)) == narrowMost &&
-                RelativeAttention::decodeMostSplits(wide, 1, on(cores)) == wideMost &&
-                RelativeAttention::decodeMostSplits(kLaneRows, 4, on(cores)) == narrowFour &&
-                RelativeAttention::decodeMostSplits(wide, 4, on(cores)) == wideFour,
-            "a decode step's most splits on an M5 Ultra follow another rule");
-  for (const auto &[cores, narrowMost, wideMost] : {std::array{60U, 25U, 17U}, std::array{80U, 32U, 22U}})
-    for (const uint32_t lanes : {1U, 4U, uint32_t{SPLASH_MAXIMUM_BATCH_WIDTH}})
-      require(RelativeAttention::decodeMostSplits(kLaneRows, lanes, on(cores, Tiles::Apple9)) == narrowMost &&
-                  RelativeAttention::decodeMostSplits(wide, lanes, on(cores, Tiles::Apple9)) == wideMost,
-              "a decode step's most splits on an M3 Ultra follow another rule");
-  bool pageEach = true;
-  for (const uint32_t cores : {20U, 32U, 60U, 64U, 80U})
-    for (const uint32_t cap : {kLaneRows, wide})
-      for (uint32_t pages = 1; pages <= (cores + 8) / 4; ++pages)
-        pageEach = pageEach && RelativeAttention::decodeSplits(pages, cap, 1, on(cores)) == pages;
-  require(pageEach && window == 34 && RelativeAttention::decodeSplits(9, kLaneRows, 1, on(20)) == 5 &&
-              RelativeAttention::decodeSplits(window, kLaneRows, 1, on(20)) == 9 &&
-              RelativeAttention::decodeSplits(window, wide, 1, on(20)) == 7 &&
-              RelativeAttention::decodeSplits(65, kLaneRows, 1, on(20)) == 11 &&
-              RelativeAttention::decodeSplits(1u << 20, kLaneRows, 1, on(20)) == 12 &&
-              RelativeAttention::decodeSplits(1u << 20, wide, 1, on(20)) == 7 &&
-              RelativeAttention::decodeSplits(window, kLaneRows, 1, on(32)) == 12 &&
-              RelativeAttention::decodeSplits(window, wide, 1, on(32)) == 9 &&
-              RelativeAttention::decodeSplits(window - 1, wide, 1, on(32)) == 9 &&
-              RelativeAttention::decodeSplits(65, kLaneRows, 1, on(32)) == 13 &&
-              RelativeAttention::decodeSplits(65, wide, 1, on(32)) == 10 &&
-              RelativeAttention::decodeSplits(1u << 20, kLaneRows, 1, on(32)) == 16 &&
-              RelativeAttention::decodeSplits(1u << 20, wide, 1, on(32)) == 10 &&
-              RelativeAttention::decodeSplits(window, kLaneRows, 4, on(32)) == 5 &&
-              RelativeAttention::decodeSplits(window, wide, 4, on(32)) == 4 &&
-              RelativeAttention::decodeSplits(window, kLaneRows, 2, on(32)) == 9 &&
-              RelativeAttention::decodeSplits(1u << 20, kLaneRows, 4, on(32)) == 5 &&
-              RelativeAttention::decodeSplits(1u << 20, kLaneRows, 1, on(10, Tiles::Apple9)) == 8 &&
-              RelativeAttention::decodeSplits(1u << 20, wide, 1, on(10, Tiles::Apple9)) == 4 &&
-              RelativeAttention::decodeSplits(1u << 20, kLaneRows, 4, on(10, Tiles::Apple9)) == 8 &&
-              RelativeAttention::decodeSplits(1u << 20, kLaneRows, 8, on(10, Tiles::Apple9)) == 8 &&
-              RelativeAttention::decodeSplits(window, kLaneRows, 4, on(10, Tiles::Apple9)) == 5,
-          "a decode lane's splits follow another rule");
-  rejects(
-      [&] {
-        static_cast<void>(RelativeAttention::plan(lane, layoutOf(kv::Format::Int8), test::attentionRow(1),
-                                                  ops::Int8Activations::On,
-                                                  RelativeAttention::workspace(256, layoutOf(kv::Format::Int8)),
-                                                  kSliding, ops::StepKind::Decode));
-      },
-      "a calibration of none", "a decode step was planned for no device's cores");
-  // The single pass is compiled for a full layer's variant and a sliding
-  // layer's alone: the whole history unscaled and a window position-scaled
-  // have no kernel.
-  ops::AttentionCalibration calibration = test::attentionRow(1);
-  calibration.cores = kCores;
   for (const ops::RelativeAttentionVariant variant :
-       {ops::RelativeAttentionVariant{},
-        ops::RelativeAttentionVariant{.windowTokens = kWindow, .positionScaled = true}})
-    rejects(
-        [&] {
-          static_cast<void>(RelativeAttention::plan(lane, layoutOf(kv::Format::Int8), calibration,
-                                                    ops::Int8Activations::On,
-                                                    RelativeAttention::workspace(256, layoutOf(kv::Format::Int8)),
-                                                    variant, ops::StepKind::Decode));
-        },
-        "no relative attention decode kernel", "a decode step of a variant no layer attends was planned");
+       {ops::RelativeAttentionVariant{}, ops::RelativeAttentionVariant{.windowTokens = kWindow, .positionScaled = true},
+        ops::RelativeAttentionVariant{.windowTokens = 512}})
+    rejects([&] { static_cast<void>(plan(prompt, variant, ops::StepKind::Prefill, capacity)); },
+            "no relative attention kernel", "a variant no layer attends was planned");
   for (const uint32_t cap : {kLaneRows + 1, uint32_t{SPLASH_TARGET_VERIFY_ROWS} + 1})
     rejects(
         [&] {
-          const std::array steps{ops::PagedAttention::chunkParams(5000, kLaneRows, kPageTokens, 158),
-                                 ops::PagedAttention::chunkParams(70, cap, kPageTokens, 4)};
-          static_cast<void>(RelativeAttention::plan(
-              cap > SPLASH_TARGET_VERIFY_ROWS ? std::span(steps).last(1) : std::span(steps), layoutOf(kv::Format::Int8),
-              test::attentionRow(1), ops::Int8Activations::On,
-              RelativeAttention::workspace(256, layoutOf(kv::Format::Int8)), kSliding, ops::StepKind::Decode));
+          const std::array steps{chunk(5000, kLaneRows), chunk(70, cap)};
+          const auto lanes = cap > SPLASH_TARGET_VERIFY_ROWS ? std::span(steps).last(1) : std::span(steps);
+          static_cast<void>(plan(lanes, kSliding, ops::StepKind::Decode, capacity));
         },
         "share a lane cap", "a decode step of lanes of other caps, or past a verify block, was planned");
-  kv::Layout wider = layoutOf(kv::Format::Int8);
+  rejects([&] { static_cast<void>(plan(prompt, kSliding, ops::StepKind::Prefill, {1 << 20, 1 << 20})); },
+          "holds no sequence's splits", "a chunk was planned into less than its parts take");
+  kv::Layout wider = layout;
   wider.kvHeads = 4;
-  rejects([&] { static_cast<void>(RelativeAttention::workspace(1, wider)); }, "no relative attention kernel",
+  rejects([&] { static_cast<void>(RelativeAttention::sequenceWorkspace(wider)); }, "no relative attention kernel",
           "a layout of other heads was accepted");
-  rejects(
-      [&] {
-        static_cast<void>(RelativeAttention::plan(sequence, layoutOf(kv::Format::Int8), test::attentionRow(1),
-                                                  ops::Int8Activations::On,
-                                                  RelativeAttention::workspace(256, layoutOf(kv::Format::Int8)),
-                                                  {.windowTokens = 512}));
-      },
-      "no relative attention kernel", "another window was accepted");
   // Before any buffer: relative attention writes every row.
-  const ops::AttentionWorkspace capacity = RelativeAttention::workspace(256, layoutOf(kv::Format::Int8));
-  const ops::RelativeAttentionPlan chunk = RelativeAttention::plan(
-      sequence, layoutOf(kv::Format::Int8), test::attentionRow(1), ops::Int8Activations::On, capacity, kSliding);
-  const ops::RelativeAttentionPlan step = RelativeAttention::plan(
-      lane, layoutOf(kv::Format::Int8), calibration, ops::Int8Activations::On, capacity, kSliding,
-      ops::StepKind::Decode);
-  const ops::AttentionOutputRows last{{}, {}, ops::AttentionOutput::Last};
   metal::CommandGraph graph;
   rejects(
       [&] {
-        static_cast<void>(RelativeAttention::addAttention(graph, chunk, {}, {}, {}, {}, sequence, {}, {}, {}, last));
+        const ops::RelativeAttentionPlan planned = plan(prompt, kSliding, ops::StepKind::Prefill, capacity);
+        static_cast<void>(RelativeAttention::addAttention(graph, planned, {}, {}, {}, prompt, {}, {}, {},
+                                                          {{}, {}, ops::AttentionOutput::Last}));
       },
-      "writes every row", "a prompt chunk's attention of each sequence's last row was encoded");
-  rejects([&] { static_cast<void>(RelativeAttention::addDecode(graph, step, {}, {}, {}, {}, lane, {}, {}, last)); },
-          "writes every row", "a decode step's single pass of each sequence's last row was encoded");
-  std::cout << "plans: kernels of each variant, and refusals PASS\n";
+      "writes every row", "an attention of each sequence's last row was encoded");
+  std::cout << "plans: kernels, parts and refusals PASS\n";
 }
 
 } // namespace
@@ -1381,76 +932,65 @@ int main(int argc, char **argv) {
   try {
     require(argc == 2, "usage: relative-attention METALLIB");
     metal::MetalBackend backend(argv[1]);
-    checkPlans();
+    checkPlans(backend);
+    const bool int8 = backend.capabilities().gpuClass() != GpuClass::Apple9;
     for (const auto &[format, int8Queries] : {std::pair{kv::Format::Int8, false}, std::pair{kv::Format::Int8, true},
                                               std::pair{kv::Format::BFloat16, false}}) {
+      // No Apple9 GPU scores INT8 queries.
+      if (int8Queries && !int8) continue;
       // Sliding layers: prompt chunks from position 0 and after cached
       // prefixes on either side of the window (its start's page entries of
-      // NaNs), whose windows and extents coincide; a chunk again as several.
+      // NaNs), whose windows and extents coincide; a chunk again as several,
+      // and few rows at more splits than one.
       checkPrefill(backend, format, int8Queries, kSliding, 0, 2048);
       for (const uint32_t history : {31U, 1000U, 1023U, 1024U, 1025U, 1056U})
-        for (const uint32_t rows : {1U, 8U, 33U})
-          checkPrefill(backend, format, int8Queries, kSliding, history, rows);
+        for (const uint32_t rows : {1U, 5U, 8U, 33U})
+          checkPrefill(backend, format, int8Queries, kSliding, history, rows, {}, {1, 2, 5});
       checkPrefill(backend, format, int8Queries, kSliding, 4103, 1100, {509});
-      checkPrefill(backend, format, int8Queries, kSliding, 1000, 13, {1, 3});
+      checkPrefill(backend, format, int8Queries, kSliding, 1000, 13, {1, 3}, {3});
       // Full layers: from position 0 past the extent, after prefixes that
       // straddle it, and past 8192 positions, where the log scale grows.
       checkPrefill(backend, format, int8Queries, kFull, 0, 1300, {257});
-      checkPrefill(backend, format, int8Queries, kFull, 1010, 40, {7});
-      checkPrefill(backend, format, int8Queries, kFull, 8180, 100, {31});
-      checkPrefill(backend, format, int8Queries, kFull, 20000, 17);
-      // Apple9's direct tiles of 16 rows: chunks of one split from position 0
-      // and after a prefix, alone and in chunks.
-      checkPrefill(backend, format, int8Queries, kSliding, 0, 2048, {}, Tiles::Apple9);
-      checkPrefill(backend, format, int8Queries, kSliding, 4103, 1100, {509}, Tiles::Apple9);
-      checkPrefill(backend, format, int8Queries, kFull, 0, 1300, {257}, Tiles::Apple9);
-      // Verify chains of one to four lanes and trees of four, before, at and
-      // past the window and the extent, and past 8192.
-      for (const auto variant : {kSliding, kFull}) {
-        constexpr std::array<uint32_t, 4> kHistories{0, 1020, 1031, 9000};
-        for (uint32_t lanes = 1; lanes <= 4; ++lanes)
-          checkVerify(backend, format, int8Queries, variant, std::span(kHistories).first(lanes));
-        checkTreeVerify(backend, format, int8Queries, variant, std::array<uint32_t, 4>{3, 1015, 2000, 8190});
-        checkSplitCounts(backend, format, int8Queries, variant, 4103);
-      }
-      // Decode steps' single pass, at the same histories: chains of one to
-      // four lanes of the narrow cap's rows, and of a row a lane (a cycle
-      // without a draft); trees of the narrow cap and of a verify block's
-      // rows, whole and of fewer rows on the device; a full batch of lanes
-      // at the same histories in turn; each split count; and the prepare,
-      // split and reduce's bits.
+      checkPrefill(backend, format, int8Queries, kFull, 1010, 40, {7}, {2, 7});
+      checkPrefill(backend, format, int8Queries, kFull, 8180, 100, {31}, {3});
+      checkPrefill(backend, format, int8Queries, kFull, 20000, 17, {}, {1, 4, 32});
+      checkPasses(backend, format, int8Queries);
+      // Decode steps, before, at and past the window and the extent, and past
+      // 8192: chains of one to four lanes of the narrow cap's rows, and of a
+      // row a lane (a cycle without a draft); trees of the narrow cap and of a
+      // verify block's rows, whole and of fewer rows on the device; a full
+      // batch of lanes at the same histories in turn; and every split count,
+      // of rows on two pages, which at some are two splits', each of which
+      // stores its own page's.
       for (const auto variant : {kSliding, kFull}) {
         constexpr std::array<uint32_t, 4> kHistories{0, 1020, 1031, 9000};
         constexpr std::array<uint32_t, 4> kTrees{3, 1015, 2000, 8190};
-        constexpr std::array<uint32_t, 8> kWide{0, 1020, 1031, 9000, 3, 1015, 2000, 8190};
-        constexpr std::array<uint32_t, 8> kEight{8, 8, 8, 8, 8, 8, 8, 8}, kOne{1, 1, 1, 1, 1, 1, 1, 1};
-        constexpr std::array<uint32_t, 8> kSixteen{16, 16, 16, 16, 16, 16, 16, 16};
+        constexpr std::array<uint32_t, 8> kEvery{0, 1020, 1031, 9000, 3, 1015, 2000, 8190};
+        constexpr std::array<uint32_t, 4> kEight{8, 8, 8, 8}, kOne{1, 1, 1, 1}, kSixteen{16, 16, 16, 16};
+        constexpr uint32_t kWide = SPLASH_TARGET_VERIFY_ROWS;
         for (uint32_t lanes = 1; lanes <= 4; ++lanes)
           checkDecode(backend, format, int8Queries, variant, std::span(kHistories).first(lanes), kLaneRows,
                       std::span(kEight).first(lanes), false);
-        checkDecode(backend, format, int8Queries, variant, kHistories, kLaneRows, std::span(kOne).first(4), false);
+        checkDecode(backend, format, int8Queries, variant, kHistories, kLaneRows, kOne, false, {1, 2});
         checkDecode(backend, format, int8Queries, variant, kTrees, kLaneRows, std::array<uint32_t, 4>{8, 1, 5, 3},
                     true);
-        checkDecode(backend, format, int8Queries, variant, kTrees, SPLASH_TARGET_VERIFY_ROWS,
-                    std::span(kSixteen).first(4), true);
-        checkDecode(backend, format, int8Queries, variant, kTrees, SPLASH_TARGET_VERIFY_ROWS,
-                    std::array<uint32_t, 4>{9, 1, 16, 12}, true);
-        checkDecode(backend, format, int8Queries, variant, test::tiled(kWide, SPLASH_MAXIMUM_BATCH_WIDTH), kLaneRows,
+        checkDecode(backend, format, int8Queries, variant, kTrees, kWide, kSixteen, true);
+        checkDecode(backend, format, int8Queries, variant, kTrees, kWide, std::array<uint32_t, 4>{9, 1, 16, 12}, true);
+        checkDecode(backend, format, int8Queries, variant, kTrees, kWide, std::array<uint32_t, 4>{16, 2, 3, 2}, true,
+                    {}, true);
+        checkDecode(backend, format, int8Queries, variant, test::tiled(kEvery, SPLASH_MAXIMUM_BATCH_WIDTH), kLaneRows,
                     test::tiled(kEight, SPLASH_MAXIMUM_BATCH_WIDTH), true);
-        for (const uint32_t cap : {kLaneRows, uint32_t{SPLASH_TARGET_VERIFY_ROWS}})
-          checkDecodeSplitCounts(backend, format, int8Queries, variant, 4103, cap);
-        // Apple9's verify blocks' lanes, which rescale every row.
-        checkDecode(backend, format, int8Queries, variant, kTrees, SPLASH_TARGET_VERIFY_ROWS,
-                    std::array<uint32_t, 4>{9, 1, 16, 12}, true, Tiles::Apple9);
-        checkDecodeSplitCounts(backend, format, int8Queries, variant, 4103, SPLASH_TARGET_VERIFY_ROWS,
-                               Tiles::Apple9);
-        checkDecodeBits(backend, format, int8Queries, variant, 1031, kLaneRows, false);
-        checkDecodeBits(backend, format, int8Queries, variant, 2000, 1, false);
-        checkDecodeBits(backend, format, int8Queries, variant, 8190, 5, true);
-        checkDecodeBits(backend, format, int8Queries, variant, 3, kLaneRows, true);
+        std::vector<uint32_t> splits(SPLASH_RELATIVE_ATTENTION_SPLITS);
+        std::iota(splits.begin(), splits.end(), 1U);
+        for (const uint32_t cap : {kLaneRows, kWide})
+          checkDecode(backend, format, int8Queries, variant, std::array<uint32_t, 1>{4092}, cap,
+                      std::array<uint32_t, 1>{cap}, true, splits);
+        checkNeighbours(backend, format, int8Queries, variant);
       }
-      checkWindowWithinHistory(backend, format, int8Queries);
     }
+    for (const kv::Format format : {kv::Format::Int8, kv::Format::BFloat16})
+      for (const uint32_t cap : {kLaneRows, uint32_t{SPLASH_TARGET_VERIFY_ROWS}})
+        checkTable(backend, format, cap, {1, 4});
     std::cout << "relative attention PASS\n";
     return 0;
   } catch (const std::exception &error) {

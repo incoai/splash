@@ -46,12 +46,6 @@ inline uint splash_nvfp4_scale_byte(float scale) {
   return uint(as_type<ushort>(half(scale * (1.0f / 256.0f)))) >> 7;
 }
 
-// The scale of an E4M3 byte, the inverse of splash_nvfp4_scale_byte; 0x7F's
-// is 480, which the read's bits turn into NaN (splash_nvfp4_nan_bits).
-inline float splash_nvfp4_scale_of(uint byte) {
-  return float(as_type<half>(ushort((byte & 0x7Fu) << 7))) * 256.0f;
-}
-
 // The 4-bit code of `value` at its block's `scale`.
 inline uint splash_nvfp4_code(bfloat value, float scale) {
   const float magnitude = abs(float(value));
@@ -86,9 +80,11 @@ inline ushort splash_nvfp4_nan_bits(uint scale_byte) {
   return scale_byte == SplashNvfp4NanScale ? ushort(0x7FC0u) : ushort(0);
 }
 
-// The scale of an E4M3 byte times 2^14, folding the E2M1 half-to-float scale
-// once per block (every finite product has at most 5 mantissa bits, exact in
-// fp32 and BF16).
+// The scale of an E4M3 byte (splash_nvfp4_scale_byte's inverse) times 2^14,
+// which a code's E2M1 magnitude lacks in half's exponent and mantissa: folded
+// in once per block (every finite product has at most 5 mantissa bits, exact
+// in fp32 and BF16). 0x7F's scale is 480, which the read's bits turn into NaN
+// (splash_nvfp4_nan_bits).
 inline float splash_nvfp4_scaled_of(uint byte) {
   return float(as_type<half>(ushort((byte & 0x7Fu) << 7))) * 4194304.0f;
 }

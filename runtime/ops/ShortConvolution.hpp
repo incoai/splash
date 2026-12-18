@@ -11,8 +11,9 @@
 // convolution of a MoE block's combined rows runs in the combine's dispatch
 // (MoE::addCombineConvolution, of verifyParams' parameters), one whose
 // output a block residual mix reads in the mix's (BlockResidualStates::
-// convolution), and its two convolutions of one shape in one dispatch
-// (addConvolutionPair).
+// convolution), and two convolutions of one shape in one dispatch
+// (addConvolutionPair). A thread takes four channels: every shape, stride and
+// column is of whole runs of them.
 
 #include "metal/CommandGraph.hpp"
 #include "metal/abi/ShortConvolution.h"
@@ -127,18 +128,19 @@ struct ShortConvolution final {
                              metal::MetalBuffer layout, const LayoutRows &rows,
                              std::span<const ShortConvCapture> captures = {}, metal::MetalBuffer tree = {},
                              metal::MetalBuffer tape = {});
-  // A verify step's two convolutions of one shape (addConvolution's with
-  // `tree` and `tape`), Plain, in one dispatch (short_convolution_pair), each
-  // with its own buffers and its state's columns (`states`, of one stride),
-  // the bits of its own dispatch: a decode step's keys and values. Their
-  // inputs' rows are of one stride; their dynamic taps', where dynamic, too.
-  // Their state's columns, and so their columns of the tape, lie apart, and
-  // their outputs are not one view: a pair of overlapping columns, or of one
-  // output, throws.
+  // Two convolutions of one shape, each addConvolution's of its own buffers
+  // and state's columns (`states`, of one stride), Plain, in one dispatch
+  // (short_convolution_pair), the bits of its own dispatch: a layer's keys and
+  // values, a prompt chunk's or, with `tree` and `tape`, a decode step's.
+  // Their inputs' rows are of one stride; their dynamic taps', where dynamic,
+  // too. Their state's columns, and so their columns of the tape, lie apart,
+  // and their outputs are not one view: a pair of overlapping columns, or of
+  // one output, throws.
   static void addConvolutionPair(metal::CommandGraph &graph, std::span<const ShortConvBuffers, 2> buffers,
                                  ShortConvShape shape, std::span<const ShortConvState, 2> states,
                                  const LaneTable &matrices, metal::MetalBuffer layout, const LayoutRows &rows,
-                                 metal::MetalBuffer tree, metal::MetalBuffer tape);
+                                 std::span<const ShortConvCapture> captures = {}, metal::MetalBuffer tree = {},
+                                 metal::MetalBuffer tape = {});
   // The parameters of a verify step's convolution (addConvolution's with
   // `tree` and `tape`) of static taps that another operator's kernel runs in
   // its own dispatch: RoundedSum on the rows that kernel computes

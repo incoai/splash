@@ -23,8 +23,8 @@ std::array<uint64_t, targetTensorCount> targetTensorBytes(const QwenTargetGeomet
   // The GDN layers' scratch, which a target without them has none of.
   const uint64_t gdnRows = target.stateLayout.layers ? rows : 0;
   put(TargetTensor::GdnPacked, bytesFor<uint16_t>(gdnRows * target.packedGdnWidth));
-  put(TargetTensor::GdnQueries, bytesFor<uint16_t>(gdnRows * target.gdnKeyWidth()));
-  put(TargetTensor::GdnKeys, bytesFor<uint16_t>(gdnRows * target.gdnKeyWidth()));
+  // Each row's keys and its queries (ops::GdnPrefillBuffers::keyRows).
+  put(TargetTensor::GdnKeys, bytesFor<uint16_t>(gdnRows * 2 * target.gdnKeyWidth()));
   put(TargetTensor::GdnValues, bytesFor<uint16_t>(gdnRows * target.attentionWidth));
   put(TargetTensor::GdnDecay, bytesFor<float>(gdnRows * target.gdnValueHeads));
   put(TargetTensor::GdnBeta, bytesFor<uint16_t>(gdnRows * target.gdnValueHeads));

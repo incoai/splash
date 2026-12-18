@@ -250,7 +250,6 @@ enum class TargetTensor : uint32_t {
   Hidden1,
   Normalized,
   GdnPacked,
-  GdnQueries,
   GdnKeys,
   GdnValues,
   GdnDecay,
@@ -352,7 +351,6 @@ enum class TargetPhase : uint8_t { Carried, Gdn, Attention, DenseFfn, MoeFfn, Co
   if (targetGroupTensor(tensor)) return TargetPhase::Carried;
   switch (tensor) {
   case TargetTensor::GdnPacked:
-  case TargetTensor::GdnQueries:
   case TargetTensor::GdnKeys:
   case TargetTensor::GdnValues:
   case TargetTensor::GdnDecay:
@@ -386,8 +384,8 @@ enum class TargetPhase : uint8_t { Carried, Gdn, Attention, DenseFfn, MoeFfn, Co
   }
   for (const auto pass : {&ops::MoeScratch::groupedInput, &ops::MoeScratch::expertIntermediate,
                           &ops::MoeScratch::expertOutput, &ops::MoeScratch::inputCodes,
-                          &ops::MoeScratch::inputScales, &ops::MoeScratch::groupedCodes,
-                          &ops::MoeScratch::groupedScales})
+                          &ops::MoeScratch::inputScales, &ops::MoeScratch::intermediateCodes,
+                          &ops::MoeScratch::intermediateScales})
     for (size_t field = 0; field < ops::kMoeScratchFields.size(); ++field)
       if (ops::kMoeScratchFields[field].buffer == pass && tensor == moeScratchTensor<TargetTensor>(field))
         return TargetPhase::MoeFfn;

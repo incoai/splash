@@ -448,7 +448,7 @@ layer's (`middle_cycle_cross_pass_queries`, its q and FFN rows, and
 `_kv_queries`, its k and v rows), its block mix queries in lists of every
 layer's (`attn_res.attn_queries`, `mlp_queries`). A loop layer's message
 gates load as stored, F32 or BF16, an F32 one of BF16's values as BF16
-([GGUF targets](#gguf-targets)). The fused kernels take a call's gates (its
+([GGUF targets](#gguf-targets)). The gates' kernels take a call's gates (its
 q, k and v gates, or its FFN gate) in one format, so a call that mixes the
 two has its BF16 rows widened to F32, exactly: mlx-vlm's conversions keep a
 gate's down projection BF16 and its forget and gain F32, of the release's
@@ -670,29 +670,27 @@ An F32 tensor a float kernel reads (the MoE router, a float projection such as
 Inkling 2's message gates and sink projections, GDN alpha and beta) loads as
 BF16 rows where every value is a BF16 value (its low 16 bits zero), as a
 BF16 release's tensors that a conversion writes as F32 hold them: lossless, at
-half the bytes (`Conversion::NarrowToBfloat16`). Decode gives the same outputs
-bit for bit, as the float projection and the message gates widen BF16 rows to
-the fp32 values F32 rows hold. A prefill chunk's tile follows its rows'
-format (`selectFloatTile`: the accelerator tile from 3 half-tiles a core for
-BF16 rows, 4 for F32), so a chunk of a size between the two thresholds takes
-the faster tile, within the noise floor: Inkling-2-Mini's Unsloth GGUFs at
-449 to 576 rows on 20 cores, Qwen3.6-35B-A3B at 193 to 256. The rule that plans the projections' 16-bit
-planes plans it (`gguf::weightForm`), and as it loses nothing it holds under
-both `--weights auto` and `--weights original` ([16-bit
-weights](#16-bit-weights)), as MXFP8's does; a float kernel's BF16 tensor
-loads as stored under either. A start reads such a tensor's values once to
-tell, as it reads experts' for MXFP8 (`exactlyBfloat16`). Unsloth's
+half the bytes (`Conversion::NarrowToBfloat16`). The float projection gives the
+same outputs bit for bit in decode, as it widens BF16 rows to the fp32 values
+F32 rows hold, and so do the message gates of few rows; on Apple10 and Apple11
+BF16 gates of four gated rows a core or more run on the neural accelerators,
+whose sums round otherwise (`ops::MessageGate::plan`). A prefill chunk's tile
+follows its rows' format (`selectFloatTile`: the accelerator tile from 3
+half-tiles a core for BF16 rows, 4 for F32), so a chunk of a size between the
+two thresholds takes the faster tile, within the noise floor: Inkling-2-Mini's
+Unsloth GGUFs at 449 to 576 rows on 20 cores, Qwen3.6-35B-A3B at 193 to 256. The
+rule that plans the projections' 16-bit planes plans it (`gguf::weightForm`),
+and as it loses nothing it holds under both `--weights auto` and `--weights
+original` ([16-bit weights](#16-bit-weights)), as MXFP8's does; a float kernel's
+BF16 tensor loads as stored under either. A start reads such a tensor's values
+once to tell, as it reads experts' for MXFP8 (`exactlyBfloat16`). Unsloth's
 Inkling-2-Mini GGUFs (UD-IQ3_XXS, UD-Q2_K_XL, UD-Q4_K_M) keep its message
 gates (113 MB) and routers (28 MB) F32 of the release's BF16 values, UD-Q8_K_XL
 its routers alone, and Qwen3.6-35B-A3B's UD-Q2_K_XL and UD-Q4_K_M its routers
 (84 MB) and GDN alpha and beta (16 MB); mlx-community's and ddalcu's MLX
 conversions of Inkling-2-Mini keep its routers and the gates' forget and gain
-so; the release keeps them BF16. On a 24 GB M6 (UD-IQ3_XXS) the gates and
-routers then took 1.66 ms of a one-row decode cycle where they took 2.45, and
-the cycle 29.28 ms where it took 30.13; on a 32-core M5 Max (UD-Q4_K_M) the
-cycle took 17.91 ms where it took 18.11; both with the same tokens
-(`decode-profile`). The engine's model check, of headers alone, plans them
-F32.
+so; the release keeps them BF16. The engine's model check, of headers alone,
+plans them F32.
 
 Of Unsloth's files in September 2026 that covers every file of Qwen3.8-27B and
 Qwen3.6-35B-A3B from UD-IQ1_S to UD-Q8_K_XL. llama-quantize's default type
@@ -1034,7 +1032,9 @@ greedy and sampled lanes: a cycle whose draft draws its tree anew takes the
 same step and its lane verifies the same rows. The start measures the table
 on the Mac before it serves (in the decode warmups, three passes over a step
 of each class at each lane count up to eight, then at 16, 32 and the start's
-own, each step's median wall time: a first start's decode warmups of
+own, each step's median wall time, but for the classes of Apple9's staged tile
+between two others, which take the line between those
+(`ops::ExecutionPlans::betweenRowClasses`): a first start's decode warmups of
 Qwen3.8-27B on a 48 GB M5 Pro take 11.1 s, a later start's 1.0 s; a lane
 count between two measured ones takes the price of its rows at the smaller
 while that one's steps hold them at the step's lane cap, else at the larger,

@@ -8,135 +8,158 @@
 #include <array>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace splash::ops {
 namespace {
 
-// Rows of `values` values of a stride, from a column, in whole float4s.
-bool quads(uint32_t stride, uint32_t column) { return stride % 4 == 0 && column % 4 == 0; }
-
-// Why the fused kernels do not take gates of these weights and `hidden`
-// values a row, or nullptr where they take them: F32 or BF16 rows, all of
-// one format, of a rank of at most MESSAGE_GATE_MAXIMUM_RANK and a multiple
-// of 8, of a hidden of whole 64-value steps (a prompt chunk's tiled kernel's;
-// a decode step's kernels take any multiple of 4 of either).
+// Why the kernels do not take gates of these weights and `hidden` values a
+// row, or nullptr where they take them.
 const char *refusal(std::span<const MessageGateWeights> gates, uint32_t hidden) {
   if (gates.empty() || gates.size() > MessageGate::kMaximumGates) return "a call takes 1 to 3 gates";
-  const uint32_t format = gates.front().down.formatId, rank = gates.front().down.outputSize;
-  if (format != QuantizedSegment::kFloat32 && format != GGUF_FMT_BF16)
-    return "the fused kernels read F32 or BF16 rows";
+  const uint32_t format = gates.front().down.formatId;
+  if (format != QuantizedSegment::kFloat32 && format != GGUF_FMT_BF16) return "the kernels read F32 or BF16 rows";
   const auto rows = [&](const QuantizedSegment &s) { return s.isFloat() && s.formatId == format; };
   for (const MessageGateWeights &weights : gates) {
     if (!rows(weights.down) || !rows(weights.forget) || !rows(weights.gain))
       return "a call's gates' projections are F32 or BF16 rows all of one format";
-    if (weights.down.outputSize != rank || weights.down.inputSize != 2 * uint64_t{hidden} ||
-        weights.forget.outputSize != hidden || weights.forget.inputSize != rank || weights.gain.outputSize != hidden ||
-        weights.gain.inputSize != rank)
-      return "a gate's projections are [rank][2 hidden], [hidden][rank] and [hidden][rank]";
+    if (weights.down.outputSize != MESSAGE_GATE_RANK || weights.down.inputSize != 2 * uint64_t{hidden} ||
+        weights.forget.outputSize != hidden || weights.forget.inputSize != MESSAGE_GATE_RANK ||
+        weights.gain.outputSize != hidden || weights.gain.inputSize != MESSAGE_GATE_RANK)
+      return "a gate's projections are [64][2 hidden], [hidden][64] and [hidden][64]";
   }
-  if (!rank || rank > MESSAGE_GATE_MAXIMUM_RANK || rank % 8 != 0)
-    return "the fused kernels take a rank of 8 to 64 in runs of 8";
-  if (!hidden || hidden % 64 != 0) return "the fused kernels take rows of whole 64-value steps";
+  static_assert(MESSAGE_GATE_MAXIMUM_WORKERS * MESSAGE_GATE_WORKER_COLUMNS ==
+                MESSAGE_GATE_MAXIMUM_PIECES * MESSAGE_GATE_PIECE_COLUMNS);
+  static_assert(2 * MESSAGE_GATE_MAXIMUM_WORKERS * MESSAGE_GATE_WORKER_COLUMNS ==
+                MESSAGE_GATE_MAXIMUM_PARTS * MESSAGE_GATE_PART_INPUTS);
+  static_assert(MESSAGE_GATE_ROW_COLUMNS % MESSAGE_GATE_WORKER_COLUMNS == 0 &&
+                MESSAGE_GATE_ROW_COLUMNS % MESSAGE_GATE_PART_INPUTS == 0);
+  if (!hidden || hidden % MESSAGE_GATE_ROW_COLUMNS ||
+      hidden > MESSAGE_GATE_MAXIMUM_WORKERS * MESSAGE_GATE_WORKER_COLUMNS)
+    return "the kernels take rows of whole runs of 384 values, at most 2304";
   return nullptr;
 }
+
+constexpr uint32_t tiles(uint32_t rows, uint32_t tileRows) noexcept { return (rows + tileRows - 1) / tileRows; }
 
 } // namespace
 
 void MessageGate::requireWeights(std::span<const MessageGateWeights> gates, uint32_t hidden) {
   if (const char *reason = refusal(gates, hidden))
-    throw std::invalid_argument(std::string("message gates the fused kernels do not take: ") + reason);
+    throw std::invalid_argument(std::string("message gates the kernels do not take: ") + reason);
+}
+
+MessageGatePlan MessageGate::plan(const KernelCalibration &calibration, uint32_t formatId, uint32_t gates,
+                                  uint32_t rows) noexcept {
+  const MessageGateCalibration &law = calibration.messageGate;
+  const uint64_t cores = std::max(calibration.cores, 1u), gated = uint64_t{gates} * rows;
+  MessageGatePlan plan{.matrix = formatId == GGUF_FMT_BF16 && gated >= law.matrixFromRows * cores};
+  const uint64_t workers = law.workersPerCore * cores, downTiles = uint64_t{gates} * tiles(rows, kTileRows);
+  plan.splits = static_cast<uint32_t>(std::clamp<uint64_t>((workers + downTiles - 1) / downTiles, 1,
+                                                           rows > kSlicedRows ? kWideSplits : law.mostSplits));
+  if (plan.matrix || rows > kSlicedRows || gated >= law.wholeFromRows * cores) return plan;
+  // Six slices a tile, or four where only so many find a core each.
+  const uint64_t slicedTiles = uint64_t{gates} * tiles(rows, kSlicedTileRows);
+  plan.slices = 4 * slicedTiles <= cores && 6 * slicedTiles > cores ? 4 : 6;
+  return plan;
+}
+
+MessageGateScratchBytes MessageGate::scratchBytes(uint32_t gates, uint32_t hidden, uint32_t rows) noexcept {
+  // Rows to whole tiles of either height.
+  const uint64_t sliced = uint64_t{tiles(std::min(rows, kSlicedRows), kTileRows)} * kTileRows;
+  const uint64_t splits =
+      std::max(uint64_t{MESSAGE_GATE_MAXIMUM_PARTS} * std::min(rows, kSlicedRows), uint64_t{kWideSplits} * rows);
+  return {.sums = splits * gates * MESSAGE_GATE_RANK * sizeof(float),
+          .gated = gates * sliced * hidden * sizeof(float),
+          .squares = gates * sliced * MESSAGE_GATE_MAXIMUM_PIECES * sizeof(float),
+          .counters = gates * sliced / kSlicedTileRows * sizeof(uint32_t)};
 }
 
 PreparedInput MessageGate::add(metal::CommandGraph &graph, const MessageGateBuffers &buffers,
-                               std::span<const MessageGateInput> gates, uint32_t hidden, uint32_t rows) {
-  if (gates.empty() || !hidden || !rows || !gates.front().weights.down.outputSize)
+                               std::span<const MessageGateInput> gates, uint32_t hidden, uint32_t rows,
+                               const MessageGatePlan &plan) {
+  if (gates.empty() || gates.size() > kMaximumGates || !rows || buffers.planeRows < rows || !buffers.inputs)
     throw std::invalid_argument("invalid message gates");
-  if (gates.size() > kMaximumGates)
-    throw std::invalid_argument("message gates the fused kernels do not take: a call takes 1 to 3 gates");
-  const uint32_t rank = gates.front().weights.down.outputSize;
+  const auto count = static_cast<uint32_t>(gates.size());
   std::array<MessageGateWeights, kMaximumGates> weights;
-  for (size_t index = 0; index < gates.size(); ++index) {
+  for (uint32_t index = 0; index < count; ++index) weights[index] = gates[index].weights;
+  requireWeights(std::span(weights).first(count), hidden);
+  const uint32_t format = weights[0].down.formatId;
+  const bool sliced = plan.slices > 1;
+  if ((plan.matrix && (sliced || format != GGUF_FMT_BF16)) || !plan.splits || !plan.slices)
+    throw std::invalid_argument("invalid message gate plan");
+  // A row's simdgroups, shared evenly among at most the plan's slices.
+  const uint32_t simdgroups = hidden / (sliced ? MESSAGE_GATE_PIECE_COLUMNS : MESSAGE_GATE_WORKER_COLUMNS);
+  uint32_t slices = std::min(plan.slices, simdgroups);
+  while (simdgroups % slices) --slices;
+  const uint32_t splits = std::min(plan.splits, 2 * hidden / MESSAGE_GATE_PART_INPUTS);
+  MessageGateParams p{.rows = rows,
+                      .hidden = hidden,
+                      .gates = count,
+                      .x_stride = buffers.inputs * hidden,
+                      .state_plane = buffers.planeRows * hidden,
+                      .splits = splits,
+                      .slices = slices,
+                      .inputs = {},
+                      .messages = {}};
+  const uint64_t weightBytes = format == GGUF_FMT_BF16 ? sizeof(uint16_t) : sizeof(float);
+  for (uint32_t index = 0; index < count; ++index) {
     const MessageGateInput &gate = gates[index];
-    weights[index] = gate.weights;
-    if (gate.xColumn + uint64_t{hidden} > buffers.xStride ||
-        gate.messageColumn + uint64_t{hidden} > buffers.messageStride || gate.weights.down.outputSize != rank ||
-        gate.weights.down.inputSize != 2 * hidden || gate.weights.forget.inputSize != rank ||
-        gate.weights.gain.inputSize != rank || gate.weights.forget.outputSize != hidden ||
-        gate.weights.gain.outputSize != hidden)
+    if (gate.input >= buffers.inputs || gate.message >= MESSAGE_GATE_MESSAGES)
       throw std::invalid_argument("invalid message gate");
     if (!gate.norm.float32) throw std::invalid_argument("a message gate norm is not F32");
-    if (!quads(buffers.xStride, gate.xColumn) || !quads(buffers.messageStride, gate.messageColumn))
-      throw std::invalid_argument("message gates the fused kernels do not take: x and the messages in whole float4s");
-    requireBytes(buffers.x, rowBytes(rows, buffers.xStride, uint64_t{gate.xColumn} + hidden, sizeof(float)),
-                 "message gate row");
-    requireBytes(buffers.message,
-                 rowBytes(rows, buffers.messageStride, uint64_t{gate.messageColumn} + hidden, sizeof(float)),
-                 "message gate message");
+    for (const QuantizedSegment &weight : {gate.weights.down, gate.weights.forget, gate.weights.gain})
+      requireBytes(weight.plane0, uint64_t{weight.outputSize} * weight.inputSize * weightBytes, "message gate weights");
     requireBytes(gate.norm.buffer, gate.norm.bytes(hidden), "message gate norm");
     requireBytes(gate.output, uint64_t{rows} * hidden * sizeof(uint16_t), "message gate output");
+    p.inputs[index] = gate.input;
+    p.messages[index] = gate.message;
   }
-  const auto count = static_cast<uint32_t>(gates.size());
-  requireWeights(std::span(weights).first(count), hidden);
-  const uint32_t format = gates.front().weights.down.formatId;
-  const uint64_t weightBytes = format == GGUF_FMT_BF16 ? sizeof(uint16_t) : sizeof(float);
-  const std::string suffix = format == GGUF_FMT_BF16 ? "_bf16" : "_f32";
-  MessageGateFusedParams p{rows, hidden, buffers.xStride, buffers.messageStride, rank, count, {}, {}};
+  requireBytes(buffers.x, uint64_t{rows} * p.x_stride * sizeof(float), "message gate rows");
+  requireBytes(buffers.states, (uint64_t{MESSAGE_GATE_MESSAGE_STATES - 1} * buffers.planeRows + rows) * hidden * 2,
+               "message gate states");
+  requireBytes(buffers.rows, uint64_t{rows} * sizeof(MessageGateRow), "message gate row scalars");
+  requireBytes(buffers.sums, uint64_t{splits} * count * rows * MESSAGE_GATE_RANK * sizeof(float),
+               "message gate rank sums");
+  const uint32_t applyRows = sliced ? kSlicedTileRows : kTileRows, applyTiles = tiles(rows, applyRows);
+  if (sliced) {
+    const uint64_t tiled = uint64_t{count} * applyTiles * kSlicedTileRows;
+    requireBytes(buffers.gated, tiled * hidden * sizeof(float), "message gate gated rows");
+    requireBytes(buffers.squares, tiled * MESSAGE_GATE_MAXIMUM_PIECES * sizeof(float), "message gate squares");
+    requireBytes(buffers.counters, uint64_t{count} * applyTiles * sizeof(uint32_t), "message gate counters");
+  }
   // A slot past the call's gates binds its first gate's buffers, which the
   // kernels never read.
   const auto slot = [&](uint32_t index) -> const MessageGateInput & { return gates[index < count ? index : 0]; };
-  for (uint32_t index = 0; index < count; ++index) {
-    requireBytes(weights[index].down.plane0, uint64_t{rank} * 2 * hidden * weightBytes, "message gate down weights");
-    requireBytes(weights[index].forget.plane0, uint64_t{hidden} * rank * weightBytes, "message gate forget weights");
-    requireBytes(weights[index].gain.plane0, uint64_t{hidden} * rank * weightBytes, "message gate gain weights");
-    p.x_columns[index] = gates[index].xColumn;
-    p.message_columns[index] = gates[index].messageColumn;
+  const auto form = [&](uint32_t tileRows) {
+    return (plan.matrix ? "_matrix" : format == GGUF_FMT_BF16 ? "_bf16" : "_f32") + std::string("_m") + std::to_string(tileRows);
+  };
+  const metal::BufferList downs{buffers.x,
+                                buffers.states,
+                                buffers.rows,
+                                slot(0).weights.down.plane0,
+                                slot(1).weights.down.plane0,
+                                slot(2).weights.down.plane0,
+                                buffers.sums};
+  const uint32_t downTiles = tiles(rows, kTileRows);
+  if (plan.matrix) {
+    // A worker is a simdgroup that meets no other: more of them a
+    // threadgroup launch faster where there are many.
+    const uint32_t work = count * downTiles * splits, each = work < 64 ? 1 : work < 256 ? 2 : 4;
+    graph.add("message_gate_down" + form(kTileRows), downs, p, {(work + each - 1) / each, 1, 1}, {32 * each, 1, 1});
+  } else {
+    graph.add("message_gate_down" + form(kTileRows), downs, p, {count, downTiles, splits},
+              {32 * (MESSAGE_GATE_RANK / 8), 1, 1});
   }
-  if (rows > kFusedRows) {
-    // Gate g's gated rows, fp32 [rows][hidden], in forget, gain and concat.
-    const std::array<metal::MetalBuffer, kMaximumGates> gated{buffers.forget, buffers.gain, buffers.concat};
-    for (uint32_t index = 0; index < count; ++index)
-      requireBytes(gated[index], uint64_t{rows} * hidden * sizeof(float), "message gate gated rows");
-    const auto scratch = [&](uint32_t index) { return gated[index < count ? index : 0]; };
-    graph.add("message_gate_rows" + suffix,
-              {buffers.x, buffers.message, slot(0).weights.down.plane0, slot(1).weights.down.plane0,
-               slot(2).weights.down.plane0, slot(0).weights.forget.plane0, slot(1).weights.forget.plane0,
-               slot(2).weights.forget.plane0, slot(0).weights.gain.plane0, slot(1).weights.gain.plane0,
-               slot(2).weights.gain.plane0, slot(0).norm.buffer, slot(1).norm.buffer, slot(2).norm.buffer,
-               scratch(0), scratch(1), scratch(2), slot(0).output, slot(1).output, slot(2).output},
-              p, {(rows + MESSAGE_GATE_TILE_ROWS - 1) / MESSAGE_GATE_TILE_ROWS, 1, count},
-              {MESSAGE_GATE_TILE_THREADS, 1, 1});
-    return {};
-  }
-  const uint32_t group = groupRows(rows), groups = (rows + group - 1) / group;
-  const metal::DispatchSize threads{MESSAGE_GATE_THREADS, 1, 1};
-  const std::string grouped = suffix + "_r" + std::to_string(group);
-  const uint32_t slices = (hidden + MESSAGE_GATE_THREADS - 1) / MESSAGE_GATE_THREADS;
-  // The down projection reads each gate's x and message normalized, bf16
-  // rows of their strides, its columns of them.
-  for (uint32_t index = 0; index < count; ++index) {
-    const MessageGateInput &gate = gates[index];
-    requireBytes(buffers.normalizedX,
-                 rowBytes(rows, buffers.xStride, uint64_t{gate.xColumn} + hidden, sizeof(uint16_t)),
-                 "message gate normalized row");
-    requireBytes(buffers.normalizedMessage,
-                 rowBytes(rows, buffers.messageStride, uint64_t{gate.messageColumn} + hidden, sizeof(uint16_t)),
-                 "message gate normalized message");
-  }
-  requireBytes(buffers.low, uint64_t{count} * rows * rank * sizeof(uint16_t), "message gate rank values");
-  requireBytes(buffers.forget, uint64_t{count} * rows * hidden * sizeof(float), "message gate gated rows");
-  requireBytes(buffers.gain, partialSumsBytes(count, hidden, rows), "message gate partial sums");
-  requireBytes(buffers.counters, uint64_t{count} * groups * sizeof(uint32_t), "message gate counters");
-  graph.add("message_gate_down" + grouped,
-            {buffers.normalizedX, buffers.normalizedMessage, slot(0).weights.down.plane0,
-             slot(1).weights.down.plane0, slot(2).weights.down.plane0, buffers.low},
-            p, {(rank + MESSAGE_GATE_DOWN_OUTPUTS - 1) / MESSAGE_GATE_DOWN_OUTPUTS, groups, count}, threads);
-  graph.add("message_gate_apply" + grouped,
-            {buffers.x, buffers.message, slot(0).weights.forget.plane0, slot(1).weights.forget.plane0,
-             slot(2).weights.forget.plane0, slot(0).weights.gain.plane0, slot(1).weights.gain.plane0,
-             slot(2).weights.gain.plane0, buffers.low, slot(0).norm.buffer, slot(1).norm.buffer,
-             slot(2).norm.buffer, buffers.forget, buffers.gain, buffers.counters, slot(0).output, slot(1).output,
-             slot(2).output},
-            p, {slices, groups, count}, threads);
+  metal::BufferList rest{buffers.x, buffers.states, buffers.rows, buffers.sums};
+  for (uint32_t index = 0; index < kMaximumGates; ++index) rest.push_back(slot(index).weights.forget.plane0);
+  for (uint32_t index = 0; index < kMaximumGates; ++index) rest.push_back(slot(index).weights.gain.plane0);
+  for (uint32_t index = 0; index < kMaximumGates; ++index) rest.push_back(slot(index).norm.buffer);
+  for (uint32_t index = 0; index < kMaximumGates; ++index) rest.push_back(slot(index).output);
+  if (sliced)
+    for (const metal::MetalBuffer &scratch : {buffers.gated, buffers.squares, buffers.counters}) rest.push_back(scratch);
+  graph.add("message_gate_apply" + form(applyRows) + (sliced ? "_split" : ""), std::move(rest), p,
+            {count, applyTiles, slices}, {32 * (simdgroups / slices), 1, 1});
   return {};
 }
 
