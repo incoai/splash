@@ -480,9 +480,9 @@ StateAdmission ResidentDecoder::resume(const ModelRequest &request) {
   sequence.prefill = static_cast<uint32_t>(request.prompt.size());
   sequence.limit = request.maxNewTokens;
   sequence.pendingToken.reset();
-  // Always keep predictor KV and prevReadout current so cached prefixes can be
-  // restored by any subsequent request regardless of its decoding mode.
-  model_.reset(true, lane);
+  // Always keep predictor KV and prevReadout current when a predictor is
+  // loaded so cached prefixes can be restored regardless of decoding mode.
+  model_.reset(model_.hasPredictor(), lane);
   model_.prepareImages(request, lane);
   telemetry_.imageEncodes += request.images.size();
   laneOwner_[lane] = request.id;
@@ -508,7 +508,7 @@ std::unique_ptr<StateRestore> ResidentDecoder::beginRestore(uint64_t id, uint32_
   const auto *nemo = dynamic_cast<const NemoCompositeState *>(state.get());
   if (it == sequences_.end() || !it->second->lane || laneOwner_[*it->second->lane] != id || !nemo)
     throw std::logic_error("invalid resident composite state restore");
-  model_.restoreState(*it->second->lane, boundary, nemo->slot->bytes, true);
+  model_.restoreState(*it->second->lane, boundary, nemo->slot->bytes, model_.hasPredictor());
   return {};
 }
 
@@ -714,7 +714,7 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
     const auto &item = items[c.itemIndex];
     auto &s = *sequences_.at(c.requestId);
     auto &result = step->results[c.itemIndex];
-    const auto count = s.targetProposals(activeLanes);
+    const auto count = model_.hasPredictor() ? s.targetProposals(activeLanes) : 0u;
     NemoChonk::DraftOptions draftOptions{};
     const bool gpuArgmax = s.usesGpuVerifyArgmax();
     const bool gpuFilter = s.usesGpuLogitFilter();

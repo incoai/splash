@@ -114,14 +114,21 @@ deleting it in the app removes every installation of the model.
 
 ## NemoChonk Nano Preview
 
-Use the [original checkpoint](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
-or point `--model-dir` at a local copy. The directory needs `params.json`,
-`tekken.json` and all four `consolidated-*.safetensors` shards. The same
-shards contain the vision encoder and the predictor.
+Use the [original checkpoint](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview),
+point `--model-dir` at a local copy, or serve a `nemochonk` GGUF release such
+as [unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF)
+(`:UD-Q8_K_XL` BF16 trunk + MXFP4 experts, or `:UD-Q4_K_XL` Q8_0 trunk + MXFP4
+experts). Native Mistral checkpoints need `params.json`, `tekken.json` and all
+four `consolidated-*.safetensors` shards. GGUF installs automatically derive
+Tekken v15 tokenization from the GGUF header and pair companion `mtp-*.gguf`
+predictors (optional; direct target decode runs when absent) and `mmproj-*.gguf`
+Pixtral vision projectors (`BF16` preferred over `F16`).
 
 ```sh
 ./splash serve --model mistralai/NemoChonk-Nano-95B-A7B-Preview \
   --model-dir "$MODEL_DIR" --offline --max-context 1048576
+
+./splash serve --model unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF:UD-Q4_K_XL
 ```
 
 The Metal engine keeps the weights and KV in unified memory. At full

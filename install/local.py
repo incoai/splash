@@ -222,7 +222,11 @@ def _from_installation(args):
         or resolved.parent != root / ".resolved"
     ):
         raise ModelError(f"{link} is not an installation of {args.installed}")
-    if record["target_format"] == "mistral" and (args.lora or args.draft_model):
+    family = families.named(record["family"])
+    if (
+        record["target_format"] == "mistral"
+        or (family is not None and family.draft_repo is None)
+    ) and (args.lora or args.draft_model):
         raise ModelError(
             "a model with its own predictor takes no external draft or adapter"
         )
@@ -323,6 +327,24 @@ def _inspect(target, mmproj, language_only, scratch):
     else:
         raise ModelError("it does not exist")
     files = {name: directory / name for name in names}
+    # Companion MTP predictors beside a local NemoChonk GGUF (same folder, mtp/,
+    # or parent/ and parent/mtp/ for variant subfolders like UD-Q8_K_XL/).
+    for search_dir, prefix in (
+        (directory, ""),
+        (directory / "mtp", "mtp/"),
+        (directory.parent, ""),
+        (directory.parent / "mtp", "mtp/"),
+    ):
+        if not search_dir.is_dir():
+            continue
+        for entry in sorted(search_dir.iterdir()):
+            if (
+                entry.is_file()
+                and entry.name.endswith(".gguf")
+                and entry.name.lower().startswith("mtp-")
+            ):
+                key = prefix + entry.name
+                files.setdefault(key, entry)
     projector = None
     if mmproj:
         if mmproj.name in files:

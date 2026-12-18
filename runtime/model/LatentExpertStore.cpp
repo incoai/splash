@@ -17,6 +17,12 @@ namespace {
 
 constexpr uint64_t kHostPageBytes = 16384;
 constexpr uint32_t kInvalidSlot = UINT32_MAX;
+constexpr uint64_t kGgufMxfp4BlockBytes = 17u;
+constexpr uint64_t kGgufExpertBlocks = LATENT_W1_SCALES_BYTES; // 4096 * (768/32) = 768 * (4096/32) = 98,304
+constexpr uint64_t kGgufExpertMatrixBytes = kGgufExpertBlocks * kGgufMxfp4BlockBytes;
+static_assert(LATENT_W1_SCALES_BYTES == LATENT_W2_SCALES_BYTES &&
+              LATENT_W1_CODES_BYTES == kGgufExpertBlocks * 16u &&
+              LATENT_W2_CODES_BYTES == kGgufExpertBlocks * 16u);
 
 uint64_t slotTableBytesFor(uint32_t numLayers) noexcept {
   return uint64_t{numLayers} * LATENT_EXPERTS * sizeof(uint32_t);
@@ -30,17 +36,47 @@ uint32_t encodeSlot(uint32_t chunk, uint32_t local) noexcept {
   return (chunk << 24) | (local & 0xFFFFFFu);
 }
 
-struct PlannedSource final {
-  LatentExpertSource raw;
-  bool contiguous = false;
-  uint64_t fileOffset = 0;
+struct AlignedRead final {
+  const WeightSource *file = nullptr;
   uint64_t alignedStart = 0;
   uint64_t inPage = 0;
   uint64_t readLen = 0;
 };
 
+AlignedRead planAlignedRead(const WeightSource &file, uint64_t dataOffset, uint64_t len) {
+  const uint64_t fileOff = file.dataOffset() + dataOffset;
+  const uint64_t alignedStart = fileOff & ~(kHostPageBytes - 1);
+  const uint64_t inPage = fileOff - alignedStart;
+  const uint64_t alignedEnd = (fileOff + len + kHostPageBytes - 1) & ~(kHostPageBytes - 1);
+  const uint64_t readLen = std::min(alignedEnd, file.bytes()) - alignedStart;
+  if (inPage + len > readLen) throw std::invalid_argument("streamed expert slice runs past file end");
+  return {&file, alignedStart, inPage, readLen};
+}
+
+struct PlannedSource final {
+  LatentExpertSource raw;
+  bool isGguf = false;
+  bool contiguous = false;
+  uint64_t fileOffset = 0;
+  uint64_t alignedStart = 0;
+  uint64_t inPage = 0;
+  uint64_t readLen = 0;
+  AlignedRead ggufW1{};
+  AlignedRead ggufW2{};
+};
+
 PlannedSource planSource(const LatentExpertSource &src) {
-  if (!src.w1Codes || !src.w1Scales || !src.w2Codes || !src.w2Scales)
+  if (!src.w1Codes) {
+    if (!src.ggufW1.file || !src.ggufW2.file || src.ggufW1.bytes != kGgufExpertMatrixBytes ||
+        src.ggufW2.bytes != kGgufExpertMatrixBytes)
+      throw std::invalid_argument("missing or invalid streamed GGUF latent expert source");
+    PlannedSource p{src};
+    p.isGguf = true;
+    p.ggufW1 = planAlignedRead(*src.ggufW1.file, src.ggufW1.offset, kGgufExpertMatrixBytes);
+    p.ggufW2 = planAlignedRead(*src.ggufW2.file, src.ggufW2.offset, kGgufExpertMatrixBytes);
+    return p;
+  }
+  if (!src.w1Scales || !src.w2Codes || !src.w2Scales)
     throw std::invalid_argument("missing streamed latent expert source tensor");
   if (src.w1Codes->bytes != LATENT_W1_CODES_BYTES || src.w1Scales->bytes != LATENT_W1_SCALES_BYTES ||
       src.w2Codes->bytes != LATENT_W2_CODES_BYTES || src.w2Scales->bytes != LATENT_W2_SCALES_BYTES)
@@ -67,6 +103,15 @@ PlannedSource planSource(const LatentExpertSource &src) {
 }
 
 uint64_t readExpertIntoSlot(const PlannedSource &src, uint8_t *slotPtr) {
+  if (src.isGguf) {
+    thread_local std::vector<uint8_t> raw(kGgufExpertMatrixBytes + 2 * kHostPageBytes);
+    src.ggufW1.file->readFile(src.ggufW1.alignedStart, {raw.data(), src.ggufW1.readLen});
+    unpackGgmlMxfp4Matrix(raw.data() + src.ggufW1.inPage, slotPtr, slotPtr + LATENT_W1_SCALES_OFF, kGgufExpertBlocks);
+    src.ggufW2.file->readFile(src.ggufW2.alignedStart, {raw.data(), src.ggufW2.readLen});
+    unpackGgmlMxfp4Matrix(raw.data() + src.ggufW2.inPage, slotPtr + LATENT_W2_CODES_OFF,
+                          slotPtr + LATENT_W2_SCALES_OFF, kGgufExpertBlocks);
+    return src.ggufW1.readLen + src.ggufW2.readLen;
+  }
   if (src.contiguous) {
     src.raw.w1Codes->file->readFile(src.alignedStart, {slotPtr, src.readLen});
     if (src.inPage) std::memmove(slotPtr, slotPtr + src.inPage, LATENT_EXPERT_SLOT_BYTES);
@@ -613,6 +658,21 @@ struct LatentExpertStore::Impl final {
     return res;
   }
 };
+
+void unpackGgmlMxfp4Matrix(const uint8_t *src, uint8_t *dstCodes, uint8_t *dstScales, uint64_t blockCount) noexcept {
+  for (uint64_t b = 0; b < blockCount; ++b) {
+    const uint8_t *blk = src + b * kGgufMxfp4BlockBytes;
+    dstScales[b] = blk[0];
+    const uint8_t *qs = blk + 1;
+    uint8_t *out = dstCodes + b * 16u;
+    for (uint32_t k = 0; k < 8u; ++k) {
+      const uint8_t a = qs[2u * k];
+      const uint8_t c = qs[2u * k + 1u];
+      out[k] = static_cast<uint8_t>((a & 0x0Fu) | ((c & 0x0Fu) << 4));
+      out[8u + k] = static_cast<uint8_t>((a >> 4) | (c & 0xF0u));
+    }
+  }
+}
 
 uint64_t LatentExpertStore::minimumBytes(uint32_t numLayers) noexcept {
   return slotTableBytesFor(numLayers) + uint64_t{LATENT_EXPERTS} * LATENT_EXPERT_SLOT_STRIDE;

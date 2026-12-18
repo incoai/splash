@@ -1315,6 +1315,95 @@ void streamedExperts(MetalBackend &backend) {
   require(!store.released() && store.stats().chunks == 1 && store.stats().slots == 512 && store.stats().resident == 0,
           "store restore stats mismatch");
   runStreamed(0, 4, false, wBase.bias, refL0R4, "post-restore layer-0 reload parity failed");
+
+  // F. GGUF GGML_TYPE_MXFP4 packing + LatentExpertStore GGUF streaming parity.
+  {
+    auto packGgmlMxfp4 = [](const std::vector<uint8_t> &codes, const std::vector<uint8_t> &scales) {
+      const uint64_t blocks = scales.size();
+      std::vector<uint8_t> packed(blocks * 17u);
+      for (uint64_t b = 0; b < blocks; ++b) {
+        uint8_t *blk = packed.data() + b * 17u;
+        blk[0] = scales[b];
+        const uint8_t *in = codes.data() + b * 16u;
+        uint8_t *qs = blk + 1;
+        for (uint32_t k = 0; k < 8u; ++k) {
+          qs[2u * k] = static_cast<uint8_t>((in[k] & 0x0Fu) | ((in[8u + k] & 0x0Fu) << 4));
+          qs[2u * k + 1u] = static_cast<uint8_t>((in[k] >> 4) | (in[8u + k] & 0xF0u));
+        }
+      }
+      return packed;
+    };
+    // Verify unpackGgmlMxfp4Matrix round-trips bit-exact before touching disk.
+    {
+      const auto p1 = packGgmlMxfp4(blobs[0].w1Codes, blobs[0].w1Scales);
+      std::vector<uint8_t> outC(LATENT_W1_CODES_BYTES), outS(LATENT_W1_SCALES_BYTES);
+      splash::model::unpackGgmlMxfp4Matrix(p1.data(), outC.data(), outS.data(), LATENT_W1_SCALES_BYTES);
+      require(outC == blobs[0].w1Codes && outS == blobs[0].w1Scales, "GGML MXFP4 unpack round-trip mismatch");
+    }
+    const auto ggufPath =
+        std::filesystem::temp_directory_path() / ("splash-gguf-stream-test-" + std::to_string(::getpid()) + ".bin");
+    TempFileGuard ggufGuard{ggufPath};
+    constexpr uint64_t kGgufDataOff = 96; // 32-byte GGUF alignment, deliberately non-page-aligned.
+    constexpr uint64_t kMatBytes = uint64_t{LATENT_W1_SCALES_BYTES} * 17u;
+    std::array<uint64_t, kUnique * 2> ggufOffs{};
+    {
+      std::ofstream out(ggufPath, std::ios::binary | std::ios::trunc);
+      require(out.good(), "unable to create temp GGUF stream test file");
+      std::vector<char> hdr(kGgufDataOff, 0x3C);
+      out.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+      uint64_t off = 0;
+      for (uint32_t u = 0; u < kUnique; ++u) {
+        const auto p1 = packGgmlMxfp4(blobs[u].w1Codes, blobs[u].w1Scales);
+        const auto p2 = packGgmlMxfp4(blobs[u].w2Codes, blobs[u].w2Scales);
+        ggufOffs[u * 2 + 0] = off;
+        out.write(reinterpret_cast<const char *>(p1.data()), static_cast<std::streamsize>(p1.size()));
+        off += kMatBytes;
+        ggufOffs[u * 2 + 1] = off;
+        out.write(reinterpret_cast<const char *>(p2.data()), static_cast<std::streamsize>(p2.size()));
+        off += kMatBytes;
+      }
+      require(out.good(), "failed to write temp GGUF stream test file");
+    }
+    auto ggufFile = std::make_shared<splash::model::WeightSource>(ggufPath, splash::model::WeightReads::Uncached);
+    ggufFile->setDataOffset(kGgufDataOff);
+    std::vector<std::vector<splash::model::LatentExpertSource>> ggufSources(kLayers);
+    for (uint32_t l = 0; l < kLayers; ++l) {
+      ggufSources[l].resize(LATENT_EXPERTS);
+      for (uint32_t e = 0; e < LATENT_EXPERTS; ++e) {
+        const uint32_t u = (e + l) % kUnique;
+        splash::model::LatentExpertSource entry{};
+        entry.ggufW1 = {ggufFile.get(), ggufOffs[u * 2 + 0], kMatBytes};
+        entry.ggufW2 = {ggufFile.get(), ggufOffs[u * 2 + 1], kMatBytes};
+        ggufSources[l][e] = entry;
+      }
+    }
+    splash::model::LatentExpertStoreOptions gOpts;
+    gOpts.floorBytes = floorBytes;
+    gOpts.memoryBytes = floorBytes;
+    gOpts.prefillLayers = kLayers;
+    gOpts.readers = std::make_shared<splash::model::SsdReaders>(4);
+    splash::model::LatentExpertStore gStore(backend, std::move(ggufSources), ggufFile, std::move(gOpts));
+    auto runGgufStreamed = [&](uint32_t layer, uint32_t rows, bool isPrefill, const MetalBuffer &biasBuf,
+                               const std::vector<uint16_t> &expected, const char *label) {
+      splash::ops::LatentWeights wStream = wBase;
+      wStream.bias = biasBuf;
+      wStream.stream = &gStore;
+      wStream.streamLayer = layer;
+      std::memcpy(ht.shortcut.contents(), inShortcut.contents(), uint64_t{rows} * WIDE_WIDTH * 2u);
+      std::memcpy(ht.input.contents(), inDense.contents(), uint64_t{rows} * WIDE_WIDTH * 2u);
+      CommandGraph g;
+      ht.routedPrepare(g, wStream, rows);
+      gStore.addLoad(g, layer, rows, isPrefill, ht.routesBuffer(), ht.tileDescsBuffer(),
+                     [&] { ht.dense(g, denseUp, denseDown, rows); });
+      ht.routedExecute(g, wStream, rows);
+      static_cast<void>(backend.submitCommandAsync(g.command()).wait());
+      require(!std::memcmp(expected.data(), ht.update.contents(), expected.size() * 2u), label);
+    };
+    runGgufStreamed(0, 1, false, wBase.bias, refL0R1, "GGUF streamed rows=1 differs from resident");
+    runGgufStreamed(0, 4, false, wBase.bias, refL0R4, "GGUF streamed rows=4 differs from resident");
+    runGgufStreamed(0, 131, true, wBase.bias, refL0R131, "GGUF streamed rows=131 differs from resident");
+    runGgufStreamed(1, 4, false, wBase.bias, refL1R4, "GGUF streamed layer-1 differs from resident");
+  }
 }
 
 // A rejected batch must leave the prediction lane available for a retry.

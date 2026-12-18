@@ -212,6 +212,8 @@ FAMILIES = (
         TEKKEN,
         SamplingDefaults(temperature=0.0, top_p=1.0, top_k=0),
         image_format=PIXTRAL_IMAGES,
+        projectors=("BF16", "F16"),
+        text_fallback=True,
     ),
 )
 

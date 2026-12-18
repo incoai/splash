@@ -4,6 +4,8 @@
 #include "metal/abi/LatentExperts.h"
 #include "model/ElasticPool.hpp"
 #include "model/ExpertStoreStats.hpp"
+#include "model/GgufImage.hpp"
+#include "model/WeightSource.hpp"
 #include "ops/PagedKv.hpp"
 
 #include <cstdint>
@@ -62,7 +64,12 @@ public:
   static constexpr uint32_t predictionDepth = 3;
   static constexpr uint32_t imagePatchPixels = 14;
   static constexpr uint32_t expertLayers = 29;
+  static bool isResidentRoot(const std::filesystem::path &root);
+  static bool trunkIsQ8(const std::filesystem::path &directory);
   static void inspect(const std::filesystem::path &directory, bool vision);
+  static void inspectGguf(const std::filesystem::path &targetHeaders, bool vision,
+                          std::optional<gguf::WeightModes> *weights = nullptr);
+  static void inspectVisionGguf(const std::filesystem::path &visionDirectory, SourceContents contents);
   static uint64_t minimumExpertMemoryBytes() noexcept;
   static uint64_t totalExpertMemoryBytes() noexcept;
   static uint64_t nonExpertBytes(uint32_t context, uint32_t lanes = 1, bool quantizeTrunk = false);
@@ -76,6 +83,7 @@ public:
   [[nodiscard]] std::span<ElasticPool *const> pools() noexcept;
   [[nodiscard]] std::optional<ExpertStoreStats> expertStoreStats() const;
   [[nodiscard]] bool streamsExperts() const noexcept;
+  [[nodiscard]] bool hasPredictor() const noexcept;
   [[nodiscard]] metal::AllocationResult growExpertChunk(const metal::AllocationAdmission &admit);
   uint64_t visionArenaBytes() const noexcept;
   [[nodiscard]] uint32_t lanes() const noexcept;

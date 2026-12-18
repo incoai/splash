@@ -51,6 +51,7 @@ from pathlib import Path
 from . import families, gguf, hub, models
 
 GGUF_VISION = "vision/mmproj.gguf"
+GGUF_PREDICTOR = "predictor/mtp.gguf"
 LORA_FILES = ("adapter_config.json", "adapter_model.safetensors")
 TARGET_FORMATS = ("mlx-affine", "gguf", "mistral")
 VISION_FORMATS = ("none", "safetensors", "gguf")
@@ -203,6 +204,10 @@ def verify_files(assembly, files, *, full=False, previous=None):
 def _well_formed(record):
     gguf_target = record.get("target_format") == "gguf"
     mistral = record.get("target_format") == "mistral"
+    family = families.named(record.get("family"))
+    embedded_predictor = mistral or (
+        gguf_target and family is not None and family.draft_repo is None
+    )
     sources = record.get("sources")
     files = record.get("files")
     return (
@@ -224,7 +229,7 @@ def _well_formed(record):
         and isinstance(sources, dict)
         and (
             set(sources) == {"target"}
-            if mistral
+            if embedded_predictor
             else set(sources) - {"tokenizer"} == {"target", "draft"}
         )
         and all(
@@ -341,12 +346,18 @@ def family(path: Path):
 def vocabulary(path: Path) -> int:
     """The target's own vocabulary for an embedded predictor, otherwise
     the draft's, which the engine checks against its target."""
-    config = (
-        "target/params.json"
-        if (Path(path) / "target/params.json").is_file()
-        else "draft/config.json"
-    )
-    size = models.read_json(Path(path) / config).get("vocab_size")
+    root = Path(path)
+    if (root / "target/params.json").is_file():
+        config = "target/params.json"
+        size = models.read_json(root / config).get("vocab_size")
+    elif (root / "draft/config.json").is_file():
+        config = "draft/config.json"
+        size = models.read_json(root / config).get("vocab_size")
+    else:
+        config = "config.json"
+        data = models.read_json(root / config)
+        text = data.get("text_config")
+        size = (text if isinstance(text, dict) else data).get("vocab_size")
     if type(size) is not int or size <= 0:
         raise models.ModelError(f"{path}/{config} names no vocabulary size")
     return size
@@ -415,17 +426,19 @@ def derived_metadata(models_root: Path, files, records):
 
     entry = models_root / ".metadata" / key
     _reuse_or_write(entry, write, _check_metadata)
-    derived = {name: entry / name for name in gguf.DERIVED_FILES}
-    derived["tokenizer/config.json"] = entry / "config.json"
+    hashes = models.read_json(entry / "files.json")
+    derived = {name: entry / name for name in hashes}
+    if "tokenizer/tokenizer.json" in derived:
+        derived["tokenizer/config.json"] = entry / "config.json"
     return key, derived
 
 
 def _check_metadata(entry):
     """Raise unless a metadata entry holds its files as its files.json lists them."""
     hashes = models.read_json(entry / "files.json")
-    if set(hashes) != set(gguf.DERIVED_FILES):
+    if set(hashes) not in (set(gguf.DERIVED_FILES), set(gguf.TEKKEN_DERIVED_FILES)):
         raise models.ModelError("invalid prepared GGUF metadata record")
-    for name in gguf.DERIVED_FILES:
+    for name in hashes:
         if models.sha256(entry / name) != hashes[name]:
             raise models.ModelError("prepared GGUF metadata changed: " + name)
 

@@ -23,13 +23,28 @@
 
 namespace splash::model {
 
-// The four MXFP4 source tensors of one routed expert in a safetensors shard.
+// One routed expert's slice of a 3D GGML_TYPE_MXFP4 tensor ([in, out, 512]).
+struct GgufExpertSlice final {
+  const WeightSource *file = nullptr;
+  uint64_t offset = 0; // byte offset inside file's tensor data section
+  uint64_t bytes = 0;  // GGML MXFP4 bytes for one expert matrix (1,671,168 B)
+};
+
+// One routed expert's source weights: either four safetensors U8 tensors
+// (w1/w2 codes and scales) or two GGUF GGML_TYPE_MXFP4 slices (ggufW1, ggufW2).
 struct LatentExpertSource final {
   const SourceTensor *w1Codes = nullptr;
   const SourceTensor *w1Scales = nullptr;
   const SourceTensor *w2Codes = nullptr;
   const SourceTensor *w2Scales = nullptr;
+  GgufExpertSlice ggufW1{};
+  GgufExpertSlice ggufW2{};
 };
+
+// Unpack `blockCount` contiguous GGML block_mxfp4 blocks (17 B each: [e8m0,
+// split-half qs[16]]) into Splash's split layout (adjacent-pair codes[16] and
+// separate e8m0 scales[1]).
+void unpackGgmlMxfp4Matrix(const uint8_t *src, uint8_t *dstCodes, uint8_t *dstScales, uint64_t blockCount) noexcept;
 
 struct LatentExpertStoreOptions final {
   // Total GPU memory cap for the expert cache (chunks + slot tables).

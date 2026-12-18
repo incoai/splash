@@ -77,7 +77,7 @@ void requireModelRoot(std::string_view argument, NativeArguments &result) {
   root = std::filesystem::canonical(argument, error);
   if (error || !std::filesystem::is_directory(root, error))
     throw ModelRootError("MODEL_DIRECTORY must name an existing directory");
-  result.residentTarget = std::filesystem::is_regular_file(root / "target/params.json", error);
+  result.residentTarget = model::NemoChonk::isResidentRoot(root);
   if (!std::filesystem::is_directory(root / "target", error) ||
       (!result.residentTarget && !std::filesystem::is_directory(root / "draft", error)))
     throw ModelRootError("MODEL_DIRECTORY must hold the model's target/ and draft/ directories");

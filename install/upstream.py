@@ -19,6 +19,7 @@ import contextlib
 import copy
 import io
 import json
+import math
 import os
 import re
 import tempfile
@@ -752,6 +753,51 @@ def _gguf_target(repo, variant, language_only, scratch):
     )
 
 
+def select_mtp(repo, target_header, target_folder=""):
+    """Companion MTP predictor GGUF for NemoChonk Nano when the main target
+    omits blk.40: searches the target folder, repo root, and mtp/ for mtp-*.gguf
+    files carrying blk.40.nextn.eh_proj.weight, preferring the precision
+    matching the target's trunk (BF16 for BF16, Q8_0 for Q8_0)."""
+    if "blk.40.nextn.eh_proj.weight" in target_header.tensors:
+        return None
+    prefixes = tuple(
+        dict.fromkeys(p for p in (target_folder, "", "mtp/") if p is not None)
+    )
+    candidates = []
+    for name in sorted(repo.files):
+        if not name.endswith(".gguf"):
+            continue
+        folder, sep, filename = name.rpartition("/")
+        parent = folder + sep
+        if parent not in prefixes or not filename.lower().startswith("mtp-"):
+            continue
+        candidates.append((prefixes.index(parent), name))
+    if not candidates:
+        return None
+    candidates.sort()
+    trunk_type = target_header.tensors.get("blk.0.ffn_up.weight")
+    preferred = ("Q8_0", "BF16") if trunk_type == 8 else ("BF16", "Q8_0")
+    usable = {precision: [] for precision in preferred}
+    for _, name in candidates:
+        try:
+            with repo.open(name) as stream:
+                header = gguf.Metadata(stream, tensors=True)
+        except models.ModelError:
+            continue
+        if (
+            header.values.get("general.architecture") != "nemochonk"
+            or "blk.40.nextn.eh_proj.weight" not in header.tensors
+        ):
+            continue
+        kind = gguf.TENSOR_TYPES.get(header.tensors["blk.40.nextn.eh_proj.weight"])
+        if kind in usable:
+            usable[kind].append((name, header))
+    for precision in preferred:
+        if usable[precision]:
+            return usable[precision][0]
+    return None
+
+
 def gguf_target(repo, names, scratch, *, projector=None):
     """The GGUF target whose files in repo are names, one or a split GGUF's
     parts in split order, its configuration and headers written into
@@ -779,6 +825,16 @@ def gguf_target(repo, names, scratch, *, projector=None):
     config = scratch / "config.json"
     config.write_bytes(models.json_bytes(gguf.model_config(first)))
     family = check_headers("gguf", config, target)
+    if family.name == "NemoChonk-Nano-95B-A7B":
+        folder, sep, _ = names[0].rpartition("/")
+        if mtp := select_mtp(repo, first, folder + sep):
+            mtp_name, mtp_header = mtp
+            predictor = scratch / "predictor"
+            predictor.mkdir()
+            (predictor / "mtp.gguf").write_bytes(mtp_header.raw)
+            check_model("gguf", "none", config, headers=target)
+            files[assembly.GGUF_PREDICTOR] = mtp_name
+            print(f"Selected predictor {mtp_name} from {repo.name}.", flush=True)
     vision_format = "none"
     if projector is not None and family.vision:
         name, vision_header = projector(repo, family)
@@ -1132,6 +1188,32 @@ def _validate_processor(config, family):
             "do_convert_rgb": True,
         }
         if any(config.get(key, value) != value for key, value in expected.items()):
+            raise models.ModelError("unsupported vision preprocessing configuration")
+        return
+    if family.image_format.name == "pixtral":
+        mean = config.get("image_mean")
+        std = config.get("image_std")
+        clip_mean = (0.48145466, 0.4578275, 0.40821073)
+        clip_std = (0.26862954, 0.26130258, 0.27577711)
+        if (
+            config.get("patch_size") != family.image_format.patch
+            or config.get("merge_size") != 2
+            or "temporal_patch_size" in config
+            or not isinstance(mean, list)
+            or not isinstance(std, list)
+            or len(mean) != 3
+            or len(std) != 3
+            or any(
+                not isinstance(v, (int, float))
+                or not math.isclose(v, ref, rel_tol=0.0, abs_tol=1e-6)
+                for v, ref in zip(mean, clip_mean, strict=True)
+            )
+            or any(
+                not isinstance(v, (int, float))
+                or not math.isclose(v, ref, rel_tol=0.0, abs_tol=1e-6)
+                for v, ref in zip(std, clip_std, strict=True)
+            )
+        ):
             raise models.ModelError("unsupported vision preprocessing configuration")
         return
     expected = {

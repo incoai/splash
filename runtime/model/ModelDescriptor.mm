@@ -1665,6 +1665,24 @@ LoraAdapterLayout describeLoraAdapter(NSDictionary *config) {
   return layout;
 }
 
+bool isNemochonkConfig(NSDictionary *config) {
+  if (![config isKindOfClass:NSDictionary.class]) return false;
+  if ([config[@"model_type"] isEqual:@"nemochonk"]) return true;
+  id text = config[@"text_config"];
+  return [text isKindOfClass:NSDictionary.class] && [text[@"model_type"] isEqual:@"nemochonk"];
+}
+
+void validateNemochonkVisionConfig(NSDictionary *config) {
+  id v = config[@"vision_config"];
+  if (![v isKindOfClass:NSDictionary.class]) throw std::invalid_argument("missing Pixtral vision_config");
+  if (![v[@"model_type"] isEqual:@"pixtral"] || ![v[@"num_hidden_layers"] isEqual:@30] ||
+      ![v[@"hidden_size"] isEqual:@2048] || ![v[@"num_attention_heads"] isEqual:@16] ||
+      ![v[@"intermediate_size"] isEqual:@6144] || ![v[@"projection_dim"] isEqual:@3072] ||
+      ![v[@"patch_size"] isEqual:@14] || ![v[@"spatial_merge_size"] isEqual:@2] ||
+      ![v[@"image_size"] isEqual:@1540] || ![v[@"rope_theta"] isEqual:@10000])
+    throw std::invalid_argument("unsupported Pixtral vision_config");
+}
+
 } // namespace
 
 ModelDescriptor inspectModelRoot(const std::filesystem::path &root) {
@@ -1718,6 +1736,15 @@ std::string_view inspectSourceConfiguration(std::string_view targetFormat, std::
       return NemoChonk::family;
     }
     NSDictionary *target = readObject(config, "upstream model config");
+    if (targetFormat == "gguf" && isNemochonkConfig(target)) {
+      if (draft) throw std::invalid_argument("a model with its own predictor takes no external draft");
+      if (visionFormat != "none" && visionFormat != "gguf")
+        throw std::invalid_argument("unsupported vision format for NemoChonk GGUF");
+      if (!targetHeaders) throw std::invalid_argument("a GGUF target is checked with its headers");
+      if (visionFormat == "gguf") validateNemochonkVisionConfig(target);
+      NemoChonk::inspectGguf(*targetHeaders, visionFormat == "gguf", weights);
+      return NemoChonk::family;
+    }
     NSDictionary *checkpoint = draft ? readObject(*draft, "draft config") : nil;
     // Unnamed: the record names an installation, which this precedes.
     const ModelDescriptor descriptor = describeSourceModel({}, targetFormat, visionFormat, target, checkpoint);
@@ -1757,8 +1784,14 @@ void checkVisionSource(std::string_view targetFormat, std::string_view visionFor
                        const std::filesystem::path &config, const std::filesystem::path &root,
                        SourceContents contents) {
   @autoreleasepool {
-    const ModelDescriptor descriptor =
-        describeSourceModel({}, targetFormat, visionFormat, readObject(config, "upstream model config"), nil);
+    NSDictionary *parsed = readObject(config, "upstream model config");
+    if (targetFormat == "gguf" && isNemochonkConfig(parsed)) {
+      if (visionFormat != "gguf") throw std::invalid_argument("a vision check needs a GGUF vision source");
+      validateNemochonkVisionConfig(parsed);
+      NemoChonk::inspectVisionGguf(root / "vision", contents);
+      return;
+    }
+    const ModelDescriptor descriptor = describeSourceModel({}, targetFormat, visionFormat, parsed, nil);
     if (descriptor.visionSource != VisionSource::Safetensors && descriptor.visionSource != VisionSource::Gguf)
       throw std::invalid_argument("a vision check needs a vision source");
     const VisionLoader tower(root / "vision", descriptor.visionSource, descriptor.vision, contents);
