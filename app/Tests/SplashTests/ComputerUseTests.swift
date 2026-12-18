@@ -94,7 +94,7 @@ struct ComputerUseTests {
         let tools = try #require(object["tools"] as? [[String: Any]])
         let names = tools.compactMap { ($0["function"] as? [String: Any])?["name"] as? String }
         #expect(Set(names) == ["click", "double_click", "right_click", "drag", "scroll",
-                               "type_text", "press_key", "hotkey", "wait", "done"])
+                               "type_text", "type_into", "press_key", "hotkey", "wait", "read_ui", "done"])
         let wire = try #require(object["messages"] as? [[String: Any]])
         let userParts = try #require(wire[1]["content"] as? [[String: Any]])
         #expect(userParts.contains { part in
@@ -316,6 +316,65 @@ struct ComputerUseTests {
         #expect(executor.actions.isEmpty)
         #expect(store.phase == .finished("Gave up."))
         #expect(store.log.contains { $0.kind == .error && $0.text.contains("⌘Q") })
+    }
+
+    @Test func fingerprintsTellWhetherTheScreenChanged() {
+        let a: [UInt8] = [10, 20, 30, 40]
+        #expect(CapturedScreen.difference(a, a) == 0)
+        #expect(CapturedScreen.difference(a, [10, 20, 30, 41]) < 0.01)
+        #expect(CapturedScreen.difference(a, [200, 200, 200, 200]) > 0.5)
+        #expect(CapturedScreen.difference(a, []) == 1)
+    }
+
+    @Test func anUnchangedScreenIsReportedAfterAnAction() async throws {
+        let before = CapturedScreen(imageData: Data("first".utf8), mimeType: "image/png",
+                                    geometry: Self.geometry, fingerprint: [10, 10, 10, 10])
+        let after = CapturedScreen(imageData: Data("second".utf8), mimeType: "image/png",
+                                   geometry: Self.geometry, fingerprint: [11, 10, 11, 10])
+        let client = FakeClient([
+            ComputerModelReply(text: "", reasoning: "", toolCalls: [
+                ComputerToolCall(id: "c", name: "click", arguments: #"{"x":5,"y":6}"#)
+            ], finishReason: "tool_calls"),
+            ComputerModelReply(text: "", reasoning: "", toolCalls: [
+                ComputerToolCall(id: "d", name: "done", arguments: #"{"summary":"Tried."}"#)
+            ], finishReason: "tool_calls"),
+        ])
+        let store = ComputerUseStore(capture: FakeCapture([before, after]), executor: FakeExecutor(),
+                                     client: client, permissions: PermissionBox().permissions(),
+                                     maxSteps: 3, settleDelay: .zero)
+        await store.run(task: "Click it", target: Self.target)
+        let tool = try #require(client.received[1].last { $0.role == "tool" })
+        guard case .textAndImage(let text, _) = tool.content else {
+            Issue.record("The tool result should carry the screenshot.")
+            return
+        }
+        #expect(text.contains("The screen looks unchanged"))
+    }
+
+    @Test func theSameActionThreeTimesIsRefused() async throws {
+        let repeatClick = ComputerModelReply(text: "", reasoning: "", toolCalls: [
+            ComputerToolCall(id: "c1", name: "click", arguments: #"{"x":5,"y":6}"#)
+        ], finishReason: "tool_calls")
+        let done = ComputerModelReply(text: "", reasoning: "", toolCalls: [
+            ComputerToolCall(id: "d", name: "done", arguments: #"{"summary":"Stuck."}"#)
+        ], finishReason: "tool_calls")
+        let client = FakeClient([repeatClick, repeatClick, repeatClick, done])
+        let executor = FakeExecutor()
+        let store = ComputerUseStore(capture: FakeCapture([Self.screen("first")]), executor: executor,
+                                     client: client, permissions: PermissionBox().permissions(),
+                                     maxSteps: 5, settleDelay: .zero)
+        await store.run(task: "Click forever", target: Self.target)
+        #expect(executor.actions.count == 2)
+        #expect(store.log.contains { $0.text.contains("already tried this exact action") })
+        #expect(store.phase == .finished("Stuck."))
+    }
+
+    @Test func typeIntoAndReadUIParseAndExecute() async throws {
+        let into = try ComputerAction(name: "type_into", arguments: #"{"x":3,"y":4,"text":"hello"}"#)
+        #expect(into == .typeInto(x: 3, y: 4, text: "hello"))
+        #expect(try ComputerAction(name: "read_ui", arguments: "{}") == .readUI)
+        #expect(SystemActionExecutor.interfaceLine(role: "AXButton", label: "Save", x: 10, y: 20, width: 30, height: 12)
+            == "Button “Save” at (10, 20) size 30×12")
     }
 
     @Test func clientRequestCarriesKeyAndEndpoint() throws {

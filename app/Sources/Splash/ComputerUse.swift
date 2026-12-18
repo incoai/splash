@@ -158,9 +158,12 @@ enum ComputerAction: Equatable, Sendable {
     case drag(fromX: Int, fromY: Int, toX: Int, toY: Int)
     case scroll(x: Int, y: Int, deltaY: Int)
     case typeText(String)
+    case typeInto(x: Int, y: Int, text: String)
     case pressKey(String)
     case hotkey(String)
     case wait(seconds: Double)
+    /// Lists the frontmost app's accessibility elements with their screenshot pixels.
+    case readUI
     case done(summary: String)
 
     init(name: String, arguments: String) throws {
@@ -205,6 +208,8 @@ enum ComputerAction: Equatable, Sendable {
             self = .scroll(x: x, y: y, deltaY: delta)
         case "type_text", "typetext", "type":
             self = .typeText(try text("text"))
+        case "type_into", "typeinto":
+            self = .typeInto(x: try integer("x"), y: try integer("y"), text: try text("text"))
         case "press_key", "presskey", "key":
             self = .pressKey(try text("key"))
         case "hotkey":
@@ -214,6 +219,8 @@ enum ComputerAction: Equatable, Sendable {
                 throw ComputerUseError(message: "The wait tool needs a number of “seconds”.")
             }
             self = .wait(seconds: max(0, min(seconds, 30)))
+        case "read_ui", "readui", "ui":
+            self = .readUI
         case "done":
             let summary = object["summary"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             self = .done(summary: summary.isEmpty ? "Done." : summary)
@@ -231,6 +238,8 @@ enum ComputerAction: Equatable, Sendable {
         case .drag(let fx, let fy, let tx, let ty): "drag (\(fx), \(fy)) → (\(tx), \(ty))"
         case .scroll(let x, let y, let delta): "scroll at (\(x), \(y)) by \(delta)"
         case .typeText(let text): "type “\(text.prefix(80))”"
+        case .typeInto(let x, let y, let text): "type “\(text.prefix(80))” into (\(x), \(y))"
+        case .readUI: "read the interface"
         case .pressKey(let key): "press \(key)"
         case .hotkey(let keys): "hotkey \(keys)"
         case .wait(let seconds): "wait \(String(format: "%.1f", seconds))s"
@@ -274,12 +283,12 @@ enum ComputerAction: Equatable, Sendable {
         }
         switch self {
         case .click(let x, let y), .doubleClick(let x, let y), .rightClick(let x, let y),
-             .scroll(let x, let y, _):
+             .scroll(let x, let y, _), .typeInto(let x, let y, _):
             try inside(x, y)
         case .drag(let fx, let fy, let tx, let ty):
             try inside(fx, fy)
             try inside(tx, ty)
-        case .typeText, .pressKey, .hotkey, .wait, .done:
+        case .typeText, .pressKey, .hotkey, .wait, .readUI, .done:
             break
         }
     }
@@ -320,14 +329,27 @@ struct ScreenGeometry: Equatable, Sendable {
     }
 }
 
-/// One captured screen: a JPEG/PNG image as base64-ready data, its MIME type, and its geometry.
+/// One captured screen: a JPEG/PNG image as base64-ready data, its MIME type, its geometry,
+/// and a small grayscale grid for telling whether the screen visibly changed.
 struct CapturedScreen: Equatable, Sendable {
     let imageData: Data
     let mimeType: String
     let geometry: ScreenGeometry
+    var fingerprint: [UInt8]? = nil
 
     var imageURL: String {
         "data:\(mimeType);base64,\(imageData.base64EncodedString())"
+    }
+
+    /// How much two fingerprints differ, from 0 (identical) to 1. JPEG noise is well under a
+    /// hundredth; a window opening or a page changing is far above it.
+    nonisolated static func difference(_ first: [UInt8], _ second: [UInt8]) -> Double {
+        guard first.count == second.count, !first.isEmpty else { return 1 }
+        var total = 0
+        for index in first.indices {
+            total += abs(Int(first[index]) - Int(second[index]))
+        }
+        return Double(total) / (Double(first.count) * 255)
     }
 }
 
@@ -407,12 +429,14 @@ enum ComputerUseRequest {
     - drag: press at (from_x, from_y), drag to (to_x, to_y), and release.
     - scroll: scroll at screenshot pixel (x, y); positive delta_y scrolls down, negative scrolls up.
     - type_text: type text into the focused field. Click the field first to focus it.
+    - type_into: click at (x, y) and type text there in one step.
     - press_key: press one key such as return, escape, tab, space, delete, up, down, left, right, home, end, pageup, pagedown, or a letter.
     - hotkey: press a shortcut such as "cmd+l", "cmd+shift+t", or "cmd+space". Modifiers are cmd, shift, opt/alt, and ctrl.
     - wait: pause for a number of seconds.
+    - read_ui: list the frontmost app's interface elements with their names and screenshot pixel frames. Use it when you need exact positions or the screenshot is hard to read.
     - done: finish the task with a concise summary. Use done if the task is complete, impossible, or needs the user.
 
-    After every action you will receive its result and a fresh screenshot. If the task is complete, call done. Avoid destructive actions unless the user explicitly asked for them. If the user interrupts or the task changes, stop and call done.
+    After every action you will receive its result and a fresh screenshot. If the task is complete, call done. Before done, check the result on screen: the latest screenshot must show the task's outcome, and the summary must say what you saw. Prefer keyboard shortcuts and menus to clicking when they are quicker and more reliable. If an action had no visible effect, do not repeat it: try a different approach. Avoid destructive actions unless the user explicitly asked for them. If the user interrupts or the task changes, stop and call done.
     """
 
     static var tools: [[String: Any]] {
@@ -432,12 +456,17 @@ enum ComputerUseRequest {
                  required: ["x", "y", "delta_y"]),
             tool("type_text", "Type text into the focused text field.",
                  properties: ["text": ["type": "string"]], required: ["text"]),
+            tool("type_into", "Click at screenshot pixel (x, y), then type text into the field there.",
+                 properties: ["x": ["type": "integer"], "y": ["type": "integer"], "text": ["type": "string"]],
+                 required: ["x", "y", "text"]),
             tool("press_key", "Press one key: return, escape, tab, space, delete, arrows, home, end, pageup, pagedown, or a letter.",
                  properties: ["key": ["type": "string"]], required: ["key"]),
             tool("hotkey", "Press a keyboard shortcut such as cmd+l, cmd+shift+t, or cmd+space.",
                  properties: ["keys": ["type": "string"]], required: ["keys"]),
             tool("wait", "Wait a number of seconds for an app or page to respond.",
                  properties: ["seconds": ["type": "number"]], required: ["seconds"]),
+            tool("read_ui", "List the frontmost app's interface elements (buttons, fields, links, rows) with their names and screenshot pixel frames. Use it when you need exact positions or the screenshot is hard to read.",
+                 properties: [:], required: []),
             tool("done", "Finish the computer-use task with a concise summary.",
                  properties: ["summary": ["type": "string"]], required: ["summary"]),
         ]

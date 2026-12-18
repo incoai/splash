@@ -185,6 +185,8 @@ final class ComputerUseStore {
     /// One model turn after another: ask for a tool call, perform it, and feed the result and a
     /// fresh screenshot back, until the task ends or the step limit is reached.
     private func loop(id: UUID, target: ChatTarget) async {
+        var lastCall: (name: String, arguments: String)?
+        var repeats = 0
         for _ in 0..<maxSteps {
             guard isActive(id) else { return }
             let reply: ComputerModelReply
@@ -234,6 +236,20 @@ final class ComputerUseStore {
                 return
             }
 
+            if call.name == lastCall?.name, call.arguments == lastCall?.arguments {
+                repeats += 1
+            } else {
+                lastCall = (call.name, call.arguments)
+                repeats = 0
+            }
+            if repeats >= 2 {
+                let message = "You already tried this exact action \(repeats) times without progress. Try a different approach."
+                log.append(LogEntry(kind: .error, text: message))
+                messages.append(.tool("Tool error: \(message)", imageURL: latestScreen?.imageURL, callID: call.id))
+                appendUnsupported(reply.toolCalls.dropFirst())
+                continue
+            }
+
             if let refusal = action.refusal {
                 log.append(LogEntry(kind: .error, text: "Refused: \(refusal)"))
                 messages.append(.tool("Tool error: the action was refused: \(refusal) Try a different approach.",
@@ -259,8 +275,12 @@ final class ComputerUseStore {
                 }
                 let next = try await capture.capture()
                 guard isActive(id) else { return }
+                let unchanged = Self.visiblyUnchanged(from: screen, to: next)
                 latestScreen = next
-                let text = "\(action.summary) — \(result)\nScreenshot after the action attached: \(next.geometry.pixelWidth)×\(next.geometry.pixelHeight) pixels. Compare it with the previous screenshot to check the action worked."
+                var text = "\(action.summary) — \(result)\nScreenshot after the action attached: \(next.geometry.pixelWidth)×\(next.geometry.pixelHeight) pixels. Compare it with the previous screenshot to check the action worked."
+                if unchanged == true {
+                    text += "\nThe screen looks unchanged: the action may have had no effect. Try a different approach."
+                }
                 messages.append(.tool(text, imageURL: next.imageURL, callID: call.id))
                 appendUnsupported(reply.toolCalls.dropFirst())
             } catch {
@@ -310,15 +330,21 @@ final class ComputerUseStore {
         return error is URLError
     }
 
+    /// Whether two screenshots look the same, from their fingerprints; nil when either has none.
+    private static func visiblyUnchanged(from before: CapturedScreen, to after: CapturedScreen) -> Bool? {
+        guard let a = before.fingerprint, let b = after.fingerprint else { return nil }
+        return CapturedScreen.difference(a, b) < 0.02
+    }
+
     /// How long the display gets to settle after an action: waits need none, and typing and
     /// shortcuts need longer than clicks.
     private func settleDelay(after action: ComputerAction) -> Duration {
         switch action {
-        case .wait, .done:
+        case .wait, .readUI, .done:
             .zero
         case .click, .doubleClick, .rightClick, .scroll, .drag:
             settleDelay
-        case .typeText, .pressKey, .hotkey:
+        case .typeText, .typeInto, .pressKey, .hotkey:
             settleDelay * 2
         }
     }

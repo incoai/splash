@@ -65,9 +65,9 @@ struct ComputerUsePermissions: Sendable {
 /// Captures the main display with ScreenCaptureKit. Splash's own windows are excluded so the
 /// floating computer-use panel never appears in the model's screenshots.
 struct SystemScreenCapture: ScreenCapturing {
-    /// The largest screenshot edge sent to the model; 1280 keeps small UI text readable while
+    /// The largest screenshot edge sent to the model; 1024 keeps UI text readable while
     /// keeping each turn's image and model reading time small.
-    var maxDimension: Int = 1280
+    var maxDimension: Int = 1024
 
     func capture() async throws -> CapturedScreen {
         guard CGPreflightScreenCaptureAccess() else {
@@ -104,14 +104,17 @@ struct SystemScreenCapture: ScreenCapturing {
         } catch {
             throw ComputerUseError(message: "Screen capture failed: \(error.localizedDescription)")
         }
-        guard let data = Self.jpegData(image) else {
+        // Encoding a screenshot is CPU work; keep it off the main actor.
+        let box = CapturedImage(image: image)
+        guard let data = await Task.detached(priority: .userInitiated, operation: { Self.jpegData(box.image) }).value else {
             throw ComputerUseError(message: "Couldn’t encode the screenshot.")
         }
         return CapturedScreen(
             imageData: data,
             mimeType: "image/jpeg",
             geometry: ScreenGeometry(frame: frame,
-                                     imageSize: CGSize(width: image.width, height: image.height))
+                                     imageSize: CGSize(width: image.width, height: image.height)),
+            fingerprint: Self.fingerprint(of: image)
         )
     }
 
@@ -133,6 +136,25 @@ struct SystemScreenCapture: ScreenCapturing {
             }
         }
         return box.image
+    }
+
+    /// A 32×32 grayscale grid of the image: enough to tell whether the screen visibly changed
+    /// between two screenshots without comparing JPEG bytes.
+    private static func fingerprint(of image: CGImage) -> [UInt8]? {
+        let width = 32
+        let height = 32
+        var pixels = [UInt8](repeating: 0, count: width * height)
+        let drawn = pixels.withUnsafeMutableBytes { raw -> Bool in
+            guard let context = CGContext(data: raw.baseAddress, width: width, height: height,
+                                          bitsPerComponent: 8, bytesPerRow: width,
+                                          space: CGColorSpaceCreateDeviceGray(),
+                                          bitmapInfo: CGImageAlphaInfo.none.rawValue)
+            else { return false }
+            context.interpolationQuality = .low
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        return drawn ? pixels : nil
     }
 
     private static func jpegData(_ image: CGImage) -> Data? {
@@ -170,6 +192,12 @@ struct SystemActionExecutor: ComputerActionExecuting {
         case .typeText(let text):
             try await type(text)
             return "Typed \(text.count) character\(text.count == 1 ? "" : "s")."
+        case .typeInto(let x, let y, let text):
+            try await click(at: geometry.globalPoint(x: x, y: y), button: .left, count: 1)
+            try await type(text)
+            return "Clicked at (\(x), \(y)) and typed \(text.count) character\(text.count == 1 ? "" : "s")."
+        case .readUI:
+            return readInterface(on: geometry)
         case .pressKey(let key):
             try press(key: key, flags: [])
             return "Pressed \(key)."
@@ -180,6 +208,67 @@ struct SystemActionExecutor: ComputerActionExecuting {
             try await Task.sleep(for: .seconds(seconds))
             return "Waited \(String(format: "%.1f", seconds))s."
         }
+    }
+
+    /// The frontmost app's interface elements with their screenshot pixel frames, as text.
+    private func readInterface(on geometry: ScreenGeometry) -> String {
+        guard let app = NSWorkspace.shared.frontmostApplication else {
+            return "No frontmost app to read."
+        }
+        let axApp = AXUIElementCreateApplication(app.processIdentifier)
+        var lines: [String] = []
+        var seen = Set<String>()
+        func walk(_ element: AXUIElement, depth: Int) {
+            guard lines.count < 80, depth < 12 else { return }
+            let role = Self.attribute(element, kAXRoleAttribute as String) as? String ?? ""
+            let title = Self.attribute(element, kAXTitleAttribute as String) as? String ?? ""
+            let value = Self.attribute(element, kAXValueAttribute as String) as? String ?? ""
+            let description = Self.attribute(element, kAXDescriptionAttribute as String) as? String ?? ""
+            let label = [title, value, description].first { !$0.isEmpty } ?? ""
+            if let frame = Self.frame(of: element), !label.isEmpty,
+               frame.width > 0, frame.height > 0,
+               let origin = geometry.pixelPoint(for: frame.origin) {
+                let line = Self.interfaceLine(role: role, label: label,
+                                              x: Int(origin.x.rounded()), y: Int(origin.y.rounded()),
+                                              width: Int(frame.width.rounded()), height: Int(frame.height.rounded()))
+                if seen.insert(line).inserted { lines.append(line) }
+            }
+            if let children = Self.attribute(element, kAXChildrenAttribute as String) as? [AXUIElement] {
+                for child in children { walk(child, depth: depth + 1) }
+            }
+        }
+        walk(axApp, depth: 0)
+        guard !lines.isEmpty else {
+            return "No interface elements were found in \(app.localizedName ?? "the frontmost app")."
+        }
+        return "Interface of \(app.localizedName ?? "the frontmost app"), in screenshot pixels:\n" + lines.joined(separator: "\n")
+    }
+
+    /// One line of the interface listing, for an element whose frame starts at (x, y) in
+    /// screenshot pixels. Only named, visible controls are listed.
+    nonisolated static func interfaceLine(role: String, label: String, x: Int, y: Int, width: Int, height: Int) -> String {
+        let name = role.hasPrefix("AX") ? String(role.dropFirst(2)) : role
+        return "\(name) “\(label.prefix(60))” at (\(x), \(y)) size \(width)×\(height)"
+    }
+
+    private static func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success else { return nil }
+        return value
+    }
+
+    private static func frame(of element: AXUIElement) -> CGRect? {
+        guard let positionRaw = attribute(element, kAXPositionAttribute as String),
+              let sizeRaw = attribute(element, kAXSizeAttribute as String),
+              CFGetTypeID(positionRaw) == AXValueGetTypeID(),
+              CFGetTypeID(sizeRaw) == AXValueGetTypeID()
+        else { return nil }
+        var position = CGPoint.zero
+        var size = CGSize.zero
+        guard AXValueGetValue(unsafeBitCast(positionRaw, to: AXValue.self), .cgPoint, &position),
+              AXValueGetValue(unsafeBitCast(sizeRaw, to: AXValue.self), .cgSize, &size)
+        else { return nil }
+        return CGRect(origin: position, size: size)
     }
 
     private func makeSource() -> CGEventSource? {
