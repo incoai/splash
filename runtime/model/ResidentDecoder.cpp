@@ -3,6 +3,7 @@
 
 #include "AwakeClock.hpp"
 #include "metal/abi/LatentExperts.h"
+#include "metal/abi/SparseSelect.h"
 
 #include <algorithm>
 #include <cmath>
@@ -14,7 +15,8 @@ namespace {
 
 constexpr uint32_t kRows = 4096;
 constexpr uint32_t kStreamedRows = 8192;
-constexpr uint32_t kEnd = 2, kTools = 5, kCall = 9, kArgs = 32, kThink = 34, kEndThink = 35, kText = 1000;
+constexpr uint32_t kEnd = 2, kTools = 5, kCall = 9, kArgs = 32, kThink = 34, kEndThink = 35;
+constexpr uint32_t kText = NemoChonk::firstTextToken;
 
 class Step final : public ModelBatchTicket {
 public:
@@ -92,6 +94,7 @@ struct ResidentDecoder::Sequence final {
   std::optional<ThinkingBudget> budget;
   uint32_t prefill = 0, limit = 0, generated = 0;
   double mtpAcceptEma = 0.70;
+  uint32_t fullDraftRemaining = 0;
   LookupIndex lookup;
   std::vector<uint32_t> mask, scoreTokens;
   std::unordered_map<uint32_t, uint32_t> counts;
@@ -125,6 +128,9 @@ struct ResidentDecoder::Sequence final {
     return !hasPenalties();
   }
 
+  // Past the sparse key limit, each target step also pays for selection.
+  bool longContext() const { return prefill + generated > SPARSE_KEYS; }
+
   uint32_t targetProposals(uint32_t activeLanes) const {
     if (!predicts() || limit <= generated) return 0;
     const uint32_t remaining = limit - generated;
@@ -138,10 +144,14 @@ struct ResidentDecoder::Sequence final {
       cap = 1;
     } else if (activeLanes == 2) {
       cap = mtpAcceptEma >= 0.70 ? 3u : 2u;
+    } else if (!longContext() && mtpAcceptEma < 0.18) {
+      // Short requests favor fewer expert reads. For long contexts keep
+      // one draft so the acceptance estimate can recover after a miss.
+      return 0;
     } else if (sampling.temperature > 0.0) {
-      cap = mtpAcceptEma >= 0.65 ? 3u : (mtpAcceptEma >= 0.30 ? 2u : (mtpAcceptEma >= 0.18 ? 1u : 0u));
+      cap = mtpAcceptEma >= 0.65 ? 3u : (mtpAcceptEma >= 0.30 ? 2u : 1u);
     } else {
-      cap = mtpAcceptEma >= 0.45 ? 3u : (mtpAcceptEma >= 0.25 ? 2u : (mtpAcceptEma >= 0.18 ? 1u : 0u));
+      cap = mtpAcceptEma >= 0.45 ? 3u : (mtpAcceptEma >= 0.25 ? 2u : 1u);
     }
     return std::min(cap, remaining);
   }
@@ -164,6 +174,9 @@ struct ResidentDecoder::Sequence final {
   void accept(uint32_t token, ModelStepResult &result) {
     if (token == kEndThink || stopsThinking(token)) thinking = false;
     if (hasPenalties()) ++counts[token];
+    // Frequent upper-range tokens keep full-vocabulary drafting active.
+    if (token >= NemoChonk::compactDraftRows) fullDraftRemaining = 32;
+    else if (fullDraftRemaining) --fullDraftRemaining;
     result.outputTokens.push_back(token);
     lookup.append(std::span<const uint32_t>(&token, 1));
     ++generated;
@@ -648,7 +661,7 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
         ++capIdx[i];
       }
       if (subBatch.empty()) break;
-      const auto done = model_.submitBatch(subBatch, {}).wait();
+      const auto done = model_.submitBatch(subBatch, {}, NemoChonk::Phase::Prefill).wait();
       step->extraGpuSeconds += done.gpuSeconds;
       for (const auto &[idx, slot] : subCaps) {
         const uint32_t lane = *sequences_.at(items[idx].requestId)->lane;
@@ -682,7 +695,7 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
       if (last && s.scoreTokens.empty() && s.constrained && s.mask.empty())
         step->results[i].nextDecodeStage = DecodeStage::ApplyInitialMask;
     }
-    step->command = model_.submitBatch(batch, std::move(completion));
+    step->command = model_.submitBatch(batch, std::move(completion), NemoChonk::Phase::Prefill);
     step->finish = [this, entries = std::move(entries)](std::vector<ModelStepResult> &results) mutable {
       for (auto &e : entries) {
         model_.finishStep(e.lane);
@@ -801,6 +814,8 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
     NemoChonk::DraftOptions draftOptions{};
     const bool sampledMtp = totalProps > 0 && s.sampling.temperature > 0.0;
     if (gpuArgmax) {
+      if (count > 1 && activeLanes == 1 && s.longContext() && !s.fullDraftRemaining)
+        draftOptions.lateDraftRows = NemoChonk::compactDraftRows;
       draftOptions.allowMask = s.allowMask();
     } else if (gpuFilter) {
       draftOptions.allowMask = s.allowMask();
@@ -819,7 +834,7 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
                       draftOptions.allowMask, extCount > 0, lookupToks});
   }
   if (!batch.empty()) {
-    step->command = model_.submitBatch(batch, std::move(completion));
+    step->command = model_.submitBatch(batch, std::move(completion), NemoChonk::Phase::Decode);
     step->finish = [this, active = std::move(active)](std::vector<ModelStepResult> &results) {
       for (const auto &e : active) {
         auto &s = *sequences_.at(e.requestId);

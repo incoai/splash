@@ -46,6 +46,9 @@ public:
   [[nodiscard]] std::optional<uint32_t> find(uint64_t key) const noexcept;
   // Load `load` uses the key in `slot`.
   void touch(uint32_t slot, uint64_t load, bool chunk);
+  // Prefer one scan entry over the others while only scans occupy T1.
+  // Leave the load pins, the decode order and the ghost history alone.
+  void keepScan(uint32_t slot);
   // Whether load `load` touched or claimed `slot`, which it then never
   // recycles.
   [[nodiscard]] bool pinned(uint32_t slot, uint64_t load) const noexcept { return lastLoad_[slot] == load; }

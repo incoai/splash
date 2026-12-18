@@ -1675,7 +1675,8 @@ struct NemoChonk::Impl final {
     packCacheMeta = shared(backend, uint64_t{numLanes} * 16, "pack cache meta");
     gatherIndices = shared(backend, uint64_t{maxVerifyTotal} * 4, "gather row indices");
     mtpCacheTokens = shared(backend, uint64_t{rows} * 4, "mtp cache tokens");
-    mtpCacheHidden = shared(backend, uint64_t{paddedRows} * rowBytes, "mtp cache hidden");
+    // Predictor cache fill follows the final routed layer.
+    mtpCacheHidden = text.shortcut;
     batchGreedyIds = shared(backend, uint64_t{maxVerifyTotal} * 4, "greedy verify IDs");
     verifyRowMasks = shared(backend, uint64_t{maxVerifyTotal} * 4, "verify row masks");
     batchLogits = shared(backend, uint64_t{maxVerifyTotal} * vocabulary * 4, "batch output logits");
@@ -1768,7 +1769,8 @@ struct NemoChonk::Impl final {
     return b;
   }
 
-  metal::CommandTicket forwardBatch(std::span<const LaneSubmit> batch, metal::CommandCompletion completion) {
+  metal::CommandTicket forwardBatch(std::span<const LaneSubmit> batch, metal::CommandCompletion completion,
+                                    Phase phase) {
     if (batch.empty() || batch.size() > numLanes) throw std::invalid_argument("invalid NemoChonk batch size");
     uint32_t totalRows = 0;
     uint32_t seenMask = 0;
@@ -1777,6 +1779,10 @@ struct NemoChonk::Impl final {
         throw std::invalid_argument("invalid or duplicate NemoChonk lane");
       seenMask |= 1u << item.lane;
       const auto &L = lanes[item.lane];
+      // Even if all control tokens are masked, at least one text row must be eligible.
+      const uint32_t lateRows = item.options.lateDraftRows;
+      if (lateRows && (lateRows <= firstTextToken || lateRows > vocabulary))
+        throw std::invalid_argument("invalid draft vocabulary size");
       if (L.pending || item.proposals > predictionDepth || item.externalProposals > maxExternalProposals ||
           (item.proposals && item.externalProposals) ||
           (item.proposals && (!hasPredictor || !L.predict || !L.used || !item.last || item.tokens.size() != 1)) ||
@@ -1886,7 +1892,12 @@ struct NemoChonk::Impl final {
         if (activeP == 1) {
           const auto &rp = rowParamBase[j * numLanes];
           const uint64_t seed = uint64_t{rp.seed_lo} | (uint64_t{rp.seed_hi} << 32);
-          text.propose(graph, weights.draftOutput, outIds, rp.allow_mask, rp.inv_temperature, seed, dLogits);
+          // Keep the first guess full-sized. A miss there discards every later
+          // proposal. Only the greedy draft search may use fewer output rows.
+          auto head = weights.draftOutput;
+          const auto lateRows = batch[predOrder.front()].options.lateDraftRows;
+          if (j && !anySampled && lateRows) head.outputs = lateRows;
+          text.propose(graph, head, outIds, rp.allow_mask, rp.inv_temperature, seed, dLogits);
         } else {
           auto rpView = backend.view(draftRowParams, uint64_t{j} * numLanes * sizeof(TextDraftRowParams),
                                      uint64_t{activeP} * sizeof(TextDraftRowParams));
@@ -1931,8 +1942,7 @@ struct NemoChonk::Impl final {
         text.readPair(graph, ra, outA, rb, outB, totalRows);
       }
     };
-    const bool isPrefillStep =
-        totalRows >= 128u || std::ranges::any_of(batch, [](const LaneSubmit &it) { return !it.last; });
+    const bool isPrefillStep = phase == Phase::Prefill;
     auto runMixer = [&](const Mixer &m) {
       if (const auto *d = std::get_if<Delta>(&m.attention)) {
         text.project(graph, d->input, text.input, text.delta.packed, totalRows);
@@ -2255,20 +2265,15 @@ std::span<const float> NemoChonk::append(std::span<const uint32_t> tokens) {
     const auto part = tokens.first(std::min<size_t>(impl_->capacity, tokens.size()));
     tokens = tokens.subspan(part.size());
     const LaneSubmit item{0u, part, tokens.empty(), identityPages, 0u, {}};
-    static_cast<void>(impl_->forwardBatch({&item, 1}, {}).wait());
+    static_cast<void>(impl_->forwardBatch({&item, 1}, {}, Phase::Prefill).wait());
     finishStep(0);
   }
   return logits(0);
 }
 
-metal::CommandTicket NemoChonk::submit(std::span<const uint32_t> tokens, bool last, std::span<const uint32_t> pages,
-                                       metal::CommandCompletion completion, uint32_t proposals, DraftOptions options) {
-  const LaneSubmit item{0u, tokens, last, pages, proposals, options};
-  return submitBatch({&item, 1}, std::move(completion));
-}
-
-metal::CommandTicket NemoChonk::submitBatch(std::span<const LaneSubmit> batch, metal::CommandCompletion completion) {
-  return impl_->forwardBatch(batch, std::move(completion));
+metal::CommandTicket NemoChonk::submitBatch(std::span<const LaneSubmit> batch, metal::CommandCompletion completion,
+                                             Phase phase) {
+  return impl_->forwardBatch(batch, std::move(completion), phase);
 }
 
 std::span<const float> NemoChonk::logits(uint32_t lane) const {

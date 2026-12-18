@@ -189,6 +189,14 @@ void SlotRecycler::touch(uint32_t slot, uint64_t load, bool chunk) {
   append(slot, Frequent);
 }
 
+void SlotRecycler::keepScan(uint32_t slot) {
+  // Scans enter at the head and ordinary misses at the tail. A scan
+  // can move to the tail only while no ordinary miss would pass it.
+  if (!scan_[slot] || !scan_[recent_.tail]) return;
+  unlink(slot);
+  append(slot, Recent);
+}
+
 uint32_t SlotRecycler::claim(uint64_t key, uint64_t load, bool chunk) {
   const uint64_t slots = size();
   const uint32_t ghost = ghostOf_.find(key);

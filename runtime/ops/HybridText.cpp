@@ -1,5 +1,6 @@
 #include "ops/HybridText.hpp"
 
+#include "metal/abi/DenseLinear.h"
 #include "metal/abi/Gguf.h"
 #include "ops/BufferExtent.hpp"
 #include "ops/KernelCalibration.hpp"
@@ -43,34 +44,71 @@ HybridText::HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t con
   update = matrix(WIDE_WIDTH);
   zeros_ = bytes(GDP_PACKED_WIDTH * 2);
   std::fill_n(static_cast<uint16_t *>(zeros_.contents()), GDP_PACKED_WIDTH, uint16_t{});
-  expanded_ = matrix(12288);
-  delta.packed = matrix(GDP_PACKED_WIDTH);
-  for (uint32_t i = 0; i < 3; ++i)
-    delta.convolved[i] = bytes(uint64_t{rows} * DeltaProduct::widths[i] * 4);
-  delta.recurrent = bytes(uint64_t{rows} * GDP_OUTPUT * 4);
-  delta.output = matrix(GDP_OUTPUT);
+  // Mixer, shared FFN and expert projections execute in sequence. Routing
+  // can overlap the mixer, but only touches its own logits, IDs and latent.
+  // Once the mixer and shared FFN finish, these rows can hold the
+  // gathered expert input, then the contract output, then the routed sum.
+  // Place the gather's 64 guard rows beyond every writer, including delta.
+  const uint64_t padded = DenseLinear::paddedRows(rows);
+  const uint64_t packedBytes = padded * GDP_PACKED_WIDTH * 2;
+  const uint64_t routeBytes = uint64_t{rows} * LATENT_ROUTES * LATENT_WIDTH * 2;
+  constexpr uint64_t guard = 64 * LATENT_WIDTH * 2;
+  static_assert(GDP_PACKED_WIDTH >= LATENT_ROUTES * LATENT_WIDTH);
+  const auto packed = bytes(packedBytes + guard);
+  delta.packed = backend.view(packed, 0, packedBytes);
+  static_assert(GDP_PACKED_WIDTH >= 12288);
+  expanded_ = backend.view(delta.packed, 0, uint64_t{DenseLinear::paddedRows(rows)} * 12288 * 2);
   latent_ = matrix(LATENT_WIDTH);
   logits_ = bytes(rows * LATENT_EXPERTS * 4);
   routes_ = bytes(rows * LATENT_ROUTES * 4);
   grouped_ = bytes(uint64_t{rows} * LATENT_ROUTES * 4);
   tileDescs_ = bytes((2 + uint64_t{rows} * LATENT_ROUTES / 4 + LATENT_EXPERTS) * 16);
-  groupedLatent_ = bytes((uint64_t{rows} * LATENT_ROUTES + 64) * LATENT_WIDTH * 2);
+  groupedLatent_ = backend.view(packed, packedBytes - routeBytes, routeBytes + guard);
+  expertOut_ = backend.view(packed, 0, routeBytes);
+  routedOut_ = backend.view(packed, 0, padded * WIDE_WIDTH * 2);
   scales_ = bytes(rows * LATENT_ROUTES * 4);
   expertHidden_ = bytes((uint64_t{rows} * LATENT_ROUTES + 64) * LATENT_HIDDEN * 2);
+  // Reuse the expert hidden rows for temporary delta buffers. Keep the
+  // extra 64 zero rows beyond the end intact for the tiled projections.
+  constexpr auto widths = DeltaProduct::widths;
+  static_assert((widths[0] + widths[1] + widths[2] + GDP_OUTPUT) * 2 <= LATENT_ROUTES * LATENT_HIDDEN);
+  uint64_t offset = 0;
+  for (uint32_t i = 0; i < widths.size(); ++i) {
+    delta.convolved[i] = backend.view(expertHidden_, offset, uint64_t{rows} * widths[i] * 4);
+    offset += delta.convolved[i].sizeBytes();
+  }
+  delta.recurrent = backend.view(expertHidden_, offset, uint64_t{rows} * GDP_OUTPUT * 4);
+  offset += delta.recurrent.sizeBytes();
+  const uint64_t usable = uint64_t{rows} * LATENT_ROUTES * LATENT_HIDDEN * 2;
+  // Small workspaces can have more padding than usable rows. Fall back
+  // to a separate allocation if the view would overlap the guard rows.
+  auto temporary = [&](uint64_t size) {
+    if (size > usable - offset) return bytes(size);
+    auto view = backend.view(expertHidden_, offset, size);
+    offset += size;
+    return view;
+  };
+  const uint64_t deltaOutputStart = offset;
+  delta.output = temporary(padded * GDP_OUTPUT * 2);
   std::fill_n(static_cast<uint16_t *>(groupedLatent_.contents()) + uint64_t{rows} * LATENT_ROUTES * LATENT_WIDTH,
               uint64_t{64} * LATENT_WIDTH, uint16_t{});
   std::fill_n(static_cast<uint16_t *>(expertHidden_.contents()) + uint64_t{rows} * LATENT_ROUTES * LATENT_HIDDEN,
               uint64_t{64} * LATENT_HIDDEN, uint16_t{});
-  expertOut_ = matrix(LATENT_ROUTES * LATENT_WIDTH);
-  routedOut_ = matrix(WIDE_WIDTH);
-  queries_ = matrix(kQuery);
-  keys_ = matrix(SPARSE_MQA_WIDTH);
-  values_ = matrix(SPARSE_MQA_WIDTH);
-  indexQ_ = matrix(kIndex);
-  indexK_ = matrix(SPARSE_INDEX_WIDTH);
-  indexHeads_ = matrix(SPARSE_INDEX_HEADS);
-  scores_ = bytes(uint64_t{std::min(rows, kScoreRows)} * context * 4);
-  positions_ = bytes(uint64_t{rows} * SPARSE_KEYS * 4);
+  // A mixer runs either delta or sparse attention. Each finishes before
+  // expert expansion, including when a host step runs alongside the mixer.
+  offset = 0;
+  queries_ = temporary(padded * kQuery * 2);
+  keys_ = temporary(padded * SPARSE_MQA_WIDTH * 2);
+  values_ = temporary(padded * SPARSE_MQA_WIDTH * 2);
+  indexQ_ = temporary(padded * kIndex * 2);
+  indexK_ = temporary(padded * SPARSE_INDEX_WIDTH * 2);
+  indexHeads_ = temporary(padded * SPARSE_INDEX_HEADS * 2);
+  positions_ = temporary(uint64_t{rows} * SPARSE_KEYS * 4);
+  scores_ = temporary(uint64_t{std::min(rows, kScoreRows)} * context * 4);
+  // Delta's convolution and recurrent temporaries are dead at projection
+  // boundaries. Stay past all sparse views and before the live delta output.
+  if (offset < deltaOutputStart)
+    unpacked_ = backend.view(expertHidden_, offset, deltaOutputStart - offset);
   selectScratch_ = bytes(SparseSelect::scratchBytes(std::min(rows, kScoreRows), SPARSE_KEYS));
   const uint64_t mqaSlots = uint64_t{std::min<uint32_t>(rows, 16u)} * SPARSE_MQA_MAX_SPLITS;
   mqaPartials_ = bytes(mqaSlots * SPARSE_QUERY_HEADS * SPARSE_MQA_WIDTH * 4);
@@ -91,6 +129,18 @@ void HybridText::project(CommandGraph &graph, const TextMatrix &m, const MetalBu
     requireBytes(m.scales, uint64_t{m.inputs / 32u} * m.outputs * 2, "Q8 text scales");
     if (rows >= 32 && !floatOutput && m.outputs % 64 == 0 && m.inputs % 64 == 0 &&
         x.sizeBytes() >= uint64_t{(rows + 63u) / 64u * 64u} * m.inputs * 2) {
+      // At 2048 rows the accelerator reuses each unpacked matrix across
+      // 32 row tiles. Smaller batches keep their fused tile.
+      const uint64_t elements = uint64_t{m.inputs} * m.outputs;
+      if (rows >= 2048 && backend_.capabilities().gpuClass() != GpuClass::Apple9 &&
+          m.inputs % 128 == 0 && m.outputs % 128 == 0 && m.outputs <= zeros_.sizeBytes() / 2 &&
+          elements * 2 <= unpacked_.sizeBytes()) {
+        graph.add("text_unpack_q8", {m.values, m.scales, unpacked_}, {elements / 1024, 1, 1}, {256, 1, 1});
+        graph.add("dense_linear_m64n128s4_striped", {x, unpacked_, zeros_, out},
+                  DenseLinearParams{rows, m.outputs, m.inputs, 0},
+                  {m.outputs / 128u * 16u, (rows + 1023u) / 1024u, 1}, {128, 1, 1});
+        return;
+      }
       graph.add("text_project_q8_m64", {x, m.values, m.scales, out}, TextProjectionParams{m.inputs, m.outputs, rows},
                 {m.outputs / 64u, (rows + 63u) / 64u, 1}, {128, 1, 1});
     } else if (rows >= 9 && !floatOutput && m.outputs % 64 == 0 && m.inputs % 64 == 0 &&
@@ -352,8 +402,8 @@ void HybridText::routedPrepare(CommandGraph &graph, const LatentWeights &w, uint
   };
   if (rows >= 128) {
     graph.add("latent_group", {routes_, grouped_, tileDescs_},
-              GroupParams{count, 64u, LATENT_HIDDEN / 64u, LATENT_WIDTH / 64u}, {1, 1, 1}, {LATENT_EXPERTS, 1, 1});
-    graph.add("latent_gather_x", {latent_, grouped_, groupedLatent_}, {count, 1, 1}, {128, 1, 1});
+              GroupParams{count, 64u, LATENT_HIDDEN / LATENT_EXPAND_TILE, LATENT_WIDTH / LATENT_CONTRACT_TILE},
+              {1, 1, 1}, {LATENT_EXPERTS, 1, 1});
   } else if (rows >= 2) {
     graph.add("latent_group", {routes_, grouped_, tileDescs_},
               GroupParams{count, 4u, LATENT_HIDDEN / 16u, LATENT_WIDTH / 16u}, {1, 1, 1}, {LATENT_EXPERTS, 1, 1});
@@ -362,16 +412,21 @@ void HybridText::routedPrepare(CommandGraph &graph, const LatentWeights &w, uint
 
 void HybridText::routedExecute(CommandGraph &graph, const LatentWeights &w, uint32_t rows) const {
   const uint32_t count = rows * LATENT_ROUTES;
+  // Only gather once the mixer and shared FFN have released packed scratch.
+  if (rows >= 128)
+    graph.add("latent_gather_x", {latent_, grouped_, groupedLatent_}, {count, 1, 1}, {128, 1, 1});
   if (w.stream) {
     auto slots = w.stream->slotTable(w.streamLayer);
     auto chunks = w.stream->liveChunks();
     if (rows >= 128) {
       const uint32_t tiles = count / 64 + LATENT_EXPERTS;
       graph.add("latent_expand_batch_streamed", {groupedLatent_, slots, grouped_, tileDescs_, expertHidden_},
-                {LATENT_HIDDEN / 64, tiles, 1}, metal::IndirectGrid{tileDescs_, 0}, {128, 1, 1});
+                {LATENT_HIDDEN / LATENT_EXPAND_TILE, tiles, 1}, metal::IndirectGrid{tileDescs_, 0},
+                {LATENT_EXPAND_TILE, 1, 1});
       graph.addresses(chunks);
       graph.add("latent_contract_batch_streamed", {expertHidden_, std::move(slots), grouped_, tileDescs_, expertOut_},
-                {LATENT_WIDTH / 64, tiles, 1}, metal::IndirectGrid{tileDescs_, 16}, {128, 1, 1});
+                {LATENT_WIDTH / LATENT_CONTRACT_TILE, tiles, 1}, metal::IndirectGrid{tileDescs_, 16},
+                {LATENT_CONTRACT_TILE, 1, 1});
       graph.addresses(std::move(chunks));
     } else if (rows >= 2) {
       graph.add("latent_expand_dedup_streamed", {latent_, slots, grouped_, tileDescs_, expertHidden_},
@@ -397,10 +452,12 @@ void HybridText::routedExecute(CommandGraph &graph, const LatentWeights &w, uint
       const uint32_t tiles = count / 64 + LATENT_EXPERTS;
       graph.add("latent_expand_batch",
                 {groupedLatent_, w.expand.codes, w.expand.scales, grouped_, tileDescs_, expertHidden_},
-                {LATENT_HIDDEN / 64, tiles, 1}, metal::IndirectGrid{tileDescs_, 0}, {128, 1, 1});
+                {LATENT_HIDDEN / LATENT_EXPAND_TILE, tiles, 1}, metal::IndirectGrid{tileDescs_, 0},
+                {LATENT_EXPAND_TILE, 1, 1});
       graph.add("latent_contract_batch",
                 {expertHidden_, w.contract.codes, w.contract.scales, grouped_, tileDescs_, expertOut_},
-                {LATENT_WIDTH / 64, tiles, 1}, metal::IndirectGrid{tileDescs_, 16}, {128, 1, 1});
+                {LATENT_WIDTH / LATENT_CONTRACT_TILE, tiles, 1}, metal::IndirectGrid{tileDescs_, 16},
+                {LATENT_CONTRACT_TILE, 1, 1});
     } else if (rows >= 2) {
       graph.add("latent_expand_dedup",
                 {latent_, w.expand.codes, w.expand.scales, grouped_, tileDescs_, expertHidden_},

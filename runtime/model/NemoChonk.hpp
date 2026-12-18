@@ -28,6 +28,7 @@ struct NemoDraftOptions final {
   uint64_t seed = 0;
   float filterCutoffOffset = 0.0f;
   bool gpuFilterLogits = false;
+  uint32_t lateDraftRows = 0; // Zero keeps the full draft vocabulary.
 };
 
 struct NemoFilteredLogits final {
@@ -63,6 +64,8 @@ public:
   static constexpr uint32_t vocabulary = 262144;
   static constexpr uint32_t maximumContext = 1048576;
   static constexpr uint32_t predictionDepth = 3;
+  static constexpr uint32_t firstTextToken = 1000;
+  static constexpr uint32_t compactDraftRows = vocabulary / 2;
   static constexpr uint32_t maxExternalProposals = 7;
   static constexpr uint32_t imagePatchPixels = 14;
   static constexpr uint32_t expertLayers = 29;
@@ -96,11 +99,9 @@ public:
   void dropImages(uint32_t lane = 0);
   using DraftOptions = NemoDraftOptions;
   using LaneSubmit = NemoLaneSubmit;
-  [[nodiscard]] metal::CommandTicket submit(std::span<const uint32_t> tokens, bool last,
-                                             std::span<const uint32_t> pages, metal::CommandCompletion completion,
-                                             uint32_t proposals = 0, DraftOptions options = {});
-  [[nodiscard]] metal::CommandTicket submitBatch(std::span<const LaneSubmit> batch,
-                                                  metal::CommandCompletion completion);
+  enum class Phase { Prefill, Decode };
+  [[nodiscard]] metal::CommandTicket submitBatch(std::span<const LaneSubmit> batch, metal::CommandCompletion completion,
+                                                 Phase phase);
   [[nodiscard]] uint32_t proposal(uint32_t index, uint32_t lane = 0) const;
   [[nodiscard]] uint32_t verifiedArgmax(uint32_t index, uint32_t lane = 0) const;
   [[nodiscard]] std::span<const float> verifiedLogits(uint32_t index, uint32_t lane = 0) const;
