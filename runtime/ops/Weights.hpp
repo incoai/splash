@@ -256,8 +256,8 @@ public:
       for (const QuantizedSegment &s : weights_.segments) bits16 = std::max(bits16, 2 * s.trellisCode);
       return {.outputSize = outputSize, .inputSize = inputSize, .rotated = true, .registerFormats = false,
               .weightBits16 = bits16, .prefillInt8Formats = false, .planOutputs = planOutputs_,
-              .float32Output = destination == FloatOutput::Float32, .trellis = true,
-              .rotationBlock = rotation.block};
+              .loraValues = lora.values(), .float32Output = destination == FloatOutput::Float32,
+              .trellis = true, .rotationBlock = rotation.block};
     }
     bool registerFormats = true, prefillInt8Formats = true, decodeInt8Formats = true;
     FormatClassifier classes;

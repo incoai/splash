@@ -192,11 +192,11 @@ void LinearPlan::requireConfiguration() const {
     throw std::invalid_argument("only a staged block plan of whole PQ2_0 blocks per split runs int8 activations");
   if (trellis_) {
     // An oQh plan: the matrix tile (gguf_matrix_trellis_*) up to a decode tile's rows, whole 64-input units in each
-    // of its partitions' simdgroups along K, or the prefill tile (gguf_prefill_trellis_*) unsplit; no epilogue but
-    // the residual.
+    // of its partitions' simdgroups along K, or the prefill tile (gguf_prefill_trellis_*) unsplit. The base tiles
+    // run no epilogue but the residual; a LoRA-updated projection's plan may carry an epilogue (UpWithGate) that
+    // lora_tile applies after selected.sums() converts the base to plain sums.
     const bool matrix = c.tile == LinearTile::GgufMatrix;
     if ((!matrix && c.tile != LinearTile::GgufPrefill) || !c.validSplits() || k % 64 || c.oneGateUpPass ||
-        (workload_.epilogue != LinearEpilogue::None && workload_.epilogue != LinearEpilogue::Residual) ||
         (matrix ? workload_.rows > kMaximumDecodeTileRows || k / 64 < c.splits * trellis_tile_parts(false)
                 : c.splits != 1))
       throw std::invalid_argument("an oQh plan runs the matrix tile up to a decode tile's rows or the prefill tile "
@@ -257,9 +257,10 @@ LinearScratchSize LinearPlan::scratchSize() const noexcept {
   // and, split on the matrix tile, partials and a counter per output block.
   if (trellis_) {
     const bool split = config_.splits > 1;
+    const uint32_t bytes = elementBytes(trellisLowParts_ ? FloatOutput::Float32 : FloatOutput::BFloat16);
     return {.partials = split ? uint64_t{config_.splits} * workload_.rows * n * sizeof(float) : 0,
             .counters = split ? uint64_t{n / TRELLIS_OUTPUT_BLOCK} * sizeof(uint32_t) : 0,
-            .rotated = trellisRotatedBytes(storageRows(), k, block_, elementBytes(destination_))};
+            .rotated = trellisRotatedBytes(storageRows(), k, block_, bytes)};
   }
   // Column tile: split, [split][row][column] fp32 partials of its rows, a
   // one-pass gate/up's of both tensors, and one counter per column tile.
@@ -327,6 +328,9 @@ void Linear::addGguf(metal::CommandGraph &graph, const LinearBuffers &b,
   const uint32_t k = w.matrix.inputSize;
   const bool trellis = p.isTrellis();
   if (trellis && !plan.trellis_) throw std::invalid_argument("an oQh projection runs an oQh plan");
+  if (trellis && w.epilogue != LinearEpilogue::None && w.epilogue != LinearEpilogue::Residual)
+    throw std::invalid_argument("an oQh plan runs the matrix tile up to a decode tile's rows or the prefill tile "
+                                "unsplit, whole 64-input units and no epilogue but the residual");
   requireSegments(p, w.matrix, trellis);
   if (gate) requireSegments(*gate, w.matrix);
   if (plan.configuration().decodeInt8 &&
@@ -354,12 +358,14 @@ void Linear::addGguf(metal::CommandGraph &graph, const LinearBuffers &b,
       throw std::invalid_argument("an oQh projection takes its segments' rotation of 64 to 4096 inputs");
     requireBytes(p.rotation.signs, k / 8, "trellis input signs");
     // An fp32 destination's (the indexer's) rows also store their low parts (trellisLowOffset), which its tile adds.
-    const uint32_t bytes = elementBytes(plan.destination());
+    // LoRA sums keep the bf16 rotation and write fp32 output without low parts.
+    const bool lowParts = plan.trellisLowParts();
+    const uint32_t bytes = elementBytes(lowParts ? FloatOutput::Float32 : FloatOutput::BFloat16);
     requireBytes(b.scratch.rotated, trellisRotatedBytes(storage, k, block, bytes), "trellis rotated input");
-    graph.add(std::string("gguf_rotate_bits_") + (bytes == 4 ? "f32_" : "") + "b" + std::to_string(block),
+    graph.add(std::string("gguf_rotate_bits_") + (lowParts ? "f32_" : "") + "b" + std::to_string(block),
               {b.input, p.rotation.signs, b.scratch.rotated},
               TrellisRotationParams{k, static_cast<uint32_t>(trellisSumsOffset(storage, k, bytes)),
-                                    static_cast<uint32_t>(trellisLowOffset(storage, k, bytes))},
+                                    static_cast<uint32_t>(lowParts ? trellisLowOffset(storage, k, bytes) : 0)},
               {k / block, w.rows, 1},
               {trellis_rotation_threads(block), 1, 1});
     LinearBuffers rotated = b;
@@ -734,7 +740,11 @@ void Linear::addTrellis(metal::CommandGraph &graph, const LinearBuffers &b, cons
     requireBytes(counters, uint64_t{n / TRELLIS_OUTPUT_BLOCK} * sizeof(uint32_t), "trellis counters");
   }
   const bool residual = w.epilogue == LinearEpilogue::Residual;
-  const std::string epilogue = residual ? "r" : plan.destination() == FloatOutput::Float32 ? "a_f32" : "a";
+  const bool lowParts = plan.trellisLowParts();
+  const uint32_t bytes = elementBytes(lowParts ? FloatOutput::Float32 : FloatOutput::BFloat16);
+  const std::string epilogue = residual ? "r" : plan.destination() == FloatOutput::Float32
+                                                       ? (lowParts ? "a_f32" : "a_sums")
+                                                       : "a";
   const std::string kernel = prefill ? "gguf_prefill_trellis_" + epilogue
                                      : std::string("gguf_matrix_trellis_") + (staged ? "s" : "") + epilogue + "_m" +
                                            std::to_string(trellisKernelRows(w.rows));
@@ -746,8 +756,8 @@ void Linear::addTrellis(metal::CommandGraph &graph, const LinearBuffers &b, cons
     return a->trellisCode > c->trellisCode;
   });
   GgufTrellisParams params{w.rows, k, n, {}, {}, {}, splits, p.rotation.block,
-                           static_cast<uint32_t>(trellisSumsOffset(storage, k, elementBytes(plan.destination()))),
-                           static_cast<uint32_t>(trellisLowOffset(storage, k, elementBytes(plan.destination())))};
+                           static_cast<uint32_t>(trellisSumsOffset(storage, k, bytes)),
+                           static_cast<uint32_t>(lowParts ? trellisLowOffset(storage, k, bytes) : 0)};
   std::vector<metal::MetalBuffer> bindings{b.input};
   std::array<uint32_t, kFusedSegments> codes{};
   uint32_t columns = 0;

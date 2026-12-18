@@ -24,7 +24,7 @@ constant constexpr ushort kTrellisPrefillColumns = TRELLIS_OUTPUT_BLOCK / TRELLI
 constant constexpr ushort kTrellisPrefillFragment = TRELLIS_PREFILL_ROWS / 2;
 static_assert(kTrellisPrefillColumns == 32, "a simdgroup stages two 16-column strips");
 
-template <class Out, bool Residual>
+template <class Out, bool Residual, bool Split>
 inline void trellis_prefill_tile(device const bfloat *input, device const uint *tiles, device const uint *signs,
                                  device const float *scales, device const bfloat *residual, device Out *output,
                                  constant GgufTrellisParams &p, uint segment, uint block, uint tile, uint sg,
@@ -40,8 +40,7 @@ inline void trellis_prefill_tile(device const bfloat *input, device const uint *
   device const float *sums = reinterpret_cast<device const float *>(bytes + p.sums_offset);
   device const uint *output_signs = signs + K / 32;
   const uint blocks = K / p.block;
-  // An fp32 destination's rows carry their low parts (trellis_rotate_block Split).
-  constexpr bool Split = is_same_v<Out, float>;
+  // Split rows (the fp32 destination of the QSA indexer) carry their low parts (trellis_rotate_block Split).
   // The tile's rows, and their low parts, as tensors each fragment and unit slices: built once, outside the K loop.
   device bfloat *rows = const_cast<device bfloat *>(input) + ulong(tile0) * K;
   device bfloat *lows = reinterpret_cast<device bfloat *>(const_cast<device uchar *>(bytes) + p.low_offset) + ulong(tile0) * K;
@@ -127,19 +126,20 @@ inline void trellis_prefill_tile(device const bfloat *input, device const uint *
 // Grid (the chunk's TRELLIS_PREFILL_ROWS-row tiles, its segments' output blocks), TRELLIS_PREFILL_THREADS threads.
 // Bindings: the rotated rows (InputRotation), each segment's tiles, signs and row scales (GGUF_SEGMENTS), output, the
 // residual (any buffer but for _r), then GgufTrellisParams; function constants 0 to 2 the codes, as the matrix tile's.
-#define GGUF_PREFILL_TRELLIS(Name, Out, Residual)                                                                    \
+#define GGUF_PREFILL_TRELLIS(Name, Out, Residual, Split)                                                             \
   kernel void Name(device const bfloat *input [[buffer(0)]], GGUF_SEGMENTS, device Out *output [[buffer(10)]],       \
                    device const bfloat *residual [[buffer(11)]], constant GgufTrellisParams &p [[buffer(12)]],        \
                    uint2 group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],          \
                    uint lane [[thread_index_in_simdgroup]]) {                                                         \
     alignas(16) threadgroup half stage[TRELLIS_OUTPUT_BLOCK * 64];   /* each simdgroup's 32 columns of a unit */                                                    \
     GGUF_SEGMENT_OF(group.y, p.cols, TRELLIS_OUTPUT_BLOCK);                                                           \
-    trellis_prefill_tile<Out, Residual>(input, reinterpret_cast<device const uint *>(w0),                             \
-                                        reinterpret_cast<device const uint *>(w1),                                    \
-                                        reinterpret_cast<device const float *>(meta), residual, output, p, s, local,  \
-                                        group.x, sg, lane, stage);                                                    \
+    trellis_prefill_tile<Out, Residual, Split>(input, reinterpret_cast<device const uint *>(w0),                       \
+                                               reinterpret_cast<device const uint *>(w1),                              \
+                                               reinterpret_cast<device const float *>(meta), residual, output, p, s,   \
+                                               local, group.x, sg, lane, stage);                                       \
   }
-GGUF_PREFILL_TRELLIS(gguf_prefill_trellis_a, bfloat, false)
-GGUF_PREFILL_TRELLIS(gguf_prefill_trellis_a_f32, float, false)
-GGUF_PREFILL_TRELLIS(gguf_prefill_trellis_r, bfloat, true)
+GGUF_PREFILL_TRELLIS(gguf_prefill_trellis_a, bfloat, false, false)
+GGUF_PREFILL_TRELLIS(gguf_prefill_trellis_a_f32, float, false, true)
+GGUF_PREFILL_TRELLIS(gguf_prefill_trellis_a_sums, float, false, false)
+GGUF_PREFILL_TRELLIS(gguf_prefill_trellis_r, bfloat, true, false)
 #undef GGUF_PREFILL_TRELLIS
