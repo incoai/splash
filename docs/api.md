@@ -43,28 +43,39 @@ Completions, text completions, Responses and Messages share these fields:
 - `stream`: stream server-sent events. In Chat and text completions,
   `stream_options.include_usage` adds usage to the stream; their non-streaming
   responses always include it.
-- `priority`: `foreground`, `normal` (the default) or `background`. A request
-  waits while one of a higher priority runs, and when lanes or memory run short
-  a higher priority suspends a running request of a lower one
-  ([admission and eviction](internals.md#admission-and-eviction)). A request
-  that has spent 10 s in all without progress, waiting to start or between its
-  steps, while one of a higher priority ran or waited for its token mask is
-  scheduled one priority higher until its next step, and one more after
-  another 10 s; time in which none of a higher priority runs, such as a wait
-  beside requests of its own priority for a lane or memory, adds nothing and
-  takes nothing away. Beside steady `foreground` work that leaves it a lane and
-  memory, a `normal` request takes a step every 10 s and a `background` one
-  every 20 s, each plus the step under way: there a lower priority is slower,
-  not stopped. A prompt's step on a model whose prefill runs in passes can take
-  seconds, and the higher priority waits for it. A request that makes progress
-  is never promoted, so long `background` runs leave newer `background`
-  requests their turn. A promoted request still yields memory and its lane as
-  its own priority: a start of a higher one that the lanes or memory cannot
-  hold beside it suspends it, and the promoted request, waiting for a lane
-  itself, holds no such start back; refused memory, it can keep one waiting
-  until it starts or its wait for memory ends. So while requests of a higher
-  priority take every lane, or memory a lower one needs, it waits as long as
-  they do.
+- `priority`: `foreground`, `normal` (the default) or `background`. Higher
+  priorities run first. To keep lower priorities moving, Splash temporarily
+  raises a request one level for every 10 seconds it spends waiting behind
+  higher-priority work, including work waiting for a token mask, until a
+  command commits its prompt rows or a token. Waiting among peers preserves
+  the accumulated time without adding to it. Beside steady `foreground` work
+  that leaves it a lane and memory, a `normal` request commits prompt rows or
+  a token at least every 10 s and a `background` one every 20 s, each plus up
+  to two commands: the one under way and its own. On a model whose prefill
+  runs in passes such a command can take seconds. A promotion does not put
+  a request at the head of its new priority: a long promoted prompt can wait
+  longer behind `foreground` prompts with fewer rows left.
+
+  If a higher-priority prefill directly replaces another between passes,
+  the discarded computation also counts toward the interrupted requests'
+  wait. If a request gives up its lane first, for example because all lanes
+  are busy, it keeps its accumulated wait without credit for discarded work.
+
+  A promoted request keeps its turn for one prefill command or decode step,
+  its lane too: a request of the priority it was promoted to waits for that
+  command. While a request of a higher original priority waits to prefill as
+  the command is planned, the command holds at most one chunk (2,048 tokens).
+  If restoring its history takes it back to decode, it keeps the turn for
+  one decode step. Requests sharing a partially executed command move up
+  together, so that the command goes on beside the work they waited behind.
+  A prompt above the priority the command started at replaces it only if it
+  holds a lane: a queued one can wait for the command's last pass.
+
+  Promotion sets no deadline for the first token: a foreground request can
+  wait several seconds for a promoted command. Promotion cannot reserve a
+  free lane or override the memory limit. Memory pressure can still suspend
+  a request according to its original priority.
+  See [admission and eviction](internals.md#admission-and-eviction).
 - `timeout`: the seconds a request may take from its arrival; it can only
   shorten `--request-timeout`. A request that runs out returns 504
   `request_timeout`.
@@ -86,7 +97,9 @@ Completions, text completions, Responses and Messages share these fields:
   without one only with others without one. A salt no other request uses
   makes it compute its whole prompt itself, except its images' encoded rows,
   which it may take from one cache the runtime keeps for every request, keyed
-  by the image and not the salt.
+  by the image and not the salt. A unique salt still allows cache writes.
+  Splash has no per-request cache opt-out. Sending `"cache_prompt":false`
+  does not disable caching.
 
 Chat Completions also takes `messages`, whose system and developer messages may
 carry `tools` of their own, `tools`, `tool_choice` and `parallel_tool_calls`
@@ -339,8 +352,8 @@ A lane's arithmetic can depend on the batch it decodes in and on how its prompt
 is chunked. On a GGUF MoE target, an expert that a step routes at most two rows
 to runs them on the column tile, which sums in another order than the staged
 matmul, so a row's result also depends on the rows decoded or prefilled beside
-it. On M5 and later Macs with `--activations auto`, the default of every
-model but Inkling-2, whose default is `bf16`, attention
+it. Inkling-2 and Qwen4-35B-A3B default to `--activations bf16`. Other models
+default to `--activations auto`. On M5 and later Macs with `auto`, attention
 over INT8 KV scores INT8 queries where its splits read 8 pages or more, which
 follows the chunk's rows and history and, in verify, the batch's longest lane;
 a target's MLX 4-, 5- or 8-bit or Q8_0 projection rounds its prefill rows to int8
@@ -424,6 +437,19 @@ recovery; they are not a time estimate. Chat uses empty-delta chunks, text
 completions empty-text chunks, Responses `response.in_progress`, and Messages
 `ping`. Queueing and prompt preparation do not advance this counter.
 Non-streaming requests cannot enable it.
+
+While waiting for engine events, an idle stream sends a keepalive about every
+two seconds. Some are SSE comments that clients skip. A keepalive shows the
+connection is open. To see whether prefill is advancing, enable
+`return_progress` or compare `active_requests[].prompt_processed` across
+[fresh status snapshots](#status-readiness-and-metrics). A long command can
+leave that count unchanged until it finishes.
+
+If you close a stream through a proxy, cancellation depends on the proxy
+closing its connection to Splash. Check `requests.cancelled` and
+`active_requests` in `/status`. A command already running can finish before
+the request disappears. An increase in `transport.restarts` indicates an
+engine restart. Check `/ready` before sending new work.
 
 Usage counts cached prompt tokens and the output tokens spent reasoning in each
 API's own fields: Chat `prompt_tokens_details.cached_tokens` and
@@ -1004,7 +1030,8 @@ fields; additional fields may be added:
 | `metrics.decode_gap_causes` | The decode gaps since engine start longer than the bound the scheduler sizes contended prefill work by (`scheduler.decode_gap_target_ms`), each counted once under the first cause that held in it: `prefill_unit` (a prefill command or pass ran), `claim_wait` (the lane's memory claim waited for memory on its way back, or to retry what the host refused), `ssd_read` (the decode command that ended it read from the SSD: experts the store missed, or spilled K/V), `pool_release` (a pool gave a unit back), `replan` (a plan was made again) or `other`, a GPU share's pause among them, each with its `gaps` and their `ms`; and of the gaps a prefill unit caused, the time those units took (`prefill_ms`) |
 | `metrics.ttft_parts_ms` | Each request's time to its first token since engine start, split by what held it, each interval counted once by precedence, the parts of a request summing to its native TTFT: `own_prefill` (a prefill command in flight carried its prompt's rows), `claim_wait` (its memory claim waited for memory on its way back, or to retry what the host refused), `decode` (a decode command ran), `other_prefill` (another request's prefill command ran), `unit_wait` (the next prefill unit waited, with nothing running, for a decoder whose memory was on its way back, at most as long as the last unit took) and `rest` (the host, admission, idle, a GPU share's pause), each in the shape of `metrics.decode_gap_ms`. The native log has one line per request at its first token with the same six parts |
 | `scheduler.decode_gap_target_ms`, `contended_prefill_ms` | The decode gap the scheduler sizes contended prefill work by, and the wall time of each prefill unit (a command, or one pass of it) that ran while a request of its priority or a higher one decoded, in the shape of `metrics.decode_gap_ms`, its `p50`, `p95` and `p99` within a millisecond and never above `max` |
-| `scheduler.prefill_units`, `pass_commands`, `abandoned_pass_commands`, `bound_cuts`, `index_page_conflicts`, `replans` | Since engine start: the prefill units run; the commands that ran in passes over the model's layers, and those a superseding plan abandoned between passes; the contended plans whose leader was cut to fewer rows than it would run alone; the plans that left out a request that could have joined them because the command already held the most requests whose history may have pages only on the SSD that the model reads in one command; and the plans prepared again because a request's memory was refused or held back, a state capture cut its rows, or its KV converted to `spill` |
+| `scheduler.prefill_units`, `pass_commands`, `abandoned_pass_commands` | Prefill units run since engine start, commands split into passes over the model's layers, and commands abandoned between passes for any reason |
+| `scheduler.bound_cuts`, `index_page_conflicts`, `replans` | Times the scheduler cut the leader's rows to fit a prefill unit, excluded a request because the command reached its limit for lanes with index pages, or retried a plan because of memory limits, a state capture boundary or a switch to `spill` |
 | `memory_governor.host_telemetry` | The host's memory as macOS counts it, beside the governor's estimate, which no rule acts on: the engine process's `phys_footprint_bytes` and the part of them macOS holds `compressed_bytes`, the host's `file_backed_bytes` (its file cache, active and inactive alike) and `inactive_bytes` (its inactive and speculative pages, file-backed and anonymous alike: macOS splits neither queue), and the file cache macOS keeps however short memory is (`filecache_min_bytes`, `vm.vm_page_filecache_min`); `null` where macOS does not report it |
 | `memory_governor.accounts` | Each account of the engine's memory ledger, by the `name` its owner gives it (`kv`, `states`, `fixed`, or a model pool such as `experts`): its `floor_bytes`, `current_bytes` and `cap_bytes` (the bound its growth approaches), its `unit_bytes`, and the units it took (`grows`) and gave back (`shrinks`) since engine start |
 | `memory_governor.owed`, `claims` | The `bytes` the `transfers` in flight or owed free when they land, the part of them owed to requests waiting for memory (`to_claims_bytes`) and the oldest transfer's age (`oldest_ms`); and the requests `waiting` for memory, the `bytes` they lack and how long the oldest has waited (`oldest_ms`) |
@@ -1023,7 +1050,8 @@ fields; additional fields may be added:
 | `strict_thinking` | The `--strict-thinking` mode, `auto`, `on` or `off`, and since the server started: the `requests` it ran under (however each ended), and, of every request, those the output limit ended inside their thinking (`thinking_open_at_length`). A model that returns to thinking may have already emitted text ([strict thinking](server.md#strict-thinking)) |
 | `chat_template.later_system` | `native`, `patched` or `unsupported`: how system messages after the first render (per name for named templates) |
 | `chat_template.later_tools` | `in_place` or `top_level`: where the tools a system message after the first carries are declared, where it occurs or with the top-level tools ([tool calls](#tool-calls); per name for named templates) |
-| `transport.recovering`, `transport.stopped`, `transport.error` | The engine is restarting, or Splash stopped restarting it after a failure a restart would meet again, or after 6 failures in a row, and the server is exiting ([engine restarts](server.md#engine-restarts-and-sleep)); `error` names its failure, the last failed restart, or why restarts stopped |
+| `transport.status_stale`, `transport.restarts` | Whether the engine snapshot is stale, and the number of engine restarts since the server started |
+| `transport.recovering`, `transport.stopped`, `transport.error` | Recovery is pending (including a wait for the old process to exit), or Splash stopped restarting the engine after a failure a restart would meet again, or after 6 failures in a row, and the server is exiting ([engine restarts](server.md#engine-restarts-and-sleep)); `error` names its failure, the last failed restart, or why restarts stopped |
 | `capabilities.max_context_tokens` | The context the server serves now: the latest engine's, which a restart whose plan holds less may lower until a later one regains it |
 | `console.dropped_lines` | The console lines, the server's and its engine's, dropped since the server started because stdout or stderr stopped draining with 1024 lines waiting; the log marks each gap with a `Warning · N console lines dropped …` line ([console](server.md#console)) |
 
@@ -1133,7 +1161,7 @@ its path, `/v1/systemone`'s included: OpenAI's `server_error` with code
 | --- | --- | --- |
 | 400 | `invalid_request_error` | A malformed request, or a field Splash cannot honor; the message names it. |
 | 400 | `limit_exceeded` | The [images](#images-and-pdfs) past the restored prefix need more than 256 MiB of RGB. Send fewer or smaller images. |
-| 400 | `context_length_exceeded` | The prompt exceeds the context limit, or leaves no room in it for output; the message names both counts (`prompt exceeds the context window: N tokens > M maximum input tokens`, in Messages Anthropic's `prompt is too long: ...`). Also a request that cannot fit even alone, in memory or in the SSD cache's quota (`--max-cache-disk`): its message names its tokens and, where the engine can say it and its prompt is what does not fit, the prompt tokens memory or the quota holds it now (`prompt does not fit in this server's memory: N tokens > M tokens it holds for this request now`, in Messages `prompt is too long: N tokens > M maximum input tokens ...`), and what helps (a shorter conversation or a larger `--max-memory`, `--max-cache-disk` for the quota, for a request with images a smaller image, `--max-memory` or `--max-image-pixels`); retrying it unchanged fails the same way, so agents compact as for an overlong prompt. The console line keeps the engine's code (`capacity_exhausted`, `kv_disk_quota`) and its sentence, with the same advice. |
+| 400 | `context_length_exceeded` | The prompt exceeds the context limit, or leaves no room in it for output; the message names both counts (`prompt exceeds the context window: N tokens > M maximum input tokens`, in Messages Anthropic's `prompt is too long: ...`). Also a request that cannot fit even alone, in memory or in the SSD cache's quota (`--max-cache-disk`), one included that memory has no room for beside the cached prefix it reuses and whose images do not fit without that prefix: its message names its tokens and, where the engine can say it and its prompt is what does not fit, the prompt tokens memory or the quota holds it now (`prompt does not fit in this server's memory: N tokens > M tokens it holds for this request now`, in Messages `prompt is too long: N tokens > M maximum input tokens ...`), and what helps (a shorter conversation or a larger `--max-memory`, `--max-cache-disk` for the quota, for a request with images a smaller image, `--max-memory` or `--max-image-pixels`); retrying it unchanged fails the same way, so agents compact as for an overlong prompt. The console line keeps the engine's code (`capacity_exhausted`, `kv_disk_quota`) and its sentence, with the same advice. |
 | 400 | `request_quarantined` | The engine had started this request at each of two engine failures in a row, a failure while it ran only re-runs not counted; Splash refuses it for an hour after the second failure, or until the server restarts, and retrying within that hour fails the same way ([engine restarts](server.md#engine-restarts-and-sleep)). |
 | 401 | `authentication_error` | The API key is missing or wrong. |
 | 403 | `forbidden` | A Host or Origin the server does not serve; the message names the flag that admits it. |
@@ -1146,7 +1174,7 @@ its path, `/v1/systemone`'s included: OpenAI's `server_error` with code
 | 500 | `model_result_invalid` | The model produced a non-finite result for this request; others continue ([failures](internals.md#failures-and-crash-traces)). |
 | 500 | `internal_server_error` | A fault in the server, not in the request; the console names the error's type and the server line it arose at. |
 | 501 | `not_implemented` | The request's method is not one the server has. |
-| 503 | `engine_recovering`, `runtime_unavailable` | The engine is recovering. Splash can retry once before output begins, unless the old process is overdue to exit ([engine restarts](server.md#engine-restarts-and-sleep)). |
+| 503 | `engine_recovering`, `runtime_unavailable` | The engine is recovering. Splash can retry once before output begins, unless the old process is overdue to exit ([engine restarts](server.md#engine-restarts-and-sleep)). `engine_recovering` refuses a new request (`engine is recovering; retry shortly (last failure: …)`), and `runtime_unavailable` ends one whose engine stopped under it (`the inference engine stopped unexpectedly. Retry the request`). While the old process is overdue to exit, both say instead that `engine recovery is blocked because the previous engine has not exited. Check /health and retry when /ready returns 200`. |
 | 503 | `server_shutdown` | The server is stopping: requests that arrive or are still running get it. |
 | 503 | `frontend_overloaded` | The server holds `--queue-size` requests, every connection slot holds a request ([request limits](#request-limits-and-timeouts)), or a shared input budget or request preparation is full; retry. |
 | 503 | `image_staging_busy` | Other requests hold the space needed to receive the [images](#images-and-pdfs). Retry after the indicated delay. |

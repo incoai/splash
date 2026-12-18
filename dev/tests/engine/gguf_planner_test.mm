@@ -11,14 +11,17 @@
 //   gguf-planner
 #include "GgufFixtures.hpp"
 #include "Inkling2Fixtures.hpp"
+#include "OqhFixture.hpp"
 #include "TestCheckpoint.hpp"
 #include "TestChecks.hpp"
 #include "metal/abi/Gguf.h"
+#include "model/ExpertStore.hpp"
 #include "model/GgufPreparation.hpp"
 #include "model/GgufTarget.hpp"
 #include "model/Inkling2Loop.hpp"
 #include "model/Qwen4Exp.hpp"
 #include "model/SafetensorsTarget.hpp"
+#include "model/WeightLayout.hpp"
 #include "model/WeightStore.hpp"
 
 #include <dlfcn.h>
@@ -30,6 +33,7 @@
 #include <bit>
 #include <chrono>
 #include <cstring>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <numeric>
@@ -3665,6 +3669,117 @@ void checkSafetensorsFloat32Norms(const std::filesystem::path &directory) {
   }
 }
 
+// A streamed expert keeps the same input signs, output signs and row
+// scales as its rows of the resident projection. Check every word against
+// the source ordinals, including the boundary between successive experts.
+void checkOqhMetadata(model::OqhSection part, bool down) {
+  const auto &d = part.descriptor;
+  constexpr uint32_t guard = 0xdeadbeef;
+  part.signs = sizeof(uint32_t);
+  part.scales = part.signs + d.plane1Bytes;
+  std::vector<uint32_t> storage((part.scales + d.metaTotalBytes) / 4 + 1, guard);
+  model::writeOqhMetadata(reinterpret_cast<uint8_t *>(storage.data()), part);
+  splash::test::require(storage.front() == guard && storage.back() == guard, "oQh metadata overran its bounds");
+  const auto *signs = storage.data() + 1, *scales = storage.data() + part.scales / 4;
+  for (uint32_t expert = 0; expert < d.p1; ++expert) {
+    const uint32_t first = expert * part.source->rows + part.first;
+    for (uint32_t word = 0; word < d.inputSize / 32; ++word)
+      splash::test::require(*signs++ == (down ? expert * d.inputSize / 32 : 0) + word, "oQh expert input sign");
+    for (uint32_t word = 0; word < part.rows / 32; ++word)
+      splash::test::require(*signs++ == first / 32 + word, "oQh expert output sign");
+    for (uint32_t row = 0; row < part.rows; ++row)
+      splash::test::require(std::bit_cast<float>(*scales++) == float(first + row + 1), "oQh expert row scale");
+  }
+}
+
+void checkOqhStreaming(const std::filesystem::path &directory) {
+  using model::ExpertStore;
+  const auto [g, root, manifest] = splash::test::oqhTarget(directory);
+  const auto plan = model::safetensorsTargetPlan(g);
+  const auto shape = g.moeBlockShape();
+  uint64_t lastScale = 0;
+  for (auto contents : {model::SourceContents::Headers, model::SourceContents::Files}) {
+    const model::SafetensorsCheckpoint checkpoint(root, contents, &manifest);
+    const auto resident = plan.images(checkpoint, {}).images;
+    const auto streamed = plan.images(checkpoint, {.streamExperts = true}).images;
+    for (uint32_t layer = 0; layer < g.layers; ++layer) {
+      const auto &full = resident.at(layer), &image = streamed.at(layer);
+      splash::test::require(!full.experts && image.experts && image.bytes < full.bytes &&
+                                image.residentBytes == full.bytes &&
+                                model::gguf::imageFormats(full) == model::gguf::imageFormats(image),
+                            "streaming changed the expert image identity or retained its routed sections");
+    }
+    const auto &layer = streamed[1];
+    check(model::gguf::imageFormats(layer).find("oqh3/24") != std::string::npos &&
+              resident[1].trellis.size() == layer.trellis.size() + 3 &&
+              std::ranges::none_of(layer.trellis, [](const auto &p) { return p.source->experts > 1; }),
+          "only routed oQh projections move to the store");
+    model::StreamedBlocks mixed{.blocks = model::gguf::streamedExperts(std::span(streamed).first(g.layers))};
+    const auto &mlx = mixed.blocks.at(0), &oqh = mixed.blocks.at(1);
+    check(!mlx.trellis[0].source && !mlx.projections[0].sources.empty(), "a mixed layer keeps its MLX repack");
+    uint64_t arenaBytes = 0, metadataBytes = 0;
+    for (uint32_t z = 0; z < 3; ++z) {
+      const auto &part = oqh.trellis[z];
+      const bool down = z == 2;
+      const uint32_t n = down ? 512 : 256, k = down ? 256 : 512, code = down ? TrellisT4 : TrellisT3;
+      const auto &d = part.descriptor;
+      splash::test::require(part.source && part.source == checkpoint.oqh(part.name) &&
+                                part.source->code == code && part.source->experts == g.experts &&
+                                part.first == (z == 1 ? n : 0) && part.rows == n &&
+                                d.type == model::kOqhImageType && d.p0 == code && d.p1 == g.experts &&
+                                d.outputSize == n * g.experts && d.inputSize == k &&
+                                d.plane0Bytes == g.experts * n * k / 256 * code * 4 &&
+                                d.plane1Bytes == g.experts * (n + k) / 8 && d.metaTotalBytes == g.experts * n * 4,
+                            "incorrect streamed oQh source slice or plane extents");
+      for (uint64_t bytes : {d.plane0Bytes, d.plane1Bytes, d.metaTotalBytes})
+        arenaBytes += model::alignWeightOffset(bytes);
+      metadataBytes += d.plane1Bytes + d.metaTotalBytes;
+      if (checkpoint.holdsValues()) checkOqhMetadata(part, down);
+    }
+    const auto &scales = *oqh.trellis[1].source->rowScales;
+    lastScale = scales.file->dataOffset() + scales.offset + scales.bytes - sizeof(float);
+    // The image has three extra aligned descriptors. A store holds one
+    // block of slots per distinct layout, even when two layers share one.
+    check(resident[1].bytes - layer.bytes == arenaBytes + 3 * model::kWeightFileAlignment,
+          "resident credit includes the three oQh descriptors");
+    const auto arena = [&](const model::StreamedBlocks &blocks) {
+      return ExpertStore::minimumBytes(blocks, shape) - ExpertStore::fixedBytes(blocks, shape);
+    };
+    check(arena({.blocks = {oqh}}) == arenaBytes && arena({.blocks = {oqh, oqh}}) == arenaBytes &&
+              arena(mixed) == arena({.blocks = {mlx}}) + arenaBytes,
+          "the oQh minimum holds nine aligned planes per distinct layout");
+
+    const auto fixed = [&](const model::StreamedBlocks &blocks) { return ExpertStore::fixedBytes(blocks, shape); };
+    check(fixed({.blocks = {oqh, oqh}}) - fixed({.blocks = {oqh}}) ==
+              metadataBytes + 2 * g.experts * sizeof(uint32_t),
+          "each additional oQh block pays for its signs, scales and two slot tables");
+
+    const auto reject = [&](auto corrupt, const char *why = "streamed oQh experts") {
+      model::StreamedBlocks bad{.blocks = {oqh}};
+      corrupt(bad.blocks.front().trellis);
+      splash::test::rejects([&] { static_cast<void>(ExpertStore::minimumBytes(bad, shape)); }, why,
+                            "invalid streamed expert accepted by sizing");
+    };
+    reject([](auto &parts) { parts = {}; }, "streamed experts do not match the MoE shape");
+    for (size_t i = 0; i < 3; ++i) reject([&](auto &parts) { parts[i].source = nullptr; });
+    reject([](auto &parts) { ++parts[1].first; });
+    reject([](auto &parts) { --parts[2].descriptor.plane1Bytes; });
+  }
+
+  // A bad scale at the very end of the last up slice must fail even
+  // when no request has routed to that expert yet.
+  {
+    std::fstream file(root / "model.safetensors", std::ios::in | std::ios::out | std::ios::binary);
+    const float zero = 0;
+    file.seekp(lastScale).write(reinterpret_cast<const char *>(&zero), sizeof(zero));
+    splash::test::require(bool(file), "could not corrupt the last expert scale");
+  }
+  const model::SafetensorsCheckpoint bad(root, model::SourceContents::Files, &manifest);
+  const auto images = plan.images(bad, {.streamExperts = true}).images;
+  splash::test::rejects([&] { checkOqhMetadata(images.at(1).experts.value().trellis[1], false); },
+                        "invalid oQh row scale", "streamed zero expert scale accepted");
+}
+
 } // namespace
 
 int main() {
@@ -3702,6 +3817,7 @@ int main() {
     guarded("PLE table formats", [&] { checkPleTableFormats(directory.path() / "table-formats"); });
     guarded("planner on a safetensors checkpoint's headers", [&] { checkSafetensorsHeaders(directory.path()); });
     guarded("planner on a fine-grained FP8 checkpoint", [&] { checkFineGrainedFp8(directory.path()); });
+    guarded("streamed oQh expert layout", [&] { checkOqhStreaming(directory.path()); });
     guarded("planner on a checkpoint of F16 norms", [&] { checkSixteenBitNorms(directory.path()); });
     guarded("planner on a checkpoint's expert layouts", [&] { checkSafetensorsExpertLayouts(directory.path()); });
     guarded("planner on a checkpoint's 16-bit tables", [&] { checkSafetensorsFloat16Tables(directory.path()); });

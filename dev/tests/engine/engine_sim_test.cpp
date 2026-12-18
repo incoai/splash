@@ -699,6 +699,7 @@ struct Attended final {
   // The longest command, a command in passes from its first pass to its last.
   double longestFirstToken = 0.0, longestCommand = 0.0;
   std::vector<double> normal, background;
+  size_t normalDispatches = 0, backgroundDispatches = 0;
 };
 Attended attendedTraffic(const test::TimingProfile &profile, bool starved, double span = 120'000.0) {
   TimedHarness served(profile);
@@ -707,6 +708,7 @@ Attended attendedTraffic(const test::TimingProfile &profile, bool starved, doubl
     engine::EngineRequest request = harness.request(id, prompt(id, 1024));
     request.maxNewTokens = output;
     request.priority = priority;
+    request.returnProgress = id == 2 || id == 3;
     request.deadlineMilliseconds = harness.now() + 3'600'000.0;
     served.submitted[id] = harness.now();
     harness.engine.submit(std::move(request));
@@ -720,19 +722,41 @@ Attended attendedTraffic(const test::TimingProfile &profile, bool starved, doubl
     submit(3, 100'000, engine::RequestPriority::Background);
   }
   Attended result;
+  // A discarded pass and a replay of rows already seen earn no progress.
+  // Observe the committed prompt position and emitted tokens on each tick.
+  result.normal = result.background = {from};
+  std::array<uint32_t, 2> rows{};
+  std::array<size_t, 2> tokens{};
+  const auto until = [&](double end) {
+    harness.runUntil(
+        [&] {
+          if (starved)
+            for (uint64_t id : {2u, 3u}) {
+              const auto &reported = harness.events.progress[id];
+              const uint32_t processed = reported.empty() ? 0 : reported.back();
+              const size_t generated = harness.events.outputs[id].size();
+              if (processed > rows[id - 2] || generated > tokens[id - 2]) {
+                (id == 2 ? result.normal : result.background).push_back(harness.now());
+                rows[id - 2] = std::max(rows[id - 2], processed);
+                tokens[id - 2] = generated;
+              }
+            }
+          return harness.now() >= end;
+        },
+        "the traffic did not move");
+  };
   uint64_t next = 10;
   for (double arrival = from; arrival < from + span; arrival += 8'000.0) {
-    harness.runUntil([&] { return harness.now() >= arrival; }, "the traffic did not move");
+    until(arrival);
     submit(next++, 32, engine::RequestPriority::Foreground);
   }
-  harness.runUntil([&] { return harness.now() >= from + span; }, "the traffic did not move");
+  until(from + span);
   result.foregroundTokens = harness.events.outputs[1].size() - decoded;
   for (uint64_t id = 10; id < next; ++id)
     if (const std::optional<double> ttft = served.ttft(id))
       result.longestFirstToken = std::max(result.longestFirstToken, *ttft);
-  // A request's progress: the ends of the commands that served it, from its
-  // arrival to now.
-  result.normal = result.background = {from};
+  // Keep dispatch counts to distinguish a request that never ran from
+  // one whose work was repeatedly discarded.
   double commandStart = 0.0, commandEnd = 0.0;
   for (const test::EngineHarness::Command &command : harness.commands()) {
     const double end = command.startMilliseconds + command.wallMilliseconds;
@@ -743,9 +767,8 @@ Attended attendedTraffic(const test::TimingProfile &profile, bool starved, doubl
       commandEnd = end;
       result.longestCommand = std::max(result.longestCommand, commandEnd - commandStart);
     }
-    for (const auto &[id, progress] : {std::pair{2, &result.normal}, std::pair{3, &result.background}})
-      if (std::ranges::count(command.lanes, uint64_t(id)))
-        progress->push_back(end);
+    result.normalDispatches += std::ranges::count(command.lanes, uint64_t{2});
+    result.backgroundDispatches += std::ranges::count(command.lanes, uint64_t{3});
   }
   result.normal.push_back(harness.now());
   result.background.push_back(harness.now());
@@ -766,7 +789,10 @@ void testStarvedRequestsProgressBesideAttendedTraffic() {
     const double step = 2 * beside.longestCommand;
     const double normal = longestWait(beside.normal), background = longestWait(beside.background);
     require(normal <= 10'000.0 + step && background <= 20'000.0 + step,
-            std::string(profile->name) + ": the Normal request waited " + std::to_string(normal) +
+            std::string(profile->name) + ": Normal " + std::to_string(beside.normal.size() - 2) + " advances in " +
+                std::to_string(beside.normalDispatches) + " dispatches, Background " +
+                std::to_string(beside.background.size() - 2) + " in " +
+                std::to_string(beside.backgroundDispatches) + "; the Normal request waited " + std::to_string(normal) +
                 " ms for progress and the Background one " + std::to_string(background) +
                 " ms beside steady Foreground traffic, past 10 and 20 s and two commands of " +
                 std::to_string(beside.longestCommand) + " ms");
@@ -777,6 +803,133 @@ void testStarvedRequestsProgressBesideAttendedTraffic() {
          " tokens against " + std::to_string(alone.foregroundTokens) + " alone, its prompts' longest first token " +
          std::to_string(beside.longestFirstToken) + " ms against " + std::to_string(alone.longestFirstToken));
   }
+}
+
+// Three Normal decoders leave a Background prompt one lane. Once it
+// starts at Normal, another Normal start should wait through its passes
+// as it would with a free lane. A real memory refusal still takes it.
+void testLanePressureWhileAPromotedCommandRuns() {
+  enum class Cause { Lane, Memory, Cancel };
+  for (const Cause cause : {Cause::Lane, Cause::Memory, Cause::Cancel}) {
+    TimedHarness served(test::kM6FlashNextQ2);
+    test::EngineHarness &h = served.harness;
+    const uint64_t decoders = cause == Cause::Memory ? 2 : 3;
+    for (uint64_t id = 1; id <= decoders; ++id)
+      served.submit(id, prompt(id, 40), 100'000);
+    h.runUntil([&] { return served.ttft(decoders).has_value(); }, "the decoders did not start");
+    h.model.prefillAnchor = true;
+    engine::EngineRequest lower = h.request(4, prompt(4, 2048));
+    lower.priority = engine::RequestPriority::Background;
+    lower.deadlineMilliseconds = h.now() + 120'000.0;
+    lower.maxNewTokens = 1;
+    h.engine.submit(std::move(lower));
+    h.runUntil(
+        [&] {
+          const auto &command = h.commands().back();
+          return command.kind == WorkKind::Prefill && command.lanes == std::vector<uint64_t>{4};
+        },
+        "the Background prompt did not start");
+    require(h.engine.snapshot().activeRequests.back().scheduledPriority == engine::RequestPriority::Normal,
+            "the Background prompt did not run at Normal");
+    if (cause == Cause::Memory)
+      h.model.beginGrowthBlocked = [&] { return h.model.lastBeginId == 5 && h.model.requests.at(4).resident; };
+    if (cause == Cause::Cancel)
+      h.engine.cancel(4, h.now());
+    served.submit(5, prompt(5, 24), 1);
+    h.runUntil([&] { return served.ttft(5).has_value(); }, "the new prompt did not finish");
+    const engine::EngineSnapshot counts = h.engine.snapshot();
+    require(counts.prioritySuspensions == (cause == Cause::Memory) && counts.cancelled == (cause == Cause::Cancel) &&
+                h.events.tokenTimes.contains(4) == (cause == Cause::Lane),
+            "a start discarded work it should wait behind, or a cancelled or displaced lane blocked the start");
+    for (uint64_t id = 1; id <= decoders; ++id)
+      h.engine.cancel(id, h.now());
+    h.runUntilIdle();
+    require(!h.engine.snapshot().failed && !h.engine.snapshot().timedOut, "the test did not drain cleanly");
+  }
+}
+
+// Three decoders leave one lane for a long prompt. Foreground turns
+// arrive during its passes. Each must answer, and the long prompt must
+// finish beside the decoders once the arrivals stop.
+void testInterruptedPrefillRecoversWithAllLanesBusy() {
+  TimedHarness served(test::kM6FlashNextQ2);
+  auto &h = served.harness;
+  h.model.decodeTokens = 1;
+  for (uint64_t id : {1, 2, 3})
+    served.submit(id, prompt(id, 40), 100'000);
+  h.runUntil([&] { return served.ttft(1) && served.ttft(2) && served.ttft(3); }, "the decoders did not start");
+  served.submit(4, prompt(4, 16'384), 1);
+  for (uint64_t id : {5, 6, 7}) {
+    h.runUntil([&] {
+      const auto &command = h.commands().back();
+      return command.kind == WorkKind::Prefill && command.pass && command.lanes.front() == 4;
+    }, "the long prompt did not resume its passes");
+    auto turn = h.request(id, prompt(id, 24));
+    turn.priority = engine::RequestPriority::Foreground;
+    turn.deadlineMilliseconds = h.now() + 120'000.0;
+    h.engine.submit(std::move(turn));
+    h.runUntil([&] { return h.events.usage.contains(id); }, "a Foreground request stalled");
+    require(h.events.outputs.at(id).size() == 1, "a Foreground reply was lost or repeated");
+  }
+  h.runUntil([&] { return h.events.usage.contains(4); }, "the interrupted prompt did not finish");
+  const auto counts = h.engine.snapshot();
+  require(counts.prioritySuspensions && counts.scheduler.abandonedPassCommands && !counts.resourceSuspensions,
+          "lane pressure did not interrupt the prefill");
+  require(h.events.outputs.at(4).size() == 1 && !counts.failed && !counts.timedOut,
+          "the resumed prompt failed or repeated its output");
+  for (uint64_t id : {1, 2, 3}) {
+    require(!h.events.usage.contains(id) && h.events.outputs.at(id).size() > 1,
+            "a decoder stalled or had to finish before the prompt could resume");
+    h.engine.cancel(id, h.now());
+  }
+  h.runUntilIdle();
+}
+
+// A suspended decoder loses all checkpoints, ages to Foreground, then
+// begins rebuilding 64K tokens. A new Foreground start may wait for
+// that command but must not wait for a second group of old rows.
+void testPromotionDoesNotProtectAnEntireReplay() {
+  using Priority = engine::RequestPriority;
+  TimedHarness served(test::kM6FlashNextQ2);
+  auto &h = served.harness;
+  const auto submit = [&](uint64_t id, uint32_t rows, Priority priority) {
+    auto request = h.request(id, prompt(id, rows));
+    request.priority = priority;
+    request.maxNewTokens = 100'000;
+    request.deadlineMilliseconds = h.now() + 3'600'000.0;
+    h.engine.submit(std::move(request));
+  };
+  submit(1, 65'536, Priority::Background);
+  h.runUntil([&] { return h.events.outputs[1].size() >= kTokensPerCommand; }, "the long lane did not decode");
+  for (uint64_t id : {2, 3, 4})
+    submit(id, 24, id == 2 ? Priority::Normal : Priority::Foreground);
+  h.runUntil([&] { return !h.events.outputs[2].empty() && !h.events.outputs[3].empty() && !h.events.outputs[4].empty(); },
+             "the other lanes did not fill");
+  submit(5, 24, Priority::Foreground);
+  h.runUntil([&] { return !h.model.requests.at(1).resident && !h.engine.commandInFlight(); },
+             "the long lane did not suspend");
+  require(test::takeStates(h.cache, {.cls = engine::ClaimClass::InService, .reach = engine::ReclaimClass::InUse}),
+          "no checkpoints to reclaim");
+  const double afterPromotion = h.now() + 22'000.0;
+  h.runUntil([&] { return h.now() >= afterPromotion; }, "the waiting lane did not age");
+  h.engine.cancel(5, h.now());
+  const auto replay = [](const test::EngineHarness::Command &c) {
+    return c.kind == WorkKind::Prefill && !c.pass && std::ranges::count(c.lanes, uint64_t{1});
+  };
+  h.runUntil([&] { return replay(h.commands().back()); }, "the long lane did not replay");
+  const auto snapshot = h.engine.snapshot();
+  const auto lane = std::ranges::find_if(snapshot.activeRequests, [](const auto &r) { return r.id == 1; });
+  require(lane != snapshot.activeRequests.end() && !lane->promptProcessed &&
+              lane->scheduledPriority == Priority::Foreground,
+          "the lane did not start a promoted replay from zero");
+  const auto first = h.commands().size() - 1;
+  submit(6, 24, Priority::Foreground);
+  h.runUntil([&] { return !h.events.outputs[6].empty(); }, "the new Foreground prompt did not answer");
+  require(std::ranges::count_if(std::span(h.commands()).subspan(first), replay) == 1,
+          "the new Foreground prompt waited for another group of old rows");
+  for (uint64_t id : {1, 2, 3, 4, 6})
+    h.engine.cancel(id, h.now());
+  h.runUntilIdle();
 }
 
 // Three simultaneous requests with the 35B's state write-behind. By
@@ -1209,6 +1362,9 @@ std::span<const test::TestCase> simTests() {
   static constexpr test::TestCase kTests[] = {
       {"testLongPromptBesideTwoDecoders", testLongPromptBesideTwoDecoders},
       {"testStarvedRequestsProgressBesideAttendedTraffic", testStarvedRequestsProgressBesideAttendedTraffic},
+      {"testLanePressureWhileAPromotedCommandRuns", testLanePressureWhileAPromotedCommandRuns},
+      {"testInterruptedPrefillRecoversWithAllLanesBusy", testInterruptedPrefillRecoversWithAllLanesBusy},
+      {"testPromotionDoesNotProtectAnEntireReplay", testPromotionDoesNotProtectAnEntireReplay},
       {"testChurnKeepsTheStoreThroughAHostEpisode", testChurnKeepsTheStoreThroughAHostEpisode},
       {"testChurnKeepsItsBoundsWhereLanesConvert", testChurnKeepsItsBoundsWhereLanesConvert},
       {"testSpillChurnResumesSuspendedLanes", testSpillChurnResumesSuspendedLanes},

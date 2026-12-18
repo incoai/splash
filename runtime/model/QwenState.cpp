@@ -662,7 +662,19 @@ void QwenStateStorage::code(bool quantize, const GdnParityBuffers &cell, const G
 void QwenStateStorage::storeState(uint32_t index, QwenStateReservation &reservation) {
   requireCommitted(lane(index));
   code(true, current(index), reservation.buffers().gdn->buffers());
+  roundToCodes(current(index), reservation.buffers().gdn->buffers());
   copyWindow(index, reservation);
+}
+
+void QwenStateStorage::roundToCodes(const GdnParityBuffers &cell, const GdnParityBuffers &cached) {
+  // The lane continues from the state as cached, its codes decoded, as it
+  // does past a capture inside a command (ops::GDN): so a prompt's rows past
+  // a state taken from its lane read the same state cold as a request
+  // restored from it does. Taken from the lane under memory pressure, a cold
+  // score's label probabilities moved by up to 0.06 against the cached one
+  // (Qwen3.8-Flash-Next, routed experts streamed).
+  if (layout_.target.cachedCodes)
+    code(false, cell, cached);
 }
 
 void QwenStateStorage::copyBeside(uint32_t index, QwenStateReservation &reservation) const {
@@ -699,7 +711,9 @@ QwenStateStorage::snapshotToDisk(uint32_t index, std::function<void()> completio
   return QwenCompositeState::write(
       file_, staging_,
       [&](std::span<std::byte> staged) {
-        code(true, current(index), cachedCellBuffers(backend_, staging_->buffer, layout_.target));
+        const GdnParityBuffers cached = cachedCellBuffers(backend_, staging_->buffer, layout_.target);
+        code(true, current(index), cached);
+        roundToCodes(current(index), cached);
         const MetalBuffer &from = window(index);
         std::memcpy(staged.data() + layout_.target.cachedCellBytes(), writableContents(from, "context window"),
                     from.sizeBytes());
