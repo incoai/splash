@@ -92,7 +92,6 @@ struct ComputerUseView: View {
         }
         .frame(height: 10)
         .contentShape(.rect)
-        .overlay(WindowDragView())
         .help("Drag to Move")
     }
 
@@ -308,30 +307,6 @@ private struct WindowSizingView: NSViewRepresentable {
     }
 }
 
-/// A transparent AppKit view over the overlay's top strip: pressing and dragging it moves the
-/// borderless panel, which SwiftUI content otherwise swallows.
-private struct WindowDragView: NSViewRepresentable {
-    func makeNSView(context: Context) -> DragView { DragView() }
-    func updateNSView(_ view: DragView, context: Context) {}
-
-    final class DragView: NSView {
-        override var acceptsFirstResponder: Bool { false }
-
-        override func mouseDown(with event: NSEvent) {
-            if let window {
-                window.performDrag(with: event)
-            } else {
-                super.mouseDown(with: event)
-            }
-        }
-
-        override func resetCursorRects() {
-            super.resetCursorRects()
-            addCursorRect(bounds, cursor: .openHand)
-        }
-    }
-}
-
 /// Owns the floating Computer Use panel. Opening it hides the app's regular windows and
 /// deactivates Splash so the agent acts on the user's other apps; closing it restores them.
 /// The toolbar button, the menu-bar panel and ⌘⇧U all toggle it.
@@ -358,12 +333,27 @@ final class ComputerUsePanelController {
 
         private var dragStartMouse: NSPoint?
         private var dragStartOrigin: NSPoint?
+        private var dragMonitorInstalled = false
         private var resizeEdge: Edge?
         private var resizeStartMouse: NSPoint?
         private var resizeStartFrame: NSRect?
 
         override var canBecomeKey: Bool { true }
         override var canBecomeMain: Bool { false }
+
+        func installDragMonitor() {
+            guard !dragMonitorInstalled else { return }
+            dragMonitorInstalled = true
+            NSEvent.addLocalMonitorForEvents(matching: .leftMouseDragged) { [weak self] event in
+                guard let self, let startMouse = self.dragStartMouse, let startOrigin = self.dragStartOrigin else { return event }
+                let current = NSEvent.mouseLocation
+                let dx = current.x - startMouse.x
+                let dy = current.y - startMouse.y
+                self.setFrameOrigin(NSPoint(x: startOrigin.x + dx,
+                                            y: startOrigin.y + dy))
+                return event
+            }
+        }
 
         override func sendEvent(_ event: NSEvent) {
             if let contentView {
@@ -377,11 +367,9 @@ final class ComputerUsePanelController {
                 if point.y > height - 8 { edge.insert(.top) }
                 switch event.type {
                 case .leftMouseDown where point.y >= height - 16 && !edge.contains(.left) && !edge.contains(.right):
-                    // The top strip: forward to the drag view, whose performDrag tracks the
-                    // whole drag itself (swallowing the mouse-down here would lose the drags).
-                    // Activating first: window-drag tracking needs an active app.
-                    NSApp.activate()
-                    super.sendEvent(event)
+                    // The top strip: record the drag; the monitor moves the panel on drag.
+                    dragStartMouse = NSEvent.mouseLocation
+                    dragStartOrigin = frame.origin
                     return
                 case .leftMouseDown where !edge.isEmpty:
                     resizeEdge = edge
@@ -393,23 +381,15 @@ final class ComputerUsePanelController {
                         resize(edge: edge, startMouse: startMouse, startFrame: startFrame)
                         return
                     }
-                    if let startMouse = dragStartMouse, let startOrigin = dragStartOrigin {
-                        let current = NSEvent.mouseLocation
-                        setFrameOrigin(NSPoint(x: startOrigin.x + current.x - startMouse.x,
-                                               y: startOrigin.y + current.y - startMouse.y))
-                        return
-                    }
                 case .leftMouseUp:
                     if resizeEdge != nil {
                         resizeEdge = nil
                         resizeStartMouse = nil
                         resizeStartFrame = nil
-                        return
                     }
                     if dragStartMouse != nil {
                         dragStartMouse = nil
                         dragStartOrigin = nil
-                        return
                     }
                 default:
                     break
@@ -477,6 +457,7 @@ final class ComputerUsePanelController {
             self.panel = panel
         }
         guard let panel else { return }
+        panel.installDragMonitor()
         installEscapeMonitors()
         let root = ComputerUseView(store: state.computerUse)
             .environment(state)
