@@ -288,6 +288,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/ops/KvSlotFormat.cpp \
 	runtime/ops/RoPE.cpp \
 	runtime/ops/RowCopy.cpp \
+	runtime/ops/LoopRes.cpp \
 	runtime/ops/Sampling.cpp \
 	runtime/ops/StateCodec.cpp \
 	runtime/ops/Vision.cpp \

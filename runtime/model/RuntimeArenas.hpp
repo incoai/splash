@@ -274,6 +274,8 @@ enum class TargetTensor : uint32_t {
   // One tensor per ops::kMoeScratchFields entry, in its order (moeScratchTensor).
   MoeScratch,
   MoeScratchLast = MoeScratch + ops::kMoeScratchFields.size() - 1,
+  // LoopRes bank rows: every superblock-end slot of every pass, per step.
+  LoopResBank = MoeScratchLast + 1,
   Count,
 };
 
@@ -314,6 +316,7 @@ struct TargetRows final {
   switch (tensor) {
   case TargetTensor::Hidden0:
   case TargetTensor::Hidden1:
+  case TargetTensor::LoopResBank:
   case TargetTensor::RopeCos:
   case TargetTensor::RopeSin:
   case TargetTensor::Normalized:
@@ -375,6 +378,7 @@ enum class TargetPhase : uint8_t { Carried, Gdn, Attention, DenseFfn, MoeFfn, Co
   case TargetTensor::Normalized:
   case TargetTensor::GdnOutput:
   case TargetTensor::AttentionOutput:
+  case TargetTensor::LoopResBank:
   case TargetTensor::RopeCos:
   case TargetTensor::RopeSin:
   case TargetTensor::MoeScratch:
