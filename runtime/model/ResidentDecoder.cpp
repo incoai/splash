@@ -84,7 +84,6 @@ struct ResidentDecoder::Sequence final {
         thinking(!request.prompt.empty() && request.prompt.back() == kThink),
         images(!request.images.empty()), scoreTokens(request.scoreTokens.begin(), request.scoreTokens.end()) {
     if (request.thinkingBudget) budget = *request.thinkingBudget;
-    lookup.append(request.prompt);
   }
 
   SamplingParameters sampling;
@@ -113,6 +112,10 @@ struct ResidentDecoder::Sequence final {
 
   bool budgetNear(uint32_t lookahead = 0) const {
     return thinking && budget && generated + lookahead >= budget->tokens;
+  }
+
+  bool stopsThinking(uint32_t token) const {
+    return thinking && (token == kEndThink || (budget && (token == budget->end.back() || token == budget->alsoEnds)));
   }
 
   bool predicts() const {
@@ -159,8 +162,7 @@ struct ResidentDecoder::Sequence final {
   }
 
   void accept(uint32_t token, ModelStepResult &result) {
-    if (token == kEndThink || (thinking && budget && (token == budget->end.back() || token == budget->alsoEnds)))
-      thinking = false;
+    if (token == kEndThink || stopsThinking(token)) thinking = false;
     if (hasPenalties()) ++counts[token];
     result.outputTokens.push_back(token);
     lookup.append(std::span<const uint32_t>(&token, 1));
@@ -519,6 +521,8 @@ StateAdmission ResidentDecoder::resume(const ModelRequest &request) {
   sequence.prefill = static_cast<uint32_t>(request.prompt.size());
   sequence.limit = request.maxNewTokens;
   sequence.pendingToken.reset();
+  sequence.lookup = LookupIndex();
+  sequence.lookup.append(request.prompt);
   // Always keep predictor KV and prevReadout current when a predictor is
   // loaded so cached prefixes can be restored regardless of decoding mode.
   model_.reset(model_.hasPredictor(), lane);
@@ -766,15 +770,16 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
     if (s.predicts() && activeLanes <= 2 && (gpuArgmax || gpuFilter) &&
         !s.budgetNear(NemoChonk::maxExternalProposals + 1) &&
         s.lookup.match().length >= 6u) {
-      const uint32_t usedNow = s.prefill + s.generated - 1;
-      const uint32_t pageCap = static_cast<uint32_t>(item.pageTable.size()) * kv::kPageTokens;
+      const uint32_t usedNow = model_.length(c.lane);
+      const uint32_t pageCap = std::min<uint32_t>(
+          static_cast<uint32_t>(item.pageTable.size()) * kv::kPageTokens, model_.context());
       if (pageCap > usedNow + 1 && s.limit > s.generated) {
         const uint32_t maxFit = std::min({NemoChonk::maxExternalProposals, s.limit - s.generated, pageCap - usedNow - 1});
         auto rawProps = s.lookup.proposals(maxFit);
         std::vector<uint32_t> valid;
         valid.reserve(rawProps.size());
         for (uint32_t t : rawProps) {
-          if (t == kEnd || (s.thinking && t == kEndThink) || !s.tokenAllowed(t)) break;
+          if (t == kEnd || s.stopsThinking(t) || !s.tokenAllowed(t)) break;
           valid.push_back(t);
         }
         if (valid.size() >= 2) {
@@ -853,7 +858,7 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
             // Stop speculation at </think> so the next step runs with the
             // updated non-thinking allowMask (disabling </think>, enabling tools).
             const uint32_t propToken = e.isLookup ? e.lookupTokens[j] : model_.proposal(j, e.lane);
-            if ((s.thinking && next == kEndThink) || next != propToken) {
+            if (s.stopsThinking(next) || next != propToken) {
               s.pendingToken = next;
               break;
             }
@@ -888,8 +893,8 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
               copyBonusLogits = false;
               break;
             }
-            if (s.thinking && *ver.token == kEndThink) {
-              s.pendingToken = kEndThink;
+            if (s.stopsThinking(*ver.token)) {
+              s.pendingToken = *ver.token;
               copyBonusLogits = false;
               break;
             }

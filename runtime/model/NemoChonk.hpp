@@ -89,6 +89,7 @@ public:
   [[nodiscard]] metal::AllocationResult growExpertChunk(const metal::AllocationAdmission &admit);
   uint64_t visionArenaBytes() const noexcept;
   [[nodiscard]] uint32_t lanes() const noexcept;
+  [[nodiscard]] uint32_t context() const noexcept;
   [[nodiscard]] uint32_t poolPages() const noexcept;
   void reset(bool predict = false, uint32_t lane = 0);
   void prepareImages(const ModelRequest &request, uint32_t lane = 0);

@@ -895,6 +895,76 @@ void multiRequestKernels(MetalBackend &backend) {
         }
       }
     }
+    // Verify Q8_0 FP32 projections (r1..r8) and Q8_0 argmax (uniform + mixed row masks + NaN).
+    {
+      constexpr uint32_t qIn = 128u, qOut = 1088u, qBlocks = qIn / 32u;
+      const auto qX = sharedBuffer(backend, 8u * qIn * 2u);
+      const auto qCodes = sharedBuffer(backend, qOut * qIn);
+      const auto qScales = sharedBuffer(backend, qOut * qBlocks * 2u);
+      for (uint32_t i = 0; i < 8u * qIn; ++i) bits(qX)[i] = roundBfloat16(float(int(rng() % 17u) - 8) / 8.0F);
+      auto *qc = static_cast<int8_t *>(qCodes.contents());
+      auto *qs = bits(qScales);
+      for (uint32_t o = 0; o < qOut; ++o) {
+        for (uint32_t b = 0; b < qBlocks; ++b) {
+          qs[o * qBlocks + b] = roundBfloat16(0.02F + 0.003F * float((o + b) % 7u));
+          for (uint32_t k = 0; k < 32u; ++k)
+            qc[o * qIn + b * 32u + k] = static_cast<int8_t>(int((o * 11u + b * 7u + k * 3u) % 25u) - 12);
+        }
+      }
+      const splash::ops::TextMatrix qMat{qCodes, qOut, qIn, qScales};
+      const auto yF32 = sharedBuffer(backend, 8u * qOut * 4u);
+      const auto argIds = sharedBuffer(backend, 8u * 4u);
+      const auto *px = bits(qX);
+      for (uint32_t r : {1u, 4u, 5u, 8u}) {
+        CommandGraph g;
+        ht.project(g, qMat, qX, yF32, r, true);
+        static_cast<void>(backend.submitCommandAsync(g.dispatches()).wait());
+        const auto *got = static_cast<const float *>(yF32.contents());
+        std::array<uint32_t, 8> masks{};
+        for (uint32_t row = 0; row < r; ++row)
+          masks[row] = (row % 2u == 0u) ? TEXT_ALLOW_ALL : (TEXT_ALLOW_MASKED | TEXT_ALLOW_END);
+        // Check uniform mask and mixed per-row masks against the FP32 logits.
+        for (bool mixed : {false, true}) {
+          CommandGraph ga;
+          if (mixed) ht.projectArgmax(ga, qMat, qX, argIds, r, 0u, std::span<const uint32_t>(masks.data(), r));
+          else ht.projectArgmax(ga, qMat, qX, argIds, r, TEXT_ALLOW_ALL);
+          static_cast<void>(backend.submitCommandAsync(ga.dispatches()).wait());
+          const auto *idsOut = static_cast<const uint32_t *>(argIds.contents());
+          for (uint32_t row = 0; row < r; ++row) {
+            const uint32_t mask = mixed ? masks[row] : TEXT_ALLOW_ALL;
+            float bestV = -INFINITY;
+            uint32_t bestC = UINT32_MAX;
+            for (uint32_t o = 0; o < qOut; ++o) {
+              if (row == 0u && !mixed && (o % 37u == 0u)) {
+                float ref = 0.0F;
+                for (uint32_t b = 0; b < qBlocks; ++b) {
+                  const float fsc = widenBfloat16(qs[o * qBlocks + b]);
+                  float dot = 0.0F;
+                  for (uint32_t k = 0; k < 32u; ++k)
+                    dot += widenBfloat16(px[row * qIn + b * 32u + k]) * float(qc[o * qIn + b * 32u + k]);
+                  ref += dot * fsc;
+                }
+                require(std::abs(got[row * qOut + o] - ref) <= 1e-3F * std::max(1.0F, std::abs(ref)),
+                        "Q8 FP32 projection diverged");
+              }
+              if (mask != TEXT_ALLOW_ALL && o < 1000u && o != 2u) continue;
+              const float v = got[row * qOut + o];
+              if (v > bestV) {
+                bestV = v;
+                bestC = o;
+              }
+            }
+            require(idsOut[row] == bestC, "Q8 argmax winner mismatch");
+          }
+        }
+      }
+      // Verify NaN detection in text_project_q8_argmax returns UINT32_MAX sentinel.
+      bits(qX)[0] = 0x7FC0u;
+      CommandGraph gNan;
+      ht.projectArgmax(gNan, qMat, qX, argIds, 1u, TEXT_ALLOW_ALL);
+      static_cast<void>(backend.submitCommandAsync(gNan.dispatches()).wait());
+      require(*static_cast<const uint32_t *>(argIds.contents()) == UINT32_MAX, "Q8 argmax did not catch NaN");
+    }
   }
 }
 
@@ -1433,6 +1503,22 @@ void verifyMixedBatch(MetalBackend &backend, const std::filesystem::path &direct
   model.commit(0);
   model.finishStep(1);
   require(model.length() == 2 && model.length(1) == 2, "mixed batch advanced the wrong lane");
+
+  // External (LookupIndex) proposals: reject simultaneous MTP+external, accept up to 7 external rows.
+  std::array<uint32_t, 6> extTokens{1024u, 2048u, 2049u, 2050u, 2051u, 2052u};
+  NemoChonk::LaneSubmit badExt = {0, extTokens, true, first, 1u, {}, 5u};
+  rejects([&] { static_cast<void>(model.submitBatch({&badExt, 1}, {}).wait()); }, "invalid prediction command",
+          "simultaneous MTP and external proposals accepted");
+  NemoChonk::LaneSubmit extSubmit = {0, extTokens, true, first, 0u, {}, 5u};
+  static_cast<void>(model.submitBatch({&extSubmit, 1}, {}).wait());
+  for (uint32_t i = 0; i <= 5u; ++i) {
+    const auto logits = model.verifiedLogits(i);
+    require(logits.size() == NemoChonk::vocabulary &&
+                std::ranges::all_of(logits, [](float v) { return std::isfinite(v); }),
+            "missing or nonfinite external-proposal logits");
+  }
+  model.commit(3);
+  require(model.length() == 6, "external-proposal commit advanced wrong count");
 }
 
 } // namespace
