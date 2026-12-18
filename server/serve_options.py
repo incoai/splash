@@ -230,6 +230,17 @@ def parse_cache_dir(value):
 # in a folder of its own (mlx/default_t2, mlx/default_t3).
 LOOP_ADAPTER_FILES = ("loop_adapter_mlx.json", "loop_adapter_mlx.safetensors")
 
+# A LoopRes adapter's, as Sabi-Noema-1.5 ships its: the manifest its authors'
+# vLLM plugin reads and the router's weights (server/loopres.py, which checks
+# them), served over a Qwen3.8-27B target.
+LOOPRES_ADAPTER_FILES = ("adapter_config.json", "adapter.safetensors")
+
+# Each kind's files, the Qwen4 loop's first: whichever a folder holds whole
+# names the kind it is, and what a Hub repository's folder must hold to be
+# fetched into the Hub cache (install/hub.py loop_adapter_folder).
+LOOP_ADAPTER_FILE_SETS = (LOOP_ADAPTER_FILES, LOOPRES_ADAPTER_FILES)
+
+
 
 @dataclass(frozen=True)
 class HubLoopAdapter:
@@ -246,7 +257,9 @@ class HubLoopAdapter:
 
 def parse_loop_adapter(value):
     path = Path(value).expanduser().absolute()
-    if value.strip() and (path / LOOP_ADAPTER_FILES[0]).is_file():
+    if value.strip() and any(
+        (path / files[0]).is_file() for files in LOOP_ADAPTER_FILE_SETS
+    ):
         return path
     repo, colon, folder = value.partition(":")
     folder = folder.strip("/")
@@ -258,8 +271,9 @@ def parse_loop_adapter(value):
     ):
         return HubLoopAdapter(repo, folder)
     raise argparse.ArgumentTypeError(
-        "must name a folder holding loop_adapter_mlx.json, or one of a Hub "
-        "repository as OWNER/REPO:FOLDER"
+        "must name a folder holding loop_adapter_mlx.json, or a LoopRes "
+        "adapter's holding adapter_config.json, or one of a Hub repository "
+        "as OWNER/REPO:FOLDER"
     )
 
 
@@ -1167,13 +1181,16 @@ SERVE_OPTIONS = (
             type=parse_loop_adapter,
             default=None,
             metavar="FOLDER",
-            help="a looped Qwen4 adapter's folder (loop_adapter_mlx.json and "
-            ".safetensors, as Looped-Qwen4-35B-A3B ships them), local or of a "
-            "Hub repository as OWNER/REPO:FOLDER, such as "
+            help="a loop adapter's folder, local or of a Hub repository as "
+            "OWNER/REPO:FOLDER: a looped Qwen4's (loop_adapter_mlx.json and "
+            ".safetensors, as Looped-Qwen4-35B-A3B ships them), such as "
             "sliderforthewin/Looped-Qwen4-35B-A3B:mlx/default_t2, which runs "
             "the loop it names over a Qwen4-35B-A3B target: its middle layers "
-            "two or three times a token, with the KV and state of each pass "
-            "(default: none)",
+            "two or three times a token, with the KV and state of each pass; "
+            "or a LoopRes one (adapter_config.json and adapter.safetensors, "
+            "as Sabi-Noema-1.5 ships its), which runs a Qwen3.8-27B target's "
+            "middle layers twice, routing each pass over the residuals before "
+            "it (default: none)",
         ),
         engine=EngineArgument("--loop-adapter"),
         needs="loops",

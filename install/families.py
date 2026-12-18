@@ -160,7 +160,15 @@ class ModelFamily:
 
 
 FAMILIES = (
-    ModelFamily("Qwen3.8-27B", "incoai/Qwen3.8-27B-DFlash2", QWEN, QWEN_SAMPLING),
+    # Its fine-tune Sabi-Noema-1.5 runs a LoopRes adapter's loop
+    # (--loop-adapter, server/loopres.py).
+    ModelFamily(
+        "Qwen3.8-27B",
+        "incoai/Qwen3.8-27B-DFlash2",
+        QWEN,
+        QWEN_SAMPLING,
+        loops=True,
+    ),
     ModelFamily(
         "Qwen3.6-35B-A3B", "incoai/Qwen3.6-35B-A3B-DFlash2", QWEN, QWEN_SAMPLING
     ),
