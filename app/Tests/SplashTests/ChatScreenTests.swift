@@ -992,8 +992,8 @@ extension ChatScreenTests {
         let withSidebar = try await shown()
         state.toggleSidebar()
         let withoutSidebar = try await shown()
-        #expect(withSidebar.count == 5 && withSidebar.allSatisfy { $0 }, "with the sidebar: \(withSidebar)")
-        #expect(withoutSidebar.count == 5 && withoutSidebar.allSatisfy { $0 }, "without the sidebar: \(withoutSidebar)")
+        #expect(withSidebar.count == 6 && withSidebar.allSatisfy { $0 }, "with the sidebar: \(withSidebar)")
+        #expect(withoutSidebar.count == 6 && withoutSidebar.allSatisfy { $0 }, "without the sidebar: \(withoutSidebar)")
     }
 }
 

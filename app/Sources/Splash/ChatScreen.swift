@@ -150,10 +150,11 @@ struct TitlePlace: Equatable {
     let window: CGFloat
 }
 
-/// The toolbar's buttons at its end at their widest, with its gaps: the terminal's, 36 points, and the Server's, 267
-/// with its title at its widest, 220 (`ServerButton`), 8 points apart and from the window's edge, after a flexible
-/// space of at least 8 with a gap of 8 on either side.
-private let toolbarEnd: CGFloat = 8 + 267 + 8 + 36 + 8 + 8 + 8
+/// The toolbar's buttons at its end at their widest, with its gaps: the Server's, 267 with its
+/// title at its widest, 220 (`ServerButton`), the Computer Use button's 36 and the terminal's 36,
+/// 8 points apart and from the window's edge, after a flexible space of at least 8 with a gap of 8
+/// on either side.
+private let toolbarEnd: CGFloat = 8 + 267 + 8 + 36 + 8 + 36 + 8 + 8 + 8
 
 /// The window's least width (`MainView`).
 private let leastWindowWidth: CGFloat = 800

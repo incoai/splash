@@ -482,7 +482,17 @@ def family_names(path: Path) -> list[tuple[str, str]]:
         if isinstance(node, ast.Assign)
         and any(getattr(target, "id", None) == "FAMILIES" for target in node.targets)
     )
-    return [(family.args[0].value, family.args[1].value) for family in families.elts]
+    result = []
+    for family in families.elts:
+        name = family.args[0].value
+        second = family.args[1] if len(family.args) > 1 else None
+        repository = (
+            second.value
+            if isinstance(second, ast.Constant) and isinstance(second.value, str)
+            else ""
+        )
+        result.append((name, repository))
+    return result
 
 
 def family_words(

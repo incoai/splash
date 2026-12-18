@@ -34,7 +34,7 @@ struct MenuBarPanel: View {
                 Text(note).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, 10).padding(.bottom, 6)
             }
-            if server.phase == .ready {
+            if server.phase == .ready && !state.audioMode {
                 totals(server.activity)
             }
             if let download = state.downloadStatus {
@@ -42,7 +42,10 @@ struct MenuBarPanel: View {
             }
             Divider().padding(.horizontal, 8).padding(.vertical, 4)
             PanelRow(title: "Open Server") { show(.server) }
-            PanelRow(title: "Open Chat") { show(.chat) }
+            PanelRow(title: state.audioMode ? "Open Transcription" : "Open Chat") { show(.chat) }
+            PanelRow(title: state.showsComputerUsePanel ? "Hide Computer Use" : "Open Computer Use") {
+                state.toggleComputerUse()
+            }
             Divider().padding(.horizontal, 8).padding(.vertical, 4)
             if !state.installed.isEmpty {
                 // Its rows, as Coding Agents' do, come and go at once, as a menu's items do: the
@@ -74,7 +77,11 @@ struct MenuBarPanel: View {
                 PanelRow(title: "Stop \(state.displayName(of: stop.model))") { state.stop() }
                     .disabled(!stop.enabled)
             }
-            if server.phase == .ready {
+            if server.phase == .ready && state.audioMode {
+                CopyButton(copy: state.copyAPIAddress) { PanelLabel(title: "Copy API Address", indent: true, check: $0) }
+                    .buttonStyle(.hoverFlush)
+            }
+            if server.phase == .ready && !state.audioMode {
                 PanelRow(title: "Coding Agents", open: agents) { agents.toggle() }
                 if agents {
                     // In the window's drawer, which comes forward; a folder is asked for first.

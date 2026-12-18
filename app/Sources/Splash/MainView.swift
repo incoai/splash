@@ -36,6 +36,13 @@ struct MainView: View {
                 ToolbarSpacer(.flexible)
                 if state.available {
                     ToolbarItem {
+                        Button { state.toggleComputerUse() } label: {
+                            Label("Computer Use", systemImage: "cursorarrow.rays")
+                        }
+                        .help("Computer Use (⌘⇧U)")
+                        .disabled(state.audioMode)
+                    }
+                    ToolbarItem {
                         Button { state.toggleDrawer() } label: {
                             Label("Terminal and Logs", systemImage: "terminal")
                         }
@@ -71,7 +78,12 @@ struct MainView: View {
         } else {
             switch state.section {
             case .server: ServerView()
-            case .chat: ChatScreen()
+            case .chat:
+                if state.audioMode {
+                    TranscriptionScreen()
+                } else {
+                    ChatScreen()
+                }
             }
         }
     }
@@ -121,7 +133,9 @@ struct SectionSwitch: View {
 
     var body: some View {
         Segments(selected: state.section, height: 28, pick: { state.section = $0 }, segments: [
-            .init(title: "Chat", value: .chat, help: "Chat with the model that runs (⌘2)"),
+            .init(title: state.audioMode ? "Transcribe" : "Chat", value: .chat,
+                  help: state.audioMode ? "Transcribe audio with the model that runs (⌘2)"
+                    : "Chat with the model that runs (⌘2)"),
         ])
     }
 }
@@ -251,7 +265,7 @@ extension AppState {
     /// Gives the keyboard to the Chat's composer as what had it hides: the drawer, its last
     /// terminal, the sidebar. The Server has nothing to type into; its window keeps it.
     func returnKeyboard() {
-        if section == .chat { draft.focus() }
+        if section == .chat && !audioMode { draft.focus() }
     }
 }
 
@@ -270,7 +284,7 @@ struct SidebarButton: View {
         .buttonStyle(HoverStyle(padding: EdgeInsets(), shape: AnyShape(.circle)))
         .accessibilityLabel(state.showsSidebar ? "Hide Sidebar" : "Show Sidebar")
         .help(state.showsSidebar ? "Hide Sidebar (⌘B)" : "Show Sidebar (⌘B)")
-        .disabled(state.section == .server)
+        .disabled(state.section == .server || state.audioMode)
     }
 }
 
