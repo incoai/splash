@@ -225,7 +225,7 @@ public:
       result.layers.push_back(loadLayer(i));
     }
     result.readout = reader("wide_residual_readout.", "norm.");
-    result.output = matrix("output", NemoChonk::vocabulary, WIDE_WIDTH);
+    result.output = trunkMatrix("output", NemoChonk::vocabulary, WIDE_WIDTH);
     result.draftOutput = draftHead("output", NemoChonk::vocabulary, WIDE_WIDTH);
     const std::string p = "mtp_layers.0.";
     auto norm = [&](const std::string &name) { return tensor(name + ".weight", {WIDE_WIDTH}); };
@@ -1549,7 +1549,7 @@ struct NemoChonk::Impl final {
   static constexpr uint32_t rowBytes = WIDE_WIDTH * 2;
   Weights weights;
   ops::HybridText text;
-  static constexpr uint32_t verifyRows = 1 + predictionDepth;
+  static constexpr uint32_t verifyRows = 1 + maxExternalProposals;
 
   struct ImageRow {
     uint32_t offset, count;
@@ -1779,8 +1779,10 @@ struct NemoChonk::Impl final {
         throw std::invalid_argument("invalid or duplicate NemoChonk lane");
       seenMask |= 1u << item.lane;
       const auto &L = lanes[item.lane];
-      if (L.pending || item.proposals > predictionDepth ||
-          (item.proposals && (!hasPredictor || !L.predict || !L.used || !item.last || item.tokens.size() != 1)))
+      if (L.pending || item.proposals > predictionDepth || item.externalProposals > maxExternalProposals ||
+          (item.proposals && item.externalProposals) ||
+          (item.proposals && (!hasPredictor || !L.predict || !L.used || !item.last || item.tokens.size() != 1)) ||
+          (item.externalProposals && (!L.used || !item.last || item.tokens.size() != 1 + item.externalProposals)))
         throw std::invalid_argument("invalid prediction command");
       if (item.tokens.size() > capacity - totalRows || item.proposals > capacity - totalRows - item.tokens.size())
         throw std::invalid_argument("NemoChonk batch exceeds workspace capacity");
@@ -1806,8 +1808,9 @@ struct NemoChonk::Impl final {
       std::memcpy(targetIdPtr + totalRows, item.tokens.data(), item.tokens.size_bytes());
       L.batchRowOffset = totalRows;
       L.batchRows = rows;
-      L.pending = item.proposals;
-      L.verifyCount = item.last ? (item.proposals + 1) : 0;
+      const uint32_t pendingProps = item.proposals ? item.proposals : item.externalProposals;
+      L.pending = pendingProps;
+      L.verifyCount = item.last ? (pendingProps + 1) : 0;
       L.verifyOffset = 0;
       L.usedGpuArgmax = false;
       L.hasLogits = false;
@@ -2061,7 +2064,7 @@ struct NemoChonk::Impl final {
         for (const auto &item : batch) {
           if (!item.last) continue;
           const auto &L = lanes[item.lane];
-          const uint32_t firstRow = item.proposals ? L.batchRowOffset : (L.batchRowOffset + L.batchRows - 1);
+          const uint32_t firstRow = (item.proposals || item.externalProposals) ? L.batchRowOffset : (L.batchRowOffset + L.batchRows - 1);
           for (uint32_t r = 0; r < L.verifyCount; ++r) idxPtr[outRow++] = firstRow + r;
         }
         text.gatherRows(graph, batchReadout, gatherIndices, draftHidden, totalVerifyRows);

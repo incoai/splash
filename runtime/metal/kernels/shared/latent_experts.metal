@@ -413,6 +413,14 @@ TEXT_PROJECT_Q8(text_project_q8_r1, 1, bfloat, 0)
 TEXT_PROJECT_Q8(text_project_q8_r2, 2, bfloat, 0)
 TEXT_PROJECT_Q8(text_project_q8_r3, 3, bfloat, 0)
 TEXT_PROJECT_Q8(text_project_q8_r4, 4, bfloat, 0)
+TEXT_PROJECT_Q8(text_project_q8_f32_r1, 1, float, 0)
+TEXT_PROJECT_Q8(text_project_q8_f32_r2, 2, float, 0)
+TEXT_PROJECT_Q8(text_project_q8_f32_r3, 3, float, 0)
+TEXT_PROJECT_Q8(text_project_q8_f32_r4, 4, float, 0)
+TEXT_PROJECT_Q8(text_project_q8_f32_r5, 5, float, 0)
+TEXT_PROJECT_Q8(text_project_q8_f32_r6, 6, float, 0)
+TEXT_PROJECT_Q8(text_project_q8_f32_r7, 7, float, 0)
+TEXT_PROJECT_Q8(text_project_q8_f32_r8, 8, float, 0)
 TEXT_PROJECT_Q8(text_project_q8_r5, 5, bfloat, 0)
 TEXT_PROJECT_Q8(text_project_q8_r6, 6, bfloat, 0)
 TEXT_PROJECT_Q8(text_project_q8_r7, 7, bfloat, 0)
@@ -780,6 +788,108 @@ kernel void text_project_argmax(device const bfloat *x [[buffer(0)]], device con
         if (live > 5u) { const uint4 xv = x_base[5u * chunks + j]; a5 += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb); }
         if (live > 6u) { const uint4 xv = x_base[6u * chunks + j]; a6 += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb); }
         if (live > 7u) { const uint4 xv = x_base[7u * chunks + j]; a7 += dot(float4(as_type<bfloat4>(xv.xy)), wa) + dot(float4(as_type<bfloat4>(xv.zw)), wb); }
+      }
+      update_row(0, simd_sum(a0), column);
+      update_row(1, simd_sum(a1), column);
+      update_row(2, simd_sum(a2), column);
+      update_row(3, simd_sum(a3), column);
+      update_row(4, simd_sum(a4), column);
+      if (live > 5u) update_row(5, simd_sum(a5), column);
+      if (live > 6u) update_row(6, simd_sum(a6), column);
+      if (live > 7u) update_row(7, simd_sum(a7), column);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (!sg && lane < live) {
+    float v = sg_val[lane][0];
+    uint idx = sg_idx[lane][0];
+    for (uint s = 1; s < 8; ++s) {
+      const float sv = sg_val[lane][s];
+      const uint si = sg_idx[lane][s];
+      if (sv == INFINITY) {
+        v = INFINITY;
+        idx = UINT_MAX;
+      } else if (v != INFINITY && (sv > v || (sv == v && si < idx))) {
+        v = sv;
+        idx = si;
+      }
+    }
+    best_values[lane * groups + group] = v;
+    best_indices[lane * groups + group] = idx;
+  }
+}
+
+kernel void text_project_q8_argmax(device const bfloat *x [[buffer(0)]], device const uchar *codes [[buffer(1)]],
+                                   device const bfloat *scales [[buffer(2)]], device float *best_values [[buffer(3)]],
+                                   device uint *best_indices [[buffer(4)]], constant TextArgmaxParams &p [[buffer(5)]],
+                                   uint group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+                                   uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float sg_val[8][8];
+  threadgroup uint sg_idx[8][8];
+  const uint blocks = p.inputs / 32u;
+  const uint row_quads = blocks * 4u;
+  const uint live = min(8u, p.rows);
+  const uint groups = (p.outputs + 63u) / 64u;
+  device const uint4 *x_base = reinterpret_cast<device const uint4 *>(x);
+  if (!lane) {
+    for (uint r = 0; r < live; ++r) {
+      sg_val[r][sg] = -INFINITY;
+      sg_idx[r][sg] = UINT_MAX;
+    }
+  }
+  uint any_allow = p.allow_mask;
+  if (!any_allow) {
+    for (uint r = 0; r < live; ++r) any_allow |= p.row_masks[r];
+  }
+  auto update_row = [&](uint r, float val, uint column) {
+    if (!lane) {
+      const uint mask = p.allow_mask ? p.allow_mask : p.row_masks[r];
+      if (!text_token_allowed(column, mask)) return;
+      const float cur = sg_val[r][sg];
+      if (!isfinite(val)) {
+        sg_val[r][sg] = INFINITY;
+        sg_idx[r][sg] = UINT_MAX;
+      } else if (cur != INFINITY && (val > cur || (val == cur && column < sg_idx[r][sg]))) {
+        sg_val[r][sg] = val;
+        sg_idx[r][sg] = column;
+      }
+    }
+  };
+  for (uint k = 0; k < 8; ++k) {
+    const uint column = group * 64u + k * 8u + sg;
+    if (column >= p.outputs) break;
+    if (!text_token_allowed(column, any_allow)) continue;
+    device const uint4 *w = reinterpret_cast<device const uint4 *>(codes + ulong(column) * p.inputs);
+    device const bfloat *s = scales + ulong(column) * blocks;
+    if (live <= 4u) {
+      float a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+      for (uint j = lane; j < blocks; j += 32u) {
+        const uint4 w_lo = w[j * 2u + 0u], w_hi = w[j * 2u + 1u];
+        const float sc = float(s[j]);
+        const uint q0 = j * 4u;
+        a0 += q8_dot_block(x_base + q0, w_lo, w_hi) * sc;
+        if (live > 1u) a1 += q8_dot_block(x_base + row_quads + q0, w_lo, w_hi) * sc;
+        if (live > 2u) a2 += q8_dot_block(x_base + 2u * row_quads + q0, w_lo, w_hi) * sc;
+        if (live > 3u) a3 += q8_dot_block(x_base + 3u * row_quads + q0, w_lo, w_hi) * sc;
+      }
+      update_row(0, simd_sum(a0), column);
+      if (live > 1u) update_row(1, simd_sum(a1), column);
+      if (live > 2u) update_row(2, simd_sum(a2), column);
+      if (live > 3u) update_row(3, simd_sum(a3), column);
+    } else {
+      float a0 = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0, a6 = 0, a7 = 0;
+      for (uint j = lane; j < blocks; j += 32u) {
+        const uint4 w_lo = w[j * 2u + 0u], w_hi = w[j * 2u + 1u];
+        const float sc = float(s[j]);
+        const uint q0 = j * 4u;
+        a0 += q8_dot_block(x_base + q0, w_lo, w_hi) * sc;
+        a1 += q8_dot_block(x_base + row_quads + q0, w_lo, w_hi) * sc;
+        a2 += q8_dot_block(x_base + 2u * row_quads + q0, w_lo, w_hi) * sc;
+        a3 += q8_dot_block(x_base + 3u * row_quads + q0, w_lo, w_hi) * sc;
+        a4 += q8_dot_block(x_base + 4u * row_quads + q0, w_lo, w_hi) * sc;
+        if (live > 5u) a5 += q8_dot_block(x_base + 5u * row_quads + q0, w_lo, w_hi) * sc;
+        if (live > 6u) a6 += q8_dot_block(x_base + 6u * row_quads + q0, w_lo, w_hi) * sc;
+        if (live > 7u) a7 += q8_dot_block(x_base + 7u * row_quads + q0, w_lo, w_hi) * sc;
       }
       update_row(0, simd_sum(a0), column);
       update_row(1, simd_sum(a1), column);
