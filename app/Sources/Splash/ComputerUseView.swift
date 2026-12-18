@@ -57,7 +57,7 @@ struct ComputerUseView: View {
             }
         }
         .padding(12)
-        .background(WindowSizingView())
+        .background(WindowSizingView(trigger: "\(bubble?.id.uuidString ?? "")-\(store.permissions.isReady)-\(store.log.count)"))
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20))
         .overlay { RoundedRectangle(cornerRadius: 20).strokeBorder(.separator) }
         .onAppear { store.refreshPermissions() }
@@ -279,6 +279,9 @@ struct ComputerUseView: View {
 /// Resizes the panel window to the overlay's fitting height, anchored at its top edge, so the
 /// panel is small until a message bubble appears.
 private struct WindowSizingView: NSViewRepresentable {
+    /// Changes whenever the fitting height may have changed, which makes `updateNSView` run.
+    var trigger: String
+
     func makeNSView(context: Context) -> NSView {
         let view = NSView()
         DispatchQueue.main.async { Self.resize(view) }
