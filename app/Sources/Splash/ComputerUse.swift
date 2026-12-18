@@ -213,7 +213,16 @@ enum ComputerAction: Equatable, Sendable {
         case "press_key", "presskey", "key":
             self = .pressKey(try text("key"))
         case "hotkey":
-            self = .hotkey(try text("keys", allowingEmpty: true))
+            // Models sometimes send the shortcut as an array of its parts.
+            if case .array(let parts)? = object["keys"] {
+                let names = parts.compactMap(\.string)
+                guard !names.isEmpty, names.count == parts.count else {
+                    throw ComputerUseError(message: "The hotkey tool needs a shortcut such as “cmd+space”.")
+                }
+                self = .hotkey(names.joined(separator: "+"))
+            } else {
+                self = .hotkey(try text("keys", allowingEmpty: true))
+            }
         case "wait":
             guard let seconds = object["seconds"]?.double else {
                 throw ComputerUseError(message: "The wait tool needs a number of “seconds”.")

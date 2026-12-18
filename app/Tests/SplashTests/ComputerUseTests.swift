@@ -373,6 +373,9 @@ struct ComputerUseTests {
         let into = try ComputerAction(name: "type_into", arguments: #"{"x":3,"y":4,"text":"hello"}"#)
         #expect(into == .typeInto(x: 3, y: 4, text: "hello"))
         #expect(try ComputerAction(name: "read_ui", arguments: "{}") == .readUI)
+        // A model may send the shortcut as an array of its parts.
+        #expect(try ComputerAction(name: "hotkey", arguments: #"{"keys":["cmd","space"]}"#) == .hotkey("cmd+space"))
+        #expect(try ComputerAction(name: "hotkey", arguments: #"{"keys":"cmd+space"}"#) == .hotkey("cmd+space"))
         #expect(SystemActionExecutor.interfaceLine(role: "AXButton", label: "Save", x: 10, y: 20, width: 30, height: 12)
             == "Button “Save” at (10, 20) size 30×12")
     }
