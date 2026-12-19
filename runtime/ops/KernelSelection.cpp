@@ -553,7 +553,7 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
   // each expert's routes are one tile and its weights are read once, where
   // 8-row tiles read them again for each further 8 routes (a block's rows
   // route alike).
-  config.narrowRows = calibration.moe.narrowRows;
+  config.narrowRows = shape.ungatedRelu2 ? 0 : calibration.moe.narrowRows;
   config.expertTile = step == StepKind::Decode && rows > uint32_t(MoeExpertTile::M8) && rows <= config.narrowRows
                           ? MoeExpertTile::M16
                       : routes <= shape.experts ? MoeExpertTile::M8
@@ -579,7 +579,8 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
                  ? 2
                  : 1;
     };
-    config.gateUpPartitions = partitions(shape.expertIntermediateSize / GGUF_STAGED_COLUMNS);
+    config.gateUpPartitions = partitions(shape.expertIntermediateSize /
+                                         (shape.ungatedRelu2 ? GGUF_TILE_COLUMNS : GGUF_STAGED_COLUMNS));
     config.downPartitions = partitions(shape.hiddenSize / GGUF_TILE_COLUMNS);
   }
   // A decode step of at most the decode tiles' rows (kMaximumDecodeTileRows,
@@ -620,7 +621,7 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
   // chained against the law's apart, Flash-Next's 8-row step on a 16-core M5
   // Pro: 0.67 and 0.80 ms less (pooled and random routes).
   const bool chainable = chaining == MoeChaining::On && step == StepKind::Decode && rows <= kMaximumDecodeTileRows &&
-                         !config.int8Passes &&
+                         !config.int8Passes && !shape.ungatedRelu2 &&
                          (config.expertTile == MoeExpertTile::M16 || config.expertTile == MoeExpertTile::M32 ||
                           (config.expertTile == MoeExpertTile::M8 && rows <= uint32_t(MoeExpertTile::M32))) &&
                          shape.hiddenSize / GGUF_TILE_COLUMNS <= MOE_CHAINED_MAX_DOWN_COLUMNS;
@@ -636,6 +637,11 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
     config.chainedPasses = false;
     config.gateUpPartitions = config.downPartitions = 1;
     if (config.expertTile == MoeExpertTile::M8) config.expertTile = MoeExpertTile::M16;
+  }
+  if (shape.ungatedRelu2) {
+    config.narrowRows = 0;
+    config.int8Passes = false;
+    config.chainedPasses = false;
   }
   return config;
 }

@@ -22,11 +22,11 @@ template <class Family> [[nodiscard]] ops::GdnShape gdnShape(const Family &famil
           family.convolutionDimension, family.packedGdnWidth, family.gdnSigmoidGate};
 }
 
-// Each family's GDN shape, of the families with GDN layers.
+// Each family's GDN shape, of the families with GDN layers (excluding Mamba-2).
 [[nodiscard]] inline std::vector<ops::GdnShape> familyGdnShapes() {
   std::vector<ops::GdnShape> shapes;
   model::forEachFamily([&](const auto &family) {
-    if (!family.gdnLayerCount()) return;
+    if (!family.gdnLayerCount() || family.mamba2StateDimension != 0) return;
     const ops::GdnShape shape = gdnShape(family);
     if (std::find(shapes.begin(), shapes.end(), shape) == shapes.end()) shapes.push_back(shape);
   });
@@ -129,7 +129,9 @@ template <class Runs> [[nodiscard]] std::vector<bool> normsOfFamilies(Runs runs)
 }
 // The norms the families of a GDN shape store.
 [[nodiscard]] inline std::vector<bool> familyNorms(const ops::GdnShape &shape) {
-  return normsOfFamilies([&](const auto &family) { return family.gdnLayerCount() && gdnShape(family) == shape; });
+  return normsOfFamilies([&](const auto &family) {
+    return family.gdnLayerCount() && family.mamba2StateDimension == 0 && gdnShape(family) == shape;
+  });
 }
 // The norms the families of an attention geometry store, of those whose
 // layers attend through the shared attention.

@@ -47,7 +47,8 @@ std::vector<std::span<std::byte>> stateSpans(const MetalBuffer &cell, uint64_t c
   std::vector<std::span<std::byte>> spans;
   if (cellBytes)
     spans.emplace_back(static_cast<std::byte *>(writableContents(cell, "state IO")), cellBytes);
-  spans.emplace_back(static_cast<std::byte *>(writableContents(window, "state IO")), window.sizeBytes());
+  if (window)
+    spans.emplace_back(static_cast<std::byte *>(writableContents(window, "state IO")), window.sizeBytes());
   return spans;
 }
 
@@ -715,8 +716,9 @@ QwenStateStorage::snapshotToDisk(uint32_t index, std::function<void()> completio
         code(true, current(index), cached);
         roundToCodes(current(index), cached);
         const MetalBuffer &from = window(index);
-        std::memcpy(staged.data() + layout_.target.cachedCellBytes(), writableContents(from, "context window"),
-                    from.sizeBytes());
+        if (from)
+          std::memcpy(staged.data() + layout_.target.cachedCellBytes(), writableContents(from, "context window"),
+                      from.sizeBytes());
       },
       layout_, source.metadata.lengths, std::move(completion));
 }
@@ -893,14 +895,14 @@ void QwenStateStorage::validateLengths(const QwenLogicalLengths &lengths,
   }
   if (cacheSnapshot &&
       (!lengths.targetTokens ||
-       !lengths.hasCompleteDraftWindow(ExecutionLimits::draftContextTokens) ||
+       (layout_.draft.present() && !lengths.hasCompleteDraftWindow(ExecutionLimits::draftContextTokens)) ||
        lengths.targetTokens % kv::kPageTokens)) {
     throw std::invalid_argument(
         "composite snapshot requires equal page-aligned committed lengths");
   }
   // Prefill keeps the window with the rings, and so does decode where it
   // captures states.
-  if (cacheSnapshot && !lengths.hasCurrentContextWindow())
+  if (cacheSnapshot && layout_.draft.present() && !lengths.hasCurrentContextWindow())
     throw std::logic_error("a composite snapshot needs the context window of its draft rings");
 }
 

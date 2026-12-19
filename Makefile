@@ -271,6 +271,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/ops/Trellis.cpp \
 	runtime/ops/Lora.cpp \
 	runtime/ops/KernelSelection.cpp \
+	runtime/ops/Mamba2.cpp \
 	runtime/ops/MoE.cpp \
 	runtime/ops/Normalization.cpp \
 	runtime/ops/HyperConnection.cpp \
@@ -346,6 +347,10 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/Inkling2LoopSafetensors.cpp \
 	runtime/model/Inkling2LoopSteps.cpp \
 	runtime/model/Inkling2LoopTarget.cpp \
+	runtime/model/NemotronH.cpp \
+	runtime/model/NemotronHGguf.cpp \
+	runtime/model/NemotronHSafetensors.cpp \
+	runtime/model/NemotronHTarget.cpp \
 	runtime/model/InklingVision.cpp \
 	runtime/model/QwenVision.cpp \
 	runtime/model/VisionPreparation.cpp \

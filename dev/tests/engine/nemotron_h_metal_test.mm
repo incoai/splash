@@ -1,0 +1,1197 @@
+// Nemotron-H (Nemotron-Labs-Cascade-3-30B-A3B) Metal GPU numerical parity and
+// synthetic end-to-end target/runtime tests against exact FP64 CPU references
+// matching Hugging Face modeling_nemotron_h.py:
+// 1. Mamba-2 prefill scan + grouped RMSNorm (norm_before_gate=False, eps=1e-5)
+//    and chunked-prefill invariance on Cascade-3's exact geometry
+//    (groups=8, heads=64, head_dim=64, state_dim=128).
+// 2. Mamba-2 multi-lane batched decode + pending-path tape fold + prefix-cache
+//    state fold (Mamba2::addDecode, Mamba2::addFold).
+// 3. Ungated ReLU^2 MoE (128 experts, top-6 biased sigmoid router scaled by
+//    2.5, non-256-aligned hidden width) + MoE::addReluSquared.
+// 4. NoPE unnormed 32Q/2KV/128D PagedAttention (BF16 and INT8 KV) + eps=1e-5
+//    RMSNorm (width=2688, staged and streaming paths).
+// 5. End-to-end synthetic 3-layer ("ME*") NemotronHTarget + draftless Runtime
+//    loaded from a Hugging Face safetensors checkpoint (BF16 A_log, per-expert
+//    experts.{e}.{up,down}_proj, F32 e_score_correction_bias) through prefill,
+//    chunked prefill, and multi-step draftless decode against full-model FP64
+//    CPU logits.
+
+#include "HostKvExtents.hpp"
+#include "LinearNumerics.hpp"
+#include "MoeFixture.hpp"
+#include "TestBuffers.hpp"
+#include "TestChecks.hpp"
+#include "TestCheckpoint.hpp"
+#include "TestFiles.hpp"
+#include "engine/MemoryGovernor.hpp"
+#include "engine/Types.hpp"
+#include "metal/CommandGraph.hpp"
+#include "metal/MetalBackend.hpp"
+#include "metal/abi/ExecutionGeometry.h"
+#include "metal/abi/Mamba2.h"
+#include "model/Bfloat16.hpp"
+#include "model/ModelDescriptor.hpp"
+#include "model/ModelFactory.hpp"
+#include "model/NemotronH.hpp"
+#include "model/QwenState.hpp"
+#include "model/Runtime.hpp"
+#include "model/RuntimeInstrumentation.hpp"
+#include "model/SafetensorsCheckpoint.hpp"
+#include "model/SafetensorsImage.hpp"
+#include "model/SafetensorsTarget.hpp"
+#include "model/WeightImages.hpp"
+#include "ops/ExecutionPlans.hpp"
+#include "ops/LaneRows.hpp"
+#include "ops/Linear.hpp"
+#include "ops/Mamba2.hpp"
+#include "ops/MoE.hpp"
+#include "ops/Normalization.hpp"
+#include "ops/PageStorage.hpp"
+#include "ops/PagedAttention.hpp"
+
+#import <Foundation/Foundation.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <limits>
+#include <memory>
+#include <numeric>
+#include <random>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace splash;
+using namespace splash::engine;
+using splash::metal::BufferStorage;
+using splash::metal::CommandGraph;
+using splash::metal::MetalBackend;
+using splash::metal::MetalBuffer;
+using splash::test::bf16ToFloat;
+using splash::test::floatToBf16;
+using splash::test::require;
+
+class Random final {
+public:
+  explicit Random(uint64_t seed) : state_(seed) {}
+  uint32_t next() {
+    state_ = state_ * 6364136223846793005ULL + 1442695040888963407ULL;
+    return static_cast<uint32_t>(state_ >> 33);
+  }
+  float unit() { return static_cast<float>(next() & 0xFFFFFFu) / 8388608.0F - 1.0F; }
+  float scaled(float s) { return unit() * s; }
+
+private:
+  uint64_t state_;
+};
+
+double silu(double x) { return x / (1.0 + std::exp(-x)); }
+double softplus(double x) {
+  if (x > 20.0) return x;
+  if (x < -80.0) return 0.0;
+  return std::log(1.0 + std::exp(x));
+}
+double sigmoid(double x) { return 1.0 / (1.0 + std::exp(-x)); }
+double bf16Round(double x) { return bf16ToFloat(floatToBf16(static_cast<float>(x))); }
+
+MetalBuffer zeroBuf(MetalBackend &backend, uint64_t bytes, const char *label) {
+  MetalBuffer buf = backend.allocateBuffer(std::max<uint64_t>(bytes, 16), BufferStorage::Shared, label);
+  std::memset(buf.contents(), 0, buf.sizeBytes());
+  return buf;
+}
+
+template <class T>
+MetalBuffer uploadVec(MetalBackend &backend, const std::vector<T> &values, const char *label) {
+  MetalBuffer buf = backend.allocateBuffer(values.size() * sizeof(T), BufferStorage::Shared, label);
+  std::memcpy(buf.contents(), values.data(), values.size() * sizeof(T));
+  return buf;
+}
+
+void runGraph(MetalBackend &backend, const CommandGraph &graph) {
+  (void)backend.submitCommandAsync(graph.dispatches()).wait();
+}
+
+// ---- Exact FP64 CPU reference for NemotronHMamba2Mixer ----------------------
+
+struct CpuMamba2Weights final {
+  ops::Mamba2Shape shape;
+  std::vector<float> convW;   // [convDim, 4]
+  std::vector<float> convB;   // [convDim]
+  std::vector<float> a;       // [heads], already -exp(A_log)
+  std::vector<float> dtBias;  // [heads]
+  std::vector<float> d;       // [heads]
+  std::vector<float> norm;    // [inner]
+};
+
+struct CpuMamba2State final {
+  std::vector<uint16_t> conv; // [3, convDim] bf16
+  std::vector<double> rec;    // [heads, P, N] fp64
+};
+
+struct CpuMamba2StepOut final {
+  std::vector<double> yGated;       // [inner]
+  std::vector<uint16_t> rawXbc;     // [convDim]
+  std::vector<double> bAct;         // [groups * N]
+  std::vector<double> xAct;         // [inner]
+  std::vector<double> decay;        // [heads]
+  std::vector<double> dt;           // [heads]
+};
+
+CpuMamba2StepOut cpuMamba2Step(const CpuMamba2Weights &w, const uint16_t *packedRow, CpuMamba2State &state) {
+  const uint32_t groups = w.shape.groups, heads = w.shape.heads;
+  const uint32_t P = w.shape.headDimension, N = w.shape.stateDimension;
+  const uint32_t inner = w.shape.innerSize(), convDim = w.shape.convolutionDimension();
+  const uint32_t headsPerGroup = heads / groups;
+  const uint16_t *zRow = packedRow;
+  const uint16_t *xbcRow = packedRow + inner;
+  const uint16_t *dtRow = packedRow + inner + convDim;
+
+  CpuMamba2StepOut out;
+  out.rawXbc.assign(xbcRow, xbcRow + convDim);
+  std::vector<double> convAct(convDim);
+  for (uint32_t ch = 0; ch < convDim; ++ch) {
+    const double h0 = bf16ToFloat(state.conv[0 * convDim + ch]);
+    const double h1 = bf16ToFloat(state.conv[1 * convDim + ch]);
+    const double h2 = bf16ToFloat(state.conv[2 * convDim + ch]);
+    const double raw = bf16ToFloat(xbcRow[ch]);
+    const double acc = double(w.convW[ch * 4 + 0]) * h0 + double(w.convW[ch * 4 + 1]) * h1 +
+                       double(w.convW[ch * 4 + 2]) * h2 + double(w.convW[ch * 4 + 3]) * raw + double(w.convB[ch]);
+    convAct[ch] = silu(acc);
+    state.conv[0 * convDim + ch] = state.conv[1 * convDim + ch];
+    state.conv[1 * convDim + ch] = state.conv[2 * convDim + ch];
+    state.conv[2 * convDim + ch] = xbcRow[ch];
+  }
+
+  out.xAct.assign(convAct.begin(), convAct.begin() + inner);
+  out.bAct.assign(convAct.begin() + inner, convAct.begin() + inner + groups * N);
+  const double *cAct = convAct.data() + inner + groups * N;
+
+  out.yGated.resize(inner);
+  out.dt.resize(heads);
+  out.decay.resize(heads);
+  for (uint32_t h = 0; h < heads; ++h) {
+    const uint32_t g = h / headsPerGroup;
+    const double dt = softplus(double(bf16ToFloat(dtRow[h])) + double(w.dtBias[h]));
+    const double decay = std::exp(dt * double(w.a[h]));
+    out.dt[h] = dt;
+    out.decay[h] = decay;
+    for (uint32_t p = 0; p < P; ++p) {
+      const double xVal = out.xAct[h * P + p];
+      const double dx = dt * xVal;
+      double acc = 0.0;
+      double *sRow = state.rec.data() + (uint64_t{h} * P + p) * N;
+      for (uint32_t n = 0; n < N; ++n) {
+        sRow[n] = sRow[n] * decay + dx * out.bAct[g * N + n];
+        acc += sRow[n] * cAct[g * N + n];
+      }
+      const double yRaw = acc + double(w.d[h]) * xVal;
+      out.yGated[h * P + p] = yRaw * silu(double(bf16ToFloat(zRow[h * P + p])));
+    }
+  }
+  return out;
+}
+
+void cpuMamba2Fold(const ops::Mamba2Shape &shape, const CpuMamba2StepOut &row, CpuMamba2State &state) {
+  const uint32_t groups = shape.groups, heads = shape.heads;
+  const uint32_t P = shape.headDimension, N = shape.stateDimension;
+  const uint32_t convDim = shape.convolutionDimension(), headsPerGroup = heads / groups;
+  for (uint32_t ch = 0; ch < convDim; ++ch) {
+    state.conv[0 * convDim + ch] = state.conv[1 * convDim + ch];
+    state.conv[1 * convDim + ch] = state.conv[2 * convDim + ch];
+    state.conv[2 * convDim + ch] = row.rawXbc[ch];
+  }
+  for (uint32_t h = 0; h < heads; ++h) {
+    const uint32_t g = h / headsPerGroup;
+    const double decay = row.decay[h], dt = row.dt[h];
+    for (uint32_t p = 0; p < P; ++p) {
+      const double dx = dt * row.xAct[h * P + p];
+      double *sRow = state.rec.data() + (uint64_t{h} * P + p) * N;
+      for (uint32_t n = 0; n < N; ++n) sRow[n] = sRow[n] * decay + dx * row.bAct[g * N + n];
+    }
+  }
+}
+
+std::vector<double> cpuGroupNorm(const std::vector<double> &y, const std::vector<float> &normW, uint32_t rows,
+                                 const ops::Mamba2Shape &shape, double eps) {
+  const uint32_t groups = shape.groups, gw = shape.normWidth(), inner = shape.innerSize();
+  std::vector<double> out(uint64_t{rows} * inner);
+  for (uint32_t r = 0; r < rows; ++r) {
+    for (uint32_t g = 0; g < groups; ++g) {
+      const uint64_t base = uint64_t{r} * inner + uint64_t{g} * gw;
+      double sumSq = 0.0;
+      for (uint32_t i = 0; i < gw; ++i) sumSq += y[base + i] * y[base + i];
+      const double inv = 1.0 / std::sqrt(sumSq / double(gw) + eps);
+      for (uint32_t i = 0; i < gw; ++i) out[base + i] = y[base + i] * inv * double(normW[uint64_t{g} * gw + i]);
+    }
+  }
+  return out;
+}
+
+CpuMamba2Weights makeMamba2Weights(Random &rng, const ops::Mamba2Shape &shape) {
+  CpuMamba2Weights w;
+  w.shape = shape;
+  w.convW.resize(uint64_t{shape.convolutionDimension()} * 4);
+  w.convB.resize(shape.convolutionDimension());
+  w.a.resize(shape.heads);
+  w.dtBias.resize(shape.heads);
+  w.d.resize(shape.heads);
+  w.norm.resize(shape.innerSize());
+  for (float &v : w.convW) v = rng.scaled(0.25F);
+  for (float &v : w.convB) v = rng.scaled(0.15F);
+  for (float &v : w.a) v = -std::exp(rng.scaled(1.5F));
+  for (float &v : w.dtBias) v = rng.scaled(1.0F) - 1.5F;
+  for (float &v : w.d) v = 0.5F + rng.scaled(0.4F);
+  for (float &v : w.norm) v = 0.8F + rng.scaled(0.3F);
+  return w;
+}
+
+ops::Mamba2Weights uploadMamba2Weights(MetalBackend &backend, const CpuMamba2Weights &w) {
+  return {uploadVec(backend, w.convW, "m2-convW"), uploadVec(backend, w.convB, "m2-convB"),
+          uploadVec(backend, w.a, "m2-a"),         uploadVec(backend, w.dtBias, "m2-dtBias"),
+          uploadVec(backend, w.d, "m2-d"),         uploadVec(backend, w.norm, "m2-norm")};
+}
+
+// ---- Test 1: Mamba-2 prefill + grouped RMSNorm + chunked invariance ---------
+
+void testMamba2PrefillAndNorm(MetalBackend &backend) {
+  const ops::Mamba2Shape shape{8, 64, 64, 128};
+  Random rng(0xCA5CADE3ULL);
+  const CpuMamba2Weights cpuW = makeMamba2Weights(rng, shape);
+  const ops::Mamba2Weights gpuW = uploadMamba2Weights(backend, cpuW);
+  const uint32_t convDim = shape.convolutionDimension(), inner = shape.innerSize(), packedW = shape.packedWidth();
+  const uint64_t recCount = uint64_t{shape.heads} * shape.headDimension * shape.stateDimension;
+
+  for (const uint32_t tokens : {1U, 3U, 7U, 13U}) {
+    const uint32_t rowBegin = tokens == 7U ? 2U : 0U;
+    const uint32_t totalRows = rowBegin + tokens;
+    std::vector<uint16_t> packed(uint64_t{totalRows} * packedW);
+    for (uint16_t &v : packed) v = floatToBf16(rng.scaled(0.6F));
+
+    CpuMamba2State initState;
+    initState.conv.resize(3ULL * convDim);
+    for (uint16_t &v : initState.conv) v = floatToBf16(rng.scaled(0.4F));
+    initState.rec.resize(recCount);
+    std::vector<float> recInF32(recCount);
+    for (uint64_t i = 0; i < recCount; ++i) {
+      recInF32[i] = rng.scaled(0.3F);
+      initState.rec[i] = recInF32[i];
+    }
+
+    CpuMamba2State cpuState = initState;
+    std::vector<double> cpuY(uint64_t{totalRows} * inner, 0.0);
+    for (uint32_t t = 0; t < tokens; ++t) {
+      const uint32_t row = rowBegin + t;
+      const CpuMamba2StepOut step = cpuMamba2Step(cpuW, packed.data() + uint64_t{row} * packedW, cpuState);
+      std::copy(step.yGated.begin(), step.yGated.end(), cpuY.begin() + uint64_t{row} * inner);
+    }
+    const std::vector<double> cpuNorm = cpuGroupNorm(cpuY, cpuW.norm, totalRows, shape, SPLASH_RMS_EPSILON_E5);
+
+    MetalBuffer gpuPacked = uploadVec(backend, packed, "m2-packed");
+    MetalBuffer gpuConvIn = uploadVec(backend, initState.conv, "m2-convIn");
+    MetalBuffer gpuRecIn = uploadVec(backend, recInF32, "m2-recIn");
+    MetalBuffer gpuConvOut = zeroBuf(backend, initState.conv.size() * 2, "m2-convOut");
+    MetalBuffer gpuRecOut = zeroBuf(backend, recCount * 4, "m2-recOut");
+    MetalBuffer gpuY = zeroBuf(backend, uint64_t{totalRows} * inner * 4, "m2-y");
+    MetalBuffer gpuHidden = zeroBuf(backend, uint64_t{totalRows} * inner * 2, "m2-hidden");
+
+    CommandGraph graph;
+    ops::Mamba2::addPrefill(graph, gpuPacked, gpuW, {gpuConvIn, gpuRecIn, gpuConvOut, gpuRecOut}, gpuY, rowBegin,
+                            tokens, shape);
+    ops::Mamba2::addGroupNorm(graph, gpuY, gpuW.norm, gpuHidden, totalRows, SPLASH_RMS_EPSILON_E5, shape);
+    runGraph(backend, graph);
+
+    // Conv history must match bit-for-bit.
+    require(std::memcmp(gpuConvOut.contents(), cpuState.conv.data(), cpuState.conv.size() * 2) == 0,
+            "Mamba-2 prefill conv history mismatch for tokens=" + std::to_string(tokens));
+
+    // FP32 recurrent state and gated outputs.
+    const auto *gotRec = static_cast<const float *>(gpuRecOut.contents());
+    double maxRecErr = 0.0;
+    for (uint64_t i = 0; i < recCount; ++i) {
+      require(std::isfinite(gotRec[i]), "Mamba-2 prefill recurrent state non-finite");
+      maxRecErr = std::max(maxRecErr, std::fabs(double(gotRec[i]) - cpuState.rec[i]));
+    }
+    require(maxRecErr < 1e-4, "Mamba-2 prefill recurrent state error too large: " + std::to_string(maxRecErr));
+
+    const auto *gotY = static_cast<const float *>(gpuY.contents());
+    double maxYErr = 0.0;
+    for (uint64_t i = uint64_t{rowBegin} * inner; i < uint64_t{totalRows} * inner; ++i) {
+      require(std::isfinite(gotY[i]), "Mamba-2 prefill y non-finite");
+      maxYErr = std::max(maxYErr, std::fabs(double(gotY[i]) - cpuY[i]));
+    }
+    require(maxYErr < 2e-4, "Mamba-2 prefill y error too large: " + std::to_string(maxYErr));
+
+    // Grouped RMSNorm BF16 output.
+    const auto *gotHidden = static_cast<const uint16_t *>(gpuHidden.contents());
+    for (uint64_t i = uint64_t{rowBegin} * inner; i < uint64_t{totalRows} * inner; ++i) {
+      const double got = bf16ToFloat(gotHidden[i]), ref = cpuNorm[i];
+      const double tol = std::max(std::fabs(ref) * 0.015625, 2e-3);
+      require(std::fabs(got - ref) <= tol,
+              "Mamba-2 group norm mismatch at " + std::to_string(i) + ": got " + std::to_string(got) + " ref " +
+                  std::to_string(ref));
+    }
+
+    // Chunked prefill invariance for tokens == 13 (5 + 8).
+    if (tokens == 13U) {
+      MetalBuffer midConv = zeroBuf(backend, initState.conv.size() * 2, "m2-midConv");
+      MetalBuffer midRec = zeroBuf(backend, recCount * 4, "m2-midRec");
+      MetalBuffer splitConv = zeroBuf(backend, initState.conv.size() * 2, "m2-splitConv");
+      MetalBuffer splitRec = zeroBuf(backend, recCount * 4, "m2-splitRec");
+      MetalBuffer splitY = zeroBuf(backend, uint64_t{totalRows} * inner * 4, "m2-splitY");
+      CommandGraph g;
+      ops::Mamba2::addPrefill(g, gpuPacked, gpuW, {gpuConvIn, gpuRecIn, midConv, midRec}, splitY, 0, 5, shape);
+      ops::Mamba2::addPrefill(g, gpuPacked, gpuW, {midConv, midRec, splitConv, splitRec}, splitY, 5, 8, shape);
+      runGraph(backend, g);
+      require(std::memcmp(splitConv.contents(), gpuConvOut.contents(), initState.conv.size() * 2) == 0,
+              "Mamba-2 chunked prefill conv state diverged");
+      const auto *sRec = static_cast<const float *>(splitRec.contents());
+      const auto *sY = static_cast<const float *>(splitY.contents());
+      for (uint64_t i = 0; i < recCount; ++i)
+        require(std::fabs(sRec[i] - gotRec[i]) < 1e-5F, "Mamba-2 chunked prefill recurrent state diverged");
+      for (uint64_t i = 0; i < uint64_t{totalRows} * inner; ++i)
+        require(std::fabs(sY[i] - gotY[i]) < 1e-5F, "Mamba-2 chunked prefill y diverged");
+    }
+  }
+  std::cout << "PASS Mamba-2 prefill, grouped RMSNorm (eps=1e-5), and chunked invariance\n";
+}
+
+// ---- Test 2: Mamba-2 batched decode + pending-path fold + prefix fold -------
+
+void testMamba2DecodeAndFold(MetalBackend &backend) {
+  const ops::Mamba2Shape shape{8, 64, 64, 128};
+  Random rng(0xDEC0DE55ULL);
+  const uint32_t layers = 2, lanes = 3;
+  const std::array<CpuMamba2Weights, 2> cpuW{makeMamba2Weights(rng, shape), makeMamba2Weights(rng, shape)};
+  const std::array<ops::Mamba2Weights, 2> gpuW{uploadMamba2Weights(backend, cpuW[0]),
+                                               uploadMamba2Weights(backend, cpuW[1])};
+  const uint32_t convDim = shape.convolutionDimension(), inner = shape.innerSize(), packedW = shape.packedWidth();
+  const uint64_t recCount = uint64_t{shape.heads} * shape.headDimension * shape.stateDimension;
+
+  model::GdnStateLayout layout{.layers = layers,
+                               .convolutionHistory = SPLASH_GDN_CONVOLUTION_TAPS - 1,
+                               .convolutionChannels = convDim,
+                               .recurrentGroups = shape.heads,
+                               .recurrentRows = shape.headDimension,
+                               .recurrentColumns = shape.stateDimension,
+                               .format = ops::GdnStateFormat::Float32,
+                               .cachedCodes = false};
+  const ops::GdnStateStrides strides = layout.strides();
+  const uint64_t cellBytes = layout.cellBytes();
+  const uint64_t layerTapeBytes = ops::mamba2TapeLayerBytes(shape);
+  const uint64_t slotTapeBytes = uint64_t{layers} * layerTapeBytes;
+
+  // Per-lane ping-pong cells (parity 0 -> parity 1 -> parity 0) + tape (2 slots per lane).
+  std::array<MetalBuffer, lanes> cellA, cellB;
+  std::array<std::array<CpuMamba2State, layers>, lanes> cpuCommitted;
+  for (uint32_t l = 0; l < lanes; ++l) {
+    cellA[l] = zeroBuf(backend, cellBytes, "m2-cellA");
+    cellB[l] = zeroBuf(backend, cellBytes, "m2-cellB");
+    auto *base = static_cast<uint8_t *>(cellA[l].contents());
+    for (uint32_t ly = 0; ly < layers; ++ly) {
+      cpuCommitted[l][ly].conv.resize(3ULL * convDim);
+      cpuCommitted[l][ly].rec.resize(recCount);
+      auto *cPtr = reinterpret_cast<uint16_t *>(base + uint64_t{ly} * strides.convolutionLayerBytes);
+      auto *rPtr = reinterpret_cast<float *>(base + strides.convolutionStateBytes +
+                                             uint64_t{ly} * strides.recurrentLayerBytes);
+      for (uint64_t i = 0; i < 3ULL * convDim; ++i) {
+        cPtr[i] = floatToBf16(rng.scaled(0.35F));
+        cpuCommitted[l][ly].conv[i] = cPtr[i];
+      }
+      for (uint64_t i = 0; i < recCount; ++i) {
+        rPtr[i] = rng.scaled(0.25F);
+        cpuCommitted[l][ly].rec[i] = rPtr[i];
+      }
+    }
+  }
+  MetalBuffer tape = zeroBuf(backend, uint64_t{lanes} * 2 * slotTapeBytes, "m2-tape");
+
+  // Step 1: lane rows = {1, 2, 4}, totalRows = 7, pendingPath = {0, 0, 0}.
+  const std::array<SplashLaneRows, lanes> laneRows1{{{0, 1}, {1, 2}, {3, 4}}};
+  const uint32_t totalRows1 = 7;
+  MetalBuffer gpuLaneRows1 =
+      uploadVec(backend, std::vector<SplashLaneRows>(laneRows1.begin(), laneRows1.end()), "m2-lr1");
+
+  std::array<std::array<std::vector<CpuMamba2StepOut>, layers>, lanes> step1Trace;
+  std::array<std::vector<uint16_t>, layers> packed1;
+  std::array<std::vector<double>, layers> cpuY1;
+  for (uint32_t ly = 0; ly < layers; ++ly) {
+    packed1[ly].resize(uint64_t{totalRows1} * packedW);
+    for (uint16_t &v : packed1[ly]) v = floatToBf16(rng.scaled(0.5F));
+    cpuY1[ly].resize(uint64_t{totalRows1} * inner);
+    for (uint32_t l = 0; l < lanes; ++l) {
+      CpuMamba2State cur = cpuCommitted[l][ly];
+      for (uint32_t t = 0; t < laneRows1[l].rows; ++t) {
+        const uint32_t row = laneRows1[l].first + t;
+        CpuMamba2StepOut s = cpuMamba2Step(cpuW[ly], packed1[ly].data() + uint64_t{row} * packedW, cur);
+        std::copy(s.yGated.begin(), s.yGated.end(), cpuY1[ly].begin() + uint64_t{row} * inner);
+        step1Trace[l][ly].push_back(std::move(s));
+      }
+    }
+  }
+
+  for (uint32_t ly = 0; ly < layers; ++ly) {
+    MetalBuffer gpuPacked = uploadVec(backend, packed1[ly], "m2-d1-packed");
+    MetalBuffer gpuY = zeroBuf(backend, uint64_t{totalRows1} * inner * 4, "m2-d1-y");
+    std::array<uint64_t, lanes> pendTape{}, stepTape{};
+    std::array<uint32_t, lanes> pendPath{0, 0, 0};
+    for (uint32_t l = 0; l < lanes; ++l) {
+      pendTape[l] = (uint64_t{l} * 2 + 1) * slotTapeBytes;
+      stepTape[l] = (uint64_t{l} * 2 + 0) * slotTapeBytes;
+    }
+    CommandGraph g;
+    ops::Mamba2::addDecode(g, gpuPacked, gpuW[ly], cellA, cellB, tape, pendTape, stepTape, pendPath, gpuY,
+                           gpuLaneRows1, totalRows1, ly, strides, shape);
+    runGraph(backend, g);
+    const auto *gotY = static_cast<const float *>(gpuY.contents());
+    double maxErr = 0.0;
+    uint64_t maxIdx = 0;
+    for (uint64_t i = 0; i < uint64_t{totalRows1} * inner; ++i) {
+      const double e = std::fabs(double(gotY[i]) - cpuY1[ly][i]);
+      if (e > maxErr) { maxErr = e; maxIdx = i; }
+    }
+    require(maxErr < 2e-4, "Mamba-2 decode step 1 y error: " + std::to_string(maxErr) + " at ly=" + std::to_string(ly) +
+                               " row=" + std::to_string(maxIdx / inner) + " col=" + std::to_string(maxIdx % inner) +
+                               " got=" + std::to_string(gotY[maxIdx]) + " ref=" + std::to_string(cpuY1[ly][maxIdx]));
+  }
+
+  // Verify Mamba2::addFold on lane 2 for rows = 1, 2, 3 across both layers.
+  for (const uint32_t foldRows : {1U, 2U, 3U}) {
+    MetalBuffer folded = zeroBuf(backend, cellBytes, "m2-folded");
+    CommandGraph g;
+    ops::Mamba2::addFold(g, cellB[2], tape, folded, (uint64_t{2} * 2 + 0) * slotTapeBytes, foldRows, layers, strides,
+                         shape);
+    runGraph(backend, g);
+    const auto *fBase = static_cast<const uint8_t *>(folded.contents());
+    for (uint32_t ly = 0; ly < layers; ++ly) {
+      CpuMamba2State expected = cpuCommitted[2][ly];
+      for (uint32_t r = 0; r < foldRows; ++r) cpuMamba2Fold(shape, step1Trace[2][ly][r], expected);
+      const auto *gotConv = fBase + uint64_t{ly} * strides.convolutionLayerBytes;
+      require(std::memcmp(gotConv, expected.conv.data(), expected.conv.size() * 2) == 0,
+              "Mamba-2 fold conv mismatch for rows=" + std::to_string(foldRows));
+      const auto *gotRec = reinterpret_cast<const float *>(fBase + strides.convolutionStateBytes +
+                                                           uint64_t{ly} * strides.recurrentLayerBytes);
+      double maxErr = 0.0;
+      for (uint64_t i = 0; i < recCount; ++i)
+        maxErr = std::max(maxErr, std::fabs(double(gotRec[i]) - expected.rec[i]));
+      require(maxErr < 1e-4, "Mamba-2 fold recurrent state error: " + std::to_string(maxErr));
+    }
+  }
+
+  // Step 2: fold pending masks {0b1, 0b11, 0b101} (single, contiguous, non-contiguous) into cellA and decode 1 row/lane.
+  const std::array<uint32_t, lanes> pendPath2{0b1u, 0b11u, 0b101u};
+  const std::array<SplashLaneRows, lanes> laneRows2{{{0, 1}, {1, 1}, {2, 1}}};
+  const uint32_t totalRows2 = 3;
+  MetalBuffer gpuLaneRows2 =
+      uploadVec(backend, std::vector<SplashLaneRows>(laneRows2.begin(), laneRows2.end()), "m2-lr2");
+
+  for (uint32_t ly = 0; ly < layers; ++ly) {
+    std::vector<uint16_t> packed2(uint64_t{totalRows2} * packedW);
+    for (uint16_t &v : packed2) v = floatToBf16(rng.scaled(0.5F));
+    std::vector<double> cpuY2(uint64_t{totalRows2} * inner);
+    for (uint32_t l = 0; l < lanes; ++l) {
+      uint32_t mask = pendPath2[l];
+      while (mask) {
+        const uint32_t k = static_cast<uint32_t>(__builtin_ctz(mask));
+        mask &= mask - 1u;
+        cpuMamba2Fold(shape, step1Trace[l][ly][k], cpuCommitted[l][ly]);
+      }
+      CpuMamba2State cur = cpuCommitted[l][ly];
+      CpuMamba2StepOut s = cpuMamba2Step(cpuW[ly], packed2.data() + uint64_t{l} * packedW, cur);
+      std::copy(s.yGated.begin(), s.yGated.end(), cpuY2.begin() + uint64_t{l} * inner);
+    }
+
+    MetalBuffer gpuPacked = uploadVec(backend, packed2, "m2-d2-packed");
+    MetalBuffer gpuY = zeroBuf(backend, uint64_t{totalRows2} * inner * 4, "m2-d2-y");
+    std::array<uint64_t, lanes> pendTape{}, stepTape{};
+    for (uint32_t l = 0; l < lanes; ++l) {
+      pendTape[l] = (uint64_t{l} * 2 + 0) * slotTapeBytes;
+      stepTape[l] = (uint64_t{l} * 2 + 1) * slotTapeBytes;
+    }
+    CommandGraph g;
+    ops::Mamba2::addDecode(g, gpuPacked, gpuW[ly], cellB, cellA, tape, pendTape, stepTape, pendPath2, gpuY,
+                           gpuLaneRows2, totalRows2, ly, strides, shape);
+    runGraph(backend, g);
+
+    // Check committed cellA after pending fold and step-2 y outputs.
+    for (uint32_t l = 0; l < lanes; ++l) {
+      const auto *base = static_cast<const uint8_t *>(cellA[l].contents());
+      require(std::memcmp(base + uint64_t{ly} * strides.convolutionLayerBytes, cpuCommitted[l][ly].conv.data(),
+                          cpuCommitted[l][ly].conv.size() * 2) == 0,
+              "Mamba-2 decode step 2 committed conv mismatch on lane " + std::to_string(l));
+      const auto *gotRec = reinterpret_cast<const float *>(base + strides.convolutionStateBytes +
+                                                           uint64_t{ly} * strides.recurrentLayerBytes);
+      double maxRecErr = 0.0;
+      for (uint64_t i = 0; i < recCount; ++i)
+        maxRecErr = std::max(maxRecErr, std::fabs(double(gotRec[i]) - cpuCommitted[l][ly].rec[i]));
+      require(maxRecErr < 1e-4, "Mamba-2 decode step 2 committed state error: " + std::to_string(maxRecErr));
+    }
+    const auto *gotY = static_cast<const float *>(gpuY.contents());
+    double maxYErr = 0.0;
+    for (uint64_t i = 0; i < uint64_t{totalRows2} * inner; ++i)
+      maxYErr = std::max(maxYErr, std::fabs(double(gotY[i]) - cpuY2[i]));
+    require(maxYErr < 2e-4, "Mamba-2 decode step 2 y error: " + std::to_string(maxYErr));
+  }
+  std::cout << "PASS Mamba-2 batched decode, pending-path tape fold, and prefix-cache fold\n";
+}
+
+// ---- Test 3: Ungated ReLU^2 MoE (128 experts, top-6 biased sigmoid) ---------
+
+void testUngatedRelu2Moe(MetalBackend &backend) {
+  // Non-256-aligned hiddenSize (384 = 256 + 128) tests tail guards in moe_gather_rows / moe_combine,
+  // while 128 experts + top-6 biased sigmoid + scale 2.5 matches Cascade-3's exact routing kernel.
+  const ops::MoeShape shape{.hiddenSize = 384,
+                            .experts = 128,
+                            .expertsPerToken = 6,
+                            .expertIntermediateSize = 192,
+                            .router = ops::MoeRouter::SigmoidNormalized,
+                            .sharedSlices = 0,
+                            .sharedGate = false,
+                            .selectionBias = true,
+                            .routedScale = 2.5F,
+                            .ungatedRelu2 = true};
+  require(shape.valid(), "ungated ReLU^2 MoE shape must be valid");
+
+  moe_fixture::Tensor router = moe_fixture::floating(backend, shape.experts, shape.hiddenSize, 0.25F);
+  moe_fixture::Tensor up = moe_fixture::quantized(backend, gguf_reference::Fmt(GGUF_FMT_Q80),
+                                                  shape.experts * shape.expertIntermediateSize, shape.hiddenSize);
+  moe_fixture::Tensor down = moe_fixture::quantized(backend, gguf_reference::Fmt(GGUF_FMT_Q80),
+                                                    shape.experts * shape.hiddenSize, shape.expertIntermediateSize);
+  std::vector<float> bias(shape.experts);
+  Random rng(0x30E128ULL);
+  for (float &b : bias) b = rng.scaled(0.3F);
+  std::vector<float> scales(3ULL * shape.experts, 1.0F);
+  std::vector<uint32_t> slotTable(shape.experts);
+  std::iota(slotTable.begin(), slotTable.end(), 0u);
+
+  ops::BlockMoeWeights weights;
+  weights.router = router.segment;
+  weights.up.routed = up.segment;
+  weights.down.routed = down.segment;
+  weights.selectionBias = uploadVec(backend, bias, "moe-bias");
+  weights.expertScales = uploadVec(backend, scales, "moe-scales");
+  weights.slotTable = uploadVec(backend, slotTable, "moe-slots");
+  weights.slots = shape.experts;
+  weights.chunks = ops::residentExpertChunks(weights);
+
+  const ops::ExecutionPlans plans(backend.capabilities(), ops::Int8Activations::Off);
+  for (const auto &[stepKind, rows] : {std::pair{ops::StepKind::Decode, 1U}, std::pair{ops::StepKind::Decode, 4U},
+                                       std::pair{ops::StepKind::Prefill, 9U}}) {
+    const ops::MoePlan plan = plans.moe(shape, ops::QuantizedSegment::kFloat32, rows, stepKind);
+    const std::vector<float> inputVals = moe_fixture::activations(uint64_t{rows} * shape.hiddenSize);
+    const std::vector<float> residualVals = moe_fixture::activations(uint64_t{rows} * shape.hiddenSize);
+
+    // Exact FP64 CPU reference matching NemotronHTopkRouter + NemotronHMOE.
+    std::vector<double> cpuOut(uint64_t{rows} * shape.hiddenSize, 0.0);
+    for (uint32_t r = 0; r < rows; ++r) {
+      std::vector<double> scores(shape.experts), biased(shape.experts);
+      for (uint32_t e = 0; e < shape.experts; ++e) {
+        double logit = 0.0;
+        for (uint32_t k = 0; k < shape.hiddenSize; ++k)
+          logit += double(inputVals[uint64_t{r} * shape.hiddenSize + k]) * double(router.row(e)[k]);
+        scores[e] = sigmoid(logit);
+        biased[e] = scores[e] + double(bias[e]);
+      }
+      std::vector<uint32_t> order(shape.experts);
+      std::iota(order.begin(), order.end(), 0u);
+      std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return biased[a] > biased[b]; });
+      double sumW = 0.0;
+      for (uint32_t k = 0; k < shape.expertsPerToken; ++k) sumW += scores[order[k]];
+      for (uint32_t h = 0; h < shape.hiddenSize; ++h)
+        cpuOut[uint64_t{r} * shape.hiddenSize + h] = residualVals[uint64_t{r} * shape.hiddenSize + h];
+      for (uint32_t k = 0; k < shape.expertsPerToken; ++k) {
+        const uint32_t e = order[k];
+        const double w = scores[e] / (sumW + 1e-20) * double(shape.routedScale);
+        std::vector<double> inter(shape.expertIntermediateSize);
+        for (uint32_t i = 0; i < shape.expertIntermediateSize; ++i) {
+          double acc = 0.0;
+          const float *uRow = up.row(uint64_t{e} * shape.expertIntermediateSize + i);
+          for (uint32_t c = 0; c < shape.hiddenSize; ++c)
+            acc += double(inputVals[uint64_t{r} * shape.hiddenSize + c]) * double(uRow[c]);
+          const double act = std::max(bf16Round(acc), 0.0);
+          inter[i] = bf16Round(act * act);
+        }
+        for (uint32_t h = 0; h < shape.hiddenSize; ++h) {
+          double acc = 0.0;
+          const float *dRow = down.row(uint64_t{e} * shape.hiddenSize + h);
+          for (uint32_t i = 0; i < shape.expertIntermediateSize; ++i) acc += inter[i] * double(dRow[i]);
+          cpuOut[uint64_t{r} * shape.hiddenSize + h] += w * bf16Round(acc);
+        }
+      }
+    }
+
+    const ops::MoeWorkspace ws = plan.workspace();
+    ops::MoeScratch scratch;
+    for (const ops::MoeScratchField &field : ops::kMoeScratchFields)
+      if (const uint64_t bytes = ws.*(field.bytes)) scratch.*(field.buffer) = zeroBuf(backend, bytes, field.name);
+
+    MetalBuffer gpuIn = moe_fixture::bfloatBuffer(backend, inputVals, "moe-in");
+    MetalBuffer gpuRes = moe_fixture::bfloatBuffer(backend, residualVals, "moe-res");
+    MetalBuffer gpuOut = zeroBuf(backend, uint64_t{rows} * shape.hiddenSize * 2, "moe-out");
+
+    ops::MoeBuffers buffers{.input = gpuIn, .residual = gpuRes, .output = gpuOut, .scratch = scratch};
+    CommandGraph g;
+    ops::MoE::addRouting(g, buffers, weights, plan);
+    ops::MoE::addRouted(g, buffers, weights, plan);
+    runGraph(backend, g);
+
+    const auto *got = static_cast<const uint16_t *>(gpuOut.contents());
+    double maxAbs = 0.0, maxRef = 0.0;
+    uint64_t worstI = 0;
+    for (uint64_t i = 0; i < uint64_t{rows} * shape.hiddenSize; ++i) {
+      const double gVal = bf16ToFloat(got[i]), rVal = cpuOut[i];
+      require(std::isfinite(gVal), "ungated ReLU^2 MoE output non-finite");
+      maxRef = std::max(maxRef, std::fabs(rVal));
+      if (std::fabs(gVal - rVal) > maxAbs) { maxAbs = std::fabs(gVal - rVal); worstI = i; }
+    }
+    const double relToScale = maxAbs / std::max(maxRef, 1.0);
+    require(relToScale < 0.02,
+            "ungated ReLU^2 MoE mismatch for rows=" + std::to_string(rows) +
+                " relToScale=" + std::to_string(relToScale) + " at " + std::to_string(worstI));
+  }
+
+  // Test standalone MoE::addReluSquared at Cascade-3's shared-expert intermediate width (3712).
+  const uint64_t count = 5ULL * 3712;
+  std::vector<uint16_t> vals(count);
+  for (uint64_t i = 0; i < count; ++i) vals[i] = floatToBf16(rng.scaled(3.0F));
+  MetalBuffer gpuVals = uploadVec(backend, vals, "relu2-vals");
+  CommandGraph g;
+  ops::MoE::addReluSquared(g, gpuVals, count);
+  runGraph(backend, g);
+  const auto *gotVals = static_cast<const uint16_t *>(gpuVals.contents());
+  for (uint64_t i = 0; i < count; ++i) {
+    const float x = std::max(bf16ToFloat(vals[i]), 0.0F);
+    require(gotVals[i] == floatToBf16(x * x), "MoE::addReluSquared bit mismatch at " + std::to_string(i));
+  }
+  std::cout << "PASS ungated ReLU^2 MoE (128 experts, top-6 biased sigmoid x2.5) and addReluSquared\n";
+}
+
+// ---- Test 4: NoPE unnormed 32Q/2KV/128D Attention + eps=1e-5 RMSNorm --------
+
+void testNopeAttentionAndE5Norm(MetalBackend &backend) {
+  // RMSNorm with SPLASH_RMS_EPSILON_E5 (1e-5) on Cascade-3's hiddenSize = 2688
+  // across both staged (rows=1) and streaming (rows=17) paths.
+  Random rng(0xE5002688ULL);
+  const uint32_t width = 2688;
+  std::vector<float> normW(width);
+  for (float &v : normW) v = 0.7F + rng.scaled(0.3F);
+  ops::NormWeights gpuNormW{uploadVec(backend, normW, "norm-e5-w"), true};
+
+  for (const uint32_t rows : {1U, 17U}) {
+    // Small magnitude (~2e-3) so 1e-5 vs 1e-6 changes inverse RMS by >1.7x.
+    std::vector<uint16_t> in(uint64_t{rows} * width);
+    for (uint16_t &v : in) v = floatToBf16(rng.scaled(0.002F));
+    MetalBuffer gpuIn = uploadVec(backend, in, "norm-e5-in");
+    MetalBuffer gpuOut = zeroBuf(backend, in.size() * 2, "norm-e5-out");
+    CommandGraph g;
+    ops::Normalization::addRms(g, gpuIn, gpuNormW, gpuOut, width, rows, {}, ops::LinearInput::Plain,
+                               SPLASH_RMS_EPSILON_E5);
+    runGraph(backend, g);
+    const auto *got = static_cast<const uint16_t *>(gpuOut.contents());
+    for (uint32_t r = 0; r < rows; ++r) {
+      double sumSq = 0.0;
+      for (uint32_t c = 0; c < width; ++c) {
+        const double x = bf16ToFloat(in[uint64_t{r} * width + c]);
+        sumSq += x * x;
+      }
+      const double invE5 = 1.0 / std::sqrt(sumSq / double(width) + double(SPLASH_RMS_EPSILON_E5));
+      for (uint32_t c = 0; c < width; ++c) {
+        const double ref = bf16ToFloat(in[uint64_t{r} * width + c]) * invE5 * double(normW[c]);
+        const double gVal = bf16ToFloat(got[uint64_t{r} * width + c]);
+        const double tol = std::max(std::fabs(ref) * 0.015625, 2e-5);
+        require(std::fabs(gVal - ref) <= tol, "RMSNorm e5 mismatch");
+      }
+    }
+  }
+
+  // NoPE unnormed 32Q/2KV/128D PagedAttention (BF16 and INT8 KV).
+  constexpr uint32_t qHeads = 32, kvHeads = 2, headDim = 128, group = qHeads / kvHeads;
+  constexpr uint32_t packedStride = (qHeads + 2 * kvHeads) * headDim;
+  constexpr uint32_t tokens = 19;
+  const ops::AttentionVariant variant{.rotated = false, .windowTokens = 0};
+  const ops::ExecutionPlans plans(backend.capabilities(), ops::Int8Activations::Off);
+
+  for (const kv::Format fmt : {kv::Format::BFloat16, kv::Format::Int8}) {
+    const kv::Layout layout{.attentionLayers = 1, .kvHeads = kvHeads, .headDimension = headDim, .format = fmt};
+    const uint32_t pagesPerSeq = (tokens + kv::kPageTokens - 1) / kv::kPageTokens;
+    test::HostKvExtents extents(backend, layout, std::max<uint32_t>(pagesPerSeq, 4), 1);
+
+    std::vector<uint16_t> packed(uint64_t{tokens} * packedStride);
+    for (uint16_t &v : packed) v = floatToBf16(rng.scaled(0.5F));
+
+    constexpr uint32_t chunkStride = 32;
+    MetalBuffer gpuPacked = uploadVec(backend, packed, "attn-packed");
+    MetalBuffer gpuQueries = zeroBuf(backend, uint64_t{chunkStride} * qHeads * headDim * 2, "attn-q");
+    MetalBuffer gpuOut = zeroBuf(backend, uint64_t{tokens} * qHeads * headDim * 2, "attn-out");
+
+    std::vector<uint32_t> pageIds(pagesPerSeq);
+    std::iota(pageIds.begin(), pageIds.end(), 0u);
+    MetalBuffer gpuPageTable = zeroBuf(backend, uint64_t{pagesPerSeq} * sizeof(SplashKvPage), "attn-pt");
+    extents.writeTable(pageIds, gpuPageTable);
+    SplashLaneRows lr{0, tokens};
+    MetalBuffer gpuLayout = uploadVec(backend, std::vector<SplashLaneRows>{lr}, "attn-lr");
+
+    const kv::ChunkedPrefillParams chunk = ops::PagedAttention::chunkParams(0, tokens, chunkStride, pagesPerSeq);
+    const ops::AttentionRows rows{gpuLayout, tokens};
+    const ops::AttentionHistory history{extents.layer(0), gpuPageTable};
+    const ops::AttentionWorkspace ws = ops::PagedAttention::workspace(ops::kAttentionSequenceSplits, qHeads, layout);
+    const ops::AttentionPlan plan = plans.attention({&chunk, 1}, qHeads, layout, ws, variant);
+    MetalBuffer partials = zeroBuf(backend, ws.partialsBytes, "attn-partials");
+    MetalBuffer stats = zeroBuf(backend, ws.statisticsBytes, "attn-stats");
+
+    CommandGraph g;
+    ops::PagedAttention::addProjection(g, gpuPacked, {}, {}, {}, {}, gpuQueries, extents.layer(0), {&gpuPageTable, 1},
+                                       {&chunk, 1}, rows, qHeads, layout, variant);
+    ops::PagedAttention::addAttention(g, plan, gpuQueries, partials, stats, {&chunk, 1}, {&history, 1}, rows,
+                                      {.packed = gpuPacked, .hidden = gpuOut});
+    runGraph(backend, g);
+
+    // Exact FP64 causal GQA reference (NoPE, no Q/K norm, no gate).
+    const double scale = 1.0 / std::sqrt(double(headDim));
+    const auto *gotOut = static_cast<const uint16_t *>(gpuOut.contents());
+    double maxErr = 0.0;
+    for (uint32_t t = 0; t < tokens; ++t) {
+      for (uint32_t qh = 0; qh < qHeads; ++qh) {
+        const uint32_t kh = qh / group;
+        const uint16_t *q = packed.data() + uint64_t{t} * packedStride + uint64_t{qh} * headDim;
+        std::vector<double> logits(t + 1);
+        double maxL = -std::numeric_limits<double>::infinity();
+        for (uint32_t s = 0; s <= t; ++s) {
+          const uint16_t *k = packed.data() + uint64_t{s} * packedStride + uint64_t{qHeads + kh} * headDim;
+          double dot = 0.0;
+          for (uint32_t d = 0; d < headDim; ++d) dot += double(bf16ToFloat(q[d])) * double(bf16ToFloat(k[d]));
+          logits[s] = dot * scale;
+          maxL = std::max(maxL, logits[s]);
+        }
+        double denom = 0.0;
+        for (double &l : logits) {
+          l = std::exp(l - maxL);
+          denom += l;
+        }
+        for (uint32_t d = 0; d < headDim; ++d) {
+          double acc = 0.0;
+          for (uint32_t s = 0; s <= t; ++s) {
+            const uint16_t *v = packed.data() + uint64_t{s} * packedStride + uint64_t{qHeads + kvHeads + kh} * headDim;
+            acc += (logits[s] / denom) * double(bf16ToFloat(v[d]));
+          }
+          const double gVal = bf16ToFloat(gotOut[(uint64_t{t} * qHeads + qh) * headDim + d]);
+          require(std::isfinite(gVal), "NoPE 32Q/2KV attention output non-finite");
+          maxErr = std::max(maxErr, std::fabs(gVal - acc));
+        }
+      }
+    }
+    const double tol = fmt == kv::Format::BFloat16 ? 0.015 : 0.04;
+    require(maxErr < tol, "NoPE 32Q/2KV attention error too large (" + std::string(kv::formatName(fmt)) +
+                              "): " + std::to_string(maxErr));
+  }
+  std::cout << "PASS NoPE unnormed 32Q/2KV/128D PagedAttention (BF16+INT8) and eps=1e-5 RMSNorm\n";
+}
+
+// ---- Test 5: Synthetic 3-layer ("ME*") NemotronHTarget + draftless Runtime --
+
+std::vector<uint8_t> toBf16Bytes(const std::vector<float> &vals) {
+  std::vector<uint8_t> out(vals.size() * 2);
+  for (size_t i = 0; i < vals.size(); ++i) {
+    const uint16_t bits = floatToBf16(vals[i]);
+    std::memcpy(out.data() + 2 * i, &bits, 2);
+  }
+  return out;
+}
+
+std::vector<uint8_t> toF32Bytes(const std::vector<float> &vals) {
+  std::vector<uint8_t> out(vals.size() * 4);
+  std::memcpy(out.data(), vals.data(), out.size());
+  return out;
+}
+
+std::vector<double> matvec(const std::vector<float> &w, const std::vector<double> &x, uint32_t rows, uint32_t cols) {
+  std::vector<double> y(rows, 0.0);
+  for (uint32_t r = 0; r < rows; ++r) {
+    double acc = 0.0;
+    const float *row = w.data() + uint64_t{r} * cols;
+    for (uint32_t c = 0; c < cols; ++c) acc += double(row[c]) * x[c];
+    y[r] = acc;
+  }
+  return y;
+}
+
+std::vector<double> rmsNorm(const std::vector<double> &x, const std::vector<float> &w, double eps) {
+  double sumSq = 0.0;
+  for (double v : x) sumSq += v * v;
+  const double inv = 1.0 / std::sqrt(sumSq / double(x.size()) + eps);
+  std::vector<double> out(x.size());
+  for (size_t i = 0; i < x.size(); ++i) out[i] = x[i] * inv * double(w[i]);
+  return out;
+}
+
+void testSyntheticEndToEndRuntime(MetalBackend &backend) {
+  // Small 3-layer ("ME*") Nemotron-H model exercising every mixer type, HF
+  // safetensors planning (BF16 A_log, per-expert experts.{e}.{up,down}_proj,
+  // F32 e_score_correction_bias), NemotronHTarget, and draftless Runtime!
+  model::NemotronHLayout layout;
+  layout.layers = 3;
+  layout.layerPattern = "ME*";
+  layout.attentionLayerMask = model::nemotronPatternMask(layout.layerPattern, '*');
+  layout.recurrentLayerMask = model::nemotronPatternMask(layout.layerPattern, 'M');
+  layout.unrotatedLayers = 1u;
+  layout.hiddenSize = 256;
+  layout.vocabularySize = 512;
+  layout.intermediateSize = 256;
+  layout.experts = 16;
+  layout.expertsPerToken = 6;
+  layout.expertIntermediateSize = 128;
+  layout.nativeContextTokens = 4096;
+  model::requireNemotronHLayout(layout);
+
+  const uint32_t H = layout.hiddenSize, V = layout.vocabularySize;
+  const uint32_t E = layout.experts, EI = layout.expertIntermediateSize, SI = layout.intermediateSize;
+  const ops::Mamba2Shape mShape = layout.mamba2Shape();
+  const uint32_t packedM = mShape.packedWidth(), convDim = mShape.convolutionDimension(), inner = mShape.innerSize();
+  const uint32_t qDim = layout.attentionWidth, kvDim = layout.attentionKvHeads * layout.attentionHeadDimension;
+
+  Random rng(0x5EED330BULL);
+  const auto makeBf16Vec = [&](uint64_t n, float scale) {
+    std::vector<float> v(n);
+    for (float &x : v) x = bf16ToFloat(floatToBf16(rng.scaled(scale)));
+    return v;
+  };
+  const auto makePosBf16Vec = [&](uint64_t n, float center, float spread) {
+    std::vector<float> v(n);
+    for (float &x : v) x = bf16ToFloat(floatToBf16(center + rng.scaled(spread)));
+    return v;
+  };
+
+  // Generate all weights (exact BF16 quantized values so CPU & GPU see identical weights).
+  const auto emb = makeBf16Vec(uint64_t{V} * H, 0.3F);
+  const auto norm0 = makePosBf16Vec(H, 0.9F, 0.2F);
+  const auto inProj = makeBf16Vec(uint64_t{packedM} * H, 0.08F);
+  const auto convW = makeBf16Vec(uint64_t{convDim} * 4, 0.2F);
+  const auto convB = makeBf16Vec(convDim, 0.1F);
+  const auto aLog = makeBf16Vec(mShape.heads, 0.8F);
+  const auto dtBias = makePosBf16Vec(mShape.heads, -1.2F, 0.5F);
+  const auto dParam = makePosBf16Vec(mShape.heads, 0.6F, 0.2F);
+  const auto mNorm = makePosBf16Vec(inner, 0.9F, 0.2F);
+  const auto outProj = makeBf16Vec(uint64_t{H} * inner, 0.04F);
+
+  const auto norm1 = makePosBf16Vec(H, 0.9F, 0.2F);
+  const auto gateW = makeBf16Vec(uint64_t{E} * H, 0.15F);
+  std::vector<float> gateBias(E);
+  for (float &b : gateBias) b = rng.scaled(0.25F);
+  std::vector<std::vector<float>> expUp(E), expDown(E);
+  for (uint32_t e = 0; e < E; ++e) {
+    expUp[e] = makeBf16Vec(uint64_t{EI} * H, 0.08F);
+    expDown[e] = makeBf16Vec(uint64_t{H} * EI, 0.08F);
+  }
+  const auto shUp = makeBf16Vec(uint64_t{SI} * H, 0.08F);
+  const auto shDown = makeBf16Vec(uint64_t{H} * SI, 0.08F);
+
+  const auto norm2 = makePosBf16Vec(H, 0.9F, 0.2F);
+  const auto qProj = makeBf16Vec(uint64_t{qDim} * H, 0.08F);
+  const auto kProj = makeBf16Vec(uint64_t{kvDim} * H, 0.08F);
+  const auto vProj = makeBf16Vec(uint64_t{kvDim} * H, 0.08F);
+  const auto oProj = makeBf16Vec(uint64_t{H} * qDim, 0.04F);
+
+  const auto normF = makePosBf16Vec(H, 0.95F, 0.15F);
+  const auto lmHead = makeBf16Vec(uint64_t{V} * H, 0.12F);
+
+  // Build synthetic HF safetensors checkpoint (matching real Cascade-3 dtypes & names).
+  std::vector<test::SyntheticTensor> tensors;
+  const auto addBf16 = [&](std::string name, std::vector<uint64_t> shp, const std::vector<float> &vals) {
+    tensors.push_back({std::move(name), "BF16", std::move(shp), toBf16Bytes(vals)});
+  };
+  addBf16("backbone.embeddings.weight", {V, H}, emb);
+  addBf16("backbone.layers.0.norm.weight", {H}, norm0);
+  addBf16("backbone.layers.0.mixer.in_proj.weight", {packedM, H}, inProj);
+  addBf16("backbone.layers.0.mixer.conv1d.weight", {convDim, 1, 4}, convW);
+  addBf16("backbone.layers.0.mixer.conv1d.bias", {convDim}, convB);
+  addBf16("backbone.layers.0.mixer.A_log", {mShape.heads}, aLog);
+  addBf16("backbone.layers.0.mixer.dt_bias", {mShape.heads}, dtBias);
+  addBf16("backbone.layers.0.mixer.D", {mShape.heads}, dParam);
+  addBf16("backbone.layers.0.mixer.norm.weight", {inner}, mNorm);
+  addBf16("backbone.layers.0.mixer.out_proj.weight", {H, inner}, outProj);
+
+  addBf16("backbone.layers.1.norm.weight", {H}, norm1);
+  addBf16("backbone.layers.1.mixer.gate.weight", {E, H}, gateW);
+  tensors.push_back({"backbone.layers.1.mixer.gate.e_score_correction_bias", "F32", {E}, toF32Bytes(gateBias)});
+  for (uint32_t e = 0; e < E; ++e) {
+    addBf16("backbone.layers.1.mixer.experts." + std::to_string(e) + ".up_proj.weight", {EI, H}, expUp[e]);
+    addBf16("backbone.layers.1.mixer.experts." + std::to_string(e) + ".down_proj.weight", {H, EI}, expDown[e]);
+  }
+  addBf16("backbone.layers.1.mixer.shared_experts.up_proj.weight", {SI, H}, shUp);
+  addBf16("backbone.layers.1.mixer.shared_experts.down_proj.weight", {H, SI}, shDown);
+
+  addBf16("backbone.layers.2.norm.weight", {H}, norm2);
+  addBf16("backbone.layers.2.mixer.q_proj.weight", {qDim, H}, qProj);
+  addBf16("backbone.layers.2.mixer.k_proj.weight", {kvDim, H}, kProj);
+  addBf16("backbone.layers.2.mixer.v_proj.weight", {kvDim, H}, vProj);
+  addBf16("backbone.layers.2.mixer.o_proj.weight", {H, qDim}, oProj);
+
+  addBf16("backbone.norm_f.weight", {H}, normF);
+  addBf16("lm_head.weight", {V, H}, lmHead);
+
+  const test::TemporaryDirectory tmp("splash-nemotron-e2e");
+  test::writeSyntheticShard(tmp.path() / "target" / "model.safetensors", tensors);
+
+  // Plan and load through Splash's real SafetensorsTargetLoader + loadNemotronHWeights!
+  auto images = std::make_shared<model::WeightImages>(backend, "synthetic-nemotron-h");
+  const model::SafetensorsTargetPlan plan = model::safetensorsTargetPlan(layout);
+  model::SafetensorsTargetLoader loader(backend, *images, tmp.path() / "target", plan);
+
+  model::LoadedModel loaded;
+  loaded.descriptor = model::makeModelDescriptor("Nemotron-Cascade-3-Synthetic", layout, model::DFlashDraftLayout{},
+                                                 ops::visionLayout(layout.visionTower, layout.hiddenSize),
+                                                 model::TargetSource::Safetensors, model::VisionSource::None);
+  require(loaded.descriptor.valid(), "synthetic Nemotron-H descriptor must be valid");
+  loaded.images = images;
+  loaded.target = model::loadNemotronHWeights(backend, layout, std::ref(loader));
+  loaded.manifestFingerprintSha256 = "synthetic";
+
+  // Verify ModelFactory::stateLayout preserves cachedCodes=false even when caller passes cachedCodes=true!
+  const model::CompositeStateLayout stateLayout = loaded.stateLayout(ops::GdnStateFormat::Float32, true);
+  require(!stateLayout.target.cachedCodes && stateLayout.target.format == ops::GdnStateFormat::Float32,
+          "Nemotron-H stateLayout must keep exact FP32 cached states");
+
+  // Full-model exact FP64 CPU reference over any token sequence.
+  const auto cpuForwardSequence = [&](std::span<const uint32_t> tokens) -> std::vector<std::vector<double>> {
+    CpuMamba2Weights cpuM;
+    cpuM.shape = mShape;
+    cpuM.convW = convW;
+    cpuM.convB = convB;
+    cpuM.a.resize(mShape.heads);
+    for (uint32_t i = 0; i < mShape.heads; ++i) cpuM.a[i] = static_cast<float>(-std::exp(double(aLog[i])));
+    cpuM.dtBias = dtBias;
+    cpuM.d = dParam;
+    cpuM.norm = mNorm;
+
+    CpuMamba2State mState;
+    mState.conv.assign(3ULL * convDim, 0);
+    mState.rec.assign(uint64_t{mShape.heads} * mShape.headDimension * mShape.stateDimension, 0.0);
+
+    const uint32_t T = static_cast<uint32_t>(tokens.size());
+    std::vector<std::vector<double>> seq(T, std::vector<double>(H));
+    for (uint32_t t = 0; t < T; ++t) {
+      const float *row = emb.data() + uint64_t{tokens[t]} * H;
+      for (uint32_t h = 0; h < H; ++h) seq[t][h] = row[h];
+    }
+
+    // Layer 0: Mamba-2
+    for (uint32_t t = 0; t < T; ++t) {
+      const std::vector<double> n = rmsNorm(seq[t], norm0, SPLASH_RMS_EPSILON_E5);
+      const std::vector<double> proj = matvec(inProj, n, packedM, H);
+      std::vector<uint16_t> projBf(packedM);
+      for (uint32_t i = 0; i < packedM; ++i) projBf[i] = floatToBf16(static_cast<float>(proj[i]));
+      const CpuMamba2StepOut step = cpuMamba2Step(cpuM, projBf.data(), mState);
+      const std::vector<double> normed = cpuGroupNorm(step.yGated, mNorm, 1, mShape, SPLASH_RMS_EPSILON_E5);
+      const std::vector<double> out = matvec(outProj, normed, H, inner);
+      for (uint32_t h = 0; h < H; ++h) seq[t][h] += out[h];
+    }
+
+    // Layer 1: Ungated ReLU^2 MoE + Shared Expert
+    for (uint32_t t = 0; t < T; ++t) {
+      const std::vector<double> n = rmsNorm(seq[t], norm1, SPLASH_RMS_EPSILON_E5);
+      std::vector<double> sh = matvec(shUp, n, SI, H);
+      for (double &v : sh) {
+        const double r = std::max(v, 0.0);
+        v = r * r;
+      }
+      const std::vector<double> shOut = matvec(shDown, sh, H, SI);
+      const std::vector<double> rLogits = matvec(gateW, n, E, H);
+      std::vector<double> scores(E), biased(E);
+      for (uint32_t e = 0; e < E; ++e) {
+        scores[e] = sigmoid(rLogits[e]);
+        biased[e] = scores[e] + double(gateBias[e]);
+      }
+      std::vector<uint32_t> order(E);
+      std::iota(order.begin(), order.end(), 0u);
+      std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return biased[a] > biased[b]; });
+      double sumW = 0.0;
+      for (uint32_t k = 0; k < layout.expertsPerToken; ++k) sumW += scores[order[k]];
+      std::vector<double> moeOut(H, 0.0);
+      for (uint32_t k = 0; k < layout.expertsPerToken; ++k) {
+        const uint32_t e = order[k];
+        const double w = scores[e] / (sumW + 1e-20) * double(layout.expertRoutedScale);
+        std::vector<double> inter = matvec(expUp[e], n, EI, H);
+        for (double &v : inter) {
+          const double r = std::max(v, 0.0);
+          v = r * r;
+        }
+        const std::vector<double> eOut = matvec(expDown[e], inter, H, EI);
+        for (uint32_t h = 0; h < H; ++h) moeOut[h] += w * eOut[h];
+      }
+      for (uint32_t h = 0; h < H; ++h) seq[t][h] += shOut[h] + moeOut[h];
+    }
+
+    // Layer 2: NoPE unnormed 32Q/2KV/128D Attention
+    std::vector<std::vector<double>> qs(T), ks(T), vs(T);
+    for (uint32_t t = 0; t < T; ++t) {
+      const std::vector<double> n = rmsNorm(seq[t], norm2, SPLASH_RMS_EPSILON_E5);
+      qs[t] = matvec(qProj, n, qDim, H);
+      ks[t] = matvec(kProj, n, kvDim, H);
+      vs[t] = matvec(vProj, n, kvDim, H);
+    }
+    const uint32_t qHeads = layout.attentionQueryHeads, kvHeads = layout.attentionKvHeads;
+    const uint32_t headDim = layout.attentionHeadDimension, group = qHeads / kvHeads;
+    const double scale = 1.0 / std::sqrt(double(headDim));
+    for (uint32_t t = 0; t < T; ++t) {
+      std::vector<double> attnOut(qDim, 0.0);
+      for (uint32_t qh = 0; qh < qHeads; ++qh) {
+        const uint32_t kh = qh / group;
+        std::vector<double> scores(t + 1);
+        double maxS = -std::numeric_limits<double>::infinity();
+        for (uint32_t s = 0; s <= t; ++s) {
+          double dot = 0.0;
+          for (uint32_t d = 0; d < headDim; ++d) dot += qs[t][qh * headDim + d] * ks[s][kh * headDim + d];
+          scores[s] = dot * scale;
+          maxS = std::max(maxS, scores[s]);
+        }
+        double denom = 0.0;
+        for (double &sc : scores) {
+          sc = std::exp(sc - maxS);
+          denom += sc;
+        }
+        for (uint32_t d = 0; d < headDim; ++d) {
+          double acc = 0.0;
+          for (uint32_t s = 0; s <= t; ++s) acc += (scores[s] / denom) * vs[s][kh * headDim + d];
+          attnOut[qh * headDim + d] = acc;
+        }
+      }
+      const std::vector<double> o = matvec(oProj, attnOut, H, qDim);
+      for (uint32_t h = 0; h < H; ++h) seq[t][h] += o[h];
+    }
+
+    // Final norm + lm_head -> logits per position.
+    std::vector<std::vector<double>> allLogits(T);
+    for (uint32_t t = 0; t < T; ++t) {
+      const std::vector<double> n = rmsNorm(seq[t], normF, SPLASH_RMS_EPSILON_E5);
+      allLogits[t] = matvec(lmHead, n, V, H);
+    }
+    return allLogits;
+  };
+
+  // Run draftless model::Runtime: prefill 5 tokens + 3 consecutive decode steps!
+  MemoryGovernor governor(backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1, 1, queryHostMemory, 0);
+  MemoryGovernor::Scope claim(governor, governor.ledger().open({.cls = ClaimClass::Floor}));
+  const kv::Layout kvLayout = loaded.targetKvLayout(kv::Format::BFloat16);
+  const uint32_t extent = kvLayout.minimumExtentPages();
+  kv::PageStorage pages(backend, governor.allocationAdmission(), kvLayout, extent, extent);
+  require(static_cast<bool>(pages.allocateExtent(0)), "could not allocate KV extent");
+  model::QwenStateStorage states(backend, governor.allocationAdmission(), stateLayout, nullptr);
+  const ops::ExecutionPlans operators(backend.capabilities(), ops::Int8Activations::Off);
+  model::RuntimeContext context{backend, loaded, pages, states, operators};
+  model::Runtime runtime(context);
+
+  const std::vector<uint32_t> prompt{7, 42, 13, 255, 99};
+  std::vector<uint32_t> fullTokens = prompt;
+  std::vector<uint32_t> pageTable{0, 1, 2, 3};
+
+  EngineRequest req;
+  req.id = 1;
+  req.prompt = prompt;
+  req.maxNewTokens = 8;
+  req.flags = RequestIgnoreEndOfSequence;
+  runtime.beginColdRequest(req.modelView(), 0);
+
+  BatchPlan prefillPlan{
+      .kind = WorkKind::Prefill, .items = {{req.id, static_cast<uint32_t>(prompt.size()), 0}}, .decodeStage = DecodeStage::Regular};
+  ModelBatchItem prefillItem{req.id, 0, static_cast<uint32_t>(prompt.size()), pageTable, 1};
+  prefillItem.inputTokens = prompt;
+  const std::vector<ModelStepResult> prefilled = runtime.prefill(prefillPlan, {&prefillItem, 1});
+  require(prefilled.size() == 1 && prefilled[0].failure.empty() && prefilled[0].firstToken.has_value(),
+          "Nemotron-H synthetic prefill failed: " + (prefilled.empty() ? "" : prefilled[0].failure));
+
+  const auto checkLogits = [&](std::span<const float> got, const std::vector<double> &ref,
+                               const std::string &label) -> uint32_t {
+    require(got.size() >= V, label + ": short logits");
+    double maxErr = 0.0;
+    uint32_t argGot = 0, argRef = 0;
+    for (uint32_t i = 0; i < V; ++i) {
+      require(std::isfinite(got[i]), label + ": non-finite logit");
+      maxErr = std::max(maxErr, std::fabs(double(got[i]) - ref[i]));
+      if (got[i] > got[argGot]) argGot = i;
+      if (ref[i] > ref[argRef]) argRef = i;
+    }
+    require(maxErr < 0.08 && argGot == argRef,
+            label + ": logits maxErr=" + std::to_string(maxErr) + " argGot=" + std::to_string(argGot) +
+                " argRef=" + std::to_string(argRef));
+    return argGot;
+  };
+
+  auto refAll = cpuForwardSequence(fullTokens);
+  const uint32_t firstTok = checkLogits(model::RuntimeInstrumentation::lastLogits(runtime, 0), refAll.back(), "prefill");
+  require(*prefilled[0].firstToken == firstTok, "prefill firstToken mismatch");
+  fullTokens.push_back(firstTok);
+
+  // 3 consecutive draftless decode steps: each step commits fullTokens.back()
+  // and computes exact logits for the next token, carrying Mamba-2 + KV state.
+  uint64_t pos = prompt.size();
+  for (uint32_t step = 0; step < 3; ++step) {
+    BatchPlan decPlan{.kind = WorkKind::Decode, .items = {{req.id, 0}}, .decodeStage = DecodeStage::Regular};
+    ModelBatchItem decItem{req.id, pos, 0, pageTable, 1};
+    const std::vector<ModelStepResult> decoded = runtime.decode(decPlan, {&decItem, 1});
+    require(decoded.size() == 1 && decoded[0].failure.empty() && decoded[0].outputTokens.size() == 1 &&
+                decoded[0].outputTokens[0] == fullTokens.back(),
+            "Nemotron-H draftless decode step " + std::to_string(step) + " failed");
+    refAll = cpuForwardSequence(fullTokens);
+    const uint32_t nextTok = checkLogits(model::RuntimeInstrumentation::lastLogits(runtime, 0), refAll.back(),
+                                         "decode step " + std::to_string(step));
+    fullTokens.push_back(nextTok);
+    ++pos;
+  }
+  runtime.end(req.id);
+
+  // Verify 2-chunk prefill (2 tokens + 3 tokens) produces identical logits to 1-chunk prefill!
+  EngineRequest req2;
+  req2.id = 2;
+  req2.prompt = prompt;
+  req2.maxNewTokens = 4;
+  req2.flags = RequestIgnoreEndOfSequence;
+  runtime.beginColdRequest(req2.modelView(), 0);
+  {
+    BatchPlan p1{.kind = WorkKind::Prefill, .items = {{req2.id, 2, 0}}, .decodeStage = DecodeStage::Regular};
+    ModelBatchItem i1{req2.id, 0, 2, pageTable, 1};
+    i1.inputTokens = std::span(prompt).subspan(0, 2);
+    const auto r1 = runtime.prefill(p1, {&i1, 1});
+    require(r1.size() == 1 && r1[0].failure.empty(), "chunked prefill part 1 failed");
+    BatchPlan p2{.kind = WorkKind::Prefill, .items = {{req2.id, 3, 0}}, .decodeStage = DecodeStage::Regular};
+    ModelBatchItem i2{req2.id, 2, 3, pageTable, 1};
+    i2.inputTokens = std::span(prompt).subspan(2, 3);
+    const auto r2 = runtime.prefill(p2, {&i2, 1});
+    require(r2.size() == 1 && r2[0].failure.empty() && r2[0].firstToken == firstTok,
+            "chunked prefill part 2 token diverged");
+    const auto refChunk = cpuForwardSequence(prompt);
+    checkLogits(model::RuntimeInstrumentation::lastLogits(runtime, 0), refChunk.back(), "chunked prefill");
+  }
+  runtime.end(req2.id);
+
+  std::cout << "PASS synthetic 3-layer (ME*) NemotronHTarget + draftless Runtime (prefill, chunked, 3x decode)\n";
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+  if (argc != 2) {
+    std::cerr << "usage: " << argv[0] << " METALLIB\n";
+    return 2;
+  }
+  @autoreleasepool {
+    try {
+      MetalBackend backend(argv[1]);
+      testMamba2PrefillAndNorm(backend);
+      testMamba2DecodeAndFold(backend);
+      testUngatedRelu2Moe(backend);
+      testNopeAttentionAndE5Norm(backend);
+      testSyntheticEndToEndRuntime(backend);
+      return EXIT_SUCCESS;
+    } catch (const std::exception &error) {
+      std::cerr << "FAIL nemotron-h-metal: " << error.what() << '\n';
+      return EXIT_FAILURE;
+    }
+  }
+}

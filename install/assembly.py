@@ -204,6 +204,13 @@ def _well_formed(record):
     gguf_target = record.get("target_format") == "gguf"
     sources = record.get("sources")
     files = record.get("files")
+    known_family = (
+        families.named(record["family"])
+        if isinstance(record.get("family"), str)
+        else None
+    )
+    draftless = known_family is not None and not known_family.draft_repo
+    required_sources = {"target"} if draftless else {"target", "draft"}
     return (
         set(record) - OPTIONAL_RECORD_KEYS
         == RECORD_KEYS | ({"metadata"} if gguf_target else set())
@@ -221,7 +228,7 @@ def _well_formed(record):
         and record["vision_format"] in VISION_FORMATS
         and (not gguf_target or models.is_hex_digest(record["metadata"], 64))
         and isinstance(sources, dict)
-        and set(sources) - {"tokenizer"} == {"target", "draft"}
+        and required_sources <= set(sources) <= {"target", "draft", "tokenizer"}
         and all(
             isinstance(source, dict)
             and set(source) == {"repo", "revision"}
@@ -253,7 +260,8 @@ def _well_formed(record):
 def _source_files(record):
     """Local components never become Hub-owned just because they are in
     a subdirectory of a source's snapshot."""
-    local_draft = record["sources"]["draft"]["revision"] is None
+    draft = record["sources"].get("draft")
+    local_draft = draft is not None and draft["revision"] is None
     for name, entry in record["files"].items():
         if name.startswith("lora/") or (local_draft and name.startswith("draft/")):
             continue
@@ -335,11 +343,24 @@ def family(path: Path):
 
 def vocabulary(path: Path) -> int:
     """The vocabulary the assembly path names serves: its DFlash2 draft's
-    (draft/config.json), which the engine refuses unless it is its target's
-    (ModelDescriptor.mm readDraftLayout)."""
-    size = models.read_json(Path(path) / "draft/config.json").get("vocab_size")
+    (draft/config.json), or for a draftless model its target's config.json."""
+    draft_config = Path(path) / "draft/config.json"
+    if draft_config.is_file():
+        size = models.read_json(draft_config).get("vocab_size")
+        if type(size) is not int or size <= 0:
+            raise models.ModelError(
+                f"{path}/draft/config.json names no vocabulary size"
+            )
+        return size
+    target_config = models.read_json(Path(path) / "config.json")
+    text = target_config.get("text_config")
+    size = (
+        text.get("vocab_size")
+        if isinstance(text, dict)
+        else target_config.get("vocab_size")
+    )
     if type(size) is not int or size <= 0:
-        raise models.ModelError(f"{path}/draft/config.json names no vocabulary size")
+        raise models.ModelError(f"{path}/config.json names no vocabulary size")
     return size
 
 

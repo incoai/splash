@@ -85,11 +85,43 @@ ATTENTION_QKV_FORMATS(_kv2_g8_vt_f32, 16, 2, 256, 32, true, float, true)
 ATTENTION_QKV(attention_nvfp4_qkv_kv2_g8_vt_f32, 16, 2, 256, 32, true, float, SplashKvNvfp4, true)
 ATTENTION_QKV_FORMATS(_kv2_g16, 32, 2, 256, 32, true, bfloat, false)
 ATTENTION_QKV_FORMATS(_kv2_g16_f32, 32, 2, 256, 32, true, float, false)
+// A layer without RoPE or q/k norms (Nemotron-H) binds neither tables nor norms.
+#define ATTENTION_QKV_NOPE_UNNORMED(Name, QHeads, KHeads, HeadDim, Gated, CacheElement, ValuesTokenMajor)       \
+  kernel void Name(                                                                                             \
+      device const bfloat *qkv [[buffer(0)]],                                                                   \
+      device bfloat *queries [[buffer(1)]],                                                                     \
+      device const SplashKvPage *page_table0 [[buffer(2)]],                                                     \
+      device const SplashKvPage *page_table1 [[buffer(3)]],                                                     \
+      device const SplashKvPage *page_table2 [[buffer(4)]],                                                     \
+      device const SplashKvPage *page_table3 [[buffer(5)]],                                                     \
+      device const SplashKvPage *page_table4 [[buffer(6)]],                                                     \
+      device const SplashKvPage *page_table5 [[buffer(7)]],                                                     \
+      device const SplashKvPage *page_table6 [[buffer(8)]],                                                     \
+      device const SplashKvPage *page_table7 [[buffer(9)]],                                                     \
+      device const SplashLaneRows *layout [[buffer(10)]],                                                       \
+      constant SplashAttentionParams &params [[buffer(11)]],                                                    \
+      uint3 group [[threadgroup_position_in_grid]],                                                             \
+      uint thread_index [[thread_index_in_threadgroup]],                                                        \
+      uint lane [[thread_index_in_simdgroup]],                                                                  \
+      uint simd_group [[simdgroup_index_in_threadgroup]]) {                                                     \
+    threadgroup float reductions[HeadDim / 32];                                                                 \
+    threadgroup bfloat normalized[HeadDim];                                                                     \
+    SPLASH_STORE_MAXIMA_##CacheElement(HeadDim)                                                                 \
+    full_qkv_storage_phase<QHeads, KHeads, HeadDim, 0, Gated, float, CacheElement, ValuesTokenMajor, false>(    \
+        qkv, nullptr, nullptr, nullptr, nullptr, queries,                                                       \
+        SPLASH_LANE_BINDING(group.z, page_table0, page_table1, page_table2, page_table3, page_table4,           \
+                            page_table5, page_table6, page_table7),                                             \
+        layout, params, reductions, normalized, maxima, group, thread_index, lane, simd_group);                 \
+  }
 // Four KV heads of 128 dimensions without an output gate, their whole heads
 // rotated (64 pairs) or unrotated.
 ATTENTION_QKV_FORMATS(_kv4_g8_d128_f32, 32, 4, 128, 64, false, float, false)
 ATTENTION_QKV_NOPE(attention_q8_qkv_kv4_g8_d128_nope_f32, 32, 4, 128, false, float, int8_t, false)
 ATTENTION_QKV_NOPE(attention_bf16_qkv_kv4_g8_d128_nope_f32, 32, 4, 128, false, float, bfloat, false)
+// Two KV heads of 128 dimensions, 32 query heads, NoPE, no q/k norms, no gate (Nemotron-H).
+ATTENTION_QKV_NOPE_UNNORMED(attention_q8_qkv_kv2_g16_d128_nope, 32, 2, 128, false, int8_t, false)
+ATTENTION_QKV_NOPE_UNNORMED(attention_bf16_qkv_kv2_g16_d128_nope, 32, 2, 128, false, bfloat, false)
+#undef ATTENTION_QKV_NOPE_UNNORMED
 #undef ATTENTION_QKV_FORMATS
 #undef ATTENTION_QKV_NOPE
 #undef ATTENTION_QKV

@@ -400,3 +400,19 @@ INKLING2 = ChatFormat(
     # of them (server/images.py prepare_inkling).
     image_pad="<|unused_200054|>",
 )
+# Nemotron-H's (Nemotron-Labs-Cascade-3-30B-A3B, runtime/model/NemotronH.hpp):
+# </s> (id 2) and <|im_end|> (id 11) as stop tokens, a ChatML template that
+# opens <think> when thinking is enabled (or <think></think> when disabled),
+# and Qwen3-Coder XML tool calls (<tool_call> id 14, </think> id 13).
+NEMOTRON = ChatFormat(
+    stop_tokens=("</s>", "<|im_end|>"),
+    think_end_id=13,
+    think_start_ids=(),
+    call_open_id=14,
+    call_syntax=QWEN_XML,
+    reasoning_switch=True,
+    calls_end_reasoning=True,
+    message_boundary="<|im_end|>",
+    turn_openings=("<|im_start|>user", "<|im_start|>assistant", "<|im_start|>tool"),
+    image_pad=None,
+)

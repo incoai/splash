@@ -432,6 +432,8 @@ kernel void moe_gather_rows(device const bfloat *input [[buffer(0)]],
     return;
   const MoeTileDescriptor tile = tiles[group.x];
   const uint column = group.y * 256 + (thread_index % 32) * 8;
+  if (column >= params.input_size)
+    return;
   for (uint row = tile.first_row + thread_index / 32; row < tile.first_row + tile.rows; row += 8) {
     const uint route = grouped_routes[row];
     *reinterpret_cast<device uint4 *>(grouped_input + ulong(row) * params.input_size + column) =
@@ -560,4 +562,12 @@ kernel void moe_combine_convolution(
   // The convolution's taps are static (p.heads 0): it reads no dynamic tap.
   short_convolution_output(at, taps, state_in, residual, output, p, c, packed, tree[packed].ancestors,
                            int(tree[packed].depth), combined[row][position.x]);
+}
+
+// Elementwise ReLU^2 activation in place on BF16 values: x = bf16(max(x, 0)^2).
+kernel void moe_relu_squared(device bfloat *values [[buffer(0)]], constant ulong &count [[buffer(1)]],
+                             uint tid [[thread_position_in_grid]]) {
+  if (tid >= count) return;
+  const float x = max(float(values[tid]), 0.0f);
+  values[tid] = bfloat(x * x);
 }
