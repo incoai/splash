@@ -27,7 +27,9 @@ from dev.tests.server_fixtures import (
     stays_connected,
 )
 from server import server as api
+from server.chat_format import GLIMMER, GLIMMER15
 from server.dialects import scoring
+from server.tokenization import PromptTokenizer
 
 TURNS_TEMPLATE = (
     "{% for message in messages %}<|im_start|>{{ message.role }}\n"
@@ -250,6 +252,51 @@ class JudgmentTests(HarnessTestCase):
                     },
                 )
                 self.assertEqual(status, 200, payload)
+
+    def test_scoring_renders_the_strength_an_effort_none_request_renders(self):
+        # encode_prompt renders as a request with effort none renders: the
+        # format's mapped strength under its reasoning kwarg. A raw
+        # reasoning_effort none reaches a template that reads the effort as
+        # a strength otherwise: 1.5's raises on it and renders its default
+        # xhigh, 1.0's ignores it and renders high, either way not the low
+        # a none request gets.
+        def template(kwarg, default, guarded):
+            return (
+                "{% for message in messages %}{{ message.content }}{% endfor %}"
+                "{% set effort = "
+                + kwarg
+                + " | default('"
+                + default
+                + "', true) %}"
+                + (
+                    "{% if effort not in ['low', 'medium', 'high', 'xhigh'] %}"
+                    "{{ raise_exception('Unsupported reasoning_effort: ' ~ effort) }}{% endif %}"
+                    if guarded
+                    else ""
+                )
+                + "effort:{{ effort }}"
+            )
+
+        for label, chat_format, kwarg, default, guarded in (
+            ("1.0", GLIMMER, "reasoning_strength", "high", False),
+            ("1.5", GLIMMER15, "reasoning_effort", "xhigh", True),
+        ):
+            with self.subTest(family=label):
+                source = template(kwarg, default, guarded)
+                tokenizer = byte_tokenizer(source)
+                prompt_tokenizer = PromptTokenizer(
+                    tokenizer, chat_format.message_boundary, 8192
+                )
+                _, _, text = scoring.encode_prompt(
+                    prompt_tokenizer,
+                    source,
+                    [{"role": "user", "content": "question"}],
+                    ["a"],
+                    chat_format=chat_format,
+                    admit=lambda _count: None,
+                    checkpoint=lambda: None,
+                )
+                self.assertIn("effort:low", text)
 
     def test_judgments_requires_auth_when_configured(self):
         runtime = FakeRuntime(Plan(logits=(0.0, 1.0)))

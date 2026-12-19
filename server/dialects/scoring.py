@@ -231,6 +231,11 @@ def encode_prompt(
                 tools=None,
                 add_generation_prompt=True,
             ),
+            # The strength a request with effort none renders, as the
+            # frontend's prompt does: a template that reads the effort as a
+            # strength (Muse Glimmer's) would otherwise render its own
+            # default, the effort none's opposite end.
+            **chat_format.strength_options("none"),
         },
     )
     if chat_format.think_start_ids:
