@@ -33,11 +33,11 @@ static_assert(kNarrowLaneRows == SPLASH_DRAFT_QUERY_ROWS && kNarrowLaneRows <= S
 
 // The least lane cap a decode step of `rows` rows over `lanes` lanes needs:
 // that of the narrow GDN decode kernels (SPLASH_GDN_NARROW_ROWS) while the
-// step's rows give each lane no more, which took 13-19% less time than
-// those of sixteen over a layer's 8-row chains (DRAM-cold, an M6); else a
-// verify block's most. A forced step's cap, and --verify-rows all's; a
-// cycle's own step takes the wide cap below it too where its allocation gives
-// a lane more than the narrow cap (model::StepCosts::choose).
+// step's rows give each lane no more, which those of sixteen take up to 5%
+// longer for (common/gdn_decode.h); else a verify block's most. A forced
+// step's cap, and --verify-rows all's; a cycle's own step takes the wide cap
+// below it too where its allocation gives a lane more than the narrow cap
+// (model::StepCosts::choose).
 [[nodiscard]] constexpr uint32_t verifyLaneCap(uint32_t rows, uint32_t lanes) noexcept {
   return rows <= uint64_t{kNarrowLaneRows} * lanes ? kNarrowLaneRows : SPLASH_TARGET_VERIFY_ROWS;
 }

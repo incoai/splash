@@ -28,7 +28,7 @@ def request_frame(**overrides) -> wire.RequestFrame:
         absolute_deadline_unix_micros=1,
         remaining_deadline_micros=1,
         logical_max_output_tokens=1,
-        prompt_tokens=(1,),
+        prompt_tokens=array.array("I", (1,)),
         sampling=wire.SamplingParameters(),
         seed=0,
         constraint=wire.ConstraintMode.NONE,
@@ -206,7 +206,7 @@ def _decode_request(payload: bytes, patch: int) -> wire.RequestFrame:
         thinking_start_count,
     ) = _REQUEST.unpack_from(payload)
     offset = _REQUEST.size
-    prompt = _words(payload, offset, prompt_count)
+    prompt = array.array("I", payload[offset : offset + 4 * prompt_count])
     offset += 4 * prompt_count
     spans = []
     for index in range(span_count):

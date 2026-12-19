@@ -427,14 +427,27 @@ struct Layout final {
                     minimumExtentPages());
   }
 
+  // Whether a pool may take extents of `extent` pages: whole alignment units
+  // between the smallest and the largest size, and no multiple of a smaller
+  // such size, which leaves no fewer pages over at any budget and holds fewer
+  // beside other memory (the 35B's 512 pages, which took over its 256 on a
+  // tie and held 8,192 tokens fewer beside an image).
+  [[nodiscard]] constexpr bool extentSize(uint64_t extent) const noexcept {
+    const uint32_t step = extentAlignmentPages();
+    const uint64_t smallest = minimumExtentPages();
+    if (!smallest || extent < smallest || extent > maximumExtentPages() || extent % step)
+      return false;
+    for (uint64_t times = 2; extent / times >= smallest; ++times)
+      if (extent % times == 0 && extent / times % step == 0)
+        return false;
+    return true;
+  }
+
   // The extent size of a pool that holds `pages` pages: all of a pool's
   // extents hold the same number of pages, because kernels find a layer's
-  // region from that number. Of the sizes above that fit the pool, the one
-  // that leaves the fewest pages over, and the one nearest the target on a
-  // tie; never a multiple of a smaller size, which leaves no fewer over at
-  // any budget and holds fewer beside other memory (the 35B's 512 pages,
-  // which took over its 256 on a tie and held 8,192 tokens fewer beside an
-  // image). Zero when the pool holds fewer pages than the smallest size.
+  // region from that number. Of the sizes a pool may take that fit it, the
+  // one that leaves the fewest pages over, and the one nearest the target on
+  // a tie. Zero when the pool holds fewer pages than the smallest size.
   [[nodiscard]] constexpr uint32_t extentPagesFor(uint64_t pages) const noexcept {
     const uint32_t step = extentAlignmentPages();
     const uint64_t smallest = minimumExtentPages();
@@ -443,15 +456,12 @@ struct Layout final {
     const uint64_t largest = std::min<uint64_t>(maximumExtentPages(), pages);
     uint64_t best = 0, bestLeft = 0, bestDistance = 0;
     for (uint64_t extent = smallest; extent <= largest; extent += step) {
-      bool multiple = false;
-      for (uint64_t times = 2; extent / times >= smallest; ++times)
-        multiple = multiple || (extent % times == 0 && extent / times % step == 0);
       const uint64_t bytes = extent * bytesPerModelPage();
       const uint64_t distance = bytes > kAllocationExtentTargetBytes
                                     ? bytes - kAllocationExtentTargetBytes
                                     : kAllocationExtentTargetBytes - bytes;
-      if (!multiple && (!best || pages % extent < bestLeft ||
-                        (pages % extent == bestLeft && distance < bestDistance))) {
+      if (extentSize(extent) && (!best || pages % extent < bestLeft ||
+                                 (pages % extent == bestLeft && distance < bestDistance))) {
         best = extent;
         bestLeft = pages % extent;
         bestDistance = distance;
@@ -459,26 +469,24 @@ struct Layout final {
     }
     return static_cast<uint32_t>(best);
   }
-  // The pages of `pages` that whole extents hold: of `extentPages` pages, or
-  // of the size a pool of `pages` takes (zero extentPages, extentPagesFor).
-  // The memory plan counts one request's KV by it, and the hot block cache
-  // its target.
-  [[nodiscard]] constexpr uint64_t capacityPages(uint64_t pages, uint32_t extentPages = 0) const noexcept {
-    if (!extentPages)
-      extentPages = extentPagesFor(pages);
+  // The pages of `pages` that whole extents of `extentPages` pages hold. The
+  // memory plan counts one request's KV by it, and the hot block cache its
+  // target.
+  [[nodiscard]] constexpr uint64_t capacityPages(uint64_t pages, uint32_t extentPages) const noexcept {
     return extentPages ? pages - pages % extentPages : 0;
   }
-  // The most `bytes(extentPages)` gives over every extent size above, for
-  // memory sized before a pool's extent is known: allocated at that most, or
-  // within it in the pool's extents, it holds whichever the pool takes. In
-  // Qwen3.8-Flash-Next's BF16 extents, 1,024 pages take 1,152 in extents of
-  // 192 and 1,120 in the largest, of 224.
+  // The most `bytes(extentPages)` gives over every size a pool may take
+  // (extentSize), for memory sized before a pool's extent is known:
+  // allocated at that most, or within it in the pool's extents, it holds
+  // whichever the pool takes. In Qwen3.8-Flash-Next's BF16 extents, 1,024
+  // pages take 1,120 in extents of 160 or of 224, the most.
   template <class Bytes>
   [[nodiscard]] constexpr uint64_t mostOverExtents(const Bytes &bytes) const {
     uint64_t most = 0;
     const uint32_t step = extentAlignmentPages();
     for (uint64_t extent = minimumExtentPages(); step && extent && extent <= maximumExtentPages(); extent += step)
-      most = std::max<uint64_t>(most, bytes(static_cast<uint32_t>(extent)));
+      if (extentSize(extent))
+        most = std::max<uint64_t>(most, bytes(static_cast<uint32_t>(extent)));
     return most;
   }
 

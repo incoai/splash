@@ -35,7 +35,7 @@ from dev.tests.tool_output import (
 )
 from install import families
 from server import backend as backend_api
-from server import constraints, tool_schema
+from server import constraints, serve_options, tool_schema
 from server import output as model_output
 from server import protocol as wire
 from server import server as api
@@ -519,10 +519,7 @@ class ModelOpenedReasoningTests(unittest.TestCase):
 
     def test_reasoning_tokens_are_those_inside_the_model_s_think_block(self):
         texts = {1: "a", 2: " b", 6: "<think>", 7: "</think>", 10: "<tool_call>"}
-        tokenizer = SimpleNamespace(
-            backend_tokenizer=None,
-            decode=lambda ids: "".join(texts[token] for token in ids),
-        )
+        tokenizer = fixtures.TextTokenizer(texts)
         chat_format = replace(
             FLINT, think_start_ids=(6,), think_end_id=7, call_open_id=10
         )
@@ -536,8 +533,7 @@ class ModelOpenedReasoningTests(unittest.TestCase):
             ([], 0, False),
         ):
             with self.subTest(token_ids=token_ids):
-                streamer = backend_api.CallbackStreamer(tokenizer, lambda *_: None)
-                streamer.token_ids = token_ids
+                streamer = fixtures.streamed(tokenizer, token_ids)
                 self.assertEqual(
                     streamer.count_reasoning_tokens(chat_format, False, True), expected
                 )
@@ -845,8 +841,8 @@ class FlintTokenizerContractTests(unittest.TestCase):
             ),
         )
         self.assertEqual((FLINT.call_open_id, FLINT.call_syntax), (150010, GLM_ARGS))
-        self.assertFalse(FLINT.calls_end_reasoning)
-        self.assertTrue(QWEN.calls_end_reasoning)
+        self.assertFalse(FLINT.calls_in_reasoning)
+        self.assertTrue(QWEN.calls_in_reasoning)
 
 
 class FlintPromptTests(unittest.TestCase):
@@ -1059,13 +1055,16 @@ class FlintPromptTests(unittest.TestCase):
         )
         backend.post_processor = processors.ByteLevel(trim_offsets=False)
         cache = PromptTokenizer(
-            tokenizer, FLINT.message_boundary, fixtures.NATIVE_CONTEXT
+            tokenizer,
+            FLINT.message_boundary,
+            fixtures.NATIVE_CONTEXT,
+            serve_options.DEFAULT_CONCURRENT_REQUESTS,
         )
         self.assertTrue(cache.enabled)
         first = "<|user|>" + "Paris 12345 " * 400 + "<|assistant|>"
         later = first + "Sunny.<|user|>And Rome?<|assistant|>"
         for text in (first, later):
-            self.assertEqual(
+            self.assertSequenceEqual(
                 cache.encode(text),
                 tokenizer(text, add_special_tokens=False)["input_ids"],
             )
@@ -1303,6 +1302,7 @@ class InklingReadingTests(unittest.TestCase):
         model, thinking, text, end, name = 200001, 200008, 200004, 200010, 4
         texts = {model: MODEL, thinking: THINKING, text: TEXT, end: END}
         texts |= {1: "a", 2: "b", 3: "c", name: "weather"}
+        tokenizer = fixtures.TextTokenizer(texts)
         # The last item: whether the output ends inside a reasoning block
         # (reasoning_open).
         for token_ids, expected, inside in (
@@ -1317,14 +1317,7 @@ class InklingReadingTests(unittest.TestCase):
             ([], 0, False),
         ):
             with self.subTest(token_ids=token_ids):
-                streamer = backend_api.CallbackStreamer(
-                    SimpleNamespace(
-                        backend_tokenizer=None,
-                        decode=lambda ids: "".join(texts[token] for token in ids),
-                    ),
-                    lambda *_: None,
-                )
-                streamer.token_ids = token_ids
+                streamer = fixtures.streamed(tokenizer, token_ids)
                 self.assertEqual(
                     streamer.count_reasoning_tokens(INKLING2, False, False), expected
                 )
@@ -1929,30 +1922,80 @@ class InklingPromptTests(unittest.TestCase):
         frontend = self.frontend()
         ask = {"role": "user", "content": "hi"}
         weather = {"function": {"name": "weather"}}
-        for late, error in (
-            ({}, "array"),
-            ([3], "function tools"),
-            ([weather], "duplicate tool name"),
+        for top, late, error in (
+            ([weather], {}, "array"),
+            ([weather], [3], "function tools"),
+            ([weather], [weather, weather], "duplicate tool name"),
+            ([weather, weather], [], "duplicate tool name"),
         ):
-            with self.subTest(late=late), self.assertRaisesRegex(APIError, error):
-                frontend.apply_template(
-                    {
-                        "messages": [ask, {"role": "system", "tools": late}, ask],
-                        "tools": [weather],
-                    },
-                    deadline=fixtures.FOREVER,
-                )
+            with self.subTest(top=top, late=late):
+                with self.assertRaisesRegex(APIError, error):
+                    frontend.apply_template(
+                        {
+                            "messages": [ask, {"role": "system", "tools": late}, ask],
+                            "tools": top,
+                        },
+                        deadline=fixtures.FOREVER,
+                    )
+
+    def test_a_later_declaration_replaces_the_tool_of_its_name(self):
+        """A client whose tool changed declares it again: its calls follow
+        the last definition, strict or not, whichever the first was."""
+        frontend = self.frontend()
+        ask = {"role": "user", "content": "hi"}
+
+        def parameters(unit):
+            return {
+                "type": "object",
+                "properties": {unit: {"type": "string"}},
+                "required": [unit],
+            }
+
+        def weather(unit, strict):
+            return {
+                "function": {
+                    "name": "weather",
+                    "strict": strict,
+                    "parameters": parameters(unit),
+                }
+            }
+
+        named = {"type": "function", "function": {"name": "weather"}}
+        for strict in (True, False):
+            body = {
+                "messages": [
+                    ask,
+                    {"role": "system", "tools": [weather("celsius", not strict)]},
+                    ask,
+                    {"role": "system", "tools": [weather("kelvin", strict)]},
+                    ask,
+                ],
+                "tools": [weather("fahrenheit", not strict)],
+            }
+            for choice in ("auto", named):
+                with self.subTest(strict=strict, choice=choice):
+                    policy = frontend.prepare(
+                        {**body, "tool_choice": choice}, deadline=fixtures.FOREVER
+                    ).tool_policy
+                    self.assertEqual(policy.schemas, {"weather": parameters("kelvin")})
+                    self.assertEqual(
+                        policy.strict, frozenset({"weather"} if strict else ())
+                    )
+                    self.assertEqual(policy.declared, frozenset({"weather"}))
 
     def test_prompt_tokens_are_reused_after_the_last_message(self):
         tokenizer = inkling2_tokenizer()
         cache = PromptTokenizer(
-            tokenizer, INKLING2.message_boundary, fixtures.NATIVE_CONTEXT
+            tokenizer,
+            INKLING2.message_boundary,
+            fixtures.NATIVE_CONTEXT,
+            serve_options.DEFAULT_CONCURRENT_REQUESTS,
         )
         self.assertTrue(cache.enabled)
         first = "<|message_user|>" + TEXT + "Paris 12345 " * 400 + END
         later = first + block(TEXT, "Sunny.")
         for text in (first, later):
-            self.assertEqual(
+            self.assertSequenceEqual(
                 cache.encode(text),
                 tokenizer(text, add_special_tokens=False)["input_ids"],
             )

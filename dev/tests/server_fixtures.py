@@ -17,6 +17,7 @@ import subprocess
 import threading
 import time
 import unittest
+from array import array
 from types import SimpleNamespace
 from unittest import mock
 
@@ -124,6 +125,27 @@ def byte_backend(fragments):
     backend = Tokenizer(models.WordLevel(vocabulary, unk_token="[UNK]"))
     backend.decoder = decoders.ByteLevel()
     return backend
+
+
+class TextTokenizer:
+    """A tokenizer whose tokens are `texts`' values by their IDs, which a
+    CallbackStreamer streams and decodes as it does a model's."""
+
+    def __init__(self, texts):
+        self.texts = texts
+        self.backend_tokenizer = byte_backend(texts)
+
+    def decode(self, token_ids, **_options):
+        return "".join(self.texts[token] for token in token_ids)
+
+
+def streamed(tokenizer, token_ids, tags=()):
+    """The CallbackStreamer of an output of token_ids that ended, through
+    `tokenizer`, its chat format's `tags` read as tags."""
+    streamer = backend_api.CallbackStreamer(tokenizer, lambda _text: None, tags=tags)
+    streamer.put_tokens(token_ids)
+    streamer.end()
+    return streamer
 
 
 def grammar_tokenizers():
@@ -538,12 +560,24 @@ class FakeRuntime:
     def submit(self, request, *, on_event=None, on_complete=None):
         if self.pending_count >= self.pending_limit:
             raise engine_runtime.PendingLimitExceeded("fake runtime is full")
+        request_id = len(self.calls) + 1
+        # Serialized as MultiplexedRuntime.submit serializes it, so a frame
+        # it refuses is refused here too.
+        absolute, remaining = engine_runtime._wire_deadline(request.deadline)
+        wire.serialize_message(
+            dataclasses.replace(
+                request.frame,
+                request_id=request_id,
+                absolute_deadline_unix_micros=absolute,
+                remaining_deadline_micros=remaining,
+            )
+        )
         plan = None
         if not self.manual:
             plan = self.plans.pop(0) if self.plans else Plan([[4]])
         call = FakeCall(
             self,
-            len(self.calls) + 1,
+            request_id,
             request,
             on_event,
             on_complete,
@@ -625,6 +659,16 @@ class FakeRuntime:
     def kill(self):
         # The engine is gone; its calls end as the test ends them.
         self.ready = False
+
+
+def wait_until(predicate, what="the test's condition did not hold", timeout=5.0):
+    """Returns once predicate() is true, read every 5 ms; fails the test,
+    saying `what`, where it is not true within `timeout` seconds."""
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"{what} within {timeout:g} s")
+        time.sleep(0.005)
 
 
 def console_written():
@@ -882,7 +926,7 @@ def request(
         absolute_deadline_unix_micros=0,
         remaining_deadline_micros=0,
         logical_max_output_tokens=logical_max_output_tokens,
-        prompt_tokens=prompt_tokens or (token, token + 1),
+        prompt_tokens=array("I", prompt_tokens or (token, token + 1)),
         sampling=sampling or wire.SamplingParameters(),
         seed=seed,
         constraint=constraint,
@@ -1011,6 +1055,7 @@ def main_args(**overrides):
             "persistent_cache": False,
             "cache_dir": None,
             "decode_share": None,
+            "decode_gap": serve_options.DEFAULT_DECODE_GAP_MS,
             "gpu_share": 100,
             "max_concurrent_requests": serve_options.DEFAULT_CONCURRENT_REQUESTS,
             "disable_ane": False,
@@ -1021,7 +1066,9 @@ def main_args(**overrides):
             "max_image_pixels": images.MAX_PIXELS,
             "request_timeout": None,
             "shutdown_timeout": serve_options.DEFAULT_SHUTDOWN_TIMEOUT,
-            "queue_size": 1,
+            # The fewest the start admits beside the default lanes: a size below
+            # them is raised, with a warning (serve_options.queue_size).
+            "queue_size": serve_options.DEFAULT_CONCURRENT_REQUESTS,
             "host": "127.0.0.1",
             "allowed_host": [],
             "allowed_origin": [],
@@ -1120,7 +1167,7 @@ def no_signed_thinking(signature):
 def make_job(request_id=101, *, constraint=None, temperature=0.0):
     return backend_api.Job(
         request_id=request_id,
-        prompt_tokens=[11, 12, 13, 14],
+        prompt_tokens=array("I", [11, 12, 13, 14]),
         max_new_tokens=37,
         seed=0x123456789ABCDEF0,
         sampling=wire.SamplingParameters(
@@ -1146,6 +1193,7 @@ class Harness:
         queue_size=4,
         timeout=2,
         max_context=128,
+        lanes=2,
         model="test-model",
         request_logger=lambda _record: None,
         constraint_factory=None,
@@ -1176,7 +1224,7 @@ class Harness:
             model,
             max_context,
             timeout,
-            2,
+            lanes,
             constraint_factory=constraint_factory,
             thinking_codec=thinking_codec,
             vision=vision,

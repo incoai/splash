@@ -4,6 +4,7 @@
 #include "HostKvExtents.hpp"
 #include "TestChecks.hpp"
 #include "TestFamilies.hpp"
+#include "ops/AttentionPlanning.hpp"
 #include "ops/PagedAttention.hpp"
 #include "Q8PageFormatReference.hpp"
 #include "ops/KernelCalibration.hpp"
@@ -32,8 +33,8 @@ constexpr uint32_t kQueryHeads = 24;
 constexpr uint32_t kQueryHeadsPerKvHead = 6;
 // The test library's store of the K/V the test stages (attention_store_test.metal).
 constexpr std::string_view kChunkedPrefillStorePipeline = "test_staged_kv_store_q8";
-constexpr std::string_view kPrefillAttentionSplitPipeline = "attention_q8_split";
-constexpr std::string_view kPrefillAttentionReducePipeline = "attention_reduce";
+constexpr std::string_view kPrefillAttentionSplitPipeline = "attention_q8_chunk";
+constexpr std::string_view kPrefillAttentionReducePipeline = "attention_chunk_reduce";
 struct AttentionPipelines {
   id<MTLComputePipelineState> split;
   id<MTLComputePipelineState> reduce;
@@ -298,7 +299,7 @@ void fillCurrent(Case &data, uint32_t variant = 0, uint32_t queryOffset = 0) {
 SplashAttentionParams sequenceParams(const Case &data, uint32_t splits = 0) {
   SplashAttentionParams params{.sequences = 1, .first_sequence = 0, .rows = data.params.chunk_tokens,
                                .tiles = attentionTiles(data.params.chunk_tokens), .trees = 0, .last_rows = 0,
-                               .kv = data.layer, .sequence = {}};
+                               .kv = data.layer, .sequence = {}, .tile_sequence = {}};
   params.sequence[0] = {.committed_tokens = data.params.committed_tokens,
                         .row_bound = data.params.chunk_tokens,
                         .layout_row = 0,
@@ -313,10 +314,15 @@ SplashAttentionParams sequenceParams(const Case &data, uint32_t splits = 0) {
   return params;
 }
 
-// A dispatch of one sequence binds its page table in every sequence's place.
-void setPageTables(id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> table, NSUInteger first) {
-  for (NSUInteger index = first; index < first + SPLASH_MAXIMUM_BATCH_WIDTH; ++index)
-    [encoder setBuffer:table offset:0 atIndex:index];
+// The command's page tables at `index`, a lane table (kernels/common/
+// lane_table.h) of each sequence's in turn, which the encoder makes resident.
+void setPageTables(id<MTLComputeCommandEncoder> encoder, std::span<const id<MTLBuffer>> tables, NSUInteger index) {
+  std::vector<uint64_t> addresses;
+  for (id<MTLBuffer> table : tables) {
+    addresses.push_back(table.gpuAddress);
+    [encoder useResource:table usage:MTLResourceUsageRead];
+  }
+  [encoder setBytes:addresses.data() length:addresses.size() * sizeof(uint64_t) atIndex:index];
 }
 
 // The case's one sequence as the command's layout: its rows from row 0.
@@ -332,20 +338,22 @@ void encodeStore(id<MTLComputeCommandEncoder> encoder,
   setLayout(encoder, data, 0);
   [encoder setBuffer:data.chunkKeys offset:0 atIndex:1];
   [encoder setBuffer:data.chunkValues offset:0 atIndex:2];
-  setPageTables(encoder, data.pageTableBuffer, 3);
-  [encoder setBytes:&params length:sizeof(params) atIndex:3 + SPLASH_MAXIMUM_BATCH_WIDTH];
+  [encoder setBytes:&params length:sizeof(params) atIndex:3];
+  setPageTables(encoder, std::span(&data.pageTableBuffer, 1), 4);
   data.pool->use(encoder, MTLResourceUsageWrite);
   [encoder dispatchThreadgroups:MTLSizeMake(kKvHeads, data.params.chunk_tokens, 1)
              threadsPerThreadgroup:MTLSizeMake(kHeadDimension, 1, 1)];
 }
 
-// The case's plan in a prompt chunk's workspace.
+// The case's plan in a prompt chunk's workspace on a GPU of 16 cores.
 splash::ops::AttentionPlan planOf(const Case &data) {
   const std::array sequence{data.params};
   const splash::kv::Layout layout{1, kKvHeads, kHeadDimension};
   return splash::ops::PagedAttention::plan(
-      sequence, kQueryHeads, layout, splash::ops::kApple10Attention, splash::ops::Int8Activations::Off,
-      splash::ops::PagedAttention::workspace(splash::ops::kAttentionSequenceSplits, kQueryHeads, layout));
+      sequence, kQueryHeads, layout, splash::test::onCores(splash::ops::kApple10Attention, 16),
+      splash::ops::Int8Activations::Off,
+      splash::ops::PagedAttention::workspace(splash::ops::kAttentionSequenceSplits, kQueryHeads, layout),
+      splash::ops::StepKind::Prefill);
 }
 
 void encodeAttention(id<MTLComputeCommandEncoder> encoder,
@@ -355,31 +363,33 @@ void encodeAttention(id<MTLComputeCommandEncoder> encoder,
   require(plan.workspace().partialsBytes <= data.partials.length &&
               plan.workspace().statisticsBytes <= data.statistics.length,
           "attention splits exceed the shared arena");
-  const SplashAttentionParams params =
-      overrideParams ? *overrideParams : sequenceParams(data, plan.sequences()[0].splits);
-  const auto split = plan.splitGroups(plan.dispatches()[0]), reduce = plan.reduceGroups(plan.dispatches()[0]);
+  // A sequence of one split writes its rows itself; another's splits leave
+  // partials for the reduce. Its history is too short for two passes.
+  require(plan.sequences()[0].passes == 1, "the chunk reads its history in passes");
+  const SplashAttentionChunkParams params{
+      .attention = overrideParams ? *overrideParams : sequenceParams(data, plan.sequences()[0].splits),
+      .sequence = 0, .entry_shift = 0, .pass = 0, .pass_pages = plan.passPages(), .passes = {1}, .place_sequence = {}};
+  const auto split = plan.splitGroups(plan.dispatches()[0]), reduce = plan.chunkReduceGroups(plan.sequences()[0]);
   [encoder setComputePipelineState:pipelines.split];
   [encoder setBuffer:data.queries offset:0 atIndex:0];
   [encoder setBuffer:data.partials offset:0 atIndex:1];
   [encoder setBuffer:data.statistics offset:0 atIndex:2];
-  setPageTables(encoder, data.pageTableBuffer, 3);
-  // Without tree rows the split binds another buffer in their place.
-  [encoder setBuffer:data.partials offset:0 atIndex:3 + SPLASH_MAXIMUM_BATCH_WIDTH];
-  setLayout(encoder, data, 4 + SPLASH_MAXIMUM_BATCH_WIDTH);
-  [encoder setBytes:&params length:sizeof(params) atIndex:5 + SPLASH_MAXIMUM_BATCH_WIDTH];
+  [encoder setBuffer:data.packed offset:0 atIndex:3];
+  [encoder setBuffer:data.output offset:0 atIndex:4];
+  setLayout(encoder, data, 5);
+  [encoder setBytes:&params length:sizeof(params) atIndex:6];
+  setPageTables(encoder, std::span(&data.pageTableBuffer, 1), 7);
   data.pool->use(encoder, MTLResourceUsageRead);
   [encoder dispatchThreadgroups:MTLSizeMake(split.x, split.y, split.z)
-             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-  // The plain reduce writes no table: the output rows take the table's and
-  // its sums' bindings.
+             threadsPerThreadgroup:MTLSizeMake(kHeadDimension, 1, 1)];
+  if (params.attention.sequence[0].split_count == 1) return;
   [encoder setComputePipelineState:pipelines.reduce];
   [encoder setBuffer:data.partials offset:0 atIndex:0];
   [encoder setBuffer:data.statistics offset:0 atIndex:1];
   [encoder setBuffer:data.packed offset:0 atIndex:2];
-  for (NSUInteger index = 3; index < 6; ++index)
-    [encoder setBuffer:data.output offset:0 atIndex:index];
-  setLayout(encoder, data, 6);
-  [encoder setBytes:&params length:sizeof(params) atIndex:7];
+  [encoder setBuffer:data.output offset:0 atIndex:3];
+  setLayout(encoder, data, 4);
+  [encoder setBytes:&params length:sizeof(params) atIndex:5];
   [encoder dispatchThreadgroups:MTLSizeMake(reduce.x, reduce.y, reduce.z)
              threadsPerThreadgroup:MTLSizeMake(kHeadDimension, 1, 1)];
 }
@@ -837,7 +847,8 @@ void testBatchedStore(id<MTLDevice> device, id<MTLCommandQueue> queue,
       HostKvExtents::mixedPages(geometry, 2 * lanes, lanes);
 
   SplashAttentionParams params{.sequences = lanes, .first_sequence = 0, .rows = lanes * rows, .tiles = lanes,
-                               .trees = 0, .last_rows = 0, .kv = pool.pages->layer(kLayer), .sequence = {}};
+                               .trees = 0, .last_rows = 0, .kv = pool.pages->layer(kLayer),
+                               .sequence = {}, .tile_sequence = {}};
   id<MTLBuffer> layout = makeBuffer(device, lanes * sizeof(SplashLaneRows));
   std::array<std::array<uint32_t, 2>, lanes> tables{};
   std::array<id<MTLBuffer>, lanes> tableBuffers{};
@@ -882,10 +893,8 @@ void testBatchedStore(id<MTLDevice> device, id<MTLCommandQueue> queue,
   [encoder setBuffer:layout offset:0 atIndex:0];
   [encoder setBuffer:chunkKeys offset:0 atIndex:1];
   [encoder setBuffer:chunkValues offset:0 atIndex:2];
-  // Every table's place is bound, lanes past the batch's with lane 0's.
-  for (uint32_t lane = 0; lane < SPLASH_MAXIMUM_BATCH_WIDTH; ++lane)
-    [encoder setBuffer:tableBuffers[lane < lanes ? lane : 0] offset:0 atIndex:3 + lane];
-  [encoder setBytes:&params length:sizeof(params) atIndex:3 + SPLASH_MAXIMUM_BATCH_WIDTH];
+  [encoder setBytes:&params length:sizeof(params) atIndex:3];
+  setPageTables(encoder, tableBuffers, 4);
   pool.use(encoder, MTLResourceUsageWrite);
   [encoder dispatchThreadgroups:MTLSizeMake(kKvHeads, rows, lanes)
              threadsPerThreadgroup:MTLSizeMake(kHeadDimension, 1, 1)];
@@ -949,7 +958,17 @@ void testContract() {
   static_assert(offsetof(SplashAttentionSequence, block_stride) == 36);
   static_assert(offsetof(SplashAttentionSequence, block_list) == 40);
   static_assert(offsetof(SplashAttentionParams, kv) == 24 && offsetof(SplashAttentionParams, sequence) == 32 &&
-                sizeof(SplashAttentionParams) == 32 + 44 * SPLASH_MAXIMUM_BATCH_WIDTH);
+                offsetof(SplashAttentionParams, tile_sequence) == 32 + 44 * SPLASH_MAXIMUM_BATCH_WIDTH &&
+                sizeof(SplashAttentionParams) ==
+                    32 + 44 * SPLASH_MAXIMUM_BATCH_WIDTH + SPLASH_ATTENTION_DISPATCH_TILES);
+  // The list's grid leads it, where an indirect dispatch reads it.
+  static_assert(offsetof(SplashAttentionSplits, threadgroups) == 0 && offsetof(SplashAttentionSplits, first_slot) == 12 &&
+                offsetof(SplashAttentionSplits, split_count) == 12 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH &&
+                offsetof(SplashAttentionSplits, part) == 12 + 8 * SPLASH_MAXIMUM_BATCH_WIDTH &&
+                offsetof(SplashAttentionSplits, sequence) ==
+                    offsetof(SplashAttentionSplits, part) + 2 * SPLASH_ATTENTION_LISTED_SPLITS &&
+                offsetof(SplashAttentionSplits, index) ==
+                    offsetof(SplashAttentionSplits, sequence) + SPLASH_ATTENTION_LISTED_SPLITS);
   ChunkedPrefillParams params{129, 8, 32, 5};
   require(chunkedPrefillValidationError(params).empty(),
           "partial committed page must be a valid direct-Q8 input");
@@ -989,10 +1008,14 @@ void run(const char *libraryPath) {
       makePipeline(device, library, kPrefillAttentionReducePipeline.data())};
   id<MTLCommandQueue> queue = [device newCommandQueue];
   testContract();
-  testAttentionAndDirectStore(device, queue, store, attention);
-  testAttentionGeometries(device, queue, store, attention);
-  testChunkReference(device, queue, store, attention);
-  testInvalidAttentionParams(device, queue, attention);
+  // An Apple9's chunk attends in the decode lanes' tiles, which
+  // paged-attention-plan checks.
+  if ([device supportsFamily:MTLGPUFamilyApple10]) {
+    testAttentionAndDirectStore(device, queue, store, attention);
+    testAttentionGeometries(device, queue, store, attention);
+    testChunkReference(device, queue, store, attention);
+    testInvalidAttentionParams(device, queue, attention);
+  }
   testCommitIndexOverwrite(device, queue, store);
   testBatchedStore(device, queue, store);
   std::cout << "q8_chunked_prefill_metal_test: ok\n";

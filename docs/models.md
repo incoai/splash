@@ -146,8 +146,11 @@ values are exactly MXFP8's load as MXFP8 instead, losslessly, as a GGUF's do. Th
 beta and the token table load unquantized as stored, an F32 router or message
 gate of BF16's values as BF16 ([GGUF targets](#gguf-targets)). An affine weight is
 `s * q + z` for its group's bf16 `.scales` and `.biases` and its code `q`,
-packed little-endian in `.weight`'s 32-bit words at every width; an mxfp4
-weight is an E2M1 code times
+packed little-endian in `.weight`'s 32-bit words at every width; F16 scales
+and biases, which MLX writes where it quantized F16 weights
+(`ukisai/Swift-Qwen4-35B-A3B-MLX-4bit`'s), load rounded to the nearest bf16,
+as the checkpoint with them cast to BF16 loads, each moved by less than 2^-8
+of itself; an mxfp4 weight is an E2M1 code times
 its group's power of two, a uint8 scale, which is GGUF's MXFP4; an mxfp8 weight
 is an E4M3 value, a byte of `.weight`, times its group's power of two, the
 same scale; an nvfp4 weight is an E2M1 code times its 16 elements' E4M3 scale,
@@ -185,10 +188,12 @@ leading layers' FFN is dense and its shared expert, two routed experts wide and
 ungated, runs as two slices.
 
 For long reasoning on Qwen4-35B-A3B we recommend its GGUF, and the app
-suggests `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M` on every Mac it suggests
-Qwen4-35B-A3B on, 24 GB or more (`install/suggested-models.tsv` lists it
-before the MLX conversion, for the same memory). In our tests on a 36 GB M5 Max, 108 runs of each quantization
-over twelve long-reasoning prompts at a 16K-token cap,
+suggests it on every Mac it suggests Qwen4-35B-A3B on:
+`unsloth/Qwen4-35B-A3B-GGUF:UD-Q2_K_XL` from 16 GB and
+`unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M` from 24 GB
+(`install/suggested-models.tsv` lists it before the MLX conversion, for the
+same memory). In our tests on a 36 GB M5 Max, 108 runs each of UD-Q4_K_M and
+the MLX conversion over twelve long-reasoning prompts at a 16K-token cap,
 `mlx-community/Qwen4-35B-A3B-4bit`, which quantizes every linear layer to
 4-bit affine in groups of 64, attention and GDN included, ran out of tokens
 with its thinking open 72 times against the GGUF's 49 and fell into
@@ -445,7 +450,7 @@ layer's (`middle_cycle_cross_pass_queries`, its q and FFN rows, and
 `_kv_queries`, its k and v rows), its block mix queries in lists of every
 layer's (`attn_res.attn_queries`, `mlp_queries`). A loop layer's message
 gates load as stored, F32 or BF16, an F32 one of BF16's values as BF16
-([GGUF targets](#gguf-targets)). The fused kernels take a call's gates (its
+([GGUF targets](#gguf-targets)). The gates' kernels take a call's gates (its
 q, k and v gates, or its FFN gate) in one format, so a call that mixes the
 two has its BF16 rows widened to F32, exactly: mlx-vlm's conversions keep a
 gate's down projection BF16 and its forget and gain F32, of the release's
@@ -667,29 +672,27 @@ An F32 tensor a float kernel reads (the MoE router, a float projection such as
 Inkling 2's message gates and sink projections, GDN alpha and beta) loads as
 BF16 rows where every value is a BF16 value (its low 16 bits zero), as a
 BF16 release's tensors that a conversion writes as F32 hold them: lossless, at
-half the bytes (`Conversion::NarrowToBfloat16`). Decode gives the same outputs
-bit for bit, as the float projection and the message gates widen BF16 rows to
-the fp32 values F32 rows hold. A prefill chunk's tile follows its rows'
-format (`selectFloatTile`: the accelerator tile from 3 half-tiles a core for
-BF16 rows, 4 for F32), so a chunk of a size between the two thresholds takes
-the faster tile, within the noise floor: Inkling-2-Mini's Unsloth GGUFs at
-449 to 576 rows on 20 cores, Qwen3.6-35B-A3B at 193 to 256. The rule that plans the projections' 16-bit
-planes plans it (`gguf::weightForm`), and as it loses nothing it holds under
-both `--weights auto` and `--weights original` ([16-bit
-weights](#16-bit-weights)), as MXFP8's does; a float kernel's BF16 tensor
-loads as stored under either. A start reads such a tensor's values once to
-tell, as it reads experts' for MXFP8 (`exactlyBfloat16`). Unsloth's
+half the bytes (`Conversion::NarrowToBfloat16`). The float projection gives the
+same outputs bit for bit in decode, as it widens BF16 rows to the fp32 values
+F32 rows hold, and so do the message gates of few rows; on Apple10 and Apple11
+BF16 gates of four gated rows a core or more run on the neural accelerators,
+whose sums round otherwise (`ops::MessageGate::plan`). A prefill chunk's tile
+follows its rows' format (`selectFloatPlan`: the accelerator tile from 3
+half-tiles a core for BF16 rows, 4 for F32), so a chunk of a size between the
+two thresholds takes the faster tile, within the noise floor: Inkling-2-Mini's
+Unsloth GGUFs at 449 to 576 rows on 20 cores, Qwen3.6-35B-A3B at 193 to 256. The
+rule that plans the projections' 16-bit planes plans it (`gguf::weightForm`),
+and as it loses nothing it holds under both `--weights auto` and `--weights
+original` ([16-bit weights](#16-bit-weights)), as MXFP8's does; a float kernel's
+BF16 tensor loads as stored under either. A start reads such a tensor's values
+once to tell, as it reads experts' for MXFP8 (`exactlyBfloat16`). Unsloth's
 Inkling-2-Mini GGUFs (UD-IQ3_XXS, UD-Q2_K_XL, UD-Q4_K_M) keep its message
 gates (113 MB) and routers (28 MB) F32 of the release's BF16 values, UD-Q8_K_XL
 its routers alone, and Qwen3.6-35B-A3B's UD-Q2_K_XL and UD-Q4_K_M its routers
 (84 MB) and GDN alpha and beta (16 MB); mlx-community's and ddalcu's MLX
 conversions of Inkling-2-Mini keep its routers and the gates' forget and gain
-so; the release keeps them BF16. On a 24 GB M6 (UD-IQ3_XXS) the gates and
-routers then took 1.66 ms of a one-row decode cycle where they took 2.45, and
-the cycle 29.28 ms where it took 30.13; on a 32-core M5 Max (UD-Q4_K_M) the
-cycle took 17.91 ms where it took 18.11; both with the same tokens
-(`decode-profile`). The engine's model check, of headers alone, plans them
-F32.
+so; the release keeps them BF16. The engine's model check, of headers alone,
+plans them F32.
 
 Of Unsloth's files in September 2026 that covers every file of Qwen3.8-27B and
 Qwen3.6-35B-A3B from UD-IQ1_S to UD-Q8_K_XL. llama-quantize's default type
@@ -1010,9 +1013,10 @@ step gives the lane, up to sixteen (`ops::DraftSelector::addVerifyRows`), no
 more of them, and none deeper, than the lane may still retain: the tokens its
 output budget leaves. The host chooses a cycle's step
 before the cycle runs (`model::StepCosts::choose`): the rows, from one a
-lane to sixteen, with the most expected accepted tokens over the cost of a
-step of that many rows, from each lane's chances, no more of them than the
-tokens it may still retain past its anchor (its draft's rows' estimates in
+lane to sixteen a lane, at most 512 in all, with the most expected accepted
+tokens over the cost of a step of that many rows, from each lane's chances, no
+more of them than the tokens it may still retain past its anchor (its draft's
+rows' estimates in
 its latest tree with a draft child of its anchor, which grows to the tokens
 the lane may retain whatever its step, every row's 1 before its first, a
 cycle of a forced chain, beside whose tokens the draft's rows are dead,
@@ -1020,20 +1024,32 @@ leaving them as they were; and its host chain's, or without one those of its
 last chain's path that its draft joined), and a table of what a step costs
 by its class: the steps whose kernels are the same (`ops::ExecutionPlans::
 decodeRowClasses`: a projection's tile and staged height, a float tile, a MoE
-target's expert tile), priced by a step of the class's last rows, up to
-sixteen rows a lane. Nothing the step weighs comes from the cycle's own
+target's expert tile), priced by a step of the class's last rows, or on a MoE
+target, whose experts make each row cost, by the line between a step of its
+first rows and one of its last. Nothing the step weighs comes from the cycle's own
 draft: a row verified for its own draws, or for its descendants' estimates,
 which its draws condition, would leave a sampled lane's tokens off the
 target's distribution (`VerifyRowsParams`). `inkling2-target` checks it on
 greedy and sampled lanes: a cycle whose draft draws its tree anew takes the
 same step and its lane verifies the same rows. The start measures the table
 on the Mac before it serves (in the decode warmups, three passes over a step
-of each class at each lane count, each step's median wall time: a first
-start's decode warmups of
-Qwen3.8-27B on a 48 GB M5 Pro take 11.1 s, a later start's 1.0 s), later
+of each class at each lane count up to eight, then at 16, 32 and the start's
+own, each step's median wall time, but for the classes of Apple9's staged tile
+between two others, which take the line between those
+(`ops::ExecutionPlans::betweenRowClasses`): a first start's decode warmups of
+Qwen3.8-27B on a 48 GB M5 Pro take 11.1 s, a later start's 1.0 s; a lane
+count between two measured ones takes the price of its rows at the smaller
+while that one's steps hold them at the step's lane cap, else at the larger,
+and what its lanes add at the slope between the two, a lane adding no less
+than none; one past the widest that memory let the start warm takes that
+one's price at the slope of the widest two, its steps of no more rows than
+that one's last, while those hold more than its anchors), later
 starts of the same build, models and formats on the Mac read it back from
-beside the Neural Engine's calibrations instead, and no cycle changes it. The
-table's steps ran at a few tokens of history, and each attention pass, one
+beside the Neural Engine's calibrations instead, and no cycle changes it. Such
+a start times the largest step of its first lane count once more, and measures
+the tables again where the kept one is more than a fifth above that time
+(`StepCosts::stale`). The table's steps ran at a few tokens of history, and
+each attention pass, one
 for a lane's first eight rows and one more for its rows past them, reads the
 lane's whole history (on Qwen3.6-35B-A3B on a 48 GB M5 Pro a step at 32K
 takes 2.2 to 3.6 ms a pass more than at 2K), so a step costs its table's
@@ -1042,19 +1058,21 @@ over history: over its lanes, a lane's history in thousands of tokens times
 the passes its rows take. k is one number for the model, none at each start,
 which serving fits: the slope of its cycles' time less their table's price on
 their passes over history, the latest cycles weighing most, from the cycles
-the costs chose that held no constrained lane
+of measured lane counts the costs chose that held no constrained lane
 (`model::StepCosts::observeContext`). A
 lane count whose lanes' state a start cannot hold beside the rest of its
 memory (under `--max-memory`, or where the warmup's allocation fails) is not
-measured: its cycles take a draft's block a lane, `--verify-rows all`'s step,
-as far as the lanes' chances fill it,
-until a start that holds them measures it. A lane holds up to eight rows
+measured: it is priced past the widest measured one, as above, and where
+that one's steps hold no more than its anchors its cycles take a draft's
+block a lane, `--verify-rows all`'s step, as far as the lanes' chances fill
+it, until a start that holds them measures it. A lane holds up to eight rows
 unless the step's rows give one lane more of the lanes' chances, sixteen
 then, at what the 16-row lane cap's GDN kernels and attention tiles add to a
 step of eight rows a lane, which the start also measures. Such a target
 verifies every row of its step that its lanes' trees fill: a dense target's
-projections read their weights once for all of a step's rows, so a row costs
-it little, and a MoE target's step, whose rows each route their own experts,
+projections read their weights once for a step's rows, or for each tile or row
+group of a wide step's, so a row costs it little, and a MoE target's step,
+whose rows each route their own experts,
 which a rejected row reads for nothing (a Qwen3.8-Flash-Next cycle of one
 lane routes about 43 experts a layer with all eight rows and 17 with two),
 is priced by the same costs of its steps' rows. A target whose experts stream
@@ -1068,8 +1086,9 @@ the price at which a row's chance of a token is worth its time. A cycle
 applies the floor twice. Before it runs, the host applies it to the lanes'
 chances, which pick only the kernels that run: the step is the last rows of
 the kernel class that holds the rows the floor passes, no fewer than a
-draft's block in all and at most one a lane and the store's round of 32
-rows. After its draft, the device applies it to the trees' own
+draft's block in all and at most one a lane and the store's fewest whole
+rounds of 32 rows that hold an anchor a lane and a draft's block (one round
+up to 24 lanes). After its draft, the device applies it to the trees' own
 estimates, which pick the rows: the lanes verify the step's rows at or above
 the floor, and the others belong to no lane and route no expert
 (`VerifyRowsParams`). Before the line's first sample the floor is its seed's,
@@ -1215,25 +1234,38 @@ copies every other tensor as stored. The draft runs on the block kernels its
 target's projections run on.
 
 The draft's logits are its target's vocabulary head's, which a cycle runs twice,
-for the draft's proposals and for the target's verify; the draft's pass reads
+for the draft's proposals and for the target's verify; the draft's pass runs
+the seven proposal rows of each lane's block, as its anchor's row proposes
+nothing (`DFlashDraft::addHead`), and reads
 the head's rows of the tokens it may propose (`DFlashDraft`), a padded head's
 rows past its tokens too, which its logits leave out (Inkling 2's 966: its
 200,058 tokens end inside a 64-row tile of the head, and the last tile's 58
 tokens hold its chat format's message tags, which its drafts propose). The Qwen
 families' vocabulary of 248,320 holds English and code first, Chinese from
 95,726 to 148,274, then its other scripts, and its chat, tool and thinking
-tokens from 248,044: a step's draft proposes from its first 148,288 tokens and
-its last 320 (`kQwenDraftVocabulary`, 59.8% of the head's rows) while each of
-its lanes' last 64 tokens, its anchor the last, lie there, and from the whole
-vocabulary otherwise (`DFlashDraft::vocabulary`). The draft proposes no token
-outside the subset (a lane's prompt-lookup chain alone may), so text that
-leaves it, another script or a word of one, drafts over the whole vocabulary
-until 64 tokens have passed inside it. The
+tokens from 248,044: a lane's draft proposes from its first 95,744 tokens and
+its last 320 (`kQwenNarrowDraftVocabulary`, 38.7% of the head's rows) while the
+lane's last 64 tokens, its anchor the last, lie there, else from its first
+148,288 and the same last 320 (`kQwenDraftVocabulary`, 59.8%) while they lie
+there, and from the whole vocabulary otherwise (`DFlashDraft::proposesFrom`).
+The draft proposes no token outside its lane's vocabulary (a lane's
+prompt-lookup chain alone may), so text that leaves one, another script or a
+word of one, drafts over the next until 64 tokens have passed inside it. The
+head runs its rows of the narrowest vocabulary for every lane of a step, and
+those each wider one adds for the lanes that propose from it alone
+(`DFlashDraft::addHead`), so a lane's vocabulary follows its own text alone and
+one lane of another script costs a step that script's rows for one lane: at 16
+lanes of which one needs the whole vocabulary, Qwen3.8-27B's head takes 34 ms in
+place of 77 on a 10-core M4 (its rows timed alone, on synthetic weights). The
+rounding of a lane's logits still follows its step, whose rows pick the
+projections' tiles, so a step of other rows may propose another token where two
+are nearly as likely. The
 target verifies over its whole head, so a greedy request's output stays the
 target's and a sampled one keeps its exact distribution; only the proposals,
 and with them the tokens a cycle accepts, can change: 99.98% of the tokens
 Qwen3.8-27B and Qwen3.6-35B-A3B committed decoding agents, code and rewrites
-greedily lie in the subset. On 1.6.2, whose cycles held at most eight rows a
+greedily lie in the wider subset (`kQwenDraftVocabulary`). On 1.6.2, whose
+cycles held at most eight rows a
 lane, on an M5 Max the draft's head pass took 1.13 ms of a one-lane
 Qwen3.8-27B MLX 4-bit cycle instead of 1.72 ms (a dispatch of the leading rows
 and one of the last 320), and decode steps took less GPU time with the same
@@ -1593,6 +1625,11 @@ upstream fixtures are in `dev/tests/fixtures/chat_templates/`.
 
 ## Custom chat templates
 
+On the Mac app's Server screen, right-click the model (or hover over its row
+and click **…**) and select **Choose Chat Template…**. Pick a Jinja file.
+The change takes effect the next time that model starts. To switch back,
+open the same menu and select **Chat Template → Use Default Chat Template**.
+
 `--chat-template-file FILE`, of `splash serve` or the server, names a UTF-8
 Jinja file that every request renders with, in place of every template the
 tokenizer defines, `tool_use` included; without it, the tokenizer's templates
@@ -1807,7 +1844,7 @@ download (a missing file or split part, an unsupported format, a draft of
 another model), a `ModelError` names the file and the reason. The directory
 returned is an assembly of links to the files ([Installation](internals.md#installation)),
 which never changes. Preparing the same files again returns it, reading only
-their metadata, sizes and times and a vision tower's weights, which the engine
+their metadata, sizes and modification times and a vision tower's weights, which the engine
 prepares at every preparation, in under a second; the first preparation reads
 each file outside the Hugging Face cache once, for its digest. Once a file
 changes, or a download moves the draft's default branch, preparing again
@@ -1903,9 +1940,11 @@ It accepts boolean `init_lora_weights` values and the `gaussian`, `eva`,
 LoftQ, export a standard LoRA update for the original base model before
 loading it. Editing the configuration alone does not convert the weights.
 
-An adapter trained on the unquantized model works with GGUF and MLX
-quantizations of that model. If the adapter uses its own chat template,
-[select that template](#custom-chat-templates) too.
+An adapter trained on the unquantized model works with supported GGUF and
+MLX quantizations of that model. For Qwen4-35B-A3B, choose a GGUF or MLX
+affine checkpoint when using LoRA. [oQh v2](#oqh-v2) checkpoints cannot
+load an adapter, even one that targets only `lm_head`. If the adapter uses
+its own chat template, [select that template](#custom-chat-templates) too.
 
 The DFlash2 draft uses the original weights, including the original
 vocabulary head. The adapted target checks every proposal. If the adapter

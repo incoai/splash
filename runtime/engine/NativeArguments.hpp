@@ -58,7 +58,10 @@ struct NativeArguments final {
   ops::GdnStateFormat stateFormat = ops::GdnStateFormat::Float32;
   // --cached-states exact: cached states keep stateFormat, not codes.
   bool exactCachedStates = false;
-  double decodeShare = EngineConfig{}.decodeShare;
+  double decodeShare = SchedulerConfig{}.decodeShare;
+  // --decode-gap MS: G (SchedulerConfig::decodeGapMilliseconds), whole
+  // milliseconds up to the loop-stall budget (supervision::kLoopStall).
+  double decodeGapMilliseconds = kDefaultDecodeGapMilliseconds;
   // --gpu-share PERCENT: the share of the time the engine keeps the GPU at
   // work from Ready on (NativeLoopConfig::gpuSharePercent).
   uint32_t gpuSharePercent = 100;

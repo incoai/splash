@@ -220,12 +220,12 @@ class ChatFormat:
     # (Flint's). Whether the effort turns the reasoning on and off is
     # prompt_switches_reasoning.
     reasoning_switch: bool
-    # Whether a call's opening also ends the reasoning where a call may
-    # follow. A Qwen model may call a tool in the think block its generation
-    # prompt opened, without closing it; a model that opens its reasoning
-    # itself closes it before it calls one, so there a call's opening is
-    # reasoning, as Flint's own parser reads it.
-    calls_end_reasoning: bool
+    # Whether a call may open inside the reasoning block, where a call may
+    # follow: a call there interrupts the reasoning, which goes on after it,
+    # and the block's own close ends it, not the call
+    # (output.StreamingToolCallProjector). Otherwise a call's opening inside
+    # the block is reasoning text, and the block closes before any call.
+    calls_in_reasoning: bool
     # Whether the model opens its own message: its template appends no
     # generation prompt, and a prompt ends with the last message's close.
     opens_own_message: bool = False
@@ -332,7 +332,7 @@ QWEN = ChatFormat(
     call_open_id=248058,
     call_syntax=QWEN_XML,
     reasoning_switch=True,
-    calls_end_reasoning=True,
+    calls_in_reasoning=True,
     message_boundary="<|im_end|>",
     # Qwen3.x's templates render a tool result in a user turn, Qwen4's in a
     # turn of its own.
@@ -350,7 +350,7 @@ FLINT = ChatFormat(
     call_open_id=150010,
     call_syntax=GLM_ARGS,
     reasoning_switch=False,
-    calls_end_reasoning=False,
+    calls_in_reasoning=False,
     message_boundary="<|assistant|>",
     turn_openings=("<|user|>", "<|assistant|>", "<|observation|>"),
     image_pad=None,
@@ -382,7 +382,7 @@ INKLING2 = ChatFormat(
     call_open_id=200001,
     call_syntax=INKLING2_JSON,
     reasoning_switch=True,
-    calls_end_reasoning=False,
+    calls_in_reasoning=False,
     opens_own_message=True,
     visible_tags=(
         "<|message_model|>",

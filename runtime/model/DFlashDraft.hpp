@@ -160,10 +160,10 @@ struct DFlashDecodeBuffers final {
   metal::MetalBuffer ropeCos;
   metal::MetalBuffer ropeSin;
   metal::MetalBuffer gateScratch;
-  std::vector<std::array<metal::MetalBuffer,
-                         ExecutionLimits::maximumBatchWidth>> persistentKeys;
-  std::vector<std::array<metal::MetalBuffer,
-                         ExecutionLimits::maximumBatchWidth>> persistentValues;
+  // Each layer's table of the lanes' key and value rings
+  // (ops::DraftDecodeAttentionBuffers::rings): a table a layer, as one of
+  // every layer's rings would pass the 512 addresses a table holds.
+  std::vector<ops::LaneTable> rings;
 };
 
 struct DFlashContextBuffers final {
@@ -179,14 +179,13 @@ struct DFlashContextBuffers final {
   // step's proposer writes).
   metal::MetalBuffer retainedRows;
   metal::MetalBuffer laneRows;
-  std::vector<std::array<metal::MetalBuffer,
-                         ExecutionLimits::maximumBatchWidth>> persistentKeys;
-  std::vector<std::array<metal::MetalBuffer,
-                         ExecutionLimits::maximumBatchWidth>> persistentValues;
+  // Each layer's table of the lanes' key and value rings, which the commit
+  // writes (DFlashDecodeBuffers::rings).
+  std::vector<ops::LaneTable> rings;
   // Each lane's context window, which keeps the rows the lane retained as
-  // its rings do; none for a lane whose decode leaves its window behind
+  // its rings do; none where decode leaves the windows behind
   // (Model::capturesInDecode).
-  std::array<metal::MetalBuffer, ExecutionLimits::maximumBatchWidth> windows;
+  std::vector<metal::MetalBuffer> windows;
 };
 
 struct DFlashPrefillSpan final {
@@ -262,26 +261,38 @@ loadDFlashDraftWeights(metal::MetalBackend &backend, DraftCheckpointLoader &file
                        DFlashDraftLayout layout);
 
 // A draft decode step (DFlashDraft::step): each lane's cache length and its
-// tree, which grows from its anchor, and the one vocabulary the step proposes
-// from, whose columns its head writes (DFlashDraft::addHead) and its
-// selection reads (addSelection).
+// tree, which grows from its anchor; the lanes in the order of their rows in
+// the head, those of a wider vocabulary first; and how many of them, the
+// first in that order, propose from each of the draft's vocabularies or a
+// wider one, the narrowest first. The head writes their logits so
+// (DFlashDraft::addHead) and the selection reads them (addSelection).
 struct DFlashDraftStep final {
+  // A draft's vocabularies: the narrower subset, the subset and the whole.
+  static constexpr uint32_t kVocabularies = 3;
   std::span<const uint32_t> cacheLengths;
   std::span<const ops::DraftTreeLane> lanes;
-  ops::DraftVocabulary vocabulary;
+  std::array<uint8_t, ExecutionLimits::maximumBatchWidth> order{};
+  std::array<uint32_t, kVocabularies> holding{};
 };
 
 // Builds the draft layer graph and its proposal selection
 // (ops::DraftSelector) from batch buffers and persistent context; the
 // target's sampling and acceptance policy remain outside the model. Its
-// logits are its target's vocabulary head's, `head`, over the whole
-// vocabulary or over `subset` (QwenTargetDimensions::draftVocabulary), a view
-// of the head's rows that reads that share of its weights, with the head's
-// finish, `finish` (QwenTargetDimensions::logitFinish): no candidate of the
-// rows past its tokens, which a head padded past them drafts over its whole
-// vocabulary to leave out, and its softcap on each candidate's score after
-// the selector's edge, as DFlash2 trains a draft of a softcapped head. Its
-// trees end at its target's stop tokens, `stopTokens` (ops::DraftSelector).
+// logits are its target's vocabulary head's, `head`: a lane's over the whole
+// vocabulary, or over `subset` (QwenTargetDimensions::draftVocabulary) or its
+// part `narrowSubset` while its own text stays in it. Every lane's rows run
+// the narrowest vocabulary's rows of the head, and the lanes of a wider one
+// the rows it adds too, so that a step reads the rest of the head's weights
+// for those lanes alone, and a lane's vocabulary follows its own text,
+// whatever the lanes beside it hold. The rounding of its logits still follows
+// the step, whose rows pick the tiles the layers, the head and the selector's
+// projection run on.
+// The head's finish, `finish` (QwenTargetDimensions::logitFinish), leaves no
+// candidate of the rows past its tokens, which a head padded past them drafts
+// over its whole vocabulary to leave out, and its softcap applies to each
+// candidate's score after the selector's edge, as DFlash2 trains a draft of a
+// softcapped head. Its trees end at its target's stop tokens, `stopTokens`
+// (ops::DraftSelector).
 class DFlashDraft final {
 public:
   DFlashDraft(const DFlashDraftWeights &weights, metal::MetalBackend &backend,
@@ -290,24 +301,22 @@ public:
                ops::DraftVocabulary narrowSubset = {});
 
   // A lane's tokens that choose the vocabulary of its steps: the last of the
-  // tokens it read and its anchor (vocabulary).
+  // tokens it read and its anchor (proposesFrom).
   static constexpr uint32_t kVocabularyWindow = 64;
-  // The vocabulary a step proposes from: `subset` while each lane's last
-  // kVocabularyWindow tokens, the tail of `tokens[lane]` and `anchors[lane]`,
-  // lie in it, else the whole vocabulary ({}). A token outside it ends the
-  // draft's proposals there (a lane's lookup chain alone may hold it), so
-  // text that leaves it drafts over the whole vocabulary until a window
-  // passes in it: on 1.6.2, whose cycles verified the draft's chain, French
-  // text, a tenth of whose tokens lie past the Qwen families' subset, kept
-  // 0.2% fewer tokens a cycle than over the whole vocabulary through a window
-  // of 64 (1.2% through 32, 22% with no window), and English agent cycles
-  // drafted 93-100% of theirs over the subset.
-  [[nodiscard]] static ops::DraftVocabulary vocabulary(ops::DraftVocabulary subset,
-                                                       std::span<const std::span<const uint32_t>> tokens,
-                                                       std::span<const uint32_t> anchors);
+  // Whether a lane's steps may propose from `vocabulary`: its last
+  // kVocabularyWindow tokens, the tail of `tokens` and `anchor`, lie in it.
+  // A token outside it ends the draft's proposals there (a lane's lookup
+  // chain alone may hold it), so text that leaves it drafts over a wider one
+  // until a window passes in it: on 1.6.2, whose cycles verified the draft's
+  // chain, French text, a tenth of whose tokens lie past the Qwen families'
+  // subset, kept 0.2% fewer tokens a cycle than over the whole vocabulary
+  // through a window of 64 (1.2% through 32, 22% with no window), and English
+  // agent cycles drafted 93-100% of theirs over the subset.
+  [[nodiscard]] static bool proposesFrom(ops::DraftVocabulary vocabulary, std::span<const uint32_t> tokens,
+                                         uint32_t anchor);
   // The step of lanes of `cacheLengths` and the trees `lanes` whose tokens
-  // before their anchors are `tokens`, over the vocabulary they choose of
-  // this draft's subset (vocabulary).
+  // before their anchors are `tokens`, each over the narrowest of this
+  // draft's vocabularies its own tokens lie in (proposesFrom).
   [[nodiscard]] DFlashDraftStep step(std::span<const uint32_t> cacheLengths,
                                      std::span<const std::span<const uint32_t>> tokens,
                                      std::span<const ops::DraftTreeLane> lanes) const;
@@ -334,8 +343,9 @@ public:
   // buffers.hidden for addHead.
   void addLayers(metal::CommandGraph &graph, const DFlashDecodeBuffers &buffers, uint32_t lanes,
                  const metal::MetalBuffer &lengths) const;
-  // The step's logits over its vocabulary and its selector's rows, from the
-  // layers' last hidden rows (addLayers).
+  // The step's logits, each lane's over its vocabulary, and its selector's
+  // rows, a row of each lane's proposal positions, from the layers' last
+  // hidden rows (addLayers).
   void addHead(metal::CommandGraph &graph, const DFlashDecodeBuffers &buffers, const DFlashDraftStep &step) const;
   void addSelection(metal::CommandGraph &graph, const ops::DraftSelectorBuffers &buffers,
                     const DFlashDraftStep &step) const;
@@ -361,22 +371,29 @@ private:
   void addContextKv(metal::CommandGraph &graph, const DFlashPrefillBuffers &buffers,
                     uint32_t rows, std::span<const DFlashPrefillSpan> spans) const;
 
-  // The head of the logits over `vocabulary`.
-  [[nodiscard]] const ops::Projection &head(ops::DraftVocabulary vocabulary) const;
+  // One of the draft's vocabularies, the narrowest first, and the rows of the
+  // head of the tokens it adds to the one before it.
+  struct Vocabulary final {
+    ops::DraftVocabulary tokens;
+    std::array<ops::Projection::RowRange, 2> added;
+    ops::Projection head;
+  };
+  // Where a step's logits lie: a block of each vocabulary's head for the lanes
+  // that hold it, one after another; and the floats of vocabulary `index`'s,
+  // the rows its head stores.
+  [[nodiscard]] ops::DraftLogits logits(const DFlashDraftStep &step) const;
+  [[nodiscard]] uint64_t logitFloats(const DFlashDraftStep &step, size_t index) const;
 
   const DFlashDraftWeights &weights_;
   metal::MetalBackend &backend_;
   const ops::ExecutionPlans &operators_;
   ops::DraftSelector selector_;
-  const ops::Projection &head_;
-  ops::DraftVocabulary subset_;
-  ops::DraftVocabulary narrowSubset_;
   ops::LogitFinishValues finish_;
-  // The head's rows of the subset's tokens, and of the narrower subset's,
-  // planned as the subset's (ops::Projection::plannedAs), whose arenas then
-  // hold it on every device.
-  ops::Projection subsetHead_;
-  ops::Projection narrowSubsetHead_;
+  // Their heads are planned as the subset's (ops::Projection::plannedAs),
+  // whose arenas then hold them on every device: a draft whose vocabulary
+  // adds more rows past its subset than the subset holds is refused at
+  // construction.
+  std::vector<Vocabulary> vocabularies_;
   // Each layer's key and value rows of its QKV projection, views of its
   // planes, which the context writers project with.
   std::vector<ops::Projection> contextKvProjections_;

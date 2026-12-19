@@ -1,6 +1,5 @@
 #include "metal/kernels/common/attention_sequence.h"
 #include "metal/kernels/common/attention_store.h"
-#include "metal/kernels/common/lane_bindings.h"
 
 // The attention tests' store of K/V they stage themselves, for attention
 // tests whose K/V are no q/k projection's: each row of a dispatch's sequences
@@ -10,8 +9,8 @@
 // the q/k projection stores the rows it makes. Group (KV head, row, sequence)
 // stores both of the head's tensors; a row past its sequence's rows (its
 // layout entry's) stores nothing. Bindings: the command's layout, the staged
-// keys and values, a page table per sequence (SPLASH_LANE_BINDING), then the
-// parameters.
+// keys and values, the parameters, then the command's page tables
+// (splash_attention_page_table).
 template <uint KVHeads, uint HeadDim, typename CacheElement, bool ValuesTokenMajor>
 inline void splash_test_staged_store(device const SplashLaneRows *layout, device const bfloat *keys,
                                      device const bfloat *values, device const SplashKvPage *page_table,
@@ -33,18 +32,15 @@ inline void splash_test_staged_store(device const SplashLaneRows *layout, device
 #define TEST_STAGED_KV_STORE(Name, Heads, HeadDim, CacheElement, ValuesTokenMajor)                              \
   kernel void Name(device const SplashLaneRows *layout [[buffer(0)]], device const bfloat *keys [[buffer(1)]],  \
                    device const bfloat *values [[buffer(2)]],                                                    \
-                   device const SplashKvPage *page_table0 [[buffer(3)]],                                         \
-                   device const SplashKvPage *page_table1 [[buffer(4)]],                                         \
-                   device const SplashKvPage *page_table2 [[buffer(5)]],                                         \
-                   device const SplashKvPage *page_table3 [[buffer(6)]], device const SplashKvPage *page_table4 [[buffer(7)]], device const SplashKvPage *page_table5 [[buffer(8)]], device const SplashKvPage *page_table6 [[buffer(9)]], device const SplashKvPage *page_table7 [[buffer(10)]],                                         \
-                   constant SplashAttentionParams &params [[buffer(11)]],                                         \
+                   constant SplashAttentionParams &params [[buffer(3)]],                                         \
+                   constant ulong *page_tables [[buffer(4)]],                                                    \
                    uint3 group [[threadgroup_position_in_grid]],                                                 \
                    uint thread_index [[thread_index_in_threadgroup]],                                            \
                    uint simd_lane [[thread_index_in_simdgroup]],                                                 \
                    uint simd_group [[simdgroup_index_in_threadgroup]]) {                                         \
     SPLASH_STORE_MAXIMA_##CacheElement(HeadDim)                                                                  \
     splash_test_staged_store<Heads, HeadDim, CacheElement, ValuesTokenMajor>(                                    \
-        layout, keys, values, SPLASH_LANE_BINDING(group.z, page_table0, page_table1, page_table2, page_table3, page_table4, page_table5, page_table6, page_table7), \
+        layout, keys, values, splash_attention_page_table(page_tables, params, group.z),                         \
         params, maxima, group, thread_index, simd_lane, simd_group);                                             \
   }
 // By page format and the pages' KV heads, head dimension and value order.

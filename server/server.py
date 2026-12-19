@@ -4,6 +4,7 @@ module in dialects/."""
 
 import argparse
 import errno
+import ipaddress
 import json
 import math
 import os
@@ -902,9 +903,17 @@ class FrontendHandler(BaseHTTPRequestHandler):
                 elif text := unmark(value):
                     on_text(kind, text)
 
+        # What the projector read: reasoning after a call too, where the model
+        # opened the call in its reasoning.
+        def read(events):
+            reasoning.extend(
+                unmark(value) for kind, value in events if kind == "reasoning_content"
+            )
+            publish(events)
+
         def append(field, text):
             if field == "content" and projector is not None:
-                publish(projector.put(text))
+                read(projector.put(text, splitter.interrupted))
             elif text := unmark(text):
                 (reasoning if field == "reasoning_content" else content).append(text)
                 publish([(field, text)])
@@ -930,7 +939,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
         content_text, tool_calls, events = self._finalize_content(
             "".join(content), job, result, projector, cut_in_call
         )
-        publish(events)
+        read(events)
         if projector is not None and projector.rejections:
             self._report_rejected_calls(job, projector.rejections)
         if unenforced := getattr(job.response_validator, "unenforced", None):
@@ -940,7 +949,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
             content_text,
             tool_calls,
             result,
-            splitter.reasoning,
+            splitter.reasoning or (projector is not None and projector.reasoning),
             cut_in_call,
             None if projector is None else projector.cut_call,
         )
@@ -1224,6 +1233,16 @@ class FrontendServer(HTTPServer):
             return unix_socket.PREFIX + self.server_address
         return self.server_address[0]
 
+    @property
+    def local_only(self):
+        """Whether only this Mac reaches it, once bound: on a UNIX socket, or
+        on a loopback address, as its bind resolved --host, so that a name
+        such as localhost that resolves there listens there alone."""
+        return (
+            self.address_family == socket.AF_UNIX
+            or ipaddress.ip_address(self.server_address[0]).is_loopback
+        )
+
     def server_bind(self):
         if self.address_family != socket.AF_UNIX:
             return super().server_bind()
@@ -1497,6 +1516,8 @@ def main():
         if app := os.environ.get("SPLASH_APP_PID"):
             _stop_with(int(app))
         _raise_descriptor_limit()
+        # The requests the server and the engine admit at once.
+        admitted = serve_options.queue_size(args)
         # Bind before loading the tokenizer or model so duplicates fail early.
         # Activate only after the runtime is ready, keeping a partially started
         # service from receiving requests.
@@ -1504,7 +1525,7 @@ def main():
             (args.host, args.port),
             None,
             bind_and_activate=False,
-            request_capacity=args.queue_size,
+            request_capacity=admitted,
             allowed_hosts=args.allowed_host,
             api_key=args.api_key,
             webui=not args.no_webui,
@@ -1519,6 +1540,19 @@ def main():
             print_status(
                 "Warning · --allowed-origin '*' without --api-key lets every web "
                 "page open in a browser that reaches this server use it",
+                error=True,
+            )
+        if args.api_key is None and not server.local_only:
+            print_status(
+                f"Warning · --host {args.host} without --api-key lets any device "
+                "that can reach this server use it",
+                error=True,
+            )
+        if args.queue_size is not None and args.queue_size != admitted:
+            print_status(
+                f"Warning · --queue-size {args.queue_size} admits fewer requests "
+                f"than --max-concurrent-requests {args.max_concurrent_requests} "
+                f"runs; it admits {admitted}",
                 error=True,
             )
         thinking_codec = ThinkingCodec(load_thinking_key())
@@ -1584,7 +1618,7 @@ def main():
             relaunch_command=lambda first: _native_command(
                 args, model_root, first.max_context_tokens, runtime.gpu_share
             ),
-            pending_limit=args.queue_size,
+            pending_limit=admitted,
         )
         runtime.on_warming = warming
         runtime.start()

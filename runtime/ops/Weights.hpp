@@ -28,6 +28,35 @@ namespace splash::ops {
 enum class FormatClass : uint8_t { GridLookup, GridLookupOrQ2K, UnderFourBits, FourBitsOrMore };
 inline constexpr size_t kFormatClasses = 4;
 
+// Whether a format's weights come from grid lookups.
+[[nodiscard]] constexpr bool gridLookup(uint32_t format) noexcept {
+  switch (format) {
+  case GGUF_FMT_IQ3XXS: case GGUF_FMT_IQ2XXS: case GGUF_FMT_IQ2XS: case GGUF_FMT_IQ2S:
+  case GGUF_FMT_IQ1S: case GGUF_FMT_IQ1M: return true;
+  default: return false;
+  }
+}
+
+// Whether the matrix tile decodes a format's weights for next to nothing beside
+// the matmul that runs on them, so that a plan stays on it where the prefill
+// tile's threadgroups are few (MatrixLaw::lightFromThreadgroups): MLX's, Q4_K's
+// and the other formats of at most four bits a weight without a grid lookup or
+// a split code. Over the 27B's down projection (5120 x 17408) on a 32-core M5
+// Max the prefill tile took 2-14% more time than the matrix tile in 12 of them
+// at 192 rows and 1% less to 13% more at 384; in 18 others 19% less to 13% more
+// and 25% less to 4% more.
+[[nodiscard]] constexpr bool lightDecode(uint32_t format) noexcept {
+  switch (format) {
+  case GGUF_FMT_Q4K: case GGUF_FMT_IQ4XS: case GGUF_FMT_IQ4NL: case GGUF_FMT_Q40: case GGUF_FMT_Q41:
+  case GGUF_FMT_MXFP4: case GGUF_FMT_Q20: case GGUF_FMT_PQ20:
+  case GGUF_FMT_AF2G32: case GGUF_FMT_AF2G64: case GGUF_FMT_AF2G128:
+  case GGUF_FMT_AF3G32: case GGUF_FMT_AF3G64: case GGUF_FMT_AF3G128:
+  case GGUF_FMT_AF4G32: case GGUF_FMT_AF4G64: case GGUF_FMT_AF4G128:
+  case GGUF_FMT_ZP4G32: case GGUF_FMT_ZP4G64: case GGUF_FMT_ZP4G128: return true;
+  default: return false;
+  }
+}
+
 // The FormatClass of the quantized segments' formats it is given.
 class FormatClassifier final {
 public:
@@ -43,13 +72,6 @@ public:
   }
 
 private:
-  [[nodiscard]] static constexpr bool gridLookup(uint32_t format) noexcept {
-    switch (format) {
-    case GGUF_FMT_IQ3XXS: case GGUF_FMT_IQ2XXS: case GGUF_FMT_IQ2XS: case GGUF_FMT_IQ2S:
-    case GGUF_FMT_IQ1S: case GGUF_FMT_IQ1M: return true;
-    default: return false;
-    }
-  }
   bool grid_ = true, q2k_ = false, fourBits_ = true, any_ = false;
 };
 
@@ -66,6 +88,10 @@ struct ProjectionShape final {
   // The FormatClass of its quantized segments, whose RegisterBoundary row
   // bounds the register tile (Linear::storageRows).
   FormatClass formatClass = FormatClass::FourBitsOrMore;
+  // Every quantized segment's weights decode for next to nothing (lightDecode),
+  // which keeps its plans on the matrix tile for more rows (prefillTakes); a
+  // shape that names no formats bounds the plans of the most rows.
+  bool lightDecode = true;
   // The bits per weight its quantized segments store together, its float
   // ones aside, in sixteenths, rounded down; 0 where it has none or they are
   // unknown, which Apple10's staged split law takes for the most a format
@@ -176,7 +202,7 @@ struct QuantizedSegment final {
     return isFloat() && formatId != kFloat32 && formatId != GGUF_FMT_BF16;
   }
   // The plane geometry or native block of a GGUF_FMT_* format.
-  [[nodiscard]] const QuantFormat &format() const noexcept;
+  [[nodiscard]] const QuantFormat &format() const noexcept { return kQuantFormats[formatId]; }
   // The kernel name suffix of its format: its kQuantFormats name, "f32" for
   // F32 rows.
   [[nodiscard]] const char *name() const noexcept;
@@ -259,7 +285,7 @@ public:
               .float32Output = destination == FloatOutput::Float32, .trellis = true,
               .rotationBlock = rotation.block};
     }
-    bool registerFormats = true, prefillInt8Formats = true, decodeInt8Formats = true;
+    bool registerFormats = true, prefillInt8Formats = true, decodeInt8Formats = true, light = true;
     FormatClassifier classes;
     // The quantized segments' weights and the bytes of their native blocks.
     uint64_t weights = 0, bytes = 0;
@@ -269,6 +295,7 @@ public:
       prefillInt8Formats &= quant_prefill_int8_format(s.formatId);
       decodeInt8Formats &= quant_decode_int8_format(s.formatId);
       classes.add(s.formatId);
+      light &= lightDecode(s.formatId);
       const uint64_t n = uint64_t{s.outputSize} * s.inputSize;
       weights += n;
       bytes += n * s.format().block_bytes / s.format().block_elements;
@@ -278,6 +305,7 @@ public:
             static_cast<bool>(rotation),
             registerFormats,
             classes.formatClass(),
+            light,
             weights ? uint32_t(128 * bytes / weights) : 0,
             weights && prefillInt8Formats,
             weights && decodeInt8Formats,
@@ -301,10 +329,13 @@ public:
   // own.
   [[nodiscard]] uint32_t planOutputs() const noexcept { return planOutputs_; }
   // The projection planned as one of `columns` output columns (planOutputs):
-  // a view of fewer of a tensor's rows planned as a wider view of them takes
-  // that view's configuration and storage rows on every device, and so never
-  // more scratch than it (DFlashDraft's narrower subset).
+  // a view of no more of a tensor's rows planned as a wider view of them
+  // takes that view's configuration and storage rows on every device, and so
+  // never more scratch than it (DFlashDraft's vocabularies). Throws for a
+  // view of more rows than `columns`, which could take more.
   [[nodiscard]] Projection plannedAs(uint32_t columns) const {
+    if (outputSize > columns)
+      throw std::invalid_argument("a projection is planned as one of fewer output columns than its own");
     Projection result = *this;
     result.planOutputs_ = columns;
     return result;
@@ -332,7 +363,7 @@ public:
   // The inputs each row of the weight planes holds when the projection reads
   // only their first inputSize, a view of leadingInputs(); zero for
   // inputSize. Only the prefill residual tiles of quantized weights take such
-  // a view, on kernel instances of their own (Linear::add).
+  // a view, whose kernels read the planes' stride (Linear::add).
   [[nodiscard]] uint32_t planeInputs() const noexcept { return planeInputs_; }
 
   uint32_t outputSize = 0;

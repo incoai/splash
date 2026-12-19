@@ -134,7 +134,7 @@ struct RuntimeResourcesConfig {
   bool persistentCache = false;
   // The volume a directory lives on (volumeOf), which the automatic quota
   // reads for each place the tier may keep its files before it opens them,
-  // and the tier at each measure for the place they opened in (DiskSpace).
+  // and the tier at each reading for the place they opened in (DiskSpace).
   std::function<std::optional<DiskVolume>(const std::filesystem::path &directory)> diskVolume =
       volumeOf;
   // Patches per image, from --max-image-patches: the engine admits images up
@@ -375,7 +375,8 @@ public:
 
   [[nodiscard]] model::RuntimeContext modelContext();
   // What the engine gives back while idle (NativeLoopConfig::weights): the
-  // weight images, and the Neural Engine split's program if it runs one.
+  // weight images, the runtime's step scratch once the bootstrap adds it, any
+  // expert store, and the Neural Engine split's program if it runs one.
   [[nodiscard]] ReleasableMemory &releasableMemory() noexcept { return releasableMemory_; }
   [[nodiscard]] ActualMemoryReport
   actualMemoryReport(const model::ModelMemoryActual &modelMemory) const;
@@ -408,7 +409,8 @@ private:
   PersistentCacheFiles persistentCache_;
   std::unique_ptr<metal::MetalBackend> backend_;
   // The engine's one pool of SSD readers: the model's streamed weights, the
-  // KV tier and the readers of spilled KV read on it.
+  // KV tier, the readers of spilled KV and the disk tier's readings of its
+  // volume (DiskSpace) read on it.
   std::shared_ptr<model::SsdReaders> readers_;
   model::LoadedModel model_;
   ops::ExecutionPlans operators_;
@@ -430,7 +432,8 @@ private:
   // A spill-capable target's readers of its spilled KV; none for another.
   std::unique_ptr<model::KvBlockCache> blockCache_;
   std::unique_ptr<model::KvHistoryStream> historyStream_;
-  // Over model_'s images, its expert store if it has one, and aneFfn_.
+  // Over model_'s images, the runtime's step scratch, model_'s expert store if
+  // it has one, and aneFfn_.
   ReleasableMemory releasableMemory_;
   AneFfnOutcome aneFfnOutcome_;
   // The start's split left to set up (aneFfnPending), and what its model

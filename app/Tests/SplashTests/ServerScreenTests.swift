@@ -871,7 +871,7 @@ extension ServerScreenTests {
 
     /// A section's card that comes with its first row comes as a row does, once what makes room
     /// for it has moved: it faded in at once over the rows still moving down, as the download's
-    /// under the first run's welcome.
+    /// on the first run's page.
     @Test func aSectionsCardComesOnceThereIsRoom() async throws {
         let sample = GroupedSample()
         let (window, folder) = await Self.groupedSample(sample)

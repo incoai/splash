@@ -151,6 +151,12 @@ struct SamplingBuffers final {
   metal::MetalBuffer candidates;
   metal::MetalBuffer treeDraws;
   metal::MetalBuffer treeNext;
+  // Each lane's thinking cutoff end tokens (metal/abi/Sampling.h
+  // ThinkingCutoffParams), in host-visible memory: a selection that cuts
+  // writes every lane's as it is encoded, which must follow the completion
+  // of every command that read them, as a runtime's selections each follow
+  // the last one's results.
+  metal::MetalBuffer cutoffTokens;
 };
 
 struct AcceptanceBuffers final {

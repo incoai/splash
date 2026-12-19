@@ -32,7 +32,7 @@ ops::Projection readTaps(WeightFile &file, uint32_t rows, uint32_t inputs, std::
 }
 
 // A tensor [rows, inputs] of float rows (a layer's sinks, which the float
-// projection runs in fp32, and a loop layer's gates, which the fused gate
+// projection runs in fp32, and a loop layer's gates, which the message gates'
 // kernels read) as its image holds it (gguf::Builder::floatTensor): F32 or
 // BF16 rows.
 ops::QuantizedSegment readFloatTensor(WeightFile &file, uint32_t rows, uint32_t inputs, std::string_view label) {
@@ -67,7 +67,7 @@ ops::Projection readQueryProjection(WeightFile &file, const BlockTargetFormat &f
 }
 
 // A float projection [outputs, inputs] of F32 or BF16 rows as stored, of fp32
-// outputs (a loop layer's gates, which the fused gate kernels read:
+// outputs (a loop layer's gates, which the message gates' kernels read:
 // ops::MessageGate).
 ops::Projection readFloatProjection(WeightFile &file, uint32_t outputs, uint32_t inputs, std::string_view label) {
   ops::Projection projection(outputs, inputs, ops::BlockWeights{{readFloatTensor(file, outputs, inputs, label)}});
