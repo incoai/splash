@@ -2151,10 +2151,10 @@ struct NemoChonk::Impl final {
     }
 
     const uint64_t positions = uint64_t{poolPages} * kv::kPageTokens;
-    // Idle release gives the KV back with the weights. Every visible row
-    // is overwritten by the next request before it is read.
+    // Keep KV history outside WeightImages so cached prefix pages survive
+    // idle weight release and restore intact alongside KvCache / StateCache.
     auto cache = [&](const char *name, uint64_t size) {
-      return storage.loadBuffer(name, size, [](std::span<uint8_t>, const MetalBuffer &) {});
+      return shared(backend, size, name);
     };
     const size_t targetSparse = static_cast<size_t>(std::ranges::count(kLayers, '*'));
     for (size_t i = 0; i < targetSparse; ++i)

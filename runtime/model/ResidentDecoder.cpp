@@ -587,12 +587,12 @@ void ResidentDecoder::releaseExtent(uint32_t extent) {
 }
 
 void ResidentDecoder::copyPages(std::span<const kv::PageCopy> copies) {
-  if (!allocated_ || weightMemory().released()) throw std::logic_error("copy of a released target page");
+  if (!allocated_) throw std::logic_error("copy of a released target page");
   for (const auto &copy : copies) model_.copyPage(copy.from, copy.to);
 }
 
 void ResidentDecoder::clearPages(std::span<const uint32_t> pages) {
-  if (!allocated_ || weightMemory().released()) throw std::logic_error("clear of a released target page");
+  if (!allocated_) throw std::logic_error("clear of a released target page");
   for (const auto page : pages) model_.clearPage(page);
 }
 

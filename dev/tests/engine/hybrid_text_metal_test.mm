@@ -1767,6 +1767,38 @@ void verifyMixedBatch(MetalBackend &backend, const std::filesystem::path &direct
     }
     model.commit(0);
   }
+
+  // Cached KV pages must survive idle weight release and restore intact so
+  // prefix-cache hits produce identical next-token logits afterward.
+  {
+    const std::array<uint32_t, 5> prefix{1u, 3u, 2048u, 2049u, 2050u};
+    const std::array<uint32_t, 1> cont{2051u};
+    model.reset(true, 0);
+    static_cast<void>(model.append(prefix));
+    std::vector<uint8_t> snap(model.snapshotBytes());
+    model.captureState(0, snap);
+    const NemoChonk::LaneSubmit probe{0, cont, true, first};
+    static_cast<void>(model.submitBatch({&probe, 1}, {}, NemoChonk::Phase::Decode).wait());
+    model.finishStep(0, true);
+    const std::vector<float> expected(model.logits(0).begin(), model.logits(0).end());
+
+    model.weightMemory().release();
+    require(model.weightMemory().released(), "weight memory did not release");
+    model.copyPage(first[0], second[0]);
+    while (!model.weightMemory().restore(splash::metal::admittedWithin)) {
+      while (model.weightMemory().writing()) std::this_thread::yield();
+    }
+    require(!model.weightMemory().released(), "weight memory did not restore");
+
+    model.reset(true, 1);
+    model.restoreState(1, static_cast<uint32_t>(prefix.size()), snap, true);
+    const NemoChonk::LaneSubmit replay{1, cont, true, second};
+    static_cast<void>(model.submitBatch({&replay, 1}, {}, NemoChonk::Phase::Decode).wait());
+    model.finishStep(1, true);
+    const auto actual = model.logits(1);
+    for (size_t i = 0; i < expected.size(); ++i)
+      require(actual[i] == expected[i], "prefix KV was corrupted across idle weight release");
+  }
 }
 
 // Lane 0 needs a two-token close while lane 1 can still draft.
