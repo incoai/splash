@@ -48,10 +48,11 @@ constexpr const char *kPipeline = "graph_encode_benchmark_noop_dispatch";
 constexpr metal::DispatchSize kGroups{1, 1, 1};
 constexpr uint32_t kWarmupGraphs = 3;
 // The binding counts timed: the common projection and norm shapes, a sparse
-// attention split's 18, and the batched GDN decode, short convolution and
-// block indexer commit of eight lanes (25 to 28).
-constexpr std::array<uint32_t, 8> kBindingCounts{3, 6, 9, 12, 18, 22, 25, 28};
-constexpr uint32_t kMostBindings = 28;
+// attention split's 18, and 20, the most a dispatch keeps inline: one more
+// than the widest production dispatch binds, the 19 of the message gates'
+// tiles in slices (message_gate_apply_*_m8_split).
+constexpr std::array<uint32_t, 6> kBindingCounts{3, 6, 9, 12, 18, 20};
+constexpr uint32_t kMostBindings = metal::kInlineBufferBindings;
 static_assert(*std::max_element(kBindingCounts.begin(), kBindingCounts.end()) == kMostBindings);
 
 // A production-sized parameter struct.
@@ -84,9 +85,7 @@ void addDispatches(uint32_t bindings, CommandGraph &graph, const Buffers &buffer
   case 9: return addDispatches<9>(graph, buffers, dispatches);
   case 12: return addDispatches<12>(graph, buffers, dispatches);
   case 18: return addDispatches<18>(graph, buffers, dispatches);
-  case 22: return addDispatches<22>(graph, buffers, dispatches);
-  case 25: return addDispatches<25>(graph, buffers, dispatches);
-  case 28: return addDispatches<28>(graph, buffers, dispatches);
+  case 20: return addDispatches<20>(graph, buffers, dispatches);
   default: throw std::logic_error("untimed binding count");
   }
 }
@@ -134,7 +133,8 @@ model::RuntimeGeometry qwen27bGeometry() {
   model::RuntimeGeometry geometry;
   geometry.target = model::QwenTargetGeometry(layout, captured);
   geometry.target.kvLayout = layout.kvLayout();
-  geometry.draft = model::draftLayout(layout.hiddenSize, layout.vocabularySize, 2, 1024, 10'000'000.0F, captured);
+  geometry.draft = model::draftLayout(layout.hiddenSize, layout.vocabularySize, 2, 1024, 10'000'000.0F, captured,
+                                      {}, layout.rmsEpsilon);
   return geometry;
 }
 
@@ -142,13 +142,12 @@ double timeBatchSlices(metal::MetalBackend &backend, uint32_t repeat) {
   const ops::ExecutionPlans operators(backend.capabilities(), ops::Int8Activations::On);
   const model::RuntimeGeometry geometry = qwen27bGeometry();
   const model::DecodeArena arena(backend, geometry, operators);
-  const uint32_t lanes = model::decodeArenaLanes(geometry, operators);
   std::vector<std::pair<model::DecodeTensor, uint32_t>> slices;
   for (uint32_t tensor = 0; tensor < model::decodeTensorCount; ++tensor) {
     const auto decodeTensor = static_cast<model::DecodeTensor>(tensor);
     if (!arena.batchSlice(decodeTensor, 1))
       continue;
-    for (uint32_t width = 1; width <= lanes; ++width)
+    for (uint32_t width = 1; width <= arena.lanes(decodeTensor); ++width)
       slices.emplace_back(decodeTensor, width);
   }
   constexpr uint32_t kRounds = 100;

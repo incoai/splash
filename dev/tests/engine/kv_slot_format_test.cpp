@@ -198,7 +198,10 @@ void testUnspillableLayouts() {
   for (const kv::Layout &layout : {kv::Layout{16, 4, 256}, kv::Layout{10, 2, 256, kv::Format::BFloat16},
                                    kv::Layout{12, 2, 256, kv::Format::Int8, 0, true},
                                    kv::Layout{6, 4, 128, kv::Format::Int8, 0, false, 512, 0b011010},
-                                   kv::Layout{7, 4, 128, kv::Format::BFloat16, 0, false, 512, 0b1110110}}) {
+                                   kv::Layout{7, 4, 128, kv::Format::BFloat16, 0, false, 512, 0b1110110},
+                                   // Muse Glimmer's, whose 39 windowed layers of 52 fill their units' 3 pages.
+                                   kv::Layout{52, 2, 128, kv::Format::Int8, 0, false, 2047, 0x7777777777777},
+                                   kv::Layout{52, 2, 128, kv::Format::BFloat16, 0, false, 2047, 0x7777777777777}}) {
     const SlotFormat format(layout);
     const uint64_t block = uint64_t{layout.attentionLayers} * layout.bytesPerLayerPage();
     const bool windowed = layout.components() != kv::componentBit(kv::Component::Base);

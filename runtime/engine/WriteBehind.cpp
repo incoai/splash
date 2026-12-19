@@ -84,6 +84,8 @@ bool WriteBehind::inUse(uint64_t block) const noexcept {
 }
 
 bool WriteBehind::run(double now, uint64_t demandBytes, bool claimWaiting) {
+  if (const std::optional<uint64_t> idle = uses_.follow(now, cache_.recency()))
+    cache_.idleSince(*idle);
   copying_ = cache_.persistent() || demandBytes != 0;
   stopped_ = Stop::None;
   if (!copying_)

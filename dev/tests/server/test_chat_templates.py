@@ -841,7 +841,7 @@ class ChatTemplateFrontendTests(unittest.TestCase):
                         {**body, "add_generation_prompt": False},
                         deadline=fixtures.FOREVER,
                     )
-                    self.assertEqual(
+                    self.assertSequenceEqual(
                         job.prompt_tokens[:-expected],
                         app.tokenizer(history, add_special_tokens=False)["input_ids"],
                     )
@@ -863,7 +863,7 @@ class ChatTemplateFrontendTests(unittest.TestCase):
             {**body, "add_generation_prompt": False}, deadline=fixtures.FOREVER
         )
         self.assertGreater(job.generation_prompt_tokens, 0)
-        self.assertEqual(
+        self.assertSequenceEqual(
             job.prompt_tokens[: -job.generation_prompt_tokens],
             app.tokenizer(history, add_special_tokens=False)["input_ids"],
         )
@@ -1175,12 +1175,12 @@ class ChatTemplateFrontendTests(unittest.TestCase):
                     # The template follows the reply's <|im_end|> with a line
                     # break the model did not write.
                     rendered = tokens(body(previous), reply=True)
-                    self.assertEqual(rendered[: len(cached)], cached)
+                    self.assertSequenceEqual(rendered[: len(cached)], cached)
                 for label, events in added.items():
                     with self.subTest(name=name, api=api, added=label):
                         following = tokens(body(previous + events))
                         self.assertGreater(len(following), len(cached))
-                        self.assertEqual(following[: len(cached)], cached)
+                        self.assertSequenceEqual(following[: len(cached)], cached)
 
     def test_generation_prompts_need_no_turn_marker(self):
         """Whatever a chat format's markers, the generation prompt is what its
@@ -1447,6 +1447,182 @@ class ChatTemplateFrontendTests(unittest.TestCase):
                 job = app.prepare({**body, **fields}, deadline=fixtures.FOREVER)
                 self.assertEqual(job.thinking, thinking)
 
+    def test_a_template_with_no_way_to_turn_thinking_off_renders_its_least_effort(
+        self,
+    ):
+        """A template that rejects "none" and reads no enable_thinking has
+        nothing that turns its model's reasoning off: a request that asks for
+        none, by its effort or by enable_thinking, renders the least effort
+        the template takes, which the server's aliases then name, and the
+        probe reports a model that thinks whatever a request sends. One that
+        takes no effort at all renders as a request that sends none does."""
+
+        def template(efforts):
+            return (
+                "{% if reasoning_effort is defined and reasoning_effort not in "
+                + repr(efforts)
+                + " %}{{ raise_exception('Unsupported effort') }}{% endif %}"
+                "{% for m in messages %}<|im_start|>{{ m.role }}\n"
+                "{{ m.content }}<|im_end|>\n{% endfor %}"
+                "{% if add_generation_prompt %}<|im_start|>assistant\n"
+                "{{ reasoning_effort | default('its own') }}\n{% endif %}"
+            )
+
+        body = {"model": "test-model", "messages": [{"role": "user", "content": "Hi"}]}
+        off = {"chat_template_kwargs": {"enable_thinking": False}}
+        for efforts, least in (
+            (["low", "medium", "high", "xhigh"], "low"),
+            (["minimal", "high"], "minimal"),
+            (["xhigh"], "xhigh"),
+            ([], None),
+        ):
+            app = chat_frontend(template(efforts))
+            for fields in ({"reasoning_effort": "none"}, off):
+                with self.subTest(efforts=efforts, fields=fields):
+                    prompt = app.apply_template(
+                        {**body, **fields}, deadline=fixtures.FOREVER
+                    )
+                    self.assertTrue(
+                        prompt.endswith(
+                            f"<|im_start|>assistant\n{least or 'its own'}\n"
+                        ),
+                        prompt,
+                    )
+            with self.subTest(efforts=efforts):
+                self.assertEqual(
+                    app.effort_aliases.get("none"), least, app.effort_aliases
+                )
+                self.assertIs(app.reasoning["thinks"], least is not None)
+
+    def test_only_muse_glimmer_s_template_needs_a_tool_result_s_call_id(self):
+        # It names a result's tool in the result's header and raises where it
+        # has no id to find the name by; the others render a result that
+        # states none.
+        needs = [
+            path.stem
+            for path in sorted(FIXTURES.glob("*.jinja"))
+            if ChatTemplates(
+                tokenizer(path.read_text()), opens_own_message=path.stem == "inkling2"
+            )
+            .select(None)
+            .needs_tool_call_id
+        ]
+        self.assertEqual(needs, ["muse_glimmer"])
+
+    def test_only_a_template_that_reads_a_response_format_is_given_one(self):
+        # Of the shipped templates Muse Glimmer's alone reads response_format,
+        # and a request's reaches no other: its prompt says nothing of it.
+        reads = [
+            path.name
+            for path in sorted(FIXTURES.glob("*.jinja"))
+            if chat_templates._template_reads(path.read_text(), "response_format")
+        ]
+        self.assertEqual(reads, ["muse_glimmer.jinja"])
+        schema = {"type": "object", "properties": {"a": {"type": "integer"}}}
+        formats = (
+            {"type": "json_schema", "json_schema": {"name": "a", "schema": schema}},
+            {"type": "json_object"},
+        )
+        reading = "{{ messages[0].content }}{{ response_format | tojson }}"
+        for source, given in ((None, False), (reading, True)):
+            tokenizer = fixtures.FakeTokenizer()
+            if source is not None:
+                tokenizer.chat_template = source
+            frontend = fixtures.make_frontend(
+                tokenizer, None, "test-model", 4096, 10, 2, vision=False
+            )
+            self.assertEqual(
+                frontend.chat_templates.select(None).reads_response_format, given
+            )
+            for response_format in formats:
+                with self.subTest(source=source, response_format=response_format):
+                    tokenizer.templates.clear()
+                    frontend.prepare(
+                        fixtures.chat_body(response_format=response_format),
+                        deadline=fixtures.FOREVER,
+                    )
+                    (_, options) = tokenizer.templates[-1]
+                    self.assertEqual(
+                        options.get("response_format"),
+                        response_format if given else None,
+                    )
+            # A request for text states no format to tell of.
+            tokenizer.templates.clear()
+            frontend.prepare(
+                fixtures.chat_body(response_format={"type": "text"}),
+                deadline=fixtures.FOREVER,
+            )
+            self.assertNotIn("response_format", tokenizer.templates[-1][1])
+
+    def test_the_shipped_templates_render_each_effort_as_they_did(self):
+        """Every shipped template but Muse Glimmer's reads enable_thinking or
+        takes "none", so none of them is a template without an off switch:
+        each renders every effort, with thinking on, off and unsaid, as it
+        did when a rejected "none" rendered by enable_thinking alone."""
+
+        def before(template_tokenizer, messages, options):
+            effort = options.get("reasoning_effort")
+            retry = dict(options)
+            if effort in chat_templates.REASONING_EFFORT_ALIASES:
+                retry["reasoning_effort"] = chat_templates.REASONING_EFFORT_ALIASES[
+                    effort
+                ]
+            elif effort == "none" and options.get("enable_thinking") is False:
+                del retry["reasoning_effort"]
+            else:
+                return template_tokenizer.apply_chat_template(messages, **options)
+            try:
+                return template_tokenizer.apply_chat_template(messages, **options)
+            except TemplateError as error:
+                try:
+                    return template_tokenizer.apply_chat_template(messages, **retry)
+                except TemplateError:
+                    raise error from None
+
+        def outcome(render):
+            try:
+                return render()
+            except TemplateError as error:
+                return type(error), str(error)
+
+        messages = [
+            {"role": "system", "content": "Be brief."},
+            {"role": "user", "content": "Hi"},
+        ]
+        names = sorted(path.stem for path in FIXTURES.glob("*.jinja"))
+        self.assertIn("flint", names)
+        names.remove("muse_glimmer")
+        for name in names:
+            template_tokenizer = tokenizer(source(name))
+            cases = [
+                template_options(
+                    reasoning_effort=effort,
+                    preserve_thinking=None,
+                    tools=None,
+                    add_generation_prompt=True,
+                    enable_thinking=enable,
+                )
+                for effort in (None, *REASONING_EFFORTS)
+                for enable in (None, True, False)
+            ]
+            # An effort a request's chat_template_kwargs set over its switch.
+            cases += [
+                {"enable_thinking": enable, "reasoning_effort": effort}
+                for effort in ("none", "low")
+                for enable in (True, False)
+            ]
+            for case in cases:
+                options = {"chat_template": source(name), "tokenize": False, **case}
+                with self.subTest(name=name, case=case):
+                    self.assertEqual(
+                        outcome(
+                            lambda: chat_templates.render_chat_template(
+                                template_tokenizer, messages, options
+                            )[0]
+                        ),
+                        outcome(lambda: before(template_tokenizer, messages, options)),
+                    )
+
     def test_a_refusal_reaches_the_client_past_the_effort_alias(self):
         # A template that takes high but not its alias, xhigh, refuses a
         # message: the request reads that refusal, not what the alias met.
@@ -1622,6 +1798,64 @@ class ChatTemplateFrontendTests(unittest.TestCase):
             ),
             prompt,
         )
+
+    def test_codex_shaped_responses_declare_a_changed_tool_once(self):
+        """Codex declares what changed in its catalog in a later
+        additional_tools item after a developer message, and names a removed
+        tool in another. Qwen4's template declares later tools with the
+        top-level ones: each once, by its last definition, the removed one
+        too, while the messages render in place."""
+        harness = self.harness(source("qwen4_gguf"), fixtures.FakeRuntime())
+        self.assertEqual(harness.app.chat_templates.select(None).later_tools, TOP_LEVEL)
+
+        def declared(*tools):
+            namespace = {"type": "namespace", "name": "functions", "tools": [*tools]}
+            return {
+                "type": "additional_tools",
+                "role": "developer",
+                "tools": [namespace],
+            }
+
+        def tool(name, description):
+            return {
+                "type": "function",
+                "name": name,
+                "description": description,
+                "parameters": {"type": "object"},
+            }
+
+        body = {
+            "input": [
+                declared(
+                    tool("exec_command", "Runs a command."),
+                    tool("view_image", "Shows an image."),
+                ),
+                {"type": "message", "role": "user", "content": "Start"},
+                {"type": "message", "role": "developer", "content": "Tools changed."},
+                declared(tool("exec_command", "Runs a command in a directory.")),
+                {"type": "message", "role": "developer", "content": "view_image left."},
+                {"type": "message", "role": "user", "content": "Continue"},
+            ],
+        }
+        chat, names = responses_dialect.to_chat_body(body, body["input"])
+        prompt = harness.app._render_prompt(
+            harness.app._prepare_prompt(
+                chat, names, deadline=fixtures.FOREVER, without_slot=nullcontext
+            ),
+            float("inf"),
+            0,
+            check_context=False,
+        ).text
+        self.assertEqual(prompt.count('"name": "functions__exec_command"'), 1)
+        self.assertIn("Runs a command in a directory.", prompt)
+        self.assertNotIn("Runs a command.", prompt)
+        self.assertIn('"name": "functions__view_image"', prompt)
+        self.assertLess(prompt.index("</tools>"), prompt.index("Start"))
+        self.assertLess(prompt.index("Start"), prompt.index("Tools changed."))
+        self.assertLess(
+            prompt.index("Tools changed."), prompt.index("view_image left.")
+        )
+        self.assertLess(prompt.index("view_image left."), prompt.index("Continue"))
 
     def test_unsupported_template_rejects_later_system_messages(self):
         text = source("qwen36").replace(
@@ -1984,6 +2218,82 @@ class LeadingSystemMergeTests(unittest.TestCase):
                     app.prepare(sent, deadline=fixtures.FOREVER).head_tokens,
                     app.prepare(top_level, deadline=fixtures.FOREVER).head_tokens,
                 )
+
+    def test_a_tool_declared_again_renders_its_last_definition(self):
+        """A later system message that declares a tool again, as a client
+        whose tool changed does, declares the new definition where it occurs
+        where the template declares tools in place, after the turns before
+        it, whose tokens stay the prompt's start. Elsewhere, and from a
+        leading system message, the new definition is declared with the
+        top-level tools, in the place of the first."""
+
+        def tool(name, parameters):
+            return {
+                "type": "function",
+                "function": {"name": name, "parameters": parameters},
+            }
+
+        read, weather = tool("read", {}), tool("weather", {"type": "object"})
+        changed = tool(
+            "read", {"type": "object", "properties": {"path": {"type": "string"}}}
+        )
+        first = [
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Hello"},
+        ]
+        declared = {"role": "system", "tools": [changed]}
+        ask = {"role": "user", "content": "Read it"}
+        for name, later_tools in (("qwen36", TOP_LEVEL), ("flint", IN_PLACE)):
+            app = chat_frontend(source(name))
+
+            def render(messages, tools, **options):
+                return app.apply_template(
+                    {"messages": messages, "tools": tools, **options},
+                    deadline=fixtures.FOREVER,
+                )
+
+            body = {"messages": [*first, declared, ask], "tools": [read, weather]}
+            with self.subTest(name=name):
+                self.assertEqual(
+                    app.chat_templates.select([read]).later_tools, later_tools
+                )
+                prompt = app.apply_template(body, deadline=fixtures.FOREVER)
+                job = app.prepare(body, deadline=fixtures.FOREVER)
+                self.assertEqual(
+                    job.tool_policy.schemas,
+                    {
+                        "read": changed["function"]["parameters"],
+                        "weather": weather["function"]["parameters"],
+                    },
+                )
+                top_level = render([*first, ask], [changed, weather])
+                self.assertEqual(
+                    render([declared, *first, ask], [read, weather]), top_level
+                )
+                if later_tools == TOP_LEVEL:
+                    self.assertEqual(prompt, top_level)
+                    continue
+                bare = render([ask], None, add_generation_prompt=False)
+                headed = render([ask], [changed], add_generation_prompt=False)
+                # Declared again from a leading system message too, read is
+                # declared once, its new definition in the place of its
+                # first, and the later declaration where it occurs.
+                for messages, head in (
+                    ([*first, declared, ask], [read, weather]),
+                    ([declared, *first, declared, ask], [changed, weather]),
+                ):
+                    history = render(first, head, add_generation_prompt=False)
+                    plain = render([*first, ask], head)
+                    self.assertEqual(
+                        render(messages, [read, weather]),
+                        history + headed[: -len(bare)] + plain[len(history) :],
+                    )
+                earlier = app.prepare(
+                    {"messages": first, "tools": [read, weather]},
+                    deadline=fixtures.FOREVER,
+                )
+                cached = earlier.prompt_tokens[: -earlier.generation_prompt_tokens]
+                self.assertEqual(job.prompt_tokens[: len(cached)], cached)
 
     def test_every_api_shape_leads_with_one_system_message(self):
         responses = responses_dialect.to_chat_body(

@@ -28,6 +28,7 @@ from dev.tests.server_fixtures import (
     send_success,
     starts_read_late,
     thread_start_refused,
+    wait_until,
 )
 from server import crash_trace, supervision
 from server import protocol as wire
@@ -139,6 +140,31 @@ def engine_factory(first, order=None):
 
     factory.made = made
     return factory
+
+
+class StallingPipe:
+    """The write end of an OS pipe, as an engine's stdin: the first write
+    that finds the pipe full sets `stalled` and holds its writer there,
+    within the write, until `release` is set (5 s at most), so that a test
+    sees the writer hold its write lock as long as it needs."""
+
+    def __init__(self, fd):
+        self._file = os.fdopen(fd, "wb", buffering=0)
+        self.stalled = threading.Event()
+        self.release = threading.Event()
+
+    def fileno(self):
+        return self._file.fileno()
+
+    def write(self, data):
+        written = self._file.write(data)
+        if written is None and not self.stalled.is_set():
+            self.stalled.set()
+            self.release.wait(5)
+        return written
+
+    def close(self):
+        self._file.close()
 
 
 class RuntimeTests(unittest.TestCase):
@@ -280,12 +306,6 @@ class RuntimeTests(unittest.TestCase):
         runtime = engine_runtime.MultiplexedRuntime(process_factory=factory)
         self.addCleanup(runtime.close)
 
-        def wait_until(predicate):
-            deadline = time.monotonic() + 2
-            while not predicate():
-                self.assertLess(time.monotonic(), deadline)
-                time.sleep(0.005)
-
         runtime.start()
         wait_until(lambda: runtime.ready)
         self.assertTrue(runtime.wait_ready(timeout=5))
@@ -395,9 +415,9 @@ class RuntimeTests(unittest.TestCase):
                 runtime.submit(request(500))
             serialize.assert_not_called()
 
-        expected = {item.frame.prompt_tokens: item for item in requests}
+        expected = {tuple(item.frame.prompt_tokens): item for item in requests}
         for frame, raw in process.stdin.records_of(wire.RequestFrame):
-            source = expected[frame.prompt_tokens]
+            source = expected[tuple(frame.prompt_tokens)]
             self.assertEqual(frame.priority, source.frame.priority)
             self.assertEqual(
                 raw[wire.FRAME_HEADER_BYTES + 8], int(source.frame.priority)
@@ -2054,10 +2074,12 @@ class RuntimeTests(unittest.TestCase):
         factory = FakeFactory(initial_output=b"")
         runtime = engine_runtime.MultiplexedRuntime(process_factory=factory)
         self.addCleanup(runtime.close)
+
         with ThreadPoolExecutor(max_workers=1) as executor:
             started = time.monotonic()
             ready = executor.submit(runtime.wait_ready, 1.0)
             self.assertIsNone(runtime.last_start_seconds)
+            wait_until(lambda: runtime.spawned_at is not None)
             time.sleep(0.3)
             factory.processes[0].send(READY)
             self.assertTrue(ready.result(1.0))
@@ -2066,12 +2088,6 @@ class RuntimeTests(unittest.TestCase):
         self.assertGreaterEqual(first_start, 0.3)
         self.assertLessEqual(first_start, elapsed)
         self.assertIsNone(runtime.spawned_at)
-
-        def wait_until(predicate):
-            deadline = time.monotonic() + 2
-            while not predicate():
-                self.assertLess(time.monotonic(), deadline)
-                time.sleep(0.005)
 
         # The engine fails and ignores SIGTERM; killed past the shutdown
         # grace, by the failure's fallback and by the relaunch, it exits only
@@ -3132,7 +3148,7 @@ class RuntimeTests(unittest.TestCase):
             self.assertTrue(long.result(0.5))
         call = runtime.submit(request(2))
         frames = process.stdin.messages(wire.RequestFrame)
-        self.assertEqual([frame.prompt_tokens for frame in frames], [(2, 3)])
+        self.assertEqual([tuple(frame.prompt_tokens) for frame in frames], [(2, 3)])
         send_success(process, call)
         call.result(0.5)
         self.assertEqual(runtime.pending_count, 0)
@@ -3285,13 +3301,13 @@ class RuntimeTests(unittest.TestCase):
         self.assertGreater(attempts, 3)
         (frame,) = stdin.messages(wire.RequestFrame)
         self.assertEqual(frame.request_id, call.request_id)
-        self.assertEqual(frame.prompt_tokens, (1, 2))
+        self.assertEqual(frame.prompt_tokens, array("I", (1, 2)))
 
     def test_partial_os_pipe_write_fails_generation_and_releases_all_calls(self):
         process = FakeProcess(1000)
         process.stdin.close()
         read_fd, write_fd = os.pipe()
-        process.stdin = os.fdopen(write_fd, "wb", buffering=0)
+        pipe = process.stdin = StallingPipe(write_fd)
         self.addCleanup(os.close, read_fd)
         replacement_factory = FakeFactory()
         processes = [process]
@@ -3321,24 +3337,27 @@ class RuntimeTests(unittest.TestCase):
         large = request(0, prompt_tokens=tuple(range(131072)), deadline=1.0)
         with ThreadPoolExecutor(max_workers=1) as executor:
             writer = executor.submit(runtime.submit, large)
-            self.assertTrue(select.select([read_fd], [], [], 0.5)[0])
-            # The pipe now holds a real partial frame; no reader drains it.
+            # The pipe now holds a real partial frame; no reader drains it,
+            # and the writer, stalled within its write, holds the write lock.
+            self.assertTrue(pipe.stalled.wait(5))
+            self.assertTrue(runtime._write_lock.locked())
             with self.assertRaises(TimeoutError):
                 runtime.status(timeout=0.01)
+            pipe.release.set()
             with self.assertRaisesRegex(
                 engine_runtime.EngineUnhealthy, "frame write timed out"
             ):
-                writer.result(0.5)
+                writer.result(5)
         with self.assertRaises(engine_runtime.EngineUnhealthy):
-            active.result(0.5)
+            active.result(5)
         self.assertEqual(
             failure_state, [(False, False), engine_runtime.EngineUnhealthy]
         )
         self.assertIsNotNone(process.poll())
-        self.assertTrue(runtime.wait_ready(1))
+        self.assertTrue(runtime.wait_ready(5))
         recovered = runtime.submit(request(2))
         send_success(replacement_factory.processes[0], recovered)
-        recovered.result(0.5)
+        recovered.result(5)
         self.assertEqual(runtime.pending_count, 0)
         self.assertEqual(runtime.restart_count, 1)
 

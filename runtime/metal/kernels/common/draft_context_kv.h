@@ -5,9 +5,10 @@
 
 // One KV head of one context row at `position` of a draft of KVHeads KV
 // heads: the row's keys, then its values (KWidth each), at `source`, and its
-// RoPE rows. The keys are normalized and rotated into the ring slot of the
-// position; the values are copied there.
-template <uint KVHeads>
+// RoPE rows. The keys are normalized, their norm of Epsilon (rms_inverse.h),
+// and rotated into the ring slot of the position; the values are copied
+// there.
+template <uint KVHeads, class Epsilon>
 inline void draft_context_kv_phase(
     device const bfloat *source, device const bfloat *k_norm,
     device const float *rope_cos, device const float *rope_sin,
@@ -23,9 +24,9 @@ inline void draft_context_kv_phase(
   device bfloat *value = values + ulong(head_index) * HeadDim * Window + slot;
 
   float element = thread_index < HeadDim ? float(source[thread_index]) : 0.0f;
-  const float inverse = rms_inverse_of_sums(element * element, HeadDim,
-                                            reductions, thread_index, lane,
-                                            simd_group);
+  const float inverse = rms_inverse_of_sums<8, Epsilon>(element * element, HeadDim,
+                                                        reductions, thread_index, lane,
+                                                        simd_group);
   if (thread_index < HeadDim) {
     normalized[thread_index] =
         bfloat(element * inverse * float(k_norm[thread_index]));

@@ -505,23 +505,38 @@ class GgufMetadataTests(unittest.TestCase):
         # Text only, the model is served: the caller says how to ask for it.
         with self.assertRaisesRegex(
             models.VisionError,
-            r"no BF16, F32 or F16 vision projector \(mmproj-q8.gguf \(clip: F32, Q8_0\); "
+            r"no qwen3vl_merger vision projector of BF16, F32 or F16 weights "
+            r"\(mmproj-q8.gguf \(clip: F32, Q8_0\); "
             r"mmproj-x.gguf \(qwen35moe: BF16, F32\)\)$",
         ):
             upstream.select_vision(
                 projectors(**{"mmproj-q8": quantized, "mmproj-x": text}), qwen
             )
-        # Inkling's tower takes a Q8_0 projector too, after an exact one.
+        # Inkling's tower takes a Q8_0 projector too, after an exact one, of
+        # its own type; another tower's of a type it takes is none it loads.
         both = projectors(**{"mmproj-Model-Q8_0": quantized, "mmproj-Model-BF16": bf16})
+        self.assertEqual(
+            upstream.select_vision(both, qwen)[0], "mmproj-Model-BF16.gguf"
+        )
+        with self.assertRaisesRegex(
+            models.VisionError,
+            r"\(mmproj-Model-BF16.gguf \(clip: BF16, F32, projector type "
+            r"qwen3vl_merger\); ",
+        ):
+            upstream.select_vision(both, inkling)
+        values = {**vision_fixture(), "clip.projector_type": "inkling2v"}
+        both = projectors(
+            **{
+                "mmproj-Model-Q8_0": (values, quantized[1]),
+                "mmproj-Model-BF16": (values, bf16[1]),
+            }
+        )
         self.assertEqual(
             upstream.select_vision(both, inkling)[0], "mmproj-Model-BF16.gguf"
         )
         self.assertEqual(
-            upstream.select_vision(both, qwen)[0], "mmproj-Model-BF16.gguf"
-        )
-        self.assertEqual(
             upstream.select_vision(
-                projectors(**{"mmproj-Model-Q8_0": quantized}), inkling
+                projectors(**{"mmproj-Model-Q8_0": (values, quantized[1])}), inkling
             )[0],
             "mmproj-Model-Q8_0.gguf",
         )
@@ -542,7 +557,8 @@ class GgufMetadataTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(
             models.VisionError,
-            r"no BF16, F32 or F16 vision projector \(mmproj-a.gguf \(.+\)\)$",
+            r"no qwen3vl_merger vision projector of BF16, F32 or F16 weights "
+            r"\(mmproj-a.gguf \(.+\)\)$",
         ):
             upstream.select_vision(projectors(**{"mmproj-a": unreadable}), qwen)
         # Prism ML prefixes the model's name.
@@ -749,9 +765,9 @@ class GgufMetadataTests(unittest.TestCase):
         # An assembly made before 1.7.4 records nothing of --weights.
         build = assembly.build
 
-        def older(models_root, record, files):
+        def older(models_root, record, files, **options):
             del record["quantizable_weights"]
-            return build(models_root, record, files)
+            return build(models_root, record, files, **options)
 
         with mock.patch.object(assembly, "build", older):
             self.prepare(chosen)
@@ -1079,15 +1095,16 @@ class GgufMetadataTests(unittest.TestCase):
         chosen = self.install_while_its_family_served_text_only(fake)
         output, warnings = self.prepare_warned(chosen)
         self.assertIn(
-            "vision disabled (the GGUF repository has no BF16, F32 or F16 vision "
-            "projector",
+            "vision disabled (the GGUF repository has no qwen3vl_merger vision "
+            "projector of BF16, F32 or F16 weights",
             output,
         )
         self.assertEqual(warnings, "")
         record = assembly.verify(chosen.link)
         self.assertEqual(record["vision_format"], "none")
         self.assertIn(
-            "no BF16, F32 or F16 vision projector", record["vision_unavailable"]
+            "no qwen3vl_merger vision projector of BF16, F32 or F16 weights",
+            record["vision_unavailable"],
         )
         # Its commit's listing had none: later starts ask nothing more.
         fake.requests.clear()

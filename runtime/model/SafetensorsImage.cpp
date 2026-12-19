@@ -1,6 +1,6 @@
 #include "model/SafetensorsImage.hpp"
 
-#include "model/Bfloat16.hpp"
+#include "Bfloat16.hpp"
 
 #include "metal/abi/QuantFormat.h"
 #include "model/StateLayout.hpp"
@@ -41,8 +41,8 @@ uint32_t fp8Form(uint64_t columns) { return columns % 256 ? GGUF_FMT_FP8128 : GG
 // The rows and columns of a block-scaled FP8 tensor's blocks.
 constexpr uint64_t kFp8ScaleBlock = 128;
 
-// The prefix of a checkpoint's language-model modules and its head's name,
-// by the names it takes (ModuleNames).
+} // namespace
+
 std::string modelPrefix(ModuleNames names) {
   switch (names) {
   case ModuleNames::Mlx: return "language_model.model.";
@@ -53,6 +53,8 @@ std::string modelPrefix(ModuleNames names) {
 }
 std::string headName(ModuleNames names) { return names == ModuleNames::Mlx ? "language_model.lm_head" : "lm_head"; }
 
+namespace {
+
 // Plans one image from the checkpoint's tensors, which must have the dtypes
 // and shapes its target reads.
 class Builder {
@@ -60,9 +62,9 @@ public:
   // `norms` is how the image holds the norms (normConversion): None as
   // stored (bf16), or the F32 values WidenToFloat32 or CenteredNorm makes of
   // them.
-  Builder(const SafetensorsCheckpoint &checkpoint, const QwenTargetDimensions &geometry, ModuleNames names,
-          Conversion norms, std::string name, uint32_t layer, uint32_t type, gguf::PlanOptions options = {})
-      : checkpoint_(checkpoint), geometry_(geometry), names_(names), norms_(norms), options_(std::move(options)),
+  Builder(const SafetensorsCheckpoint &checkpoint, const QwenTargetDimensions &geometry, Conversion norms,
+          std::string name, uint32_t layer, uint32_t type, gguf::PlanOptions options = {})
+      : checkpoint_(checkpoint), geometry_(geometry), norms_(norms), options_(std::move(options)),
         image_(std::move(name), layer, type, options_.streamExperts) {}
 
   // The rows a section takes of a module: the module whole, or, where
@@ -105,19 +107,20 @@ public:
     normWeight(name, elements, norms_ == Conversion::None ? Conversion::None : Conversion::WidenToFloat32);
   }
 
-  // The shape of a depthwise convolution's weight of `taps` taps a channel:
-  // MLX's [channels, taps, 1] or transformers' [channels, 1, taps], which
-  // hold the same bytes.
-  std::vector<uint64_t> depthwise(uint64_t channels, uint64_t taps) const {
-    return names_ != ModuleNames::Transformers ? std::vector<uint64_t>{channels, taps, 1}
-                                               : std::vector<uint64_t>{channels, 1, taps};
+  // Both depthwise layouts store each channel's taps contiguously. A checkpoint
+  // can retain either layout regardless of how it names its modules.
+  std::vector<uint64_t> depthwise(const std::string &name, uint64_t channels, uint64_t taps) const {
+    const auto &shape = checkpoint_.require(name).shape;
+    if (shape.size() == 3 && shape[1] == 1) return {channels, 1, taps};
+    return {channels, taps, 1};
   }
 
   // The GDN convolution's taps of every channel, as bf16 values
   // (bfloat16Values): q and k channels, then the value channels grouped by
   // key head.
-  void convolution(const std::string &name) {
-    bfloat16Values(name + ".weight", depthwise(geometry_.convolutionDimension, kGdnConvolutionTaps));
+  void convolution(const std::string &module) {
+    const std::string name = module + ".weight";
+    bfloat16Values(name, depthwise(name, geometry_.convolutionDimension, kGdnConvolutionTaps));
   }
 
   // The GDN time-step bias of every value head, as bf16 values.
@@ -508,17 +511,24 @@ public:
   // the form its kind takes.
   void section(const gguf::Section &section, const std::vector<SectionSource> &sources) {
     using Kind = gguf::Section::Kind;
+    // The weights of a norm without any, which no source holds.
+    if (section.kind == Kind::Ones) return image_.values(std::vector<float>(section.rows, 1.0F));
+    const bool gathers = section.kind == Kind::Values || section.kind == Kind::Quantized;
     if (section.kind == Kind::RoutedExperts ? sources.size() != 3
-                                            : sources.empty() || (sources.size() > 1 && section.kind != Kind::Values))
+                                            : sources.empty() || (sources.size() > 1 && !gathers))
       throw WeightStoreError("no source of the checkpoint holds " + section.name);
     const SectionSource &source = sources.front();
+    // The weights of a norm its model's code states, which no tensor holds,
+    // times its factor, each product rounded once.
+    if (section.kind == Kind::Norm && source.value)
+      return image_.values(std::vector<float>(section.rows, float(double{*source.value} * section.factor)));
     // A float tensor, router or small projection a tensor holds, rather than
     // a module's tensors, is its rows as stored.
     const bool tensor = checkpoint_.find(source.name) != nullptr;
     switch (section.kind) {
     case Kind::Norm:
     case Kind::Values: return sectionValues(section, sources);
-    case Kind::Quantized: return sectionProjection(source, section.rows, section.columns);
+    case Kind::Quantized: return sectionProjection(sources, section.rows, section.columns);
     case Kind::FloatTensor:
       return tensor ? sectionFloatTensor(source, section.rows, section.columns)
                     : moduleFloatTensor(source, section.rows, section.columns);
@@ -529,6 +539,7 @@ public:
       return tensor ? sectionFloatTensor(source, section.rows, section.columns)
                     : floatSegment(source.name, section.rows, 0, section.rows, section.columns);
     case Kind::RoutedExperts: return sectionExperts(sources, section.rows, section.columns);
+    case Kind::Ones: return;
     }
   }
 
@@ -541,7 +552,9 @@ public:
 private:
   // A Norm or Values section of `section.rows` values: the F32 values of its
   // sources' rows, gathered in order, a BF16 tensor's widened (a Norm's as
-  // the image holds norms), or of one transposed source's matrix.
+  // the image holds norms), or of one transposed source's matrix; a Norm's
+  // of one source times its factor (ScaledNorm), or of one centered source
+  // their 1 + w (CenteredNorm).
   void sectionValues(const gguf::Section &section, const std::vector<SectionSource> &sources) {
     std::vector<TensorRows> parts;
     uint64_t values = 0;
@@ -549,24 +562,39 @@ private:
       parts.push_back(floatSourceRows(source));
       values += parts.back().rows * parts.back().imageRowBytes() / valueBytes(parts.back());
     }
-    const bool transposed = sources.front().transposed, bfloat16 = parts.front().type == ggml::kBF16;
-    if (values != section.rows || (transposed && sources.size() > 1) ||
+    const SectionSource &first = sources.front();
+    const bool transposed = first.transposed, bfloat16 = parts.front().type == ggml::kBF16;
+    const bool norm = section.kind == gguf::Section::Kind::Norm, scaled = section.factor != 1.0;
+    if (values != section.rows || ((transposed || scaled || first.centered) && sources.size() > 1) ||
+        ((scaled || first.centered) && (!norm || transposed || (scaled && first.centered))) ||
         std::ranges::any_of(parts, [&](const TensorRows &part) { return part.type != parts.front().type; }) ||
         std::ranges::any_of(sources, [&](const SectionSource &part) { return !transposed && part.windows != 1; }))
-      throw WeightStoreError("source tensor type or shape does not match: " + sources.front().name);
-    image_.gather(parts, transposed                         ? Conversion::TransposeToFloat32
-                         : !bfloat16                        ? Conversion::None
-                         : section.kind == gguf::Section::Kind::Norm ? norms_
-                                                            : Conversion::WidenToFloat32);
+      throw WeightStoreError("source tensor type or shape does not match: " + first.name);
+    image_.gather(parts,
+                  transposed       ? Conversion::TransposeToFloat32
+                  : scaled         ? Conversion::ScaledNorm
+                  : first.centered ? Conversion::CenteredNorm
+                  : !bfloat16      ? Conversion::None
+                  : norm           ? norms_
+                                   : Conversion::WidenToFloat32,
+                  section.factor);
   }
 
-  // A Quantized section [rows, columns]: the planes of its source's rows of
-  // its module's projection rows (projectionRows).
-  void sectionProjection(const SectionSource &source, uint64_t rows, uint64_t columns) {
-    const TensorRows part = moduleRows(source, rows, columns, projectionRows(source.name, moduleRows(source), columns));
-    Repack repack = image_.planes(gguf_format_of(part.type), rows, columns, source.name);
-    repack.sources.push_back(part);
-    image_.repack(std::move(repack));
+  // A Quantized section [rows, columns]: the planes of its sources' rows of
+  // their modules' projection rows (projectionRows), one source's after
+  // another's: one source's from its first row on, several sources' each its
+  // rows, laid out as a GGUF's gathered rows are
+  // (gguf::ImageBuilder::gatheredPlanes).
+  void sectionProjection(const std::vector<SectionSource> &sources, uint64_t rows, uint64_t columns) {
+    std::vector<TensorRows> parts;
+    uint64_t gathered = 0;
+    for (const SectionSource &source : sources) {
+      const uint64_t count = sources.size() == 1 ? rows : source.rows;
+      parts.push_back(moduleRows(source, count, columns, projectionRows(source.name, moduleRows(source), columns)));
+      gathered += count;
+    }
+    if (gathered != rows) throw WeightStoreError("source tensor type or shape does not match: " + sources.front().name);
+    image_.gatheredPlanes(std::move(parts), columns);
   }
 
   // A FloatTensor section [rows, columns]: its source's F32 or BF16 rows as
@@ -670,10 +698,13 @@ private:
     return result;
   }
 
-  // The rows of a module's weight (its .weight's first dimension), of which a
-  // source takes a part.
+  // The rows of a module's weight (the first dimension of its .weight, or of
+  // its .weight_packed where a packed checkpoint keeps its codes apart), of
+  // which a source takes a part.
   uint64_t moduleRows(const SectionSource &source) const {
-    const SourceTensor &weight = checkpoint_.require(source.name + ".weight");
+    const SourceTensor *packed = checkpoint_.find(source.name + ".weight_packed");
+    const SourceTensor &weight =
+        packed && !checkpoint_.find(source.name + ".weight") ? *packed : checkpoint_.require(source.name + ".weight");
     if (weight.shape.size() != 2) throw WeightStoreError("source tensor type or shape does not match: " + source.name);
     return weight.shape.front();
   }
@@ -805,15 +836,18 @@ private:
   // checkpoint holds the module's weight unquantized; a module without a
   // weight is a missing source tensor. MLX's format is the one
   // MLX infers from codes [experts, rows, columns * bits / 32] (U32) and
-  // scales [experts, rows, columns / group size]: bf16 with bf16 biases
-  // (affine), uint8 E8M0 exponents (mxfp4, 4 bits in groups of 32, or mxfp8,
-  // 8 bits in groups of 32) or uint8 E4M3 scales (nvfp4, 4 bits in groups of
-  // 16). Model Optimizer's, compressed-tensors' and transformers'
-  // fine-grained FP8 (floatQuantized) is the one their tensor types state;
-  // the integers of GPTQ, AWQ, AutoRound and compressed-tensors'
-  // pack-quantized (integerQuantized) a zero-point format.
+  // scales [experts, rows, columns / group size]: bf16 or f16, the type of
+  // the weights MLX quantized, with biases of that type (affine, whose
+  // native rows hold them as bf16: readRepackRows), uint8 E8M0 exponents
+  // (mxfp4, 4 bits in groups of 32, or mxfp8, 8 bits in groups of 32) or
+  // uint8 E4M3 scales (nvfp4, 4 bits in groups of 16). Model Optimizer's,
+  // compressed-tensors' and transformers' fine-grained FP8 (floatQuantized)
+  // is the one their tensor types state; the integers of GPTQ, AWQ,
+  // AutoRound and compressed-tensors' pack-quantized (integerQuantized) a
+  // zero-point format; Meta's fractional_q4 (fractionalQuantized) Q4_K.
   std::optional<TensorRows> quantized(const std::string &module, uint64_t rows, uint64_t columns,
                                       uint64_t experts = 1) const {
+    if (experts == 1 && checkpoint_.find(module + ".weight_offset")) return fractionalQuantized(module, rows, columns);
     const SourceTensor *packed = checkpoint_.find(module + ".weight_packed");
     if (experts == 1 && (checkpoint_.find(module + ".qweight") || (packed && packed->dtype == "I32")))
       return integerQuantized(module, rows, columns);
@@ -833,9 +867,9 @@ private:
         codes.shape.back() * 32 % columns)
       throw WeightStoreError("source tensor type or shape does not match: " + module);
     const uint64_t group = columns / scales->shape.back(), bits = codes.shape.back() * 32 / columns;
-    // The mode MLX infers from the scales: bf16 affine's, uint8 nvfp4's in
-    // groups of 16, mxfp8's of 8 bits and mxfp4's otherwise.
-    const bool affine = scales->dtype == "BF16";
+    // The mode MLX infers from the scales: bf16 or f16 affine's, uint8
+    // nvfp4's in groups of 16, mxfp8's of 8 bits and mxfp4's otherwise.
+    const bool affine = scales->dtype == "BF16" || scales->dtype == "F16";
     const std::string_view mode = affine                  ? "affine"
                                   : scales->dtype != "U8" ? ""
                                   : group == 16           ? "nvfp4"
@@ -843,15 +877,16 @@ private:
                                                           : "mxfp4";
     uint32_t format = mlxFormat(mode, uint32_t(bits), uint32_t(group));
     if (format == GGUF_FMT_NVFP4) format = nvfp4Form(columns);
-    const SourceTensor *biases = affine ? &require(module + ".biases", {"BF16"}, scales->shape) : nullptr;
+    const SourceTensor *biases = affine ? &require(module + ".biases", {scales->dtype}, scales->shape) : nullptr;
     if (format == GGUF_FMT_COUNT)
       throw WeightStoreError(module + " is " + std::to_string(bits) + "-bit in groups of " + std::to_string(group) +
                              " with " + scales->dtype + " scales; MLX weights load as " +
-                             std::string(kMlxAffineFormats) + " with bf16 scales, or as " +
+                             std::string(kMlxAffineFormats) + " with bf16 or f16 scales, or as " +
                              std::string(kMlxFloatFormats));
     requireWholeBlocks(module, format, columns);
     TensorRows result{module, kQuantFormats[format].ggml_type, 0, experts * rows,
                       ggufRowBytes(kQuantFormats[format], columns), {}, codes.file, {&codes, scales, biases}};
+    result.safetensors.scalesFloat16 = affine && scales->dtype == "F16";
     // A projection's nvfp4 global scale, which converters that keep NVIDIA's
     // codes write: MLX's global_scale (over 6 * 448) or ModelOpt's
     // weight_scale_2, its native rows' g (experts take theirs as their expert
@@ -1053,6 +1088,25 @@ private:
             codes.file, source};
   }
 
+  // A module's native rows as Meta's packed INT4 stores it (its quantization
+  // fractional_q4: meta-models/Muse-Glimmer-1.5-30B-INT4): U8 codes
+  // .weight_packed [rows, columns / 2], two a byte, and per 256 columns an F16
+  // scale s (.weight_scale) and fractional zero point o (.weight_offset)
+  // [rows, columns / 256], each value (code + o) s. Its rows load as the
+  // block_q4_K its GGUF's converter writes of each group (model/
+  // GgufPreparation.cpp fractionalBlock), so that the checkpoint's images are
+  // its Q4_K GGUF's.
+  TensorRows fractionalQuantized(const std::string &module, uint64_t rows, uint64_t columns) const {
+    constexpr uint64_t group = kQuantFormats[GGUF_FMT_Q4K].block_elements;
+    requireWholeBlocks(module, GGUF_FMT_Q4K, columns);
+    SafetensorsSource source;
+    source.codes = &require(module + ".weight_packed", {"U8"}, {rows, columns / 2});
+    source.scales = &require(module + ".weight_scale", {"F16"}, {rows, columns / group});
+    source.offsets = &require(module + ".weight_offset", {"F16"}, {rows, columns / group});
+    return {module, kQuantFormats[GGUF_FMT_Q4K].ggml_type, 0, rows, ggufRowBytes(kQuantFormats[GGUF_FMT_Q4K], columns),
+            {}, source.codes->file, source};
+  }
+
   // A tensor of one value, of shape [] or [1].
   const SourceTensor &scalar(const std::string &name, std::initializer_list<std::string_view> dtypes) const {
     return require(name, dtypes,
@@ -1096,7 +1150,6 @@ private:
 
   const SafetensorsCheckpoint &checkpoint_;
   const QwenTargetDimensions &geometry_;
-  const ModuleNames names_;
   const Conversion norms_;
   const gguf::PlanOptions options_;
   gguf::ImageBuilder image_;
@@ -1216,7 +1269,8 @@ template <class Walk> void layer(Walk &b, const QwenTargetDimensions &g, const s
   b.norm(ple + "norm_key", streams);
   b.norm(ple + "norm_query", streams);
   b.norm(ple + "norm_conv", streams);
-  b.floatVector(ple + "conv1d.weight", b.depthwise(streams, g.pleConvolutionTaps));
+  const std::string conv = ple + "conv1d.weight";
+  b.floatVector(conv, b.depthwise(conv, streams, g.pleConvolutionTaps));
 }
 
 // Walks every image, each through the walker `make(name, layer, type)` makes,
@@ -1252,9 +1306,14 @@ void walkImages(const QwenTargetDimensions &g, ModuleNames names, const std::vec
 } // namespace
 
 ModuleNames moduleNames(const SafetensorsCheckpoint &checkpoint) {
-  if (checkpoint.find("language_model.model.embed_tokens.weight")) return ModuleNames::Mlx;
-  if (checkpoint.find("model.language_model.embed_tokens.weight")) return ModuleNames::Transformers;
-  if (checkpoint.find("model.embed_tokens.weight")) return ModuleNames::MlxLm;
+  // The token table's weight, or its codes where a packed checkpoint keeps
+  // them apart (fractional_q4's .weight_packed).
+  const auto holds = [&](const std::string &table) {
+    return checkpoint.find(table + ".weight") || checkpoint.find(table + ".weight_packed");
+  };
+  if (holds("language_model.model.embed_tokens")) return ModuleNames::Mlx;
+  if (holds("model.language_model.embed_tokens")) return ModuleNames::Transformers;
+  if (holds("model.embed_tokens")) return ModuleNames::MlxLm;
   throw WeightStoreError("the checkpoint holds no token table: language_model.model.embed_tokens, "
                          "model.language_model.embed_tokens or model.embed_tokens");
 }
@@ -1291,7 +1350,7 @@ NormStorage normStorage(const SafetensorsCheckpoint &checkpoint, const QwenTarge
       std::vector<uint16_t> values(geometry.attentionHeadDimension);
       tensor->read(0, {reinterpret_cast<uint8_t *>(values.data()), values.size() * sizeof(uint16_t)});
       for (const uint16_t value : values)
-        sum += tensor->dtype == "F16" ? static_cast<float>(std::bit_cast<__fp16>(value)) : widenBfloat16(value);
+        sum += widenFloat16(value, tensor->dtype == "F16");
       count += values.size();
     }
   }
@@ -1330,7 +1389,7 @@ std::vector<gguf::Image> planImages(const SafetensorsCheckpoint &checkpoint, con
                                            : std::vector<std::string>{},
       options.streamTable,
       [&](std::string name, uint32_t layer, uint32_t type) {
-        return Builder(checkpoint, geometry, names, norms, std::move(name), layer, type, options);
+        return Builder(checkpoint, geometry, norms, std::move(name), layer, type, options);
       },
       [&](Builder &b) { images.push_back(b.finish()); });
   return images;
@@ -1341,11 +1400,9 @@ std::vector<gguf::Image> planTargetImages(const SafetensorsCheckpoint &checkpoin
                                          const std::function<std::vector<gguf::Section>(uint32_t)> &layer,
                                          const std::vector<gguf::Section> &head, const SectionSources &sources) {
   using Kind = gguf::Section::Kind;
-  // Its norms the F32 values its GGUF's hold; the convolution's form, which
-  // only a Qwen walk reads, is mlx-vlm's.
+  // Store norms as F32, as in the GGUF images.
   const auto builder = [&](std::string name, uint32_t index, uint32_t type) {
-    return Builder(checkpoint, geometry, ModuleNames::Mlx, Conversion::WidenToFloat32, std::move(name), index, type,
-                   options);
+    return Builder(checkpoint, geometry, Conversion::WidenToFloat32, std::move(name), index, type, options);
   };
   const auto plan = [&](Builder &b, const std::vector<gguf::Section> &sections) {
     for (const gguf::Section &section : sections) b.section(section, sources(section));
