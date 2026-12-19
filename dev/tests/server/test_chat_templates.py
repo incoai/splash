@@ -1447,6 +1447,182 @@ class ChatTemplateFrontendTests(unittest.TestCase):
                 job = app.prepare({**body, **fields}, deadline=fixtures.FOREVER)
                 self.assertEqual(job.thinking, thinking)
 
+    def test_a_template_with_no_way_to_turn_thinking_off_renders_its_least_effort(
+        self,
+    ):
+        """A template that rejects "none" and reads no enable_thinking has
+        nothing that turns its model's reasoning off: a request that asks for
+        none, by its effort or by enable_thinking, renders the least effort
+        the template takes, which the server's aliases then name, and the
+        probe reports a model that thinks whatever a request sends. One that
+        takes no effort at all renders as a request that sends none does."""
+
+        def template(efforts):
+            return (
+                "{% if reasoning_effort is defined and reasoning_effort not in "
+                + repr(efforts)
+                + " %}{{ raise_exception('Unsupported effort') }}{% endif %}"
+                "{% for m in messages %}<|im_start|>{{ m.role }}\n"
+                "{{ m.content }}<|im_end|>\n{% endfor %}"
+                "{% if add_generation_prompt %}<|im_start|>assistant\n"
+                "{{ reasoning_effort | default('its own') }}\n{% endif %}"
+            )
+
+        body = {"model": "test-model", "messages": [{"role": "user", "content": "Hi"}]}
+        off = {"chat_template_kwargs": {"enable_thinking": False}}
+        for efforts, least in (
+            (["low", "medium", "high", "xhigh"], "low"),
+            (["minimal", "high"], "minimal"),
+            (["xhigh"], "xhigh"),
+            ([], None),
+        ):
+            app = chat_frontend(template(efforts))
+            for fields in ({"reasoning_effort": "none"}, off):
+                with self.subTest(efforts=efforts, fields=fields):
+                    prompt = app.apply_template(
+                        {**body, **fields}, deadline=fixtures.FOREVER
+                    )
+                    self.assertTrue(
+                        prompt.endswith(
+                            f"<|im_start|>assistant\n{least or 'its own'}\n"
+                        ),
+                        prompt,
+                    )
+            with self.subTest(efforts=efforts):
+                self.assertEqual(
+                    app.effort_aliases.get("none"), least, app.effort_aliases
+                )
+                self.assertIs(app.reasoning["thinks"], least is not None)
+
+    def test_only_muse_glimmer_s_template_needs_a_tool_result_s_call_id(self):
+        # It names a result's tool in the result's header and raises where it
+        # has no id to find the name by; the others render a result that
+        # states none.
+        needs = [
+            path.stem
+            for path in sorted(FIXTURES.glob("*.jinja"))
+            if ChatTemplates(
+                tokenizer(path.read_text()), opens_own_message=path.stem == "inkling2"
+            )
+            .select(None)
+            .needs_tool_call_id
+        ]
+        self.assertEqual(needs, ["muse_glimmer"])
+
+    def test_only_a_template_that_reads_a_response_format_is_given_one(self):
+        # Of the shipped templates Muse Glimmer's alone reads response_format,
+        # and a request's reaches no other: its prompt says nothing of it.
+        reads = [
+            path.name
+            for path in sorted(FIXTURES.glob("*.jinja"))
+            if chat_templates._template_reads(path.read_text(), "response_format")
+        ]
+        self.assertEqual(reads, ["muse_glimmer.jinja"])
+        schema = {"type": "object", "properties": {"a": {"type": "integer"}}}
+        formats = (
+            {"type": "json_schema", "json_schema": {"name": "a", "schema": schema}},
+            {"type": "json_object"},
+        )
+        reading = "{{ messages[0].content }}{{ response_format | tojson }}"
+        for source, given in ((None, False), (reading, True)):
+            tokenizer = fixtures.FakeTokenizer()
+            if source is not None:
+                tokenizer.chat_template = source
+            frontend = fixtures.make_frontend(
+                tokenizer, None, "test-model", 4096, 10, 2, vision=False
+            )
+            self.assertEqual(
+                frontend.chat_templates.select(None).reads_response_format, given
+            )
+            for response_format in formats:
+                with self.subTest(source=source, response_format=response_format):
+                    tokenizer.templates.clear()
+                    frontend.prepare(
+                        fixtures.chat_body(response_format=response_format),
+                        deadline=fixtures.FOREVER,
+                    )
+                    (_, options) = tokenizer.templates[-1]
+                    self.assertEqual(
+                        options.get("response_format"),
+                        response_format if given else None,
+                    )
+            # A request for text states no format to tell of.
+            tokenizer.templates.clear()
+            frontend.prepare(
+                fixtures.chat_body(response_format={"type": "text"}),
+                deadline=fixtures.FOREVER,
+            )
+            self.assertNotIn("response_format", tokenizer.templates[-1][1])
+
+    def test_the_shipped_templates_render_each_effort_as_they_did(self):
+        """Every shipped template but Muse Glimmer's reads enable_thinking or
+        takes "none", so none of them is a template without an off switch:
+        each renders every effort, with thinking on, off and unsaid, as it
+        did when a rejected "none" rendered by enable_thinking alone."""
+
+        def before(template_tokenizer, messages, options):
+            effort = options.get("reasoning_effort")
+            retry = dict(options)
+            if effort in chat_templates.REASONING_EFFORT_ALIASES:
+                retry["reasoning_effort"] = chat_templates.REASONING_EFFORT_ALIASES[
+                    effort
+                ]
+            elif effort == "none" and options.get("enable_thinking") is False:
+                del retry["reasoning_effort"]
+            else:
+                return template_tokenizer.apply_chat_template(messages, **options)
+            try:
+                return template_tokenizer.apply_chat_template(messages, **options)
+            except TemplateError as error:
+                try:
+                    return template_tokenizer.apply_chat_template(messages, **retry)
+                except TemplateError:
+                    raise error from None
+
+        def outcome(render):
+            try:
+                return render()
+            except TemplateError as error:
+                return type(error), str(error)
+
+        messages = [
+            {"role": "system", "content": "Be brief."},
+            {"role": "user", "content": "Hi"},
+        ]
+        names = sorted(path.stem for path in FIXTURES.glob("*.jinja"))
+        self.assertIn("flint", names)
+        names.remove("muse_glimmer")
+        for name in names:
+            template_tokenizer = tokenizer(source(name))
+            cases = [
+                template_options(
+                    reasoning_effort=effort,
+                    preserve_thinking=None,
+                    tools=None,
+                    add_generation_prompt=True,
+                    enable_thinking=enable,
+                )
+                for effort in (None, *REASONING_EFFORTS)
+                for enable in (None, True, False)
+            ]
+            # An effort a request's chat_template_kwargs set over its switch.
+            cases += [
+                {"enable_thinking": enable, "reasoning_effort": effort}
+                for effort in ("none", "low")
+                for enable in (True, False)
+            ]
+            for case in cases:
+                options = {"chat_template": source(name), "tokenize": False, **case}
+                with self.subTest(name=name, case=case):
+                    self.assertEqual(
+                        outcome(
+                            lambda: chat_templates.render_chat_template(
+                                template_tokenizer, messages, options
+                            )[0]
+                        ),
+                        outcome(lambda: before(template_tokenizer, messages, options)),
+                    )
+
     def test_a_refusal_reaches_the_client_past_the_effort_alias(self):
         # A template that takes high but not its alias, xhigh, refuses a
         # message: the request reads that refusal, not what the alias met.

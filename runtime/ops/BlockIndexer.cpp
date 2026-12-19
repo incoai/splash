@@ -77,6 +77,7 @@ void BlockIndexer::addProject(metal::CommandGraph &graph, metal::MetalBuffer que
                               const LayoutRows &rows) {
   requireLayoutRows(rows);
   if (!queryNorm.float32) throw std::invalid_argument("the indexer query norm is not F32");
+  requireDefaultEpsilon(queryNorm, "indexer query norm");
   const uint64_t count = rows.rows;
   requireBytes(query, count * BLOCK_INDEXER_HEADS * BLOCK_INDEXER_DIMENSION * sizeof(float), "indexer query");
   requireBytes(key, count * BLOCK_INDEXER_DIMENSION * sizeof(float), "indexer key");
@@ -110,6 +111,7 @@ void BlockIndexer::addPool(metal::CommandGraph &graph, const IndexerSequenceBloc
                            const IndexerSequence &sequence) {
   BlockIndexerSequenceParams params = sequenceParams(sequence);
   if (!(ropeScale > 0.0F)) throw std::invalid_argument("invalid indexer RoPE scale");
+  requireDefaultEpsilon(keyNorm, "indexer key norm");
   // A sequence's rows complete at most the blocks its last row ends, the
   // first of them reaching back into its pending keys.
   if (blocks.count > completeBlocks(sequence.firstPosition, sequence.rows) -
@@ -195,6 +197,7 @@ void BlockIndexer::addTreePool(metal::CommandGraph &graph, const IndexerBlocks &
                                const NormWeights &keyNorm, metal::MetalBuffer inverseFrequencies, float ropeScale,
                                const IndexerTreeRows &rows) {
   const BlockIndexerTreeParams params = treePoolParams(blocks, blockKeys, ropeScale, rows);
+  requireDefaultEpsilon(keyNorm, "indexer key norm");
   graph.add("block_indexer_pool_tree",
             {blocks.records, blocks.keys, rows.tree, rows.laneRows, keyNorm.buffer, std::move(inverseFrequencies),
              std::move(blockKeys)},
@@ -210,6 +213,8 @@ void BlockIndexer::addTreeProjectPool(metal::CommandGraph &graph, metal::MetalBu
                                       float ropeScale, const IndexerTreeRows &rows) {
   const BlockIndexerTreeParams tree = treePoolParams(blocks, blockKeys, ropeScale, rows);
   if (!queryNorm.float32) throw std::invalid_argument("the indexer query norm is not F32");
+  requireDefaultEpsilon(queryNorm, "indexer query norm");
+  requireDefaultEpsilon(keyNorm, "indexer key norm");
   const uint64_t count = rows.rows;
   requireBytes(query, count * BLOCK_INDEXER_HEADS * BLOCK_INDEXER_DIMENSION * sizeof(float), "indexer query");
   requireBytes(key, count * BLOCK_INDEXER_DIMENSION * sizeof(float), "indexer key");

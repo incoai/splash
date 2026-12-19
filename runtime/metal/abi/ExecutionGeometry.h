@@ -92,9 +92,16 @@
 #define SPLASH_GDN_SCAN_STATE_ROWS 16u
 #define SPLASH_GDN_SCAN_THREADS 64u
 // The epsilon of every RMS norm the kernels compute, which a target's and a
-// draft's configurations must state. Unsuffixed, so the host compares a
-// configuration's double with it exactly and the kernels take it as a float.
+// draft's configurations must state, but for the norms of a family that
+// states another (below). Unsuffixed, so the host compares a configuration's
+// double with it exactly and the kernels take it as a float.
 #define SPLASH_RMS_EPSILON 1e-6
+// The other epsilons a norm is compiled for, unsuffixed likewise. An epsilon
+// is a compiled value of a kernel, as an attention's geometry is: each of
+// these has instances of the kernels the norms that state it run, named by
+// its suffix (_e5, _e8: ops::normKernel), and no other kernel computes it.
+#define SPLASH_RMS_EPSILON_E5 1e-5
+#define SPLASH_RMS_EPSILON_E8 1e-8
 // Plain norms of at most SPLASH_STAGED_NORM_ROWS rows of at most
 // SPLASH_STAGED_NORM_WIDTH columns run norm_rms_staged, whose 1024-thread
 // groups hold a row in threadgroup memory: the region where it beats norm_rms

@@ -63,7 +63,9 @@ uint32_t listedSlots(uint32_t workspaceSlots) { return std::min(workspaceSlots, 
 // dimension-major ones. Each geometry's kernels are compiled for:
 // - gated: projection rows that hold each query head's output gate after its
 //   queries, by whose sigmoid the reduce multiplies the attention rows it
-//   writes (Qwen3.5's); without, it writes them as they are;
+//   writes (Qwen3.5's), or with gatesAfterQueries every query head's gate
+//   after every head's queries (Muse Glimmer's); without, it writes them as
+//   they are;
 // - sinks: a learned sink per query head, which every reduce adds;
 // - rotaryPairs: the pairs its RoPE rotates, and unrotated: a projection
 //   without RoPE (NoPE) as well, for an AttentionVariant that is not rotated;
@@ -73,7 +75,9 @@ uint32_t listedSlots(uint32_t workspaceSlots) { return std::min(workspaceSlots, 
 // Its q/k norm kernels take the norm types its families store (normKernel):
 // F32 and bf16, or F32 alone for the geometries of families whose norms load
 // as F32 from GGUFs and MLX images alike (Qwen3.8-Flash-Next's, Flint's:
-// model/SafetensorsImage.hpp float32Norms). Its kernels are compiled for the
+// model/SafetensorsImage.hpp float32Norms), and the epsilon their q/k norms
+// state: SPLASH_RMS_EPSILON, or for Muse Glimmer's (_kv2_g16_d128), whose
+// GGUFs' norms are F32, 1e-5 alone. Its kernels are compiled for the
 // page formats `formats` holds: INT8 and BF16 for every geometry, and NVFP4
 // for Qwen4-35B-A3B's alone, the family trained with it.
 struct CompiledAttention final {
@@ -89,6 +93,7 @@ struct CompiledAttention final {
   std::string_view suffix;
   std::string_view commitSuffix;
   kv::Formats formats = kv::kElementFormats;
+  bool gatesAfterQueries = false;
 };
 constexpr std::array kCompiledAttention{
     CompiledAttention{24, 4, 256, kv::Reads::EveryPage, true, false, 32, false, 0, "", ""},
@@ -98,6 +103,8 @@ constexpr std::array kCompiledAttention{
     CompiledAttention{16, 2, 256, kv::Reads::SelectedBlocks, true, false, 32, false, 0, "_kv2_g8_vt", "_kv2_vt",
                       kv::kElementFormats | kv::formatBit(kv::Format::Nvfp4)},
     CompiledAttention{32, 4, 128, kv::Reads::EveryPage, false, true, 64, true, 512, "_kv4_g8_d128", "_kv4_d128"},
+    CompiledAttention{32, 2, 128, kv::Reads::EveryPage, true, false, 64, true, 2047, "_kv2_g16_d128", "_kv2_d128",
+                      kv::kElementFormats, true},
 };
 
 // Whether a compiled geometry's pages are a layout's: its KV heads, head
@@ -150,12 +157,12 @@ std::string splitSuffix(const CompiledAttention &compiled, AttentionVariant vari
 std::string commitKernel(kv::Layout layout) { return kernelName(kernelFormat(layout) + "_commit", commitSuffix(layout)); }
 
 // One dispatch normalizes both the queries and the keys, so their norms must
-// share a stored type.
+// share a stored type and an epsilon.
 std::string qkNormKernel(std::string_view name, const NormWeights &queryNorm,
                          const NormWeights &keyNorm, uint32_t headDimension) {
   std::string kernel = normKernel(name, queryNorm, headDimension);
   if (normKernel(name, keyNorm, headDimension) != kernel)
-    throw std::invalid_argument("query and key norms differ in type");
+    throw std::invalid_argument("query and key norms differ in type or epsilon");
   return kernel;
 }
 
@@ -547,9 +554,11 @@ AttentionWorkspace PagedAttention::workspace(uint32_t slots, uint32_t queryHeads
   return attentionWorkspace(slots * slotRows(queryHeads), layout.headDimension);
 }
 
-bool PagedAttention::compiles(uint32_t queryHeads, kv::Layout layout, bool gated, uint32_t rotaryPairs) {
+bool PagedAttention::compiles(uint32_t queryHeads, kv::Layout layout, bool gated, uint32_t rotaryPairs,
+                              bool gatesAfterQueries) {
   const CompiledAttention &compiled = compiledAttention(queryHeads, layout);
-  return compiled.gated == gated && compiled.rotaryPairs == rotaryPairs;
+  return compiled.gated == gated && compiled.rotaryPairs == rotaryPairs &&
+         compiled.gatesAfterQueries == gatesAfterQueries;
 }
 
 kv::ChunkedPrefillParams PagedAttention::chunkParams(uint64_t logicalPosition, uint32_t chunkTokens,

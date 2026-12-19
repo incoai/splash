@@ -26,6 +26,7 @@
 #include <span>
 #include <sstream>
 #include <utility>
+#include <variant>
 
 namespace splash::engine {
 namespace {
@@ -1723,8 +1724,13 @@ AneFfnModel aneFfnModel(metal::MetalBackend &backend, const model::LoadedModel &
   model.unavailable = [] { return ane::unavailable(); };
   model.units = ops::AneFfn::units(*layers);
   model.layers = static_cast<uint32_t>(layers->size());
-  model.plannedBytes = [layers](uint32_t aneUnits) {
-    return ops::AneFfn::plannedBytes(*layers, {aneUnits, aneUnits});
+  // How its FFNs end, as its layout says (QwenTargetDimensions::ffnEndsOnResidual).
+  const ops::AneFfn::End end =
+      std::visit([](const auto &layout) { return layout.ffnEndsOnResidual; }, loaded.descriptor.target)
+          ? ops::AneFfn::End::Residual
+          : ops::AneFfn::End::PostNorm;
+  model.plannedBytes = [layers, end](uint32_t aneUnits) {
+    return ops::AneFfn::plannedBytes(*layers, {aneUnits, aneUnits}, end);
   };
   const auto on = [&backend, &loaded, &operators, format, buffers = timing.buffers](const AneFfnTiming::Use &use) {
     if (buffers)
@@ -1751,8 +1757,8 @@ AneFfnModel aneFfnModel(metal::MetalBackend &backend, const model::LoadedModel &
     measured([&](ops::ane_ffn::Measurement &measurement) { timing = measurement.time(aneUnits); });
     return timing;
   };
-  model.prepare = [&backend, &linear, layers, cancelled, on](ops::AneFfn::Shares shares, ops::AneFfn::Rows rows,
-                                                             bool timeChunks) {
+  model.prepare = [&backend, &linear, layers, cancelled, on, end](ops::AneFfn::Shares shares, ops::AneFfn::Rows rows,
+                                                                  bool timeChunks) {
     AneFfnPrepared prepared;
     on([&](const ops::PrefillFfnBuffers &ffn, const std::array<metal::MetalBuffer, 2> &hidden) {
       // The chunks are timed on a split of their own, of the same program,
@@ -1760,7 +1766,8 @@ AneFfnModel aneFfnModel(metal::MetalBackend &backend, const model::LoadedModel &
       if (timeChunks)
         prepared.chunks =
             ops::ane_ffn::Measurement(backend, linear, *layers, ffn, hidden, cancelled).chunks(shares);
-      prepared.split = std::make_unique<ops::AneFfn>(backend, linear, *layers, shares, rows, cancelled);
+      prepared.split =
+          std::make_unique<ops::AneFfn>(backend, linear, *layers, shares, rows, cancelled, std::nullopt, end);
       prepared.error = prepared.split->verify(*layers, ffn, hidden);
     });
     return prepared;

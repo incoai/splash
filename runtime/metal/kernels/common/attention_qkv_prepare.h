@@ -7,12 +7,14 @@
 
 // A threadgroup of HeadDim threads normalizes one head of one row of the
 // packed projection: each query head's queries (and, Gated, its output gate
-// after them), then the K heads, whose threadgroups also take the V head of
+// after them, or with GatesAfterQueries every head's gate after every head's
+// queries), then the K heads, whose threadgroups also take the V head of
 // their index; group (head, row, sequence) takes row `row` of the dispatch's
 // sequence (SplashAttentionParams), read from its packed row (the sequence's
 // layout entry, attention_sequence.h), and a row past the sequence's rows
 // returns. q_norm and k_norm are read in their stored type W: bfloat for an
-// MLX target's, float for a GGUF's F32 norms. The pairs of dimensions
+// MLX target's, float for a GGUF's F32 norms; their epsilon is Epsilon
+// (rms_inverse.h). The pairs of dimensions
 // (i, i + RotaryPairs) then rotate by the packed row's RoPE table row of
 // RotaryPairs pairs, the half split of the first 2 x RotaryPairs dimensions:
 // Qwen3.5's first 64, or with HeadDim / 2 pairs the whole head (NeoX's).
@@ -23,7 +25,7 @@
 // the layer's pages store them (splash_store_kv_slot), before any tile of
 // the attention reads them.
 template <uint QHeads, uint KHeads, uint HeadDim, uint RotaryPairs, bool Gated, class W, typename CacheElement,
-          bool ValuesTokenMajor>
+          bool ValuesTokenMajor, class Epsilon = RmsEpsilon, bool GatesAfterQueries = false>
 inline void full_qkv_storage_phase(
     device const bfloat *qkv, device const W *q_norm,
     device const W *k_norm, device const float *rope_cos,
@@ -33,9 +35,12 @@ inline void full_qkv_storage_phase(
     threadgroup float *maxima, uint3 group, uint thread_index, uint lane, uint simd_group) {
   static_assert(QHeads % KHeads == 0);
   static_assert(2 * RotaryPairs <= HeadDim, "the rotated pairs are dimensions of the head");
-  constexpr uint QStride = Gated ? 2 * HeadDim : HeadDim;
-  constexpr uint PackedStride = QHeads * QStride + 2 * KHeads * HeadDim;
-  constexpr uint QWidth = QHeads * QStride, KWidth = KHeads * HeadDim;
+  static_assert(Gated || !GatesAfterQueries, "an ungated projection holds no gates");
+  // A query head's queries are QStride apart, and the K heads start past every
+  // query head's queries and gates (QWidth).
+  constexpr uint QStride = Gated && !GatesAfterQueries ? 2 * HeadDim : HeadDim;
+  constexpr uint QWidth = (Gated ? 2 : 1) * QHeads * HeadDim, KWidth = KHeads * HeadDim;
+  constexpr uint PackedStride = QWidth + 2 * KWidth;
   const uint sequence_row = group.y;
   constant SplashAttentionSequence &sequence = params.sequence[group.z];
   const bool query = group.x < QHeads;
@@ -57,9 +62,9 @@ inline void full_qkv_storage_phase(
 
   float element = float(source[thread_index]);
   const bfloat value = query ? bfloat(0.0f) : source[KWidth + thread_index];
-  const float inverse = rms_inverse_of_sums<HeadDim / 32>(element * element, HeadDim,
-                                                          reductions, thread_index, lane,
-                                                          simd_group);
+  const float inverse = rms_inverse_of_sums<HeadDim / 32, Epsilon>(element * element, HeadDim,
+                                                                   reductions, thread_index, lane,
+                                                                   simd_group);
   normalized[thread_index] =
       bfloat(element * inverse * float(weight[thread_index]));
   threadgroup_barrier(mem_flags::mem_threadgroup);

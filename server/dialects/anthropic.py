@@ -570,7 +570,7 @@ def _tool_choice(choice):
 
 def complete(exchange, job, *, omitted):
     app = exchange.app
-    sequencer = BlockSequencer()
+    sequencer = BlockSequencer(chat_format=job.chat_format)
     collected = exchange.collect(
         job,
         on_text=sequencer.text,
@@ -659,7 +659,7 @@ def stream(exchange, job, *, omitted):
             )
         send("content_block_stop", {"index": index})
 
-    sequencer = BlockSequencer(open_block, block_delta, close_block)
+    sequencer = BlockSequencer(open_block, block_delta, close_block, job.chat_format)
 
     def run():
         collected = exchange.collect(

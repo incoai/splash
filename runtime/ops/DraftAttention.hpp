@@ -13,7 +13,9 @@ namespace splash::ops {
 // A draft's attention: its widths, its heads (one of the pairs the kernels
 // are compiled for, metal/abi/DraftAttention.h) and whether a block row sees
 // only the block rows up to its own (causal) or all of them; every row sees
-// the ring window it reaches either way.
+// the ring window it reaches either way. `epsilon` is that of its q/k norms,
+// whose weights are bf16: one its prepare and its context writers are
+// compiled for, SPLASH_RMS_EPSILON unless the draft's family states another.
 struct DraftAttentionShape final {
   uint32_t hiddenSize = 0;
   uint32_t dynamicSize = 0;
@@ -23,6 +25,7 @@ struct DraftAttentionShape final {
   uint32_t kvHeads = 0;
   uint32_t headDimension = 0;
   bool causal = false;
+  double epsilon = SPLASH_RMS_EPSILON;
 
   bool operator==(const DraftAttentionShape &) const = default;
 };

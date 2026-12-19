@@ -15,6 +15,9 @@
 // - side by side: two tensors of one format as one projection (Projection::sideBySide) on the production plans of a
 //   decode step's rows on Apple9's, Apple10's and Apple11's rows, each its tensors' own configuration and each
 //   tensor's columns bit for bit its own projection's;
+// - four segments: a projection of more segments than a fused dispatch runs, of three and four formats, on the
+//   production plans of 1 to 512 rows and the staged tile, within fp64 and bit for bit the runs of its first three and
+//   its last;
 // - gate/up: each format's gate with the next format the tile takes as up, and PQ2_0's, where the family plans it, in
 //   one pass (LinearConfig::oneGateUpPass) bitwise the two passes at the same K split, one lane on the 16-row tile too;
 // - prefill: the prefill tile with each epilogue within its bound and nothing past its storage rows, and
@@ -959,6 +962,70 @@ void fusedDecode(MetalBackend &backend, const Linear &linear, LinearTile tile, b
           " format triples, K " + std::to_string(K) + ", 1-4 lanes, S 1-" + std::to_string(mostSplits) +
           " within fp64 and equal to each segment's projection" +
           (tile == LinearTile::GgufStaged ? ", one lane on the 16-row tile equal to the 8-row tile" : ""));
+}
+
+// A projection of four segments, more than a fused dispatch runs ([512 | 512 | 256 | 256, 2048], Muse Glimmer's
+// attention input of queries, gates, keys and values in third-party quantizations' types: three formats, and four),
+// on the production plans of a decode step's rows and of a prompt chunk's and, up to the decode tiles' rows, on the
+// staged tile unsplit and in four K partitions: every output within fp64, and every row bit for bit the runs of its
+// first three segments as a projection of their own and of its last alone at the plan's configuration, the
+// dispatches Linear runs a projection of more segments in.
+void fourSegments(MetalBackend &backend) {
+  constexpr uint32_t K = 2048;
+  const std::vector<std::array<Fmt, 4>> sets{{Q6K, Q4K, Q5K, Q6K}, {Q4K, IQ2XXS, Q4K, Q6K}, {IQ3S, IQ3XXS, Q5K, Q6K}};
+  const Linear decode(backend.capabilities(), Int8Activations::On, StepKind::Decode),
+      prompt(backend.capabilities(), Int8Activations::On, StepKind::Prefill);
+  constexpr std::array<const char *, 6> kTiles{"staged", "prefill", "register", "int8 prefill", "column", "matrix"};
+  std::set<std::string> tiles;
+  for (const std::array<Fmt, 4> &set : sets) {
+    const Tensor a = tensor(backend, set[0], 512, K), b = tensor(backend, set[1], 512, K),
+                 c = tensor(backend, set[2], 256, K), d = tensor(backend, set[3], 256, K);
+    const std::vector<const Tensor *> parts{&a, &b, &c, &d}, three{&a, &b, &c};
+    const uint32_t covered = segmentColumns(parts), columns = covered + kPadding, leading = segmentColumns(three);
+    const Projection four = projection(parts, columns), first = projection(three, leading),
+                     last = projection({&d}, d.N);
+    const std::string formats = std::string(fmtName(a.format)) + "|" + fmtName(b.format) + "|" + fmtName(c.format) +
+                                "|" + fmtName(d.format);
+    for (const uint32_t rows : {1u, 2u, 8u, 16u, 33u, 64u, 128u, 200u, 512u}) {
+      const Linear &linear = rows <= kMaximumDecodeTileRows ? decode : prompt;
+      const LinearWorkload wl{{columns, K}, rows, LinearEpilogue::None};
+      std::vector<LinearPlan> plans{linear.plan(wl, four)};
+      if (rows <= kMaximumDecodeTileRows)
+        for (const uint32_t splits : {1u, 4u})
+          plans.push_back(Linear::plan(wl, config(linear, LinearTile::GgufStaged, splits), FloatOutput::BFloat16));
+      for (const LinearPlan &plan : plans) {
+        const std::string tile = kTiles[size_t(plan.configuration().tile)];
+        tiles.insert(tile);
+        const std::string label = formats + " rows " + std::to_string(rows) + " " + tile + " S=" +
+                                  std::to_string(plan.configuration().splits);
+        const std::vector<float> x = activations(Inputs::Dense, plan.storageRows(), K);
+        const std::vector<Dot> dots = products(parts, columns, x, rows);
+        const Outcome out = run(backend, linear, plan, four, nullptr, storageRows(x, K, rows, plan.storageRows()),
+                                {}, kPoisonNaN, covered, label);
+        checkValues(out, within(dots, plan.configuration().tile != LinearTile::GgufRegister), {}, {}, wl, rows,
+                    covered, label);
+        const auto alone = [&](const Projection &p, uint32_t n) {
+          const LinearPlan own = Linear::plan({{n, K}, rows, LinearEpilogue::None}, plan.configuration(),
+                                              FloatOutput::BFloat16);
+          return run(backend, linear, own, p, nullptr, storageRows(x, K, rows, own.storageRows()), {}, kPoisonNaN, n,
+                     label + " part");
+        };
+        const Outcome head = alone(first, leading), tail = alone(last, d.N);
+        for (uint32_t r = 0; r < rows; ++r)
+          if (!std::equal(head.output.begin() + uint64_t{r} * leading, head.output.begin() + uint64_t{r + 1} * leading,
+                          out.output.begin() + uint64_t{r} * columns) ||
+              !std::equal(tail.output.begin() + uint64_t{r} * d.N, tail.output.begin() + uint64_t{r + 1} * d.N,
+                          out.output.begin() + uint64_t{r} * columns + leading)) {
+            fail(label + ": row " + std::to_string(r) + " differs from its first three segments' and its last's runs");
+            break;
+          }
+      }
+    }
+  }
+  std::string ran;
+  for (const std::string &tile : tiles) ran += (ran.empty() ? "" : ", ") + tile;
+  section("four segments: three sets of three and four formats, 1-512 rows on the production plans and the staged "
+          "tile (" + ran + "), within fp64 and every row its first three segments' run and its last's");
 }
 
 // Two tensors of one format, [1024, 2304] each (Inkling-2-Mini's keys and values), side by side as one projection
@@ -2640,8 +2707,8 @@ void gatherExtents(MetalBackend &backend) {
 }
 
 // GGUF_PROJECTION_ONLY=name[,name...] runs the sections of those names alone (register, staged, matrix, spread,
-// column, side-by-side, one-pass, prefill, int8, leading, row-views, split-visibility, narrow, float16, groups128,
-// gather): a long suite in calls of its own.
+// column, side-by-side, four-segments, one-pass, prefill, int8, leading, row-views, split-visibility, narrow, float16,
+// groups128, gather): a long suite in calls of its own.
 bool wants(const char *name) {
   const char *only = std::getenv("GGUF_PROJECTION_ONLY");
   if (!only) return true;
@@ -2683,6 +2750,7 @@ int main(int argc, char **argv) {
       }
       if (wants("column")) columnTile(backend, linear);
       if (wants("side-by-side")) sideBySidePlans(backend);
+      if (wants("four-segments")) fourSegments(backend);
       if (wants("one-pass"))
         for (const bool spread : {false, true}) oneGateUpPass(backend, linear, spread);
       if (wants("prefill")) prefill(backend, linear, 1024, tileFormats(LinearTile::GgufStaged));

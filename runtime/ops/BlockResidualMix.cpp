@@ -116,6 +116,7 @@ PreparedInput BlockResidualMix::addMixNorm(metal::CommandGraph &graph, const Blo
     throw std::invalid_argument("invalid block residual mix norms");
   for (uint32_t q = 0; q < shape.queries; ++q) {
     if (!norms[q].float32) throw std::invalid_argument("a block residual mix norm is not F32");
+    requireDefaultEpsilon(norms[q], "block residual mix norm");
     requireBytes(norms[q].buffer, norms[q].bytes(shape.hidden), "block residual mix norm");
     requireBytes(outputs[q], uint64_t{rows} * shape.hidden * sizeof(uint16_t), "block residual mix normalized");
   }

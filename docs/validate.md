@@ -368,7 +368,9 @@ build/engine-tests/backend-benchmark build/splash.metallib "$MODEL_ROOT" --scena
 ```
 
 The second line also measures this build's noise floor: the same prefixes
-prefilled four at a time.
+prefilled four at a time. The benchmark starts four lanes, as `splash serve`
+does by default; `--lanes N` starts N, as `--max-concurrent-requests` does,
+for a `--logits-width` of up to N.
 
 A change of the weight images' layout (`EXPECT_IMAGE_CHANGE=1`) makes
 `backend_regression` report the images it changed instead of failing on them.
@@ -406,8 +408,9 @@ window's prefill computed, in one command, to `OUTPUT-END.captures.f32` (fp32,
 a row per position of each layer's hidden values in the draft's layer order),
 which a reference's residuals after those layers compare with, or Inkling 2's
 after the application before each id
-(`dev/tools/flint_reference.py` writes Flint's and
-`dev/tools/inkling2_reference.py` Inkling 2's, `residuals.npy`): a draft of
+(`dev/tools/flint_reference.py` writes Flint's,
+`dev/tools/inkling2_reference.py` Inkling 2's and
+`dev/tools/muse_glimmer_reference.py` Muse Glimmer's, `residuals.npy`): a draft of
 the layers to compare, such as a test draft whose `fc` reads them, makes them
 its captures. With `--draft yes` it writes the draft's lattice of each
 window's first decode cycle to `OUTPUT-END.draft.json`: the cycle's anchor
@@ -425,6 +428,32 @@ reference's read the same rows: whole rows laid out as `--captures yes`
 writes them, each value a bf16, that cover the prefill; an empty file is
 refused. `--captures yes` beside it writes the rows the draft read, FILE's;
 to save the target's own, leave `--captured-rows` out.
+
+`python dev/tools/muse_glimmer_reference.py MODEL TOKENS OUT_DIR` runs Muse
+Glimmer's forward as the checkpoint's reference implementation defines it, in
+numpy fp32, one layer and one projection at a time, from a GGUF whose tensors
+it dequantizes or from a checkpoint's directory: its release's, its Model
+Optimizer one's, its packed INT4 one's or an MLX conversion's, read without
+the GGUF's conversion. From a GGUF it rotates the adjacent RoPE pairs its
+`attn_q` and `attn_k` rows hold, where the engine's plan restores them
+half-split, so the two read the file independently. `logits.npy` holds the
+logits after each prefix of the tokens, row i after the first i + 1, which is
+the `teacher-logits` window row that predicts token i + 1 of the same IDs;
+`residuals.npy` the residual stream's rows after each attention and each FFN
+of the layers `--residual-layers` names, of which a layer's rows after its
+FFN are those `--captures yes` writes at the draft's ids 1, 13, 25, 37 and
+49; and `logits.f32`, with `sequences.txt` and `records.txt`, the logits
+after `--records` prefixes, which `dev/benchmarks/logit_compare.py` compares
+with the engine's (`backend-benchmark --logits-from` scores the same
+prefixes). With `--draft DIR` it runs the model's DFlash2 draft too, from its
+release's `config.json` and BF16 `model.safetensors`, after the target, and
+writes `draft.json`: at each anchor the candidates, unary scores, edges and
+greedy chain, in the layout `teacher-logits --draft yes` writes the engine's
+lattice in. The draft reads the reference target's own rows, so the two
+references chain with no engine between them, or, with `--draft-context
+FILE`, the rows `--captures yes` wrote, so that the engine's draft and the
+reference's read the same rows; `--draft-rows` sets the block's rows (8, the
+rows a cycle drafts).
 
 `python -m dev.tools.draft_golden METALLIB MODEL_ROOT GOLDEN_DIR WORK_DIR`
 grades the installed model's draft against a reference's golden vectors,

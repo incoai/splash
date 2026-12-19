@@ -1063,6 +1063,40 @@ kernel void decode_sample_exclude(
     logits[ulong(rows.first + row) * params.vocabulary + token] = -INFINITY;
 }
 
+// Each lane's excluded token where its rows' contexts end with the tokens
+// before it (ExcludedAfterParams), one thread a lane, after the penalties
+// rewrote the rows. A row's path past its anchor, its ancestors' verify input
+// rows in ascending order (metal/abi/VerifyTree.h), holds the last tokens of
+// its context, the lane's tokens the ones before them; a first token's row
+// has no path.
+kernel void decode_sample_exclude_after(
+    device float *logits [[buffer(0)]],
+    device const SplashLaneRows *lane_rows [[buffer(1)]],
+    device const uint *input_tokens [[buffer(2)]],
+    device const SplashTreeRow *tree [[buffer(3)]],
+    constant ExcludedAfterParams &params [[buffer(4)]],
+    uint lane [[threadgroup_position_in_grid]]) {
+  const uint token = params.token[lane];
+  if (token >= params.vocabulary)
+    return;
+  const uint length = params.length[lane];
+  constant uint *after = params.after[lane];
+  const SplashLaneRows rows = lane_rows[lane];
+  for (uint row = 0; row < rows.rows; ++row) {
+    const uint path = tree[rows.first + row].ancestors & ~1u;
+    const uint depth = popcount(path);
+    // The path holds the last `held` tokens of the context the row's token
+    // must follow, the lane's tokens the rest.
+    const uint held = min(depth, length);
+    bool follows = (params.read[lane] >> (length - held)) & 1u;
+    uint at = 0;
+    for (uint walk = path; walk && follows; walk &= walk - 1, ++at)
+      follows = at + held < depth || input_tokens[rows.first + ctz(walk)] == after[length - depth + at];
+    if (follows)
+      logits[ulong(rows.first + row) * params.vocabulary + token] = -INFINITY;
+  }
+}
+
 inline bool top_beats(float value, uint token, float other, uint other_token) {
   return value > other || (value == other && token < other_token);
 }

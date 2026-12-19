@@ -1249,7 +1249,10 @@ class ServerMainTests(unittest.TestCase):
         # The tokenizer and every engine, a relaunched one too, are the
         # assembly's the link named, wherever the link points later.
         tokenizer.assert_called_once_with(
-            served / "tokenizer", local_files_only=True, trust_remote_code=False
+            served / "tokenizer",
+            local_files_only=True,
+            trust_remote_code=False,
+            fix_mistral_regex=False,
         )
         command = runtime_type.call_args.args[0]
         relaunch = runtime_type.call_args.kwargs["relaunch_command"]

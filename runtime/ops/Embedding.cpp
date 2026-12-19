@@ -19,12 +19,13 @@ const QuantFormat &StoredRows::format() const noexcept { return kQuantFormats[fo
 
 void Embedding::add(metal::CommandGraph &graph, metal::MetalBuffer tokens,
                     const EmbeddingWeights &table, metal::MetalBuffer output,
-                    uint32_t rows) {
+                    uint32_t rows, FloatOutput element) {
   if (!rows || !table.outputSize || !table.inputSize)
     throw std::invalid_argument("invalid embedding shape");
-  // Every gather reads `rows` token ids and writes `rows` bf16 rows of the table's width.
+  // Every gather reads `rows` token ids and writes `rows` rows of the table's width.
   requireBytes(tokens, uint64_t{rows} * sizeof(uint32_t), "embedding token");
-  requireBytes(output, uint64_t{rows} * table.inputSize * sizeof(uint16_t), "embedding output");
+  requireBytes(output, uint64_t{rows} * table.inputSize * elementBytes(element), "embedding output");
+  const std::string f32 = element == FloatOutput::Float32 ? "_f32" : "";
   const StoredRows &stored = table.rows();
   const QuantFormat &format = stored.format();
   // Every token's row as stored, which the gather reads (kernels/shared/embedding.metal).
@@ -37,12 +38,16 @@ void Embedding::add(metal::CommandGraph &graph, metal::MetalBuffer tokens,
     // and inverts its rotation in fp32 (kernels/shared/gguf_rotation.metal).
     if (stored.formatId != GGUF_FMT_PQ20 || table.inputSize % GGUF_ROTATION_BLOCK)
       throw std::invalid_argument("a rotated token table takes PQ2_0 rows of whole rotation blocks");
+    // No target of an fp32 residual stream has a rotated table (Qwen3.8's
+    // Prism GGUFs do, which keep a bf16 stream).
+    if (element == FloatOutput::Float32)
+      throw std::invalid_argument("a rotated token table gathers bf16 rows alone");
     requireBytes(table.rotation.signs, table.inputSize, "embedding rotation sign");
     graph.add("gguf_embed_rotated_pq20", {std::move(tokens), stored.rows, table.rotation.signs, std::move(output)},
               params, {table.inputSize / GGUF_ROTATION_BLOCK, rows, 1}, {GGUF_ROTATION_THREADS, 1, 1});
     return;
   }
-  graph.add(std::string("gguf_embed_") + format.name, {std::move(tokens), stored.rows, std::move(output)}, params,
+  graph.add("gguf_embed" + f32 + "_" + format.name, {std::move(tokens), stored.rows, std::move(output)}, params,
             {(uint64_t{rows} * table.inputSize + 255) / 256, 1, 1}, {256, 1, 1});
 }
 

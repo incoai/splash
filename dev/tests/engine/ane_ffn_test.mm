@@ -1,6 +1,6 @@
 // The prefill FFN's Neural Engine split (ops/AneFfn.cpp, kernels/prefill/ane_ffn.metal):
 // - inputs: ane_ffn_rotate and ane_ffn_pack turn bf16 rows into the ANE's channel-major int8 segments at their stride
-//   and the rows' scales, as a CPU rotation of the rows does;
+//   and the rows' scales, as a CPU rotation of the rows does, rows of 5,120 values and Muse Glimmer's of 6,656;
 // - weights: ane_ffn_row_scale_gguf and ane_ffn_weights_gguf turn the rows of every image format (the GGUF formats
 //   and MLX's affine ones) into int8 rows at their stride and their scales at theirs, rotated in either block, as a
 //   CPU rotation of their dequantized values does; rows of zeros take a normal scale and codes of 0;
@@ -15,7 +15,8 @@
 //   model and fails a function bound to another's procedure; layers it is given out of order are refused, and it keeps
 //   what it needs of the layers it was built from; an infinity in the ANE's output stops it; its program unloaded for
 //   the idle release and loaded again computes what it computed before, and a command encoded or in flight refuses the
-//   release;
+//   release; layers of Muse Glimmer's shape whose outputs pass a post norm compute through the split what the GPU
+//   computes alone with the same norms within int8's error, in one step and two;
 // - faults: each fault of the ANE's evaluations (ane/ProgramInstrumentation.hpp) at each layer of chunks of three
 //   sizes, and a program that does not load again after the idle release, stop the split without failing the Metal
 //   command or throwing, and the GPU alone then computes what it computes on its own; a failed evaluation in
@@ -38,6 +39,7 @@
 #include "Checked.hpp"
 #include "GgufFormatReference.hpp"
 #include "LinearNumerics.hpp"
+#include "NormReference.hpp"
 #include "TestBuffers.hpp"
 #include "TestFiles.hpp"
 #include "ane/ProgramInstrumentation.hpp"
@@ -94,6 +96,9 @@ namespace {
 // A hidden size of two segments of the ANE programs (2560 channels each) in whole groups of ane_ffn_rotate (1024),
 // and an intermediate size whose ANE share, kAneUnits of its 12 channel units, spans two segments of down's inputs.
 constexpr uint32_t kHidden = 5120, kSegment = 2560, kIntermediate = 6144, kLayers = 3, kAneUnits = 6;
+// Muse Glimmer's hidden size: 52 rotation blocks, which ane_ffn_rotate's 13 simdgroups take 4 each of, and segments of
+// 2560, 2560 and 1536 channels.
+constexpr uint32_t kMuseHidden = 6656;
 // The most the split's output may differ from the GPU's alone, as the RMS of their difference relative to the GPU's:
 // int8 leaves about 1%.
 constexpr double kMaximumError = 0.05;
@@ -170,37 +175,40 @@ float peak(std::span<const float> values) {
 }
 
 // ---------------------------------------------------------------- inputs
-// Rows of normal values, one in 997 forty times larger, and a row of zeros, which takes the least scale and codes of
-// 0, as the ANE's two int8 input segments, each channel's rows at a stride past them.
-void inputs(MetalBackend &backend, const MetalBuffer &signs, const std::vector<float> &sign) {
+// Rows of `hidden` normal values, one in 997 forty times larger, and a row of zeros, which takes the least scale and
+// codes of 0, as the ANE's int8 input segments (kSegment channels each, the last the rest), each channel's rows at a
+// stride past them: 5,120 values on ane_ffn_rotate's 8 simdgroups, as every size of whole 1,024s, and Muse
+// Glimmer's 6,656 on 13 (AneFfn::rotateThreads).
+void inputs(MetalBackend &backend, const MetalBuffer &signs, const std::vector<float> &sign, uint32_t hidden) {
   constexpr uint32_t kRows = 64, kStride = 96, kZeroRow = 7;
   std::normal_distribution<float> normal;
-  std::vector<uint16_t> x(uint64_t{kRows} * kHidden);
+  std::vector<uint16_t> x(uint64_t{kRows} * hidden);
   for (uint64_t i = 0; i < x.size(); ++i)
-    x[i] = i / kHidden == kZeroRow ? 0 : floatToBf16(normal(rng) * (i % 997 ? 1.0f : 40.0f));
+    x[i] = i / hidden == kZeroRow ? 0 : floatToBf16(normal(rng) * (i % 997 ? 1.0f : 40.0f));
   const MetalBuffer rotated = test::sharedBuffer(backend, x.size() * sizeof(uint16_t));
   const MetalBuffer scales = filled(backend, kRows * sizeof(uint16_t), kUntouched);
   CommandGraph graph;
-  graph.add("ane_ffn_rotate", {upload(backend, x), signs, rotated, scales}, AneFfnRotateParams{kHidden},
-            {kRows, 1, 1}, {ANE_FFN_ROTATE_THREADS, 1, 1});
+  graph.add("ane_ffn_rotate", {upload(backend, x), signs, rotated, scales}, AneFfnRotateParams{hidden},
+            {kRows, 1, 1}, {AneFfn::rotateThreads(hidden), 1, 1});
   std::vector<MetalBuffer> packed;
-  for (uint32_t segment = 0; segment < kHidden / kSegment; ++segment) {
-    packed.push_back(filled(backend, uint64_t{kSegment} * kStride, kUntouched));
-    graph.add("ane_ffn_pack", {rotated, packed.back()}, AneFfnPackParams{kHidden, segment * kSegment, kStride},
-              {kRows / ANE_FFN_TILE, kSegment / ANE_FFN_TILE, 1}, {ANE_FFN_TILE, ANE_FFN_TILE_ROWS, 1});
+  for (uint32_t channel = 0; channel < hidden; channel += kSegment) {
+    const uint32_t width = std::min(kSegment, hidden - channel);
+    packed.push_back(filled(backend, uint64_t{width} * kStride, kUntouched));
+    graph.add("ane_ffn_pack", {rotated, packed.back()}, AneFfnPackParams{hidden, channel, kStride},
+              {kRows / ANE_FFN_TILE, width / ANE_FFN_TILE, 1}, {ANE_FFN_TILE, ANE_FFN_TILE_ROWS, 1});
   }
   run(backend, graph);
 
   for (uint32_t row = 0; row < kRows; ++row) {
-    std::vector<float> v(kHidden);
-    for (uint32_t channel = 0; channel < kHidden; ++channel)
-      v[channel] = bf16ToFloat(x[uint64_t{row} * kHidden + channel]);
+    std::vector<float> v(hidden);
+    for (uint32_t channel = 0; channel < hidden; ++channel)
+      v[channel] = bf16ToFloat(x[uint64_t{row} * hidden + channel]);
     rotate(v, ANE_FFN_INPUT_BLOCK, sign);
     const float scale = std::max(peak(v), ANE_FFN_PEAK_FLOOR) / ANE_FFN_INT8_PEAK, inverse = 1.0f / scale;
     if (!near(fromHalf(contents<uint16_t>(scales)[row]), toHalf(scale * ANE_FFN_INT8_UNIT)))
       fail("row " + std::to_string(row) + ": scale " + std::to_string(fromHalf(contents<uint16_t>(scales)[row])) +
            ", not " + std::to_string(toHalf(scale * ANE_FFN_INT8_UNIT)));
-    for (uint32_t channel = 0; channel < kHidden; ++channel) {
+    for (uint32_t channel = 0; channel < hidden; ++channel) {
       const int8_t got = contents<int8_t>(packed[channel / kSegment])[uint64_t{channel % kSegment} * kStride + row];
       const int8_t expected = toInt8(toHalf(v[channel] * inverse));
       if (!near(got, expected))
@@ -208,14 +216,16 @@ void inputs(MetalBackend &backend, const MetalBuffer &signs, const std::vector<f
              ", not " + std::to_string(expected));
     }
   }
-  for (const MetalBuffer &segment : packed)
-    for (uint32_t channel = 0; channel < kSegment; ++channel)
+  for (uint32_t segment = 0; segment < packed.size(); ++segment)
+    for (uint32_t channel = 0; channel < std::min(kSegment, hidden - segment * kSegment); ++channel)
       for (uint32_t byte = kRows; byte < kStride; ++byte)
-        if (contents<uint8_t>(segment)[uint64_t{channel} * kStride + byte] != kUntouched)
+        if (contents<uint8_t>(packed[segment])[uint64_t{channel} * kStride + byte] != kUntouched)
           fail("channel " + std::to_string(channel) + ": packed past the rows");
   if (!(fromHalf(contents<uint16_t>(scales)[kZeroRow]) >= 0x1p-14f))
     fail("a row of zeros took a scale that is not a normal half");
-  section("inputs: 64 rows of 5120 bf16 values, one of zeros, as two int8 segments and the rows' scales");
+  section("inputs: 64 rows of " + std::to_string(hidden) + " bf16 values, one of zeros, on " +
+          std::to_string(AneFfn::rotateThreads(hidden) / 32) + " simdgroups, as " + std::to_string(packed.size()) +
+          " int8 segments and the rows' scales");
 }
 
 // ---------------------------------------------------------------- weights
@@ -386,11 +396,16 @@ void join(MetalBackend &backend) {
 }
 
 // ---------------------------------------------------------------- the split
-// Three FFN layers: gate and up [kIntermediate, kHidden], down [kHidden, kIntermediate].
+// Three FFN layers: gate and up [intermediate, hidden], down [hidden, intermediate], kIntermediate and kHidden
+// but for Muse Glimmer's shape; and the post norm each layer's output passes before it adds to the residual, where
+// its layers end in one (AneFfn::End::PostNorm).
 struct Model {
   std::string name;
   std::vector<Projection> projections;
   std::vector<SwiGluProjections> layers;
+  uint32_t hidden = kHidden, intermediate = kIntermediate;
+  std::vector<NormWeights> postNorms{};
+  [[nodiscard]] AneFfn::End end() const { return postNorms.empty() ? AneFfn::End::Residual : AneFfn::End::PostNorm; }
 };
 // The layers over the model's projections, which stay where they are.
 Model withLayers(Model model) {
@@ -399,8 +414,6 @@ Model withLayers(Model model) {
         {&model.projections[3 * layer], &model.projections[3 * layer + 1], &model.projections[3 * layer + 2]});
   return model;
 }
-constexpr std::array<LinearMatrix, 3> kMatrices{
-    {{kIntermediate, kHidden}, {kIntermediate, kHidden}, {kHidden, kIntermediate}}};
 
 // Layers of `formats`, gate's, up's and down's of each, of weights of a model's magnitude, whose FFN values the
 // ANE's fp16 holds as it holds a model's: an MLX format's scales from its range (scaleRange), a GGUF format's a 32nd
@@ -408,13 +421,15 @@ constexpr std::array<LinearMatrix, 3> kMatrices{
 // other formats (Q6_K's split error is 4.8% on them, against 0.6% for Q5_K); `weights` checks every format's int8
 // rows.
 Model blockModel(MetalBackend &backend, std::string name,
-                 const std::array<std::array<gguf_reference::Fmt, 3>, kLayers> &formats) {
+                 const std::array<std::array<gguf_reference::Fmt, 3>, kLayers> &formats, uint32_t hidden = kHidden) {
   using namespace gguf_reference;
-  Model model{std::move(name), {}, {}};
+  Model model{std::move(name), {}, {}, hidden};
+  const std::array<LinearMatrix, 3> matrices{
+      {{model.intermediate, hidden}, {model.intermediate, hidden}, {hidden, model.intermediate}}};
   for (uint32_t layer = 0; layer < kLayers; ++layer)
     for (uint32_t index = 0; index < 3; ++index) {
       const Fmt format = formats[layer][index];
-      const auto [outputs, inputs] = kMatrices[index];
+      const auto [outputs, inputs] = matrices[index];
       std::uniform_real_distribution<float> range = scaleRange(format);
       const std::vector<uint8_t> native =
           affine(format) ? makeAffineNative(format, outputs, inputs, rng, [&] { return range(rng); })
@@ -446,8 +461,9 @@ void takes(const Model &mlx, const Model &gguf) {
   if (AneFfn::unsupported(mlx.layers) || AneFfn::unsupported(gguf.layers))
     fail("the split does not take the models");
   if (!AneFfn::unsupported({})) fail("the split takes no layers");
-  // Hidden sizes in whole groups of ane_ffn_rotate, a last segment of the rest among them, but not others, and
-  // layers of two shapes.
+  // Hidden sizes in whole runs of ane_ffn_rotate's simdgroups, a last segment of the rest among them, but not
+  // others, and layers of two shapes. Every multiple of 1,024 up to the most runs the threadgroup it ran before
+  // sizes of other runs, and Muse Glimmer's 13 simdgroups of 4 blocks.
   const auto projection = [](uint32_t outputs, uint32_t inputs) {
     return Projection(outputs, inputs,
                       BlockWeights{{QuantizedSegment::planes(GGUF_FMT_AF4G64, outputs, inputs, {}, {}, {})}});
@@ -456,11 +472,20 @@ void takes(const Model &mlx, const Model &gguf) {
     return std::pair{projection(kIntermediate, hidden), projection(hidden, kIntermediate)};
   };
   const auto [gate, down] = layer(4096);
-  const auto [unevenGate, unevenDown] = layer(4608);
-  const std::vector<SwiGluProjections> narrow{{&gate, &gate, &down}}, uneven{{&unevenGate, &unevenGate, &unevenDown}},
-      mixed{mlx.layers[0], narrow[0]};
-  if (const char *reason = AneFfn::unsupported(narrow)) fail(std::string("the split refuses a hidden size of 4096: ") + reason);
-  if (!AneFfn::unsupported(uneven)) fail("the split takes a hidden size of 4608, which ane_ffn_rotate does not");
+  const std::vector<SwiGluProjections> narrow{{&gate, &gate, &down}}, mixed{mlx.layers[0], narrow[0]};
+  // 4,608: 36 blocks, 9 runs of 4; 4,736: 37 blocks, no runs; 4,160: no whole blocks; 9,216: past the most.
+  for (const auto &[hidden, takes] : {std::pair{4096u, true}, std::pair{4608u, true}, std::pair{kMuseHidden, true},
+                                      std::pair{4736u, false}, std::pair{4160u, false}, std::pair{9216u, false}}) {
+    const auto [g, d] = layer(hidden);
+    const std::vector<SwiGluProjections> layers{{&g, &g, &d}};
+    if ((AneFfn::unsupported(layers) == nullptr) != takes)
+      fail("the split " + std::string(takes ? "refuses" : "takes") + " a hidden size of " + std::to_string(hidden));
+  }
+  for (uint32_t hidden = 1024; hidden <= 8192; hidden += 1024)
+    if (AneFfn::rotateThreads(hidden) != ANE_FFN_ROTATE_THREADS)
+      fail("ane_ffn_rotate runs another threadgroup over " + std::to_string(hidden) + " values than before");
+  if (AneFfn::rotateThreads(kMuseHidden) != 13 * 32)
+    fail("ane_ffn_rotate does not run 13 simdgroups over Muse Glimmer's 6,656 values");
   if (!AneFfn::unsupported(mixed)) fail("the split takes layers of two shapes");
   if (AneFfn::units(mlx.layers) != kIntermediate / 512) fail("the split moves other units than 512 channels");
   // A partial update and a uniform adapter both need the full GPU FFN.
@@ -498,53 +523,63 @@ void keys(const DeviceCapabilities &device, const Model &mlx, const Model &gguf)
 }
 
 // The chunk's buffers of `rows` rows at most: the normalized rows and the FFN's scratch, and the hidden rows the
-// layers' residuals and outputs alternate between.
+// layers' residuals and outputs alternate between, each with room for fp32 rows: a model whose layers end in a post
+// norm holds its residual stream fp32 in the first, in place, and its FFN's output rows in the second.
 struct Chunk {
   PrefillFfnBuffers ffn;
   std::array<MetalBuffer, 2> hidden;
 };
-Chunk chunk(MetalBackend &backend, uint32_t rows) {
+Chunk chunk(MetalBackend &backend, uint32_t rows, uint32_t hidden = kHidden) {
   const auto bf16Rows = [&](uint32_t width) { return test::sharedBuffer(backend, uint64_t{rows} * width * 2); };
   // Chunks of at least kMinimumRows rows take no split scratch, but where the family runs the int8 prefill tile its
   // codes and scales (Linear::scratchSize).
   const Linear linear(backend.capabilities(), Int8Activations::On, StepKind::Prefill);
-  LinearScratchSize size = linear.scratchSize({kIntermediate, kHidden}, SPLASH_PREFILL_TOKEN_BUDGET);
-  size.include(linear.scratchSize({kHidden, kIntermediate}, SPLASH_PREFILL_TOKEN_BUDGET));
+  LinearScratchSize size = linear.scratchSize({kIntermediate, hidden}, SPLASH_PREFILL_TOKEN_BUDGET);
+  size.include(linear.scratchSize({hidden, kIntermediate}, SPLASH_PREFILL_TOKEN_BUDGET));
   const auto bytes = [&](uint64_t count) { return count ? test::sharedBuffer(backend, count) : MetalBuffer{}; };
-  return {{bf16Rows(kHidden), bf16Rows(kIntermediate), bf16Rows(kIntermediate),
+  return {{bf16Rows(hidden), bf16Rows(kIntermediate), bf16Rows(kIntermediate),
            {.input = bytes(size.input), .sums = bytes(size.sums)}},
-          {bf16Rows(kHidden), bf16Rows(kHidden)}};
+          {bf16Rows(2 * hidden), bf16Rows(2 * hidden)}};
 }
-// Normal values scaled by row(r) into the leading rows of the chunk's normalized rows.
+// Normal values scaled by row(r) into the leading rows of `hidden` values of the chunk's normalized rows.
 template <class Scale>
-void fillRows(const Chunk &chunk, uint32_t rows, Scale row) {
+void fillRows(const Chunk &chunk, uint32_t rows, Scale row, uint32_t hidden = kHidden) {
   std::normal_distribution<float> normal;
   auto *values = static_cast<uint16_t *>(chunk.ffn.normalized.contents());
-  for (uint64_t i = 0; i < uint64_t{rows} * kHidden; ++i) values[i] = floatToBf16(normal(rng) * row(i / kHidden));
+  for (uint64_t i = 0; i < uint64_t{rows} * hidden; ++i) values[i] = floatToBf16(normal(rng) * row(i / hidden));
 }
 
-// The chunk's rows from row `first` on: its normalized and hidden rows; the FFN's scratch is the chunk's.
-Chunk rowsFrom(MetalBackend &backend, const Chunk &chunk, uint32_t first) {
-  const auto view = [&](const MetalBuffer &buffer) {
-    const uint64_t offset = uint64_t{first} * kHidden * 2;
+// The chunk's rows from row `first` on, of `hidden` values: its normalized and hidden rows, the first hidden rows
+// fp32 where `floatStream` (Model::postNorms); the FFN's scratch is the chunk's.
+Chunk rowsFrom(MetalBackend &backend, const Chunk &chunk, uint32_t first, uint32_t hidden = kHidden,
+               bool floatStream = false) {
+  const auto view = [&](const MetalBuffer &buffer, uint64_t elementBytes = 2) {
+    const uint64_t offset = uint64_t{first} * hidden * elementBytes;
     return backend.view(buffer, offset, buffer.sizeBytes() - offset);
   };
   Chunk rows = chunk;
   rows.ffn.normalized = view(chunk.ffn.normalized);
-  rows.hidden = {view(chunk.hidden[0]), view(chunk.hidden[1])};
+  rows.hidden = {view(chunk.hidden[0], floatStream ? 4 : 2), view(chunk.hidden[1])};
   return rows;
 }
 
 // A forward of every layer's FFN of a chunk's `rows` normalized rows from a zero residual, split where `split` takes
-// the chunk and on the GPU alone otherwise, as the target's prefill encodes it: in the two steps the split's first
-// step's rows cut it into (AneFfn::firstStepRows), each step's buffers its rows of the chunk's, a step's join after
-// the other step's FFN layer and before its own next (QwenTarget::addPrefillLayers): its bf16 output, whether the
-// split's results were usable, and the command's milliseconds.
+// the chunk and on the GPU alone otherwise, as the target's prefill encodes it (QwenTarget::addPrefillDenseFfn, and
+// addPrefillPostNormedFfn through the model's post norms where it has them): in the two steps the split's first step's
+// rows cut it into (AneFfn::firstStepRows), each step's buffers its rows of the chunk's, a step's join after the other
+// step's FFN layer and before its own next (QwenTarget::addPrefillLayers): its output's bits, bf16, or fp32 (two words
+// a value) on the fp32 stream of a model whose layers end in a post norm, whether the split's results were usable, and
+// the command's milliseconds.
 struct Forward {
   std::vector<uint16_t> bits;
+  bool float32 = false;
   bool usable = true;
   double milliseconds = 0.0;
-  [[nodiscard]] float operator[](uint64_t index) const { return bf16ToFloat(bits[index]); }
+  [[nodiscard]] uint64_t size() const { return float32 ? bits.size() / 2 : bits.size(); }
+  [[nodiscard]] float operator[](uint64_t index) const {
+    if (!float32) return bf16ToFloat(bits[index]);
+    return std::bit_cast<float>(uint32_t{bits[2 * index]} | uint32_t{bits[2 * index + 1]} << 16);
+  }
 };
 Forward forward(MetalBackend &backend, const Linear &linear, const Model &model, AneFfn *split, const Chunk &chunk,
                 uint32_t rows) {
@@ -563,17 +598,28 @@ Forward forward(MetalBackend &backend, const Linear &linear, const Model &model,
   std::vector<Step> steps;
   for (const auto &[first, count] : {std::pair{0u, firstRows}, std::pair{firstRows, rows - firstRows}}) {
     if (!count) continue;
-    const Chunk at = rowsFrom(backend, chunk, first);
+    const Chunk at = rowsFrom(backend, chunk, first, model.hidden, !model.postNorms.empty());
     steps.push_back({first, count, at.ffn, at.hidden});
   }
+  // A model whose layers end in a post norm adds each layer's to its fp32 stream in hidden[0], in place, from its
+  // FFN's output rows in hidden[1].
+  const bool postNormed = !model.postNorms.empty();
   for (uint32_t layer = 0; layer < kLayers; ++layer) {
     for (const Step &step : steps) {
-      const MetalBuffer &residual = step.hidden[layer & 1], &output = step.hidden[(layer & 1) ^ 1];
+      const MetalBuffer &residual = step.hidden[postNormed ? 0 : layer & 1],
+                        &output = step.hidden[postNormed ? 0 : (layer & 1) ^ 1];
+      const std::optional<PostNorm> postNorm =
+          postNormed ? std::optional<PostNorm>{{model.postNorms[layer], step.hidden[1]}} : std::nullopt;
       if (splits) {
         split->join(graph);
-        split->add(graph, layer, step.ffn, residual, output, step.rows);
-      } else {
+        split->add(graph, layer, step.ffn, residual, output, step.rows, postNorm ? &*postNorm : nullptr);
+      } else if (!postNorm) {
         linear.addSwiGlu(graph, model.layers[layer], step.ffn, residual, output, step.rows);
+      } else {
+        linear.addGateUp(graph, model.layers[layer], step.ffn, step.rows);
+        linear.addProjection(graph, step.ffn.intermediate, *model.layers[layer].down, postNorm->rows, step.rows,
+                             step.ffn.scratch);
+        Normalization::addRmsResidual(graph, postNorm->rows, postNorm->weights, output, model.hidden, step.rows);
       }
     }
     if (splits && (steps.size() == 1 || layer + 1 == kLayers)) split->join(graph);
@@ -587,8 +633,9 @@ Forward forward(MetalBackend &backend, const Linear &linear, const Model &model,
     run(backend, graph);
   result.milliseconds = millisecondsSince(start);
   result.usable = !split || split->finish(timing);
-  const uint16_t *bits = contents<uint16_t>(hidden[kLayers & 1]);
-  result.bits.assign(bits, bits + uint64_t{rows} * kHidden);
+  result.float32 = postNormed;
+  const uint16_t *bits = contents<uint16_t>(hidden[postNormed ? 0 : kLayers & 1]);
+  result.bits.assign(bits, bits + uint64_t{rows} * model.hidden * (postNormed ? 2 : 1));
   return result;
 }
 
@@ -598,7 +645,7 @@ template <class Counts>
 std::pair<double, bool> difference(const Forward &expected, const Forward &got, Counts counts) {
   double difference = 0.0, magnitude = 0.0;
   bool finite = true;
-  for (uint64_t i = 0; i < got.bits.size(); ++i) {
+  for (uint64_t i = 0; i < got.size(); ++i) {
     if (!counts(i / kHidden, i % kHidden)) continue;
     finite &= std::isfinite(got[i]);
     const double delta = double(got[i]) - expected[i];
@@ -625,7 +672,7 @@ std::unique_ptr<AneFfn> splitOf(MetalBackend &backend, const Model &model, AneFf
   for (uint32_t layer = 0; layer < kLayers; ++layer)
     layers.push_back({&copies[3 * layer], &copies[3 * layer + 1], &copies[3 * layer + 2]});
   return std::make_unique<AneFfn>(backend, Linear(backend.capabilities(), Int8Activations::On, StepKind::Prefill),
-                                  layers, shares, rows, nullptr, blocks);
+                                  layers, shares, rows, nullptr, blocks, model.end());
 }
 
 void split(MetalBackend &backend, const Linear &linear, const Model &model, const Chunk &chunk) {
@@ -868,7 +915,7 @@ void quietRows(MetalBackend &backend, const Linear &linear, const Model &model, 
     const auto [error, finite] = difference(expected, got, rows);
     // The difference against the rows' inputs, which the residual stream they join holds at their scale.
     double difference = 0.0, input = 0.0;
-    for (uint64_t i = 0; i < got.bits.size(); ++i) {
+    for (uint64_t i = 0; i < got.size(); ++i) {
       if (!rows(i / kHidden, 0)) continue;
       difference += (double(got[i]) - expected[i]) * (double(got[i]) - expected[i]);
       input += double(bf16ToFloat(normalized[i])) * bf16ToFloat(normalized[i]);
@@ -931,6 +978,81 @@ void massiveChannel(MetalBackend &backend, const Linear &linear, const Chunk &ch
     fail("massive channel: " + std::to_string(100.0 * channelError) + "% RMS from the GPU alone" +
          (got.usable ? "" : ", unusable: " + split->reason()));
   section("massive channel: a hidden channel of about 1e5 from the ANE's channels finite and within the bound");
+}
+
+// Muse Glimmer's FFNs: rows of 6,656 values (13 simdgroups of ane_ffn_rotate, segments of 2560, 2560 and 1536 channels)
+// through Q4_K and Q5_K layers, each of whose outputs passes a post norm of epsilon 1e-8 and F32 weights before it adds
+// to the residual (AneFfn::End::PostNorm): the split adds its GPU part's down projection to rows of zeros and runs the
+// norm after its join. Metal allocates what plannedBytes plans, those rows of zeros more than a split of FFNs that end
+// on their residual; chunks of the least, a between, a two-step and the most rows lie within int8's error of the GPU
+// alone, which runs the same norm after its down projection (QwenTarget::addPrefillPostNormedFfn); two steps compute
+// bit for bit what their halves compute as commands of one step each, so that each step's norm follows its own join;
+// verify() passes every function; and a split of either end refuses an add of the other.
+void postNormed(MetalBackend &backend, const Linear &linear) {
+  using namespace gguf_reference;
+  Model model = blockModel(backend, "Muse Glimmer's shape", {{{Q4K, Q4K, Q4K}, {Q4K, Q4K, Q4K}, {Q5K, Q5K, Q4K}}},
+                           kMuseHidden);
+  std::uniform_real_distribution<float> weight(0.5f, 1.5f);
+  for (uint32_t layer = 0; layer < kLayers; ++layer)
+    model.postNorms.push_back(test::makeNormWeights(
+        backend, kMuseHidden, true, [&](uint32_t) { return weight(rng); }, SPLASH_RMS_EPSILON_E8));
+  if (const char *reason = AneFfn::unsupported(model.layers))
+    fail(std::string("the split refuses the model: ") + reason);
+  const Chunk buffers = chunk(backend, AneFfn::kMaximumRows, kMuseHidden);
+  const std::unique_ptr<AneFfn> two = splitOf(backend, model), one = splitOf(backend, model, {kAneUnits, 0}, kOneStep);
+  const uint64_t planned = AneFfn::plannedBytes(model.layers, kShares, AneFfn::End::PostNorm),
+                 zeros = uint64_t{AneFfn::kMaximumRows} * kMuseHidden * sizeof(uint16_t),
+                 allocated = two->allocatedBytes();
+  if (allocated > planned || planned - allocated >= 4 * kHostPageBytes ||
+      planned - AneFfn::plannedBytes(model.layers, kShares) < zeros)
+    fail(model.name + ": allocated " + std::to_string(allocated) + " bytes, planned " + std::to_string(planned));
+  fillRows(buffers, AneFfn::kMaximumRows, [](uint64_t) { return 1.0f; }, kMuseHidden);
+  for (const uint32_t rows : {AneFfn::kMaximumRows, AneFfn::kMinimumRows, 700u, 1100u}) {
+    const Forward expected = forward(backend, linear, model, nullptr, buffers, rows);
+    const Forward got = forward(backend, linear, model, two.get(), buffers, rows);
+    const auto [error, finite] = difference(expected, got);
+    const char *steps = two->steps(rows) == AneFfn::Steps::Two ? " in two steps" : "";
+    std::cout << "  " << model.name << ", " << rows << " rows" << steps << ": " << 100.0 * error
+              << "% RMS from the GPU alone, " << got.milliseconds << " ms against " << expected.milliseconds << " ms\n";
+    if (!got.usable || !finite || !(error <= kMaximumError))
+      fail(model.name + ", " + std::to_string(rows) + " rows: " + std::to_string(100.0 * error) +
+           "% RMS from the GPU alone" + (got.usable ? "" : ", unusable: " + two->reason()));
+  }
+  {
+    constexpr uint32_t kRows = AneFfn::kMaximumRows;
+    const uint32_t first = two->firstStepRows(kRows);
+    const Forward twoSteps = forward(backend, linear, model, two.get(), buffers, kRows);
+    Forward halves = forward(backend, linear, model, one.get(), buffers, first);
+    const Forward second =
+        forward(backend, linear, model, one.get(), rowsFrom(backend, buffers, first, kMuseHidden, true), kRows - first);
+    halves.bits.insert(halves.bits.end(), second.bits.begin(), second.bits.end());
+    if (!twoSteps.usable || !halves.usable || !second.usable || halves.bits != twoSteps.bits)
+      fail(model.name + ": two steps computed other rows than their halves in one step each, " +
+           std::to_string(100.0 * difference(halves, twoSteps).first) + "% RMS");
+  }
+  const double error = two->verify(model.layers, buffers.ffn, buffers.hidden);
+  std::cout << "  " << model.name << ": verified, " << 100.0 * error
+            << "% from the GPU alone on the Neural Engine's part\n";
+  if (two->retired()) fail(model.name + ": verify stopped the split: " + two->reason());
+  // An add of the other end, refused before it encodes anything.
+  const auto &[ffn, hidden] = buffers;
+  CommandGraph graph;
+  static_cast<void>(one->begin(AneFfn::Steps::One));
+  test::rejects([&] { one->add(graph, 0, ffn, hidden[0], hidden[1], AneFfn::kMinimumRows); }, "given none",
+                model.name + ": a split of FFNs that end in a post norm added one without it");
+  const Model plain = ggufModel(backend);
+  const std::unique_ptr<AneFfn> residual = splitOf(backend, plain, {kAneUnits, 0}, kOneStep);
+  static_cast<void>(residual->begin(AneFfn::Steps::One));
+  const PostNorm post{model.postNorms[0], hidden[1]};
+  test::rejects([&] { residual->add(graph, 0, ffn, hidden[0], hidden[0], AneFfn::kMinimumRows, &post); },
+                "given a post norm", "a split of FFNs that end on their residual added one with a post norm");
+  test::rejects([&] { one->add(graph, 0, ffn, hidden[0], hidden[1], AneFfn::kMinimumRows, &post); },
+                "ANE FFN post norm of a residual into other rows",
+                model.name + ": a split added a post norm onto other rows than its residual's");
+  if (!graph.empty()) fail("a refused add encoded a dispatch");
+  section("post norms: " + model.name + " layers whose outputs pass a post norm, chunks of 2048, 512, 700 and 1100 "
+          "rows within the bound, two steps bit for bit their halves, verify(), its planned memory, and adds of the "
+          "other end refused");
 }
 
 // The idle release: the program unloaded (release()) and loaded again (restore()) computes what it computed before,
@@ -1150,6 +1272,7 @@ void split(MetalBackend &backend) {
   refusals(backend, mlx, buffers);
   quietRows(backend, linear, mlx, buffers);
   massiveChannel(backend, linear, buffers);
+  postNormed(backend, linear);
   idle(backend, linear, mlx, buffers);
   fillRows(buffers, AneFfn::kMaximumRows, [](uint64_t) { return 1.0f; });
   stops(backend, linear, mlx, buffers, {.poisonedEvaluation = 3}, "an infinity in layer 1's output",
@@ -1397,7 +1520,7 @@ int main(int argc, char **argv) {
       std::vector<float> sign(ANE_FFN_INTERMEDIATE_BLOCK);
       for (float &value : sign) value = rng() & 1 ? -1.0f : 1.0f;
       const MetalBuffer signs = upload(backend, sign);
-      inputs(backend, signs, sign);
+      for (const uint32_t hidden : {kHidden, kMuseHidden}) inputs(backend, signs, sign, hidden);
       weights(backend, signs, sign);
       join(backend);
     } else if (mode == "split") {

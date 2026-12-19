@@ -410,10 +410,10 @@ public:
                                           const AttentionCalibration &calibration);
   // Whether the compiled geometry of `queryHeads` over a layout's KV heads
   // (kCompiledAttention) computes attention as a target's layout states it:
-  // gated or not, rotating `rotaryPairs` pairs. Throws for a geometry with
-  // no kernels.
+  // gated or not, its gates after every query head's queries or not, rotating
+  // `rotaryPairs` pairs. Throws for a geometry with no kernels.
   [[nodiscard]] static bool compiles(uint32_t queryHeads, kv::Layout layout, bool gated,
-                                     uint32_t rotaryPairs);
+                                     uint32_t rotaryPairs, bool gatesAfterQueries = false);
 
   // A sequence's chunk: `chunkTokens` rows after `logicalPosition`, staged
   // `chunkStride` rows per KV head, its page table `pageTableEntries` long.

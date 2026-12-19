@@ -601,10 +601,12 @@ public:
   // draft's selector writes and addEmbedding gathers: none, but a family's
   // that reads them itself.
   virtual void addVerifyInput(metal::CommandGraph &graph, const QwenVerifyInput &input) const;
+  // The token table's rows of `rows` tokens into the residual stream's rows
+  // (`hidden`), of its element (QwenTargetDimensions::residualElement).
   void addEmbedding(metal::CommandGraph &graph, metal::MetalBuffer tokens,
                     metal::MetalBuffer hidden, uint32_t rows) const;
   // The rows a DFlash2 draft reads of `rows` tokens of its own (its anchor and
-  // mask rows): the token table's rows (addEmbedding), but a family's whose
+  // mask rows): the token table's bf16 rows, but a family's whose
   // first layer reads them through a norm of their own, which normalizes them
   // alike (QwenTargetDimensions::draftEmbeddingNorm).
   virtual void addDraftEmbedding(metal::CommandGraph &graph, metal::MetalBuffer tokens,
@@ -693,6 +695,9 @@ protected:
       for (const QwenTargetPrefillSequence &sequence : sequences) longest = std::max(longest, sequence.rows);
       return {static_cast<uint32_t>(sequences.size()), rows, longest};
     }
+    // Whether the Neural Engine's split takes the layer's dense FFN: a step
+    // it splits, of every row (read rows alone run on the GPU).
+    [[nodiscard]] bool splitsFfn() const noexcept { return aneFfn && readRows.empty(); }
     std::optional<ops::MoePlan> moe{};
     // The layer's MoE buffers, which its routing (addPrefillLayer), the
     // layer's load and its routed work (addPrefillExperts) share.
@@ -850,6 +855,23 @@ protected:
   // step.ffn).
   void addPrefillDenseFfn(PrefillStep &step, uint32_t index, const ops::NormWeights &norm,
                           ops::SwiGluProjections ffn, metal::MetalBuffer residual, metal::MetalBuffer output) const;
+  // A dense SwiGLU whose output passes a post norm before it adds to the fp32
+  // residual stream (Muse Glimmer's, the norm that ends a sublayer), of the
+  // stream's norm the sublayer before wrote (`normalized`, in denseFfnInput's
+  // layout): its down projection writes its rows without the residual, into
+  // the post norm's rows, and the norm adds them to `stream` in place
+  // (ops::Normalization::addRmsResidual), split with the Neural Engine as
+  // addPrefillDenseFfn is, which runs the post norm at its join. Where the
+  // post norm names the next sublayer's norm, the GPU writes it with the post
+  // norm (addRmsResidualRms) and this returns it; the split writes none.
+  std::optional<ops::PreparedInput> addPrefillPostNormedFfn(PrefillStep &step, uint32_t index,
+                                                            ops::SwiGluProjections ffn, ops::PreparedInput normalized,
+                                                            metal::MetalBuffer stream,
+                                                            const ops::PostNorm &postNorm) const;
+  // The layout of the norm a step's dense FFN reads: plain rows where the
+  // Neural Engine's split takes it (PrefillStep::splitsFfn), else its first
+  // plan's (Linear::swiGluInput).
+  [[nodiscard]] ops::LinearInput denseFfnInput(const PrefillStep &step, ops::SwiGluProjections ffn) const;
   void addPrefillMoeRouting(PrefillStep &step, const ops::NormWeights &norm, const ops::BlockMoeWeights &ffn,
                             metal::MetalBuffer residual, metal::MetalBuffer output) const;
   // The head of a target whose last layer's rows read a final RMS norm,
@@ -885,6 +907,13 @@ protected:
   // all the runtime reads of it (addPrefill), its MoE on a plan of those rows
   // (step.readRows).
   void planOutputRows(PrefillStep &step, uint32_t index) const;
+  // The residual rows of a step's output work: `rows` where it outputs every
+  // row; else its read rows of them, read row i as row i of `gathered`, rows
+  // of the stream's element, which this gathers them into: by default the
+  // step's normalized rows, which the layer's input projection has read by
+  // then.
+  [[nodiscard]] metal::MetalBuffer addReadResidual(const PrefillStep &step, metal::MetalBuffer rows,
+                                                   metal::MetalBuffer gathered = {}) const;
   // Copies a step's read rows of its output work, rows 0.. of `compact`, to
   // their rows of `output`; nothing when it outputs every row.
   void addReadRows(const PrefillStep &step, const metal::MetalBuffer &compact, const metal::MetalBuffer &output) const;

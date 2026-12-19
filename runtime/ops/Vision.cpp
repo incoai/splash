@@ -6,6 +6,7 @@
 #include "ops/BufferExtent.hpp"
 #include "ops/DenseAttention.hpp"
 #include "ops/InklingVision.hpp"
+#include "ops/MuseGlimmerVision.hpp"
 
 #include <algorithm>
 #include <array>
@@ -13,6 +14,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 
 namespace splash::ops {
 namespace {
@@ -98,9 +100,38 @@ void requireWeights(const VisionWeights &model) {
 
 } // namespace
 
+void requireEncoderPatches(uint32_t maximumPatches) {
+  if (!maximumPatches || maximumPatches % 4)
+    throw std::invalid_argument("vision scratch must cover a positive multiple of four patches");
+}
+
+uint64_t ScratchArena::bytes(std::span<const uint64_t> sizes) {
+  uint64_t total = 0;
+  for (const uint64_t size : sizes) {
+    // A size within a page of 2^64 would round up past it, to 0.
+    if (size > std::numeric_limits<uint64_t>::max() - (kHostPageBytes - 1))
+      throw std::overflow_error("vision scratch byte count overflows");
+    const uint64_t aligned = alignUp(size);
+    if (aligned > std::numeric_limits<uint64_t>::max() - total)
+      throw std::overflow_error("vision scratch byte count overflows");
+    total += aligned;
+  }
+  return total;
+}
+
+ScratchArena::ScratchArena(metal::MetalBackend &backend, std::span<const uint64_t> sizes)
+    : arena_(backend.allocateBuffer(bytes(sizes), metal::BufferStorage::Shared, "vision-scratch")) {
+  uint64_t cursor = 0;
+  for (const uint64_t size : sizes) {
+    views_.push_back(backend.view(arena_, cursor, size));
+    cursor += alignUp(size);
+  }
+}
+
 // Whole pages, each tower's the sum of its tensors' (alignUp), so the arena
 // Metal allocates is as large (arenaBytes).
 uint64_t ImageEncoder::scratchBytes(const VisionLayout &layout, uint32_t maximumPatches) {
+  if (layout.tower == VisionTower::MuseGlimmer) return MuseGlimmerVision::scratchBytes(layout, maximumPatches);
   return layout.tower == VisionTower::Inkling ? InklingVision::scratchBytes(layout, maximumPatches)
                                               : Vision::scratchBytes(layout, maximumPatches);
 }
@@ -109,6 +140,8 @@ std::shared_ptr<ImageEncoder> ImageEncoder::make(metal::MetalBackend &backend, c
                                                  uint32_t maximumPatches) {
   if (model.layout.tower == VisionTower::Inkling)
     return std::make_shared<InklingVision>(backend, model, maximumPatches);
+  if (model.layout.tower == VisionTower::MuseGlimmer)
+    return std::make_shared<MuseGlimmerVision>(backend, model, maximumPatches);
   return std::make_shared<Vision>(backend, model, maximumPatches);
 }
 
@@ -135,38 +168,20 @@ void ImageEncoder::preparePipelines(metal::MetalBackend &backend, const VisionWe
 uint64_t Vision::scratchBytes(const VisionLayout &layout,
                               uint32_t maximumPatches) {
   requireLayout(layout);
-  if (!maximumPatches || maximumPatches % 4) {
-    throw std::invalid_argument(
-        "vision scratch must cover a positive multiple of four patches");
-  }
-  uint64_t total = 0;
-  for (uint64_t bytes : scratchLayout(layout, maximumPatches)) {
-    const uint64_t aligned = alignUp(bytes);
-    if (aligned > std::numeric_limits<uint64_t>::max() - total) {
-      throw std::overflow_error("vision scratch byte count overflows");
-    }
-    total += aligned;
-  }
-  return total;
+  requireEncoderPatches(maximumPatches);
+  // A tensor of each Scratch, in their order.
+  static_assert(std::tuple_size_v<decltype(scratchLayout(layout, maximumPatches))> ==
+                static_cast<size_t>(Scratch::Count));
+  return ScratchArena::bytes(scratchLayout(layout, maximumPatches));
 }
 
 Vision::Vision(metal::MetalBackend &backend, const VisionWeights &model,
                uint32_t maximumPatches)
     : model_(model), maximumPatches_(maximumPatches), dense_(backend.capabilities()) {
-  const uint64_t total = scratchBytes(model.layout, maximumPatches);
+  // Its layout, patches and scratch's size first, then its weights.
+  static_cast<void>(scratchBytes(model.layout, maximumPatches));
   requireWeights(model);
-  // New backend buffers are zero-filled, so padding rows read by whole tiles
-  // start finite.
-  arena_ = backend.allocateBuffer(total, metal::BufferStorage::Shared,
-                                  "vision-scratch");
-  uint64_t cursor = 0;
-  const auto layout = scratchLayout(model.layout, maximumPatches);
-  for (uint32_t index = 0; index < layout.size(); ++index) {
-    scratch_[index] = backend.view(arena_, cursor, layout[index]);
-    cursor += alignUp(layout[index]);
-  }
-  if (cursor != total)
-    throw std::logic_error("vision scratch arena mismatch");
+  arena_ = ScratchArena(backend, scratchLayout(model.layout, maximumPatches));
 }
 
 void Vision::encode(CommandGraph &graph, ImageGrid grid,
@@ -176,6 +191,8 @@ void Vision::encode(CommandGraph &graph, ImageGrid grid,
   if (!grid.valid() || grid.patches() > maximumPatches_) {
     throw std::invalid_argument("image grid exceeds the vision encoder");
   }
+  if (grid.frames != 1)
+    throw std::invalid_argument("the vision encoder takes images of one frame");
   const auto tokens = static_cast<uint32_t>(grid.patches());
   requireBytes(pixels, grid.pixelBytes(layout.patchSize), "image pixel");
   requireBytes(embeddings, uint64_t{grid.mergedTokens()} * layout.outputHiddenSize * kBf16Bytes,

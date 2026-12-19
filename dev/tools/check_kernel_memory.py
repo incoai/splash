@@ -51,7 +51,7 @@ from pathlib import Path
 # which starts to hand over, or stops, leaves its entry.
 OWN: tuple[tuple[str, str, str], ...] = (
     (
-        "dense_linear_*_residual gguf_prefill_q80_dense_*residual* ane_ffn_join",
+        "dense_linear_*_residual gguf_prefill_q80_dense_*residual* gguf_prefill_q41_dense_*residual* ane_ffn_join",
         "output",
         "each thread adds to its own elements",
     ),
@@ -61,6 +61,17 @@ OWN: tuple[tuple[str, str, str], ...] = (
         "each thread rewrites its own elements",
     ),
     ("hyper_connection_low", "low", "each thread rewrites its own element"),
+    (
+        "muse_glimmer_vision_rope",
+        "qk",
+        "each thread rewrites the two values of its own pair",
+    ),
+    (
+        "norm_rms_residual_*",
+        "stream",
+        "a threadgroup rewrites its own row, each thread the columns it read; the fused norm's table reads the"
+        " row back after a device barrier of that threadgroup",
+    ),
     (
         "decode_sample_penalize logit_finish",
         "logits",

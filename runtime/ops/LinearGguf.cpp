@@ -476,6 +476,20 @@ void Linear::addGguf(metal::CommandGraph &graph, const LinearBuffers &b,
     addGguf(graph, rotated, plain, plan, gate);
     return;
   }
+  if (segments.size() > kFusedSegments) {
+    // A fused dispatch runs up to three segments (GgufDecodeFusedParams): a projection of more (Muse Glimmer's
+    // attention input of queries, gates, keys and values of four types) runs its segments three at a time, each view
+    // (Projection::segmentView) its tile's dispatches over its own columns at the plan, the rest reading the input
+    // the first one prepares, the register tile's table or the int8 prefill tile's codes.
+    const LinearTile tile = plan.configuration().tile;
+    LinearBuffers part = b;
+    for (size_t first = 0; first < segments.size(); first += kFusedSegments) {
+      addGguf(graph, part, p.segmentView(first, kFusedSegments), plan, gate);
+      if (tile == LinearTile::GgufRegister) part.prepared = {b.input, LinearInput::Table16};
+      if (tile == LinearTile::GgufPrefillInt8) part.prepared = {b.input, LinearInput::Int8};
+    }
+    return;
+  }
   switch (plan.configuration().tile) {
   case LinearTile::GgufRegister: addGgufRegister(graph, b, p, plan, gate); break;
   case LinearTile::GgufStaged: addGgufStaged(graph, b, p, plan, gate); break;

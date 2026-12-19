@@ -70,6 +70,8 @@ void NgramEmbedding::addGate(metal::CommandGraph &graph, metal::MetalBuffer key,
   requireShape(shape);
   if (!keyNorm.float32 || !queryNorm.float32 || !convolutionNorm.float32)
     throw std::invalid_argument("the n-gram embedding norms are not F32");
+  for (const NormWeights *norm : {&keyNorm, &queryNorm, &convolutionNorm})
+    requireDefaultEpsilon(*norm, "n-gram embedding norm");
   requireBytes(key, bfloat16Rows(shape, rows), "n-gram embedding key");
   requireBytes(value, uint64_t{rows} * shape.hidden * sizeof(uint16_t), "n-gram embedding value");
   requireBytes(streams, floatRows(shape, rows), "n-gram embedding streams");

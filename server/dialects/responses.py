@@ -615,7 +615,7 @@ def to_chat_body(body, items):
 
 def complete(exchange, job, *, conversation):
     app = exchange.app
-    sequencer = BlockSequencer()
+    sequencer = BlockSequencer(chat_format=job.chat_format)
     collected = exchange.collect(
         job,
         on_text=sequencer.text,
@@ -765,7 +765,7 @@ def stream(exchange, job, *, conversation):
         send("response.output_item.done", output_index=index, item=item)
         output.append(item)
 
-    sequencer = BlockSequencer(open_item, item_delta, close_item)
+    sequencer = BlockSequencer(open_item, item_delta, close_item, job.chat_format)
 
     def keepalive():
         begin()

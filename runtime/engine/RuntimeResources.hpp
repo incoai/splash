@@ -141,6 +141,10 @@ struct RuntimeResourcesConfig {
   // to it when the model loaded vision and none otherwise. The wire parser
   // keeps the protocol ceiling.
   uint32_t maximumImagePatches = ops::kMaximumImagePatches;
+  // The RGB bytes of the largest video a request carries, from
+  // --max-video-bytes, which the engine stages beside its images where the
+  // model's tower takes video (engine::pixelStagingFor).
+  uint64_t maximumVideoBytes = 0;
   // How long the engine keeps its memory without work (--idle-release): every
   // buffer stays wired that long after the last command (the backend's
   // residency keep-alive), and the weights' memory is freed once that long

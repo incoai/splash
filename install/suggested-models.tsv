@@ -15,6 +15,7 @@ unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q2_K_XL	Qwen3.6-35B-A3B	16	14	Fast all-rounder
 unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M	Qwen3.8-27B	36	21	Strongest at this size, slower
 mlx-community/Qwen3.8-27B-4bit	Qwen3.8-27B	36	20	Strongest at this size, slower
 unsloth/Qwen3.8-27B-GGUF:UD-IQ3_XXS	Qwen3.8-27B	24	16	Strongest at this size, slower
+meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K	Muse-Glimmer-1.5-30B	36	23	Images, 1M-token context
 ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:IQ3_S	Qwen3.8-Flash-Next	96	86	Most capable
 ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:Q2_0	Qwen3.8-Flash-Next	64	69	Most capable
 mlx-community/Qwen3.8-Flash-Next-4bit	Qwen3.8-Flash-Next	96	113	Most capable

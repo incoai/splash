@@ -273,10 +273,11 @@ metal::AllocationAdmission governedFor(MemoryGovernor &governor, std::string nee
 }
 
 // The texts the checks run, in the target's tokenizer and chat format: the
-// Qwen families' (one tokenizer), Flint's or Inkling 2's. Each family's chat
-// prompts end where its assistant reasons, in an open think block (Flint's
-// and Inkling 2's models open one themselves; the prompt opens it as Qwen's
-// template does), and the vocabulary sizes the constraint masks.
+// Qwen families' (one tokenizer), Flint's, Inkling 2's or Muse Glimmer's.
+// Each family's chat prompts end where its assistant reasons, in an open
+// think block (Flint's, Inkling 2's and Muse Glimmer's models open one
+// themselves; the prompt opens it as Qwen's template does), and the
+// vocabulary sizes the constraint masks.
 struct OracleTokens final {
   uint32_t vocabulary = 0;
   // "List every prime number between 1 and 60, then check each one by trial
@@ -368,6 +369,62 @@ const OracleTokens kInklingTokens{
                        150107, 149880, 150114, 152692, 150231, 149894, 149878, 150046, 150264, 13,     188959,
                        151319, 149941, 155939, 220,    68058,  13,     200010, 200001, 200008, 200010, 200001,
                        200004}};
+// Muse Glimmer's template writes every chat a system message: its identity,
+// its knowledge cutoff, the reasoning strength of the request's effort (512,
+// xhigh's, its default) and the recipients a message may have; no date here
+// (current_date unset), so that the ids are any day's. Its model opens each of
+// its messages after <|start|>assistant: one to self is its reasoning, which
+// <|eom|> closes, and one to user its answer. The ids are those of the
+// template's rendering (with its generation prompt, then the recipient each
+// comment names) in its tokenizer, the one its installation derives from its
+// GGUF and its release's tokenizer.json alike.
+const OracleTokens kMuseGlimmerTokens{
+    .vocabulary = 202048,
+    // <|begin_of_text|><|start|>system<|message|>...<|eot|><|start|>user<|message|>...<|eot|>
+    // <|start|>assistant to=self<|message|>
+    .thinkingPrompt = {200000, 200022, 15651, 200023, 4662, 583, 315, 3224, 4263, 4625, 7475, 1565, 29328, 618, 24227,
+                       101712, 17553, 71234, 368, 111198, 67059, 38, 220, 837, 34, 25, 2974, 25, 1675, 1574, 34956,
+                       300, 9762, 38, 220, 14274, 1574, 7533, 290, 10116, 41712, 393, 1789, 3623, 4568, 25, 392, 2540,
+                       1217, 1566, 35538, 341, 7935, 14479, 335, 25, 392, 13929, 811, 1217, 1941, 130639, 26001,
+                       18870, 2467, 290, 43910, 917, 6639, 6050, 24, 4414, 12485, 4298, 328, 290, 1941, 3020, 537,
+                       1867, 7935, 13915, 335, 25, 392, 1556, 1217, 12485, 511, 1352, 290, 43910, 4651, 24, 2203, 486,
+                       262, 13544, 3495, 537, 113026, 4097, 511, 110118, 393, 290, 46103, 22383, 39, 641, 702, 1161,
+                       393, 853, 55985, 18870, 537, 10453, 20276, 1574, 15, 14757, 73965, 38, 392, 2540, 706, 392,
+                       13929, 811, 706, 392, 1556, 4205, 200008, 200022, 1556, 200023, 1084, 2725, 7186, 1416, 1867,
+                       220, 29, 341, 220, 1642, 24, 1740, 2797, 1789, 1085, 618, 15004, 15423, 3020, 650, 3168, 26,
+                       200008, 200022, 140680, 328, 19669, 200023},
+    .thinkEnd = 200007,
+    .thinkingEnds = {std::vector<uint32_t>{200007},
+                     std::vector<uint32_t>{128799, 290, 11574, 1232, 24, 372, 847, 328, 5290, 290, 3498, 3481, 436,
+                                           290, 15701, 8994, 2766, 335, 200007}},
+    // The system prompt among the system message's parts, its "Reasoning
+    // effort" a "Reasoning strength" as the template writes it, then
+    // <|start|>user<|message|>Hello<|eot|><|start|>assistant to=self<|message|>
+    .samplingSeed = {200000, 200022, 15651, 200023, 4662, 583, 315, 3224, 4263, 4625, 7475, 1565, 29328, 618, 24227,
+                     101712, 17553, 71234, 368, 111198, 67059, 38, 220, 837, 34, 25, 2974, 25, 1675, 1574, 34956, 300,
+                     9762, 373, 910, 328, 831, 19627, 26, 10180, 3865, 26618, 2185, 290, 5313, 24, 16449, 2160, 28867,
+                     24, 2924, 89777, 37583, 24, 341, 85776, 86484, 24, 38182, 24, 341, 52738, 310, 290, 1926, 3168,
+                     1574, 34956, 300, 9762, 38, 220, 14274, 1574, 7533, 290, 10116, 41712, 393, 1789, 3623, 4568, 25,
+                     392, 2540, 1217, 1566, 35538, 341, 7935, 14479, 335, 25, 392, 13929, 811, 1217, 1941, 130639,
+                     26001, 18870, 2467, 290, 43910, 917, 6639, 6050, 24, 4414, 12485, 4298, 328, 290, 1941, 3020,
+                     537, 1867, 7935, 13915, 335, 25, 392, 1556, 1217, 12485, 511, 1352, 290, 43910, 4651, 24, 2203,
+                     486, 262, 13544, 3495, 537, 113026, 4097, 511, 110118, 393, 290, 46103, 22383, 39, 641, 702,
+                     1161, 393, 853, 55985, 18870, 537, 10453, 20276, 1574, 15, 14757, 73965, 38, 392, 2540, 706, 392,
+                     13929, 811, 706, 392, 1556, 4205, 200008, 200022, 1556, 200023, 19873, 200008, 200022, 140680,
+                     328, 19669, 200023},
+    // ...<|eot|><|start|>assistant to=user<|message|>: the answer of a turn
+    // with no reasoning before it.
+    .productionSeed = {200000, 200022, 15651, 200023, 4662, 583, 315, 3224, 4263, 4625, 7475, 1565, 29328, 618, 24227,
+                       101712, 17553, 71234, 368, 111198, 67059, 38, 220, 837, 34, 25, 2974, 25, 1675, 1574, 34956,
+                       300, 9762, 38, 220, 14274, 1574, 7533, 290, 10116, 41712, 393, 1789, 3623, 4568, 25, 392, 2540,
+                       1217, 1566, 35538, 341, 7935, 14479, 335, 25, 392, 13929, 811, 1217, 1941, 130639, 26001,
+                       18870, 2467, 290, 43910, 917, 6639, 6050, 24, 4414, 12485, 4298, 328, 290, 1941, 3020, 537,
+                       1867, 7935, 13915, 335, 25, 392, 1556, 1217, 12485, 511, 1352, 290, 43910, 4651, 24, 2203, 486,
+                       262, 13544, 3495, 537, 113026, 4097, 511, 110118, 393, 290, 46103, 22383, 39, 641, 702, 1161,
+                       393, 853, 55985, 18870, 537, 10453, 20276, 1574, 15, 14757, 73965, 38, 392, 2540, 706, 392,
+                       13929, 811, 706, 392, 1556, 4205, 200008, 200022, 1556, 200023, 3926, 39641, 610, 220, 29, 24,
+                       10388, 1789, 1416, 341, 1492, 10404, 1327, 436, 262, 736, 1978, 26, 39151, 6031, 650, 8387,
+                       220, 926, 26, 200008, 200022, 140680, 328, 76976, 200023}};
 // The target's texts (oracleTokens), which main chooses before any check
 // runs; the Qwen families' until then.
 const OracleTokens *targetTokens = &kQwenTokens;
@@ -380,6 +437,7 @@ uint32_t targetPaddingRows = 0;
 uint32_t imagePatchPixels = splash::ops::kImagePatchPixels;
 [[nodiscard]] const OracleTokens &oracleTokens(const model::ModelDescriptor &descriptor) {
   if (std::holds_alternative<model::Inkling2LoopLayout>(descriptor.target)) return kInklingTokens;
+  if (std::holds_alternative<model::MuseGlimmerLayout>(descriptor.target)) return kMuseGlimmerTokens;
   return std::holds_alternative<model::FlintLayout>(descriptor.target) ? kFlintTokens : kQwenTokens;
 }
 
@@ -765,6 +823,27 @@ std::vector<uint32_t> pageRange(uint32_t first, uint32_t count) {
     result.push_back(first + page);
   }
   return result;
+}
+
+// The pages of a request's `tokens`, its prompt and output budget, and of a
+// verify block's rows past them, as the engine reserves a decode lane's
+// (Engine::nextCommandPages). The checks whose prompts are the target's texts
+// (OracleTokens) size their tables by them: Muse Glimmer's, which open with
+// its template's system message, are several times the others'.
+uint32_t requestPages(size_t tokens) {
+  return static_cast<uint32_t>((tokens + model::ExecutionLimits::targetVerifyRows + kv::kPageTokens - 1) /
+                               kv::kPageTokens);
+}
+
+// The page tables of `Lanes` requests decoded together, `pages` pages each,
+// one after another from page `first`, all of them base pages (OracleBlocks).
+template <size_t Lanes>
+std::array<std::vector<uint32_t>, Lanes> laneTables(uint32_t first, uint32_t pages) {
+  require(first + Lanes * pages <= oracleBlocks.stride, "the KV pool cannot hold the lanes' page tables");
+  std::array<std::vector<uint32_t>, Lanes> tables;
+  for (uint32_t lane = 0; lane < Lanes; ++lane)
+    tables[lane] = pageRange(first + lane * pages, pages);
+  return tables;
 }
 
 std::vector<uint32_t> singletonMasks(std::span<const uint32_t> tokens) {
@@ -2382,13 +2461,24 @@ FirstCycle runFirstCycle(model::Runtime &executor, const model::QwenStateStorage
           std::move(results[0].outputTokens), results[0].finished, std::move(results[0].capturedStates)};
 }
 
-// A prompt of 88 to 126 tokens whose first cycle, a draft's block of rows,
+// The last page promptCrossingAPage tries for `chat`: two past the page the
+// chat ends on, so that the prompts of the last two pages repeat a part of
+// it, whose second pass a draft and the lookup chains continue far. Qwen's,
+// Flint's and Inkling 2's chats of 42 to 60 tokens repeat within 96 and 128,
+// Muse Glimmer's of 182 within 224 and 256.
+uint32_t lastCrossedPage(std::span<const uint32_t> chat) {
+  return static_cast<uint32_t>((chat.size() + kv::kPageTokens - 1) / kv::kPageTokens + 2) * kv::kPageTokens;
+}
+
+// A prompt of `chat`, repeated, whose first cycle, a draft's block of rows,
 // retains a path that crosses the next page with at least two rows before it:
-// the prompt's length and its page. The caller forces the cycles' rows.
+// the prompt's length and its page, the first page from 96 to the chat's last
+// (lastCrossedPage) that a prompt ending 2 to 8 tokens before it crosses. The
+// caller forces the cycles' rows.
 std::pair<uint32_t, uint32_t> promptCrossingAPage(model::Runtime &executor, const model::QwenStateStorage &states,
                                                   std::span<const uint32_t> chat, uint64_t firstId,
                                                   const std::vector<uint32_t> &pages) {
-  for (const uint32_t page : {96U, 128U})
+  for (uint32_t page = 96; page <= lastCrossedPage(chat); page += kv::kPageTokens)
     for (uint32_t length = page - 2; length + 8 >= page; --length) {
       const FirstCycle cycle =
           runFirstCycle(executor, states, firstId + length, repeatedChat(chat, length), 64, true, std::nullopt, pages);
@@ -2412,10 +2502,12 @@ void requireCaptureInsideItsPathMatchesExactRows(model::Runtime &executor, model
     std::cout << "decode_capture_inside_path=SKIP (the target folds no state in decode)\n";
     return;
   }
-  const std::vector<uint32_t> pages = pageRange(100, 5);
+  // The first cycles' output limit is 64.
+  const std::vector<uint32_t> pages = pageRange(100, requestPages(lastCrossedPage(chat) + 64));
   model::RuntimeInstrumentation::forceStepRows(executor, model::ExecutionLimits::draftQueryRows);
   const auto [length, page] = promptCrossingAPage(executor, states, chat, 2400, pages);
-  require(length != 0, "no prompt of 88 to 126 tokens had a first cycle that crossed a page");
+  require(length != 0, "no prompt of 88 to " + std::to_string(lastCrossedPage(chat) - 2) +
+                           " tokens had a first cycle that crossed a page");
   const std::vector<uint32_t> tokens = repeatedChat(chat, length);
   const FirstCycle crossing = runFirstCycle(executor, states, 2500, tokens, 64, true, page, pages);
   executor.end(2500);
@@ -2551,6 +2643,116 @@ void requireCacheHitMatchesCold(model::Runtime &executor, std::span<const uint32
     require(fromRam == cold, "an exact cached state's hit gave other logits than the cold prefill");
   require(fromDisk == fromRam, "a state read back from the disk tier restored other logits than its RAM copy");
   std::cout << "cache_hit_cold=PASS\n";
+}
+
+// A windowed target's hit past its window, as a lane that resumes there reads
+// it: the state at two and a half windows (requireCacheHitMatchesCold's is
+// inside the first), its tail starting halfway through a window, and the
+// window tables of the row after it holding the window units of the blocks
+// that tail reaches alone, kv::kAbsentPage below them (Cache::cutPageTable),
+// where the cold prefill's hold every block's. Its logits are those of the
+// same hit given every block's window units, bit for bit (no kernel reads a
+// unit its window has passed), and its next token is the cold one's, its
+// distribution within requireCacheHitMatchesCold's bound of the cold one's.
+// A layout without a window skips it; so does a pool whose base pages hold
+// no restore past one window and the row after it.
+void requireWindowedRestoreMatchesCold(model::Runtime &executor, const kv::Layout &layout,
+                                       std::span<const uint32_t> chat, uint32_t vocabulary) {
+  if (!layout.windowedLayers) {
+    std::cout << "windowed_restore_cold=SKIP (the target has no sliding window)\n";
+    return;
+  }
+  constexpr double kBound = 1.2e-3;
+  const uint32_t window = layout.windowPages();
+  // The state's page, and past it the pages of the row after it in the cold
+  // prefill and in each hit.
+  const uint32_t statePage = std::min(5 * window / 2, oracleBlocks.stride - 4);
+  if (statePage <= window) {
+    std::cout << "windowed_restore_cold=SKIP (" << oracleBlocks.stride << " base pages hold no restore past a window of "
+              << window << ")\n";
+    return;
+  }
+  const uint32_t boundary = statePage * kv::kPageTokens, length = boundary + 1;
+  const std::vector<uint32_t> prompt = repeatedChat(chat, length);
+  const std::span<const uint32_t> tokens(prompt);
+  const std::vector<uint32_t> coldPages = pageRange(0, statePage + 1);
+  const auto lastLogits = [&] {
+    const std::span<const float> logits = model::RuntimeInstrumentation::lastLogits(executor, 0);
+    require(logits.size() >= vocabulary, "the last row's logits are narrower than the vocabulary");
+    return std::vector<float>(logits.begin(), logits.begin() + vocabulary);
+  };
+
+  beginCold(executor, makeRequest(2810, prompt, 1), 0);
+  const std::array<uint32_t, 1> captureAt{boundary};
+  executor.setDraftContextPlan(2810, planDraftContext(0, length, captureAt));
+  std::shared_ptr<const CompositeState> state;
+  for (uint32_t begin = 0; begin < boundary; begin += model::ExecutionLimits::prefillTokenBudget) {
+    const uint32_t end = std::min(boundary, begin + model::ExecutionLimits::prefillTokenBudget);
+    ModelStepResult chunk = prefillChunk(executor, 2810, begin, tokens.subspan(begin, end - begin), coldPages, {},
+                                         end == boundary ? std::span<const uint32_t>(captureAt) : std::span<const uint32_t>());
+    require(chunk.failure.empty(), "the windowed restore's cold prefill failed");
+    if (end == boundary) state = chunk.capturedStates.front();
+  }
+  prefillChunk(executor, 2810, boundary, tokens.subspan(boundary), coldPages);
+  const std::vector<float> cold = lastLogits();
+  executor.end(2810);
+
+  // The row after the state on the restored prefix's pages and a page of its
+  // own, its window tables absent below `firstUnit`.
+  const auto hit = [&](uint64_t id, uint32_t lane, uint32_t firstUnit) {
+    beginCold(executor, makeRequest(id, prompt, 1), lane);
+    restoreActivePrefix(executor, id, length, boundary, state);
+    std::vector<uint32_t> pages(coldPages.begin(), coldPages.begin() + statePage);
+    pages.push_back(statePage + 1 + lane);
+    const BatchPlan plan{.kind = WorkKind::Prefill, .items = {{id, 1}}, .decodeStage = DecodeStage::Regular};
+    ModelBatchItem item = withRevision({id, boundary, 1, pages});
+    std::vector<std::vector<uint32_t>> windows(item.windowTables.begin(), item.windowTables.end());
+    for (std::vector<uint32_t> &table : windows)
+      std::fill(table.begin(), table.begin() + firstUnit, kv::kAbsentPage);
+    item.windowTables = windows;
+    item.inputTokens = tokens.subspan(boundary);
+    const std::vector<ModelStepResult> result =
+        executor.submit(plan, std::span<const ModelBatchItem>(&item, 1), {})->wait();
+    require(result.size() == 1 && result[0].failure.empty() && result[0].consumedPromptTokens == 1,
+            "a windowed restore's row after its state failed");
+    std::vector<float> logits = lastLogits();
+    executor.end(id);
+    return logits;
+  };
+  const std::vector<float> whole = hit(2811, 1, 0), trimmed = hit(2812, 2, statePage - window);
+
+  const auto order = [](const std::vector<float> &logits) {
+    std::vector<uint32_t> ids(logits.size());
+    std::iota(ids.begin(), ids.end(), 0u);
+    std::partial_sort(ids.begin(), ids.begin() + 2, ids.end(),
+                      [&](uint32_t left, uint32_t right) { return logits[left] > logits[right]; });
+    return std::pair{ids[0], ids[1]};
+  };
+  const auto logSoftmax = [](const std::vector<float> &logits) {
+    const double most = *std::max_element(logits.begin(), logits.end());
+    double sum = 0.0;
+    for (const float logit : logits)
+      sum += std::exp(logit - most);
+    std::vector<double> result(logits.size());
+    for (size_t index = 0; index < logits.size(); ++index)
+      result[index] = logits[index] - most - std::log(sum);
+    return result;
+  };
+  const std::vector<double> p = logSoftmax(cold), q = logSoftmax(trimmed);
+  double divergence = 0.0;
+  for (size_t index = 0; index < p.size(); ++index)
+    if (p[index] != -INFINITY) divergence += std::exp(p[index]) * (p[index] - q[index]);
+  const auto [coldTop, coldSecond] = order(cold);
+  const auto [hitTop, hitSecond] = order(trimmed);
+  std::cout << "windowed_restore_cold window_pages=" << window << " state_page=" << statePage
+            << " first_unit=" << statePage - window << " cold_top=" << coldTop
+            << " cold_margin=" << cold[coldTop] - cold[coldSecond] << " hit_top=" << hitTop
+            << " hit_margin=" << trimmed[hitTop] - trimmed[hitSecond] << " kl=" << divergence
+            << " trimmed_equal=" << (trimmed == whole) << '\n';
+  require(trimmed == whole, "a restore past its window read a window unit its tail does not hold");
+  require(hitTop == coldTop && divergence <= kBound,
+          "a hit past the window left the cold prefill's next token or bound");
+  std::cout << "windowed_restore_cold=PASS\n";
 }
 
 // A conversation's next turn whose prompt renders its reply back resumes
@@ -2907,8 +3109,8 @@ decodeTogether(model::Runtime &executor, std::span<const uint64_t> ids,
 // together end at their own budgets, and one without a budget thinks on.
 void requireThinkingBudgetClosesThinking(model::Runtime &executor) {
   const std::vector<uint32_t> &prompt = targetTokens->thinkingPrompt;
-  const std::array<std::vector<uint32_t>, 3> pageTables{
-      pageRange(108, 4), pageRange(116, 4), pageRange(120, 4)};
+  constexpr uint32_t kOutput = 64;
+  const auto pageTables = laneTables<3>(100, requestPages(prompt.size() + kOutput));
   const std::array<uint64_t, 3> ids{301, 302, 303};
   uint32_t mostEndCycles = 0;
   for (const std::vector<uint32_t> &end : targetTokens->thinkingEnds) {
@@ -2918,7 +3120,7 @@ void requireThinkingBudgetClosesThinking(model::Runtime &executor) {
         const std::array<std::optional<uint32_t>, 3> budgets{budget, budget + 7,
                                                              std::nullopt};
         for (size_t lane = 0; lane < ids.size(); ++lane) {
-          EngineRequest request = makeRequest(ids[lane], prompt, 64);
+          EngineRequest request = makeRequest(ids[lane], prompt, kOutput);
           request.sampling.temperature = temperature;
           request.sampling.seed = 0x5eed + budget;
           if (budgets[lane])
@@ -2984,10 +3186,11 @@ void requireThinkingBudgetClosesThinking(model::Runtime &executor) {
 // that the prompt holds lookup chains. A lane of five thinking tokens left
 // verifies no more than six rows of a step of sixteen.
 void requireThinkingBudgetKeepsLookupChains(model::Runtime &executor) {
-  const std::array<std::vector<uint32_t>, 2> pageTables{pageRange(108, 8), pageRange(116, 8)};
   const std::array<uint64_t, 2> ids{311, 312};
   constexpr uint32_t kBudget = 120, kWords = 24, kBegun = 8;
   std::vector<uint32_t> prompt = targetTokens->thinkingPrompt;
+  // The lanes' tables, for the prompt the words extend below and the budget.
+  const auto pageTables = laneTables<2>(100, requestPages(prompt.size() + 2 * kWords + kBegun + kBudget + 8));
   {
     const uint64_t id = 310;
     beginCold(executor, makeRequest(id, prompt, kWords + 8), 0);
@@ -3112,8 +3315,8 @@ decodeConstrainedTogether(model::Runtime &executor, std::span<const uint64_t> id
 void requireConstrainedThinkingEndWaitsForItsMask(model::Runtime &executor) {
   const std::vector<uint32_t> &prompt = targetTokens->thinkingPrompt;
   constexpr std::array<uint32_t, 3> kCharacter{172, 61084, 222};
-  const std::array<std::vector<uint32_t>, 3> pageTables{
-      pageRange(108, 4), pageRange(116, 4), pageRange(120, 4)};
+  constexpr uint32_t kOutput = 64;
+  const auto pageTables = laneTables<3>(100, requestPages(prompt.size() + kOutput));
   const std::array<uint64_t, 3> ids{311, 312, 313};
   constexpr uint32_t rows = model::ExecutionLimits::draftQueryRows;
   constexpr uint32_t proposals = model::ExecutionLimits::draftProposalTokens;
@@ -3125,7 +3328,7 @@ void requireConstrainedThinkingEndWaitsForItsMask(model::Runtime &executor) {
         // Where a lane's character begins.
         const auto character = [&](size_t lane) { return *budgets[lane] ? *budgets[lane] - 1 : 0; };
         for (size_t lane = 0; lane < ids.size(); ++lane) {
-          EngineRequest request = makeRequest(ids[lane], prompt, 64);
+          EngineRequest request = makeRequest(ids[lane], prompt, kOutput);
           request.constraint = ConstraintMode::TokenMask;
           request.sampling.temperature = temperature;
           request.sampling.seed = 0x5eed + budget;
@@ -3211,10 +3414,10 @@ void requireConstrainedThinkingEndWaitsForItsMask(model::Runtime &executor) {
 void requireSelfOpeningThinkingBudgetCapsEveryBlock(model::Runtime &executor) {
   const std::vector<uint32_t> &prompt = targetTokens->thinkingPrompt;
   const uint32_t promptTokens = static_cast<uint32_t>(prompt.size());
-  const std::array<std::vector<uint32_t>, 1> pageTables{pageRange(108, 4)};
+  constexpr uint32_t kTokens = 64;
+  const auto pageTables = laneTables<1>(100, requestPages(promptTokens + kTokens));
   const std::array<uint64_t, 1> ids{331};
   const uint32_t close = targetTokens->thinkEnd;
-  constexpr uint32_t kTokens = 64;
   const auto decode = [&](std::optional<ThinkingBudget> budget, float temperature, bool constrained,
                            bool returns = true) {
     EngineRequest request = makeRequest(ids[0], prompt, kTokens);
@@ -3326,6 +3529,130 @@ void requireSelfOpeningThinkingBudgetCapsEveryBlock(model::Runtime &executor) {
   std::cout << "self_opening_thinking_budget=PASS first_new_token=" << k << " shared_by=" << repeated << "\n";
 }
 
+// A thinking budget whose opening is a message's header
+// (RequestThinkingHeader), its recipient the token before its last, opens a
+// block only where the request's tokens, its prompt's then its output's, come
+// to end with the whole header, and once no thinking token is left, the
+// request never selects the recipient right after the header's tokens before
+// it, and selects it elsewhere. The model here writes no such header, so the
+// checks take headers of three tokens from its greedy output g or the
+// prompt's last token. A request with such a budget retains no row past the
+// header's last token while no block is open, so its output is g's only
+// through the first of them: past it a cycle's rows differ from g's, which
+// may select otherwise, as an IQ1 model's do.
+// - The prompt's last token, g[0], g[1]: a block opens after g[1], which the
+//   prompt began, and holds 3 tokens, then the end.
+// - Another token, g[1], g[2], whose last two g writes and whose first it
+//   never does, with no thinking token left: no block opens, so the token
+//   after the first g[2] is not the end's.
+// - With no thinking token left from the start, the prompt's last token,
+//   g[0], g[1]: the first token is not g[0], greedy, sampled or constrained
+//   (each against its own output without a budget), and g[0] never follows
+//   the prompt's last token; and g[j - 1], g[j], g[j + 1], where g[j] first
+//   follows g[j - 1] at j, g selects g[j] before and g[j + 1] first at j + 1:
+//   the output is g's to j, which holds g[j], and then not g[j], and g[j]
+//   never follows g[j - 1], where the draft may propose it, as g writes it.
+void requireHeaderThinkingBudget(model::Runtime &executor) {
+  const std::vector<uint32_t> &prompt = targetTokens->thinkingPrompt;
+  const uint32_t promptTokens = static_cast<uint32_t>(prompt.size());
+  const std::array<uint64_t, 1> ids{335};
+  const uint32_t close = targetTokens->thinkEnd;
+  constexpr uint32_t kTokens = 64;
+  const auto pageTables = laneTables<1>(100, requestPages(promptTokens + kTokens));
+  const auto decode = [&](std::optional<ThinkingBudget> budget, float temperature, bool constrained) {
+    EngineRequest request = makeRequest(ids[0], prompt, kTokens);
+    request.sampling.temperature = temperature;
+    request.sampling.seed = 0x5eed;
+    if (budget)
+      request.flags = RequestThinkingReturns | RequestThinkingHeader;
+    request.thinkingBudget = std::move(budget);
+    if (constrained)
+      request.constraint = ConstraintMode::TokenMask;
+    beginCold(executor, request, 0);
+    const ModelStepResult prefilled = prefillChunk(executor, ids[0], 0, prompt, pageTables[0]);
+    std::vector<uint32_t> tokens;
+    if (constrained) {
+      require(prefilled.nextDecodeStage == DecodeStage::ApplyInitialMask,
+              "a constrained header thinking budget fixture skipped its first mask");
+      const auto everyToken = [](size_t, uint32_t) { return std::vector<uint32_t>(targetTokens->maskWords(), ~0U); };
+      tokens = decodeConstrainedTogether(executor, ids, promptTokens, pageTables, kTokens, everyToken)[0].tokens;
+    } else {
+      requireOpen(prefilled, "header thinking budget");
+      tokens = decodeTogether(executor, ids, promptTokens, pageTables, kTokens)[0].tokens;
+    }
+    executor.end(ids[0]);
+    return tokens;
+  };
+  // Whether `second` ever follows `first` in the prompt's last token and then
+  // the output.
+  const auto follows = [&](const std::vector<uint32_t> &tokens, uint32_t first, uint32_t second) {
+    uint32_t previous = prompt.back();
+    for (const uint32_t token : tokens) {
+      if (previous == first && token == second)
+        return true;
+      previous = token;
+    }
+    return false;
+  };
+
+  const std::vector<uint32_t> g = decode(std::nullopt, 0.0F, false);
+  require(g.size() > 16 && std::find(g.begin(), g.begin() + 5, close) == g.begin() + 5,
+          "the thinking prompt's greedy output closes its thinking at once");
+  for (const std::vector<uint32_t> &end : targetTokens->thinkingEnds) {
+    const std::vector<uint32_t> tokens = decode(ThinkingBudget{3, end, close, {prompt.back(), g[0], g[1]}}, 0.0F, false);
+    require(tokens.size() >= 5 + end.size() && std::equal(g.begin(), g.begin() + 2, tokens.begin()) &&
+                std::equal(end.begin(), end.end(), tokens.begin() + 5),
+            "a header thinking budget did not cap the block whose header its prompt began");
+  }
+
+  uint32_t other = 100;
+  while (std::ranges::find(prompt, other) != prompt.end() || std::ranges::find(g, other) != g.end())
+    ++other;
+  const std::vector<uint32_t> &longest = *std::ranges::max_element(
+      targetTokens->thinkingEnds, {}, [](const std::vector<uint32_t> &end) { return end.size(); });
+  const auto cut = static_cast<size_t>(std::ranges::find(g, g[2]) - g.begin());
+  const std::vector<uint32_t> spelled = decode(ThinkingBudget{0, longest, close, {other, g[1], g[2]}}, 0.0F, false);
+  require(spelled.size() > cut + longest.size() &&
+              std::equal(g.begin(), g.begin() + static_cast<std::ptrdiff_t>(cut) + 1, spelled.begin()) &&
+              !std::equal(longest.begin(), longest.end(), spelled.begin() + static_cast<std::ptrdiff_t>(cut) + 1),
+          "a header the output spells but for its first token opened a block");
+
+  for (const bool constrained : {false, true}) {
+    for (const float temperature : {0.0F, 0.7F}) {
+      const std::vector<uint32_t> reference =
+          constrained || temperature > 0.0F ? decode(std::nullopt, temperature, constrained) : g;
+      require(reference.size() > 1, "a header thinking budget fixture ended at once");
+      const std::vector<uint32_t> tokens =
+          decode(ThinkingBudget{0, {close}, close, {prompt.back(), reference[0], reference[1]}}, temperature,
+                 constrained);
+      require(!tokens.empty() && tokens[0] != reference[0] && !follows(tokens, prompt.back(), reference[0]),
+              "a request with no thinking token left selected a header's recipient after the prompt began it");
+    }
+  }
+  // The first j whose pair with the token before it g has not written before,
+  // and whose token it has, whose next token g writes first at j + 1.
+  size_t j = 1;
+  const auto before = [&](size_t at) { return at ? g[at - 1] : prompt.back(); };
+  const auto pairedBefore = [&](size_t at) {
+    for (size_t earlier = 0; earlier < at; ++earlier)
+      if (before(earlier) == before(at) && g[earlier] == g[at])
+        return true;
+    return false;
+  };
+  const auto at = [&](size_t index) { return g.begin() + static_cast<std::ptrdiff_t>(index); };
+  while (j + 1 < g.size() &&
+         (pairedBefore(j) || std::find(g.begin(), at(j), g[j]) == at(j) ||
+          std::find(g.begin(), at(j + 1), g[j + 1]) != at(j + 1)))
+    ++j;
+  require(j + 1 < g.size(), "the thinking prompt's greedy output selects no token again after another");
+  const std::vector<uint32_t> spent = decode(ThinkingBudget{0, {close}, close, {g[j - 1], g[j], g[j + 1]}}, 0.0F, false);
+  require(spent.size() > j && std::equal(g.begin(), g.begin() + static_cast<std::ptrdiff_t>(j), spent.begin()) &&
+              spent[j] != g[j] && !follows(spent, g[j - 1], g[j]),
+          "a request with no thinking token left selected a header's recipient after the header's start, or "
+          "another token before it");
+  std::cout << "header_thinking_budget=PASS recipient_at=" << j << "\n";
+}
+
 // Under --verify-rows all a cycle's rows do not follow its output left, as
 // 1.6.2's did not: a lane of 2 to 9 tokens left (a block's rows and one)
 // verifies the draft's block a lane of 64 left does, and emits the start of
@@ -3338,7 +3665,8 @@ void requireSelfOpeningThinkingBudgetCapsEveryBlock(model::Runtime &executor) {
 // retain, one fewer than its tokens left or a block's rows, the fewer.
 void requireCyclesVerifyTheirOutputLeft(model::Runtime &executor) {
   const std::vector<uint32_t> &prompt = targetTokens->thinkingPrompt;
-  const std::vector<uint32_t> pages = pageRange(108, 4);
+  // Its pages, for the most tokens left, 64.
+  const std::vector<uint32_t> pages = pageRange(100, requestPages(prompt.size() + 64));
   constexpr uint32_t block = model::StepCosts::kNarrowCap;
   static_assert(block == 8, "the output limits run from 2 to a block's rows and one");
   // The tokens the cycle of 64 left emits, then the anchor it goes on from.
@@ -3381,14 +3709,15 @@ void requireConstrainedFirstTokensKeepTheirLanes(model::Runtime &executor) {
   // The prompt, its reverse, and its second half before its first.
   std::array<std::vector<uint32_t>, 3> prompts{base, std::vector<uint32_t>(base.rbegin(), base.rend()), base};
   std::ranges::rotate(prompts[2], prompts[2].begin() + static_cast<std::ptrdiff_t>(base.size() / 2));
-  const std::array<std::vector<uint32_t>, 3> pageTables{pageRange(108, 4), pageRange(116, 4), pageRange(120, 4)};
+  constexpr uint32_t kOutput = 4;
+  const auto pageTables = laneTables<3>(100, requestPages(base.size() + kOutput));
   const std::array<uint64_t, 3> ids{331, 332, 333};
   const auto admitting = [](size_t, uint32_t) { return std::vector<uint32_t>(targetTokens->maskWords(), ~0U); };
   const auto firstTokens = [&](std::span<const size_t> lanes) {
     std::vector<uint64_t> laneIds;
     std::vector<std::vector<uint32_t>> tables;
     for (size_t index = 0; index < lanes.size(); ++index) {
-      EngineRequest request = makeRequest(ids[lanes[index]], prompts[lanes[index]], 4);
+      EngineRequest request = makeRequest(ids[lanes[index]], prompts[lanes[index]], kOutput);
       request.constraint = ConstraintMode::TokenMask;
       request.flags = RequestIgnoreEndOfSequence;
       request.sampling.temperature = 0.0F;
@@ -3434,8 +3763,9 @@ void requireThinkingEndVerifiesItsTokens(model::Runtime &executor, const model::
   const std::vector<uint32_t> &end = targetTokens->thinkingEnds[1];
   constexpr uint32_t rows = model::ExecutionLimits::draftQueryRows;
   const uint32_t length = static_cast<uint32_t>(prompt.size());
-  const std::vector<uint32_t> pages = pageRange(108, 4);
-  EngineRequest request = makeRequest(321, prompt, 64);
+  constexpr uint32_t kOutput = 64;
+  const std::vector<uint32_t> pages = pageRange(100, requestPages(length + kOutput));
+  EngineRequest request = makeRequest(321, prompt, kOutput);
   request.thinkingBudget = ThinkingBudget{0, end, targetTokens->thinkEnd};
   beginCold(executor, request, 0);
   requireOpen(prefillChunk(executor, 321, 0, prompt, pages), "thinking end fixture");
@@ -4400,7 +4730,7 @@ void requireConstrainedLaneTakesTheMasksItAskedFor(model::Runtime &executor,
     prompt[index] = seed[(index + 29) % seed.size()];
   EngineRequest request = makeRequest(940, prompt, kBudget);
   request.constraint = ConstraintMode::TokenMask;
-  const std::vector<uint32_t> pages = pageRange(40, (kPromptTokens + kBudget + kv::kPageTokens - 1) / kv::kPageTokens);
+  const std::vector<uint32_t> pages = pageRange(40, requestPages(kPromptTokens + kBudget));
   beginCold(executor, request, 0);
   require(prefillChunk(executor, request.id, 0, prompt, pages).nextDecodeStage == DecodeStage::ApplyInitialMask,
           "a constrained lane's prompt did not ask for its first mask");
@@ -4457,7 +4787,7 @@ void requireForcedChainGrowsNoTree(model::Runtime &executor, const model::ModelD
       run.push_back(token);
   EngineRequest request = makeRequest(941, prompt, kBudget);
   request.constraint = ConstraintMode::TokenMask;
-  const std::vector<uint32_t> pages = pageRange(40, (kPromptTokens + kBudget + kv::kPageTokens - 1) / kv::kPageTokens);
+  const std::vector<uint32_t> pages = pageRange(40, requestPages(kPromptTokens + kBudget));
   beginCold(executor, request, 0);
   require(prefillChunk(executor, request.id, 0, prompt, pages).nextDecodeStage == DecodeStage::ApplyInitialMask,
           "a forced run's prompt did not ask for its first mask");
@@ -4540,7 +4870,7 @@ void requireGrammarChainsAreVerified(model::Runtime &executor, const model::Mode
   };
   EngineRequest request = makeRequest(945, prompt, kBudget);
   request.constraint = ConstraintMode::TokenMask;
-  const std::vector<uint32_t> pages = pageRange(40, (kPromptTokens + kBudget + kv::kPageTokens - 1) / kv::kPageTokens);
+  const std::vector<uint32_t> pages = pageRange(40, requestPages(kPromptTokens + kBudget));
   beginCold(executor, request, 0);
   require(prefillChunk(executor, request.id, 0, prompt, pages).nextDecodeStage == DecodeStage::ApplyInitialMask,
           "grammar chains: a constrained lane's prompt did not ask for its first mask");
@@ -6126,12 +6456,6 @@ void requireBudgetedCyclesAreWellFormed(model::Runtime &executor, const model::Q
       }
     }
   };
-  // A lane's pages: those of its prompt and output budget and of a verify
-  // block's rows past them, as the engine reserves a decode lane's
-  // (Engine::nextCommandPages).
-  const auto pagesFor = [](size_t tokens) {
-    return static_cast<uint32_t>((tokens + kRows + kv::kPageTokens - 1) / kv::kPageTokens);
-  };
   const auto begin = [&](Lane &lane) {
     beginCold(executor, lane.request, lane.stateLane);
     const ModelStepResult prefilled = prefillChunk(executor, lane.request.id, 0, lane.request.prompt, lane.pages);
@@ -6155,7 +6479,7 @@ void requireBudgetedCyclesAreWellFormed(model::Runtime &executor, const model::Q
     lane.request.flags = RequestIgnoreEndOfSequence;
     lane.request.sampling = {.temperature = index % 2 ? 0.8F : 0.0F, .topP = 0.95F, .topK = 20, .seed = 911 + index};
     lane.stateLane = index;
-    lane.pages = pageRange(firstPage, pagesFor(64 + budget));
+    lane.pages = pageRange(firstPage, requestPages(64 + budget));
     firstPage += static_cast<uint32_t>(lane.pages.size());
     begin(lane);
   }
@@ -6300,7 +6624,7 @@ void requireBudgetedCyclesAreWellFormed(model::Runtime &executor, const model::Q
     lane.request.constraint = ConstraintMode::TokenMask;
     lane.request.sampling = {.temperature = index ? 0.7F : 0.0F, .topP = 0.95F, .topK = 20, .seed = 919 + index};
     lane.stateLane = index;
-    const uint32_t pages = pagesFor(lane.request.prompt.size() + lane.request.maxNewTokens);
+    const uint32_t pages = requestPages(lane.request.prompt.size() + lane.request.maxNewTokens);
     lane.pages = pageRange(80 + pages * index, pages);
     begin(lane);
     provideMask(executor, lane.request.id, std::vector<uint32_t>(targetTokens->maskWords(), ~0U));
@@ -6365,8 +6689,7 @@ void requireServedCyclesTeachHistoryCost(model::Runtime &executor, std::span<con
     else
       lane.request.flags = RequestIgnoreEndOfSequence;
     lane.position = prompt.size();
-    lane.pages = pageRange(firstPage, static_cast<uint32_t>((prompt.size() + kBudget + kRows + kv::kPageTokens - 1) /
-                                                           kv::kPageTokens));
+    lane.pages = pageRange(firstPage, requestPages(prompt.size() + kBudget));
     firstPage += static_cast<uint32_t>(lane.pages.size());
     beginCold(executor, lane.request, index);
     const ModelStepResult prefilled = prefillChunk(executor, lane.request.id, 0, lane.request.prompt, lane.pages);
@@ -7370,7 +7693,8 @@ void requireStepScratchComesBackWhole(model::Runtime &executor, const metal::Met
 
 int main(int argc, char **argv) {
   try {
-    bool imagesOnly = false, warmupEosOnly = false, prefillGroupsOnly = false, spillOnly = false, siblingsOnly = false;
+    bool imagesOnly = false, warmupEosOnly = false, prefillGroupsOnly = false, spillOnly = false, siblingsOnly = false,
+         thinkingOnly = false;
     SpillOptions spill;
     kv::Format format = kv::Format::Int8;
     ops::GdnStateFormat stateFormat = ops::GdnStateFormat::Float32;
@@ -7407,7 +7731,8 @@ int main(int argc, char **argv) {
     // follow their routes the states captured inside commands
     // (requireStatesCapturedInsideCommands), every expert tile on the staged
     // tile (BackendInstrumentation::stageExpertTiles), then stop: production's
-    // expert tiles stay every other check's.
+    // expert tiles stay every other check's. --thinking-only: the thinking
+    // budget's checks on the runtime's own requests, then stop.
     model::ModelLoadOptions loadOptions;
     if (argc < 3)
       fail("usage: model-runtime-oracle METALLIB MODEL_ROOT [--kv-format int8|bf16|nvfp4] [--state-format fp32|bf16] "
@@ -7415,7 +7740,7 @@ int main(int argc, char **argv) {
            "[--ane-ffn-share SHARE] [--ane-ffn-fault EVALUATION] [--weights original|auto] [--ple-memory SIZE] "
            "[--expert-memory SIZE] [--max-context TOKENS] [--lanes N] [--spill-tokens N] [--spill-window PAGES] "
            "[--spill-buffers 1|2] [--images-only | --warmup-eos-only | --prefill-groups-only | --spill-only | "
-           "--siblings-only]");
+           "--siblings-only | --thinking-only]");
     for (int i = 3; i < argc; ++i) {
       const std::string_view option(argv[i]);
       if (option == "--images-only") imagesOnly = true;
@@ -7423,6 +7748,7 @@ int main(int argc, char **argv) {
       else if (option == "--prefill-groups-only") prefillGroupsOnly = true;
       else if (option == "--spill-only") spillOnly = true;
       else if (option == "--siblings-only") siblingsOnly = true;
+      else if (option == "--thinking-only") thinkingOnly = true;
       else if ((option == "--spill-tokens" || option == "--spill-window" || option == "--spill-buffers") &&
                i + 1 < argc) {
         const char *value = argv[++i];
@@ -7837,6 +8163,18 @@ int main(int argc, char **argv) {
                    "whole)\n";
       return 0;
     }
+    if (thinkingOnly) {
+      requireThinkingBudgetClosesThinking(executor);
+      requireThinkingBudgetKeepsLookupChains(executor);
+      requireConstrainedThinkingEndWaitsForItsMask(executor);
+      requireSelfOpeningThinkingBudgetCapsEveryBlock(executor);
+      requireHeaderThinkingBudget(executor);
+      requireThinkingEndVerifiesItsTokens(executor, model);
+      std::cout << "PASS model-runtime-oracle scope=thinking-only model=" << model.name()
+                << " (thinking budgets close, keep lookup chains, wait for a mask, cap blocks a model opens "
+                   "itself or at a header, and verify their end)\n";
+      return 0;
+    }
     // A natural token pattern: a run of zero tokens can make the target select
     // a stop token right after prefill, which leaves no decode cycle to test.
     std::vector<uint32_t> prompt128(128);
@@ -7949,6 +8287,7 @@ int main(int argc, char **argv) {
     requireThinkingBudgetKeepsLookupChains(executor);
     requireConstrainedThinkingEndWaitsForItsMask(executor);
     requireSelfOpeningThinkingBudgetCapsEveryBlock(executor);
+    requireHeaderThinkingBudget(executor);
     requireCyclesVerifyTheirOutputLeft(executor);
     requireConstrainedFirstTokensKeepTheirLanes(executor);
     requireThinkingEndVerifiesItsTokens(executor, model);
@@ -7961,6 +8300,8 @@ int main(int argc, char **argv) {
     requireCaptureInsideItsPathMatchesExactRows(executor, states, samplingSeedTokens);
     requireCacheHitMatchesCold(executor, samplingSeedTokens, model.descriptor.capabilities.vocabularySize,
                                exactCachedStates);
+    requireWindowedRestoreMatchesCold(executor, kvLayout, samplingSeedTokens,
+                                      model.descriptor.capabilities.vocabularySize);
     requireReplyStateMatchesCold(executor, states, samplingSeedTokens, model.descriptor);
     requirePrefillGroupMatchesItsChunks(executor, pages, states, samplingSeedTokens,
                                         model.descriptor.hasVision());

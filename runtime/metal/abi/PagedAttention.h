@@ -40,14 +40,18 @@ static_assert(SPLASH_ATTENTION_TILE_ROWS == 8, "a tile's parts divide its eight 
 // row reads only the `window` keys before it where that is nonzero
 // (ops::PagedAttention's compiled geometries hold the last two as one, of a
 // window); and its reduce multiplies each query head's rows by the head's
-// output gate, GATED, or adds the layer's learned sink of each query head,
-// SINKS, a reduce whose name then ends in _sinks.
-#define SPLASH_ATTENTION_DENSE_GEOMETRIES(X) \
-  X(, 4, 6, 256, 0, GATED)                   \
-  X(_kv2_g8, 2, 8, 256, 0, GATED)            \
-  X(_kv2_g16, 2, 16, 256, 0, GATED)          \
-  X(_kv4_g8_d128, 4, 8, 128, 0, SINKS)       \
-  X(_kv4_g8_d128_w512, 4, 8, 128, 512, SINKS)
+// output gate, which a projection row holds after the head's queries, GATED,
+// or after every query head's queries, in the heads' order,
+// GATES_AFTER_QUERIES (Muse Glimmer's), or adds the layer's learned sink of
+// each query head, SINKS, a reduce whose name then ends in _sinks.
+#define SPLASH_ATTENTION_DENSE_GEOMETRIES(X)               \
+  X(, 4, 6, 256, 0, GATED)                                 \
+  X(_kv2_g8, 2, 8, 256, 0, GATED)                          \
+  X(_kv2_g16, 2, 16, 256, 0, GATED)                        \
+  X(_kv4_g8_d128, 4, 8, 128, 0, SINKS)                     \
+  X(_kv4_g8_d128_w512, 4, 8, 128, 512, SINKS)              \
+  X(_kv2_g16_d128, 2, 16, 128, 0, GATES_AFTER_QUERIES)     \
+  X(_kv2_g16_d128_w2047, 2, 16, 128, 2047, GATES_AFTER_QUERIES)
 
 // A prompt chunk's attention over every page of its history
 // (kernels/common/chunk_attention_tile.h): a sequence's fused rows, a row of

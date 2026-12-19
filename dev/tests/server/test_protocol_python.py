@@ -139,6 +139,22 @@ def example_progress_request():
     return replace(example_request(), flags=p.RequestFlag.RETURN_PROGRESS)
 
 
+def example_video_request():
+    """An image, then a video's two groups of two frames, 4x8 patches pooled
+    into two tokens each, as protocol_test.cpp's: the frame counts follow the
+    thinking tokens. (Its patches' side is not on the wire.)"""
+    image = p.ImageSpan(1, 1, 2, 2, 0x1111222233334444, 0x5555666677778888)
+    group = p.ImageSpan(
+        3, 2, 4, 8, 0x0102030405060708, 0x1112131415161718, frames=2, pool=2
+    )
+    second = replace(group, offset=6, digest_lo=0x2122232425262728)
+    return replace(
+        example_request(),
+        prompt_tokens=array("I", (7, 3, 9, 4, 4, 8, 4, 4, 6)),
+        image_spans=(image, group, second),
+    )
+
+
 def client_messages():
     return {
         "request": example_request(),
@@ -147,6 +163,7 @@ def client_messages():
         "request_score": example_score_request(),
         "request_ignore_eos": example_ignore_eos_request(),
         "request_progress": example_progress_request(),
+        "request_video": example_video_request(),
         "cancel": p.CancelFrame(91),
         # Mask row 1 forces two tokens after its path, row 2 one.
         "mask_response": p.MaskResponseFrame(
@@ -359,6 +376,46 @@ class ProtocolPythonTests(unittest.TestCase):
             code,
             lambda: decode_event(native_peer.serialize_event(event)),
         )
+
+    def test_a_video_group_is_a_span_of_two_frames(self):
+        """A video's group, two frames pooled 2x2, carries its frame count
+        after the thinking tokens; a request of images alone carries none,
+        and its bytes are as before."""
+        video = example_video_request()
+        data = p.serialize_message(video)
+        ((message, _raw),) = native_peer.ClientFrameReader().feed(data)
+        self.assertEqual(message, video)
+        self.assertEqual(video.image_spans[1].pixel_bytes, 2 * 4 * 16 * 8 * 16 * 3)
+        images = replace(video, image_spans=video.image_spans[:1])
+        self.assertEqual(
+            len(data) - len(p.serialize_message(images)),
+            2 * p._IMAGE_SPAN.size + 4 * 3,
+        )
+        image = example_image_request()
+        self.assertEqual(
+            p.serialize_message(image).hex(), read_golden()["request_image"].hex()
+        )
+        group = video.image_spans[1]
+        for change in (
+            {"frames": 3},
+            {"frames": 2, "pool": 1},
+            {"frames": 1, "pool": 2},
+            {"tokens": 8},
+            {"grid_width": 6, "tokens": 1},
+        ):
+            spans = (
+                video.image_spans[0],
+                replace(group, **change),
+                video.image_spans[2],
+            )
+            with self.subTest(change=change):
+                self.assert_protocol_error(
+                    p.FailureClass.REQUEST_ERROR,
+                    p.IssueCode.INVALID_COUNT,
+                    lambda spans=spans: p.serialize_message(
+                        replace(video, image_spans=spans)
+                    ),
+                )
 
     def test_client_frames_match_golden(self):
         golden = read_golden()
@@ -1073,14 +1130,22 @@ class ProtocolPythonTests(unittest.TestCase):
         # A thinking budget with a start opens thinking again after text.
         returns = replace(request, flags=p.RequestFlag.THINKING_RETURNS)
         self.assertEqual(decode_client(p.serialize_message(returns)), returns)
+        # ... at a header, whose recipient is the start's token before its
+        # last.
+        header = replace(
+            request,
+            flags=p.RequestFlag.THINKING_RETURNS | p.RequestFlag.THINKING_HEADER,
+        )
+        self.assertEqual(decode_client(p.serialize_message(header)), header)
         # An undefined bit, ignoring end-of-sequence where a grammar or
         # scoring decides the output, thinking strictly there or without a
-        # thinking budget, or opening thinking again without a budget's
-        # start, fails the request.
+        # thinking budget, opening thinking again without a budget's start,
+        # or at a header without opening it again or with a start of one
+        # token, fails the request.
         cases = (
             [
                 (replace(request, flags=flags), p.IssueCode.INVALID_ENUM_VALUE)
-                for flags in (1 << 4, 1 << 31, 0xFFFFFFFF, True, -1, 1 << 32, 1.0)
+                for flags in (1 << 6, 1 << 31, 0xFFFFFFFF, True, -1, 1 << 32, 1.0)
             ]
             + [
                 (replace(base, flags=flag), p.IssueCode.INVALID_CONSTRAINT)
@@ -1099,6 +1164,20 @@ class ProtocolPythonTests(unittest.TestCase):
             + [
                 (replace(returns, thinking_budget=budget), p.IssueCode.INVALID_COUNT)
                 for budget in (None, p.ThinkingBudget(4096, (248069,), 248069))
+            ]
+            + [
+                (
+                    replace(header, flags=p.RequestFlag.THINKING_HEADER),
+                    p.IssueCode.INVALID_COUNT,
+                )
+            ]
+            + [
+                (replace(header, thinking_budget=budget), p.IssueCode.INVALID_COUNT)
+                for budget in (
+                    None,
+                    p.ThinkingBudget(4096, (248069,), 248069),
+                    p.ThinkingBudget(4096, (248069,), 248069, (200008,)),
+                )
             ]
         )
         for invalid, code in cases:

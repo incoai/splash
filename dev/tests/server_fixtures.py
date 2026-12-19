@@ -35,7 +35,7 @@ from server import frontend as request_frontend
 from server import protocol as wire
 from server import runtime as engine_runtime
 from server import server as api
-from server.chat_format import FLINT, INKLING2, QWEN
+from server.chat_format import FLINT, INKLING2, MUSE_GLIMMER, QWEN
 from server.chat_templates import ChatTemplates
 from server.dialects import responses as responses_dialect
 from server.lru import LRUCache
@@ -48,11 +48,13 @@ FOREVER = math.inf
 # (QwenTargetDimensions::nativeContextTokens).
 NATIVE_CONTEXT = 262144
 # The vocabulary and stop tokens the engine of each chat format's targets
-# announces in Ready (runtime/model/Qwen3_8.hpp, Flint.hpp, Inkling2Loop.hpp).
+# announces in Ready (runtime/model/Qwen3_8.hpp, Flint.hpp, Inkling2Loop.hpp,
+# MuseGlimmer.hpp).
 ENGINE_TOKENS = {
     QWEN: (248_320, (248_044, 248_046)),
     FLINT: (150_144, (150_001, 150_003, 150_005, 150_018)),
     INKLING2: (201_024, (200_006,)),
+    MUSE_GLIMMER: (202_048, (200_001, 200_008)),
 }
 
 
@@ -232,6 +234,9 @@ class FakeTokenizer:
         "{%- if add_generation_prompt %}{{- '<|im_start|>assistant\\n' }}{%- endif %}"
     )
 
+    # It has no BOS, as Qwen's has none.
+    bos_token_id = None
+
     def apply_chat_template(self, messages, **kwargs):
         self.templates.append((messages, kwargs))
         rendered = ""
@@ -334,11 +339,13 @@ class PassthroughStreamer:
         pass
 
     @staticmethod
-    def count_reasoning_tokens(_chat_format, _thinking, _tool_calls=False):
+    def count_reasoning_tokens(
+        _chat_format, _thinking, _tool_calls=False, _answering=False
+    ):
         return 0
 
     @staticmethod
-    def reasoning_open(_chat_format, _thinking, _tool_calls=False):
+    def reasoning_open(_chat_format, _thinking, _tool_calls=False, _answering=False):
         return False
 
 

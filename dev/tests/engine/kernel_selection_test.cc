@@ -222,12 +222,12 @@ public:
     });
   }
   // A layer's q/k norms and RoPE (PagedAttention::addProjection) for norms
-  // stored as F32 or as bf16.
+  // stored as F32 or as bf16, of the family's epsilon.
   void queryKeyNorms(const std::string &where, uint32_t queryHeads, kv::Layout layout, AttentionVariant variant,
-                     bool float32) {
+                     bool float32, double epsilon) {
     encode(where, true, [&](metal::CommandGraph &graph) {
       const metal::MetalBuffer &b = buffer_;
-      const ops::NormWeights norms{b, float32};
+      const ops::NormWeights norms{b, float32, epsilon};
       const std::array sequences{PagedAttention::chunkParams(0, kv::kPageTokens, kv::kPageTokens, 1)};
       const LaneTable tables = laneTable({std::array{b}});
       PagedAttention::addProjection(graph, b, norms, norms, variant.rotated ? b : metal::MetalBuffer{},
@@ -1167,7 +1167,7 @@ void attentionPlans(Golden &golden, const std::string &name, const ExecutionPlan
         if (library)
           for (const bool float32 : test::normsOfFamilies(ofFamily))
             library->queryKeyNorms(name + " " + f + " " + variant + (float32 ? " f32" : " bf16") + " norms",
-                                   family.attentionQueryHeads, layout, v, float32);
+                                   family.attentionQueryHeads, layout, v, float32, family.rmsEpsilon);
       }
       workspace.add(fmt + " prefill chunk: " + attempt([&] {
                       return describe(plans.sequenceAttentionWorkspace(family.attentionQueryHeads, layout));

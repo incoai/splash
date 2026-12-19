@@ -66,6 +66,7 @@ void HyperConnection::addNorm(metal::CommandGraph &graph, metal::MetalBuffer str
   if (shape.streams != HYPER_CONNECTION_MAXIMUM_STREAMS || !hyper_connection_norm_compiled(shape.hidden))
     throw std::invalid_argument("no hyper-connection norm kernel for the shape");
   if (!norm.float32) throw std::invalid_argument("the hyper-connection norm is not F32");
+  requireDefaultEpsilon(norm, "hyper-connection norm");
   const bool injects = static_cast<bool>(inject), combines = static_cast<bool>(branch);
   requireBytes(streams, streamBytes(shape, rows), "hyper-connection streams");
   requireBytes(norm.buffer, norm.bytes(shape.width()), "hyper-connection norm");
@@ -167,6 +168,7 @@ void HyperConnection::addLoopEntry(metal::CommandGraph &graph, const HyperLoopEn
   requireBytes(entry.anchor, streams, "loop entry anchor");
   requireBytes(entry.delta, streams, "loop entry delta");
   if (!entry.exitNorm.float32) throw std::invalid_argument("the loop entry's norm is not F32");
+  requireDefaultEpsilon(entry.exitNorm, "loop entry's norm");
   requireBytes(entry.exitNorm.buffer, gate, "loop entry norm");
   requireBytes(entry.stateGate, gate, "loop entry state gate");
   requireBytes(entry.mixGate, gate, "loop entry mix gate");

@@ -77,6 +77,24 @@ ThinkingCutoffs thinkingCutoffs(std::span<const SamplingPolicy> policies, uint32
   return cutoffs;
 }
 
+// Each lane's excluded token and the tokens before it that its rows'
+// contexts must end with (ExcludedAfterParams), none for a lane that
+// excludes it in every row. Every context ends with the empty start (bit 0).
+ExcludedAfterParams exclusionsAfter(std::span<const SamplingPolicy> policies, uint32_t vocabulary) {
+  ExcludedAfterParams params{};
+  params.vocabulary = vocabulary;
+  for (uint32_t lane = 0; lane < policies.size(); ++lane) {
+    const SamplingPolicy &policy = policies[lane];
+    if (policy.excludedAfter.size() > SPLASH_EXCLUSION_CONTEXT_TOKENS)
+      throw std::invalid_argument("an excluded token follows more tokens than its limit");
+    params.token[lane] = policy.excludedToken;
+    params.length[lane] = static_cast<uint32_t>(policy.excludedAfter.size());
+    params.read[lane] = policy.excludedAfterRead | 1U;
+    std::ranges::copy(policy.excludedAfter, params.after[lane]);
+  }
+  return params;
+}
+
 } // namespace
 
 SamplingWorkspace Sampling::workspace(uint32_t rows) {
@@ -290,15 +308,27 @@ void Sampling::addSelection(metal::CommandGraph &graph, const TargetSamplingPara
                             const TargetRows &rows) const {
   const uint32_t lanes = static_cast<uint32_t>(policies.size());
   // Only a selection with a lane that excludes a token dispatches its
-  // exclusion, before any kernel selects.
+  // exclusion, before any kernel selects; one with a lane that excludes its
+  // token only after the tokens before it (SamplingPolicy::excludedAfter)
+  // dispatches the exclusion that reads its rows' paths, for every lane.
   ExcludedTokenParams excluded{};
   excluded.vocabulary = vocabulary_;
-  bool excludes = false;
+  bool excludes = false, after = false;
   for (uint32_t lane = 0; lane < lanes; ++lane) {
     excluded.token[lane] = policies[lane].excludedToken;
     excludes = excludes || excluded.token[lane] != SPLASH_NO_TOKEN;
+    after = after || (excluded.token[lane] != SPLASH_NO_TOKEN && !policies[lane].excludedAfter.empty());
   }
-  if (excludes)
+  if (after) {
+    // A lane's rows read their tree rows, and its rows after its first their
+    // draft tokens.
+    if (rows.laneCap > 1)
+      requireBytes(buffers.inputTokens, rows.end * sizeof(uint32_t), "verify input token");
+    requireBytes(buffers.treeRows, rows.end * sizeof(TreeRow), "verify tree row");
+    graph.add("decode_sample_exclude_after",
+              {buffers.logits, buffers.laneRows, buffers.inputTokens, buffers.treeRows},
+              exclusionsAfter(policies, vocabulary_), {lanes, 1, 1}, {1, 1, 1});
+  } else if (excludes)
     graph.add("decode_sample_exclude", {buffers.logits, buffers.laneRows}, excluded, {lanes, 1, 1}, {1, 1, 1});
   // Greedy and sampled lanes run their own kernels, each over a grid of a
   // lane's rows by lanes; the groups of the other kind's lanes, and those

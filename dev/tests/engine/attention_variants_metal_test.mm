@@ -29,17 +29,25 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
 
-// The attention variants of the compiled geometry that has them all
-// (ops::PagedAttention, kCompiledAttention): 32 query heads over 4 KV heads of
-// 128 dimensions, without an output gate, with a learned sink per query head,
-// its queries and keys rotated by RoPE of 64 pairs or not (NoPE), and each row
-// attending its whole history or a window of the 512 keys before it. Each runs
-// through the production encoders against an fp64 reference of the K/V its
-// own store wrote.
+// The attention variants of a compiled geometry that has them
+// (ops::PagedAttention, kCompiledAttention): 32 query heads over KV heads of
+// 128 dimensions, its queries and keys rotated by RoPE of 64 pairs or not
+// (NoPE), and each row attending its whole history or a window of the keys
+// before it: Flint's, or where the build names the other (dev/native.mk,
+// attention-variants-kv2) Muse Glimmer's.
+// - Flint: 4 KV heads, no output gate, a learned sink per query head, a
+//   window of the 512 keys before a row, RoPE of theta 1e4, q/k norms of
+//   SPLASH_RMS_EPSILON;
+// - Muse Glimmer: 2 KV heads, an output gate per query head, every head's
+//   gate after every head's queries, and no sinks, a window of 2047 keys, RoPE
+//   of theta 5e5, q/k norms of epsilon 1e-5.
+// Each variant runs through the production encoders against an fp64
+// reference of the K/V its own store wrote.
 
 namespace {
 
@@ -51,10 +59,57 @@ using test::rejects;
 using test::require;
 using test::ulpBf16;
 
-constexpr uint32_t kQueryHeads = 32, kKvHeads = 4, kGroup = kQueryHeads / kKvHeads, kHeadDimension = 128;
-// The geometry among the families' (TestFamilies.hpp): Flint's.
+// What tells the two families' geometries apart: the KV heads, the keys of a
+// window, whether a reduce gates its rows, whether a projection row holds the
+// gates after every query head's queries rather than each head's after its
+// own (ops::CompiledAttention), and whether it adds sinks, the
+// RoPE's theta and the q/k norms' epsilon; the suffixes of its kernels'
+// names: the geometry's, its stores' and its q/k norms' epsilon's; and the
+// splits a sequence of each of checkChunkSplits' three chunks takes on one
+// core: one, whose split writes its rows itself, or, where one split of so
+// few parts would leave the core's resident threadgroups idle, two (a row
+// of two KV heads over a window's 66 pages, and five rows of them over 94).
+struct Family final {
+  uint32_t kvHeads;
+  uint32_t window;
+  bool gated;
+  bool gatesAfterQueries;
+  bool sinks;
+  float theta;
+  double epsilon;
+  std::string_view suffix;
+  std::string_view stores;
+  std::string_view norms;
+  std::array<uint32_t, 3> chunkSplits;
+};
+// Flint's, then Muse Glimmer's; the build names one by its place.
+constexpr std::array kFamilies{
+    Family{4, 512, false, false, true, 1.0e4F, SPLASH_RMS_EPSILON, "_kv4_g8_d128", "_kv4_d128", "", {1, 1, 1}},
+    Family{2, 2047, true, true, false, 5.0e5F, SPLASH_RMS_EPSILON_E5, "_kv2_g16_d128", "_kv2_d128", "_e5",
+           {2, 2, 1}}};
+#ifndef ATTENTION_VARIANTS_FAMILY
+#define ATTENTION_VARIANTS_FAMILY 0
+#endif
+constexpr Family kFamily = kFamilies[ATTENTION_VARIANTS_FAMILY];
+
+constexpr uint32_t kQueryHeads = 32, kKvHeads = kFamily.kvHeads, kGroup = kQueryHeads / kKvHeads,
+                   kHeadDimension = 128;
+// The geometry among the families' (TestFamilies.hpp).
 constexpr test::AttentionGeometry kGeometry{kQueryHeads, kKvHeads, kHeadDimension, kv::Reads::EveryPage};
-constexpr uint32_t kWindow = 512, kRotaryPairs = kHeadDimension / 2;
+constexpr uint32_t kWindow = kFamily.window, kRotaryPairs = kHeadDimension / 2;
+// The parts a decode tile of the geometry's group runs in.
+constexpr uint32_t kParts = SPLASH_ATTENTION_TILE_PARTS(kGroup);
+// A packed projection row: each query head's queries and, gated, its gate
+// after them, or every head's gate after every head's queries, then the K
+// heads and the V heads: a query head's queries kQueryStride apart, the K
+// heads from kQueryWidth on.
+constexpr uint32_t kQueryStride = (kFamily.gated && !kFamily.gatesAfterQueries ? 2 : 1) * kHeadDimension;
+constexpr uint32_t kQueryWidth = (kFamily.gated ? 2 : 1) * kQueryHeads * kHeadDimension;
+constexpr uint32_t kPackedWidth = kQueryWidth + 2 * kKvHeads * kHeadDimension;
+// The column of query head `head`'s gate in a packed row.
+constexpr uint32_t gateColumn(uint32_t head) {
+  return kFamily.gatesAfterQueries ? (kQueryHeads + head) * kHeadDimension : head * kQueryStride + kHeadDimension;
+}
 constexpr uint32_t kPageTokens = kv::kPageTokens;
 // A lane of the narrow cap's rows (a decode lane of up to eight), one
 // attention tile.
@@ -70,7 +125,7 @@ constexpr ops::AttentionVariant kWhole{.rotated = false, .windowTokens = 0};
 // leaves its rows' outputs tiny but exact: query head h takes kSinks[h % 4]
 // and a quarter for each four heads before it, so that each head's sink is
 // its own and a row that takes another head's, of its group or of another
-// group, shows.
+// group, shows. A geometry without sinks binds none.
 constexpr std::array kSinks{-9.0f, 0.0f, 12.4f, 60.0f};
 float sinkOf(uint32_t head) {
   return kSinks[head % kSinks.size()] + 0.25f * float(head / kSinks.size());
@@ -189,10 +244,11 @@ Case makeCase(metal::MetalBackend &backend, kv::Format format, bool int8Queries,
   const std::vector<uint32_t> ids = HostKvExtents::mixedPages(spread, allPages, histories[0] + rows + lanes);
   Case data{layoutOf(format), variant, int8Queries, lanes, rows, histories,
             HostKvExtents(backend, layoutOf(format, kLayer + 1), spread.extentPages, spread.extents),
-            {}, {}, {}, 0, zeroed(backend, kQueryHeads * sizeof(float))};
+            {}, {}, {}, 0, kFamily.sinks ? zeroed(backend, kQueryHeads * sizeof(float)) : metal::MetalBuffer{}};
   data.layer = data.pool.layer(kLayer);
   data.parts = backend.capabilities().gpuClass() != GpuClass::Apple9;
-  for (uint32_t head = 0; head < kQueryHeads; ++head) contents<float>(data.sinks)[head] = sinkOf(head);
+  for (uint32_t head = 0; kFamily.sinks && head < kQueryHeads; ++head)
+    contents<float>(data.sinks)[head] = sinkOf(head);
   const bool quantized = format == kv::Format::Int8;
   const uint32_t nan = ids.back();
   for (uint32_t tensor = SPLASH_KV_KEYS; tensor <= SPLASH_KV_VALUE_SCALES; ++tensor) {
@@ -250,7 +306,10 @@ Case makeCase(metal::MetalBackend &backend, kv::Format format, bool int8Queries,
 // rows per KV head: queries [lane][KV head][row][query head in group]
 // [dimension], keys [lane][KV head][row][dimension], values [lane][KV head]
 // [dimension][row]; and the attention's output, the out-projection's input
-// rows [lane][row][query head][dimension].
+// rows [lane][row][query head][dimension]. A gated geometry's reduce reads
+// each row's gates in its packed projection row, [lane][row] (kPackedWidth):
+// +inf, whose sigmoid is 1, unless a check sets them, so that a row's output
+// is its attention row; another geometry has no packed rows.
 struct Staging final {
   uint32_t first;
   uint32_t rows;
@@ -259,6 +318,7 @@ struct Staging final {
   // Each lane's rows of the command, lane after lane (SplashLaneRows), and the
   // splits of a decode step's lanes as the device lists them.
   metal::MetalBuffer layout, splits;
+  metal::MetalBuffer packed;
 
   [[nodiscard]] uint64_t queryIndex(uint32_t lane, uint32_t head, uint32_t row, uint32_t dimension) const {
     return (((uint64_t{lane} * kKvHeads + head / kGroup) * stride + row) * kGroup + head % kGroup) * kHeadDimension +
@@ -266,6 +326,10 @@ struct Staging final {
   }
   [[nodiscard]] uint64_t outputIndex(uint32_t lane, uint32_t head, uint32_t row, uint32_t dimension) const {
     return ((uint64_t{lane} * rows + row) * kQueryHeads + head) * kHeadDimension + dimension;
+  }
+  // The gate of the output element at outputIndex of the same arguments.
+  [[nodiscard]] uint64_t gateIndex(uint32_t lane, uint32_t head, uint32_t row, uint32_t dimension) const {
+    return (uint64_t{lane} * rows + row) * kPackedWidth + gateColumn(head) + dimension;
   }
 };
 
@@ -279,7 +343,12 @@ Staging stage(metal::MetalBackend &backend, const Case &data, uint32_t first, ui
                   zeroed(backend, kvElements * kGroup * 2),
                   zeroed(backend, kvElements * kGroup * 2),
                   zeroed(backend, uint64_t{data.lanes} * sizeof(SplashLaneRows)),
-                  zeroed(backend, sizeof(SplashAttentionSplits))};
+                  zeroed(backend, sizeof(SplashAttentionSplits)),
+                  {}};
+  if (kFamily.gated) {
+    staging.packed = zeroed(backend, uint64_t{data.lanes} * rows * kPackedWidth * 2);
+    std::fill_n(contents<uint16_t>(staging.packed), uint64_t{data.lanes} * rows * kPackedWidth, uint16_t{0x7F80});
+  }
   for (uint32_t lane = 0; lane < data.lanes; ++lane) {
     contents<SplashLaneRows>(staging.layout)[lane] = {lane * rows, rows};
     for (uint32_t row = 0; row < rows; ++row) {
@@ -298,6 +367,17 @@ Staging stage(metal::MetalBackend &backend, const Case &data, uint32_t first, ui
     }
   }
   return staging;
+}
+
+// Gates of its own for each output element of a staging's rows of `lanes`
+// lanes, between -3 and 3, where the geometry has gates.
+void setGates(const Staging &staging, uint32_t lanes) {
+  if (!kFamily.gated) return;
+  for (uint32_t row = 0; row < lanes * staging.rows; ++row)
+    for (uint32_t head = 0; head < kQueryHeads; ++head)
+      for (uint32_t dimension = 0; dimension < kHeadDimension; ++dimension)
+        contents<uint16_t>(staging.packed)[staging.gateIndex(0, head, row, dimension)] =
+            floatToBf16(float(int((row * 7919 + head * 104729 + dimension * 31) % 1999) - 999) / 333.0f);
 }
 
 // The first key a row at `position` attends.
@@ -330,7 +410,8 @@ StoredKv stored(const Case &data, uint32_t lane, uint32_t first, uint32_t end) {
 
 // The fp64 attention of a lane's row (its position after the lane's
 // history) and query head over the stored K/V of its window, or its whole
-// history, and the head's sink: a key with no value. `mass` is the sum of
+// history, and the head's sink where the geometry has them: a key with no
+// value, a logit below every score without. `mass` is the sum of
 // each key's weight times its value's magnitude, which bounds the error of
 // the kernels' bf16 probabilities. With INT8 queries the reference's queries
 // are the kernel's codes times their row's scale (test::int8Block).
@@ -339,10 +420,14 @@ struct Reference final {
   std::array<double, kHeadDimension> mass{};
 };
 
+double sinkLogit(const Case &data, uint32_t head) {
+  return kFamily.sinks ? contents<float>(data.sinks)[head] : -INFINITY;
+}
+
 Reference reference(const Case &data, const StoredKv &kv, uint32_t lane, uint32_t row, uint32_t head) {
   const uint32_t position = data.histories[lane] + row, kvHead = head / kGroup;
   const uint32_t start = windowStart(data.variant, position);
-  const double sink = contents<float>(data.sinks)[head];
+  const double sink = sinkLogit(data, head);
   std::array<double, kHeadDimension> queries{};
   for (uint32_t dimension = 0; dimension < kHeadDimension; ++dimension)
     queries[dimension] = query(lane, head, row, dimension);
@@ -477,8 +562,9 @@ ops::AttentionPlan planOf(const Case &data, const Staging &staging, ops::StepKin
 // libraries' store of staged rows, test::addStagedStore), then the attention
 // as the runtime encodes it after the q/k projection, a verify's over its
 // tree rows where it has them, into `output` (every row into the staging's
-// output rows unless it says otherwise; the geometry reads no packed row).
-// Returns the input the attention prepared with the graph.
+// output rows unless it says otherwise, gated by the staging's packed rows
+// where the geometry has gates). Returns the input the attention prepared
+// with the graph.
 std::pair<metal::CommandGraph, ops::PreparedInput> encode(const Case &data, const Staging &staging,
                                                           const ops::AttentionPlan &plan,
                                                           const metal::MetalBuffer &partials,
@@ -494,7 +580,8 @@ std::pair<metal::CommandGraph, ops::PreparedInput> encode(const Case &data, cons
   const ops::PreparedInput prepared =
       ops::PagedAttention::addAttention(graph, plan, staging.queries, partials, statistics, sequences, data.tables,
                                         histories, rows,
-                                        output ? *output : ops::AttentionOutputRows{{}, staging.output}, data.sinks);
+                                        output ? *output : ops::AttentionOutputRows{staging.packed, staging.output},
+                                        data.sinks);
   return {std::move(graph), prepared};
 }
 
@@ -506,56 +593,67 @@ std::pair<metal::CommandGraph, ops::PreparedInput> encode(const Case &data, cons
 // its own law (chunkSplits) and takes a thread per dimension and the sinks in
 // its split too, a dispatch for each pass of its longest history, which writes
 // the rows of each sequence of one split: a reduce follows for each other.
+// Whatever writes the rows binds the packed rows of a geometry with gates,
+// the output rows in their place for one without, and the sinks of one with
+// them last.
 void checkPlan(const Case &data, const Staging &staging, const ops::AttentionPlan &plan,
                const metal::CommandGraph &graph, ops::StepKind step) {
-  const std::string window = data.variant.windowTokens ? "_w" + std::to_string(data.variant.windowTokens) : "";
+  const std::string suffix = std::string(kFamily.suffix) +
+                             (data.variant.windowTokens ? "_w" + std::to_string(data.variant.windowTokens) : "");
+  const std::string sinks = kFamily.sinks ? "_sinks" : "";
   const std::string format(kv::formatFacts(data.layout.format)->kernelPrefix);
+  const metal::MetalBuffer &gates = kFamily.gated ? staging.packed : staging.output;
+  // A writer's bindings from `first` on: the gates and the output rows, and
+  // after `others` more the sinks.
+  const auto writes = [&](const metal::ComputeDispatch &dispatch, size_t first, size_t others) {
+    const size_t bound = first + 2 + others + (kFamily.sinks ? 1 : 0);
+    return dispatch.threadsPerThreadgroup.x == kHeadDimension && dispatch.buffers.size() >= bound &&
+           dispatch.buffers[first].buffer.sameView(gates) &&
+           dispatch.buffers[first + 1].buffer.sameView(staging.output) &&
+           (!kFamily.sinks || dispatch.buffers[bound - 1].buffer.sameView(data.sinks));
+  };
   require(plan.chunk == (step == ops::StepKind::Prefill && data.parts), "a step attends in the other kernels");
   if (plan.chunk) {
     const auto &chunk = graph.dispatches();
-    require(plan.sinks &&
-                plan.splitPipeline() == "attention_" + (data.int8Queries ? std::string("q8q") : format) +
-                                            "_chunk_kv4_g8_d128" + window &&
-                plan.reducePipeline() == "attention_chunk_reduce_kv4_g8_d128" + window + "_sinks",
+    require(plan.sinks == kFamily.sinks &&
+                plan.splitPipeline() ==
+                    "attention_" + (data.int8Queries ? std::string("q8q") : format) + "_chunk" + suffix &&
+                plan.reducePipeline() == "attention_chunk_reduce" + suffix + sinks,
             "a chunk's plan names another variant's kernels");
     uint32_t passes = 1;
     for (const ops::AttentionPlan::Sequence &sequence : plan.sequences()) passes = std::max(passes, sequence.passes);
     for (uint32_t pass = 1; pass <= passes; ++pass)
       require(chunk.size() > pass && chunk[pass].pipelineName == plan.splitPipeline() &&
-                  chunk[pass].threadsPerThreadgroup.x == kHeadDimension && chunk[pass].buffers.size() == 7 &&
-                  chunk[pass].buffers[4].buffer.sameView(staging.output) &&
-                  chunk[pass].buffers[6].buffer.sameView(data.sinks),
-              "a chunk's split binds no output rows or no sinks");
+                  writes(chunk[pass], 3, 1) && chunk[pass].buffers.size() == (kFamily.sinks ? 7U : 6U),
+              "a chunk's split binds no output rows, or not the geometry's gates or sinks");
     size_t next = 1 + passes;
     for (const ops::AttentionPlan::Sequence &sequence : plan.sequences()) {
       require(!data.variant.windowTokens || sequence.splits <= kv::windowAttentionPages(kWindow),
               "a windowed chunk takes more splits than its window's pages");
       if (sequence.splits == 1) continue;
       require(chunk.size() > next && chunk[next].pipelineName == plan.reducePipeline() &&
-                  chunk[next].threadsPerThreadgroup.x == kHeadDimension &&
-                  chunk[next].buffers.size() == 6 && chunk[next].buffers[5].buffer.sameView(data.sinks),
-              "a chunk's sequence of several splits has no reduce with the sinks");
+                  writes(chunk[next], 2, 1) && chunk[next].buffers.size() == (kFamily.sinks ? 6U : 5U),
+              "a chunk's sequence of several splits has no reduce with the geometry's gates or sinks");
       ++next;
     }
     require(chunk.size() == next, "a reduce follows a sequence of one split");
     return;
   }
-  require(plan.sinks &&
+  require(plan.sinks == kFamily.sinks &&
               plan.splitPipeline() ==
-                  "attention_" + (data.int8Queries ? std::string("q8q") : format) + "_split_kv4_g8_d128" + window &&
-              plan.reducePipeline() == "attention_reduce_kv4_g8_d128" + window + "_sinks",
+                  "attention_" + (data.int8Queries ? std::string("q8q") : format) + "_split" + suffix &&
+              plan.reducePipeline() == "attention_reduce" + suffix + sinks,
           "the plan names another variant's kernels");
   const bool listed = step == ops::StepKind::Decode && data.lanes > 1;
   const auto &dispatches = graph.dispatches();
   const size_t split = listed ? 2 : 1, reduce = split + 1;
   require(plan.stepSplits().has_value() == listed && dispatches.size() == reduce + 1 &&
-              dispatches[0].pipelineName == "test_staged_kv_store_" + format + "_kv4_d128" &&
+              dispatches[0].pipelineName == "test_staged_kv_store_" + format + std::string(kFamily.stores) &&
               dispatches[0].threadsPerThreadgroup.x == kHeadDimension &&
-              dispatches[reduce].threadsPerThreadgroup.x == kHeadDimension &&
-              dispatches[reduce].buffers.size() == (listed ? 9 : 8) &&
-              dispatches[reduce].buffers[3].buffer.sameView(staging.output) &&
-              dispatches[reduce].buffers[7].buffer.sameView(data.sinks),
-          "the store and reduce run a thread per dimension, the reduce with the sinks");
+              // The table's input and sums and the layout lie between the rows and the sinks.
+              writes(dispatches[reduce], 2, 3) &&
+              dispatches[reduce].buffers.size() == 7U + (kFamily.sinks ? 1 : 0) + (listed ? 1 : 0),
+          "the store and reduce run a thread per dimension, the reduce with the geometry's gates or sinks");
   require(listed ? dispatches[1].pipelineName == "attention_step_splits" &&
                        dispatches[split].indirectThreadgroups.buffer.sameView(staging.splits) &&
                        dispatches[split].buffers.back().buffer.sameView(staging.splits) &&
@@ -663,7 +761,7 @@ Reference treeReference(const Case &data, const StoredKv &kv, uint32_t lane, con
   for (uint32_t token = windowStart(data.variant, history + uint32_t(path.size()) - 1); token < history; ++token)
     tokens.push_back(token);
   for (const uint32_t on : path) tokens.push_back(history + on);
-  const double sink = contents<float>(data.sinks)[head];
+  const double sink = sinkLogit(data, head);
   std::array<double, kHeadDimension> queries{};
   for (uint32_t dimension = 0; dimension < kHeadDimension; ++dimension)
     queries[dimension] = query(lane, head, row, dimension);
@@ -854,19 +952,21 @@ void checkSplitCounts(metal::MetalBackend &backend, kv::Format format, bool int8
                                  .block_list = 0};
         ops::placeTiles(params, lane, lane, 1);
       }
-      const SplashAttentionSplits listed = ops::listSplits(params, kKvHeads, 1);
+      const SplashAttentionSplits listed = ops::listSplits(params, kKvHeads, kParts);
       metal::CommandGraph graph;
       // Without tree rows the split binds another buffer in their place.
       graph.add(plan.splitPipeline(), {staging.queries, partials, statistics, partials, staging.layout}, params,
-                {kKvHeads, data.lanes * splits, 1});
+                {kKvHeads, uint64_t{data.lanes} * splits * kParts, 1});
       graph.alsoBind(listed);
       graph.addresses(data.tables);
-      // The ungated plain reduce reads no packed row and writes no table, so
-      // the output rows take those bindings too.
-      graph.add(plan.reducePipeline(),
-                {partials, statistics, staging.output, staging.output, staging.output, staging.output, staging.layout,
-                 data.sinks},
-                params, {kKvHeads, kLaneRows * kGroup, data.lanes}, {kHeadDimension, 1, 1});
+      // The plain reduce writes no table, and an ungated one reads no packed
+      // row, so the output rows take those bindings too.
+      metal::BufferList reduce{partials,       statistics,     kFamily.gated ? staging.packed : staging.output,
+                               staging.output, staging.output, staging.output,
+                               staging.layout};
+      if (kFamily.sinks) reduce.push_back(data.sinks);
+      graph.add(plan.reducePipeline(), std::move(reduce), params, {kKvHeads, kLaneRows * kGroup, data.lanes},
+                {kHeadDimension, 1, 1});
       graph.alsoBind(listed);
       static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
       checkOutput(data, staging, describe(data, "lanes") + " of " + std::to_string(splits) + " splits");
@@ -874,7 +974,7 @@ void checkSplitCounts(metal::MetalBackend &backend, kv::Format format, bool int8
   };
   // 85 of three lanes are as many as a dispatch lists.
   constexpr std::array<uint32_t, 9> laneCounts{1, 2, 3, 7, 17, 18, 19, 32, SPLASH_ATTENTION_DISPATCH_SPLITS / 3};
-  counts(makeCase(backend, format, int8Queries, kWindowed, 3, kLaneRows, {4097, 515, 10000}), laneCounts);
+  counts(makeCase(backend, format, int8Queries, kWindowed, 3, kLaneRows, {4097, kWindow + 3, 10000}), laneCounts);
   std::array<uint32_t, kv::kAttentionMaximumSplits> every{};
   std::iota(every.begin(), every.end(), 1U);
   counts(makeCase(backend, format, int8Queries, kWindowed, 1, kLaneRows, {4103}), every);
@@ -883,9 +983,11 @@ void checkSplitCounts(metal::MetalBackend &backend, kv::Format format, bool int8
 }
 
 // A prompt chunk in parts gives the reference in any number of splits: on GPUs
-// of one to eighty cores, whose counts the plan picks, from one, whose
-// split writes the rows itself, to one a page.
+// of one to eighty cores, whose counts the plan picks, from the family's on
+// one core (Family::chunkSplits: one, whose split writes the rows itself, or
+// two) to one a page.
 void checkChunkSplits(metal::MetalBackend &backend, kv::Format format, bool int8Queries) {
+  uint32_t chunk = 0;
   for (const auto &[variant, history, rows] :
        {std::tuple{kWindowed, 4103U, 1U}, std::tuple{kWhole, 3000U, 5U}, std::tuple{kWhole, 200U, 24U}}) {
     Case data = makeCase(backend, format, int8Queries, variant, 1, rows, {history});
@@ -901,7 +1003,10 @@ void checkChunkSplits(metal::MetalBackend &backend, kv::Format format, bool int8
       run(backend, data, staging, plan);
       checkOutput(data, staging, describe(data, "chunk") + " of " + std::to_string(counts.back()) + " splits");
     }
-    require(counts.front() == 1 && counts.size() > 1, "a chunk's split counts do not follow the cores");
+    require(counts.front() == kFamily.chunkSplits[chunk] && counts.size() > 1,
+            "a chunk's split counts do not follow the cores: " + std::to_string(counts.front()) + " on one, of chunk " +
+                std::to_string(chunk));
+    ++chunk;
   }
   std::cout << "chunk split counts: " << formatLabel(format, int8Queries) << " on 1 to 80 cores PASS\n";
 }
@@ -1015,6 +1120,82 @@ void checkChunkReferences(metal::MetalBackend &backend, kv::Format format, bool 
   }
 }
 
+// The window's edges, to the key: each row of a lane whose windows begin
+// inside its history, across a page's end, finds the first key of its window
+// 14 above every other score of one query head of the first KV head's, so
+// that the row's output there is that key's value; and the key before its
+// window as far above those of a query head of the second KV head's, of
+// which the output holds nothing. A window one key short loses the first and
+// one key long takes the second, either by nearly the whole of a value. A
+// prompt chunk, each row's window its own within a tile or a part, and a
+// verify lane.
+void checkWindowEdges(metal::MetalBackend &backend, kv::Format format, bool int8Queries) {
+  constexpr uint32_t kHead = 3;
+  for (const bool verify : {false, true}) {
+    const uint32_t rows = verify ? kLaneRows : 21, history = kWindow + (verify ? 60 : 53);
+    const Case data = makeCase(backend, format, int8Queries, kWindowed, 1, rows, {history});
+    for (uint32_t row = 0; row < rows; ++row)
+      for (const uint32_t kvHead : {0U, 1U}) {
+        // The first key of the row's window, and the key before it.
+        const uint32_t token = history + row - kWindow - kvHead;
+        std::array<float, kHeadDimension> along{}, key{};
+        double squared = 0;
+        for (uint32_t d = 0; d < kHeadDimension; ++d) {
+          along[d] = query(0, kvHead * kGroup + kHead, row, d);
+          squared += double(along[d]) * along[d];
+        }
+        for (uint32_t d = 0; d < kHeadDimension; ++d)
+          key[d] = float(14.0 * std::sqrt(double(kHeadDimension)) / squared * along[d]) +
+                   0.2f * unit(seedOf(6, 0, kvHead, token, d));
+        writeToken(data, SPLASH_KV_KEYS, kvHead, token, key);
+      }
+    const Staging staging = stage(backend, data, 0, rows, kPageTokens);
+    const ops::StepKind step = verify ? ops::StepKind::Decode : ops::StepKind::Prefill;
+    run(backend, data, staging, planOf(data, staging, step), {}, step);
+    const std::string what = describe(data, verify ? "verify with keys at its windows' edges"
+                                                   : "prefill with keys at its windows' edges");
+    const double largest = checkOutput(data, staging, what);
+    std::cout << what << ": largest error " << largest << " of its bound PASS\n";
+  }
+}
+
+// A gated reduce multiplies each attention row by the sigmoid of its query
+// head's gate in its packed row: under gates of its own, each output is the
+// row under gates of +inf, its attention row, times its gate's sigmoid, within
+// a bf16 step. A decode step's lanes, whose reduce gates them, and a prompt
+// chunk, which gates the rows of a sequence of one split in its split (on one
+// core) and another's in its reduce.
+void checkGatedRows(metal::MetalBackend &backend, kv::Format format, bool int8Queries, ops::StepKind step,
+                    uint32_t cores) {
+  const bool verify = step == ops::StepKind::Decode;
+  const uint32_t lanes = verify ? 3 : 1, rows = verify ? kLaneRows : 24;
+  Case data = makeCase(backend, format, int8Queries, kWhole, lanes, rows,
+                       verify ? std::vector<uint32_t>{0, 300, 3000} : std::vector<uint32_t>{3000});
+  data.cores = cores;
+  const Staging staging = stage(backend, data, 0, rows, kPageTokens);
+  const ops::AttentionPlan plan = planOf(data, staging, step);
+  const auto outputs = [&] {
+    run(backend, data, staging, plan, {}, step);
+    const auto *begin = contents<uint16_t>(staging.output);
+    return std::vector<uint16_t>(begin, begin + size_t{lanes} * rows * kQueryHeads * kHeadDimension);
+  };
+  const std::vector<uint16_t> open = outputs();
+  setGates(staging, lanes);
+  const std::vector<uint16_t> gated = outputs();
+  for (uint32_t row = 0; row < lanes * rows; ++row)
+    for (uint32_t head = 0; head < kQueryHeads; ++head)
+      for (uint32_t d = 0; d < kHeadDimension; ++d) {
+        const double gate = bf16ToFloat(contents<uint16_t>(staging.packed)[staging.gateIndex(0, head, row, d)]);
+        const uint64_t at = staging.outputIndex(0, head, row, d);
+        const double product = double(bf16ToFloat(open[at])) / (1 + std::exp(-gate));
+        require(std::fabs(bf16ToFloat(gated[at]) - product) <= ulpBf16(float(product)),
+                "a gated row is not its attention row times its gate's sigmoid");
+      }
+  std::cout << "gated rows: " << formatLabel(format, int8Queries)
+            << (verify ? " lanes" : " of a chunk in " + std::to_string(plan.sequences()[0].splits) + " splits")
+            << " PASS\n";
+}
+
 // Where every row's window holds its whole history, the window changes
 // nothing: the windowed kernels' outputs are the whole history's bit for bit
 // at the same split partition (a verify's by the pages its lanes read, a
@@ -1030,8 +1211,8 @@ void checkWindowWithinHistory(metal::MetalBackend &backend, kv::Format format, b
     return std::vector<uint16_t>(begin, begin + staging.output.sizeBytes() / 2);
   };
   const ops::AttentionVariant whole{.rotated = true, .windowTokens = 0};
-  const std::vector<uint32_t> within =
-      test::tiled(std::array<uint32_t, 8>{0, 31, 200, 504, 1, 100, 300, 496}, SPLASH_MAXIMUM_BATCH_WIDTH);
+  const std::vector<uint32_t> within = test::tiled(
+      std::array<uint32_t, 8>{0, 31, 200, kWindow - 8, 1, 100, 300, kWindow - 16}, SPLASH_MAXIMUM_BATCH_WIDTH);
   require(outputs(kWindowed, true, within.size(), 8, within) == outputs(whole, true, within.size(), 8, within),
           "a windowed verify inside its window differs from the whole history's");
   require(outputs(kWindowed, false, 1, 300, {0}) == outputs(whole, false, 1, 300, {0}) &&
@@ -1088,8 +1269,8 @@ void checkNonFiniteQueries(metal::MetalBackend &backend, bool int8Queries, ops::
 }
 
 // The plans of the variants, and what each refuses: a variant the geometry
-// is not compiled for, and a reduce's sinks where the plan has none or the
-// layer gives too few.
+// is not compiled for, a reduce's sinks where the plan has none or the
+// layer gives too few, and a gated reduce without its packed rows.
 void checkPlans(metal::MetalBackend &backend) {
   const kv::Layout layout = layoutOf(kv::Format::Int8);
   const kv::Layout qwen{.attentionLayers = 1, .kvHeads = 4, .headDimension = 256};
@@ -1108,15 +1289,18 @@ void checkPlans(metal::MetalBackend &backend) {
   const auto splitsAfter = [&](uint32_t rows, uint32_t history, ops::AttentionVariant variant) {
     return planOf(rows, history, kQueryHeads, layout, variant).sequences()[0].splits;
   };
-  // A window of 512 keys reads at most 18 pages, so a lane takes no more
-  // splits; a whole layer's lane takes up to 128.
-  require(kv::windowAttentionPages(512) == 18 && splitsAfter(8, 0, kWindowed) == 18 &&
-              splitsAfter(8, 1'000'000, kWindowed) == 18 && splitsAfter(8, 1'000'000, kWhole) == 128,
-          "a window of 512 keys reads at most 18 pages");
+  // A window of 512 keys reads at most 18 pages and one of 2047 at most 66,
+  // so a lane takes no more splits, nor more than the 32 a tile of so few
+  // pages takes; a whole layer's lane takes up to 128.
+  const uint32_t windowSplits = std::min(kv::windowAttentionPages(kWindow), ops::kSharedSplits);
+  require(kv::windowAttentionPages(512) == 18 && kv::windowAttentionPages(2047) == 66 &&
+              splitsAfter(8, 0, kWindowed) == windowSplits && splitsAfter(8, 1'000'000, kWindowed) == windowSplits &&
+              splitsAfter(8, 1'000'000, kWhole) == 128,
+          "a window's lane takes more splits than the pages it reads");
   // A windowed tile reads its window's pages whatever its history, so a
-  // windowed chunk keeps its splits as the history grows; a whole layer's
-  // chunk that leaves some of the cores idle takes more.
-  require(splitsAfter(24, 1024, kWindowed) == splitsAfter(24, 65536, kWindowed) &&
+  // windowed chunk past its window keeps its splits as the history grows; a
+  // whole layer's chunk that leaves some of the cores idle takes more.
+  require(splitsAfter(24, 2 * kWindow, kWindowed) == splitsAfter(24, 65536, kWindowed) &&
               splitsAfter(24, 1024, kWhole) < splitsAfter(24, 65536, kWhole),
           "a windowed chunk's splits follow its history, or a whole chunk's do not");
   for (const ops::AttentionVariant variant : {ops::AttentionVariant{.rotated = true, .windowTokens = 256},
@@ -1128,6 +1312,15 @@ void checkPlans(metal::MetalBackend &backend) {
             "a variant of a geometry without it was accepted");
   require(!planOf(8, 0, 24, qwen).sinks && planOf(8, 0, 24, qwen).reducePipeline() == "attention_reduce",
           "a geometry without sinks takes none");
+  // The geometry's kernels are compiled for its family's gates where its
+  // projection rows hold them, and Qwen3.5's after each head's queries.
+  require(ops::PagedAttention::compiles(kQueryHeads, layout, kFamily.gated, kRotaryPairs,
+                                        kFamily.gatesAfterQueries) &&
+              !ops::PagedAttention::compiles(kQueryHeads, layout, kFamily.gated, kRotaryPairs,
+                                             !kFamily.gatesAfterQueries) &&
+              ops::PagedAttention::compiles(24, qwen, true, 32) &&
+              !ops::PagedAttention::compiles(24, qwen, true, 32, true),
+          "a geometry's kernels read the gates of another layout than they are compiled for");
   const metal::MetalBuffer buffer = zeroed(backend, 1 << 23), sinks = zeroed(backend, kQueryHeads * 4);
   const metal::MetalBuffer fewSinks = zeroed(backend, kQueryHeads * 4 - 4);
   const std::array chunk{ops::PagedAttention::chunkParams(0, 8, 32, 1)};
@@ -1137,13 +1330,26 @@ void checkPlans(metal::MetalBackend &backend) {
   const ops::AttentionRows rows{buffer, 8};
   const auto plan = planOf(8, 0, kQueryHeads, layout, kWindowed);
   metal::CommandGraph graph;
-  rejects([&] {
-    ops::PagedAttention::addAttention(graph, plan, buffer, buffer, buffer, chunk, tables, histories, rows, output);
-  }, "attention sinks buffer holds", "a plan with sinks encoded without them");
-  rejects([&] {
-    ops::PagedAttention::addAttention(graph, plan, buffer, buffer, buffer, chunk, tables, histories, rows, output,
-                                      fewSinks);
-  }, "attention sinks buffer holds", "a plan with sinks encoded with too few");
+  if (kFamily.sinks) {
+    rejects([&] {
+      ops::PagedAttention::addAttention(graph, plan, buffer, buffer, buffer, chunk, tables, histories, rows, output);
+    }, "attention sinks buffer holds", "a plan with sinks encoded without them");
+    rejects([&] {
+      ops::PagedAttention::addAttention(graph, plan, buffer, buffer, buffer, chunk, tables, histories, rows, output,
+                                        fewSinks);
+    }, "attention sinks buffer holds", "a plan with sinks encoded with too few");
+  } else {
+    rejects([&] {
+      ops::PagedAttention::addAttention(graph, plan, buffer, buffer, buffer, chunk, tables, histories, rows, output,
+                                        sinks);
+    }, "the attention kernels take no sinks", "a plan of a geometry without sinks encoded with some");
+  }
+  // A gated reduce reads each row's gates in its packed row.
+  if (kFamily.gated)
+    rejects([&] {
+      ops::PagedAttention::addAttention(graph, plan, buffer, buffer, buffer, chunk, tables, histories, rows,
+                                        {fewSinks, buffer});
+    }, "attention gate buffer holds", "a gated plan encoded without its packed rows");
   rejects([&] {
     ops::PagedAttention::addAttention(graph, planOf(8, 0, 24, qwen), buffer, buffer, buffer, chunk, tables,
                                       histories, rows, output, sinks);
@@ -1152,13 +1358,18 @@ void checkPlans(metal::MetalBackend &backend) {
   std::cout << "variant plans PASS\n";
 }
 
-// The q/k norms and RoPE of the geometry's projection rows, without a gate:
-// 32 query heads, then 4 K and 4 V heads, of 128. Rotated, each pair
-// (i, i + 64) of the normalized head rotates by its row's table entry, NeoX's
-// half split of the whole head; unrotated (NoPE) the head is its norm, and no
-// table is bound. Against fp64 with norm weights of each type the geometry's
-// families store (test::familyNorms), as paged_attention_plan_test's check of
-// the gated geometries; the queries staged, the keys and values in BF16 page
+// The q/k norms and RoPE of the geometry's projection rows (kPackedWidth):
+// 32 query heads, each with its gate after it, or every gate after every
+// head's queries, where the geometry has gates, then its K and V heads, of
+// 128. Rotated, each pair (i, i + 64) of the
+// normalized head rotates by its row's table entry, NeoX's half split of the
+// whole head; unrotated (NoPE) the head is its norm, and no table is bound.
+// Against fp64 with the family's epsilon and norm weights of each type the
+// geometry's families store (test::familyNorms), as
+// paged_attention_plan_test's check of the 256-wide geometries; every third
+// row's values are 2^-10 of the others', their heads' mean squares about
+// 1e-6, at the epsilon or below it, where a kernel of another epsilon is off
+// by half or more. The queries staged, the keys and values in BF16 page
 // slots, the values' bits as the rows hold them, and INT8 ones a key within
 // half its scale of the bound and a value's code within one of its over the
 // scale (paged_attention_plan_test's checkProjection).
@@ -1167,21 +1378,21 @@ void checkProjection(metal::MetalBackend &backend, kv::Format format, bool rotat
   const kv::Layout layout = layoutOf(format);
   const bool int8 = format == kv::Format::Int8;
   const uint32_t lanes = verify ? 3 : 1, rows = verify ? kLaneRows : 37, stride = verify ? kPageTokens : 64;
-  const uint32_t packedWidth = (kQueryHeads + 2 * kKvHeads) * kHeadDimension;
-  const metal::MetalBuffer packed = zeroed(backend, uint64_t{lanes} * rows * packedWidth * 2);
+  const metal::MetalBuffer packed = zeroed(backend, uint64_t{lanes} * rows * kPackedWidth * 2);
   const metal::MetalBuffer ropeCos = rotated ? zeroed(backend, uint64_t{lanes} * rows * kRotaryPairs * 4) : metal::MetalBuffer{};
   const metal::MetalBuffer ropeSin = rotated ? zeroed(backend, ropeCos.sizeBytes()) : metal::MetalBuffer{};
   const metal::MetalBuffer queries = zeroed(backend, uint64_t{lanes} * kQueryHeads * stride * kHeadDimension * 2);
   uint64_t seed = (rotated ? 100 : 200) + (float32 ? 10 : 0) + (verify ? 1 : 0);
-  for (uint64_t i = 0; i < packed.sizeBytes() / 2; ++i) contents<uint16_t>(packed)[i] = floatToBf16(2 * unit(seed++ << 20));
+  for (uint64_t i = 0; i < packed.sizeBytes() / 2; ++i)
+    contents<uint16_t>(packed)[i] = floatToBf16((i / kPackedWidth % 3 == 1 ? 0x1p-9f : 2.0f) * unit(seed++ << 20));
   for (uint64_t i = 0; rotated && i < ropeCos.sizeBytes() / 4; ++i) {
     const double angle = 3.14159265358979 * unit(seed++ << 20);
     contents<float>(ropeCos)[i] = float(std::cos(angle));
     contents<float>(ropeSin)[i] = float(std::sin(angle));
   }
   const auto weight = [&](uint32_t) { return float(1.0 + 0.3 * unit(seed++ << 20)); };
-  const ops::NormWeights queryNorm = test::makeNormWeights(backend, kHeadDimension, float32, weight);
-  const ops::NormWeights keyNorm = test::makeNormWeights(backend, kHeadDimension, float32, weight);
+  const ops::NormWeights queryNorm = test::makeNormWeights(backend, kHeadDimension, float32, weight, kFamily.epsilon);
+  const ops::NormWeights keyNorm = test::makeNormWeights(backend, kHeadDimension, float32, weight, kFamily.epsilon);
   // Each lane a sequence of `rows` rows, staged after the lanes before it,
   // its pages after the lanes' before it.
   std::vector<kv::ChunkedPrefillParams> sequences;
@@ -1206,8 +1417,9 @@ void checkProjection(metal::MetalBackend &backend, kv::Format format, bool rotat
   ops::PagedAttention::addProjection(graph, packed, queryNorm, keyNorm, ropeCos, ropeSin, queries, pool.layer(0),
                                      ops::laneTable({tables}), sequences, {layoutRows, lanes * rows}, kQueryHeads,
                                      layout, variant);
-  const std::string kernel = std::string(int8 ? "attention_q8_qkv_kv4_g8_d128" : "attention_bf16_qkv_kv4_g8_d128") +
-                             (rotated ? "" : "_nope") + (float32 ? "_f32" : "");
+  const std::string kernel = std::string(int8 ? "attention_q8_qkv" : "attention_bf16_qkv") +
+                             std::string(kFamily.suffix) + (rotated ? "" : "_nope") + std::string(kFamily.norms) +
+                             (float32 ? "_f32" : "");
   require(graph.dispatches().size() == 1 && graph.dispatches()[0].pipelineName == kernel &&
               graph.dispatches()[0].threadsPerThreadgroup.x == kHeadDimension &&
               graph.dispatches()[0].buffers.size() == (rotated ? 7U : 5U) &&
@@ -1229,13 +1441,13 @@ void checkProjection(metal::MetalBackend &backend, kv::Format format, bool rotat
   static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
   for (uint32_t lane = 0; lane < lanes; ++lane)
     for (uint32_t row = 0; row < rows; ++row) {
-      const uint64_t packedRow = (uint64_t{lane} * rows + row) * packedWidth;
+      const uint64_t packedRow = (uint64_t{lane} * rows + row) * kPackedWidth;
       const uint64_t rope = (uint64_t{lane} * rows + row) * kRotaryPairs;
       for (uint32_t head = 0; head < kQueryHeads + kKvHeads; ++head) {
         const bool isQuery = head < kQueryHeads;
         const uint32_t h = isQuery ? head : head - kQueryHeads;
-        const uint16_t *source =
-            contents<uint16_t>(packed) + packedRow + (isQuery ? h : kQueryHeads + h) * kHeadDimension;
+        const uint16_t *source = contents<uint16_t>(packed) + packedRow +
+                                 (isQuery ? h * kQueryStride : kQueryWidth + h * kHeadDimension);
         const uint16_t *out =
             contents<uint16_t>(queries) +
             (((uint64_t{lane} * kKvHeads + h / kGroup) * stride + row) * kGroup + h % kGroup) * kHeadDimension;
@@ -1282,7 +1494,7 @@ void checkProjection(metal::MetalBackend &backend, kv::Format format, bool rotat
 }
 
 // The tables of 64 pairs a row: each row's angle, its position times the
-// pair's inverse frequency of theta 1e4, NeoX's, to the KV ceiling.
+// pair's inverse frequency of the family's theta, NeoX's, to the KV ceiling.
 void checkRopeTables(metal::MetalBackend &backend) {
   const std::vector<uint32_t> positions{0, 1, 511, 512, 4097, 262143, kv::kMaximumLogicalTokens - 1};
   const auto rows = uint32_t(positions.size());
@@ -1290,7 +1502,7 @@ void checkRopeTables(metal::MetalBackend &backend) {
   for (uint32_t row = 0; row < rows; ++row)
     std::fill_n(contents<uint32_t>(targetPositions) + row * 3, 3, positions[row]);
   const metal::MetalBuffer inverse = zeroed(backend, kRotaryPairs * 4);
-  model::rotaryInverseFrequencies(1.0e4F, kRotaryPairs, {}, {contents<float>(inverse), kRotaryPairs});
+  model::rotaryInverseFrequencies(kFamily.theta, kRotaryPairs, {}, {contents<float>(inverse), kRotaryPairs});
   const metal::MetalBuffer cosine = zeroed(backend, rows * kRotaryPairs * 4), sine = zeroed(backend, cosine.sizeBytes());
   const metal::MetalBuffer draft = zeroed(backend, SPLASH_DRAFT_ROPE_PAIRS * 4);
   metal::CommandGraph graph;
@@ -1307,9 +1519,9 @@ void checkRopeTables(metal::MetalBackend &backend) {
   for (uint32_t row = 0; row < rows; ++row)
     for (uint32_t pair = 0; pair < kRotaryPairs; ++pair) {
       const float angle = float(positions[row]) * contents<float>(inverse)[pair];
-      require(std::fabs(double(contents<float>(inverse)[pair]) - std::pow(1.0e4, -double(pair) / kRotaryPairs)) <=
-                  1e-6 * std::pow(1.0e4, -double(pair) / kRotaryPairs),
-              "the inverse frequencies are not NeoX's of theta 1e4");
+      const double frequency = std::pow(double{kFamily.theta}, -double(pair) / kRotaryPairs);
+      require(std::fabs(double(contents<float>(inverse)[pair]) - frequency) <= 1e-6 * frequency,
+              "the inverse frequencies are not NeoX's of the family's theta");
       largest = std::max({largest, std::fabs(contents<float>(cosine)[row * kRotaryPairs + pair] - std::cos(double{angle})),
                           std::fabs(contents<float>(sine)[row * kRotaryPairs + pair] - std::sin(double{angle}))});
     }
@@ -1318,21 +1530,29 @@ void checkRopeTables(metal::MetalBackend &backend) {
             << " PASS\n";
 }
 
-// The ungated attention writes its rows as the out-projection's input rows as
-// they are, reading no packed row: every row of a chunk or of lanes; of a
-// chunk each sequence's last row alone as row `lane`, from the plan of its last
-// tiles, bit for bit its row among every row's; and where a decode step's
+// The attention writes its rows as the out-projection's input rows, an
+// ungated one as they are, reading no packed row, and a gated one each under
+// its own gates, read at its packed row wherever the row is written: every
+// row of a chunk or of lanes; of a chunk each sequence's last row alone as row
+// `lane`, from the plan of its last tiles, its row among every row's, bit for
+// bit in one split, as its sequence's; and where a decode step's
 // out-projection reads a table, the same rows and the table the projection's
 // own preparation writes of them, which a chunk in parts leaves to it.
+// `lastSplits` are the splits a chunk in parts takes of each sequence's last
+// row alone on one core.
 void checkOutputRows(metal::MetalBackend &backend, uint32_t lanes, uint32_t rows, std::vector<uint32_t> histories,
-                     ops::StepKind step) {
+                     ops::StepKind step, uint32_t lastSplits = 1) {
   constexpr uint32_t kWidth = kQueryHeads * kHeadDimension;
   Case data = makeCase(backend, kv::Format::Int8, false, kWindowed, lanes, rows, std::move(histories));
-  // On one core a chunk in parts takes one split a sequence, as its last row
-  // alone does, which writes its rows itself.
+  // On one core a chunk in parts takes one split a sequence, which writes its
+  // rows itself.
   data.cores = 1;
   const Staging staging = stage(backend, data, 0, rows, (rows + kPageTokens - 1) / kPageTokens * kPageTokens);
+  setGates(staging, lanes);
   const ops::AttentionPlan plan = planOf(data, staging, step);
+  if (plan.chunk)
+    for (const auto &sequence : plan.sequences())
+      require(sequence.splits == 1, "a chunk in parts took more than one split a sequence on one core");
   run(backend, data, staging, plan, {}, step);
   // The attention of `of` into `output`: its last kernel and the input it
   // prepared.
@@ -1346,13 +1566,31 @@ void checkOutputRows(metal::MetalBackend &backend, uint32_t lanes, uint32_t rows
   const std::string writer = plan.chunk ? plan.splitPipeline() : std::string(plan.reducePipeline());
   if (step == ops::StepKind::Prefill) {
     const metal::MetalBuffer last = poisoned(backend, uint64_t{lanes} * kWidth * 2);
-    require(attend(ops::PagedAttention::lastTiles(plan), {{}, last, ops::AttentionOutput::Last}) ==
-                std::pair{writer, ops::LinearInput::Plain},
+    // A chunk in parts takes of each sequence's last row alone the splits its
+    // plan states (lastSplits): one, which writes the row as the chunk's
+    // does, or, where one split of a row's few parts would leave the core's
+    // resident threadgroups idle, more, whose reduce then writes it.
+    const ops::AttentionPlan tails = ops::PagedAttention::lastTiles(plan);
+    const bool reduced = plan.chunk && lastSplits > 1;
+    if (plan.chunk)
+      for (uint32_t lane = 0; lane < lanes; ++lane)
+        require(tails.sequences()[lane].splits == plan.sequences()[lane].lastSplits &&
+                    tails.sequences()[lane].splits == lastSplits,
+                "a chunk's last rows took other splits than its plan states, or than their parts'");
+    require(attend(tails, {staging.packed, last, ops::AttentionOutput::Last}) ==
+                std::pair{reduced ? std::string(tails.reducePipeline()) : writer, ops::LinearInput::Plain},
             "the last rows ran another kernel or wrote a table");
-    for (uint32_t lane = 0; lane < lanes; ++lane)
-      require(!std::memcmp(contents<uint16_t>(last) + uint64_t{lane} * kWidth,
-                           contents<uint16_t>(staging.output) + staging.outputIndex(lane, 0, rows - 1, 0), kWidth * 2),
-              "a lane's last row differs from its row among every row's");
+    for (uint32_t lane = 0; lane < lanes; ++lane) {
+      const uint16_t *alone = contents<uint16_t>(last) + uint64_t{lane} * kWidth;
+      const uint16_t *among = contents<uint16_t>(staging.output) + staging.outputIndex(lane, 0, rows - 1, 0);
+      // In one split, as its sequence's, the row alone is its row among them
+      // bit for bit. In more it is the same sums in another order: each within
+      // checkOutput's bound of the fp64 row, at most 2^-7 over stored values
+      // of at most 1.65, so the two within twice that.
+      for (uint32_t i = 0; i < kWidth; ++i)
+        require(reduced ? std::fabs(bf16ToFloat(alone[i]) - bf16ToFloat(among[i])) <= 0x1p-6f : alone[i] == among[i],
+                "a lane's last row differs from its row among every row's");
+    }
   }
   const uint32_t outputRows = lanes * rows, tiles = (outputRows + 7) / 8;
   const auto tableScratch = [&] {
@@ -1363,7 +1601,7 @@ void checkOutputRows(metal::MetalBackend &backend, uint32_t lanes, uint32_t rows
   };
   const ops::LinearScratch scratch = tableScratch(), expected = tableScratch();
   const metal::MetalBuffer tabled = poisoned(backend, uint64_t{outputRows} * kWidth * 2);
-  require(attend(plan, {{}, tabled, ops::AttentionOutput::Every, scratch, ops::LinearInput::Table16}) ==
+  require(attend(plan, {staging.packed, tabled, ops::AttentionOutput::Every, scratch, ops::LinearInput::Table16}) ==
               (plan.chunk ? std::pair{writer, ops::LinearInput::Plain}
                           : std::pair{writer + "_table16", ops::LinearInput::Table16}),
           "rows for a table ran another kernel, or reported another layout than they have");
@@ -1396,10 +1634,10 @@ int main(int argc, char **argv) {
         for (const bool verify : {false, true})
           for (const kv::Format format : {kv::Format::Int8, kv::Format::BFloat16})
             checkProjection(backend, format, rotated, float32, verify);
-    checkOutputRows(backend, 1, 301, {600}, ops::StepKind::Prefill);
+    checkOutputRows(backend, 1, 301, {kWindow + 88}, ops::StepKind::Prefill, kFamily.chunkSplits[0]);
     for (const ops::StepKind step : {ops::StepKind::Prefill, ops::StepKind::Decode})
-      checkOutputRows(backend, 3, kLaneRows, {0, 505, 4097}, step);
-    std::cout << "ungated output rows: every row and last rows of chunks, and lanes' with Table16 PASS\n";
+      checkOutputRows(backend, 3, kLaneRows, {0, kWindow - 7, 4097}, step);
+    std::cout << "output rows: every row and last rows of chunks, and lanes' with Table16 PASS\n";
     // INT8 pages score against bf16 queries and against INT8 ones in every
     // split (the q8q entries); BF16 pages against bf16 queries.
     for (const auto &[format, int8Queries] : {std::pair{kv::Format::Int8, false}, std::pair{kv::Format::Int8, true},
@@ -1409,37 +1647,45 @@ int main(int argc, char **argv) {
       // and of a page, and long chunks after a long prefix, whose first tiles
       // read none of the pages below their windows; a chunk again as several.
       checkPrefill(backend, format, int8Queries, kWindowed, 0, 2048);
-      for (const uint32_t history : {31U, 32U, 511U, 512U, 513U, 544U})
+      checkPrefill(backend, format, int8Queries, kWindowed, kWindow / 2, 2048);
+      for (const uint32_t history : {31U, 32U, kWindow - 1, kWindow, kWindow + 1, kWindow + 32})
         for (const uint32_t rows : {1U, 8U, 33U})
           checkPrefill(backend, format, int8Queries, kWindowed, history, rows);
       checkPrefill(backend, format, int8Queries, kWindowed, 4103, 2048, {509});
-      checkPrefill(backend, format, int8Queries, kWindowed, 700, 1057, {31, 512});
-      checkPrefill(backend, format, int8Queries, kWindowed, 505, 13, {1, 3});
+      checkPrefill(backend, format, int8Queries, kWindowed, kWindow + 188, 1057, {31, 512});
+      checkPrefill(backend, format, int8Queries, kWindowed, kWindow - 7, 13, {1, 3});
       checkPrefill(backend, format, int8Queries, kWhole, 0, 300);
       checkPrefill(backend, format, int8Queries, kWhole, 300, 517, {129});
       // Verify lanes of one to a full batch, each with a history of its own:
       // before, at and past their windows, up to 10000 tokens.
       for (const std::vector<uint32_t> &histories : std::vector<std::vector<uint32_t>>{
-               {0}, {511, 512}, {513, 544, 1023}, {0, 505, 4097, 10000},
-               test::tiled(std::array<uint32_t, 8>{31, 32, 4096, 7, 520, 2047, 9000, 1}, SPLASH_MAXIMUM_BATCH_WIDTH)})
+               {0}, {kWindow - 1, kWindow}, {kWindow + 1, kWindow + 32, 2 * kWindow - 1}, {0, kWindow - 7, 4097, 10000},
+               test::tiled(std::array<uint32_t, 8>{31, 32, 4096, 7, kWindow + 8, 2047, 9000, 1},
+                           SPLASH_MAXIMUM_BATCH_WIDTH)})
         checkVerify(backend, format, int8Queries, kWindowed, histories);
       checkVerify(
           backend, format, int8Queries, kWhole,
           test::tiled(std::array<uint32_t, 8>{0, 31, 1000, 2047, 5, 4096, 513, 300}, SPLASH_MAXIMUM_BATCH_WIDTH));
       // Tree blocks of two tiles: before, at and past their windows.
-      for (const std::vector<uint32_t> &histories :
-           std::vector<std::vector<uint32_t>>{{0, 505, 4097, 10000}, {511, 512, 513, 544}})
+      for (const std::vector<uint32_t> &histories : std::vector<std::vector<uint32_t>>{
+               {0, kWindow - 7, 4097, 10000}, {kWindow - 1, kWindow, kWindow + 1, kWindow + 32}})
         checkTreeVerify(backend, format, int8Queries, kWindowed, histories);
       checkTreeVerify(backend, format, int8Queries, kWhole, std::vector<uint32_t>{0, 31, 1000, 2047});
       // Tree blocks of ragged lanes: lanes 0, 1 and 5 of each eight past or
       // at their windows, the others over short histories.
-      checkRaggedTreeVerify(backend, format, int8Queries, kWindowed, {4097, 512, 7, 0, 5, 4600, 9, 2});
+      checkRaggedTreeVerify(backend, format, int8Queries, kWindowed, {4097, kWindow, 7, 0, 5, 4600, 9, 2});
       checkRaggedTreeVerify(backend, format, int8Queries, kWhole, {1000, 31, 40, 2, 3, 2047, 11, 0});
+      checkWindowEdges(backend, format, int8Queries);
       checkSplitCounts(backend, format, int8Queries);
       checkChunkSplits(backend, format, int8Queries);
       checkChunkPasses(backend, format, int8Queries);
       checkChunkReferences(backend, format, int8Queries);
       checkWindowWithinHistory(backend, format, int8Queries);
+      if (kFamily.gated) {
+        checkGatedRows(backend, format, int8Queries, ops::StepKind::Decode, 16);
+        for (const uint32_t cores : {1U, 16U})
+          checkGatedRows(backend, format, int8Queries, ops::StepKind::Prefill, cores);
+      }
     }
     for (const bool int8Queries : {false, true}) {
       checkNonFiniteQueries(backend, int8Queries, ops::StepKind::Decode, 16);

@@ -17,7 +17,11 @@ std::array<uint64_t, targetTensorCount> targetTensorBytes(const QwenTargetGeomet
   // Each of a chunk's sequences stages its rows in whole KV blocks
   // (ops::PagedAttention), the last of each block's rows unused.
   const uint64_t stagedRows = rows + uint64_t{shape.lanes} * (kTileRows - 1);
-  put(TargetTensor::Hidden0, bytesFor<uint16_t>(rows * target.hiddenSize));
+  // The residual stream's rows, of its element (residualElement); bf16 rows
+  // of the other hidden rows, which a family that holds its stream in fp32
+  // fills with a narrowed layer's read rows alone, a row a sequence
+  // (MuseGlimmerTarget::addPrefillLayer); and the bf16 rows its norms write.
+  put(TargetTensor::Hidden0, rows * target.hiddenSize * ops::elementBytes(target.residualElement()));
   put(TargetTensor::Hidden1, bytesFor<uint16_t>(rows * target.hiddenSize));
   put(TargetTensor::Normalized, bytesFor<uint16_t>(rows * target.hiddenSize));
   // The GDN layers' scratch, which a target without them has none of.

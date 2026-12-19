@@ -122,6 +122,8 @@ FrameType write(Writer &out, const RequestFrame &request) {
   out.words(request.scoreTokens);
   out.words(thinking.end);
   out.words(thinking.start);
+  if (request.flags & kSpanFramesFlag)
+    for (const ImageSpan &span : request.imageSpans) out.u32(span.frames);
   return FrameType::Request;
 }
 

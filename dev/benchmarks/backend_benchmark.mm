@@ -1048,7 +1048,7 @@ int main(int argc, char **argv) {
                    "[--samples COUNT] [--progress PATH] "
                    "[--scenario NAME[,NAME...]] [--ane-ffn-share SHARE "
                    "[--ane-ffn-minimum-rows ROWS]] [--ane-calibration again] [--max-context TOKENS] "
-                   "[--activations auto|bf16] [--weights original|auto] [--verify-rows all|auto] "
+                   "[--activations auto|bf16] [--weights original|auto] [--verify-rows all|auto] [--lanes LANES] "
                    "[--logits DIR [--logits-from DIR] [--logits-width LANES] [--logits-cache evict|keep]] "
                    "[--context-lengths TOKENS[,TOKENS...]] [--short-idle SECONDS] [--prompts PATH]\n"
                    "  NAME: decode, partial, short, transcripts, context, exact, logits or resume "
@@ -1067,6 +1067,8 @@ int main(int argc, char **argv) {
                    "  --verify-rows: as serve's (default: all, so that the times measure the "
                    "backend and outputs repeat, where the verify budget's rows follow the "
                    "cycles before them)\n"
+                   "  --lanes: the lanes the start runs, as serve's --max-concurrent-requests "
+                   "(default: 4)\n"
                    "  DIR: the logits scenario's dump, and the earlier dump whose "
                    "prefixes it scores (default: its own greedy transcripts')\n"
                    "  LANES: the score requests the logits scenario runs at once "
@@ -1098,6 +1100,7 @@ int main(int argc, char **argv) {
     model::VerifyRows verifyRows = model::VerifyRows::All;
     std::optional<std::filesystem::path> logitsDirectory, logitsFrom, promptsPath;
     uint32_t logitsWidth = 1;
+    uint32_t startLanes = model::ExecutionLimits::defaultLanes;
     bool logitsKeepCache = false;
     bool logitsOptions = false;
     for (int index = 3; index < argc; index += 2) {
@@ -1129,6 +1132,10 @@ int main(int argc, char **argv) {
         if (value != "all" && value != "auto")
           throw std::invalid_argument("--verify-rows takes all or auto");
         verifyRows = value == "all" ? model::VerifyRows::All : model::VerifyRows::Auto;
+      } else if (option == "--lanes") {
+        startLanes = parseSamples(argv[index + 1]);
+        if (startLanes > model::ExecutionLimits::maximumBatchWidth)
+          throw std::invalid_argument("--lanes exceeds the batch width");
       } else if (option == "--context-lengths") {
         contextLengths = parseContextLengths(argv[index + 1]);
       } else if (option == "--short-idle") {
@@ -1177,6 +1184,7 @@ int main(int argc, char **argv) {
     config.int8Activations = int8Activations;
     config.weights = weights;
     config.verifyRows = verifyRows;
+    config.lanes = startLanes;
     bootstrapConfig.nativeLoop.engine.maxContext = maxContext;
     const std::string modelRoot = config.modelRoot.string();
     const auto &capabilities = config.model.capabilities;

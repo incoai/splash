@@ -7,16 +7,20 @@
 
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <vector>
 
 namespace splash::ops {
 
 // The vision towers whose kernels Splash holds, each behind its encoder
 // (ImageEncoder): Qwen3.5's (ops::Vision), a ViT over 16-pixel patches of two
-// frames whose merger has a LayerNorm of its own; and Inkling 2's
+// frames whose merger has a LayerNorm of its own; Inkling 2's
 // (ops::InklingVision), a ViT with a class token and LayerScale over
-// 20-pixel patches of one frame, merged into a projector without biases.
-enum class VisionTower : uint8_t { Qwen, Inkling };
+// 20-pixel patches of one frame, merged into a projector without biases; and
+// Muse Glimmer 1.5's (ops::MuseGlimmerVision), a ViT attending in windows
+// over 14-pixel patches of two frames, merged into a projector of three
+// matrices without biases.
+enum class VisionTower : uint8_t { Qwen, Inkling, MuseGlimmer };
 
 // A vision tower's geometry. The defaults are Qwen3.5's 27 blocks;
 // outputHiddenSize, the width of the text model its merger projects into, is
@@ -24,6 +28,12 @@ enum class VisionTower : uint8_t { Qwen, Inkling };
 // layout names its tower (QwenHybridLayout::visionTower).
 // paddedPatchDimension is the patch embedding's input width as its image
 // stores it, padded with zero columns to whole GEMM chunks of 128.
+// projectorHiddenSize is the width between a projector's matrices where it
+// has three (Muse Glimmer's), 0 for a merger of two. videoPool is the side of
+// the average pool a tower that takes a video applies to each of its
+// temporal groups' patch grids after its last LayerNorm, before the merge
+// (Muse Glimmer's 2: video_compression_ratio 4), 0 for a tower of images
+// alone.
 struct VisionLayout final {
   VisionTower tower = VisionTower::Qwen;
   uint32_t depth = 27;
@@ -39,6 +49,8 @@ struct VisionLayout final {
   uint32_t positionGridSide = 48;
   uint32_t patchSize = 16;
   uint32_t spatialMerge = 2;
+  uint32_t projectorHiddenSize = 0;
+  uint32_t videoPool = 0;
 
   bool operator==(const VisionLayout &) const = default;
 };
@@ -61,10 +73,33 @@ inline constexpr VisionLayout kInklingVisionLayout{.tower = VisionTower::Inkling
                                                    .patchSize = 20,
                                                    .spatialMerge = 2};
 
+// Muse Glimmer 1.5's tower (clip.vision.projector_type muse-glimmer-1.5): 50
+// blocks of width 1536, 16 heads of 96, an MLP of 8960, 14-pixel RGB patches
+// of two frames (1176 values, stored padded to 1280), a learned 32x32
+// position grid, and a 2x2 merge into a projector of three matrices, from
+// the merged width, 6144, through two of 4096.
+inline constexpr VisionLayout kMuseGlimmerVisionLayout{.tower = VisionTower::MuseGlimmer,
+                                                       .depth = 50,
+                                                       .hiddenSize = 1536,
+                                                       .patchDimension = 1176,
+                                                       .paddedPatchDimension = 1280,
+                                                       .intermediateSize = 8960,
+                                                       .paddedIntermediateSize = 8960,
+                                                       .mergedHiddenSize = 6144,
+                                                       .heads = 16,
+                                                       .headDimension = 96,
+                                                       .positionGridSide = 32,
+                                                       .patchSize = 14,
+                                                       .spatialMerge = 2,
+                                                       .projectorHiddenSize = 4096,
+                                                       .videoPool = 2};
+
 // The layout of `tower` whose merger projects into a text model of
 // `outputHiddenSize`.
 [[nodiscard]] constexpr VisionLayout visionLayout(VisionTower tower, uint32_t outputHiddenSize) noexcept {
-  VisionLayout layout = tower == VisionTower::Inkling ? kInklingVisionLayout : VisionLayout{};
+  VisionLayout layout = tower == VisionTower::Inkling       ? kInklingVisionLayout
+                        : tower == VisionTower::MuseGlimmer ? kMuseGlimmerVisionLayout
+                                                            : VisionLayout{};
   layout.outputHiddenSize = outputHiddenSize;
   return layout;
 }
@@ -72,7 +107,9 @@ inline constexpr VisionLayout kInklingVisionLayout{.tower = VisionTower::Inkling
 // A block's weights, bf16, or an Inkling projector's projections Q8_0
 // (DenseWeights::quantized). Inkling's tower scales its attention's
 // and MLP's outputs per channel before each residual add (LayerScale, its
-// output projections' DenseWeights::scale); Qwen's has no scales.
+// output projections' DenseWeights::scale); Qwen's has no scales. Muse
+// Glimmer's holds q and k in qkv and v apart (values), its mmproj storing
+// them in two formats (Q4_1, Q8_0), as the MLP's up and down projections.
 struct VisionBlock final {
   LayerNormWeights norm1;
   DenseWeights qkv;
@@ -80,14 +117,19 @@ struct VisionBlock final {
   LayerNormWeights norm2;
   DenseWeights upProjection;
   DenseWeights downProjection;
+  DenseWeights values{};
 };
 
-// A tower's weights, bf16 but for an Inkling projector's Q8_0 projections.
+// A tower's weights, bf16 but for an Inkling projector's Q8_0 projections
+// and a Muse Glimmer projector's Q4_1 and Q8_0 ones.
 // Qwen's merger norms the blocks' output
 // (mergerNorm). Inkling's prepends a class token, its embedding and its
 // position as two rows (classToken), and norms the embeddings before the
 // blocks (inputNorm); its merger projections have zero biases, as its patch
-// embedding has, and its image stores them so.
+// embedding has, and its image stores them so. Muse Glimmer's norms the
+// embeddings before the blocks and their output after them (inputNorm,
+// mergerNorm), and its projector has a matrix between the merger's two
+// (mergerHiddenProjection), all three with zero biases.
 struct VisionWeights final {
   VisionLayout layout;
   DenseWeights patchEmbedding;
@@ -98,11 +140,12 @@ struct VisionWeights final {
   DenseWeights mergerDownProjection;
   metal::MetalBuffer classToken{};
   LayerNormWeights inputNorm{};
+  DenseWeights mergerHiddenProjection{};
 };
 
 // Input geometry shared by the frontend and runtime: RGB pixels in square
-// patches of the tower's side (Qwen's 16, the protocol's default, or
-// Inkling's 20), and the maximum number of patches per image.
+// patches of the tower's side (Qwen's 16, the protocol's default, Inkling's
+// 20 or Muse Glimmer's 14), and the maximum number of patches per image.
 inline constexpr uint32_t kImagePatchPixels = 16;
 inline constexpr uint32_t kImageChannels = 3;
 inline constexpr uint32_t kMaximumImagePatches = 16384;
@@ -112,6 +155,10 @@ inline constexpr uint32_t kMaximumImagePatches = 16384;
 }
 // Patch-grid sides are multiples of the 2x2 spatial merge. Each merged token
 // covers four patches and follows row-major order over the merged grid.
+// A grid of two frames is a video's temporal group, whose tower embeds each
+// patch across both and pools its patch grid `pool` x `pool` before the
+// merge (VisionLayout::videoPool): its sides are multiples of 2 * pool, and
+// each of its tokens covers 4 * pool * pool patches.
 struct ImageGrid final {
   uint32_t height = 0; // patches
   uint32_t width = 0;
@@ -120,21 +167,58 @@ struct ImageGrid final {
   // its reference pads them.
   uint32_t contentHeight = 0;
   uint32_t contentWidth = 0;
+  // The frames its pixels hold, back to back (an image's one), and the pool
+  // of a video's group (1 for an image).
+  uint32_t frames = 1;
+  uint32_t pool = 1;
 
+  // One frame or a temporal group of two, an image never pooled; its tower
+  // checks the pool it gives a group (VisionLayout::videoPool). A pool of no
+  // side, or one so wide that 2 * pool wraps, is no grid's: the bound keeps
+  // the unit below from wrapping to 0.
   [[nodiscard]] bool valid() const noexcept {
-    return height >= 2 && width >= 2 && height % 2 == 0 && width % 2 == 0;
+    if (!frames || frames > 2 || !pool || pool > kMaximumImagePatches || (frames == 1 && pool != 1))
+      return false;
+    const uint32_t unit = 2 * pool;
+    return height >= unit && width >= unit && height % unit == 0 && width % unit == 0;
   }
   // Exact for any sides, so a grid past a patch limit cannot wrap under it.
   [[nodiscard]] uint64_t patches() const noexcept {
     return uint64_t{height} * width;
   }
   [[nodiscard]] uint32_t mergedTokens() const noexcept {
-    return (height / 2) * (width / 2);
+    return (height / (2 * pool)) * (width / (2 * pool));
   }
-  // The bytes of its pixels in patches of `patchPixels` a side.
+  // The bytes of its pixels in patches of `patchPixels` a side, every
+  // frame's.
   [[nodiscard]] uint64_t pixelBytes(uint32_t patchPixels) const noexcept {
-    return imagePixelBytes(height, width, patchPixels);
+    return imagePixelBytes(height, width, patchPixels) * frames;
   }
+};
+
+// Throws unless an encoder's patch count, which sizes its scratch, is a
+// positive multiple of four.
+void requireEncoderPatches(uint32_t maximumPatches);
+
+// An encoder's scratch tensors in one arena Metal allocates once, each of
+// whole pages after the one before, as large as the encoder reports
+// (ImageEncoder::arenaBytes). New backend buffers are zero-filled, so the
+// padding rows whole tiles read start finite.
+class ScratchArena final {
+public:
+  // Its bytes for tensors of `sizes`; throws when they overflow.
+  [[nodiscard]] static uint64_t bytes(std::span<const uint64_t> sizes);
+
+  ScratchArena() = default;
+  ScratchArena(metal::MetalBackend &backend, std::span<const uint64_t> sizes);
+
+  // Tensor `tensor` of the sizes it was made of.
+  [[nodiscard]] const metal::MetalBuffer &operator[](uint32_t tensor) const noexcept { return views_[tensor]; }
+  [[nodiscard]] uint64_t allocatedBytes() const noexcept { return arena_.allocatedBytes(); }
+
+private:
+  metal::MetalBuffer arena_;
+  std::vector<metal::MetalBuffer> views_;
 };
 
 // A GPU vision encoder with one reusable scratch arena sized for
@@ -211,13 +295,12 @@ private:
   };
 
   [[nodiscard]] const metal::MetalBuffer &scratch(Scratch tensor) const noexcept {
-    return scratch_[static_cast<uint32_t>(tensor)];
+    return arena_[static_cast<uint32_t>(tensor)];
   }
   const VisionWeights &model_;
   uint32_t maximumPatches_ = 0;
   DenseLinear dense_;
-  metal::MetalBuffer arena_;
-  metal::MetalBuffer scratch_[static_cast<uint32_t>(Scratch::Count)];
+  ScratchArena arena_;
 };
 
 } // namespace splash::ops

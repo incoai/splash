@@ -91,6 +91,17 @@ std::optional<Projection> Projection::sideBySide(std::span<const Projection *con
   return result;
 }
 
+Projection Projection::segmentView(size_t first, size_t count) const {
+  const std::vector<QuantizedSegment> &segments = weights_.segments;
+  if (first >= segments.size() || !count || planeInputs_)
+    throw std::invalid_argument("a view of segments takes some of a projection's own");
+  Projection result = *this;
+  result.weights_.segments.assign(segments.begin() + first,
+                                  segments.begin() + std::min(segments.size(), first + count));
+  result.lora = {};
+  return result;
+}
+
 bool Projection::takesPlaneViews() const noexcept {
   const std::vector<QuantizedSegment> &segments = weights_.segments;
   return !planeInputs_ && segments.size() == 1 && segments.front().layout == QuantizedSegment::Layout::Planes && !rotation;
