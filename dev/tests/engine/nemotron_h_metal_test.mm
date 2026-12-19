@@ -1170,7 +1170,11 @@ void testSyntheticEndToEndRuntime(MetalBackend &backend) {
   }
   runtime.end(req2.id);
 
-  std::cout << "PASS synthetic 3-layer (ME*) NemotronHTarget + draftless Runtime (prefill, chunked, 3x decode)\n";
+  // Verify draftless bootstrap warmupCompositeStateRestore() (prefill -> snapshot -> restore -> continue -> decode).
+  const auto restoredWarmup = runtime.warmupCompositeStateRestore();
+  require(!restoredWarmup.detail.empty(), "draftless warmupCompositeStateRestore returned empty detail");
+
+  std::cout << "PASS synthetic 3-layer (ME*) NemotronHTarget + draftless Runtime (prefill, chunked, 3x decode, restore)\n";
 }
 
 } // namespace

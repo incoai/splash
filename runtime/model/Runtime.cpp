@@ -5324,7 +5324,7 @@ WarmupStepResult Runtime::warmupCompositeStateRestore() {
     setDraftContextPlan(id, planDraftContext(prefixTokens, promptTokens, {}));
     const auto &restored = impl_->states.metadata(restoredLane).lengths;
     if (restored.targetTokens != prefixTokens ||
-        !restored.hasCompleteDraftWindow(kDraftCacheStride)) {
+        (impl_->draftModel && !restored.hasCompleteDraftWindow(kDraftCacheStride))) {
       throw std::runtime_error("prefix restore length mismatch");
     }
 
@@ -5355,7 +5355,7 @@ WarmupStepResult Runtime::warmupCompositeStateRestore() {
     wallSeconds += historicalDecodeWallSeconds;
     const auto &continued = impl_->states.metadata(restoredLane).lengths;
     if (decoded.size() != 1 || decoded[0].outputTokens.empty() ||
-        !continued.hasCompleteDraftWindow(kDraftCacheStride) ||
+        (impl_->draftModel && !continued.hasCompleteDraftWindow(kDraftCacheStride)) ||
         continued.targetTokens <= promptTokens ||
         continued.targetTokens !=
             promptTokens + decoded[0].outputTokens.size() -
