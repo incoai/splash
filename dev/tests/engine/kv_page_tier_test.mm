@@ -739,10 +739,12 @@ void namespaceNamesTheSlotFormat() {
               KvPageTier::slotFormatToken(flashNext) == " slots block-records-v1" &&
               KvPageTier::slotFormatToken(windowed) == " slots base-window-parts-v1",
           "the slot format's token changed");
-  // What the stack's builds named these caches since cached GDN states took
-  // int8 codes (0d770e276), which renamed every GDN model's caches once.
+  // What the stack's builds name these caches since every key goes through
+  // the reference implementation's RoPE frequencies (the cache's format 3),
+  // which renamed every family's caches once. From cached GDN states' int8
+  // codes (0d770e276) until then: 88a6a28cadb13dc02b99998aa48baa72.
   const std::string denseName = name(dense, model.stateLayout);
-  require(denseName == "88a6a28cadb13dc02b99998aa48baa72",
+  require(denseName == "0b4ff9eaa3b883eed2a98ac9a4fc5b93",
           "a dense layout's cache namespace changed to " + denseName + ": its caches would be emptied");
   require(name(flashNext, model.stateLayout) != "06d3cbb9e548c52d3d582ff9e5d16453" &&
               name(flashNextBf16, model.stateLayout) != "80a5feae1f55cd1b06749217aedfdae3",

@@ -5,7 +5,7 @@
 // read from FIXTURES (dev/tests/fixtures/model-configs/<family>), and the
 // config the installer derives from a GGUF's metadata with the headers it
 // copies. Also the descriptor a context past the native window makes of one,
-// and YaRN's rotary frequencies.
+// and every family's rotary frequencies and its draft's, YaRN's among them.
 //
 //   model-configuration FIXTURES
 
@@ -27,10 +27,12 @@
 #include <initializer_list>
 #include <iostream>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <variant>
+#include <vector>
 
 namespace {
 
@@ -1469,9 +1471,6 @@ void testYarn(const std::filesystem::path &fixtures) {
   constexpr float kTheta = 1.0e7F;
   std::array<float, kPairs> plain{}, scaled{};
   model::rotaryInverseFrequencies(kTheta, kPairs, {}, plain);
-  for (uint32_t pair = 0; pair < kPairs; ++pair)
-    require(plain[pair] == std::pow(kTheta, -static_cast<float>(pair) / kPairs),
-            "the frequencies without YaRN changed");
   const model::RopeScaling yarn{4.0, 262144};
   model::rotaryInverseFrequencies(kTheta, kPairs, yarn, scaled);
   for (uint32_t pair = 0; pair < kPairs; ++pair) {
@@ -1487,6 +1486,119 @@ void testYarn(const std::filesystem::path &fixtures) {
             "YaRN blended pair " + std::to_string(pair) + " to another frequency");
   require(yarn.attentionFactor() == 1.13862943649292F && model::RopeScaling{}.attentionFactor() == 1.0F,
           "YaRN's attention factor is not 0.1 ln(factor) + 1");
+}
+
+// Every family's RoPE frequencies and its draft's, as the reference
+// implementation computes them in fp32: 1 / theta^(2i / 2pairs), the power
+// correctly rounded to fp32, then its fp32 reciprocal; and with YaRN, its
+// fp32 blend of those and 1 / (factor * power). The tables hold their bits,
+// computed with 80-digit decimal powers and fp32 for every other step. The
+// kernels turn pair i at position p by float(p) * f_i (target_rope_pair,
+// rope.metal), one fp32 product as the reference's, of the frequencies the
+// arenas write (rotaryInverseFrequencies), so these must be the reference's
+// to the bit: one ulp off moves an angle by up to 2^-5 rad near position
+// 1M at bases 1e4 and 1e7, 2^-4 at 1e6. Then each table's angles over the
+// 4096 positions that end at 128K, 256K, 512K and 1,048,575, the last
+// position of the longest window a family serves, against the reference's
+// products rounded once (exact in fp64: 24 bits by 24).
+void testRotaryFrequencies() {
+  // Qwen3.5's, 3.6's, 3.8's and Qwen4's targets: 32 pairs of base 1e7, 64
+  // of a head's 256 dimensions.
+  constexpr std::array<uint32_t, 32> kBase1e7Pairs32{
+      0x3f800000, 0x3f1ab32b, 0x3ebaf81b, 0x3e61f835, 0x3e088d77, 0x3da50956, 0x3d47763f, 0x3cf11177,
+      0x3c91ad39, 0x3c301052, 0x3bd4ca15, 0x3b80967d, 0x3b1b690d, 0x3abbd3ed, 0x3a6301e2, 0x3a092e02,
+      0x39a5cb60, 0x394860c1, 0x38f22ce2, 0x3892587e, 0x3830df52, 0x37d5c441, 0x37812dab, 0x371c1fc4,
+      0x36bcb0c1, 0x36640cc6, 0x3609cf4a, 0x35a68e4c, 0x35494c57, 0x34f3499d, 0x3493048e, 0x3431af44};
+  // Flint's target and Inkling-2-Mini's draft: 64 pairs of base 1e4.
+  constexpr std::array<uint32_t, 64> kBase1e4Pairs64{
+      0x3f800000, 0x3f5dafd7, 0x3f3ff911, 0x3f263de0, 0x3f0ff59a, 0x3ef953cf, 0x3ed7e89b, 0x3ebaf81b,
+      0x3ea1e89b, 0x3e8c3504, 0x3e72d423, 0x3e5247ed, 0x3e361887, 0x3e1db040, 0x3e088d77, 0x3dec7fd6,
+      0x3dcccccd, 0x3db15978, 0x3d99940d, 0x3d84fe4d, 0x3d6655c2, 0x3d47763f, 0x3d2cba15, 0x3d159348,
+      0x3d0186e3, 0x3ce054d2, 0x3cc2434f, 0x3ca8398b, 0x3c91ad39, 0x3c7c4d33, 0x3c5a7bf2, 0x3c3d3311,
+      0x3c23d70a, 0x3c0de12d, 0x3bf5b9b0, 0x3bd4ca15, 0x3bb8449c, 0x3b9f91cc, 0x3b8a2e77, 0x3b6f520e,
+      0x3b4f3e38, 0x3b33770f, 0x3b1b690d, 0x3b06946f, 0x3ae91528, 0x3ac9d75c, 0x3aaec98e, 0x3a975c0e,
+      0x3a83126f, 0x3a6301e2, 0x3a44948c, 0x3a2a3b44, 0x3a136a16, 0x39ff4fac, 0x39dd1725, 0x39bf74d7,
+      0x39a5cb60, 0x398f9272, 0x3978a815, 0x395753e4, 0x393a7753, 0x39217916, 0x390bd472, 0x38f22ce2};
+  // The drafts of Qwen3.5-122B-A10B, Qwen3.6-35B-A3B, Qwen3.8-27B,
+  // Qwen4-35B-A3B and Flint: 64 pairs of base 1e7.
+  constexpr std::array<uint32_t, 64> kBase1e7Pairs64{
+      0x3f800000, 0x3f470165, 0x3f1ab32b, 0x3ef0843c, 0x3ebaf81b, 0x3e9157e1, 0x3e61f835, 0x3e2fa92d,
+      0x3e088d77, 0x3dd44d6c, 0x3da50956, 0x3d804b29, 0x3d47763f, 0x3d1b0e01, 0x3cf11177, 0x3cbb65e3,
+      0x3c91ad39, 0x3c627ce5, 0x3c301052, 0x3c08dda5, 0x3bd4ca15, 0x3ba56a3f, 0x3b80967d, 0x3b47eb5e,
+      0x3b1b690d, 0x3af19f02, 0x3abbd3ed, 0x3a9202c3, 0x3a6301e2, 0x3a3077b3, 0x3a092e02, 0x39d54706,
+      0x39a5cb60, 0x3980e1fe, 0x394860c1, 0x391bc44e, 0x38f22ce2, 0x38bc4236, 0x3892587e, 0x3863872c,
+      0x3830df52, 0x38097e8f, 0x37d5c441, 0x37a62cb9, 0x37812dab, 0x3748d669, 0x371c1fc4, 0x36f2bb16,
+      0x36bcb0c1, 0x3692ae6d, 0x36640cc6, 0x3631472c, 0x3609cf4a, 0x35d641c6, 0x35a68e4c, 0x35817985,
+      0x35494c57, 0x351c7b70, 0x34f3499d, 0x34bd1f8c, 0x3493048e, 0x346492ae, 0x3431af44, 0x340a2036};
+  // Qwen3.8-Flash-Next's draft: 64 pairs of base 1e6.
+  constexpr std::array<uint32_t, 64> kBase1e6Pairs64{
+      0x3f800000, 0x3f4e4bad, 0x3f263de0, 0x3f05f6ef, 0x3ed7e89b, 0x3eadfcff, 0x3e8c3504, 0x3e61f835,
+      0x3e361887, 0x3e12bd91, 0x3dec7fd6, 0x3dbe94c6, 0x3d99940d, 0x3d778513, 0x3d47763f, 0x3d20bc1d,
+      0x3d0186e3, 0x3cd0c1a8, 0x3ca8398b, 0x3c879008, 0x3c5a7bf2, 0x3c301052, 0x3c0de12d, 0x3be4aa46,
+      0x3bb8449c, 0x3b947dae, 0x3b6f520e, 0x3b40dac5, 0x3b1b690d, 0x3afa78f0, 0x3ac9d75c, 0x3aa2a6f7,
+      0x3a83126f, 0x3a533f28, 0x3a2a3b44, 0x3a092e02, 0x39dd1725, 0x39b229fa, 0x398f9272, 0x39676492,
+      0x393a7753, 0x39164324, 0x38f22ce2, 0x38c327b5, 0x389d43a4, 0x387d75d4, 0x384c3fbe, 0x382497ab,
+      0x3804a2b2, 0x37d5c441, 0x37ac431d, 0x378ad0ed, 0x375fba4f, 0x37344a0e, 0x371148e3, 0x36ea2732,
+      0x36bcb0c1, 0x36980e02, 0x36751070, 0x36457bab, 0x361f23e4, 0x36003dec, 0x35ceaf79, 0x35a68e4c};
+  // Qwen's 32 pairs with YaRN over its native 262,144 tokens, served for
+  // 262,145 tokens (a factor of 1 + 2^-18) and for 1,010,000, the most:
+  // pairs 0 to 14 keep their frequency, 22 on take 1 / (factor * power),
+  // 15 to 21 blend the two.
+  constexpr std::array<uint32_t, 32> kYarnLeast{
+      0x3f800000, 0x3f1ab32b, 0x3ebaf81b, 0x3e61f835, 0x3e088d77, 0x3da50956, 0x3d47763f, 0x3cf11177,
+      0x3c91ad39, 0x3c301052, 0x3bd4ca15, 0x3b80967d, 0x3b1b690d, 0x3abbd3ed, 0x3a6301e2, 0x3a092dfe,
+      0x39a5cb56, 0x394860ae, 0x38f22cc4, 0x38925867, 0x3830df30, 0x37d5c412, 0x37812d8b, 0x371c1f9d,
+      0x36bcb092, 0x36640c8d, 0x3609cf28, 0x35a68e22, 0x35494c24, 0x34f34960, 0x34930469, 0x3431af18};
+  constexpr std::array<uint32_t, 32> kYarnMost{
+      0x3f800000, 0x3f1ab32b, 0x3ebaf81b, 0x3e61f835, 0x3e088d77, 0x3da50956, 0x3d47763f, 0x3cf11177,
+      0x3c91ad39, 0x3c301052, 0x3bd4ca15, 0x3b80967d, 0x3b1b690d, 0x3abbd3ed, 0x3a6301e2, 0x39f8f739,
+      0x39871a8f, 0x3910bd38, 0x3898840a, 0x381d3d30, 0x379d4bee, 0x3716895c, 0x36861cbc, 0x3622164c,
+      0x35c3e5b5, 0x356cc292, 0x350f12c0, 0x34acead3, 0x3450fc92, 0x33fc9467, 0x3398a20c, 0x3338789b};
+
+  const auto check = [](const std::string &name, float theta, uint32_t pairs, const model::RopeScaling &scaling,
+                        std::span<const uint32_t> reference) {
+    require(pairs == reference.size(), name + " rotates " + std::to_string(pairs) + " pairs");
+    std::vector<float> frequencies(pairs);
+    model::rotaryInverseFrequencies(theta, pairs, scaling, frequencies);
+    for (uint32_t pair = 0; pair < pairs; ++pair)
+      require(std::bit_cast<uint32_t>(frequencies[pair]) == reference[pair],
+              name + "'s frequency of pair " + std::to_string(pair) + " is not its reference's");
+    for (const uint32_t end : {131'071U, 262'143U, 524'287U, 1'048'575U})
+      for (uint32_t position = end - 4'095; position <= end; ++position)
+        for (uint32_t pair = 0; pair < pairs; ++pair) {
+          const float angle = static_cast<float>(position) * frequencies[pair];
+          const double product = double{static_cast<float>(position)} * double{std::bit_cast<float>(reference[pair])};
+          require(angle == static_cast<float>(product), name + "'s angle of pair " + std::to_string(pair) +
+                                                            " at position " + std::to_string(position) +
+                                                            " is not its reference's");
+        }
+  };
+  const auto target = [&](const std::string &name, const model::QwenTargetDimensions &layout,
+                           std::span<const uint32_t> reference) {
+    check(name, layout.rotaryTheta, layout.rotaryPairs, {}, reference);
+  };
+  target("Qwen3.8-27B", model::Qwen3_8Layout{}, kBase1e7Pairs32);
+  target("Qwen3.6-35B-A3B", model::Qwen3_6MoeLayout{}, kBase1e7Pairs32);
+  target("Qwen3.5-122B-A10B", model::kQwen3_5_122BLayout, kBase1e7Pairs32);
+  target("Qwen3.8-Flash-Next", model::Qwen4ExpLayout{}, kBase1e7Pairs32);
+  target("Qwen4-35B-A3B", model::kQwen4_35BLayout, kBase1e7Pairs32);
+  target("Flint", model::FlintLayout{}, kBase1e4Pairs64);
+  const auto draft = [&](const std::string &name, const model::DFlashDraftLayout &layout,
+                         std::span<const uint32_t> reference) {
+    check(name + "'s draft", layout.rotaryTheta, layout.attentionHeadDimension / 2, {}, reference);
+  };
+  draft("Qwen3.8-27B", test::qwen3_8Draft(), kBase1e7Pairs64);
+  draft("Qwen3.6-35B-A3B", test::qwen3_6MoeDraft(), kBase1e7Pairs64);
+  draft("Qwen3.5-122B-A10B", test::qwen3_5_122BDraft(), kBase1e7Pairs64);
+  draft("Qwen4-35B-A3B", test::qwen4_35bDraft(), kBase1e7Pairs64);
+  draft("Flint", test::flintDraft(), kBase1e7Pairs64);
+  draft("Qwen3.8-Flash-Next", test::flashNextDraft(), kBase1e6Pairs64);
+  draft("Inkling-2-Mini", test::inkling2Draft(), kBase1e4Pairs64);
+  const model::Qwen3_8Layout qwen;
+  for (const auto &[tokens, reference] : {std::pair{262'145U, std::span<const uint32_t>{kYarnLeast}},
+                                          std::pair{1'010'000U, std::span<const uint32_t>{kYarnMost}}})
+    check("Qwen3.8-27B with YaRN for " + std::to_string(tokens) + " tokens", qwen.rotaryTheta, qwen.rotaryPairs,
+          {static_cast<double>(tokens) / qwen.nativeContextTokens, qwen.nativeContextTokens}, reference);
 }
 
 // Flint's configs are flat, its GGUF config the release's config.json or
@@ -1965,14 +2077,15 @@ int main(int argc, char **argv) {
     testPrunedExperts(argv[1]);
     testConfigurationCheck(argv[1]);
     testYarn(argv[1]);
+    testRotaryFrequencies();
     testFlint(argv[1]);
     testInkling2(argv[1]);
     testNextLayerMix(argv[1]);
     testLoopAdapter(argv[1]);
     testDraftHeads(argv[1]);
     std::cout << "model configuration: every family, LoRA adapters, sources, one rule per value, quantization, vision, "
-                 "pruned experts, the installer's check, YaRN, Flint, Inkling-2-Mini, the next layer's mix, loop "
-                 "adapters, draft heads PASS\n";
+                 "pruned experts, the installer's check, YaRN, every family's RoPE frequencies and angles to 1M, Flint, "
+                 "Inkling-2-Mini, the next layer's mix, loop adapters, draft heads PASS\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';
     return 1;
