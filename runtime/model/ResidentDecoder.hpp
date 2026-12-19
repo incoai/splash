@@ -22,14 +22,16 @@ public:
   static bool trunkIsQ8(const std::filesystem::path &directory) { return NemoChonk::trunkIsQ8(directory); }
   static uint64_t minimumExpertMemoryBytes() noexcept { return NemoChonk::minimumExpertMemoryBytes(); }
   static uint64_t totalExpertMemoryBytes() noexcept { return NemoChonk::totalExpertMemoryBytes(); }
-  static uint64_t nonExpertBytes(uint32_t context, uint32_t lanes = 1, bool quantizeTrunk = false) {
-    return NemoChonk::nonExpertBytes(context, lanes, quantizeTrunk);
+  static uint64_t nonExpertBytes(uint32_t context, uint32_t lanes = 1, bool quantizeTrunk = false,
+                                 bool externalDraft = false) {
+    return NemoChonk::nonExpertBytes(context, lanes, quantizeTrunk, externalDraft);
   }
   static uint64_t requiredBytes(uint32_t context, uint32_t lanes = 1, bool quantizeTrunk = false,
-                                uint64_t expertMemoryBytes = 0);
+                                uint64_t expertMemoryBytes = 0, bool externalDraft = false);
   ResidentDecoder(metal::MetalBackend &backend, const std::filesystem::path &directory, uint32_t context,
                   uint32_t imagePatches, uint32_t lanes = 1, bool quantizeTrunk = false,
-                  NemoExpertStreaming expertStreaming = {});
+                  NemoExpertStreaming expertStreaming = {},
+                  std::optional<std::filesystem::path> draftDirectory = std::nullopt);
   ~ResidentDecoder() override;
   [[nodiscard]] CommandLimits commandLimits() const noexcept override;
   [[nodiscard]] StateAdmission begin(const ModelRequest &request) override;

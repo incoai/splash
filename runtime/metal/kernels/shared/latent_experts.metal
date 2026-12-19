@@ -2171,6 +2171,22 @@ kernel void pack_verify_ids(device const uint *anchor_ids [[buffer(0)]], device 
   for (uint j = 0; j < m.y; ++j) target_ids[m.x + 1u + j] = draft_ids[(j + 1u) * m.w + m.z];
 }
 
+// Pack anchor + up to m.y DFlash2 tree tokens (clamped to tree_sizes[tid]) into target_ids.
+// meta[p] = {dstRowOff, proposals, treeStride, 0}.
+kernel void pack_dflash_verify_ids(device const uint *tree_tokens [[buffer(0)]],
+                                   device const uint *tree_sizes [[buffer(1)]],
+                                   device const uint4 *meta [[buffer(2)]], device uint *target_ids [[buffer(3)]],
+                                   constant uint &lanes [[buffer(4)]], uint tid [[thread_index_in_threadgroup]]) {
+  if (tid >= lanes) return;
+  const uint4 m = meta[tid];
+  const uint base = tid * m.z;
+  const uint anchor = tree_tokens[base];
+  const uint avail = tree_sizes[tid];
+  target_ids[m.x] = anchor;
+  for (uint j = 0; j < m.y; ++j)
+    target_ids[m.x + 1u + j] = (j + 1u < avail) ? tree_tokens[base + 1u + j] : anchor;
+}
+
 // Pack per-lane (token, target readout) rows for batched MTP KV-cache rebuild.
 // meta[l] = {dstRowOff, srcRowOff, count, (skip << 31) | laneIndex}.
 kernel void pack_mtp_cache_rows(device const uint *target_ids [[buffer(0)]],

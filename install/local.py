@@ -157,10 +157,14 @@ def _prepare(target, draft, mmproj, lora, language_only, models_root):
         if inspected.family.draft_repo is not None:
             repo = _draft(inspected.family, draft)
             files |= upstream.draft_files(repo, inspected)
-        elif draft or lora:
-            raise ModelError(
-                "a model with its own predictor takes no external draft or adapter"
-            )
+        else:
+            if lora:
+                raise ModelError(
+                    "a model with its own predictor takes no LoRA adapter"
+                )
+            if draft:
+                repo = hub.Repository.local_directory(draft)
+                files |= upstream.draft_files(repo, inspected)
     files |= {path: source.paths[name] for path, name in inspected.files.items()}
     files |= adapter
     record = upstream.assembly_record(
@@ -226,9 +230,9 @@ def _from_installation(args):
     if (
         record["target_format"] == "mistral"
         or (family is not None and family.draft_repo is None)
-    ) and (args.lora or args.draft_model):
+    ) and args.lora:
         raise ModelError(
-            "a model with its own predictor takes no external draft or adapter"
+            "a model with its own predictor takes no LoRA adapter"
         )
     selected = {
         name: entry
@@ -256,10 +260,15 @@ def _from_installation(args):
         if family is None:
             raise ModelError(f"unknown installed family {record['family']}")
         # model-check reads only headers, also from the installed shards.
+        target_config = (
+            resolved / "target" / "params.json"
+            if record["target_format"] == "mistral"
+            else resolved / "config.json"
+        )
         target = upstream.Target(
             record["target_format"],
             record["vision_format"],
-            resolved / "config.json",
+            target_config,
             resolved / "target",
             family,
             {},

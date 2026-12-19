@@ -1729,20 +1729,21 @@ std::string_view inspectSourceConfiguration(std::string_view targetFormat, std::
                                             std::optional<gguf::WeightModes> *weights) {
   @autoreleasepool {
     if (targetFormat == "mistral") {
-      if (draft || (visionFormat != "none" && visionFormat != "safetensors") || !targetHeaders ||
+      if ((visionFormat != "none" && visionFormat != "safetensors") || !targetHeaders ||
           config != *targetHeaders / "params.json")
         throw std::invalid_argument("expected the native Mistral checkpoint and its params.json");
       NemoChonk::inspect(*targetHeaders, visionFormat == "safetensors");
+      if (draft) NemoChonk::inspectDraft(*draft);
       return NemoChonk::family;
     }
     NSDictionary *target = readObject(config, "upstream model config");
     if (targetFormat == "gguf" && isNemochonkConfig(target)) {
-      if (draft) throw std::invalid_argument("a model with its own predictor takes no external draft");
       if (visionFormat != "none" && visionFormat != "gguf")
         throw std::invalid_argument("unsupported vision format for NemoChonk GGUF");
       if (!targetHeaders) throw std::invalid_argument("a GGUF target is checked with its headers");
       if (visionFormat == "gguf") validateNemochonkVisionConfig(target);
       NemoChonk::inspectGguf(*targetHeaders, visionFormat == "gguf", weights);
+      if (draft) NemoChonk::inspectDraft(*draft);
       return NemoChonk::family;
     }
     NSDictionary *checkpoint = draft ? readObject(*draft, "draft config") : nil;

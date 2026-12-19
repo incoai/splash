@@ -549,7 +549,7 @@ class NemoChonkGgufTests(unittest.TestCase):
         self.assertNotIn(assembly.GGUF_PREDICTOR, record["files"])
         self.assertIn("vision_unavailable", record)
 
-    def test_prepare_local_model_pairs_companion_mtp_and_refuses_draft(self):
+    def test_prepare_local_model_pairs_companion_mtp_and_optional_dflash2(self):
         local_dir = self.root / "local-nano"
         variant_dir = local_dir / "UD-Q4_K_XL"
         variant_dir.mkdir(parents=True)
@@ -572,10 +572,59 @@ class NemoChonkGgufTests(unittest.TestCase):
         self.assertIn("tokenizer/tekken.json", record["files"])
         self.assertEqual(assembly.vocabulary(prepared), 262144)
 
-        fake_draft = self.root / "fake-draft"
-        fake_draft.mkdir()
-        with self.assertRaisesRegex(models.ModelError, "external draft"):
-            local.prepare_local_model(gguf_file, draft=fake_draft, models_dir=models_dir)
+        # Valid local DFlash2 checkpoint is accepted and verified by model-check.
+        valid_draft = self.root / "valid-dflash2"
+        valid_draft.mkdir()
+        (valid_draft / "config.json").write_text(
+            json.dumps(
+                {
+                    "architectures": ["DFlash2DraftModel"],
+                    "hidden_size": 3072,
+                    "vocab_size": 262144,
+                    "head_dim": 128,
+                    "sliding_window": 2048,
+                    "rms_norm_eps": 1e-6,
+                    "hidden_act": "silu",
+                    "attention_bias": False,
+                    "tie_word_embeddings": False,
+                    "num_hidden_layers": 5,
+                    "intermediate_size": 6144,
+                    "num_attention_heads": 16,
+                    "num_key_value_heads": 2,
+                    "is_causal": False,
+                    "layer_types": ["sliding_attention"] * 5,
+                    "rope_parameters": {"rope_type": "default", "rope_theta": 10000.0},
+                    "dflash_config": {
+                        "block_size": 8,
+                        "conv_group_size": 16,
+                        "conv_kernel_size": 2,
+                        "selector_rank": 256,
+                        "selector_top_k": 16,
+                        "mask_token_id": 500,
+                        "target_layer_ids": [5, 21, 39, 57, 72],
+                    },
+                }
+            )
+        )
+        (valid_draft / "model.safetensors").write_bytes(
+            (2).to_bytes(8, "little") + b"{}"
+        )
+        prepared_draft = local.prepare_local_model(
+            gguf_file, draft=valid_draft, models_dir=models_dir
+        )
+        draft_record = assembly.verify(prepared_draft)
+        self.assertEqual(set(draft_record["sources"]), {"target", "draft"})
+        self.assertIn("draft/model.safetensors", draft_record["files"])
+
+        # Incompatible draft target_layer_ids is rejected by model-check.
+        bad_draft = self.root / "bad-dflash2"
+        bad_draft.mkdir()
+        bad_cfg = json.loads((valid_draft / "config.json").read_text())
+        bad_cfg["dflash_config"]["target_layer_ids"] = [1, 2, 3, 4, 5]
+        (bad_draft / "config.json").write_text(json.dumps(bad_cfg))
+        (bad_draft / "model.safetensors").write_bytes((2).to_bytes(8, "little") + b"{}")
+        with self.assertRaisesRegex(models.ModelError, "target_layer_ids"):
+            local.prepare_local_model(gguf_file, draft=bad_draft, models_dir=models_dir)
 
 
 if __name__ == "__main__":

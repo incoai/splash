@@ -154,6 +154,9 @@ public:
   void packVerifyIds(metal::CommandGraph &graph, const metal::MetalBuffer &anchorIds,
                      const metal::MetalBuffer &draftIds, const metal::MetalBuffer &meta,
                      const metal::MetalBuffer &targetIds, uint32_t lanes) const;
+  void packDFlashVerifyIds(metal::CommandGraph &graph, const metal::MetalBuffer &treeTokens,
+                           const metal::MetalBuffer &treeSizes, const metal::MetalBuffer &meta,
+                           const metal::MetalBuffer &targetIds, uint32_t lanes) const;
   void packMtpCacheRows(metal::CommandGraph &graph, const metal::MetalBuffer &targetIds,
                         const metal::MetalBuffer &batchReadout, const metal::MetalBuffer &prevReadouts,
                         const metal::MetalBuffer &meta, const metal::MetalBuffer &mtpTokens,

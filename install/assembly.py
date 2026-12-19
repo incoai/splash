@@ -228,7 +228,7 @@ def _well_formed(record):
         and (not gguf_target or models.is_hex_digest(record["metadata"], 64))
         and isinstance(sources, dict)
         and (
-            set(sources) == {"target"}
+            set(sources) in ({"target"}, {"target", "draft"})
             if embedded_predictor
             else set(sources) - {"tokenizer"} == {"target", "draft"}
         )

@@ -132,17 +132,24 @@ class UpstreamTest(unittest.TestCase):
                 (2).to_bytes(8, "little") + b"{}"
             )
 
+        def ext_draft(path):
+            path.mkdir(parents=True)
+            (path / "config.json").write_text('{"architectures": ["DFlash2DraftModel"]}')
+            (path / "model.safetensors").write_bytes((2).to_bytes(8, "little") + b"{}")
+
         fake = FakeHub(self, self.cache)
         repo = "someone/preview"
+        draft_repo = "someone/nano-dflash2"
         fake.publish(repo, "a" * 40, checkpoint)
+        fake.publish(draft_repo, "b" * 40, ext_draft)
         chosen = selection(self.root, repo)
         family = families.named("NemoChonk-Nano-95B-A7B")
         with mock.patch.object(upstream, "check_model", return_value=family):
             self.prepare(chosen)
             again, _ = self.prepare(chosen)
             self.assertIn("already installed", again)
-            with self.assertRaisesRegex(models.ModelError, "no external draft"):
-                self.prepare(dataclasses.replace(chosen, draft_model="someone/draft"))
+            with self.assertRaisesRegex(models.ModelError, "--draft-revision requires"):
+                self.prepare(dataclasses.replace(chosen, draft_revision="b" * 40))
         self.assertEqual({name for name, _ in fake.requests}, {repo})
         record = assembly.verify(chosen.link)
         self.assertEqual(record["target_format"], "mistral")
@@ -150,6 +157,14 @@ class UpstreamTest(unittest.TestCase):
         self.assertEqual(assembly.vocabulary(chosen.link), 262144)
         self.assertEqual((chosen.link / "tokenizer/tekken.json").read_text(), "{}")
         self.assertTrue((chosen.link / "target/consolidated.safetensors").is_file())
+
+        # Optional explicit --draft-model installs and verifies an external DFlash2 draft.
+        with_draft = selection(self.root, repo, draft_model=draft_repo)
+        with mock.patch.object(upstream, "check_model", return_value=family):
+            self.prepare(with_draft)
+        draft_record = assembly.verify(with_draft.link)
+        self.assertEqual(set(draft_record["sources"]), {"target", "draft"})
+        self.assertTrue((with_draft.link / "draft/model.safetensors").is_file())
 
     def test_a_former_draft_stands_in_until_a_start_reaches_the_hub(self):
         """Without the Hub, a Qwen4-35B-A3B model installs from a Hub cache

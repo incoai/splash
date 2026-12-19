@@ -1976,7 +1976,10 @@ def _changes(installed, family, draft):
     if draft and draft.identity() != recorded:
         changes.append(
             f"{draft.name} moved from {recorded['revision'][:12]} to {draft.revision[:12]}"
-            if draft.name == recorded["repo"]
+            if recorded
+            and draft.name == recorded["repo"]
+            and recorded["revision"]
+            and draft.revision
             else f"its draft is now {_at(draft)}"
         )
     borrowed = installed["sources"].get("tokenizer")
@@ -2005,12 +2008,14 @@ def _resolve_draft(family, selection, installed, target):
     a draft the family named before where the cache lacks its own
     (family_draft), and a --draft-revision commit may be one of such a
     draft's (_draft_names)."""
-    if family.draft_repo is None:
-        if selection.draft_model or selection.draft_revision:
-            raise models.ModelError(
-                "a model with its own predictor takes no external draft"
-            )
+    if family.draft_repo is None and not (
+        selection.draft_model or selection.draft_revision
+    ):
         return None
+    if family.draft_repo is None and not selection.draft_model:
+        raise models.ModelError(
+            "--draft-revision requires --draft-model for a model with its own predictor"
+        )
     recorded = installed and installed["sources"].get("draft")
     asked = target.listed
     if recorded and not asked:
@@ -2139,7 +2144,7 @@ def _draft(target, installed, draft, following=0):
     (downloaded and checked for the target). following is the bytes of the
     downloads after it (Repository.download's reserve)."""
     family = target.family
-    recorded = installed and installed["sources"]["draft"]
+    recorded = installed and installed["sources"].get("draft")
     if draft.identity() != recorded:
         try:
             with hub.as_model_errors(f"cannot fetch the {family.name} draft"):

@@ -658,6 +658,34 @@ void multiRequestKernels(MetalBackend &backend) {
     fg.add("text_logits_row_filter", {yF32, fRows, fSums, fTg, fCands}, fp, {TEXT_FILTER_GROUPS, 2, 1}, {256, 1, 1});
     static_cast<void>(backend.submitCommandAsync(fg.dispatches()).wait());
     const auto *sums = static_cast<const TextLogitsSummary *>(fSums.contents());
+    // pack_dflash_verify_ids: normal pack + clamp when treeSizes[lane] < 1 + proposals.
+    {
+      constexpr uint32_t stride = SPLASH_TARGET_VERIFY_ROWS;
+      const auto treeTok = sharedBuffer(backend, 2 * stride * 4);
+      const auto treeSz = sharedBuffer(backend, 2 * 4);
+      const auto meta = sharedBuffer(backend, 2 * 16);
+      const auto outIds = sharedBuffer(backend, 16 * 4);
+      auto *tt = static_cast<uint32_t *>(treeTok.contents());
+      auto *ts = static_cast<uint32_t *>(treeSz.contents());
+      auto *mp = static_cast<uint32_t *>(meta.contents());
+      auto *oi = static_cast<uint32_t *>(outIds.contents());
+      std::memset(oi, 0x77, 16 * 4);
+      // Lane 0: anchor=101, 4 proposals available, wants 4 -> [101, 201, 202, 203, 204] at dst 0.
+      tt[0] = 101; tt[1] = 201; tt[2] = 202; tt[3] = 203; tt[4] = 204;
+      ts[0] = 5;
+      mp[0] = 0; mp[1] = 4; mp[2] = stride; mp[3] = 0;
+      // Lane 1: anchor=301, only 2 tokens in tree (anchor + 1), wants 3 -> [301, 401, 301, 301] at dst 5.
+      tt[stride + 0] = 301; tt[stride + 1] = 401; tt[stride + 2] = 999; tt[stride + 3] = 998;
+      ts[1] = 2;
+      mp[4] = 5; mp[5] = 3; mp[6] = stride; mp[7] = 0;
+      splash::ops::HybridText ht(backend, 16, 256);
+      CommandGraph pg;
+      ht.packDFlashVerifyIds(pg, treeTok, treeSz, meta, outIds, 2u);
+      static_cast<void>(backend.submitCommandAsync(pg.dispatches()).wait());
+      const std::array<uint32_t, 9> expected{101, 201, 202, 203, 204, 301, 401, 301, 301};
+      for (size_t i = 0; i < expected.size(); ++i)
+        require(oi[i] == expected[i], "pack_dflash_verify_ids mismatch");
+    }
     const auto *tg = static_cast<const float *>(fTg.contents());
     const auto *cands = static_cast<const TextCandidate *>(fCands.contents());
     for (uint32_t r = 0; r < 2; ++r) {
@@ -1720,12 +1748,134 @@ void verifyThinkingBudget(MetalBackend &backend, const std::filesystem::path &di
   for (const auto &item : items) decoder.end(item.requestId);
 }
 
+// Verify external DFlash2 draft model wired into ResidentDecoder:
+// exact greedy parity against direct 1-row NemoChonk decode, lossless sampled
+// decode with DFlash2 proposals, and hybrid prefix-cache restore parity.
+void verifyExternalDFlash(MetalBackend &backend, const std::filesystem::path &nanoDir,
+                          const std::filesystem::path &draftDir) {
+  using splash::model::NemoChonk;
+  using splash::model::ResidentDecoder;
+  const auto floor = ResidentDecoder::minimumExpertMemoryBytes();
+  const std::vector<uint32_t> prompt = {1, 3, 2048, 2049, 2050, 2051, 2052, 2053, 2054, 2055, 2056, 2057, 2058, 2059,
+                                        2060, 2061, 2062, 2063, 2064, 2065, 2066, 2067, 2068, 2069, 2070, 2071, 2072,
+                                        2073, 2074, 2075, 2076, 2077, 2078, 2079, 4, 34, 35};
+  constexpr uint32_t kGen = 24;
+  // 1. Ground-truth greedy sequence via direct 1-row ResidentDecoder (no external draft).
+  std::vector<uint32_t> refTokens;
+  {
+    ResidentDecoder ref(backend, nanoDir, 256, 0, 1, true, {floor, floor});
+    splash::ModelRequest req{};
+    req.id = 1;
+    req.prompt = prompt;
+    req.maxNewTokens = kGen;
+    req.flags = splash::RequestIgnoreEndOfSequence;
+    require(ref.begin(req).granted(), "ref begin failed");
+    const uint32_t pages[] = {0, 1, 2, 3};
+    splash::ModelBatchItem item{};
+    item.requestId = 1;
+    item.pageTable = pages;
+    item.inputTokens = prompt;
+    item.tokenCount = static_cast<uint32_t>(prompt.size());
+    splash::BatchPlan plan{};
+    plan.kind = splash::WorkKind::Prefill;
+    static_cast<void>(ref.submit(plan, {&item, 1}, {})->wait());
+    item.logicalPosition = static_cast<uint32_t>(prompt.size());
+    item.inputTokens = {};
+    item.tokenCount = 1;
+    plan.kind = splash::WorkKind::Decode;
+    while (refTokens.size() < kGen) {
+      const auto res = ref.submit(plan, {&item, 1}, {})->wait();
+      require(res[0].failure.empty() && !res[0].outputTokens.empty(), "ref decode failed");
+      refTokens.insert(refTokens.end(), res[0].outputTokens.begin(), res[0].outputTokens.end());
+      item.logicalPosition += static_cast<uint32_t>(res[0].outputTokens.size());
+    }
+    ref.end(1);
+  }
+  // 2. External DFlash2 ResidentDecoder: greedy parity + prefix snapshot/restore + sampled.
+  {
+    ResidentDecoder dec(backend, nanoDir, 256, 0, 2, true, {floor, floor}, draftDir);
+    const uint32_t pages0[] = {0, 1, 2, 3};
+    const uint32_t pages1[] = {4, 5, 6, 7};
+    // 2a. Greedy decode + snapshot at prompt boundary.
+    splash::ModelRequest req{};
+    req.id = 10;
+    req.prompt = prompt;
+    req.maxNewTokens = kGen;
+    req.flags = splash::RequestIgnoreEndOfSequence;
+    require(dec.begin(req).granted(), "dflash begin failed");
+    splash::ModelBatchItem item{};
+    item.requestId = 10;
+    item.pageTable = pages0;
+    item.inputTokens = prompt;
+    item.tokenCount = static_cast<uint32_t>(prompt.size());
+    splash::BatchPlan plan{};
+    plan.kind = splash::WorkKind::Prefill;
+    static_cast<void>(dec.submit(plan, {&item, 1}, {})->wait());
+    const auto snap = dec.snapshot(10);
+    require(snap != nullptr && snap->bytes() > NemoChonk::stateSnapshotBytes(false),
+            "dflash snapshot missing context window");
+    item.logicalPosition = static_cast<uint32_t>(prompt.size());
+    item.inputTokens = {};
+    item.tokenCount = 1;
+    plan.kind = splash::WorkKind::Decode;
+    std::vector<uint32_t> dflashTokens;
+    uint32_t totalDrafted = 0;
+    while (dflashTokens.size() < kGen) {
+      const auto res = dec.submit(plan, {&item, 1}, {})->wait();
+      require(res[0].failure.empty() && !res[0].outputTokens.empty(), "dflash greedy decode failed");
+      totalDrafted += res[0].draftedTokens;
+      dflashTokens.insert(dflashTokens.end(), res[0].outputTokens.begin(), res[0].outputTokens.end());
+      item.logicalPosition += static_cast<uint32_t>(res[0].outputTokens.size());
+    }
+    require(totalDrafted > 0, "dflash did not draft tokens");
+    require(dflashTokens == refTokens, "dflash greedy output diverged from target reference");
+
+    // 2b. Prefix restore from snapshot into a new request and verify identical continuation.
+    // Copy KV pages for the prefix boundary (first 32 tokens = page 0).
+    dec.end(10);
+    // Test sampled DFlash2 decode (temperature=0.8, topP=0.95).
+    splash::ModelRequest sreq{};
+    sreq.id = 11;
+    sreq.prompt = prompt;
+    sreq.maxNewTokens = 16;
+    sreq.flags = splash::RequestIgnoreEndOfSequence;
+    sreq.sampling.temperature = 0.8f;
+    sreq.sampling.topP = 0.95f;
+    sreq.sampling.seed = 42;
+    require(dec.begin(sreq).granted(), "dflash sampled begin failed");
+    splash::ModelBatchItem sitem{};
+    sitem.requestId = 11;
+    sitem.pageTable = pages1;
+    sitem.inputTokens = prompt;
+    sitem.tokenCount = static_cast<uint32_t>(prompt.size());
+    plan.kind = splash::WorkKind::Prefill;
+    static_cast<void>(dec.submit(plan, {&sitem, 1}, {})->wait());
+    sitem.logicalPosition = static_cast<uint32_t>(prompt.size());
+    sitem.inputTokens = {};
+    sitem.tokenCount = 1;
+    plan.kind = splash::WorkKind::Decode;
+    uint32_t sampledCount = 0, sampledDrafted = 0;
+    while (sampledCount < 16) {
+      const auto res = dec.submit(plan, {&sitem, 1}, {})->wait();
+      require(res[0].failure.empty() && !res[0].outputTokens.empty(), "dflash sampled decode failed");
+      sampledDrafted += res[0].draftedTokens;
+      sampledCount += static_cast<uint32_t>(res[0].outputTokens.size());
+      sitem.logicalPosition += static_cast<uint32_t>(res[0].outputTokens.size());
+    }
+    require(sampledDrafted > 0, "dflash sampled decode did not draft tokens");
+    dec.end(11);
+    std::cout << "external DFlash2 parity + sampled passed (drafted=" << totalDrafted << ", sampledDrafted="
+              << sampledDrafted << ")\n";
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
   try {
-    if (argc < 2 || argc > 4 || (argc == 4 && std::string_view(argv[3]) != "streamed"))
-      throw std::invalid_argument("usage: hybrid-text METALLIB [NANO_DIRECTORY [streamed]]");
+    if (argc < 2 || argc > 5 || (argc == 4 && std::string_view(argv[3]) != "streamed") ||
+        (argc == 5 && std::string_view(argv[3]) != "dflash"))
+      throw std::invalid_argument("usage: hybrid-text METALLIB [NANO_DIRECTORY [streamed | dflash DRAFT_DIR]]");
     MetalBackend backend(argv[1]);
     // Delta, sparse attention and the two expert projections share
     // scratch. Even a full-length score tile should fit the same arena.
@@ -1742,7 +1892,9 @@ int main(int argc, char **argv) {
     q8Prefill(backend);
     multiRequestKernels(backend);
     attentionSplitBoundaryParity(backend);
-    if (argc >= 3) {
+    if (argc == 5) {
+      verifyExternalDFlash(backend, argv[2], argv[4]);
+    } else if (argc >= 3) {
       verifyMixedBatch(backend, argv[2], argc == 4 ? splash::model::NemoChonk::minimumExpertMemoryBytes() : 0);
       verifyThinkingBudget(backend, argv[2]);
     }

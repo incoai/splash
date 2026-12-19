@@ -909,6 +909,12 @@ void HybridText::packVerifyIds(CommandGraph &graph, const MetalBuffer &anchorIds
   graph.add("pack_verify_ids", {anchorIds, draftIds, meta, targetIds}, lanes, {1, 1, 1}, {32, 1, 1});
 }
 
+void HybridText::packDFlashVerifyIds(CommandGraph &graph, const MetalBuffer &treeTokens, const MetalBuffer &treeSizes,
+                                     const MetalBuffer &meta, const MetalBuffer &targetIds, uint32_t lanes) const {
+  if (!lanes || lanes > 8) throw std::invalid_argument("invalid DFlash verify pack lanes");
+  graph.add("pack_dflash_verify_ids", {treeTokens, treeSizes, meta, targetIds}, lanes, {1, 1, 1}, {32, 1, 1});
+}
+
 void HybridText::packMtpCacheRows(CommandGraph &graph, const MetalBuffer &targetIds, const MetalBuffer &batchReadout,
                                   const MetalBuffer &prevReadouts, const MetalBuffer &meta,
                                   const MetalBuffer &mtpTokens, const MetalBuffer &mtpHidden, uint32_t maxCount,
