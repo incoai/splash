@@ -373,6 +373,12 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
   const ops::AttentionVariant variant = geometry_.attentionVariant(layer);
   if (!blocks.empty() && blocks.size() != step.sequences.size())
     throw std::invalid_argument("Qwen attention blocks do not match its sequences");
+  // A layer that outputs its read rows alone adds its output to their
+  // residual rows, which it gathers; a family whose sublayers add theirs
+  // through a post norm (ffnEndsOnResidual false) passes none and gathers
+  // them itself (addReadResidual).
+  if (!step.readRows.empty() && !output.residual && geometry_.ffnEndsOnResidual)
+    throw std::logic_error("a Qwen prefill layer that outputs its read rows alone has no residual rows");
   const std::span<const kv::ChunkedPrefillParams> sequences = step.attentionSequences();
   const ops::AttentionRows rows = step.attentionRows(variant.windowTokens != 0);
   const ops::LaneTable &pageTables = step.pageTables[geometry_.kvLayout.blockPage(layer)];

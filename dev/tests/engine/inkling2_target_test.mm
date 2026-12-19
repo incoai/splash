@@ -122,7 +122,7 @@ std::vector<uint32_t> prompt(uint32_t tokens) {
 
 // The fixture's draft, of one layer, reading the target layer ids `ids`.
 model::DFlashDraftLayout draftReading(const model::Inkling2LoopLayout &layout, std::span<const uint32_t> ids) {
-  return model::draftLayout(layout.hiddenSize, layout.vocabularySize, 1, 256, 10'000.0F, ids);
+  return model::draftLayout(layout.hiddenSize, layout.vocabularySize, 1, 256, 10'000.0F, ids, {}, layout.rmsEpsilon);
 }
 
 // The kCaptured ids from `first` on.

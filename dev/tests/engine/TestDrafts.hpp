@@ -25,22 +25,26 @@ namespace splash::test {
 [[nodiscard]] inline model::DFlashDraftLayout qwen3_8Draft() {
   constexpr model::Qwen3_8Layout target;
   constexpr std::array<uint32_t, 5> targetLayers{5, 19, 33, 47, 61};
-  return model::draftLayout(target.hiddenSize, target.vocabularySize, 5, 17408, 10'000'000.0F, targetLayers);
+  return model::draftLayout(target.hiddenSize, target.vocabularySize, 5, 17408, 10'000'000.0F, targetLayers, {},
+                            target.rmsEpsilon);
 }
 [[nodiscard]] inline model::DFlashDraftLayout qwen3_6MoeDraft() {
   constexpr model::Qwen3_6MoeLayout target;
   constexpr std::array<uint32_t, 8> targetLayers{1, 6, 11, 16, 22, 27, 32, 37};
-  return model::draftLayout(target.hiddenSize, target.vocabularySize, 6, 6144, 10'000'000.0F, targetLayers);
+  return model::draftLayout(target.hiddenSize, target.vocabularySize, 6, 6144, 10'000'000.0F, targetLayers, {},
+                            target.rmsEpsilon);
 }
 [[nodiscard]] inline model::DFlashDraftLayout qwen3_5_122BDraft() {
   constexpr model::Qwen3_6MoeLayout target = model::kQwen3_5_122BLayout;
   constexpr std::array<uint32_t, 8> targetLayers{1, 7, 14, 20, 26, 32, 39, 45};
-  return model::draftLayout(target.hiddenSize, target.vocabularySize, 6, 9216, 10'000'000.0F, targetLayers);
+  return model::draftLayout(target.hiddenSize, target.vocabularySize, 6, 9216, 10'000'000.0F, targetLayers, {},
+                            target.rmsEpsilon);
 }
 [[nodiscard]] inline model::DFlashDraftLayout flashNextDraft() {
   constexpr model::Qwen4ExpLayout target;
   constexpr std::array<uint32_t, 4> targetLayers{3, 17, 31, 47};
-  return model::draftLayout(target.hiddenSize, target.vocabularySize, 3, 5120, 1'000'000.0F, targetLayers);
+  return model::draftLayout(target.hiddenSize, target.vocabularySize, 3, 5120, 1'000'000.0F, targetLayers, {},
+                            target.rmsEpsilon);
 }
 // RadixArk's released draft of Qwen4-35B-A3B
 // (qwen4-35b-a3b/draft/config.json): 16 query heads over 2 KV heads, its
@@ -50,19 +54,21 @@ namespace splash::test {
   constexpr model::Qwen4ExpLayout target = model::kQwen4_35BLayout;
   constexpr std::array<uint32_t, 5> targetLayers{19, 23, 27, 31, 35};
   return model::draftLayout(target.hiddenSize, target.vocabularySize, 5, 6144, 10'000'000.0F, targetLayers,
-                            {.query = 16, .kv = 2, .causal = true});
+                            {.query = 16, .kv = 2, .causal = true}, target.rmsEpsilon);
 }
 
 [[nodiscard]] inline model::DFlashDraftLayout flintDraft() {
   constexpr model::FlintLayout target;
   constexpr std::array<uint32_t, 5> targetLayers{1, 12, 24, 35, 47};
-  return model::draftLayout(target.hiddenSize, target.vocabularySize, 1, 6144, 10'000'000.0F, targetLayers);
+  return model::draftLayout(target.hiddenSize, target.vocabularySize, 1, 6144, 10'000'000.0F, targetLayers, {},
+                            target.rmsEpsilon);
 }
 
 [[nodiscard]] inline model::DFlashDraftLayout inkling2Draft() {
   constexpr model::Inkling2LoopLayout target;
   constexpr std::array<uint32_t, 4> targetLayers{5, 23, 41, 48};
-  return model::draftLayout(target.hiddenSize, target.vocabularySize, 5, 6912, 10'000.0F, targetLayers);
+  return model::draftLayout(target.hiddenSize, target.vocabularySize, 5, 6912, 10'000.0F, targetLayers, {},
+                            target.rmsEpsilon);
 }
 
 [[nodiscard]] inline model::DFlashDraftLayout museGlimmerDraft() {

@@ -1137,15 +1137,25 @@ class ProtocolPythonTests(unittest.TestCase):
             flags=p.RequestFlag.THINKING_RETURNS | p.RequestFlag.THINKING_HEADER,
         )
         self.assertEqual(decode_client(p.serialize_message(header)), header)
-        # An undefined bit, ignoring end-of-sequence where a grammar or
-        # scoring decides the output, thinking strictly there or without a
-        # thinking budget, opening thinking again without a budget's start,
-        # or at a header without opening it again or with a start of one
-        # token, fails the request.
+        # An undefined bit (bit 5 among them, which the frame sets itself
+        # where a span holds frames), ignoring end-of-sequence where a
+        # grammar or scoring decides the output, thinking strictly there or
+        # without a thinking budget, opening thinking again without a
+        # budget's start, or at a header without opening it again or with a
+        # start of one token, fails the request.
         cases = (
             [
                 (replace(request, flags=flags), p.IssueCode.INVALID_ENUM_VALUE)
-                for flags in (1 << 6, 1 << 31, 0xFFFFFFFF, True, -1, 1 << 32, 1.0)
+                for flags in (
+                    1 << 5,
+                    1 << 6,
+                    1 << 31,
+                    0xFFFFFFFF,
+                    True,
+                    -1,
+                    1 << 32,
+                    1.0,
+                )
             ]
             + [
                 (replace(base, flags=flag), p.IssueCode.INVALID_CONSTRAINT)

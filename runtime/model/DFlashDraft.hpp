@@ -147,8 +147,7 @@ struct DraftAttentionHeads final {
 [[nodiscard]] DFlashDraftLayout draftLayout(uint32_t hiddenSize, uint32_t vocabularySize, uint32_t layers,
                                             uint32_t intermediateSize, float rotaryTheta,
                                             std::span<const uint32_t> targetLayers,
-                                            DraftAttentionHeads heads = {},
-                                            double rmsEpsilon = SPLASH_RMS_EPSILON);
+                                            DraftAttentionHeads heads, double rmsEpsilon);
 
 struct DFlashDecodeBuffers final {
   ops::LinearScratch linearScratch{};

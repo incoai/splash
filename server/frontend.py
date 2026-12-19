@@ -741,9 +741,7 @@ class Frontend:
                 cache_salt,
                 check_context=False,
                 without_slot=without_slot,
-                reasoning_off=self._reasoning_off(
-                    prompt, self._thinking_token_budget(body)
-                ),
+                reasoning_off=self._reasoning_off(prompt, body),
             )
             return self._image_token_count(
                 rendered.tokens,
@@ -803,9 +801,7 @@ class Frontend:
                 check_context=False,
                 add_generation_prompt=add_generation_prompt,
                 without_slot=without_slot,
-                reasoning_off=self._reasoning_off(
-                    prompt, self._thinking_token_budget(body)
-                ),
+                reasoning_off=self._reasoning_off(prompt, body),
                 decode_videos=False,
             ).text
 
@@ -1223,7 +1219,7 @@ class Frontend:
             answering,
         )
 
-    def _reasoning_off(self, prompt, thinking_token_budget):
+    def _reasoning_off(self, prompt, body):
         """How a request that turns its reasoning off is served, where
         nothing but the model's start could turn it off, as the model opens
         its reasoning itself in a message the generation prompt begins
@@ -1249,6 +1245,10 @@ class Frontend:
         (Job.reasoning_withheld)."""
         if not self.chat_format.answer_opening:
             return None
+        # Read past the format's check: count_tokens and apply_template read
+        # the budget nowhere else, and a format that opens no answer ignores
+        # it there.
+        thinking_token_budget = self._thinking_token_budget(body)
         options = (
             template_options(
                 reasoning_effort=prompt.reasoning_effort,
@@ -1315,7 +1315,7 @@ class Frontend:
         # response schema share one. A request that turns its reasoning off
         # may be held to one it does not ask for, and its grammar to no
         # reasoning message (_reasoning_off).
-        reasoning_off = self._reasoning_off(prompt, options.thinking_token_budget)
+        reasoning_off = self._reasoning_off(prompt, body)
         implied = reasoning_off is ReasoningOff.CALL_OR_ANSWER
         constrained = prompt.constrained or implied
         tool_constrained = tool_policy is not None and constrained

@@ -1004,8 +1004,10 @@ a family whose model takes them, Muse Glimmer: `video_url` parts, and the
 template's other names for one, `video` and `input_video`, the URL a string
 or `{"url": ...}` in the part's `video_url` field (`video`'s for `video`), of
 `video/mp4` or `video/quicktime` and up to 64 MiB. Every other family refuses
-a video part with 400 (`video_url content is not supported`), and Responses
-and Messages have none. A video decodes as macOS decodes it (H.264, HEVC and
+a video part with 400, `video_url content is not supported` for `video_url`,
+`video content is not supported` for `video` and, as for a part of an unknown
+type, `unsupported message content part` for `input_video`; Responses and
+Messages have none. A video decodes as macOS decodes it (H.264, HEVC and
 the rest AVFoundation reads), its first video track upright as its transform
 shows it, in a process of the engine binary of its own: one at a time, without
 holding any of the server's preparation capacity, for at most 60 s and 1 GiB,

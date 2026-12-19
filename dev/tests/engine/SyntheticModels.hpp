@@ -53,7 +53,8 @@ inline PlannedModel plannedModel(model::DraftAttentionHeads draftHeads = {}) {
   target.intermediateSize = 1024;
   constexpr std::array<uint32_t, 2> draftReads{1, 3};
   result.draft =
-      model::draftLayout(target.hiddenSize, target.vocabularySize, 2, 1024, 10'000'000.0F, draftReads, draftHeads);
+      model::draftLayout(target.hiddenSize, target.vocabularySize, 2, 1024, 10'000'000.0F, draftReads, draftHeads,
+                         target.rmsEpsilon);
   ops::VisionLayout &vision = result.vision;
   vision.depth = 2;
   vision.hiddenSize = 128;
@@ -190,7 +191,8 @@ inline engine::RuntimeResourcesConfig flashNextConfig(const char *metallibPath, 
                   test::gguf::file(keys, gguf_fixtures::targetTensors(target, types, pleRows)));
   constexpr std::array<uint32_t, 4> draftReads{1, 3, 5, 7};
   const model::DFlashDraftLayout draft =
-      model::draftLayout(target.hiddenSize, target.vocabularySize, 1, 512, 1'000'000.0F, draftReads);
+      model::draftLayout(target.hiddenSize, target.vocabularySize, 1, 512, 1'000'000.0F, draftReads, {},
+                         target.rmsEpsilon);
   test::writeSyntheticShard(root / "draft" / "model.safetensors", test::draftTensors(draft));
   engine::RuntimeResourcesConfig config;
   config.metallibPath = metallibPath;

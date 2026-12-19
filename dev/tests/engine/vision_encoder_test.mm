@@ -261,7 +261,8 @@ int main(int argc, char **argv) {
       // reference's own bf16 run (bf16_floor.txt), and the bars are 1.25
       // times those where they are higher.
       double floorRelative = 0.0, floorWorst = 0.0;
-      std::ifstream(fixture + "/bf16_floor.txt") >> floorRelative >> floorWorst;
+      if (layout.tower == splash::ops::VisionTower::MuseGlimmer)
+        std::ifstream(fixture + "/bf16_floor.txt") >> floorRelative >> floorWorst;
       bool pass = parity.relativeError < std::max(0.03, 1.25 * floorRelative) &&
                   parity.worstRowError < std::max(0.15, 1.25 * floorWorst);
       const std::map<std::string, std::string> pinned = pinnedDigests(fixture, backend.capabilities().appleGpuFamily);

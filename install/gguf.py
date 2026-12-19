@@ -269,6 +269,13 @@ def tokenizer_files(metadata):
             )
         )
         is None
+        # llama4 names no family's tokenizer (TOKENIZER_PROFILES) and is taken
+        # from Muse Glimmer's GGUFs alone: another family's would lose its own
+        # profile under it, as Inkling 2's would its ignore_merges.
+        or (
+            metadata.values["tokenizer.ggml.pre"] == "llama4"
+            and metadata.values.get("general.architecture") != "muse-glimmer"
+        )
     ):
         raise ModelError(
             "unsupported GGUF tokenizer profile; expected gpt2/"

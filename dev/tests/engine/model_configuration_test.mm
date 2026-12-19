@@ -314,7 +314,7 @@ void testFamilies(const std::filesystem::path &fixtures) {
                       .with(&SourceModel::draft, R"("intermediate_size": 17408)", R"("intermediate_size": 8192)")
                       .with(&SourceModel::draft, R"("rope_theta": 10000000)", R"("rope_theta": 1000000)")
                       .with(&SourceModel::draft, "61\n", "61,\n      63\n"))
-                  .draft == model::draftLayout(5120, 248320, 3, 8192, 1e6F, ownLayers),
+                  .draft == model::draftLayout(5120, 248320, 3, 8192, 1e6F, ownLayers, {}, SPLASH_RMS_EPSILON),
           "a draft's own sizes were not its descriptor's");
   // The model type names the family; the sizes every source's config states
   // tell its target from other models of the architecture, which Splash does
@@ -369,7 +369,7 @@ void testSources() {
           "a descriptor without a source was valid");
   constexpr std::array<uint32_t, 2> pastLastLayer{5, 64};
   require(!described(model::TargetSource::Safetensors, model::VisionSource::None,
-                     model::draftLayout(5120, 248320, 5, 17408, 1e7F, pastLastLayer))
+                     model::draftLayout(5120, 248320, 5, 17408, 1e7F, pastLastLayer, {}, SPLASH_RMS_EPSILON))
                .valid(),
           "a descriptor whose draft reads past the target's last layer was valid");
 }
