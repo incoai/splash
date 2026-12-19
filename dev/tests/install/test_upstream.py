@@ -51,6 +51,7 @@ from dev.tests.installer_fixtures import (
     fake_hub,
     family_config,
     fixture,
+    gguf_config,
     http_error,
     ista_qwen4,
     linked_table,
@@ -86,6 +87,13 @@ def gguf_variants(root):
     root.mkdir(parents=True, exist_ok=True)
     for name in ("model-Q4_K_M.gguf", "model-Q8_0.gguf"):
         write_target(root / name, fixture(native=True), tensor_table())
+
+
+def change_attributes(path):
+    """Change path's attributes alone, as an extended attribute, a permission
+    or another link does: its change time moves, and its content, size and
+    modification time stay."""
+    os.chmod(path, path.stat().st_mode)
 
 
 class UpstreamTest(unittest.TestCase):
@@ -245,7 +253,8 @@ class UpstreamTest(unittest.TestCase):
 
     def test_family_is_identified_by_architecture_not_name(self):
         # The engine's check (its model-check command), with and without the
-        # draft, of each family's MLX checkpoint (Inkling 2's release's).
+        # draft, of each family's MLX checkpoint (Inkling 2's and Muse
+        # Glimmer's release's).
         for family in families.FAMILIES:
             config = mlx_target(self.root / family.name, family) / "config.json"
             draft = draft_dir(self.root / family.name / "draft", family)
@@ -256,11 +265,11 @@ class UpstreamTest(unittest.TestCase):
                     family,
                 )
 
-        # Qwen3.8-Flash-Next, Flint and Inkling 2 load from a GGUF too: the
-        # config the installer derives from it and its header name the
-        # family, with and without its draft (Flint's flat config, its
-        # release's keys, and a test draft naming one of its reserved tokens
-        # as its mask; Inkling 2's release draft), and another family's draft
+        # The GGUF_CONFIGS families load from a GGUF too: the config the
+        # installer derives from it and its header name the family, with and
+        # without its draft (Flint's flat config, its release's keys, and a
+        # test draft naming one of its reserved tokens as its mask; Inkling
+        # 2's and Muse Glimmer's release drafts), and another family's draft
         # is refused.
         def headers(family):
             directory = self.root / family.name / "target"
@@ -278,7 +287,7 @@ class UpstreamTest(unittest.TestCase):
                     upstream.check_model(
                         "gguf",
                         "none",
-                        configs / "config.json",
+                        gguf_config(family),
                         **gguf_check,
                         **arguments,
                     ),
@@ -421,6 +430,119 @@ class UpstreamTest(unittest.TestCase):
             ),
             (["Q8_0/Qwen3.8-Flash-Next-Q8_0-00001-of-00001.gguf"], False),
         )
+
+    def test_gguf_selection_passes_over_a_draft_beside_its_target(self):
+        # meta-models/Muse-Glimmer-1.5-30B-GGUF's files: its target, a DFlash
+        # draft of it in GGUF, which is no target, and its vision projector.
+        # The target is the repository's one, which no :VARIANT, its quant
+        # and the words before it select alike; the draft's name selects
+        # nothing.
+        target = "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+        draft = "dflash-" + target
+        files = {target, draft, "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf"}
+        self.assertTrue(upstream.companion_named(draft))
+        self.assertEqual(
+            [found.files for found in upstream.root_targets(files)], [(target,)]
+        )
+        for variant in (None, "Q4_K", "INT4-Q4_K", "int4-q4_k"):
+            with self.subTest(variant=variant):
+                self.assertEqual(
+                    upstream.select_gguf(files, variant), ([target], False)
+                )
+        with self.assertRaisesRegex(
+            models.ModelError,
+            r"^no single GGUF matches :dflash-Muse-Glimmer-1\.5-30B-INT4-Q4_K "
+            r"\(GGUF targets: Muse-Glimmer-1\.5-30B-INT4-Q4_K\)$",
+        ):
+            upstream.select_gguf(files, draft.removesuffix(".gguf"))
+        # Other publishers' repositories of it, their GGUF files as the Hub
+        # listed them on 12-18: drafts named dflash-MODEL-QUANT.gguf at the
+        # root or in a dflash/ folder (unsloth's), beside targets of some of
+        # the same quants. No target holds a draft's file: a quant published
+        # as a target and a draft selects the target, one published only as
+        # a draft selects nothing, and nor does the drafts' folder.
+        model = "Muse-Glimmer-1.5-30B"
+
+        def repository(targets, drafts, projectors, other=()):
+            return (
+                {f"{model}-{quant}.gguf" for quant in targets}
+                | {f"dflash-{model}-{quant}.gguf" for quant in drafts}
+                | {f"mmproj-{model}-{quant}.gguf" for quant in projectors}
+                | set(other)
+            )
+
+        bf16_parts = [
+            f"{model}-bf16/{model}-bf16-0000{n}-of-00002.gguf" for n in (1, 2)
+        ]
+        for publisher, files, selected in (
+            (
+                "unsloth",
+                repository(
+                    ("BF16", "NVFP4", "Q8_0", "UD-Q4_K_XL"),
+                    ("Q4_K_M",),
+                    ("BF16", "Q4_K_M", "Q8_0"),
+                    [
+                        f"dflash/dflash-{model}-{quant}.gguf"
+                        for quant in ("BF16", "NVFP4", "Q8_0")
+                    ],
+                ),
+                {
+                    "Q8_0": [f"{model}-Q8_0.gguf"],
+                    "UD-Q4_K_XL": [f"{model}-UD-Q4_K_XL.gguf"],
+                    "Q4_K_M": None,
+                    "dflash": None,
+                },
+            ),
+            (
+                "bartowski",
+                repository(
+                    (
+                        *("IQ2_M", "IQ2_S", "IQ2_XS", "IQ2_XXS", "IQ3_M", "IQ3_XS"),
+                        *("IQ3_XXS", "IQ4_NL", "IQ4_XS", "Q2_K", "Q3_K_L", "Q3_K_M"),
+                        *("Q3_K_S", "Q4_0", "Q4_1", "Q4_K_L", "Q4_K_M", "Q4_K_S"),
+                        *("Q5_K_M", "Q5_K_S", "Q6_K", "Q6_K_L", "Q8_0"),
+                    ),
+                    ("Q4_0", "Q8_0", "bf16"),
+                    ("bf16", "f16"),
+                    [*bf16_parts, f"{model}-imatrix.gguf"],
+                ),
+                {
+                    "Q4_0": [f"{model}-Q4_0.gguf"],
+                    "Q8_0": [f"{model}-Q8_0.gguf"],
+                    f"{model}-bf16": bf16_parts,
+                    "bf16": None,
+                },
+            ),
+            (
+                "ggml-org",
+                repository(
+                    ("BF16", "Q4_K_M", "Q8_0"),
+                    ("BF16", "Q4_0", "Q8_0"),
+                    ("BF16", "Q8_0"),
+                ),
+                {
+                    "BF16": [f"{model}-BF16.gguf"],
+                    "Q4_K_M": [f"{model}-Q4_K_M.gguf"],
+                    "Q8_0": [f"{model}-Q8_0.gguf"],
+                    "Q4_0": None,
+                },
+            ),
+        ):
+            targets = upstream.root_targets(files) + upstream.folder_targets(files)
+            self.assertFalse(
+                [name for found in targets for name in found.files if "dflash" in name]
+            )
+            for variant, chosen in selected.items():
+                with self.subTest(publisher=publisher, variant=variant):
+                    if chosen is not None:
+                        self.assertEqual(
+                            upstream.select_gguf(files, variant), (chosen, False)
+                        )
+                        continue
+                    with self.assertRaisesRegex(
+                        models.ModelError, f"^no single GGUF matches :{variant} "
+                    ):
+                        upstream.select_gguf(files, variant)
 
     def test_gguf_selection_takes_the_one_name_ending_in_dot_variant(self):
         # mradermacher/Qwen4-35B-A3B-GGUF's files, named MODEL.QUANT.gguf:
@@ -879,11 +1001,12 @@ class UpstreamTest(unittest.TestCase):
         self.assertEqual(record["sources"]["target"]["revision"], "b" * 40)
         self.assertEqual(linked_table(chosen.link), ISTA_TABLES["Q8_0"])
         self.assertNotIn(f"{ISTA}/{ISTA_TABLES['BF16']}", fake.downloads)
-        # So does one that no longer verifies, its files' times changed, as
-        # a copy to another Mac or disk changes them: its record names it.
+        # So does one that no longer verifies, as a copy to another Mac or
+        # disk can change a file's modification time: its record names it.
         record = assembly.verify(chosen.link)
         first = Path(record["files"]["target/" + ISTA_FIRST]["path"]).resolve()
-        os.chmod(first, first.stat().st_mode)
+        times = first.stat()
+        os.utime(first, ns=(times.st_atime_ns, times.st_mtime_ns + 1))
         fake.downloads.clear()
         output, _ = self.prepare(chosen)
         self.assertIn(f"Reinstalling {ISTA}:IQ3_XXS: resolved model file", output)
@@ -963,9 +1086,16 @@ class UpstreamTest(unittest.TestCase):
         incomplete = files - {parts[1]}
         with self.assertRaisesRegex(
             models.ModelError,
-            f"the split GGUF Model-Q1_0 is incomplete: {parts[0]}, {parts[2]}",
+            f"the split GGUF Model-Q1_0 is incomplete: of its 3 parts it lacks 2; "
+            f"found {parts[0]}, {parts[2]}",
         ):
             upstream.select_gguf(incomplete, None)
+        with self.assertRaisesRegex(
+            models.ModelError,
+            f"the split GGUF Model-Q1_0 is incomplete: of its 3 parts it lacks 1, 2; "
+            f"found {parts[2]}$",
+        ):
+            upstream.select_gguf({parts[2]}, None)
         self.assertEqual(
             upstream.select_gguf(incomplete | {whole}, "Q4_K_M"), ([whole], False)
         )
@@ -1817,6 +1947,59 @@ class UpstreamTest(unittest.TestCase):
             ["model-00002-of-00002.safetensors"],
         )
 
+    def test_a_tower_s_adapter_and_projection_are_the_tower_s_shards(self):
+        # Muse Glimmer's checkpoints keep beside their tower
+        # (model.vision_tower.*) its adapter and its projection into the text
+        # model (model.vision_adapter.*, model.vision_projection.weight), which
+        # the engine names a tower's too (vision_prefixes). Its Model Optimizer
+        # checkpoint (meta-models/Muse-Glimmer-1.5-30B-NVFP4, revision
+        # 10be8b0) keeps them in its fifth shard alone, which serving text
+        # leaves out; its release (meta-models/Muse-Glimmer-1.5-30B, revision
+        # 4bc2b40) keeps them in its twelfth beside text tensors, which the
+        # target keeps. Each shard as its index lists it, by some of its names.
+        config = CONFIGS / DENSE.name.lower() / "config.json"
+        checked = upstream._model_check("mlx-affine", "none", config, None, None)
+        tower = tuple(checked["vision_prefixes"])
+        nvfp4 = "model-0000{}-of-00005.safetensors".format
+        release = "model-000{:02}-of-00012.safetensors".format
+        for weights, target, towers in (
+            (
+                {
+                    "lm_head.weight": nvfp4(1),
+                    "lm_head.weight_scale_2": nvfp4(1),
+                    "model.language_model.layers.10.mlp.up_proj.weight": nvfp4(2),
+                    "model.language_model.layers.29.mlp.up_proj.weight": nvfp4(3),
+                    "model.language_model.norm.weight": nvfp4(4),
+                    "model.vision_adapter.fc1.weight": nvfp4(5),
+                    "model.vision_adapter.fc2.weight": nvfp4(5),
+                    "model.vision_projection.weight": nvfp4(5),
+                    "model.vision_tower.ln_post.weight": nvfp4(5),
+                },
+                {nvfp4(n) for n in range(1, 5)},
+                {nvfp4(5)},
+            ),
+            (
+                {
+                    "lm_head.weight": release(1),
+                    "model.language_model.embed_tokens.weight": release(2),
+                    "model.language_model.layers.51.mlp.up_proj.weight": release(12),
+                    "model.vision_adapter.fc1.weight": release(12),
+                    "model.vision_projection.weight": release(12),
+                    "model.vision_tower.ln_post.weight": release(12),
+                },
+                {release(n) for n in (1, 2, 12)},
+                {release(12)},
+            ),
+        ):
+            with self.subTest(shards=len(target | towers)):
+                index = self.root / "model.safetensors.index.json"
+                index.write_text(json.dumps({"weight_map": weights}))
+                files = frozenset(weights.values()) | {index.name}
+                located = {index.name: index}
+                repo = hub.Repository("meta-models/muse", None, files, located)
+                self.assertEqual(upstream._weight_files(repo, exclude=tower), target)
+                self.assertEqual(upstream._weight_files(repo, tower), towers)
+
     def test_a_shard_name_read_as_a_glob_is_never_downloaded(self):
         def target(root):
             mlx_target(root, DENSE)
@@ -2368,8 +2551,10 @@ class UpstreamTest(unittest.TestCase):
         pinned = selection(self.root, revision="a" * 40)
         build = assembly.build
 
-        def renamed(models_root, record, files):
-            return build(models_root, record | {"family": "Qwen3.7-27B"}, files)
+        def renamed(models_root, record, files, **options):
+            return build(
+                models_root, record | {"family": "Qwen3.7-27B"}, files, **options
+            )
 
         with mock.patch.object(assembly, "build", renamed):
             self.prepare(pinned)
@@ -3107,11 +3292,13 @@ class UpstreamTest(unittest.TestCase):
         self.assertEqual(freed, [0])
         assembly.verify(checkout.link, full=True)
 
-    def test_a_models_root_that_cannot_be_looked_at_keeps_only_what_it_pins(self):
+    def test_a_models_root_that_cannot_be_looked_at_keeps_every_file(self):
         # The app cannot look into the checkout's folder, as where macOS
         # keeps it out: the checkout's pin of the target keeps that snapshot,
-        # and the app's removal frees the draft's, which the checkout does
-        # not pin, blobs and all, without a warning.
+        # and the draft's, which the checkout links without a pin, stays too,
+        # as nothing shows the checkout does not link it. The app's removal
+        # frees nothing, without a warning; once the checkout can be looked
+        # at, its own removal frees the files of both.
         fake = fake_hub(self, self.cache)
         checkout = selection(self.root / "checkout")
         app = selection(self.root / "app")
@@ -3119,14 +3306,84 @@ class UpstreamTest(unittest.TestCase):
         self.prepare(app)
         draft = fake.snapshot(DENSE.draft_repo, DRAFT_COMMIT)
         hub.pinned(draft, checkout.link).unlink()
-        size = blob_bytes(self.cache, DENSE.draft_repo)
+        size = blob_bytes(self.cache)
         (self.root / "checkout").chmod(0)
         self.addCleanup((self.root / "checkout").chmod, 0o755)
         with contextlib.redirect_stderr(io.StringIO()) as warnings:
-            self.assertEqual(self.remove(app), size)
+            self.assertEqual(self.remove(app), 0)
         self.assertEqual(warnings.getvalue(), "")
-        self.assertFalse(draft.parent.parent.exists())
-        self.assertTrue(any(fake.snapshot(MODEL, "a" * 40).iterdir()))
+        (self.root / "checkout").chmod(0o755)
+        assembly.verify(checkout.link, full=True)
+        self.assertEqual(self.remove(checkout), size)
+        self.assertEqual(list(self.cache.iterdir()), [])
+
+    def test_a_removal_keeps_what_another_models_root_links_without_a_pin(self):
+        # The app installed the model with a release whose pins are lost, or
+        # links its files as local files, which nothing pins: only the record
+        # of its links (hub.record_owner) names its models root. A checkout
+        # installs the same model and removes it, then installs it again and
+        # updates it to another commit: neither frees a file the app links.
+        fake = fake_hub(self, self.cache)
+        app = selection(self.root / "app")
+        checkout = selection(self.root / "checkout")
+        self.prepare(app)
+        for ref in self.cache.glob("*/refs/splash/*/*"):
+            hub.unpin(ref)
+        self.prepare(checkout)
+        self.assertEqual(self.remove(checkout), 0)
+        assembly.verify(app.link, full=True)
+        self.prepare(checkout)
+        fake.publish(MODEL, "b" * 40, lambda p: mlx_target(p, DENSE))
+        self.prepare(checkout)
+        assembly.verify(app.link, full=True)
+
+    def test_a_removal_keeps_what_the_app_links_without_a_pin_or_a_record(self):
+        # The app's models root, beside the records of whose each pin is,
+        # holds an installation an earlier release made that left neither a
+        # pin nor a record: a checkout's removal of the same model keeps its
+        # files all the same.
+        fake_hub(self, self.cache)
+        app = selection(self.root)
+        checkout = selection(self.root / "checkout")
+        self.prepare(app)
+        apps = pin_owners(self.cache).parent / "models"
+        self.assertTrue(os.path.samefile(app.models_root, apps))
+        for ref in self.cache.glob("*/refs/splash/*/*"):
+            hub.unpin(ref)
+        shutil.rmtree(pin_owners(self.cache))
+        self.prepare(checkout)
+        self.assertEqual(self.remove(checkout), 0)
+        assembly.verify(app.link, full=True)
+
+    def test_a_models_root_under_folders_named_like_a_hub_cache_keeps_its_files(self):
+        # A standalone component's record of whose its pin is names a folder
+        # in a Hub snapshot and no models root (hub.known_models_roots): a
+        # path through a repository's folder, `snapshots` and a commit, in
+        # that order. A models root under folders only named like some of
+        # those is a models root as any other: a removal elsewhere keeps the
+        # files it links without a pin.
+        commit = "c" * 40
+        for case, folders in enumerate(
+            (
+                ("snapshots", commit),
+                ("models--owner--repo", commit),
+                ("models--owner--repo", "snapshots", "main"),
+                ("owner--repo", "snapshots", commit),
+                ("models--owner", "snapshots", commit),
+            )
+        ):
+            with self.subTest(folders=folders):
+                root = self.root / str(case)
+                cache = root / "hub"
+                fake_hub(self, cache)
+                named = selection(root.joinpath(*folders))
+                checkout = selection(root / "checkout")
+                self.prepare(named)
+                for ref in cache.glob("*/refs/splash/*/*"):
+                    hub.unpin(ref)
+                self.prepare(checkout)
+                self.assertEqual(self.remove(checkout), 0)
+                assembly.verify(named.link, full=True)
 
     def test_another_spelling_of_a_selection_pins_as_its_link_does(self):
         """A case-insensitive volume (APFS) finds a selection link by its
@@ -3621,13 +3878,66 @@ class UpstreamTest(unittest.TestCase):
         source.write_bytes(b"abce")
         with self.assertRaises(models.ModelError):
             assembly.verify(built)
-        stat = source.stat()
-        record["files"]["weight"].update(
-            mtime_ns=stat.st_mtime_ns, ctime_ns=stat.st_ctime_ns
-        )
+        record["files"]["weight"].update(mtime_ns=source.stat().st_mtime_ns)
         (built / "model.json").write_text(json.dumps(record))
         with self.assertRaisesRegex(models.ModelError, "hash mismatch"):
             assembly.verify(built, full=True)
+
+    def test_a_change_of_attributes_alone_leaves_an_installation_as_it_is(self):
+        # Its files' change times move, and their content, size and
+        # modification time stay: the installation verifies and starts as it
+        # is, without a reinstall.
+        fake_hub(self, self.cache)
+        chosen = selection(self.root)
+        self.prepare(chosen)
+        built = chosen.link.resolve()
+        record = assembly.verify(chosen.link)
+        for entry in record["files"].values():
+            change_attributes(Path(entry["path"]))
+        self.assertEqual(assembly.verify(chosen.link), record)
+        output, _ = self.prepare(chosen)
+        self.assertIn("is already installed", output)
+        self.assertEqual(chosen.link.resolve(), built)
+
+    def test_a_first_install_takes_metadata_whose_attributes_change_meanwhile(self):
+        # A GGUF's derived metadata is recorded before the engine and the
+        # tokenizer are asked about the assembly, which is verified once it
+        # is built: a change of its attributes alone in between keeps the
+        # install.
+        fake = FakeHub(self, self.cache)
+        repo = "someone/Qwen4-35B-A3B-GGUF"
+        fake.publish(repo, "a" * 40, qwen4_gguf)
+        fake.publish(QWEN4.draft_repo, DRAFT_COMMIT, lambda p: draft_dir(p, QWEN4))
+        chosen = selection(self.root, repo + ":Q2_0")
+        reasoning = upstream._reasoning
+
+        def asked(family, files):
+            for path in (chosen.models_root / ".metadata").rglob("*"):
+                change_attributes(path)
+            return reasoning(family, files)
+
+        with mock.patch.object(upstream, "_reasoning", asked):
+            self.prepare(chosen)
+        assembly.verify(chosen.link, full=True)
+
+    def test_a_record_with_change_times_reads_as_one_without(self):
+        # An assembly an earlier release built records its files' change
+        # times too, which no longer say whether a file changed: it verifies,
+        # and starts as it is, keeping what its record holds.
+        fake_hub(self, self.cache)
+        chosen = selection(self.root)
+        self.prepare(chosen)
+        built = chosen.link.resolve()
+        record = assembly.verify(chosen.link)
+        former = json.loads(json.dumps(record))
+        for entry in former["files"].values():
+            entry["ctime_ns"] = 1
+        (built / "model.json").write_text(json.dumps(former))
+        self.assertEqual(assembly.verify(chosen.link), record)
+        self.assertEqual(assembly.recorded(chosen.link), record)
+        output, _ = self.prepare(chosen)
+        self.assertIn("is already installed", output)
+        self.assertEqual(chosen.link.resolve(), built)
 
     def test_verify_rejects_a_record_of_another_shape(self):
         fake_hub(self, self.cache)

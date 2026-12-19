@@ -2,26 +2,33 @@
 // convolution with SiLU, the q/k RMS norms, the gates, the eight-row
 // delta-rule recurrence over the fp32 state, the gated RMSNorm of the
 // recurrent rows and the convolution carry, for both compiled geometries,
-// every lane count and a two-layer state cell (so the layer offsets are
-// exercised). A step folds the rows of the lane's previous step it retained
-// into the state before its own: a first step retained none, and a second one
-// each count of the first's rows. The step's tape is checked against the
-// reference, and the recurrent state at fp32 accuracy from the kernel's own
-// k/v and gates on the tape; the hidden rows from the recurrent rows read
-// from that state with the reference q and rounded to bf16. The decode
-// gate's hidden rows are also checked bit for bit against the prefill gate's
-// from the same recurrent rows. Changing multi-step batches are compared
-// bit for bit with independent lanes, with rejected tape rows poisoned. The
-// decode over a bf16 state is checked against the fp32 decode. A fold of a
-// step's first rows alone stores the state the lane's next step holds when it
-// retained those or more, bit for bit. Lanes whose blocks of a step's rows
-// hold fewer rows than a lane's eight, at any first row, the step's other
-// rows of no lane, leave what each block run alone leaves, and the rows of no
-// lane as they were.
+// each checked lane count and a two-layer state cell (so the layer offsets are
+// exercised). Every lane takes a verify block at any count, past the 32 lanes
+// whose steps hold one (model::ExecutionLimits::stepRows): a lane's rows are
+// its own whatever the step's. A step folds the rows of the lane's previous
+// step it retained into the state before its own: a first step retained none,
+// and a second one each count of the first's rows. A lane's cell holds the
+// tape of the step that writes it after its state, the step reaching both
+// cells' states and tapes through its lane table. The step's tape is checked
+// against the reference, and the recurrent state at fp32 accuracy from the
+// kernel's own k/v and gates on the tape; the hidden rows from the recurrent
+// rows read from that state with the reference q and rounded to bf16. The
+// decode gate's hidden rows are also checked bit for bit against the prefill
+// gate's from the same recurrent rows. Changing multi-step batches are
+// compared bit for bit with independent lanes, with rejected tape rows
+// poisoned. The decode over a bf16 state is checked against the fp32 decode. A
+// fold of a step's first rows alone stores the state the lane's next step
+// holds when it retained those or more, bit for bit. Lanes whose blocks of a
+// step's rows hold fewer rows than a lane's eight, at any first row, the
+// step's other rows of no lane, leave what each block run alone leaves, and
+// the rows of no lane as they were. Cells packed back to back keep every byte
+// a step does not write, and no step or fold reads a tape row off its pending
+// path.
 #include "ChainRows.hpp"
 #include "TestBuffers.hpp"
 #include "TestChecks.hpp"
 #include "TestFamilies.hpp"
+#include "TestLanes.hpp"
 #include "metal/MetalBackend.hpp"
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/GDN.h"
@@ -111,7 +118,8 @@ double sigmoid(double value) { return 1.0 / (1.0 + std::exp(-value)); }
 double outputGate(const GdnShape &shape, double z) { return shape.sigmoidGate ? sigmoid(z) : z * sigmoid(z); }
 
 // The production state cell layout: every layer's conv rows, then every
-// layer's recurrent state, both padded to 16 KiB.
+// layer's recurrent state, both padded to 16 KiB; a lane's cell holds every
+// layer's decode tape after them (model::GdnStateLayout::runningCellBytes).
 struct Cell final {
   splash::model::GdnStateLayout layout;
   uint64_t convLayerBytes = 0;
@@ -136,19 +144,41 @@ struct Cell final {
   }
 };
 
+// A lane's cell as a step reaches it: its state, and its tape, which the
+// step that writes the cell leaves its rows on.
+struct LaneCell final {
+  MetalBuffer state, tape;
+};
+
+// A step's lane table of the cells `before` and `after` it of each of its
+// lanes (GdnDecodeBuffers::states): their states, then their tapes.
+LaneTable cellTable(std::span<const LaneCell> before, std::span<const LaneCell> after) {
+  std::array<std::vector<MetalBuffer>, 4> sets;
+  for (const LaneCell &cell : before) {
+    sets[0].push_back(cell.state);
+    sets[2].push_back(cell.tape);
+  }
+  for (const LaneCell &cell : after) {
+    sets[1].push_back(cell.state);
+    sets[3].push_back(cell.tape);
+  }
+  return laneTable({sets[0], sets[1], sets[2], sets[3]});
+}
+
 // A lane's block of a decode step's rows, which the step's proposer writes on
-// the device (SplashLaneRows), and its tape.
+// the device (SplashLaneRows), and the path of its previous step's rows it
+// accepted, which wait on its current cell's tape.
 struct GdnDecodeBlock final {
   uint32_t firstRow = 0;
   uint32_t rows = 0;
-  GdnTapeLane tape;
+  uint32_t pendingPath = 0;
 };
 
-// Blocks as a step takes them (GdnDecodeBuffers): their tapes, and their rows
-// in a buffer of lane rows on the device, the step's rows ending at the last
-// block's and each lane's cap the kernels' eight or sixteen.
+// Blocks as a step takes them (GdnDecodeBuffers): their pending paths, and
+// their rows in a buffer of lane rows on the device, the step's rows ending at
+// the last block's and each lane's cap the kernels' eight or sixteen.
 struct StepBlocks final {
-  std::array<GdnTapeLane, kMaxLanes> tapes{};
+  std::array<uint32_t, kMaxLanes> paths{};
   MetalBuffer laneRows;
   uint32_t lanes = 0, rows = 0, cap = 0;
 
@@ -161,7 +191,7 @@ struct StepBlocks final {
     lanes = static_cast<uint32_t>(blocks.size());
     rows = cap = 0;
     for (uint32_t lane = 0; lane < lanes; ++lane) {
-      tapes[lane] = blocks[lane].tape;
+      paths[lane] = blocks[lane].pendingPath;
       device[lane] = {blocks[lane].firstRow, blocks[lane].rows};
       rows = std::max(rows, blocks[lane].firstRow + blocks[lane].rows);
       cap = std::max(cap, blocks[lane].rows);
@@ -169,7 +199,7 @@ struct StepBlocks final {
     cap = cap <= SPLASH_GDN_NARROW_ROWS ? SPLASH_GDN_NARROW_ROWS : kRows;
   }
   GdnDecodeBuffers into(GdnDecodeBuffers buffers) const {
-    buffers.tapes = std::span(tapes).first(lanes);
+    buffers.pendingPaths = std::span(paths).first(lanes);
     buffers.laneRows = laneRows;
     buffers.rows = rows;
     buffers.laneCap = cap;
@@ -178,23 +208,24 @@ struct StepBlocks final {
 };
 
 // The mixer norm is bf16, or F32 as a GGUF stores it. Lane l's block is rows
-// [8 l, 8 l + 8) of the step, and its tape slots are slot(l, 0) and slot(l,
-// 1): a step reads the rows the lane retained from one and leaves its own in
-// the other, and advance() swaps them, with the cells, for the lane's next
-// step.
+// [16 l, 16 l + 16) of the step, and its cells current[l] and next[l]: a step
+// reads the rows the lane retained from the current cell's tape and leaves
+// its own on the next cell's, and advance() swaps the cells for the lane's
+// next step. Each cell is an allocation of its own, its tape zero.
 struct Fixture final {
   const GdnShape &shape;
   Cell cell;
   uint32_t lanes;
+  // One layer's tape.
   uint64_t packedStride, tapeBytes, kvWidth;
   Random random;
-  MetalBuffer packed, convWeights, decayWeights, timeBias, hidden, tape;
+  MetalBuffer packed, convWeights, decayWeights, timeBias, hidden;
   // The step's rows' places in their blocks' trees: each block a chain.
   MetalBuffer tree;
   // Its blocks as its steps take them (decodeBuffers).
   mutable std::optional<StepBlocks> steps;
   NormWeights mixerNorm;
-  std::array<MetalBuffer, kMaxLanes> current, next;
+  std::array<LaneCell, kMaxLanes> current, next;
   std::array<GdnDecodeBlock, kMaxLanes> blocks{};
   std::vector<MetalBuffer> packedLayer;
 
@@ -221,17 +252,21 @@ struct Fixture final {
     fill(timeBias, 0.5F);
     hidden = alloc(uint64_t{kMaxLanes} * kRows * shape.valueHeads * kHeadDim * 2,
                    "gdn hidden");
-    tape = alloc(2 * kMaxLanes * kLayers * tapeBytes, "gdn tape");
-    std::memset(tape.contents(), 0, tape.sizeBytes());
     tree = alloc(uint64_t{kMaxLanes} * kRows * sizeof(TreeRow), "gdn tree rows");
     steps.emplace(backend, std::span(blocks).first(0));
     mixerNorm = makeNormWeights(backend, kHeadDim, float32,
                                 [&](uint32_t) { return random.unit(); });
+    const uint64_t running = cell.layout.runningCellBytes();
+    const auto laneCell = [&](const char *label) {
+      const MetalBuffer base = alloc(running, label);
+      std::memset(base.contents(), 0, running);
+      return LaneCell{backend.view(base, 0, cell.bytes), backend.view(base, cell.bytes, cell.layout.tapeBytes())};
+    };
     for (uint32_t lane = 0; lane < kMaxLanes; ++lane) {
-      blocks[lane] = {lane * kRows, kRows, {slot(lane, 0), slot(lane, 1), 0}};
-      current[lane] = alloc(cell.bytes, "gdn current");
-      next[lane] = alloc(cell.bytes, "gdn next");
-      auto *bytes = static_cast<uint8_t *>(current[lane].contents());
+      blocks[lane] = {lane * kRows, kRows, 0};
+      current[lane] = laneCell("gdn current");
+      next[lane] = laneCell("gdn next");
+      auto *bytes = static_cast<uint8_t *>(current[lane].state.contents());
       auto *conv = reinterpret_cast<uint16_t *>(bytes);
       for (uint64_t index = 0; index < cell.convBytes / 2; ++index)
         conv[index] = floatToBf16(random.unit());
@@ -266,27 +301,38 @@ struct Fixture final {
 
   void clear() {
     for (uint32_t lane = 0; lane < kMaxLanes; ++lane)
-      std::memset(next[lane].contents(), 0, cell.bytes);
+      std::memset(next[lane].state.contents(), 0, cell.bytes);
     std::memset(hidden.contents(), 0, hidden.sizeBytes());
   }
-
-  uint64_t slot(uint32_t lane, uint32_t parity) const {
-    return (uint64_t{lane} * 2 + parity) * kLayers * tapeBytes;
+  // Every byte of each lane's two tapes `byte`.
+  void fillTapes(uint8_t byte) {
+    for (uint32_t lane = 0; lane < kMaxLanes; ++lane)
+      for (const LaneCell *laneCell : {&current[lane], &next[lane]})
+        std::memset(laneCell->tape.contents(), byte, laneCell->tape.sizeBytes());
   }
-  // Every lane's next step: the cells and tape slots trade places, and the
-  // step folds in the first `pending[lane]` rows of this one, a chain's.
+
+  // Every lane's next step: the cells trade places, and the step folds in the
+  // first `pending[lane]` rows of this one, a chain's.
   void advance(std::span<const uint32_t> pending) {
     std::swap(current, next);
     for (uint32_t lane = 0; lane < kMaxLanes; ++lane)
-      blocks[lane].tape = {blocks[lane].tape.stepSlot, blocks[lane].tape.pendingSlot, chainPath(pending[lane])};
+      blocks[lane].pendingPath = chainPath(pending[lane]);
   }
 
   // A step of its lanes' blocks, whose rows this writes to its lane rows on
   // the device.
   GdnDecodeBuffers decodeBuffers(uint32_t layer) const {
     steps->write(std::span(blocks).first(lanes));
-    return steps->into({packedLayer[layer], convWeights, current, next, tape, {}, {}, 0, 0, decayWeights, timeBias,
+    return steps->into({packedLayer[layer], convWeights, cells(lanes), {}, {}, 0, 0, decayWeights, timeBias,
                         mixerNorm, hidden, tree});
+  }
+  // The cells of its first `count` lanes, and of lane `lane` alone, as a step
+  // reaches them (GdnDecodeBuffers::states).
+  LaneTable cells(uint32_t count) const {
+    return cellTable(std::span(current).first(count), std::span(next).first(count));
+  }
+  LaneTable laneCells(uint32_t lane) const {
+    return cellTable(std::span(current).subspan(lane, 1), std::span(next).subspan(lane, 1));
   }
 
   // Row `token` of lane `lane` in layer `layer` of the packed projection.
@@ -296,30 +342,38 @@ struct Fixture final {
            (uint64_t{layer} * kMaxLanes + lane) * packedStride +
            uint64_t{token} * shape.packedWidth;
   }
-  // Layer `layer` of the tape at offset `slot`.
-  const uint8_t *tapeLayer(uint64_t slot, uint32_t layer) const {
-    return static_cast<const uint8_t *>(tape.contents()) + slot + layer * tapeBytes;
+  // Layer `layer` of a cell's tape.
+  const uint8_t *tapeLayer(const MetalBuffer &tape, uint32_t layer) const {
+    return static_cast<const uint8_t *>(tape.contents()) + layer * tapeBytes;
   }
-  const uint16_t *tapeInputs(uint64_t slot, uint32_t layer, uint32_t token) const {
-    return reinterpret_cast<const uint16_t *>(tapeLayer(slot, layer)) +
+  const uint16_t *tapeInputs(const MetalBuffer &tape, uint32_t layer, uint32_t token) const {
+    return reinterpret_cast<const uint16_t *>(tapeLayer(tape, layer)) +
            uint64_t{token} * shape.convolutionDimension;
   }
-  const uint16_t *tapeKv(uint64_t slot, uint32_t layer, uint32_t token) const {
+  const uint16_t *tapeKv(const MetalBuffer &tape, uint32_t layer, uint32_t token) const {
     return reinterpret_cast<const uint16_t *>(
-               tapeLayer(slot, layer) + gdn_tape_kv_offset(shape.convolutionDimension)) +
+               tapeLayer(tape, layer) + gdn_tape_kv_offset(shape.convolutionDimension)) +
            uint64_t{token} * kvWidth;
   }
-  const float *tapeDecay(uint64_t slot, uint32_t layer, uint32_t token) const {
+  const float *tapeDecay(const MetalBuffer &tape, uint32_t layer, uint32_t token) const {
     return reinterpret_cast<const float *>(
-               tapeLayer(slot, layer) +
+               tapeLayer(tape, layer) +
                gdn_tape_decay_offset(shape.convolutionDimension, kvWidth)) +
            uint64_t{token} * shape.valueHeads;
   }
-  const uint16_t *tapeBeta(uint64_t slot, uint32_t layer, uint32_t token) const {
+  const uint16_t *tapeBeta(const MetalBuffer &tape, uint32_t layer, uint32_t token) const {
     return reinterpret_cast<const uint16_t *>(
-               tapeLayer(slot, layer) +
+               tapeLayer(tape, layer) +
                gdn_tape_beta_offset(shape.convolutionDimension, kvWidth, shape.valueHeads)) +
            uint64_t{token} * shape.valueHeads;
+  }
+  // Each field of a tape row: its offset in a layer's tape and its bytes.
+  std::array<std::pair<uint64_t, uint64_t>, 4> tapeFields() const {
+    return {{{0, uint64_t{shape.convolutionDimension} * 2},
+             {gdn_tape_kv_offset(shape.convolutionDimension), kvWidth * 2},
+             {gdn_tape_decay_offset(shape.convolutionDimension, kvWidth), uint64_t{shape.valueHeads} * 4},
+             {gdn_tape_beta_offset(shape.convolutionDimension, kvWidth, shape.valueHeads),
+              uint64_t{shape.valueHeads} * 2}}};
   }
   const uint16_t *hiddenRow(uint32_t lane, uint32_t token,
                             uint32_t head) const {
@@ -331,6 +385,15 @@ struct Fixture final {
     return static_cast<const uint8_t *>(buffer.contents());
   }
 };
+
+// Whether lane `lane`'s two cells hold the same tapes in `a` and `b`.
+bool sameTapes(const Fixture &a, const Fixture &b, uint32_t lane) {
+  for (const bool next : {false, true}) {
+    const MetalBuffer &tape = (next ? a.next : a.current)[lane].tape, &other = (next ? b.next : b.current)[lane].tape;
+    if (std::memcmp(tape.contents(), other.contents(), tape.sizeBytes())) return false;
+  }
+  return true;
+}
 
 // What one lane's step reads in one layer: the convolution inputs before its
 // rows, the carried rows of the state its retained rows leave, and its packed
@@ -344,7 +407,7 @@ struct StepInputs final {
 // rows and the packed rows.
 StepInputs firstStep(const Fixture &fixture, uint32_t layer, uint32_t lane) {
   const uint64_t carried = uint64_t{kCarried} * fixture.shape.convolutionDimension;
-  const uint16_t *history = fixture.cell.conv(fixture.cellBytes(fixture.current[lane]), layer);
+  const uint16_t *history = fixture.cell.conv(fixture.cellBytes(fixture.current[lane].state), layer);
   const uint16_t *packed = fixture.packedRow(layer, lane, 0);
   return {{history, history + carried}, {packed, packed + fixture.packedStride}};
 }
@@ -412,12 +475,12 @@ void checkTapeRows(const Fixture &fixture, const StepInputs &step, uint32_t laye
                    const std::string &where) {
   const GdnShape &shape = fixture.shape;
   const uint32_t keyWidth = shape.keyHeads * kHeadDim;
-  const uint64_t slot = fixture.blocks[lane].tape.stepSlot;
+  const MetalBuffer &tape = fixture.next[lane].tape;
   for (uint32_t token = 0; token < kRows; ++token) {
-    require(!std::memcmp(fixture.tapeInputs(slot, layer, token), step.packed.data() + token * shape.packedWidth,
+    require(!std::memcmp(fixture.tapeInputs(tape, layer, token), step.packed.data() + token * shape.packedWidth,
                          uint64_t{shape.convolutionDimension} * 2),
             where + ": tape inputs are not the packed rows");
-    const uint16_t *kv = fixture.tapeKv(slot, layer, token);
+    const uint16_t *kv = fixture.tapeKv(tape, layer, token);
     for (uint32_t head = 0; head < shape.keyHeads; ++head) {
       const std::vector<double> key =
           normalizedHead(fixture, step, token, keyWidth + head * kHeadDim, kKeyScale);
@@ -437,15 +500,15 @@ void checkGates(const Fixture &fixture, const StepInputs &step, uint32_t layer, 
   const uint32_t bOffset = shape.convolutionDimension +
                            shape.valueHeads * kHeadDim;
   const uint32_t aOffset = bOffset + shape.valueHeads;
-  const uint64_t slot = fixture.blocks[lane].tape.stepSlot;
+  const MetalBuffer &tape = fixture.next[lane].tape;
   const auto *decayWeights =
       static_cast<const float *>(fixture.decayWeights.contents());
   const auto *timeBias =
       static_cast<const uint16_t *>(fixture.timeBias.contents());
   for (uint32_t token = 0; token < kRows; ++token) {
     const uint16_t *packed = step.packed.data() + token * shape.packedWidth;
-    const float *decay = fixture.tapeDecay(slot, layer, token);
-    const uint16_t *beta = fixture.tapeBeta(slot, layer, token);
+    const float *decay = fixture.tapeDecay(tape, layer, token);
+    const uint16_t *beta = fixture.tapeBeta(tape, layer, token);
     for (uint32_t head = 0; head < shape.valueHeads; ++head) {
       const double b = bf16ToFloat(packed[bOffset + head]);
       require(closeBfloat(beta[head], sigmoid(b), 2.0, 1e-6),
@@ -471,11 +534,11 @@ void checkGates(const Fixture &fixture, const StepInputs &step, uint32_t layer, 
 }
 
 // The delta rule over `tokens` rows of one value head from `state`, driven by
-// the k/v rows and gates the kernel left on the tape at `slot`. Returns the
+// the k/v rows and gates the kernel left on `tape`. Returns the
 // final state; the recurrent output rows, read with the reference q of
 // `step`, go to `rows` when requested, and the sums of their terms'
 // magnitudes, which bound their fp32 error, to `magnitudes`.
-std::vector<double> recurrence(const Fixture &fixture, const float *state, uint64_t slot, uint32_t layer,
+std::vector<double> recurrence(const Fixture &fixture, const float *state, const MetalBuffer &tape, uint32_t layer,
                                uint32_t head, uint32_t tokens, const StepInputs *step,
                                std::vector<double> *rows, std::vector<double> *magnitudes = nullptr) {
   const GdnShape &shape = fixture.shape;
@@ -488,14 +551,14 @@ std::vector<double> recurrence(const Fixture &fixture, const float *state, uint6
   if (magnitudes)
     magnitudes->assign(uint64_t{tokens} * kHeadDim, 0.0);
   for (uint32_t token = 0; token < tokens; ++token) {
-    const uint16_t *kv = fixture.tapeKv(slot, layer, token);
+    const uint16_t *kv = fixture.tapeKv(tape, layer, token);
     const std::vector<double> query =
         rows ? normalizedHead(fixture, *step, token, keyHead * kHeadDim, kQueryScale)
              : std::vector<double>{};
     const uint16_t *key = kv + keyHead * kHeadDim;
     const uint16_t *value = kv + keyWidth + head * kHeadDim;
-    const double decay = fixture.tapeDecay(slot, layer, token)[head];
-    const double beta = bf16ToFloat(fixture.tapeBeta(slot, layer, token)[head]);
+    const double decay = fixture.tapeDecay(tape, layer, token)[head];
+    const double beta = bf16ToFloat(fixture.tapeBeta(tape, layer, token)[head]);
     for (uint32_t valueDim = 0; valueDim < kHeadDim; ++valueDim) {
       double *row = result.data() + uint64_t{valueDim} * kHeadDim;
       double memory = 0.0;
@@ -521,21 +584,31 @@ std::vector<double> recurrence(const Fixture &fixture, const float *state, uint6
   return result;
 }
 
+// What a head's state may be off by once rows are folded into it, over its root
+// mean square. The worst head after some hundred steps came to 1.3 of 2^-24.
+constexpr double kFoldError = 4.0 * 0x1p-24;
+
 void checkState(const Fixture &fixture, uint32_t layer, uint32_t lane,
                 uint32_t head, const std::vector<double> &expected,
                 const std::string &where) {
   const float *state =
-      fixture.cell.recurrent(fixture.cellBytes(fixture.next[lane]), layer) +
+      fixture.cell.recurrent(fixture.cellBytes(fixture.next[lane].state), layer) +
       uint64_t{head} * kHeadDim * kHeadDim;
-  for (uint32_t index = 0; index < kHeadDim * kHeadDim; ++index)
-    require(closeFloat(state[index], expected[index], 1e-4),
-            where + ": recurrent state mismatch");
+  double errors = 0.0, squares = 0.0;
+  for (uint32_t index = 0; index < kHeadDim * kHeadDim; ++index) {
+    errors += (state[index] - expected[index]) * (state[index] - expected[index]);
+    squares += expected[index] * expected[index];
+  }
+  // A NaN compares false.
+  require(errors <= kFoldError * kFoldError * squares,
+          where + ": the state of head " + std::to_string(head) + " is off by " +
+              std::to_string(std::sqrt(errors / squares) * 0x1p24) + " of 2^-24");
 }
 
 // The next cell carries the inputs before the step's rows.
 void checkCarry(const Fixture &fixture, const StepInputs &step, uint32_t layer, uint32_t lane,
                 const std::string &where) {
-  require(!std::memcmp(fixture.cell.conv(fixture.cellBytes(fixture.next[lane]), layer), step.history.data(),
+  require(!std::memcmp(fixture.cell.conv(fixture.cellBytes(fixture.next[lane].state), layer), step.history.data(),
                        step.history.size() * 2),
           where + ": convolution carry mismatch");
 }
@@ -563,12 +636,12 @@ void checkStep(const Fixture &fixture, const StepInputs &step, uint32_t layer, u
   // double rounding; norm weights rounded to bf16 would move a large fraction
   // of them.
   const uint32_t zOffset = shape.convolutionDimension;
-  const float *committed = fixture.cell.recurrent(fixture.cellBytes(fixture.next[lane]), layer);
+  const float *committed = fixture.cell.recurrent(fixture.cellBytes(fixture.next[lane].state), layer);
   uint64_t inexact = 0;
   std::vector<double> rows, magnitudes;
   for (uint32_t head = 0; head < shape.valueHeads; ++head) {
-    static_cast<void>(recurrence(fixture, committed, fixture.blocks[lane].tape.stepSlot, layer, head, kRows, &step,
-                                 &rows, &magnitudes));
+    static_cast<void>(
+        recurrence(fixture, committed, fixture.next[lane].tape, layer, head, kRows, &step, &rows, &magnitudes));
     for (uint32_t token = 0; token < kRows; ++token) {
       const uint16_t *packed = step.packed.data() + token * shape.packedWidth;
       std::array<uint16_t, kHeadDim> recurrent;
@@ -602,8 +675,8 @@ void checkStep(const Fixture &fixture, const StepInputs &step, uint32_t layer, u
 // holds the current cell's state.
 void checkFirstStep(const Fixture &fixture, uint32_t layer, uint32_t lane) {
   const std::string where = "decode layer " + std::to_string(layer) + " lane " + std::to_string(lane);
-  require(!std::memcmp(fixture.cell.recurrent(fixture.cellBytes(fixture.next[lane]), layer),
-                       fixture.cell.recurrent(fixture.cellBytes(fixture.current[lane]), layer),
+  require(!std::memcmp(fixture.cell.recurrent(fixture.cellBytes(fixture.next[lane].state), layer),
+                       fixture.cell.recurrent(fixture.cellBytes(fixture.current[lane].state), layer),
                        uint64_t{fixture.shape.valueHeads} * kHeadDim * kHeadDim * 4),
           where + ": a step without pending rows changed the state");
   checkStep(fixture, firstStep(fixture, layer, lane), layer, lane, where);
@@ -611,20 +684,37 @@ void checkFirstStep(const Fixture &fixture, uint32_t layer, uint32_t lane) {
 
 void requireUntouched(const Fixture &fixture, uint32_t lane,
                       const std::string &where) {
-  const uint8_t *bytes = fixture.cellBytes(fixture.next[lane]);
+  const uint8_t *bytes = fixture.cellBytes(fixture.next[lane].state);
   for (uint64_t index = 0; index < fixture.cell.bytes; ++index)
     require(bytes[index] == 0, where + ": idle lane cell was written");
-  const uint8_t *tape = fixture.tapeLayer(fixture.slot(lane, 0), 0);
-  for (uint64_t index = 0; index < 2 * kLayers * fixture.tapeBytes; ++index)
-    require(tape[index] == 0, where + ": idle lane tape was written");
+  for (const LaneCell *cell : {&fixture.current[lane], &fixture.next[lane]}) {
+    const uint8_t *tape = fixture.cellBytes(cell->tape);
+    require(std::all_of(tape, tape + cell->tape.sizeBytes(), [](uint8_t byte) { return byte == 0; }),
+            where + ": idle lane tape was written");
+  }
 }
 
+// Every layer's step of the fixture's lanes, whose kernel reaches the cells
+// through a table it writes after its parameters (ops::laneTable): each
+// lane's current state, its next, its current cell's tape and its next
+// cell's, for exactly the step's lanes.
 void encodeDecode(const Fixture &fixture, CommandGraph &graph, const std::string &where) {
-  for (uint32_t layer = 0; layer < kLayers; ++layer)
+  for (uint32_t layer = 0; layer < kLayers; ++layer) {
     require(GDN::addDecode(graph, fixture.decodeBuffers(layer), fixture.shape, layer, fixture.cell.strides(),
                            GdnHeadOrder::Grouped, LinearInput::Plain)
                     .layout == LinearInput::Plain,
             where + ": plain GDN claimed a table");
+    const auto &table = graph.dispatches().back().addresses;
+    require(table.writes && table.index == graph.dispatches().back().buffers.size() + 1 &&
+                table.buffers->size() == 4 * fixture.lanes,
+            where + ": the step does not write a table of its lanes' cells after its parameters");
+    for (uint32_t lane = 0; lane < fixture.lanes; ++lane)
+      require((*table.buffers)[4 * lane].sameView(fixture.current[lane].state) &&
+                  (*table.buffers)[4 * lane + 1].sameView(fixture.next[lane].state) &&
+                  (*table.buffers)[4 * lane + 2].sameView(fixture.current[lane].tape) &&
+                  (*table.buffers)[4 * lane + 3].sameView(fixture.next[lane].tape),
+              where + ": the table does not hold each lane's states, then its tapes");
+  }
 }
 
 void runDecode(MetalBackend &backend, const GdnShape &shape, uint32_t lanes,
@@ -661,7 +751,7 @@ void runDecode(MetalBackend &backend, const GdnShape &shape, uint32_t lanes,
     for (uint32_t lane = 0; lane < kMaxLanes; ++lane)
       retained[lane] = 1 + (base + lane - 1) % kRows;
     for (uint32_t lane = 0; lane < kMaxLanes; ++lane)
-      fixture.blocks[lane].tape.pendingPath = chainPath(retained[lane]);
+      fixture.blocks[lane].pendingPath = chainPath(retained[lane]);
     fixture.clear();
     CommandGraph second;
     encodeDecode(fixture, second, where);
@@ -679,11 +769,11 @@ void runDecode(MetalBackend &backend, const GdnShape &shape, uint32_t lanes,
           heads.push_back(head);
       }
       for (uint32_t layer = 0; layer < kLayers; ++layer) {
-        const float *state = fixture.cell.recurrent(fixture.cellBytes(fixture.current[lane]), layer);
+        const float *state = fixture.cell.recurrent(fixture.cellBytes(fixture.current[lane].state), layer);
         for (uint32_t head : heads)
           checkState(fixture, layer, lane, head,
-                     recurrence(fixture, state, fixture.blocks[lane].tape.pendingSlot, layer, head, retained[lane],
-                                nullptr, nullptr),
+                     recurrence(fixture, state, fixture.current[lane].tape, layer, head, retained[lane], nullptr,
+                                nullptr),
                      stepWhere);
         checkStep(fixture, laterStep(fixture, firstSteps[layer][lane], retained[lane], layer, lane), layer, lane,
                   stepWhere);
@@ -742,8 +832,8 @@ std::string caseName(const char *test, const GdnShape &shape, uint32_t lanes, Li
 // A lane's result depends on its retained prefix, not its position in a
 // batch or whether other lanes ran while it was idle. Compare ten changing
 // batches against one-lane submissions, including repeated partial/full
-// acceptance and both tape parities. Each storage lane keeps its own cells
-// and slots while the batch shrinks, reorders and later rejoins it.
+// acceptance and both cells' tapes. Each storage lane keeps its own cells
+// while the batch shrinks, reorders and later rejoins it.
 void replayAcrossBatches(MetalBackend &backend, const GdnShape &shape, bool float32,
                          GdnHeadOrder order, LinearInput layout) {
   Fixture batched(backend, shape, kMaxLanes, float32);
@@ -756,28 +846,25 @@ void replayAcrossBatches(MetalBackend &backend, const GdnShape &shape, bool floa
   constexpr std::array widths{4U, 2U, 3U, 1U, 4U};
   // No rows are pending initially. Later, poison only the rejected suffix
   // of each step's tape; reading beyond its retained prefix must fail.
-  std::memset(batched.tape.contents(), 0xFF, batched.tape.sizeBytes());
+  batched.fillTapes(0xFF);
   for (uint32_t cycle = 0; cycle < 10; ++cycle) {
     const uint32_t lanes = widths[cycle % widths.size()];
     const std::string where = what + " cycle " + std::to_string(cycle);
     batched.fillPacked();
     individual.fillPacked();
     std::array<uint32_t, kMaxLanes> storage{};
-    std::array<MetalBuffer, kMaxLanes> current, next;
+    std::vector<LaneCell> current(lanes), next(lanes);
     std::array<GdnDecodeBlock, kMaxLanes> blocks{};
     for (uint32_t lane = 0; lane < lanes; ++lane) {
       const uint32_t stateLane = storage[lane] = (lane + cycle) % kMaxLanes;
       current[lane] = batched.current[stateLane];
       next[lane] = batched.next[stateLane];
-      blocks[lane] = {lane * kRows, kRows, batched.blocks[stateLane].tape};
+      blocks[lane] = {lane * kRows, kRows, batched.blocks[stateLane].pendingPath};
       for (uint32_t layer = 0; layer < kLayers; ++layer)
         std::memcpy(static_cast<uint16_t *>(batched.packedLayer[layer].contents()) + lane * batched.packedStride,
                     individual.packedRow(layer, stateLane, 0), batched.packedStride * 2);
     }
-    for (uint32_t lane = lanes; lane < kMaxLanes; ++lane) {
-      current[lane] = current[0];
-      next[lane] = next[0];
-    }
+    const LaneTable cells = cellTable(current, next);
     std::optional<PreparedTables> tables;
     if (layout != LinearInput::Plain)
       tables.emplace(backend, layout, width, lanes);
@@ -787,25 +874,20 @@ void replayAcrossBatches(MetalBackend &backend, const GdnShape &shape, bool floa
     std::vector<StepBlocks> singleBlocks;
     for (uint32_t lane = 0; lane < lanes; ++lane)
       singleBlocks.emplace_back(backend,
-                                std::array{GdnDecodeBlock{0, kRows, individual.blocks[storage[lane]].tape}});
+                                std::array{GdnDecodeBlock{0, kRows, individual.blocks[storage[lane]].pendingPath}});
     for (uint32_t layer = 0; layer < kLayers; ++layer) {
       auto buffers = batchBlocks.into(batched.decodeBuffers(layer));
-      buffers.currentStates = current;
-      buffers.nextStates = next;
+      buffers.states = cells;
       if (tables)
         buffers.linearScratch = tables->scratch();
       prepared = GDN::addDecode(batchGraph, buffers, shape, layer, batched.cell.strides(), order, layout);
       for (uint32_t lane = 0; lane < lanes; ++lane) {
         const uint32_t stateLane = storage[lane];
         auto single = singleBlocks[lane].into(individual.decodeBuffers(layer));
-        std::array<MetalBuffer, kMaxLanes> singleCurrent, singleNext;
-        singleCurrent.fill(individual.current[stateLane]);
-        singleNext.fill(individual.next[stateLane]);
         single.packed = backend.view(individual.packedLayer[layer], stateLane * individual.packedStride * 2,
                                      individual.packedStride * 2);
         single.hidden = backend.view(individual.hidden, stateLane * hiddenBytes, hiddenBytes);
-        single.currentStates = singleCurrent;
-        single.nextStates = singleNext;
+        single.states = individual.laneCells(stateLane);
         (void)GDN::addDecode(individualGraph, single, shape, layer, individual.cell.strides(), order,
                              LinearInput::Plain);
       }
@@ -820,9 +902,9 @@ void replayAcrossBatches(MetalBackend &backend, const GdnShape &shape, bool floa
       require(prepared.layout == LinearInput::Plain, where + ": plain GDN claimed a table");
     for (uint32_t stateLane = 0; stateLane < kMaxLanes; ++stateLane) {
       // Includes idle lanes: neither parity may change when a lane is omitted.
-      require(!std::memcmp(batched.current[stateLane].contents(), individual.current[stateLane].contents(),
+      require(!std::memcmp(batched.current[stateLane].state.contents(), individual.current[stateLane].state.contents(),
                            batched.cell.bytes), where + ": incoming cell mismatch");
-      require(!std::memcmp(batched.next[stateLane].contents(), individual.next[stateLane].contents(),
+      require(!std::memcmp(batched.next[stateLane].state.contents(), individual.next[stateLane].state.contents(),
                            batched.cell.bytes), where + ": folded cell mismatch");
     }
     for (uint32_t lane = 0; lane < lanes; ++lane) {
@@ -830,25 +912,18 @@ void replayAcrossBatches(MetalBackend &backend, const GdnShape &shape, bool floa
       require(!std::memcmp(batched.hiddenRow(lane, 0, 0), individual.hiddenRow(stateLane, 0, 0), hiddenBytes),
               where + ": hidden rows changed with batching");
       const uint32_t retained = 1 + (cycle + stateLane) % kRows;
+      const MetalBuffer &stepTape = batched.next[stateLane].tape;
       for (uint32_t layer = 0; layer < kLayers; ++layer) {
-        const uint64_t slot = batched.blocks[stateLane].tape.stepSlot;
-        require(!std::memcmp(batched.tapeLayer(slot, layer), individual.tapeLayer(slot, layer), batched.tapeBytes),
+        require(!std::memcmp(batched.tapeLayer(stepTape, layer),
+                             individual.tapeLayer(individual.next[stateLane].tape, layer), batched.tapeBytes),
                 where + ": step tape changed with batching");
-        auto *tape = static_cast<uint8_t *>(batched.tape.contents()) + slot + layer * batched.tapeBytes;
-        for (const auto &[offset, rowBytes] :
-             {std::pair{uint64_t{0}, uint64_t{shape.convolutionDimension} * 2},
-              std::pair{gdn_tape_kv_offset(shape.convolutionDimension), batched.kvWidth * 2},
-              std::pair{gdn_tape_decay_offset(shape.convolutionDimension, batched.kvWidth),
-                        uint64_t{shape.valueHeads} * 4},
-              std::pair{gdn_tape_beta_offset(shape.convolutionDimension, batched.kvWidth, shape.valueHeads),
-                        uint64_t{shape.valueHeads} * 2}})
+        auto *tape = static_cast<uint8_t *>(stepTape.contents()) + layer * batched.tapeBytes;
+        for (const auto &[offset, rowBytes] : batched.tapeFields())
           std::memset(tape + offset + retained * rowBytes, 0xFF, (kRows - retained) * rowBytes);
       }
       for (Fixture *fixture : {&batched, &individual}) {
         std::swap(fixture->current[stateLane], fixture->next[stateLane]);
-        auto &tape = fixture->blocks[stateLane].tape;
-        std::swap(tape.pendingSlot, tape.stepSlot);
-        tape.pendingPath = chainPath(retained);
+        fixture->blocks[stateLane].pendingPath = chainPath(retained);
       }
     }
   }
@@ -944,9 +1019,9 @@ void tiledHeadOrder(MetalBackend &backend, const GdnShape &shape, uint32_t lanes
 // Each buffer the decode of `lanes` lanes reaches, at its extent and one
 // element short. The decode in the last layer reads each lane's rows of the
 // packed projection up to its last row's alpha, writes its hidden rows and
-// the out-projection's table, reaches the end of that layer's tape in both of
-// each lane's slots (the last lane's second slot ends the buffer), and each
-// lane's state cells to the end of that layer's state.
+// the out-projection's table, and reaches each lane's states to the end of
+// that layer's state and both its cells' tapes to the end of that layer's
+// tape.
 void bufferExtents(MetalBackend &backend, const GdnShape &shape, LinearInput layout, bool float32,
                    uint32_t lanes) {
   constexpr uint32_t layer = kLayers - 1;
@@ -969,7 +1044,6 @@ void bufferExtents(MetalBackend &backend, const GdnShape &shape, LinearInput lay
             "GDN convolution weight"},
            {&GdnDecodeBuffers::decayWeights, uint64_t{shape.valueHeads} * 4, 4, "GDN decay weight"},
            {&GdnDecodeBuffers::timeBias, uint64_t{shape.valueHeads} * 2, 2, "GDN time bias"},
-           {&GdnDecodeBuffers::tape, fixture.slot(lanes - 1, 1) + kLayers * fixture.tapeBytes, 2, "GDN tape"},
            {&GdnDecodeBuffers::hidden, rows * width * 2, 2, "GDN hidden"},
            {&GdnDecodeBuffers::tree, rows * sizeof(TreeRow), sizeof(TreeRow), "GDN tree rows"},
            {&GdnDecodeBuffers::laneRows, uint64_t{lanes} * sizeof(SplashLaneRows), 4, "GDN lane rows"}})
@@ -995,7 +1069,7 @@ void bufferExtents(MetalBackend &backend, const GdnShape &shape, LinearInput lay
                     changed.linearScratch.*member = buffer;
                     encodeDecode(graph, changed, production);
                   });
-  // Each running lane's current and next state cells, to the end of the last
+  // Each running lane's current and next states, to the end of the last
   // layer's state: its recurrent state in the production layout (Cell), and
   // its convolution rows in a layout that puts them after every recurrent
   // state (layer 0's rows, the recurrent states, layer 1's rows). The
@@ -1006,29 +1080,29 @@ void bufferExtents(MetalBackend &backend, const GdnShape &shape, LinearInput lay
                                         GdnStateFormat::Float32};
   // A bf16 state's cells reach half as far into each layer's state.
   const GdnStateStrides narrow = Cell(shape, GdnStateFormat::BFloat16).strides();
-  const auto requireStates = [&](const auto &encode) {
-    for (const auto &[strides, bytes, element] : std::initializer_list<std::tuple<GdnStateStrides, uint64_t, uint64_t>>{
-             {production, production.convolutionStateBytes + layer * production.recurrentLayerBytes + recurrent, 4},
-             {narrow, narrow.convolutionStateBytes + layer * narrow.recurrentLayerBytes + recurrent / 2, 2},
-             {convolutionLast, layer * convolutionLast.convolutionLayerBytes + carried, 2}})
-      for (const bool next : {false, true})
-        for (uint32_t lane = 0; lane < lanes; ++lane) {
-          const MetalBuffer &cell = (next ? fixture.next : fixture.current)[lane];
-          requireExtent(backend, cell, bytes, element, next ? "GDN next state" : "GDN current state",
-                        [&](CommandGraph &graph, const MetalBuffer &buffer) {
-                          std::array<MetalBuffer, kMaxLanes> current = fixture.current, nextStates = fixture.next;
-                          (next ? nextStates : current)[lane] = buffer;
-                          encode(graph, strides, current, nextStates);
-                        });
-        }
+  // A lane's cell with `buffer` as its state or tape (`part`), the cell
+  // before the step or after it (`next`).
+  const auto requireCells = [&](MetalBuffer LaneCell::*part, const char *what, uint64_t bytes, uint64_t element,
+                                bool next, GdnStateStrides strides) {
+    for (uint32_t lane = 0; lane < lanes; ++lane)
+      requireExtent(backend, (next ? fixture.next : fixture.current)[lane].*part, bytes, element, what,
+                    [&](CommandGraph &graph, const MetalBuffer &buffer) {
+                      std::array<LaneCell, kMaxLanes> current = fixture.current, nextCells = fixture.next;
+                      (next ? nextCells : current)[lane].*part = buffer;
+                      GdnDecodeBuffers changed = decode;
+                      changed.states = cellTable(std::span(current).first(lanes), std::span(nextCells).first(lanes));
+                      encodeDecode(graph, changed, strides);
+                    });
   };
-  requireStates([&](CommandGraph &graph, GdnStateStrides strides, std::span<const MetalBuffer> current,
-                    std::span<const MetalBuffer> next) {
-    GdnDecodeBuffers changed = decode;
-    changed.currentStates = current;
-    changed.nextStates = next;
-    encodeDecode(graph, changed, strides);
-  });
+  for (const auto &[strides, bytes, element] : std::initializer_list<std::tuple<GdnStateStrides, uint64_t, uint64_t>>{
+           {production, production.convolutionStateBytes + layer * production.recurrentLayerBytes + recurrent, 4},
+           {narrow, narrow.convolutionStateBytes + layer * narrow.recurrentLayerBytes + recurrent / 2, 2},
+           {convolutionLast, layer * convolutionLast.convolutionLayerBytes + carried, 2}})
+    for (const bool next : {false, true})
+      requireCells(&LaneCell::state, next ? "GDN next state" : "GDN current state", bytes, element, next, strides);
+  for (const bool next : {false, true})
+    requireCells(&LaneCell::tape, next ? "GDN step tape" : "GDN pending tape", (layer + 1) * fixture.tapeBytes, 2,
+                 next, production);
 
 }
 
@@ -1069,7 +1143,7 @@ void gateMatchesPrefill(MetalBackend &backend, const GdnShape &shape, bool float
         row[head * kHeadDim + queryColumn(token)] = row[head * kHeadDim + kSharedColumn] = kOne;
     }
     auto *state =
-        reinterpret_cast<float *>(static_cast<uint8_t *>(fixture.current[lane].contents()) + fixture.cell.convBytes);
+        reinterpret_cast<float *>(static_cast<uint8_t *>(fixture.current[lane].state.contents()) + fixture.cell.convBytes);
     for (uint64_t index = 0; index < stateFloats; ++index)
       state[index] = index % kHeadDim == kSharedColumn ? 0.0F : roundBfloat(random.unit());
   }
@@ -1087,8 +1161,7 @@ void gateMatchesPrefill(MetalBackend &backend, const GdnShape &shape, bool float
                             fixture.convWeights,
                             {},
                             buffer(uint64_t{kCarried} * shape.convolutionDimension * 2),
-                            buffer(uint64_t{kRows} * keyWidth * 2),
-                            buffer(uint64_t{kRows} * keyWidth * 2),
+                            buffer(uint64_t{kRows} * 2 * keyWidth * 2),
                             buffer(valueRows),
                             fixture.decayWeights,
                             fixture.timeBias,
@@ -1104,13 +1177,13 @@ void gateMatchesPrefill(MetalBackend &backend, const GdnShape &shape, bool float
     prefill.packed = backend.view(fixture.packed, uint64_t{lane} * fixture.packedStride * 2,
                                   fixture.packedStride * 2);
     prefill.convolutionIn =
-        backend.view(fixture.current[lane], 0, uint64_t{kCarried} * shape.convolutionDimension * 2);
-    prefill.recurrentIn = backend.view(fixture.current[lane], fixture.cell.convBytes, stateBytes);
+        backend.view(fixture.current[lane].state, 0, uint64_t{kCarried} * shape.convolutionDimension * 2);
+    prefill.recurrentIn = backend.view(fixture.current[lane].state, fixture.cell.convBytes, stateBytes);
     CommandGraph graph;
     GDN::addPrefill(graph, backend, prefill, shape, kRows, GdnStateFormat::Float32, order);
     (void)backend.submitCommandAsync(graph.dispatches()).wait();
 
-    const float *state = fixture.cell.recurrent(fixture.cellBytes(fixture.current[lane]), 0);
+    const float *state = fixture.cell.recurrent(fixture.cellBytes(fixture.current[lane].state), 0);
     const auto *rows = static_cast<const uint16_t *>(prefill.recurrentRows.contents());
     for (uint32_t token = 0; token < kRows; ++token)
       for (uint32_t head = 0; head < shape.valueHeads; ++head)
@@ -1121,10 +1194,10 @@ void gateMatchesPrefill(MetalBackend &backend, const GdnShape &shape, bool float
     const auto *prefillDecay = static_cast<const float *>(prefill.decay.contents());
     for (uint32_t token = 0; token < kRows; ++token)
       for (uint32_t head = 0; head < shape.valueHeads; ++head)
-        require(fixture.tapeDecay(fixture.blocks[lane].tape.stepSlot, 0, token)[head] == 1.0F &&
+        require(fixture.tapeDecay(fixture.next[lane].tape, 0, token)[head] == 1.0F &&
                     prefillDecay[token * shape.valueHeads + head] == 1.0F,
                 where + ": a decay is not one");
-    require(!std::memcmp(fixture.cell.recurrent(fixture.cellBytes(fixture.next[lane]), 0), state, stateBytes),
+    require(!std::memcmp(fixture.cell.recurrent(fixture.cellBytes(fixture.next[lane].state), 0), state, stateBytes),
             where + ": the decode changed the state");
     require(!std::memcmp(fixture.hiddenRow(lane, 0, 0), prefill.hidden.contents(), valueRows),
             where + ": decode and prefill gates wrote different hidden rows");
@@ -1144,7 +1217,7 @@ void raggedBlocks(MetalBackend &backend, const GdnShape &shape, bool float32, Gd
                   GdnStateFormat format) {
   constexpr uint32_t kBlocks = 3, kStepRows = 16;
   constexpr std::array<uint32_t, kBlocks> kFirst{0, 8, 13}, kBlockRows{7, 5, 2};
-  constexpr std::array<uint32_t, kMaxLanes> kRetained{5, 3, 2, 0};
+  constexpr std::array<uint32_t, kMaxLanes> kRetained{5, 3, 2};
   const std::string what = caseName("ragged blocks", shape, kBlocks, layout) + (float32 ? " f32 norm" : " bf16 norm") +
                            (order == GdnHeadOrder::Tiled ? " tiled" : " grouped") + " " +
                            std::string(formatName(format));
@@ -1156,8 +1229,8 @@ void raggedBlocks(MetalBackend &backend, const GdnShape &shape, bool float32, Gd
     if (format == GdnStateFormat::BFloat16) {
       // The fixture's fp32 states rounded to bf16, in the cells' bf16 layout.
       const uint64_t elements = uint64_t{shape.valueHeads} * shape.headDimension * shape.headDimension;
-      for (const MetalBuffer &buffer : fixture->current) {
-        auto *bytes = static_cast<uint8_t *>(buffer.contents());
+      for (const LaneCell &laneCell : fixture->current) {
+        auto *bytes = static_cast<uint8_t *>(laneCell.state.contents());
         const std::vector<uint8_t> wide(bytes, bytes + fixture->cell.bytes);
         for (uint32_t layer = 0; layer < kLayers; ++layer) {
           const float *values = fixture->cell.recurrent(wide.data(), layer);
@@ -1166,7 +1239,7 @@ void raggedBlocks(MetalBackend &backend, const GdnShape &shape, bool float32, Gd
         }
       }
     }
-    std::memset(fixture->tape.contents(), 0xFF, fixture->tape.sizeBytes());
+    fixture->fillTapes(0xFF);
   }
   for (uint32_t lane = 0; lane < kBlocks; ++lane) {
     packed.blocks[lane].firstRow = kFirst[lane];
@@ -1200,19 +1273,16 @@ void raggedBlocks(MetalBackend &backend, const GdnShape &shape, bool float32, Gd
     PreparedInput prepared;
     std::vector<StepBlocks> singleBlocks;
     for (uint32_t lane = 0; lane < kBlocks; ++lane)
-      singleBlocks.emplace_back(backend, std::array{GdnDecodeBlock{0, kBlockRows[lane], alone.blocks[lane].tape}});
+      singleBlocks.emplace_back(backend,
+                                std::array{GdnDecodeBlock{0, kBlockRows[lane], alone.blocks[lane].pendingPath}});
     for (uint32_t layer = 0; layer < kLayers; ++layer) {
       GdnDecodeBuffers buffers = packed.decodeBuffers(layer);
       if (tables) buffers.linearScratch = tables->scratch();
       prepared = GDN::addDecode(packedGraph, buffers, shape, layer, cell.strides(), order, layout);
       for (uint32_t lane = 0; lane < kBlocks; ++lane) {
         GdnDecodeBuffers single = singleBlocks[lane].into(alone.decodeBuffers(layer));
-        std::array<MetalBuffer, kMaxLanes> current, next;
-        current.fill(alone.current[lane]);
-        next.fill(alone.next[lane]);
         single.packed = view(alone.packedLayer[layer], lane * alone.packedStride * 2, alone.packedStride * 2);
-        single.currentStates = current;
-        single.nextStates = next;
+        single.states = alone.laneCells(lane);
         single.hidden = view(alone.hidden, lane * kRows * hiddenRowBytes, kRows * hiddenRowBytes);
         if (tables) single.linearScratch = laneTables[lane].scratch();
         (void)GDN::addDecode(aloneGraph, single, shape, layer, cell.strides(), order, layout);
@@ -1227,29 +1297,22 @@ void raggedBlocks(MetalBackend &backend, const GdnShape &shape, bool float32, Gd
       require(prepared.layout == LinearInput::Plain, where + ": plain GDN claimed a table");
     for (uint32_t lane = 0; lane < kBlocks; ++lane) {
       const std::string label = where + " lane " + std::to_string(lane);
-      require(!std::memcmp(packed.next[lane].contents(), alone.next[lane].contents(), cell.bytes),
+      require(!std::memcmp(packed.next[lane].state.contents(), alone.next[lane].state.contents(), cell.bytes),
               label + ": state cell differs from the block's alone");
       require(!std::memcmp(packed.hiddenRow(0, kFirst[lane], 0), alone.hiddenRow(lane, 0, 0),
                            kBlockRows[lane] * hiddenRowBytes),
               label + ": hidden rows differ from the block's alone");
       // Each field of the step's tape past the block's rows.
-      const uint64_t slot = packed.blocks[lane].tape.stepSlot;
       for (uint32_t layer = 0; layer < kLayers; ++layer)
-        for (const auto &[first, rowBytes] :
-             {std::pair{reinterpret_cast<const uint8_t *>(packed.tapeInputs(slot, layer, kBlockRows[lane])),
-                        uint64_t{shape.convolutionDimension} * 2},
-              std::pair{reinterpret_cast<const uint8_t *>(packed.tapeKv(slot, layer, kBlockRows[lane])),
-                        packed.kvWidth * 2},
-              std::pair{reinterpret_cast<const uint8_t *>(packed.tapeDecay(slot, layer, kBlockRows[lane])),
-                        uint64_t{shape.valueHeads} * 4},
-              std::pair{reinterpret_cast<const uint8_t *>(packed.tapeBeta(slot, layer, kBlockRows[lane])),
-                        uint64_t{shape.valueHeads} * 2}})
+        for (const auto &[offset, rowBytes] : packed.tapeFields()) {
+          const uint8_t *first = packed.tapeLayer(packed.next[lane].tape, layer) + offset + kBlockRows[lane] * rowBytes;
           require(std::all_of(first, first + (kRows - kBlockRows[lane]) * rowBytes,
                               [](uint8_t byte) { return byte == 0xFF; }),
                   label + ": a tape row past the block's rows was written");
+        }
     }
-    require(!std::memcmp(packed.tape.contents(), alone.tape.contents(), packed.tape.sizeBytes()),
-            where + ": tapes differ from the blocks' alone");
+    for (uint32_t lane = 0; lane < kMaxLanes; ++lane)
+      require(sameTapes(packed, alone, lane), where + ": tapes differ from the blocks' alone");
     // The hidden rows of no lane, those of the step's (7 and 15) and those
     // past it, stay as they were.
     for (uint32_t row = 0; row < kMaxLanes * kRows; ++row) {
@@ -1313,24 +1376,27 @@ void decodeStep(MetalBackend &backend, const Fixture &fixture, const Cell &cell,
                 std::span<const GdnDecodeBlock> blocks) {
   CommandGraph graph;
   const StepBlocks step(backend, blocks);
-  for (uint32_t layer = 0; layer < kLayers; ++layer)
-    (void)GDN::addDecode(graph, step.into(fixture.decodeBuffers(layer)), fixture.shape, layer, cell.strides(),
-                         GdnHeadOrder::Grouped, LinearInput::Plain);
+  for (uint32_t layer = 0; layer < kLayers; ++layer) {
+    GdnDecodeBuffers buffers = step.into(fixture.decodeBuffers(layer));
+    buffers.states = fixture.cells(step.lanes);
+    (void)GDN::addDecode(graph, buffers, fixture.shape, layer, cell.strides(), GdnHeadOrder::Grouped,
+                         LinearInput::Plain);
+  }
   (void)backend.submitCommandAsync(graph.dispatches()).wait();
 }
 
-// Every field of tape row `row` of one layer of a step's tape at `slot`.
-std::vector<uint8_t> tapeRow(const Fixture &fixture, uint64_t slot, uint32_t layer, uint32_t row) {
+// Every field of tape row `row` of one layer of a cell's tape.
+std::vector<uint8_t> tapeRow(const Fixture &fixture, const MetalBuffer &tape, uint32_t layer, uint32_t row) {
   const GdnShape &shape = fixture.shape;
   std::vector<uint8_t> bytes;
   const auto append = [&](const void *data, uint64_t size) {
     const auto *first = static_cast<const uint8_t *>(data);
     bytes.insert(bytes.end(), first, first + size);
   };
-  append(fixture.tapeInputs(slot, layer, row), uint64_t{shape.convolutionDimension} * 2);
-  append(fixture.tapeKv(slot, layer, row), fixture.kvWidth * 2);
-  append(fixture.tapeDecay(slot, layer, row), uint64_t{shape.valueHeads} * 4);
-  append(fixture.tapeBeta(slot, layer, row), uint64_t{shape.valueHeads} * 2);
+  append(fixture.tapeInputs(tape, layer, row), uint64_t{shape.convolutionDimension} * 2);
+  append(fixture.tapeKv(tape, layer, row), fixture.kvWidth * 2);
+  append(fixture.tapeDecay(tape, layer, row), uint64_t{shape.valueHeads} * 4);
+  append(fixture.tapeBeta(tape, layer, row), uint64_t{shape.valueHeads} * 2);
   return bytes;
 }
 
@@ -1339,8 +1405,8 @@ std::vector<uint8_t> tapeRow(const Fixture &fixture, uint64_t slot, uint32_t lay
 void narrowCells(Fixture &fixture, const Cell &narrow) {
   const uint64_t elements =
       uint64_t{fixture.shape.valueHeads} * fixture.shape.headDimension * fixture.shape.headDimension;
-  for (const MetalBuffer &buffer : fixture.current) {
-    auto *bytes = static_cast<uint8_t *>(buffer.contents());
+  for (const LaneCell &laneCell : fixture.current) {
+    auto *bytes = static_cast<uint8_t *>(laneCell.state.contents());
     const std::vector<uint8_t> wide(bytes, bytes + fixture.cell.bytes);
     for (uint32_t layer = 0; layer < kLayers; ++layer) {
       const float *values = fixture.cell.recurrent(wide.data(), layer);
@@ -1350,20 +1416,20 @@ void narrowCells(Fixture &fixture, const Cell &narrow) {
   }
 }
 
-// Lanes 0 to 7 take blocks of 16, 5, 9, 12, 5, 6, 5 and 6 rows packed from
-// row 0, a step's 64, each block a random tree whose rows 1 and 2 are the
-// anchor's children, so that a path past row 2 skips a row; the next step's
-// blocks of 6, 5, 7, 5, 12, 9, 5 and 15 rows fold each lane's path to its deepest leaf of
-// the first step's tree, which reaches past row 2 (row 4 hangs off row 1 or
-// later). Over both steps of every layer,
-// each lane's state cells, tape and hidden rows are its blocks' run alone
-// (one-lane steps of its trees from row 0, in buffers of their own), byte for
-// byte, and the hidden rows past the last block's stay zero. Every tree row
+// The lanes take blocks of 16, 5, 9, 12, 5, 6, 5 and 6 rows in turn, packed
+// from row 0 (a step's 64 at eight lanes), each block a random tree whose rows
+// 1 and 2 are the anchor's children, so that a path past row 2 skips a row;
+// the next step's blocks of 6, 5, 7, 5, 12, 9, 5 and 15 rows in turn fold each
+// lane's path to its deepest leaf of the first step's tree, which reaches past
+// row 2 (row 4 hangs off row 1 or later). Over both steps of every layer, each
+// lane's state cells, tape and hidden rows are its blocks' run alone (one-lane
+// steps of its trees from row 0, in buffers of their own), byte for byte, and
+// the hidden rows past the last block's stay zero. Every tree row
 // of no block's row holds 0xFF, whose ancestors read as a chain's, so a lane
 // that took its tree rows at another row than its first (lanes 2 and 3 of
 // the first step, at lane x 16) runs another lane's tree or a chain.
 void raggedTrees(MetalBackend &backend, const GdnShape &shape, bool float32, GdnStateFormat format) {
-  constexpr std::array<std::array<uint32_t, kMaxLanes>, 2> kBlockRows{{{16, 5, 9, 12, 5, 6, 5, 6}, {6, 5, 7, 5, 12, 9, 5, 15}}};
+  constexpr std::array<std::array<uint32_t, 8>, 2> kBlockRows{{{16, 5, 9, 12, 5, 6, 5, 6}, {6, 5, 7, 5, 12, 9, 5, 15}}};
   const std::string what = std::string("ragged trees vh") + std::to_string(shape.valueHeads) +
                            (float32 ? " f32 norm " : " bf16 norm ") + std::string(formatName(format));
   const GdnHeadOrder order = float32 ? GdnHeadOrder::Tiled : GdnHeadOrder::Grouped;
@@ -1374,7 +1440,7 @@ void raggedTrees(MetalBackend &backend, const GdnShape &shape, bool float32, Gdn
   Fixture packed(backend, shape, kMaxLanes, float32), alone(backend, shape, kMaxLanes, float32);
   for (Fixture *fixture : {&packed, &alone}) {
     if (format == GdnStateFormat::BFloat16) narrowCells(*fixture, cell);
-    std::memset(fixture->tape.contents(), 0xFF, fixture->tape.sizeBytes());
+    fixture->fillTapes(0xFF);
   }
   const auto view = [&](const MetalBuffer &buffer, uint64_t offset, uint64_t bytes) {
     return backend.view(buffer, offset, bytes);
@@ -1383,17 +1449,14 @@ void raggedTrees(MetalBackend &backend, const GdnShape &shape, bool float32, Gdn
   std::array<uint32_t, kMaxLanes> accepted{};
   for (uint32_t step = 0; step < 2; ++step) {
     const std::string where = what + " step " + std::to_string(step);
-    const std::array<uint32_t, kMaxLanes> &blockRows = kBlockRows[step];
+    const std::vector<uint32_t> blockRows = tiled(kBlockRows[step], kMaxLanes);
     std::array<uint32_t, kMaxLanes> first{};
     for (uint32_t lane = 1; lane < kMaxLanes; ++lane) first[lane] = first[lane - 1] + blockRows[lane - 1];
     const uint32_t stepRows = first.back() + blockRows.back();
     for (Fixture *fixture : {&packed, &alone}) {
       if (step) {
         std::swap(fixture->current, fixture->next);
-        for (uint32_t lane = 0; lane < kMaxLanes; ++lane) {
-          auto &tape = fixture->blocks[lane].tape;
-          tape = {tape.stepSlot, tape.pendingSlot, accepted[lane]};
-        }
+        for (uint32_t lane = 0; lane < kMaxLanes; ++lane) fixture->blocks[lane].pendingPath = accepted[lane];
         fixture->fillPacked();
         fixture->clear();
       }
@@ -1417,18 +1480,15 @@ void raggedTrees(MetalBackend &backend, const GdnShape &shape, bool float32, Gdn
     CommandGraph packedGraph, aloneGraph;
     std::vector<StepBlocks> singleBlocks;
     for (uint32_t lane = 0; lane < kMaxLanes; ++lane)
-      singleBlocks.emplace_back(backend, std::array{GdnDecodeBlock{0, blockRows[lane], alone.blocks[lane].tape}});
+      singleBlocks.emplace_back(backend,
+                                std::array{GdnDecodeBlock{0, blockRows[lane], alone.blocks[lane].pendingPath}});
     for (uint32_t layer = 0; layer < kLayers; ++layer) {
       (void)GDN::addDecode(packedGraph, packed.decodeBuffers(layer), shape, layer, cell.strides(), order,
                            LinearInput::Plain);
       for (uint32_t lane = 0; lane < kMaxLanes; ++lane) {
         GdnDecodeBuffers single = singleBlocks[lane].into(alone.decodeBuffers(layer));
-        std::array<MetalBuffer, kMaxLanes> current, next;
-        current.fill(alone.current[lane]);
-        next.fill(alone.next[lane]);
         single.packed = view(alone.packedLayer[layer], lane * alone.packedStride * 2, alone.packedStride * 2);
-        single.currentStates = current;
-        single.nextStates = next;
+        single.states = alone.laneCells(lane);
         single.hidden = view(alone.hidden, lane * kRows * hiddenRowBytes, kRows * hiddenRowBytes);
         single.tree = view(alone.tree, lane * kRows * sizeof(TreeRow), kRows * sizeof(TreeRow));
         (void)GDN::addDecode(aloneGraph, single, shape, layer, cell.strides(), order, LinearInput::Plain);
@@ -1438,13 +1498,13 @@ void raggedTrees(MetalBackend &backend, const GdnShape &shape, bool float32, Gdn
     (void)backend.submitCommandAsync(aloneGraph.dispatches()).wait();
     for (uint32_t lane = 0; lane < kMaxLanes; ++lane) {
       const std::string label = where + " lane " + std::to_string(lane);
-      require(!std::memcmp(packed.next[lane].contents(), alone.next[lane].contents(), cell.bytes),
+      require(!std::memcmp(packed.next[lane].state.contents(), alone.next[lane].state.contents(), cell.bytes),
               label + ": state cell differs from the lane's alone");
       require(!std::memcmp(packed.hiddenRow(0, first[lane], 0), alone.hiddenRow(lane, 0, 0),
                            blockRows[lane] * hiddenRowBytes),
               label + ": hidden rows differ from the lane's alone");
-      const uint64_t slot = packed.blocks[lane].tape.stepSlot;
-      require(!std::memcmp(packed.tapeLayer(slot, 0), alone.tapeLayer(slot, 0), kLayers * packed.tapeBytes),
+      require(!std::memcmp(packed.tapeLayer(packed.next[lane].tape, 0), alone.tapeLayer(alone.next[lane].tape, 0),
+                           kLayers * packed.tapeBytes),
               label + ": tape differs from the lane's alone");
     }
     const auto *rest = static_cast<const uint8_t *>(packed.hidden.contents()) + stepRows * hiddenRowBytes;
@@ -1464,16 +1524,36 @@ void raggedTrees(MetalBackend &backend, const GdnShape &shape, bool float32, Gdn
   std::cout << what << ": lanes of 16, 5, 9 and 12 rows of trees, then of 12, 9, 5 and 16, each as alone\n";
 }
 
+// A hidden row, every value head's, against another kernel's or step's of the
+// same token, which sum the same terms in another order: within three units
+// (over 64 lanes' trees one value in tens of millions ran three off, the rest
+// of its head within two), or where a recurrent value cancels, the fp32 error
+// of its sum relative to its head's largest value: a 512th of it (one value of
+// a row ran 3.4 units off in 10^6, the rest of its head exact). Returns the
+// values that differ.
+uint64_t requireCloseRow(const uint16_t *got, const uint16_t *expected, const GdnShape &shape, const std::string &what) {
+  uint64_t inexact = 0;
+  for (uint32_t head = 0; head < shape.valueHeads; ++head, got += kHeadDim, expected += kHeadDim) {
+    double largest = 0.0;
+    for (uint32_t dim = 0; dim < kHeadDim; ++dim) largest = std::max(largest, std::fabs(double(bf16ToFloat(expected[dim]))));
+    for (uint32_t dim = 0; dim < kHeadDim; ++dim) {
+      require(closeBfloat(got[dim], bf16ToFloat(expected[dim]), 3.0, 1e-6 + std::ldexp(largest, -9)), what);
+      inexact += got[dim] != expected[dim];
+    }
+  }
+  return inexact;
+}
+
 // The rows of a tree block each compute what the chain of their path
 // computes: four lanes of random trees of `blockRows` rows (the last holding
 // only its first rows, the rest of no lane) from the same states, each a step
 // of every layer, on the kernels of eight rows or of sixteen.
 // Each row's tape row is the last tape row of its path run as a chain (a
 // lane of its own from the same state, its packed rows the path's), bit for
-// bit, and its hidden row that chain's last within their sums' rounding: the
-// chain advances the state row by row, the tree reads the state before the
-// block through its query carried up the path (gdn_decode_transform). A row
-// of no lane's hidden row stays as it was. The next step, folding each lane's
+// bit, and its hidden row that chain's last within their sums' rounding: a
+// short chain advances the state row by row, the tree reads the state before
+// the block through its query carried up the path (gdn_decode_transform). A
+// row of no lane's hidden row stays as it was. The next step, folding each lane's
 // deepest path, leaves the cells, tape and hidden rows that folding the
 // chain of that path leaves, bit for bit.
 void treeRows(MetalBackend &backend, const GdnShape &shape, bool float32, GdnStateFormat format,
@@ -1486,13 +1566,13 @@ void treeRows(MetalBackend &backend, const GdnShape &shape, bool float32, GdnSta
   Random random(0x7EE5 + shape.valueHeads + float32 + 2 * narrow + blockRows);
   Fixture tree(backend, shape, kMaxLanes, float32);
   if (narrow) narrowCells(tree, cell);
-  // Narrow and wide trees, and a chain whose last row is its second last's
-  // sibling; the last lane holds only its first rows.
-  std::array<BlockTree, kMaxLanes> trees{randomTree(random, blockRows, 3), randomTree(random, blockRows, blockRows),
-                                         randomTree(random, blockRows, 1), randomTree(random, blockRows, 4),
-                                         randomTree(random, blockRows, 2), randomTree(random, blockRows, blockRows),
-                                         randomTree(random, blockRows, 3), randomTree(random, blockRows, 4)};
-  trees[2].parent.back() = blockRows - 3;
+  // Narrow and wide trees in turn, and chains whose last row is their second
+  // last's sibling; the last lane holds only its first rows.
+  std::vector<BlockTree> trees;
+  for (const uint32_t reach : tiled(std::array{3u, blockRows, 1u, 4u, 2u, blockRows, 3u, 4u}, kMaxLanes)) {
+    trees.push_back(randomTree(random, blockRows, reach));
+    if (reach == 1) trees.back().parent.back() = blockRows - 3;
+  }
   std::array<uint32_t, kMaxLanes> held;
   held.fill(blockRows);
   held.back() = blockRows - 3;
@@ -1510,7 +1590,7 @@ void treeRows(MetalBackend &backend, const GdnShape &shape, bool float32, GdnSta
   const auto runPath = [&](Fixture &chain, uint32_t lane, uint32_t laneOfChain, uint32_t leaf) {
     const std::vector<uint32_t> path = trees[lane].path(leaf);
     chain.blocks[laneOfChain].rows = static_cast<uint32_t>(path.size());
-    std::memcpy(chain.current[laneOfChain].contents(), tree.current[lane].contents(), tree.cell.bytes);
+    std::memcpy(chain.current[laneOfChain].state.contents(), tree.current[lane].state.contents(), tree.cell.bytes);
     for (uint32_t layer = 0; layer < kLayers; ++layer)
       for (uint32_t row = 0; row < path.size(); ++row)
         std::memcpy(const_cast<uint16_t *>(chain.packedRow(layer, laneOfChain, row)),
@@ -1521,28 +1601,16 @@ void treeRows(MetalBackend &backend, const GdnShape &shape, bool float32, GdnSta
     const std::string where = what + " lane " + std::to_string(lane) + " leaf " + std::to_string(leaf);
     for (uint32_t row = 0; row < path.size(); ++row) {
       for (uint32_t layer = 0; layer < kLayers; ++layer)
-        require(tapeRow(tree, tree.blocks[lane].tape.stepSlot, layer, path[row]) ==
-                    tapeRow(chain, chain.blocks[laneOfChain].tape.stepSlot, layer, row),
+        require(tapeRow(tree, tree.next[lane].tape, layer, path[row]) ==
+                    tapeRow(chain, chain.next[laneOfChain].tape, layer, row),
                 where + ": a tree row's tape row is not its path's");
-      // Two units, or where a recurrent value cancels, the fp32 error of its
-      // sum relative to its head's largest value: a 512th of it (one value
-      // of a row ran 3.4 units off in 10^6, the rest of its head exact).
-      for (uint32_t head = 0; head < shape.valueHeads; ++head) {
-        const uint16_t *got = tree.hiddenRow(lane, path[row], head);
-        const uint16_t *expected = chain.hiddenRow(laneOfChain, row, head);
-        double largest = 0.0;
-        for (uint32_t dim = 0; dim < kHeadDim; ++dim) largest = std::max(largest, std::fabs(double(bf16ToFloat(expected[dim]))));
-        for (uint32_t dim = 0; dim < kHeadDim; ++dim) {
-          require(closeBfloat(got[dim], bf16ToFloat(expected[dim]), 2.0, 1e-6 + std::ldexp(largest, -9)),
-                  where + ": a tree row's hidden row is not its path's");
-          inexact += got[dim] != expected[dim];
-        }
-      }
+      inexact += requireCloseRow(tree.hiddenRow(lane, path[row], 0), chain.hiddenRow(laneOfChain, row, 0), shape,
+                                 where + ": a tree row's hidden row is not its path's");
       compared += hiddenRowBytes / 2;
     }
   };
   // Each lane's deepest leaf first, one chain lane a tree lane, then the
-  // other leaves four at a time.
+  // other leaves and the anchor alone, a block of one row, some at a time.
   std::array<uint32_t, kMaxLanes> deepest{};
   std::vector<std::pair<uint32_t, uint32_t>> others;
   for (uint32_t lane = 0; lane < kMaxLanes; ++lane) {
@@ -1552,6 +1620,7 @@ void treeRows(MetalBackend &backend, const GdnShape &shape, bool float32, GdnSta
     });
     for (const uint32_t leaf : leaves)
       if (leaf != deepest[lane]) others.emplace_back(lane, leaf);
+    if (deepest[lane]) others.emplace_back(lane, 0);
   }
   Fixture chain(backend, shape, kMaxLanes, float32);
   for (uint32_t lane = 0; lane < kMaxLanes; ++lane) runPath(chain, lane, lane, deepest[lane]);
@@ -1586,11 +1655,7 @@ void treeRows(MetalBackend &backend, const GdnShape &shape, bool float32, GdnSta
   for (Fixture *fixture : {&tree, &chain}) {
     std::swap(fixture->current, fixture->next);
     const std::array<uint32_t, kMaxLanes> &paths = fixture == &tree ? treePaths : chainPaths;
-    for (uint32_t lane = 0; lane < kMaxLanes; ++lane) {
-      auto &tape = fixture->blocks[lane].tape;
-      tape = {tape.stepSlot, tape.pendingSlot, paths[lane]};
-      fixture->blocks[lane].rows = blockRows;
-    }
+    for (uint32_t lane = 0; lane < kMaxLanes; ++lane) fixture->blocks[lane] = {lane * kRows, blockRows, paths[lane]};
     fixture->chains();
     fixture->clear();
   }
@@ -1600,14 +1665,13 @@ void treeRows(MetalBackend &backend, const GdnShape &shape, bool float32, GdnSta
   decodeStep(backend, chain, cell, chain.blocks);
   for (uint32_t lane = 0; lane < kMaxLanes; ++lane) {
     const std::string where = what + " fold lane " + std::to_string(lane);
-    require(!std::memcmp(tree.next[lane].contents(), chain.next[lane].contents(), cell.bytes),
+    require(!std::memcmp(tree.next[lane].state.contents(), chain.next[lane].state.contents(), cell.bytes),
             where + ": folding a tree's path left another state than folding its chain");
     require(!std::memcmp(tree.hiddenRow(lane, 0, 0), chain.hiddenRow(lane, 0, 0), blockRows * hiddenRowBytes),
             where + ": the step after a tree's path differs from the step after its chain");
     for (uint32_t layer = 0; layer < kLayers; ++layer)
       for (uint32_t row = 0; row < blockRows; ++row)
-        require(tapeRow(tree, tree.blocks[lane].tape.stepSlot, layer, row) ==
-                    tapeRow(chain, chain.blocks[lane].tape.stepSlot, layer, row),
+        require(tapeRow(tree, tree.next[lane].tape, layer, row) == tapeRow(chain, chain.next[lane].tape, layer, row),
                 where + ": the step after a tree's path left another tape");
   }
   std::cout << what << ": " << inexact << " of " << compared << " hidden values off their paths' by rounding\n";
@@ -1648,7 +1712,7 @@ void narrowKernelsFoldPathsPastTheirRows(MetalBackend &backend, const GdnShape &
   for (uint32_t lane = 0; lane < kMaxLanes; ++lane) {
     const std::vector<uint32_t> path = trees[lane].path(accepted[lane]);
     chain.blocks[lane].rows = static_cast<uint32_t>(path.size());
-    std::memcpy(chain.current[lane].contents(), tree.current[lane].contents(), tree.cell.bytes);
+    std::memcpy(chain.current[lane].state.contents(), tree.current[lane].state.contents(), tree.cell.bytes);
     for (uint32_t layer = 0; layer < kLayers; ++layer)
       for (uint32_t row = 0; row < path.size(); ++row)
         std::memcpy(const_cast<uint16_t *>(chain.packedRow(layer, lane, row)), tree.packedRow(layer, lane, path[row]),
@@ -1661,11 +1725,9 @@ void narrowKernelsFoldPathsPastTheirRows(MetalBackend &backend, const GdnShape &
   for (Fixture *fixture : {&tree, &chain}) {
     std::swap(fixture->current, fixture->next);
     for (uint32_t lane = 0; lane < kMaxLanes; ++lane) {
-      auto &tape = fixture->blocks[lane].tape;
       const uint32_t path = fixture == &tree ? trees[lane].ancestors(accepted[lane])
                                              : chainPath(static_cast<uint32_t>(trees[lane].path(accepted[lane]).size()));
-      tape = {tape.stepSlot, tape.pendingSlot, path};
-      fixture->blocks[lane].rows = kNarrowRows;
+      fixture->blocks[lane] = {lane * kRows, kNarrowRows, path};
     }
     fixture->chains();
     fixture->clear();
@@ -1685,14 +1747,13 @@ void narrowKernelsFoldPathsPastTheirRows(MetalBackend &backend, const GdnShape &
   const uint64_t hiddenRowBytes = uint64_t{shape.valueHeads} * kHeadDim * 2;
   for (uint32_t lane = 0; lane < kMaxLanes; ++lane) {
     const std::string where = what + " lane " + std::to_string(lane);
-    require(!std::memcmp(tree.next[lane].contents(), chain.next[lane].contents(), cell.bytes),
+    require(!std::memcmp(tree.next[lane].state.contents(), chain.next[lane].state.contents(), cell.bytes),
             where + ": folding a tree's path left another state than folding its chain");
     require(!std::memcmp(tree.hiddenRow(lane, 0, 0), chain.hiddenRow(lane, 0, 0), kNarrowRows * hiddenRowBytes),
             where + ": the step after a tree's path differs from the step after its chain");
     for (uint32_t layer = 0; layer < kLayers; ++layer)
       for (uint32_t row = 0; row < kNarrowRows; ++row)
-        require(tapeRow(tree, tree.blocks[lane].tape.stepSlot, layer, row) ==
-                    tapeRow(chain, chain.blocks[lane].tape.stepSlot, layer, row),
+        require(tapeRow(tree, tree.next[lane].tape, layer, row) == tapeRow(chain, chain.next[lane].tape, layer, row),
                 where + ": the step after a tree's path left another tape");
   }
   std::cout << what << ": paths of rows";
@@ -1701,12 +1762,14 @@ void narrowKernelsFoldPathsPastTheirRows(MetalBackend &backend, const GdnShape &
   std::cout << '\n';
 }
 
-// A 16-row chain is two 8-row steps of the same rows with an fp32 state,
-// bit for bit: the first step's rows are the chain's first eight, the step
-// after it, which folds them in and convolves the next eight over their
-// tape, its last eight, on the 8-row kernels against the 16-row ones; and a
-// step after either, folding what each left pending, leaves the same cells,
-// tape and rows.
+// A 16-row chain is two 8-row steps of the same rows with an fp32 state, on
+// the 8-row kernels against the 16-row ones: the first step's rows are the
+// chain's first eight bit for bit; the step after it, which folds them in and
+// convolves the next eight over their tape, gives its last eight, their tape
+// rows bit for bit and their hidden rows within their sums' rounding, read
+// from the state after eight rows where the chain reads the one before them;
+// and a step after either, folding what each left pending, leaves the same
+// cells, tape and rows bit for bit.
 void chainHalves(MetalBackend &backend, const GdnShape &shape, bool float32) {
   const std::string what = std::string("chain halves vh") + std::to_string(shape.valueHeads) +
                            (float32 ? " f32 norm" : " bf16 norm");
@@ -1718,7 +1781,7 @@ void chainHalves(MetalBackend &backend, const GdnShape &shape, bool float32) {
     std::memcpy(to.contents(), from.contents(), from.sizeBytes());
   };
   copy(whole.packed, halves.packed);
-  for (uint32_t lane = 0; lane < kMaxLanes; ++lane) copy(whole.current[lane], halves.current[lane]);
+  for (uint32_t lane = 0; lane < kMaxLanes; ++lane) copy(whole.current[lane].state, halves.current[lane].state);
   const uint64_t hiddenRowBytes = uint64_t{shape.valueHeads} * kHeadDim * 2;
   const uint64_t packedRowBytes = uint64_t{shape.packedWidth} * 2;
   decodeStep(backend, whole, cell, whole.blocks);
@@ -1728,16 +1791,22 @@ void chainHalves(MetalBackend &backend, const GdnShape &shape, bool float32) {
   decodeStep(backend, halves, cell, halves.blocks);
   std::vector<uint8_t> firstHidden(static_cast<const uint8_t *>(halves.hidden.contents()),
                                    static_cast<const uint8_t *>(halves.hidden.contents()) + halves.hidden.sizeBytes());
+  uint64_t inexact = 0;
   const auto requireRows = [&](const Fixture &half, const std::vector<uint8_t> &hidden, uint32_t from,
                                const std::string &which) {
     for (uint32_t lane = 0; lane < kMaxLanes; ++lane) {
-      require(!std::memcmp(hidden.data() + (uint64_t{lane} * kRows) * hiddenRowBytes,
-                           whole.hiddenRow(lane, from, 0), kHalf * hiddenRowBytes),
-              what + ": the " + which + " step's rows are not the chain's");
+      const std::string where = what + ": the " + which + " step's rows are not the chain's";
+      const uint8_t *rows = hidden.data() + (uint64_t{lane} * kRows) * hiddenRowBytes;
+      if (from)
+        for (uint32_t row = 0; row < kHalf; ++row)
+          inexact += requireCloseRow(reinterpret_cast<const uint16_t *>(rows + row * hiddenRowBytes),
+                                     whole.hiddenRow(lane, from + row, 0), shape, where);
+      else
+        require(!std::memcmp(rows, whole.hiddenRow(lane, from, 0), kHalf * hiddenRowBytes), where);
       for (uint32_t layer = 0; layer < kLayers; ++layer)
         for (uint32_t row = 0; row < kHalf; ++row)
-          require(tapeRow(half, half.blocks[lane].tape.stepSlot, layer, row) ==
-                      tapeRow(whole, whole.blocks[lane].tape.stepSlot, layer, from + row),
+          require(tapeRow(half, half.next[lane].tape, layer, row) ==
+                      tapeRow(whole, whole.next[lane].tape, layer, from + row),
                   what + ": the " + which + " step's tape rows are not the chain's");
     }
   };
@@ -1769,12 +1838,15 @@ void chainHalves(MetalBackend &backend, const GdnShape &shape, bool float32) {
   decodeStep(backend, whole, cell, whole.blocks);
   decodeStep(backend, halves, cell, halves.blocks);
   for (uint32_t lane = 0; lane < kMaxLanes; ++lane) {
-    require(!std::memcmp(whole.next[lane].contents(), halves.next[lane].contents(), cell.bytes),
+    require(!std::memcmp(whole.next[lane].state.contents(), halves.next[lane].state.contents(), cell.bytes),
             what + ": folding the chain's rows left another state than folding its halves'");
     require(!std::memcmp(whole.hiddenRow(lane, 0, 0), halves.hiddenRow(lane, 0, 0), kHalf * hiddenRowBytes),
             what + ": the step after the chain differs from the step after its halves");
   }
-  std::cout << what << ": a 16-row chain is its two 8-row steps bit for bit\n";
+  require(inexact * 50 <= uint64_t{kMaxLanes} * kHalf * hiddenRowBytes / 2,
+          what + ": more than 2% of the second step's hidden values differ from the chain's");
+  std::cout << what << ": a 16-row chain is its two 8-row steps, " << inexact << " of "
+            << uint64_t{kMaxLanes} * kHalf * hiddenRowBytes / 2 << " hidden values of the second off by rounding\n";
 }
 
 // Threadgroups of sixteen simdgroups (GDN::decodeSimdgroups) leave what
@@ -1808,7 +1880,7 @@ void sixteenSimdgroups(MetalBackend &backend, const GdnShape &shape, bool float3
       for (Fixture *fixture : {&eight, &sixteen}) {
         GdnDecodeBlock &block = fixture->blocks[lane];
         block.rows = rows;
-        if (step) block.tape = {block.tape.stepSlot, block.tape.pendingSlot, accepted[lane]};
+        block.pendingPath = accepted[lane];
         for (uint32_t row = 0; row < rows; ++row)
           static_cast<TreeRow *>(fixture->tree.contents())[lane * kRows + row] = trees[lane].node(row);
       }
@@ -1828,10 +1900,9 @@ void sixteenSimdgroups(MetalBackend &backend, const GdnShape &shape, bool float3
     (void)backend.submitCommandAsync(eightGraph.dispatches()).wait();
     (void)backend.submitCommandAsync(sixteenGraph.dispatches()).wait();
     for (uint32_t lane = 0; lane < lanes; ++lane)
-      require(!std::memcmp(eight.next[lane].contents(), sixteen.next[lane].contents(), cell.bytes),
-              where + " lane " + std::to_string(lane) + ": state cell differs");
-    require(!std::memcmp(eight.tape.contents(), sixteen.tape.contents(), eight.tape.sizeBytes()),
-            where + ": tape differs");
+      require(!std::memcmp(eight.next[lane].state.contents(), sixteen.next[lane].state.contents(), cell.bytes) &&
+                  sameTapes(eight, sixteen, lane),
+              where + " lane " + std::to_string(lane) + ": state cell or tape differs");
     require(!std::memcmp(eight.hidden.contents(), sixteen.hidden.contents(), eight.hidden.sizeBytes()),
             where + ": hidden rows differ");
     if (layout != LinearInput::Plain)
@@ -1857,15 +1928,15 @@ void rejectsInvalid(MetalBackend &backend) {
   const auto encode = [&](const GdnDecodeBuffers &buffers, uint32_t layer = 0) {
     GDN::addDecode(graph, buffers, shape, layer, fixture.cell.strides(), GdnHeadOrder::Grouped, LinearInput::Plain);
   };
-  const auto withTapes = [&](std::span<const GdnTapeLane> tapes, uint32_t layer = 0) {
-    GdnDecodeBuffers buffers = fixture.decodeBuffers(layer);
-    buffers.tapes = tapes;
-    buffers.rows = static_cast<uint32_t>(tapes.size()) * kRows;
-    encode(buffers, layer);
+  const auto withPaths = [&](std::span<const uint32_t> paths) {
+    GdnDecodeBuffers buffers = fixture.decodeBuffers(0);
+    buffers.pendingPaths = paths;
+    buffers.rows = static_cast<uint32_t>(paths.size()) * kRows;
+    encode(buffers);
   };
-  const std::array<GdnTapeLane, kMaxLanes + 1> wide{};
+  const std::array<uint32_t, kMaxLanes + 1> wide{};
   for (const size_t lanes : {size_t{0}, wide.size()})
-    rejects([&] { withTapes(std::span(wide).first(lanes)); }, "invalid GDN decode geometry",
+    rejects([&] { withPaths(std::span(wide).first(lanes)); }, "invalid GDN decode geometry",
             "a GDN decode of no lanes or more than a batch was accepted");
   rejects(
       [&] {
@@ -1899,34 +1970,10 @@ void rejectsInvalid(MetalBackend &backend) {
           encode(buffers);
         },
         "invalid GDN decode geometry", "a GDN decode took a lane cap out of range or fewer rows than lanes");
-  // A pending path of a row past a step's, or without its anchor's row; a
-  // step's tape misaligned, or overlapping the pending tape of its own lane
-  // or of another, or another lane's step.
-  const uint64_t tape = fixture.tapeBytes;
-  for (const std::array<GdnTapeLane, 2> lanes :
-       {std::array{GdnTapeLane{0, tape, chainPath(kRows + 1)}, GdnTapeLane{2 * tape, 3 * tape, 0}},
-        std::array{GdnTapeLane{0, tape, 0b110}, GdnTapeLane{2 * tape, 3 * tape, 0}},
-        std::array{GdnTapeLane{0, tape + 8, 0}, GdnTapeLane{2 * tape, 3 * tape, 0}},
-        std::array{GdnTapeLane{0, tape - 16, 0}, GdnTapeLane{2 * tape, 3 * tape, 0}},
-        std::array{GdnTapeLane{0, tape, 0}, GdnTapeLane{2 * tape, 16, 0}},
-        std::array{GdnTapeLane{0, tape, 0}, GdnTapeLane{3 * tape, tape + 16, 0}}})
-    rejects(
-        [&] { withTapes(lanes); },
-        "invalid GDN decode tape", "a GDN decode took a pending path of no step's rows or overlapping tapes");
-  // Offset arithmetic must not wrap either when selecting a layer or when
-  // reaching the end of its tape. Otherwise the extent/overlap checks can
-  // accept an offset far outside the buffer without submitting it here.
-  const uint64_t nearEnd = std::numeric_limits<uint64_t>::max() - 15;
-  for (const bool pending : {false, true})
-    for (const auto &[slot, layer] :
-         {std::pair{nearEnd, 0U}, std::pair{uint64_t{0} - tape, 1U}})
-      rejects(
-          [&] {
-            std::array tapes{fixture.blocks[0].tape};
-            (pending ? tapes[0].pendingSlot : tapes[0].stepSlot) = slot;
-            withTapes(tapes, layer);
-          },
-          "invalid GDN decode tape", "a GDN decode accepted an overflowing tape offset");
+  // A pending path of a row past a step's, or without its anchor's row.
+  for (const uint32_t path : {chainPath(kRows + 1), 0b110U})
+    rejects([&] { withPaths(std::array{path}); }, "invalid GDN decode tape",
+            "a GDN decode took a pending path of no step's rows");
   rejects(
       [&] {
         auto buffers = fixture.decodeBuffers(0);
@@ -1944,29 +1991,33 @@ void rejectsInvalid(MetalBackend &backend) {
         encode(buffers);
       },
       "norm weight buffer holds", "bf16 norm weights were read as F32");
-  // A fold takes one to all of a step's rows of every layer, from an aligned
-  // tape slot whose layers the tape holds, into a cached cell as large as
-  // the state's, whose layers each hold a layer's codes.
+  // The cells of other lanes than the step's, and a table of sets of other
+  // lanes.
+  rejects(
+      [&] {
+        auto buffers = fixture.decodeBuffers(0);
+        buffers.states = fixture.cells(2);
+        encode(buffers);
+      },
+      "lane table holds 8 buffers, needs 4", "a GDN decode took the cells of other lanes than its step's");
+  rejects([&] { (void)cellTable(std::span(fixture.current).first(2), std::span(fixture.next).first(1)); },
+          "a lane table's sets hold the same lanes", "a lane table of sets of other lanes was built");
+  // A fold takes one to all of a step's rows of every layer, from a tape
+  // that holds their layers, into a cached cell as large as the state's,
+  // whose layers each hold a layer's codes.
   const MetalBuffer retainedRows = sharedBuffer(backend, 4);
-  const GdnFoldBuffers fold{fixture.next[0], fixture.tape, fixture.slot(0, 1), retainedRows, fixture.current[0]};
+  const GdnFoldBuffers fold{fixture.next[0].state, fixture.next[0].tape, retainedRows, fixture.current[0].state};
   const uint64_t codes = fixture.cell.layout.cachedRecurrentLayerBytes();
   for (const uint32_t rows : {0U, kRows + 1})
     rejects([&] { GDN::addFold(graph, fold, shape, kLayers, rows, fixture.cell.strides(), codes); },
             "invalid GDN fold geometry", "a fold of no rows or more than a step's was accepted");
   rejects(
       [&] {
-        GdnFoldBuffers misaligned = fold;
-        misaligned.stepSlot += 8;
-        GDN::addFold(graph, misaligned, shape, kLayers, 1, fixture.cell.strides(), codes);
-      },
-      "invalid GDN fold geometry", "a fold of a misaligned tape slot was accepted");
-  rejects(
-      [&] {
         const uint64_t layer = state_codec_layer_bytes(shape.valueHeads * kHeadDim, kHeadDim);
         GDN::addFold(graph, fold, shape, kLayers, 1, fixture.cell.strides(), layer - 1);
       },
       "invalid GDN fold geometry", "a fold into layers shorter than their codes was accepted");
-  rejects([&] { GDN::addFold(graph, fold, shape, 2 * kMaxLanes * kLayers, 1, fixture.cell.strides(), codes); },
+  rejects([&] { GDN::addFold(graph, fold, shape, kLayers + 2, 1, fixture.cell.strides(), codes); },
           "GDN tape buffer holds", "a fold read past the tape");
   rejects(
       [&] {
@@ -1986,7 +2037,7 @@ void rejectsInvalid(MetalBackend &backend) {
 // format, for each count of a chain's rows and of a tree's path that skips
 // rows, as a capture on a branch takes it. The step folds rows of the one
 // before it, so a fold from the state it started from, or from the earlier
-// step's tape slot, stores another state. A lane whose path holds fewer rows
+// step's tape, stores another state. A lane whose path holds fewer rows
 // leaves the fold's cell as it was.
 void foldMatchesTheNextStep(MetalBackend &backend, const GdnShape &shape, GdnStateFormat format) {
   const std::string what =
@@ -2001,7 +2052,7 @@ void foldMatchesTheNextStep(MetalBackend &backend, const GdnShape &shape, GdnSta
   // The state before the steps: random convolution rows and recurrent
   // states in the cell's format.
   Random random(0xF01D + shape.valueHeads);
-  auto *start = static_cast<uint8_t *>(fixture.current[0].contents());
+  auto *start = static_cast<uint8_t *>(fixture.current[0].state.contents());
   for (uint32_t layer = 0; layer < kLayers; ++layer) {
     auto *rows = reinterpret_cast<uint16_t *>(start + layer * cell.convLayerBytes);
     for (uint64_t index = 0; index < carried / 2; ++index)
@@ -2015,58 +2066,53 @@ void foldMatchesTheNextStep(MetalBackend &backend, const GdnShape &shape, GdnSta
         reinterpret_cast<float *>(state)[index] = value;
     }
   }
-  const auto addStep = [&](CommandGraph &graph, std::span<const MetalBuffer> current,
-                           std::span<const MetalBuffer> next, GdnTapeLane tape) {
-    fixture.blocks[0] = {0, kRows, tape};
+  const auto addStep = [&](CommandGraph &graph, const LaneCell &current, const LaneCell &next, uint32_t path) {
+    fixture.blocks[0] = {0, kRows, path};
     for (uint32_t layer = 0; layer < kLayers; ++layer) {
       GdnDecodeBuffers buffers = fixture.decodeBuffers(layer);
-      buffers.currentStates = current;
-      buffers.nextStates = next;
+      buffers.states = cellTable(std::span(&current, 1), std::span(&next, 1));
       (void)GDN::addDecode(graph, buffers, shape, layer, cell.strides(), GdnHeadOrder::Grouped,
                            LinearInput::Plain);
     }
   };
-  // The step before it leaves its rows in lane 1's slot of parity 1; the
-  // step, over new rows, folds three of them and leaves its own in the slot
-  // of parity 0.
-  fixture.blocks[0].tape = {fixture.slot(1, 0), fixture.slot(1, 1), 0};
+  // The step before it leaves its rows on the next cell's tape; the step,
+  // over new rows, folds three of them and leaves its own on the other's.
   CommandGraph before;
-  addStep(before, fixture.current, fixture.next, fixture.blocks[0].tape);
+  addStep(before, fixture.current[0], fixture.next[0], 0);
   (void)backend.submitCommandAsync(before.dispatches()).wait();
   const std::array<uint32_t, kMaxLanes> pending{3};
   fixture.advance(pending);
   fixture.fillPacked();
   CommandGraph step;
-  addStep(step, fixture.current, fixture.next, fixture.blocks[0].tape);
+  addStep(step, fixture.current[0], fixture.next[0], fixture.blocks[0].pendingPath);
   (void)backend.submitCommandAsync(step.dispatches()).wait();
-  const uint64_t stepSlot = fixture.blocks[0].tape.stepSlot, pendingSlot = fixture.blocks[0].tape.pendingSlot;
 
   const uint64_t cached = cell.layout.cachedCellBytes();
   const MetalBuffer retainedRows = sharedBuffer(backend, 4), fold = sharedBuffer(backend, cached);
   // A cached state in the running format (--cached-states exact): a lane's cell.
   const MetalBuffer exactFold = sharedBuffer(backend, cell.bytes);
-  std::array<MetalBuffer, kMaxLanes> current, next;
-  current.fill(sharedBuffer(backend, cell.bytes));
-  next.fill(sharedBuffer(backend, cell.bytes));
+  // The next step's cells: the state the step wrote, copied, beside the
+  // step's tape, and a cell of its own, where it leaves its rows, so that
+  // the earlier step's rows stay for the step to run again.
+  const LaneCell current{sharedBuffer(backend, cell.bytes), fixture.next[0].tape};
+  const LaneCell next{sharedBuffer(backend, cell.bytes), sharedBuffer(backend, cell.layout.tapeBytes())};
   const auto bytes = [](const MetalBuffer &buffer, uint64_t offset) {
     return static_cast<const uint8_t *>(buffer.contents()) + offset;
   };
   // The fold of the first `rows` rows of the path `retained` against the
-  // lane's next step after it retained `first`, those rows. The next step
-  // leaves its own rows in a slot of another lane's, so that the earlier
-  // step's rows stay for the step to run again.
+  // lane's next step after it retained `first`, those rows.
   const auto check = [&](uint32_t rows, uint32_t retained, uint32_t first, const std::string &where) {
     std::memset(fold.contents(), 0xA5, cached);
     std::memset(exactFold.contents(), 0xA5, cell.bytes);
     *static_cast<uint32_t *>(retainedRows.contents()) = retained;
-    std::memcpy(current[0].contents(), fixture.next[0].contents(), cell.bytes);
-    std::memset(next[0].contents(), 0, cell.bytes);
+    std::memcpy(current.state.contents(), fixture.next[0].state.contents(), cell.bytes);
+    std::memset(next.state.contents(), 0, cell.bytes);
     CommandGraph graph;
-    GDN::addFold(graph, {fixture.next[0], fixture.tape, stepSlot, retainedRows, fold}, shape, kLayers, rows,
+    GDN::addFold(graph, {fixture.next[0].state, fixture.next[0].tape, retainedRows, fold}, shape, kLayers, rows,
                  cell.strides(), cell.layout.cachedRecurrentLayerBytes());
-    GDN::addFold(graph, {fixture.next[0], fixture.tape, stepSlot, retainedRows, exactFold}, shape, kLayers, rows,
+    GDN::addFold(graph, {fixture.next[0].state, fixture.next[0].tape, retainedRows, exactFold}, shape, kLayers, rows,
                  cell.strides(), cell.recurrentLayerBytes, false);
-    addStep(graph, current, next, {stepSlot, fixture.slot(2, 0), first});
+    addStep(graph, current, next, first);
     (void)backend.submitCommandAsync(graph.dispatches()).wait();
     if (std::popcount(retained) < static_cast<int>(rows)) {
       require(std::all_of(bytes(fold, 0), bytes(fold, cached), [](uint8_t byte) { return byte == 0xA5; }) &&
@@ -2078,10 +2124,10 @@ void foldMatchesTheNextStep(MetalBackend &backend, const GdnShape &shape, GdnSta
     const uint32_t valueRows = shape.valueHeads * kHeadDim;
     for (uint32_t layer = 0; layer < kLayers; ++layer) {
       const uint64_t rowsAt = layer * cell.convLayerBytes;
-      require(!std::memcmp(bytes(fold, rowsAt), bytes(next[0], rowsAt), carried),
+      require(!std::memcmp(bytes(fold, rowsAt), bytes(next.state, rowsAt), carried),
               where + ": the fold's convolution rows are not the next step's");
       // The next step's recurrent state, widened where the cell holds bf16.
-      const uint8_t *stateAt = bytes(next[0], cell.convBytes + layer * cell.recurrentLayerBytes);
+      const uint8_t *stateAt = bytes(next.state, cell.convBytes + layer * cell.recurrentLayerBytes);
       std::vector<float> values(uint64_t{valueRows} * kHeadDim);
       for (uint64_t index = 0; index < values.size(); ++index)
         values[index] = format == GdnStateFormat::BFloat16
@@ -2092,7 +2138,7 @@ void foldMatchesTheNextStep(MetalBackend &backend, const GdnShape &shape, GdnSta
                            expected.data(), expected.size()),
               where + ": the fold's codes are not the codec's of the next step's state");
       const uint64_t stateAtExact = cell.convBytes + layer * cell.recurrentLayerBytes;
-      require(!std::memcmp(bytes(exactFold, rowsAt), bytes(next[0], rowsAt), carried) &&
+      require(!std::memcmp(bytes(exactFold, rowsAt), bytes(next.state, rowsAt), carried) &&
                   !std::memcmp(bytes(exactFold, stateAtExact), stateAt,
                                values.size() * (format == GdnStateFormat::BFloat16 ? 2 : 4)),
               where + ": an exact fold is not the next step's state bit for bit");
@@ -2110,7 +2156,7 @@ void foldMatchesTheNextStep(MetalBackend &backend, const GdnShape &shape, GdnSta
   const BlockTree branched{{0, 0, 0, 2, 1, 3, 5, 4, 6, 8, 7, 9, 11, 10, 12, 14}};
   for (uint32_t row = 0; row < kRows; ++row) static_cast<TreeRow *>(fixture.tree.contents())[row] = branched.node(row);
   CommandGraph tree;
-  addStep(tree, fixture.current, fixture.next, {pendingSlot, stepSlot, chainPath(3)});
+  addStep(tree, fixture.current[0], fixture.next[0], chainPath(3));
   (void)backend.submitCommandAsync(tree.dispatches()).wait();
   const std::vector<uint32_t> deepest = branched.path(kRows - 1);
   for (uint32_t rows = 1; rows <= deepest.size(); ++rows) {
@@ -2123,6 +2169,136 @@ void foldMatchesTheNextStep(MetalBackend &backend, const GdnShape &shape, GdnSta
   }
   std::cout << what
             << ": each count of a chain's rows and of a branched path's folds to the codes of the next step's state\n";
+}
+
+// Lane cells packed back to back in one buffer, as no two allocations are,
+// each of the state format's own layout, its tape right after its state, a
+// lane's current cell first, with a guard page after the last: a step of every
+// layer writes each layer's carried convolution rows and recurrent state in
+// its next cell and its block's rows of each field of each layer's tape there,
+// the bytes cells in allocations of their own take, and keeps every other
+// byte, poisoned 0xFF, which is not finite as fp32 nor as bf16. Two steps of
+// random trees of 3 to 16 rows, the first folding nothing and the second each
+// lane's path to the deepest leaf of the first's tree, whose other rows on the
+// tape are poisoned too: no step, nor a fold of the path's rows alone, reads a
+// tape row off the path pending on it, nor past the rows the step that left
+// them wrote.
+void packedCellsKeepTheirBytes(MetalBackend &backend, const GdnShape &shape, GdnStateFormat format) {
+  const std::string what =
+      "packed cells vh" + std::to_string(shape.valueHeads) + " " + std::string(formatName(format));
+  const Cell cell(shape, format);
+  Random random(0xCE115 + shape.valueHeads + (format == GdnStateFormat::BFloat16));
+  const bool float32 = familyNorms(shape).front();
+  Fixture packed(backend, shape, kMaxLanes, float32), apart(backend, shape, kMaxLanes, float32);
+  if (format == GdnStateFormat::BFloat16) narrowCells(apart, cell);
+  const uint64_t running = cell.layout.runningCellBytes(), cells = 2 * kMaxLanes * running;
+  const MetalBuffer cellBuffer = sharedBuffer(backend, cells + splash::kHostPageBytes);
+  auto *base = static_cast<uint8_t *>(cellBuffer.contents());
+  std::memset(base, 0xFF, cellBuffer.sizeBytes());
+  const auto laneCell = [&](uint64_t index) {
+    return LaneCell{backend.view(cellBuffer, index * running, cell.bytes),
+                    backend.view(cellBuffer, index * running + cell.bytes, cell.layout.tapeBytes())};
+  };
+  for (uint32_t lane = 0; lane < kMaxLanes; ++lane) {
+    packed.current[lane] = laneCell(2 * lane);
+    packed.next[lane] = laneCell(2 * lane + 1);
+    std::memcpy(packed.current[lane].state.contents(), apart.current[lane].state.contents(), cell.bytes);
+  }
+  const auto offset = [&](const LaneCell &laneCell) {
+    return static_cast<uint64_t>(static_cast<const uint8_t *>(laneCell.state.contents()) - base);
+  };
+  // The ranges of a next cell a step of `rows` block rows writes, ascending.
+  const auto writes = [&](uint32_t rows) {
+    std::vector<std::pair<uint64_t, uint64_t>> ranges;
+    for (uint32_t layer = 0; layer < kLayers; ++layer)
+      ranges.emplace_back(layer * cell.convLayerBytes, uint64_t{kCarried} * shape.convolutionDimension * 2);
+    for (uint32_t layer = 0; layer < kLayers; ++layer)
+      ranges.emplace_back(cell.convBytes + layer * cell.recurrentLayerBytes,
+                          uint64_t{shape.valueHeads} * kHeadDim * kHeadDim * elementBytes(format));
+    for (uint32_t layer = 0; layer < kLayers; ++layer)
+      for (const auto &[field, rowBytes] : packed.tapeFields())
+        ranges.emplace_back(cell.bytes + layer * packed.tapeBytes + field, rows * rowBytes);
+    return ranges;
+  };
+  std::array<BlockTree, kMaxLanes> trees;
+  std::array<uint32_t, kMaxLanes> accepted{};
+  for (uint32_t step = 0; step < 2; ++step) {
+    const std::string where = what + " step " + std::to_string(step);
+    for (uint32_t lane = 0; lane < kMaxLanes; ++lane) {
+      const auto rows = 3 + std::min(kRows - 3, static_cast<uint32_t>((random.unit() + 1.0F) * 0.5F * (kRows - 2)));
+      trees[lane] = randomTree(random, rows, 3);
+      trees[lane].parent[2] = 0;
+      for (Fixture *fixture : {&packed, &apart}) {
+        fixture->blocks[lane] = {lane * kRows, rows, accepted[lane]};
+        for (uint32_t row = 0; row < rows; ++row)
+          static_cast<TreeRow *>(fixture->tree.contents())[lane * kRows + row] = trees[lane].node(row);
+      }
+    }
+    const std::vector<uint8_t> before(base, base + cellBuffer.sizeBytes());
+    decodeStep(backend, packed, cell, packed.blocks);
+    decodeStep(backend, apart, cell, apart.blocks);
+    for (uint32_t lane = 0; lane < kMaxLanes; ++lane) {
+      const std::string label = where + " lane " + std::to_string(lane);
+      const uint64_t current = offset(packed.current[lane]), next = offset(packed.next[lane]);
+      require(!std::memcmp(base + current, before.data() + current, running), label + ": a step wrote its current cell");
+      uint64_t kept = 0;
+      for (const auto &[first, bytes] : writes(packed.blocks[lane].rows)) {
+        const bool tape = first >= cell.bytes;
+        const auto *own = static_cast<const uint8_t *>((tape ? apart.next[lane].tape : apart.next[lane].state).contents()) +
+                          (tape ? first - cell.bytes : first);
+        require(!std::memcmp(base + next + kept, before.data() + next + kept, first - kept) &&
+                    !std::memcmp(base + next + first, own, bytes),
+                label + ": a step wrote other bytes of its next cell than a cell of its own takes");
+        kept = first + bytes;
+      }
+      require(!std::memcmp(base + next + kept, before.data() + next + kept, running - kept),
+              label + ": a step wrote past its next cell's tape rows");
+    }
+    require(!std::memcmp(base + cells, before.data() + cells, splash::kHostPageBytes), where + ": a step wrote past the cells");
+    require(!std::memcmp(packed.hidden.contents(), apart.hidden.contents(), packed.hidden.sizeBytes()),
+            where + ": hidden rows differ from cells of their own");
+    if (step) break;
+    // Each lane's path to its deepest leaf; the rows of the tape off it
+    // poisoned.
+    for (uint32_t lane = 0; lane < kMaxLanes; ++lane) {
+      const std::vector<uint32_t> leaves = trees[lane].leaves(trees[lane].rows());
+      accepted[lane] = trees[lane].ancestors(*std::max_element(leaves.begin(), leaves.end(), [&](uint32_t a, uint32_t b) {
+        return trees[lane].path(a).size() < trees[lane].path(b).size();
+      }));
+      auto *tape = static_cast<uint8_t *>(packed.next[lane].tape.contents());
+      for (uint32_t layer = 0; layer < kLayers; ++layer)
+        for (const auto &[field, rowBytes] : packed.tapeFields())
+          for (uint32_t row = 0; row < kRows; ++row)
+            if (!(accepted[lane] >> row & 1))
+              std::memset(tape + layer * packed.tapeBytes + field + row * rowBytes, 0xFF, rowBytes);
+    }
+    for (Fixture *fixture : {&packed, &apart}) {
+      std::swap(fixture->current, fixture->next);
+      fixture->fillPacked();
+    }
+    // A fold of each lane's path alone.
+    std::array<std::vector<uint8_t>, 2> folded;
+    for (const auto &[fixture, bytes] : {std::pair{&packed, &folded[0]}, std::pair{&apart, &folded[1]}}) {
+      CommandGraph graph;
+      std::vector<MetalBuffer> retained, folds;
+      for (uint32_t lane = 0; lane < kMaxLanes; ++lane) {
+        retained.push_back(sharedBuffer(backend, 4));
+        *static_cast<uint32_t *>(retained.back().contents()) = accepted[lane];
+        folds.push_back(sharedBuffer(backend, cell.layout.cachedCellBytes()));
+        std::memset(folds.back().contents(), 0xA5, folds.back().sizeBytes());
+        GDN::addFold(graph, {fixture->current[lane].state, fixture->current[lane].tape, retained.back(), folds.back()},
+                     shape, kLayers, static_cast<uint32_t>(std::popcount(accepted[lane])), cell.strides(),
+                     cell.layout.cachedRecurrentLayerBytes());
+      }
+      (void)backend.submitCommandAsync(graph.dispatches()).wait();
+      for (const MetalBuffer &fold : folds) {
+        const auto *first = static_cast<const uint8_t *>(fold.contents());
+        bytes->insert(bytes->end(), first, first + fold.sizeBytes());
+      }
+    }
+    require(folded[0] == folded[1], where + ": a fold of a path read a poisoned tape row");
+  }
+  std::cout << what << ": two steps keep every byte they do not write\n";
 }
 
 } // namespace
@@ -2140,24 +2316,26 @@ void bfloatState(MetalBackend &backend, const GdnShape &shape, uint32_t lanes, b
   const uint64_t elements = uint64_t{shape.valueHeads} * shape.headDimension * shape.headDimension;
   std::optional<PreparedTables> tables;
   if (layout != LinearInput::Plain) tables.emplace(backend, layout, shape.valueHeads * shape.headDimension, lanes);
-  std::array<MetalBuffer, kMaxLanes> current, next;
-  for (uint32_t lane = 0; lane < kMaxLanes; ++lane) {
-    current[lane] = sharedBuffer(backend, narrow.bytes);
-    next[lane] = sharedBuffer(backend, narrow.bytes);
-  }
-  const auto wideState = [&](const MetalBuffer &cell, uint32_t layer) {
-    return reinterpret_cast<float *>(static_cast<uint8_t *>(cell.contents()) + fixture.cell.convBytes +
+  // The bf16 cells, each tape zero.
+  std::array<LaneCell, kMaxLanes> current, next;
+  for (uint32_t lane = 0; lane < kMaxLanes; ++lane)
+    for (LaneCell *cell : {&current[lane], &next[lane]}) {
+      *cell = {sharedBuffer(backend, narrow.bytes), sharedBuffer(backend, narrow.layout.tapeBytes())};
+      std::memset(cell->tape.contents(), 0, cell->tape.sizeBytes());
+    }
+  const auto wideState = [&](const LaneCell &cell, uint32_t layer) {
+    return reinterpret_cast<float *>(static_cast<uint8_t *>(cell.state.contents()) + fixture.cell.convBytes +
                                      layer * fixture.cell.recurrentLayerBytes);
   };
-  const auto narrowState = [&](const MetalBuffer &cell, uint32_t layer) {
-    return reinterpret_cast<uint16_t *>(static_cast<uint8_t *>(cell.contents()) + narrow.convBytes +
+  const auto narrowState = [&](const LaneCell &cell, uint32_t layer) {
+    return reinterpret_cast<uint16_t *>(static_cast<uint8_t *>(cell.state.contents()) + narrow.convBytes +
                                         layer * narrow.recurrentLayerBytes);
   };
   // The bf16 cells take the fp32 cells' convolution rows and recurrent states
   // rounded, which the fp32 cells then hold as well.
   const auto roundStates = [&] {
     for (uint32_t lane = 0; lane < kMaxLanes; ++lane) {
-      std::memcpy(current[lane].contents(), fixture.current[lane].contents(), narrow.convBytes);
+      std::memcpy(current[lane].state.contents(), fixture.current[lane].state.contents(), narrow.convBytes);
       for (uint32_t layer = 0; layer < kLayers; ++layer) {
         float *values = wideState(fixture.current[lane], layer);
         uint16_t *rounded = narrowState(current[lane], layer);
@@ -2168,12 +2346,11 @@ void bfloatState(MetalBackend &backend, const GdnShape &shape, uint32_t lanes, b
       }
     }
   };
-  const auto encode = [&](CommandGraph &graph, std::span<const MetalBuffer> currentStates,
-                          std::span<const MetalBuffer> nextStates, const Cell &cell) {
+  const auto encode = [&](CommandGraph &graph, std::span<const LaneCell> currentCells,
+                          std::span<const LaneCell> nextCells, const Cell &cell) {
     for (uint32_t layer = 0; layer < kLayers; ++layer) {
       GdnDecodeBuffers buffers = fixture.decodeBuffers(layer);
-      buffers.currentStates = currentStates;
-      buffers.nextStates = nextStates;
+      buffers.states = cellTable(currentCells.first(lanes), nextCells.first(lanes));
       if (tables) buffers.linearScratch = tables->scratch();
       (void)GDN::addDecode(graph, buffers, shape, layer, cell.strides(), GdnHeadOrder::Grouped, layout);
     }
@@ -2184,18 +2361,18 @@ void bfloatState(MetalBackend &backend, const GdnShape &shape, uint32_t lanes, b
   };
   const auto step = [&](const std::string &when) {
     fixture.clear();
-    for (const MetalBuffer &cell : next) std::memset(cell.contents(), 0, narrow.bytes);
+    for (const LaneCell &cell : next) {
+      std::memset(cell.state.contents(), 0, narrow.bytes);
+      std::memset(cell.tape.contents(), 0, cell.tape.sizeBytes());
+    }
     CommandGraph wide;
     encode(wide, fixture.current, fixture.next, fixture.cell);
     static_cast<void>(backend.submitCommandAsync(wide.dispatches()).wait());
-    const std::vector<uint8_t> hidden = bytesOf(fixture.hidden), tape = bytesOf(fixture.tape);
+    const std::vector<uint8_t> hidden = bytesOf(fixture.hidden);
     std::vector<uint8_t> table, sums;
     if (tables) table = bytesOf(tables->table), sums = bytesOf(tables->sums);
     // The bf16 decode writes them again.
     std::memset(fixture.hidden.contents(), 0, fixture.hidden.sizeBytes());
-    for (uint32_t lane = 0; lane < lanes; ++lane)
-      std::memset(static_cast<uint8_t *>(fixture.tape.contents()) + fixture.blocks[lane].tape.stepSlot, 0,
-                  kLayers * fixture.tapeBytes);
     if (tables) {
       std::memset(tables->table.contents(), 0, tables->table.sizeBytes());
       std::memset(tables->sums.contents(), 0, tables->sums.sizeBytes());
@@ -2205,12 +2382,14 @@ void bfloatState(MetalBackend &backend, const GdnShape &shape, uint32_t lanes, b
     static_cast<void>(backend.submitCommandAsync(bfloat.dispatches()).wait());
     const std::string label = where + " " + when;
     require(bytesOf(fixture.hidden) == hidden, label + ": hidden rows differ from the fp32 decode's");
-    require(bytesOf(fixture.tape) == tape, label + ": tape differs from the fp32 decode's");
+    for (uint32_t lane = 0; lane < lanes; ++lane)
+      require(bytesOf(next[lane].tape) == bytesOf(fixture.next[lane].tape),
+              label + ": tape differs from the fp32 decode's");
     if (tables)
       require(bytesOf(tables->table) == table && bytesOf(tables->sums) == sums,
               label + ": out-projection table differs from the fp32 decode's");
     for (uint32_t lane = 0; lane < lanes; ++lane) {
-      require(!std::memcmp(next[lane].contents(), fixture.next[lane].contents(), narrow.convBytes),
+      require(!std::memcmp(next[lane].state.contents(), fixture.next[lane].state.contents(), narrow.convBytes),
               label + ": convolution rows differ from the fp32 decode's");
       for (uint32_t layer = 0; layer < kLayers; ++layer) {
         const float *values = wideState(fixture.next[lane], layer);
@@ -2231,7 +2410,7 @@ void bfloatState(MetalBackend &backend, const GdnShape &shape, uint32_t lanes, b
   roundStates();
   for (uint32_t base = 1; base <= kRows; ++base) {
     for (uint32_t lane = 0; lane < kMaxLanes; ++lane)
-      fixture.blocks[lane].tape.pendingPath = chainPath(1 + (base + lane - 1) % kRows);
+      fixture.blocks[lane].pendingPath = chainPath(1 + (base + lane - 1) % kRows);
     step("second step " + std::to_string(base));
   }
   std::cout << where << ": the fp32 decode's rows and its state rounded\n";
@@ -2251,18 +2430,18 @@ int main(int argc, char **argv) {
     // tiled head order) or bf16 (an MLX target's, grouped), each norm type
     // the shape's families store.
     for (const GdnShape &shape : kShapes)
-      for (uint32_t lanes = 1; lanes <= kMaxLanes; ++lanes) {
+      for (const uint32_t lanes : checkedLanes(kMaxLanes)) {
         for (const bool float32 : familyNorms(shape))
           fusedPreparation(backend, shape, lanes, LinearInput::Table16, float32);
         tiledHeadOrder(backend, shape, lanes, LinearInput::Table16, true);
       }
     // A GGUF's out-projection on the staged tile reads the tiled rows plain.
     for (const GdnShape &shape : kShapes)
-      for (uint32_t lanes = 1; lanes <= kMaxLanes; ++lanes)
+      for (const uint32_t lanes : checkedLanes(kMaxLanes))
         tiledHeadOrder(backend, shape, lanes, LinearInput::Plain, true);
     for (const GdnShape &shape : kShapes)
       for (bool float32 : familyNorms(shape))
-        for (uint32_t lanes = 1; lanes <= kMaxLanes; ++lanes)
+        for (const uint32_t lanes : checkedLanes(kMaxLanes))
           runDecode(backend, shape, lanes, float32);
     for (const GdnShape &shape : kShapes)
       for (bool float32 : familyNorms(shape))
@@ -2279,8 +2458,10 @@ int main(int argc, char **argv) {
           for (LinearInput layout : {LinearInput::Plain, LinearInput::Table16})
             bfloatState(backend, shape, lanes, float32, layout);
     for (const GdnShape &shape : kShapes)
-      for (const GdnStateFormat format : {GdnStateFormat::Float32, GdnStateFormat::BFloat16})
+      for (const GdnStateFormat format : {GdnStateFormat::Float32, GdnStateFormat::BFloat16}) {
         foldMatchesTheNextStep(backend, shape, format);
+        packedCellsKeepTheirBytes(backend, shape, format);
+      }
     for (const GdnShape &shape : kShapes)
       for (bool float32 : familyNorms(shape))
         for (GdnStateFormat format : {GdnStateFormat::Float32, GdnStateFormat::BFloat16})
@@ -2294,7 +2475,7 @@ int main(int argc, char **argv) {
     for (const GdnShape &shape : kShapes)
       for (bool float32 : familyNorms(shape))
         for (GdnStateFormat format : {GdnStateFormat::Float32, GdnStateFormat::BFloat16})
-          for (const uint32_t blockRows : {SPLASH_GDN_NARROW_ROWS, kRows})
+          for (const uint32_t blockRows : {4U, SPLASH_GDN_NARROW_ROWS, kRows})
             treeRows(backend, shape, float32, format, blockRows);
     for (const GdnShape &shape : kShapes)
       for (const GdnStateFormat format : {GdnStateFormat::Float32, GdnStateFormat::BFloat16})

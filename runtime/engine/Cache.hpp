@@ -459,16 +459,18 @@ public:
   // point is refused once a file stopped taking writes, and one larger than
   // the room it may take (pointFits) or given up to make room for itself.
   [[nodiscard]] PersistStatus persist(uint64_t block);
-  // The deepest point above this block on its chain that a restart takes
-  // back (adopt) once the writes in flight land: a state on the SSD each
-  // block of whose chain has a copy, landed or in flight, or the point
-  // persist() copies; 0 for none. Walks the chain. It reads no window part:
-  // a copy whose window part failed keeps its base part, and a state a
-  // reclaim wrote may hold its tail's window K/V as units until they are
-  // written, and either counts. `landed` counts only points that have
-  // landed whole, window parts too (pointLanded): what a crash now would
-  // leave.
-  [[nodiscard]] uint64_t deepestTakenBack(uint64_t block, bool landed = false) const;
+  // Persistent copies may wait behind a spent budget long after eviction.
+  // Leave the current copy to persist() so it can settle its history.
+  [[nodiscard]] bool keepDuePoint(uint64_t block) const {
+    return !persistent_ || block == persisting_.block || ordinaryPoint(block);
+  }
+  // The deepest point strictly above the tip of a root-first chain that
+  // a restart takes back (adopt) once the writes in flight land: a state
+  // on the SSD each block of whose chain has a copy, landed or in flight,
+  // or the point persist() copies; 0 for none. A window part can be
+  // missing: a failed window write keeps the base part and a state a
+  // reclaim wrote may still hold its window K/V as units.
+  [[nodiscard]] uint64_t deepestTakenBack(std::span<const uint64_t> blocks) const;
   // The block's copy, or with `state` its state's, has landed: a copy of
   // what its pages hold, or a disk-only block's of what a tail of it reads.
   [[nodiscard]] bool copyLanded(uint64_t block, bool state) const;
@@ -492,6 +494,12 @@ public:
   // lay at or below them, since the last call, oldest first
   // (stillTakenBack).
   [[nodiscard]] std::vector<uint64_t> takeBrokenCopies() noexcept { return std::exchange(brokenCopies_, {}); }
+  // The order's value now, and the value whose later uses are recent: on a
+  // full quota a point only the SSD holds that no request has used since
+  // gives its room to a copy ahead (freeDiskSpace). It is what adopt took
+  // back, then what WriteBehind, which has the engine's clock, names.
+  [[nodiscard]] uint64_t recency() const noexcept { return recency_.value(); }
+  void idleSince(uint64_t recency) noexcept { idleSince_ = recency; }
   // The blocks of the chain ending at this block, root first; none once it
   // is gone.
   [[nodiscard]] std::vector<uint64_t> chainBlocks(uint64_t block) const {
@@ -518,14 +526,17 @@ public:
       static_cast<void>(freeDiskSpace(false, false));
     states_.relabel();
   }
-  // Measures the volume the disk tier lives on and sets the budget's limit
-  // (DiskSpace::measure), for keepDiskLimit(); none without such a tier.
-  void setDiskMeasure(std::function<void()> measure) { diskMeasure_ = std::move(measure); }
+  // DiskSpace::measure, for keepDiskLimit(), and DiskSpace::fullReportWaits,
+  // for pollTransfers(); none without a disk tier.
+  void setDiskMeasure(std::function<void()> measure, std::function<bool()> fullReportWaits) {
+    diskMeasure_ = std::move(measure);
+    diskFullReportWaits_ = std::move(fullReportWaits);
+  }
   void setDiskOff(std::string reason) { kvTier_.offReason = std::move(reason); }
-  // At a control pass, and when a write found the volume full: measures it
-  // again, then gives up copies while the tier holds more than the limit,
-  // in the order a full quota replaces them (freeDiskSpace), never a copy in
-  // transfer or the only copy of a state in use.
+  // At a control pass, and for a write that found the volume full: applies
+  // the reading that landed (DiskSpace::measure), then gives up copies while
+  // the tier holds more than the limit, in the order a full quota replaces
+  // them (freeDiskSpace), never a copy in transfer or a state's only one in use.
   void keepDiskLimit();
   // When the write budget admits cache writes again, on its clock; empty
   // while it does now or without a budget.
@@ -891,11 +902,21 @@ public:
   void noteHead(uint64_t kvBlock) { kv_.noteHead(kvBlock); }
   // The tokens of the state at this block: its chain's.
   [[nodiscard]] uint32_t stateDepth(uint64_t kvBlock) const { return kv_.chainLength(kvBlock) * KvCache::pageTokens; }
+  // Is the first checkpoint available for reclaim on this request's
+  // prefix before its prompt state?
+  [[nodiscard]] bool checkpointBeforePrompt(uint64_t requestId, uint32_t prompt) const {
+    const auto point = states_.checkpointCandidate();
+    const size_t depth = point ? depthOnChain(requestId, point->id) : 0;
+    return depth && depth < prompt / KvCache::pageTokens;
+  }
   // Pins the state at this block, out of every victim choice, while the lease lives.
   [[nodiscard]] std::optional<CompositeStateLease> pinState(uint64_t block) { return states_.acquireDeepest({&block, 1}); }
   [[nodiscard]] StateCheckpoint checkpointState(uint64_t kvBlock) const noexcept;
   // The state at this block has a RAM copy.
   [[nodiscard]] bool stateResident(uint64_t kvBlock) const noexcept;
+  // The oldest idle point if losing it costs less than losing the
+  // first checkpoint and the latter is on this request's own chain.
+  [[nodiscard]] std::optional<CacheEvictionCandidate> cheaperIdlePoint(uint64_t requestId, uint64_t point) const;
   // False only while this exact disposable publication is pinned.
   bool retireCheckpointState(StateCheckpoint checkpoint) noexcept;
   // Notes the request's published blocks from its `first` on as its reply's (KvCache::noteReply).
@@ -982,6 +1003,15 @@ public:
   [[nodiscard]] std::optional<engine::Victim> peek(const VictimQuery &query,
                                                    const engine::Victim *after) const override;
   FreeResult take(const VictimQuery &query, const engine::Victim &victim) override;
+  // Starts the demotions of the leaves the claim's walk would take once
+  // written (the uncopied ones a state restores through, none of a chain
+  // the walk keeps), the oldest first, each with the chain above it that
+  // leaves with it, until the pages on their way hold
+  // VictimQuery::lackingBytes or the tier takes no more. They leave as
+  // their copies land (pollTransfers), and the pages above them, copied,
+  // free at once then. A leaf the tier cannot write goes as for any claim
+  // (reclaimKvLeaf).
+  void writeAhead(const VictimQuery &query) override;
   // What the transfers in flight and the copies Spill requests owe free as
   // they land. Landing: demotions whose pages free as they land
   // (freesOnLanding), by the form of their pages, and under --kv-spill
@@ -1340,7 +1370,6 @@ private:
     WalkScope scope;
     ReclaimTiming timing = ReclaimTiming::CanWait;
     bool writes = true;
-    bool dropCold = false;
     bool keepResumePoint = false;
     // The chains it keeps: those queued requests restore (wanted_), or none,
     // and the chain a start's placement reuses (VictimQuery::kept).
@@ -1348,6 +1377,7 @@ private:
     const RestoredChains *reused = nullptr;
     std::optional<Shortfall> refused;
     bool keepRunway = false;
+    uint64_t requestId = 0;
     bool device = false;
     // A device need that lacks pages too: its reclaims take KV for those
     // pages in place as well as for whole extents (Cache::formsInReach,
@@ -1482,8 +1512,13 @@ private:
   // the wall no longer evicts each reply checkpoint it just captured (62
   // published and 61 evicted over a 2,000-token reply, #818); where nothing
   // is written, a lane's rolling checkpoint, which its next supersedes, goes
-  // before an idle conversation's newest state, as 1.7.3 took checkpoints.
+  // before an idle conversation's newest state unless uncontended work in
+  // use at the device limit can trade a cheaper idle point
+  // (cheaperIdlePoint, ClaimSpec::contended).
   [[nodiscard]] bool recoveryPoint(uint64_t block) const;
+  // The block's depth on the request's chain of cached blocks, 0 where that
+  // chain does not hold it.
+  [[nodiscard]] size_t depthOnChain(uint64_t requestId, uint64_t block) const;
   // The walk's phase after `phase`.
   [[nodiscard]] WalkCursor::Phase phaseAfter(const Walk &walk, WalkCursor::Phase phase) const;
   // The one worth of a point's write the release mode, a state's write and
@@ -1774,7 +1809,7 @@ private:
   // does is erased, together with the disk subtree that depends on it.
   // Immediate passes over a leaf that needs a demotion.
   [[nodiscard]] LeafReclaim reclaimKvLeaf(const Walk &walk, uint64_t block, ReclaimTiming timing);
-  [[nodiscard]] LeafReclaim demoteKv(const Walk &walk, uint64_t block);
+  [[nodiscard]] LeafReclaim demoteKv(const Walk &walk, uint64_t block, bool unit = false);
   // Starts the write of the block's parts into `slot`, acquired for them,
   // into the block's copy where `into`; false, the parts given back
   // (giveSlotBack), when the tier refuses it.
@@ -1831,8 +1866,8 @@ private:
   //   3  a request: the only copy of a state in use
   // A room request takes only what is worth less than what it writes (its
   // Worth: the rank of what it writes and its last use, writeWorth):
-  //   a copy ahead (persistent), of what  rank 0 and history
-  //   memory holds
+  //   a copy ahead (persistent), of what  rank 0, history, then the only copy
+  //   memory holds                         of a point idle (idleSince)
   //   a point's only copy (a demotion, a   ranks 0-1, and the points used
   //   state's write; rank 2)               before it (Worth::lastUse)
   //   history's copy (rank 1: what sparse  rank 0, and the rank-1 copies
@@ -1907,6 +1942,9 @@ private:
   // a deeper head alone, and a reply's end no prompt rendered through once
   // a prompt left its reply another way.
   [[nodiscard]] bool superseded(uint64_t block, const std::unordered_set<uint64_t> &gone = {}) const;
+  [[nodiscard]] bool ordinaryPoint(uint64_t block) const {
+    return kv_.contains(block) && states_.ordinary(block);
+  }
   // What a copy of the block takes of the quota once it has the parts of
   // `want` its pages hold: its slot's bytes and those parts' it lacks;
   // nothing for a disk-only block without a copy, which holds nothing to
@@ -2241,8 +2279,8 @@ private:
   uint32_t sparseHistoryTokens_ = kSparseHistoryTokens;
   CacheAdoption adoption_;
   std::shared_ptr<model::DiskBudget> diskBudget_;
-  // A copy ahead found the quota full of only copies, and none has found
-  // room since (freeDiskSpace's console line).
+  // A copy ahead found nothing it may take on a full quota, and none has
+  // found room since (freeDiskSpace's console line).
   bool quotaFullAhead_ = false;
   // The last room request was refused: what was left was worth no less than
   // what it would write (freeDiskSpace). Its item leaves without a copy.
@@ -2252,7 +2290,9 @@ private:
   // takeBrokenCopies().
   std::vector<uint64_t> brokenCopies_;
   std::function<void()> diskMeasure_;
+  std::function<bool()> diskFullReportWaits_;
   CacheRecency recency_;
+  uint64_t idleSince_ = 0;
   KvCache kv_;
   StateCache states_;
   std::unordered_map<uint64_t, Request> requests_;

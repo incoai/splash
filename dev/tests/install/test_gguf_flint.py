@@ -33,7 +33,7 @@ from dev.tests.installer_fixtures import (
 )
 from dev.tests.server_fixtures import NATIVE_CONTEXT
 from install import assembly, families, gguf, local, models, upstream
-from server import constraints
+from server import constraints, serve_options
 from server.chat_format import FLINT
 from server.chat_templates import IN_PLACE, NATIVE, ChatTemplates
 from server.tokenization import PromptTokenizer
@@ -328,7 +328,12 @@ class FlintGgufTests(unittest.TestCase):
         # tokens after <|assistant|> and serves its template unchanged.
         constraints.validate_tokenizer(tokenizer, FLINT)
         self.assertTrue(
-            PromptTokenizer(tokenizer, FLINT.message_boundary, NATIVE_CONTEXT).enabled
+            PromptTokenizer(
+                tokenizer,
+                FLINT.message_boundary,
+                NATIVE_CONTEXT,
+                serve_options.DEFAULT_CONCURRENT_REQUESTS,
+            ).enabled
         )
         self.assertEqual(files["tokenizer/chat_template.jinja"].decode(), TEMPLATE)
         template = ChatTemplates(tokenizer).select(None)
@@ -337,6 +342,18 @@ class FlintGgufTests(unittest.TestCase):
         self.assertEqual(
             set(template.generation_prompts.values()), {("<|assistant|>", (150004,))}
         )
+
+    def test_a_header_that_inserts_its_bos_is_refused_for_its_template(self):
+        # Flint's GGUFs insert no BOS, and its template writes none: it holds
+        # the BOS's text only to strip it from a message. A header that
+        # inserted the BOS would chat without one, so it is refused for its
+        # template, which does not name bos_token.
+        self.assertIn('replace("<|begin_of_text|>", ', TEMPLATE)
+        values = header_values() | {"tokenizer.ggml.add_bos_token": True}
+        with self.assertRaisesRegex(
+            models.ModelError, "its chat template does not name bos_token"
+        ):
+            gguf.tokenizer_files(self.metadata(values))
 
     @staticmethod
     def flint_gguf(path, values=None):

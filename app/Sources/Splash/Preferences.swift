@@ -187,6 +187,21 @@ struct ServeSettings: Equatable {
     static func memoryLimits(memory: Int) -> [Int] {
         [8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384].filter { $0 < memory }
     }
+
+    /// The concurrency limits the menu offers on a Mac with `memory` GB besides the default's 4:
+    /// 32 and 64 only past 36 GB, as every lane takes memory. A start holds each lane's share of the
+    /// decode arena whether it runs a request or not (its logits, masks and tables), and a running
+    /// request its lane's state, its cells' recurrent-state tapes among it. A model running says
+    /// how many its memory runs at typical contexts (`Server.Concurrency`).
+    static func concurrencyLimits(memory: Int) -> [Int] {
+        [1, 2, 8, 16, 32, 64].filter { $0 <= 16 || memory > 36 }
+    }
+
+    /// The requests `splash serve` runs at once by default and at the most
+    /// (`--max-concurrent-requests`), and the fewest its automatic `--queue-size` admits.
+    static let defaultConcurrentRequests = 4
+    static let mostConcurrentRequests = 64
+    static let leastQueueSize = 32
 }
 
 /// A `splash serve` option the Server screen offers: its flag, its words, its part of the screen,
@@ -488,7 +503,10 @@ extension LaunchOption {
             flag: "--max-concurrent-requests", title: "Max concurrent requests",
             help: "How many requests can run at once. Higher limits use more memory and can leave less room for context.",
             section: .main,
-            kind: .choice(standard: "4", choices: [1, 2, 3, 5, 6, 7, 8].map { (String($0), String($0)) }, custom: nil)),
+            kind: .choice(standard: String(ServeSettings.defaultConcurrentRequests),
+                          choices: ServeSettings.concurrencyLimits(memory: Catalog.memory).map { (String($0), String($0)) },
+                          custom: Value(prompt: "12", message: "A whole number, 1 to \(ServeSettings.mostConcurrentRequests).",
+                                        parse: whole(upTo: ServeSettings.mostConcurrentRequests)))),
         LaunchOption(
             flag: "--gpu-share", title: "Energy Mode",
             help: "Balanced and Power Saver use less GPU time to save power, but replies take longer. Changes apply immediately.",
@@ -522,7 +540,7 @@ extension LaunchOption {
             kind: .choice(standard: "8-bit", choices: [("bf16", "16-bit"), ("nvfp4", "4-bit")], custom: nil)),
         LaunchOption(
             flag: "--state-format", title: "Active state precision",
-            help: "Precision of recurrent states for requests in progress. Using 16 bits halves their memory use.",
+            help: "Precision of recurrent states for requests in progress. Using 16 bits halves their memory use, so more requests can run at once.",
             section: .memory, kind: .choice(standard: "32-bit", choices: [("bf16", "16-bit")], custom: nil)),
         LaunchOption(
             flag: "--cached-states", title: "Cached state precision",
@@ -659,7 +677,7 @@ extension LaunchOption {
             help: "Limit how many tokens the model can spend thinking unless the request specifies its own limit.",
             section: .api,
             kind: .choice(standard: "No Limit", choices: [], custom: Value(prompt: "4096", message: "Tokens, a whole number.",
-                                                                          parse: whole))),
+                                                                          parse: whole()))),
         LaunchOption(
             flag: "--thinking-end-text", title: "Thinking cutoff text",
             help: "Text inserted at the thinking token limit. End with </think> and include no other special tokens.",
@@ -710,7 +728,9 @@ extension LaunchOption {
             flag: "--queue-size", title: "Max total requests",
             help: "Counts both running and waiting requests. Additional requests are rejected.",
             section: .requests,
-            kind: .choice(standard: "32", choices: [], custom: Value(prompt: "64", message: "A whole number.", parse: whole))),
+            kind: .choice(standard: "Auto", choices: [],
+                          custom: Value(prompt: "64", message: "A whole number; the server raises one below Max concurrent requests to them. Auto is twice those, at least \(ServeSettings.leastQueueSize).",
+                                        parse: whole()))),
         LaunchOption(
             flag: "--max-request-size", title: "Request size",
             help: "The largest request body, images and PDFs included.",
@@ -720,7 +740,7 @@ extension LaunchOption {
             help: "The most pixels an image is resized to, 65,536 to 4,194,304.",
             section: .requests,
             kind: .choice(standard: "4,194,304", choices: [], custom: Value(prompt: "1048576", message: "Pixels, 65,536 to 4,194,304.",
-                                                                           parse: whole)),
+                                                                           parse: whole())),
             requires: [Requirement("Turn off “Text only” to enable vision.") { !$0.textOnly }]),
         LaunchOption(
             flag: "--decode-share", title: "Decode-to-prefill time ratio",
@@ -728,6 +748,12 @@ extension LaunchOption {
             section: .requests,
             kind: .choice(standard: "0.5", choices: [], custom: Value(prompt: "1", message: "A number, 0 or more.",
                                                                      parse: { Double($0).flatMap { $0 >= 0 ? String($0) : nil } }))),
+        LaunchOption(
+            flag: "--decode-gap", title: "Prompt step time",
+            help: "How long each step of a new prompt takes while other answers generate, and the longest each generation step between them may take. Their output pauses for about one of each, longer on a slow model or deep in a long conversation, where the smallest prompt step takes more: 512 tokens, or the Neural Engine’s smallest step where that is larger. Lower keeps output smoother, slows long prompts and generates fewer tokens a step beside them.",
+            section: .requests,
+            kind: .choice(standard: "\(DecodeGap.standard) ms", choices: [], custom: Value(prompt: "250", message: "Milliseconds, 1 to \(DecodeGap.most.formatted()).",
+                                                                        parse: whole(upTo: DecodeGap.most), title: { "\($0) ms" }))),
         LaunchOption(
             flag: "--allow-idle-sleep", title: "Keep Mac awake while answering",
             help: "The Mac doesn’t sleep in the middle of an answer; the display still may.",
@@ -772,7 +798,10 @@ extension LaunchOption {
         return !pairs.isEmpty && valid ? pairs.joined(separator: ", ") : nil
     }
 
-    private static let whole: @Sendable (String) -> String? = { Int($0.trimmingCharacters(in: .whitespaces)).flatMap { $0 > 0 ? String($0) : nil } }
+    /// A whole number typed in, from 1 to `most`.
+    private static func whole(upTo most: Int = .max) -> @Sendable (String) -> String? {
+        { Int($0.trimmingCharacters(in: .whitespaces)).flatMap { (1...most).contains($0) ? String($0) : nil } }
+    }
 }
 
 /// The sampling settings of `--sampling-default`, which the Server page shows a field each: what a
@@ -862,6 +891,14 @@ enum GpuShare {
 enum HistorySpacing {
     static let standard = 8192
     static let floor = 4096
+}
+
+/// The decode gap targets `--decode-gap` takes, in milliseconds: `splash serve`'s default,
+/// serve_options.py's DEFAULT_DECODE_GAP_MS, and the longest, the engine's loop-stall budget,
+/// server/protocol.py's SUPERVISION.loop_stall_ms, which a test holds these to.
+enum DecodeGap {
+    static let standard = 500
+    static let most = 30_000
 }
 
 /// How long a model's context may grow, in tokens, as `--max-context` takes it; the server fits

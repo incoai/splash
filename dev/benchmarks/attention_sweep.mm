@@ -15,10 +15,18 @@
 //
 // usage: attention-sweep METALLIB [--histories 0,2048,...] [--rows 2048,...]
 //                        [--shapes 27b,35b,122b,fn,q4,flint-window,flint-full,inkling-window,inkling-full]
-//                        [--lanes 1,4] [--verify-rows 8,16] [--repeat N] [--phases both|verify|prefill]
-//                        [--compare-metallib PATH] [--kv-format int8|bf16|nvfp4]
+//                        [--lanes 1,4] [--verify-rows 8,16] [--lane-rows 16,6,5,5] [--repeat N]
+//                        [--phases both|verify|prefill] [--compare-metallib PATH] [--kv-format int8|bf16|nvfp4]
 //                        [--extent-pages N] [--qsa shared|independent|overlapping|pages|indexer]
 //                        [--located]
+//
+// --verify-rows is a step's cap, which the host plans every lane by;
+// --lane-rows the rows the lanes hold of it, over again past the list's end,
+// as a step's selector hands its rows out on the device: one lane of
+// predictable text beside ordinary ones takes 16,3,3,2,2,2,2,2 of a cap of
+// 16, which leaves seven of eight second tiles empty. Without it every lane
+// fills the cap. Not with --qsa or an inkling shape, whose rows are their
+// own.
 //
 // flint-window and flint-full are Flint's two kinds of layers: 32 query heads
 // over 4 KV heads of 128 dimensions with a learned sink per query head, 35
@@ -29,18 +37,17 @@
 // (ops::RelativeAttention): 24 query heads over 8 KV heads of 128
 // dimensions, a sliding application's window of 1023 keys and a full
 // application's whole, position-scaled history. Each case runs the kernels
-// the model runs, planned as it plans them: a prefill chunk's prepare and its
-// direct kernel or split and reduce, a decode step's single pass of each
-// lane's block of rows; its rows' projections, the layer's weights and the
-// rows' K/V are synthetic, its history the fixture's.
+// the model runs, planned as it plans them: a prefill chunk's store of its K/V
+// and its attention, a decode step's attention; its rows' projections, the
+// layer's weights and the rows' K/V are synthetic, its history the fixture's.
 //
 // fn is Qwen3.8-Flash-Next's GQA-12 attention, whose rows attend past 512
 // complete blocks of four tokens only to the 512 blocks their QSA bitmap
-// names and their own (kernels/shared/block_indexer.metal); its tiles attend the
-// union of their rows' blocks, which the graph lists from the bitmaps first
-// (ops::PagedAttention::addBlockLists). --qsa makes such bitmaps: blocks
-// scattered alike for every row (shared), independently per row
-// (independent), independently per row of a set three times a row's alike
+// names and their own (kernels/shared/block_indexer.metal); its tiles' parts
+// attend the union of their rows' blocks, which the graph lists from the
+// bitmaps first (ops::PagedAttention::addBlockLists). --qsa makes such
+// bitmaps: blocks scattered alike for every row (shared), independently per
+// row (independent), independently per row of a set three times a row's alike
 // for every row (overlapping, the unions real selections make), or whole
 // pages alike for every row (pages). --qsa indexer
 // runs the QSA indexer itself before the attention, as a Flash-Next attention
@@ -55,7 +62,7 @@
 // q4 is Qwen4-35B-A3B's GQA-8 attention over the same sparse pages, which
 // --qsa and --located take as fn's; its kernels alone are compiled for
 // NVFP4 pages (--kv-format nvfp4), which every other shape refuses.
-// Every case with lists reports their mean entries (the union of a tile's
+// Every case with lists reports their mean entries (the union of a part's
 // rows' blocks, which its attention reads). Without --qsa the fn tiles attend
 // every block. --located moves each fn verify case's listed blocks of its
 // lanes' complete pages to a block cache of their own, at shuffled places,
@@ -138,8 +145,7 @@ bool isInkling(const std::string &shape) { return shape == "inkling-window" || s
 // An Inkling-2-Mini shape's application: a sliding one's window, or a full
 // one's whole history, position-scaled (Inkling2LoopLayout).
 RelativeAttentionVariant relativeVariant(const std::string &shape) {
-  return shape == "inkling-window" ? RelativeAttentionVariant{RelativeAttention::kWindowTokens, false}
-                                   : RelativeAttentionVariant{0, true};
+  return {.windowTokens = shape == "inkling-window" ? RelativeAttention::kWindowTokens : 0};
 }
 
 AttentionShape shapeOf(const std::string &shape, kv::Format format) {
@@ -230,23 +236,24 @@ std::vector<uint32_t> qsaBitmaps(const AttentionFixturePlan &plan, const std::st
   return bits;
 }
 
-// A prefill chunk of `rows` rows on one lane, or `lanes` lanes of `rows`
-// verify rows each, all after `history` tokens, with the workspace the
-// runtime's arena holds for it: a prompt chunk's, or a decode step's of a
-// lane's tiles at the most splits each, the paged attention's or, `relative`,
-// relative attention's (which relativeCase allocates itself).
+// A prefill chunk of `rows` rows on one lane, or `lanes` lanes of a step of
+// `rows` verify rows at most each, which hold `laneRows` of them (--lane-rows),
+// all after `history` tokens, with the workspace the runtime's arena holds for
+// it: a prompt chunk's, or a decode step's of a lane's tiles at the most splits
+// each, but for relative attention's, which relativeCase allocates itself.
 AttentionFixturePlan casePlan(AttentionShape shape, bool prefill, uint32_t lanes, uint32_t history,
-                              uint32_t extentPages, uint32_t rows, const ExecutionPlans &plans, bool relative) {
+                              uint32_t extentPages, uint32_t rows, std::span<const uint32_t> laneRows,
+                              const ExecutionPlans &plans, bool relative) {
   const kv::Layout layout = test::attentionLayout(shape);
   const uint32_t caseLanes = prefill ? 1 : lanes;
   AttentionFixturePlan::Histories histories{};
   std::fill_n(histories.begin(), caseLanes, history);
   AttentionWorkspace scratch = relative ? AttentionWorkspace{} : plans.sequenceAttentionWorkspace(shape.queryHeads, layout);
-  if (!prefill && !relative) {
-    const AttentionWorkspace lane = plans.laneAttentionWorkspace(shape.queryHeads, layout);
-    scratch = {lane.partialsBytes * caseLanes, lane.statisticsBytes * caseLanes};
-  }
-  return AttentionFixturePlan::make(shape, caseLanes, rows, histories, scratch, {kLayer + 1, kLayer, extentPages});
+  if (!prefill && !relative) scratch = plans.stepAttentionWorkspace(shape.queryHeads, layout, caseLanes);
+  std::vector<uint32_t> held;
+  if (!prefill)
+    for (const uint32_t lane : laneRows) held.push_back(std::min(lane, rows));
+  return AttentionFixturePlan::make(shape, caseLanes, rows, histories, scratch, {kLayer + 1, kLayer, extentPages}, held);
 }
 
 // The QSA indexer of a case's rows (--qsa indexer): its inputs, as the
@@ -368,8 +375,8 @@ QsaIndexer qsaIndexer(metal::MetalBackend &backend, const AttentionFixturePlan &
 }
 
 // A case's QSA bitmaps (qsaBitmaps, or the indexer's) and the block lists its
-// tiles attend through, one per tile of every lane; with --located, the block
-// cache that its lists' locations name.
+// tiles attend through, one per part of each lane's tiles; with --located,
+// the block cache that its lists' locations name.
 struct QsaBlocks final {
   metal::MetalBuffer bitmaps;
   uint32_t words = 0;
@@ -384,8 +391,8 @@ QsaBlocks qsaBlocks(metal::MetalBackend &backend, const AttentionFixturePlan &pl
                     const std::vector<uint32_t> &bitmaps, uint32_t words, bool indexer, bool located) {
   QsaBlocks result;
   if (!words) return result;
-  result.lists = plan.lanes * kv::attentionTiles(plan.rows);
-  const uint32_t stride = kv::kAttentionTileRows * (kQsaTopBlocks + 1);
+  result.lists = plan.lanes * kv::attentionLists(plan.rows);
+  const uint32_t stride = kv::attentionListStride(kQsaTopBlocks);
   result.bitmaps = sharedBuffer<uint32_t>(backend, uint64_t{plan.lanes} * plan.rows * words, "attention-sweep-qsa");
   std::ranges::copy(bitmaps, static_cast<uint32_t *>(result.bitmaps.contents()));
   result.words = words;
@@ -401,17 +408,16 @@ QsaBlocks qsaBlocks(metal::MetalBackend &backend, const AttentionFixturePlan &pl
 // fixture's pool to a block cache of the pool's layout and extents, at a
 // shuffled place (moveBlock), where the attention reads it through its
 // location; a block of the page its rows write stays SPLASH_ATTENTION_PAGED.
-// A block that more than one of a lane's tiles lists (a verify of more than
-// SPLASH_ATTENTION_TILE_ROWS rows) moves once and every such tile reads it
-// there, as the hot block cache places a block once a resolve
-// (model::KvBlockCache::resolve): a second move would copy the complement the
-// first left in the pool.
+// A block that more than one of a lane's lists holds (its tiles' parts) moves
+// once and every such list reads it there, as the hot block cache places a
+// block once a resolve (model::KvBlockCache::resolve): a second move would
+// copy the complement the first left in the pool.
 // The lists are those the case's graph made last, which it makes again alike.
 void locate(metal::MetalBackend &backend, AttentionFixture &fixture, QsaBlocks &qsa) {
   constexpr uint32_t pageBlocks = kv::kPageTokens / kQsaBlockTokens;
   const AttentionFixturePlan &plan = fixture.plan();
   const uint32_t stride = qsa.blocks.stride, extentPages = plan.geometry.extentPages;
-  const uint32_t laneLists = kv::attentionTiles(plan.rows);
+  const uint32_t laneLists = kv::attentionLists(plan.rows);
   const auto *lists = static_cast<const uint32_t *>(qsa.blocks.lists.contents());
   const auto *counts = static_cast<const uint32_t *>(qsa.blocks.counts.contents());
   const uint32_t pages = (std::accumulate(counts, counts + qsa.lists, 0U) + pageBlocks - 1) / pageBlocks;
@@ -454,8 +460,10 @@ double listEntries(const QsaBlocks &qsa) {
 
 // The store and attention graph the runtime encodes for a case, after its
 // block lists when it has QSA bitmaps, and the indexer that selects them
-// with --qsa indexer.
-metal::CommandGraph caseGraph(const AttentionFixture &fixture, const QsaBlocks &qsa, const ExecutionPlans &plans) {
+// with --qsa indexer, or after the device's list of a decode step's splits,
+// which a step of many layers takes once.
+metal::CommandGraph caseGraph(const AttentionFixture &fixture, const QsaBlocks &qsa, const ExecutionPlans &plans,
+                              StepKind step) {
   const AttentionFixturePlan &plan = fixture.plan();
   metal::CommandGraph graph;
   if (const QsaIndexer *indexer = qsa.indexer ? &*qsa.indexer : nullptr) {
@@ -465,14 +473,14 @@ metal::CommandGraph caseGraph(const AttentionFixture &fixture, const QsaBlocks &
                                       plan.lanes * plan.rows,
                                       plan.rows,
                                       indexer->firstPositions,
-                                      {indexer->tables, 0},
+                                      {ops::laneTable({indexer->tables}), 0},
                                       kQsaTopBlocks,
                                       qsa.words,
                                       qsa.words * 32};
       BlockIndexer::addTreeProjectPool(graph, indexer->query, indexer->key, {indexer->norm, true}, indexer->ropeCos,
                                        indexer->ropeSin, indexer->queries,
                                        {indexer->records, indexer->counts, indexer->laneRecords, indexer->keys,
-                                        indexer->pending},
+                                        ops::laneTable({indexer->pending}), 0},
                                        indexer->blockKeys, {indexer->norm, true}, indexer->inverseFrequencies, 1.0F,
                                        rows);
       BlockIndexer::addTreeSelect(graph, indexer->queries, indexer->blockKeys, indexer->scores, qsa.bitmaps,
@@ -491,10 +499,12 @@ metal::CommandGraph caseGraph(const AttentionFixture &fixture, const QsaBlocks &
   if (qsa.words) {
     std::vector<BlockListRows> sequences;
     for (uint32_t lane = 0; lane < plan.lanes; ++lane)
-      sequences.push_back({lane, plan.rows, plan.histories[lane], lane * kv::attentionTiles(plan.rows)});
+      sequences.push_back({lane, plan.rows, plan.histories[lane], lane * kv::attentionLists(plan.rows)});
     PagedAttention::addBlockLists(graph, qsa.bitmaps, qsa.words, sequences, fixture.rows(), qsa.blocks);
   }
-  fixture.addGraph(graph, fixture.attentionPlan(plans), qsa.blocks);
+  const ops::AttentionPlan attention = fixture.attentionPlan(plans, step);
+  fixture.addStepSplits(graph, attention);
+  fixture.addGraph(graph, attention, qsa.blocks);
   return graph;
 }
 
@@ -529,7 +539,6 @@ uint64_t outputDigest(const AttentionFixture &fixture) { return outputDigest(out
 struct RelativeCase final {
   RelativeAttentionRows rows;
   RelativeAttentionWeights weights;
-  RelativeAttentionStaging staging;
   RelativeAttentionWorkspace workspace;
   metal::MetalBuffer output;
   metal::CommandGraph graph;
@@ -547,9 +556,9 @@ void fillNoise(const metal::MetalBuffer &buffer, uint64_t count, uint32_t seed, 
 }
 
 // A relative attention case over a fixture's pages, planned and encoded as
-// Inkling2LoopTarget plans and encodes a layer: a prompt chunk's prepare and
-// attention over the runtime's sequence workspace, or a decode step's single
-// pass over its lanes' workspaces.
+// Inkling2LoopTarget plans and encodes a layer: a prompt chunk's store and
+// attention over the runtime's sequence workspace, or a decode step's
+// attention over its lanes' workspace.
 RelativeCase relativeCase(metal::MetalBackend &backend, const AttentionFixture &fixture, bool prefill,
                           RelativeAttentionVariant variant, const ExecutionPlans &plans) {
   const AttentionFixturePlan &plan = fixture.plan();
@@ -575,18 +584,20 @@ RelativeCase relativeCase(metal::MetalBackend &backend, const AttentionFixture &
   result.weights = {sharedBuffer<float>(backend, RelativeAttention::kQueryHeads * RelativeAttention::kHeadDimension,
                                         "inkling-query-scale"),
                     sharedBuffer<float>(backend, RelativeAttention::kQueryHeads * states, "inkling-relative-scale"),
-                    sharedBuffer<float>(backend, uint64_t{SPLASH_RELATIVE_ATTENTION_EXTENT} * states, "inkling-bias")};
+                    {sharedBuffer<uint16_t>(backend, RelativeAttention::kBiasTableValues, "inkling-bias"), false}};
   std::fill_n(contents<float>(result.weights.queryScale), RelativeAttention::kQueryHeads * RelativeAttention::kHeadDimension,
               1.0f);
   std::fill_n(contents<float>(result.weights.relativeScale), RelativeAttention::kQueryHeads * states, 1.0f);
-  for (uint32_t index = 0; index < SPLASH_RELATIVE_ATTENTION_EXTENT * states; ++index)
-    contents<float>(result.weights.bias)[index] = 0.5f * noise(index, 8);
+  // A bias of bf16 values, as Inkling-2-Mini's are.
+  std::vector<float> bias(uint64_t{SPLASH_RELATIVE_ATTENTION_EXTENT} * states);
+  for (uint32_t index = 0; index < bias.size(); ++index)
+    bias[index] = std::bit_cast<float>(uint32_t{bfloat16(0.5f * noise(index, 8))} << 16);
+  result.weights.bias.low = RelativeAttention::writeBiasTable(
+      bias, {contents<uint16_t>(result.weights.bias.table), RelativeAttention::kBiasTableValues});
   result.output = sharedBuffer<uint16_t>(
       backend, rows * RelativeAttention::kQueryHeads * RelativeAttention::kHeadDimension, "inkling-output");
-  const AttentionWorkspace capacity =
-      prefill ? RelativeAttention::sequenceWorkspace(layout)
-              : AttentionWorkspace{RelativeAttention::laneWorkspace(layout).partialsBytes * plan.lanes,
-                                   RelativeAttention::laneWorkspace(layout).statisticsBytes * plan.lanes};
+  const AttentionWorkspace capacity = prefill ? RelativeAttention::sequenceWorkspace(layout)
+                                              : RelativeAttention::stepWorkspace(layout, plan.lanes);
   const RelativeAttentionPlan attention =
       RelativeAttention::plan(sequences, layout, plans.calibration().attention, Int8Activations::On, capacity, variant,
                               prefill ? StepKind::Prefill : StepKind::Decode);
@@ -598,25 +609,12 @@ RelativeCase relativeCase(metal::MetalBackend &backend, const AttentionFixture &
                                              "inkling-counters")};
   std::memset(result.workspace.counters.contents(), 0, result.workspace.counters.sizeBytes());
   const SplashKvLayer layer = fixture.pool().layer(plan.geometry.layer);
-  std::vector<metal::MetalBuffer> tables;
-  for (uint32_t lane = 0; lane < plan.lanes; ++lane) tables.push_back(fixture.buffer(AttentionFixturePlan::table(lane)));
-  const AttentionOutputRows output{result.rows.projection, result.output};
-  if (!prefill) {
-    (void)RelativeAttention::addDecode(result.graph, attention, result.rows, result.weights, layer, tables, sequences,
-                                       fixture.rows(), result.workspace, output);
-    return result;
-  }
-  const RelativeAttentionStagingBytes staged = RelativeAttention::stagingBytes(sequences, layout);
-  result.staging = {backend.allocateBuffer(staged.queries, metal::BufferStorage::Private, "inkling-queries"),
-                    backend.allocateBuffer(staged.states, metal::BufferStorage::Private, "inkling-states"),
-                    backend.allocateBuffer(staged.sinks, metal::BufferStorage::Private, "inkling-sinks")};
-  RelativeAttention::addProjection(result.graph, result.rows, result.weights, result.staging, layer, tables, sequences,
-                                   fixture.rows(), layout, variant);
-  std::vector<AttentionHistory> histories;
-  for (uint32_t lane = 0; lane < plan.lanes; ++lane) histories.push_back({layer, tables[lane]});
-  (void)RelativeAttention::addAttention(result.graph, attention, result.staging, result.weights,
-                                        result.workspace.partials, result.workspace.statistics, sequences, histories,
-                                        fixture.rows(), output);
+  const std::vector<AttentionHistory> histories(plan.lanes, {layer});
+  if (attention.storesApart())
+    RelativeAttention::addStore(result.graph, result.rows, layer, fixture.pageTables(), sequences, fixture.rows(), layout);
+  (void)RelativeAttention::addAttention(result.graph, attention, result.rows, result.weights, result.workspace,
+                                        sequences, fixture.pageTables(), histories, fixture.rows(),
+                                        {result.rows.projection, result.output});
   return result;
 }
 
@@ -626,6 +624,8 @@ struct Case final {
   uint64_t kvBytes = 0;
   uint64_t outputDigest = 0;
   double listEntries = 0.0;
+  // Each lane's splits a tile, or a part of one (paged attention's alone).
+  std::vector<uint32_t> splits;
 };
 
 double median(std::vector<double> values) {
@@ -648,6 +648,7 @@ std::vector<Case> measure(std::span<metal::MetalBackend *> backends,
   // A relative case's output is its own rows, a paged one's the fixture's.
   const auto output = [&](size_t i) { return relative ? relatives[i].outputBytes() : outputBytes(*fixtures[i]); };
   std::vector<Case> results(backends.size());
+  const StepKind step = prefill ? StepKind::Prefill : StepKind::Decode;
   // The indexer writes its own bitmaps.
   const uint32_t words = qsa.empty() ? 0 : qsaWords(plan);
   const std::vector<uint32_t> bitmaps =
@@ -661,13 +662,13 @@ std::vector<Case> measure(std::span<metal::MetalBackend *> backends,
       relatives.push_back(relativeCase(*backends[i], *fixtures.back(), prefill, *relative, plans));
       graphs.push_back(std::move(relatives.back().graph));
     } else {
-      graphs.push_back(caseGraph(*fixtures.back(), blocks.back(), plans));
+      graphs.push_back(caseGraph(*fixtures.back(), blocks.back(), plans, step));
     }
     if (located) {
       (void)backends[i]->submitCommandAsync(graphs.back().dispatches()).wait();
       const uint64_t paged = outputDigest(*fixtures.back());
       locate(*backends[i], *fixtures.back(), blocks.back());
-      graphs.back() = caseGraph(*fixtures.back(), blocks.back(), plans);
+      graphs.back() = caseGraph(*fixtures.back(), blocks.back(), plans, step);
       (void)backends[i]->submitCommandAsync(graphs.back().dispatches()).wait();
       if (outputDigest(*fixtures.back()) != paged)
         throw std::runtime_error("the located verify split changed attention output bits");
@@ -685,6 +686,7 @@ std::vector<Case> measure(std::span<metal::MetalBackend *> backends,
   for (size_t i = 0; i < fixtures.size(); ++i) {
     results[i].outputDigest = outputDigest(output(i));
     results[i].listEntries = listEntries(blocks[i]);
+    if (!relative) results[i].splits = fixtures[i]->laneSplits(fixtures[i]->attentionPlan(plans, step));
   }
   std::vector<std::vector<double>> fused(backends.size());
   std::vector<std::map<std::string, std::vector<double>>> perPipeline(backends.size());
@@ -745,6 +747,8 @@ std::string hex(uint64_t value) {
 std::string json(const Case &item, const std::string &shape, uint32_t history,
                  const std::string &kind, uint32_t lanes, uint32_t rows, size_t variant,
                  const std::string &qsa, bool located) {
+  std::string splits;
+  for (const uint32_t lane : item.splits) splits += (splits.empty() ? "" : ",") + std::to_string(lane);
   std::string out = "{\"variant\":" + std::to_string(variant) + ",\"shape\":\"" + shape + "\",\"qsa\":\"" + qsa +
                     "\",\"located\":" + (located ? "true" : "false") +
                     ",\"history\":" + std::to_string(history) +
@@ -752,7 +756,7 @@ std::string json(const Case &item, const std::string &shape, uint32_t history,
                     ",\"rows\":" + std::to_string(rows) +
                     ",\"fused_ms\":" + std::to_string(item.fusedMilliseconds) +
                     ",\"kv_bytes\":" + std::to_string(item.kvBytes) +
-                    ",\"list_entries\":" + std::to_string(item.listEntries) +
+                    ",\"list_entries\":" + std::to_string(item.listEntries) + ",\"splits\":[" + splits + "]" +
                     ",\"output_digest\":\"" + hex(item.outputDigest) + "\",\"pipelines\":{";
   bool first = true;
   for (const auto &[name, milliseconds] : item.pipelineMilliseconds) {
@@ -768,8 +772,8 @@ int main(int argc, const char *argv[]) {
   try {
     if (argc < 2) {
       std::cerr << "usage: attention-sweep METALLIB [--histories LIST] [--rows LIST] "
-                   "[--shapes 27b,35b,122b,fn,flint-window,flint-full,inkling-window,inkling-full] "
-                   "[--lanes LIST] [--verify-rows LIST] [--repeat N] [--phases both|verify|prefill] "
+                   "[--shapes 27b,35b,122b,fn,q4,flint-window,flint-full,inkling-window,inkling-full] "
+                   "[--lanes LIST] [--verify-rows LIST] [--lane-rows LIST] [--repeat N] [--phases both|verify|prefill] "
                    "[--compare-metallib PATH] [--kv-format int8|bf16|nvfp4] "
                    "[--extent-pages N] [--qsa shared|independent|overlapping|pages|indexer] "
                    "[--located]\n";
@@ -777,7 +781,7 @@ int main(int argc, const char *argv[]) {
     }
     std::vector<uint32_t> histories{0, 2048, 8192, 16384, 32768, 65536, 131072};
     std::vector<uint32_t> lanes{1, 4};
-    std::vector<uint32_t> prefillRows{kPrefillRows}, verifyRows{kVerifyRows};
+    std::vector<uint32_t> prefillRows{kPrefillRows}, verifyRows{kVerifyRows}, laneRows;
     std::vector<std::string> shapes{"27b", "35b"};
     uint32_t repeat = 5;
     // Zero: the largest extent the memory plan picks for the model's K/V
@@ -803,6 +807,8 @@ int main(int argc, const char *argv[]) {
         prefillRows = parseList(value, 1, kPrefillRows, option);
       else if (option == "--verify-rows")
         verifyRows = parseList(value, 1, SPLASH_TARGET_VERIFY_ROWS, option);
+      else if (option == "--lane-rows")
+        laneRows = parseList(value, 1, SPLASH_TARGET_VERIFY_ROWS, option);
       else if (option == "--repeat")
         repeat = parseCount(value, 1, std::numeric_limits<uint32_t>::max(), option);
       else if (option == "--extent-pages")
@@ -844,6 +850,9 @@ int main(int argc, const char *argv[]) {
       throw std::invalid_argument("--qsa needs --shapes with fn or q4");
     if (located && qsa.empty())
       throw std::invalid_argument("--located needs --qsa");
+    // The indexer's rows and relative attention's are their cases' own.
+    if (!laneRows.empty() && (!qsa.empty() || std::ranges::any_of(shapes, isInkling)))
+      throw std::invalid_argument("--lane-rows takes neither --qsa nor an inkling shape");
     for (const std::string &shape : shapes) {
       const AttentionShape geometry = shapeOf(shape, format);
       if (extentPages % kv::Layout{1, geometry.kvHeads, geometry.headDimension, format}
@@ -884,7 +893,7 @@ int main(int argc, const char *argv[]) {
           // Only a verify with lists reads its blocks through locations.
           const bool caseLocated = located && !prefill && !shapeQsa.empty();
           const auto cases =
-              measure(backends, casePlan(geometry, prefill, lane, history, shapeExtentPages, rows, plans, isInkling(shape)),
+              measure(backends, casePlan(geometry, prefill, lane, history, shapeExtentPages, rows, laneRows, plans, isInkling(shape)),
                       prefill, repeat, warmupSeconds, shapeQsa, caseLocated, plans,
                       isInkling(shape) ? std::optional(relativeVariant(shape)) : std::nullopt);
           warmupSeconds = 0.1;

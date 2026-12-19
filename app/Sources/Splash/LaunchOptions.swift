@@ -19,6 +19,10 @@ struct LaunchOptions: View {
             if state.server.phase == .ready, let cost = state.server.lanesCost {
                 LanesCostNote(cost: cost)
             }
+            // How many requests the model running's memory runs at once, where fewer than its limit.
+            if state.server.phase == .ready, let concurrency = state.server.concurrency {
+                ConcurrencyNote(concurrency: concurrency)
+            }
             DisclosureRow(title: "Advanced", open: row.disclosure($advanced) { row.view },
                           count: groups.reduce(0) { $0 + $1.count })
                 .background(ViewAnchor { row.view = $0 })
@@ -152,6 +156,27 @@ private struct LanesCostNote: View {
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// How many requests the server running's memory runs at once at typical contexts, where that is
+/// fewer than its concurrency limit: the most to set for the model on this Mac.
+private struct ConcurrencyNote: View {
+    let concurrency: Server.Concurrency
+
+    var body: some View {
+        // A report names a context wherever it names any (`Server.report`); one that names none has
+        // nothing to say.
+        if let first = concurrency.typical.first {
+            let held = ["\(first.requests) \(first.requests == 1 ? "request" : "requests") of \(first.context / 1024)K tokens at once"]
+                + concurrency.typical.dropFirst().map { "\($0.requests) of \($0.context / 1024)K" }
+            Label("This Mac’s memory holds \(held.formatted(.list(type: .and))), of the \(concurrency.lanes) requests the model running may answer; more wait for memory.",
+                  systemImage: "info.circle")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
     }
 }
 

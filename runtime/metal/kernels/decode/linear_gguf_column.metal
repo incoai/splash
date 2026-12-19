@@ -221,15 +221,15 @@ kernel void gguf_column_fused(device const bfloat *input [[buffer(0)]], GGUF_SEG
 // column tiles in each of the plan's K partitions, as gguf_column_fused runs them; the rest, in partition 0 alone, run
 // the float projections' 8-column tiles (GgufFloatParams, up to two of one weight type), each as gguf_float_<w>_<t>'s
 // threadgroup of those columns runs it (kernels/common/gguf_float_tile.h: the live rows fit its first 8-row fragment,
-// the only one this tile holds, which keeps a threadgroup's scratch to the column tile's 3,072 bytes).
-// Both take GGUF_COLUMN_THREADS = 32 gguf_float::kSplits threads, and no threadgroup reads another's output, so every
+// the only one this tile holds, which keeps a threadgroup's scratch to the column tile's).
+// Both take GGUF_COLUMN_THREADS = 32 GGUF_FLOAT_SPLITS threads, and no threadgroup reads another's output, so every
 // output is its own kernel's bit for bit.
-static_assert(GGUF_COLUMN_THREADS == 32 * gguf_float::kSplits, "the column and float tiles take one threadgroup size");
+static_assert(GGUF_COLUMN_THREADS == 32 * GGUF_FLOAT_SPLITS, "the column and float tiles take one threadgroup size");
 static_assert(GGUF_COLUMN_ROWS <= 8, "the column tile's rows fit one float fragment");
 namespace gguf_column {
 union FloatShared {
   Shared<false> column;
-  float2 parts[gguf_float::kSplits * 32]; // one float fragment's parts (gguf_float::project<W, T, 1>)
+  float2 parts[GGUF_FLOAT_SPLITS * 32]; // one float fragment's parts (gguf_float::project<W, T, 1>)
 };
 } // namespace gguf_column
 
@@ -247,8 +247,9 @@ union FloatShared {
     const uint tiles = (p.cols[0] + p.cols[1] + p.cols[2]) / GGUF_COLUMN_COLUMNS;                                \
     if (group.x >= tiles) {                                                                                      \
       if (group.y) return;                                                                                       \
-      gguf_float::project<W, T, 1>(input, float_projection(both.floats, group.x - tiles, 8, fw0, fo0, fw1, fo1), \
-                                both.floats, 0, sg, lane, shared.parts);                                         \
+      gguf_float::project<W, T, 1>(                                                                              \
+          input, float_projection(both.floats, group.x - tiles, GGUF_FLOAT_COLUMNS, fw0, fo0, fw1, fo1),         \
+          both.floats, 0, sg, lane, shared.parts);                                                               \
       return;                                                                                                    \
     }                                                                                                            \
     GGUF_SEGMENT_OF(group.x, p.cols, GGUF_COLUMN_COLUMNS);                                                       \

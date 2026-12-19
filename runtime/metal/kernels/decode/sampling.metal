@@ -57,7 +57,7 @@ inline bool selects(constant TargetSamplingParams &params,
                     device const SplashLaneRows *lane_rows, uint lane, uint index,
                     bool sampled) {
   return index < lane_rows[lane].rows &&
-         ((params.sampling_mask & (1u << lane)) != 0) == sampled;
+         ((params.flags[lane] & SPLASH_LANE_SAMPLES) != 0) == sampled;
 }
 inline uint selected_logits_row(device const SplashLaneRows *lane_rows,
                                 uint lane, uint index) {
@@ -75,8 +75,8 @@ inline TargetRow selected_row(device const float *logits,
           token_mask + (ulong(lane) * (SPLASH_TARGET_VERIFY_ROWS + 1) +
                         params.mask_row + index) *
                            params.mask_words,
-          (params.constrained_mask & (1u << lane)) != 0,
-          (params.exclude_stop_mask & (1u << lane)) != 0,
+          (params.flags[lane] & SPLASH_LANE_CONSTRAINED) != 0,
+          (params.flags[lane] & SPLASH_LANE_EXCLUDES_STOP) != 0,
           params.stop_tokens,
           params.vocabulary,
           params.temperature[lane],
@@ -1063,6 +1063,40 @@ kernel void decode_sample_exclude(
     logits[ulong(rows.first + row) * params.vocabulary + token] = -INFINITY;
 }
 
+// Each lane's excluded token where its rows' contexts end with the tokens
+// before it (ExcludedAfterParams), one thread a lane, after the penalties
+// rewrote the rows. A row's path past its anchor, its ancestors' verify input
+// rows in ascending order (metal/abi/VerifyTree.h), holds the last tokens of
+// its context, the lane's tokens the ones before them; a first token's row
+// has no path.
+kernel void decode_sample_exclude_after(
+    device float *logits [[buffer(0)]],
+    device const SplashLaneRows *lane_rows [[buffer(1)]],
+    device const uint *input_tokens [[buffer(2)]],
+    device const SplashTreeRow *tree [[buffer(3)]],
+    constant ExcludedAfterParams &params [[buffer(4)]],
+    uint lane [[threadgroup_position_in_grid]]) {
+  const uint token = params.token[lane];
+  if (token >= params.vocabulary)
+    return;
+  const uint length = params.length[lane];
+  constant uint *after = params.after[lane];
+  const SplashLaneRows rows = lane_rows[lane];
+  for (uint row = 0; row < rows.rows; ++row) {
+    const uint path = tree[rows.first + row].ancestors & ~1u;
+    const uint depth = popcount(path);
+    // The path holds the last `held` tokens of the context the row's token
+    // must follow, the lane's tokens the rest.
+    const uint held = min(depth, length);
+    bool follows = (params.read[lane] >> (length - held)) & 1u;
+    uint at = 0;
+    for (uint walk = path; walk && follows; walk &= walk - 1, ++at)
+      follows = at + held < depth || input_tokens[rows.first + ctz(walk)] == after[length - depth + at];
+    if (follows)
+      logits[ulong(rows.first + row) * params.vocabulary + token] = -INFINITY;
+  }
+}
+
 inline bool top_beats(float value, uint token, float other, uint other_token) {
   return value > other || (value == other && token < other_token);
 }
@@ -1103,74 +1137,37 @@ inline void simd_best_head(float value, uint token, thread float &best,
   best_token = simd_min(value == best ? token : 0xffffffffu);
 }
 
-// One of a proposal row's `shards` shards (SelectorBatchParams). Threads
-// stream their share of the shard in 16-byte vectors and keep the chunk in
-// registers. Each simdgroup then finds the 16th largest of its threads'
-// maxima by rank, 32 shuffles a thread and no barrier: at least sixteen of
-// the shard's tokens are that large, so nothing below it, nor below the
-// largest such bound of an earlier chunk, can be in the shard's top-16, and
-// the exact sorted insert only runs for the few survivors. The group then
-// pops its best sixteen in rank order. The (value desc, id asc) order is
-// total, so the partial is the same set in the same order whatever the
-// thread partition; it ranks the row's columns and writes their tokens
-// (SelectorBatchParams), whose order is theirs.
-kernel void draft_select_top16_sharded(
-    device const float *logits [[buffer(0)]],
-    device uint *partial_ids [[buffer(1)]],
-    device float *partial_values [[buffer(2)]],
-    constant SelectorBatchParams &params [[buffer(3)]],
-    uint group [[threadgroup_position_in_grid]],
-    uint thread_index [[thread_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint simd_group [[simdgroup_index_in_threadgroup]]) {
-  constexpr uint Rows = SPLASH_DRAFT_QUERY_ROWS;
-  constexpr uint Positions = SPLASH_DRAFT_PROPOSAL_TOKENS;
+// Inserts a threadgroup's share of `tokens` logits from logits[start] on, of
+// the tokens from `token` on, into its threads' sorted top-16 lists. Threads
+// stream them in 16-byte vectors and keep the chunk in registers. Each
+// simdgroup then finds the 16th largest of its threads' maxima by rank, 32
+// shuffles a thread and no barrier: at least sixteen of the tokens are that
+// large, so nothing below it, nor below the largest such bound of an earlier
+// chunk (`threshold`), can be in the threadgroup's top-16, and the exact
+// sorted insert only runs for the few survivors.
+inline void top16_scan(device const float *logits, ulong start, uint token, uint tokens, uint thread_index,
+                       thread float (&values)[SPLASH_DRAFT_CANDIDATES], thread uint (&ids)[SPLASH_DRAFT_CANDIDATES],
+                       thread float &threshold) {
   constexpr uint K = SPLASH_DRAFT_CANDIDATES;
   constexpr uint VectorTokens = 4, ChunkVectors = 16;
-  // The row's token columns, the first `columns` of its `stride`: a padded
-  // head's columns past them are never read.
-  const uint vocabulary = params.columns;
-  const uint shards = params.shards;
-  uint batch = group / (Positions * shards);
-  uint local = group % (Positions * shards);
-  uint position = local / shards;
-  uint shard = local % shards;
-  ulong row_start = (ulong(batch) * Rows + position + 1) * params.stride;
-  uint shard_tokens = (vocabulary + shards - 1) / shards;
-  uint begin = min(shard * shard_tokens, vocabulary);
-  uint end = min(begin + shard_tokens, vocabulary);
-  // Vector loads require 16-byte alignment. Handle the shard's unaligned head
+  // Vector loads require 16-byte alignment. Handle the run's unaligned head
   // and tail with scalar inserts; the logits binding must also be aligned.
-  uint head = uint((VectorTokens - (row_start + begin) % VectorTokens) %
-                   VectorTokens);
-  head = min(head, end - begin);
-  uint vectors = (end - begin - head) / VectorTokens;
-  uint vector_begin = begin + head;
-  uint tail_begin = vector_begin + vectors * VectorTokens;
-  device const float *row = logits + row_start;
-  device const float4 *vector_row =
-      reinterpret_cast<device const float4 *>(row + vector_begin);
-
-  float values[K];
-  uint ids[K];
-  for (uint i = 0; i < K; ++i) {
-    values[i] = -INFINITY;
-    ids[i] = 0xffffffffu;
-  }
+  const uint head = min(uint((VectorTokens - start % VectorTokens) % VectorTokens), tokens);
+  const uint vectors = (tokens - head) / VectorTokens;
+  const uint tail_begin = head + vectors * VectorTokens;
+  device const float *row = logits + start;
+  device const float4 *vector_row = reinterpret_cast<device const float4 *>(row + head);
   if (thread_index < head) {
-    uint token = begin + thread_index;
-    float value = row[token];
-    if (top_beats(value, token, values[K - 1], ids[K - 1]))
-      top16_insert(values, ids, value, token);
+    const float value = row[thread_index];
+    if (top_beats(value, token + thread_index, values[K - 1], ids[K - 1]))
+      top16_insert(values, ids, value, token + thread_index);
   }
-  if (thread_index < end - tail_begin) {
-    uint token = tail_begin + thread_index;
-    float value = row[token];
-    if (top_beats(value, token, values[K - 1], ids[K - 1]))
-      top16_insert(values, ids, value, token);
+  if (thread_index < tokens - tail_begin) {
+    const uint column = tail_begin + thread_index;
+    const float value = row[column];
+    if (top_beats(value, token + column, values[K - 1], ids[K - 1]))
+      top16_insert(values, ids, value, token + column);
   }
-
-  float threshold = -INFINITY;
   for (uint chunk = 0; chunk < vectors; chunk += 256 * ChunkVectors) {
     float4 loaded[ChunkVectors];
     float best = -INFINITY;
@@ -1195,14 +1192,62 @@ kernel void draft_select_top16_sharded(
       uint index = chunk + thread_index + i * 256;
       if (index >= vectors)
         continue;
-      uint token = vector_begin + index * VectorTokens;
+      const uint first = token + head + index * VectorTokens;
       for (uint j = 0; j < VectorTokens; ++j) {
         float value = loaded[i][j];
         if (value >= threshold &&
-            top_beats(value, token + j, values[K - 1], ids[K - 1]))
-          top16_insert(values, ids, value, token + j);
+            top_beats(value, first + j, values[K - 1], ids[K - 1]))
+          top16_insert(values, ids, value, first + j);
       }
     }
+  }
+}
+
+// One of a proposal row's `shards` shards of its lane's tokens
+// (SelectorBatchParams), the runs that hold its place one after another:
+// the group scans its share of each run the shard reaches into (top16_scan),
+// then pops its best sixteen in rank order. The (value desc, id asc) order is
+// total, so the partial is the same set in the same order whatever the
+// thread partition, and a row's top-16 the same whatever its shards and runs.
+kernel void draft_select_top16_sharded(
+    device const float *logits [[buffer(0)]],
+    device uint *partial_ids [[buffer(1)]],
+    device float *partial_values [[buffer(2)]],
+    constant SelectorBatchParams &params [[buffer(3)]],
+    uint group [[threadgroup_position_in_grid]],
+    uint thread_index [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  constexpr uint Positions = SPLASH_DRAFT_PROPOSAL_TOKENS;
+  constexpr uint K = SPLASH_DRAFT_CANDIDATES;
+  const uint shards = params.shards;
+  uint batch = group / (Positions * shards);
+  uint local = group % (Positions * shards);
+  uint position = local / shards;
+  uint shard = local % shards;
+  const uint place = params.place[batch];
+  uint tokens = 0;
+  for (uint r = 0; r < params.runs && place < params.run[r].lanes; ++r)
+    tokens += params.run[r].tokens;
+  const uint shard_tokens = (tokens + shards - 1) / shards;
+  const uint begin = min(shard * shard_tokens, tokens);
+  const uint end = min(begin + shard_tokens, tokens);
+
+  float values[K];
+  uint ids[K];
+  for (uint i = 0; i < K; ++i) {
+    values[i] = -INFINITY;
+    ids[i] = 0xffffffffu;
+  }
+  float threshold = -INFINITY;
+  uint first = 0;
+  for (uint r = 0; r < params.runs && place < params.run[r].lanes; ++r) {
+    constant DraftTokenRun &run = params.run[r];
+    const uint from = max(begin, first), to = min(end, first + run.tokens);
+    if (from < to)
+      top16_scan(logits, run.logits + (ulong(place) * Positions + position) * run.stride + (from - first),
+                 run.token + (from - first), to - from, thread_index, values, ids, threshold);
+    first += run.tokens;
   }
 
   // Sixteen rounds pop the group-wide best head; the simdgroup bests
@@ -1232,10 +1277,7 @@ kernel void draft_select_top16_sharded(
       }
     }
     if (thread_index == rank) {
-      // The empty sentinel stays one.
-      partial_ids[group * K + rank] = best_id < params.leading || best_id == 0xffffffffu
-                                          ? best_id
-                                          : best_id - params.leading + params.trailing;
+      partial_ids[group * K + rank] = best_id;
       partial_values[group * K + rank] = best;
     }
     if (head_value == best && head_id == best_id)
@@ -1296,7 +1338,6 @@ kernel void draft_select_edges(
     uint threads [[threads_per_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint simd_group [[simdgroup_index_in_threadgroup]]) {
-  constexpr uint Rows = SPLASH_DRAFT_QUERY_ROWS;
   constexpr uint Positions = SPLASH_DRAFT_PROPOSAL_TOKENS;
   constexpr uint MostShards = SPLASH_DRAFT_SAMPLING_MOST_SHARDS;
   constexpr uint Candidates = SPLASH_DRAFT_CANDIDATES;
@@ -1333,8 +1374,7 @@ kernel void draft_select_edges(
   device float *table = partial_values +
                         ulong(params.lanes) * Positions * MostShards * Candidates +
                         ulong(row) * Candidates * Candidates;
-  device const bfloat *row_hidden =
-      hidden + (ulong(batch) * Rows + position + 1) * Rank;
+  device const bfloat *row_hidden = hidden + (ulong(params.place[batch]) * Positions + position) * Rank;
   for (uint task = simd_group; task < tasks; task += threads / 32) {
     uint predecessor_index = task / (Candidates / TaskCandidates);
     uint first_candidate =
@@ -1839,10 +1879,13 @@ kernel void draft_select_tree(
 // tree each is), packed in lane order, and after them the rows of no lane,
 // each lane 0's anchor and no source (SPLASH_NO_TOKEN). A lane's rows are
 // numbered in preorder, the earlier-taken (likelier) child first, so that
-// the likeliest path of its tree lies on its first rows. Every candidate row
+// the likeliest path of its tree lies on its first rows. A thread for each
+// of its lanes' verify block rows, so that every candidate row (a lane's rows
+// past its anchor) and every row of the step has one: every candidate row
 // ranks itself among the others in a thread of its own, the cap and floor
-// walk the ranks in one thread, and each lane lays out its rows in one; one
-// thread did all of it, 10 us at one lane and 60 at four on an M5 Pro.
+// walk the ranks in one thread, and each row of the step is written in one;
+// one thread did all of it, 10 us at one lane and 60 at four on an M5 Pro.
+// Its arrays hold the most lanes'.
 kernel void draft_verify_rows(device const uint *tree_tokens [[buffer(0)]],
                               device const SplashTreeRow *trees [[buffer(1)]],
                               device const float2 *scores [[buffer(2)]],
@@ -1856,8 +1899,6 @@ kernel void draft_verify_rows(device const uint *tree_tokens [[buffer(0)]],
   constexpr uint Lanes = SPLASH_MAXIMUM_BATCH_WIDTH;
   constexpr uint Rows = SPLASH_TARGET_VERIFY_ROWS;
   constexpr uint Candidates = Lanes * (Rows - 1);
-  static_assert(Candidates <= SPLASH_VERIFY_ROWS_THREADS && Lanes * Rows <= SPLASH_VERIFY_ROWS_THREADS,
-                "a thread a candidate row and a step row");
   threadgroup uint first_candidate[Lanes + 1];
   threadgroup float estimate_of[Candidates];
   threadgroup float ranked[Candidates];
@@ -1917,7 +1958,7 @@ kernel void draft_verify_rows(device const uint *tree_tokens [[buffer(0)]],
   // past it.
   threadgroup uint placed[Lanes][Rows];
   const uint lane = index / Rows, row = index % Rows;
-  const bool laid = lane < params.lanes && row < rows[lane];
+  const bool laid = row < rows[lane];
   device const SplashTreeRow *lane_tree = trees + lane * Rows;
   const uint path = laid ? lane_tree[row].ancestors : 0u;
   if (laid) {
@@ -1960,26 +2001,44 @@ kernel void draft_verify_rows(device const uint *tree_tokens [[buffer(0)]],
 
 // One shard of a greedy row: its admitted token with the largest selectable
 // logit, the lowest id among ties, per thread in token order and then over
-// the group. A row with no selectable logit keeps the sentinel id.
+// the group. A row with no selectable logit keeps the sentinel id. Each shard
+// scans its own slice, a whole number of float4s long, with float4 loads from
+// the slice's first 16-byte boundary; the tokens before that boundary and
+// after the last whole float4 are taken one per thread.
 inline void argmax_shard(TargetRow row, uint shard, device float &partial_value,
                          device uint &partial_index,
                          threadgroup float *group_values,
                          threadgroup uint *group_indices, uint thread_index) {
   constexpr uint Shards = SPLASH_TARGET_SAMPLING_SHARDS;
+  const uint slice = ((row.vocabulary + Shards - 1) / Shards + 3) & ~3u;
+  const uint begin = min(shard * slice, row.vocabulary);
+  const uint end = min(begin + slice, row.vocabulary);
+  const ulong address = reinterpret_cast<ulong>(row.logits + begin);
+  const uint head = min(uint(-address & 15) / 4, end - begin);
+  const uint first = begin + head;
+  const uint quads = (end - first) / 4;
+  const uint tail = first + quads * 4;
   float best = -INFINITY;
   uint best_index = 0xffffffffu;
-  for (uint token = shard * 256 + thread_index; token < row.vocabulary;
-       token += Shards * 256) {
-    if (!row.admits(token))
-      continue;
-    float value = row.logits[token];
-    if (unselectable_logit(value))
-      continue;
+  const auto consider = [&](uint token, float value) {
+    if (unselectable_logit(value) || !row.admits(token))
+      return;
     if (value > best || (value == best && token < best_index)) {
       best = value;
       best_index = token;
     }
+  };
+  if (thread_index < head)
+    consider(begin + thread_index, row.logits[begin + thread_index]);
+  device const float4 *body =
+      reinterpret_cast<device const float4 *>(row.logits + first);
+  for (uint q = thread_index; q < quads; q += 256) {
+    const float4 values = body[q];
+    for (uint k = 0; k < 4; ++k)
+      consider(first + 4 * q + k, values[k]);
   }
+  if (thread_index < end - tail)
+    consider(tail + thread_index, row.logits[tail + thread_index]);
   uint lane = thread_index & 31;
   uint simd_group = thread_index >> 5;
   float simd_best = simd_max(best);
@@ -2070,16 +2129,18 @@ kernel void decode_sample_thinking_cutoff(
     device const SplashTreeRow *tree [[buffer(2)]],
     device uint *tokens [[buffer(3)]],
     device const SplashLaneRows *lane_rows [[buffer(4)]],
-    constant ThinkingCutoffParams &params [[buffer(5)]],
+    device const uint *cutoff_tokens [[buffer(5)]],
+    constant ThinkingCutoffParams &params [[buffer(6)]],
     uint lane [[threadgroup_position_in_grid]]) {
   const uint rows = lane_rows[lane].rows, first = lane_rows[lane].first;
-  const bool waits = (params.waiting_mask & (1u << lane)) != 0;
+  const bool waits = params.waits[lane] != 0;
   // The lane's mask rows, as selected_row reads them.
   device const uint *masks =
       token_mask + (ulong(lane) * (SPLASH_TARGET_VERIFY_ROWS + 1) +
                     params.mask_row) *
                        params.mask_words;
-  const uint start = params.tokens[lane][0];
+  device const uint *end = cutoff_tokens + lane * SPLASH_TARGET_VERIFY_ROWS;
+  const uint start = end[0];
   for (uint at = 0; at < rows; ++at) {
     const uint path = tree[first + at].ancestors;
     const uint depth = tree[first + at].depth;
@@ -2102,7 +2163,7 @@ kernel void decode_sample_thinking_cutoff(
     }
     // A row with no selectable logit keeps its sentinel, so the lane fails.
     if (!ended && tokens[first + at] < params.vocabulary)
-      tokens[first + at] = params.tokens[lane][depth - cut];
+      tokens[first + at] = end[depth - cut];
   }
 }
 

@@ -184,11 +184,11 @@ StartExchange Engine::startExchange(const Request &start) {
   return {.projected = projected, .prepayBytes = prepay, .pooled = pooled};
 }
 
-bool Engine::pooledStartFits(const Request *start, const ClaimSpec &spec, ClaimId claim) {
+bool Engine::pooledStartFitsElseWritesAhead(const Request *start, const ClaimSpec &spec, ClaimId claim) {
   if (!start || governor().admits(spec.cls) || model_.startStateBytes() ||
       model_.idleBufferBytes(0, false, false) == model_.idleBufferBytes(0, true, false))
     return true;
-  return governor().fitsInCache(spec, startExchange(*start), 0, claim);
+  return governor().exchangeFitsElseWritesAhead(spec, startExchange(*start), 0, claim);
 }
 
 Engine::LaneDemand Engine::laneDemand(bool withScratch) const {
@@ -879,7 +879,14 @@ void Engine::reserveReplyCapture(Request &active, std::vector<StateCapture> &sta
   // running lanes' recovery points (pinned), which the cache's order gives
   // up before an idle conversation's lost state, so that an optional capture
   // takes no lane's way back; and it walks once a page.
-  const bool claims = active.captureRefusedAt != page;
+  // A reply just one page past a resident prompt state saves only that
+  // page. Use available buffers, but do not trade the prompt's earlier
+  // recovery point for it. A later reply page makes its own attempt.
+  const uint32_t prompt = promptReplayBoundary(active);
+  const bool preserve = page == uint64_t{prompt} + KvCache::pageTokens &&
+                        cache_.stateResident(active.replayPoint.block()) &&
+                        cache_.checkpointBeforePrompt(active.request.id, prompt);
+  const bool claims = !preserve && active.captureRefusedAt != page;
   std::vector<CompositeStateLease> recoveryPoints;
   for (const auto &[_, lane] : requests_)
     if (claims && lane.lane && !lane.finalized && lane.latestCheckpoint)
@@ -895,7 +902,7 @@ void Engine::reserveReplyCapture(Request &active, std::vector<StateCapture> &sta
       stateClaim(active, StateClass::Checkpoint, supersedes), claims ? Refusal::Settled : Refusal::SettledOnce);
   active.captureRefusedAt = claims && !buffers ? page : active.captureRefusedAt;
   if (!buffers && attempt.denial.allocationFailure == metal::AllocationFailure::HostPressure &&
-      governor().admits(ClaimClass::Floor) && canBorrowPrefill(active.request.id) && active.kvMode == KvMode::Resident)
+      governor().admits(ClaimClass::Floor) && uncontended(active.request.id) && active.kvMode == KvMode::Resident)
     buffers = model_.borrowReply(active.request.id);
   if (buffers) {
     states.push_back({page, std::move(buffers)});
@@ -1047,9 +1054,9 @@ bool Engine::anotherResident(uint64_t requestId) const {
   });
 }
 
-// A queued or suspended request also needs the lane we are about to
-// return. Do not convert its memory to an optional reply in the meantime.
-bool Engine::canBorrowPrefill(uint64_t requestId) const {
+// A command between passes, a queued request and a suspended one all
+// have a claim on the room the running lane could otherwise reuse.
+bool Engine::uncontended(uint64_t requestId) const {
   if (passCommand_.active())
     return false;
   return std::none_of(requests_.begin(), requests_.end(), [&](const auto &entry) {
@@ -1270,12 +1277,6 @@ FreeResult Engine::EngineVictims::take(const VictimQuery &query, const Victim &v
     throw std::logic_error("the engine's victims taken while a command is in flight");
   // The buffers one lane starts from stay unless the claim takes them first,
   // or takes them as the unit of their own.
-  const auto releaseIdle = [&](bool keepLane) {
-    uint64_t bytes = 0;
-    while (const uint64_t buffer = engine.model_.releaseIdleBuffer(keepLane))
-      bytes += buffer;
-    return bytes;
-  };
   const bool keepLaneStart = query.rights.laneStart != TakeRights::LaneStart::First;
   switch (victim.kind) {
   case VictimKind::Memory:
@@ -1359,14 +1360,15 @@ FreeResult Engine::EngineVictims::take(const VictimQuery &query, const Victim &v
     return {FreeOutcome::Met, freed};
   }
   case VictimKind::PassCommand:
-    // The buffers its captures held. Settling here would change the ledger
-    // inside its own free() (settleEndedBetweenPasses).
-    static_cast<void>(engine.passCommand_.yield());
+    // The buffers its captures held, for work that supersedes it. Settling
+    // here would change the ledger inside its own free()
+    // (settleEndedBetweenPasses).
+    static_cast<void>(engine.passCommand_.yield(true));
     return {.outcome = FreeOutcome::Met,
-            .nowBytes = releaseIdle(keepLaneStart),
+            .nowBytes = engine.model_.releaseIdleBuffers(keepLaneStart),
             .stateBuffers = victim.stateBuffers};
   case VictimKind::LaneStart:
-    if (const uint64_t bytes = releaseIdle(false))
+    if (const uint64_t bytes = engine.model_.releaseIdleBuffers(false))
       return {FreeOutcome::Met, bytes};
     return {};
   }
@@ -1420,7 +1422,7 @@ void Engine::suspendForGrowth(Request &active, uint64_t workEnd,
   ++counters_.resourceSuspensions;
 }
 
-void Engine::collectLandings(double) {
+void Engine::collectLandings(double now) {
   if (pending_)
     throw std::logic_error("memory landings collected while a command is in flight");
   if (cache_.pollTransfers()) {
@@ -1429,6 +1431,8 @@ void Engine::collectLandings(double) {
       static_cast<void>(cache_.writeThrough());
   }
   spillLanded(true);
+  if (idle() && now - idleSinceMilliseconds_ >= kIdleTrimMilliseconds)
+    static_cast<void>(model_.releaseIdleBuffers(true));
   governor().ledger().setLanes(laneDemandBytes(), highestLanePriority());
   governor().setReleased(weights_ && idle() && !weights_->held() && !weights_->restoring());
   // A host pass may spare the last paid reply until a request arrives.

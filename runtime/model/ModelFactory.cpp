@@ -66,6 +66,11 @@ TargetWeights readTarget(metal::MetalBackend &backend, const Inkling2LoopLayout 
   return loadInkling2LoopWeights(backend, layout, files);
 }
 
+TargetWeights readTarget(metal::MetalBackend &backend, const MuseGlimmerLayout &layout,
+                         const QwenTargetFiles &files) {
+  return loadMuseGlimmerWeights(backend, layout, files);
+}
+
 // A family's target, and a looped Qwen4's with its adapter.
 template <class Layout>
 TargetWeights readTarget(metal::MetalBackend &backend, WeightImages &, const ModelDescriptor &, const Layout &layout,
@@ -115,7 +120,8 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
         switch (descriptor.targetSource) {
         case TargetSource::Safetensors: {
           const auto plan = safetensorsTargetPlan(layout, descriptor.integerSchemes);
-          SafetensorsTargetLoader loader(backend, images, directory, plan, table, experts, options.weights);
+          SafetensorsTargetLoader loader(backend, images, directory, plan, table, experts, options.weights,
+                                         descriptor.oqh);
           return readTarget(backend, images, descriptor, layout, std::ref(loader));
         }
         case TargetSource::Gguf: {

@@ -205,6 +205,22 @@ class ComponentTest(unittest.TestCase):
             check.assert_not_called()
         self.assertEqual(self.hub.requests, [])
 
+    def test_an_earlier_releases_manifest_is_read_without_its_change_times(self):
+        # 1.8.2 also recorded each file's change time, which a manifest is
+        # read without (assembly.current_file_record): its files are not read
+        # again for their digests, and it is written as this release writes it.
+        adapter(self.repo)
+        selected = self.command("lora")[-1]
+        manifest = components._manifest(self.snapshot, "lora", "")
+        current = models.read_json(manifest)
+        former = {name: entry | {"ctime_ns": 1} for name, entry in current.items()}
+        hub._publish(manifest, json.dumps(former, sort_keys=True))
+        with mock.patch.object(
+            assembly, "_digest_of", side_effect=AssertionError("rehash")
+        ):
+            self.assertEqual(self.command("lora"), [selected])
+        self.assertEqual(models.read_json(manifest), current)
+
     def test_a_damaged_adapter_is_repaired_without_switching_revisions(self):
         adapter(self.repo / "de")
         source = REPO + ":de"

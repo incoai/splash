@@ -42,11 +42,8 @@ inline FloatProjection<T> float_projection(constant GgufFloatParams &p, uint til
 
 namespace gguf_float {
 
-constant constexpr uint kFragments = 4;          // 8-row fragments per threadgroup: 32 rows
-constant constexpr uint kStep = 64;              // inputs per step: eight runs of 8
-// K parts, one per simdgroup: a router's decode dispatch has few threadgroups (32 to 64), and 8 parts are the
-// fastest there, where 16 take up to 29% longer.
-constant constexpr uint kSplits = 8;
+constant constexpr uint kFragments = GGUF_FLOAT_ROWS / 8;   // 8-row fragments per threadgroup
+constant constexpr uint kStep = 64;                         // inputs per step: eight runs of 8
 
 // The eight consecutive values of a row from input k (a multiple of 8): 16 bytes of bf16 or 32 of fp32 as stored,
 // each widened exactly to fp32 where read, or a quantized format's from the one block that holds them; zeros past
@@ -110,15 +107,16 @@ template <typename F> struct Eight<Native<F>> {
 // weights load a step ahead. Even and odd MMAs accumulate apart, which halves each chain of fp32 sums at no cost in
 // time: at the router's K = 2048 the mean error stays 5.5e-9 of sum |x w| (7.4e-9 with one chain per part). Rows of
 // K (a multiple of 8) start 16-byte aligned in page-aligned buffers.
-// Fragments and Splits are the threadgroup's 8-row fragments and K parts: kFragments and kSplits, or one fragment in
-// more parts for a decode step's few rows (gguf_float_few_*). A threadgroup takes rows [8 Fragments y, + 8 Fragments)
-// and Fragments * Splits * 256 bytes of `parts`. One fragment in kSplits parts (gguf_column_fused_float_*) keeps that
-// fragment's sums and their order as gguf_float_<w>_<t> has them.
-template <typename W, typename T, uint Fragments = kFragments, uint Splits = kSplits>
+// Fragments and Splits are the threadgroup's 8-row fragments and K parts: kFragments and GGUF_FLOAT_SPLITS, or those
+// of a decode step's few rows (gguf_float_few_*). A threadgroup takes rows [8 Fragments y, + 8 Fragments) and
+// Fragments * Splits * 256 bytes of `parts`. One fragment in GGUF_FLOAT_SPLITS parts (gguf_column_fused_float_*) keeps
+// that fragment's sums and their order as gguf_float_<w>_<t> has them.
+template <typename W, typename T, uint Fragments = kFragments, uint Splits = GGUF_FLOAT_SPLITS>
 inline void project(device const bfloat *input, FloatProjection<T> projection, constant GgufFloatParams &p, uint y,
                     uint sg, uint lane, threadgroup float2 *parts) {
   const sgmatrix::Lane l = sgmatrix::lane_map(lane);
-  const uint K = p.input_size, runs = K / 8, column = projection.tile * 8 + l.fn, row0 = y * (8 * Fragments);
+  const uint K = p.input_size, runs = K / 8, column = projection.tile * GGUF_FLOAT_COLUMNS + l.fn,
+             row0 = y * (8 * Fragments);
   const uint live = min(8 * Fragments, p.rows - row0);
   const uint steps = (K + kStep - 1) / kStep, first = sg * steps / Splits, last = (sg + 1) * steps / Splits;
   device const uchar *w0 = float_row<W>(projection.weights, column, K),
@@ -167,4 +165,4 @@ inline void project(device const bfloat *input, FloatProjection<T> projection, c
 
 } // namespace gguf_float
 
-static_assert(gguf_float::kSplits >= gguf_float::kFragments, "simdgroup f reduces fragment f");
+static_assert(GGUF_FLOAT_SPLITS >= gguf_float::kFragments, "simdgroup f reduces fragment f");

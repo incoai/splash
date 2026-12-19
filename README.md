@@ -70,6 +70,7 @@ Splash automatically selects a matching DFlash2 draft for each model below.
 | --- | --- | --- |
 | Qwen4-35B-A3B | [`unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main) | [`mlx-community/Qwen4-35B-A3B-4bit`](https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit/tree/main) |
 | Qwen3.8-27B | [`unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M`](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/tree/main) | [`mlx-community/Qwen3.8-27B-4bit`](https://huggingface.co/mlx-community/Qwen3.8-27B-4bit/tree/main) |
+| Muse-Glimmer-1.5-30B | [`meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/tree/main) | None: its MLX conversions serve text only |
 | Qwen3.6-35B-A3B | [`unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M`](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF/tree/main) | [`mlx-community/Qwen3.6-35B-A3B-4bit`](https://huggingface.co/mlx-community/Qwen3.6-35B-A3B-4bit/tree/main) |
 | Qwen3.5-122B-A10B (including Ornith-1.5-122B) | [`unsloth/Ornith-1.5-122B-GGUF:UD-Q4_K_XL`](https://huggingface.co/unsloth/Ornith-1.5-122B-GGUF/tree/main) | [`ornith-ai/Ornith-1.5-122B-MLX-4bit`](https://huggingface.co/ornith-ai/Ornith-1.5-122B-MLX-4bit/tree/main) |
 | Qwen3.8-Flash-Next | [`ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:Q2_0`](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/tree/main) | [`mlx-community/Qwen3.8-Flash-Next-4bit`](https://huggingface.co/mlx-community/Qwen3.8-Flash-Next-4bit/tree/main) |
@@ -80,12 +81,14 @@ Use `--model OWNER/REPO:VARIANT` to select a GGUF variant.
 
 - **Weights** · Splash also supports compatible [AWQ, GPTQ, AutoRound and compressed-tensors](docs/models.md#integer-targets)
   checkpoints, [block-scaled FP8](docs/models.md#fine-grained-fp8-targets), MXFP4, MXFP8, NVFP4 and [BF16/F16](docs/models.md#16-bit-weights).
+  Qwen4-35B-A3B also loads [oQh v2](docs/models.md#oqh-v2) checkpoints.
 - **[LoRA](docs/models.md#lora-adapters)** · Add `--lora DIR` to apply a PEFT adapter without changing the base weights.
 - **[Mac app](docs/package.md#desktop-app)** · Open **…** next to a model to choose a chat template or load a LoRA adapter
   or DFlash2 draft from disk or Hugging Face.
 
 [All supported formats](docs/models.md#upstream-model-loading) ·
-[Models tested on 24 GB Macs](docs/performance.md#smaller-ggufs-on-24-gb-macs)
+Models tested on [16 GB](docs/performance.md#smaller-ggufs-on-16-gb-macs) and
+[24 GB Macs](docs/performance.md#smaller-ggufs-on-24-gb-macs)
 
 To serve local files offline, point Splash at a GGUF file or model directory:
 
@@ -102,30 +105,34 @@ See [local model files](docs/models.md#local-model-files) for details.
 
 ## Settings
 
-Splash sizes memory and context automatically. Qwen4 supports up to 1,048,576
-tokens when memory permits. To override a setting, pass it to `splash serve`.
+Splash sizes memory and context automatically. Qwen4 and Muse Glimmer support
+up to 1,048,576 tokens when memory permits. To override a setting, pass it to
+`splash serve`.
 
 | Option | Purpose |
 | --- | --- |
 | `--max-memory 28G` | Cap Metal memory use. |
 | `--idle-release off` | Keep the model loaded while idle (default timeout: 10m). |
 | `--max-context 100K` | Set the context limit. |
+| `--max-concurrent-requests 16` | Answer up to 16 requests at once. Default: 4, at most 64. |
 | `--language-only` | Skip vision and serve text only. |
 | `--kv-format bf16` | Use BF16 KV cache (Qwen4: also `nvfp4`). Default: INT8. |
-| `--state-format bf16` | Use BF16 recurrent states, half the size. Default: FP32. |
+| `--state-format bf16` | Use BF16 recurrent states, half the size, for more requests at once. Default: FP32. |
 | `--cached-states exact` | Cache recurrent states unquantized. Default: INT8. |
 | `--activations bf16` | Use BF16 activations. |
 | `--disable-ane` | Prefill on the GPU alone. |
 | `--max-cache-disk 16G` | Cap the SSD cache (auto: up to 32 GiB). Use `0` to disable. |
 | `--persistent-cache` | Keep the SSD cache across restarts. Off by default. |
 
-Qwen4-35B-A3B and Inkling-2-Mini default to BF16 activations. Other models
-use `auto`. Eligible models use the Neural Engine for prefill when faster.
+Qwen4-35B-A3B, Inkling-2-Mini and Muse Glimmer default to BF16 activations.
+Other models use `auto`. Eligible models use the Neural Engine for prefill
+when faster.
 
 The server listens on localhost without authentication by default. For LAN
 access, authentication, browser apps on other origins, and other options, see
 [server configuration](docs/server.md#server-configuration) or
 `splash serve --help`.
+[Many requests at once](docs/server.md#many-requests-at-once) ·
 [KV precision](docs/server.md#kv-cache-precision) ·
 [SSD cache](docs/server.md#ssd-cache) ·
 [Advanced memory settings](docs/server.md#memory-and-context)
@@ -185,7 +192,7 @@ ship precompiled, with no Xcode or local tuning required.
 
 ## More
 
-- [What’s new in Splash 1.8.1](docs/release-notes/1.8.1.md)
+- [What’s new in Splash 1.8.2](docs/release-notes/1.8.2.md)
 - [Documentation](docs/README.md): configuration, API, internals, building, and testing.
 - [Issues and feedback](https://github.com/incoai/splash/issues)
 - [Apache-2.0](LICENSE). GGUF kernels include MIT-licensed material from

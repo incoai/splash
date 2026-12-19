@@ -50,6 +50,9 @@ BlockIdentity blockImageIdentity(uint64_t blockBegin, uint32_t blockTokens,
     // The image's own size, where its grid pads past it, as the model's image cache keys it.
     if (const uint64_t content = (uint64_t{span.contentHeight} << 32) | span.contentWidth)
       lo = mix(lo, content), hi = mix(hi, ~content);
+    // A video's group's frames and pool, where they are not an image's.
+    if (span.frames != 1)
+      lo = mix(lo, (uint64_t{span.frames} << 32) | span.pool), hi = mix(hi, ~((uint64_t{span.frames} << 32) | span.pool));
     identity = {lo, hi};
   }
   return identity;
@@ -417,7 +420,16 @@ void KvCache::countState(uint64_t blockId, bool added, bool inUse) noexcept {
 }
 
 void KvCache::countRamState(uint64_t blockId, bool added, const TailUnits &units) noexcept {
-  // The state's tail, a bounded walk.
+  countTail(blockId, added, units, Pin::Ram);
+}
+
+void KvCache::countDiskState(uint64_t blockId, bool added, const TailUnits &units) noexcept {
+  countTail(blockId, added, units, Pin::Disk);
+}
+
+void KvCache::countTail(uint64_t blockId, bool added, const TailUnits &units, Pin pin) noexcept {
+  // A tail holds each block for its RAM or disk copy. Count the block
+  // once while either copy pins it.
   uint64_t id = blockId;
   for (uint32_t pinned = 0; id && pinned < windowPages_; ++pinned) {
     const auto tail = blocks_.find(id);
@@ -425,7 +437,8 @@ void KvCache::countRamState(uint64_t blockId, bool added, const TailUnits &units
       std::terminate();
     Block &entry = tail->second;
     const bool before = entry.windowPins || entry.copyPins;
-    added ? ++entry.windowPins : --entry.windowPins;
+    uint32_t &pins = pin == Pin::Ram ? entry.windowPins : entry.copyPins;
+    added ? ++pins : --pins;
     pinnedBlocks_ += (entry.windowPins || entry.copyPins) - before;
     reunit(entry, units);
     reindex(entry);
@@ -566,24 +579,6 @@ void KvCache::countStateInUse(uint64_t blockId, bool added) noexcept {
   });
 }
 
-void KvCache::countDiskState(uint64_t blockId, bool added, const TailUnits &units) noexcept {
-  // The tail's disk pins: its blocks' window parts are needed, or their
-  // units until those are written.
-  uint64_t id = blockId;
-  for (uint32_t pinned = 0; id && pinned < windowPages_; ++pinned) {
-    const auto tail = blocks_.find(id);
-    if (tail == blocks_.end())
-      std::terminate();
-    Block &entry = tail->second;
-    const bool before = entry.windowPins || entry.copyPins;
-    added ? ++entry.copyPins : --entry.copyPins;
-    pinnedBlocks_ += (entry.windowPins || entry.copyPins) - before;
-    reunit(entry, units);
-    reindex(entry);
-    id = entry.parent;
-  }
-}
-
 bool KvCache::unwrittenUnit(const Block &entry) const noexcept {
   return unitLeaving(entry) && entry.transfer == Transfer::None;
 }
@@ -706,9 +701,13 @@ KvCache::Reasons KvCache::reasons(const Block &entry, const std::array<uint32_t,
   for (size_t each = 0; each < kKeeps; ++each)
     if (children[each])
       result.keeps |= keepBit(static_cast<Keep>(each));
-  // The chains a reclaim keeps count no page from one a request holds up.
-  if (active)
-    result.keeps &= static_cast<Keeps>(~kChainKeeps);
+  // A request holds this page and its prefix. Busy alone excludes every
+  // one of them from reclaim. Keep the other reasons local until the page
+  // goes idle: pageActivity recomputes them from the state and children.
+  if (active) {
+    result.keeps = keepBit(Keep::Busy);
+    result.needed = false;
+  }
   if (resident) {
     result.counted =
         keepCount(entry.form, !entry.window.empty(), result.keeps, !active && entry.transfer == Transfer::None);

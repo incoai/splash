@@ -2,23 +2,40 @@
 
 #include "metal/abi/PagedAttention.h"
 #include "metal/kernels/common/kv_paging.h"
+#include "metal/kernels/common/lane_table.h"
 #include <metal_stdlib>
 
 using namespace metal;
 
-// A dispatch's sequences (SplashAttentionParams) are in tile order: the one
-// that holds the dispatch's tile `tile` is the last whose first tile is at
-// most it. A sequence's place among them names its page table among the
-// dispatch's bindings (SPLASH_LANE_BINDING) and its entry of the command's
-// layout. The lookup is seven selects over every entry, not a loop to
-// params.sequences: a tile whose sequence such a loop found ran its page loop
-// up to a quarter slower (the 64-fused-row tiles of two KV heads).
+// The dispatch sequence (SplashAttentionParams) that holds the dispatch's
+// tile `tile`, as the host lists it. A sequence's place among them, offset by
+// first_sequence, names its page table (splash_attention_page_table) and its
+// entry of the command's layout. The lookup is one read, the same at any
+// width: a tile whose sequence a loop to params.sequences found ran its page
+// loop up to a quarter slower (the 64-fused-row tiles of two KV heads), and a
+// search of halving steps, each read waiting for the one before, ran the
+// reduce slower at four and eight sequences. A select over every entry's
+// first tile, whose count grows with the width, ran the reduce of one
+// sequence with a short history faster.
 inline uint splash_attention_sequence_of_tile(constant SplashAttentionParams &params, uint tile) {
-  uint sequence = 0;
-#pragma unroll
-  for (uint s = 1; s < SPLASH_MAXIMUM_BATCH_WIDTH; ++s)
-    sequence = s < params.sequences && tile >= params.sequence[s].first_tile ? s : sequence;
-  return sequence;
+  return params.tile_sequence[tile];
+}
+
+// Which of its part's history splits place `p` of a dense dispatch is
+// (SplashAttentionSplits). It is read through a float, which hides from the
+// compiler that it is a byte: compiled with its range known, the page loops of
+// 64 fused rows over bf16 queries (the 35B's and the 122B's tiles) took 1-5%
+// longer on a 32-core M5 Max.
+inline uint splash_attention_split_index(constant SplashAttentionSplits &splits, uint p) {
+  return uint(float(splits.index[p]) + 0.5f);
+}
+
+// Dispatch sequence s's page table: entry first_sequence + s of the
+// command's page tables, a lane table of a page table a sequence
+// (ops::PagedAttention), one table for all of a plan's dispatches.
+inline device const SplashKvPage *splash_attention_page_table(constant ulong *page_tables,
+                                                              constant SplashAttentionParams &params, uint s) {
+  return splash_lane_buffer<const SplashKvPage>(page_tables, params.first_sequence + s);
 }
 
 // Whether a sequence's row bound, staging and pages, and the layer the
