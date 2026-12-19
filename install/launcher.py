@@ -752,6 +752,7 @@ def coding_client(args):
         client_args=args.client_args,
         client_version=client_version,
         later_system=args.command == "pi" and _renders_later_system(args.port),
+        reasoning=models[0].get("reasoning"),
     )
     diagnostics.print_line(
         f"Starting {args.command}: {model} · {context:,} context tokens"

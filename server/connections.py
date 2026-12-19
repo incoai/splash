@@ -534,7 +534,7 @@ class RequestBodyReservation:
             job.retained_input,
             job.response_format,
             policy.schemas if policy else None,
-            policy.namespaces if policy else None,
+            policy.responses_tools if policy else None,
             job.stop_sequences,
         )
         retained = [value for value in retained if value]

@@ -487,9 +487,15 @@ def split_order(names, split):
             )
         parts[number] = (int(match.group(2)), name)
     counts = {count for count, _ in parts.values()}
-    if len(counts) != 1 or sorted(parts) != list(range(1, counts.pop() + 1)):
+    if len(counts) != 1 or any(not 1 <= n <= count for n, (count, _) in parts.items()):
         raise models.ModelError(f"{split} is incomplete: " + ", ".join(sorted(names)))
-    return [parts[number][1] for number in sorted(parts)]
+    count = counts.pop()
+    if missing := [str(n) for n in range(1, count + 1) if n not in parts]:
+        raise models.ModelError(
+            f"{split} is incomplete: of its {count} parts it lacks "
+            f"{', '.join(missing)}; found " + ", ".join(sorted(names))
+        )
+    return [parts[n][1] for n in range(1, count + 1)]
 
 
 def select_vision(repo, family):
@@ -1805,7 +1811,7 @@ def publish(
         if replaced and assembly.is_held(link.resolve()):
             for snapshot, repo_id in replaced:
                 hub.pin(snapshot, repo_id, link.resolve())
-        published = assembly.build(models_root, record, files)
+        published = assembly.build(models_root, record, files, current=link)
         if base is None and previous and link.resolve() != published:
             # An update must not leave a component selection pinning the old
             # weights forever. Running servers retain their own assemblies.

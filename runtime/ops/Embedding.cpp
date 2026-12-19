@@ -43,7 +43,7 @@ void Embedding::add(metal::CommandGraph &graph, metal::MetalBuffer tokens,
     return;
   }
   graph.add(std::string("gguf_embed_") + format.name, {std::move(tokens), stored.rows, std::move(output)}, params,
-            {(rows * table.inputSize + 255) / 256, 1, 1}, {256, 1, 1});
+            {(uint64_t{rows} * table.inputSize + 255) / 256, 1, 1}, {256, 1, 1});
 }
 
 void Embedding::addDraftMaskRows(metal::CommandGraph &graph, metal::MetalBuffer mask, metal::MetalBuffer rows,

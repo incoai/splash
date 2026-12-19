@@ -634,7 +634,7 @@ private:
   // or a message gate, which widen BF16 rows to the fp32 values F32 rows
   // hold), in the type it reads them in (floatRowsType): BF16 as stored, and
   // F32 as BF16 rows where every value is a BF16 value (lossless, half the
-  // bytes, the same outputs where the tile is unchanged: selectFloatTile takes
+  // bytes, the same outputs where the tile is unchanged: selectFloatPlan takes
   // the accelerator's tile from fewer half tiles a core for BF16 rows, so some
   // prefill chunks change tile), else as stored. `narrows` false keeps F32 as
   // stored (a call of message gates that mixes formats).

@@ -2,7 +2,7 @@
 #include "metal/abi/NgramEmbedding.h"
 #include "metal/kernels/common/activation.h"
 #include "metal/kernels/common/hyper_streams.h"
-#include "metal/kernels/common/lane_bindings.h"
+#include "metal/kernels/common/lane_table.h"
 #include "metal/kernels/common/rms_inverse.h"
 #include "metal/kernels/common/verify_tree.h"
 
@@ -89,37 +89,32 @@ kernel void ngram_embedding_gate(device const bfloat *key [[buffer(0)]],
 // prompt chunk's sequences, or a verify step's lanes), threadgroup (row,
 // channel group, sequence) of sequence s's rows its entry of the command's
 // layout: tap k of channel c (taps[c][k]) reads the input (taps - 1 - k) *
-// dilation rows back, before the sequence's first row from its history
-// (history_in s); silu of the sum and the gated values are added to the
-// streams. With write_history, the sequence's history after its rows
-// (history_out s). A verify block's rows (p.tree, a row's place in `tree`)
-// count back along their paths; a prompt's bind another buffer for the
-// tree, which they do not read. A row past its sequence's rows and history,
-// or a sequence whose rows run past the command's, writes nothing.
+// dilation rows back, before the sequence's first row from its history;
+// silu of the sum and the gated values are added to the streams. With
+// write_history, the sequence's history after its rows. A verify block's rows
+// (p.tree, a row's place in `tree`) count back along their paths; a prompt's
+// bind another buffer for the tree, which they do not read. A row past its
+// sequence's rows and history, or a sequence whose rows run past the
+// command's, writes nothing. `lanes` holds each sequence's history before its
+// rows, then with write_history its history after them.
 kernel void ngram_embedding_conv(device const bfloat *input [[buffer(0)]],
-                                 device const bfloat *history_in0 [[buffer(1)]],
-                                 device const bfloat *history_in1 [[buffer(2)]],
-                                 device const bfloat *history_in2 [[buffer(3)]],
-                                 device const bfloat *history_in3 [[buffer(4)]], device const bfloat *history_in4 [[buffer(5)]], device const bfloat *history_in5 [[buffer(6)]], device const bfloat *history_in6 [[buffer(7)]], device const bfloat *history_in7 [[buffer(8)]],
-                                 device bfloat *history_out0 [[buffer(9)]],
-                                 device bfloat *history_out1 [[buffer(10)]],
-                                 device bfloat *history_out2 [[buffer(11)]],
-                                 device bfloat *history_out3 [[buffer(12)]], device bfloat *history_out4 [[buffer(13)]], device bfloat *history_out5 [[buffer(14)]], device bfloat *history_out6 [[buffer(15)]], device bfloat *history_out7 [[buffer(16)]],
-                                 device const float *taps [[buffer(17)]],
-                                 device const float *gated [[buffer(18)]],
-                                 device float *streams [[buffer(19)]],
-                                 device const SplashLaneRows *layout [[buffer(20)]],
-                                 device const SplashTreeRow *tree [[buffer(21)]],
-                                 constant NgramEmbeddingParams &p [[buffer(22)]],
+                                 device const float *taps [[buffer(1)]],
+                                 device const float *gated [[buffer(2)]],
+                                 device float *streams [[buffer(3)]],
+                                 device const SplashLaneRows *layout [[buffer(4)]],
+                                 device const SplashTreeRow *tree [[buffer(5)]],
+                                 constant NgramEmbeddingParams &p [[buffer(6)]],
+                                 constant ulong *lanes [[buffer(7)]],
                                  uint3 group [[threadgroup_position_in_grid]],
                                  uint tid [[thread_index_in_threadgroup]]) {
   const uint width = p.streams * p.hidden;
   const uint c = group.y * kRowThreads + tid, row = group.x, s = group.z;
-  if (c >= width || s >= min(p.sequences, SPLASH_MAXIMUM_BATCH_WIDTH)) return;
+  if (c >= width || s >= p.sequences) return;
   const SplashLaneRows rows = layout[s];
   if (ulong(rows.first) + rows.rows > p.rows) return;
+  const uint sets = 1 + p.write_history;
   device const bfloat *sequence = input + ulong(rows.first) * width;
-  device const bfloat *history_in = SPLASH_LANE_BINDING(s, history_in0, history_in1, history_in2, history_in3, history_in4, history_in5, history_in6, history_in7);
+  device const bfloat *history_in = splash_lane_buffer<const bfloat>(lanes, s, sets, 0);
   const int history = int((p.taps - 1) * p.dilation);
   const auto at = [&](int t) -> float {
     return t >= 0 ? float(sequence[ulong(t) * width + c]) : float(history_in[ulong(history + t) * width + c]);
@@ -140,8 +135,7 @@ kernel void ngram_embedding_conv(device const bfloat *input [[buffer(0)]],
     // Rows past the sequence's write its history: row rows + j holds row
     // rows - history + j.
     const int j = int(row - rows.rows);
-    device bfloat *history_out = SPLASH_LANE_BINDING(s, history_out0, history_out1, history_out2, history_out3, history_out4, history_out5, history_out6, history_out7);
-    history_out[ulong(j) * width + c] = bfloat(at(int(rows.rows) - history + j));
+    splash_lane_buffer<bfloat>(lanes, s, sets, 1)[ulong(j) * width + c] = bfloat(at(int(rows.rows) - history + j));
   }
 }
 
@@ -179,47 +173,38 @@ kernel void ngram_embedding_history(device const bfloat *input [[buffer(0)]],
 // The history after each lane's accepted path of its verify block, a row
 // mask the GPU wrote (acceptance's retained rows, paths[l]) of the lane's
 // rows its entry of the step's layout holds: threadgroup (j, y, lane), from
-// the lane's history before (history_in l) to its history after
-// (history_out l). A fold (p.fold_rows) takes the path's first p.fold_rows
-// rows alone, the history the commit writes where the lane retained exactly
-// those, and a path of fewer leaves its history_out as it was. A lane whose
-// rows run past the step's writes nothing.
+// the lane's history before to its history after, its two entries of
+// `lanes`. A fold (p.fold_rows) takes the path's first p.fold_rows rows
+// alone, the history the commit writes where the lane retained exactly
+// those, and a path of fewer leaves its history after as it was. A lane
+// whose rows run past the step's writes nothing.
 kernel void ngram_embedding_commit(device const bfloat *input [[buffer(0)]],
-                                   device const bfloat *history_in0 [[buffer(1)]],
-                                   device const bfloat *history_in1 [[buffer(2)]],
-                                   device const bfloat *history_in2 [[buffer(3)]],
-                                   device const bfloat *history_in3 [[buffer(4)]], device const bfloat *history_in4 [[buffer(5)]], device const bfloat *history_in5 [[buffer(6)]], device const bfloat *history_in6 [[buffer(7)]], device const bfloat *history_in7 [[buffer(8)]],
-                                   device bfloat *history_out0 [[buffer(9)]],
-                                   device bfloat *history_out1 [[buffer(10)]],
-                                   device bfloat *history_out2 [[buffer(11)]],
-                                   device bfloat *history_out3 [[buffer(12)]], device bfloat *history_out4 [[buffer(13)]], device bfloat *history_out5 [[buffer(14)]], device bfloat *history_out6 [[buffer(15)]], device bfloat *history_out7 [[buffer(16)]],
-                                   device const uint *paths [[buffer(17)]],
-                                   device const SplashLaneRows *layout [[buffer(18)]],
-                                   constant NgramEmbeddingParams &p [[buffer(19)]],
+                                   device const uint *paths [[buffer(1)]],
+                                   device const SplashLaneRows *layout [[buffer(2)]],
+                                   constant NgramEmbeddingParams &p [[buffer(3)]],
+                                   constant ulong *lanes [[buffer(4)]],
                                    uint3 group [[threadgroup_position_in_grid]],
                                    uint tid [[thread_index_in_threadgroup]]) {
   const uint lane = group.z;
-  if (lane >= min(p.sequences, SPLASH_MAXIMUM_BATCH_WIDTH)) return;
+  if (lane >= p.sequences) return;
   const SplashLaneRows rows = layout[lane];
   if (ulong(rows.first) + rows.rows > p.rows) return;
   const uint path = paths[lane], retained = popcount(path);
   const uint taken = p.fold_rows ? p.fold_rows : retained;
   if (taken > retained) return;
   ngram_history_rows(input + ulong(rows.first) * p.streams * p.hidden,
-                     SPLASH_LANE_BINDING(lane, history_in0, history_in1, history_in2, history_in3, history_in4, history_in5, history_in6, history_in7),
-                     SPLASH_LANE_BINDING(lane, history_out0, history_out1, history_out2, history_out3, history_out4, history_out5, history_out6, history_out7), p,
-                     taken, path, group.xy, tid);
+                     splash_lane_buffer<const bfloat>(lanes, lane, 2, 0), splash_lane_buffer<bfloat>(lanes, lane, 2, 1),
+                     p, taken, path, group.xy, tid);
 }
 
 // The table rows of each lane's rows of a verify step (model/Qwen4Steps.cpp
 // qwen4PleRows on the CPU): heads of the 2- to ngram-gram hashes of the row's
 // token and those before it on its path, cut at EOS or the sequence's start.
 // A thread per row of the step (of whole threadgroups, whose threads past the
-// step's rows write nothing): its lane is the last whose first row is at most
-// it. A row of no lane, past that lane's rows (VerifyRowsParams), takes
-// the table rows of lane 0's anchor, whose token it carries: rows of the
-// table, which the step's PLE gathers by them, and the same rows, which a
-// streamed table stages once.
+// step's rows write nothing). A row of no lane (VerifyRowsParams) takes the
+// table rows of lane 0's anchor, whose token it carries: rows of the table,
+// which the step's PLE gathers by them, and the same rows, which a streamed
+// table stages once.
 kernel void ngram_embedding_hash(device const uint *tokens [[buffer(0)]],
                                  device const SplashTreeRow *tree [[buffer(1)]],
                                  device const SplashLaneRows *lane_rows [[buffer(2)]],
@@ -228,12 +213,9 @@ kernel void ngram_embedding_hash(device const uint *tokens [[buffer(0)]],
                                  constant NgramHashParams &p [[buffer(5)]],
                                  uint index [[thread_position_in_grid]]) {
   if (index >= p.rows) return;
-  uint lane = 0;
-  for (uint l = 1; l < min(p.lanes, uint(SPLASH_MAXIMUM_BATCH_WIDTH)); ++l)
-    lane = index >= lane_rows[l].first ? l : lane;
-  // The row hashed; the difference wraps for a row before lane 0's.
-  uint at = index;
-  if (index - lane_rows[lane].first >= lane_rows[lane].rows) {
+  // The row hashed and its lane.
+  uint lane = splash_lane_of_row(lane_rows, p.lanes, index), at = index;
+  if (lane == ~0u) {
     lane = 0;
     at = lane_rows[0].first;
   }

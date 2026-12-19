@@ -148,6 +148,9 @@ void testServerCommandLines(const char *path) {
          read.maxCacheDisk = {.bytes = 5 * kGiB};
          read.decodeShare = 0.0;
        }},
+      {"decode_gap", [](NativeArguments &read) { read.decodeGapMilliseconds = 250.0; }},
+      {"decode_gap_most", [](NativeArguments &read) { read.decodeGapMilliseconds = 30000.0; }},
+      {"decode_gap_default", [](NativeArguments &read) { read.decodeGapMilliseconds = 500.0; }},
       {"gpu_share", [](NativeArguments &read) { read.gpuSharePercent = 60; }},
       {"gpu_share_default", [](NativeArguments &read) { read.gpuSharePercent = 100; }},
       {"image_patches", [](NativeArguments &read) { read.maxImagePatches = 4096; }},
@@ -166,7 +169,7 @@ void testServerCommandLines(const char *path) {
       // names the value, so a change of the engine's default fails it.
       {"verify_rows_auto", [](NativeArguments &read) { read.verifyRows = model::VerifyRows::Auto; }},
       {"activations_auto", [](NativeArguments &read) { read.int8Activations = ops::Int8Activations::On; }},
-      {"max_concurrent_requests", [](NativeArguments &read) { read.lanes = 8; }},
+      {"max_concurrent_requests", [](NativeArguments &read) { read.lanes = 64; }},
       {"max_concurrent_requests_default", [](NativeArguments &read) { read.lanes = 4; }},
       {"kv_format_default", [](NativeArguments &read) { read.kvFormat = kv::Format::Int8; }},
       {"state_format_default",
@@ -223,7 +226,8 @@ void testServerCommandLines(const char *path) {
            read.persistentCache == meant.persistentCache && read.cacheRoot == meant.cacheRoot &&
            read.kvFormat == meant.kvFormat && read.stateFormat == meant.stateFormat &&
            read.exactCachedStates == meant.exactCachedStates &&
-           read.decodeShare == meant.decodeShare && read.gpuSharePercent == meant.gpuSharePercent &&
+           read.decodeShare == meant.decodeShare && read.decodeGapMilliseconds == meant.decodeGapMilliseconds &&
+           read.gpuSharePercent == meant.gpuSharePercent &&
            read.maxImagePatches == meant.maxImagePatches &&
            read.idleReleaseSeconds == meant.idleReleaseSeconds &&
            read.preventIdleSleep == meant.preventIdleSleep &&
@@ -332,6 +336,8 @@ void testRefusals() {
   for (const char *share : {"-1", "nan", "inf", "half"})
     refuses({"auto", "auto", "--decode-share", share},
             "--decode-share requires a nonnegative number");
+  for (const char *gap : {"0", "-250", "nan", "inf", "soon", "", "37.5", "30001", "1e300", "1e-300", "5e-324"})
+    refuses({"auto", "auto", "--decode-gap", gap}, "--decode-gap requires whole milliseconds in [1, 30000]");
   for (const char *percent : {"49", "10", "9", "101", "0", "60.5", "-60", ""})
     refuses({"auto", "auto", "--gpu-share", percent}, "--gpu-share requires a percent in [50, 100]");
   for (const uint32_t percent : {50U, 75U, 100U})
@@ -352,9 +358,9 @@ void testRefusals() {
     refuses({"auto", "auto", "--activations", value}, "--activations requires auto or bf16");
   for (const char *value : {"q8", "published", "16", "AUTO", "bf16", ""})
     refuses({"auto", "auto", "--weights", value}, "--weights requires original or auto");
-  for (const char *requests : {"0", "9", "-1", "eight", ""})
+  for (const char *requests : {"0", "65", "-1", "eight", ""})
     refuses({"auto", "auto", "--max-concurrent-requests", requests},
-            "--max-concurrent-requests requires an integer in [1, 8]");
+            "--max-concurrent-requests requires an integer in [1, 64]");
   for (const char *rows : {"budget", "every", "ALL", ""})
     refuses({"auto", "auto", "--verify-rows", rows}, "--verify-rows requires auto or all");
   // The server passes bytes, auto or off.

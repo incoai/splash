@@ -3,8 +3,9 @@
 // The engine's one pool of SSD readers, which RuntimeResources owns: the
 // stores of the weights that stay in their source files and are read as
 // steps need them (model::ExpertStore, model::SparseRowStore) read on them,
-// and so does whatever else reads the SSD for a step. Batches of tasks, each
-// reading into memory of its own.
+// and so does whatever else reads the SSD for a step, and the disk tier's
+// readings of its volume (engine::DiskSpace). Batches of tasks, each reading
+// into memory of its own.
 //
 // A batch either runs now (run, runBatch, finish), on the calling thread and every
 // reader, ahead of every background batch, because a step waits for it; or

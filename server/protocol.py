@@ -336,7 +336,10 @@ class RequestFrame:
     absolute_deadline_unix_micros: int
     remaining_deadline_micros: int
     logical_max_output_tokens: int
-    prompt_tokens: tuple[int, ...]
+    # Its uint32 words ("I"), the form the server keeps a prompt in from its
+    # tokenization on, which the frame copies as they are: a prompt runs to a
+    # million tokens.
+    prompt_tokens: array.array
     sampling: SamplingParameters
     seed: int
     constraint: ConstraintMode
@@ -803,14 +806,6 @@ def _words(values: object, label: str) -> array.array:
     """A tuple of uint32 words as an array, laid out as the frame carries them."""
     if type(values) is not tuple:
         raise ValueError(f"{label} must be a tuple of uint32 values")
-    # Prompts run to a million words, so accept the common valid case in C:
-    # the array refuses an int outside uint32. Anything else falls through to
-    # the per-word check for its exact error.
-    if set(map(type, values)) == {int}:
-        try:
-            return array.array("I", values)
-        except OverflowError:
-            pass
     return array.array("I", (_u32(value, f"{label} element") for value in values))
 
 
@@ -925,9 +920,9 @@ def _image_spans_check(request: RequestFrame, prompt_tokens: int) -> None:
 
 def _validated_request(
     request: RequestFrame,
-) -> tuple[array.array, array.array, tuple, array.array]:
+) -> tuple[array.array, array.array, tuple, array.array, array.array]:
     """The request's prompt and score words as uint32 arrays, its float32
-    sampling block and its thinking end words, each checked once; raises a
+    sampling block and its thinking end and start words, checked once; raises a
     ProtocolError with the first rule the request breaks."""
     try:
         request_id = _u64(request.request_id, "request id")
@@ -957,7 +952,9 @@ def _validated_request(
         _fail_request(IssueCode.INVALID_DEADLINE, str(error), request_id)
     try:
         output_tokens = _u32(request.logical_max_output_tokens, "logical max output")
-        prompt = _words(request.prompt_tokens, "prompt tokens")
+        prompt = request.prompt_tokens
+        if type(prompt) is not array.array or prompt.typecode != "I":
+            raise ValueError("prompt tokens must be an array of uint32 values")
         scores = _words(request.score_tokens, "score tokens")
         if scores:
             if output_tokens:

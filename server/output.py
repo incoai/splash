@@ -1,6 +1,7 @@
 """Incremental model-output parsing, output blocks and final answer
 validation."""
 
+import bisect
 import functools
 import re
 import threading
@@ -18,6 +19,7 @@ from .tool_schema import (
     MAX_NAME_LENGTH,
     NAME_SPACE,
     ParameterTypes,
+    ToolPolicy,
     is_tag_name,
 )
 
@@ -63,22 +65,70 @@ def _spelling(tags):
     return re.compile("|".join(map(re.escape, sorted(tags, key=len, reverse=True))))
 
 
-def mark_spelled_tags(text, tags):
-    """`text`, which the model wrote with tokens other than the tags', with
-    each of `tags` it spells marked (SPELLED_TAG_MARK after the tag's first
-    character), split before its longest end that may begin one of them,
-    which more text may complete."""
-    if not tags:
-        return text, ""
-    marked = _spelling(tuple(tags)).sub(
-        lambda match: match[0][0] + SPELLED_TAG_MARK + match[0][1:], text
-    )
-    return hold_partial(marked, *tags)
+def _with_marks(text, marks):
+    """`text` with SPELLED_TAG_MARK before each of the offsets `marks`, in
+    order."""
+    pieces, at = [], 0
+    for mark in marks:
+        pieces += [text[at:mark], SPELLED_TAG_MARK]
+        at = mark
+    return "".join([*pieces, text[at:]])
+
+
+class TagMarker:
+    """The output's text as its readers take it, as it arrives in pieces:
+    each of `tags` that the model spelled with tokens other than the tag's
+    own marked (SPELLED_TAG_MARK after the tag's first character). An end
+    that may begin a tag is held for the text that decides it; a tag's own
+    token lets it out marked, as text after the tag, which a reader may join
+    to it where it drops the tag (a frame of the answer's text), cannot
+    complete it. It keeps where it set each mark, so that a span of the text
+    reads as the readers read it (marked)."""
+
+    def __init__(self, tags):
+        self.tags = tuple(tags)
+        self.held = ""
+        # The text let out, unmarked, and the offsets into it each mark was
+        # set before, in order.
+        self.length = 0
+        self.marks = []
+
+    def put(self, text, tag=False):
+        """What the output's next piece lets out, marked: `text`, the text of
+        a tag's own token where `tag`, after the end held before it."""
+        held, self.held = self.held, ""
+        text = held + text
+        if tag or not self.tags:
+            marks = [1] if held else []
+        else:
+            marks = [match.start() + 1 for match in _spelling(self.tags).finditer(text)]
+            text, self.held = hold_partial(text, *self.tags)
+        return self._let_out(text, marks)
+
+    def flush(self):
+        """The end held at the output's end, as it is."""
+        text, self.held = self.held, ""
+        return self._let_out(text, [])
+
+    def _let_out(self, text, marks):
+        self.marks += [self.length + mark for mark in marks]
+        self.length += len(text)
+        return _with_marks(text, marks)
+
+    def marked(self, text, start, stop):
+        """The span from `start` to `stop` of `text`, the text let out, as it
+        was let out: with the marks set between its characters or after its
+        last one."""
+        first = bisect.bisect_right(self.marks, start)
+        last = bisect.bisect_right(self.marks, stop)
+        return _with_marks(
+            text[start:stop], [mark - start for mark in self.marks[first:last]]
+        )
 
 
 def unmark(value):
-    """`value` without the marks mark_spelled_tags sets: a text, or the texts
-    of a tool call or of one of its deltas."""
+    """`value` without the marks TagMarker sets: a text, or the texts of a
+    tool call or of one of its deltas."""
     if isinstance(value, str):
         return value.replace(SPELLED_TAG_MARK, "")
     if isinstance(value, dict):
@@ -149,9 +199,11 @@ class ReasoningSplitter:
     think_open that starts the output, which is dropped; where the format's
     reasoning returns after text (reasoning_returns), each think_open in the
     answer starts it again. It ends at the format's think_close, which is
-    dropped too, and where a call may follow (tool_calls) and a call's
-    opening ends it (chat_format.calls_end_reasoning), at a call's opening,
-    which begins the answer. The tags that frame the answer's text
+    dropped too. Where a call may follow (tool_calls) and the model may open
+    one in its reasoning (chat_format.calls_in_reasoning), a call's opening
+    interrupts it (interrupted): the rest of the output, from the call on, is
+    the answer's, in which the projector reads the call and the reasoning
+    that goes on after it. The tags that frame the answer's text
     (text_frames, text_close) are dropped from it, and where they are, a
     call, from its call_tag through its call_close, is the answer's as it is
     written, for the projector to read. Where the frames and think_open
@@ -183,9 +235,12 @@ class ReasoningSplitter:
         self.separator = False
         self.ends = (
             (self.think_close, chat_format.call_syntax.call_open)
-            if tool_calls and chat_format.calls_end_reasoning
+            if tool_calls and chat_format.calls_in_reasoning
             else (self.think_close,)
         )
+        # Whether the last put() met a call's opening in the reasoning, with
+        # which the content it returned begins.
+        self.interrupted = False
         # The tags the answer holds that are not its text: those that frame
         # its text, think_open where reasoning returns after text, and a
         # call's call_tag where the answer's text is framed, whose call stays
@@ -214,6 +269,7 @@ class ReasoningSplitter:
                 self.content_tags += (self.call_tag,)
 
     def put(self, text):
+        self.interrupted = False
         if self.opening:
             self.pending += text
             if len(self.pending) < len(self.think_open) and self.think_open.startswith(
@@ -245,6 +301,7 @@ class ReasoningSplitter:
             self.pending = ""
             self.reasoning = False
             self.separator = marker == self.think_close
+            self.interrupted = not self.separator
             output = [("reasoning_content", reasoning)] if reasoning else []
             return output + self._content(content)
         ready, self.pending = hold_partial(self.pending, *self.ends)
@@ -433,7 +490,9 @@ class StreamingToolCallProjector:
     as string alone, or untyped, streams as written; any other converts at
     its end (convert_value). Text outside calls streams as it arrives, and the
     reasoning's close there (think_close) is dropped: a model may write one
-    again after its reasoning has ended, or with thinking off.
+    again after its reasoning has ended, or with thinking off. Text after a
+    call the model opened in its reasoning (reasoning) is the reasoning's, as
+    ("reasoning_content", text) events, until that close.
 
     Without a tool policy the output has no calls: a call's opening is text,
     and the projector only drops the reasoning's closes, so that every
@@ -480,6 +539,18 @@ class StreamingToolCallProjector:
         self.syntax = syntax
         # The close of the chat format's reasoning, dropped where text holds it.
         self.think_close = think_close
+        # Whether the text outside calls is reasoning: the model opened a call
+        # in a think block it has not closed (put). A call that is not
+        # returned, and an opening that names no function, end it: they read
+        # as content, and so does what follows them, so that no output without
+        # a call hides its answer in its reasoning.
+        self.reasoning = False
+        # Its last whitespace, in the pieces it came in, sent with more of its
+        # text and dropped before its close, as whitespace around calls is.
+        self.reasoning_space = []
+        # Whether the newlines after its close are still to be dropped
+        # (ReasoningSplitter.separator).
+        self.separator = False
         self.text_tags = (
             (syntax.call_open, think_close) if policy is not None else (think_close,)
         )
@@ -512,6 +583,22 @@ class StreamingToolCallProjector:
         self.streamed_count = 0
         self.text_visible = policy is None
         self.closed_calls = []
+
+    def _emit_text(self, value, events):
+        """Text outside calls, as the reasoning's or the answer's."""
+        if self.reasoning:
+            text = value.rstrip()
+            if text:
+                said = "".join([*self.reasoning_space, text])
+                events.append(("reasoning_content", said))
+                self.reasoning_space = []
+            if len(text) < len(value):
+                self.reasoning_space.append(value[len(text) :])
+            return
+        if self.separator:
+            value = value.lstrip("\n")
+            self.separator = not value
+        self._emit_content(value, events)
 
     def _emit_content(self, value, events):
         if not value:
@@ -577,6 +664,7 @@ class StreamingToolCallProjector:
         """An opening that names no function, and the text after it, as
         content: nothing of a call has streamed yet."""
         self.state = "content"
+        self.reasoning = False
         self.call_start = None
         self.call_id = self.function_name = self.written_name = None
         self._emit_content(self.syntax.call_open + name, events)
@@ -736,6 +824,7 @@ class StreamingToolCallProjector:
             self.call_start = None
         else:
             self.rejected_call = self.call_start
+            self.reasoning = False
         self.call_id = None
         self.function_name = None
         self.written_name = None
@@ -766,7 +855,10 @@ class StreamingToolCallProjector:
         self.pending = self.pending[index if keep else index + len(end) :]
         return name
 
-    def put(self, text):
+    def put(self, text, interrupted=False):
+        """The events of `text`, which begins with a call the model opened in
+        its reasoning where `interrupted` (ReasoningSplitter.interrupted)."""
+        self.reasoning = self.reasoning or interrupted
         if self.call_start is None and self.rejected_call is None:
             # Outside a call only the text not yet read is kept.
             self.text = self.pending
@@ -792,13 +884,16 @@ class StreamingToolCallProjector:
                 start, tag = self._next_tag(*self.text_tags)
                 if tag is None:
                     ready, self.pending = hold_partial(self.pending, *self.text_tags)
-                    self._emit_content(ready, events)
+                    self._emit_text(ready, events)
                     break
-                self._emit_content(self.pending[:start], events)
+                self._emit_text(self.pending[:start], events)
                 if tag != self.think_close:
                     # A call's opening, the other tag.
                     self.call_start = self._consumed() + start
                     self.state = "name"
+                    self.separator = False
+                elif self.reasoning:
+                    self.reasoning, self.separator = False, True
                 self.pending = self.pending[start + len(tag) :]
                 continue
             if self.state == "name":
@@ -1004,7 +1099,10 @@ class StreamingToolCallProjector:
                 and any(tag.startswith(self.pending) for tag in self.text_tags)
             )
         ):
-            self.content_fragments.append(self.pending)
+            if self.reasoning:
+                self._emit_text(self.pending, events)
+            else:
+                self.content_fragments.append(self.pending)
         elif self.closed_calls or cut_call:
             # Whitespace held after the last text only framed the calls.
             del self.content_fragments[self.streamed_count :]
@@ -1021,6 +1119,38 @@ class StreamingToolCallProjector:
         if unsent := content[len(streamed) :]:
             events.append(("content", unsent))
         return content, calls, events
+
+
+# The policy of a request that offers no tool: where a call ends does not
+# depend on the tools it may name (read_call).
+_NO_TOOLS = ToolPolicy(
+    schemas={}, required=False, parallel=True, strict=frozenset(), constrained=False
+)
+
+
+def read_call(texts, syntax, think_close):
+    """How many of `texts`, each the text of a token of an output from a
+    call's opening in its reasoning on, are the call's, and whether the
+    reasoning goes on after it, as the projector reads them: an opening that
+    names no function ends the reasoning, and a call may hold its close's
+    text in a value or leave its close out."""
+    projector = StreamingToolCallProjector(
+        _NO_TOOLS, "", syntax=syntax, think_close=think_close
+    )
+    projector.reasoning = True
+    count, closed = 0, None
+    for count, text in enumerate(texts, 1):
+        projector.put(text)
+        if projector.state == "closing":
+            # Its arguments' close, after which its own may follow.
+            closed = closed or count
+        elif projector.state == "content" and (
+            projector.closed_calls or not projector.reasoning
+        ):
+            if closed and text != syntax.call_close:
+                count = closed
+            return count, projector.reasoning
+    return count, True
 
 
 # Why a call the model wrote was not returned whole: its arguments are not a

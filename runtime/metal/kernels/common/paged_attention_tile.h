@@ -59,18 +59,30 @@ struct SplashAttentionTile {
   bool active;
 };
 
+// Its sequence's splits and their first slot are `splits` and `first_slot`, a
+// dense dispatch's (SplashAttentionSplits), or with neither given the
+// sequence's own.
+template <uint KVHeads, uint QueryHeadsPerKVHead, uint HeadDim>
+inline SplashAttentionTile splash_attention_tile(constant SplashAttentionParams &params,
+                                                 constant SplashAttentionSequence &sequence, SplashAttentionRows rows,
+                                                 uint kv_head, uint tile, uint first_slot, uint splits) {
+  const uint start = tile * SplashAttentionTileRows;
+  if (!splash_attention_rows_valid(params, sequence) || !splits || splits > SplashAttentionMaximumSplits ||
+      kv_head >= KVHeads || start >= rows.rows)
+    return {};
+  return {(ulong(sequence.stage_row) + ulong(kv_head) * sequence.chunk_stride + start) * QueryHeadsPerKVHead *
+              HeadDim,
+          ulong(first_slot) + (ulong(tile) * KVHeads + kv_head) * splits,
+          sequence.committed_tokens + start, min(SplashAttentionTileRows, rows.rows - start),
+          splits, true};
+}
+
 template <uint KVHeads, uint QueryHeadsPerKVHead, uint HeadDim>
 inline SplashAttentionTile splash_attention_tile(constant SplashAttentionParams &params,
                                                  constant SplashAttentionSequence &sequence, SplashAttentionRows rows,
                                                  uint kv_head, uint tile) {
-  const uint start = tile * SplashAttentionTileRows;
-  if (!splash_attention_contract_valid(params, sequence) || kv_head >= KVHeads || start >= rows.rows)
-    return {};
-  return {(ulong(sequence.stage_row) + ulong(kv_head) * sequence.chunk_stride + start) * QueryHeadsPerKVHead *
-              HeadDim,
-          ulong(sequence.first_slot) + (ulong(tile) * KVHeads + kv_head) * sequence.split_count,
-          sequence.committed_tokens + start, min(SplashAttentionTileRows, rows.rows - start),
-          sequence.split_count, true};
+  return splash_attention_tile<KVHeads, QueryHeadsPerKVHead, HeadDim>(params, sequence, rows, kv_head, tile,
+                                                                      sequence.first_slot, sequence.split_count);
 }
 
 // Part `part` of a tile run as Parts parts of RowsPerTile / Parts rows each
@@ -526,12 +538,18 @@ inline float splash_row_sink(uint fused_row, device const float *group_sinks) {
 // first_slot as [tile][KV head][part][split], a sparse tile being one part.
 // Combines the first `written` splits of one fused row in split order, a
 // threadgroup of HeadDim threads, one per output dimension. The statistics
-// are shared by all output dimensions: their weights are computed once per
-// row, the splits' maxima by the threads at their split's index (written
-// never exceeds HeadDim), then each lane streams one dimension of the
-// partials; the row's value comes back to each thread, its dimension's, and a
-// row past the tile's active rows is zero. A threadgroup owns one fused row,
-// so it returns uniformly.
+// are shared by all output dimensions: each split's {weight, sum} is staged
+// once per row in `weights` by the thread at its split's index (written never
+// exceeds HeadDim), so the loop over splits reads no statistics from device
+// memory while each lane streams one dimension of the partials; the row's
+// value comes back to each thread, its dimension's, and a row past the tile's
+// active rows is zero. A threadgroup owns one fused row, so it returns
+// uniformly.
+// A row of one split without sinks is that split's partial over its sum, as
+// the general path computes it: the split's weight, exp(0), is exactly one.
+// Such a row skips the reduction of the maxima and both barriers. With a sink
+// a lone split's weight is exp(maximum - max(maximum, sink)), so a row with
+// sinks takes the general path.
 // A layer's learned sinks come as group_sinks, a logit per query head of the
 // tile's KV head (its GQA group), and none without: the row's query head's
 // sink is one more key, with no value, of the softmax (the scores' scale
@@ -541,7 +559,7 @@ template <uint QueryHeadsPerKVHead, uint RowsPerTile, uint HeadDim, class... Gro
 inline bfloat splash_attention_combine_splits(
     device const float *partials, device const float *statistics, uint active_rows, uint written,
     ulong head_slot, uint fused_row, uint thread_index,
-    threadgroup float *weights, threadgroup float *group_values,
+    threadgroup float2 *weights, threadgroup float *group_values,
     GroupSinks... group_sinks) {
   constexpr bool Sinks = sizeof...(GroupSinks) != 0;
   constexpr uint M = RowsPerTile * QueryHeadsPerKVHead;
@@ -549,27 +567,32 @@ inline bfloat splash_attention_combine_splits(
   static_assert(D >= SPLASH_ATTENTION_MAXIMUM_SPLITS, "a thread per split");
   if (fused_row / QueryHeadsPerKVHead >= active_rows)
     return bfloat(0.0f);
+  device const float2 *split_statistics = reinterpret_cast<device const float2 *>(statistics);
+  if (written == 1 && !Sinks) {
+    const ulong row = head_slot * M + fused_row;
+    const float denominator = split_statistics[row].y;
+    return bfloat(denominator > 0.0f ? partials[row * D + thread_index] / denominator : 0.0f);
+  }
   const uint lane = thread_index % 32, sg = thread_index / 32;
-  const ulong stat = ((head_slot + thread_index) * M + fused_row) * 2;
-  const float maximum = thread_index < written ? statistics[stat] : -INFINITY;
-  const float group_maximum = simd_max(maximum);
+  const float2 statistic =
+      thread_index < written ? split_statistics[(head_slot + thread_index) * M + fused_row] : float2(-INFINITY, 0.0f);
+  const float group_maximum = simd_max(statistic.x);
   if (lane == 0) group_values[sg] = group_maximum;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const float split_maximum = simd_max(lane < D / 32 ? group_values[lane] : -INFINITY);
   const float sink = splash_row_sink<QueryHeadsPerKVHead>(fused_row, group_sinks...);
   const float row_maximum = Sinks ? max(split_maximum, sink) : split_maximum;
   if (thread_index < written)
-    weights[thread_index] = fast::exp(maximum - row_maximum);
+    weights[thread_index] = float2(fast::exp(statistic.x - row_maximum), statistic.y);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   float numerator = 0.0f, denominator = 0.0f;
   // Keep both accumulations in the original split order. A parallel sum of
   // the denominator changes speculative acceptance on real model prompts.
   for (uint split = 0; split < written; ++split) {
-    const float weight = weights[split];
-    const ulong stat = ((head_slot + split) * M + fused_row) * 2;
-    numerator += weight *
+    const float2 staged = weights[split];
+    numerator += staged.x *
         partials[((head_slot + split) * M + fused_row) * D + thread_index];
-    denominator += weight * statistics[stat + 1];
+    denominator += staged.x * staged.y;
   }
   if constexpr (Sinks)
     denominator += fast::exp(sink - row_maximum);
@@ -593,7 +616,7 @@ template <uint QueryHeadsPerKVHead, uint RowsPerTile, uint Parts, uint HeadDim,
           uint Window, class... GroupSinks>
 inline bfloat splash_attention_reduce_row(
     device const float *partials, device const float *statistics, SplashAttentionTile whole, uint slot_stride,
-    bool tree, uint anchor, uint fused_row, uint thread_index, threadgroup float *weights,
+    bool tree, uint anchor, uint fused_row, uint thread_index, threadgroup float2 *weights,
     threadgroup float *group_values, GroupSinks... group_sinks) {
   constexpr uint PartRows = RowsPerTile / Parts;
   constexpr uint PartM = PartRows * QueryHeadsPerKVHead;

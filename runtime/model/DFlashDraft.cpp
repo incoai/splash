@@ -3,6 +3,7 @@
 #include "DraftCheckpoint.hpp"
 #include "metal/abi/DraftAttention.h"
 #include "ops/Embedding.hpp"
+#include "ops/RowCopy.hpp"
 
 #include <algorithm>
 #include <array>
@@ -39,15 +40,6 @@ std::vector<ops::Projection> contextKvRows(const metal::MetalBackend &backend,
   for (const DFlashDraftLayerWeights &layer : weights.layers)
     result.push_back(layer.qkvProjection.rows(backend, {{layout.attentionSize, layout.contextKvSize()}}));
   return result;
-}
-
-// The head's rows of the subset's tokens (ops::DraftVocabulary::rows); the
-// head itself for the whole vocabulary.
-ops::Projection subsetRows(const metal::MetalBackend &backend, const ops::Projection &head,
-                           ops::DraftVocabulary subset) {
-  if (subset == ops::DraftVocabulary{}) return head;
-  const std::array<ops::Projection::RowRange, 2> rows = subset.rows(head.outputSize);
-  return head.rows(backend, {rows[0], rows[1]});
 }
 
 } // namespace
@@ -148,9 +140,7 @@ DFlashDraft::DFlashDraft(const DFlashDraftWeights &weights,
                          ops::LogitFinishValues finish, ops::StopTokens stopTokens,
                          ops::DraftVocabulary narrowSubset)
     : weights_(weights), backend_(backend), operators_(operators),
-      selector_(finish.tokens, stopTokens), head_(head), subset_(subset), narrowSubset_(narrowSubset),
-      finish_(finish), subsetHead_(subsetRows(backend, head, subset)),
-      narrowSubsetHead_(subsetRows(backend, head, narrowSubset).plannedAs(subsetHead_.outputSize)),
+      selector_(finish.tokens, stopTokens), finish_(finish),
       contextKvProjections_(contextKvRows(backend, weights)) {
   if (head.outputSize != weights.layout.vocabularySize)
     throw std::invalid_argument("a draft's head is its vocabulary's");
@@ -158,49 +148,74 @@ DFlashDraft::DFlashDraft(const DFlashDraftWeights &weights,
       (finish.tokens != head.outputSize &&
        (subset != ops::DraftVocabulary{} || narrowSubset != ops::DraftVocabulary{})))
     throw std::invalid_argument("a draft's head finish holds its tokens, a padded head's over its whole vocabulary");
+  constexpr ops::DraftVocabulary whole{};
+  if (narrowSubset != whole && (subset == whole || narrowSubset.leading > subset.leading ||
+                                narrowSubset.trailing < subset.trailing))
+    throw std::invalid_argument("a draft's narrower subset is a part of its subset");
+  if (subset == whole) {
+    vocabularies_.push_back({whole, whole.rows(finish.tokens), head});
+    return;
+  }
+  // Each vocabulary's head is planned as the subset's, which refuses one of
+  // more rows (Projection::plannedAs): the narrower subset's and the rows the
+  // subset adds are a part of it (above), and the rows the whole vocabulary
+  // adds are fewer where the subset holds more than half of the vocabulary,
+  // as a Qwen draft's does (99,712 rows past its 148,608).
+  for (const ops::DraftVocabulary tokens : {narrowSubset, subset, whole}) {
+    if (tokens == whole && vocabularies_.empty()) continue;
+    const std::array<ops::Projection::RowRange, 2> added =
+        vocabularies_.empty() ? tokens.rows(head.outputSize) : tokens.rowsPast(vocabularies_.back().tokens);
+    vocabularies_.push_back(
+        {tokens, added, head.rows(backend, {added[0], added[1]}).plannedAs(subset.columns(head.outputSize))});
+  }
 }
 
-ops::DraftVocabulary DFlashDraft::vocabulary(ops::DraftVocabulary subset,
-                                             std::span<const std::span<const uint32_t>> tokens,
-                                             std::span<const uint32_t> anchors) {
-  if (tokens.size() != anchors.size())
-    throw std::invalid_argument("a draft step's lanes each have tokens and an anchor");
-  const auto holds = [&](uint32_t token) { return subset.holds(token); };
-  for (size_t lane = 0; lane < anchors.size(); ++lane) {
-    const std::span<const uint32_t> read = tokens[lane];
-    if (!holds(anchors[lane]) ||
-        !std::ranges::all_of(read.last(std::min<size_t>(read.size(), kVocabularyWindow - 1)), holds))
-      return {};
-  }
-  return subset;
+bool DFlashDraft::proposesFrom(ops::DraftVocabulary vocabulary, std::span<const uint32_t> tokens, uint32_t anchor) {
+  const auto holds = [&](uint32_t token) { return vocabulary.holds(token); };
+  return holds(anchor) &&
+         std::ranges::all_of(tokens.last(std::min<size_t>(tokens.size(), kVocabularyWindow - 1)), holds);
 }
 
 DFlashDraftStep DFlashDraft::step(std::span<const uint32_t> cacheLengths,
                                   std::span<const std::span<const uint32_t>> tokens,
                                   std::span<const ops::DraftTreeLane> lanes) const {
-  std::array<uint32_t, ExecutionLimits::maximumBatchWidth> anchors{};
-  if (cacheLengths.size() != lanes.size() || lanes.size() > anchors.size())
-    throw std::invalid_argument("a draft step's lanes, a batch's at most, each have a cache length and a tree");
-  std::ranges::transform(lanes, anchors.begin(), &ops::DraftTreeLane::anchor);
-  const auto activeAnchors = std::span(anchors).first(lanes.size());
-  if (narrowSubset_ != ops::DraftVocabulary{}) {
-    const ops::DraftVocabulary narrow = vocabulary(narrowSubset_, tokens, activeAnchors);
-    if (narrow != ops::DraftVocabulary{}) return {cacheLengths, lanes, narrow};
+  DFlashDraftStep step{.cacheLengths = cacheLengths, .lanes = lanes};
+  if (cacheLengths.size() != lanes.size() || tokens.size() != lanes.size() || lanes.size() > step.order.size())
+    throw std::invalid_argument("a draft step's lanes, a batch's at most, each have a cache length, tokens and a tree");
+  // The last of the vocabularies, the whole one, holds every token.
+  std::array<size_t, ExecutionLimits::maximumBatchWidth> narrowest{};
+  for (size_t lane = 0; lane < lanes.size(); ++lane)
+    while (!proposesFrom(vocabularies_[narrowest[lane]].tokens, tokens[lane], lanes[lane].anchor)) ++narrowest[lane];
+  uint32_t place = 0;
+  for (size_t vocabulary = vocabularies_.size(); vocabulary-- > 0;) {
+    for (size_t lane = 0; lane < lanes.size(); ++lane)
+      if (narrowest[lane] == vocabulary) step.order[place++] = static_cast<uint8_t>(lane);
+    step.holding[vocabulary] = place;
   }
-  return {cacheLengths, lanes, vocabulary(subset_, tokens, activeAnchors)};
+  return step;
 }
 
-const ops::Projection &DFlashDraft::head(ops::DraftVocabulary vocabulary) const {
-  if (narrowSubset_ != ops::DraftVocabulary{} && vocabulary == narrowSubset_) return narrowSubsetHead_;
-  if (vocabulary == subset_) return subsetHead_;
-  if (vocabulary == ops::DraftVocabulary{}) return head_;
-  throw std::invalid_argument("a draft proposes from the whole vocabulary or one of its subsets");
+ops::DraftLogits DFlashDraft::logits(const DFlashDraftStep &step) const {
+  ops::DraftLogits result;
+  for (size_t place = 0; place < step.lanes.size(); ++place) result.places[step.order[place]] = static_cast<uint8_t>(place);
+  uint64_t first = 0;
+  for (size_t index = 0; index < vocabularies_.size() && step.holding[index]; ++index) {
+    const Vocabulary &vocabulary = vocabularies_[index];
+    result.add(vocabulary.added, vocabulary.head.outputSize, step.holding[index], first);
+    first += logitFloats(step, index);
+  }
+  return result;
+}
+
+uint64_t DFlashDraft::logitFloats(const DFlashDraftStep &step, size_t index) const {
+  const ops::Projection &head = vocabularies_[index].head;
+  const uint32_t rows = step.holding[index] * ExecutionLimits::draftProposalTokens;
+  return uint64_t{operators_.decodeLinear().headStorageRows(rows, head.shape())} * head.outputSize;
 }
 
 void DFlashDraft::addSelection(metal::CommandGraph &graph, const ops::DraftSelectorBuffers &buffers,
                                const DFlashDraftStep &step) const {
-  selector_.add(graph, buffers, {weights_.predecessorCodebook, weights_.successorCodebook}, step.vocabulary,
-                head(step.vocabulary).outputSize, step.lanes,
+  selector_.add(graph, buffers, {weights_.predecessorCodebook, weights_.successorCodebook}, logits(step), step.lanes,
                 operators_.draftSelectorShards(static_cast<uint32_t>(step.lanes.size())), finish_.softcap);
 }
 
@@ -280,11 +295,8 @@ void DFlashDraft::addContextKv(metal::CommandGraph &graph,
 
 void DFlashDraft::addLayers(metal::CommandGraph &graph, const DFlashDecodeBuffers &buffers, uint32_t lanes,
                             const metal::MetalBuffer &lengths) const {
-  if (!lanes || lanes > ExecutionLimits::maximumBatchWidth ||
-      buffers.persistentKeys.size() != weights_.layout.layers ||
-      buffers.persistentValues.size() != weights_.layout.layers) {
+  if (!lanes || lanes > ExecutionLimits::maximumBatchWidth || buffers.rings.size() != weights_.layout.layers)
     throw std::invalid_argument("invalid draft decode batch");
-  }
   const DFlashDraftLayout &layout = weights_.layout;
   const uint32_t rows = lanes * ExecutionLimits::draftQueryRows;
   const auto attentionPlan =
@@ -317,8 +329,7 @@ void DFlashDraft::addLayers(metal::CommandGraph &graph, const DFlashDecodeBuffer
          weights.keyNorm, buffers.ropeCos, buffers.ropeSin, buffers.queryKeys,
          buffers.queryValues},
         attentionPlan);
-    const ops::DraftDecodeAttentionBuffers attention{buffers.attention, buffers.persistentKeys[layer],
-                                                     buffers.persistentValues[layer], buffers.queryKeys,
+    const ops::DraftDecodeAttentionBuffers attention{buffers.attention, buffers.rings[layer], buffers.queryKeys,
                                                      buffers.queryValues};
     ops::DraftAttention::addDecode(graph, attention, lengths, attentionPlan);
     linear.add(graph, {.input = buffers.attention, .output = buffers.projected, .scratch = scratch},
@@ -341,12 +352,10 @@ void DFlashDraft::addLayers(metal::CommandGraph &graph, const DFlashDecodeBuffer
         {buffers.normalized, buffers.dynamic, weights.mlpConvolution,
          buffers.residual, buffers.convolved},
         attentionPlan, ops::DraftConvolutionStage::Prepare);
-    linear.add(graph,
-               {.input = buffers.convolved, .output = buffers.intermediate, .gateScratch = buffers.gateScratch,
-                .scratch = scratch},
-               weights.upProjection,
-               linear.plan(weights.upProjection, rows, ops::LinearEpilogue::GateUp, &weights.gateProjection),
-               &weights.gateProjection);
+    linear.addGateUp(graph, {.gate = &weights.gateProjection, .up = &weights.upProjection},
+                     {.normalized = buffers.convolved, .gateScratch = buffers.gateScratch,
+                      .intermediate = buffers.intermediate, .scratch = scratch},
+                     rows);
     linear.add(graph, {.input = buffers.intermediate, .output = buffers.projected, .scratch = scratch},
                weights.downProjection, linear.plan(weights.downProjection, rows));
     ops::DraftAttention::addConvolution(
@@ -360,33 +369,56 @@ void DFlashDraft::addLayers(metal::CommandGraph &graph, const DFlashDecodeBuffer
 void DFlashDraft::addHead(metal::CommandGraph &graph, const DFlashDecodeBuffers &buffers,
                           const DFlashDraftStep &step) const {
   const DFlashDraftLayout &layout = weights_.layout;
-  const uint32_t rows = static_cast<uint32_t>(step.cacheLengths.size()) * ExecutionLimits::draftQueryRows;
   const ops::Linear &linear = operators_.draftLinear();
   const ops::LinearScratch &scratch = buffers.linearScratch;
-  // The final norm feeds the shared vocabulary head and then the selector;
-  // the selector reuses whatever table the head leaves when the layouts match.
-  // The head is the target's weights, so it runs on the target's plans of a
-  // decode step, as its storage and scratch are sized (draftStepLanes,
+  // The lanes' proposal rows, packed in the step's order: a lane's first
+  // query row is its anchor's, whose logits nothing reads, so the head
+  // computes none. Lanes that follow each other in the batch are one copy;
+  // where every other lane's vocabulary is another, 64 lanes' rows of the 27B
+  // take a copy a lane and 0.41 ms in place of 0.10 (32-core M5 Max).
+  constexpr uint32_t queryRows = ExecutionLimits::draftQueryRows, proposals = ExecutionLimits::draftProposalTokens;
+  static_assert(queryRows == proposals + 1);
+  const uint32_t lanes = static_cast<uint32_t>(step.lanes.size()), rows = lanes * proposals;
+  for (uint32_t place = 0, run = 0; place < lanes; place += run) {
+    for (run = 1; place + run < lanes && step.order[place + run] == step.order[place] + run;) ++run;
+    ops::RowCopy::add(graph, buffers.hidden[layout.layers & 1],
+                      {.row = step.order[place], .stride = queryRows * layout.hiddenSize, .column = layout.hiddenSize},
+                      buffers.normalized, {.row = place, .stride = proposals * layout.hiddenSize}, run,
+                      proposals * layout.hiddenSize);
+  }
+  // The final norm feeds the shared vocabulary head and the selector, which
+  // reuses whatever table the head leaves when the layouts match. The head is
+  // the target's weights, so it runs on the target's plans of a decode step,
+  // as its storage and scratch are sized (draftStepLanes,
   // DecodeArena::linearScratchSize): only the draft's own projections keep
-  // bf16 activations.
+  // bf16 activations. It runs in one plan or in passes, as the target's
+  // head does (ops::Linear::addHead), whose passes leave no table.
   const ops::Linear &target = operators_.decodeLinear();
-  const ops::Projection &vocabularyProjection = head(step.vocabulary);
-  const ops::LinearPlan headPlan = target.plan(vocabularyProjection, rows);
-  const ops::PreparedInput finalHidden = ops::Normalization::addRms(
-      graph, buffers.hidden[weights_.layout.layers & 1], weights_.finalNorm,
-      buffers.finalHidden, layout.hiddenSize, rows, scratch, headPlan.input());
-  const ops::PreparedInput afterHead = target.add(
-      graph, {.input = buffers.finalHidden, .output = buffers.logits, .scratch = scratch, .prepared = finalHidden},
-      vocabularyProjection, headPlan);
+  ops::PreparedInput prepared = ops::Normalization::addRms(
+      graph, buffers.normalized, weights_.finalNorm, buffers.finalHidden, layout.hiddenSize, rows, scratch,
+      target.headInput(vocabularies_.front().head, rows));
   // The logits are left as the head writes them: the selector reads only its
   // tokens' columns of a padded head's rows (the constructor holds such a
   // head to its whole vocabulary: a view of the head holds whole tiles of its
   // rows, QUANT_TILE_ROWS, which need not end at its tokens), and the softcap
   // waits for the selector's edges (addSelection).
-  linear.add(graph,
-             {.input = buffers.finalHidden, .output = buffers.selectorHidden, .scratch = scratch,
-              .prepared = afterHead},
-             weights_.selectorProjection, linear.plan(weights_.selectorProjection, rows));
+  uint64_t first = 0;
+  for (size_t index = 0; index < vocabularies_.size() && step.holding[index]; ++index) {
+    const uint64_t floats = logitFloats(step, index);
+    prepared = target.addHead(graph, backend_,
+                              {.input = buffers.finalHidden,
+                               .output = backend_.view(buffers.logits, first * sizeof(float), floats * sizeof(float)),
+                               .scratch = scratch, .prepared = prepared},
+                              vocabularies_[index].head, step.holding[index] * proposals);
+    first += floats;
+    // The selector's rows follow the first block, which holds every lane's:
+    // no later block has more, so a table one prepares holds the next one's.
+    if (!index)
+      prepared = linear.add(graph,
+                            {.input = buffers.finalHidden, .output = buffers.selectorHidden, .scratch = scratch,
+                             .prepared = prepared},
+                            weights_.selectorProjection, linear.plan(weights_.selectorProjection, rows));
+  }
 }
 
 void DFlashDraft::addMaskRows(metal::CommandGraph &graph, metal::MetalBuffer rows, uint32_t lanes) const {
@@ -400,10 +432,8 @@ void DFlashDraft::addContextCommit(
     std::span<const uint32_t> startPositions, const ops::StepRows &step) const {
   const uint32_t lanes = static_cast<uint32_t>(startPositions.size());
   if (!lanes || lanes > ExecutionLimits::maximumBatchWidth || step.lanes != lanes ||
-      buffers.persistentKeys.size() != weights_.layout.layers ||
-      buffers.persistentValues.size() != weights_.layout.layers) {
+      buffers.rings.size() != weights_.layout.layers || (!buffers.windows.empty() && buffers.windows.size() != lanes))
     throw std::invalid_argument("invalid draft context batch");
-  }
   ops::requireStepRows(step);
   const DFlashDraftLayout &layout = weights_.layout;
   // The context projections run over the step's rows, on the draft's plans
@@ -421,13 +451,12 @@ void DFlashDraft::addContextCommit(
       scratch, kvPlan.input());
   // A lane holds at most the cap's rows and the step's: a one-lane step of
   // 9 to 15 rows takes the cap of 16.
-  for (uint32_t lane = 0; lane < lanes; ++lane)
-    if (buffers.windows[lane])
-      ops::DraftAttention::addWindowCommit(
-          graph, buffers.hidden, buffers.windows[lane],
-          backend_.view(buffers.retainedRows, lane * sizeof(uint32_t), sizeof(uint32_t)),
-          backend_.view(buffers.laneRows, lane * sizeof(ops::LaneRows), sizeof(ops::LaneRows)), rows,
-          std::min(step.laneCap, rows), startPositions[lane], layout.hiddenSize);
+  for (uint32_t lane = 0; lane < buffers.windows.size(); ++lane)
+    ops::DraftAttention::addWindowCommit(
+        graph, buffers.hidden, buffers.windows[lane],
+        backend_.view(buffers.retainedRows, lane * sizeof(uint32_t), sizeof(uint32_t)),
+        backend_.view(buffers.laneRows, lane * sizeof(ops::LaneRows), sizeof(ops::LaneRows)), rows,
+        std::min(step.laneCap, rows), startPositions[lane], layout.hiddenSize);
 
   for (uint32_t layer = 0; layer < layout.layers; ++layer) {
     const ops::Projection &projection = contextKvProjections_[layer];
@@ -438,8 +467,7 @@ void DFlashDraft::addContextCommit(
                         projection, kvPlan);
     ops::DraftAttention::addContextCommit(
         graph, buffers.contextKv, weights_.layers[layer].keyNorm, buffers.ropeCos,
-        buffers.ropeSin, buffers.persistentKeys[layer],
-        buffers.persistentValues[layer], buffers.retainedRows, buffers.laneRows,
+        buffers.ropeSin, buffers.rings[layer], buffers.retainedRows, buffers.laneRows,
         startPositions, step, layout.attentionShape());
   }
 }

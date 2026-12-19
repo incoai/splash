@@ -1,5 +1,5 @@
 #include "model/VisionPreparation.hpp"
-#include "model/Bfloat16.hpp"
+#include "Bfloat16.hpp"
 #include "model/GgufFile.hpp"
 #include "model/GgufImageLayout.hpp"
 #include "model/SafetensorsCheckpoint.hpp"
