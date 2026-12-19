@@ -80,7 +80,10 @@ struct Hy4Layout final : QwenHybridLayout {
                           // formats of one width for both, rot8 and rot4; not
                           // rot-k8v4, nor NVFP4.
                           .kvFormats = kv::kElementFormats | kv::formatBit(kv::Format::Rotated8) |
-                                       kv::formatBit(kv::Format::Rotated4)},
+                                       kv::formatBit(kv::Format::Rotated4),
+                          // Its latent attention holds none of the Qwen
+                          // layers' projections a LoRA adapter updates.
+                          .loraAdapters = false},
                          "Hy4-flash"} {}
   bool operator==(const Hy4Layout &) const = default;
 };

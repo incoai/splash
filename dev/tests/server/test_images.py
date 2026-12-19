@@ -728,7 +728,7 @@ class ImageRequestTest(HarnessTestCase):
             (1, 6, 4, 4),
         )
         self.assertTrue(span.newline)
-        self.assertEqual(request.prompt_tokens, (101, *([50] * 6), 102))
+        self.assertEqual(request.prompt_tokens, array("I", (101, *([50] * 6), 102)))
 
     def screenshot_turns(self, runtime, **options):
         """A harness and a screenshot session's two turns: the second sends

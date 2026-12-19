@@ -4045,7 +4045,7 @@ uint32_t referenceChainDraw(const ChainProposal &proposal, double uniform, bool 
 // probabilities and draws as they were, and a row of no selectable logit's
 // token as it was, with no candidate, no probability and no draw.
 void chainDrawsMatchTheReference(MetalBackend &backend) {
-  constexpr uint32_t vocabulary = 1003, kChainRows = kLanes;
+  constexpr uint32_t vocabulary = 1003, kChainRows = 8;
   constexpr float kInfinity = std::numeric_limits<float>::infinity();
   Random random(0x63686e31);
   DraftSelectorBuffers buffers{};

@@ -34,7 +34,7 @@ struct Test {
   // The device's kernel calibration, with or without its neural accelerators.
   [[nodiscard]] ops::KernelCalibration calibration(bool units) const {
     ops::KernelCalibration result = ops::KernelCalibration::of(backend.capabilities());
-    result.floatTile.neuralAccelerator = units;
+    result.matmulLanes = units ? ops::MatmulLanes::Quads : ops::MatmulLanes::Pairs;
     return result;
   }
   template<class T> MetalBuffer allocate(size_t values) const {
@@ -535,7 +535,7 @@ void checkLatentAttention(Test test) {
         }
         // The simdgroup passes, and on a Mac with neural accelerators the
         // matmul units' too (ops::LatentAttention::matmulUnits).
-        const bool accelerator = ops::KernelCalibration::of(test.backend.capabilities()).floatTile.neuralAccelerator;
+        const bool accelerator = ops::KernelCalibration::of(test.backend.capabilities()).matmulLanes == ops::MatmulLanes::Quads;
         for (const bool units : {false, true}) {
         if (units && !accelerator) continue;
         const ops::KernelCalibration calibration = test.calibration(units);
@@ -652,7 +652,7 @@ int main(int argc, char **argv) {
       checkQuery(test);
       checkPool(test, pages);
       checkScores(test, pages, false, false);
-      if (ops::KernelCalibration::of(backend.capabilities()).floatTile.neuralAccelerator)
+      if (ops::KernelCalibration::of(backend.capabilities()).matmulLanes == ops::MatmulLanes::Quads)
         checkScores(test, pages, false, true);
       checkScores(test, pages, true, false);
       checkSelection(test, pages);

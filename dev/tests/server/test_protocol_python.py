@@ -769,7 +769,7 @@ class ProtocolPythonTests(unittest.TestCase):
             span = p.ImageSpan(1, tokens, *grid, 1, 2, newline=newline)
             return replace(
                 example_request(),
-                prompt_tokens=tuple(range(tokens + 3)),
+                prompt_tokens=array("I", range(tokens + 3)),
                 image_spans=(span,),
             )
 

@@ -1555,10 +1555,12 @@ class ChatTemplateFrontendTests(unittest.TestCase):
             self.assertNotIn("response_format", tokenizer.templates[-1][1])
 
     def test_the_shipped_templates_render_each_effort_as_they_did(self):
-        """Every shipped template but Muse Glimmer's reads enable_thinking or
-        takes "none", so none of them is a template without an off switch:
-        each renders every effort, with thinking on, off and unsaid, as it
-        did when a rejected "none" rendered by enable_thinking alone."""
+        """Every shipped template but Muse Glimmer's and Hy4-flash's reads
+        enable_thinking or takes "none", so none of them is a template without
+        an off switch: each renders every effort, with thinking on, off and
+        unsaid, as it did when a rejected "none" rendered by enable_thinking
+        alone. Hy4-flash's format renders "none" as its no_think
+        (ChatFormat.effort_aliases), which these renders do not pass."""
 
         def before(template_tokenizer, messages, options):
             effort = options.get("reasoning_effort")
@@ -1592,6 +1594,7 @@ class ChatTemplateFrontendTests(unittest.TestCase):
         names = sorted(path.stem for path in FIXTURES.glob("*.jinja"))
         self.assertIn("flint", names)
         names.remove("muse_glimmer")
+        names.remove("hy4")
         for name in names:
             template_tokenizer = tokenizer(source(name))
             cases = [

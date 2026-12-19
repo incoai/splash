@@ -177,7 +177,7 @@ void runShared(Test test, uint32_t rows) {
   const auto shared = test.allocate(storageRows * model * sizeof(uint16_t));
   const auto output = test.allocate(storageRows * model * sizeof(uint16_t));
   metal::CommandGraph graph;
-  linear.addSwiGluProduct(graph, {&gate, &up, &down}, {input, gateScratch, product, scratch}, rows, rows);
+  linear.addGateUp(graph, {&gate, &up, &down}, {input, gateScratch, product, scratch}, rows, rows);
   linear.addProjection(graph, product, down, shared, rows, scratch);
   linear.addResidualProjection(graph, routed, routedUp, shared, output, rows, scratch);
   static_cast<void>(test.backend.submitCommandAsync(graph.command()).wait());

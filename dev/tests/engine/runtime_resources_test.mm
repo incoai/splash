@@ -1545,7 +1545,8 @@ void testAReplyCaptureAfterTheWarmupsCreatesNothing(const char *metallibPath) {
 // --draft-model none).
 void testOnlyHy4StartsWithoutADraft(const char *metallibPath) {
   const test::TemporaryDirectory root("splash-draftless");
-  RuntimeResourcesConfig config = loadableConfig(metallibPath, root.path(), "draftless-test", {}, false);
+  RuntimeResourcesConfig config =
+      loadableConfig(metallibPath, root.path(), "draftless-test", {}, test::SyntheticFill::Zeros, false);
   require(!config.model.draft.present(), "the draftless model has a draft");
   require(!config.model.valid(), "a draftless model of another family than Hy4 has a valid descriptor");
   bool refused = false;

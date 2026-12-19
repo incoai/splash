@@ -22,7 +22,7 @@ Hy4MixWeights readMix(WeightFile &file, const Hy4Layout &layout, uint32_t mixes,
 }
 
 Hy4LayerWeights readLayer(WeightFile &file, const Hy4Layout &layout, const MoeExperts *experts, uint32_t index) {
-  const BlockTargetFormat format;
+  const BlockTargetFormat format{.rmsEpsilon = layout.rmsEpsilon};
   const Hy4Dimensions &d = layout.hy4;
   const uint32_t hidden = layout.hiddenSize, streams = d.hcStreams, heads = d.attentionHeads[index];
   const uint32_t headOutput = heads * d.valueHeadDimension;
@@ -88,7 +88,7 @@ Hy4LayerWeights readLayer(WeightFile &file, const Hy4Layout &layout, const MoeEx
 }
 
 Hy4Weights loadHy4LayersAndHead(Hy4Layout layout, GgufTargetLoader &loader, const MoeExperts *experts) {
-  const BlockTargetFormat format;
+  const BlockTargetFormat format{.rmsEpsilon = layout.rmsEpsilon};
   Hy4Weights result;
   result.layout = layout;
   result.layers.reserve(layout.layers);
@@ -243,7 +243,7 @@ Hy4Weights loadHy4Weights(metal::MetalBackend &backend, Hy4Layout layout, const 
   const MoeExperts experts = openMoeExperts(backend, files, layout);
   GgufTargetLoader &loader = gguf->get();
   Hy4Weights result = loadHy4LayersAndHead(layout, loader, &experts);
-  const BlockTargetFormat format;
+  const BlockTargetFormat format{.rmsEpsilon = layout.rmsEpsilon};
   {
     WeightFile file = loader.embedding();
     result.tokenEmbedding = format.embedding(file, layout.vocabularySize, layout.hiddenSize);
@@ -275,7 +275,7 @@ void loadHy4MtpWeights(metal::MetalBackend &backend, Hy4Weights &result, GgufTar
   layout.hy4.attentionHeads[layout.layers] = hy4MtpHeads(loader.file(), layout);
   const uint64_t allocationBaseline = backend.memoryStats().allocatedBytes;
   const MoeExperts experts = openMoeExperts(backend, std::ref(loader), layout);
-  const BlockTargetFormat format;
+  const BlockTargetFormat format{.rmsEpsilon = layout.rmsEpsilon};
   {
     WeightFile file = loader.layer(0);
     const uint32_t hidden = layout.hiddenSize;
@@ -311,7 +311,7 @@ void loadHy4MtpWeights(metal::MetalBackend &backend, Hy4Weights &result, GgufTar
 void loadHy4DflyWeights(metal::MetalBackend &backend, Hy4Weights &result, GgufTargetLoader &loader) {
   const Hy4Layout &layout = result.layout;
   const Hy4Dimensions &d = layout.hy4;
-  const BlockTargetFormat format;
+  const BlockTargetFormat format{.rmsEpsilon = layout.rmsEpsilon};
   const uint64_t allocationBaseline = backend.memoryStats().allocatedBytes;
   const uint32_t hidden = layout.hiddenSize, heads = Hy4DflyLayout::heads;
   const uint32_t headOutput = heads * d.valueHeadDimension;

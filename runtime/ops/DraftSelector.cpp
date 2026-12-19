@@ -216,6 +216,7 @@ void DraftSelector::addChainDraw(metal::CommandGraph &graph, uint32_t vocabulary
   params.rows = static_cast<uint32_t>(rows.size());
   params.position = position;
   uint32_t lanes = 0;
+  bool samples = false;
   for (uint32_t row = 0; row < rows.size(); ++row) {
     const ChainDrawRow &r = rows[row];
     if (r.lane >= SPLASH_MAXIMUM_BATCH_WIDTH)
@@ -227,14 +228,15 @@ void DraftSelector::addChainDraw(metal::CommandGraph &graph, uint32_t vocabulary
     if (!(r.temperature > 0.0F && std::isfinite(r.temperature)) || !(r.topP > 0.0F && r.topP <= 1.0F) ||
         !(r.minP >= 0.0F && r.minP < 1.0F) || !(r.uniform >= 0.0F && r.uniform < 1.0F))
       throw std::invalid_argument("invalid chain draw policy");
-    params.sampling_mask |= 1U << row;
+    params.samples[row] = 1;
+    samples = true;
     params.temperature[row] = r.temperature;
     params.top_k[row] = r.topK;
     params.top_p[row] = r.topP;
     params.min_p[row] = r.minP;
     params.uniform[row] = r.uniform;
   }
-  if (!params.sampling_mask)
+  if (!samples)
     return;
   const uint64_t treeRows = uint64_t{lanes} * SPLASH_TARGET_VERIFY_ROWS;
   requireBytes(logits, uint64_t{params.rows} * vocabulary * sizeof(float), "chain draw logits");

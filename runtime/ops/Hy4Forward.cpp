@@ -5,7 +5,7 @@
 #include "ops/AttentionPlanning.hpp"
 #include "ops/BufferExtent.hpp"
 #include "ops/KernelSelection.hpp"
-#include "ops/LaneBindings.hpp"
+#include "ops/LaneTable.hpp"
 
 #include <cmath>
 #include <stdexcept>
@@ -284,7 +284,7 @@ void Hy4Latent::addPerHead(metal::CommandGraph &graph, metal::MetalBuffer input,
   // A prefill tile of bf16 activations runs on the matmul units of a device
   // with neural accelerators, reading whole HY4_HEAD_MPP_ROWS-row tiles of its
   // input; elsewhere it takes the simdgroup tile of 16 rows.
-  if (wide && calibration.floatTile.neuralAccelerator && p.input_bf16 && p.input_width % HY4_HEAD_MPP_STEP == 0) {
+  if (wide && (calibration.matmulLanes == MatmulLanes::Quads) && p.input_bf16 && p.input_width % HY4_HEAD_MPP_STEP == 0) {
     const uint64_t tileRows = roundedGroups(p.rows, HY4_HEAD_MPP_ROWS) * uint64_t{HY4_HEAD_MPP_ROWS};
     requireBytes(input, tileRows * p.heads * p.input_stride * sizeof(uint16_t), "Hy4 per-head input tiles");
     const auto gateInput = gate ? std::move(gate) : input;
@@ -415,13 +415,14 @@ void Hy4Cache::addRingUpdate(metal::CommandGraph &graph, const Hy4CacheBindings 
 
 namespace {
 
-void appendLanes(std::vector<metal::MetalBuffer> &bindings, std::span<const metal::MetalBuffer> lanes,
-                 uint32_t count, uint64_t bytes, const char *name) {
+// Checks that `lanes` holds a buffer of at least `bytes` for each of the
+// dispatch's `count` lanes, a set of its lane table (laneTable).
+std::span<const metal::MetalBuffer> checkLanes(std::span<const metal::MetalBuffer> lanes, uint32_t count,
+                                               uint64_t bytes, const char *name) {
   if (lanes.size() != count || !count || count > SPLASH_MAXIMUM_BATCH_WIDTH)
     throw std::invalid_argument("invalid Hy4 indexer lanes");
   for (const auto &lane : lanes) requireBytes(lane, bytes, name);
-  const auto padded = laneBindings(lanes);
-  bindings.insert(bindings.end(), padded.begin(), padded.end());
+  return lanes;
 }
 
 } // namespace
@@ -445,8 +446,9 @@ void Hy4Indexer::addPool(metal::CommandGraph &graph, const Hy4IndexBindings &bin
   requireBytes(ape, HY4_INDEX_GROUP * HY4_INDEX_WIDTH * sizeof(float), "Hy4 index APE");
   requireBytes(norm, HY4_INDEX_WIDTH * sizeof(float), "Hy4 index compressor norm");
   std::vector<metal::MetalBuffer> bindings{value, gate, ape, norm};
-  appendLanes(bindings, pending, bind.params.sequence_count, pendingBytes, "Hy4 index pending rows");
-  appendLanes(bindings, bind.indices, bind.params.sequence_count, sizeof(SplashKvPage), "Hy4 index tables");
+  const LaneTable tables =
+      laneTable({checkLanes(pending, bind.params.sequence_count, pendingBytes, "Hy4 index pending rows"),
+                 checkLanes(bind.indices, bind.params.sequence_count, sizeof(SplashKvPage), "Hy4 index tables")});
   auto params = bind.params;
   params.use_lane_rows = bool(bind.laneRows);
   bindings.push_back(bind.laneRows ? bind.laneRows : value);
@@ -455,6 +457,7 @@ void Hy4Indexer::addPool(metal::CommandGraph &graph, const Hy4IndexBindings &bin
   graph.add("hy4_index_pool", std::move(bindings), params,
             {roundedGroups(bind.maximumRows + HY4_INDEX_PENDING, HY4_INDEX_GROUP), bind.params.sequence_count, 1},
             {HY4_INDEX_WIDTH, 1, 1});
+  graph.addresses(tables);
 }
 
 void Hy4Indexer::addPending(metal::CommandGraph &graph, const Hy4IndexBindings &bind, metal::MetalBuffer value,
@@ -465,14 +468,16 @@ void Hy4Indexer::addPending(metal::CommandGraph &graph, const Hy4IndexBindings &
   requireBytes(gate, bytes, "Hy4 index gate");
   if (retained) requireBytes(retained, bind.params.sequence_count * sizeof(uint32_t), "Hy4 index retained rows");
   std::vector<metal::MetalBuffer> bindings{value, gate, retained ? retained : value};
-  appendLanes(bindings, pendingIn, bind.params.sequence_count, pendingBytes, "Hy4 index pending input");
-  appendLanes(bindings, pendingOut, bind.params.sequence_count, pendingBytes, "Hy4 index pending output");
+  const LaneTable tables =
+      laneTable({checkLanes(pendingIn, bind.params.sequence_count, pendingBytes, "Hy4 index pending input"),
+                 checkLanes(pendingOut, bind.params.sequence_count, pendingBytes, "Hy4 index pending output")});
   auto params = bind.params;
   params.use_retained = bool(retained);
   params.use_lane_rows = bool(bind.laneRows);
   bindings.push_back(bind.laneRows ? bind.laneRows : value);
   graph.add("hy4_index_pending", std::move(bindings), params,
             {params.sequence_count, 1, 1}, {HY4_INDEX_WIDTH, 1, 1});
+  graph.addresses(tables, true);
 }
 
 void Hy4Indexer::addScores(metal::CommandGraph &graph, const Hy4IndexBindings &bind, metal::MetalBuffer queries,
@@ -484,15 +489,16 @@ void Hy4Indexer::addScores(metal::CommandGraph &graph, const Hy4IndexBindings &b
   requireBytes(weights, uint64_t{p.rows} * HY4_INDEX_HEADS * sizeof(float), "Hy4 index weights");
   requireBytes(scores, uint64_t{p.rows} * p.score_stride * sizeof(float), "Hy4 index scores");
   std::vector<metal::MetalBuffer> bindings{queries, weights};
-  appendLanes(bindings, bind.indices, p.sequence_count, sizeof(SplashKvPage), "Hy4 index tables");
+  const LaneTable tables = laneTable({checkLanes(bind.indices, p.sequence_count, sizeof(SplashKvPage), "Hy4 index tables")});
   bindings.push_back(scores);
   bindings.push_back(bind.laneRows ? bind.laneRows : scores);
   const bool mma =
-      selectHy4IndexScore(bind.maximumRows, calibration.floatTile.neuralAccelerator) == Hy4IndexScoreTile::Mma;
+      selectHy4IndexScore(bind.maximumRows, (calibration.matmulLanes == MatmulLanes::Quads)) == Hy4IndexScoreTile::Mma;
   graph.add(mma ? "hy4_index_score_mma" : "hy4_index_score_decode", std::move(bindings), p,
             {roundedGroups(p.score_stride, mma ? HY4_INDEX_MMA_GROUPS : HY4_INDEX_DECODE_GROUPS),
              roundedGroups(bind.maximumRows, mma ? HY4_INDEX_MMA_ROWS : 1), p.sequence_count},
             {HY4_INDEX_MMA_THREADS, 1, 1});
+  graph.addresses(tables);
 }
 
 void Hy4Indexer::addSelect(metal::CommandGraph &graph, const Hy4IndexBindings &bind, metal::MetalBuffer scores,

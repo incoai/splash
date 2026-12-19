@@ -192,8 +192,11 @@ std::vector<gguf::Section> layerSections(const QwenTargetDimensions &g, uint32_t
     add(Kind::Quantized, "ffn_routed_up.weight", hidden, d.expertLatentSize);
     add(Kind::Router, "ffn_gate_inp.weight", g.experts, hidden);
     add(Kind::Norm, "exp_probs_b.bias", g.experts);
-    sections.push_back({mtp ? Kind::DraftExperts : Kind::RoutedExperts, p, g.experts, g.expertIntermediateSize, {},
-                        false, d.expertLatentSize});
+    sections.push_back({.kind = mtp ? Kind::DraftExperts : Kind::RoutedExperts,
+                        .name = p,
+                        .rows = g.experts,
+                        .columns = g.expertIntermediateSize,
+                        .inputs = d.expertLatentSize});
     add(Kind::Quantized, "ffn_gate_shexp.weight", g.expertIntermediateSize, hidden);
     add(Kind::Quantized, "ffn_up_shexp.weight", g.expertIntermediateSize, hidden);
     add(Kind::Quantized, "ffn_down_shexp.weight", hidden, g.expertIntermediateSize);

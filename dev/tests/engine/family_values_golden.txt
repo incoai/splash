@@ -2,7 +2,8 @@
 # family Splash serves (model::kFamilies), as
 # dev/tests/engine/family_values_test.cpp writes it, family by family in
 # kFamilies' order, each with the draft dev/tests/fixtures/model-configs
-# describes for it:
+# describes for it, or none for a family that decodes without one
+# (Hy4-flash):
 #
 #   facts: what the options of a start depend on (model::familyFacts),
 #     1 for yes: a MoE FFN, GDN state, a PLE table, sparse KV, every FFN
@@ -10,8 +11,9 @@
 #   kv: the target's KV layout (kv::Layout) and its sliding window, if it
 #     has one;
 #   kv <format>: in each KV format the family takes (FamilyFacts::kvFormats),
-#     a page's bytes, Full and Index (kv::PageForm), the extent alignment and
-#     the smallest and largest extent, in pages;
+#     with --kv-format <format> (ModelDescriptor::kvLayout): a page's bytes,
+#     Full and Index (kv::PageForm), the extent alignment and the smallest and
+#     largest extent, in pages;
 #   kv <format> extent-pages: the extent of a pool of so many pages
 #     (kv::Layout::extentPagesFor);
 #   state <format>: a GDN cell's, a lane's and a cached state's bytes
@@ -215,3 +217,24 @@ namespace bf16 fp32 5b9246989efdd88d9659b386d8d447a7
 state bf16 cell 0 lane 49610752 cached 7667712
 namespace int8 bf16 268a05b16f766ed224e99cca46604adc
 namespace bf16 bf16 5b9246989efdd88d9659b386d8d447a7
+family Hy4-flash
+facts experts 1 recurrent-state 0 ple-table 1 sparse-kv 0 dense-ffn 0 context 1048576..1048576 activations auto
+kv layers 12 heads 1 dimension 576 index 128 keys-only
+kv int8 page 276480 index-page 24576 alignment 128 extents 256..640
+kv int8 extent-pages 1:0 31:0 32:0 63:0 64:0 127:0 128:0 129:0 255:0 256:256 257:256 511:384 512:256 1000:384 4095:384 4096:256 10000:384 65535:384 65536:256 100000:384 262144:256 1000000:384
+kv bf16 page 466944 index-page 24576 alignment 32 extents 160..416
+kv bf16 extent-pages 1:0 31:0 32:0 63:0 64:0 127:0 128:0 129:0 255:224 256:256 257:256 511:160 512:256 1000:192 4095:288 4096:256 10000:256 65535:352 65536:256 100000:160 262144:256 1000000:160
+kv rot8 page 276480 index-page 24576 alignment 128 extents 256..640
+kv rot8 extent-pages 1:0 31:0 32:0 63:0 64:0 127:0 128:0 129:0 255:0 256:256 257:256 511:384 512:256 1000:384 4095:384 4096:256 10000:384 65535:384 65536:256 100000:384 262144:256 1000000:384
+kv rot4 page 184320 index-page 24576 alignment 64 extents 384..1088
+kv rot4 extent-pages 1:0 31:0 32:0 63:0 64:0 127:0 128:0 129:0 255:0 256:0 257:0 511:448 512:512 1000:960 4095:576 4096:512 10000:832 65535:704 65536:512 100000:704 262144:512 1000000:576
+state fp32 cell 17727488 lane 35454976 cached 17727488
+namespace int8 fp32 b256a8e59353de1c7e7b8bbb5c19e06a
+namespace bf16 fp32 81b53a4a5f40ca5bb61bc8543da0beab
+namespace rot8 fp32 27b8e3f2daf2de75cb5d3cb59a11be34
+namespace rot4 fp32 48ccf0da89ce1679883a277f58ba3575
+state bf16 cell 17727488 lane 35454976 cached 17727488
+namespace int8 bf16 b256a8e59353de1c7e7b8bbb5c19e06a
+namespace bf16 bf16 81b53a4a5f40ca5bb61bc8543da0beab
+namespace rot8 bf16 27b8e3f2daf2de75cb5d3cb59a11be34
+namespace rot4 bf16 48ccf0da89ce1679883a277f58ba3575
