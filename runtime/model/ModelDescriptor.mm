@@ -555,6 +555,47 @@ void validateTextConfig(NSDictionary *text, const Inkling2LoopLayout &target, Ta
     if (text[@(key)]) requireBooleans(text, "text config", {{key, expected}});
 }
 
+void validateTextConfig(NSDictionary *text, const NemotronHLayout &target, TargetSource source) {
+  const std::string_view name = sourceName(source);
+  if (const auto difference = sizeDifference(text, target, source)) throw unsupportedModel(difference->difference);
+  requireEqual(requireString(text, @"hybrid_override_pattern", "text config hybrid_override_pattern"),
+               target.layerPattern, name, "text config hybrid_override_pattern");
+  const ops::Mamba2Shape mamba = target.mamba2Shape();
+  requireNumbers(text, name, "text config",
+                 {{"mamba_num_heads", mamba.heads},
+                  {"mamba_head_dim", mamba.headDimension},
+                  {"ssm_state_size", mamba.stateDimension},
+                  {"n_groups", mamba.groups},
+                  {"conv_kernel", kGdnConvolutionTaps},
+                  {"num_experts_per_tok", target.expertsPerToken},
+                  {"moe_intermediate_size", target.expertIntermediateSize},
+                  {"n_shared_experts", 1},
+                  {"moe_shared_expert_intermediate_size", target.intermediateSize},
+                  {"routed_scaling_factor", target.expertRoutedScale},
+                  {"n_group", 1},
+                  {"topk_group", 1}});
+  if (text[@"n_routed_experts"] && source == TargetSource::Safetensors)
+    requireNumbers(text, name, "text config", {{"n_routed_experts", target.experts}});
+  if (text[@"layer_norm_epsilon"]) {
+    const std::string label = "text config layer_norm_epsilon";
+    NSNumber *eps = requireNumber(text[@"layer_norm_epsilon"], label);
+    if (std::abs(eps.doubleValue - double(target.normEpsilon)) > double(target.normEpsilon) * 1e-5)
+      throw std::invalid_argument(label + " mismatch: " + std::string(name) + " " + eps.description.UTF8String +
+                                  ", runtime " + @(target.normEpsilon).description.UTF8String);
+  }
+  requireBooleans(text, "text config", {{"norm_topk_prob", true}});
+  if (text[@"mlp_hidden_act"])
+    requireEqual(requireString(text, @"mlp_hidden_act", "text config mlp_hidden_act"), "relu2", name,
+                 "text config mlp_hidden_act");
+  if (text[@"mamba_hidden_act"])
+    requireEqual(requireString(text, @"mamba_hidden_act", "text config mamba_hidden_act"), "silu", name,
+                 "text config mamba_hidden_act");
+  for (const auto &[key, expected] : {std::pair{"use_conv_bias", true}, std::pair{"attention_bias", false},
+                                      std::pair{"mlp_bias", false}, std::pair{"use_bias", false},
+                                      std::pair{"tie_word_embeddings", false}})
+    if (text[@(key)]) requireBooleans(text, "text config", {{key, expected}});
+}
+
 // The mask token a DFlash2 draft of a family whose drafts choose theirs
 // names (dflash_config.mask_token_id), which must be one of the target's
 // reserved tokens; readDraftLayout then holds the draft to it.
@@ -1424,12 +1465,19 @@ bool ModelDescriptor::valid() const noexcept {
       !capabilities.vocabularySize ||
       !capabilities.maximumContextTokens ||
       !targetKvLayout.valid() || !stateLayout.valid() ||
-      stateLayout.draft != draft.stateLayout() ||
-      vision.outputHiddenSize != draft.hiddenSize) {
+      stateLayout.draft != draft.stateLayout()) {
     return false;
   }
   return std::visit(
       [&](const auto &layout) {
+        const bool draftMatches =
+            draft.present() == layout.hasDraft &&
+            (!draft.present() ||
+             (layout.hiddenSize == draft.hiddenSize &&
+              draft.targetLayerCount && draft.targetLayerCount <= ExecutionLimits::maximumDraftTargetLayers &&
+              draft.targetLayers[draft.targetLayerCount - 1] < layout.draftReadableLayers() &&
+              (!layout.draftChoosesMaskToken() ||
+               (layout.maskToken >= layout.firstDraftMaskToken && layout.maskToken <= layout.lastDraftMaskToken))));
         return layout.vocabularySize == capabilities.vocabularySize &&
                layout.servedContextTokens(ropeScaling) ==
                    capabilities.maximumContextTokens &&
@@ -1442,12 +1490,7 @@ bool ModelDescriptor::valid() const noexcept {
                (!capabilities.sparseKv || capabilities.sparseKv->blockTokens == SPLASH_ATTENTION_BLOCK_TOKENS) &&
                vision.tower == layout.visionTower && vision.outputHiddenSize == layout.hiddenSize &&
                capabilities.imagePatchPixels == vision.patchSize &&
-               layout.hiddenSize == draft.hiddenSize &&
-               draft.targetLayerCount && draft.targetLayerCount <= ExecutionLimits::maximumDraftTargetLayers &&
-               draft.targetLayers[draft.targetLayerCount - 1] < layout.draftReadableLayers() &&
-               // A family whose drafts choose the mask token holds its draft's.
-               (!layout.draftChoosesMaskToken() ||
-                (layout.maskToken >= layout.firstDraftMaskToken && layout.maskToken <= layout.lastDraftMaskToken)) &&
+               draftMatches &&
                layout.kvLayout() == targetKvLayout &&
                layout.gdnStateLayout() == stateLayout.target;
       },
@@ -1671,11 +1714,11 @@ ModelDescriptor inspectModelRoot(const std::filesystem::path &root) {
     const std::string targetFormat = requireString(record, @"target_format", "target format");
     const std::string visionFormat = requireString(record, @"vision_format", "vision format");
     NSDictionary *config = readObject(root / "config.json", "upstream model config");
-    // Every family decodes with its DFlash2 draft, in draft/.
-    if (!std::filesystem::exists(root / "draft"))
-      throw std::invalid_argument("the model's root holds no draft/ for its DFlash2 draft");
-    NSDictionary *draft = readObject(root / "draft" / "config.json", "draft config");
+    const bool hasDraftDir = std::filesystem::exists(root / "draft");
+    NSDictionary *draft = hasDraftDir ? readObject(root / "draft" / "config.json", "draft config") : nil;
     ModelDescriptor result = describeSourceModel(std::move(name), targetFormat, visionFormat, config, draft);
+    if (!hasDraftDir && std::visit([](const auto &layout) { return layout.hasDraft; }, result.target))
+      throw std::invalid_argument("the model's root holds no draft/ for its DFlash2 draft");
     result.sourceIdentity = std::move(sourceIdentity);
     if (!result.valid()) throw std::invalid_argument("incompatible target and draft model");
     if (std::filesystem::exists(root / "lora")) {
@@ -1685,7 +1728,8 @@ ModelDescriptor inspectModelRoot(const std::filesystem::path &root) {
         throw std::invalid_argument("LoRA adapters are not supported with oQh models. Remove the adapter or "
                                     "choose a different base model.");
       // The modules are the Qwen layers' (model/LoraAdapter.hpp).
-      if (std::holds_alternative<Inkling2LoopLayout>(result.target))
+      if (std::holds_alternative<Inkling2LoopLayout>(result.target) ||
+          std::holds_alternative<NemotronHLayout>(result.target))
         throw std::invalid_argument("Splash applies no LoRA adapter to " + std::string(result.family()));
       result.lora = loraAdapterLayout(root / "lora");
     }

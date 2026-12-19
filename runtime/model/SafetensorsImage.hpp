@@ -137,7 +137,9 @@ struct SectionSource final {
   std::string name;
   uint64_t first = 0, rows = 0;
   uint32_t windows = 1, window = 0;
-  bool transposed = false, reversed = false, widened = false;
+  bool transposed = false, reversed = false, widened = false, decay = false;
+  // For RoutedExperts stored as separate per-expert modules `<name><e><suffix>`.
+  std::string expertSuffix{};
 };
 // A family's names for the sections of its images: the sources of a section,
 // one but for the routed experts' three (gate, up and down) and a Values

@@ -1381,13 +1381,16 @@ def _start_as_installed(selection, installed, draft, changes, answered):
     it kept the installation (KEPT), whatever else it assembled again."""
     if changes:
         print(f"Updating {selection.model}: {'; '.join(changes)}.", flush=True)
-        assembled = _keeping_installation(
+        outcome = _keeping_installation(
             selection,
             installed,
             f"update it ({'; '.join(changes)})",
-            lambda: _reassemble(selection, installed, draft),
+            lambda: (True, _reassemble(selection, installed, draft)),
         )
-        if not assembled or (draft and assembled.identity() != draft.identity()):
+        if outcome is None:
+            return KEPT
+        _, assembled = outcome
+        if draft and (not assembled or assembled.identity() != draft.identity()):
             return KEPT
         return UPDATED if answered else UNREACHABLE
     if (replaced := _retain_installed(selection)) is None:
@@ -1529,14 +1532,18 @@ def _install(
         # holding the tower and text tensors, downloads once.
         names = set(target.files.values())
         following = sum(size for size, _ in repo.missing(names))
-        draft, files = _draft(target, installed, draft, following)
+        if draft is not None:
+            draft, files = _draft(target, installed, draft, following)
+        else:
+            files = {}
         files |= borrowed
         vision = "disabled" if target.vision_format == "none" else "enabled"
         if target.vision_note:
             vision += f" ({target.vision_note})"
+        draft_label = draft.name if draft is not None else "none"
         print(
             f"Installing {selection.model} as {target.family.name} ({target.format}); "
-            f"draft {draft.name}; vision {vision}.",
+            f"draft {draft_label}; vision {vision}.",
             flush=True,
         )
         downloaded = repo.download(names)
@@ -1621,13 +1628,16 @@ def assembly_record(model, target, repo, draft, installed=None, tokenizer=None):
     target records why it serves no images where the Hub's listing of its
     commit said so: now (listed: not the Hub cache's), or as installed, the
     assembly of the same commit it replaces, records it."""
+    sources = {"target": repo.identity()}
+    if draft is not None:
+        sources["draft"] = draft.identity()
     record = {
         "version": 1,
         "model": model,
         "family": target.family.name,
         "target_format": target.format,
         "vision_format": target.vision_format,
-        "sources": {"target": repo.identity(), "draft": draft.identity()},
+        "sources": sources,
     }
     if tokenizer is not None:
         record["sources"]["tokenizer"] = tokenizer.identity()
@@ -1854,13 +1864,15 @@ def _changes(installed, family, draft):
     if family is None:
         return [f"no supported family is named {installed['family']}"]
     changes = []
-    recorded = installed["sources"]["draft"]
-    if draft.identity() != recorded:
+    recorded = installed["sources"].get("draft")
+    if draft is not None and draft.identity() != recorded:
         changes.append(
             f"{draft.name} moved from {recorded['revision'][:12]} to {draft.revision[:12]}"
-            if draft.name == recorded["repo"]
+            if recorded and draft.name == recorded["repo"]
             else f"its draft is now {_at(draft)}"
         )
+    elif draft is None and recorded is not None:
+        changes.append("its draft was removed")
     borrowed = installed["sources"].get("tokenizer")
     release = family.tokenizer_release
     if borrowed and release and borrowed != release.identity():
@@ -1887,7 +1899,13 @@ def _resolve_draft(family, selection, installed, target):
     a draft the family named before where the cache lacks its own
     (family_draft), and a --draft-revision commit may be one of such a
     draft's (_draft_names)."""
-    recorded = installed and installed["sources"]["draft"]
+    recorded = installed and installed["sources"].get("draft")
+    if not selection.draft_model and not family.draft_repo:
+        if selection.draft_revision:
+            raise models.ModelError(
+                f"{family.name} has no default draft; pass --draft-model with --draft-revision"
+            )
+        return None
     asked = target.listed
     if recorded and not asked:
         return hub.Repository(recorded["repo"], recorded["revision"], frozenset())
@@ -2015,7 +2033,7 @@ def _draft(target, installed, draft, following=0):
     (downloaded and checked for the target). following is the bytes of the
     downloads after it (Repository.download's reserve)."""
     family = target.family
-    recorded = installed and installed["sources"]["draft"]
+    recorded = installed and installed["sources"].get("draft")
     if draft.identity() != recorded:
         try:
             with hub.as_model_errors(f"cannot fetch the {family.name} draft"):

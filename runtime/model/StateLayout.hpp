@@ -113,6 +113,7 @@ struct DraftStateLayout final {
   uint32_t headDimension = 0;
   uint32_t contextWidth = 0;
 
+  [[nodiscard]] constexpr bool present() const noexcept { return layers != 0; }
   [[nodiscard]] constexpr bool valid() const noexcept {
     return layers && kvHeads && headDimension && contextWidth &&
            contextWidth % SPLASH_DRAFT_CONTEXT_GROUP == 0;
@@ -125,7 +126,7 @@ struct DraftStateLayout final {
     return uint64_t{layers} * 2 * tensorBytes();
   }
   [[nodiscard]] constexpr uint64_t windowBytes() const noexcept {
-    return draft_context_window_bytes(contextWidth);
+    return present() ? draft_context_window_bytes(contextWidth) : 0;
   }
 
   bool operator==(const DraftStateLayout &) const = default;
@@ -142,7 +143,7 @@ struct CompositeStateLayout final {
   DraftStateLayout draft;
 
   [[nodiscard]] constexpr bool valid() const noexcept {
-    return target.valid() && draft.valid();
+    return target.valid() && (draft == DraftStateLayout{} || draft.valid());
   }
   [[nodiscard]] constexpr uint64_t laneBytes() const noexcept {
     return kLaneGdnCells * target.cellBytes() + draft.ringBytes() +

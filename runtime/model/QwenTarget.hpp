@@ -10,6 +10,7 @@
 #include "ops/ExecutionPlans.hpp"
 #include "ops/LaneRows.hpp"
 #include "ops/Linear.hpp"
+#include "ops/Mamba2.hpp"
 #include "ops/MoE.hpp"
 #include "ops/Normalization.hpp"
 #include "ops/PagedAttention.hpp"
@@ -205,11 +206,14 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
     return {gdnKeyHeads, gdnValueHeads, gdnHeadDimension,
             convolutionDimension, packedGdnWidth, gdnSigmoidGate};
   }
+  [[nodiscard]] constexpr ops::Mamba2Shape mamba2Shape() const noexcept {
+    return {gdnKeyHeads, gdnValueHeads, gdnHeadDimension, mamba2StateDimension};
+  }
   // The layout itself was checked by requireQwenLayout when the target
-  // loaded. The draft reads 1 to ExecutionLimits::maximumDraftTargetLayers
-  // of its layers, ascending, or its head's rows past them where it reads
-  // layer inputs (draftReadableLayers). A target without GDN layers has no
-  // GDN shape.
+  // loaded. The draft reads 0 (draftless) or 1 to
+  // ExecutionLimits::maximumDraftTargetLayers of its layers, ascending, or its
+  // head's rows past them where it reads layer inputs (draftReadableLayers).
+  // A target without GDN or Mamba-2 layers has no recurrent shape.
   // The projection lists hold every projection the weights dispatch, which
   // each have sizes; a target with dense FFNs, a MoE target's leading layers
   // too, holds their gate and up projections.
@@ -220,14 +224,19 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
       });
     };
     const auto captured = [&] {
-      if (!captureLayerCount || captureLayerCount > ExecutionLimits::maximumDraftTargetLayers) return false;
+      if (!captureLayerCount) return true;
+      if (captureLayerCount > ExecutionLimits::maximumDraftTargetLayers) return false;
       const auto ids = captureLayers();
       return std::ranges::adjacent_find(ids, std::ranges::greater_equal{}) == ids.end() &&
              ids.back() < draftReadableLayers() && (!draftReadsNextMix || hyperConnected());
     };
     const bool dense = intermediateSize && sized(gateUpProjections);
-    return captured() && stateLayout.layers + kvLayout.attentionLayers == layers &&
-           (!stateLayout.layers || gdnShape().valid()) &&
+    const bool layerPartition = mamba2StateDimension
+                                    ? stateLayout.layers + kvLayout.attentionLayers <= layers &&
+                                          !mamba2Shape().compiledSuffix().empty()
+                                    : stateLayout.layers + kvLayout.attentionLayers == layers &&
+                                          (!stateLayout.layers || gdnShape().valid());
+    return captured() && layerPartition &&
            kvLayout.kvHeads == attentionKvHeads &&
            kvLayout.headDimension == attentionHeadDimension &&
            sized(prefillProjections) && sized(decodeProjections) &&
@@ -717,7 +726,14 @@ protected:
     if (!range.first)
       for (Step &step : steps) layers.addPrefillBegin(step);
     for (uint32_t index = 0; index < range.first; ++index)
-      for (Step &step : steps) ++(layers.attends(index) ? step.attentionLayer : step.gdnLayer);
+      for (Step &step : steps) {
+        if constexpr (requires { layers.isRecurrent(index); }) {
+          if (layers.attends(index)) ++step.attentionLayer;
+          else if (layers.isRecurrent(index)) ++step.gdnLayer;
+        } else {
+          ++(layers.attends(index) ? step.attentionLayer : step.gdnLayer);
+        }
+      }
     std::vector<ops::MoeLoadPart> parts;
     if (geometry_.ffnKind == QwenFfnKind::SparseMoe)
       for (const Step &step : steps) parts.push_back({&step.ffn, &*step.moe});
