@@ -1075,8 +1075,8 @@ would only be accepted less: the target verifies every token it proposes.
 A draft of Muse Glimmer
 (z-lab/Muse-Glimmer-30B-DFlash2) states its target's epsilon, 1e-5, and the
 scale and cap of its logits (`dflash_config.output_multiplier`,
-`final_logit_softcapping`), which must equal the target's, and no
-`selector_softcap_mode`: its head finishes its logits as the target's does
+`final_logit_softcapping`), which, where stated, must equal the target's,
+and no `selector_softcap_mode`: its head finishes its logits as the target's does
 (`LogitFinish`, scaled and capped) before its selector reads them. Muse
 Glimmer 1.5's official assistant (`meta-models/Muse-Glimmer-1.5-30B-assistant`)
 states neither, and takes its target's. A draft's rows after its anchor read the
