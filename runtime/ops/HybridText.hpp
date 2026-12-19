@@ -21,9 +21,11 @@ struct AttentionLane final {
 struct TextMatrix final {
   metal::MetalBuffer values;
   uint32_t outputs, inputs;
-  // Optional symmetric block-32 Q8_0 BF16 scales [outputs, inputs/32]; when
+  // Optional symmetric block-32 Q8_0 scales [outputs, inputs/32]; when
   // set, `values` stores int8 codes [outputs, inputs] instead of BF16 weights.
+  // Scales are BF16 by default, or native GGML FP16 when `fp16Scales` is set.
   metal::MetalBuffer scales{};
+  bool fp16Scales = false;
   [[nodiscard]] bool isQ8() const noexcept { return static_cast<bool>(scales); }
 };
 
@@ -98,6 +100,10 @@ public:
   HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t context);
   void embed(metal::CommandGraph &graph, const metal::MetalBuffer &tokens, const metal::MetalBuffer &table,
              uint32_t rows) const;
+  void embed(metal::CommandGraph &graph, const metal::MetalBuffer &tokens, const TextMatrix &table,
+             uint32_t rows) const;
+  void embedRowsQ8(metal::CommandGraph &graph, const metal::MetalBuffer &tokens, const TextMatrix &table,
+                   const metal::MetalBuffer &out, uint32_t rows) const;
   void read(metal::CommandGraph &graph, const WideReader &reader, const metal::MetalBuffer &out, uint32_t rows) const;
   void readPair(metal::CommandGraph &graph, const WideReader &readerA, const metal::MetalBuffer &outA,
                 const WideReader &readerB, const metal::MetalBuffer &outB, uint32_t rows) const;
@@ -135,6 +141,9 @@ public:
                uint32_t offset, uint32_t rows, bool cacheOnly) const;
   void predict(metal::CommandGraph &graph, const PredictionWeights &weights, const SparseHistory &cache,
                const metal::MetalBuffer &ids, const metal::MetalBuffer &embedding, const metal::MetalBuffer &hidden,
+               std::span<const AttentionLane> lanes, bool cacheOnly) const;
+  void predict(metal::CommandGraph &graph, const PredictionWeights &weights, const SparseHistory &cache,
+               const metal::MetalBuffer &ids, const TextMatrix &embedding, const metal::MetalBuffer &hidden,
                std::span<const AttentionLane> lanes, bool cacheOnly) const;
   void propose(metal::CommandGraph &graph, const DraftHeadMatrix &head, const metal::MetalBuffer &id,
                uint32_t allowMask = TEXT_ALLOW_ALL, float invTemperature = 0.0f, uint64_t seed = 0,

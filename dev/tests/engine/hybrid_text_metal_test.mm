@@ -1662,10 +1662,13 @@ void verifyMixedBatch(MetalBackend &backend, const std::filesystem::path &direct
   NemoChonk::DraftOptions masked{};
   masked.allowMask = TEXT_ALLOW_MASKED;
   for (uint32_t extent : {1u, NemoChonk::firstTextToken, NemoChonk::vocabulary + 1}) {
-    masked.lateDraftRows = extent;
-    NemoChonk::LaneSubmit invalid{0, token, true, first, NemoChonk::predictionDepth, masked};
-    rejects([&] { static_cast<void>(model.submitBatch({&invalid, 1}, {}, NemoChonk::Phase::Decode).wait()); },
-            "draft vocabulary", "unsafe draft vocabulary accepted");
+    for (bool late : {false, true}) {
+      masked.lateDraftRows = late ? extent : 0;
+      masked.draftRows = late ? 0 : extent;
+      NemoChonk::LaneSubmit invalid{0, token, true, first, NemoChonk::predictionDepth, masked};
+      rejects([&] { static_cast<void>(model.submitBatch({&invalid, 1}, {}, NemoChonk::Phase::Decode).wait()); },
+              "draft vocabulary", "unsafe draft vocabulary accepted");
+    }
   }
 
   // The anchor and first proposal have identical inputs with either draft
@@ -1688,6 +1691,34 @@ void verifyMixedBatch(MetalBackend &backend, const std::filesystem::path &direct
   };
   const auto full = checkDraft(false);
   require(checkDraft(true) == full, "late draft search changed the verified prefix");
+
+  // Reuse a full proposal buffer for a shorter sampled head. Both the
+  // argmax and the probability normalizer must ignore its previous tail.
+  for (uint32_t extent : {NemoChonk::vocabulary, 32768u, NemoChonk::firstTextToken + 1}) {
+    model.reset(true);
+    static_cast<void>(model.append(token));
+    NemoChonk::DraftOptions options{};
+    options.allowMask = TEXT_ALLOW_MASKED;
+    options.invTemperature = 1.0f;
+    options.draftRows = extent;
+    NemoChonk::LaneSubmit request{0, token, true, first, NemoChonk::predictionDepth, options};
+    static_cast<void>(model.submitBatch({&request, 1}, {}, NemoChonk::Phase::Decode).wait());
+    for (uint32_t j = 0; j < NemoChonk::predictionDepth; ++j) {
+      require(model.verifiedLogits(j).size() == NemoChonk::vocabulary, "target vocabulary truncated");
+      const auto q = model.draftLogits(j);
+      require(q.size() == extent && model.proposal(j) >= NemoChonk::firstTextToken && model.proposal(j) < extent,
+              "proposal outside sampled vocabulary");
+      const auto text = q.subspan(NemoChonk::firstTextToken);
+      const float best = std::ranges::max(text);
+      double sum = 0;
+      for (float value : text)
+        if (value >= best - 18.5f) sum += std::exp(double(value) - best);
+      const auto filtered = model.draftFiltered(j);
+      require(filtered && filtered->maxVal == best && std::abs(filtered->sumExp - sum) < 1e-4 * sum,
+              "incorrect compact draft normalization");
+    }
+    model.commit(0);
+  }
 }
 
 // Lane 0 needs a two-token close while lane 1 can still draft.

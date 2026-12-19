@@ -318,6 +318,31 @@ void HybridText::embed(CommandGraph &graph, const MetalBuffer &tokens, const Met
   graph.add("wide_embed", {tokens, table, streams}, {WIDE_WIDTH / 256, rows, 1});
 }
 
+void HybridText::embed(CommandGraph &graph, const MetalBuffer &tokens, const TextMatrix &table, uint32_t rows) const {
+  if (!table.isQ8()) {
+    embed(graph, tokens, table.values, rows);
+    return;
+  }
+  if (!rows || rows > capacity_) throw std::invalid_argument("invalid embedding rows");
+  requireBytes(tokens, uint64_t{rows} * 4, "token IDs");
+  requireBytes(table.values, uint64_t{262144} * WIDE_WIDTH, "Q8 token table codes");
+  requireBytes(table.scales, uint64_t{262144} * (WIDE_WIDTH / 32u) * 2, "Q8 token table scales");
+  graph.add(table.fp16Scales ? "wide_embed_q8_f16" : "wide_embed_q8", {tokens, table.values, table.scales, streams},
+            {WIDE_WIDTH / 256, rows, 1});
+}
+
+void HybridText::embedRowsQ8(CommandGraph &graph, const MetalBuffer &tokens, const TextMatrix &table,
+                             const MetalBuffer &out, uint32_t rows) const {
+  if (!rows) throw std::invalid_argument("invalid embedding rows");
+  if (!table.isQ8()) throw std::invalid_argument("expected Q8 embedding table");
+  requireBytes(tokens, uint64_t{rows} * 4, "token IDs");
+  requireBytes(table.values, uint64_t{262144} * WIDE_WIDTH, "Q8 token table codes");
+  requireBytes(table.scales, uint64_t{262144} * (WIDE_WIDTH / 32u) * 2, "Q8 token table scales");
+  requireBytes(out, uint64_t{rows} * WIDE_WIDTH * 2, "BF16 embedding rows");
+  graph.add(table.fp16Scales ? "embed_rows_q8_f16" : "embed_rows_q8", {tokens, table.values, table.scales, out},
+            {WIDE_WIDTH / 256, rows, 1});
+}
+
 void HybridText::read(CommandGraph &graph, const WideReader &r, const MetalBuffer &out, uint32_t rows) const {
   if (!rows || rows > capacity_) throw std::invalid_argument("invalid reader rows");
   requireBytes(r.read, 6, "read logits");
@@ -505,12 +530,12 @@ void HybridText::attention(CommandGraph &graph, const SparseWeights &w, const Sp
     if (lane.position + lane.rows > SPARSE_KEYS) anySparse = true;
   }
   if (!totalRows || totalRows > capacity_) throw std::invalid_argument("invalid sparse attention range");
-  const bool fp8Kv = pass == SparsePass::Target;
+  const bool fp8Kv = static_cast<bool>(cache.keyScales);
   // Predictor KV at logical position k = i - 1 depends on token i, so storing
   // it at physical slot k + 1 = i keeps every token's target and predictor KV
   // on the same KvCache page and prevents continuations from mutating shared
   // prefix pages.
-  const uint32_t slotBias = fp8Kv ? 0u : 1u;
+  const uint32_t slotBias = (pass == SparsePass::Target) ? 0u : 1u;
   auto rowView = [&](const MetalBuffer &b, uint32_t rowOff, uint32_t count, uint32_t rowBytes) {
     return backend_.view(b, uint64_t{rowOff} * rowBytes, uint64_t{count} * rowBytes);
   };
@@ -746,15 +771,28 @@ void HybridText::predict(CommandGraph &graph, const PredictionWeights &w, const 
 void HybridText::predict(CommandGraph &graph, const PredictionWeights &w, const SparseHistory &cache,
                          const MetalBuffer &ids, const MetalBuffer &embedding, const MetalBuffer &hidden,
                          std::span<const AttentionLane> lanes, bool cacheOnly) const {
+  predict(graph, w, cache, ids, TextMatrix{embedding, 262144u, WIDE_WIDTH, {}}, hidden, lanes, cacheOnly);
+}
+
+void HybridText::predict(CommandGraph &graph, const PredictionWeights &w, const SparseHistory &cache,
+                         const MetalBuffer &ids, const TextMatrix &embedding, const MetalBuffer &hidden,
+                         std::span<const AttentionLane> lanes, bool cacheOnly) const {
   uint32_t rows = 0;
   for (const auto &lane : lanes) rows += lane.rows;
   if (!rows || rows > capacity_) throw std::invalid_argument("invalid prediction range");
   requireBytes(ids, uint64_t{rows} * 4, "prediction tokens");
   requireBytes(hidden, uint64_t{rows} * WIDE_WIDTH * 2, "prediction hidden rows");
-  requireBytes(embedding, uint64_t{262144} * WIDE_WIDTH * 2, "prediction embeddings");
   for (const auto &weight : {w.normE, w.normH, w.attentionNorm, w.shortcutNorm, w.ffnNorm, w.outputNorm})
     requireBytes(weight, WIDE_WIDTH * 2, "prediction norm");
-  graph.add("prediction_pair", {ids, embedding, hidden, w.normE, w.normH, expanded_}, {2, rows, 1});
+  if (embedding.isQ8()) {
+    requireBytes(embedding.values, uint64_t{262144} * WIDE_WIDTH, "Q8 prediction embeddings codes");
+    requireBytes(embedding.scales, uint64_t{262144} * (WIDE_WIDTH / 32u) * 2, "Q8 prediction embeddings scales");
+    graph.add(embedding.fp16Scales ? "prediction_pair_q8_f16" : "prediction_pair_q8",
+              {ids, embedding.values, embedding.scales, hidden, w.normE, w.normH, expanded_}, {2, rows, 1});
+  } else {
+    requireBytes(embedding.values, uint64_t{262144} * WIDE_WIDTH * 2, "prediction embeddings");
+    graph.add("prediction_pair", {ids, embedding.values, hidden, w.normE, w.normH, expanded_}, {2, rows, 1});
+  }
   project(graph, w.projection, expanded_, prediction, rows);
   auto norm = [&](MetalBuffer weight, MetalBuffer out) {
     graph.add("prediction_norm", {prediction, std::move(weight), std::move(out)}, {rows, 1, 1});

@@ -3,10 +3,17 @@
 #include "model/SlotRecycler.hpp"
 #include "ops/PagedKv.hpp"
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
+#include <sys/sysctl.h>
+
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -26,10 +33,23 @@ constexpr uint64_t kHostPageBytes = 16384;
 constexpr uint32_t kInvalidSlot = UINT32_MAX;
 constexpr uint64_t kGgufMxfp4BlockBytes = 17u;
 constexpr uint64_t kGgufExpertBlocks = LATENT_W1_SCALES_BYTES; // 4096 * (768/32) = 768 * (4096/32) = 98,304
+// Each decode miss loads both matrices. Keep the slices block aligned so
+// independent readers unpack directly into disjoint code and scale spans.
+constexpr uint32_t kPartsPerMatrix = 4u;
+constexpr uint32_t kPartsPerExpert = 2u * kPartsPerMatrix;
+constexpr uint64_t kPartBlocks = kGgufExpertBlocks / kPartsPerMatrix;
 constexpr uint64_t kGgufExpertMatrixBytes = kGgufExpertBlocks * kGgufMxfp4BlockBytes;
-static_assert(LATENT_W1_SCALES_BYTES == LATENT_W2_SCALES_BYTES &&
+constexpr uint64_t kPartBytes = kPartBlocks * kGgufMxfp4BlockBytes;
+static_assert(kGgufExpertBlocks % kPartsPerMatrix == 0u &&
+              LATENT_W1_SCALES_BYTES == LATENT_W2_SCALES_BYTES &&
               LATENT_W1_CODES_BYTES == kGgufExpertBlocks * 16u &&
               LATENT_W2_CODES_BYTES == kGgufExpertBlocks * 16u);
+
+uint64_t hostPhysicalMemoryBytes() noexcept {
+  uint64_t bytes = 0;
+  size_t size = sizeof(bytes);
+  return sysctlbyname("hw.memsize", &bytes, &size, nullptr, 0) == 0 && size == sizeof(bytes) ? bytes : 0;
+}
 
 uint64_t slotTableBytesFor(uint32_t numLayers) noexcept {
   return uint64_t{numLayers} * LATENT_EXPERTS * sizeof(uint32_t);
@@ -45,6 +65,7 @@ uint32_t encodeSlot(uint32_t chunk, uint32_t local) noexcept {
 
 struct AlignedRead final {
   const WeightSource *file = nullptr;
+  const WeightSource *cachedFile = nullptr;
   uint64_t alignedStart = 0;
   uint64_t inPage = 0;
   uint64_t readLen = 0;
@@ -57,19 +78,21 @@ AlignedRead planAlignedRead(const WeightSource &file, uint64_t dataOffset, uint6
   const uint64_t alignedEnd = (fileOff + len + kHostPageBytes - 1) & ~(kHostPageBytes - 1);
   const uint64_t readLen = std::min(alignedEnd, file.bytes()) - alignedStart;
   if (inPage + len > readLen) throw std::invalid_argument("streamed expert slice runs past file end");
-  return {&file, alignedStart, inPage, readLen};
+  return {&file, nullptr, alignedStart, inPage, readLen};
 }
 
 struct PlannedSource final {
   LatentExpertSource raw;
   bool isGguf = false;
   bool contiguous = false;
+  const WeightSource *cachedContiguousFile = nullptr;
   uint64_t fileOffset = 0;
   uint64_t alignedStart = 0;
   uint64_t inPage = 0;
   uint64_t readLen = 0;
   AlignedRead ggufW1{};
   AlignedRead ggufW2{};
+  std::array<AlignedRead, kPartsPerExpert> ggufParts{};
 };
 
 PlannedSource planSource(const LatentExpertSource &src) {
@@ -81,6 +104,10 @@ PlannedSource planSource(const LatentExpertSource &src) {
     p.isGguf = true;
     p.ggufW1 = planAlignedRead(*src.ggufW1.file, src.ggufW1.offset, kGgufExpertMatrixBytes);
     p.ggufW2 = planAlignedRead(*src.ggufW2.file, src.ggufW2.offset, kGgufExpertMatrixBytes);
+    for (uint32_t i = 0; i < kPartsPerExpert; ++i) {
+      const auto &matrix = i < kPartsPerMatrix ? src.ggufW1 : src.ggufW2;
+      p.ggufParts[i] = planAlignedRead(*matrix.file, matrix.offset + (i % kPartsPerMatrix) * kPartBytes, kPartBytes);
+    }
     return p;
   }
   if (!src.w1Scales || !src.w2Codes || !src.w2Scales)
@@ -109,18 +136,33 @@ PlannedSource planSource(const LatentExpertSource &src) {
   return p;
 }
 
-uint64_t readExpertIntoSlot(const PlannedSource &src, uint8_t *slotPtr) {
+uint64_t readGgufPartIntoSlot(const PlannedSource &src, uint32_t part, uint8_t *slotPtr, bool useCache) {
+  thread_local std::vector<uint8_t> raw(kPartBytes + 2 * kHostPageBytes);
+  const AlignedRead &ar = src.ggufParts[part];
+  const WeightSource *file = (useCache && ar.cachedFile) ? ar.cachedFile : ar.file;
+  file->readFile(ar.alignedStart, {raw.data(), ar.readLen});
+  const uint64_t block = (part % kPartsPerMatrix) * kPartBlocks;
+  const uint64_t codesOff = (part < kPartsPerMatrix ? 0u : LATENT_W2_CODES_OFF) + block * 16u;
+  const uint64_t scalesOff = (part < kPartsPerMatrix ? LATENT_W1_SCALES_OFF : LATENT_W2_SCALES_OFF) + block;
+  unpackGgmlMxfp4Matrix(raw.data() + ar.inPage, slotPtr + codesOff, slotPtr + scalesOff, kPartBlocks);
+  return ar.readLen;
+}
+
+uint64_t readExpertIntoSlot(const PlannedSource &src, uint8_t *slotPtr, bool useCache = false) {
   if (src.isGguf) {
     thread_local std::vector<uint8_t> raw(kGgufExpertMatrixBytes + 2 * kHostPageBytes);
-    src.ggufW1.file->readFile(src.ggufW1.alignedStart, {raw.data(), src.ggufW1.readLen});
+    const WeightSource *f1 = (useCache && src.ggufW1.cachedFile) ? src.ggufW1.cachedFile : src.ggufW1.file;
+    f1->readFile(src.ggufW1.alignedStart, {raw.data(), src.ggufW1.readLen});
     unpackGgmlMxfp4Matrix(raw.data() + src.ggufW1.inPage, slotPtr, slotPtr + LATENT_W1_SCALES_OFF, kGgufExpertBlocks);
-    src.ggufW2.file->readFile(src.ggufW2.alignedStart, {raw.data(), src.ggufW2.readLen});
+    const WeightSource *f2 = (useCache && src.ggufW2.cachedFile) ? src.ggufW2.cachedFile : src.ggufW2.file;
+    f2->readFile(src.ggufW2.alignedStart, {raw.data(), src.ggufW2.readLen});
     unpackGgmlMxfp4Matrix(raw.data() + src.ggufW2.inPage, slotPtr + LATENT_W2_CODES_OFF,
                           slotPtr + LATENT_W2_SCALES_OFF, kGgufExpertBlocks);
     return src.ggufW1.readLen + src.ggufW2.readLen;
   }
   if (src.contiguous) {
-    src.raw.w1Codes->file->readFile(src.alignedStart, {slotPtr, src.readLen});
+    const WeightSource *f = (useCache && src.cachedContiguousFile) ? src.cachedContiguousFile : src.raw.w1Codes->file;
+    f->readFile(src.alignedStart, {slotPtr, src.readLen});
     if (src.inPage) std::memmove(slotPtr, slotPtr + src.inPage, LATENT_EXPERT_SLOT_BYTES);
     return src.readLen;
   }
@@ -228,6 +270,8 @@ struct LatentExpertStore::Impl final {
 
   metal::MetalBackend &backend;
   std::shared_ptr<const void> sourcesOwner;
+  std::vector<std::shared_ptr<const WeightSource>> cachedSources;
+  std::unique_ptr<CachedSpans> cachedSpans;
   std::shared_ptr<SsdReaders> readers;
   std::function<void()> checkSources;
   std::vector<std::vector<PlannedSource>> layers;
@@ -246,6 +290,7 @@ struct LatentExpertStore::Impl final {
   SlotRecycler recycler;
   std::vector<SlotOwner> owners;
   uint64_t residentCount = 0;
+  std::atomic<uint64_t> residentCountAtomic{0};
   uint64_t loadSeq = 0;
   bool released = false;
   bool failed = false;
@@ -294,6 +339,39 @@ struct LatentExpertStore::Impl final {
         prefillAheadMinRows(aheadMinRows), prefillAheadMinDistinct(aheadMinDistinct), plan(std::move(p)),
         recycler(plan.floorSlots), owners(plan.floorSlots) {
     resetPredictions();
+    // On 48+ GiB Macs, reopen underlying weight files with OS page cache enabled
+    // for decode misses, gated by Splash's CachedSpans pressure/room policy so
+    // smaller Macs (24/36 GiB) or memory-pressured hosts stay on F_NOCACHE and
+    // invalidate cached pages cleanly without triggering RAM compression.
+    const TableFileCache decodeCacheMode =
+        tableFileCacheOf(TableFileCache::Auto, /*planes=*/true, hostPhysicalMemoryBytes());
+    std::map<const WeightSource *, const WeightSource *> reopened;
+    std::vector<CachedSpans::Span> spans;
+    auto cachedFor = [&](const WeightSource *file) -> const WeightSource * {
+      if (!file || decodeCacheMode == TableFileCache::Off) return nullptr;
+      const auto [it, inserted] = reopened.try_emplace(file, nullptr);
+      if (inserted) {
+        if (auto dup = reopenWeightSource(*file, WeightReads::Cached)) {
+          const WeightSource *ptr = cachedSources.emplace_back(std::move(dup)).get();
+          it->second = ptr;
+          if (ptr->bytes() > ptr->dataOffset())
+            spans.push_back({ptr, ptr->dataOffset(), ptr->bytes() - ptr->dataOffset()});
+        }
+      }
+      return it->second;
+    };
+    for (auto &layer : layers) {
+      for (auto &src : layer) {
+        if (src.isGguf) {
+          src.ggufW1.cachedFile = cachedFor(src.ggufW1.file);
+          src.ggufW2.cachedFile = cachedFor(src.ggufW2.file);
+          for (auto &part : src.ggufParts) part.cachedFile = cachedFor(part.file);
+        } else if (src.contiguous) {
+          src.cachedContiguousFile = cachedFor(src.raw.w1Codes->file);
+        }
+      }
+    }
+    if (!spans.empty()) cachedSpans = std::make_unique<CachedSpans>(std::move(spans), decodeCacheMode);
     scratchMissing.reserve(LATENT_EXPERTS);
     scratchReads.reserve(LATENT_EXPERTS);
     slotTables.reserve(numLayers);
@@ -350,14 +428,14 @@ struct LatentExpertStore::Impl final {
   }
 
   void setOwnerLocked(uint32_t slot, uint32_t layer, uint32_t expert) noexcept {
-    if (!owners[slot].valid()) ++residentCount;
+    if (!owners[slot].valid()) residentCountAtomic.store(++residentCount, std::memory_order_relaxed);
     owners[slot] = {layer, expert};
   }
 
   void clearOwnerOnlyLocked(uint32_t slot) noexcept {
     if (owners[slot].valid()) {
       owners[slot] = {};
-      --residentCount;
+      residentCountAtomic.store(--residentCount, std::memory_order_relaxed);
     }
   }
 
@@ -365,7 +443,7 @@ struct LatentExpertStore::Impl final {
     if (owners[slot].valid()) {
       writeSlotTableLocked(owners[slot].layer, owners[slot].expert, kInvalidSlot);
       owners[slot] = {};
-      --residentCount;
+      residentCountAtomic.store(--residentCount, std::memory_order_relaxed);
     }
   }
 
@@ -583,11 +661,28 @@ struct LatentExpertStore::Impl final {
 
     if (!reads.empty()) {
       std::atomic<uint64_t> batchBytes{0};
-      auto batch = readers->runBatch(reads.size(), [this, &reads, &batchBytes](size_t idx) {
-        const PendingRead &req = reads[idx];
-        uint8_t *dst = slotPointerLocked(req.slot);
-        batchBytes.fetch_add(readExpertIntoSlot(layers[req.layer][req.expert], dst), std::memory_order_relaxed);
-      });
+      const bool useCache = !isPrefill && cachedSpans && cachedSpans->cached();
+      // Small decode batches need parallelism within each expert. Prefill
+      // already uses all readers with one task per expert.
+      const bool splitGguf = layers[layer][0].isGguf && !isPrefill;
+      const size_t tasksPerExpert = splitGguf ? kPartsPerExpert : 1u;
+      auto batch = readers->runBatch(reads.size() * tasksPerExpert,
+                                     [this, &reads, &batchBytes, useCache, splitGguf](size_t taskIdx) {
+                                       if (splitGguf) {
+                                         const PendingRead &req = reads[taskIdx / kPartsPerExpert];
+                                         uint8_t *dst = slotPointerLocked(req.slot);
+                                         batchBytes.fetch_add(
+                                             readGgufPartIntoSlot(layers[req.layer][req.expert],
+                                                                  static_cast<uint32_t>(taskIdx % kPartsPerExpert), dst, useCache),
+                                             std::memory_order_relaxed);
+                                       } else {
+                                         const PendingRead &req = reads[taskIdx];
+                                         uint8_t *dst = slotPointerLocked(req.slot);
+                                         batchBytes.fetch_add(
+                                             readExpertIntoSlot(layers[req.layer][req.expert], dst, useCache),
+                                             std::memory_order_relaxed);
+                                       }
+                                     });
       const uint64_t moved = batchBytes.load(std::memory_order_relaxed);
       {
         const std::lock_guard sl(statsMutex);
@@ -648,7 +743,6 @@ struct LatentExpertStore::Impl final {
         pendingAhead.usePrefill = isPrefill;
       }
     }
-    publishStatsLocked();
   }
 
   void startAhead() {
@@ -727,7 +821,32 @@ struct LatentExpertStore::Impl final {
 };
 
 void unpackGgmlMxfp4Matrix(const uint8_t *src, uint8_t *dstCodes, uint8_t *dstScales, uint64_t blockCount) noexcept {
-  for (uint64_t b = 0; b < blockCount; ++b) {
+  uint64_t b = 0;
+#if defined(__aarch64__)
+  for (; b + 4u <= blockCount; b += 4u) {
+    const uint8_t *b0 = src + (b + 0u) * kGgufMxfp4BlockBytes;
+    const uint8_t *b1 = src + (b + 1u) * kGgufMxfp4BlockBytes;
+    const uint8_t *b2 = src + (b + 2u) * kGgufMxfp4BlockBytes;
+    const uint8_t *b3 = src + (b + 3u) * kGgufMxfp4BlockBytes;
+    dstScales[b + 0u] = b0[0];
+    dstScales[b + 1u] = b1[0];
+    dstScales[b + 2u] = b2[0];
+    dstScales[b + 3u] = b3[0];
+    const uint8x8x2_t p0 = vld2_u8(b0 + 1);
+    const uint8x8x2_t p1 = vld2_u8(b1 + 1);
+    const uint8x8x2_t p2 = vld2_u8(b2 + 1);
+    const uint8x8x2_t p3 = vld2_u8(b3 + 1);
+    vst1q_u8(dstCodes + (b + 0u) * 16u,
+             vcombine_u8(vsli_n_u8(p0.val[0], p0.val[1], 4), vsri_n_u8(p0.val[1], p0.val[0], 4)));
+    vst1q_u8(dstCodes + (b + 1u) * 16u,
+             vcombine_u8(vsli_n_u8(p1.val[0], p1.val[1], 4), vsri_n_u8(p1.val[1], p1.val[0], 4)));
+    vst1q_u8(dstCodes + (b + 2u) * 16u,
+             vcombine_u8(vsli_n_u8(p2.val[0], p2.val[1], 4), vsri_n_u8(p2.val[1], p2.val[0], 4)));
+    vst1q_u8(dstCodes + (b + 3u) * 16u,
+             vcombine_u8(vsli_n_u8(p3.val[0], p3.val[1], 4), vsri_n_u8(p3.val[1], p3.val[0], 4)));
+  }
+#endif
+  for (; b < blockCount; ++b) {
     const uint8_t *blk = src + b * kGgufMxfp4BlockBytes;
     dstScales[b] = blk[0];
     const uint8_t *qs = blk + 1;
@@ -831,6 +950,7 @@ void LatentExpertStore::release() {
   impl_->recycler.reset();
   for (auto &o : impl_->owners) o = {};
   impl_->residentCount = 0;
+  impl_->residentCountAtomic.store(0, std::memory_order_relaxed);
   for (auto &tbl : impl_->slotTables)
     std::fill_n(static_cast<uint32_t *>(tbl.contents()), LATENT_EXPERTS, kInvalidSlot);
   impl_->released = true;
@@ -855,6 +975,7 @@ bool LatentExpertStore::restore(const metal::AllocationAdmission &admit) {
   impl_->recycler.reset();
   impl_->owners.assign(impl_->plan.floorSlots, {});
   impl_->residentCount = 0;
+  impl_->residentCountAtomic.store(0, std::memory_order_relaxed);
   for (auto &tbl : impl_->slotTables)
     std::fill_n(static_cast<uint32_t *>(tbl.contents()), LATENT_EXPERTS, kInvalidSlot);
   impl_->resetPredictions();
@@ -883,7 +1004,9 @@ metal::AllocationResult LatentExpertStore::growTowardCap(const metal::Allocation
 ExpertStoreStats LatentExpertStore::stats() const {
   const std::lock_guard sl(impl_->statsMutex);
   ExpertStoreStats s = impl_->published;
+  s.resident = impl_->residentCountAtomic.load(std::memory_order_relaxed);
   for (size_t i = 0; i < 2; ++i) {
+    s.uses[i] = impl_->uses[i];
     s.uses[i].readBytes += impl_->aheadReadBytes[i].load(std::memory_order_relaxed);
     s.uses[i].pickup = impl_->stepTimes[i].pickup.snapshot();
     s.uses[i].work = impl_->stepTimes[i].work.snapshot();
