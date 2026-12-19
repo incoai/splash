@@ -1885,11 +1885,11 @@ void testNextLayerMix(const std::filesystem::path &fixtures) {
 // key it states to them by name, its 1e-5 epsilon, logit scale and softcap
 // among them, and those a release's config states beside them (q scale,
 // post-norm epsilon, RoPE base, activation, untied head). Its DFlash2 draft
-// states the family's epsilon and the target's logit scale and softcap,
-// which its proposals take after the shared head: a draft of another scale
-// or softcap, or of none, would propose from another distribution than the
-// target verifies, and is refused, as is one of a scale beside a target
-// whose logits take none.
+// states the family's epsilon, and states the target's logit scale and
+// softcap — as z-lab's released draft does — or states neither, as Meta's
+// assistant of 1.5 does, DFlashDraft running its target's finish on its
+// proposals either way; a draft stating another scale or softcap is
+// refused, as is one of a scale beside a target whose logits take none.
 void testMuseGlimmer(const std::filesystem::path &fixtures) {
   const SourceModel glimmer =
       mlxModel(fixtures, "muse glimmer").with(&SourceModel::record, R"("mlx-affine")", R"("gguf")");
@@ -1998,8 +1998,6 @@ void testMuseGlimmer(const std::filesystem::path &fixtures) {
             "draft config dflash_config output_multiplier mismatch: checkpoint 0.25"},
            {glimmer, &SourceModel::draft, R"("final_logit_softcapping": 20.0)", R"("final_logit_softcapping": 30.0)",
             "draft config dflash_config final_logit_softcapping mismatch: checkpoint 30"},
-           {glimmer, &SourceModel::draft, R"("final_logit_softcapping": 20.0,)", "",
-            "draft config dflash_config final_logit_softcapping"},
            // Its finish runs before the selector, as its drafts were trained.
            {glimmer, &SourceModel::draft, R"("selector_top_k": 16,)",
             R"("selector_top_k": 16, "selector_softcap_mode": "after_correction",)",
@@ -2007,10 +2005,13 @@ void testMuseGlimmer(const std::filesystem::path &fixtures) {
        })
     refuses(refused.model.with(refused.file, refused.from, refused.to), refused.error,
             "a Muse Glimmer source was accepted with " + std::string(refused.to));
-  refuses(glimmer.with(&SourceModel::draft, R"("final_logit_softcapping": 20.0,)", "")
-              .with(&SourceModel::draft, R"("output_multiplier": 0.19611613513818404,)", ""),
-          "draft config dflash_config output_multiplier",
-          "a Muse Glimmer draft whose logits take no scale or softcap was accepted");
+  // A draft stating no finish of its own, as Meta's assistant of 1.5 does,
+  // takes its target's: its descriptor is the stated one's.
+  const model::ModelDescriptor unstated = inspect(glimmer
+              .with(&SourceModel::draft, R"("final_logit_softcapping": 20.0,)", "")
+              .with(&SourceModel::draft, R"("output_multiplier": 0.19611613513818404,)", ""));
+  require(unstated.valid() && unstated.draft == descriptor.draft,
+          "a Muse Glimmer draft stating no scale or softcap was refused");
   refuses(mlxModel(fixtures, "qwen3.8-27b")
               .with(&SourceModel::draft, R"("block_size": 8)", R"("output_multiplier": 0.5, "block_size": 8)"),
           "draft config dflash_config output_multiplier mismatch: checkpoint 0.5, runtime 1",

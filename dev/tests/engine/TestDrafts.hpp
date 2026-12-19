@@ -21,8 +21,9 @@ namespace splash::test {
 // Qwen3.8-Flash-Next, Flint's test draft of one layer of random weights,
 // whose mask token is Flint's first reserved token, Inkling-2-Mini's
 // released draft, which reads the rows its applications 5, 23 and 41 read and
-// its final norm's, id 48, and Muse Glimmer's released draft, whose norms
-// run at its target's stated epsilon.
+// its final norm's, id 48, Muse Glimmer's released draft, whose norms
+// run at its target's stated epsilon, and Muse Glimmer 1.5's official
+// assistant, of the same sizes, stating no finish of its own.
 [[nodiscard]] inline model::DFlashDraftLayout qwen3_8Draft() {
   constexpr model::Qwen3_8Layout target;
   constexpr std::array<uint32_t, 5> targetLayers{5, 19, 33, 47, 61};
@@ -68,6 +69,18 @@ namespace splash::test {
 
 [[nodiscard]] inline model::DFlashDraftLayout museGlimmerDraft() {
   constexpr model::MuseGlimmerLayout target;
+  constexpr std::array<uint32_t, 5> targetLayers{1, 13, 25, 37, 49};
+  model::DFlashDraftLayout draft =
+      model::draftLayout(target.hiddenSize, target.vocabularySize, 5, 19968, 500'000.0F, targetLayers);
+  draft.normEpsilon = target.statedNormEpsilon;
+  return draft;
+}
+
+// Muse Glimmer 1.5's official assistant (Meta's
+// meta-models/Muse-Glimmer-1.5-30B-assistant), the same sizes as 1.0's
+// released draft and of no finish of its own: it takes its target's.
+[[nodiscard]] inline model::DFlashDraftLayout museGlimmer15Draft() {
+  constexpr model::MuseGlimmerLayout target = model::kMuseGlimmer15Layout;
   constexpr std::array<uint32_t, 5> targetLayers{1, 13, 25, 37, 49};
   model::DFlashDraftLayout draft =
       model::draftLayout(target.hiddenSize, target.vocabularySize, 5, 19968, 500'000.0F, targetLayers);
