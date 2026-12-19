@@ -185,6 +185,11 @@ class Tekken:
                 message = {"role": item["role"], "content": item["content"]}
                 if "tool_call_id" in item:
                     message["tool_call_id"] = item["tool_call_id"]
+                # An assistant turn keeps its reasoning, as the model's own
+                # template renders it: without it, each step of an agent loop
+                # plans again from its tool calls alone.
+                if item.get("reasoning_content"):
+                    message["reasoning_content"] = item["reasoning_content"]
                 if item.get("tool_calls"):
                     calls = []
                     for call in item["tool_calls"]:
